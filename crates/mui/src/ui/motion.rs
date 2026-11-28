@@ -322,7 +322,7 @@ impl Ui {
             // ponytail: the hit shape and any analytic shadow stay the target's
             // for the few frames a morph lasts; shells, being offsets of the
             // outline, snap. Offset them per frame if a morph ever lingers.
-            for p in &mut scene.paint {
+            for p in scene.paint_mut() {
                 if *p.key == *key
                     && Arc::ptr_eq(&p.path, &target)
                     && matches!(
@@ -388,12 +388,12 @@ impl Ui {
                 blur: 0.,
                 text: None,
             };
-            scene.paint.push(group(Layer::Blend {
+            scene.paint_mut().push(group(Layer::Blend {
                 mix: Mix::Normal,
                 opacity: g.fade.value.clamp(0., 1.) as f32,
             }));
-            scene.paint.extend(g.paint.iter().cloned());
-            scene.paint.push(group(Layer::Unblend));
+            scene.paint_mut().extend(g.paint.iter().cloned());
+            scene.paint_mut().push(group(Layer::Unblend));
         }
         animating
     }

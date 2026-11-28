@@ -107,7 +107,7 @@ fn faces(scale: f64) -> ResolvedScene {
         "no GPOS y offset to draw"
     );
     assert!(glyphs().any(|g| g.font == 1), "no fallback glyph to draw");
-    for p in &mut scene.paint {
+    for p in scene.paint_mut() {
         if p.key.as_ref() == "soft"
             && let Some(t) = &mut p.text
         {

@@ -1,6 +1,7 @@
 //! What a resolve hands back: the paint list and the surfaces.
 use rustc_hash::FxHashMap as HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mui_geometry::kurbo::{Affine, Cap, Join};
 use mui_geometry::{Path, Point, Rect, RoundedRect};
@@ -352,9 +353,27 @@ impl ResolvedSurface {
     }
 }
 
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_revision() -> Revision {
+    Revision(NEXT_REVISION.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Which paint state a scene holds. Two scenes that paint the same compare
+/// equal whatever their revisions, so it never takes part in equality.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Revision(u64);
+impl PartialEq for Revision {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedScene {
     pub layout: Layout,
+    /// Read with [`Self::paint`]; edit with [`Self::paint_mut`], which
+    /// advances [`Self::revision`].
     pub paint: Vec<Painted>,
     /// Every surface in paint order, which is also z-order.
     pub(super) surfaces: Vec<ResolvedSurface>,
@@ -365,8 +384,33 @@ pub struct ResolvedScene {
     /// [`SceneSpec::device_scale`](crate::SceneSpec::device_scale), for
     /// snapping a run [`Self::set_text`] re-places.
     pub(super) device_scale: Option<f64>,
+    /// Monotonic revision allocated on resolve and bumped on every in-place
+    /// mutation, so a renderer can skip paint-list equality on unchanged frames.
+    pub(super) revision: Revision,
 }
 impl ResolvedScene {
+    /// Monotonic revision of this scene's painted state. Advances on every new
+    /// resolve and on every in-place mutation (`set_text`, `set_weld_*`,
+    /// `forget_memos`), and stays unchanged on read-only borrows.
+    pub const fn revision(&self) -> u64 {
+        self.revision.0
+    }
+
+    /// Everything this scene paints, in order.
+    pub fn paint(&self) -> &[Painted] {
+        &self.paint
+    }
+
+    /// The paint list to edit in place. Advances [`Self::revision`], so a
+    /// renderer never mistakes the edited list for the one it last drew.
+    pub fn paint_mut(&mut self) -> &mut Vec<Painted> {
+        self.bump_revision();
+        &mut self.paint
+    }
+
+    pub(crate) fn bump_revision(&mut self) {
+        self.revision = next_revision();
+    }
     /// The external material's own hit geometry in its unrotated space.
     pub fn external_contains(&self, key: &str, point: Point) -> Option<bool> {
         let external = self.external_weld(key)?;
@@ -392,6 +436,7 @@ impl ResolvedScene {
     /// were what the tree says.
     pub fn forget_memos(&mut self) {
         self.memos.clear();
+        self.bump_revision();
     }
     /// Swap what one text node says, keeping every frame this scene already
     /// solved: only that node's glyph run is shaped again.
@@ -467,6 +512,7 @@ impl ResolvedScene {
                 semantics.label = Some(s.into());
             }
         }
+        self.bump_revision();
         Ok(())
     }
     pub fn surface(&self, key: &str) -> Option<&ResolvedSurface> {
@@ -616,5 +662,63 @@ mod tests {
             .filter(|paint| &*paint.key == "paragraph" && paint.layer == Layer::Text)
             .count();
         assert_eq!(after, 1, "set_text collapses wrapped paint by contract");
+    }
+
+    #[test]
+    fn revision_advances_on_construct_and_in_place_mutation_and_stays_stable_on_reads() {
+        let mut spec = SceneSpec::new(row![text("0.0").reserve("-88.8").id("gain")]);
+        spec.font = Some(font());
+
+        let mut first = resolve(&spec).unwrap();
+        let rev0 = first.revision();
+        assert!(rev0 > 0);
+        // Unchanged reads keep the exact same revision.
+        assert_eq!(first.revision(), rev0);
+        assert_eq!(
+            first.surface("gain").unwrap().text_value.as_deref(),
+            Some("0.0")
+        );
+        assert_eq!(first.revision(), rev0);
+
+        // Constructing a new scene advances the monotonic revision.
+        let second = resolve(&spec).unwrap();
+        let rev1 = second.revision();
+        assert!(rev1 > rev0, "expected {rev1} > {rev0}");
+
+        // Failed in-place mutation does not bump the revision.
+        assert!(first.set_text("missing", "1.0").is_err());
+        assert_eq!(first.revision(), rev0);
+
+        // Successful in-place mutation advances the revision past all prior revisions.
+        first.set_text("gain", "-12.4").unwrap();
+        let rev2 = first.revision();
+        assert!(rev2 > rev1, "expected {rev2} > {rev1}");
+        assert_eq!(first.revision(), rev2);
+    }
+
+    #[test]
+    fn revision_advances_on_weld_mutation() {
+        let root = row![
+            block(80., 60.).radius(12.).fill(Role::Primary).id("a"),
+            block(80., 60.).radius(12.).fill(Role::Secondary).id("b"),
+        ]
+        .gap(20.)
+        .weld(Weld::all().reach(30.))
+        .id("join");
+        let spec = SceneSpec::new(root).weld_backend(WeldBackend::AnalyticGpu);
+        let mut scene = resolve(&spec).unwrap();
+        let rev0 = scene.revision();
+
+        assert!(scene.set_weld_morph("join", 0.5).unwrap());
+        let rev1 = scene.revision();
+        assert!(rev1 > rev0, "expected {rev1} > {rev0}");
+
+        // Repeating the same value is a no-op and leaves revision unchanged.
+        assert!(!scene.set_weld_morph("join", 0.5).unwrap());
+        assert_eq!(scene.revision(), rev1);
+
+        // A subsequent change advances revision again.
+        assert!(scene.set_weld_morph("join", 0.25).unwrap());
+        assert!(scene.revision() > rev1);
     }
 }

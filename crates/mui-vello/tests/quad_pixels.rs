@@ -441,7 +441,7 @@ fn scaled(scale: f64) -> ResolvedScene {
         scale,
     );
     let t = Affine::translate((7.3, 4.6)) * Affine::scale_non_uniform(1.37, 1.21);
-    for p in &mut scene.paint {
+    for p in scene.paint_mut() {
         if matches!(p.key.as_ref(), "a" | "b") {
             p.transform = t * p.transform;
         }
@@ -500,8 +500,8 @@ fn an_unsupported_entry_is_refused_by_index_and_reason() {
         .expect("a fill");
     // Drawn from its path from now on; a path the geometry kernel refuses
     // (a line with no start) is not.
-    scene.paint[at].rect = None;
-    scene.paint[at].path = std::sync::Arc::new(mui_geometry::Path {
+    scene.paint_mut()[at].rect = None;
+    scene.paint_mut()[at].path = std::sync::Arc::new(mui_geometry::Path {
         commands: vec![mui_geometry::PathCommand::LineTo(Point::new(1., 1.))],
     });
     let mut quad = QuadRenderer::new(&device, mui_hal::TextureFormat::Rgba8Unorm);

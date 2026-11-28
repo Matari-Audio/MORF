@@ -69,7 +69,7 @@ impl CaptureLayer {
         let mut scene = self.scene.clone();
         scene.forget_memos();
         let mut i = 0;
-        scene.paint.retain(|_| {
+        scene.paint_mut().retain(|_| {
             i += 1;
             !drop[i - 1]
         });
@@ -197,7 +197,7 @@ impl Capture for ResolvedScene {
             .map(|(run, owner)| {
                 let mut scene = self.clone();
                 let mut index = 0;
-                scene.paint.retain(|p| {
+                scene.paint_mut().retain(|p| {
                     let keep = structural(p) || owners[index] == Some(run);
                     index += 1;
                     keep
@@ -316,7 +316,7 @@ fn selection(
     // the window each frame).
     let mut paint = Vec::with_capacity(result.paint.len());
     let mut opened = Vec::new();
-    for p in result.paint.drain(..) {
+    for p in result.paint_mut().drain(..) {
         match p.layer {
             Layer::Clip | Layer::Blend { .. } => {
                 opened.push(paint.len());
@@ -333,7 +333,7 @@ fn selection(
             _ => {}
         }
     }
-    result.paint = paint;
+    *result.paint_mut() = paint;
     Ok(result)
 }
 
@@ -552,7 +552,7 @@ mod tests {
         assert!(s.isolate(&["group"]).is_ok());
         assert!(s.isolate(&["a", "b"]).is_ok());
         let mut backdrop = s;
-        for paint in &mut backdrop.paint {
+        for paint in backdrop.paint_mut() {
             if let Layer::Blend { mix, .. } = &mut paint.layer {
                 *mix = mui_scene::Mix::Multiply;
             }

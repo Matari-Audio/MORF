@@ -54,6 +54,9 @@ pub struct GpuRenderer {
     /// The list and transform the frame holds; `None` after anything that
     /// leaves it holding something else (an overlay, an error).
     shown: Option<(Vec<Painted>, Affine)>,
+    /// The scene revision and transform the frame holds; `None` after anything
+    /// that leaves it holding something else (an overlay, an error, invalidate).
+    last_revision: Option<(u64, Affine)>,
     /// A host texture changed since the last frame.
     stale: bool,
     /// The view the frame was last presented to.
@@ -258,6 +261,7 @@ impl GpuRenderer {
             frame,
             size,
             shown: None,
+            last_revision: None,
             stale: false,
             presented: None,
             incremental: false,
@@ -303,6 +307,7 @@ impl GpuRenderer {
     pub fn invalidate(&mut self) {
         self.quad.invalidate();
         self.shown = None;
+        self.last_revision = None;
         self.presented = None;
     }
 
@@ -327,12 +332,14 @@ impl GpuRenderer {
     pub fn is_current(&self, resolved: &ResolvedScene, xf: Affine) -> bool {
         self.presented.is_some()
             && !self.stale
-            && self
-                .shown
-                .as_ref()
-                .is_some_and(|(paint, at)| *at == xf && *paint == resolved.paint)
-            && crate::quad::visible_welds(resolved, xf, self.size)
-                .all(|(key, material)| self.welds.is_current(key, material))
+            && (self.last_revision == Some((resolved.revision(), xf))
+                || self
+                    .shown
+                    .as_ref()
+                    .is_some_and(|(paint, at)| *at == xf && *paint == resolved.paint))
+            && (resolved.external_welds().next().is_none()
+                || crate::quad::visible_welds(resolved, xf, self.size)
+                    .all(|(key, material)| self.welds.is_current(key, material)))
     }
 
     /// Present the retained frame to the next view even though nothing in
@@ -388,6 +395,7 @@ impl GpuRenderer {
     ) -> Result<EffectStats, Error> {
         let result = self.cpu_frame(resolved, xf, Some(overlay)).inspect(|_| {
             self.shown = None;
+            self.last_revision = None;
             self.fallback.active = false;
         });
         self.finish(result, target)
@@ -472,10 +480,13 @@ impl GpuRenderer {
             return Err(Error::Unsupported("nonfinite scene transform"));
         }
         self.damage.clear();
-        let same = self
-            .shown
-            .as_ref()
-            .is_some_and(|(paint, at)| *at == xf && *paint == resolved.paint);
+        // The revision stands in for comparing the lists; the quad pass still
+        // runs, since it is what ages welds out and reports what is resident.
+        let same = self.last_revision == Some((resolved.revision(), xf))
+            || self
+                .shown
+                .as_ref()
+                .is_some_and(|(paint, at)| *at == xf && *paint == resolved.paint);
         // A CPU frame of this very list stays until the list changes.
         if self.fallback.active && same && !self.stale {
             return Ok(EffectStats::default());
@@ -532,6 +543,7 @@ impl GpuRenderer {
     }
 
     fn remember(&mut self, resolved: &ResolvedScene, xf: Affine) {
+        self.last_revision = Some((resolved.revision(), xf));
         match &mut self.shown {
             Some((paint, at)) => {
                 paint.clone_from(&resolved.paint);

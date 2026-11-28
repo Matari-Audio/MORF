@@ -11,6 +11,7 @@ pub mod boundary;
 mod brush;
 mod cache;
 mod field;
+pub mod pack_n;
 mod raster;
 
 pub use brush::{Brush, Color, Image, ImageFit, Stop};

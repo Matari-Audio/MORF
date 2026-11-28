@@ -1,9 +1,9 @@
-use super::Error;
+use super::weld_n::{WeldBackend, WeldNPass, WeldNResources};
+use super::{Error, gate};
 use mui_weld::analytic::{AnalyticWeld, PARAM_BYTES, dirty_ranges};
 use mui_weld::boundary::BOUNDARY_BYTES;
+use mui_weld::pack_n::pack_analytic_weld_n;
 use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
-
-use super::gate;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -80,6 +80,8 @@ struct Slot {
     /// sees the id change and registers the new one.
     id: u64,
     state: ContentState,
+    /// Lazily allocated only if this slot dispatches via `WeldNPass`.
+    weld_n: Option<WeldNResources>,
     seen: u64,
     /// The last frame whose scene carried this weld at all, visible or not.
     present: u64,
@@ -100,6 +102,9 @@ pub struct WeldTextures {
     queue: mui_hal::Queue,
     pipeline: mui_hal::RenderPipeline,
     layout: mui_hal::BindGroupLayout,
+    /// Strictly lazy N-shape GPU pass: 0 ms startup cost until first use.
+    weld_n: WeldNPass,
+    backend: WeldBackend,
     slots: BTreeMap<Arc<str>, Slot>,
     budget: Budget,
     epoch: u64,
@@ -192,6 +197,8 @@ impl WeldTextures {
             queue: queue.clone(),
             pipeline,
             layout,
+            weld_n: WeldNPass::new(device),
+            backend: WeldBackend::from_env(),
             slots: BTreeMap::new(),
             budget,
             epoch: 0,
@@ -214,6 +221,8 @@ impl WeldTextures {
             queue: self.queue.clone(),
             pipeline: self.pipeline.clone(),
             layout: self.layout.clone(),
+            weld_n: self.weld_n.clone(),
+            backend: self.backend,
             slots: BTreeMap::new(),
             budget,
             epoch: 0,
@@ -226,6 +235,26 @@ impl WeldTextures {
 
     pub fn mapping_revision(&self) -> u64 {
         self.mapping_revision
+    }
+    /// Active GPU weld dispatch backend (defaults to [`WeldBackend::from_env`]).
+    pub fn backend(&self) -> WeldBackend {
+        self.backend
+    }
+    /// Override the GPU weld dispatch backend (`Auto`, `Legacy3`, or `WeldN`).
+    pub fn set_backend(&mut self, backend: WeldBackend) {
+        self.backend = backend;
+    }
+    /// Returns `true` only after the lazy `WeldN` GPU pipeline has been compiled
+    /// on first use. Always `false` immediately after [`WeldTextures::new`].
+    pub fn weld_n_initialized(&self) -> bool {
+        self.weld_n.is_initialized()
+    }
+    fn should_use_weld_n(&self, material: &AnalyticWeld) -> Result<bool, Error> {
+        let sources = material.sources();
+        let all_axis_aligned = sources
+            .iter()
+            .all(mui_weld::analytic::AnalyticSource::is_axis_aligned);
+        self.backend.use_weld_n(sources.len(), all_axis_aligned)
     }
     /// The weld's texture: its allocation id, the texture, and the corner
     /// of it the material fills. Premultiplied, sRGB-encoded RGBA.
@@ -353,14 +382,37 @@ impl WeldTextures {
     /// Whether the committed texture already contains this exact material.
     /// This check performs no uploads, allocations or encoder creation.
     pub(crate) fn is_current(&self, key: &str, material: &AnalyticWeld) -> bool {
-        self.slots.get(key).is_some_and(|slot| {
-            slot.used == material.pixels()
-                && slot.state.rendered.as_ref() == Some(&material.uniform_bytes())
-                && slot.boundary_rendered.as_ref().is_some_and(|old| {
-                    Arc::ptr_eq(old, material.boundary_bytes())
-                        || old.as_ref() == material.boundary_bytes().as_ref()
-                })
-        })
+        let Some(slot) = self.slots.get(key) else {
+            return false;
+        };
+        if slot.used != material.pixels() {
+            return false;
+        }
+        if matches!(self.should_use_weld_n(material), Ok(true)) {
+            return pack_analytic_weld_n(material).ok().is_some_and(|packed| {
+                slot.weld_n.as_ref().is_some_and(|w| w.is_rendered(&packed))
+            });
+        }
+        slot.state.rendered.as_ref() == Some(&material.uniform_bytes())
+            && slot.boundary_rendered.as_ref().is_some_and(|old| {
+                Arc::ptr_eq(old, material.boundary_bytes())
+                    || old.as_ref() == material.boundary_bytes().as_ref()
+            })
+    }
+
+    /// Convenience live entry point for raw `1..=64` [`mui_weld::Source`] arrays
+    /// (including `N > 3` axis-aligned rounded-rect welds that dispatch on `WeldN`).
+    pub fn encode_sources(
+        &mut self,
+        key: &str,
+        sources: &[mui_weld::Source],
+        weld: mui_weld::Weld,
+        scale: f64,
+        encoder: &mut mui_hal::CommandEncoder,
+        stats: &mut EffectStats,
+    ) -> Result<(), Error> {
+        let material = AnalyticWeld::from_sources_n(sources, weld, scale)?;
+        self.encode(key, &material, encoder, stats)
     }
 
     pub fn encode(
@@ -373,6 +425,7 @@ impl WeldTextures {
         if !self.in_frame {
             return Err(Error::Unsupported("begin the effect frame before encoding"));
         }
+        let use_weld_n = self.should_use_weld_n(material)?;
         let size = material.pixels();
         let limit = self.device.limits().max_texture_dimension_2d.min(65535);
         let must_allocate = self.slots.get(key).is_none_or(|s| !fits(size, s.capacity));
@@ -457,6 +510,7 @@ impl WeldTextures {
                     texture,
                     id,
                     state: ContentState::default(),
+                    weld_n: None,
                     seen: self.epoch,
                     present: self.epoch,
                     encoded_epoch: 0,
@@ -481,7 +535,28 @@ impl WeldTextures {
         if slot.used != size {
             slot.used = size;
             slot.state.rendered = None;
+            if let Some(w) = slot.weld_n.as_mut() {
+                w.invalidate_rendered();
+            }
             self.mapping_revision = self.mapping_revision.wrapping_add(1);
+        }
+        if use_weld_n {
+            // Invalidate legacy rendered state so switching back redraws cleanly.
+            slot.state.rendered = None;
+            slot.boundary_rendered = None;
+            let packed = pack_analytic_weld_n(material)?;
+            return self.weld_n.render(
+                &self.queue,
+                &mut slot.weld_n,
+                &packed,
+                &slot.view,
+                size,
+                encoder,
+                stats,
+            );
+        }
+        if let Some(w) = slot.weld_n.as_mut() {
+            w.invalidate_rendered();
         }
         let bytes = material.uniform_bytes();
         for range in dirty_ranges(slot.state.uploaded.as_ref(), &bytes) {
@@ -538,6 +613,9 @@ impl WeldTextures {
             if let Some(b) = slot.boundary_pending.take() {
                 slot.boundary_rendered = Some(b);
             }
+            if let Some(w) = slot.weld_n.as_mut() {
+                w.submitted();
+            }
         }
         self.in_frame = false;
         self.peak = self.peak.max(self.resident_bytes());
@@ -548,6 +626,9 @@ impl WeldTextures {
         for slot in self.slots.values_mut() {
             slot.state.aborted();
             slot.boundary_pending = None;
+            if let Some(w) = slot.weld_n.as_mut() {
+                w.aborted();
+            }
         }
         self.in_frame = false;
     }

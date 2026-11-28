@@ -380,5 +380,6 @@ pub fn shader_source(id: mui_shaders::ShaderId) -> &'static str {
         mui_shaders::ShaderId::Blur => mui_shaders::BLUR_WGSL,
         mui_shaders::ShaderId::Weld => mui_shaders::WELD_WGSL,
         mui_shaders::ShaderId::Present => mui_shaders::PRESENT_WGSL,
+        mui_shaders::ShaderId::WeldN => mui_shaders::WELD_N_WGSL,
     }
 }

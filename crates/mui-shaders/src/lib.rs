@@ -32,6 +32,8 @@ pub const BLUR_WGSL: &str = include_str!("../wgsl/blur.wgsl");
 pub const WELD_WGSL: &str = include_str!("../wgsl/weld.wgsl");
 /// WGSL source for the present shader.
 pub const PRESENT_WGSL: &str = include_str!("../wgsl/present.wgsl");
+/// WGSL source for the N-shape analytic weld shader.
+pub const WELD_N_WGSL: &str = include_str!("../wgsl/weld_n.wgsl");
 
 /// One of the renderer's WGSL modules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,11 +46,19 @@ pub enum ShaderId {
     Weld,
     /// Full-screen present to the surface.
     Present,
+    /// N-shape analytic material welding from an Rgba32Float data texture.
+    WeldN,
 }
 
 impl ShaderId {
     /// Every shader, in [`artifacts`] order.
-    pub const ALL: [ShaderId; 4] = [Self::Quad, Self::Blur, Self::Weld, Self::Present];
+    pub const ALL: [ShaderId; 5] = [
+        Self::Quad,
+        Self::Blur,
+        Self::Weld,
+        Self::Present,
+        Self::WeldN,
+    ];
 
     /// This shader's compiled artifact.
     pub fn artifact(self) -> &'static ShaderArtifact {

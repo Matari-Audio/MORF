@@ -868,8 +868,8 @@ fn faded(mut scene: ResolvedScene, opacity: f32) -> ResolvedScene {
         }),
         mark(mui_scene::Layer::Unblend),
     );
-    scene.paint.insert(0, open);
-    scene.paint.push(close);
+    scene.paint_mut().insert(0, open);
+    scene.paint_mut().push(close);
     scene
 }
 

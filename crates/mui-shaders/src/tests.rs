@@ -9,11 +9,12 @@ use std::vec::Vec;
 
 use super::*;
 
-const WGSL: [(&str, &str); 4] = [
+const WGSL: [(&str, &str); 5] = [
     ("quad", QUAD_WGSL),
     ("blur", BLUR_WGSL),
     ("weld", WELD_WGSL),
     ("present", PRESENT_WGSL),
+    ("weld_n", WELD_N_WGSL),
 ];
 
 /// The binding ABI `mui-hal` is written against. Changing a shader's
@@ -22,7 +23,7 @@ const WGSL: [(&str, &str); 4] = [
 fn binding_abi_is_pinned() {
     use BindingKind::*;
     type Row = (u32, u32, &'static str, BindingKind, u32);
-    let expected: [&[Row]; 4] = [
+    let expected: [&[Row]; 5] = [
         &[
             (0, 0, "view", UniformBuffer, 0),
             (0, 1, "atlas", Texture2dArray, 0),
@@ -37,6 +38,10 @@ fn binding_abi_is_pinned() {
             (0, 1, "boundary", UniformBuffer, 1),
         ],
         &[(0, 0, "frame", Texture2d, 0)],
+        &[
+            (0, 0, "u", UniformBuffer, 0),
+            (0, 1, "sources", Texture2d, 0),
+        ],
     ];
     for (a, want) in artifacts().iter().zip(expected) {
         let got: Vec<_> = a
@@ -54,7 +59,7 @@ fn binding_abi_is_pinned() {
 #[test]
 fn artifacts_are_in_id_order() {
     let names: Vec<_> = artifacts().iter().map(|a| a.name).collect();
-    assert_eq!(names, ["quad", "blur", "weld", "present"]);
+    assert_eq!(names, ["quad", "blur", "weld", "present", "weld_n"]);
     for id in ShaderId::ALL {
         assert_eq!(id.artifact().id, id);
     }
@@ -238,10 +243,15 @@ fn hlsl_has_entry_points_and_d3d11_registers() {
 #[test]
 fn dxbc_ships_with_native_windows_builds() {
     for a in artifacts() {
+        let expect = if a.id == ShaderId::WeldN {
+            EXPECT_WELD_N_DXBC
+        } else {
+            EXPECT_DXBC
+        };
         for e in a.entry_points {
             assert_eq!(
                 e.dxbc.is_some(),
-                EXPECT_DXBC,
+                expect,
                 "{} {}: DXBC availability must match build-time provider",
                 a.name,
                 e.name
@@ -257,10 +267,15 @@ fn dxbc_ships_with_native_windows_builds() {
 #[test]
 fn metallib_ships_only_on_macos_with_valid_magic() {
     for a in artifacts() {
+        let expect = if a.id == ShaderId::WeldN {
+            EXPECT_WELD_N_METALLIB
+        } else {
+            EXPECT_METALLIB
+        };
         // EXPECT_METALLIB is false off macOS, so this also forbids shipping it elsewhere.
         assert_eq!(
             a.metallib.is_some(),
-            EXPECT_METALLIB,
+            expect,
             "{}: metallib availability must match build-time provider",
             a.name
         );

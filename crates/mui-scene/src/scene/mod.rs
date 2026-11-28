@@ -689,6 +689,7 @@ fn resolve_with(
         external_welds,
         memos,
         device_scale: spec.device_scale,
+        revision: resolved::next_revision(),
     })
 }
 

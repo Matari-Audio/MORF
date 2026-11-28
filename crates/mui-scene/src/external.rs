@@ -64,14 +64,19 @@ impl ResolvedScene {
         border: Option<crate::Color>,
         width: f64,
     ) -> Result<bool, SceneError> {
-        self.weld_mut(key)?
+        let changed = self
+            .weld_mut(key)?
             .set_solid_material(
                 index,
                 fill.map(crate::material_weld::color),
                 border.map(crate::material_weld::color),
                 width,
             )
-            .map_err(SceneError::MaterialWeld)
+            .map_err(SceneError::MaterialWeld)?;
+        if changed {
+            self.bump_revision();
+        }
+        Ok(changed)
     }
     /// Update only one plate's material, preserving its geometry and domain.
     pub fn set_weld_source_material(
@@ -80,22 +85,37 @@ impl ResolvedScene {
         index: usize,
         source: mui_weld::analytic::AnalyticSource,
     ) -> Result<bool, SceneError> {
-        self.weld_mut(key)?
+        let changed = self
+            .weld_mut(key)?
             .set_source_material(index, source)
-            .map_err(SceneError::MaterialWeld)
+            .map_err(SceneError::MaterialWeld)?;
+        if changed {
+            self.bump_revision();
+        }
+        Ok(changed)
     }
     /// Morph-only update: no layout, text measurement, path conversion, contour
     /// extraction, or CPU image baking. Keep the application model in sync: a
     /// later tree resolve intentionally replaces this value with its declaration.
     pub fn set_weld_morph(&mut self, key: &str, progress: f64) -> Result<bool, SceneError> {
-        self.weld_mut(key)?
+        let changed = self
+            .weld_mut(key)?
             .set_morph(progress)
-            .map_err(SceneError::MaterialWeld)
+            .map_err(SceneError::MaterialWeld)?;
+        if changed {
+            self.bump_revision();
+        }
+        Ok(changed)
     }
     pub fn set_weld_material_blend(&mut self, key: &str, blend: f64) -> Result<bool, SceneError> {
-        self.weld_mut(key)?
+        let changed = self
+            .weld_mut(key)?
             .set_material_blend(blend)
-            .map_err(SceneError::MaterialWeld)
+            .map_err(SceneError::MaterialWeld)?;
+        if changed {
+            self.bump_revision();
+        }
+        Ok(changed)
     }
 }
 
