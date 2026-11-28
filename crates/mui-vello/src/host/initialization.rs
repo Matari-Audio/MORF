@@ -162,21 +162,39 @@ impl Session {
                 let (instance, gpu) = try_backends(descriptor.backends, |backends| {
                     let mut descriptor = session_descriptor(transparency);
                     descriptor.backends = backends;
-                    let instance = mui_hal::Instance::new(descriptor);
-                    let gpu = OnDevice::open_filtered(
-                        &instance,
-                        None,
-                        (1, 1),
-                        Transparency::Opaque,
-                        &excluded,
-                    )
-                    .map_err(|error| {
-                        if error.failure_class() == FailureClass::Transient {
-                            failure_class = FailureClass::Transient;
+                    let mut open = |descriptor| {
+                        let instance = mui_hal::Instance::new(descriptor);
+                        let gpu = OnDevice::open_filtered(
+                            &instance,
+                            None,
+                            (1, 1),
+                            Transparency::Opaque,
+                            &excluded,
+                        )
+                        .map_err(|error| {
+                            if error.failure_class() == FailureClass::Transient {
+                                failure_class = FailureClass::Transient;
+                            }
+                            error.to_string()
+                        })?;
+                        Ok((instance, gpu))
+                    };
+                    // A DXC fault may panic rather than return an error; FXC still gets its turn.
+                    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        open(descriptor.clone())
+                    }))
+                    .unwrap_or_else(|payload| {
+                        Err(format!(
+                            "GPU initialization panicked: {}",
+                            crate::diagnostics::panic_message(&*payload)
+                        ))
+                    });
+                    match (first, dx12_fxc_retry(&descriptor)) {
+                        (Err(error), Some(retry)) => {
+                            open(retry).map_err(|fxc| format!("{error}; FXC retry: {fxc}"))
                         }
-                        error.to_string()
-                    })?;
-                    Ok((instance, gpu))
+                        (result, _) => result,
+                    }
                 })
                 .map_err(|message| HostError::Unavailable {
                     message,
