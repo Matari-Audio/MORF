@@ -71,10 +71,10 @@ pub fn instance_descriptor() -> mui_hal::InstanceDescriptor {
     {
         use mui_hal::wgpu;
         descriptor.backend_options.dx12.shader_compiler = dx12_compiler();
-        // A DirectComposition visual on the HWND: flip-model, per-pixel alpha,
-        // and no GDI redirection surface under the swapchain.
-        descriptor.backend_options.dx12.presentation_system =
-            wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        // Opaque windows use a standard HWND flip swapchain (`DxgiFromHwnd`);
+        // `host::initialization::session_descriptor` upgrades `Translucent`
+        // sessions to `DxgiFromVisual` (DirectComposition).
+        descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromHwnd;
         descriptor.backend_options.dx12.latency_waitable_object =
             wgpu::Dx12UseFrameLatencyWaitableObject::DontWait;
     }
@@ -110,6 +110,41 @@ fn dx12_compiler() -> mui_hal::wgpu::Dx12Compiler {
     } else {
         wgpu::Dx12Compiler::Auto
     }
+}
+
+/// `descriptor` recompiled with FXC (SM 5.0 DXBC) for a DX12-only attempt
+/// that failed with an implicitly chosen DXC: some legacy Windows 10 drivers
+/// reject SM 6 DXIL. An explicit `WGPU_DX12_COMPILER` is never overridden.
+fn dx12_fxc_retry(descriptor: &mui_hal::InstanceDescriptor) -> Option<mui_hal::InstanceDescriptor> {
+    #[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+    {
+        dx12_fxc_retry_for(
+            descriptor,
+            mui_hal::wgpu::Dx12Compiler::from_env().is_some(),
+        )
+    }
+    #[cfg(not(any(feature = "wgpu", not(target_os = "linux"))))]
+    {
+        let _ = descriptor;
+        None
+    }
+}
+
+#[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+fn dx12_fxc_retry_for(
+    descriptor: &mui_hal::InstanceDescriptor,
+    explicit: bool,
+) -> Option<mui_hal::InstanceDescriptor> {
+    use mui_hal::wgpu::Dx12Compiler as C;
+    let dxc = matches!(
+        descriptor.backend_options.dx12.shader_compiler,
+        C::StaticDxc | C::DynamicDxc { .. }
+    );
+    (!explicit && dxc && descriptor.backends == mui_hal::Backends::DX12).then(|| {
+        let mut retry = descriptor.clone();
+        retry.backend_options.dx12.shader_compiler = C::Fxc;
+        retry
+    })
 }
 
 #[cfg(windows)]
@@ -213,16 +248,17 @@ fn try_backends<T>(
     }
 }
 
-fn backend_order() -> [mui_hal::Backends; 5] {
+fn backend_order() -> [mui_hal::Backends; 6] {
     backend_order_for(cfg!(windows))
 }
 
-fn backend_order_for(windows: bool) -> [mui_hal::Backends; 5] {
+fn backend_order_for(windows: bool) -> [mui_hal::Backends; 6] {
     use mui_hal::Backends as B;
     [
         B::METAL,
         if windows { B::DX12 } else { B::VULKAN },
-        if windows { B::VULKAN } else { B::DX12 },
+        if windows { B::D3D11 } else { B::DX12 },
+        if windows { B::VULKAN } else { B::D3D11 },
         B::BROWSER_WEBGPU,
         B::GL,
     ]
@@ -1501,7 +1537,10 @@ mod tests {
     #[test]
     fn windows_tries_dx12_before_loading_vulkan_and_honors_backend_override() {
         use mui_hal::Backends as B;
-        assert_eq!(backend_order_for(true)[..3], [B::METAL, B::DX12, B::VULKAN]);
+        assert_eq!(
+            backend_order_for(true)[..4],
+            [B::METAL, B::DX12, B::D3D11, B::VULKAN]
+        );
         assert_eq!(
             backend_order_for(false)[..3],
             [B::METAL, B::VULKAN, B::DX12]
@@ -1513,6 +1552,39 @@ mod tests {
             Ok(())
         });
         assert_eq!(tried, [B::VULKAN]);
+        // WGPU_BACKEND=d3d11 alone still has a backend to try.
+        let mut tried = Vec::new();
+        let _ = try_backends::<()>(B::D3D11, |backend| {
+            tried.push(backend);
+            Err("fixture".into())
+        });
+        assert_eq!(tried, [B::D3D11]);
+    }
+    #[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+    #[test]
+    fn implicit_dxc_retries_dx12_once_with_fxc() {
+        use mui_hal::wgpu::Dx12Compiler as C;
+        let mut dx12 = mui_hal::InstanceDescriptor::from_env();
+        dx12.backends = mui_hal::Backends::DX12;
+        for dxc in [
+            C::StaticDxc,
+            C::DynamicDxc {
+                dxc_path: "dxcompiler.dll".into(),
+            },
+        ] {
+            dx12.backend_options.dx12.shader_compiler = dxc;
+            let retry = dx12_fxc_retry_for(&dx12, false).expect("implicit DXC retries");
+            assert!(matches!(retry.backend_options.dx12.shader_compiler, C::Fxc));
+            assert_eq!(retry.backends, dx12.backends);
+            // An explicit WGPU_DX12_COMPILER is the user's choice.
+            assert!(dx12_fxc_retry_for(&dx12, true).is_none());
+            // Only a DX12 attempt recompiles.
+            let mut other = dx12.clone();
+            other.backends = mui_hal::Backends::VULKAN;
+            assert!(dx12_fxc_retry_for(&other, false).is_none());
+            // FXC itself has nothing to fall back to.
+            assert!(dx12_fxc_retry_for(&retry, false).is_none());
+        }
     }
     #[test]
     fn downlevel_gl_is_accepted_and_short_limits_are_not() {

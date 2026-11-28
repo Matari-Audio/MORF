@@ -40,9 +40,10 @@ fn adapter_rank_for(info: &mui_hal::AdapterInfo, windows: bool) -> (u8, u8) {
         mui_hal::DeviceType::Cpu => 4,
     };
     let backend = match info.backend {
-        mui_hal::Backend::Vulkan if windows => 1,
+        mui_hal::Backend::D3d11 if windows => 1,
+        mui_hal::Backend::Vulkan if windows => 2,
         mui_hal::Backend::Vulkan | mui_hal::Backend::Metal | mui_hal::Backend::Dx12 => 0,
-        _ => 2,
+        _ => 3,
     };
     (device, backend)
 }
@@ -249,7 +250,10 @@ mod tests {
                 dx.vendor = vendor;
                 let mut vk = dx.clone();
                 vk.backend = mui_hal::Backend::Vulkan;
-                assert!(adapter_rank_for(&dx, true) < adapter_rank_for(&vk, true));
+                let mut d3d11 = dx.clone();
+                d3d11.backend = mui_hal::Backend::D3d11;
+                assert!(adapter_rank_for(&dx, true) < adapter_rank_for(&d3d11, true));
+                assert!(adapter_rank_for(&d3d11, true) < adapter_rank_for(&vk, true));
                 assert_eq!(adapter_rank_for(&dx, false), adapter_rank_for(&vk, false));
             }
         }

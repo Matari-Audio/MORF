@@ -215,8 +215,9 @@ fn element(e: &Expr, depth: usize, nodes: &mut usize) -> syn::Result<El> {
             let name = m.method.to_string();
             let args = &m.args;
             let arity = match name.as_str() {
-                "pill" | "center" | "start" | "end" | "between" | "clip" | "wrap" | "full"
-                | "segmented" | "no_fill" | "no_stroke" => 0,
+                "pill" | "center" | "start" | "end" | "between" | "around" | "evenly" | "left"
+                | "right" | "top" | "bottom" | "clip" | "wrap" | "full" | "segmented"
+                | "no_fill" | "no_stroke" => 0,
                 "offset" | "shell" | "at_pct" => 2,
                 "pad" if args.len() == 2 => 2,
                 _ => 1,
@@ -256,6 +257,12 @@ fn element(e: &Expr, depth: usize, nodes: &mut usize) -> syn::Result<El> {
                 "start" => el.start(),
                 "end" => el.end(),
                 "between" => el.between(),
+                "around" => el.around(),
+                "evenly" => el.evenly(),
+                "left" => el.left(),
+                "right" => el.right(),
+                "top" => el.top(),
+                "bottom" => el.bottom(),
                 "clip" => el.clip(),
                 "wrap" => el.wrap(),
                 "full" => el.full(),
