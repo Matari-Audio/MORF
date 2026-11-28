@@ -1,0 +1,48 @@
+// Axiomatic spacing tokens, Corner radii, immutable let bindings,
+// auto-spacing (.around() / .evenly()), and corner anchoring.
+let pad_outer = L;
+let pad_inner = M;
+let pill_dot = block(18., 18.).pill();
+let swatch = block(52., 34.).radius(Corner::Field);
+
+col![
+    text("AXIOMATIC TOKENS").text_size(20.).fill(Ink),
+    // Auto-spacing: .around() gives half-space at the edges; .evenly() matches all gaps.
+    row![
+        swatch.fill(Primary),
+        swatch.fill(Secondary),
+        swatch.fill(Tertiary),
+    ]
+    .w(360.)
+    .pad(pad_inner, S)
+    .around()
+    .radius(Corner::Field)
+    .fill(Raised),
+    row![
+        swatch.fill(Success),
+        swatch.fill(Warning),
+        swatch.fill(Danger),
+    ]
+    .w(360.)
+    .pad(pad_inner, S)
+    .evenly()
+    .radius(Corner::Field)
+    .fill(Raised),
+    // Corner anchoring inside a stack using .top()/.bottom() and .left()/.right().
+    stack![
+        block(360., 112.).radius(Corner::Box).fill(Field),
+        pill_dot.fill(Primary).top().left(),
+        pill_dot.fill(Secondary).top().right(),
+        pill_dot.fill(Success).bottom().left(),
+        pill_dot.fill(Warning).bottom().right(),
+        text("ANCHORED").text_size(14.).fill(Dim).center(),
+    ]
+    .pad(S),
+]
+.gap(M)
+.pad(pad_outer)
+.center()
+.radius(Radius::Theme)
+.fill(Surface)
+.stroke(Dim)
+.stroke_width(1.)
