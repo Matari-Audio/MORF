@@ -228,7 +228,7 @@ fn a_gpos_mark_is_rendered_at_its_shaped_y_offset() {
         text.glyphs
     );
     let mut without_offsets = scene.clone();
-    for painted in &mut without_offsets.paint {
+    for painted in without_offsets.paint_mut() {
         let Some(text) = painted.text.as_mut() else {
             continue;
         };

@@ -341,7 +341,7 @@ pub fn with_cursor(
         (Layer::Fill, Color::srgb(1.0, 1.0, 1.0), 0.0),
         (Layer::Stroke, Color::srgb(0.0, 0.0, 0.0), 1.2),
     ] {
-        out.paint.push(Painted {
+        out.paint_mut().push(Painted {
             key: "mui-reel/cursor".into(),
             layer,
             path: arrow.clone(),

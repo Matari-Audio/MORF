@@ -335,19 +335,37 @@ impl QuadRenderer {
         self.frame.atlas_bytes = u64::from(side * side * self.atlas.depth_or_array_layers());
     }
 
-    /// Bind group 1 of every run: an image's, made once per image buffer
-    /// and dropped with it; a host texture's or a weld's, made once per
-    /// texture; an offscreen target's.
-    pub(super) fn bind_runs(&mut self, device: &mui_hal::Device, queue: &mui_hal::Queue) {
+    /// Sweep dropped image textures and welds no run of this frame samples.
+    pub(super) fn sweep_runs(&mut self) {
+        use super::layer::Bind;
+        self.cpu.cache.sweep();
+        let runs = &self.cpu.layers.runs;
+        self.welds.retain(|id, _| {
+            runs.iter()
+                .any(|run| matches!(run.bind, Bind::Weld(run_id, _) if run_id == *id))
+        });
+    }
+
+    /// Bind group 1 for `self.cpu.layers.runs[range]`: an image's, made once
+    /// per image buffer and dropped with it (unless `cache_patches` is false
+    /// for a multi-pass patch flush, where transient patch textures are
+    /// released after each pass); a host texture's or a weld's, made once
+    /// per texture; an offscreen target's.
+    pub(super) fn bind_runs_range(
+        &mut self,
+        device: &mui_hal::Device,
+        queue: &mui_hal::Queue,
+        range: std::ops::Range<usize>,
+        cache_patches: bool,
+    ) {
         use super::layer::Bind;
         self.groups.clear();
         let cache = &mut self.cpu.cache;
-        cache.sweep();
+        let patches = &self.patches;
         let blank = &self.blank;
         let layout = &self.image_layout;
         let offscreen = self.offscreen.as_ref();
-        let mut seen = Vec::new();
-        for run in &self.cpu.layers.runs {
+        for run in &self.cpu.layers.runs[range] {
             let group = match &run.bind {
                 Bind::None => self.no_image.clone(),
                 Bind::Image(image) => {
@@ -372,7 +390,9 @@ impl QuadRenderer {
                     );
                     let view = texture.create_view(&mui_hal::TextureViewDescriptor::default());
                     let group = image_group(device, layout, &view, blank);
-                    cache.remember(&image.rgba, crate::Stored::Texture(group.clone()));
+                    if cache_patches || !patches.is_patch(&image.rgba) {
+                        cache.remember(&image.rgba, crate::Stored::Texture(group.clone()));
+                    }
                     group
                 }
                 Bind::Host(key) => {
@@ -384,17 +404,14 @@ impl QuadRenderer {
                         .get_or_insert_with(|| image_group(device, layout, &host.view, blank))
                         .clone()
                 }
-                Bind::Weld(id, texture) => {
-                    seen.push(*id);
-                    self.welds
-                        .entry(*id)
-                        .or_insert_with(|| {
-                            let view =
-                                texture.create_view(&mui_hal::TextureViewDescriptor::default());
-                            image_group(device, layout, &view, blank)
-                        })
-                        .clone()
-                }
+                Bind::Weld(id, texture) => self
+                    .welds
+                    .entry(*id)
+                    .or_insert_with(|| {
+                        let view = texture.create_view(&mui_hal::TextureViewDescriptor::default());
+                        image_group(device, layout, &view, blank)
+                    })
+                    .clone(),
                 Bind::Surface(id) => offscreen.expect("targets").group(device, *id, None),
                 Bind::Blend(id, under) => {
                     offscreen.expect("targets").group(device, *id, Some(*under))
@@ -402,8 +419,6 @@ impl QuadRenderer {
             };
             self.groups.push(group);
         }
-        // A weld's group lives while a frame draws it.
-        self.welds.retain(|id, _| seen.contains(id));
     }
 
     /// Bring the path texture up to date with the records the frame built:

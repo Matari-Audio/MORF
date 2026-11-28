@@ -41,12 +41,20 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{AddressSpace, ImageClass, ImageDimension, ResourceBinding, ScalarKind, TypeInner};
 use prebuilt::{MANIFEST_FILE, ManifestEntry, publish_prebuilt, sha256_hex};
 
-const SHADERS: [(&str, &str); 4] = [
+const SHADERS: [(&str, &str); 5] = [
     ("Quad", "quad"),
     ("Blur", "blur"),
     ("Weld", "weld"),
     ("Present", "present"),
+    ("WeldN", "weld_n"),
 ];
+
+/// Shaders allowed to fall back to runtime MSL/HLSL compilation when committed
+/// prebuilt manifests do not yet contain entries for them. If an entry IS
+/// present in a manifest, its SHA-256 is still verified strictly.
+fn allows_missing_prebuilt(name: &str) -> bool {
+    name == "weld_n"
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Class {
@@ -191,6 +199,8 @@ struct BuildCtx {
     emitted_metallib: BTreeMap<String, ManifestEntry>,
     expected_dxbc_files: BTreeSet<String>,
     expected_metallib_files: BTreeSet<String>,
+    weld_n_has_dxbc: bool,
+    weld_n_has_metallib: bool,
 }
 
 impl BuildCtx {
@@ -257,6 +267,8 @@ impl BuildCtx {
             emitted_metallib: BTreeMap::new(),
             expected_dxbc_files: BTreeSet::new(),
             expected_metallib_files: BTreeSet::new(),
+            weld_n_has_dxbc: false,
+            weld_n_has_metallib: false,
         }
     }
 }
@@ -308,7 +320,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut ctx = BuildCtx::detect(&manifest);
     let mut code = String::new();
-    code.push_str("pub static ARTIFACTS: [ShaderArtifact; 4] = [\n");
+    code.push_str("pub static ARTIFACTS: [ShaderArtifact; 5] = [\n");
     let mut statics = String::new();
     for (id, name) in SHADERS {
         let path = manifest.join("wgsl").join(format!("{name}.wgsl"));
@@ -328,6 +340,18 @@ fn main() {
     writeln!(
         code,
         "#[cfg(test)]\nconst EXPECT_METALLIB: bool = {expect_metallib};"
+    )
+    .unwrap();
+    let expect_weld_n_dxbc = ctx.target_os == "windows" && ctx.weld_n_has_dxbc;
+    writeln!(
+        code,
+        "#[cfg(test)]\nconst EXPECT_WELD_N_DXBC: bool = {expect_weld_n_dxbc};"
+    )
+    .unwrap();
+    let expect_weld_n_metallib = ctx.target_os == "macos" && ctx.weld_n_has_metallib;
+    writeln!(
+        code,
+        "#[cfg(test)]\nconst EXPECT_WELD_N_METALLIB: bool = {expect_weld_n_metallib};"
     )
     .unwrap();
     statics.push_str(&code);
@@ -514,14 +538,17 @@ fn lower(
         b"\0",
         msl_src.as_bytes(),
     ]);
-    let verified_prebuilt_metallib = ctx.prebuilt_metallib.as_ref().map(|manifest| {
-        verify_prebuilt_blob(
+    let verified_prebuilt_metallib = ctx.prebuilt_metallib.as_ref().and_then(|manifest| {
+        if allows_missing_prebuilt(name) && !manifest.contains_key(&metallib_file) {
+            return None;
+        }
+        Some(verify_prebuilt_blob(
             &ctx.prebuilt_metallib_dir,
             manifest,
             &metallib_file,
             &msl_src_hash,
             b"MTLB",
-        )
+        ))
     });
     let native_metallib = if ctx.metal {
         let (major, minor) = (2, 3);
@@ -561,11 +588,14 @@ fn lower(
     } else {
         None
     };
+    let resolved_metallib = verified_prebuilt_metallib
+        .as_ref()
+        .or(native_metallib.as_ref());
+    if name == "weld_n" && resolved_metallib.is_some() {
+        ctx.weld_n_has_metallib = true;
+    }
     let metallib_expr = if ctx.target_os == "macos" {
-        if let Some(p) = verified_prebuilt_metallib
-            .as_ref()
-            .or(native_metallib.as_ref())
-        {
+        if let Some(p) = resolved_metallib {
             format!("Some(include_bytes!({:?}))", p.display().to_string())
         } else {
             "None".to_owned()
@@ -597,6 +627,7 @@ fn lower(
     )
     .unwrap();
     code.push_str("        entry_points: &[\n");
+    let mut all_dxbc_present = !module.entry_points.is_empty();
     for (i, ep) in module.entry_points.iter().enumerate() {
         let stage = match ep.stage {
             naga::ShaderStage::Vertex => "Vertex",
@@ -621,14 +652,17 @@ fn lower(
             hlsl_src.as_bytes(),
         ]);
 
-        let verified_prebuilt_dxbc = ctx.prebuilt_dxbc.as_ref().map(|manifest| {
-            verify_prebuilt_blob(
+        let verified_prebuilt_dxbc = ctx.prebuilt_dxbc.as_ref().and_then(|manifest| {
+            if allows_missing_prebuilt(name) && !manifest.contains_key(&dxbc_file) {
+                return None;
+            }
+            Some(verify_prebuilt_blob(
                 &ctx.prebuilt_dxbc_dir,
                 manifest,
                 &dxbc_file,
                 &hlsl_src_hash,
                 b"DXBC",
-            )
+            ))
         });
         let native_dxbc = ctx.fxc.as_ref().map(|fxc| {
             let out_path = out.join(&dxbc_file);
@@ -652,8 +686,10 @@ fn lower(
             }
             out_path
         });
+        let resolved_dxbc = verified_prebuilt_dxbc.as_ref().or(native_dxbc.as_ref());
+        all_dxbc_present &= resolved_dxbc.is_some();
         let dxbc = if ctx.target_os == "windows" {
-            if let Some(p) = verified_prebuilt_dxbc.as_ref().or(native_dxbc.as_ref()) {
+            if let Some(p) = resolved_dxbc {
                 format!("Some(include_bytes!({:?}))", p.display().to_string())
             } else {
                 "None".to_owned()
@@ -668,6 +704,9 @@ fn lower(
             ep.name
         )
         .unwrap();
+    }
+    if name == "weld_n" {
+        ctx.weld_n_has_dxbc = all_dxbc_present;
     }
     code.push_str("        ],\n        bindings: &[\n");
     for b in &bindings {

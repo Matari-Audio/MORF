@@ -612,12 +612,13 @@ fn shapes(gpu: &Gpu, timer: &mut GpuTimer) {
     let frames: Vec<ResolvedScene> = (0..WARM + N)
         .map(|i| {
             let mut s = base.clone();
-            s.paint[moving].paint = Paint::Solid(Color::srgb((i % 50) as f32 / 50., 0.5, 0.5));
+            s.paint_mut()[moving].paint =
+                Paint::Solid(Color::srgb((i % 50) as f32 / 50., 0.5, 0.5));
             s
         })
         .collect();
     let mut empty = base.clone();
-    empty.paint.clear();
+    empty.paint_mut().clear();
     let qv = gpu.target();
     let mut quad = gpu.quad();
     let id = Affine::IDENTITY;
@@ -729,7 +730,7 @@ fn modal(gpu: &Gpu, timer: &mut GpuTimer) {
             spec.font = Some(HACK.clone());
             let over = mui_scene::resolve(&spec).expect("dialog");
             let mut scene = under.clone();
-            scene.paint.extend(over.paint.iter().map(|p| {
+            scene.paint_mut().extend(over.paint.iter().map(|p| {
                 let mut p = p.clone();
                 p.key = format!("/modal{}", p.key).into();
                 p

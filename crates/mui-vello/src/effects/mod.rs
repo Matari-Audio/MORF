@@ -12,10 +12,14 @@ mod pool;
 pub(crate) mod renderer;
 #[cfg(test)]
 mod tests;
+mod weld_n;
 
 pub use pool::{ABSENT_FRAMES, Budget, EffectStats, WeldTextures};
 pub use renderer::{Fallback, GpuRenderer};
+pub use weld_n::{WELD_BACKEND_ENV, WeldBackend, WeldNPass};
 pub const WELD_SHADER: &str = mui_shaders::WELD_WGSL;
+/// The N-shape analytic weld pass (`Rgba32Float` source texture).
+pub const WELD_N_SHADER: &str = mui_shaders::WELD_N_WGSL;
 /// The present pass: the retained frame onto the window's view.
 pub const PRESENT_SHADER: &str = mui_shaders::PRESENT_WGSL;
 

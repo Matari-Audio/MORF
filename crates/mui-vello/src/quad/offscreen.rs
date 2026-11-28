@@ -113,6 +113,36 @@ impl Draw<'_> {
         }
         draws
     }
+
+    /// Surface-0 runs in `range`, using `groups` aligned to `range.start`.
+    pub fn surface_runs(
+        &self,
+        pass: &mut mui_hal::RenderPass<'_>,
+        pipeline: &mui_hal::RenderPipeline,
+        range: std::ops::Range<usize>,
+        groups: &[mui_hal::BindGroup],
+    ) -> usize {
+        let mut draws = 0;
+        let mut bound = false;
+        for (offset, k) in range.enumerate() {
+            let r = &self.runs[k];
+            if r.surface != 0 {
+                continue;
+            }
+            let end = self.runs.get(k + 1).map_or(self.count, |n| n.start);
+            if end <= r.start {
+                continue;
+            }
+            if !bound {
+                pass.set_pipeline(pipeline);
+                bound = true;
+            }
+            pass.set_bind_group(1, &groups[offset], &[]);
+            pass.draw(0..4, r.start..end);
+            draws += 1;
+        }
+        draws
+    }
 }
 
 pub struct Offscreen {

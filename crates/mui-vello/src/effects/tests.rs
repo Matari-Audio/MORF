@@ -87,3 +87,47 @@ fn weld_uniform_layout_matches_the_host() {
     assert_eq!(layout.size, mui_weld::boundary::BOUNDARY_BYTES as u32);
     assert_eq!(layout.members[0].array_stride, Some(48));
 }
+
+#[test]
+fn weld_n_uniform_layout_matches_the_host() {
+    let shader = mui_shaders::ShaderId::WeldN.artifact();
+    for name in ["vs_main", "fs_hybrid"] {
+        assert!(shader.entry_point(name).is_some(), "missing {name}");
+    }
+
+    let layout = shader.binding("u").unwrap().uniform_layout.unwrap();
+    assert_eq!(layout.size, mui_weld::pack_n::WELD_N_UNIFORM_BYTES as u32);
+    assert_eq!(
+        layout.members.iter().map(|m| m.offset).collect::<Vec<_>>(),
+        [0, 16, 32]
+    );
+
+    let sources = shader.binding("sources").unwrap();
+    assert_eq!(sources.group, 0);
+    assert_eq!(sources.binding, 1);
+    assert_eq!(sources.kind, mui_shaders::BindingKind::Texture2d);
+}
+
+#[test]
+fn weld_backend_dispatch_keeps_legacy_for_three_and_routes_more_to_weld_n() {
+    use super::WeldBackend;
+
+    assert_eq!(WeldBackend::parse("weld_n"), WeldBackend::WeldN);
+    assert_eq!(WeldBackend::parse("WELD_N"), WeldBackend::WeldN);
+    assert_eq!(WeldBackend::parse("legacy3"), WeldBackend::Legacy3);
+    assert_eq!(WeldBackend::parse("auto"), WeldBackend::Auto);
+
+    // Default Auto keeps <= 3 on legacy weld.wgsl, dispatches > 3 to WeldN.
+    assert!(!WeldBackend::Auto.use_weld_n(1, true).unwrap());
+    assert!(!WeldBackend::Auto.use_weld_n(3, true).unwrap());
+    assert!(WeldBackend::Auto.use_weld_n(4, true).unwrap());
+    assert!(WeldBackend::Auto.use_weld_n(64, true).unwrap());
+    assert!(WeldBackend::Auto.use_weld_n(4, false).is_err());
+
+    // Forced WeldN handles 1..=64; Legacy3 rejects > 3.
+    assert!(WeldBackend::WeldN.use_weld_n(2, true).unwrap());
+    assert!(WeldBackend::WeldN.use_weld_n(16, true).unwrap());
+    assert!(WeldBackend::WeldN.use_weld_n(65, true).is_err());
+    assert!(!WeldBackend::Legacy3.use_weld_n(3, true).unwrap());
+    assert!(WeldBackend::Legacy3.use_weld_n(4, true).is_err());
+}

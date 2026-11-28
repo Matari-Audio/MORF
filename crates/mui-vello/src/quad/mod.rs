@@ -675,15 +675,15 @@ impl QuadRenderer {
         if let Some(off) = &mut self.offscreen {
             off.prepare(device, &self.cpu.layers);
         }
-        self.bind_runs(device, queue);
+        self.sweep_runs();
         let layers = &self.cpu.layers;
         let offscreen = layers
             .surfaces
             .iter()
             .skip(1)
             .any(|s| s.dirty && s.kind != Kind::Folded);
-        if damage.is_some_and(|d| d.as_slice().iter().all(|r| r[2] == 0 || r[3] == 0)) && !offscreen
-        {
+        let draw_main = damage.is_none_or(|d| d.as_slice().iter().any(|r| r[2] > 0 && r[3] > 0));
+        if !draw_main && !offscreen {
             // Changed entries that cover no pixel.
             if let Some(off) = &mut self.offscreen {
                 off.finish(&self.cpu.layers);
@@ -713,81 +713,228 @@ impl QuadRenderer {
         self.slots.bytes.clear();
         let [w, h] = size.map(|v| v as f32);
         self.slots.push([w, h, 0., 0., 0., 0., 0., 0.]);
-        let mut encoder = device.create_command_encoder(&mui_hal::CommandEncoderDescriptor {
-            label: Some("mui quad"),
-        });
-        let draw = Draw {
-            runs: &self.cpu.layers.runs,
-            groups: &self.groups,
-            count: count as u32,
-            instances: self.instances.slice(..self.cpu.bytes.len() as u64),
-            view: &self.bind,
-            uniforms: &self.uniforms,
-            stamp: std::cell::Cell::new(self.timestamps.as_ref()),
-        };
-        let (passes, mut draws) = match &mut self.offscreen {
-            Some(off) => off.encode(
-                device,
-                &mut encoder,
-                &self.cpu.layers,
-                &draw,
-                &mut self.slots,
-            ),
-            None => (0, 0),
-        };
-        if damage.is_none_or(|d| d.as_slice().iter().any(|r| r[2] > 0 && r[3] > 0)) {
-            let first = draw.stamp.take().is_some();
-            let mut pass = encoder.begin_render_pass(&mui_hal::RenderPassDescriptor {
-                label: Some("mui quad"),
-                color_attachments: &[Some(mui_hal::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: mui_hal::Operations {
-                        load: match damage {
-                            Some(_) => mui_hal::LoadOp::Load,
-                            None => mui_hal::LoadOp::Clear(mui_hal::Color::TRANSPARENT),
-                        },
-                        store: mui_hal::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: self.timestamps.as_ref().map(|query_set| {
-                    mui_hal::RenderPassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: first.then_some(0),
-                        end_of_pass_write_index: Some(1),
+        let run_count = self.cpu.layers.runs.len();
+        let batches =
+            patch::pass_ranges(
+                &self.cpu.layers.runs,
+                0,
+                patch::PASS_LIMIT,
+                |bind| match bind {
+                    layer::Bind::Image(image) if self.patches.is_patch(&image.rgba) => {
+                        Some(image.rgba.as_ptr() as usize)
                     }
-                }),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &self.bind, &[0]);
-            pass.set_bind_group(1, &self.no_image, &[]);
-            pass.set_vertex_buffer(0, draw.instances);
-            match &damage {
-                Some(rects) => {
-                    for &[x, y, w, h] in rects.as_slice() {
-                        pass.set_scissor_rect(x, y, w, h);
-                        pass.set_pipeline(&self.clear);
-                        pass.draw(0..4, count as u32..count as u32 + 1);
-                        draws += draw.runs(&mut pass, &self.pipeline, None, u32::MAX, |r| {
-                            r.surface == 0
-                        });
-                    }
-                }
-                None => {
-                    draws += draw.runs(&mut pass, &self.pipeline, None, u32::MAX, |r| {
-                        r.surface == 0
+                    _ => None,
+                },
+            );
+        let multi_pass = batches.len() > 1;
+        let draws = if multi_pass {
+            let mut stamp_pending = self.timestamps.is_some();
+            let (passes, mut draws) = if offscreen {
+                self.bind_runs_range(device, queue, 0..run_count, false);
+                let mut encoder =
+                    device.create_command_encoder(&mui_hal::CommandEncoderDescriptor {
+                        label: Some("mui quad"),
                     });
+                let draw = Draw {
+                    runs: &self.cpu.layers.runs,
+                    groups: &self.groups,
+                    count: count as u32,
+                    instances: self.instances.slice(..self.cpu.bytes.len() as u64),
+                    view: &self.bind,
+                    uniforms: &self.uniforms,
+                    stamp: std::cell::Cell::new(self.timestamps.as_ref()),
+                };
+                let encoded = match &mut self.offscreen {
+                    Some(off) => off.encode(
+                        device,
+                        &mut encoder,
+                        &self.cpu.layers,
+                        &draw,
+                        &mut self.slots,
+                    ),
+                    None => (0, 0),
+                };
+                stamp_pending = draw.stamp.take().is_some();
+                queue.write_buffer(&self.uniforms, 0, &self.slots.bytes);
+                queue.submit([encoder.finish()]);
+                self.groups.clear();
+                encoded
+            } else {
+                queue.write_buffer(&self.uniforms, 0, &self.slots.bytes);
+                (0, 0)
+            };
+            if draw_main {
+                let total = batches.len();
+                for (pass_idx, range) in batches.into_iter().enumerate() {
+                    self.bind_runs_range(device, queue, range.clone(), false);
+                    let mut encoder =
+                        device.create_command_encoder(&mui_hal::CommandEncoderDescriptor {
+                            label: Some("mui quad"),
+                        });
+                    let is_first = pass_idx == 0 && stamp_pending;
+                    if is_first {
+                        stamp_pending = false;
+                    }
+                    let is_last = pass_idx + 1 == total;
+                    let draw = Draw {
+                        runs: &self.cpu.layers.runs,
+                        groups: &self.groups,
+                        count: count as u32,
+                        instances: self.instances.slice(..self.cpu.bytes.len() as u64),
+                        view: &self.bind,
+                        uniforms: &self.uniforms,
+                        stamp: std::cell::Cell::new(None),
+                    };
+                    let load = if pass_idx == 0 && damage.is_none() {
+                        mui_hal::LoadOp::Clear(mui_hal::Color::TRANSPARENT)
+                    } else {
+                        mui_hal::LoadOp::Load
+                    };
+                    let mut pass = encoder.begin_render_pass(&mui_hal::RenderPassDescriptor {
+                        label: Some("mui quad"),
+                        color_attachments: &[Some(mui_hal::RenderPassColorAttachment {
+                            view: target,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: mui_hal::Operations {
+                                load,
+                                store: mui_hal::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: (is_first || is_last)
+                            .then_some(self.timestamps.as_ref())
+                            .flatten()
+                            .map(|query_set| mui_hal::RenderPassTimestampWrites {
+                                query_set,
+                                beginning_of_pass_write_index: is_first.then_some(0),
+                                end_of_pass_write_index: is_last.then_some(1),
+                            }),
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_bind_group(0, &self.bind, &[0]);
+                    pass.set_bind_group(1, &self.no_image, &[]);
+                    pass.set_vertex_buffer(0, draw.instances);
+                    match &damage {
+                        Some(rects) => {
+                            for &[x, y, w, h] in rects.as_slice() {
+                                pass.set_scissor_rect(x, y, w, h);
+                                if pass_idx == 0 {
+                                    pass.set_pipeline(&self.clear);
+                                    pass.draw(0..4, count as u32..count as u32 + 1);
+                                }
+                                draws += draw.surface_runs(
+                                    &mut pass,
+                                    &self.pipeline,
+                                    range.clone(),
+                                    &self.groups,
+                                );
+                            }
+                        }
+                        None => {
+                            draws += draw.surface_runs(
+                                &mut pass,
+                                &self.pipeline,
+                                range.clone(),
+                                &self.groups,
+                            );
+                        }
+                    }
+                    drop(pass);
+                    queue.submit([encoder.finish()]);
+                    self.groups.clear();
                 }
+                self.frame.passes = passes + total;
+            } else {
+                self.frame.passes = passes;
             }
-            self.frame.passes = passes + 1;
+            draws
         } else {
-            self.frame.passes = passes;
-        }
-        queue.write_buffer(&self.uniforms, 0, &self.slots.bytes);
-        queue.submit([encoder.finish()]);
+            self.bind_runs_range(device, queue, 0..run_count, true);
+            let mut encoder = device.create_command_encoder(&mui_hal::CommandEncoderDescriptor {
+                label: Some("mui quad"),
+            });
+            let draw = Draw {
+                runs: &self.cpu.layers.runs,
+                groups: &self.groups,
+                count: count as u32,
+                instances: self.instances.slice(..self.cpu.bytes.len() as u64),
+                view: &self.bind,
+                uniforms: &self.uniforms,
+                stamp: std::cell::Cell::new(self.timestamps.as_ref()),
+            };
+            let (passes, mut draws) = match &mut self.offscreen {
+                Some(off) => off.encode(
+                    device,
+                    &mut encoder,
+                    &self.cpu.layers,
+                    &draw,
+                    &mut self.slots,
+                ),
+                None => (0, 0),
+            };
+            if draw_main {
+                let first = draw.stamp.take().is_some();
+                let mut pass = encoder.begin_render_pass(&mui_hal::RenderPassDescriptor {
+                    label: Some("mui quad"),
+                    color_attachments: &[Some(mui_hal::RenderPassColorAttachment {
+                        view: target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: mui_hal::Operations {
+                            load: match damage {
+                                Some(_) => mui_hal::LoadOp::Load,
+                                None => mui_hal::LoadOp::Clear(mui_hal::Color::TRANSPARENT),
+                            },
+                            store: mui_hal::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: self.timestamps.as_ref().map(|query_set| {
+                        mui_hal::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: first.then_some(0),
+                            end_of_pass_write_index: Some(1),
+                        }
+                    }),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.bind, &[0]);
+                pass.set_bind_group(1, &self.no_image, &[]);
+                pass.set_vertex_buffer(0, draw.instances);
+                match &damage {
+                    Some(rects) => {
+                        for &[x, y, w, h] in rects.as_slice() {
+                            pass.set_scissor_rect(x, y, w, h);
+                            pass.set_pipeline(&self.clear);
+                            pass.draw(0..4, count as u32..count as u32 + 1);
+                            draws += draw.surface_runs(
+                                &mut pass,
+                                &self.pipeline,
+                                0..run_count,
+                                &self.groups,
+                            );
+                        }
+                    }
+                    None => {
+                        draws += draw.surface_runs(
+                            &mut pass,
+                            &self.pipeline,
+                            0..run_count,
+                            &self.groups,
+                        );
+                    }
+                }
+                self.frame.passes = passes + 1;
+            } else {
+                self.frame.passes = passes;
+            }
+            queue.write_buffer(&self.uniforms, 0, &self.slots.bytes);
+            queue.submit([encoder.finish()]);
+            draws
+        };
         if let Some(off) = &mut self.offscreen {
             off.finish(&self.cpu.layers);
             self.frame.offscreen_bytes = off.bytes();

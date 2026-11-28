@@ -201,3 +201,78 @@ fn text_under_rotation_or_past_the_atlas_size_is_drawn() {
     let coverage = classify(&paint);
     assert!(coverage.complete(), "{coverage:?}");
 }
+
+/// A scene with more than `patch::PASS_LIMIT` (64) refused spans inside a
+/// clipped container patches every span cleanly and splits into sequential
+/// GPU render passes without returning `Error::Unsupported`.
+#[test]
+fn more_than_64_patched_spans_succeed_across_passes() {
+    use crate::kurbo::{Rect, Shape as _};
+    use mui_scene::{Vector, VectorCommand};
+    use std::sync::Arc;
+
+    let count = patch::PASS_LIMIT + 8;
+    let size = [320, 200];
+    let children: Vec<El> = (0..count)
+        .map(|i| {
+            let x = f64::from((i % 12) as u32 * 22 + 8);
+            let y = f64::from((i / 12) as u32 * 22 + 8);
+            let vector = Arc::new(
+                Vector::new(
+                    12.,
+                    12.,
+                    vec![VectorCommand::Fill {
+                        path: Rect::new(0., 0., 12., 12.).to_path(0.01),
+                        transform: Affine::IDENTITY,
+                        brush: crate::peniko::Brush::Solid(crate::peniko::Color::from_rgba8(
+                            ((i * 7) % 256) as u8,
+                            180,
+                            ((i * 13) % 256) as u8,
+                            255,
+                        )),
+                        brush_transform: Affine::IDENTITY,
+                        rule: crate::peniko::Fill::NonZero,
+                    }],
+                )
+                .expect("vector"),
+            );
+            block(12., 12.)
+                .fill(Fill::Vector(vector, Fit::Fill))
+                .at(x, y)
+        })
+        .collect();
+    let paint = resolved(stack(children).size(320., 200.).radius(8.).clip());
+    assert_eq!(classify(&paint).unsupported(Reason::Vector), count);
+
+    let mut patches = patch::Patches::default();
+    let mut cpu = Instances::new(1024, 4);
+    cpu.walk.size = size;
+    let mut list = patches.begin(&paint, Affine::IDENTITY, size);
+    loop {
+        cpu.begin(list.len());
+        match cpu.build(&list, Affine::IDENTITY, &|_, _| true, None) {
+            Ok(_) => break,
+            Err(Error::Unsupported { index, reason }) => {
+                assert!(
+                    patches.patch(&mut list, index, reason, Affine::IDENTITY, size),
+                    "entry {index} ({reason}) must patch cleanly past 64 spans"
+                );
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+    patches.end();
+
+    assert_eq!(patches.count(), count);
+    assert_eq!(list.len(), paint.len());
+    let batches = patch::pass_ranges(&cpu.layers.runs, 0, patch::PASS_LIMIT, |bind| match bind {
+        layer::Bind::Image(image) if patches.is_patch(&image.rgba) => {
+            Some(image.rgba.as_ptr() as usize)
+        }
+        _ => None,
+    });
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].start, 0);
+    assert_eq!(batches[0].end, batches[1].start);
+    assert_eq!(batches[1].end, cpu.layers.runs.len());
+}

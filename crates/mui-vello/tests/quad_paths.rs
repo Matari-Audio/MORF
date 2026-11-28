@@ -281,7 +281,7 @@ fn turned(scale: f64) -> ResolvedScene {
         scale,
     );
     let t = Affine::translate((7.3, 4.6)) * Affine::scale_non_uniform(1.37, 1.21);
-    for p in &mut scene.paint {
+    for p in scene.paint_mut() {
         if p.key.as_ref().ends_with("scaled") {
             p.transform = t * p.transform;
         }

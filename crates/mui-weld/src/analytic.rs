@@ -128,6 +128,36 @@ impl AnalyticSource {
             self.center[1] + ey,
         )
     }
+    pub fn center(&self) -> [f64; 2] {
+        self.center
+    }
+    pub fn half(&self) -> [f64; 2] {
+        self.half
+    }
+    pub fn radius(&self) -> f64 {
+        self.radius
+    }
+    pub fn width(&self) -> f64 {
+        self.width
+    }
+    pub fn rotation(&self) -> [f64; 2] {
+        self.rotation
+    }
+    pub fn is_axis_aligned(&self) -> bool {
+        self.rotation == [1.0, 0.0]
+    }
+    pub fn fill0(&self) -> [f32; 4] {
+        self.fill0
+    }
+    pub fn fill1(&self) -> [f32; 4] {
+        self.fill1
+    }
+    pub fn border(&self) -> [f32; 4] {
+        self.border
+    }
+    pub fn gradient(&self) -> [f64; 4] {
+        self.gradient
+    }
     pub fn distance(&self, p: Point) -> f64 {
         let [c, s] = self.rotation;
         let (x, y) = (p.x - self.center[0], p.y - self.center[1]);
@@ -168,9 +198,35 @@ pub struct AnalyticWeld {
 }
 impl AnalyticWeld {
     pub fn new(sources: Vec<AnalyticSource>, weld: Weld, scale: f64) -> Result<Self, Error> {
+        Self::build_bounded(
+            sources,
+            weld,
+            scale,
+            ANALYTIC_SOURCES,
+            "GPU welding supports one to three sources",
+        )
+    }
+    /// Construct an analytic weld supporting up to [`crate::MAX_SOURCES`] (64)
+    /// rounded-rectangle sources for the `WeldN` GPU backend.
+    pub fn new_n(sources: Vec<AnalyticSource>, weld: Weld, scale: f64) -> Result<Self, Error> {
+        Self::build_bounded(
+            sources,
+            weld,
+            scale,
+            crate::MAX_SOURCES,
+            "GPU weld_n supports 1..=64 sources",
+        )
+    }
+    fn build_bounded(
+        sources: Vec<AnalyticSource>,
+        weld: Weld,
+        scale: f64,
+        max_sources: usize,
+        count_err: &'static str,
+    ) -> Result<Self, Error> {
         weld.validate()?;
-        if sources.is_empty() || sources.len() > ANALYTIC_SOURCES {
-            return Err(Error::Invalid("GPU welding supports one to three sources"));
+        if sources.is_empty() || sources.len() > max_sources {
+            return Err(Error::Invalid(count_err));
         }
         if !scale.is_finite() || !(0.125..=8.).contains(&scale) {
             return Err(Error::Invalid("GPU scale must be finite and in 0.125..=8"));
@@ -202,7 +258,7 @@ impl AnalyticWeld {
             return Err(Error::Budget);
         }
         let pixels = size.map(|v| v as u32);
-        let boundary = if weld.reach == 0.0 {
+        let boundary = if weld.reach == 0.0 && sources.len() <= ANALYTIC_SOURCES {
             Some(Arc::new(Boundary::new(
                 sources
                     .iter()
@@ -243,6 +299,23 @@ impl AnalyticWeld {
             weld,
             scale,
         )
+    }
+    /// Construct an analytic weld from `1..=MAX_SOURCES` raw sources for `WeldN`.
+    pub fn from_sources_n(sources: &[Source], weld: Weld, scale: f64) -> Result<Self, Error> {
+        if sources.is_empty() || sources.len() > crate::MAX_SOURCES {
+            return Err(Error::Invalid("GPU weld_n source count"));
+        }
+        Self::new_n(
+            sources
+                .iter()
+                .map(AnalyticSource::from_source)
+                .collect::<Result<_, _>>()?,
+            weld,
+            scale,
+        )
+    }
+    pub fn sources(&self) -> &[AnalyticSource] {
+        &self.sources
     }
     pub fn boundary(&self) -> Option<&Boundary> {
         self.boundary.as_deref()
@@ -357,7 +430,7 @@ impl AnalyticWeld {
         if !p.x.is_finite() || !p.y.is_finite() {
             return false;
         }
-        let mut distances = [0.; ANALYTIC_SOURCES];
+        let mut distances = [0.; crate::MAX_SOURCES];
         for (d, s) in distances.iter_mut().zip(&self.sources) {
             *d = s.distance(p);
         }
@@ -399,7 +472,7 @@ impl AnalyticWeld {
                 0.,
             ],
         );
-        for (i, s) in self.sources.iter().enumerate() {
+        for (i, s) in self.sources.iter().take(ANALYTIC_SOURCES).enumerate() {
             let b = 48 + 96 * i;
             set(
                 b,

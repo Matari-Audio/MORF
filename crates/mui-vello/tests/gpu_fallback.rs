@@ -281,7 +281,7 @@ fn consecutive_refused_frames_upload_their_damage() {
             None,
         );
         // The nested clips first, so both frames fall back whole.
-        s.paint.splice(0..0, clipped.paint.iter().cloned());
+        s.paint_mut().splice(0..0, clipped.paint.iter().cloned());
         s
     };
     r.render(&turned(10.), Affine::IDENTITY, &view).unwrap();

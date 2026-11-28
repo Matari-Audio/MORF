@@ -417,7 +417,7 @@ pub fn shifted(
     mut scene: mui_scene::ResolvedScene,
     d: mui_geometry::Vec2,
 ) -> mui_scene::ResolvedScene {
-    for p in &mut scene.paint {
+    for p in scene.paint_mut() {
         match &mut p.text {
             Some(t) => t.origin += d,
             None => p.offset += d,
