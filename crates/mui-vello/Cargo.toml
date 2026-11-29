@@ -14,9 +14,9 @@ reporting = ["dep:baseview", "dep:serde_json", "dep:sha2", "dep:ureq", "dep:hick
 # pass, with no compute shaders and no storage buffers. `vello_cpu` rasterises
 # glyph masks for its atlas and the frames the pass refuses.
 gpu-quad = ["cpu", "dep:pollster", "dep:mui-shaders"]
-# Also open devices through wgpu (`mui-hal`'s passthrough): media, wgpu-sharing plugins and
-# the web, which share the device with their own wgpu work.
-wgpu = ["mui-hal/wgpu"]
+# Also open devices through wgpu (`mui-hal`'s passthrough): wgpu-sharing plugins
+# and the web. Every desktop OS is native without it.
+wgpu = ["mui-hal/wgpu", "dep:mach-dxcompiler-rs"]
 # A CPU rasteriser: snapshot tests, thumbnails, hosts with no GPU.
 cpu = ["dep:vello_cpu", "dep:glifo"]
 # Rasterise on a rayon pool instead of one core. Off by default: a snapshot-
@@ -99,17 +99,12 @@ workspace = true
 wgpu = { workspace = true, features = ["fragile-send-sync-non-atomic-wasm"] }
 mui-hal = { workspace = true, features = ["wgpu"] }
 
-[target.'cfg(not(any(target_os = "linux", target_arch = "wasm32")))'.dependencies]
-# Native Metal and D3D11 backends live in mui-hal; wgpu stays enabled as the
-# interim default on macOS and Windows until OS-CI parity promotes them.
-mui-hal = { workspace = true, features = ["wgpu"] }
-
 [target.'cfg(all(windows, not(target_arch = "aarch64"), target_env = "msvc"))'.dependencies]
 # Not used directly: pins wgpu's static-dxc backend for every downstream lock.
 # 0.1.6's build script refuses its own (mutable) GitHub release and 0.1.5 is
 # yanked, so a fresh resolve breaks every Windows build. Unpin once upstream
 # publishes an immutable release.
-mach-dxcompiler-rs = { version = "=0.1.4", default-features = false }
+mach-dxcompiler-rs = { version = "=0.1.4", default-features = false, optional = true }
 
 [[example]]
 name = "gpu_pixels"

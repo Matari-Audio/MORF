@@ -11,6 +11,9 @@ default = []
 test-support = ["mui-vello/test-support"]
 reporting = ["mui-vello/reporting"]
 gpu-quad = ["mui-vello/gpu-quad"]
+# Open devices through wgpu too: for plugins that share the device with their
+# own wgpu work (with `mui-hal/wgpu-only`). Desktop is native without it.
+wgpu = ["mui-vello/wgpu"]
 cpu = ["mui-vello/cpu"]
 cpu-threads = ["mui-vello/cpu-threads"]
 software-window = ["mui-vello/software-window"]

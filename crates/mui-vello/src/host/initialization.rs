@@ -16,13 +16,13 @@ fn session_slot(transparency: Transparency) -> usize {
 
 fn session_descriptor(transparency: Transparency) -> mui_hal::InstanceDescriptor {
     #[cfg_attr(
-        not(any(feature = "wgpu", not(target_os = "linux"))),
+        not(any(feature = "wgpu", target_arch = "wasm32")),
         expect(unused_mut, reason = "only wgpu has backend options")
     )]
     let mut descriptor = instance_descriptor();
-    #[cfg(not(any(feature = "wgpu", not(target_os = "linux"))))]
+    #[cfg(not(any(feature = "wgpu", target_arch = "wasm32")))]
     let _ = transparency;
-    #[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+    #[cfg(any(feature = "wgpu", target_arch = "wasm32"))]
     if transparency == Transparency::Translucent {
         descriptor.backend_options.dx12.presentation_system =
             mui_hal::wgpu::Dx12SwapchainKind::DxgiFromVisual;
@@ -979,7 +979,7 @@ mod tests {
             Arc::ptr_eq(&opaque.session, &transparent.session),
             !cfg!(windows)
         );
-        #[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+        #[cfg(any(feature = "wgpu", target_arch = "wasm32"))]
         assert_eq!(
             session_descriptor(Transparency::Translucent)
                 .backend_options
