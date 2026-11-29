@@ -1,5 +1,5 @@
 use super::*;
-use mui_material::prelude::*;
+use mui_scene::prelude::*;
 use mui_scene::{ResolvedScene, TextGlyph};
 use vello_common::pixmap::Pixmap;
 

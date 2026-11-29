@@ -24,8 +24,6 @@ icons-outlined = ["mui-scene/symbols-outlined"]
 [dependencies]
 color.workspace = true
 mui-scene.workspace = true
-mui-material.workspace = true
-mui-motion.workspace = true
 mui-layout.workspace = true
 mui-geometry.workspace = true
 mui-input.workspace = true

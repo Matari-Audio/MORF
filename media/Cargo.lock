@@ -1483,8 +1483,6 @@ dependencies = [
  "mui-geometry",
  "mui-input",
  "mui-layout",
- "mui-material",
- "mui-motion",
  "mui-scene",
  "mui-text",
  "mui-vello",
@@ -1580,17 +1578,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-material"
-version = "0.4.2"
-dependencies = [
- "mui-scene",
-]
-
-[[package]]
-name = "mui-motion"
-version = "0.4.2"
-
-[[package]]
 name = "mui-motion-bridge"
 version = "0.4.0"
 dependencies = [
@@ -1643,7 +1630,6 @@ version = "0.4.2"
 dependencies = [
  "mui-geometry",
  "mui-layout",
- "mui-motion",
  "mui-style",
  "mui-symbols",
  "mui-text",

@@ -3,12 +3,9 @@ members = [
   "crates/mui-geometry",
   "crates/mui-weld",
   "crates/mui-style",
-  "crates/mui-motion",
   "crates/mui-layout",
   "crates/mui-scene",
-  "crates/mui-material",
   "crates/mui",
-  "crates/mui-preview",
   "crates/mui-headless",
   "crates/mui-playground",
   "crates/mui-text",
@@ -22,7 +19,7 @@ members = [
   "crates/mui-native-dialog",
   "crates/mui-symbols",
 ]
-exclude = ["vendor/moose-baseview", "vendor/xim-rs", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/vello_cpu", "vendor/glifo"]
+exclude = ["crates/mui-preview", "vendor/moose-baseview", "vendor/xim-rs", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/vello_cpu", "vendor/glifo"]
 resolver = "2"
 # The trailer/film crates (mui-stage, mui-reel, mui-motion-bridge) live in
 # media/, their own workspace: `cargo test --manifest-path media/Cargo.toml`.
@@ -43,12 +40,9 @@ mui-geometry = { path = "crates/mui-geometry" }
 mui-headless = { path = "crates/mui-headless" }
 mui-input = { path = "crates/mui-input" }
 mui-layout = { path = "crates/mui-layout" }
-mui-material = { path = "crates/mui-material" }
-mui-motion = { path = "crates/mui-motion" }
 mui-playground = { path = "crates/mui-playground" }
 mui-present = { path = "crates/mui-present" }
 mui-hal = { path = "crates/mui-hal" }
-mui-preview = { path = "crates/mui-preview" }
 mui-scene = { path = "crates/mui-scene" }
 mui-shaders = { path = "crates/mui-shaders" }
 mui-style = { path = "crates/mui-style" }

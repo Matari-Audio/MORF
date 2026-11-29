@@ -433,8 +433,7 @@ impl Walk<'_> {
                 self.mark(Layer::Unclip, empty(), None);
             }
             if !ramp.tabs.is_empty() || self.plan.surface_joins.contains(at) {
-                let len = self.out.paint.len() - start;
-                self.out.paint[border_background..].rotate_right(len);
+                self.out.paint.rotate_tail_to(border_background, start);
             }
             return Ok(());
         }
@@ -482,10 +481,7 @@ impl Walk<'_> {
             self.mark(Layer::Unclip, empty(), None);
         }
         if !ramp.tabs.is_empty() || self.plan.surface_joins.contains(at) {
-            let paint: Vec<_> = self.out.paint.drain(start..).collect();
-            self.out
-                .paint
-                .splice(border_background..border_background, paint);
+            self.out.paint.rotate_tail_to(border_background, start);
         }
         Ok(())
     }

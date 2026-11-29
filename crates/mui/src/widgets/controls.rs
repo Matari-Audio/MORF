@@ -4,7 +4,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use mui_input::{FINE_DRAG, Key};
-use mui_material::prelude::*;
+use mui_scene::prelude::*;
 use mui_scene::{Palette, Px, SpacingToken, Spring, Stroke};
 
 use crate::Ui;

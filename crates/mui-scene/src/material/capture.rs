@@ -1,7 +1,7 @@
 //! Paint-only subtree extraction for transparent product shots and motion layers.
 use std::collections::{HashMap, HashSet};
 
-use mui_scene::{El, Layer, ResolvedScene, Size};
+use crate::{El, Layer, ResolvedScene, Size};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureError {
@@ -97,7 +97,7 @@ pub fn resize_capture(root: &El, key: &str, size: Size) -> Result<El, CaptureErr
     {
         return Err(CaptureError::InvalidSize);
     }
-    if !mui_scene::Id::is_named(key) {
+    if !crate::Id::is_named(key) {
         return Err(CaptureError::UnnamedSurface(key.into()));
     }
     let mut result = root.clone();
@@ -152,7 +152,7 @@ impl Capture for ResolvedScene {
             selection(self, &[*root], false, &adopt)?;
         }
         selection(self, roots, true, &adopt)?;
-        let structural = |p: &mui_scene::Painted| {
+        let structural = |p: &crate::Painted| {
             matches!(
                 p.layer,
                 Layer::Clip | Layer::Unclip | Layer::Blend { .. } | Layer::Unblend
@@ -253,7 +253,7 @@ fn selection(
         if scene.surface(root).is_none() {
             return Err(CaptureError::MissingSurface((*root).into()));
         }
-        if !mui_scene::Id::is_named(root) {
+        if !crate::Id::is_named(root) {
             return Err(CaptureError::UnnamedSurface((*root).into()));
         }
     }
@@ -282,7 +282,7 @@ fn selection(
             Layer::External => return Err(CaptureError::ExternalMaterial),
             Layer::Clip => stack.push((false, &p.key, 0)),
             Layer::Blend { mix, .. } => {
-                if mix != mui_scene::Mix::Normal {
+                if mix != crate::Mix::Normal {
                     return Err(CaptureError::BackdropBlend);
                 }
                 stack.push((true, &p.key, 0));
@@ -510,7 +510,7 @@ mod tests {
         let caption = s
             .paint
             .iter()
-            .find(|p| !mui_scene::Id::is_named(&p.key))
+            .find(|p| !crate::Id::is_named(&p.key))
             .map(|p| p.key.to_string())
             .unwrap();
         let owner = |layers: &[CaptureLayer]| {
@@ -554,7 +554,7 @@ mod tests {
         let mut backdrop = s;
         for paint in backdrop.paint_mut() {
             if let Layer::Blend { mix, .. } = &mut paint.layer {
-                *mix = mui_scene::Mix::Multiply;
+                *mix = crate::Mix::Multiply;
             }
         }
         assert!(matches!(

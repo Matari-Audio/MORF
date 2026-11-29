@@ -27,9 +27,9 @@
 pub use mui_geometry as geometry;
 pub use mui_input as input;
 pub use mui_layout as layout;
-pub use mui_material as material;
-pub use mui_motion as motion;
+pub use mui_layout::motion;
 pub use mui_scene as scene;
+pub use mui_scene::material;
 pub use mui_vello as vello;
 
 mod actions;
@@ -66,7 +66,6 @@ pub mod prelude {
     pub use mui_input::{
         Axis, Button, Buttons, FINE_DRAG, Ime, Input, Key, KeyPress, Mods, PointerInput, Vec2,
     };
-    pub use mui_material::{Capture, Material};
     pub use mui_scene::prelude::{
         A11y, Align, Appear, Area, Axes, BorderAlign, BorderRamp, CanvasCache, Cap, Color, Corner,
         CornerStyle, Cursor, Draw, Ease, El, Elevation, Fill, Fit, Font, Gradient, GridTrack, Id,
@@ -76,6 +75,7 @@ pub mod prelude {
         Xs, bar, block, body, canvas, canvas_keyed, caption, clamp, col, cq, fits, grid, icon, pct,
         resolve, row, spacer, stack, step, sym, text, title, weld,
     };
+    pub use mui_scene::{Capture, Material};
     pub use mui_scene::{Corners, Mode, Palette, Pigment, SpacingToken, Spring};
 }
 

@@ -44,13 +44,9 @@ mod external;
 mod material_weld;
 mod scene;
 pub use external::{ExternalWeld, WeldBackend};
+pub mod material;
 mod weld_dsl;
-// The material verbs live in mui-material, which depends on this crate; the
-// unit-test fixtures here still build with them, so the tests compile the
-// same file in (a dev-dependency would bring a second copy of these types).
-#[cfg(test)]
-#[path = "../../mui-material/src/verbs.rs"]
-mod material;
+pub use material::{Capture, CaptureError, CaptureLayer, Material, resize_capture};
 
 pub use mui_weld::{Channel as WeldChannel, Quality as WeldQuality, Weld, WeldCache};
 
@@ -63,11 +59,11 @@ pub use element::{
 pub use mui_geometry::CornerStyle;
 /// A [`Draw::stroke`]'s ends and corners, kurbo's own.
 pub use mui_geometry::kurbo::{Cap, Join};
+pub use mui_layout::motion::{Ease, Keys, Spring, curve};
 pub use mui_layout::{
     Align, Area, Frame, GridTrack, Id, Insets, Justify, Layout, Len, Limits, Match, Node, Pad, Pin,
     Px, Size, Spacing, SpacingScale, SpacingToken, Turn,
 };
-pub use mui_motion::{Ease, Keys, Spring, curve};
 pub use mui_style::{
     Color, Corner, Corners, Cursor, Elevation, Fill, Fit, Gradient, GradientKind, Image, Mix, Mode,
     Paint, Palette, Pigment, Radius, RasterSource, Role, Shadow, ShadowKind, Stroke, Style, Theme,
@@ -83,8 +79,7 @@ pub use scene::{
 /// Everything a scene file needs, including the spacing tokens as bare
 /// names: `.gap(M).pad(L)`.
 pub mod prelude {
-    #[cfg(test)]
-    pub use crate::material::Material;
+    pub use crate::material::{Capture, Material};
     pub use crate::{
         A11y, Align, Appear, Area, Axes, BorderAlign, BorderRamp, CanvasCache, Cap, Color, Corner,
         Cursor, Draw, Ease, El, Elevation, Fill, Fit, Font, Gradient, GridTrack, Id, Image, IntoEl,

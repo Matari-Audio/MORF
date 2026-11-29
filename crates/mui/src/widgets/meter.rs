@@ -1,7 +1,7 @@
 //! Level meters: one bar per channel on a decibel scale, a held peak per
 //! channel that the meter keeps itself, and zones that colour the level by
 //! how hot it is. A click clears the hold.
-use mui_material::prelude::*;
+use mui_scene::prelude::*;
 
 use crate::Ui;
 

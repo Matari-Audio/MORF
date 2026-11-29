@@ -584,7 +584,7 @@ pub struct Style {
     pub shells: Option<Vec<(Spacing, Fill)>>,
     /// Outline is the union of the children's outlines, filleted, instead
     /// of this node's own rectangle: a tab joined to its panel. See
-    /// `Material::union` in `mui-material`.
+    /// `Material::union` in `mui-scene`.
     pub union: Option<bool>,
     /// Pointer shape over the node; inherited by children that set none.
     pub cursor: Option<Cursor>,

@@ -2,7 +2,6 @@
 //!
 //! ```
 //! use mui_scene::prelude::*;
-//! use mui_material::Material;
 //! let card = col([text("Cutoff"), text("1.2 kHz").fill(Role::Dim)])
 //!     .gap(S)
 //!     .pad(M)
@@ -14,8 +13,8 @@ use crate::{Cursor, Elevation, Fill, Fit, Image, Mix, Radius, Shadow, Stroke, St
 use mui_geometry::CornerStyle;
 use mui_geometry::kurbo::{Cap, Join};
 use mui_geometry::{Path, Point, Vec2};
+use mui_layout::motion::Spring;
 use mui_layout::{Id, Node, Px, Size, Spacing};
-use mui_motion::Spring;
 use mui_text::{Axes, Weight};
 use std::sync::{Arc, Mutex};
 
@@ -333,13 +332,12 @@ impl PartialEq for StateStyle {
 }
 
 /// What a child does to its parent's outline instead of painting itself.
-/// `mui_material::Material::union` is the third boolean, and the only one that reads every
+/// [`Material::union`](crate::Material::union) is the third boolean, and the only one that reads every
 /// child at once, so it stays a flag on the parent's style.
 ///
 /// ```
 /// use mui_scene::prelude::*;
 /// # use mui_scene::Carve;
-/// use mui_material::Material;
 /// let ring = stack![].square(64.).pill().fill(Role::Primary).cut(block(40., 40.).pill());
 /// assert_eq!(ring.children()[0].payload().carve, Some(Carve::Cut));
 /// ```
@@ -446,7 +444,7 @@ pub struct Element {
     /// Looks declared for interaction states, applied in order by the
     /// runtime before the tree is resolved. See [`Styled::on`].
     pub states: Vec<(State, StateStyle)>,
-    /// Set on a child pushed by `Material::cut` or `Material::keep` (mui-material): the
+    /// Set on a child pushed by [`Material::cut`](crate::Material::cut) or [`Material::keep`](crate::Material::keep): the
     /// child shapes its parent's outline instead of painting itself.
     pub carve: Option<Carve>,
     pub bend: f64,
@@ -691,7 +689,7 @@ impl Element {
     /// A row whose text children share one baseline. See [`Styled::baseline`].
     pub const BASELINE: u16 = 1 << 4;
     /// Square every child's corners when resolved. See
-    /// `mui_material::Material::segmented`.
+    /// [`Material::segmented`](crate::Material::segmented).
     pub const SEGMENTED: u16 = 1 << 5;
     /// Exclude this immediate child from its parent's weld, not from layout.
     pub const WELD_EXCLUDED: u16 = 1 << 6;
@@ -1236,7 +1234,7 @@ pub trait Styled: Paints {
     /// weld. The backend is the host's choice: see
     /// [`SceneSpec::weld_backend`](crate::SceneSpec::weld_backend). For a
     /// shared vector outline that leaves each child's paint alone, see
-    /// `mui_material::Material::union`.
+    /// [`Material::union`](crate::Material::union).
     ///
     /// ```
     /// use mui_scene::prelude::*;

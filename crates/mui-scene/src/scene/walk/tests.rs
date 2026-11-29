@@ -826,9 +826,10 @@ fn retained(spec: &SceneSpec, text: &mut TextState, prev: Option<&ResolvedScene>
         text,
         &mut crate::WeldCache::default(),
         &mut |_, _, f| f,
-        prev,
+        prev.map(super::super::PrevScene::Borrowed),
     )
     .unwrap()
+    .0
 }
 
 /// A reused memo is copied, not walked: its canvas is not drawn again,
@@ -980,4 +981,193 @@ fn a_turn_rotates_paint_a_quarter_and_composes_with_rotation() {
     .unwrap();
     let t = fill(&undone);
     assert!((t.as_coeffs()[0] - 1.).abs() < 1e-12 && t.as_coeffs()[1].abs() < 1e-12);
+}
+
+/// Differential Retention-Soundness Oracle for live in-place span splicing:
+/// mutates a multi-node tree through steady reuse, same-length edits,
+/// length-changing edits (grow/shrink via `Vec::splice`), shifted/scrolled
+/// reuse, and reordered memo spans, asserting every `resolve_in_place` frame
+/// matches a fresh-from-scratch `resolve` down to every `Painted` entry and
+/// `ResolvedSurface` while advancing `revision()` and avoiding re-walking
+/// retained sibling canvases.
+#[test]
+fn differential_inplace_span_splicing_soundness_oracle() {
+    static FONT: std::sync::LazyLock<Font> = std::sync::LazyLock::new(super::super::font);
+    let left_draws = draws();
+    let right_draws = draws();
+
+    let build = |middle_role: Role,
+                 middle_label: &str,
+                 extra_layers: bool,
+                 lead_w: f64,
+                 swapped: bool,
+                 reused: bool| {
+        let ld = left_draws.clone();
+        let mut left = col([
+            block(36., 18.)
+                .fill(Role::Primary)
+                .radius(4.)
+                .id("left.box"),
+            text("left-static").id("left.txt"),
+            canvas(move |s| {
+                ld.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                vec![crate::Draw::fill(
+                    Path::polyline([Point::ZERO, Point::new(s.width, s.height)], true),
+                    Role::Ink,
+                )]
+            })
+            .size(12., 12.)
+            .id("left.cv"),
+        ])
+        .fill(Role::Surface)
+        .radius(6.)
+        .clip()
+        .id("left");
+        left.payload_mut().extras_mut().memo = Some(crate::Memo { id: 101, reused });
+
+        let mut mid_box = block(44., 18.).fill(middle_role).radius(4.).id("mid.box");
+        if extra_layers {
+            mid_box = mid_box.stroke(Role::Ink).stroke_width(2.);
+        }
+        let middle = col([mid_box, text(middle_label).id("mid.txt")])
+            .fill(Role::Raised)
+            .id("mid");
+
+        let rd = right_draws.clone();
+        let mut right = col([
+            block(32., 18.)
+                .fill(Role::Secondary)
+                .radius(4.)
+                .id("right.box"),
+            text("right-static").id("right.txt"),
+            canvas(move |s| {
+                rd.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                vec![crate::Draw::fill(
+                    Path::polyline([Point::ZERO, Point::new(s.width, s.height)], true),
+                    Role::Ink,
+                )]
+            })
+            .size(12., 12.)
+            .id("right.cv"),
+        ])
+        .fill(Role::Surface)
+        .radius(6.)
+        .clip()
+        .id("right");
+        right.payload_mut().extras_mut().memo = Some(crate::Memo { id: 102, reused });
+
+        let lead = block(lead_w, 12.).fill(Role::Raised).id("lead");
+        let children = if swapped {
+            vec![lead, right, middle, left]
+        } else {
+            vec![lead, left, middle, right]
+        };
+        let mut spec = SceneSpec::new(row(children).gap(6.).align(Align::Start).id("root"))
+            .offered(Size::new(360., 120.));
+        spec.font = Some(FONT.clone());
+        spec
+    };
+
+    let mut resolver = Resolver::default();
+    let mut prev: Option<ResolvedScene> = None;
+    let mut last_rev = 0u64;
+
+    // Step 0: Cold build.
+    let spec0 = build(Role::Primary, "v0", false, 10., false, false);
+    let (scene0, _) = resolver
+        .resolve_in_place(&spec0, &mut |_, _, f| f, &mut prev)
+        .unwrap();
+    let fresh0 = resolve(&build(Role::Primary, "v0", false, 10., false, false)).unwrap();
+    assert_eq!(scene0.paint, fresh0.paint);
+    assert!(scene0.revision() > last_rev);
+    last_rev = scene0.revision();
+    let steady_paint_ptr = scene0.paint.as_ptr();
+    assert_eq!((count(&left_draws), count(&right_draws)), (2, 2));
+    prev = Some(scene0);
+
+    // Step 1: Steady frame (zero-move in-place reuse: buffer pointer stays in place).
+    let spec1 = build(Role::Primary, "v0", false, 10., false, true);
+    let (scene1, hit_unchanged) = resolver
+        .resolve_in_place(&spec1, &mut |_, _, f| f, &mut prev)
+        .unwrap();
+    assert!(prev.is_none());
+    assert!(hit_unchanged, "steady frame hit geometry must be unchanged");
+    assert_eq!(
+        scene1.paint.as_ptr(),
+        steady_paint_ptr,
+        "steady frame splices in place without reallocating paint buffer"
+    );
+    assert!(scene1.revision() > last_rev);
+    last_rev = scene1.revision();
+    let fresh1 = resolve(&build(Role::Primary, "v0", false, 10., false, false)).unwrap();
+    assert_eq!(scene1.paint, fresh1.paint);
+    assert_eq!(
+        scene1.surfaces().collect::<Vec<_>>(),
+        fresh1.surfaces().collect::<Vec<_>>()
+    );
+    // Retained canvases were NOT re-drawn by resolve_in_place (only by fresh1).
+    assert_eq!((count(&left_draws), count(&right_draws)), (3, 3));
+    prev = Some(scene1);
+
+    // Step 2: Same-length mutation in middle node (fill + label text).
+    let spec2 = build(Role::Secondary, "v1", false, 10., false, true);
+    let (scene2, _) = resolver
+        .resolve_in_place(&spec2, &mut |_, _, f| f, &mut prev)
+        .unwrap();
+    assert!(scene2.revision() > last_rev);
+    last_rev = scene2.revision();
+    let fresh2 = resolve(&build(Role::Secondary, "v1", false, 10., false, false)).unwrap();
+    assert_eq!(scene2.paint, fresh2.paint);
+    assert_eq!(
+        scene2.surfaces().collect::<Vec<_>>(),
+        fresh2.surfaces().collect::<Vec<_>>()
+    );
+    assert_eq!((count(&left_draws), count(&right_draws)), (4, 4));
+    prev = Some(scene2);
+
+    // Step 3: Length-changing mutation (middle gains a stroke -> Vec::splice grow).
+    let spec3 = build(Role::Secondary, "v2", true, 10., false, true);
+    let (scene3, _) = resolver
+        .resolve_in_place(&spec3, &mut |_, _, f| f, &mut prev)
+        .unwrap();
+    assert!(scene3.revision() > last_rev);
+    last_rev = scene3.revision();
+    let fresh3 = resolve(&build(Role::Secondary, "v2", true, 10., false, false)).unwrap();
+    assert_eq!(scene3.paint, fresh3.paint);
+    assert_eq!(
+        scene3.surfaces().collect::<Vec<_>>(),
+        fresh3.surfaces().collect::<Vec<_>>()
+    );
+    assert_eq!((count(&left_draws), count(&right_draws)), (5, 5));
+    prev = Some(scene3);
+
+    // Step 4: Shifted reuse + length shrink (lead widens by 16px, stroke removed).
+    let spec4 = build(Role::Primary, "v3", false, 26., false, true);
+    let (scene4, hit_unchanged4) = resolver
+        .resolve_in_place(&spec4, &mut |_, _, f| f, &mut prev)
+        .unwrap();
+    assert!(!hit_unchanged4, "shifted subtrees changed hit geometry");
+    assert!(scene4.revision() > last_rev);
+    last_rev = scene4.revision();
+    let fresh4 = resolve(&build(Role::Primary, "v3", false, 26., false, false)).unwrap();
+    assert_eq!(scene4.paint, fresh4.paint);
+    assert_eq!(
+        scene4.surfaces().collect::<Vec<_>>(),
+        fresh4.surfaces().collect::<Vec<_>>()
+    );
+    assert_eq!((count(&left_draws), count(&right_draws)), (6, 6));
+    prev = Some(scene4);
+
+    // Step 5: Non-monotonic reordered memos (left and right swapped).
+    let spec5 = build(Role::Primary, "v3", false, 26., true, true);
+    let (scene5, _) = resolver
+        .resolve_in_place(&spec5, &mut |_, _, f| f, &mut prev)
+        .unwrap();
+    assert!(scene5.revision() > last_rev);
+    let fresh5 = resolve(&build(Role::Primary, "v3", false, 26., true, false)).unwrap();
+    assert_eq!(scene5.paint, fresh5.paint);
+    assert_eq!(
+        scene5.surfaces().collect::<Vec<_>>(),
+        fresh5.surfaces().collect::<Vec<_>>()
+    );
 }

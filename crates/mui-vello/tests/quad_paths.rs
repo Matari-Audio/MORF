@@ -12,7 +12,6 @@
 mod quad_support;
 use quad_support::*;
 
-use mui_material::Material;
 use mui_scene::prelude::*;
 use mui_scene::{Cap, Font, Join, ResolvedScene, ShadowKind};
 use mui_vello::kurbo::Affine;

@@ -351,6 +351,36 @@ impl ResolvedSurface {
     pub fn placed(&self) -> Path {
         placed(&self.path, self.offset)
     }
+    /// Whether this surface exposes the exact same pointer hit geometry as
+    /// `other`, comparing shared path `Arc`s by pointer before value equality.
+    pub fn same_hit_geometry(&self, other: &Self) -> bool {
+        fn same_paths<'p>(
+            a: impl ExactSizeIterator<Item = &'p Arc<Path>>,
+            mut b: impl ExactSizeIterator<Item = &'p Arc<Path>>,
+        ) -> bool {
+            a.len() == b.len() && a.zip(&mut b).all(|(a, b)| same(a, b))
+        }
+        let a_clips = self.clip_paths().unwrap_or(&[]);
+        let b_clips = other.clip_paths().unwrap_or(&[]);
+        self.key == other.key
+            && self.disabled == other.disabled
+            && self.pointer_states == other.pointer_states
+            && same(&self.path, &other.path)
+            && self.offset == other.offset
+            && self.transform == other.transform
+            && self.clip == other.clip
+            && same_paths(a_clips.iter().map(|c| &c.0), b_clips.iter().map(|c| &c.0))
+            && a_clips.iter().map(|c| c.1).eq(b_clips.iter().map(|c| c.1))
+            && self
+                .hits
+                .iter()
+                .map(|h| &h.0)
+                .eq(other.hits.iter().map(|h| &h.0))
+            && same_paths(
+                self.hits.iter().map(|h| &h.1),
+                other.hits.iter().map(|h| &h.1),
+            )
+    }
 }
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);

@@ -46,7 +46,7 @@ fn frame(ui: &mut Ui, root: El) -> Vec<mui_scene::Painted> {
 
 /// The `headless` example's scene: a shell welded to a panel.
 fn headless() -> Vec<mui_scene::Painted> {
-    use mui_material::prelude::*;
+    use mui_scene::prelude::*;
     let control = |id: &str| block(28.0, 28.0).pill().fill(Role::Primary).id(id);
     let tab = col([control("plus"), control("phase"), control("warp")])
         .gap(10.0)
