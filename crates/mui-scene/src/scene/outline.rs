@@ -585,7 +585,11 @@ impl Walk<'_> {
             let child_first = child_at + 1;
             let f = self.tree.frames[child_at];
             at += self.tree.sizes[at];
-            if c.payload().carve.is_some() || f.size.width <= 0.0 || f.size.height <= 0.0 {
+            if c.payload().carve.is_some()
+                || c.payload().has(crate::Element::WELD_EXCLUDED)
+                || f.size.width <= 0.0
+                || f.size.height <= 0.0
+            {
                 continue;
             }
             // The weld is made in scene space, and the cache localises it.
@@ -768,7 +772,8 @@ mod tests {
         // the weld. The old frame-only union produced a sharp (0, 0) corner.
         let root = row([block(20., 20.).radius(8.)])
             .radius(0.)
-            .union(Role::Surface)
+            .weld()
+            .fill(Role::Surface)
             .id("weld");
         let s = resolve(&SceneSpec::new(root).offered(Size::new(20., 20.))).unwrap();
         let points = s
@@ -789,7 +794,8 @@ mod tests {
         let base = SceneSpec::new(
             row([block(20., 20.).radius(6.), block(18., 24.).radius(8.)])
                 .radius(0.)
-                .union(Role::Surface),
+                .weld()
+                .fill(Role::Surface),
         );
         let mut text = TextState::default();
         text.resolve(&base).unwrap();
@@ -847,7 +853,8 @@ mod tests {
             });
             SceneSpec::new(
                 row([child, block(20., 20.)])
-                    .union(Role::Surface)
+                    .weld()
+                    .fill(Role::Surface)
                     .id("weld"),
             )
             .offered(Size::new(60., 20.))
@@ -874,7 +881,8 @@ mod tests {
         let spec = |child: El| {
             SceneSpec::new(
                 row([child, block(20., 20.)])
-                    .union(Role::Surface)
+                    .weld()
+                    .fill(Role::Surface)
                     .id("weld"),
             )
             .offered(Size::new(60., 20.))
@@ -902,7 +910,8 @@ mod tests {
             SceneSpec::new(
                 row([block(40., 20.), block(20., 20.)])
                     .radius(r)
-                    .union(Role::Surface)
+                    .weld()
+                    .fill(Role::Surface)
                     .id("weld"),
             )
             .offered(Size::new(60., 20.))
@@ -934,7 +943,8 @@ mod tests {
                 .cut(block(8., 8.).center());
             let weld = col([tab, body])
                 .align(Align::Start)
-                .union(Role::Surface)
+                .weld()
+                .fill(Role::Surface)
                 .stroke(Role::Dim)
                 .shell(3., Role::Raised)
                 .id("weld");
@@ -963,7 +973,8 @@ mod tests {
     #[test]
     fn weld_ignores_zero_area_children() {
         let root = row([block(0., 20.), block(20., 20.)])
-            .union(Role::Surface)
+            .weld()
+            .fill(Role::Surface)
             .id("weld");
         let s = resolve(&SceneSpec::new(root).offered(Size::new(20., 20.))).unwrap();
         assert!(!s.surface("weld").unwrap().path.commands.is_empty());
@@ -1034,7 +1045,8 @@ mod tests {
             .align(Align::Start)
             .gap(Spacing::Px(0.0))
             .w(pct(100.))
-            .union(Role::Surface)
+            .weld()
+            .fill(Role::Surface)
             .stroke(Role::Dim)
             .stroke_width(1.5)
             .radius(20.)

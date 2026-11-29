@@ -81,12 +81,10 @@ impl Lab {
             ),
             row![a, b]
                 .gap(25.)
-                .weld(
-                    self.policy
+                .welding(|w| *w = self.policy
                         .reach(if self.crisp { 0. } else { 45. })
-                        .blend(95.)
-                        .morph(self.morph)
-                )
+                        .melt(95.)
+                        .morph(self.morph))
                 .id("join")
         ]
         .gap(L)

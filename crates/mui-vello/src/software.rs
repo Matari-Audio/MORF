@@ -692,7 +692,8 @@ mod tests {
                 block(20., 20.).fill(Role::Primary),
                 block(20., 20.).fill(Role::Primary),
             ]
-            .weld(Weld::all().reach(4.).blend(4.))
+            .melt(4.)
+            .bridge(4.)
         };
         let mut ui = mui::Ui::default().gpu_welding();
         let mut renderer = Renderer::new((80, 40)).unwrap();

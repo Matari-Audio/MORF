@@ -469,7 +469,8 @@ fn a_welded_drop_shadow_follows_the_rounded_outline_at_its_cutout() {
     let welded = resolve(&spec(
         row([block(40., 40.).radius(0.), block(40., 40.).radius(0.)])
             .gap(0.)
-            .union(Color::srgb(1., 1., 1.))
+            .weld()
+            .fill(Color::srgb(1., 1., 1.))
             .radius(18.)
             .shadow(shadow.clone())
             .id("rounded"),
@@ -516,7 +517,8 @@ fn a_welded_drop_shadow_follows_the_rounded_outline_at_its_cutout() {
 #[test]
 fn a_welded_shadow_blurs() {
     let root = row([block(20., 20.).id("a"), block(20., 40.).id("b")])
-        .union(Role::Surface)
+        .weld()
+        .fill(Role::Surface)
         .shadow(Shadow::soft(12.))
         .id("weld");
     let spec = SceneSpec::new(root).offered(Size::new(40., 40.));

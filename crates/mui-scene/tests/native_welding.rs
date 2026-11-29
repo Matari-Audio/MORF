@@ -19,7 +19,8 @@ fn tree() -> El {
             .id("b")
     ]
     .gap(20.)
-    .weld(Weld::all().reach(30.))
+    .melt(32.)
+    .bridge(30.)
     .id("join")
 }
 #[test]
@@ -73,7 +74,9 @@ fn changing_union_is_not_misrepresented_as_a_clip_rectangle() {
 }
 #[test]
 fn fourth_source_is_rejected_not_cpu_baked() {
-    let root = row((0..4).map(|_| block(20., 20.).fill(Role::Primary))).weld(Weld::all());
+    let root = row((0..4).map(|_| block(20., 20.).fill(Role::Primary)))
+        .melt(32.)
+        .bridge(16.);
     assert!(matches!(
         resolve(&gpu(root)),
         Err(SceneError::UnsupportedWeld(m)) if m.starts_with("analytic GPU weld requires at most three")

@@ -526,7 +526,8 @@ fn a_kept_target_matches_a_whole_redraw_as_textures_change() {
     let root = stack![
         row![plate("a"), plate("b")]
             .gap(12.)
-            .weld(Weld::all().reach(20.).blend(40.))
+            .melt(40.)
+            .bridge(20.)
             .id("join")
             .at(20., 20.),
         block(60., 40.)

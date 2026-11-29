@@ -280,7 +280,8 @@ fn vector_weld_is_partitioned_after_the_union() {
         stack![].w(100.).h(120.).id("b")
     ]
     .align(Align::Center)
-    .union(Role::Surface)
+    .weld()
+    .fill(Role::Surface)
     .radius((0., 0.))
     .inside(2.)
     .w(200.)

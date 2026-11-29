@@ -623,7 +623,8 @@ mod tests {
     #[test]
     fn internal_divider_shares_the_outer_border_material_and_width() {
         let object = col([block(200., 60.), block(200., 60.).id("lower")])
-            .union(Role::Surface)
+            .weld()
+            .fill(Role::Surface)
             .radius(12.)
             .border_ramp(
                 BorderRamp::horizontal((Role::Primary, 4.), (Role::Dim, 1.))
@@ -666,10 +667,11 @@ mod tests {
         let tab = block(32., 36.).radius((0., 0.)).id("tab");
         let plate = row![tab, block(180., 140.).radius((0., 0.))]
             .align(Align::Center)
-            .union(Fill::None)
+            .weld()
             .radius((0., 0.));
         let object = col([plate])
-            .union(Role::Surface)
+            .weld()
+            .fill(Role::Surface)
             .radius((12., 10.))
             .border_ramp(
                 BorderRamp::horizontal((Role::Primary, 4.), (Role::Dim, 1.)).tabs([Id::of("tab")]),

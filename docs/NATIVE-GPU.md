@@ -58,14 +58,14 @@ draws its frame on the CPU too.
 
 `Ui::gpu_welding()` selects the analytic backend for material welds; without
 a `Ui`, `SceneSpec::weld_backend(WeldBackend::AnalyticGpu)` does. The backend
-is the host's choice for the whole scene, not a per-node one. The vector `.union(fill)` outline is a separate operation. No renderer is swapped
+is the host's choice for the whole scene, not a per-node one. The exact `.weld()` outline is a separate operation. No renderer is swapped
 on a frame-by-frame basis.
 
 ```rust,ignore
 let mut ui = Ui::new(theme).gpu_welding();
 let plates = row![a, b]
     .gap(8.)
-    .weld(Weld::all().reach(24.).blend(72.).morph(progress))
+    .melt(72.).bridge(24.).weld_progress(progress)
     .id("joined-plates");
 // Initial resolve with the real host's size/scale/input...
 

@@ -17,7 +17,8 @@ pub fn fixture(scale: f64) -> mui_scene::ResolvedScene {
         plate("b", Color::oklcha(0.65, 0.2, 260., 0.8), 8.)
     ]
     .gap(20.)
-    .weld(Weld::all().reach(35.).blend(80.))
+    .melt(80.)
+    .bridge(35.)
     .id("join")
     .at(16., 26.);
     let root = stack![

@@ -62,7 +62,8 @@ fn headless() -> Vec<mui_scene::Painted> {
     let root = col([tab, panel])
         .align(Align::Start)
         .id("root")
-        .union(Role::Surface);
+        .weld()
+        .fill(Role::Surface);
     let spec = SceneSpec::new(root).font(hack());
     resolve(&spec).expect("scene resolves").paint
 }

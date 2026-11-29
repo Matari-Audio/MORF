@@ -69,11 +69,11 @@ pub mod prelude {
     pub use mui_scene::prelude::{
         A11y, Align, Appear, Area, Axes, BorderAlign, BorderRamp, CanvasCache, Cap, Color, Corner,
         CornerStyle, Cursor, Draw, Ease, El, Elevation, Fill, Fit, Font, Gradient, GridTrack, Id,
-        Image, IntoEl, Join, Justify, Keys, L, Len, M, Match, Mix, Paints, Path, Pin, Point,
+        Image, IntoEl, Join, Justify, Keys, L, Len, Look, M, Match, Mix, Paints, Path, Pin, Point,
         Radius, Resolver, Role, S, SceneSpec, Shadow, ShapeLayout, Size, Spacing, State, Style,
-        Styled, TextAlign, Theme, Turn, Weight, Weld, WeldBackend, WeldChannel, WeldQuality, Xl,
-        Xs, bar, block, body, canvas, canvas_keyed, caption, clamp, col, cq, fits, grid, icon, pct,
-        resolve, row, spacer, stack, step, sym, text, title, weld,
+        Styled, TextAlign, Theme, Turn, Weight, WeldBackend, WeldQuality, Xl, Xs, bar, block, body,
+        canvas, canvas_keyed, caption, clamp, col, cq, fits, grid, icon, pct, resolve, row, spacer,
+        stack, step, sym, text, title,
     };
     pub use mui_scene::{Capture, Material};
     pub use mui_scene::{Corners, Mode, Palette, Pigment, SpacingToken, Spring};

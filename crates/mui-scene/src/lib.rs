@@ -45,7 +45,6 @@ mod material_weld;
 mod scene;
 pub use external::{ExternalWeld, WeldBackend};
 pub mod material;
-mod weld_dsl;
 pub use material::{Capture, CaptureError, CaptureLayer, Material, resize_capture};
 
 pub use mui_weld::{Channel as WeldChannel, Quality as WeldQuality, Weld, WeldCache};
@@ -65,9 +64,9 @@ pub use mui_layout::{
     Px, Size, Spacing, SpacingScale, SpacingToken, Turn,
 };
 pub use mui_style::{
-    Color, Corner, Corners, Cursor, Elevation, Fill, Fit, Gradient, GradientKind, Image, Mix, Mode,
-    Paint, Palette, Pigment, Radius, RasterSource, Role, Shadow, ShadowKind, Stroke, Style, Theme,
-    TypeScale, Vector, VectorCommand,
+    Color, Corner, Corners, Cursor, Elevation, Fill, Fit, Gradient, GradientKind, Image, Look, Mix,
+    Mode, Paint, Palette, Pigment, Radius, RasterSource, Role, Shadow, ShadowKind, Stroke, Style,
+    Theme, TypeScale, Vector, VectorCommand,
 };
 pub use mui_text::{Axes, Font, Weight};
 pub use scene::bar;
@@ -83,10 +82,10 @@ pub mod prelude {
     pub use crate::{
         A11y, Align, Appear, Area, Axes, BorderAlign, BorderRamp, CanvasCache, Cap, Color, Corner,
         Cursor, Draw, Ease, El, Elevation, Fill, Fit, Font, Gradient, GridTrack, Id, Image, IntoEl,
-        Join, Justify, Keys, Len, Match, Mix, Paints, Pin, Radius, Resolver, Role, SceneSpec,
-        Shadow, ShapeLayout, Size, State, Style, Styled, TextAlign, Theme, Turn, Weight, Weld,
-        WeldBackend, WeldChannel, WeldQuality, bar, block, body, canvas, canvas_keyed, caption,
-        col, fits, grid, icon, resolve, row, spacer, stack, text, title, weld,
+        Join, Justify, Keys, Len, Look, Match, Mix, Paints, Pin, Radius, Resolver, Role, SceneSpec,
+        Shadow, ShapeLayout, Size, State, Style, Styled, TextAlign, Theme, Turn, Weight,
+        WeldBackend, WeldQuality, bar, block, body, canvas, canvas_keyed, caption, col, fits, grid,
+        icon, resolve, row, spacer, stack, text, title,
     };
     pub use mui_geometry::{CornerStyle, Path, Point};
     pub use mui_layout::Spacing;

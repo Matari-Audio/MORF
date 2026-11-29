@@ -651,6 +651,12 @@ impl Palette {
     }
 
     /// A panel, a card, a dialog: a region lifted off the window.
+    /// `n` depth steps from `under`, the way [`Self::layer`] steps from the
+    /// ground: lighter on a dark ground, darker on a light one.
+    pub fn lift(&self, under: Color, n: i32) -> Color {
+        under.lighten(self.step * n as f32 * self.mode.sign())
+    }
+
     pub fn surface(&self) -> Color {
         self.layer(1)
     }

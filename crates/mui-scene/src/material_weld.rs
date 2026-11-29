@@ -85,12 +85,12 @@ pub(crate) fn check_plate(n: &El, nested: bool) -> Result<(), SceneError> {
     let s = &n.payload().style;
     if nested && crate::element::rotation_of(n).is_some_and(|a| a % std::f64::consts::TAU != 0.) {
         return Err(SceneError::UnsupportedWeld(
-            "per-member rotation; rotate the welded group or mark the member .unwelded()",
+            "per-member rotation; rotate the welded group or mark the member .apart()",
         ));
     }
     if nested && n.payload().extras().welding.is_some() {
         return Err(SceneError::UnsupportedWeld(
-            "nested material-weld members; mark the nested group .unwelded()",
+            "nested material-weld members; mark the nested group .apart()",
         ));
     }
     if !s.shells.as_deref().unwrap_or_default().is_empty()
