@@ -21,7 +21,9 @@ fn panel(progress: f64) -> El {
         .id("b");
     row![a, b]
         .gap(10.)
-        .weld(Weld::all().reach(20.).blend(70.).morph(progress))
+        .melt(70.)
+        .bridge(20.)
+        .weld_progress(progress)
         .id("rack")
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {

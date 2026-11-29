@@ -311,9 +311,11 @@ impl Default for Ui {
     }
 }
 impl Ui {
-    pub fn new(theme: Theme) -> Self {
+    /// A UI with `theme`, or a [`Look`](mui_scene::Look) preset:
+    /// `Ui::new(Look::StudioDark)`.
+    pub fn new(theme: impl Into<Theme>) -> Self {
         Self {
-            theme,
+            theme: theme.into(),
             motion_policy: MotionPolicy::default(),
             system_reduced_motion: false,
             snap_pointer: false,

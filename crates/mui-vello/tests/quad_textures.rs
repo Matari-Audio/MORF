@@ -30,7 +30,8 @@ fn welded(over: bool) -> ResolvedScene {
             .at(30., 20.),
         row![plate("a"), plate("b")]
             .gap(16.)
-            .weld(Weld::all().reach(24.).blend(60.))
+            .melt(60.)
+            .bridge(24.)
             .id("join")
             .at(40., 40.),
     ];

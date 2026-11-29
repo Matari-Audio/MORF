@@ -11,7 +11,8 @@ fn named_anchor_keeps_the_outline_and_emits_one_vector_border() {
             block(20., 40.)
         ]
         .gap(0.)
-        .union(Role::Surface)
+        .weld()
+        .fill(Role::Surface)
         .radius(12.)
         .id("card");
         let plain = resolve(&SceneSpec::new(root.clone())).unwrap();

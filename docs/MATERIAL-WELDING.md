@@ -6,30 +6,39 @@ keeps its layout slot, id, text, descendants and accessible role. Only the
 plates' own fill and border paint are replaced. Every `rust` block here is
 compiled and run by `cargo test -p mui --doc`.
 
-## Weld, union or segmented
+## One verb: `.weld()`
 
 | you want | write |
 |---|---|
-| one outline, each child keeps its own paint | `.union(fill)` |
+| one outline, each child keeps its own paint | `.weld()` |
+| the same, painted with one fill | `.weld().fill(Role::Surface)` |
 | controls butted into a strip with square inner seams | `.segmented()` |
-| one outline and one blended material | `weld![a, b]` or `.weld(Weld::all())` |
+| one outline and one blended material | `.melt(32.)` |
+| blend only the fills / only the borders | `.melt_fill(32.)` / `.melt_border(32.)` |
+| join plates across a gap | `.bridge(16.)` (with or without `.melt`) |
+| animate the join | `.weld_progress(t)` |
+| keep one child out | `.apart()` on that child |
 
-`weld![..]` puts its children in a `stack`. To arrange the plates, put
-`.weld(..)` on a `row!`, `col!` or `grid!` instead.
+`.weld()` is exact geometry: a boolean union filleted with the child radius
+outside and `theme.corners.concave` inside. `.melt(..)`, `.bridge(..)` and
+`.weld_progress(..)` switch the group to the field weld, which also joins the
+shape and blends paint across the seam. Every call configures the same weld.
 
 ```rust
 use mui::prelude::*;
 
 let plate = |id: &str, role: Role| block(80.0, 56.0).radius(16).fill(role).stroke(Role::Ink).id(id);
 
-// Default: blend fills and borders.
-let a = weld![plate("a", Role::Primary), plate("b", Role::Secondary)];
+// One shape, each plate keeps its paint.
+let a = row![plate("a", Role::Primary), plate("b", Role::Secondary)].weld();
 // Blend fills, keep each plate's own border.
-let b = weld![Weld::shape(); plate("c", Role::Primary), plate("d", Role::Secondary)];
-// Laid out by a row, with the join tuned and half formed.
+let b = row![plate("c", Role::Primary), plate("d", Role::Secondary)].melt_fill(32.);
+// Joined across a gap and half formed.
 let c = row![plate("e", Role::Primary), plate("f", Role::Secondary)]
     .gap(20)
-    .weld(Weld::all().reach(24.0).blend(72.0).morph(0.5))
+    .melt(72.)
+    .bridge(24.)
+    .weld_progress(0.5)
     .id("join");
 
 let scene = resolve(&SceneSpec::new(col![a, b, c].gap(M))).unwrap();
@@ -38,27 +47,20 @@ assert!(scene.surface("e").is_some(), "plates keep their ids");
 
 ## Policy
 
-`Weld` has two channels, each `WeldChannel::Blend`, `Keep` or `Omit`.
+The field weld has two channels, each `WeldChannel::Blend`, `Keep` or `Omit`.
+`.melt` blends both, `.melt_fill` and `.melt_border` one. `Keep` paints the
+original; `Omit` paints nothing for that channel and the plates still take
+input. For a channel policy the verbs do not cover, use
+`.welding(|w| w.fill = WeldChannel::Omit)`.
 
-| constructor | fill | border |
-|---|---|---|
-| `Weld::all()`, `Weld::default()` | blend | blend |
-| `Weld::shape()` | blend | keep each plate's |
-| `Weld::borders()` | keep each plate's | blend |
-| `Weld::off()` | keep | keep (no weld; removes one set earlier) |
+Three numbers, all in logical units except progress:
 
-`Keep` paints the original. `Omit` paints nothing for that channel; the
-plates still take input. Set channels directly with `.fill(..)` and
-`.border(..)`.
-
-Three numbers, all in logical units except `morph`:
-
-- `reach(units)`: the widest gap two facing plates bridge at full progress.
-  Default 16. `Weld::crisp()` or `.sharp()` sets it to 0: plates join only
-  where they touch, with no blob before contact.
-- `blend(units)`: how wide the material transition is. Default 32. It can
-  be wider than `reach`.
-- `morph(t)`: progress from 0 (separate plates) to 1 (fully welded), eased
+- `bridge(units)`: the widest gap two facing plates bridge at full progress.
+  Default 0 (crisp): plates join only where they touch, with no blob before
+  contact.
+- `melt(units)`: how wide the material transition is. It can be wider than
+  the bridge.
+- `weld_progress(t)`: from 0 (separate plates) to 1 (fully welded), eased
   with smoothstep. Drive it from a spring, a parameter or pointer distance.
   Out-of-range or non-finite values are an error.
 
@@ -72,17 +74,17 @@ else. These cases are rejected:
 <!-- coderabbit-ai-generated-section:v1:9707a2f75d73ec3e1ed7217661ea1dea7201ade1055e1e37f0cd5ac368c1a9ca -->
 
 - a shell, shadow or mask on a welded plate; put the effect on a wrapper
-  marked `.unwelded()`, or on the group. Keep plates that should join the
+  marked `.apart()`, or on the group. Keep plates that should join the
   weld outside that wrapper: plates inside it are excluded from the weld;
 
 <!-- /coderabbit-ai-generated:v1 -->
-- a nested weld among the members; mark the inner group `.unwelded()`;
+- a nested weld among the members; mark the inner group `.apart()`;
 - a rotation or opacity layer on one member; apply it to the whole group;
-- a `.union(..)`, custom `.outline(..)` or carve on the weld container;
+- a custom `.outline(..)` or carve on the weld container;
   carve a plate instead.
 
 Text, floats, sticky children, zero-area children and children marked
-`.unwelded()` are not plates. An unpainted spacer is not a plate unless the
+`.apart()` are not plates. An unpainted spacer is not a plate unless the
 group supplies a fill.
 
 ## Backends
@@ -115,7 +117,7 @@ let tree = || {
         block(80.0, 56.0).radius(16).fill(Role::Secondary).id("b"),
     ]
     .gap(20)
-    .weld(Weld::all().reach(30.0))
+    .melt(32.).bridge(30.)
     .id("join")
 };
 ui.frame(tree(), None, Input::default(), 1.0 / 60.0).unwrap();

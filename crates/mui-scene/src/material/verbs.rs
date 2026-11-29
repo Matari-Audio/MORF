@@ -1,16 +1,90 @@
 use crate::{BorderRamp, Carve, El, Element, Fill, Id, Spacing, Styled};
+use mui_weld::Channel as WeldChannel;
 
 /// Outline, surface and border-material verbs on an [`El`].
 pub trait Material: Styled {
-    /// Paint the union of the children's outlines as one filleted vector
-    /// shape. Only the outline is shared: each child keeps its own paint.
-    /// Shells, strokes, shadows, clips and `.inside(..)` follow the union.
-    /// To blend the children's paint across the seam instead, see
-    /// [`Styled::weld`](crate::Styled::weld).
-    fn union(mut self, f: impl Into<Fill>) -> Self {
-        let s = self.style_mut();
-        s.union = Some(true);
-        s.fill = Some(f.into());
+    /// Make the children one shape: their outlines are unioned, then
+    /// filleted. Each child's radius is its convex radius; this node's
+    /// radius is the concave one at every join. Hit area, clip, shells and
+    /// stroke follow the one outline.
+    ///
+    /// What is shared comes from this node: its `.fill(..)` paints the whole
+    /// shape and its `.stroke(..)` is one border along it. A child keeps its
+    /// own fill; [`Role::Lift`](crate::Role::Lift) steps it above the shape.
+    /// A child that is [`apart`](crate::Styled::apart) stays out.
+    ///
+    /// ```
+    /// use mui_scene::prelude::*;
+    /// let tab = col![block(60., 24.), block(160., 40.)].weld().fill(Role::Surface);
+    /// assert_eq!(tab.payload().style.union, Some(true));
+    /// ```
+    fn weld(mut self) -> Self {
+        // A melt already makes one shape, from its field.
+        if self.element_mut().extras().welding.is_none() {
+            self.style_mut().union = Some(true);
+        }
+        self
+    }
+    /// Melt the children's fills and borders into each other across their
+    /// seams, over `s`.
+    /// Implies [`weld`](Material::weld).
+    fn melt(self, s: impl Into<f64>) -> Self {
+        let s = s.into();
+        self.welding(|w| {
+            w.fill = WeldChannel::Blend;
+            w.border = WeldChannel::Blend;
+            w.blend = s;
+        })
+    }
+    /// Melt only the fills across the seams; borders stay each child's own.
+    fn melt_fill(self, s: impl Into<f64>) -> Self {
+        let s = s.into();
+        self.welding(|w| {
+            w.fill = WeldChannel::Blend;
+            w.blend = s;
+        })
+    }
+    /// Melt only the borders across the seams; fills stay each child's own.
+    fn melt_border(self, s: impl Into<f64>) -> Self {
+        let s = s.into();
+        self.welding(|w| {
+            w.border = WeldChannel::Blend;
+            w.blend = s;
+        })
+    }
+    /// Join children up to `s` apart, not only those that touch. Blends
+    /// fills and borders unless a `melt_*` chose one channel.
+    fn bridge(self, s: impl Into<f64>) -> Self {
+        let s = s.into();
+        self.welding(|w| {
+            if w.is_off() {
+                w.fill = WeldChannel::Blend;
+                w.border = WeldChannel::Blend;
+            }
+            w.reach = s;
+        })
+    }
+    /// How far a melt or bridge has formed, 0 to 1: animate it to grow or
+    /// split the joins.
+    fn weld_progress(self, p: f64) -> Self {
+        self.welding(|w| {
+            if w.is_off() {
+                w.fill = WeldChannel::Blend;
+                w.border = WeldChannel::Blend;
+            }
+            w.progress = p;
+        })
+    }
+    #[doc(hidden)]
+    fn welding(mut self, f: impl FnOnce(&mut mui_weld::Weld)) -> Self {
+        let slot = &mut self.element_mut().extras_mut().welding;
+        f(slot.get_or_insert(mui_weld::Weld::off().reach(0.0)));
+        // Nothing shared is no weld at all.
+        if slot.is_some_and(|w| w.is_off()) {
+            *slot = None;
+        }
+        // The field's shape replaces the exact union.
+        self.style_mut().union = None;
         self
     }
     /// A ring `d` inside the previous outline, painted `f`. Stack them for

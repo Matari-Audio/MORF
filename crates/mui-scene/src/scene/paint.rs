@@ -607,7 +607,8 @@ mod tests {
     fn a_welded_zero_spread_drop_shadow_uses_the_final_contour() {
         let shadow = Shadow::soft(12.);
         let root = row([block(20., 20.).id("a"), block(20., 40.).id("b")])
-            .union(Role::Surface)
+            .weld()
+            .fill(Role::Surface)
             .radius(8.)
             .shadow(shadow.clone())
             .id("weld");
@@ -648,7 +649,8 @@ mod tests {
             ..Shadow::soft(12.)
         };
         let root = row([block(20., 20.).id("a"), block(20., 40.).id("b")])
-            .union(Role::Surface)
+            .weld()
+            .fill(Role::Surface)
             .shadow(shadow.clone())
             .id("weld");
         let s = resolve(&SceneSpec::new(root).offered(Size::new(40., 40.))).unwrap();
@@ -701,7 +703,8 @@ mod tests {
     #[test]
     fn welded_stroke_paints_after_child_fills() {
         let root = row([block(20., 20.).fill(Role::Primary).id("child")])
-            .union(Role::Surface)
+            .weld()
+            .fill(Role::Surface)
             .stroke(Role::Ink)
             .stroke_width(2.)
             .id("weld");

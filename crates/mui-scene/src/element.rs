@@ -1226,34 +1226,10 @@ pub trait Styled: Paints {
         self
     }
 
-    /// Material-weld immediate non-floating, non-excluded plate children:
-    /// their fills and borders blend into one image across the seams.
-    /// `Weld::default()` blends both, `Weld::shape()` keeps the borders,
-    /// `Weld::borders()` keeps the fills, `.morph(p)` and `.quality(q)` set
-    /// the progress and the raster budget, and `Weld::off()` removes the
-    /// weld. The backend is the host's choice: see
-    /// [`SceneSpec::weld_backend`](crate::SceneSpec::weld_backend). For a
-    /// shared vector outline that leaves each child's paint alone, see
-    /// [`Material::union`](crate::Material::union).
-    ///
-    /// ```
-    /// use mui_scene::prelude::*;
-    /// let pair = row![block(20., 20.), block(20., 20.)].weld(Weld::shape().morph(0.5));
-    /// assert!(pair.payload().extras().welding.is_some());
-    /// assert!(pair.weld(Weld::off()).payload().extras().welding.is_none());
-    /// ```
-    fn weld(mut self, weld: crate::Weld) -> Self {
-        let on = !weld.is_off();
-        match &mut self.element_mut().extras {
-            Some(x) if !on => x.welding = None,
-            _ if !on => {}
-            x => x.get_or_insert_default().welding = Some(weld),
-        }
-        self
-    }
-    /// Keep this child independent from its immediate parent's weld. Text and
-    /// floating children are excluded automatically; layout is never removed.
-    fn unwelded(mut self) -> Self {
+    /// Keep this child out of its parent's [`weld`](crate::Material::weld):
+    /// it keeps its own outline and paint. Layout is unchanged. Text and
+    /// floating children are always apart.
+    fn apart(mut self) -> Self {
         self.element_mut().set(Element::WELD_EXCLUDED, true);
         self
     }

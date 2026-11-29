@@ -675,7 +675,8 @@ mod tests {
                     block(12., 12. + i as f64 / 4.),
                     text(format!("{tag}{i}")).id(format!("{tag}{i}")),
                 ])
-                .union(Role::Surface)
+                .weld()
+                .fill(Role::Surface)
             }))
         };
         let spec = |n, tag| {

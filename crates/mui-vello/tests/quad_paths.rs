@@ -76,7 +76,8 @@ fn union_body(scale: f64) -> ResolvedScene {
     ]
     .size(290., 180.)
     .radius(14.)
-    .union(Color::srgb(0.3, 0.33, 0.38))
+    .weld()
+    .fill(Color::srgb(0.3, 0.33, 0.38))
     .shell(4., rgba(0.9, 0.5, 0.2, 0.6))
     .stroke(Color::srgb(0.9, 0.9, 0.95))
     .stroke_width(1.5)

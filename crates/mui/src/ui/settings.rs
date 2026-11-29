@@ -23,7 +23,8 @@ impl Ui {
     }
     /// Resolve the next frame with `theme`: a light/dark switch, a new
     /// control size.
-    pub fn set_theme(&mut self, theme: Theme) {
+    pub fn set_theme(&mut self, theme: impl Into<Theme>) {
+        let theme = theme.into();
         if self.theme != theme {
             self.invalidate_retained();
         }
@@ -148,7 +149,7 @@ impl Ui {
         self.runs.set_fallbacks(self.fallback_fonts.clone());
         self
     }
-    /// Run `.weld(..)` / `weld!` on the analytic GPU backend: this `Ui`'s
+    /// Run `.melt(..)` / `.bridge(..)` welds on the analytic GPU backend: this `Ui`'s
     /// [`SceneSpec::weld_backend`](mui_scene::SceneSpec::weld_backend).
     pub fn gpu_welding(mut self) -> Self {
         self.invalidate_retained();

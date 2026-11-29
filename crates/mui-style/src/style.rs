@@ -32,6 +32,10 @@ pub enum Role {
     Field,
     /// An elevation step above `Surface`; negative sinks.
     Level(i32),
+    /// `n` depth steps above whatever this sits on; negative sinks. Nesting
+    /// builds the hierarchy by itself: a card on a panel on a window each
+    /// `Lift(1)` land on three different greys.
+    Lift(i32),
     Primary,
     Secondary,
     Tertiary,
@@ -51,6 +55,7 @@ impl Role {
             Self::Raised => p.raised(),
             Self::Field => p.field(),
             Self::Level(n) => p.layer(n),
+            Self::Lift(n) => p.lift(under, n),
             Self::Primary => p.primary(),
             Self::Secondary => p.secondary(),
             Self::Tertiary => p.tertiary(),

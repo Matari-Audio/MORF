@@ -33,7 +33,8 @@ fn spec() -> SceneSpec {
     let root = col([tab, panel])
         .align(Align::Start)
         .id("root")
-        .union(Role::Surface);
+        .weld()
+        .fill(Role::Surface);
     SceneSpec::new(root)
         .theme(Theme {
             corners: Corners {

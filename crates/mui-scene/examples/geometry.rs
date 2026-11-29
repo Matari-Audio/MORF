@@ -25,7 +25,8 @@ fn panel(i: usize) -> El {
     .id(format!("body{i}"));
     col([tab, body])
         .align(Align::Start)
-        .union(Role::Surface)
+        .weld()
+        .fill(Role::Surface)
         .stroke(Role::Dim)
         .stroke_width(1.5)
         .shell(3., Role::Raised)

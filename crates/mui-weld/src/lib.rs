@@ -72,7 +72,7 @@ impl Weld {
             quality: None,
         }
     }
-    /// No weld: every source keeps its own fill and border. `.weld(Weld::off())`
+    /// No weld: every source keeps its own fill and border.
     /// removes a weld set earlier.
     pub const fn off() -> Self {
         Self::all().fill(Channel::Keep).border(Channel::Keep)

@@ -43,7 +43,8 @@ fn a_transition_lands_between_the_two_fills_and_settles() {
 #[test]
 fn a_transitioning_weld_morph_springs_between_its_declarations() {
     let tree = |p: f64| {
-        mui_scene::weld![Weld::default().morph(p); block(20., 20.), block(20., 20.)]
+        stack![block(20., 20.), block(20., 20.)]
+            .welding(|w| *w = mui_scene::Weld::default().morph(p))
             .animate_with(Spring::new(0.3, 0.6))
             .id("w")
     };

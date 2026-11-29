@@ -154,7 +154,8 @@ fn a_welded_port_outline_can_own_the_same_surfaces() {
             .id("output"),
     ]
     .gap(0.)
-    .union(Role::Surface)
+    .weld()
+    .fill(Role::Surface)
     .radius((24., 16.))
     .surface_layout(8.)
     .border_ramp(
@@ -210,7 +211,8 @@ fn an_attached_footer_does_not_pull_panels_past_the_body_inset() {
     let root = col![body, block(24., 24.).align_self(Align::Center)]
         .gap(0.)
         .w(400.)
-        .union(Role::Surface)
+        .weld()
+        .fill(Role::Surface)
         .radius((24., 16.))
         .surface_layout(8.)
         .border_ramp(BorderRamp::horizontal((Role::Primary, 4.), (Role::Dim, 1.5)).over("body"));
@@ -250,7 +252,8 @@ fn stroked_weld() -> El {
         .id("module"),
     ]
     .gap(0.)
-    .union(Role::Surface)
+    .weld()
+    .fill(Role::Surface)
     .radius((16., 10.))
     .stroke(Role::Dim)
     .stroke_width(1.5)

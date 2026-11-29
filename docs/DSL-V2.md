@@ -140,19 +140,19 @@ core of the DSL.
 
 ### Weld and material
 
-One verb, options on the value:
+One verb family: `.weld()` for exact geometry, `.melt`/`.bridge`/`.weld_progress` for the field weld, `.apart()` to opt a child out. `union(fill)` became `.weld().fill(fill)`:
 
 | old | new |
 |---|---|
-| `.weld_with(w)` | `.weld(w)` |
-| `.weld_shape()` | `.weld(Weld::shape())` |
-| `.weld_borders()` | `.weld(Weld::borders())` |
-| `.weld_morph(p)` | `.weld(Weld::default().morph(p))` |
-| `.weld_quality(q)` | `.weld(Weld::default().quality(q))` |
-| `.without_weld()` | `.weld(Weld::off())` |
-| `.exclude_from_weld()` | `.unwelded()` |
-| `.gpu_weld(w)` / `.reference_weld(w)` | `.weld(w)` + `SceneSpec::weld_backend(WeldBackend::..)` |
-| `weld_morph![p; ..]` | `weld![Weld::default().morph(p); ..]` |
+| `.weld_with(w)` | `.melt(s)`, `.bridge(r)` |
+| `.weld_shape()` | `.melt_fill(s)` |
+| `.weld_borders()` | `.melt_border(s)` |
+| `.weld_morph(p)` | `.weld_progress(p)` |
+| `.weld_quality(q)` | `.welding(\|w\| w.quality = Some(q))` |
+| `.without_weld()` | omit the verb |
+| `.exclude_from_weld()` | `.apart()` |
+| `.gpu_weld(w)` / `.reference_weld(w)` | `.melt(..)` + `SceneSpec::weld_backend(WeldBackend::..)` |
+| `weld_morph![p; ..]` | `stack![..].melt(32.).weld_progress(p)` |
 
 Material/surface verbs (`union`, `join`, `cut`, `keep`, `join_border`,
 `inset_surface`, `inset_surface_of`, `surface_layout`, `shell`,
@@ -236,7 +236,7 @@ to the closure, so it cannot be typed twice. `bind_bool` exists for toggles.
 | `glide` callback key | `&Id` | the scene keys nodes by `Id` (a tree path is `Id::runtime("/0/2")`, inline, no allocation), so the key is handed over as stored; the interned `Arc<str>` per node is gone |
 | `resolve_scene_animated(spec, dt)` / `_retained` | `Resolver::resolve_after(&spec, glide, prev)` | the animated path needs the glide callback and the previous scene, not a `dt`; plain `Resolver::resolve` keeps its own previous scene |
 | `TextCache` | `Resolver` (`recycle`, `layout_stats`, `text_runs` delegate); the text cache is crate-private | one public cache type; `Resolver::welds` stays public for weld stats |
-| `.without_weld()` | `Weld::off()` = fill and border both `Keep`; `.weld(Weld::off())` clears the weld | an off weld is a value, not a separate verb |
+| `.without_weld()` | no weld verb | no weld is the absence of the verb |
 | `.gpu_weld(w)` backend | only `SceneSpec::weld_backend(..)` (and `Ui::gpu_welding` in `mui`) | principle 8 |
 | `material_symbols::codepoint("10k")` | `sym::_10K` | a name starting with a digit gets a `_` prefix to be an identifier |
 | dangling-ref errors | `SceneError::MissingId { what, id }` | one variant for `join_border`, `inset_surface_of`, border-ramp anchors |
