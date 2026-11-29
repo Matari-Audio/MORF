@@ -1202,7 +1202,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "raw-window-handle",
  "serde_json",
- "wgpu",
  "windows",
  "windows-sys",
  "x11-dl",
@@ -1355,7 +1354,6 @@ name = "mui-vello"
 version = "0.4.2"
 dependencies = [
  "glifo",
- "mach-dxcompiler-rs",
  "mui-geometry",
  "mui-hal",
  "mui-present",

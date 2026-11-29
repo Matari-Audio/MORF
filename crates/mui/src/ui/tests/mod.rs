@@ -76,3 +76,27 @@ mod retain;
 mod scroll;
 mod snapshots;
 mod view_input;
+
+#[test]
+fn every_look_starts_a_ui_and_switches_live() {
+    for look in Look::ALL {
+        let mut ui = Ui::new(look);
+        assert_eq!(*ui.theme(), Theme::look(look));
+        let root = col![body("Gain"), block(64.0, 24.0).fill(Role::Primary)]
+            .gap(S)
+            .pad(M)
+            .fill(Role::Surface);
+        let frame = ui
+            .frame(
+                root,
+                Some(Size::new(200.0, 96.0)),
+                Input::default(),
+                1.0 / 60.0,
+            )
+            .unwrap();
+        assert!(!frame.scene.paint.is_empty());
+    }
+    let mut ui = Ui::new(Look::StudioDark);
+    ui.set_theme(Look::PaperLight);
+    assert_eq!(*ui.theme(), Theme::look(Look::PaperLight));
+}

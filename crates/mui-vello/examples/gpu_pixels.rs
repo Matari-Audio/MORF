@@ -15,7 +15,7 @@ fn main() -> gpu_support::Result<()> {
 async fn run() -> gpu_support::Result<()> {
     let (info, device, queue) = gpu_support::device().await?;
     println!("ADAPTER {info:?}");
-    #[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+    #[cfg(any(feature = "wgpu", target_arch = "wasm32"))]
     println!(
         "COMPILER {:?}",
         mui_vello::host::instance_descriptor()

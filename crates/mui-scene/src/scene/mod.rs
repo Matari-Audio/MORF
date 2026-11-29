@@ -773,7 +773,8 @@ mod fixtures {
         let root = col([tab, block(520., 230.).id("panel")])
             .align(Align::Start)
             .id("root")
-            .union(Role::Surface);
+            .weld()
+            .fill(Role::Surface);
         SceneSpec::new(root).theme(Theme {
             corners: Corners {
                 box_: 28.,

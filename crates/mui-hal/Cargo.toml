@@ -8,8 +8,8 @@ description = "MUI's owned render-only GPU HAL: Vulkan (ash), Metal (objc2-metal
 
 [features]
 default = []
-# Passthrough backend for web/wasm, media and wgpu-sharing plugins, and interim
-# default on macOS/Windows while native Metal and D3D11 OS-CI parity is pending.
+# Passthrough backend for web/wasm and wgpu-sharing plugins. Off by default:
+# Vulkan, Metal and D3D11 are native.
 wgpu = ["dep:wgpu"]
 # Open every device through wgpu, never natively: for a plugin that shares
 # the renderer's device with its own wgpu work (e.g. compute). Per build,

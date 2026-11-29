@@ -52,7 +52,8 @@ fn welded() -> ResolvedScene {
     let plate = |id: &str| block(80., 60.).radius(12.).fill(Role::Primary).id(id);
     let root = row![plate("a"), plate("b")]
         .gap(16.)
-        .weld(Weld::all().reach(24.).blend(60.))
+        .melt(60.)
+        .bridge(24.)
         .id("join")
         .anchor(Align::Start, Align::Start);
     let spec = SceneSpec::new(root).offered(Size::new(320., 200.));
@@ -886,7 +887,8 @@ fn non_apple_bitmap_glyph_bearings_match_cpu_and_gpu() {
 fn bounded_weld(role: Role, x: f64) -> ResolvedScene {
     let plates = row([block(20., 20.).fill(role), block(20., 20.).fill(role)])
         .gap(4.)
-        .weld(Weld::all().reach(8.).blend(8.))
+        .melt(8.)
+        .bridge(8.)
         .id("bounded.weld")
         .float()
         .offset(x, 24.)

@@ -13,8 +13,7 @@
 use mui_shaders::{BindingInfo, BindingKind, EntryPointInfo, ShaderId, Stage};
 
 use crate::types::{
-    Backends, BindGroupLayoutEntry, BindingType, CompositeAlphaMode, PresentMode, ShaderStages,
-    TextureFormat,
+    BindGroupLayoutEntry, BindingType, CompositeAlphaMode, PresentMode, ShaderStages, TextureFormat,
 };
 
 /// Metal vertex-buffer index offset (`[[buffer(16 + slot)]]`).
@@ -310,49 +309,15 @@ pub const fn d3d11_surface_translucent(alpha: CompositeAlphaMode) -> bool {
     )
 }
 
-/// Evaluates whether `InstanceDescriptor::from_env` should enable native
-/// backends given `(env_backend, requested_backends, has_wgpu, wgpu_only, default_native_os)`.
-///
-/// - `MUI_HAL_BACKEND=wgpu` forces `wgpu` whenever `has_wgpu`.
-/// - `MUI_HAL_BACKEND=native|vulkan|metal|d3d11` opts into native (unless `wgpu_only`).
-/// - When `MUI_HAL_BACKEND` is unset:
-///   - Without `wgpu`, native is always enabled.
-///   - With `wgpu_only`, native is disabled.
-///   - On Linux (`default_native_os == true`), native Vulkan is default.
-///   - On macOS/Windows (`default_native_os == false`) with `wgpu`, `wgpu`
-///     remains default until OS-CI parity promotes the native backend, except
-///     when `WGPU_BACKEND` explicitly requests `d3d11` (which `wgpu` cannot serve).
+/// Whether `InstanceDescriptor::from_env` opens the native backend: always,
+/// unless wgpu is compiled in and chosen (`wgpu-only`, or `MUI_HAL_BACKEND=wgpu`).
 #[must_use]
 pub fn resolve_native_selection(
     env_backend: Option<&str>,
-    requested_backends: Backends,
     has_wgpu: bool,
     wgpu_only: bool,
-    default_native_os: bool,
 ) -> bool {
-    if !has_wgpu {
-        return true;
-    }
-    if wgpu_only {
-        return false;
-    }
-    if let Some(raw) = env_backend {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower == "wgpu" {
-            return false;
-        }
-        if matches!(
-            lower.as_str(),
-            "native" | "vulkan" | "vk" | "metal" | "mtl" | "d3d11"
-        ) {
-            return true;
-        }
-    }
-    if default_native_os {
-        return true;
-    }
-    // `WGPU_BACKEND=d3d11` can only be served by native D3D11 (wgpu has no D3D11 backend).
-    requested_backends == Backends::D3D11
+    !has_wgpu || !(wgpu_only || env_backend.is_some_and(|b| b.trim().eq_ignore_ascii_case("wgpu")))
 }
 
 /// Computes the ascending `@binding` indices of dynamic-offset entries inside a
@@ -589,90 +554,13 @@ mod tests {
     }
 
     #[test]
-    fn backend_selection_respects_pending_os_ci_default_and_explicit_opt_in() {
-        // Linux: native Vulkan by default, wgpu on opt-in.
-        assert!(resolve_native_selection(
-            None,
-            Backends::all(),
-            true,
-            false,
-            true
-        ));
-        assert!(!resolve_native_selection(
-            Some("wgpu"),
-            Backends::all(),
-            true,
-            false,
-            true
-        ));
-        assert!(!resolve_native_selection(
-            None,
-            Backends::all(),
-            true,
-            true,
-            true
-        ));
-
-        // macOS / Windows with `wgpu` enabled: wgpu stays default until OS-CI promotes,
-        // while MUI_HAL_BACKEND=metal|d3d11|native or WGPU_BACKEND=d3d11 selects native.
-        assert!(!resolve_native_selection(
-            None,
-            Backends::all(),
-            true,
-            false,
-            false
-        ));
-        assert!(resolve_native_selection(
-            Some("metal"),
-            Backends::all(),
-            true,
-            false,
-            false
-        ));
-        assert!(resolve_native_selection(
-            Some("d3d11"),
-            Backends::all(),
-            true,
-            false,
-            false
-        ));
-        assert!(resolve_native_selection(
-            Some("native"),
-            Backends::all(),
-            true,
-            false,
-            false
-        ));
-        assert!(resolve_native_selection(
-            None,
-            Backends::D3D11,
-            true,
-            false,
-            false
-        ));
-        assert!(!resolve_native_selection(
-            Some("wgpu"),
-            Backends::D3D11,
-            true,
-            false,
-            false
-        ));
-
-        // Standalone native build without `wgpu` feature: native is always selected.
-        assert!(resolve_native_selection(
-            None,
-            Backends::all(),
-            false,
-            false,
-            false
-        ));
-        assert!(resolve_native_selection(
-            Some("wgpu"),
-            Backends::all(),
-            false,
-            false,
-            false
-        ));
+    fn native_is_the_default_and_wgpu_an_explicit_choice() {
+        assert!(resolve_native_selection(None, true, false));
+        assert!(resolve_native_selection(Some("metal"), true, false));
+        assert!(!resolve_native_selection(Some(" WGPU "), true, false));
+        assert!(!resolve_native_selection(None, true, true));
+        // Without wgpu compiled in there is nothing else to open.
+        assert!(resolve_native_selection(Some("wgpu"), false, false));
     }
 
     #[test]

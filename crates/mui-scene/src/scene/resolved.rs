@@ -733,7 +733,8 @@ mod tests {
             block(80., 60.).radius(12.).fill(Role::Secondary).id("b"),
         ]
         .gap(20.)
-        .weld(Weld::all().reach(30.))
+        .melt(32.)
+        .bridge(30.)
         .id("join");
         let spec = SceneSpec::new(root).weld_backend(WeldBackend::AnalyticGpu);
         let mut scene = resolve(&spec).unwrap();

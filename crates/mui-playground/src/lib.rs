@@ -23,7 +23,8 @@ pub const PLAYGROUND_METHODS: &[&str] = &[
     "radius",
     "pill",
     "fill",
-    "union",
+    "weld",
+    "apart",
     "stroke",
     "stroke_width",
     "shell",
@@ -524,8 +525,8 @@ fn element(e: &Expr, depth: usize, nodes: &mut usize, env: Bindings<'_>) -> syn:
             }
             let arity = match name.as_str() {
                 "pill" | "center" | "start" | "end" | "between" | "around" | "evenly" | "left"
-                | "right" | "top" | "bottom" | "clip" | "wrap" | "full" | "segmented"
-                | "no_fill" | "no_stroke" => 0,
+                | "right" | "top" | "bottom" | "clip" | "wrap" | "full" | "segmented" | "weld"
+                | "apart" | "no_fill" | "no_stroke" => 0,
                 "offset" | "shell" | "at_pct" => 2,
                 "pad" if args.len() == 2 => 2,
                 _ => 1,
@@ -547,7 +548,8 @@ fn element(e: &Expr, depth: usize, nodes: &mut usize, env: Bindings<'_>) -> syn:
                 "radius" => el.radius(radius(&args[0], env)?),
                 "pill" => el.pill(),
                 "fill" => el.fill(paint(&args[0], env)?),
-                "union" => el.union(paint(&args[0], env)?),
+                "weld" => el.weld(),
+                "apart" => el.apart(),
                 "stroke" => el.stroke(paint(&args[0], env)?),
                 "stroke_width" => el.stroke_width(number(&args[0], env)?),
                 "shell" => el.shell(spacing(&args[0], env)?, paint(&args[1], env)?),
@@ -724,8 +726,6 @@ mod tests {
         // Styled
         "alpha_mask",
         "rotation",
-        "weld",
-        "unwelded",
         "text_weight",
         "text_axis",
         "baseline",

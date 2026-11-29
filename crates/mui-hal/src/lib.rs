@@ -12,14 +12,11 @@
 //!   `mui-shaders`, presentation through `mui-present`'s flip-model DXGI 1.2
 //!   swapchain (`CreateSwapChainForHwnd` for opaque, DirectComposition for
 //!   translucent).
-//! - wgpu (feature `wgpu`): passthrough for web, media and wgpu-sharing plugins, and interim
-//!   default on macOS and Windows while OS-CI parity is pending. It also wraps
+//! - wgpu (feature `wgpu`): passthrough for web and wgpu-sharing plugins. It also wraps
 //!   a device a host made itself (`Device::from_wgpu`).
 //!
 //! An [`Instance`] opens the native backends it can and asks wgpu for the
-//! rest; `MUI_HAL_BACKEND=wgpu` sends everything through wgpu (A/B runs), and
-//! `MUI_HAL_BACKEND=metal` / `MUI_HAL_BACKEND=d3d11` / `MUI_HAL_BACKEND=native`
-//! selects the native backend on macOS/Windows even when `wgpu` is enabled.
+//! rest; `MUI_HAL_BACKEND=wgpu` sends everything through wgpu (A/B runs).
 //!
 //! Object creation and submission failures on native backends are reported to
 //! per-thread error scopes (or the device's uncaptured error handler) like
@@ -229,10 +226,7 @@ pub struct InstanceDescriptor {
 impl InstanceDescriptor {
     /// The backends `WGPU_BACKEND` lists (as wgpu reads it), else every one;
     /// validation when `MUI_HAL_VALIDATION=1`; everything through wgpu when
-    /// `MUI_HAL_BACKEND=wgpu` or with the `wgpu-only` feature. On macOS and
-    /// Windows when `wgpu` is compiled in, `wgpu` stays default until OS-CI
-    /// parity passes, while `MUI_HAL_BACKEND=metal|d3d11|native` (or
-    /// `WGPU_BACKEND=d3d11`) opts into the native backend.
+    /// `MUI_HAL_BACKEND=wgpu` or with the `wgpu-only` feature; native otherwise.
     pub fn from_env() -> Self {
         let validation = std::env::var_os("MUI_HAL_VALIDATION").is_some_and(|v| v == "1");
         let env_backend = std::env::var("MUI_HAL_BACKEND").ok();
@@ -240,10 +234,8 @@ impl InstanceDescriptor {
             .map_or_else(|_| Backends::all(), |v| Backends::from_comma_list(&v));
         let native = binding::resolve_native_selection(
             env_backend.as_deref(),
-            backends,
             cfg!(feature = "wgpu"),
             cfg!(feature = "wgpu-only"),
-            cfg!(target_os = "linux"),
         );
         Self {
             backends,

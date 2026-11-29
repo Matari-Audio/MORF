@@ -306,7 +306,8 @@ fn a_weld_clips_its_children_to_the_shared_contour() {
         block(200., 120.).id("body"),
     ])
     .radius(20.)
-    .union(Role::Surface)
+    .weld()
+    .fill(Role::Surface)
     .id("weld");
     let s = resolve(&SceneSpec::new(root).offered(Size::new(236., 120.))).unwrap();
     let order: Vec<_> = s.paint.iter().map(|p| (&*p.key, p.layer)).collect();

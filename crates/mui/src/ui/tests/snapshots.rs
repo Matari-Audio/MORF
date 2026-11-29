@@ -86,7 +86,12 @@ fn retaining_snapshots_preserves_layout_and_text_cache_reuse() {
 fn direct_weld_updates_do_not_change_retained_uniforms() {
     let mut ui = Ui::default().gpu_welding();
     ui.frame(
-        mui_scene::weld![Weld::default(); block(20., 20.).fill(Role::Raised), block(20., 20.).fill(Role::Primary)].id("w"),
+        stack![
+            block(20., 20.).fill(Role::Raised),
+            block(20., 20.).fill(Role::Primary)
+        ]
+        .welding(|w| *w = mui_scene::Weld::default())
+        .id("w"),
         None,
         Input::default(),
         0.016,

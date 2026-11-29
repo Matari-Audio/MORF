@@ -153,7 +153,8 @@ pub fn editor(ui: &mut Ui, app: &mut App) -> El {
         row(pills).gap(S).pad(S),
         grid(6, cards).gap(S).pad(S),
     ]
-    .union(Role::Surface);
+    .weld()
+    .fill(Role::Surface);
 
     // Three floats: a tooltip, a readout and a menu, painted over everything.
     stack![

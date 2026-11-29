@@ -33,8 +33,8 @@ Use the first rung that expresses the design.
    `clamp(min, pct, max)`, `pct(..)`, `cq(..)` and `fits![wide, narrow]`.
    These replace breakpoints and window-size `if`s.
 3. **Shape-aware flow.** `.inside(d)` and `.bend(k)` split a parent's
-   contour; `.segmented()` butts controls into one strip; `.union(fill)`,
-   `weld!` and `.surface_layout(p)` share outlines and materials. See
+   contour; `.segmented()` butts controls into one strip; `.weld()`,
+   `.melt(..)` and `.surface_layout(p)` share outlines and materials. See
    [Shapes and welding](#shapes-and-welding).
 4. **Overlays.** A `stack!` child with `.center()`, `.anchor(x, y)` or
    `.full()`. A float placed against another node with
@@ -170,12 +170,12 @@ MUI treats shared outlines as layout. Pick by what should be shared.
 
 | you want | write |
 |---|---|
-| one outline, each child keeps its paint | `row![a, b].union(Role::Surface)` |
+| one outline, each child keeps its paint | `row![a, b].weld().fill(Role::Surface)` |
 | one control strip with square inner seams | `row![a, b, c].segmented()` |
 | a constant-thickness rim inside an outline | `.shell(d, Role::Raised)` |
 | split a shaped parent into regions | `.inside(d)`, `.bend(k)` on the children's container |
 | a hole or an intersection | `.cut(el)`, `.keep(el)` |
-| one material blended across children | `weld![a, b]` or `row![a, b].weld(Weld::all())` |
+| one material blended across children | `row![a, b].melt(32.)` |
 | recessed panels and joined labels in one body | `.surface_layout(p)`, `.inset_surface()`, `.join_border(id)` |
 | a border that changes colour and width along an outline | `.border_ramp(BorderRamp::horizontal(..))` |
 
@@ -191,7 +191,8 @@ let plate = |id: &str, role: Role| block(80.0, 48.0).radius(Corner::Box).fill(ro
 let mut ui = Ui::default().gpu_welding();
 let joined = row![plate("osc", Role::Primary), plate("filter", Role::Secondary)]
     .gap(S)
-    .weld(Weld::all().reach(24.0).morph(1.0))
+    .melt(32.)
+    .bridge(24.)
     .id("chain");
 ui.frame(col![joined].pad(L), None, Input::default(), 1.0 / 60.0).unwrap();
 // Animate the join without a relayout:
@@ -274,5 +275,5 @@ These are common in older plugin code. Convert them when you touch the view.
 - **Fixed `w`/`h` on text or controls.** Let them measure. Use
   `.value_reserve(..)` when a readout must not jitter.
 - **A hand-drawn rounded rectangle path for a panel.** Use `.radius(..)`,
-  `.union(..)`, `.shell(..)` or `.surface_layout(..)`.
-- **Two shapes overlapped to fake a joint.** Use `.union(..)` or `weld!`.
+  `.weld()`, `.shell(..)` or `.surface_layout(..)`.
+- **Two shapes overlapped to fake a joint.** Use `.weld()` or `.melt(..)`.

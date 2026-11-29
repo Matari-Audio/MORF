@@ -194,7 +194,8 @@ impl PreviewScene for PillTab {
         col([tab, block(520.0, 230.0).id("panel")])
             .align(Align::Start)
             .id("pill")
-            .union(Role::Surface)
+            .weld()
+            .fill(Role::Surface)
     }
 }
 

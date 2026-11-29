@@ -6,7 +6,7 @@ row![
 ]
 .center()
 .gap(0.)
-.union(Surface)
+.weld().fill(Surface)
 .radius(30.)
 .stroke(Ink).stroke_width(2.)
 .shell(8., Raised)

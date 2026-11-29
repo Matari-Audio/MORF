@@ -1,5 +1,6 @@
 use mui_scene::prelude::*;
 use mui_scene::{Layer, Paint, Resolver, SceneError};
+use mui_scene::{Palette, Weld, WeldChannel};
 use std::sync::Arc;
 
 fn plate(id: &str, fill: impl Into<Fill>, width: f64) -> El {
@@ -16,7 +17,7 @@ fn tree(options: Weld) -> El {
         plate("b", Role::Secondary, 4.)
     ]
     .gap(2.)
-    .weld(options)
+    .welding(|w| *w = options)
     .id("group")
 }
 fn image(scene: &mui_scene::ResolvedScene) -> Arc<mui_scene::Image> {
@@ -53,14 +54,21 @@ fn shape_only_is_not_border_omission() {
 }
 #[test]
 fn default_and_explicit_macros_construct_the_same_policy() {
-    let a = weld![
+    let a = stack![
         plate("a", Role::Primary, 1.),
         plate("b", Role::Secondary, 2.)
-    ];
-    let b = weld![Weld::all(); plate("a", Role::Primary, 1.), plate("b", Role::Secondary, 2.)];
+    ]
+    .melt(32.)
+    .bridge(16.);
+    let b = stack![
+        plate("a", Role::Primary, 1.),
+        plate("b", Role::Secondary, 2.)
+    ]
+    .welding(|w| *w = Weld::all());
     assert_eq!(a.payload().extras().welding, b.payload().extras().welding);
     assert_eq!(
-        weld![Weld::default().morph(0.25); plate("a", Role::Primary, 1.)]
+        stack![plate("a", Role::Primary, 1.)]
+            .welding(|w| *w = Weld::default().morph(0.25))
             .payload()
             .extras()
             .welding
@@ -69,7 +77,8 @@ fn default_and_explicit_macros_construct_the_same_policy() {
         0.25
     );
     assert_eq!(
-        weld![Weld::shape().morph(0.75); plate("a", Role::Primary, 1.)]
+        stack![plate("a", Role::Primary, 1.)]
+            .welding(|w| *w = Weld::shape().morph(0.75))
             .payload()
             .extras()
             .welding
@@ -112,7 +121,8 @@ fn descendants_are_not_consumed_with_the_source_plate() {
         .id("a");
     let scene = resolve(&SceneSpec::new(
         row![a, plate("b", Role::Secondary, 1.)]
-            .weld(Weld::all())
+            .melt(32.)
+            .bridge(16.)
             .id("group"),
     ))
     .unwrap();
@@ -129,9 +139,10 @@ fn excluded_members_keep_their_paints() {
     let scene = resolve(&SceneSpec::new(
         row![
             plate("a", Role::Primary, 1.),
-            plate("excluded", Role::Danger, 2.).unwelded(),
+            plate("excluded", Role::Danger, 2.).apart(),
         ]
-        .weld(Weld::all())
+        .melt(32.)
+        .bridge(16.)
         .id("group"),
     ))
     .unwrap();
@@ -163,7 +174,9 @@ fn custom_outline_is_not_a_rectangular_hit_proxy() {
 }
 #[test]
 fn unsupported_effects_are_not_silently_lost() {
-    let root = row![plate("a", Role::Primary, 1.).shadow(Shadow::soft(4.))].weld(Weld::all());
+    let root = row![plate("a", Role::Primary, 1.).shadow(Shadow::soft(4.))]
+        .melt(32.)
+        .bridge(16.);
     assert!(matches!(
         resolve(&SceneSpec::new(root)),
         Err(SceneError::UnsupportedWeld(_))
@@ -171,7 +184,10 @@ fn unsupported_effects_are_not_silently_lost() {
 }
 #[test]
 fn explicit_off_returns_to_ordinary_painting() {
-    let scene = resolve(&SceneSpec::new(tree(Weld::all()).weld(Weld::off()))).unwrap();
+    let scene = resolve(&SceneSpec::new(
+        tree(Weld::all()).welding(|w| *w = Weld::off()),
+    ))
+    .unwrap();
     assert!(
         scene
             .paint
@@ -196,7 +212,8 @@ fn morph_does_not_change_intrinsic_layout() {
 fn baked_weld_clip_is_carried_as_its_actual_shape() {
     let child = plate("a", Role::Primary, 1.);
     let root = row![child, plate("b", Role::Secondary, 2.)]
-        .weld(Weld::all())
+        .melt(32.)
+        .bridge(16.)
         .clip()
         .id("group");
     let s = resolve(&SceneSpec::new(root)).unwrap();
@@ -209,7 +226,9 @@ fn baked_weld_clip_is_carried_as_its_actual_shape() {
 }
 #[test]
 fn a_union_is_a_vector_operation() {
-    let union = row![block(24., 24.), block(24., 24.)].union(Role::Surface);
+    let union = row![block(24., 24.), block(24., 24.)]
+        .weld()
+        .fill(Role::Surface);
     let s = resolve(&SceneSpec::new(union)).unwrap();
     assert!(
         s.paint
@@ -268,4 +287,82 @@ fn fractional_layout_origin_does_not_shift_the_baked_device_grid() {
     for edge in [b.x0, b.y0, b.x1, b.y1] {
         assert!((edge * 1.5 - (edge * 1.5).round()).abs() < 1e-8);
     }
+}
+
+fn rings(p: &mui_scene::Painted) -> usize {
+    p.path
+        .commands
+        .iter()
+        .filter(|c| matches!(c, mui_geometry::PathCommand::MoveTo(_)))
+        .count()
+}
+
+/// Two overlapping plates welded: one fill entry with one ring, so a
+/// translucent fill covers the overlap once and shows no darker seam.
+#[test]
+fn a_welded_pair_is_one_shape_painted_once() {
+    let pair = row![
+        block(40., 40.).id("a"),
+        block(40., 40.).offset(-20., 0.).id("b")
+    ]
+    .weld()
+    .fill(Role::Surface.alpha(0.5))
+    .id("pair");
+    let scene = resolve(&SceneSpec::new(pair)).unwrap();
+    let fills: Vec<_> = scene
+        .paint
+        .iter()
+        .filter(|p| p.layer == Layer::Fill)
+        .collect();
+    assert_eq!(fills.len(), 1, "only the welded shape paints");
+    assert_eq!(&*fills[0].key, "pair");
+    assert_eq!(rings(fills[0]), 1, "one outline, no seam");
+}
+
+/// An `apart` child keeps its own outline: the weld unions only the rest.
+#[test]
+fn an_apart_child_stays_out_of_the_weld() {
+    let tree = |apart: bool| {
+        let c = block(40., 40.).offset(-60., 0.).id("c");
+        row![
+            block(40., 40.).id("a"),
+            block(40., 40.).id("b"),
+            if apart { c.apart() } else { c }
+        ]
+        .weld()
+        .fill(Role::Surface)
+        .id("w")
+    };
+    let width = |apart| {
+        let s = resolve(&SceneSpec::new(tree(apart))).unwrap();
+        let p = s
+            .paint
+            .iter()
+            .find(|p| &*p.key == "w" && p.layer == Layer::Fill)
+            .unwrap();
+        let xs = p.path.commands.iter().filter_map(|c| match c {
+            mui_geometry::PathCommand::MoveTo(p) | mui_geometry::PathCommand::LineTo(p) => {
+                Some(p.x)
+            }
+            _ => None,
+        });
+        let (lo, hi) = xs.fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        hi - lo
+    };
+    assert!(
+        width(true) < width(false),
+        "the apart child left the outline"
+    );
+}
+
+/// `Role::Lift` steps from whatever it sits on, so nesting alone builds depth.
+#[test]
+fn lift_steps_from_what_it_sits_on() {
+    let p = Palette::NEUTRAL;
+    let ground = p.background();
+    let one = Role::Lift(1).color(&p, ground);
+    let two = Role::Lift(1).color(&p, one);
+    assert_ne!(one, ground);
+    assert_ne!(two, one);
+    assert_eq!(Role::Lift(0).color(&p, one), one);
 }

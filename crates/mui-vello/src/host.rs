@@ -67,7 +67,7 @@ pub fn instance_descriptor() -> mui_hal::InstanceDescriptor {
     if std::env::var("MUI_GPU_DEBUG").is_ok_and(|v| v == "1") {
         descriptor.flags = mui_hal::InstanceFlags::DEBUG | mui_hal::InstanceFlags::VALIDATION;
     }
-    #[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+    #[cfg(any(feature = "wgpu", target_arch = "wasm32"))]
     {
         use mui_hal::wgpu;
         descriptor.backend_options.dx12.shader_compiler = dx12_compiler();
@@ -92,7 +92,7 @@ pub fn instance_descriptor() -> mui_hal::InstanceDescriptor {
     descriptor
 }
 
-#[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+#[cfg(any(feature = "wgpu", target_arch = "wasm32"))]
 fn dx12_compiler() -> mui_hal::wgpu::Dx12Compiler {
     use mui_hal::wgpu;
     if let Some(compiler) = wgpu::Dx12Compiler::from_env() {
@@ -116,21 +116,21 @@ fn dx12_compiler() -> mui_hal::wgpu::Dx12Compiler {
 /// that failed with an implicitly chosen DXC: some legacy Windows 10 drivers
 /// reject SM 6 DXIL. An explicit `WGPU_DX12_COMPILER` is never overridden.
 fn dx12_fxc_retry(descriptor: &mui_hal::InstanceDescriptor) -> Option<mui_hal::InstanceDescriptor> {
-    #[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+    #[cfg(any(feature = "wgpu", target_arch = "wasm32"))]
     {
         dx12_fxc_retry_for(
             descriptor,
             mui_hal::wgpu::Dx12Compiler::from_env().is_some(),
         )
     }
-    #[cfg(not(any(feature = "wgpu", not(target_os = "linux"))))]
+    #[cfg(not(any(feature = "wgpu", target_arch = "wasm32")))]
     {
         let _ = descriptor;
         None
     }
 }
 
-#[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+#[cfg(any(feature = "wgpu", target_arch = "wasm32"))]
 fn dx12_fxc_retry_for(
     descriptor: &mui_hal::InstanceDescriptor,
     explicit: bool,
@@ -147,7 +147,7 @@ fn dx12_fxc_retry_for(
     })
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "wgpu"))]
 fn dynamic_dxc_path() -> Option<String> {
     let configured = std::env::var_os("MUI_DXCOMPILER_PATH").map(std::path::PathBuf::from);
     let adjacent = plugin_directory().map(|p| p.join("dxcompiler.dll"));
@@ -166,7 +166,7 @@ fn dynamic_dxc_path() -> Option<String> {
 
 // current_exe() identifies the DAW, not the plugin DLL. Resolve this function's
 // containing module without changing its loader reference count.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "wgpu"))]
 #[expect(
     unsafe_code,
     reason = "query the plugin image containing this function"
@@ -1560,7 +1560,7 @@ mod tests {
         });
         assert_eq!(tried, [B::D3D11]);
     }
-    #[cfg(any(feature = "wgpu", not(target_os = "linux")))]
+    #[cfg(any(feature = "wgpu", target_arch = "wasm32"))]
     #[test]
     fn implicit_dxc_retries_dx12_once_with_fxc() {
         use mui_hal::wgpu::Dx12Compiler as C;
