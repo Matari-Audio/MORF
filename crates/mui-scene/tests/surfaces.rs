@@ -2,7 +2,7 @@ use mui_geometry::{
     bez_path, boundary_distance,
     kurbo::{Point as KPoint, Shape},
 };
-use mui_material::prelude::*;
+use mui_scene::prelude::*;
 use mui_scene::{Layer, Resolver};
 
 fn has(path: &Path, x: f64, y: f64) -> bool {

@@ -1,9 +1,15 @@
+# Standalone showcase/gallery workspace: kept out of the root workspace so
+# core plugin builds never compile mui-preview.
+# Run: `cargo run --manifest-path crates/mui-preview/Cargo.toml`
+[workspace]
+resolver = "2"
+
 [package]
 name = "mui-preview"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
+version = "0.4.2"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
 publish = false
 
 [features]
@@ -13,19 +19,53 @@ default = []
 cpu = ["mui/cpu"]
 
 [dependencies]
-mui = { workspace = true, features = ["gpu-quad"] }
-mui-text.workspace = true
-mui-baseview.workspace = true
+mui = { path = "../mui", features = ["gpu-quad"] }
+mui-text = { path = "../mui-text" }
+mui-baseview = { path = "../mui-baseview" }
 # Fallback face so the glyph scene has something to draw without a system font.
 # Zero dependencies of its own -- no egui reaches the graph through it.
-epaint_default_fonts.workspace = true
-mui-access.workspace = true
-mui-headless.workspace = true
+epaint_default_fonts = "0.36"
+mui-access = { path = "../mui-access" }
+mui-headless = { path = "../mui-headless" }
 serde_json = "1"
 
 [dev-dependencies]
-mui-hal.workspace = true
-pollster.workspace = true
+mui-hal = { path = "../mui-hal" }
+pollster = "0.4"
 
-[lints]
-workspace = true
+# Copied from the root Cargo.toml; keep in sync.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "warn"
+allow_attributes = "warn"
+dbg_macro = "deny"
+todo = "deny"
+semicolon_if_nothing_returned = "warn"
+redundant_closure_for_method_calls = "warn"
+manual_let_else = "warn"
+needless_pass_by_value = "warn"
+cloned_instead_of_copied = "warn"
+explicit_iter_loop = "warn"
+map_unwrap_or = "warn"
+inefficient_to_string = "warn"
+implicit_clone = "warn"
+unnested_or_patterns = "warn"
+default_trait_access = "warn"
+uninlined_format_args = "warn"
+single_match_else = "warn"
+match_same_arms = "warn"
+redundant_else = "warn"
+if_not_else = "warn"
+items_after_statements = "warn"
+unreadable_literal = "allow"
+
+# Same dev profile trade as the root: optimised dependencies, -O1 for ours.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1

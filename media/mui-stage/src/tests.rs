@@ -1,4 +1,5 @@
 //! Needs a GPU adapter; with none (a bare CI box) each test says so and passes.
+use super::Material;
 use super::*;
 use mui_scene::prelude::*;
 

@@ -5,7 +5,7 @@
 //! [`Keys`] is a list of `(time, value, ease)`; each ease shapes the segment
 //! that *arrives* at its key. Pure maths over `f64`: the caller owns the
 //! clock, so the same keys play live and render offline frame for frame.
-use crate::Spring;
+use super::Spring;
 
 /// How a segment gets from the previous key to this one.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,7 +88,7 @@ fn cubic(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
 /// moved up to it, so a track can never run backwards.
 ///
 /// ```
-/// use mui_motion::{Ease, Keys};
+/// use mui_layout::motion::{Ease, Keys};
 /// let fade = Keys::new(0.).to(0.2, 1., Ease::OUT).hold(1.0).to(1.3, 0., Ease::IN);
 /// assert_eq!(fade.at(-1.), 0.);
 /// assert_eq!(fade.at(0.2), 1.);

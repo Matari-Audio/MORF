@@ -1,6 +1,6 @@
 //! Springs, tweens, plays, glides, appearing, morphs and transitions.
 use super::*;
-use mui_material::Capture;
+use mui_scene::Capture;
 
 /// Policy for decorative and interactive UI motion. Explicit media timelines
 /// (`Keys::at`, CUT, and audio/video playback) keep their own clocks.

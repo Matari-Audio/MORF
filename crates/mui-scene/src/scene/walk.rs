@@ -8,10 +8,11 @@ use mui_layout::{Frame, Size};
 use super::bar::{self, BAR_MARGIN, BAR_STRIP, BAR_THIN, BAR_WIDE};
 use super::outline::Contour;
 use super::paint::LateStroke;
+use super::splice::meet;
 use super::text::Face;
 use super::{
-    Ancestors, Deferred, Layer, MEMO_AGE, MemoSpan, Painted, ResolvedSurface, SceneError, Text,
-    Walk, bounds, empty, snap,
+    Ancestors, Deferred, Layer, MEMO_AGE, MemoSpan, ResolvedSurface, SceneError, Text, Walk,
+    bounds, empty, snap,
 };
 use crate::{Color, Content, El, Element, Fill, Mix, ShadowKind, State};
 
@@ -329,7 +330,6 @@ impl<'a> Walk<'a> {
                 })
                 .collect::<Result<_, _>>()?
         };
-        self.out.at.insert(key.clone(), self.out.surfaces.len());
         let (mut semantics, semantic_label_implicit) = match (&e.semantics, &e.content) {
             (Some(semantics), Content::Text(text)) if semantics.label.is_none() => {
                 let mut semantics = crate::Semantics::clone(semantics);
@@ -444,12 +444,12 @@ impl<'a> Walk<'a> {
             // The plates painted inside this node, so only its entries are
             // scanned, not everything painted before it.
             let start = o.start;
-            let all = self.out.paint.len() - start;
-            self.out
+            let prev_paint = self.memo.prev.map(|p| p.paint.as_slice());
+            if self
+                .out
                 .paint
-                .extract_if(start.., |p| m.consumes(&p.key, p.layer))
-                .for_each(drop);
-            if self.out.paint.len() - start != all {
+                .extract_if_from(start, prev_paint, |p| m.consumes(&p.key, p.layer))
+            {
                 // What a memo inside painted has been thinned: not copyable.
                 for s in self
                     .memo
@@ -578,7 +578,7 @@ impl<'a> Walk<'a> {
         let moved = d != Vec2::ZERO;
         let grid = |v: f64| on_grid(v, self.spec.device_scale);
         // A moved span's own clips move with it; its ancestors' stay put
-        // (see `Shift`), so content scrolling under a viewport is copied.
+        // (see `splice::shift_surface_in_place`), so content scrolling under a viewport is spliced.
         if moved
             && (!grid(d.x)
                 || !grid(d.y)
@@ -603,16 +603,11 @@ impl<'a> Walk<'a> {
             return false;
         }
         let (paint, surfaces) = (self.out.paint.len(), self.out.surfaces.len());
-        let mut shift = Shift::new(d, ancestors);
-        self.out.paint.extend(
-            prev.paint[old.paint.clone()]
-                .iter()
-                .map(|p| shift.painted(p)),
-        );
-        for s in &prev.surfaces[old.surfaces.clone()] {
-            self.out.at.insert(s.key.clone(), self.out.surfaces.len());
-            self.out.surfaces.push(shift.surface(s));
-        }
+        let outer_clips = ancestors.clip_rects.as_ref().map_or(0, |r| r.len());
+        self.out.paint.push_reuse(old.paint.clone(), d);
+        self.out
+            .surfaces
+            .push_reuse(old.surfaces.clone(), d, outer_clips);
         for s in spans {
             let mut s = s.clone();
             s.reused = true;
@@ -937,7 +932,6 @@ impl<'a> Walk<'a> {
                 Point::ZERO,
                 inner.transform,
             )?;
-            self.out.at.insert(bar_key.clone(), self.out.surfaces.len());
             self.out.surfaces.push(ResolvedSurface {
                 key: bar_key,
                 frame: strip,
@@ -1148,12 +1142,6 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// A clip list, and the same list moved.
-type Clips = Arc<[super::PlacedPath]>;
-
-/// A copied span moved by `d`: every offset, frame, origin and clip in it;
-/// the paths are local and stay the same `Arc`s. Clip lists shared between
-/// surfaces are moved once and stay shared.
 /// One painted line's glyphs and the metrics it stacks at.
 struct LineRun {
     glyphs: Arc<[super::TextGlyph]>,
@@ -1161,88 +1149,6 @@ struct LineRun {
     ascent: f64,
     descent: f64,
     line_height: f64,
-}
-
-/// Moves a copied span's paint and surfaces by `d`. The clips of
-/// `outer`, the span's ancestors, stay where they are: a scroller's
-/// viewport does not move with its content.
-struct Shift<'o> {
-    d: Vec2,
-    outer: &'o Ancestors,
-    lists: Vec<(*const [super::PlacedPath], Clips)>,
-}
-
-/// Two clip rectangles' overlap, as [`Walk::clip`] narrows them.
-fn meet(a: Rect, b: Rect) -> Rect {
-    Rect::new(
-        a.x0.max(b.x0),
-        a.y0.max(b.y0),
-        a.x1.min(b.x1),
-        a.y1.min(b.y1),
-    )
-}
-
-impl<'o> Shift<'o> {
-    fn new(d: Vec2, outer: &'o Ancestors) -> Self {
-        Self {
-            d,
-            outer,
-            lists: Vec::new(),
-        }
-    }
-    fn painted(&mut self, p: &Painted) -> Painted {
-        let mut p = p.clone();
-        if self.d != Vec2::ZERO {
-            match &mut p.text {
-                Some(t) => t.origin += self.d,
-                // A pathless marker (an `Unclip`, a `Blend`) stands nowhere.
-                None if p.path.commands.is_empty() => {}
-                None => p.offset += self.d,
-            }
-        }
-        p
-    }
-    fn surface(&mut self, s: &ResolvedSurface) -> ResolvedSurface {
-        let mut s = s.clone();
-        let d = self.d;
-        if d == Vec2::ZERO {
-            return s;
-        }
-        s.frame.x += d.x;
-        s.frame.y += d.y;
-        s.bounds = s.bounds.map(|b| b + d);
-        s.offset += d;
-        // The span's own clips are those past its ancestors'; only they move.
-        let kept = self.outer.clip_rects.as_ref().map_or(0, |r| r.len());
-        let (Some(list), Some(rects)) = (&s.clip_path, &s.clip_rects) else {
-            return s;
-        };
-        if rects.len() <= kept {
-            return s;
-        }
-        let rects: Arc<[Rect]> = rects
-            .iter()
-            .enumerate()
-            .map(|(i, r)| if i < kept { *r } else { *r + d })
-            .collect();
-        s.clip = rects.iter().copied().reduce(meet);
-        s.clip_rects = Some(rects);
-        let at = Arc::as_ptr(list);
-        s.clip_path = Some(
-            if let Some((_, moved)) = self.lists.iter().find(|(p, _)| std::ptr::eq(*p, at)) {
-                moved.clone()
-            } else {
-                let moved: Clips = list
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (p, o))| (p.clone(), if i < kept { *o } else { *o + d }))
-                    .collect();
-                self.lists.push((at, moved.clone()));
-                moved
-            },
-        );
-        s
-    }
 }
 
 /// A Private Use Area code point: where icon fonts (Phosphor, Material

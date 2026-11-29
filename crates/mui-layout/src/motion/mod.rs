@@ -8,8 +8,6 @@
 //! Nothing here knows about time sources, frames or trees: a caller owns the
 //! state and hands in a `dt`. It is not the runtime that drives the springs
 //! (that is `mui`), not the element DSL (`mui-scene`), and not a renderer.
-#![forbid(unsafe_code)]
-
 pub mod curve;
 mod keys;
 mod spring;

@@ -12,6 +12,7 @@ mod paint;
 mod partition;
 mod resolved;
 mod spec;
+mod splice;
 mod text;
 mod walk;
 
@@ -110,7 +111,7 @@ fn subtree_sizes(n: &El, sizes: &mut Vec<usize>) -> usize {
 }
 
 /// Per pre-order index, whether the node's parent is
-/// `segmented` (`mui_material::Material`). Read at resolve time, so a child
+/// `segmented` ([`crate::Material`]). Read at resolve time, so a child
 /// pushed after `.segmented()` is squared too.
 fn squared(n: &El, parent: bool, out: &mut Vec<bool>) {
     out.push(parent);
@@ -333,12 +334,28 @@ impl<T> ByNode<T> {
 
 /// The scene the walk is building.
 struct Out<'a> {
-    paint: Vec<Painted>,
-    surfaces: Vec<ResolvedSurface>,
-    at: HashMap<Id, usize>,
+    paint: splice::PaintPlan,
+    surfaces: splice::SurfacePlan,
     external_welds: HashMap<Id, crate::ExternalWeld>,
     /// Floats, painted after the tree in the order they were met.
     deferred: Vec<Deferred<'a>>,
+}
+
+/// How the previous scene is handed to [`resolve_with`]: borrowed when a
+/// caller retains a snapshot, or uniquely owned so retained spans splice in
+/// place without cloning.
+enum PrevScene<'a> {
+    Borrowed(&'a ResolvedScene),
+    Owned(&'a mut Option<ResolvedScene>),
+}
+
+impl PrevScene<'_> {
+    fn as_ref(&self) -> Option<&ResolvedScene> {
+        match self {
+            Self::Borrowed(scene) => Some(scene),
+            Self::Owned(slot) => slot.as_ref(),
+        }
+    }
 }
 
 /// Memoised subtrees: the spans this walk records and the scene it copies
@@ -464,21 +481,23 @@ impl Resolver {
         self.text.len()
     }
     /// Solve, shape and paint `spec`. The scene is kept until the next
-    /// call, which copies every reused [`Memo`](crate::Memo) subtree out of
-    /// it instead of walking it again; clone it to keep it longer.
+    /// call, which splices every reused [`Memo`](crate::Memo) subtree in place
+    /// instead of walking or copying it again; clone it to keep it longer.
     pub fn resolve(&mut self, spec: &SceneSpec) -> Result<&ResolvedScene, SceneError> {
-        let prev = self.prev.take();
+        let mut prev = self.prev.take();
         let (text, welds) = (&mut self.text, &mut self.welds);
-        let scene = match resolve_with(spec, text, welds, &mut |_, _, f| f, prev.as_ref()) {
-            Ok(scene) => scene,
+        let prev_arg = if prev.is_some() {
+            Some(PrevScene::Owned(&mut prev))
+        } else {
+            None
+        };
+        let (scene, _) = match resolve_with(spec, text, welds, &mut |_, _, f| f, prev_arg) {
+            Ok(out) => out,
             Err(e) => {
                 self.prev = prev;
                 return Err(e);
             }
         };
-        if let Some(old) = prev {
-            self.text.recycle(old);
-        }
         Ok(self.prev.insert(scene))
     }
     /// The frame after `prev`, for a runtime that keeps its scenes itself:
@@ -492,13 +511,12 @@ impl Resolver {
     /// nearest animating ancestor. The runtime's springs live in `glide`;
     /// this only places them.
     ///
-    /// Every reused [`Memo`](crate::Memo) subtree is painted by copying its
-    /// paint and surfaces out of `prev`, the scene the previous call
-    /// returned, when nothing it depended on from outside moved --
-    /// translated when only its origin did. The copy keeps every `Arc`, so a
-    /// renderer comparing by pointer sees it unchanged, and it keeps the
-    /// caches' entries the subtree used alive. This does not touch the scene
-    /// [`Resolver::resolve`] keeps.
+    /// Every reused [`Memo`](crate::Memo) subtree is painted from `prev`, the
+    /// scene the previous call returned, when nothing it depended on from
+    /// outside moved -- translated when only its origin did. The copy keeps
+    /// every `Arc`, so a renderer comparing by pointer sees it unchanged, and
+    /// it keeps the caches' entries the subtree used alive. This does not
+    /// touch the scene [`Resolver::resolve`] keeps.
     pub fn resolve_after(
         &mut self,
         spec: &SceneSpec,
@@ -506,7 +524,28 @@ impl Resolver {
         prev: Option<&ResolvedScene>,
     ) -> Result<ResolvedScene, SceneError> {
         let (text, weld_cache) = (&mut self.text, &mut self.welds);
-        resolve_with(spec, text, weld_cache, glide, prev)
+        resolve_with(spec, text, weld_cache, glide, prev.map(PrevScene::Borrowed)).map(|(s, _)| s)
+    }
+    /// Like [`Resolver::resolve_after`], but takes unique ownership of `prev`
+    /// so retained [`Memo`](crate::Memo) spans splice in place directly into
+    /// `prev`'s paint and surface buffers with zero per-entry cloning.
+    ///
+    /// Returns `(scene, hit_geometry_unchanged)`, where `hit_geometry_unchanged`
+    /// is `true` only when every surface's hit geometry matches `prev`. On
+    /// error, `prev` is left untouched.
+    pub fn resolve_in_place(
+        &mut self,
+        spec: &SceneSpec,
+        glide: &mut dyn FnMut(&Id, &crate::Element, Frame) -> Frame,
+        prev: &mut Option<ResolvedScene>,
+    ) -> Result<(ResolvedScene, bool), SceneError> {
+        let (text, weld_cache) = (&mut self.text, &mut self.welds);
+        let prev_arg = if prev.is_some() {
+            Some(PrevScene::Owned(prev))
+        } else {
+            None
+        };
+        resolve_with(spec, text, weld_cache, glide, prev_arg)
     }
 }
 
@@ -522,6 +561,7 @@ impl TextState {
             &mut |_, _, f| f,
             None,
         )
+        .map(|(s, _)| s)
     }
 }
 
@@ -530,8 +570,8 @@ fn resolve_with(
     text: &mut TextState,
     weld_cache: &mut crate::WeldCache,
     glide: &mut dyn FnMut(&Id, &crate::Element, Frame) -> Frame,
-    prev: Option<&ResolvedScene>,
-) -> Result<ResolvedScene, SceneError> {
+    prev: Option<PrevScene<'_>>,
+) -> Result<(ResolvedScene, bool), SceneError> {
     spec.validate()?;
     text.retain_for(spec);
     let mut runs = Runs {
@@ -602,9 +642,11 @@ fn resolve_with(
             pending.extend(node.children().iter().rev());
         }
     }
-    let (paint, mut surfaces, mut at) = std::mem::take(&mut text.spare);
-    surfaces.reserve(nodes);
-    at.reserve(nodes);
+    let (spare_paint, mut spare_surfaces, spare_at) = std::mem::take(&mut text.spare);
+    if prev.is_none() {
+        spare_surfaces.reserve(nodes);
+    }
+    let prev_ref = prev.as_ref().and_then(PrevScene::as_ref);
     let mut w = Walk {
         transform: mui_geometry::kurbo::Affine::IDENTITY,
         spec,
@@ -623,14 +665,13 @@ fn resolve_with(
         runs,
         plan: Plan::default(),
         out: Out {
-            paint,
-            surfaces,
-            at,
+            paint: splice::PaintPlan::new(spare_paint),
+            surfaces: splice::SurfacePlan::new(spare_surfaces),
             external_welds: HashMap::default(),
             deferred: Vec::new(),
         },
         memo: Memos {
-            prev,
+            prev: prev_ref,
             spans: Vec::new(),
             age: 0,
         },
@@ -665,9 +706,8 @@ fn resolve_with(
         tree: Tree { frames, .. },
         out:
             Out {
-                paint,
-                surfaces,
-                at,
+                paint: paint_plan,
+                surfaces: surface_plan,
                 external_welds,
                 ..
             },
@@ -680,17 +720,37 @@ fn resolve_with(
         Cow::Owned(frames) => layout.reframe(&spec.root, frames)?,
         Cow::Borrowed(_) => layout,
     };
+    let (paint, surfaces, at, hit_unchanged) = match prev {
+        Some(PrevScene::Owned(slot)) => {
+            let old = slot.take().expect("owned previous scene present");
+            let (paint, rec_paint) = paint_plan.apply_in_place(old.paint);
+            let (surfaces, at, rec_surfaces, rec_at, hit_unchanged) =
+                surface_plan.apply_in_place(old.surfaces, old.at, spare_at);
+            text.spare = (rec_paint, rec_surfaces, rec_at);
+            (paint, surfaces, at, hit_unchanged)
+        }
+        other => {
+            let prev_ref = other.as_ref().and_then(PrevScene::as_ref);
+            let paint = paint_plan.materialize(prev_ref.map(|p| p.paint.as_slice()));
+            let (surfaces, at) =
+                surface_plan.materialize(prev_ref.map(|p| p.surfaces.as_slice()), spare_at);
+            (paint, surfaces, at, false)
+        }
+    };
     text.sweep(age);
-    Ok(ResolvedScene {
-        layout,
-        paint,
-        surfaces,
-        at,
-        external_welds,
-        memos,
-        device_scale: spec.device_scale,
-        revision: resolved::next_revision(),
-    })
+    Ok((
+        ResolvedScene {
+            layout,
+            paint,
+            surfaces,
+            at,
+            external_welds,
+            memos,
+            device_scale: spec.device_scale,
+            revision: resolved::next_revision(),
+        },
+        hit_unchanged,
+    ))
 }
 
 #[cfg(test)]

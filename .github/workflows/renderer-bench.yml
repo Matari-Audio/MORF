@@ -8,7 +8,7 @@ on:
       - tools/renderer-bench/**
       - tools/gpui-host-probe/**
       - crates/mui-preview/src/scenes.rs
-      - crates/mui-material/tests/material_welding.rs
+      - crates/mui-scene/tests/material_welding.rs
       - .github/workflows/renderer-bench.yml
       - .github/actions/native-setup/**
       - tools/ci/ui.py

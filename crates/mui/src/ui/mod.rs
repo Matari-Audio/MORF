@@ -294,38 +294,12 @@ pub struct Ui {
 }
 
 fn same_hit_geometry(a: &ResolvedScene, b: &ResolvedScene) -> bool {
-    // The scene's caches hand an unchanged outline back as the same Arc:
-    // compare by pointer before walking the commands.
-    fn same<'p>(
-        a: impl ExactSizeIterator<Item = &'p Arc<mui_geometry::Path>>,
-        mut b: impl ExactSizeIterator<Item = &'p Arc<mui_geometry::Path>>,
-    ) -> bool {
-        a.len() == b.len() && a.zip(&mut b).all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
-    }
     let mut a = a.surfaces();
     let mut b = b.surfaces();
     loop {
         match (a.next(), b.next()) {
             (None, None) => return true,
-            (Some(a), Some(b))
-                if a.key == b.key
-                    && a.disabled == b.disabled
-                    && a.pointer_states == b.pointer_states
-                    && same([&a.path].into_iter(), [&b.path].into_iter())
-                    && a.offset == b.offset
-                    && a.transform == b.transform
-                    && a.clip == b.clip
-                    && same(
-                        a.clip_paths().unwrap_or(&[]).iter().map(|c| &c.0),
-                        b.clip_paths().unwrap_or(&[]).iter().map(|c| &c.0),
-                    )
-                    && a.clip_paths().unwrap_or(&[]).iter().map(|c| c.1).eq(b
-                        .clip_paths()
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|c| c.1))
-                    && a.hits.iter().map(|h| &h.0).eq(b.hits.iter().map(|h| &h.0))
-                    && same(a.hits.iter().map(|h| &h.1), b.hits.iter().map(|h| &h.1)) => {}
+            (Some(a), Some(b)) if a.same_hit_geometry(b) => {}
             _ => return false,
         }
     }

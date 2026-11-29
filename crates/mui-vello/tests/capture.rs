@@ -1,5 +1,4 @@
 #![cfg(feature = "cpu")]
-use mui_material::Capture;
 use mui_scene::{ResolvedScene, prelude::*};
 use mui_vello::{
     Cache, Cpu,
@@ -115,7 +114,7 @@ fn ordered_fragments_preserve_late_floats_over_other_parts() {
     );
 }
 
-fn assert_reassembles(scene: &ResolvedScene, layers: &[mui_material::CaptureLayer]) {
+fn assert_reassembles(scene: &ResolvedScene, layers: &[mui_scene::CaptureLayer]) {
     let mut assembled = vec![[0.; 4]; 120 * 80];
     for layer in layers {
         for (dst, src) in assembled.iter_mut().zip(raster(&layer.scene)) {

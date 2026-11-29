@@ -1,5 +1,6 @@
 //! Screen-space reflection and glass. Needs a GPU adapter; with none each
 //! test says so and passes.
+use super::Material;
 use super::*;
 use mui_scene::prelude::*;
 

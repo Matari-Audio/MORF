@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use color::{AlphaColor, Hsl, Oklch, Srgb};
 use mui_input::Button;
-use mui_material::prelude::*;
 use mui_scene::SpacingToken;
+use mui_scene::prelude::*;
 
 use crate::Ui;
 use crate::widgets::{Response, Variant, button, presets, slider, text_input};

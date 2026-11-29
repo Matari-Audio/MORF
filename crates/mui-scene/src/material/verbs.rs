@@ -1,8 +1,4 @@
-// Also compiled into mui-scene's own unit tests (`#[path]` there), whose
-// fixtures use these verbs: a dev-dependency on this crate would hand them a
-// second, incompatible copy of mui-scene's types. So: names come from the
-// parent module only, never from `mui_scene::` or `crate::` directly.
-use super::{BorderRamp, Carve, El, Element, Fill, Id, Spacing, Styled};
+use crate::{BorderRamp, Carve, El, Element, Fill, Id, Spacing, Styled};
 
 /// Outline, surface and border-material verbs on an [`El`].
 pub trait Material: Styled {
@@ -10,7 +6,7 @@ pub trait Material: Styled {
     /// shape. Only the outline is shared: each child keeps its own paint.
     /// Shells, strokes, shadows, clips and `.inside(..)` follow the union.
     /// To blend the children's paint across the seam instead, see
-    /// [`Styled::weld`](mui_scene::Styled::weld).
+    /// [`Styled::weld`](crate::Styled::weld).
     fn union(mut self, f: impl Into<Fill>) -> Self {
         let s = self.style_mut();
         s.union = Some(true);
@@ -68,7 +64,7 @@ pub trait Material: Styled {
     /// after this call is squared too.
     ///
     /// ```
-    /// use mui_material::prelude::*;
+    /// use mui_scene::prelude::*;
     /// let strip = row![block(60., 28.), block(60., 28.)].radius(Corner::Field).segmented();
     /// assert!(strip.payload().has(mui_scene::Element::SEGMENTED) && strip.is_clip());
     /// ```
@@ -82,7 +78,7 @@ pub trait Material: Styled {
     /// icon or canvas node holds it over its content.
     ///
     /// ```
-    /// use mui_material::prelude::*;
+    /// use mui_scene::prelude::*;
     /// let ring = block(64., 64.).pill().fill(Role::Primary).cut(block(40., 40.).pill());
     /// assert!(ring.children()[0].payload().carve.is_some());
     /// ```
@@ -90,7 +86,7 @@ pub trait Material: Styled {
     /// Keeps only what `el` overlaps: boolean intersection. See [`cut`](Material::cut).
     ///
     /// ```
-    /// use mui_material::prelude::*;
+    /// use mui_scene::prelude::*;
     /// let half = stack![].square(64.).fill(Role::Primary).keep(block(32., 64.));
     /// assert!(half.children()[0].payload().carve.is_some());
     /// ```

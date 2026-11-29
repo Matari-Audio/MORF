@@ -1,5 +1,6 @@
 //! Glass traced through the slabs (`Shot::trace`). Needs a GPU adapter;
 //! with none each test says so and passes.
+use super::Material;
 use super::*;
 use mui_scene::prelude::*;
 

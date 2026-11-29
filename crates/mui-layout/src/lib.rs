@@ -27,6 +27,7 @@ pub use grid::GridTrack;
 mod len;
 pub mod lint;
 mod measure;
+pub mod motion;
 mod node;
 mod pin;
 

@@ -7,7 +7,7 @@ mod scenes;
 
 #[allow(dead_code)]
 mod material_fixture {
-    include!("../../../crates/mui-material/tests/material_welding.rs");
+    include!("../../../crates/mui-scene/tests/material_welding.rs");
 
     pub fn specimen() -> El {
         tree(Weld::all())

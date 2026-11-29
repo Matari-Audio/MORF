@@ -418,28 +418,66 @@ impl Ui {
         spec.scroll_bars = Some(heats);
         let mut glided = false;
         let reduced = self.reduced_motion();
+        let needs_ghost_source = !reduced
+            && self
+                .nodes
+                .iter()
+                .any(|(k, n)| n.appearing.is_some_and(|(seen, _)| !seen) && named(k));
+        let mut owned_prev = if needs_ghost_source {
+            None
+        } else {
+            match self.scene.take() {
+                Some(arc) => match Arc::try_unwrap(arc) {
+                    Ok(prev) => Some(prev),
+                    Err(arc) => {
+                        self.scene = Some(arc);
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
         let nodes = &mut self.nodes;
-        let scene = self.resolver.resolve_after(
-            &spec,
-            &mut |key, e, target| {
-                let spring = e.extras().layout_transition.unwrap_or(Spring::DEFAULT);
-                let t = [target.x, target.y, target.size.width, target.size.height];
-                let (seen, s) = node(nodes, key)
-                    .glide
-                    .get_or_insert_with(|| (false, enter(spring, t, e.extras().appear)));
-                *seen = true;
-                for (s, t) in s.iter_mut().zip(t) {
-                    s.to(t);
-                    glided |= step_spring(s, dt, reduced);
+        let mut glide_cb = |key: &Id, e: &mui_scene::Element, target: mui_scene::Frame| {
+            let spring = e.extras().layout_transition.unwrap_or(Spring::DEFAULT);
+            let t = [target.x, target.y, target.size.width, target.size.height];
+            let (seen, s) = node(nodes, key)
+                .glide
+                .get_or_insert_with(|| (false, enter(spring, t, e.extras().appear)));
+            *seen = true;
+            for (s, t) in s.iter_mut().zip(t) {
+                s.to(t);
+                glided |= step_spring(s, dt, reduced);
+            }
+            mui_scene::Frame {
+                x: s[0].value,
+                y: s[1].value,
+                size: Size::new(s[2].value, s[3].value),
+            }
+        };
+        let (scene, hit_unchanged) = if owned_prev.is_some() {
+            match self
+                .resolver
+                .resolve_in_place(&spec, &mut glide_cb, &mut owned_prev)
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    if let Some(prev) = owned_prev {
+                        self.scene = Some(Arc::new(prev));
+                    }
+                    return Err(err);
                 }
-                mui_scene::Frame {
-                    x: s[0].value,
-                    y: s[1].value,
-                    size: Size::new(s[2].value, s[3].value),
-                }
-            },
-            self.scene.as_deref(),
-        )?;
+            }
+        } else {
+            let scene = self
+                .resolver
+                .resolve_after(&spec, &mut glide_cb, self.scene.as_deref())?;
+            let unchanged = self
+                .scene
+                .as_ref()
+                .is_some_and(|previous| same_hit_geometry(previous, &scene));
+            (scene, unchanged)
+        };
         let found = self.resolver.take_found_fallbacks();
         if !found.is_empty() {
             self.invalidate_retained();
@@ -447,11 +485,7 @@ impl Ui {
             self.runs.set_fallbacks(self.fallback_fonts.clone());
             self.repaint_in(0.0);
         }
-        if self
-            .scene
-            .as_ref()
-            .is_none_or(|previous| !same_hit_geometry(previous, &scene))
-        {
+        if !hit_unchanged {
             // Named nodes are the gesture targets, in z-order, and so is an
             // unnamed one that declared a hover or press look, by its tree
             // path: it routes exactly as it would with an id. Every other

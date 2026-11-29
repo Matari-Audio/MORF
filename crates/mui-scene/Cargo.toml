@@ -16,7 +16,6 @@ symbols-outlined = ["mui-symbols/font-outlined"]
 mui-weld.workspace = true
 mui-geometry.workspace = true
 mui-style.workspace = true
-mui-motion.workspace = true
 mui-layout.workspace = true
 mui-text.workspace = true
 # `sym`, in the prelude for `icon(sym::HOME)`.
@@ -25,7 +24,6 @@ rustc-hash.workspace = true
 smallvec = "1.16"
 
 [dev-dependencies]
-mui-material.workspace = true
 epaint_default_fonts.workspace = true
 ttf-inter.workspace = true
 

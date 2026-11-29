@@ -136,3 +136,129 @@ fn automatic_retention_paints_what_a_full_rebuild_does() {
     assert!(a.clicks > 0 && a.clicks == b.clicks, "the presses landed");
     assert!(reused > 60, "a resting row is reused: {reused} of 120");
 }
+
+/// Differential Retention-Soundness Oracle for `Ui::frame`: mutates a
+/// multi-node tree through steady frames, targeted node edits, structural
+/// child insertions/removals, scrolling, and keyed child reordering—resolving
+/// both WITH automatic retention / live in-place span splicing and WITHOUT
+/// retention (fresh from scratch)—and asserts identical `ResolvedScene` paint
+/// lists, surfaces, and strictly advancing revisions.
+#[test]
+fn differential_retention_soundness_oracle_matches_fresh_resolve() {
+    let font = Font::new(epaint_default_fonts::HACK_REGULAR).unwrap();
+    let mut retained = Ui::default().font(font.clone());
+    let mut fresh = Ui::default().font(font);
+    fresh.set_auto_retain(false);
+
+    let build = |step: usize| {
+        let active = step % 4;
+        let show_badge = step % 3 == 1;
+        let reverse_cards = step == 6 || step == 7;
+        let scroll_y = if step >= 4 { 14.0 } else { 0.0 };
+
+        let mut cards = Vec::new();
+        for idx in 0..4usize {
+            let role = if idx == active {
+                Role::Primary
+            } else {
+                Role::Raised
+            };
+            let mut body = vec![
+                block(24., 14.)
+                    .fill(role)
+                    .radius(4.)
+                    .id(format!("c{idx}.swatch")),
+                text(format!(
+                    "card {idx} step {}",
+                    if idx == active { step } else { 0 }
+                ))
+                .id(format!("c{idx}.label")),
+                block(16., 10.)
+                    .fill(Role::Surface)
+                    .id(format!("c{idx}.pad")),
+            ];
+            if idx == 1 && show_badge {
+                body.push(
+                    block(12., 12.)
+                        .fill(Role::Secondary)
+                        .stroke(Role::Ink)
+                        .stroke_width(1.5)
+                        .id("c1.badge"),
+                );
+            }
+            cards.push(
+                row(body)
+                    .gap(4.)
+                    .pad(4.)
+                    .fill(Role::Surface)
+                    .radius(6.)
+                    .id(format!("card{idx}")),
+            );
+        }
+        if reverse_cards {
+            cards.reverse();
+        }
+        let scroller = col(cards)
+            .gap(4.)
+            .size(240., 90.)
+            .scroll()
+            .scrolled(0., scroll_y)
+            .id("scroller");
+        let footer = row([
+            text("static-footer").id("footer.txt"),
+            block(20., 10.).fill(Role::Raised).id("footer.a"),
+            block(20., 10.).fill(Role::Raised).id("footer.b"),
+            block(20., 10.).fill(Role::Raised).id("footer.c"),
+        ])
+        .gap(4.)
+        .id("footer");
+        col([scroller, footer])
+            .gap(6.)
+            .align(Align::Start)
+            .id("root")
+    };
+
+    let mut last_rev = 0u64;
+    let mut footer_reused = 0usize;
+    for step in 0..10 {
+        // Hold no `scene_snapshot` across `frame` so `retained` takes the live
+        // in-place span splicing fast path (`Arc::try_unwrap`).
+        let (retained_paint, retained_surfaces, rev) = {
+            let f = retained
+                .frame(build(step), ROOM, Input::default(), 0.016)
+                .unwrap();
+            footer_reused += usize::from(f.scene.memos_at("footer").any(|(_, r)| r));
+            (
+                f.scene.paint.clone(),
+                f.scene.surfaces().cloned().collect::<Vec<_>>(),
+                f.scene.revision(),
+            )
+        };
+        assert!(
+            rev > last_rev,
+            "revision must advance on every resolved frame at step {step}"
+        );
+        last_rev = rev;
+
+        let fresh_frame = fresh
+            .frame(build(step), ROOM, Input::default(), 0.016)
+            .unwrap();
+        assert_eq!(
+            retained_paint, fresh_frame.scene.paint,
+            "paint list diverged between retained in-place splice and fresh resolve at step {step}"
+        );
+        let fresh_surfaces: Vec<_> = fresh_frame.scene.surfaces().cloned().collect();
+        assert_eq!(
+            retained_surfaces, fresh_surfaces,
+            "surface list diverged between retained in-place splice and fresh resolve at step {step}"
+        );
+        assert!(
+            fresh_frame.scene.memos_at("footer").next().is_none(),
+            "fresh resolve must not create memos"
+        );
+    }
+    assert!(
+        footer_reused >= 8,
+        "unchanged footer subtree should be retained across frames: {footer_reused}"
+    );
+}
