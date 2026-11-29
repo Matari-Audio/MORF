@@ -4,9 +4,9 @@ Rebase baseline: `fcada6a9` (hosted UI suite, PR #140). Original implementation
 baseline: `9d1059cc` (`fix/gpu-crash-fallback`). The field report has no logs;
 none of these mechanisms establishes the cause of that particular crash.
 Coordinator owns local builds and tests. Implementation validation runs only on
-public MUI hosted runners; real-device qualification remains separate.
+public MORF hosted runners; real-device qualification remains separate.
 
-**11 November 2026: the GPU renderer is now the quad pass** (`mui_vello::quad`
+**11 November 2026: the GPU renderer is now the quad pass** (`morf_vello::quad`
 behind `effects::GpuRenderer`): render pipelines only, no compute shaders, no
 storage buffers, no workgroup memory. What below was only true of classic
 Vello, since deleted (checked compute shaders, workgroup zeroing, the tile-allocation patch,
@@ -15,7 +15,7 @@ storage) is gone with it. Adapter selection now asks WebGL2-class limits at
 the adapter's own texture size and the texture usages the pass creates
 (`host/selection.rs`); compute is no longer required. Everything else here
 holds: DX12-first backend order, the WARP gate, the pipeline
-cache, DX12 pipeline creation serialised per plugin image (now MUI's own
+cache, DX12 pipeline creation serialised per plugin image (now MORF's own
 gate in `effects::gate`), device-loss rebuild, CPU first frame and retry
 pacing.
 
@@ -24,9 +24,9 @@ pacing.
 | Path / format | Thread and overlap | Owner: create → adopt/reject → retire/drop | Bounds / overload / recovery | Distinguishing proof |
 |---|---|---|---|---|
 | Native editor startup, CLAP/VST3/AU/standalone | GPU init worker; multiple editors may initialize concurrently | Session owns instance/device; each candidate owns pending trial and pipelines until accepted; rejected resources drop on initializer | Finite backend/adapter list; unsupported limits/formats reject before device request; next backend then CPU | Headless ranking/limit/candidate tests; real Windows Intel first-frame journal |
-| MUI pipeline creation, every GPU consumer | Init workers; resize/presenter setup may overlap other editors | Shared device owns shader cache; renderer owns pipelines | DX12 compilation serialized across MUI pipelines | Naga downlevel validation of every shader; GNU release FXC and MSVC DXC runs |
+| MORF pipeline creation, every GPU consumer | Init workers; resize/presenter setup may overlap other editors | Shared device owns shader cache; renderer owns pipelines | DX12 compilation serialized across MORF pipelines | Naga downlevel validation of every shader; GNU release FXC and MSVC DXC runs |
 | Surface configure/resize/present, native hosts | Window callback; rendering worker where supported; never audio callback | Host owns surface and matching config; replacement validates anew | Zero size skipped; caps select format/alpha/present; lost device rebuild or CPU, lost surface recreate | Surface-selection tests; native_editor smoke and forced loss/reopen |
-| Hosted WARP admission | GPU initialization worker before device creation | Selection rejects CPU DX12 Microsoft adapters before requesting a device unless both test gates pass | Requires compiled `test-support` AND `MUI_TEST_ALLOW_WARP=1`; production cannot opt in | Pure admission policy test in `host::selection::tests`, plus hosted StaticDxc/FXC presentation |
+| Hosted WARP admission | GPU initialization worker before device creation | Selection rejects CPU DX12 Microsoft adapters before requesting a device unless both test gates pass | Requires compiled `test-support` AND `MORF_TEST_ALLOW_WARP=1`; production cannot opt in | Pure admission policy test in `host::selection::tests`, plus hosted StaticDxc/FXC presentation |
 | Offscreen readback, Windows native CPU presentation of GPU-rendered frames | Editor render worker | Offscreen owns COPY_DST/MAP_READ buffer; map view drops before unmap | Bounded bitmap dimensions and map deadline; errors return to existing CPU recovery | Intel/AMD shared-memory resize/damage/readback runs |
 
 Audio execution paths, parameter IDs and session state are unchanged. Rendering
@@ -63,7 +63,7 @@ retains automatic damage and existing display pacing; no frame cap is added.
   [wgpu issue 10547](https://github.com/gfx-rs/wgpu/issues/10547) reports a
   non-atomic FXC blob reference-count race in wgpu 30.0.1. The locked local
   `wgpu-hal` cache indeed clones shader blobs under its cache lock and returns
-  them to pipeline callers. All MUI DX12 pipeline construction shares one
+  them to pipeline callers. All MORF DX12 pipeline construction shares one
   compilation gate per plugin image, on the dedicated 8 MiB worker (unless
   explicitly requested inline). This report is a lead plus source
   confirmation, not a measurement made here. GNU remains FXC unless existing dynamic-DXC
@@ -74,7 +74,7 @@ retains automatic damage and existing display pacing; no frame cap is added.
   backend, device type, driver and driver_info, followed by a separate reason.
   This avoids the 2 KiB message bound truncating a failure behind a full limits
   dump. `backend_policy` records compiler, enabled APIs and instance flags.
-  The existing log root remains `%LOCALAPPDATA%\MUI\session-*.log`.
+  The existing log root remains `%LOCALAPPDATA%\MORF\session-*.log`.
 
 ## Cost and other iGPU checks
 
@@ -114,7 +114,7 @@ short WebGL2-class limits, offered surface modes and rejection; Naga
 validates every shader the renderer builds for a GLES 3 device.
 
 Coordinator commands and the final branch/commit are in
-`/mnt/Windows11/DEV_WORKSPACE/BuildScratch/mui-igpu-rebase-handoff.md`.
+`/mnt/Windows11/DEV_WORKSPACE/BuildScratch/morf-igpu-rebase-handoff.md`.
 
 Still required: real Windows 10 Intel Gen9/Gen11 and AMD APU GPU-rendered
 first-frame completion, resize, animation, multiple editors, close/reopen,

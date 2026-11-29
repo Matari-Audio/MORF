@@ -3078,32 +3078,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "moxcms"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
-dependencies = [
- "num-traits",
- "pxfm",
-]
-
-[[package]]
-name = "mui"
+name = "morf"
 version = "0.4.2"
 dependencies = [
  "color",
- "mui-geometry",
- "mui-input",
- "mui-layout",
- "mui-scene",
- "mui-text",
- "mui-vello",
+ "morf-geometry",
+ "morf-input",
+ "morf-layout",
+ "morf-scene",
+ "morf-text",
+ "morf-vello",
  "rustc-hash 2.1.3",
  "unicode-segmentation",
 ]
 
 [[package]]
-name = "mui-geometry"
+name = "morf-geometry"
 version = "0.4.2"
 dependencies = [
  "i_overlay",
@@ -3112,7 +3102,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-gpui-host-probe"
+name = "morf-gpui-host-probe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -3120,20 +3110,20 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
- "mui",
- "mui-vello",
+ "morf",
+ "morf-vello",
  "serde_json",
  "smallvec",
 ]
 
 [[package]]
-name = "mui-hal"
+name = "morf-hal"
 version = "0.4.2"
 dependencies = [
  "ash",
  "bitflags 2.13.2",
- "mui-present",
- "mui-shaders",
+ "morf-present",
+ "morf-shaders",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -3146,16 +3136,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-input"
+name = "morf-input"
 version = "0.4.2"
 dependencies = [
- "mui-geometry",
- "mui-layout",
+ "morf-geometry",
+ "morf-layout",
  "rustc-hash 2.1.3",
 ]
 
 [[package]]
-name = "mui-layout"
+name = "morf-layout"
 version = "0.4.2"
 dependencies = [
  "arrayvec",
@@ -3164,7 +3154,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-present"
+name = "morf-present"
 version = "0.4.2"
 dependencies = [
  "ash",
@@ -3185,48 +3175,48 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-scene"
+name = "morf-scene"
 version = "0.4.2"
 dependencies = [
- "mui-geometry",
- "mui-layout",
- "mui-style",
- "mui-symbols",
- "mui-text",
- "mui-weld",
+ "morf-geometry",
+ "morf-layout",
+ "morf-style",
+ "morf-symbols",
+ "morf-text",
+ "morf-weld",
  "rustc-hash 2.1.3",
  "smallvec",
 ]
 
 [[package]]
-name = "mui-shaders"
+name = "morf-shaders"
 version = "0.4.2"
 dependencies = [
  "naga 30.0.1",
 ]
 
 [[package]]
-name = "mui-style"
+name = "morf-style"
 version = "0.4.2"
 dependencies = [
  "color",
  "kurbo",
- "mui-geometry",
- "mui-layout",
- "mui-text",
+ "morf-geometry",
+ "morf-layout",
+ "morf-text",
  "peniko",
 ]
 
 [[package]]
-name = "mui-symbols"
+name = "morf-symbols"
 version = "0.4.2"
 
 [[package]]
-name = "mui-text"
+name = "morf-text"
 version = "0.4.2"
 dependencies = [
  "harfrust 0.13.3",
- "mui-geometry",
+ "morf-geometry",
  "skrifa 0.46.2",
  "smallvec",
  "unicode-bidi",
@@ -3235,16 +3225,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-vello"
+name = "morf-vello"
 version = "0.4.2"
 dependencies = [
  "glifo",
  "mach-dxcompiler-rs",
- "mui-geometry",
- "mui-hal",
- "mui-present",
- "mui-scene",
- "mui-weld",
+ "morf-geometry",
+ "morf-hal",
+ "morf-present",
+ "morf-scene",
+ "morf-weld",
  "rustc-hash 2.1.3",
  "vello_common",
  "vello_cpu",
@@ -3252,12 +3242,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-weld"
+name = "morf-weld"
 version = "0.4.2"
 dependencies = [
  "color",
  "kurbo",
  "rustc-hash 2.1.3",
+]
+
+[[package]]
+name = "moxcms"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
+dependencies = [
+ "num-traits",
+ "pxfm",
 ]
 
 [[package]]

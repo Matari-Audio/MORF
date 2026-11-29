@@ -1,4 +1,4 @@
-/* Executable specification for mui-weld. No framework or network dependency.
+/* Executable specification for morf-weld. No framework or network dependency.
  * This is a JS reference, NOT the Rust implementation running in a browser. */
 export const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
 const smoothstep = x => x * x * (3 - 2 * x);

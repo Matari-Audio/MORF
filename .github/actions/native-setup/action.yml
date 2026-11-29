@@ -42,5 +42,5 @@ runs:
       if: runner.os == 'Windows' && inputs.warp == 'true'
       shell: pwsh
       env:
-        MUI_CI_WORKSPACES: ${{ inputs.workspaces }}
+        MORF_CI_WORKSPACES: ${{ inputs.workspaces }}
       run: ./tools/ci/install-warp.ps1

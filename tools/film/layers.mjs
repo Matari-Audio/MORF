@@ -3,7 +3,7 @@
  */
 export function validateScene(scene) {
   if (!scene || scene.version !== 1 || !Array.isArray(scene.layers) || !scene.layers.length)
-    throw new Error('Expected a version 1 MUI capture manifest with layers.');
+    throw new Error('Expected a version 1 MORF capture manifest with layers.');
   for (const key of ['width', 'height', 'scale'])
     if (!Number.isFinite(scene[key]) || scene[key] <= 0) throw new Error(`Invalid ${key}.`);
   const ids = new Set();
@@ -28,17 +28,17 @@ export function poseTransform({ x = 0, y = 0, z = 0, rotateX = 0, rotateY = 0, r
 export function mountLayers(container, scene, assetBase, textures = {}, decoded = false) {
   validateScene(scene);
   const world = document.createElement('div');
-  world.className = 'mui-world';
+  world.className = 'morf-world';
   Object.assign(world.style, { position:'relative', width:`${scene.width}px`, height:`${scene.height}px`, transformStyle:'preserve-3d' });
   const layers = new Map();
   const images = [];
   for (const layer of scene.layers) {
     const [x,y,w,h] = layer.rect;
     const plane = document.createElement('div');
-    plane.className = 'mui-plane';
+    plane.className = 'morf-plane';
     const group = layer.group ?? layer.id;
-    plane.dataset.muiId = group;
-    plane.id = `mui-${layer.id}`;
+    plane.dataset.morfId = group;
+    plane.id = `morf-${layer.id}`;
     Object.assign(plane.style, { position:'absolute', left:`${x}px`, top:`${y}px`, width:`${w}px`, height:`${h}px`, transformStyle:'preserve-3d', transformOrigin:'50% 50%' });
     const img = document.createElement('img');
     img.alt = layer.id === 'background' ? 'Instrument editor chassis' : layer.id;
@@ -65,7 +65,7 @@ export function mountLayers(container, scene, assetBase, textures = {}, decoded 
     ready: decoded ? Promise.resolve() : Promise.all(images.map(img => img.decode())),
     setPose(id, pose) {
       const planes = layers.get(id);
-      if (!planes) throw new Error(`Unknown MUI layer: ${id}`);
+      if (!planes) throw new Error(`Unknown MORF layer: ${id}`);
       for (const plane of planes) plane.style.transform = poseTransform(pose);
     },
     reset() { for (const planes of layers.values()) for (const plane of planes) plane.style.transform = poseTransform(); },

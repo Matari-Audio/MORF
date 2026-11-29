@@ -1,4 +1,4 @@
-# MUI roadmap
+# MORF roadmap
 
 An inventory written against the tree. Every ticked line has a crate, a
 public function and a test behind it.
@@ -12,7 +12,7 @@ public function and a test behind it.
 - [x] Geometry: Booleans with holes, adaptive convex/concave fillets, exact
       rounded-rect inset/outset, general parallel offsets, validation.
 - [x] Text: glyph and string outlines from variable fonts, as paths.
-- [x] Scene (was `mui-core`): the `Paints`/`Styled` DSL (`fill`, `stroke`, `radius`, `pill`,
+- [x] Scene (was `morf-core`): the `Paints`/`Styled` DSL (`fill`, `stroke`, `radius`, `pill`,
       `shadow`, `shell`, `weld`, `text_size`), `Role`/`Fill`/`Gradient`/`Paint`,
       Oklch palette with checked legibility, the tree walk to a z-ordered
       paint list, `Spring`.
@@ -22,9 +22,9 @@ public function and a test behind it.
       the instanced SDF quad pass behind `effects::GpuRenderer`, tested
       against `vello_cpu`. (Shipped first over `vello_hybrid`, then compute
       Vello; both are gone, see MIGRATION.md.)
-- [x] `mui::Ui`: the per-frame runtime with spring-smoothed hover and press;
+- [x] `morf::Ui`: the per-frame runtime with spring-smoothed hover and press;
       `slider`, `knob`, `toggle`, `button` as compositions of flex shares.
-- [x] Preview: the gallery is one `mui` tree, sidebar included, its text
+- [x] Preview: the gallery is one `morf` tree, sidebar included, its text
       renders as hinted glyph runs, and `moose-baseview`'s wheel, keys,
       modifiers and cursor icon ride through `Input` / `Frame`.
 - [x] Scene DSL sugar: `row!`/`col!`/`stack!`/`grid!` taking anything
@@ -56,28 +56,28 @@ public function and a test behind it.
       transitions that retarget mid-flight, and `Ui::tween`.
 - [x] Plugin parameter gestures: `Ui::edit` / `Frame::edits` bracket every
       capture, cancelled ones included.
-- [x] Owned native windowing (`moose-baseview` + `mui-baseview`): embeds DAW
-      plugin editors (CLAP, VST3, AU, AAX via `moose-mui`) and hosts standalone
+- [x] Owned native windowing (`moose-baseview` + `morf-baseview`): embeds DAW
+      plugin editors (CLAP, VST3, AU, AAX via `moose-morf`) and hosts standalone
       top-level windows (X11, native Wayland `xdg_toplevel`, Win32, macOS
       Cocoa) with host scale, resize floor, focus-loss cancel, clipboard, IME,
       cursors, direct AccessKit, push-driven 0 Hz settled idle, `DeviceType::Cpu`
       rejection, budgeted >16 MP HiDPI/ultrawide rendering, and GPU recovery.
-      Legacy `mui-truce`, `mui-winit`, `accesskit_winit`, and the `winit` fork
+      Legacy `morf-truce`, `morf-winit`, `accesskit_winit`, and the `winit` fork
       are retired.
 - [x] Images: `Image::rgba` + `Fill::Image` with `Cover`/`Contain`/`Fill`,
       and `Path::from_svg_data` for an icon's `d` attribute. `vello_cpu`
       paints the pixmap; the quad pass uploads it once as a texture and
       samples it.
-- [x] AccessKit: `mui-access` turns a `ResolvedScene` into a `TreeUpdate`,
-      and `mui-baseview` publishes it directly via `accesskit_unix` /
+- [x] AccessKit: `morf-access` turns a `ResolvedScene` into a `TreeUpdate`,
+      and `morf-baseview` publishes it directly via `accesskit_unix` /
       `accesskit_macos` / `accesskit_windows` (no `accesskit_winit`).
-- [x] `mui_vello::PathCache` / `paint_cached`: measured at ~0.08 ms a frame
+- [x] `morf_vello::PathCache` / `paint_cached`: measured at ~0.08 ms a frame
       on the bench editor, then deleted as not worth its API.
-- [x] Image eviction: the renderer-owned `mui_vello::Cache` holds a `Weak`
+- [x] Image eviction: the renderer-owned `morf_vello::Cache` holds a `Weak`
       per buffer and drops the entries the app has let go of,
       `Renderer::destroy_image` included, and an image the atlas has no room
       for falls back to a solid.
-- [x] Preview: an F12 inspector, `MUI_PREVIEW_THEME` hot reload, a frame-cost
+- [x] Preview: an F12 inspector, `MORF_PREVIEW_THEME` hot reload, a frame-cost
       title bar, and a scene per feature above.
 - [x] Responsive without breakpoints: `clamp(min, pct, max)` lengths,
       `.min_col(px)` auto-fit grids, a grid cell clamped to its track, a float
@@ -121,15 +121,15 @@ public function and a test behind it.
       space or an emoji ZWJ sequence holds together. A word wider than the
       line still overflows at a char, not a grapheme cluster.
 - [x] Real semantic roles: `.a11y(A11y::..)` / `.named(..)` on any node, set
-      by every widget, so `mui-access` reports a named button and a slider
-      with its range instead of a pile of groups, and `mui-baseview` publishes
+      by every widget, so `morf-access` reports a named button and a slider
+      with its range instead of a pile of groups, and `morf-baseview` publishes
       directly to native AccessKit providers after each frame and serves
       Focus, Click, SetValue, Increment/Decrement and SetTextSelection requests.
 - [x] Presets that merge instead of clobbering: `Style::over`, `.preset(&s)`
       / `.base(&s)` / `.apply(f)`, `Paints` implemented for a bare `Style`,
       `.on(State::Hover, |s| ..)` resolved by the runtime, `.full()`,
       `Spacing::Step` over `SpacingScale::unit`, `Role::alpha`, and
-      `mui::presets::{panel, card, glass, chip, tile}`. `.pad(M).pad(12.)` is
+      `morf::presets::{panel, card, glass, chip, tile}`. `.pad(M).pad(12.)` is
       12 px now: a pixel pad clears the token slot.
 - [x] Paint the renderer already did: `GradientKind::{Linear, Radial, Conic}`
       behind `Gradient::{linear, radial, conic, vertical}`, `Style.shadow` a
@@ -177,12 +177,12 @@ public function and a test behind it.
 
 - [x] `State::Disabled` and `.disabled(flag)`, which are one feature: the
       node paints what it declared for `State::Disabled`, drops out of the
-      hit map and out of Tab, reports `disabled` to `mui-access`, and passes
+      hit map and out of Tab, reports `disabled` to `morf-access`, and passes
       all of that to its subtree. A gesture already in flight on it is
       cancelled with the `Edit::End` its host is owed.
 
 - [x] `curve(ui, id, &mut Curve)`: the envelope editor over the cubic model
-      `mui-motion` already had. One canvas, whose knots (`n{i}`) and tension
+      `morf-motion` already had. One canvas, whose knots (`n{i}`) and tension
       handles (`out{j}`/`in{j}`) are its hit shapes, so the drawn disc is the
       grab disc and the spine between them is not a target. The drag lands on
       `Curve::move_point`/`move_handle`, which clamp a knot to its neighbours
@@ -223,12 +223,12 @@ public function and a test behind it.
       Pointer gestures scene is the proof.
 
 - [x] The crate split: theme data, motion and the scalar/spacing vocabulary
-      sit under the element tree (`mui-style`, `mui-motion`, `mui-geometry`),
-      `mui-core` is `mui-scene`, the controls are `mui-widgets` behind a
-      `Host` trait (since folded into `mui::widgets`, taking `&mut Ui`
-      directly), and `mui` is the facade that owns the runtime and the
-      prelude. The graph is acyclic; the old `mui::core` alias is gone,
-      use `mui::scene`.
+      sit under the element tree (`morf-style`, `morf-motion`, `morf-geometry`),
+      `morf-core` is `morf-scene`, the controls are `morf-widgets` behind a
+      `Host` trait (since folded into `morf::widgets`, taking `&mut Ui`
+      directly), and `morf` is the facade that owns the runtime and the
+      prelude. The graph is acyclic; the old `morf::core` alias is gone,
+      use `morf::scene`.
 
 - [x] Live readouts and one-seed palettes: `.reserve("-88.8 dB")` measures a
       text node for the widest value it will ever show, `Ui::set_text(id, s)`
@@ -245,18 +245,18 @@ public function and a test behind it.
       relative to its animating ancestor, one that does not rides along),
       `.appear(Appear::..)` enters from an offset or scale and fades out where
       it stood, `.morph(name)` morphs the outline through
-      `mui_geometry::morph` when the name changes, `.identity(x)` carries
+      `morf_geometry::morph` when the name changes, `.identity(x)` carries
       springs, glides, focus, scroll, selection and a drag capture across a
       rename, `Keys`/`Ease` keyframes land motion on a time and `Ui::play`
       runs them on the runtime clock. Paint channels have stable ids, and
       opacity, stroke and shadow colour, shadow offset and spread, shell
       colour and gradient stops spring. `examples/motion_strip.rs` renders
       it as a filmstrip; the Motion scene is the proof.
-- [x] Trailers without a screen recorder: `mui-reel` plays a beat-timed
+- [x] Trailers without a screen recorder: `morf-reel` plays a beat-timed
       script (pointer paths, drags, clicks, keys, notes, a springed camera)
       against the real editor on the caller's clock, and writes a
       BT.709-tagged take, sample-locked audio, alpha layers, a per-frame
-      surface track, and HyperFrames and Remotion handoffs. `mui-stage`
+      surface track, and HyperFrames and Remotion handoffs. `morf-stage`
       shoots the same take on the GPU: layers on lit, extruded slabs under a
       perspective camera that can follow the script's punch-in, extruded 3D
       text, a reflective floor, a WGSL background, depth of field, bloom,
@@ -300,35 +300,35 @@ public function and a test behind it.
       layout. Re-breaking needs the measure pass it is avoiding.
 - [ ] A pin whose anchor is itself inside another pinned float reads that
       float's first-pass position; a dependency-ordered pin pass is the fix.
-- [x] `mui-baseview` forwards native composition and candidate-window state
+- [x] `morf-baseview` forwards native composition and candidate-window state
       through `moose-baseview`: Cocoa text services, Windows IMM32, Wayland
       text-input-v3, and X11 XIM. Ordered preedit, commit and selection events
-      share the editable field's shaped geometry. See `vendor/moose-baseview/README-MUI.md`.
+      share the editable field's shaped geometry. See `vendor/moose-baseview/README-MORF.md`.
 - [ ] Native IME acceptance in real DAW editors on Linux, Windows and macOS:
       cross-compilation and protocol regressions do not establish CJK input,
       candidate positioning, focus changes or close/reopen behavior in a host.
-- [x] Standalone native windows: `moose-baseview` + `mui-baseview::standalone`
+- [x] Standalone native windows: `moose-baseview` + `morf-baseview::standalone`
       own independent top-level windows across X11, native Wayland
       (`xdg_toplevel`), Windows, and macOS with clipboard, direct AccessKit,
       IME, dynamic titles, and push-driven 0 Hz idle scheduling.
 - [x] Keyboard propagation: on `moose-baseview` a key the editor ignores goes
       to the host, and on Windows the editor takes the keyboard only while a
       text field is focused or a key filter claims the shortcut.
-- [x] Wave 2A (`mui-present`): retained `WM_PAINT` DIB on Windows, an
+- [x] Wave 2A (`morf-present`): retained `WM_PAINT` DIB on Windows, an
       `IOSurface` ring on macOS, and X11 MIT-SHM or a Wayland `wl_shm`
       subsurface on Linux. The crate also provides DirectComposition and
       Vulkan swapchain hosts for the native GPU migration.
-- [x] Wave 2B shaders (`mui-shaders`): build-time SPIR-V, MSL, and HLSL
+- [x] Wave 2B shaders (`morf-shaders`): build-time SPIR-V, MSL, and HLSL
       generation and binding reflection for quad, blur, weld, and present.
-- [ ] Wave 3 (`mui-hal`): own ~2.5k LOC thin GPU HAL (`windows-sys` D3D11,
+- [ ] Wave 3 (`morf-hal`): own ~2.5k LOC thin GPU HAL (`windows-sys` D3D11,
       `objc2-metal`, `ash` Vulkan) with build-time WGSL compilation for the
       4-pass instanced SDF quad + analytic weld renderer, and retire `wgpu`.
 - [x] Keyboard value stepping: a focused slider or knob steps on the arrow,
       Page and Home/End keys, bracketed as one edit.
 - [ ] The text cache keeps exactly what the last resolve used, with no byte
-      budget; `mui_vello::Cache` never evicts a font while its renderer lives.
+      budget; `morf_vello::Cache` never evicts a font while its renderer lives.
 - [ ] No fuzzing or property campaigns over layout, welding or text input.
-- [ ] A shipping synth rewritten on MUI: the first real plugin editor on this stack, and
+- [ ] A shipping synth rewritten on MORF: the first real plugin editor on this stack, and
       the only honest test of whether the DSL survives a product.
 - [ ] The quad pass (the GPU path since compute Vello was deleted)
       measured on Windows, macOS, integrated GPUs and GLES/WebGL2: every
@@ -345,13 +345,13 @@ public function and a test behind it.
 - [ ] The first frame of a freshly-populated over-long `text_input` shows the
       head of the value: the widget has no inner width before its first
       layout. It catches up on the next frame.
-- [ ] `mui-access` still keys nodes by name, so a screen reader sees a
+- [ ] `morf-access` still keys nodes by name, so a screen reader sees a
       reordered slot as a new node; `.identity()` carries the runtime's own
       state across the rename but not the accessibility tree's.
 - [ ] A morph's hit shape and analytic shadow stay the target's for the
       frames it lasts, and shells snap; exits fade on top of the paint list
       rather than at their old depth.
-- [ ] `mui-stage` has no shadows cast between slabs, and its floor is a
+- [ ] `morf-stage` has no shadows cast between slabs, and its floor is a
       perfect mirror faded into its colour: no rough (blurred) reflection.
       Glyph walls follow the flattened outline, so a curve's facets show at
       an extreme close-up.

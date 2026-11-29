@@ -1,0 +1,17 @@
+[package]
+name = "morf-weld"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bounded, renderer-independent distance-field material welding for MORF"
+
+[dependencies]
+# Colour interchange with morf-style and peniko (both `color` types).
+color.workspace = true
+# The one Point/Vec2/Rect the workspace uses.
+kurbo.workspace = true
+rustc-hash.workspace = true
+
+[lints]
+workspace = true

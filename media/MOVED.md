@@ -2,16 +2,16 @@
 
 The media crates left the root workspace for `media/`, their own workspace
 (see docs/DSL-V2.md, "Structure changes"). One line per move, old → new, for
-`mui-migrate` and anyone with an old checkout.
+`morf-migrate` and anyone with an old checkout.
 
 | Old path | New path |
 | --- | --- |
-| `crates/mui-stage` | `media/mui-stage` |
-| `crates/mui-reel` | `media/mui-reel` |
-| `crates/mui-motion-bridge` | `media/mui-motion-bridge` |
-| `tools/mui-motion` | `tools/film` |
+| `crates/morf-stage` | `media/morf-stage` |
+| `crates/morf-reel` | `media/morf-reel` |
+| `crates/morf-motion-bridge` | `media/morf-motion-bridge` |
+| `tools/morf-motion` | `tools/film` |
 
-`tools/mui-motion` was renamed (not moved into media/) so it stops colliding
-with the `mui-motion` spring crate. Build media crates with
+`tools/morf-motion` was renamed (not moved into media/) so it stops colliding
+with the `morf-motion` spring crate. Build media crates with
 `cargo build --manifest-path media/Cargo.toml -p <crate>`; their workspace
-dependency keys (`mui-stage.workspace = true`, ...) are unchanged.
+dependency keys (`morf-stage.workspace = true`, ...) are unchanged.

@@ -4,11 +4,11 @@
 # path. Gate: tools/verify.sh (media section).
 [workspace]
 members = [
-  "mui-stage",
-  "mui-reel",
-  "mui-motion-bridge",
-  "mui-cut",
-  "mui-stage-rt",
+  "morf-stage",
+  "morf-reel",
+  "morf-motion-bridge",
+  "morf-cut",
+  "morf-stage-rt",
 ]
 resolver = "2"
 
@@ -21,14 +21,14 @@ license = "MIT"
 
 [workspace.dependencies]
 # Root crates, by path.
-mui = { path = "../crates/mui" }
-mui-geometry = { path = "../crates/mui-geometry" }
-mui-scene = { path = "../crates/mui-scene" }
-mui-text = { path = "../crates/mui-text" }
-mui-vello = { path = "../crates/mui-vello" }
-mui-hal = { path = "../crates/mui-hal" }
+morf = { path = "../crates/morf" }
+morf-geometry = { path = "../crates/morf-geometry" }
+morf-scene = { path = "../crates/morf-scene" }
+morf-text = { path = "../crates/morf-text" }
+morf-vello = { path = "../crates/morf-vello" }
+morf-hal = { path = "../crates/morf-hal" }
 # Media crates.
-mui-stage = { path = "mui-stage" }
+morf-stage = { path = "morf-stage" }
 
 wgpu = { version = "30", default-features = false }
 pollster = "0.4"

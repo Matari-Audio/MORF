@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback-only development gateway for any mui-motion-bridge adapter executable."""
+"""Loopback-only development gateway for any morf-motion-bridge adapter executable."""
 import argparse, asyncio, base64, contextlib, json, os, re, struct, sys, uuid
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor
@@ -16,7 +16,7 @@ class Gateway:
     async def socket(self,request):
         origin=request.headers.get('Origin')
         if origin and origin not in (f'http://localhost:{self.port}',f'http://127.0.0.1:{self.port}'):
-            raise web.HTTPForbidden(text='Use the local MUI Motion page.')
+            raise web.HTTPForbidden(text='Use the local MORF Motion page.')
         if self.busy:raise web.HTTPConflict(text='One instrument session is already open.')
         self.busy=True
         ws=web.WebSocketResponse(max_msg_size=65536,heartbeat=20);await ws.prepare(request)
@@ -166,7 +166,7 @@ async def loopback(request,handler):
     response=await handler(request);response.headers['Cache-Control']='no-store';return response
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--binary',type=Path,required=True);p.add_argument('--sessions',type=Path,default=Path('/tmp/mui-motion-bridge-sessions'));p.add_argument('--port',type=int,default=3020);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--binary',type=Path,required=True);p.add_argument('--sessions',type=Path,default=Path('/tmp/morf-motion-bridge-sessions'));p.add_argument('--port',type=int,default=3020);a=p.parse_args()
     if not a.binary.is_file() or not os.access(a.binary,os.X_OK):p.error('Build the plugin adapter executable first.')
     a.sessions.mkdir(parents=True,exist_ok=True);gateway=Gateway(a.binary.resolve(),a.sessions.resolve(),a.port)
     app=web.Application(middlewares=[loopback],client_max_size=65536)
@@ -178,5 +178,5 @@ def main():
     app.router.add_static('/sessions/',a.sessions.resolve(),show_index=False)
     async def cleanup(app):gateway.exports.shutdown(wait=False,cancel_futures=True)
     app.on_cleanup.append(cleanup)
-    print(f'MUI Motion: http://localhost:{a.port}',flush=True);web.run_app(app,host='127.0.0.1',port=a.port)
+    print(f'MORF Motion: http://localhost:{a.port}',flush=True);web.run_app(app,host='127.0.0.1',port=a.port)
 if __name__=='__main__':main()

@@ -1,8 +1,8 @@
 # Native windowing: how each platform behaves, and what is unproven
 
 What the native windowing and Wave 1B consolidation work established about the
-owned native layer: `vendor/moose-baseview`, `mui-baseview`, and the GPU/CPU
-host in `mui-vello`. Legacy `mui-truce`, `mui-winit`, `accesskit_winit`, and
+owned native layer: `vendor/moose-baseview`, `morf-baseview`, and the GPU/CPU
+host in `morf-vello`. Legacy `morf-truce`, `morf-winit`, `accesskit_winit`, and
 the `winit` fork are retired; this documents the active behaviour and reasons.
 
 ## Shared rules
@@ -12,7 +12,7 @@ the `winit` fork are retired; this documents the active behaviour and reasons.
   `Idle` arms no timer at all (true 0 Hz idle); `At` arms one exact deadline;
   input, resize, visibility restoration, expose, direct AccessKit activation /
   actions, and `FrameRequester::request_frame()` / `Requests::redraw()` each
-  wake one frame immediately. Settled `mui-baseview` windows schedule zero
+  wake one frame immediately. Settled `morf-baseview` windows schedule zero
   periodic timers: exact deadlines are armed only for active animations,
   tooltips, carets, explicit live telemetry (`Requests::set_poll_interval`),
   pending asynchronous GPU initialization (25 ms while pending), or GPU/CPU
@@ -29,13 +29,13 @@ the `winit` fork are retired; this documents the active behaviour and reasons.
 - **Panics never cross an ABI boundary.** Every OS callback (X11/Wayland loop,
   WndProc, hooks, COM drop targets, Objective-C IMPs, timers) runs under
   `catch_unwind` with a safe default and one diagnostic per image.
-  `mui-baseview` refuses to build with `panic = "abort"` unless
+  `morf-baseview` refuses to build with `panic = "abort"` unless
   `allow-panic-abort` is enabled; release profiles unwind.
 - **GPU when ready, fast `vello_cpu` fallback (and `DeviceType::Cpu` rejection).**
-  `mui-vello` rejects all `mui_hal::DeviceType::Cpu` adapters (Windows DX12 WARP,
+  `morf-vello` rejects all `morf_hal::DeviceType::Cpu` adapters (Windows DX12 WARP,
   Linux Vulkan Lavapipe/SwiftShader, GL llvmpipe) unless explicitly opted in
   under `test-support`, so broken or CPU-only drivers go straight to our fast
-  dirty-rect `vello_cpu` software path (`MUI_FORCE_CPU=1` or `MUI_RENDERER=cpu`
+  dirty-rect `vello_cpu` software path (`MORF_FORCE_CPU=1` or `MORF_RENDERER=cpu`
   also forces CPU rendering). Surface presentation prefers `Mailbox` → `Fifo` →
   `FifoRelaxed` → `Immediate` and reconfigures the swapchain after
   `Acquired::Suboptimal`. On HiDPI / 5K+ / ultrawide windows above 16 Mi
@@ -43,12 +43,12 @@ the `winit` fork are retired; this documents the active behaviour and reasons.
   device texture limit), while CPU and offscreen-readback targets scale
   proportionally within the 16 Mi pixel budget and stretch cleanly to fill the
   window rather than ceasing to paint.
-- **Native worker & standalone presenter.** `mui-baseview::open` / `run` runs
+- **Native worker & standalone presenter.** `morf-baseview::open` / `run` runs
   the editor worker on a dedicated thread, presenting directly to the window's
-  GPU surface where available (with `MUI_PRESENT=readback` opt-in for offscreen
+  GPU surface where available (with `MORF_PRESENT=readback` opt-in for offscreen
   readback) and falling back to dirty-rect CPU bitmaps on startup or GPU fault.
-  `mui-baseview::Presenter` + `mui-baseview::standalone` drive single-threaded
-  standalone apps (`mui-preview`) with CPU-first startup and async GPU
+  `morf-baseview::Presenter` + `morf-baseview::standalone` drive single-threaded
+  standalone apps (`morf-preview`) with CPU-first startup and async GPU
   promotion. Editors of one image share the device, queue and pipelines through
   process-wide sessions; each editor keeps its own targets.
 - **Scale belongs to an editor**, never a process global: macOS uses AppKit's
@@ -70,7 +70,7 @@ the `winit` fork are retired; this documents the active behaviour and reasons.
   `xdg_toplevel` windows (with server-side or fallback CSD decorations,
   `set_title`, `wp_fractional_scale_v1`, `text-input-v3`, cursor shape, and
   data-device drag-and-drop), plus `wl_subsurface` and CLAP nested compositor
-  embedding (`mui_baseview::wayland`).
+  embedding (`morf_baseview::wayland`).
 - **X11 details.** A checked `MapWindow` only means the WM accepted the
   request: viewability comes from a real `MapNotify`/`Expose`. Opaque non-GL
   windows use the root visual and depth with an owned colormap, not ARGB32.
@@ -120,14 +120,14 @@ the `winit` fork are retired; this documents the active behaviour and reasons.
   handler is torn down; the `CADisplayLink` retain cycle is broken on detach.
 - Attaching never steals focus or changes the DAW window's mouse-move
   setting. Pacing: display link on macOS 14+, a run-loop timer before.
-- Native top anchoring handles flipped children; the old per-tick MUI
+- Native top anchoring handles flipped children; the old per-tick MORF
   re-anchor was removed because it undid that behavior on flipped parents.
-  The surface-based handler removes `mui-present`'s CPU sublayer when switching
+  The surface-based handler removes `morf-present`'s CPU sublayer when switching
   to GPU.
 
 ## Host threading
 
-MUI's editor runs `build()` and so makes parameter `begin/set/end` and resize
+MORF's editor runs `build()` and so makes parameter `begin/set/end` and resize
 calls on its own worker thread, on every OS. What each format needs:
 
 - **VST3** requires `IComponentHandler` and `IPlugFrame::resizeView` on the
@@ -140,7 +140,7 @@ calls on its own worker thread, on every OS. What each format needs:
   `request_resize` is thread-safe: nothing to do.
 - **AU** `AUEventListenerNotify` is thread-safe.
 - **AAX** parameter gestures and resize requests route through `moose-aax` and
-  `moose-mui` onto `mui-baseview`.
+  `moose-morf` onto `morf-baseview`.
 
 ## Open: native qualification
 

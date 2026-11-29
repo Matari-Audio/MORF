@@ -8,8 +8,8 @@ export function unproject(points,x,y,width,height){
  return{x:((x-p0.x)*ee-bb*(y-p0.y))/den*width,y:(aa*(y-p0.y)-(x-p0.x)*dd)/den*height};
 }
 export function nativePoint(plane,x,y){
- let corners=plane.querySelectorAll('.mui-corner');
- if(!corners.length){for(const [left,top]of [[0,0],[100,0],[100,100],[0,100]]){const c=document.createElement('span');c.className='mui-corner';Object.assign(c.style,{position:'absolute',left:left+'%',top:top+'%',width:'0',height:'0',pointerEvents:'none'});plane.append(c);}corners=plane.querySelectorAll('.mui-corner');}
+ let corners=plane.querySelectorAll('.morf-corner');
+ if(!corners.length){for(const [left,top]of [[0,0],[100,0],[100,100],[0,100]]){const c=document.createElement('span');c.className='morf-corner';Object.assign(c.style,{position:'absolute',left:left+'%',top:top+'%',width:'0',height:'0',pointerEvents:'none'});plane.append(c);}corners=plane.querySelectorAll('.morf-corner');}
  const p=unproject([...corners].map(c=>{const r=c.getBoundingClientRect();return{x:r.x,y:r.y};}),x,y,parseFloat(plane.style.width),parseFloat(plane.style.height));
  return p?{x:p.x+parseFloat(plane.style.left),y:p.y+parseFloat(plane.style.top)}:null;
 }
@@ -19,7 +19,7 @@ export function wireInput(viewport,send,isPlay,onArrange){
  function hit(e){
    const seen=new Set();
    for(const element of document.elementsFromPoint(e.clientX,e.clientY)){
-     const plane=element.closest('.mui-plane');if(!plane||seen.has(plane))continue;seen.add(plane);
+     const plane=element.closest('.morf-plane');if(!plane||seen.has(plane))continue;seen.add(plane);
      const img=plane.querySelector('img'),p=nativePoint(plane,e.clientX,e.clientY);if(!img?.complete||!p)continue;
      let mask=masks.get(img);if(mask?.src!==img.src){const canvas=document.createElement('canvas');canvas.width=img.naturalWidth;canvas.height=img.naturalHeight;const context=canvas.getContext('2d',{willReadFrequently:true});context.drawImage(img,0,0);mask={src:img.src,context};masks.set(img,mask);}
      const x=(p.x-parseFloat(plane.style.left))/parseFloat(plane.style.width)*img.naturalWidth,y=(p.y-parseFloat(plane.style.top))/parseFloat(plane.style.height)*img.naturalHeight;
@@ -28,8 +28,8 @@ export function wireInput(viewport,send,isPlay,onArrange){
  }
  const mods=e=>({shift:e.shiftKey,ctrl:e.ctrlKey,alt:e.altKey,meta:e.metaKey});
  function pointer(e){const plane=drag?.plane||hit(e);if(!plane)return;const p=nativePoint(plane,e.clientX,e.clientY);if(p)send({op:'input',kind:'pointer',...p,buttons:e.buttons,...mods(e)});}
- viewport.addEventListener('pointerdown',e=>{const plane=hit(e);if(!plane)return;e.preventDefault();viewport.focus();viewport.setPointerCapture(e.pointerId);drag={plane,x:e.clientX,y:e.clientY};if(isPlay())pointer(e);else onArrange(plane.dataset.muiId,0,0);});
- viewport.addEventListener('pointermove',e=>{if(isPlay())pointer(e);else if(drag){const scale=viewport.querySelector('.mui-world')?.getBoundingClientRect().width/parseFloat(viewport.querySelector('.mui-world')?.style.width)||1;onArrange(drag.plane.dataset.muiId,(e.clientX-drag.x)/scale,(e.clientY-drag.y)/scale);drag.x=e.clientX;drag.y=e.clientY;}});
+ viewport.addEventListener('pointerdown',e=>{const plane=hit(e);if(!plane)return;e.preventDefault();viewport.focus();viewport.setPointerCapture(e.pointerId);drag={plane,x:e.clientX,y:e.clientY};if(isPlay())pointer(e);else onArrange(plane.dataset.morfId,0,0);});
+ viewport.addEventListener('pointermove',e=>{if(isPlay())pointer(e);else if(drag){const scale=viewport.querySelector('.morf-world')?.getBoundingClientRect().width/parseFloat(viewport.querySelector('.morf-world')?.style.width)||1;onArrange(drag.plane.dataset.morfId,(e.clientX-drag.x)/scale,(e.clientY-drag.y)/scale);drag.x=e.clientX;drag.y=e.clientY;}});
  viewport.addEventListener('pointerup',e=>{if(isPlay())pointer(e);drag=null;});
  const cancel=()=>{drag=null;send({op:'input',kind:'cancel'});};
  viewport.addEventListener('pointercancel',cancel);viewport.addEventListener('lostpointercapture',cancel);window.addEventListener('blur',cancel);

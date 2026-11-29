@@ -42,7 +42,7 @@ jobs:
           token: ${{ secrets.dependency-token }}
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          repository: Matari-Audio/MUI
+          repository: Matari-Audio/MORF
           ref: ${{ inputs.tools-revision }}
           path: .framework-stack-tools
           persist-credentials: false

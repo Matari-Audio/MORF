@@ -2,7 +2,7 @@
 """Read GitHub Actions timings; requires authenticated `gh`, never reads logs.
 
 Examples:
-  python3 tools/ci/runtime.py --repo Matari-Audio/MUI --run 37105777320
+  python3 tools/ci/runtime.py --repo Matari-Audio/MORF --run 37105777320
   python3 tools/ci/runtime.py --repo zed-industries/zed --workflow run_tests.yml --limit 10
 
 Output is metadata only. Job/step durations are elapsed wall time, not CPU time

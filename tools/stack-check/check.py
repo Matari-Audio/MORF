@@ -78,7 +78,7 @@ def scan(root, manifest, lockfiles=None, manifests=None):
             source_repo = identity(source.split("#")[0]) if source.startswith("git+") else ""
             family_name = repo_names.get(source_repo)
             package_owners = [f for f in owners.get(canonical, []) if owns_version(families[f], canonical, package["version"])]
-            if not package_owners and not family_name and not name.startswith(("mui-", "moose-")):
+            if not package_owners and not family_name and not name.startswith(("morf-", "moose-")):
                 continue
             entry = {"lock": str(lock.relative_to(root)), "package": name, "version": package["version"], "source": source}
             resolved.append(entry)
@@ -212,7 +212,7 @@ def shipping_graph(root, manifest, config):
         canonical = aliases.get(name, name)
         family = repos.get(identity(source.split('#')[0])) if source.startswith('git+') else None
         package_owners = {f for f in owners.get(canonical, set()) if owns_version(manifest['family'][f], canonical, package.get('version'))}
-        if not package_owners and not family and not name.startswith(('mui-', 'moose-')):
+        if not package_owners and not family and not name.startswith(('morf-', 'moose-')):
             continue
         upstream = any(name == x['package'] and package['version'] == x['version'] and source == 'registry+https://github.com/rust-lang/crates.io-index'
                        and parents.get(package_id) and all(packages[p]['name'] == x['parent'] and packages[p].get('source') == 'registry+https://github.com/rust-lang/crates.io-index' for p in parents[package_id])

@@ -1,0 +1,27 @@
+[package]
+name = "morf-motion-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+morf.workspace = true
+base64 = "0.22"
+morf-scene.workspace = true
+morf-geometry.workspace = true
+morf-vello = { workspace = true, features = ["cpu"] }
+serde_json.workspace = true
+png.workspace = true
+# `cut`: an adapter morf-cut builds to run its commands in this process
+# (`MORF_CUT_INPROC`), the editor handed over as `Live`.
+morf-cut = { path = "../morf-cut", optional = true }
+
+[features]
+cut = ["dep:morf-cut"]
+
+[dev-dependencies]
+epaint_default_fonts.workspace = true
+
+[lints]
+workspace = true

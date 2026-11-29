@@ -2,12 +2,12 @@
 //! This probes a full-frame pixel bridge; it does not embed a plugin window.
 
 #[allow(dead_code, unexpected_cfgs)]
-#[path = "../../../crates/mui-preview/src/scenes.rs"]
+#[path = "../../../crates/morf-preview/src/scenes.rs"]
 mod scenes;
 
 #[allow(dead_code)]
 mod material_fixture {
-    include!("../../../crates/mui-scene/tests/material_welding.rs");
+    include!("../../../crates/morf-scene/tests/material_welding.rs");
 
     pub fn specimen() -> El {
         tree(Weld::all())
@@ -22,7 +22,7 @@ impl scenes::PreviewScene for Material {
     fn about(&self) -> &'static str {
         "The exact material_welding.rs Weld::all plate fixture."
     }
-    fn specimen(&mut self, _: &mut Ui) -> mui::prelude::El {
+    fn specimen(&mut self, _: &mut Ui) -> morf::prelude::El {
         material_fixture::specimen()
     }
 }
@@ -33,8 +33,8 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage, Window, WindowBounds, WindowOptions, div,
     img, prelude::*, px, size,
 };
-use mui::prelude::{Button, Input, Key, KeyPress, Mods, Point, PointerInput, Ui};
-use mui_vello::{kurbo::Affine, software::Renderer};
+use morf::prelude::{Button, Input, Key, KeyPress, Mods, Point, PointerInput, Ui};
+use morf_vello::{kurbo::Affine, software::Renderer};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -302,7 +302,7 @@ impl Probe {
         }
         let viewport = window.viewport_size();
         let scale = f64::from(window.scale_factor());
-        let logical = mui::prelude::Size::new(
+        let logical = morf::prelude::Size::new(
             f64::from(f32::from(viewport.width)),
             f64::from(f32::from(viewport.height)),
         );
@@ -320,7 +320,7 @@ impl Probe {
             let root = self.scene.specimen(&mut self.ui);
             self.ui.frame(root, Some(logical), input, 0.)?;
         }
-        // MUI widgets consume the preceding frame's response when rebuilding.
+        // MORF widgets consume the preceding frame's response when rebuilding.
         let root = self.scene.specimen(&mut self.ui);
         let frame = self.ui.frame(root, Some(logical), self.pointer, dt)?;
         let animate = frame.animating || !frame.edits.is_empty();
@@ -409,7 +409,7 @@ impl Render for Probe {
             });
         }
         let mut root = div()
-            .id("mui-pixels")
+            .id("morf-pixels")
             .track_focus(&self.focus)
             .size_full()
             .child(content)
@@ -486,7 +486,7 @@ fn main() -> Result<()> {
         }
     };
     let journal = Rc::new(RefCell::new(
-        if let Some(directory) = std::env::var_os("MUI_TEST_RESULTS") {
+        if let Some(directory) = std::env::var_os("MORF_TEST_RESULTS") {
             std::fs::create_dir_all(&directory)?;
             Some(File::create(
                 std::path::PathBuf::from(directory).join("gpui-events.jsonl"),
@@ -503,7 +503,7 @@ fn main() -> Result<()> {
             "gpui_revision":"f1a10a5227a331e86bdb006301e1090a21d33e7a", "embedded":false,
         }),
     )?;
-    let font = mui::prelude::Font::new(epaint_default_fonts::HACK_REGULAR)?;
+    let font = morf::prelude::Font::new(epaint_default_fonts::HACK_REGULAR)?;
     let ui = Ui::default().font(font);
     let raster = Renderer::new((1, 1)).map_err(|e| anyhow!(e))?;
     let launch_error = Rc::new(RefCell::new(None));
@@ -513,11 +513,11 @@ fn main() -> Result<()> {
     let dropped = Rc::new(Cell::new(false));
     let teardown = dropped.clone();
     let final_journal = journal.clone();
-    let capture = if std::env::var_os("MUI_TEST_CAPTURE").is_some_and(|v| v == "1") {
+    let capture = if std::env::var_os("MORF_TEST_CAPTURE").is_some_and(|v| v == "1") {
         Some(
-            std::env::var_os("MUI_TEST_RESULTS")
+            std::env::var_os("MORF_TEST_RESULTS")
                 .map(std::path::PathBuf::from)
-                .ok_or_else(|| anyhow!("MUI_TEST_CAPTURE requires MUI_TEST_RESULTS"))?,
+                .ok_or_else(|| anyhow!("MORF_TEST_CAPTURE requires MORF_TEST_RESULTS"))?,
         )
     } else {
         None
@@ -591,7 +591,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
             |window, cx| {
-                if test_ui { window.set_window_title("MUI tester"); }
+                if test_ui { window.set_window_title("MORF tester"); }
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     focus.focus(window, cx);

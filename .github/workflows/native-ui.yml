@@ -10,9 +10,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  MUI_REPORTING_DISABLED: '1'
-  MUI_GPU_DEBUG: '1'
-  MUI_TEST_ALLOW_WARP: '1'
+  MORF_REPORTING_DISABLED: '1'
+  MORF_GPU_DEBUG: '1'
+  MORF_TEST_ALLOW_WARP: '1'
   LIBGL_ALWAYS_SOFTWARE: '1'
   GALLIUM_DRIVER: llvmpipe
 jobs:
@@ -47,15 +47,15 @@ jobs:
         run: |
           mkdir -p ui-results
           exec > >(tee -a ui-results/build.log) 2>&1
-          cargo build -p mui-baseview -p mui-winit -p mui-preview -p mui-vello \
-            --examples --bins --features mui-baseview/test-support,mui-vello/cpu,mui-vello/gpu-quad --locked
+          cargo build -p morf-baseview -p morf-winit -p morf-preview -p morf-vello \
+            --examples --bins --features morf-baseview/test-support,morf-vello/cpu,morf-vello/gpu-quad --locked
       - name: Capture native Windows fault evidence
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $dumps = Join-Path $env:GITHUB_WORKSPACE 'ui-results/dumps'
           New-Item -ItemType Directory -Force -Path $dumps | Out-Null
-          foreach ($exe in @('gpu_contract.exe', 'gpu_pixels.exe', 'native_editor.exe', 'native_windows.exe', 'mui-preview.exe')) {
+          foreach ($exe in @('gpu_contract.exe', 'gpu_pixels.exe', 'native_editor.exe', 'native_windows.exe', 'morf-preview.exe')) {
             $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exe"
             New-Item -Force -Path $key | Out-Null
             New-ItemProperty -Force -Path $key -Name DumpFolder -PropertyType ExpandString -Value $dumps | Out-Null

@@ -12,7 +12,7 @@ def run(target, fixture, env, *, old=False):
     subprocess.run(["cargo", "build", "--offline", "--workspace", "--manifest-path", str(fixture / "Cargo.toml")], env=env, check=True)
     images = [target / "debug" / f"libaccesskit_unix_image_{name}.so" for name in ("a", "b")]
     for mode in (["active"] if old else ["active", "idle", "blocked"]):
-        with tempfile.TemporaryDirectory(prefix="mui-atspi-bus-") as directory:
+        with tempfile.TemporaryDirectory(prefix="morf-atspi-bus-") as directory:
             config = Path(directory) / "bus.conf"
             # No desktop activation/services: all bus names are fixture-owned.
             config.write_text(f'<busconfig><type>session</type><listen>unix:tmpdir={directory}</listen><policy context="default"><allow send_destination="*"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>')
@@ -42,7 +42,7 @@ def main():
         raise SystemExit("this regression requires Linux /proc and dbus-daemon")
     root = Path(__file__).resolve().parents[2]
     fixture = root / "tools/ci/fixtures/accesskit-unix-images"
-    with tempfile.TemporaryDirectory(prefix="mui-accesskit-unix-images-") as directory:
+    with tempfile.TemporaryDirectory(prefix="morf-accesskit-unix-images-") as directory:
         target = Path(os.environ.get("CARGO_TARGET_DIR", str(Path(directory) / "target"))).resolve()
         env = dict(os.environ, CARGO_TARGET_DIR=str(target))
         subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", str(fixture / "Cargo.toml")], env=env, check=True)

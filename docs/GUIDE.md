@@ -1,12 +1,12 @@
-# Writing MUI UI
+# Writing MORF UI
 
-How to build an editor the way MUI is designed to be used. Every `rust`
-block here is compiled and run by `cargo test -p mui --doc`. The README's
+How to build an editor the way MORF is designed to be used. Every `rust`
+block here is compiled and run by `cargo test -p morf --doc`. The README's
 DSL table is the full vocabulary; this page is about which words to pick.
 
 ## The model
 
-You build the whole tree every frame and hand it to `Ui::frame`. MUI measures
+You build the whole tree every frame and hand it to `Ui::frame`. MORF measures
 every node from its content (text runs, control sizes, padding, gaps), then
 shares out the room the host offers. Widgets read last frame's gestures from
 the `Ui`, so your state stays in your own variables.
@@ -47,7 +47,7 @@ Use the first rung that expresses the design.
    own space instead.
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let mut ui = Ui::default();
 let (mut drive, mut mix, mut bypass) = (0.4, 1.0, false);
@@ -84,7 +84,7 @@ text sizes, the surface and the ink.
 ### Responsive without breakpoints
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let knobs = |n: usize| (0..n).map(|i| block(48.0, 48.0).pill().id(Id::of("k").slot(i)));
 let editor = || {
@@ -130,7 +130,7 @@ once (`Palette::from_seed(accent, Mode::Dark)` or a `const Theme`) and
 handed to `Ui::new(theme)`:
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let accent = Color::oklch(0.7, 0.15, 30.0);
 let theme = Theme { palette: Palette::from_seed(accent, Mode::Dark), ..Theme::DEFAULT };
@@ -152,9 +152,9 @@ returns a `Response { el, changed }`. Finish a control with its look
 `drag_value`, `meter`, `text_input`, `text_edit`, `color_picker`, `curve`,
 `bins`, `select`, `menu`, `tabs`, `table` and the list views. `setting(..)`
 and `group(..)` give labelled rows and titled groups with accessible names.
-Their rustdoc in `mui::widgets` has a compiled example each.
+Their rustdoc in `morf::widgets` has a compiled example each.
 
-In a Moose plugin, bind a control to a parameter through `moose-mui`'s parameter
+In a Moose plugin, bind a control to a parameter through `moose-morf`'s parameter
 bridge; the drag becomes the host's begin/perform/end edit:
 
 ```rust,ignore
@@ -166,7 +166,7 @@ parts with `Id::of("osc").slot(i).field("gain")`, which costs no `format!`.
 
 ## Shapes and welding
 
-MUI treats shared outlines as layout. Pick by what should be shared.
+MORF treats shared outlines as layout. Pick by what should be shared.
 
 | you want | write |
 |---|---|
@@ -185,7 +185,7 @@ read as one object. Each child keeps its layout slot, id, text and role.
 backend; the short form:
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let plate = |id: &str, role: Role| block(80.0, 48.0).radius(Corner::Box).fill(role).id(id);
 let mut ui = Ui::default().gpu_welding();
@@ -201,7 +201,7 @@ ui.set_weld_morph("chain", 0.5).unwrap();
 
 ## Motion
 
-Declare the end state and name what should move. MUI springs the rest and
+Declare the end state and name what should move. MORF springs the rest and
 retargets a spring in flight instead of restarting it.
 
 | verb | what moves |
@@ -211,10 +211,10 @@ retargets a spring in flight instead of restarting it.
 | `.appear(Appear::Slide(0.0, 12.0))` | entry and exit (the exit needs an `.id`) |
 | `.morph("pause")` | the outline, from the old named shape to the new one |
 | `.identity(uid)` | carries springs, focus, scroll and drags when an id changes, so a reordered rack slot glides |
-| `ui.tween(id, target)` | a number MUI cannot see, such as a canvas sweep |
+| `ui.tween(id, target)` | a number MORF cannot see, such as a canvas sweep |
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let playing = true;
 let open = true;
@@ -243,18 +243,18 @@ put.
 
 ## Check what you built
 
-Read the pixels and the tree; don't guess. `mui-headless` renders an editor
+Read the pixels and the tree; don't guess. `morf-headless` renders an editor
 with no window or GPU, on a fixed clock, so its output is byte-identical
 from run to run.
 
 ```sh
-cargo run -p mui-gain-plugin --example headless -- --snap out.png --scale 2   # look at it
-cargo run -p mui-gain-plugin --example headless -- --tree tree.json           # ids, roles, rects
-cargo run -p mui-preview -- --scene widgets --snap w.png                      # a gallery scene
+cargo run -p morf-gain-plugin --example headless -- --snap out.png --scale 2   # look at it
+cargo run -p morf-gain-plugin --example headless -- --tree tree.json           # ids, roles, rects
+cargo run -p morf-preview -- --scene widgets --snap w.png                      # a gallery scene
 ```
 
-Add your own editor with `mui_headless::Scene::new(name, size, ui, build)`
-and `mui_headless::main(vec![scene])`; see `crates/mui-headless/src/lib.rs`.
+Add your own editor with `morf_headless::Scene::new(name, size, ui, build)`
+and `morf_headless::main(vec![scene])`; see `crates/morf-headless/src/lib.rs`.
 Open the PNG and check alignment, clipping and contrast at two window sizes.
 Check `--tree` for overlapping rects and for controls without ids.
 

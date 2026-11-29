@@ -25,10 +25,10 @@ column([
 .gap(Xs)
 ```
 
-and now (this block is compiled by `cargo test --doc -p mui`):
+and now (this block is compiled by `cargo test --doc -p morf`):
 
 ```rust
-# use mui::prelude::*;
+# use morf::prelude::*;
 # let (mut ui, mut v, dot, caption) = (Ui::default(), 0.5, 6, "-6 dB");
 # let ui = &mut ui;
 let gain = knob(ui, "gain", "Gain", &mut v, 0.0..=1.0).size(L).tip("Gain");
@@ -67,13 +67,13 @@ col![
 7. **Widgets return named results.** No tuples, no `.0`.
 8. **Renderer choice never lives in the tree.** Backends are chosen by the
    `SceneSpec` or the host.
-9. **Every rename ships a migration rule** in `tools/mui-migrate`, and the
+9. **Every rename ships a migration rule** in `tools/morf-migrate`, and the
    repo's own examples/tests/preview are migrated *by running the tool*, not
    by hand. That is the tool's test.
 
 ## Vocabulary changes
 
-### Constructors (mui-scene / mui-layout)
+### Constructors (morf-scene / morf-layout)
 
 | old | new |
 |---|---|
@@ -98,7 +98,7 @@ defaults 18/13/11) read at resolve time, not hard-coded px.
 ### Layout sugar (inherent on `Node`, moved from `Sugar`)
 
 `w`, `h`, `square`, `center`, `start`, `end`, `between`, `full` move to
-mui-layout as inherent methods. `Len` gets `From<i32>`, `From<f64>`,
+morf-layout as inherent methods. `Len` gets `From<i32>`, `From<f64>`,
 `From<f32>`, so `.width(120)` and `.w(120)` both compile; `IntoLen` is deleted.
 
 | old | new |
@@ -156,7 +156,7 @@ One verb family: `.weld()` for exact geometry, `.melt`/`.bridge`/`.weld_progress
 
 Material/surface verbs (`union`, `join`, `cut`, `keep`, `join_border`,
 `inset_surface`, `inset_surface_of`, `surface_layout`, `shell`,
-`border_ramp`) move with the material code into the new `mui-material` crate
+`border_ramp`) move with the material code into the new `morf-material` crate
 as the `Material` extension trait (re-exported by the prelude). Renames:
 
 | old | new |
@@ -168,9 +168,9 @@ as the `Material` extension trait (re-exported by the prelude). Renames:
 
 `.id(..)`, `join_border(..)`, `inset_surface_of(..)`, `glide` callbacks all
 take `impl Into<Id>`. A dangling cross-reference names the missing id in its
-error. Icons: `mui_symbols::sym::HOME` generated `char` consts replace
+error. Icons: `morf_symbols::sym::HOME` generated `char` consts replace
 `material_symbols::codepoint("home")`; the table moves to its own
-`mui-symbols` crate with a sortedness test.
+`morf-symbols` crate with a sortedness test.
 
 ### Resolving
 
@@ -192,7 +192,7 @@ resolve(&spec)?                       // free fn for the uncached one-shot
 `Fill::None`, blur `0` stop meaning "unset". `union` becomes `Option<bool>`.
 `Elevation::shadows()` returns `&'static [Shadow]`.
 
-### Widgets (crate `mui`)
+### Widgets (crate `morf`)
 
 Every widget returns `#[must_use] Response<C = bool>`:
 
@@ -210,23 +210,23 @@ become option structs or builder methods. `Ui::state` returns
 model (`&mut` value in, `changed` out).
 
 `bridge.bind(ui, P::Gain, |ui, id, v| knob(ui, id, "Gain", v, 0.0..=1.0))` (on a
-mutable `moose_mui::Bridge`) — the id is derived from the parameter and handed
+mutable `moose_morf::Bridge`) — the id is derived from the parameter and handed
 to the closure, so it cannot be typed twice. `bind_bool` exists for toggles.
 
 ## Structure changes
 
 - Edition 2024, `rust-version`, `[workspace.lints]`, `[workspace.dependencies]`
   (every internal crate + shared external versions).
-- `mui-stage`, `mui-reel`, `mui-motion-bridge` and the plugin adapter tools move to
+- `morf-stage`, `morf-reel`, `morf-motion-bridge` and the plugin adapter tools move to
   `media/`, a separate workspace depending on `../crates/*` by path.
-- New crates: `mui-material` (split from mui-scene), `mui-symbols`.
-- Spacing tokens move from mui-geometry to mui-layout.
-- kurbo is the one `Point`/`Rect`/`Affine`/`BezPath`; mui-weld and
-  mui-geometry drop their copies.
-- `mui::Ui` splits into `ui/{mod,input,scroll,drag,motion,memo}.rs` + `ui/tests`;
+- New crates: `morf-material` (split from morf-scene), `morf-symbols`.
+- Spacing tokens move from morf-geometry to morf-layout.
+- kurbo is the one `Point`/`Rect`/`Affine`/`BezPath`; morf-weld and
+  morf-geometry drop their copies.
+- `morf::Ui` splits into `ui/{mod,input,scroll,drag,motion,memo}.rs` + `ui/tests`;
   per-key maps merge into one `Id`-keyed `NodeState` map.
 - `Walk` splits its state; dense pre-order maps become `Vec`s.
-- One shared GPU host (`mui-vello::host`) and one keymap for preview and truce.
+- One shared GPU host (`morf-vello::host`) and one keymap for preview and truce.
 
 ## Decided during implementation
 
@@ -237,25 +237,25 @@ to the closure, so it cannot be typed twice. `bind_bool` exists for toggles.
 | `resolve_scene_animated(spec, dt)` / `_retained` | `Resolver::resolve_after(&spec, glide, prev)` | the animated path needs the glide callback and the previous scene, not a `dt`; plain `Resolver::resolve` keeps its own previous scene |
 | `TextCache` | `Resolver` (`recycle`, `layout_stats`, `text_runs` delegate); the text cache is crate-private | one public cache type; `Resolver::welds` stays public for weld stats |
 | `.without_weld()` | no weld verb | no weld is the absence of the verb |
-| `.gpu_weld(w)` backend | only `SceneSpec::weld_backend(..)` (and `Ui::gpu_welding` in `mui`) | principle 8 |
+| `.gpu_weld(w)` backend | only `SceneSpec::weld_backend(..)` (and `Ui::gpu_welding` in `morf`) | principle 8 |
 | `material_symbols::codepoint("10k")` | `sym::_10K` | a name starting with a digit gets a `_` prefix to be an identifier |
 | dangling-ref errors | `SceneError::MissingId { what, id }` | one variant for `join_border`, `inset_surface_of`, border-ramp anchors |
-| widget renames | `mui-migrate` widget rules on by default (`--no-widgets` opts out); docs mode on by default, `--no-docs` turns it off; a code block with a `// old` / `// before` line is left as written | the widget API exists now; before/after examples document the old API on purpose |
+| widget renames | `morf-migrate` widget rules on by default (`--no-widgets` opts out); docs mode on by default, `--no-docs` turns it off; a code block with a `// old` / `// before` line is left as written | the widget API exists now; before/after examples document the old API on purpose |
 | `Control` in a `Response` | `Response<C = bool, E = El>`; controls return `Response<bool, Control>`, everything else `Response<C>` with an `El`; `Response: IntoEl` | the look (`.size`, `.variant`, `.role`, `.value_text`, `.px`) stays a builder on `.el` instead of a positional argument on every call; a `Response` drops into `row![..]` whole |
 | `Bridge::bind` closure `-> El` | `-> impl IntoEl`: `\|ui, id, v\| knob(ui, id, "Gain", v, 0.0..=1.0)` | no `.el` to type; a hand-built tree still works |
 | widget argument order | `ui, id, label (controls), &mut value, range / options`; `toggle` and `drag_value` gain a label (their accessible name, not drawn) | every control is named for a screen reader; `button`/`slider`/`knob` already took one |
 | `color_picker(.., alpha: bool)` | `ColorOpts { alpha }` (`Default` is opaque) | the `TextOpts` shape |
 | `bins` mutation | `&mut Bins`, `Bins::authored: &mut [f32]`; paint, reset and select are applied (a paint moves the selection); `BinEdit` reports what | `curve`'s model: `&mut` value in, what changed out |
 | `stepped(ui, id, v, &range)` | unchanged | a keyboard helper for custom controls, not a widget |
-| `Ui::state` | `Interaction { hover, press }` (in `mui`, apart from `mui_input`'s pointer `Interaction`, which `ui.rs` imports as `Pointer`) | |
-| `mui` surface | the prelude lists every name (no glob); the six crates stay as named modules, `mui::scene` .. `mui::vello`, each its crate's own curated `lib.rs` | nothing arrives in the prelude because a crate underneath grew it, and no downstream path changes |
+| `Ui::state` | `Interaction { hover, press }` (in `morf`, apart from `morf_input`'s pointer `Interaction`, which `ui.rs` imports as `Pointer`) | |
+| `morf` surface | the prelude lists every name (no glob); the six crates stay as named modules, `morf::scene` .. `morf::vello`, each its crate's own curated `lib.rs` | nothing arrives in the prelude because a crate underneath grew it, and no downstream path changes |
 | `one_line` / `many_lines` args | a `Layers` struct (shown text, caret, selection, preedit, blink, line height) | the `too_many_arguments` expects are gone |
-| `.disabled(bool)` rewrite | only on builder chains in mui files | `Palette::disabled(color)` has the same shape |
+| `.disabled(bool)` rewrite | only on builder chains in morf files | `Palette::disabled(color)` has the same shape |
 | size budget | `Element` ≤ 336 B, `El` ≤ 664 B (were 360 / 688) | eight switches are one `flags: u16` (`Element::FOCUSABLE` .. `SCROLL_BAR_OFF`, read with `has`), and the scrollbar heat, runtime state, moved to `SceneSpec::scroll_bars` |
 | playground DSL `leaf` / `join` | `block` / `segmented` | the text DSL follows the Rust names |
 | `.cut`/`.keep` on a leaf | pushing a child onto a `block` turns it into a `stack` of its own size | covers `cut`, `keep` and any push, no wrapper node |
 | motion-bridge key names | `" "` stays `Key::Space`, one char is `Key::Char`, else `Key::from_name` | keeps the editor's existing spelling |
-| material verbs in `mui-material` | the `Material` trait and capture (`Capture`: `isolate`, `without`, `capture_layers`; `resize_capture`) move; surfaces, regions, border ramps, material welds, partition and the GPU weld hand-off stay in mui-scene | the resolve half reads and writes the walk's frames, paint list and `Resolver` caches at a dozen points mid-walk, and its data (`Extras::border_ramp`, `SceneSpec::weld_backend`, `ResolvedScene::external_welds`) is stored in mui-scene types; a hook would be a dozen-method trait object for one implementation |
+| material verbs in `morf-material` | the `Material` trait and capture (`Capture`: `isolate`, `without`, `capture_layers`; `resize_capture`) move; surfaces, regions, border ramps, material welds, partition and the GPU weld hand-off stay in morf-scene | the resolve half reads and writes the walk's frames, paint list and `Resolver` caches at a dozen points mid-walk, and its data (`Extras::border_ramp`, `SceneSpec::weld_backend`, `ResolvedScene::external_welds`) is stored in morf-scene types; a hook would be a dozen-method trait object for one implementation |
 | number arguments | lengths (`block`, `w`, `h`, `size`, `square`) take `impl Into<Len>`; every other number in the builder surface (`at`, `offset`, `centered_at`, `min_w`, `grow`, `shrink`, `flex`, `basis`, `aspect`, `scrolled`, `min_col`, `text_size`, `stroke_width`, `backdrop_blur`, `step`, `pct`, `cq`, `clamp`) takes `impl Px`, a one-method trait on `f64 f32 i32 u32 usize`; `Len`, `Spacing` and `Radius` convert from any of them | `.at(8, 4)` and `block(28, 28)` compile; fractions that are not pixels or weights (`opacity`, `icon_fill`, `grade`) stay `f32`. Widening, so no rule |
 | `.width(l)` / `.height(l)` | `.w(l)` / `.h(l)` (with `size`, `square`) | principle 1; the short names already won in the examples |
 | `.min_width(x)` / `.min_height(y)` | `.min_w(x)` / `.min_h(y)`; `min_size`/`max_size` unchanged, no `max_w`/`max_h` (nothing needed them) | reads with `w`/`h` |
@@ -269,21 +269,21 @@ to the closure, so it cannot be typed twice. `bind_bool` exists for toggles.
 | `Ui` ids | every `Ui` method naming a node (`state`, `tween`, `tween_with`, `play`, `replay`, `memo`, `edit`, `edits_for`, `get`, `set_text`, `focus`, `focused`, `keys`, `text`, `local`, `tag`, `scroll`, `double_click`, `start_drag`, `dropped_on`, `set_ime_caret`, `set_weld_*`) takes `impl Into<Id>`; `clicked_outside`/`dismissed` keep `&[&str]` | principle 6; widening, no rule |
 | `Ui::new(Theme::DEFAULT)` | `Ui::default()` (rule); `Ui::new(theme)` stays for any other theme | a plugin no longer names `Theme`, so truce's prelude `Theme` stops clashing with ours |
 | `.font(f)` / `set_font(Option<Font>)` | both stay | the builder sets up a `Ui`; `set_font` swaps or clears it on a live one (a settings change), which a by-value builder cannot do |
-| `MuiEditor::new(.., (u32, u32), ..)`, `.resizable((u32, u32))` | `impl Into<Size>`; `Size` converts from any pair of numbers | `(300, 200)` still reads the same |
+| `MorfEditor::new(.., (u32, u32), ..)`, `.resizable((u32, u32))` | `impl Into<Size>`; `Size` converts from any pair of numbers | `(300, 200)` still reads the same |
 | `bridge.meter(bridge.params().level.id())` | `bridge.meter(P::Level)` (the derived id enum already names meters) and `meter(ui, id, level)`, a preset drawing the standard level bar on a spring | the gain plugin's hand-built bar was the pattern every plugin copies |
-| truce's `Theme` vs ours | nothing renamed: with `Ui::default()` the gain plugin names neither; if a plugin needs ours, `mui::prelude::Theme` | both preludes are globs; the explicit path is the documented pattern (a comment in the gain plugin) |
+| truce's `Theme` vs ours | nothing renamed: with `Ui::default()` the gain plugin names neither; if a plugin needs ours, `morf::prelude::Theme` | both preludes are globs; the explicit path is the documented pattern (a comment in the gain plugin) |
 | `icon(font, sym)` | `icon(sym)`, drawn in `Theme::icon_font` (an `Option<Font>`, `None` by default); `.font(f)` overrides it. Rule: `icon(f, s)` -> `icon(s).font(f)`, with a note to move a shared face into the theme | one argument per icon; the icon face is set once. An icon is marked by the `Element::ICON` flag, read at resolve time |
 | `Theme: Copy` | `Theme: Clone` (it holds the icon `Font`, an `Arc`) | `ui.theme().clone()` where a copy was taken; the resolver borrows it |
 | playground `border(c, w)`, `width`, `height`, `pad_xy`, `no_border` | `stroke(c).stroke_width(w)`, `w`, `h`, `pad(x, y)`, `no_stroke` | the text DSL follows the Rust names |
 | scrollbar heat tween key `format!("/bar{key}")` | `Id::runtime("/bar").field(key)`, `/bar/<key>`, built in place (inline for short keys) | no `String` per bar per frame |
 | a runtime key read through `Ui` (`ui.scroll("/0")`) | `ui.scroll(Id::runtime("/0"))` | a `&str` converts through `Id::of`, which refuses `/` names in debug builds (principle 6) |
-| `mui_symbols::sym` | in the prelude as `sym` (mui-scene depends on mui-symbols) | `icon(sym::HOME)` with no extra import |
+| `morf_symbols::sym` | in the prelude as `sym` (morf-scene depends on morf-symbols) | `icon(sym::HOME)` with no extra import |
 | token pairs for `pad` | `.pad((x, y))` takes pixels or tokens per axis in any mix: `(16, 8)`, `(S, Xs)`, `(M, 4)` (`Pad::Axes`) | A plug-in editor's rails needed scaled per-axis padding. A pixel pair still stores plain `Insets`; a pair naming a token keeps its y spacing in `Rare`, so `Node` does not grow. Widening, no rule |
 | placement at a share of the parent | `.at_pct(x, y)`, two `impl Px` percents of the parent's box; the anchor point `anchor` names (`Center` when none is set) sits there, `offset` nudges, nothing clamps (floats included). `at`, `centered_at`, `centered` replace it | tick labels at a data share of a plot; one more placement verb in the `at` family, read by the same `cell` placement as `anchor`/`offset` |
 | vertical text | `.turn(Turn::Cw \| Turn::Ccw)`, a layout verb on `Node`: the parent sees the node's measured box swapped, the frame is the upright box centred on the slot, the scene adds a quarter to any `.rotation` | stays intrinsic (a rail is as wide as the line is tall) where `.rotation` alone keeps the unturned slot; `Turn` is a value, not two verbs |
 | an invisible stacked twin to centre a `.reserve`d readout | `.text_align(TextAlign::Start \| Center \| End)` on `Styled`; `TextAlign` in both preludes, Start the default | its own three-variant enum rather than layout's `Align`, whose `Stretch` (the default there) means nothing for a line of glyphs; one verb covers reserved, stretched and wrapped widths, and the playground mirrors it as `.text_align(Center)` |
 | knob diameter from the cell | `Control::fill_cell()` (forwarded on `Response`): the face is `aspect_fit(1)` + `grow(1)` inside the knob column, which itself grows and stretches; its arc, reading and field are decorations (`underlay`/`overlay`), so only the cell sizes it | `fill` is the paint verb and `full` sets `100%`, which as every sibling's basis would undo their weights. In a column `grow(2)`/`grow(1)` give 2:1 dials (equal caption bases cancel); across a row use `flex(2)`/`flex(1)`, because the height offer would otherwise be each face's basis. Reading and caption keep the size token's text size: scaling them by the resolved diameter would need a second layout pass |
-| knob look | `Knob { ring, width, inset, track, arc, face, cap, shadow, pointer }` (lengths are shares of the radius), `Control::look(Knob)`, presets `Knob::clean()` (default), `Knob::domed()`, `Knob::gradient_ring()`, `Knob::sunken_dot()`; per control, no `Theme` field | One noun: it is a knob, so its look is `Knob`, not a second word. Presets cover the common knob looks so plugins share one painter. They are `fn`s since a gradient `Fill` boxes. `Theme` lives in mui-style, which does not know widgets. The `DialCache` key is `(from, to, arc fill, Knob)`, so any field change repaints. `accent` still wins over `Knob::arc` |
+| knob look | `Knob { ring, width, inset, track, arc, face, cap, shadow, pointer }` (lengths are shares of the radius), `Control::look(Knob)`, presets `Knob::clean()` (default), `Knob::domed()`, `Knob::gradient_ring()`, `Knob::sunken_dot()`; per control, no `Theme` field | One noun: it is a knob, so its look is `Knob`, not a second word. Presets cover the common knob looks so plugins share one painter. They are `fn`s since a gradient `Fill` boxes. `Theme` lives in morf-style, which does not know widgets. The `DialCache` key is `(from, to, arc fill, Knob)`, so any field change repaints. `accent` still wins over `Knob::arc` |
 | icon buttons | `Control::icon(sym)` (leading), `Control::icon_end(sym)`, `icon_button(ui, id, label, sym)` | one `Kind::Button` with an optional symbol; the icon-only label is required and is both the accessible name and the tooltip. Icons draw in `Theme::icon_font`, as `icon(sym)` does |
 | units on a `Domain` | `Domain::format(f)`, `Domain::parse(f)` (`Arc<dyn Fn + Send + Sync>`, so `Domain: Clone`, `Debug` by hand), `Domain::formatted(v)`, `Domain::parsed(s)` (clamped, finite) | the domain already says what the control edits; a formatter on it reads, reserves and opens typing the same way for knob, slider and drag value. `.value_text` still wins |
 | `drag_value(.., range: RangeInclusive<f64>)` | `range: impl Into<Domain>` | widening, so no rule |

@@ -1,6 +1,6 @@
 // Exact line/arc union boundary for up to three rounded plates.
 // CPU geometry work runs on GEOMETRY changes only. Material/morph changes reuse it.
-// MIT; authored for MUI. No third-party code copied.
+// MIT; authored for MORF. No third-party code copied.
 export const MAX_SEGMENTS = 128;
 const TAU=2*Math.PI, EPS=1e-8;
 const add=(a,b)=>[a[0]+b[0],a[1]+b[1]],sub=(a,b)=>[a[0]-b[0],a[1]-b[1]],mul=(a,t)=>[a[0]*t,a[1]*t],dot=(a,b)=>a[0]*b[0]+a[1]*b[1],cross=(a,b)=>a[0]*b[1]-a[1]*b[0],len=a=>Math.hypot(...a),clamp=(x,a,b)=>Math.max(a,Math.min(b,x));

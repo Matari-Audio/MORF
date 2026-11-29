@@ -1,10 +1,10 @@
 [package]
-name = "mui-gpui-host-probe"
+name = "morf-gpui-host-probe"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
-# GPUI remains outside MUI's production dependency graph.
+# GPUI remains outside MORF's production dependency graph.
 [workspace]
 
 [dependencies]
@@ -13,7 +13,7 @@ epaint_default_fonts = "0.36"
 gpui = { git = "https://github.com/zed-industries/zed", rev = "f1a10a5227a331e86bdb006301e1090a21d33e7a", default-features = false, features = ["wayland", "x11", "windows-manifest"] }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "f1a10a5227a331e86bdb006301e1090a21d33e7a", features = ["wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-mui = { path = "../../crates/mui", features = ["cpu"] }
-mui-vello = { path = "../../crates/mui-vello", features = ["cpu"] }
+morf = { path = "../../crates/morf", features = ["cpu"] }
+morf-vello = { path = "../../crates/morf-vello", features = ["cpu"] }
 serde_json = "1"
 smallvec = "1"

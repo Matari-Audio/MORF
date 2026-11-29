@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate crates/mui-symbols/src/lib.rs below its header.
+"""Regenerate crates/morf-symbols/src/lib.rs below its header.
 
     python3 tools/material_symbols_table.py \
         'MaterialSymbolsOutlined[FILL,GRAD,opsz,wght].codepoints'
@@ -13,7 +13,7 @@ needs.
 import pathlib
 import sys
 
-RS = pathlib.Path(__file__).resolve().parent.parent / "crates/mui-symbols/src/lib.rs"
+RS = pathlib.Path(__file__).resolve().parent.parent / "crates/morf-symbols/src/lib.rs"
 
 pairs = {}
 for line in pathlib.Path(sys.argv[1]).read_text().splitlines():

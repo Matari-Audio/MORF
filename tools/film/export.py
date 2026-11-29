@@ -52,6 +52,6 @@ def export_film(session,record,root):
     (folder/'index.html').write_text(template)
     (folder/'package.json').write_text(json.dumps({'private':True,'type':'module','scripts':{'dev':'npx --yes hyperframes@0.8.66 preview','check':'npx --yes hyperframes@0.8.66 check','render':'npx --yes hyperframes@0.8.66 render'}},indent=2)+'\n')
     (folder/'hyperframes.json').write_text('{}\n')
-    (folder/'BRIEF.md').write_text('workflow: general-video\nflow: companion\n\nRecorded MUI instrument proof. Native PCM audio, note states, native scene revisions, and presentation poses share a sample clock. The scope derives from the exported WAV. No synthesis occurs at video-render time.\n')
-    (folder/'assets/PROVENANCE.md').write_text('Audio: native plugin PCM captured by mui-motion-bridge, quantized to stereo PCM16 at48kHz. Scope: exact exported WAV. UI: native MUI scene capture from the same session. Fonts retain the bundled upstream license; GSAP loads from a pinned CDN URL under its own license.\n')
+    (folder/'BRIEF.md').write_text('workflow: general-video\nflow: companion\n\nRecorded MORF instrument proof. Native PCM audio, note states, native scene revisions, and presentation poses share a sample clock. The scope derives from the exported WAV. No synthesis occurs at video-render time.\n')
+    (folder/'assets/PROVENANCE.md').write_text('Audio: native plugin PCM captured by morf-motion-bridge, quantized to stereo PCM16 at48kHz. Scope: exact exported WAV. UI: native MORF scene capture from the same session. Fonts retain the bundled upstream license; GSAP loads from a pinned CDN URL under its own license.\n')
     return folder

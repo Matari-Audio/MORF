@@ -1,0 +1,31 @@
+[package]
+name = "morf-scene"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A styled element tree lowered to a resolved, paint-ordered scene: MORF's El DSL, theme resolution and scene walk."
+
+[features]
+# Embed Material Symbols Rounded / Outlined (morf-symbols' `font-*`) and draw
+# `icon(..)` in it when the theme sets no `icon_font`. Rounded wins if both.
+symbols-rounded = ["morf-symbols/font-rounded"]
+symbols-outlined = ["morf-symbols/font-outlined"]
+
+[dependencies]
+morf-weld.workspace = true
+morf-geometry.workspace = true
+morf-style.workspace = true
+morf-layout.workspace = true
+morf-text.workspace = true
+# `sym`, in the prelude for `icon(sym::HOME)`.
+morf-symbols.workspace = true
+rustc-hash.workspace = true
+smallvec = "1.16"
+
+[dev-dependencies]
+epaint_default_fonts.workspace = true
+ttf-inter.workspace = true
+
+[lints]
+workspace = true

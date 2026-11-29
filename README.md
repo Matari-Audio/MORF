@@ -1,7 +1,7 @@
-# MUI — a styled tree in, pixels and gestures out
+# MORF — a styled tree in, pixels and gestures out
 
-**MUI** (Matari-UI) is the UI foundation for [Matari Audio](https://github.com/Matari-Audio)
-plugins. You write a tree the way you would write CSS flexbox with tokens; MUI
+**MORF** (Matari-UI) is the UI foundation for [Matari Audio](https://github.com/Matari-Audio)
+plugins. You write a tree the way you would write CSS flexbox with tokens; MORF
 lays it out intrinsically, turns every `.union` group into one filleted outline,
 derives every shell as a true parallel inset of the outline before it, colours
 every surface from a role palette, and hands a z-ordered paint list to Vello.
@@ -13,27 +13,27 @@ every value in the DSL is a Rust expression the compiler already checks.
 The UI, layout, and renderer crates forbid unsafe code. Native FFI for
 window attachment, accessibility, and bitmap presentation lives in the
 platform adapters.
-Every library crate compiles to `wasm32-unknown-unknown`; `mui-preview`
-and `mui-baseview`'s native window do not. The geometry, layout, style and
-motion crates stay small -- `mui-motion` has no dependencies at all -- while
+Every library crate compiles to `wasm32-unknown-unknown`; `morf-preview`
+and `morf-baseview`'s native window do not. The geometry, layout, style and
+motion crates stay small -- `morf-motion` has no dependencies at all -- while
 the renderer, text and accessibility stack brings in `vello_cpu`, `wgpu`,
 `harfrust`, and `accesskit`.
 
 ## Start here
 
-[docs/GUIDE.md](docs/GUIDE.md) is how to write a MUI editor: flow before
+[docs/GUIDE.md](docs/GUIDE.md) is how to write a MORF editor: flow before
 coordinates, theme tokens before numbers, which shape verb to pick, motion
 verbs, and how to check the result headlessly. Coding agents load the
-`mui-ui` skill (`.claude/skills/mui-ui/SKILL.md` at the monorepo root), which
+`morf-ui` skill (`.claude/skills/morf-ui/SKILL.md` at the monorepo root), which
 summarises it. [docs/MATERIAL-WELDING.md](docs/MATERIAL-WELDING.md) covers
 welding and its GPU backend.
 
 ## Try it in your browser
 
-[Open the MUI playground](https://matari-audio.github.io/MUI/) to edit welded
+[Open the MORF playground](https://matari-audio.github.io/MORF/) to edit welded
 shapes, curved partitions, cutouts and layouts with immediate visual feedback.
 It accepts a documented subset of Rust builder expressions and runs the actual
-MUI scene engine with **Vello CPU compiled to WebAssembly** in a worker. It does
+MORF scene engine with **Vello CPU compiled to WebAssembly** in a worker. It does
 not compile arbitrary Rust or measure native GPU performance. Edits stay in your
 browser; shared links carry the source in their URL fragment.
 
@@ -42,26 +42,26 @@ Run locally with `./playground/build.sh` (requires the WASM Rust target and
 
 ## Under the hood
 
-MUI owns layout, contours, input, animation and the paint list. Vello renders it:
-`mui-vello` provides CPU rendering (`vello_cpu`) and `GpuRenderer`, a retained
+MORF owns layout, contours, input, animation and the paint list. Vello renders it:
+`morf-vello` provides CPU rendering (`vello_cpu`) and `GpuRenderer`, a retained
 instanced-SDF renderer on wgpu 30 (render pipelines only: no compute shaders,
 no storage buffers). A frame it cannot draw is rasterised by `vello_cpu`. The host must keep the `GpuRenderer`
 alive between frames to benefit from its caches. An unchanged
 frame into the view they presented last records no GPU pass; a swapchain hands
 out a new view per frame, so there the host saves the pass by not asking.
 
-Plugin and standalone windows fall back to `vello_cpu` and `mui-present`
+Plugin and standalone windows fall back to `vello_cpu` and `morf-present`
 for software rendering. The presenter uploads dirty rectangles through
 retained Win32 DIBs, IOSurfaces on macOS, X11 shared memory, or a Wayland
 shared-memory child surface. Adapter selection skips software GPU drivers
-such as WARP and Lavapipe. Set `MUI_FORCE_CPU=1` or `MUI_RENDERER=cpu` to
+such as WARP and Lavapipe. Set `MORF_FORCE_CPU=1` or `MORF_RENDERER=cpu` to
 select software rendering explicitly. [Platform notes](docs/platform-notes.md)
 
-`mui-shaders` compiles the renderer's four WGSL modules to SPIR-V, MSL,
+`morf-shaders` compiles the renderer's four WGSL modules to SPIR-V, MSL,
 and HLSL at build time for the planned native GPU backends.
 [Native GPU renderer](docs/NATIVE-GPU.md)
 
-The classic-versus-Hybrid measurements that led here (history: MUI shipped on
+The classic-versus-Hybrid measurements that led here (history: MORF shipped on
 `vello_hybrid` first) live in the
 [rendering investigation](docs/rendering-investigation.md), including their
 limits.
@@ -86,7 +86,7 @@ settings/groups with accessible names and descriptions.
 ## One frame
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let mut ui = Ui::default();
 let mut cutoff = 0.5;
@@ -131,7 +131,7 @@ in a search box is a `z` and not an undo.
 ## The DSL
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let control = |id: &str| block(28.0, 28.0).pill().fill(Role::Primary).id(id).cursor(Cursor::Hand);
 
@@ -192,7 +192,7 @@ assert_eq!(scene.surface("tab").unwrap().frame.size.width, 92.0);
 | `.backdrop_blur(8.0)` | before the node paints, blur what is already painted behind it, clipped to its outline: a modal's frosted dim. Both renderers paint the scene under it once more through a real Gaussian; a canvas without filter layers shows the fill alone |
 | `.stroke(Role::Ink.alpha(0.12))` | a role at an alpha: a hairline that still tracks the palette |
 | `.preset(card())`, `.base(panel())` | merge a prepared `Style` over or under this one, field by field: the side that states something wins. Both are moved, not copied |
-| `panel()`, `card()`, `glass()`, `chip("A")`, `tile(el)` | the presets in `mui::presets`: three styles to merge, two elements to finish. `glass()` is a translucent fill, a bright 1 px edge and an inner floor; add `.backdrop_blur(r)` to frost what is under it |
+| `panel()`, `card()`, `glass()`, `chip("A")`, `tile(el)` | the presets in `morf::presets`: three styles to merge, two elements to finish. `glass()` is a translucent fill, a bright 1 px edge and an inner floor; add `.backdrop_blur(r)` to frost what is under it |
 | `.apply(f)`, `.when(cond, f)` | hand the node to a builder run, conditionally or not |
 | `.on(State::Hover, \|s\| s.stroke(Role::Ink))` | the look for a state, declared beside the resting one; `Hover`, `Press`, `Focus`, `Disabled` |
 | `.disabled()`, `.when(bypassed, Styled::disabled)` | switch this node and its subtree off: the `State::Disabled` look, out of the hit map, out of Tab, and `disabled` to a screen reader. A gesture in flight on it is cancelled |
@@ -219,9 +219,9 @@ assert_eq!(scene.surface("tab").unwrap().frame.size.width, 92.0);
 | `drag_value(&mut ui, "bpm", "Tempo", &mut bpm, 20.0..=300.0)` | a number to drag sideways, 200 px across the range; a double click or Enter opens a field to type it, Escape cancels. A `Control`, so `.value_text(..)` applies |
 | `color_picker(&mut ui, "tint", &mut color, ColorOpts { alpha: true })` | a saturation-value square, a hue strip, an alpha strip when asked, and a hex field |
 | `stepped(&ui, id, &mut v, &range)` | the arrow, Page and Home/End keys of a slider, for a control of your own |
-| `curve(&mut ui, "env", &mut env)` | an envelope over `mui::scene::curve::Curve`: the model's own cubics as one stroked path, a knot per point and two tension handles per segment, each its own hit shape. Edits `env` in place; `changed` is a `CurveEdit` saying what the drag moved -- Shift drags fine, Alt at the press locks an axis, `ui.tag("env")` names the shape under the pointer |
+| `curve(&mut ui, "env", &mut env)` | an envelope over `morf::scene::curve::Curve`: the model's own cubics as one stroked path, a knot per point and two tension handles per segment, each its own hit shape. Edits `env` in place; `changed` is a `CurveEdit` saying what the drag moved -- Shift drags fine, Alt at the press locks an axis, `ui.tag("env")` names the shape under the pointer |
 | `bins(&mut ui, "spectrum", &mut Bins { authored: &mut levels, .. })` | an additive spectrum: a bar per partial in the accent, the engine's live levels as a cap line over them, and a faint level grid. Edits the levels and the selection in place, as `curve` does; `changed` is a `BinEdit` saying what. One canvas and one hit shape -- pointer x becomes a bin index, so a drag paints every bin it crossed with no gaps, Shift refines from the press level, a secondary click resets one, and the arrows select and nudge. Over ~one bar a pixel the bins coalesce per column at their maximum, so 1024 partials still draw 200 bars. `bins_hover` is the index under the pointer, for a readout in your own units |
-| `.a11y(A11y::Button)`, `.named("OK")` | what a screen reader hears: `mui-access` reads both off the surface. `.a11y(A11y::Image).named("Company logo")` is a picture with alt text; unlabelled, it is decoration |
+| `.a11y(A11y::Button)`, `.named("OK")` | what a screen reader hears: `morf-access` reads both off the surface. `.a11y(A11y::Image).named("Company logo")` is a picture with alt text; unlabelled, it is decoration |
 | `.reserve("-88.8 dB")`, `ui.set_text("gain", v)` | measure a readout for the widest value it can show, then swap what it says without resolving the tree again: the frame stands, one glyph run re-shapes |
 | `.text_weight(Weight::BOLD)` | the run's `wght` axis. A variable face moves; a static one has one weight and draws it |
 | `Palette::from_seed(accent, Mode::Dark)` | a whole palette from one colour: brand roles around the seed's hue, greys tinted by it, signal hues left alone. Every role clears 3:1 on the background and the surface |
@@ -235,7 +235,7 @@ assert_eq!(scene.surface("tab").unwrap().frame.size.width, 92.0);
 | `r.activated()`, `r.double_clicked`, `r.wheel` | a primary click or Enter/Space on the focused target; the second press inside `ui.double_click` seconds; the wheel delta over the target this frame |
 | `ui.dismissed(&["menu", "menu-button"])`, `ui.clicked_outside(..)` | a press outside every named node (and their descendants), or Escape: the close signal for a popup |
 | `frame.clipboard`, `frame.edits` | what a copy wants put on the clipboard, and every gesture edge this frame |
-| `Ui::new(theme).clipboard(board)`, `ui.set_clipboard(s)`, `ui.paste()` | a host's `mui::Clipboard` (`get`/`set`): text fields copy, cut and paste through it, and an app's Copy button sets it. With one, `frame.clipboard` stays `None` |
+| `Ui::new(theme).clipboard(board)`, `ui.set_clipboard(s)`, `ui.paste()` | a host's `morf::Clipboard` (`get`/`set`): text fields copy, cut and paste through it, and an app's Copy button sets it. With one, `frame.clipboard` stays `None` |
 
 Alignment is inherited: a child without `.anchor` sits where its parent's
 `align` and `justify` say, and `Stretch` is the default cross-axis value so
@@ -248,7 +248,7 @@ list, a response curve and a status bar are forty-six lines, twenty-one of
 them the tree itself, and not one coordinate:
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let mut ui = Ui::default();
 let (mut bypass, mut preset) = (false, "Init".to_owned());
@@ -304,7 +304,7 @@ stops, `.min_col(px)` makes a grid's declared column count a ceiling it drops
 from, and `.wrap()` breaks a line.
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let editor = || {
     col![
@@ -342,31 +342,31 @@ no child ever leaves its parent.
 
 ## Plugins & Hosts
 
-MUI windows run on our owned `moose-baseview` + `mui-baseview` layer across
+MORF windows run on our owned `moose-baseview` + `morf-baseview` layer across
 X11, native Wayland (`xdg_toplevel` / `wl_subsurface`), Win32, and macOS
 Cocoa, with push-driven 0 Hz settled idle wakeups and direct AccessKit
 integration (`accesskit_unix` / `accesskit_macos` / `accesskit_windows`):
 
-- **`mui-baseview`**: the native window layer, for embedded plugin editors
-  (`open`, parented under the host's window, used by `moose-mui` for CLAP,
+- **`morf-baseview`**: the native window layer, for embedded plugin editors
+  (`open`, parented under the host's window, used by `moose-morf` for CLAP,
   VST3, AU, and AAX plugins) and standalone apps (`run`, `standalone`, used by
-  `mui-preview`). Provides `View`, `Requests`, `Presenter`, clipboard, IME,
+  `morf-preview`). Provides `View`, `Requests`, `Presenter`, clipboard, IME,
   native drag-and-drop, and direct AccessKit accessibility.
-- **`mui-vello::host`**: bring your own window and surface; `Host` presents a
+- **`morf-vello::host`**: bring your own window and surface; `Host` presents a
   resolved scene to it using the 4-pass instanced SDF quad + analytic weld
-  renderer (`mui-vello::quad`). `Host::with_transparency(.., Transparency::Translucent)`
+  renderer (`morf-vello::quad`). `Host::with_transparency(.., Transparency::Translucent)`
   composites with alpha where the surface offers it (`Host::translucent` says
   whether it did): paint a faded root, `Role::Surface.alpha(0.7)`, over an OS
   blur for frosted glass.
 
 Both `--release` and `--profile plugin` use `panic = "unwind"` here. The final
 plugin workspace controls the panic strategy: downstream plugins must also
-set `[profile.release] panic = "unwind"`. `mui-baseview` rejects abort builds
+set `[profile.release] panic = "unwind"`. `morf-baseview` rejects abort builds
 by default, because an editor panic would otherwise terminate the DAW.
 The explicit `allow-panic-abort` feature removes that protection; it is not
 for shipping DAW plugins. See [docs/platform-notes.md](docs/platform-notes.md).
 
-`mui-baseview::Requests::drag_out` and `drag_out_with_preview` return a
+`morf-baseview::Requests::drag_out` and `drag_out_with_preview` return a
 `Result<(), DragQueueError>`. A successful call admits one owned file export for
 the current primary mouse gesture; it does not establish destination import.
 Handle `Busy`, `Closed`, `GestureExpired`, and `InvalidFiles` without retrying
@@ -376,48 +376,48 @@ and delegates native scheduling to its shared baseview adapter.
 `drag_active()` includes queued and native work. `DragImage` declares validated
 backing pixels, logical display size, and cursor hotspot for bitmap previews.
 
-### Native graphics diagnostics and automatic MUI issues
+### Native graphics diagnostics and automatic MORF issues
 
 Native hosts persist adapter attempts, startup stages, device errors and caught
-window panics automatically. `mui::diagnostics::log_path()` finds the current
-session; `MUI_DIAGNOSTICS_DIR` overrides its directory. Session files rotate at
+window panics automatically. `morf::diagnostics::log_path()` finds the current
+session; `MORF_DIAGNOSTICS_DIR` overrides its directory. Session files rotate at
 1 MiB with one previous file, and startup retains the newest 64 session files.
 Browser hosts use no-op native diagnostics.
 
-Enable `mui`'s optional `reporting` feature, then retain one reporter in the
+Enable `morf`'s optional `reporting` feature, then retain one reporter in the
 app/plugin's owned state **before opening windows**. Registration failure can
 leave reporting disabled while the editor continues to work:
 
 ```rust,ignore
-let mut config = mui::diagnostics::Config::new("my-plugin", env!("CARGO_PKG_VERSION"));
+let mut config = morf::diagnostics::Config::new("my-plugin", env!("CARGO_PKG_VERSION"));
 config.build = option_env!("APP_GIT_REVISION").unwrap_or("unknown").into();
-config.mui_revision = "your-MUI-git-pin".into();
-let reporter = mui::diagnostics::Reporter::start(config)
-    .inspect_err(|error| eprintln!("MUI reporting unavailable: {error}"))
+config.morf_revision = "your-MORF-git-pin".into();
+let reporter = morf::diagnostics::Reporter::start(config)
+    .inspect_err(|error| eprintln!("MORF reporting unavailable: {error}"))
     .ok();
-// Store `reporter` on owned app/plugin state until all MUI windows are closed.
+// Store `reporter` on owned app/plugin state until all MORF windows are closed.
 ```
 
 The reporter queues bounded, sanitized diagnostics locally and delivers them
 on a managed background thread to `https://matari-audio.com/api/support/mui`.
 Failed submissions retain their original bytes and retry after a minute or on
 the next load. A report is deleted only after support acknowledges its exact
-SHA-256 and a verified issue URL in `Matari-Audio/MUI`. Apps contain no GitHub
+SHA-256 and a verified issue URL in `Matari-Audio/MORF`. Apps contain no GitHub
 credentials. The server groups matching failures across apps, publishes only
 bounded environment metadata, and retains detailed evidence privately for
 30 days. The endpoint must be deployed and configured before delivery works.
-Set `MUI_REPORTING_DISABLED=1` in CI or an offline diagnostic session to retain
+Set `MORF_REPORTING_DISABLED=1` in CI or an offline diagnostic session to retain
 local evidence while preventing network delivery and live issue creation.
 
 Startup, surface configuration and the first draw also use locked operation
 markers. Normal completion and Rust unwind clear them; abrupt termination
 leaves an **unconfirmed operation interruption** for recovery on the next
 reporter load. Live operations in another process are skipped. This is not a
-native stack dump and does not prove that MUI or a particular GPU caused the
+native stack dump and does not prove that MORF or a particular GPU caused the
 host to terminate. Steady-frame native crashes and unrelated DAW crashes still
 need OS postmortem evidence; no process-wide signal or panic hook is installed.
-Custom hosts can use `mui::diagnostics::operation(..)` around their own risky
-MUI startup calls and `error(..)` for MUI-owned failures.
+Custom hosts can use `morf::diagnostics::operation(..)` around their own risky
+MORF startup calls and `error(..)` for MORF-owned failures.
 
 Start and drop the reporter off the audio thread. Close/drop all windows first,
 then drop the last reporter (put its field after window fields if relying on
@@ -427,7 +427,7 @@ for it. No timeout helper thread is detached from a plugin being unloaded.
 The default queue holds 32 reports and 32 live or
 interrupted operation markers per app directory. Export local diagnostics if
 these limits are reached. Multiple instances of the same app/build share the
-worker within one loaded MUI image.
+worker within one loaded MORF image.
 
 ## Motion
 
@@ -439,7 +439,7 @@ keeps its velocity. `.animate_with(s)` is the same with your own spring;
 `Spring::new(response_s, damping)` is the tuning you want (`1.0` is critical,
 below that overshoots), `Spring::instant()` turns one off.
 
-`ui.tween(id, target)` is the escape hatch for a number MUI cannot see --
+`ui.tween(id, target)` is the escape hatch for a number MORF cannot see --
 a canvas sweep, a pan -- and `ui.tween_with` takes a spring. `frame.animating`
 is true while any of them still moves, which is the only thing a host needs
 to decide whether to schedule another frame.
@@ -450,7 +450,7 @@ one), which is exactly a plugin parameter's begin/end-edit bracket.
 `frame.edits` is the whole list.
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let mut ui = Ui::default();
 let mut gain = 0.5;
@@ -475,13 +475,13 @@ image dependency. `Path::from_svg_data` turns an icon's `d` attribute into a
 `vello_cpu` paints the pixmap itself. `GpuRenderer` uploads each image
 buffer once as a texture the quad pass samples; a GPU texture
 registered with `GpuRenderer::set_texture` is sampled in place. What was uploaded (or premultiplied, on the CPU) lives in a
-`mui_vello::Cache` owned beside the renderer. It holds only a `Weak` to each
+`morf_vello::Cache` owned beside the renderer. It holds only a `Weak` to each
 buffer and sweeps the entries the app has dropped on the next image lookup,
 so a panel handing over a fresh frame buffer every frame does not grow it.
 
 ## Accessibility
 
-`mui-access` turns a `ResolvedScene` into an `accesskit::TreeUpdate`:
+`morf-access` turns a `ResolvedScene` into an `accesskit::TreeUpdate`:
 `tree_update(&scene, focus, scale)`, where `scale` is the window's device
 pixels per scene unit. A node says what it is in the tree itself --
 `.a11y(A11y::Button).named("OK")` -- and the walk carries that onto the
@@ -490,7 +490,7 @@ label is named by its id (a group with none stays unnamed). A `text_input` repor
 as a `TextRun` with each character's position and its selection, so a reader
 follows the caret, and a reader's `SetTextSelection` comes back as
 `SemanticAction::set_selection`. The
-widgets in `mui` already describe themselves, so `mui-baseview` publishes the
+widgets in `morf` already describe themselves, so `morf-baseview` publishes the
 update directly through `accesskit_unix` / `accesskit_macos` / `accesskit_windows`
 after each frame.
 
@@ -503,7 +503,7 @@ other theme are derived. Ink is not a colour you pick: `Role::Ink` and
 checked at 4.5:1.
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 pub const SKIN: Theme = Theme {
     palette: Palette {
@@ -520,7 +520,7 @@ let light = SKIN.palette.with_mode(Mode::Light);
 assert!(light.is_valid());
 ```
 
-`crates/mui-preview/src/skin.rs` is exactly this file. There is no
+`crates/morf-preview/src/skin.rs` is exactly this file. There is no
 light-theme half because there is nothing in it a mode could contradict.
 
 ## Crates
@@ -534,16 +534,16 @@ native window layer behaves on X11, Windows and macOS, and what is unproven.
 ## Preview
 
 ```bash
-cargo run -p mui-preview
+cargo run -p morf-preview
 ```
 
 The whole window is one tree: the sidebar's scene list, toggles and sliders
-are `mui` widgets, the specimen is an anchored child of the stage, and a drag
+are `morf` widgets, the specimen is an anchored child of the stage, and a drag
 on the stage pans it through an offset. Text reaches the pixels as a hinted glyph
-run, not a filled outline: the host hands `paint` a `mui_vello::Cpu` or `GpuRenderer`.
-`bacon` rebuilds and relaunches on save. Point `MUI_PREVIEW_FONT` at a
+run, not a filled outline: the host hands `paint` a `morf_vello::Cpu` or `GpuRenderer`.
+`bacon` rebuilds and relaunches on save. Point `MORF_PREVIEW_FONT` at a
 variable font and the Glyph scene grows a slider per axis; point
-`MUI_PREVIEW_THEME` at a `key = value` file and the palette reloads while the
+`MORF_PREVIEW_THEME` at a `key = value` file and the palette reloads while the
 window is open. F12 outlines every surface and names the one under the
 pointer, and the title bar reads the resolve and paint cost of the last
 thirty frames.
@@ -566,24 +566,24 @@ the value, a `Commit` inserts like typed text, and `Frame::ime` tells the host
 where to put the candidate window.
 
 ```bash
-cargo run -p mui-vello --example headless -- /tmp/pill.png
+cargo run -p morf-vello --example headless -- /tmp/pill.png
 ```
 
 is the stack end to end with no window, and
 
 ```bash
-cargo run -p mui --features cpu --example snapshot -- /tmp/widgets.png
+cargo run -p morf --features cpu --example snapshot -- /tmp/widgets.png
 ```
 
 runs two `Ui::frame`s of the widget card and rasterises them on the CPU:
-no GPU, no window. With `--features cpu`, `mui-vello` renders through
+no GPU, no window. With `--features cpu`, `morf-vello` renders through
 `vello_cpu` and its snapshot test asserts actual pixels. `--features
 cpu-threads` rasterises on a rayon pool instead of one core; it is off by
 default because a snapshot-sized pixmap loses more to thread hand-off than
 it gains (BENCHMARKS.md measures both).
 
 ```bash
-cargo run -p mui-scene --profile perf --example stress
+cargo run -p morf-scene --profile perf --example stress
 ```
 
 resolves a ~1000-node tree at three window shapes and counts the allocations
@@ -592,15 +592,15 @@ global allocator, which the library itself forbids.
 
 ## Checking your UI work headlessly
 
-`mui-headless` runs any editor with no window and no GPU, on the CPU renderer and
+`morf-headless` runs any editor with no window and no GPU, on the CPU renderer and
 a fixed virtual clock (step `k` is `k/fps` seconds; no wall time is read), so the
 same command gives byte-identical PNGs and JSON. Look at pixels and trees instead
 of guessing. Flags follow Rune's agent tooling.
 
 ```sh
-cargo run -p mui-preview -- --list-scenes
-cargo run -p mui-preview -- --scene widgets --snap w.png --scale 2 --theme light
-cargo run -p mui-preview -- --scene widgets --tree tree.json
+cargo run -p morf-preview -- --list-scenes
+cargo run -p morf-preview -- --scene widgets --snap w.png --scale 2 --theme light
+cargo run -p morf-preview -- --scene widgets --tree tree.json
 ```
 
 Scripts are `[{"t": 0.4, "type": "click", "key": "bypass"}, ...]` (`move down up click
@@ -608,19 +608,19 @@ double-click drag wheel key text mark wait`; target by `"key"` = element id or `
 in logical units). The JSON report on stdout lists the begin/end parameter gestures and
 value changes the script caused. The trace has one line per frame: ids whose frame,
 paint or state changed, springs in flight, `animating`. Add it to your own editor with
-`Scene::new(name, size, ui, |ui| build(ui))` and `std::process::exit(mui_headless::main(vec![scene]))`;
-see `crates/mui-headless/src/lib.rs`.
+`Scene::new(name, size, ui, |ui| build(ui))` and `std::process::exit(morf_headless::main(vec![scene]))`;
+see `crates/morf-headless/src/lib.rs`.
 
 ## Verify
 
-### MUI tester and UI evidence
+### MORF tester and UI evidence
 
-`cargo run -p mui-preview -- --test-ui` runs the existing gallery as a small
-MUI tester. It traverses every registered scene at three window sizes in both
+`cargo run -p morf-preview -- --test-ui` runs the existing gallery as a small
+MORF tester. It traverses every registered scene at three window sizes in both
 themes, sends pointer, drag, wheel, keyboard and text input, and exercises the
 overlay path. New gallery scenes join the traversal automatically. Each case
 requires a submitted native frame; completion is recorded after window teardown.
-This covers the gallery and existing native regressions, rather than every MUI
+This covers the gallery and existing native regressions, rather than every MORF
 API or every DAW host.
 
 [`.github/workflows/ui.yml`](.github/workflows/ui.yml) runs on every Verify
@@ -655,8 +655,8 @@ workflow for already-built Linux x86_64 VST3 plugins. It runs pluginval 1.0.4
 under Xvfb on Mesa software Vulkan and GL, with GUI tests enabled. Strictness 6
 and three repeats exercise editor creation, close/reopen, automation and opening
 while processing audio. Every job saves validator output, graphics environment,
-MUI journals and a display recording, including on failure. A missing editor
-test fails the job. CI disables automatic MUI issue submission.
+MORF journals and a display recording, including on failure. A missing editor
+test fails the job. CI disables automatic MORF issue submission.
 
 Upload an **unpacked** bundle in the caller's build job, keeping the `.vst3`
 directory in the artifact. Use a distinct artifact name for each plugin / call:
@@ -671,19 +671,19 @@ directory in the artifact. Use a distinct artifact name for each plugin / call:
 # Under the caller workflow's jobs:, alongside its build job:
 ui:
   needs: build-linux
-  uses: Matari-Audio/MUI/.github/workflows/plugin-ui.yml@FULL_MUI_COMMIT
+  uses: Matari-Audio/MORF/.github/workflows/plugin-ui.yml@FULL_MORF_COMMIT
   with:
     artifact-name: my-plugin-linux-vst3
     plugin-path: MyPlugin.vst3
-    require-mui-diagnostics: true
+    require-morf-diagnostics: true
 ```
 
-Replace `FULL_MUI_COMMIT` with the reviewed workflow commit. The caller's build
-must also pin instrumented MUI for `require-mui-diagnostics: true`; that option
-requires a first-frame submission record and rejects MUI error records. It is
+Replace `FULL_MORF_COMMIT` with the reviewed workflow commit. The caller's build
+must also pin instrumented MORF for `require-morf-diagnostics: true`; that option
+requires a first-frame submission record and rejects MORF error records. It is
 false by default for older plugin builds. The record proves submission to the
 surface, not visible pixels. Pluginval does not assert screenshots or editor
-resizing; MUI's native presentation tests assert displayed pixels, resize and
+resizing; MORF's native presentation tests assert displayed pixels, resize and
 close/reopen separately, on both software backends.
 
 [Standard runners are free for public repositories](https://docs.github.com/en/actions/concepts/billing-and-usage).
@@ -693,7 +693,7 @@ offer NVIDIA Tesla T4 on Linux / Windows and M2 GPU acceleration on macOS.
 Use dedicated hardware runners for affected Intel / consumer NVIDIA models and
 DAW-specific tests; the documented hosted GPU list does not offer Intel GPUs.
 This workflow covers VST3: CLAP requires a host that exercises its GUI extension.
-MUI's existing Windows verification deliberately skips GPU tests due to a WARP
+MORF's existing Windows verification deliberately skips GPU tests due to a WARP
 fault, so a green Windows check currently does not certify Windows rendering.
 
 ### Library checks
@@ -705,4 +705,4 @@ fault, so a green Windows check currently does not certify Windows rendering.
 Formatting, tests, clippy with warnings denied, and a wasm check of the
 library crates. `BENCHMARKS.md` is the frame budget of a synth-sized scene
 on `vello_cpu` and `GpuRenderer`, reproduced by
-`cargo run -p mui-vello --profile perf --features cpu,gpu-quad --example bench`.
+`cargo run -p morf-vello --profile perf --features cpu,gpu-quad --example bench`.

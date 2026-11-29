@@ -40,25 +40,25 @@ After big code changes, refresh the graph with `graft build` (deterministic,
 no API key, $0).
 <!-- graft:end -->
 
-## Writing MUI UI
+## Writing MORF UI
 
-Load the `mui-ui` skill (`/.claude/skills/mui-ui/SKILL.md` at the monorepo
+Load the `morf-ui` skill (`/.claude/skills/morf-ui/SKILL.md` at the monorepo
 root) before writing or editing UI. The long form is
 [docs/GUIDE.md](docs/GUIDE.md); welding is in
 [docs/MATERIAL-WELDING.md](docs/MATERIAL-WELDING.md). Both are doctests:
-`build-slot cargo test -p mui --doc` compiles every `rust` block.
+`build-slot cargo test -p morf --doc` compiles every `rust` block.
 
 ## Checking your UI work headlessly
 
-`mui-headless` runs any editor with no window and no GPU, on the CPU renderer and
+`morf-headless` runs any editor with no window and no GPU, on the CPU renderer and
 a fixed virtual clock (step `k` is `k/fps` seconds; no wall time is read), so the
 same command gives byte-identical PNGs and JSON. Look at pixels and trees instead
 of guessing. Flags follow Rune's agent tooling.
 
 ```sh
-cargo run -p mui-preview -- --list-scenes
-cargo run -p mui-preview -- --scene widgets --snap w.png --scale 2 --theme light   # pixels
-cargo run -p mui-preview -- --scene widgets --tree tree.json                        # ids, roles, rects, state
+cargo run -p morf-preview -- --list-scenes
+cargo run -p morf-preview -- --scene widgets --snap w.png --scale 2 --theme light   # pixels
+cargo run -p morf-preview -- --scene widgets --tree tree.json                        # ids, roles, rects, state
 ```
 
 Scripts are `[{"t": 0.4, "type": "click", "key": "bypass"}, ...]` (`move down up click
@@ -67,6 +67,6 @@ in logical units). One hand: a press may not start before the previous gesture
 releases, and every time and duration stays within an hour. The JSON report on stdout lists the begin/end parameter gestures and
 value changes the script caused. The trace has one line per frame: ids whose frame,
 paint or state changed, springs in flight, `animating`. Add it to your own editor with
-`Scene::new(name, size, ui, |ui| build(ui))` and `std::process::exit(mui_headless::main(vec![scene]))`;
-see `crates/mui-headless/src/lib.rs`.
+`Scene::new(name, size, ui, |ui| build(ui))` and `std::process::exit(morf_headless::main(vec![scene]))`;
+see `crates/morf-headless/src/lib.rs`.
 

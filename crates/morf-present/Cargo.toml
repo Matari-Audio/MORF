@@ -1,0 +1,44 @@
+[package]
+name = "morf-present"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Owned native presentation layer for MORF (Win32 DIB WM_PAINT, macOS IOSurface/CALayer, Linux VkSwapchain/X11 MIT-SHM/Wayland wl_shm)"
+
+[dependencies]
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
+libc = "0.2"
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["shm"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSView", "objc2-quartz-core"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFBase", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry", "NSObject"] }
+objc2-io-surface = { version = "0.3", default-features = false, features = ["IOSurfaceRef", "IOSurfaceTypes", "libc", "objc2-core-foundation"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CATransaction", "objc2-core-foundation"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

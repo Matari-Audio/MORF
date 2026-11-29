@@ -39,7 +39,7 @@ not consumer NVIDIA/Intel performance. Text, gradients, images, clipping,
 filters, custom materials, embedded-window lifecycle, DAW audio interference
 and visual parity across those features remain separate proof requirements.
 
-The second job reuses MUI's existing `mui-vello/examples/bench.rs` full editor
+The second job reuses MORF's existing `morf-vello/examples/bench.rs` full editor
 benchmark, including text, images, layout, scene resolution, retained idle
 frames and vector-heavy updates. Its completed-render timings **exclude
 readback** and are a pipeline baseline, not directly comparable to the fixture
@@ -49,6 +49,6 @@ separately. No renderer migration should be decided from software-only rows.
 To build one candidate independently, use `cargo build --release --manifest-path
 tools/renderer-bench/Cargo.toml --no-default-features --features vello-gpu` (or
 `vello-cpu`, `skia-cpu`, `gpui`). To reproduce on real hardware after a CI build, use the artifact binary and
-run `mui-renderer-bench vello-gpu controls 1 results`. Repeat for
+run `morf-renderer-bench vello-gpu controls 1 results`. Repeat for
 `vello-cpu`, `skia-cpu`, and the separately built `gpui` binary. Preserve the
 actual selected adapter from stderr and record concurrent machine load.

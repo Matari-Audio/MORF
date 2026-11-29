@@ -1,4 +1,4 @@
-name: MUI UI
+name: MORF UI
 
 # Called by Verify on every PR update, main push, merge queue and manual run.
 on:
@@ -11,8 +11,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  MUI_BUILD_REVISION: ${{ github.sha }}
-  MUI_REPORTING_DISABLED: "1"
+  MORF_BUILD_REVISION: ${{ github.sha }}
+  MORF_REPORTING_DISABLED: "1"
 
 jobs:
   display:
@@ -27,7 +27,7 @@ jobs:
       WGPU_BACKEND: ${{ matrix.backend }}
       # The shared GPU session uses native backends (Vulkan/Metal/DX12) only,
       # so GL editors are CPU-presented by design.
-      MUI_EXPECT_SOFTWARE: ${{ matrix.backend == 'gl' && '1' || '0' }}
+      MORF_EXPECT_SOFTWARE: ${{ matrix.backend == 'gl' && '1' || '0' }}
       LIBGL_ALWAYS_SOFTWARE: "1"
       GALLIUM_DRIVER: llvmpipe
       WINIT_UNIX_BACKEND: x11
@@ -45,9 +45,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p ui-results
-          cargo build -p mui-preview --bin mui-preview --locked 2>&1 | tee ui-results/build.log
-          cargo build -p mui-baseview --example native_editor --locked
-          cargo build -p mui-winit --example native_windows --locked
+          cargo build -p morf-preview --bin morf-preview --locked 2>&1 | tee ui-results/build.log
+          cargo build -p morf-baseview --example native_editor --locked
+          cargo build -p morf-winit --example native_windows --locked
       - name: X11 hidden host reparenting
         run: >-
           env -u WAYLAND_DISPLAY xvfb-run -a
@@ -56,7 +56,7 @@ jobs:
       - name: Native editor policy ownership and pointer restoration
         run: >-
           env -u WAYLAND_DISPLAY xvfb-run -a -s '-screen 0 1280x1024x24 -noreset'
-          cargo test -p mui-baseview --lib --locked native_p
+          cargo test -p morf-baseview --lib --locked native_p
           -- --ignored --test-threads=1
       - name: Production embedded editor lifecycle
         run: |
@@ -68,32 +68,32 @@ jobs:
         run: |
           xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
             /usr/bin/python3 tools/ci/ui.py --output ui-results/gallery \
-            --gallery --renderer gpu --record -- target/debug/mui-preview --test-ui
+            --gallery --renderer gpu --record -- target/debug/morf-preview --test-ui
       - name: All gallery scenes on the CPU presenter (GL has no shared GPU session)
         if: ${{ matrix.backend == 'gl' }}
         run: |
           xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
             /usr/bin/python3 tools/ci/ui.py --output ui-results/gallery \
-            --gallery --renderer cpu --record -- target/debug/mui-preview --test-ui
+            --gallery --renderer cpu --record -- target/debug/morf-preview --test-ui
       - name: Embedded editor pixels, accessibility, expose, close and reopen
         if: ${{ !cancelled() }}
         run: |
           xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
             /usr/bin/python3 tools/ci/ui.py --output ui-results/baseview -- \
-            cargo test -p mui-baseview --lib --locked -- --ignored --skip native_wayland --test-threads=1 --show-output
+            cargo test -p morf-baseview --lib --locked -- --ignored --skip native_wayland --test-threads=1 --show-output
           test "$WGPU_BACKEND" = gl || rg -q 'native_resize_failure_falls_back_and_presents .*ok' ui-results/baseview/stdout.log
       - name: Multiwindow resize and close
         if: ${{ !cancelled() }}
         run: |
           xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
             /usr/bin/python3 tools/ci/ui.py --output ui-results/windows -- \
-            cargo test -p mui-winit --test native_windows --locked -- --ignored --test-threads=1
+            cargo test -p morf-winit --test native_windows --locked -- --ignored --test-threads=1
       - name: Device loss and incomplete surface replacement
         if: ${{ !cancelled() }}
         run: |
           xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
             /usr/bin/python3 tools/ci/ui.py --output ui-results/device-loss -- \
-            cargo test -p mui-vello --lib --features gpu-quad --locked host::tests -- --ignored --test-threads=1
+            cargo test -p morf-vello --lib --features gpu-quad --locked host::tests -- --ignored --test-threads=1
           rg -q 'a_destroyed_device_is_seen_and_a_new_one_renders .*ok' ui-results/device-loss/stdout.log
           rg -q 'a_failed_replacement_state_requires_a_surface_before_presenting .*ok' ui-results/device-loss/stdout.log
       - name: CPU fallback when every GPU backend is unavailable
@@ -103,23 +103,23 @@ jobs:
         run: |
           xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
             /usr/bin/python3 tools/ci/ui.py --output ui-results/cpu -- \
-            cargo test -p mui-baseview --lib --locked native_cpu_fallback_presents_and_reopens -- --ignored --test-threads=1
+            cargo test -p morf-baseview --lib --locked native_cpu_fallback_presents_and_reopens -- --ignored --test-threads=1
           rg -q 'native_cpu_fallback_presents_and_reopens .*ok' ui-results/cpu/stdout.log
-          MUI_EXPECT_SOFTWARE=1 xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
+          MORF_EXPECT_SOFTWARE=1 xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
             /usr/bin/python3 tools/ci/ui.py --output ui-results/embedded-cpu --timeout 60 -- \
             target/debug/examples/native_editor
           rg -q 'GPU unavailable.*using CPU rendering' ui-results/embedded-cpu/stderr.log
           xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
             /usr/bin/python3 tools/ci/ui.py --output ui-results/standalone-automatic-cpu --gallery --renderer cpu -- \
-            target/debug/mui-preview --test-ui
+            target/debug/morf-preview --test-ui
       - name: Required standalone CPU gallery and multiwindow lifecycle
         if: ${{ !cancelled() && matrix.backend == 'vulkan' }}
         env:
-          MUI_RENDERER: cpu
+          MORF_RENDERER: cpu
         run: |
           xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
             /usr/bin/python3 tools/ci/ui.py --output ui-results/standalone-cpu --gallery --renderer cpu -- \
-            target/debug/mui-preview --test-ui
+            target/debug/morf-preview --test-ui
           xvfb-run -a -s '-screen 0 1600x1200x24' dbus-run-session -- \
             /usr/bin/python3 tools/ci/ui.py --output ui-results/windows-cpu --renderer cpu --timeout 60 -- \
             target/debug/examples/native_windows
@@ -127,9 +127,9 @@ jobs:
         if: ${{ !cancelled() && matrix.backend == 'vulkan' }}
         shell: bash
         run: |
-          mkdir -m 700 -p "$RUNNER_TEMP/mui-wayland"
-          export XDG_RUNTIME_DIR="$RUNNER_TEMP/mui-wayland"
-          export WAYLAND_DISPLAY=wayland-mui
+          mkdir -m 700 -p "$RUNNER_TEMP/morf-wayland"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/morf-wayland"
+          export WAYLAND_DISPLAY=wayland-morf
           export WINIT_UNIX_BACKEND=wayland
           unset DISPLAY
           weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 \
@@ -145,14 +145,14 @@ jobs:
           /usr/bin/python3 tools/ci/ui.py --output ui-results/wayland --timeout 60 -- \
             target/debug/examples/native_windows
           /usr/bin/python3 tools/ci/ui.py --output ui-results/wayland-embedded --timeout 90 -- \
-            cargo test -p mui-baseview --lib --locked native_wayland -- --ignored --test-threads=1
+            cargo test -p morf-baseview --lib --locked native_wayland -- --ignored --test-threads=1
           /usr/bin/python3 tools/ci/ui.py --output ui-results/wayland-open --timeout 90 -- \
             cargo test --manifest-path vendor/moose-baseview/Cargo.toml --lib --locked native_wayland -- --ignored --test-threads=1
       - name: Retain evidence even after a native fault
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mui-ui-linux-${{ matrix.backend }}
+          name: morf-ui-linux-${{ matrix.backend }}
           path: ui-results/
           if-no-files-found: warn
           retention-days: 7
@@ -170,7 +170,7 @@ jobs:
           - os: macos-15
             unavailable: dx12
     env:
-      MUI_EXPECT_SOFTWARE: "1"
+      MORF_EXPECT_SOFTWARE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -182,20 +182,20 @@ jobs:
         shell: bash
         run: |
           mkdir -p ui-results
-          cargo build -p mui-baseview --example native_editor --locked 2>&1 | tee ui-results/build.log
-          cargo build -p mui-preview --bin mui-preview --locked
-          cargo build -p mui-winit --example native_windows --locked
+          cargo build -p morf-baseview --example native_editor --locked 2>&1 | tee ui-results/build.log
+          cargo build -p morf-preview --bin morf-preview --locked
+          cargo build -p morf-winit --example native_windows --locked
       - name: Required standalone CPU gallery, resize and two-window teardown
         shell: bash
         env:
-          MUI_RENDERER: cpu
+          MORF_RENDERER: cpu
         run: |
-          python3 tools/ci/ui.py --output ui-results/standalone-cpu --gallery --renderer cpu -- target/debug/mui-preview --test-ui
+          python3 tools/ci/ui.py --output ui-results/standalone-cpu --gallery --renderer cpu -- target/debug/morf-preview --test-ui
           python3 tools/ci/ui.py --output ui-results/windows-cpu --renderer cpu --timeout 60 -- target/debug/examples/native_windows
       - name: Explicit CPU selection, resize, close and reopen
         shell: bash
         env:
-          MUI_RENDERER: cpu
+          MORF_RENDERER: cpu
         run: |
           python3 tools/ci/ui.py --output ui-results/explicit-cpu --timeout 60 -- target/debug/examples/native_editor
       - name: Automatic CPU fallback after GPU initialization failure
@@ -206,7 +206,7 @@ jobs:
         run: |
           python3 tools/ci/ui.py --output ui-results/automatic-cpu --timeout 60 -- target/debug/examples/native_editor
           grep -q 'GPU unavailable.*using CPU rendering' ui-results/automatic-cpu/stderr.log
-          python3 tools/ci/ui.py --output ui-results/standalone-automatic-cpu --gallery --renderer cpu -- target/debug/mui-preview --test-ui
+          python3 tools/ci/ui.py --output ui-results/standalone-automatic-cpu --gallery --renderer cpu -- target/debug/morf-preview --test-ui
       - name: Actual WARP adapter is rejected safely and the editor presents
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: bash
@@ -219,7 +219,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mui-ui-embedded-${{ matrix.os }}
+          name: morf-ui-embedded-${{ matrix.os }}
           path: ui-results/
           if-no-files-found: warn
           retention-days: 7

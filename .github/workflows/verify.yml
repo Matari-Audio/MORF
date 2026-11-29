@@ -40,14 +40,14 @@ jobs:
         with:
           cache-key: ${{ matrix.section }}
           workspaces: ${{ startsWith(matrix.section, 'media') && 'media -> target' || '. -> target' }}
-      # mui-cut's sound tests build plugin adapters (moose, truce, nice-plug)
+      # morf-cut's sound tests build plugin adapters (moose, truce, nice-plug)
       # into their own target dir, which rust-cache prunes: kept here.
       - if: matrix.section == 'media-cut-test'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: media/target/tmp/adapters/target
-          key: mui-cut-adapters-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'media/Cargo.lock', 'media/mui-cut/tests/fixtures/**') }}
-          restore-keys: mui-cut-adapters-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+          key: morf-cut-adapters-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'media/Cargo.lock', 'media/morf-cut/tests/fixtures/**') }}
+          restore-keys: morf-cut-adapters-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - if: startsWith(matrix.section, 'root')
         run: cargo fetch --locked
       - if: matrix.section == 'root-test'
@@ -62,13 +62,13 @@ jobs:
       - run: ./tools/verify.sh ${{ matrix.section }}
       - if: matrix.section == 'root-test'
         name: Desktop portal dialogs and owned worker teardown
-        run: cargo test -p mui-native-dialog --features xdg-portal --locked --offline
+        run: cargo test -p morf-native-dialog --features xdg-portal --locked --offline
       # A failing test leaves the adapter builds good.
       - if: "!cancelled() && matrix.section == 'media-cut-test' && github.ref == 'refs/heads/main'"
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: media/target/tmp/adapters/target
-          key: mui-cut-adapters-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'media/Cargo.lock', 'media/mui-cut/tests/fixtures/**') }}
+          key: morf-cut-adapters-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'media/Cargo.lock', 'media/morf-cut/tests/fixtures/**') }}
 
   # Keep the existing required check name; every platform must pass.
   linux:
@@ -125,12 +125,12 @@ jobs:
         env:
           WGPU_BACKEND: ${{ runner.os == 'Windows' && 'dx12' || 'metal' }}
           WGPU_DX12_COMPILER: StaticDxc
-          MUI_TEST_ALLOW_WARP: '1'
+          MORF_TEST_ALLOW_WARP: '1'
       # The quad pixel tests write cpu/gpu/diff images of a failing case here.
       - name: Quad pixel images
         if: failure()
         shell: bash
-        run: mkdir -p quad-pixels && cp -R "${TMPDIR:-${RUNNER_TEMP}}/mui-quad-pixels/." quad-pixels/ 2>/dev/null || cp -R "$(cygpath -u "${TEMP}")/mui-quad-pixels/." quad-pixels/ 2>/dev/null || true
+        run: mkdir -p quad-pixels && cp -R "${TMPDIR:-${RUNNER_TEMP}}/morf-quad-pixels/." quad-pixels/ 2>/dev/null || cp -R "$(cygpath -u "${TEMP}")/morf-quad-pixels/." quad-pixels/ 2>/dev/null || true
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

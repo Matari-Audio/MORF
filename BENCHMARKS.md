@@ -1,9 +1,9 @@
 # Benchmarks -- 2026-09-23
 
-What a frame of MUI costs, before and after the overhaul (`d75b234` ->
+What a frame of MORF costs, before and after the overhaul (`d75b234` ->
 `HEAD` of `t3code/53b2a817`, stages A to C: fonts as a type, the deleted
-caches and shims, the scene and runtime split, `mui-widgets` folded into
-`mui`). Every number is a median. No row is a sum of per-phase medians and
+caches and shims, the scene and runtime split, `morf-widgets` folded into
+`morf`). Every number is a median. No row is a sum of per-phase medians and
 there is no FPS column (see `docs/rendering-investigation.md`).
 
 **History note.** Every row labelled `vello_hybrid` or `vello (classic)`, and
@@ -24,10 +24,10 @@ threads while it ran (other builds), one run, no repeats. Treat differences
 under about 10% as noise. Nothing here was measured on Windows, macOS, an
 integrated GPU or a GLES/WebGL2 device.
 
-`cargo run -p mui-vello --profile perf --features vello-classic --example
+`cargo run -p morf-vello --profile perf --features vello-classic --example
 quad_bench` at `c8e10904`, the last tree that still had `VelloRenderer`; the
 full output is kept at
-`/data/dev/workspace/PluginArtifacts/mui-quad-final-headtohead/quad_bench.txt`.
+`/data/dev/workspace/PluginArtifacts/morf-quad-final-headtohead/quad_bench.txt`.
 Medians per frame at 1280x800, milliseconds; `cpu` is the `render` call (Vello's
 includes its own wait on the device), `span` is GPU time between timestamps
 around `render` (an upper bound).
@@ -75,7 +75,7 @@ re-solved whatever is retained.
 
 ## Retained memos and layout replay (2026-11-12)
 
-`cargo run -p mui --profile perf --example frame_bench` (2319 nodes, thread
+`cargo run -p morf --profile perf --example frame_bench` (2319 nodes, thread
 CPU time of `Ui::frame`; `TOTAL=1` adds the build). Load average ~9 on 16
 threads. `MEMO=1` wraps each track, the toolbar and the ruler in `Ui::memo`;
 `hover10` moves the pointer to a new target every tenth frame instead of
@@ -98,9 +98,9 @@ frames); per-frame hover targets keep several springs in flight, and a memo
 holding one rebuilds until it settles. Resize is layout-bound (bare solve of
 every node, ~1.2 us each) and the walk, neither touched by memos.
 
-## mui-weld CPU bake (2026-09-26)
+## morf-weld CPU bake (2026-09-26)
 
-`cargo run -p mui-weld --profile perf --example bake_timing`, median of 15, 16
+`cargo run -p morf-weld --profile perf --example bake_timing`, median of 15, 16
 threads, load average ~20 (other builders). Row-parallel bake, distance-only
 lattice pass, one sqrt per contour/boundary query. Output checksums unchanged.
 
@@ -116,7 +116,7 @@ After the per-key state table, fewer per-frame allocations, memos keyed by
 id and `Ui` settings as accessors (`bb1f7f8`..`53eb014`). Load average ~15
 on 16 threads, so treat the times as upper bounds; allocation counts are exact.
 
-`cargo run -p mui --profile perf --example frame_bench` (2191 nodes, thread
+`cargo run -p morf --profile perf --example frame_bench` (2191 nodes, thread
 CPU time of `Ui::frame` alone):
 
 | frame | median | min | allocations |
@@ -126,7 +126,7 @@ CPU time of `Ui::frame` alone):
 | resize | 2.002 ms | 1.856 ms | 18606 |
 | tooltip | 1.450 ms | 1.137 ms | 7102 |
 
-`cargo test -p mui --test frame_alloc -- --nocapture --ignored` (fifty
+`cargo test -p morf --test frame_alloc -- --nocapture --ignored` (fifty
 widgets): build 353 + frame 60 = 413 allocations per frame.
 
 No baseline: `frame_bench` existed at `bb916f1` but no numbers from it were
@@ -149,7 +149,7 @@ glyph atlas from a font's second frame).
 
 | measurement (median ms) | 780c3f4 | head | change |
 |---|---:|---:|---:|
-| bench, mui (resolve only), static: total | 3.773 | 3.161 | -16% |
+| bench, morf (resolve only), static: total | 3.773 | 3.161 | -16% |
 | bench, vello_cpu, cold: total | 26.115 | 20.586 | -21% |
 | bench, vello_cpu, static: encode | 14.131 | 6.992 | -51% |
 | bench, vello_cpu, static: total | 29.481 | 24.024 | -19% |
@@ -170,7 +170,7 @@ glyph atlas from a font's second frame).
 | stress: allocations per warm resolve | 5924, 3161 KiB | 5310, 2737 KiB | -10%, -13% (exact) |
 | frame_cost: pill resolve (cold) | 0.163 | 0.156 | same |
 | frame_cost: `Ui::frame`, sliders + knob | 0.059 | 0.029 | -51% (base spread 0.029 to 0.174) |
-| frame_cost: mui paint walk | 0.014 | 0.015 | same |
+| frame_cost: morf paint walk | 0.014 | 0.015 | same |
 
 **What did not improve.** The paint walk in `frame_cost` is unchanged: the
 free `paint()` still converts every path every frame (only the retained
@@ -203,10 +203,10 @@ for the same binary across runs), because the GPU was shared too.
 ## Commands
 
 ```
-cargo run -p mui-scene --profile perf --example stress
-cargo run -p mui-vello --profile perf --features cpu,gpu-quad --example bench
-cargo run -p mui-vello --profile perf --features cpu-threads,gpu-quad --example bench
-cargo test -p mui-preview --profile perf --test frame_cost -- --nocapture
+cargo run -p morf-scene --profile perf --example stress
+cargo run -p morf-vello --profile perf --features cpu,gpu-quad --example bench
+cargo run -p morf-vello --profile perf --features cpu-threads,gpu-quad --example bench
+cargo test -p morf-preview --profile perf --test frame_cost -- --nocapture
 ```
 
 `bench` is a synth-sized editor: 40 knobs, 8 sliders, 200 labels, a clipped
@@ -215,7 +215,7 @@ pills and 6 animated cards. At 1280x800 it resolves to 717 surfaces, 632 paint
 ops and 472 glyph runs, the same scene before and after. Each row is the median
 of 50 frames after 5 warm-ups. `total` is the median of the measured per-frame
 total, and `p95` is its 95th percentile. Build is the tree, resolve is
-`Ui::frame`, encode is `mui_vello::paint` onto the canvas, and render is
+`Ui::frame`, encode is `morf_vello::paint` onto the canvas, and render is
 rasterise-and-wait. **cold** uses a fresh `Ui` every frame, **static** hands in
 the same tree again, and **one knob turning** changes one value per frame.
 
@@ -229,7 +229,7 @@ Milliseconds. Before is `d75b234`, after is this commit.
 
 | measurement | before | after | change |
 |---|---:|---:|---:|
-| bench, mui (resolve only), static: total | 2.156 | 1.418 | -34% |
+| bench, morf (resolve only), static: total | 2.156 | 1.418 | -34% |
 | bench, vello_cpu, cold: total | 12.865 | 10.819 | -16% |
 | bench, vello_cpu, static: total | 5.921 | 5.125 | -13% |
 | bench, vello_cpu, one knob turning: total | 5.849 | 5.037 | -14% |
@@ -254,7 +254,7 @@ Milliseconds. Before is `d75b234`, after is this commit.
 | stress: bytes allocated per warm resolve | 4631 KiB | 3177 KiB | -31% |
 | frame_cost: pill resolve (union + shell + text, cold) | 0.096 | 0.098 | same |
 | frame_cost: `Ui::frame`, sliders + knob | 0.025 | 0.020 | -20% |
-| frame_cost: mui paint walk | 0.001 | 0.011 | **+10 us, slower** |
+| frame_cost: morf paint walk | 0.001 | 0.011 | **+10 us, slower** |
 
 **What got slower.** The paint walk in `frame_cost` went from 1 to 11
 microseconds, because stage B deleted `PathCache`. The walk now converts every
@@ -280,7 +280,7 @@ stress warm resolve before and after its refactor (0.894 -> 0.878 ms at
 
 | backend | case | build | resolve | encode | render | total | p95 |
 |---|---|---:|---:|---:|---:|---:|---:|
-| mui (resolve only) | static | 0.070 | 1.335 | -- | -- | 1.418 | 2.146 |
+| morf (resolve only) | static | 0.070 | 1.335 | -- | -- | 1.418 | 2.146 |
 | vello_cpu | cold | 0.088 | 5.928 | 4.378 | 0.365 | 10.819 | 12.619 |
 | vello_cpu | static | 0.075 | 1.347 | 3.270 | 0.361 | 5.125 | 5.909 |
 | vello_cpu | one knob turning | 0.071 | 1.220 | 3.289 | 0.350 | 5.037 | 6.188 |
@@ -301,10 +301,10 @@ The trade is the same as it has always been. Classic's encode is buffer
 appends, and the GPU flattens and tiles in compute. Hybrid builds its sparse
 strips on the CPU during the walk and then renders one ordinary pass. Totals
 are a wash (5.9 to 6.3 ms either way under this load), so the choice is made on
-what the table does not show: classic needs compute shaders, and MUI has to
+what the table does not show: classic needs compute shaders, and MORF has to
 render inside a plugin host's device. `vello_cpu` shares hybrid's pipeline, so
 the no-GPU path is a real renderer and not a fallback. (That was the call at
-the time; MUI later moved its GPU path to classic, which renders into the
+the time; MORF later moved its GPU path to classic, which renders into the
 host's device through `GpuRenderer`. See MIGRATION.md.) Classic reported a
 2.5 MiB peak GPU buffer estimate.
 
@@ -319,7 +319,7 @@ host's device through `GpuRenderer`. See MIGRATION.md.) Classic reported a
 With the rayon pool, strip generation and rasterisation both leave the main
 thread: static `vello_cpu` goes from 5.125 to 4.675 ms. The pool stays off by
 default. A snapshot-sized pixmap loses more to thread hand-off than it gains,
-and a plugin host may not want MUI spawning threads.
+and a plugin host may not want MORF spawning threads.
 
 ### stress (median of 6 runs)
 
@@ -333,8 +333,8 @@ A bare solve is 2907 allocations and 329 KiB, the same as before.
 
 ## Where the frame goes
 
-In a static `vello_cpu` frame (5.1 ms), MUI's own resolve is 1.35 ms and the
-paint walk plus Vello's strip generation (encode) is 3.3 ms. MUI's
+In a static `vello_cpu` frame (5.1 ms), MORF's own resolve is 1.35 ms and the
+paint walk plus Vello's strip generation (encode) is 3.3 ms. MORF's
 arc-to-cubic conversion is 0.106 ms of that encode, and most of the rest is
 Vello. The next
 real win is on Vello's side of that seam, not in the walk.

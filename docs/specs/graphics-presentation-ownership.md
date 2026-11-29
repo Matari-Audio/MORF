@@ -1,17 +1,18 @@
 ---
 status: in-progress
-project: mui
-owner: mui-waves-2-3-present-hal
+project: morf
+owner: morf-waves-2-3-present-hal
 created: 2026-11-23
-updated: 2026-11-23
+updated: 2026-11-29
+proof_scope: internal
 ---
 
-# MUI graphics and presentation ownership
+# MORF graphics and presentation ownership
 
 ## Goal
 
 Complete the owned presentation, shader, and GPU renderer work described in
-Waves 2A, 2B (shaders), and 3A of the Matari stack ownership plan. MUI owns the
+Waves 2A, 2B (shaders), and 3A of the Matari stack ownership plan. MORF owns the
 native buffers and swapchains used for presentation. Quad, blur, analytic weld,
 and present shaders validate and translate during the build. The final native
 UI renderer uses D3D11, Metal, and Vulkan directly.
@@ -52,7 +53,7 @@ Wave 3A and consumer migrations are follow-up work.
 
 ## Shader and presentation contracts
 
-`mui-shaders::ShaderId::artifact()` exposes SPIR-V 1.3, MSL 2.3, and HLSL
+`morf-shaders::ShaderId::artifact()` exposes SPIR-V 1.3, MSL 2.3, and HLSL
 Shader Model 5.0 with entry-point names and binding reflection. Vulkan uses the
 WGSL group and binding. Metal and D3D11 use dense indices within each resource
 class. The vertex shader normalizes SPIR-V clip space to the native viewport.
@@ -62,29 +63,36 @@ bitmap patches. Native surfaces own acquire, resize, present, and teardown.
 The render loop retains its CPU fallback and diagnostics on adapter or
 presentation failure.
 
-## Verification
+## Verification Matrix
 
-| Command (from the MUI workspace) | Criterion |
-| --- | --- |
-| `build-slot cargo nextest run --locked -p mui-present -p mui-baseview -p mui-vello` | Rebased presentation, wakeup, and rendering tests pass |
-| `build-slot cargo nextest run --locked -p mui-shaders` | Artifact, reflection, layout, and available native compiler checks pass |
-| `build-slot cargo nextest run --locked -p mui-hal -p mui-vello --all-features` | HAL and renderer tests pass, with GPU/CPU parity on a suitable adapter |
-| `build-slot cargo check --locked -p mui-hal -p mui-baseview --target x86_64-pc-windows-msvc` | D3D11 and DirectComposition compile |
-| `build-slot cargo check --locked -p mui-hal -p mui-baseview --target aarch64-apple-darwin` | Metal and AppKit compile |
-| `build-slot tools/verify.sh` | Native, media, and WASM gates pass |
-| `python3 -m unittest discover -s tools/stack-check` | Dependency guard tests pass |
+Commands run from the MORF workspace.
 
-Both MUI workspaces' lockfiles must contain zero retired presentation or GPU
+| Check | Tier | Target / OS | Exact Command | Pass Criterion | Status / Observed Evidence |
+|---|---|---|---|---|---|
+| Presentation, wakeup, rendering | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --locked -p morf-present -p morf-baseview -p morf-vello` | Tests pass | PENDING |
+| Shader artifacts | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --locked -p morf-shaders` | Artifact, reflection, layout and native compiler checks pass | PENDING |
+| HAL and renderer | Validator/Runtime | linux-x86_64 | `build-slot cargo nextest run --locked -p morf-hal -p morf-vello --all-features` | Tests pass, GPU/CPU parity on a suitable adapter | PENDING |
+| D3D11 and DirectComposition | Compile/ABI | x86_64-pc-windows-msvc | `build-slot cargo check --locked -p morf-hal -p morf-baseview --target x86_64-pc-windows-msvc` | Exit 0 | PENDING |
+| Metal and AppKit | Compile/ABI | aarch64-apple-darwin | `build-slot cargo check --locked -p morf-hal -p morf-baseview --target aarch64-apple-darwin` | Exit 0 | PENDING |
+| Native, media and WASM gates | Validator/Runtime | linux-x86_64 | `build-slot tools/verify.sh` | Exit 0 | PENDING |
+| Dependency guard | Doc | any | `python3 -m unittest discover -s tools/stack-check` | Tests pass | PENDING |
+
+Both MORF workspaces' lockfiles must contain zero retired presentation or GPU
 packages after Wave 3A. Naga must be reachable only as a build dependency of
-`mui-shaders`.
+`morf-shaders`.
+
+## Unverified Boundaries & Promotion Gate
+
+- Every matrix row is PENDING for this revision. The spec stays
+  `in-progress` until each row records a PASS.
 
 ## Delivery
 
-1. Rebase and verify owned presentation (`mui-present`, native host adapters).
-2. Integrate and verify build-time artifact generation (`mui-shaders`, shader
+1. Rebase and verify owned presentation (`morf-present`, native host adapters).
+2. Integrate and verify build-time artifact generation (`morf-shaders`, shader
    consumers).
 3. Add and verify the native GPU HAL, migrate host and media callers, and
    remove retired dependencies from both locks.
 
-These crates ship in the MUI mirror. The changes do not alter project file
+These crates ship in the MORF mirror. The changes do not alter project file
 formats or preset data.

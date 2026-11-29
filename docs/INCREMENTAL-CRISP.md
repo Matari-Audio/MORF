@@ -118,7 +118,7 @@ covers the acquired presentation target; swapchain persistence is never assumed.
 
 Limits: default host tile budget 64MiB and at most 1024 tiles. Unknown bounds
 retain commands during replay. Text/shadow changes currently invalidate globally.
-Whole-scene rendering remains the default. Tiling is opt-in with MUI_TILED=1 and
+Whole-scene rendering remains the default. Tiling is opt-in with MORF_TILED=1 and
 may lose under full damage, extra tile submissions, or broad animation. No speed
 claim is made until native parity and end-to-end measurements pass. Inspector
 imperative overlays are intentionally unsupported on this optional path.
@@ -133,7 +133,7 @@ Svelte's push-pull reactivity marks derived values dirty on dependency changes a
 re-evaluates on read; unchanged derived outputs can skip downstream work. Visage
 advertises partial rendering of dirty regions and automatic shape batching.
 These address different levels: avoiding computation versus avoiding rasterization.
-MUI needs both, and this implementation keeps those mechanisms separate.
+MORF needs both, and this implementation keeps those mechanisms separate.
 
 This bundle does not import either framework or copy their implementation.
 Sources consulted (primary documentation, accessed 2026-09-19):

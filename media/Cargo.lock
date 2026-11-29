@@ -1476,22 +1476,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui"
+name = "morf"
 version = "0.4.2"
 dependencies = [
  "color",
- "mui-geometry",
- "mui-input",
- "mui-layout",
- "mui-scene",
- "mui-text",
- "mui-vello",
+ "morf-geometry",
+ "morf-input",
+ "morf-layout",
+ "morf-scene",
+ "morf-text",
+ "morf-vello",
  "rustc-hash 2.1.3",
  "unicode-segmentation",
 ]
 
 [[package]]
-name = "mui-cut"
+name = "morf-cut"
 version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
@@ -1501,15 +1501,15 @@ dependencies = [
  "gltf",
  "jsonschema",
  "midly",
- "mui",
- "mui-geometry",
- "mui-motion-bridge",
- "mui-reel",
- "mui-scene",
- "mui-stage",
- "mui-stage-rt",
- "mui-text",
- "mui-vello",
+ "morf",
+ "morf-geometry",
+ "morf-motion-bridge",
+ "morf-reel",
+ "morf-scene",
+ "morf-stage",
+ "morf-stage-rt",
+ "morf-text",
+ "morf-vello",
  "naga",
  "noise",
  "png",
@@ -1532,7 +1532,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-geometry"
+name = "morf-geometry"
 version = "0.4.2"
 dependencies = [
  "i_overlay",
@@ -1541,13 +1541,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-hal"
+name = "morf-hal"
 version = "0.4.2"
 dependencies = [
  "ash",
  "bitflags",
- "mui-present",
- "mui-shaders",
+ "morf-present",
+ "morf-shaders",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -1560,16 +1560,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-input"
+name = "morf-input"
 version = "0.4.2"
 dependencies = [
- "mui-geometry",
- "mui-layout",
+ "morf-geometry",
+ "morf-layout",
  "rustc-hash 2.1.3",
 ]
 
 [[package]]
-name = "mui-layout"
+name = "morf-layout"
 version = "0.4.2"
 dependencies = [
  "arrayvec",
@@ -1578,22 +1578,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-motion-bridge"
+name = "morf-motion-bridge"
 version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "epaint_default_fonts",
- "mui",
- "mui-cut",
- "mui-geometry",
- "mui-scene",
- "mui-vello",
+ "morf",
+ "morf-cut",
+ "morf-geometry",
+ "morf-scene",
+ "morf-vello",
  "png",
  "serde_json",
 ]
 
 [[package]]
-name = "mui-present"
+name = "morf-present"
 version = "0.4.2"
 dependencies = [
  "ash",
@@ -1614,91 +1614,91 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-reel"
+name = "morf-reel"
 version = "0.4.0"
 dependencies = [
  "epaint_default_fonts",
- "mui",
- "mui-stage",
+ "morf",
+ "morf-stage",
  "png",
  "serde_json",
 ]
 
 [[package]]
-name = "mui-scene"
+name = "morf-scene"
 version = "0.4.2"
 dependencies = [
- "mui-geometry",
- "mui-layout",
- "mui-style",
- "mui-symbols",
- "mui-text",
- "mui-weld",
+ "morf-geometry",
+ "morf-layout",
+ "morf-style",
+ "morf-symbols",
+ "morf-text",
+ "morf-weld",
  "rustc-hash 2.1.3",
  "smallvec",
 ]
 
 [[package]]
-name = "mui-shaders"
+name = "morf-shaders"
 version = "0.4.2"
 dependencies = [
  "naga",
 ]
 
 [[package]]
-name = "mui-stage"
+name = "morf-stage"
 version = "0.4.0"
 dependencies = [
  "bytemuck",
  "epaint_default_fonts",
  "exr",
  "half",
- "mui",
- "mui-geometry",
- "mui-hal",
- "mui-scene",
- "mui-text",
- "mui-vello",
+ "morf",
+ "morf-geometry",
+ "morf-hal",
+ "morf-scene",
+ "morf-text",
+ "morf-vello",
  "png",
  "pollster",
  "wgpu",
 ]
 
 [[package]]
-name = "mui-stage-rt"
+name = "morf-stage-rt"
 version = "0.4.0"
 dependencies = [
  "bytemuck",
- "mui-geometry",
- "mui-scene",
- "mui-stage",
+ "morf-geometry",
+ "morf-scene",
+ "morf-stage",
  "png",
  "pollster",
  "wgpu",
 ]
 
 [[package]]
-name = "mui-style"
+name = "morf-style"
 version = "0.4.2"
 dependencies = [
  "color",
  "kurbo",
- "mui-geometry",
- "mui-layout",
- "mui-text",
+ "morf-geometry",
+ "morf-layout",
+ "morf-text",
  "peniko",
 ]
 
 [[package]]
-name = "mui-symbols"
+name = "morf-symbols"
 version = "0.4.2"
 
 [[package]]
-name = "mui-text"
+name = "morf-text"
 version = "0.4.2"
 dependencies = [
  "harfrust 0.13.3",
- "mui-geometry",
+ "morf-geometry",
  "skrifa 0.46.2",
  "smallvec",
  "unicode-bidi",
@@ -1707,17 +1707,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-vello"
+name = "morf-vello"
 version = "0.4.2"
 dependencies = [
  "glifo 0.4.0",
  "mach-dxcompiler-rs",
- "mui-geometry",
- "mui-hal",
- "mui-present",
- "mui-scene",
- "mui-shaders",
- "mui-weld",
+ "morf-geometry",
+ "morf-hal",
+ "morf-present",
+ "morf-scene",
+ "morf-shaders",
+ "morf-weld",
  "pollster",
  "rustc-hash 2.1.3",
  "vello_common 0.3.0",
@@ -1726,7 +1726,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mui-weld"
+name = "morf-weld"
 version = "0.4.2"
 dependencies = [
  "color",

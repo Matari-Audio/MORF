@@ -44,22 +44,22 @@ async function scene(value){
  $('module').replaceChildren();for(const m of value.modules||[])$('module').add(new Option(`${m.kind} · ${m.id}`,m.id));$('module').disabled=!value.modules?.length;
  if(value.modules?.some(m=>String(m.id)===module))$('module').value=module;
  parameters();selection();present(false);status(`${plugin?.name||'Instrument'} connected · native scene ${value.revision}`);$('record').disabled=false;
- window.muiLive={send,get state(){return current;},get audio(){return window.muiAudioHealth;},get pose(){return pose;}};
+ window.morfLive={send,get state(){return current;},get audio(){return window.morfAudioHealth;},get pose(){return pose;}};
 }
 $('connect').onclick=async()=>{try{
  $('connect').disabled=true;$('error').textContent='';noteQueue.length=0;active=[];playedFrame=0;recording=false;$('record').textContent='Record take';context=new AudioContext({sampleRate:48000,latencyHint:'interactive'});await context.resume();
  if(context.sampleRate!==48000)throw Error('This local bridge currently needs a 48 kHz AudioContext.');
- await context.audioWorklet.addModule('/stream-worklet.mjs');stream=new AudioWorkletNode(context,'mui-stream',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2],processorOptions:{bufferFrames:+$('latency').value*48}});analyser=context.createAnalyser();analyser.fftSize=2048;stream.connect(analyser);analyser.connect(context.destination);
- stream.port.onmessage=({data})=>{playedFrame=data.frame;window.muiAudioHealth=data;};
+ await context.audioWorklet.addModule('/stream-worklet.mjs');stream=new AudioWorkletNode(context,'morf-stream',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2],processorOptions:{bufferFrames:+$('latency').value*48}});analyser=context.createAnalyser();analyser.fftSize=2048;stream.connect(analyser);analyser.connect(context.destination);
+ stream.port.onmessage=({data})=>{playedFrame=data.frame;window.morfAudioHealth=data;};
  socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`);socket.binaryType='arraybuffer';
  socket.onopen=()=>{status('Loading the native editor…');$('panic').disabled=false;};
  socket.onmessage=({data})=>{if(data instanceof ArrayBuffer){stream.port.postMessage(data,[data]);return;}
- const v=JSON.parse(data);if(v.type==='hello'){plugin=v.plugin;$('title').textContent=`MUI Motion / ${plugin.name}`;document.title=`${plugin.name} · MUI Motion`;$('kind').replaceChildren();for(const k of plugin.addKinds||[])$('kind').add(new Option(k.label,k.id));$('kind').disabled=!plugin.addKinds?.length;$('add').disabled=!plugin.addKinds?.length;$('sequence').disabled=!plugin.notes;for(const b of $('keys').children)b.disabled=!plugin.notes;}
+ const v=JSON.parse(data);if(v.type==='hello'){plugin=v.plugin;$('title').textContent=`MORF Motion / ${plugin.name}`;document.title=`${plugin.name} · MORF Motion`;$('kind').replaceChildren();for(const k of plugin.addKinds||[])$('kind').add(new Option(k.label,k.id));$('kind').disabled=!plugin.addKinds?.length;$('add').disabled=!plugin.addKinds?.length;$('sequence').disabled=!plugin.notes;for(const b of $('keys').children)b.disabled=!plugin.notes;}
  else if(v.type==='scene'){sceneChain=sceneChain.then(()=>scene(v)).catch(fail);}else if(v.type==='note')noteQueue.push(v);else if(v.type==='error')fail(v.message);
  else if(v.type==='recording'){recording=true;$('record').textContent='Stop recording';status('Recording audio, edits and presentation poses…');}
  else if(v.type==='rendering'){status('Rendering the recorded take…');}
- else if(v.type==='rendered'){const link=document.createElement('a');link.href=v.url;link.textContent='Watch rendered MP4';link.target='_blank';const line=document.createElement('div');line.append(link);$('recordings').append(line);status('MP4 ready.');window.muiLastRender=v;}
- else if(v.type==='recorded'){recording=false;$('record').textContent='Record take';const link=document.createElement('a');link.href=v.url;link.target='_blank';link.textContent=`Open recorded composition (${v.seconds.toFixed(1)}s)`;const line=document.createElement('div');const render=document.createElement('button');render.textContent='Render MP4';render.onclick=()=>send({op:'render',take:v.take});line.append(link,document.createTextNode(' '),render);$('recordings').append(line);status('Take saved. HyperFrames project: '+v.project);window.muiLastRecording=v;}
+ else if(v.type==='rendered'){const link=document.createElement('a');link.href=v.url;link.textContent='Watch rendered MP4';link.target='_blank';const line=document.createElement('div');line.append(link);$('recordings').append(line);status('MP4 ready.');window.morfLastRender=v;}
+ else if(v.type==='recorded'){recording=false;$('record').textContent='Record take';const link=document.createElement('a');link.href=v.url;link.target='_blank';link.textContent=`Open recorded composition (${v.seconds.toFixed(1)}s)`;const line=document.createElement('div');const render=document.createElement('button');render.textContent='Render MP4';render.onclick=()=>send({op:'render',take:v.take});line.append(link,document.createTextNode(' '),render);$('recordings').append(line);status('Take saved. HyperFrames project: '+v.project);window.morfLastRecording=v;}
  };
  socket.onerror=()=>fail('Could not connect. Check the local bridge terminal.');
  socket.onclose=()=>{held.clear();noteQueue.length=0;active=[];recording=false;$('record').textContent='Record take';for(const button of $('recordings').querySelectorAll('button'))button.disabled=true;stream.port.postMessage({reset:true});context.close();context=null;analyser=null;$('health').textContent='Audio stopped.';for(const k of ['record','panic','sequence','add','up','down','delete'])$(k).disabled=true;$('connect').disabled=false;status('Disconnected. Reconnect starts a fresh native session.');};
@@ -78,8 +78,8 @@ $('record').onclick=()=>{send({op:recording?'record_stop':'record_start'});};new
 const samples=new Float32Array(2048);let peak=0;
 function draw(){requestAnimationFrame(draw);while(noteQueue.length&&noteQueue[0].frame<=playedFrame)active=noteQueue.shift().active;
  $('notes').textContent=active.length?active.map(noteName).join(' + '):'No notes held';for(const b of $('keys').children)b.classList.toggle('active',active.includes(+b.dataset.note));
- const c=$('scope'),w=Math.round(c.clientWidth*devicePixelRatio),h=Math.round(c.clientHeight*devicePixelRatio);if(c.width!==w||c.height!==h){c.width=w;c.height=h;}const g=c.getContext('2d');g.fillStyle='#202320';g.fillRect(0,0,w,h);g.strokeStyle='#4c5549';g.lineWidth=1;g.beginPath();g.moveTo(0,h/2);g.lineTo(w,h/2);g.stroke();if(!analyser)return;analyser.getFloatTimeDomainData(samples);peak=0;g.strokeStyle='#69dbc4';g.lineWidth=2*devicePixelRatio;g.beginPath();for(let i=0;i<samples.length;i++){peak=Math.max(peak,Math.abs(samples[i]));const x=i/(samples.length-1)*w,y=h/2-samples[i]*h*.45;i?g.lineTo(x,y):g.moveTo(x,y);}g.stroke();window.muiAudioPeak=peak;
- const health=window.muiAudioHealth;$('health').textContent=health?`48 kHz native stereo · buffer ${(health.queued/48).toFixed(0)} ms · underruns ${health.underruns} · resyncs ${health.dropped} · peak ${peak.toFixed(3)}`:'Waiting for audio…';}
+ const c=$('scope'),w=Math.round(c.clientWidth*devicePixelRatio),h=Math.round(c.clientHeight*devicePixelRatio);if(c.width!==w||c.height!==h){c.width=w;c.height=h;}const g=c.getContext('2d');g.fillStyle='#202320';g.fillRect(0,0,w,h);g.strokeStyle='#4c5549';g.lineWidth=1;g.beginPath();g.moveTo(0,h/2);g.lineTo(w,h/2);g.stroke();if(!analyser)return;analyser.getFloatTimeDomainData(samples);peak=0;g.strokeStyle='#69dbc4';g.lineWidth=2*devicePixelRatio;g.beginPath();for(let i=0;i<samples.length;i++){peak=Math.max(peak,Math.abs(samples[i]));const x=i/(samples.length-1)*w,y=h/2-samples[i]*h*.45;i?g.lineTo(x,y):g.moveTo(x,y);}g.stroke();window.morfAudioPeak=peak;
+ const health=window.morfAudioHealth;$('health').textContent=health?`48 kHz native stereo · buffer ${(health.queued/48).toFixed(0)} ms · underruns ${health.underruns} · resyncs ${health.dropped} · peak ${peak.toFixed(3)}`:'Waiting for audio…';}
 draw();
 
 const cancelInput=wireInput($('viewport'),send,()=>$('mode').value==='play'&&plugin?.liveEditor,(id,x,y)=>{$('part').value=id;pose.poses[id]={...pose.poses[id],x:(pose.poses[id]?.x||0)+x,y:(pose.poses[id]?.y||0)+y};selection();present();});
@@ -100,7 +100,7 @@ const motion={
  reset(){pose={explode:0,angle:0,poses:{}};present();send({op:'input',kind:'select',ids:[]});},
  async animate(id,to,seconds=1){if(!capture.layers.has(id))await this.select([id]);const from={...pose.poses[id]},start=performance.now();await new Promise(resolve=>{const tick=()=>{const t=Math.min(1,(performance.now()-start)/(seconds*1000)),ease=t*t*(3-2*t);pose.poses[id]=Object.fromEntries(Object.entries(to).map(([k,v])=>[k,(from[k]??(k.startsWith('scale')?1:0))+(v-(from[k]??(k.startsWith('scale')?1:0)))*ease]));present();if(t<1)setTimeout(tick,33);else resolve();};tick();});},
  async perform(steps){for(const step of steps){if(step.wait)await new Promise(r=>setTimeout(r,step.wait*1000));if(step.command)send(step.command);if(step.select)await this.select(step.select);if(step.highlight!==undefined)await this.highlight(step.highlight);if(step.focus)await this.focus(step.focus);if(step.explode!==undefined)this.explode(step.explode);if(step.animate)await this.animate(step.animate.id,step.animate.to,step.animate.seconds);}}
-};window.muiMotion=motion;
+};window.morfMotion=motion;
 $('extract').onclick=()=>motion.select([$('component').value]).catch(fail);
 $('highlight').onclick=()=>motion.highlight($('component').value).catch(fail);
 $('focus-component').onclick=()=>motion.focus($('component').value).catch(fail);

@@ -140,9 +140,9 @@ def capture(output, request):
         if not isinstance(reference, str) or Path(reference).name != reference or not reference.endswith(".png"):
             raise ValueError("CPU reference must be a local PNG filename")
         reference = output / reference
-    ids = subprocess.check_output(["xdotool", "search", "--onlyvisible", "--name", "^MUI tester$"], timeout=10, text=True).splitlines()
+    ids = subprocess.check_output(["xdotool", "search", "--onlyvisible", "--name", "^MORF tester$"], timeout=10, text=True).splitlines()
     if len(ids) != 1 or not ids[0].isdigit():
-        raise ValueError("expected exactly one visible MUI tester window")
+        raise ValueError("expected exactly one visible MORF tester window")
     target = output / "screenshots" / f'{request["case"]:04d}.png'
     target.parent.mkdir(exist_ok=True)
     # Allow asynchronous software-GPU submission to reach X11 before sampling.
@@ -189,12 +189,12 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     captures = (args.gallery or args.capture) and platform.system() == "Linux"
-    env.update(MUI_TEST_RESULTS=str(output), MUI_TEST_CAPTURE="1" if captures else "0",
-               MUI_DIAGNOSTICS_DIR=str(output / "mui"), MUI_REPORTING_DISABLED="1", RUST_BACKTRACE="full",
-               MUI_TEST_RENDERER=args.renderer or "")
+    env.update(MORF_TEST_RESULTS=str(output), MORF_TEST_CAPTURE="1" if captures else "0",
+               MORF_DIAGNOSTICS_DIR=str(output / "morf"), MORF_REPORTING_DISABLED="1", RUST_BACKTRACE="full",
+               MORF_TEST_RENDERER=args.renderer or "")
     metadata = {"platform": platform.platform(), "machine": platform.machine(),
                 "revision": env.get("GITHUB_SHA"), "command": command,
-                "environment": {key: env.get(key) for key in ("WGPU_BACKEND", "MUI_RENDERER", "DISPLAY", "WINIT_X11_SCALE_FACTOR", "LIBGL_ALWAYS_SOFTWARE", "VK_ICD_FILENAMES")}}
+                "environment": {key: env.get(key) for key in ("WGPU_BACKEND", "MORF_RENDERER", "DISPLAY", "WINIT_X11_SCALE_FACTOR", "LIBGL_ALWAYS_SOFTWARE", "VK_ICD_FILENAMES")}}
     (output / "environment.json").write_text(json.dumps(metadata, indent=2))
     probes = {"Linux": [["glxinfo", "-B"], ["vulkaninfo", "--summary"]],
               "Windows": [["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,PNPDeviceID,AdapterRAM | ConvertTo-Json"]],

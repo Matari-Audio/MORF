@@ -1,6 +1,6 @@
 ---
 status: in-progress
-project: frameworks/mui
+project: frameworks/morf
 owner: claude-opus-5-5
 created: 2026-11-25
 updated: 2026-11-25
@@ -49,7 +49,7 @@ depends_on: x11-event-driven-open.md
 - A close before the surface is configured skips the handler build. Close
   keeps its caller-chosen bound (default 250 ms) and then detaches; the owner
   frees the handler when an in-flight build ends.
-- mui-baseview `wayland::open` marks the editor open before creating it, and
+- morf-baseview `wayland::open` marks the editor open before creating it, and
   fires the close signal when the handler never took it (failed build or
   earlier failure), so moose's floating editor sees an asynchronous failure
   as a close (`requests.wayland_open()` turns false).
@@ -70,7 +70,7 @@ depends_on: x11-event-driven-open.md
    (`native_wayland_close_during_slow_build_frees_everything`).
 5. A failed build is reported by the window's run and turns it closed
    (`native_wayland_failed_build_is_reported`).
-6. An unbuilt mui window fires its close signal exactly once
+6. An unbuilt morf window fires its close signal exactly once
    (`wayland::tests::an_unbuilt_window_signals_close_once`).
 7. Existing Wayland lifecycle tests pass unchanged.
 
@@ -81,14 +81,14 @@ depends_on: x11-event-driven-open.md
 
 ## Verification Matrix
 
-All commands run in `frameworks/mui/vendor/moose-baseview` unless stated.
+All commands run in `frameworks/morf/vendor/moose-baseview` unless stated.
 
 | Check | Tier | Target / OS | Exact Command | Pass Criterion | Status / Observed Evidence |
 |---|---|---|---|---|---|
 | No deadlines or replies on host paths | Validator/Runtime | linux-x86_64 | `nice -n 19 build-slot cargo test --features opengl --lib host_paths_have_no_deadlines_or_replies` | guard passes | PASS (2026-11-25, local CachyOS, PR #305) |
 | Unit tests | Validator/Runtime | linux-x86_64 | `nice -n 19 build-slot cargo test --features opengl --lib` | all pass | PASS (2026-11-25, local CachyOS, PR #305: 72 passed) |
 | Native Wayland: 2 s slow-build open, close during build, failed build reported, existing subsurface tests | Validator/Runtime | linux-x86_64 | `cargo test --lib --locked native_wayland -- --ignored --test-threads=1` under headless weston (CI: `ui.yml`) | 5/5; open returns at once during the build; queued requests apply when ready | PASS (2026-11-25, local CachyOS, weston 15 headless, PR #305: 5/5) |
-| mui-baseview Wayland open | Validator/Runtime | linux-x86_64 | `nice -n 19 build-slot cargo test -p mui-baseview --lib` plus `native_wayland`, `wayland_frame` (in `frameworks/mui`) | all pass; a late build failure reads as closed | PASS (2026-11-25, local CachyOS, PR #305: 46 passed) |
+| morf-baseview Wayland open | Validator/Runtime | linux-x86_64 | `nice -n 19 build-slot cargo test -p morf-baseview --lib` plus `native_wayland`, `wayland_frame` (in `frameworks/morf`) | all pass; a late build failure reads as closed | PASS (2026-11-25, local CachyOS, PR #305: 46 passed) |
 | Clippy | Compile/ABI | linux-x86_64 | `nice -n 19 build-slot cargo clippy --all-targets --features opengl -- -D warnings` | clean | PASS (2026-11-25, local CachyOS, PR #305) |
 | Dock (wlr-layer-shell) path | Hardware/OS-CI | KDE / wlroots compositor | open a dock on a layer-shell compositor | opens without blocking | PENDING_OS_CI (layer-shell) |
 

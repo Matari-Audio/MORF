@@ -3,17 +3,17 @@
 19 September 2026. Integration base: `a9cc11d232986fce8dfb1a12aa20afd7dcbb664e`.
 
 The GPU path uses the 4-pass instanced SDF quad renderer
-(`mui_vello::quad`, feature `gpu-quad`) and analytic welds
+(`morf_vello::quad`, feature `gpu-quad`) and analytic welds
 (`effects::GpuRenderer`) on wgpu 30. The renderer uses raster passes with
 uniform and texture bindings. Adapter selection skips software GPU drivers
-such as WARP, Lavapipe, and llvmpipe. Set `MUI_FORCE_CPU=1` or
-`MUI_RENDERER=cpu` to select the dirty-rect CPU renderer. Swapchain selection
+such as WARP, Lavapipe, and llvmpipe. Set `MORF_FORCE_CPU=1` or
+`MORF_RENDERER=cpu` to select the dirty-rect CPU renderer. Swapchain selection
 ranks `Mailbox` → `Fifo` → `FifoRelaxed` → `Immediate` and reconfigures
 after `Acquired::Suboptimal`.
 
-`mui-present` owns software bitmap presentation and provides the
+`morf-present` owns software bitmap presentation and provides the
 DirectComposition and Vulkan swapchain hosts for the native GPU migration.
-`mui-shaders` validates the four WGSL modules during the build and emits
+`morf-shaders` validates the four WGSL modules during the build and emits
 SPIR-V 1.3, MSL 2.3, HLSL Shader Model 5.0, and binding layouts. The shader
 crate uses Naga only while building its artifacts.
 
@@ -82,19 +82,19 @@ refresh those dependent values explicitly when needed.
 
 ## What is implemented
 
-- `mui-weld::analytic`: validated local analytic sources, stable maximum-reach
+- `morf-weld::analytic`: validated local analytic sources, stable maximum-reach
   texture domain, a 336-byte uniform ABI (21 `vec4<f32>`), allocation-free changed-lane iterator,
   CPU point containment using the same smooth-min policy.
-- `mui-scene`: explicit execution backend. GPU lowering skips CPU
+- `morf-scene`: explicit execution backend. GPU lowering skips CPU
   rasterization, but it still goes through `WeldCache`: `finish_gpu` in
   `external.rs` calls `cache.analytic` to share the analytic material. An external paint marker preserves z order, surrounding
   clips, group opacity and authored child identity. Morph/material setters leave
   layout and the ordinary paint list unchanged.
-- `mui-input`: analytic containment override after normal broad rejection and
+- `morf-input`: analytic containment override after normal broad rejection and
   exact ancestor clips. It reads the scene's current material rather than a
   stale copied hit mask. Original child plates remain separate interactive nodes;
   the group can own its connecting region. Opacity is not geometric hit policy.
-- `mui-vello::effects::WeldTextures`: persistent texture/uniform/bind-group
+- `morf-vello::effects::WeldTextures`: persistent texture/uniform/bind-group
   slots; changed parameter uploads; 64-pixel capacity buckets; budgets by logical
   texel bytes and visible count. Textures stay resident after their weld leaves
   the viewport. When a new frame goes over budget, `begin` evicts idle slots,
@@ -108,13 +108,13 @@ refresh those dependent values explicitly when needed.
   new transform, redraws whole. Material passes are submitted before the quad
   pass samples them.
 - `GpuTimer`: an optional, standalone four-slot asynchronous timestamp ring.
-- The native gallery host (`mui-preview`) plus the `gpu_welding` windowed example.
+- The native gallery host (`morf-preview`) plus the `gpu_welding` windowed example.
   Resize preserves pipelines. Surface loss recreates the surface. Device loss
   rebuilds the device and the renderer (see below).
 
 ## Images and the per-renderer `Cache`
 
-Converted images and fonts live in a `mui_vello::Cache` that belongs to the
+Converted images and fonts live in a `morf_vello::Cache` that belongs to the
 renderer. There are no process-wide globals. `GpuRenderer` owns its cache;
 direct `Cpu` callers pass one in. Images are keyed by `Weak<[u8]>` on the
 app's pixel buffer, so the cache never keeps a buffer alive. On each image
@@ -124,7 +124,7 @@ registered with `GpuRenderer::set_texture` is sampled in place.
 ## Device loss (host contract)
 
 A wgpu device loss kills everything created from that device: pipelines, weld
-textures, atlas contents and ids, and the retained encoding. `mui-preview`'s
+textures, atlas contents and ids, and the retained encoding. `morf-preview`'s
 `host.rs` is the reference host. It does the following:
 
 1. It registers `Device::set_device_lost_callback`. The callback only sets an
@@ -179,10 +179,10 @@ Its effect texture contains premultiplied sRGB-encoded values, written by the
 single `fs_hybrid` entry point. Do not assume an sRGB attachment works
 without further changes.
 
-The standalone gallery (`mui-preview`) and `gpu_welding` example run directly
-on our owned `moose-baseview` / `mui-baseview` standalone window layer (zero
-`winit`), sharing `mui-baseview::Presenter` and `mui-vello::host` with embedded
-plugin editors (`moose-mui`). No real-time audio transport was changed.
+The standalone gallery (`morf-preview`) and `gpu_welding` example run directly
+on our owned `moose-baseview` / `morf-baseview` standalone window layer (zero
+`winit`), sharing `morf-baseview::Presenter` and `morf-vello::host` with embedded
+plugin editors (`moose-morf`). No real-time audio transport was changed.
 
 ## Run the native checks
 
@@ -194,7 +194,7 @@ cargo fmt --all
 rustup target add wasm32-unknown-unknown
 cargo fetch --locked
 bash tools/native-gpu/verify.sh
-cargo run --locked --profile perf -p mui-preview --example gpu_welding
+cargo run --locked --profile perf -p morf-preview --example gpu_welding
 ```
 
 `gpu_welding`: Space toggles animation, arrows change morph, 1/2/3 change the
@@ -214,7 +214,7 @@ Its current pixel assertions are targeted, not exhaustive CPU/GPU parity.
 ## Measurement
 
 The whole-editor comparison is the `bench` example
-(`cargo run -p mui-vello --profile perf --features gpu-quad --example bench`,
+(`cargo run -p morf-vello --profile perf --features gpu-quad --example bench`,
 `vello_cpu` and `GpuRenderer` rows) and `quad_bench` (`--features gpu-quad`):
 the bare quad pass and the wired `GpuRenderer` on the same paint lists. See
 `BENCHMARKS.md` for numbers; they are CPU-side and GPU-span timings on one
@@ -235,7 +235,7 @@ refresh registry checksums.
 
 ## Custom host startup and transparency
 
-A custom native host first opens `mui_vello::software::Window::new_startup`
+A custom native host first opens `morf_vello::software::Window::new_startup`
 and presents a completed CPU scene. Only after that successful present create
 `GpuInit::new_with_transparency(pin_current_image_for_detached_work(), want)`.
 The opaque compatibility constructor remains `GpuInit::new(pinned)`.

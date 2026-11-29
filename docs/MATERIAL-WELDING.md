@@ -4,7 +4,7 @@ A weld makes several plates read as one object: their outlines join with a
 soft fillet and their fills and borders blend across the seam. Each child
 keeps its layout slot, id, text, descendants and accessible role. Only the
 plates' own fill and border paint are replaced. Every `rust` block here is
-compiled and run by `cargo test -p mui --doc`.
+compiled and run by `cargo test -p morf --doc`.
 
 ## One verb: `.weld()`
 
@@ -25,7 +25,7 @@ outside and `theme.corners.concave` inside. `.melt(..)`, `.bridge(..)` and
 shape and blends paint across the seam. Every call configures the same weld.
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let plate = |id: &str, role: Role| block(80.0, 56.0).radius(16).fill(role).stroke(Role::Ink).id(id);
 
@@ -100,7 +100,7 @@ group supplies a fill.
   bake. It takes one to three plates that are plain rounded rectangles.
   The group itself must not `.clip()`; put a clipping container above it.
 
-A `Ui` opts in with `Ui::default().gpu_welding()`. `mui-baseview` switches a
+A `Ui` opts in with `Ui::default().gpu_welding()`. `morf-baseview` switches a
 `Ui` back to the reference backend while it presents on the CPU, so the same
 tree works on both. A tree the GPU backend rejects makes `Ui::frame` return the
 error, so keep GPU welds within its limits.
@@ -108,7 +108,7 @@ error, so keep GPU welds within its limits.
 On the GPU backend, a resolved weld can be changed without a relayout:
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let mut ui = Ui::default().gpu_welding();
 let tree = || {
@@ -128,7 +128,7 @@ ui.set_weld_solid_material("join", 0, Some(Color::oklch(0.7, 0.2, 30.0)), None, 
 
 These calls change only the live scene. The next `Ui::frame` resolves the
 declared tree again, so keep the same values in your model and in the tree.
-`cargo run -p mui-preview --example gpu_welding` is an interactive lab.
+`cargo run -p morf-preview --example gpu_welding` is an interactive lab.
 
 ## Algorithm notes
 
@@ -138,5 +138,5 @@ order (except for `Keep` channels and partial morphs, which composite in
 painter order). Colours blend in premultiplied Oklab. Rounded rectangles use
 their exact distance; other outlines are flattened. A blended border is a
 field-based width near the join, not an exact parallel offset.
-`mui_weld::Sample::scalar` exposes the same ownership weights for your own
+`morf_weld::Sample::scalar` exposes the same ownership weights for your own
 numeric properties.

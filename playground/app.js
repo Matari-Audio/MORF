@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id);
 const source = $('source'), canvas = $('canvas'), status = $('status'), error = $('error');
 const context = canvas.getContext('2d');
 let worker, timer, debounce, revision = 0, selection = 0, baseline = '', ready = false;
-const storageKey = 'mui-playground-scene-v1';
+const storageKey = 'morf-playground-scene-v1';
 function showError(message) { error.textContent = message; error.hidden = false; status.textContent = 'Scene needs a fix'; $('loading').hidden = true; }
 function startWorker() {
   worker?.terminate();
@@ -35,7 +35,7 @@ function run() {
 }
 async function example(name) {
   const request = ++selection;
-  const response = await fetch(`./examples/${name}.mui`);
+  const response = await fetch(`./examples/${name}.morf`);
   if (!response.ok) throw new Error('Could not load the example.');
   const text = await response.text();
   if (request !== selection) return;
@@ -52,7 +52,7 @@ $('reset').onclick = () => { source.value = baseline; run(); };
 document.querySelectorAll('[data-example]').forEach(button => button.onclick = () => example(button.dataset.example).catch(e => showError(e.message)));
 $('export').onclick = () => {
   if (!ready) return;
-  canvas.toBlob(blob => { if (!blob) return; const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = 'mui-scene.png'; link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000); });
+  canvas.toBlob(blob => { if (!blob) return; const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = 'morf-scene.png'; link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000); });
 };
 $('share').onclick = async () => {
   const url = new URL(location.href); url.hash = new URLSearchParams({scene: source.value});
@@ -60,7 +60,7 @@ $('share').onclick = async () => {
   catch { showError('Clipboard unavailable. Your scene is still saved locally.'); }
 };
 try {
-  const response = await fetch('./examples/weld.mui');
+  const response = await fetch('./examples/weld.morf');
   if (!response.ok) throw new Error('Could not load the starter scene.');
   baseline = await response.text();
   let saved; try { saved = localStorage.getItem(storageKey); } catch { /* optional */ }

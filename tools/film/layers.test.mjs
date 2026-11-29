@@ -8,4 +8,4 @@ assert.throws(()=>poseTransform({scaleX:0}));
 const first=poseTransform({x:12,z:200,rotateY:30,scaleX:1.4});
 poseTransform({x:-100,z:-300});
 assert.equal(poseTransform({x:12,z:200,rotateY:30,scaleX:1.4}),first,'random-access poses must be history independent');
-console.log('MUI motion manifest and random-access pose checks passed.');
+console.log('MORF motion manifest and random-access pose checks passed.');

@@ -1,10 +1,10 @@
-# Migrating to the next MUI release
+# Migrating to the next MORF release
 
 Every entry is `old -> new`. Crates are listed in dependency order.
 
 ## Unreleased
 
-### Intrinsic gaps found by a plug-in editor (`mui/intrinsic-gaps`)
+### Intrinsic gaps found by a plug-in editor (`morf/intrinsic-gaps`)
 
 Additive unless marked **breaking**.
 
@@ -18,7 +18,7 @@ Additive unless marked **breaking**.
   the parent sees the box swapped, `Layout::frame` is the upright box centred
   on its slot, and the scene rotates paint and hits onto the slot. Replace
   `.rotation(-FRAC_PI_2)` plus a hand-sized slot with `.turn(Turn::Ccw)`.
-  `mui::audit`'s `Escapes` now judges rotated and turned children by what
+  `morf::audit`'s `Escapes` now judges rotated and turned children by what
   they cover.
 - **Pinned floats are content-sized** (bug fix, visible change). A
   `.pin(Pin::to(..))` node no longer takes its parent's stretch; it is
@@ -47,15 +47,15 @@ Additive unless marked **breaking**.
 - **Theme.** `Corners::TIGHT` (4/3/4, concave 3) for instrument panels. An
   unset radius still means `box_`; a node that must stay square says
   `.radius(0)`.
-- **Icon font.** Opt-in `mui` features `icons` (= `icons-rounded`) and
+- **Icon font.** Opt-in `morf` features `icons` (= `icons-rounded`) and
   `icons-outlined` embed the full Material Symbols variable font (about 15 MB
   Rounded, 11 MB Outlined) and make it the icon face when
   `Theme::icon_font` is `None`; `theme.icon_font` and `.font(f)` still win.
   For a small binary leave them off, cut a subset with
   `tools/subset_symbols.py`, and set `theme.icon_font`. Underneath:
-  `mui_symbols::font::{ROUNDED, OUTLINED}` (`font-rounded`/`font-outlined`),
-  mui-scene `symbols-rounded`/`symbols-outlined`, and
-  `mui_text::Font::from_static`, which opens an embedded face without
+  `morf_symbols::font::{ROUNDED, OUTLINED}` (`font-rounded`/`font-outlined`),
+  morf-scene `symbols-rounded`/`symbols-outlined`, and
+  `morf_text::Font::from_static`, which opens an embedded face without
   copying it. `sym` is regenerated from upstream 2026-10-23 (20 new symbols,
   none removed).
 - **`select` (breaking).** `select(..)` / `Overlay::select(..)` return
@@ -63,7 +63,7 @@ Additive unless marked **breaking**.
   button look (`.variant`, `.role`, `.size`, `.px`) and finishes into the
   trigger itself, with the open list floated from inside it, so `.fill`,
   `.radius`, `.stroke`, `.pad` land on the trigger, open or closed. Where an
-  `El` was required write `s.into_el()` (no mui-migrate rule: type-directed).
+  `El` was required write `s.into_el()` (no morf-migrate rule: type-directed).
   The open list's accessible parent is now its trigger; the default head's
   hover lifts its own fill instead of swapping to `Role::Raised`. Every
   `Response` forwards `.radius(..)` and `.stroke(..)`.
@@ -98,19 +98,19 @@ Additive unless marked **breaking**.
   `drag_value` takes `impl Into<Domain>` (widening). A knob or slider whose
   domain has a parser opens a field on Enter, and on double click when the
   domain has no `default`; Escape cancels. Without a parser nothing changes.
-  mui-truce's `Bridge::knob`/`slider` build a per-parameter `Domain` from
+  morf-truce's `Bridge::knob`/`slider` build a per-parameter `Domain` from
   truce's `format_value`/`parse_value`, falling back to inverting truce's
   default unit text ("1.0 kHz", "1.2k", "250 ms", "50%"); a double click on
   them now opens typing (they set no default to reset to).
 
-`mui::audit::audit(ui, sizes, build)` builds an editor at each size, lets it
+`morf::audit::audit(ui, sizes, build)` builds an editor at each size, lets it
 settle and returns typed `Finding`s: `Escapes`, `FloorViolated`,
 `IdleRebuild`, `Unnamed`, `Occluded` (and `Failed`). A plugin's whole check
 is `assert!(audit(..).is_empty(), "{findings:#?}")`. To support it,
 `ResolvedSurface` gains `floating: bool` (inside a float); a struct literal
 adds `floating: false`.
 
-`mui_layout::Intrinsic` gains `fluid: bool`: whether another room could
+`morf_layout::Intrinsic` gains `fluid: bool`: whether another room could
 change the measured size. A content leaf that says `false` is not measured
 again at its flex share, and a row of such leaves isn't either. `From<Size>`
 says `true`, so a measurer returning a bare `Size` behaves as before; a
@@ -118,7 +118,7 @@ struct literal adds `fluid: true` (or `false` when the size ignores the room).
 `Id` keeps up to 40 bytes inline (was 46); longer names allocate once.
 
 Multi-rect damage. A frame whose changes sit far apart repaints up to
-`mui_vello::quad::RECTS` (4) separate rects instead of their union.
+`morf_vello::quad::RECTS` (4) separate rects instead of their union.
 `quad::Frame` gains `rects: Rects` (each rect is `[x, y, w, h]` in device
 pixels; `Rects::as_slice`, `Rects::bounds`); `Frame::damage` stays the bounds
 of all of them. A presenter that copies or presents damage should walk
@@ -135,15 +135,15 @@ weld inside a deep clip, a malformed layer list, an exhausted budget).
 Native editors present from the render worker. The window thread makes the
 wgpu surface and lends it to the worker, which presents to it: no readback,
 no blit. Closing waits (at most 500 ms) for the worker to drop the surface.
-macOS keeps the readback transport for now; `MUI_PRESENT=readback` asks for
-it anywhere. `mui_baseview::{Presenter, frost, sticky}` are new: a direct
+macOS keeps the readback transport for now; `MORF_PRESENT=readback` asks for
+it anywhere. `morf_baseview::{Presenter, frost, sticky}` are new: a direct
 presenter for hosts whose model runs on the window thread, blur-behind and
 keep-above window policies (moved from a host plugin).
 
 GPU crash guard removed. Every editor or window open tries the GPU; a failed
 adapter, device or surface puts that window on the CPU and the next open tries
 again. Nothing on disk decides the renderer: `gpu_denials`,
-`clear_gpu_denials`, `GpuDenial`, `GPU_DENIAL_*` and `MUI_GPU_IGNORE_DENYLIST`
+`clear_gpu_denials`, `GpuDenial`, `GPU_DENIAL_*` and `MORF_GPU_IGNORE_DENYLIST`
 are gone, and a leftover `gpu-trials` state directory is deleted on start.
 Accepted cost: a driver that hard-crashes during GPU start-up crashes the host
 on every open, not only the first.
@@ -165,49 +165,49 @@ notice:
 GPU renderer: the instanced SDF quad pass replaces compute-shader Vello, and
 Vello's GPU path is deleted. The checklist is the diff of the public API,
 features and manifests between `0c865588` (the last tree with Vello on the
-GPU) and this one; a plugin that reaches MUI only through `mui` widgets,
-`mui-truce` and `mui-baseview` needs steps 1 and 2 and nothing else.
+GPU) and this one; a plugin that reaches MORF only through `morf` widgets,
+`morf-truce` and `morf-baseview` needs steps 1 and 2 and nothing else.
 
 1. Cargo features. The GPU feature is `gpu-quad`.
-   - On `mui`: `gpu-effects` -> `gpu-quad`. The deprecated alias was removed
+   - On `morf`: `gpu-effects` -> `gpu-quad`. The deprecated alias was removed
      on 2026-11-12, once every plugin named `gpu-quad`.
-   - On `mui-vello`: `gpu-effects` is gone (no alias), `gpu-quad` replaces it.
+   - On `morf-vello`: `gpu-effects` is gone (no alias), `gpu-quad` replaces it.
      `gpu-quad` now implies `cpu` (it was `gpu-effects` alone), because the
      quad pass rasterises glyph masks and refused frames on `vello_cpu`;
      naming `cpu` beside it is harmless. A manifest with `features =
      ["cpu", "gpu-effects"]` becomes `["gpu-quad"]`.
-   - On `mui-baseview`, `mui-winit`, `mui-preview` and `mui-truce` nothing
-     changes for a user: each turns the feature on for `mui` itself (their own
+   - On `morf-baseview`, `morf-winit`, `morf-preview` and `morf-truce` nothing
+     changes for a user: each turns the feature on for `morf` itself (their own
      manifests moved from `gpu-effects` to `gpu-quad`).
    - `cpu`, `cpu-threads`, `software-window`, `test-support` and `reporting`
      are unchanged. There is no `vello-classic`.
 
    ```toml
    # before
-   mui = { git = "https://github.com/Matari-Audio/MUI", rev = "0c865588", features = ["gpu-effects"] }
-   mui-vello = { git = "https://github.com/Matari-Audio/MUI", rev = "0c865588", features = ["cpu", "gpu-effects"] }
+   morf = { git = "https://github.com/Matari-Audio/MORF", rev = "0c865588", features = ["gpu-effects"] }
+   morf-vello = { git = "https://github.com/Matari-Audio/MORF", rev = "0c865588", features = ["cpu", "gpu-effects"] }
    # after
-   mui = { git = "https://github.com/Matari-Audio/MUI", rev = "<new>", features = ["gpu-quad"] }
-   mui-vello = { git = "https://github.com/Matari-Audio/MUI", rev = "<new>", features = ["gpu-quad"] }
+   morf = { git = "https://github.com/Matari-Audio/MORF", rev = "<new>", features = ["gpu-quad"] }
+   morf-vello = { git = "https://github.com/Matari-Audio/MORF", rev = "<new>", features = ["gpu-quad"] }
    ```
 
-2. Bump the `rev` (or follow `main`) and run `cargo update -p mui`. The lock
+2. Bump the `rev` (or follow `main`) and run `cargo update -p morf`. The lock
    loses `vello`, `vello_encoding`, `vello_shaders`, `futures-intrusive` and
    `svg_fmt`; check with `cargo tree -i vello` (finds nothing). `vello_cpu`,
    `vello_common` and `glifo` stay.
-3. Only if you call the renderer directly (`mui::vello::effects`,
-   `mui::vello::host`, `mui_vello::*`):
-   - Removed: `mui_vello::Classic` (also `mui::vello::Classic`) and the
-     re-exported crate `mui_vello::vello` (`mui::vello::vello`). Draw overlays
+3. Only if you call the renderer directly (`morf::vello::effects`,
+   `morf::vello::host`, `morf_vello::*`):
+   - Removed: `morf_vello::Classic` (also `morf::vello::Classic`) and the
+     re-exported crate `morf_vello::vello` (`morf::vello::vello`). Draw overlays
      through the `Canvas` trait. They are rasterised on the CPU and never
      retained:
 
      ```rust
      // before
-     host.present_with_overlay(scene, xf, |c: &mut mui::vello::Classic| draw(c))?;
+     host.present_with_overlay(scene, xf, |c: &mut morf::vello::Classic| draw(c))?;
      renderer.render_with_overlay(scene, xf, view, |c: &mut Classic| draw(c))?;
      // after
-     host.present_with_overlay(scene, xf, |c: &mut dyn mui::vello::Canvas| draw(c))?;
+     host.present_with_overlay(scene, xf, |c: &mut dyn morf::vello::Canvas| draw(c))?;
      renderer.render_with_overlay(scene, xf, view, |c: &mut dyn Canvas| draw(c))?;
      ```
 
@@ -234,13 +234,13 @@ GPU) and this one; a plugin that reaches MUI only through `mui` widgets,
      the pass refused, by entry and reason, drawn on `vello_cpu` instead:
      vector paints, colour/bitmap glyphs, rotated or sheared text, a path
      clip inside a path clip, over-budget frames); `GpuRenderer::quad_frame()`;
-     `effects::Fallback`; `effects::PRESENT_SHADER`; the `mui_vello::quad`
+     `effects::Fallback`; `effects::PRESENT_SHADER`; the `morf_vello::quad`
      module (`QuadRenderer`, `QuadRenderer::with_cache`, `INSTANCE_SLOTS`,
      `classify`, `Reason`, `Frame`, ...). `QuadRenderer::render_scene`
      returns `Result<EffectStats, _>`.
 4. Behaviour, no code:
    - The first GPU open after upgrading rebuilds the pipeline cache (file
-     `*-wgpu30-quad1-mui*.bin`; it was `*-wgpu30-vello0.11-checked2-mui*.bin`).
+     `*-wgpu30-quad1-morf*.bin`; it was `*-wgpu30-vello0.11-checked2-morf*.bin`).
    - Adapters without compute shaders or storage buffers (GLES 3 / WebGL2
      class) are accepted; the renderer asks only for WebGL2-class limits at
      the adapter's own texture size. WARP still gets the CPU, with the message
@@ -250,35 +250,35 @@ GPU) and this one; a plugin that reaches MUI only through `mui` widgets,
      no longer occurs.
    - A frame the quad pass refuses is drawn by `vello_cpu` and uploaded, and
      is retried on the GPU as soon as the paint list or transform changes.
-5. Tools and examples (only if you used them): `mui-vello` example
+5. Tools and examples (only if you used them): `morf-vello` example
    `quad_bench` needs `--features gpu-quad` and has no Vello column;
    `tools/renderer-bench` has no `classic` engine (`vello-gpu`, `vello-cpu`,
-   `skia-cpu`, `gpui` remain); `mui-cut --renderer classic`, `?renderer=classic`
+   `skia-cpu`, `gpui` remain); `morf-cut --renderer classic`, `?renderer=classic`
    and the web `classic` engine still work and name `vello_gpu`.
-   `mui_cut::Engine::Classic` is removed (`Engine::Sparse` is the only
+   `morf_cut::Engine::Classic` is removed (`Engine::Sparse` is the only
    variant).
-   `mui-cut`'s plugin builder ignores `vello` and `vello_encoding` in a
-   plugin's lock (a plugin pinned to an older MUI), since nothing needs them
-   once `mui-vello` is patched to this tree.
+   `morf-cut`'s plugin builder ignores `vello` and `vello_encoding` in a
+   plugin's lock (a plugin pinned to an older MORF), since nothing needs them
+   once `morf-vello` is patched to this tree.
 
-Checked by: the diff of `crates/*` since `0c865588` outside `mui-vello` is
-the `Cargo.toml` feature lines above and nothing else; the `mui-vello` public
-diff is the items above (`git diff 0c865588 HEAD -- crates/mui-vello/src`,
+Checked by: the diff of `crates/*` since `0c865588` outside `morf-vello` is
+the `Cargo.toml` feature lines above and nothing else; the `morf-vello` public
+diff is the items above (`git diff 0c865588 HEAD -- crates/morf-vello/src`,
 `pub` lines). A grep of the in-tree plugins for `Classic`,
 `GpuRenderer`, `present_with_overlay`, `render_with_overlay`, `set_texture` and
-`mui::vello::vello`, and for who names `gpu-effects` (one plugin, and moose's
-`crates/moose-mui`), was done by an earlier worker on this branch and not
+`morf::vello::vello`, and for who names `gpu-effects` (one plugin, and moose's
+`crates/moose-morf`), was done by an earlier worker on this branch and not
 repeated here; Polaar was not found on that machine and is unchecked.
 
 Breaking (by hand):
 
-- mui-baseview and mui-truce run on
+- morf-baseview and morf-truce run on
   [moose-baseview](https://github.com/Matari-Audio/moose) (upstream baseview
   0.3.4 plus MOOSE patches), no longer baseview-truce 0.1.1. Reach it through
-  `mui_truce::window::baseview` (or `mui_baseview::baseview`); a plugin that
+  `morf_truce::window::baseview` (or `morf_baseview::baseview`); a plugin that
   also depends on baseview directly must depend on moose-baseview, or it
   links two.
-  - `mui_baseview::open(parent: &impl HasRawWindowHandle, .., scale:
+  - `morf_baseview::open(parent: &impl HasRawWindowHandle, .., scale:
     WindowScalePolicy, ..) -> WindowHandle` -> `open(parent: &impl
     HasWindowHandle, .., scale: Option<f64>, ..) -> Option<baseview::Window>`.
     `parent` is raw-window-handle 0.6; `scale` is the scale override (`None`
@@ -292,13 +292,13 @@ Breaking (by hand):
     pointer positions are `baseview::dpi::PhysicalPosition` pixels, not
     logical `Point`s. Keys are keyboard-types 0.8:
     `Key::Escape` -> `Key::Named(NamedKey::Escape)`.
-- Feature `keyboard-capture` on mui-baseview and mui-truce: removed; drop it
+- Feature `keyboard-capture` on morf-baseview and morf-truce: removed; drop it
   from your `features`. Capture is always on: on Windows the window takes the
   keyboard from the host while a text field is focused and hands every other
   key to the host (DAW shortcuts keep working). On macOS and Linux an
   ignored key already goes to the host.
 
-- `mui_text::TextRun::path: Path` -> `Arc<Path>`, so a cached run draws
+- `morf_text::TextRun::path: Path` -> `Arc<Path>`, so a cached run draws
   without copying its outlines. Reads deref as before; a caller that moved
   the path out takes `Arc::unwrap_or_clone(run.path)`.
 
@@ -315,7 +315,7 @@ Behaviour:
 - `Ui::text_run` outlines at 0.1 px tolerance (was 0.05) and keeps up to
   2048 runs (was 512).
 
-Overlays and tabs take a look (`mui::widgets`):
+Overlays and tabs take a look (`morf::widgets`):
 
 - `Overlay` (new, in the prelude) is `popover`, `menu`, `select` and
   `dialog` with every look a slot: `.frame(&f)` replaces the card (fill,
@@ -325,7 +325,7 @@ Overlays and tabs take a look (`mui::widgets`):
   `.fallback`, `.gap`, `.match_width`, `.min_w` (was a fixed 140) and
   `.row_h` (was a fixed 32); `.persistent()` turns off the outside-press and
   Escape close; `.weld()` opens a select's list over its own field, headed by
-  the open head. A face is only the look: MUI adds the id, focus, role, name
+  the open head. A face is only the look: MORF adds the id, focus, role, name
   and cursor and reads the activation. The free functions are
   `Overlay::default()` and keep their signatures.
 - `Overlay::select(ui, id, options, &mut selected, &mut open)` takes the
@@ -343,7 +343,7 @@ Overlays and tabs take a look (`mui::widgets`):
   them; `.show(..)` strings them. `tabs(ui, id, labels, &mut i)` is
   `Tabs::default().show(..)`, unchanged.
 
-`mui-headless` is a library as well as a CLI:
+`morf-headless` is a library as well as a CLI:
 
 - `Session::new(scene, Options { size, scale, theme, fps })` is public
   (`Options::default()`: the scene's size, scale 1, 60 fps); it was
@@ -353,17 +353,17 @@ Overlays and tabs take a look (`mui::widgets`):
   `Event` and `Target` (were the private `Act` and `Pos`) are exported.
 - `Scene::with_input(name, size, ui, |ui, input| ..)`: the builder sees each
   frame's `Input` before `Ui::frame`, for an editor that reads raw input.
-- `Raster` keeps its `mui::vello::Cache` across `draw` calls (it built a
+- `Raster` keeps its `morf::vello::Cache` across `draw` calls (it built a
   fresh one per frame, re-interning every font).
 
-`mui_baseview::native` carries every event translation `mui-baseview` uses,
+`morf_baseview::native` carries every event translation `morf-baseview` uses,
 public (they were private in `lib.rs`): `key_event(&KeyboardEvent) ->
 KeyEvent`, `mouse_button(MouseButton) -> Option<Button>`, `mods(Modifiers) ->
 Mods`, `native_cursor(Cursor) -> MouseCursor` and `native_ime(config, scale)
 -> baseview::ImeConfiguration`, beside the existing `ime_event` and
 `ime_configuration`. A host of your own deletes its copies.
 
-GPU quad pass refuses less (`mui-vello`, feature `gpu-quad`):
+GPU quad pass refuses less (`morf-vello`, feature `gpu-quad`):
 
 - Text under a rotation, shear or non-uniform scale, glyphs over
   `MAX_GLYPH_PX`, and glyphs the atlas has no room for are drawn from their
@@ -385,13 +385,13 @@ GPU quad pass refuses less (`mui-vello`, feature `gpu-quad`):
 
 ## v0.4.1
 
-Breaking (by hand; `mui-migrate` has no rule for it):
+Breaking (by hand; `morf-migrate` has no rule for it):
 
-- `mui::host::View::zoom(&self) -> f64` -> `zoom(&self, window: Size) -> f64`.
+- `morf::host::View::zoom(&self) -> f64` -> `zoom(&self, window: Size) -> f64`.
   `window` is the logical window size before zoom, so a view can fit its
   design to the window (`window.width / 800.0`). A fixed zoom ignores it:
   `fn zoom(&self, _: Size) -> f64 { self.zoom }`.
-- `mui_scene::State` gains `FocusVisible`: an exhaustive `match` on `State`
+- `morf_scene::State` gains `FocusVisible`: an exhaustive `match` on `State`
   needs an arm for it.
 
 Additions (nothing to migrate):
@@ -404,10 +404,10 @@ Additions (nothing to migrate):
   `:focus-visible`, a text input shows its focus however it got it.)
 - `Ui::edits() -> &[(String, Edit)]`: every gesture edge the last frame
   delivered.
-- `mui_text::Weight::{THIN, EXTRA_LIGHT, LIGHT}`.
-- `mui_baseview::baseview`: the baseview it runs on, re-exported.
+- `morf_text::Weight::{THIN, EXTRA_LIGHT, LIGHT}`.
+- `morf_baseview::baseview`: the baseview it runs on, re-exported.
 - `Ui::focus_is_text()`: the focus is on a text field (keys are typing).
-- Feature `keyboard-capture` on mui-baseview (passed through by mui-truce):
+- Feature `keyboard-capture` on morf-baseview (passed through by morf-truce):
   on Windows, takes the keyboard from the host window while a text field is
   focused, so typing does not hit the DAW's shortcuts. Needs a
   baseview-truce with `Window::set_keyboard_capture`; stock builds lack it.
@@ -438,8 +438,8 @@ The vocabulary in [`docs/DSL-V2.md`](docs/DSL-V2.md) is applied by a tool.
 Run it over your code before fixing anything by hand:
 
 ```sh
-cargo run --release --manifest-path tools/mui-migrate/Cargo.toml -- --dry-run --diff path/to/crate
-cargo run --release --manifest-path tools/mui-migrate/Cargo.toml -- path/to/crate
+cargo run --release --manifest-path tools/morf-migrate/Cargo.toml -- --dry-run --diff path/to/crate
+cargo run --release --manifest-path tools/morf-migrate/Cargo.toml -- path/to/crate
 ```
 
 It rewrites `.rs` files, the Rust code blocks in doc comments and `.md`
@@ -447,7 +447,7 @@ files (`--no-docs` skips them) and moved crates in `Cargo.toml`. The widget
 rules are on too (`--no-widgets` skips them). A code block holding a
 `// old` or `// before` line is a before/after example and is left alone. A
 second run changes nothing. See
-[`tools/mui-migrate/README.md`](tools/mui-migrate/README.md).
+[`tools/morf-migrate/README.md`](tools/morf-migrate/README.md).
 
 It prints `file:line: note` where a human has to look:
 
@@ -459,7 +459,7 @@ It prints `file:line: note` where a human has to look:
 - `Bridge::bind(`: the closure now receives the id; pass it to the widget.
   It may return the widget's whole `Response` (anything `IntoEl`).
 - Bare `Role` variants (`Surface`, `Primary`, ...) are qualified only in files
-  whose one glob import is mui's; with another glob (`truce::prelude::*`) write
+  whose one glob import is morf's; with another glob (`truce::prelude::*`) write
   `Role::X` yourself. `Role::*` left the prelude.
 - A local item named like a new name (`block`, `col`, `stack`, `resolve`, ...)
   collides with the prelude; rename yours.
@@ -478,12 +478,12 @@ Changes the tool cannot express:
   The builders (`.focusable()`, `.disabled(..)`, ...) are unchanged.
 - The scrollbar heat left the tree: `SceneSpec::scroll_bars:
   Option<FxHashMap<Id, f64>>`, by scroll node key (0 rest, 1 hot). `None`
-  paints no bars. `mui::Ui` fills it; a host resolving by hand sets it.
-- The material verbs moved to the `mui-material` crate as the `Material`
+  paints no bars. `morf::Ui` fills it; a host resolving by hand sets it.
+- The material verbs moved to the `morf-material` crate as the `Material`
   extension trait: `.union`, `.shell`, `.border_ramp`, `.surface_layout`,
   `.inset_surface`, `.inset_surface_of`, `.join_border`, `.segmented`,
-  `.cut`, `.keep`. The `mui` prelude re-exports it; with `mui-scene` alone,
-  add `mui-material` and `use mui_material::Material` (or its prelude).
+  `.cut`, `.keep`. The `morf` prelude re-exports it; with `morf-scene` alone,
+  add `morf-material` and `use morf_material::Material` (or its prelude).
 - The `glide` callback of `Resolver::resolve_after` takes `&Id`, not
   `&str`: `|key: &Id, e, f| ..` (an `Id` derefs to `&str`).
 - `Stroke::fill` is `Option<Fill>`; `None` is unset and `Style::over` merges
@@ -494,11 +494,11 @@ Changes the tool cannot express:
   (`Style::default().fill(Role::Raised)`); readers write `s.fill.as_ref()`
   or `unwrap_or_default()`. Watch `s.fill.is_none()`: it now asks whether the
   field is unset, not whether it is `Fill::None`.
-- `material_symbols::codepoint("home")` -> `mui_symbols::sym::HOME` (crate
-  `mui-symbols`; `codepoint(name)` stays there for runtime names).
+- `material_symbols::codepoint("home")` -> `morf_symbols::sym::HOME` (crate
+  `morf-symbols`; `codepoint(name)` stays there for runtime names).
 - A dangling cross-reference is `SceneError::MissingId { what, id }`.
 
-Widgets (`mui`), rewritten by the tool unless `--no-widgets`:
+Widgets (`morf`), rewritten by the tool unless `--no-widgets`:
 
 - Every widget returns `Response<C = bool, E = El> { el, changed }`:
   `f(..).0` -> `.el`, `.1` -> `.changed`, `let (a, _) = f(..)` ->
@@ -521,13 +521,13 @@ Widgets (`mui`), rewritten by the tool unless `--no-widgets`:
   code now applies every edit a second time; delete it.
 - `text_input`, `text_edit`, `bins`, `bins_hover`, `curve` and
   `color_picker` take `id: impl Into<Id>` (a `&str` still works).
-- `mui::prelude::Response` is the widget `Response`; the pointer's
-  per-target report is `mui::input::Response`. A file importing both names
+- `morf::prelude::Response` is the widget `Response`; the pointer's
+  per-target report is `morf::input::Response`. A file importing both names
   by hand has to qualify one.
-- The `mui` prelude lists its names instead of globbing
-  `mui_scene::prelude`; the names are the same, so nothing to rewrite. The
-  crates stay reachable by name: `mui::scene`, `mui::layout`, `mui::input`,
-  `mui::motion`, `mui::vello`, `mui::geometry`.
+- The `morf` prelude lists its names instead of globbing
+  `morf_scene::prelude`; the names are the same, so nothing to rewrite. The
+  crates stay reachable by name: `morf::scene`, `morf::layout`, `morf::input`,
+  `morf::motion`, `morf::vello`, `morf::geometry`.
 
 DSL v2.1 (the ergonomics pass), rewritten by the tool:
 
@@ -548,10 +548,10 @@ type: every numeric builder argument takes any number (`.at(8, 4)`,
 common element verbs (`knob(..).size(L).tip("Gain")`, no `.el`); every `Ui`
 method naming a node takes `impl Into<Id>` (a runtime key is
 `Id::runtime("/0")`, a `&str` starting with `/` is refused in debug);
-`Theme` is `Clone`, not `Copy`; `MuiEditor::new` and `.resizable` take
+`Theme` is `Clone`, not `Copy`; `MorfEditor::new` and `.resizable` take
 `impl Into<Size>`; `sym` is in the prelude.
 
-## mui-text
+## morf-text
 
 Fonts are a type now. `Font::new` parses the bytes once and returns an error
 for bytes no parser accepts. Build one `Font` per face and clone it (an `Arc`
@@ -561,16 +561,16 @@ all of them.
 ```rust
 // old
 let bytes: &[u8] = epaint_default_fonts::HACK_REGULAR;
-let run = mui_text::text_run(bytes, "Hi", 16., &[], 0.05)?;
+let run = morf_text::text_run(bytes, "Hi", 16., &[], 0.05)?;
 // new
-let hack = mui_text::Font::new(epaint_default_fonts::HACK_REGULAR)?;
-let run = mui_text::text_run(&[hack.clone()], "Hi", 16., &[], 0.05)?;
+let hack = morf_text::Font::new(epaint_default_fonts::HACK_REGULAR)?;
+let run = morf_text::text_run(&[hack.clone()], "Hi", 16., &[], 0.05)?;
 ```
 
 A single face is a fallback chain of one, so each single-face/fallback pair
 became one function that takes `&[Font]`, primary face first.
 
-- new: `mui_text::Font` (`Clone`, `Eq`/`Hash` by identity, `AsRef<[u8]>`, `Font::id()`)
+- new: `morf_text::Font` (`Clone`, `Eq`/`Hash` by identity, `AsRef<[u8]>`, `Font::id()`)
 - `axes(&[u8]) -> Result<Vec<AxisInfo>, Error>` -> `axes(&Font) -> Vec<AxisInfo>`
 - `normalized_coords(&[u8], size, axes)` -> `normalized_coords(&Font, size, axes)`
 - `glyph_path(&[u8], ch, size, axes, tol)` -> `glyph_path(&Font, ch, size, axes, tol)`
@@ -598,7 +598,7 @@ Behaviour: `hit_index` left of a right-to-left run now returns the run's end,
 and `break_lines` no longer splits a grapheme cluster that is wider than the
 line at its combining mark.
 
-## mui-layout
+## morf-layout
 
 - `resolve_cached_with(.., key: impl FnMut(&P) -> Vec<u8>, ..)` ->
   `key: impl FnMut(&P, &mut Vec<u8>)`. Append the key to the buffer; the cache
@@ -616,7 +616,7 @@ line at its combining mark.
   exactly `size` with `padding`, instead of `resolve_with` on a clone of the
   tree restyled with `.size(..).pad(..)`.
 
-## mui-geometry
+## morf-geometry
 
 - `NestedRadius` -> removed. `RoundedRect::inset` covers the concentric case.
 - `inset_arc_radius` -> removed
@@ -625,13 +625,13 @@ line at its combining mark.
   `NonZero`, matching the renderer. Overlapping same-winding subpaths are one
   region now. A hole must be wound opposite to its exterior.
 
-## mui-motion
+## morf-motion
 
 - `Spring::step`: 240 Hz semi-implicit Euler -> the exact closed-form solution.
   Trajectories change slightly, are the same at any frame rate, and `dt` is no
   longer clamped to 64/240 s. Stiff springs that used to diverge now settle.
 
-## mui-weld
+## morf-weld
 
 - `AnalyticWeld::set_channels` -> removed
 - `AnalyticSource::rotated` -> removed
@@ -641,7 +641,7 @@ line at its combining mark.
   against the old ABI must drop that `vec4`; the weld always covers its whole
   texture.
 
-## mui-style
+## morf-style
 
 - `Style.weld: bool` -> `Style.union: bool`
 - `Style::over(&self, &Style) -> Style` -> `Style::over(self, Style) -> Style`.
@@ -654,9 +654,9 @@ let s = mine.over(&card);
 let s = mine.over(card); // or mine.clone().over(card.clone())
 ```
 
-## mui-scene
+## morf-scene
 
-- new: `mui_scene::Font` (the `mui_text::Font` re-export), also in `mui_scene::prelude` and `mui::prelude`
+- new: `morf_scene::Font` (the `morf_text::Font` re-export), also in `morf_scene::prelude` and `morf::prelude`
 - `SceneSpec.font: Option<Arc<[u8]>>` -> `Option<Font>`
 - `SceneSpec.fallback_fonts: Vec<Arc<[u8]>>` -> `Vec<Font>`
 - `SceneSpec::font(impl Into<Arc<[u8]>>)` / `fallback_font(..)` -> `font(Font)` / `fallback_font(Font)`
@@ -680,7 +680,7 @@ let s = mine.over(card); // or mine.clone().over(card.clone())
   equality compares font ids instead of `Arc` pointers.
 - `SceneSpec.tolerance` -> removed. The scene lays text out as glyphs and
   never outlined it for drawing, so the tolerance changed nothing but the
-  cache. `mui_text::text_run` still takes one for its path.
+  cache. `morf_text::text_run` still takes one for its path.
 
 ```rust
 // old
@@ -746,7 +746,7 @@ let scene = resolve_scene(&spec)?;
 ```
 
 
-## mui-input
+## morf-input
 
 - `Input` gained `trail: Vec<Point>` (folded drag samples); a struct
   literal needs `..Default::default()`.
@@ -754,13 +754,13 @@ let scene = resolve_scene(&spec)?;
   `push_tagged_paths(..)` -> `clips: Option<&[Arc<Path>]>`, which is what
   `ResolvedSurface::clip_paths()` returns.
 
-## mui-vello
+## morf-vello
 
 - `host::Frame` gained `Current` (the screen already shows the scene;
   nothing acquired): match it like `Presented`. New on `Host`: `device()`,
   `generation()`, `set_texture(key, texture)`.
 The process-global font and image caches are gone. Each renderer owns a
-`mui_vello::Cache` and hands it to every `Cpu` canvas it builds
+`morf_vello::Cache` and hands it to every `Cpu` canvas it builds
 (`GpuRenderer` owns its own; the `Gpu` canvas is gone with `vello_hybrid`,
 below). Keep
 one per renderer and drop it with that renderer: an atlas id means nothing to
@@ -772,13 +772,13 @@ buffer's pixmap or atlas slot on the next image lookup.
 let mut ids = ImageIds::default();
 let mut canvas = Gpu { scene: &mut scene, resources: &mut res,
     atlas: Some(Atlas { renderer: &mut r, device: &d, queue: &q, ids: &mut ids }) };
-mui_vello::paint_cached(&mut canvas, &resolved, xf, &mut paths)?;
+morf_vello::paint_cached(&mut canvas, &resolved, xf, &mut paths)?;
 // new: the quad pass, retained, owning its cache
 let mut gpu = GpuRenderer::new(&d, &q, format, size, Budget::default()).await?;
 gpu.render(&resolved, xf, &target_view)?;
 // new: the CPU canvas takes a cache kept beside it
-let mut cache = mui_vello::Cache::default();
-mui_vello::paint(&mut Cpu { ctx: &mut ctx, resources: &mut res, cache: &mut cache }, &resolved, xf)?;
+let mut cache = morf_vello::Cache::default();
+morf_vello::paint(&mut Cpu { ctx: &mut ctx, resources: &mut res, cache: &mut cache }, &resolved, xf)?;
 ```
 
 - `Gpu { scene, resources, atlas }` -> removed; `effects::GpuRenderer`
@@ -851,7 +851,7 @@ tracker.plan(&scene, xf, &tiles, &mut plan);
   `DamagePlan` and the `Gpu`/`Atlas` canvas go with the tiles and the atlas;
   draw through the `Canvas` trait or `GpuRenderer` instead.
 
-## mui-access
+## morf-access
 
 - `tree_update(scene, focus)` -> `tree_update(scene, focus, scale: f64)`.
   `scale` is the window's device pixels per scene unit; it becomes the window
@@ -875,10 +875,10 @@ adapter.update_if_active(|| tree_update(&scene, focus));
 adapter.update_if_active(|| tree_update(&scene, focus, ui.scale.unwrap_or(1.0)));
 ```
 
-## mui-widgets
+## morf-widgets
 
-The crate is folded into `mui` as `mui::widgets` (`mui::presets` and the
-`mui::prelude` names still resolve). The `Host` trait is gone: every widget
+The crate is folded into `morf` as `morf::widgets` (`morf::presets` and the
+`morf::prelude` names still resolve). The `Host` trait is gone: every widget
 takes `&mut Ui` and returns its element with what happened.
 
 ```rust
@@ -890,9 +890,9 @@ let (knob_el, changed) = knob(&mut ui, "cut", "Cutoff", &mut v, 0.0..=1.0);
 let (field, edited) = text_input(&mut ui, "name", &mut name);
 ```
 
-- crate `mui-widgets` / `mui_widgets::*` -> `mui::widgets::*`
-- `mui_widgets::Host` / `mui::prelude::Host` -> removed; widgets take
-  `&mut mui::Ui`. `Ui::sel`, `set_sel`, `pasted`, `hit`, `caret_x` and
+- crate `morf-widgets` / `morf_widgets::*` -> `morf::widgets::*`
+- `morf_widgets::Host` / `morf::prelude::Host` -> removed; widgets take
+  `&mut morf::Ui`. `Ui::sel`, `set_sel`, `pasted`, `hit`, `caret_x` and
   `blink` were reachable only through `Host` and are now crate-private.
   `Host::double_click(ui, id)` -> `ui.double_click(id)`, still public: an app
   control that resets on a double click needs it.
@@ -916,19 +916,19 @@ let (field, edited) = text_input(&mut ui, "name", &mut name);
   hundredth of the range, a tenth of that with Shift), Page Up/Down (ten
   steps) and Home/End.
 
-## mui
+## morf
 
-- new: `mui::host`, the window-framework-free host: `View`, `Shared`,
+- new: `morf::host`, the window-framework-free host: `View`, `Shared`,
   `Driver` (queue, schedule, zoom, key routing). A window crate translates
-  its events into `Driver` calls; mui-baseview is one.
+  its events into `Driver` calls; morf-baseview is one.
 - `Ui.font: Option<Arc<[u8]>>` -> `Option<Font>`
 - `Ui.fallback_fonts: Vec<Arc<[u8]>>` -> `Vec<Font>`
 - `Ui::font(impl Into<Arc<[u8]>>)` / `fallback_font(..)` -> `font(Font)` /
   `fallback_font(Font)`. Invalid bytes used to be dropped silently; now
   `Font::new` rejects them.
-- `mui::core` (deprecated alias) -> `mui::scene`
-- `mui::tessellate` -> removed, no replacement
-- `mui::egui` and the `egui` cargo feature -> removed, no replacement
+- `morf::core` (deprecated alias) -> `morf::scene`
+- `morf::tessellate` -> removed, no replacement
+- `morf::egui` and the `egui` cargo feature -> removed, no replacement
 - `SemanticAction` gains `SetSelection { id, anchor, caret }`, with
   `SemanticAction::set_selection(id, anchor, caret)`. A `match` over it needs
   the new arm.
@@ -953,12 +953,12 @@ let (field, edited) = text_input(&mut ui, "name", &mut name);
 - Behaviour: Enter/Space on a focused button or toggle, and a stepping key on
   a focused slider, are delivered as an `Edit::Begin`/`End` pair.
 
-## mui-playground
+## morf-playground
 
 - DSL method `weld` -> `union`: `.weld(Surface)` -> `.union(Surface)`, as in
   the Rust API
 
-## mui-truce
+## morf-truce
 
 The crate was a state-document and gesture contract with no editor. It is
 now the editor: the document went back to the plugin, and a `Bridge` replaces the
@@ -979,43 +979,43 @@ per-parameter wrapper.
   ..)`, which sends the host's begin/set/end from the `Ui` edits of that
   widget. `parse(text)`, `set_enabled` and `modulatable` -> no replacement.
 - `Automation::dispatch(context, edit)` / `Automation::close(context)` ->
-  `Bridge::bind` / `Bridge::close`. `MuiEditor` calls `close` when the host
+  `Bridge::bind` / `Bridge::close`. `MorfEditor` calls `close` when the host
   closes the editor.
-- `mui_truce::Edit::{Begin(id), Value(id, v), End(id)}` -> gone; `Ui` reports
-  `mui::Edit::{Begin, End}` per widget and `bind` supplies the id and value.
-- new: `MuiEditor::new(params, ui, size, build).resizable(min).into_editor()`
-  is a truce `Editor`, and `mui_truce::window` is the host-agnostic window
+- `morf_truce::Edit::{Begin(id), Value(id, v), End(id)}` -> gone; `Ui` reports
+  `morf::Edit::{Begin, End}` per widget and `bind` supplies the id and value.
+- new: `MorfEditor::new(params, ui, size, build).resizable(min).into_editor()`
+  is a truce `Editor`, and `morf_truce::window` is the host-agnostic window
   (`View`, `Shared`, `Requests`, `open`).
-- `mui_truce::window` -> the `mui-baseview` crate, re-exported under the same
-  name, so every `mui_truce::window::..` path still compiles. New there:
+- `morf_truce::window` -> the `morf-baseview` crate, re-exported under the same
+  name, so every `morf_truce::window::..` path still compiles. New there:
   `run(title, size, shared, requests)`, a standalone app window.
 - `View::build(&mut self, ui)` -> `build(&mut self, ui, input: &Input)`.
-  `View`, `Shared` and `lock` now live in `mui::host` (re-exported from
-  `mui_baseview`); new default hooks: `after_frame`, `cancel`, `zoom`,
+  `View`, `Shared` and `lock` now live in `morf::host` (re-exported from
+  `morf_baseview`); new default hooks: `after_frame`, `cancel`, `zoom`,
   `drop_files`, `claims_key`, `log`.
 - keys: a focused control keeps only Enter/Tab/arrows/Home/End/PgUp/PgDn/
   Delete/Backspace and a focused field every key; Space and the rest go to
   the host unless `View::claims_key` takes them.
-- new: `HostScale` and `ParentWindow` are public in `mui_truce`.
+- new: `HostScale` and `ParentWindow` are public in `morf_truce`.
 
 ## Removed crates and packages
 
-- `mui-widgets` -> folded into `mui::widgets` (see above)
-- `mui-egui` -> deleted, no replacement
-- `mui-tessellate` -> deleted, no replacement. Fill a glyph or shape path with
-  `mui-vello`, or flatten it with `Path::flatten`.
-- `packages/mui-ts` -> deleted. The Rust DSL is the only front end.
+- `morf-widgets` -> folded into `morf::widgets` (see above)
+- `morf-egui` -> deleted, no replacement
+- `morf-tessellate` -> deleted, no replacement. Fill a glyph or shape path with
+  `morf-vello`, or flatten it with `Path::flatten`.
+- `packages/morf-ts` -> deleted. The Rust DSL is the only front end.
 
 ## Examples and tools
 
-- `mui-vello` example `gpu_matrix` -> deleted with `vello_hybrid`
-- `mui-vello` example `bench` -> `vello_cpu` and `GpuRenderer` rows only;
+- `morf-vello` example `gpu_matrix` -> deleted with `vello_hybrid`
+- `morf-vello` example `bench` -> `vello_cpu` and `GpuRenderer` rows only;
   needs `--features cpu,gpu-quad` (was `cpu,gpu-effects`). The `vello_hybrid`, tiled and classic
   rows and `bench-classic` are gone
-- `mui-vello` example `gpu_contract` -> the tile contract went with
+- `morf-vello` example `gpu_contract` -> the tile contract went with
   `TiledEffects`
 - `tools/native-gpu/compare.py` -> deleted, with the classic/hybrid pairing in
   `run_matrix.py`
 - `tools/native-gpu/run_matrix.py`, `report.py` -> deleted with `gpu_matrix`
-- `mui-preview` feature `gpu-effects` -> removed; the gallery always renders
+- `morf-preview` feature `gpu-effects` -> removed; the gallery always renders
   through `GpuRenderer`

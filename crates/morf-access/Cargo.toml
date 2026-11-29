@@ -1,0 +1,19 @@
+[package]
+name = "morf-access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+accesskit = "0.24"
+unicode-bidi = "0.3"
+morf-scene.workspace = true
+morf-geometry.workspace = true
+
+[dev-dependencies]
+accesskit_consumer = "0.38"
+epaint_default_fonts.workspace = true
+
+[lints]
+workspace = true

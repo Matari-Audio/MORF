@@ -1,0 +1,61 @@
+[package]
+name = "morf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Opt-in native integration-fixture hooks, omitted from shipping builds.
+test-support = ["morf-vello/test-support"]
+reporting = ["morf-vello/reporting"]
+gpu-quad = ["morf-vello/gpu-quad"]
+cpu = ["morf-vello/cpu"]
+cpu-threads = ["morf-vello/cpu-threads"]
+software-window = ["morf-vello/software-window"]
+# Bundle Material Symbols as the default `icon(..)` face: Rounded (~15 MB,
+# the default look) or Outlined (~11 MB). `icons` is Rounded. A theme's
+# `icon_font` still wins; see morf-symbols' docs to ship a subset instead.
+icons = ["icons-rounded"]
+icons-rounded = ["morf-scene/symbols-rounded"]
+icons-outlined = ["morf-scene/symbols-outlined"]
+
+[dependencies]
+color.workspace = true
+morf-scene.workspace = true
+morf-layout.workspace = true
+morf-geometry.workspace = true
+morf-input.workspace = true
+rustc-hash.workspace = true
+morf-text.workspace = true
+morf-vello.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+epaint_default_fonts.workspace = true
+png.workspace = true
+ttf-inter.workspace = true
+libc = "0.2"
+
+[[example]]
+name = "snapshot"
+required-features = ["cpu"]
+
+[[example]]
+name = "motion_strip"
+required-features = ["cpu"]
+# The scale contract is asserted where it is demonstrated, so the example and
+# the test cannot drift apart.
+test = true
+
+[[example]]
+name = "large_lists"
+required-features = ["cpu"]
+
+[lints]
+workspace = true
+
+[[example]]
+name = "semantic_gallery"
+required-features = ["cpu"]

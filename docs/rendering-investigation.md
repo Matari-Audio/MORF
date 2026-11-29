@@ -1,8 +1,8 @@
-# MUI rendering investigation — 2026-09-20
+# MORF rendering investigation — 2026-09-20
 
-> **History.** Written when MUI's GPU path was `vello_hybrid`. It no longer
+> **History.** Written when MORF's GPU path was `vello_hybrid`. It no longer
 > is: the GPU path is now classic Vello (vendored at `vendor/vello`, wgpu 30)
-> behind `mui_vello::effects::GpuRenderer`, and the CPU path is `vello_cpu`.
+> behind `morf_vello::effects::GpuRenderer`, and the CPU path is `vello_cpu`.
 > The measurements below are kept as taken; "production backend" and "Pinned
 > Hybrid" mean the backend of that time.
 >
@@ -18,15 +18,15 @@ Target: a four-core laptop, integrated graphics, 8 GB RAM, 1080p at 60 Hz, with 
 
 ## Repository and evidence state
 
-The investigation starts from MUI `5942d19` (0.3.2), after the shape/layout integration and first optimization pass. A synth plugin was integrated against that MUI revision. MUI's relevant production path was then Vello Hybrid; old GPUI experiments do not describe the plugin's active renderer. Current plugin work must be audited separately before changing its pin.
+The investigation starts from MORF `5942d19` (0.3.2), after the shape/layout integration and first optimization pass. A synth plugin was integrated against that MORF revision. MORF's relevant production path was then Vello Hybrid; old GPUI experiments do not describe the plugin's active renderer. Current plugin work must be audited separately before changing its pin.
 
 A temporary research worktree and its raw logs disappeared during this investigation. This persistent branch restores the root-cause fix and the core benchmark improvements. Earlier retention/atlas/readout measurements are explicitly provisional below: they survive in investigation notes, but their original logs and patches are unavailable. New evidence in [`rendering-evidence/`](https://github.com/Matari-Audio/dsp-research/tree/main/frameworks/mui/docs/rendering-evidence) is reproducible from this branch. Do not mix those evidence levels.
 
 ## Where the work goes
 
-The plugin's host already skips settled idle frames. During animation or interaction it constructs the tree, resolves a complete MUI frame, rebuilds hit-testing/paint data, and re-encodes the scene. Processing queued events can produce multiple resolves before one presentation. Preserving event ordering and gesture edges is essential if these resolves are coalesced.
+The plugin's host already skips settled idle frames. During animation or interaction it constructs the tree, resolves a complete MORF frame, rebuilds hit-testing/paint data, and re-encodes the scene. Processing queued events can produce multiple resolves before one presentation. Preserving event ordering and gesture edges is essential if these resolves are coalesced.
 
-MUI's incremental layout still scans and validates the tree. Cached layout does not mean no tree construction, styling, text-key generation, scene traversal, or paint-list allocation. Paths are converted into Bezier paths every frame; a `PathCache` for this was measured at ~0.08 ms/frame saved on the bench editor and deleted. Hybrid still processes those paths into sparse strips. This distinction matters for thousands of animated curves.
+MORF's incremental layout still scans and validates the tree. Cached layout does not mean no tree construction, styling, text-key generation, scene traversal, or paint-list allocation. Paths are converted into Bezier paths every frame; a `PathCache` for this was measured at ~0.08 ms/frame saved on the bench editor and deleted. Hybrid still processes those paths into sparse strips. This distinction matters for thousands of animated curves.
 
 The existing `Ui::set_text` supports a reserved single-line readout without a full layout rebuild. Reuse this API for suitable meters/readouts before inventing a new update system. Structural changes, wrapping, accessibility, hit testing, and animated geometry still need their respective updates.
 
@@ -34,13 +34,13 @@ The existing `Ui::set_text` supports a reserved single-line readout without a fu
 
 `Text::eq` compared the identity of the outer font-list allocation. Resolving the same scene builds another list containing the same font objects, so unchanged text was marked unequal. Retained renderers could re-encode static text and damage tracking could repaint unnecessarily.
 
-The fix compares list length and each font object's identity. It retains identity-based font invalidation without comparing complete font files. The regression proves identical consecutive scenes compare equal and newly allocated font data remains unequal. It failed before the fix; all 123 mui-scene tests and doctests pass afterward. This is a correctness fix enabling retention, not a claim that the plugin now renders ten times faster.
+The fix compares list length and each font object's identity. It retains identity-based font invalidation without comparing complete font files. The regression proves identical consecutive scenes compare equal and newly allocated font data remains unequal. It failed before the fix; all 123 morf-scene tests and doctests pass afterward. This is a correctness fix enabling retention, not a claim that the plugin now renders ten times faster.
 
 ## Visage: what to learn
 
-Visage's frame drawing checks whether that frame needs redrawing and updates its associated region. Its architecture makes a local visual change local work, rather than reconstructing the application paint description every time. MUI should adopt that property where its existing retained APIs allow it. [Frame implementation](https://github.com/VitalAudio/visage/blob/828037000d0893647ab29b66ae9c4a241c90f671/visage_ui/frame.cpp)
+Visage's frame drawing checks whether that frame needs redrawing and updates its associated region. Its architecture makes a local visual change local work, rather than reconstructing the application paint description every time. MORF should adopt that property where its existing retained APIs allow it. [Frame implementation](https://github.com/VitalAudio/visage/blob/828037000d0893647ab29b66ae9c4a241c90f671/visage_ui/frame.cpp)
 
-Visage also tracks damaged regions in layers, batches compatible shapes, caches glyph/path data in atlases, and uses specialized primitive/graph shaders. Those are complementary techniques. Layer textures have memory and composition costs; graph shaders have pixel/overdraw costs. Copying every layer or shader would not automatically improve MUI. [Layer implementation](https://github.com/VitalAudio/visage/blob/828037000d0893647ab29b66ae9c4a241c90f671/visage_graphics/layer.cpp), [graph shader](https://github.com/VitalAudio/visage/blob/828037000d0893647ab29b66ae9c4a241c90f671/visage_graphics/shaders/fs_graph_line.sc)
+Visage also tracks damaged regions in layers, batches compatible shapes, caches glyph/path data in atlases, and uses specialized primitive/graph shaders. Those are complementary techniques. Layer textures have memory and composition costs; graph shaders have pixel/overdraw costs. Copying every layer or shader would not automatically improve MORF. [Layer implementation](https://github.com/VitalAudio/visage/blob/828037000d0893647ab29b66ae9c4a241c90f671/visage_graphics/layer.cpp), [graph shader](https://github.com/VitalAudio/visage/blob/828037000d0893647ab29b66ae9c4a241c90f671/visage_graphics/shaders/fs_graph_line.sc)
 
 No equivalent Visage application was benchmarked. These are architectural observations, not evidence that Visage is faster by a particular factor.
 
@@ -63,7 +63,7 @@ The original benchmark excluded tree construction, summed independent phase medi
 
 The restored benchmark includes tree construction, records actual per-frame total latency and p95, removes the FPS claim, uses identical image-free scenes when classic is enabled, and preserves classic's font handle. The classic adapter is still a benchmark adapter, not a complete production backend; the fixture uses a single static font.
 
-`MUI_BENCH_SCENE=vectors` selects 96 curves, 50 cubic segments each (4,800 cubics). Its moving case changes every curve each frame. Default dimensions are 1280×800, with five warm-up frames and 50 measured frames per case. A cold case resets UI state, not the GPU device. GPU completion is waited for: results are headless completion latency, not presentation FPS or input latency. GPU timestamp measurements and visual parity are additional gates.
+`MORF_BENCH_SCENE=vectors` selects 96 curves, 50 cubic segments each (4,800 cubics). Its moving case changes every curve each frame. Default dimensions are 1280×800, with five warm-up frames and 50 measured frames per case. A cold case resets UI state, not the GPU device. GPU completion is waited for: results are headless completion latency, not presentation FPS or input latency. GPU timestamp measurements and visual parity are additional gates.
 
 ## Fresh reproduced results
 
@@ -107,9 +107,9 @@ Amdahl's law matters: making 80% of a frame ten times faster improves the total 
 ## Reproduce
 
 ```sh
-cargo test -p mui-scene --locked --offline
-cargo run -p mui-vello --example bench --features cpu,bench-classic --profile perf --locked --offline
-MUI_BENCH_SCENE=vectors cargo run -p mui-vello --example bench --features cpu,bench-classic --profile perf --locked --offline
+cargo test -p morf-scene --locked --offline
+cargo run -p morf-vello --example bench --features cpu,bench-classic --profile perf --locked --offline
+MORF_BENCH_SCENE=vectors cargo run -p morf-vello --example bench --features cpu,bench-classic --profile perf --locked --offline
 ```
 
 ## Implemented follow-up: adaptive tiled redraws
@@ -124,7 +124,7 @@ round disks at every flattened edge before repeatedly unioning them. Uniform
 width now uses the difference of existing parallel contour offsets. Variable
 widths retain the sweep.
 
-Reproduce with `cargo run -p mui-geometry --release --example uniform_border_bench`.
+Reproduce with `cargo run -p morf-geometry --release --example uniform_border_bench`.
 On this development desktop, a 400×260 rounded rectangle with a 2px inside border
 measured **6.218 ms sweep / 0.335 ms offsets (18.58×)**, median of 51 warmed samples.
 The reference gets a 65,536-vertex allowance so it can finish; this benchmark

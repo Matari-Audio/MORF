@@ -1,0 +1,14 @@
+# A MORF crate that path-patches a MORF crate, as KONTAKTO does (never built).
+[package]
+name = "fixture-patched"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/MORF" }
+
+[patch."https://github.com/Matari-Audio/MORF"]
+morf-baseview = { path = "../../../../../crates/morf-baseview" }
+
+[workspace]

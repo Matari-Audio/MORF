@@ -8,7 +8,7 @@ from pathlib import Path
 
 CHECK = Path(__file__).with_name("check.py")
 STACK = tomllib.loads(CHECK.with_name("stack.toml").read_text())
-MUI = STACK["family"]["mui"]["revision"]
+MORF = STACK["family"]["morf"]["revision"]
 MOOSE = STACK["family"]["moose"]["revision"]
 
 
@@ -21,12 +21,12 @@ class StackCheck(unittest.TestCase):
 name = "example"
 version = "0.1.0"
 [dependencies]
-mui = {{ git = "https://github.com/Matari-Audio/MUI", rev = "{MUI}" }}
+morf = {{ git = "https://github.com/Matari-Audio/MORF", rev = "{MORF}" }}
 ''')
         self.lock(f'''[[package]]
-name = "mui"
+name = "morf"
 version = "1.0.0"
-source = "git+https://github.com/Matari-Audio/MUI?rev={MUI}#{MUI}"
+source = "git+https://github.com/Matari-Audio/MORF?rev={MUI}#{MORF}"
 ''')
 
     def lock(self, content):
@@ -42,7 +42,7 @@ source = "git+https://github.com/Matari-Audio/MUI?rev={MUI}#{MUI}"
         code, report = self.run_check()
         self.assertEqual(code, 0)
         self.assertEqual(report["issues"], [])
-        self.assertEqual(report["resolved"][0]["package"], "mui")
+        self.assertEqual(report["resolved"][0]["package"], "morf")
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.repo.iterdir()})
 
     def test_explicit_invalid_configuration_cannot_skip_shipping_graph(self):
@@ -63,9 +63,9 @@ name = "moose-au"
 version = "7.0.0"
 source = "git+https://github.com/Matari-Audio/moose?rev={MOOSE}#{MOOSE}"
 [[package]]
-name = "mui-baseview"
+name = "morf-baseview"
 version = "0.4.0"
-source = "git+https://github.com/Matari-Audio/MUI?rev={MUI}#{MUI}"
+source = "git+https://github.com/Matari-Audio/MORF?rev={MUI}#{MORF}"
 ''')
         code, report = self.run_check()
         self.assertEqual(code, 0, report["issues"])
@@ -77,14 +77,14 @@ version = "0.1.0"
 [[package]]
 name = "moose-baseview"
 version = "1.0.0"
-source = "git+https://github.com/Matari-Audio/MUI?rev={MUI}#{MUI}"
+source = "git+https://github.com/Matari-Audio/MORF?rev={MUI}#{MORF}"
 [[package]]
 name = "moose-baseview"
 version = "1.0.0"
 source = "git+https://github.com/Matari-Audio/moose?rev={MOOSE}#{MOOSE}"
 ''')
         with (self.repo / "Cargo.toml").open("a") as f:
-            f.write('\n[patch."https://github.com/Matari-Audio/MUI"]\nmui = { path = "vendor/mui" }\n')
+            f.write('\n[patch."https://github.com/Matari-Audio/MORF"]\nmui = { path = "vendor/morf" }\n')
         workflows = self.repo / ".github" / "workflows"
         workflows.mkdir(parents=True)
         (workflows / "release.yml").write_text(f'''env:
@@ -104,9 +104,9 @@ jobs:
         self.assertEqual(len([i for i in report["issues"] if i["kind"] == "tooling-drift"]), 1)
 
     def test_unpinned_declaration_and_unknown_source_fail(self):
-        (self.repo / "Cargo.toml").write_text('[dependencies]\nmui = { git = "https://github.com/Matari-Audio/MUI" }\n')
+        (self.repo / "Cargo.toml").write_text('[dependencies]\nmui = { git = "https://github.com/Matari-Audio/MORF" }\n')
         self.lock('''[[package]]
-name = "mui"
+name = "morf"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 ''')

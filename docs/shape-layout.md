@@ -2,24 +2,24 @@
 
 ## Crate ownership
 
-- `mui-geometry`: `WidthProfile`, `BorderAlign`, `border_geometry`, `boolean_paths`,
+- `morf-geometry`: `WidthProfile`, `BorderAlign`, `border_geometry`, `boolean_paths`,
   and `ShapeSplit`. These operate on paths and logical distances, with no scene,
   paint, widget, or layout dependencies. Existing `inset_path` supplies padding.
-- `mui-layout`: intrinsic/weighted rectangular frame allocation and validated
+- `morf-layout`: intrinsic/weighted rectangular frame allocation and validated
   publication of contour-derived frames.
-- `mui-scene`: `.inside(...)` / `.bend(...)`, theme/style resolution, geometry
+- `morf-scene`: `.inside(...)` / `.bend(...)`, theme/style resolution, geometry
   caches, and publishing matching paint, clip, hit and accessibility surfaces.
-- `mui`: spring channels for padding, matching gaps, bend and border widths.
+- `morf`: spring channels for padding, matching gaps, bend and border widths.
 
 ## Compact DSL
 
 
-`ShapeLayout` is part of the MUI prelude. Containers
+`ShapeLayout` is part of the MORF prelude. Containers
 partition their **final contour**, including custom paths, vector unions and holes.
 No new layout language or renderer is required:
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 
 let panel = row![
     stack![].flex(1.).fill(Role::Primary),
@@ -75,15 +75,15 @@ there is no bitmap mask or new dependency.
 Run the checks and generate a visual example from actual resolved contours:
 
 ```sh
-cargo test -p mui-scene -p mui-layout -p mui
-cargo run -p mui-scene --example shape_layout > shape-layout.svg
+cargo test -p morf-scene -p morf-layout -p morf
+cargo run -p morf-scene --example shape_layout > shape-layout.svg
 ```
 
 ## Geometry-only use
 
 ```rust
-use mui_geometry::*;
-fn demo(outline: &Path) -> Result<(), mui_geometry::Error> {
+use morf_geometry::*;
+fn demo(outline: &Path) -> Result<(), morf_geometry::Error> {
 let offsets = OffsetOptions::default();
 let geometry = GeometryOptions::default();
 let border = border_geometry(
@@ -106,7 +106,7 @@ Pass either returned path through the same operations to nest. Coordinates and
 widths are logical units. Offsets preserve holes and can split or erase narrow
 regions. `boolean_paths` handles normalized filled sets; `union_contours` is for
 solid overlapping sweep pieces, which must not be interpreted as even-odd holes.
-Run the independent core tests with `cargo test -p mui-geometry`.
+Run the independent core tests with `cargo test -p morf-geometry`.
 
 ## Joined border labels and inset materials
 
@@ -115,7 +115,7 @@ materials inside one container, rather than partitioning every immediate child
 with `.inside(...)`:
 
 ```rust
-use mui::prelude::*;
+use morf::prelude::*;
 let owner = row![
     col![
         stack!["remove"].grow(1.).id("above"),

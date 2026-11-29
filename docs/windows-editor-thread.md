@@ -2,8 +2,8 @@
 
 Decision: 2026-10-17. This implements Windows **Tier 1: offscreen worker +
 bitmap blit to the host-owned HWND**. It also shares worker isolation and damage
-policy with MUI's native AppKit and X11 adapters. Changes stay in MUI's vendored
-backend; the owner-approved `mui-host`/`mui-plugin` extraction is a later migration.
+policy with MORF's native AppKit and X11 adapters. Changes stay in MORF's vendored
+backend; the owner-approved `morf-host`/`morf-plugin` extraction is a later migration.
 
 ## Why this ownership model
 
@@ -56,7 +56,7 @@ OS/driver latency inside a bitmap copy.
   Idle rendered frames are zero. The existing `View::changed` compatibility API
   still needs a quiet model heartbeat (250 ms by default, configurable for
   telemetry); this does **not** build or paint an unchanged tree. Eliminating even
-  those model polls needs revision-driven notifications in the future `mui-host`
+  those model polls needs revision-driven notifications in the future `morf-host`
   API. GPU readiness/retry likewise has control polls rather than redraws.
 * The native adapter applies cursor, IME, capture and accessibility output after
   the worker releases the model lock. Keyboard capture uses the last completed
@@ -72,8 +72,8 @@ decides when to advance. The explicit min_interval API remains for other callers
 
 ## Automatic damage: no application invalidation API
 
-MUI's retained tree/layout and weld caches produce a `Painted` snapshot. The
-shared `mui-vello/src/damage.rs` compares it to the previous snapshot by stable
+MORF's retained tree/layout and weld caches produce a `Painted` snapshot. The
+shared `morf-vello/src/damage.rs` compares it to the previous snapshot by stable
 node key/layer and exact content/style/path/text/transform equality. Exact
 comparison avoids hash collisions; applications need neither hashes nor dirty
 rectangle calls. A bounded lookahead recognizes inserted/deleted canvas entries
@@ -121,20 +121,20 @@ or an error. Native expose/WM_PAINT repairs retained bitmap regions without a ne
 scene build/raster. Buffer-age restoration may copy old retained pixels into a
 fresh native transport buffer; that is distinct from repainting the scene.
 
-Native Windows blits only changed rectangles via `mui-present`. X11 uses
-`mui-present`'s owned damage-aware CPU blitter and buffer-age repair. AppKit uses
+Native Windows blits only changed rectangles via `morf-present`. X11 uses
+`morf-present`'s owned damage-aware CPU blitter and buffer-age repair. AppKit uses
 a retained CoreAnimation bitmap mosaic: new dirty images replace/split overlapping
 cropped layers; unchanged layers retain their CGImages. No AppKit view leaves its
 native thread, avoiding full-image AppKit uploads on every patch (without any
-`softbuffer` dependency). Direct GPU-surface clients (`mui-hal` / `mui-present` on
+`softbuffer` dependency). Direct GPU-surface clients (`morf-hal` / `morf-present` on
 Linux Vulkan; `wgpu` fallback on macOS/Windows until native HAL backends land)
 still need to restore a newly acquired swapchain image from retained pixels;
 swapchain presentation does not expose Present1 dirty rectangles. Their scene
 rasterization is incremental, but that surface restoration is not a claim of
 platform dirty-present support. Floating Wayland layer-shell editors continue to
-run through `mui-baseview::open_floating_threaded`.
+run through `morf-baseview::open_floating_threaded`.
 
-Set `MUI_DEBUG_DAMAGE=1` before launching the host to flash damage borders. Native
+Set `MORF_DEBUG_DAMAGE=1` before launching the host to flash damage borders. Native
 Windows/X11 restore clean retained pixels after the diagnostic flash without scene
 rasterization. AppKit fades a compositor border layer. Diagnostics can issue that
 extra repair; ordinary idle content does not present. Pure CPU-feature tests check
@@ -171,7 +171,7 @@ always on the editor worker, including startup and GPU recovery.
 
 Windows adapter ranking prefers Vulkan over DX12 within a device class. Explicit
 `WGPU_DX12_COMPILER` wins; supported x64 MSVC uses StaticDxc. GNU/other Windows
-configurations discover DynamicDxc through `MUI_DXCOMPILER_PATH` (DLL or directory),
+configurations discover DynamicDxc through `MORF_DXCOMPILER_PATH` (DLL or directory),
 then beside the **plugin module**, and otherwise use FXC. This supports GNU today
 and the owner's later MSVC-primary migration. No version or target policy is changed. The CPU dependency now uses a local
 0.3.0 source copy for the exact strip-crop extension; transitive versions and Git
@@ -179,27 +179,27 @@ pins are unchanged.
 
 ## Convergence: exactly what moose must change later
 
-Do not copy these patches back to moose. The owner chose MUI as the sole runtime
+Do not copy these patches back to moose. The owner chose MORF as the sole runtime
 and adapter owner, with a thin moose shim. No moose files are edited here.
 
-1. During migration, point moose's canonical `baseview` dependency at MUI's tested
+1. During migration, point moose's canonical `baseview` dependency at MORF's tested
    vendored revision (currently package `moose-baseview` 0.4.1-moose.1), replacing
    its `crates/moose-baseview` 0.3.4-moose.1 path dependency. Remove that workspace
    member/copy and the root `[patch."https://github.com/Matari-Audio/moose"]`
-   moose-baseview override. That override cannot unify MUI's existing path vendor.
-   Pin `mui`/`mui-baseview` together to the tested MUI revision in moose-mui.
-2. Move MUI's vendored backend and `mui-baseview` into MUI's future `crates/mui-host`,
+   moose-baseview override. That override cannot unify MORF's existing path vendor.
+   Pin `morf`/`morf-baseview` together to the tested MORF revision in moose-morf.
+2. Move MORF's vendored backend and `morf-baseview` into MORF's future `crates/morf-host`,
    with a compatibility re-export during adoption. Change moose's window imports
    to this one runtime. (Status: legacy `moose-gui`, `moose-gpu`, `moose-cpu`,
    `moose-gui-types`, `moose-gui-utils`, `moose-font`, and `moose-egui` have
    since been retired and deleted; plugin and standalone editors run on
-   `mui-baseview`, `mui-present`, and `mui-hal`.)
-3. Port moose-mui `src/editor.rs` open/close/state_changed/Drop to the Requests
+   `morf-baseview`, `morf-present`, and `morf-hal`.)
+3. Port moose-morf `src/editor.rs` open/close/state_changed/Drop to the Requests
    native-start/render-lifecycle/render-work hooks: host/native callbacks must
    not acquire Shared while a worker can hold it. Bind a host pump before worker
    startup; revoke it before close. Keep plugin instance references out of native
-   renderer callbacks. Adopt MUI's future `mui-plugin` PluginHost/ParamHost/HostPump
-   and Bridge lifecycle so moose-mui becomes a compatibility shim.
+   renderer callbacks. Adopt MORF's future `morf-plugin` PluginHost/ParamHost/HostPump
+   and Bridge lifecycle so moose-morf becomes a compatibility shim.
 4. **Actual host-main-thread pumping remains wrapper work.** Windows/AppKit
    match the normal host UI thread; X11 baseview owns a separate native thread,
    so this alone does not establish CLAP/VST3 main-thread affinity. Implement
@@ -224,19 +224,19 @@ worktree; do not override CARGO_TARGET_DIR or RUSTC_WRAPPER:
 ```sh
 cargo fmt --all -- --check
 cargo test --manifest-path vendor/moose-baseview/Cargo.toml --lib windows_frame_state_tests
-cargo test -p mui --lib host::tests
-cargo test -p mui-vello --no-default-features --features cpu --lib
-cargo test -p mui-vello --features cpu,gpu-quad --lib
-cargo test -p mui-baseview --lib
-cargo clippy -p mui-baseview --all-targets -- -D warnings
-cargo check --target x86_64-pc-windows-gnu -p mui-baseview --all-targets
-cargo clippy --target x86_64-pc-windows-gnu -p mui-baseview --all-targets -- -D warnings
-cargo build --target x86_64-pc-windows-gnu -p mui-baseview --examples
+cargo test -p morf --lib host::tests
+cargo test -p morf-vello --no-default-features --features cpu --lib
+cargo test -p morf-vello --features cpu,gpu-quad --lib
+cargo test -p morf-baseview --lib
+cargo clippy -p morf-baseview --all-targets -- -D warnings
+cargo check --target x86_64-pc-windows-gnu -p morf-baseview --all-targets
+cargo clippy --target x86_64-pc-windows-gnu -p morf-baseview --all-targets -- -D warnings
+cargo build --target x86_64-pc-windows-gnu -p morf-baseview --examples
 cargo check --manifest-path vendor/moose-baseview/Cargo.toml --target x86_64-pc-windows-gnu --features opengl
-xvfb-run -a cargo run -p mui-baseview --example worker_close_probe
-xvfb-run -a cargo run -p mui-baseview --example native_editor
-MUI_RENDERER=cpu MUI_EXPECT_SOFTWARE=1 xvfb-run -a cargo run -p mui-baseview --example native_editor
-cargo run --profile perf -p mui-vello --features cpu,gpu-quad --example bench
+xvfb-run -a cargo run -p morf-baseview --example worker_close_probe
+xvfb-run -a cargo run -p morf-baseview --example native_editor
+MORF_RENDERER=cpu MORF_EXPECT_SOFTWARE=1 xvfb-run -a cargo run -p morf-baseview --example native_editor
+cargo run --profile perf -p morf-vello --features cpu,gpu-quad --example bench
 ```
 
 Run the same final benchmark on baseline `b8799856add3ee77714bb785d29d042ad78d56dc`
@@ -244,7 +244,7 @@ in the orchestrator's clean baseline worktree on the same adapter/scale. If one
 is not already available, use worktrunk (never copy a repo/target directory):
 
 ```sh
-wt switch -c validate/mui-editor-baseline --base b8799856add3ee77714bb785d29d042ad78d56dc --no-cd -x bash -- -c 'cargo run --profile perf -p mui-vello --features cpu,gpu-effects --example bench'
+wt switch -c validate/morf-editor-baseline --base b8799856add3ee77714bb785d29d042ad78d56dc --no-cd -x bash -- -c 'cargo run --profile perf -p morf-vello --features cpu,gpu-effects --example bench'
 ```
 
 Require all checks to pass, exact CPU partial/full pixel equivalence, bounded
@@ -256,13 +256,13 @@ Windows cross commands do not execute Windows binaries on Linux. On a **real
 Windows desktop** with MSVC available, also run:
 
 ```powershell
-cargo test -p mui-vello --features cpu,gpu-quad --lib
-cargo test -p mui-baseview --lib
-cargo clippy -p mui-baseview --all-targets -- -D warnings
-cargo run -p mui-baseview --example worker_close_probe
-cargo run -p mui-baseview --example native_editor
-$env:MUI_RENDERER='cpu'; $env:MUI_EXPECT_SOFTWARE='1'
-cargo run -p mui-baseview --example native_editor
+cargo test -p morf-vello --features cpu,gpu-quad --lib
+cargo test -p morf-baseview --lib
+cargo clippy -p morf-baseview --all-targets -- -D warnings
+cargo run -p morf-baseview --example worker_close_probe
+cargo run -p morf-baseview --example native_editor
+$env:MORF_RENDERER='cpu'; $env:MORF_EXPECT_SOFTWARE='1'
+cargo run -p morf-baseview --example native_editor
 ```
 
 Run the GNU-built `worker_close_probe.exe` and `native_editor.exe` on real Windows
@@ -298,7 +298,7 @@ automatic shared CPU/GPU damage. Windows uses offscreen targets plus dirty bitma
 blits; X11 uses damage-aware buffers and AppKit retains cropped bitmap layers.
 GPU sessions survive reopen, transient runtime faults recover, Vulkan is preferred
 on Windows, and DXC discovery supports GNU alongside MSVC. No application region
-invalidation is required. DirectComposition and the mui-host/mui-plugin extraction
+invalidation is required. DirectComposition and the morf-host/morf-plugin extraction
 remain separate migrations.
 
 ## Research references

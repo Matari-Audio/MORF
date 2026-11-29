@@ -47,8 +47,8 @@ print(json.dumps({'workspace_root': str(p), 'workspace_members': [root], 'packag
     def test_shipping_configuration_ignores_a_separate_nested_lockfile(self):
         nested = self.root / 'unused-tool'
         nested.mkdir()
-        (nested / 'Cargo.lock').write_text('version = 4\n[[package]]\nname="mui"\nversion="0.1.0"\n')
-        (nested / 'Cargo.toml').write_text('[package]\nname="historical"\nversion="0.1.0"\n[dependencies]\nmui = { git = "https://github.com/Matari-Audio/MUI", rev = "' + 'a' * 40 + '" }\n')
+        (nested / 'Cargo.lock').write_text('version = 4\n[[package]]\nname="morf"\nversion="0.1.0"\n')
+        (nested / 'Cargo.toml').write_text('[package]\nname="historical"\nversion="0.1.0"\n[dependencies]\nmui = { git = "https://github.com/Matari-Audio/MORF", rev = "' + 'a' * 40 + '" }\n')
         result = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr)
         broad = subprocess.run(['python3', str(HERE / 'check.py'), str(self.root)], text=True, capture_output=True)
@@ -94,7 +94,7 @@ class UpstreamRenderer(unittest.TestCase):
         from unittest.mock import patch
         from types import SimpleNamespace
         registry = 'registry+https://github.com/rust-lang/crates.io-index'
-        manifest = {'family': {'mui': {'repository': 'https://github.com/Matari-Audio/MUI', 'revision': 'b' * 40, 'packages': ['vello_cpu']}},
+        manifest = {'family': {'morf': {'repository': 'https://github.com/Matari-Audio/MORF', 'revision': 'b' * 40, 'packages': ['vello_cpu']}},
                     'upstream_coexistence': [{'package': 'vello_cpu', 'version': '0.0.9', 'parent': 'epaint'}]}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

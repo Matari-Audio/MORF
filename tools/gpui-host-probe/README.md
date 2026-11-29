@@ -1,4 +1,4 @@
-# MUI pixels in a native GPUI window
+# MORF pixels in a native GPUI window
 
 Source prototype, 2026-10-08. The hosted macOS run compiled and passed 19
 tests; editor/effects/material each completed the scripted image, gesture and
@@ -6,8 +6,8 @@ resize stages. **Validation of the shutdown-hook fix and native screenshot
 parity is pending.** No performance benefit has been established.
 
 This isolated package uses GPUI's stock native platform and public `RenderImage`
-API to display the complete output of MUI's existing Vello CPU renderer. It
-directly includes the existing `mui-preview/src/scenes.rs` gallery fixtures,
+API to display the complete output of MORF's existing Vello CPU renderer. It
+directly includes the existing `morf-preview/src/scenes.rs` gallery fixtures,
 so text, image fitting, clipping, gradients, shadows, material geometry and
 gesture behavior come from the same scene implementations as the gallery.
 The `material` selector includes the existing `material_welding.rs`
@@ -35,7 +35,7 @@ cargo run --release --locked --manifest-path tools/gpui-host-probe/Cargo.toml --
 Keep this experimental package's lockfile with measurement artifacts when comparing runs.
 GPUI is pinned to Zed revision
 `f1a10a5227a331e86bdb006301e1090a21d33e7a`. The package is its own workspace
-and adds no GPUI dependencies or default backend features to production MUI.
+and adds no GPUI dependencies or default backend features to production MORF.
 
 `--test-ui` or `--test-ui=<scene>` runs bounded scripted checks: the selected
 initial fixture, an ordered pointer gesture that must alter CPU pixels, an
@@ -45,10 +45,10 @@ The deadline requires a responsive native loop; the external collector must
 also enforce a process timeout for driver hangs. Synthetic scene input does
 not establish OS input, focus or IME correctness.
 
-Set `MUI_TEST_RESULTS` to a fresh results directory for flushed
-`gpui-events.jsonl` evidence. In Linux X11 CI, `MUI_TEST_CAPTURE=1` uses the
+Set `MORF_TEST_RESULTS` to a fresh results directory for flushed
+`gpui-events.jsonl` evidence. In Linux X11 CI, `MORF_TEST_CAPTURE=1` uses the
 existing collector's `capture-<case>.json`/`.ack` protocol at five milestones.
-The native window is titled `MUI tester`, and every stage is its entire client
+The native window is titled `MORF tester`, and every stage is its entire client
 pixel extent. Each request identifies a CPU reference PNG and its dimensions;
 the reference is saved before publishing the request. It retains premultiplied
 RGBA, so comparison uses opaque pixels (alpha exactly 255) and tolerates four
@@ -66,7 +66,7 @@ reference stayed fixed. The image-hold fix preserves the comparison tolerance;
 all five milestones still need a hosted rerun.
 
 Resize the editor at 100% and 200% display scale, including narrow/tall and
-wide/short windows. Compare native screenshots against the same MUI gallery
+wide/short windows. Compare native screenshots against the same MORF gallery
 fixtures. In `gestures`, drag the cutoff and gain, hold Shift for fine travel,
 right-click to reset, and drag a wave into a slot. Pointer button edges are
 queued and consumed in order, even when several arrive before a native redraw.
@@ -109,7 +109,7 @@ memory are additional. Log output also affects timings; use identical logging
 and release builds in the comparison.
 
 On Windows this exercises GPUI's D3D11 image renderer; on macOS its Metal image
-renderer; on Linux its wgpu backend. MUI's wgpu 30 types never cross into
+renderer; on Linux its wgpu backend. MORF's wgpu 30 types never cross into
 GPUI's wgpu 29 renderer: the only bridge is CPU pixels. This can investigate
 the native backend's behavior on older GPUs, but it still requires GPUI's GPU
 device and does not provide a GPU-free fallback.

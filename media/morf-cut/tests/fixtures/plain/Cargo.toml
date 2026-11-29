@@ -1,0 +1,14 @@
+# A plain MORF plugin editor that depends on MORF by git, as a plugin repo
+# does: morf-cut's generic adapter builds it against the local MORF tree
+# (tests/cli.rs), and this Cargo.lock must never change.
+[package]
+name = "fixture-plain"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/MORF" }
+ttf-inter = { version = "0.1", default-features = false, features = ["v"] }
+
+[workspace]

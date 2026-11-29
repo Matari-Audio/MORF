@@ -92,5 +92,5 @@ for case in fixture:
  delta=np.abs(actual-expected[:,2:]);maximum=int(delta.max());bad=int(np.any(delta>2,axis=1).sum())
  result={'degrees':case['degrees'],'segments':case['count'],'pixels':len(expected),'max_channel_error':maximum,'pixels_over_2':bad};results.append(result);print(json.dumps(result))
  assert bad==0,result
- if case['degrees']==30 and os.environ.get('MUI_GLES_CAPTURE'):Image.fromarray(image).save(os.environ['MUI_GLES_CAPTURE'])
+ if case['degrees']==30 and os.environ.get('MORF_GLES_CAPTURE'):Image.fromarray(image).save(os.environ['MORF_GLES_CAPTURE'])
 print(json.dumps({'render_cases':len(results),'sampled_pixels':sum(x['pixels'] for x in results),'max_channel_error':max(x['max_channel_error'] for x in results),'status':'PASS','scope':'GLES software rendering; NOT WGSL/Vello/phone'}))

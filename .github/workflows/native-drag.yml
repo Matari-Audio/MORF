@@ -10,7 +10,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - 'crates/mui-baseview/**'
+      - 'crates/morf-baseview/**'
       - 'vendor/moose-baseview/**'
       - 'vendor/xim-rs/**'
 
@@ -24,7 +24,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_BUILD_JOBS: 2
-  MUI_REPORTING_DISABLED: '1'
+  MORF_REPORTING_DISABLED: '1'
 
 jobs:
   adapter:
@@ -50,10 +50,10 @@ jobs:
           cache-key: native-drag-${{ runner.os }}
       - name: Native scheduling and gesture ownership
         run: cargo test --manifest-path vendor/moose-baseview/Cargo.toml --lib --locked drag::tests
-      - name: MUI queue, coherent scene, lifecycle and teardown
-        run: cargo test -p mui-baseview --lib --locked drag::tests
+      - name: MORF queue, coherent scene, lifecycle and teardown
+        run: cargo test -p morf-baseview --lib --locked drag::tests
       - name: Build the product adapter and native hooks
-        run: cargo build -p mui-baseview --lib --locked
+        run: cargo build -p morf-baseview --lib --locked
       - name: X11 recipient unit checks
         if: runner.os == 'Linux'
         run: cargo test --manifest-path vendor/moose-baseview/Cargo.toml --lib --locked platform::x11::drag_n_drop::tests
@@ -70,7 +70,7 @@ jobs:
         if: runner.os == 'Linux'
         run: >-
           env -u WAYLAND_DISPLAY xvfb-run -a -s '-screen 0 1280x1024x24 -noreset'
-          cargo test -p mui-baseview --locked --lib
+          cargo test -p morf-baseview --locked --lib
           native_cpu_fallback_presents_and_reopens -- --ignored --test-threads=1
       - name: AppKit destination-window to embedded-view coordinates
         if: runner.os == 'macOS'

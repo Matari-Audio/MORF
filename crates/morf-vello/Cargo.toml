@@ -1,0 +1,116 @@
+[package]
+name = "morf-vello"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Hidden integration-fixture hooks; absent from ordinary shipping builds.
+test-support = []
+reporting = ["dep:baseview", "dep:serde_json", "dep:sha2", "dep:ureq", "dep:hickory-resolver", "dep:tokio"]
+# The GPU renderer (`effects::GpuRenderer`, `host`): the instanced SDF quad
+# pass, with no compute shaders and no storage buffers. `vello_cpu` rasterises
+# glyph masks for its atlas and the frames the pass refuses.
+gpu-quad = ["cpu", "dep:pollster", "dep:morf-shaders"]
+# Also open devices through wgpu (`morf-hal`'s passthrough): media, wgpu-sharing plugins and
+# the web, which share the device with their own wgpu work.
+wgpu = ["morf-hal/wgpu"]
+# A CPU rasteriser: snapshot tests, thumbnails, hosts with no GPU.
+cpu = ["dep:vello_cpu", "dep:glifo"]
+# Rasterise on a rayon pool instead of one core. Off by default: a snapshot-
+# sized pixmap loses more to thread hand-off than it gains.
+cpu-threads = ["cpu", "vello_cpu/multithreading"]
+# Native CPU presentation, independent of GPU drivers (owned `morf-present`).
+software-window = ["cpu", "dep:raw-window-handle"]
+
+[dependencies]
+morf-present.workspace = true
+morf-shaders = { workspace = true, optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+morf-scene.workspace = true
+morf-weld.workspace = true
+morf-geometry.workspace = true
+rustc-hash.workspace = true
+# `host` opens and, after a loss, reopens a device from a frame callback.
+pollster = { workspace = true, optional = true }
+# `Glyph` is the one glyph type `vello_cpu` does not re-export, so it comes
+# straight from the crate it builds on.
+glifo = { version = "0.4", path = "../../vendor/glifo", default-features = false, optional = true }
+# kurbo and peniko reach us through vello_common so the types cannot version-skew.
+vello_common = { version = "0.3", default-features = false, features = ["std"] }
+# The GPU HAL: native Vulkan on Linux, wgpu (feature `wgpu`) elsewhere.
+morf-hal.workspace = true
+vello_cpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+morf-layout.workspace = true
+epaint_default_fonts.workspace = true
+morf-text.workspace = true
+ttf-inter.workspace = true
+png.workspace = true
+pollster.workspace = true
+morf.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# A/B runs through the wgpu passthrough (`--features wgpu`, MORF_HAL_BACKEND=wgpu)
+# need a wgpu backend to open.
+wgpu = { workspace = true, features = ["vulkan"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Pin only: safe nonblocking report cancellation requires keeping this native
+# image mapped if a network operation outlives the last editor. Never used on WASM.
+baseview = { package = "moose-baseview", path = "../../vendor/moose-baseview", optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+hickory-resolver = { version = "=0.26.3", default-features = false, features = ["system-config", "tokio"], optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time"], optional = true }
+# The joined resolver uses ureq's explicitly unversioned low-level API.
+ureq = { version = "=3.4.2", default-features = false, features = ["rustls"], optional = true }
+
+[[example]]
+name = "gpu_contract"
+required-features = ["gpu-quad"]
+
+[[example]]
+name = "headless"
+required-features = ["gpu-quad"]
+
+[[example]]
+name = "bench"
+required-features = ["gpu-quad"]
+
+[[example]]
+name = "quad_coverage"
+required-features = ["gpu-quad"]
+
+[[example]]
+name = "quad_bench"
+required-features = ["gpu-quad"]
+
+[lints]
+workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Browser wasm is single-threaded: wgpu's handles are Send/Sync there only with
+# this feature. The shared GPU session needs it to compile; spawning its
+# initializer fails on wasm and the caller takes the recorded failure path.
+wgpu = { workspace = true, features = ["fragile-send-sync-non-atomic-wasm"] }
+morf-hal = { workspace = true, features = ["wgpu"] }
+
+[target.'cfg(not(any(target_os = "linux", target_arch = "wasm32")))'.dependencies]
+# Native Metal and D3D11 backends live in morf-hal; wgpu stays enabled as the
+# interim default on macOS and Windows until OS-CI parity promotes them.
+morf-hal = { workspace = true, features = ["wgpu"] }
+
+[target.'cfg(all(windows, not(target_arch = "aarch64"), target_env = "msvc"))'.dependencies]
+# Not used directly: pins wgpu's static-dxc backend for every downstream lock.
+# 0.1.6's build script refuses its own (mutable) GitHub release and 0.1.5 is
+# yanked, so a fresh resolve breaks every Windows build. Unpin once upstream
+# publishes an immutable release.
+mach-dxcompiler-rs = { version = "=0.1.4", default-features = false }
+
+[[example]]
+name = "gpu_pixels"
+required-features = ["gpu-quad"]

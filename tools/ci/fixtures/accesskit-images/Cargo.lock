@@ -70,14 +70,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
-name = "mui-accesskit-image-a"
+name = "morf-accesskit-image-a"
 version = "0.0.0"
 dependencies = [
  "accesskit_macos",
 ]
 
 [[package]]
-name = "mui-accesskit-image-b"
+name = "morf-accesskit-image-b"
 version = "0.0.0"
 dependencies = [
  "accesskit_macos",

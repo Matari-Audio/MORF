@@ -1,4 +1,4 @@
-import init, { render } from './pkg/mui_playground.js';
+import init, { render } from './pkg/morf_playground.js';
 const ready = init();
 self.onmessage = async ({data: {id, source}}) => {
   try {

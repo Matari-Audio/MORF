@@ -1,27 +1,27 @@
 [workspace]
 members = [
-  "crates/mui-geometry",
-  "crates/mui-weld",
-  "crates/mui-style",
-  "crates/mui-layout",
-  "crates/mui-scene",
-  "crates/mui",
-  "crates/mui-headless",
-  "crates/mui-playground",
-  "crates/mui-text",
-  "crates/mui-present",
-  "crates/mui-hal",
-  "crates/mui-shaders",
-  "crates/mui-vello",
-  "crates/mui-baseview",
-  "crates/mui-input",
-  "crates/mui-access",
-  "crates/mui-native-dialog",
-  "crates/mui-symbols",
+  "crates/morf-geometry",
+  "crates/morf-weld",
+  "crates/morf-style",
+  "crates/morf-layout",
+  "crates/morf-scene",
+  "crates/morf",
+  "crates/morf-headless",
+  "crates/morf-playground",
+  "crates/morf-text",
+  "crates/morf-present",
+  "crates/morf-hal",
+  "crates/morf-shaders",
+  "crates/morf-vello",
+  "crates/morf-baseview",
+  "crates/morf-input",
+  "crates/morf-access",
+  "crates/morf-native-dialog",
+  "crates/morf-symbols",
 ]
-exclude = ["crates/mui-preview", "vendor/moose-baseview", "vendor/xim-rs", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/vello_cpu", "vendor/glifo"]
+exclude = ["crates/morf-preview", "vendor/moose-baseview", "vendor/xim-rs", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/vello_cpu", "vendor/glifo"]
 resolver = "2"
-# The trailer/film crates (mui-stage, mui-reel, mui-motion-bridge) live in
+# The trailer/film crates (morf-stage, morf-reel, morf-motion-bridge) live in
 # media/, their own workspace: `cargo test --manifest-path media/Cargo.toml`.
 
 [workspace.package]
@@ -32,24 +32,24 @@ license = "MIT"
 
 [workspace.dependencies]
 # Internal crates.
-mui = { path = "crates/mui" }
-mui-access = { path = "crates/mui-access" }
-mui-native-dialog = { path = "crates/mui-native-dialog" }
-mui-baseview = { path = "crates/mui-baseview" }
-mui-geometry = { path = "crates/mui-geometry" }
-mui-headless = { path = "crates/mui-headless" }
-mui-input = { path = "crates/mui-input" }
-mui-layout = { path = "crates/mui-layout" }
-mui-playground = { path = "crates/mui-playground" }
-mui-present = { path = "crates/mui-present" }
-mui-hal = { path = "crates/mui-hal" }
-mui-scene = { path = "crates/mui-scene" }
-mui-shaders = { path = "crates/mui-shaders" }
-mui-style = { path = "crates/mui-style" }
-mui-symbols = { path = "crates/mui-symbols" }
-mui-text = { path = "crates/mui-text" }
-mui-vello = { path = "crates/mui-vello" }
-mui-weld = { path = "crates/mui-weld" }
+morf = { path = "crates/morf" }
+morf-access = { path = "crates/morf-access" }
+morf-native-dialog = { path = "crates/morf-native-dialog" }
+morf-baseview = { path = "crates/morf-baseview" }
+morf-geometry = { path = "crates/morf-geometry" }
+morf-headless = { path = "crates/morf-headless" }
+morf-input = { path = "crates/morf-input" }
+morf-layout = { path = "crates/morf-layout" }
+morf-playground = { path = "crates/morf-playground" }
+morf-present = { path = "crates/morf-present" }
+morf-hal = { path = "crates/morf-hal" }
+morf-scene = { path = "crates/morf-scene" }
+morf-shaders = { path = "crates/morf-shaders" }
+morf-style = { path = "crates/morf-style" }
+morf-symbols = { path = "crates/morf-symbols" }
+morf-text = { path = "crates/morf-text" }
+morf-vello = { path = "crates/morf-vello" }
+morf-weld = { path = "crates/morf-weld" }
 
 # External versions shared by two or more members. Members add features;
 # wgpu picks no backend here, the host that owns the device does.
@@ -114,7 +114,7 @@ strip = "symbols"
 
 # Release also unwinds: the default bundle build must protect its host.
 # Keep the plugin profile as an explicit, compatible shipping command.
-# mui-baseview enforces unwind even in downstream workspaces.
+# morf-baseview enforces unwind even in downstream workspaces.
 [profile.plugin]
 inherits = "release"
 panic = "unwind"

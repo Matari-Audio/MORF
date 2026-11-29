@@ -1,0 +1,25 @@
+[package]
+name = "morf-style"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Theme data for MORF: Oklch colours, palettes, roles, fills, gradients, shadows and the Style a node paints by."
+
+[dependencies]
+# Shared vector primitives; the renderer uses the same version via vello_common.
+kurbo = "0.13.1"
+peniko = "0.6.1"
+# The renderer reaches us through the same crate, so colour types cannot
+# version-skew with what vello paints. No transitive dependencies of its own.
+color.workspace = true
+# Only for CornerStyle.
+morf-geometry.workspace = true
+# Only for the spacing vocabulary a shell's thickness is stated in; the
+# solver does not depend on style, so no cycle.
+morf-layout.workspace = true
+# Only for the theme's icon font.
+morf-text.workspace = true
+
+[lints]
+workspace = true

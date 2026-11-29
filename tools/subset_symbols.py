@@ -3,7 +3,7 @@
 
     python3 tools/subset_symbols.py FONT OUT NAME_OR_DIR...
 
-FONT is a Material Symbols variable font (crates/mui-symbols/fonts/), OUT the
+FONT is a Material Symbols variable font (crates/morf-symbols/fonts/), OUT the
 subset to write. Each remaining argument is a symbol name (`home`) or a
 directory scanned for `sym::NAME` in .rs files. Names map to codepoints via
 the `.codepoints` file next to FONT (or `--codepoints PATH`). Every axis

@@ -1,7 +1,7 @@
 ---
 status: in-progress
-project: mui
-owner: mui-merge-verb
+project: morf
+owner: morf-merge-verb
 created: 2026-11-29
 updated: 2026-11-29
 proof_scope: internal
@@ -10,7 +10,7 @@ proof_scope: internal
 # One verb for shape merging: `.weld()`
 
 ## Why
-MUI had two public ways to make children one shape. `.union(fill)` builds
+MORF had two public ways to make children one shape. `.union(fill)` builds
 one exact outline: a boolean union, then fillets. `.weld(Weld)` blends paint
 across the seams through a distance field. They overlapped, they read like
 two ideas, and `Weld` exposed an engine struct (`Channel`, presets, raw
@@ -52,7 +52,7 @@ Three ways, one palette step:
 
 ## Removed
 `Material::union`, `Styled::weld(Weld)`, `Styled::unwelded`, the `weld!`
-macro, and `Weld`, `WeldChannel` from the prelude. `mui-weld` keeps `Weld` as
+macro, and `Weld`, `WeldChannel` from the prelude. `morf-weld` keeps `Weld` as
 its engine type, re-exported at the crate root.
 
 ## Acceptance
@@ -67,9 +67,9 @@ its engine type, re-exported at the crate root.
 
 | Check | Tier | Target / OS | Exact Command | Pass Criterion | Status / Observed Evidence |
 |---|---|---|---|---|---|
-| Spec proof gate | Doc | any | `python3 tools/check-spec-proof.py frameworks/mui/docs/specs/merge-verb.md` | Exit 0, zero proof errors | PASS (2026-11-29, linux-x86_64) |
-| MUI workspace tests | Compile/ABI | linux-x86_64 | `build-slot cargo test --workspace` (frameworks/mui) | Zero failures except the known `presents_to_an_x11_window` flake | PASS (2026-11-29, linux-x86_64) |
-| Weld acceptance tests | Validator/Runtime | linux-x86_64 | `build-slot cargo test -p mui-scene --test material_welding` | `a_welded_pair_is_one_shape_painted_once`, `an_apart_child_stays_out_of_the_weld`, `lift_steps_from_what_it_sits_on` pass | PASS (2026-11-29, linux-x86_64) |
+| Spec proof gate | Doc | any | `python3 tools/check-spec-proof.py frameworks/morf/docs/specs/merge-verb.md` | Exit 0, zero proof errors | PASS (2026-11-29, linux-x86_64) |
+| MORF workspace tests | Compile/ABI | linux-x86_64 | `build-slot cargo test --workspace` (frameworks/morf) | Zero failures except the known `presents_to_an_x11_window` flake | PASS (2026-11-29, linux-x86_64) |
+| Weld acceptance tests | Validator/Runtime | linux-x86_64 | `build-slot cargo test -p morf-scene --test material_welding` | `a_welded_pair_is_one_shape_painted_once`, `an_apart_child_stays_out_of_the_weld`, `lift_steps_from_what_it_sits_on` pass | PASS (2026-11-29, linux-x86_64) |
 | Callers migrated | Compile/ABI | linux-x86_64 | `BUILD_SLOT_NO_BLAZE=1 build-slot cargo check -p kurv-editor` / `-p buffr-editor` / `-p kontra-ui` | Exit 0 | PASS (2026-11-29, linux-x86_64) |
 
 ## Unverified Boundaries & Promotion Gate
@@ -77,4 +77,4 @@ its engine type, re-exported at the crate root.
 None — all verification tiers execute on the current host.
 
 ## Non-goals
-Changing the union, fillet or weld engines. Renaming the `mui-weld` crate.
+Changing the union, fillet or weld engines. Renaming the `morf-weld` crate.

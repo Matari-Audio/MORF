@@ -1,0 +1,15 @@
+[package]
+name = "morf-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrayvec = "0.7"
+# Hot maps keyed by addresses and hashes, not attacker input.
+rustc-hash.workspace = true
+smallvec = "1.16"
+
+[lints]
+workspace = true

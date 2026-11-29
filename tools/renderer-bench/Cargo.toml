@@ -1,10 +1,10 @@
 [package]
-name = "mui-renderer-bench"
+name = "morf-renderer-bench"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Keep experimental engines out of MUI's production dependency graph.
+# Keep experimental engines out of MORF's production dependency graph.
 [workspace]
 
 [features]

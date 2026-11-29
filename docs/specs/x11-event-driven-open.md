@@ -1,6 +1,6 @@
 ---
 status: in-progress
-project: frameworks/mui
+project: frameworks/morf
 owner: claude-opus-5-5
 created: 2026-11-25
 updated: 2026-11-25
@@ -19,7 +19,7 @@ evidence_freshness_days: 180
   build failed the open and the editor was abandoned. Every other host call
   (`show`, `hide`, `resize`, `set_parent`, title, scale) was an RPC with a
   50 ms `REQUEST_TIMEOUT`: the same bug, smaller window.
-- **Stopgap superseded:** public MUI#193 raised the open deadline to 5 s and
+- **Stopgap superseded:** public MORF#193 raised the open deadline to 5 s and
   let `show()` tolerate a timeout. Any deadline can be missed under load.
 - **Goal:** the host call does only what has to be synchronous (start the
   worker and publish answers the host reads back), then returns. Window
@@ -43,7 +43,7 @@ evidence_freshness_days: 180
   before the window is ready apply when the event loop starts.
 - Worker failures (X window creation, handler build, panic, run error) go
   to `final_error`, are logged (`error!`), turn `is_open()` false, and are
-  returned by the next request and by `run_until_closed`. mui logs a failed
+  returned by the next request and by `run_until_closed`. morf logs a failed
   `show()` through `View::log`.
 - Stop handshake: the host's stop and the worker's loop-signal publish both
   take `host_stopped`, so a stop before the signal exists is never lost; a
@@ -66,7 +66,7 @@ evidence_freshness_days: 180
    (`requested_size_is_answered_before_the_window_exists`).
 4. A 2 s handler build: open, show and resize return in < 100 ms; the window
    becomes ready; the queued show maps it and the queued resize sizes it
-   (`native_slow_build_opens_at_once_and_applies_queued_requests`, MUI#193's
+   (`native_slow_build_opens_at_once_and_applies_queued_requests`, MORF#193's
    regression intent).
 5. Close during a 2 s build: embedded close returns once the build ends,
    frees the handler on the worker and leaves no child under the parent;
@@ -78,12 +78,12 @@ evidence_freshness_days: 180
 
 - The Wayland layer backend (`platform/layer.rs`): covered by
   [wayland-event-driven-open.md](wayland-event-driven-open.md).
-- mui-baseview's render worker idle tick (`native_worker.rs`) is not a host
+- morf-baseview's render worker idle tick (`native_worker.rs`) is not a host
   path.
 
 ## Verification Matrix
 
-All commands run in `frameworks/mui/vendor/moose-baseview` unless stated.
+All commands run in `frameworks/morf/vendor/moose-baseview` unless stated.
 
 | Check | Tier | Target / OS | Exact Command | Pass Criterion | Status / Observed Evidence |
 |---|---|---|---|---|---|
@@ -91,7 +91,7 @@ All commands run in `frameworks/mui/vendor/moose-baseview` unless stated.
 | Unit tests | Validator/Runtime | linux-x86_64 | `nice -n 19 build-slot cargo test --features opengl --lib` | all pass | PASS (2026-11-25, local CachyOS, PR #295: 70 passed) |
 | Native X11 lifecycle, incl. 2 s slow-build open and close-during-build | Validator/Runtime | linux-x86_64 | `xvfb-run -a nice -n 19 build-slot cargo test --features opengl --lib -- --ignored --test-threads=1 platform::x11` | 15/15; open/show/resize < 100 ms during a 2 s build; queued show maps at 80x48; nothing left under the parent after close | PASS (2026-11-25, local CachyOS, PR #295: 15/15 in 4 runs, one with all cores saturated) |
 | Clippy | Compile/ABI | linux-x86_64 | `nice -n 19 build-slot cargo clippy --all-targets --features opengl -- -D warnings` | clean | PASS (2026-11-25, local CachyOS, PR #295) |
-| moose editor lifecycle | Validator/Runtime | linux-x86_64 | `nice -n 19 build-slot cargo test -p moose-mui` (in `frameworks/moose`) | all pass | PASS (2026-11-25, local CachyOS, PR #295) |
+| moose editor lifecycle | Validator/Runtime | linux-x86_64 | `nice -n 19 build-slot cargo test -p moose-morf` (in `frameworks/moose`) | all pass | PASS (2026-11-25, local CachyOS, PR #295) |
 | Busy machine in a real DAW | Hardware/OS-CI | Ubuntu 26.04 + REAPER | user opens the editor while REAPER restores a session | editor never opens blank | PENDING_OS_CI (ubuntu-reaper) |
 
 ## Unverified Boundaries & Promotion Gate

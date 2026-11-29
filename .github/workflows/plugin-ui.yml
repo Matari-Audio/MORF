@@ -12,8 +12,8 @@ on:
         description: Relative path to the .vst3 bundle inside the artifact
         required: true
         type: string
-      require-mui-diagnostics:
-        description: Require a successful MUI first-frame record (needs instrumented MUI)
+      require-morf-diagnostics:
+        description: Require a successful MORF first-frame record (needs instrumented MORF)
         default: false
         type: boolean
 
@@ -34,14 +34,14 @@ jobs:
           - {renderer: cpu, backend: vulkan}
     env:
       WGPU_BACKEND: ${{ matrix.backend }}
-      MUI_RENDERER: ${{ matrix.renderer }}
+      MORF_RENDERER: ${{ matrix.renderer }}
       LIBGL_ALWAYS_SOFTWARE: "1"
       GALLIUM_DRIVER: llvmpipe
-      MUI_DIAGNOSTICS_DIR: ${{ github.workspace }}/ui-results/${{ matrix.renderer }}-${{ matrix.backend }}/mui
-      MUI_REPORTING_DISABLED: "1"
+      MORF_DIAGNOSTICS_DIR: ${{ github.workspace }}/ui-results/${{ matrix.renderer }}-${{ matrix.backend }}/morf
+      MORF_REPORTING_DISABLED: "1"
       RESULTS: ${{ github.workspace }}/ui-results/${{ matrix.renderer }}-${{ matrix.backend }}
       PLUGIN_PATH: ${{ inputs.plugin-path }}
-      REQUIRE_MUI_DIAGNOSTICS: ${{ inputs.require-mui-diagnostics }}
+      REQUIRE_MORF_DIAGNOSTICS: ${{ inputs.require-morf-diagnostics }}
     steps:
       - name: Install virtual display and software graphics
         run: |
@@ -71,7 +71,7 @@ jobs:
             exit 1
           fi
           export PLUGIN_UNDER_TEST="$plugin"
-          mkdir -p "$RESULTS" "$MUI_DIAGNOSTICS_DIR"
+          mkdir -p "$RESULTS" "$MORF_DIAGNOSTICS_DIR"
           # Force Mesa lavapipe rather than silently selecting another Vulkan ICD.
           VK_ICD_FILENAMES=$(dpkg -L mesa-vulkan-drivers | rg '/lvp_icd[^/]*\.json$' | head -n 1)
           test -f "$VK_ICD_FILENAMES"
@@ -94,14 +94,14 @@ jobs:
           # pluginval also passes plugins reporting hasEditor=false: reject that skip.
           rg -q 'Time taken to open editor \(cold\):' "$RESULTS/pluginval.log"
           test -s "$RESULTS/screen.mp4"
-          if [[ "$REQUIRE_MUI_DIAGNOSTICS" == true ]]; then
-            if [[ "$MUI_RENDERER" == cpu ]]; then
-              rg -q 'mui-baseview/cpu_frame_presented' "$MUI_DIAGNOSTICS_DIR"
+          if [[ "$REQUIRE_MORF_DIAGNOSTICS" == true ]]; then
+            if [[ "$MORF_RENDERER" == cpu ]]; then
+              rg -q 'morf-baseview/cpu_frame_presented' "$MORF_DIAGNOSTICS_DIR"
             else
-              rg -q 'mui-vello/frame_presented' "$MUI_DIAGNOSTICS_DIR"
+              rg -q 'morf-vello/frame_presented' "$MORF_DIAGNOSTICS_DIR"
             fi
-            if rg --glob '*.log' -n 'ERROR ' "$MUI_DIAGNOSTICS_DIR"; then
-              echo '::error::MUI recorded a graphics or window failure'
+            if rg --glob '*.log' -n 'ERROR ' "$MORF_DIAGNOSTICS_DIR"; then
+              echo '::error::MORF recorded a graphics or window failure'
               exit 1
             fi
           fi

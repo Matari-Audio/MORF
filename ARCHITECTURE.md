@@ -3,7 +3,7 @@
 ```text
 Input (pointer with its Buttons and Mods, wheel, keys, text)
    |
-   v  mui::Ui::frame        gestures + springs -> state mixed into fills
+   v  morf::Ui::frame        gestures + springs -> state mixed into fills
    |                        one capture per button, with the modifiers at the
    |                        press and now (Shift is the fine drag), the travel
    |                        since the press and the axis it favours,
@@ -39,13 +39,13 @@ Input (pointer with its Buttons and Mods, wheel, keys, text)
    |                        pulled through springs keyed on its id, so the
    |                        tree the walk sees is already the interpolated
    |                        one. A new target retargets; nothing restarts.
-   |                        ui.tween does the same for a number MUI cannot see.
+   |                        ui.tween does the same for a number MORF cannot see.
    v
 El tree  (row! / col! / stack! / grid! / fits!, Paints fills, presets merged
    |      per field, .on(State, ..) looks, roles, shells, unions, welds, carves,
    |      canvas draws, .scroll() / .clip() / .float() / .pin(..))
    |
-   v  mui-layout            intrinsic flex solve, frames in tree order; a
+   v  morf-layout            intrinsic flex solve, frames in tree order; a
    |                        squeezed item is re-measured at its dealt share.
    |                        A `fits` node picks its candidate in that same
    |                        pass, and a `Pin` costs one more arrange over the
@@ -56,7 +56,7 @@ El tree  (row! / col! / stack! / grid! / fits!, Paints fills, presets merged
    |                        floor comes back as Layout::min_size, which is
    |                        the smallest window a host may offer
    |
-   v  mui-scene walk         per node, in z-order:
+   v  morf-scene walk         per node, in z-order:
    |     plain  -> RoundedRect(frame, radius)              a radius may be a
    |               theme token (selector / field / box); a squircle corner
    |               rewrites the rounded rect's arcs as cubics and gives up
@@ -65,7 +65,7 @@ El tree  (row! / col! / stack! / grid! / fits!, Paints fills, presets merged
    |     carve  -> boolean(outline, a .cut/.keep child's shape, Difference |
    |               Intersection); the child is placed by layout and never paints
    |     shell  -> inset(previous outline, d)        exact or parallel offset
-   |     text   -> shaped run the Resolver keeps      mui-text, kept across frames
+   |     text   -> shaped run the Resolver keeps      morf-text, kept across frames
    |               wrapped to the room its parent has, one Painted a line,
    |               keyed on (string, size, weight) and carrying the face's
    |               normalized coords so the renderer draws the instance that
@@ -99,17 +99,17 @@ El tree  (row! / col! / stack! / grid! / fits!, Paints fills, presets merged
    |                        surfaces: frame + path + clip + cursor + tip +
    |                        semantics, in paint order, with their keys
    |
-   +--> mui-input Hit       the same paths, pushed in paint order with their
+   +--> morf-input Hit       the same paths, pushed in paint order with their
    |                        clip rect, so nothing responds where nothing is
    |                        drawn -- a canvas's tagged paths in place of its
    |                        outline, a disabled surface not at all
    |
-   +--> mui-access          the same surfaces, each with the role and label it
+   +--> morf-access          the same surfaces, each with the role and label it
    |                        declared, as an accesskit::TreeUpdate for the
    |                        host's adapter; a disabled one says so and offers
    |                        no Focus action
    |
-   +--> mui-vello quad      GpuRenderer (wgpu 30): the list walked straight into
+   +--> morf-vello quad      GpuRenderer (wgpu 30): the list walked straight into
    |                        instances of one SDF quad pipeline (rects, strokes,
    |                        gradients, analytic shadows, clips, glyph-atlas
    |                        text, images, paths from a data texture), drawn into
@@ -128,7 +128,7 @@ El tree  (row! / col! / stack! / grid! / fits!, Paints fills, presets merged
    |                        `EffectStats::cpu_fallback` and counted in
    |                        `GpuRenderer::fallback`.
    |
-   v  mui-vello paint       Canvas: Cpu { ctx, resources, cache } over
+   v  morf-vello paint       Canvas: Cpu { ctx, resources, cache } over
                             vello_cpu (CPU hosts, snapshots, the GPU's
                             refused frames and debug overlays).
                             Fill / stroke / blurred rect / push_clip / pop_clip
@@ -146,8 +146,8 @@ paths and clips on the same device grid or none of them.
 
 ### The scale contract
 
-A host hands MUI a device scale (`Ui::scale`, `SceneSpec::device_scale`) and a
-size in *logical* units. Three rules follow, and `crates/mui/examples/snapshot.rs`
+A host hands MORF a device scale (`Ui::scale`, `SceneSpec::device_scale`) and a
+size in *logical* units. Three rules follow, and `crates/morf/examples/snapshot.rs`
 renders the gallery at 1x, 1.5x and 2x to hold them:
 
 1. **Layout is scale-free.** Every length -- `gap`, `pad`, a font size, a knob's
@@ -195,9 +195,9 @@ gesture; a `.union` joins sharp frames before it
 fillets; a clip is a layer pair in the paint list, not a state flag, so a
 renderer that ignores it still draws something sane; a float keeps its
 declaration slot in frame order but its paint slot at the end. Everything
-above the paint list is renderer-independent and wasm-clean; `mui-baseview`
+above the paint list is renderer-independent and wasm-clean; `morf-baseview`
 (over `vendor/moose-baseview`) owns native windowing for both embedded plugin
-editors and standalone apps (`mui-preview`).
+editors and standalone apps (`morf-preview`).
 
 ## Crates
 
@@ -205,41 +205,41 @@ The pipeline above is cut into crates along the same lines. Every edge points
 down; nothing below knows what is above it.
 
 ```text
-mui-preview          standalone gallery over mui-baseview (`moose-baseview`)
-mui-baseview         owned native windowing (X11, native Wayland xdg_toplevel,
+morf-preview          standalone gallery over morf-baseview (`moose-baseview`)
+morf-baseview         owned native windowing (X11, native Wayland xdg_toplevel,
    |                 Win32, macOS Cocoa), direct AccessKit, GPU/CPU presentation,
-   |                 push-driven 0 Hz idle runtime; embedded DAW hosts (`moose-mui`)
-   |                 and standalone apps (`mui-preview`) share this layer
+   |                 push-driven 0 Hz idle runtime; embedded DAW hosts (`moose-morf`)
+   |                 and standalone apps (`morf-preview`) share this layer
    v
-mui                  Ui runtime, Frame, Edit, prelude, re-exports, and
-   |                 the controls and presets (`mui::widgets`), which
+morf                  Ui runtime, Frame, Edit, prelude, re-exports, and
+   |                 the controls and presets (`morf::widgets`), which
    |                 read last frame's state straight off `&mut Ui`
-   +--> mui-vello    4-pass instanced SDF quad + analytic weld GPU renderer,
-   |                 CPU `vello_cpu` reference/fallback, Cache     +--> mui-access
-   +--> mui-input    hit testing, gestures (over mui-vello's paths)
+   +--> morf-vello    4-pass instanced SDF quad + analytic weld GPU renderer,
+   |                 CPU `vello_cpu` reference/fallback, Cache     +--> morf-access
+   +--> morf-input    hit testing, gestures (over morf-vello's paths)
    |
    v
-mui-scene            El DSL, Styled/Paints, Theme resolution, the scene walk
+morf-scene            El DSL, Styled/Paints, Theme resolution, the scene walk
    |
-   +--> mui-weld     material welds: plates' paint blended, baked or on the GPU
-   +--> mui-style    colours, roles, fills, shadows, Style, Theme (+ color)
-   +--> mui-motion   Spring, curve (std only)
-   +--> mui-text     glyph and string outlines
-   +--> mui-layout   the flex solve and the Spacing scale
-   +--> mui-geometry Booleans, fillets, offsets over kurbo's Point/Rect/Affine
+   +--> morf-weld     material welds: plates' paint blended, baked or on the GPU
+   +--> morf-style    colours, roles, fills, shadows, Style, Theme (+ color)
+   +--> morf-motion   Spring, curve (std only)
+   +--> morf-text     glyph and string outlines
+   +--> morf-layout   the flex solve and the Spacing scale
+   +--> morf-geometry Booleans, fillets, offsets over kurbo's Point/Rect/Affine
 ```
 
-`Spacing`/`SpacingScale` live in `mui-layout`, which resolves them;
-`mui-style` (a shell's thickness, a theme's scale) depends on it for them, and
+`Spacing`/`SpacingScale` live in `morf-layout`, which resolves them;
+`morf-style` (a shell's thickness, a theme's scale) depends on it for them, and
 the solver knows nothing of style, so the edge points one way.
-`mui-playground` is the browser playground's DSL, straight over `mui-scene` and
-`mui-vello`.
+`morf-playground` is the browser playground's DSL, straight over `morf-scene` and
+`morf-vello`.
 
-The GPU renderer is the 4-pass instanced SDF quad pass (`mui-vello::quad`,
+The GPU renderer is the 4-pass instanced SDF quad pass (`morf-vello::quad`,
 feature `gpu-quad`) plus analytic welds (`effects::GpuRenderer`).
-`mui-shaders` lowers the pipeline's WGSL to SPIR-V, MSL and HLSL during
+`morf-shaders` lowers the pipeline's WGSL to SPIR-V, MSL and HLSL during
 the build. `vendor/vello_cpu` is the dirty-rect CPU renderer and pixel
-reference. `mui-present` uploads its pixels through native bitmap presenters
+reference. `morf-present` uploads its pixels through native bitmap presenters
 on each desktop OS. GPU adapter selection rejects all
 `wgpu::DeviceType::Cpu` adapters (Windows DX12 WARP, Linux Vulkan
 Lavapipe/SwiftShader, GL llvmpipe) so broken or software-only GPU drivers fall
@@ -254,23 +254,23 @@ Nothing in the root workspace depends on them, and a plugin build never
 compiles them. `media/MOVED.md` lists their old paths.
 
 ```text
-media/mui-reel            scripted, deterministic takes of a real editor
-   |                      (over mui with `cpu`): video, audio, track, handoffs
-   +--> media/mui-stage   GPU trailer stage: layers on lit 3D slabs, post
-                          (over mui-vello `gpu-quad`; wgpu backends on
+media/morf-reel            scripted, deterministic takes of a real editor
+   |                      (over morf with `cpu`): video, audio, track, handoffs
+   +--> media/morf-stage   GPU trailer stage: layers on lit 3D slabs, post
+                          (over morf-vello `gpu-quad`; wgpu backends on
                           its default `backends` feature)
-media/mui-motion-bridge   a live editor as browser-transformable surfaces,
-                          for `tools/film` (over mui, mui-vello `cpu`)
-media/mui-cut             keyframe motion editor: a *.cut.json project, a pure
+media/morf-motion-bridge   a live editor as browser-transformable surfaces,
+                          for `tools/film` (over morf, morf-vello `cpu`)
+media/morf-cut             keyframe motion editor: a *.cut.json project, a pure
                           evaluator, a render/still CLI and a WASM web editor
-                          (over mui-scene, mui-vello `cpu`; mui-reel's shutter)
+                          (over morf-scene, morf-vello `cpu`; morf-reel's shutter)
 ```
 
-`tools/film` is the JS/Python film pipeline driving `mui-motion-bridge`; it is
-unrelated to the `mui-motion` spring crate.
+`tools/film` is the JS/Python film pipeline driving `morf-motion-bridge`; it is
+unrelated to the `morf-motion` spring crate.
 
-`mui-baseview` is MUI's single owned native window host (over
+`morf-baseview` is MORF's single owned native window host (over
 `vendor/moose-baseview`): it knows no plugin framework and serves both embedded
-DAW editors (through `moose-mui` in `frameworks/moose`) and standalone top-level
-apps (`mui-baseview::run`, `mui-baseview::standalone`, `mui-preview`). Legacy
-`mui-truce`, `mui-winit`, `accesskit_winit`, and the `winit` fork are retired.
+DAW editors (through `moose-morf` in `frameworks/moose`) and standalone top-level
+apps (`morf-baseview::run`, `morf-baseview::standalone`, `morf-preview`). Legacy
+`morf-truce`, `morf-winit`, `accesskit_winit`, and the `winit` fork are retired.

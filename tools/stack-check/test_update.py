@@ -9,7 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 OLD = 'a' * 40
 STACK = tomllib.loads((HERE / 'stack.toml').read_text())
-NEW = STACK['family']['mui']['revision']
+NEW = STACK['family']['morf']['revision']
 MOOSE = STACK['family']['moose']['revision']
 
 class Update(unittest.TestCase):
@@ -27,7 +27,7 @@ print(json.dumps({'workspace_root': str(root), 'workspace_members': ['app'], 'pa
 """)
         cargo.chmod(0o755)
         subprocess.run(['git', 'init', '-q', '-b', 'fixture', str(self.root)], check=True)
-        (self.root / 'Cargo.toml').write_text('''[package]\nname = "example"\nversion = "0.1.0"\n[target.'cfg(unix)'.dev-dependencies]\nrenamed = { package = "mui", git = "https://github.com/Matari-Audio/MUI", rev = "''' + OLD + '''", optional = true, default-features = false, features = ["x"] }\n''')
+        (self.root / 'Cargo.toml').write_text('''[package]\nname = "example"\nversion = "0.1.0"\n[target.'cfg(unix)'.dev-dependencies]\nrenamed = { package = "morf", git = "https://github.com/Matari-Audio/MORF", rev = "''' + OLD + '''", optional = true, default-features = false, features = ["x"] }\n''')
         (self.root / 'Cargo.lock').write_text('version = 3\n')
         subprocess.run(['git', '-C', str(self.root), 'add', '.'], check=True)
         subprocess.run(['git', '-C', str(self.root), '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'fixture'], check=True)
@@ -72,7 +72,7 @@ print(json.dumps({'workspace_root': str(root), 'workspace_members': ['app'], 'pa
 
     def test_dirty_tree_and_local_patch_leave_files_unchanged(self):
         path = self.root / 'Cargo.toml'
-        path.write_text(path.read_text() + '\n[patch.crates-io]\nmui = { path = "vendor/mui" }\n')
+        path.write_text(path.read_text() + '\n[patch.crates-io]\nmui = { path = "vendor/morf" }\n')
         before = path.read_bytes()
         self.assertNotEqual(self.run_cli('--apply').returncode, 0)
         self.assertNotEqual(self.run_cli().returncode, 0)
@@ -83,7 +83,7 @@ print(json.dumps({'workspace_root': str(root), 'workspace_members': ['app'], 'pa
 [[package]]
 name = "moose-baseview"
 version = "0.1.0"
-source = "git+https://github.com/Matari-Audio/MUI?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+source = "git+https://github.com/Matari-Audio/MORF?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 [[package]]
 name = "moose-baseview"
 version = "0.1.0"
@@ -102,7 +102,7 @@ source = "git+https://github.com/Matari-Audio/moose?rev=bbbbbbbbbbbbbbbbbbbbbbbb
         manifest = historical / 'Cargo.toml'
         manifest.write_text((self.root / 'Cargo.toml').read_text())
         lock = historical / 'Cargo.lock'
-        lock.write_text('version = 3\n[[package]]\nname = "mui"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n')
+        lock.write_text('version = 3\n[[package]]\nname = "morf"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n')
         before = manifest.read_bytes(), lock.read_bytes()
         subprocess.run(['git', '-C', str(self.root), 'add', '.'], check=True)
         subprocess.run(['git', '-C', str(self.root), '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'history'], check=True)

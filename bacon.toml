@@ -2,7 +2,7 @@ default_job = "preview"
 
 # `bacon` — rebuild and relaunch the gallery on every save.
 [jobs.preview]
-command = ["cargo", "run", "-p", "mui-preview", "--color", "always"]
+command = ["cargo", "run", "-p", "morf-preview", "--color", "always"]
 need_stdout = true
 allow_warnings = true
 background = false

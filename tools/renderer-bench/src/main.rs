@@ -196,7 +196,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     ensure!(
         args.len() == 5,
-        "usage: mui-renderer-bench RENDERER controls|vectors SCALE OUTPUT_DIR"
+        "usage: morf-renderer-bench RENDERER controls|vectors SCALE OUTPUT_DIR"
     );
     let name = &args[1];
     let workload = &args[2];

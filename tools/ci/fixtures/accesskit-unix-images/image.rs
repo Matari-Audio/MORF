@@ -16,7 +16,7 @@ struct Deactivate;
 impl ActivationHandler for Activate {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         ACTIVATIONS.fetch_add(1, Ordering::SeqCst);
-        // The real MUI callback queues a request and returns no tree.
+        // The real MORF callback queues a request and returns no tree.
         None
     }
 }
