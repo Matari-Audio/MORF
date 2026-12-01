@@ -390,8 +390,9 @@ fn paths_match_vello_cpu() {
     compare(g, f, "path-knobs", corners(52, 0.03), knobs);
     // A welded union: a fill of fillets and arcs (flattened at 0.1 px here,
     // 0.25 px there), a shell ring and a stroke with round joins. Measured
-    // 50, on the stroke's curved stretches.
-    compare(g, f, "path-union", corners(52, 0.08), union_body);
+    // 56 at 1x since plates weld as square frames, on the stroke's curved
+    // stretches.
+    compare(g, f, "path-union", corners(58, 0.08), union_body);
     // Fills only: both take exact box-filter area of nearly the same
     // polygons. Measured 1.
     compare(g, f, "path-carved", TIGHT, carved);

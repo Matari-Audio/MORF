@@ -599,10 +599,15 @@ impl Walk<'_> {
                 .shadow_rects
                 .iter()
                 .map(|r| r.translated(child.offset.to_vec2()));
-            // A rounded rect is one simple ring already: no normalizing pass.
+            // A plate joins as its square frame: the fillet below rounds the
+            // one merged outline. A plate's own rounding would leave a notch
+            // wherever two edges run on, flush, across a seam.
             let child_shapes = match child_rect {
                 Some(r) => {
-                    let ring = r.path().flatten(0.25, 100_000)?.swap_remove(0);
+                    let ring = RoundedRect::new(r.bounds(), 0.)?
+                        .path()
+                        .flatten(0.25, 100_000)?
+                        .swap_remove(0);
                     vec![Polygon::new(ring).into()]
                 }
                 None => polygons(&child.world())?,
@@ -766,27 +771,34 @@ mod tests {
     }
 
     #[test]
-    fn welded_children_keep_their_own_outlines() {
-        // With a square parent radius, the only way for the first contour to
-        // miss the origin is for the child's rounded outline to participate in
-        // the weld. The old frame-only union produced a sharp (0, 0) corner.
-        let root = row([block(20., 20.).radius(8.)])
+    fn flush_plates_weld_without_a_notch_at_the_seam() {
+        // Two rounded plates side by side, flush top and bottom, under a
+        // square weld: the union is the plain rectangle. A plate's own
+        // rounding taking part would bite a notch out at each end of the seam.
+        let (w, h, r) = (20., 20., 8.);
+        let root = row([block(w, h).radius(r), block(w, h).radius(r)])
             .radius(0.)
             .weld()
             .fill(Role::Surface)
             .id("weld");
-        let s = resolve(&SceneSpec::new(root).offered(Size::new(20., 20.))).unwrap();
-        let points = s
+        let s = resolve(&SceneSpec::new(root).offered(Size::new(w * 2., h))).unwrap();
+        let area: f64 = s
             .surface("weld")
             .unwrap()
             .path
             .flatten(0.1, 20_000)
             .unwrap()
-            .concat();
-        assert!(
-            !points.iter().any(|p| p.x.abs() < 1e-8 && p.y.abs() < 1e-8),
-            "weld regressed to the child's sharp frame: {points:?}"
-        );
+            .iter()
+            .map(|ring| {
+                ring.iter()
+                    .zip(ring.iter().cycle().skip(1))
+                    .map(|(a, b)| a.x * b.y - b.x * a.y)
+                    .sum::<f64>()
+                    / 2.
+            })
+            .sum::<f64>()
+            .abs();
+        assert!((area - w * 2. * h).abs() < 0.5, "{area}");
     }
 
     #[test]

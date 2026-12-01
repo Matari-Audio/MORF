@@ -3,9 +3,10 @@ use morf_weld::Channel as WeldChannel;
 
 /// Outline, surface and border-material verbs on an [`El`].
 pub trait Material: Styled {
-    /// Make the children one shape: their outlines are unioned, then
-    /// filleted. Each child's radius is its convex radius; this node's
-    /// radius is the concave one at every join. Hit area, clip, shells and
+    /// Make the children one shape: their frames are unioned, then the one
+    /// outline is filleted. This node's radius is `(convex, concave)`: every
+    /// outer corner takes the convex one, every join the concave one, and
+    /// edges that run on across a seam stay straight. Hit area, clip, shells and
     /// stroke follow the one outline.
     ///
     /// What is shared comes from this node: its `.fill(..)` paints the whole
