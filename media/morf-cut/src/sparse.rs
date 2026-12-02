@@ -253,6 +253,19 @@ impl Canvas for SparseCanvas<'_> {
     fn pop_layer(&mut self) {
         self.scene.pop_layer();
     }
+    /// `vello_gpu` blurs filter layers on the GPU, so blurred path shadows
+    /// and frosted backdrops paint here as they do on the one-thread CPU
+    /// canvas. `Duplicate` edges, like morf-vello's own blur.
+    fn push_blur(&mut self, clip: &BezPath, std_dev: f32) -> bool {
+        use vello_gpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
+        self.scene.push_clip_layer(clip);
+        self.scene
+            .push_filter_layer(Filter::from_primitive(FilterPrimitive::GaussianBlur {
+                std_deviation: std_dev,
+                edge_mode: EdgeMode::Duplicate,
+            }));
+        true
+    }
     fn glyphs(&mut self, text: &morf_scene::Text) {
         let mut start = 0;
         while start < text.glyphs.len() {

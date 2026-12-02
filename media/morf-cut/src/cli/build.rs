@@ -337,13 +337,26 @@ fn entry(
         .map_or("", |(_, t)| t.as_str());
     let entry = match fw {
         Framework::Moose => {
+            // moose's `plugin! { plugin: .. }` makes `PluginShell`; the
+            // older `plugin! { logic: .. }` (moose before the rename, which
+            // a pinned plugin may still use) made `Plugin`. Each macro
+            // takes only its own form, so the form names the type.
             let mac = format!("{}::plugin!", fw.name());
-            if find(src, &[&mac]).is_none() {
-                missing.push(format!(
-                    "no `{mac} {{ logic: …, params: … }}`: it makes the `Plugin` type the adapter opens"
-                ));
+            let call = src
+                .iter()
+                .find_map(|(_, t)| Some(&t[t.find(&mac)? + mac.len()..]));
+            let args = call.map(|c| c.split('}').next().unwrap_or(c));
+            match args {
+                Some(a) if a.contains("logic:") => "Plugin",
+                Some(_) => "PluginShell",
+                None => {
+                    missing.push(format!(
+                        "no `{mac} {{ plugin: …, params: … }}`: it makes the `PluginShell` type the adapter opens"
+                    ));
+                    "PluginShell"
+                }
             }
-            "Plugin".to_owned()
+            .to_owned()
         }
         Framework::NicePlug => {
             // `nice_export_clap!(Type)`, in src/lib.rs or a module: the
@@ -662,17 +675,35 @@ fn write_adapter(
     };
     write("Cargo.toml", &manifest(p, root, patched, features)?)?;
     write("main.rs", &main_rs(p))?;
-    // The plugin's versions for everything but MORF, and its toolchain.
-    for f in ["Cargo.lock", "rust-toolchain.toml", "rust-toolchain"] {
-        match std::fs::read_to_string(p.workspace_root.join(f)) {
-            Ok(text) => write(f, &text)?,
-            Err(_) if f != "Cargo.lock" => {
+    // The plugin's versions for everything but MORF.
+    if let Ok(text) = std::fs::read_to_string(p.workspace_root.join("Cargo.lock")) {
+        write("Cargo.lock", &text)?;
+    }
+    // Its toolchain: the adapter builds outside the plugin's tree, where
+    // rustup cannot see a monorepo's root pin, so the file comes along.
+    let pinned = toolchain(&p.workspace_root);
+    for f in TOOLCHAIN_FILES {
+        match &pinned {
+            Some((name, text)) if *name == f => write(f, text)?,
+            _ => {
                 let _ = std::fs::remove_file(dir.join(f));
             }
-            Err(_) => {}
         }
     }
     Ok(())
+}
+
+/// rustup's toolchain files, in the order it prefers them in one directory.
+const TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
+
+/// The toolchain file rustup would use for `dir`: the nearest one in it or
+/// an ancestor, as its name and text.
+fn toolchain(dir: &Path) -> Option<(&'static str, String)> {
+    dir.ancestors().find_map(|d| {
+        TOOLCHAIN_FILES
+            .into_iter()
+            .find_map(|f| Some((f, std::fs::read_to_string(d.join(f)).ok()?)))
+    })
 }
 
 fn toml_str(s: &str) -> String {
@@ -1039,7 +1070,7 @@ morf-baseview = { git = "https://github.com/Matari-Audio/MORF", branch = "revamp
     #[test]
     fn detects_each_framework_and_what_it_lacks() {
         for (dir, fw, entry) in [
-            ("moose", Framework::Moose, "Plugin"),
+            ("moose", Framework::Moose, "PluginShell"),
             ("nice", Framework::NicePlug, "Synth"),
             ("plain", Framework::Morf, "morf_editor"),
         ] {
@@ -1049,6 +1080,9 @@ morf-baseview = { git = "https://github.com/Matari-Audio/MORF", branch = "revamp
             assert!(p.morf.contains(&"morf".to_owned()), "{dir}: {:?}", p.morf);
             assert!(p.editor.is_some(), "{dir}");
         }
+        // A plugin pinned to moose before the rename: `plugin! { logic: .. }`
+        // made `Plugin`.
+        assert_eq!(detect(&fixture("moose-tone")).unwrap().entry, "Plugin");
         // A nice-plug type behind a private path, and a plain crate without
         // its one function: each says exactly what to add.
         let p = detect(&fixture("nice-private")).unwrap();
@@ -1079,5 +1113,31 @@ morf-baseview = { git = "https://github.com/Matari-Audio/MORF", branch = "revamp
             |names: &[&str]| -> Vec<Value> { names.iter().map(|n| json!({"name": n})).collect() };
         assert_eq!(framework(&deps(&["serde"])), None);
         assert_eq!(framework(&deps(&["morf", "moose"])), Some(Framework::Moose));
+    }
+
+    /// A plugin in a monorepo builds on the root's pinned toolchain: the
+    /// adapter carries the nearest toolchain file at or above the plugin's
+    /// workspace, and a plugin's own pin wins over the root's.
+    #[test]
+    fn adapter_takes_the_nearest_toolchain_up_to_the_monorepo_root() {
+        let tmp = std::env::temp_dir().join(format!("morf-cut-toolchain-{}", std::process::id()));
+        let (repo, out) = (tmp.join("repo"), tmp.join("adapter"));
+        let ws = repo.join("plugins/p");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let root_pin = "[toolchain]\nchannel = \"nightly-root\"\n";
+        std::fs::write(repo.join("rust-toolchain.toml"), root_pin).unwrap();
+        let mut p = detect(&fixture("moose")).unwrap();
+        p.workspace_root = ws.clone();
+        let root = morf_root();
+        let pinned = |p: &Plugin| {
+            write_adapter(&out, p, &root, &[], &[]).unwrap();
+            std::fs::read_to_string(out.join("rust-toolchain.toml")).ok()
+        };
+        assert_eq!(pinned(&p).as_deref(), Some(root_pin));
+        let own_pin = "[toolchain]\nchannel = \"nightly-own\"\n";
+        std::fs::write(ws.join("rust-toolchain.toml"), own_pin).unwrap();
+        assert_eq!(pinned(&p).as_deref(), Some(own_pin));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1971,3 +1971,98 @@ fn comp_effects_run_over_the_whole_scene() {
     }
     assert_eq!(px(&img, 10, 10), [0, 0, 0, 255]);
 }
+
+/// A canvas's `Draw::shadow` of a non-rect path (the MORF 1 editors'
+/// shadows) paints on the in-process GPU canvas, blurred: solid inside the
+/// path, fading out past its edge, nothing far off. It used to fail the
+/// whole paint with "canvas does not support blurred path shadows".
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_canvas_paints_blurred_path_shadows() {
+    use morf_scene::prelude::*;
+    const S: u32 = 64;
+    let (lo, hi, blur) = (16., 48., 2.);
+    let scene = morf_scene::resolve(&SceneSpec::new(
+        canvas(move |_| {
+            vec![Draw::shadow(
+                Path::polyline(
+                    // Not a rect: a rect takes the analytic blur instead.
+                    [
+                        Point::new(lo, lo),
+                        Point::new(hi, lo),
+                        Point::new((lo + hi) / 2., hi),
+                    ],
+                    true,
+                ),
+                blur,
+                (0., 0.),
+                Role::Primary,
+            )]
+        })
+        .size(f64::from(S), f64::from(S)),
+    ))
+    .unwrap();
+    let mut o = match Offline::new([S, S], Engine::Sparse) {
+        Ok(o) => o,
+        Err(e) => return eprintln!("skipped: no GPU ({e})"),
+    };
+    let target = crate::shutter::texture(
+        &o.canvas.device,
+        [S, S],
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let assets = std::mem::take(&mut o.assets);
+    o.canvas
+        .paint_scenes(
+            &assets,
+            &[(&scene, morf_vello::kurbo::Affine::IDENTITY)],
+            None,
+            [S, S],
+            &view,
+        )
+        .unwrap();
+    // Read the alpha channel back.
+    let (device, queue) = (&o.canvas.device, &o.canvas.queue);
+    let stride = (S * 4).next_multiple_of(256);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(stride * S),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    enc.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: Some(S),
+            },
+        },
+        wgpu::Extent3d {
+            width: S,
+            height: S,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([enc.finish()]);
+    buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mapped = buf.slice(..).get_mapped_range().unwrap();
+    let alpha = |x: f64, y: f64| mapped[(y as u32 * stride + x as u32 * 4 + 3) as usize];
+    let mid = (lo + hi) / 2.;
+    let (inside, edge, past, far) = (
+        alpha(mid, mid),
+        alpha(mid, lo),
+        alpha(mid, lo - blur),
+        alpha(mid, lo - 4. * blur),
+    );
+    assert!(
+        inside > edge && edge > past && past > far && far == 0,
+        "blur fades out past the path: {inside} {edge} {past} {far}"
+    );
+}

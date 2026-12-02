@@ -1,2 +1,2 @@
 mod editor;
-moose::plugin! { logic: Gain, params: GainParams }
+moose::plugin! { plugin: Gain, params: GainParams }

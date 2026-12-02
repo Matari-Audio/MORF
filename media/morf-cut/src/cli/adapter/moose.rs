@@ -1,4 +1,5 @@
-//! A moose plugin: `crate::Plugin` (its `plugin!` macro makes it) opens its
+//! A moose plugin: `crate::PluginShell` (its `plugin!` macro makes it;
+//! `crate::Plugin` before moose renamed it) opens its
 //! editor as a host would, on a headless window, and its real DSP renders
 //! the host's notes on the bridge's sample clock. Editor and DSP share the
 //! parameters, meters and transport, so the capture shows what it plays.
