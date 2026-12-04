@@ -333,3 +333,128 @@ fn an_instant_slider_thumb_lands_on_the_value_in_one_frame() {
         "at {t}, animating {animating}"
     );
 }
+
+/// Regression: a toggle's handle must move in lockstep with its track on layout
+/// shifts (scroll, resize, collapsing sibling) and stay synchronized with track
+/// fill on click — never detaching or lagging behind the track via an absolute
+/// layout spring.
+#[test]
+fn toggle_handle_never_lags_behind_track_on_move_or_click() {
+    let mut ui = Ui::default();
+    let mut on = false;
+    let build = |ui: &mut Ui, on: &mut bool, top_gap: f64| {
+        col([block(10.0, top_gap), toggle(ui, "sw", "Switch", on).el.el()])
+    };
+    let handle_frame = |scene: &morf::scene::ResolvedScene| {
+        let track = scene.surface("sw").expect("toggle track").frame;
+        let thumb_d = track.size.height * 0.73;
+        let handle = scene
+            .surfaces()
+            .find(|s| {
+                s.key.as_str() != "sw"
+                    && (s.frame.size.width - thumb_d).abs() < 0.25
+                    && (s.frame.size.height - thumb_d).abs() < 0.25
+            })
+            .expect("toggle handle")
+            .frame;
+        (track, handle)
+    };
+    let track_fill = |scene: &morf::scene::ResolvedScene| {
+        scene
+            .paint
+            .iter()
+            .find_map(|p| {
+                if *p.key == *"sw"
+                    && matches!(p.layer, morf::scene::Layer::Fill)
+                    && let morf::scene::Paint::Solid(c) = p.paint
+                {
+                    Some(c)
+                } else {
+                    None
+                }
+            })
+            .expect("toggle track solid fill")
+    };
+
+    // Frame 0: rest at top_gap = 0.
+    let tree = build(&mut ui, &mut on, 0.0);
+    ui.frame(tree, None, Input::default(), 0.016).unwrap();
+    let (t0, h0) = handle_frame(ui.scene().unwrap());
+    let off_fill = track_fill(ui.scene().unwrap());
+    let rel_x0 = h0.x - t0.x;
+    let rel_y0 = h0.y - t0.y;
+    assert!(h0.y >= t0.y && h0.bottom() <= t0.bottom());
+
+    // Frame 1: container shifts toggle down by 60 px (simulating scroll / sibling expand).
+    // Track and handle must move together on the VERY SAME frame with zero lag.
+    let tree = build(&mut ui, &mut on, 60.0);
+    let moved = ui.frame(tree, None, Input::default(), 0.016).unwrap();
+    let (t1, h1) = handle_frame(moved.scene);
+    assert!(
+        (t1.y - (t0.y + 60.0)).abs() < 0.25,
+        "track moved down 60px: {} -> {}",
+        t0.y,
+        t1.y
+    );
+    assert!(
+        ((h1.y - t1.y) - rel_y0).abs() < 0.25 && ((h1.x - t1.x) - rel_x0).abs() < 0.25,
+        "handle lagged behind track on move: track={t1:?}, handle={h1:?} (expected rel=({rel_x0}, {rel_y0}))"
+    );
+    assert!(
+        !moved.animating,
+        "moving an idle toggle in layout must not trigger a handle glide"
+    );
+
+    // Now click the toggle: track fill progress and handle travel must stay synchronized
+    // on every frame and settle together.
+    let cx = t1.x + t1.size.width * 0.5;
+    let cy = t1.y + t1.size.height * 0.5;
+    let press = PointerInput {
+        pos: Some(Point::new(cx, cy)),
+        buttons: Buttons::PRIMARY,
+        ..PointerInput::default()
+    };
+    let release = PointerInput {
+        pos: Some(Point::new(cx, cy)),
+        buttons: Buttons::default(),
+        ..PointerInput::default()
+    };
+    let tree = build(&mut ui, &mut on, 60.0);
+    ui.frame(tree, None, press, 0.016).unwrap();
+    let tree = build(&mut ui, &mut on, 60.0);
+    ui.frame(tree, None, release, 0.016).unwrap();
+
+    // Advance until settled and verify lockstep progress between track fill and handle x.
+    let mut samples = Vec::new();
+    for _ in 0..120 {
+        let tree = build(&mut ui, &mut on, 60.0);
+        let f = ui.frame(tree, None, Input::default(), 0.016).unwrap();
+        let (tr, ha) = handle_frame(f.scene);
+        let fill = track_fill(f.scene);
+        samples.push((ha.x - tr.x, fill, f.animating));
+        if !f.animating && on {
+            break;
+        }
+    }
+    assert!(on, "click flipped the toggle");
+    let (end_x, on_fill, end_anim) = *samples.last().expect("at least one frame");
+    assert!(!end_anim, "toggle settled");
+    let travel = end_x - rel_x0;
+    assert!(travel > 10.0, "handle traveled across track: {travel}");
+    let color_dist =
+        |a: Color, b: Color| (a.lightness() - b.lightness()).hypot(a.chroma() - b.chroma());
+    let total_color = color_dist(off_fill, on_fill);
+    assert!(
+        total_color > 0.05,
+        "on/off track fills differ: {total_color}"
+    );
+    for (idx, &(rx, fill, _)) in samples.iter().enumerate() {
+        let handle_t = ((rx - rel_x0) / travel).clamp(0.0, 1.0);
+        let fill_t =
+            (f64::from(color_dist(off_fill, fill)) / f64::from(total_color)).clamp(0.0, 1.0);
+        assert!(
+            (handle_t - fill_t).abs() < 0.08,
+            "frame {idx}: track fill ({fill_t:.3}) and handle ({handle_t:.3}) desynchronized"
+        );
+    }
+}
