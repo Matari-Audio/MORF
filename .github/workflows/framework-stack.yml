@@ -23,7 +23,7 @@ jobs:
   check:
     runs-on: ${{ fromJSON(github.event.repository.private && '["self-hosted", "Linux", "X64", "matari-linux"]' || '["ubuntu-24.04"]') }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Validate immutable inputs
@@ -40,7 +40,7 @@ jobs:
         uses: ./.github/actions/ci-setup
         with:
           token: ${{ secrets.dependency-token }}
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Matari-Audio/MORF
           ref: ${{ inputs.tools-revision }}
