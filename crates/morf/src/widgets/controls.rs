@@ -559,7 +559,7 @@ enum Kind {
     Knob(Id, Arc<str>, Reading, DialCache, Option<Box<El>>),
     /// A button; the symbol makes it an icon button.
     Button(Id, Arc<str>, Option<char>),
-    Toggle(Id, Arc<str>, bool),
+    Toggle(Id, Arc<str>, bool, f64),
     Drag(Id, Arc<str>, Reading),
     /// A [`drag_value`] being typed into: its field, at the width it had.
     Field(Box<El>, f64),
@@ -963,7 +963,7 @@ impl Control {
                 knob_el(look, id, label, d, &cache, field, label_visible, true)
             }
             Kind::Button(id, label, only) => button_el(look, id, label, only),
-            Kind::Toggle(id, label, on) => toggle_el(look, id, label, on),
+            Kind::Toggle(id, label, on, t) => toggle_el(look, id, label, on, t),
             Kind::Drag(id, label, d) => drag_el(look, id, label, d),
             Kind::Field(el, width) => look.describe(el.w(width), false),
         };
@@ -1670,36 +1670,65 @@ pub fn toggle(
     if flipped {
         *on = !*on;
     }
+    let t = ui.tween_with(id.clone(), f64::from(*on), Spring::new(0.14, 1.0));
     Response {
-        el: Control::new(ui, Kind::Toggle(id, label.into(), *on)),
+        el: Control::new(ui, Kind::Toggle(id, label.into(), *on, t)),
         changed: flipped,
     }
 }
 
-fn toggle_el(look: &Look, id: Id, label: Arc<str>, on: bool) -> El {
-    let t = f64::from(on);
+fn toggle_el(look: &Look, id: Id, label: Arc<str>, on: bool, t: f64) -> El {
+    let t = t.clamp(0.0, 1.0);
     // A track is as wide as the control's height and a bit over half as
     // tall: 40 x 22 at the default theme's `M`.
     let (w, h) = (look.px, look.px * 0.55);
+    // Both track fill and handle position share the single synchronized `t`
+    // from `ui.tween_with`: the handle stays locked inside the track on layout
+    // moves/scrolls (never gliding in absolute window space) and moves in
+    // lockstep with the track fill on clicks.
+    let track_style = if t <= 0.0 {
+        look.face(Role::Field)
+    } else if t >= 1.0 {
+        look.style()
+    } else {
+        let (off, lit) = (look.face(Role::Field), look.style());
+        let ground = look.palette.surface();
+        let fill = match (
+            off.fill
+                .as_ref()
+                .and_then(|f| f.paint(&look.palette, ground)),
+            lit.fill
+                .as_ref()
+                .and_then(|f| f.paint(&look.palette, ground)),
+        ) {
+            (Some(morf_scene::Paint::Solid(a)), Some(morf_scene::Paint::Solid(b))) => {
+                Some(Fill::Color(a.mix(b, t as f32)))
+            }
+            (_, Some(morf_scene::Paint::Solid(b))) => Some(Fill::Color(ground.mix(b, t as f32))),
+            (Some(morf_scene::Paint::Solid(a)), _) => Some(Fill::Color(a.mix(ground, t as f32))),
+            _ => {
+                if on {
+                    lit.fill.clone()
+                } else {
+                    off.fill.clone()
+                }
+            }
+        };
+        Style {
+            fill,
+            ..if on { lit } else { off }
+        }
+    };
     look.describe(
         row([
             spacer().grow(t),
-            // The knob's side is a flex share; its frame glides between them.
-            block(h * 0.73, h * 0.73)
-                .pill()
-                .fill(Role::Ink)
-                .animate_layout(),
+            block(h * 0.73, h * 0.73).pill().fill(Role::Ink),
             spacer().grow(1.0 - t),
         ])
         .size(w, h)
         .pad(h * 0.14)
         .pill()
-        .preset(if on {
-            look.style()
-        } else {
-            look.face(Role::Field)
-        })
-        .animate()
+        .preset(track_style)
         .a11y(A11y::Toggle { on })
         .cursor(Cursor::Hand)
         .on(State::FocusVisible, focus_ring)
