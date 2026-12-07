@@ -3,7 +3,7 @@ status: in-progress
 project: morf
 owner: derpcat
 created: 2026-11-20
-updated: 2026-12-01
+updated: 2026-12-07
 proof_scope: external-api
 ---
 
@@ -249,13 +249,13 @@ through the HAL's opt-in `wgpu` backend until they migrate.
 | Windows GNU shipping cross-compile (native + wgpu) | Compile/ABI | x86_64-pc-windows-gnu | `build-slot cargo check --manifest-path frameworks/morf/Cargo.toml --target x86_64-pc-windows-gnu -p morf-hal -p morf-present -p morf-shaders -p morf-vello -p morf-baseview` (default & `--features morf-hal/wgpu`) | Exit 0, zero errors/warnings | PASS (2026-11-24, linux-x86_64 -> x86_64-pc-windows-gnu) |
 | Stack & lockfile sync check | Compile/ABI | linux-x86_64 | `python3 tools/sync-stack.py --check --skip-lock-refresh` | Exit 0, zero drift | PASS (2026-11-24, linux-x86_64) |
 | Prebuilt shader blobs verified on Linux | Validator/Runtime | linux-x86_64 | `build-slot cargo test --manifest-path frameworks/morf/Cargo.toml -p morf-shaders` | Build verifies every committed DXBC/`.metallib` source hash, blob hash and magic | PASS (2026-11-24, linux-x86_64) |
-| macOS Metal GPU & `CAMetalLayer` runtime parity | Hardware/OS-CI | macos-15 | `MORF_HAL_BACKEND=native MORF_HAL_REQUIRE_NATIVE=1 cargo test -p morf-hal -p morf-present -p morf-vello --features morf-vello/gpu-quad --locked -- --nocapture` (`native-hal.yml`) | Fail-closed native Metal device; offscreen readback exact on `morf-hal` tests and within the quad tests' tolerances vs `vello_cpu`; `native_surface` presents to a live `CAMetalLayer` | PASS (2026-12-01, macos-15, https://github.com/Matari-Audio/MORF/actions/runs/46674423430/job/142738190154) |
-| Windows D3D11 & DXGI/DComp runtime parity | Hardware/OS-CI | windows-latest | `MORF_HAL_BACKEND=native MORF_HAL_REQUIRE_NATIVE=1 cargo test -p morf-hal -p morf-present -p morf-vello --features morf-vello/gpu-quad --locked -- --nocapture` (`native-hal.yml`) | Fail-closed native D3D11 device; offscreen readback exact on `morf-hal` tests and within the quad tests' tolerances vs `vello_cpu`; `native_surface` presents through `HwndFlipSwapChain` and `DirectCompositionPresenter` on a live `HWND` | PASS (2026-12-01, windows-latest, https://github.com/Matari-Audio/MORF/actions/runs/46674423430/job/142738190675) |
+| macOS Metal GPU & `CAMetalLayer` runtime parity | Hardware/OS-CI | macos-15 | `MORF_HAL_BACKEND=native MORF_HAL_REQUIRE_NATIVE=1 cargo test -p morf-hal -p morf-present -p morf-vello --features morf-vello/gpu-quad --locked -- --nocapture` (`native-hal.yml`) | Fail-closed native Metal device; offscreen readback exact on `morf-hal` tests and within the quad tests' tolerances vs `vello_cpu`; `native_surface` presents to a live `CAMetalLayer` | PASS (2026-12-06, macos-15, https://github.com/Matari-Audio/MORF/actions/runs/47678416446/job/146173559193) |
+| Windows D3D11 & DXGI/DComp runtime parity | Hardware/OS-CI | windows-latest | `MORF_HAL_BACKEND=native MORF_HAL_REQUIRE_NATIVE=1 cargo test -p morf-hal -p morf-present -p morf-vello --features morf-vello/gpu-quad --locked -- --nocapture` (`native-hal.yml`) | Fail-closed native D3D11 device; offscreen readback exact on `morf-hal` tests and within the quad tests' tolerances vs `vello_cpu`; `native_surface` presents through `HwndFlipSwapChain` and `DirectCompositionPresenter` on a live `HWND` | PASS (2026-12-06, windows-latest, https://github.com/Matari-Audio/MORF/actions/runs/47678416446/job/146173558993) |
 | Physical multi-vendor GPU & DAW host qualification (Wave 5) | Hardware/OS-CI | macOS + Windows hardware | Real Apple Silicon / Intel / AMD / NVIDIA hardware + embedded DAW hosts (Logic Pro, Ableton Live, Reaper, FL Studio) | Native Metal/D3D11 pass visual & lifecycle parity before flipping default off `wgpu` | PENDING_OS_CI (requires physical hardware + DAW hosts in Wave 5) |
 
 ## Unverified Boundaries & Promotion Gate
 
-`native-hal.yml` on `Matari-Audio/MORF` (run `46674423430`) verified both
+`native-hal.yml` on `Matari-Audio/MORF` (run `47678416446`) verified both
 native backends end-to-end on GitHub-hosted `macos-15` (Metal + `CAMetalLayer`)
 and `windows-latest` (D3D11 + WARP + `HwndFlipSwapChain` /
 `DirectCompositionPresenter`) runners. The following boundaries remain outside
