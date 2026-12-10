@@ -1,0 +1,16 @@
+[package]
+name = "morf-access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+macos-a11y = []
+unix-atspi = []
+win32-uia = []
+
+[lints]
+workspace = true

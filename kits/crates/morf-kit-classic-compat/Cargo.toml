@@ -1,0 +1,16 @@
+[package]
+name = "morf-kit-classic-compat"
+description = "MORF 2 Classic compatibility layer: vello software capture, Bézier curves, v1 scene/state helpers, and host/dialog/audit/geometry shims"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+moose-core = { git = "https://github.com/Matari-Audio/moose" }
+
+[lints]
+workspace = true

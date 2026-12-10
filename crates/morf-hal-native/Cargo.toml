@@ -1,0 +1,30 @@
+[package]
+name = "morf-hal-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+morf-core.workspace = true
+morf-gpu.workspace = true
+morf-hal-core.workspace = true
+morf-hal-metal.workspace = true
+morf-hal-d3d12.workspace = true
+
+[features]
+default = []
+vulkan = ["vulkan-ffi"]
+metal = ["metal-ffi"]
+d3d12 = ["d3d12-ffi"]
+vulkan-ffi = ["morf-hal-core/ffi-staging"]
+metal-ffi = ["morf-hal-metal/metal-ffi"]
+d3d12-ffi = ["morf-hal-d3d12/d3d12-ffi"]
+
+[dev-dependencies]
+morf-geometry.workspace = true
+morf-theme.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "morf-kit-overlay"
+description = "MORF 2 kit: select menus pinned to their trigger; menus, popovers, tooltips, toasts and dialogs follow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit = { path = "../morf-kit" }
+
+[dev-dependencies]
+morf-kit-controls = { path = "../morf-kit-controls" }
+morf-kit-data = { path = "../morf-kit-data" }
+morf-kit-entry = { path = "../morf-kit-entry" }
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "morf-geometry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+png = { version = "0.18", optional = true }
+
+[features]
+png = ["dep:png"]
+
+[lints]
+workspace = true

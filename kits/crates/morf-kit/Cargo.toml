@@ -1,0 +1,28 @@
+[package]
+name = "morf-kit"
+description = "MORF 2 design system: tokens, value binding, gesture driver and drawing primitives for the kit crates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2", optional = true }
+
+[dev-dependencies]
+morf-hal-native = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+
+[features]
+default = []
+# `Bind::bind` on `moose_morf::Params`: a plugin param as a kit `Value`.
+moose = ["dep:moose-morf"]
+# The GPU-vs-CPU art tests (`tests/gpu_art.rs`) on real Vulkan hardware.
+vulkan-ffi = ["moose", "moose-morf/vulkan-ffi"]
+metal-ffi = ["moose", "moose-morf/metal-ffi"]
+d3d12-ffi = ["moose", "moose-morf/d3d12-ffi"]
+native-gpu = ["vulkan-ffi", "metal-ffi", "d3d12-ffi"]
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+# MORF 2 shaders: a WGSL subset compiled at build time to SPIR-V words and native Rust (the CPU route), plus a
+# debug interpreter. A sibling workspace of morf-next with its own LOC budget, checked by
+# `python3 ../morf-next/tools/morf_doctor.py --root .`. morf-next's core never links the compiler in release.
+[workspace]
+resolver = "3"
+members = ["crates/morf-shade", "crates/morf-shade-compiler"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[workspace.metadata.morf-doctor]
+max_total_loc = 3000
+unsafe_free = "all"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+large_stack_arrays = "deny"
+large_stack_frames = "deny"
+large_types_passed_by_value = "warn"

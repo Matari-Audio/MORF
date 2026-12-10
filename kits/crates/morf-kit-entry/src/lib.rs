@@ -1,0 +1,696 @@
+#![forbid(unsafe_code)]
+//! `morf-kit-entry`: one-line text entry (caret, selection, word and line selection, undo,
+//! clipboard, IME, secret and length cap) and the field row around it. Multiline edit, typed
+//! values on controls and the colour picker follow (design-system spec, task 4).
+
+use morf::Ui;
+use morf::geometry::Rect;
+use morf::prelude::{
+    A11y, Align, CanvasKey, Color, Cursor, Draw, El, FINE_DRAG, Font, Ime, Key, Len, Path,
+    canvas_keyed, row,
+};
+use morf_kit::paint::{fill_at, outline, solid};
+use morf_kit::{Face, Response, Side, Tokens, Tone, Type, Value, commit, icon, ink_text, snap};
+
+/// What only an entry remembers between frames.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EntryState {
+    pub caret: usize,
+    pub anchor: usize,
+    pub scroll_x: f32,
+    pub preedit: String,
+    pub submitted: bool,
+    initialized: bool,
+    was_focused: bool,
+    pre_edit: Option<String>,
+    undo: Vec<(String, usize, usize)>,
+}
+
+/// How an entry behaves and looks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntryOpts {
+    pub secret: bool,
+    pub max_len: Option<usize>,
+    pub placeholder: String,
+    pub face: Face,
+    pub ty: Type,
+    pub bare: bool,
+}
+
+impl Default for EntryOpts {
+    fn default() -> Self {
+        Self {
+            secret: false,
+            max_len: None,
+            placeholder: String::new(),
+            face: Face::Body,
+            ty: Type::Label,
+            bare: false,
+        }
+    }
+}
+
+const UNDO_DEPTH: usize = 64;
+const DOT: &str = "•";
+
+fn valid(c: char) -> bool {
+    !c.is_control() && c != '\u{FFFD}'
+}
+fn word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+fn prev(s: &str, i: usize) -> usize {
+    s[..i].char_indices().next_back().map_or(0, |(i, _)| i)
+}
+fn clamp(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+fn prev_word(s: &str, mut i: usize) -> usize {
+    for want in [false, true] {
+        while i > 0 {
+            let p = prev(s, i);
+            if s[p..i].chars().next().is_some_and(|c| word(c) == want) {
+                i = p;
+            } else {
+                break;
+            }
+        }
+    }
+    i
+}
+fn next_word(s: &str, mut i: usize) -> usize {
+    for want in [false, true] {
+        while i < s.len() {
+            if let Some(c) = s[i..].chars().next()
+                && word(c) == want
+            {
+                i += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    i
+}
+fn insert(dst: &mut String, caret: &mut usize, src: &str, max: Option<usize>) -> bool {
+    let (mut any, mut n) = (false, dst.chars().count());
+    for ch in src.chars().filter(|&c| valid(c)) {
+        if max.is_some_and(|m| n >= m) {
+            break;
+        }
+        dst.insert(*caret, ch);
+        *caret += ch.len_utf8();
+        n += 1;
+        any = true;
+    }
+    any
+}
+fn push_undo(st: &mut EntryState, v: &str) {
+    if st.undo.len() >= UNDO_DEPTH {
+        st.undo.remove(0);
+    }
+    st.undo.push((v.to_owned(), st.caret, st.anchor));
+}
+
+/// What the entry shows: dots for a secret value.
+fn shown(value: &str, secret: bool) -> String {
+    if secret {
+        DOT.repeat(value.chars().count())
+    } else {
+        value.to_owned()
+    }
+}
+/// The byte index in the shown text of byte `i` of `value`.
+fn shown_at(value: &str, i: usize, secret: bool) -> usize {
+    if secret {
+        value[..clamp(value, i)].chars().count() * DOT.len()
+    } else {
+        clamp(value, i)
+    }
+}
+
+/// Width of `s` at `px` in `font`.
+fn width(font: Option<&Font>, s: &str, px: f32) -> f32 {
+    font.map_or(s.chars().count() as f32 * px * 0.56, |f| {
+        f.measure(s, px, &[]).w
+    })
+}
+
+/// The byte index of the caret nearest `x` along `value`.
+fn caret_at(font: Option<&Font>, value: &str, x: f32, px: f32, secret: bool) -> usize {
+    let mut best = (0, f32::MAX);
+    for (i, _) in value.char_indices().chain([(value.len(), ' ')]) {
+        let d = (width(font, &shown(&value[..i], secret), px) - x).abs();
+        if d < best.1 {
+            best = (i, d);
+        }
+    }
+    best.0
+}
+
+/// A one-line entry for `value` with id `id`. `Response::changed` reports an edit this frame and
+/// `Response::submitted` an Enter, which also gives up the focus; Escape restores the value it had
+/// when it took the focus.
+pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &EntryOpts) -> Response {
+    let font = t.fonts.get(opts.face).or(ui.default_font()).cloned();
+    let px = t.text.get(opts.ty);
+    let pad = t.space.xs;
+    let focused = ui.focused(id);
+    let (rect, ptr, mods) = (ui.rect(id), ui.last_pointer(), ui.mods());
+    // Escape also blurs in `begin_frame`, so it is read whether or not the entry still has focus.
+    let escape = ui.keys().iter().any(|k| k.key == Key::Escape);
+    let keys = if focused {
+        ui.keys().to_vec()
+    } else {
+        Vec::new()
+    };
+    let typed = ui.take_text(id);
+    let mut paste = if focused { ui.take_paste() } else { None };
+    let clip_in = if focused { ui.clipboard_in() } else { None };
+    let imes: Vec<Ime> = if focused {
+        ui.ime().to_vec()
+    } else {
+        Vec::new()
+    };
+    let (pressed, dbl, tri) = (
+        ui.edit(id) == Some(morf::Edit::Begin),
+        ui.double_click(id),
+        ui.triple_clicked(id),
+    );
+    let dragging = ui.active(id) && ui.last_buttons().primary && !pressed;
+    let (mut changed, mut submitted, mut copy) = (false, false, None);
+    let st = ui.local::<EntryState>(id);
+    st.submitted = false;
+    if st.was_focused && escape {
+        if let Some(orig) = st.pre_edit.take()
+            && *value != orig
+        {
+            *value = orig;
+            changed = true;
+        }
+        (st.caret, st.anchor, st.was_focused) = (value.len(), value.len(), false);
+        st.preedit.clear();
+        st.undo.clear();
+    }
+    if focused {
+        if !st.was_focused {
+            (st.pre_edit, st.was_focused) = (Some(value.clone()), true);
+        }
+        if !st.initialized {
+            (st.caret, st.anchor, st.initialized) = (value.len(), value.len(), true);
+        }
+    } else if st.was_focused {
+        (st.pre_edit, st.was_focused) = (None, false);
+    }
+    (st.caret, st.anchor) = (clamp(value, st.caret), clamp(value, st.anchor));
+    let local_x = |p: morf::Vec2, r: morf::Rect, scroll: f32| (p.x - r.x - pad + scroll).max(0.0);
+    if tri && !value.is_empty() {
+        (st.anchor, st.caret) = (0, value.len());
+    } else if dbl && !value.is_empty() {
+        let (mut lo, mut hi) = (st.caret, st.caret);
+        while lo > 0 {
+            let p = prev(value, lo);
+            if value[p..lo].chars().next().is_some_and(word) {
+                lo = p;
+            } else {
+                break;
+            }
+        }
+        while hi < value.len() {
+            if let Some(c) = value[hi..].chars().next()
+                && word(c)
+            {
+                hi += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        (st.anchor, st.caret) = (lo, hi);
+    } else if (pressed || dragging)
+        && let (Some(p), Some(r)) = (ptr, rect)
+    {
+        st.caret = caret_at(
+            font.as_ref(),
+            value,
+            local_x(p, r, st.scroll_x),
+            px,
+            opts.secret,
+        );
+        if pressed && !mods.shift {
+            st.anchor = st.caret;
+        }
+    }
+    if focused {
+        for ime in &imes {
+            match ime {
+                Ime::Preedit(s) => st.preedit.clone_from(s),
+                Ime::Commit(_) | Ime::Clear => st.preedit.clear(),
+            }
+        }
+        let mut pasted = false;
+        for k in &keys {
+            let accel = k.mods.ctrl || k.mods.meta;
+            let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
+            let cut = |st: &mut EntryState, v: &mut String| {
+                v.drain(lo..hi);
+                (st.caret, st.anchor) = (lo, lo);
+            };
+            match k.key {
+                Key::Backspace | Key::Delete if lo < hi => {
+                    push_undo(st, value);
+                    cut(st, value);
+                    changed = true;
+                }
+                Key::Backspace if st.caret > 0 => {
+                    push_undo(st, value);
+                    let p = prev(value, st.caret);
+                    value.drain(p..st.caret);
+                    (st.caret, st.anchor, changed) = (p, p, true);
+                }
+                Key::Delete if st.caret < value.len() => {
+                    push_undo(st, value);
+                    let n = value[st.caret..].chars().next().map_or(0, char::len_utf8);
+                    value.drain(st.caret..st.caret + n);
+                    changed = true;
+                }
+                Key::Left => {
+                    st.caret = if accel {
+                        prev_word(value, st.caret)
+                    } else if !k.mods.shift && lo < hi {
+                        lo
+                    } else {
+                        prev(value, st.caret)
+                    };
+                    if !k.mods.shift {
+                        st.anchor = st.caret;
+                    }
+                }
+                Key::Right => {
+                    st.caret = if accel {
+                        next_word(value, st.caret)
+                    } else if !k.mods.shift && lo < hi {
+                        hi
+                    } else {
+                        st.caret + value[st.caret..].chars().next().map_or(0, char::len_utf8)
+                    };
+                    if !k.mods.shift {
+                        st.anchor = st.caret;
+                    }
+                }
+                Key::Home => {
+                    st.caret = 0;
+                    if !k.mods.shift {
+                        st.anchor = 0;
+                    }
+                }
+                Key::End => {
+                    st.caret = value.len();
+                    if !k.mods.shift {
+                        st.anchor = st.caret;
+                    }
+                }
+                Key::Enter => {
+                    (st.submitted, st.pre_edit, st.was_focused, submitted) =
+                        (true, Some(value.clone()), false, true);
+                }
+                Key::Char('a' | 'A') if accel => {
+                    (st.anchor, st.caret) = (0, value.len());
+                }
+                Key::Char('z' | 'Z') if accel => {
+                    if let Some((v, c, a)) = st.undo.pop() {
+                        *value = v;
+                        (st.caret, st.anchor, changed) = (clamp(value, c), clamp(value, a), true);
+                    }
+                }
+                Key::Char('x' | 'X') if accel && lo < hi => {
+                    push_undo(st, value);
+                    if !opts.secret {
+                        copy = Some(value[lo..hi].to_owned());
+                    }
+                    cut(st, value);
+                    changed = true;
+                }
+                Key::Char('c' | 'C') if accel && !opts.secret => {
+                    copy = Some(if lo < hi {
+                        value[lo..hi].to_owned()
+                    } else {
+                        value.clone()
+                    });
+                }
+                Key::Char('v' | 'V') if accel => {
+                    if let Some(p) = paste.take().or_else(|| clip_in.clone()) {
+                        push_undo(st, value);
+                        if lo < hi {
+                            cut(st, value);
+                            changed = true;
+                        }
+                        changed |= insert(value, &mut st.caret, &p, opts.max_len);
+                        (st.anchor, pasted) = (st.caret, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for text in [if pasted { None } else { paste.take() }, typed]
+            .into_iter()
+            .flatten()
+        {
+            let clean: String = text.chars().filter(|&c| valid(c)).collect();
+            if clean.is_empty() {
+                continue;
+            }
+            push_undo(st, value);
+            let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
+            if lo < hi {
+                value.drain(lo..hi);
+                st.caret = lo;
+                changed = true;
+            }
+            changed |= insert(value, &mut st.caret, &clean, opts.max_len);
+            st.anchor = st.caret;
+        }
+        let view = rect.map_or(f32::MAX, |r| (r.w - 2.0 * pad).max(1.0));
+        let cx = width(font.as_ref(), &shown(&value[..st.caret], opts.secret), px);
+        if cx - st.scroll_x > view {
+            st.scroll_x = cx - view;
+        }
+        if cx < st.scroll_x {
+            st.scroll_x = cx;
+        }
+        st.scroll_x = st.scroll_x.max(0.0);
+    }
+    let st = st.clone();
+    if let Some(c) = copy {
+        ui.set_clipboard(c);
+    }
+    if submitted {
+        ui.blur();
+    }
+    let caret = (focused && ui.caret_visible()).then_some(st.caret);
+    let el = draw(t, value, &st, caret, focused, opts, font, px, pad);
+    Response {
+        changed,
+        submitted,
+        el: el
+            .a11y(A11y::new(opts.placeholder.clone(), "textbox"))
+            .focusable()
+            .cursor(Cursor::Text)
+            .id(id),
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "one private paint step")]
+fn draw(
+    t: &Tokens,
+    value: &str,
+    st: &EntryState,
+    caret: Option<usize>,
+    focused: bool,
+    opts: &EntryOpts,
+    font: Option<Font>,
+    px: f32,
+    pad: f32,
+) -> El {
+    let placeholder = value.is_empty() && st.preedit.is_empty();
+    let mut text = if placeholder {
+        opts.placeholder.clone()
+    } else {
+        shown(value, opts.secret)
+    };
+    let ink = t.tone(if placeholder { Tone::Dim } else { Tone::Ink });
+    let (accent, scroll) = (t.tone(Tone::Accent), st.scroll_x);
+    let at = |i: usize| shown_at(value, i, opts.secret);
+    let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
+    let sel = (lo < hi && caret.is_some()).then(|| {
+        (
+            width(font.as_ref(), &text[..at(lo)], px),
+            width(font.as_ref(), &text[..at(hi)], px),
+        )
+    });
+    let caret_x = caret.map(|c| width(font.as_ref(), &text[..at(c)], px));
+    if !st.preedit.is_empty() {
+        text.insert_str(at(st.caret), &st.preedit);
+    }
+    let caret_w = t.stroke.regular;
+    let opt2 =
+        |k: CanvasKey, v: Option<(f32, f32)>| v.map_or(k.u64(0), |(a, b)| k.u64(1).f32(a).f32(b));
+    let key = opt2(
+        CanvasKey::new(0x656e_7472)
+            .font(font.as_ref())
+            .f32(px)
+            .f32(pad)
+            .f32(scroll)
+            .str(&text)
+            .color(ink)
+            .color(accent),
+        sel,
+    );
+    let key = opt2(key, caret_x.map(|x| (x, 0.0))).f32(caret_w).finish();
+    let body = canvas_keyed(key, move |r| {
+        let Some(font) = &font else { return vec![] };
+        let x0 = r.x + pad - scroll;
+        let mut out = Vec::new();
+        let rect = |x: f32, w: f32, c: Color| {
+            let mut p = Path::new();
+            p.rect(Rect {
+                x,
+                y: r.y + pad,
+                w,
+                h: (r.h - 2.0 * pad).max(1.0),
+            });
+            Draw::fill(p, solid(c))
+        };
+        if let Some((a, b)) = sel {
+            out.push(rect(x0 + a, (b - a).max(1.0), accent.with_alpha(0.35)));
+        }
+        if let Some(face) = font.face.as_deref()
+            && let Some((path, _)) = outline(font, &text, px)
+        {
+            let s = px / f32::from(face.units_per_em.max(1));
+            let (asc, desc) = (f32::from(face.ascent) * s, f32::from(face.descent) * s);
+            out.push(fill_at(
+                &path,
+                x0,
+                r.y + (r.h - (asc - desc)) / 2.0 + asc,
+                ink,
+            ));
+        }
+        if let Some(cx) = caret_x {
+            out.push(rect(x0 + cx, caret_w, accent));
+        }
+        out
+    })
+    .grow(1.0)
+    .h(Len::Fill);
+    let el = row([body]).align(Align::Stretch).h(t.size.control).clip();
+    if opts.bare {
+        el
+    } else {
+        let fc = t.chrome.field;
+        let el = el.radius(fc.radius).fill(t.tone(fc.fill));
+        if focused {
+            el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width)
+        } else if let Some(b) = fc.border
+            && fc.border_width > 0.0
+        {
+            el.stroke(t.tone(b), fc.border_width)
+        } else {
+            el
+        }
+    }
+}
+
+/// A field row: a leading icon, the body (an entry, a link) and a trailing action, in one box.
+#[must_use]
+pub fn field(t: &Tokens, lead: char, body: El, action: El) -> El {
+    let fc = t.chrome.field;
+    let el = row([
+        icon(t, lead).tone(Tone::Dim).side(Side::Control).el(),
+        body.grow(1.0),
+        action,
+    ])
+    .align(Align::Center)
+    .h(t.size.control)
+    .radius(fc.radius)
+    .fill(t.tone(fc.fill));
+    match fc.border {
+        Some(b) if fc.border_width > 0.0 => el.stroke(t.tone(b), fc.border_width),
+        _ => el,
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParamFieldState {
+    editing: bool,
+    fresh_click: bool,
+    buf: String,
+    pressing: bool,
+    dragging: bool,
+    base: f64,
+    travel: f32,
+    last: f64,
+}
+
+const DRAG_THRESHOLD_PX: f32 = 2.5;
+const SCRUB_EXTENT_PX: f32 = 120.0;
+
+/// Unified parameter numeric field:
+/// - Vertical drag scrubs `v` smoothly (Shift for fine drag) in one bracketed host gesture.
+/// - Double-click resets `v` to `v.default_norm()` in one bracketed host gesture.
+/// - Single click enters inline text editing; `Enter` parses via `parse` and commits in one
+///   gesture, and `Escape` or blur cancels without modifying `v`.
+pub fn param_field<V: Value>(
+    ui: &mut Ui,
+    t: &Tokens,
+    v: &mut V,
+    parse: impl FnOnce(&str) -> Option<f64>,
+) -> Response {
+    let id = v.hit_id();
+    let (edit, dbl, focused) = (ui.edit(id), ui.double_click(id), ui.focused(id));
+    let (mut changed, mut submitted) = (false, false);
+
+    let reset = dbl && {
+        let st = ui.local::<ParamFieldState>(id);
+        !st.editing || st.fresh_click
+    };
+    if reset {
+        let st = ui.local::<ParamFieldState>(id);
+        let was_dragging = st.dragging;
+        *st = ParamFieldState::default();
+        if was_dragging {
+            v.end();
+        }
+        ui.blur();
+        commit(v, v.default_norm());
+        (changed, submitted) = (true, true);
+    }
+
+    if ui.local::<ParamFieldState>(id).editing {
+        let mut buf = std::mem::take(&mut ui.local::<ParamFieldState>(id).buf);
+        let opts = EntryOpts {
+            face: Face::Mono,
+            ty: Type::Label,
+            ..EntryOpts::default()
+        };
+        let r = entry(ui, t, id.as_str(), &mut buf, &opts);
+        let still_focused = ui.focused(id);
+        let interacted =
+            r.changed || !ui.keys().is_empty() || (!dbl && edit == Some(morf::Edit::Begin));
+        let st = ui.local::<ParamFieldState>(id);
+        if interacted {
+            st.fresh_click = false;
+        }
+        if r.submitted {
+            (st.editing, st.fresh_click) = (false, false);
+            if let Some(norm) = parse(buf.trim()) {
+                commit(v, snap(norm, v.steps()));
+                (changed, submitted) = (true, true);
+            }
+        } else if !still_focused {
+            (st.editing, st.fresh_click) = (false, false);
+        } else {
+            st.buf = buf;
+        }
+        return Response {
+            changed,
+            submitted,
+            el: r.el,
+        };
+    }
+
+    let (delta_y, shift, active, steps) = (
+        ui.drag_delta_px(id).y,
+        ui.mods().shift,
+        ui.active(id),
+        v.steps(),
+    );
+    let mut enter_edit = false;
+    {
+        let st = ui.local::<ParamFieldState>(id);
+        if edit == Some(morf::Edit::Begin) && !reset {
+            (st.pressing, st.dragging, st.base, st.last, st.travel) =
+                (true, false, v.norm(), v.norm(), 0.0);
+        }
+        if st.pressing && delta_y != 0.0 {
+            st.travel += -delta_y * if shift { FINE_DRAG } else { 1.0 };
+            if !st.dragging && st.travel.abs() >= DRAG_THRESHOLD_PX {
+                st.dragging = true;
+                v.begin();
+            }
+            if st.dragging {
+                let next = snap(st.base + f64::from(st.travel / SCRUB_EXTENT_PX), steps);
+                if (next - st.last).abs() > f64::EPSILON {
+                    v.set(next);
+                    (st.last, changed) = (next, true);
+                }
+            }
+        }
+        if st.pressing
+            && (edit == Some(morf::Edit::End) || (edit != Some(morf::Edit::Begin) && !active))
+        {
+            if st.dragging {
+                v.end();
+            } else if edit == Some(morf::Edit::End) && !reset {
+                enter_edit = true;
+            }
+            (st.pressing, st.dragging) = (false, false);
+        }
+    }
+    if enter_edit {
+        let initial = v.text();
+        let st = ui.local::<ParamFieldState>(id);
+        (st.editing, st.fresh_click, st.buf) = (true, true, initial.clone());
+        ui.focus(id);
+        let es = ui.local::<EntryState>(id);
+        (es.caret, es.anchor, es.initialized) = (initial.len(), 0, true);
+    } else if focused && !ui.local::<ParamFieldState>(id).pressing {
+        let step = if steps > 0 { 1.0 / steps as f64 } else { 0.05 };
+        for k in ui.keys().to_vec() {
+            let fine = if k.mods.shift && steps == 0 { 0.1 } else { 1.0 };
+            let next = match k.key {
+                Key::Up | Key::Right => v.norm() + step * fine,
+                Key::Down | Key::Left => v.norm() - step * fine,
+                _ => continue,
+            };
+            commit(v, snap(next, steps));
+            changed = true;
+        }
+    }
+
+    let hovered = morf_kit::hover(ui, t, id);
+    let fc = t.chrome.field;
+    let fill = t.tone(fc.fill).mix(t.tone(fc.hover_fill), hovered);
+    let (text, name) = (v.text(), v.label());
+    let mut el = row([ink_text(
+        t,
+        text.clone(),
+        Type::Label,
+        Face::Mono,
+        t.tone(fc.ink),
+    )])
+    .align(Align::Center)
+    .h(t.size.control)
+    .pad((t.space.s, 0.0))
+    .radius(fc.radius)
+    .fill(fill);
+    if focused {
+        el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
+    } else if let Some(b) = fc.border
+        && fc.border_width > 0.0
+    {
+        el = el.stroke(t.tone(b), fc.border_width);
+    }
+    Response {
+        changed,
+        submitted,
+        el: el
+            .a11y(A11y::new(name, "spinbutton").value(text))
+            .focusable()
+            .cursor(Cursor::NsResize)
+            .id(id),
+    }
+}

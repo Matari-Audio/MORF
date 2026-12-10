@@ -1,0 +1,11 @@
+[package]
+name = "morf-shade-compiler"
+description = "MORF 2 shader compiler: WGSL subset to SSA IR, SPIR-V words, Rust source and an IR interpreter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

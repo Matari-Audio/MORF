@@ -1,0 +1,15 @@
+[package]
+name = "morf-kit-data"
+description = "MORF 2 kit: meters, peak readouts, dB scales, waveforms, curves, rulers, virtual lists and splitters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit = { path = "../morf-kit" }
+
+[lints]
+workspace = true

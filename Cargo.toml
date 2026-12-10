@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+exclude = ["crates/morf-verify", "kits", "shade"]
+members = [
+    "crates/morf-core",
+    "crates/morf-theme",
+    "crates/morf-geometry",
+    "crates/morf-weld",
+    "crates/morf-layout",
+    "crates/morf-interact",
+    "crates/morf-text",
+    "crates/morf-font",
+    "crates/morf-gpu",
+    "crates/morf-hal-core",
+    "crates/morf-hal-metal",
+    "crates/morf-hal-d3d12",
+    "crates/morf-hal-native",
+    "crates/morf-os",
+    "crates/morf-widgets",
+    "crates/morf-web",
+    "crates/moose-morf",
+    "crates/morf",
+    "crates/morf-access",
+    "crates/morf-native-dialog",
+    "crates/morf-headless",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[workspace.dependencies]
+morf-core = { path = "crates/morf-core" }
+morf-theme = { path = "crates/morf-theme" }
+morf-geometry = { path = "crates/morf-geometry" }
+morf-weld = { path = "crates/morf-weld" }
+morf-layout = { path = "crates/morf-layout" }
+morf-interact = { path = "crates/morf-interact" }
+morf-text = { path = "crates/morf-text" }
+morf-gpu = { path = "crates/morf-gpu" }
+morf-hal-core = { path = "crates/morf-hal-core" }
+morf-hal-metal = { path = "crates/morf-hal-metal" }
+morf-hal-d3d12 = { path = "crates/morf-hal-d3d12" }
+morf-os = { path = "crates/morf-os" }
+morf-widgets = { path = "crates/morf-widgets" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+large_stack_arrays = "deny"
+large_stack_frames = "deny"
+large_types_passed_by_value = "warn"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+# DAW plugin safety: panics at FFI boundaries must unwind into CallbackGuard, never abort the host.
+panic = "unwind"
+strip = true
+
+[profile.perf]
+inherits = "release"
+opt-level = 3
+panic = "unwind"
+strip = false

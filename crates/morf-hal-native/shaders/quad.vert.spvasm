@@ -1,0 +1,148 @@
+OpCapability Shader
+%1 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %2 "main" %gl_VertexIndex %gl_InstanceIndex %5 %6 %7
+OpDecorate %gl_VertexIndex BuiltIn VertexIndex
+OpDecorate %gl_InstanceIndex BuiltIn InstanceIndex
+OpMemberDecorate %_struct_8 0 Offset 0
+OpMemberDecorate %_struct_8 1 Offset 16
+OpDecorate %_runtimearr__struct_8 ArrayStride 32
+OpDecorate %_struct_10 Block
+OpMemberDecorate %_struct_10 0 NonWritable
+OpMemberDecorate %_struct_10 0 Offset 0
+OpDecorate %11 NonWritable
+OpDecorate %11 Binding 0
+OpDecorate %11 DescriptorSet 0
+OpDecorate %_struct_12 Block
+OpMemberDecorate %_struct_12 0 Offset 0
+OpDecorate %_struct_13 Block
+OpMemberDecorate %_struct_13 0 BuiltIn Position
+OpMemberDecorate %_struct_13 1 BuiltIn PointSize
+OpMemberDecorate %_struct_13 2 BuiltIn ClipDistance
+OpMemberDecorate %_struct_13 3 BuiltIn CullDistance
+OpDecorate %6 Location 0
+OpDecorate %7 Flat
+OpDecorate %7 Location 1
+%void = OpTypeVoid
+%15 = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%_ptr_Input_int = OpTypePointer Input %int
+%gl_VertexIndex = OpVariable %_ptr_Input_int Input
+%gl_InstanceIndex = OpVariable %_ptr_Input_int Input
+%float = OpTypeFloat 32
+%v4float = OpTypeVector %float 4
+%v4uint = OpTypeVector %uint 4
+%_struct_8 = OpTypeStruct %v4float %v4uint
+%_runtimearr__struct_8 = OpTypeRuntimeArray %_struct_8
+%_struct_10 = OpTypeStruct %_runtimearr__struct_8
+%_ptr_StorageBuffer__struct_10 = OpTypePointer StorageBuffer %_struct_10
+%11 = OpVariable %_ptr_StorageBuffer__struct_10 StorageBuffer
+%int_0 = OpConstant %int 0
+%_ptr_StorageBuffer_v4float = OpTypePointer StorageBuffer %v4float
+%int_1 = OpConstant %int 1
+%_ptr_StorageBuffer_v4uint = OpTypePointer StorageBuffer %v4uint
+%v2float = OpTypeVector %float 2
+%uint_26 = OpConstant %uint 26
+%uint_1 = OpConstant %uint 1
+%uint_52 = OpConstant %uint 52
+%float_2 = OpConstant %float 2
+%float_1 = OpConstant %float 1
+%float_0_5 = OpConstant %float 0.5
+%uint_255 = OpConstant %uint 255
+%bool = OpTypeBool
+%uint_2 = OpConstant %uint 2
+%uint_3 = OpConstant %uint 3
+%uint_6 = OpConstant %uint 6
+%uint_8 = OpConstant %uint 8
+%float_0 = OpConstant %float 0
+%_struct_12 = OpTypeStruct %v4float
+%_ptr_PushConstant__struct_12 = OpTypePointer PushConstant %_struct_12
+%42 = OpVariable %_ptr_PushConstant__struct_12 PushConstant
+%_ptr_PushConstant_float = OpTypePointer PushConstant %float
+%float_n0_5 = OpConstant %float -0.5
+%45 = OpConstantComposite %v2float %float_0 %float_0
+%_ptr_PushConstant_v4float = OpTypePointer PushConstant %v4float
+%_arr_float_uint_1 = OpTypeArray %float %uint_1
+%_struct_13 = OpTypeStruct %v4float %float %_arr_float_uint_1 %_arr_float_uint_1
+%_ptr_Output__struct_13 = OpTypePointer Output %_struct_13
+%5 = OpVariable %_ptr_Output__struct_13 Output
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+%_ptr_Output_v2float = OpTypePointer Output %v2float
+%6 = OpVariable %_ptr_Output_v2float Output
+%_ptr_Output_uint = OpTypePointer Output %uint
+%7 = OpVariable %_ptr_Output_uint Output
+%52 = OpConstantComposite %v2float %float_1 %float_1
+%2 = OpFunction %void None %15
+%53 = OpLabel
+%54 = OpLoad %int %gl_VertexIndex
+%55 = OpBitcast %uint %54
+%56 = OpLoad %int %gl_InstanceIndex
+%57 = OpBitcast %uint %56
+%58 = OpAccessChain %_ptr_StorageBuffer_v4float %11 %int_0 %57 %int_0
+%59 = OpLoad %v4float %58
+%60 = OpAccessChain %_ptr_StorageBuffer_v4uint %11 %int_0 %57 %int_1
+%61 = OpLoad %v4uint %60
+%62 = OpShiftRightLogical %uint %uint_26 %55
+%63 = OpBitwiseAnd %uint %62 %uint_1
+%64 = OpConvertUToF %float %63
+%65 = OpShiftRightLogical %uint %uint_52 %55
+%66 = OpBitwiseAnd %uint %65 %uint_1
+%67 = OpConvertUToF %float %66
+%68 = OpCompositeConstruct %v2float %64 %67
+%69 = OpVectorTimesScalar %v2float %68 %float_2
+%70 = OpFSub %v2float %69 %52
+%71 = OpVectorShuffle %v2float %59 %59 2 3
+%72 = OpVectorTimesScalar %v2float %71 %float_0_5
+%73 = OpCompositeExtract %uint %61 0
+%74 = OpBitwiseAnd %uint %73 %uint_255
+%75 = OpIEqual %bool %74 %uint_2
+%76 = OpIEqual %bool %74 %uint_3
+%77 = OpLogicalOr %bool %75 %76
+%78 = OpLogicalNot %bool %77
+OpSelectionMerge %79 None
+OpBranchConditional %78 %80 %79
+%80 = OpLabel
+%81 = OpUGreaterThanEqual %bool %74 %uint_6
+%82 = OpULessThanEqual %bool %74 %uint_8
+%83 = OpLogicalAnd %bool %81 %82
+OpBranch %79
+%79 = OpLabel
+%84 = OpPhi %bool %77 %53 %83 %80
+%85 = OpSelect %float %84 %float_0 %float_1
+%86 = OpCompositeConstruct %v2float %85 %85
+%87 = OpFAdd %v2float %72 %86
+%88 = OpFMul %v2float %70 %87
+%89 = OpVectorShuffle %v2float %59 %59 0 1
+%90 = OpFAdd %v2float %89 %72
+%91 = OpFAdd %v2float %90 %88
+%92 = OpAccessChain %_ptr_PushConstant_float %42 %int_0 %uint_2
+%93 = OpLoad %float %92
+%94 = OpFOrdLessThan %bool %93 %float_n0_5
+OpSelectionMerge %95 None
+OpBranchConditional %94 %96 %97
+%96 = OpLabel
+OpBranch %95
+%97 = OpLabel
+%98 = OpAccessChain %_ptr_PushConstant_v4float %42 %int_0
+%99 = OpLoad %v4float %98
+%100 = OpVectorShuffle %v2float %99 %99 2 3
+OpBranch %95
+%95 = OpLabel
+%101 = OpPhi %v2float %45 %96 %100 %97
+%102 = OpFSub %v2float %91 %101
+%103 = OpVectorTimesScalar %v2float %102 %float_2
+%104 = OpAccessChain %_ptr_PushConstant_v4float %42 %int_0
+%105 = OpLoad %v4float %104
+%106 = OpVectorShuffle %v2float %105 %105 0 1
+%107 = OpFDiv %v2float %103 %106
+%108 = OpFSub %v2float %107 %52
+%109 = OpCompositeExtract %float %108 0
+%110 = OpCompositeExtract %float %108 1
+%111 = OpCompositeConstruct %v4float %109 %110 %float_0 %float_1
+%112 = OpAccessChain %_ptr_Output_v4float %5 %int_0
+OpStore %112 %111
+OpStore %6 %88
+OpStore %7 %57
+OpReturn
+OpFunctionEnd

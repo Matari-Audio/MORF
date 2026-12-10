@@ -1,0 +1,15 @@
+[package]
+name = "morf-kit-entry"
+description = "MORF 2 kit: one-line text entry and fields; multiline edit, typed values and the colour picker follow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit = { path = "../morf-kit" }
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "morf-weld"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf-geometry.workspace = true
+
+[lints]
+workspace = true

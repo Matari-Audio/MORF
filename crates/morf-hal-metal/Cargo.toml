@@ -1,0 +1,19 @@
+[package]
+name = "morf-hal-metal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+morf-core.workspace = true
+morf-gpu.workspace = true
+morf-hal-core.workspace = true
+
+[features]
+default = []
+metal-ffi = ["morf-hal-core/ffi-staging"]

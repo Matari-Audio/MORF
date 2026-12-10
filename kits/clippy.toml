@@ -1,0 +1,4 @@
+array-size-threshold = 65536
+stack-size-threshold = 65536
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

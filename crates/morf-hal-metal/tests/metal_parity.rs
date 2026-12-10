@@ -1,0 +1,416 @@
+//! Metal backend ABI, layout, 3-slot staging, L-shape damage, cache-path, and strict `clang++` MSL
+//! shader parity tests (runs on Linux and macOS).
+
+#![cfg(feature = "metal-ffi")]
+
+use core::mem::{align_of, offset_of, size_of};
+use std::path::PathBuf;
+use std::process::Command;
+
+use morf_hal_metal::{
+    ATLAS_STAGING_BYTES, CGSize, DEFAULT_FRAME_SPEC, DrawableTracker, FRAMES_IN_FLIGHT,
+    MTLClearColor, MTLOrigin, MTLRegion, MTLScissorRect, MTLSize, MTLViewport, MetalFfiExecutor,
+    POST_MSL_SRC, QUAD_MSL_SRC, STROKE_MSL_SRC, atlas_staging_range, builtin_shader_fingerprint,
+    clamp_damage_tiles, consume_frame_spec, pipeline_cache_path, present_uv_scale, quad_spec_flags,
+    set_pipeline_cache_dir, staging_layout, stroke_spec_flags, stroke_window_extent,
+};
+use morf_hal_core::ffi::{FfiError, FfiExecutor, RenderPassDesc, ScissorRect};
+
+/// Strict C++14 stub of `<metal_stdlib>` covering every MSL 2.1+ type, qualifier, texture op, and
+/// math builtin used by `quad.metal`, `stroke.metal`, and `post.metal`.
+const STRICT_METAL_STDLIB_HEADER: &str = r#"
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#define device
+#define constant const
+#define thread
+#define fragment
+#define vertex
+
+using uint = uint32_t;
+
+namespace metal {
+struct bool3 {
+    bool x, y, z;
+    bool3(bool a = false, bool b = false, bool c = false) : x(a), y(b), z(c) {}
+};
+inline bool all(bool3 v) { return v.x && v.y && v.z; }
+inline bool any(bool3 v) { return v.x || v.y || v.z; }
+
+struct uint2 {
+    uint x, y;
+    uint2(uint a = 0, uint b = 0) : x(a), y(b) {}
+};
+struct uint4 {
+    uint x, y, z, w;
+    uint4(uint a = 0, uint b = 0, uint c = 0, uint d = 0) : x(a), y(b), z(c), w(d) {}
+};
+struct int2 {
+    int x, y;
+    int2() : x(0), y(0) {}
+    int2(int a, int b) : x(a), y(b) {}
+    explicit int2(int s) : x(s), y(s) {}
+    int2 operator+(int2 o) const { return {x + o.x, y + o.y}; }
+    int2 operator-(int2 o) const { return {x - o.x, y - o.y}; }
+};
+
+struct float2 {
+    float x, y;
+    float2() : x(0), y(0) {}
+    explicit float2(float s) : x(s), y(s) {}
+    float2(float a, float b) : x(a), y(b) {}
+    explicit operator int2() const { return {static_cast<int>(x), static_cast<int>(y)}; }
+    float2 operator-() const { return {-x, -y}; }
+    float2 operator+(float2 o) const { return {x + o.x, y + o.y}; }
+    float2 operator-(float2 o) const { return {x - o.x, y - o.y}; }
+    float2 operator*(float2 o) const { return {x * o.x, y * o.y}; }
+    float2 operator/(float2 o) const { return {x / o.x, y / o.y}; }
+    float2 operator*(float s) const { return {x * s, y * s}; }
+    float2 operator/(float s) const { return {x / s, y / s}; }
+    float2 operator+(float s) const { return {x + s, y + s}; }
+    float2 operator-(float s) const { return {x - s, y - s}; }
+    float2& operator+=(float2 o) { x += o.x; y += o.y; return *this; }
+};
+inline float2 operator*(float s, float2 v) { return {s * v.x, s * v.y}; }
+
+struct float3 {
+    float x, y, z;
+    float r, g, b;
+    float3() : x(0), y(0), z(0), r(0), g(0), b(0) {}
+    explicit float3(float s) : x(s), y(s), z(s), r(s), g(s), b(s) {}
+    float3(float a, float b_, float c) : x(a), y(b_), z(c), r(a), g(b_), b(c) {}
+    float3(float2 v, float c) : x(v.x), y(v.y), z(c), r(v.x), g(v.y), b(c) {}
+    float2 xy;
+    float3 operator+(float3 o) const { return {x + o.x, y + o.y, z + o.z}; }
+    float3 operator-(float3 o) const { return {x - o.x, y - o.y, z - o.z}; }
+    float3 operator*(float3 o) const { return {x * o.x, y * o.y, z * o.z}; }
+    float3 operator/(float3 o) const { return {x / o.x, y / o.y, z / o.z}; }
+    float3 operator+(float s) const { return {x + s, y + s, z + s}; }
+    float3 operator-(float s) const { return {x - s, y - s, z - s}; }
+    float3 operator*(float s) const { return {x * s, y * s, z * s}; }
+    float3 operator/(float s) const { return {x / s, y / s, z / s}; }
+    bool3 operator<=(float3 o) const { return {x <= o.x, y <= o.y, z <= o.z}; }
+    bool3 operator>(float3 o) const { return {x > o.x, y > o.y, z > o.z}; }
+};
+inline float3 operator*(float s, float3 v) { return {s * v.x, s * v.y, s * v.z}; }
+inline float3 operator-(float s, float3 v) { return {s - v.x, s - v.y, s - v.z}; }
+
+struct float4 {
+    float x, y, z, w;
+    float r, g, b, a;
+    float2 xy, zw;
+    float3 rgb;
+    float4() : x(0), y(0), z(0), w(0), r(0), g(0), b(0), a(0), xy(), zw(), rgb() {}
+    explicit float4(float s) : x(s), y(s), z(s), w(s), r(s), g(s), b(s), a(s), xy(s), zw(s), rgb(s) {}
+    float4(float a_, float b_, float c_, float d_) : x(a_), y(b_), z(c_), w(d_), r(a_), g(b_), b(c_), a(d_), xy(a_, b_), zw(c_, d_), rgb(a_, b_, c_) {}
+    float4(float2 p, float2 q) : float4(p.x, p.y, q.x, q.y) {}
+    float4(float2 p, float c_, float d_) : float4(p.x, p.y, c_, d_) {}
+    float4(float a_, float b_, float2 q) : float4(a_, b_, q.x, q.y) {}
+    float4(float3 v, float d_) : float4(v.x, v.y, v.z, d_) {}
+    float4 operator+(float4 o) const { return {x + o.x, y + o.y, z + o.z, w + o.w}; }
+    float4 operator-(float4 o) const { return {x - o.x, y - o.y, z - o.z, w - o.w}; }
+    float4 operator*(float4 o) const { return {x * o.x, y * o.y, z * o.z, w * o.w}; }
+    float4 operator*(float s) const { return {x * s, y * s, z * s, w * s}; }
+    float4 operator/(float s) const { return {x / s, y / s, z / s, w / s}; }
+    float4& operator*=(float s) { x *= s; y *= s; z *= s; w *= s; return *this; }
+    float4& operator*=(float4 o) { x *= o.x; y *= o.y; z *= o.z; w *= o.w; return *this; }
+};
+
+struct sampler {};
+struct level { float v; explicit level(float x) : v(x) {} };
+
+template<typename T>
+struct texture2d {
+    float4 read(uint2 coord, uint lod = 0) const { (void)coord; (void)lod; return float4(0.0f); }
+    float4 sample(sampler s, float2 uv, level l = level(0.0f)) const { (void)s; (void)uv; (void)l; return float4(0.0f); }
+};
+
+inline void discard_fragment() {}
+template<typename Dst, typename Src> inline Dst as_type(Src v) { Dst d; std::memcpy(&d, &v, sizeof(Dst)); return d; }
+
+inline float abs(float x) { return std::fabs(x); }
+inline float2 abs(float2 v) { return {std::fabs(v.x), std::fabs(v.y)}; }
+inline float floor(float x) { return std::floor(x); }
+inline float2 floor(float2 v) { return {std::floor(v.x), std::floor(v.y)}; }
+inline float ceil(float x) { return std::ceil(x); }
+inline float2 ceil(float2 v) { return {std::ceil(v.x), std::ceil(v.y)}; }
+inline float rint(float x) { return std::rint(x); }
+inline float sqrt(float x) { return std::sqrt(x); }
+inline float sin(float x) { return std::sin(x); }
+inline float cos(float x) { return std::cos(x); }
+inline float atan2(float y, float x) { return std::atan2(y, x); }
+inline float exp(float x) { return std::exp(x); }
+inline float pow(float a, float b) { return std::pow(a, b); }
+inline float3 pow(float3 a, float3 b) { return {std::pow(a.x, b.x), std::pow(a.y, b.y), std::pow(a.z, b.z)}; }
+inline float sign(float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); }
+inline float min(float a, float b) { return a < b ? a : b; }
+inline uint min(uint a, uint b) { return a < b ? a : b; }
+inline float max(float a, float b) { return a > b ? a : b; }
+inline uint max(uint a, uint b) { return a > b ? a : b; }
+inline float2 min(float2 a, float2 b) { return {min(a.x, b.x), min(a.y, b.y)}; }
+inline float2 max(float2 a, float2 b) { return {max(a.x, b.x), max(a.y, b.y)}; }
+inline float3 max(float3 a, float3 b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
+inline float4 max(float4 a, float4 b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z), max(a.w, b.w)}; }
+inline int clamp(int x, int lo, int hi) { return x < lo ? lo : (x > hi ? hi : x); }
+inline float clamp(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
+inline float2 clamp(float2 x, float2 lo, float2 hi) { return {clamp(x.x, lo.x, hi.x), clamp(x.y, lo.y, hi.y)}; }
+inline float3 clamp(float3 x, float3 lo, float3 hi) { return {clamp(x.x, lo.x, hi.x), clamp(x.y, lo.y, hi.y), clamp(x.z, lo.z, hi.z)}; }
+inline float dot(float2 a, float2 b) { return a.x * b.x + a.y * b.y; }
+inline float dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+inline float length(float2 v) { return std::sqrt(dot(v, v)); }
+inline float2 normalize(float2 v) { return v / length(v); }
+inline float mix(float a, float b, float t) { return a + (b - a) * t; }
+inline float2 mix(float2 a, float2 b, float2 t) { return {mix(a.x, b.x, t.x), mix(a.y, b.y, t.y)}; }
+inline float2 mix(float2 a, float2 b, float t) { return {mix(a.x, b.x, t), mix(a.y, b.y, t)}; }
+inline float3 mix(float3 a, float3 b, float3 t) { return {mix(a.x, b.x, t.x), mix(a.y, b.y, t.y), mix(a.z, b.z, t.z)}; }
+inline float4 mix(float4 a, float4 b, float t) { return {mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.z, b.z, t), mix(a.w, b.w, t)}; }
+inline float2 step(float2 edge, float2 x) { return {x.x < edge.x ? 0.0f : 1.0f, x.y < edge.y ? 0.0f : 1.0f}; }
+inline float3 step(float3 edge, float3 x) { return {x.x < edge.x ? 0.0f : 1.0f, x.y < edge.y ? 0.0f : 1.0f, x.z < edge.z ? 0.0f : 1.0f}; }
+inline float3 select(float3 a, float3 b, bool3 c) { return {c.x ? b.x : a.x, c.y ? b.y : a.y, c.z ? b.z : a.z}; }
+} // namespace metal
+"#;
+
+/// Strips Metal `[[...]]` attributes (replacing `[[function_constant(N)]]` with concrete `= true/false`
+/// values for each specialization permutation) and validates full syntax & types with `clang++`.
+fn check_msl_permutation(dir: &std::path::Path, name: &str, src: &str, consts: &[(&str, bool)]) {
+    let mut patched = src.to_string();
+    for &(cname, val) in consts {
+        let needle_prefix = format!("constant bool {cname} [[function_constant(");
+        let start = patched.find(&needle_prefix).unwrap_or_else(|| panic!("{name} missing `{needle_prefix}`"));
+        let end = patched[start..].find(';').expect("function_constant declaration ends with ';'") + start;
+        let replacement = format!("constant bool {cname} = {}", if val { "true" } else { "false" });
+        patched.replace_range(start..end, &replacement);
+    }
+    // Strip remaining Metal [[...]] attributes so standard clang++ C++14 parses every declaration strictly.
+    let mut cleaned = String::with_capacity(patched.len());
+    let bytes = patched.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j + 1 < bytes.len() && !(bytes[j] == b']' && bytes[j + 1] == b']') { j += 1; }
+            i = (j + 2).min(bytes.len());
+        } else {
+            cleaned.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    let tag: String = consts.iter().map(|&(k, v)| format!("_{k}{}", u8::from(v))).collect();
+    let cpp = dir.join(format!("{name}{tag}.cpp"));
+    std::fs::write(&cpp, cleaned).expect("write msl cpp");
+    let out = Command::new("clang++")
+        .args(["-std=c++14", "-fsyntax-only", "-Wall", "-Wextra", "-Wno-unused-parameter", "-I"])
+        .arg(dir)
+        .arg(&cpp)
+        .output()
+        .expect("spawn clang++");
+    assert!(
+        out.status.success(),
+        "clang++ failed on {name}{tag}:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn strict_clang_msl_validates_all_shaders_and_specialization_permutations() {
+    let dir = std::env::temp_dir().join(format!("morf_metal_msl_check_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    std::fs::write(dir.join("metal_stdlib"), STRICT_METAL_STDLIB_HEADER).expect("write metal_stdlib");
+
+    // Verify exact function_constant indices and glyph_atlas binding slot.
+    assert!(QUAD_MSL_SRC.contains("constant bool LDR [[function_constant(0)]];"));
+    assert!(QUAD_MSL_SRC.contains("constant bool HAS_CLIP [[function_constant(1)]];"));
+    assert!(QUAD_MSL_SRC.contains("texture2d<float> glyph_atlas [[texture(5)]]"));
+    assert!(STROKE_MSL_SRC.contains("constant bool LDR [[function_constant(0)]];"));
+    assert!(STROKE_MSL_SRC.contains("constant bool HAS_CLIP [[function_constant(1)]];"));
+    assert!(STROKE_MSL_SRC.contains("constant bool STROKE_GRAD [[function_constant(2)]];"));
+
+    for ldr in [false, true] {
+        for has_clip in [false, true] {
+            check_msl_permutation(&dir, "quad", QUAD_MSL_SRC, &[("LDR", ldr), ("HAS_CLIP", has_clip)]);
+            for stroke_grad in [false, true] {
+                check_msl_permutation(
+                    &dir,
+                    "stroke",
+                    STROKE_MSL_SRC,
+                    &[("LDR", ldr), ("HAS_CLIP", has_clip), ("STROKE_GRAD", stroke_grad)],
+                );
+            }
+        }
+    }
+    check_msl_permutation(&dir, "post", POST_MSL_SRC, &[]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn darwin_64bit_metal_struct_abi_layouts_are_exact() {
+    // Verified against Apple SDK 64-bit LP64 headers (aarch64-apple-darwin & x86_64-apple-darwin).
+    assert_eq!((size_of::<MTLScissorRect>(), align_of::<MTLScissorRect>()), (32, 8));
+    assert_eq!(
+        (offset_of!(MTLScissorRect, x), offset_of!(MTLScissorRect, y), offset_of!(MTLScissorRect, width), offset_of!(MTLScissorRect, height)),
+        (0, 8, 16, 24)
+    );
+    assert_eq!((size_of::<MTLOrigin>(), align_of::<MTLOrigin>()), (24, 8));
+    assert_eq!((offset_of!(MTLOrigin, x), offset_of!(MTLOrigin, y), offset_of!(MTLOrigin, z)), (0, 8, 16));
+    assert_eq!((size_of::<MTLSize>(), align_of::<MTLSize>()), (24, 8));
+    assert_eq!((offset_of!(MTLSize, width), offset_of!(MTLSize, height), offset_of!(MTLSize, depth)), (0, 8, 16));
+    assert_eq!((size_of::<MTLRegion>(), align_of::<MTLRegion>()), (48, 8));
+    assert_eq!((offset_of!(MTLRegion, origin), offset_of!(MTLRegion, size)), (0, 24));
+    assert_eq!((size_of::<MTLViewport>(), align_of::<MTLViewport>()), (48, 8));
+    assert_eq!(
+        (
+            offset_of!(MTLViewport, origin_x),
+            offset_of!(MTLViewport, origin_y),
+            offset_of!(MTLViewport, width),
+            offset_of!(MTLViewport, height),
+            offset_of!(MTLViewport, znear),
+            offset_of!(MTLViewport, zfar),
+        ),
+        (0, 8, 16, 24, 32, 40)
+    );
+    assert_eq!((size_of::<MTLClearColor>(), align_of::<MTLClearColor>()), (32, 8));
+    assert_eq!(
+        (offset_of!(MTLClearColor, r), offset_of!(MTLClearColor, g), offset_of!(MTLClearColor, b), offset_of!(MTLClearColor, a)),
+        (0, 8, 16, 24)
+    );
+    assert_eq!((size_of::<CGSize>(), align_of::<CGSize>()), (16, 8));
+    assert_eq!((offset_of!(CGSize, width), offset_of!(CGSize, height)), (0, 8));
+}
+
+#[test]
+fn three_slot_staging_layout_is_disjoint_and_aligned() {
+    assert_eq!(FRAMES_IN_FLIGHT, 3);
+    let (ring_cap, total_cap) = staging_layout(100_000).expect("valid staging layout");
+    assert_eq!(ring_cap % 256, 0);
+    assert!(ring_cap >= 100_000);
+    assert_eq!(total_cap, ring_cap + FRAMES_IN_FLIGHT * ATLAS_STAGING_BYTES);
+
+    let mut prev_end = ring_cap;
+    for slot in 0..FRAMES_IN_FLIGHT {
+        let (start, end) = atlas_staging_range(ring_cap, slot);
+        assert_eq!(start, prev_end, "slot {slot} must be contiguous and non-overlapping");
+        assert_eq!(end - start, ATLAS_STAGING_BYTES);
+        assert!(end <= total_cap);
+        prev_end = end;
+    }
+    assert_eq!(prev_end, total_cap);
+    assert_eq!(atlas_staging_range(ring_cap, FRAMES_IN_FLIGHT), atlas_staging_range(ring_cap, 0));
+    assert_eq!(staging_layout(usize::MAX), None);
+}
+
+#[test]
+fn l_shape_damage_clamping_and_present_uv_scale() {
+    // L-shaped resize damage (right strip + bottom strip) on 1200x800 viewport.
+    let tiles = [
+        [1000, 0, 250, 800],   // clamped to [1000, 0, 200, 800]
+        [0, 650, 1000, 200],   // clamped to [0, 650, 1000, 150]
+        [1200, 0, 50, 50],     // wholly outside -> dropped
+        [10, 10, 0, 40],       // zero width -> dropped
+    ];
+    let mut out = [[0u32; 4]; 16];
+    let n = clamp_damage_tiles(&tiles, [1200, 800], &mut out);
+    assert_eq!(n, 2);
+    assert_eq!(out[0], [1000, 0, 200, 800]);
+    assert_eq!(out[1], [0, 650, 1000, 150]);
+    let strip_px: u64 = out[..n].iter().map(|r| u64::from(r[2]) * u64::from(r[3])).sum();
+    let merged_bbox_px: u64 = 1200 * 800;
+    assert!(strip_px < merged_bbox_px / 2, "L-shape strips ({strip_px}) must be far smaller than merged bbox ({merged_bbox_px})");
+
+    // Regression test: non-256-aligned viewport 300x200 on 512x256 pooled target must map output [0..300, 0..200]
+    // onto [0..300/512, 0..200/256] of the target texture, never [0..1, 0..1].
+    let uv = present_uv_scale([300, 200], [512, 256], [300, 200]);
+    assert!((uv[0] * 300.0 - 300.0 / 512.0).abs() < 1e-6);
+    assert!((uv[1] * 200.0 - 200.0 / 256.0).abs() < 1e-6);
+}
+
+#[test]
+fn drawable_tracker_assigns_stable_indices_across_rotating_drawables() {
+    let mut tr = DrawableTracker::default();
+    assert_eq!(tr.slot_for(0x1000), (0, false));
+    assert_eq!(tr.slot_for(0x2000), (1, false));
+    assert_eq!(tr.slot_for(0x3000), (2, false));
+    // Re-acquiring existing drawables in any order keeps exact indices without eviction.
+    assert_eq!(tr.slot_for(0x1000), (0, false));
+    assert_eq!(tr.slot_for(0x3000), (2, false));
+    assert_eq!(tr.slot_for(0x2000), (1, false));
+    // 4th drawable gets slot 3; 5th forces FIFO eviction at slot 0.
+    assert_eq!(tr.slot_for(0x4000), (3, false));
+    assert_eq!(tr.slot_for(0x5000), (0, true));
+    tr.reset();
+    assert_eq!(tr.slot_for(0x9000), (0, false));
+}
+
+#[test]
+fn pipeline_cache_path_and_specialization_flags() {
+    let fp = builtin_shader_fingerprint();
+    assert_ne!(fp, 0);
+    let custom = PathBuf::from("/tmp/morf-metal-cache-unit-test");
+    set_pipeline_cache_dir(Some(Some(custom.clone())));
+    let p = pipeline_cache_path(0x1234_5678_9abc_def0, fp).expect("override path");
+    assert_eq!(p.parent(), Some(custom.as_path()));
+    let fname = p.file_name().expect("filename").to_string_lossy();
+    assert!(fname.contains("123456789abcdef0") && fname.ends_with(".mtlarc"));
+
+    set_pipeline_cache_dir(Some(None));
+    assert_eq!(pipeline_cache_path(0x1, fp), None);
+    set_pipeline_cache_dir(None);
+
+    assert_eq!(quad_spec_flags(false, false), 0);
+    assert_eq!(quad_spec_flags(true, false), 1);
+    assert_eq!(quad_spec_flags(false, true), 2);
+    assert_eq!(quad_spec_flags(true, true), 3);
+    assert_eq!(stroke_spec_flags(true, true, true), 7);
+    assert_eq!(stroke_spec_flags(false, false, true), 4);
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn executor_validates_pass_and_scissor_bounds() {
+    let mut staging = [0u8; 64];
+    // SAFETY: null Metal handles are never dereferenced on non-macOS error paths; `staging` is live.
+    let mut exec = unsafe { MetalFfiExecutor::new(core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), &[], staging.as_mut_ptr(), staging.len(), &[]) };
+    assert_eq!(exec.begin_render_pass(RenderPassDesc { width: 0, height: 10, clear_color: None }), Err(FfiError::InvalidDimensions { width: 0, height: 10 }));
+    exec.begin_render_pass(RenderPassDesc { width: 100, height: 80, clear_color: None }).expect("begin");
+    assert_eq!(exec.begin_render_pass(RenderPassDesc { width: 100, height: 80, clear_color: None }), Err(FfiError::NestedRenderPass));
+    assert!(matches!(exec.set_scissor(ScissorRect { x: 90, y: 0, width: 20, height: 10 }), Err(FfiError::ScissorOutOfBounds { .. })));
+    assert!(matches!(exec.set_scissor(ScissorRect { x: 0, y: 0, width: 0, height: 10 }), Err(FfiError::ScissorOutOfBounds { .. })));
+    assert_eq!(exec.finish(), Err(FfiError::UnclosedRenderPass));
+}
+
+#[test]
+fn frame_spec_defaults_conservatively_and_consumes_override_once() {
+    assert_eq!(DEFAULT_FRAME_SPEC, 6);
+    assert_eq!(DEFAULT_FRAME_SPEC, stroke_spec_flags(false, true, true));
+
+    // Unspecialized caller (`None`) must conservatively enable HAS_CLIP (bit 1) and STROKE_GRAD (bit 2).
+    let mut slot: Option<u32> = None;
+    let default_bits = consume_frame_spec(&mut slot);
+    assert_eq!(default_bits, 6);
+    assert_ne!(default_bits & 2, 0, "default frame_spec must keep HAS_CLIP enabled");
+    assert_ne!(default_bits & 4, 0, "default frame_spec must keep STROKE_GRAD enabled");
+    assert_eq!(slot, None);
+
+    // Explicit per-frame override is consumed exactly once, then subsequent frames revert to conservative 6.
+    for bits in [0u32, 2, 4, 6] {
+        slot = Some(bits);
+        assert_eq!(consume_frame_spec(&mut slot), bits);
+        assert_eq!(slot, None);
+        assert_eq!(consume_frame_spec(&mut slot), 6);
+    }
+}
+
+#[test]
+fn malformed_stroke_window_saturates_without_underflow() {
+    assert_eq!(stroke_window_extent([100, 50, 20, 10]), [0, 0]);
+    assert_eq!(stroke_window_extent([100, 10, 20, 50]), [0, 40]);
+    assert_eq!(stroke_window_extent([10, 100, 50, 20]), [40, 0]);
+    assert_eq!(stroke_window_extent([u32::MAX, u32::MAX, 0, 0]), [0, 0]);
+    assert_eq!(stroke_window_extent([10, 20, 10, 20]), [0, 0]);
+    assert_eq!(stroke_window_extent([10, 20, 110, 80]), [100, 60]);
+}

@@ -1,0 +1,936 @@
+//! Native GPU command-stream executors (Vulkan, Metal, Direct3D 12), the
+//! `dispatch_stream` bridge from [`crate::CommandEncoder`] streams, a
+//! zero-dependency recording verifier, and the [`GpuPresenter`] frame path.
+
+use crate::atlas::{AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc};
+use crate::{BackdropBarrier, CommandEncoder, FrameDamage, GpuPrimitive, GpuStyle, RingSlice, Split, StrokeDraw, TripleRingBuffer};
+pub use morf_hal_core::ffi::{
+    CommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor,
+    GpuCommand, GpuFrame, GpuShader, GpuSubmitError, NativeSurface, PipelineId, PresentAges,
+    PresentConfig, RenderPassDesc, ScissorRect, SurfaceId, dispatch_stream,
+};
+#[cfg(any(feature = "vulkan", feature = "vulkan-ffi"))]
+use morf_hal_core::ffi::{copy_staging, stage_atlas_rows, validate_pass_dims, validate_scissor_i32};
+use morf_hal_core::ffi::validate_upload;
+
+// ============================================================================
+// Zero-dependency SPIR-V 1.3 assembler + shader artifacts, MSL, and HLSL SM 5.0
+// ============================================================================
+
+/// `spirv-dis` text of the shaders in `shaders/*.{vert,frag}` (regenerate with `shaders/build.sh`).
+/// `quad.vert`: instance `i` expands `GpuPrimitive` `i` (binding 0) to 2 triangles, padded 1 px for AA
+/// unless it carries its own margin; push constants `[viewport_w, viewport_h, 0, 0]`.
+pub const QUAD_VERT_SPVASM: &str = include_str!("../shaders/quad.vert.spvasm");
+/// `quad.frag`: premultiplied linear light matching `LinearFramebuffer`. Quad (kind 0: Q8.8 radius,
+/// Q4.4 border, OKLab `COLOR_RAMP` gradient when `payload >= 1`, top specular rim), SDF Arc (kind 1,
+/// HDR emissive), Glyph outline (kind 2, `GLYPH_CURVES`), analytical erf Shadow (kind 4).
+pub const QUAD_FRAG_SPVASM: &str = include_str!("../shaders/quad.frag.spvasm");
+/// `post.vert`: fullscreen triangle for the bloom and present passes.
+pub const POST_VERT_SPVASM: &str = include_str!("../shaders/post.vert.spvasm");
+/// `post.frag`: Dual-Kawase bloom down/up sampling and the HDR present (roll-off, sRGB, IGN dither).
+pub const POST_FRAG_SPVASM: &str = include_str!("../shaders/post.frag.spvasm");
+/// `stroke.vert`: vertex-extruded oriented segment quads with caps, bevels, and miter joins.
+pub const STROKE_VERT_SPVASM: &str = include_str!("../shaders/stroke.vert.spvasm");
+/// `stroke.frag`: analytic AA fragment shader for oriented stroke quads (direct Voronoi and union composite).
+pub const STROKE_FRAG_SPVASM: &str = include_str!("../shaders/stroke.frag.spvasm");
+/// Every shader module the Vulkan backend builds, by source name.
+pub const SPIRV_SHADERS: [(&str, &str); 6] = [("quad.vert", QUAD_VERT_SPVASM), ("quad.frag", QUAD_FRAG_SPVASM), ("post.vert", POST_VERT_SPVASM), ("post.frag", POST_FRAG_SPVASM), ("stroke.vert", STROKE_VERT_SPVASM), ("stroke.frag", STROKE_FRAG_SPVASM)];
+
+const SPV_OPS: &str = "Undef=1 ExtInstImport=11 ExtInst=12 Capability=17 MemoryModel=14 EntryPoint=15 ExecutionMode=16 Decorate=71 MemberDecorate=72 TypeVoid=19 TypeBool=20 TypeInt=21 \
+    TypeFloat=22 TypeVector=23 TypeImage=25 TypeSampledImage=27 TypeArray=28 TypeRuntimeArray=29 TypeStruct=30 TypePointer=32 TypeFunction=33 ConstantTrue=41 ConstantFalse=42 Constant=43 \
+    ConstantComposite=44 SpecConstantTrue=48 SpecConstantFalse=49 Function=54 FunctionEnd=56 Variable=59 Load=61 Store=62 AccessChain=65 VectorShuffle=79 CompositeConstruct=80 CompositeExtract=81 \
+    ImageFetch=95 ImageWrite=99 Image=100 ImageSampleExplicitLod=88 ConvertFToU=109 ConvertFToS=110 ConvertSToF=111 ConvertUToF=112 Bitcast=124 SNegate=126 FNegate=127 IAdd=128 FAdd=129 ISub=130 FSub=131 IMul=132 FMul=133 UDiv=134 FDiv=136 UMod=137 SMod=139 FMod=141 \
+    VectorTimesScalar=142 Dot=148 Any=154 All=155 LogicalOr=166 LogicalAnd=167 LogicalNot=168 Select=169 IEqual=170 INotEqual=171 UGreaterThan=172 SGreaterThan=173 UGreaterThanEqual=174 SGreaterThanEqual=175 ULessThan=176 SLessThan=177 ULessThanEqual=178 SLessThanEqual=179 FOrdEqual=180 FUnordEqual=181 FOrdNotEqual=182 FUnordNotEqual=183 FOrdLessThan=184 FUnordLessThan=185 FOrdGreaterThan=186 FUnordGreaterThan=187 \
+    FOrdLessThanEqual=188 FUnordLessThanEqual=189 FOrdGreaterThanEqual=190 FUnordGreaterThanEqual=191 ShiftRightLogical=194 ShiftRightArithmetic=195 ShiftLeftLogical=196 BitwiseOr=197 BitwiseXor=198 BitwiseAnd=199 BitReverse=204 ControlBarrier=224 AtomicCompareExchange=230 Phi=245 LoopMerge=246 SelectionMerge=247 \
+    Label=248 Branch=249 BranchConditional=250 Switch=251 Kill=252 Return=253";
+const SPV_ENUMS: &str = "SpecId=1 Shader=1 Logical=0 GLSL450=1 Vertex=0 Fragment=4 GLCompute=5 OriginUpperLeft=7 LocalSize=17 ArrayStride=6 Block=2 BuiltIn=11 Flat=14 NonWritable=24 NonReadable=25 \
+    Location=30 Binding=33 DescriptorSet=34 Offset=35 Position=0 PointSize=1 ClipDistance=3 CullDistance=4 VertexIndex=42 InstanceIndex=43 FragCoord=15 WorkgroupSize=25 GlobalInvocationId=28 WorkgroupId=26 LocalInvocationId=27 \
+    UniformConstant=0 Input=1 Output=3 Workgroup=4 Function=7 PushConstant=9 StorageBuffer=12 None=0 2D=1 Unknown=0 R32f=3 Rgba8=4 Lod=2 \
+    Round=1 FAbs=4 FSign=6 Floor=8 Ceil=9 Fract=10 Sin=13 Cos=14 Atan2=25 Pow=26 Exp=27 Log=28 Exp2=29 Log2=30 Sqrt=31 FMin=37 UMin=38 SMin=39 FMax=40 UMax=41 SMax=42 FClamp=43 UClamp=44 SClamp=45 FMix=46 Step=48 SmoothStep=49 Length=66 Normalize=69";
+
+fn spv_lookup(table: &str, name: &str) -> Option<u32> {
+    table.split_ascii_whitespace().find_map(|kv| kv.split_once('=').filter(|&(k, _)| k == name).and_then(|(_, v)| v.parse().ok()))
+}
+
+fn spv_id<'a>(names: &mut std::collections::HashMap<&'a str, u32>, name: &'a str) -> u32 {
+    let next = names.len() as u32 + 1;
+    *names.entry(name).or_insert(next)
+}
+
+/// Assembles `spirv-dis` text (one instruction per line) into a SPIR-V 1.3 module. Like `spirv-as`, every
+/// `%name` gets the next id at its first appearance; `OpConstant` literals of `OpTypeFloat` types are `f32`.
+pub fn assemble_spirv(text: &str) -> Result<Vec<u32>, FfiError> {
+    const BAD: FfiError = FfiError::Backend("malformed SPIR-V assembly");
+    let (mut names, mut floats, mut body) = (std::collections::HashMap::with_capacity(text.len() / 24), Vec::new(), Vec::with_capacity(4096));
+    let mut toks = Vec::with_capacity(16);
+    let mut words: Vec<u32> = Vec::with_capacity(16);
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(';')) {
+        toks.clear();
+        toks.extend(line.split_ascii_whitespace());
+        let (result, rest) = match toks.as_slice() { [r, "=", rest @ ..] => (Some(r.strip_prefix('%').ok_or(BAD)?), rest), rest => (None, rest) };
+        let (op, args) = rest.split_first().ok_or(BAD)?;
+        let opcode = op.strip_prefix("Op").and_then(|o| spv_lookup(SPV_OPS, o)).ok_or(BAD)?;
+        let rid = result.map(|r| spv_id(&mut names, r));
+        words.clear();
+        for &t in args {
+            if let Some(n) = t.strip_prefix('%') { words.push(spv_id(&mut names, n)); }
+            else if let Some(s) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                let mut bytes = s.as_bytes().to_vec();
+                bytes.resize((s.len() + 4) & !3, 0);
+                words.extend(bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)));
+            } else if let Some(v) = t.split('|').try_fold(0, |acc, e| spv_lookup(SPV_ENUMS, e).map(|v| acc | v)) { words.push(v); }
+            else if opcode == 43 && words.first().is_some_and(|ty| floats.contains(ty)) { words.push(t.parse::<f32>().map_err(|_| BAD)?.to_bits()); }
+            else { words.push(t.parse::<i64>().map_err(|_| BAD)? as u32); }
+        }
+        if let Some(rid) = rid {
+            if opcode == 22 { floats.push(rid); }
+            words.insert(usize::from(!(op.starts_with("OpType") || matches!(opcode, 11 | 248))), rid);
+        }
+        body.push(((words.len() as u32 + 1) << 16) | opcode);
+        body.extend_from_slice(&words);
+    }
+    Ok([&[0x0723_0203, 0x0001_0300, 0, names.len() as u32 + 1, 0][..], &body].concat())
+}
+
+/// Metal Shading Language (MSL 2.1+) built-in shaders (from `morf-hal-metal`, parity with Vulkan GLSL).
+pub use morf_hal_metal::{POST_MSL_SRC, QUAD_MSL_SRC, STROKE_MSL_SRC};
+
+/// Direct3D 12 HLSL SM 5.1/6.0 built-in shaders (from `morf-hal-d3d12`, parity with Vulkan GLSL, validated via DXC).
+pub use morf_hal_d3d12::{POST_HLSL_SRC, QUAD_HLSL_SRC, STROKE_HLSL_SRC};
+
+/// Whether `MORF_REQUIRE_GPU` is enabled in the environment (refuses silent CPU fallback).
+#[must_use] pub fn gpu_required() -> bool {
+    std::env::var_os("MORF_REQUIRE_GPU").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+// ============================================================================
+// Zero-dependency recording verifier (always compiled with default features)
+// ============================================================================
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DryRunReport {
+    pub render_passes: u32, pub pipeline_binds: u32, pub scissor_updates: u32,
+    pub upload_calls: u32, pub uploaded_bytes: usize, pub draw_calls: u32,
+    pub total_vertices: u64, pub total_instances: u64, pub presented_surface: Option<SurfaceId>,
+    pub atlas_uploads: u32, pub atlas_bytes: usize,
+}
+
+/// Validates every command like a strict driver would and records telemetry; the CPU
+/// fallback path of [`GpuPresenter`] dispatches through it.
+#[derive(Debug)]
+pub struct DryRunFfiVerifier {
+    max_pipelines: u32, staging_capacity: usize, active_pass: Option<(u32, u32)>,
+    bound_pipeline: Option<PipelineId>, scissor_set: bool, report: DryRunReport, atlases: Vec<AtlasTextureDesc>,
+}
+
+/// The recording executor used by tests and the CPU fallback.
+pub type RecordingFfiExecutor = DryRunFfiVerifier;
+
+impl DryRunFfiVerifier {
+    #[must_use] pub const fn new(max_pipelines: u32, staging_capacity: usize) -> Self {
+        Self { max_pipelines, staging_capacity, active_pass: None, bound_pipeline: None, scissor_set: false, report: DryRunReport { render_passes: 0, pipeline_binds: 0, scissor_updates: 0, upload_calls: 0, uploaded_bytes: 0, draw_calls: 0, total_vertices: 0, total_instances: 0, presented_surface: None, atlas_uploads: 0, atlas_bytes: 0 }, atlases: Vec::new() }
+    }
+    #[must_use] pub fn with_atlases(mut self, atlases: &[AtlasTextureDesc]) -> Self { self.atlases = atlases.to_vec(); self }
+    /// Registers (or replaces, by id) an atlas texture.
+    pub fn register_atlas(&mut self, desc: AtlasTextureDesc) { self.atlases.retain(|a| a.id != desc.id); self.atlases.push(desc); }
+    /// Clears per-frame state and telemetry; keeps registered atlases.
+    pub fn reset(&mut self, staging_capacity: usize) { *self = Self { atlases: core::mem::take(&mut self.atlases), ..Self::new(self.max_pipelines, staging_capacity) }; }
+    #[must_use] pub const fn report(&self) -> DryRunReport { self.report }
+}
+
+impl FfiExecutor for DryRunFfiVerifier {
+    fn begin_render_pass(&mut self, desc: RenderPassDesc) -> Result<(), FfiError> {
+        if self.active_pass.is_some() { return Err(FfiError::NestedRenderPass); }
+        if desc.width == 0 || desc.height == 0 { return Err(FfiError::InvalidDimensions { width: desc.width, height: desc.height }); }
+        self.active_pass = Some((desc.width, desc.height)); self.bound_pipeline = None; self.scissor_set = false; self.report.render_passes += 1; Ok(())
+    }
+    fn bind_pipeline(&mut self, pipeline: PipelineId) -> Result<(), FfiError> {
+        if self.active_pass.is_none() { return Err(FfiError::CommandOutsideRenderPass("BindPipeline")); }
+        if pipeline.0 >= self.max_pipelines { return Err(FfiError::UnknownPipeline(pipeline)); }
+        self.bound_pipeline = Some(pipeline); self.report.pipeline_binds += 1; Ok(())
+    }
+    fn set_scissor(&mut self, rect: ScissorRect) -> Result<(), FfiError> {
+        let Some((pass_w, pass_h)) = self.active_pass else { return Err(FfiError::CommandOutsideRenderPass("SetScissor")); };
+        if rect.width == 0 || rect.height == 0 || rect.x.checked_add(rect.width).is_none_or(|x| x > pass_w) || rect.y.checked_add(rect.height).is_none_or(|y| y > pass_h) {
+            return Err(FfiError::ScissorOutOfBounds { rect, pass_w, pass_h });
+        }
+        self.scissor_set = true; self.report.scissor_updates += 1; Ok(())
+    }
+    fn upload_slice(&mut self, offset: usize, bytes: &[u8]) -> Result<usize, FfiError> {
+        validate_upload(offset, bytes.len(), self.staging_capacity)?;
+        self.report.upload_calls += 1; self.report.uploaded_bytes += bytes.len(); Ok(0)
+    }
+    fn upload_atlas_rect(&mut self, upload: AtlasUploadDesc<'_>) -> Result<(), FfiError> {
+        if self.active_pass.is_some() { return Err(FfiError::UploadInsideRenderPass); }
+        let tex = self.atlases.iter().find(|a| a.id == upload.texture).ok_or(FfiError::UnknownAtlas(upload.texture))?;
+        upload.validate(tex)?;
+        self.report.atlas_uploads += 1; self.report.atlas_bytes += upload.packed_len(); Ok(())
+    }
+    fn draw_instanced(&mut self, draw: DrawCall) -> Result<(), FfiError> {
+        if self.active_pass.is_none() { return Err(FfiError::CommandOutsideRenderPass("DrawInstanced")); }
+        if self.bound_pipeline.is_none() { return Err(FfiError::NoPipelineBound); }
+        if !self.scissor_set { return Err(FfiError::NoScissorSet); }
+        if draw.vertex_count == 0 || draw.instance_count == 0 { return Err(FfiError::EmptyDrawCall); }
+        self.report.draw_calls += 1; self.report.total_vertices += u64::from(draw.vertex_count); self.report.total_instances += u64::from(draw.instance_count); Ok(())
+    }
+    fn backdrop_blur(&mut self, b: BackdropBarrier) -> Result<(), FfiError> {
+        let Some((pass_w, pass_h)) = self.active_pass else { return Err(FfiError::CommandOutsideRenderPass("BackdropBlur")); };
+        if self.bound_pipeline.is_none() { return Err(FfiError::NoPipelineBound); }
+        if !self.scissor_set { return Err(FfiError::NoScissorSet); }
+        let [x0, y0, x1, y1] = b.window;
+        if x0 >= x1 || y0 >= y1 || x1 > pass_w || y1 > pass_h { return Err(FfiError::InvalidDimensions { width: x1.saturating_sub(x0), height: y1.saturating_sub(y0) }); }
+        self.report.draw_calls += 3; self.report.total_vertices += 3 + 2 * 6; self.report.total_instances += 3; Ok(())
+    }
+    fn draw_stroke(&mut self, s: StrokeDraw) -> Result<(), FfiError> {
+        let Some((pw, ph)) = self.active_pass else { return Err(FfiError::CommandOutsideRenderPass("DrawStroke")); };
+        if self.bound_pipeline.is_none() { return Err(FfiError::NoPipelineBound); }
+        if !self.scissor_set { return Err(FfiError::NoScissorSet); }
+        if s.segs == 0 { return Err(FfiError::EmptyDrawCall); }
+        let [x0, y0, x1, y1] = s.window;
+        if s.union && (x0 >= x1 || y0 >= y1 || x1 > pw || y1 > ph) { return Err(FfiError::InvalidDimensions { width: x1.saturating_sub(x0), height: y1.saturating_sub(y0) }); }
+        self.report.draw_calls += 1 + u32::from(s.union);
+        self.report.total_vertices += if s.union { 12 } else { 6 };
+        self.report.total_instances += u64::from(s.segs) + u64::from(s.union);
+        Ok(())
+    }
+    fn bind_shader(&mut self, _slot: Option<u32>, _blend: crate::BlendMode) -> Result<(), FfiError> {
+        if self.active_pass.is_none() { return Err(FfiError::CommandOutsideRenderPass("BindShader")); }
+        self.bound_pipeline = Some(PipelineId(0)); self.report.pipeline_binds += 1; Ok(())
+    }
+    fn push_layer(&mut self, _layer: u32) -> Result<(), FfiError> {
+        if self.active_pass.is_none() { return Err(FfiError::CommandOutsideRenderPass("PushLayer")); }
+        self.bound_pipeline = Some(PipelineId(0)); Ok(())
+    }
+    fn pop_layer(&mut self, _layer: u32) -> Result<(), FfiError> {
+        if self.active_pass.is_none() { return Err(FfiError::CommandOutsideRenderPass("PopLayer")); }
+        self.bound_pipeline = Some(PipelineId(0)); self.report.draw_calls += 1; Ok(())
+    }
+    fn end_render_pass(&mut self) -> Result<(), FfiError> {
+        if self.active_pass.take().is_none() { return Err(FfiError::NoActiveRenderPass); }
+        self.bound_pipeline = None; self.scissor_set = false; Ok(())
+    }
+    fn present(&mut self, surface: SurfaceId) -> Result<(), FfiError> {
+        if self.active_pass.is_some() { return Err(FfiError::PresentInsideRenderPass); }
+        if self.report.presented_surface.is_some() { return Err(FfiError::DuplicatePresent); }
+        self.report.presented_surface = Some(surface); Ok(())
+    }
+    fn finish(&mut self) -> Result<(), FfiError> { if self.active_pass.is_some() { Err(FfiError::UnclosedRenderPass) } else { Ok(()) } }
+}
+
+#[cfg(any(feature = "vulkan", feature = "vulkan-ffi"))]
+#[allow(unsafe_code, non_camel_case_types)]
+pub mod vulkan;
+#[cfg(any(feature = "metal", feature = "metal-ffi"))]
+pub mod metal {
+    pub use morf_hal_metal::*;
+}
+#[cfg(any(feature = "d3d12", feature = "d3d12-ffi"))]
+pub mod d3d12 {
+    pub use morf_hal_d3d12::*;
+}
+
+// ============================================================================
+// Native GPU hardware probe & presenter (zero external dependencies)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuActiveBackend { Vulkan, Metal, D3d12, ParallelCpu }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuCapabilities { pub backend: GpuActiveBackend, pub driver_loaded: bool, pub device_name: &'static str }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuSubmitReceipt {
+    pub backend: GpuActiveBackend, pub hardware_dispatched: bool, pub frame_index: u64,
+    pub primitive_count: usize, pub style_count: usize, pub uploaded_bytes: usize, pub viewport: [u32; 2],
+    pub command_count: usize, pub draw_calls: usize, pub atlas_uploads: usize, pub atlas_bytes: usize,
+    /// Primitive/style bytes copied again after they were serialized (0 when written in place in the GPU's ring).
+    pub copied_bytes: usize,
+    /// Pixels the frame redraws: the viewport for full damage, the damage tiles' area otherwise (zgui's per-draw
+    /// `damage_px`, `crates/zgui-bench/src/probe.rs`): a work count that, unlike a timing, holds on any machine.
+    pub damage_px: u64,
+    /// The frame drew into the 8-bit target and was copied, without the HDR present pass ([`PresentConfig::direct`]).
+    pub direct: bool,
+    /// GPU time of the most recent frame the device has finished (frames run in flight, so usually an earlier
+    /// one; [`GpuPresenter::finish`] waits for this one), from timestamp queries. `None` without timestamps.
+    pub gpu_ns: Option<u64>,
+}
+
+
+/// The brightest colour a primitive of `frame` paints with: clip rects, path records and column spans also live in
+/// the style buffer, but they are reached through other fields and are not colours.
+#[cfg(any(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")), all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")), all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi"))))]
+fn hdr_peak(frame: &GpuFrame<'_>) -> f32 {
+    frame.prims.iter().filter(|p| p.kind() != Some(morf_gpu::PrimitiveKind::Shader)).filter_map(|p| frame.styles.get(p.style_id as usize)).flat_map(|s| &s.fill_linear[..3]).fold(0.0f32, |m, &c| m.max(c))
+}
+
+/// The bounds `[x, y, w, h]` of `damage`, `None` for a full frame and an empty rect for none.
+#[cfg(any(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")), all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")), all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi"))))]
+fn damage_bounds(damage: &FrameDamage) -> Option<[u32; 4]> {
+    match *damage {
+        FrameDamage::Full => None,
+        FrameDamage::None => Some([0; 4]),
+        FrameDamage::Tiles { rects, len } => Some(rects[..len].iter().fold([0; 4], |b, &[x, y, tw, th]| {
+            if b[2] == 0 || b[3] == 0 { return [x, y, tw, th]; }
+            let (x0, y0) = (b[0].min(x), b[1].min(y));
+            [x0, y0, (b[0] + b[2]).max(x.saturating_add(tw)) - x0, (b[1] + b[3]).max(y.saturating_add(th)) - y0]
+        })),
+    }
+}
+
+/// Scans `prims` and `styles` once to report `(has_clip, has_stroke_grad)` for shader specialization.
+#[cfg(any(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")), all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")), all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi"))))]
+fn frame_spec(prims: &[GpuPrimitive], styles: &[GpuStyle]) -> (bool, bool) {
+    let (mut has_clip, mut has_stroke_grad) = (false, false);
+    for p in prims {
+        has_clip |= (p.clip_id & 0x0fff_ffff) != 0;
+        if !has_stroke_grad && p.kind() == Some(morf_gpu::PrimitiveKind::Stroke) {
+            has_stroke_grad = styles.get(p.style_id as usize).is_some_and(|s| s.specular_linear[0] >= 0.5);
+        }
+    }
+    (has_clip, has_stroke_grad)
+}
+
+/// Number of `crate::PipelineKind` variants (pipeline ids `0..PIPELINE_COUNT`).
+pub const PIPELINE_COUNT: u32 = 5;
+const SSBO_ALIGN: usize = 256;
+const INITIAL_RING_SLOT_BYTES: usize = 64 * 1024;
+const CPU_CAPS: GpuCapabilities = GpuCapabilities { backend: GpuActiveBackend::ParallelCpu, driver_loaded: false, device_name: "Parallel CPU (morf-gpu)" };
+
+/// Frame presenter: serializes primitives/styles once, into the device's mapped ring (or the CPU
+/// [`TripleRingBuffer`] without one), encodes with
+/// [`CommandEncoder`], and dispatches through [`dispatch_stream`] to the native device
+/// (real Vulkan on Linux) or to the [`DryRunFfiVerifier`] CPU-fallback path.
+#[derive(Debug)]
+pub struct GpuPresenter {
+    caps: GpuCapabilities, frame_index: u64, ring: TripleRingBuffer<u8>, encoder: CommandEncoder, verifier: DryRunFfiVerifier,
+    /// This frame's backdrop blurs and pipeline changes (reused: no allocation once warm).
+    splits: Vec<Split>,
+    /// Reusable buffers for z-order-preserving direct-stroke batching (zero alloc once warm).
+    reordered: Vec<GpuPrimitive>, deferred: Vec<GpuPrimitive>,
+    /// Staging -> `DEVICE_LOCAL` persistent record buffer copies `(src_ring_off, dst_records_off, byte_len)`.
+    record_copies: Vec<(usize, usize, usize)>, glyph_cache: morf_gpu::glyph::GlyphAtlasCache, require_gpu: bool,
+    #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))] vulkan: Option<vulkan::VulkanDevice>,
+    #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))] metal: Option<metal::MetalDevice>,
+    #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))] d3d12: Option<d3d12::D3d12Device>,
+}
+
+impl GpuPresenter {
+    /// Probes native GPU hardware with the default [`crate::AdapterFilter`].
+    #[must_use] pub fn probe() -> Self { Self::probe_with_filter(&crate::AdapterFilter::default()) }
+
+    /// Probes native GPU hardware (Vulkan/Metal/D3D12) and falls back to `ParallelCpu` when no
+    /// adapter passes `filter` or no driver loads.
+    #[must_use] pub fn probe_with_filter(filter: &crate::AdapterFilter) -> Self {
+        #[allow(unused_mut)] let mut caps = CPU_CAPS;
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        let vulkan = vulkan::VulkanDevice::new(filter).ok();
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = &vulkan { caps = GpuCapabilities { backend: GpuActiveBackend::Vulkan, driver_loaded: true, device_name: dev.tier_label() }; }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        let metal = metal::MetalDevice::new(filter).ok();
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = &metal { caps = GpuCapabilities { backend: GpuActiveBackend::Metal, driver_loaded: true, device_name: dev.tier_label() }; }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        let d3d12 = d3d12::D3d12Device::new(filter).ok();
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = &d3d12 { caps = GpuCapabilities { backend: GpuActiveBackend::D3d12, driver_loaded: true, device_name: dev.tier_label() }; }
+        let _ = filter;
+        let ring = match TripleRingBuffer::new(INITIAL_RING_SLOT_BYTES) { Ok(r) => r, Err(_) => unreachable!("non-zero ring capacity") };
+        Self {
+            caps, frame_index: 0, ring, encoder: CommandEncoder::with_capacity(64), verifier: DryRunFfiVerifier::new(PIPELINE_COUNT, 0), splits: Vec::new(), reordered: Vec::new(), deferred: Vec::new(), record_copies: Vec::new(), glyph_cache: morf_gpu::glyph::GlyphAtlasCache::default(), require_gpu: false,
+            #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))] vulkan,
+            #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))] metal,
+            #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))] d3d12,
+        }
+    }
+
+    #[must_use] pub const fn capabilities(&self) -> GpuCapabilities { self.caps }
+    #[must_use] pub const fn frame_count(&self) -> u64 { self.frame_index }
+    /// Cumulative `(gpu_bakes, atlas_hits, atlas_clears)` for the GPU-baked glyph coverage atlas.
+    #[must_use] pub const fn glyph_atlas_stats(&self) -> (u64, u64, u64) { self.glyph_cache.stats() }
+    /// Refuses CPU fallback even when `MORF_REQUIRE_GPU` is not set in the environment.
+    pub fn set_require_gpu(&mut self, require: bool) { self.require_gpu = require; }
+
+    /// The live Vulkan device (atlas/target readback, adapter info), if hardware dispatch is active.
+    #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+    pub fn vulkan_device_mut(&mut self) -> Option<&mut vulkan::VulkanDevice> { self.vulkan.as_mut() }
+    /// The live Metal device on macOS, if hardware dispatch is active.
+    #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+    pub fn metal_device_mut(&mut self) -> Option<&mut metal::MetalDevice> { self.metal.as_mut() }
+    /// The live D3D12 device on Windows, if hardware dispatch is active.
+    #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+    pub fn d3d12_device_mut(&mut self) -> Option<&mut d3d12::D3d12Device> { self.d3d12.as_mut() }
+    /// Reads back the linear RGBA16F render target from whichever hardware backend is active.
+    pub fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() { let _ = viewport; return dev.read_target_linear(); }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() { return dev.read_target_linear(viewport); }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_mut() { return dev.read_target_linear(viewport); }
+        let _ = viewport;
+        Err(FfiError::Backend("no hardware GPU device for target readback"))
+    }
+    /// Reads back the RGBA8 offscreen present output from whichever hardware backend is active.
+    pub fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() { return dev.read_present_rgba8(); }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() { return dev.read_present_rgba8(); }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_mut() { return dev.read_present_rgba8(); }
+        Err(FfiError::Backend("no hardware GPU device for present readback"))
+    }
+
+    /// Whether a `viewport` frame draws over the pixels the native device already holds, so partial damage
+    /// across a resize is enough. `false` only when the device has no target for it yet or must reallocate it.
+    /// Whether `frame` must be submitted as [`FrameDamage::Full`]: its damage is partial, but the device would draw
+    /// it into the other of its 8-bit and HDR targets ([`PresentConfig::direct`]). Ask before taking atlas uploads:
+    /// [`Self::submit_frame`] refuses such a frame with [`FfiError::NeedsFullFrame`].
+    #[must_use] pub fn needs_full_frame(&self, frame: &GpuFrame<'_>) -> bool {
+        self.needs_full_frame_effects(frame, &crate::GpuFrameEffects::EMPTY)
+    }
+
+    #[must_use] pub fn needs_full_frame_effects(&self, frame: &GpuFrame<'_>, fx: &crate::GpuFrameEffects<'_>) -> bool {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_ref() {
+            let effects = !fx.is_empty() || frame.prims.iter().any(|p| matches!(p.kind(), Some(morf_gpu::PrimitiveKind::Backdrop | morf_gpu::PrimitiveKind::Shader)) || p.blend() != crate::BlendMode::SrcOver);
+            return dev.switches_target(hdr_peak(frame), effects, damage_bounds(&frame.damage));
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_ref() {
+            let effects = !fx.is_empty() || frame.prims.iter().any(|p| matches!(p.kind(), Some(morf_gpu::PrimitiveKind::Backdrop | morf_gpu::PrimitiveKind::Shader)) || p.blend() != crate::BlendMode::SrcOver);
+            return dev.switches_target(hdr_peak(frame), effects, damage_bounds(&frame.damage));
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_ref() {
+            let effects = !fx.is_empty() || frame.prims.iter().any(|p| matches!(p.kind(), Some(morf_gpu::PrimitiveKind::Backdrop | morf_gpu::PrimitiveKind::Shader)) || p.blend() != crate::BlendMode::SrcOver);
+            return dev.switches_target(hdr_peak(frame), effects, damage_bounds(&frame.damage));
+        }
+        let _ = (frame, fx);
+        false
+    }
+
+    #[must_use] pub fn keeps_target(&self, viewport: [u32; 2]) -> bool {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_ref() { return dev.keeps_target(viewport); }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_ref() { return dev.keeps_target(viewport); }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_ref() { return dev.keeps_target(viewport); }
+        let _ = viewport;
+        true
+    }
+    /// Sets (or with `None` disables) the offscreen HDR present pass; an attached surface always presents.
+    pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() { dev.set_present_config(config); }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() { dev.set_present_config(config); }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_mut() { dev.set_present_config(config); }
+        let _ = config;
+    }
+    /// Presents every later frame to `surface` through a swapchain (Vulkan `VK_KHR_xlib_surface` /
+    /// `VK_KHR_wayland_surface`). Errors leave the presenter rendering offscreen.
+    pub fn attach_surface(&mut self, surface: NativeSurface, width: u32, height: u32) -> Result<(), FfiError> {
+        self.attach_surface_with_alpha(surface, width, height, false)
+    }
+    /// Like [`Self::attach_surface`], configuring transparent/premultiplied compositing when `transparent` is `true`.
+    pub fn attach_surface_with_alpha(&mut self, surface: NativeSurface, width: u32, height: u32, transparent: bool) -> Result<(), FfiError> {
+        if width == 0 || height == 0 { return Err(FfiError::InvalidDimensions { width, height }); }
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() { return dev.attach_surface_with_alpha(surface, width, height, transparent); }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() { return dev.attach_surface_with_alpha(surface, width, height, transparent); }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_mut() { return dev.attach_surface_with_alpha(surface, width, height, transparent); }
+        let _ = (surface, transparent);
+        Err(FfiError::Backend("no native presentation backend"))
+    }
+    /// Updates swapchain transparency on an already-attached surface (rebuilding the swapchain if needed).
+    pub fn set_surface_transparent(&mut self, transparent: bool) {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() { dev.set_surface_transparent(transparent); }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() { dev.set_surface_transparent(transparent); }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_mut() { dev.set_surface_transparent(transparent); }
+        let _ = transparent;
+    }
+    /// Destroys the swapchain and surface (no-op when none is attached); rendering continues offscreen.
+    pub fn detach_surface(&mut self) {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() { dev.detach_surface(); }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() { dev.detach_surface(); }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_mut() { dev.detach_surface(); }
+    }
+
+    /// Overrides the on-disk pipeline cache directory (`VkPipelineCache`, `MTLBinaryArchive`, or
+    /// D3D12 PSO cache) for subsequent `GpuPresenter::probe` calls without mutating process
+    /// environment variables (`Some(None)` disables disk persistence; `None` restores default).
+    pub fn set_pipeline_cache_dir(dir: Option<Option<std::path::PathBuf>>) {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        vulkan::set_pipeline_cache_dir(dir);
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        metal::set_pipeline_cache_dir(dir);
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        d3d12::set_pipeline_cache_dir(dir);
+        #[cfg(not(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")),
+        )))]
+        let _ = dir;
+    }
+
+    /// Pre-compiles custom fragment shaders into the persistent pipeline cache (`VkPipelineCache`,
+    /// `MTLBinaryArchive`, or D3D12 PSO cache) so the first frame using them does not stall on PSO
+    /// compilation. No-op on CPU fallback backends.
+    pub fn warm_shaders(&mut self, shaders: &[crate::GpuShader<'_>]) -> Result<(), FfiError> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() {
+            let pairs: Vec<(u64, &[u32])> = shaders.iter().filter(|s| !s.spirv.is_empty()).map(|s| (s.id, s.spirv)).collect();
+            dev.warm_shaders(&pairs)?;
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() {
+            let pairs: Vec<(u64, &str)> = shaders.iter().filter(|s| !s.msl.is_empty()).map(|s| (s.id, s.msl)).collect();
+            dev.warm_shaders(&pairs)?;
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_mut() {
+            let pairs: Vec<(u64, &str)> = shaders.iter().filter(|s| !s.hlsl.is_empty()).map(|s| (s.id, s.hlsl)).collect();
+            dev.warm_shaders(&pairs)?;
+        }
+        let _ = shaders;
+        Ok(())
+    }
+
+    /// Registers (or replaces, by id) an atlas texture on the active device and the CPU verifier.
+    pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
+        if desc.width == 0 || desc.height == 0 { return Err(FfiError::InvalidDimensions { width: desc.width, height: desc.height }); }
+        if desc.id == AtlasTextureId::GLYPH_CURVES { self.glyph_cache.invalidate(); }
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() { dev.register_atlas(desc)?; }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() { dev.register_atlas(desc)?; }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_mut() { dev.register_atlas(desc)?; }
+        self.verifier.register_atlas(desc);
+        Ok(())
+    }
+
+    /// Encodes and dispatches one frame. `FrameDamage::None` with no atlas uploads submits nothing.
+    /// A lost GPU device degrades the presenter to `ParallelCpu` and returns the error.
+    pub fn submit_frame(&mut self, frame: &GpuFrame<'_>) -> Result<GpuSubmitReceipt, GpuSubmitError> {
+        self.submit_frame_full(frame, &[], &crate::GpuFrameEffects::EMPTY)
+    }
+
+    /// Like [`Self::submit_frame`], also staging `records` into the persistent `DEVICE_LOCAL` record buffer
+    /// (binding 6) so cached local-origin path/stroke records upload once on cache miss.
+    pub fn submit_frame_records(&mut self, frame: &GpuFrame<'_>, records: &[crate::RecordUpload<'_>]) -> Result<GpuSubmitReceipt, GpuSubmitError> {
+        self.submit_frame_full(frame, records, &crate::GpuFrameEffects::EMPTY)
+    }
+
+    /// Encodes and dispatches one frame together with layer targets, built-in/custom effect chains, and backdrops.
+    pub fn submit_frame_effects(&mut self, frame: &GpuFrame<'_>, fx: &crate::GpuFrameEffects<'_>) -> Result<GpuSubmitReceipt, GpuSubmitError> {
+        self.submit_frame_full(frame, &[], fx)
+    }
+
+    /// Full submission combining persistent `records` and `GpuFrameEffects`.
+    pub fn submit_frame_full(&mut self, frame: &GpuFrame<'_>, records: &[crate::RecordUpload<'_>], fx: &crate::GpuFrameEffects<'_>) -> Result<GpuSubmitReceipt, GpuSubmitError> {
+        let [w, h] = frame.viewport;
+        if w == 0 || h == 0 { return Err(FfiError::InvalidDimensions { width: w, height: h }.into()); }
+        let count = |n: usize| u32::try_from(n).map_err(|_| FfiError::UploadOutOfBounds { offset: 0, len: n, capacity: u32::MAX as usize });
+        let (instances, atlas_count) = (count(frame.prims.len())?, count(frame.atlas_uploads.len())?);
+        let is_direct = |p: &GpuPrimitive| p.kind() == Some(morf_gpu::PrimitiveKind::Stroke) && ((p.kind_flags_radius >> 8) & 1) == 0;
+        let use_glyph_atlas = {
+            #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+            { self.vulkan.is_some() }
+            #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+            { self.metal.is_some() }
+            #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+            { self.d3d12.is_some() }
+            #[cfg(not(any(
+                all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+                all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+                all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")),
+            )))]
+            { false }
+        };
+        if use_glyph_atlas { for u in frame.atlas_uploads { if u.texture == AtlasTextureId::GLYPH_CURVES { self.glyph_cache.note_curve_upload(u.rect.y, u.bytes); } } }
+        let (has_direct, has_glyphs) = (fx.layer_splits.is_empty() && frame.prims.iter().any(is_direct), use_glyph_atlas && frame.prims.iter().any(|p| p.kind() == Some(morf_gpu::PrimitiveKind::Glyph)));
+        if has_direct || has_glyphs {
+            self.reordered.clear();
+            self.deferred.clear();
+            if has_direct {
+                for &p in frame.prims {
+                    if is_direct(&p) { self.deferred.push(p); continue; }
+                    let (ax0, ay0, ax1, ay1) = (p.rect_px[0] - 1.0, p.rect_px[1] - 1.0, p.rect_px[0] + p.rect_px[2] + 1.0, p.rect_px[1] + p.rect_px[3] + 1.0);
+                    if matches!(p.kind(), Some(morf_gpu::PrimitiveKind::Backdrop | morf_gpu::PrimitiveKind::Shader)) || self.deferred.iter().any(|s| ax0 < s.rect_px[0] + s.rect_px[2] && s.rect_px[0] < ax1 && ay0 < s.rect_px[1] + s.rect_px[3] && s.rect_px[1] < ay1) { self.reordered.append(&mut self.deferred); }
+                    self.reordered.push(p);
+                }
+                self.reordered.append(&mut self.deferred);
+            } else { self.reordered.extend_from_slice(frame.prims); }
+        }
+        let (bake_prims, bake_styles, clear_glyph_atlas): (&[GpuPrimitive], &[GpuStyle], bool) = if has_glyphs { self.glyph_cache.prepare(&mut self.reordered, frame.styles) } else { (&[], &[], false) };
+        let prims: &[GpuPrimitive] = if has_direct || has_glyphs { &self.reordered } else { frame.prims };
+        let stroke_segs = |p: &GpuPrimitive| match p.kind_flags_radius >> 16 {
+            morf_gpu::WIDE_COUNT => { let b = p.payload.to_bits() as usize; frame.styles.get(b / 3).map_or(0, |st| [st.fill_linear, st.border_linear, st.specular_linear][b % 3][3].max(0.0) as u32) }
+            n => n,
+        };
+        // Pre-scan splits so any contiguous run of >= 2 direct strokes appends a [prim, seg] table after `styles`.
+        self.splits.clear();
+        let mut synth_bds: Vec<crate::GpuBackdrop> = Vec::new();
+        let mut synth_ops: Vec<crate::GpuEffectOp> = Vec::new();
+        let (mut pipe_state, mut table_vec4s, mut i, mut li) = ((None, crate::BlendMode::SrcOver), 0usize, 0usize, 0usize);
+        while i <= prims.len() {
+            while li < fx.layer_splits.len() && fx.layer_splits[li].prim() == i as u32 {
+                self.splits.push(fx.layer_splits[li]);
+                pipe_state = (None, crate::BlendMode::SrcOver);
+                li += 1;
+            }
+            let Some(p) = prims.get(i) else { break };
+            let want = ((p.kind() == Some(morf_gpu::PrimitiveKind::Shader)).then_some((p.kind_flags_radius >> 8) & 0xff), p.blend());
+            if want != pipe_state { self.splits.push(Split::Pipeline { prim: i as u32, shader: want.0, blend: want.1 }); pipe_state = want; }
+            if p.kind() == Some(morf_gpu::PrimitiveKind::Stroke) {
+                if is_direct(p) && fx.layer_splits.is_empty() {
+                    let (start, mut total_segs) = (i, 0u32);
+                    while i < prims.len() && is_direct(&prims[i]) { total_segs = total_segs.saturating_add(stroke_segs(&prims[i])); i += 1; }
+                    let batch = i - start > 1 && total_segs > 0;
+                    let target = if batch { let base = (frame.styles.len() * 3 + table_vec4s) as u32; table_vec4s += (total_segs as usize).div_ceil(2); base } else { start as u32 };
+                    if total_segs > 0 { self.splits.push(Split::Stroke(StrokeDraw { prim: start as u32, end_prim: i as u32, target, segs: total_segs, union: false, batch, window: [0; 4] })); }
+                    continue;
+                }
+                let (segs, r) = (stroke_segs(p), p.rect_px);
+                if is_direct(p) {
+                    if segs > 0 { self.splits.push(Split::Stroke(StrokeDraw { prim: i as u32, end_prim: i as u32 + 1, target: i as u32, segs, union: false, batch: false, window: [0; 4] })); }
+                } else {
+                    let win = [r[0].floor().max(0.0) as u32, r[1].floor().max(0.0) as u32, (r[0] + r[2]).ceil().max(0.0).min(w as f32) as u32, (r[1] + r[3]).ceil().max(0.0).min(h as f32) as u32];
+                    if segs > 0 && win[0] < win[2] && win[1] < win[3] { self.splits.push(Split::Stroke(StrokeDraw { prim: i as u32, end_prim: i as u32 + 1, target: i as u32, segs, union: true, batch: false, window: win })); }
+                }
+            } else if p.kind() == Some(morf_gpu::PrimitiveKind::Backdrop) {
+                if let Some(bd) = fx.backdrops.iter().find(|b| b.prim == i as u32) {
+                    let win = bd.window;
+                    if win[0] < win[2] && win[1] < win[3] {
+                        self.splits.push(Split::Backdrop(BackdropBarrier { prim: i as u32, window: win, radius: 0 }));
+                    }
+                } else if let Some(st1) = frame.styles.get(p.style_id as usize + 1) {
+                    let to_u32 = |arr: [f32; 4]| arr.map(|v| if v.is_finite() { v.max(0.0) as u32 } else { 0 });
+                    let win = to_u32(st1.border_linear);
+                    let px = to_u32(st1.specular_linear);
+                    let window = [win[0], win[1], win[2].min(w), win[3].min(h)];
+                    let pixels = [px[0], px[1], px[2].min(w), px[3].min(h)];
+                    if window[0] < window[2] && window[1] < window[3] && pixels[0] < pixels[2] && pixels[1] < pixels[3] {
+                        let start = synth_ops.len() as u32;
+                        let sigma = if p.payload.is_finite() { p.payload.max(0.0) } else { 0.0 };
+                        if sigma > 0.0 { synth_ops.push(crate::GpuEffectOp::Blur { sigma }); }
+                        synth_bds.push(crate::GpuBackdrop {
+                            pixels, window, style_vec4: p.style_id * 3,
+                            effects_start: start, effects_len: synth_ops.len() as u32 - start, prim: i as u32,
+                        });
+                        self.splits.push(Split::Backdrop(BackdropBarrier { prim: i as u32, window, radius: 0 }));
+                    }
+                }
+            }
+            i += 1;
+        }
+        let mut merged_bds: Vec<crate::GpuBackdrop> = Vec::new();
+        let mut merged_ops: Vec<crate::GpuEffectOp> = Vec::new();
+        #[allow(unused_variables)]
+        let eff_fx = merge_frame_effects(fx, &synth_bds, &synth_ops, &mut merged_bds, &mut merged_ops);
+        let prim_len = (prims.len() + bake_prims.len()) * 32;
+        let style_off = prim_len.next_multiple_of(SSBO_ALIGN);
+        let base_bake_style = (frame.styles.len() * 3 + table_vec4s).div_ceil(3);
+        let style_len = if bake_styles.is_empty() { frame.styles.len() * 48 + table_vec4s * 16 } else { (base_bake_style + bake_styles.len()) * 48 };
+        let record_off = (style_off + style_len).next_multiple_of(16);
+        let record_len: usize = records.iter().map(|r| r.records.len() * 48).sum();
+        let total = record_off + record_len;
+        if total > self.ring.slot_capacity() { self.ring = TripleRingBuffer::new(total.next_power_of_two())?; }
+
+        let epoch = self.frame_index + 1;
+        let handle = self.ring.begin_frame(epoch)?;
+        self.frame_index = epoch;
+        let all = self.ring.reserve(&handle, total)?;
+        // One host write straight into the mapped staging ring; `VulkanDevice::execute` copies only the active
+        // slices into `DEVICE_LOCAL` VRAM. Ring slot `epoch % 3` is free: at most two frames are in flight.
+        #[allow(unused_mut)] let mut dst: Option<&mut [u8]> = None;
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() {
+            let atlas_bytes = vulkan::atlas_uploads_bytes(frame.atlas_uploads);
+            match dev.ring_mut_with_atlas(self.ring.as_slice().len(), atlas_bytes) {
+                Ok(s) => dst = Some(s),
+                Err(e) => {
+                    if !bake_prims.is_empty() { self.glyph_cache.invalidate(); }
+                    if matches!(e, FfiError::Vulkan { .. }) { (self.vulkan, self.caps) = (None, CPU_CAPS); }
+                    self.ring.signal_gpu_completed(epoch);
+                    return Err(e.into());
+                }
+            }
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() {
+            match dev.ring_slot_mut(self.ring.as_slice().len(), all.slot_index) {
+                Ok(s) => dst = Some(s),
+                Err(e) => {
+                    if !bake_prims.is_empty() { self.glyph_cache.invalidate(); }
+                    if dev.is_device_lost() { (self.metal, self.caps) = (None, CPU_CAPS); }
+                    self.ring.signal_gpu_completed(epoch);
+                    return Err(e.into());
+                }
+            }
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_mut() {
+            match dev.ring_slot_mut(self.ring.as_slice().len(), all.slot_index) {
+                Ok(s) => dst = Some(s),
+                Err(e) => {
+                    if !bake_prims.is_empty() { self.glyph_cache.invalidate(); }
+                    if dev.is_device_lost() { (self.d3d12, self.caps) = (None, CPU_CAPS); }
+                    self.ring.signal_gpu_completed(epoch);
+                    return Err(e.into());
+                }
+            }
+        }
+        let dst = &mut dst.unwrap_or_else(|| self.ring.as_mut_slice())[all.offset_bytes..all.offset_bytes + total];
+        let (prim_dst, rest) = dst.split_at_mut(style_off);
+        let (style_dst, rec_dst) = rest.split_at_mut(record_off - style_off);
+        morf_gpu::glyph::write_prims(prims, 0, prim_dst);
+        if !bake_prims.is_empty() { morf_gpu::glyph::write_prims(bake_prims, base_bake_style as u32, &mut prim_dst[prims.len() * 32..]); }
+        let (styles_bytes, rest_styles) = style_dst.split_at_mut(frame.styles.len() * 48);
+        morf_gpu::glyph::write_styles(frame.styles, styles_bytes);
+        if table_vec4s > 0 {
+            let (mut cursor, vec4_slots) = (0usize, rest_styles.as_chunks_mut::<16>().0);
+            for split in &self.splits {
+                let Split::Stroke(st) = *split else { continue };
+                if !st.batch { continue; }
+                let (mut pair, mut half) = ([0.0f32; 4], 0usize);
+                for pid in st.prim..st.end_prim {
+                    for seg in 0..stroke_segs(&prims[pid as usize]) {
+                        (pair[half * 2], pair[half * 2 + 1], half) = (pid as f32, seg as f32, half + 1);
+                        if half == 2 { for (v, o) in pair.iter().zip(vec4_slots[cursor].as_chunks_mut::<4>().0) { *o = v.to_le_bytes(); } (cursor, half) = (cursor + 1, 0); }
+                    }
+                }
+                if half == 1 { (pair[2], pair[3]) = (0.0, 0.0); for (v, o) in pair.iter().zip(vec4_slots[cursor].as_chunks_mut::<4>().0) { *o = v.to_le_bytes(); } cursor += 1; }
+            }
+        }
+        if !bake_styles.is_empty() { morf_gpu::glyph::write_styles(bake_styles, &mut style_dst[base_bake_style * 48..]); }
+        #[allow(unused_variables)] let bake_spec = (!bake_prims.is_empty()).then_some((prims.len() as u32, bake_prims.len() as u32, clear_glyph_atlas));
+        self.record_copies.clear();
+        let mut rec_cur = 0usize;
+        for r in records {
+            let bytes = r.records.len() * 48;
+            if bytes == 0 { continue; }
+            morf_gpu::glyph::write_styles(r.records, &mut rec_dst[rec_cur..rec_cur + bytes]);
+            self.record_copies.push((all.offset_bytes + record_off + rec_cur, r.dst_slot as usize * 48, bytes));
+            rec_cur += bytes;
+        }
+        let slices = [RingSlice { len_bytes: prim_len, ..all }, RingSlice { offset_bytes: all.offset_bytes + style_off, len_bytes: style_len, ..all }];
+        let stream = self.encoder.encode_frame(epoch, frame.viewport, &frame.damage, &slices, atlas_count, instances, &self.splits)?;
+        let mut receipt = GpuSubmitReceipt {
+            backend: self.caps.backend, hardware_dispatched: false, frame_index: epoch, primitive_count: frame.prims.len(), style_count: frame.styles.len(),
+            uploaded_bytes: prim_len + style_len + record_len, viewport: frame.viewport, command_count: stream.len(), draw_calls: 0, atlas_uploads: 0, atlas_bytes: 0, copied_bytes: 0, gpu_ns: None, direct: false,
+            damage_px: match frame.damage {
+                FrameDamage::Full => u64::from(w) * u64::from(h),
+                FrameDamage::None => 0,
+                FrameDamage::Tiles { rects, len } => rects[..len].iter().map(|&[x, y, tw, th]| u64::from(tw.min(w.saturating_sub(x))) * u64::from(th.min(h.saturating_sub(y)))).sum(),
+            },
+        };
+        #[allow(unused_mut)] let mut result: Option<Result<DispatchStats, FfiError>> = None;
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if (!stream.is_empty() || !self.record_copies.is_empty()) && let Some(dev) = self.vulkan.as_mut() {
+            let ssbo = [(slices[0].offset_bytes, prim_len), (slices[1].offset_bytes, style_len)];
+            let (has_clip, has_stroke_grad) = frame_spec(prims, frame.styles);
+            dev.set_glyph_bake(bake_spec);
+            dev.set_frame_spec(has_clip, has_stroke_grad);
+            dev.set_damage_tiles(match frame.damage { FrameDamage::Tiles { ref rects, len } => &rects[..len], _ => &[] });
+            let res = dev.execute_effects(&stream, ssbo, &self.record_copies, frame.atlas_uploads, frame.clear_color, frame.viewport, hdr_peak(frame), damage_bounds(&frame.damage), frame.shaders, &eff_fx);
+            if res.is_err() && bake_spec.is_some() { self.glyph_cache.invalidate(); }
+            result = Some(res);
+            (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) = (true, dev.last_gpu_ns(), dev.direct());
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if (!stream.is_empty() || !self.record_copies.is_empty()) && let Some(dev) = self.metal.as_mut() {
+            let ssbo = [(slices[0].offset_bytes, prim_len), (slices[1].offset_bytes, style_len)];
+            let (has_clip, has_stroke_grad) = frame_spec(prims, frame.styles);
+            dev.set_glyph_bake(bake_spec);
+            dev.set_frame_spec(has_clip, has_stroke_grad);
+            dev.set_damage_tiles(match frame.damage { FrameDamage::Tiles { ref rects, len } => &rects[..len], _ => &[] });
+            let res = dev.execute(&stream, ssbo, &self.record_copies, frame.atlas_uploads, frame.clear_color, frame.viewport, hdr_peak(frame), damage_bounds(&frame.damage), frame.shaders, &eff_fx);
+            if res.is_err() && bake_spec.is_some() { self.glyph_cache.invalidate(); }
+            result = Some(res);
+            (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) = (true, dev.last_gpu_ns(), dev.direct());
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if (!stream.is_empty() || !self.record_copies.is_empty()) && let Some(dev) = self.d3d12.as_mut() {
+            let ssbo = [(slices[0].offset_bytes, prim_len), (slices[1].offset_bytes, style_len)];
+            let (has_clip, has_stroke_grad) = frame_spec(prims, frame.styles);
+            dev.set_glyph_bake(bake_spec);
+            dev.set_frame_spec(has_clip, has_stroke_grad);
+            dev.set_damage_tiles(match frame.damage { FrameDamage::Tiles { ref rects, len } => &rects[..len], _ => &[] });
+            let res = dev.execute(&stream, ssbo, &self.record_copies, frame.atlas_uploads, frame.clear_color, frame.viewport, hdr_peak(frame), damage_bounds(&frame.damage), frame.shaders, &eff_fx);
+            if res.is_err() && bake_spec.is_some() { self.glyph_cache.invalidate(); }
+            result = Some(res);
+            (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) = (true, dev.last_gpu_ns(), dev.direct());
+        }
+        if result.is_none() && !stream.is_empty() {
+            if self.require_gpu || gpu_required() {
+                self.ring.signal_gpu_completed(epoch);
+                return Err(FfiError::GpuRequired("MORF_REQUIRE_GPU=1 set, but no hardware GPU backend dispatched the frame").into());
+            }
+            let staging = self.ring.as_slice();
+            self.verifier.reset(staging.len());
+            result = Some(dispatch_stream(&mut self.verifier, &stream, staging, frame.atlas_uploads, frame.clear_color, SurfaceId(0)));
+        }
+        // The CPU path finishes here; Vulkan keeps at most two frames in flight and waits for a slot's previous
+        // frame before reusing it, so by the time this ring slot comes round again (three frames on) it is free.
+        self.ring.signal_gpu_completed(epoch);
+        match result {
+            None => Ok(receipt),
+            Some(Ok(st)) => { (receipt.draw_calls, receipt.atlas_uploads, receipt.atlas_bytes, receipt.copied_bytes) = (st.draw_calls, st.atlas_uploads, st.atlas_bytes, st.copied_bytes); Ok(receipt) }
+            Some(Err(e)) => {
+                #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+                if matches!(e, FfiError::Vulkan { .. }) { (self.vulkan, self.caps) = (None, CPU_CAPS); }
+                #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+                if self.metal.as_ref().is_some_and(metal::MetalDevice::is_device_lost) { (self.metal, self.caps) = (None, CPU_CAPS); }
+                #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+                if self.d3d12.as_ref().is_some_and(d3d12::D3d12Device::is_device_lost) { (self.d3d12, self.caps) = (None, CPU_CAPS); }
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Waits until the GPU has finished every submitted frame; returns the last frame's GPU ns (timestamps).
+    pub fn finish(&mut self) -> Result<Option<u64>, FfiError> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() {
+            if let Err(e) = dev.finish() {
+                if matches!(e, FfiError::Vulkan { .. }) { (self.vulkan, self.caps) = (None, CPU_CAPS); }
+                return Err(e);
+            }
+            return Ok(dev.last_gpu_ns());
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() {
+            let res = dev.finish();
+            let gpu_ns = dev.last_gpu_ns();
+            if dev.is_device_lost() { (self.metal, self.caps) = (None, CPU_CAPS); }
+            res?;
+            return Ok(gpu_ns);
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
+        if let Some(dev) = self.d3d12.as_mut() {
+            let res = dev.finish();
+            let gpu_ns = dev.last_gpu_ns();
+            if dev.is_device_lost() { (self.d3d12, self.caps) = (None, CPU_CAPS); }
+            res?;
+            return Ok(gpu_ns);
+        }
+        Ok(None)
+    }
+
+    /// Full-damage frame without atlas uploads; errors yield a non-dispatched receipt.
+    pub fn submit_quads(&mut self, prims: &[GpuPrimitive], styles: &[GpuStyle], width: u32, height: u32) -> GpuSubmitReceipt {
+        let frame = GpuFrame { damage: FrameDamage::Full, prims, styles, atlas_uploads: &[], viewport: [width, height], clear_color: None, shaders: &[] };
+        self.submit_frame(&frame).unwrap_or(GpuSubmitReceipt {
+            backend: self.caps.backend, hardware_dispatched: false, frame_index: self.frame_index, primitive_count: prims.len(), style_count: styles.len(),
+            uploaded_bytes: 0, viewport: [width, height], command_count: 0, draw_calls: 0, atlas_uploads: 0, atlas_bytes: 0, copied_bytes: 0, gpu_ns: None, damage_px: 0, direct: false,
+        })
+    }
+}
+
+/// Combines pre-encoded `fx` backdrops/ops with synthesized legacy backdrop blur entries without
+/// dropping pre-encoded backdrops or shifting `fx.layers` / `fx.backdrops` effect-op indices.
+fn merge_frame_effects<'a>(
+    fx: &crate::GpuFrameEffects<'a>,
+    synth_bds: &[crate::GpuBackdrop],
+    synth_ops: &[crate::GpuEffectOp],
+    merged_bds: &'a mut Vec<crate::GpuBackdrop>,
+    merged_ops: &'a mut Vec<crate::GpuEffectOp>,
+) -> crate::GpuFrameEffects<'a> {
+    if synth_bds.is_empty() {
+        return *fx;
+    }
+    merged_ops.clear();
+    merged_ops.reserve(fx.effect_ops.len() + synth_ops.len());
+    merged_ops.extend_from_slice(fx.effect_ops);
+    let ops_base = merged_ops.len() as u32;
+    merged_ops.extend_from_slice(synth_ops);
+
+    merged_bds.clear();
+    merged_bds.reserve(fx.backdrops.len() + synth_bds.len());
+    merged_bds.extend_from_slice(fx.backdrops);
+    merged_bds.extend(synth_bds.iter().map(|&bd| crate::GpuBackdrop {
+        effects_start: bd.effects_start + ops_base,
+        ..bd
+    }));
+
+    crate::GpuFrameEffects { backdrops: merged_bds, effect_ops: merged_ops, ..*fx }
+}
+
+#[cfg(test)]
+mod backdrop_merge_tests {
+    use super::*;
+
+    #[test]
+    fn submit_frame_effects_handles_mixed_preencoded_and_synthetic_backdrops() {
+        let mut presenter = GpuPresenter::probe();
+        let region_a = morf_gpu::BlurRegion { pixels: [8, 8, 64, 48], window: [0, 0, 80, 64], radius: 6 };
+        let region_b = morf_gpu::BlurRegion { pixels: [16, 16, 72, 56], window: [0, 0, 88, 72], radius: 12 };
+        let mut bd_a = GpuPrimitive::backdrop(&region_a, 0, 0);
+        bd_a.payload = 6.0;
+        let mut bd_b = GpuPrimitive::backdrop(&region_b, 2, 0);
+        bd_b.payload = 12.0;
+        let prims = [bd_a, bd_b];
+        let styles = [
+            GpuStyle { fill_linear: [0.0; 4], border_linear: [0.0; 4], specular_linear: [36.0, 28.0, 28.0, 20.0] },
+            GpuStyle { fill_linear: [-1.0, 0.0, 0.0, 0.0], border_linear: [0.0, 0.0, 80.0, 64.0], specular_linear: [8.0, 8.0, 64.0, 48.0] },
+            GpuStyle { fill_linear: [0.0; 4], border_linear: [0.0; 4], specular_linear: [44.0, 36.0, 28.0, 20.0] },
+            GpuStyle { fill_linear: [-1.0, 0.0, 0.0, 0.0], border_linear: [0.0, 0.0, 88.0, 72.0], specular_linear: [16.0, 16.0, 72.0, 56.0] },
+        ];
+        // Pre-encode only prim 0; prim 1 falls through to synthetic synthesis.
+        let pre_ops = [crate::GpuEffectOp::Blur { sigma: 6.0 }];
+        let pre_bds = [crate::GpuBackdrop {
+            pixels: region_a.pixels,
+            window: region_a.window,
+            style_vec4: 0,
+            effects_start: 0,
+            effects_len: 1,
+            prim: 0,
+        }];
+        let fx = crate::GpuFrameEffects {
+            layers: &[],
+            layer_splits: &[],
+            backdrops: &pre_bds,
+            effect_ops: &pre_ops,
+            effect_shaders: &[],
+        };
+        // Fast path: no synthetic backdrops allocates nothing.
+        let (mut mb, mut mo) = (Vec::new(), Vec::new());
+        let passthrough = merge_frame_effects(&fx, &[], &[], &mut mb, &mut mo);
+        assert_eq!((passthrough.backdrops.len(), passthrough.effect_ops.len()), (1, 1));
+        assert!(mb.is_empty() && mo.is_empty());
+
+        // Mixed path shifts synthetic op offsets cleanly and submits end-to-end.
+        let synth_ops = [crate::GpuEffectOp::Blur { sigma: 12.0 }];
+        let synth_bds = [crate::GpuBackdrop { pixels: region_b.pixels, window: region_b.window, style_vec4: 6, effects_start: 0, effects_len: 1, prim: 1 }];
+        let merged = merge_frame_effects(&fx, &synth_bds, &synth_ops, &mut mb, &mut mo);
+        assert_eq!((merged.backdrops.len(), merged.effect_ops.len(), merged.backdrops[1].effects_start), (2, 2, 1));
+
+        let frame = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport: [128, 128],
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            shaders: &[],
+        };
+        let receipt = presenter.submit_frame_effects(&frame, &fx).expect("mixed backdrops must submit without error");
+        assert_eq!(receipt.primitive_count, 2);
+    }
+}

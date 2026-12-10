@@ -1,0 +1,950 @@
+#![forbid(unsafe_code)]
+//! Tree-ordered `PaintCmd` draw list and HiDPI-scaled `SoftwareRenderer` backed by `morf-gpu` & `morf-text`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use morf_core::Rect;
+use morf_geometry::vector::{Border, BorderAlign, Draw, Gradient, Paint, Path, PathCmd};
+use morf_gpu::compositor::{LinearFramebuffer, TileGrid};
+use morf_text::{CachedGlyph, RasterGlyphCache, RasterGlyphKey, quantize_subpixel_x, wrap_lines};
+use morf_theme::{Color, LinearRgba};
+use crate::dsl::TextAlign;
+
+#[derive(Debug, Clone)]
+pub enum PaintCmd {
+    Quad { rect: Rect, radius: [f32; 4], squircle_n: f32, fill: Option<Paint>, stroke: Option<Border> },
+    BackdropBlur { rect: Rect, radius: [f32; 4], blur_px: f32, tint: Color },
+    /// Backdrop effect chain (`Blur`, `ColorMatrix`, custom `sample(uv)` shaders) over `rect`.
+    BackdropEffect { rect: Rect, radius: [f32; 4], effects: crate::EffectChain, tint: Color },
+    TopSpecular { rect: Rect, radius: [f32; 4], color: Color },
+    Shadow { rect: Rect, radius: [f32; 4], offset: [f32; 2], blur: f32, spread: f32, color: Color, inset: bool },
+    Weld { plates: Vec<(Rect, f32)>, k: f32, fill: Color, stroke: Option<Border> },
+    Draw(Draw),
+    /// Shared local `(0, 0)`-origin vector draws shifted by `offset` (logical px) when rendered.
+    Draws { draws: Arc<[Draw]>, offset: [f32; 2] },
+    /// `image` over `rect`, configured by `style` (filter, tint, fit, rounded crop, 9-slice).
+    Image { rect: Rect, image: crate::image::Image, style: crate::image::ImageStyle },
+    Text { rect: Rect, text: crate::dsl::TextStr, size_px: f32, color: Color, font: Option<Arc<morf_font::FontFace>>, weight: u16, axes: Vec<([u8; 4], f32)>, align: TextAlign, max_lines: Option<usize>, wrap: bool },
+    /// A custom fill over `rect` (corner `radius`): `shader`'s CPU route here, its SPIR-V on the GPU. `time` is
+    /// the frame clock in s (0 for shaders that do not read it).
+    Shader { rect: Rect, radii: [f32; 4], shader: &'static crate::ShaderDesc, params: Vec<f32>, time: f32, pointer: [f32; 2], hovered: bool, data: Option<crate::ShaderData>, image: Option<crate::image::Image>, ramp: Option<Vec<morf_geometry::vector::ColorStop>> },
+    SetBlend(morf_gpu::BlendMode),
+    PushClip(Rect),
+    /// Pushes a rounded or squircle clip mask (`squircle_n = 2.0` for circular corners); paired with [`Self::PopClip`].
+    PushRoundedClip { rect: Rect, radius: [f32; 4], squircle_n: f32 },
+    /// Pushes an arbitrary closed-path clip mask evaluated with exact-area coverage under `rule`; paired with [`Self::PopClip`].
+    PushPathClip { path: morf_geometry::vector::Path, rule: morf_geometry::vector::FillRule },
+    PopClip,
+    /// Pushes an isolated linear layer over `bounds` (expanded by `effects.reach_px(scale)`).
+    PushLayer { bounds: Rect, opacity: f32, blend: crate::BlendMode, mask: Option<Paint>, effects: crate::EffectChain },
+    /// Pops the top layer, runs its effect chain, and composites it back onto the parent target.
+    PopLayer,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedScene {
+    pub commands: Vec<PaintCmd>,
+    pub node_count: usize,
+    /// Where keyed canvases' draws sit in `commands`. A drawing id names one list of commands for good: every span
+    /// with the same `drawing`, in this scene or any other, holds equal commands, so a consumer may keep work it
+    /// did for a drawing (diff records, encode culling) and reuse it whenever the id comes back.
+    pub keyed: Vec<KeyedSpan>,
+    /// Preorder container command ranges with conservative logical-px ink bounds (zgui `Pass::descends`, `c41886b`).
+    pub groups: Vec<GroupSpan>,
+}
+
+/// `len` commands from `start` in [`ResolvedScene::commands`], all of them one keyed drawing's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyedSpan { pub drawing: u64, pub start: usize, pub len: usize }
+
+/// `len` balanced non-overlay commands from `start` in [`ResolvedScene::commands`] whose ink lies in `bounds` (logical px).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroupSpan { pub start: usize, pub len: usize, pub bounds: Rect }
+
+impl KeyedSpan {
+    /// A drawing id no earlier call returned (in this process).
+    #[must_use]
+    pub fn fresh_drawing() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pixmap { width: u32, height: u32, data: Vec<u8> }
+
+impl Pixmap {
+    pub fn new(width: u32, height: u32) -> Self { Self { width, height, data: vec![0; (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).expect("pixmap overflow")] } }
+    #[inline] pub fn width(&self) -> u32 { self.width }
+    #[inline] pub fn height(&self) -> u32 { self.height }
+    #[inline] pub fn data(&self) -> &[u8] { &self.data }
+    #[inline] pub fn data_mut(&mut self) -> &mut [u8] { &mut self.data }
+    #[inline] pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] { let i = ((y as usize) * (self.width as usize) + (x as usize)) * 4; [self.data[i], self.data[i + 1], self.data[i + 2], self.data[i + 3]] }
+}
+
+#[derive(Debug)]
+struct ShapedEntry { face: u64, text: Box<str>, size: u32, axes: Box<[([u8; 4], u32)]>, tick: u64, glyphs: Arc<[(usize, morf_font::ShapedGlyph)]> }
+
+#[derive(Debug, Default)]
+struct ShapedCache { buckets: HashMap<u64, Vec<ShapedEntry>>, len: usize, tick: u64 }
+
+#[derive(Debug)]
+pub struct SoftwareRenderer {
+    fb: LinearFramebuffer, clear_color: [f32; 4], scale: f32, glyph_cache: RasterGlyphCache,
+    raster_scratch: morf_font::RasterScratch, shaped_cache: ShapedCache,
+    tile_grid: TileGrid, static_fb: Option<LinearFramebuffer>, static_prefix_len: usize, static_prefix_hash: u64,
+    diff: DiffScratch, last_damage_rects: Vec<Rect>, last_scale: f32, last_clear_color: [f32; 4], last_scene_hash: Option<(u64, u32, u32)>,
+    /// [`Self::prepare_scaled`] advanced the diff baseline without drawing, so the next render must be full.
+    pixels_stale: bool,
+    /// Debug hot-reload CPU overrides keyed by the base `ShaderDesc::id`. Empty in release builds.
+    shader_overrides: Vec<(u64, crate::ShaderCpuOverride)>,
+    /// Optional HDR present + Dual-Kawase bloom config matching GPU `PresentConfig` / `post.frag`.
+    hdr_present: Option<morf_gpu::HdrPresentConfig>,
+}
+
+impl SoftwareRenderer {
+    pub fn new(w: u32, h: u32) -> Self {
+        let cc = [0.02, 0.022, 0.028, 1.0];
+        Self { fb: LinearFramebuffer::new(0, 0), clear_color: cc, scale: 1.0, glyph_cache: RasterGlyphCache::default(), raster_scratch: morf_font::RasterScratch::new(), shaped_cache: ShapedCache::default(), tile_grid: TileGrid::new(w, h), static_fb: None, static_prefix_len: 0, static_prefix_hash: 0, diff: DiffScratch::default(), last_damage_rects: Vec::new(), last_scale: 1.0, last_clear_color: cc, last_scene_hash: None, pixels_stale: false, shader_overrides: Vec::new(), hdr_present: None }
+    }
+    /// Configures HDR present (exposure, C1 soft roll-off above 0.95, and 3-level Dual-Kawase bloom)
+    /// to match the GPU `post.frag` present chain on CPU fallback renders.
+    pub fn set_hdr_present(&mut self, cfg: Option<morf_gpu::HdrPresentConfig>) {
+        if self.hdr_present != cfg { self.hdr_present = cfg; self.invalidate_cache(true); }
+    }
+    /// Replaces the CPU evaluator for `base_id` (used by debug shader hot reload) and invalidates cached damage.
+    pub fn set_shader_override(&mut self, base_id: u64, cpu: crate::ShaderCpuOverride) {
+        if let Some(slot) = self.shader_overrides.iter_mut().find(|(id, _)| *id == base_id) { slot.1 = cpu; } else { self.shader_overrides.push((base_id, cpu)); }
+        self.invalidate_cache(true);
+    }
+    fn invalidate_cache(&mut self, stale: bool) {
+        self.last_scene_hash = None; self.diff.forget(); self.last_damage_rects.clear();
+        self.static_prefix_len = 0; self.static_prefix_hash = 0;
+        if stale { self.pixels_stale = true; }
+    }
+    #[inline] pub fn set_clear_color(&mut self, color: Color) { self.clear_color = color.to_linear_rgba().to_array(); self.invalidate_cache(false); }
+    #[inline] #[must_use] pub const fn clear_color(&self) -> [f32; 4] { self.clear_color }
+    #[inline] pub fn set_scale(&mut self, scale: f32) { if scale.is_finite() && scale > 0.0 { self.scale = scale; } }
+    #[inline] pub fn scale(&self) -> f32 { self.scale }
+    #[inline] pub fn glyph_cache(&self) -> &RasterGlyphCache { &self.glyph_cache }
+    #[inline] pub fn last_scene_hash(&self) -> Option<u64> { self.last_scene_hash.map(|(h, _, _)| h) }
+    #[inline] pub fn last_damage_rects(&self) -> &[Rect] { &self.last_damage_rects }
+    /// The last frame's damage as whole device px `[x, y, w, h]`, covering every touched px, clipped to `w` x `h`.
+    pub fn damage_px(&self, w: u32, h: u32) -> impl Iterator<Item = [u32; 4]> + '_ {
+        self.last_damage_rects.iter().filter_map(move |&r| { let px = to_px_rect(r, w, h); (px[2] > 0 && px[3] > 0).then_some(px) })
+    }
+    #[inline] #[must_use] pub fn static_prefix_len(&self) -> usize { self.static_prefix_len }
+    /// How many of the last diffed scene's command records were reused from a cached keyed drawing rather than
+    /// hashed afresh ([`ResolvedScene::keyed`]).
+    #[inline] #[must_use] pub const fn copied_records(&self) -> usize { self.diff.copied }
+    /// The linear framebuffer is allocated by the first CPU render at a size, so GPU-presented editors never hold it.
+    /// Drops the pixels for a `w` x `h` frame. The diff baseline stays, so [`Self::prepare_scaled`] damages only what
+    /// changed plus the newly exposed edge; [`Self::render_scene_scaled`] repaints its new framebuffer in full.
+    pub fn resize(&mut self, w: u32, h: u32) { self.fb = LinearFramebuffer::new(0, 0); self.tile_grid.resize(w, h); self.static_fb = None; self.static_prefix_len = 0; self.static_prefix_hash = 0; self.last_damage_rects.clear(); }
+    pub fn render_scene(&mut self, scene: &ResolvedScene, pixmap: &mut Pixmap) { self.render_scene_scaled(scene, self.scale, pixmap); }
+
+    /// Damage-only pass for frames another backend draws: updates [`Self::last_damage_rects`] and the diff
+    /// baseline with no pixel work. The next [`Self::render_scene_scaled`] then repaints in full.
+    pub fn prepare_scaled(&mut self, scene: &ResolvedScene, scale: f32, w: u32, h: u32) {
+        let s = norm_scale(scale);
+        let scene_hash = self.diff.record(scene, s, w, h, self.clear_color);
+        if self.last_scene_hash == Some((scene_hash, w, h)) { self.last_damage_rects.clear(); return; }
+        let last = self.last_scene_hash.map(|(_, lw, lh)| (lw, lh));
+        if self.tile_grid.dimensions() != (w, h) { self.tile_grid.resize(w, h); }
+        let same = last.is_some() && self.last_scale.to_bits() == s.to_bits() && self.last_clear_color == self.clear_color;
+        if same && self.diff.tile_damage(&mut self.tile_grid, w, h).is_some() {
+            let (lw, lh) = last.unwrap_or((w, h));
+            for px in [[lw, 0, w.saturating_sub(lw), h], [0, lh, w, h.saturating_sub(lh)]] {
+                if px[2] > 0 && px[3] > 0 { self.tile_grid.mark_rect(px); self.diff.dirty.push(px_to_rect(px)); }
+            }
+            self.damage_spans(w, h);
+        } else { self.last_damage_rects.clear(); self.last_damage_rects.push(px_to_rect([0, 0, w, h])); }
+        self.diff.commit();
+        (self.last_scale, self.last_clear_color, self.last_scene_hash, self.pixels_stale) = (s, self.clear_color, Some((scene_hash, w, h)), true);
+    }
+
+    /// Merges the diff's dirty rects into vertical pixel spans (`diff.spans`) over the dirty tiles; also sets
+    /// [`Self::last_damage_rects`]. Reuses its buffers: no allocation once they have grown.
+    fn damage_spans(&mut self, w: u32, h: u32) {
+        self.last_damage_rects.clear();
+        let spans = &mut self.diff.spans; spans.clear();
+        for span in self.tile_grid.iter_dirty_spans() {
+            let sr = px_to_rect(span);
+            let mut tight: Option<Rect> = None;
+            for &r in &self.diff.dirty { let ov = intersect_core(r, sr); if ov.w > 0.0 && ov.h > 0.0 { tight = Some(tight.map_or(ov, |t| union_rect(t, ov))); } }
+            let Some(t) = tight else { continue; };
+            let px_rect = to_px_rect(t, w, h);
+            if px_rect[2] == 0 || px_rect[3] == 0 { continue; }
+            if let Some((i, prev)) = spans.iter_mut().enumerate().find(|(_, p)| {
+                if p[1] + p[3] != px_rect[1] { return false; }
+                let (ux0, ux1) = (p[0].min(px_rect[0]), (p[0] + p[2]).max(px_rect[0] + px_rect[2]));
+                let union = u64::from(ux1 - ux0) * u64::from(p[3] + px_rect[3]);
+                let sum = u64::from(p[2]) * u64::from(p[3]) + u64::from(px_rect[2]) * u64::from(px_rect[3]);
+                union * 4 <= sum * 5
+            }) {
+                let (ux0, ux1) = (prev[0].min(px_rect[0]), (prev[0] + prev[2]).max(px_rect[0] + px_rect[2]));
+                *prev = [ux0, prev[1], ux1 - ux0, prev[3] + px_rect[3]];
+                self.last_damage_rects[i] = px_to_rect(*prev);
+                continue;
+            }
+            spans.push(px_rect);
+            self.last_damage_rects.push(px_to_rect(px_rect));
+        }
+    }
+
+    fn replay_cleared(&mut self, cmds: &[PaintCmd], s: f32, vp: Rect, clear_lin: LinearRgba) {
+        let (start, fill) = find_opaque_cover(cmds, s, vp).unwrap_or((0, clear_lin));
+        self.fb.clear_parallel(fill);
+        self.replay_commands(&cmds[start..], s, None);
+    }
+
+    pub fn render_scene_scaled(&mut self, scene: &ResolvedScene, scale: f32, out: &mut Pixmap) {
+        let s = norm_scale(scale);
+        if std::mem::take(&mut self.pixels_stale) { self.last_scene_hash = None; self.diff.forget(); }
+        let scene_hash = self.diff.record(scene, s, out.width, out.height, self.clear_color);
+        let expected_len = (out.width as usize).saturating_mul(out.height as usize).saturating_mul(4);
+        if out.data.len() == expected_len && self.last_scene_hash == Some((scene_hash, out.width, out.height)) { self.last_damage_rects.clear(); return; }
+        if self.fb.width != out.width || self.fb.height != out.height { self.resize(out.width, out.height); self.diff.forget(); self.fb = LinearFramebuffer::new(out.width, out.height); }
+        let [cr, cg, cb, ca] = self.clear_color;
+        let (clear_lin, vp) = (LinearRgba::new(cr, cg, cb, ca), px_to_rect([0, 0, out.width, out.height]));
+        let tile_dmg = if out.data.len() == expected_len && self.last_scale.to_bits() == s.to_bits() && self.last_clear_color == self.clear_color {
+            self.diff.tile_damage(&mut self.tile_grid, out.width, out.height)
+        } else { None };
+        if let Some(prefix_len) = tile_dmg {
+            self.damage_spans(out.width, out.height);
+            let spans = std::mem::take(&mut self.diff.spans);
+            if prefix_len > 0 && !spans.is_empty() {
+                let ph = hash_records(&self.diff.curr[..prefix_len], s, out.width, out.height, self.clear_color);
+                if self.static_prefix_len != prefix_len || self.static_prefix_hash != ph || !self.static_fb.as_ref().is_some_and(|b| b.width == out.width && b.height == out.height) {
+                    let mut sfb = self.static_fb.take().filter(|b| b.width == out.width && b.height == out.height).unwrap_or_else(|| LinearFramebuffer::new(out.width, out.height));
+                    std::mem::swap(&mut self.fb, &mut sfb);
+                    self.replay_cleared(&scene.commands[..prefix_len], s, vp, clear_lin);
+                    std::mem::swap(&mut self.fb, &mut sfb);
+                    (self.static_fb, self.static_prefix_len, self.static_prefix_hash) = (Some(sfb), prefix_len, ph);
+                }
+            }
+            for &px_rect in &spans {
+                let dmg_r = px_to_rect(px_rect);
+                let dmg_clip = to_geo(dmg_r);
+                if prefix_len > 0 && let Some(sfb) = self.static_fb.as_ref() {
+                    self.fb.blit_rect_from(sfb, px_rect);
+                    self.replay_commands(&scene.commands[prefix_len..], s, Some(dmg_clip));
+                } else {
+                    let (start, fill) = find_opaque_cover(&scene.commands, s, dmg_r).unwrap_or((0, clear_lin));
+                    self.fb.clear_rect_parallel(px_rect, fill);
+                    self.replay_commands(&scene.commands[start..], s, Some(dmg_clip));
+                }
+                if self.hdr_present.is_none() { self.fb.write_srgb_rgba8_rect(px_rect, true, &mut out.data); }
+            }
+            if let Some(cfg) = self.hdr_present { self.fb.write_hdr_srgb_rgba8(cfg, &mut out.data); }
+            self.diff.spans = spans;
+        } else {
+            self.last_damage_rects.clear(); self.last_damage_rects.push(vp);
+            (self.static_prefix_len, self.static_prefix_hash) = (0, 0);
+            self.replay_cleared(&scene.commands, s, vp, clear_lin);
+            match self.hdr_present {
+                Some(cfg) => self.fb.write_hdr_srgb_rgba8(cfg, &mut out.data),
+                None => self.fb.write_srgb_rgba8(true, &mut out.data),
+            }
+        }
+        self.diff.commit();
+        (self.last_scale, self.last_clear_color, self.last_scene_hash) = (s, self.clear_color, Some((scene_hash, out.width, out.height)));
+    }
+
+    fn replay_commands(&mut self, commands: &[PaintCmd], s: f32, base_clip: Option<morf_geometry::Rect>) {
+        self.fb.set_clip_rect(base_clip);
+        self.fb.set_blend_mode(morf_gpu::BlendMode::SrcOver);
+        self.fb.clear_clip_masks();
+        let mut clip_stack: Vec<(morf_geometry::Rect, bool)> = Vec::new();
+        let mut layer_ops: Vec<(Vec<morf_gpu::EffectOp>, Option<morf_geometry::Rect>)> = Vec::new();
+        let scaled_s = (s - 1.0).abs() > 1e-6;
+        let push_clip = |fb: &mut LinearFramebuffer, cs: &mut Vec<(morf_geometry::Rect, bool)>, clip: Option<morf_geometry::Rect>, sr: morf_geometry::Rect, mask: Option<morf_gpu::ClipMask>| {
+            let next = clip.map_or(sr, |cur| intersect_rect(cur, sr));
+            cs.push((next, mask.is_some()));
+            fb.set_clip_rect(Some(next));
+            if let Some(m) = mask { fb.push_clip_mask(m); }
+        };
+        for cmd in commands {
+            let eff_base = layer_ops.last().and_then(|(_, lr)| *lr).or(base_clip);
+            let clip = clip_stack.last().map(|c| c.0).or(eff_base);
+            if let Some(dmg) = base_clip && layer_ops.is_empty()
+                && !matches!(cmd, PaintCmd::PushClip(_) | PaintCmd::PushRoundedClip { .. } | PaintCmd::PushPathClip { .. } | PaintCmd::PopClip | PaintCmd::SetBlend(_) | PaintCmd::PushLayer { .. } | PaintCmd::PopLayer)
+                && let Some(b) = cmd_bounds(cmd, s) && !rects_overlap(b, to_core(dmg)) { continue; }
+            match cmd {
+                PaintCmd::SetBlend(m) => self.fb.set_blend_mode(*m),
+                PaintCmd::PushClip(r) => push_clip(&mut self.fb, &mut clip_stack, clip, morf_geometry::Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s }, None),
+                PaintCmd::PushRoundedClip { rect: r, radius, squircle_n } => {
+                    let raw = scale_arr(*r, s);
+                    push_clip(&mut self.fb, &mut clip_stack, clip, morf_gpu::mask_clip_rect(raw), Some(morf_gpu::ClipMask::rounded(raw, radius.map(|v| v * s), *squircle_n)));
+                }
+                PaintCmd::PushPathClip { path, rule } => {
+                    let edges = morf_gpu::fill::path_edges(&path.transform(s, s, 0.0, 0.0));
+                    let sr = morf_gpu::fill::edges_bounds(&edges).map_or(morf_geometry::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, morf_gpu::mask_clip_rect);
+                    push_clip(&mut self.fb, &mut clip_stack, clip, sr, Some(morf_gpu::ClipMask::Path { edges, rule: *rule }));
+                }
+                PaintCmd::PopClip => {
+                    if let Some((_, had_mask)) = clip_stack.pop() && had_mask { self.fb.pop_clip_mask(); }
+                    self.fb.set_clip_rect(clip_stack.last().map(|c| c.0).or(eff_base));
+                }
+                PaintCmd::PushLayer { bounds, opacity, blend, mask, effects } => {
+                    let (reach, sb) = (effects.reach_px(s), scale_arr(*bounds, s));
+                    let lr = to_px_rect(Rect { x: sb[0] - reach, y: sb[1] - reach, w: sb[2] + 2.0 * reach, h: sb[3] + 2.0 * reach }, self.fb.width, self.fb.height);
+                    let smask = mask.as_ref().map(|m| if scaled_s { m.transform(s, s, 0.0, 0.0) } else { m.clone() });
+                    self.fb.push_layer(lr, sb, *opacity, *blend, smask);
+                    layer_ops.push((effects.to_ops(s), Some(to_geo(px_to_rect(lr)))));
+                }
+                PaintCmd::PopLayer => if let Some((ops, _)) = layer_ops.pop() { self.fb.pop_layer(&ops); },
+                PaintCmd::BackdropBlur { rect, radius, blur_px, tint } => self.fb.composite_backdrop_blur(scale_arr(*rect, s), radius.map(|v| v * s), *blur_px * s, tint.to_linear_rgba()),
+                PaintCmd::BackdropEffect { rect, radius, effects, tint } => {
+                    let ops = effects.to_ops(s);
+                    self.fb.composite_backdrop_effect(scale_arr(*rect, s), radius.map(|v| v * s), &ops, effects.reach_px(s), tint.to_linear_rgba());
+                }
+                PaintCmd::TopSpecular { rect, radius, color } => self.fb.composite_top_specular(scale_arr(*rect, s), radius.map(|v| v * s), color.to_linear_rgba()),
+                PaintCmd::Shadow { rect, radius, offset, blur, spread, color, inset } => self.fb.composite_shadow(scale_arr(*rect, s), radius.map(|v| v * s), [offset[0] * s, offset[1] * s], *blur * s, *spread * s, color.to_linear_rgba(), *inset),
+                PaintCmd::Weld { plates, k, fill, stroke } => {
+                    let scaled: Vec<([f32; 4], f32)> = plates.iter().map(|(r, rad)| (scale_arr(*r, s), *rad * s)).collect();
+                    let sborder = stroke.as_ref().map(|b| if scaled_s { b.transform(s, s, 0.0, 0.0) } else { b.clone() });
+                    self.fb.composite_weld_plates(&scaled, *k * s, fill.to_linear_rgba(), sborder.as_ref());
+                }
+                PaintCmd::Quad { rect, radius, squircle_n, fill, stroke } => {
+                    if rect.w <= 0.0 || rect.h <= 0.0 { continue; }
+                    let sborder = stroke.as_ref().filter(|b| b.width > 0.0).map(|b| if scaled_s { b.transform(s, s, 0.0, 0.0) } else { b.clone() });
+                    if fill.is_none() && sborder.is_none() { continue; }
+                    let spaint = fill.as_ref().map_or(Paint::Solid([0.0; 4]), |p| if scaled_s { p.transform(s, s, 0.0, 0.0) } else { p.clone() });
+                    self.fb.composite_sdf_quad_paint(scale_arr(*rect, s), radius.map(|v| v * s), *squircle_n, &spaint, sborder.as_ref());
+                }
+                PaintCmd::Shader { rect, radii, shader, params, time, pointer, hovered, data, image, ramp } => {
+                    let (sr, srads, ptr, hov) = (scale_arr(*rect, s), radii.map(|v| v * s), [pointer[0] * s, pointer[1] * s], f32::from(u8::from(*hovered)));
+                    let (d_slice, d_sz) = data.as_ref().map_or((&[][..], [0, 0]), |d| (d.values(), d.size()));
+                    let img_guard = image.as_ref().map(|im| im.texels());
+                    let (im_slice, im_sz) = img_guard.as_ref().filter(|t| t.format() == crate::image::ImageFormat::Rgba8).map_or((&[][..], [0, 0]), |t| (t.data(), t.size()));
+                    let baked_ramp = ramp.as_ref().filter(|st| !st.is_empty()).map(|st| core::array::from_fn::<[f32; 4], 256, _>(|i| Gradient::sample_stops(st, i as f32 / 255.0)));
+                    let res = crate::ShaderResources { data: d_slice, data_size: d_sz, image: im_slice, image_size: im_sz, ramp: baked_ramp.as_ref().map_or(&[][..], |r| &r[..]) };
+                    if let Some((_, over)) = self.shader_overrides.iter().find(|(id, _)| *id == shader.id) {
+                        let _lock = HOT_SHADER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        let _guard = HotShaderGuard::install(over.clone());
+                        self.fb.composite_shader(sr, srads, shader.extended, invoke_hot_shader, params, *time, s, ptr, hov, res);
+                    } else { self.fb.composite_shader(sr, srads, shader.extended, shader.cpu, params, *time, s, ptr, hov, res); }
+                }
+                PaintCmd::Image { rect, image, style } => {
+                    let (t, ramp) = (image.texels(), image.ramp());
+                    let ([w, h], [ox, oy]) = (t.size(), t.origin());
+                    let tm = style.tone_map;
+                    self.fb.composite_image_ex(scale_arr(*rect, s), [w, h], &style.scaled(s), |i, j| t.linear_mapped((i + ox) % w, (j + oy) % h, ramp, tm));
+                }
+                PaintCmd::Draw(draw) => { let d = if scaled_s { draw.transform(s, s, 0.0, 0.0) } else { draw.clone() }; self.fb.composite_draw_list(std::slice::from_ref(&d), clip); }
+                PaintCmd::Draws { draws, offset } => {
+                    let (tx, ty) = (offset[0] * s, offset[1] * s);
+                    let xform = scaled_s || tx != 0.0 || ty != 0.0;
+                    for draw in draws.iter() { let d = if xform { draw.transform(s, s, tx, ty) } else { draw.clone() }; self.fb.composite_draw_list(std::slice::from_ref(&d), clip); }
+                }
+                PaintCmd::Text { rect, text, size_px, color, font, weight, axes, align, max_lines, wrap } => {
+                    let (srect, ssz, color_linear) = (Rect { x: rect.x * s, y: rect.y * s, w: rect.w * s, h: rect.h * s }, (*size_px * s).max(1.0), color.to_linear_rgba().to_array());
+                    let (mut axis_buf, mut axis_len) = ([("", 0.0f32); 4], 0usize);
+                    for (tag, val) in axes { if axis_len < 4 && let Ok(t) = std::str::from_utf8(tag) { axis_buf[axis_len] = (t, *val); axis_len += 1; } }
+                    if *weight != 400 && axis_len < 4 && !axis_buf[..axis_len].iter().any(|(t, _)| *t == "wght") { axis_buf[axis_len] = ("wght", f32::from(*weight)); axis_len += 1; }
+                    let axis_pairs = &axis_buf[..axis_len];
+                    let (axes_hash, face_hash) = (hash_axes(axis_pairs), font.as_ref().map_or(0, |f| f.content_hash()));
+                    let wrapped = (*wrap || max_lines.is_some()).then(|| {
+                        wrap_lines(text, srect.w, *max_lines, |line| font.as_deref().map_or_else(|| line.chars().count() as f32 * ssz * 0.56, |face| face.measure_text_width(line, ssz, axis_pairs)))
+                    });
+                    let line_h = font.as_deref().filter(|f| f.units_per_em > 0).map_or(ssz * 1.25, |f| ((f32::from(f.ascent) - f32::from(f.descent) + f32::from(f.line_gap.max(0))) * (ssz / f32::from(f.units_per_em))).max(ssz * 1.15));
+                    let n_lines = wrapped.as_ref().map_or(1, Vec::len);
+                    let glyph_h = font.as_deref().filter(|f| f.units_per_em > 0).map_or(line_h, |f| (f32::from(f.ascent) - f32::from(f.descent)) * (ssz / f32::from(f.units_per_em)));
+                    let top_y = if srect.h > 0.0 { srect.y + (srect.h - if n_lines == 1 { glyph_h } else { n_lines as f32 * line_h }) * 0.5 } else { srect.y };
+                    let align_x = |lw: f32| match align { TextAlign::Start => 0.0, TextAlign::Center => ((srect.w - lw) * 0.5).max(0.0), TextAlign::End => (srect.w - lw).max(0.0) };
+                    for li in 0..n_lines {
+                        let (line, line_y) = (wrapped.as_ref().map_or(text.as_str(), |v| v[li].as_str()), top_y + li as f32 * line_h);
+                        if let Some(c) = clip && (line_y + line_h + ssz * 0.5 < c.y || line_y - ssz * 0.5 > c.y + c.h) { continue; }
+                        let Some(face) = font.as_ref() else {
+                            let x_off = align_x(line.chars().count() as f32 * ssz * 0.56);
+                            draw_fallback_text(&mut self.fb, Rect { x: srect.x + x_off, y: line_y, w: srect.w, h: line_h }, line, ssz, color_linear, clip);
+                            continue;
+                        };
+                        let shaped = shape_cached(&mut self.shaped_cache, face, face_hash, line, ssz, axis_pairs);
+                        let lx = srect.x + align_x(shaped.last().map_or(0.0, |(_, g)| g.x_offset + g.x_advance));
+                        let by = (line_y + if face.units_per_em > 0 { f32::from(face.ascent.max(0)) * (ssz / f32::from(face.units_per_em)) } else { ssz * 0.8 }).round() as i32;
+                        for (fi, sg) in shaped.iter() {
+                            let gx = lx + sg.x_offset;
+                            if let Some(c) = clip && (gx + sg.x_advance + ssz < c.x || gx - ssz > c.x + c.w) { continue; }
+                            let (px_x, subpx_x) = quantize_subpixel_x(gx, ssz);
+                            let gface = face.face_at(*fi);
+                            let ghash = if *fi == 0 { face_hash } else { gface.content_hash() };
+                            let raster = &mut self.raster_scratch;
+                            let glyph = self.glyph_cache.get_or_rasterize(RasterGlyphKey::new(ghash, sg.glyph_id, ssz, axes_hash, subpx_x), || {
+                                let r = gface.rasterize_glyph_subpixel(sg.glyph_id, ssz, f32::from(subpx_x) * 0.25, axis_pairs, raster)?;
+                                Some(CachedGlyph { width: r.width, height: r.height, bearing_x: r.bearing_x, bearing_y: r.bearing_y, alpha: r.bitmap })
+                            });
+                            if let Some(g) = glyph && g.width > 0 && g.height > 0 {
+                                self.fb.composite_glyph_bitmap_clipped(px_x + g.bearing_x, by - g.bearing_y, g.width as u32, g.height as u32, &g.alpha, color_linear, clip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.fb.set_clip_rect(None); self.fb.set_blend_mode(morf_gpu::BlendMode::SrcOver); self.fb.clear_clip_masks();
+    }
+}
+
+/// The diff's content hash, delegating its FxHash core to [`crate::dsl::CanvasKey`].
+struct Mix64(crate::dsl::CanvasKey);
+impl Mix64 {
+    #[inline] fn new() -> Self { Self(crate::dsl::CanvasKey::raw(0xcbf2_9ce4_8422_2325)) }
+    #[inline] fn finish(self) -> u64 { self.0.finish() }
+    #[inline] fn u64(&mut self, v: u64) { self.0 = self.0.u64(v); }
+    #[inline] fn u32(&mut self, v: u32) { self.u64(u64::from(v)); }
+    #[inline] fn f32(&mut self, v: f32) { self.u32(v.to_bits()); }
+    #[inline] fn f32s(&mut self, xs: &[f32]) { for &v in xs { self.f32(v); } }
+    #[inline] fn bytes(&mut self, bs: &[u8]) { self.0 = self.0.bytes(bs); }
+    #[inline] fn rect(&mut self, r: Rect) { self.f32s(&[r.x, r.y, r.w, r.h]); }
+    #[inline] fn color(&mut self, c: Color) { self.f32s(&c.to_linear_rgba().to_array()); }
+    #[inline] fn pt(&mut self, p: morf_geometry::Point) { self.u64(u64::from(p.x.to_bits()) | u64::from(p.y.to_bits()) << 32); }
+    fn stops(&mut self, stops: &[morf_geometry::vector::ColorStop]) {
+        self.u32(stops.len() as u32);
+        for st in stops { self.f32(st.offset); self.f32s(&st.rgba); }
+    }
+    fn opt_border(&mut self, stroke: Option<&Border>) {
+        match stroke { None => self.u32(0), Some(b) => { self.u32(1); self.paint(&b.paint); self.f32(b.width); self.u32(b.align as u32); } }
+    }
+    fn paint(&mut self, p: &Paint) {
+        match p {
+            Paint::Solid(a) => { self.u32(1); self.f32s(a); }
+            Paint::Gradient(g) => {
+                self.u32(2);
+                let stops = match g {
+                    Gradient::Linear { start, end, stops } => { self.u32(1); self.pt(*start); self.pt(*end); stops }
+                    Gradient::Radial { center, radius, stops } => { self.u32(2); self.pt(*center); self.f32(*radius); stops }
+                    Gradient::Conic { center, start_angle, stops } => { self.u32(3); self.pt(*center); self.f32(*start_angle); stops }
+                    Gradient::LinearEx { start, end, spread, stops } => { self.u32(4); self.pt(*start); self.pt(*end); self.u32(spread.code()); stops }
+                    Gradient::FocalRadial { center, radius, focal, focal_radius, spread, stops } => { self.u32(5); self.pt(*center); self.f32(*radius); self.pt(*focal); self.f32(*focal_radius); self.u32(spread.code()); stops }
+                    Gradient::ConicEx { center, start_angle, sweep_angle, spread, stops } => { self.u32(6); self.pt(*center); self.f32(*start_angle); self.f32(*sweep_angle); self.u32(spread.code()); stops }
+                    Gradient::BoxLinear { angle_deg, stops } => { self.u32(7); self.f32(*angle_deg); stops }
+                    Gradient::BoxRadial { center, radius, stops } => { self.u32(8); self.pt(*center); self.f32(*radius); stops }
+                };
+                self.stops(stops);
+            }
+        }
+    }
+    fn path(&mut self, p: &Path) {
+        self.u32(p.cmds.len() as u32);
+        for c in &p.cmds { match *c { PathCmd::MoveTo(a) => { self.u32(1); self.pt(a); } PathCmd::LineTo(a) => { self.u32(2); self.pt(a); } PathCmd::QuadTo(a, b) => { self.u32(3); self.pt(a); self.pt(b); } PathCmd::CubicTo(a, b, c) => { self.u32(4); self.pt(a); self.pt(b); self.pt(c); } PathCmd::Close => self.u32(5) } }
+    }
+    fn draws(&mut self, ops: &[Draw]) { self.u32(ops.len() as u32); for op in ops { self.draw(op); } }
+    fn draw(&mut self, d: &Draw) {
+        match d {
+            Draw::Fill { path, paint, rule } => { self.u32(1); self.path(path); self.paint(paint); self.u32(*rule as u32); }
+            Draw::Stroke { path, paint, style } => { self.u32(2); self.path(path); self.paint(paint); self.f32(style.width); self.u32(style.cap as u32); self.u32(style.join as u32); self.f32(style.miter_limit); self.u32(style.dash.len() as u32); self.f32s(&style.dash); self.f32(style.dash_offset); }
+            Draw::Clip { rect, ops } => { self.u32(3); self.rect(to_core(*rect)); self.draws(ops); }
+            Draw::ClipRounded { rect, radii, squircle_n, ops } => { self.u32(10); self.rect(to_core(*rect)); self.f32s(radii); self.f32(*squircle_n); self.draws(ops); }
+            Draw::ClipPath { path, rule, ops } => { self.u32(11); self.path(path); self.u32(*rule as u32); self.draws(ops); }
+            Draw::Hit { path, tag } => { self.u32(4); self.path(path); self.bytes(tag.as_bytes()); }
+            Draw::Polyline { points, paint, cap } => { self.u32(5); self.u32(points.len() as u32); for &(p, w) in points { self.pt(p); self.f32(w); } self.paint(paint); self.u32(*cap as u32); }
+            Draw::Columns { rect, spans, peak, rms } => { self.u32(6); self.rect(to_core(*rect)); self.u32(spans.len() as u32); for v in spans.iter().flatten().chain(peak).chain(rms) { self.f32(*v); } }
+            Draw::Wedge { center, radius, start_angle, sweep, paint } => { self.u32(7); self.pt(*center); self.f32s(&[*radius, *start_angle, *sweep]); self.paint(paint); }
+            Draw::GraphFill { rect, values, baseline, fill_pos, fill_neg } => { self.u32(8); self.rect(to_core(*rect)); self.u32(values.len() as u32); self.f32(*baseline); self.f32s(values); self.f32s(fill_pos); self.f32s(fill_neg); }
+            Draw::Image { rect, image, style } => { self.u32(9); self.rect(to_core(*rect)); self.image(image, style); }
+        }
+    }
+    fn image(&mut self, image: &crate::image::Image, style: &crate::image::ImageStyle) {
+        self.u64(image.content_hash()); self.stops(image.ramp()); self.u32(style.filter as u32); self.f32s(&style.tint); self.u32(style.fit as u32); self.f32s(&style.radii);
+        match style.nine_slice { None => self.u32(0), Some(ins) => { self.u32(1); self.f32s(&ins); } }
+        self.f32(style.texel_scale);
+        match style.tone_map { None => self.u32(0), Some(tm) => { self.u32(1); self.f32s(&[tm.cutoff, tm.base, tm.inv_span, tm.gamma]); } }
+    }
+}
+
+/// Content hash of one command (the diff's equality: equal hashes are treated as identical commands).
+/// Debug hot-reload CPU trampoline so `composite_shader` can run the `morf-shade` interpreter across parallel rows.
+static HOT_SHADER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static HOT_SHADER_FN: std::sync::RwLock<Option<crate::ShaderCpuOverride>> = std::sync::RwLock::new(None);
+struct HotShaderGuard;
+impl HotShaderGuard {
+    fn install(f: crate::ShaderCpuOverride) -> Self { if let Ok(mut g) = HOT_SHADER_FN.write() { *g = Some(f); } Self }
+}
+impl Drop for HotShaderGuard { fn drop(&mut self) { if let Ok(mut g) = HOT_SHADER_FN.write() { *g = None; } } }
+fn invoke_hot_shader(input: &crate::ShaderInput<'_>, params: &[f32]) -> [f32; 4] {
+    HOT_SHADER_FN.read().ok().and_then(|g| g.as_ref().map(|f| f.call(input, params))).unwrap_or([0.0; 4])
+}
+
+fn hash_cmd(cmd: &PaintCmd) -> u64 {
+    let mut hsh = Mix64::new();
+    match cmd {
+        PaintCmd::Quad { rect, radius, squircle_n, fill, stroke } => { hsh.u32(1); hsh.rect(*rect); hsh.f32s(radius); hsh.f32(*squircle_n); match fill { None => hsh.u32(0), Some(p) => hsh.paint(p) } hsh.opt_border(stroke.as_ref()); }
+        PaintCmd::BackdropBlur { rect, radius, blur_px, tint } => { hsh.u32(2); hsh.rect(*rect); hsh.f32s(radius); hsh.f32(*blur_px); hsh.color(*tint); }
+        PaintCmd::BackdropEffect { rect, radius, effects, tint } => { hsh.u32(12); hsh.rect(*rect); hsh.f32s(radius); hash_effects(&mut hsh, effects); hsh.color(*tint); }
+        PaintCmd::TopSpecular { rect, radius, color } => { hsh.u32(3); hsh.rect(*rect); hsh.f32s(radius); hsh.color(*color); }
+        PaintCmd::Shadow { rect, radius, offset, blur, spread, color, inset } => { hsh.u32(4); hsh.rect(*rect); hsh.f32s(radius); hsh.f32s(&[offset[0], offset[1], *blur, *spread]); hsh.color(*color); hsh.u32(u32::from(*inset)); }
+        PaintCmd::Weld { plates, k, fill, stroke } => { hsh.u32(5); hsh.u32(plates.len() as u32); for (r, rad) in plates { hsh.rect(*r); hsh.f32(*rad); } hsh.f32(*k); hsh.color(*fill); hsh.opt_border(stroke.as_ref()); }
+        PaintCmd::Draw(d) => { hsh.u32(6); hsh.draw(d); }
+        PaintCmd::Draws { draws, offset } => return hash_draws_at(hash_draws_local(draws), *offset),
+        PaintCmd::Image { rect, image, style } => { hsh.u32(10); hsh.rect(*rect); hsh.image(image, style); }
+        PaintCmd::Text { rect, text, size_px, color, font, weight, axes, align, max_lines, wrap } => { hsh.u32(7); hsh.rect(*rect); hsh.bytes(text.as_bytes()); hsh.f32(*size_px); hsh.color(*color); hsh.u64(font.as_ref().map_or(0, |f| f.content_hash())); hsh.u32(u32::from(*weight)); hsh.u32(axes.len() as u32); for (t, v) in axes { hsh.bytes(t); hsh.f32(*v); } hsh.u32(*align as u32); match max_lines { None => hsh.u32(0), Some(n) => { hsh.u32(1); hsh.u64(*n as u64); } } hsh.u32(u32::from(*wrap)); }
+        PaintCmd::Shader { rect, radii, shader, params, time, pointer, hovered, data, image, ramp } => { hsh.u32(11); hsh.rect(*rect); hsh.f32s(radii); hsh.u64(shader.id); hsh.u32(params.len() as u32); hsh.f32s(params); hsh.f32s(&[*time, pointer[0], pointer[1]]); hsh.u32(u32::from(*hovered)); hsh.u64(data.as_ref().map_or(0, |d| d.content_hash())); hsh.u64(image.as_ref().map_or(0, |im| im.content_hash())); hsh.stops(ramp.as_deref().unwrap_or(&[])); }
+        PaintCmd::SetBlend(m) => { hsh.u32(12); hsh.u32(*m as u32); }
+        PaintCmd::PushClip(r) => { hsh.u32(8); hsh.rect(*r); }
+        PaintCmd::PushRoundedClip { rect, radius, squircle_n } => { hsh.u32(15); hsh.rect(*rect); hsh.f32s(radius); hsh.f32(*squircle_n); }
+        PaintCmd::PushPathClip { path, rule } => { hsh.u32(16); hsh.path(path); hsh.u32(*rule as u32); }
+        PaintCmd::PopClip => hsh.u32(9),
+        PaintCmd::PushLayer { bounds, opacity, blend, mask, effects } => { hsh.u32(13); hsh.rect(*bounds); hsh.f32(*opacity); hsh.u32(*blend as u32); match mask { None => hsh.u32(0), Some(p) => { hsh.u32(1); hsh.paint(p); } } hash_effects(&mut hsh, effects); }
+        PaintCmd::PopLayer => hsh.u32(14),
+    }
+    hsh.finish()
+}
+
+fn hash_effects(hsh: &mut Mix64, chain: &crate::EffectChain) {
+    hsh.u32(chain.effects.len() as u32);
+    for e in &chain.effects {
+        match e {
+            crate::Effect::Blur { radius } => { hsh.u32(1); hsh.f32(*radius); }
+            crate::Effect::Bloom { threshold, radius, intensity } => { hsh.u32(2); hsh.f32s(&[*threshold, *radius, *intensity]); }
+            crate::Effect::Glow { color, radius, intensity } => { hsh.u32(3); hsh.color(*color); hsh.f32s(&[*radius, *intensity]); }
+            crate::Effect::Shadow { offset, radius, color } => { hsh.u32(4); hsh.f32s(&[offset[0], offset[1], *radius]); hsh.color(*color); }
+            crate::Effect::ColorMatrix(m) => { hsh.u32(5); hsh.f32s(m); }
+            crate::Effect::Custom { effect, params, time } => { hsh.u32(6); hsh.u64(effect.id); hsh.u32(params.len() as u32); hsh.f32s(params); hsh.f32(*time); }
+        }
+    }
+}
+
+fn hash_records(recs: &[CmdRec], scale: f32, w: u32, h: u32, clear: [f32; 4]) -> u64 {
+    let mut hsh = Mix64::new();
+    hsh.f32(scale); hsh.u32(w); hsh.u32(h); hsh.f32s(&clear);
+    hsh.u32(recs.len() as u32); for r in recs { hsh.u64(r.hash); }
+    hsh.finish()
+}
+
+fn find_opaque_cover(cmds: &[PaintCmd], s: f32, target: Rect) -> Option<(usize, LinearRgba)> {
+    let (mut depth, mut blend, mut best) = (0usize, morf_gpu::BlendMode::SrcOver, None);
+    for (i, cmd) in cmds.iter().enumerate() {
+        match cmd {
+            PaintCmd::SetBlend(m) => blend = *m,
+            PaintCmd::PushClip(_) | PaintCmd::PushRoundedClip { .. } | PaintCmd::PushPathClip { .. } | PaintCmd::PushLayer { .. } => depth += 1,
+            PaintCmd::PopClip | PaintCmd::PopLayer => depth = depth.saturating_sub(1),
+            PaintCmd::Quad { rect, radius, fill: Some(Paint::Solid(lin)), stroke: None, .. }
+                if depth == 0 && matches!(blend, morf_gpu::BlendMode::SrcOver | morf_gpu::BlendMode::Opaque) && lin[3] >= 0.999_99 && lin.iter().all(|v| v.is_finite()) && radius.iter().all(|&r| r <= 0.0) =>
+            {
+                let (x, y, w, h) = (rect.x * s, rect.y * s, rect.w * s, rect.h * s);
+                if x <= target.x && y <= target.y && x + w >= target.x + target.w && y + h >= target.y + target.h {
+                    best = Some((i + 1, LinearRgba::new(lin[0], lin[1], lin[2], lin[3])));
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+fn hash_axes(axes: &[(&str, f32)]) -> u64 { let mut h = Mix64::new(); for &(tag, val) in axes { h.bytes(tag.as_bytes()); h.f32(val); } h.finish() }
+
+const FONT_5X7: [u64; 95] = [
+    0x000000000, 0x108421004, 0x294000000, 0x2bea57d40, 0x11f4717c4, 0x674444c60, 0x324a6564e, 0x108800000, 0x088842082, 0x208210888, 0x009575480, 0x0084f9080, 0x000001088, 0x0000f8000, 0x000000084, 0x044444000,
+    0x3a75ae62e, 0x11c42108e, 0x3a213221f, 0x3a213062e, 0x08ca97c42, 0x7e1e0862e, 0x3a1e8c62e, 0x7c2222108, 0x3a317462e, 0x3a317844e, 0x008401080, 0x008401088, 0x088882082, 0x001f07c00, 0x208208888, 0x3a2131004,
+    0x3a37ade0e, 0x11518fe31, 0x7a31f463e, 0x3a308422e, 0x7a318c63e, 0x7e10f421f, 0x7e10f4210, 0x3a30bc62f, 0x4631fc631, 0x38842108e, 0x1c4214a4c, 0x4654c5251, 0x42108421f, 0x47758c631, 0x47359c631, 0x3a318c62e,
+    0x7a31f4210, 0x3a318d64f, 0x7a31f5251, 0x3a307062e, 0x7c8421084, 0x46318c62e, 0x46318c544, 0x46318d771, 0x462a22a31, 0x462a21084, 0x7c222221f, 0x39084210e, 0x410410400, 0x38421084e, 0x115100000, 0x00000001f,
+    0x208000000, 0x000e0be2f, 0x421e8c63e, 0x000e8422e, 0x042f8c62f, 0x000e8fe0e, 0x191e42108, 0x01f18bc2e, 0x421e8c631, 0x100e2108e, 0x080610a4c, 0x4212a6292, 0x30842108e, 0x001aad631, 0x001e8c631, 0x000e8c62e,
+    0x001e8fa10, 0x000f8bc21, 0x0016cc210, 0x000f8383e, 0x211e42126, 0x00118c62f, 0x00118c544, 0x00118d6aa, 0x001151151, 0x00118bc2e, 0x001f1111f, 0x190882106, 0x108421084, 0x30420884c, 0x015400000,
+];
+
+fn shape_cached(cache: &mut ShapedCache, face: &morf_font::FontFace, face_hash: u64, text: &str, size_px: f32, axes: &[(&str, f32)]) -> Arc<[(usize, morf_font::ShapedGlyph)]> {
+    if text.len() > 256 { return face.shape_text_with_fallbacks(text, size_px, axes).into(); }
+    let size = size_px.to_bits();
+    let mut h = Mix64::new();
+    h.u64(face_hash); h.u32(size); h.bytes(text.as_bytes());
+    for &(t, v) in axes { h.bytes(t.as_bytes()); h.f32(v); }
+    let hk = h.finish();
+    if let Some(bucket) = cache.buckets.get_mut(&hk) {
+        for e in bucket.iter_mut() {
+            if e.face == face_hash && e.size == size && &*e.text == text && e.axes.len() == axes.len() && e.axes.iter().zip(axes).all(|(&(t, v), &(at, av))| t.as_slice() == at.as_bytes() && v == av.to_bits()) {
+                cache.tick += 1; e.tick = cache.tick; return Arc::clone(&e.glyphs);
+            }
+        }
+    }
+    if cache.len >= 512 && let Some((bk, bi)) = cache.buckets.iter().flat_map(|(&k, v)| v.iter().enumerate().map(move |(i, e)| (e.tick, k, i))).min_by_key(|&(t, _, _)| t).map(|(_, k, i)| (k, i)) {
+        if let Some(v) = cache.buckets.get_mut(&bk) { v.swap_remove(bi); if v.is_empty() { cache.buckets.remove(&bk); } }
+        cache.len -= 1;
+    }
+    let glyphs: Arc<[(usize, morf_font::ShapedGlyph)]> = face.shape_text_with_fallbacks(text, size_px, axes).into();
+    let key_axes: Box<[([u8; 4], u32)]> = axes.iter().map(|&(t, v)| (t.as_bytes().try_into().unwrap_or([0; 4]), v.to_bits())).collect();
+    cache.tick += 1; cache.len += 1;
+    cache.buckets.entry(hk).or_default().push(ShapedEntry { face: face_hash, text: text.into(), size, axes: key_axes, tick: cache.tick, glyphs: Arc::clone(&glyphs) });
+    glyphs
+}
+
+fn cmd_bounds(cmd: &PaintCmd, s: f32) -> Option<Rect> {
+    let exp = |r: Rect, pad: f32| Rect { x: r.x * s - pad, y: r.y * s - pad, w: r.w * s + 2.0 * pad, h: r.h * s + 2.0 * pad };
+    match cmd {
+        PaintCmd::Quad { rect, stroke, .. } => Some(exp(*rect, 2.0 + stroke.as_ref().map_or(0.0, |b| (b.width * s).max(0.0)))),
+        PaintCmd::BackdropBlur { rect, blur_px, .. } => Some(exp(*rect, morf_gpu::blur_reach_px(*blur_px * s) + 2.0)),
+        PaintCmd::BackdropEffect { rect, effects, .. } => Some(exp(*rect, effects.reach_px(s) + 2.0)),
+        PaintCmd::TopSpecular { rect, .. } => Some(exp(*rect, 2.0)),
+        PaintCmd::Shadow { rect, offset, blur, spread, inset, .. } => Some(if *inset { exp(*rect, 2.0) } else { exp(Rect { x: rect.x + offset[0], y: rect.y + offset[1], w: rect.w, h: rect.h }, (blur.max(0.0) * s * 2.2).ceil() + (spread * s).max(0.0) + 3.0) }),
+        PaintCmd::Weld { plates, k, stroke, .. } => { let pad = (*k * s).max(0.0) + stroke.as_ref().map_or(0.0, |b| (b.width * s).max(0.0)) + 2.0; let mut u = plates.first().map(|(r, _)| exp(*r, pad))?; for (r, _) in &plates[1..] { u = union_rect(u, exp(*r, pad)); } Some(u) }
+        PaintCmd::Draw(d) => Some(draw_bounds(d, s)),
+        PaintCmd::Draws { draws, offset } => Some(shift_bounds(draws_bounds_local(draws, s), *offset, s)),
+        PaintCmd::Image { rect, .. } => Some(exp(*rect, 1.0)),
+        PaintCmd::Shader { rect, .. } => Some(exp(*rect, 2.0)),
+        PaintCmd::Text { rect, text, size_px, font, weight, axes, wrap, max_lines, .. } => {
+            if *wrap || max_lines.is_some() || text.contains('\n') { return None; }
+            let sz = size_px.max(0.0);
+            let mut abuf = [([0u8; 4], 0.0f32); 5];
+            let ax: &[([u8; 4], f32)] = if *weight != 400 && !axes.iter().any(|(t, _)| t == b"wght") {
+                let n = axes.len().min(4);
+                abuf[..n].copy_from_slice(&axes[..n]);
+                abuf[n] = (*b"wght", f32::from(*weight));
+                &abuf[..=n]
+            } else { axes };
+            let m = crate::dsl::measure_text_with_face(font.as_deref(), text.as_str(), sz, ax);
+            let extra_y = if rect.h > 0.0 { ((m.h - rect.h) * 0.5).max(0.0) } else { 0.0 };
+            Some(exp(Rect { x: rect.x, y: rect.y - extra_y, w: rect.w.max(m.w), h: rect.h.max(m.h) }, (sz * s * 0.25).max(3.0)))
+        }
+        PaintCmd::PushLayer { bounds, effects, .. } => Some(exp(*bounds, effects.reach_px(s) + 2.0)),
+        PaintCmd::SetBlend(_) | PaintCmd::PushClip(_) | PaintCmd::PushRoundedClip { .. } | PaintCmd::PushPathClip { .. } | PaintCmd::PopClip | PaintCmd::PopLayer => None,
+    }
+}
+
+/// One command's diff record: content hash, device-px bounds at the diff scale, and what the diff must know.
+#[derive(Debug, Clone, Copy)]
+struct CmdRec { hash: u64, bounds: Option<Rect>, kind: RecKind }
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RecKind { Other, Text, Blur, Push(Rect), Pop, PushLayer(Rect), PopLayer,
+    /// A solid quad: style hash, device-px rect, `[edge, corner]` inward reach, and whether it has a stroke.
+    Rect(u64, Rect, [f32; 2], bool) }
+
+/// Cached local-space diff data for one keyed drawing id (scale-independent `local_hash`, plus `local_bounds`
+/// at `scale_bits`).
+#[derive(Debug, Clone, Copy)]
+struct CachedDrawn { local_hash: u64, scale_bits: u32, local_bounds: Rect, used: u64 }
+#[derive(Debug, Clone, Copy)]
+enum SpanReuse { FromPrev(usize), Ready(CmdRec) }
+
+/// The tile diff's state: last and current frame records and reused output buffers (no per-frame allocation).
+#[derive(Debug, Default)]
+struct DiffScratch {
+    prev: Vec<CmdRec>, curr: Vec<CmdRec>, dirty: Vec<Rect>, clips: Vec<Rect>, spans: Vec<[u32; 4]>,
+    /// Each keyed drawing's first record and count in `prev` / `curr`, and the scale both were recorded at.
+    prev_drawn: Drawn, curr_drawn: Drawn,
+    /// Per-drawing local hash and bounds cache for `PaintCmd::Draws` (survives moves and temporary hiding).
+    drawn: crate::dsl::FastMap<u64, CachedDrawn>,
+    /// This record's reused spans: first index in `curr`, count, and where the records come from.
+    copies: Vec<(usize, usize, SpanReuse)>,
+    frame: u64,
+    copied: usize,
+    prev_meta: Option<(u64, u32, u32, u32, [u32; 4])>,
+    curr_meta: Option<(u64, u32, u32, u32, [u32; 4])>,
+    same_as_prev: bool,
+}
+#[derive(Debug, Default)]
+struct Drawn { at: crate::dsl::FastMap<u64, (usize, usize)>, scale: u32 }
+
+fn hash_draws_local(draws: &[Draw]) -> u64 {
+    let mut hsh = Mix64::new();
+    hsh.u32(12); hsh.draws(draws);
+    hsh.finish()
+}
+#[inline] fn hash_draws_at(local_hash: u64, offset: [f32; 2]) -> u64 {
+    let mut hsh = Mix64(crate::dsl::CanvasKey::raw(local_hash));
+    hsh.f32s(&offset);
+    hsh.finish()
+}
+fn draw_bounds(d: &Draw, s: f32) -> Rect {
+    let exp = |r: Rect, pad: f32| Rect { x: r.x * s - pad, y: r.y * s - pad, w: r.w * s + 2.0 * pad, h: r.h * s + 2.0 * pad };
+    match d {
+        Draw::Hit { .. } => Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        Draw::Clip { rect, .. } | Draw::ClipRounded { rect, .. } => exp(to_core(*rect), 1.0),
+        Draw::ClipPath { path, .. } => exp(to_core(path.bounds()), 1.0),
+        other => other.bounds().map_or(Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, |b| exp(to_core(b), 2.0)),
+    }
+}
+fn draws_bounds_local(draws: &[Draw], s: f32) -> Rect {
+    let mut u: Option<Rect> = None;
+    for d in draws {
+        let b = draw_bounds(d, s);
+        if b.w > 0.0 && b.h > 0.0 { u = Some(u.map_or(b, |a| union_rect(a, b))); }
+    }
+    u.unwrap_or(Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+}
+#[inline] fn shift_bounds(b: Rect, offset: [f32; 2], s: f32) -> Rect {
+    if b.w <= 0.0 || b.h <= 0.0 { b } else { Rect { x: b.x + offset[0] * s, y: b.y + offset[1] * s, w: b.w, h: b.h } }
+}
+
+/// One command's diff record at scale `s`.
+fn cmd_rec(c: &PaintCmd, s: f32) -> CmdRec {
+    let snapped = |r: Rect| Rect { x: (r.x * s).floor(), y: (r.y * s).floor(), w: ((r.x + r.w) * s).ceil() - (r.x * s).floor(), h: ((r.y + r.h) * s).ceil() - (r.y * s).floor() };
+    let bounds = cmd_bounds(c, s);
+    CmdRec { hash: hash_cmd(c), bounds, kind: match c {
+        PaintCmd::Text { .. } => RecKind::Text, PaintCmd::BackdropBlur { .. } | PaintCmd::BackdropEffect { .. } => RecKind::Blur, PaintCmd::PopClip => RecKind::Pop,
+        PaintCmd::PushClip(r) => RecKind::Push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s }),
+        PaintCmd::PushRoundedClip { rect: r, .. } => RecKind::Push(snapped(*r)),
+        PaintCmd::PushPathClip { path, .. } => RecKind::Push(snapped(to_core(path.bounds()))),
+        PaintCmd::PushLayer { .. } => RecKind::PushLayer(bounds.unwrap_or_default()),
+        PaintCmd::PopLayer => RecKind::PopLayer,
+        PaintCmd::Quad { rect: r, radius, squircle_n, fill: Some(p @ Paint::Solid(_)), stroke }
+            if stroke.as_ref().is_none_or(|b| b.align == BorderAlign::Inside && matches!(b.paint, Paint::Solid(_))) => {
+            let mut h = Mix64::new(); h.paint(p); h.f32s(radius); h.f32(*squircle_n); h.opt_border(stroke.as_ref());
+            let edge = 2.0 + stroke.as_ref().map_or(0.0, |b| (b.width * s).max(0.0));
+            RecKind::Rect(h.finish(), Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s }, [edge, edge + radius.iter().fold(0.0f32, |m, v| m.max(*v)) * s], stroke.is_some())
+        }
+        _ => RecKind::Other,
+    } }
+}
+
+impl DiffScratch {
+    /// Records `scene` at scale `s` into `curr`; returns the scene hash. A keyed drawing cached at the same
+    /// scale reuses its local hash and bounds (even if moved) rather than hashing its paths again.
+    fn record(&mut self, scene: &ResolvedScene, s: f32, w: u32, h: u32, clear: [f32; 4]) -> u64 {
+        let (cmds, sb, clear_bits) = (&scene.commands, s.to_bits(), clear.map(crate::dsl::f32_bits));
+        self.frame += 1;
+        let frame = self.frame;
+        if frame.is_multiple_of(600) { self.drawn.retain(|_, d| frame - d.used < 600); }
+        let Self { prev, curr, prev_drawn, curr_drawn, drawn, copies, copied, prev_meta, curr_meta, same_as_prev, .. } = self;
+        *same_as_prev = false;
+        curr_drawn.scale = sb;
+        curr_drawn.at.clear();
+        copies.clear();
+        *copied = 0;
+        for k in &scene.keyed {
+            if k.start.checked_add(k.len).is_none_or(|end| end > cmds.len()) { continue; }
+            if k.len == 1 && let PaintCmd::Draws { draws, offset } = &cmds[k.start] {
+                let (local_hash, local_bounds) = if let Some(d) = drawn.get_mut(&k.drawing) {
+                    d.used = frame;
+                    if d.scale_bits == sb { *copied += 1; } else { (d.scale_bits, d.local_bounds) = (sb, draws_bounds_local(draws, s)); }
+                    (d.local_hash, d.local_bounds)
+                } else {
+                    let (lh, lb) = (hash_draws_local(draws), draws_bounds_local(draws, s));
+                    drawn.insert(k.drawing, CachedDrawn { local_hash: lh, scale_bits: sb, local_bounds: lb, used: frame });
+                    (lh, lb)
+                };
+                let rec = CmdRec { hash: hash_draws_at(local_hash, *offset), bounds: Some(shift_bounds(local_bounds, *offset, s)), kind: RecKind::Other };
+                copies.push((k.start, 1, SpanReuse::Ready(rec)));
+                continue;
+            }
+            curr_drawn.at.insert(k.drawing, (k.start, k.len));
+            if prev_drawn.scale == sb && let Some(&(from, len)) = prev_drawn.at.get(&k.drawing) && len == k.len && from + len <= prev.len() {
+                *copied += len;
+                copies.push((k.start, len, SpanReuse::FromPrev(from)));
+            }
+        }
+        if !copies.is_sorted_by(|a, b| (a.0, std::cmp::Reverse(a.1)) <= (b.0, std::cmp::Reverse(b.1))) {
+            copies.sort_unstable_by_key(|c| (c.0, std::cmp::Reverse(c.1)));
+        }
+        // O(spans) fast path: entire command list is partitioned by unchanged `FromPrev(start)` spans at identical offsets.
+        if let Some((ph, psb, pw, phh, pclear)) = *prev_meta
+            && (psb, pw, phh, pclear) == (sb, w, h, clear_bits)
+            && prev.len() == cmds.len() && !copies.is_empty()
+        {
+            let mut covered = 0usize;
+            let mut all_ident = true;
+            for &(start, len, how) in copies.iter() {
+                if start < covered { continue; }
+                if start != covered || !matches!(how, SpanReuse::FromPrev(from) if from == start) { all_ident = false; break; }
+                covered = start + len;
+            }
+            if all_ident && covered == cmds.len() {
+                *same_as_prev = true;
+                *curr_meta = *prev_meta;
+                return ph;
+            }
+        }
+        curr.clear();
+        let mut i = 0;
+        for &(start, len, how) in copies.iter() {
+            if start < i { continue; }
+            curr.extend(cmds[i..start].iter().map(|c| cmd_rec(c, s)));
+            match how {
+                SpanReuse::Ready(rec) => curr.push(rec),
+                SpanReuse::FromPrev(from) => curr.extend_from_slice(&prev[from..from + len]),
+            }
+            i = start + len;
+        }
+        curr.extend(cmds[i..].iter().map(|c| cmd_rec(c, s)));
+        let hsh = hash_records(curr, s, w, h, clear);
+        *curr_meta = Some((hsh, sb, w, h, clear_bits));
+        hsh
+    }
+    /// The current records become the baseline.
+    fn commit(&mut self) {
+        if std::mem::take(&mut self.same_as_prev) { return; }
+        std::mem::swap(&mut self.prev, &mut self.curr);
+        std::mem::swap(&mut self.prev_drawn, &mut self.curr_drawn);
+        self.prev_meta = self.curr_meta;
+    }
+    /// Drops the baseline: the next diff damages everything.
+    fn forget(&mut self) { self.prev.clear(); self.prev_drawn.at.clear(); self.prev_meta = None; self.same_as_prev = false; }
+
+    /// Marks the tiles `prev` -> `curr` changed and fills `dirty`; returns the length of the unchanged prefix
+    /// outside any clip, or `None` when the frame must be repainted in full.
+    fn tile_damage(&mut self, grid: &mut TileGrid, vw: u32, vh: u32) -> Option<usize> {
+        if self.prev.is_empty() || self.curr.is_empty() { return None; }
+        grid.clear(); self.dirty.clear(); self.clips.clear();
+        let vp = px_to_rect([0, 0, vw, vh]);
+        if self.prev.len() != self.curr.len() {
+            let min_len = self.prev.len().min(self.curr.len());
+            let (mut c_dep, mut l_dep, mut prefix) = (0usize, 0usize, 0usize);
+            for i in 0..min_len {
+                if self.prev[i].hash != self.curr[i].hash { break; }
+                match self.curr[i].kind {
+                    RecKind::Push(_) => c_dep += 1,
+                    RecKind::Pop => c_dep = c_dep.saturating_sub(1),
+                    RecKind::PushLayer(_) => l_dep += 1,
+                    RecKind::PopLayer => l_dep = l_dep.saturating_sub(1),
+                    _ => {}
+                }
+                if c_dep == 0 && l_dep == 0 { prefix = i + 1; }
+            }
+            let (mut rc_dep, mut rl_dep, mut suffix) = (0i32, 0i32, 0usize);
+            let max_suf = min_len - prefix;
+            for k in 0..max_suf {
+                let (a, b) = (&self.prev[self.prev.len() - 1 - k], &self.curr[self.curr.len() - 1 - k]);
+                if a.hash != b.hash { break; }
+                match b.kind {
+                    RecKind::Pop => rc_dep += 1,
+                    RecKind::Push(_) => { rc_dep -= 1; if rc_dep < 0 { break; } }
+                    RecKind::PopLayer => rl_dep += 1,
+                    RecKind::PushLayer(_) => { rl_dep -= 1; if rl_dep < 0 { break; } }
+                    _ => {}
+                }
+                if rc_dep == 0 && rl_dep == 0 { suffix = k + 1; }
+            }
+            let (prev_end, curr_end) = (self.prev.len() - suffix, self.curr.len() - suffix);
+            for slice in [&self.prev[prefix..prev_end], &self.curr[prefix..curr_end]] {
+                self.clips.clear();
+                let mut layers: Vec<Rect> = Vec::new();
+                for c in slice {
+                    match c.kind {
+                        RecKind::Push(sr) => self.clips.push(self.clips.last().copied().map_or(sr, |p| intersect_core(p, sr))),
+                        RecKind::Pop => { self.clips.pop(); }
+                        RecKind::PushLayer(lr) => {
+                            let clip = self.clips.last().copied().unwrap_or(vp);
+                            let r = intersect_core(lr, clip);
+                            if r.w > 0.0 && r.h > 0.0 { let px = to_px_rect(r, vw, vh); if px[2] > 0 && px[3] > 0 { grid.mark_rect(px); self.dirty.push(r); } }
+                            layers.push(layers.last().copied().map_or(lr, |p| union_rect(p, lr)));
+                        }
+                        RecKind::PopLayer => { layers.pop(); }
+                        _ => {
+                            let clip = self.clips.last().copied().unwrap_or(vp);
+                            let r = if !layers.is_empty() { intersect_core(layers[0], clip) } else {
+                                intersect_core(c.bounds.or_else(|| (!self.clips.is_empty() && c.kind == RecKind::Text).then_some(clip))?, clip)
+                            };
+                            if r.w > 0.0 && r.h > 0.0 { let px = to_px_rect(r, vw, vh); if px[2] > 0 && px[3] > 0 { grid.mark_rect(px); self.dirty.push(r); } }
+                        }
+                    }
+                }
+            }
+            for c in self.curr.iter().chain(&self.prev) {
+                if c.kind == RecKind::Blur && let Some(b) = c.bounds {
+                    let px = to_px_rect(b, vw, vh);
+                    if px[2] > 0 && px[3] > 0 && grid.intersects_rect(px) { return None; }
+                }
+            }
+            return (grid.dirty_ratio() < 0.75).then_some(prefix);
+        }
+        let (mut first_diff, mut safe_prefix, mut layers) = (None, 0usize, Vec::<Rect>::new());
+        let mut mark = |r: Rect| { if r.w > 0.0 && r.h > 0.0 { let px = to_px_rect(r, vw, vh); if px[2] > 0 && px[3] > 0 { grid.mark_rect(px); self.dirty.push(r); } } };
+        for (i, (a, b)) in self.prev.iter().zip(&self.curr).enumerate() {
+            if first_diff.is_none() {
+                if self.clips.is_empty() && layers.is_empty() { safe_prefix = i; }
+                if a.hash != b.hash { first_diff = Some(i); }
+            }
+            if a.hash != b.hash {
+                let clip = self.clips.last().copied().unwrap_or(vp);
+                if !layers.is_empty() {
+                    mark(intersect_core(layers[0], clip));
+                } else if let (RecKind::Rect(ka, ra, [e, c], stroked), RecKind::Rect(kb, rb, _, _)) = (a.kind, b.kind) && ka == kb && (!stroked || (ra.x == rb.x && ra.y == rb.y)) {
+                    let corners = |r: Rect| [(r.x, r.y), (r.x + r.w - c, r.y), (r.x, r.y + r.h - c), (r.x + r.w - c, r.y + r.h - c)].map(|(x, y)| Rect { x, y, w: c, h: c });
+                    let moved = corners(ra).into_iter().zip(corners(rb)).filter(|(p, q)| p != q).flat_map(|(p, q)| [p, q]);
+                    for d in rect_minus(ra, rb).chain(rect_minus(rb, ra)).chain(moved) {
+                        mark(intersect_core(Rect { x: d.x - e, y: d.y - e, w: d.w + 2.0 * e, h: d.h + 2.0 * e }, clip));
+                    }
+                    continue;
+                } else {
+                    for c in [a, b] {
+                        mark(intersect_core(c.bounds.or_else(|| (!self.clips.is_empty() && c.kind == RecKind::Text).then_some(clip))?, clip));
+                    }
+                }
+            }
+            match b.kind {
+                RecKind::Push(sr) => self.clips.push(self.clips.last().copied().map_or(sr, |c| intersect_core(c, sr))),
+                RecKind::Pop => { self.clips.pop(); }
+                RecKind::PushLayer(lr) => layers.push(layers.last().copied().map_or(lr, |p| union_rect(p, lr))),
+                RecKind::PopLayer => { layers.pop(); }
+                _ => {}
+            }
+        }
+        for c in self.curr.iter().chain(&self.prev) {
+            if c.kind == RecKind::Blur && let Some(b) = c.bounds {
+                let px = to_px_rect(b, vw, vh);
+                if px[2] > 0 && px[3] > 0 && grid.intersects_rect(px) { return None; }
+            }
+        }
+        (grid.dirty_ratio() < 0.75).then_some(safe_prefix)
+    }
+}
+
+#[inline] fn norm_scale(s: f32) -> f32 { if s.is_finite() && s > 0.0 { s } else { 1.0 } }
+#[inline] fn scale_arr(r: Rect, s: f32) -> [f32; 4] { [r.x * s, r.y * s, r.w * s, r.h * s] }
+#[inline] fn px_to_rect(px: [u32; 4]) -> Rect { Rect { x: px[0] as f32, y: px[1] as f32, w: px[2] as f32, h: px[3] as f32 } }
+#[inline] fn to_geo(r: Rect) -> morf_geometry::Rect { morf_geometry::Rect { x: r.x, y: r.y, w: r.w, h: r.h } }
+#[inline] fn to_px_rect(r: Rect, vw: u32, vh: u32) -> [u32; 4] { let (x0, y0, x1, y1) = ((r.x.floor().max(0.0) as u32).min(vw), (r.y.floor().max(0.0) as u32).min(vh), ((r.x + r.w).ceil().max(0.0) as u32).min(vw), ((r.y + r.h).ceil().max(0.0) as u32).min(vh)); [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)] }
+/// `a` minus `b`, as up to four rects (above, below, left, right of `b`'s rows); empty ones are dropped.
+fn rect_minus(a: Rect, b: Rect) -> impl Iterator<Item = Rect> {
+    let (ax1, ay1, bx1, by1) = (a.x + a.w, a.y + a.h, b.x + b.w, b.y + b.h);
+    let (my0, my1) = (a.y.max(b.y), ay1.min(by1));
+    [Rect { x: a.x, y: a.y, w: a.w, h: b.y - a.y }, Rect { x: a.x, y: by1, w: a.w, h: ay1 - by1 },
+     Rect { x: a.x, y: my0, w: b.x - a.x, h: my1 - my0 }, Rect { x: bx1, y: my0, w: ax1 - bx1, h: my1 - my0 }]
+        .into_iter().map(move |r| intersect_core(r, a)).filter(|r| r.w > 0.0 && r.h > 0.0)
+}
+#[inline] pub(crate) fn to_core(r: morf_geometry::Rect) -> Rect { Rect { x: r.x, y: r.y, w: r.w, h: r.h } }
+#[inline] pub(crate) fn intersect_core(a: Rect, b: Rect) -> Rect { let (x0, y0) = (a.x.max(b.x), a.y.max(b.y)); Rect { x: x0, y: y0, w: ((a.x + a.w).min(b.x + b.w) - x0).max(0.0), h: ((a.y + a.h).min(b.y + b.h) - y0).max(0.0) } }
+#[inline] fn rects_overlap(a: Rect, b: Rect) -> bool { a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y }
+#[inline] fn union_rect(a: Rect, b: Rect) -> Rect { let (x0, y0) = (a.x.min(b.x), a.y.min(b.y)); Rect { x: x0, y: y0, w: (a.x + a.w).max(b.x + b.w) - x0, h: (a.y + a.h).max(b.y + b.h) - y0 } }
+#[inline] fn intersect_rect(a: morf_geometry::Rect, b: morf_geometry::Rect) -> morf_geometry::Rect { to_geo(intersect_core(to_core(a), to_core(b))) }
+
+/// The 5x7 cells of `ch` in the faceless fallback font: bit `(6 - row) * 5 + (4 - col)` is lit.
+#[must_use] pub fn fallback_glyph_bits(ch: char) -> u64 {
+    match ch { ' '..='~' => FONT_5X7[(ch as usize) - 32], '•' => 0x1dff_fdc0, '…' => 0x000000015, _ => FONT_5X7[(b'?' as usize) - 32] }
+}
+
+fn draw_fallback_text(fb: &mut LinearFramebuffer, rect: Rect, text: &str, size_px: f32, color_linear: [f32; 4], clip: Option<morf_geometry::Rect>) {
+    let sz = if size_px.is_finite() { size_px.max(6.0) } else { 14.0 };
+    let (adv, dst_y) = (sz * 0.56, (rect.y + sz * 0.14).round() as i32);
+    let (gw, gh) = ((adv * 0.84).round().max(1.0) as u32, (sz * 0.78).round().max(1.0) as u32);
+    let mut buf = vec![0u8; (gw * gh) as usize];
+    if let Some(c) = clip && ((dst_y + gh as i32) as f32 <= c.y || (dst_y as f32) >= c.y + c.h) { return; }
+    for (i, ch) in text.chars().enumerate() {
+        let gx = rect.x + i as f32 * adv;
+        if let Some(c) = clip && (gx + adv < c.x || gx > c.x + c.w) { continue; }
+        let bits = fallback_glyph_bits(ch);
+        if bits == 0 { continue; }
+        for py in 0..gh { let row = (py * 7) / gh; for px in 0..gw { buf[(py * gw + px) as usize] = if (bits >> ((6 - row) * 5 + (4 - (px * 5) / gw))) & 1 != 0 { 255 } else { 0 }; } }
+        fb.composite_glyph_bitmap_clipped(gx.round() as i32, dst_y, gw, gh, &buf, color_linear, clip);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The diff misses a changed command only if its hash collides: equally long inputs that differ in any one
+    /// word, and byte strings that differ only in length (a trailing zero), must hash differently.
+    #[test]
+    fn a_changed_command_always_changes_its_hash() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        for round in 0..2_000 {
+            let mut path = Path::new();
+            path.move_to(morf_geometry::Point { x: 1.0, y: 2.0 });
+            let n = 1 + next() % 40;
+            for _ in 0..n { path.line_to(morf_geometry::Point { x: (next() % 1000) as f32 * 0.5, y: (next() % 1000) as f32 * 0.25 }); }
+            let draw = |p: Path| PaintCmd::Draw(Draw::fill(p, Paint::Solid([0.2, 0.4, 0.6, 1.0])));
+            let mut moved = path.clone();
+            let k = 1 + (next() % n) as usize;
+            if let PathCmd::LineTo(p) = &mut moved.cmds[k] { if next() % 2 == 0 { p.x += 0.5; } else { p.y += 0.25; } }
+            assert_ne!(hash_cmd(&draw(path)), hash_cmd(&draw(moved)), "round {round}: point {k} moved");
+            let text: Vec<u8> = (0..next() % 24).map(|_| (next() % 255 + 1) as u8).collect();
+            let (mut a, mut b) = (Mix64::new(), Mix64::new());
+            a.bytes(&text);
+            b.bytes(&[text.as_slice(), &[0]].concat());
+            assert_ne!(a.finish(), b.finish(), "round {round}: {} bytes and a trailing zero", text.len());
+        }
+    }
+}

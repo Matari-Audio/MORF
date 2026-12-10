@@ -1,0 +1,15 @@
+[package]
+name = "morf-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf-core.workspace = true
+morf-geometry.workspace = true
+morf-theme.workspace = true
+
+[lints]
+workspace = true

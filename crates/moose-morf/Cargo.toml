@@ -1,0 +1,27 @@
+[package]
+name = "moose-morf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf = { path = "../morf" }
+morf-hal-native = { path = "../morf-hal-native" }
+morf-os.workspace = true
+moose-core = { git = "https://github.com/Matari-Audio/moose" }
+moose-params = { git = "https://github.com/Matari-Audio/moose" }
+morf-shade-compiler = { path = "../../shade/crates/morf-shade-compiler", optional = true }
+
+[lints]
+workspace = true
+
+[features]
+default = ["native-gpu"]
+native-gpu = ["vulkan-ffi", "metal-ffi", "d3d12-ffi"]
+allow-panic-abort = []
+vulkan-ffi = ["morf-hal-native/vulkan-ffi"]
+metal-ffi = ["morf-hal-native/metal-ffi"]
+d3d12-ffi = ["morf-hal-native/d3d12-ffi"]
+hot-reload = ["dep:morf-shade-compiler"]

@@ -1,0 +1,25 @@
+[package]
+name = "morf-kit-controls"
+description = "MORF 2 kit: knob, slider, fader, drag value, stepped, button, icon button, toggle, segmented and tabs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit = { path = "../morf-kit" }
+
+[dev-dependencies]
+# tests/local_params.rs: a kit control bound to a moose `LocalParams` store.
+morf-kit = { path = "../morf-kit", features = ["moose"] }
+moose = { git = "https://github.com/Matari-Audio/moose", default-features = false }
+# rt-paranoid: tests/knobs_bench.rs counts allocations with its checking allocator (no unsafe here).
+moose-core = { git = "https://github.com/Matari-Audio/moose", features = ["rt-paranoid"] }
+moose-params = { git = "https://github.com/Matari-Audio/moose" }
+# tests/knobs_bench.rs: the knobs-one frame bench on the GPU path.
+moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2", features = ["vulkan-ffi"] }
+
+[lints]
+workspace = true

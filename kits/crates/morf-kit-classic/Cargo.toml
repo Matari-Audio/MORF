@@ -1,0 +1,24 @@
+[package]
+name = "morf-kit-classic"
+description = "MORF 2 kit: the Classic look and immediate-mode plugin editors (a closure from Ui and a param bridge to an El), the pigment palette and the classic widget call shapes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2", features = ["vulkan-ffi", "metal-ffi", "d3d12-ffi"] }
+moose-core = { git = "https://github.com/Matari-Audio/moose" }
+moose-params = { git = "https://github.com/Matari-Audio/moose" }
+morf-kit = { path = "../morf-kit" }
+morf-kit-entry = { path = "../morf-kit-entry" }
+morf-kit-classic-compat = { path = "../morf-kit-classic-compat" }
+
+[dev-dependencies]
+# tests/classic.rs: the knob drag binds a param store derived as plugins derive theirs.
+moose = { git = "https://github.com/Matari-Audio/moose", default-features = false }
+
+[lints]
+workspace = true

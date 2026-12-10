@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>MORF Web Host</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0e1014; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; outline: none; }
+</style>
+</head>
+<body>
+<!--
+  Generic page for any crate that calls `morf_web::export_wasm_host!(View, make)`.
+  Build: cargo build -p <crate> --target wasm32-unknown-unknown --release, then serve this file
+  next to the module as `morf_web.wasm` (or pass ?wasm=<path>). Frames run only on input or
+  while the view animates: an idle view costs nothing.
+-->
+<canvas id="stage" tabindex="0"></canvas>
+<script type="module">
+const CURSORS = ["default", "pointer", "text", "grab", "grabbing", "ew-resize", "ns-resize", "nwse-resize", "nesw-resize", "crosshair", "move", "not-allowed"];
+const NAMED_KEYS = { Enter: 1, Escape: 2, Backspace: 3, Delete: 4, Tab: 5, Home: 6, End: 7, ArrowLeft: 8, ArrowRight: 9, ArrowUp: 10, ArrowDown: 11 };
+const canvas = document.getElementById("stage");
+const ctx = canvas.getContext("2d");
+const mods = (e) => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+
+async function boot() {
+  const url = new URLSearchParams(location.search).get("wasm") ?? "./morf_web.wasm";
+  const { instance } = await WebAssembly.instantiateStreaming(fetch(url), {});
+  const w = instance.exports;
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  let pending = false, last = performance.now();
+  const request = () => { if (!pending) { pending = true; requestAnimationFrame(frame); } };
+
+  const syncSize = () => {
+    const dpr = devicePixelRatio || 1;
+    w.morf_resize(innerWidth, innerHeight, dpr);
+    canvas.width = w.morf_width(); canvas.height = w.morf_height();
+    request();
+  };
+  w.morf_init(innerWidth, innerHeight, devicePixelRatio || 1);
+  syncSize();
+  addEventListener("resize", syncSize);
+
+  canvas.addEventListener("pointermove", (e) => { w.morf_pointer_move(e.clientX, e.clientY, mods(e)); request(); });
+  canvas.addEventListener("pointerdown", (e) => { canvas.focus(); canvas.setPointerCapture(e.pointerId); w.morf_pointer_button(e.button, 1, e.clientX, e.clientY, mods(e)); request(); });
+  canvas.addEventListener("pointerup", (e) => { w.morf_pointer_button(e.button, 0, e.clientX, e.clientY, mods(e)); request(); });
+  canvas.addEventListener("pointerleave", () => { w.morf_pointer_leave(); request(); });
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("wheel", (e) => { e.preventDefault(); w.morf_wheel(e.deltaX, e.deltaY, mods(e)); request(); }, { passive: false });
+  canvas.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return; // the paste event carries the text
+    const code = NAMED_KEYS[e.key] ?? ([...e.key].length === 1 ? e.key.codePointAt(0) : 0);
+    if (!code) return;
+    e.preventDefault();
+    w.morf_key(code, mods(e)); request();
+  });
+  canvas.addEventListener("paste", (e) => {
+    const bytes = enc.encode(e.clipboardData?.getData("text/plain") ?? "");
+    new Uint8Array(w.memory.buffer, w.morf_text_buf(bytes.length), bytes.length).set(bytes);
+    w.morf_paste(bytes.length); request();
+  });
+
+  function frame(now) {
+    pending = false;
+    const flags = w.morf_tick(Math.min(0.1, (now - last) / 1000)); last = now;
+    if (flags & 1) {
+      const [pw, ph] = [w.morf_width(), w.morf_height()];
+      const img = new ImageData(new Uint8ClampedArray(w.memory.buffer, w.morf_pixels_ptr(), pw * ph * 4), pw, ph);
+      const rects = new Uint32Array(w.memory.buffer, w.morf_dirty_ptr(), w.morf_dirty_count() * 4);
+      for (let i = 0; i < rects.length; i += 4) ctx.putImageData(img, 0, 0, rects[i], rects[i + 1], rects[i + 2], rects[i + 3]);
+      canvas.style.cursor = CURSORS[w.morf_cursor()] ?? "default";
+      const n = w.morf_clipboard();
+      if (n) navigator.clipboard?.writeText(dec.decode(new Uint8Array(w.memory.buffer, w.morf_text_ptr(), n).slice()));
+    }
+    if (flags & 2) request();
+  }
+}
+boot().catch((e) => { document.body.textContent = `morf web host: ${e.message}`; document.body.style.color = "#d8dee9"; });
+</script>
+</body>
+</html>

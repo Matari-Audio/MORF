@@ -1,0 +1,29 @@
+[package]
+name = "morf-shade"
+description = "MORF 2 shaders: the `shader!` and `Params` macros, compiled at build time by morf-shade-compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]
+morf-shade-compiler = { path = "../morf-shade-compiler" }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+# The custom fill GPU-vs-CPU oracle (tests/gpu_shader.rs) draws through MORF 2.
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-hal-native = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+
+[features]
+vulkan-ffi = ["moose-morf/vulkan-ffi", "morf-hal-native/vulkan-ffi"]
+metal-ffi = ["moose-morf/metal-ffi", "morf-hal-native/metal-ffi"]
+d3d12-ffi = ["moose-morf/d3d12-ffi", "morf-hal-native/d3d12-ffi"]
+
+[lints]
+workspace = true

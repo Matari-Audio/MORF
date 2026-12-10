@@ -1,0 +1,51 @@
+# MORF 2 component kits: the design system's components, composed from morf-next's core. A
+# sibling workspace with its own LOC budget, checked by
+# `python3 ../morf-next/tools/morf_doctor.py --root .`. Core never depends on a kit.
+[workspace]
+resolver = "3"
+members = [
+    "crates/morf-kit",
+    "crates/morf-kit-controls",
+    "crates/morf-kit-data",
+    "crates/morf-kit-entry",
+    "crates/morf-kit-overlay",
+    "crates/morf-kit-classic",
+    "crates/morf-kit-classic-compat",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[workspace.metadata.morf-doctor]
+# 3,000 LOC per crate (the doctor's default), 9,000 for all kits; no crate may use unsafe.
+max_total_loc = 9000
+unsafe_free = "all"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+large_stack_arrays = "deny"
+large_stack_frames = "deny"
+large_types_passed_by_value = "warn"
+
+# Benchmarks (tests/knobs_bench.rs) build like morf-next's: release with speed optimisation.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"
+
+[profile.perf]
+inherits = "release"
+opt-level = 3
+panic = "unwind"
+strip = false

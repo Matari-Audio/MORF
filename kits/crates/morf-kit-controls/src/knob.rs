@@ -1,0 +1,812 @@
+//! A rotary knob: a 270° track, unipolar or bipolar value arc, optional modulation arc, solid cap
+//! or hollow donut body (Exacoustics Ghost / Kurv), and pointer. Every length is a share of the
+//! face radius, so one style fits every knob size.
+
+use morf::Id;
+use morf::geometry::Point;
+use morf::prelude::{
+    A11y, Align, CanvasKey, Color, Draw, El, IntoEl, Len, MemoToken, canvas_keyed, col, row,
+};
+use morf_kit::paint::{conic_sweep, disc, on_sweep, radial_stops, solid, stroke, sweep};
+use morf_kit::{
+    Axis, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, drive, ink_text,
+};
+
+/// A knob's value mark: a radial line from `from` to `to` (shares of the radius) `width` wide, and
+/// a dot of radius `dot` at `to`. `tone: None` paints it in the arc's tone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pointer {
+    pub from: f32,
+    pub to: f32,
+    pub width: f32,
+    pub dot: f32,
+    pub tone: Option<Tone>,
+}
+
+/// The central body of a knob.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KnobBody {
+    /// Filled circular cap disc inset from the outer track by `KnobStyle::inset`.
+    Solid,
+    /// Flat circular face enclosed by a thin subtle perimeter outline ring (KONTRA): `rim` is the
+    /// outline stroke width as a share of radius (floored at `Tokens::stroke.hairline`).
+    Outline { rim: f32 },
+    /// Elevated soothe3/SMOOTH circular matte cap casting a soft downward drop shadow onto the
+    /// thick wedge progress arc behind it (`shadow` = shadow reach as a share of radius).
+    Floating { shadow: f32 },
+    /// Hollow architectural donut ring (Exacoustics Ghost / Kurv): stroked at `ring` with stroke
+    /// `width` (shares of the radius), leaving the center hole unobstructed so the background shows.
+    Donut { ring: f32, width: f32 },
+}
+
+/// How a [`knob`] is painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KnobStyle {
+    /// The outer track's centreline at rest, as a share of the face radius.
+    pub ring: f32,
+    /// The outer arc's stroke width at rest.
+    pub width: f32,
+    /// The outer arc's stroke width when hovered (expands outward from the inner edge).
+    pub hover_width: f32,
+    /// The gap between the track's inner edge and a solid/floating face disc.
+    pub inset: f32,
+    /// Round stroke caps (`true`) vs crisp radial square butt cuts (`false`).
+    pub round: bool,
+    /// Central cap geometry (flat disc, shadowed floating cap, or hollow donut ring).
+    pub body: KnobBody,
+    /// Paint the active arc with a conical gradient fading from dim tail to bright head.
+    pub gradient: bool,
+    pub track: Tone,
+    pub arc: Tone,
+    pub face: Option<Tone>,
+    pub pointer: Option<Pointer>,
+    /// Name and value text under the face.
+    pub captions: bool,
+}
+
+impl KnobStyle {
+    /// **Smooth** (soothe3) studio knob: thick square-cut wedge progress arc (`0.78..0.92 R`)
+    /// growing outward on hover (`0.78..1.00 R`), floating radially-lit matte cap casting a soft
+    /// drop shadow onto the progress arc, and no pointer stick.
+    #[must_use]
+    pub const fn smooth() -> Self {
+        Self {
+            ring: 0.85,
+            width: 0.14,
+            hover_width: 0.22,
+            inset: 0.005,
+            round: false,
+            body: KnobBody::Floating { shadow: 0.11 },
+            gradient: false,
+            track: Tone::Well,
+            arc: Tone::Accent,
+            face: Some(Tone::Raised),
+            pointer: None,
+            captions: true,
+        }
+    }
+
+    /// **Kontra** studio knob: thin outline circle enclosing a flat dark graphite face, crisp
+    /// radial ink pointer line, and subtle outer 270° value arc (`0.86..0.94 R`) thickening
+    /// outward on hover (`0.86..1.00 R`), zero gradients.
+    #[must_use]
+    pub const fn kontra() -> Self {
+        Self {
+            ring: 0.90,
+            width: 0.08,
+            hover_width: 0.15,
+            inset: 0.04,
+            round: false,
+            body: KnobBody::Outline { rim: 0.045 },
+            track: Tone::Well,
+            face: Some(Tone::Surface),
+            pointer: Some(Pointer {
+                from: 0.14,
+                to: 0.76,
+                width: 0.062,
+                dot: 0.0,
+                tone: Some(Tone::Ink),
+            }),
+            ..Self::smooth()
+        }
+    }
+
+    /// **Kurv** (Exacoustics Ghost) knob: pointerless hollow inner slate donut ring (`0.37..0.63 R`)
+    /// with unobstructed canvas center, tight `0.10 R` concentric gap, and separated outer conic-gradient
+    /// arc (`0.73..0.87 R`) thickening outward to `0.94 R` on hover.
+    #[must_use]
+    pub const fn kurv() -> Self {
+        Self {
+            ring: 0.80,
+            width: 0.14,
+            hover_width: 0.21,
+            inset: 0.0,
+            round: false,
+            body: KnobBody::Donut {
+                ring: 0.50,
+                width: 0.26,
+            },
+            gradient: true,
+            track: Tone::Well,
+            face: Some(Tone::Raised),
+            pointer: None,
+            ..Self::smooth()
+        }
+    }
+
+    /// The canonical knob style for `family`.
+    #[must_use]
+    pub const fn for_family(family: Family) -> Self {
+        match family {
+            Family::Smooth => Self::smooth(),
+            Family::Kontra => Self::kontra(),
+            Family::Kurv => Self::kurv(),
+        }
+    }
+
+    /// Compatibility alias for pre-v2 plugins; prefer [`Self::kontra`] or [`Self::for_family`].
+    #[must_use]
+    pub const fn clean() -> Self {
+        Self::kontra()
+    }
+
+    /// Mixes the face's geometry into `k`. Every field is named so a new one must be keyed before
+    /// this compiles; tones are keyed as resolved colours, and captions are not drawn by the face.
+    fn key(self, k: CanvasKey) -> CanvasKey {
+        let Self {
+            ring,
+            width,
+            hover_width,
+            inset,
+            round,
+            body,
+            gradient,
+            track: _,
+            arc: _,
+            face: _,
+            pointer,
+            captions: _,
+        } = self;
+        let k = k
+            .f32(ring)
+            .f32(width)
+            .f32(hover_width)
+            .f32(inset)
+            .bool(round)
+            .bool(gradient);
+        let k = match body {
+            KnobBody::Solid => k.u64(0),
+            KnobBody::Donut { ring, width } => k.u64(1).f32(ring).f32(width),
+            KnobBody::Floating { shadow } => k.u64(2).f32(shadow),
+            KnobBody::Outline { rim } => k.u64(3).f32(rim),
+        };
+        match pointer {
+            Some(Pointer {
+                from,
+                to,
+                width,
+                dot,
+                tone: _,
+            }) => k.u64(1).f32(from).f32(to).f32(width).f32(dot),
+            None => k.u64(0),
+        }
+    }
+}
+
+impl Default for KnobStyle {
+    fn default() -> Self {
+        Self::smooth()
+    }
+}
+
+/// A knob bound to `v`. Drag up or down over its height; double-click for the default.
+#[derive(Clone)]
+pub struct Knob<'t> {
+    t: &'t Tokens,
+    v: &'t dyn Value,
+    memo: MemoToken,
+    id: Id,
+    norm: f64,
+    hover: f32,
+    focus: bool,
+    a11y: bool,
+    style: KnobStyle,
+    polarity: Polarity,
+    modulation: Option<ModSpan>,
+    mod_reach: Option<ModReach>,
+    fill: bool,
+}
+
+impl std::fmt::Debug for Knob<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Knob")
+            .field("id", &self.id)
+            .field("norm", &self.norm)
+            .field("style", &self.style)
+            .field("polarity", &self.polarity)
+            .field("modulation", &self.modulation)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn knob<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -> Knob<'t> {
+    let norm = drive(ui, v, Axis::Vertical, false);
+    let id = v.hit_id();
+    let polarity = if v.bipolar() {
+        Polarity::Bipolar
+    } else {
+        Polarity::Unipolar
+    };
+    Knob {
+        t,
+        v,
+        memo: ui.memo_token(),
+        hover: morf_kit::hover(ui, t, id),
+        focus: ui.focus_visible(id),
+        a11y: ui.accessibility(),
+        id,
+        norm,
+        style: KnobStyle::for_family(t.family()),
+        polarity,
+        modulation: None,
+        mod_reach: None,
+        fill: false,
+    }
+}
+
+impl Knob<'_> {
+    #[must_use]
+    pub fn style(mut self, style: KnobStyle) -> Self {
+        self.style = style;
+        self
+    }
+    #[must_use]
+    pub fn polarity(mut self, polarity: Polarity) -> Self {
+        self.polarity = polarity;
+        self
+    }
+    #[must_use]
+    pub fn bipolar(mut self, on: bool) -> Self {
+        self.polarity = if on {
+            Polarity::Bipolar
+        } else {
+            Polarity::Unipolar
+        };
+        self
+    }
+    /// Draws a secondary modulation arc from `norm` to `(norm + delta).clamp(0.0, 1.0)`.
+    #[must_use]
+    pub fn modulation(mut self, delta: f32) -> Self {
+        self.modulation = Some(ModSpan::new(delta));
+        self
+    }
+    /// Draws a secondary modulation arc with an optional colour role override.
+    #[must_use]
+    pub fn mod_span(mut self, span: ModSpan) -> Self {
+        self.modulation = Some(span);
+        self
+    }
+    /// Draws a multi-route modulation reach `(lo..=hi)` plus optional instantaneous live arc.
+    #[must_use]
+    pub fn mod_reach(mut self, reach: ModReach) -> Self {
+        self.mod_reach = Some(reach);
+        self
+    }
+    /// The face fills the box its parent gives it, captions included, instead of the knob size.
+    #[must_use]
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
+        self
+    }
+    /// The value `0..=1` it draws.
+    #[must_use]
+    pub fn norm(&self) -> f64 {
+        self.norm
+    }
+    #[must_use]
+    pub fn el(self) -> El {
+        self.into_el()
+    }
+}
+
+/// Standalone painted knob face (no captions or internal gesture driver), for design crates
+/// whose host owns gesture routing, modulation assignment, or custom labels.
+#[derive(Debug, Clone)]
+pub struct KnobFace<'t> {
+    t: &'t Tokens,
+    args: FaceArgs,
+    size: Option<f32>,
+    fill: bool,
+}
+
+/// Builds a standalone knob face at normalized position `norm` (`0..=1`) in `t`'s family style.
+#[must_use]
+pub fn knob_face(t: &Tokens, norm: f32) -> KnobFace<'_> {
+    KnobFace {
+        t,
+        args: FaceArgs {
+            style: KnobStyle::for_family(t.family()),
+            polarity: Polarity::Unipolar,
+            modulation: None,
+            mod_reach: None,
+            norm: norm.clamp(0.0, 1.0),
+            hover: 0.0,
+            focus: false,
+        },
+        size: None,
+        fill: false,
+    }
+}
+
+impl KnobFace<'_> {
+    #[must_use]
+    pub fn style(mut self, style: KnobStyle) -> Self {
+        self.args.style = style;
+        self
+    }
+    #[must_use]
+    pub fn polarity(mut self, polarity: Polarity) -> Self {
+        self.args.polarity = polarity;
+        self
+    }
+    #[must_use]
+    pub fn bipolar(mut self, on: bool) -> Self {
+        self.args.polarity = if on {
+            Polarity::Bipolar
+        } else {
+            Polarity::Unipolar
+        };
+        self
+    }
+    #[must_use]
+    pub fn hover(mut self, hover: f32) -> Self {
+        self.args.hover = hover.clamp(0.0, 1.0);
+        self
+    }
+    #[must_use]
+    pub fn focus(mut self, focus: bool) -> Self {
+        self.args.focus = focus;
+        self
+    }
+    #[must_use]
+    pub fn modulation(mut self, delta: f32) -> Self {
+        self.args.modulation = Some(ModSpan::new(delta));
+        self
+    }
+    #[must_use]
+    pub fn mod_span(mut self, span: ModSpan) -> Self {
+        self.args.modulation = Some(span);
+        self
+    }
+    #[must_use]
+    pub fn mod_reach(mut self, reach: ModReach) -> Self {
+        self.args.mod_reach = Some(reach);
+        self
+    }
+    #[must_use]
+    pub fn size(mut self, px: f32) -> Self {
+        self.size = Some(px);
+        self
+    }
+    #[must_use]
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
+        self
+    }
+    #[must_use]
+    pub fn el(self) -> El {
+        self.into_el()
+    }
+}
+
+impl IntoEl for KnobFace<'_> {
+    fn into_el(self) -> El {
+        let pal = resolve_face(self.t, &self.args);
+        let key = face_key(self.t, &self.args, &pal);
+        let el = face(self.t, self.args, pal, key);
+        if self.fill {
+            el.w(Len::Pct(100.0)).h(Len::Pct(100.0))
+        } else {
+            let side = self.size.unwrap_or(self.t.size.knob);
+            el.size(side, side).fixed()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FaceArgs {
+    style: KnobStyle,
+    polarity: Polarity,
+    modulation: Option<ModSpan>,
+    mod_reach: Option<ModReach>,
+    norm: f32,
+    hover: f32,
+    focus: bool,
+}
+
+struct FacePalette {
+    track: morf::prelude::Color,
+    face: Option<morf::prelude::Color>,
+    rim: Option<morf::prelude::Color>,
+    arc: morf::prelude::Color,
+    focus: Option<morf::prelude::Color>,
+    mark: Option<morf::prelude::Color>,
+    detent: Option<morf::prelude::Color>,
+    mod_c: Option<morf::prelude::Color>,
+}
+
+fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
+    let s = a.style;
+    let arc = if a.hover == 0.0 {
+        t.tone(s.arc)
+    } else {
+        t.tone(s.arc).mix(t.tone(Tone::Ink), a.hover * 0.25)
+    };
+    let rim = matches!(s.body, KnobBody::Outline { .. }).then(|| {
+        t.tone(Tone::Dim)
+            .mix(t.tone(Tone::Ink), a.hover * 0.3)
+            .with_alpha(0.55)
+    });
+    FacePalette {
+        track: t.tone(s.track),
+        face: s.face.map(|f| t.tone(f)),
+        rim,
+        arc,
+        focus: a.focus.then(|| t.tone(t.chrome.focus_ring)),
+        mark: s.pointer.map(|p| p.tone.map_or(arc, |c| t.tone(c))),
+        detent: (a.polarity == Polarity::Bipolar).then(|| t.tone(Tone::Dim)),
+        mod_c: a
+            .mod_reach
+            .map(|m| t.tone(m.tone.unwrap_or(t.chrome.mod_tone)))
+            .or_else(|| {
+                a.modulation
+                    .map(|m| t.tone(m.tone.unwrap_or(t.chrome.mod_tone)))
+            }),
+    }
+}
+
+fn face_key(t: &Tokens, a: &FaceArgs, p: &FacePalette) -> u64 {
+    let k = a
+        .style
+        .key(CanvasKey::new(0x6b6e_6f62))
+        .f32(a.norm)
+        .f32(a.hover)
+        .u64(a.polarity as u64)
+        .f32(t.chrome.focus_width)
+        .f32(t.stroke.hairline)
+        .f32(t.chrome.gradient_tail)
+        .color(p.track)
+        .opt_color(p.face)
+        .opt_color(p.rim)
+        .color(p.arc)
+        .opt_color(p.focus)
+        .opt_color(p.mark)
+        .opt_color(p.detent)
+        .opt_color(p.mod_c);
+    let k = a
+        .modulation
+        .map_or_else(|| k.u64(0), |m| k.u64(1).f32(m.delta));
+    a.mod_reach
+        .map_or_else(
+            || k.u64(0),
+            |m| {
+                let k = k.u64(1).f32(m.lo).f32(m.hi);
+                m.live.map_or_else(|| k.u64(0), |l| k.u64(1).f32(l))
+            },
+        )
+        .finish()
+}
+
+fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
+    let s = a.style;
+    let mod_info = a
+        .modulation
+        .and_then(|m| m.span(a.norm).map(|sp| (sp, m.delta < 0.0, p.mod_c)));
+    let reach_info = a.mod_reach.and_then(|m| {
+        let mc = p.mod_c?;
+        Some((m.bounds(), m.live_span(a.norm), mc))
+    });
+    let (hair, fw, tail_alpha) = (
+        t.stroke.hairline,
+        t.chrome.focus_width,
+        t.chrome.gradient_tail.clamp(0.05, 0.9),
+    );
+    let (norm, polarity, hover) = (a.norm, a.polarity, a.hover);
+    canvas_keyed(key, move |r| {
+        let rad = r.w.min(r.h) / 2.0;
+        let c = Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let (ring_r, w) = (rad * s.ring, rad * s.width);
+        let grow = (s.hover_width - s.width).max(0.0) * hover;
+        let active_w = rad * (s.width + grow);
+        let active_ring = ring_r + (active_w - w) * 0.5;
+        let floating = matches!(s.body, KnobBody::Floating { .. });
+        let (track_ring, track_w) = if floating {
+            (active_ring, active_w)
+        } else {
+            (ring_r, w)
+        };
+        let mut out = vec![Draw::stroke(
+            sweep(c, track_ring, 0.0, 1.0),
+            solid(p.track),
+            stroke(track_w, s.round),
+        )];
+        if let Some(dim) = p.detent {
+            let (d0, d1) = (
+                on_sweep(c, (active_ring - active_w * 0.65).max(0.0), 0.5),
+                on_sweep(c, (active_ring + active_w * 0.65).min(rad), 0.5),
+            );
+            out.push(Draw::stroke(
+                morf::prelude::Path::polyline(&[d0, d1]),
+                solid(dim.with_alpha(0.7)),
+                stroke(hair, false),
+            ));
+        }
+        let (lo, hi) = polarity.span(norm);
+        if hi - lo > 1e-4 {
+            let paint = if s.gradient {
+                conic_sweep(
+                    c,
+                    lo,
+                    hi,
+                    p.arc.with_alpha(tail_alpha),
+                    p.arc,
+                    polarity.is_negative(norm),
+                )
+            } else {
+                solid(p.arc)
+            };
+            out.push(Draw::stroke(
+                sweep(c, active_ring, lo, hi),
+                paint,
+                stroke(active_w, s.round),
+            ));
+        }
+        if let Some((bounds, live, mc)) = reach_info {
+            if let Some((rlo, rhi)) = bounds {
+                let alpha = if live.is_some() { 0.42 } else { 0.88 };
+                let tail = if live.is_some() { 0.16 } else { 0.28 };
+                if s.gradient {
+                    let mid = norm.clamp(rlo, rhi);
+                    if mid - rlo > 1e-4 {
+                        out.push(Draw::stroke(
+                            sweep(c, active_ring, rlo, mid),
+                            conic_sweep(
+                                c,
+                                rlo,
+                                mid,
+                                mc.with_alpha(tail),
+                                mc.with_alpha(alpha),
+                                true,
+                            ),
+                            stroke(active_w * 0.72, s.round),
+                        ));
+                    }
+                    if rhi - mid > 1e-4 {
+                        out.push(Draw::stroke(
+                            sweep(c, active_ring, mid, rhi),
+                            conic_sweep(
+                                c,
+                                mid,
+                                rhi,
+                                mc.with_alpha(tail),
+                                mc.with_alpha(alpha),
+                                false,
+                            ),
+                            stroke(active_w, s.round),
+                        ));
+                    }
+                } else {
+                    out.push(Draw::stroke(
+                        sweep(c, active_ring, rlo, rhi),
+                        solid(mc.with_alpha(alpha)),
+                        stroke(active_w, s.round),
+                    ));
+                }
+            }
+            if let Some(((llo, lhi), neg)) = live {
+                let paint = if s.gradient {
+                    conic_sweep(c, llo, lhi, mc.with_alpha(0.55), mc, neg)
+                } else {
+                    solid(mc)
+                };
+                out.push(Draw::stroke(
+                    sweep(c, active_ring, llo, lhi),
+                    paint,
+                    stroke(active_w, s.round),
+                ));
+            }
+        } else if let Some(((mlo, mhi), neg, Some(mc))) = mod_info {
+            let paint = if s.gradient {
+                conic_sweep(c, mlo, mhi, mc.with_alpha(0.45), mc, neg)
+            } else {
+                solid(mc)
+            };
+            out.push(Draw::stroke(
+                sweep(c, active_ring, mlo, mhi),
+                paint,
+                stroke(if neg { active_w * 0.68 } else { active_w }, s.round),
+            ));
+        }
+        if let Some(fill) = p.face {
+            match s.body {
+                KnobBody::Solid => out.push(Draw::fill(
+                    disc(c, (ring_r - w / 2.0 - rad * s.inset).max(0.0)),
+                    solid(fill),
+                )),
+                KnobBody::Outline { rim } => {
+                    let cap_r = (ring_r - w / 2.0 - rad * s.inset).max(0.0);
+                    if cap_r > 0.0 {
+                        out.push(Draw::fill(disc(c, cap_r), solid(fill)));
+                        if let Some(rc) = p.rim {
+                            out.push(Draw::stroke(
+                                disc(c, cap_r),
+                                solid(rc),
+                                stroke((rad * rim).max(hair), false),
+                            ));
+                        }
+                    }
+                }
+                KnobBody::Floating { shadow } => {
+                    let cap_r = (ring_r - w / 2.0 - rad * s.inset).max(0.0);
+                    if shadow > 0.0 && cap_r > 0.0 {
+                        let sh_r = cap_r + rad * shadow;
+                        let sh_c = Point::new(c.x, c.y + rad * 0.022);
+                        let cap_stop = (cap_r / sh_r).clamp(0.0, 0.96);
+                        let mid_stop = (cap_stop + (1.0 - cap_stop) * 0.42).min(0.99);
+                        let blk = Color::from_hex(0x080808);
+                        out.push(Draw::fill(
+                            disc(sh_c, sh_r),
+                            radial_stops(
+                                sh_c,
+                                sh_r,
+                                &[
+                                    (0.0, blk.with_alpha(0.42)),
+                                    (cap_stop, blk.with_alpha(0.36)),
+                                    (mid_stop, blk.with_alpha(0.14)),
+                                    (1.0, blk.with_alpha(0.0)),
+                                ],
+                            ),
+                        ));
+                    }
+                    let cap_fill = if hover > 0.0 {
+                        fill.mix(Color::from_hex(0xFFFFFF), hover * 0.04)
+                    } else {
+                        fill
+                    };
+                    out.push(Draw::fill(disc(c, cap_r), solid(cap_fill)));
+                }
+                KnobBody::Donut {
+                    ring: dr,
+                    width: dw,
+                } => out.push(Draw::stroke(
+                    disc(c, rad * dr),
+                    solid(fill),
+                    stroke(rad * dw, false),
+                )),
+            }
+        }
+        if let (Some(pt), Some(ink)) = (s.pointer, p.mark) {
+            let (a, b) = (
+                on_sweep(c, rad * pt.from, norm),
+                on_sweep(c, rad * pt.to, norm),
+            );
+            if pt.width > 0.0 {
+                out.push(Draw::stroke(
+                    morf::prelude::Path::polyline(&[a, b]),
+                    solid(ink),
+                    stroke(rad * pt.width, s.round),
+                ));
+            }
+            if pt.dot > 0.0 {
+                out.push(Draw::fill(disc(b, rad * pt.dot), solid(ink)));
+            }
+        }
+        if let Some(ink) = p.focus {
+            out.push(Draw::stroke(
+                disc(c, (rad - fw * 0.5).max(0.0)),
+                solid(ink),
+                stroke(fw, false),
+            ));
+        }
+        out
+    })
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal memo builder")]
+fn build_knob(
+    t: &Tokens,
+    args: FaceArgs,
+    pal: FacePalette,
+    fill: bool,
+    fkey: u64,
+    id: Id,
+    captions: Option<(std::borrow::Cow<'static, str>, String)>,
+    a11y: Option<(std::borrow::Cow<'static, str>, String)>,
+) -> El {
+    let face = face(t, args, pal, fkey);
+    let face = if fill {
+        face.w(Len::Pct(100.0)).grow(1.0).basis(0.0)
+    } else {
+        face.size(t.size.knob, t.size.knob)
+    };
+    let el = if let Some((label, text)) = captions {
+        let val = ink_text(t, text, Type::Caption, Face::Mono, t.tone(Tone::Ink));
+        let val = if t.family() == Family::Smooth {
+            row([val])
+                .center()
+                .pad((t.space.xs, t.space.hair))
+                .radius(t.chrome.field.radius)
+                .fill(t.tone(Tone::Field))
+        } else {
+            val
+        };
+        col([
+            face,
+            ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim)),
+            val,
+        ])
+    } else {
+        col([face])
+    };
+    let el = el.gap(t.space.xxs).align(Align::Center);
+    let el = if fill {
+        el.w(Len::Pct(100.0)).h(Len::Pct(100.0))
+    } else {
+        el
+    };
+    let el = match a11y {
+        Some((label, text)) => el.a11y(A11y::new(label, "slider").value(text)),
+        None => el,
+    };
+    el.focusable().id(id)
+}
+
+impl IntoEl for Knob<'_> {
+    fn into_el(self) -> El {
+        let (t, norm) = (self.t, self.norm as f32);
+        let args = FaceArgs {
+            style: self.style,
+            polarity: self.polarity,
+            modulation: self.modulation,
+            mod_reach: self.mod_reach,
+            norm,
+            hover: self.hover,
+            focus: self.focus,
+        };
+        let pal = resolve_face(t, &args);
+        let fkey = face_key(t, &args, &pal);
+        let captions = self.style.captions.then(|| (self.v.label(), self.v.text()));
+        if self.a11y {
+            let a11y = Some((self.v.label(), self.v.text()));
+            return build_knob(t, args, pal, self.fill, fkey, self.id, captions, a11y);
+        }
+        let slot = CanvasKey::new(0x4d4b_6e6f).of(&self.id).finish();
+        let mut k = CanvasKey::new(0x4d4b_6e6f)
+            .u64(fkey)
+            .u64(slot)
+            .bool(self.fill)
+            .f32(t.space.xxs);
+        if !self.fill {
+            k = k.f32(t.size.knob);
+        }
+        k = match &captions {
+            Some((label, text)) => k
+                .u64(1)
+                .u64(t.family() as u64)
+                .str(label)
+                .str(text)
+                .f32(t.text.caption)
+                .f32(t.chrome.field.radius)
+                .color(t.tone(Tone::Dim))
+                .color(t.tone(Tone::Ink))
+                .color(t.tone(Tone::Field))
+                .font(t.fonts.get(Face::Body))
+                .font(t.fonts.get(Face::Mono)),
+            None => k.u64(0),
+        };
+        let (fill, id) = (self.fill, self.id);
+        self.memo.memo(slot, k.finish(), move || {
+            build_knob(t, args, pal, fill, fkey, id, captions, None)
+        })
+    }
+}

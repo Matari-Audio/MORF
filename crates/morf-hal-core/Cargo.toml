@@ -1,0 +1,18 @@
+[package]
+name = "morf-hal-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+morf-core.workspace = true
+morf-gpu.workspace = true
+
+[features]
+default = []
+ffi-staging = []

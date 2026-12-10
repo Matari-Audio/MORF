@@ -1,0 +1,257 @@
+#![forbid(unsafe_code)]
+//! Frame-independent interaction state for MORF: the input vocabulary, the
+//! pointer gesture and the payload it carries, and element ancestry. `morf::Ui` owns the state and asks it; none of it knows
+//! about the element tree, so each part is testable on its own.
+
+use std::any::Any;
+use std::collections::HashMap;
+
+mod id;
+pub use id::Id;
+
+/// Shift scales a drag by this much.
+pub const FINE_DRAG: f32 = 0.1;
+/// Pointer travel, in logical px, that turns a press into a drag (and stops it being a click).
+pub const DRAG_THRESHOLD: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Vec2 { pub x: f32, pub y: f32 }
+impl Vec2 {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+    #[inline] pub const fn new(x: f32, y: f32) -> Self { Self { x, y } }
+    #[inline] #[must_use] pub fn len(self) -> f32 { self.x.hypot(self.y) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Button { Primary, Secondary, Middle }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Buttons { pub primary: bool, pub secondary: bool, pub middle: bool }
+impl Buttons {
+    pub const PRIMARY: Self = Self { primary: true, secondary: false, middle: false };
+    pub const SECONDARY: Self = Self { primary: false, secondary: true, middle: false };
+    pub const MIDDLE: Self = Self { primary: false, secondary: false, middle: true };
+    #[inline] pub const fn contains(self, b: Button) -> bool { match b { Button::Primary => self.primary, Button::Secondary => self.secondary, Button::Middle => self.middle } }
+    #[inline] pub const fn set(mut self, b: Button, down: bool) -> Self { match b { Button::Primary => self.primary = down, Button::Secondary => self.secondary = down, Button::Middle => self.middle = down } self }
+    #[inline] pub const fn is_empty(self) -> bool { !self.primary && !self.secondary && !self.middle }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mods { pub shift: bool, pub ctrl: bool, pub alt: bool, pub meta: bool }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key { Space, Enter, Escape, Backspace, Delete, Tab, Home, End, Left, Right, Up, Down, Char(char) }
+impl Key {
+    /// Keys a focused element acts on: what a host keeps from its parent window while an element holds the focus.
+    #[inline] #[must_use] pub const fn is_focus_key(self) -> bool { !matches!(self, Self::Char(_) | Self::Backspace | Self::Delete) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyPress { pub key: Key, pub mods: Mods }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ime { Preedit(String), Commit(String), Clear }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PointerInput { pub pos: Option<Vec2>, pub down: Buttons, pub pressed: Option<Button>, pub released: Option<Button>, pub mods: Mods }
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Input {
+    pub pointer: PointerInput, pub wheel: Vec2, pub keys: Vec<KeyPress>, pub keys_up: Vec<Key>, pub text: String,
+    pub paste: Option<String>, pub clipboard: Option<String>, pub ime: Vec<Ime>, pub trail: Vec<Vec2>,
+    /// An OS file drag over the window this frame; `None` leaves the last one standing.
+    pub files: Option<FileDrag>,
+    /// Outbound OS file-drag lifecycle events delivered this frame.
+    pub outbound_drags: Vec<OutboundDragEvent>,
+}
+
+/// Terminal outcome of an outbound OS file drag started via `Ui::drag_files`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundDragOutcome { Copied, Cancelled, Rejected, Indeterminate, Failed(String) }
+
+/// Lifecycle event for an outbound OS file drag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundDragEvent { Started, Finished(OutboundDragOutcome) }
+
+/// Files an OS drag holds over the window (`dropped` false) or lets go on it. No paths: the drag left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileDrag { pub paths: Vec<std::path::PathBuf>, pub dropped: bool }
+impl From<PointerInput> for Input { fn from(pointer: PointerInput) -> Self { Self { pointer, ..Self::default() } } }
+
+/// The pointer, buttons and modifiers a host carries between platform events. Each event becomes one [`Input`],
+/// so every host (native editor, browser) turns events into frames the same way.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InputState { pub pos: Option<Vec2>, pub buttons: Buttons, pub mods: Mods }
+impl InputState {
+    fn pointer(&self) -> PointerInput { PointerInput { pos: self.pos, down: self.buttons, mods: self.mods, ..PointerInput::default() } }
+    pub fn moved(&mut self, pos: Vec2, mods: Mods) -> Input { (self.pos, self.mods) = (Some(pos), mods); self.pointer().into() }
+    pub fn button(&mut self, b: Button, down: bool, pos: Vec2, mods: Mods) -> Input {
+        (self.pos, self.mods, self.buttons) = (Some(pos), mods, self.buttons.set(b, down));
+        let p = self.pointer();
+        if down { PointerInput { pressed: Some(b), ..p }.into() } else { PointerInput { released: Some(b), ..p }.into() }
+    }
+    #[must_use] pub fn entered(&self) -> Input { self.pointer().into() }
+    pub fn left(&mut self) -> Input { self.pos = None; self.pointer().into() }
+    pub fn wheel(&mut self, delta: Vec2, mods: Mods) -> Input { self.mods = mods; Input { pointer: self.pointer(), wheel: delta, ..Input::default() } }
+    /// A key press. `text` is what it types, dropped under Ctrl/Cmd; `paste` is the clipboard an accelerator pasted.
+    pub fn key(&mut self, key: Option<Key>, text: String, mods: Mods, paste: Option<String>) -> Input {
+        self.mods = mods;
+        let text = if mods.ctrl || mods.meta { String::new() } else { text };
+        Input { pointer: self.pointer(), keys: key.map(|key| vec![KeyPress { key, mods }]).unwrap_or_default(), text, clipboard: paste.clone(), paste, ..Input::default() }
+    }
+    /// A key release, carrying the released key so `Ui` can track held keys accurately.
+    pub fn key_up(&mut self, key: Option<Key>, mods: Mods) -> Input {
+        self.mods = mods;
+        Input { pointer: self.pointer(), keys_up: key.into_iter().collect(), ..Input::default() }
+    }
+    /// An outbound OS file-drag lifecycle event.
+    #[must_use] pub fn outbound_drag(&self, event: OutboundDragEvent) -> Input {
+        Input { pointer: self.pointer(), outbound_drags: vec![event], ..Input::default() }
+    }
+    #[must_use] pub fn paste(&self, text: String) -> Input { Input { pointer: self.pointer(), clipboard: Some(text.clone()), paste: Some(text), ..Input::default() } }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Edit { Begin, End }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Axis { X, Y }
+
+type Payload = Box<dyn Any + Send>;
+
+/// One primary press, from down to the next press: who owns it, how far it
+/// has travelled, and the payload `start_drag` attached. Travel stays readable
+/// on the release frame; the payload moves to the drop on release.
+#[derive(Default)]
+pub struct Gesture {
+    owner: Option<Id>, held: bool, total: Vec2, shifted: Vec2, dragged: bool,
+    payload: Option<Payload>, dropped: Option<(Id, Payload)>,
+}
+impl std::fmt::Debug for Gesture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gesture").field("owner", &self.owner).field("held", &self.held).field("total", &self.total).field("dragged", &self.dragged).finish_non_exhaustive()
+    }
+}
+impl Gesture {
+    /// A frame starts: a drop not taken on its own frame is gone.
+    pub fn new_frame(&mut self) { self.dropped = None; }
+    pub fn press(&mut self, owner: impl Into<Id>) {
+        *self = Self { owner: Some(owner.into()), held: true, ..Self::default() };
+    }
+    /// The held pointer moved by `d`; `shift` marks the stretch that `fine` later scales.
+    pub fn travel(&mut self, d: Vec2, shift: bool) {
+        if !self.held { return; }
+        (self.total.x, self.total.y) = (self.total.x + d.x, self.total.y + d.y);
+        if shift { (self.shifted.x, self.shifted.y) = (self.shifted.x + d.x, self.shifted.y + d.y); }
+        self.dragged |= self.total.len() > DRAG_THRESHOLD;
+    }
+    /// The press ended over `over`: a carried payload becomes that target's drop.
+    pub fn release(&mut self, over: Option<Id>) {
+        self.held = false;
+        if let (Some(p), Some(t)) = (self.payload.take(), over) { self.dropped = Some((t, p)); }
+    }
+    /// The gesture was cancelled (Escape, focus loss): nothing lands.
+    pub fn cancel(&mut self) { (self.held, self.payload) = (false, None); }
+    #[inline] fn owns(&self, id: Id) -> bool { self.owner == Some(id) }
+    /// Whether `id` owns a held press that has moved past [`DRAG_THRESHOLD`].
+    #[must_use] pub fn dragged(&self, id: impl Into<Id>) -> bool { self.held && self.dragged && self.owns(id.into()) }
+    /// Travel of `id`'s press with `fine` applied only to the stretches moved under Shift.
+    #[must_use] pub fn travel_of(&self, id: impl Into<Id>, fine: f32) -> Vec2 {
+        if !self.owns(id.into()) { return Vec2::ZERO; }
+        Vec2::new(self.total.x - self.shifted.x * (1.0 - fine), self.total.y - self.shifted.y * (1.0 - fine))
+    }
+    /// The axis `id`'s drag travelled furthest along; `None` until it moves.
+    #[must_use] pub fn axis(&self, id: impl Into<Id>) -> Option<Axis> {
+        let d = self.total;
+        (self.dragged(id) && (d.x != 0.0 || d.y != 0.0)).then(|| if d.x.abs() >= d.y.abs() { Axis::X } else { Axis::Y })
+    }
+    /// Attach `payload` to the press `id` holds. Returns whether it was attached; a later call replaces it.
+    pub fn carry(&mut self, id: impl Into<Id>, payload: Payload) -> bool {
+        let ok = self.held && self.owns(id.into());
+        if ok { self.payload = Some(payload); }
+        ok
+    }
+    #[must_use] pub fn carried<T: Any>(&self) -> Option<&T> { self.payload.as_ref().filter(|_| self.held)?.downcast_ref() }
+    /// Take the drop if `accepts(target)` and it holds a `T`; another type stays for the next asker.
+    pub fn take_drop<T: Any>(&mut self, accepts: impl FnOnce(Id) -> bool) -> Option<T> {
+        let (target, payload) = self.dropped.take()?;
+        if !accepts(target) || !payload.is::<T>() { self.dropped = Some((target, payload)); return None; }
+        payload.downcast().ok().map(|b| *b)
+    }
+}
+
+/// The nearest named ancestor of every named element in the last paint.
+#[derive(Debug, Default)]
+pub struct Ancestry { parent: HashMap<Id, Id> }
+impl Ancestry {
+    pub fn clear(&mut self) { self.parent.clear(); }
+    pub fn link(&mut self, child: impl Into<Id>, parent: impl Into<Id>) { self.parent.insert(child.into(), parent.into()); }
+    /// Whether `key` is `group` or nested under it. Bounded walk: a cycle from duplicated ids ends it.
+    #[must_use] pub fn within(&self, key: Option<Id>, group: impl Into<Id>) -> bool {
+        let group = group.into();
+        let mut at = key;
+        for _ in 0..=self.parent.len() {
+            match at { Some(k) if k == group => return true, Some(k) => at = self.parent.get(&k).copied(), None => return false }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn travel_splits_fine_stretch_and_threshold_marks_drag() {
+        let moves = [(Vec2::new(1.0, 0.5), false), (Vec2::new(2.0, -0.5), true), (Vec2::new(6.0, 1.0), false)];
+        let mut g = Gesture::default();
+        g.press("k");
+        let (mut tot, mut sh, mut past) = (Vec2::ZERO, Vec2::ZERO, false);
+        for (d, shift) in moves {
+            g.travel(d, shift);
+            (tot.x, tot.y) = (tot.x + d.x, tot.y + d.y);
+            if shift { (sh.x, sh.y) = (sh.x + d.x, sh.y + d.y); }
+            past |= tot.len() > DRAG_THRESHOLD;
+            assert_eq!(g.dragged("k"), past);
+            for fine in [0.0, FINE_DRAG, 1.0] {
+                let t = g.travel_of("k", fine);
+                assert!((t.x - (tot.x - sh.x + sh.x * fine)).abs() < 1e-5 && (t.y - (tot.y - sh.y + sh.y * fine)).abs() < 1e-5);
+            }
+        }
+        assert_eq!(g.axis("k"), Some(if tot.x.abs() >= tot.y.abs() { Axis::X } else { Axis::Y }));
+        assert_eq!(g.travel_of("other", 1.0), Vec2::ZERO);
+    }
+
+    #[test]
+    fn drop_is_delivered_once_to_an_accepting_target_of_its_type() {
+        let mut g = Gesture::default();
+        g.press("src");
+        assert!(!g.carry("elsewhere", Box::new(7_u32)), "only the owner carries");
+        assert!(g.carry("src", Box::new(7_u32)));
+        assert_eq!(g.carried::<u32>(), Some(&7));
+        g.release(Some("dst".into()));
+        assert_eq!(g.carried::<u32>(), None, "released: nothing in flight");
+        assert_eq!(g.take_drop::<String>(|_| true), None, "wrong type leaves it");
+        assert_eq!(g.take_drop::<u32>(|t| t == "nope"), None, "refusing target leaves it");
+        assert_eq!(g.take_drop::<u32>(|t| t == "dst"), Some(7));
+        assert_eq!(g.take_drop::<u32>(|_| true), None, "exactly once");
+        g.press("src");
+        g.carry("src", Box::new(1_u32));
+        g.cancel();
+        g.release(Some("dst".into()));
+        assert_eq!(g.take_drop::<u32>(|_| true), None, "cancelled gesture drops nothing");
+    }
+
+    #[test]
+    fn ancestry_walks_named_parents_and_survives_cycles() {
+        let mut a = Ancestry::default();
+        let chain = ["leaf", "mid", "root"];
+        for w in chain.windows(2) { a.link(w[0], w[1]); }
+        for (i, k) in chain.iter().enumerate() {
+            for (j, g) in chain.iter().enumerate() { assert_eq!(a.within(Some(Id::of(k)), *g), j >= i, "{k} in {g}"); }
+        }
+        assert!(!a.within(Some(Id::of("leaf")), "lea"), "prefix is not ancestry");
+        a.link("root", "leaf");
+        assert!(!a.within(Some(Id::of("leaf")), "absent"), "cycle terminates");
+    }
+}
