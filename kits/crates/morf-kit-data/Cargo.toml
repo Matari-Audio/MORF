@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+drafting = []
+
 [dependencies]
 morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit = { path = "../morf-kit" }

@@ -3,6 +3,7 @@
 //! scales, waveforms, curves, tiles, heatmaps, rulers, virtual lists and splitters so far; spectrum, bins and
 //! curve editors follow (design-system spec, tasks 3, 6).
 
+#[cfg(feature = "drafting")]
 pub mod drafting;
 mod response_plot;
 pub mod signal_plot;
