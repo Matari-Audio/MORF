@@ -5,6 +5,7 @@
 
 pub mod drafting;
 mod response_plot;
+pub mod signal_plot;
 pub use response_plot::{ResponsePlotCanvas, response_plot_canvas};
 
 use std::sync::Arc;
