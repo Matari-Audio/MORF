@@ -408,7 +408,7 @@ fn bars_light_each_level_from_the_bottom() {
 
 #[test]
 fn stereo_horizontal_lights_left_and_leaves_right_in_well() {
-    let t = Tokens::kurv();
+    let t = Tokens::obsidian();
     let now = Instant::now();
     let mut l = Ballistics::new(-54.0);
     l.feed(0.25, now, 0.016); // ~ -12 dB -> ~78% lit from left

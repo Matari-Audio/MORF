@@ -1,5 +1,5 @@
 //! A rotary knob: a 270° track, unipolar or bipolar value arc, optional modulation arc, solid cap
-//! or hollow donut body (Exacoustics Ghost / Kurv), and pointer. Every length is a share of the
+//! or hollow donut body, and optional pointer. Every length is a share of the
 //! face radius, so one style fits every knob size.
 
 use morf::Id;
@@ -28,13 +28,13 @@ pub struct Pointer {
 pub enum KnobBody {
     /// Filled circular cap disc inset from the outer track by `KnobStyle::inset`.
     Solid,
-    /// Flat circular face enclosed by a thin subtle perimeter outline ring (KONTRA): `rim` is the
-    /// outline stroke width as a share of radius (floored at `Tokens::stroke.hairline`).
+    /// Flat circular face enclosed by a thin subtle perimeter outline ring (`Graphite`): `rim` is
+    /// the outline stroke width as a share of radius (floored at `Tokens::stroke.hairline`).
     Outline { rim: f32 },
-    /// Elevated soothe3/SMOOTH circular matte cap casting a soft downward drop shadow onto the
+    /// Elevated circular matte cap (`Studio`) casting a soft downward drop shadow onto the
     /// thick wedge progress arc behind it (`shadow` = shadow reach as a share of radius).
     Floating { shadow: f32 },
-    /// Hollow architectural donut ring (Exacoustics Ghost / Kurv): stroked at `ring` with stroke
+    /// Hollow architectural donut ring (`Obsidian`): stroked at `ring` with stroke
     /// `width` (shares of the radius), leaving the center hole unobstructed so the background shows.
     Donut { ring: f32, width: f32 },
 }
@@ -65,11 +65,11 @@ pub struct KnobStyle {
 }
 
 impl KnobStyle {
-    /// **Smooth** (soothe3) studio knob: thick square-cut wedge progress arc (`0.78..0.92 R`)
+    /// **Studio** knob: thick square-cut wedge progress arc (`0.78..0.92 R`)
     /// growing outward on hover (`0.78..1.00 R`), floating radially-lit matte cap casting a soft
     /// drop shadow onto the progress arc, and no pointer stick.
     #[must_use]
-    pub const fn smooth() -> Self {
+    pub const fn studio() -> Self {
         Self {
             ring: 0.85,
             width: 0.14,
@@ -86,11 +86,11 @@ impl KnobStyle {
         }
     }
 
-    /// **Kontra** studio knob: thin outline circle enclosing a flat dark graphite face, crisp
+    /// **Graphite** knob: thin outline circle enclosing a flat dark graphite face, crisp
     /// radial ink pointer line, and subtle outer 270° value arc (`0.86..0.94 R`) thickening
     /// outward on hover (`0.86..1.00 R`), zero gradients.
     #[must_use]
-    pub const fn kontra() -> Self {
+    pub const fn graphite() -> Self {
         Self {
             ring: 0.90,
             width: 0.08,
@@ -107,15 +107,15 @@ impl KnobStyle {
                 dot: 0.0,
                 tone: Some(Tone::Ink),
             }),
-            ..Self::smooth()
+            ..Self::studio()
         }
     }
 
-    /// **Kurv** (Exacoustics Ghost) knob: pointerless hollow inner slate donut ring (`0.37..0.63 R`)
+    /// **Obsidian** knob: pointerless hollow inner slate donut ring (`0.37..0.63 R`)
     /// with unobstructed canvas center, tight `0.10 R` concentric gap, and separated outer conic-gradient
     /// arc (`0.73..0.87 R`) thickening outward to `0.94 R` on hover.
     #[must_use]
-    pub const fn kurv() -> Self {
+    pub const fn obsidian() -> Self {
         Self {
             ring: 0.80,
             width: 0.14,
@@ -130,7 +130,7 @@ impl KnobStyle {
             track: Tone::Well,
             face: Some(Tone::Raised),
             pointer: None,
-            ..Self::smooth()
+            ..Self::studio()
         }
     }
 
@@ -138,16 +138,16 @@ impl KnobStyle {
     #[must_use]
     pub const fn for_family(family: Family) -> Self {
         match family {
-            Family::Smooth => Self::smooth(),
-            Family::Kontra => Self::kontra(),
-            Family::Kurv => Self::kurv(),
+            Family::Studio => Self::studio(),
+            Family::Graphite => Self::graphite(),
+            Family::Obsidian => Self::obsidian(),
         }
     }
 
-    /// Compatibility alias for pre-v2 plugins; prefer [`Self::kontra`] or [`Self::for_family`].
+    /// Compatibility alias for pre-v2 plugins; prefer [`Self::graphite`] or [`Self::for_family`].
     #[must_use]
     pub const fn clean() -> Self {
-        Self::kontra()
+        Self::graphite()
     }
 
     /// Mixes the face's geometry into `k`. Every field is named so a new one must be keyed before
@@ -195,7 +195,7 @@ impl KnobStyle {
 
 impl Default for KnobStyle {
     fn default() -> Self {
-        Self::smooth()
+        Self::studio()
     }
 }
 
@@ -731,7 +731,7 @@ fn build_knob(
     };
     let el = if let Some((label, text)) = captions {
         let val = ink_text(t, text, Type::Caption, Face::Mono, t.tone(Tone::Ink));
-        let val = if t.family() == Family::Smooth {
+        let val = if t.family() == Family::Studio {
             row([val])
                 .center()
                 .pad((t.space.xs, t.space.hair))

@@ -182,12 +182,12 @@ impl Button<'_> {
                 }
             }
             Variant::Soft => match t.family() {
-                Family::Smooth | Family::Kontra => t.tone(Tone::Ink),
-                Family::Kurv => t.tone(self.tone),
+                Family::Studio | Family::Graphite => t.tone(Tone::Ink),
+                Family::Obsidian => t.tone(self.tone),
             },
             Variant::Outline => match t.family() {
-                Family::Kontra => t.tone(Tone::Ink),
-                Family::Smooth | Family::Kurv => t.tone(self.tone),
+                Family::Graphite => t.tone(Tone::Ink),
+                Family::Studio | Family::Obsidian => t.tone(self.tone),
             },
             Variant::Ghost => t.tone(Tone::Dim).mix(t.tone(self.tone), self.hover),
         }
@@ -233,7 +233,7 @@ fn build_button(b: Button<'_>) -> El {
                     .stroke(tone.with_alpha(0.85), t.stroke.hairline)
             } else {
                 let e = el.fill(tone.mix(t.tone(Tone::Ink), b.hover * 0.15));
-                if t.family() == Family::Kontra {
+                if t.family() == Family::Graphite {
                     e.stroke(tone, t.stroke.hairline)
                 } else {
                     e
@@ -241,17 +241,17 @@ fn build_button(b: Button<'_>) -> El {
             }
         }
         Variant::Soft => match t.family() {
-            Family::Smooth => el.fill(
+            Family::Studio => el.fill(
                 t.tone(Tone::Field)
                     .mix(t.tone(Tone::Raised), b.hover * 0.45),
             ),
-            Family::Kontra => el
+            Family::Graphite => el
                 .fill(
                     t.tone(Tone::Raised)
                         .mix(t.tone(Tone::Field), b.hover * 0.35),
                 )
                 .stroke(t.tone(Tone::Hairline), t.stroke.hairline),
-            Family::Kurv => {
+            Family::Obsidian => {
                 let tail = well.mix(tone, 0.10);
                 let head = well.mix(tone, 0.30 + 0.14 * b.hover);
                 el.fill(box_fade(90.0, tail, head))
@@ -259,7 +259,7 @@ fn build_button(b: Button<'_>) -> El {
             }
         },
         Variant::Outline => {
-            let base = if t.family() == Family::Kontra {
+            let base = if t.family() == Family::Graphite {
                 t.tone(Tone::Surface).mix(t.tone(Tone::Raised), b.hover)
             } else if t.chrome.gradient_accent {
                 well.mix(tone, 0.10 * b.hover)
@@ -456,8 +456,8 @@ impl IntoEl for Toggle<'_> {
         let active_tone = s.on_fill.unwrap_or(s.on_ink);
         let fill = if filled {
             match t.family() {
-                Family::Kontra => Tone::Raised,
-                Family::Smooth | Family::Kurv => active_tone,
+                Family::Graphite => Tone::Raised,
+                Family::Studio | Family::Obsidian => active_tone,
             }
         } else {
             s.off_fill
@@ -465,8 +465,8 @@ impl IntoEl for Toggle<'_> {
         let ink = if self.on {
             if filled {
                 match t.family() {
-                    Family::Smooth => Tone::OnAccent,
-                    Family::Kontra | Family::Kurv => Tone::Ink,
+                    Family::Studio => Tone::OnAccent,
+                    Family::Graphite | Family::Obsidian => Tone::Ink,
                 }
             } else {
                 s.on_ink
@@ -488,7 +488,7 @@ impl IntoEl for Toggle<'_> {
         let build = move |label: Option<String>, name: std::borrow::Cow<'static, str>| {
             let shown = label.unwrap_or_else(|| name.clone().into_owned());
             let mut items = Vec::with_capacity(2);
-            if t.family() == Family::Smooth {
+            if t.family() == Family::Studio {
                 let d = (t.size.dot * 1.15).max(6.0);
                 let mut ring = block(d, d).pill().stroke(ink_c, t.stroke.hairline).fixed();
                 if self.on && !filled {
@@ -516,7 +516,7 @@ impl IntoEl for Toggle<'_> {
                 .radius(tc.radius)
                 .fill(bg);
             if tc.border_width > 0.0 {
-                let bw = if self.on && t.family() == Family::Kontra && filled {
+                let bw = if self.on && t.family() == Family::Graphite && filled {
                     t.stroke.hairline
                 } else {
                     tc.border_width
@@ -647,23 +647,23 @@ fn build_segmented(seg: Segmented<'_>) -> El {
     let t = seg.t;
     let bc = t.chrome.button;
     let fc = t.chrome.field;
-    let strip_radius = if t.family() == Family::Smooth {
+    let strip_radius = if t.family() == Family::Studio {
         bc.radius
     } else {
         fc.radius
     };
-    let kontra_tabs = t.family() == Family::Kontra && seg.tabs;
+    let flat_tabs = t.family() == Family::Graphite && seg.tabs;
     let cells = seg.options.into_iter().enumerate().map(|(i, s)| {
         let (lit, hover) = (i == seg.selected, seg.hovers[i]);
         let ink = if lit {
-            if kontra_tabs {
+            if flat_tabs {
                 t.tone(Tone::Ink)
             } else if seg.tabs {
                 t.tone(Tone::Accent)
             } else {
                 match t.family() {
-                    Family::Smooth => t.tone(Tone::OnAccent),
-                    Family::Kontra | Family::Kurv => t.tone(Tone::Ink),
+                    Family::Studio => t.tone(Tone::OnAccent),
+                    Family::Graphite | Family::Obsidian => t.tone(Tone::Ink),
                 }
             }
         } else {
@@ -675,7 +675,7 @@ fn build_segmented(seg: Segmented<'_>) -> El {
             } else if t.chrome.gradient_accent {
                 let acc = t.tone(Tone::Accent);
                 box_fade(90.0, acc.mix(t.tone(Tone::Well), 0.56), acc)
-            } else if t.family() == Family::Kontra {
+            } else if t.family() == Family::Graphite {
                 t.tone(Tone::Raised).into()
             } else {
                 t.tone(Tone::Accent).into()
@@ -683,7 +683,7 @@ fn build_segmented(seg: Segmented<'_>) -> El {
         } else {
             t.tone(seg.idle.0).mix(t.tone(Tone::Raised), hover).into()
         };
-        let mut cell = if kontra_tabs {
+        let mut cell = if flat_tabs {
             let line = if lit {
                 t.tone(Tone::Accent)
             } else {
@@ -702,7 +702,7 @@ fn build_segmented(seg: Segmented<'_>) -> El {
             .align(Align::Stretch)
             .radius(0.0)
             .fill(tab_bg)
-        } else if t.family() == Family::Kontra && lit {
+        } else if t.family() == Family::Graphite && lit {
             col([
                 row([ink_text(t, s.clone(), Type::Caption, Face::Head, ink)])
                     .center()
@@ -724,7 +724,7 @@ fn build_segmented(seg: Segmented<'_>) -> El {
             }
             c
         };
-        if seg.tabs && lit && !kontra_tabs {
+        if seg.tabs && lit && !flat_tabs {
             cell = cell.stroke(t.tone(Tone::Accent), t.stroke.hairline);
         }
         if seg.fill {
@@ -740,7 +740,7 @@ fn build_segmented(seg: Segmented<'_>) -> El {
         .focusable()
         .id(format!("{}:{i}", seg.id))
     });
-    let strip = if kontra_tabs {
+    let strip = if flat_tabs {
         row(cells).gap(t.space.xs).align(Align::Stretch).radius(0.0)
     } else {
         let mut s = row(cells)

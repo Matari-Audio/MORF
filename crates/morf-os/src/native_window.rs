@@ -4681,7 +4681,7 @@ mod tests {
             dock: Some(crate::shell::DockOptions::new(crate::shell::DockEdge::Left, 180, None)),
             backdrop: crate::Backdrop::Frosted,
         };
-        let mut win = NativeWindow::open_with_options(ParentWindow::Headless, 400, 300, "BUFFR — Dock", opts).expect("open");
+        let mut win = NativeWindow::open_with_options(ParentWindow::Headless, 400, 300, "MORF — Dock", opts).expect("open");
         assert_eq!(win.granted_backdrop(), crate::Backdrop::Frosted);
         assert_eq!(win.set_backdrop(crate::Backdrop::Translucent), crate::Backdrop::Translucent);
         assert_eq!(win.granted_backdrop(), crate::Backdrop::Translucent);

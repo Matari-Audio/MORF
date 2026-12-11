@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documented here.
+
+## 2.0.0 — 2026-12-11
+
+### Native GPU Engine & Multi-Backend HAL
+- feat: **Vulkan 1.3, Metal, and Direct3D 12 HAL parity** — 3-slot pipelined native GPU executors (`morf-hal-native`, `morf-hal-metal`, `morf-hal-d3d12`), R16F glyph baking, specialization constants, binary pipeline caches, L-shape damage rects, dynamic Vulkan staging, and automatic `GpuState` software fallback breaker.
+- feat: **Full GPU vector & shader-fill pipeline** — GPU outline text, drop shadows, linear/radial/conical gradients, arcs/wedges, concave SDF plate welds (`morf-weld`), multi-rule vector fills, strokes, clip masks, HDR parity, and generic GPU compute hooks for external offscreen VRAM passes.
+- feat: **`morf-shade` build-time shader compiler** — Compiles a WGSL subset at build time into SPIR-V and native Rust CPU evaluators for custom `shader!` fills.
+- optimization: **Incremental subtree layout & 4096×4096 LRU atlas** — Incremental layout caching, nested memoization with `El::nudge` and outer opacity replay, `O(1)` surface flags, native scene snapshot caching, and display-refresh pointer move coalescing.
+- optimization: **0 Hz idle event loop** — Event-driven `WakeFlag` and audio telemetry bridge (`moose-morf`) consume zero CPU/GPU cycles when nothing changes.
+
+### Cross-Platform Windowing & OS Integration (`morf-os`)
+- feat: **Native 4-OS desktop edge docking (`DockOptions`)** — Layer-shell docking on Wayland, strut/dock positioning on X11, AppKit edge docking on macOS, and AppBar/Win32 docking on Windows.
+- feat: **Translucent & frosted native backdrops** — Platform backdrop capability negotiation (`Opaque`, `Translucent`, `Frosted`) with Wayland `wp_viewport` resize synchronization and Vulkan `composite_alpha` support.
+- feat: **HiDPI & Wayland fractional scaling** — Initial HiDPI scale sync, X11 child scale propagation, and native Wayland fractional scale protocol support.
+- feat: **Cross-platform outbound drag-and-drop** — Native file drag-out across Wayland, X11, macOS, and Windows.
+
+### Design-System Component Kits (`kits/`)
+- feat: **3-family token system (`Family::Studio`, `Family::Graphite`, `Family::Obsidian`)** — Unified OKLCH/APCA `Tokens`, `Chrome`, `Polarity`, and `ModReach` modulation indicators across all controls.
+- feat: **Audio studio controls (`morf-kit-controls`, `morf-kit-data`, `morf-kit-entry`, `morf-kit-overlay`)** — Floating/outline/donut knobs, flat/gradient sliders, volume wedges, stereo pan wedges, integrated fader-meters, bilinear spectral heatmaps (`heat_ramp_magma`, `heat_ramp_viridis`, `heat_ramp_obsidian`), vector response plots, SMuFL music art glyphs, scrub-and-type `param_field`, and anchored popups/selects.
+- feat: **MORF 1 compatibility bridge (`morf-kit-classic`)** — Drop-in colour role, curve, spring, and editor helpers to migrate `v1` plugins onto MORF 2.

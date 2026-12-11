@@ -1579,13 +1579,13 @@ mod tests {
         fn index(self) -> usize { match self { Self::Gain => 0, Self::Mix => 1 } }
     }
 
-    struct KontraView { bridge: Bridge, drive: f32 }
-    impl View for KontraView {
+    struct DemoView { bridge: Bridge, drive: f32 }
+    impl View for DemoView {
         fn build(&mut self, ui: &mut Ui) -> morf::El {
             self.drive = self.bridge.get_param(0);
             let (k, changed) = probe::drag(ui, "drive", &mut self.drive, (52.0, 60.0));
             if changed { self.bridge.set_param(0, self.drive); }
-            row([text("KONTRA"), k]).pad(8.0)
+            row([text("DEMO"), k]).pad(8.0)
         }
         fn changed(&mut self) -> bool { self.bridge.take_dirty() }
     }
@@ -1710,7 +1710,7 @@ mod tests {
         let audio = Bridge::new(1, 1);
         audio.set_param(0, f32::NAN); audio.set_param(0, -0.0);
         assert_eq!(audio.get_param(0).to_bits(), 0.0f32.to_bits());
-        let mut ed = open_ed(200, 100, 2.0, KontraView { bridge: audio.clone(), drive: 0.0 });
+        let mut ed = open_ed(200, 100, 2.0, DemoView { bridge: audio.clone(), drive: 0.0 });
         assert_eq!(ed.window().headless_pixels().expect("pixels").len(), 400 * 200 * 4);
         let r = ed.driver().ui().rect("drive").expect("knob");
         let (cx, cy, m) = ((r.x + r.w * 0.5) * 2.0, (r.y + r.h * 0.5) * 2.0, NativeMods::default());

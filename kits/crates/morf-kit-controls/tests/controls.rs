@@ -1,7 +1,7 @@
 //! Integration and pixel-oracle tests for `morf-kit-controls`:
 //! - Gestures, hit areas, double-click reset, keyboard stepping, fader grip, toggles, segmented.
-//! - All 3 studio families (`Smooth`, `Kontra`, `Kurv`): unipolar vs bipolar pixel difference and
-//!   mirror symmetry, Ghost/Kurv hollow center background check, and modulation arc/bar pixel checks.
+//! - All 3 studio families (`Studio`, `Graphite`, `Obsidian`): unipolar vs bipolar pixel difference and
+//!   mirror symmetry, Obsidian hollow center background check, and modulation arc/bar pixel checks.
 
 use morf::geometry::Point;
 use morf::prelude::{Align, Key, Len, Vec2, block, col, row};
@@ -31,7 +31,7 @@ fn bench_knob<'a>(
 fn drag_moves_by_travel_over_extent_in_one_gesture() {
     let t = Tokens::default();
     let mut v = Recorder::new("k", 0.25);
-    let (mut b, mut build) = bench_knob(&t, &mut v, KnobStyle::kontra());
+    let (mut b, mut build) = bench_knob(&t, &mut v, KnobStyle::graphite());
     b.frame(Default::default(), &mut build);
     let r = b.rect("k");
     let p = centre(r);
@@ -51,7 +51,7 @@ fn drag_moves_by_travel_over_extent_in_one_gesture() {
 fn hit_area_matches_rect() {
     let t = Tokens::default();
     let mut v = Recorder::new("k", 0.5);
-    let (mut b, mut build) = bench_knob(&t, &mut v, KnobStyle::kontra());
+    let (mut b, mut build) = bench_knob(&t, &mut v, KnobStyle::graphite());
     b.frame(Default::default(), &mut build);
     let r = b.rect("k");
     for (x, y, inside) in [
@@ -75,7 +75,7 @@ fn hit_area_matches_rect() {
 fn double_click_resets_and_keys_step() {
     let t = Tokens::default();
     let mut v = Recorder::new("k", 0.9);
-    let (mut b, mut build) = bench_knob(&t, &mut v, KnobStyle::kontra());
+    let (mut b, mut build) = bench_knob(&t, &mut v, KnobStyle::graphite());
     b.frame(Default::default(), &mut build);
     let p = centre(b.rect("k"));
     b.click(p, &mut build);
@@ -96,7 +96,7 @@ fn renders_at_1x_and_2x_and_tokens_change_only_the_look() {
     let style = KnobStyle {
         arc: Tone::Accent,
         face: None,
-        ..KnobStyle::kontra()
+        ..KnobStyle::graphite()
     };
     let mut rects = Vec::new();
     for t in [&a, &z] {
@@ -129,7 +129,7 @@ fn filled_knob_takes_its_slot_and_drags_over_it() {
         arc: Tone::Accent,
         face: None,
         captions: false,
-        ..KnobStyle::kontra()
+        ..KnobStyle::graphite()
     };
     let mut v = Recorder::new("k", 1.0);
     let tt = t.clone();
@@ -168,11 +168,11 @@ fn filled_knob_takes_its_slot_and_drags_over_it() {
 
 /// Oracle: across all 3 studio families, unipolar vs bipolar paint different pixels on the low side
 /// of 12-o'clock, bipolar is mirror-symmetric around 12-o'clock, modulation paints its distinct tone,
-/// and Kurv (Ghost) leaves its inner center hole unobstructed (canvas background).
+/// and Obsidian leaves its inner center hole unobstructed (canvas background).
 #[test]
-fn three_family_knobs_polarity_symmetry_modulation_and_ghost_hollow_center() {
+fn three_family_knobs_polarity_symmetry_modulation_and_obsidian_hollow_center() {
     let side = 120.0_f32;
-    for family in [Family::Smooth, Family::Kontra, Family::Kurv] {
+    for family in [Family::Studio, Family::Graphite, Family::Obsidian] {
         let t = Tokens::for_family(family);
         let style = KnobStyle {
             captions: false,
@@ -230,13 +230,13 @@ fn three_family_knobs_polarity_symmetry_modulation_and_ghost_hollow_center() {
             "{family:?}: mod arc pixel {mod_got:?} should match mod_tone {mod_want:?}"
         );
 
-        // Ghost/Kurv hollow center check: center pixel equals exact Canvas background!
+        // Obsidian hollow center check: center pixel equals exact Canvas background!
         let center_got = pixel(&uni_px, c.x * 2.0, c.y * 2.0);
         let canvas_want = t.tone(Tone::Canvas).to_srgb_rgba8();
-        if family == Family::Kurv {
+        if family == Family::Obsidian {
             assert!(
                 near(center_got, canvas_want, 4),
-                "Kurv/Ghost knob center must be hollow canvas {canvas_want:?}, got {center_got:?}"
+                "Obsidian knob center must be hollow canvas {canvas_want:?}, got {center_got:?}"
             );
             // Matte slate donut ring at r = 0.42*rad (opposite the pointer) is Raised!
             let donut_p = on_sweep(c, rad * 0.42, 0.2);
@@ -244,10 +244,10 @@ fn three_family_knobs_polarity_symmetry_modulation_and_ghost_hollow_center() {
             let raised_want = t.tone(Tone::Raised).to_srgb_rgba8();
             assert!(
                 near(donut_got, raised_want, 8),
-                "Kurv/Ghost donut ring must be Raised {raised_want:?}, got {donut_got:?}"
+                "Obsidian donut ring must be Raised {raised_want:?}, got {donut_got:?}"
             );
         } else {
-            // Smooth & Kontra have solid raised caps (center is NOT canvas).
+            // Studio & Graphite have solid raised caps (center is NOT canvas).
             assert!(
                 !near(center_got, canvas_want, 8),
                 "{family:?} solid cap center {center_got:?} must differ from canvas {canvas_want:?}"
@@ -260,7 +260,7 @@ fn three_family_knobs_polarity_symmetry_modulation_and_ghost_hollow_center() {
 /// bipolar is left/right symmetric around 0.5, and modulation paints its band.
 #[test]
 fn three_family_sliders_polarity_and_modulation() {
-    for family in [Family::Smooth, Family::Kontra, Family::Kurv] {
+    for family in [Family::Studio, Family::Graphite, Family::Obsidian] {
         let t = Tokens::for_family(family);
         let render_slider = |norm: f64, pol: Polarity, m: Option<f32>| {
             let mut v = Recorder::new("s", norm);
@@ -301,7 +301,7 @@ fn three_family_sliders_polarity_and_modulation() {
         );
 
         // Mod bar visible in [0.35, 0.70]: sample near top edge (where full bar puts mod strip) or center (thin rail).
-        let mod_y = if family == Family::Smooth {
+        let mod_y = if family == Family::Studio {
             mid_y
         } else {
             (r.y + 3.0) * 2.0
@@ -506,32 +506,32 @@ fn filled_segmented_cells_share_the_width() {
     }
 }
 
-/// Independent pixel & geometry oracle for Kurv/Ghost knob fidelity:
+/// Independent pixel & geometry oracle for Obsidian knob fidelity:
 /// - Zero white handle/notch pixels across the hollow donut ring at the value angle.
 /// - Arc-to-donut gap strictly tighter than the legacy 0.26 R value.
 #[test]
-fn ghost_knob_has_no_handle_and_tight_arc_to_donut_gap() {
-    let style = KnobStyle::kurv();
+fn obsidian_knob_has_no_handle_and_tight_arc_to_donut_gap() {
+    let style = KnobStyle::obsidian();
     assert!(
         style.pointer.is_none(),
-        "Ghost knob must not have a pointer/handle"
+        "Obsidian knob must not have a pointer/handle"
     );
     let KnobBody::Donut {
         ring: d_ring,
         width: d_width,
     } = style.body
     else {
-        panic!("Ghost knob must use KnobBody::Donut");
+        panic!("Obsidian knob must use KnobBody::Donut");
     };
     let donut_outer = d_ring + d_width * 0.5;
     let arc_inner = style.ring - style.width * 0.5;
     let gap = arc_inner - donut_outer;
     assert!(
         gap > 0.04 && gap < 0.16,
-        "Ghost arc-to-donut gap {gap:.3} R must be tight (< 0.16, old was 0.26) and > 0.04"
+        "Obsidian arc-to-donut gap {gap:.3} R must be tight (< 0.16, old was 0.26) and > 0.04"
     );
 
-    let mut t = Tokens::kurv();
+    let mut t = Tokens::obsidian();
     t.size.knob = 96.0;
     let mut v = Recorder::new("g", 0.72);
     let mut b = Bench::new((160.0, 160.0));
@@ -582,11 +582,11 @@ fn ghost_knob_has_no_handle_and_tight_arc_to_donut_gap() {
     );
 }
 
-/// Independent pixel oracle: on ALL three families (`Smooth`, `Kontra`, `Kurv`), hovering a knob
+/// Independent pixel oracle: on ALL three families (`Studio`, `Graphite`, `Obsidian`), hovering a knob
 /// produces a measurably thicker outer value arc than its idle state.
 #[test]
 fn all_three_families_thicken_knob_arc_on_hover() {
-    for family in [Family::Smooth, Family::Kontra, Family::Kurv] {
+    for family in [Family::Studio, Family::Graphite, Family::Obsidian] {
         let style = KnobStyle::for_family(family);
         assert!(
             style.hover_width > style.width,
@@ -652,15 +652,15 @@ fn all_three_families_thicken_knob_arc_on_hover() {
     }
 }
 
-/// Independent pixel oracle: SMOOTH's floating matte cap casts a soft shadow onto the inner edge
+/// Independent pixel oracle: Studio's floating matte cap casts a soft shadow onto the inner edge
 /// of the white progress arc (inner edge darker than outer bright edge).
 #[test]
-fn smooth_knob_casts_soft_shadow_onto_progress_arc() {
-    let mut t = Tokens::smooth();
+fn studio_knob_casts_soft_shadow_onto_progress_arc() {
+    let mut t = Tokens::studio();
     t.size.knob = 110.0;
     let style = KnobStyle {
         captions: false,
-        ..KnobStyle::smooth()
+        ..KnobStyle::studio()
     };
     let mut v = Recorder::new("s", 0.75);
     let mut b = Bench::new((160.0, 160.0));
@@ -685,24 +685,24 @@ fn smooth_knob_casts_soft_shadow_onto_progress_arc() {
     let outer = pixel(&px, outer_p.x * 2.0, outer_p.y * 2.0);
     assert!(
         outer[0] > inner[0] + 18,
-        "SMOOTH floating cap should cast a soft shadow on inner arc edge: inner={inner:?} vs outer={outer:?}"
+        "Studio floating cap should cast a soft shadow on inner arc edge: inner={inner:?} vs outer={outer:?}"
     );
 }
 
-/// Independent pixel oracle: KONTRA knob uses `KnobBody::Outline` + radial ink pointer along the
+/// Independent pixel oracle: Graphite knob uses `KnobBody::Outline` + radial ink pointer along the
 /// value sweep (pixels along the pointer ray are brighter than the dark graphite face opposite it).
 #[test]
-fn kontra_knob_has_outline_ring_and_radial_pointer() {
-    let style = KnobStyle::kontra();
+fn graphite_knob_has_outline_ring_and_radial_pointer() {
+    let style = KnobStyle::graphite();
     assert!(
         matches!(style.body, KnobBody::Outline { rim } if rim > 0.0),
-        "Kontra knob must use KnobBody::Outline"
+        "Graphite knob must use KnobBody::Outline"
     );
     assert!(
         style.pointer.is_some(),
-        "Kontra knob must draw a radial pointer line"
+        "Graphite knob must draw a radial pointer line"
     );
-    let mut t = Tokens::kontra();
+    let mut t = Tokens::graphite();
     t.size.knob = 96.0;
     let mut v = Recorder::new("ko", 0.5); // pointer points straight up (12 o'clock)
     let mut b = Bench::new((140.0, 140.0));
@@ -730,7 +730,7 @@ fn kontra_knob_has_outline_ring_and_radial_pointer() {
     let face_px = pixel(&px, off_ptr.x * 2.0, off_ptr.y * 2.0);
     assert!(
         ptr_px[0] > face_px[0] + 100,
-        "Kontra radial pointer ({ptr_px:?}) must stand out cleanly against dark face ({face_px:?})"
+        "Graphite radial pointer ({ptr_px:?}) must stand out cleanly against dark face ({face_px:?})"
     );
 }
 
@@ -739,7 +739,7 @@ fn kontra_knob_has_outline_ring_and_radial_pointer() {
 /// track) plus click-jump and double-click reset.
 #[test]
 fn wedge_paints_triangular_ramp_and_drives_value() {
-    let t = Tokens::kontra();
+    let t = Tokens::graphite();
     let mut v = Recorder::new("w", 0.5);
     let mut b = Bench::new((180.0, 60.0));
     let mut build = |ui: &mut morf::Ui| {
@@ -786,7 +786,7 @@ fn wedge_paints_triangular_ramp_and_drives_value() {
 /// wings; panning left lights the left wing while the right wing stays dark; panning right mirrors.
 #[test]
 fn pan_wedges_paints_center_tick_and_asymmetric_wings() {
-    let t = Tokens::kontra();
+    let t = Tokens::graphite();
     let sample = |norm: f64| {
         let mut v = Recorder::new("pw", norm);
         let mut b = Bench::new((160.0, 56.0));
@@ -826,7 +826,7 @@ fn pan_wedges_paints_center_tick_and_asymmetric_wings() {
 /// meter renders studio green, and the fader handle at `norm` renders crisp bright white.
 #[test]
 fn fader_meter_paints_clip_red_studio_green_and_white_fader_cap() {
-    let t = Tokens::kontra();
+    let t = Tokens::graphite();
     let mut v = Recorder::new("fm", 0.50); // handle at vertical midpoint
     let mut b = Bench::new((80.0, 200.0));
     let mut build = |ui: &mut morf::Ui| {
@@ -866,11 +866,11 @@ fn fader_meter_paints_clip_red_studio_green_and_white_fader_cap() {
     );
 }
 
-/// Independent pixel oracle: KONTRA `segmented(...).tabs()` draws bare text tabs with a crisp
+/// Independent pixel oracle: Graphite `segmented(...).tabs()` draws bare text tabs with a crisp
 /// `1.5px` bottom accent underline on the selected tab only (and transparent under idle tabs).
 #[test]
-fn kontra_tabs_paint_bottom_accent_underline_on_active_tab_only() {
-    let t = Tokens::kontra();
+fn graphite_tabs_paint_bottom_accent_underline_on_active_tab_only() {
+    let t = Tokens::graphite();
     let mut chosen = 1usize;
     let mut b = Bench::new((260.0, 64.0));
     let mut build = |ui: &mut morf::Ui| {
@@ -907,17 +907,17 @@ fn kontra_tabs_paint_bottom_accent_underline_on_active_tab_only() {
     );
     assert!(
         near(lit_line, accent, 20),
-        "active Kontra tab must paint bottom accent underline {accent:?}, got {lit_line:?}"
+        "active Graphite tab must paint bottom accent underline {accent:?}, got {lit_line:?}"
     );
     assert!(
         near(idle_line, bg, 12),
-        "idle Kontra tab must leave bottom underline clear {bg:?}, got {idle_line:?}"
+        "idle Graphite tab must leave bottom underline clear {bg:?}, got {idle_line:?}"
     );
 }
 
 #[test]
-fn ghost_knob_face_hollow_hover_and_mod_reach_oracles() {
-    let t = Tokens::kurv();
+fn obsidian_knob_face_hollow_hover_and_mod_reach_oracles() {
+    let t = Tokens::obsidian();
     let bg = t.tone(Tone::Canvas).to_srgb_rgba8();
     let render = |hover: f32, reach: Option<morf_kit_controls::ModReach>| {
         let mut b = Bench::new((120.0, 120.0));
@@ -950,7 +950,7 @@ fn ghost_knob_face_hollow_hover_and_mod_reach_oracles() {
     let cy = (r_idle.y + r_idle.h * 0.5) * 2.0;
     assert!(
         near(pixel(&px_idle, cx, cy), bg, 4),
-        "Ghost knob center must be hollow canvas"
+        "Obsidian knob center must be hollow canvas"
     );
 
     // 2. Hover expands outer arc outward past idle outer radius (at 12 o'clock, 0.91 R).
@@ -975,13 +975,13 @@ fn ghost_knob_face_hollow_hover_and_mod_reach_oracles() {
     let idle_px = pixel(&px_idle, mx, my);
     assert!(
         !near(mod_px, idle_px, 40) && mod_px[0] > 140 && mod_px[1] > 130,
-        "Ghost mod_reach must paint warm yellow arc at 0.70: got {mod_px:?} vs idle {idle_px:?}"
+        "Obsidian mod_reach must paint warm yellow arc at 0.70: got {mod_px:?} vs idle {idle_px:?}"
     );
 }
 
 #[test]
-fn ghost_slider_face_paints_gradient_and_mod_reach() {
-    let t = Tokens::kurv();
+fn obsidian_slider_face_paints_gradient_and_mod_reach() {
+    let t = Tokens::obsidian();
     let mut b = Bench::new((240.0, 48.0));
     let mut build = |_: &mut morf::Ui| {
         row([morf_kit_controls::slider_face(&t, 0.50)

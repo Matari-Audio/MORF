@@ -122,7 +122,7 @@ fn secret_never_copies_and_escape_restores() {
 /// 4) Double click resets to `default_norm()` in one bracketed gesture.
 #[test]
 fn param_field_drag_type_escape_and_double_click_reset() {
-    let t = Tokens::kurv();
+    let t = Tokens::obsidian();
     let mut v = Recorder::new("pf", 0.25);
     v.default = 0.5;
     let parse = |s: &str| {

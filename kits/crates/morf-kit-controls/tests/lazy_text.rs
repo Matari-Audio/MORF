@@ -80,7 +80,7 @@ fn controls() -> Vec<(&'static str, Control, bool, bool)> {
                 knob(ui, t, v)
                     .style(KnobStyle {
                         captions: false,
-                        ..KnobStyle::kontra()
+                        ..KnobStyle::graphite()
                     })
                     .el()
             },

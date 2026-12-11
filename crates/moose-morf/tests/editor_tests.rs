@@ -9,13 +9,13 @@ impl View for DefaultTestView {
     fn build(&mut self, _ui: &mut Ui) -> morf::El { text("ADAPTER").into_el() }
 }
 
-struct KontraView { bridge: Bridge, drive: f32 }
-impl View for KontraView {
+struct DemoView { bridge: Bridge, drive: f32 }
+impl View for DemoView {
     fn build(&mut self, ui: &mut Ui) -> morf::El {
         self.drive = self.bridge.get_param(0);
         let (k, changed) = probe::drag(ui, "drive", &mut self.drive, (52.0, 60.0));
         if changed { self.bridge.set_param(0, self.drive); }
-        row([text("KONTRA"), k]).pad(8.0)
+        row([text("DEMO"), k]).pad(8.0)
     }
     fn changed(&mut self) -> bool { self.bridge.take_dirty() }
 }
@@ -84,7 +84,7 @@ fn wait_and_tick_returns_cleanly_in_headless_mode() {
 #[test]
 fn headless_editor_renders_holds_0hz_idle_and_wakes_on_audio_bridge() {
     let audio = Bridge::new(2, 1);
-    let mut ed = MorfEditor::open_with_view(ParentWindow::Headless, (160, 96), 1.0, "KONTRA", KontraView { bridge: audio.clone(), drive: 0.0 }).expect("open");
+    let mut ed = MorfEditor::open_with_view(ParentWindow::Headless, (160, 96), 1.0, "DEMO", DemoView { bridge: audio.clone(), drive: 0.0 }).expect("open");
     assert!(ed.tick(1.0 / 60.0).expect("tick 1"));
     let px1 = ed.window().headless_pixels().expect("pixels").to_vec();
     assert!(px1.len() == 160 * 96 * 4 && px1.iter().any(|&b| b != 0));
@@ -129,7 +129,7 @@ fn a_headless_editor_without_a_present_target_draws_no_gpu_frames() {
 #[test]
 fn bridge_set_param_and_dirty_attach_trigger_wake_handle() {
     let bridge = Bridge::new(2, 1);
-    let mut ed = MorfEditor::open_with_bridge(ParentWindow::Headless, 160, 96, 1.0, "Wake", KontraView { bridge: bridge.clone(), drive: 0.0 }, &bridge).expect("open");
+    let mut ed = MorfEditor::open_with_bridge(ParentWindow::Headless, 160, 96, 1.0, "Wake", DemoView { bridge: bridge.clone(), drive: 0.0 }, &bridge).expect("open");
     assert!(!ed.window_mut().wait_events_timeout(Some(0)));
     bridge.set_param(0, 0.75);
     assert!(ed.window_mut().wait_events_timeout(Some(0)));
@@ -141,7 +141,7 @@ fn bridge_set_param_and_dirty_attach_trigger_wake_handle() {
 
     let dirty_bridge = Bridge::new(2, 1);
     dirty_bridge.set_param(0, 0.42);
-    let mut ed2 = MorfEditor::open(ParentWindow::Headless, 160, 96, 1.0, "DirtyAttach", KontraView { bridge: dirty_bridge.clone(), drive: 0.0 }).expect("open");
+    let mut ed2 = MorfEditor::open(ParentWindow::Headless, 160, 96, 1.0, "DirtyAttach", DemoView { bridge: dirty_bridge.clone(), drive: 0.0 }).expect("open");
     assert!(!ed2.window_mut().wait_events_timeout(Some(0)));
     ed2.attach_bridge(&dirty_bridge);
     assert!(ed2.window_mut().wait_events_timeout(Some(0)));
@@ -1208,7 +1208,7 @@ fn keyed_canvases_draw_the_same_pixels_as_sized_ones_on_both_renderers() {
 }
 #[test]
 fn driver_has_discrete_input_distinguishes_moves_from_clicks_and_keys() {
-    let mut ed = MorfEditor::open(ParentWindow::Headless, 200, 120, 1.0, "Discrete", KontraView { bridge: Bridge::new(1, 0), drive: 0.5 }).expect("open");
+    let mut ed = MorfEditor::open(ParentWindow::Headless, 200, 120, 1.0, "Discrete", DemoView { bridge: Bridge::new(1, 0), drive: 0.5 }).expect("open");
     let mut state = morf::InputState::default();
     assert!(!ed.driver().has_discrete_input());
     ed.driver_mut().push_input(state.moved(morf::Vec2::new(20.0, 20.0), morf::Mods::default()));

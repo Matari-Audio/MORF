@@ -1,7 +1,7 @@
 //! Polymorphic 6-Shape 2D Architectural Drafting Blueprint (`BlueprintViewModel`).
 //!
 //! Pure plain-data rendering (`Vec<Draw>`) and pixel-exact interactive handle hit-testing with
-//! ZERO `bell-fdtd` dependency. Every one of BELLA v2.0's 6 pure continuum topologies projects
+//! ZERO external physics dependency. Every one of the 6 pure continuum topologies projects
 //! its own dedicated 2D elevation and companion cross-section/plan view directly from
 //! `(BlueprintTopology, BlueprintShape5D, water_fill, strike_height, strike_angle_deg, prisms)`:
 //!
@@ -28,7 +28,7 @@ use super::theme::{DraftPalette, arrowhead, dashed, paint, segment, srgb_color, 
 
 const HANDLE_GRAB_PX: f32 = 16.0;
 
-/// The 6 exhaustive pure continuum topologies supported by BELLA v2.0.
+/// The 6 exhaustive pure continuum topologies for acoustic blueprint drafting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BlueprintTopology {
     #[default]

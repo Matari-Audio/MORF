@@ -351,11 +351,11 @@ impl Sizes {
 pub enum Family {
     /// Soft rounded modern chrome, recessed knob well with matte cap and pointer, pill-thumb rail slider.
     #[default]
-    Smooth,
+    Studio,
     /// Purely flat 0px-radius studio chrome, zero gradients/shadows, square-cut knob and solid bar slider.
-    Kontra,
-    /// Sharp 0px-radius architectural chrome with linear/conical gradient accents and hollow-donut Ghost knob.
-    Kurv,
+    Graphite,
+    /// Sharp 0px-radius architectural chrome with linear/conical gradient accents and hollow-donut knob.
+    Obsidian,
 }
 
 /// Declarative surface and state styling for a class of controls (like a CSS class).
@@ -418,7 +418,7 @@ impl Chrome {
         }
         let (bw, b) = (stroke.hairline, Some(Tone::Hairline));
         match family {
-            Family::Smooth => Self {
+            Family::Studio => Self {
                 family,
                 button: s(
                     Tone::Field,
@@ -471,7 +471,7 @@ impl Chrome {
                 gradient_tail: 0.0,
                 mod_tone: Tone::Warning,
             },
-            Family::Kontra => Self {
+            Family::Graphite => Self {
                 family,
                 button: s(Tone::Raised, Tone::Field, Tone::Ink, b, bw, 0.0, 0.0),
                 field: s(Tone::Field, Tone::Surface, Tone::Ink, b, bw, 0.0, 0.0),
@@ -484,7 +484,7 @@ impl Chrome {
                 gradient_tail: 0.0,
                 mod_tone: Tone::Success,
             },
-            Family::Kurv => Self {
+            Family::Obsidian => Self {
                 family,
                 button: s(Tone::Accent, Tone::Surface, Tone::Ink, b, bw, 0.0, 1.0),
                 field: s(Tone::Field, Tone::Surface, Tone::Ink, b, bw, 0.0, 0.0),
@@ -579,7 +579,7 @@ impl Tokens {
             pill: th.corners.pill,
         };
         Self::from_parts(
-            Family::Smooth,
+            Family::Studio,
             &Palette::from_look(look),
             th.body_px,
             th.spacing_unit,
@@ -587,13 +587,13 @@ impl Tokens {
         )
     }
 
-    /// **Smooth** studio family: neutral studio graphite matching `smooth-design::theme::GRAPHITE`,
-    /// soft rounded fields (`5px`), pill buttons & `○` dot toggles, soothe3-style thick wedge-ring
-    /// knobs with floating cap-cast shadow and outward hover bloom, and cyan modulation.
+    /// **Studio** family: neutral graphite palette, soft rounded fields (`5px`), pill buttons &
+    /// `○` dot toggles, thick wedge-ring knobs with floating cap-cast shadow and outward hover
+    /// bloom, and cyan modulation.
     #[must_use]
-    pub fn smooth() -> Self {
+    pub fn studio() -> Self {
         Self::build(
-            Family::Smooth,
+            Family::Studio,
             [
                 0x383838, 0x444444, 0x5E5E5E, 0x505050, 0x242424, 0xECECEC, 0xA6A6A6, 0xE8E8E8,
                 0x2C2C2C, 0x4CA78E, 0x5BB2DD, 0xF1768E, 0x5C5C5C,
@@ -602,11 +602,10 @@ impl Tokens {
         )
     }
 
-    /// **Kontra** studio family: strictly achromatic graphite matching `kontra-design::tokens::Look::GRAPHITE`,
-    /// `0px` square chrome, zero gradients, crisp `1px` hairlines, sleek square-cut knobs, and
-    /// no-orange modulation (`Tone::Success`).
+    /// **Graphite** family: strictly achromatic graphite, `0px` square chrome, zero gradients,
+    /// crisp `1px` hairlines, square-cut outline knobs, and emerald modulation (`Tone::Success`).
     #[must_use]
-    pub fn kontra() -> Self {
+    pub fn graphite() -> Self {
         let p = Palette {
             canvas: Color::oklch(0.22, 0.0, 0.0),
             surface: Color::oklch(0.26, 0.0, 0.0),
@@ -623,7 +622,7 @@ impl Tokens {
             hairline: Color::from_rgba8(255, 255, 255, 36),
         };
         Self::from_parts(
-            Family::Kontra,
+            Family::Graphite,
             &p,
             13.0,
             8.0,
@@ -635,13 +634,13 @@ impl Tokens {
         )
     }
 
-    /// **Kurv** (Ghost) studio family: deep nocturnal obsidian, `0px` architectural corners,
-    /// linear & conical cyan gradient accents fading from dim tail to bright head, pointerless
-    /// hollow-donut Ghost knobs with tight concentric gap, and yellow modulation.
+    /// **Obsidian** family: deep nocturnal obsidian, `0px` architectural corners, linear & conical
+    /// cyan gradient accents fading from dim tail to bright head, pointerless hollow-donut knobs
+    /// with tight concentric gap, and yellow modulation.
     #[must_use]
-    pub fn kurv() -> Self {
+    pub fn obsidian() -> Self {
         Self::build(
-            Family::Kurv,
+            Family::Obsidian,
             [
                 0x141326, 0x1A1930, 0x3A3A4E, 0x100F21, 0x0C0B1A, 0xEDEFF7, 0x8A8DA8, 0x3EA0EB,
                 0x0D1120, 0x4CD49A, 0xDDD46E, 0xE85D75, 0x2F2E4A,
@@ -654,9 +653,9 @@ impl Tokens {
     #[must_use]
     pub fn for_family(family: Family) -> Self {
         match family {
-            Family::Smooth => Self::smooth(),
-            Family::Kontra => Self::kontra(),
-            Family::Kurv => Self::kurv(),
+            Family::Studio => Self::studio(),
+            Family::Graphite => Self::graphite(),
+            Family::Obsidian => Self::obsidian(),
         }
     }
 

@@ -1,4 +1,4 @@
-//! BELLA's visual language: flat grey studio panels, one colour per section, and a saturated
+//! Acoustic drafting visual language: flat grey studio panels, one colour per section, and a saturated
 //! display panel for line diagrams. Light and dark themes share every proportion.
 
 use morf::geometry::Point;
@@ -82,7 +82,7 @@ impl Section {
     }
 }
 
-/// Semantic palette shared across every BELLA widget.
+/// Semantic palette shared across drafting widgets.
 ///
 /// `paper` is the ground a widget sits on, `card` a control face, `recess` a well or track,
 /// `ink` and `ink_dim` text and line work, `brass` the primary accent, `blueprint` the secondary
@@ -278,7 +278,7 @@ impl DraftPalette {
     }
 }
 
-/// Complete `morf_kit::Tokens` for the BELLA studio UI.
+/// Complete `morf_kit::Tokens` for the drafting studio UI.
 #[must_use]
 pub fn studio_tokens(theme: Theme) -> Tokens {
     let pal = DraftPalette::studio(theme);
@@ -367,7 +367,7 @@ pub fn studio_tokens(theme: Theme) -> Tokens {
 /// Flat chrome: hairline-bordered fields and buttons on the panel colour, no gradients.
 fn chrome(radius: morf_kit::Radii, strokes: morf_kit::Strokes) -> morf_kit::Chrome {
     use morf_kit::Tone;
-    let mut c = morf_kit::Chrome::for_family(morf_kit::Family::Smooth, radius, strokes);
+    let mut c = morf_kit::Chrome::for_family(morf_kit::Family::Studio, radius, strokes);
     let bordered = |mut s: morf_kit::SurfaceStyle, r: f32| {
         s.fill = Tone::Field;
         s.hover_fill = Tone::Raised;
@@ -439,7 +439,7 @@ pub fn srgb64_paint(rgb: [f64; 3], alpha: f32) -> Paint {
     srgb_paint([rgb[0] as f32, rgb[1] as f32, rgb[2] as f32], alpha)
 }
 
-/// Line weights, px. Every stroke in BELLA uses one of these three, by role:
+/// Line weights, px. Every drafting stroke uses one of these three, by role:
 /// - `HAIR`: structure that should recede (field borders, grids, walls, tracks, dividers).
 /// - `LINE`: drawn objects and glyphs (outlines, lobes, arms, symbols).
 /// - `BOLD`: a live value or the current selection (knob arcs, selected mic, held handle).

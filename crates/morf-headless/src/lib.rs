@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn chrome_trace_json_and_ascii_report_generation() {
-        let mut prof = HeadlessProfiler::new("kontra_idle");
+        let mut prof = HeadlessProfiler::new("demo_idle");
         prof.record(FrameSample::from_phases(120_000, 340_000, 80_000).with_allocs(2, 512));
         let mut s2 = FrameSample::from_phases(150_000, 410_000, 90_000).with_allocs(0, 0);
         s2.label = Some("snap\"1");
@@ -485,7 +485,7 @@ mod tests {
         assert_eq!(json.chars().filter(|&c| c == '{').count(), json.chars().filter(|&c| c == '}').count());
 
         let report = prof.format_report();
-        assert!(report.contains("MORF Headless Profile: kontra_idle (2 frames)"));
+        assert!(report.contains("MORF Headless Profile: demo_idle (2 frames)"));
         assert!(report.contains("Heap Allocs: 2 allocs, 512 bytes total"));
         assert!(report.contains("Total Latency Histogram:"));
         assert!(report.contains("composite"));
@@ -502,7 +502,7 @@ mod tests {
             ScriptStep::PointerUp(120.0, 64.0),
             ScriptStep::Snapshot("after_drag"),
         ];
-        let mut session = VirtualClockSession::new("kurv_drag", 16.0);
+        let mut session = VirtualClockSession::new("knob_drag", 16.0);
         session.run(&script, |frame, elapsed_ms, step| {
             let base = 100_000 + frame * 10_000 + (elapsed_ms as u64) * 100;
             let bump = matches!(step, ScriptStep::Resize(..)) as u64 * 50_000;
