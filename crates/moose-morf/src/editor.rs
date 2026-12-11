@@ -418,6 +418,12 @@ fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
 }
 
 /// Complete drop-in MORF plugin editor owning window, driver, software renderer, and pixel buffer.
+/// The host's XKB key forwarding, as [`MorfEditor::on_passed_xkb_key`] set it.
+struct XkbForward(Box<dyn FnMut([u32; 3], bool)>);
+impl std::fmt::Debug for XkbForward {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("XkbForward") }
+}
+
 #[derive(Debug)]
 pub struct MorfEditor<V: View> {
     /// Boxed: `Ui` is ~11 KB, and editors move through `Result`s and thread closures by value.
@@ -437,6 +443,10 @@ pub struct MorfEditor<V: View> {
     last_gpu_had_effects: bool, eff_scale: f32,
     events: Vec<NativeEvent>, frame_edits: Vec<(morf::Id, Edit)>,
     input: morf::InputState, keyboard_focused: bool, self_releasing_focus: bool,
+    /// The keys the editor keeps, as last published to the window.
+    key_claims: morf_os::KeyClaims,
+    /// Hands a Wayland key the editor passed to the host's XKB key forwarding: `[keycode, keysym, mods]`, pressed.
+    xkb_forward: Option<XkbForward>,
     last_animating: bool, close_requested: bool, width: u32, height: u32, phys_width: u32, phys_height: u32,
     declared_min: (u32, u32), max_size: Option<(u32, u32)>, scale: f64, backdrop: Backdrop,
     pending_intent: Rc<RefCell<Option<UserIntent>>>,
@@ -676,6 +686,7 @@ impl<V: View> MorfEditor<V> {
             window, driver, renderer, pixmap: Pixmap::new(phys_width, phys_height), guard: CallbackGuard::new(),
             gpu, gpu_encoder, compute, ramp_staging: Vec::new(), curve_staging: Vec::new(), last_gpu_receipt: None, fallbacks, gpu_surface_attached, gpu_offscreen: false, gpu_state: GpuState::NeedsFull, #[cfg(test)] allow_cpu_fallback: false, gpu_force_full: false, last_gpu_had_effects: false, eff_scale: scale as f32,
             events: Vec::new(), frame_edits: Vec::new(), input: morf::InputState::default(), keyboard_focused: false, self_releasing_focus: false,
+            key_claims: morf_os::KeyClaims::default(), xkb_forward: None,
             last_animating: false, close_requested: false, width, height, phys_width, phys_height,
             declared_min: (1, 1), max_size: None, scale, backdrop, pending_intent: Rc::new(RefCell::new(None)), dnd: DragCoordinator::new(),
             pace: ResizePace::default(),
@@ -745,6 +756,25 @@ impl<V: View> MorfEditor<V> {
         self.keyboard_focused = false;
     }
 
+    /// Forward Wayland keys the editor passes to the host (CLAP `gui-xkb-key-forwarding`).
+    pub fn on_passed_xkb_key(&mut self, forward: impl FnMut([u32; 3], bool) + 'static) { self.xkb_forward = Some(XkbForward(Box::new(forward))); }
+
+    /// Publishes the keys the editor keeps, so the window gives every other key to the host as it arrives.
+    fn sync_key_claims(&mut self) {
+        let claims = self.driver.key_claims();
+        if claims != self.key_claims {
+            self.window.set_key_claims(&claims);
+            self.key_claims = claims;
+        }
+    }
+
+    /// A key went to the host: without a text field focused, the host gets the keyboard back.
+    fn key_passed(&mut self) {
+        if !self.keyboard_focused || self.driver.ui().focus_is_text() { return; }
+        if self.driver.ui().has_visible_focus() { self.driver.ui_mut().blur(); }
+        self.release_focus_to_parent();
+    }
+
     fn sync_keyboard_focus(&mut self) {
         let must_kb = self.driver.ui().focus_is_text() || self.driver.ui().has_visible_focus();
         let keep_kb = must_kb || (self.keyboard_focused && self.driver.view_claims_any_key());
@@ -789,17 +819,25 @@ impl<V: View> MorfEditor<V> {
                 let m = map_mods(mods);
                 let paste_clip = if (m.ctrl || m.meta) && matches!(key, NativeKey::Char('v' | 'V')) { self.window.clipboard_get() } else { None };
                 let mapped_key = map_key(key);
-                if let Some(k) = mapped_key && !self.driver.claims_key(&k, m) && self.keyboard_focused {
-                    if self.driver.ui().has_visible_focus() { self.driver.ui_mut().blur(); }
-                    self.release_focus_to_parent();
-                    self.window.forward_key_to_parent(key, mods, true);
+                // The window already gave unclaimed keys to the host; one arrives here only from a backend
+                // without a gate, or when the claims changed after the window kept it. It never reaches the UI.
+                if mapped_key.is_some_and(|k| !self.driver.claims_key(&k, m)) {
+                    self.input.mods = m;
+                    if self.keyboard_focused { self.window.forward_key_to_parent(key, mods, true); }
+                    self.key_passed();
+                } else {
+                    self.driver.push_input(self.input.key(mapped_key, text, m, paste_clip));
                 }
-                self.driver.push_input(self.input.key(mapped_key, text, m, paste_clip));
             }
             NativeEvent::KeyUp { key, mods } => {
                 let (m, mapped) = (map_mods(mods), map_key(key));
                 if let Some(k) = mapped && !self.driver.claims_key(&k, m) && !self.keyboard_focused { self.window.forward_key_to_parent(key, mods, false); }
                 if mapped.is_some() { self.driver.push_input(self.input.key_up(mapped, m)); } else { self.input.mods = m; }
+            }
+            NativeEvent::KeyPassed { mods, pressed, xkb, .. } => {
+                self.input.mods = map_mods(mods);
+                if let (Some(raw), Some(forward)) = (xkb, self.xkb_forward.as_mut()) { (forward.0)(raw, pressed); }
+                if pressed { self.key_passed(); }
             }
             NativeEvent::OutboundDrag(ev) => self.driver.push_input(self.input.outbound_drag(morf::runtime::map_os_outbound_drag(ev))),
             NativeEvent::FocusChanged(true) => (self.keyboard_focused, self.self_releasing_focus) = (true, false),
@@ -880,6 +918,7 @@ impl<V: View> MorfEditor<V> {
             }
             self.last_animating = animating;
             if let Some(clip) = &clipboard { let _ = self.window.clipboard_set(clip); }
+            self.sync_key_claims();
             self.sync_keyboard_focus();
             self.sync_frame_os();
             self.eff_scale = eff_scale;

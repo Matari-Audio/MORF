@@ -349,6 +349,12 @@ impl Keyboard {
         }
     }
 
+    /// The keysym `evdev` produces in the current state.
+    pub(super) fn sym(&self, evdev: u32) -> u32 {
+        // SAFETY: `state` is the live state this keyboard owns.
+        unsafe { (self.api.xkb_state_key_get_one_sym)(self.state, evdev.saturating_add(8)) }
+    }
+
     pub(super) fn key(&self, evdev: u32) -> (super::NativeKey, String) {
         let keycode = evdev.saturating_add(8);
         let (sym, text) = unsafe {

@@ -490,7 +490,8 @@ fn bug4_key_claiming_view_acquires_focus_on_click_tracks_held_keys_and_forwards_
     assert!(ed.driver().view_claims_any_key());
     assert!(!ed.driver().claims_key(&Key::Char('r'), Mods::default()));
     ed.window_mut().push_event(NativeEvent::KeyDown { key: NativeKey::Char('r'), text: "r".into(), mods: m });
-    assert!(ed.tick(1.0 / 60.0).expect("unclaimed r"));
+    // An unclaimed key never reaches the UI, so it draws no frame.
+    assert!(!ed.tick(1.0 / 60.0).expect("unclaimed r"), "the host gets the key; the editor does not act on it");
     assert_eq!(ed.window().headless_focused(), Some(false), "unclaimed key must release OS keyboard focus back to DAW parent");
     ed.close();
 }

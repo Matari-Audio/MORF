@@ -468,6 +468,7 @@ fn build_editor_state(
     let win_handle = EditorWindows::new(caps);
     let granted = win.granted_backdrop();
     let wh_for_build = win_handle.clone();
+    let host = context.clone();
     let mut ed = MorfEditor::from_window_with_compute(
         win,
         init_size.0,
@@ -478,6 +479,7 @@ fn build_editor_state(
         move |_| DynView(build(context, wh_for_build)),
     )?;
     ed.set_intent_cell(win_handle.intent_cell());
+    ed.on_passed_xkb_key(move |[keycode, keysym, mods], pressed| { let _ = host.forward_xkb_key(keycode, keysym, mods, pressed); });
     ed.set_declared_min_size(if is_docked { (1, 1) } else { min });
     ed.set_max_size(if is_docked { None } else { max });
     Ok((ed, PluginWindowManager::new(caps), win_handle, init_size))

@@ -94,7 +94,7 @@ impl ThemeCache {
 pub struct Ui {
     theme: Theme, viewport: Size, min_size: Size, preferred_size: Size, default_font: Option<Font>, fallback_fonts: Vec<std::sync::Arc<morf_font::FontFace>>, clock_s: f64, last_dt: f32,
     hovered: Option<Id>, active: Option<Id>, held_by: [Option<Id>; 2], press_at: Option<Vec2>, focus_visible: bool, ancestry: Ancestry, gesture: Gesture,
-    press_pos: Option<Vec2>, focused: Option<Id>, focus_order: Vec<Id>, text_input_ids: Vec<Id>,
+    press_pos: Option<Vec2>, focused: Option<Id>, focus_order: Vec<Id>, text_input_ids: Vec<(Id, bool)>,
     last_pointer: Option<Vec2>, last_buttons: Buttons, last_click: Option<LastClick>, last_mods: Mods,
     last_keys: Vec<KeyPress>, last_keys_up: Vec<Key>, held_keys: Vec<Key>, last_wheel: Vec2, last_ime: Vec<Ime>, pending_clipboard: Option<String>,
     frame_clipboard_out: Option<String>, paste_text: Option<String>, input_clipboard: Option<String>,
@@ -253,7 +253,7 @@ struct MemoEmit {
     own_rect: [u32; 4], parent: Option<Id>, parent_disabled: bool, clip_rect: Option<[u32; 4]>,
     has_scroll: bool, node_count: usize, cmds: Vec<PaintCmd>, ready: bool,
     rects: Vec<(Id, Rect)>, ancestry: Vec<(Id, Id)>, focus_order: Vec<Id>,
-    text_input_ids: Vec<Id>, scroll_bounds: Vec<(Id, (f32, f32))>, hits: Vec<HitEntry>, ink: Ink,
+    text_input_ids: Vec<(Id, bool)>, scroll_bounds: Vec<(Id, (f32, f32))>, hits: Vec<HitEntry>, ink: Ink,
     child_spans: Vec<RelMemoSpan>, nested_revs: Vec<((u64, u64), u64)>,
 }
 #[derive(Default)]
@@ -570,7 +570,13 @@ impl Ui {
         if let Some(p) = &mut self.press_pos { *p = Vec2::new(p.x * r, p.y * r); }
     }
     #[inline] pub fn last_buttons(&self) -> Buttons { self.last_buttons }
-    #[inline] pub fn focus_is_text(&self) -> bool { self.focused.is_some_and(|f| self.text_input_ids.contains(&f)) }
+    #[inline] pub fn focus_is_text(&self) -> bool { self.focused_field().is_some() }
+    /// Whether the focused text field takes numbers only (a11y role `spinbutton`).
+    #[inline] pub fn focus_is_numeric(&self) -> bool { self.focused_field() == Some(true) }
+    #[inline] fn focused_field(&self) -> Option<bool> {
+        let f = self.focused?;
+        self.text_input_ids.iter().find(|(id, _)| *id == f).map(|&(_, numeric)| numeric)
+    }
     #[inline] pub fn scroll_y(&self, id: impl Into<Id>) -> f32 { self.scroll_offsets.get(&id.into()).copied().unwrap_or(0.0) }
     /// Programmatically sets vertical scroll offset for `id` (clamped to valid scroll range).
     pub fn set_scroll_y(&mut self, id: impl Into<Id>, y: f32) {
@@ -1166,7 +1172,7 @@ impl Ui {
         } else if !el.pass_through && let Some(cursor) = el_cursor {
             push_hit(Id::default(), cursor, el);
         }
-        if let (Some(id), Some(a)) = (el.id, &el.a11y) && a.role == "textbox" && !is_disabled { self.text_input_ids.push(id); }
+        if let (Some(id), Some(a)) = (el.id, &el.a11y) && matches!(a.role.as_str(), "textbox" | "spinbutton") && !is_disabled { self.text_input_ids.push((id, a.role == "spinbutton")); }
 
         let (clipped_out, rads) = (!is_overlay && eff_clip.is_some_and(|c| c.w <= 0.0 || c.h <= 0.0), resolve_radii(el.style.radius, rect));
         let ex_opt = el.style.extra.as_deref();

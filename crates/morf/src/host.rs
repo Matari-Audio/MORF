@@ -63,9 +63,35 @@ impl<V: View> Driver<V> {
     #[inline] #[must_use] pub fn wants_frame(&self) -> bool { self.dirty_build || self.dirty_layout || !self.pending.is_empty() || self.view.wants_frame() }
     /// Whether any queued input is a discrete event (click, release, key, wheel, files) rather than a continuous hover or drag move.
     #[inline] #[must_use] pub fn has_discrete_input(&self) -> bool { self.pending.iter().any(|i| !is_pure_hover(i) && !is_pure_drag(i)) }
-    /// Text focus claims every key; keyboard-visible element focus claims the keys it acts on (Tab, Enter, arrows…); the view may claim more.
+    /// Whether the editor keeps a key: the focused field's keys, the keys a keyboard-focused element acts on
+    /// (Tab, Enter, arrows…), and the view's shortcuts. One rule with [`Self::key_claims`].
     pub fn claims_key(&self, key: &crate::Key, mods: crate::Mods) -> bool {
-        self.ui.focus_is_text() || (self.ui.has_visible_focus() && key.is_focus_key()) || self.view.claims_key(key, mods)
+        let (native, text) = native_key(*key);
+        self.focus_claims().claims(native, &text, native_mods(mods)) || self.view.claims_key(key, mods)
+    }
+    fn focus_claims(&self) -> morf_os::KeyClaims {
+        let field = match (self.ui.focus_is_text(), self.ui.focus_is_numeric()) {
+            (false, _) => morf_os::FieldClaim::None,
+            (true, false) => morf_os::FieldClaim::Text,
+            (true, true) => morf_os::FieldClaim::Numeric,
+        };
+        morf_os::KeyClaims { field, navigation: self.ui.has_visible_focus(), shortcuts: Vec::new() }
+    }
+    /// The keys the editor keeps, for the native window to apply as each key arrives. The view's
+    /// [`View::claims_key`] is asked for every named key and printable ASCII character under every modifier set.
+    #[must_use]
+    pub fn key_claims(&self) -> morf_os::KeyClaims {
+        use crate::Key;
+        const NAMED: [Key; 12] = [Key::Space, Key::Enter, Key::Escape, Key::Backspace, Key::Delete, Key::Tab, Key::Home, Key::End, Key::Left, Key::Right, Key::Up, Key::Down];
+        let mut claims = self.focus_claims();
+        let keys = NAMED.into_iter().chain(('!'..='~').map(Key::Char));
+        for key in keys {
+            for bits in 0u8..16 {
+                let mods = crate::Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, alt: bits & 4 != 0, meta: bits & 8 != 0 };
+                if self.view.claims_key(&key, mods) { claims.shortcuts.push((native_key(key).0, native_mods(mods))); }
+            }
+        }
+        claims
     }
     /// Whether the view itself claims any shortcut/navigation key (used by hosts to retain OS keyboard focus on click).
     #[must_use]
@@ -202,3 +228,18 @@ fn is_pure_drag(i: &crate::Input) -> bool {
         && i.wheel == crate::Vec2::ZERO && i.keys.is_empty() && i.keys_up.is_empty()
         && i.text.is_empty() && i.paste.is_none() && i.ime.is_empty() && i.files.is_none() && i.outbound_drags.is_empty()
 }
+
+/// A MORF key as the native window reports it, with the text it types.
+fn native_key(key: crate::Key) -> (morf_os::NativeKey, String) {
+    use crate::Key as K;
+    use morf_os::NativeKey as N;
+    match key {
+        K::Space => (N::Space, " ".into()), K::Enter => (N::Enter, String::new()), K::Escape => (N::Escape, String::new()),
+        K::Backspace => (N::Backspace, String::new()), K::Delete => (N::Delete, String::new()), K::Tab => (N::Tab, String::new()),
+        K::Home => (N::Home, String::new()), K::End => (N::End, String::new()), K::Left => (N::Left, String::new()),
+        K::Right => (N::Right, String::new()), K::Up => (N::Up, String::new()), K::Down => (N::Down, String::new()),
+        K::Char(c) => (N::Char(c), c.to_string()),
+    }
+}
+
+const fn native_mods(m: crate::Mods) -> morf_os::NativeMods { morf_os::NativeMods { shift: m.shift, ctrl: m.ctrl, alt: m.alt, meta: m.meta } }

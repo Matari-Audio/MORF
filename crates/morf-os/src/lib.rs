@@ -10,6 +10,8 @@ pub mod shell;
 pub mod ffi_bridge;
 #[allow(unsafe_code)]
 pub mod native_window;
+pub mod keys;
+pub use keys::{FieldClaim, KeyClaims};
 
 pub use floating::{Backdrop, FALLBACK_WORK_AREA, MAX_PLUGIN_WINDOWS, OpenedWindow, Placement, PluginWindowEvent, PluginWindows, UserIntent, WindowCaps, WindowId, WindowRefused, WindowRequest, clamp_size_to_bounds, resolve_placement};
 pub use native_window::{NativeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle, WakeHandle, WindowError, WindowOpenOptions};

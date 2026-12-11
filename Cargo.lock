@@ -561,6 +561,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "matari-audio-drag-and-drop"
 version = "0.1.6"
+source = "git+https://github.com/Matari-Audio/matari-audio-drag-and-drop#4748105dfb363a61872590aaedf8036f73b27d94"
 dependencies = [
  "libc",
  "objc2",
@@ -634,6 +635,7 @@ dependencies = [
 [[package]]
 name = "moose-core"
 version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#ce8468da0b93c33b46c0f0489d50a9cd4c723203"
 dependencies = [
  "bitflags",
  "crossbeam-queue",
@@ -659,6 +661,7 @@ dependencies = [
 [[package]]
 name = "moose-params"
 version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#ce8468da0b93c33b46c0f0489d50a9cd4c723203"
 dependencies = [
  "bitflags",
 ]
@@ -666,6 +669,7 @@ dependencies = [
 [[package]]
 name = "moose-utils"
 version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#ce8468da0b93c33b46c0f0489d50a9cd4c723203"
 
 [[package]]
 name = "morf"

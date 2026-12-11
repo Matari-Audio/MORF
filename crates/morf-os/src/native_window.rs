@@ -48,6 +48,9 @@ pub enum NativeEvent {
     Resize(u32, u32), ScaleChanged(f64), PointerMove(f32, f32, NativeMods), PointerDown(u8, f32, f32, NativeMods),
     PointerUp(u8, f32, f32, NativeMods), PointerEnter, PointerLeave, Wheel(f32, f32, NativeMods),
     KeyDown { key: NativeKey, text: String, mods: NativeMods }, KeyUp { key: NativeKey, mods: NativeMods },
+    /// A key the editor's [`crate::KeyClaims`] do not keep; the window already gave it to the host.
+    /// `xkb` is `[keycode, keysym, modifier mask]` on Wayland, for the host's XKB key forwarding.
+    KeyPassed { key: NativeKey, mods: NativeMods, pressed: bool, xkb: Option<[u32; 3]> },
     FocusChanged(bool), CloseRequested, Expose, OutboundDrag(crate::dnd::OutboundDragEvent),
 }
 
@@ -418,7 +421,7 @@ mod linux {
         xdnd: [c_ulong; 10], xdnd_src: c_ulong, xdnd_has_uri: bool, file_drops: Vec<crate::dnd::InboundDropEvent>, pub(super) cur_cursor: c_ulong, last_cursor: Option<NativeCursor>,
         last_input_time: u32, last_press: Option<matari_audio_drag_and_drop::X11PointerEvent>,
         x11rb_conn: Option<Box<x11rb::rust_connection::RustConnection>>, outbound_drag: Option<matari_audio_drag_and_drop::X11Session>,
-        disconnected: bool, close_pending: bool,
+        disconnected: bool, close_pending: bool, keys: crate::keys::KeyGate,
         pending: unsafe extern "C" fn(Ptr) -> c_int, next_event: unsafe extern "C" fn(Ptr, Ptr) -> c_int,
         create_image: unsafe extern "C" fn(Ptr, Ptr, c_uint, c_int, c_int, *mut c_char, c_uint, c_uint, c_int, c_int) -> *mut XImage,
         put_image: unsafe extern "C" fn(Ptr, c_ulong, Ptr, *mut XImage, c_int, c_int, c_int, c_int, c_uint, c_uint) -> c_int,
@@ -639,6 +642,7 @@ mod linux {
                 atom_strut_partial, atom_strut, dock_options, dock_reserved, granted_backdrop: crate::Backdrop::Opaque, dock_monitor_rect, dock_root_size, pending_dock_resize: None,
                 xdnd, xdnd_src: 0, xdnd_has_uri: false, file_drops: Vec::new(), cur_cursor: 0, last_cursor: None,
                 last_input_time: 0, last_press: None, x11rb_conn: None, outbound_drag: None, disconnected: false, close_pending: false,
+                keys: crate::keys::KeyGate::default(),
                 pending, next_event, create_image, put_image, flush, resize_win, move_resize_win, map_win, unmap_win, free_gc, destroy_win, close_dpy, connection_number, get_attrs,
                 lookup_string, set_input_focus, set_error_handler, sync, set_sel_owner, get_sel_owner, convert_sel, change_prop, delete_prop,
                 get_win_prop, xfree, send_event, check_typed_win_event, keysym_to_keycode, rm_string, translate_coords,
@@ -906,6 +910,22 @@ mod linux {
             unsafe { se(self.dpy, self.parent, 0, if pressed { 1 } else { 2 }, (&mut ev as *mut XKeyEvent).cast()); if let Some(xsync) = self.sync { xsync(self.dpy, 0); } else { (self.flush)(self.dpy); } }
             if let (Some(seh), Some(p)) = (self.set_error_handler, prev) { unsafe { seh(p) }; }
         }
+        pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
+            self.keys.set(claims, self.parent != 0 && self.parent != self.root_win);
+        }
+        /// Re-sends a key event the editor does not keep to the host's window, unchanged but for its target.
+        fn forward_raw_key(&mut self, ev: &XEventBuf) {
+            let Some(se) = self.send_event else { return; };
+            if self.parent == 0 { return; }
+            // SAFETY: `ev` holds a KeyPress or KeyRelease, whose layout is `XKeyEvent`.
+            let mut key = unsafe { std::ptr::read((ev as *const XEventBuf).cast::<XKeyEvent>()) };
+            (key.window, key.subwindow, key.send_event) = (self.parent, 0, 1);
+            let mask = if key.ev_type == 2 { 1 } else { 2 };
+            let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = self.set_error_handler.map(|seh| unsafe { seh(Some(x11_ignore_error)) });
+            unsafe { se(self.dpy, self.parent, 1, mask, (&mut key as *mut XKeyEvent).cast()); (self.flush)(self.dpy); }
+            if let (Some(seh), Some(p)) = (self.set_error_handler, prev) { unsafe { seh(p) }; }
+        }
         pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
             if let Some(f) = self.set_input_focus {
                 let target = if focused { self.win } else if self.parent != 0 { self.parent } else { return; };
@@ -1108,7 +1128,10 @@ mod linux {
                         let n = self.lookup_string.map_or(0, |f| unsafe { f((&mut ev as *mut XEventBuf).cast(), buf.as_mut_ptr().cast(), buf.len() as c_int, &mut ks, null_mut()) });
                         let text: String = std::str::from_utf8(&buf[..n.max(0) as usize]).unwrap_or("").chars().filter(|c| !c.is_control()).collect();
                         let key = x11_keysym(ks, &text);
-                        if ev_type == 2 { out.push(NativeEvent::KeyDown { key, text, mods }); } else { out.push(NativeEvent::KeyUp { key, mods }); }
+                        if !self.keys.admit(key, &text, mods, ev_type == 2) {
+                            self.forward_raw_key(&ev);
+                            out.push(NativeEvent::KeyPassed { key, mods, pressed: ev_type == 2, xkb: None });
+                        } else if ev_type == 2 { out.push(NativeEvent::KeyDown { key, text, mods }); } else { out.push(NativeEvent::KeyUp { key, mods }); }
                     }
                     4 => {
                         let btn_ev = unsafe { &*(&ev as *const XEventBuf).cast::<super::dnd_outbound::XButtonEvent>() };
@@ -1304,6 +1327,8 @@ mod linux {
         last_time: u32,
         pub(super) outbound_sources: Vec<*mut super::dnd_outbound::WlOutboundSource>,
         events: Vec<NativeEvent>,
+        pub(super) keys: crate::keys::KeyGate,
+        raw_mods: u32,
     }
 
     impl WlInputState {
@@ -1320,6 +1345,7 @@ mod linux {
                 pointer: null_mut(), keyboard: null_mut(), seat_ver: 5, ptr_on_self: true, kb_on_self: false,
                 px: 0.0, py: 0.0, scale: 1.0, pending_preferred_scale: None, mods: NativeMods::default(),
                 last_serial: 0, last_press_serial: 0, last_time: 0, outbound_sources: Vec::new(), events: Vec::new(),
+                    keys: crate::keys::KeyGate::default(), raw_mods: 0,
             }
         }
         pub(super) fn record_pointer_button(&mut self, serial: u32, time: u32, state: u32) {
@@ -1409,11 +1435,17 @@ mod linux {
         if !st.kb_on_self { return; }
         (st.last_serial, st.last_time) = (serial, time);
         let (k, text) = st.keymap.as_ref().map_or_else(|| evdev_key(key, st.mods.shift), |keymap| keymap.key(key));
+        if !st.keys.admit(k, &text, st.mods, state == 1) {
+            let sym = st.keymap.as_ref().map_or(0, |keymap| keymap.sym(key));
+            st.events.push(NativeEvent::KeyPassed { key: k, mods: st.mods, pressed: state == 1, xkb: Some([key.saturating_add(8), sym, st.raw_mods]) });
+            return;
+        }
         if state == 1 { st.events.push(NativeEvent::KeyDown { key: k, text, mods: st.mods }); }
         else { st.events.push(NativeEvent::KeyUp { key: k, mods: st.mods }); }
     }
     unsafe extern "C" fn wl_kb_mods(d: Ptr, _: Ptr, _: u32, dep: u32, lat: u32, locked: u32, group: u32) {
         if d.is_null() { return; }; let st = unsafe { &mut *d.cast::<WlInputState>() };
+        st.raw_mods = dep | lat | locked;
         st.mods = if let Some(keymap) = &mut st.keymap { keymap.update(dep, lat, locked, group) } else { x11_mods((dep | lat) as i32) };
     }
     unsafe extern "C" fn wl_kb_repeat(_: Ptr, _: Ptr, _: i32, _: i32) {}
@@ -1840,6 +1872,10 @@ mod linux {
         pub(super) fn open_with_options(parent_dpy: Option<usize>, parent_surf: usize, w: u32, h: u32, title: &str, options: &super::WindowOpenOptions) -> Result<Self, WindowError> {
             Self::open_inner(parent_dpy, parent_surf, None, w, h, title, options)
         }
+        pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
+            let hosted = self.is_nested || !self.subsurface.is_null() || !self.clap_embedded.is_null();
+            if !self.input.is_null() { unsafe { (*self.input).keys.set(claims, hosted) }; }
+        }
         pub(super) fn open_nested(socket: c_int, token: &str, w: u32, h: u32, title: &str) -> Result<Self, WindowError> {
             if socket < 0 { return Err(WindowError::WindowCreateFailed); }
             Self::open_inner(None, 0, Some((socket, token)), w, h, title, &super::WindowOpenOptions::default())
@@ -1999,6 +2035,7 @@ mod linux {
                     pointer: null_mut(), keyboard: null_mut(), seat_ver: reg.seat_ver,
                     ptr_on_self: false, kb_on_self: false, px: 0.0, py: 0.0, scale: win.scale as f32, pending_preferred_scale: None, mods: NativeMods::default(),
                     last_serial: 0, last_press_serial: 0, last_time: 0, outbound_sources: Vec::new(), events: Vec::new(),
+                    keys: crate::keys::KeyGate::default(), raw_mods: 0,
                 }));
                 unsafe {
                     let device = (*win.input).drops.device;
@@ -2686,7 +2723,7 @@ mod win32 {
             WindowsAndMessaging::{
                 AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
                 GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, LoadCursorW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
-                MsgWaitForMultipleObjectsEx, PeekMessageW, QS_ALLINPUT, RegisterClassW, SWP_NOACTIVATE, SetCursor,
+                MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassW, SWP_NOACTIVATE, SetCursor,
                 SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
                 TranslateMessage, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
             },
@@ -2712,6 +2749,31 @@ mod win32 {
         events: Vec<NativeEvent>, file_drops: Vec<crate::dnd::InboundDropEvent>, scale: f64,
         tracking_mouse: bool, captured_mask: u8, last_pos: (f32, f32), lbutton_up_seq: u64,
         high_surrogate: Option<u16>, cursor: Ptr, alive: bool, style: u32, ex_style: u32, min_logical: Option<(u32, u32)>,
+        /// The host window unclaimed keys are posted to.
+        parent: Ptr, keys: crate::keys::KeyGate,
+        /// The last key press went to the host: drop the `WM_CHAR` it made here.
+        skip_char: bool,
+    }
+
+    /// The text a key press will type: the `WM_CHAR` `TranslateMessage` already queued for it.
+    fn pending_char(hwnd: Ptr) -> String {
+        let mut m = MSG::default();
+        if unsafe { PeekMessageW(&mut m, hwnd, 0x0102, 0x0102, 0) } == 0 { return String::new(); }
+        char::from_u32((m.wParam & 0xFFFF) as u32).filter(|c| !c.is_control()).map_or_else(String::new, |c| c.to_string())
+    }
+
+    /// Whether the editor keeps a key message. One it does not keep is posted to
+    /// the host's window, as a JUCE editor does, so the host's accelerators see it.
+    fn admit_key(hwnd: Ptr, st: &mut Win32State, msg: u32, wp: usize, lp: isize) -> bool {
+        let (pressed, key, mods) = (matches!(msg, 0x0100 | 0x0104), win_vk(wp as u32), win_mods());
+        let text = if pressed { pending_char(hwnd) } else { String::new() };
+        let kept = st.keys.admit(key, &text, mods, pressed);
+        if pressed { st.skip_char = !kept; }
+        if !kept {
+            unsafe { PostMessageW(st.parent, msg, wp, lp) };
+            st.events.push(NativeEvent::KeyPassed { key, mods, pressed, xkb: None });
+        }
+        kept
     }
 
     fn scale_for_dpi(dpi: u32) -> f64 { (f64::from(dpi) / 96.0).clamp(1.0, 4.0) }
@@ -2886,15 +2948,16 @@ mod win32 {
             }
             0x020A => { let mods = win_mods(); unsafe { &mut *ptr }.events.push(NativeEvent::Wheel(0.0, f32::from((wp >> 16) as i16) / 120.0, mods)); 0 }
             0x020E => { let mods = win_mods(); unsafe { &mut *ptr }.events.push(NativeEvent::Wheel(f32::from((wp >> 16) as i16) / 120.0, 0.0, mods)); 0 }
-            0x0100 => { let mods = win_mods(); unsafe { &mut *ptr }.events.push(NativeEvent::KeyDown { key: win_vk(wp as u32), text: String::new(), mods }); 0 }
-            0x0104 => {
-                let mods = win_mods();
-                unsafe { &mut *ptr }.events.push(NativeEvent::KeyDown { key: win_vk(wp as u32), text: String::new(), mods });
-                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            0x0100 | 0x0104 => {
+                let st = unsafe { &mut *ptr };
+                if !admit_key(hwnd, st, msg, wp, lp) { return 0; }
+                st.events.push(NativeEvent::KeyDown { key: win_vk(wp as u32), text: String::new(), mods: win_mods() });
+                if msg == 0x0104 { unsafe { DefWindowProcW(hwnd, msg, wp, lp) } } else { 0 }
             }
             0x0102 => {
                 let code = (wp & 0xFFFF) as u16;
                 let st = unsafe { &mut *ptr };
+                if std::mem::take(&mut st.skip_char) { return 0; }
                 let ch_opt = if (0xD800..=0xDBFF).contains(&code) {
                     st.high_surrogate = Some(code);
                     None
@@ -2914,11 +2977,11 @@ mod win32 {
                 }
                 0
             }
-            0x0101 => { let mods = win_mods(); unsafe { &mut *ptr }.events.push(NativeEvent::KeyUp { key: win_vk(wp as u32), mods }); 0 }
-            0x0105 => {
-                let mods = win_mods();
-                unsafe { &mut *ptr }.events.push(NativeEvent::KeyUp { key: win_vk(wp as u32), mods });
-                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            0x0101 | 0x0105 => {
+                let st = unsafe { &mut *ptr };
+                if !admit_key(hwnd, st, msg, wp, lp) { return 0; }
+                st.events.push(NativeEvent::KeyUp { key: win_vk(wp as u32), mods: win_mods() });
+                if msg == 0x0105 { unsafe { DefWindowProcW(hwnd, msg, wp, lp) } } else { 0 }
             }
             0x0007 => { unsafe { &mut *ptr }.events.push(NativeEvent::FocusChanged(true)); 0 }
             0x0008 => { let st = unsafe { &mut *ptr }; st.high_surrogate = None; st.events.push(NativeEvent::FocusChanged(false)); 0 }
@@ -3037,7 +3100,8 @@ mod win32 {
             let cursor = unsafe { LoadCursorW(null_mut(), 32512 as *const u16) };
             let state = Box::into_raw(Box::new(Win32State { events: Vec::new(), file_drops: Vec::new(), scale,
                 tracking_mouse: false, captured_mask: 0, last_pos: (0.0, 0.0), lbutton_up_seq: 0,
-                high_surrogate: None, cursor, alive: true, style, ex_style, min_logical }));
+                high_surrogate: None, cursor, alive: true, style, ex_style, min_logical,
+                parent, keys: crate::keys::KeyGate::default(), skip_char: false }));
             unsafe { SetWindowLongPtrW(hwnd, -21, state as isize); DragAcceptFiles(hwnd, 1); }
             Self { hinstance, hwnd, parent, state, wake, bgra: Vec::new(), dock_options: None, dock_reserved: false, granted_backdrop: crate::Backdrop::Opaque }
         }
@@ -3114,6 +3178,9 @@ mod win32 {
             child.granted_backdrop = granted;
             unsafe { ShowWindow(hwnd, if req.focus { 5 } else { 4 }); }
             Ok((child, granted))
+        }
+        pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
+            if unsafe { (*self.state).alive } { unsafe { (*self.state).keys.set(claims, !self.parent.is_null()) }; }
         }
         pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
             if !unsafe { (*self.state).alive } { return; }
@@ -3387,6 +3454,7 @@ mod macos {
     struct AppKitEventQueue {
         events: Vec<NativeEvent>, drops: Vec<InboundDropEvent>, scale: f64, dragging: bool, family: usize, cursor: NativeCursor,
         drag_event: super::dnd_outbound::RetainedEventSlot<Ptr>, last_pos: (f32, f32),
+        keys: crate::keys::KeyGate,
     }
     fn replace_drag_event(q: &mut AppKitEventQueue, ev: Ptr) {
         let next = (!ev.is_null()).then_some(ev);
@@ -3570,13 +3638,24 @@ mod macos {
             valid
         }).unwrap_or(false))
     }
-    unsafe extern "C" fn key_down_imp(v: Ptr, _: Ptr, ev: Ptr) {
+    /// Whether the editor keeps a key; one it does not keep goes up the responder chain to the host.
+    unsafe fn admit_key(v: Ptr, cmd: Ptr, ev: Ptr, pressed: bool) -> Option<(NativeKey, String, NativeMods)> {
         let (code, text) = (unsafe { m_short(ev, sel(b"keyCode\0")) }, ns_event_chars(ev));
-        push_view_event(v, NativeEvent::KeyDown { key: ns_key(code, &text), text, mods: ns_mods(ev) });
+        let (key, mods) = (ns_key(code, &text), ns_mods(ev));
+        if with_view(v, |q| q.keys.admit(key, &text, mods, pressed)).unwrap_or(true) { return Some((key, text, mods)); }
+        push_view_event(v, NativeEvent::KeyPassed { key, mods, pressed, xkb: None });
+        unsafe {
+            let sup = ObjcSuper { receiver: v, class: class(c"NSView") };
+            let send: unsafe extern "C" fn(*const ObjcSuper, Ptr, Ptr) = std::mem::transmute(objc_msgSendSuper as *const ());
+            send(&sup, cmd, ev);
+        }
+        None
     }
-    unsafe extern "C" fn key_up_imp(v: Ptr, _: Ptr, ev: Ptr) {
-        let (code, text) = (unsafe { m_short(ev, sel(b"keyCode\0")) }, ns_event_chars(ev));
-        push_view_event(v, NativeEvent::KeyUp { key: ns_key(code, &text), mods: ns_mods(ev) });
+    unsafe extern "C" fn key_down_imp(v: Ptr, cmd: Ptr, ev: Ptr) {
+        if let Some((key, text, mods)) = unsafe { admit_key(v, cmd, ev, true) } { push_view_event(v, NativeEvent::KeyDown { key, text, mods }); }
+    }
+    unsafe extern "C" fn key_up_imp(v: Ptr, cmd: Ptr, ev: Ptr) {
+        if let Some((key, _, mods)) = unsafe { admit_key(v, cmd, ev, false) } { push_view_event(v, NativeEvent::KeyUp { key, mods }); }
     }
     unsafe extern "C" fn release_rgba_box(_: Ptr, data: *const c_void, size: usize) {
         if !data.is_null() { unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(data as *mut u8, size))); } }
@@ -3635,6 +3714,7 @@ mod macos {
         VIEWS.with_borrow_mut(|views| views.insert(view as usize, AppKitEventQueue {
             events: Vec::new(), drops: Vec::new(), scale, dragging: false, family, cursor: NativeCursor::Default,
             drag_event: super::dnd_outbound::RetainedEventSlot::new(), last_pos: (0.0, 0.0),
+            keys: crate::keys::KeyGate::default(),
         }));
         unsafe {
             mu(view, sel(b"setAutoresizingMask:\0"), 2 | 16);
@@ -3857,6 +3937,10 @@ mod macos {
         }
         pub(super) fn raw_surface_handle(&self) -> Option<RawSurfaceHandle> {
             if self.view.is_null() { None } else { Some(RawSurfaceHandle::Metal { ns_view: self.view as usize }) }
+        }
+        pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
+            let hosted = !self.parent.is_null();
+            with_view(self.view, |q| q.keys.set(claims, hosted));
         }
         pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
             unsafe {
@@ -4364,6 +4448,17 @@ impl NativeWindow {
     pub fn refresh_hz(&self) -> f64 { match &self.backend { #[cfg(target_os = "linux")] Backend::X11(w) => w.refresh_hz(), _ => 60.0 } }
     #[allow(unused_variables)]
     pub fn forward_key_to_parent(&mut self, key: NativeKey, mods: NativeMods, pressed: bool) { match &mut self.backend { #[cfg(target_os = "linux")] Backend::X11(w) => w.forward_key_to_parent(key, mods, pressed), _ => {} } }
+    /// Publishes the keys the editor keeps; the window passes every other key to the host as it arrives.
+    #[allow(unused_variables)]
+    pub fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
+        match &mut self.backend {
+            Backend::Headless(_) => {}
+            #[cfg(target_os = "linux")] Backend::X11(w) => w.set_key_claims(claims),
+            #[cfg(target_os = "linux")] Backend::Wayland(w) => w.set_key_claims(claims),
+            #[cfg(target_os = "windows")] Backend::Win32(w) => w.set_key_claims(claims),
+            #[cfg(target_os = "macos")] Backend::AppKit(w) => w.set_key_claims(claims),
+        }
+    }
     #[allow(unused_variables)]
     pub fn set_keyboard_focus(&mut self, focused: bool) {
         match &mut self.backend {
