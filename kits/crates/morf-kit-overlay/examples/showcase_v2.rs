@@ -1,4 +1,4 @@
-//! Renders the 2x HiDPI MORF Kit v2 3-Family Design System Showcase (`Smooth`, `Kontra`, `Kurv`)
+//! Renders the 2x HiDPI MORF Kit v2 3-Family Design System Showcase (`Studio`, `Graphite`, `Obsidian`)
 //! plus bottom data-visualization strip (silky bilinear `256x96` Magma spectrogram, waveform,
 //! filter curve, stereo meter + dB scale + bars) to a raw RGBA buffer (and converts to PNG).
 
@@ -15,8 +15,8 @@ use morf_kit_controls::{
     segmented, slider, stepped, toggle, vslider, wedge,
 };
 use morf_kit_data::{
-    Ballistics, Heat, Scroll, Span, bars, curve_filled, db_scale, heat_ramp_ghost, heatmap, meter,
-    stereo, waveform,
+    Ballistics, Heat, Scroll, Span, bars, curve_filled, db_scale, heat_ramp_obsidian, heatmap,
+    meter, stereo, waveform,
 };
 use morf_kit_entry::{EntryOpts, entry, param_field};
 use morf_kit_overlay::select;
@@ -215,7 +215,7 @@ fn build_sliders_card(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
         ..FaderStyle::default()
     };
 
-    if t.family() == Family::Kontra {
+    if t.family() == Family::Graphite {
         let mut w_master = Ranged::new(id("w_master"), &mut st.vlevel, 0.0..=100.0)
             .name("MASTER")
             .default(50.0);
@@ -402,7 +402,7 @@ fn build_shared_card(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
         Tone::Surface,
         [
             section_head(t, "TOKEN CHROME · BUTTONS / TOGGLES / SELECT / ENTRY"),
-            if t.family() == Family::Kontra {
+            if t.family() == Family::Graphite {
                 row([
                     button(ui, t, id("b1"), "Edit All Groups")
                         .label("Edit All")
@@ -443,7 +443,7 @@ fn build_shared_card(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
             }
             .gap(6.0)
             .align(Align::Center),
-            if t.family() == Family::Kontra {
+            if t.family() == Family::Graphite {
                 row([
                     toggle(ui, t, &mut sw_latch)
                         .label("S")
@@ -574,11 +574,11 @@ fn family_column(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
     let mut accent_chip = row([ink_text(
         t,
         if t.chrome.gradient_accent {
-            "GHOST · 0PX"
+            "OBSIDIAN · 0PX"
         } else if t.radius.control == 0.0 {
             "FLAT · 0PX"
         } else {
-            "SOOTHE3 · PILL"
+            "STUDIO · PILL"
         },
         Type::Micro,
         Face::Mono,
@@ -636,7 +636,7 @@ fn data_strip(t: &Tokens, heat: &Heat, spans: &Arc<[Span]>, pts: &Arc<[(f32, f32
                 t.tone(Tone::Dim),
             ),
         ]),
-        row([heatmap(t, heat).ramp(heat_ramp_ghost()).el()])
+        row([heatmap(t, heat).ramp(heat_ramp_obsidian()).el()])
             .grow(1.0)
             .basis(0.0)
             .w(Len::Fill)
@@ -754,8 +754,8 @@ fn write_raw(path: &str, px: &morf::prelude::Pixmap) {
     println!("Rendered {pw}x{ph} -> {path}");
 }
 
-fn render_ghost_zoom(out_raw: &str, hovered: bool, faces: &Faces) {
-    let mut t = family_tokens(Family::Kurv, faces);
+fn render_obsidian_zoom(out_raw: &str, hovered: bool, faces: &Faces) {
+    let mut t = family_tokens(Family::Obsidian, faces);
     t.size.knob = 120.0;
     let mut val = 72.0f32;
     let mut bench = Bench::new((180.0, 200.0));
@@ -783,20 +783,20 @@ fn render_ghost_zoom(out_raw: &str, hovered: bool, faces: &Faces) {
 fn render_single_family(out_raw: &str, family: Family, faces: &Faces) {
     let t = family_tokens(family, faces);
     let mut st = match family {
-        Family::Smooth => FamilyState::new(
-            "sm",
-            "SMOOTH",
+        Family::Studio => FamilyState::new(
+            "st",
+            "STUDIO",
             "Graphite · Floating Wedge Arcs · Pill Chrome",
         ),
-        Family::Kontra => FamilyState {
+        Family::Graphite => FamilyState {
             vlevel: 50.0,
             fader_v: 83.3,
             cutoff: 83.3,
-            ..FamilyState::new("ko", "KONTRA", "Achromatic Graphite · Flat 0px · No Orange")
+            ..FamilyState::new("gr", "GRAPHITE", "Achromatic Graphite · Flat 0px · Clean")
         },
-        Family::Kurv => FamilyState::new(
-            "ku",
-            "KURV · GHOST",
+        Family::Obsidian => FamilyState::new(
+            "ob",
+            "OBSIDIAN",
             "Hollow Donut · Conic & Linear Gradients · 0px",
         ),
     };
@@ -819,33 +819,33 @@ fn main() {
     let faces = studio_faces(&assets);
     if args.len() == 2 && args[0].starts_with("--") {
         match args[0].as_str() {
-            "--ghost-idle" => return render_ghost_zoom(&args[1], false, &faces),
-            "--ghost-hover" => return render_ghost_zoom(&args[1], true, &faces),
-            "--smooth-family" => return render_single_family(&args[1], Family::Smooth, &faces),
-            "--kontra-family" => return render_single_family(&args[1], Family::Kontra, &faces),
+            "--obsidian-idle" => return render_obsidian_zoom(&args[1], false, &faces),
+            "--obsidian-hover" => return render_obsidian_zoom(&args[1], true, &faces),
+            "--studio-family" => return render_single_family(&args[1], Family::Studio, &faces),
+            "--graphite-family" => return render_single_family(&args[1], Family::Graphite, &faces),
             other => panic!("unknown flag {other}"),
         }
     }
     let out_raw = args.first().expect("pass output raw path");
 
-    let t_smooth = family_tokens(Family::Smooth, &faces);
-    let t_kontra = family_tokens(Family::Kontra, &faces);
-    let t_kurv = family_tokens(Family::Kurv, &faces);
+    let t_studio = family_tokens(Family::Studio, &faces);
+    let t_graphite = family_tokens(Family::Graphite, &faces);
+    let t_obsidian = family_tokens(Family::Obsidian, &faces);
 
-    let mut st_smooth = FamilyState::new(
-        "sm",
-        "SMOOTH",
+    let mut st_studio = FamilyState::new(
+        "st",
+        "STUDIO",
         "Graphite · Floating Wedge Arcs · Pill Chrome",
     );
-    let mut st_kontra = FamilyState {
+    let mut st_graphite = FamilyState {
         vlevel: 50.0,
         fader_v: 83.3,
         cutoff: 83.3,
-        ..FamilyState::new("ko", "KONTRA", "Achromatic Graphite · Flat 0px · No Orange")
+        ..FamilyState::new("gr", "GRAPHITE", "Achromatic Graphite · Flat 0px · Clean")
     };
-    let mut st_kurv = FamilyState::new(
-        "ku",
-        "KURV · GHOST",
+    let mut st_obsidian = FamilyState::new(
+        "ob",
+        "OBSIDIAN",
         "Hollow Donut · Conic & Linear Gradients · 0px",
     );
 
@@ -858,26 +858,26 @@ fn main() {
     let mut build = |ui: &mut Ui| {
         let header = row([
             ink_text(
-                &t_kurv,
+                &t_obsidian,
                 "MORF KIT v2",
                 Type::Title,
                 Face::Brand,
-                t_kurv.tone(Tone::Ink),
+                t_obsidian.tone(Tone::Ink),
             ),
             ink_text(
-                &t_kurv,
+                &t_obsidian,
                 "DESIGN SYSTEM SHOWCASE",
                 Type::Label,
                 Face::Head,
-                t_kurv.tone(Tone::Accent),
+                t_obsidian.tone(Tone::Accent),
             ),
             spacer(),
             ink_text(
-                &t_kurv,
+                &t_obsidian,
                 "3 STUDIO FAMILIES · UNIFIED POLARITY + MODULATION · TOKEN CHROME · BILINEAR SPECTROGRAM",
                 Type::Micro,
                 Face::Mono,
-                t_kurv.tone(Tone::Dim),
+                t_obsidian.tone(Tone::Dim),
             ),
         ])
         .gap(12.0)
@@ -886,36 +886,39 @@ fn main() {
         .h(26.0);
 
         let families = row([
-            family_column(ui, &t_smooth, &mut st_smooth),
-            family_column(ui, &t_kontra, &mut st_kontra),
-            family_column(ui, &t_kurv, &mut st_kurv),
+            family_column(ui, &t_studio, &mut st_studio),
+            family_column(ui, &t_graphite, &mut st_graphite),
+            family_column(ui, &t_obsidian, &mut st_obsidian),
         ])
         .gap(14.0)
         .align(Align::Stretch);
 
-        col([header, families, data_strip(&t_kurv, &heat, &spans, &pts)])
-            .gap(14.0)
-            .pad(20.0)
-            .align(Align::Stretch)
-            .w(Len::Fill)
-            .h(Len::Fill)
-            .fill(Color::from_hex(0x0B0C12))
+        col([
+            header,
+            families,
+            data_strip(&t_obsidian, &heat, &spans, &pts),
+        ])
+        .pad(20.0)
+        .align(Align::Stretch)
+        .w(Len::Fill)
+        .h(Len::Fill)
+        .fill(Color::from_hex(0x0B0C12))
     };
 
-    // Frame 1: lay out, then click KURV's select trigger so its dropdown popup opens cleanly!
+    // Frame 1: lay out, then click Obsidian's select trigger so its dropdown popup opens cleanly!
     bench.frame(Default::default(), &mut build);
-    let kurv_sel = bench.rect("ku_sel");
-    bench.click(centre(kurv_sel), &mut build);
+    let ob_sel = bench.rect("ob_sel");
+    bench.click(centre(ob_sel), &mut build);
     bench.frame(Default::default(), &mut build);
 
-    let popup = bench.rect("ku_sel:menu");
+    let popup = bench.rect("ob_sel:menu");
     assert!(
-        popup.w >= kurv_sel.w - 0.5 && popup.w < w * 0.5,
-        "showcase popup width check failed: popup={popup:?}, trigger={kurv_sel:?}"
+        popup.w >= ob_sel.w - 0.5 && popup.w < w * 0.5,
+        "showcase popup width check failed: popup={popup:?}, trigger={ob_sel:?}"
     );
     println!(
-        "Opened KURV select: trigger=({:.1}x{:.1}) popup=({:.1}x{:.1} at {:.1},{:.1})",
-        kurv_sel.w, kurv_sel.h, popup.w, popup.h, popup.x, popup.y
+        "Opened Obsidian select: trigger=({:.1}x{:.1}) popup=({:.1}x{:.1} at {:.1},{:.1})",
+        ob_sel.w, ob_sel.h, popup.w, popup.h, popup.x, popup.y
     );
 
     write_raw(out_raw, &bench.render(2.0));

@@ -155,25 +155,25 @@ fn polarity_and_mod_span_algebraic_laws() {
     ));
 
     // 3 studio families have distinct identities and chrome invariants.
-    let (sm, ko, ku) = (Tokens::smooth(), Tokens::kontra(), Tokens::kurv());
+    let (st, gr, ob) = (Tokens::studio(), Tokens::graphite(), Tokens::obsidian());
     assert_eq!(
-        (sm.family(), ko.family(), ku.family()),
-        (Family::Smooth, Family::Kontra, Family::Kurv)
+        (st.family(), gr.family(), ob.family()),
+        (Family::Studio, Family::Graphite, Family::Obsidian)
     );
-    assert!(sm.radius.control > 0.0 && sm.radius.panel > 0.0);
+    assert!(st.radius.control > 0.0 && st.radius.panel > 0.0);
     assert_eq!(
         (
-            ko.radius.control,
-            ko.radius.panel,
-            ko.chrome.gradient_accent
+            gr.radius.control,
+            gr.radius.panel,
+            gr.chrome.gradient_accent
         ),
         (0.0, 0.0, false)
     );
     assert_eq!(
         (
-            ku.radius.control,
-            ku.radius.panel,
-            ku.chrome.gradient_accent
+            ob.radius.control,
+            ob.radius.panel,
+            ob.chrome.gradient_accent
         ),
         (0.0, 0.0, true)
     );

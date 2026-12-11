@@ -32,7 +32,7 @@ fn srgb8(c: Color) -> [u8; 3] {
 }
 
 /// MORF 1 (`morf-style` 0.4.2) printed these: each role over the palette's surface, as sRGB8.
-/// The objekt palette is `NEUTRAL` with neutral `Pigment(65, 0.02)` and primary
+/// The warm-amber palette is `NEUTRAL` with neutral `Pigment(65, 0.02)` and primary
 /// `Pigment(65, 0.13)`.
 const MORF1: &[(&str, Role, [u8; 3], [u8; 3])] = &[
     ("Level(-12)", Role::Level(-12), [0, 0, 0], [0, 0, 0]),
@@ -54,10 +54,10 @@ const MORF1: &[(&str, Role, [u8; 3], [u8; 3])] = &[
 
 #[test]
 fn role_colours_match_morf1() {
-    let mut objekt = Palette::NEUTRAL;
-    objekt.neutral = Pigment::new(65.0, 0.02);
-    objekt.primary = Pigment::new(65.0, 0.13);
-    for (which, p) in [(0, Palette::NEUTRAL), (1, objekt)] {
+    let mut warm_amber = Palette::NEUTRAL;
+    warm_amber.neutral = Pigment::new(65.0, 0.02);
+    warm_amber.primary = Pigment::new(65.0, 0.13);
+    for (which, p) in [(0, Palette::NEUTRAL), (1, warm_amber)] {
         for &(name, role, neutral, obj) in MORF1 {
             let want = if which == 0 { neutral } else { obj };
             let got = srgb8(p.color(role, p.surface()));
@@ -81,7 +81,7 @@ fn role_colours_match_morf1() {
 
 #[test]
 fn ink_reads_on_what_it_sits_on() {
-    // MORF 1 printed ink over the objekt primary as the dark ground, [33, 25, 17].
+    // MORF 1 printed ink over the warm-amber primary as the dark ground, [33, 25, 17].
     let mut p = Palette::NEUTRAL;
     p.neutral = Pigment::new(65.0, 0.02);
     p.primary = Pigment::new(65.0, 0.13);
@@ -527,7 +527,7 @@ fn ring3_vello_capture_payload_walk_curve_and_host_compat() {
     ctx.render(&mut pix, &mut res);
     assert_eq!(pix.take_rgba8(vello::peniko::ImageAlphaType::Alpha), rgba);
 
-    // 3. Bézier curve math (asymmetry-rider).
+    // 3. Bézier curve math.
     let mut curve = Curve::linear();
     assert!((curve.evaluate(0.5) - 0.5).abs() < 1e-4);
     let idx = curve
@@ -584,7 +584,7 @@ fn ring4_classic_look_and_host_compat_oracle() {
         PointerInput, Size, Spring, Ui, UiExt, meter, row, stack,
     };
 
-    // 1. Premultiplied OKLCH mix matches CSS Color 4 / MORF 1 (asymmetry-rider west handle).
+    // 1. Premultiplied OKLCH mix matches CSS Color 4 / MORF 1.
     let disc = Color::oklch(0.19, 0.014, 265.0);
     let col = Color::oklch(0.94, 0.006, 265.0).with_alpha(0.7);
     let mixed = disc.classic_mix(col, 0.12);
@@ -595,7 +595,7 @@ fn ring4_classic_look_and_host_compat_oracle() {
     );
     assert!((mixed.0.a - 0.964).abs() < 1e-4);
 
-    // 2. Classic Meter defaults to horizontal 4px bar (volt) and Draw::stroke supports Cap::Round + tag.
+    // 2. Classic Meter defaults to horizontal 4px bar and Draw::stroke supports Cap::Round + tag.
     let mut ui = Ui::default();
     let m_el = meter(&mut ui, "m", 0.5).into_el();
     assert_eq!(m_el.height, morf::prelude::Len::Px(4.0));
@@ -609,7 +609,7 @@ fn ring4_classic_look_and_host_compat_oracle() {
     );
     let _ = stroke.tag("cap-check");
 
-    // 3. Spring::to_native seeds at target so first-frame tween_with starts settled (pitch-tracker Hive).
+    // 3. Spring::to_native seeds at target so first-frame tween_with starts settled.
     let settled = ui.classic_tween_with("reveal-0", 1.0, Spring::new(0.16, 1.0));
     assert!(
         (settled - 1.0).abs() < 1e-4,
@@ -643,7 +643,7 @@ fn ring4_classic_look_and_host_compat_oracle() {
     };
     assert!(owned.surface("box").is_some());
 
-    // 5. Real native window handle types exist (not stubs) for kurv/pitch-tracker host mappings.
+    // 5. Real native window handle types exist (not stubs) for host mappings.
     let _: fn(&baseview::Window) -> bool = baseview::Window::is_open;
     let _: fn(&wayland::FloatingWindow) -> ((u32, u32), f64) = wayland::FloatingWindow::size;
 }

@@ -23,10 +23,10 @@ impl Clipboard for MemClip {
 #[test]
 fn all_five_studio_widgets_work_end_to_end() {
     let (mut cb, mut ti) = (MemClip(None), TextInput::with_text("", false, 16));
-    for c in "Kurv".chars() {
+    for c in "Morf".chars() {
         ti.handle_key(Key::Char(c), Modifiers::default(), &mut cb);
     }
-    assert_eq!(ti.text(), "Kurv");
+    assert_eq!(ti.text(), "Morf");
     assert!(ti.handle_key(Key::Char('z'), Modifiers { ctrl_or_cmd: true, ..Default::default() }, &mut cb));
     assert_eq!(ti.text(), "");
 
@@ -61,7 +61,7 @@ fn all_five_studio_widgets_work_end_to_end() {
 
 #[test]
 fn text_input_reopen_long_text_scrolls_to_caret() {
-    let (mut cb, saved) = (MemClip(None), "MatariAudio_KONTRA_MasterBus_Preset_042");
+    let (mut cb, saved) = (MemClip(None), "MatariAudio_Studio_MasterBus_Preset_042");
     let mut ti = TextInput::with_text(saved, false, 16);
     assert!(ti.scroll_x() > 0.0, "reopening with long text must scroll caret into view");
     ti.handle_key(Key::Home, Modifiers::default(), &mut cb);
@@ -77,21 +77,21 @@ fn text_input_keys_cut_redo_delete_home_end_enter_escape() {
     let (ctrl, shift, mut ti) = (
         Modifiers { ctrl_or_cmd: true, ..Default::default() },
         Modifiers { shift: true, ..Default::default() },
-        TextInput::with_text("KONTRA", false, 16),
+        TextInput::with_text("STUDIO", false, 16),
     );
     assert!(ti.handle_key(Key::Home, Modifiers::default(), &mut cb) && ti.handle_key(Key::Delete, Modifiers::default(), &mut cb));
-    assert_eq!(ti.text(), "ONTRA");
+    assert_eq!(ti.text(), "TUDIO");
     assert!(ti.handle_key(Key::End, shift, &mut cb));
-    assert_eq!(ti.selected_text(), "ONTRA");
+    assert_eq!(ti.selected_text(), "TUDIO");
     assert!(ti.handle_key(Key::Char('x'), ctrl, &mut cb));
-    assert_eq!((ti.text(), cb.get_text().as_deref()), ("", Some("ONTRA")));
-    assert!(ti.handle_key(Key::Char('z'), ctrl, &mut cb) && ti.text() == "ONTRA");
+    assert_eq!((ti.text(), cb.get_text().as_deref()), ("", Some("TUDIO")));
+    assert!(ti.handle_key(Key::Char('z'), ctrl, &mut cb) && ti.text() == "TUDIO");
     assert!(ti.handle_key(Key::Char('y'), ctrl, &mut cb) && ti.text().is_empty());
-    assert!(ti.handle_key(Key::Escape, Modifiers::default(), &mut cb) && ti.text() == "KONTRA");
+    assert!(ti.handle_key(Key::Escape, Modifiers::default(), &mut cb) && ti.text() == "STUDIO");
     ti.insert_str(" v2", EditKind::Typing);
     assert!(ti.handle_key(Key::Enter, Modifiers::default(), &mut cb) && ti.submitted());
     ti.insert_str(" draft", EditKind::Typing);
-    assert!(ti.handle_key(Key::Escape, Modifiers::default(), &mut cb) && ti.text() == "KONTRA v2");
+    assert!(ti.handle_key(Key::Escape, Modifiers::default(), &mut cb) && ti.text() == "STUDIO v2");
 }
 
 #[test]

@@ -5,6 +5,7 @@
 
 pub mod drafting;
 mod response_plot;
+pub mod signal_plot;
 pub use response_plot::{ResponsePlotCanvas, response_plot_canvas};
 
 use std::sync::Arc;
@@ -887,7 +888,7 @@ fn hex_ramp(hexes: &[u32]) -> Vec<ColorStop> {
         .collect()
 }
 
-/// Smooth perceptual Magma spectral ramp (BUFFR-grade dark-indigo -> crimson -> amber -> cream).
+/// Smooth perceptual Magma spectral ramp (dark-indigo -> crimson -> amber -> cream).
 #[must_use]
 pub fn heat_ramp_magma() -> Vec<ColorStop> {
     hex_ramp(&[
@@ -901,9 +902,9 @@ pub fn heat_ramp_viridis() -> Vec<ColorStop> {
     hex_ramp(&[0x0D0B24, 0x242A64, 0x26587C, 0x1F8A7B, 0x62BE5D, 0xF2E54B])
 }
 
-/// Exacoustics Ghost spectral ramp (obsidian -> deep indigo -> electric cyan -> yellow modulation -> hot ice).
+/// Obsidian spectral ramp (obsidian -> deep indigo -> electric cyan -> yellow modulation -> hot ice).
 #[must_use]
-pub fn heat_ramp_ghost() -> Vec<ColorStop> {
+pub fn heat_ramp_obsidian() -> Vec<ColorStop> {
     hex_ramp(&[0x0C0B1A, 0x161B3E, 0x1E467A, 0x3EA0EB, 0xDDD46E, 0xF5F7FF])
 }
 

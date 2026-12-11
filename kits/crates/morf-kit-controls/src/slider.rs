@@ -20,11 +20,11 @@ pub struct SliderStyle {
     pub axis: Axis,
     /// The rail's thickness as a share of the control's cross size.
     pub rail: f32,
-    /// Rounded rail & thumb (`true` for Smooth) vs sharp `0px`-radius bar (`false` for Kontra/Kurv).
+    /// Rounded rail & thumb (`true` for Studio) vs sharp `0px`-radius bar (`false` for Graphite/Obsidian).
     pub round: bool,
-    /// Linear-gradient fill along the active span (`Kurv`) vs flat solid fill (`Smooth`/`Kontra`).
+    /// Linear-gradient fill along the active span (`Obsidian`) vs flat solid fill (`Studio`/`Graphite`).
     pub gradient: bool,
-    /// Crisp bright leading-edge hairline at the active value edge (`Kurv`).
+    /// Crisp bright leading-edge hairline at the active value edge (`Obsidian`).
     pub leading_edge: bool,
     pub fill: Tone,
     pub track: Tone,
@@ -50,9 +50,9 @@ impl SliderStyle {
             .bool(leading_edge)
     }
 
-    /// **Smooth** studio slider: soft rounded recessed rail track + crisp circular/pill thumb.
+    /// **Studio** slider: soft rounded recessed rail track + crisp circular/pill thumb.
     #[must_use]
-    pub const fn smooth() -> Self {
+    pub const fn studio() -> Self {
         Self {
             axis: Axis::Horizontal,
             rail: 0.28,
@@ -65,27 +65,27 @@ impl SliderStyle {
         }
     }
 
-    /// **Kontra** studio slider: purely flat `0px`-radius solid fill bar with crisp hairline edge, no gradient.
+    /// **Graphite** slider: purely flat `0px`-radius solid fill bar with crisp hairline edge, no gradient.
     #[must_use]
-    pub const fn kontra() -> Self {
+    pub const fn graphite() -> Self {
         Self {
             rail: 1.0,
             round: false,
             leading_edge: true,
             track: Tone::Field,
             thumb: None,
-            ..Self::smooth()
+            ..Self::studio()
         }
     }
 
-    /// **Kurv** studio slider: sharp `0px`-radius bar with a linear-gradient active fill and a
+    /// **Obsidian** slider: sharp `0px`-radius bar with a linear-gradient active fill and a
     /// crisp bright leading-edge hairline.
     #[must_use]
-    pub const fn kurv() -> Self {
+    pub const fn obsidian() -> Self {
         Self {
             gradient: true,
             leading_edge: true,
-            ..Self::kontra()
+            ..Self::graphite()
         }
     }
 
@@ -93,22 +93,22 @@ impl SliderStyle {
     #[must_use]
     pub const fn for_family(family: Family) -> Self {
         match family {
-            Family::Smooth => Self::smooth(),
-            Family::Kontra => Self::kontra(),
-            Family::Kurv => Self::kurv(),
+            Family::Studio => Self::studio(),
+            Family::Graphite => Self::graphite(),
+            Family::Obsidian => Self::obsidian(),
         }
     }
 
-    /// A thin rail, the accent fill and an ink thumb (alias for [`Self::smooth`]).
+    /// A thin rail, the accent fill and an ink thumb (alias for [`Self::studio`]).
     #[must_use]
     pub const fn rail() -> Self {
-        Self::smooth()
+        Self::studio()
     }
 
-    /// A full-height bar filled to the value, no thumb (alias for [`Self::kontra`]).
+    /// A full-height bar filled to the value, no thumb (alias for [`Self::graphite`]).
     #[must_use]
     pub const fn bar() -> Self {
-        Self::kontra()
+        Self::graphite()
     }
 
     #[must_use]
@@ -120,7 +120,7 @@ impl SliderStyle {
 
 impl Default for SliderStyle {
     fn default() -> Self {
-        Self::smooth()
+        Self::studio()
     }
 }
 
@@ -947,7 +947,7 @@ fn fill_rect(x: f32, y: f32, w: f32, h: f32) -> Path {
 
 // ------------------------------------------------------------------ wedge --
 
-/// A horizontal right-triangle gain ramp slider (VLC / KONTRA master volume wedge).
+/// A horizontal right-triangle gain ramp slider (master volume wedge).
 /// Press jumps to the pointer x, drag follows, double-click resets to the default, arrows step.
 #[derive(Debug, Clone)]
 pub struct Wedge<'t> {
@@ -1082,7 +1082,7 @@ impl IntoEl for Wedge<'_> {
 
 // ------------------------------------------------------------- pan_wedges --
 
-/// Dual opposing center-out stereo pan triangles (KONTRA mixer panner).
+/// Dual opposing center-out stereo pan triangles (mixer panner).
 /// `v.norm()` is in `0..=1` (`0.5` = center, `0.0` = hard left, `1.0` = hard right).
 #[derive(Debug, Clone)]
 pub struct PanWedges<'t> {
@@ -1227,7 +1227,7 @@ impl IntoEl for PanWedges<'_> {
 // ------------------------------------------------------------ fader_meter --
 
 /// Integrated vertical channel fader riding directly over a recessed dual L/R stereo dB gradient
-/// meter (KONTRA mixer strip): dark-red clip zone → amber 0 dB → lime → studio green, masked
+/// meter (mixer channel strip): dark-red clip zone → amber 0 dB → lime → studio green, masked
 /// above each channel's live peak with a translucent veil, dB scale ticks, and crisp white cap.
 #[derive(Debug, Clone)]
 pub struct FaderMeter<'t> {

@@ -115,7 +115,7 @@ fn sample_fill_with_hole() -> Path {
     p
 }
 
-/// DIFFUSE-style 20-point stroked curve spanning multiple tiles.
+/// 20-point stroked curve spanning multiple tiles.
 fn sample_curve() -> Path {
     let mut curve = Path::new();
     curve.move_to(Point::new(0.0, 40.0));

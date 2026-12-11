@@ -164,7 +164,7 @@ fn heatmap_defaults_to_bilinear_and_perceptual_ramps_are_valid() {
         assert!(ramp.windows(2).all(|w| w[0].offset < w[1].offset));
     }
 
-    let t = Tokens::kurv();
+    let t = Tokens::obsidian();
     let heat = Heat::new(2, 1, Scroll::Columns);
     heat.fill(&[0.0, 1.0]);
     let mut b = Bench::new((120.0, 24.0));

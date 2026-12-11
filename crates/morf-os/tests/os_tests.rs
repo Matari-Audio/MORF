@@ -74,7 +74,7 @@ fn coordinator_enforces_single_outbound_and_tracks_inbound_drops() {
     let (w, h) = DRAG_PREVIEW_SIZE;
     let preview = DragPreview::new(w, h, vec![255; (w * h * 4) as usize]).expect("preview");
     let spec = OutboundDragSpec {
-        data: DropData::Files(vec!["/tmp/buffr_clip.wav".into()]),
+        data: DropData::Files(vec!["/tmp/audio_clip.wav".into()]),
         preview: Some(preview),
         allowed: vec![DropEffect::Copy],
     };

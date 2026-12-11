@@ -142,7 +142,7 @@ pub fn select(
     let hovered = morf_kit::hover(ui, t, id);
     let shown = options.get(*selected).copied().unwrap_or_default();
     let fc = t.chrome.field;
-    let base_fill = if t.family() == Family::Smooth {
+    let base_fill = if t.family() == Family::Studio {
         t.tone(Tone::Well)
     } else {
         t.tone(fc.fill)

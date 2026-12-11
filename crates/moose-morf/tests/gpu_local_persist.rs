@@ -66,7 +66,7 @@ fn local_draws() -> Arc<[Draw]> {
     ring.line_to(Point::new(84.0, 46.0));
     ring.close();
 
-    // 3. 20-point direct Voronoi stroke curve (like storm's Diffuse cards) + gradient paint.
+    // 3. 20-point direct Voronoi stroke curve (72-card vector curve scene) + gradient paint.
     let mut curve = Path::new();
     curve.move_to(Point::new(4.0, 96.0));
     for k in 1..20 {

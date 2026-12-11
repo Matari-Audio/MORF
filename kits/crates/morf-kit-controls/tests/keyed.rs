@@ -15,7 +15,11 @@ use morf_kit_controls::{
 
 /// Styles that each differ from the one before them in one field.
 fn knob_styles() -> Vec<KnobStyle> {
-    let (kontra, smooth, kurv) = (KnobStyle::kontra(), KnobStyle::smooth(), KnobStyle::kurv());
+    let (graphite, studio, obsidian) = (
+        KnobStyle::graphite(),
+        KnobStyle::studio(),
+        KnobStyle::obsidian(),
+    );
     let pointer = Pointer {
         from: 0.18,
         to: 0.52,
@@ -24,94 +28,94 @@ fn knob_styles() -> Vec<KnobStyle> {
         tone: Some(Tone::Ink),
     };
     vec![
-        kontra,
+        graphite,
         KnobStyle {
             ring: 0.8,
-            ..kontra
+            ..graphite
         },
         KnobStyle {
             width: 0.2,
-            ..kontra
+            ..graphite
         },
         KnobStyle {
             hover_width: 0.28,
-            ..kontra
+            ..graphite
         },
         KnobStyle {
             inset: 0.1,
-            ..kontra
+            ..graphite
         },
         KnobStyle {
             round: true,
-            ..kontra
+            ..graphite
         },
         KnobStyle {
             face: None,
-            ..kontra
+            ..graphite
         },
         KnobStyle {
             track: Tone::Well,
-            ..kontra
+            ..graphite
         },
-        smooth,
-        kurv,
+        studio,
+        obsidian,
         KnobStyle {
             pointer: Some(Pointer {
                 from: 0.3,
                 ..pointer
             }),
-            ..smooth
+            ..studio
         },
         KnobStyle {
             pointer: Some(Pointer { to: 0.6, ..pointer }),
-            ..smooth
+            ..studio
         },
         KnobStyle {
             pointer: Some(Pointer {
                 width: 0.2,
                 ..pointer
             }),
-            ..smooth
+            ..studio
         },
         KnobStyle {
             pointer: Some(Pointer {
                 dot: 0.1,
                 ..pointer
             }),
-            ..smooth
+            ..studio
         },
         KnobStyle {
             pointer: Some(Pointer {
                 tone: None,
                 ..pointer
             }),
-            ..smooth
+            ..studio
         },
         KnobStyle {
             pointer: None,
-            ..smooth
+            ..studio
         },
     ]
 }
 
 fn slider_styles() -> Vec<SliderStyle> {
-    let smooth = SliderStyle::smooth();
+    let studio = SliderStyle::studio();
     vec![
-        smooth,
+        studio,
         SliderStyle {
-            rail: smooth.rail * 2.0,
-            ..smooth
+            rail: studio.rail * 2.0,
+            ..studio
         },
         SliderStyle {
             thumb: None,
-            ..smooth
+            ..studio
         },
         SliderStyle {
             track: Tone::Field,
-            ..smooth
+            ..studio
         },
-        SliderStyle::kontra(),
-        SliderStyle::kurv(),
+        SliderStyle::graphite(),
+        SliderStyle::obsidian(),
     ]
 }
 
@@ -179,10 +183,10 @@ fn keyed_controls_paint_what_a_fresh_ui_paints() {
         tab: false,
         vertical: false,
     };
-    let smooth_idx = knobs
+    let studio_idx = knobs
         .iter()
-        .position(|k| *k == KnobStyle::smooth())
-        .expect("smooth listed");
+        .position(|k| *k == KnobStyle::studio())
+        .expect("studio listed");
     let mut steps = vec![
         s0,
         s0,
@@ -212,7 +216,7 @@ fn keyed_controls_paint_what_a_fresh_ui_paints() {
     // The pointer's ink is the theme's, so themes again on a style with a pointer.
     steps.extend((0..themes.len()).chain([0]).map(|theme| State {
         theme,
-        knob_style: smooth_idx,
+        knob_style: studio_idx,
         ..s0
     }));
     steps.extend(
@@ -236,7 +240,7 @@ fn keyed_controls_paint_what_a_fresh_ui_paints() {
         ]
         .map(|pointer| State {
             pointer,
-            knob_style: smooth_idx,
+            knob_style: studio_idx,
             ..s0
         }),
     );
@@ -467,7 +471,7 @@ fn memo_controls_match_unmemoized_twin() {
             if st.tabs { s.tabs().el() } else { s.el() }
         };
         let k_el = knob(ui, t, kv)
-            .style(KnobStyle::smooth())
+            .style(KnobStyle::studio())
             .el()
             .size(st.outer_w, st.outer_w);
         let s_el = slider(ui, t, sv).el().w(st.outer_w);
@@ -540,7 +544,7 @@ fn memo_controls_match_unmemoized_twin() {
 
 #[test]
 fn wedge_pan_wedges_and_fader_meter_memo_match_unmemoized_oracle() {
-    let palettes = [Tokens::kontra(), Tokens::smooth(), Tokens::kurv()];
+    let palettes = [Tokens::graphite(), Tokens::studio(), Tokens::obsidian()];
     let mut memo = Bench::new((420.0, 260.0));
     let mut oracle = Bench::new((420.0, 260.0));
     oracle.ui.set_accessibility(true);
