@@ -146,3 +146,47 @@ pub fn fill_at(path: &Path, dx: f32, dy: f32, c: Color) -> Draw {
         solid(c),
     )
 }
+
+/// Polar harmonic scalloped polygon (`cookie-N` Material 3 Expressive cap).
+#[must_use]
+pub fn scalloped(c: Point, r: f32, lobes: u8, amp: f32, rot: f32) -> Path {
+    const N: usize = 72;
+    let (lf, scale) = (f32::from(lobes), r / (1.0 + amp));
+    let mut path = Path::new();
+    for i in 0..N {
+        let th = std::f32::consts::TAU * (i as f32 / N as f32);
+        let rad = scale * (1.0 + amp * (lf * (th - rot)).cos());
+        let pt = Point::new(c.x + rad * th.cos(), c.y + rad * th.sin());
+        if i == 0 {
+            path.move_to(pt);
+        } else {
+            path.line_to(pt);
+        }
+    }
+    path.close();
+    path
+}
+
+/// Material 3 Expressive wavy 270° progress arc with smooth endpoint envelope taper.
+#[must_use]
+pub fn wavy_sweep(c: Point, r: f32, norm: f32, amp: f32, full_cycles: f32) -> Path {
+    let steps = ((norm * full_cycles * 12.0).ceil() as usize).clamp(16, 280);
+    let start = 135.0_f32.to_radians();
+    let span = (norm * 270.0_f32).to_radians();
+    let mut path = Path::new();
+    for i in 0..=steps {
+        let u = i as f32 / steps as f32;
+        let th = start + u * span;
+        let edge = (u / 0.08).min((1.0 - u) / 0.08).clamp(0.0, 1.0);
+        let env = edge * edge * (3.0 - 2.0 * edge);
+        let phase = (u * norm * full_cycles) * std::f32::consts::TAU;
+        let rad = r + amp * env * phase.sin();
+        let pt = Point::new(c.x + rad * th.cos(), c.y + rad * th.sin());
+        if i == 0 {
+            path.move_to(pt);
+        } else {
+            path.line_to(pt);
+        }
+    }
+    path
+}
