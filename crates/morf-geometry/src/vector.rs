@@ -120,7 +120,7 @@ impl Path {
             ix >= 0 && iy >= 0 && (ix as usize) < nx && (iy as usize) < ny && occ[(iy as usize) * nx + (ix as usize)]
         };
         type GridPt = (usize, usize);
-        let mut outgoing: std::collections::HashMap<GridPt, Vec<(GridPt, u8)>> = std::collections::HashMap::new();
+        let mut outgoing: std::collections::BTreeMap<GridPt, Vec<(GridPt, u8)>> = std::collections::BTreeMap::new();
         for iy in 0..ny {
             for ix in 0..nx {
                 if !occ[iy * nx + ix] { continue; }
