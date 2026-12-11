@@ -4105,6 +4105,7 @@ impl HeadlessState {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     Headless(Box<HeadlessState>),
     #[cfg(target_os = "linux")] X11(linux::X11Window),
