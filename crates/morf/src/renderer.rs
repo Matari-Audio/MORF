@@ -584,7 +584,7 @@ fn cmd_bounds(cmd: &PaintCmd, s: f32) -> Option<Rect> {
         PaintCmd::Image { rect, .. } => Some(exp(*rect, 1.0)),
         PaintCmd::Shader { rect, .. } => Some(exp(*rect, 2.0)),
         PaintCmd::Text { rect, text, size_px, font, weight, axes, wrap, max_lines, .. } => {
-            if *wrap || max_lines.is_some() || text.contains('\n') { return None; }
+            if *wrap || max_lines.is_some_and(|n| n > 1) || text.contains('\n') { return None; }
             let sz = size_px.max(0.0);
             let mut abuf = [([0u8; 4], 0.0f32); 5];
             let ax: &[([u8; 4], f32)] = if *weight != 400 && !axes.iter().any(|(t, _)| t == b"wght") {
@@ -632,6 +632,12 @@ struct DiffScratch {
     prev_meta: Option<(u64, u32, u32, u32, [u32; 4])>,
     curr_meta: Option<(u64, u32, u32, u32, [u32; 4])>,
     same_as_prev: bool,
+    /// Scratch unique-hash anchor map for aligned unequal-length diffs (reused across frames).
+    anchors: crate::dsl::FastMap<u64, u32>,
+    p_clips: Vec<(Rect, u64)>,
+    c_clips: Vec<(Rect, u64)>,
+    p_layers: Vec<(Rect, u64)>,
+    c_layers: Vec<(Rect, u64)>,
 }
 #[derive(Debug, Default)]
 struct Drawn { at: crate::dsl::FastMap<u64, (usize, usize)>, scale: u32 }
@@ -773,73 +779,172 @@ impl DiffScratch {
 
     /// Marks the tiles `prev` -> `curr` changed and fills `dirty`; returns the length of the unchanged prefix
     /// outside any clip, or `None` when the frame must be repainted in full.
-    fn tile_damage(&mut self, grid: &mut TileGrid, vw: u32, vh: u32) -> Option<usize> {
-        if self.prev.is_empty() || self.curr.is_empty() { return None; }
+    fn tile_damage_aligned(&mut self, grid: &mut TileGrid, vw: u32, vh: u32) -> Option<usize> {
         grid.clear(); self.dirty.clear(); self.clips.clear();
         let vp = px_to_rect([0, 0, vw, vh]);
-        if self.prev.len() != self.curr.len() {
-            let min_len = self.prev.len().min(self.curr.len());
-            let (mut c_dep, mut l_dep, mut prefix) = (0usize, 0usize, 0usize);
-            for i in 0..min_len {
-                if self.prev[i].hash != self.curr[i].hash { break; }
-                match self.curr[i].kind {
-                    RecKind::Push(_) => c_dep += 1,
-                    RecKind::Pop => c_dep = c_dep.saturating_sub(1),
-                    RecKind::PushLayer(_) => l_dep += 1,
-                    RecKind::PopLayer => l_dep = l_dep.saturating_sub(1),
-                    _ => {}
-                }
-                if c_dep == 0 && l_dep == 0 { prefix = i + 1; }
+        let min_len = self.prev.len().min(self.curr.len());
+        let (mut c_dep, mut l_dep, mut prefix) = (0usize, 0usize, 0usize);
+        for i in 0..min_len {
+            if self.prev[i].hash != self.curr[i].hash { break; }
+            match self.curr[i].kind {
+                RecKind::Push(_) => c_dep += 1,
+                RecKind::Pop => c_dep = c_dep.saturating_sub(1),
+                RecKind::PushLayer(_) => l_dep += 1,
+                RecKind::PopLayer => l_dep = l_dep.saturating_sub(1),
+                _ => {}
             }
-            let (mut rc_dep, mut rl_dep, mut suffix) = (0i32, 0i32, 0usize);
-            let max_suf = min_len - prefix;
-            for k in 0..max_suf {
-                let (a, b) = (&self.prev[self.prev.len() - 1 - k], &self.curr[self.curr.len() - 1 - k]);
-                if a.hash != b.hash { break; }
-                match b.kind {
-                    RecKind::Pop => rc_dep += 1,
-                    RecKind::Push(_) => { rc_dep -= 1; if rc_dep < 0 { break; } }
-                    RecKind::PopLayer => rl_dep += 1,
-                    RecKind::PushLayer(_) => { rl_dep -= 1; if rl_dep < 0 { break; } }
-                    _ => {}
-                }
-                if rc_dep == 0 && rl_dep == 0 { suffix = k + 1; }
+            if c_dep == 0 && l_dep == 0 { prefix = i + 1; }
+        }
+        let (mut rc_dep, mut rl_dep, mut suffix) = (0i32, 0i32, 0usize);
+        let max_suf = min_len - prefix;
+        for k in 0..max_suf {
+            let (a, b) = (&self.prev[self.prev.len() - 1 - k], &self.curr[self.curr.len() - 1 - k]);
+            if a.hash != b.hash { break; }
+            match b.kind {
+                RecKind::Pop => rc_dep += 1,
+                RecKind::Push(_) => { rc_dep -= 1; if rc_dep < 0 { break; } }
+                RecKind::PopLayer => rl_dep += 1,
+                RecKind::PushLayer(_) => { rl_dep -= 1; if rl_dep < 0 { break; } }
+                _ => {}
             }
-            let (prev_end, curr_end) = (self.prev.len() - suffix, self.curr.len() - suffix);
-            for slice in [&self.prev[prefix..prev_end], &self.curr[prefix..curr_end]] {
-                self.clips.clear();
-                let mut layers: Vec<Rect> = Vec::new();
-                for c in slice {
-                    match c.kind {
-                        RecKind::Push(sr) => self.clips.push(self.clips.last().copied().map_or(sr, |p| intersect_core(p, sr))),
-                        RecKind::Pop => { self.clips.pop(); }
-                        RecKind::PushLayer(lr) => {
-                            let clip = self.clips.last().copied().unwrap_or(vp);
-                            let r = intersect_core(lr, clip);
-                            if r.w > 0.0 && r.h > 0.0 { let px = to_px_rect(r, vw, vh); if px[2] > 0 && px[3] > 0 { grid.mark_rect(px); self.dirty.push(r); } }
-                            layers.push(layers.last().copied().map_or(lr, |p| union_rect(p, lr)));
-                        }
-                        RecKind::PopLayer => { layers.pop(); }
-                        _ => {
-                            let clip = self.clips.last().copied().unwrap_or(vp);
-                            let r = if !layers.is_empty() { intersect_core(layers[0], clip) } else {
-                                intersect_core(c.bounds.or_else(|| (!self.clips.is_empty() && c.kind == RecKind::Text).then_some(clip))?, clip)
-                            };
-                            if r.w > 0.0 && r.h > 0.0 { let px = to_px_rect(r, vw, vh); if px[2] > 0 && px[3] > 0 { grid.mark_rect(px); self.dirty.push(r); } }
+            if rc_dep == 0 && rl_dep == 0 { suffix = k + 1; }
+        }
+        let (prev_end, curr_end) = (self.prev.len() - suffix, self.curr.len() - suffix);
+        let p_slice = &self.prev[prefix..prev_end];
+        let c_slice = &self.curr[prefix..curr_end];
+        self.anchors.clear();
+        for (ci, c) in c_slice.iter().enumerate() {
+            self.anchors
+                .entry(c.hash)
+                .and_modify(|slot| *slot = u32::MAX)
+                .or_insert(ci as u32);
+        }
+        self.p_clips.clear();
+        self.c_clips.clear();
+        self.p_layers.clear();
+        self.c_layers.clear();
+        let p_clips = &mut self.p_clips;
+        let c_clips = &mut self.c_clips;
+        let p_layers = &mut self.p_layers;
+        let c_layers = &mut self.c_layers;
+        let step_stacks = |c: &CmdRec, clips: &mut Vec<(Rect, u64)>, layers: &mut Vec<(Rect, u64)>| {
+            match c.kind {
+                RecKind::Push(sr) => {
+                    let next = clips.last().map_or(sr, |&(p, _)| intersect_core(p, sr));
+                    clips.push((next, c.hash));
+                }
+                RecKind::Pop => { clips.pop(); }
+                RecKind::PushLayer(lr) => {
+                    let next = layers.last().map_or(lr, |&(p, _)| union_rect(p, lr));
+                    layers.push((next, c.hash));
+                }
+                RecKind::PopLayer => { layers.pop(); }
+                _ => {}
+            }
+        };
+        let consume_unmatched = |c: &CmdRec, clips: &mut Vec<(Rect, u64)>, layers: &mut Vec<(Rect, u64)>, grid: &mut TileGrid, dirty: &mut Vec<Rect>| -> Option<()> {
+            match c.kind {
+                RecKind::Push(sr) => {
+                    let next = clips.last().map_or(sr, |&(p, _)| intersect_core(p, sr));
+                    clips.push((next, c.hash));
+                }
+                RecKind::Pop => { clips.pop(); }
+                RecKind::PushLayer(lr) => {
+                    let clip = clips.last().map_or(vp, |&(p, _)| p);
+                    let r = intersect_core(lr, clip);
+                    if r.w > 0.0 && r.h > 0.0 { let px = to_px_rect(r, vw, vh); if px[2] > 0 && px[3] > 0 { grid.mark_rect(px); dirty.push(r); } }
+                    let next = layers.last().map_or(lr, |&(p, _)| union_rect(p, lr));
+                    layers.push((next, c.hash));
+                }
+                RecKind::PopLayer => { layers.pop(); }
+                _ => {
+                    let clip = clips.last().map_or(vp, |&(p, _)| p);
+                    let r = if !layers.is_empty() { intersect_core(layers[0].0, clip) } else {
+                        intersect_core(c.bounds.or_else(|| (!clips.is_empty() && c.kind == RecKind::Text).then_some(clip))?, clip)
+                    };
+                    if r.w > 0.0 && r.h > 0.0 { let px = to_px_rect(r, vw, vh); if px[2] > 0 && px[3] > 0 { grid.mark_rect(px); dirty.push(r); } }
+                }
+            }
+            Some(())
+        };
+        let (mut pi, mut ci) = (0usize, 0usize);
+        while pi < p_slice.len() || ci < c_slice.len() {
+            if pi < p_slice.len()
+                && ci < c_slice.len()
+                && p_slice[pi].hash == c_slice[ci].hash
+                && p_clips == c_clips
+                && p_layers == c_layers
+            {
+                step_stacks(&p_slice[pi], p_clips, p_layers);
+                step_stacks(&c_slice[ci], c_clips, c_layers);
+                pi += 1;
+                ci += 1;
+                continue;
+            }
+            let mut best: Option<(usize, usize)> = None;
+            let mut best_cost = usize::MAX;
+            const MAX_ANCHOR_SCAN: usize = 256;
+            let scan_end = p_slice.len().min(pi.saturating_add(MAX_ANCHOR_SCAN));
+            let mut p = pi;
+            while p < scan_end && (p - pi) < best_cost {
+                if let Some(&ca_u32) = self.anchors.get(&p_slice[p].hash)
+                    && ca_u32 != u32::MAX
+                {
+                    let ca = ca_u32 as usize;
+                    if ca >= ci && (p > pi || ca > ci) {
+                        let cost = (p - pi) + (ca - ci);
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best = Some((p, ca));
                         }
                     }
                 }
+                p += 1;
             }
-            for c in self.curr.iter().chain(&self.prev) {
-                if c.kind == RecKind::Blur && let Some(b) = c.bounds {
-                    let px = to_px_rect(b, vw, vh);
-                    if px[2] > 0 && px[3] > 0 && grid.intersects_rect(px) { return None; }
+            if let Some((pa, ca)) = best {
+                while pi < pa {
+                    consume_unmatched(&p_slice[pi], p_clips, p_layers, grid, &mut self.dirty)?;
+                    pi += 1;
+                }
+                while ci < ca {
+                    consume_unmatched(&c_slice[ci], c_clips, c_layers, grid, &mut self.dirty)?;
+                    ci += 1;
+                }
+            } else if pi < p_slice.len() && ci < c_slice.len() && p_slice[pi].hash == c_slice[ci].hash {
+                consume_unmatched(&p_slice[pi], p_clips, p_layers, grid, &mut self.dirty)?;
+                consume_unmatched(&c_slice[ci], c_clips, c_layers, grid, &mut self.dirty)?;
+                pi += 1;
+                ci += 1;
+            } else {
+                while pi < p_slice.len() {
+                    consume_unmatched(&p_slice[pi], p_clips, p_layers, grid, &mut self.dirty)?;
+                    pi += 1;
+                }
+                while ci < c_slice.len() {
+                    consume_unmatched(&c_slice[ci], c_clips, c_layers, grid, &mut self.dirty)?;
+                    ci += 1;
                 }
             }
-            return (grid.dirty_ratio() < 0.75).then_some(prefix);
         }
+        for c in self.curr.iter().chain(&self.prev) {
+            if c.kind == RecKind::Blur && let Some(b) = c.bounds {
+                let px = to_px_rect(b, vw, vh);
+                if px[2] > 0 && px[3] > 0 && grid.intersects_rect(px) { return None; }
+            }
+        }
+        (grid.dirty_ratio() < 0.75).then_some(prefix)
+    }
+
+    fn tile_damage(&mut self, grid: &mut TileGrid, vw: u32, vh: u32) -> Option<usize> {
+        if self.prev.is_empty() || self.curr.is_empty() { return None; }
+        if self.prev.len() != self.curr.len() {
+            return self.tile_damage_aligned(grid, vw, vh);
+        }
+        grid.clear(); self.dirty.clear(); self.clips.clear();
+        let vp = px_to_rect([0, 0, vw, vh]);
         let (mut first_diff, mut safe_prefix, mut layers) = (None, 0usize, Vec::<Rect>::new());
         let mut mark = |r: Rect| { if r.w > 0.0 && r.h > 0.0 { let px = to_px_rect(r, vw, vh); if px[2] > 0 && px[3] > 0 { grid.mark_rect(px); self.dirty.push(r); } } };
+        let mut shifted = false;
         for (i, (a, b)) in self.prev.iter().zip(&self.curr).enumerate() {
             if first_diff.is_none() {
                 if self.clips.is_empty() && layers.is_empty() { safe_prefix = i; }
@@ -856,10 +961,18 @@ impl DiffScratch {
                         mark(intersect_core(Rect { x: d.x - e, y: d.y - e, w: d.w + 2.0 * e, h: d.h + 2.0 * e }, clip));
                     }
                     continue;
+                } else if let (RecKind::Push(ra), RecKind::Push(rb)) = (a.kind, b.kind) {
+                    mark(intersect_core(ra, clip));
+                    mark(intersect_core(rb, clip));
                 } else {
                     for c in [a, b] {
-                        mark(intersect_core(c.bounds.or_else(|| (!self.clips.is_empty() && c.kind == RecKind::Text).then_some(clip))?, clip));
+                        let Some(bnds) = c.bounds.or_else(|| (!self.clips.is_empty() && c.kind == RecKind::Text).then_some(clip)) else {
+                            shifted = true;
+                            break;
+                        };
+                        mark(intersect_core(bnds, clip));
                     }
+                    if shifted { break; }
                 }
             }
             match b.kind {
@@ -870,13 +983,16 @@ impl DiffScratch {
                 _ => {}
             }
         }
+        if shifted || grid.dirty_ratio() >= 0.75 {
+            return self.tile_damage_aligned(grid, vw, vh);
+        }
         for c in self.curr.iter().chain(&self.prev) {
             if c.kind == RecKind::Blur && let Some(b) = c.bounds {
                 let px = to_px_rect(b, vw, vh);
                 if px[2] > 0 && px[3] > 0 && grid.intersects_rect(px) { return None; }
             }
         }
-        (grid.dirty_ratio() < 0.75).then_some(safe_prefix)
+        Some(safe_prefix)
     }
 }
 
