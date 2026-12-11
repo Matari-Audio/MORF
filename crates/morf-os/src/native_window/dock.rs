@@ -13,7 +13,7 @@ pub struct WindowOpenOptions {
 }
 
 /// Builds a clean lowercase ASCII slug for `zwlr_layer_shell_v1::get_layer_surface`
-/// (e.g. `"BUFFR — Waterfall (Left)"` -> `"buffr-dock"`, or uses `custom` if non-empty).
+/// (e.g. `"MORF — Side Panel (Left)"` -> `"morf-dock"`, or uses `custom` if non-empty).
 #[must_use]
 pub fn wayland_layer_namespace(title: &str, custom: Option<&str>) -> String {
     let slug = |raw: &str| -> String {
@@ -259,11 +259,11 @@ mod tests {
 
     #[test]
     fn wayland_layer_namespace_sanitizes_titles_and_honors_custom_override() {
-        assert_eq!(wayland_layer_namespace("BUFFR — Waterfall (Left)", None), "buffr-dock");
-        assert_eq!(wayland_layer_namespace("BUFFR - Panel", None), "buffr-dock");
-        assert_eq!(wayland_layer_namespace("buffr-dock", None), "buffr-dock");
+        assert_eq!(wayland_layer_namespace("MORF — Side Panel (Left)", None), "morf-dock");
+        assert_eq!(wayland_layer_namespace("MORF - Panel", None), "morf-dock");
+        assert_eq!(wayland_layer_namespace("panel-dock", None), "panel-dock");
         assert_eq!(wayland_layer_namespace("", None), "morf-dock");
-        assert_eq!(wayland_layer_namespace("BUFFR — Waterfall", Some("My_Custom Layer!")), "my-custom-layer");
-        assert_eq!(wayland_layer_namespace("BUFFR — Waterfall", Some("   ")), "buffr-dock");
+        assert_eq!(wayland_layer_namespace("MORF — Panel", Some("My_Custom Layer!")), "my-custom-layer");
+        assert_eq!(wayland_layer_namespace("MORF — Panel", Some("   ")), "morf-dock");
     }
 }

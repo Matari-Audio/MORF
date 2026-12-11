@@ -99,11 +99,11 @@ fn morf_editor_open_with_options_docks_and_resizes_thickness() {
 #[test]
 fn morf_editor_resize_event_syncs_window_size_and_backdrop_toggles_clear_color() {
     let opts = WindowOpenOptions {
-        dock: Some(DockOptions::new(DockEdge::Left, 180, None).with_namespace("buffr-dock")),
+        dock: Some(DockOptions::new(DockEdge::Left, 180, None).with_namespace("panel-dock")),
         backdrop: Backdrop::Frosted,
     };
     let mut ed = MorfEditor::open_with_options(
-        ParentWindow::Headless, 400, 300, 1.5, "BUFFR — Waterfall (Left)", Backdrop::Frosted, opts, DockView,
+        ParentWindow::Headless, 400, 300, 1.5, "MORF — Side Panel (Left)", Backdrop::Frosted, opts, DockView,
     ).expect("open frosted docked editor");
     assert_eq!(ed.backdrop(), Backdrop::Frosted);
     assert_eq!(ed.window().granted_backdrop(), Backdrop::Frosted);
@@ -125,12 +125,12 @@ fn morf_editor_resize_event_syncs_window_size_and_backdrop_toggles_clear_color()
 #[test]
 fn plugin_editor_with_backdrop_propagates_clamps_and_updates_live() {
     // 1. Docked headless with Frosted backdrop + live toggle to Opaque
-    let mut ed = PluginEditor::new("BUFFR", (640, 480), (200, 200), |_| DockView)
+    let mut ed = PluginEditor::new("MORF", (640, 480), (200, 200), |_| DockView)
         .with_backdrop(Backdrop::Frosted);
     let closed = Arc::new(AtomicBool::new(false));
     let cb = Arc::clone(&closed);
     assert!(ed.open_docked_headless(
-        test_ctx(), "BUFFR — Waterfall (Left)",
+        test_ctx(), "MORF — Side Panel (Left)",
         DockOptions::new(DockEdge::Left, 220, None),
         Some((0, 0, 1920, 1080)), Arc::new(move || cb.store(true, Ordering::Release)),
     ));
@@ -144,7 +144,7 @@ fn plugin_editor_with_backdrop_propagates_clamps_and_updates_live() {
     assert_eq!(ed.granted_backdrop(), Backdrop::Opaque);
 
     // 2. Detached headless clamps Frosted down to Translucent when platform caps only support Translucent
-    let mut ed2 = PluginEditor::new("BUFFR", (640, 480), (200, 200), |_| DockView)
+    let mut ed2 = PluginEditor::new("MORF", (640, 480), (200, 200), |_| DockView)
         .with_backdrop(Backdrop::Frosted);
     ed2.open_headless_with(
         test_ctx(), None,

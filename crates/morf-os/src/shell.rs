@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! OS shell integration: 4-layer scaling algebra, mixed-DPI monitor resolution,
-//! BUFFR-style edge docking, infinite-drag cursor locking, and OS preferences.
+//! edge docking, infinite-drag cursor locking, and OS preferences.
 
 use crate::{LogicalPoint, LogicalRect, LogicalSize, PhysicalSize, ScaleFactor};
 

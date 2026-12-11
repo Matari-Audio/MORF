@@ -93,7 +93,7 @@ impl Knobs {
             &self.t,
             KnobStyle {
                 captions: false,
-                ..KnobStyle::kontra()
+                ..KnobStyle::graphite()
             },
         );
         let mut params = self.params.iter_mut();

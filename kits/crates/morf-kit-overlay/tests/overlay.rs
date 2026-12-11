@@ -103,7 +103,7 @@ fn select_and_menu_popups_never_stretch_to_viewport_width() {
     let viewport_w = 1000.0_f32;
     let trigger_w = 140.0_f32;
     let options = ["LP 12dB", "LP 24dB", "BP 12dB", "Notch"];
-    for family in [Family::Smooth, Family::Kontra, Family::Kurv] {
+    for family in [Family::Studio, Family::Graphite, Family::Obsidian] {
         let t = Tokens::for_family(family);
         let mut sel = 1;
         let mut b = Bench::new((viewport_w, 400.0));

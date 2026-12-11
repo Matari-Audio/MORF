@@ -232,7 +232,7 @@ mod tests {
     fn steady_state_frames_emit_no_diff() {
         let (mut tree, mut sink, root, knob) = (A11yTree::new(), CountingSink::default(), A11yId(1), A11yId(2));
         let frame = || [
-            A11yNode::new(root, A11yRole::Window, "KONTRA").with_children(vec![knob]),
+            A11yNode::new(root, A11yRole::Window, "Sampler").with_children(vec![knob]),
             A11yNode::new(knob, A11yRole::Knob, "Cutoff").with_bounds([12.0, 24.0, 48.0, 48.0])
                 .with_range(0.5, 0.0, 1.0).with_focused(true),
         ];
@@ -246,12 +246,12 @@ mod tests {
         let mut tree = A11yTree::new();
         let (root, cutoff, bypass, meter) = (A11yId(1), A11yId(2), A11yId(3), A11yId(4));
         tree.commit_snapshot(root, [
-            A11yNode::new(root, A11yRole::Window, "KURV").with_children(vec![cutoff, bypass]),
+            A11yNode::new(root, A11yRole::Window, "Synth").with_children(vec![cutoff, bypass]),
             A11yNode::new(cutoff, A11yRole::Knob, "Cutoff").with_range(0.25, 0.0, 1.0).with_focused(true),
             A11yNode::new(bypass, A11yRole::Toggle, "Bypass").with_checked(false),
         ]);
         let diff = tree.commit_snapshot(root, [
-            A11yNode::new(root, A11yRole::Window, "KURV").with_children(vec![cutoff, meter]),
+            A11yNode::new(root, A11yRole::Window, "Synth").with_children(vec![cutoff, meter]),
             A11yNode::new(cutoff, A11yRole::Knob, "Cutoff").with_range(0.75, 0.0, 1.0).with_value_text("75%"),
             A11yNode::new(meter, A11yRole::Meter, "Output").with_focused(true),
         ]);

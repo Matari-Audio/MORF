@@ -40,7 +40,7 @@ fn dsl_builders_and_mui_prelude_work() {
     let mut cutoff: f32 = 0.4;
     let strip = legacy_plugin::filter_strip(&mut ui, &mut cutoff);
     let editor = col![
-        "KONTRA",
+        "STUDIO",
         strip,
         divider_hairline(),
         chip("LPF 24"),

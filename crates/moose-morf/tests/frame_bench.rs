@@ -2,14 +2,14 @@
 //!
 //! Editors run through `MorfEditor::tick` with the offscreen present image as their frame, exactly the
 //! swapchain path minus `vkQueuePresentKHR`, frame after frame as a host drives them. Scenes:
-//! - DIFFUSE-sized: 1600x912 logical at 2x, 72 cards, each a bordered panel, a knob arc, a 20-point curve and
+//! - Grid72: 1600x912 logical at 2x, 72 cards, each a bordered panel, a knob arc, a 20-point curve and
 //!   a meter;
 //! - relay-shaped: 616x218 at 2x (relay's default size), title, two text fields, a status line, four mic rows
 //!   with stereo meters and four main meter rails; every meter moves each frame, as when audio plays;
 //! - stress: 1600x912 at 2x, 480 cells (30x16; old MORF's layout budget refuses 800), each a rounded panel, a text label and a meter;
 //! - zgui comparison scenes (`zgui_comparison_frame_costs`), the same scenes the local zgui harness renders:
 //!   knobs (77 racks x 29 canvas knobs plus pads, 2,319 elements, 1280x800; again with `canvas_keyed` knobs), text (60 two-column rows,
-//!   800x912), fx (96 gradient tiles with drop shadows, 1600x912) and a resize storm over the DIFFUSE scene.
+//!   800x912), fx (96 gradient tiles with drop shadows, 1600x912) and a resize storm over the 72-card scene.
 //!
 //! `FRAME_SCALE` (default 2) sets the device scale.
 //!
@@ -80,10 +80,10 @@ impl Knobs {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind { Diffuse, Relay, Stress, Knobs, KnobsKeyed, Text, Fx }
+enum Kind { Grid72, Relay, Stress, Knobs, KnobsKeyed, Text, Fx }
 
-struct Diffuse(Arc<Knobs>, Kind, Option<Font>);
-impl View for Diffuse {
+struct BenchScene(Arc<Knobs>, Kind, Option<Font>);
+impl View for BenchScene {
     fn changed(&mut self) -> bool { self.0.changed.swap(false, Relaxed) }
     fn build(&mut self, ui: &mut Ui) -> morf::El {
         let (a, t0) = (ALLOCS.load(Relaxed), Instant::now());
@@ -99,7 +99,7 @@ const LIME: Color = Color::oklch(0.85, 0.2, 135.0);
 const BG: Color = Color::oklch(0.12, 0.01, 260.0);
 const PANEL: Color = Color::oklch(0.2, 0.01, 260.0);
 
-impl Diffuse {
+impl BenchScene {
     fn levels(&self) -> (f32, f32) { (f32::from_bits(self.0.meter0.load(Relaxed)), f32::from_bits(self.0.all.load(Relaxed))) }
 
     fn relay(&self, f: &Font) -> morf::El {
@@ -210,7 +210,7 @@ impl Diffuse {
 struct Samples { wall: Vec<f64>, gpu: Vec<f64>, allocs: Vec<f64>, build: Vec<f64>, alloc_kib: Vec<f64>, upload_kib: Vec<f64> }
 fn median(v: &mut [f64]) -> f64 { v.sort_by(f64::total_cmp); v.get(v.len() / 2).copied().unwrap_or(f64::NAN) }
 
-fn run(ed: &mut MorfEditor<Diffuse>, name: &str, mut step: impl FnMut(&mut MorfEditor<Diffuse>, usize)) -> [f64; 5] {
+fn run(ed: &mut MorfEditor<BenchScene>, name: &str, mut step: impl FnMut(&mut MorfEditor<BenchScene>, usize)) -> [f64; 5] {
     let mut s = Samples::default();
     for i in 0..WARM + N {
         let before = ed.last_gpu_receipt().map(|r| r.frame_index);
@@ -238,11 +238,11 @@ fn run(ed: &mut MorfEditor<Diffuse>, name: &str, mut step: impl FnMut(&mut MorfE
     row
 }
 
-fn open(kind: Kind, w: u32, h: u32, font: Option<Font>) -> Option<(Box<MorfEditor<Diffuse>>, Arc<Knobs>)> {
+fn open(kind: Kind, w: u32, h: u32, font: Option<Font>) -> Option<(Box<MorfEditor<BenchScene>>, Arc<Knobs>)> {
     let knobs = Arc::new(Knobs::default());
     knobs.set(0.3, 0.0);
     let t = Instant::now();
-    let mut ed = Box::new(MorfEditor::open(ParentWindow::Headless, w, h, scale(), "FrameBench", Diffuse(knobs.clone(), kind, font)).expect("open"));
+    let mut ed = Box::new(MorfEditor::open(ParentWindow::Headless, w, h, scale(), "FrameBench", BenchScene(knobs.clone(), kind, font)).expect("open"));
     if ed.gpu_backend() != GpuActiveBackend::Vulkan {
         assert!(std::env::var_os("MORF_REQUIRE_GPU").is_none(), "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter");
         // silent-skip-ok: no Vulkan 1.3 adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
@@ -268,8 +268,8 @@ fn system_font() -> Option<Font> {
 
 #[test]
 #[ignore = "benchmark: run with --profile perf --ignored --nocapture"]
-fn diffuse_sized_frame_costs() {
-    let Some((mut ed, knobs)) = open(Kind::Diffuse, W, H, None) else { return };
+fn grid72_frame_costs() {
+    let Some((mut ed, knobs)) = open(Kind::Grid72, W, H, None) else { return };
     let idle = run(&mut ed, "idle", |_, _| {});
     let meter = run(&mut ed, "one meter", |_, i| knobs.set(0.2 + 0.6 * (i % 2) as f32, 0.0));
     let all = run(&mut ed, "all cards change", |_, i| knobs.set(0.3, i as f32 * 0.013));
@@ -281,7 +281,7 @@ fn diffuse_sized_frame_costs() {
     let _ = resize;
     stages(&mut ed, &knobs);
     let Some(font) = system_font() else {
-        // silent-skip-ok: the text scenes need Liberation Sans; the DIFFUSE rows above still ran.
+        // silent-skip-ok: the text scenes need Liberation Sans; the 72-card rows above still ran.
         eprintln!("no /usr/share/fonts/liberation/LiberationSans-Regular.ttf: relay and stress scenes skipped");
         return;
     };
@@ -300,7 +300,7 @@ fn diffuse_sized_frame_costs() {
 /// editor's own scenes CPU ms and allocations of the damage diff (`SoftwareRenderer::prepare_scaled`), the
 /// encode culled to the damage as the editor does it and unculled (`GpuSceneEncoder::encode`), and the submit
 /// (`GpuPresenter::submit_frame`; frames run in flight, so no fence wait), plus the allocations of `View::build` inside `tick`.
-fn stages(ed: &mut MorfEditor<Diffuse>, knobs: &Knobs) {
+fn stages(ed: &mut MorfEditor<BenchScene>, knobs: &Knobs) {
     use morf_hal_native::{FrameDamage, GpuFrame};
     let mut scenes = Vec::new();
     for lvl in [0.2f32, 0.8] {
@@ -391,6 +391,6 @@ fn zgui_comparison_frame_costs() {
     run(&mut ed, "fx one", |_, i| knobs.set(0.2 + 0.6 * (i % 2) as f32, 0.0));
     run(&mut ed, "fx all", |_, i| knobs.set(0.3, i as f32 * 0.013));
     assert!(ed.gpu_encoder().is_complete(), "the fx scene must stay on the GPU path");
-    let Some((mut ed, _)) = open(Kind::Diffuse, W, H, None) else { return };
+    let Some((mut ed, _)) = open(Kind::Grid72, W, H, None) else { return };
     run(&mut ed, "resize storm", |ed, i| ed.resize(W - (i * 37 % 400) as u32, H - (i * 23 % 300) as u32, scale()));
 }

@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn classifies_allowed_and_blocked_urls() {
         assert_eq!(
-            classify_url("https://matari-audio.com/buffr?utm_source=buffr&utm_medium=plugin"),
+            classify_url("https://matari-audio.com/morf?utm_source=morf&utm_medium=plugin"),
             Some(AllowedUrl::Http)
         );
         assert_eq!(
@@ -159,11 +159,11 @@ mod tests {
         assert_eq!(classify_url("file:///etc/passwd"), None);
         assert_eq!(classify_url("javascript:alert(1)"), None);
         assert_eq!(
-            classify_url("https://matari-audio.com/buffr --proxy-server=evil"),
+            classify_url("https://matari-audio.com/morf --proxy-server=evil"),
             None
         );
-        assert_eq!(classify_url("https://matari-audio.com/buffr\"&calc"), None);
-        assert_eq!(classify_url("https://matari-audio.com/buffr`id`"), None);
+        assert_eq!(classify_url("https://matari-audio.com/morf\"&calc"), None);
+        assert_eq!(classify_url("https://matari-audio.com/morf`id`"), None);
         assert_eq!(classify_url(""), None);
     }
 
