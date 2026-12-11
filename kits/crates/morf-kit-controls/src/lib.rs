@@ -12,6 +12,7 @@ pub use button::{
     toggle,
 };
 pub use knob::{Knob, KnobBody, KnobFace, KnobStyle, Pointer, knob, knob_face};
+pub use morf_kit::{Dial, DialStyle, dial};
 pub use morf_kit::{ModReach, ModSpan, Polarity, Tokens, Tone, Value};
 pub use slider::{
     DragValue, Fader, FaderMeter, FaderStyle, PanWedges, Slider, SliderFace, SliderStyle, Wedge,

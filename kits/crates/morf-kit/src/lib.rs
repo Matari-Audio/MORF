@@ -6,18 +6,22 @@
 
 #[cfg(feature = "moose")]
 mod bind;
+pub mod dial;
 pub mod paint;
 pub mod prim;
+pub mod scope;
 pub mod testing;
 pub mod tokens;
 pub mod value;
 
 #[cfg(feature = "moose")]
 pub use bind::{Bind, Bound};
+pub use dial::{Dial, DialStyle, dial};
 pub use prim::{
     Icon, Label, Shape, Side, art, at, dot, glyph, icon, ink_text, label, named, panel, rule,
     swatch, vertical_label,
 };
+pub use scope::{PhaseScopeData, phase_scope};
 pub use tokens::{
     Chrome, Face, Faces, Family, Ink, Motion, Palette, Radii, SERIES, SERIES_GAP, Sizes, Space,
     Strokes, SurfaceStyle, Tokens, Tone, Type, TypeScale, delta_e,
