@@ -20,6 +20,10 @@ pub trait View {
     fn rescaled(&mut self, _scale: f64, _logical: (u32, u32)) {}
     fn claims_key(&self, _key: &crate::Key, _mods: crate::Mods) -> bool { false }
     fn still(&self, _ui: &crate::Ui) -> bool { false }
+    /// When `true`, pure `PointerMove` events skip full rebuilds unless the hovered widget,
+    /// scrollbar, OS cursor, or tooltip state changes. Preserves tooltips, cursors, and hover
+    /// highlights while eliminating idle intra-widget mouse-move churn.
+    fn hover_only_on_target_change(&self, _ui: &crate::Ui) -> bool { false }
     fn min_size(&self) -> crate::Size { crate::Size::new(0.0, 0.0) }
 }
 
@@ -44,8 +48,28 @@ impl<V: View> Driver<V> {
 
     pub fn push_input(&mut self, input: crate::Input) {
         let hover = is_pure_hover(&input);
-        if hover && let Some(prev) = self.pending.back_mut() && is_pure_hover(prev) && prev.pointer.mods == input.pointer.mods { *prev = input; }
-        else { self.pending.push_back(input); }
+        if hover && let Some(prev) = self.pending.back_mut() && is_pure_hover(prev) && prev.pointer.mods == input.pointer.mods {
+            *prev = input;
+        } else if is_pure_wheel(&input) {
+            if input.pointer.down.is_empty()
+                && self.pending.back().is_some_and(|prev| is_pure_hover(prev) && prev.pointer.pos == input.pointer.pos && prev.pointer.mods == input.pointer.mods)
+            {
+                let _ = self.pending.pop_back();
+            }
+            if let Some(prev) = self.pending.back_mut()
+                && is_pure_wheel(prev)
+                && prev.pointer.down == input.pointer.down
+                && prev.pointer.mods == input.pointer.mods
+            {
+                prev.wheel.x += input.wheel.x;
+                prev.wheel.y += input.wheel.y;
+                prev.pointer.pos = input.pointer.pos;
+            } else {
+                self.pending.push_back(input);
+            }
+        } else {
+            self.pending.push_back(input);
+        }
         if !hover { self.dirty_build = true; }
     }
 
@@ -61,8 +85,8 @@ impl<V: View> Driver<V> {
     #[inline] #[must_use] pub fn blink_wait_s(&self) -> Option<f64> { self.ui.next_blink_deadline().map(|dl| (dl - self.ui.clock_s()).max(0.0)) }
     /// Whether the next [`Self::advance`] would render without new input: a dirty tree, an animation, view request, or queued input.
     #[inline] #[must_use] pub fn wants_frame(&self) -> bool { self.dirty_build || self.dirty_layout || !self.pending.is_empty() || self.view.wants_frame() }
-    /// Whether any queued input is a discrete event (click, release, key, wheel, files) rather than a continuous hover or drag move.
-    #[inline] #[must_use] pub fn has_discrete_input(&self) -> bool { self.pending.iter().any(|i| !is_pure_hover(i) && !is_pure_drag(i)) }
+    /// Whether any queued input is a discrete event (click, release, key, files) rather than a continuous hover, drag, or wheel stream.
+    #[inline] #[must_use] pub fn has_discrete_input(&self) -> bool { self.pending.iter().any(|i| !is_pure_hover(i) && !is_pure_drag(i) && !is_pure_wheel(i)) }
     /// Whether the editor keeps a key: the focused field's keys, the keys a keyboard-focused element acts on
     /// (Tab, Enter, arrows…), and the view's shortcuts. One rule with [`Self::key_claims`].
     pub fn claims_key(&self, key: &crate::Key, mods: crate::Mods) -> bool {
@@ -133,7 +157,26 @@ impl<V: View> Driver<V> {
         let blink_due = self.ui.next_blink_deadline().is_some_and(|dl| self.ui.clock_s() + dt >= dl);
         let any_dirty = self.dirty_build || self.dirty_layout;
         if !any_dirty && !changed && !wants && !blink_due && self.pending.is_empty() { return None; }
-        if !any_dirty && !changed && !wants && !blink_due && self.view.still(&self.ui) && self.pending.iter().all(is_pure_hover) { self.pending.clear(); return None; }
+        if !any_dirty && !changed && !wants && !blink_due && self.pending.iter().all(is_pure_hover) {
+            let scaled_pos = self.pending.back().and_then(|i| {
+                i.pointer.pos.map(|p| {
+                    if (self.zoom - 1.0).abs() > 1e-9 {
+                        let inv = (1.0 / self.zoom) as f32;
+                        crate::Vec2::new(p.x * inv, p.y * inv)
+                    } else {
+                        p
+                    }
+                })
+            });
+            let skip_still = self.view.still(&self.ui) && !self.ui.scrollbar_hover_would_change(scaled_pos);
+            let skip_hover = !skip_still
+                && self.view.hover_only_on_target_change(&self.ui)
+                && !self.ui.hover_target_would_change(scaled_pos);
+            if skip_still || skip_hover {
+                self.pending.clear();
+                return None;
+            }
+        }
 
         let logical = crate::Size::new((f64::from(self.size.w) / self.zoom) as f32, (f64::from(self.size.h) / self.zoom) as f32);
         let min = self.min_size();
@@ -190,7 +233,7 @@ impl<V: View> Driver<V> {
             }
         }
 
-        self.dirty_build = hover_shifted || self.ui.is_animating() || self.view.wants_frame() || !self.pending.is_empty();
+        self.dirty_build = hover_shifted || self.ui.is_animating() || self.ui.scroll_clamped() || self.view.wants_frame() || !self.pending.is_empty();
         self.dirty_layout = false;
         Some(self.ui.current_frame())
     }
@@ -226,6 +269,14 @@ fn is_pure_hover(i: &crate::Input) -> bool {
 fn is_pure_drag(i: &crate::Input) -> bool {
     !i.pointer.down.is_empty() && i.pointer.pressed.is_none() && i.pointer.released.is_none()
         && i.wheel == crate::Vec2::ZERO && i.keys.is_empty() && i.keys_up.is_empty()
+        && i.text.is_empty() && i.paste.is_none() && i.ime.is_empty() && i.files.is_none() && i.outbound_drags.is_empty()
+}
+
+#[inline]
+fn is_pure_wheel(i: &crate::Input) -> bool {
+    i.pointer.pressed.is_none() && i.pointer.released.is_none()
+        && (i.wheel.x != 0.0 || i.wheel.y != 0.0)
+        && i.keys.is_empty() && i.keys_up.is_empty()
         && i.text.is_empty() && i.paste.is_none() && i.ime.is_empty() && i.files.is_none() && i.outbound_drags.is_empty()
 }
 

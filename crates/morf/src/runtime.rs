@@ -40,6 +40,11 @@ const DOUBLE_CLICK_MAX_PX: f32 = 6.0;
 const BLINK_INTERVAL_S: f64 = 0.53;
 const SURFACE_FOCUSABLE: u8 = 1;
 const SURFACE_DISABLED: u8 = 2;
+const SCROLLBAR_VISUAL_THICKNESS: f32 = 4.0;
+const SCROLLBAR_HOVER_THICKNESS: f32 = 6.0;
+const SCROLLBAR_EDGE_MARGIN: f32 = 2.0;
+const SCROLLBAR_HIT_GUTTER: f32 = 10.0;
+const SCROLLBAR_MIN_THUMB: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MotionPolicy { #[default] Full, Reduced, Off }
@@ -58,8 +63,54 @@ pub struct Frame<'a> {
 }
 
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ScrollBounds {
+    content_w: f32,
+    content_h: f32,
+    inner_w: f32,
+    inner_h: f32,
+    scroll_x: bool,
+    scroll_y: bool,
+}
+
+impl ScrollBounds {
+    #[inline] fn max_x(self) -> f32 { if self.scroll_x { (self.content_w - self.inner_w).max(0.0) } else { 0.0 } }
+    #[inline] fn max_y(self) -> f32 { if self.scroll_y { (self.content_h - self.inner_h).max(0.0) } else { 0.0 } }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScrollbarHit {
+    scroll_id: Id,
+    axis: Axis,
+    track_start: f32,
+    track_len: f32,
+    thumb_start: f32,
+    thumb_len: f32,
+    content_len: f32,
+    viewport_len: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveScrollbar {
+    scroll_id: Id,
+    axis: Axis,
+    drag_start_ptr: f32,
+    drag_start_offset: f32,
+    track_travel: f32,
+    max_scroll: f32,
+}
+
 #[derive(Debug, Clone)]
-struct HitEntry { id: Id, rect: Rect, path: Option<std::sync::Arc<morf_geometry::vector::Path>>, cursor: Cursor, tip: Option<std::sync::Arc<str>>, disabled: bool, in_overlay: bool }
+struct HitEntry {
+    id: Id,
+    rect: Rect,
+    path: Option<std::sync::Arc<morf_geometry::vector::Path>>,
+    cursor: Cursor,
+    tip: Option<std::sync::Arc<str>>,
+    disabled: bool,
+    in_overlay: bool,
+    scrollbar: Option<ScrollbarHit>,
+}
 
 impl HitEntry {
     #[inline]
@@ -101,7 +152,9 @@ pub struct Ui {
     theme_cache: ThemeCache, layout_cache: LayoutCache,
     rects: FastMap<Id, Rect>, surface_flags: FastMap<Id, u8>, hit_entries: Vec<HitEntry>, overlay_rects: Vec<Rect>,
     scratch_overlay_cmds: Vec<PaintCmd>, scratch_overlay_hits: Vec<HitEntry>,
-    scroll_offsets: FastMap<Id, f32>, scroll_bounds: FastMap<Id, (f32, f32)>, scroll_keys: FastMap<Id, u64>,
+    scroll_offsets: FastMap<Id, Vec2>, scroll_bounds: FastMap<Id, ScrollBounds>, scroll_keys: FastMap<Id, u64>,
+    hovered_scrollbar: Option<(Id, Axis)>, active_scrollbar: Option<ActiveScrollbar>,
+    scroll_set_this_frame: Vec<Id>, scroll_clamped: bool,
     edits: Vec<(Id, Edit)>, drag_deltas_px: FastMap<Id, Vec2>,
     clicked_ids: Vec<(Id, Button)>, double_clicked_ids: Vec<Id>, triple_clicked_ids: Vec<Id>, caret_blink_epoch_s: f64,
     dismissed_dialogs: Vec<Id>, text_buf: String,
@@ -253,13 +306,13 @@ struct MemoEmit {
     own_rect: [u32; 4], parent: Option<Id>, parent_disabled: bool, clip_rect: Option<[u32; 4]>,
     has_scroll: bool, node_count: usize, cmds: Vec<PaintCmd>, ready: bool,
     rects: Vec<(Id, Rect)>, ancestry: Vec<(Id, Id)>, focus_order: Vec<Id>,
-    text_input_ids: Vec<(Id, bool)>, scroll_bounds: Vec<(Id, (f32, f32))>, hits: Vec<HitEntry>, ink: Ink,
+    text_input_ids: Vec<(Id, bool)>, scroll_bounds: Vec<(Id, ScrollBounds)>, hits: Vec<HitEntry>, ink: Ink,
     child_spans: Vec<RelMemoSpan>, nested_revs: Vec<((u64, u64), u64)>,
 }
 #[derive(Default)]
 struct MemoRecFrame {
     has_live_time_shader: bool, has_scroll: bool, has_overlay: bool, span_idx: usize,
-    rects: Vec<(Id, Rect)>, ancestry: Vec<(Id, Id)>, scroll_bounds: Vec<(Id, (f32, f32))>,
+    rects: Vec<(Id, Rect)>, ancestry: Vec<(Id, Id)>, scroll_bounds: Vec<(Id, ScrollBounds)>,
     nested_revs: Vec<((u64, u64), u64)>,
 }
 #[derive(Default)]
@@ -477,7 +530,9 @@ impl Ui {
             last_click: None, last_mods: Mods::default(), last_keys: Vec::new(), last_keys_up: Vec::new(), held_keys: Vec::new(), last_wheel: Vec2::ZERO, last_ime: Vec::new(),
             pending_clipboard: None, frame_clipboard_out: None, paste_text: None, input_clipboard: None,
             rects: FastMap::default(), surface_flags: FastMap::default(), hit_entries: Vec::new(), overlay_rects: Vec::new(), scratch_overlay_cmds: Vec::new(), scratch_overlay_hits: Vec::new(),
-            scroll_offsets: FastMap::default(), scroll_bounds: FastMap::default(), scroll_keys: FastMap::default(), edits: Vec::new(),
+            scroll_offsets: FastMap::default(), scroll_bounds: FastMap::default(), scroll_keys: FastMap::default(),
+            hovered_scrollbar: None, active_scrollbar: None, scroll_set_this_frame: Vec::new(), scroll_clamped: false,
+            edits: Vec::new(),
             drag_deltas_px: FastMap::default(), clicked_ids: Vec::new(),
             double_clicked_ids: Vec::new(), triple_clicked_ids: Vec::new(), caret_blink_epoch_s: 0.0, dismissed_dialogs: Vec::new(),
             text_buf: String::new(), tooltip_ctrl: TooltipController::new(), active_tooltip: None,
@@ -528,13 +583,66 @@ impl Ui {
         same
     }
     #[inline] pub(crate) fn clear_sized_cache(&mut self) { self.sized.clear(); }
+    #[inline] pub(crate) fn scroll_clamped(&self) -> bool { self.scroll_clamped }
+    #[inline] pub(crate) fn scrollbar_hover_would_change(&self, pos: Option<Vec2>) -> bool {
+        let next = if let Some(s) = self.active_scrollbar {
+            Some((s.scroll_id, s.axis))
+        } else {
+            pos.and_then(|p| {
+                let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
+                self.hit_entries.iter().rev()
+                    .find(|e| !e.disabled && (e.id.is_named() || e.scrollbar.is_some()) && (e.in_overlay || !over_overlay) && e.contains(p))
+                    .and_then(|e| e.scrollbar.map(|sb| (sb.scroll_id, sb.axis)))
+            })
+        };
+        next != self.hovered_scrollbar
+    }
+    #[inline] pub(crate) fn hover_target_would_change(&self, pos: Option<Vec2>) -> bool {
+        if self.active_tooltip.is_some() || self.tooltip_ctrl.is_pending() {
+            return true;
+        }
+        let top_hit = pos.and_then(|p| {
+            let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
+            self.hit_entries.iter().rev()
+                .find(|e| !e.disabled && (e.id.is_named() || e.scrollbar.is_some()) && (e.in_overlay || !over_overlay) && e.contains(p))
+        });
+        let (now_sb, now_id) = if let Some(s) = self.active_scrollbar {
+            (Some((s.scroll_id, s.axis)), None)
+        } else if let Some(sb) = top_hit.and_then(|e| e.scrollbar) {
+            (Some((sb.scroll_id, sb.axis)), None)
+        } else {
+            (None, top_hit.map(|e| e.id))
+        };
+        if now_sb != self.hovered_scrollbar || now_id != self.hovered {
+            return true;
+        }
+        if self.tip_policy != TipPolicy::Off && top_hit.is_some_and(|e| e.tip.is_some()) {
+            return true;
+        }
+        let cursor_at = |pt: Option<Vec2>| -> Cursor {
+            if self.active_scrollbar.is_some() {
+                return Cursor::Pointer;
+            }
+            if let Some(id) = self.active {
+                return self.hit_entries.iter().rev().find(|e| e.id == id).map_or(Cursor::Default, |e| e.cursor);
+            }
+            pt.and_then(|p| {
+                let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
+                self.hit_entries.iter().rev()
+                    .find(|e| !e.disabled && (e.in_overlay || !over_overlay) && e.contains(p))
+                    .map(|e| e.cursor)
+            }).unwrap_or(Cursor::Default)
+        };
+        cursor_at(pos) != cursor_at(self.last_pointer)
+    }
     #[inline] pub(crate) fn hover_changed_at_last_pointer(&self) -> bool {
         let Some(p) = self.last_pointer else { return false; };
         let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
-        let now = self.hit_entries.iter().rev()
-            .find(|e| e.id != Id::default() && !e.disabled && (e.in_overlay || !over_overlay) && rect_contains(e.rect, p))
-            .map(|e| e.id);
-        now != self.hovered
+        let top = self.hit_entries.iter().rev()
+            .find(|e| !e.disabled && (e.id.is_named() || e.scrollbar.is_some()) && (e.in_overlay || !over_overlay) && e.contains(p));
+        let now_sb = top.and_then(|e| e.scrollbar.map(|sb| (sb.scroll_id, sb.axis)));
+        let now_id = if now_sb.is_some() { None } else { top.map(|e| e.id) };
+        now_id != self.hovered || now_sb != self.hovered_scrollbar
     }
     pub fn set_default_font(&mut self, mut font: Font) {
         if let Some(primary) = font.face.take() {
@@ -568,6 +676,10 @@ impl Ui {
         let r = (old_scale / new_scale) as f32;
         if let Some(p) = &mut self.last_pointer { *p = Vec2::new(p.x * r, p.y * r); }
         if let Some(p) = &mut self.press_pos { *p = Vec2::new(p.x * r, p.y * r); }
+        if let Some(sb) = &mut self.active_scrollbar {
+            sb.drag_start_ptr *= r;
+            sb.track_travel *= r;
+        }
     }
     #[inline] pub fn last_buttons(&self) -> Buttons { self.last_buttons }
     #[inline] pub fn focus_is_text(&self) -> bool { self.focused_field().is_some() }
@@ -577,16 +689,59 @@ impl Ui {
         let f = self.focused?;
         self.text_input_ids.iter().find(|(id, _)| *id == f).map(|&(_, numeric)| numeric)
     }
-    #[inline] pub fn scroll_y(&self, id: impl Into<Id>) -> f32 { self.scroll_offsets.get(&id.into()).copied().unwrap_or(0.0) }
-    /// Programmatically sets vertical scroll offset for `id` (clamped to valid scroll range).
+    #[inline] pub fn scroll_x(&self, id: impl Into<Id>) -> f32 { self.scroll_offsets.get(&id.into()).map_or(0.0, |v| v.x) }
+    #[inline] pub fn scroll_y(&self, id: impl Into<Id>) -> f32 { self.scroll_offsets.get(&id.into()).map_or(0.0, |v| v.y) }
+    /// Returns the 2D `(x, y)` scroll offset for `id`.
+    #[inline] pub fn scroll_offset(&self, id: impl Into<Id>) -> Vec2 { self.scroll_offsets.get(&id.into()).copied().unwrap_or(Vec2::ZERO) }
+    /// Monotonic generation counter incremented only when scroll offsets or scrollbar interaction state changes.
+    #[inline] #[must_use] pub const fn scroll_gen(&self) -> u64 { self.scroll_gen }
+    /// Programmatically sets horizontal scroll offset for `id` (clamped to `>= 0.0` now, and to real bounds after layout).
+    pub fn set_scroll_x(&mut self, id: impl Into<Id>, x: f32) {
+        let key = id.into();
+        let nx = if x.is_finite() { x.max(0.0) } else { 0.0 };
+        self.scroll_set_this_frame.push(key);
+        let off = self.scroll_offsets.entry(key).or_insert(Vec2::ZERO);
+        if (off.x - nx).abs() > 1e-4 {
+            off.x = nx;
+            self.scroll_gen += 1;
+        } else {
+            off.x = nx;
+        }
+    }
+    /// Programmatically sets vertical scroll offset for `id` (clamped to `>= 0.0` now, and to real bounds after layout).
     pub fn set_scroll_y(&mut self, id: impl Into<Id>, y: f32) {
         let key = id.into();
-        let max_y = self.scroll_bounds.get(&key).map_or(f32::INFINITY, |&(ch, vh)| (ch - vh).max(0.0));
-        self.scroll_offsets.insert(key, if y.is_finite() { y.clamp(0.0, max_y) } else { 0.0 });
-        self.scroll_gen += 1;
+        let ny = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        self.scroll_set_this_frame.push(key);
+        let off = self.scroll_offsets.entry(key).or_insert(Vec2::ZERO);
+        if (off.y - ny).abs() > 1e-4 {
+            off.y = ny;
+            self.scroll_gen += 1;
+        } else {
+            off.y = ny;
+        }
     }
-    /// Resets vertical scroll offset for `id` back to `0.0`.
-    #[inline] pub fn reset_scroll(&mut self, id: impl Into<Id>) { self.scroll_offsets.insert(id.into(), 0.0); self.scroll_gen += 1; }
+    /// Programmatically sets both horizontal and vertical scroll offsets for `id` (clamped to real bounds after layout).
+    pub fn set_scroll_offset(&mut self, id: impl Into<Id>, offset: Vec2) {
+        let key = id.into();
+        let nx = if offset.x.is_finite() { offset.x.max(0.0) } else { 0.0 };
+        let ny = if offset.y.is_finite() { offset.y.max(0.0) } else { 0.0 };
+        self.scroll_set_this_frame.push(key);
+        let off = self.scroll_offsets.entry(key).or_insert(Vec2::ZERO);
+        if (off.x - nx).abs() > 1e-4 || (off.y - ny).abs() > 1e-4 {
+            *off = Vec2::new(nx, ny);
+            self.scroll_gen += 1;
+        } else {
+            *off = Vec2::new(nx, ny);
+        }
+    }
+    /// Resets both horizontal and vertical scroll offsets for `id` back to `0.0`.
+    pub fn reset_scroll(&mut self, id: impl Into<Id>) {
+        let key = id.into();
+        self.scroll_set_this_frame.push(key);
+        let prev = self.scroll_offsets.insert(key, Vec2::ZERO).unwrap_or(Vec2::ZERO);
+        if prev.x.abs() > 1e-4 || prev.y.abs() > 1e-4 { self.scroll_gen += 1; }
+    }
     #[inline] pub fn rect(&self, id: impl Into<Id>) -> Option<Rect> {
         let id = id.into();
         let r = self.rects.get(&id).copied();
@@ -788,6 +943,7 @@ impl Ui {
         self.clock_s += dt.max(0.0);
         self.viewport = viewport;
         self.edits.clear(); self.drag_deltas_px.clear(); self.clicked_ids.clear(); self.double_clicked_ids.clear();
+        self.scroll_set_this_frame.clear();
         self.press_at = input.pointer.pressed.and(input.pointer.pos);
         self.gesture.new_frame(); self.triple_clicked_ids.clear(); self.dismissed_dialogs.clear();
         self.text_buf.clear(); self.animating_requested = false;
@@ -799,22 +955,77 @@ impl Ui {
         match input.files { Some(f) => self.files = (!f.paths.is_empty()).then_some(f), None if self.files.as_ref().is_some_and(|f| f.dropped) => self.files = None, None => {} }
 
         let pos = input.pointer.pos;
-        self.hovered = pos.and_then(|p| self.hit_entries.iter().rev().find(|e| !e.disabled && e.id.is_named() && e.contains(p)).map(|e| e.id));
+        let top_hit = pos.and_then(|p| {
+            let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
+            self.hit_entries.iter().rev()
+                .find(|e| !e.disabled && (e.id.is_named() || e.scrollbar.is_some()) && (e.in_overlay || !over_overlay) && e.contains(p))
+        });
+        let top_scrollbar = top_hit.and_then(|e| e.scrollbar);
+        let top_named = if top_scrollbar.is_some() { None } else { top_hit.map(|e| e.id) };
+        let prev_hov_sb = self.hovered_scrollbar;
+        if let Some(drag) = self.active_scrollbar {
+            self.hovered_scrollbar = Some((drag.scroll_id, drag.axis));
+            self.hovered = None;
+        } else if let Some(sb) = top_scrollbar {
+            self.hovered_scrollbar = Some((sb.scroll_id, sb.axis));
+            self.hovered = None;
+        } else {
+            self.hovered_scrollbar = None;
+            self.hovered = top_named;
+        }
         let hov_tip = self.hovered.and_then(|id| self.hit_entries.iter().rev().find(|e| e.id == id).and_then(|e| e.tip.as_deref().map(|t| (id.as_str(), t))));
         let eff_dt = match self.tip_policy { TipPolicy::Off => 0.0, TipPolicy::Immediate => DEFAULT_TOOLTIP_DELAY_SECS, TipPolicy::Default => dt.max(0.0) as f32 };
         let tip_txt = if self.tip_policy == TipPolicy::Off { self.tooltip_ctrl.update(None, 0.0, true); None } else { self.tooltip_ctrl.update(hov_tip, eff_dt, !input.pointer.down.is_empty()).map(str::to_owned) };
         self.active_tooltip = tip_txt.zip(pos);
 
-        if input.wheel.y.abs() > 0.0 && let Some(p) = pos {
-            let target = self.hit_entries.iter().rev()
-                .find(|e| self.scroll_bounds.contains_key(&e.id) && e.contains(p)
-                    && (e.in_overlay || !self.overlay_rects.iter().any(|&or| rect_contains(or, p))))
-                .map(|e| e.id);
-            if let Some(sid) = target && let Some(&(ch, vh)) = self.scroll_bounds.get(&sid) {
-                let off = self.scroll_offsets.entry(sid).or_insert(0.0);
-                *off = (*off + input.wheel.y).clamp(0.0, (ch - vh).max(0.0));
-                self.scroll_gen += 1;
+        let (mut rem_x, mut rem_y) = if input.pointer.mods.shift && input.wheel.x.abs() == 0.0 {
+            (input.wheel.y, 0.0)
+        } else {
+            (input.wheel.x, input.wheel.y)
+        };
+        if (rem_x.abs() > 0.0 || rem_y.abs() > 0.0) && let Some(p) = pos {
+            let over_overlay = self.overlay_rects.iter().any(|&or| rect_contains(or, p));
+            let mut any_scrolled = false;
+            for e in self.hit_entries.iter().rev() {
+                if rem_x.abs() <= 1e-4 && rem_y.abs() <= 1e-4 { break; }
+                if e.disabled || !e.id.is_named() || !e.contains(p) { continue; }
+                if !e.in_overlay && over_overlay { continue; }
+                let Some(&bounds) = self.scroll_bounds.get(&e.id) else { continue; };
+                let sid = e.id;
+                let mut cur = self.scroll_offsets.get(&sid).copied().unwrap_or(Vec2::ZERO);
+                let mut changed = false;
+                if rem_x.abs() > 1e-4 && bounds.scroll_x {
+                    let max_x = bounds.max_x();
+                    if max_x > 0.0 {
+                        let prev = cur.x.clamp(0.0, max_x);
+                        let next = (prev + rem_x).clamp(0.0, max_x);
+                        let consumed = next - prev;
+                        if consumed.abs() > 1e-4 {
+                            cur.x = next;
+                            rem_x -= consumed;
+                            changed = true;
+                        }
+                    }
+                }
+                if rem_y.abs() > 1e-4 && bounds.scroll_y {
+                    let max_y = bounds.max_y();
+                    if max_y > 0.0 {
+                        let prev = cur.y.clamp(0.0, max_y);
+                        let next = (prev + rem_y).clamp(0.0, max_y);
+                        let consumed = next - prev;
+                        if consumed.abs() > 1e-4 {
+                            cur.y = next;
+                            rem_y -= consumed;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.scroll_offsets.insert(sid, cur);
+                    any_scrolled = true;
+                }
             }
+            if any_scrolled { self.scroll_gen += 1; }
         }
 
         if self.last_keys.iter().any(|k| k.key == Key::Escape) { self.cancel(); self.focused = None; }
@@ -833,24 +1044,83 @@ impl Ui {
         }
 
         let mut just_pressed_active = false;
+        let mut just_pressed_scrollbar = false;
         if input.pointer.pressed == Some(Button::Primary) {
             self.press_pos = pos;
-            if let Some(id) = self.hovered {
-                (self.active, just_pressed_active, self.focused) = (Some(id), true, Some(id));
-                self.edits.push((id, Edit::Begin));
-                self.gesture.press(id);
-                self.caret_blink_epoch_s = self.clock_s;
-                if let Some(p) = pos {
-                    let count = self.last_click.as_ref().map_or(1, |lc| if lc.id == id && (self.clock_s - lc.time_s) <= DOUBLE_CLICK_MAX_SECS && (p.x - lc.pos.x).hypot(p.y - lc.pos.y) <= DOUBLE_CLICK_MAX_PX { lc.count.saturating_add(1) } else { 1 });
-                    if count == 2 { self.double_clicked_ids.push(id); }
-                    if count >= 3 { self.triple_clicked_ids.push(id); }
-                    self.last_click = Some(LastClick { id, pos: p, time_s: self.clock_s, count });
-                }
-            } else { self.focused = None; }
+            if let (Some(sb), Some(p)) = (top_scrollbar, pos) {
+                just_pressed_scrollbar = true;
+                let ptr_coord = match sb.axis { Axis::Y => p.y, Axis::X => p.x };
+                let max_scroll = (sb.content_len - sb.viewport_len).max(0.0);
+                let track_travel = (sb.track_len - sb.thumb_len).max(0.0);
+                let on_thumb = ptr_coord >= sb.thumb_start && ptr_coord <= sb.thumb_start + sb.thumb_len;
+                let cur_vec = self.scroll_offsets.get(&sb.scroll_id).copied().unwrap_or(Vec2::ZERO);
+                let cur_off = match sb.axis { Axis::Y => cur_vec.y, Axis::X => cur_vec.x }.clamp(0.0, max_scroll);
+                let start_off = if on_thumb {
+                    cur_off
+                } else if track_travel > 0.0 && max_scroll > 0.0 {
+                    let target = (((ptr_coord - sb.track_start - sb.thumb_len * 0.5) / track_travel).clamp(0.0, 1.0)) * max_scroll;
+                    if (target - cur_off).abs() > 1e-4 {
+                        let off = self.scroll_offsets.entry(sb.scroll_id).or_insert(Vec2::ZERO);
+                        match sb.axis { Axis::Y => off.y = target, Axis::X => off.x = target }
+                    }
+                    target
+                } else {
+                    cur_off
+                };
+                self.active_scrollbar = Some(ActiveScrollbar {
+                    scroll_id: sb.scroll_id,
+                    axis: sb.axis,
+                    drag_start_ptr: ptr_coord,
+                    drag_start_offset: start_off,
+                    track_travel,
+                    max_scroll,
+                });
+                self.hovered_scrollbar = Some((sb.scroll_id, sb.axis));
+                self.hovered = None;
+                self.scroll_gen += 1;
+            } else {
+                if self.active_scrollbar.take().is_some() { self.scroll_gen += 1; }
+                if let Some(id) = self.hovered {
+                    (self.active, just_pressed_active, self.focused) = (Some(id), true, Some(id));
+                    self.edits.push((id, Edit::Begin));
+                    self.gesture.press(id);
+                    self.caret_blink_epoch_s = self.clock_s;
+                    if let Some(p) = pos {
+                        let count = self.last_click.as_ref().map_or(1, |lc| if lc.id == id && (self.clock_s - lc.time_s) <= DOUBLE_CLICK_MAX_SECS && (p.x - lc.pos.x).hypot(p.y - lc.pos.y) <= DOUBLE_CLICK_MAX_PX { lc.count.saturating_add(1) } else { 1 });
+                        if count == 2 { self.double_clicked_ids.push(id); }
+                        if count >= 3 { self.triple_clicked_ids.push(id); }
+                        self.last_click = Some(LastClick { id, pos: p, time_s: self.clock_s, count });
+                    }
+                } else { self.focused = None; }
+            }
         }
         for (i, b) in [Button::Secondary, Button::Middle].into_iter().enumerate() {
             if input.pointer.pressed == Some(b) { self.held_by[i] = self.hovered; }
             if input.pointer.released == Some(b) && let Some(id) = self.held_by[i].take() && self.hovered == Some(id) { self.clicked_ids.push((id, b)); }
+        }
+
+        if !just_pressed_scrollbar && let Some(drag) = self.active_scrollbar {
+            if input.pointer.down.primary && let Some(cur) = pos && drag.track_travel > 0.0 && drag.max_scroll > 0.0 {
+                let ptr_coord = match drag.axis { Axis::Y => cur.y, Axis::X => cur.x };
+                let new_off = (drag.drag_start_offset + (ptr_coord - drag.drag_start_ptr) * (drag.max_scroll / drag.track_travel)).clamp(0.0, drag.max_scroll);
+                let off = self.scroll_offsets.entry(drag.scroll_id).or_insert(Vec2::ZERO);
+                let old_off = match drag.axis { Axis::Y => off.y, Axis::X => off.x };
+                if (new_off - old_off).abs() > 1e-4 {
+                    match drag.axis { Axis::Y => off.y = new_off, Axis::X => off.x = new_off }
+                    self.scroll_gen += 1;
+                }
+            }
+            if input.pointer.released == Some(Button::Primary) || !input.pointer.down.primary {
+                self.active_scrollbar = None;
+                self.hovered_scrollbar = top_scrollbar.map(|s| (s.scroll_id, s.axis));
+                self.hovered = top_named;
+                self.press_pos = None;
+                self.scroll_gen += 1;
+            }
+        }
+
+        if self.hovered_scrollbar != prev_hov_sb {
+            self.scroll_gen += 1;
         }
 
         if !just_pressed_active && let (Some(active_id), Some(cur), Some(prev)) = (&self.active, pos, self.last_pointer) && input.pointer.down.primary {
@@ -875,21 +1145,26 @@ impl Ui {
         }
     }
 
-    fn sync_scroll_keys(el: &El, memos: &MemoStore, keys: &mut FastMap<Id, u64>, offsets: &mut FastMap<Id, f32>, scroll_gen: &mut u64) {
+    fn sync_scroll_keys(
+        el: &El, memos: &MemoStore, keys: &mut FastMap<Id, u64>, offsets: &mut FastMap<Id, Vec2>,
+        set_this_frame: &[Id], scroll_gen: &mut u64,
+    ) {
         if let ElKind::Memo(uid, id) = el.kind {
             let inner = if memos.owns(uid) {
                 memos.slot(uid, id).filter(|m| m.has_scroll_key).map(|m| &m.el)
             } else {
                 memos.cross_els.get(&(uid, id)).or_else(|| memos.shared.get(&(uid, id)).map(|m| &m.el))
             };
-            if let Some(m_el) = inner { Self::sync_scroll_keys(m_el, memos, keys, offsets, scroll_gen); }
+            if let Some(m_el) = inner { Self::sync_scroll_keys(m_el, memos, keys, offsets, set_this_frame, scroll_gen); }
             return;
         }
-        if el.scroll && let (Some(id), Some(k)) = (el.id, el.rare.as_ref().and_then(|r| r.scroll_key)) && keys.insert(id, k).is_some_and(|prev| prev != k) {
-            offsets.insert(id, 0.0);
+        if el.scroll && let (Some(id), Some(k)) = (el.id, el.rare.as_ref().and_then(|r| r.scroll_key)) && keys.insert(id, k).is_some_and(|prev| prev != k)
+            && !set_this_frame.contains(&id)
+        {
+            offsets.insert(id, Vec2::ZERO);
             *scroll_gen += 1;
         }
-        for c in &el.children { Self::sync_scroll_keys(c, memos, keys, offsets, scroll_gen); }
+        for c in &el.children { Self::sync_scroll_keys(c, memos, keys, offsets, set_this_frame, scroll_gen); }
     }
 
     pub(crate) fn finish_layout_and_paint(&mut self, mut root: El) {
@@ -914,7 +1189,7 @@ impl Ui {
         let t0 = std::time::Instant::now();
         if cache_sized { self.memos.touch_all(); }
         self.memos.sync_tree(root);
-        Self::sync_scroll_keys(root, &self.memos, &mut self.scroll_keys, &mut self.scroll_offsets, &mut self.scroll_gen);
+        Self::sync_scroll_keys(root, &self.memos, &mut self.scroll_keys, &mut self.scroll_offsets, &self.scroll_set_this_frame, &mut self.scroll_gen);
         let t1 = std::time::Instant::now();
         let mut layout_cache = std::mem::take(&mut self.layout_cache);
         let (min_sz, pref_sz) = layout_root(&mut layout_cache, root, &self.memos, self.viewport, self.default_font.as_ref(), &self.theme, &self.scroll_offsets, &self.rects);
@@ -952,12 +1227,35 @@ impl Ui {
             overlay_cmds.push(PaintCmd::Text { rect: Rect { x: tx + 7.0, y: ty + 4.0, w: m.w, h: m.h }, text: crate::dsl::TextStr::from(tip_text.as_str()), size_px: sz, color: self.ink_color(), font: self.default_font.as_ref().and_then(|f| f.face.clone()), weight: 400, axes: Vec::new(), align: TextAlign::Start, max_lines: None, wrap: false });
         }
 
+        let mut clamped_any = false;
+        for (&id, &b) in &self.scroll_bounds {
+            if let Some(off) = self.scroll_offsets.get_mut(&id) {
+                let cx = off.x.clamp(0.0, b.max_x());
+                let cy = off.y.clamp(0.0, b.max_y());
+                if (off.x - cx).abs() > 1e-4 || (off.y - cy).abs() > 1e-4 {
+                    *off = Vec2::new(cx, cy);
+                    clamped_any = true;
+                }
+            }
+        }
+        self.scroll_clamped = clamped_any;
+        if let Some(drag) = self.active_scrollbar
+            && !self.scroll_bounds.contains_key(&drag.scroll_id)
+        {
+            self.active_scrollbar = None;
+            if self.hovered_scrollbar == Some((drag.scroll_id, drag.axis)) {
+                self.hovered_scrollbar = None;
+            }
+            self.scroll_gen += 1;
+        }
+        if clamped_any { self.scroll_gen += 1; }
+
         self.keyed.shift(base_cmds.len(), true);
         base_cmds.append(&mut overlay_cmds); base_hits.append(&mut overlay_hits);
         (self.last_scene.commands, self.last_scene.groups, self.hit_entries) = (base_cmds, groups, base_hits);
         self.surface_flags.clear();
         for &id in &self.focus_order { *self.surface_flags.entry(id).or_insert(0) |= SURFACE_FOCUSABLE; }
-        for h in &self.hit_entries { if h.disabled { *self.surface_flags.entry(h.id).or_insert(0) |= SURFACE_DISABLED; } }
+        for h in &self.hit_entries { if h.disabled && h.id.is_named() { *self.surface_flags.entry(h.id).or_insert(0) |= SURFACE_DISABLED; } }
         self.keyed.publish(&mut self.last_scene.keyed);
         self.memos.publish(&mut self.last_scene.keyed);
         self.memos.end_frame();
@@ -972,9 +1270,16 @@ impl Ui {
 
     pub(crate) fn current_frame(&self) -> Frame<'_> {
         let find_hit = |id: Id| self.hit_entries.iter().rev().find(|e| e.id == id);
-        let cursor = self.active.and_then(find_hit)
-            .or_else(|| self.last_pointer.and_then(|p| self.hit_entries.iter().rev().find(|e| !e.disabled && e.contains(p))))
-            .map_or(Cursor::Default, |e| e.cursor);
+        let cursor = if self.active_scrollbar.is_some() {
+            Cursor::Pointer
+        } else {
+            self.active.and_then(find_hit)
+                .or_else(|| self.last_pointer.and_then(|p| {
+                    let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
+                    self.hit_entries.iter().rev().find(|e| !e.disabled && (e.in_overlay || !over_overlay) && e.contains(p))
+                }))
+                .map_or(Cursor::Default, |e| e.cursor)
+        };
         let ime = self.focused.and_then(find_hit).map(|e| (Vec2::new(e.rect.x, e.rect.y), Size::new(e.rect.w, e.rect.h)));
         let animating = self.is_animating();
         let repaint_after = if animating { Some(Duration::from_millis(16)) }
@@ -1153,18 +1458,21 @@ impl Ui {
             let hit_rect = eff_clip.map_or(shape_rect, |c| intersect_core(shape_rect, c));
             if hit_rect.w > 0.0 && hit_rect.h > 0.0 {
                 let tip = if owned { el.tip.take().map(std::sync::Arc::<str>::from) } else { el.tip.as_deref().map(std::sync::Arc::<str>::from) };
-                ctx.hits(is_overlay).push(HitEntry { id, rect: hit_rect, path: outline_path.clone(), cursor, tip, disabled: is_disabled, in_overlay: is_overlay });
+                ctx.hits(is_overlay).push(HitEntry { id, rect: hit_rect, path: outline_path.clone(), cursor, tip, disabled: is_disabled, in_overlay: is_overlay, scrollbar: None });
             }
         };
+        let (scroll_x, scroll_y) = el.resolved_scroll_axes();
         if let Some(id) = el.id {
             self.rects.insert(id, rect);
             if rec { self.memo_rec.top_mut().rects.push((id, rect)); }
             if let Some(p) = parent { self.ancestry.link(id, p); if rec { self.memo_rec.top_mut().ancestry.push((id, p)); } }
             if el.focusable && !is_disabled { self.focus_order.push(id); }
             if el.scroll {
+                let inner_w = (rect.w - el.pad[1].max(0.0) - el.pad[3].max(0.0)).max(0.0);
                 let inner_h = (rect.h - el.pad[0].max(0.0) - el.pad[2].max(0.0)).max(0.0);
-                self.scroll_bounds.insert(id, (laid.content_h, inner_h));
-                if rec { let t = self.memo_rec.top_mut(); t.scroll_bounds.push((id, (laid.content_h, inner_h))); t.has_scroll = true; }
+                let bounds = ScrollBounds { content_w: laid.content_w, content_h: laid.content_h, inner_w, inner_h, scroll_x, scroll_y };
+                self.scroll_bounds.insert(id, bounds);
+                if rec { let t = self.memo_rec.top_mut(); t.scroll_bounds.push((id, bounds)); t.has_scroll = true; }
             }
             let interactive = el.focusable || el.scroll || el_cursor.is_some() || el.tip.is_some()
                 || matches!(el.kind, ElKind::Block | ElKind::Stack | ElKind::Row | ElKind::Col | ElKind::Grid(_) | ElKind::Canvas(_));
@@ -1413,14 +1721,155 @@ impl Ui {
 
         if !clipped_out && el.scroll && !no_scrollbar {
             if rec { self.memo_rec.top_mut().has_scroll = true; }
-            let inner_h = (rect.h - el.pad[0].max(0.0) - el.pad[2].max(0.0)).max(0.0);
-            if laid.content_h > inner_h + 0.5 && inner_h > 8.0 {
-                let sy = el.id.and_then(|id| self.scroll_offsets.get(&id).copied()).unwrap_or(0.0);
-                let thumb_h = (inner_h * (inner_h / laid.content_h).clamp(0.1, 1.0)).max(16.0);
-                let thumb_y = rect.y + el.pad[0].max(0.0) + (sy / (laid.content_h - inner_h).max(1.0)).clamp(0.0, 1.0) * (inner_h - thumb_h);
-                let tr = Rect { x: rect.x + rect.w - 6.0, y: thumb_y, w: 4.0, h: thumb_h };
-                inner_ink.add(tr);
-                ctx.cmds(is_overlay).push(PaintCmd::Quad { rect: tr, radius: [2.0; 4], squircle_n: 2.0, fill: Some(Paint::Solid([0.6, 0.65, 0.72, 0.45])), stroke: None });
+            let pad_top = el.pad[0].max(0.0);
+            let pad_left = el.pad[3].max(0.0);
+            let inner_w = (rect.w - el.pad[1].max(0.0) - pad_left).max(0.0);
+            let inner_h = (rect.h - pad_top - el.pad[2].max(0.0)).max(0.0);
+            let show_v = scroll_y && laid.content_h > inner_h + 0.5 && inner_h > 4.0;
+            let show_h = scroll_x && laid.content_w > inner_w + 0.5 && inner_w > 4.0;
+            let corner = if show_v && show_h { SCROLLBAR_HIT_GUTTER } else { 0.0 };
+            let raw_off = el.id.and_then(|id| self.scroll_offsets.get(&id).copied()).unwrap_or(Vec2::ZERO);
+
+            if show_v {
+                let track_len = (inner_h - corner).max(0.0);
+                if track_len > 4.0 {
+                    let max_y = (laid.content_h - inner_h).max(0.0);
+                    let sy = raw_off.y.clamp(0.0, max_y);
+                    let thumb_h = (track_len * (inner_h / laid.content_h).clamp(0.0, 1.0))
+                        .max(SCROLLBAR_MIN_THUMB.min(track_len))
+                        .min(track_len);
+                    let travel = (track_len - thumb_h).max(0.0);
+                    let track_y = rect.y + pad_top;
+                    let thumb_y = track_y + if max_y > 0.0 { (sy / max_y).clamp(0.0, 1.0) * travel } else { 0.0 };
+                    let is_drag = el.id.is_some_and(|id| self.active_scrollbar.is_some_and(|s| s.scroll_id == id && s.axis == Axis::Y));
+                    let is_hov = el.id.is_some_and(|id| self.hovered_scrollbar == Some((id, Axis::Y)));
+                    let thick = if is_drag || is_hov { SCROLLBAR_HOVER_THICKNESS } else { SCROLLBAR_VISUAL_THICKNESS };
+                    let x = rect.x + rect.w - SCROLLBAR_EDGE_MARGIN - thick;
+                    if is_drag || is_hov {
+                        let track_vis = Rect { x, y: track_y, w: thick, h: track_len };
+                        inner_ink.add(track_vis);
+                        ctx.cmds(is_overlay).push(PaintCmd::Quad {
+                            rect: track_vis,
+                            radius: [thick * 0.5; 4],
+                            squircle_n: 2.0,
+                            fill: Some(Paint::Solid(self.theme_cache.ink.with_alpha(0.08).to_linear_rgba().to_array())),
+                            stroke: None,
+                        });
+                    }
+                    let thumb_color = if is_drag {
+                        self.theme_cache.ink.with_alpha(0.80)
+                    } else if is_hov {
+                        self.theme_cache.ink.with_alpha(0.55)
+                    } else {
+                        self.theme_cache.dim.with_alpha(0.45)
+                    };
+                    let tr = Rect { x, y: thumb_y, w: thick, h: thumb_h };
+                    inner_ink.add(tr);
+                    ctx.cmds(is_overlay).push(PaintCmd::Quad {
+                        rect: tr,
+                        radius: [thick * 0.5; 4],
+                        squircle_n: 2.0,
+                        fill: Some(Paint::Solid(thumb_color.to_linear_rgba().to_array())),
+                        stroke: None,
+                    });
+                    if let Some(id) = el.id {
+                        let gutter_w = SCROLLBAR_HIT_GUTTER.min(rect.w);
+                        let gutter = Rect { x: rect.x + rect.w - gutter_w, y: track_y, w: gutter_w, h: track_len };
+                        let hit_rect = eff_clip.map_or(gutter, |c| intersect_core(gutter, c));
+                        if hit_rect.w > 0.0 && hit_rect.h > 0.0 {
+                            ctx.hits(is_overlay).push(HitEntry {
+                                id: Id::default(),
+                                rect: hit_rect,
+                                path: None,
+                                cursor: Cursor::Pointer,
+                                tip: None,
+                                disabled: is_disabled,
+                                in_overlay: is_overlay,
+                                scrollbar: Some(ScrollbarHit {
+                                    scroll_id: id,
+                                    axis: Axis::Y,
+                                    track_start: track_y,
+                                    track_len,
+                                    thumb_start: thumb_y,
+                                    thumb_len: thumb_h,
+                                    content_len: laid.content_h,
+                                    viewport_len: inner_h,
+                                }),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if show_h {
+                let track_len = (inner_w - corner).max(0.0);
+                if track_len > 4.0 {
+                    let max_x = (laid.content_w - inner_w).max(0.0);
+                    let sx = raw_off.x.clamp(0.0, max_x);
+                    let thumb_w = (track_len * (inner_w / laid.content_w).clamp(0.0, 1.0))
+                        .max(SCROLLBAR_MIN_THUMB.min(track_len))
+                        .min(track_len);
+                    let travel = (track_len - thumb_w).max(0.0);
+                    let track_x = rect.x + pad_left;
+                    let thumb_x = track_x + if max_x > 0.0 { (sx / max_x).clamp(0.0, 1.0) * travel } else { 0.0 };
+                    let is_drag = el.id.is_some_and(|id| self.active_scrollbar.is_some_and(|s| s.scroll_id == id && s.axis == Axis::X));
+                    let is_hov = el.id.is_some_and(|id| self.hovered_scrollbar == Some((id, Axis::X)));
+                    let thick = if is_drag || is_hov { SCROLLBAR_HOVER_THICKNESS } else { SCROLLBAR_VISUAL_THICKNESS };
+                    let y = rect.y + rect.h - SCROLLBAR_EDGE_MARGIN - thick;
+                    if is_drag || is_hov {
+                        let track_vis = Rect { x: track_x, y, w: track_len, h: thick };
+                        inner_ink.add(track_vis);
+                        ctx.cmds(is_overlay).push(PaintCmd::Quad {
+                            rect: track_vis,
+                            radius: [thick * 0.5; 4],
+                            squircle_n: 2.0,
+                            fill: Some(Paint::Solid(self.theme_cache.ink.with_alpha(0.08).to_linear_rgba().to_array())),
+                            stroke: None,
+                        });
+                    }
+                    let thumb_color = if is_drag {
+                        self.theme_cache.ink.with_alpha(0.80)
+                    } else if is_hov {
+                        self.theme_cache.ink.with_alpha(0.55)
+                    } else {
+                        self.theme_cache.dim.with_alpha(0.45)
+                    };
+                    let tr = Rect { x: thumb_x, y, w: thumb_w, h: thick };
+                    inner_ink.add(tr);
+                    ctx.cmds(is_overlay).push(PaintCmd::Quad {
+                        rect: tr,
+                        radius: [thick * 0.5; 4],
+                        squircle_n: 2.0,
+                        fill: Some(Paint::Solid(thumb_color.to_linear_rgba().to_array())),
+                        stroke: None,
+                    });
+                    if let Some(id) = el.id {
+                        let gutter_h = SCROLLBAR_HIT_GUTTER.min(rect.h);
+                        let gutter = Rect { x: track_x, y: rect.y + rect.h - gutter_h, w: track_len, h: gutter_h };
+                        let hit_rect = eff_clip.map_or(gutter, |c| intersect_core(gutter, c));
+                        if hit_rect.w > 0.0 && hit_rect.h > 0.0 {
+                            ctx.hits(is_overlay).push(HitEntry {
+                                id: Id::default(),
+                                rect: hit_rect,
+                                path: None,
+                                cursor: Cursor::Pointer,
+                                tip: None,
+                                disabled: is_disabled,
+                                in_overlay: is_overlay,
+                                scrollbar: Some(ScrollbarHit {
+                                    scroll_id: id,
+                                    axis: Axis::X,
+                                    track_start: track_x,
+                                    track_len,
+                                    thumb_start: thumb_x,
+                                    thumb_len: thumb_w,
+                                    content_len: laid.content_w,
+                                    viewport_len: inner_w,
+                                }),
+                            });
+                        }
+                    }
+                }
             }
         }
         if !clipped_out && el.clip {
@@ -1507,10 +1956,16 @@ impl Ui {
     pub fn edits(&self) -> &[(Id, Edit)] { &self.edits }
     pub fn close(&mut self) -> Vec<(Id, Edit)> {
         if let Some(id) = self.active.take() { self.edits.push((id, Edit::End)); }
-        (self.hovered, self.focused) = (None, None);
+        (self.hovered, self.focused, self.active_scrollbar, self.hovered_scrollbar) = (None, None, None, None);
         self.edits.clone()
     }
-    pub fn cancel(&mut self) { self.gesture.cancel(); self.held_keys.clear(); if let Some(id) = self.active.take() { self.edits.push((id, Edit::End)); } }
+    pub fn cancel(&mut self) {
+        self.gesture.cancel();
+        self.held_keys.clear();
+        let sb_cleared = self.active_scrollbar.take().is_some() | self.hovered_scrollbar.take().is_some();
+        if sb_cleared { self.scroll_gen += 1; }
+        if let Some(id) = self.active.take() { self.edits.push((id, Edit::End)); }
+    }
     pub fn scene(&self) -> &ResolvedScene { &self.last_scene }
     /// Where the last frame spent its time ([`FrameStages`]).
     #[must_use] pub const fn stages(&self) -> FrameStages { self.stages }

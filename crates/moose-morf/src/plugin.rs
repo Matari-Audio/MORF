@@ -171,6 +171,7 @@ impl View for DynView {
     fn rescaled(&mut self, scale: f64, logical: (u32, u32)) { self.0.rescaled(scale, logical); }
     fn claims_key(&self, key: &morf::Key, mods: morf::Mods) -> bool { self.0.claims_key(key, mods) }
     fn still(&self, ui: &Ui) -> bool { self.0.still(ui) }
+    fn hover_only_on_target_change(&self, ui: &Ui) -> bool { self.0.hover_only_on_target_change(ui) }
     fn min_size(&self) -> morf::Size { self.0.min_size() }
 }
 

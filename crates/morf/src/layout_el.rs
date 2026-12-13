@@ -2,6 +2,7 @@
 //! Direct 2-pass Flex / Grid / Stack / Fits / Wrap / Scroll layout engine over `El`.
 
 use morf_core::{Rect, Size};
+use morf_interact::Vec2;
 use morf_text::wrap_lines;
 use morf_theme::Theme;
 
@@ -11,7 +12,7 @@ use crate::runtime::MemoStore;
 #[derive(Clone, Copy)]
 struct LayoutEnv<'a> {
     memos: &'a MemoStore, viewport: Size, rects: &'a FastMap<Id, Rect>,
-    default_font: Option<&'a Font>, theme: &'a Theme, scroll_offsets: &'a FastMap<Id, f32>,
+    default_font: Option<&'a Font>, theme: &'a Theme, scroll_offsets: &'a FastMap<Id, Vec2>,
 }
 
 
@@ -21,11 +22,12 @@ pub(crate) struct LayoutNode {
     pub first_child: u32,
     pub child_count: u32,
     pub fits_chosen: Option<usize>,
+    pub content_w: f32,
     pub content_h: f32,
 }
 
 impl LayoutNode {
-    const EMPTY: Self = Self { rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, first_child: 0, child_count: 0, fits_chosen: None, content_h: 0.0 };
+    const EMPTY: Self = Self { rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, first_child: 0, child_count: 0, fits_chosen: None, content_w: 0.0, content_h: 0.0 };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,6 +94,7 @@ impl LayoutCache {
 #[inline]
 fn layout_node_eq(a: &LayoutNode, b: &LayoutNode) -> bool {
     a.first_child == b.first_child && a.child_count == b.child_count && a.fits_chosen == b.fits_chosen
+        && f32_bits(a.content_w) == f32_bits(b.content_w)
         && f32_bits(a.content_h) == f32_bits(b.content_h)
         && f32_bits(a.rect.x) == f32_bits(b.rect.x) && f32_bits(a.rect.y) == f32_bits(b.rect.y)
         && f32_bits(a.rect.w) == f32_bits(b.rect.w) && f32_bits(a.rect.h) == f32_bits(b.rect.h)
@@ -131,14 +134,14 @@ fn subtree_key_el(el: &El, env: LayoutEnv<'_>, sub_meta: &mut FastMap<usize, Sub
     let mut has_overlay = *overlay;
     if let Some(r) = rare.as_deref() {
         let ElRare {
-            min_w, min_h, max_w, max_h, text_size, text_align, wrap_text, max_lines, scroll_key: _, wrap,
+            min_w, min_h, max_w, max_h, text_size, text_align, wrap_text, max_lines, scroll_key: _, scroll_axis, wrap,
             aspect, weld_k: _, cursor: _, centered, font, axes, overlay_pos, pin_to, min_col, grid_tracks, reserve,
             reserve_all, line_gap, rotation: _, no_scrollbar: _, layout_spring: _, anchor, union_weld: _, concave_radius: _, nudge, outline: _,
         } = r;
         k = k.u64(1);
         for v in [*min_w, *min_h, *max_w, *max_h, *text_size, *aspect, *min_col] { k = k.opt_f32_norm(v); }
         k = k.f32_norm(nudge.0).f32_norm(nudge.1)
-            .u64(*text_align as u64 | u64::from(*wrap_text) << 8 | u64::from(*wrap) << 9 | u64::from(*centered) << 10)
+            .u64(*text_align as u64 | u64::from(*wrap_text) << 8 | u64::from(*wrap) << 9 | u64::from(*centered) << 10 | (*scroll_axis as u64) << 12)
             .u64(max_lines.map_or(0, |n| n as u64 + 1)).font(font.as_ref()).u64(axes.len() as u64);
         for (tag, v) in axes { k = k.u64(u64::from(u32::from_le_bytes(*tag))).f32_norm(*v); }
         k = match overlay_pos { Some((x, y)) => k.u64(1).f32_norm(*x).f32_norm(*y), None => k.u64(0) };
@@ -156,7 +159,10 @@ fn subtree_key_el(el: &El, env: LayoutEnv<'_>, sub_meta: &mut FastMap<usize, Sub
     } else {
         k = k.u64(0);
     }
-    if *scroll && let Some(id) = id { k = k.str(id).opt_f32_norm(env.scroll_offsets.get(id).copied()); }
+    if *scroll && let Some(id) = id {
+        let off = env.scroll_offsets.get(id).copied();
+        k = k.str(id).opt_f32_norm(off.map(|v| v.x)).opt_f32_norm(off.map(|v| v.y));
+    }
     k = k.u64(children.len() as u64);
     for c in children {
         let cm = subtree_key_el(c, env, sub_meta);
@@ -363,20 +369,24 @@ fn measure_el(cache: &mut LayoutCache, el: &El, env: LayoutEnv<'_>, avail: Size,
         ElKind::Icon(ch) => { let mut buf = [0u8; 4]; measure_text_with_face(face_for(el, env.default_font), ch.encode_utf8(&mut buf), text_size_for(el, env.default_font, env.theme), el_axes(el)) }
         ElKind::Image(img) => Size::new(img.width() as f32, img.height() as f32),
         ElKind::Stack => {
+            let (scroll_x, scroll_y) = el.resolved_scroll_axes();
+            let ca = Size::new(if scroll_x { f32::INFINITY } else { inner_avail.w }, if scroll_y { f32::INFINITY } else { inner_avail.h });
             let has_intrinsic_w = el.width == Len::Fit
                 && el.children.iter().map(|c| env.memos.resolve(c)).any(|c| !c.overlay && !matches!(c.width, Len::Fill | Len::Pct(_)));
             let has_intrinsic_h = el.height == Len::Fit
                 && el.children.iter().map(|c| env.memos.resolve(c)).any(|c| !c.overlay && !matches!(c.height, Len::Fill | Len::Pct(_)));
             el.children.iter().map(|c| env.memos.resolve(c)).filter(|c| !c.overlay).fold(Size::new(0.0, 0.0), |acc, c| {
-                let cs = measure_el(cache, c, env, inner_avail, next_c);
+                let cs = measure_el(cache, c, env, ca, next_c);
                 let cw = if has_intrinsic_w && matches!(c.width, Len::Fill | Len::Pct(_)) { 0.0 } else { cs.w };
                 let ch = if has_intrinsic_h && matches!(c.height, Len::Fill | Len::Pct(_)) { 0.0 } else { cs.h };
                 Size::new(acc.w.max(cw), acc.h.max(ch))
             })
         }
         ElKind::Block | ElKind::Spacer | ElKind::Canvas(_) | ElKind::Memo(_, _) => {
+            let (scroll_x, scroll_y) = el.resolved_scroll_axes();
+            let ca = Size::new(if scroll_x { f32::INFINITY } else { inner_avail.w }, if scroll_y { f32::INFINITY } else { inner_avail.h });
             el.children.iter().map(|c| env.memos.resolve(c)).filter(|c| !c.overlay).fold(Size::new(0.0, 0.0), |acc, c| {
-                let cs = measure_el(cache, c, env, inner_avail, next_c);
+                let cs = measure_el(cache, c, env, ca, next_c);
                 Size::new(acc.w.max(cs.w), acc.h.max(cs.h))
             })
         }
@@ -393,7 +403,8 @@ fn measure_el(cache: &mut LayoutCache, el: &El, env: LayoutEnv<'_>, avail: Size,
         }
         ElKind::Row | ElKind::Col => {
             let is_row = matches!(el.kind, ElKind::Row);
-            let ca = if !is_row && el.scroll { Size::new(inner_avail.w, f32::INFINITY) } else { inner_avail };
+            let (scroll_x, scroll_y) = el.resolved_scroll_axes();
+            let ca = Size::new(if scroll_x { f32::INFINITY } else { inner_avail.w }, if scroll_y { f32::INFINITY } else { inner_avail.h });
             let (mut main_sum, mut cross_max, mut n) = (0.0f32, 0.0f32, 0usize);
             for c in el.children.iter().map(|c| env.memos.resolve(c)).filter(|c| !c.overlay) {
                 let cs = measure_el(cache, c, env, ca, next_c);
@@ -405,13 +416,15 @@ fn measure_el(cache: &mut LayoutCache, el: &El, env: LayoutEnv<'_>, avail: Size,
             if is_row { Size::new(main, cross_max) } else { Size::new(cross_max, main) }
         }
         ElKind::Grid(cols) => {
+            let (_, scroll_y) = el.resolved_scroll_axes();
+            let cell_h = if scroll_y { f32::INFINITY } else { inner_avail.h };
             let cols = eff_grid_cols(el, *cols, inner_avail.w);
             let cws_base = grid_col_widths(cache, el, env, cols, inner_avail, gap, next_c);
             let (mut total_h, mut max_cw, mut rh, mut n) = (0.0f32, 0.0f32, 0.0f32, 0usize);
             for ch in el.children.iter().map(|c| env.memos.resolve(c)).filter(|c| !c.overlay) {
                 let c = n % cols;
                 if c == 0 && n > 0 { total_h += rh; rh = 0.0; }
-                let cs = measure_el(cache, ch, env, Size::new(cache.grid_cws[cws_base + c], inner_avail.h), next_c);
+                let cs = measure_el(cache, ch, env, Size::new(cache.grid_cws[cws_base + c], cell_h), next_c);
                 rh = rh.max(cs.h); max_cw = max_cw.max(cs.w); n += 1;
             }
             cache.grid_cws.truncate(cws_base);
@@ -439,11 +452,14 @@ fn content_floor_h(el: &El, default_font: Option<&Font>, theme: &Theme, memos: &
     let el = memos.resolve(el);
     if let Some(mh) = el.rare.as_deref().and_then(|r| r.min_h) { return sanitize(mh); }
     let (pad, gap) = (sanitize(el.pad[0]) + sanitize(el.pad[2]), sanitize(el.gap));
+    if el.resolved_scroll_axes().1 {
+        let h = pad;
+        return if let Len::Px(v) = el.height { h.min(sanitize(v)) } else { h };
+    }
     let inner = match &el.kind {
         ElKind::Text(s) => measure_text_el(el, s, f32::INFINITY, default_font, theme).h,
         ElKind::Icon(_) => measure_text_el(el, "M", f32::INFINITY, default_font, theme).h,
         ElKind::Row => el.children.iter().map(|c| memos.resolve(c)).filter(|c| !c.overlay).map(|c| content_floor_h(c, default_font, theme, memos)).fold(0.0f32, f32::max),
-        ElKind::Col if el.scroll => 0.0,
         ElKind::Col => {
             let (mut sh, mut n) = (0.0f32, 0usize);
             for c in el.children.iter().map(|c| memos.resolve(c)).filter(|c| !c.overlay) { sh += content_floor_h(c, default_font, theme, memos); n += 1; }
@@ -465,7 +481,8 @@ fn compute_floor_cached(cache: &mut LayoutCache, el: &El, memos: &MemoStore) -> 
         if let Some(&hit) = cache.prev_floor.get(&sk) { cache.curr_floor.insert(sk, hit); return hit; }
     }
     let (pad, gap) = (el.pad.map(sanitize), sanitize(el.gap));
-    let content = match &el.kind {
+    let (scroll_x, scroll_y) = el.resolved_scroll_axes();
+    let raw_content = match &el.kind {
         ElKind::Row | ElKind::Col => {
             let (mut sw, mut sh, mut mw, mut mh, mut n) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0usize);
             for c in &el.children {
@@ -475,7 +492,7 @@ fn compute_floor_cached(cache: &mut LayoutCache, el: &El, memos: &MemoStore) -> 
                 sw += f.w; sh += f.h; mw = mw.max(f.w); mh = mh.max(f.h); n += 1;
             }
             let g = gap * n.saturating_sub(1) as f32;
-            if matches!(el.kind, ElKind::Row) { Size::new(if el_wrap(el) { mw } else { sw + g }, mh) } else { Size::new(mw, if el.scroll { 0.0 } else { sh + g }) }
+            if matches!(el.kind, ElKind::Row) { Size::new(if el_wrap(el) { mw } else { sw + g }, mh) } else { Size::new(mw, sh + g) }
         }
         ElKind::Fits => {
             let mut acc: Option<Size> = None;
@@ -512,6 +529,7 @@ fn compute_floor_cached(cache: &mut LayoutCache, el: &El, memos: &MemoStore) -> 
         }
         _ => Size::new(0.0, 0.0),
     };
+    let content = Size::new(if scroll_x { 0.0 } else { raw_content.w }, if scroll_y { 0.0 } else { raw_content.h });
     let mut fw = el.rare.as_deref().and_then(|r| r.min_w).map_or(content.w + pad[1] + pad[3], sanitize);
     let mut fh = el.rare.as_deref().and_then(|r| r.min_h).map_or(content.h + pad[0] + pad[2], sanitize);
     if el.shrink == 0.0 {
@@ -534,7 +552,7 @@ fn pick_fits_child(cache: &mut LayoutCache, el: &El, env: LayoutEnv<'_>, avail: 
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_root(
-    cache: &mut LayoutCache, root: &El, memos: &MemoStore, viewport: Size, default_font: Option<&Font>, theme: &Theme, scroll_offsets: &FastMap<Id, f32>, rects: &FastMap<Id, Rect>,
+    cache: &mut LayoutCache, root: &El, memos: &MemoStore, viewport: Size, default_font: Option<&Font>, theme: &Theme, scroll_offsets: &FastMap<Id, Vec2>, rects: &FastMap<Id, Rect>,
 ) -> (Size, Size) {
     let (vw, vh) = (sanitize(viewport.w), sanitize(viewport.h));
     let env = LayoutEnv { memos, viewport: Size::new(vw, vh), rects, default_font, theme, scroll_offsets };
@@ -655,6 +673,8 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
         let mut y = inner_y;
         let row_gap = el.rare.as_deref().and_then(|r| r.line_gap).map_or(gap, sanitize);
         let parent_align = el.align.unwrap_or(if el_centered(el) { Align::Center } else { Align::Start });
+        let (scroll_x, scroll_y) = el.resolved_scroll_axes();
+        let mut content_w = 0.0f32;
         for li in 0..cache.wrap_lines.len() {
             let (s, e) = cache.wrap_lines[li];
             let count = e - s;
@@ -674,9 +694,22 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
                 cache.nodes[first + idx].rect = Rect { x, y: y + y_off, w, h };
                 x += w + gap;
             }
+            content_w = content_w.max((x - inner_x - gap).max(0.0));
             y += line_h + row_gap;
         }
-        cache.nodes[node_idx] = LayoutNode { rect, first_child: if el.children.is_empty() { 0 } else { first as u32 }, child_count: el.children.len() as u32, fits_chosen: None, content_h: (y - inner_y - row_gap).max(0.0) };
+        let content_h = (y - inner_y - row_gap).max(0.0);
+        if scroll_x || scroll_y {
+            let raw = el.id.and_then(|id| env.scroll_offsets.get(&id).copied()).unwrap_or(Vec2::ZERO);
+            let sx = if scroll_x { raw.x.clamp(0.0, (content_w - inner_w).max(0.0)) } else { 0.0 };
+            let sy = if scroll_y { raw.y.clamp(0.0, (content_h - inner_h).max(0.0)) } else { 0.0 };
+            if sx != 0.0 || sy != 0.0 {
+                for &(idx, _) in &cache.wrap_items {
+                    cache.nodes[first + idx].rect.x -= sx;
+                    cache.nodes[first + idx].rect.y -= sy;
+                }
+            }
+        }
+        cache.nodes[node_idx] = LayoutNode { rect, first_child: if el.children.is_empty() { 0 } else { first as u32 }, child_count: el.children.len() as u32, fits_chosen: None, content_w: if scroll_x { content_w } else { inner_w }, content_h };
         layout_children(cache, el, first, next_c, env);
         return;
     }
@@ -687,8 +720,9 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
         cache.nodes.resize(first + el.children.len(), LayoutNode::EMPTY);
         cache.flow_indices.clear();
         for (i, c) in el.children.iter().enumerate() { if !env.memos.resolve(c).overlay { cache.flow_indices.push(i); } }
-        let (n, is_scroll_col) = (cache.flow_indices.len(), !is_row && el.scroll);
-        let child_avail = if is_scroll_col { Size::new(inner_w, f32::INFINITY) } else { inner_avail };
+        let (scroll_x, scroll_y) = el.resolved_scroll_axes();
+        let (n, is_scroll_main, is_scroll_cross) = (cache.flow_indices.len(), if is_row { scroll_x } else { scroll_y }, if is_row { scroll_y } else { scroll_x });
+        let child_avail = Size::new(if scroll_x { f32::INFINITY } else { inner_w }, if scroll_y { f32::INFINITY } else { inner_h });
         let (main_avail, cross_avail) = if is_row { (inner_w, inner_h) } else { (inner_h, inner_w) };
         let (main_c, cross_c) = if is_row { (next_c.w, next_c.h) } else { (next_c.h, next_c.w) };
         let total_gaps = gap * n.saturating_sub(1) as f32;
@@ -700,19 +734,19 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
             cache.measured.push(m);
             let (main_len, m_main, g) = (if is_row { c.width } else { c.height }, if is_row { m.w } else { m.h }, sanitize(c.grow));
             let raw_base = c.basis.map_or_else(|| match main_len {
-                Len::Fill if !is_scroll_col => 0.0,
+                Len::Fill if !is_scroll_main => 0.0,
                 Len::Fit => m_main,
-                _ if !is_scroll_col => resolve_len(main_len, main_avail, main_c, m_main),
+                _ if !is_scroll_main => resolve_len(main_len, main_avail, main_c, m_main),
                 _ => m_main,
             }, sanitize);
             let base = if is_row { clamp_w(c, raw_base) } else { clamp_h(c, raw_base) };
             cache.bases.push(base);
-            cache.grows.push(if is_scroll_col { 0.0 } else if g > 0.0 { g } else if main_len == Len::Fill { 1.0 } else { 0.0 });
-            cache.shrinks.push(if is_scroll_col { 0.0 } else { sanitize(c.shrink) * base });
+            cache.grows.push(if is_scroll_main { 0.0 } else if g > 0.0 { g } else if main_len == Len::Fill { 1.0 } else { 0.0 });
+            cache.shrinks.push(if is_scroll_main { 0.0 } else { sanitize(c.shrink) * base });
         }
 
         let free = main_avail - (cache.bases.iter().sum::<f32>() + total_gaps);
-        if !is_scroll_col && free.abs() > 1e-4 {
+        if !is_scroll_main && free.abs() > 1e-4 {
             let growing = free > 0.0;
             let floors_h: Option<Vec<f32>> = (!growing && !is_row).then(|| {
                 (0..n).map(|i| content_floor_h(&el.children[cache.flow_indices[i]], env.default_font, env.theme, env.memos).min(cache.bases[i])).collect()
@@ -747,11 +781,12 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
         }
 
         if is_row {
+            let row_cross_avail = if scroll_y { f32::INFINITY } else { cross_avail };
             for i in 0..n {
                 let c = env.memos.resolve(&el.children[cache.flow_indices[i]]);
                 if c.height == Len::Fit && (el_wrap_text(c) || el_wrap(c) || matches!(c.kind, ElKind::Fits | ElKind::Grid(_) | ElKind::Col | ElKind::Row)) {
                     let b = cache.bases[i];
-                    cache.measured[i] = measure_el(cache, c, env, Size::new(b, cross_avail), next_c);
+                    cache.measured[i] = measure_el(cache, c, env, Size::new(b, row_cross_avail), next_c);
                 }
             }
         }
@@ -764,13 +799,11 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
             Justify::SpaceAround => { let ex = rem / n.max(1) as f32; (ex * 0.5, gap + ex) }
             Justify::SpaceEvenly => { let ex = rem / (n + 1) as f32; (ex, gap + ex) }
         };
-        let scroll_y = if is_scroll_col {
-            el.id.and_then(|id| env.scroll_offsets.get(&id).copied()).unwrap_or(0.0).clamp(0.0, (final_used - inner_h).max(0.0))
-        } else { 0.0 };
 
         let parent_align = el.align.unwrap_or(if el_centered(el) { Align::Center } else { Align::Stretch });
         cache.cross_sizes.clear();
         let mut max_ascent = 0.0f32;
+        let mut max_cross = 0.0f32;
         for i in 0..n {
             let (c, c_main) = (env.memos.resolve(&el.children[cache.flow_indices[i]]), cache.bases[i]);
             let (cross_len, m_cross) = if is_row { (c.height, cache.measured[i].h) } else { (c.width, cache.measured[i].w) };
@@ -779,14 +812,23 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
                 Len::Fit => if let Some(r) = c.rare.as_deref().and_then(|r| r.aspect).filter(|r| r.is_finite() && *r > 0.0) {
                     if is_row { c_main / r } else { c_main * r }
                 } else if eff_align == Align::Stretch && (el.align == Some(Align::Stretch) || c.is_container() || c.align_self == Some(Align::Stretch)) {
-                    cross_avail
+                    if is_scroll_cross { cross_avail.max(m_cross) } else { cross_avail }
                 } else { m_cross },
                 _ => resolve_len(cross_len, cross_avail, cross_c, m_cross),
             };
             let c_cross = if is_row { clamp_h(c, raw_cross) } else { clamp_w(c, raw_cross) };
             if is_row && eff_align == Align::Baseline { max_ascent = max_ascent.max(el_ascent(c, c_cross, env.default_font, env.theme)); }
+            max_cross = max_cross.max(c_cross);
             cache.cross_sizes.push((c_cross, eff_align));
         }
+        let (content_w, content_h) = if is_row {
+            (final_used, if scroll_y { max_cross } else { inner_h })
+        } else {
+            (if scroll_x { max_cross } else { inner_w }, final_used)
+        };
+        let raw_off = if scroll_x || scroll_y { el.id.and_then(|id| env.scroll_offsets.get(&id).copied()).unwrap_or(Vec2::ZERO) } else { Vec2::ZERO };
+        let sx = if scroll_x { raw_off.x.clamp(0.0, (content_w - inner_w).max(0.0)) } else { 0.0 };
+        let sy = if scroll_y { raw_off.y.clamp(0.0, (content_h - inner_h).max(0.0)) } else { 0.0 };
         for i in 0..n {
             let idx = cache.flow_indices[i];
             let (c, c_main, (c_cross, eff_align)) = (env.memos.resolve(&el.children[idx]), cache.bases[i], cache.cross_sizes[i]);
@@ -794,13 +836,13 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
                 (max_ascent - el_ascent(c, c_cross, env.default_font, env.theme)).clamp(0.0, (cross_avail - c_cross).max(0.0))
             } else { align_off(cross_avail, c_cross, eff_align) };
             cache.nodes[first + idx].rect = if is_row {
-                Rect { x: inner_x + cursor, y: inner_y + cross_off, w: c_main, h: c_cross }
+                Rect { x: inner_x + cursor - sx, y: inner_y + cross_off - sy, w: c_main, h: c_cross }
             } else {
-                Rect { x: inner_x + cross_off, y: inner_y + cursor - scroll_y, w: c_cross, h: c_main }
+                Rect { x: inner_x + cross_off - sx, y: inner_y + cursor - sy, w: c_cross, h: c_main }
             };
             cursor += c_main + step_gap;
         }
-        cache.nodes[node_idx] = LayoutNode { rect, first_child: if el.children.is_empty() { 0 } else { first as u32 }, child_count: el.children.len() as u32, fits_chosen: None, content_h: if is_row { inner_h } else { final_used } };
+        cache.nodes[node_idx] = LayoutNode { rect, first_child: if el.children.is_empty() { 0 } else { first as u32 }, child_count: el.children.len() as u32, fits_chosen: None, content_w, content_h };
         layout_children(cache, el, first, next_c, env);
         return;
     }
@@ -809,33 +851,57 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
         ElKind::Stack | ElKind::Block => {
             let align = el.align.unwrap_or(if el_centered(el) { Align::Center } else { Align::Start });
             let justify = el.justify.unwrap_or(if el_centered(el) { Justify::Center } else { Justify::Start });
+            let (scroll_x, scroll_y) = el.resolved_scroll_axes();
+            let child_avail = Size::new(if scroll_x { f32::INFINITY } else { inner_w }, if scroll_y { f32::INFINITY } else { inner_h });
             let first = cache.nodes.len();
             cache.nodes.resize(first + el.children.len(), LayoutNode::EMPTY);
-            cache.nodes[node_idx] = LayoutNode { rect, first_child: if el.children.is_empty() { 0 } else { first as u32 }, child_count: el.children.len() as u32, fits_chosen: None, content_h: inner_h };
+            let (mut content_w, mut content_h) = (0.0f32, 0.0f32);
             for (i, c) in el.children.iter().enumerate() {
                 let c = env.memos.resolve(c);
-                if c.overlay {
-                    layout_positioned_overlay(cache, c, first + i, env);
+                if c.overlay { continue; }
+                let m = measure_el(cache, c, env, child_avail, next_c);
+                let (ax, ay) = if let Some((x, y)) = c.rare.as_deref().and_then(|r| r.anchor) {
+                    (Some(x), y)
                 } else {
-                    let m = measure_el(cache, c, env, inner_avail, next_c);
-                    let (ax, ay) = if let Some((x, y)) = c.rare.as_deref().and_then(|r| r.anchor) {
-                        (Some(x), y)
-                    } else {
-                        (None, c.align_self.or(if el_centered(c) { Some(Align::Center) } else { None }).unwrap_or(align))
-                    };
-                    let raw_w = if ax == Some(Align::Stretch) && matches!(c.width, Len::Fit) { inner_w } else { resolve_len(c.width, inner_w, next_c.w, m.w) };
-                    let raw_h = if ay == Align::Stretch && matches!(c.height, Len::Fit) { inner_h } else { resolve_len(c.height, inner_h, next_c.h, m.h) };
-                    let (cw, ch) = (clamp_w(c, raw_w), clamp_h(c, raw_h));
-                    let x_off = match ax {
-                        Some(x_align) => align_off(inner_w, cw, x_align),
-                        None => justify_off(inner_w, cw, if el_centered(c) { Justify::Center } else { justify }),
-                    };
-                    let crect = Rect { x: inner_x + x_off, y: inner_y + align_off(inner_h, ch, ay), w: cw, h: ch };
-                    layout_el(cache, c, first + i, crect, next_c, env);
+                    (None, c.align_self.or(if el_centered(c) { Some(Align::Center) } else { None }).unwrap_or(align))
+                };
+                let raw_w = if ax == Some(Align::Stretch) && matches!(c.width, Len::Fit) {
+                    if scroll_x { inner_w.max(m.w) } else { inner_w }
+                } else { resolve_len(c.width, inner_w, next_c.w, m.w) };
+                let raw_h = if ay == Align::Stretch && matches!(c.height, Len::Fit) {
+                    if scroll_y { inner_h.max(m.h) } else { inner_h }
+                } else { resolve_len(c.height, inner_h, next_c.h, m.h) };
+                let (cw, ch) = (clamp_w(c, raw_w), clamp_h(c, raw_h));
+                let x_off = match ax {
+                    Some(x_align) => align_off(inner_w, cw, x_align),
+                    None => justify_off(inner_w, cw, if el_centered(c) { Justify::Center } else { justify }),
+                };
+                let y_off = align_off(inner_h, ch, ay);
+                let cnudge = c.rare.as_deref().map_or((0.0, 0.0), |r| r.nudge);
+                content_w = content_w.max((x_off + cnudge.0 + cw).max(0.0));
+                content_h = content_h.max((y_off + cnudge.1 + ch).max(0.0));
+                cache.nodes[first + i].rect = Rect { x: inner_x + x_off, y: inner_y + y_off, w: cw, h: ch };
+            }
+            let (out_cw, out_ch) = (if scroll_x { content_w } else { inner_w }, if scroll_y { content_h } else { inner_h });
+            if scroll_x || scroll_y {
+                let raw = el.id.and_then(|id| env.scroll_offsets.get(&id).copied()).unwrap_or(Vec2::ZERO);
+                let sx = if scroll_x { raw.x.clamp(0.0, (content_w - inner_w).max(0.0)) } else { 0.0 };
+                let sy = if scroll_y { raw.y.clamp(0.0, (content_h - inner_h).max(0.0)) } else { 0.0 };
+                if sx != 0.0 || sy != 0.0 {
+                    for (i, c) in el.children.iter().enumerate() {
+                        if !env.memos.resolve(c).overlay {
+                            cache.nodes[first + i].rect.x -= sx;
+                            cache.nodes[first + i].rect.y -= sy;
+                        }
+                    }
                 }
             }
+            cache.nodes[node_idx] = LayoutNode { rect, first_child: if el.children.is_empty() { 0 } else { first as u32 }, child_count: el.children.len() as u32, fits_chosen: None, content_w: out_cw, content_h: out_ch };
+            layout_children(cache, el, first, next_c, env);
         }
         ElKind::Grid(cols) => {
+            let (scroll_x, scroll_y) = el.resolved_scroll_axes();
+            let cell_h = if scroll_y { f32::INFINITY } else { inner_h };
             let cols = eff_grid_cols(el, *cols, inner_w);
             let first = cache.nodes.len();
             cache.nodes.resize(first + el.children.len(), LayoutNode::EMPTY);
@@ -846,7 +912,7 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
             cache.grid_row_h.clear(); cache.grid_row_h.resize(rows, 0.0); cache.measured.clear();
             for pos in 0..n {
                 let cw = cache.grid_cws[cws_base + pos % cols];
-                let m = measure_el(cache, &el.children[cache.flow_indices[pos]], env, Size::new(cw, inner_h), next_c);
+                let m = measure_el(cache, &el.children[cache.flow_indices[pos]], env, Size::new(cw, cell_h), next_c);
                 cache.measured.push(m);
                 let rh = &mut cache.grid_row_h[pos / cols];
                 *rh = rh.max(m.h);
@@ -854,6 +920,11 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
             let align = el.align.unwrap_or(if el_centered(el) { Align::Center } else { Align::Stretch });
             let justify = el.justify.unwrap_or(if el_centered(el) { Justify::Center } else { Justify::Start });
             let row_gap = el.rare.as_deref().and_then(|r| r.line_gap).map_or(gap, sanitize);
+            let content_w = cache.grid_cws[cws_base..cws_base + cols].iter().sum::<f32>() + gap * cols.saturating_sub(1) as f32;
+            let content_h = cache.grid_row_h.iter().sum::<f32>() + row_gap * rows.saturating_sub(1) as f32;
+            let raw_off = if scroll_x || scroll_y { el.id.and_then(|id| env.scroll_offsets.get(&id).copied()).unwrap_or(Vec2::ZERO) } else { Vec2::ZERO };
+            let sx = if scroll_x { raw_off.x.clamp(0.0, (content_w - inner_w).max(0.0)) } else { 0.0 };
+            let sy = if scroll_y { raw_off.y.clamp(0.0, (content_h - inner_h).max(0.0)) } else { 0.0 };
             let (mut x, mut y) = (inner_x, inner_y);
             for pos in 0..n {
                 let idx = cache.flow_indices[pos];
@@ -865,11 +936,10 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
                 let raw_w = match c.width { Len::Fit => if eff_j == Justify::Start && !el_centered(c) && el.justify.is_none() { col_w } else { m.w.min(col_w) }, _ => resolve_len(c.width, col_w, next_c.w, m.w) };
                 let raw_h = match c.height { Len::Fit => if eff_a == Align::Stretch { row_h } else { m.h }, _ => resolve_len(c.height, row_h, next_c.h, m.h) };
                 let (cw, ch) = (clamp_w(c, raw_w), clamp_h(c, raw_h));
-                cache.nodes[first + idx].rect = Rect { x: x + justify_off(col_w, cw, eff_j), y: y + align_off(row_h, ch, eff_a), w: cw, h: ch };
+                cache.nodes[first + idx].rect = Rect { x: x + justify_off(col_w, cw, eff_j) - sx, y: y + align_off(row_h, ch, eff_a) - sy, w: cw, h: ch };
             }
-            let content_h = cache.grid_row_h.iter().sum::<f32>() + row_gap * rows.saturating_sub(1) as f32;
             cache.grid_cws.truncate(cws_base);
-            cache.nodes[node_idx] = LayoutNode { rect, first_child: if el.children.is_empty() { 0 } else { first as u32 }, child_count: el.children.len() as u32, fits_chosen: None, content_h };
+            cache.nodes[node_idx] = LayoutNode { rect, first_child: if el.children.is_empty() { 0 } else { first as u32 }, child_count: el.children.len() as u32, fits_chosen: None, content_w: if scroll_x { content_w } else { inner_w }, content_h };
             layout_children(cache, el, first, next_c, env);
         }
         ElKind::Fits => {
@@ -877,16 +947,16 @@ fn layout_el_uncached(cache: &mut LayoutCache, el: &El, node_idx: usize, rect: R
             if let Some(idx) = chosen {
                 let first = cache.nodes.len();
                 cache.nodes.push(LayoutNode::EMPTY);
-                cache.nodes[node_idx] = LayoutNode { rect, first_child: first as u32, child_count: 1, fits_chosen: chosen, content_h: inner_h };
+                cache.nodes[node_idx] = LayoutNode { rect, first_child: first as u32, child_count: 1, fits_chosen: chosen, content_w: inner_w, content_h: inner_h };
                 let c = env.memos.resolve(&el.children[idx]);
                 let m = measure_el(cache, c, env, inner_avail, next_c);
                 let crect = Rect { x: inner_x, y: inner_y, w: clamp_w(c, resolve_len(c.width, inner_w, next_c.w, m.w)), h: clamp_h(c, resolve_len(c.height, inner_h, next_c.h, m.h)) };
                 layout_el(cache, c, first, crect, next_c, env);
             } else {
-                cache.nodes[node_idx] = LayoutNode { rect, first_child: 0, child_count: 0, fits_chosen: None, content_h: inner_h };
+                cache.nodes[node_idx] = LayoutNode { rect, first_child: 0, child_count: 0, fits_chosen: None, content_w: inner_w, content_h: inner_h };
             }
         }
-        _ => { cache.nodes[node_idx] = LayoutNode { rect, first_child: 0, child_count: 0, fits_chosen: None, content_h: inner_h }; }
+        _ => { cache.nodes[node_idx] = LayoutNode { rect, first_child: 0, child_count: 0, fits_chosen: None, content_w: inner_w, content_h: inner_h }; }
     }
 }
 
@@ -920,7 +990,7 @@ mod tests {
 
     /// Everything a layout reads, so one can be changed at a time.
     #[derive(Clone)]
-    struct Inputs { root: El, viewport: Size, font: Option<Font>, theme: Theme, scroll: FastMap<Id, f32>, rects: FastMap<Id, Rect> }
+    struct Inputs { root: El, viewport: Size, font: Option<Font>, theme: Theme, scroll: FastMap<Id, Vec2>, rects: FastMap<Id, Rect> }
 
     struct Rng(u64);
     impl Rng {
@@ -989,15 +1059,23 @@ mod tests {
             28 => { let r = el.rare_mut(); r.font = Some(Font::new("Synth", r.font.as_ref().map_or(10.0, |f| f.size_px + 1.0), 400)); }
             29 => el.rare_mut().axes.push((*b"wght", 500.0)),
             30 => { el.scroll = !el.scroll; el.height = Len::Px(30.0); }
-            31 => el.rare_mut().pin_to = Some(morf_layout::Pin::to("n1")),
+            31 => {
+                let p = el.rare_mut().pin_to.get_or_insert_with(|| morf_layout::Pin::to("n1"));
+                p.gap += 1.0;
+            }
             32 => x.viewport.w += 1.0, 33 => x.viewport.h += 1.0,
             34 => x.font = Some(Font::new("Synth", x.font.as_ref().map_or(11.0, |f| f.size_px + 1.0), 400)),
             35 => x.theme.body_px += 1.0,
-            36 => *x.scroll.entry(Id::of("sc")).or_insert(0.0) += 3.0,
+            36 => x.scroll.entry(Id::of("sc")).or_insert(Vec2::ZERO).y += 3.0,
+            37 => x.scroll.entry(Id::of("sc")).or_insert(Vec2::ZERO).x += 3.0,
+            38 => {
+                let r = el.rare_mut();
+                r.scroll_axis = if r.scroll_axis == crate::dsl::ScrollAxis::Both { crate::dsl::ScrollAxis::Horizontal } else { crate::dsl::ScrollAxis::Both };
+            }
             _ => x.rects.get_mut(&Id::of("n1")).expect("anchor").x += 1.0,
         }
     }
-    const INPUTS: u64 = 38;
+    const INPUTS: u64 = 40;
 
     /// The layout key's contract, against a fresh layout as the oracle: an unchanged frame reuses its layout, a
     /// reused layout equals a fresh one, and a change to any one input lays out again and equals a fresh layout.

@@ -364,8 +364,11 @@ fn scroll_resets_immediately_when_content_key_changes_and_honors_set_scroll_y() 
     assert_eq!(ui.scroll_y("list"), 0.0);
     assert!((ui.rect("row-0").unwrap().y - top_y).abs() < 0.01, "first row returns to top on key change frame");
 
-    // Programmatic set_scroll_y clamps to max scroll and reset_scroll returns to 0
+    // Programmatic set_scroll_y defers clamping to layout (so growing content isn't clamped to stale bounds),
+    // then layout writes back the clamped offset; reset_scroll returns to 0.
     ui.set_scroll_y("list", 9999.0);
+    ui.begin_frame(Input::default(), vp, 0.016);
+    let _ = ui.end_frame(build("colours"));
     assert!((ui.scroll_y("list") - 200.0).abs() < 0.01, "10*30 - 100 = 200 max scroll");
     ui.reset_scroll("list");
     assert_eq!(ui.scroll_y("list"), 0.0);
