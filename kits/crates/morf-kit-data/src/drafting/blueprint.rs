@@ -717,17 +717,10 @@ impl BlueprintViewModel {
                 CaliperZone::None => BlueprintSectionHit::None,
             };
         }
-        let bed = inset_bed(r);
-        let cx = bed.x + bed.w * 0.5;
-        let cy = bed.y + bed.h * 0.48;
-        let max_r = (bed.w.min(bed.h) * 0.36).max(10.0);
-        let outer_r = max_r * (0.48 + 0.48 * self.shape.scale_norm() as f32);
-        let wall_px =
-            (outer_r * (0.12 + 0.24 * self.shape.wall_norm() as f32)).clamp(4.0, outer_r * 0.46);
-        let inner_r = (outer_r - wall_px).max(3.0);
-        let d = (pt.x - cx).hypot(pt.y - cy);
-        let d_out = (d - outer_r).abs();
-        let d_in = (d - inner_r).abs();
+        let m = section_metrics(r, self.shape);
+        let d = (pt.x - m.cx).hypot(pt.y - m.cy);
+        let d_out = (d - m.outer_r).abs();
+        let d_in = (d - m.inner_r).abs();
         if d_out <= 12.0 && (d_out <= d_in || d_in > 12.0) {
             BlueprintSectionHit::OuterScale
         } else if d_in <= 12.0 {
@@ -800,9 +793,19 @@ impl BlueprintViewModel {
         }
     }
 
-    /// Renders the primary 2D elevation blueprint for the active topology.
+    /// Renders the primary 2D elevation blueprint for the active topology inside an opaque drafting bed.
     #[must_use]
     pub fn draw_elevation(&self, r: Rect, pal: &DraftPalette) -> Vec<Draw> {
+        self.draw_elevation_inner(r, pal, true)
+    }
+
+    /// Renders the primary 2D elevation blueprint transparently onto a shared cyanotype sheet (`draw_bed = false`).
+    #[must_use]
+    pub fn draw_elevation_on_sheet(&self, r: Rect, pal: &DraftPalette) -> Vec<Draw> {
+        self.draw_elevation_inner(r, pal, false)
+    }
+
+    fn draw_elevation_inner(&self, r: Rect, pal: &DraftPalette, draw_bed: bool) -> Vec<Draw> {
         let bed = inset_bed(r);
         let handles = self.handles(r);
 
@@ -862,16 +865,20 @@ impl BlueprintViewModel {
                 }
                 ops
             }
-            BlueprintTopology::BeamTube => self.draw_beam_tube_elevation(bed, pal, &handles),
+            BlueprintTopology::BeamTube => {
+                self.draw_beam_tube_elevation(bed, pal, &handles, draw_bed)
+            }
             BlueprintTopology::StemmedVessel => {
-                self.draw_stemmed_vessel_elevation(bed, pal, &handles)
+                self.draw_stemmed_vessel_elevation(bed, pal, &handles, draw_bed)
             }
             BlueprintTopology::ShallowPlate => {
-                self.draw_shallow_plate_elevation(bed, pal, &handles)
+                self.draw_shallow_plate_elevation(bed, pal, &handles, draw_bed)
             }
-            BlueprintTopology::MindlinSlab => self.draw_mindlin_slab_elevation(bed, pal, &handles),
+            BlueprintTopology::MindlinSlab => {
+                self.draw_mindlin_slab_elevation(bed, pal, &handles, draw_bed)
+            }
             BlueprintTopology::CoupledCluster => {
-                self.draw_coupled_cluster_elevation(bed, pal, &handles)
+                self.draw_coupled_cluster_elevation(bed, pal, &handles, draw_bed)
             }
         }
     }
@@ -882,13 +889,34 @@ impl BlueprintViewModel {
         self.draw_section_with_hover(r, pal, BlueprintSectionHit::None)
     }
 
-    /// Renders the companion 2D cross-section / plan / caliper view with explicit hover highlight.
+    /// Renders the companion 2D cross-section / plan / caliper view with explicit hover highlight inside a bed card.
     #[must_use]
     pub fn draw_section_with_hover(
         &self,
         r: Rect,
         pal: &DraftPalette,
         hover: BlueprintSectionHit,
+    ) -> Vec<Draw> {
+        self.draw_section_inner(r, pal, hover, true)
+    }
+
+    /// Renders the companion 2D cross-section / plan / caliper view transparently onto a shared cyanotype sheet (`draw_bed = false`).
+    #[must_use]
+    pub fn draw_section_on_sheet(
+        &self,
+        r: Rect,
+        pal: &DraftPalette,
+        hover: BlueprintSectionHit,
+    ) -> Vec<Draw> {
+        self.draw_section_inner(r, pal, hover, false)
+    }
+
+    fn draw_section_inner(
+        &self,
+        r: Rect,
+        pal: &DraftPalette,
+        hover: BlueprintSectionHit,
+        draw_bed: bool,
     ) -> Vec<Draw> {
         if self.topology == BlueprintTopology::CastShell {
             let cs = self.caliper_state(
@@ -898,17 +926,13 @@ impl BlueprintViewModel {
             return draw_caliper_with_palette(r, &cs, pal);
         }
 
-        let bed = inset_bed(r);
+        let m = section_metrics(r, self.shape);
+        let (bed, cx, cy, outer_r, wall_px, inner_r) =
+            (m.bed, m.cx, m.cy, m.outer_r, m.wall_px, m.inner_r);
         let mut ops = Vec::with_capacity(48);
-        draw_drafting_bed(&mut ops, bed, pal, false);
-
-        let cx = bed.x + bed.w * 0.5;
-        let cy = bed.y + bed.h * 0.48;
-        let max_r = (bed.w.min(bed.h) * 0.36).max(10.0);
-        let outer_r = max_r * (0.48 + 0.48 * self.shape.scale_norm() as f32);
-        let wall_px =
-            (outer_r * (0.12 + 0.24 * self.shape.wall_norm() as f32)).clamp(4.0, outer_r * 0.46);
-        let inner_r = (outer_r - wall_px).max(3.0);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, false);
+        }
         let mat_fill = srgb_color(self.material_rgb, 0.24);
         let out_c = if hover == BlueprintSectionHit::OuterScale {
             pal.brass()
@@ -949,10 +973,12 @@ impl BlueprintViewModel {
                 let brx = (rx - wall_px).max(3.0) * bore_scale;
                 let bry = (ry - wall_px).max(3.0) * bore_scale;
 
+                let mut annulus = Path::new();
+                append_ellipse(&mut annulus, cx, cy, rx, ry, 40);
+                append_ellipse(&mut annulus, cx, cy, brx, bry, 32);
                 let outer = ellipse_path(cx, cy, rx, ry, 40);
                 let inner = ellipse_path(cx, cy, brx, bry, 32);
-                ops.push(Draw::fill(outer.clone(), paint(mat_fill)));
-                ops.push(Draw::fill(inner.clone(), paint(pal.paper())));
+                ops.push(Draw::fill_even_odd(annulus, paint(mat_fill)));
                 ops.push(Draw::stroke(outer, paint(out_c), stroke(weight::LINE)));
                 ops.push(Draw::stroke(inner, paint(in_c), stroke(weight::LINE)));
 
@@ -972,16 +998,14 @@ impl BlueprintViewModel {
                 // Top-down crystal rim caliper with ovality + live water surface disc
                 let rx = outer_r * (1.0 + 0.16 * self.shape.asymmetry as f32);
                 let ry = outer_r * (1.0 - 0.16 * self.shape.asymmetry as f32);
+                let in_rx = (rx - wall_px * 0.7).max(4.0);
+                let in_ry = (ry - wall_px * 0.7).max(4.0);
+                let mut rim_wall = Path::new();
+                append_ellipse(&mut rim_wall, cx, cy, rx, ry, 44);
+                append_ellipse(&mut rim_wall, cx, cy, in_rx, in_ry, 44);
                 let outer = ellipse_path(cx, cy, rx, ry, 44);
-                let inner = ellipse_path(
-                    cx,
-                    cy,
-                    (rx - wall_px * 0.7).max(4.0),
-                    (ry - wall_px * 0.7).max(4.0),
-                    44,
-                );
-                ops.push(Draw::fill(outer.clone(), paint(mat_fill)));
-                ops.push(Draw::fill(inner.clone(), paint(pal.paper())));
+                let inner = ellipse_path(cx, cy, in_rx, in_ry, 44);
+                ops.push(Draw::fill_even_odd(rim_wall, paint(mat_fill)));
                 if self.water_fill > 0.02 {
                     let wf = (0.30 + 0.65 * self.water_fill as f32).clamp(0.25, 0.94);
                     let wdisc = ellipse_path(cx, cy, (rx - wall_px) * wf, (ry - wall_px) * wf, 36);
@@ -1002,10 +1026,17 @@ impl BlueprintViewModel {
                 ops.push(Draw::stroke(inner, paint(in_c), stroke(weight::HAIR)));
             }
             BlueprintTopology::ShallowPlate => {
-                // Top-down concentric gong face with boss dome, radial taper rings, cord holes & nodal rings
+                // Twin suspension cord holes (shifted by asymmetry; punched cleanly via EvenOdd)
+                let cord_dx = outer_r * (0.28 + 0.14 * self.shape.asymmetry as f32);
+                let cord_y = cy - outer_r * 0.78;
+                let mut disc_fill = Path::new();
+                disc_fill.circle(Point::new(cx, cy), outer_r);
+                for sgn in [-1.0_f32, 1.0] {
+                    disc_fill.circle(Point::new(cx + sgn * cord_dx, cord_y), 3.0);
+                }
                 let mut disc = Path::new();
                 disc.circle(Point::new(cx, cy), outer_r);
-                ops.push(Draw::fill(disc.clone(), paint(mat_fill)));
+                ops.push(Draw::fill_even_odd(disc_fill, paint(mat_fill)));
                 ops.push(Draw::stroke(disc, paint(out_c), stroke(weight::BOLD)));
 
                 // Radial taper ring
@@ -1033,13 +1064,9 @@ impl BlueprintViewModel {
                     ));
                 }
 
-                // Twin suspension cord holes (shifted by asymmetry)
-                let cord_dx = outer_r * (0.28 + 0.14 * self.shape.asymmetry as f32);
-                let cord_y = cy - outer_r * 0.78;
                 for sgn in [-1.0_f32, 1.0] {
                     let mut h = Path::new();
                     h.circle(Point::new(cx + sgn * cord_dx, cord_y), 3.0);
-                    ops.push(Draw::fill(h.clone(), paint(pal.paper())));
                     ops.push(Draw::stroke(h, paint(pal.ink()), stroke(weight::HAIR)));
                 }
             }
@@ -1078,7 +1105,7 @@ impl BlueprintViewModel {
             }
             BlueprintTopology::CoupledCluster => {
                 // Top-down crystal cluster plan view: polygonal mineral matrix + radial prism footprints
-                let base_r = outer_r * 0.92;
+                let base_r = outer_r * 0.98;
                 let sides = 7usize;
                 let base_pts: Vec<Point> = (0..sides)
                     .map(|i| {
@@ -1087,7 +1114,7 @@ impl BlueprintViewModel {
                             + 0.10 * ((i as f32 * 2.3 + self.shape.asymmetry as f32 * 4.0).sin());
                         Point::new(
                             cx + base_r * wob * a.cos(),
-                            cy + base_r * wob * a.sin() * 0.82,
+                            cy + base_r * wob * a.sin() * 0.88,
                         )
                     })
                     .collect();
@@ -1100,7 +1127,7 @@ impl BlueprintViewModel {
                     let ang = (i as f32 / n as f32) * (TAU as f32) + pr.tilt_rad as f32 * 0.6;
                     let dist = base_r * (0.20 + 0.44 * (pr.pan.abs() as f32).clamp(0.15, 1.0));
                     let px = cx + dist * ang.cos();
-                    let py = cy + dist * ang.sin() * 0.82;
+                    let py = cy + dist * ang.sin() * 0.88;
                     let hr = (outer_r
                         * (0.14 + 0.16 * pr.radius_norm as f32)
                         * (0.7 + 0.3 * self.shape.wall_ratio as f32))
@@ -1184,10 +1211,13 @@ impl BlueprintViewModel {
         bed: Rect,
         pal: &DraftPalette,
         handles: &[BlueprintHandle],
+        draw_bed: bool,
     ) -> Vec<Draw> {
         let g = tube_geom(bed, self.shape);
         let mut ops = Vec::with_capacity(64);
-        draw_drafting_bed(&mut ops, bed, pal, true);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
 
         // Centerline
         ops.push(Draw::stroke(
@@ -1304,10 +1334,13 @@ impl BlueprintViewModel {
         bed: Rect,
         pal: &DraftPalette,
         handles: &[BlueprintHandle],
+        draw_bed: bool,
     ) -> Vec<Draw> {
         let g = vessel_geom(bed, self.shape);
         let mut ops = Vec::with_capacity(72);
-        draw_drafting_bed(&mut ops, bed, pal, true);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
 
         // Centerline
         ops.push(Draw::stroke(
@@ -1445,10 +1478,13 @@ impl BlueprintViewModel {
         bed: Rect,
         pal: &DraftPalette,
         handles: &[BlueprintHandle],
+        draw_bed: bool,
     ) -> Vec<Draw> {
         let g = plate_geom(bed, self.shape);
         let mut ops = Vec::with_capacity(64);
-        draw_drafting_bed(&mut ops, bed, pal, true);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
 
         // Horizontal symmetry axis
         ops.push(Draw::stroke(
@@ -1538,10 +1574,13 @@ impl BlueprintViewModel {
         bed: Rect,
         pal: &DraftPalette,
         handles: &[BlueprintHandle],
+        draw_bed: bool,
     ) -> Vec<Draw> {
         let g = slab_geom(bed, self.shape);
         let mut ops = Vec::with_capacity(64);
-        draw_drafting_bed(&mut ops, bed, pal, true);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
 
         // Suspension cord from top to apex nodal hole
         ops.push(Draw::stroke(
@@ -1566,16 +1605,17 @@ impl BlueprintViewModel {
         }
         slab.line_to(g.short_tip);
         slab.close();
-        ops.push(Draw::fill(
-            slab.clone(),
+        let mut slab_with_hole = slab.clone();
+        slab_with_hole.circle(g.hole, 4.5);
+        ops.push(Draw::fill_even_odd(
+            slab_with_hole,
             paint(srgb_color(self.material_rgb, 0.28)),
         ));
         ops.push(Draw::stroke(slab, paint(pal.ink()), stroke(weight::BOLD)));
 
-        // Apex nodal suspension hole
+        // Apex nodal suspension hole (transparent through to shared drafting sheet)
         let mut hole = Path::new();
         hole.circle(g.hole, 4.5);
-        ops.push(Draw::fill(hole.clone(), paint(pal.paper())));
         ops.push(Draw::stroke(hole, paint(pal.ink()), stroke(weight::LINE)));
 
         // Vertex angle arc indicator at apex (108°..165°)
@@ -1626,10 +1666,13 @@ impl BlueprintViewModel {
         bed: Rect,
         pal: &DraftPalette,
         handles: &[BlueprintHandle],
+        draw_bed: bool,
     ) -> Vec<Draw> {
         let g = cluster_geom(bed, self.shape, &self.prisms);
         let mut ops = Vec::with_capacity(80);
-        draw_drafting_bed(&mut ops, bed, pal, true);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
 
         // Freestanding faceted mineral host matrix base (ZERO Bell silhouette!)
         let base_poly = polygon_path(&[
@@ -1677,6 +1720,33 @@ impl BlueprintViewModel {
 }
 
 // ─── Shared drafting primitives & parametric per-topology geometry ───────────
+
+struct SectionMetrics {
+    bed: Rect,
+    cx: f32,
+    cy: f32,
+    outer_r: f32,
+    wall_px: f32,
+    inner_r: f32,
+}
+
+fn section_metrics(r: Rect, shape: BlueprintShape5D) -> SectionMetrics {
+    let bed = inset_bed(r);
+    let cx = bed.x + bed.w * 0.50;
+    let cy = bed.y + bed.h * 0.50;
+    let max_r = (bed.w.min(bed.h) * 0.44).max(16.0);
+    let outer_r = max_r * (0.72 + 0.28 * shape.scale_norm() as f32);
+    let wall_px = (outer_r * (0.12 + 0.24 * shape.wall_norm() as f32)).clamp(4.0, outer_r * 0.46);
+    let inner_r = (outer_r - wall_px).max(3.0);
+    SectionMetrics {
+        bed,
+        cx,
+        cy,
+        outer_r,
+        wall_px,
+        inner_r,
+    }
+}
 
 fn finite_or(v: f64, fallback: f64) -> f64 {
     if v.is_finite() { v } else { fallback }
@@ -1737,8 +1807,7 @@ fn polygon_path(pts: &[Point]) -> Path {
     p
 }
 
-fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32, n: usize) -> Path {
-    let mut p = Path::new();
+fn append_ellipse(p: &mut Path, cx: f32, cy: f32, rx: f32, ry: f32, n: usize) {
     for i in 0..=n {
         let a = (i as f32 / n as f32) * (TAU as f32);
         let pt = Point::new(cx + rx * a.cos(), cy + ry * a.sin());
@@ -1749,6 +1818,11 @@ fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32, n: usize) -> Path {
         }
     }
     p.close();
+}
+
+fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32, n: usize) -> Path {
+    let mut p = Path::new();
+    append_ellipse(&mut p, cx, cy, rx, ry, n);
     p
 }
 
@@ -1780,7 +1854,11 @@ fn draw_handle_marker(
     let rad = if active { 5.5 } else { 4.0 };
     let mut c = Path::new();
     c.circle(pt, rad);
-    let fill_c = if active { pal.brass() } else { pal.paper() };
+    let fill_c = if active {
+        pal.brass()
+    } else {
+        pal.paper().with_alpha(0.65)
+    };
     let stroke_c = if active || !secondary {
         pal.brass()
     } else {
@@ -1872,7 +1950,7 @@ impl TubeGeom {
 }
 
 fn tube_geom(bed: Rect, s: BlueprintShape5D) -> TubeGeom {
-    let cx = bed.x + bed.w * 0.52;
+    let cx = bed.x + bed.w * 0.50;
     let cy = bed.y + bed.h * 0.50;
     let height = (bed.h * (0.48 + 0.34 * s.scale_norm() as f32)).clamp(50.0, bed.h * 0.84);
     let top_y = cy - height * 0.5;
@@ -1927,7 +2005,7 @@ impl VesselGeom {
 }
 
 fn vessel_geom(bed: Rect, s: BlueprintShape5D) -> VesselGeom {
-    let cx = bed.x + bed.w * 0.52;
+    let cx = bed.x + bed.w * 0.50;
     let total_h = (bed.h * 0.78).max(60.0);
     let rim_y = bed.y + bed.h * 0.12;
     let foot_y = rim_y + total_h;
@@ -1977,7 +2055,7 @@ impl PlateGeom {
 }
 
 fn plate_geom(bed: Rect, s: BlueprintShape5D) -> PlateGeom {
-    let cx = bed.x + bed.w * 0.54;
+    let cx = bed.x + bed.w * 0.50;
     let cy = bed.y + bed.h * 0.50;
     let disc_r = (bed.h * (0.26 + 0.16 * s.scale_norm() as f32)).clamp(28.0, bed.h * 0.43);
     let wall_px = (4.0 + 9.0 * s.wall_norm() as f32).clamp(3.5, 14.0);
@@ -2009,7 +2087,7 @@ struct SlabGeom {
 }
 
 fn slab_geom(bed: Rect, s: BlueprintShape5D) -> SlabGeom {
-    let cx = bed.x + bed.w * 0.48;
+    let cx = bed.x + bed.w * 0.50;
     let apex = Point::new(cx, bed.y + bed.h * 0.24);
     let hole = Point::new(cx, apex.y + 14.0);
     // Vertex angle spans 108..165 deg driven by arch_boss!
@@ -2071,15 +2149,15 @@ struct ClusterGeom {
 }
 
 fn cluster_geom(bed: Rect, s: BlueprintShape5D, prisms: &[BlueprintPrism]) -> ClusterGeom {
-    let cx = bed.x + bed.w * 0.52;
-    let base_rx = (bed.w * (0.20 + 0.18 * s.scale_norm() as f32)).clamp(28.0, bed.w * 0.38);
+    let cx = bed.x + bed.w * 0.50;
+    let base_rx = (bed.w * (0.24 + 0.16 * s.scale_norm() as f32)).clamp(32.0, bed.w * 0.42);
     let base_h = (bed.h * (0.09 + 0.08 * s.wall_norm() as f32)).clamp(12.0, bed.h * 0.20);
-    let base_y = bed.y + bed.h * 0.76 - base_h * 0.3;
+    let base_y = bed.y + bed.h * 0.80 - base_h * 0.3;
     let detune_px = s.asymmetry as f32 * 12.0;
 
     let spread_scale = (0.72 + 0.50 * ((s.profile as f32 + 1.0) * 0.5)).clamp(0.45, 1.35);
     let splay_scale = (0.45 + 0.95 * ((s.arch_boss as f32 + 1.0) * 0.5)).clamp(0.25, 1.55);
-    let max_spire_h = (bed.h * (0.40 + 0.22 * s.scale_norm() as f32)).clamp(36.0, bed.h * 0.62);
+    let max_spire_h = (bed.h * (0.48 + 0.20 * s.scale_norm() as f32)).clamp(42.0, bed.h * 0.68);
 
     let source: Vec<BlueprintPrism> = if prisms.is_empty() {
         default_cluster_prisms(s)
