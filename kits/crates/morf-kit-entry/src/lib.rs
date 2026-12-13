@@ -26,6 +26,21 @@ pub struct EntryState {
     undo: Vec<(String, usize, usize)>,
 }
 
+impl EntryState {
+    /// Reset selection and edit history so a freshly opened prompt selects all `len` bytes on frame 1.
+    pub fn reset_selected(&mut self, len: usize) {
+        self.anchor = 0;
+        self.caret = len;
+        self.scroll_x = 0.0;
+        self.preedit.clear();
+        self.submitted = false;
+        self.initialized = true;
+        self.was_focused = false;
+        self.pre_edit = None;
+        self.undo.clear();
+    }
+}
+
 /// How an entry behaves and looks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntryOpts {
