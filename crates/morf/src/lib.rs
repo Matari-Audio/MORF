@@ -26,7 +26,7 @@ pub mod shader;
 pub mod symbols;
 pub mod ux;
 
-pub use dsl::{A11y, BorderRamp, El, Fit, Font, GridTrack, Id, Image, ImageFilter, ImageFormat, ImageStyle, IntoOutline, MemoToken, Outline, TextAlign, TextStr, ValueToneMap, presets, text_fmt, text_str};
+pub use dsl::{A11y, BorderRamp, El, Fit, Font, GridTrack, Id, Image, ImageFilter, ImageFormat, ImageStyle, IntoOutline, MemoToken, Outline, ScrollAxis, TextAlign, TextStr, ValueToneMap, presets, text_fmt, text_str};
 pub use effect::{BlendMode, ColorMatrix, Effect, EffectChain, EffectFn, EffectOp, EffectShaderDesc, ShaderEffect};
 pub use morf_geometry::{Border, BorderAlign};
 pub use morf_core::{Rect, Size};
@@ -44,7 +44,7 @@ pub mod prelude {
     pub use crate::dsl::{
         A11y, Align, BorderRamp, CanvasContent, CanvasKey, Color, Corners, Cursor, El, ElKind, Fill, Fit,
         Font, GridTrack, Id, Image, ImageFilter, ImageStyle, IntoEl, IntoOutline, IntoPin, Justify, L, Len, M, MemoToken, Outline, Padding, Pin, PinAlign, PinEdge, PxVal, Radius, Role, S,
-        SpacingToken, Style, TextAlign, TextStr, XL, XS, Xl, Xs, bar, block, body, canvas, canvas_keyed, canvas_sized,
+        ScrollAxis, SpacingToken, Style, TextAlign, TextStr, XL, XS, Xl, Xs, bar, block, body, canvas, canvas_keyed, canvas_sized,
         canvas_unit, caption, clamp_len, col, cq, divider_hairline, fits, grid, icon, icon_glyph,
         icon_morph, icon_svg, image, pct, row, spacer, stack, text, text_fmt, text_str, title,
     };

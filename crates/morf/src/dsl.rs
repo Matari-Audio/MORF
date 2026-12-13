@@ -545,11 +545,23 @@ pub enum ElKind {
     Image(Image), Canvas(CanvasContent), Memo(u64, u64),
 }
 
+/// Which axis (or axes) a scroll container scrolls along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScrollAxis {
+    /// Default axis for the container kind: `Horizontal` on non-wrapping `Row`, `Both` on `Stack`/`Block`,
+    /// and `Vertical` on `Col`, `Grid`, and wrapping `Row`.
+    #[default]
+    Auto,
+    Vertical,
+    Horizontal,
+    Both,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ElRare {
     pub min_w: Option<f32>, pub min_h: Option<f32>, pub max_w: Option<f32>, pub max_h: Option<f32>,
     pub text_size: Option<f32>, pub text_align: TextAlign, pub wrap_text: bool, pub max_lines: Option<usize>,
-    pub scroll_key: Option<u64>, pub wrap: bool, pub aspect: Option<f32>, pub weld_k: Option<f32>,
+    pub scroll_key: Option<u64>, pub scroll_axis: ScrollAxis, pub wrap: bool, pub aspect: Option<f32>, pub weld_k: Option<f32>,
     pub cursor: Option<Cursor>, pub centered: bool, pub font: Option<Font>,
     pub axes: Vec<([u8; 4], f32)>, pub overlay_pos: Option<(f32, f32)>, pub pin_to: Option<Pin>,
     pub min_col: Option<f32>, pub grid_tracks: Vec<GridTrack>, pub reserve: Option<String>,
@@ -635,6 +647,30 @@ impl El {
     #[inline] pub fn align_self(mut self, a: Align) -> Self { self.align_self = Some(a); self }
     #[inline] pub fn text_align(mut self, a: TextAlign) -> Self { self.rare_mut().text_align = a; self }
     #[inline] pub fn scroll(mut self) -> Self { (self.scroll, self.clip) = (true, true); self }
+    /// Enables horizontal scrolling on this container (also enables clipping).
+    #[inline] pub fn scroll_x(mut self) -> Self { (self.scroll, self.clip) = (true, true); self.rare_mut().scroll_axis = ScrollAxis::Horizontal; self }
+    /// Enables vertical scrolling on this container (also enables clipping).
+    #[inline] pub fn scroll_y(mut self) -> Self { (self.scroll, self.clip) = (true, true); self.rare_mut().scroll_axis = ScrollAxis::Vertical; self }
+    /// Enables 2D (both horizontal and vertical) scrolling on this container (also enables clipping).
+    #[inline] pub fn scroll_both(mut self) -> Self { (self.scroll, self.clip) = (true, true); self.rare_mut().scroll_axis = ScrollAxis::Both; self }
+    /// Enables scrolling along the specified [`ScrollAxis`] (also enables clipping).
+    #[inline] pub fn scroll_axis(mut self, axis: ScrollAxis) -> Self { (self.scroll, self.clip) = (true, true); self.rare_mut().scroll_axis = axis; self }
+    /// Returns `(scroll_x, scroll_y)` resolved for this element's kind and configured [`ScrollAxis`].
+    #[inline] #[must_use]
+    pub fn resolved_scroll_axes(&self) -> (bool, bool) {
+        if !self.scroll { return (false, false); }
+        let axis = self.rare.as_deref().map_or(ScrollAxis::Auto, |r| r.scroll_axis);
+        match axis {
+            ScrollAxis::Auto => match self.kind {
+                ElKind::Row if !self.rare.as_deref().is_some_and(|r| r.wrap) => (true, false),
+                ElKind::Stack | ElKind::Block => (true, true),
+                _ => (false, true),
+            },
+            ScrollAxis::Horizontal => (true, false),
+            ScrollAxis::Vertical => (false, true),
+            ScrollAxis::Both => (true, true),
+        }
+    }
     /// Associates a content key with this scroll container; when the key changes, scroll resets to 0.
     pub fn scroll_key(mut self, key: impl std::hash::Hash) -> Self {
         use std::hash::Hasher;
@@ -876,7 +912,7 @@ impl El {
         };
         if let Some(r) = &self.rare {
             if r.text_size.is_some() || r.text_align != TextAlign::Start || r.wrap_text || r.max_lines.is_some()
-                || r.scroll_key.is_some() || r.wrap || r.weld_k.is_some() || r.font.is_some() || !r.axes.is_empty()
+                || r.scroll_key.is_some() || r.scroll_axis != ScrollAxis::Auto || r.wrap || r.weld_k.is_some() || r.font.is_some() || !r.axes.is_empty()
                 || r.overlay_pos.is_some() || r.pin_to.is_some() || r.min_col.is_some() || !r.grid_tracks.is_empty()
                 || r.reserve.is_some() || !r.reserve_all.is_empty() || r.line_gap.is_some()
                 || r.rotation.is_some() || r.no_scrollbar || r.layout_spring.is_some() || r.anchor.is_some() || r.union_weld || r.concave_radius.is_some() || r.outline.is_some()
@@ -909,6 +945,7 @@ impl El {
             or_bools!(dr, or, wrap_text, wrap, centered, no_scrollbar, union_weld);
             opt_clones!(dr, or, font, pin_to, reserve, outline);
             if or.text_align != TextAlign::Start { dr.text_align = or.text_align; }
+            if or.scroll_axis != ScrollAxis::Auto { dr.scroll_axis = or.scroll_axis; }
             if !or.axes.is_empty() { dr.axes = or.axes.clone(); }
             if !or.grid_tracks.is_empty() { dr.grid_tracks = or.grid_tracks.clone(); }
             if !or.reserve_all.is_empty() { dr.reserve_all = or.reserve_all.clone(); }

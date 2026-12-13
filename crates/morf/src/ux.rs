@@ -19,6 +19,9 @@ impl TooltipController {
         Self { delay_secs: DEFAULT_TOOLTIP_DELAY_SECS, warm_window_secs: WARM_WINDOW_SECS, hovered_id: None, active_text: None, hover_elapsed: 0.0, warm_remaining: 0.0, visible: false }
     }
 
+    #[inline]
+    pub fn is_pending(&self) -> bool { self.hovered_id.is_some() && !self.visible }
+
     pub fn update(&mut self, hovered: Option<(&str, &str)>, dt: f32, pointer_down: bool) -> Option<&str> {
         let dt = dt.max(0.0);
         if pointer_down {
