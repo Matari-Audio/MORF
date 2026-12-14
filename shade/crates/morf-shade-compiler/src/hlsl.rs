@@ -248,6 +248,39 @@ fn emit_funcs(s: &mut String, m: &Module, use_res: bool) {
     }
 }
 
+/// Maximum constant loop trip count allowed to unroll without `[loop]`.
+/// Loops above this trip count, or containing nested loops, calls, or heavy bodies,
+/// emit `[loop]` so FXC SM 5.0/5.1 does not blow instruction or temp-register limits.
+const HLSL_UNROLL_MAX_TRIPS: f32 = 4.0;
+const HLSL_UNROLL_MAX_STMTS: usize = 16;
+
+fn loop_needs_attr(f: &Func, from: f32, to: f32, body: &[Stmt]) -> bool {
+    if !from.is_finite() || !to.is_finite() || (to - from) > HLSL_UNROLL_MAX_TRIPS {
+        return true;
+    }
+    let mut stmts = 0usize;
+    fn scan(f: &Func, b: &[Stmt], stmts: &mut usize) -> bool {
+        for st in live(b) {
+            *stmts += 1;
+            if *stmts > HLSL_UNROLL_MAX_STMTS {
+                return true;
+            }
+            match st {
+                Stmt::Loop { .. } | Stmt::Break => return true,
+                Stmt::Def(v) if matches!(f.vals[*v as usize].op, Op::Call(_, _)) => return true,
+                Stmt::If(_, t, e) => {
+                    if scan(f, t, stmts) || scan(f, e, stmts) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    scan(f, body, &mut stmts)
+}
+
 fn block(s: &mut String, f: &Func, b: &[Stmt], hdr_arg: &str) {
     for st in live(b) {
         match st {
@@ -275,9 +308,14 @@ fn block(s: &mut String, f: &Func, b: &[Stmt], hdr_arg: &str) {
                 to,
                 body,
             } => {
+                let attr = if loop_needs_attr(f, *from, *to, body) {
+                    "[loop] "
+                } else {
+                    ""
+                };
                 let _ = writeln!(
                     s,
-                    "for (x{var} = {}; x{var} < {}; x{var} += 1.0f) {{",
+                    "{attr}for (x{var} = {}; x{var} < {}; x{var} += 1.0f) {{",
                     num(*from),
                     num(*to)
                 );
@@ -426,5 +464,95 @@ fn expr(f: &Func, v: u32, hdr_arg: &str) -> String {
         Op::SampleData(uv) => format!("_morf_sample_data(_hdr, v{uv})"),
         Op::SampleImage(uv) => format!("_morf_sample_image(_hdr, v{uv})"),
         Op::SampleRamp(tv) => format!("_morf_sample_ramp(_hdr, v{tv})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compile, compile_effect};
+
+    #[test]
+    fn heavy_and_nested_loops_emit_hlsl_loop_attribute() {
+        let src = r#"
+struct Params { gain: f32 }
+fn shade(in: Input, p: Params) -> vec4<f32> {
+    var acc = 0.0;
+    for (var step = 0; step < 112; step++) {
+        for (var j = 0; j < 24; j++) {
+            acc += sin(in.uv.x * step + j) * p.gain;
+        }
+    }
+    return premultiplied(vec3<f32>(saturate(acc)), 1.0);
+}
+"#;
+        let out = hlsl(&compile(src).expect("compile nested loop shader"));
+        assert_eq!(
+            out.matches("[loop] for (").count(),
+            2,
+            "both 112-step outer and 24-step inner loops must carry [loop]:\n{out}"
+        );
+    }
+
+    #[test]
+    fn small_loop_with_call_or_break_emits_loop_attribute() {
+        let src = r#"
+struct Params { k: f32 }
+fn helper(x: f32) -> f32 { return sin(x) * 0.5 + 0.5; }
+fn shade(in: Input, p: Params) -> vec4<f32> {
+    var acc = 0.0;
+    for (var i = 0; i < 3; i++) {
+        acc += helper(in.uv.x + i * p.k);
+    }
+    for (var j = 0; j < 4; j++) {
+        acc += j * 0.1;
+        if (acc > 0.5) { break; }
+    }
+    return premultiplied(vec3<f32>(saturate(acc)), 1.0);
+}
+"#;
+        let out = hlsl(&compile(src).expect("compile call+break loops"));
+        assert_eq!(
+            out.matches("[loop] for (").count(),
+            2,
+            "loops containing calls or breaks must emit [loop]:\n{out}"
+        );
+    }
+
+    #[test]
+    fn tiny_pure_loop_stays_unrollable_while_effect_heavy_loop_uses_loop_attr() {
+        let tiny_src = r#"
+struct Params { a: f32 }
+fn shade(in: Input, p: Params) -> vec4<f32> {
+    var acc = 0.0;
+    for (var i = 0; i < 3; i++) {
+        acc += in.uv.x * p.a;
+    }
+    return premultiplied(vec3<f32>(saturate(acc)), 1.0);
+}
+"#;
+        let tiny_out = hlsl(&compile(tiny_src).expect("compile tiny loop"));
+        assert!(
+            !tiny_out.contains("[loop] for ("),
+            "tiny 3-iteration pure loop should remain eligible for unrolling:\n{tiny_out}"
+        );
+        assert!(tiny_out.contains("for ("));
+
+        let eff_src = r#"
+struct Params { r: f32 }
+fn shade(in: Input, p: Params) -> vec4<f32> {
+    var acc = vec4<f32>(0.0);
+    for (var k = 0; k < 16; k++) {
+        acc += sample(in.uv + vec2<f32>(k * p.r * 0.001, 0.0));
+    }
+    return acc * (1.0 / 16.0);
+}
+"#;
+        let eff_out = hlsl_effect(&compile_effect(eff_src).expect("compile effect loop"));
+        assert_eq!(
+            eff_out.matches("[loop] for (").count(),
+            1,
+            "heavy effect loop must emit [loop]:\n{eff_out}"
+        );
     }
 }
