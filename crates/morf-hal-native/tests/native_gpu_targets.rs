@@ -80,7 +80,10 @@ fn require_gpu_refuses_cpu_fallback_loudly() {
     assert!(matches!(res, Err(GpuSubmitError::Ffi(FfiError::GpuRequired(_)))), "require_gpu / MORF_REQUIRE_GPU=1 must refuse CPU fallback: {res:?}");
 }
 
-#[cfg(any(all(target_os = "macos", feature = "metal-ffi"), all(target_os = "windows", feature = "d3d12-ffi")))]
+#[cfg(any(
+    all(target_os = "macos", feature = "metal-ffi"),
+    all(target_os = "windows", any(feature = "d3d11-ffi", feature = "d3d12-ffi"))
+))]
 #[test]
 fn native_mac_win_gpu_matches_cpu_oracle() {
     use morf_gpu::compositor::LinearFramebuffer;

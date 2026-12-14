@@ -142,6 +142,12 @@ fn executor_cb_ring_glyph_bake_union_stroke_and_atlas_upload_are_hazard_free() {
     unsafe extern "system" fn clear_rtv(_: Dc, rtv: *mut c_void, _: *const [f32; 4]) {
         LOG.lock().expect("log").push(format!("clear={:#x}", rtv as usize));
     }
+    unsafe extern "system" fn dispatch(_: Dc, _: u32, _: u32, _: u32) {}
+    unsafe extern "system" fn clear_uav_f(_: Dc, _: *mut c_void, _: *const [f32; 4]) {}
+    unsafe extern "system" fn cs_srv(_: Dc, _: u32, _: u32, _: *const *mut c_void) {}
+    unsafe extern "system" fn cs_uav(_: Dc, _: u32, _: u32, _: *const *mut c_void, _: *const u32) {}
+    unsafe extern "system" fn cs_sh(_: Dc, _: *mut c_void, _: *const *mut c_void, _: u32) {}
+    unsafe extern "system" fn cs_cb(_: Dc, _: u32, _: u32, _: *const *mut c_void) {}
     unsafe extern "system" fn clear_state(_: Dc) {}
     unsafe extern "system" fn flush(_: Dc) {}
 
@@ -152,11 +158,16 @@ fn executor_cb_ring_glyph_bake_union_stroke_and_atlas_upload_are_hazard_free() {
         Map: map_cb, Unmap: unmap_cb, PSSetConstantBuffers: ps_cb, _ia_buffers: [core::ptr::null(); 4],
         DrawInstanced: draw, _gs: [core::ptr::null(); 2], IASetPrimitiveTopology: topo,
         VSSetShaderResources: vs_srv, _vs_samp_pred: [core::ptr::null(); 7], OMSetRenderTargets: om_rtv,
-        _om_uav: core::ptr::null(), OMSetBlendState: om_blend, _om_ds_so: [core::ptr::null(); 7],
+        _om_uav: core::ptr::null(), OMSetBlendState: om_blend, _om_ds_so: [core::ptr::null(); 5],
+        Dispatch: dispatch, _dispatch_indirect: core::ptr::null(),
         RSSetState: rs_state, RSSetViewports: rs_vp, RSSetScissorRects: rs_sc,
         CopySubresourceRegion: copy_sub, CopyResource: copy_res, UpdateSubresource: update_sub,
         _copy_struct_count: core::ptr::null(), ClearRenderTargetView: clear_rtv,
-        _rest: [core::ptr::null(); 59], ClearState: clear_state, Flush: flush,
+        _clear_uav_uint: core::ptr::null(), ClearUnorderedAccessViewFloat: clear_uav_f,
+        _mid_cs: [core::ptr::null(); 14],
+        CSSetShaderResources: cs_srv, CSSetUnorderedAccessViews: cs_uav, CSSetShader: cs_sh,
+        _cs_samplers: core::ptr::null(), CSSetConstantBuffers: cs_cb,
+        _tail: [core::ptr::null(); 38], ClearState: clear_state, Flush: flush,
     };
 
     let mut dc = ID3D11DeviceContext { lp_vtbl: &vtbl };

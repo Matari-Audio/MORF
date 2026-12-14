@@ -66,8 +66,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          lvp_icd=$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json | head -n 1)
-          test -f "$lvp_icd"
+          lvp_icd=$(dpkg -L mesa-vulkan-drivers | grep -E 'lvp_icd.*\.json$' | head -n 1 || true)
+          if [[ -z "$lvp_icd" ]]; then
+            lvp_icd=$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' 2>/dev/null | head -n 1 || true)
+          fi
+          if [[ -z "$lvp_icd" || ! -f "$lvp_icd" ]]; then
+            echo "::error::lavapipe ICD json not found (contents of /usr/share/vulkan/icd.d):"
+            ls -la /usr/share/vulkan/icd.d || true
+            exit 1
+          fi
+          echo "Using lavapipe ICD: ${lvp_icd}"
           echo "VK_DRIVER_FILES=${lvp_icd}" >> "$GITHUB_ENV"
           echo "VK_ICD_FILENAMES=${lvp_icd}" >> "$GITHUB_ENV"
           echo "VK_VALIDATION_LOG=${RUNNER_TEMP}/vk-validation.log" >> "$GITHUB_ENV"
@@ -89,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -f "${VK_VALIDATION_LOG}"
-          cargo test --locked -p morf-hal-native --features vulkan-ffi --tests
+          cargo test --locked -p morf-hal-native --features vulkan-ffi --tests -- --test-threads=1
           if [[ -s "${VK_VALIDATION_LOG}" ]]; then
             echo "::error::Vulkan Validation/SyncVal/GPU-AV errors detected:"
             cat "${VK_VALIDATION_LOG}"
@@ -326,9 +334,9 @@ jobs:
           cargo test --locked -p morf-os --tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
           cargo test --locked -p moose-morf --features metal-ffi --test host_windows_tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
 
-          if grep -Eiq "MTLDebug|Metal API Validation|failed assertion .*Metal" "$metal_log"; then
+          if grep -Eiv "Metal (API|GPU) Validation Enabled" "$metal_log" | grep -Eiq "MTLDebug|Metal API Validation|failed assertion .*Metal"; then
             echo "::error::Metal Debug Layer validation error detected:"
-            grep -Ei "MTLDebug|Metal API Validation|failed assertion .*Metal" "$metal_log"
+            grep -Eiv "Metal (API|GPU) Validation Enabled" "$metal_log" | grep -Ei "MTLDebug|Metal API Validation|failed assertion .*Metal"
             exit 1
           fi
 

@@ -107,6 +107,9 @@ pub fn atlas_uploads_bytes(uploads: &[AtlasUploadDesc<'_>]) -> usize {
     cursor
 }
 const FENCE_TIMEOUT_NS: u64 = 5_000_000_000;
+/// Software Vulkan rasterizers (e.g. lavapipe) under SyncVal + GPU-AV run orders of magnitude slower than
+/// hardware GPUs; give `DeviceType::Cpu` adapters a generous wait budget while keeping the 5s hardware guard.
+const SOFTWARE_FENCE_TIMEOUT_NS: u64 = 60_000_000_000;
 /// Frames the CPU may record while the GPU still runs earlier ones (each owns a command buffer, fence,
 /// quad descriptor set, acquire semaphore and two timestamp queries).
 pub const FRAMES_IN_FLIGHT: usize = 2;
@@ -992,8 +995,25 @@ impl VulkanDevice {
                 vram_bytes: heaps.iter().filter(|h| h.flags & 1 != 0).map(|h| h.size).max().unwrap_or(0) });
             metas.push((pd, mem, timestamp_period(&props), pipeline_cache_path(&props), props));
         }
+        let allow_sw = std::env::var_os("MORF_ALLOW_SOFTWARE_GPU")
+            .is_some_and(|v| !v.is_empty() && v != "0");
         let chosen = match filter.select_hardware(&infos) {
             HardwareSelection::Hardware(a) => infos.iter().position(|i| ptr::eq(i, a)),
+            HardwareSelection::FallbackToCpu { reason: crate::FallbackReason::OnlySoftwareAdapters, .. }
+                if allow_sw && filter.min_vram_bytes < u64::MAX =>
+            {
+                infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.vram_bytes >= filter.min_vram_bytes)
+                    .max_by_key(|(_, a)| a.vram_bytes)
+                    .or_else(|| {
+                        (filter.min_vram_bytes <= AdapterFilter::default().min_vram_bytes)
+                            .then(|| infos.iter().enumerate().max_by_key(|(_, a)| a.vram_bytes))
+                            .flatten()
+                    })
+                    .map(|(i, _)| i)
+            }
             HardwareSelection::FallbackToCpu { reason, .. } => return Err(FfiError::NoHardwareAdapter(reason)),
         };
         let Some(((pd, mem, period, cache_path, chosen_props), adapter)) = chosen.map(|i| (metas.swap_remove(i), infos.swap_remove(i))) else { return Err(FfiError::Backend("adapter selection")) };
@@ -1075,7 +1095,7 @@ impl VulkanDevice {
     fn fns(&self) -> Result<(VkDeviceFns, VkCmdFns), FfiError> { self.fns.ok_or(FfiError::Backend("Vulkan device not initialised")) }
     #[must_use] pub const fn adapter(&self) -> &AdapterInfo { &self.adapter }
     #[must_use] pub fn tier_label(&self) -> &'static str {
-        match self.adapter.device_type { DeviceType::DiscreteGpu => "Vulkan Discrete GPU", DeviceType::IntegratedGpu => "Vulkan Integrated GPU", DeviceType::VirtualGpu => "Vulkan Virtual GPU", _ => "Vulkan Hardware GPU" }
+        match self.adapter.device_type { DeviceType::DiscreteGpu => "Vulkan Discrete GPU", DeviceType::IntegratedGpu => "Vulkan Integrated GPU", DeviceType::VirtualGpu => "Vulkan Virtual GPU", DeviceType::Cpu => "Vulkan Software GPU", _ => "Vulkan Hardware GPU" }
     }
     #[must_use] pub fn target_extent(&self) -> Option<[u32; 2]> { self.target.map(|(e, _)| e) }
     /// GPU time (first command to last) of the newest [`Self::execute`] frame the device has finished, from
@@ -1084,13 +1104,17 @@ impl VulkanDevice {
     /// Waits until every frame in flight has finished.
     pub fn finish(&mut self) -> Result<(), FfiError> { (0..FRAMES_IN_FLIGHT).try_for_each(|k| self.wait_slot(k)) }
 
+    fn fence_timeout_ns(&self) -> u64 {
+        if self.adapter.device_type == DeviceType::Cpu { SOFTWARE_FENCE_TIMEOUT_NS } else { FENCE_TIMEOUT_NS }
+    }
+
     /// Waits for frame slot `k` (if it was submitted), resets its fence, and reads its timestamps.
     fn wait_slot(&mut self, k: usize) -> Result<(), FfiError> {
         let (f, _) = self.fns()?;
         let Some(&Slot { fence, frame, .. }) = self.slots.get(k) else { return Ok(()) };
         if frame == 0 { return Ok(()); }
         // SAFETY: the slot's fence was submitted with its frame.
-        vk("vkWaitForFences", unsafe { (f.wait_for_fences)(self.device, 1, &fence, 1, FENCE_TIMEOUT_NS) })?;
+        vk("vkWaitForFences", unsafe { (f.wait_for_fences)(self.device, 1, &fence, 1, self.fence_timeout_ns()) })?;
         // SAFETY: the fence is signalled and no longer in use.
         vk("vkResetFences", unsafe { (f.reset_fences)(self.device, 1, &fence) })?;
         self.slots[k].frame = 0;
@@ -1687,7 +1711,7 @@ impl VulkanDevice {
         let (f, _) = self.fns()?;
         let out = self.record_submit(self.cmd, self.fence, sems, S_COLOR_OUT, record)?;
         // SAFETY: the fence was just submitted.
-        vk("vkWaitForFences", unsafe { (f.wait_for_fences)(self.device, 1, &self.fence, 1, FENCE_TIMEOUT_NS) })?;
+        vk("vkWaitForFences", unsafe { (f.wait_for_fences)(self.device, 1, &self.fence, 1, self.fence_timeout_ns()) })?;
         // SAFETY: the fence is signalled and no longer in use.
         vk("vkResetFences", unsafe { (f.reset_fences)(self.device, 1, &self.fence) })?;
         Ok(out)
@@ -1772,9 +1796,9 @@ impl VulkanDevice {
         let (f, _) = self.fns()?;
         let cap = if bloom { extent } else { extent.map(|v| v.div_ceil(256).saturating_mul(256)) };
         let img = self.create_pooled(&f, cap[0], cap[1], format, 0x1 | 0x2 | 0x4 | 0x10)?;
-        // A target of the other format holds no pixel of this one: the switching frame is a full frame.
+        // A target of the other format (or one that was never rendered yet) holds no pixel to preserve.
         match self.target.replace((extent, img)) {
-            Some(old) if same => if let Some((_, stale)) = self.grown_from.replace(old) { self.retire(stale); },
+            Some(old) if same && !self.fresh_target => if let Some((_, stale)) = self.grown_from.replace(old) { self.retire(stale); },
             Some((_, old)) => self.retire(old),
             None => {}
         }
@@ -1999,6 +2023,14 @@ impl VulkanDevice {
             for (offset, len) in ssbo {
                 if len > 0 { ring_copies[ring_n as usize] = VkBufferCopy { src_offset: offset as u64, dst_offset: offset as u64, size: len as u64 }; ring_n += 1; }
             }
+            let has_record_copies = record_copies.iter().any(|&(_, _, len)| len > 0);
+            if ring_n > 0 || has_record_copies {
+                // Order any prior in-flight frame's vertex/fragment SSBO reads (WAR) and prior copies (WAW)
+                // before overwriting `device_ring` or `records_buf`.
+                let pre = VkMemoryBarrier { s_type: 46, p_next: null(), src_access_mask: A_TRANSFER_WRITE, dst_access_mask: A_TRANSFER_WRITE };
+                // SAFETY: recording buffer outside any render pass; stack memory barrier.
+                unsafe { (c.cmd_pipeline_barrier)(cmd, S_VERTEX | S_FRAGMENT | S_TRANSFER, S_TRANSFER, 0, 1, &pre, 0, null(), 0, null()) };
+            }
             if ring_n > 0 {
                 // SAFETY: recording buffer outside any render pass; ranges were checked against `ring_capacity` and `device_ring`.
                 unsafe { (c.cmd_copy_buffer)(cmd, dev.staging.buffer, dev.device_ring.buffer, ring_n, ring_copies.as_ptr()) };
@@ -2179,7 +2211,11 @@ impl VulkanDevice {
             if n == regions.len() { break; }
         }
         if n == 0 {
-            if full && out.swap.is_some() { image_barrier(c, cmd, out.image, [L_UNDEFINED, L_PRESENT], [0, 0], [S_COLOR_OUT | S_TRANSFER, S_BOTTOM]); }
+            if out.swap.is_some() {
+                if full { image_barrier(c, cmd, out.image, [L_UNDEFINED, L_PRESENT], [0, 0], [S_COLOR_OUT | S_TRANSFER, S_BOTTOM]); }
+            } else if !self.post.presented {
+                image_barrier(c, cmd, out.image, [L_UNDEFINED, L_COLOR], [0, 0], [S_COLOR_OUT | S_TRANSFER, S_BOTTOM]);
+            }
             return;
         }
         let old = if out.swap.is_none() { if self.post.presented { L_COLOR } else { L_UNDEFINED } } else if full { L_UNDEFINED } else { rest };
@@ -2227,11 +2263,12 @@ impl VulkanDevice {
             }
         }
         for attempt in 0..2 {
+            let timeout = self.fence_timeout_ns();
             let (Some(sc), Some(s)) = (self.sc, self.swapchain.as_mut()) else { break };
             if s.handle == 0 { break; }
             let mut index = 0;
             // SAFETY: live swapchain and unsignalled acquire semaphore of this device; valid out-pointer.
-            let r = unsafe { (sc.acquire_image)(self.device, s.handle, FENCE_TIMEOUT_NS, s.acquire[slot], 0, &mut index) };
+            let r = unsafe { (sc.acquire_image)(self.device, s.handle, timeout, s.acquire[slot], 0, &mut index) };
             match r {
                 VK_SUCCESS | VK_SUBOPTIMAL_KHR => {
                     s.recheck |= r == VK_SUBOPTIMAL_KHR;
@@ -2291,8 +2328,8 @@ impl VulkanDevice {
             }
         }
         let full = out.area == [0, 0, out.extent[0], out.extent[1]];
-        let out_old = if full { L_UNDEFINED } else if out.swap.is_some() { L_PRESENT } else { L_COLOR };
-        let out_src_acc = if full || out.swap.is_some() { 0 } else { A_COLOR_WRITE | A_TRANSFER_WRITE };
+        let out_old = if full || (out.swap.is_none() && !self.post.presented) { L_UNDEFINED } else if out.swap.is_some() { L_PRESENT } else { L_COLOR };
+        let out_src_acc = if out_old == L_UNDEFINED || out.swap.is_some() { 0 } else { A_COLOR_WRITE | A_TRANSFER_WRITE };
         to_write(out.image, out_old, out_src_acc, S_FRAGMENT | S_COLOR_OUT | S_TRANSFER);
         // The present samples the target at `frag * a.xy`: map the output onto the target's viewport, not its whole capacity.
         let mut present = push(out.extent, 3.0);
@@ -2610,6 +2647,7 @@ impl VulkanDevice {
     /// (BGRA reordered), so a caller compares the same thing on both paths.
     pub fn read_target_linear(&mut self) -> Result<Vec<[f32; 4]>, FfiError> {
         let Some((extent, img)) = self.target else { return Err(FfiError::Backend("no render target yet")) };
+        if self.fresh_target { return Err(FfiError::Backend("render target has not been rendered yet")); }
         if self.target_format == TARGET_FORMAT {
             return Ok(self.read_image(img.image, extent, 8)?.as_chunks::<8>().0.iter().map(|t| [0, 1, 2, 3].map(|i| f16_to_f32(u16::from_le_bytes([t[2 * i], t[2 * i + 1]])))).collect());
         }
@@ -2940,7 +2978,7 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
         let (c, cmd, target, scratch, ww, wh) = (self.fns, self.cmd, self.target, st.scratch, x1 - x0, y1 - y0);
         let blur_ext = [self.blur_extent[0].max(ww), self.blur_extent[1].max(wh)];
         self.end_pass_raw();
-        image_barrier(c, cmd, scratch.image, [L_UNDEFINED, L_COLOR], [A_SHADER_READ, A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
+        image_barrier(c, cmd, scratch.image, [L_UNDEFINED, L_COLOR], [0, A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
         let area = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: ww, height: wh } };
         let vp = VkViewport { x: 0.0, y: 0.0, width: ww as f32, height: wh as f32, min_depth: 0.0, max_depth: 1.0 };
         self.begin_pass_raw(scratch.view, TARGET_FORMAT, blur_ext, area, 1, [0.0; 4])?;

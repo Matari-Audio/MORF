@@ -10,6 +10,8 @@ constant bool HAS_CLIP [[function_constant(1)]];
 constant float PI = 3.14159265358979f;
 constant float TAU = 6.28318530717959f;
 constant uint GLYPH_CURVE_WIDTH = 1024u;
+constant float SHADOW_NODES[4] = { -0.86113631f, -0.33998104f, 0.33998104f, 0.86113631f };
+constant float SHADOW_WEIGHTS[4] = { 0.34785485f, 0.65214515f, 0.65214515f, 0.34785485f };
 
 inline float gl_mod(float a, float b) { return a - b * floor(a / b); }
 inline float2 gl_mod2(float2 a, float2 b) { return a - b * floor(a / b); }
@@ -193,12 +195,10 @@ inline float shadow_erf_box(float2 p, float2 hs, float4 radii, float sigma) {
         float ey = 0.5f * (erf_approx((p.y + hs.y) * inv_s) - erf_approx((p.y - hs.y) * inv_s));
         return clamp(ex * ey, 0.0f, 1.0f);
     }
-    constant float nodes[4] = { -0.86113631f, -0.33998104f, 0.33998104f, 0.86113631f };
-    constant float weights[4] = { 0.34785485f, 0.65214515f, 0.65214515f, 0.34785485f };
     float mid = 0.5f * (lo + hi), span = 0.5f * (hi - lo), acc = 0.0f;
     bool sym = radii.x == radii.y && radii.w == radii.z;
     for (int i = 0; i < 4; i++) {
-        float y = mid + span * nodes[i], ay = abs(y);
+        float y = mid + span * SHADOW_NODES[i], ay = abs(y);
         float rl = y < 0.0f ? radii.x : radii.w;
         float dyl = ay - (hs.y - rl);
         float hxl = max(hs.x - (dyl > 0.0f ? rl - sqrt(max(rl * rl - dyl * dyl, 0.0f)) : 0.0f), 0.0f);
@@ -210,7 +210,7 @@ inline float shadow_erf_box(float2 p, float2 hs, float4 radii, float sigma) {
         }
         float ex = erf_approx((p.x + hxl) * inv_s) - erf_approx((p.x - hxr) * inv_s);
         float u = (y - p.y) * inv_sigma;
-        acc += weights[i] * ex * exp(-0.5f * u * u);
+        acc += SHADOW_WEIGHTS[i] * ex * exp(-0.5f * u * u);
     }
     return clamp(acc * (0.19947114f * inv_sigma * span), 0.0f, 1.0f);
 }

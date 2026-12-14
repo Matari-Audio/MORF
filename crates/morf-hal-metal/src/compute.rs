@@ -21,8 +21,8 @@ use morf_hal_core::compute::{
 use morf_hal_core::ffi::FfiError;
 
 use crate::device::{
-    CB_STATUS_ERROR, FMT_RGBA8, RES_PRIVATE, RES_SHARED, compile_lib, make_tex_with_usage,
-    ns_string, release, responds_to,
+    CB_STATUS_ERROR, FMT_RGBA8, RES_PRIVATE, RES_SHARED, compile_lib, log_ns_error,
+    make_tex_with_usage, ns_string, release, responds_to,
 };
 use crate::{FRAMES_IN_FLIGHT, Id, MTLSize, Sel, sel_register};
 
@@ -276,6 +276,7 @@ impl MetalComputeState {
         );
         release(func);
         if pso.is_null() {
+            log_ns_error("newComputePipelineStateWithFunction:error: failed", err);
             return Err(FfiError::Backend("Metal compute pipeline state creation failed"));
         }
         let max_threads = objc_ret!(

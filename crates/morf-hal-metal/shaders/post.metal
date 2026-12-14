@@ -10,6 +10,7 @@ struct PostPush { float4 a; float4 b; };
 struct PostVsOut { float4 pos [[position]]; };
 
 constant float TAU = 6.28318530718f;
+constant float VISAGE_BLUR_WEIGHTS[5] = { 2.0f / 17.0f, 4.0f / 17.0f, 5.0f / 17.0f, 4.0f / 17.0f, 2.0f / 17.0f };
 
 vertex PostVsOut post_vs(uint v [[vertex_id]]) {
     float2 xy = float2(float((v << 1u) & 2u), float(v & 2u));
@@ -157,11 +158,10 @@ fragment float4 post_fs(PostVsOut in [[stage_in]],
         int2 sz = int2(pc.a.xy), ax = int2(pc.b.xy);
         bool mirror = pc.b.w > 0.5f;
         if (pc.a.w < 0.0f) {
-            constant float sw[5] = { 2.0f / 17.0f, 4.0f / 17.0f, 5.0f / 17.0f, 4.0f / 17.0f, 2.0f / 17.0f };
             float4 acc = float4(0.0f);
             for (int k = -2; k <= 2; k++) {
                 int px = wrap_idx(q.x + k * ax.x, sz.x, mirror), py = wrap_idx(q.y + k * ax.y, sz.y, mirror);
-                acc = acc + src.read(uint2(uint(px), uint(py)), 0) * sw[k + 2];
+                acc = acc + src.read(uint2(uint(px), uint(py)), 0) * VISAGE_BLUR_WEIGHTS[k + 2];
             }
             return acc;
         } else {

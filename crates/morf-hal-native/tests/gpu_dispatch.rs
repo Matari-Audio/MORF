@@ -554,8 +554,11 @@ fn vulkan_frames_return_before_the_gpu_finishes() {
         assert!(std::env::var_os("MORF_REQUIRE_GPU").is_none(), "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter"); eprintln!("no Vulkan 1.3 hardware adapter: in-flight check skipped"); return;
     }
     // Many translucent rounded full-viewport quads: GPU fill cost grows with their count, CPU cost barely does.
-    let viewport = [2048u32, 2048];
-    let prims = vec![GpuPrimitive { rect_px: [0.0, 0.0, viewport[0] as f32, viewport[1] as f32], kind_flags_radius: (64 * 256) << 16, ..GpuPrimitive::default() }; 400];
+    // Software rasterizers (e.g. lavapipe under GPU-AV) already take hundreds of ms at 512x512 x 64 quads,
+    // whereas hardware GPUs need 2048x2048 x 400 quads to clearly exceed CPU submit overhead.
+    let is_software = p.vulkan_device_mut().is_some_and(|d| d.adapter().device_type == DeviceType::Cpu);
+    let (viewport, count) = if is_software { ([512u32, 512], 64usize) } else { ([2048u32, 2048], 400usize) };
+    let prims = vec![GpuPrimitive { rect_px: [0.0, 0.0, viewport[0] as f32, viewport[1] as f32], kind_flags_radius: (64 * 256) << 16, ..GpuPrimitive::default() }; count];
     let styles = [GpuStyle { fill_linear: [0.01, 0.02, 0.03, 0.01], ..GpuStyle::default() }];
     let frame = GpuFrame { damage: FrameDamage::Full, prims: &prims, styles: &styles, atlas_uploads: &[], viewport, clear_color: Some([0.0; 4]), shaders: &[] };
     p.submit_frame(&frame).expect("warm-up frame (creates the target)");

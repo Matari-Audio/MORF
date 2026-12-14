@@ -618,7 +618,7 @@ fn platform_driver_fingerprint() -> (&'static str, DriverFingerprint) {
     } else if cfg!(target_os = "macos") {
         "metal"
     } else if cfg!(target_os = "windows") {
-        "d3d12"
+        if cfg!(feature = "d3d11-ffi") { "d3d11" } else { "d3d12" }
     } else {
         "cpu"
     };
@@ -1420,7 +1420,7 @@ impl<V: View> MorfEditor<V> {
             FrameDamage::Full
         } else if dmg_rects.is_empty() {
             FrameDamage::None
-        } else if (self.backdrop >= Backdrop::Translucent && matches!(self.gpu.capabilities().backend, GpuActiveBackend::Metal | GpuActiveBackend::D3d12))
+        } else if (self.backdrop >= Backdrop::Translucent && matches!(self.gpu.capabilities().backend, GpuActiveBackend::Metal | GpuActiveBackend::D3d11 | GpuActiveBackend::D3d12))
             || (dmg_rects.len() == 1 && dmg_rects[0].x <= 0.0 && dmg_rects[0].y <= 0.0 && dmg_rects[0].w >= pw as f32 && dmg_rects[0].h >= ph as f32)
         {
             FrameDamage::Full
@@ -1994,7 +1994,7 @@ mod tests {
     fn callback_guard_catches_panicking_view_and_exposes_gpu_backend_and_refresh_hz() {
         let mut ed = MorfEditor::open(ParentWindow::Headless, 160, 96, 1.0, "Guard", PanickingView).expect("open");
         assert_eq!(ed.gpu_backend(), ed.gpu.capabilities().backend);
-        assert!(matches!(ed.gpu_backend(), GpuActiveBackend::ParallelCpu | GpuActiveBackend::Vulkan | GpuActiveBackend::Metal | GpuActiveBackend::D3d12));
+        assert!(matches!(ed.gpu_backend(), GpuActiveBackend::ParallelCpu | GpuActiveBackend::Vulkan | GpuActiveBackend::Metal | GpuActiveBackend::D3d11 | GpuActiveBackend::D3d12));
         assert!((ed.window().refresh_hz() - 60.0).abs() < f64::EPSILON);
         assert!(!ed.tick(1.0 / 60.0).expect("panicking tick must not crash host") && ed.callback_guard().panic_count == 1);
         assert!(ed.callback_guard().last_panic.as_ref().is_some_and(|p| p.message.contains("simulated plugin ui panic")));
@@ -2269,6 +2269,7 @@ mod tests {
         assert!(!should_skip_cpu_present_for_wayland(false, GpuActiveBackend::Vulkan, wl));
         assert!(!should_skip_cpu_present_for_wayland(true, GpuActiveBackend::ParallelCpu, wl));
         assert!(!should_skip_cpu_present_for_wayland(true, GpuActiveBackend::Vulkan, x11));
+        assert!(!should_skip_cpu_present_for_wayland(true, GpuActiveBackend::D3d11, win32));
         assert!(!should_skip_cpu_present_for_wayland(true, GpuActiveBackend::D3d12, win32));
         assert!(!should_skip_cpu_present_for_wayland(true, GpuActiveBackend::Metal, metal));
         assert!(!should_skip_cpu_present_for_wayland(true, GpuActiveBackend::Vulkan, None));
