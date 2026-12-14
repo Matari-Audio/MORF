@@ -31,3 +31,7 @@ d3d12-ffi = ["morf-hal-d3d12/d3d12-ffi"]
 [dev-dependencies]
 morf-geometry.workspace = true
 morf-theme.workspace = true
+
+[[test]]
+name = "macos_main_thread"
+harness = false

@@ -759,11 +759,31 @@ pub(crate) mod device {
         let url = objc_ret!(cls, sel_register(c"fileURLWithPath:"), unsafe extern "C" fn(Id, Sel, Id) -> Id, ns);
         (!url.is_null()).then_some(url)
     }
+    pub(crate) fn log_ns_error(context: &str, err: Id) {
+        if err.is_null() {
+            return;
+        }
+        let desc = objc_ret!(err, sel_register(c"localizedDescription"), unsafe extern "C" fn(Id, Sel) -> Id);
+        if desc.is_null() {
+            return;
+        }
+        let cstr = objc_ret!(desc, sel_register(c"UTF8String"), unsafe extern "C" fn(Id, Sel) -> *const core::ffi::c_char);
+        if !cstr.is_null() {
+            // SAFETY: `UTF8String` returns a NUL-terminated UTF-8 C string backed by the autoreleased `NSString`.
+            let msg = unsafe { CStr::from_ptr(cstr) }.to_string_lossy();
+            eprintln!("[morf-hal-metal] {context}: {msg}");
+        }
+    }
     pub(crate) fn compile_lib(device: Id, src: &str) -> Result<Id, FfiError> {
         let ns = ns_string(src);
         let mut err: Id = null_mut();
         let lib = objc_ret!(device, sel_register(c"newLibraryWithSource:options:error:"), unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id, ns, null_mut(), &mut err);
-        if lib.is_null() { Err(FfiError::Backend("Metal MSL compilation failed")) } else { Ok(lib) }
+        if lib.is_null() {
+            log_ns_error("newLibraryWithSource:options:error: failed", err);
+            Err(FfiError::Backend("Metal MSL compilation failed"))
+        } else {
+            Ok(lib)
+        }
     }
     fn lib_fn_spec(lib: Id, name: &str, consts: &[bool]) -> Result<Id, FfiError> {
         let ns = ns_string(name);
@@ -777,6 +797,9 @@ pub(crate) mod device {
             }
             let mut err: Id = null_mut();
             let fun = objc_ret!(lib, sel_register(c"newFunctionWithName:constantValues:error:"), unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id, ns, cv, &mut err);
+            if fun.is_null() {
+                log_ns_error("newFunctionWithName:constantValues:error: failed", err);
+            }
             release(cv);
             fun
         } else {
@@ -838,7 +861,12 @@ pub(crate) mod device {
             if added != 0 { *dirty = true; }
         }
         release(desc);
-        if pso.is_null() { Err(FfiError::Backend("Metal pipeline creation failed")) } else { Ok(pso) }
+        if pso.is_null() {
+            log_ns_error("newRenderPipelineStateWithDescriptor:error: failed", err);
+            Err(FfiError::Backend("Metal pipeline creation failed"))
+        } else {
+            Ok(pso)
+        }
     }
     fn make_pso(device: Id, archive: Id, dirty: &mut bool, vs: Id, fs: Id, fmt: usize, blend: Option<(usize, usize, usize)>) -> Result<Id, FfiError> {
         let att = match blend { Some((s, d, o)) => (true, s, d, o, s, d, o, 0xf), None => (false, 1, 0, 0, 1, 0, 0, 0xf) };

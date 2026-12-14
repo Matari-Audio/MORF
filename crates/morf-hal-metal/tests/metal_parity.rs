@@ -230,6 +230,33 @@ fn strict_clang_msl_validates_all_shaders_and_specialization_permutations() {
     assert!(STROKE_MSL_SRC.contains("constant bool HAS_CLIP [[function_constant(1)]];"));
     assert!(STROKE_MSL_SRC.contains("constant bool STROKE_GRAD [[function_constant(2)]];"));
 
+    // MSL strictly forbids declaring `constant` address-space variables at function scope (brace depth > 0);
+    // verify before running the C++14 `#define constant const` check so Linux catches it immediately.
+    for (name, src) in [("quad.metal", QUAD_MSL_SRC), ("post.metal", POST_MSL_SRC), ("stroke.metal", STROKE_MSL_SRC)] {
+        let mut depth = 0usize;
+        for (line_idx, raw_line) in src.lines().enumerate() {
+            let line = raw_line.split("//").next().unwrap_or("");
+            if depth > 0 {
+                let has_constant_kw = line
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|tok| tok == "constant");
+                assert!(
+                    !has_constant_kw,
+                    "{name}:{} uses forbidden function-scope `constant` address space (move to program scope): {}",
+                    line_idx + 1,
+                    raw_line.trim()
+                );
+            }
+            for ch in line.chars() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     for ldr in [false, true] {
         for has_clip in [false, true] {
             check_msl_permutation(&dir, "quad", QUAD_MSL_SRC, &[("LDR", ldr), ("HAS_CLIP", has_clip)]);

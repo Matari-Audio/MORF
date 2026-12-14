@@ -147,7 +147,7 @@ impl VulkanFx<'_> {
     fn pass_into_view(&mut self, c: &VkCmdFns, cmd: VkCommandBuffer, dst_idx: usize, w: u32, h: u32, pipe: VkPipeline, src_view: VkHandle, aux_view: VkHandle, push: [f32; 8]) -> Result<(), FfiError> {
         let pooled = &self.pool.targets.targets[dst_idx];
         let (dst, fb_extent) = (pooled.item, pooled.extent);
-        image_barrier(c, cmd, dst.image, [L_UNDEFINED, L_COLOR], [A_SHADER_READ, A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
+        image_barrier(c, cmd, dst.image, [L_UNDEFINED, L_COLOR], [0, A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
         let area = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: w, height: h } };
         self.draw_fx(c, cmd, dst.view, TARGET_FORMAT, fb_extent, [w, h], area, false, pipe, src_view, aux_view, push)?;
         image_barrier(c, cmd, dst.image, [L_COLOR, L_SHADER_READ], [A_COLOR_WRITE, A_SHADER_READ], [S_COLOR_OUT, S_FRAGMENT]);
@@ -160,7 +160,7 @@ impl VulkanFx<'_> {
         let idx = self.alloc_target(rw, rh)?;
         let pooled = &self.pool.targets.targets[idx];
         let (img, fb_extent) = (pooled.item, pooled.extent);
-        image_barrier(c, cmd, img.image, [L_UNDEFINED, L_COLOR], [A_SHADER_READ, A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
+        image_barrier(c, cmd, img.image, [L_UNDEFINED, L_COLOR], [0, A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
         let area = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: rw, height: rh } };
         let vp = VkViewport { x: 0.0, y: 0.0, width: rw as f32, height: rh as f32, min_depth: 0.0, max_depth: 1.0 };
         self.rp.begin(cmd, img.view, TARGET_FORMAT, fb_extent, area, 1, [0.0; 4])?;
