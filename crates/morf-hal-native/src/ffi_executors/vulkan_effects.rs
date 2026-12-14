@@ -78,6 +78,8 @@ impl FxPool {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SavedTarget {
     pub target: VulkanTarget,
+    pub format: u32,
+    pub fb_extent: [u32; 2],
     pub pass_extent: [u32; 2],
     pub origin: [u32; 2],
     pub scissor: VkRect2D,
@@ -98,6 +100,7 @@ impl SavedTarget {
 pub(super) struct VulkanFx<'a> {
     pub device: VkDevice,
     pub f: &'a VkDeviceFns,
+    pub rp: RenderPassCtx<'a>,
     pub pool: &'a mut FxPool,
     pub mem_props: &'a VkPhysicalDeviceMemoryProperties,
     /// `[opaque, additive, src_over]` post pipelines (`post.vert` + `post.frag`).
@@ -120,57 +123,53 @@ impl VulkanFx<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_fx(
-        &mut self, c: &VkCmdFns, cmd: VkCommandBuffer, dst_view: VkHandle, vp: [u32; 2],
-        area: VkRect2D, load: bool, pipe: VkPipeline, src_view: VkHandle, aux_view: VkHandle, push: [f32; 8],
+        &mut self, c: &VkCmdFns, cmd: VkCommandBuffer, dst_view: VkHandle, dst_format: u32, fb_extent: [u32; 2],
+        vp: [u32; 2], area: VkRect2D, load: bool, pipe: VkPipeline, src_view: VkHandle, aux_view: VkHandle, push: [f32; 8],
     ) -> Result<(), FfiError> {
         let set = self.pool.get_set(self.device, self.f, self.post_set_layout, self.sampler, src_view, aux_view, self.styles_info, self.ramp_view)?;
-        let att = VkRenderingAttachmentInfo {
-            s_type: 1_000_044_001, image_view: dst_view, image_layout: L_COLOR,
-            load_op: if load { 0 } else { 2 }, store_op: 0, ..Zero::ZERO
-        };
-        let info = VkRenderingInfo { s_type: 1_000_044_000, render_area: area, layer_count: 1, color_attachment_count: 1, p_color_attachments: &att, ..Zero::ZERO };
+        let load_op = if load { 0 } else { 2 };
         let viewport = VkViewport { x: 0.0, y: 0.0, width: vp[0] as f32, height: vp[1] as f32, min_depth: 0.0, max_depth: 1.0 };
-        // SAFETY: `cmd` is recording; `dst_view` is in COLOR_ATTACHMENT_OPTIMAL; `src_view`/`aux_view` are SHADER_READ_ONLY.
+        self.rp.begin(cmd, dst_view, dst_format, fb_extent, area, load_op, [0.0; 4])?;
+        // SAFETY: `cmd` is recording inside a live Vulkan 1.1 render pass over `dst_view`; `src_view`/`aux_view` are SHADER_READ_ONLY.
         unsafe {
-            (c.cmd_begin_rendering)(cmd, &info);
             (c.cmd_set_viewport)(cmd, 0, 1, &viewport);
             (c.cmd_set_scissor)(cmd, 0, 1, &area);
             (c.cmd_bind_pipeline)(cmd, 0, pipe);
             (c.cmd_bind_descriptor_sets)(cmd, 0, self.post_layout, 0, 1, &set, 0, null());
             (c.cmd_push_constants)(cmd, self.post_layout, 0x10, 0, 32, push.as_ptr().cast());
             (c.cmd_draw)(cmd, 3, 1, 0, 0);
-            (c.cmd_end_rendering)(cmd);
         }
+        self.rp.end(cmd);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn pass_into_view(&mut self, c: &VkCmdFns, cmd: VkCommandBuffer, dst_idx: usize, w: u32, h: u32, pipe: VkPipeline, src_view: VkHandle, aux_view: VkHandle, push: [f32; 8]) -> Result<(), FfiError> {
-        let dst = self.pool.targets.targets[dst_idx].item;
+        let pooled = &self.pool.targets.targets[dst_idx];
+        let (dst, fb_extent) = (pooled.item, pooled.extent);
         image_barrier(c, cmd, dst.image, [L_UNDEFINED, L_COLOR], [A_SHADER_READ, A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
         let area = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: w, height: h } };
-        self.draw_fx(c, cmd, dst.view, [w, h], area, false, pipe, src_view, aux_view, push)?;
+        self.draw_fx(c, cmd, dst.view, TARGET_FORMAT, fb_extent, [w, h], area, false, pipe, src_view, aux_view, push)?;
         image_barrier(c, cmd, dst.image, [L_COLOR, L_SHADER_READ], [A_COLOR_WRITE, A_SHADER_READ], [S_COLOR_OUT, S_FRAGMENT]);
         Ok(())
     }
 
-    /// Executes `PushLayer`: acquires a pooled RGBA16F target sized to `layer.rect` and opens dynamic rendering.
-    pub(super) fn push_layer(&mut self, c: &VkCmdFns, cmd: VkCommandBuffer, layer: GpuLayer) -> Result<(usize, VulkanTarget), FfiError> {
+    /// Executes `PushLayer`: acquires a pooled RGBA16F target sized to `layer.rect` and opens a Vulkan 1.1 render pass.
+    pub(super) fn push_layer(&mut self, c: &VkCmdFns, cmd: VkCommandBuffer, layer: GpuLayer) -> Result<(usize, VulkanTarget, [u32; 2]), FfiError> {
         let (rw, rh) = (layer.rect[2].max(1), layer.rect[3].max(1));
         let idx = self.alloc_target(rw, rh)?;
-        let img = self.pool.targets.targets[idx].item;
+        let pooled = &self.pool.targets.targets[idx];
+        let (img, fb_extent) = (pooled.item, pooled.extent);
         image_barrier(c, cmd, img.image, [L_UNDEFINED, L_COLOR], [A_SHADER_READ, A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
-        let att = VkRenderingAttachmentInfo { s_type: 1_000_044_001, image_view: img.view, image_layout: L_COLOR, load_op: 1, store_op: 0, clear_value: [0.0; 4], ..Zero::ZERO };
         let area = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: rw, height: rh } };
-        let info = VkRenderingInfo { s_type: 1_000_044_000, render_area: area, layer_count: 1, color_attachment_count: 1, p_color_attachments: &att, ..Zero::ZERO };
         let vp = VkViewport { x: 0.0, y: 0.0, width: rw as f32, height: rh as f32, min_depth: 0.0, max_depth: 1.0 };
-        // SAFETY: recording buffer; layer image is in COLOR_ATTACHMENT_OPTIMAL.
+        self.rp.begin(cmd, img.view, TARGET_FORMAT, fb_extent, area, 1, [0.0; 4])?;
+        // SAFETY: recording buffer inside the newly opened render pass.
         unsafe {
-            (c.cmd_begin_rendering)(cmd, &info);
             (c.cmd_set_viewport)(cmd, 0, 1, &vp);
             (c.cmd_set_scissor)(cmd, 0, 1, &area);
         }
-        Ok((idx, VulkanTarget { image: img.image, view: img.view, extent: [rw, rh] }))
+        Ok((idx, VulkanTarget { image: img.image, view: img.view, extent: [rw, rh] }, fb_extent))
     }
 
     /// Executes `PopLayer`: runs the layer's effect chain, composites onto `parent`, and releases pooled targets.
@@ -215,7 +214,7 @@ impl EffectOps for VkOps<'_, '_> {
         let sv = self.fx.pool.targets.targets[src].item.view;
         let av = aux.map_or(self.fx.dummy_view, |i| self.fx.pool.targets.targets[i].item.view);
         let rect = VkRect2D { offset: VkOffset2D { x: area[0] as i32, y: area[1] as i32 }, extent: VkExtent2D { width: area[2], height: area[3] } };
-        self.fx.draw_fx(self.c, self.cmd, self.parent.target.view, self.parent.pass_extent, rect, true, pipe, sv, av, push)
+        self.fx.draw_fx(self.c, self.cmd, self.parent.target.view, self.parent.format, self.parent.fb_extent, self.parent.pass_extent, rect, true, pipe, sv, av, push)
     }
 }
 

@@ -635,7 +635,7 @@ dependencies = [
 [[package]]
 name = "moose-core"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ec848fd65e185ca952bf1cc721af6c4e74a32aa"
+source = "git+https://github.com/Matari-Audio/moose#58936e904225cf5181236d65f4e927e632b8dc27"
 dependencies = [
  "bitflags",
  "crossbeam-queue",
@@ -661,7 +661,7 @@ dependencies = [
 [[package]]
 name = "moose-params"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ec848fd65e185ca952bf1cc721af6c4e74a32aa"
+source = "git+https://github.com/Matari-Audio/moose#58936e904225cf5181236d65f4e927e632b8dc27"
 dependencies = [
  "bitflags",
 ]
@@ -669,7 +669,7 @@ dependencies = [
 [[package]]
 name = "moose-utils"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ec848fd65e185ca952bf1cc721af6c4e74a32aa"
+source = "git+https://github.com/Matari-Audio/moose#58936e904225cf5181236d65f4e927e632b8dc27"
 
 [[package]]
 name = "morf"
@@ -688,10 +688,6 @@ dependencies = [
  "morf-weld",
  "morf-widgets",
 ]
-
-[[package]]
-name = "morf-access"
-version = "2.0.0"
 
 [[package]]
 name = "morf-core"
@@ -726,6 +722,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "morf-hal-d3d11"
+version = "2.0.0"
+dependencies = [
+ "morf-core",
+ "morf-gpu",
+ "morf-hal-core",
+]
+
+[[package]]
 name = "morf-hal-d3d12"
 version = "2.0.0"
 dependencies = [
@@ -751,6 +756,7 @@ dependencies = [
  "morf-geometry",
  "morf-gpu",
  "morf-hal-core",
+ "morf-hal-d3d11",
  "morf-hal-d3d12",
  "morf-hal-metal",
  "morf-theme",

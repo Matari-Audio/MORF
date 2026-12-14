@@ -11,6 +11,8 @@ pub const STROKE_MSL_SRC: &str = include_str!("../shaders/stroke.metal");
 #[cfg(feature = "metal-ffi")]
 mod backend;
 #[cfg(all(target_os = "macos", feature = "metal-ffi"))]
+mod compute;
+#[cfg(all(target_os = "macos", feature = "metal-ffi"))]
 mod effects;
 
 #[cfg(feature = "metal-ffi")]

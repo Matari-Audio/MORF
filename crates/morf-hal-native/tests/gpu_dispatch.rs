@@ -302,9 +302,26 @@ fn presenter_probes_cleanly_and_dispatches_on_detected_backend() {
     let mut p = GpuPresenter::probe();
     let caps = p.capabilities();
     assert!(!caps.device_name.is_empty());
-    let r = p.submit_quads(&[GpuPrimitive::default(); 3], &[GpuStyle::default(); 2], 128, 72);
+    let (prims, styles) = ([GpuPrimitive::default(); 3], [GpuStyle::default(); 2]);
+    if caps.backend == GpuActiveBackend::ParallelCpu && morf_hal_native::gpu_required() {
+        let refused = p.submit_frame(&GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport: [128, 72],
+            clear_color: None,
+            shaders: &[],
+        });
+        assert!(
+            matches!(refused, Err(GpuSubmitError::Ffi(FfiError::GpuRequired(_)))),
+            "MORF_REQUIRE_GPU=1 must refuse CPU fallback when no native GPU feature/device is active: {refused:?}"
+        );
+        return;
+    }
+    let r = p.submit_quads(&prims, &styles, 128, 72);
     assert_eq!((r.backend, r.frame_index, r.draw_calls), (caps.backend, 1, 1));
-    assert_eq!(r.hardware_dispatched, cfg!(all(target_os = "linux", feature = "vulkan-ffi")) && caps.backend == GpuActiveBackend::Vulkan);
+    assert_eq!(r.hardware_dispatched, caps.backend != GpuActiveBackend::ParallelCpu);
 }
 
 /// Real GPU: clear + scissored quad draws + dirty-rect atlas uploads, verified by pixel readback.

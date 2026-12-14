@@ -1,0 +1,361 @@
+# Cross-OS GPU & Window-Protocol Validation Harness (Layers 1, 2, 4, 5).
+#
+# Enforces zero-validation-error native GPU rendering and live OS protocol
+# behavior across Linux (Vulkan SyncVal + GPU-AV + lavapipe, Xvfb X11 +
+# headless weston Wayland), Windows (Microsoft FXC + ID3D11Debug/IDXGIDebug +
+# WARP), and macOS (Apple Metal Debug Layer + Shader Validation + main-thread
+# AppKit open).
+name: GPU & Protocol CI
+
+on:
+  push:
+    branches: [v2, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-protocol-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  linux-vulkan-validation:
+    name: Layer 1 — Linux Vulkan SyncVal + GPU-AV (lavapipe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux Vulkan validation layers & lavapipe ICD
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libvulkan-dev vulkan-tools vulkan-validationlayers mesa-vulkan-drivers \
+            libx11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libfontconfig1-dev libfreetype-dev libasound2-dev
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: morf-layer1-vulkan-linux
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Configure lavapipe ICD & Khronos SyncVal + GPU-AV
+        shell: bash
+        run: |
+          set -euo pipefail
+          lvp_icd=$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json | head -n 1)
+          test -f "$lvp_icd"
+          echo "VK_DRIVER_FILES=${lvp_icd}" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=${lvp_icd}" >> "$GITHUB_ENV"
+          echo "VK_VALIDATION_LOG=${RUNNER_TEMP}/vk-validation.log" >> "$GITHUB_ENV"
+          VK_DRIVER_FILES="$lvp_icd" VK_ICD_FILENAMES="$lvp_icd" vulkaninfo --summary
+
+      - name: Run morf-hal-native under SyncVal + GPU-AV + lavapipe
+        shell: bash
+        env:
+          MORF_REQUIRE_GPU: "1"
+          MORF_VK_VALIDATE: "1"
+          MORF_ALLOW_SOFTWARE_GPU: "1"
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+          VK_LAYER_ENABLES: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT,VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT
+          VK_KHRONOS_VALIDATION_VALIDATE_SYNC: "true"
+          VK_KHRONOS_VALIDATION_GPUAV_ENABLE: "true"
+          VK_KHRONOS_VALIDATION_REPORT_FLAGS: error
+          VK_KHRONOS_VALIDATION_DEBUG_ACTION: VK_DBG_LAYER_ACTION_LOG_MSG
+          VK_KHRONOS_VALIDATION_LOG_FILENAME: ${{ env.VK_VALIDATION_LOG }}
+        run: |
+          set -euo pipefail
+          rm -f "${VK_VALIDATION_LOG}"
+          cargo test --locked -p morf-hal-native --features vulkan-ffi --tests
+          if [[ -s "${VK_VALIDATION_LOG}" ]]; then
+            echo "::error::Vulkan Validation/SyncVal/GPU-AV errors detected:"
+            cat "${VK_VALIDATION_LOG}"
+            exit 1
+          fi
+
+  linux-window-protocols:
+    name: Layer 2 — Linux X11 (Xvfb) + Wayland (headless weston)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Xvfb, weston & Linux windowing deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libx11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libfontconfig1-dev libfreetype-dev libasound2-dev \
+            xvfb xauth weston
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: morf-layer2-protocols-linux
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Run X11 protocol suite under Xvfb
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s "-screen 0 1280x800x24" \
+            cargo test --locked -p morf-os --tests
+
+      - name: Run Wayland protocol suite under headless weston
+        shell: bash
+        run: |
+          set -euo pipefail
+          xdg_dir=$(mktemp -d "${RUNNER_TEMP}/xdg-weston.XXXXXX")
+          chmod 700 "$xdg_dir"
+          wl_socket="wayland-morf-ci"
+          weston_pid=""
+          cleanup() {
+            if [[ -n "$weston_pid" ]]; then
+              kill "$weston_pid" 2>/dev/null || true
+              wait "$weston_pid" 2>/dev/null || true
+            fi
+            rm -rf -- "$xdg_dir"
+          }
+          trap cleanup EXIT
+
+          XDG_RUNTIME_DIR="$xdg_dir" weston \
+            --backend=headless \
+            --socket="$wl_socket" \
+            --width=1280 --height=800 \
+            --idle-time=0 > "${RUNNER_TEMP}/weston.log" 2>&1 &
+          weston_pid=$!
+
+          ready=0
+          for _ in $(seq 1 50); do
+            if [[ -S "${xdg_dir}/${wl_socket}" ]]; then
+              ready=1
+              break
+            fi
+            sleep 0.1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::headless weston failed to bind ${xdg_dir}/${wl_socket}"
+            cat "${RUNNER_TEMP}/weston.log" || true
+            exit 1
+          fi
+
+          env -u DISPLAY \
+            XDG_RUNTIME_DIR="$xdg_dir" \
+            WAYLAND_DISPLAY="$wl_socket" \
+            cargo test --locked -p morf-os --tests
+
+  windows-d3d-validation:
+    name: Layer 4 — Windows FXC + D3D Debug Layer + WARP
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install DirectX Graphics Tools (ID3D11Debug / IDXGIDebug)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-WindowsCapability -Online -Name Tools.Graphics.DirectX~~~~0.0.1.0 | Out-Null
+          $cap = Get-WindowsCapability -Online -Name Tools.Graphics.DirectX~~~~0.0.1.0
+          if ($cap.State -ne 'Installed') {
+            throw "Tools.Graphics.DirectX~~~~0.0.1.0 is not installed (State=$($cap.State))"
+          }
+          Write-Host "Installed capability: $($cap.Name) ($($cap.State))"
+
+      - name: Validate built-in HLSL shaders with real Microsoft FXC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fxc = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $fxc) {
+            throw "Microsoft Windows SDK fxc.exe not found"
+          }
+          Write-Host "Using Microsoft FXC: $fxc"
+          "FXC=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $outDir = Join-Path $env:RUNNER_TEMP "morf-fxc-out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          if (Test-Path "crates/morf-hal-d3d11/shaders") {
+            $shaderRoot = "crates/morf-hal-d3d11/shaders"
+            $sm = "5_0"
+          } else {
+            $shaderRoot = "crates/morf-hal-d3d12/shaders"
+            $sm = "5_1"
+          }
+
+          $targets = @(
+            @{ File = "quad.hlsl";   Stages = @(@("VSMain", "vs_$sm"),   @("PSMain", "ps_$sm")) },
+            @{ File = "post.hlsl";   Stages = @(@("PostVS", "vs_$sm"),   @("PostPS", "ps_$sm")) },
+            @{ File = "stroke.hlsl"; Stages = @(@("StrokeVS", "vs_$sm"), @("StrokePS", "ps_$sm")) }
+          )
+
+          foreach ($t in $targets) {
+            $src = Join-Path $shaderRoot $t.File
+            if (-not (Test-Path $src)) {
+              throw "Expected built-in HLSL shader missing: $src"
+            }
+            foreach ($s in $t.Stages) {
+              $entry = $s[0]
+              $profile = $s[1]
+              $dxbc = Join-Path $outDir "$($t.File)_$entry.dxbc"
+              Write-Host "FXC compiling $src ($entry @ $profile)..."
+              & $fxc /nologo /T $profile /E $entry /O3 /Fo $dxbc $src
+              if ($LASTEXITCODE -ne 0) {
+                throw "FXC compilation failed for $src ($entry @ $profile)"
+              }
+              $bytes = [System.IO.File]::ReadAllBytes($dxbc)
+              if ($bytes.Length -lt 32 -or [System.Text.Encoding]::ASCII.GetString($bytes, 0, 4) -ne "DXBC") {
+                throw "Invalid DXBC output for $src ($entry)"
+              }
+            }
+          }
+
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: morf-layer4-d3d-windows
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Run Windows HAL + OS protocol tests under Debug Layer + WARP
+        shell: pwsh
+        env:
+          MORF_REQUIRE_GPU: "1"
+          MORF_D3D_DEBUG: "1"
+          MORF_D3D_VALIDATE: "1"
+          MORF_ALLOW_WARP: "1"
+          MORF_FORCE_WARP: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $halManifest = Get-Content -Raw "crates/morf-hal-native/Cargo.toml"
+          $halFeature = if ($halManifest -match '(?m)^d3d11-ffi\s*=') { "d3d11-ffi" } else { "d3d12-ffi" }
+          Write-Host "Selected Windows HAL feature: $halFeature"
+          cargo test --locked -p morf-hal-native --features $halFeature --tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p morf-os --tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  macos-metal-validation:
+    name: Layer 5 — macOS Metal Debug Layer + Main-Thread Open
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: morf-layer5-metal-macos
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Run Metal Debug Layer, OS & moose-morf main-thread tests
+        shell: bash
+        env:
+          MTL_DEBUG_LAYER: "1"
+          MTL_DEBUG_LAYER_ERROR_MODE: nslog
+          MTL_DEBUG_LAYER_WARNING_MODE: nslog
+          MTL_SHADER_VALIDATION: "1"
+          MTL_SHADER_VALIDATION_ENABLE_PIPELINES: "1"
+          MORF_REQUIRE_GPU: "1"
+          MORF_REQUIRE_MAIN_THREAD: "1"
+        run: |
+          set -euo pipefail
+          metal_log="${RUNNER_TEMP}/metal-validation.log"
+          : > "$metal_log"
+
+          cargo test --locked -p morf-hal-native --features metal-ffi --tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
+          cargo test --locked -p morf-os --tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
+          cargo test --locked -p moose-morf --features metal-ffi --test host_windows_tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
+
+          if grep -Eiq "MTLDebug|Metal API Validation|failed assertion .*Metal" "$metal_log"; then
+            echo "::error::Metal Debug Layer validation error detected:"
+            grep -Ei "MTLDebug|Metal API Validation|failed assertion .*Metal" "$metal_log"
+            exit 1
+          fi
+
+  gpu-protocol-ok:
+    name: gpu-protocol-ok
+    needs:
+      - linux-vulkan-validation
+      - linux-window-protocols
+      - windows-d3d-validation
+      - macos-metal-validation
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all GPU & protocol layers passed
+        shell: bash
+        env:
+          L1: ${{ needs.linux-vulkan-validation.result }}
+          L2: ${{ needs.linux-window-protocols.result }}
+          L4: ${{ needs.windows-d3d-validation.result }}
+          L5: ${{ needs.macos-metal-validation.result }}
+        run: |
+          set -euo pipefail
+          echo "L1=${L1} L2=${L2} L4=${L4} L5=${L5}"
+          for r in "$L1" "$L2" "$L4" "$L5"; do
+            if [[ "$r" != "success" ]]; then
+              echo "::error::One or more GPU/protocol CI layers failed"
+              exit 1
+            fi
+          done

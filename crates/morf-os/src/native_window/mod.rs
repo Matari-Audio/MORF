@@ -1,0 +1,1546 @@
+//! Zero-dependency native OS windowing, input, IME, and pixel presentation
+//! (Linux X11/Wayland, Win32, AppKit, Headless).
+
+use std::ffi::c_void;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub mod dock;
+pub use dock::WindowOpenOptions;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod dnd_outbound;
+mod headless;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
+mod wayland_input;
+#[cfg(target_os = "windows")]
+mod win32;
+#[cfg(target_os = "linux")]
+mod x11;
+
+use headless::HeadlessState;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ParentWindow {
+    X11(u32),
+    Wayland(usize),
+    WaylandOnDisplay { display: usize, surface: usize },
+    /// CLAP nested Wayland: a compositor `socket` the window owns, and a NUL-terminated embedding `token` address.
+    WaylandNested { socket: i32, token: usize },
+    Win32(usize),
+    AppKit(usize),
+    Headless,
+}
+
+/// Zero-unsafe, cross-platform native surface handle exposed by [`NativeWindow::raw_surface_handle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RawSurfaceHandle {
+    Xlib { display: usize, window: u64 },
+    Wayland { display: usize, surface: usize },
+    Metal { ns_view: usize },
+    Win32 { hinstance: usize, hwnd: usize },
+}
+
+impl ParentWindow {
+    pub fn from_win32_hwnd(hwnd: *mut c_void) -> Self { Self::Win32(hwnd as usize) }
+    pub fn from_ns_view(view: *mut c_void) -> Self { Self::AppKit(view as usize) }
+    pub fn from_wl_surface(surface: *mut c_void) -> Self { Self::Wayland(surface as usize) }
+    pub fn from_wl_display_and_surface(display: *mut c_void, surface: *mut c_void) -> Self {
+        Self::WaylandOnDisplay { display: display as usize, surface: surface as usize }
+    }
+    /// From `RawWindowHandle::WaylandNested`: `token` is null or a C string valid for the `open` call.
+    pub fn from_wayland_nested(socket: i32, token: *const std::ffi::c_char) -> Self {
+        Self::WaylandNested { socket, token: token as usize }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowError {
+    LibraryUnavailable(&'static str),
+    DisplayOpenFailed,
+    WindowCreateFailed,
+    InvalidDimensions,
+    PresentFailed,
+}
+impl fmt::Display for WindowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self:?}") }
+}
+impl std::error::Error for WindowError {}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativeMods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeKey {
+    Char(char),
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Tab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Space,
+    Unknown(u32),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum NativeCursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Grab,
+    Grabbing,
+    EwResize,
+    NsResize,
+    NwseResize,
+    NeswResize,
+    Crosshair,
+    Move,
+    NotAllowed,
+}
+
+/// Native OS Input Method Editor (IME) composition event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeImeEvent {
+    /// Active composition preedit text shown inline prior to confirmation.
+    Preedit(String),
+    /// Confirmed UTF-8 text committed by the OS IME.
+    Commit(String),
+    /// Active IME composition cleared or cancelled.
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NativeEvent {
+    Resize(u32, u32),
+    ScaleChanged(f64),
+    PointerMove(f32, f32, NativeMods),
+    PointerDown(u8, f32, f32, NativeMods),
+    PointerUp(u8, f32, f32, NativeMods),
+    PointerEnter,
+    PointerLeave,
+    Wheel(f32, f32, NativeMods),
+    KeyDown { key: NativeKey, text: String, mods: NativeMods },
+    KeyUp { key: NativeKey, mods: NativeMods },
+    /// A key the editor's [`crate::KeyClaims`] do not keep; the window already gave it to the host.
+    /// `xkb` is `[keycode, keysym, modifier mask]` on Wayland, for the host's XKB key forwarding.
+    KeyPassed { key: NativeKey, mods: NativeMods, pressed: bool, xkb: Option<[u32; 3]> },
+    FocusChanged(bool),
+    CloseRequested,
+    Expose,
+    OutboundDrag(crate::dnd::OutboundDragEvent),
+}
+
+#[derive(Clone, Debug)]
+enum WakeInner {
+    Headless(Arc<AtomicBool>),
+    #[cfg(target_os = "linux")]
+    EventFd(Arc<linux_sys::WakeFd>),
+    #[cfg(target_os = "windows")]
+    Win32(Arc<win32::Win32Wake>),
+    #[cfg(target_os = "macos")]
+    AppKit(Arc<macos::MacWake>),
+}
+
+#[derive(Clone, Debug)]
+pub struct WakeHandle(WakeInner);
+impl WakeHandle {
+    pub fn wake(&self) {
+        match &self.0 {
+            WakeInner::Headless(flag) => flag.store(true, Ordering::Release),
+            #[cfg(target_os = "linux")]
+            WakeInner::EventFd(fd) => fd.wake(),
+            #[cfg(target_os = "windows")]
+            WakeInner::Win32(ev) => ev.wake(),
+            #[cfg(target_os = "macos")]
+            WakeInner::AppKit(rl) => rl.wake(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(super) fn rgba_to_bgra(rgba: &[u8], out: &mut Vec<u8>) {
+    out.resize(rgba.len(), 0);
+    for (s, d) in rgba.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
+        d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn decode_win32_unicode_clipboard(words: &[u16]) -> Option<String> {
+    let nul = words.iter().position(|&w| w == 0)?;
+    String::from_utf16(&words[..nul]).ok()
+}
+
+/// Minimum Windows 11 22H2 build number supporting `DWMWA_SYSTEMBACKDROP_TYPE` (attr 38).
+#[cfg(any(target_os = "windows", test))]
+pub(super) const WIN11_22H2_BUILD: u32 = 22_621;
+
+/// True iff the Windows version supports `DWMWA_SYSTEMBACKDROP_TYPE` (Win11 22H2 build 22621+).
+#[cfg(any(target_os = "windows", test))]
+pub(super) const fn win32_supports_system_backdrop(major: u32, build: u32) -> bool {
+    major > 10 || (major == 10 && build >= WIN11_22H2_BUILD)
+}
+
+/// Computes Windows [`crate::Backdrop`] capability from DWM availability and true OS version.
+#[cfg(any(target_os = "windows", test))]
+pub(super) const fn win32_backdrop_cap(has_dwm: bool, major: u32, build: u32) -> crate::Backdrop {
+    if !has_dwm {
+        crate::Backdrop::Opaque
+    } else if win32_supports_system_backdrop(major, build) {
+        crate::Backdrop::Frosted
+    } else {
+        crate::Backdrop::Translucent
+    }
+}
+
+/// Embedded Win32 child window styles: `WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN` with
+/// `WS_EX_NOPARENTNOTIFY` to prevent synchronous `WM_PARENTNOTIFY` deadlocks against DAW hosts.
+#[cfg(any(target_os = "windows", test))]
+pub(super) const fn win32_embedded_window_styles() -> (u32, u32) {
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+    const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+    const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;
+    (WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, WS_EX_NOPARENTNOTIFY)
+}
+
+/// Converts a macOS AppKit bottom-left screen rectangle `(x, y, w, h)` into top-left screen
+/// coordinates using the primary screen's full height.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn macos_screen_rect_to_top_left(
+    rect: (f64, f64, f64, f64),
+    screen_height: f64,
+) -> (i32, i32, u32, u32) {
+    let top_y = screen_height - (rect.1 + rect.3);
+    (
+        rect.0.round() as i32,
+        top_y.round() as i32,
+        rect.2.floor().max(1.0) as u32,
+        rect.3.floor().max(1.0) as u32,
+    )
+}
+
+/// Converts a top-left floating window origin `(x, y)` and logical `(w, h)` back into macOS
+/// AppKit bottom-left screen coordinates for `NSPanel::initWithContentRect:`.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn macos_top_left_to_screen_origin(
+    pos: (i32, i32),
+    size: (u32, u32),
+    screen_height: f64,
+) -> (f64, f64) {
+    (f64::from(pos.0), screen_height - f64::from(pos.1) - f64::from(size.1))
+}
+
+/// Resolves macOS `NativeKey` preferring `charactersIgnoringModifiers` for shortcut fidelity
+/// when Option/Control alter or strip `characters`.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn macos_key_from_parts(code: u16, unmodified: &str, typed: &str) -> NativeKey {
+    match code {
+        36 | 76 => NativeKey::Enter,
+        53 => NativeKey::Escape,
+        51 => NativeKey::Backspace,
+        117 => NativeKey::Delete,
+        48 => NativeKey::Tab,
+        123 => NativeKey::Left,
+        124 => NativeKey::Right,
+        126 => NativeKey::Up,
+        125 => NativeKey::Down,
+        115 => NativeKey::Home,
+        119 => NativeKey::End,
+        116 => NativeKey::PageUp,
+        121 => NativeKey::PageDown,
+        49 => NativeKey::Space,
+        _ => unmodified
+            .chars()
+            .next()
+            .or_else(|| typed.chars().next())
+            .map_or(NativeKey::Unknown(u32::from(code)), NativeKey::Char),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) mod linux_sys {
+    use super::{NativeKey, NativeMods};
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) type Ptr = *mut c_void;
+
+    unsafe extern "C" {
+        pub(super) fn dlopen(f: *const c_char, flags: c_int) -> Ptr;
+        pub(super) fn dlsym(h: Ptr, s: *const c_char) -> Ptr;
+        pub(super) fn dlclose(h: Ptr) -> c_int;
+        pub(super) fn syscall(num: c_long, ...) -> c_long;
+        pub(super) fn ftruncate(fd: c_int, length: c_long) -> c_int;
+        pub(super) fn mmap(addr: Ptr, length: usize, prot: c_int, flags: c_int, fd: c_int, offset: c_long) -> Ptr;
+        pub(super) fn munmap(addr: Ptr, length: usize) -> c_int;
+        pub(super) fn close(fd: c_int) -> c_int;
+        pub(super) fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        pub(super) fn unlink(path: *const c_char) -> c_int;
+        pub(super) fn getpid() -> c_int;
+        pub(super) fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        fn eventfd(initval: c_uint, flags: c_int) -> c_int;
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    }
+
+    #[repr(C)]
+    pub(super) struct PollFd {
+        pub(super) fd: c_int,
+        pub(super) events: i16,
+        pub(super) revents: i16,
+    }
+    pub(super) const POLLIN: i16 = 0x0001;
+    pub(super) const POLLERR: i16 = 0x0008;
+    pub(super) const POLLHUP: i16 = 0x0010;
+    const EFD_NONBLOCK_CLOEXEC: c_int = 0x80800;
+
+    #[derive(Debug)]
+    pub(super) struct WakeFd {
+        fd: c_int,
+        pending: AtomicBool,
+    }
+    impl WakeFd {
+        pub(super) fn new() -> Self {
+            Self { fd: unsafe { eventfd(0, EFD_NONBLOCK_CLOEXEC) }, pending: AtomicBool::new(false) }
+        }
+        pub(super) fn raw(&self) -> c_int { self.fd }
+        /// One `write` per drain: repeat wakes (an audio thread every block) are an atomic swap, not a syscall.
+        pub(super) fn wake(&self) {
+            if self.fd >= 0 && !self.pending.swap(true, Ordering::AcqRel) {
+                let v: u64 = 1;
+                let _ = unsafe { write(self.fd, (&v as *const u64).cast(), 8) };
+            }
+        }
+        /// Returns the number of writes consumed.
+        pub(super) fn drain(&self) -> u64 {
+            let mut v: u64 = 0;
+            if self.fd >= 0 {
+                let _ = unsafe { read(self.fd, (&mut v as *mut u64).cast(), 8) };
+            }
+            self.pending.store(false, Ordering::Release);
+            v
+        }
+    }
+    impl Drop for WakeFd {
+        fn drop(&mut self) {
+            if self.fd >= 0 {
+                unsafe { close(self.fd) };
+                self.fd = -1;
+            }
+        }
+    }
+
+    pub(super) fn poll_two_fds(primary: c_int, wake: &WakeFd, timeout_ms: Option<u32>) -> (bool, bool, bool) {
+        let wfd = wake.raw();
+        if primary < 0 && wfd < 0 { return (false, false, false); }
+        let deadline = timeout_ms.map(|m| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(m)));
+        loop {
+            let timeout = deadline.map_or(-1, |dl| {
+                dl.saturating_duration_since(std::time::Instant::now()).as_millis().min(c_int::MAX as u128) as c_int
+            });
+            let mut pfds = [
+                PollFd { fd: primary, events: POLLIN, revents: 0 },
+                PollFd { fd: wfd, events: POLLIN, revents: 0 },
+            ];
+            let (ptr, nfds) = match (primary >= 0, wfd >= 0) {
+                (true, true) => (pfds.as_mut_ptr(), 2),
+                (true, false) => (pfds.as_mut_ptr(), 1),
+                (false, true) => (unsafe { pfds.as_mut_ptr().add(1) }, 1),
+                (false, false) => return (false, false, false),
+            };
+            let rc = unsafe { poll(ptr, nfds, timeout) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(4)
+                    && !deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+                {
+                    continue;
+                }
+                return (false, false, false);
+            }
+            if rc == 0 { return (false, false, false); }
+            let p_disc = primary >= 0 && (pfds[0].revents & (POLLHUP | POLLERR)) != 0;
+            let p_ok = primary >= 0 && (pfds[0].revents & POLLIN) != 0 && !p_disc;
+            let w_ok = wfd >= 0 && (pfds[1].revents & POLLIN) != 0;
+            if w_ok { wake.drain(); }
+            return (p_ok, w_ok, p_disc);
+        }
+    }
+
+    pub(super) fn poll_many_fds(fds: &[c_int], wake: &WakeFd, timeout_ms: Option<u32>) -> bool {
+        let wfd = wake.raw();
+        let mut pfds = Vec::with_capacity(fds.len() + usize::from(wfd >= 0));
+        for &fd in fds {
+            if fd >= 0 && !pfds.iter().any(|p: &PollFd| p.fd == fd) {
+                pfds.push(PollFd { fd, events: POLLIN, revents: 0 });
+            }
+        }
+        let wake_idx = if wfd >= 0 {
+            pfds.push(PollFd { fd: wfd, events: POLLIN, revents: 0 });
+            Some(pfds.len() - 1)
+        } else {
+            None
+        };
+        if pfds.is_empty() { return false; }
+        let deadline = timeout_ms.map(|m| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(m)));
+        loop {
+            let timeout = deadline.map_or(-1, |dl| {
+                dl.saturating_duration_since(std::time::Instant::now()).as_millis().min(c_int::MAX as u128) as c_int
+            });
+            let rc = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as c_ulong, timeout) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(4)
+                    && !deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+                {
+                    continue;
+                }
+                return false;
+            }
+            if rc == 0 { return false; }
+            if let Some(i) = wake_idx && (pfds[i].revents & POLLIN) != 0 {
+                wake.drain();
+            }
+            return true;
+        }
+    }
+
+    unsafe fn probe_lib(lib: &[u8], syms: &[&[u8]]) -> bool {
+        let h = unsafe { dlopen(lib.as_ptr().cast(), 1) };
+        if h.is_null() { return false; }
+        let ok = syms.iter().all(|s| !unsafe { dlsym(h, s.as_ptr().cast()) }.is_null());
+        unsafe { dlclose(h) };
+        ok
+    }
+
+    pub fn probe_linux_display_libs() -> (bool, bool, bool) {
+        unsafe {
+            (
+                probe_lib(b"libX11.so.6\0", &[b"XOpenDisplay\0", b"XCloseDisplay\0"]),
+                probe_lib(b"libxcb.so.1\0", &[b"xcb_connect\0", b"xcb_disconnect\0"]),
+                probe_lib(b"libwayland-client.so.0\0", &[b"wl_display_connect\0", b"wl_display_disconnect\0"]),
+            )
+        }
+    }
+
+    pub(super) fn x11_mods(state: i32) -> NativeMods {
+        NativeMods {
+            shift: (state & 1) != 0,
+            ctrl: (state & 4) != 0,
+            alt: (state & 8) != 0,
+            meta: (state & 64) != 0,
+        }
+    }
+
+    pub(super) fn x11_keysym(ks: c_ulong, text: &str) -> NativeKey {
+        match ks {
+            0xFF0D | 0xFF8D => NativeKey::Enter,
+            0xFF1B => NativeKey::Escape,
+            0xFF08 => NativeKey::Backspace,
+            0xFFFF | 0xFF9F => NativeKey::Delete,
+            0xFF09 | 0xFE20 => NativeKey::Tab,
+            0xFF51 | 0xFF96 => NativeKey::Left,
+            0xFF53 | 0xFF98 => NativeKey::Right,
+            0xFF52 | 0xFF97 => NativeKey::Up,
+            0xFF54 | 0xFF99 => NativeKey::Down,
+            0xFF50 | 0xFF95 => NativeKey::Home,
+            0xFF57 | 0xFF9C => NativeKey::End,
+            0xFF55 | 0xFF9A => NativeKey::PageUp,
+            0xFF56 | 0xFF9B => NativeKey::PageDown,
+            0x0020 => NativeKey::Space,
+            0x0021..=0x007E | 0x00A0..=0x00FF => char::from_u32(ks as u32).map_or(NativeKey::Unknown(ks as u32), NativeKey::Char),
+            0x0100_0000..=0x0110_FFFF => char::from_u32((ks - 0x0100_0000) as u32).map_or(NativeKey::Unknown(ks as u32), NativeKey::Char),
+            _ => text.chars().next().map_or(NativeKey::Unknown(ks as u32), NativeKey::Char),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_sys::probe_linux_display_libs;
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+enum Backend {
+    Headless(Box<HeadlessState>),
+    #[cfg(target_os = "linux")]
+    X11(x11::X11Window),
+    #[cfg(target_os = "linux")]
+    Wayland(wayland::WaylandWindow),
+    #[cfg(target_os = "windows")]
+    Win32(win32::Win32Window),
+    #[cfg(target_os = "macos")]
+    AppKit(macos::AppKitWindow),
+}
+
+pub struct NativeWindow {
+    width: u32,
+    height: u32,
+    min_size: Option<(u32, u32)>,
+    cursor: NativeCursor,
+    backend: Backend,
+    #[cfg(not(target_arch = "wasm32"))]
+    dnd_ctrl: matari_audio_drag_and_drop::Controller,
+    dnd_pending: Vec<NativeEvent>,
+}
+
+impl fmt::Debug for NativeWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeWindow")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+impl NativeWindow {
+    fn wrap(width: u32, height: u32, backend: Backend) -> Self {
+        Self {
+            width,
+            height,
+            min_size: None,
+            cursor: NativeCursor::Default,
+            backend,
+            #[cfg(not(target_arch = "wasm32"))]
+            dnd_ctrl: matari_audio_drag_and_drop::Controller::new(),
+            dnd_pending: Vec::new(),
+        }
+    }
+
+    pub fn open(parent: ParentWindow, width: u32, height: u32, title: &str) -> Result<Self, WindowError> {
+        Self::open_with_options(parent, width, height, title, WindowOpenOptions::default())
+    }
+
+    pub fn open_with_options(
+        parent: ParentWindow,
+        width: u32,
+        height: u32,
+        title: &str,
+        options: WindowOpenOptions,
+    ) -> Result<Self, WindowError> {
+        if width == 0 || height == 0 {
+            return Err(WindowError::InvalidDimensions);
+        }
+        let (width, height, backend) = match parent {
+            ParentWindow::Headless => {
+                let (dw, dh, dock_clamped, dock_reserved, dock_wa) = if let Some(opts) = options.dock {
+                    let clamped = crate::shell::DockOptions::new(opts.edge, opts.thickness_px, opts.output);
+                    let wa = (0, 0, crate::FALLBACK_WORK_AREA.0, crate::FALLBACK_WORK_AREA.1);
+                    let (dw, dh) = dock::headless_dock_size(clamped.edge, clamped.thickness_px, wa);
+                    (dw, dh, Some(clamped), true, wa)
+                } else {
+                    (width, height, None, false, (0, 0, crate::FALLBACK_WORK_AREA.0, crate::FALLBACK_WORK_AREA.1))
+                };
+                let caps = crate::WindowCaps {
+                    windows: true,
+                    transient: true,
+                    positioning: true,
+                    backdrop: crate::Backdrop::Frosted,
+                };
+                let mut st = HeadlessState::new(dw, dh, title, crate::Backdrop::grant(options.backdrop, caps), true, None, caps);
+                (st.dock, st.dock_reserved, st.dock_work_area) = (dock_clamped, dock_reserved, dock_wa);
+                (dw, dh, Backend::Headless(Box::new(st)))
+            }
+            #[cfg(target_os = "linux")]
+            ParentWindow::X11(xid) => {
+                let mut win = x11::X11Window::open_with_options(xid, width, height, &options)?;
+                if xid == 0 {
+                    win.set_title(title);
+                }
+                let (iw, ih) = win.initial_size();
+                (iw, ih, Backend::X11(win))
+            }
+            #[cfg(target_os = "linux")]
+            ParentWindow::Wayland(surf) => {
+                let win = wayland::WaylandWindow::open_with_options(None, surf, width, height, title, &options)?;
+                let (iw, ih) = win.initial_size();
+                (iw, ih, Backend::Wayland(win))
+            }
+            #[cfg(target_os = "linux")]
+            ParentWindow::WaylandOnDisplay { display, surface } => {
+                let win = wayland::WaylandWindow::open_with_options(Some(display), surface, width, height, title, &options)?;
+                let (iw, ih) = win.initial_size();
+                (iw, ih, Backend::Wayland(win))
+            }
+            #[cfg(target_os = "linux")]
+            ParentWindow::WaylandNested { socket, token } => return Self::open_nested_token(socket, token, width, height, title),
+            #[cfg(target_os = "windows")]
+            ParentWindow::Win32(hwnd) => {
+                let win = win32::Win32Window::open_with_options(hwnd, width, height, title, &options)?;
+                let (iw, ih) = if options.dock.is_some() { win.initial_size() } else { (width, height) };
+                (iw, ih, Backend::Win32(win))
+            }
+            #[cfg(target_os = "macos")]
+            ParentWindow::AppKit(view) => {
+                let win = macos::AppKitWindow::open_with_options(view, width, height, title, &options)?;
+                let (iw, ih) = if options.dock.is_some() { win.initial_size() } else { (width, height) };
+                (iw, ih, Backend::AppKit(win))
+            }
+            _ => return Err(WindowError::LibraryUnavailable("unsupported_parent_for_os")),
+        };
+        Ok(Self::wrap(width, height, backend))
+    }
+
+    /// Opens a CLAP nested Wayland embedded window (`clap_surface_embedding_v1`), taking ownership of `socket`.
+    #[allow(unused_variables)]
+    pub fn open_wayland_nested(socket: i32, token: &str, width: u32, height: u32, title: &str) -> Result<Self, WindowError> {
+        if width == 0 || height == 0 {
+            return Err(WindowError::InvalidDimensions);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Self::wrap(width, height, Backend::Wayland(wayland::WaylandWindow::open_nested(socket, token, width, height, title)?)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(WindowError::LibraryUnavailable("wayland_nested"))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_nested_token(socket: i32, token: usize, width: u32, height: u32, title: &str) -> Result<Self, WindowError> {
+        let tok = (token != 0)
+            .then(|| unsafe { std::ffi::CStr::from_ptr(token as *const std::ffi::c_char) })
+            .and_then(|c| c.to_str().ok());
+        if let Some(tok) = tok {
+            return Self::open_wayland_nested(socket, tok, width, height, title);
+        }
+        if socket >= 0 {
+            unsafe { linux_sys::close(socket) };
+        }
+        Err(WindowError::WindowCreateFailed)
+    }
+
+    /// Probes what plugin top-level windows and backdrops the platform grants under this editor window.
+    #[must_use]
+    pub fn window_caps(&self) -> crate::WindowCaps {
+        match &self.backend {
+            Backend::Headless(h) => h.caps,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.window_caps(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.window_caps(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.window_caps(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.window_caps(),
+        }
+    }
+
+    /// Configures synthetic [`crate::WindowCaps`] on a headless window for tests.
+    #[allow(irrefutable_let_patterns)]
+    pub fn set_window_caps(&mut self, caps: crate::WindowCaps) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.caps = caps;
+            h.backdrop = crate::Backdrop::grant(h.backdrop, caps);
+        }
+    }
+
+    /// Opens a plugin-owned top-level window parented to `self`, returning the window and granted [`crate::Backdrop`].
+    #[allow(unused_variables)]
+    pub fn open_top_level(&self, req: &crate::WindowRequest, intent: &crate::UserIntent) -> Result<(Self, crate::Backdrop), WindowError> {
+        if req.size.0 == 0 || req.size.1 == 0 {
+            return Err(WindowError::InvalidDimensions);
+        }
+        match &self.backend {
+            Backend::Headless(h) => {
+                if !h.caps.windows {
+                    return Err(WindowError::WindowCreateFailed);
+                }
+                let granted = crate::Backdrop::grant(req.backdrop, h.caps);
+                let wa = h.work_area.map(|(_, _, w, h)| (w, h));
+                let (lw, lh) = crate::clamp_size_to_bounds(req.size, req.min_size, None, wa);
+                let s = h.scale.clamp(0.25, 8.0);
+                let (pw, ph) = ((f64::from(lw) * s).round().max(1.0) as u32, (f64::from(lh) * s).round().max(1.0) as u32);
+                let mut child = HeadlessState::new(pw, ph, &req.title, granted, req.focus, h.work_area, h.caps);
+                child.scale = s;
+                Ok((Self::wrap(pw, ph, Backend::Headless(Box::new(child))), granted))
+            }
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => {
+                let (c, b) = w.open_top_level(req, intent)?;
+                let (cw, ch) = c.initial_size();
+                Ok((Self::wrap(cw, ch, Backend::X11(c)), b))
+            }
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => {
+                let (c, b) = w.open_top_level(req, intent)?;
+                let (cw, ch) = c.initial_size();
+                Ok((Self::wrap(cw, ch, Backend::Wayland(c)), b))
+            }
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => {
+                let (c, b) = w.open_top_level(req)?;
+                let (cw, ch) = c.initial_size();
+                Ok((Self::wrap(cw, ch, Backend::Win32(c)), b))
+            }
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => {
+                let (c, b) = w.open_top_level(req)?;
+                let (cw, ch) = c.initial_size();
+                Ok((Self::wrap(cw, ch, Backend::AppKit(c)), b))
+            }
+        }
+    }
+
+    /// Logical monitor work area `(x, y, w, h)` for `scale`, or `None` when unknown.
+    #[allow(unused_variables)]
+    #[must_use]
+    pub fn work_area_for_scale(&self, scale: f64) -> Option<(i32, i32, u32, u32)> {
+        match &self.backend {
+            Backend::Headless(h) => h.work_area,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.work_area_for_scale(scale),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.work_area(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.work_area_for_scale(scale),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.work_area(),
+        }
+    }
+
+    /// Logical monitor work area `(x, y, w, h)` at this window's own scale.
+    #[must_use]
+    pub fn work_area(&self) -> Option<(i32, i32, u32, u32)> { self.work_area_for_scale(self.scale_factor()) }
+
+    /// Configures a synthetic logical work area on a headless window for tests.
+    #[allow(irrefutable_let_patterns)]
+    pub fn set_work_area(&mut self, area: Option<(i32, i32, u32, u32)>) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.work_area = area;
+            if let (Some(wa), Some(opts)) = (area, &h.dock) {
+                h.dock_work_area = wa;
+                let (dw, dh) = dock::headless_dock_size(opts.edge, opts.thickness_px, wa);
+                (self.width, self.height) = (dw, dh);
+                h.pixels.resize((dw as usize).saturating_mul(dh as usize).saturating_mul(4), 0);
+            }
+        }
+    }
+
+    /// Live-updates docked strip thickness (clamped to `MIN_DOCK_THICKNESS_PX..=MAX_DOCK_THICKNESS_PX`).
+    pub fn set_dock_thickness(&mut self, thickness_px: u32) {
+        let clamped = dock::clamp_dock_thickness(thickness_px);
+        match &mut self.backend {
+            Backend::Headless(h) => {
+                if let Some(opts) = &mut h.dock {
+                    opts.thickness_px = clamped;
+                    let wa = h.work_area.unwrap_or(h.dock_work_area);
+                    let (dw, dh) = dock::headless_dock_size(opts.edge, clamped, wa);
+                    (self.width, self.height) = (dw, dh);
+                    h.pixels.resize((dw as usize).saturating_mul(dh as usize).saturating_mul(4), 0);
+                    h.queued.push(NativeEvent::Resize(dw, dh));
+                    h.wake.store(true, Ordering::Release);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => if let Some((nw, nh)) = w.set_dock_thickness(clamped) { (self.width, self.height) = (nw, nh); },
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_dock_thickness(clamped),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => if let Some((nw, nh)) = w.set_dock_thickness(clamped) { (self.width, self.height) = (nw, nh); },
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => if let Some((nw, nh)) = w.set_dock_thickness(clamped) { (self.width, self.height) = (nw, nh); },
+        }
+    }
+
+    /// True when native OS desktop edge reservation succeeded.
+    #[must_use]
+    pub fn is_dock_reserved(&self) -> bool {
+        match &self.backend {
+            Backend::Headless(h) => h.dock_reserved,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.is_dock_reserved(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.is_dock_reserved(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.is_dock_reserved(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.is_dock_reserved(),
+        }
+    }
+
+    /// Returns the docked desktop edge if this window was opened with [`WindowOpenOptions::dock`].
+    #[must_use]
+    pub fn dock_edge(&self) -> Option<crate::shell::DockEdge> {
+        match &self.backend {
+            Backend::Headless(h) => h.dock.as_ref().map(|d| d.edge),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.dock_edge(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.dock_edge(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.dock_edge(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.dock_edge(),
+        }
+    }
+
+    /// Returns the [`crate::Backdrop`] granted by the platform for this window.
+    #[must_use]
+    pub fn granted_backdrop(&self) -> crate::Backdrop {
+        match &self.backend {
+            Backend::Headless(h) => h.backdrop,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.granted_backdrop(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.granted_backdrop(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.granted_backdrop(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.granted_backdrop(),
+        }
+    }
+
+    /// Live-updates the window backdrop (clamped to platform capabilities) and returns the granted level.
+    pub fn set_backdrop(&mut self, backdrop: crate::Backdrop) -> crate::Backdrop {
+        match &mut self.backend {
+            Backend::Headless(h) => {
+                h.backdrop = crate::Backdrop::grant(backdrop, h.caps);
+                h.backdrop
+            }
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.set_backdrop(backdrop),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_backdrop(backdrop),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_backdrop(backdrop),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.set_backdrop(backdrop),
+        }
+    }
+
+    /// Synchronizes internal surface geometry with a compositor-configured physical size without sending a resize request back to the OS.
+    pub fn sync_configured_size(&mut self, width: u32, height: u32) {
+        let (w, h) = (width.max(1), height.max(1));
+        (self.width, self.height) = (w, h);
+        match &mut self.backend {
+            Backend::Headless(st) => st.pixels.resize((w as usize).saturating_mul(h as usize).saturating_mul(4), 0),
+            #[cfg(target_os = "linux")]
+            Backend::X11(win) => win.sync_configured_size(w, h),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(win) => win.sync_configured_size(w, h),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(win) => win.sync_configured_size(w, h),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(win) => win.sync_configured_size(w, h),
+        }
+    }
+
+    /// Underlying OS event fd for host-driven event loops (Wayland / X11 on Linux).
+    #[must_use]
+    pub fn event_fd(&self) -> Option<i32> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.event_fd(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.event_fd(),
+            _ => None,
+        }
+    }
+
+    /// Whether the event loop must also watch its fd for Wayland write readiness.
+    #[must_use]
+    pub fn wants_write(&self) -> bool {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.wants_write(),
+            _ => false,
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn set_wayland_sync(&mut self, sync: bool) {
+        #[cfg(target_os = "linux")]
+        if let Backend::Wayland(w) = &mut self.backend {
+            w.set_sync(sync);
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn set_wayland_transient(&mut self, handle: &str) -> bool {
+        match &mut self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_transient(handle),
+            _ => false,
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn set_wayland_activation_token(&mut self, token: &str) -> bool {
+        match &mut self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_activation_token(token),
+            _ => false,
+        }
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        match &mut self.backend {
+            Backend::Headless(h) => h.title = title.to_owned(),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.set_title(title),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_title(title),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_title(title),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.set_title(title),
+        }
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        match &mut self.backend {
+            Backend::Headless(h) => h.visible = visible,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.set_visible(visible),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_visible(visible),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_visible(visible),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.set_visible(visible),
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn focus(&mut self, intent: &crate::UserIntent) -> bool {
+        match &mut self.backend {
+            Backend::Headless(h) => {
+                h.focused = true;
+                h.last_stamp = (intent.serial(), intent.time_ms());
+                true
+            }
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.focus(intent),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.activate_with(std::ptr::null_mut(), None, intent),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.focus(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.focus(),
+        }
+    }
+
+    /// Last native input `(serial, time_ms)` captured on pointer press/release or key down.
+    #[must_use]
+    pub fn last_input_stamp(&self) -> (u32, u32) {
+        match &self.backend {
+            Backend::Headless(h) => h.last_stamp,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.last_input_stamp(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.last_input_stamp(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.last_input_stamp(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.last_input_stamp(),
+        }
+    }
+
+    /// Waits on `self`'s event source plus any additional plugin windows' fds under one OS sleep.
+    #[allow(unused_variables)]
+    pub fn wait_many_timeout(&mut self, extra_fds: &[i32], timeout_ms: Option<u32>) -> bool {
+        if extra_fds.is_empty() {
+            return self.wait_events_timeout(timeout_ms);
+        }
+        match &mut self.backend {
+            Backend::Headless(_) => self.wait_events_timeout(timeout_ms),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => {
+                let mut all = Vec::with_capacity(extra_fds.len() + 1);
+                if let Some(fd) = w.event_fd() { all.push(fd); }
+                all.extend_from_slice(extra_fds);
+                linux_sys::poll_many_fds(&all, &w.wake_fd(), timeout_ms)
+            }
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => {
+                let mut all = Vec::with_capacity(extra_fds.len() + 1);
+                if let Some(fd) = w.event_fd() { all.push(fd); }
+                all.extend_from_slice(extra_fds);
+                let eff_timeout = w.clamp_repeat_timeout(timeout_ms);
+                linux_sys::poll_many_fds(&all, &w.wake_fd(), eff_timeout)
+            }
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.wait_events_timeout(timeout_ms),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.wait_events_timeout(timeout_ms),
+        }
+    }
+
+    #[allow(unreachable_patterns)]
+    #[must_use]
+    pub fn headless_title(&self) -> Option<&str> { match &self.backend { Backend::Headless(h) => Some(&h.title), _ => None } }
+    #[allow(unreachable_patterns)]
+    #[must_use]
+    pub fn headless_visible(&self) -> Option<bool> { match &self.backend { Backend::Headless(h) => Some(h.visible), _ => None } }
+    #[allow(unreachable_patterns)]
+    #[must_use]
+    pub fn headless_backdrop(&self) -> Option<crate::Backdrop> { match &self.backend { Backend::Headless(h) => Some(h.backdrop), _ => None } }
+    #[allow(unreachable_patterns)]
+    #[must_use]
+    pub fn headless_focused(&self) -> Option<bool> { match &self.backend { Backend::Headless(h) => Some(h.focused), _ => None } }
+
+    pub fn wake_handle(&self) -> WakeHandle {
+        match &self.backend {
+            Backend::Headless(h) => WakeHandle(WakeInner::Headless(Arc::clone(&h.wake))),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => WakeHandle(WakeInner::EventFd(w.wake_fd())),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => WakeHandle(WakeInner::EventFd(w.wake_fd())),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => WakeHandle(WakeInner::Win32(w.wake())),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => WakeHandle(WakeInner::AppKit(w.wake())),
+        }
+    }
+
+    pub fn scale_factor(&self) -> f64 {
+        match &self.backend {
+            Backend::Headless(h) => h.scale,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.scale_factor(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.scale_factor(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.scale_factor(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.scale_factor(),
+        }
+    }
+
+    pub fn set_scale(&mut self, scale: f64) {
+        match &mut self.backend {
+            Backend::Headless(h) if scale.is_finite() && scale > 0.0 => h.scale = scale.clamp(0.25, 8.0),
+            Backend::Headless(_) => {}
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.set_scale(scale),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_scale(scale),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_scale(scale),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.set_scale(scale),
+        }
+    }
+
+    pub fn clipboard_get(&self) -> Option<String> {
+        match &self.backend {
+            Backend::Headless(h) => h.clipboard.clone(),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.clipboard_get(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.clipboard_get(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.clipboard_get(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.clipboard_get(),
+        }
+    }
+
+    pub fn clipboard_set(&mut self, text: &str) -> bool {
+        match &mut self.backend {
+            Backend::Headless(h) => {
+                h.clipboard = Some(text.to_owned());
+                true
+            }
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.clipboard_set(text),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.clipboard_set(text),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.clipboard_set(text),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.clipboard_set(text),
+        }
+    }
+
+    pub fn refresh_hz(&self) -> f64 {
+        match &self.backend {
+            Backend::Headless(_) => 60.0,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.refresh_hz(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.refresh_hz(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.refresh_hz(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.refresh_hz(),
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn forward_key_to_parent(&mut self, key: NativeKey, mods: NativeMods, pressed: bool) {
+        match &mut self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.forward_key_to_parent(key, mods, pressed),
+            _ => {}
+        }
+    }
+
+    /// Publishes the keys the editor keeps; the window passes every other key to the host as it arrives.
+    #[allow(unused_variables)]
+    pub fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
+        match &mut self.backend {
+            Backend::Headless(_) => {}
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.set_key_claims(claims),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_key_claims(claims),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_key_claims(claims),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.set_key_claims(claims),
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn set_keyboard_focus(&mut self, focused: bool) {
+        match &mut self.backend {
+            Backend::Headless(h) => h.focused = focused,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.set_keyboard_focus(focused),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_keyboard_focus(focused),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_keyboard_focus(focused),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.set_keyboard_focus(focused),
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
+        match &mut self.backend {
+            Backend::Headless(h) => {
+                let woke = h.wake.swap(false, Ordering::AcqRel);
+                #[cfg(not(target_arch = "wasm32"))]
+                if !woke && let Some(ms) = timeout_ms && ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(ms.min(2))));
+                    return h.wake.swap(false, Ordering::AcqRel);
+                }
+                woke
+            }
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.wait_events_timeout(timeout_ms),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.wait_events_timeout(timeout_ms),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.wait_events_timeout(timeout_ms),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.wait_events_timeout(timeout_ms),
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
+        match &mut self.backend {
+            Backend::Headless(h) => out.append(&mut h.queued),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.poll_events(out),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.poll_events(out),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.poll_events(out),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.poll_events(out),
+        }
+        out.append(&mut self.dnd_pending);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::dnd::map_dnd_events(self.dnd_ctrl.update(), out);
+    }
+
+    /// Queues a synthetic [`NativeEvent`] on headless windows (for integration tests and offscreen hosts).
+    #[allow(irrefutable_let_patterns)]
+    pub fn push_event(&mut self, ev: NativeEvent) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.queued.push(ev);
+            h.wake.store(true, Ordering::Release);
+        }
+    }
+
+    /// Drains pending OS Input Method Editor (IME) composition and commit events.
+    pub fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
+        match &mut self.backend {
+            Backend::Headless(h) => out.append(&mut h.ime_events),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.poll_ime_events(out),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.poll_ime_events(out),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.poll_ime_events(out),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.poll_ime_events(out),
+        }
+    }
+
+    /// Updates or disables the OS IME candidate/composition cursor rectangle (logical window coordinates).
+    pub fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
+        match &mut self.backend {
+            Backend::Headless(h) => h.ime_cursor_rect = rect,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.set_ime_cursor_rect(rect),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_ime_cursor_rect(rect),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_ime_cursor_rect(rect),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.set_ime_cursor_rect(rect),
+        }
+    }
+
+    /// Queues a synthetic [`NativeImeEvent`] on headless windows for tests.
+    #[allow(irrefutable_let_patterns)]
+    pub fn push_ime_event(&mut self, ev: NativeImeEvent) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.ime_events.push(ev);
+            h.wake.store(true, Ordering::Release);
+        }
+    }
+
+    /// Drains pending inbound OS file-drop events.
+    pub fn poll_file_drops(&mut self, out: &mut Vec<crate::dnd::InboundDropEvent>) {
+        match &mut self.backend {
+            Backend::Headless(h) => out.append(&mut h.file_drops),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.poll_file_drops(out),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.poll_file_drops(out),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.poll_file_drops(out),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.poll_file_drops(out),
+        }
+    }
+
+    /// Queues a synthetic inbound OS file-drop event on headless windows.
+    #[allow(irrefutable_let_patterns)]
+    pub fn push_file_drop(&mut self, ev: crate::dnd::InboundDropEvent) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.file_drops.push(ev);
+            h.wake.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn present_rgba8(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<(), WindowError> {
+        let exp = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(WindowError::InvalidDimensions)?;
+        if width == 0 || height == 0 || rgba.len() != exp {
+            return Err(WindowError::InvalidDimensions);
+        }
+        self.width = width;
+        self.height = height;
+        match &mut self.backend {
+            Backend::Headless(h) => {
+                h.pixels.clear();
+                h.pixels.extend_from_slice(rgba);
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.present_rgba8(width, height, rgba),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.present_rgba8(width, height, rgba),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.present_rgba8(width, height, rgba),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.present_rgba8(width, height, rgba),
+        }
+    }
+
+    pub fn set_min_size(&mut self, min: Option<(u32, u32)>) {
+        self.min_size = min.filter(|&(w, h)| w > 0 && h > 0);
+        match &mut self.backend {
+            Backend::Headless(_) => {}
+            #[cfg(target_os = "linux")]
+            Backend::X11(window) => window.set_min_size(self.min_size),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(window) => window.set_min_size(self.min_size),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(window) => window.set_min_size(self.min_size),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(window) => window.set_min_size(self.min_size),
+        }
+    }
+
+    pub const fn min_size(&self) -> Option<(u32, u32)> { self.min_size }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        match &mut self.backend {
+            Backend::Headless(h) => h.pixels.resize((width as usize).saturating_mul(height as usize).saturating_mul(4), 0),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.resize(width, height),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.resize(width, height),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.resize(width, height),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.resize(width, height),
+        }
+    }
+
+    pub const fn size(&self) -> (u32, u32) { (self.width, self.height) }
+
+    /// Returns the active OS pointer cursor shape.
+    #[must_use]
+    pub const fn cursor(&self) -> NativeCursor { self.cursor }
+
+    /// Sets the OS pointer cursor icon (deduplicated when unchanged).
+    pub fn set_cursor(&mut self, cursor: NativeCursor) {
+        if self.cursor == cursor {
+            return;
+        }
+        self.cursor = cursor;
+        match &mut self.backend {
+            Backend::Headless(_) => {}
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.set_cursor(cursor),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.set_cursor(cursor),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_cursor(cursor),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.set_cursor(cursor),
+        }
+    }
+
+    /// Returns the OS-native surface handle for zero-unsafe GPU swapchain creation, or `None` on headless windows.
+    #[must_use]
+    pub fn raw_surface_handle(&self) -> Option<RawSurfaceHandle> {
+        match &self.backend {
+            Backend::Headless(_) => None,
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.raw_surface_handle(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.raw_surface_handle(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.raw_surface_handle(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.raw_surface_handle(),
+        }
+    }
+
+    #[allow(unreachable_patterns)]
+    pub fn headless_pixels(&self) -> Option<&[u8]> {
+        match &self.backend { Backend::Headless(h) => Some(&h.pixels), _ => None }
+    }
+    pub fn pixels(&self) -> Option<&[u8]> { self.headless_pixels() }
+
+    /// Drains outbound file drags recorded on headless windows.
+    #[allow(unreachable_patterns)]
+    pub fn take_outbound_drags(&mut self) -> Vec<(Vec<std::path::PathBuf>, Option<crate::dnd::DragPreview>)> {
+        match &mut self.backend { Backend::Headless(h) => std::mem::take(&mut h.outbound_drags), _ => Vec::new() }
+    }
+
+    /// Starts a native OS outbound file drag to the host DAW or desktop via `matari-audio-drag-and-drop`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_file_drag(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        preview: Option<crate::dnd::DragPreview>,
+    ) -> Result<(), String> {
+        use matari_audio_drag_and_drop as dnd;
+        let mut files = dnd::FileSet::try_from_paths(paths).map_err(|e| e.to_string())?;
+        if let Some(p) = &preview {
+            let bgra = dnd_outbound::rgba8_to_premul_bgra8(&p.rgba8);
+            let img = dnd::DragImage::new(p.width as usize, p.height as usize, bgra).map_err(|e| format!("{e:?}"))?;
+            files = files.with_preview(dnd::DragPreview::Bitmap(img));
+        }
+        if let Backend::Headless(h) = &mut self.backend {
+            h.outbound_drags.push((files.into_paths(), preview));
+            h.queued.extend([
+                NativeEvent::OutboundDrag(crate::dnd::OutboundDragEvent::Started),
+                NativeEvent::OutboundDrag(crate::dnd::OutboundDragEvent::Finished(crate::dnd::OutboundDragOutcome::Copied)),
+            ]);
+            h.wake.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let Some(raw) = self.raw_surface_handle() else {
+            return Err("window has no native surface handle".into());
+        };
+        crate::dnd::map_dnd_events(self.dnd_ctrl.update(), &mut self.dnd_pending);
+        #[cfg(target_os = "windows")]
+        let win32_pre_up_seq = if let Backend::Win32(w) = &mut self.backend { Some(w.prepare_outbound_drag()) } else { None };
+        let (start_res, adapter_err) = {
+            let mut adapter = dnd_outbound::RawDragAdapter { raw, backend: &mut self.backend, start_err: None };
+            let res = self.dnd_ctrl.start_outbound(&mut adapter, files).map_err(|e| format!("{e:?}"));
+            (res, adapter.start_err)
+        };
+        #[cfg(target_os = "windows")]
+        if let (Some(seq), Backend::Win32(w)) = (win32_pre_up_seq, &mut self.backend) {
+            w.finish_outbound_drag(seq);
+        }
+        crate::dnd::map_dnd_events(self.dnd_ctrl.update(), &mut self.dnd_pending);
+        if !self.dnd_pending.is_empty() {
+            self.wake_handle().wake();
+        }
+        start_res?;
+        adapter_err.map_or(Ok(()), Err)
+    }
+
+    pub fn close(self) {}
+}
+
+impl Drop for NativeWindow {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.dnd_ctrl.cancel_outbound();
+        match &mut self.backend {
+            Backend::Headless(_) => {}
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.destroy(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.destroy(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.destroy(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.destroy(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_eventfd_wake_handle_wakes_poll_immediately() {
+        let wfd = Arc::new(linux_sys::WakeFd::new());
+        assert!(wfd.raw() >= 0, "eventfd creation must succeed on Linux");
+        let handle = WakeHandle(WakeInner::EventFd(Arc::clone(&wfd)));
+        assert_eq!(linux_sys::poll_two_fds(-1, &wfd, Some(0)), (false, false, false));
+        handle.wake();
+        handle.wake();
+        assert_eq!(wfd.drain(), 1, "repeat wakes before a drain must cost one eventfd write");
+        let h2 = handle.clone();
+        let t = std::thread::spawn(move || { h2.wake(); });
+        let (_, woke, disc) = linux_sys::poll_two_fds(-1, &wfd, Some(500));
+        t.join().expect("join");
+        assert!(woke && !disc, "eventfd WakeHandle must wake poll_two_fds from another thread");
+        assert_eq!(linux_sys::poll_two_fds(-1, &wfd, Some(0)), (false, false, false), "eventfd must be drained after wake");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_poll_two_fds_detects_pollhup_disconnect() {
+        unsafe extern "C" {
+            fn pipe(fds: *mut std::ffi::c_int) -> std::ffi::c_int;
+            fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { close(fds[1]); }
+        let wfd = linux_sys::WakeFd::new();
+        let (ready, woke, disc) = linux_sys::poll_two_fds(fds[0], &wfd, Some(50));
+        unsafe { close(fds[0]); }
+        assert!(!ready && !woke && disc, "closed pipe write end must report POLLHUP disconnect");
+    }
+
+    #[test]
+    fn win32_unicode_clipboard_requires_nul_and_valid_utf16() {
+        assert_eq!(decode_win32_unicode_clipboard(&[b'O' as u16, b'K' as u16, 0, b'X' as u16]).as_deref(), Some("OK"));
+        assert_eq!(decode_win32_unicode_clipboard(&[b'O' as u16, b'K' as u16]), None, "unterminated buffer must be rejected");
+        assert_eq!(decode_win32_unicode_clipboard(&[0xD800, 0]), None, "unpaired UTF-16 surrogate must be rejected");
+    }
+
+    #[test]
+    fn win32_dwm_system_backdrop_gates_strictly_on_win11_22h2_build_22621() {
+        assert!(!win32_supports_system_backdrop(10, 19_045), "Windows 10 22H2 must NOT use DWMWA_SYSTEMBACKDROP_TYPE");
+        assert!(!win32_supports_system_backdrop(10, 22_000), "Windows 11 21H2 must NOT use DWMWA_SYSTEMBACKDROP_TYPE");
+        assert!(!win32_supports_system_backdrop(10, 22_620));
+        assert!(win32_supports_system_backdrop(10, 22_621), "Windows 11 22H2 (22621) supports attr 38");
+        assert!(win32_supports_system_backdrop(10, 26_100), "Windows 11 24H2 supports attr 38");
+        assert!(win32_supports_system_backdrop(11, 0));
+
+        assert_eq!(win32_backdrop_cap(false, 10, 22_621), crate::Backdrop::Opaque);
+        assert_eq!(win32_backdrop_cap(true, 10, 19_045), crate::Backdrop::Translucent);
+        assert_eq!(win32_backdrop_cap(true, 10, 22_000), crate::Backdrop::Translucent);
+        assert_eq!(win32_backdrop_cap(true, 10, 22_621), crate::Backdrop::Frosted);
+
+        let (style, ex_style) = win32_embedded_window_styles();
+        assert_ne!(style & 0x4000_0000, 0, "embedded Win32 window must be WS_CHILD");
+        assert_eq!(style & 0x1000_0000, 0, "embedded CreateWindowExW should defer WS_VISIBLE until state is installed");
+        assert_ne!(ex_style & 0x0000_0004, 0, "embedded Win32 window must include WS_EX_NOPARENTNOTIFY");
+    }
+
+    #[test]
+    fn macos_coordinate_flip_and_key_fidelity() {
+        // Primary display height 900pt, menu bar 25pt at top, dock 48pt at bottom:
+        // AppKit visibleFrame = (0, 48, 1440, 827) -> top-left work area = (0, 25, 1440, 827).
+        let wa = macos_screen_rect_to_top_left((0.0, 48.0, 1440.0, 827.0), 900.0);
+        assert_eq!(wa, (0, 25, 1440, 827));
+
+        // Floating window placed at top-left (100, 125) with size (300, 200) ->
+        // AppKit bottom-left origin = (100.0, 900 - 125 - 200 = 575.0).
+        let origin = macos_top_left_to_screen_origin((100, 125), (300, 200), 900.0);
+        assert_eq!(origin, (100.0, 575.0));
+
+        // Round-trip: converting AppKit rect (100, 575, 300, 200) back to top-left yields (100, 125, 300, 200).
+        assert_eq!(macos_screen_rect_to_top_left((origin.0, origin.1, 300.0, 200.0), 900.0), (100, 125, 300, 200));
+
+        // charactersIgnoringModifiers preserves 'c' even when Ctrl+C produces empty/control characters
+        // or Option+C produces 'ç'.
+        assert_eq!(macos_key_from_parts(8, "c", ""), NativeKey::Char('c'));
+        assert_eq!(macos_key_from_parts(8, "c", "ç"), NativeKey::Char('c'));
+        assert_eq!(macos_key_from_parts(36, "\r", "\r"), NativeKey::Enter);
+    }
+
+    #[test]
+    fn headless_backdrop_grant_live_toggle_ime_and_sync_configured_size() {
+        let opts = WindowOpenOptions {
+            dock: Some(crate::shell::DockOptions::new(crate::shell::DockEdge::Left, 180, None)),
+            backdrop: crate::Backdrop::Frosted,
+        };
+        let mut win = NativeWindow::open_with_options(ParentWindow::Headless, 400, 300, "MORF — Dock", opts).expect("open");
+        assert_eq!(win.granted_backdrop(), crate::Backdrop::Frosted);
+        assert_eq!(win.set_backdrop(crate::Backdrop::Translucent), crate::Backdrop::Translucent);
+        assert_eq!(win.granted_backdrop(), crate::Backdrop::Translucent);
+        win.set_window_caps(crate::WindowCaps { windows: true, transient: true, positioning: true, backdrop: crate::Backdrop::Opaque });
+        assert_eq!(win.granted_backdrop(), crate::Backdrop::Opaque);
+        assert_eq!(win.set_backdrop(crate::Backdrop::Frosted), crate::Backdrop::Opaque);
+
+        win.sync_configured_size(320, 900);
+        assert_eq!(win.size(), (320, 900));
+        assert_eq!(win.headless_pixels().expect("pixels").len(), 320 * 900 * 4);
+
+        win.set_ime_cursor_rect(Some(crate::LogicalRect::new(10.0, 20.0, 4.0, 18.0)));
+        win.push_ime_event(NativeImeEvent::Preedit("nihon".into()));
+        win.push_ime_event(NativeImeEvent::Commit("日本".into()));
+        win.push_ime_event(NativeImeEvent::Clear);
+        let mut ime = Vec::new();
+        win.poll_ime_events(&mut ime);
+        assert_eq!(
+            ime,
+            vec![
+                NativeImeEvent::Preedit("nihon".into()),
+                NativeImeEvent::Commit("日本".into()),
+                NativeImeEvent::Clear,
+            ]
+        );
+    }
+}

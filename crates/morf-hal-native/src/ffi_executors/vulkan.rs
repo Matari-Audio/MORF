@@ -1,9 +1,9 @@
-//! Raw C-ABI Vulkan 1.3 loader, offscreen device, and command executor (zero external
+//! Raw C-ABI Vulkan 1.1+ loader, offscreen device, and command executor (zero external
 //! dependencies). [`VulkanDevice`] owns a host-coherent staging/SSBO buffer, atlas images,
-//! an RGBA16F linear render target and the instanced-quad pipeline (dynamic rendering, one
-//! descriptor set: primitive/style SSBO slices of the ring plus the glyph-curve and colour-ramp
-//! data textures), and keeps up to [`FRAMES_IN_FLIGHT`] frames in flight (one fence per slot; setup, resize and
-//! readback drain them). An optional post chain
+//! an RGBA16F linear render target, cached `VkRenderPass`/`VkFramebuffer` objects, and the
+//! instanced-quad pipeline (one descriptor set: primitive/style SSBO slices of the ring plus
+//! the glyph-curve and colour-ramp data textures), and keeps up to [`FRAMES_IN_FLIGHT`] frames
+//! in flight (one fence per slot; setup, resize and readback drain them). An optional post chain
 //! (Dual-Kawase bloom + HDR present) writes an RGBA8 image or, with an attached [`NativeSurface`], a
 //! `VK_KHR_swapchain` image that is presented without any CPU readback. The present pass redraws only
 //! the part of its image that [`PresentAges`] reports stale.
@@ -40,8 +40,38 @@ pub const VK_SUCCESS: VkResult = 0;
 pub const VK_INCOMPLETE: VkResult = 5;
 pub const VK_SUBOPTIMAL_KHR: VkResult = 1_000_001_003;
 pub const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1_000_001_004;
-const VK_ERROR_SURFACE_LOST_KHR: VkResult = -1_000_000_000;
+pub const VK_ERROR_SURFACE_LOST_KHR: VkResult = -1_000_000_000;
+pub const VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: VkResult = -1_000_000_001;
+pub const VK_ERROR_DEVICE_LOST: VkResult = -4;
+pub const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
 pub const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
+
+/// Returns `true` when `result` is a recoverable WSI surface error rather than a lost logical device.
+#[inline]
+#[must_use]
+pub const fn is_recoverable_surface_error(result: VkResult) -> bool {
+    matches!(result, VK_ERROR_SURFACE_LOST_KHR | VK_ERROR_OUT_OF_DATE_KHR | VK_ERROR_NATIVE_WINDOW_IN_USE_KHR)
+}
+
+/// Returns `true` when `err` represents a fatal Vulkan device error that requires tearing down [`VulkanDevice`].
+/// Recoverable WSI surface errors (`VK_ERROR_SURFACE_LOST_KHR`, `VK_ERROR_OUT_OF_DATE_KHR`) return `false`.
+#[inline]
+#[must_use]
+pub const fn is_fatal_vulkan_error(err: &FfiError) -> bool {
+    match *err {
+        FfiError::Vulkan { result, .. } => !is_recoverable_surface_error(result),
+        _ => false,
+    }
+}
+
+/// Returns the `pWaitDstStageMask` used for the swapchain acquire semaphore in `vkQueueSubmit`.
+/// Direct LDR frames present via `vkCmdCopyImage` (transfer stage), so `VK_PIPELINE_STAGE_TRANSFER_BIT`
+/// must be included alongside `VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT` to prevent SyncVal hazards.
+#[inline]
+#[must_use]
+pub const fn swapchain_wait_stage_mask(direct_copy: bool) -> u32 {
+    if direct_copy { S_COLOR_OUT | S_TRANSFER } else { S_COLOR_OUT }
+}
 /// Linear-light render target format (`VK_FORMAT_R16G16B16A16_SFLOAT`).
 pub const TARGET_FORMAT: u32 = 97;
 /// IEEE half to `f32` (subnormals, infinities and NaN included).
@@ -164,9 +194,16 @@ vk_structs! {
     VkImageCopy { src_subresource: VkImageSubresourceLayers, src_offset: VkOffset3D, dst_subresource: VkImageSubresourceLayers, dst_offset: VkOffset3D, extent: VkExtent3D }
     VkBufferCopy { src_offset: u64, dst_offset: u64, size: u64 }
     VkBufferImageCopy { buffer_offset: u64, buffer_row_length: u32, buffer_image_height: u32, image_subresource: VkImageSubresourceLayers, image_offset: VkOffset3D, image_extent: VkExtent3D }
+    // Legacy ABI/mock-table compatibility structs (unused by Vulkan 1.1 `VkRenderPass` runtime).
     VkRenderingAttachmentInfo { s_type: u32, p_next: P, image_view: VkHandle, image_layout: u32, resolve_mode: u32, resolve_image_view: VkHandle, resolve_image_layout: u32, load_op: u32, store_op: u32, clear_value: [f32; 4] }
     VkRenderingInfo { s_type: u32, p_next: P, flags: u32, render_area: VkRect2D, layer_count: u32, view_mask: u32, color_attachment_count: u32, p_color_attachments: *const VkRenderingAttachmentInfo, p_depth_attachment: P, p_stencil_attachment: P }
-    VkPipelineRenderingCreateInfo { s_type: u32, p_next: P, view_mask: u32, color_attachment_count: u32, p_color_attachment_formats: *const u32, depth_attachment_format: u32, stencil_attachment_format: u32 }
+    VkAttachmentDescription { flags: u32, format: u32, samples: u32, load_op: u32, store_op: u32, stencil_load_op: u32, stencil_store_op: u32, initial_layout: u32, final_layout: u32 }
+    VkAttachmentReference { attachment: u32, layout: u32 }
+    VkSubpassDescription { flags: u32, pipeline_bind_point: u32, input_attachment_count: u32, p_input_attachments: *const VkAttachmentReference, color_attachment_count: u32, p_color_attachments: *const VkAttachmentReference, p_resolve_attachments: *const VkAttachmentReference, p_depth_stencil_attachment: *const VkAttachmentReference, preserve_attachment_count: u32, p_preserve_attachments: *const u32 }
+    VkSubpassDependency { src_subpass: u32, dst_subpass: u32, src_stage_mask: u32, dst_stage_mask: u32, src_access_mask: u32, dst_access_mask: u32, dependency_flags: u32 }
+    VkRenderPassCreateInfo { s_type: u32, p_next: P, flags: u32, attachment_count: u32, p_attachments: *const VkAttachmentDescription, subpass_count: u32, p_subpasses: *const VkSubpassDescription, dependency_count: u32, p_dependencies: *const VkSubpassDependency }
+    VkFramebufferCreateInfo { s_type: u32, p_next: P, flags: u32, render_pass: VkHandle, attachment_count: u32, p_attachments: *const VkHandle, width: u32, height: u32, layers: u32 }
+    VkRenderPassBeginInfo { s_type: u32, p_next: P, render_pass: VkHandle, framebuffer: VkHandle, render_area: VkRect2D, clear_value_count: u32, p_clear_values: P }
     VkPipelineShaderStageCreateInfo { s_type: u32, p_next: P, flags: u32, stage: u32, module: VkHandle, p_name: *const c_char, p_specialization_info: P }
     VkPipelineCacheCreateInfo { s_type: u32, p_next: P, flags: u32, initial_data_size: usize, p_initial_data: P }
     VkPipelineVertexInputStateCreateInfo { s_type: u32, p_next: P, flags: u32, vertex_binding_description_count: u32, p_vertex_binding_descriptions: P, vertex_attribute_description_count: u32, p_vertex_attribute_descriptions: P }
@@ -192,6 +229,7 @@ vk_structs! {
     VkSurfaceCapabilitiesKHR { min_image_count: u32, max_image_count: u32, current_extent: VkExtent2D, min_image_extent: VkExtent2D, max_image_extent: VkExtent2D, max_image_array_layers: u32, supported_transforms: u32, current_transform: u32, supported_composite_alpha: u32, supported_usage_flags: u32 }
     VkSurfaceFormatKHR { format: u32, color_space: u32 }
     VkXlibSurfaceCreateInfoKHR { s_type: u32, p_next: P, flags: u32, dpy: *mut c_void, window: u64 }
+    VkXcbSurfaceCreateInfoKHR { s_type: u32, p_next: P, flags: u32, connection: *mut c_void, window: u32 }
     VkWaylandSurfaceCreateInfoKHR { s_type: u32, p_next: P, flags: u32, display: *mut c_void, surface: *mut c_void }
     VkSwapchainCreateInfoKHR { s_type: u32, p_next: P, flags: u32, surface: VkHandle, min_image_count: u32, image_format: u32, image_color_space: u32, image_extent: VkExtent2D, image_array_layers: u32, image_usage: u32, image_sharing_mode: u32, queue_family_index_count: u32, p_queue_family_indices: *const u32, pre_transform: u32, composite_alpha: u32, present_mode: u32, clipped: u32, old_swapchain: VkHandle }
     VkPresentInfoKHR { s_type: u32, p_next: P, wait_semaphore_count: u32, p_wait_semaphores: *const VkHandle, swapchain_count: u32, p_swapchains: *const VkHandle, p_image_indices: *const u32, p_results: *mut VkResult }
@@ -238,6 +276,7 @@ vk_fns!(VkSurfaceFns {
     present_modes = c"vkGetPhysicalDeviceSurfacePresentModesKHR" (VkPhysicalDevice, VkHandle, *mut u32, *mut u32) -> VkResult;
 });
 vk_fns!(VkXlibFns { create = c"vkCreateXlibSurfaceKHR" (VkInstance, *const VkXlibSurfaceCreateInfoKHR, P, *mut VkHandle) -> VkResult; });
+vk_fns!(VkXcbFns { create = c"vkCreateXcbSurfaceKHR" (VkInstance, *const VkXcbSurfaceCreateInfoKHR, P, *mut VkHandle) -> VkResult; });
 vk_fns!(VkWaylandFns { create = c"vkCreateWaylandSurfaceKHR" (VkInstance, *const VkWaylandSurfaceCreateInfoKHR, P, *mut VkHandle) -> VkResult; });
 
 vk_fns!(VkSwapchainFns {
@@ -276,6 +315,12 @@ vk_fns!(VkDeviceFns {
     create_graphics_pipelines = c"vkCreateGraphicsPipelines" (VkDevice, VkHandle, u32, *const VkGraphicsPipelineCreateInfo, P, *mut VkHandle) -> VkResult;
     create_compute_pipelines = c"vkCreateComputePipelines" (VkDevice, VkHandle, u32, *const VkComputePipelineCreateInfo, P, *mut VkHandle) -> VkResult;
     destroy_pipeline = c"vkDestroyPipeline" (VkDevice, VkHandle, P);
+    create_render_pass = c"vkCreateRenderPass" (VkDevice, *const VkRenderPassCreateInfo, P, *mut VkHandle) -> VkResult;
+    destroy_render_pass = c"vkDestroyRenderPass" (VkDevice, VkHandle, P);
+    create_framebuffer = c"vkCreateFramebuffer" (VkDevice, *const VkFramebufferCreateInfo, P, *mut VkHandle) -> VkResult;
+    destroy_framebuffer = c"vkDestroyFramebuffer" (VkDevice, VkHandle, P);
+    cmd_begin_render_pass = c"vkCmdBeginRenderPass" (VkCommandBuffer, *const VkRenderPassBeginInfo, u32);
+    cmd_end_render_pass = c"vkCmdEndRenderPass" (VkCommandBuffer);
     create_command_pool = c"vkCreateCommandPool" (VkDevice, *const VkCommandPoolCreateInfo, P, *mut VkHandle) -> VkResult;
     destroy_command_pool = c"vkDestroyCommandPool" (VkDevice, VkHandle, P);
     allocate_command_buffers = c"vkAllocateCommandBuffers" (VkDevice, *const VkCommandBufferAllocateInfo, *mut VkCommandBuffer) -> VkResult;
@@ -322,11 +367,53 @@ vk_fns!(VkCmdFns {
     cmd_push_constants = c"vkCmdPushConstants" (VkCommandBuffer, VkHandle, u32, u32, u32, P);
 });
 
+unsafe extern "system" fn stub_begin_rendering(_: VkCommandBuffer, _: *const VkRenderingInfo) {}
+unsafe extern "system" fn stub_end_rendering(_: VkCommandBuffer) {}
+
+impl VkCmdFns {
+    /// Loads every Vulkan 1.0/1.1 core command entry point without requiring Vulkan 1.3
+    /// `vkCmdBeginRendering`/`vkCmdEndRendering` (live [`VulkanDevice`] uses `vkCmdBeginRenderPass`).
+    ///
+    /// # Safety
+    /// `get` must return `None` or the address of the named Vulkan command.
+    pub unsafe fn load_v11(mut get: impl FnMut(&CStr) -> PFN_vkVoidFunction) -> Option<Self> {
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let f = get($name)?;
+                // SAFETY: per the contract `f` is the named Vulkan 1.0/1.1 command with C signature `$ty`.
+                unsafe { core::mem::transmute::<unsafe extern "system" fn(), $ty>(f) }
+            }};
+        }
+        Some(Self {
+            cmd_bind_pipeline: sym!(c"vkCmdBindPipeline", unsafe extern "system" fn(VkCommandBuffer, u32, VkPipeline)),
+            cmd_set_viewport: sym!(c"vkCmdSetViewport", unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const VkViewport)),
+            cmd_set_scissor: sym!(c"vkCmdSetScissor", unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const VkRect2D)),
+            cmd_draw: sym!(c"vkCmdDraw", unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, u32)),
+            cmd_begin_rendering: stub_begin_rendering,
+            cmd_end_rendering: stub_end_rendering,
+            cmd_clear_attachments: sym!(c"vkCmdClearAttachments", unsafe extern "system" fn(VkCommandBuffer, u32, *const VkClearAttachment, u32, *const VkClearRect)),
+            cmd_pipeline_barrier: sym!(c"vkCmdPipelineBarrier", unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, u32, *const VkMemoryBarrier, u32, P, u32, *const VkImageMemoryBarrier)),
+            cmd_copy_buffer: sym!(c"vkCmdCopyBuffer", unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy)),
+            cmd_copy_buffer_to_image: sym!(c"vkCmdCopyBufferToImage", unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkImage, u32, u32, *const VkBufferImageCopy)),
+            cmd_bind_descriptor_sets: sym!(c"vkCmdBindDescriptorSets", unsafe extern "system" fn(VkCommandBuffer, u32, VkHandle, u32, u32, *const VkHandle, u32, *const u32)),
+            cmd_push_constants: sym!(c"vkCmdPushConstants", unsafe extern "system" fn(VkCommandBuffer, VkHandle, u32, u32, u32, P)),
+        })
+    }
+}
+
 #[inline] fn vk(call: &'static str, result: VkResult) -> Result<(), FfiError> { if result == VK_SUCCESS { Ok(()) } else { Err(FfiError::Vulkan { call, result }) } }
 
 const _: () = {
     assert!(core::mem::size_of::<VkClearAttachment>() == 24);
     assert!(core::mem::size_of::<VkClearRect>() == 24);
+    assert!(core::mem::size_of::<VkAttachmentDescription>() == 36);
+    assert!(core::mem::size_of::<VkAttachmentReference>() == 8);
+    assert!(core::mem::size_of::<VkSubpassDescription>() == 72);
+    assert!(core::mem::size_of::<VkSubpassDependency>() == 28);
+    assert!(core::mem::size_of::<VkRenderPassCreateInfo>() == 64);
+    assert!(core::mem::size_of::<VkFramebufferCreateInfo>() == 64);
+    assert!(core::mem::size_of::<VkRenderPassBeginInfo>() == 64);
+    assert!(core::mem::size_of::<VkXcbSurfaceCreateInfoKHR>() == 40);
     assert!(core::mem::size_of::<VkPhysicalDeviceLimits>() == 504);
     assert!(core::mem::size_of::<VkPhysicalDeviceProperties>() == 824);
     assert!(core::mem::offset_of!(VkPhysicalDeviceProperties, pipeline_cache_uuid) == 276);
@@ -344,6 +431,24 @@ fn timestamp_period(props: &VkPhysicalDeviceProperties) -> f32 {
 }
 
 static CACHE_DIR_OVERRIDE: std::sync::Mutex<Option<Option<std::path::PathBuf>>> = std::sync::Mutex::new(None);
+static CACHE_TMP_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NEXT_THREAD_TAG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    static THREAD_TAG: u64 = NEXT_THREAD_TAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Generates a process-, thread-, and sequence-unique sibling temp file path `<name>.tmp.<pid>.<tid>.<seq>`
+/// so concurrent plugin instances saving `VkPipelineCache` in one host process never race on atomic rename.
+#[must_use]
+pub fn unique_cache_tmp_path(path: &std::path::Path) -> std::path::PathBuf {
+    let pid = std::process::id();
+    let tid = THREAD_TAG.with(|&id| id);
+    let seq = CACHE_TMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().map(std::ffi::OsString::from).unwrap_or_else(|| std::ffi::OsString::from("vk-pso"));
+    name.push(format!(".tmp.{pid}.{tid}.{seq}"));
+    path.with_file_name(name)
+}
 
 /// Overrides the on-disk directory used for `VkPipelineCache` persistence without mutating process env vars.
 /// `Some(Some(dir))` uses `dir`, `Some(None)` disables disk persistence, and `None` restores default lookup.
@@ -399,16 +504,21 @@ unsafe extern "system" { fn LoadLibraryA(name: *const c_char) -> *mut c_void; fn
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VulkanLoadError { LibraryNotFound, SymbolNotFound(&'static str), VkFailure(VkResult) }
 
+#[cfg(target_os = "linux")]
+const DLOPEN_RTLD_NOW_LOCAL: core::ffi::c_int = 0x2; // Linux glibc: RTLD_NOW (0x2) | RTLD_LOCAL (0x0)
+#[cfg(target_os = "macos")]
+const DLOPEN_RTLD_NOW_LOCAL: core::ffi::c_int = 0x2 | 0x4; // macOS: RTLD_NOW (0x2) | RTLD_LOCAL (0x4)
+
 /// Dynamically loaded Vulkan loader library; closed on drop.
 #[derive(Debug)]
 pub struct VulkanLoader { lib: *mut c_void, get_instance_proc_addr: PFN_vkGetInstanceProcAddr }
 
 impl VulkanLoader {
     pub fn load() -> Result<Self, VulkanLoadError> {
-        // SAFETY: loading a system library by constant NUL-terminated name; null on failure.
-        #[cfg(target_os = "linux")] let lib = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), 0x2) };
+        // SAFETY: loading a system library by constant NUL-terminated name with RTLD_NOW | RTLD_LOCAL; null on failure.
+        #[cfg(target_os = "linux")] let lib = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), DLOPEN_RTLD_NOW_LOCAL) };
         // SAFETY: as above.
-        #[cfg(target_os = "macos")] let lib = unsafe { dlopen(c"libMoltenVK.dylib".as_ptr(), 0x2) };
+        #[cfg(target_os = "macos")] let lib = unsafe { dlopen(c"libMoltenVK.dylib".as_ptr(), DLOPEN_RTLD_NOW_LOCAL) };
         // SAFETY: as above.
         #[cfg(target_os = "windows")] let lib = unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr()) };
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))] let lib: *mut c_void = null_mut();
@@ -450,7 +560,7 @@ impl VulkanLoader {
         let f = unsafe { self.get_instance_proc_addr(null_mut(), c"vkCreateInstance") }.ok_or(VulkanLoadError::SymbolNotFound("vkCreateInstance"))?;
         // SAFETY: `vkCreateInstance` has this signature.
         let create = unsafe { core::mem::transmute::<unsafe extern "system" fn(), PFN_vkCreateInstance>(f) };
-        let app = VkApplicationInfo { s_type: 0, p_application_name: app_name.as_ptr(), application_version: 1, p_engine_name: c"MORF".as_ptr(), engine_version: 1, api_version: VK_API_VERSION_1_3, ..Zero::ZERO };
+        let app = VkApplicationInfo { s_type: 0, p_application_name: app_name.as_ptr(), application_version: 1, p_engine_name: c"MORF".as_ptr(), engine_version: 1, api_version: VK_API_VERSION_1_1, ..Zero::ZERO };
         let names: Vec<*const c_char> = extensions.iter().map(|e| e.as_ptr()).collect();
         let info = VkInstanceCreateInfo { s_type: 1, p_application_info: &app, enabled_extension_count: names.len() as u32, pp_enabled_extension_names: names.as_ptr(), ..Zero::ZERO };
         let mut instance: VkInstance = null_mut();
@@ -523,12 +633,37 @@ fn image_barrier(c: &VkCmdFns, cmd: VkCommandBuffer, image: VkImage, layouts: [u
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SwapchainStatus { pub extent: [u32; 2], pub format: u32, pub image_count: usize, pub presents: u64, pub rebuilds: u32 }
 
-/// `images` holds `(image, view, render-done semaphore)`; `handle == 0` while the window is minimised.
+/// Native window handle stored so [`VulkanDevice`] can recreate `VkSurfaceKHR` on `VK_ERROR_SURFACE_LOST_KHR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VulkanSurfaceSource {
+    Native(NativeSurface),
+    Xcb { connection: usize, window: u32 },
+}
+
+/// `images` holds `(image, view, render-done semaphore)`; `handle == 0` while the window is minimised or awaiting recovery.
 /// `acquire` has one semaphore per frame slot, so a frame in flight never shares one. `dirty` forces a rebuild
-/// (out of date, surface lost, an acquired image never submitted); `recheck` (suboptimal) rebuilds only when the
-/// surface's extent differs from the swapchain's.
+/// (out of date, surface lost, an acquired image never submitted); `surface_lost` recreates `VkSurfaceKHR` before
+/// rebuilding the swapchain; `recheck` (suboptimal) rebuilds only when the surface's extent differs from the swapchain's.
 #[derive(Debug, Default)]
-struct Swapchain { surface: VkHandle, handle: VkHandle, format: u32, srgb_hw: bool, copy_dst: bool, transparent: bool, composite_alpha: u32, extent: [u32; 2], requested: [u32; 2], images: Vec<(VkImage, VkHandle, VkHandle)>, acquire: [VkHandle; FRAMES_IN_FLIGHT], dirty: bool, recheck: bool, presents: u64, rebuilds: u32 }
+struct Swapchain {
+    source: Option<VulkanSurfaceSource>,
+    surface: VkHandle,
+    handle: VkHandle,
+    format: u32,
+    srgb_hw: bool,
+    copy_dst: bool,
+    transparent: bool,
+    composite_alpha: u32,
+    extent: [u32; 2],
+    requested: [u32; 2],
+    images: Vec<(VkImage, VkHandle, VkHandle)>,
+    acquire: [VkHandle; FRAMES_IN_FLIGHT],
+    dirty: bool,
+    surface_lost: bool,
+    recheck: bool,
+    presents: u64,
+    rebuilds: u32,
+}
 
 /// Selects a `VkCompositeAlphaFlagBitsKHR` value from `supported` (`1=OPAQUE, 2=PRE_MULTIPLIED, 4=POST_MULTIPLIED, 8=INHERIT`).
 pub fn pick_composite_alpha(supported: u32, transparent: bool) -> u32 {
@@ -550,7 +685,159 @@ struct Slot { cmd: VkCommandBuffer, fence: VkHandle, set: VkHandle, post: [VkHan
 
 /// Where one frame's present pass lands: swapchain image `swap` or the offscreen output (`None`).
 #[derive(Debug, Clone, Copy)]
-struct PresentOut { image: VkImage, view: VkHandle, extent: [u32; 2], pipe: VkPipeline, srgb_hw: bool, premul: bool, swap: Option<u32>, sems: [VkHandle; 2], area: [u32; 4] }
+struct PresentOut { image: VkImage, view: VkHandle, format: u32, extent: [u32; 2], fb_extent: [u32; 2], pipe: VkPipeline, srgb_hw: bool, premul: bool, swap: Option<u32>, sems: [VkHandle; 2], area: [u32; 4] }
+
+/// Cached Vulkan 1.1 `VkRenderPass` (keyed by `(format, load_op)`) and `VkFramebuffer` (keyed by `view`)
+/// objects. All single-color-attachment passes of the same `format` are mutually compatible (Vulkan §8.2),
+/// so one framebuffer per `VkImageView` serves LOAD, CLEAR, and DONT_CARE passes and is evicted before its
+/// view is destroyed on resize, detach, or drop.
+#[derive(Debug, Default)]
+pub(super) struct RenderPassCache {
+    passes: Vec<((u32, u32), VkHandle)>,
+    framebuffers: Vec<(VkHandle, u32, [u32; 2], VkHandle)>,
+}
+
+impl RenderPassCache {
+    pub(super) fn get_or_create_pass(&mut self, device: VkDevice, f: &VkDeviceFns, format: u32, load_op: u32) -> Result<VkHandle, FfiError> {
+        if let Some(&(_, rp)) = self.passes.iter().find(|&&(k, _)| k == (format, load_op)) {
+            return Ok(rp);
+        }
+        let att = VkAttachmentDescription {
+            flags: 0,
+            format,
+            samples: 1,
+            load_op,
+            store_op: 0,         // VK_ATTACHMENT_STORE_OP_STORE
+            stencil_load_op: 2,  // VK_ATTACHMENT_LOAD_OP_DONT_CARE
+            stencil_store_op: 1, // VK_ATTACHMENT_STORE_OP_DONT_CARE
+            initial_layout: L_COLOR,
+            final_layout: L_COLOR,
+        };
+        let color_ref = VkAttachmentReference { attachment: 0, layout: L_COLOR };
+        let subpass = VkSubpassDescription {
+            pipeline_bind_point: 0, // VK_PIPELINE_BIND_POINT_GRAPHICS
+            color_attachment_count: 1,
+            p_color_attachments: &color_ref,
+            ..Zero::ZERO
+        };
+        let rpci = VkRenderPassCreateInfo {
+            s_type: 38,
+            attachment_count: 1,
+            p_attachments: &att,
+            subpass_count: 1,
+            p_subpasses: &subpass,
+            ..Zero::ZERO
+        };
+        let mut rp = 0;
+        // SAFETY: all create-info structs live on the stack for the call; valid out-pointer on live `device`.
+        vk("vkCreateRenderPass", unsafe { (f.create_render_pass)(device, &rpci, null(), &mut rp) })?;
+        self.passes.push(((format, load_op), rp));
+        Ok(rp)
+    }
+
+    pub(super) fn acquire_pass_and_fb(
+        &mut self,
+        device: VkDevice,
+        f: &VkDeviceFns,
+        format: u32,
+        load_op: u32,
+        view: VkHandle,
+        fb_extent: [u32; 2],
+    ) -> Result<(VkHandle, VkHandle), FfiError> {
+        let rp = self.get_or_create_pass(device, f, format, load_op)?;
+        if let Some(&(_, _, _, fb)) = self.framebuffers.iter().find(|&&(v, fmt, ext, _)| v == view && fmt == format && ext == fb_extent) {
+            return Ok((rp, fb));
+        }
+        let compat_rp = self.get_or_create_pass(device, f, format, 0)?;
+        let fbci = VkFramebufferCreateInfo {
+            s_type: 37,
+            p_next: null(),
+            flags: 0,
+            render_pass: compat_rp,
+            attachment_count: 1,
+            p_attachments: &view,
+            width: fb_extent[0].max(1),
+            height: fb_extent[1].max(1),
+            layers: 1,
+        };
+        let mut fb = 0;
+        // SAFETY: stack create-info referencing live compatible `compat_rp` and `view`; valid out-pointer.
+        vk("vkCreateFramebuffer", unsafe { (f.create_framebuffer)(device, &fbci, null(), &mut fb) })?;
+        self.framebuffers.push((view, format, fb_extent, fb));
+        Ok((rp, fb))
+    }
+
+    pub(super) fn destroy_view_fbs(&mut self, device: VkDevice, f: &VkDeviceFns, view: VkHandle) {
+        if view == 0 { return; }
+        let mut i = 0;
+        while i < self.framebuffers.len() {
+            if self.framebuffers[i].0 == view {
+                let (_, _, _, fb) = self.framebuffers.swap_remove(i);
+                // SAFETY: caller drained GPU work referencing `view`; `fb` belongs to `device` and is destroyed once.
+                if fb != 0 { unsafe { (f.destroy_framebuffer)(device, fb, null()) }; }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub(super) fn destroy_all(&mut self, device: VkDevice, f: &VkDeviceFns) {
+        for (_, _, _, fb) in self.framebuffers.drain(..) {
+            // SAFETY: device is idle during Drop; every framebuffer is destroyed once.
+            if fb != 0 { unsafe { (f.destroy_framebuffer)(device, fb, null()) }; }
+        }
+        for (_, rp) in self.passes.drain(..) {
+            // SAFETY: device is idle during Drop and all pipelines/framebuffers are destroyed; each render pass is destroyed once.
+            if rp != 0 { unsafe { (f.destroy_render_pass)(device, rp, null()) }; }
+        }
+    }
+
+    pub(super) fn pass_count(&self) -> usize { self.passes.len() }
+    pub(super) fn framebuffer_count(&self) -> usize { self.framebuffers.len() }
+}
+
+/// Borrowed Vulkan 1.1 render-pass/framebuffer helper threaded into `VulkanFfiExecutor` and `VulkanFx`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RenderPassCtx<'a> {
+    pub device: VkDevice,
+    pub f: &'a VkDeviceFns,
+    pub cache: &'a core::cell::RefCell<RenderPassCache>,
+}
+
+impl RenderPassCtx<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin(
+        self,
+        cmd: VkCommandBuffer,
+        view: VkHandle,
+        format: u32,
+        fb_extent: [u32; 2],
+        area: VkRect2D,
+        load_op: u32,
+        clear_color: [f32; 4],
+    ) -> Result<(), FfiError> {
+        let (rp, fb) = self.cache.borrow_mut().acquire_pass_and_fb(self.device, self.f, format, load_op, view, fb_extent)?;
+        let clear_count = u32::from(load_op == 1);
+        let bi = VkRenderPassBeginInfo {
+            s_type: 43,
+            p_next: null(),
+            render_pass: rp,
+            framebuffer: fb,
+            render_area: area,
+            clear_value_count: clear_count,
+            p_clear_values: if clear_count != 0 { clear_color.as_ptr().cast() } else { null() },
+        };
+        // SAFETY: `cmd` is recording outside any render pass; `rp` and `fb` are compatible live Vulkan 1.1
+        // handles on `self.device`, `area` lies within `fb_extent`, and `clear_color` outlives the call.
+        unsafe { (self.f.cmd_begin_render_pass)(cmd, &bi, 0) };
+        Ok(())
+    }
+
+    pub(super) fn end(self, cmd: VkCommandBuffer) {
+        // SAFETY: `cmd` is recording inside an active Vulkan 1.1 render pass started by `Self::begin`.
+        unsafe { (self.f.cmd_end_render_pass)(cmd) };
+    }
+}
 
 /// Device memory of retired target-sized images, kept for the next image of a similar size. A resize then
 /// reuses memory instead of allocating fresh VRAM, which the kernel clears before the GPU may touch it (ms of
@@ -564,7 +851,7 @@ const SPARE_BLOCKS: usize = 4;
 const fn bloom_extent(e: [u32; 2], level: usize) -> [u32; 2] { [max1(e[0] >> (level + 1)), max1(e[1] >> (level + 1))] }
 const fn max1(v: u32) -> u32 { if v == 0 { 1 } else { v } }
 
-/// Offscreen Vulkan 1.3 device selected through [`AdapterFilter`]. All resources are released on drop.
+/// Offscreen Vulkan 1.1+ device selected through [`AdapterFilter`]. All resources are released on drop.
 #[derive(Debug)]
 pub struct VulkanDevice {
     loader: VulkanLoader, instance: VkInstance, ifns: Option<VkInstanceFns>, device: VkDevice, fns: Option<(VkDeviceFns, VkCmdFns)>,
@@ -588,6 +875,8 @@ pub struct VulkanDevice {
     target_format: u32, quad_pipes: Vec<(u32, u32, VkPipeline)>, opaque: bool, hdr_until: u64, direct: bool,
     modules: [VkHandle; 6], layout: VkHandle, pipeline_cache: VkHandle, pipeline_cache_path: Option<std::path::PathBuf>, pipeline_cache_loaded_bytes: usize, pipeline_cache_dirty: core::cell::Cell<bool>, stroke_pipes: Vec<(u32, u32, VkPipeline)>, stroke_cov_pipe: VkPipeline, glyph_atlas: VulkanImage, glyph_bake_pipe: VkPipeline, glyph_bake: Option<(u32, u32, bool)>, frame_spec: u32, damage_tiles: [[u32; 4]; 16], damage_tiles_len: usize, adapter: AdapterInfo,
     sampler: VkHandle, set_layout: VkHandle, pool_desc: VkHandle, dummies: [VulkanImage; 2],
+    /// Cached Vulkan 1.1 `VkRenderPass` and `VkFramebuffer` objects.
+    rp_cache: core::cell::RefCell<RenderPassCache>,
     /// Post set layout and pipeline layout; `[opaque, additive, src_over]` pipelines.
     post_layouts: [VkHandle; 2], post_pipes: [VkPipeline; 3], post: PostChain, config: Option<PresentConfig>,
     /// Union-stroke scratch (created on first use, grown to the largest window).
@@ -599,7 +888,7 @@ pub struct VulkanDevice {
     /// Custom fill shader modules by shader id; graphics pipelines keyed by `(shader_id, format, BlendMode, uncovered_pass)`.
     shader_modules: Vec<(u64, VkHandle)>, blended_pipes: Vec<(u64, u32, crate::BlendMode, bool, bool, VkPipeline)>,
     frame_pipes: Vec<VkPipeline>, frame_blend_pipes: Vec<(Option<u32>, crate::BlendMode, VkPipeline, VkPipeline)>,
-    phys: VkPhysicalDevice, family: u32, wsi: Option<VkSurfaceFns>, xlib: Option<VkXlibFns>, wayland: Option<VkWaylandFns>, sc: Option<VkSwapchainFns>, swapchain: Option<Swapchain>,
+    phys: VkPhysicalDevice, family: u32, wsi: Option<VkSurfaceFns>, xlib: Option<VkXlibFns>, xcb: Option<VkXcbFns>, wayland: Option<VkWaylandFns>, sc: Option<VkSwapchainFns>, swapchain: Option<Swapchain>,
     /// Timestamp query pool, two per slot (0 when the queue cannot time); ns per tick; valid-bit mask;
     /// `(frame, GPU ns)` of the newest finished frame.
     timer: (VkHandle, f64, u64, Option<(u64, u64)>),
@@ -611,8 +900,8 @@ pub struct VulkanDevice {
     pending_compute: Vec<compute::PendingCompute>,
 }
 
-/// Compiles a single dynamic-rendering graphics pipeline against `cache` (thread-safe when `cache` was
-/// created with `flags == 0`, Vulkan 1.3 §10.6).
+/// Compiles a single Vulkan 1.1 `VkRenderPass`-backed graphics pipeline against `cache` (thread-safe when
+/// `cache` was created with `flags == 0`, Vulkan 1.1 §10.6).
 #[allow(clippy::too_many_arguments)]
 fn create_graphics_pipeline_raw(
     device: VkDevice,
@@ -620,7 +909,7 @@ fn create_graphics_pipeline_raw(
     cache: VkHandle,
     modules: [VkHandle; 2],
     layout: VkHandle,
-    format: u32,
+    render_pass: VkHandle,
     att: VkPipelineColorBlendAttachmentState,
     spec_flags: u32,
 ) -> Result<VkPipeline, FfiError> {
@@ -642,24 +931,23 @@ fn create_graphics_pipeline_raw(
     let cb = VkPipelineColorBlendStateCreateInfo { s_type: 26, attachment_count: 1, p_attachments: &att, ..Zero::ZERO };
     let dyn_states = [0u32, 1];
     let ds = VkPipelineDynamicStateCreateInfo { s_type: 27, dynamic_state_count: 2, p_dynamic_states: dyn_states.as_ptr(), ..Zero::ZERO };
-    let rci = VkPipelineRenderingCreateInfo { s_type: 1_000_044_002, color_attachment_count: 1, p_color_attachment_formats: &format, ..Zero::ZERO };
-    let gci = VkGraphicsPipelineCreateInfo { s_type: 28, p_next: ptr::from_ref(&rci).cast(), stage_count: 2, p_stages: stages.as_ptr(), p_vertex_input_state: &vi, p_input_assembly_state: &ia,
-        p_viewport_state: &vp, p_rasterization_state: &rs, p_multisample_state: &ms, p_color_blend_state: &cb, p_dynamic_state: &ds, layout, base_pipeline_index: -1, ..Zero::ZERO };
+    let gci = VkGraphicsPipelineCreateInfo { s_type: 28, p_next: null(), stage_count: 2, p_stages: stages.as_ptr(), p_vertex_input_state: &vi, p_input_assembly_state: &ia,
+        p_viewport_state: &vp, p_rasterization_state: &rs, p_multisample_state: &ms, p_color_blend_state: &cb, p_dynamic_state: &ds, layout, render_pass, subpass: 0, base_pipeline_index: -1, ..Zero::ZERO };
     let mut pipe = 0;
-    // SAFETY: every pointed-to state struct lives on this stack frame for the call.
+    // SAFETY: every pointed-to state struct lives on this stack frame for the call; `render_pass` is live on `device`.
     vk("vkCreateGraphicsPipelines", unsafe { (f.create_graphics_pipelines)(device, cache, 1, &gci, null(), &mut pipe) })?;
     Ok(pipe)
 }
 
 impl VulkanDevice {
-    /// Loads Vulkan, picks the adapter `filter` selects among Vulkan 1.3 devices, and builds the queue,
+    /// Loads Vulkan, picks the adapter `filter` selects among Vulkan 1.1+ devices, and builds the queue,
     /// command buffer, fence, and pipelines. WSI extensions are enabled when offered. Errors (and partial
     /// resources) are torn down.
     pub fn new(filter: &AdapterFilter) -> Result<Self, FfiError> {
         let loader = VulkanLoader::load().map_err(|_| FfiError::Backend("Vulkan loader unavailable"))?;
         let offered = loader.instance_extensions();
         let has = |list: &[Vec<u8>], name: &CStr| list.iter().any(|e| e.as_slice() == name.to_bytes());
-        let wsi_exts = [c"VK_KHR_surface", c"VK_KHR_xlib_surface", c"VK_KHR_wayland_surface"];
+        let wsi_exts = [c"VK_KHR_surface", c"VK_KHR_xlib_surface", c"VK_KHR_xcb_surface", c"VK_KHR_wayland_surface"];
         let enabled: Vec<&CStr> = if has(&offered, wsi_exts[0]) { wsi_exts.into_iter().filter(|e| has(&offered, e)).collect() } else { Vec::new() };
         let instance = loader.create_instance(c"MORF", &enabled).map_err(|e| match e { VulkanLoadError::VkFailure(result) => FfiError::Vulkan { call: "vkCreateInstance", result }, _ => FfiError::Backend("vkCreateInstance missing") })?;
         let mut dev = Self {
@@ -669,8 +957,8 @@ impl VulkanDevice {
             device_ring: VulkanBuffer::default(), records_buf: VulkanBuffer::default(), records_used: 0,
             atlases: Vec::new(), target: None, target_cap: [0; 2], grown_from: None,
             target_format: TARGET_FORMAT, quad_pipes: Vec::new(), opaque: false, hdr_until: 0, direct: false,
-            modules: [0; 6], layout: 0, pipeline_cache: 0, pipeline_cache_path: None, pipeline_cache_loaded_bytes: 0, pipeline_cache_dirty: core::cell::Cell::new(false), stroke_pipes: Vec::new(), stroke_cov_pipe: 0, glyph_atlas: VulkanImage::default(), glyph_bake_pipe: 0, glyph_bake: None, frame_spec: 0, damage_tiles: [[0; 4]; 16], damage_tiles_len: 0, sampler: 0, set_layout: 0, pool_desc: 0, dummies: [VulkanImage::default(); 2], adapter: AdapterInfo { name: String::new(), vendor_id: 0, device_id: 0, device_type: DeviceType::Other, driver_name: String::new(), vram_bytes: 0 },
-            post_layouts: [0; 2], post_pipes: [0; 3], post: PostChain::default(), config: None, blur: ([0; 2], VulkanImage::default()), fx_pools: core::array::from_fn(|_| fx::FxPool::default()), effect_shaders: Vec::new(), frame_effect_pipes: Vec::new(), shader_modules: Vec::new(), blended_pipes: Vec::new(), frame_blend_pipes: Vec::new(), frame_pipes: Vec::new(), phys: null_mut(), family: 0, wsi: None, xlib: None, wayland: None, sc: None, swapchain: None, timer: (0, 0.0, 0, None), compute_cap: crate::ComputeCapability::unsupported(), compute: None, pending_compute: Vec::new(),
+            modules: [0; 6], layout: 0, pipeline_cache: 0, pipeline_cache_path: None, pipeline_cache_loaded_bytes: 0, pipeline_cache_dirty: core::cell::Cell::new(false), stroke_pipes: Vec::new(), stroke_cov_pipe: 0, glyph_atlas: VulkanImage::default(), glyph_bake_pipe: 0, glyph_bake: None, frame_spec: 0, damage_tiles: [[0; 4]; 16], damage_tiles_len: 0, sampler: 0, set_layout: 0, pool_desc: 0, dummies: [VulkanImage::default(); 2], rp_cache: core::cell::RefCell::new(RenderPassCache::default()), adapter: AdapterInfo { name: String::new(), vendor_id: 0, device_id: 0, device_type: DeviceType::Other, driver_name: String::new(), vram_bytes: 0 },
+            post_layouts: [0; 2], post_pipes: [0; 3], post: PostChain::default(), config: None, blur: ([0; 2], VulkanImage::default()), fx_pools: core::array::from_fn(|_| fx::FxPool::default()), effect_shaders: Vec::new(), frame_effect_pipes: Vec::new(), shader_modules: Vec::new(), blended_pipes: Vec::new(), frame_blend_pipes: Vec::new(), frame_pipes: Vec::new(), phys: null_mut(), family: 0, wsi: None, xlib: None, xcb: None, wayland: None, sc: None, swapchain: None, timer: (0, 0.0, 0, None), compute_cap: crate::ComputeCapability::unsupported(), compute: None, pending_compute: Vec::new(),
         };
         let iget = |n: &CStr| {
             // SAFETY: `instance` is live and was created by `dev.loader`.
@@ -680,7 +968,7 @@ impl VulkanDevice {
         let ifns = unsafe { VkInstanceFns::load(iget) }.ok_or(FfiError::Backend("Vulkan instance entry points missing"))?;
         if !enabled.is_empty() {
             // SAFETY: as above; the surface extensions were enabled at instance creation.
-            (dev.wsi, dev.xlib, dev.wayland) = unsafe { (VkSurfaceFns::load(iget), VkXlibFns::load(iget), VkWaylandFns::load(iget)) };
+            (dev.wsi, dev.xlib, dev.xcb, dev.wayland) = unsafe { (VkSurfaceFns::load(iget), VkXlibFns::load(iget), VkXcbFns::load(iget), VkWaylandFns::load(iget)) };
         }
         dev.ifns = Some(ifns);
         let mut n = 0u32;
@@ -696,7 +984,7 @@ impl VulkanDevice {
             let (mut props, mut mem) = (VkPhysicalDeviceProperties::ZERO, VkPhysicalDeviceMemoryProperties::ZERO);
             // SAFETY: `pd` came from vkEnumeratePhysicalDevices; both out-structs are at least their C size.
             unsafe { (ifns.get_properties)(pd, &mut props); (ifns.get_memory_properties)(pd, &mut mem); }
-            if props.api_version < VK_API_VERSION_1_3 { continue; }
+            if props.api_version < VK_API_VERSION_1_1 { continue; }
             let name: Vec<u8> = props.device_name.iter().map(|&c| c as u8).take_while(|&b| b != 0).collect();
             let heaps = mem.memory_heaps.get(..mem.memory_heap_count as usize).unwrap_or(&[]);
             let device_type = match props.device_type { 1 => DeviceType::IntegratedGpu, 2 => DeviceType::DiscreteGpu, 3 => DeviceType::VirtualGpu, 4 => DeviceType::Cpu, _ => DeviceType::Other };
@@ -728,9 +1016,8 @@ impl VulkanDevice {
         let swap_ext = dev.wsi.is_some() && has(&dev_exts, c"VK_KHR_swapchain");
         let prio = 1.0f32;
         let qci = VkDeviceQueueCreateInfo { s_type: 2, queue_family_index: dev.family, queue_count: 1, p_queue_priorities: &prio, ..Zero::ZERO };
-        let dynamic = VkPhysicalDeviceDynamicRenderingFeatures { s_type: 1_000_044_003, p_next: null(), dynamic_rendering: 1 };
         let ext_names = [c"VK_KHR_swapchain".as_ptr()];
-        let dci = VkDeviceCreateInfo { s_type: 3, p_next: ptr::from_ref(&dynamic).cast(), queue_create_info_count: 1, p_queue_create_infos: &qci,
+        let dci = VkDeviceCreateInfo { s_type: 3, p_next: null(), queue_create_info_count: 1, p_queue_create_infos: &qci,
             enabled_extension_count: u32::from(swap_ext), pp_enabled_extension_names: ext_names.as_ptr(), ..Zero::ZERO };
         // SAFETY: create-info chain lives on the stack for the call.
         vk("vkCreateDevice", unsafe { (ifns.create_device)(pd, &dci, null(), &mut dev.device) })?;
@@ -738,7 +1025,7 @@ impl VulkanDevice {
         // SAFETY: `d` is the live device and the name is NUL-terminated.
         let get = |n: &CStr| unsafe { gdpa(d, n.as_ptr()) };
         // SAFETY: vkGetDeviceProcAddr returns null or the named device command.
-        let (f, c) = unsafe { (VkDeviceFns::load(get), VkCmdFns::load(get)) };
+        let (f, c) = unsafe { (VkDeviceFns::load(get), VkCmdFns::load_v11(get)) };
         let (f, c) = f.zip(c).ok_or(FfiError::Backend("Vulkan device entry points missing"))?;
         // SAFETY: as above; VK_KHR_swapchain was enabled when `swap_ext`.
         if swap_ext { dev.sc = unsafe { VkSwapchainFns::load(get) }; }
@@ -822,6 +1109,12 @@ impl VulkanDevice {
     #[must_use] pub fn atlases(&self) -> &[(AtlasTextureDesc, VulkanImage)] { &self.atlases }
     /// Whether `VK_KHR_surface` + `VK_KHR_swapchain` are enabled (surfaces can be attached).
     #[must_use] pub const fn supports_presentation(&self) -> bool { self.wsi.is_some() && self.sc.is_some() }
+    /// Whether `VK_KHR_xcb_surface` + `VK_KHR_swapchain` are enabled.
+    #[must_use] pub const fn supports_xcb_surface(&self) -> bool { self.wsi.is_some() && self.sc.is_some() && self.xcb.is_some() }
+    /// Number of cached Vulkan 1.1 `VkRenderPass` handles on this device.
+    #[must_use] pub fn cached_render_pass_count(&self) -> usize { self.rp_cache.borrow().pass_count() }
+    /// Number of cached Vulkan 1.1 `VkFramebuffer` handles on this device.
+    #[must_use] pub fn cached_framebuffer_count(&self) -> usize { self.rp_cache.borrow().framebuffer_count() }
     /// Queues a GPU glyph-atlas bake pass `(first_prim, count, clear_atlas)` for the next [`Self::execute`].
     pub fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) { self.glyph_bake = bake; }
 
@@ -957,7 +1250,7 @@ impl VulkanDevice {
         data.truncate(size);
         if data.is_empty() { return; }
         if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let tmp = unique_cache_tmp_path(path);
         if std::fs::write(&tmp, &data).is_ok() {
             if std::fs::rename(&tmp, path).is_err() { let _ = std::fs::remove_file(&tmp); }
             else { self.pipeline_cache_dirty.set(false); }
@@ -1054,7 +1347,8 @@ impl VulkanDevice {
     }
 
     fn graphics_pipeline_att(&self, f: &VkDeviceFns, modules: [VkHandle; 2], layout: VkHandle, format: u32, att: VkPipelineColorBlendAttachmentState, spec_flags: u32) -> Result<VkPipeline, FfiError> {
-        let pipe = create_graphics_pipeline_raw(self.device, f, self.pipeline_cache, modules, layout, format, att, spec_flags)?;
+        let render_pass = self.rp_cache.borrow_mut().get_or_create_pass(self.device, f, format, 0)?;
+        let pipe = create_graphics_pipeline_raw(self.device, f, self.pipeline_cache, modules, layout, render_pass, att, spec_flags)?;
         self.pipeline_cache_dirty.set(true);
         Ok(pipe)
     }
@@ -1073,18 +1367,18 @@ impl VulkanDevice {
         #[derive(Clone, Copy)]
         enum SlotKind { Quad, Stroke, StrokeCov, GlyphBake, Post(usize) }
         #[derive(Clone, Copy)]
-        struct Job { kind: SlotKind, mods: [usize; 2], layout: VkHandle, format: u32, blend: Option<(u32, u32, u32)>, spec: u32 }
+        struct Job { kind: SlotKind, mods: [usize; 2], layout: VkHandle, format: u32, render_pass: VkHandle, blend: Option<(u32, u32, u32)>, spec: u32 }
 
         let mut jobs = [None; 7];
         let mut n = 0usize;
         let mut push = |job: Job| { jobs[n] = Some(job); n += 1; };
-        if first == 0 { push(Job { kind: SlotKind::Quad, mods: [0, 1], layout: self.layout, format, blend: Some((1, 7, 0)), spec: quad_spec }); }
-        if need_stroke && stroke_direct == 0 { push(Job { kind: SlotKind::Stroke, mods: [4, 5], layout: self.layout, format, blend: Some((1, 7, 0)), spec: stroke_spec }); }
-        if need_stroke_cov && stroke_cov == 0 { push(Job { kind: SlotKind::StrokeCov, mods: [4, 5], layout: self.layout, format: TARGET_FORMAT, blend: Some((1, 1, 4)), spec: 0 }); }
-        if need_glyph && self.glyph_bake_pipe == 0 { push(Job { kind: SlotKind::GlyphBake, mods: [0, 1], layout: self.layout, format: 76, blend: None, spec: 0 }); }
-        if (need_bloom || need_fx) && self.post_pipes[0] == 0 { push(Job { kind: SlotKind::Post(0), mods: [2, 3], layout: self.post_layouts[1], format: TARGET_FORMAT, blend: None, spec: 0 }); }
-        if (need_bloom || need_fx) && self.post_pipes[1] == 0 { push(Job { kind: SlotKind::Post(1), mods: [2, 3], layout: self.post_layouts[1], format: TARGET_FORMAT, blend: Some((1, 1, 0)), spec: 0 }); }
-        if need_fx && self.post_pipes[2] == 0 { push(Job { kind: SlotKind::Post(2), mods: [2, 3], layout: self.post_layouts[1], format: TARGET_FORMAT, blend: Some((1, 7, 0)), spec: 0 }); }
+        if first == 0 { push(Job { kind: SlotKind::Quad, mods: [0, 1], layout: self.layout, format, render_pass: 0, blend: Some((1, 7, 0)), spec: quad_spec }); }
+        if need_stroke && stroke_direct == 0 { push(Job { kind: SlotKind::Stroke, mods: [4, 5], layout: self.layout, format, render_pass: 0, blend: Some((1, 7, 0)), spec: stroke_spec }); }
+        if need_stroke_cov && stroke_cov == 0 { push(Job { kind: SlotKind::StrokeCov, mods: [4, 5], layout: self.layout, format: TARGET_FORMAT, render_pass: 0, blend: Some((1, 1, 4)), spec: 0 }); }
+        if need_glyph && self.glyph_bake_pipe == 0 { push(Job { kind: SlotKind::GlyphBake, mods: [0, 1], layout: self.layout, format: 76, render_pass: 0, blend: None, spec: 0 }); }
+        if (need_bloom || need_fx) && self.post_pipes[0] == 0 { push(Job { kind: SlotKind::Post(0), mods: [2, 3], layout: self.post_layouts[1], format: TARGET_FORMAT, render_pass: 0, blend: None, spec: 0 }); }
+        if (need_bloom || need_fx) && self.post_pipes[1] == 0 { push(Job { kind: SlotKind::Post(1), mods: [2, 3], layout: self.post_layouts[1], format: TARGET_FORMAT, render_pass: 0, blend: Some((1, 1, 0)), spec: 0 }); }
+        if need_fx && self.post_pipes[2] == 0 { push(Job { kind: SlotKind::Post(2), mods: [2, 3], layout: self.post_layouts[1], format: TARGET_FORMAT, render_pass: 0, blend: Some((1, 7, 0)), spec: 0 }); }
         if n == 0 { return Ok((first, stroke_direct, stroke_cov)); }
 
         // Assemble any missing built-in SPIR-V modules in parallel, then create their VkShaderModules.
@@ -1107,6 +1401,10 @@ impl VulkanDevice {
         for &idx in &missing_mods[..mn] { self.builtin_module(idx)?; }
 
         let (f, _) = self.fns()?;
+        // Resolve every compatible Vulkan 1.1 `VkRenderPass` on the calling thread before spawning workers.
+        for job in jobs[..n].iter_mut().flatten() {
+            job.render_pass = self.rp_cache.borrow_mut().get_or_create_pass(self.device, &f, job.format, 0)?;
+        }
         let dev_addr = self.device as usize;
         let cache = self.pipeline_cache;
         let mods = self.modules;
@@ -1114,12 +1412,12 @@ impl VulkanDevice {
         let compile = |j: Job| -> Result<VkPipeline, FfiError> {
             let (src, dst, op) = j.blend.unwrap_or((1, 0, 0));
             let att = VkPipelineColorBlendAttachmentState { blend_enable: u32::from(j.blend.is_some()), src_color_blend_factor: src, dst_color_blend_factor: dst, color_blend_op: op, src_alpha_blend_factor: src, dst_alpha_blend_factor: dst, alpha_blend_op: op, color_write_mask: 0xf };
-            create_graphics_pipeline_raw(dev_addr as VkDevice, &f, cache, [mods[j.mods[0]], mods[j.mods[1]]], j.layout, j.format, att, j.spec)
+            create_graphics_pipeline_raw(dev_addr as VkDevice, &f, cache, [mods[j.mods[0]], mods[j.mods[1]]], j.layout, j.render_pass, att, j.spec)
         };
         if n == 1 {
             if let Some(job) = jobs[0] { results[0] = Some(compile(job)); }
         } else {
-            // Vulkan 1.3 §10.6: `vkCreateGraphicsPipelines` is thread-safe on `VkDevice` and on a
+            // Vulkan 1.1 §10.6: `vkCreateGraphicsPipelines` is thread-safe on `VkDevice` and on a
             // `VkPipelineCache` created with `flags == 0` (internally synchronized).
             std::thread::scope(|s| {
                 for (&j, out) in jobs[..n].iter().zip(&mut results[..n]) {
@@ -1167,6 +1465,9 @@ impl VulkanDevice {
     }
 
     fn destroy_image(&self, f: &VkDeviceFns, img: VulkanImage) {
+        if img.view != 0 {
+            self.rp_cache.borrow_mut().destroy_view_fbs(self.device, f, img.view);
+        }
         // SAFETY: each non-zero handle belongs to this device, is idle (callers drain the frames in flight
         // first), and is destroyed once.
         unsafe {
@@ -1384,7 +1685,7 @@ impl VulkanDevice {
     fn submit<R>(&mut self, sems: [VkHandle; 2], record: impl FnOnce(&Self, &VkDeviceFns, &VkCmdFns, VkCommandBuffer) -> Result<R, FfiError>) -> Result<R, FfiError> {
         self.finish()?;
         let (f, _) = self.fns()?;
-        let out = self.record_submit(self.cmd, self.fence, sems, record)?;
+        let out = self.record_submit(self.cmd, self.fence, sems, S_COLOR_OUT, record)?;
         // SAFETY: the fence was just submitted.
         vk("vkWaitForFences", unsafe { (f.wait_for_fences)(self.device, 1, &self.fence, 1, FENCE_TIMEOUT_NS) })?;
         // SAFETY: the fence is signalled and no longer in use.
@@ -1392,9 +1693,9 @@ impl VulkanDevice {
         Ok(out)
     }
 
-    /// Records `cmd` with `record` and submits it with `fence` (waiting on `sems[0]` at colour output and
+    /// Records `cmd` with `record` and submits it with `fence` (waiting on `sems[0]` at `wait_stage` and
     /// signalling `sems[1]`, each when non-zero). `cmd` must be idle; it always leaves the recording state.
-    fn record_submit<R>(&self, cmd: VkCommandBuffer, fence: VkHandle, sems: [VkHandle; 2], record: impl FnOnce(&Self, &VkDeviceFns, &VkCmdFns, VkCommandBuffer) -> Result<R, FfiError>) -> Result<R, FfiError> {
+    fn record_submit<R>(&self, cmd: VkCommandBuffer, fence: VkHandle, sems: [VkHandle; 2], wait_stage: u32, record: impl FnOnce(&Self, &VkDeviceFns, &VkCmdFns, VkCommandBuffer) -> Result<R, FfiError>) -> Result<R, FfiError> {
         let (f, c) = self.fns()?;
         // SAFETY: the buffer is not pending (its fence was waited on).
         vk("vkResetCommandBuffer", unsafe { (f.reset_command_buffer)(cmd, 0) })?;
@@ -1404,7 +1705,7 @@ impl VulkanDevice {
         // SAFETY: the buffer is in the recording state.
         vk("vkEndCommandBuffer", unsafe { (f.end_command_buffer)(cmd) })?;
         let out = out?;
-        let si = VkSubmitInfo { s_type: 4, wait_semaphore_count: u32::from(sems[0] != 0), p_wait_semaphores: &sems[0], p_wait_dst_stage_mask: &S_COLOR_OUT, command_buffer_count: 1,
+        let si = VkSubmitInfo { s_type: 4, wait_semaphore_count: u32::from(sems[0] != 0), p_wait_semaphores: &sems[0], p_wait_dst_stage_mask: &wait_stage, command_buffer_count: 1,
             p_command_buffers: &cmd, signal_semaphore_count: u32::from(sems[1] != 0), p_signal_semaphores: &sems[1], ..Zero::ZERO };
         // SAFETY: executable command buffer, unsignalled fence, stack submit-info; semaphores are live.
         vk("vkQueueSubmit", unsafe { (f.queue_submit)(self.queue, 1, &si, fence) })?;
@@ -1631,8 +1932,10 @@ impl VulkanDevice {
         let glyph_bake = self.glyph_bake.take();
         let (pool, q) = (self.timer.0, 2 * k as u32);
         let mut fx_pool = core::mem::take(&mut self.fx_pools[k]);
-        let stats = self.record_submit(cmd, fence, out.map_or([0; 2], |o| o.sems), |dev, f, c, cmd| {
+        let wait_stage = swapchain_wait_stage_mask(ldr);
+        let stats = self.record_submit(cmd, fence, out.map_or([0; 2], |o| o.sems), wait_stage, |dev, f, c, cmd| {
             let Some((extent, img)) = dev.target else { return Err(FfiError::Backend("missing render target")) };
+            let rp_ctx = RenderPassCtx { device: dev.device, f, cache: &dev.rp_cache };
             // A full frame with a clear colour clears the new target in its render pass already.
             if dev.fresh_target && damage.is_none() && clear_color.is_some() {
                 image_barrier(c, cmd, img.image, [L_UNDEFINED, L_COLOR], [0, A_COLOR_READ | A_COLOR_WRITE], [S_TOP, S_COLOR_OUT]);
@@ -1663,6 +1966,7 @@ impl VulkanDevice {
             // resources of this device (`wait_slot(k)` guaranteed slot `k`'s previous GPU copy finished, while
             // other slots use disjoint atlas staging slices and same-queue barriers order atlas image writes).
             let mut exec = unsafe { VulkanFfiExecutor::new(cmd, c, &pipelines, bindings, dev.slot_staging(k), &dev.atlases, VulkanTarget { image: img.image, view: img.view, extent }) };
+            exec.set_render_pass(rp_ctx, dev.target_format, dev.target_cap, dev.blur.0);
             if !clear_tiles.is_empty() { exec.set_clear_tiles(clear_tiles); }
             // SAFETY: stroke pipelines and scratch (if allocated) belong to this device and outlive the submit.
             unsafe { exec.set_stroke(VulkanStroke { direct: stroke_direct, cov: stroke_cov, scratch: dev.blur.1 }) };
@@ -1675,6 +1979,7 @@ impl VulkanDevice {
                 exec.set_fx(fx::VulkanFx {
                     device: dev.device,
                     f,
+                    rp: rp_ctx,
                     pool: &mut fx_pool,
                     mem_props: &dev.mem,
                     post_pipes: dev.post_pipes,
@@ -1721,7 +2026,7 @@ impl VulkanDevice {
             let stats = dispatch_stream(&mut exec, stream, ring, atlas, clear_color, SurfaceId(0))?;
             match (config, out) {
                 (Some(_), Some(out)) if ldr => dev.record_copy(f, c, cmd, viewport, out, copy_tiles),
-                (Some(cfg), Some(out)) => dev.record_post(c, cmd, cfg, bloom, out, &post),
+                (Some(cfg), Some(out)) => dev.record_post(f, c, cmd, cfg, bloom, out, &post)?,
                 _ => {}
             }
             // SAFETY: as above.
@@ -1874,12 +2179,13 @@ impl VulkanDevice {
             if n == regions.len() { break; }
         }
         if n == 0 {
-            if full && out.swap.is_some() { image_barrier(c, cmd, out.image, [L_UNDEFINED, L_PRESENT], [0, 0], [S_TOP, S_BOTTOM]); }
+            if full && out.swap.is_some() { image_barrier(c, cmd, out.image, [L_UNDEFINED, L_PRESENT], [0, 0], [S_COLOR_OUT | S_TRANSFER, S_BOTTOM]); }
             return;
         }
         let old = if out.swap.is_none() { if self.post.presented { L_COLOR } else { L_UNDEFINED } } else if full { L_UNDEFINED } else { rest };
+        let dst_src_access = if old == L_UNDEFINED || out.swap.is_some() { 0 } else { A_COLOR_WRITE | A_TRANSFER_WRITE };
         image_barrier(c, cmd, target.image, [L_COLOR, L_TRANSFER_SRC], [A_COLOR_WRITE, A_TRANSFER_READ], [S_COLOR_OUT, S_TRANSFER]);
-        image_barrier(c, cmd, out.image, [old, L_TRANSFER_DST], [0, A_TRANSFER_WRITE], [S_TOP, S_TRANSFER]);
+        image_barrier(c, cmd, out.image, [old, L_TRANSFER_DST], [dst_src_access, A_TRANSFER_WRITE], [S_COLOR_OUT | S_TRANSFER, S_TRANSFER]);
         // SAFETY: recording buffer; the target (TRANSFER_SRC) and `out` (TRANSFER_DST) are live, same-size-class
         // formats, and every region lies inside both (both allocations are at least the viewport).
         unsafe { (f.cmd_copy_image)(cmd, target.image, L_TRANSFER_SRC, out.image, L_TRANSFER_DST, n as u32, regions.as_ptr()) };
@@ -1889,14 +2195,36 @@ impl VulkanDevice {
 
     /// Picks this frame's present destination: an acquired swapchain image, else the offscreen output.
     /// Direct LDR frames present via `vkCmdCopyImage` (`record_copy`) and never compile a present pipeline.
+    /// Recoverable WSI errors (`VK_ERROR_SURFACE_LOST_KHR`, `VK_ERROR_OUT_OF_DATE_KHR`) recreate `VkSurfaceKHR`
+    /// and the swapchain (or render offscreen for this frame) without killing [`VulkanDevice`].
     fn begin_present(&mut self, viewport: [u32; 2], slot: usize, bloom: bool, ldr: bool) -> Result<PresentOut, FfiError> {
         self.ensure_post(viewport, bloom)?;
         // A new viewport or a suboptimal present asks the surface first: while the window system has not applied a
         // resize yet, the surface keeps its old extent and a rebuild would recreate the same swapchain.
-        if let (Some(wsi), Some(s)) = (self.wsi, self.swapchain.as_mut()) && (s.dirty || s.recheck || s.requested != viewport) {
+        if let (Some(wsi), Some(s)) = (self.wsi, self.swapchain.as_mut()) && (s.surface_lost || s.dirty || s.recheck || s.requested != viewport) {
             (s.requested, s.recheck) = (viewport, false);
-            let s = self.swapchain.as_ref().ok_or(FfiError::Backend("swapchain"))?;
-            if s.dirty || self.surface_extent(&wsi, s)?.1 != s.extent { self.rebuild_swapchain()?; }
+            let immediate = s.surface_lost || s.dirty || s.surface == 0;
+            let need_rebuild = if immediate {
+                true
+            } else {
+                let s_ref = self.swapchain.as_ref().ok_or(FfiError::Backend("swapchain"))?;
+                match self.surface_extent(&wsi, s_ref) {
+                    Ok((_, ext)) => ext != s_ref.extent,
+                    Err(FfiError::Vulkan { result: VK_ERROR_SURFACE_LOST_KHR, .. }) => {
+                        if let Some(s) = self.swapchain.as_mut() { s.surface_lost = true; s.dirty = true; }
+                        true
+                    }
+                    Err(e) if !is_fatal_vulkan_error(&e) => {
+                        if let Some(s) = self.swapchain.as_mut() { s.dirty = true; }
+                        true
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            if need_rebuild && let Err(e) = self.rebuild_swapchain() {
+                if is_fatal_vulkan_error(&e) { return Err(e); }
+                if let Some(s) = self.swapchain.as_mut() { s.dirty = true; }
+            }
         }
         for attempt in 0..2 {
             let (Some(sc), Some(s)) = (self.sc, self.swapchain.as_mut()) else { break };
@@ -1911,73 +2239,151 @@ impl VulkanDevice {
                     let (format, extent, srgb_hw, acquire) = (s.format, s.extent, s.srgb_hw, s.acquire[slot]);
                     let premul = s.transparent && matches!(s.composite_alpha, 2 | 8);
                     let pipe = if ldr { 0 } else { self.present_pipe(format)? };
-                    return Ok(PresentOut { image, view, extent, pipe, srgb_hw, premul, swap: Some(index), sems: [acquire, done], area: [0, 0, extent[0], extent[1]] });
+                    return Ok(PresentOut { image, view, format, extent, fb_extent: extent, pipe, srgb_hw, premul, swap: Some(index), sems: [acquire, done], area: [0, 0, extent[0], extent[1]] });
                 }
-                VK_ERROR_OUT_OF_DATE_KHR if attempt == 0 => self.rebuild_swapchain()?,
-                VK_ERROR_OUT_OF_DATE_KHR | VK_ERROR_SURFACE_LOST_KHR | 1 | 2 => { s.dirty = true; break; }
+                VK_ERROR_SURFACE_LOST_KHR if attempt == 0 => {
+                    s.surface_lost = true;
+                    s.dirty = true;
+                    if let Err(e) = self.rebuild_swapchain() {
+                        if is_fatal_vulkan_error(&e) { return Err(e); }
+                        break;
+                    }
+                }
+                VK_ERROR_OUT_OF_DATE_KHR if attempt == 0 => {
+                    s.dirty = true;
+                    if let Err(e) = self.rebuild_swapchain() {
+                        if is_fatal_vulkan_error(&e) { return Err(e); }
+                        break;
+                    }
+                }
+                VK_ERROR_SURFACE_LOST_KHR => { s.surface_lost = true; s.dirty = true; break; }
+                VK_ERROR_OUT_OF_DATE_KHR | 1 | 2 => { s.dirty = true; break; }
                 r => return Err(FfiError::Vulkan { call: "vkAcquireNextImageKHR", result: r }),
             }
         }
         let o = self.post.output;
         let pipe = if ldr { 0 } else { self.present_pipe(OUTPUT_FORMAT)? };
-        Ok(PresentOut { image: o.image, view: o.view, extent: viewport, pipe, srgb_hw: false, premul: false, swap: None, sems: [0; 2], area: [0, 0, viewport[0], viewport[1]] })
+        Ok(PresentOut { image: o.image, view: o.view, format: OUTPUT_FORMAT, extent: viewport, fb_extent: self.post.cap, pipe, srgb_hw: false, premul: false, swap: None, sems: [0; 2], area: [0, 0, viewport[0], viewport[1]] })
     }
 
     /// Bloom (optional) and present passes; the present redraws only `out.area` and keeps the rest of the
     /// image (an offscreen output rests in `COLOR_ATTACHMENT_OPTIMAL`, a swapchain image in `PRESENT_SRC`).
     /// The target returns to `COLOR_ATTACHMENT_OPTIMAL`.
-    fn record_post(&self, c: &VkCmdFns, cmd: VkCommandBuffer, cfg: PresentConfig, bloom: bool, out: PresentOut, sets: &[VkHandle; 7]) {
-        let Some((extent, target)) = self.target else { return };
+    #[allow(clippy::too_many_arguments)]
+    fn record_post(&self, f: &VkDeviceFns, c: &VkCmdFns, cmd: VkCommandBuffer, cfg: PresentConfig, bloom: bool, out: PresentOut, sets: &[VkHandle; 7]) -> Result<(), FfiError> {
+        let Some((extent, target)) = self.target else { return Ok(()) };
         let to_read = |image, from| image_barrier(c, cmd, image, [from, L_SHADER_READ], [A_COLOR_WRITE, A_SHADER_READ], [S_COLOR_OUT, S_FRAGMENT]);
-        let to_write = |image, from| image_barrier(c, cmd, image, [from, L_COLOR], [0, A_COLOR_READ | A_COLOR_WRITE], [S_FRAGMENT | S_COLOR_OUT, S_COLOR_OUT]);
+        let to_write = |image, from, src_access, src_stage| image_barrier(c, cmd, image, [from, L_COLOR], [src_access, A_COLOR_READ | A_COLOR_WRITE], [src_stage, S_COLOR_OUT]);
         let push = |[w, h]: [u32; 2], mode: f32| [1.0 / w as f32, 1.0 / h as f32, mode, cfg.bloom_threshold, cfg.bloom_intensity, cfg.exposure, if cfg.dither { 1.0 / 255.0 } else { 0.0 }, if out.srgb_hw { 0.0 } else { 1.0 }];
         to_read(target.image, L_COLOR);
         if bloom {
             for (level, img) in self.post.bloom.iter().enumerate() {
                 let e = bloom_extent(extent, level);
-                to_write(img.image, L_UNDEFINED);
-                self.post_pass(c, cmd, (img.view, e), [self.post_pipes[0], sets[level]], push(e, if level == 0 { 0.0 } else { 1.0 }), None);
+                to_write(img.image, L_UNDEFINED, 0, S_FRAGMENT | S_COLOR_OUT);
+                self.post_pass(f, c, cmd, (img.view, TARGET_FORMAT, e, e), [self.post_pipes[0], sets[level]], push(e, if level == 0 { 0.0 } else { 1.0 }), None)?;
                 to_read(img.image, L_COLOR);
             }
             for (level, set) in [(1, 3), (0, 4)] {
                 let (img, e) = (self.post.bloom[level], bloom_extent(extent, level));
-                to_write(img.image, L_SHADER_READ);
-                self.post_pass(c, cmd, (img.view, e), [self.post_pipes[1], sets[set]], push(e, 2.0), Some([0, 0, e[0], e[1]]));
+                to_write(img.image, L_SHADER_READ, 0, S_FRAGMENT | S_COLOR_OUT);
+                self.post_pass(f, c, cmd, (img.view, TARGET_FORMAT, e, e), [self.post_pipes[1], sets[set]], push(e, 2.0), Some([0, 0, e[0], e[1]]))?;
                 to_read(img.image, L_COLOR);
             }
         }
         let full = out.area == [0, 0, out.extent[0], out.extent[1]];
-        to_write(out.image, if full { L_UNDEFINED } else if out.swap.is_some() { L_PRESENT } else { L_COLOR });
+        let out_old = if full { L_UNDEFINED } else if out.swap.is_some() { L_PRESENT } else { L_COLOR };
+        let out_src_acc = if full || out.swap.is_some() { 0 } else { A_COLOR_WRITE | A_TRANSFER_WRITE };
+        to_write(out.image, out_old, out_src_acc, S_FRAGMENT | S_COLOR_OUT | S_TRANSFER);
         // The present samples the target at `frag * a.xy`: map the output onto the target's viewport, not its whole capacity.
         let mut present = push(out.extent, 3.0);
         for i in 0..2 { present[i] *= extent[i] as f32 / self.target_cap[i].max(1) as f32; }
         present[3] = if out.premul { 1.0 } else { 0.0 };
-        self.post_pass(c, cmd, (out.view, out.extent), [out.pipe, sets[if bloom { 5 } else { 6 }]], present, (!full).then_some(out.area));
+        self.post_pass(f, c, cmd, (out.view, out.format, out.extent, out.fb_extent), [out.pipe, sets[if bloom { 5 } else { 6 }]], present, (!full).then_some(out.area))?;
         if out.swap.is_some() { image_barrier(c, cmd, out.image, [L_COLOR, L_PRESENT], [A_COLOR_WRITE, 0], [S_COLOR_OUT, S_BOTTOM]); }
         image_barrier(c, cmd, target.image, [L_SHADER_READ, L_COLOR], [0, A_COLOR_READ | A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
+        Ok(())
     }
 
-    /// One fullscreen-triangle pass into `view` (resting in `COLOR_ATTACHMENT_OPTIMAL`): `None` discards and
-    /// redraws all of it; `Some([x, y, w, h])` loads it and redraws only that rect.
-    fn post_pass(&self, c: &VkCmdFns, cmd: VkCommandBuffer, (view, [w, h]): (VkHandle, [u32; 2]), [pipe, set]: [VkHandle; 2], push: [f32; 8], load: Option<[u32; 4]>) {
-        let att = VkRenderingAttachmentInfo { s_type: 1_000_044_001, image_view: view, image_layout: L_COLOR, load_op: if load.is_some() { 0 } else { 2 }, store_op: 0, ..Zero::ZERO };
+    /// One fullscreen-triangle Vulkan 1.1 render pass into `view` (resting in `COLOR_ATTACHMENT_OPTIMAL`):
+    /// `None` discards and redraws all of it; `Some([x, y, w, h])` loads it and redraws only that rect.
+    #[allow(clippy::too_many_arguments)]
+    fn post_pass(&self, f: &VkDeviceFns, c: &VkCmdFns, cmd: VkCommandBuffer, (view, format, [w, h], fb_extent): (VkHandle, u32, [u32; 2], [u32; 2]), [pipe, set]: [VkHandle; 2], push: [f32; 8], load: Option<[u32; 4]>) -> Result<(), FfiError> {
         let [x, y, aw, ah] = load.unwrap_or([0, 0, w, h]);
+        if aw == 0 || ah == 0 { return Ok(()); }
         // The rect lies inside the image (`PresentAges` clamps it), far below i32::MAX.
         let area = VkRect2D { offset: VkOffset2D { x: x as i32, y: y as i32 }, extent: VkExtent2D { width: aw, height: ah } };
-        let info = VkRenderingInfo { s_type: 1_000_044_000, render_area: area, layer_count: 1, color_attachment_count: 1, p_color_attachments: &att, ..Zero::ZERO };
         let vp = VkViewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 };
-        // SAFETY: recording buffer of this device; pipeline, post layout and set are live; the 32-byte push
-        // matches the post layout's fragment range; stack structs outlive the calls.
+        let rp = RenderPassCtx { device: self.device, f, cache: &self.rp_cache };
+        rp.begin(cmd, view, format, fb_extent, area, if load.is_some() { 0 } else { 2 }, [0.0; 4])?;
+        // SAFETY: recording buffer of this device inside the live render pass; pipeline, post layout and set are live;
+        // the 32-byte push matches the post layout's fragment range; stack structs outlive the calls.
         unsafe {
-            (c.cmd_begin_rendering)(cmd, &info);
             (c.cmd_set_viewport)(cmd, 0, 1, &vp);
             (c.cmd_set_scissor)(cmd, 0, 1, &area);
             (c.cmd_bind_pipeline)(cmd, 0, pipe);
             (c.cmd_bind_descriptor_sets)(cmd, 0, self.post_layouts[1], 0, 1, &set, 0, null());
             (c.cmd_push_constants)(cmd, self.post_layouts[1], 0x10, 0, 32, push.as_ptr().cast());
             (c.cmd_draw)(cmd, 3, 1, 0, 0);
-            (c.cmd_end_rendering)(cmd);
         }
+        rp.end(cmd);
+        Ok(())
+    }
+
+    fn create_vk_surface(&self, source: VulkanSurfaceSource) -> Result<VkHandle, FfiError> {
+        let mut handle = 0;
+        let created = match source {
+            VulkanSurfaceSource::Native(NativeSurface::Xlib { display, window }) if display != 0 && window != 0 => {
+                if let Some(x) = self.xlib {
+                    let ci = VkXlibSurfaceCreateInfoKHR { s_type: 1_000_004_000, dpy: ptr::with_exposed_provenance_mut(display), window, ..Zero::ZERO };
+                    // SAFETY: caller-owned live Display* and Window (NativeSurface contract); stack create-info.
+                    Some(unsafe { (x.create)(self.instance, &ci, null(), &mut handle) })
+                } else if let Some(xcb) = self.xcb {
+                    // Fallback when a driver exposes `VK_KHR_xcb_surface` without `VK_KHR_xlib_surface`.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let conn = xlib_display_to_xcb_connection(display)?;
+                        let win = u32::try_from(window).map_err(|_| FfiError::Backend("X11 window id exceeds xcb_window_t"))?;
+                        let ci = VkXcbSurfaceCreateInfoKHR { s_type: 1_000_005_000, connection: conn, window: win, ..Zero::ZERO };
+                        // SAFETY: caller-owned Display* owns `conn` (`XGetXCBConnection`); stack create-info.
+                        Some(unsafe { (xcb.create)(self.instance, &ci, null(), &mut handle) })
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    { let _ = xcb; None }
+                } else {
+                    None
+                }
+            }
+            VulkanSurfaceSource::Xcb { connection, window } if connection != 0 && window != 0 => {
+                self.xcb.map(|xcb| {
+                    let ci = VkXcbSurfaceCreateInfoKHR { s_type: 1_000_005_000, connection: ptr::with_exposed_provenance_mut(connection), window, ..Zero::ZERO };
+                    // SAFETY: caller-owned live `xcb_connection_t*` and `xcb_window_t`; stack create-info.
+                    unsafe { (xcb.create)(self.instance, &ci, null(), &mut handle) }
+                })
+            }
+            VulkanSurfaceSource::Native(NativeSurface::Wayland { display, surface }) if display != 0 && surface != 0 => {
+                self.wayland.map(|wl| {
+                    let ci = VkWaylandSurfaceCreateInfoKHR { s_type: 1_000_006_000, display: ptr::with_exposed_provenance_mut(display), surface: ptr::with_exposed_provenance_mut(surface), ..Zero::ZERO };
+                    // SAFETY: caller-owned live wl_display* and wl_surface* (NativeSurface contract); stack create-info.
+                    unsafe { (wl.create)(self.instance, &ci, null(), &mut handle) }
+                })
+            }
+            _ => None,
+        };
+        vk("vkCreate*SurfaceKHR", created.ok_or(FfiError::Backend("null or unsupported native surface"))?)?;
+        Ok(handle)
+    }
+
+    fn attach_surface_source(&mut self, source: VulkanSurfaceSource, width: u32, height: u32, transparent: bool) -> Result<(), FfiError> {
+        self.detach_surface();
+        let (Some(wsi), true) = (self.wsi, self.sc.is_some()) else { return Err(FfiError::Backend("VK_KHR_surface / VK_KHR_swapchain unavailable")) };
+        let handle = self.create_vk_surface(source)?;
+        self.swapchain = Some(Swapchain { source: Some(source), surface: handle, requested: [width, height], transparent, ..Swapchain::default() });
+        let mut supported = 0u32;
+        // SAFETY: live physical device, queue family index and surface; valid out-pointer.
+        let r = unsafe { (wsi.surface_support)(self.phys, self.family, handle, &mut supported) };
+        let built = if r != VK_SUCCESS || supported == 0 { Err(FfiError::Backend("queue family cannot present to this surface")) } else { self.rebuild_swapchain() };
+        if built.is_err() { self.detach_surface(); }
+        built
     }
 
     /// Creates a surface for `surface` and a swapchain sized `width` x `height` (or the window's extent).
@@ -1988,30 +2394,18 @@ impl VulkanDevice {
 
     /// Like [`Self::attach_surface`], selecting transparent `composite_alpha` when `transparent` is `true`.
     pub fn attach_surface_with_alpha(&mut self, surface: NativeSurface, width: u32, height: u32, transparent: bool) -> Result<(), FfiError> {
-        self.detach_surface();
-        let (Some(wsi), true) = (self.wsi, self.sc.is_some()) else { return Err(FfiError::Backend("VK_KHR_surface / VK_KHR_swapchain unavailable")) };
-        let mut handle = 0;
-        let created = match (surface, self.xlib, self.wayland) {
-            (NativeSurface::Xlib { display, window }, Some(x), _) if display != 0 && window != 0 => {
-                let ci = VkXlibSurfaceCreateInfoKHR { s_type: 1_000_004_000, dpy: ptr::with_exposed_provenance_mut(display), window, ..Zero::ZERO };
-                // SAFETY: caller-owned live Display* and Window (NativeSurface contract); stack create-info.
-                Some(unsafe { (x.create)(self.instance, &ci, null(), &mut handle) })
-            }
-            (NativeSurface::Wayland { display, surface }, _, Some(wl)) if display != 0 && surface != 0 => {
-                let ci = VkWaylandSurfaceCreateInfoKHR { s_type: 1_000_006_000, display: ptr::with_exposed_provenance_mut(display), surface: ptr::with_exposed_provenance_mut(surface), ..Zero::ZERO };
-                // SAFETY: caller-owned live wl_display* and wl_surface* (NativeSurface contract); stack create-info.
-                Some(unsafe { (wl.create)(self.instance, &ci, null(), &mut handle) })
-            }
-            _ => None,
-        };
-        vk("vkCreate*SurfaceKHR", created.ok_or(FfiError::Backend("null or unsupported native surface"))?)?;
-        self.swapchain = Some(Swapchain { surface: handle, requested: [width, height], transparent, ..Swapchain::default() });
-        let mut supported = 0u32;
-        // SAFETY: live physical device, queue family index and surface; valid out-pointer.
-        let r = unsafe { (wsi.surface_support)(self.phys, self.family, handle, &mut supported) };
-        let built = if r != VK_SUCCESS || supported == 0 { Err(FfiError::Backend("queue family cannot present to this surface")) } else { self.rebuild_swapchain() };
-        if built.is_err() { self.detach_surface(); }
-        built
+        self.attach_surface_source(VulkanSurfaceSource::Native(surface), width, height, transparent)
+    }
+
+    /// Attaches a `VK_KHR_xcb_surface` from a caller-owned `xcb_connection_t*` and `xcb_window_t`.
+    pub fn attach_xcb_surface(&mut self, connection: usize, window: u32, width: u32, height: u32) -> Result<(), FfiError> {
+        self.attach_xcb_surface_with_alpha(connection, window, width, height, false)
+    }
+
+    /// Like [`Self::attach_xcb_surface`], selecting transparent `composite_alpha` when `transparent` is `true`.
+    pub fn attach_xcb_surface_with_alpha(&mut self, connection: usize, window: u32, width: u32, height: u32, transparent: bool) -> Result<(), FfiError> {
+        if width == 0 || height == 0 { return Err(FfiError::InvalidDimensions { width, height }); }
+        self.attach_surface_source(VulkanSurfaceSource::Xcb { connection, window }, width, height, transparent)
     }
 
     /// Toggles transparent swapchain compositing on an attached surface (rebuilds on next frame).
@@ -2033,7 +2427,7 @@ impl VulkanDevice {
         // SAFETY: both handles belong to this device / instance, are idle, and are destroyed once (swapchain first).
         unsafe {
             if s.handle != 0 { (sc.destroy_swapchain)(self.device, s.handle, null()); }
-            (wsi.destroy_surface)(self.instance, s.surface, null());
+            if s.surface != 0 { (wsi.destroy_surface)(self.instance, s.surface, null()); }
         }
     }
 
@@ -2049,9 +2443,14 @@ impl VulkanDevice {
     }
 
     fn release_swapchain_images(&self, f: &VkDeviceFns, sc: &VkSwapchainFns, s: &mut Swapchain) {
+        let mut cache = self.rp_cache.borrow_mut();
         // SAFETY: views and semaphores belong to this device, are idle (callers wait idle), and are destroyed once.
         unsafe {
-            for (_, view, sem) in s.images.drain(..) { (f.destroy_image_view)(self.device, view, null()); if sem != 0 { (sc.destroy_semaphore)(self.device, sem, null()); } }
+            for (_, view, sem) in s.images.drain(..) {
+                cache.destroy_view_fbs(self.device, f, view);
+                (f.destroy_image_view)(self.device, view, null());
+                if sem != 0 { (sc.destroy_semaphore)(self.device, sem, null()); }
+            }
             for a in s.acquire { if a != 0 { (sc.destroy_semaphore)(self.device, a, null()); } }
         }
         s.acquire = [0; FRAMES_IN_FLIGHT];
@@ -2062,6 +2461,34 @@ impl VulkanDevice {
         // SAFETY: stack create-info (VkSemaphoreCreateInfo has the fence create-info layout); valid out-pointer.
         vk("vkCreateSemaphore", unsafe { (sc.create_semaphore)(self.device, &VkFenceCreateInfo { s_type: 9, ..Zero::ZERO }, null(), &mut sem) })?;
         Ok(sem)
+    }
+
+    /// Destroys the lost swapchain and `VkSurfaceKHR` (in Vulkan spec order) and recreates a fresh
+    /// `VkSurfaceKHR` from the retained native window handle without tearing down [`VulkanDevice`].
+    fn recreate_surface(&self, f: &VkDeviceFns, wsi: &VkSurfaceFns, sc: &VkSwapchainFns, s: &mut Swapchain) -> Result<(), FfiError> {
+        // SAFETY: live device; drains presentation before destroying swapchain and surface.
+        vk("vkDeviceWaitIdle", unsafe { (f.device_wait_idle)(self.device) })?;
+        self.release_swapchain_images(f, sc, s);
+        let old_sc = core::mem::take(&mut s.handle);
+        let old_surf = core::mem::take(&mut s.surface);
+        // SAFETY: swapchain is destroyed before its surface (VUID-vkDestroySurfaceKHR-surface-01266).
+        unsafe {
+            if old_sc != 0 { (sc.destroy_swapchain)(self.device, old_sc, null()); }
+            if old_surf != 0 { (wsi.destroy_surface)(self.instance, old_surf, null()); }
+        }
+        let source = s.source.ok_or(FfiError::Backend("missing native surface handle for recovery"))?;
+        let new_surface = self.create_vk_surface(source)?;
+        let mut supported = 0u32;
+        // SAFETY: live physical device, queue family, and newly created surface; valid out-pointer.
+        let r = unsafe { (wsi.surface_support)(self.phys, self.family, new_surface, &mut supported) };
+        if r != VK_SUCCESS || supported == 0 {
+            // SAFETY: fresh surface has no child swapchain; destroy on validation failure.
+            unsafe { (wsi.destroy_surface)(self.instance, new_surface, null()) };
+            return Err(if r != VK_SUCCESS { FfiError::Vulkan { call: "vkGetPhysicalDeviceSurfaceSupportKHR", result: r } } else { FfiError::Backend("queue family cannot present to recreated surface") });
+        }
+        s.surface = new_surface;
+        s.surface_lost = false;
+        Ok(())
     }
 
     fn rebuild_swapchain(&mut self) -> Result<(), FfiError> {
@@ -2086,41 +2513,60 @@ impl VulkanDevice {
     /// Recreates the swapchain from the surface capabilities: UNORM BGRA/RGBA when offered, MAILBOX else
     /// FIFO, the window's extent (or `requested`). A zero extent (minimised) leaves no swapchain. Images are
     /// not clipped: a partial present keeps every pixel it does not redraw, covered or not.
+    /// Automatically recovers once from `VK_ERROR_SURFACE_LOST_KHR` by recreating `VkSurfaceKHR`.
     fn build_swapchain(&self, wsi: &VkSurfaceFns, sc: &VkSwapchainFns, s: &mut Swapchain) -> Result<(), FfiError> {
         let (f, _) = self.fns()?;
-        // SAFETY: live device; drains presentation before the views and semaphores are destroyed.
-        vk("vkDeviceWaitIdle", unsafe { (f.device_wait_idle)(self.device) })?;
-        self.release_swapchain_images(&f, sc, s);
-        let (caps, extent) = self.surface_extent(wsi, s)?;
-        // SAFETY: count query, then a fill of exactly `n` slots (`query_vec` contract), on the live surface.
-        let (formats, modes) = unsafe { (query_vec(|n, p| (wsi.surface_formats)(self.phys, s.surface, n, p)), query_vec(|n, p| (wsi.present_modes)(self.phys, s.surface, n, p))) };
-        let fmt = formats.iter().find(|f| matches!(f.format, 44 | 37) && f.color_space == 0).or(formats.first()).copied().ok_or(FfiError::Backend("surface reports no formats"))?;
-        let old = core::mem::take(&mut s.handle);
-        (s.dirty, s.extent) = (false, extent);
-        let mut handle = 0;
-        let composite_alpha = pick_composite_alpha(caps.supported_composite_alpha, s.transparent);
-        let r = if extent.contains(&0) { VK_SUCCESS } else {
-            let ci = VkSwapchainCreateInfoKHR { s_type: 1_000_001_000, surface: s.surface, min_image_count: (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count }),
-                image_format: fmt.format, image_color_space: fmt.color_space, image_extent: VkExtent2D { width: extent[0], height: extent[1] }, image_array_layers: 1, image_usage: 0x10 | (caps.supported_usage_flags & 0x2),
-                pre_transform: caps.current_transform, composite_alpha,
-                present_mode: if modes.contains(&1) { 1 } else { 2 }, clipped: 0, old_swapchain: old, ..Zero::ZERO };
-            // SAFETY: stack create-info naming the live surface and the retired swapchain; valid out-pointer.
-            unsafe { (sc.create_swapchain)(self.device, &ci, null(), &mut handle) }
-        };
-        // SAFETY: the retired swapchain is idle (device waited) and destroyed once.
-        if old != 0 { unsafe { (sc.destroy_swapchain)(self.device, old, null()) }; }
-        vk("vkCreateSwapchainKHR", r)?;
-        if handle == 0 { return Ok(()); }
-        (s.handle, s.format, s.srgb_hw, s.copy_dst, s.composite_alpha, s.rebuilds) = (handle, fmt.format, matches!(fmt.format, 43 | 50), caps.supported_usage_flags & 0x2 != 0, composite_alpha, s.rebuilds + 1);
-        for a in &mut s.acquire { *a = self.semaphore(sc)?; }
-        // SAFETY: count query, then a fill of exactly `n` slots (`query_vec` contract), on the new swapchain.
-        for image in query_vec(|n, p| unsafe { (sc.swapchain_images)(self.device, handle, n, p) }) {
-            let view = self.image_view(&f, image, fmt.format)?;
-            s.images.push((image, view, 0));
-            let done = self.semaphore(sc)?;
-            if let Some(last) = s.images.last_mut() { last.2 = done; }
+        for attempt in 0..2 {
+            if s.surface_lost || s.surface == 0 {
+                self.recreate_surface(&f, wsi, sc, s)?;
+            } else {
+                // SAFETY: live device; drains presentation before the views and semaphores are destroyed.
+                vk("vkDeviceWaitIdle", unsafe { (f.device_wait_idle)(self.device) })?;
+                self.release_swapchain_images(&f, sc, s);
+            }
+            let (caps, extent) = match self.surface_extent(wsi, s) {
+                Ok(v) => v,
+                Err(FfiError::Vulkan { result: VK_ERROR_SURFACE_LOST_KHR, .. }) if attempt == 0 => {
+                    s.surface_lost = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // SAFETY: count query, then a fill of exactly `n` slots (`query_vec` contract), on the live surface.
+            let (formats, modes) = unsafe { (query_vec(|n, p| (wsi.surface_formats)(self.phys, s.surface, n, p)), query_vec(|n, p| (wsi.present_modes)(self.phys, s.surface, n, p))) };
+            let fmt = formats.iter().find(|f| matches!(f.format, 44 | 37) && f.color_space == 0).or(formats.first()).copied().ok_or(FfiError::Backend("surface reports no formats"))?;
+            let old = core::mem::take(&mut s.handle);
+            (s.dirty, s.extent) = (false, extent);
+            let mut handle = 0;
+            let composite_alpha = pick_composite_alpha(caps.supported_composite_alpha, s.transparent);
+            let r = if extent.contains(&0) { VK_SUCCESS } else {
+                let ci = VkSwapchainCreateInfoKHR { s_type: 1_000_001_000, surface: s.surface, min_image_count: (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count }),
+                    image_format: fmt.format, image_color_space: fmt.color_space, image_extent: VkExtent2D { width: extent[0], height: extent[1] }, image_array_layers: 1, image_usage: 0x10 | (caps.supported_usage_flags & 0x2),
+                    pre_transform: caps.current_transform, composite_alpha,
+                    present_mode: if modes.contains(&1) { 1 } else { 2 }, clipped: 0, old_swapchain: old, ..Zero::ZERO };
+                // SAFETY: stack create-info naming the live surface and the retired swapchain; valid out-pointer.
+                unsafe { (sc.create_swapchain)(self.device, &ci, null(), &mut handle) }
+            };
+            // SAFETY: the retired swapchain is idle (device waited) and destroyed once.
+            if old != 0 { unsafe { (sc.destroy_swapchain)(self.device, old, null()) }; }
+            if r == VK_ERROR_SURFACE_LOST_KHR && attempt == 0 {
+                s.surface_lost = true;
+                continue;
+            }
+            vk("vkCreateSwapchainKHR", r)?;
+            if handle == 0 { return Ok(()); }
+            (s.handle, s.format, s.srgb_hw, s.copy_dst, s.composite_alpha, s.rebuilds) = (handle, fmt.format, matches!(fmt.format, 43 | 50), caps.supported_usage_flags & 0x2 != 0, composite_alpha, s.rebuilds + 1);
+            for a in &mut s.acquire { *a = self.semaphore(sc)?; }
+            // SAFETY: count query, then a fill of exactly `n` slots (`query_vec` contract), on the new swapchain.
+            for image in query_vec(|n, p| unsafe { (sc.swapchain_images)(self.device, handle, n, p) }) {
+                let view = self.image_view(&f, image, fmt.format)?;
+                s.images.push((image, view, 0));
+                let done = self.semaphore(sc)?;
+                if let Some(last) = s.images.last_mut() { last.2 = done; }
+            }
+            return Ok(());
         }
-        Ok(())
+        Err(FfiError::Vulkan { call: "vkCreateSwapchainKHR", result: VK_ERROR_SURFACE_LOST_KHR })
     }
 
     fn queue_present(&mut self, index: u32, wait: VkHandle) -> Result<(), FfiError> {
@@ -2130,7 +2576,8 @@ impl VulkanDevice {
         let r = unsafe { (sc.queue_present)(self.queue, &info) };
         match r {
             VK_SUCCESS | VK_SUBOPTIMAL_KHR => { s.presents += 1; s.recheck |= r == VK_SUBOPTIMAL_KHR; Ok(()) }
-            VK_ERROR_OUT_OF_DATE_KHR | VK_ERROR_SURFACE_LOST_KHR => { s.dirty = true; Ok(()) }
+            VK_ERROR_SURFACE_LOST_KHR => { s.surface_lost = true; s.dirty = true; Ok(()) }
+            VK_ERROR_OUT_OF_DATE_KHR => { s.dirty = true; Ok(()) }
             r => Err(FfiError::Vulkan { call: "vkQueuePresentKHR", result: r }),
         }
     }
@@ -2208,6 +2655,7 @@ impl Drop for VulkanDevice {
             for img in core::mem::take(&mut self.atlases).into_iter().map(|a| a.1).chain(core::mem::take(&mut self.graveyard).into_iter().map(|g| g.1)) { self.destroy_image(&f, img); }
             if let Some((_, img)) = self.target.take() { self.destroy_image(&f, img); }
             if let Some((_, img)) = self.grown_from.take() { self.destroy_image(&f, img); }
+            self.rp_cache.borrow_mut().destroy_all(d, &f);
             // SAFETY: spare blocks back no image (in-use pooled images freed theirs above); each is freed once.
             for m in core::mem::take(&mut self.recycled.spare) { unsafe { (f.free_memory)(d, m, null()) }; }
             self.destroy_staging(&f);
@@ -2227,12 +2675,36 @@ impl Drop for VulkanDevice {
     }
 }
 
-/// Records MORF commands into a Vulkan command buffer: dynamic rendering into the target,
+#[cfg(target_os = "linux")]
+fn xlib_display_to_xcb_connection(display: usize) -> Result<*mut c_void, FfiError> {
+    // SAFETY: loads system libX11-xcb with RTLD_NOW | RTLD_LOCAL to query `XGetXCBConnection` for a live `Display*`.
+    let lib = unsafe { dlopen(c"libX11-xcb.so.1".as_ptr(), DLOPEN_RTLD_NOW_LOCAL) };
+    if lib.is_null() { return Err(FfiError::Backend("libX11-xcb.so.1 unavailable for VK_KHR_xcb_surface fallback")); }
+    // SAFETY: `lib` is a live dlopen handle; constant symbol name.
+    let sym = unsafe { dlsym(lib, c"XGetXCBConnection".as_ptr()) };
+    if sym.is_null() {
+        // SAFETY: `lib` came from dlopen above and is closed once.
+        unsafe { let _ = dlclose(lib); }
+        return Err(FfiError::Backend("XGetXCBConnection missing"));
+    }
+    // SAFETY: `XGetXCBConnection` takes `Display*` and returns its owned `xcb_connection_t*`.
+    let conn = unsafe {
+        let f: unsafe extern "C" fn(*mut c_void) -> *mut c_void = core::mem::transmute(sym);
+        f(ptr::with_exposed_provenance_mut(display))
+    };
+    // SAFETY: `lib` refcount balances the `dlopen` above; `conn` is owned by the caller's live `Display*`.
+    unsafe { let _ = dlclose(lib); }
+    if conn.is_null() { Err(FfiError::Backend("XGetXCBConnection returned null")) } else { Ok(conn) }
+}
+
+/// Records MORF commands into a Vulkan command buffer: Vulkan 1.1 `VkRenderPass` into the target,
 /// ring uploads into the mapped staging buffer, and atlas rects via `vkCmdCopyBufferToImage`.
 #[derive(Debug)]
 pub struct VulkanFfiExecutor<'a> {
-    cmd: VkCommandBuffer, fns: &'a VkCmdFns, pipelines: &'a [VkPipeline], blend_pipes: &'a [(Option<u32>, crate::BlendMode, VkPipeline, VkPipeline)], bindings: VulkanBindings, staging: VulkanStaging,
-    atlases: &'a [(AtlasTextureDesc, VulkanImage)], target: VulkanTarget, atlas_cursor: usize, pass_extent: [u32; 2], in_pass: bool, bound: bool,
+    cmd: VkCommandBuffer, fns: &'a VkCmdFns, rp: Option<RenderPassCtx<'a>>,
+    pipelines: &'a [VkPipeline], blend_pipes: &'a [(Option<u32>, crate::BlendMode, VkPipeline, VkPipeline)], bindings: VulkanBindings, staging: VulkanStaging,
+    atlases: &'a [(AtlasTextureDesc, VulkanImage)], target: VulkanTarget, target_format: u32, target_fb_extent: [u32; 2], blur_extent: [u32; 2],
+    atlas_cursor: usize, pass_extent: [u32; 2], in_pass: bool, bound: bool,
     /// Currently bound pipeline in `cmd`, active quad/shader pipeline, optional 2nd-pass Multiply pipeline, and whether `bindings.set` is bound.
     cur_pipe: VkPipeline, active_pipe: VkPipeline, multiply_pass2: VkPipeline, set_bound: bool,
     /// Active target origin in viewport pixels (`[0, 0]` on main target, `[lx, ly]` inside a nested layer).
@@ -2254,7 +2726,10 @@ impl<'a> VulkanFfiExecutor<'a> {
     /// for this frame; atlas images must rest in `SHADER_READ_ONLY_OPTIMAL` and the target in
     /// `COLOR_ATTACHMENT_OPTIMAL`.
     #[must_use] pub unsafe fn new(cmd: VkCommandBuffer, fns: &'a VkCmdFns, pipelines: &'a [VkPipeline], bindings: VulkanBindings, staging: VulkanStaging, atlases: &'a [(AtlasTextureDesc, VulkanImage)], target: VulkanTarget) -> Self {
-        Self { cmd, fns, pipelines, blend_pipes: &[], bindings, staging, atlases, target, atlas_cursor: staging.atlas_offset, pass_extent: [0; 2], in_pass: false, bound: false, cur_pipe: 0, active_pipe: 0, multiply_pass2: 0, set_bound: false, origin: [0; 2], scissor: Zero::ZERO, stroke: None, glyph_bake: None, layers: Vec::new(), vfx: None, clear_tiles: &[] }
+        Self { cmd, fns, rp: None, pipelines, blend_pipes: &[], bindings, staging, atlases, target, target_format: TARGET_FORMAT, target_fb_extent: target.extent, blur_extent: [0; 2], atlas_cursor: staging.atlas_offset, pass_extent: [0; 2], in_pass: false, bound: false, cur_pipe: 0, active_pipe: 0, multiply_pass2: 0, set_bound: false, origin: [0; 2], scissor: Zero::ZERO, stroke: None, glyph_bake: None, layers: Vec::new(), vfx: None, clear_tiles: &[] }
+    }
+    fn set_render_pass(&mut self, rp: RenderPassCtx<'a>, target_format: u32, target_fb_extent: [u32; 2], blur_extent: [u32; 2]) {
+        (self.rp, self.target_format, self.target_fb_extent, self.blur_extent) = (Some(rp), target_format, target_fb_extent, blur_extent);
     }
     pub fn set_blend_pipes(&mut self, blend_pipes: &'a [(Option<u32>, crate::BlendMode, VkPipeline, VkPipeline)]) { self.blend_pipes = blend_pipes; }
     pub fn set_clear_tiles(&mut self, tiles: &'a [[u32; 4]]) { self.clear_tiles = tiles; }
@@ -2273,10 +2748,32 @@ impl<'a> VulkanFfiExecutor<'a> {
     /// must rest in `SHADER_READ_ONLY_OPTIMAL`, cover the stroke window, and be bound at quad binding 4.
     pub unsafe fn set_stroke(&mut self, stroke: VulkanStroke) { self.stroke = Some(stroke); }
 
+    #[allow(clippy::too_many_arguments)]
+    fn begin_pass_raw(&self, view: VkHandle, format: u32, fb_extent: [u32; 2], area: VkRect2D, load_op: u32, clear_color: [f32; 4]) -> Result<(), FfiError> {
+        if let Some(rp) = self.rp {
+            rp.begin(self.cmd, view, format, fb_extent, area, load_op, clear_color)
+        } else {
+            let att = VkRenderingAttachmentInfo { s_type: 1_000_044_001, image_view: view, image_layout: L_COLOR, load_op, store_op: 0, clear_value: clear_color, ..Zero::ZERO };
+            let info = VkRenderingInfo { s_type: 1_000_044_000, render_area: area, layer_count: 1, color_attachment_count: 1, p_color_attachments: &att, ..Zero::ZERO };
+            // SAFETY: mock/external `VkCmdFns` table without `RenderPassCtx`; stack structs outlive the call.
+            unsafe { (self.fns.cmd_begin_rendering)(self.cmd, &info) };
+            Ok(())
+        }
+    }
+
+    fn end_pass_raw(&self) {
+        if let Some(rp) = self.rp {
+            rp.end(self.cmd);
+        } else {
+            // SAFETY: mock/external `VkCmdFns` table without `RenderPassCtx`.
+            unsafe { (self.fns.cmd_end_rendering)(self.cmd) };
+        }
+    }
+
     /// Binds `pipe` with the frame's descriptor set (once per layout switch) and 16-byte push constants.
     fn bind_raw(&mut self, pipe: VkPipeline, push: [u32; 4]) {
         let b = self.bindings;
-        // SAFETY: recording buffer inside dynamic rendering; pipeline and set use the quad layout; the push
+        // SAFETY: recording buffer inside an active render pass; pipeline and set use the quad layout; the push
         // range matches the layout's 16-byte vertex+fragment range.
         unsafe {
             if self.cur_pipe != pipe { (self.fns.cmd_bind_pipeline)(self.cmd, 0, pipe); self.cur_pipe = pipe; }
@@ -2292,17 +2789,17 @@ impl<'a> VulkanFfiExecutor<'a> {
     }
 
     fn reopen_parent_pass(&mut self, parent: fx::SavedTarget) -> Result<(), FfiError> {
-        let att = VkRenderingAttachmentInfo { s_type: 1_000_044_001, image_view: parent.target.view, image_layout: L_COLOR, load_op: 0, store_op: 0, ..Zero::ZERO };
         let full = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: parent.pass_extent[0], height: parent.pass_extent[1] } };
-        let info = VkRenderingInfo { s_type: 1_000_044_000, render_area: full, layer_count: 1, color_attachment_count: 1, p_color_attachments: &att, ..Zero::ZERO };
         let vp = VkViewport { x: 0.0, y: 0.0, width: parent.pass_extent[0] as f32, height: parent.pass_extent[1] as f32, min_depth: 0.0, max_depth: 1.0 };
-        // SAFETY: recording buffer; parent target is back in COLOR_ATTACHMENT_OPTIMAL.
+        self.begin_pass_raw(parent.target.view, parent.format, parent.fb_extent, full, 0, [0.0; 4])?;
+        // SAFETY: recording buffer inside the reopened render pass; parent target is in COLOR_ATTACHMENT_OPTIMAL.
         unsafe {
-            (self.fns.cmd_begin_rendering)(self.cmd, &info);
             (self.fns.cmd_set_viewport)(self.cmd, 0, 1, &vp);
             (self.fns.cmd_set_scissor)(self.cmd, 0, 1, &parent.scissor);
         }
         self.target = parent.target;
+        self.target_format = parent.format;
+        self.target_fb_extent = parent.fb_extent;
         self.pass_extent = parent.pass_extent;
         self.origin = parent.origin;
         self.scissor = parent.scissor;
@@ -2325,23 +2822,22 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
             image_barrier(self.fns, self.cmd, atlas.image, [L_SHADER_READ, L_COLOR], [A_SHADER_READ, A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
             let area = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: side, height: side } };
             let vp = VkViewport { x: 0.0, y: 0.0, width: side as f32, height: side as f32, min_depth: 0.0, max_depth: 1.0 };
-            let att = VkRenderingAttachmentInfo { s_type: 1_000_044_001, image_view: atlas.view, image_layout: L_COLOR, load_op: u32::from(clear), store_op: 0, ..Zero::ZERO };
-            let info = VkRenderingInfo { s_type: 1_000_044_000, render_area: area, layer_count: 1, color_attachment_count: 1, p_color_attachments: &att, ..Zero::ZERO };
-            // SAFETY: recording buffer outside any render pass; `atlas` is in COLOR_ATTACHMENT_OPTIMAL (`set_glyph_bake` contract).
-            unsafe { (self.fns.cmd_begin_rendering)(self.cmd, &info); (self.fns.cmd_set_viewport)(self.cmd, 0, 1, &vp); (self.fns.cmd_set_scissor)(self.cmd, 0, 1, &area); }
+            self.begin_pass_raw(atlas.view, 76, [side, side], area, u32::from(clear), [0.0; 4])?;
+            // SAFETY: recording buffer inside the glyph-atlas render pass.
+            unsafe { (self.fns.cmd_set_viewport)(self.cmd, 0, 1, &vp); (self.fns.cmd_set_scissor)(self.cmd, 0, 1, &area); }
             self.bind_raw(pipe, [(side as f32).to_bits(), (side as f32).to_bits(), (-1.0f32).to_bits(), 0]);
-            // SAFETY: recording buffer inside glyph-atlas dynamic rendering with `pipe` and quad set bound.
-            unsafe { (self.fns.cmd_draw)(self.cmd, 6, count, 0, first); (self.fns.cmd_end_rendering)(self.cmd); }
+            // SAFETY: recording buffer inside glyph-atlas render pass with `pipe` and quad set bound.
+            unsafe { (self.fns.cmd_draw)(self.cmd, 6, count, 0, first); }
+            self.end_pass_raw();
             image_barrier(self.fns, self.cmd, atlas.image, [L_COLOR, L_SHADER_READ], [A_COLOR_WRITE, A_SHADER_READ], [S_COLOR_OUT, S_FRAGMENT]);
             self.cur_pipe = 0;
         }
         image_barrier(self.fns, self.cmd, self.target.image, [L_COLOR, L_COLOR], [A_COLOR_WRITE, A_COLOR_READ | A_COLOR_WRITE], [S_COLOR_OUT, S_COLOR_OUT]);
-        let att = VkRenderingAttachmentInfo { s_type: 1_000_044_001, image_view: self.target.view, image_layout: L_COLOR, load_op: u32::from(desc.clear_color.is_some()), store_op: 0, clear_value: desc.clear_color.unwrap_or([0.0; 4]), ..Zero::ZERO };
         let render_area = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: desc.width, height: desc.height } };
-        let info = VkRenderingInfo { s_type: 1_000_044_000, render_area, layer_count: 1, color_attachment_count: 1, p_color_attachments: &att, ..Zero::ZERO };
         let vp = VkViewport { x: 0.0, y: 0.0, width: desc.width as f32, height: desc.height as f32, min_depth: 0.0, max_depth: 1.0 };
-        // SAFETY: recording buffer (constructor contract); stack rendering info and viewport.
-        unsafe { (self.fns.cmd_begin_rendering)(self.cmd, &info); (self.fns.cmd_set_viewport)(self.cmd, 0, 1, &vp); }
+        self.begin_pass_raw(self.target.view, self.target_format, self.target_fb_extent, render_area, u32::from(desc.clear_color.is_some()), desc.clear_color.unwrap_or([0.0; 4]))?;
+        // SAFETY: recording buffer (constructor contract) inside active render pass; stack viewport.
+        unsafe { (self.fns.cmd_set_viewport)(self.cmd, 0, 1, &vp); }
         if desc.clear_color.is_none() && !self.clear_tiles.is_empty() {
             let clear_att = VkClearAttachment { aspect_mask: 1, color_attachment: 0, clear_value: [0.0; 4] };
             let mut rects = [VkClearRect::ZERO; 16];
@@ -2360,7 +2856,7 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
                 }
             }
             if n > 0 {
-                // SAFETY: recording buffer inside dynamic rendering with 1 color attachment; every rect is clamped
+                // SAFETY: recording buffer inside render pass with 1 color attachment; every rect is clamped
                 // inside `[0..desc.width, 0..desc.height]` with `base_array_layer = 0, layer_count = 1`.
                 unsafe { (self.fns.cmd_clear_attachments)(self.cmd, 1, &clear_att, n as u32, rects.as_ptr()) };
             }
@@ -2442,36 +2938,40 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
         let [x0, y0, x1, y1] = stroke.window;
         if x0 >= x1 || y0 >= y1 || x1 > pw || y1 > ph || st.scratch.image == 0 { return Err(FfiError::InvalidDimensions { width: x1.saturating_sub(x0), height: y1.saturating_sub(y0) }); }
         let (c, cmd, target, scratch, ww, wh) = (self.fns, self.cmd, self.target, st.scratch, x1 - x0, y1 - y0);
-        // SAFETY: recording buffer inside dynamic rendering.
-        unsafe { (c.cmd_end_rendering)(cmd) };
+        let blur_ext = [self.blur_extent[0].max(ww), self.blur_extent[1].max(wh)];
+        self.end_pass_raw();
         image_barrier(c, cmd, scratch.image, [L_UNDEFINED, L_COLOR], [A_SHADER_READ, A_COLOR_WRITE], [S_FRAGMENT, S_COLOR_OUT]);
-        let (area, att) = (VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: ww, height: wh } }, VkRenderingAttachmentInfo { s_type: 1_000_044_001, image_view: scratch.view, image_layout: L_COLOR, load_op: 1, store_op: 0, clear_value: [0.0; 4], ..Zero::ZERO });
-        let (info, vp) = (VkRenderingInfo { s_type: 1_000_044_000, render_area: area, layer_count: 1, color_attachment_count: 1, p_color_attachments: &att, ..Zero::ZERO }, VkViewport { x: 0.0, y: 0.0, width: ww as f32, height: wh as f32, min_depth: 0.0, max_depth: 1.0 });
-        // SAFETY: recording buffer; scratch in COLOR_ATTACHMENT_OPTIMAL covers `ww` x `wh`.
-        unsafe { (c.cmd_begin_rendering)(cmd, &info); (c.cmd_set_viewport)(cmd, 0, 1, &vp); (c.cmd_set_scissor)(cmd, 0, 1, &area); }
+        let area = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: ww, height: wh } };
+        let vp = VkViewport { x: 0.0, y: 0.0, width: ww as f32, height: wh as f32, min_depth: 0.0, max_depth: 1.0 };
+        self.begin_pass_raw(scratch.view, TARGET_FORMAT, blur_ext, area, 1, [0.0; 4])?;
+        // SAFETY: recording buffer inside scratch render pass; scratch covers `ww` x `wh`.
+        unsafe { (c.cmd_set_viewport)(cmd, 0, 1, &vp); (c.cmd_set_scissor)(cmd, 0, 1, &area); }
         self.bind_raw(st.cov, [(ww as f32).to_bits(), (wh as f32).to_bits(), stroke.prim, 1]);
-        // SAFETY: recording buffer inside scratch dynamic rendering with `st.cov` bound.
-        unsafe { (c.cmd_draw)(cmd, 6, stroke.segs, 0, 0); (c.cmd_end_rendering)(cmd); }
+        // SAFETY: recording buffer inside scratch render pass with `st.cov` bound.
+        unsafe { (c.cmd_draw)(cmd, 6, stroke.segs, 0, 0); }
+        self.end_pass_raw();
         image_barrier(c, cmd, scratch.image, [L_COLOR, L_SHADER_READ], [A_COLOR_WRITE, A_SHADER_READ], [S_COLOR_OUT, S_FRAGMENT]);
-        let (full, att) = (VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: pw, height: ph } }, VkRenderingAttachmentInfo { s_type: 1_000_044_001, image_view: target.view, image_layout: L_COLOR, load_op: 0, store_op: 0, ..Zero::ZERO });
-        let (info, vp) = (VkRenderingInfo { s_type: 1_000_044_000, render_area: full, layer_count: 1, color_attachment_count: 1, p_color_attachments: &att, ..Zero::ZERO }, VkViewport { x: 0.0, y: 0.0, width: pw as f32, height: ph as f32, min_depth: 0.0, max_depth: 1.0 });
+        let full = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: pw, height: ph } };
+        let vp = VkViewport { x: 0.0, y: 0.0, width: pw as f32, height: ph as f32, min_depth: 0.0, max_depth: 1.0 };
+        self.begin_pass_raw(target.view, self.target_format, self.target_fb_extent, full, 0, [0.0; 4])?;
         // SAFETY: target rests in COLOR_ATTACHMENT_OPTIMAL; stack structs outlive the calls.
-        unsafe { (c.cmd_begin_rendering)(cmd, &info); (c.cmd_set_viewport)(cmd, 0, 1, &vp); (c.cmd_set_scissor)(cmd, 0, 1, &self.scissor); }
+        unsafe { (c.cmd_set_viewport)(cmd, 0, 1, &vp); (c.cmd_set_scissor)(cmd, 0, 1, &self.scissor); }
         self.bind_raw(st.direct, [(pw as f32).to_bits(), (ph as f32).to_bits(), stroke.prim, 2]);
-        // SAFETY: recording buffer inside target dynamic rendering with `st.direct` bound.
+        // SAFETY: recording buffer inside target render pass with `st.direct` bound.
         unsafe { (c.cmd_draw)(cmd, 6, 1, 0, 0) };
         Ok(())
     }
     fn backdrop_blur(&mut self, barrier: BackdropBarrier) -> Result<(), FfiError> {
         if !self.in_pass { return Err(FfiError::CommandOutsideRenderPass("BackdropBlur")); }
         if !self.bound { return Err(FfiError::NoPipelineBound); }
-        let parent = fx::SavedTarget { target: self.target, pass_extent: self.pass_extent, origin: self.origin, scissor: self.scissor };
+        let parent = fx::SavedTarget { target: self.target, format: self.target_format, fb_extent: self.target_fb_extent, pass_extent: self.pass_extent, origin: self.origin, scissor: self.scissor };
         let (c, cmd) = (self.fns, self.cmd);
-        let vfx = self.vfx.as_mut().ok_or(FfiError::Backend("backdrop effect without VulkanFx"))?;
-        let bd = *vfx.fx.backdrops.iter().find(|b| b.prim == barrier.prim).ok_or(FfiError::Backend("missing GpuBackdrop for barrier"))?;
-        // SAFETY: recording buffer inside dynamic rendering.
-        unsafe { (c.cmd_end_rendering)(cmd) };
-        vfx.backdrop_effect(c, cmd, bd, parent)?;
+        let bd = {
+            let vfx = self.vfx.as_ref().ok_or(FfiError::Backend("backdrop effect without VulkanFx"))?;
+            *vfx.fx.backdrops.iter().find(|b| b.prim == barrier.prim).ok_or(FfiError::Backend("missing GpuBackdrop for barrier"))?
+        };
+        self.end_pass_raw();
+        self.vfx.as_mut().ok_or(FfiError::Backend("backdrop effect without VulkanFx"))?.backdrop_effect(c, cmd, bd, parent)?;
         self.reopen_parent_pass(parent)
     }
     fn bind_shader(&mut self, slot: Option<u32>, blend: crate::BlendMode) -> Result<(), FfiError> {
@@ -2484,15 +2984,18 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
     }
     fn push_layer(&mut self, layer_id: u32) -> Result<(), FfiError> {
         if !self.in_pass { return Err(FfiError::CommandOutsideRenderPass("PushLayer")); }
-        let parent = fx::SavedTarget { target: self.target, pass_extent: self.pass_extent, origin: self.origin, scissor: self.scissor };
+        let parent = fx::SavedTarget { target: self.target, format: self.target_format, fb_extent: self.target_fb_extent, pass_extent: self.pass_extent, origin: self.origin, scissor: self.scissor };
         let (c, cmd) = (self.fns, self.cmd);
-        let vfx = self.vfx.as_mut().ok_or(FfiError::Backend("PushLayer without VulkanFx"))?;
-        let layer = *vfx.fx.layers.get(layer_id as usize).ok_or(FfiError::Backend("layer index out of range"))?;
-        // SAFETY: recording buffer inside dynamic rendering.
-        unsafe { (c.cmd_end_rendering)(cmd) };
-        let (pool_idx, target) = vfx.push_layer(c, cmd, layer)?;
+        let layer = {
+            let vfx = self.vfx.as_ref().ok_or(FfiError::Backend("PushLayer without VulkanFx"))?;
+            *vfx.fx.layers.get(layer_id as usize).ok_or(FfiError::Backend("layer index out of range"))?
+        };
+        self.end_pass_raw();
+        let (pool_idx, target, fb_extent) = self.vfx.as_mut().ok_or(FfiError::Backend("PushLayer without VulkanFx"))?.push_layer(c, cmd, layer)?;
         self.layers.push((pool_idx, layer, parent));
         self.target = target;
+        self.target_format = TARGET_FORMAT;
+        self.target_fb_extent = fb_extent;
         self.pass_extent = target.extent;
         self.origin = [layer.rect[0], layer.rect[1]];
         self.scissor = VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: target.extent[0], height: target.extent[1] } };
@@ -2507,16 +3010,13 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
         if !self.in_pass { return Err(FfiError::CommandOutsideRenderPass("PopLayer")); }
         let (pool_idx, layer, parent) = self.layers.pop().ok_or(FfiError::Backend("PopLayer without matching PushLayer"))?;
         let (c, cmd) = (self.fns, self.cmd);
-        let vfx = self.vfx.as_mut().ok_or(FfiError::Backend("PopLayer without VulkanFx"))?;
-        // SAFETY: recording buffer inside dynamic rendering.
-        unsafe { (c.cmd_end_rendering)(cmd) };
-        vfx.pop_layer(c, cmd, pool_idx, layer, parent)?;
+        self.end_pass_raw();
+        self.vfx.as_mut().ok_or(FfiError::Backend("PopLayer without VulkanFx"))?.pop_layer(c, cmd, pool_idx, layer, parent)?;
         self.reopen_parent_pass(parent)
     }
     fn end_render_pass(&mut self) -> Result<(), FfiError> {
         if !self.in_pass { return Err(FfiError::NoActiveRenderPass); }
-        // SAFETY: recording buffer inside dynamic rendering.
-        unsafe { (self.fns.cmd_end_rendering)(self.cmd) };
+        self.end_pass_raw();
         (self.in_pass, self.bound) = (false, false);
         Ok(())
     }
@@ -2554,7 +3054,9 @@ fn blend_attachment(blend: crate::BlendMode, uncovered: bool) -> VkPipelineColor
 
 #[cfg(test)]
 mod composite_alpha_tests {
-    use super::pick_composite_alpha;
+    use super::*;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
 
     #[test]
     fn pick_composite_alpha_prefers_premultiplied_when_transparent_and_opaque_otherwise() {
@@ -2574,5 +3076,152 @@ mod composite_alpha_tests {
         assert_eq!(pick_composite_alpha(1, true), 1);
         assert_eq!(pick_composite_alpha(0, true), 1);
         assert_eq!(pick_composite_alpha(0, false), 1);
+    }
+
+    #[test]
+    fn syncval_wait_stage_mask_includes_transfer_bit_for_direct_ldr_copy() {
+        // VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT = 0x400, VK_PIPELINE_STAGE_TRANSFER_BIT = 0x1000
+        let direct = swapchain_wait_stage_mask(true);
+        assert_ne!(direct & S_TRANSFER, 0, "direct LDR vkCmdCopyImage must wait on VK_PIPELINE_STAGE_TRANSFER_BIT");
+        assert_ne!(direct & S_COLOR_OUT, 0, "direct mask must also cover VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT");
+        assert_eq!(direct, 0x1400);
+
+        let hdr_post = swapchain_wait_stage_mask(false);
+        assert_eq!(hdr_post, S_COLOR_OUT);
+    }
+
+    #[test]
+    fn surface_lost_and_out_of_date_are_recoverable_never_device_lost() {
+        assert!(is_recoverable_surface_error(VK_ERROR_SURFACE_LOST_KHR));
+        assert!(is_recoverable_surface_error(VK_ERROR_OUT_OF_DATE_KHR));
+        assert!(is_recoverable_surface_error(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR));
+        assert!(!is_recoverable_surface_error(VK_ERROR_DEVICE_LOST));
+        assert!(!is_recoverable_surface_error(-1));
+
+        assert!(!is_fatal_vulkan_error(&FfiError::Vulkan {
+            call: "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+            result: VK_ERROR_SURFACE_LOST_KHR,
+        }));
+        assert!(!is_fatal_vulkan_error(&FfiError::Vulkan {
+            call: "vkAcquireNextImageKHR",
+            result: VK_ERROR_OUT_OF_DATE_KHR,
+        }));
+        assert!(is_fatal_vulkan_error(&FfiError::Vulkan {
+            call: "vkQueueSubmit",
+            result: VK_ERROR_DEVICE_LOST,
+        }));
+        assert!(!is_fatal_vulkan_error(&FfiError::NeedsFullFrame));
+    }
+
+    #[test]
+    fn vk_cmd_fns_load_v11_succeeds_without_vulkan_1_3_dynamic_rendering_symbols() {
+        unsafe extern "system" fn dummy_fn() {}
+        // Mock a strict Vulkan 1.1 driver that returns NULL for vkCmdBeginRendering / vkCmdEndRendering.
+        // SAFETY: dummy function pointer is never invoked; only table resolution is tested.
+        let loaded = unsafe {
+            VkCmdFns::load_v11(|name| {
+                if name == c"vkCmdBeginRendering" || name == c"vkCmdEndRendering" {
+                    None
+                } else {
+                    Some(dummy_fn)
+                }
+            })
+        };
+        assert!(loaded.is_some(), "Vulkan 1.1 device must load without Vulkan 1.3 dynamic rendering entry points");
+
+        // Missing a mandatory Vulkan 1.0/1.1 core command must still fail cleanly.
+        // SAFETY: as above.
+        let missing = unsafe {
+            VkCmdFns::load_v11(|name| if name == c"vkCmdDraw" { None } else { Some(dummy_fn) })
+        };
+        assert!(missing.is_none());
+    }
+
+    #[test]
+    fn pipeline_cache_tmp_paths_are_unique_across_threads_and_calls() {
+        let base = PathBuf::from("/tmp/morf-vk-test/vk-pso-1002-744c.bin");
+        let pid_tag = format!(".tmp.{}.", std::process::id());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let b = base.clone();
+                std::thread::spawn(move || (0..16).map(|_| unique_cache_tmp_path(&b)).collect::<Vec<_>>())
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        for h in handles {
+            for p in h.join().expect("thread") {
+                assert_eq!(p.parent(), base.parent());
+                let name = p.file_name().expect("file_name").to_string_lossy();
+                assert!(name.starts_with("vk-pso-1002-744c.bin.tmp."), "unexpected tmp format: {name}");
+                assert!(name.contains(&pid_tag), "tmp path missing pid: {name}");
+                // Expect `.tmp.<pid>.<tid>.<seq>` suffix (3 dot-separated numeric components after `.tmp.`).
+                let suffix = name.split_once(".tmp.").expect(".tmp. marker").1;
+                let parts: Vec<_> = suffix.split('.').collect();
+                assert_eq!(parts.len(), 3, "expected <pid>.<tid>.<seq>, got {suffix}");
+                assert!(parts.iter().all(|s| s.parse::<u64>().is_ok()), "non-numeric suffix {suffix}");
+                assert!(seen.insert(p), "duplicate pipeline cache temp path generated");
+            }
+        }
+        assert_eq!(seen.len(), 64);
+    }
+
+    #[test]
+    fn vulkan_1_1_renderpass_framebuffer_lifecycle_and_xcb_guards_on_real_gpu() {
+        let Ok(mut dev) = VulkanDevice::new(&AdapterFilter::default()) else {
+            assert!(std::env::var_os("MORF_REQUIRE_GPU").is_none(), "MORF_REQUIRE_GPU=1 set but no Vulkan 1.1+ adapter");
+            return;
+        };
+        assert_eq!(dev.cached_render_pass_count(), 0);
+        assert_eq!(dev.cached_framebuffer_count(), 0);
+
+        // XCB surface guards: null handles or zero dimensions fail cleanly without touching device state.
+        assert!(matches!(dev.attach_xcb_surface(0, 1, 64, 64), Err(FfiError::Backend(_))));
+        assert!(matches!(dev.attach_xcb_surface(1, 0, 64, 64), Err(FfiError::Backend(_))));
+        assert!(matches!(dev.attach_xcb_surface(1, 1, 0, 64), Err(FfiError::InvalidDimensions { .. })));
+
+        // Render two frames across a target resize so VkRenderPass + VkFramebuffer caching and
+        // framebuffer eviction on target retirement are both exercised on real Vulkan hardware.
+        dev.set_present_config(Some(PresentConfig { direct: false, ..PresentConfig::default() }));
+        let mut enc = crate::CommandEncoder::with_capacity(16);
+        let ring = dev.ring_mut(1024).expect("ring");
+        ring[..64].fill(0);
+        let slices = [
+            crate::RingSlice { epoch: 1, slot_index: 0, offset_bytes: 0, len_bytes: 32, element_count: 1 },
+            crate::RingSlice { epoch: 1, slot_index: 0, offset_bytes: 256, len_bytes: 48, element_count: 1 },
+        ];
+        let stream1 = enc.encode_frame(1, [64, 64], &crate::FrameDamage::Full, &slices, 0, 0, &[]).expect("encode 1");
+        dev.execute(&stream1, [(0, 32), (256, 48)], &[], &[], Some([0.1, 0.2, 0.3, 1.0]), [64, 64], 0.5, None, &[]).expect("exec 1");
+        assert!(dev.cached_render_pass_count() >= 2, "expected cached VkRenderPass for target + output formats");
+        let fbs_before = dev.cached_framebuffer_count();
+        assert!(fbs_before >= 2, "expected cached VkFramebuffer for target + offscreen output");
+
+        // Growing past the 256px size-class triggers target + output reallocation and retires old framebuffers.
+        let stream2 = enc.encode_frame(2, [320, 320], &crate::FrameDamage::Full, &slices, 0, 0, &[]).expect("encode 2");
+        dev.execute(&stream2, [(0, 32), (256, 48)], &[], &[], Some([0.2, 0.3, 0.4, 1.0]), [320, 320], 0.5, None, &[]).expect("exec 2");
+        dev.finish().expect("finish");
+        assert_eq!(
+            dev.cached_framebuffer_count(),
+            fbs_before,
+            "retired target/output framebuffers must be evicted instead of leaking across resizes",
+        );
+
+        // Simulate a lost surface state (missing valid native handle) and verify begin_present degrades
+        // cleanly to offscreen output without marking the device lost or failing execution.
+        if dev.supports_presentation() {
+            dev.swapchain = Some(Swapchain {
+                source: Some(VulkanSurfaceSource::Native(NativeSurface::Xlib { display: 0, window: 0 })),
+                surface: 0,
+                handle: 0,
+                requested: [320, 320],
+                dirty: true,
+                surface_lost: true,
+                ..Swapchain::default()
+            });
+            let stream3 = enc.encode_frame(3, [320, 320], &crate::FrameDamage::Full, &slices, 0, 0, &[]).expect("encode 3");
+            dev.execute(&stream3, [(0, 32), (256, 48)], &[], &[], Some([0.3, 0.4, 0.5, 1.0]), [320, 320], 0.5, None, &[])
+                .expect("surface-lost recovery failure must not kill VulkanDevice");
+            dev.finish().expect("device still healthy after surface-lost frame");
+            dev.swapchain = None;
+        }
     }
 }

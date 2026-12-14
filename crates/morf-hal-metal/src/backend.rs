@@ -2,10 +2,15 @@
 
 use crate::{POST_MSL_SRC, QUAD_MSL_SRC, STROKE_MSL_SRC};
 #[cfg(target_os = "macos")]
-use crate::effects;
+use crate::{compute, effects};
 #[cfg(target_os = "macos")]
 use morf_hal_core::atlas::{AtlasFormat, AtlasTextureId};
 use morf_hal_core::atlas::{AtlasTextureDesc, AtlasUploadDesc};
+#[cfg(target_os = "macos")]
+use morf_hal_core::compute::{
+    ComputeBufferDesc, ComputeBufferId, ComputeCapability, ComputeOp, ComputePipelineDesc,
+    ComputePipelineId,
+};
 #[cfg(target_os = "macos")]
 use morf_hal_core::effects::{GpuFrameEffects, GpuLayer};
 #[cfg(target_os = "macos")]
@@ -24,8 +29,82 @@ use morf_hal_core::{
 use morf_hal_core::{BackdropBarrier, BlendMode, StrokeDraw};
 
 use core::ffi::{CStr, c_void};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
+
+/// macOS `<dlfcn.h>` `RTLD_NOW` flag (`0x2`).
+pub const DARWIN_RTLD_NOW: core::ffi::c_int = 0x2;
+/// macOS `<dlfcn.h>` `RTLD_LOCAL` flag (`0x4`); omitting it on macOS defaults to `RTLD_GLOBAL`.
+pub const DARWIN_RTLD_LOCAL: core::ffi::c_int = 0x4;
+/// Combined `dlopen` flags for macOS framework loads (`RTLD_NOW | RTLD_LOCAL`).
+pub const DARWIN_DLOPEN_FLAGS: core::ffi::c_int = DARWIN_RTLD_NOW | DARWIN_RTLD_LOCAL;
+
+/// Presentation mode for `CAMetalLayer`: asynchronous 3-frame pipelining at steady state, or
+/// synchronous `CoreAnimation` transaction presentation (`presentsWithTransaction = YES`) during live resize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetalPresentMode {
+    /// Steady-state asynchronous presentation (`[cb presentDrawable:drawable]; [cb commit];`).
+    Async,
+    /// Synchronous resize presentation (`[cb commit]; [cb waitUntilScheduled]; [drawable present];`).
+    Transaction,
+}
+
+/// Resolves whether the current frame should present synchronously with `CoreAnimation` transactions.
+#[inline]
+#[must_use]
+pub const fn resolve_present_mode(extent_changed: bool, live_resize: bool, view_in_live_resize: bool) -> MetalPresentMode {
+    if extent_changed || live_resize || view_in_live_resize {
+        MetalPresentMode::Transaction
+    } else {
+        MetalPresentMode::Async
+    }
+}
+
+/// Process-local (per-DLL) reference-counted registry sharing one GPU device/queue across
+/// multiple open plugin editor instances without leaking after the last instance closes.
+#[derive(Debug)]
+pub struct SharedDeviceRegistry<T> {
+    slot: Mutex<Option<Weak<T>>>,
+}
+
+impl<T> Default for SharedDeviceRegistry<T> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<T> SharedDeviceRegistry<T> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { slot: Mutex::new(None) }
+    }
+
+    /// Returns the currently live shared handle or initializes a new one under the registry lock.
+    pub fn acquire<E>(&self, init: impl FnOnce() -> Result<T, E>) -> Result<Arc<T>, E> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref().and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        let created = Arc::new(init()?);
+        *guard = Some(Arc::downgrade(&created));
+        Ok(created)
+    }
+
+    /// Evicts `handle` from reuse (e.g. after device loss) while letting any other live holders
+    /// keep their `Arc<T>` alive until they drop.
+    pub fn invalidate(&self, handle: &Arc<T>) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|w| w.ptr_eq(&Arc::downgrade(handle))) {
+            *guard = None;
+        }
+    }
+
+    /// Strong reference count of the currently registered live instance (`0` if none is alive).
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map_or(0, Weak::strong_count)
+    }
+}
 
 pub type Id = *mut c_void;
 pub type Sel = *mut c_void;
@@ -45,6 +124,24 @@ const RING_ALIGN: usize = 256;
 #[repr(C)] #[derive(Debug, Clone, Copy)] pub struct CGSize { pub width: f64, pub height: f64 }
 
 static CACHE_DIR_OVERRIDE: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static NEXT_THREAD_TAG: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static THREAD_TAG: u64 = NEXT_THREAD_TAG.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Generates a process-, thread-, and sequence-unique sibling temp file path `<name>.tmp.<pid>.<tid>.<seq>`
+/// so concurrent plugin instances saving `MTLBinaryArchive` in one host process never race on atomic rename.
+#[must_use]
+pub fn unique_cache_tmp_path(path: &std::path::Path) -> PathBuf {
+    let pid = std::process::id();
+    let tid = THREAD_TAG.with(|&id| id);
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().map(std::ffi::OsString::from).unwrap_or_else(|| std::ffi::OsString::from("metal-pso"));
+    name.push(format!(".tmp.{pid}.{tid}.{seq}"));
+    path.with_file_name(name)
+}
 
 /// Overrides the on-disk directory used for `MTLBinaryArchive` persistence without mutating process env vars.
 /// `Some(Some(dir))` uses `dir`, `Some(None)` disables disk persistence, and `None` restores default lookup.
@@ -615,15 +712,15 @@ pub(crate) mod device {
     const FMT_R8: usize = 10;
     const FMT_R16F: usize = 25;
     const FMT_R32F: usize = 55;
-    const FMT_RGBA8: usize = 70;
+    pub(crate) const FMT_RGBA8: usize = 70;
     const FMT_RGBA8_SRGB: usize = 71;
     const FMT_BGRA8_SRGB: usize = 81;
     pub(crate) const FMT_RGBA16F: usize = 115;
     const FMT_RGBA32F: usize = 125;
     const STORAGE_PRIVATE: usize = 2;
-    const RES_SHARED: usize = 0;
-    const RES_PRIVATE: usize = STORAGE_PRIVATE << 4;
-    const CB_STATUS_ERROR: usize = 5;
+    pub(crate) const RES_SHARED: usize = 0;
+    pub(crate) const RES_PRIVATE: usize = STORAGE_PRIVATE << 4;
+    pub(crate) const CB_STATUS_ERROR: usize = 5;
     const HDR_HOLD: u64 = 30;
 
     pub(crate) fn release(obj: Id) {
@@ -644,7 +741,7 @@ pub(crate) mod device {
             }
         } else { null_mut() }
     }
-    fn ns_string(s: &str) -> Id {
+    pub(crate) fn ns_string(s: &str) -> Id {
         let mut buf = Vec::with_capacity(s.len() + 1);
         buf.extend_from_slice(s.as_bytes());
         buf.push(0);
@@ -662,7 +759,7 @@ pub(crate) mod device {
         let url = objc_ret!(cls, sel_register(c"fileURLWithPath:"), unsafe extern "C" fn(Id, Sel, Id) -> Id, ns);
         (!url.is_null()).then_some(url)
     }
-    fn compile_lib(device: Id, src: &str) -> Result<Id, FfiError> {
+    pub(crate) fn compile_lib(device: Id, src: &str) -> Result<Id, FfiError> {
         let ns = ns_string(src);
         let mut err: Id = null_mut();
         let lib = objc_ret!(device, sel_register(c"newLibraryWithSource:options:error:"), unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id, ns, null_mut(), &mut err);
@@ -747,16 +844,20 @@ pub(crate) mod device {
         let att = match blend { Some((s, d, o)) => (true, s, d, o, s, d, o, 0xf), None => (false, 1, 0, 0, 1, 0, 0, 0xf) };
         make_pso_att(device, archive, dirty, vs, fs, fmt, att)
     }
-    /// Allocates a `MTLStorageModePrivate` 2D texture (valid on both Apple Silicon and Intel discrete GPUs).
-    pub(crate) fn make_tex(device: Id, w: u32, h: u32, fmt: usize, render_target: bool) -> Result<Id, FfiError> {
+    /// Allocates a `MTLStorageModePrivate` 2D texture with explicit `MTLTextureUsage` flags.
+    pub(crate) fn make_tex_with_usage(device: Id, w: u32, h: u32, fmt: usize, usage: usize) -> Result<Id, FfiError> {
         // SAFETY: `MTLTextureDescriptor` is a standard Metal class.
         let cls = unsafe { objc_getClass(c"MTLTextureDescriptor".as_ptr()) };
         let desc = objc_ret!(cls, sel_register(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), unsafe extern "C" fn(Id, Sel, usize, usize, usize, u8) -> Id, fmt, w as usize, h as usize, 0u8);
-        let usage = if render_target { 1usize | 4usize } else { 1usize };
         let _ = objc_send!(desc, sel_register(c"setUsage:"), unsafe extern "C" fn(Id, Sel, usize), usage);
         let _ = objc_send!(desc, sel_register(c"setStorageMode:"), unsafe extern "C" fn(Id, Sel, usize), STORAGE_PRIVATE);
         let tex = objc_ret!(device, sel_register(c"newTextureWithDescriptor:"), unsafe extern "C" fn(Id, Sel, Id) -> Id, desc);
         if tex.is_null() { Err(FfiError::Backend("Metal texture allocation failed")) } else { Ok(tex) }
+    }
+    /// Allocates a `MTLStorageModePrivate` 2D texture (valid on both Apple Silicon and Intel discrete GPUs).
+    pub(crate) fn make_tex(device: Id, w: u32, h: u32, fmt: usize, render_target: bool) -> Result<Id, FfiError> {
+        let usage = if render_target { 1usize | 4usize } else { 1usize };
+        make_tex_with_usage(device, w, h, fmt, usage)
     }
     fn clear_tex_in_cb(cb: Id, tex: Id) -> Result<(), FfiError> {
         // SAFETY: `MTLRenderPassDescriptor` is a standard Metal class.
@@ -781,6 +882,14 @@ pub(crate) mod device {
             return Err(FfiError::Backend("Metal clear texture command buffer failed"));
         }
         Ok(())
+    }
+    pub(crate) fn responds_to(obj: Id, sel: Sel) -> bool {
+        if obj.is_null() || sel.is_null() { return false; }
+        objc_ret!(obj, sel_register(c"respondsToSelector:"), unsafe extern "C" fn(Id, Sel, Sel) -> u8, sel) != 0
+    }
+    fn view_in_live_resize(view: Id) -> bool {
+        let sel = sel_register(c"inLiveResize");
+        responds_to(view, sel) && objc_ret!(view, sel, unsafe extern "C" fn(Id, Sel) -> u8) != 0
     }
     fn sync_layer_scale(view: Id, layer: Id) {
         if view.is_null() || layer.is_null() { return; }
@@ -820,16 +929,106 @@ pub(crate) mod device {
     }
 
     #[derive(Debug)]
-    struct MetalSurface { ns_view: Id, layer: Id, format: usize, extent: [u32; 2], transparent: bool, tracker: DrawableTracker }
+    struct MetalSurface {
+        ns_view: Id,
+        layer: Id,
+        format: usize,
+        extent: [u32; 2],
+        transparent: bool,
+        presents_with_transaction: bool,
+        tracker: DrawableTracker,
+    }
     #[derive(Debug, Default)]
     struct MetalPost { extent: [u32; 2], cap: [u32; 2], bloom: [Id; 3], output: Id, presented: bool }
     #[derive(Debug, Default, Clone, Copy)]
     struct MetalSlot { cb: Id, frame: u64 }
 
+    /// Process-local shared Metal device + command queue owned by [`SHARED_METAL`] while at least
+    /// one [`MetalDevice`] instance is alive in this DLL/bundle.
+    #[derive(Debug)]
+    struct SharedMetalContext {
+        mtl_dl: *mut c_void,
+        device: Id,
+        queue: Id,
+        low_power: bool,
+        unified: bool,
+        vram: u64,
+        registry_id: u64,
+    }
+
+    // SAFETY: Apple Metal guarantees `id<MTLDevice>` and `id<MTLCommandQueue>` are thread-safe
+    // (`[queue commandBuffer]` and device resource factories may be called concurrently); all fields
+    // are immutable after construction and released once in `Drop` when the final `Arc` drops.
+    unsafe impl Send for SharedMetalContext {}
+    // SAFETY: as above.
+    unsafe impl Sync for SharedMetalContext {}
+
+    impl SharedMetalContext {
+        fn create() -> Result<Self, FfiError> {
+            // SAFETY: loads system Metal.framework with RTLD_NOW | RTLD_LOCAL so host symbols are never polluted.
+            let mtl_dl = unsafe { dlopen(c"/System/Library/Frameworks/Metal.framework/Metal".as_ptr(), DARWIN_DLOPEN_FLAGS) };
+            if mtl_dl.is_null() { return Err(FfiError::Backend("Metal.framework not available")); }
+            let close_dl = |h: *mut c_void| {
+                // SAFETY: `h` is a live handle returned by `dlopen` above and closed at most once.
+                unsafe { dlclose(h) };
+            };
+            // SAFETY: `mtl_dl` is a valid dlopen handle.
+            let sym = unsafe { dlsym(mtl_dl, c"MTLCreateSystemDefaultDevice".as_ptr()) };
+            if sym.is_null() { close_dl(mtl_dl); return Err(FfiError::Backend("MTLCreateSystemDefaultDevice missing")); }
+            // SAFETY: `MTLCreateSystemDefaultDevice` takes no args and returns a +1 `id<MTLDevice>`.
+            let device = unsafe {
+                let create: unsafe extern "C" fn() -> Id = core::mem::transmute(sym);
+                create()
+            };
+            if device.is_null() { close_dl(mtl_dl); return Err(FfiError::NoHardwareAdapter(FallbackReason::NoAdaptersFound)); }
+            let low_power = objc_ret!(device, sel_register(c"isLowPower"), unsafe extern "C" fn(Id, Sel) -> u8) != 0;
+            let unified_sel = sel_register(c"hasUnifiedMemory");
+            let unified = responds_to(device, unified_sel)
+                && objc_ret!(device, unified_sel, unsafe extern "C" fn(Id, Sel) -> u8) != 0;
+            let vram = objc_ret!(device, sel_register(c"recommendedMaxWorkingSetSize"), unsafe extern "C" fn(Id, Sel) -> u64).max(256 << 20);
+            let registry_id = objc_ret!(device, sel_register(c"registryID"), unsafe extern "C" fn(Id, Sel) -> u64);
+            let queue = objc_ret!(device, sel_register(c"newCommandQueue"), unsafe extern "C" fn(Id, Sel) -> Id);
+            if queue.is_null() {
+                release(device);
+                close_dl(mtl_dl);
+                return Err(FfiError::Backend("Metal newCommandQueue failed"));
+            }
+            Ok(Self { mtl_dl, device, queue, low_power, unified, vram, registry_id })
+        }
+
+        fn adapter_info(&self) -> AdapterInfo {
+            let dev_type = if self.unified || self.low_power { DeviceType::IntegratedGpu } else { DeviceType::DiscreteGpu };
+            AdapterInfo {
+                name: String::from("Metal GPU"),
+                driver_name: String::from("Metal"),
+                device_type: dev_type,
+                vendor_id: 0x106B,
+                device_id: self.registry_id as u32,
+                vram_bytes: self.vram,
+            }
+        }
+    }
+
+    impl Drop for SharedMetalContext {
+        fn drop(&mut self) {
+            {
+                let _pool = AutoreleasePool::push();
+                release(self.queue);
+                release(self.device);
+            }
+            // SAFETY: `self.mtl_dl` was acquired in `SharedMetalContext::create` and is closed once here.
+            if !self.mtl_dl.is_null() { unsafe { dlclose(self.mtl_dl); } }
+        }
+    }
+
+    static SHARED_METAL: SharedDeviceRegistry<SharedMetalContext> = SharedDeviceRegistry::new();
+
     /// Full native Metal device owned by `GpuPresenter` on macOS.
+    /// Shares the underlying per-DLL `MTLDevice` and `MTLCommandQueue` safely across open editor instances.
     #[derive(Debug)]
     pub struct MetalDevice {
-        mtl_dl: *mut c_void, qc_dl: *mut c_void, device: Id, queue: Id, sampler: Id, dummy_tex: Id,
+        shared: Arc<SharedMetalContext>,
+        qc_dl: *mut c_void, device: Id, queue: Id, sampler: Id, dummy_tex: Id,
         binary_archive: Id, pipeline_cache_path: Option<PathBuf>, pipeline_cache_loaded_bytes: usize, pipeline_cache_dirty: bool,
         quad_lib: Id, post_lib: Id, stroke_lib: Id, quad_vs: Id, post_vs: Id, post_fs: Id, stroke_vs: Id,
         quad_pipes: Vec<(usize, u32, Id)>,
@@ -848,8 +1047,9 @@ pub(crate) mod device {
         staging_buf: Id, staging_ptr: *mut u8, ring_capacity: usize, staging_capacity: usize,
         records_buf: Id, records_capacity: usize, records_used: usize,
         atlases: Vec<(Id, AtlasTextureDesc)>, glyph_atlas: Id,
+        compute: compute::MetalComputeState,
         target: Option<([u32; 2], usize, Id)>, target_cap: [u32; 2], grown_from: Option<([u32; 2], Id)>, fresh_target: bool,
-        blur: ([u32; 2], Id), post: MetalPost, surface: Option<MetalSurface>,
+        blur: ([u32; 2], Id), post: MetalPost, surface: Option<MetalSurface>, live_resize: bool,
         config: Option<PresentConfig>, ages: PresentAges, opaque: bool, hdr_until: u64,
         frames: u64, direct: bool,
         glyph_bake: Option<(u32, u32, bool)>, frame_spec: Option<u32>,
@@ -881,35 +1081,12 @@ pub(crate) mod device {
         }
 
         fn init_inner(filter: &AdapterFilter) -> Result<Self, FfiError> {
-            // SAFETY: dlopen/dlsym resolve the documented Metal framework entry point.
-            let mtl_dl = unsafe { dlopen(c"/System/Library/Frameworks/Metal.framework/Metal".as_ptr(), 0x2) };
-            if mtl_dl.is_null() { return Err(FfiError::Backend("Metal.framework not available")); }
-            let close_dl = |h: *mut c_void| {
-                // SAFETY: `h` is a live handle returned by `dlopen` above and closed at most once.
-                unsafe { dlclose(h) };
-            };
-            // SAFETY: `mtl_dl` is a valid dlopen handle.
-            let sym = unsafe { dlsym(mtl_dl, c"MTLCreateSystemDefaultDevice".as_ptr()) };
-            if sym.is_null() { close_dl(mtl_dl); return Err(FfiError::Backend("MTLCreateSystemDefaultDevice missing")); }
-            // SAFETY: `MTLCreateSystemDefaultDevice` takes no args and returns a +1 `id<MTLDevice>`.
-            let device = unsafe {
-                let create: unsafe extern "C" fn() -> Id = core::mem::transmute(sym);
-                create()
-            };
-            if device.is_null() { close_dl(mtl_dl); return Err(FfiError::NoHardwareAdapter(FallbackReason::NoAdaptersFound)); }
-            let low_power = objc_ret!(device, sel_register(c"isLowPower"), unsafe extern "C" fn(Id, Sel) -> u8) != 0;
-            let unified = objc_ret!(device, sel_register(c"hasUnifiedMemory"), unsafe extern "C" fn(Id, Sel) -> u8) != 0;
-            let vram = objc_ret!(device, sel_register(c"recommendedMaxWorkingSetSize"), unsafe extern "C" fn(Id, Sel) -> u64).max(256 << 20);
-            let registry_id = objc_ret!(device, sel_register(c"registryID"), unsafe extern "C" fn(Id, Sel) -> u64);
-            let dev_type = if unified || low_power { DeviceType::IntegratedGpu } else { DeviceType::DiscreteGpu };
-            let info = AdapterInfo { name: String::from("Metal GPU"), driver_name: String::from("Metal"), device_type: dev_type, vendor_id: 0x106B, device_id: registry_id as u32, vram_bytes: vram };
+            let shared = SHARED_METAL.acquire(SharedMetalContext::create)?;
+            let info = shared.adapter_info();
             if let HardwareSelection::FallbackToCpu { reason, .. } = filter.select_hardware(&[info]) {
-                release(device);
-                close_dl(mtl_dl);
                 return Err(FfiError::NoHardwareAdapter(reason));
             }
-            let queue = objc_ret!(device, sel_register(c"newCommandQueue"), unsafe extern "C" fn(Id, Sel) -> Id);
-            if queue.is_null() { release(device); close_dl(mtl_dl); return Err(FfiError::Backend("Metal newCommandQueue failed")); }
+            let (device, queue) = (shared.device, shared.queue);
             // SAFETY: `MTLSamplerDescriptor` is a standard Metal class.
             let scls = unsafe { objc_getClass(c"MTLSamplerDescriptor".as_ptr()) };
             let sd = objc_ret!(objc_ret!(scls, sel_register(c"alloc"), unsafe extern "C" fn(Id, Sel) -> Id), sel_register(c"init"), unsafe extern "C" fn(Id, Sel) -> Id);
@@ -919,20 +1096,20 @@ pub(crate) mod device {
             let _ = objc_send!(sd, sel_register(c"setTAddressMode:"), unsafe extern "C" fn(Id, Sel, usize), 0usize);
             let sampler = objc_ret!(device, sel_register(c"newSamplerStateWithDescriptor:"), unsafe extern "C" fn(Id, Sel, Id) -> Id, sd);
             release(sd);
-            if sampler.is_null() { release(queue); release(device); close_dl(mtl_dl); return Err(FfiError::Backend("Metal sampler creation failed")); }
+            if sampler.is_null() { return Err(FfiError::Backend("Metal sampler creation failed")); }
             let dummy_tex = match make_tex(device, 1, 1, FMT_RGBA16F, true) {
                 Ok(t) => t,
-                Err(e) => { release(sampler); release(queue); release(device); close_dl(mtl_dl); return Err(e); }
+                Err(e) => { release(sampler); return Err(e); }
             };
             if let Err(e) = clear_tex_sync(queue, dummy_tex) {
-                release(dummy_tex); release(sampler); release(queue); release(device); close_dl(mtl_dl); return Err(e);
+                release(dummy_tex); release(sampler); return Err(e);
             }
-            let cache_path = pipeline_cache_path(registry_id, builtin_shader_fingerprint());
+            let cache_path = pipeline_cache_path(shared.registry_id, builtin_shader_fingerprint());
             let (binary_archive, pipeline_cache_loaded_bytes) = open_binary_archive(device, cache_path.as_deref());
-            let tier_label = if unified { "Metal (Apple Silicon Unified)" } else if low_power { "Metal (Integrated GPU)" } else { "Metal (Discrete GPU)" };
+            let tier_label = if shared.unified { "Metal (Apple Silicon Unified)" } else if shared.low_power { "Metal (Integrated GPU)" } else { "Metal (Discrete GPU)" };
             // Zero eager MTLLibrary / PSO compilation during device creation (lazy on first frame).
             Ok(Self {
-                mtl_dl, qc_dl: null_mut(), device, queue, sampler, dummy_tex,
+                shared, qc_dl: null_mut(), device, queue, sampler, dummy_tex,
                 binary_archive, pipeline_cache_path: cache_path, pipeline_cache_loaded_bytes, pipeline_cache_dirty: false,
                 quad_lib: null_mut(), post_lib: null_mut(), stroke_lib: null_mut(),
                 quad_vs: null_mut(), post_vs: null_mut(), post_fs: null_mut(), stroke_vs: null_mut(),
@@ -946,8 +1123,9 @@ pub(crate) mod device {
                 staging_buf: null_mut(), staging_ptr: null_mut(), ring_capacity: 0, staging_capacity: 0,
                 records_buf: null_mut(), records_capacity: 0, records_used: 0,
                 atlases: Vec::new(), glyph_atlas: null_mut(),
+                compute: compute::MetalComputeState::new(device),
                 target: None, target_cap: [0; 2], grown_from: None, fresh_target: true,
-                blur: ([0; 2], null_mut()), post: MetalPost::default(), surface: None,
+                blur: ([0; 2], null_mut()), post: MetalPost::default(), surface: None, live_resize: false,
                 config: None, ages: PresentAges::default(), opaque: false, hdr_until: 0,
                 frames: 0, direct: false, glyph_bake: None, frame_spec: None,
                 damage_tiles: [[0; 4]; 16], damage_tiles_len: 0,
@@ -955,9 +1133,13 @@ pub(crate) mod device {
             })
         }
 
+        /// Marks whether the host view is in a live interactive resize (`presentsWithTransaction = YES`).
+        pub fn set_live_resize(&mut self, resizing: bool) { self.live_resize = resizing; }
+
         #[must_use] pub const fn tier_label(&self) -> &'static str { self.tier_label }
-        #[must_use] pub const fn compute_capability(&self) -> morf_hal_core::ComputeCapability { morf_hal_core::ComputeCapability::unsupported() }
-        #[must_use] pub const fn supports_compute(&self) -> bool { false }
+        #[must_use] pub const fn compute_capability(&self) -> ComputeCapability { self.compute.capability() }
+        #[must_use] pub const fn supports_compute(&self) -> bool { self.compute.capability().supported }
+        #[must_use] pub fn has_pending_compute(&self) -> bool { self.compute.has_pending() }
         #[must_use] pub const fn last_gpu_ns(&self) -> Option<u64> { self.last_gpu_ns }
         #[must_use] pub const fn direct(&self) -> bool { self.direct }
         #[must_use] pub const fn is_device_lost(&self) -> bool { self.device_lost }
@@ -1022,11 +1204,15 @@ pub(crate) mod device {
             if slot.cb.is_null() { return Ok(()); }
             let wait_res = objc_send!(slot.cb, sel_register(c"waitUntilCompleted"), unsafe extern "C" fn(Id, Sel));
             let status = objc_ret!(slot.cb, sel_register(c"status"), unsafe extern "C" fn(Id, Sel) -> usize);
-            let t0 = objc_ret!(slot.cb, sel_register(c"GPUStartTime"), unsafe extern "C" fn(Id, Sel) -> f64);
-            let t1 = objc_ret!(slot.cb, sel_register(c"GPUEndTime"), unsafe extern "C" fn(Id, Sel) -> f64);
-            if t1 > t0 && slot.frame > self.last_gpu_frame {
-                self.last_gpu_ns = Some(((t1 - t0) * 1e9) as u64);
-                self.last_gpu_frame = slot.frame;
+            let start_sel = sel_register(c"GPUStartTime");
+            let end_sel = sel_register(c"GPUEndTime");
+            if responds_to(slot.cb, start_sel) && responds_to(slot.cb, end_sel) {
+                let t0 = objc_ret!(slot.cb, start_sel, unsafe extern "C" fn(Id, Sel) -> f64);
+                let t1 = objc_ret!(slot.cb, end_sel, unsafe extern "C" fn(Id, Sel) -> f64);
+                if t1 > t0 && slot.frame > self.last_gpu_frame {
+                    self.last_gpu_ns = Some(((t1 - t0) * 1e9) as u64);
+                    self.last_gpu_frame = slot.frame;
+                }
             }
             release(slot.cb);
             self.slots[k] = MetalSlot::default();
@@ -1035,6 +1221,7 @@ pub(crate) mod device {
             wait_res?;
             if status == CB_STATUS_ERROR {
                 self.device_lost = true;
+                SHARED_METAL.invalidate(&self.shared);
                 return Err(FfiError::Backend("Metal command buffer execution error"));
             }
             Ok(())
@@ -1081,7 +1268,7 @@ pub(crate) mod device {
                 let status = objc_ret!(cb, sel_register(c"status"), unsafe extern "C" fn(Id, Sel) -> usize);
                 if copy_res.is_err() || status == CB_STATUS_ERROR {
                     release(buf);
-                    if status == CB_STATUS_ERROR { self.device_lost = true; }
+                    if status == CB_STATUS_ERROR { self.device_lost = true; SHARED_METAL.invalidate(&self.shared); }
                     return Err(FfiError::Backend("Metal records buffer grow copy failed"));
                 }
             }
@@ -1109,7 +1296,12 @@ pub(crate) mod device {
 
         pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
             let _pool = AutoreleasePool::push();
-            let tex = make_tex(self.device, desc.width, desc.height, atlas_fmt(desc.format), true)?;
+            let usage = if desc.storage && desc.format.supports_storage_image() {
+                1usize | 2usize | 4usize
+            } else {
+                1usize | 4usize
+            };
+            let tex = make_tex_with_usage(self.device, desc.width, desc.height, atlas_fmt(desc.format), usage)?;
             if let Err(e) = clear_tex_sync(self.queue, tex) { release(tex); return Err(e); }
             if let Some(pos) = self.atlases.iter().position(|(_, d)| d.id == desc.id) {
                 let (old, _) = self.atlases.swap_remove(pos);
@@ -1117,6 +1309,182 @@ pub(crate) mod device {
             }
             self.atlases.push((tex, desc));
             Ok(())
+        }
+
+        pub fn register_compute_pipeline(&mut self, desc: ComputePipelineDesc) -> Result<(), FfiError> {
+            let _pool = AutoreleasePool::push();
+            if self.compute.has_pipeline(desc.id) {
+                self.finish()?;
+            }
+            self.compute.register_pipeline(self.device, desc)
+        }
+
+        pub fn destroy_compute_pipeline(&mut self, id: ComputePipelineId) -> Result<(), FfiError> {
+            if !self.compute.has_pipeline(id) {
+                return Ok(());
+            }
+            self.finish()?;
+            let _pool = AutoreleasePool::push();
+            self.compute.destroy_pipeline(id);
+            Ok(())
+        }
+
+        pub fn create_compute_buffer(&mut self, desc: ComputeBufferDesc) -> Result<(), FfiError> {
+            let _pool = AutoreleasePool::push();
+            if self.compute.has_buffer(desc.id) {
+                self.finish()?;
+            }
+            self.compute.create_buffer(self.device, desc)
+        }
+
+        pub fn destroy_compute_buffer(&mut self, id: ComputeBufferId) -> Result<(), FfiError> {
+            if !self.compute.has_buffer(id) {
+                return Ok(());
+            }
+            self.finish()?;
+            let _pool = AutoreleasePool::push();
+            self.compute.destroy_buffer(id);
+            Ok(())
+        }
+
+        fn apply_compute_management(&mut self, op: ComputeOp) -> Result<(), FfiError> {
+            match op {
+                ComputeOp::RegisterPipeline(desc) => self.register_compute_pipeline(desc),
+                ComputeOp::DestroyPipeline(id) => self.destroy_compute_pipeline(id),
+                ComputeOp::CreateBuffer(desc) => self.create_compute_buffer(desc),
+                ComputeOp::DestroyBuffer(id) => self.destroy_compute_buffer(id),
+                ComputeOp::UploadBuffer(_) | ComputeOp::Dispatch(_) => Ok(()),
+            }
+        }
+
+        pub fn queue_compute_op(&mut self, op: ComputeOp) -> Result<(), FfiError> {
+            if !self.supports_compute() {
+                return Err(FfiError::Backend("Metal device lacks compute support"));
+            }
+            match op {
+                ComputeOp::RegisterPipeline(_)
+                | ComputeOp::DestroyPipeline(_)
+                | ComputeOp::CreateBuffer(_)
+                | ComputeOp::DestroyBuffer(_) => self.apply_compute_management(op),
+                ComputeOp::UploadBuffer(_) | ComputeOp::Dispatch(_) => self.compute.push_pending(op),
+            }
+        }
+
+        pub fn clear_queued_compute(&mut self) {
+            self.compute.clear_pending();
+        }
+
+        fn execute_compute_batch_sync(&mut self, ops: &[ComputeOp]) -> Result<Option<u64>, FfiError> {
+            if ops.is_empty() {
+                return Ok(None);
+            }
+            self.finish()?;
+            let _pool = AutoreleasePool::push();
+            let cb = objc_ret!(self.queue, sel_register(c"commandBuffer"), unsafe extern "C" fn(Id, Sel) -> Id);
+            if cb.is_null() {
+                self.device_lost = true;
+                SHARED_METAL.invalidate(&self.shared);
+                return Err(FfiError::Backend("Metal commandBuffer failed"));
+            }
+            self.compute.encode_batch(self.device, cb, 0, &self.atlases, ops)?;
+            objc_send!(cb, sel_register(c"commit"), unsafe extern "C" fn(Id, Sel))?;
+            objc_send!(cb, sel_register(c"waitUntilCompleted"), unsafe extern "C" fn(Id, Sel))?;
+            let status = objc_ret!(cb, sel_register(c"status"), unsafe extern "C" fn(Id, Sel) -> usize);
+            if status == CB_STATUS_ERROR {
+                self.device_lost = true;
+                SHARED_METAL.invalidate(&self.shared);
+                return Err(FfiError::Backend("Metal compute command buffer execution error"));
+            }
+            let start_sel = sel_register(c"GPUStartTime");
+            let end_sel = sel_register(c"GPUEndTime");
+            let mut gpu_ns = None;
+            if responds_to(cb, start_sel) && responds_to(cb, end_sel) {
+                let t0 = objc_ret!(cb, start_sel, unsafe extern "C" fn(Id, Sel) -> f64);
+                let t1 = objc_ret!(cb, end_sel, unsafe extern "C" fn(Id, Sel) -> f64);
+                if t1 > t0 {
+                    gpu_ns = Some(((t1 - t0) * 1e9) as u64);
+                }
+            }
+            Ok(gpu_ns)
+        }
+
+        pub fn execute_compute_ops(&mut self, ops: Vec<ComputeOp>) -> Result<Option<u64>, FfiError> {
+            if ops.is_empty() {
+                return Ok(None);
+            }
+            if !self.supports_compute() {
+                return Err(FfiError::Backend("Metal device lacks compute support"));
+            }
+            let mut total_ns: Option<u64> = None;
+            let mut batch: Vec<ComputeOp> = Vec::new();
+            let mut batch_dispatches = 0usize;
+            for op in ops {
+                match op {
+                    ComputeOp::RegisterPipeline(_)
+                    | ComputeOp::DestroyPipeline(_)
+                    | ComputeOp::CreateBuffer(_)
+                    | ComputeOp::DestroyBuffer(_) => {
+                        if !batch.is_empty() {
+                            if let Some(n) = self.execute_compute_batch_sync(&batch)? {
+                                total_ns = Some(total_ns.unwrap_or(0).saturating_add(n));
+                            }
+                            batch.clear();
+                            batch_dispatches = 0;
+                        }
+                        self.apply_compute_management(op)?;
+                    }
+                    ComputeOp::UploadBuffer(_) | ComputeOp::Dispatch(_) => {
+                        let is_disp = matches!(op, ComputeOp::Dispatch(_));
+                        if is_disp && batch_dispatches >= 128 {
+                            if let Some(n) = self.execute_compute_batch_sync(&batch)? {
+                                total_ns = Some(total_ns.unwrap_or(0).saturating_add(n));
+                            }
+                            batch.clear();
+                            batch_dispatches = 0;
+                        }
+                        if is_disp {
+                            batch_dispatches += 1;
+                        }
+                        batch.push(op);
+                    }
+                }
+            }
+            if !batch.is_empty()
+                && let Some(n) = self.execute_compute_batch_sync(&batch)?
+            {
+                total_ns = Some(total_ns.unwrap_or(0).saturating_add(n));
+            }
+            Ok(total_ns)
+        }
+
+        #[must_use]
+        pub fn compute_buffer_bytes(&self) -> (usize, usize) {
+            self.compute.buffer_bytes()
+        }
+
+        pub fn read_compute_buffer(&mut self, id: ComputeBufferId, offset: u64, size: usize) -> Result<Vec<u8>, FfiError> {
+            self.finish()?;
+            let _pool = AutoreleasePool::push();
+            let mut lost = false;
+            let res = self.compute.read_buffer(self.device, self.queue, id, offset, size, &mut lost);
+            if lost {
+                self.device_lost = true;
+                SHARED_METAL.invalidate(&self.shared);
+            }
+            res
+        }
+
+        pub fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
+            let (tex, desc) = self
+                .atlases
+                .iter()
+                .find(|(_, d)| d.id == id)
+                .copied()
+                .ok_or(FfiError::UnknownAtlas(id))?;
+            if desc.format != AtlasFormat::Rgba8Unorm || !desc.storage {
+                return Err(FfiError::AtlasFormatMismatch(id));
+            }
+            self.readback_tex(tex, [desc.width, desc.height], 4)
         }
 
         pub fn attach_surface(&mut self, surface: NativeSurface, width: u32, height: u32) -> Result<(), FfiError> {
@@ -1129,8 +1497,8 @@ pub(crate) mod device {
             if ns_view == 0 { return Err(FfiError::Backend("null NSView")); }
             self.detach_surface();
             if self.qc_dl.is_null() {
-                // SAFETY: loads system QuartzCore framework for `CAMetalLayer`.
-                self.qc_dl = unsafe { dlopen(c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore".as_ptr(), 0x2) };
+                // SAFETY: loads system QuartzCore framework with RTLD_NOW | RTLD_LOCAL for `CAMetalLayer`.
+                self.qc_dl = unsafe { dlopen(c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore".as_ptr(), DARWIN_DLOPEN_FLAGS) };
             }
             // SAFETY: `CAMetalLayer` is provided by QuartzCore.
             let cls = unsafe { objc_getClass(c"CAMetalLayer".as_ptr()) };
@@ -1138,18 +1506,31 @@ pub(crate) mod device {
             let layer = retain(objc_ret!(cls, sel_register(c"layer"), unsafe extern "C" fn(Id, Sel) -> Id));
             if layer.is_null() { return Err(FfiError::Backend("CAMetalLayer creation failed")); }
             let view = ns_view as Id;
+            let timeout_sel = sel_register(c"setAllowsNextDrawableTimeout:");
+            let tx_sel = sel_register(c"setPresentsWithTransaction:");
+            // Apple AppKit layer-hosting contract: call `[view setLayer:metalLayer]` BEFORE `[view setWantsLayer:YES]`.
             let setup = objc_send!(layer, sel_register(c"setDevice:"), unsafe extern "C" fn(Id, Sel, Id), self.device)
                 .and_then(|()| objc_send!(layer, sel_register(c"setPixelFormat:"), unsafe extern "C" fn(Id, Sel, usize), FMT_BGRA8_SRGB))
                 .and_then(|()| objc_send!(layer, sel_register(c"setFramebufferOnly:"), unsafe extern "C" fn(Id, Sel, u8), 0u8))
                 .and_then(|()| objc_send!(layer, sel_register(c"setOpaque:"), unsafe extern "C" fn(Id, Sel, u8), u8::from(!transparent)))
                 .and_then(|()| objc_send!(layer, sel_register(c"setMaximumDrawableCount:"), unsafe extern "C" fn(Id, Sel, usize), FRAMES_IN_FLIGHT))
                 .and_then(|()| objc_send!(layer, sel_register(c"setDisplaySyncEnabled:"), unsafe extern "C" fn(Id, Sel, u8), 1u8))
+                .and_then(|()| if responds_to(layer, timeout_sel) { objc_send!(layer, timeout_sel, unsafe extern "C" fn(Id, Sel, u8), 0u8) } else { Ok(()) })
+                .and_then(|()| if responds_to(layer, tx_sel) { objc_send!(layer, tx_sel, unsafe extern "C" fn(Id, Sel, u8), 0u8) } else { Ok(()) })
                 .and_then(|()| objc_send!(layer, sel_register(c"setDrawableSize:"), unsafe extern "C" fn(Id, Sel, CGSize), CGSize { width: f64::from(width), height: f64::from(height) }))
                 .map(|()| { sync_layer_scale(view, layer); })
-                .and_then(|()| objc_send!(view, sel_register(c"setWantsLayer:"), unsafe extern "C" fn(Id, Sel, u8), 1u8))
-                .and_then(|()| objc_send!(view, sel_register(c"setLayer:"), unsafe extern "C" fn(Id, Sel, Id), layer));
+                .and_then(|()| objc_send!(view, sel_register(c"setLayer:"), unsafe extern "C" fn(Id, Sel, Id), layer))
+                .and_then(|()| objc_send!(view, sel_register(c"setWantsLayer:"), unsafe extern "C" fn(Id, Sel, u8), 1u8));
             if let Err(e) = setup { release(layer); return Err(e); }
-            self.surface = Some(MetalSurface { ns_view: view, layer, format: FMT_BGRA8_SRGB, extent: [width, height], transparent, tracker: DrawableTracker::default() });
+            self.surface = Some(MetalSurface {
+                ns_view: view,
+                layer,
+                format: FMT_BGRA8_SRGB,
+                extent: [width, height],
+                transparent,
+                presents_with_transaction: false,
+                tracker: DrawableTracker::default(),
+            });
             self.ages.reset(4, [width, height]);
             Ok(())
         }
@@ -1165,10 +1546,23 @@ pub(crate) mod device {
         }
 
         pub fn detach_surface(&mut self) {
+            let _pool = AutoreleasePool::push();
             let _ = self.finish();
             if let Some(s) = self.surface.take() {
                 if !s.ns_view.is_null() {
-                    objc_ret!(s.ns_view, sel_register(c"setLayer:"), unsafe extern "C" fn(Id, Sel, Id), null_mut());
+                    // Restore a fresh backing `CALayer` (NEVER `nil`) so `AppKitWindow::present_rgba8`
+                    // continues to have a live layer after detaching Metal.
+                    // SAFETY: `CALayer` is provided by QuartzCore.
+                    let ca_cls = unsafe { objc_getClass(c"CALayer".as_ptr()) };
+                    if !ca_cls.is_null() {
+                        let backing = objc_ret!(ca_cls, sel_register(c"layer"), unsafe extern "C" fn(Id, Sel) -> Id);
+                        if !backing.is_null() {
+                            sync_layer_scale(s.ns_view, backing);
+                            objc_ret!(backing, sel_register(c"setOpaque:"), unsafe extern "C" fn(Id, Sel, u8), u8::from(!s.transparent));
+                            objc_ret!(s.ns_view, sel_register(c"setLayer:"), unsafe extern "C" fn(Id, Sel, Id), backing);
+                            objc_ret!(s.ns_view, sel_register(c"setWantsLayer:"), unsafe extern "C" fn(Id, Sel, u8), 1u8);
+                        }
+                    }
                 }
                 release(s.layer);
             }
@@ -1417,7 +1811,7 @@ pub(crate) mod device {
             let _pool = AutoreleasePool::push();
             let Some(path) = self.pipeline_cache_path.as_ref() else { return; };
             if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-            let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+            let tmp = unique_cache_tmp_path(path);
             let Some(url) = file_url(&tmp) else { return; };
             let mut err: Id = null_mut();
             let ok = objc_ret!(self.binary_archive, sel_register(c"serializeToURL:error:"), unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> u8, url, &mut err);
@@ -1501,14 +1895,27 @@ pub(crate) mod device {
             let mut present_fmt = FMT_RGBA8_SRGB;
             let mut present_ext = viewport;
             let mut present_img_idx = 0usize;
+            let mut present_mode = MetalPresentMode::Async;
             if config.is_some() && changed {
                 if let Some(surf) = self.surface.as_mut() {
-                    if surf.extent != viewport {
+                    let extent_changed = surf.extent != viewport;
+                    if extent_changed {
                         let _ = objc_send!(surf.layer, sel_register(c"setDrawableSize:"), unsafe extern "C" fn(Id, Sel, CGSize), CGSize { width: f64::from(viewport[0]), height: f64::from(viewport[1]) });
                         sync_layer_scale(surf.ns_view, surf.layer);
                         surf.extent = viewport;
                         surf.tracker.reset();
                         self.ages.reset(4, viewport);
+                    }
+                    present_mode = resolve_present_mode(extent_changed, self.live_resize, view_in_live_resize(surf.ns_view));
+                    let want_tx = present_mode == MetalPresentMode::Transaction;
+                    if surf.presents_with_transaction != want_tx {
+                        let tx_sel = sel_register(c"setPresentsWithTransaction:");
+                        if responds_to(surf.layer, tx_sel) {
+                            let _ = objc_send!(surf.layer, tx_sel, unsafe extern "C" fn(Id, Sel, u8), u8::from(want_tx));
+                            surf.presents_with_transaction = want_tx;
+                        } else {
+                            present_mode = MetalPresentMode::Async;
+                        }
                     }
                     drawable = objc_ret!(surf.layer, sel_register(c"nextDrawable"), unsafe extern "C" fn(Id, Sel) -> Id);
                     if !drawable.is_null() {
@@ -1533,8 +1940,16 @@ pub(crate) mod device {
             let cb = objc_ret!(self.queue, sel_register(c"commandBuffer"), unsafe extern "C" fn(Id, Sel) -> Id);
             if cb.is_null() {
                 self.device_lost = true;
+                SHARED_METAL.invalidate(&self.shared);
                 (self.frame_pipes, self.frame_blend_pipes, self.frame_effect_pipes) = (pipelines, blend_pipes, eff_pipes);
                 return Err(FfiError::Backend("Metal commandBuffer failed"));
+            }
+            if self.compute.has_pending() {
+                let ops = self.compute.take_pending();
+                if let Err(e) = self.compute.encode_batch(self.device, cb, k, &self.atlases, &ops) {
+                    (self.frame_pipes, self.frame_blend_pipes, self.frame_effect_pipes) = (pipelines, blend_pipes, eff_pipes);
+                    return Err(e);
+                }
             }
             let (_, _, tgt_tex) = self.target.ok_or(FfiError::Backend("missing Metal target"))?;
             if self.fresh_target {
@@ -1640,11 +2055,24 @@ pub(crate) mod device {
                 }
             }
             if !drawable.is_null() {
-                objc_send!(cb, sel_register(c"presentDrawable:"), unsafe extern "C" fn(Id, Sel, Id), drawable)?;
-            } else if config.is_some() && changed && self.surface.is_none() {
-                self.post.presented = true;
+                match present_mode {
+                    MetalPresentMode::Async => {
+                        objc_send!(cb, sel_register(c"presentDrawable:"), unsafe extern "C" fn(Id, Sel, Id), drawable)?;
+                        objc_send!(cb, sel_register(c"commit"), unsafe extern "C" fn(Id, Sel))?;
+                    }
+                    MetalPresentMode::Transaction => {
+                        // Apple CAMetalLayer.presentsWithTransaction contract: commit, waitUntilScheduled, then present drawable.
+                        objc_send!(cb, sel_register(c"commit"), unsafe extern "C" fn(Id, Sel))?;
+                        objc_send!(cb, sel_register(c"waitUntilScheduled"), unsafe extern "C" fn(Id, Sel))?;
+                        objc_send!(drawable, sel_register(c"present"), unsafe extern "C" fn(Id, Sel))?;
+                    }
+                }
+            } else {
+                if config.is_some() && changed && self.surface.is_none() {
+                    self.post.presented = true;
+                }
+                objc_send!(cb, sel_register(c"commit"), unsafe extern "C" fn(Id, Sel))?;
             }
-            objc_send!(cb, sel_register(c"commit"), unsafe extern "C" fn(Id, Sel))?;
             self.frames += 1;
             self.slots[k] = MetalSlot { cb: retain(cb), frame: self.frames };
             self.active_slot = (k + 1) % FRAMES_IN_FLIGHT;
@@ -1783,6 +2211,7 @@ pub(crate) mod device {
                 let _ = self.finish();
                 self.save_binary_archive();
                 self.detach_surface();
+                self.compute.destroy();
                 for p in &mut self.fx_pools { p.destroy(); }
                 for (_, obj) in self.graveyard.drain(..) { release(obj); }
                 for (_, _, _, _, _, pso) in self.blended_pipes.drain(..) { release(pso); }
@@ -1799,15 +2228,103 @@ pub(crate) mod device {
                 release(self.post.output);
                 for t in self.post.bloom { release(t); }
                 for p in [self.stroke_cov_pipe, self.glyph_bake_pipe, self.post_pipes[0], self.post_pipes[1], self.post_pipes[2]] { release(p); }
-                for o in [self.quad_vs, self.post_vs, self.post_fs, self.stroke_vs, self.quad_lib, self.post_lib, self.stroke_lib, self.binary_archive, self.staging_buf, self.records_buf, self.dummy_tex, self.sampler, self.queue, self.device] { release(o); }
+                for o in [self.quad_vs, self.post_vs, self.post_fs, self.stroke_vs, self.quad_lib, self.post_lib, self.stroke_lib, self.binary_archive, self.staging_buf, self.records_buf, self.dummy_tex, self.sampler] { release(o); }
+                if self.device_lost {
+                    SHARED_METAL.invalidate(&self.shared);
+                }
             }
-            // SAFETY: dlopen handles acquired in `new`/`attach_surface`, closed once on drop.
+            // SAFETY: dlopen handle acquired in `attach_surface_with_alpha`, closed once on drop.
+            // `self.shared` (`MTLDevice`, `MTLCommandQueue`, `Metal.framework`) drops after this block once the final instance closes.
             if !self.qc_dl.is_null() { unsafe { dlclose(self.qc_dl); } }
-            // SAFETY: `self.mtl_dl` was acquired in `new` and is closed once on drop.
-            if !self.mtl_dl.is_null() { unsafe { dlclose(self.mtl_dl); } }
         }
     }
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-ffi"))]
 pub use device::MetalDevice;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::collections::HashSet;
+
+    #[test]
+    fn darwin_dlopen_flags_combine_rtld_now_and_rtld_local() {
+        assert_eq!(DARWIN_RTLD_NOW, 0x2);
+        assert_eq!(DARWIN_RTLD_LOCAL, 0x4);
+        assert_eq!(DARWIN_DLOPEN_FLAGS, 0x6);
+        assert_ne!(DARWIN_DLOPEN_FLAGS & DARWIN_RTLD_NOW, 0);
+        assert_ne!(DARWIN_DLOPEN_FLAGS & DARWIN_RTLD_LOCAL, 0);
+    }
+
+    #[test]
+    fn resolve_present_mode_uses_transaction_during_live_resize_only() {
+        assert_eq!(resolve_present_mode(false, false, false), MetalPresentMode::Async);
+        assert_eq!(resolve_present_mode(true, false, false), MetalPresentMode::Transaction);
+        assert_eq!(resolve_present_mode(false, true, false), MetalPresentMode::Transaction);
+        assert_eq!(resolve_present_mode(false, false, true), MetalPresentMode::Transaction);
+        assert_eq!(resolve_present_mode(true, true, true), MetalPresentMode::Transaction);
+    }
+
+    #[test]
+    fn binary_archive_tmp_paths_are_unique_across_threads() {
+        let base = PathBuf::from("/tmp/morf-metal-test/metal-pso-0001.mtlarc");
+        let pid_tag = format!(".tmp.{}.", std::process::id());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let b = base.clone();
+                std::thread::spawn(move || (0..16).map(|_| unique_cache_tmp_path(&b)).collect::<Vec<_>>())
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        for h in handles {
+            for p in h.join().expect("thread") {
+                assert_eq!(p.parent(), base.parent());
+                let name = p.file_name().expect("file_name").to_string_lossy();
+                assert!(name.starts_with("metal-pso-0001.mtlarc.tmp."), "unexpected tmp format: {name}");
+                assert!(name.contains(&pid_tag), "missing pid in {name}");
+                let suffix = name.split_once(".tmp.").expect(".tmp.").1;
+                let parts: Vec<_> = suffix.split('.').collect();
+                assert_eq!(parts.len(), 3, "expected <pid>.<tid>.<seq>, got {suffix}");
+                assert!(parts.iter().all(|s| s.parse::<u64>().is_ok()));
+                assert!(seen.insert(p), "duplicate temp path generated");
+            }
+        }
+        assert_eq!(seen.len(), 64);
+    }
+
+    #[test]
+    fn shared_device_registry_shares_instances_invalidates_and_cleans_up_on_last_drop() {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct DummyDev(usize);
+        impl Drop for DummyDev {
+            fn drop(&mut self) { DROPS.fetch_add(1, Ordering::SeqCst); }
+        }
+
+        let reg: SharedDeviceRegistry<DummyDev> = SharedDeviceRegistry::new();
+        let inits = AtomicUsize::new(0);
+        let a = reg.acquire::<()>(|| Ok(DummyDev(inits.fetch_add(1, Ordering::SeqCst)))).expect("a");
+        let b = reg.acquire::<()>(|| Ok(DummyDev(inits.fetch_add(1, Ordering::SeqCst)))).expect("b");
+        assert!(Arc::ptr_eq(&a, &b), "multiple editor instances must share one device/queue");
+        assert_eq!(a.0, 0);
+        assert_eq!(inits.load(Ordering::SeqCst), 1);
+        assert_eq!(reg.live_count(), 2);
+
+        // Invalidation evicts the lost device for future editors without dropping while `b` still holds it.
+        reg.invalidate(&a);
+        assert_eq!(reg.live_count(), 0);
+        let c = reg.acquire::<()>(|| Ok(DummyDev(inits.fetch_add(1, Ordering::SeqCst)))).expect("c");
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_eq!(c.0, 1);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+
+        drop(a);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0, "old device must stay alive while second editor holds it");
+        drop(b);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1, "old device must drop once its last holder closes");
+        drop(c);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 2, "replacement device must drop once its last holder closes");
+        assert_eq!(reg.live_count(), 0);
+    }
+}

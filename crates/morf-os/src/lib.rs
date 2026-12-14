@@ -3,18 +3,50 @@
 //! (`RawParentHandle` for VST3/CLAP/AU/AAX), escaping OS popovers, 0 Hz push-driven
 //! `IdleScheduler`, DAW-safe `KeyboardPolicy`, and `DragSession`.
 
-pub mod bootstrap;
 pub mod dnd;
 pub mod floating;
-pub mod shell;
-pub mod ffi_bridge;
 #[allow(unsafe_code)]
 pub mod native_window;
 pub mod keys;
 pub use keys::{FieldClaim, KeyClaims};
 
+/// Desktop edge-docking configuration types shared across all OS window backends.
+pub mod shell {
+    pub const MIN_DOCK_THICKNESS_PX: u32 = 100;
+    pub const MAX_DOCK_THICKNESS_PX: u32 = 1024;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum DockEdge { Top, Bottom, Left, Right }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DockOptions {
+        pub edge: DockEdge,
+        pub thickness_px: u32,
+        pub output: Option<String>,
+        pub namespace: Option<String>,
+    }
+
+    impl DockOptions {
+        #[must_use]
+        pub fn new(edge: DockEdge, thickness_px: u32, output: Option<String>) -> Self {
+            Self {
+                edge,
+                thickness_px: thickness_px.clamp(MIN_DOCK_THICKNESS_PX, MAX_DOCK_THICKNESS_PX),
+                output,
+                namespace: None,
+            }
+        }
+
+        #[must_use]
+        pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+            self.namespace = Some(namespace.into());
+            self
+        }
+    }
+}
+
 pub use floating::{Backdrop, FALLBACK_WORK_AREA, MAX_PLUGIN_WINDOWS, OpenedWindow, Placement, PluginWindowEvent, PluginWindows, UserIntent, WindowCaps, WindowId, WindowRefused, WindowRequest, clamp_size_to_bounds, resolve_placement};
-pub use native_window::{NativeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle, WakeHandle, WindowError, WindowOpenOptions};
+pub use native_window::{NativeEvent, NativeImeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle, WakeHandle, WindowError, WindowOpenOptions};
 pub use shell::{DockEdge, DockOptions};
 #[cfg(target_os = "linux")]
 pub use native_window::probe_linux_display_libs;

@@ -160,9 +160,10 @@ impl<T: Copy> RetainedEventSlot<T> {
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use super::super::linux::{
-        Ptr, WL_MARSHAL_FLAG_DESTROY as DESTROY, WL_SHM_FORMAT_ARGB8888, WakeFd, WaylandWindow,
-        WlMarshalFlagsFn, close, create_shm_fd, mmap, munmap, protocol_interface, syscall,
+    use super::super::linux_sys::{Ptr, WakeFd, close, mmap, munmap, syscall};
+    use super::super::wayland::{
+        WL_MARSHAL_FLAG_DESTROY as DESTROY, WL_SHM_FORMAT_ARGB8888, WaylandWindow,
+        WlMarshalFlagsFn, create_shm_fd, protocol_interface,
     };
     use matari_audio_drag_and_drop::{
         DragPreview, FileSet, LinuxOutcome, PreviewFailureStage, PreviewStatus, SessionRoute,
@@ -436,7 +437,7 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use linux_impl::{WlOutboundSource, XButtonEvent, sweep_outbound_sources, x11_lmb_release_event, x11_pointer_event_from_button, x11_synthetic_button_press};
+pub(super) use linux_impl::{WlOutboundSource, XButtonEvent, spawn_fd_writer, sweep_outbound_sources, x11_lmb_release_event, x11_pointer_event_from_button, x11_synthetic_button_press};
 #[cfg(all(target_os = "linux", test))]
 pub(super) use linux_impl::make_test_source;
 #[cfg(target_os = "linux")]
