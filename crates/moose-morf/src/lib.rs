@@ -6,6 +6,7 @@
 #[cfg(all(not(target_arch = "wasm32"), panic = "abort", not(feature = "allow-panic-abort")))]
 compile_error!("moose-morf requires panic=unwind for DAW host callback safety; enable allow-panic-abort to opt out");
 
+pub mod diagnostics;
 pub mod editor;
 pub mod gpu_encode;
 pub mod guard;
@@ -14,6 +15,7 @@ pub mod kit;
 pub mod plugin;
 pub mod testing;
 
+pub use diagnostics::{diagnostics_log_dir, gpu_forced_cpu, sentinel_dir};
 pub use editor::{
     Bridge, ComputeAccess, ComputeBinding, ComputeBindingDesc, ComputeBindingKind,
     ComputeBufferDesc, ComputeBufferId, ComputeBufferUpload, ComputeCapability, ComputeDispatch,

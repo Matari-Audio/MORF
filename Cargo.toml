@@ -13,6 +13,7 @@ members = [
     "crates/morf-gpu",
     "crates/morf-hal-core",
     "crates/morf-hal-metal",
+    "crates/morf-hal-d3d11",
     "crates/morf-hal-d3d12",
     "crates/morf-hal-native",
     "crates/morf-os",
@@ -20,7 +21,6 @@ members = [
     "crates/morf-web",
     "crates/moose-morf",
     "crates/morf",
-    "crates/morf-access",
     "crates/morf-native-dialog",
     "crates/morf-headless",
 ]
@@ -42,6 +42,7 @@ morf-text = { path = "crates/morf-text" }
 morf-gpu = { path = "crates/morf-gpu" }
 morf-hal-core = { path = "crates/morf-hal-core" }
 morf-hal-metal = { path = "crates/morf-hal-metal" }
+morf-hal-d3d11 = { path = "crates/morf-hal-d3d11" }
 morf-hal-d3d12 = { path = "crates/morf-hal-d3d12" }
 morf-os = { path = "crates/morf-os" }
 morf-widgets = { path = "crates/morf-widgets" }

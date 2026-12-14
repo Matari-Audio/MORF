@@ -690,10 +690,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "morf-access"
-version = "2.0.0"
-
-[[package]]
 name = "morf-core"
 version = "2.0.0"
 
@@ -726,6 +722,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "morf-hal-d3d11"
+version = "2.0.0"
+dependencies = [
+ "morf-core",
+ "morf-gpu",
+ "morf-hal-core",
+]
+
+[[package]]
 name = "morf-hal-d3d12"
 version = "2.0.0"
 dependencies = [
@@ -751,6 +756,7 @@ dependencies = [
  "morf-geometry",
  "morf-gpu",
  "morf-hal-core",
+ "morf-hal-d3d11",
  "morf-hal-d3d12",
  "morf-hal-metal",
  "morf-theme",

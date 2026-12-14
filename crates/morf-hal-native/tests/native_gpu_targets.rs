@@ -98,7 +98,7 @@ fn native_mac_win_gpu_matches_cpu_oracle() {
     assert!(receipt.hardware_dispatched, "frame must dispatch to native GPU");
     let got = p.read_target_linear([w, h]).expect("readback");
     let mut fb = LinearFramebuffer::new(w, h);
-    fb.composite_sdf_quad([16.0, 12.0, 80.0, 60.0], 10.0, [0.25, 0.55, 0.85, 1.0]);
+    fb.composite_sdf_quad([16.0, 12.0, 80.0, 60.0], 10.0, [0.25, 0.55, 0.85, 1.0], [0.0; 4], 0.0);
     let worst = got.iter().zip(&fb.pixels).map(|(g, c)| (0..4).map(|k| (g[k] - c[k]).abs()).fold(0.0f32, f32::max)).fold(0.0f32, f32::max);
     assert!(worst <= 4.0 / 1024.0, "GPU vs CPU max error {worst}");
 }

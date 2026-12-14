@@ -414,3 +414,34 @@ fn malformed_stroke_window_saturates_without_underflow() {
     assert_eq!(stroke_window_extent([10, 20, 10, 20]), [0, 0]);
     assert_eq!(stroke_window_extent([10, 20, 110, 80]), [100, 60]);
 }
+
+#[test]
+fn darwin_hardening_invariants_rtld_present_mode_tmp_paths_and_shared_registry() {
+    use morf_hal_metal::{
+        DARWIN_DLOPEN_FLAGS, DARWIN_RTLD_LOCAL, DARWIN_RTLD_NOW, MetalPresentMode,
+        SharedDeviceRegistry, resolve_present_mode, unique_cache_tmp_path,
+    };
+
+    assert_eq!(DARWIN_DLOPEN_FLAGS, DARWIN_RTLD_NOW | DARWIN_RTLD_LOCAL);
+    assert_eq!(DARWIN_DLOPEN_FLAGS, 0x2 | 0x4);
+    assert_eq!(resolve_present_mode(false, false, false), MetalPresentMode::Async);
+    assert_eq!(resolve_present_mode(true, false, false), MetalPresentMode::Transaction);
+    assert_eq!(resolve_present_mode(false, true, false), MetalPresentMode::Transaction);
+    assert_eq!(resolve_present_mode(false, false, true), MetalPresentMode::Transaction);
+
+    let p = PathBuf::from("/tmp/morf-metal-parity/cache.mtlarc");
+    let t1 = unique_cache_tmp_path(&p);
+    let t2 = unique_cache_tmp_path(&p);
+    assert_ne!(t1, t2);
+    assert_eq!(t1.parent(), p.parent());
+
+    let reg: SharedDeviceRegistry<u64> = SharedDeviceRegistry::new();
+    let d1 = reg.acquire::<()>(|| Ok(42)).expect("d1");
+    let d2 = reg.acquire::<()>(|| Ok(99)).expect("d2");
+    assert_eq!(*d1, 42);
+    assert_eq!(*d2, 42);
+    assert_eq!(reg.live_count(), 2);
+    drop(d1);
+    drop(d2);
+    assert_eq!(reg.live_count(), 0);
+}

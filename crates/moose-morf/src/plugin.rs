@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{JoinHandle, ThreadId};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use moose_core::editor::{Editor, PluginContext, RawWindowHandle, for_test_params};
 use moose_core::local_params::LocalParams;
@@ -456,7 +456,7 @@ fn step_windows<V: View>(ed: &mut MorfEditor<V>, mgr: &mut PluginWindowManager, 
     active
 }
 
-type BuiltEditorState = (MorfEditor<DynView>, PluginWindowManager, EditorWindows, (u32, u32));
+type BuiltEditorState = (Box<MorfEditor<DynView>>, PluginWindowManager, EditorWindows, (u32, u32));
 
 fn build_editor_state(
     win: NativeWindow, size: (u32, u32), min: (u32, u32), max: Option<(u32, u32)>, scale: f64,
@@ -470,7 +470,7 @@ fn build_editor_state(
     let granted = win.granted_backdrop();
     let wh_for_build = win_handle.clone();
     let host = context.clone();
-    let mut ed = MorfEditor::from_window_with_compute(
+    let mut ed = Box::new(MorfEditor::from_window_with_compute(
         win,
         init_size.0,
         init_size.1,
@@ -478,7 +478,7 @@ fn build_editor_state(
         granted,
         win_handle.compute(),
         move |_| DynView(build(context, wh_for_build)),
-    )?;
+    )?);
     ed.set_intent_cell(win_handle.intent_cell());
     ed.on_passed_xkb_key(move |[keycode, keysym, mods], pressed| { let _ = host.forward_xkb_key(keycode, keysym, mods, pressed); });
     ed.set_declared_min_size(if is_docked { (1, 1) } else { min });
@@ -486,7 +486,7 @@ fn build_editor_state(
     Ok((ed, PluginWindowManager::new(caps), win_handle, init_size))
 }
 
-struct EmbeddedEditor { ed: MorfEditor<DynView>, mgr: PluginWindowManager, win_handle: EditorWindows, last: Instant, on_native_close: Option<Arc<dyn Fn() + Send + Sync>> }
+struct EmbeddedEditor { ed: Box<MorfEditor<DynView>>, mgr: PluginWindowManager, win_handle: EditorWindows, last: Instant, on_native_close: Option<Arc<dyn Fn() + Send + Sync>> }
 
 impl EmbeddedEditor {
     fn pump(&mut self, mailbox: &EditorMailbox) {
@@ -504,9 +504,9 @@ impl EmbeddedEditor {
 }
 
 #[derive(Default)]
-struct OwnerTable { windows: HashMap<u64, Box<EmbeddedEditor>>, retired: Arc<Mutex<Vec<u64>>> }
+struct OwnerTable { windows: HashMap<u64, EmbeddedEditor>, retired: Arc<Mutex<Vec<u64>>> }
 impl OwnerTable {
-    fn take_retired(&mut self) -> Vec<Box<EmbeddedEditor>> {
+    fn take_retired(&mut self) -> Vec<EmbeddedEditor> {
         let keys = { let mut r = lock_unpoison(&self.retired); if r.is_empty() { return Vec::new(); } std::mem::take(&mut *r) };
         keys.into_iter().filter_map(|k| self.windows.remove(&k)).collect()
     }
@@ -536,7 +536,7 @@ struct EmbeddedSlot {
 }
 
 impl EmbeddedSlot {
-    fn adopt(host: Box<EmbeddedEditor>, mailbox: Arc<EditorMailbox>) -> Self {
+    fn adopt(host: EmbeddedEditor, mailbox: Arc<EditorMailbox>) -> Self {
         let (key, fd, owner) = (NEXT_EMBEDDED_KEY.fetch_add(1, Ordering::Relaxed), host.ed.window().event_fd(), std::thread::current().id());
         let retired = edit_table(|t| { t.windows.insert(key, host); Arc::clone(&t.retired) }).unwrap_or_default();
         Self { key, fd, owner, retired, mailbox }
@@ -576,8 +576,65 @@ type BuildView = dyn Fn(PluginContext, EditorWindows) -> Box<dyn View> + Send + 
 type WakeHook = dyn Fn(Option<WakeHandle>) + Send + Sync;
 type CloseSizeHook = dyn Fn((u32, u32)) + Send + Sync;
 
+/// Bounded stack size (8 MiB) for background editor threads (Linux X11 / floating Wayland / headless).
+const EDITOR_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+/// Bounded wait for background editor thread startup so a stuck open never wedges the host UI thread.
+const EDITOR_THREAD_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded wait for background editor thread teardown so close never deadlocks the host UI thread.
+const EDITOR_THREAD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct ThreadExitSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for ThreadExitSignal {
+    fn drop(&mut self) {
+        *lock_unpoison(&self.0.0) = true;
+        self.0.1.notify_all();
+    }
+}
+
+fn wait_thread_done(done: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut finished = lock_unpoison(&done.0);
+    while !*finished {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if rem.is_zero() {
+            return false;
+        }
+        let (guard, res) = done.1.wait_timeout(finished, rem).unwrap_or_else(std::sync::PoisonError::into_inner);
+        finished = guard;
+        if res.timed_out() {
+            return *finished;
+        }
+    }
+    true
+}
+
+/// Maps a host [`RawWindowHandle`] to host-thread [`ParentWindow`] embedding when the target OS
+/// requires host-thread UI ownership (macOS AppKit main thread, Win32 embedded child HWND to avoid
+/// cross-thread `WS_CHILD` AB-BA deadlocks, and Wayland shared/nested surfaces).
+fn embedded_parent(parent: RawWindowHandle) -> Option<ParentWindow> {
+    match parent {
+        RawWindowHandle::WaylandSurface { display, surface } => {
+            Some(ParentWindow::from_wl_display_and_surface(display, surface))
+        }
+        RawWindowHandle::WaylandNested { socket, token } => {
+            Some(ParentWindow::from_wayland_nested(socket, token))
+        }
+        RawWindowHandle::AppKit(view) => Some(ParentWindow::from_ns_view(view)),
+        RawWindowHandle::Win32(hwnd) if !hwnd.is_null() => Some(ParentWindow::from_win32_hwnd(hwnd)),
+        _ => None,
+    }
+}
+
 enum ActiveEditor {
-    Threaded { mailbox: Arc<EditorMailbox>, wake: WakeHandle, thread: JoinHandle<()> },
+    Threaded {
+        mailbox: Arc<EditorMailbox>,
+        wake: WakeHandle,
+        thread: JoinHandle<()>,
+        done: Arc<(Mutex<bool>, Condvar)>,
+    },
     Embedded(EmbeddedSlot),
 }
 
@@ -587,8 +644,9 @@ impl ActiveEditor {
     }
 }
 
-/// A complete resizable moose [`Editor`]: threaded on X11/Win32/AppKit/floating Wayland and
-/// host-driven on embedded Wayland, sleeping at 0 Hz until input or a [`WakeHandle`] wake.
+/// A complete resizable moose [`Editor`]: host-thread driven (`Embedded`) on macOS AppKit,
+/// embedded Win32 child HWNDs, and embedded Wayland, and threaded (8 MiB stack, 0 Hz sleep) on
+/// Linux X11, floating Wayland, and headless tests.
 pub struct PluginEditor {
     title: &'static str,
     size: (u32, u32),
@@ -710,36 +768,60 @@ impl PluginEditor {
             c.transient = self.last_transient.clone();
             c.activation_token = self.last_activation_token.clone();
         }
-        let (build, mb) = (Arc::clone(&self.build), Arc::clone(&mailbox));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let (build, mb, done_worker) = (Arc::clone(&self.build), Arc::clone(&mailbox), Arc::clone(&done));
         let (tx, rx) = mpsc::sync_channel::<WakeHandle>(1);
-        let thread = std::thread::Builder::new().name(format!("{}-editor", self.title.to_lowercase())).spawn(move || {
-            let (pw, ph) = phys_size(opts.size, opts.scale);
-            let win_opts = WindowOpenOptions { dock: opts.dock.clone(), backdrop: opts.backdrop };
-            let open_res = NativeWindow::open_with_options(parent, pw, ph, &opts.title, win_opts).and_then(|mut win| {
-                if let Some(wa) = opts.headless_work_area { win.set_work_area(Some(wa)); }
-                if let Some(c) = opts.headless_caps { win.set_window_caps(c); }
-                mb.dock_reserved.store(win.is_dock_reserved(), Ordering::Release);
-                let (mut ed, mut mgr, win_handle, _) = build_editor_state(win, opts.size, opts.min, opts.max, opts.scale, context, &*build)?;
-                mb.apply_to(&mut ed, &mut mgr);
-                mb.publish_live(&ed, mgr.count());
-                let _ = tx.send(ed.wake_handle());
-                let res = ed.run_with(&mb.stop, |ed, dt, fds| {
-                    mb.apply_to(ed, &mut mgr);
-                    step_windows(ed, &mut mgr, &win_handle, &mb, dt, Some(fds))
+        let thread = std::thread::Builder::new()
+            .name(format!("{}-editor", self.title.to_lowercase()))
+            .stack_size(EDITOR_THREAD_STACK_SIZE)
+            .spawn(move || {
+                let _exit = ThreadExitSignal(done_worker);
+                let (pw, ph) = phys_size(opts.size, opts.scale);
+                let win_opts = WindowOpenOptions { dock: opts.dock.clone(), backdrop: opts.backdrop };
+                let open_res = NativeWindow::open_with_options(parent, pw, ph, &opts.title, win_opts).and_then(|mut win| {
+                    if let Some(wa) = opts.headless_work_area { win.set_work_area(Some(wa)); }
+                    if let Some(c) = opts.headless_caps { win.set_window_caps(c); }
+                    mb.dock_reserved.store(win.is_dock_reserved(), Ordering::Release);
+                    let (mut ed, mut mgr, win_handle, _) = build_editor_state(win, opts.size, opts.min, opts.max, opts.scale, context, &*build)?;
+                    mb.apply_to(&mut ed, &mut mgr);
+                    mb.publish_live(&ed, mgr.count());
+                    let _ = tx.send(ed.wake_handle());
+                    let res = ed.run_with(&mb.stop, |ed, dt, fds| {
+                        mb.apply_to(ed, &mut mgr);
+                        step_windows(ed, &mut mgr, &win_handle, &mb, dt, Some(fds))
+                    });
+                    let final_sz = ed.clamp_logical_size(ed.logical_size());
+                    mb.live_size.store(pack_size(final_sz.0, final_sz.1), Ordering::Release);
+                    mgr.close_all();
+                    mb.plugin_window_count.store(0, Ordering::Release);
+                    if ed.close_requested() && let Some(cb) = &opts.on_native_close { cb(); }
+                    res
                 });
-                let final_sz = ed.clamp_logical_size(ed.logical_size());
-                mb.live_size.store(pack_size(final_sz.0, final_sz.1), Ordering::Release);
-                mgr.close_all();
-                mb.plugin_window_count.store(0, Ordering::Release);
-                if ed.close_requested() && let Some(cb) = &opts.on_native_close { cb(); }
-                res
+                if let Err(error) = open_res {
+                    crate::diagnostics::log_event("error", "editor.threaded_open_failed", &format!("{}: {error}", opts.title));
+                    eprintln!("{} editor: {error}", opts.title);
+                }
             });
-            if let Err(error) = open_res { eprintln!("{} editor: {error}", opts.title); }
-        });
-        let thread = match thread { Ok(t) => t, Err(e) => return eprintln!("{} editor: {e}", self.title) };
-        let Ok(wake) = rx.recv() else { return drop(thread.join()) };
+        let thread = match thread {
+            Ok(t) => t,
+            Err(e) => {
+                crate::diagnostics::log_event("error", "editor.thread_spawn_failed", &format!("{}: {e}", self.title));
+                return eprintln!("{} editor: {e}", self.title);
+            }
+        };
+        let wake = match rx.recv_timeout(EDITOR_THREAD_STARTUP_TIMEOUT) {
+            Ok(wake) => wake,
+            Err(err) => {
+                mailbox.stop.store(true, Ordering::Release);
+                crate::diagnostics::log_event("error", "editor.thread_startup_failed", &format!("{}: {err}", self.title));
+                if wait_thread_done(&done, EDITOR_THREAD_SHUTDOWN_TIMEOUT) {
+                    let _ = thread.join();
+                }
+                return;
+            }
+        };
         if let Some(hook) = &self.on_wake { hook(Some(wake.clone())); }
-        self.active = Some(ActiveEditor::Threaded { mailbox, wake, thread });
+        self.active = Some(ActiveEditor::Threaded { mailbox, wake, thread, done });
     }
 
     fn open_embedded_window(&mut self, win: Result<NativeWindow, WindowError>, context: PluginContext) {
@@ -753,14 +835,17 @@ impl PluginEditor {
         let state = win.and_then(|w| build_editor_state(w, self.size, self.min, self.max, self.scale, context, &*self.build));
         let (mut ed, mgr, win_handle, init_size) = match state {
             Ok(s) => s,
-            Err(e) => return eprintln!("{} editor: {e}", self.title),
+            Err(e) => {
+                crate::diagnostics::log_event("error", "editor.embedded_open_failed", &format!("{}: {e}", self.title));
+                return eprintln!("{} editor: {e}", self.title);
+            }
         };
         let (wake, mailbox) = (ed.wake_handle(), Arc::new(EditorMailbox::new(init_size)));
         mailbox.dock_reserved.store(ed.window().is_dock_reserved(), Ordering::Release);
         if let Some(h) = &self.last_transient { let _ = ed.window_mut().set_wayland_transient(h); }
         if let Some(t) = &self.last_activation_token { let _ = ed.window_mut().set_wayland_activation_token(t); }
         mailbox.publish_live(&ed, 0);
-        let slot = EmbeddedSlot::adopt(Box::new(EmbeddedEditor { ed, mgr, win_handle, last: Instant::now(), on_native_close }), mailbox);
+        let slot = EmbeddedSlot::adopt(EmbeddedEditor { ed, mgr, win_handle, last: Instant::now(), on_native_close }, mailbox);
         if let Some(hook) = &self.on_wake { hook(Some(wake)); }
         self.active = Some(ActiveEditor::Embedded(slot));
     }
@@ -924,6 +1009,7 @@ impl Editor for PluginEditor {
     }
     fn on_fd(&mut self) { if let Some(ActiveEditor::Embedded(slot)) = &self.active { slot.with(|h| h.pump(&slot.mailbox)); } }
     fn on_timer(&mut self) { self.on_fd(); }
+    fn idle(&mut self) { self.on_timer(); }
     fn wants_write(&self) -> bool {
         match &self.active { Some(ActiveEditor::Embedded(slot)) => slot.with(|h| h.ed.window().wants_write()).unwrap_or(false), _ => false }
     }
@@ -942,12 +1028,7 @@ impl Editor for PluginEditor {
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
         self.close();
         let (pw, ph) = phys_size(self.size, self.scale);
-        let embedded = match parent {
-            RawWindowHandle::WaylandSurface { display, surface } => Some(ParentWindow::from_wl_display_and_surface(display, surface)),
-            RawWindowHandle::WaylandNested { socket, token } => Some(ParentWindow::from_wayland_nested(socket, token)),
-            _ => None,
-        };
-        if let Some(p) = embedded {
+        if let Some(p) = embedded_parent(parent) {
             self.open_embedded_window(NativeWindow::open(p, pw, ph, self.title), context);
             return;
         }
@@ -960,10 +1041,14 @@ impl Editor for PluginEditor {
         let Some(active) = self.active.take() else { return };
         if let Some(hook) = &self.on_wake { hook(None); }
         let final_size = match active {
-            ActiveEditor::Threaded { mailbox, wake, thread } => {
+            ActiveEditor::Threaded { mailbox, wake, thread, done } => {
                 mailbox.stop.store(true, Ordering::Release);
                 wake.wake();
-                let _ = thread.join();
+                if wait_thread_done(&done, EDITOR_THREAD_SHUTDOWN_TIMEOUT) {
+                    let _ = thread.join();
+                } else {
+                    crate::diagnostics::log_event("warn", "editor.thread_shutdown_timeout", self.title);
+                }
                 mailbox.plugin_window_count.store(0, Ordering::Release);
                 unpack_size(mailbox.live_size.load(Ordering::Acquire)).unwrap_or(self.size)
             }
@@ -1131,10 +1216,145 @@ mod child_window_tests {
         let mailbox = Arc::new(EditorMailbox::new((1000, 312)));
         let headless = NativeWindow::open(ParentWindow::Headless, 440, 156, "Locked").expect("headless");
         let wake = headless.wake_handle();
+        let done = Arc::new((Mutex::new(true), Condvar::new()));
         let thread = std::thread::spawn(|| {});
-        locked.active = Some(ActiveEditor::Threaded { mailbox, wake, thread });
+        locked.active = Some(ActiveEditor::Threaded { mailbox, wake, thread, done });
         locked.close();
         assert_eq!(locked.size(), (880, 312));
         assert_eq!(*closed.lock().unwrap(), Some((880, 312)));
+    }
+
+    #[test]
+    fn embedded_parent_routes_appkit_win32_and_wayland_but_keeps_x11_and_null_win32_threaded() {
+        let non_null = std::ptr::dangling_mut::<std::ffi::c_void>();
+        assert_eq!(
+            embedded_parent(RawWindowHandle::AppKit(non_null)),
+            Some(ParentWindow::AppKit(non_null as usize))
+        );
+        assert_eq!(
+            embedded_parent(RawWindowHandle::AppKit(std::ptr::null_mut())),
+            Some(ParentWindow::AppKit(0))
+        );
+        assert_eq!(
+            embedded_parent(RawWindowHandle::Win32(non_null)),
+            Some(ParentWindow::Win32(non_null as usize))
+        );
+        assert_eq!(
+            embedded_parent(RawWindowHandle::Win32(std::ptr::null_mut())),
+            None,
+            "null Win32 handle is top-level standalone and must stay threaded"
+        );
+        assert_eq!(
+            embedded_parent(RawWindowHandle::X11(0x1234)),
+            None,
+            "Linux X11 embedding must stay threaded"
+        );
+        assert_eq!(
+            embedded_parent(RawWindowHandle::WaylandSurface { display: non_null, surface: non_null }),
+            Some(ParentWindow::WaylandOnDisplay { display: non_null as usize, surface: non_null as usize })
+        );
+    }
+
+    #[test]
+    fn embedded_host_thread_lifecycle_pumps_via_timer_and_idle_resizes_and_closes_cleanly() {
+        struct CounterView {
+            builds: Arc<std::sync::atomic::AtomicUsize>,
+            dirty: Arc<AtomicBool>,
+        }
+        impl View for CounterView {
+            fn build(&mut self, _ui: &mut morf::Ui) -> morf::El {
+                self.builds.fetch_add(1, Ordering::SeqCst);
+                morf::prelude::block(64.0, 32.0).fill(morf::Color::oklch(0.6, 0.1, 180.0))
+            }
+            fn changed(&mut self) -> bool {
+                self.dirty.swap(false, Ordering::AcqRel)
+            }
+        }
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let builds_clone = Arc::clone(&builds);
+        let dirty = Arc::new(AtomicBool::new(false));
+        let dirty_clone = Arc::clone(&dirty);
+        let closed_size = Arc::new(Mutex::new(None));
+        let closed_slot = Arc::clone(&closed_size);
+
+        let mut editor = PluginEditor::new("EmbeddedHostThread", (400, 200), (200, 100), move |_| {
+            CounterView {
+                builds: Arc::clone(&builds_clone),
+                dirty: Arc::clone(&dirty_clone),
+            }
+        })
+        .max_size_limit((1200, 600))
+        .with_aspect_ratio(2, 1)
+        .on_close_size(move |sz| { *closed_slot.lock().unwrap() = Some(sz); });
+
+        let win = NativeWindow::open(ParentWindow::Headless, 400, 200, "EmbeddedHostThread");
+        editor.open_embedded_window(
+            win,
+            moose_core::editor::for_test_params(Arc::new(moose_params::DynamicParams::<0>::new())),
+        );
+        assert!(editor.is_open(), "embedded editor must open synchronously on host thread");
+        assert!(matches!(editor.active, Some(ActiveEditor::Embedded(_))));
+
+        // Helper to advance the embedded frame clock past one 60 Hz refresh interval without sleeping.
+        let advance_frame = |ed: &PluginEditor| {
+            if let Some(ActiveEditor::Embedded(slot)) = &ed.active {
+                slot.with(|h| {
+                    h.last = h.last.checked_sub(Duration::from_millis(25)).unwrap_or(h.last);
+                });
+            }
+        };
+
+        // Pump via host timer (VST3/CLAP/AU) and idle (AAX/standalone).
+        advance_frame(&editor);
+        editor.on_timer();
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "on_timer must render initial frame on the host thread");
+
+        // Resize, scale change, dirty view update, and idle() pump while embedded.
+        // Note: `set_size` / `set_scale_factor` invoke `notify_mailbox` -> `pump`, which may
+        // legitimately render if >1 refresh interval elapsed under parallel test load; snapshot
+        // `builds` immediately before setting `dirty` so `idle()` is asserted deterministically.
+        assert!(editor.set_size(600, 300));
+        assert_eq!(editor.size(), (600, 300));
+        editor.set_scale_factor(2.0);
+        let builds_before_idle = builds.load(Ordering::SeqCst);
+        dirty.store(true, Ordering::Release);
+        advance_frame(&editor);
+        editor.idle();
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            builds_before_idle + 1,
+            "idle() must pump Embedded editors on the host thread"
+        );
+        assert_eq!(editor.window_scale(), Some(2.0), "scale factor must propagate on host-thread pump");
+
+        editor.host_visibility(false);
+        editor.on_timer();
+        editor.host_visibility(true);
+        editor.set_backdrop(Backdrop::Frosted);
+        let builds_before_timer = builds.load(Ordering::SeqCst);
+        dirty.store(true, Ordering::Release);
+        advance_frame(&editor);
+        editor.on_timer();
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            builds_before_timer + 1,
+            "on_timer must continue pumping after visibility/backdrop updates"
+        );
+
+        // Close synchronously on host thread and persist final logical size.
+        editor.close();
+        assert!(!editor.is_open());
+        assert_eq!(*closed_size.lock().unwrap(), Some((600, 300)));
+    }
+
+    #[test]
+    fn wait_thread_done_respects_signal_and_bounded_timeout() {
+        let signaled = Arc::new((Mutex::new(true), Condvar::new()));
+        assert!(wait_thread_done(&signaled, Duration::from_millis(50)));
+
+        let stuck = Arc::new((Mutex::new(false), Condvar::new()));
+        let start = Instant::now();
+        assert!(!wait_thread_done(&stuck, Duration::from_millis(25)));
+        assert!(start.elapsed() < Duration::from_millis(500), "wait_thread_done must not block indefinitely");
     }
 }

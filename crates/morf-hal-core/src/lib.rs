@@ -6,7 +6,6 @@
 
 pub mod arena;
 pub mod atlas;
-pub mod bootstrap;
 pub mod compute;
 pub mod effects;
 pub mod ffi;

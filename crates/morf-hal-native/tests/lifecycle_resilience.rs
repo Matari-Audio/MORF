@@ -1,38 +1,9 @@
-//! Bootstrap lifecycle, fence ring, and crash-sentinel resilience suites
+//! Crash-sentinel resilience and Vulkan post-output size-class suites
 //! (moved out of `src/` so tests do not consume the crate LOC budget).
 
-use morf_hal_native::bootstrap::*;
 use morf_hal_native::resilience::*;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-#[test]
-fn lifecycle_swapchain_resize_fence_ring_and_shader_plan() {
-    assert!(ShaderBuildPlan::morf_next().validate_ssbo_strides().is_ok());
-    let mut gpu = NativeGpuLifecycle::new(BackendKind::Mock);
-    gpu.initialize(SwapchainConfig::new_srgb(1280, 720, PresentMode::Fifo)).expect("init");
-    assert_eq!(gpu.offscreen().expect("offscreen").byte_size(), 1280 * 720 * 8);
-
-    let f1 = gpu.begin_frame().expect("f1");
-    assert_eq!(gpu.present_frame(f1.slot_index, f1.epoch, true).expect("present"), LifecycleState::Suboptimal);
-    assert_eq!(gpu.recreate_swapchain(1920, 1080).expect("resize"), 2);
-    gpu.mark_out_of_date().expect("ood");
-    assert!(gpu.begin_frame().is_err());
-    assert_eq!(gpu.recreate_swapchain(1600, 900).expect("recover"), 3);
-    gpu.destroy();
-    assert_eq!(gpu.state(), LifecycleState::Destroyed);
-
-    let mut ring = FenceRing::new();
-    let s0 = ring.acquire_next().expect("s0");
-    let _ = (ring.acquire_next().expect("s1"), ring.acquire_next().expect("s2"));
-    assert!(matches!(ring.acquire_next(), Err(BootstrapError::FenceBusy { slot: 0, epoch: 1 })));
-    ring.signal_slot(s0.slot_index, s0.epoch).expect("sig");
-    assert_eq!(ring.signal_slot(s0.slot_index, s0.epoch), Err(BootstrapError::InvalidFenceSlot(s0.slot_index)));
-    assert_eq!(ring.acquire_next().expect("s3").epoch, 4);
-    assert!(SurfaceFormat::Bgra8Unorm.needs_software_srgb() && SurfaceFormat::Rgba8Unorm.needs_software_srgb() && !SurfaceFormat::Bgra8UnormSrgb.needs_software_srgb());
-    let unorm_cfg = SwapchainConfig { format: SurfaceFormat::Bgra8Unorm, ..SwapchainConfig::new_srgb(800, 600, PresentMode::Fifo) };
-    assert!(unorm_cfg.validate().is_ok() && SwapchainConfig { format: SurfaceFormat::Rgba16FloatLinear, ..unorm_cfg }.validate().is_err());
-}
 
 fn fp(version: &str) -> DriverFingerprint {
     DriverFingerprint { backend: "vulkan".into(), vendor_id: 0x10de, device_id: 0x2684, driver_version: version.into() }

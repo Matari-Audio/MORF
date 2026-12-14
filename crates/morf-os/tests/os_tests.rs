@@ -1,17 +1,15 @@
 #![forbid(unsafe_code)]
 
-use morf_os::bootstrap::{EventLoopConfig, LoopAction, NativeEventLoopDriver, OsEvent};
 use morf_os::dnd::{DRAG_PREVIEW_SIZE, DragCoordinator, DragError, DragPreview, DropData, DropEffect, HeadlessDragPort, InboundDropEvent, OutboundDragSpec};
-use morf_os::ffi_bridge::{FfiDispatchError, OsCommandExecutor, ProtocolAuditSink};
-use morf_os::shell::{CursorCommand, CursorLockSession, DockEdge, DockOptions, MonitorDesc, ScalingContext, SystemPreferences, resolve_dock_rect, resolve_monitor_for_point};
 use morf_os::{
     DesktopProtocol, DragPayload, DragSession, FocusAction, FrameDecision, IdleScheduler, KeyCode,
     KeyDisposition, KeyEvent, KeyboardPolicy, LogicalPoint, LogicalRect, LogicalSize, Modifiers,
     NativeCommand, NativeEvent, NativeKey, NativeMods, NativeWindow, OsWindowDriver, ParentWindow,
-    PhysicalSize, PluginFormat, PopoverPlacement, PopoverWindowKind, RawParentHandle,
-    RawSurfaceHandle, ScaleFactor, SurfaceId, WS_POPUP, WakeFlag, WakeHandle, WidgetId,
-    WindowError,
+    PluginFormat, PopoverPlacement, PopoverWindowKind, RawParentHandle, RawSurfaceHandle,
+    ScaleFactor, WS_POPUP, WakeFlag, WakeHandle, WidgetId,
 };
+#[cfg(target_os = "linux")]
+use morf_os::WindowError;
 
 #[test]
 fn daw_embed_escaping_popover_0hz_idle_keyboard_and_drag() {
@@ -52,24 +50,6 @@ fn daw_embed_escaping_popover_0hz_idle_keyboard_and_drag() {
 }
 
 #[test]
-fn event_loop_holds_0hz_wakes_on_audio_and_propagates_dpi_resize() {
-    let wake = WakeFlag::new();
-    let cfg = EventLoopConfig::new(DesktopProtocol::LinuxWayland, 960, 600, ScaleFactor::new(1.5).expect("scale"));
-    let mut drv = NativeEventLoopDriver::new(cfg, OsWindowDriver::new(DesktopProtocol::LinuxWayland), IdleScheduler::new(wake.clone()), wake);
-
-    assert_eq!(drv.next_action(), LoopAction::WaitForever0Hz);
-    assert_eq!(drv.push_event(OsEvent::AudioWake), LoopAction::PollImmediate);
-    assert_eq!(drv.mark_frame_presented(false), LoopAction::WaitForever0Hz);
-
-    let next_scale = ScaleFactor::new(2.0).expect("2x");
-    assert_eq!(drv.push_event(OsEvent::Resize { width: 1280, height: 720, scale: next_scale }), LoopAction::WaitUntilVSync);
-    assert_eq!(drv.size(), (1280, 720));
-    assert_eq!(drv.scale(), next_scale);
-    assert_eq!(drv.resize_generation(), 1);
-    assert_eq!(drv.shutdown(), LoopAction::Exit);
-}
-
-#[test]
 fn coordinator_enforces_single_outbound_and_tracks_inbound_drops() {
     let (w, h) = DRAG_PREVIEW_SIZE;
     let preview = DragPreview::new(w, h, vec![255; (w * h * 4) as usize]).expect("preview");
@@ -91,96 +71,6 @@ fn coordinator_enforces_single_outbound_and_tracks_inbound_drops() {
     assert_eq!(coord.inbound_position(), Some((42.0, 18.5)));
     coord.handle_inbound(InboundDropEvent::Drop(inbound.clone()));
     assert_eq!(coord.take_last_drop(), Some(inbound));
-}
-
-#[test]
-fn scaling_monitor_dock_cursor_lock_and_prefs() {
-    let monitors = vec![
-        MonitorDesc {
-            id: 1,
-            name: "eDP-1".to_owned(),
-            work_area: LogicalRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 },
-            scale: ScaleFactor::new(2.0).expect("2x"),
-            primary: true,
-        },
-        MonitorDesc {
-            id: 2,
-            name: "DP-2".to_owned(),
-            work_area: LogicalRect { x: 1920.0, y: 0.0, width: 2560.0, height: 1440.0 },
-            scale: ScaleFactor::new(1.25).expect("1.25x"),
-            primary: false,
-        },
-    ];
-    let ctx = ScalingContext::new(ScaleFactor::new(1.5).expect("1.5"), Some(ScaleFactor::new(2.0).expect("2.0")), 1.25, 0.8);
-    assert_eq!(ctx.wayland_scale_120(), 240);
-    assert_eq!(ctx.logical_to_physical(LogicalSize::new(400.0, 250.0)), PhysicalSize { width: 800, height: 500 });
-
-    assert_eq!(resolve_monitor_for_point(&monitors, LogicalPoint::new(2400.0, 700.0)).map(|m| m.id), Some(2));
-    let opts = DockOptions::new(DockEdge::Bottom, 180, Some("DP-2".to_owned()));
-    let (id, rect, scale) = resolve_dock_rect(&monitors, &opts).expect("dock");
-    assert_eq!((id, rect, scale.get()), (2, LogicalRect::new(1920.0, 1260.0, 2560.0, 180.0), 1.25));
-
-    let anchor = LogicalPoint::new(320.0, 240.0);
-    let mut lock = CursorLockSession::new();
-    assert_eq!(lock.begin(anchor), CursorCommand::HideAndConfine(anchor));
-    assert_eq!(lock.on_pointer_sample(LogicalPoint::new(335.0, 228.0)), (15.0, -12.0, Some(CursorCommand::WarpTo(anchor))));
-    assert_eq!(lock.release(), Some(CursorCommand::ShowAt(anchor)));
-
-    let base = SystemPreferences::default();
-    assert!(base.diff_changed(&SystemPreferences { reduced_motion: true, ..base }));
-}
-
-#[test]
-fn audit_sink_validates_wayland_subsurface_and_xdg_popup_sequence() {
-    let mut drv = OsWindowDriver::new(DesktopProtocol::LinuxWayland);
-    let child = drv
-        .create_child_view(
-            RawParentHandle::WaylandSubsurface(0x5555),
-            PluginFormat::Clap,
-            LogicalRect::new(0.0, 0.0, 900.0, 560.0),
-            ScaleFactor::new(1.25).expect("scale"),
-        )
-        .expect("child");
-    let _ = drv.configure_fractional_scale(child, ScaleFactor::new(1.5).expect("scale")).expect("scale");
-    let _ = drv
-        .spawn_escaping_popover(
-            child,
-            LogicalRect::new(820.0, 500.0, 60.0, 24.0),
-            LogicalSize::new(220.0, 140.0),
-            PopoverPlacement::Below,
-            LogicalRect::new(0.0, 0.0, 1920.0, 1080.0),
-        )
-        .expect("popup");
-    drv.arm_display_link(child, true, 120).expect("arm");
-
-    let mut sink = ProtocolAuditSink::new(DesktopProtocol::LinuxWayland);
-    let executed = sink.drain_and_execute(&mut drv).expect("valid wayland sequence");
-    assert_eq!(executed, 4);
-    assert_eq!(sink.live_surfaces().len(), 2);
-    assert!(sink.display_link_armed());
-    assert_eq!(
-        sink.call_trace(),
-        &[
-            "wl_subcompositor::get_subsurface",
-            "wp_fractional_scale_v1::preferred_scale",
-            "xdg_surface::get_popup",
-            "wl_surface::frame",
-        ]
-    );
-}
-
-#[test]
-fn audit_sink_rejects_protocol_mismatch_and_unknown_owner() {
-    let mut drv = OsWindowDriver::new(DesktopProtocol::MacOsCocoa);
-    let mut wrong_sink = ProtocolAuditSink::new(DesktopProtocol::WindowsWin32DComp);
-    assert!(matches!(
-        wrong_sink.drain_and_execute(&mut drv),
-        Err(FfiDispatchError::ProtocolMismatch { .. })
-    ));
-
-    let mut sink = ProtocolAuditSink::new(DesktopProtocol::WindowsWin32DComp);
-    let bad = NativeCommand::ArmDisplayLink { surface: SurfaceId(99), armed: true, target_hz: 60 };
-    assert_eq!(sink.execute(&bad), Err(FfiDispatchError::UnknownSurface(SurfaceId(99))));
 }
 
 #[test]
