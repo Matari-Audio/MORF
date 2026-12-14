@@ -461,6 +461,8 @@ pub struct MorfEditor<V: View> {
     /// Inbound OS file-drop session state (enter payload and last hover position).
     dnd: DragCoordinator,
     pace: ResizePace,
+    diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    first_frame_reported: bool,
     #[cfg(feature = "hot-reload")]
     hot_reload: ShaderHotReloader,
 }
@@ -647,12 +649,27 @@ fn register_default_atlases(gpu: &mut GpuPresenter) -> Result<(), (AtlasTextureI
     Ok(())
 }
 
+#[inline(never)]
+fn record_gpu_probe_result(gpu: &GpuPresenter, driver_version: &str) {
+    let caps = gpu.capabilities();
+    let backend_label = format!("{:?}", caps.backend);
+    moose_core::diagnostics::record_gpu_info(&backend_label, caps.device_name, driver_version);
+    moose_core::diagnostics::record_milestone(
+        moose_core::diagnostics::Milestone::GpuDeviceOk,
+        &format!("{backend_label}: {}", caps.device_name),
+    );
+}
+
 fn init_gpu_with_sentinel<S: SentinelStore>(
     sentinel: &mut CrashSentinel<S>,
     force_cpu: bool,
     probe_fn: impl FnOnce() -> GpuPresenter,
 ) -> (GpuPresenter, bool) {
     let (backend, fp) = platform_driver_fingerprint();
+    moose_core::diagnostics::record_milestone(
+        moose_core::diagnostics::Milestone::GpuProbeEnter,
+        backend,
+    );
     let tripped = sentinel.is_tripped(&fp);
     match PresentationPolicy::select(force_cpu, true, tripped, backend) {
         PresentationPath::SoftwareCpuFallback(reason) => {
@@ -737,8 +754,16 @@ impl<V: View> MorfEditor<V> {
         if width == 0 || height == 0 { return Err(WindowError::InvalidDimensions); }
         if options.backdrop == Backdrop::Opaque && backdrop != Backdrop::Opaque { options.backdrop = backdrop; }
         let req_scale = clamp_scale(scale, 1.0);
+        moose_core::diagnostics::record_milestone(
+            moose_core::diagnostics::Milestone::WindowCreateEnter,
+            &format!("{width}x{height}"),
+        );
         let window = NativeWindow::open_with_options(parent, physical_dim(width, req_scale), physical_dim(height, req_scale), title, options)?;
         let granted = window.granted_backdrop();
+        moose_core::diagnostics::record_milestone(
+            moose_core::diagnostics::Milestone::WindowCreateOk,
+            &format!("{granted:?}"),
+        );
         Self::from_window(window, width, height, scale, granted, view)
     }
 
@@ -795,6 +820,7 @@ impl<V: View> MorfEditor<V> {
             (logical_dim(phys_width, scale), logical_dim(phys_height, scale))
         };
         let (mut gpu, mut gpu_force_cpu) = init_gpu_with_sentinel(sentinel, force_cpu, probe_fn);
+        record_gpu_probe_result(&gpu, &format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
         let mut fallbacks = FallbackCounts::default();
         if !gpu_force_cpu
             && let Err((atlas_id, err)) = register_default_atlases(&mut gpu)
@@ -810,17 +836,29 @@ impl<V: View> MorfEditor<V> {
             false
         } else {
             match window.raw_surface_handle() {
-                Some(raw) => match gpu.attach_surface_with_alpha(to_native_surface(raw), phys_width, phys_height, backdrop >= Backdrop::Translucent) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        fallbacks.surface_attach_failed += 1;
-                        let detail = format!("{:?}: {e}", gpu.capabilities().backend);
-                        diagnostics::log_event("error", "gpu.surface_attach_failed", &detail);
-                        eprintln!("morf GPU surface attach failed ({detail})");
-                        if morf_hal_native::gpu_required() { return Err(WindowError::PresentFailed); }
-                        false
+                Some(raw) => {
+                    moose_core::diagnostics::record_milestone(
+                        moose_core::diagnostics::Milestone::SwapchainAttachEnter,
+                        &format!("{phys_width}x{phys_height}"),
+                    );
+                    match gpu.attach_surface_with_alpha(to_native_surface(raw), phys_width, phys_height, backdrop >= Backdrop::Translucent) {
+                        Ok(()) => {
+                            moose_core::diagnostics::record_milestone(
+                                moose_core::diagnostics::Milestone::SwapchainAttachOk,
+                                &format!("{:?}", gpu.capabilities().backend),
+                            );
+                            true
+                        }
+                        Err(e) => {
+                            fallbacks.surface_attach_failed += 1;
+                            let detail = format!("{:?}: {e}", gpu.capabilities().backend);
+                            diagnostics::log_event("error", "gpu.surface_attach_failed", &detail);
+                            eprintln!("morf GPU surface attach failed ({detail})");
+                            if morf_hal_native::gpu_required() { return Err(WindowError::PresentFailed); }
+                            false
+                        }
                     }
-                },
+                }
                 None => false,
             }
         };
@@ -841,6 +879,8 @@ impl<V: View> MorfEditor<V> {
             last_animating: false, close_requested: false, width, height, phys_width, phys_height,
             declared_min: (1, 1), max_size: None, scale, backdrop, pending_intent: Rc::new(RefCell::new(None)), dnd: DragCoordinator::new(),
             pace: ResizePace::default(),
+            diag_session: moose_core::diagnostics::current_session(),
+            first_frame_reported: false,
             #[cfg(feature = "hot-reload")]
             hot_reload: ShaderHotReloader::new(),
         })
@@ -1101,6 +1141,15 @@ impl<V: View> MorfEditor<V> {
                     return Ok(false);
                 }
                 self.present_cpu()?;
+            }
+            if !self.first_frame_reported {
+                self.first_frame_reported = true;
+                if let Some(session) = &self.diag_session {
+                    session.record_milestone(
+                        moose_core::diagnostics::Milestone::FirstFramePresentOk,
+                        if gpu_presented { "gpu" } else { "cpu" },
+                    );
+                }
             }
             return Ok(true);
         }
