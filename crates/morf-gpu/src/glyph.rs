@@ -36,8 +36,28 @@ impl Curve {
     }
 }
 
-/// Key of one glyph outline: font content hash, variation-axes hash, glyph id.
-pub type GlyphCurveKey = (u64, u64, u16);
+/// Key of one glyph outline: font content hash, variation-axes hash, glyph id, and quantized hinting ppem (`0` = unhinted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlyphCurveKey {
+    pub font_hash: u64,
+    pub axes_hash: u64,
+    pub glyph_id: u16,
+    pub hint_ppem: u16,
+}
+
+impl From<(u64, u64, u16)> for GlyphCurveKey {
+    #[inline]
+    fn from((font_hash, axes_hash, glyph_id): (u64, u64, u16)) -> Self {
+        Self { font_hash, axes_hash, glyph_id, hint_ppem: 0 }
+    }
+}
+
+impl From<(u64, u64, u16, u16)> for GlyphCurveKey {
+    #[inline]
+    fn from((font_hash, axes_hash, glyph_id, hint_ppem): (u64, u64, u16, u16)) -> Self {
+        Self { font_hash, axes_hash, glyph_id, hint_ppem }
+    }
+}
 
 /// Where a glyph's outline lives in the texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,17 +89,18 @@ impl GlyphCurves {
     /// Texels the texture holds.
     pub const CAPACITY: usize = (GLYPH_CURVE_WIDTH * GLYPH_CURVE_ROWS) as usize;
 
-    #[must_use] pub fn get(&self, key: GlyphCurveKey) -> Option<GlyphSlot> { self.slots.get(&key).copied() }
+    #[must_use] pub fn get(&self, key: impl Into<GlyphCurveKey>) -> Option<GlyphSlot> { self.slots.get(&key.into()).copied() }
     #[must_use] pub fn texels(&self) -> &[[f32; 4]] { &self.texels }
     #[must_use] pub fn len(&self) -> usize { self.texels.len() }
     #[must_use] pub fn is_empty(&self) -> bool { self.texels.is_empty() }
 
     /// Remembers that `key` has no outline.
-    pub fn insert_blank(&mut self, key: GlyphCurveKey) { self.slots.insert(key, GlyphSlot::Blank); }
+    pub fn insert_blank(&mut self, key: impl Into<GlyphCurveKey>) { self.slots.insert(key.into(), GlyphSlot::Blank); }
 
     /// Stores `curves` (font units, `units_per_em` to the em) as `key`'s outline and returns its slot.
     /// An outline with no curves is [`GlyphSlot::Blank`].
-    pub fn insert(&mut self, key: GlyphCurveKey, curves: &[Curve], units_per_em: u16) -> Result<GlyphSlot, CurvesFull> {
+    pub fn insert(&mut self, key: impl Into<GlyphCurveKey>, curves: &[Curve], units_per_em: u16) -> Result<GlyphSlot, CurvesFull> {
+        let key = key.into();
         let finite = |c: &Curve| [c.p0, c.p1, c.p2].iter().all(|p| p[0].is_finite() && p[1].is_finite());
         if curves.is_empty() || !curves.iter().all(finite) {
             self.insert_blank(key);
@@ -310,5 +331,18 @@ mod tests {
         assert!(g.is_empty() && g.get((0, 0, 1)).is_none());
         assert_eq!(g.take_dirty_rows(), Some((0, 1)));
         assert_eq!(g.insert((0, 0, 2), &[], 1000), Ok(GlyphSlot::Blank));
+    }
+
+    #[test]
+    fn hint_ppem_separates_curve_slots_for_same_glyph() {
+        let mut g = GlyphCurves::default();
+        let unhinted = g.insert(GlyphCurveKey { font_hash: 1, axes_hash: 0, glyph_id: 7, hint_ppem: 0 }, &tri(0.0), 1000).expect("unhinted");
+        let hinted_12 = g.insert(GlyphCurveKey { font_hash: 1, axes_hash: 0, glyph_id: 7, hint_ppem: 24 }, &tri(10.0), 1000).expect("12px");
+        let hinted_14 = g.insert((1, 0, 7, 28), &tri(20.0), 1000).expect("14px");
+        assert_ne!(unhinted, hinted_12);
+        assert_ne!(hinted_12, hinted_14);
+        assert_eq!(g.get((1, 0, 7)), Some(unhinted));
+        assert_eq!(g.get((1, 0, 7, 24)), Some(hinted_12));
+        assert_eq!(g.get((1, 0, 7, 28)), Some(hinted_14));
     }
 }

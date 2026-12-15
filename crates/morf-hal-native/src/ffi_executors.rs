@@ -13,7 +13,7 @@ pub use morf_hal_core::ffi::{
     GpuFrame, GpuShader, GpuSubmitError, NativeSurface, PipelineId, PresentAges, PresentConfig,
     RenderPassDesc, ScissorRect, SurfaceId, dispatch_stream,
 };
-#[cfg(any(feature = "vulkan", feature = "vulkan-ffi"))]
+#[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
 use morf_hal_core::ffi::{
     copy_staging, stage_atlas_rows, validate_pass_dims, validate_scissor_i32,
 };
@@ -576,11 +576,11 @@ pub struct GpuPresenter {
     glyph_cache: morf_gpu::glyph::GlyphAtlasCache,
     require_gpu: bool,
     #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-    vulkan: Option<vulkan::VulkanDevice>,
+    vulkan: Option<Box<vulkan::VulkanDevice>>,
     #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-    metal: Option<metal::MetalDevice>,
+    metal: Option<Box<metal::MetalDevice>>,
     #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-    d3d11: Option<d3d11::D3d11Device>,
+    d3d11: Option<Box<d3d11::D3d11Device>>,
 }
 
 impl GpuPresenter {
@@ -597,7 +597,7 @@ impl GpuPresenter {
         #[allow(unused_mut)]
         let mut caps = CPU_CAPS;
         #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        let vulkan = vulkan::VulkanDevice::new(filter).ok();
+        let vulkan = vulkan::VulkanDevice::new(filter).ok().map(Box::new);
         #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
         if let Some(dev) = &vulkan {
             caps = GpuCapabilities {
@@ -607,7 +607,7 @@ impl GpuPresenter {
             };
         }
         #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        let metal = metal::MetalDevice::new(filter).ok();
+        let metal = metal::MetalDevice::new(filter).ok().map(Box::new);
         #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
         if let Some(dev) = &metal {
             caps = GpuCapabilities {
@@ -617,7 +617,7 @@ impl GpuPresenter {
             };
         }
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        let d3d11 = d3d11::D3d11Device::new(filter).ok();
+        let d3d11 = d3d11::D3d11Device::new(filter).ok().map(Box::new);
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
         if let Some(dev) = &d3d11 {
             caps = GpuCapabilities {
@@ -775,17 +775,17 @@ impl GpuPresenter {
     /// The live Vulkan device (atlas/target readback, adapter info), if hardware dispatch is active.
     #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
     pub fn vulkan_device_mut(&mut self) -> Option<&mut vulkan::VulkanDevice> {
-        self.vulkan.as_mut()
+        self.vulkan.as_deref_mut()
     }
     /// The live Metal device on macOS, if hardware dispatch is active.
     #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
     pub fn metal_device_mut(&mut self) -> Option<&mut metal::MetalDevice> {
-        self.metal.as_mut()
+        self.metal.as_deref_mut()
     }
     /// The live D3D11 device on Windows, if hardware dispatch is active.
     #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
     pub fn d3d11_device_mut(&mut self) -> Option<&mut d3d11::D3d11Device> {
-        self.d3d11.as_mut()
+        self.d3d11.as_deref_mut()
     }
     /// Reads back the linear RGBA16F render target from whichever hardware backend is active.
     pub fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
@@ -1679,7 +1679,7 @@ impl GpuPresenter {
                 #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
                 if self
                     .metal
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(metal::MetalDevice::is_device_lost)
                 {
                     (self.metal, self.caps) = (None, CPU_CAPS);
@@ -1687,7 +1687,7 @@ impl GpuPresenter {
                 #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
                 if self
                     .d3d11
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(d3d11::D3d11Device::is_device_lost)
                 {
                     (self.d3d11, self.caps) = (None, CPU_CAPS);

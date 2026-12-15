@@ -1,4 +1,4 @@
-//! Zero-dependency Metal backend (`MetalFfiExecutor`, macOS `MetalDevice`, MSL shaders, and pooled RGBA16F layers & effects).
+//! Typed `objc2-metal` Metal backend (`MetalFfiExecutor`, macOS `MetalDevice`, MSL shaders, and pooled RGBA16F layers & effects).
 
 #![cfg_attr(not(feature = "metal-ffi"), forbid(unsafe_code))]
 #![cfg_attr(feature = "metal-ffi", allow(unsafe_code))]
@@ -15,7 +15,7 @@ mod compute;
 #[cfg(all(target_os = "macos", feature = "metal-ffi"))]
 mod effects;
 
+#[cfg(all(target_os = "macos", feature = "metal-ffi"))]
+pub(crate) use backend::device;
 #[cfg(feature = "metal-ffi")]
 pub use backend::*;
-#[cfg(all(target_os = "macos", feature = "metal-ffi"))]
-pub(crate) use backend::{device, objc_getClass, objc_msgSend};

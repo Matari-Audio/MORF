@@ -11,7 +11,7 @@ use super::wayland_input::{
 use super::{NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods, RawSurfaceHandle, WindowError, rgba_to_bgra};
 use rustix::event::epoll;
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -60,6 +60,7 @@ macro_rules! iface_sym {
 
 #[repr(C)] struct WlRegistryListener { global: unsafe extern "C" fn(Ptr, Ptr, u32, *const c_char, u32), global_remove: unsafe extern "C" fn(Ptr, Ptr, u32) }
 #[repr(C)] struct WlBufferListener { release: unsafe extern "C" fn(Ptr, Ptr) }
+#[repr(C)] struct WlCallbackListener { done: unsafe extern "C" fn(Ptr, Ptr, u32) }
 #[repr(C)] struct WlSeatListener { capabilities: unsafe extern "C" fn(Ptr, Ptr, u32), name: unsafe extern "C" fn(Ptr, Ptr, *const c_char) }
 /// `wl_pointer` listener up to version 8 (`axis_value120`). `wl_seat` is clamped to `<= 8`.
 #[repr(C)]
@@ -429,6 +430,55 @@ unsafe extern "C" fn wl_buffer_release(data: Ptr, _buffer: Ptr) {
     if !data.is_null() { unsafe { &*data.cast::<AtomicBool>() }.store(false, Ordering::Release); }
 }
 static WL_BUFFER_LISTENER: WlBufferListener = WlBufferListener { release: wl_buffer_release };
+
+/// Tracks an in-flight `wl_surface::frame` compositor `VSync` callback.
+struct WlFrameCallbackState {
+    proxy_destroy: unsafe extern "C" fn(Ptr),
+    pending_cb: Ptr,
+    done_seq: u64,
+    last_time_ms: u32,
+    frame_ready: bool,
+}
+
+impl WlFrameCallbackState {
+    fn new(proxy_destroy: unsafe extern "C" fn(Ptr)) -> Self {
+        Self { proxy_destroy, pending_cb: null_mut(), done_seq: 0, last_time_ms: 0, frame_ready: false }
+    }
+
+    fn cleanup(&mut self) {
+        if !self.pending_cb.is_null() {
+            let cb = std::mem::replace(&mut self.pending_cb, null_mut());
+            unsafe { (self.proxy_destroy)(cb) };
+        }
+        self.frame_ready = false;
+    }
+}
+
+unsafe extern "C" fn wl_frame_callback_done(data: Ptr, cb: Ptr, time_ms: u32) {
+    if data.is_null() { return; }
+    let st = unsafe { &mut *data.cast::<WlFrameCallbackState>() };
+    if st.pending_cb == cb { st.pending_cb = null_mut(); }
+    st.last_time_ms = time_ms;
+    st.done_seq = st.done_seq.wrapping_add(1);
+    st.frame_ready = true;
+    if !cb.is_null() { unsafe { (st.proxy_destroy)(cb) }; }
+}
+static WL_CALLBACK_LISTENER: WlCallbackListener = WlCallbackListener { done: wl_frame_callback_done };
+
+/// Builds a multiplexed `CLOEXEC` epoll fd watching the Wayland socket (`EventData(0)`)
+/// and `WakeFd` `eventfd` (`EventData(1)`) so embedded host event loops wake immediately
+/// on both compositor events (`wl_callback::done`, input) and audio/parameter-thread wakes.
+fn create_event_epoll(wl_fd: c_int, wake_fd: c_int) -> Option<OwnedFd> {
+    if wl_fd < 0 { return None; }
+    let ep = epoll::create(epoll::CreateFlags::CLOEXEC).ok()?;
+    let wl = unsafe { BorrowedFd::borrow_raw(wl_fd) };
+    epoll::add(&ep, wl, epoll::EventData::new_u64(0), epoll::EventFlags::IN).ok()?;
+    if wake_fd >= 0 {
+        let wf = unsafe { BorrowedFd::borrow_raw(wake_fd) };
+        let _ = epoll::add(&ep, wf, epoll::EventData::new_u64(1), epoll::EventFlags::IN);
+    }
+    Some(ep)
+}
 
 #[repr(C)] struct WlMessage { name: *const c_char, signature: *const c_char, types: *const *const WlInterface }
 #[repr(C)] struct WlInterface { name: *const c_char, version: c_int, method_count: c_int, methods: *const WlMessage, event_count: c_int, events: *const WlMessage }
@@ -807,8 +857,9 @@ pub(super) struct WaylandWindow {
     clap_embed: Ptr, clap_embedded: Ptr, zxdg_importer: Ptr, zxdg_imported: Ptr, xdg_activation: Ptr,
     ext_bg_mgr: Ptr, ext_bg_surf: Ptr, kde_blur_mgr: Ptr, kde_blur: Ptr,
     viewporter: Ptr, viewport: Ptr, frac_mgr: Ptr, frac_scale: Ptr,
-    xdg_state: *mut WlXdgState, pub(super) input: *mut WlInputState, slots: [ShmSlot; 2], next_slot: usize,
-    buf_w: u32, buf_h: u32, pub(super) scale: f64, pub(super) wake: Arc<WakeFd>, bgra: Vec<u8>,
+    xdg_state: *mut WlXdgState, pub(super) input: *mut WlInputState, frame_cb: *mut WlFrameCallbackState,
+    slots: [ShmSlot; 2], next_slot: usize,
+    buf_w: u32, buf_h: u32, pub(super) scale: f64, pub(super) wake: Arc<WakeFd>, fallback_epoll: Option<OwnedFd>, bgra: Vec<u8>,
     last_transient: Option<String>, last_activation_token: Option<String>,
     disconnected: bool, close_pending: bool, wants_write: bool, destroyed: bool,
     disconnect: unsafe extern "C" fn(Ptr), dispatch_pending: unsafe extern "C" fn(Ptr) -> c_int,
@@ -820,7 +871,8 @@ pub(super) struct WaylandWindow {
     proxy_set_queue: Option<unsafe extern "C" fn(Ptr, Ptr)>,
     dispatch_queue_pending: Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>,
     prepare_read_queue: Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>,
-    pub(super) shm_pool_iface: *const c_void, pub(super) buffer_iface: *const c_void, region_iface: *const c_void,
+    pub(super) shm_pool_iface: *const c_void, pub(super) buffer_iface: *const c_void,
+    callback_iface: *const c_void, region_iface: *const c_void,
 }
 
 impl std::fmt::Debug for WaylandWindow {
@@ -873,6 +925,7 @@ impl WaylandWindow {
         let shm_iface = iface_sym!(lib, "wl_shm_interface");
         let shm_pool_iface = iface_sym!(lib, "wl_shm_pool_interface");
         let buffer_iface = iface_sym!(lib, "wl_buffer_interface");
+        let callback_iface = iface_sym!(lib, "wl_callback_interface");
         let surface_iface = iface_sym!(lib, "wl_surface_interface");
         let subcompositor_iface = iface_sym!(lib, "wl_subcompositor_interface");
         let subsurface_iface = iface_sym!(lib, "wl_subsurface_interface");
@@ -915,12 +968,13 @@ impl WaylandWindow {
                 input: null_mut(), scale: 1.0, close_pending: false, pending_resize: None,
                 bounds_logical: None, output_phys: None, output_scale: 1, output_refresh_hz: 60.0,
                 ext_bg_caps: 0, layer_configured: None,
-            })), input: null_mut(), slots: [ShmSlot::empty(), ShmSlot::empty()], next_slot: 0,
-            buf_w: w, buf_h: h, scale: 1.0, wake: Arc::new(WakeFd::new()), bgra: Vec::new(),
+            })), input: null_mut(), frame_cb: Box::into_raw(Box::new(WlFrameCallbackState::new(proxy_destroy))),
+            slots: [ShmSlot::empty(), ShmSlot::empty()], next_slot: 0,
+            buf_w: w, buf_h: h, scale: 1.0, wake: Arc::new(WakeFd::new()), fallback_epoll: None, bgra: Vec::new(),
             last_transient: None, last_activation_token: None, disconnected: false, close_pending: false, wants_write: false, destroyed: false,
             disconnect, dispatch_pending, prepare_read, read_events, cancel_read, flush, get_fd,
             marshal_flags, proxy_destroy, proxy_add_listener, queue_destroy, proxy_set_queue,
-            dispatch_queue_pending, prepare_read_queue, shm_pool_iface, buffer_iface, region_iface,
+            dispatch_queue_pending, prepare_read_queue, shm_pool_iface, buffer_iface, callback_iface, region_iface,
         };
         let dpy_target = if !queue.is_null() && let (Some(cw), Some(psq)) = (proxy_create_wrapper, proxy_set_queue) {
             let w_dpy = unsafe { cw(dpy) };
@@ -994,18 +1048,17 @@ impl WaylandWindow {
             win.subsurface = unsafe { marshal_flags(win.subcompositor, 1, subsurface_iface, 1, 0, null::<c_void>(), win.surface, parent_surf as Ptr) };
             if win.subsurface.is_null() { return Err(WindowError::WindowCreateFailed); }
             if !queue.is_null() && let Some(psq) = proxy_set_queue { unsafe { psq(win.subsurface, queue) }; }
+            // wl_subsurface::set_desync (opcode 5) so embedded frames & frame callbacks commit independently of parent commits.
             unsafe { marshal_flags(win.subsurface, 5, null(), 1, 0) };
         }
+        let wl_fd = unsafe { get_fd(dpy) };
         if !win.seat.is_null() {
             let mut cursor = PointerCursor::default();
             cursor.init(marshal_flags, win.cursor_manager, win.compositor, surface_iface, win.compositor_ver, win.shm);
             let mut drops = FileDrops::default();
+            drops.epoll = create_event_epoll(wl_fd, win.wake.raw());
             if !win.data_manager.is_null() {
                 drops.version = data_version;
-                let fd = unsafe { BorrowedFd::borrow_raw(get_fd(dpy)) };
-                drops.epoll = epoll::create(epoll::CreateFlags::CLOEXEC).ok().filter(|ep| {
-                    epoll::add(ep, fd, epoll::EventData::new_u64(0), epoll::EventFlags::IN).is_ok()
-                });
                 drops.device = unsafe { marshal_flags(win.data_manager, 1, protocol_interface::<WlDataDevice>(), drops.version, 0, null::<c_void>(), win.seat) };
                 if !drops.device.is_null() && !queue.is_null() && let Some(psq) = proxy_set_queue { unsafe { psq(drops.device, queue) }; }
             }
@@ -1032,6 +1085,8 @@ impl WaylandWindow {
                 if !text_input.is_null() { proxy_add_listener(text_input, (&ZWP_TEXT_INPUT_V3_LISTENER as *const ZwpTextInputV3Listener).cast(), win.input.cast()); }
                 proxy_add_listener(win.seat, (&WL_SEAT_LISTENER as *const WlSeatListener).cast(), win.input.cast());
             }
+        } else {
+            win.fallback_epoll = create_event_epoll(wl_fd, win.wake.raw());
         }
         unsafe {
             (*win.xdg_state).surface = win.surface;
@@ -1189,10 +1244,17 @@ impl WaylandWindow {
         }
     }
 
+    fn active_epoll(&self) -> Option<&OwnedFd> {
+        if !self.input.is_null() && let Some(ep) = &unsafe { &*self.input }.drops.epoll {
+            return Some(ep);
+        }
+        self.fallback_epoll.as_ref()
+    }
+
     pub(super) fn flush_track(&mut self) -> c_int {
         let rc = unsafe { (self.flush)(self.dpy) };
         let blocked = rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
-        if self.wants_write != blocked && !self.input.is_null() && let Some(ep) = &unsafe { &*self.input }.drops.epoll {
+        if self.wants_write != blocked && let Some(ep) = self.active_epoll() {
             let fd = unsafe { BorrowedFd::borrow_raw((self.get_fd)(self.dpy)) };
             let mut flags = epoll::EventFlags::IN;
             if blocked { flags |= epoll::EventFlags::OUT; }
@@ -1203,9 +1265,30 @@ impl WaylandWindow {
     }
 
     pub(super) fn event_fd(&self) -> Option<c_int> {
-        if !self.input.is_null() && let Some(ep) = &unsafe { &*self.input }.drops.epoll { return Some(ep.as_raw_fd()); }
+        if let Some(ep) = self.active_epoll() { return Some(ep.as_raw_fd()); }
         let fd = unsafe { (self.get_fd)(self.dpy) };
         (fd >= 0).then_some(fd)
+    }
+
+    /// Requests a compositor-paced `wl_surface::frame` `VSync` callback if none is
+    /// currently pending. Must be followed by `wl_surface::commit` (opcode 6).
+    fn arm_frame_callback(&mut self) -> bool {
+        if self.surface.is_null() || self.callback_iface.is_null() || self.frame_cb.is_null() || self.disconnected {
+            return false;
+        }
+        let st = unsafe { &mut *self.frame_cb };
+        if !st.pending_cb.is_null() {
+            return false;
+        }
+        // wl_surface::frame (opcode 3) creates a new `wl_callback` proxy.
+        let cb = unsafe { (self.marshal_flags)(self.surface, 3, self.callback_iface, self.compositor_ver, 0, null::<c_void>()) };
+        if cb.is_null() {
+            return false;
+        }
+        self.assign_queue(cb);
+        unsafe { (self.proxy_add_listener)(cb, (&WL_CALLBACK_LISTENER as *const WlCallbackListener).cast(), self.frame_cb.cast()) };
+        st.pending_cb = cb;
+        true
     }
 
     pub(super) fn set_cursor(&mut self, requested: NativeCursor) {
@@ -1263,7 +1346,7 @@ impl WaylandWindow {
     }
 
     pub(super) fn wants_write(&self) -> bool {
-        self.wants_write && (self.input.is_null() || unsafe { &*self.input }.drops.epoll.is_none())
+        self.wants_write && self.active_epoll().is_none()
     }
     pub(super) fn last_input_stamp(&self) -> (u32, u32) {
         if self.input.is_null() { (0, 0) } else { unsafe { ((*self.input).last_serial, (*self.input).last_time) } }
@@ -1599,6 +1682,9 @@ impl WaylandWindow {
         if self.close_pending { return true; }
         if self.disconnected { return false; }
         unsafe {
+            if !self.frame_cb.is_null() && (*self.frame_cb).frame_ready {
+                return true;
+            }
             if !self.input.is_null() {
                 let st = &*self.input;
                 if !st.events.is_empty() || !st.drops.events.is_empty() || !st.ime.events.is_empty()
@@ -1621,7 +1707,10 @@ impl WaylandWindow {
                 if n < 0 { return false; }
                 if n > 0 { dispatched = true; }
             }
-            if dispatched || (!self.input.is_null() && (!(*self.input).events.is_empty() || !(*self.input).drops.events.is_empty() || !(*self.input).ime.events.is_empty())) {
+            if dispatched
+                || (!self.frame_cb.is_null() && (*self.frame_cb).frame_ready)
+                || (!self.input.is_null() && (!(*self.input).events.is_empty() || !(*self.input).drops.events.is_empty() || !(*self.input).ime.events.is_empty()))
+            {
                 (self.cancel_read)(self.dpy);
                 return true;
             }
@@ -1662,10 +1751,16 @@ impl WaylandWindow {
     }
     pub(super) fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
         let ev_start = out.len();
+        // Drain WakeFd so level-triggered `drops.epoll` (`event_fd()`) clears after waking
+        // embedded hosts (CLAP `posix_fd_support` / VST3 `IRunLoop`).
+        let _ = self.wake.drain();
         if !self.disconnected {
             let _ = self.dispatch_with_timeout(Some(0));
             self.sweep_removed_globals();
             self.flush_track();
+        }
+        if !self.frame_cb.is_null() {
+            unsafe { (*self.frame_cb).frame_ready = false; }
         }
         if !self.xdg_state.is_null() {
             let st = unsafe { &mut *self.xdg_state };
@@ -1722,6 +1817,9 @@ impl WaylandWindow {
             (self.marshal_flags)(self.surface, 1, null(), self.compositor_ver, 0, buf, 0i32, 0i32);
             let damage_op = if self.compositor_ver >= 4 { 9 } else { 2 };
             (self.marshal_flags)(self.surface, damage_op, null(), self.compositor_ver, 0, 0i32, 0i32, w as i32, h as i32);
+        }
+        let _ = self.arm_frame_callback();
+        unsafe {
             (self.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
             if (self.flush)(self.dpy) < 0 { self.slots[idx].set_busy(false); return Err(WindowError::PresentFailed); }
         }
@@ -1814,8 +1912,14 @@ impl WaylandWindow {
             if !self.viewport.is_null() { mf(self.viewport, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY); self.viewport = null_mut(); }
             if !self.frac_mgr.is_null() { mf(self.frac_mgr, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY); self.frac_mgr = null_mut(); }
             if !self.viewporter.is_null() { mf(self.viewporter, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY); self.viewporter = null_mut(); }
+            if !self.frame_cb.is_null() {
+                let mut cb = Box::from_raw(self.frame_cb);
+                self.frame_cb = null_mut();
+                cb.cleanup();
+            }
             if !self.xdg_state.is_null() { drop(Box::from_raw(self.xdg_state)); self.xdg_state = null_mut(); }
             if !self.input.is_null() { drop(Box::from_raw(self.input)); self.input = null_mut(); }
+            self.fallback_epoll = None;
             if !self.subsurface.is_null() { mf(self.subsurface, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY); self.subsurface = null_mut(); }
             if !self.surface.is_null() { mf(self.surface, 0, null(), self.compositor_ver, WL_MARSHAL_FLAG_DESTROY); self.surface = null_mut(); }
             if !self.subcompositor.is_null() { mf(self.subcompositor, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY); self.subcompositor = null_mut(); }
@@ -1945,5 +2049,76 @@ mod tests {
         assert_eq!(plan_backdrop_region(crate::Backdrop::Frosted, 1500, 900, 1.5, Some((1500, 900))), Some((1000, 600)));
         assert_eq!(plan_backdrop_region(crate::Backdrop::Translucent, 1500, 900, 1.5, None), None);
         assert_eq!(plan_backdrop_region(crate::Backdrop::Opaque, 1500, 900, 1.5, None), Some((1000, 600)));
+    }
+
+    #[test]
+    fn wayland_epoll_wakes_on_wake_fd_and_drains_cleanly() {
+        use std::io::{Read, Write};
+        use std::mem::MaybeUninit;
+        let (mut rx, mut tx) = UnixStream::pair().expect("unix stream pair");
+        let wake = WakeFd::new();
+        let ep = create_event_epoll(rx.as_raw_fd(), wake.raw()).expect("epoll create");
+        let wait_once = || -> Vec<u64> {
+            let mut buf = [MaybeUninit::<epoll::Event>::uninit(); 4];
+            let (events, _) = epoll::wait(&ep, &mut buf, Some(&rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 })).expect("epoll wait");
+            events.iter().map(|e| e.data.u64()).collect()
+        };
+
+        assert!(wait_once().is_empty(), "idle epoll must have no ready fds");
+
+        // Audio/parameter thread wake triggers EventData(1) immediately.
+        wake.wake();
+        assert_eq!(wait_once(), vec![1], "WakeFd must trigger embedded epoll EPOLLIN");
+
+        // Draining WakeFd clears level-triggered readability (no host spin loop).
+        assert_eq!(wake.drain(), 1);
+        assert!(wait_once().is_empty(), "drained WakeFd must not keep epoll readable");
+
+        // Compositor socket traffic triggers EventData(0).
+        tx.write_all(&[1u8]).expect("write");
+        assert_eq!(wait_once(), vec![0], "Wayland socket must trigger EventData(0)");
+        let mut byte = [0u8; 1];
+        rx.read_exact(&mut byte).expect("read");
+        assert!(wait_once().is_empty());
+    }
+
+    #[test]
+    fn wayland_frame_callback_lifecycle_tracks_done_and_cleans_pending_on_destroy() {
+        use std::sync::atomic::AtomicUsize;
+        static DESTROYED_PTR: AtomicUsize = AtomicUsize::new(0);
+        static DESTROY_COUNT: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn track_destroy(p: Ptr) {
+            DESTROYED_PTR.store(p as usize, Ordering::SeqCst);
+            DESTROY_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+
+        DESTROYED_PTR.store(0, Ordering::SeqCst);
+        DESTROY_COUNT.store(0, Ordering::SeqCst);
+
+        let mut st = WlFrameCallbackState::new(track_destroy);
+        let cb1 = 0x1111usize as Ptr;
+        st.pending_cb = cb1;
+
+        // Compositor delivers wl_callback::done: destroys proxy, clears pending, marks ready.
+        unsafe { wl_frame_callback_done((&raw mut st).cast(), cb1, 42_000) };
+        assert!(st.pending_cb.is_null());
+        assert!(st.frame_ready);
+        assert_eq!(st.done_seq, 1);
+        assert_eq!(st.last_time_ms, 42_000);
+        assert_eq!(DESTROY_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(DESTROYED_PTR.load(Ordering::SeqCst), cb1 as usize);
+
+        // Window teardown while a second callback is still in flight destroys the pending proxy.
+        let cb2 = 0x2222usize as Ptr;
+        st.pending_cb = cb2;
+        st.cleanup();
+        assert!(st.pending_cb.is_null());
+        assert!(!st.frame_ready);
+        assert_eq!(DESTROY_COUNT.load(Ordering::SeqCst), 2);
+        assert_eq!(DESTROYED_PTR.load(Ordering::SeqCst), cb2 as usize);
+
+        // Idempotent cleanup must not double-destroy.
+        st.cleanup();
+        assert_eq!(DESTROY_COUNT.load(Ordering::SeqCst), 2);
     }
 }

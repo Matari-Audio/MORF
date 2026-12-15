@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
-//! `morf-font`: Pure-Rust, zero-dependency OpenType (`.ttf` / `.otf`) font engine
-//! supporting `cmap` Formats 4 & 12, TrueType `glyf`/`loca`, `CFF ` Type 2
-//! CharStrings, variable fonts (`fvar`/`gvar`/`HVAR`), `GSUB` Type 4 ligatures,
-//! `GPOS` Type 2 + `kern` Format 0 kerning, and analytic scanline rasterization.
+//! `morf-font`: Pure-Rust OpenType (`.ttf` / `.otf`) font engine supporting
+//! `cmap` Formats 4 & 12, TrueType `glyf`/`loca`, `CFF ` Type 2 CharStrings,
+//! variable fonts (`fvar`/`gvar`/`HVAR`), `GSUB` Type 4 ligatures, `GPOS`
+//! Type 2 + `kern` Format 0 kerning, cross-platform `skrifa` hinting, and
+//! analytic scanline rasterization.
 
 pub mod cff;
 pub mod opentype;
@@ -12,9 +13,26 @@ pub use opentype::{GposTable, GsubTable, ShapedGlyph};
 pub use variable::{AxisTag, FontEntry, FontStack, FvarTable, GvarTable, HvarTable, KernPair, KernTable, VariationAxis, apply_variation_deltas};
 
 use cff::{CffTable, compute_bbox};
+use skrifa::instance::{Location, LocationRef, Size};
+use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 const MAX_COMPOUND_DEPTH: u8 = 8;
+const HINT_CACHE_CAPACITY: usize = 32;
+
+/// Returns the quantized half-pixel hinting bucket (`hint_px = bucket * 0.5`) for `px_size`,
+/// or `0` for unhinted outlines (`px_size <= 0.0`, non-finite, or `px_size > 48.0`).
+#[inline]
+#[must_use]
+pub fn hint_ppem_for_px(px_size: f32) -> u16 {
+    if px_size.is_finite() && px_size > 0.0 && px_size <= 48.0 {
+        (px_size * 2.0).round().clamp(2.0, 96.0) as u16
+    } else {
+        0
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FontError {
@@ -167,13 +185,28 @@ impl CmapTable {
 #[derive(Debug, Clone)]
 enum GlyphOutlines { Truetype { loca: Vec<usize>, glyf: Vec<u8> }, Cff(CffTable) }
 
+type HintCacheEntry = (u16, u64, Option<Arc<HintingInstance>>);
+
+#[derive(Clone, Default)]
+struct HintCache {
+    entries: Arc<Mutex<Vec<HintCacheEntry>>>,
+}
+
+impl fmt::Debug for HintCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self.entries.lock().map_or(0, |g| g.len());
+        f.debug_struct("HintCache").field("len", &len).finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FontFace {
     pub units_per_em: u16, pub ascent: i16, pub descent: i16, pub line_gap: i16, pub num_glyphs: u16,
-    content_hash: u64, hmtx: Vec<(u16, i16)>, cmap: CmapTable, ascii_glyphs: [u16; 128], outlines: GlyphOutlines,
+    content_hash: u64, raw_bytes: Arc<[u8]>, face_index: u32, hint_cache: HintCache,
+    hmtx: Vec<(u16, i16)>, cmap: CmapTable, ascii_glyphs: [u16; 128], outlines: GlyphOutlines,
     fvar: Option<FvarTable>, gvar: Option<GvarTable>, hvar: Option<HvarTable>,
     gsub: Option<GsubTable>, gpos: Option<GposTable>, kern: Option<KernTable>,
-    fallbacks: Vec<std::sync::Arc<FontFace>>,
+    fallbacks: Vec<Arc<FontFace>>,
 }
 
 impl FontFace {
@@ -244,7 +277,9 @@ impl FontFace {
         };
 
         Ok(Self {
-            units_per_em, ascent, descent, line_gap, num_glyphs, content_hash: fnv1a_64(bytes), hmtx, cmap, ascii_glyphs, outlines,
+            units_per_em, ascent, descent, line_gap, num_glyphs, content_hash: fnv1a_64(bytes),
+            raw_bytes: Arc::from(bytes), face_index: 0, hint_cache: HintCache::default(),
+            hmtx, cmap, ascii_glyphs, outlines,
             fvar: opt_table(*b"fvar").and_then(|d| FvarTable::parse(d).ok()),
             gvar: opt_table(*b"gvar").and_then(|d| GvarTable::parse(d).ok()),
             hvar: opt_table(*b"HVAR").and_then(|d| HvarTable::parse(d).ok()),
@@ -410,6 +445,99 @@ impl FontFace {
         Ok(outline)
     }
 
+    /// Returns a pixel-grid-hinted outline for `gid` at `px_size`, scaled back into font-unit space
+    /// while preserving linear advance metrics (`preserve_linear_metrics: true`).
+    /// Falls back to [`Self::outline_glyph_with_axes`] for non-positive, non-finite, or hero (`> 48 px`) sizes
+    /// or when `skrifa` cannot hint a minimal/synthetic SFNT.
+    pub fn outline_glyph_hinted(&self, gid: u16, px_size: f32, axes: &[(&str, f32)]) -> Result<GlyphOutline, FontError> {
+        let idx = usize::from(gid);
+        if idx >= usize::from(self.num_glyphs) { return Err(FontError::InvalidGlyphId(gid)); }
+        let hint_ppem = hint_ppem_for_px(px_size);
+        if hint_ppem == 0 || self.units_per_em == 0 {
+            return self.outline_glyph_with_axes(gid, axes);
+        }
+        let Ok(font_ref) = FontRef::from_index(&self.raw_bytes, self.face_index) else {
+            return self.outline_glyph_with_axes(gid, axes);
+        };
+        let outlines = font_ref.outline_glyphs();
+        let Some(glyph) = outlines.get(GlyphId::from(gid)) else {
+            return self.outline_glyph_with_axes(gid, axes);
+        };
+        let location = if !axes.is_empty() && self.fvar.is_some() {
+            font_ref.axes().location(axes.iter().copied().filter(|&(_, v)| v.is_finite()))
+        } else {
+            Location::default()
+        };
+        let loc_ref = LocationRef::from(&location);
+        let axes_hash = hash_location_coords(loc_ref);
+        let Some(hinter) = self.cached_hinter(&outlines, hint_ppem, axes_hash, loc_ref) else {
+            return self.outline_glyph_with_axes(gid, axes);
+        };
+        let hint_px = f32::from(hint_ppem) * 0.5;
+        let inv_scale = f32::from(self.units_per_em) / hint_px;
+        let mut pen = HintOutlinePen::new(inv_scale);
+        if glyph.draw(DrawSettings::hinted(&hinter, false), &mut pen).is_err() || pen.non_finite {
+            return self.outline_glyph_with_axes(gid, axes);
+        }
+        pen.finish_contour();
+        let bbox = compute_bbox(&pen.contours);
+        let norm = if !axes.is_empty() { self.fvar.as_ref().map(|f| f.normalize_axes(axes)) } else { None };
+        let advance_width = self.advance_with_coords(gid, norm.as_deref()).round().clamp(0.0, f32::from(u16::MAX)) as u16;
+        let left_side_bearing = self.hmtx[idx].1;
+        Ok(GlyphOutline { glyph_id: gid, units_per_em: self.units_per_em, contours: pen.contours, bbox, advance_width, left_side_bearing })
+    }
+
+    fn cached_hinter(
+        &self,
+        outlines: &skrifa::OutlineGlyphCollection<'_>,
+        hint_ppem: u16,
+        axes_hash: u64,
+        loc_ref: LocationRef<'_>,
+    ) -> Option<Arc<HintingInstance>> {
+        let want_coords = if loc_ref.is_default() { &[][..] } else { loc_ref.coords() };
+        {
+            let mut guard = self.hint_cache.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = guard.iter().position(|(p, h, inst)| {
+                *p == hint_ppem
+                    && *h == axes_hash
+                    && inst.as_ref().is_none_or(|hi| hi.location().coords() == want_coords)
+            }) {
+                let hit = guard[pos].2.clone();
+                let last = guard.len() - 1;
+                if pos != last {
+                    let entry = guard.remove(pos);
+                    guard.push(entry);
+                }
+                return hit;
+            }
+        }
+        let hint_px = f32::from(hint_ppem) * 0.5;
+        let opts = HintingOptions {
+            engine: Engine::AutoFallback,
+            target: Target::Smooth {
+                mode: SmoothMode::Normal,
+                preserve_linear_metrics: true,
+                symmetric_rendering: false,
+            },
+        };
+        let built = HintingInstance::new(outlines, Size::new(hint_px), loc_ref, opts).ok().map(Arc::new);
+        {
+            let mut guard = self.hint_cache.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.iter().find(|(p, h, inst)| {
+                *p == hint_ppem
+                    && *h == axes_hash
+                    && inst.as_ref().is_none_or(|hi| hi.location().coords() == want_coords)
+            }) {
+                return existing.2.clone();
+            }
+            if guard.len() >= HINT_CACHE_CAPACITY {
+                guard.remove(0);
+            }
+            guard.push((hint_ppem, axes_hash, built.clone()));
+        }
+        built
+    }
+
     fn outline_glyph_with_coords(&self, glyph_id: u16, depth: u8, coords: &[f32]) -> Result<GlyphOutline, FontError> {
         if depth > MAX_COMPOUND_DEPTH { return Err(FontError::CompoundRecursionLimit(glyph_id)); }
         let idx = usize::from(glyph_id);
@@ -488,6 +616,105 @@ impl FontFace {
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 { bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)) }
+
+fn hash_location_coords(loc: LocationRef<'_>) -> u64 {
+    if loc.is_default() { return 0; }
+    loc.coords().iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, c| {
+        let b = c.to_bits().to_le_bytes();
+        ((h ^ u64::from(b[0])).wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b[1])).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+fn flatten_cubic_to_quads(p0: Point, p1: Point, p2: Point, p3: Point, out: &mut Vec<Segment>) {
+    let split = |a: Point, b: Point, c: Point, d: Point| {
+        let (ab, bc, cd) = (a.midpoint(b), b.midpoint(c), c.midpoint(d));
+        let (abc, bcd) = (ab.midpoint(bc), bc.midpoint(cd));
+        let mid = abc.midpoint(bcd);
+        ((a, ab, abc, mid), (mid, bcd, cd, d))
+    };
+    let (l, r) = split(p0, p1, p2, p3);
+    let ((ll, lr), (rl, rr)) = (split(l.0, l.1, l.2, l.3), split(r.0, r.1, r.2, r.3));
+    for (q0, q1, q2, q3) in [ll, lr, rl, rr] {
+        out.push(Segment::Quad { ctrl: Point::new(0.75 * (q1.x + q2.x) - 0.25 * (q0.x + q3.x), 0.75 * (q1.y + q2.y) - 0.25 * (q0.y + q3.y)), to: q3 });
+    }
+}
+
+struct HintOutlinePen {
+    inv_scale: f32,
+    contours: Vec<Contour>,
+    cur_start: Option<Point>,
+    cur_pt: Point,
+    cur_segs: Vec<Segment>,
+    non_finite: bool,
+}
+
+impl HintOutlinePen {
+    const fn new(inv_scale: f32) -> Self {
+        Self { inv_scale, contours: Vec::new(), cur_start: None, cur_pt: Point::new(0.0, 0.0), cur_segs: Vec::new(), non_finite: false }
+    }
+
+    #[inline]
+    fn pt(&mut self, x: f32, y: f32) -> Point {
+        let (px, py) = (x * self.inv_scale, y * self.inv_scale);
+        if !px.is_finite() || !py.is_finite() { self.non_finite = true; }
+        Point::new(px, py)
+    }
+
+    fn finish_contour(&mut self) {
+        if let Some(start) = self.cur_start.take() {
+            if !self.cur_segs.is_empty() {
+                if (self.cur_pt.x - start.x).abs() > 1e-4 || (self.cur_pt.y - start.y).abs() > 1e-4 {
+                    self.cur_segs.push(Segment::Line { to: start });
+                }
+                self.contours.push(Contour { start, segments: std::mem::take(&mut self.cur_segs) });
+            } else {
+                self.cur_segs.clear();
+            }
+        }
+    }
+}
+
+impl OutlinePen for HintOutlinePen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.finish_contour();
+        let p = self.pt(x, y);
+        self.cur_start = Some(p);
+        self.cur_pt = p;
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        let p = self.pt(x, y);
+        if self.cur_start.is_none() {
+            self.cur_start = Some(p);
+            self.cur_pt = p;
+            return;
+        }
+        self.cur_segs.push(Segment::Line { to: p });
+        self.cur_pt = p;
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        let c = self.pt(cx0, cy0);
+        let p = self.pt(x, y);
+        if self.cur_start.is_none() { self.cur_start = Some(self.cur_pt); }
+        self.cur_segs.push(Segment::Quad { ctrl: c, to: p });
+        self.cur_pt = p;
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        let p0 = self.cur_pt;
+        let p1 = self.pt(cx0, cy0);
+        let p2 = self.pt(cx1, cy1);
+        let p3 = self.pt(x, y);
+        if self.cur_start.is_none() { self.cur_start = Some(p0); }
+        flatten_cubic_to_quads(p0, p1, p2, p3, &mut self.cur_segs);
+        self.cur_pt = p3;
+    }
+
+    fn close(&mut self) {
+        self.finish_contour();
+    }
+}
 
 fn parse_cmap(cmap_bytes: &[u8]) -> Result<CmapTable, FontError> {
     let mut r = Reader::new(cmap_bytes);

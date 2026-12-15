@@ -10,7 +10,7 @@
 
 use core::f32::consts::{PI, TAU};
 use core::ops::Range;
-use morf::font::{FontFace, Segment};
+use morf::font::{FontFace, Segment, hint_ppem_for_px};
 use morf::geometry::Point;
 use morf::geometry::vector::{Border, BorderAlign, Cap, Draw, FillRule, Gradient, Paint, Path, PathCmd, detect_circular_arc};
 use morf::gpu::path::{PathTile, PathTiles};
@@ -455,6 +455,7 @@ impl GpuSceneEncoder {
                         if *weight != 400 && axis_len < 4 && !axis_buf[..axis_len].iter().any(|(t, _)| *t == "wght") { axis_buf[axis_len] = ("wght", f32::from(*weight)); axis_len += 1; }
                         let axis_pairs = &axis_buf[..axis_len];
                         let (axes_hash, face_hash, sc) = (hash_axes(axis_pairs), face.content_hash(), ssz / f32::from(face.units_per_em));
+                        let hint_ppem = hint_ppem_for_px(ssz);
                         let glyph_h = (f32::from(face.ascent) - f32::from(face.descent)) * sc;
                         let line_h = ((f32::from(face.ascent) - f32::from(face.descent) + f32::from(face.line_gap.max(0))) * sc).max(ssz * 1.15);
                         let sid = self.push_style(GpuStyle { fill_linear: col, border_linear: [sc, 0.0, 0.0, 0.0], specular_linear: [0.0; 4] });
@@ -475,7 +476,7 @@ impl GpuSceneEncoder {
                                     let s2 = ssz / f32::from(gface.units_per_em);
                                     (s2, self.push_style(GpuStyle { fill_linear: col, border_linear: [s2, 0.0, 0.0, 0.0], specular_linear: [0.0; 4] }))
                                 };
-                                let key = (ghash, axes_hash, sg.glyph_id);
+                                let key = GlyphCurveKey { font_hash: ghash, axes_hash, glyph_id: sg.glyph_id, hint_ppem };
                                 let Some(GlyphSlot::At(base)) = self.curves.get(key).or_else(|| self.add_glyph(gface, key, axis_pairs)) else { continue };
                                 let bb = self.curves.texels()[base as usize];
                                 let o = [px_x as f32 + f32::from(subpx_x) * 0.25, by as f32];
@@ -982,7 +983,13 @@ impl GpuSceneEncoder {
     /// Stores `key`'s outline in the curve texture (the CPU raster's outline: same contours, no implicit closing
     /// edge). `None` when the texture is full: the frame is encoded again into an emptied texture.
     fn add_glyph(&mut self, face: &FontFace, key: GlyphCurveKey, axes: &[(&str, f32)]) -> Option<GlyphSlot> {
-        let Ok(outline) = face.outline_glyph_with_axes(key.2, axes) else { self.curves.insert_blank(key); return Some(GlyphSlot::Blank); };
+        let outline = if key.hint_ppem != 0 {
+            face.outline_glyph_hinted(key.glyph_id, f32::from(key.hint_ppem) * 0.5, axes)
+                .or_else(|_| face.outline_glyph_with_axes(key.glyph_id, axes))
+        } else {
+            face.outline_glyph_with_axes(key.glyph_id, axes)
+        };
+        let Ok(outline) = outline else { self.curves.insert_blank(key); return Some(GlyphSlot::Blank); };
         self.curve_buf.clear();
         for c in &outline.contours {
             let mut cur = [c.start.x, c.start.y];

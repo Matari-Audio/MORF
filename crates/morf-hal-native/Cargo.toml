@@ -16,12 +16,15 @@ morf-hal-core.workspace = true
 morf-hal-metal.workspace = true
 morf-hal-d3d11.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"], optional = true }
+
 [features]
 default = []
 vulkan = ["vulkan-ffi"]
 metal = ["metal-ffi"]
 d3d11 = ["d3d11-ffi"]
-vulkan-ffi = ["morf-hal-core/ffi-staging"]
+vulkan-ffi = ["morf-hal-core/ffi-staging", "dep:ash"]
 metal-ffi = ["morf-hal-metal/metal-ffi"]
 d3d11-ffi = ["morf-hal-d3d11/d3d11-ffi"]
 
