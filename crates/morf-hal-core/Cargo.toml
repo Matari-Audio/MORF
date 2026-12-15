@@ -16,3 +16,4 @@ morf-gpu.workspace = true
 [features]
 default = []
 ffi-staging = []
+scene3d = []

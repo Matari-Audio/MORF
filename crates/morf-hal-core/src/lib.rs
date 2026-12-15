@@ -10,6 +10,8 @@ pub mod compute;
 pub mod effects;
 pub mod ffi;
 pub mod resilience;
+#[cfg(feature = "scene3d")]
+pub mod scene3d;
 pub mod shared;
 
 pub use arena::{RecordArena, RecordUpload};
@@ -28,6 +30,15 @@ pub use ffi::{
 };
 pub use morf_core::FrameDamage;
 pub use morf_gpu::{BlendMode, ColorRampAtlas, ColorStop, GpuClip, GpuPrimitive, GpuStyle, PrimitiveKind};
+#[cfg(feature = "scene3d")]
+pub use scene3d::{
+    CompareOp, CullMode, FrontFace, IndexFormat, MAX_SCENE3D_DRAW_CONSTANTS,
+    MAX_SCENE3D_TARGET_DIM, MAX_SCENE3D_VERTEX_ATTRIBUTES, MAX_SCENE3D_VERTEX_SLOTS,
+    MeshBufferDesc, MeshBufferId, MeshBufferUsage, MsaaSamples, Scene3dBufferUpload,
+    Scene3dCapability, Scene3dColorFormat, Scene3dDraw, Scene3dExecutor, Scene3dPass,
+    Scene3dPipelineDesc, Scene3dPipelineId, Scene3dReceipt, Scene3dTargetDesc, Scene3dTargetId,
+    VertexAttribute, VertexBufferLayout, VertexFormat,
+};
 pub use shared::{SharedDeviceRegistry, SharedGpuPool};
 
 use core::{fmt, mem::size_of};

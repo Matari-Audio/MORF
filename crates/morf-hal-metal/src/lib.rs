@@ -14,6 +14,8 @@ mod backend;
 mod compute;
 #[cfg(all(target_os = "macos", feature = "metal-ffi"))]
 mod effects;
+#[cfg(all(target_os = "macos", feature = "metal-ffi", feature = "scene3d"))]
+mod scene3d;
 
 #[cfg(all(target_os = "macos", feature = "metal-ffi"))]
 pub(crate) use backend::device;

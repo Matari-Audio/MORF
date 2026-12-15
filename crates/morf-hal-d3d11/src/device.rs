@@ -49,6 +49,8 @@ use crate::cache::*;
 use crate::compute::{D3D11_COMPUTE_CAPABILITY, D3d11ComputeState};
 use crate::effects::{D3d11Fx, D3d11FxPool};
 use crate::executor::{D3d11BlendPipe, D3d11Context, D3d11FfiExecutor, D3d11GlyphBake, D3d11Pipe};
+#[cfg(feature = "scene3d")]
+use crate::scene3d::D3d11Scene3dState;
 use crate::shared::{
     SharedD3d11, SharedState, TexRtvSrv, atlas_dxgi, bind_flags, create_structured_buf,
     create_tex_rtv, create_tex_rtv_srv, create_tex_srv, create_tex_uav, create_tex2d, hr, hr_err,
@@ -109,9 +111,11 @@ pub struct D3d11Device {
     styles_buf: Option<(ID3D11Buffer, ID3D11ShaderResourceView, usize)>,
     records_buf: Option<(ID3D11Buffer, ID3D11ShaderResourceView, usize)>,
     records_used: usize,
-    atlases: Vec<(ID3D11Texture2D, ID3D11ShaderResourceView, AtlasTextureDesc)>,
-    atlas_uavs: Vec<(AtlasTextureId, ID3D11UnorderedAccessView)>,
+    pub(crate) atlases: Vec<(ID3D11Texture2D, ID3D11ShaderResourceView, AtlasTextureDesc)>,
+    pub(crate) atlas_uavs: Vec<(AtlasTextureId, ID3D11UnorderedAccessView)>,
     compute: D3d11ComputeState,
+    #[cfg(feature = "scene3d")]
+    pub(crate) scene3d: D3d11Scene3dState,
     target: Option<([u32; 2], DXGI_FORMAT, TexRtvSrv)>,
     target_cap: [u32; 2],
     grown_from: Option<([u32; 2], TexRtvSrv)>,
@@ -138,7 +142,7 @@ pub struct D3d11Device {
     direct: bool,
     // Keep LAST so every COM smart pointer on `D3d11Device` drops before `SharedD3d11`
     // (and its backing System32 `HMODULE`s) can unload.
-    shared: Arc<SharedD3d11>,
+    pub(crate) shared: Arc<SharedD3d11>,
 }
 
 impl D3d11Device {
@@ -155,6 +159,8 @@ impl D3d11Device {
             atlases: Vec::new(),
             atlas_uavs: Vec::new(),
             compute: D3d11ComputeState::default(),
+            #[cfg(feature = "scene3d")]
+            scene3d: D3d11Scene3dState::default(),
             target: None,
             target_cap: [0; 2],
             grown_from: None,
@@ -2096,6 +2102,8 @@ impl Drop for D3d11Device {
     fn drop(&mut self) {
         self.detach_surface();
         self.compute.destroy();
+        #[cfg(feature = "scene3d")]
+        self.scene3d.destroy();
         self.fx_pool.destroy();
         self.atlas_uavs.clear();
         self.atlases.clear();
