@@ -5,20 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::abi::{
-    D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_INV_SRC_ALPHA,
-    D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_OP_MAX,
-    D3D11_BLEND_OP_REV_SUBTRACT, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_RECT,
-    D3D11_RENDER_TARGET_BLEND_DESC, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR, HRESULT,
-};
+use crate::abi::D3d11Rect;
 use crate::{POST_HLSL_SRC, QUAD_HLSL_SRC, STROKE_HLSL_SRC};
-use morf_hal_core::BlendMode;
 
 static CACHE_DIR_OVERRIDE: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const CACHE_MAGIC: &[u8; 8] = b"MRFD3D11";
-const CACHE_VERSION: u32 = 1;
+/// Bumped to 2 when `D3DCompile` standardized on `/Ges /O3` (`ENABLE_STRICTNESS | OPTIMIZATION_LEVEL3`).
+const CACHE_VERSION: u32 = 2;
 pub const DEFAULT_FRAME_SPEC: u32 = 6;
 
 /// Overrides the on-disk DXBC cache directory without mutating process env vars.
@@ -260,14 +254,14 @@ impl SwapchainMode {
     }
 }
 
-/// Builds clamped `D3D11_RECT` dirty rects for `IDXGISwapChain1::Present1`; returns `0` for full swap.
+/// Builds clamped [`D3d11Rect`] dirty rects for `IDXGISwapChain1::Present1`; returns `0` for full swap.
 #[must_use]
 pub fn build_present_dirty_rects(
     mode: SwapchainMode,
     first: bool,
     rects: &[[u32; 4]],
     vp: [u32; 2],
-    out: &mut [D3D11_RECT; 16],
+    out: &mut [D3d11Rect; 16],
 ) -> usize {
     if first || !mode.supports_partial_present() || rects.is_empty() {
         return 0;
@@ -292,7 +286,7 @@ pub fn build_present_dirty_rects(
         ) else {
             return 0;
         };
-        out[n] = D3D11_RECT {
+        out[n] = D3d11Rect {
             left: l,
             top: t,
             right: r,
@@ -359,150 +353,15 @@ pub fn present_uv_scale(vp: [u32; 2], cap: [u32; 2], out_ext: [u32; 2]) -> [f32;
     ]
 }
 
+/// Returns `true` when `hr` is one of the DXGI device-lost HRESULTs
+/// (`DEVICE_REMOVED`, `DEVICE_HUNG`, `DEVICE_RESET`, `DRIVER_INTERNAL_ERROR`).
 #[inline]
 #[must_use]
-pub const fn is_device_lost_hr(hr: HRESULT) -> bool {
+pub const fn is_device_lost_hr(hr: i32) -> bool {
     matches!(
-        hr,
-        DXGI_ERROR_DEVICE_REMOVED
-            | DXGI_ERROR_DEVICE_HUNG
-            | DXGI_ERROR_DEVICE_RESET
-            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+        hr.cast_unsigned(),
+        0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020
     )
-}
-
-#[must_use]
-pub const fn rt_blend_desc(blend: BlendMode, uncovered: bool) -> D3D11_RENDER_TARGET_BLEND_DESC {
-    use BlendMode as B;
-    let (en, sc, dc, oc, sa, da, oa, mask) = if uncovered {
-        (
-            1,
-            D3D11_BLEND_INV_DEST_ALPHA,
-            D3D11_BLEND_ONE,
-            D3D11_BLEND_OP_ADD,
-            D3D11_BLEND_INV_DEST_ALPHA,
-            D3D11_BLEND_ONE,
-            D3D11_BLEND_OP_ADD,
-            0xf,
-        )
-    } else {
-        match blend {
-            B::SrcOver | B::Overlay => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                0xf,
-            ),
-            B::Opaque => (
-                0,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_OP_ADD,
-                0xf,
-            ),
-            B::Add => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_ADD,
-                0xf,
-            ),
-            B::Sub => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_REV_SUBTRACT,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_ADD,
-                0xf,
-            ),
-            B::Multiply => (
-                1,
-                D3D11_BLEND_DEST_COLOR,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_ADD,
-                0xf,
-            ),
-            B::Screen => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_COLOR,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                0xf,
-            ),
-            B::MaskAdd => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                0x8,
-            ),
-            B::MaskRemove => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_REV_SUBTRACT,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_REV_SUBTRACT,
-                0x8,
-            ),
-            B::MaskMult => (
-                1,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                0xf,
-            ),
-        }
-    };
-    D3D11_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: en,
-        SrcBlend: sc,
-        DestBlend: dc,
-        BlendOp: oc,
-        SrcBlendAlpha: sa,
-        DestBlendAlpha: da,
-        BlendOpAlpha: oa,
-        RenderTargetWriteMask: mask,
-    }
-}
-
-#[must_use]
-pub const fn stroke_cov_blend_desc() -> D3D11_RENDER_TARGET_BLEND_DESC {
-    D3D11_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: 1,
-        SrcBlend: D3D11_BLEND_ONE,
-        DestBlend: D3D11_BLEND_ONE,
-        BlendOp: D3D11_BLEND_OP_MAX,
-        SrcBlendAlpha: D3D11_BLEND_ONE,
-        DestBlendAlpha: D3D11_BLEND_ONE,
-        BlendOpAlpha: D3D11_BLEND_OP_MAX,
-        RenderTargetWriteMask: 0xf,
-    }
 }
 
 #[cfg(test)]
@@ -544,7 +403,7 @@ mod tests {
 
     #[test]
     fn present1_dirty_rect_policy_respects_mode_and_first_present() {
-        let mut out = [D3D11_RECT::default(); 16];
+        let mut out = [D3d11Rect::default(); 16];
         assert_eq!(
             build_present_dirty_rects(
                 SwapchainMode::FlipSequential,
@@ -577,7 +436,7 @@ mod tests {
         );
         assert_eq!(
             out[1],
-            D3D11_RECT {
+            D3d11Rect {
                 left: 780,
                 top: 580,
                 right: 800,

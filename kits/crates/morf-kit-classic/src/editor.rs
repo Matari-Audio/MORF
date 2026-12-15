@@ -177,6 +177,9 @@ impl<S: Params + Send + Sync + 'static> Editor<S> {
                 now: Vec::new(),
             }
         });
+        if self.min.is_none() {
+            ed = ed.max_size_limit(self.size);
+        }
         if (self.scale - 1.0).abs() > f64::EPSILON {
             ed.set_scale_factor(self.scale);
         }
@@ -293,6 +296,9 @@ impl<S: Params + Send + Sync + 'static> MooseEditor for Editor<S> {
     }
     fn can_resize(&self) -> bool {
         self.min.is_some()
+    }
+    fn can_maximize(&self) -> bool {
+        self.can_resize() && self.live.as_ref().is_none_or(MooseEditor::can_maximize)
     }
     fn min_size(&self) -> (u32, u32) {
         self.min.unwrap_or(self.size)

@@ -14,6 +14,21 @@ morf-core.workspace = true
 morf-gpu.workspace = true
 morf-hal-core.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-core = { version = "=0.62.2", optional = true }
+windows = { version = "=0.62.2", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D10",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [features]
 default = []
-d3d11-ffi = ["morf-hal-core/ffi-staging"]
+d3d11-ffi = ["morf-hal-core/ffi-staging", "dep:windows", "dep:windows-core"]

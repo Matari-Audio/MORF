@@ -22,8 +22,7 @@ moose = ["dep:moose-morf"]
 vulkan-ffi = ["moose", "moose-morf/vulkan-ffi"]
 metal-ffi = ["moose", "moose-morf/metal-ffi"]
 d3d11-ffi = ["moose", "moose-morf/d3d11-ffi"]
-d3d12-ffi = ["moose", "moose-morf/d3d12-ffi"]
-native-gpu = ["vulkan-ffi", "metal-ffi", "d3d11-ffi", "d3d12-ffi"]
+native-gpu = ["vulkan-ffi", "metal-ffi", "d3d11-ffi"]
 
 [lints]
 workspace = true

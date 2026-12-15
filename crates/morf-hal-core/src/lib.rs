@@ -1,5 +1,5 @@
 //! Shared zero-dependency HAL types, command streams, atlas/effect descriptors, and FFI contracts
-//! shared by `morf-hal-native` (Vulkan), `morf-hal-metal` (Metal), and `morf-hal-d3d12` (Direct3D 12).
+//! shared by `morf-hal-native` (Vulkan), `morf-hal-metal` (Metal), and `morf-hal-d3d11` (Direct3D 11).
 
 #![cfg_attr(not(feature = "ffi-staging"), forbid(unsafe_code))]
 #![warn(clippy::undocumented_unsafe_blocks)]
@@ -10,6 +10,7 @@ pub mod compute;
 pub mod effects;
 pub mod ffi;
 pub mod resilience;
+pub mod shared;
 
 pub use arena::{RecordArena, RecordUpload};
 pub use atlas::{AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect, f32_to_f16, glyph_curve_uploads, ramp_atlas_uploads};
@@ -27,6 +28,7 @@ pub use ffi::{
 };
 pub use morf_core::FrameDamage;
 pub use morf_gpu::{BlendMode, ColorRampAtlas, ColorStop, GpuClip, GpuPrimitive, GpuStyle, PrimitiveKind};
+pub use shared::{SharedDeviceRegistry, SharedGpuPool};
 
 use core::{fmt, mem::size_of};
 
@@ -122,7 +124,6 @@ macro_rules! impl_native_backend {
 }
 impl_native_backend!(VulkanBackend, "Vulkan 1.3", "ash", ShaderFormat::SpirV, 64);
 impl_native_backend!(MetalBackend, "Metal 3", "objc2-metal", ShaderFormat::Msl, 256);
-impl_native_backend!(D3d12Backend, "Direct3D 12", "windows", ShaderFormat::Dxil, 256);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceType { DiscreteGpu, IntegratedGpu, VirtualGpu, Cpu, Other }

@@ -14,19 +14,16 @@ morf-core.workspace = true
 morf-gpu.workspace = true
 morf-hal-core.workspace = true
 morf-hal-metal.workspace = true
-morf-hal-d3d11 = { workspace = true, optional = true }
-morf-hal-d3d12.workspace = true
+morf-hal-d3d11.workspace = true
 
 [features]
 default = []
 vulkan = ["vulkan-ffi"]
 metal = ["metal-ffi"]
 d3d11 = ["d3d11-ffi"]
-d3d12 = ["d3d12-ffi"]
 vulkan-ffi = ["morf-hal-core/ffi-staging"]
 metal-ffi = ["morf-hal-metal/metal-ffi"]
-d3d11-ffi = ["dep:morf-hal-d3d11", "morf-hal-d3d11/d3d11-ffi"]
-d3d12-ffi = ["morf-hal-d3d12/d3d12-ffi"]
+d3d11-ffi = ["morf-hal-d3d11/d3d11-ffi"]
 
 [dev-dependencies]
 morf-geometry.workspace = true

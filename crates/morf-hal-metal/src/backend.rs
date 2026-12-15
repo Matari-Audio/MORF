@@ -31,7 +31,9 @@ use morf_hal_core::{BackdropBarrier, BlendMode, StrokeDraw};
 use core::ffi::{CStr, c_void};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::Arc;
+use std::sync::Mutex;
 
 /// macOS `<dlfcn.h>` `RTLD_NOW` flag (`0x2`).
 pub const DARWIN_RTLD_NOW: core::ffi::c_int = 0x2;
@@ -61,50 +63,7 @@ pub const fn resolve_present_mode(extent_changed: bool, live_resize: bool, view_
     }
 }
 
-/// Process-local (per-DLL) reference-counted registry sharing one GPU device/queue across
-/// multiple open plugin editor instances without leaking after the last instance closes.
-#[derive(Debug)]
-pub struct SharedDeviceRegistry<T> {
-    slot: Mutex<Option<Weak<T>>>,
-}
-
-impl<T> Default for SharedDeviceRegistry<T> {
-    fn default() -> Self { Self::new() }
-}
-
-impl<T> SharedDeviceRegistry<T> {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { slot: Mutex::new(None) }
-    }
-
-    /// Returns the currently live shared handle or initializes a new one under the registry lock.
-    pub fn acquire<E>(&self, init: impl FnOnce() -> Result<T, E>) -> Result<Arc<T>, E> {
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.as_ref().and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
-        let created = Arc::new(init()?);
-        *guard = Some(Arc::downgrade(&created));
-        Ok(created)
-    }
-
-    /// Evicts `handle` from reuse (e.g. after device loss) while letting any other live holders
-    /// keep their `Arc<T>` alive until they drop.
-    pub fn invalidate(&self, handle: &Arc<T>) {
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|w| w.ptr_eq(&Arc::downgrade(handle))) {
-            *guard = None;
-        }
-    }
-
-    /// Strong reference count of the currently registered live instance (`0` if none is alive).
-    #[must_use]
-    pub fn live_count(&self) -> usize {
-        let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map_or(0, Weak::strong_count)
-    }
-}
+pub use morf_hal_core::SharedDeviceRegistry;
 
 pub type Id = *mut c_void;
 pub type Sel = *mut c_void;

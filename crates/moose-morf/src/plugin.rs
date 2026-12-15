@@ -1623,6 +1623,9 @@ impl Editor for PluginEditor {
     fn can_resize(&self) -> bool {
         true
     }
+    fn can_maximize(&self) -> bool {
+        self.can_resize() && self.max.is_none() && self.aspect_ratio.is_none()
+    }
     fn min_size(&self) -> (u32, u32) {
         self.min
     }

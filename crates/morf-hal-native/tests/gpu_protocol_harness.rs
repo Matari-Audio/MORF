@@ -42,12 +42,7 @@ fn has_compiled_native_gpu() -> bool {
         ),
         all(
             target_os = "windows",
-            any(
-                feature = "d3d11",
-                feature = "d3d11-ffi",
-                feature = "d3d12",
-                feature = "d3d12-ffi"
-            )
+            any(feature = "d3d11", feature = "d3d11-ffi")
         ),
     ))
 }

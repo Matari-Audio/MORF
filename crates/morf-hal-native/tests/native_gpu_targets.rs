@@ -1,9 +1,9 @@
-//! Focused oracle for native Metal / D3D12 built-in shaders, loud fallback policy, and cross-OS GPU parity:
+//! Focused oracle for native Metal / D3D11 built-in shaders, loud fallback policy, and cross-OS GPU parity:
 //! - On Linux: compiles `QUAD_HLSL_SRC`, `POST_HLSL_SRC`, `STROKE_HLSL_SRC` to SM 6.0 DXIL via DXC and type-checks
 //!   `QUAD_MSL_SRC`, `POST_MSL_SRC`, `STROKE_MSL_SRC` via `clang++ -std=c++14 -fsyntax-only`.
 //! - Verifies loud fallback: `MORF_REQUIRE_GPU=1` causes `GpuPresenter::submit_frame` to return
 //!   `FfiError::GpuRequired` whenever no hardware GPU backend dispatches the frame.
-//! - On macOS (`metal-ffi`) & Windows (`d3d12-ffi`): renders quads, wedges, shadows, backdrop blur, and direct/HDR
+//! - On macOS (`metal-ffi`) & Windows (`d3d11-ffi`): renders quads, wedges, shadows, backdrop blur, and direct/HDR
 //!   present on the native hardware GPU and checks target readback against the CPU `LinearFramebuffer` oracle.
 
 use std::ffi::OsStr;
@@ -82,7 +82,7 @@ fn require_gpu_refuses_cpu_fallback_loudly() {
 
 #[cfg(any(
     all(target_os = "macos", feature = "metal-ffi"),
-    all(target_os = "windows", any(feature = "d3d11-ffi", feature = "d3d12-ffi"))
+    all(target_os = "windows", feature = "d3d11-ffi")
 ))]
 #[test]
 fn native_mac_win_gpu_matches_cpu_oracle() {

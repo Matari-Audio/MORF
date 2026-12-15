@@ -23,7 +23,7 @@ morf-hal-native = { git = "https://github.com/Matari-Audio/MORF", branch = "v2",
 [features]
 vulkan-ffi = ["moose-morf/vulkan-ffi", "morf-hal-native/vulkan-ffi"]
 metal-ffi = ["moose-morf/metal-ffi", "morf-hal-native/metal-ffi"]
-d3d12-ffi = ["moose-morf/d3d12-ffi", "morf-hal-native/d3d12-ffi"]
+d3d11-ffi = ["moose-morf/d3d11-ffi", "morf-hal-native/d3d11-ffi"]
 
 [lints]
 workspace = true
