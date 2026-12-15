@@ -46,6 +46,8 @@ mod device;
 mod effects;
 #[cfg(feature = "d3d11-ffi")]
 mod executor;
+#[cfg(all(target_os = "windows", feature = "d3d11-ffi", feature = "scene3d"))]
+mod scene3d;
 #[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
 mod shared;
 

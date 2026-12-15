@@ -1,5 +1,7 @@
 //! Typed `objc2-metal` backend (`MetalFfiExecutor` and macOS `MetalDevice`).
 
+#[cfg(all(target_os = "macos", feature = "scene3d"))]
+use crate::scene3d;
 use crate::{POST_MSL_SRC, QUAD_MSL_SRC, STROKE_MSL_SRC};
 #[cfg(target_os = "macos")]
 use crate::{compute, effects};
@@ -21,6 +23,12 @@ use morf_hal_core::ffi::{
 use morf_hal_core::ffi::{
     DrawCall, FfiError, FfiExecutor, PipelineId, RenderPassDesc, ScissorRect, SurfaceId,
     copy_staging, stage_atlas_rows, validate_pass_dims,
+};
+#[cfg(all(target_os = "macos", feature = "scene3d"))]
+use morf_hal_core::scene3d::{
+    MeshBufferDesc, MeshBufferId, Scene3dBufferUpload, Scene3dCapability, Scene3dExecutor,
+    Scene3dPass, Scene3dPipelineDesc, Scene3dPipelineId, Scene3dReceipt, Scene3dTargetDesc,
+    Scene3dTargetId,
 };
 #[cfg(target_os = "macos")]
 use morf_hal_core::{
@@ -2280,6 +2288,8 @@ pub(crate) mod device {
         atlases: Vec<(MtlTex, AtlasTextureDesc)>,
         glyph_atlas: Option<MtlTex>,
         compute: compute::MetalComputeState,
+        #[cfg(feature = "scene3d")]
+        scene3d: scene3d::MetalScene3dState,
         target: Option<([u32; 2], MTLPixelFormat, MtlTex)>,
         target_cap: [u32; 2],
         grown_from: Option<([u32; 2], MtlTex)>,
@@ -2339,6 +2349,8 @@ pub(crate) mod device {
                 "Metal (Discrete GPU)"
             };
             let compute = compute::MetalComputeState::new(device);
+            #[cfg(feature = "scene3d")]
+            let scene3d = scene3d::MetalScene3dState::new(device)?;
             // Zero eager MTLLibrary / PSO compilation during device creation (lazy on first frame).
             Ok(Self {
                 shared,
@@ -2382,6 +2394,8 @@ pub(crate) mod device {
                 atlases: Vec::new(),
                 glyph_atlas: None,
                 compute,
+                #[cfg(feature = "scene3d")]
+                scene3d,
                 target: None,
                 target_cap: [0; 2],
                 grown_from: None,
@@ -2596,6 +2610,16 @@ pub(crate) mod device {
             Ok(())
         }
 
+        #[cfg(feature = "scene3d")]
+        fn wait_scene3d(&mut self) -> Result<(), FfiError> {
+            if let Err(e) = self.scene3d.wait_pending() {
+                self.device_lost = true;
+                SHARED_METAL.invalidate(&self.shared);
+                return Err(e);
+            }
+            Ok(())
+        }
+
         pub fn finish(&mut self) -> Result<(), FfiError> {
             let mut first_err = None;
             for k in 0..FRAMES_IN_FLIGHT {
@@ -2604,6 +2628,12 @@ pub(crate) mod device {
                 {
                     first_err = Some(e);
                 }
+            }
+            #[cfg(feature = "scene3d")]
+            if let Err(e) = self.wait_scene3d()
+                && first_err.is_none()
+            {
+                first_err = Some(e);
             }
             match first_err {
                 Some(e) => Err(e),
@@ -4375,12 +4405,138 @@ pub(crate) mod device {
         }
     }
 
+    #[cfg(feature = "scene3d")]
+    impl Scene3dExecutor for MetalDevice {
+        fn scene3d_capability(&self) -> Scene3dCapability {
+            self.scene3d.capability()
+        }
+
+        fn create_scene3d_target(
+            &mut self,
+            desc: Scene3dTargetDesc,
+        ) -> Result<AtlasTextureId, FfiError> {
+            autoreleasepool(|_| {
+                let target = self.scene3d.allocate_target(&self.shared.device, desc)?;
+                clear_tex_sync(&self.shared.queue, &target.resolved_color)?;
+                let atlas_tex = target.resolved_color.clone();
+                if let Some(old) = self.scene3d.insert_target(target) {
+                    if let Some(pos) = self.atlases.iter().position(|(tex, d)| {
+                        d.id == old.desc.color_atlas_id
+                            && core::ptr::eq(
+                                Retained::as_ptr(tex),
+                                Retained::as_ptr(&old.resolved_color),
+                            )
+                    }) {
+                        let (tex, _) = self.atlases.swap_remove(pos);
+                        self.retire(tex);
+                    }
+                    self.retire(old.resolved_color);
+                    if let Some(msaa) = old.msaa_color {
+                        self.retire(msaa);
+                    }
+                    if let Some(depth) = old.depth {
+                        self.retire(depth);
+                    }
+                }
+                if let Some(pos) = self
+                    .atlases
+                    .iter()
+                    .position(|(_, d)| d.id == desc.color_atlas_id)
+                {
+                    let (old, _) = self.atlases.swap_remove(pos);
+                    self.retire(old);
+                }
+                self.atlases.push((
+                    atlas_tex,
+                    AtlasTextureDesc {
+                        id: desc.color_atlas_id,
+                        format: desc.color_format.to_atlas_format(),
+                        width: desc.width,
+                        height: desc.height,
+                        storage: false,
+                    },
+                ));
+                Ok(desc.color_atlas_id)
+            })
+        }
+
+        fn destroy_scene3d_target(&mut self, id: Scene3dTargetId) {
+            autoreleasepool(|_| {
+                if let Some(old) = self.scene3d.remove_target(id) {
+                    if let Some(pos) = self.atlases.iter().position(|(tex, d)| {
+                        d.id == old.desc.color_atlas_id
+                            && core::ptr::eq(
+                                Retained::as_ptr(tex),
+                                Retained::as_ptr(&old.resolved_color),
+                            )
+                    }) {
+                        let (tex, _) = self.atlases.swap_remove(pos);
+                        self.retire(tex);
+                    }
+                    self.retire(old.resolved_color);
+                    if let Some(msaa) = old.msaa_color {
+                        self.retire(msaa);
+                    }
+                    if let Some(depth) = old.depth {
+                        self.retire(depth);
+                    }
+                }
+            });
+        }
+
+        fn target_color_atlas_id(&self, id: Scene3dTargetId) -> Option<AtlasTextureId> {
+            self.scene3d.target_color_atlas_id(id)
+        }
+
+        fn create_mesh_buffer(&mut self, desc: MeshBufferDesc) -> Result<(), FfiError> {
+            self.scene3d.create_mesh_buffer(&self.shared.device, desc)
+        }
+
+        fn destroy_mesh_buffer(&mut self, id: MeshBufferId) {
+            self.scene3d.destroy_mesh_buffer(id);
+        }
+
+        fn upload_mesh_buffer(&mut self, upload: Scene3dBufferUpload<'_>) -> Result<(), FfiError> {
+            self.wait_scene3d()?;
+            self.scene3d.upload_mesh_buffer(upload)
+        }
+
+        fn register_scene3d_pipeline(&mut self, desc: Scene3dPipelineDesc) -> Result<(), FfiError> {
+            self.scene3d.register_pipeline(&self.shared.device, &desc)
+        }
+
+        fn destroy_scene3d_pipeline(&mut self, id: Scene3dPipelineId) {
+            self.scene3d.destroy_pipeline(id);
+        }
+
+        fn execute_scene3d_pass(
+            &mut self,
+            pass: &Scene3dPass<'_>,
+        ) -> Result<Scene3dReceipt, FfiError> {
+            let mut lost = false;
+            let res = self.scene3d.execute_pass(
+                &self.shared.device,
+                &self.shared.queue,
+                &self.atlases,
+                pass,
+                &mut lost,
+            );
+            if lost {
+                self.device_lost = true;
+                SHARED_METAL.invalidate(&self.shared);
+            }
+            res
+        }
+    }
+
     impl Drop for MetalDevice {
         fn drop(&mut self) {
             autoreleasepool(|_| {
                 let _ = self.finish();
                 self.save_binary_archive();
                 self.detach_surface();
+                #[cfg(feature = "scene3d")]
+                self.scene3d.destroy();
                 self.compute.destroy();
                 for p in &mut self.fx_pools {
                     p.destroy();

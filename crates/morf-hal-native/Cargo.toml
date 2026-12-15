@@ -27,6 +27,7 @@ d3d11 = ["d3d11-ffi"]
 vulkan-ffi = ["morf-hal-core/ffi-staging", "dep:ash"]
 metal-ffi = ["morf-hal-metal/metal-ffi"]
 d3d11-ffi = ["morf-hal-d3d11/d3d11-ffi"]
+scene3d = ["morf-hal-core/scene3d", "morf-hal-d3d11/scene3d", "morf-hal-metal/scene3d"]
 
 [dev-dependencies]
 morf-geometry.workspace = true

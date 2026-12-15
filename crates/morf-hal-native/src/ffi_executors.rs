@@ -1769,6 +1769,287 @@ impl GpuPresenter {
     }
 }
 
+#[cfg(feature = "scene3d")]
+impl GpuPresenter {
+    /// Queries hardware `scene3d` capabilities of the active native GPU backend.
+    #[must_use]
+    pub fn scene3d_capability(&self) -> morf_hal_core::scene3d::Scene3dCapability {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_deref() {
+            return morf_hal_core::scene3d::Scene3dExecutor::scene3d_capability(dev);
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_deref() {
+            return morf_hal_core::scene3d::Scene3dExecutor::scene3d_capability(dev);
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_deref() {
+            return morf_hal_core::scene3d::Scene3dExecutor::scene3d_capability(dev);
+        }
+        morf_hal_core::scene3d::Scene3dCapability::unsupported()
+    }
+
+    /// Creates (or replaces) an offscreen 3D render target and registers its resolved 1× color
+    /// texture directly in the active backend's atlas table.
+    pub fn create_scene3d_target(
+        &mut self,
+        desc: morf_hal_core::scene3d::Scene3dTargetDesc,
+    ) -> Result<AtlasTextureId, FfiError> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::create_scene3d_target(dev, desc);
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::create_scene3d_target(dev, desc);
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::create_scene3d_target(dev, desc);
+        }
+        let _ = desc;
+        Err(FfiError::Backend(
+            "scene3d operations require a hardware GPU backend",
+        ))
+    }
+
+    /// Destroys a registered 3D render target and its backing attachments if present.
+    pub fn destroy_scene3d_target(&mut self, id: morf_hal_core::scene3d::Scene3dTargetId) {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_deref_mut() {
+            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_target(dev, id);
+            return;
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_deref_mut() {
+            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_target(dev, id);
+            return;
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_deref_mut() {
+            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_target(dev, id);
+            return;
+        }
+        let _ = id;
+    }
+
+    /// Returns the registered [`AtlasTextureId`] for `id` if the 3D render target currently exists.
+    #[must_use]
+    pub fn target_color_atlas_id(
+        &self,
+        id: morf_hal_core::scene3d::Scene3dTargetId,
+    ) -> Option<AtlasTextureId> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_deref() {
+            return morf_hal_core::scene3d::Scene3dExecutor::target_color_atlas_id(dev, id);
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_deref() {
+            return morf_hal_core::scene3d::Scene3dExecutor::target_color_atlas_id(dev, id);
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_deref() {
+            return morf_hal_core::scene3d::Scene3dExecutor::target_color_atlas_id(dev, id);
+        }
+        let _ = id;
+        None
+    }
+
+    /// Allocates (or replaces) a GPU mesh, index, uniform, or read-only storage buffer.
+    pub fn create_mesh_buffer(
+        &mut self,
+        desc: morf_hal_core::scene3d::MeshBufferDesc,
+    ) -> Result<(), FfiError> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::create_mesh_buffer(dev, desc);
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::create_mesh_buffer(dev, desc);
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::create_mesh_buffer(dev, desc);
+        }
+        let _ = desc;
+        Err(FfiError::Backend(
+            "scene3d operations require a hardware GPU backend",
+        ))
+    }
+
+    /// Destroys a registered mesh buffer if present.
+    pub fn destroy_mesh_buffer(&mut self, id: morf_hal_core::scene3d::MeshBufferId) {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_deref_mut() {
+            morf_hal_core::scene3d::Scene3dExecutor::destroy_mesh_buffer(dev, id);
+            return;
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_deref_mut() {
+            morf_hal_core::scene3d::Scene3dExecutor::destroy_mesh_buffer(dev, id);
+            return;
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_deref_mut() {
+            morf_hal_core::scene3d::Scene3dExecutor::destroy_mesh_buffer(dev, id);
+            return;
+        }
+        let _ = id;
+    }
+
+    /// Uploads raw bytes into a registered mesh buffer at `upload.offset`.
+    pub fn upload_mesh_buffer(
+        &mut self,
+        upload: morf_hal_core::scene3d::Scene3dBufferUpload<'_>,
+    ) -> Result<(), FfiError> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::upload_mesh_buffer(dev, upload);
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::upload_mesh_buffer(dev, upload);
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::upload_mesh_buffer(dev, upload);
+        }
+        let _ = upload;
+        Err(FfiError::Backend(
+            "scene3d operations require a hardware GPU backend",
+        ))
+    }
+
+    /// Registers (or replaces) a cross-OS 3D graphics pipeline.
+    pub fn register_scene3d_pipeline(
+        &mut self,
+        desc: morf_hal_core::scene3d::Scene3dPipelineDesc,
+    ) -> Result<(), FfiError> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::register_scene3d_pipeline(dev, desc);
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::register_scene3d_pipeline(dev, desc);
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::register_scene3d_pipeline(dev, desc);
+        }
+        let _ = desc;
+        Err(FfiError::Backend(
+            "scene3d operations require a hardware GPU backend",
+        ))
+    }
+
+    /// Destroys a registered 3D graphics pipeline if present.
+    pub fn destroy_scene3d_pipeline(&mut self, id: morf_hal_core::scene3d::Scene3dPipelineId) {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_deref_mut() {
+            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_pipeline(dev, id);
+            return;
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_deref_mut() {
+            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_pipeline(dev, id);
+            return;
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_deref_mut() {
+            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_pipeline(dev, id);
+            return;
+        }
+        let _ = id;
+    }
+
+    /// Executes an offscreen 3D render pass, resolving MSAA directly into the target's atlas
+    /// texture ready for zero-copy 2D UI compositing.
+    pub fn execute_scene3d_pass(
+        &mut self,
+        pass: &morf_hal_core::scene3d::Scene3dPass<'_>,
+    ) -> Result<morf_hal_core::scene3d::Scene3dReceipt, FfiError> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::execute_scene3d_pass(dev, pass);
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::execute_scene3d_pass(dev, pass);
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_deref_mut() {
+            return morf_hal_core::scene3d::Scene3dExecutor::execute_scene3d_pass(dev, pass);
+        }
+        let _ = pass;
+        Err(FfiError::Backend(
+            "scene3d operations require a hardware GPU backend",
+        ))
+    }
+}
+
+#[cfg(feature = "scene3d")]
+impl morf_hal_core::scene3d::Scene3dExecutor for GpuPresenter {
+    fn scene3d_capability(&self) -> morf_hal_core::scene3d::Scene3dCapability {
+        Self::scene3d_capability(self)
+    }
+
+    fn create_scene3d_target(
+        &mut self,
+        desc: morf_hal_core::scene3d::Scene3dTargetDesc,
+    ) -> Result<AtlasTextureId, FfiError> {
+        Self::create_scene3d_target(self, desc)
+    }
+
+    fn destroy_scene3d_target(&mut self, id: morf_hal_core::scene3d::Scene3dTargetId) {
+        Self::destroy_scene3d_target(self, id);
+    }
+
+    fn target_color_atlas_id(
+        &self,
+        id: morf_hal_core::scene3d::Scene3dTargetId,
+    ) -> Option<AtlasTextureId> {
+        Self::target_color_atlas_id(self, id)
+    }
+
+    fn create_mesh_buffer(
+        &mut self,
+        desc: morf_hal_core::scene3d::MeshBufferDesc,
+    ) -> Result<(), FfiError> {
+        Self::create_mesh_buffer(self, desc)
+    }
+
+    fn destroy_mesh_buffer(&mut self, id: morf_hal_core::scene3d::MeshBufferId) {
+        Self::destroy_mesh_buffer(self, id);
+    }
+
+    fn upload_mesh_buffer(
+        &mut self,
+        upload: morf_hal_core::scene3d::Scene3dBufferUpload<'_>,
+    ) -> Result<(), FfiError> {
+        Self::upload_mesh_buffer(self, upload)
+    }
+
+    fn register_scene3d_pipeline(
+        &mut self,
+        desc: morf_hal_core::scene3d::Scene3dPipelineDesc,
+    ) -> Result<(), FfiError> {
+        Self::register_scene3d_pipeline(self, desc)
+    }
+
+    fn destroy_scene3d_pipeline(&mut self, id: morf_hal_core::scene3d::Scene3dPipelineId) {
+        Self::destroy_scene3d_pipeline(self, id);
+    }
+
+    fn execute_scene3d_pass(
+        &mut self,
+        pass: &morf_hal_core::scene3d::Scene3dPass<'_>,
+    ) -> Result<morf_hal_core::scene3d::Scene3dReceipt, FfiError> {
+        Self::execute_scene3d_pass(self, pass)
+    }
+}
+
 /// Combines pre-encoded `fx` backdrops/ops with synthesized legacy backdrop blur entries without
 /// dropping pre-encoded backdrops or shifting `fx.layers` / `fx.backdrops` effect-op indices.
 fn merge_frame_effects<'a>(

@@ -21,6 +21,9 @@ use ash::vk::Handle;
 pub mod compute;
 #[path = "vulkan_effects.rs"]
 mod fx;
+#[cfg(feature = "scene3d")]
+#[path = "vulkan_scene3d.rs"]
+pub mod scene3d;
 
 use core::ffi::{CStr, c_char, c_void};
 use core::ptr::{self, null_mut};
@@ -750,6 +753,15 @@ pub struct VulkanDevice {
     compute: Option<compute::VulkanCompute>,
     /// Compute jobs queued to execute at the start of the next graphics command buffer (zero queue stall).
     pending_compute: Vec<compute::PendingCompute>,
+    /// Hardware `scene3d` capability queried from physical-device limits and format properties.
+    #[cfg(feature = "scene3d")]
+    scene3d_cap: morf_hal_core::scene3d::Scene3dCapability,
+    /// `VkPhysicalDeviceLimits::minUniformBufferOffsetAlignment` for aligned per-draw constant slices.
+    #[cfg(feature = "scene3d")]
+    scene3d_min_ubo_align: u64,
+    /// Lazily initialized Vulkan 1.1 `scene3d` targets, mesh buffers, pipelines, and execution state.
+    #[cfg(feature = "scene3d")]
+    scene3d: Option<scene3d::VulkanScene3d>,
     /// Largest host-visible non-device-local memory heap reported by the physical device.
     shared_mem_bytes: u64,
 }
@@ -1005,6 +1017,12 @@ impl VulkanDevice {
             compute_cap: crate::ComputeCapability::unsupported(),
             compute: None,
             pending_compute: Vec::new(),
+            #[cfg(feature = "scene3d")]
+            scene3d_cap: morf_hal_core::scene3d::Scene3dCapability::unsupported(),
+            #[cfg(feature = "scene3d")]
+            scene3d_min_ubo_align: 256,
+            #[cfg(feature = "scene3d")]
+            scene3d: None,
             shared_mem_bytes: 0,
         };
 
@@ -1121,6 +1139,25 @@ impl VulkanDevice {
             qflags,
             rgba8_fmt.optimal_tiling_features,
         );
+        #[cfg(feature = "scene3d")]
+        {
+            // SAFETY: `pd` is a valid physical device handle on `dev.instance`.
+            let (rgba16f_fmt, d32f_fmt) = unsafe {
+                (
+                    dev.instance
+                        .get_physical_device_format_properties(pd, vk::Format::R16G16B16A16_SFLOAT),
+                    dev.instance
+                        .get_physical_device_format_properties(pd, vk::Format::D32_SFLOAT),
+                )
+            };
+            dev.scene3d_cap = scene3d::query_scene3d_capability(
+                &chosen_props.limits,
+                rgba8_fmt.optimal_tiling_features,
+                rgba16f_fmt.optimal_tiling_features,
+                d32f_fmt.optimal_tiling_features,
+            );
+            dev.scene3d_min_ubo_align = chosen_props.limits.min_uniform_buffer_offset_alignment;
+        }
         // SAFETY: valid physical device handle.
         let dev_exts =
             unsafe { dev.instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
@@ -5160,6 +5197,10 @@ impl Drop for VulkanDevice {
             }
             if let Some(mut comp) = self.compute.take() {
                 comp.destroy(self, &d);
+            }
+            #[cfg(feature = "scene3d")]
+            if let Some(mut s3d) = self.scene3d.take() {
+                s3d.destroy(self, &d);
             }
             // SAFETY: every handle below was created on `d`, is destroyed exactly once, and the device is idle.
             unsafe {

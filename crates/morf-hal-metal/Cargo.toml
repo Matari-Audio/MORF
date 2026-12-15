@@ -24,6 +24,12 @@ metal-ffi = [
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
 ]
+scene3d = [
+    "morf-hal-core/scene3d",
+    "objc2-metal?/MTLDepthStencil",
+    "objc2-metal?/MTLStageInputOutputDescriptor",
+    "objc2-metal?/MTLVertexDescriptor",
+]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }

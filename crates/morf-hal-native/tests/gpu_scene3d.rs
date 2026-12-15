@@ -1,0 +1,821 @@
+#![cfg(all(target_os = "linux", feature = "vulkan-ffi", feature = "scene3d"))]
+//! Real Vulkan 1.1 end-to-end `scene3d` GPU tests:
+//! - 4× MSAA offscreen render target + `D32Float` Reverse-Z depth (`clear_depth = Some(0.0)`,
+//!   `CompareOp::GreaterEqual`).
+//! - Fixed cross-API binding contract (`@group(0) @binding(0)` frame UBO, `@group(2) @binding(0)`
+//!   draw constants UBO, vertex stream slot 0).
+//! - Vulkan 1.1 negative-height viewport Y-up NDC parity.
+//! - Zero-copy 3D-in-2D compositing: resolved 1× target registered directly as `AtlasTextureId::IMAGES`
+//!   and sampled by `PrimitiveKind::Image` in `GpuPresenter::submit_frame` with zero CPU readback
+//!   between the 3D and 2D passes.
+//! - Target lifecycle (`target_color_atlas_id` returns `Some(id)` while alive and `None` after destroy).
+
+use morf_gpu::PrimitiveKind;
+use morf_hal_native::{
+    AtlasTextureId, CompareOp, CullMode, FrameDamage, FrontFace, GpuActiveBackend, GpuFrame,
+    GpuPresenter, GpuPrimitive, GpuStyle, IndexFormat, MeshBufferDesc, MeshBufferId,
+    MeshBufferUsage, MsaaSamples, Scene3dBufferUpload, Scene3dColorFormat, Scene3dDraw,
+    Scene3dPass, Scene3dPipelineDesc, Scene3dPipelineId, Scene3dTargetDesc, Scene3dTargetId,
+    VertexAttribute, VertexBufferLayout, VertexFormat, assemble_spirv,
+};
+
+/// Naga-baked SPIR-V 1.3 shader module (`vs_main` + `fs_main`) from `tools/morf-shader-xtask`.
+const UNLIT_TRIANGLE_SPV: &[u8] =
+    include_bytes!("../../../tools/morf-shader-xtask/generated/unlit_triangle.spv");
+
+/// Minimal SPIR-V 1.3 vertex shader:
+/// - `@location(0)` `vec4` clip-space position
+/// - `@location(1)` `vec4` vertex color
+/// - `@group(0) @binding(0)` frame uniform (`vec4 tint`)
+/// - `@group(2) @binding(0)` draw constants (`vec4 gain`)
+///
+/// Outputs `gl_Position = in_pos`, `@location(0) out_col = in_col * tint * gain`.
+const SCENE3D_TEST_VS_SPVASM: &str = r#"
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "vs_main" %in_pos %in_col %per_vertex_out %out_col
+OpDecorate %in_pos Location 0
+OpDecorate %in_col Location 1
+OpDecorate %per_vertex_struct Block
+OpMemberDecorate %per_vertex_struct 0 BuiltIn Position
+OpDecorate %out_col Location 0
+OpDecorate %ubo_struct Block
+OpMemberDecorate %ubo_struct 0 Offset 0
+OpDecorate %frame_ubo DescriptorSet 0
+OpDecorate %frame_ubo Binding 0
+OpDecorate %draw_ubo DescriptorSet 2
+OpDecorate %draw_ubo Binding 0
+%void = OpTypeVoid
+%fn_ty = OpTypeFunction %void
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%v4float = OpTypeVector %float 4
+%ptr_in_v4 = OpTypePointer Input %v4float
+%ptr_out_v4 = OpTypePointer Output %v4float
+%per_vertex_struct = OpTypeStruct %v4float
+%ptr_out_pv = OpTypePointer Output %per_vertex_struct
+%ubo_struct = OpTypeStruct %v4float
+%ptr_ubo_struct = OpTypePointer 2 %ubo_struct
+%ptr_ubo_v4 = OpTypePointer 2 %v4float
+%int_0 = OpConstant %int 0
+%in_pos = OpVariable %ptr_in_v4 Input
+%in_col = OpVariable %ptr_in_v4 Input
+%per_vertex_out = OpVariable %ptr_out_pv Output
+%out_col = OpVariable %ptr_out_v4 Output
+%frame_ubo = OpVariable %ptr_ubo_struct 2
+%draw_ubo = OpVariable %ptr_ubo_struct 2
+%main = OpFunction %void None %fn_ty
+%entry = OpLabel
+%pos = OpLoad %v4float %in_pos
+%col = OpLoad %v4float %in_col
+%frame_ptr = OpAccessChain %ptr_ubo_v4 %frame_ubo %int_0
+%frame_tint = OpLoad %v4float %frame_ptr
+%draw_ptr = OpAccessChain %ptr_ubo_v4 %draw_ubo %int_0
+%draw_gain = OpLoad %v4float %draw_ptr
+%c0 = OpFMul %v4float %col %frame_tint
+%c1 = OpFMul %v4float %c0 %draw_gain
+%pos_ptr = OpAccessChain %ptr_out_v4 %per_vertex_out %int_0
+OpStore %pos_ptr %pos
+OpStore %out_col %c1
+OpReturn
+OpFunctionEnd
+"#;
+
+/// Minimal SPIR-V 1.3 fragment shader forwarding `@location(0)` vertex color to `@location(0)` output.
+const SCENE3D_TEST_FS_SPVASM: &str = r#"
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "fs_main" %in_col %out_col
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %in_col Location 0
+OpDecorate %out_col Location 0
+%void = OpTypeVoid
+%fn_ty = OpTypeFunction %void
+%float = OpTypeFloat 32
+%v4float = OpTypeVector %float 4
+%ptr_in_v4 = OpTypePointer Input %v4float
+%ptr_out_v4 = OpTypePointer Output %v4float
+%in_col = OpVariable %ptr_in_v4 Input
+%out_col = OpVariable %ptr_out_v4 Output
+%main = OpFunction %void None %fn_ty
+%entry = OpLabel
+%col = OpLoad %v4float %in_col
+OpStore %out_col %col
+OpReturn
+OpFunctionEnd
+"#;
+
+fn srgb_to_linear_u8(v: f32) -> f32 {
+    let q = (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    if q <= 0.04045 {
+        q / 12.92
+    } else {
+        ((q + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn floats_to_le_bytes(floats: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(floats.len() * 4);
+    for &f in floats {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn scene3d_vulkan_msaa4_reverse_z_zero_copy_2d_composite() {
+    let mut presenter = GpuPresenter::probe();
+    if presenter.capabilities().backend != GpuActiveBackend::Vulkan {
+        // silent-skip-ok: no Vulkan adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but no Vulkan hardware adapter"
+        );
+        return;
+    }
+
+    let cap = presenter.scene3d_capability();
+    assert!(cap.supported, "Vulkan backend must report scene3d support");
+    assert!(
+        cap.supports_d32f_depth,
+        "Vulkan must support D32Float depth"
+    );
+    assert_eq!(
+        cap.max_msaa_samples,
+        MsaaSamples::X4,
+        "Vulkan GPU must support 4x MSAA for scene3d"
+    );
+    assert!(cap.max_target_dim >= 64);
+
+    let (w, h) = (64u32, 64u32);
+    let target_id = Scene3dTargetId(1);
+    let atlas_id = AtlasTextureId::IMAGES;
+    let resolved_id = presenter
+        .create_scene3d_target(Scene3dTargetDesc {
+            id: target_id,
+            width: w,
+            height: h,
+            color_format: Scene3dColorFormat::Rgba8Unorm,
+            samples: MsaaSamples::X4,
+            depth: true,
+            color_atlas_id: atlas_id,
+        })
+        .expect("create_scene3d_target");
+    assert_eq!(resolved_id, atlas_id);
+    assert_eq!(presenter.target_color_atlas_id(target_id), Some(atlas_id));
+
+    // Register 3D pipeline with Reverse-Z (`GreaterEqual`, `depth_write: true`) and CCW back-face culling.
+    let vs_words = assemble_spirv(SCENE3D_TEST_VS_SPVASM).expect("assemble scene3d VS");
+    let fs_words = assemble_spirv(SCENE3D_TEST_FS_SPVASM).expect("assemble scene3d FS");
+    let pipe_id = Scene3dPipelineId(1);
+    let pipe_desc = Scene3dPipelineDesc::new(pipe_id, "vs_main", "fs_main")
+        .with_spirv_words(&vs_words, &fs_words)
+        .with_vertex_layouts(vec![VertexBufferLayout {
+            slot: 0,
+            stride: 32,
+            step_instance: false,
+            attributes: vec![
+                VertexAttribute {
+                    location: 0,
+                    offset: 0,
+                    format: VertexFormat::Float32x4,
+                },
+                VertexAttribute {
+                    location: 1,
+                    offset: 16,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        }])
+        .with_color_format(Scene3dColorFormat::Rgba8Unorm)
+        .with_samples(MsaaSamples::X4)
+        .with_depth(Some(CompareOp::GreaterEqual), true)
+        .with_cull(CullMode::Back, FrontFace::Ccw)
+        .with_blend_alpha(false);
+    presenter
+        .register_scene3d_pipeline(pipe_desc)
+        .expect("register_scene3d_pipeline");
+
+    // Two overlapping CCW triangles in Y-up NDC placed strictly in the UPPER half (y in [+0.1, +0.9]):
+    // - Vertices 0..3: nearer triangle at z = 0.8 (Reverse-Z closer!), raw color (0.0, 1.0, 0.5, 1.0).
+    // - Vertices 3..6: farther triangle at z = 0.2 (Reverse-Z farther -> MUST fail GreaterEqual!), red (1.0, 0.0, 0.0, 1.0).
+    // With Vulkan 1.1 negative-height viewport, y_ndc > 0 MUST map to top-half framebuffer pixels (y_px < 32),
+    // and CCW winding in Y-up NDC MUST survive `CullMode::Back + FrontFace::Ccw`!
+    #[rustfmt::skip]
+    let vertices: [f32; 6 * 8] = [
+        // Near triangle (z = 0.8), CCW in Y-up NDC, upper half of screen:
+        -0.8,  0.1, 0.8, 1.0,   0.0, 1.0, 0.5, 1.0,
+         0.8,  0.1, 0.8, 1.0,   0.0, 1.0, 0.5, 1.0,
+         0.0,  0.9, 0.8, 1.0,   0.0, 1.0, 0.5, 1.0,
+        // Far triangle (z = 0.2), covers the same upper region; must be occluded by Reverse-Z depth:
+        -0.9,  0.05, 0.2, 1.0,  1.0, 0.0, 0.0, 1.0,
+         0.9,  0.05, 0.2, 1.0,  1.0, 0.0, 0.0, 1.0,
+         0.0,  0.95, 0.2, 1.0,  1.0, 0.0, 0.0, 1.0,
+    ];
+    let vb_bytes = floats_to_le_bytes(&vertices);
+    let vb_id = MeshBufferId(1);
+    presenter
+        .create_mesh_buffer(MeshBufferDesc {
+            id: vb_id,
+            usage: MeshBufferUsage::Vertex,
+            byte_len: vb_bytes.len() as u64,
+        })
+        .expect("create vertex buffer");
+    presenter
+        .upload_mesh_buffer(Scene3dBufferUpload {
+            buffer: vb_id,
+            offset: 0,
+            bytes: &vb_bytes,
+        })
+        .expect("upload vertex buffer");
+
+    // Frame UBO tint (`@group(0) @binding(0)`): scales green by 0.8 and blue by 0.5 -> (0.0, 0.8, 0.25, 1.0).
+    let ubo_bytes = floats_to_le_bytes(&[1.0, 0.8, 0.5, 1.0]);
+    let ubo_id = MeshBufferId(2);
+    presenter
+        .create_mesh_buffer(MeshBufferDesc {
+            id: ubo_id,
+            usage: MeshBufferUsage::Uniform,
+            byte_len: ubo_bytes.len() as u64,
+        })
+        .expect("create frame UBO");
+    presenter
+        .upload_mesh_buffer(Scene3dBufferUpload {
+            buffer: ubo_id,
+            offset: 0,
+            bytes: &ubo_bytes,
+        })
+        .expect("upload frame UBO");
+
+    // Draw constants (`@group(2) @binding(0)`): gain = (1.0, 1.0, 0.8, 1.0) -> final near color (0.0, 0.8, 0.2, 1.0).
+    let draw_const_near = floats_to_le_bytes(&[1.0, 1.0, 0.8, 1.0]);
+    let draw_const_far = floats_to_le_bytes(&[1.0, 1.0, 1.0, 1.0]);
+
+    let draws = [
+        Scene3dDraw {
+            pipeline: pipe_id,
+            vertex_buffers: &[(0, vb_id)],
+            index_buffer: None,
+            frame_uniform: Some(ubo_id),
+            material_uniform: None,
+            draw_constants: &draw_const_near,
+            storage_buffers: &[],
+            textures: &[],
+            vertex_or_index_count: 3,
+            instance_count: 1,
+            first_vertex_or_index: 0,
+            vertex_offset: 0,
+        },
+        Scene3dDraw {
+            pipeline: pipe_id,
+            vertex_buffers: &[(0, vb_id)],
+            index_buffer: None,
+            frame_uniform: Some(ubo_id),
+            material_uniform: None,
+            draw_constants: &draw_const_far,
+            storage_buffers: &[],
+            textures: &[],
+            vertex_or_index_count: 3,
+            instance_count: 1,
+            first_vertex_or_index: 3,
+            vertex_offset: 0,
+        },
+    ];
+
+    let clear_bg = [0.0f32, 0.0, 0.5, 1.0];
+    let pass = Scene3dPass {
+        target: target_id,
+        clear_color: Some(clear_bg),
+        clear_depth: Some(0.0), // Reverse-Z far plane clear
+        viewport: None,
+        draws: &draws,
+    };
+    let receipt3d = presenter
+        .execute_scene3d_pass(&pass)
+        .expect("execute_scene3d_pass");
+    assert_eq!(receipt3d.draw_calls, 2);
+    assert_eq!(receipt3d.triangles_submitted, 2);
+    assert_eq!(receipt3d.resolved_atlas_id, atlas_id);
+
+    // Zero-copy 3D-in-2D composite: sample `AtlasTextureId::IMAGES` directly in the 2D pass with NO CPU readback.
+    let styles = [GpuStyle {
+        fill_linear: [1.0, 1.0, 1.0, 1.0],
+        border_linear: [0.0, 0.0, w as f32, h as f32],
+        specular_linear: [0.0, 0.0, 0.0, 0.0], // io.z = 0.0 -> direct RGBA image sampling
+    }];
+    let prims = [GpuPrimitive {
+        rect_px: [0.0, 0.0, w as f32, h as f32],
+        kind_flags_radius: PrimitiveKind::Image as u32,
+        style_id: 0,
+        clip_id: 0,
+        payload: 0.0,
+    }];
+    let frame = GpuFrame {
+        damage: FrameDamage::Full,
+        prims: &prims,
+        styles: &styles,
+        atlas_uploads: &[],
+        viewport: [w, h],
+        clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+        shaders: &[],
+    };
+    let receipt2d = presenter
+        .submit_frame(&frame)
+        .expect("submit 2D composite frame");
+    assert!(receipt2d.hardware_dispatched);
+
+    // Read back the 2D RGBA16F linear target and verify interior triangle + background pixels.
+    let pixels = presenter
+        .read_target_linear([w, h])
+        .expect("read_target_linear");
+    assert_eq!(pixels.len(), (w * h) as usize);
+
+    // Upper-half interior pixel (x=32, y=20 -> y_ndc = +0.375, well inside the near triangle):
+    // Expect near triangle color (0.0, 0.8, 0.2, 1.0) converted sRGB->linear by `quad.frag`!
+    // If Reverse-Z failed, this pixel would be RED (1.0, 0.0, 0.0); if Y-flip failed, it would be BLUE background!
+    let tri_px = pixels[(20 * w + 32) as usize];
+    let want_tri = [
+        srgb_to_linear_u8(0.0),
+        srgb_to_linear_u8(0.8),
+        srgb_to_linear_u8(0.2),
+        1.0,
+    ];
+    for c in 0..4 {
+        assert!(
+            (tri_px[c] - want_tri[c]).abs() < 0.02,
+            "triangle interior channel {c} mismatch: got {tri_px:?}, want {want_tri:?}"
+        );
+    }
+
+    // Lower-half background pixel (x=32, y=50 -> y_ndc = -0.5625, outside both triangles):
+    // Expect clear color (0.0, 0.0, 0.5, 1.0) converted sRGB->linear!
+    let bg_px = pixels[(50 * w + 32) as usize];
+    let want_bg = [
+        srgb_to_linear_u8(clear_bg[0]),
+        srgb_to_linear_u8(clear_bg[1]),
+        srgb_to_linear_u8(clear_bg[2]),
+        1.0,
+    ];
+    for c in 0..4 {
+        assert!(
+            (bg_px[c] - want_bg[c]).abs() < 0.02,
+            "background channel {c} mismatch: got {bg_px:?}, want {want_bg:?}"
+        );
+    }
+
+    // Verify clean teardown and `target_color_atlas_id` lifecycle.
+    presenter.destroy_scene3d_target(target_id);
+    assert_eq!(presenter.target_color_atlas_id(target_id), None);
+    presenter.destroy_scene3d_pipeline(pipe_id);
+    presenter.destroy_mesh_buffer(vb_id);
+    presenter.destroy_mesh_buffer(ubo_id);
+}
+
+#[test]
+fn vulkan_scene3d_runs_naga_baked_unlit_triangle_spirv() {
+    let mut presenter = GpuPresenter::probe();
+    if presenter.capabilities().backend != GpuActiveBackend::Vulkan {
+        // silent-skip-ok: no Vulkan adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but no Vulkan hardware adapter"
+        );
+        return;
+    }
+
+    let (w, h) = (64u32, 64u32);
+    let target_id = Scene3dTargetId(10);
+    let atlas_id = AtlasTextureId::IMAGES;
+    let resolved_id = presenter
+        .create_scene3d_target(Scene3dTargetDesc {
+            id: target_id,
+            width: w,
+            height: h,
+            color_format: Scene3dColorFormat::Rgba8Unorm,
+            samples: MsaaSamples::X4,
+            depth: true,
+            color_atlas_id: atlas_id,
+        })
+        .expect("create_scene3d_target");
+    assert_eq!(resolved_id, atlas_id);
+
+    let pipe_id = Scene3dPipelineId(10);
+    let pipe_desc = Scene3dPipelineDesc::new(pipe_id, "vs_main", "fs_main")
+        .with_spirv_bytes(UNLIT_TRIANGLE_SPV, UNLIT_TRIANGLE_SPV)
+        .with_vertex_layouts(vec![VertexBufferLayout {
+            slot: 0,
+            stride: 28,
+            step_instance: false,
+            attributes: vec![
+                VertexAttribute {
+                    location: 0,
+                    offset: 0,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    location: 1,
+                    offset: 12,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        }])
+        .with_color_format(Scene3dColorFormat::Rgba8Unorm)
+        .with_samples(MsaaSamples::X4)
+        .with_depth(Some(CompareOp::GreaterEqual), true)
+        .with_cull(CullMode::Back, FrontFace::Ccw)
+        .with_blend_alpha(false);
+    presenter
+        .register_scene3d_pipeline(pipe_desc)
+        .expect("register naga-baked unlit_triangle pipeline");
+
+    // 3 CCW vertices (`position: vec3<f32>`, `color: vec4<f32>`) in upper-half Y-up NDC (z = 0.7).
+    #[rustfmt::skip]
+    let vertices: [f32; 3 * 7] = [
+        -0.8, 0.1, 0.7,  0.5, 1.0, 0.5, 1.0,
+         0.8, 0.1, 0.7,  0.5, 1.0, 0.5, 1.0,
+         0.0, 0.9, 0.7,  0.5, 1.0, 0.5, 1.0,
+    ];
+    let vb_bytes = floats_to_le_bytes(&vertices);
+    let vb_id = MeshBufferId(10);
+    presenter
+        .create_mesh_buffer(MeshBufferDesc {
+            id: vb_id,
+            usage: MeshBufferUsage::Vertex,
+            byte_len: vb_bytes.len() as u64,
+        })
+        .expect("create vertex buffer");
+    presenter
+        .upload_mesh_buffer(Scene3dBufferUpload {
+            buffer: vb_id,
+            offset: 0,
+            bytes: &vb_bytes,
+        })
+        .expect("upload vertex buffer");
+
+    // `FrameUniforms` (@group(0) @binding(0)): identity `view_proj` + `inv_view_proj` + 5 zero vec4s (208 B).
+    #[rustfmt::skip]
+    let frame_uniforms: [f32; 52] = [
+        // view_proj (identity)
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+        // inv_view_proj (identity)
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+        // camera_pos_exposure, sun_dir_intensity, sun_color_ambient, ibl_params, viewport_time
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let frame_ubo_bytes = floats_to_le_bytes(&frame_uniforms);
+    let frame_ubo_id = MeshBufferId(11);
+    presenter
+        .create_mesh_buffer(MeshBufferDesc {
+            id: frame_ubo_id,
+            usage: MeshBufferUsage::Uniform,
+            byte_len: frame_ubo_bytes.len() as u64,
+        })
+        .expect("create FrameUniforms UBO");
+    presenter
+        .upload_mesh_buffer(Scene3dBufferUpload {
+            buffer: frame_ubo_id,
+            offset: 0,
+            bytes: &frame_ubo_bytes,
+        })
+        .expect("upload FrameUniforms UBO");
+
+    // `DrawConstants` (@group(2) @binding(0), 112 B): identity affine model rows + tint `(1.0, 0.5, 0.8, 1.0)`.
+    // Final shaded triangle color: `(0.5, 1.0, 0.5, 1.0) * (1.0, 0.5, 0.8, 1.0) = (0.5, 0.5, 0.4, 1.0)`.
+    #[rustfmt::skip]
+    let draw_constants_f32: [f32; 28] = [
+        // model_row0, model_row1, model_row2 (identity)
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        // color_tint
+        1.0, 0.5, 0.8, 1.0,
+        // modal_params, extra_params, flags (zero)
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let draw_constants = floats_to_le_bytes(&draw_constants_f32);
+
+    let draws = [Scene3dDraw {
+        pipeline: pipe_id,
+        vertex_buffers: &[(0, vb_id)],
+        index_buffer: None,
+        frame_uniform: Some(frame_ubo_id),
+        material_uniform: None,
+        draw_constants: &draw_constants,
+        storage_buffers: &[],
+        textures: &[],
+        vertex_or_index_count: 3,
+        instance_count: 1,
+        first_vertex_or_index: 0,
+        vertex_offset: 0,
+    }];
+
+    let clear_bg = [0.1f32, 0.2, 0.6, 1.0];
+    let receipt3d = presenter
+        .execute_scene3d_pass(&Scene3dPass {
+            target: target_id,
+            clear_color: Some(clear_bg),
+            clear_depth: Some(0.0),
+            viewport: None,
+            draws: &draws,
+        })
+        .expect("execute naga-baked unlit_triangle pass");
+    assert_eq!(receipt3d.draw_calls, 1);
+    assert_eq!(receipt3d.triangles_submitted, 1);
+    assert_eq!(receipt3d.resolved_atlas_id, atlas_id);
+
+    // Zero-copy 3D-in-2D composite: sample `AtlasTextureId::IMAGES` directly in 2D.
+    let styles = [GpuStyle {
+        fill_linear: [1.0, 1.0, 1.0, 1.0],
+        border_linear: [0.0, 0.0, w as f32, h as f32],
+        specular_linear: [0.0, 0.0, 0.0, 0.0],
+    }];
+    let prims = [GpuPrimitive {
+        rect_px: [0.0, 0.0, w as f32, h as f32],
+        kind_flags_radius: PrimitiveKind::Image as u32,
+        style_id: 0,
+        clip_id: 0,
+        payload: 0.0,
+    }];
+    let receipt2d = presenter
+        .submit_frame(&GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport: [w, h],
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            shaders: &[],
+        })
+        .expect("submit 2D composite frame");
+    assert!(receipt2d.hardware_dispatched);
+
+    let pixels = presenter
+        .read_target_linear([w, h])
+        .expect("read_target_linear");
+    assert_eq!(pixels.len(), (w * h) as usize);
+
+    // Interior triangle pixel `(x=32, y=20)` must match `(0.5, 0.5, 0.4, 1.0)` (sRGB -> linear).
+    let tri_px = pixels[(20 * w + 32) as usize];
+    let want_tri = [
+        srgb_to_linear_u8(0.5),
+        srgb_to_linear_u8(0.5),
+        srgb_to_linear_u8(0.4),
+        1.0,
+    ];
+    for c in 0..4 {
+        assert!(
+            (tri_px[c] - want_tri[c]).abs() < 0.02,
+            "baked unlit_triangle interior channel {c} mismatch: got {tri_px:?}, want {want_tri:?}"
+        );
+    }
+
+    // Lower-half background pixel `(x=32, y=50)` must match clear color `(0.1, 0.2, 0.6, 1.0)`.
+    let bg_px = pixels[(50 * w + 32) as usize];
+    let want_bg = [
+        srgb_to_linear_u8(clear_bg[0]),
+        srgb_to_linear_u8(clear_bg[1]),
+        srgb_to_linear_u8(clear_bg[2]),
+        1.0,
+    ];
+    for c in 0..4 {
+        assert!(
+            (bg_px[c] - want_bg[c]).abs() < 0.02,
+            "baked unlit_triangle background channel {c} mismatch: got {bg_px:?}, want {want_bg:?}"
+        );
+    }
+
+    presenter.destroy_scene3d_target(target_id);
+    presenter.destroy_scene3d_pipeline(pipe_id);
+    presenter.destroy_mesh_buffer(vb_id);
+    presenter.destroy_mesh_buffer(frame_ubo_id);
+}
+
+#[test]
+fn vulkan_scene3d_rejects_missing_clears_and_mismatched_buffer_usage() {
+    let mut presenter = GpuPresenter::probe();
+    if presenter.capabilities().backend != GpuActiveBackend::Vulkan {
+        // silent-skip-ok: no Vulkan adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but no Vulkan hardware adapter"
+        );
+        return;
+    }
+
+    let target_id = Scene3dTargetId(20);
+    presenter
+        .create_scene3d_target(Scene3dTargetDesc {
+            id: target_id,
+            width: 32,
+            height: 32,
+            color_format: Scene3dColorFormat::Rgba8Unorm,
+            samples: MsaaSamples::X4,
+            depth: true,
+            color_atlas_id: AtlasTextureId::IMAGES,
+        })
+        .expect("create_scene3d_target");
+
+    let pipe_id = Scene3dPipelineId(20);
+    let pipe_desc = Scene3dPipelineDesc::new(pipe_id, "vs_main", "fs_main")
+        .with_spirv_bytes(UNLIT_TRIANGLE_SPV, UNLIT_TRIANGLE_SPV)
+        .with_vertex_layouts(vec![VertexBufferLayout {
+            slot: 0,
+            stride: 28,
+            step_instance: false,
+            attributes: vec![
+                VertexAttribute {
+                    location: 0,
+                    offset: 0,
+                    format: VertexFormat::Float32x3,
+                },
+                VertexAttribute {
+                    location: 1,
+                    offset: 12,
+                    format: VertexFormat::Float32x4,
+                },
+            ],
+        }])
+        .with_color_format(Scene3dColorFormat::Rgba8Unorm)
+        .with_samples(MsaaSamples::X4)
+        .with_depth(Some(CompareOp::GreaterEqual), true)
+        .with_cull(CullMode::Back, FrontFace::Ccw)
+        .with_blend_alpha(false);
+    presenter
+        .register_scene3d_pipeline(pipe_desc)
+        .expect("register_scene3d_pipeline");
+
+    let vb_id = MeshBufferId(20);
+    let ib_id = MeshBufferId(21);
+    let ubo_id = MeshBufferId(22);
+    let ssbo_id = MeshBufferId(23);
+    for (id, usage, byte_len) in [
+        (vb_id, MeshBufferUsage::Vertex, 3 * 28),
+        (ib_id, MeshBufferUsage::Index, 16),
+        (ubo_id, MeshBufferUsage::Uniform, 208),
+        (ssbo_id, MeshBufferUsage::StorageRead, 64),
+    ] {
+        presenter
+            .create_mesh_buffer(MeshBufferDesc {
+                id,
+                usage,
+                byte_len,
+            })
+            .expect("create_mesh_buffer");
+    }
+
+    let valid_draw = [Scene3dDraw {
+        pipeline: pipe_id,
+        vertex_buffers: &[(0, vb_id)],
+        index_buffer: None,
+        frame_uniform: Some(ubo_id),
+        material_uniform: Some(ubo_id),
+        draw_constants: &[0u8; 112],
+        storage_buffers: &[(0, ssbo_id)],
+        textures: &[],
+        vertex_or_index_count: 3,
+        instance_count: 1,
+        first_vertex_or_index: 0,
+        vertex_offset: 0,
+    }];
+
+    // `clear_depth: None` on a `depth: true` target must be rejected.
+    let missing_depth_clear = presenter.execute_scene3d_pass(&Scene3dPass {
+        target: target_id,
+        clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+        clear_depth: None,
+        viewport: None,
+        draws: &valid_draw,
+    });
+    assert!(
+        missing_depth_clear.is_err(),
+        "clear_depth: None on depth: true target must return Err"
+    );
+
+    // `clear_color: None` on an `MsaaSamples::X4` target must be rejected.
+    let missing_msaa_color_clear = presenter.execute_scene3d_pass(&Scene3dPass {
+        target: target_id,
+        clear_color: None,
+        clear_depth: Some(0.0),
+        viewport: None,
+        draws: &valid_draw,
+    });
+    assert!(
+        missing_msaa_color_clear.is_err(),
+        "clear_color: None on MsaaSamples::X4 target must return Err"
+    );
+
+    // Mismatched `MeshBufferUsage` across vertex, index, frame UBO, material UBO, and storage slots.
+    let bad_vb = [Scene3dDraw {
+        vertex_buffers: &[(0, ubo_id)],
+        ..valid_draw[0]
+    }];
+    assert!(
+        presenter
+            .execute_scene3d_pass(&Scene3dPass {
+                target: target_id,
+                clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+                clear_depth: Some(0.0),
+                viewport: None,
+                draws: &bad_vb,
+            })
+            .is_err(),
+        "Uniform buffer bound to vertex slot must return Err"
+    );
+
+    let bad_ib = [Scene3dDraw {
+        index_buffer: Some((vb_id, IndexFormat::Uint16)),
+        ..valid_draw[0]
+    }];
+    assert!(
+        presenter
+            .execute_scene3d_pass(&Scene3dPass {
+                target: target_id,
+                clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+                clear_depth: Some(0.0),
+                viewport: None,
+                draws: &bad_ib,
+            })
+            .is_err(),
+        "Vertex buffer bound to index slot must return Err"
+    );
+
+    let bad_frame_ubo = [Scene3dDraw {
+        frame_uniform: Some(vb_id),
+        ..valid_draw[0]
+    }];
+    assert!(
+        presenter
+            .execute_scene3d_pass(&Scene3dPass {
+                target: target_id,
+                clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+                clear_depth: Some(0.0),
+                viewport: None,
+                draws: &bad_frame_ubo,
+            })
+            .is_err(),
+        "Vertex buffer bound to frame_uniform slot must return Err"
+    );
+
+    let bad_mat_ubo = [Scene3dDraw {
+        material_uniform: Some(ssbo_id),
+        ..valid_draw[0]
+    }];
+    assert!(
+        presenter
+            .execute_scene3d_pass(&Scene3dPass {
+                target: target_id,
+                clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+                clear_depth: Some(0.0),
+                viewport: None,
+                draws: &bad_mat_ubo,
+            })
+            .is_err(),
+        "StorageRead buffer bound to material_uniform slot must return Err"
+    );
+
+    let bad_ssbo = [Scene3dDraw {
+        storage_buffers: &[(0, ubo_id)],
+        ..valid_draw[0]
+    }];
+    assert!(
+        presenter
+            .execute_scene3d_pass(&Scene3dPass {
+                target: target_id,
+                clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+                clear_depth: Some(0.0),
+                viewport: None,
+                draws: &bad_ssbo,
+            })
+            .is_err(),
+        "Uniform buffer bound to storage slot must return Err"
+    );
+
+    // Subsequent valid pass must still execute cleanly after rejected passes.
+    presenter
+        .execute_scene3d_pass(&Scene3dPass {
+            target: target_id,
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            clear_depth: Some(0.0),
+            viewport: None,
+            draws: &valid_draw,
+        })
+        .expect("valid pass after rejected passes should succeed");
+
+    presenter.destroy_scene3d_target(target_id);
+    presenter.destroy_scene3d_pipeline(pipe_id);
+    for id in [vb_id, ib_id, ubo_id, ssbo_id] {
+        presenter.destroy_mesh_buffer(id);
+    }
+}

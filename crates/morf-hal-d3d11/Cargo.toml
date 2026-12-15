@@ -32,3 +32,4 @@ windows = { version = "=0.62.2", optional = true, features = [
 [features]
 default = []
 d3d11-ffi = ["morf-hal-core/ffi-staging", "dep:windows", "dep:windows-core"]
+scene3d = ["morf-hal-core/scene3d"]
