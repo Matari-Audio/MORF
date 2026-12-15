@@ -263,15 +263,16 @@ impl morf_kit_classic_compat::AsResolvedScene for OwnedScene {
     }
 }
 
-/// Result of [`crate::ext::UiExt::classic_frame`], carrying MORF 1's owned `frame.scene`.
+/// Result of [`crate::ext::UiExt::classic_frame`], carrying MORF 1's owned `frame.scene` and `animating`.
 #[derive(Debug, Clone)]
 pub struct ClassicFrame {
     pub scene: OwnedScene,
+    pub animating: bool,
 }
 
 /// The last presented scene on `ui`, or `None` before the first frame.
 pub fn scene(ui: &Ui) -> Option<Scene<'_>> {
-    (!ui.scene().commands.is_empty()).then_some(Scene {
+    (!ui.scene().commands.is_empty() || ui.surfaces().next().is_some()).then_some(Scene {
         layout: Layout { ui },
         paint: &ui.scene().commands,
         ui,

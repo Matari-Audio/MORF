@@ -266,22 +266,24 @@ fn drag(
         return;
     }
     if ui.edit(id) == Some(Edit::Begin) {
-        let p = ui.local_pos(id);
-        if let (Some(grip), Some(p)) = (jump, p) {
+        if let (Some(grip), Some(p)) = (jump, ui.local_pos(id)) {
             let along = f64::from(p.x);
             let at = d.unit(*value) * travel + grip / 2.0;
             if (along - at).abs() > grip / 2.0 {
                 *value = d.at((along - grip / 2.0) / travel);
             }
         }
-        let p = p.unwrap_or_default();
+        let p = ui
+            .last_pointer()
+            .or_else(|| ui.local_pos(id))
+            .unwrap_or_default();
         *ui.local::<Grab>(id) = Grab {
             base: d.unit(*value),
             x0: p.x,
             y0: p.y,
         };
     } else if ui.active(id)
-        && let Some(p) = ui.local_pos(id)
+        && let Some(p) = ui.last_pointer().or_else(|| ui.local_pos(id))
     {
         let g = *ui.local::<Grab>(id);
         let moved = if vertical { g.y0 - p.y } else { p.x - g.x0 };

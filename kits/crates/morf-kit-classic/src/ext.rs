@@ -531,15 +531,18 @@ impl UiExt for Ui {
         let id = id.to_id();
         let d = self.drag_delta_px(id);
         let active = self.active(id);
+        let clicked_btn = [Button::Primary, Button::Secondary, Button::Middle]
+            .into_iter()
+            .find(|&b| self.clicked_with(id, b));
         Gesture {
             hovered: self.hovered(id),
             pressed: active,
             held: active,
-            clicked: self.clicked(id),
+            clicked: clicked_btn.is_some(),
             double_clicked: self.double_click(id),
             released: self.edit(id) == Some(Edit::End),
             dragged: self.dragged(id),
-            button: active.then_some(Button::Primary),
+            button: clicked_btn.or_else(|| active.then_some(Button::Primary)),
             mods: self.mods(),
             drag_delta: Point::new(f64::from(d.x), f64::from(d.y)),
         }
@@ -632,9 +635,28 @@ impl UiExt for Ui {
         let theme = roles::current();
         let resolved = roles::resolve(root.into_el(), &theme, theme.palette.background());
         let vp = viewport.map(IntoFrameSize::into_frame_size);
-        let _ = self.frame(resolved, vp, input.into(), dt as f32)?;
+        let pre_animating = self.is_animating();
+        let mut input = input.into();
+        if input.pointer.pressed.is_none() && input.pointer.released.is_none() {
+            let prev = self.last_buttons();
+            let cur = input.pointer.down;
+            for b in [
+                morf::Button::Primary,
+                morf::Button::Secondary,
+                morf::Button::Middle,
+            ] {
+                if !prev.contains(b) && cur.contains(b) && input.pointer.pressed.is_none() {
+                    input.pointer.pressed = Some(b);
+                }
+                if prev.contains(b) && !cur.contains(b) && input.pointer.released.is_none() {
+                    input.pointer.released = Some(b);
+                }
+            }
+        }
+        let _ = self.frame(resolved, vp, input, dt as f32)?;
         Ok(ClassicFrame {
             scene: crate::scene::OwnedScene::from_ui(self),
+            animating: pre_animating || self.is_animating(),
         })
     }
     fn layout_stats(&self) -> LayoutStats {

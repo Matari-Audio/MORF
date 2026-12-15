@@ -19,7 +19,7 @@ workspace = true
 
 [features]
 default = ["native-gpu"]
-native-gpu = ["vulkan-ffi", "metal-ffi", "d3d12-ffi"]
+native-gpu = ["vulkan-ffi", "metal-ffi", "d3d11-ffi", "d3d12-ffi"]
 allow-panic-abort = []
 vulkan-ffi = ["morf-hal-native/vulkan-ffi"]
 metal-ffi = ["morf-hal-native/metal-ffi"]
