@@ -225,40 +225,45 @@ jobs:
           $outDir = Join-Path $env:RUNNER_TEMP "morf-fxc-out"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          if (Test-Path "crates/morf-hal-d3d11/shaders") {
-            $shaderRoot = "crates/morf-hal-d3d11/shaders"
-            $sm = "5_0"
-          } else {
-            $shaderRoot = "crates/morf-hal-d3d12/shaders"
-            $sm = "5_1"
-          }
+          $shaderRoot = "crates/morf-hal-d3d11/shaders"
+          $fxcFlags = @("/nologo", "/Ges", "/O3", "/Qstrip_debug", "/Qstrip_reflect")
 
-          $targets = @(
-            @{ File = "quad.hlsl";   Stages = @(@("VSMain", "vs_$sm"),   @("PSMain", "ps_$sm")) },
-            @{ File = "post.hlsl";   Stages = @(@("PostVS", "vs_$sm"),   @("PostPS", "ps_$sm")) },
-            @{ File = "stroke.hlsl"; Stages = @(@("StrokeVS", "vs_$sm"), @("StrokePS", "ps_$sm")) }
+          $permutations = @(
+            @{ Out = "quad_vs.dxbc";                File = "quad.hlsl";   Entry = "VSMain";   Profile = "vs_5_0"; Defines = @() },
+            @{ Out = "quad_ps_clip0.dxbc";          File = "quad.hlsl";   Entry = "PSMain";   Profile = "ps_5_0"; Defines = @("HAS_CLIP=0") },
+            @{ Out = "quad_ps_clip1.dxbc";          File = "quad.hlsl";   Entry = "PSMain";   Profile = "ps_5_0"; Defines = @("HAS_CLIP=1") },
+            @{ Out = "stroke_vs.dxbc";              File = "stroke.hlsl"; Entry = "StrokeVS"; Profile = "vs_5_0"; Defines = @() },
+            @{ Out = "stroke_ps_clip0_grad0.dxbc";  File = "stroke.hlsl"; Entry = "StrokePS"; Profile = "ps_5_0"; Defines = @("HAS_CLIP=0", "STROKE_GRAD=0") },
+            @{ Out = "stroke_ps_clip1_grad0.dxbc";  File = "stroke.hlsl"; Entry = "StrokePS"; Profile = "ps_5_0"; Defines = @("HAS_CLIP=1", "STROKE_GRAD=0") },
+            @{ Out = "stroke_ps_clip0_grad1.dxbc";  File = "stroke.hlsl"; Entry = "StrokePS"; Profile = "ps_5_0"; Defines = @("HAS_CLIP=0", "STROKE_GRAD=1") },
+            @{ Out = "stroke_ps_clip1_grad1.dxbc";  File = "stroke.hlsl"; Entry = "StrokePS"; Profile = "ps_5_0"; Defines = @("HAS_CLIP=1", "STROKE_GRAD=1") },
+            @{ Out = "post_vs.dxbc";                File = "post.hlsl";   Entry = "PostVS";   Profile = "vs_5_0"; Defines = @() },
+            @{ Out = "post_ps.dxbc";                File = "post.hlsl";   Entry = "PostPS";   Profile = "ps_5_0"; Defines = @() }
           )
 
-          foreach ($t in $targets) {
-            $src = Join-Path $shaderRoot $t.File
+          foreach ($p in $permutations) {
+            $src = Join-Path $shaderRoot $p.File
             if (-not (Test-Path $src)) {
               throw "Expected built-in HLSL shader missing: $src"
             }
-            foreach ($s in $t.Stages) {
-              $entry = $s[0]
-              $profile = $s[1]
-              $dxbc = Join-Path $outDir "$($t.File)_$entry.dxbc"
-              Write-Host "FXC compiling $src ($entry @ $profile)..."
-              & $fxc /nologo /T $profile /E $entry /O3 /Fo $dxbc $src
-              if ($LASTEXITCODE -ne 0) {
-                throw "FXC compilation failed for $src ($entry @ $profile)"
-              }
-              $bytes = [System.IO.File]::ReadAllBytes($dxbc)
-              if ($bytes.Length -lt 32 -or [System.Text.Encoding]::ASCII.GetString($bytes, 0, 4) -ne "DXBC") {
-                throw "Invalid DXBC output for $src ($entry)"
-              }
+            $dxbc = Join-Path $outDir $p.Out
+            $args = @() + $fxcFlags + @("/T", $p.Profile, "/E", $p.Entry)
+            foreach ($d in $p.Defines) {
+              $args += @("/D", $d)
+            }
+            $args += @("/Fo", $dxbc, $src)
+            $defLabel = if ($p.Defines.Count -gt 0) { " [" + ($p.Defines -join ", ") + "]" } else { "" }
+            Write-Host "FXC compiling $src ($($p.Entry) @ $($p.Profile)$defLabel) -> $($p.Out)..."
+            & $fxc @args
+            if ($LASTEXITCODE -ne 0) {
+              throw "FXC compilation failed for $src ($($p.Entry) @ $($p.Profile)$defLabel)"
+            }
+            $bytes = [System.IO.File]::ReadAllBytes($dxbc)
+            if ($bytes.Length -lt 32 -or [System.Text.Encoding]::ASCII.GetString($bytes, 0, 4) -ne "DXBC") {
+              throw "Invalid DXBC output for $src ($($p.Entry)$defLabel)"
             }
           }
+          Write-Host "Verified all $($permutations.Count) MORF SM 5.0 DXBC permutations."
 
       - name: Install Rust toolchain
         shell: pwsh
@@ -284,10 +289,8 @@ jobs:
           MORF_FORCE_WARP: "1"
         run: |
           $ErrorActionPreference = 'Stop'
-          $halManifest = Get-Content -Raw "crates/morf-hal-native/Cargo.toml"
-          $halFeature = if ($halManifest -match '(?m)^d3d11-ffi\s*=') { "d3d11-ffi" } else { "d3d12-ffi" }
-          Write-Host "Selected Windows HAL feature: $halFeature"
-          cargo test --locked -p morf-hal-native --features $halFeature --tests
+          Write-Host "Selected Windows HAL feature: d3d11-ffi"
+          cargo test --locked -p morf-hal-native --features d3d11-ffi --tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p morf-os --tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

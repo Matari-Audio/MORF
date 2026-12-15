@@ -2,7 +2,7 @@
 //! Covers Task 4 ("User effect GPU vs CPU") and Rank 4 (custom backdrop shaders with mirror clamp).
 //! Requires a hardware GPU when `MORF_REQUIRE_GPU=1` is set.
 
-#![cfg(any(feature = "vulkan-ffi", feature = "metal-ffi", feature = "d3d12-ffi"))]
+#![cfg(any(feature = "vulkan-ffi", feature = "metal-ffi", feature = "d3d11-ffi"))]
 
 use moose_morf::gpu_encode::GpuSceneEncoder;
 use morf::effect::{BlendMode, EffectChain, ShaderEffect};

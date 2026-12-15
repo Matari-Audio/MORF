@@ -1,10 +1,10 @@
-//! Custom fills on real hardware GPUs (Vulkan on Linux, Metal on macOS, D3D12 on Windows) against the CPU route.
+//! Custom fills on real hardware GPUs (Vulkan on Linux, Metal on macOS, D3D11 on Windows) against the CPU route.
 //! The GPU runs each shader's compiled SPIR-V / MSL / HLSL in its own pipeline (prim kind 10). The CPU compositor
 //! runs the Rust that `morf_shade::shader!` generated from the same source.
 #![cfg(any(
     all(target_os = "linux", feature = "vulkan-ffi"),
     all(target_os = "macos", feature = "metal-ffi"),
-    all(target_os = "windows", feature = "d3d12-ffi")
+    all(target_os = "windows", feature = "d3d11-ffi")
 ))]
 
 use moose_morf::GpuSceneEncoder;

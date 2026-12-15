@@ -3,7 +3,7 @@
 #![cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
 
 use core::ffi::c_void;
-use core::ptr::{null, null_mut};
+use core::ptr::null_mut;
 use std::sync::Arc;
 
 use morf_hal_core::atlas::{AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc};
@@ -17,37 +17,73 @@ use morf_hal_core::ffi::{
     dispatch_stream, f16_to_f32,
 };
 use morf_hal_core::{AdapterFilter, BlendMode, CommandStream, GpuCommand};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
+    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_ALPHA_MODE_UNSPECIFIED,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_DESC,
+    DXGI_MODE_SCALING_UNSPECIFIED, DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED, DXGI_RATIONAL,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain,
+    IDXGISwapChain1,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, WS_CHILD};
+use windows_core::{BOOL, HRESULT, Interface};
 
-use crate::abi::*;
+use crate::abi::D3d11Rect;
 use crate::cache::*;
 use crate::compute::{D3D11_COMPUTE_CAPABILITY, D3d11ComputeState};
 use crate::effects::{D3d11Fx, D3d11FxPool};
-use crate::executor::{D3d11Context, D3d11FfiExecutor, D3d11GlyphBake, D3d11Pipe};
+use crate::executor::{D3d11BlendPipe, D3d11Context, D3d11FfiExecutor, D3d11GlyphBake, D3d11Pipe};
 use crate::shared::{
-    SharedD3d11, SharedState, TexRtvSrv, atlas_dxgi, com_fn, com_qi, com_release,
-    create_structured_buf, create_tex_rtv, create_tex_rtv_srv, create_tex_srv, create_tex_uav,
-    create_tex2d, hr,
+    SharedD3d11, SharedState, TexRtvSrv, atlas_dxgi, bind_flags, create_structured_buf,
+    create_tex_rtv, create_tex_rtv_srv, create_tex_srv, create_tex_uav, create_tex2d, hr, hr_err,
 };
 
 const HDR_HOLD: u64 = 8;
+const NONE_RTV_1: [Option<ID3D11RenderTargetView>; 1] = [None];
+const NONE_SRVS_4: [Option<ID3D11ShaderResourceView>; 4] = [const { None }; 4];
+const NONE_SRVS_9: [Option<ID3D11ShaderResourceView>; 9] = [const { None }; 9];
 
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
-}
+type CreatedSwapchain = (
+    SwapchainMode,
+    IDXGISwapChain,
+    Option<IDXGISwapChain1>,
+    u32,
+    Option<IDCompositionTarget>,
+    Option<IDCompositionVisual>,
+);
 
+/// Active DXGI swapchain + optional DirectComposition visual tree.
+///
+/// Backbuffer RTV/texture and DComp handles are declared before the swapchain so implicit drop
+/// order releases them before `IDXGISwapChain`.
 #[derive(Debug)]
 struct D3d11Swapchain {
     hwnd: usize,
     transparent: bool,
     mode: SwapchainMode,
-    handle: *mut c_void,
-    has_sc1: bool,
     buffer_count: u32,
-    backbuf: *mut c_void,
-    rtv: *mut c_void,
-    dcomp_target: *mut c_void,
-    dcomp_visual: *mut c_void,
+    rtv: Option<ID3D11RenderTargetView>,
+    backbuf: Option<ID3D11Texture2D>,
+    dcomp_visual: Option<IDCompositionVisual>,
+    dcomp_target: Option<IDCompositionTarget>,
+    swapchain1: Option<IDXGISwapChain1>,
+    swapchain: IDXGISwapChain,
     extent: [u32; 2],
     first_present: bool,
     present_idx: usize,
@@ -57,8 +93,8 @@ struct D3d11Swapchain {
 struct D3d11Post {
     extent: [u32; 2],
     cap: [u32; 2],
-    bloom: [TexRtvSrv; 3],
-    output: TexRtvSrv,
+    bloom: [Option<TexRtvSrv>; 3],
+    output: Option<TexRtvSrv>,
     presented: bool,
 }
 
@@ -68,29 +104,28 @@ struct D3d11Post {
 /// `ID3D11DeviceContext`, dynamic CB ring, and compiled SM 5.0 shader/DXBC cache.
 #[derive(Debug)]
 pub struct D3d11Device {
-    shared: Arc<SharedD3d11>,
     cpu_ring: Vec<u8>,
-    prims_buf: (*mut c_void, *mut c_void, usize),
-    styles_buf: (*mut c_void, *mut c_void, usize),
-    records_buf: (*mut c_void, *mut c_void, usize),
+    prims_buf: Option<(ID3D11Buffer, ID3D11ShaderResourceView, usize)>,
+    styles_buf: Option<(ID3D11Buffer, ID3D11ShaderResourceView, usize)>,
+    records_buf: Option<(ID3D11Buffer, ID3D11ShaderResourceView, usize)>,
     records_used: usize,
-    atlases: Vec<(*mut c_void, *mut c_void, AtlasTextureDesc)>,
-    atlas_uavs: Vec<(AtlasTextureId, *mut c_void)>,
+    atlases: Vec<(ID3D11Texture2D, ID3D11ShaderResourceView, AtlasTextureDesc)>,
+    atlas_uavs: Vec<(AtlasTextureId, ID3D11UnorderedAccessView)>,
     compute: D3d11ComputeState,
-    target: Option<([u32; 2], u32, TexRtvSrv)>,
+    target: Option<([u32; 2], DXGI_FORMAT, TexRtvSrv)>,
     target_cap: [u32; 2],
     grown_from: Option<([u32; 2], TexRtvSrv)>,
     fresh_target: bool,
-    blur: ([u32; 2], TexRtvSrv),
-    glyph_atlas: TexRtvSrv,
+    blur: ([u32; 2], Option<TexRtvSrv>),
+    glyph_atlas: Option<TexRtvSrv>,
     glyph_bake: Option<(u32, u32, bool)>,
     frame_spec: Option<u32>,
     damage_tiles: [[u32; 4]; 16],
     damage_tiles_len: usize,
     fx_pool: D3d11FxPool,
-    frame_pipes: Vec<D3d11Pipe>,
-    frame_blend_pipes: Vec<(Option<u32>, BlendMode, D3d11Pipe, D3d11Pipe)>,
-    frame_effect_pipes: Vec<D3d11Pipe>,
+    frame_pipes: Vec<D3d11Pipe<ID3D11DeviceContext>>,
+    frame_blend_pipes: Vec<D3d11BlendPipe<ID3D11DeviceContext>>,
+    frame_effect_pipes: Vec<D3d11Pipe<ID3D11DeviceContext>>,
     post: D3d11Post,
     swapchain: Option<D3d11Swapchain>,
     vsync: bool,
@@ -101,6 +136,9 @@ pub struct D3d11Device {
     hdr_until: u64,
     frames: u64,
     direct: bool,
+    // Keep LAST so every COM smart pointer on `D3d11Device` drops before `SharedD3d11`
+    // (and its backing System32 `HMODULE`s) can unload.
+    shared: Arc<SharedD3d11>,
 }
 
 impl D3d11Device {
@@ -110,9 +148,9 @@ impl D3d11Device {
         Ok(Self {
             shared,
             cpu_ring: Vec::new(),
-            prims_buf: (null_mut(), null_mut(), 0),
-            styles_buf: (null_mut(), null_mut(), 0),
-            records_buf: (null_mut(), null_mut(), 0),
+            prims_buf: None,
+            styles_buf: None,
+            records_buf: None,
             records_used: 0,
             atlases: Vec::new(),
             atlas_uavs: Vec::new(),
@@ -121,8 +159,8 @@ impl D3d11Device {
             target_cap: [0; 2],
             grown_from: None,
             fresh_target: true,
-            blur: ([0; 2], TexRtvSrv::default()),
-            glyph_atlas: TexRtvSrv::default(),
+            blur: ([0; 2], None),
+            glyph_atlas: None,
             glyph_bake: None,
             frame_spec: None,
             damage_tiles: [[0; 4]; 16],
@@ -173,6 +211,10 @@ impl D3d11Device {
     #[must_use]
     pub fn swapchain_mode_name(&self) -> &'static str {
         self.swapchain.as_ref().map_or("None", |s| s.mode.as_str())
+    }
+    #[must_use]
+    pub fn is_software_rasterizer(&self) -> bool {
+        self.shared.tier_label.contains("WARP") || self.shared.adapter_name.contains("WARP")
     }
     #[must_use]
     pub const fn compute_capability(&self) -> ComputeCapability {
@@ -241,7 +283,7 @@ impl D3d11Device {
     fn is_transparent_surface(&self) -> bool {
         self.swapchain.as_ref().is_some_and(|s| s.transparent)
     }
-    fn ldr_format(&self) -> Option<u32> {
+    fn ldr_format(&self) -> Option<DXGI_FORMAT> {
         let cfg = self
             .config
             .or_else(|| self.swapchain.is_some().then(PresentConfig::default))?;
@@ -258,7 +300,7 @@ impl D3d11Device {
     fn needs_hdr(&self, hdr_peak: f32, effects: bool) -> bool {
         effects || hdr_peak > 1.0 || self.ldr_format().is_none()
     }
-    fn frame_format(&self, hdr: bool, changed: bool) -> u32 {
+    fn frame_format(&self, hdr: bool, changed: bool) -> DXGI_FORMAT {
         if hdr || (changed && self.frames < self.hdr_until) {
             return DXGI_FORMAT_R16G16B16A16_FLOAT;
         }
@@ -269,15 +311,15 @@ impl D3d11Device {
         let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
         damage.is_some()
             && changed
-            && self.target.is_some_and(|(_, fmt, _)| {
-                fmt != self.frame_format(self.needs_hdr(hdr_peak, effects), changed)
+            && self.target.as_ref().is_some_and(|(_, fmt, _)| {
+                *fmt != self.frame_format(self.needs_hdr(hdr_peak, effects), changed)
             })
     }
     fn check_hr(&mut self, call: &'static str, code: HRESULT) -> Result<(), FfiError> {
-        if code >= 0 {
+        if code.is_ok() {
             return Ok(());
         }
-        if is_device_lost_hr(code) {
+        if is_device_lost_hr(code.0) {
             self.device_lost = true;
             self.shared
                 .device_lost
@@ -294,15 +336,16 @@ impl D3d11Device {
     }
 
     pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
+        let dev = self.shared.device();
         let fmt = atlas_dxgi(desc.format);
         let want_uav = desc.storage && desc.format.supports_storage_image();
         let bind = if want_uav {
-            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS
+            bind_flags(D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS)
         } else {
-            D3D11_BIND_SHADER_RESOURCE
+            D3D11_BIND_SHADER_RESOURCE.0 as u32
         };
         let tex = create_tex2d(
-            self.shared.device,
+            dev,
             desc.width,
             desc.height,
             fmt,
@@ -310,43 +353,24 @@ impl D3d11Device {
             bind,
             0,
         )?;
-        let srv = match create_tex_srv(self.shared.device, tex, fmt) {
-            Ok(s) => s,
-            Err(e) => {
-                com_release(tex);
-                return Err(e);
-            }
-        };
+        let srv = create_tex_srv(dev, &tex, fmt)?;
         let uav = if want_uav {
-            match create_tex_uav(self.shared.device, tex, fmt) {
-                Ok(u) => {
-                    if let Ok(st) = self.shared.state.lock() {
-                        // SAFETY: `st.dc` and `u` are live; clears new storage atlas to zero.
-                        unsafe {
-                            ((*(*st.dc).lp_vtbl).ClearUnorderedAccessViewFloat)(
-                                st.dc, u, &[0.0; 4],
-                            );
-                        }
-                    }
-                    Some(u)
-                }
-                Err(e) => {
-                    com_release(srv);
-                    com_release(tex);
-                    return Err(e);
-                }
+            let u = create_tex_uav(dev, &tex, fmt)?;
+            if let Ok(st) = self.shared.state.lock()
+                && let Ok(dc) = st.dc()
+            {
+                // SAFETY: `dc` and `u` are live; clears new storage atlas to zero.
+                unsafe { dc.ClearUnorderedAccessViewFloat(&u, &[0.0; 4]) };
             }
+            Some(u)
         } else {
             None
         };
         if let Some(pos) = self.atlases.iter().position(|(_, _, d)| d.id == desc.id) {
-            let (old_t, old_s, _) = self.atlases.swap_remove(pos);
-            com_release(old_s);
-            com_release(old_t);
+            self.atlases.swap_remove(pos);
         }
-        if let Some(pos) = self.atlas_uavs.iter().position(|&(id, _)| id == desc.id) {
-            let (_, old_u) = self.atlas_uavs.swap_remove(pos);
-            com_release(old_u);
+        if let Some(pos) = self.atlas_uavs.iter().position(|(id, _)| *id == desc.id) {
+            self.atlas_uavs.swap_remove(pos);
         }
         self.atlases.push((tex, srv, desc));
         if let Some(u) = uav {
@@ -361,7 +385,8 @@ impl D3d11Device {
             .state
             .lock()
             .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-        self.compute.register_pipeline(&mut st, shared.device, desc)
+        self.compute
+            .register_pipeline(&mut st, shared.device(), desc)
     }
 
     pub fn destroy_compute_pipeline(&mut self, id: ComputePipelineId) -> Result<(), FfiError> {
@@ -370,7 +395,7 @@ impl D3d11Device {
     }
 
     pub fn create_compute_buffer(&mut self, desc: ComputeBufferDesc) -> Result<(), FfiError> {
-        self.compute.create_buffer(self.shared.device, desc)
+        self.compute.create_buffer(self.shared.device(), desc)
     }
 
     pub fn destroy_compute_buffer(&mut self, id: ComputeBufferId) -> Result<(), FfiError> {
@@ -384,7 +409,7 @@ impl D3d11Device {
             .state
             .lock()
             .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-        self.compute.queue_op(&mut st, shared.device, op)
+        self.compute.queue_op(&mut st, shared.device(), op)
     }
 
     pub fn clear_queued_compute(&mut self) {
@@ -400,12 +425,16 @@ impl D3d11Device {
             .state
             .lock()
             .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-        let res =
-            self.compute
-                .execute_ops(&mut st, shared.device, &self.atlases, &self.atlas_uavs, ops);
-        // SAFETY: `st.dc` is live under `SharedState` lock.
-        unsafe {
-            ((*(*st.dc).lp_vtbl).Flush)(st.dc);
+        let res = self.compute.execute_ops(
+            &mut st,
+            shared.device(),
+            &self.atlases,
+            &self.atlas_uavs,
+            ops,
+        );
+        if let Ok(dc) = st.dc() {
+            // SAFETY: `dc` is live under `SharedState` lock.
+            unsafe { dc.Flush() };
         }
         drop(st);
         res?;
@@ -430,7 +459,7 @@ impl D3d11Device {
             .lock()
             .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
         self.compute
-            .read_buffer(st.dc, shared.device, id, offset, size)
+            .read_buffer(st.dc()?, shared.device(), id, offset, size)
     }
 
     pub fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
@@ -438,13 +467,13 @@ impl D3d11Device {
             .atlases
             .iter()
             .find(|(_, _, d)| d.id == id)
-            .map(|&(t, _, d)| (t, d))
+            .map(|(t, _, d)| (t.clone(), *d))
             .ok_or(FfiError::UnknownAtlas(id))?;
         if desc.format != AtlasFormat::Rgba8Unorm || !desc.storage {
             return Err(FfiError::AtlasFormatMismatch(id));
         }
         self.read_tex(
-            tex,
+            &tex,
             [desc.width, desc.height],
             DXGI_FORMAT_R8G8B8A8_UNORM,
             4,
@@ -457,9 +486,10 @@ impl D3d11Device {
             .state
             .lock()
             .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let dev = self.shared.device();
         for &(id, hlsl) in shaders {
             if !hlsl.is_empty() {
-                let _ = st.custom_ps(self.shared.device, false, id, hlsl)?;
+                let _ = st.custom_ps(dev, false, id, hlsl)?;
             }
         }
         st.save_cache();
@@ -479,7 +509,7 @@ impl D3d11Device {
 
     fn is_child_hwnd(hwnd: usize) -> bool {
         // SAFETY: `GetWindowLongW(hwnd, GWL_STYLE)` is safe for any valid HWND; returns 0 on failure.
-        (unsafe { GetWindowLongW(hwnd as *mut c_void, GWL_STYLE) } as u32 & WS_CHILD) != 0
+        (unsafe { GetWindowLongW(HWND(hwnd as *mut c_void), GWL_STYLE) } as u32 & WS_CHILD.0) != 0
     }
 
     pub fn attach_surface_with_alpha(
@@ -507,14 +537,13 @@ impl D3d11Device {
                 .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
             let created =
                 self.create_swapchain_locked(&mut st, hwnd, width, height, transparent)?;
-            (created, st.dcomp_dev)
+            (created, st.dcomp_dev.clone())
         };
-        let (mode, handle, has_sc1, buffer_count, dcomp_target, dcomp_visual) = created;
-        let (backbuf, rtv) = match self.acquire_swapchain_rtv(handle) {
+        let (mode, swapchain, swapchain1, buffer_count, dcomp_target, dcomp_visual) = created;
+        let (backbuf, rtv) = match self.acquire_swapchain_rtv(&swapchain) {
             Ok(pair) => pair,
             Err(e) => {
-                Self::release_dcomp_objects(dcomp, dcomp_target, dcomp_visual);
-                com_release(handle);
+                Self::release_dcomp_objects(dcomp.as_ref(), dcomp_target, dcomp_visual);
                 return Err(e);
             }
         };
@@ -522,13 +551,13 @@ impl D3d11Device {
             hwnd,
             transparent,
             mode,
-            handle,
-            has_sc1,
             buffer_count,
-            backbuf,
-            rtv,
-            dcomp_target,
+            rtv: Some(rtv),
+            backbuf: Some(backbuf),
             dcomp_visual,
+            dcomp_target,
+            swapchain1,
+            swapchain,
             extent: [width, height],
             first_present: true,
             present_idx: 0,
@@ -563,8 +592,13 @@ impl D3d11Device {
     pub fn detach_surface(&mut self) {
         let _ = self.finish();
         if let Some(sc) = self.swapchain.take() {
-            let dcomp = self.shared.state.lock().map_or(null_mut(), |s| s.dcomp_dev);
-            Self::drop_swapchain(dcomp, sc);
+            let dcomp = self
+                .shared
+                .state
+                .lock()
+                .ok()
+                .and_then(|s| s.dcomp_dev.clone());
+            Self::drop_swapchain(dcomp.as_ref(), sc);
         }
     }
 
@@ -575,17 +609,7 @@ impl D3d11Device {
         width: u32,
         height: u32,
         transparent: bool,
-    ) -> Result<
-        (
-            SwapchainMode,
-            *mut c_void,
-            bool,
-            u32,
-            *mut c_void,
-            *mut c_void,
-        ),
-        FfiError,
-    > {
+    ) -> Result<CreatedSwapchain, FfiError> {
         match select_swapchain_mode(Self::is_child_hwnd(hwnd), transparent) {
             SwapchainMode::Composition => {
                 self.create_composition_swapchain_locked(st, hwnd, width, height, transparent)
@@ -607,23 +631,11 @@ impl D3d11Device {
         width: u32,
         height: u32,
         transparent: bool,
-    ) -> Result<
-        (
-            SwapchainMode,
-            *mut c_void,
-            bool,
-            u32,
-            *mut c_void,
-            *mut c_void,
-        ),
-        FfiError,
-    > {
-        if self.shared.factory2.is_null() {
-            return Err(FfiError::Backend(
-                "DirectComposition requires IDXGIFactory2",
-            ));
-        }
-        let dcomp_dev = st.ensure_dcomp_device(self.shared.device)?;
+    ) -> Result<CreatedSwapchain, FfiError> {
+        let factory2 = self.shared.factory2().ok_or(FfiError::Backend(
+            "DirectComposition requires IDXGIFactory2",
+        ))?;
+        let dcomp_dev = st.ensure_dcomp_device(self.shared.device())?;
         let alpha_mode = if transparent {
             DXGI_ALPHA_MODE_PREMULTIPLIED
         } else {
@@ -633,9 +645,11 @@ impl D3d11Device {
             Width: width,
             Height: height,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            Stereo: 0,
-            SampleCount: 1,
-            SampleQuality: 0,
+            Stereo: BOOL(0),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
@@ -643,80 +657,36 @@ impl D3d11Device {
             AlphaMode: alpha_mode,
             Flags: 0,
         };
-        let mut sc1 = null_mut();
-        // SAFETY: `IDXGIFactory2::CreateSwapChainForComposition` = slot 24 on live `factory2`.
-        hr("CreateSwapChainForComposition", unsafe {
-            com_fn::<
-                unsafe extern "system" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    *const DXGI_SWAP_CHAIN_DESC1,
-                    *mut c_void,
-                    *mut *mut c_void,
-                ) -> HRESULT,
-            >(self.shared.factory2, SLOT_FACTORY2_CREATE_SC_COMP)(
-                self.shared.factory2,
-                self.shared.device,
-                &desc,
-                null_mut(),
-                &mut sc1,
-            )
-        })?;
-        let (mut target, mut visual) = (null_mut(), null_mut());
-        // SAFETY: `IDCompositionDevice` slots 6/7/3, `IDCompositionVisual::SetContent` = slot 15, `IDCompositionTarget::SetRoot` = slot 3.
-        let bind_res = hr("IDCompositionDevice::CreateTargetForHwnd", unsafe {
-            com_fn::<
-                unsafe extern "system" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    i32,
-                    *mut *mut c_void,
-                ) -> HRESULT,
-            >(dcomp_dev, SLOT_DCOMP_DEV_CREATE_TARGET)(
-                dcomp_dev,
-                hwnd as *mut c_void,
-                1,
-                &mut target,
-            )
-        })
-        .and_then(|()| {
-            hr("IDCompositionDevice::CreateVisual", unsafe {
-                com_fn::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT>(
-                    dcomp_dev,
-                    SLOT_DCOMP_DEV_CREATE_VISUAL,
-                )(dcomp_dev, &mut visual)
-            })
-        })
-        .and_then(|()| {
-            hr("IDCompositionVisual::SetContent", unsafe {
-                com_fn::<unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT>(
-                    visual,
-                    SLOT_DCOMP_VISUAL_SET_CONTENT,
-                )(visual, sc1)
-            })
-        })
-        .and_then(|()| {
-            hr("IDCompositionTarget::SetRoot", unsafe {
-                com_fn::<unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT>(
-                    target,
-                    SLOT_DCOMP_TARGET_SET_ROOT,
-                )(target, visual)
-            })
-        })
-        .and_then(|()| {
-            hr("IDCompositionDevice::Commit", unsafe {
-                com_fn::<unsafe extern "system" fn(*mut c_void) -> HRESULT>(
-                    dcomp_dev,
-                    SLOT_DCOMP_DEV_COMMIT,
-                )(dcomp_dev)
-            })
-        });
+        // SAFETY: `factory2` and `device` are live COM interfaces.
+        let sc1 =
+            unsafe { factory2.CreateSwapChainForComposition(self.shared.device(), &desc, None) }
+                .map_err(|e| hr_err("CreateSwapChainForComposition", e))?;
+        let mut target = None;
+        let mut visual = None;
+        let bind_res = (|| -> Result<(), FfiError> {
+            // SAFETY: `dcomp_dev` is live and `hwnd` is a valid Win32 window handle.
+            let t = unsafe { dcomp_dev.CreateTargetForHwnd(HWND(hwnd as *mut c_void), true) }
+                .map_err(|e| hr_err("IDCompositionDevice::CreateTargetForHwnd", e))?;
+            // SAFETY: `dcomp_dev` is live.
+            let v = unsafe { dcomp_dev.CreateVisual() }
+                .map_err(|e| hr_err("IDCompositionDevice::CreateVisual", e))?;
+            // SAFETY: binds composition swapchain to visual, attaches visual to target, commits tree.
+            unsafe { v.SetContent(&sc1) }
+                .map_err(|e| hr_err("IDCompositionVisual::SetContent", e))?;
+            // SAFETY: `t` and `v` are live DirectComposition objects.
+            unsafe { t.SetRoot(&v) }.map_err(|e| hr_err("IDCompositionTarget::SetRoot", e))?;
+            // SAFETY: commits the DirectComposition visual tree.
+            unsafe { dcomp_dev.Commit() }.map_err(|e| hr_err("IDCompositionDevice::Commit", e))?;
+            target = Some(t);
+            visual = Some(v);
+            Ok(())
+        })();
         if let Err(e) = bind_res {
-            Self::release_dcomp_objects(dcomp_dev, target, visual);
-            com_release(sc1);
+            Self::release_dcomp_objects(Some(&dcomp_dev), target, visual);
             return Err(e);
         }
-        Ok((SwapchainMode::Composition, sc1, true, 2, target, visual))
+        let sc: IDXGISwapChain = sc1.clone().into();
+        Ok((SwapchainMode::Composition, sc, Some(sc1), 2, target, visual))
     }
 
     fn create_bitblt_swapchain(
@@ -724,25 +694,17 @@ impl D3d11Device {
         hwnd: usize,
         width: u32,
         height: u32,
-    ) -> Result<
-        (
-            SwapchainMode,
-            *mut c_void,
-            bool,
-            u32,
-            *mut c_void,
-            *mut c_void,
-        ),
-        FfiError,
-    > {
-        if !self.shared.factory2.is_null() {
+    ) -> Result<CreatedSwapchain, FfiError> {
+        if let Some(factory2) = self.shared.factory2() {
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                Stereo: 0,
-                SampleCount: 1,
-                SampleQuality: 0,
+                Stereo: BOOL(0),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 1,
                 Scaling: DXGI_SCALING_STRETCH,
@@ -750,90 +712,57 @@ impl D3d11Device {
                 AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
                 Flags: 0,
             };
-            let mut sc1 = null_mut();
-            // SAFETY: `IDXGIFactory2::CreateSwapChainForHwnd` = slot 15 (`DXGI_SWAP_EFFECT_DISCARD`, 1 buffer).
-            let code = unsafe {
-                com_fn::<
-                    unsafe extern "system" fn(
-                        *mut c_void,
-                        *mut c_void,
-                        *mut c_void,
-                        *const DXGI_SWAP_CHAIN_DESC1,
-                        *const c_void,
-                        *mut c_void,
-                        *mut *mut c_void,
-                    ) -> HRESULT,
-                >(self.shared.factory2, SLOT_FACTORY2_CREATE_SC_HWND)(
-                    self.shared.factory2,
-                    self.shared.device,
-                    hwnd as *mut c_void,
+            // SAFETY: `CreateSwapChainForHwnd` (`DXGI_SWAP_EFFECT_DISCARD`, 1 buffer) on live `factory2`.
+            if let Ok(sc1) = unsafe {
+                factory2.CreateSwapChainForHwnd(
+                    self.shared.device(),
+                    HWND(hwnd as *mut c_void),
                     &desc,
-                    null(),
-                    null_mut(),
-                    &mut sc1,
+                    None,
+                    None,
                 )
-            };
-            if code >= 0 && !sc1.is_null() {
+            } {
                 self.disable_alt_enter(hwnd);
-                return Ok((
-                    SwapchainMode::BitBltDiscard,
-                    sc1,
-                    true,
-                    1,
-                    null_mut(),
-                    null_mut(),
-                ));
+                let sc: IDXGISwapChain = sc1.clone().into();
+                return Ok((SwapchainMode::BitBltDiscard, sc, Some(sc1), 1, None, None));
             }
         }
         let legacy = DXGI_SWAP_CHAIN_DESC {
-            Width: width,
-            Height: height,
-            RefreshNum: 0,
-            RefreshDen: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ScanlineOrdering: 0,
-            Scaling: 0,
-            SampleCount: 1,
-            SampleQuality: 0,
+            BufferDesc: DXGI_MODE_DESC {
+                Width: width,
+                Height: height,
+                RefreshRate: DXGI_RATIONAL {
+                    Numerator: 0,
+                    Denominator: 1,
+                },
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ScanlineOrdering: DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED,
+                Scaling: DXGI_MODE_SCALING_UNSPECIFIED,
+            },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 1,
-            OutputWindow: hwnd as *mut c_void,
-            Windowed: 1,
+            OutputWindow: HWND(hwnd as *mut c_void),
+            Windowed: BOOL(1),
             SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
             Flags: 0,
         };
-        let mut sc = null_mut();
-        // SAFETY: `IDXGIFactory::CreateSwapChain` = slot 10 (legacy BitBlt fallback).
+        let mut sc = None;
+        // SAFETY: `IDXGIFactory::CreateSwapChain` legacy BitBlt fallback on live `factory1`.
         hr("IDXGIFactory::CreateSwapChain(BitBlt)", unsafe {
-            com_fn::<
-                unsafe extern "system" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    *const DXGI_SWAP_CHAIN_DESC,
-                    *mut *mut c_void,
-                ) -> HRESULT,
-            >(self.shared.factory1, SLOT_FACTORY_CREATE_SC)(
-                self.shared.factory1,
-                self.shared.device,
-                &legacy,
-                &mut sc,
-            )
+            self.shared
+                .factory1()
+                .CreateSwapChain(self.shared.device(), &legacy, &mut sc)
         })?;
+        let sc = sc.ok_or(FfiError::Backend(
+            "IDXGIFactory::CreateSwapChain returned null",
+        ))?;
         self.disable_alt_enter(hwnd);
-        let has_sc1 = com_qi(sc, &IID_IDXGISWAPCHAIN1)
-            .map(|p| {
-                com_release(p);
-                true
-            })
-            .unwrap_or(false);
-        Ok((
-            SwapchainMode::BitBltDiscard,
-            sc,
-            has_sc1,
-            1,
-            null_mut(),
-            null_mut(),
-        ))
+        let sc1: Option<IDXGISwapChain1> = sc.cast().ok();
+        Ok((SwapchainMode::BitBltDiscard, sc, sc1, 1, None, None))
     }
 
     fn create_hwnd_swapchain(
@@ -841,25 +770,17 @@ impl D3d11Device {
         hwnd: usize,
         width: u32,
         height: u32,
-    ) -> Result<
-        (
-            SwapchainMode,
-            *mut c_void,
-            bool,
-            u32,
-            *mut c_void,
-            *mut c_void,
-        ),
-        FfiError,
-    > {
-        if !self.shared.factory2.is_null() {
+    ) -> Result<CreatedSwapchain, FfiError> {
+        if let Some(factory2) = self.shared.factory2() {
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                Stereo: 0,
-                SampleCount: 1,
-                SampleQuality: 0,
+                Stereo: BOOL(0),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
@@ -867,122 +788,84 @@ impl D3d11Device {
                 AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
                 Flags: 0,
             };
-            let mut sc1 = null_mut();
-            // SAFETY: `IDXGIFactory2::CreateSwapChainForHwnd` = slot 15 (no `ALLOW_TEARING`).
-            let code = unsafe {
-                com_fn::<
-                    unsafe extern "system" fn(
-                        *mut c_void,
-                        *mut c_void,
-                        *mut c_void,
-                        *const DXGI_SWAP_CHAIN_DESC1,
-                        *const c_void,
-                        *mut c_void,
-                        *mut *mut c_void,
-                    ) -> HRESULT,
-                >(self.shared.factory2, SLOT_FACTORY2_CREATE_SC_HWND)(
-                    self.shared.factory2,
-                    self.shared.device,
-                    hwnd as *mut c_void,
+            // SAFETY: `CreateSwapChainForHwnd` (`FLIP_SEQUENTIAL`, zero `ALLOW_TEARING`) on live `factory2`.
+            if let Ok(sc1) = unsafe {
+                factory2.CreateSwapChainForHwnd(
+                    self.shared.device(),
+                    HWND(hwnd as *mut c_void),
                     &desc,
-                    null(),
-                    null_mut(),
-                    &mut sc1,
+                    None,
+                    None,
                 )
-            };
-            if code >= 0 && !sc1.is_null() {
+            } {
                 self.disable_alt_enter(hwnd);
-                return Ok((
-                    SwapchainMode::FlipSequential,
-                    sc1,
-                    true,
-                    2,
-                    null_mut(),
-                    null_mut(),
-                ));
+                let sc: IDXGISwapChain = sc1.clone().into();
+                return Ok((SwapchainMode::FlipSequential, sc, Some(sc1), 2, None, None));
             }
         }
         self.create_bitblt_swapchain(hwnd, width, height)
     }
 
     fn disable_alt_enter(&self, hwnd: usize) {
-        // SAFETY: `IDXGIFactory::MakeWindowAssociation` = slot 8 on live `factory1`.
+        // SAFETY: `MakeWindowAssociation` on live `factory1` disables DXGI Alt+Enter takeover.
         unsafe {
-            let _ = com_fn::<unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> HRESULT>(
-                self.shared.factory1,
-                SLOT_FACTORY_MWA,
-            )(
-                self.shared.factory1,
-                hwnd as *mut c_void,
-                DXGI_MWA_NO_ALT_ENTER,
-            );
+            let _ = self
+                .shared
+                .factory1()
+                .MakeWindowAssociation(HWND(hwnd as *mut c_void), DXGI_MWA_NO_ALT_ENTER);
         }
     }
 
     fn acquire_swapchain_rtv(
         &self,
-        sc: *mut c_void,
-    ) -> Result<(*mut c_void, *mut c_void), FfiError> {
-        let mut backbuf = null_mut();
-        // SAFETY: `IDXGISwapChain::GetBuffer` = slot 9; backbuffer 0 in D3D11.
-        hr("IDXGISwapChain::GetBuffer(0)", unsafe {
-            com_fn::<
-                unsafe extern "system" fn(
-                    *mut c_void,
-                    u32,
-                    *const Guid,
-                    *mut *mut c_void,
-                ) -> HRESULT,
-            >(sc, SLOT_SC_GET_BUFFER)(sc, 0, &IID_ID3D11TEXTURE2D, &mut backbuf)
-        })?;
-        let rtv = match create_tex_rtv(self.shared.device, backbuf, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-        {
-            Ok(r) => r,
-            Err(e) => {
-                com_release(backbuf);
-                return Err(e);
-            }
-        };
+        sc: &IDXGISwapChain,
+    ) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView), FfiError> {
+        // SAFETY: `IDXGISwapChain::GetBuffer(0)` returns the swapchain backbuffer texture.
+        let backbuf: ID3D11Texture2D =
+            unsafe { sc.GetBuffer(0) }.map_err(|e| hr_err("IDXGISwapChain::GetBuffer(0)", e))?;
+        let rtv = create_tex_rtv(
+            self.shared.device(),
+            &backbuf,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        )?;
         Ok((backbuf, rtv))
     }
 
-    fn release_dcomp_objects(dcomp_dev: *mut c_void, target: *mut c_void, visual: *mut c_void) {
-        if !target.is_null() {
+    fn release_dcomp_objects(
+        dcomp_dev: Option<&IDCompositionDevice>,
+        target: Option<IDCompositionTarget>,
+        visual: Option<IDCompositionVisual>,
+    ) {
+        if let Some(t) = target.as_ref() {
             // SAFETY: clear DirectComposition root and commit before releasing COM handles.
             unsafe {
-                let _ = com_fn::<unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT>(
-                    target,
-                    SLOT_DCOMP_TARGET_SET_ROOT,
-                )(target, null_mut());
-                if !dcomp_dev.is_null() {
-                    let _ = com_fn::<unsafe extern "system" fn(*mut c_void) -> HRESULT>(
-                        dcomp_dev,
-                        SLOT_DCOMP_DEV_COMMIT,
-                    )(dcomp_dev);
+                let _ = t.SetRoot(None);
+                if let Some(dcomp) = dcomp_dev {
+                    let _ = dcomp.Commit();
                 }
             }
         }
-        com_release(visual);
-        com_release(target);
+        drop(visual);
+        drop(target);
     }
 
-    fn drop_swapchain(dcomp_dev: *mut c_void, sc: D3d11Swapchain) {
-        com_release(sc.rtv);
-        com_release(sc.backbuf);
-        Self::release_dcomp_objects(dcomp_dev, sc.dcomp_target, sc.dcomp_visual);
-        com_release(sc.handle);
+    fn drop_swapchain(dcomp_dev: Option<&IDCompositionDevice>, mut sc: D3d11Swapchain) {
+        sc.rtv = None;
+        sc.backbuf = None;
+        Self::release_dcomp_objects(dcomp_dev, sc.dcomp_target.take(), sc.dcomp_visual.take());
+        drop(sc);
     }
 
     // ---- Buffers & Render Targets ----
 
     fn ensure_dynamic_buf(
-        dev: *mut c_void,
-        slot: &mut (*mut c_void, *mut c_void, usize),
+        dev: &ID3D11Device,
+        slot: &mut Option<(ID3D11Buffer, ID3D11ShaderResourceView, usize)>,
         need: usize,
         stride: u32,
     ) -> Result<(), FfiError> {
         let req = need.max(stride as usize * 16);
-        if req <= slot.2 && !slot.0.is_null() {
+        if slot.as_ref().is_some_and(|(_, _, cap)| req <= *cap) {
             return Ok(());
         }
         let cap = req.next_power_of_two().max(4096);
@@ -992,48 +875,54 @@ impl D3d11Device {
             stride,
             true,
         )?;
-        com_release(slot.1);
-        com_release(slot.0);
-        *slot = (buf, srv, cap);
+        *slot = Some((buf, srv, cap));
         Ok(())
     }
 
-    fn upload_dynamic_buf(dc: Dc, buf: *mut c_void, bytes: &[u8]) -> Result<(), FfiError> {
+    fn upload_dynamic_buf(
+        dc: &ID3D11DeviceContext,
+        buf: &ID3D11Buffer,
+        bytes: &[u8],
+    ) -> Result<(), FfiError> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE {
-            pData: null_mut(),
-            RowPitch: 0,
-            DepthPitch: 0,
-        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: `dc` and `buf` are live dynamic structured buffers; `bytes.len() <= capacity`.
         unsafe {
-            let v = &*(*dc).lp_vtbl;
-            let code = (v.Map)(dc, buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &mut mapped);
-            if code < 0 || mapped.pData.is_null() {
-                return hr("ID3D11DeviceContext::Map(dynamic_buf)", code);
+            dc.Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .map_err(|e| hr_err("ID3D11DeviceContext::Map(dynamic_buf)", e))?;
+            if mapped.pData.is_null() {
+                dc.Unmap(buf, 0);
+                return Err(FfiError::Backend(
+                    "ID3D11DeviceContext::Map(dynamic_buf) returned null",
+                ));
             }
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.pData.cast::<u8>(), bytes.len());
-            (v.Unmap)(dc, buf, 0);
+            dc.Unmap(buf, 0);
         }
         Ok(())
     }
 
-    fn ensure_records(&mut self, dc: Dc, needed: usize) -> Result<(), FfiError> {
+    fn ensure_records(&mut self, dc: &ID3D11DeviceContext, needed: usize) -> Result<(), FfiError> {
         let need = needed.max(256);
-        if need <= self.records_buf.2 && !self.records_buf.0.is_null() {
+        if self
+            .records_buf
+            .as_ref()
+            .is_some_and(|(_, _, cap)| need <= *cap)
+        {
             return Ok(());
         }
         let cap = need.max(64 * 1024).next_power_of_two();
         let (buf, srv) = create_structured_buf(
-            self.shared.device,
+            self.shared.device(),
             u32::try_from(cap).map_err(|_| FfiError::Backend("D3D11 records too large"))?,
             16,
             false,
         )?;
-        let (old_buf, old_srv, _) = self.records_buf;
-        if !old_buf.is_null() && self.records_used > 0 {
+        if let Some((old_buf, _, _)) = self.records_buf.as_ref()
+            && self.records_used > 0
+        {
             let bx = D3D11_BOX {
                 left: 0,
                 top: 0,
@@ -1042,21 +931,19 @@ impl D3d11Device {
                 bottom: 1,
                 back: 1,
             };
-            // SAFETY: preserves cached records on GPU timeline before releasing `old_buf`.
+            // SAFETY: preserves cached records on GPU timeline before replacing `old_buf`.
             unsafe {
-                ((*(*dc).lp_vtbl).CopySubresourceRegion)(dc, buf, 0, 0, 0, 0, old_buf, 0, &bx);
+                dc.CopySubresourceRegion(&buf, 0, 0, 0, 0, old_buf, 0, Some(&bx));
             }
         }
-        com_release(old_srv);
-        com_release(old_buf);
-        self.records_buf = (buf, srv, cap);
+        self.records_buf = Some((buf, srv, cap));
         Ok(())
     }
 
     fn ensure_target(
         &mut self,
         extent: [u32; 2],
-        format: u32,
+        format: DXGI_FORMAT,
         bloom: bool,
     ) -> Result<(), FfiError> {
         let ([cw, ch], [vw, vh]) = (self.target_cap.map(u64::from), extent.map(u64::from));
@@ -1078,20 +965,15 @@ impl D3d11Device {
                 extent[1].div_ceil(256).max(1) * 256,
             ]
         };
-        let t = create_tex_rtv_srv(self.shared.device, cap[0], cap[1], format)?;
+        let t = create_tex_rtv_srv(self.shared.device(), cap[0], cap[1], format)?;
         match self.target.replace((extent, format, t)) {
-            Some((pe, pf, mut old)) if pf == format => {
-                if self.fresh_target && self.grown_from.is_some() {
-                    old.release();
-                } else if let Some((_, mut stale)) = self.grown_from.replace((pe, old)) {
-                    stale.release();
+            Some((pe, pf, old)) if pf == format => {
+                if !(self.fresh_target && self.grown_from.is_some()) {
+                    self.grown_from = Some((pe, old));
                 }
             }
-            Some((_, _, mut old)) => {
-                if let Some((_, mut stale)) = self.grown_from.take() {
-                    stale.release();
-                }
-                old.release();
+            Some(_) => {
+                self.grown_from = None;
             }
             None => {}
         }
@@ -1100,28 +982,26 @@ impl D3d11Device {
     }
 
     fn ensure_blur(&mut self, need: [u32; 2]) -> Result<(), FfiError> {
-        if self.blur.0[0] >= need[0] && self.blur.0[1] >= need[1] && !self.blur.1.tex.is_null() {
+        if self.blur.0[0] >= need[0] && self.blur.0[1] >= need[1] && self.blur.1.is_some() {
             return Ok(());
         }
         let [w, h] = [
             need[0].max(64).next_multiple_of(64),
             need[1].max(64).next_multiple_of(64),
         ];
-        let next = create_tex_rtv_srv(self.shared.device, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-        core::mem::replace(&mut self.blur, ([w, h], next))
-            .1
-            .release();
+        let next = create_tex_rtv_srv(self.shared.device(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+        self.blur = ([w, h], Some(next));
         Ok(())
     }
 
     fn ensure_post(&mut self, extent: [u32; 2], bloom: bool) -> Result<(), FfiError> {
         let ([cw, ch], [vw, vh]) = (self.post.cap.map(u64::from), extent.map(u64::from));
-        let fits = !self.post.output.tex.is_null()
+        let fits = self.post.output.is_some()
             && vw <= cw
             && vh <= ch
             && 4 * vw * vh >= cw * ch
             && (!bloom || self.post.cap == extent);
-        if fits && (!bloom || (self.post.extent == extent && !self.post.bloom[0].tex.is_null())) {
+        if fits && (!bloom || (self.post.extent == extent && self.post.bloom[0].is_some())) {
             if self.post.extent != extent {
                 self.post.extent = extent;
                 if self.swapchain.is_none() {
@@ -1130,11 +1010,9 @@ impl D3d11Device {
             }
             return Ok(());
         }
-        for b in &mut self.post.bloom {
-            b.release();
-        }
+        self.post.bloom = [None, None, None];
         if !fits {
-            self.post.output.release();
+            self.post.output = None;
             let cap = if bloom {
                 extent
             } else {
@@ -1143,12 +1021,12 @@ impl D3d11Device {
                     extent[1].div_ceil(256).max(1) * 256,
                 ]
             };
-            self.post.output = create_tex_rtv_srv(
-                self.shared.device,
+            self.post.output = Some(create_tex_rtv_srv(
+                self.shared.device(),
                 cap[0],
                 cap[1],
                 DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-            )?;
+            )?);
             (self.post.extent, self.post.cap, self.post.presented) = (extent, cap, false);
             if self.swapchain.is_none() {
                 self.ages.reset(1, extent);
@@ -1164,58 +1042,74 @@ impl D3d11Device {
             for slot in &mut self.post.bloom {
                 w = (w / 2).max(1);
                 h = (h / 2).max(1);
-                *slot =
-                    create_tex_rtv_srv(self.shared.device, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+                *slot = Some(create_tex_rtv_srv(
+                    self.shared.device(),
+                    w,
+                    h,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                )?);
             }
         }
         Ok(())
     }
 
-    fn atlas_srv(&self, id: AtlasTextureId, dummy: *mut c_void) -> *mut c_void {
+    fn atlas_srv(
+        &self,
+        id: AtlasTextureId,
+        dummy: &ID3D11ShaderResourceView,
+    ) -> ID3D11ShaderResourceView {
         self.atlases
             .iter()
             .find(|(_, _, d)| d.id == id)
-            .map_or(dummy, |&(_, srv, _)| srv)
+            .map_or_else(|| dummy.clone(), |(_, srv, _)| srv.clone())
     }
 
     // ---- Frame Execution Helpers ----
 
     fn upload_frame_buffers(
         &mut self,
-        dc: Dc,
+        dc: &ID3D11DeviceContext,
         ssbo: [(usize, usize); 2],
         record_copies: &[(usize, usize, usize)],
         max_records: usize,
     ) -> Result<(), FfiError> {
         self.ensure_records(dc, max_records)?;
-        for (slot, (off, len)) in [(self.prims_buf.0, ssbo[0]), (self.styles_buf.0, ssbo[1])] {
+        if let Some((buf, _, _)) = self.prims_buf.as_ref() {
+            let (off, len) = ssbo[0];
             if len > 0 && off + len <= self.cpu_ring.len() {
-                Self::upload_dynamic_buf(dc, slot, &self.cpu_ring[off..off + len])?;
+                Self::upload_dynamic_buf(dc, buf, &self.cpu_ring[off..off + len])?;
             }
         }
-        for &(src_off, dst_off, len) in record_copies {
-            if len == 0 || src_off + len > self.cpu_ring.len() {
-                continue;
+        if let Some((buf, _, _)) = self.styles_buf.as_ref() {
+            let (off, len) = ssbo[1];
+            if len > 0 && off + len <= self.cpu_ring.len() {
+                Self::upload_dynamic_buf(dc, buf, &self.cpu_ring[off..off + len])?;
             }
-            let bx = D3D11_BOX {
-                left: dst_off as u32,
-                top: 0,
-                front: 0,
-                right: (dst_off + len) as u32,
-                bottom: 1,
-                back: 1,
-            };
-            // SAFETY: `records_buf.0` is sized >= `dst_off + len`.
-            unsafe {
-                ((*(*dc).lp_vtbl).UpdateSubresource)(
-                    dc,
-                    self.records_buf.0,
-                    0,
-                    &bx,
-                    self.cpu_ring[src_off..].as_ptr().cast(),
-                    len as u32,
-                    0,
-                );
+        }
+        if let Some((rec_buf, _, _)) = self.records_buf.as_ref() {
+            for &(src_off, dst_off, len) in record_copies {
+                if len == 0 || src_off + len > self.cpu_ring.len() {
+                    continue;
+                }
+                let bx = D3D11_BOX {
+                    left: dst_off as u32,
+                    top: 0,
+                    front: 0,
+                    right: (dst_off + len) as u32,
+                    bottom: 1,
+                    back: 1,
+                };
+                // SAFETY: `rec_buf` is sized >= `dst_off + len`.
+                unsafe {
+                    dc.UpdateSubresource(
+                        rec_buf,
+                        0,
+                        Some(&bx),
+                        self.cpu_ring[src_off..].as_ptr().cast(),
+                        len as u32,
+                        0,
+                    );
+                }
             }
         }
         Ok(())
@@ -1224,7 +1118,7 @@ impl D3d11Device {
     fn prepare_frame_pipes(
         &mut self,
         st: &mut SharedState,
-        dev: *mut c_void,
+        dev: &ID3D11Device,
         stream: &CommandStream<'_>,
         shaders: &[GpuShader<'_>],
         fx: &GpuFrameEffects<'_>,
@@ -1249,9 +1143,9 @@ impl D3d11Device {
                 None => (
                     st.quad_pipe(dev, has_clip, blend, false)?,
                     if blend == BlendMode::Multiply {
-                        st.quad_pipe(dev, has_clip, blend, true)?
+                        Some(st.quad_pipe(dev, has_clip, blend, true)?)
                     } else {
-                        D3d11Pipe::NULL
+                        None
                     },
                 ),
                 Some(s) => {
@@ -1261,9 +1155,9 @@ impl D3d11Device {
                     (
                         st.custom_pipe(dev, sh.id, sh.hlsl, blend, false)?,
                         if blend == BlendMode::Multiply {
-                            st.custom_pipe(dev, sh.id, sh.hlsl, blend, true)?
+                            Some(st.custom_pipe(dev, sh.id, sh.hlsl, blend, true)?)
                         } else {
-                            D3d11Pipe::NULL
+                            None
                         },
                     )
                 }
@@ -1289,53 +1183,62 @@ impl D3d11Device {
         st: &mut SharedState,
         viewport: [u32; 2],
         bloom: bool,
-    ) -> Result<(*mut c_void, *mut c_void, SwapchainMode, bool, usize), FfiError> {
-        let dc = st.dc;
+    ) -> Result<
+        (
+            ID3D11Texture2D,
+            ID3D11RenderTargetView,
+            SwapchainMode,
+            bool,
+            usize,
+        ),
+        FfiError,
+    > {
+        let dc = st.dc()?.clone();
         if let Some(mut sc) = self.swapchain.take() {
             if sc.extent != viewport {
-                // SAFETY: unbind all RTVs, release swapchain backbuffer/RTV refs, then flush deferred
+                // SAFETY: unbind all RTVs, drop swapchain backbuffer/RTV refs, then flush deferred
                 // destruction queue before `ResizeBuffers`.
-                unsafe {
-                    ((*(*dc).lp_vtbl).OMSetRenderTargets)(dc, 0, null(), null_mut());
-                }
-                com_release(sc.rtv);
-                com_release(sc.backbuf);
-                (sc.rtv, sc.backbuf) = (null_mut(), null_mut());
+                unsafe { dc.OMSetRenderTargets(None, None) };
+                sc.rtv = None;
+                sc.backbuf = None;
                 // SAFETY: `dc` is live under `SharedState` lock.
-                unsafe {
-                    ((*(*dc).lp_vtbl).Flush)(dc);
-                }
-                // SAFETY: `IDXGISwapChain::ResizeBuffers` = slot 13; all backbuffer refs released and flushed above.
-                let code = unsafe {
-                    com_fn::<
-                        unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32, u32) -> HRESULT,
-                    >(sc.handle, SLOT_SC_RESIZE_BUFFERS)(
-                        sc.handle,
+                unsafe { dc.Flush() };
+                // SAFETY: all backbuffer refs were released and flushed above.
+                let resize_res = unsafe {
+                    sc.swapchain.ResizeBuffers(
                         sc.buffer_count,
                         viewport[0],
                         viewport[1],
                         DXGI_FORMAT_R8G8B8A8_UNORM,
-                        0,
+                        DXGI_SWAP_CHAIN_FLAG(0),
                     )
                 };
-                if code < 0 {
+                if let Err(err) = resize_res {
+                    let code = err.code();
                     let (hwnd, transparent) = (sc.hwnd, sc.transparent);
-                    Self::drop_swapchain(st.dcomp_dev, sc);
-                    if is_device_lost_hr(code) {
+                    Self::drop_swapchain(st.dcomp_dev.as_ref(), sc);
+                    if is_device_lost_hr(code.0) {
                         self.check_hr("IDXGISwapChain::ResizeBuffers", code)?;
                     }
                     // Non-device-lost resize failure: flush released swapchain and recreate on the same HWND.
                     // SAFETY: `dc` is live under `SharedState` lock.
-                    unsafe {
-                        ((*(*dc).lp_vtbl).Flush)(dc);
-                    }
-                    let (mode, handle, has_sc1, buffer_count, dcomp_target, dcomp_visual) = self
-                        .create_swapchain_locked(st, hwnd, viewport[0], viewport[1], transparent)?;
-                    let (backbuf, rtv) = match self.acquire_swapchain_rtv(handle) {
+                    unsafe { dc.Flush() };
+                    let (mode, swapchain, swapchain1, buffer_count, dcomp_target, dcomp_visual) =
+                        self.create_swapchain_locked(
+                            st,
+                            hwnd,
+                            viewport[0],
+                            viewport[1],
+                            transparent,
+                        )?;
+                    let (backbuf, rtv) = match self.acquire_swapchain_rtv(&swapchain) {
                         Ok(pair) => pair,
                         Err(e) => {
-                            Self::release_dcomp_objects(st.dcomp_dev, dcomp_target, dcomp_visual);
-                            com_release(handle);
+                            Self::release_dcomp_objects(
+                                st.dcomp_dev.as_ref(),
+                                dcomp_target,
+                                dcomp_visual,
+                            );
                             return Err(e);
                         }
                     };
@@ -1343,13 +1246,13 @@ impl D3d11Device {
                         hwnd,
                         transparent,
                         mode,
-                        handle,
-                        has_sc1,
                         buffer_count,
-                        backbuf,
-                        rtv,
-                        dcomp_target,
+                        rtv: Some(rtv),
+                        backbuf: Some(backbuf),
                         dcomp_visual,
+                        dcomp_target,
+                        swapchain1,
+                        swapchain,
                         extent: viewport,
                         first_present: true,
                         present_idx: 0,
@@ -1363,24 +1266,18 @@ impl D3d11Device {
                         viewport,
                     );
                 } else {
-                    match self.acquire_swapchain_rtv(sc.handle) {
+                    match self.acquire_swapchain_rtv(&sc.swapchain) {
                         Ok((bb, rtv)) => {
-                            (
-                                sc.backbuf,
-                                sc.rtv,
-                                sc.extent,
-                                sc.first_present,
-                                sc.present_idx,
-                            ) = (bb, rtv, viewport, true, 0);
-                            if sc.mode == SwapchainMode::Composition && !st.dcomp_dev.is_null() {
-                                // SAFETY: `IDCompositionDevice::Commit` = slot 3 on live `st.dcomp_dev`
-                                // updates the composition tree after swapchain buffer resize.
-                                let _ = unsafe {
-                                    com_fn::<unsafe extern "system" fn(*mut c_void) -> HRESULT>(
-                                        st.dcomp_dev,
-                                        SLOT_DCOMP_DEV_COMMIT,
-                                    )(st.dcomp_dev)
-                                };
+                            sc.backbuf = Some(bb);
+                            sc.rtv = Some(rtv);
+                            sc.extent = viewport;
+                            sc.first_present = true;
+                            sc.present_idx = 0;
+                            if sc.mode == SwapchainMode::Composition
+                                && let Some(dcomp) = st.dcomp_dev.as_ref()
+                            {
+                                // SAFETY: updates the DirectComposition tree after swapchain buffer resize.
+                                let _ = unsafe { dcomp.Commit() };
                             }
                             self.ages.reset(
                                 if sc.mode.supports_partial_present() {
@@ -1392,15 +1289,23 @@ impl D3d11Device {
                             );
                         }
                         Err(e) => {
-                            Self::drop_swapchain(st.dcomp_dev, sc);
+                            Self::drop_swapchain(st.dcomp_dev.as_ref(), sc);
                             return Err(e);
                         }
                     }
                 }
             }
+            let bb = sc
+                .backbuf
+                .clone()
+                .ok_or(FfiError::Backend("missing D3D11 swapchain backbuffer"))?;
+            let rtv = sc
+                .rtv
+                .clone()
+                .ok_or(FfiError::Backend("missing D3D11 swapchain RTV"))?;
             let out = (
-                sc.backbuf,
-                sc.rtv,
+                bb,
+                rtv,
                 sc.mode,
                 sc.first_present,
                 sc.present_idx % (sc.buffer_count as usize),
@@ -1412,9 +1317,14 @@ impl D3d11Device {
             Ok(out)
         } else {
             self.ensure_post(viewport, bloom)?;
+            let post_out = self
+                .post
+                .output
+                .as_ref()
+                .ok_or(FfiError::Backend("missing D3D11 post output"))?;
             Ok((
-                self.post.output.tex,
-                self.post.output.rtv,
+                post_out.tex.clone(),
+                post_out.rtv.clone(),
                 SwapchainMode::FlipSequential,
                 false,
                 0,
@@ -1422,51 +1332,53 @@ impl D3d11Device {
         }
     }
 
-    fn present_swapchain(&mut self, dirty_rects: &[D3D11_RECT]) -> Result<(), FfiError> {
+    fn present_swapchain(&mut self, dirty_rects: &[D3d11Rect]) -> Result<(), FfiError> {
         let Some(sc) = self.swapchain.as_mut() else {
             self.post.presented = true;
             return Ok(());
         };
         let sync = u32::from(self.vsync);
-        let code = if sc.has_sc1 && sc.mode.supports_partial_present() {
+        let code = if let Some(sc1) = sc.swapchain1.as_ref()
+            && sc.mode.supports_partial_present()
+        {
             // Never pass `DirtyRects` when `SyncInterval == 0` (`!self.vsync`): DWM frame discard
             // under unsynchronized presents can desync `PresentAges` across flip-model buffers.
-            let effective_dirty: &[D3D11_RECT] = if sync == 0 { &[] } else { dirty_rects };
-            let params = DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: effective_dirty.len() as u32,
-                pDirtyRects: if effective_dirty.is_empty() {
-                    null()
-                } else {
-                    effective_dirty.as_ptr()
-                },
-                pScrollRect: null(),
-                pScrollOffset: null(),
+            let mut win_rects = [RECT::default(); 16];
+            let effective_len = if sync == 0 {
+                0
+            } else {
+                let n = dirty_rects.len().min(win_rects.len());
+                for (dst, src) in win_rects[..n].iter_mut().zip(&dirty_rects[..n]) {
+                    *dst = RECT {
+                        left: src.left,
+                        top: src.top,
+                        right: src.right,
+                        bottom: src.bottom,
+                    };
+                }
+                n
             };
-            // SAFETY: `IDXGISwapChain1::Present1` = slot 22 (zero `ALLOW_TEARING`).
-            unsafe {
-                com_fn::<
-                    unsafe extern "system" fn(
-                        *mut c_void,
-                        u32,
-                        u32,
-                        *const DXGI_PRESENT_PARAMETERS,
-                    ) -> HRESULT,
-                >(sc.handle, SLOT_SC1_PRESENT1)(sc.handle, sync, 0, &params)
-            }
+            let params = DXGI_PRESENT_PARAMETERS {
+                DirtyRectsCount: effective_len as u32,
+                pDirtyRects: if effective_len == 0 {
+                    null_mut()
+                } else {
+                    win_rects.as_mut_ptr()
+                },
+                pScrollRect: null_mut(),
+                pScrollOffset: null_mut(),
+            };
+            // SAFETY: `IDXGISwapChain1::Present1` (zero `ALLOW_TEARING`) on live `sc1`.
+            unsafe { sc1.Present1(sync, DXGI_PRESENT(0), &params) }
         } else {
-            // SAFETY: `IDXGISwapChain::Present` = slot 8 for `BitBltDiscard` fallback.
-            unsafe {
-                com_fn::<unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT>(
-                    sc.handle,
-                    SLOT_SC_PRESENT,
-                )(sc.handle, sync, 0)
-            }
+            // SAFETY: `IDXGISwapChain::Present` for `BitBltDiscard` fallback.
+            unsafe { sc.swapchain.Present(sync, DXGI_PRESENT(0)) }
         };
         if code == DXGI_STATUS_OCCLUDED {
             self.ages.invalidate();
             return Ok(());
         }
-        if code == 0 {
+        if code.0 == 0 {
             sc.first_present = false;
             sc.present_idx = sc.present_idx.wrapping_add(1);
         }
@@ -1539,14 +1451,18 @@ impl D3d11Device {
             self.ensure_blur(need)?;
         }
         let glyph_bake = self.glyph_bake.take();
-        if glyph_bake.is_some() && self.glyph_atlas.tex.is_null() {
+        if glyph_bake.is_some() && self.glyph_atlas.is_none() {
             let side = morf_gpu::glyph::GLYPH_ATLAS_SIDE;
-            self.glyph_atlas =
-                create_tex_rtv_srv(self.shared.device, side, side, DXGI_FORMAT_R16_FLOAT)?;
+            self.glyph_atlas = Some(create_tex_rtv_srv(
+                self.shared.device(),
+                side,
+                side,
+                DXGI_FORMAT_R16_FLOAT,
+            )?);
         }
         let (has_clip, has_stroke_grad) = resolve_frame_spec(self.frame_spec.take());
-        Self::ensure_dynamic_buf(self.shared.device, &mut self.prims_buf, ssbo[0].1, 32)?;
-        Self::ensure_dynamic_buf(self.shared.device, &mut self.styles_buf, ssbo[1].1, 16)?;
+        Self::ensure_dynamic_buf(self.shared.device(), &mut self.prims_buf, ssbo[0].1, 32)?;
+        Self::ensure_dynamic_buf(self.shared.device(), &mut self.styles_buf, ssbo[1].1, 16)?;
         let max_records = record_copies
             .iter()
             .map(|&(_, d, l)| d + l)
@@ -1554,59 +1470,55 @@ impl D3d11Device {
             .unwrap_or(0);
 
         let shared = Arc::clone(&self.shared);
+        let dev = shared.device();
         let mut st = shared
             .state
             .lock()
             .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-        let dc = st.dc;
+        let dc = st.dc()?.clone();
         self.compute
-            .flush_pending(&mut st, shared.device, &self.atlases, &self.atlas_uavs)?;
-        self.upload_frame_buffers(dc, ssbo, record_copies, max_records)?;
-        self.prepare_frame_pipes(&mut st, shared.device, stream, shaders, fx, has_clip)?;
+            .flush_pending(&mut st, dev, &self.atlases, &self.atlas_uavs)?;
+        self.upload_frame_buffers(&dc, ssbo, record_copies, max_records)?;
+        self.prepare_frame_pipes(&mut st, dev, stream, shaders, fx, has_clip)?;
         let stroke_direct = if has_stroke {
-            st.stroke_pipe(shared.device, has_clip, has_stroke_grad, false)?
+            Some(st.stroke_pipe(dev, has_clip, has_stroke_grad, false)?)
         } else {
-            D3d11Pipe::NULL
+            None
         };
         let stroke_cov = if scratch_need.is_some() {
-            st.stroke_pipe(shared.device, false, false, true)?
+            Some(st.stroke_pipe(dev, false, false, true)?)
         } else {
-            D3d11Pipe::NULL
+            None
         };
         let glyph_bake_pipe = if glyph_bake.is_some() {
-            st.quad_pipe(shared.device, false, BlendMode::Opaque, false)?
+            Some(st.quad_pipe(dev, false, BlendMode::Opaque, false)?)
         } else {
-            D3d11Pipe::NULL
+            None
         };
         let post_pipes = if bloom || has_fx || (config.is_some() && changed && !ldr) {
-            st.post_pipes(shared.device)?
+            Some(st.post_pipes(dev)?)
         } else {
-            [D3d11Pipe::NULL; 3]
+            None
         };
 
-        let (present_tex, present_rtv, swap_mode, swap_first, swap_present_idx) =
-            if config.is_some() && changed {
-                self.prepare_present_target(&mut st, viewport, bloom)?
-            } else {
-                (
-                    null_mut(),
-                    null_mut(),
-                    SwapchainMode::FlipSequential,
-                    false,
-                    0,
-                )
-            };
+        let present_target = if config.is_some() && changed {
+            Some(self.prepare_present_target(&mut st, viewport, bloom)?)
+        } else {
+            None
+        };
 
-        let (_, _, tgt) = self
+        let tgt = self
             .target
-            .ok_or(FfiError::Backend("missing D3D11 target"))?;
+            .as_ref()
+            .ok_or(FfiError::Backend("missing D3D11 target"))?
+            .2
+            .clone();
         if self.fresh_target {
-            if let Some(([ow, oh], mut old_t)) = self.grown_from.take() {
+            if let Some(([ow, oh], old_t)) = self.grown_from.take() {
                 // SAFETY: `tgt.rtv`, `old_t.tex`, and `tgt.tex` are live matching-format targets.
                 unsafe {
-                    let v = &*(*dc).lp_vtbl;
                     if ow < viewport[0] || oh < viewport[1] {
-                        (v.ClearRenderTargetView)(dc, tgt.rtv, &[0.0; 4]);
+                        dc.ClearRenderTargetView(&tgt.rtv, &[0.0; 4]);
                     }
                     let bx = D3D11_BOX {
                         left: 0,
@@ -1616,66 +1528,82 @@ impl D3d11Device {
                         bottom: oh.min(viewport[1]),
                         back: 1,
                     };
-                    (v.CopySubresourceRegion)(dc, tgt.tex, 0, 0, 0, 0, old_t.tex, 0, &bx);
+                    dc.CopySubresourceRegion(&tgt.tex, 0, 0, 0, 0, &old_t.tex, 0, Some(&bx));
                 }
-                old_t.release();
             } else if damage.is_some() || clear_color.is_none() {
                 // SAFETY: `tgt.rtv` is live.
-                unsafe {
-                    ((*(*dc).lp_vtbl).ClearRenderTargetView)(dc, tgt.rtv, &[0.0; 4]);
-                }
+                unsafe { dc.ClearRenderTargetView(&tgt.rtv, &[0.0; 4]) };
             }
         }
 
-        let dummy = st.dummy_srv;
+        let dummy = st.dummy_srv()?.clone();
+        let rasterizer = st.rasterizer()?.clone();
+        let sampler = st.sampler()?.clone();
+        let prims_srv = self
+            .prims_buf
+            .as_ref()
+            .ok_or(FfiError::Backend("missing D3D11 prims buffer"))?
+            .1
+            .clone();
+        let styles_srv = self
+            .styles_buf
+            .as_ref()
+            .ok_or(FfiError::Backend("missing D3D11 styles buffer"))?
+            .1
+            .clone();
+        let records_srv = self
+            .records_buf
+            .as_ref()
+            .ok_or(FfiError::Backend("missing D3D11 records buffer"))?
+            .1
+            .clone();
         let (gc, cr, im, sd) = (
-            self.atlas_srv(AtlasTextureId::GLYPH_CURVES, dummy),
-            self.atlas_srv(AtlasTextureId::COLOR_RAMP, dummy),
-            self.atlas_srv(AtlasTextureId::IMAGES, dummy),
-            self.atlas_srv(AtlasTextureId::SHADER_DATA, dummy),
+            self.atlas_srv(AtlasTextureId::GLYPH_CURVES, &dummy),
+            self.atlas_srv(AtlasTextureId::COLOR_RAMP, &dummy),
+            self.atlas_srv(AtlasTextureId::IMAGES, &dummy),
+            self.atlas_srv(AtlasTextureId::SHADER_DATA, &dummy),
         );
-        let bd = if self.blur.1.srv.is_null() {
-            dummy
-        } else {
-            self.blur.1.srv
-        };
-        let ga = if self.glyph_atlas.srv.is_null() {
-            dummy
-        } else {
-            self.glyph_atlas.srv
-        };
+        let bd = self
+            .blur
+            .1
+            .as_ref()
+            .map_or_else(|| dummy.clone(), |b| b.srv.clone());
+        let ga = self
+            .glyph_atlas
+            .as_ref()
+            .map_or_else(|| dummy.clone(), |g| g.srv.clone());
         let quad_srvs = [
-            self.prims_buf.1,
-            self.styles_buf.1,
-            gc,
-            cr,
-            bd,
-            im,
-            self.records_buf.1,
-            ga,
-            sd,
+            Some(prims_srv.clone()),
+            Some(styles_srv.clone()),
+            Some(gc.clone()),
+            Some(cr.clone()),
+            Some(bd.clone()),
+            Some(im.clone()),
+            Some(records_srv.clone()),
+            Some(ga.clone()),
+            Some(sd.clone()),
         ];
         let bake_srvs = [
-            self.prims_buf.1,
-            self.styles_buf.1,
-            gc,
-            cr,
-            bd,
-            im,
-            self.records_buf.1,
-            dummy,
-            sd,
+            Some(prims_srv.clone()),
+            Some(styles_srv.clone()),
+            Some(gc.clone()),
+            Some(cr.clone()),
+            Some(bd),
+            Some(im.clone()),
+            Some(records_srv.clone()),
+            Some(dummy.clone()),
+            Some(sd.clone()),
         ];
         let stroke_cov_srvs = [
-            self.prims_buf.1,
-            self.styles_buf.1,
-            gc,
-            cr,
-            dummy,
-            im,
-            self.records_buf.1,
-            ga,
-            sd,
+            Some(prims_srv),
+            Some(styles_srv.clone()),
+            Some(gc),
+            Some(cr.clone()),
+            Some(dummy.clone()),
+            Some(im),
+            Some(records_srv),
+            Some(ga),
+            Some(sd),
         ];
 
         let (pipes, blend_pipes, eff_pipes, mut fx_pool) = (
@@ -1684,55 +1612,61 @@ impl D3d11Device {
             core::mem::take(&mut self.frame_effect_pipes),
             core::mem::take(&mut self.fx_pool),
         );
-        // SAFETY: `dc`, `cb_ring`, pipelines, and atlases are live under `st` lock.
-        let mut exec = unsafe {
-            D3d11FfiExecutor::new(dc, &pipes, self.cpu_ring.len(), st.cb_ring, &self.atlases)
-        };
-        // SAFETY: `D3d11Context` holds live device objects.
-        unsafe {
-            exec.set_context(D3d11Context {
-                target_tex: tgt.tex,
-                target_rtv: tgt.rtv,
-                target_srv: tgt.srv,
-                target_extent: viewport,
-                rasterizer: st.rasterizer,
-                sampler: st.sampler,
-                quad_srvs,
-                stroke_cov_srvs,
-                blur_rtv: self.blur.1.rtv,
-                stroke_direct,
-                stroke_cov,
-                ldr,
-            });
-        }
-        exec.set_blend_pipes(&blend_pipes);
-        if let Some((first, count, clear)) = glyph_bake {
-            // SAFETY: `glyph_atlas.rtv` is live and `bake_srvs` binds `dummy` at t7.
-            unsafe {
-                exec.set_glyph_bake(D3d11GlyphBake {
-                    atlas_rtv: self.glyph_atlas.rtv,
-                    bake_pipe: glyph_bake_pipe,
-                    bake_srvs,
-                    first,
-                    count,
-                    clear,
-                });
-            }
-        }
-        if has_fx {
-            exec.set_fx(D3d11Fx {
-                device: shared.device,
-                dc,
+        let mut dfx_opt = if has_fx {
+            let pp = post_pipes
+                .as_ref()
+                .ok_or(FfiError::Backend("missing D3D11 post pipes for fx"))?;
+            Some(D3d11Fx {
+                device: dev,
+                dc: &dc,
                 pool: &mut fx_pool,
-                rasterizer: st.rasterizer,
-                sampler: st.sampler,
-                post_pipes,
+                rasterizer: &rasterizer,
+                sampler: &sampler,
+                post_pipes: pp,
                 effect_pipes: &eff_pipes,
-                styles_srv: self.styles_buf.1,
-                ramp_srv: cr,
-                dummy_srv: dummy,
+                styles_srv: &styles_srv,
+                ramp_srv: &cr,
+                dummy_srv: &dummy,
                 fx: *fx,
+            })
+        } else {
+            None
+        };
+        let cb_ring = st
+            .cb_ring
+            .as_mut()
+            .ok_or(FfiError::Backend("missing D3D11 CB ring"))?;
+        let mut exec =
+            D3d11FfiExecutor::new(&dc, &pipes, self.cpu_ring.len(), cb_ring, &self.atlases);
+        exec.set_context(D3d11Context {
+            target_tex: tgt.tex.clone(),
+            target_rtv: tgt.rtv.clone(),
+            target_srv: tgt.srv.clone(),
+            target_extent: viewport,
+            rasterizer: rasterizer.clone(),
+            sampler: sampler.clone(),
+            quad_srvs,
+            stroke_cov_srvs,
+            blur_rtv: self.blur.1.as_ref().map(|b| b.rtv.clone()),
+            stroke_direct,
+            stroke_cov,
+            ldr,
+        });
+        exec.set_blend_pipes(&blend_pipes);
+        if let (Some((first, count, clear)), Some(bake_pipe), Some(ga_target)) =
+            (glyph_bake, glyph_bake_pipe, self.glyph_atlas.as_ref())
+        {
+            exec.set_glyph_bake(D3d11GlyphBake {
+                atlas_rtv: ga_target.rtv.clone(),
+                bake_pipe,
+                bake_srvs,
+                first,
+                count,
+                clear,
             });
+        }
+        if let Some(dfx) = dfx_opt.as_mut() {
+            exec.set_fx(dfx);
         }
         let stats_res = dispatch_stream(
             &mut exec,
@@ -1742,7 +1676,6 @@ impl D3d11Device {
             clear_color,
             SurfaceId(0),
         );
-        st.cb_ring.cursor = exec.cb_cursor();
         drop(exec);
         (
             self.frame_pipes,
@@ -1753,9 +1686,11 @@ impl D3d11Device {
         let damage_tiles_len = core::mem::take(&mut self.damage_tiles_len);
         let stats = stats_res.inspect_err(|_| self.ages.invalidate())?;
 
-        let (mut dirty_rects_buf, mut dirty_rects_len) = ([D3D11_RECT::default(); 16], 0usize);
-        if let Some(cfg) = config
-            && !present_tex.is_null()
+        let (mut dirty_rects_buf, mut dirty_rects_len) = ([D3d11Rect::default(); 16], 0usize);
+        if let (
+            Some(cfg),
+            Some((present_tex, present_rtv, swap_mode, swap_first, swap_present_idx)),
+        ) = (config, present_target)
         {
             let full_present =
                 self.swapchain.is_some() && (!swap_mode.supports_partial_present() || !self.vsync);
@@ -1810,9 +1745,8 @@ impl D3d11Device {
             if ldr {
                 // SAFETY: unbinds SRVs/RTVs before `CopySubresourceRegion` between typeless-compatible RGBA8 formats.
                 unsafe {
-                    let v = &*(*dc).lp_vtbl;
-                    (v.PSSetShaderResources)(dc, 0, 9, NULL_SRVS_9.as_ptr());
-                    (v.OMSetRenderTargets)(dc, 1, NULL_RTVS_1.as_ptr(), null_mut());
+                    dc.PSSetShaderResources(0, Some(&NONE_SRVS_9));
+                    dc.OMSetRenderTargets(Some(&NONE_RTV_1), None);
                     for &[ax, ay, aw, ah] in rects {
                         let (w, h) = (
                             aw.min(viewport[0].saturating_sub(ax)),
@@ -1827,37 +1761,41 @@ impl D3d11Device {
                                 bottom: ay + h,
                                 back: 1,
                             };
-                            (v.CopySubresourceRegion)(
-                                dc,
-                                present_tex,
+                            dc.CopySubresourceRegion(
+                                &present_tex,
                                 0,
                                 ax,
                                 ay,
                                 0,
-                                tgt.tex,
+                                &tgt.tex,
                                 0,
-                                &bx,
+                                Some(&bx),
                             );
                         }
                     }
                 }
             } else {
                 let transparent = self.is_transparent_surface();
+                let pp = post_pipes
+                    .as_ref()
+                    .ok_or(FfiError::Backend("missing D3D11 post pipes"))?;
                 self.record_post(
                     &mut st,
                     cfg,
                     bloom,
                     transparent,
-                    tgt.srv,
-                    present_rtv,
-                    post_pipes,
+                    &tgt.srv,
+                    &present_rtv,
+                    pp,
                     viewport,
                     rects,
-                    cr,
+                    &styles_srv,
+                    &cr,
                 )?;
             }
         }
 
+        // Release `SharedState` mutex BEFORE `Present` to prevent Win32 re-entrant lock deadlocks.
         drop(st);
         let present_res = if config.is_some() && changed {
             self.present_swapchain(&dirty_rects_buf[..dirty_rects_len])
@@ -1878,14 +1816,16 @@ impl D3d11Device {
         cfg: PresentConfig,
         bloom: bool,
         transparent: bool,
-        tgt_srv: *mut c_void,
-        out_rtv: *mut c_void,
-        post_pipes: [D3d11Pipe; 3],
+        tgt_srv: &ID3D11ShaderResourceView,
+        out_rtv: &ID3D11RenderTargetView,
+        post_pipes: &[D3d11Pipe<ID3D11DeviceContext>; 3],
         ext: [u32; 2],
         rects: &[[u32; 4]],
-        ramp_srv: *mut c_void,
+        styles_srv: &ID3D11ShaderResourceView,
+        ramp_srv: &ID3D11ShaderResourceView,
     ) -> Result<(), FfiError> {
-        let mut bloom_srv = st.dummy_srv;
+        let dummy = st.dummy_srv()?.clone();
+        let mut bloom_srv = dummy.clone();
         if bloom {
             let (mut dims, mut w, mut h) = ([[0u32; 2]; 3], ext[0], ext[1]);
             for d in &mut dims {
@@ -1893,15 +1833,23 @@ impl D3d11Device {
                 h = (h / 2).max(1);
                 *d = [w, h];
             }
-            let mut src_srv = tgt_srv;
+            let mut src_srv = tgt_srv.clone();
             for (i, &d) in dims.iter().enumerate() {
+                let dst = self.post.bloom[i]
+                    .as_ref()
+                    .ok_or(FfiError::Backend("missing D3D11 bloom target"))?;
                 self.post_draw_rects(
                     st,
-                    self.post.bloom[i].rtv,
+                    &dst.rtv,
                     d,
                     &[[0, 0, d[0], d[1]]],
-                    post_pipes[0],
-                    [src_srv, st.dummy_srv, self.styles_buf.1, ramp_srv],
+                    &post_pipes[0],
+                    [
+                        Some(src_srv),
+                        Some(dummy.clone()),
+                        Some(styles_srv.clone()),
+                        Some(ramp_srv.clone()),
+                    ],
                     [
                         1.0 / d[0] as f32,
                         1.0 / d[1] as f32,
@@ -1913,21 +1861,27 @@ impl D3d11Device {
                         0.0,
                     ],
                 )?;
-                src_srv = self.post.bloom[i].srv;
+                src_srv = dst.srv.clone();
             }
             for i in (0..2).rev() {
                 let d = dims[i];
+                let dst = self.post.bloom[i]
+                    .as_ref()
+                    .ok_or(FfiError::Backend("missing D3D11 bloom target"))?;
+                let prev = self.post.bloom[i + 1]
+                    .as_ref()
+                    .ok_or(FfiError::Backend("missing D3D11 bloom mip"))?;
                 self.post_draw_rects(
                     st,
-                    self.post.bloom[i].rtv,
+                    &dst.rtv,
                     d,
                     &[[0, 0, d[0], d[1]]],
-                    post_pipes[1],
+                    &post_pipes[1],
                     [
-                        self.post.bloom[i + 1].srv,
-                        st.dummy_srv,
-                        self.styles_buf.1,
-                        ramp_srv,
+                        Some(prev.srv.clone()),
+                        Some(dummy.clone()),
+                        Some(styles_srv.clone()),
+                        Some(ramp_srv.clone()),
                     ],
                     [
                         1.0 / d[0] as f32,
@@ -1941,7 +1895,9 @@ impl D3d11Device {
                     ],
                 )?;
             }
-            bloom_srv = self.post.bloom[0].srv;
+            if let Some(b0) = self.post.bloom[0].as_ref() {
+                bloom_srv = b0.srv.clone();
+            }
         }
         let uv = present_uv_scale(ext, self.target_cap, ext);
         let push = [
@@ -1959,8 +1915,13 @@ impl D3d11Device {
             out_rtv,
             ext,
             rects,
-            post_pipes[0],
-            [tgt_srv, bloom_srv, self.styles_buf.1, ramp_srv],
+            &post_pipes[0],
+            [
+                Some(tgt_srv.clone()),
+                Some(bloom_srv),
+                Some(styles_srv.clone()),
+                Some(ramp_srv.clone()),
+            ],
             push,
         )
     }
@@ -1969,61 +1930,70 @@ impl D3d11Device {
     fn post_draw_rects(
         &self,
         st: &mut SharedState,
-        rtv: *mut c_void,
+        rtv: &ID3D11RenderTargetView,
         [w, h]: [u32; 2],
         rects: &[[u32; 4]],
-        pipe: D3d11Pipe,
-        srvs: [*mut c_void; 4],
+        pipe: &D3d11Pipe<ID3D11DeviceContext>,
+        srvs: [Option<ID3D11ShaderResourceView>; 4],
         push: [f32; 8],
     ) -> Result<(), FfiError> {
-        let dc = st.dc;
-        let vp = D3D11_VIEWPORT {
+        let dc = st.dc()?.clone();
+        let rasterizer = st.rasterizer()?.clone();
+        let sampler = st.sampler()?.clone();
+        let vp = [D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: w as f32,
             Height: h as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        };
+        }];
+        let rtvs = [Some(rtv.clone())];
+        let samps = [Some(sampler)];
         // SAFETY: unbind SRVs -> bind RTV -> upload CB -> bind SRVs -> draw -> unbind SRVs & RTV.
         unsafe {
-            let v = &*(*dc).lp_vtbl;
-            (v.PSSetShaderResources)(dc, 0, 4, NULL_SRVS_4.as_ptr());
-            (v.OMSetRenderTargets)(dc, 1, &rtv, null_mut());
-            (v.RSSetState)(dc, st.rasterizer);
-            (v.RSSetViewports)(dc, 1, &vp);
-            st.cb_ring.upload_and_bind(dc, v, push.map(f32::to_bits))?;
-            (v.PSSetSamplers)(dc, 0, 1, &st.sampler);
-            (v.PSSetShaderResources)(dc, 0, 4, srvs.as_ptr());
-            (v.VSSetShader)(dc, pipe.vs, null(), 0);
-            (v.PSSetShader)(dc, pipe.ps, null(), 0);
-            (v.OMSetBlendState)(dc, pipe.blend, &[0.0; 4], u32::MAX);
-            (v.IASetPrimitiveTopology)(dc, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            dc.PSSetShaderResources(0, Some(&NONE_SRVS_4));
+            dc.OMSetRenderTargets(Some(&rtvs), None);
+            dc.RSSetState(&rasterizer);
+            dc.RSSetViewports(Some(&vp));
+        }
+        st.cb_ring
+            .as_mut()
+            .ok_or(FfiError::Backend("missing D3D11 CB ring"))?
+            .upload_and_bind(&dc, push.map(f32::to_bits))?;
+        // SAFETY: all COM objects are live; unbinds SRVs & RTVs after draw.
+        unsafe {
+            dc.PSSetSamplers(0, Some(&samps));
+            dc.PSSetShaderResources(0, Some(&srvs));
+            dc.VSSetShader(&pipe.vs, None);
+            dc.PSSetShader(&pipe.ps, None);
+            dc.OMSetBlendState(&pipe.blend, Some(&[0.0; 4]), u32::MAX);
+            dc.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             for &[sx, sy, sw, sh] in rects {
                 let (rw, rh) = (sw.min(w.saturating_sub(sx)), sh.min(h.saturating_sub(sy)));
                 if rw > 0 && rh > 0 {
-                    let r = D3D11_RECT {
+                    let r = [RECT {
                         left: sx as i32,
                         top: sy as i32,
                         right: (sx + rw) as i32,
                         bottom: (sy + rh) as i32,
-                    };
-                    (v.RSSetScissorRects)(dc, 1, &r);
-                    (v.DrawInstanced)(dc, 3, 1, 0, 0);
+                    }];
+                    dc.RSSetScissorRects(Some(&r));
+                    dc.DrawInstanced(3, 1, 0, 0);
                 }
             }
-            (v.PSSetShaderResources)(dc, 0, 4, NULL_SRVS_4.as_ptr());
-            (v.OMSetRenderTargets)(dc, 1, NULL_RTVS_1.as_ptr(), null_mut());
+            dc.PSSetShaderResources(0, Some(&NONE_SRVS_4));
+            dc.OMSetRenderTargets(Some(&NONE_RTV_1), None);
         }
         Ok(())
     }
 
     pub fn finish(&mut self) -> Result<(), FfiError> {
-        // SAFETY: `st.dc` is live under lock.
-        if let Ok(st) = self.shared.state.lock() {
-            unsafe {
-                ((*(*st.dc).lp_vtbl).Flush)(st.dc);
-            }
+        if let Ok(st) = self.shared.state.lock()
+            && let Ok(dc) = st.dc()
+        {
+            // SAFETY: `dc` is live under lock.
+            unsafe { dc.Flush() };
         }
         if self.is_device_lost() {
             return Err(FfiError::Backend("D3D11 device removed"));
@@ -2033,49 +2003,47 @@ impl D3d11Device {
 
     fn read_tex(
         &mut self,
-        src_tex: *mut c_void,
+        src_tex: &ID3D11Texture2D,
         [w, h]: [u32; 2],
-        fmt: u32,
+        fmt: DXGI_FORMAT,
         bpp: usize,
     ) -> Result<Vec<u8>, FfiError> {
         let staging = create_tex2d(
-            self.shared.device,
+            self.shared.device(),
             w,
             h,
             fmt,
             D3D11_USAGE_STAGING,
             0,
-            D3D11_CPU_ACCESS_READ,
+            D3D11_CPU_ACCESS_READ.0 as u32,
         )?;
-        let st = self.shared.state.lock().map_err(|_| {
-            com_release(staging);
-            FfiError::Backend("D3D11 shared state poisoned")
-        })?;
-        let (dc, bx) = (
-            st.dc,
-            D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: w,
-                bottom: h,
-                back: 1,
-            },
-        );
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE {
-            pData: null_mut(),
-            RowPitch: 0,
-            DepthPitch: 0,
+        let st = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let dc = st.dc()?;
+        let bx = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
         };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: `staging` is CPU-readable texture matching `src_tex`; copies `[0..w, 0..h]`.
-        let code = unsafe {
-            let v = &*(*dc).lp_vtbl;
-            (v.CopySubresourceRegion)(dc, staging, 0, 0, 0, 0, src_tex, 0, &bx);
-            (v.Map)(dc, staging, 0, D3D11_MAP_READ, 0, &mut mapped)
-        };
-        if code < 0 || mapped.pData.is_null() {
-            com_release(staging);
-            return hr("ID3D11DeviceContext::Map(staging)", code).map(|()| Vec::new());
+        unsafe {
+            dc.CopySubresourceRegion(&staging, 0, 0, 0, 0, src_tex, 0, Some(&bx));
+            dc.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| hr_err("ID3D11DeviceContext::Map(staging)", e))?;
+        }
+        if mapped.pData.is_null() {
+            // SAFETY: `Map` succeeded; unmap before returning error.
+            unsafe { dc.Unmap(&staging, 0) };
+            return Err(FfiError::Backend(
+                "ID3D11DeviceContext::Map(staging) returned null",
+            ));
         }
         let (row, pitch) = ((w as usize) * bpp, mapped.RowPitch as usize);
         let mut out = Vec::with_capacity(row * (h as usize));
@@ -2085,22 +2053,21 @@ impl D3d11Device {
                 core::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * pitch), row)
             });
         }
-        // SAFETY: unmaps `staging` before releasing it.
-        unsafe {
-            ((*(*dc).lp_vtbl).Unmap)(dc, staging, 0);
-        }
-        com_release(staging);
+        // SAFETY: unmaps `staging` before RAII drops it.
+        unsafe { dc.Unmap(&staging, 0) };
         Ok(out)
     }
 
     pub fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
         let (_, fmt, tgt) = self
             .target
+            .as_ref()
             .ok_or(FfiError::Backend("no D3D11 render target"))?;
-        if fmt != DXGI_FORMAT_R16G16B16A16_FLOAT {
+        if *fmt != DXGI_FORMAT_R16G16B16A16_FLOAT {
             return Err(FfiError::Backend("D3D11 target is not RGBA16F"));
         }
-        let raw = self.read_tex(tgt.tex, viewport, fmt, 8)?;
+        let tex = tgt.tex.clone();
+        let raw = self.read_tex(&tex, viewport, *fmt, 8)?;
         Ok(raw
             .as_chunks::<8>()
             .0
@@ -2117,15 +2084,11 @@ impl D3d11Device {
     }
 
     pub fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
-        if self.post.output.tex.is_null() || !self.post.presented {
+        let Some(out) = self.post.output.as_ref().filter(|_| self.post.presented) else {
             return Err(FfiError::Backend("no D3D11 offscreen present output"));
-        }
-        self.read_tex(
-            self.post.output.tex,
-            self.post.extent,
-            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-            4,
-        )
+        };
+        let tex = out.tex.clone();
+        self.read_tex(&tex, self.post.extent, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4)
     }
 }
 
@@ -2134,36 +2097,28 @@ impl Drop for D3d11Device {
         self.detach_surface();
         self.compute.destroy();
         self.fx_pool.destroy();
-        for (_, u) in self.atlas_uavs.drain(..) {
-            com_release(u);
-        }
-        for (t, s, _) in self.atlases.drain(..) {
-            com_release(s);
-            com_release(t);
-        }
-        if let Some((_, _, mut t)) = self.target.take() {
-            t.release();
-        }
-        if let Some((_, mut t)) = self.grown_from.take() {
-            t.release();
-        }
-        self.blur.1.release();
-        self.glyph_atlas.release();
-        self.post.output.release();
-        for b in &mut self.post.bloom {
-            b.release();
-        }
-        for (b, s, _) in [self.prims_buf, self.styles_buf, self.records_buf] {
-            com_release(s);
-            com_release(b);
-        }
+        self.atlas_uavs.clear();
+        self.atlases.clear();
+        self.target = None;
+        self.grown_from = None;
+        self.blur.1 = None;
+        self.glyph_atlas = None;
+        self.post.output = None;
+        self.post.bloom = [None, None, None];
+        self.prims_buf = None;
+        self.styles_buf = None;
+        self.records_buf = None;
+        self.frame_pipes.clear();
+        self.frame_blend_pipes.clear();
+        self.frame_effect_pipes.clear();
         if let Ok(mut st) = self.shared.state.lock() {
-            // SAFETY: `st.dc` is live under `SharedState` lock; clear bindings and flush so
-            // released per-instance textures/buffers reclaim VRAM immediately.
-            unsafe {
-                let v = &*(*st.dc).lp_vtbl;
-                (v.ClearState)(st.dc);
-                (v.Flush)(st.dc);
+            if let Ok(dc) = st.dc() {
+                // SAFETY: `dc` is live under `SharedState` lock; clear bindings and flush so
+                // released per-instance textures/buffers reclaim VRAM immediately.
+                unsafe {
+                    dc.ClearState();
+                    dc.Flush();
+                }
             }
             st.save_cache();
         }

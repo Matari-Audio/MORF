@@ -1,4 +1,4 @@
-//! Zero-dependency Direct3D 11 (Feature Level 11_0) backend (`D3d11FfiExecutor`, Windows `D3d11Device`,
+//! Direct3D 11 (Feature Level 11_0) backend (`D3d11FfiExecutor`, Windows `D3d11Device`,
 //! SM 5.0 HLSL shaders, shared per-DLL device/cache, dynamic constant buffer ring, DirectComposition +
 //! `FLIP_SEQUENTIAL` + BitBlt swapchains, and pooled RGBA16F layers & effects).
 
@@ -38,20 +38,20 @@ pub const fn precompiled_dxbc(shader: BuiltinShader) -> Option<&'static [u8]> {
 
 pub mod abi;
 pub mod cache;
-#[cfg(feature = "d3d11-ffi")]
-mod executor;
 #[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
 mod compute;
 #[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
+mod device;
+#[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
 mod effects;
+#[cfg(feature = "d3d11-ffi")]
+mod executor;
 #[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
 mod shared;
-#[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
-mod device;
 
 pub use abi::*;
 pub use cache::*;
-#[cfg(feature = "d3d11-ffi")]
-pub use executor::*;
 #[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
 pub use device::D3d11Device;
+#[cfg(feature = "d3d11-ffi")]
+pub use executor::*;

@@ -1,4 +1,4 @@
-//! Native GPU command-stream executors (Vulkan, Metal, Direct3D 12), the
+//! Native GPU command-stream executors (Vulkan, Metal, Direct3D 11), the
 //! `dispatch_stream` bridge from [`crate::CommandEncoder`] streams, a
 //! zero-dependency recording verifier, and the [`GpuPresenter`] frame path.
 
@@ -148,8 +148,8 @@ pub fn assemble_spirv(text: &str) -> Result<Vec<u32>, FfiError> {
 /// Metal Shading Language (MSL 2.1+) built-in shaders (from `morf-hal-metal`, parity with Vulkan GLSL).
 pub use morf_hal_metal::{POST_MSL_SRC, QUAD_MSL_SRC, STROKE_MSL_SRC};
 
-/// Direct3D 12 HLSL SM 5.1/6.0 built-in shaders (from `morf-hal-d3d12`, parity with Vulkan GLSL, validated via DXC).
-pub use morf_hal_d3d12::{POST_HLSL_SRC, QUAD_HLSL_SRC, STROKE_HLSL_SRC};
+/// Direct3D 11 HLSL SM 5.0 built-in shaders (from `morf-hal-d3d11`, parity with Vulkan GLSL, validated via FXC/DXC).
+pub use morf_hal_d3d11::{POST_HLSL_SRC, QUAD_HLSL_SRC, STROKE_HLSL_SRC};
 
 /// Whether `MORF_REQUIRE_GPU` is enabled in the environment (refuses silent CPU fallback).
 #[must_use]
@@ -437,10 +437,6 @@ pub mod metal {
 pub mod d3d11 {
     pub use morf_hal_d3d11::*;
 }
-#[cfg(any(feature = "d3d12", feature = "d3d12-ffi"))]
-pub mod d3d12 {
-    pub use morf_hal_d3d12::*;
-}
 
 // ============================================================================
 // Native GPU hardware probe & presenter (zero external dependencies)
@@ -451,7 +447,6 @@ pub enum GpuActiveBackend {
     Vulkan,
     Metal,
     D3d11,
-    D3d12,
     ParallelCpu,
 }
 
@@ -492,15 +487,7 @@ pub struct GpuSubmitReceipt {
 #[cfg(any(
     all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
     all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-    all(
-        target_os = "windows",
-        any(
-            feature = "d3d11",
-            feature = "d3d11-ffi",
-            feature = "d3d12",
-            feature = "d3d12-ffi"
-        )
-    )
+    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
 ))]
 fn hdr_peak(frame: &GpuFrame<'_>) -> f32 {
     frame
@@ -516,15 +503,7 @@ fn hdr_peak(frame: &GpuFrame<'_>) -> f32 {
 #[cfg(any(
     all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
     all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-    all(
-        target_os = "windows",
-        any(
-            feature = "d3d11",
-            feature = "d3d11-ffi",
-            feature = "d3d12",
-            feature = "d3d12-ffi"
-        )
-    )
+    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
 ))]
 fn damage_bounds(damage: &FrameDamage) -> Option<[u32; 4]> {
     match *damage {
@@ -551,15 +530,7 @@ fn damage_bounds(damage: &FrameDamage) -> Option<[u32; 4]> {
 #[cfg(any(
     all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
     all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-    all(
-        target_os = "windows",
-        any(
-            feature = "d3d11",
-            feature = "d3d11-ffi",
-            feature = "d3d12",
-            feature = "d3d12-ffi"
-        )
-    )
+    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
 ))]
 fn frame_spec(prims: &[GpuPrimitive], styles: &[GpuStyle]) -> (bool, bool) {
     let (mut has_clip, mut has_stroke_grad) = (false, false);
@@ -610,8 +581,6 @@ pub struct GpuPresenter {
     metal: Option<metal::MetalDevice>,
     #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
     d3d11: Option<d3d11::D3d11Device>,
-    #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-    d3d12: Option<d3d12::D3d12Device>,
 }
 
 impl GpuPresenter {
@@ -621,7 +590,7 @@ impl GpuPresenter {
         Self::probe_with_filter(&crate::AdapterFilter::default())
     }
 
-    /// Probes native GPU hardware (Vulkan/Metal/D3D11/D3D12) and falls back to `ParallelCpu` when no
+    /// Probes native GPU hardware (Vulkan/Metal/D3D11) and falls back to `ParallelCpu` when no
     /// adapter passes `filter` or no driver loads.
     #[must_use]
     pub fn probe_with_filter(filter: &crate::AdapterFilter) -> Self {
@@ -657,20 +626,6 @@ impl GpuPresenter {
                 device_name: dev.tier_label(),
             };
         }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        let d3d12 = if caps.backend == GpuActiveBackend::ParallelCpu {
-            d3d12::D3d12Device::new(filter).ok()
-        } else {
-            None
-        };
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = &d3d12 {
-            caps = GpuCapabilities {
-                backend: GpuActiveBackend::D3d12,
-                driver_loaded: true,
-                device_name: dev.tier_label(),
-            };
-        }
         let _ = filter;
         let ring = match TripleRingBuffer::new(INITIAL_RING_SLOT_BYTES) {
             Ok(r) => r,
@@ -694,8 +649,6 @@ impl GpuPresenter {
             metal,
             #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
             d3d11,
-            #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-            d3d12,
         }
     }
 
@@ -794,7 +747,6 @@ impl GpuPresenter {
             GpuActiveBackend::Vulkan => "Vulkan",
             GpuActiveBackend::Metal => "Metal",
             GpuActiveBackend::D3d11 => "D3d11",
-            GpuActiveBackend::D3d12 => "D3d12",
         }
     }
     /// `true` when rendering runs on CPU software fallback or a software rasterizer (WARP / llvmpipe).
@@ -835,11 +787,6 @@ impl GpuPresenter {
     pub fn d3d11_device_mut(&mut self) -> Option<&mut d3d11::D3d11Device> {
         self.d3d11.as_mut()
     }
-    /// The live D3D12 device on Windows, if hardware dispatch is active.
-    #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-    pub fn d3d12_device_mut(&mut self) -> Option<&mut d3d12::D3d12Device> {
-        self.d3d12.as_mut()
-    }
     /// Reads back the linear RGBA16F render target from whichever hardware backend is active.
     pub fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
         #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
@@ -853,10 +800,6 @@ impl GpuPresenter {
         }
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
         if let Some(dev) = self.d3d11.as_mut() {
-            return dev.read_target_linear(viewport);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_mut() {
             return dev.read_target_linear(viewport);
         }
         let _ = viewport;
@@ -876,10 +819,6 @@ impl GpuPresenter {
         }
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
         if let Some(dev) = self.d3d11.as_mut() {
-            return dev.read_present_rgba8();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_mut() {
             return dev.read_present_rgba8();
         }
         Err(FfiError::Backend(
@@ -936,17 +875,6 @@ impl GpuPresenter {
                 });
             return dev.switches_target(hdr_peak(frame), effects, damage_bounds(&frame.damage));
         }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_ref() {
-            let effects = !fx.is_empty()
-                || frame.prims.iter().any(|p| {
-                    matches!(
-                        p.kind(),
-                        Some(morf_gpu::PrimitiveKind::Backdrop | morf_gpu::PrimitiveKind::Shader)
-                    ) || p.blend() != crate::BlendMode::SrcOver
-                });
-            return dev.switches_target(hdr_peak(frame), effects, damage_bounds(&frame.damage));
-        }
         let _ = (frame, fx);
         false
     }
@@ -965,10 +893,6 @@ impl GpuPresenter {
         if let Some(dev) = self.d3d11.as_ref() {
             return dev.keeps_target(viewport);
         }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_ref() {
-            return dev.keeps_target(viewport);
-        }
         let _ = viewport;
         true
     }
@@ -984,10 +908,6 @@ impl GpuPresenter {
         }
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
         if let Some(dev) = self.d3d11.as_mut() {
-            dev.set_present_config(config);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_mut() {
             dev.set_present_config(config);
         }
         let _ = config;
@@ -1025,10 +945,6 @@ impl GpuPresenter {
         if let Some(dev) = self.d3d11.as_mut() {
             return dev.attach_surface_with_alpha(surface, width, height, transparent);
         }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_mut() {
-            return dev.attach_surface_with_alpha(surface, width, height, transparent);
-        }
         let _ = (surface, transparent);
         Err(FfiError::Backend("no native presentation backend"))
     }
@@ -1044,10 +960,6 @@ impl GpuPresenter {
         }
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
         if let Some(dev) = self.d3d11.as_mut() {
-            dev.set_surface_transparent(transparent);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_mut() {
             dev.set_surface_transparent(transparent);
         }
         let _ = transparent;
@@ -1066,14 +978,10 @@ impl GpuPresenter {
         if let Some(dev) = self.d3d11.as_mut() {
             dev.detach_surface();
         }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_mut() {
-            dev.detach_surface();
-        }
     }
 
     /// Overrides the on-disk pipeline cache directory (`VkPipelineCache`, `MTLBinaryArchive`, or
-    /// D3D11/D3D12 DXBC/PSO cache) for subsequent `GpuPresenter::probe` calls without mutating process
+    /// D3D11 DXBC/PSO cache) for subsequent `GpuPresenter::probe` calls without mutating process
     /// environment variables (`Some(None)` disables disk persistence; `None` restores default).
     pub fn set_pipeline_cache_dir(dir: Option<Option<std::path::PathBuf>>) {
         #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
@@ -1082,13 +990,11 @@ impl GpuPresenter {
         metal::set_pipeline_cache_dir(dir.clone());
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
         d3d11::set_pipeline_cache_dir(dir.clone());
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        d3d12::set_pipeline_cache_dir(dir.clone());
         let _ = dir;
     }
 
     /// Pre-compiles custom fragment shaders into the persistent pipeline cache (`VkPipelineCache`,
-    /// `MTLBinaryArchive`, or D3D11/D3D12 cache) so the first frame using them does not stall on
+    /// `MTLBinaryArchive`, or D3D11 cache) so the first frame using them does not stall on
     /// compilation. No-op on CPU fallback backends.
     pub fn warm_shaders(&mut self, shaders: &[crate::GpuShader<'_>]) -> Result<(), FfiError> {
         #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
@@ -1111,15 +1017,6 @@ impl GpuPresenter {
         }
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
         if let Some(dev) = self.d3d11.as_mut() {
-            let pairs: Vec<(u64, &str)> = shaders
-                .iter()
-                .filter(|s| !s.hlsl.is_empty())
-                .map(|s| (s.id, s.hlsl))
-                .collect();
-            dev.warm_shaders(&pairs)?;
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_mut() {
             let pairs: Vec<(u64, &str)> = shaders
                 .iter()
                 .filter(|s| !s.hlsl.is_empty())
@@ -1152,10 +1049,6 @@ impl GpuPresenter {
         }
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
         if let Some(dev) = self.d3d11.as_mut() {
-            dev.register_atlas(desc)?;
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_mut() {
             dev.register_atlas(desc)?;
         }
         self.verifier.register_atlas(desc);
@@ -1232,10 +1125,6 @@ impl GpuPresenter {
             #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
             {
                 ok |= self.d3d11.is_some();
-            }
-            #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-            {
-                ok |= self.d3d12.is_some();
             }
             ok
         };
@@ -1520,24 +1409,6 @@ impl GpuPresenter {
                 }
             }
         }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if dst.is_none()
-            && let Some(dev) = self.d3d12.as_mut()
-        {
-            match dev.ring_slot_mut(self.ring.as_slice().len(), all.slot_index) {
-                Ok(s) => dst = Some(s),
-                Err(e) => {
-                    if !bake_prims.is_empty() {
-                        self.glyph_cache.invalidate();
-                    }
-                    if dev.is_device_lost() {
-                        (self.d3d12, self.caps) = (None, CPU_CAPS);
-                    }
-                    self.ring.signal_gpu_completed(epoch);
-                    return Err(e.into());
-                }
-            }
-        }
         let dst = &mut dst.unwrap_or_else(|| self.ring.as_mut_slice())
             [all.offset_bytes..all.offset_bytes + total];
         let (prim_dst, rest) = dst.split_at_mut(style_off);
@@ -1762,41 +1633,6 @@ impl GpuPresenter {
                     (true, dev.last_gpu_ns(), dev.direct());
             }
         }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if result.is_none()
-            && (!stream.is_empty() || !self.record_copies.is_empty())
-            && let Some(dev) = self.d3d12.as_mut()
-        {
-            let ssbo = [
-                (slices[0].offset_bytes, prim_len),
-                (slices[1].offset_bytes, style_len),
-            ];
-            let (has_clip, has_stroke_grad) = frame_spec(prims, frame.styles);
-            dev.set_glyph_bake(bake_spec);
-            dev.set_frame_spec(has_clip, has_stroke_grad);
-            dev.set_damage_tiles(match frame.damage {
-                FrameDamage::Tiles { ref rects, len } => &rects[..len],
-                _ => &[],
-            });
-            let res = dev.execute(
-                &stream,
-                ssbo,
-                &self.record_copies,
-                frame.atlas_uploads,
-                frame.clear_color,
-                frame.viewport,
-                hdr_peak(frame),
-                damage_bounds(&frame.damage),
-                frame.shaders,
-                &eff_fx,
-            );
-            if res.is_err() && bake_spec.is_some() {
-                self.glyph_cache.invalidate();
-            }
-            result = Some(res);
-            (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
-                (true, dev.last_gpu_ns(), dev.direct());
-        }
         if result.is_none() && !stream.is_empty() {
             if self.require_gpu || gpu_required() {
                 self.ring.signal_gpu_completed(epoch);
@@ -1856,14 +1692,6 @@ impl GpuPresenter {
                 {
                     (self.d3d11, self.caps) = (None, CPU_CAPS);
                 }
-                #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-                if self
-                    .d3d12
-                    .as_ref()
-                    .is_some_and(d3d12::D3d12Device::is_device_lost)
-                {
-                    (self.d3d12, self.caps) = (None, CPU_CAPS);
-                }
                 Err(e.into())
             }
         }
@@ -1897,16 +1725,6 @@ impl GpuPresenter {
             let gpu_ns = dev.last_gpu_ns();
             if dev.is_device_lost() {
                 (self.d3d11, self.caps) = (None, CPU_CAPS);
-            }
-            res?;
-            return Ok(gpu_ns);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d12", feature = "d3d12-ffi")))]
-        if let Some(dev) = self.d3d12.as_mut() {
-            let res = dev.finish();
-            let gpu_ns = dev.last_gpu_ns();
-            if dev.is_device_lost() {
-                (self.d3d12, self.caps) = (None, CPU_CAPS);
             }
             res?;
             return Ok(gpu_ns);

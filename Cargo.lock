@@ -561,7 +561,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "matari-audio-drag-and-drop"
 version = "0.1.6"
-source = "git+https://github.com/Matari-Audio/matari-audio-drag-and-drop#c2e8a67a15b8344a0fe3dc0c9387a74950eeb3dd"
+source = "git+https://github.com/Matari-Audio/matari-audio-drag-and-drop#696f714c6f1adacfec542207e962339ddb7db4b1"
 dependencies = [
  "libc",
  "objc2",
@@ -635,7 +635,7 @@ dependencies = [
 [[package]]
 name = "moose-core"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#293f30aec774d9dae38c1ac6368fe3290df528b3"
+source = "git+https://github.com/Matari-Audio/moose#223192622207f11193da07e20055c746e1c838b0"
 dependencies = [
  "bitflags",
  "crossbeam-queue",
@@ -661,7 +661,7 @@ dependencies = [
 [[package]]
 name = "moose-params"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#293f30aec774d9dae38c1ac6368fe3290df528b3"
+source = "git+https://github.com/Matari-Audio/moose#223192622207f11193da07e20055c746e1c838b0"
 dependencies = [
  "bitflags",
 ]
@@ -669,7 +669,7 @@ dependencies = [
 [[package]]
 name = "moose-utils"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#293f30aec774d9dae38c1ac6368fe3290df528b3"
+source = "git+https://github.com/Matari-Audio/moose#223192622207f11193da07e20055c746e1c838b0"
 
 [[package]]
 name = "morf"
@@ -728,15 +728,8 @@ dependencies = [
  "morf-core",
  "morf-gpu",
  "morf-hal-core",
-]
-
-[[package]]
-name = "morf-hal-d3d12"
-version = "2.0.0"
-dependencies = [
- "morf-core",
- "morf-gpu",
- "morf-hal-core",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -757,7 +750,6 @@ dependencies = [
  "morf-gpu",
  "morf-hal-core",
  "morf-hal-d3d11",
- "morf-hal-d3d12",
  "morf-hal-metal",
  "morf-theme",
 ]

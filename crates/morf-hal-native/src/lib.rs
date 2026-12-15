@@ -1,16 +1,11 @@
 //! Thin native GPU Hardware Abstraction Layer (HAL) for MORF Next.
 //!
 //! Static-dispatch native GPU facade combining shared core types (`morf-hal-core`),
-//! Vulkan (`ffi_executors::vulkan`), Metal (`morf-hal-metal`), and Direct3D 12 (`morf-hal-d3d12`)
-//! with zero third-party GPU crate dependencies (`wgpu`/`ash`/`objc2`/`windows`).
+//! Vulkan (`ffi_executors::vulkan`), Metal (`morf-hal-metal`), and Direct3D 11 (`morf-hal-d3d11`
+//! via `windows` COM types + System32 dynamic loading) with zero `wgpu` dependency.
 
 #![cfg_attr(
-    not(any(
-        feature = "vulkan-ffi",
-        feature = "metal-ffi",
-        feature = "d3d11-ffi",
-        feature = "d3d12-ffi"
-    )),
+    not(any(feature = "vulkan-ffi", feature = "metal-ffi", feature = "d3d11-ffi")),
     forbid(unsafe_code)
 )]
 #![warn(clippy::undocumented_unsafe_blocks)]

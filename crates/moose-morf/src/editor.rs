@@ -1020,11 +1020,7 @@ fn platform_driver_fingerprint() -> (&'static str, DriverFingerprint) {
     } else if cfg!(target_os = "macos") {
         "metal"
     } else if cfg!(target_os = "windows") {
-        if cfg!(feature = "d3d11-ffi") {
-            "d3d11"
-        } else {
-            "d3d12"
-        }
+        "d3d11"
     } else {
         "cpu"
     };
@@ -2724,7 +2720,7 @@ impl<V: View> MorfEditor<V> {
         } else if (self.backdrop >= Backdrop::Translucent
             && matches!(
                 self.gpu.capabilities().backend,
-                GpuActiveBackend::Metal | GpuActiveBackend::D3d11 | GpuActiveBackend::D3d12
+                GpuActiveBackend::Metal | GpuActiveBackend::D3d11
             ))
             || (dmg_rects.len() == 1
                 && dmg_rects[0].x <= 0.0
@@ -3754,7 +3750,6 @@ mod tests {
                 | GpuActiveBackend::Vulkan
                 | GpuActiveBackend::Metal
                 | GpuActiveBackend::D3d11
-                | GpuActiveBackend::D3d12
         ));
         assert!((ed.window().refresh_hz() - 60.0).abs() < f64::EPSILON);
         assert!(
@@ -4201,11 +4196,6 @@ mod tests {
         assert!(!should_skip_cpu_present_for_wayland(
             true,
             GpuActiveBackend::D3d11,
-            win32
-        ));
-        assert!(!should_skip_cpu_present_for_wayland(
-            true,
-            GpuActiveBackend::D3d12,
             win32
         ));
         assert!(!should_skip_cpu_present_for_wayland(
