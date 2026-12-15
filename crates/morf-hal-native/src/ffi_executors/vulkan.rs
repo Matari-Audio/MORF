@@ -661,6 +661,7 @@ struct Swapchain {
     requested: [u32; 2],
     images: Vec<(VkImage, VkHandle, VkHandle)>,
     acquire: [VkHandle; FRAMES_IN_FLIGHT],
+    present_mode: u32,
     dirty: bool,
     surface_lost: bool,
     recheck: bool,
@@ -901,6 +902,21 @@ pub struct VulkanDevice {
     compute: Option<compute::VulkanCompute>,
     /// Compute jobs queued to execute at the start of the next graphics command buffer (zero queue stall).
     pending_compute: Vec<compute::PendingCompute>,
+    /// Largest host-visible non-device-local memory heap reported by the physical device.
+    shared_mem_bytes: u64,
+}
+
+fn format_vk_driver_version(vendor_id: u32, v: u32) -> String {
+    if v == 0 {
+        return String::new();
+    }
+    if vendor_id == 0x10DE {
+        // NVIDIA official Vulkan driverVersion packing: 10.8.8.6
+        format!("{}.{}.{}.{}", (v >> 22) & 0x3ff, (v >> 14) & 0xff, (v >> 6) & 0xff, v & 0x3f)
+    } else {
+        // Standard Vulkan VK_API_VERSION major.minor.patch packing: 10.10.12
+        format!("{}.{}.{}", (v >> 22) & 0x3ff, (v >> 12) & 0x3ff, v & 0xfff)
+    }
 }
 
 /// Compiles a single Vulkan 1.1 `VkRenderPass`-backed graphics pipeline against `cache` (thread-safe when
@@ -961,7 +977,7 @@ impl VulkanDevice {
             atlases: Vec::new(), target: None, target_cap: [0; 2], grown_from: None,
             target_format: TARGET_FORMAT, quad_pipes: Vec::new(), opaque: false, hdr_until: 0, direct: false,
             modules: [0; 6], layout: 0, pipeline_cache: 0, pipeline_cache_path: None, pipeline_cache_loaded_bytes: 0, pipeline_cache_dirty: core::cell::Cell::new(false), stroke_pipes: Vec::new(), stroke_cov_pipe: 0, glyph_atlas: VulkanImage::default(), glyph_bake_pipe: 0, glyph_bake: None, frame_spec: 0, damage_tiles: [[0; 4]; 16], damage_tiles_len: 0, sampler: 0, set_layout: 0, pool_desc: 0, dummies: [VulkanImage::default(); 2], rp_cache: core::cell::RefCell::new(RenderPassCache::default()), adapter: AdapterInfo { name: String::new(), vendor_id: 0, device_id: 0, device_type: DeviceType::Other, driver_name: String::new(), vram_bytes: 0 },
-            post_layouts: [0; 2], post_pipes: [0; 3], post: PostChain::default(), config: None, blur: ([0; 2], VulkanImage::default()), fx_pools: core::array::from_fn(|_| fx::FxPool::default()), effect_shaders: Vec::new(), frame_effect_pipes: Vec::new(), shader_modules: Vec::new(), blended_pipes: Vec::new(), frame_blend_pipes: Vec::new(), frame_pipes: Vec::new(), phys: null_mut(), family: 0, wsi: None, xlib: None, xcb: None, wayland: None, sc: None, swapchain: None, timer: (0, 0.0, 0, None), compute_cap: crate::ComputeCapability::unsupported(), compute: None, pending_compute: Vec::new(),
+            post_layouts: [0; 2], post_pipes: [0; 3], post: PostChain::default(), config: None, blur: ([0; 2], VulkanImage::default()), fx_pools: core::array::from_fn(|_| fx::FxPool::default()), effect_shaders: Vec::new(), frame_effect_pipes: Vec::new(), shader_modules: Vec::new(), blended_pipes: Vec::new(), frame_blend_pipes: Vec::new(), frame_pipes: Vec::new(), phys: null_mut(), family: 0, wsi: None, xlib: None, xcb: None, wayland: None, sc: None, swapchain: None, timer: (0, 0.0, 0, None), compute_cap: crate::ComputeCapability::unsupported(), compute: None, pending_compute: Vec::new(), shared_mem_bytes: 0,
         };
         let iget = |n: &CStr| {
             // SAFETY: `instance` is live and was created by `dev.loader`.
@@ -991,9 +1007,11 @@ impl VulkanDevice {
             let name: Vec<u8> = props.device_name.iter().map(|&c| c as u8).take_while(|&b| b != 0).collect();
             let heaps = mem.memory_heaps.get(..mem.memory_heap_count as usize).unwrap_or(&[]);
             let device_type = match props.device_type { 1 => DeviceType::IntegratedGpu, 2 => DeviceType::DiscreteGpu, 3 => DeviceType::VirtualGpu, 4 => DeviceType::Cpu, _ => DeviceType::Other };
-            infos.push(AdapterInfo { name: String::from_utf8_lossy(&name).into_owned(), vendor_id: props.vendor_id, device_id: props.device_id, device_type, driver_name: String::new(),
-                vram_bytes: heaps.iter().filter(|h| h.flags & 1 != 0).map(|h| h.size).max().unwrap_or(0) });
-            metas.push((pd, mem, timestamp_period(&props), pipeline_cache_path(&props), props));
+            let vram_bytes = heaps.iter().filter(|h| h.flags & 1 != 0).map(|h| h.size).max().unwrap_or(0);
+            let shared_bytes = heaps.iter().filter(|h| h.flags & 1 == 0).map(|h| h.size).max().unwrap_or(0);
+            infos.push(AdapterInfo { name: String::from_utf8_lossy(&name).into_owned(), vendor_id: props.vendor_id, device_id: props.device_id, device_type, driver_name: format_vk_driver_version(props.vendor_id, props.driver_version),
+                vram_bytes });
+            metas.push((pd, mem, timestamp_period(&props), pipeline_cache_path(&props), props, shared_bytes));
         }
         let allow_sw = std::env::var_os("MORF_ALLOW_SOFTWARE_GPU")
             .is_some_and(|v| !v.is_empty() && v != "0");
@@ -1016,8 +1034,8 @@ impl VulkanDevice {
             }
             HardwareSelection::FallbackToCpu { reason, .. } => return Err(FfiError::NoHardwareAdapter(reason)),
         };
-        let Some(((pd, mem, period, cache_path, chosen_props), adapter)) = chosen.map(|i| (metas.swap_remove(i), infos.swap_remove(i))) else { return Err(FfiError::Backend("adapter selection")) };
-        (dev.mem, dev.adapter, dev.phys, dev.pipeline_cache_path) = (mem, adapter, pd, cache_path);
+        let Some(((pd, mem, period, cache_path, chosen_props, shared_bytes), adapter)) = chosen.map(|i| (metas.swap_remove(i), infos.swap_remove(i))) else { return Err(FfiError::Backend("adapter selection")) };
+        (dev.mem, dev.adapter, dev.phys, dev.pipeline_cache_path, dev.shared_mem_bytes) = (mem, adapter, pd, cache_path, shared_bytes);
 
         let mut fam_n = 0u32;
         // SAFETY: valid physical device; count query then fill exactly `fam_n` slots.
@@ -1094,6 +1112,25 @@ impl VulkanDevice {
 
     fn fns(&self) -> Result<(VkDeviceFns, VkCmdFns), FfiError> { self.fns.ok_or(FfiError::Backend("Vulkan device not initialised")) }
     #[must_use] pub const fn adapter(&self) -> &AdapterInfo { &self.adapter }
+    #[must_use] pub fn adapter_name(&self) -> &str { &self.adapter.name }
+    #[must_use] pub fn adapter_driver_version(&self) -> &str { &self.adapter.driver_name }
+    #[must_use] pub fn adapter_memory_mb(&self) -> (u64, u64) {
+        (self.adapter.vram_bytes / (1024 * 1024), self.shared_mem_bytes / (1024 * 1024))
+    }
+    #[must_use] pub fn adapter_pci_ids(&self) -> (u32, u32) { (self.adapter.vendor_id, self.adapter.device_id) }
+    #[must_use] pub fn swapchain_mode_name(&self) -> &'static str {
+        match self.swapchain.as_ref() {
+            Some(s) if s.handle != 0 => match s.present_mode {
+                0 => "Vulkan/Immediate",
+                1 => "Vulkan/Mailbox",
+                2 => "Vulkan/Fifo",
+                3 => "Vulkan/FifoRelaxed",
+                _ => "Vulkan/Swapchain",
+            },
+            Some(_) => "Vulkan/Minimized",
+            None => "Vulkan/Offscreen",
+        }
+    }
     #[must_use] pub fn tier_label(&self) -> &'static str {
         match self.adapter.device_type { DeviceType::DiscreteGpu => "Vulkan Discrete GPU", DeviceType::IntegratedGpu => "Vulkan Integrated GPU", DeviceType::VirtualGpu => "Vulkan Virtual GPU", DeviceType::Cpu => "Vulkan Software GPU", _ => "Vulkan Hardware GPU" }
     }
@@ -2576,11 +2613,12 @@ impl VulkanDevice {
             (s.dirty, s.extent) = (false, extent);
             let mut handle = 0;
             let composite_alpha = pick_composite_alpha(caps.supported_composite_alpha, s.transparent);
+            let present_mode = if modes.contains(&1) { 1 } else { 2 };
             let r = if extent.contains(&0) { VK_SUCCESS } else {
                 let ci = VkSwapchainCreateInfoKHR { s_type: 1_000_001_000, surface: s.surface, min_image_count: (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count }),
                     image_format: fmt.format, image_color_space: fmt.color_space, image_extent: VkExtent2D { width: extent[0], height: extent[1] }, image_array_layers: 1, image_usage: 0x10 | (caps.supported_usage_flags & 0x2),
                     pre_transform: caps.current_transform, composite_alpha,
-                    present_mode: if modes.contains(&1) { 1 } else { 2 }, clipped: 0, old_swapchain: old, ..Zero::ZERO };
+                    present_mode, clipped: 0, old_swapchain: old, ..Zero::ZERO };
                 // SAFETY: stack create-info naming the live surface and the retired swapchain; valid out-pointer.
                 unsafe { (sc.create_swapchain)(self.device, &ci, null(), &mut handle) }
             };
@@ -2592,7 +2630,7 @@ impl VulkanDevice {
             }
             vk("vkCreateSwapchainKHR", r)?;
             if handle == 0 { return Ok(()); }
-            (s.handle, s.format, s.srgb_hw, s.copy_dst, s.composite_alpha, s.rebuilds) = (handle, fmt.format, matches!(fmt.format, 43 | 50), caps.supported_usage_flags & 0x2 != 0, composite_alpha, s.rebuilds + 1);
+            (s.handle, s.format, s.srgb_hw, s.copy_dst, s.composite_alpha, s.present_mode, s.rebuilds) = (handle, fmt.format, matches!(fmt.format, 43 | 50), caps.supported_usage_flags & 0x2 != 0, composite_alpha, present_mode, s.rebuilds + 1);
             for a in &mut s.acquire { *a = self.semaphore(sc)?; }
             // SAFETY: count query, then a fill of exactly `n` slots (`query_vec` contract), on the new swapchain.
             for image in query_vec(|n, p| unsafe { (sc.swapchain_images)(self.device, handle, n, p) }) {

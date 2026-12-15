@@ -192,6 +192,12 @@ impl<S: Params + Send + Sync + 'static> Editor<S> {
     pub fn into_editor(self) -> Box<dyn MooseEditor> {
         Box::new(self.into_plugin_editor())
     }
+    fn ensure_live(&mut self) -> &mut PluginEditor {
+        if self.live.is_none() {
+            self.live = Some(self.make_plugin_editor());
+        }
+        self.live.as_mut().expect("live initialized")
+    }
 }
 
 impl<S: Params + Send + Sync + 'static> MooseEditor for Editor<S> {
@@ -199,12 +205,81 @@ impl<S: Params + Send + Sync + 'static> MooseEditor for Editor<S> {
         self.live.as_ref().map_or(self.size, MooseEditor::size)
     }
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
-        if self.live.is_none() {
-            self.live = Some(self.make_plugin_editor());
-        }
+        self.ensure_live().open(parent, context);
+    }
+    fn is_open(&self) -> bool {
+        self.live.as_ref().is_some_and(MooseEditor::is_open)
+    }
+    fn supports_floating_x11(&self) -> bool {
+        self.live.as_ref().map_or(
+            cfg!(target_os = "linux"),
+            MooseEditor::supports_floating_x11,
+        )
+    }
+    fn open_floating_x11(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.ensure_live().open_floating_x11(context, title, closed)
+    }
+    fn supports_floating_wayland(&self) -> bool {
+        self.live.as_ref().map_or(
+            cfg!(target_os = "linux"),
+            MooseEditor::supports_floating_wayland,
+        )
+    }
+    fn open_floating_wayland(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.ensure_live()
+            .open_floating_wayland(context, title, closed)
+    }
+    fn set_floating_title(&mut self, title: &str) {
         if let Some(ed) = &mut self.live {
-            ed.open(parent, context);
+            ed.set_floating_title(title);
         }
+    }
+    fn supports_wayland_embedding(&self) -> bool {
+        self.live.as_ref().map_or(
+            cfg!(target_os = "linux"),
+            MooseEditor::supports_wayland_embedding,
+        )
+    }
+    #[cfg(unix)]
+    fn event_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.live.as_ref().and_then(MooseEditor::event_fd)
+    }
+    fn on_fd(&mut self) {
+        if let Some(ed) = &mut self.live {
+            ed.on_fd();
+        }
+    }
+    fn wants_write(&self) -> bool {
+        self.live.as_ref().is_some_and(MooseEditor::wants_write)
+    }
+    fn set_wayland_sync(&mut self, sync: bool) {
+        if let Some(ed) = &mut self.live {
+            ed.set_wayland_sync(sync);
+        }
+    }
+    fn set_wayland_transient(&mut self, handle: &str) -> bool {
+        self.ensure_live().set_wayland_transient(handle)
+    }
+    fn set_wayland_activation_token(&mut self, token: &str) -> bool {
+        self.ensure_live().set_wayland_activation_token(token)
+    }
+    fn on_timer(&mut self) {
+        if let Some(ed) = &mut self.live {
+            ed.on_timer();
+        }
+    }
+    fn on_host_key(&mut self, event: moose_core::HostKeyEvent) -> bool {
+        self.live.as_mut().is_some_and(|ed| ed.on_host_key(event))
     }
     fn close(&mut self) {
         if let Some(ed) = &mut self.live {
@@ -221,6 +296,14 @@ impl<S: Params + Send + Sync + 'static> MooseEditor for Editor<S> {
     }
     fn min_size(&self) -> (u32, u32) {
         self.min.unwrap_or(self.size)
+    }
+    fn max_size(&self) -> (u32, u32) {
+        self.live
+            .as_ref()
+            .map_or((u32::MAX, u32::MAX), MooseEditor::max_size)
+    }
+    fn aspect_ratio(&self) -> Option<(u32, u32)> {
+        self.live.as_ref().and_then(MooseEditor::aspect_ratio)
     }
     fn set_size(&mut self, width: u32, height: u32) -> bool {
         Self::set_size(self, width, height)
@@ -240,10 +323,7 @@ impl<S: Params + Send + Sync + 'static> MooseEditor for Editor<S> {
         }
     }
     fn screenshot(&mut self, params: Arc<dyn Params>) -> Option<(Vec<u8>, u32, u32)> {
-        if self.live.is_none() {
-            self.live = Some(self.make_plugin_editor());
-        }
-        self.live.as_mut().and_then(|ed| ed.screenshot(params))
+        self.ensure_live().screenshot(params)
     }
 }
 
@@ -313,5 +393,63 @@ impl<S: Params + Send + Sync + 'static> View for ClassicView<S> {
                 1.0
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn moose_editor_forwards_on_timer_idle_and_lifecycle_to_live_plugin_editor() {
+        let params = Arc::new(moose_params::DynamicParams::<0>::new());
+        let builds = Arc::new(AtomicUsize::new(0));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let b = Arc::clone(&builds);
+        let d = Arc::clone(&dirty);
+
+        let mut ed = Editor::new(
+            Arc::clone(&params),
+            Setup::default(),
+            (320, 200),
+            move |_, _| {
+                b.fetch_add(1, Ordering::SeqCst);
+                morf::prelude::block(320.0, 200.0)
+            },
+        )
+        .changed(move || d.swap(false, Ordering::AcqRel))
+        .resizable((160, 100))
+        .title("ClassicForward");
+
+        assert!(!MooseEditor::is_open(&ed));
+        assert_eq!(
+            MooseEditor::supports_floating_x11(&ed),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            MooseEditor::supports_floating_wayland(&ed),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            MooseEditor::supports_wayland_embedding(&ed),
+            cfg!(target_os = "linux")
+        );
+
+        // Verify screenshot initializes live and renders, and on_timer/idle safely forward without panic.
+        let shot = MooseEditor::screenshot(&mut ed, params);
+        assert!(shot.is_some());
+        assert!(builds.load(Ordering::SeqCst) >= 1);
+        assert!(ed.live.is_some());
+
+        // Forwarded calls when live is present (including on_timer, idle, on_fd, wants_write, max_size, aspect_ratio).
+        MooseEditor::on_timer(&mut ed);
+        MooseEditor::idle(&mut ed);
+        MooseEditor::on_fd(&mut ed);
+        assert!(!MooseEditor::wants_write(&ed));
+        assert_eq!(MooseEditor::max_size(&ed), (u32::MAX, u32::MAX));
+        assert_eq!(MooseEditor::aspect_ratio(&ed), None);
+        MooseEditor::close(&mut ed);
+        assert!(!MooseEditor::is_open(&ed));
     }
 }

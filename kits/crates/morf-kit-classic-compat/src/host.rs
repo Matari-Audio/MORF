@@ -258,12 +258,38 @@ pub trait View: Send {
 struct CompatViewAdapter<V: View> {
     shared: Arc<Mutex<Shared<V>>>,
     requests: Arc<Requests>,
+    font_synced: bool,
 }
 
 impl<V: View> morf::host::View for CompatViewAdapter<V> {
     fn build(&mut self, ui: &mut morf::prelude::Ui) -> morf::prelude::El {
         let mut s = lock(&self.shared);
-        let input = ClassicInput::default();
+        if !self.font_synced {
+            self.font_synced = true;
+            if let Some(font) = s.ui.default_font().cloned() {
+                ui.set_default_font(font);
+            }
+        }
+        let keys = ui.keys().to_vec();
+        let text: String = keys
+            .iter()
+            .filter_map(|kp| match kp.key {
+                morf::Key::Char(c) if !kp.mods.ctrl && !kp.mods.alt && !kp.mods.meta => Some(c),
+                _ => None,
+            })
+            .collect();
+        let input = ClassicInput {
+            pointer: PointerInput {
+                pos: ui
+                    .last_pointer()
+                    .map(|p| Point::new(f64::from(p.x), f64::from(p.y))),
+                buttons: ui.last_buttons(),
+                mods: ui.mods(),
+            },
+            wheel: ui.wheel(),
+            keys,
+            text,
+        };
         s.view.build(ui, &input)
     }
     fn changed(&mut self) -> bool {
@@ -271,6 +297,20 @@ impl<V: View> morf::host::View for CompatViewAdapter<V> {
     }
     fn after_frame(&mut self, ui: &mut morf::prelude::Ui) {
         lock(&self.shared).view.after_frame(ui);
+    }
+    fn cancel(&mut self, ui: &mut morf::prelude::Ui) {
+        lock(&self.shared).view.cancel(ui);
+    }
+    fn zoom(&self, window: morf::Size) -> f64 {
+        lock(&self.shared)
+            .view
+            .zoom(Size::new(f64::from(window.w), f64::from(window.h)))
+    }
+    fn request_resize(&mut self, width: u32, height: u32) -> bool {
+        lock(&self.shared).view.request_resize(width, height)
+    }
+    fn claims_key(&self, key: &morf::Key, mods: morf::Mods) -> bool {
+        lock(&self.shared).view.claims_key(key, mods)
     }
 }
 
@@ -284,17 +324,33 @@ pub fn open<V: View + 'static>(
     requests: Arc<Requests>,
 ) -> Option<baseview::Window> {
     let native_parent = moose_morf::plugin::parent_window(parent.0)?;
+    open_with_native_parent(native_parent, title, size, policy, shared, requests)
+}
+
+fn open_with_native_parent<V: View + 'static>(
+    native_parent: moose_morf::ParentWindow,
+    title: &'static str,
+    size: (u32, u32),
+    policy: Option<f64>,
+    shared: Arc<Mutex<Shared<V>>>,
+    requests: Arc<Requests>,
+) -> Option<baseview::Window> {
     let scale = policy.unwrap_or(1.0);
-    let ed = moose_morf::MorfEditor::open(
+    let mut ed = moose_morf::MorfEditor::open(
         native_parent,
         size.0,
         size.1,
         scale,
         title,
-        CompatViewAdapter { shared, requests },
+        CompatViewAdapter {
+            shared,
+            requests: Arc::clone(&requests),
+            font_synced: false,
+        },
     )
     .ok()?;
-    Some(baseview::Window::from_morf_editor(ed, size, scale))
+    let _ = ed.tick(0.0);
+    Some(baseview::Window::from_morf_editor(ed, requests))
 }
 
 /// Linux threaded alias matching MORF 1's `moose::morf::window::open_threaded`.
@@ -302,21 +358,63 @@ pub use self::open as open_threaded;
 
 /// Real embedded parent-window handles backed by [`moose_morf::MorfEditor`].
 pub mod baseview {
+    use std::sync::Arc;
+    use std::time::Instant;
+
     use moose_morf::MorfEditor;
     use morf::host::View;
 
-    use super::{LogicalSize, WindowSize};
+    use super::{LogicalSize, Requests, WindowSize};
+
+    trait WindowHost {
+        fn tick(&mut self, dt: f64) -> bool;
+        fn resize(&mut self, width: u32, height: u32, scale: f64);
+        fn logical_size(&self) -> (u32, u32);
+        fn scale(&self) -> f64;
+        fn close_requested(&self) -> bool;
+        #[cfg(unix)]
+        fn event_fd(&self) -> Option<std::os::fd::RawFd>;
+    }
+
+    impl<V: View + 'static> WindowHost for MorfEditor<V> {
+        fn tick(&mut self, dt: f64) -> bool {
+            MorfEditor::tick(self, dt).unwrap_or(false)
+        }
+        fn resize(&mut self, width: u32, height: u32, scale: f64) {
+            MorfEditor::resize(self, width, height, scale);
+        }
+        fn logical_size(&self) -> (u32, u32) {
+            MorfEditor::logical_size(self)
+        }
+        fn scale(&self) -> f64 {
+            MorfEditor::scale(self)
+        }
+        fn close_requested(&self) -> bool {
+            MorfEditor::close_requested(self)
+        }
+        #[cfg(unix)]
+        fn event_fd(&self) -> Option<std::os::fd::RawFd> {
+            self.window().event_fd()
+        }
+    }
 
     /// Embedded native editor window backed by [`MorfEditor`].
     pub struct Window {
-        _inner: Box<dyn std::any::Any>,
+        inner: Box<dyn WindowHost>,
+        requests: Arc<Requests>,
+        last: Instant,
         size: (u32, u32),
         scale: f64,
+        open: bool,
     }
 
     impl std::fmt::Debug for Window {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("Window").field("size", &self.size).finish()
+            f.debug_struct("Window")
+                .field("size", &self.size)
+                .field("scale", &self.scale)
+                .field("open", &self.open)
+                .finish()
         }
     }
 
@@ -326,24 +424,80 @@ pub mod baseview {
     impl Window {
         pub(crate) fn from_morf_editor<V: View + 'static>(
             ed: MorfEditor<V>,
-            size: (u32, u32),
-            scale: f64,
+            requests: Arc<Requests>,
         ) -> Self {
+            let size = ed.logical_size();
+            let scale = ed.scale();
+            let open = !ed.close_requested();
             Self {
-                _inner: Box::new(ed),
+                inner: Box::new(ed),
+                requests,
+                last: Instant::now(),
                 size,
                 scale,
+                open,
             }
         }
-        pub fn close(self) {}
-        pub fn is_open(&self) -> bool {
-            true
+
+        /// Applies any pending host resize/scale requests and drives one editor tick.
+        pub fn tick(&mut self) -> bool {
+            if !self.open {
+                return false;
+            }
+            let req_size = self.requests.take_resize();
+            let req_scale = self.requests.take_scale();
+            match (req_size, req_scale) {
+                (Some((w, h)), Some(s)) => self.inner.resize(w, h, s),
+                (Some((w, h)), None) => self.inner.resize(w, h, self.inner.scale()),
+                (None, Some(s)) => {
+                    let (w, h) = self.inner.logical_size();
+                    self.inner.resize(w, h, s);
+                }
+                (None, None) => {}
+            }
+            let now = Instant::now();
+            let dt = now.duration_since(self.last).as_secs_f64();
+            self.last = now;
+            let rendered = self.inner.tick(dt);
+            self.size = self.inner.logical_size();
+            self.scale = self.inner.scale();
+            if self.inner.close_requested() {
+                self.open = false;
+            }
+            if self.requests.take_native_idle() {
+                self.requests.run_idle_hooks();
+            }
+            rendered
         }
+
+        pub fn close(self) {}
+
+        pub fn is_open(&self) -> bool {
+            self.open
+        }
+
+        #[cfg(unix)]
+        pub fn event_fd(&self) -> Option<std::os::fd::RawFd> {
+            self.inner.event_fd()
+        }
+
         pub fn size(&self) -> WindowSize {
             WindowSize {
                 logical: LogicalSize::new(f64::from(self.size.0), f64::from(self.size.1)),
                 scale_factor: self.scale,
             }
+        }
+
+        pub fn window_scale(&self) -> Option<f64> {
+            (!cfg!(target_os = "macos") && self.open && self.scale.is_finite() && self.scale > 0.0)
+                .then_some(self.scale)
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            self.open = false;
+            self.requests.run_close_hooks();
         }
     }
 }
@@ -394,6 +548,8 @@ pub struct Requests {
     wayland_open: AtomicBool,
     x11_window: AtomicU32,
     poll_us: AtomicU64,
+    pending_size: AtomicU64,
+    pending_scale: AtomicU64,
     idle_hooks: Mutex<Vec<Callback>>,
     close_hooks: Mutex<Vec<Callback>>,
 }
@@ -411,11 +567,49 @@ impl Requests {
     pub fn take_redraw(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
     }
-    pub fn scale(&self, _factor: f64) {
+    pub fn scale(&self, factor: f64) {
+        if factor.is_finite() && factor > 0.0 {
+            self.pending_scale
+                .store(factor.clamp(0.25, 8.0).to_bits(), Ordering::Release);
+        }
         self.redraw();
     }
-    pub fn resize(&self, _width: u32, _height: u32) {
+    pub fn resize(&self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            let packed = (u64::from(width) << 32) | u64::from(height);
+            self.pending_size.store(packed, Ordering::Release);
+        }
         self.redraw();
+    }
+    pub(crate) fn take_resize(&self) -> Option<(u32, u32)> {
+        let packed = self.pending_size.swap(0, Ordering::AcqRel);
+        if packed == 0 {
+            return None;
+        }
+        let w = (packed >> 32) as u32;
+        let h = (packed & 0xFFFF_FFFF) as u32;
+        (w > 0 && h > 0).then_some((w, h))
+    }
+    pub(crate) fn take_scale(&self) -> Option<f64> {
+        let bits = self.pending_scale.swap(0, Ordering::AcqRel);
+        (bits != 0)
+            .then(|| f64::from_bits(bits))
+            .filter(|s| s.is_finite() && *s > 0.0)
+    }
+    pub(crate) fn take_native_idle(&self) -> bool {
+        self.native_idle.swap(false, Ordering::AcqRel)
+    }
+    pub(crate) fn run_idle_hooks(&self) {
+        let hooks: Vec<Callback> = lock(&self.idle_hooks).clone();
+        for hook in hooks {
+            hook();
+        }
+    }
+    pub(crate) fn run_close_hooks(&self) {
+        let hooks: Vec<Callback> = lock(&self.close_hooks).clone();
+        for hook in hooks {
+            hook();
+        }
     }
     pub fn set_poll_interval(&self, interval: Option<Duration>) {
         let us = interval.map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
@@ -580,5 +774,76 @@ pub mod geometry {
         }
         path.close();
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CounterView {
+        builds: Arc<AtomicUsize>,
+        last_pointer: Arc<Mutex<Option<Point>>>,
+    }
+
+    impl View for CounterView {
+        fn build(
+            &mut self,
+            _ui: &mut morf::prelude::Ui,
+            input: &ClassicInput,
+        ) -> morf::prelude::El {
+            self.builds.fetch_add(1, Ordering::SeqCst);
+            *lock(&self.last_pointer) = input.pointer.pos;
+            morf::prelude::block(400.0, 240.0)
+        }
+        fn zoom(&self, window: Size) -> f64 {
+            (window.width / 400.0).min(window.height / 240.0).max(0.1)
+        }
+    }
+
+    #[test]
+    fn compat_window_renders_frame0_and_applies_tick_resize_and_scale() {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let last_pointer = Arc::new(Mutex::new(None));
+        let requests = Arc::new(Requests::default());
+        #[allow(clippy::arc_with_non_send_sync)]
+        let shared = Arc::new(Mutex::new(Shared {
+            ui: morf::prelude::Ui::default(),
+            view: CounterView {
+                builds: Arc::clone(&builds),
+                last_pointer,
+            },
+        }));
+
+        let mut win = open_with_native_parent(
+            moose_morf::ParentWindow::Headless,
+            "CompatTest",
+            (400, 240),
+            Some(1.0),
+            shared,
+            Arc::clone(&requests),
+        )
+        .expect("headless compat window");
+
+        assert!(win.is_open());
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "open must render frame 0 immediately"
+        );
+        assert_eq!(win.size().logical, LogicalSize::new(400.0, 240.0));
+
+        requests.resize(600, 360);
+        requests.scale(1.5);
+        assert!(win.tick(), "tick must render after pending resize/scale");
+        assert!(builds.load(Ordering::SeqCst) >= 2);
+        assert_eq!(win.size().logical, LogicalSize::new(600.0, 360.0));
+        assert!((win.size().scale_factor - 1.5).abs() < 1e-6);
+
+        requests.redraw();
+        let before = builds.load(Ordering::SeqCst);
+        assert!(win.tick(), "tick must rebuild when redraw is requested");
+        assert_eq!(builds.load(Ordering::SeqCst), before + 1);
     }
 }

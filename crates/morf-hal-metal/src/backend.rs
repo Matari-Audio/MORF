@@ -978,6 +978,8 @@ pub(crate) mod device {
         mtl_dl: *mut c_void,
         device: Id,
         queue: Id,
+        adapter_name: String,
+        driver_version: String,
         low_power: bool,
         unified: bool,
         vram: u64,
@@ -993,6 +995,7 @@ pub(crate) mod device {
 
     impl SharedMetalContext {
         fn create() -> Result<Self, FfiError> {
+            let _pool = AutoreleasePool::push();
             // SAFETY: loads system Metal.framework with RTLD_NOW | RTLD_LOCAL so host symbols are never polluted.
             let mtl_dl = unsafe { dlopen(c"/System/Library/Frameworks/Metal.framework/Metal".as_ptr(), DARWIN_DLOPEN_FLAGS) };
             if mtl_dl.is_null() { return Err(FfiError::Backend("Metal.framework not available")); }
@@ -1009,10 +1012,49 @@ pub(crate) mod device {
                 create()
             };
             if device.is_null() { close_dl(mtl_dl); return Err(FfiError::NoHardwareAdapter(FallbackReason::NoAdaptersFound)); }
+            let name_ns = objc_ret!(device, sel_register(c"name"), unsafe extern "C" fn(Id, Sel) -> Id);
+            let adapter_name = if !name_ns.is_null() {
+                let utf8 = objc_ret!(name_ns, sel_register(c"UTF8String"), unsafe extern "C" fn(Id, Sel) -> *const core::ffi::c_char);
+                if !utf8.is_null() {
+                    // SAFETY: `NSString::UTF8String` returns a valid NUL-terminated C string alive for the enclosing autorelease pool.
+                    let s = unsafe { core::ffi::CStr::from_ptr(utf8) }.to_string_lossy();
+                    if s.is_empty() { String::from("Metal GPU") } else { s.into_owned() }
+                } else {
+                    String::from("Metal GPU")
+                }
+            } else {
+                String::from("Metal GPU")
+            };
             let low_power = objc_ret!(device, sel_register(c"isLowPower"), unsafe extern "C" fn(Id, Sel) -> u8) != 0;
             let unified_sel = sel_register(c"hasUnifiedMemory");
             let unified = responds_to(device, unified_sel)
                 && objc_ret!(device, unified_sel, unsafe extern "C" fn(Id, Sel) -> u8) != 0;
+            let family_sel = sel_register(c"supportsFamily:");
+            let family_label = if responds_to(device, family_sel) {
+                const FAMILIES: &[(isize, &str)] = &[
+                    (1009, "Apple9"),
+                    (1008, "Apple8"),
+                    (1007, "Apple7"),
+                    (1006, "Apple6"),
+                    (1005, "Apple5"),
+                    (2002, "Mac2"),
+                ];
+                FAMILIES
+                    .iter()
+                    .find(|&&(fam, _)| objc_ret!(device, family_sel, unsafe extern "C" fn(Id, Sel, isize) -> u8, fam) != 0)
+                    .map_or("Metal", |&(_, label)| label)
+            } else {
+                "Metal"
+            };
+            let driver_version = if family_label == "Metal" {
+                String::from("Metal")
+            } else if unified {
+                format!("Metal {family_label} (Unified)")
+            } else if low_power {
+                format!("Metal {family_label} (Integrated)")
+            } else {
+                format!("Metal {family_label} (Discrete)")
+            };
             let vram = objc_ret!(device, sel_register(c"recommendedMaxWorkingSetSize"), unsafe extern "C" fn(Id, Sel) -> u64).max(256 << 20);
             let registry_id = objc_ret!(device, sel_register(c"registryID"), unsafe extern "C" fn(Id, Sel) -> u64);
             let queue = objc_ret!(device, sel_register(c"newCommandQueue"), unsafe extern "C" fn(Id, Sel) -> Id);
@@ -1021,14 +1063,14 @@ pub(crate) mod device {
                 close_dl(mtl_dl);
                 return Err(FfiError::Backend("Metal newCommandQueue failed"));
             }
-            Ok(Self { mtl_dl, device, queue, low_power, unified, vram, registry_id })
+            Ok(Self { mtl_dl, device, queue, adapter_name, driver_version, low_power, unified, vram, registry_id })
         }
 
         fn adapter_info(&self) -> AdapterInfo {
             let dev_type = if self.unified || self.low_power { DeviceType::IntegratedGpu } else { DeviceType::DiscreteGpu };
             AdapterInfo {
-                name: String::from("Metal GPU"),
-                driver_name: String::from("Metal"),
+                name: self.adapter_name.clone(),
+                driver_name: self.driver_version.clone(),
                 device_type: dev_type,
                 vendor_id: 0x106B,
                 device_id: self.registry_id as u32,
@@ -1165,6 +1207,20 @@ pub(crate) mod device {
         pub fn set_live_resize(&mut self, resizing: bool) { self.live_resize = resizing; }
 
         #[must_use] pub const fn tier_label(&self) -> &'static str { self.tier_label }
+        #[must_use] pub fn adapter_name(&self) -> &str { &self.shared.adapter_name }
+        #[must_use] pub fn adapter_driver_version(&self) -> &str { &self.shared.driver_version }
+        #[must_use] pub fn adapter_memory_mb(&self) -> (u64, u64) {
+            let mb = self.shared.vram / (1024 * 1024);
+            if self.shared.unified { (0, mb) } else { (mb, 0) }
+        }
+        #[must_use] pub fn adapter_pci_ids(&self) -> (u32, u32) { (0x106B, self.shared.registry_id as u32) }
+        #[must_use] pub fn swapchain_mode_name(&self) -> &'static str {
+            match self.surface.as_ref() {
+                Some(s) if s.presents_with_transaction => "CAMetalLayer/Transaction",
+                Some(_) => "CAMetalLayer/Async",
+                None => "Metal/Offscreen",
+            }
+        }
         #[must_use] pub const fn compute_capability(&self) -> ComputeCapability { self.compute.capability() }
         #[must_use] pub const fn supports_compute(&self) -> bool { self.compute.capability().supported }
         #[must_use] pub fn has_pending_compute(&self) -> bool { self.compute.has_pending() }

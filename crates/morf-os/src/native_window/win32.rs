@@ -1,20 +1,24 @@
 //! Native Windows Win32 window backend (`windows-sys`, dynamic `dwmapi`/`ole32`/`imm32`/`ntdll`).
 
 use super::{
-    NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods, RawSurfaceHandle,
-    WindowError, decode_win32_unicode_clipboard, rgba_to_bgra, win32_backdrop_cap,
+    MA_ACTIVATE, NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods,
+    RawSurfaceHandle, WindowError, decode_win32_unicode_clipboard, is_win_modifier_vk,
+    rgba_to_bgra, win32_apply_char, win32_backdrop_cap, win32_dark_mode_attr, win32_dlg_code,
     win32_embedded_window_styles, win32_supports_system_backdrop,
 };
 use crate::dnd::{DropData, InboundDropEvent};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 type Ptr = *mut c_void;
 
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FreeLibrary, GlobalFree, POINT, RECT},
+    Foundation::{
+        CloseHandle, FreeLibrary, GetLastError, GlobalFree, POINT, RECT, WAIT_ABANDONED,
+        WAIT_OBJECT_0,
+    },
     Graphics::Gdi::{
         BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DEVMODEW, ENUM_CURRENT_SETTINGS, EndPaint,
         EnumDisplaySettingsW, GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX,
@@ -31,12 +35,12 @@ use windows_sys::Win32::{
             LoadLibraryExW,
         },
         Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Threading::{CreateEventW, SetEvent},
+        Threading::{CreateEventW, CreateMutexW, ReleaseMutex, SetEvent, WaitForSingleObject},
     },
     UI::{
         Input::KeyboardAndMouse::{
-            GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture,
-            SetFocus, TRACKMOUSEEVENT, TrackMouseEvent,
+            GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+            TRACKMOUSEEVENT, TrackMouseEvent,
         },
         Shell::{
             ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, DragAcceptFiles, DragFinish,
@@ -48,14 +52,19 @@ use windows_sys::Win32::{
             HWND_TOPMOST, LoadCursorW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
             MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassW,
             SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-            SetWindowTextW, ShowWindow, TranslateMessage, WNDCLASSW, WS_CLIPCHILDREN,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+            SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, WNDCLASSW,
+            WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
         },
     },
 };
 
 #[repr(C)]
-struct Margins { left: i32, right: i32, top: i32, bottom: i32 }
+struct Margins {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+}
 
 #[repr(C, packed(1))]
 struct DwmTimingInfo {
@@ -82,9 +91,14 @@ fn windows_os_version() -> (u32, u32) {
     static VER: OnceLock<(u32, u32)> = OnceLock::new();
     *VER.get_or_init(|| unsafe {
         let h = GetModuleHandleW(windows_sys::w!("ntdll.dll"));
-        if h.is_null() { return (10, 0); }
-        let Some(f) = GetProcAddress(h, c"RtlGetVersion".as_ptr().cast()) else { return (10, 0); };
-        let rtl_get_version: unsafe extern "system" fn(*mut OsVersionInfoW) -> i32 = std::mem::transmute(f);
+        if h.is_null() {
+            return (10, 0);
+        }
+        let Some(f) = GetProcAddress(h, c"RtlGetVersion".as_ptr().cast()) else {
+            return (10, 0);
+        };
+        let rtl_get_version: unsafe extern "system" fn(*mut OsVersionInfoW) -> i32 =
+            std::mem::transmute(f);
         let mut info: OsVersionInfoW = std::mem::zeroed();
         info.dw_os_version_info_size = std::mem::size_of::<OsVersionInfoW>() as u32;
         if rtl_get_version(&mut info) == 0 {
@@ -131,20 +145,42 @@ struct Imm32 {
 fn imm32() -> Option<&'static Imm32> {
     static IMM: OnceLock<Option<Imm32>> = OnceLock::new();
     IMM.get_or_init(|| unsafe {
-        let h = LoadLibraryExW(windows_sys::w!("imm32.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if h.is_null() { return None; }
+        let h = LoadLibraryExW(
+            windows_sys::w!("imm32.dll"),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if h.is_null() {
+            return None;
+        }
         let gc = GetProcAddress(h, c"ImmGetContext".as_ptr().cast())?;
         let rc = GetProcAddress(h, c"ImmReleaseContext".as_ptr().cast())?;
         let gcs = GetProcAddress(h, c"ImmGetCompositionStringW".as_ptr().cast())?;
         type FarProc = unsafe extern "system" fn() -> isize;
         Some(Imm32 {
             get_context: std::mem::transmute::<FarProc, unsafe extern "system" fn(Ptr) -> Ptr>(gc),
-            release_context: std::mem::transmute::<FarProc, unsafe extern "system" fn(Ptr, Ptr) -> i32>(rc),
-            get_comp_string: std::mem::transmute::<FarProc, unsafe extern "system" fn(Ptr, u32, Ptr, u32) -> i32>(gcs),
-            set_comp_window: GetProcAddress(h, c"ImmSetCompositionWindow".as_ptr().cast())
-                .map(|f| std::mem::transmute::<FarProc, unsafe extern "system" fn(Ptr, *const CompositionForm) -> i32>(f)),
-            set_cand_window: GetProcAddress(h, c"ImmSetCandidateWindow".as_ptr().cast())
-                .map(|f| std::mem::transmute::<FarProc, unsafe extern "system" fn(Ptr, *const CandidateForm) -> i32>(f)),
+            release_context: std::mem::transmute::<
+                FarProc,
+                unsafe extern "system" fn(Ptr, Ptr) -> i32,
+            >(rc),
+            get_comp_string: std::mem::transmute::<
+                FarProc,
+                unsafe extern "system" fn(Ptr, u32, Ptr, u32) -> i32,
+            >(gcs),
+            set_comp_window: GetProcAddress(h, c"ImmSetCompositionWindow".as_ptr().cast()).map(
+                |f| {
+                    std::mem::transmute::<
+                        FarProc,
+                        unsafe extern "system" fn(Ptr, *const CompositionForm) -> i32,
+                    >(f)
+                },
+            ),
+            set_cand_window: GetProcAddress(h, c"ImmSetCandidateWindow".as_ptr().cast()).map(|f| {
+                std::mem::transmute::<
+                    FarProc,
+                    unsafe extern "system" fn(Ptr, *const CandidateForm) -> i32,
+                >(f)
+            }),
         })
     })
     .as_ref()
@@ -154,7 +190,9 @@ fn read_imm_string(hwnd: Ptr, gcs_flag: u32) -> Option<String> {
     let imm = imm32()?;
     unsafe {
         let himc = (imm.get_context)(hwnd);
-        if himc.is_null() { return None; }
+        if himc.is_null() {
+            return None;
+        }
         let byte_len = (imm.get_comp_string)(himc, gcs_flag, null_mut(), 0);
         let out = if (0..=65_536).contains(&byte_len) {
             let word_len = (byte_len as usize) / 2;
@@ -162,7 +200,12 @@ fn read_imm_string(hwnd: Ptr, gcs_flag: u32) -> Option<String> {
                 Some(String::new())
             } else {
                 let mut buf = vec![0u16; word_len];
-                let got = (imm.get_comp_string)(himc, gcs_flag, buf.as_mut_ptr().cast(), (word_len * 2) as u32);
+                let got = (imm.get_comp_string)(
+                    himc,
+                    gcs_flag,
+                    buf.as_mut_ptr().cast(),
+                    (word_len * 2) as u32,
+                );
                 if got > 0 {
                     let words = (got as usize / 2).min(buf.len());
                     Some(String::from_utf16_lossy(&buf[..words]))
@@ -179,7 +222,9 @@ fn read_imm_string(hwnd: Ptr, gcs_flag: u32) -> Option<String> {
 }
 
 fn update_imm_position(hwnd: Ptr, rect: crate::LogicalRect, scale: f64) {
-    let Some(imm) = imm32() else { return; };
+    let Some(imm) = imm32() else {
+        return;
+    };
     let s = scale.clamp(0.25, 8.0);
     let x = (f64::from(rect.x) * s).round() as i32;
     let y = (f64::from(rect.y) * s).round() as i32;
@@ -187,13 +232,34 @@ fn update_imm_position(hwnd: Ptr, rect: crate::LogicalRect, scale: f64) {
     let b = (f64::from(rect.bottom()) * s).round() as i32;
     unsafe {
         let himc = (imm.get_context)(hwnd);
-        if himc.is_null() { return; }
+        if himc.is_null() {
+            return;
+        }
         if let Some(scw) = imm.set_comp_window {
-            let cf = CompositionForm { dw_style: CFS_POINT, pt_current_pos: POINT { x, y: b }, rc_area: RECT { left: x, top: y, right: r, bottom: b } };
+            let cf = CompositionForm {
+                dw_style: CFS_POINT,
+                pt_current_pos: POINT { x, y: b },
+                rc_area: RECT {
+                    left: x,
+                    top: y,
+                    right: r,
+                    bottom: b,
+                },
+            };
             let _ = scw(himc, &cf);
         }
         if let Some(scand) = imm.set_cand_window {
-            let cand = CandidateForm { dw_index: 0, dw_style: CFS_EXCLUDE, pt_current_pos: POINT { x, y: b }, rc_area: RECT { left: x, top: y, right: r, bottom: b } };
+            let cand = CandidateForm {
+                dw_index: 0,
+                dw_style: CFS_EXCLUDE,
+                pt_current_pos: POINT { x, y: b },
+                rc_area: RECT {
+                    left: x,
+                    top: y,
+                    right: r,
+                    bottom: b,
+                },
+            };
             let _ = scand(himc, &cand);
         }
         (imm.release_context)(hwnd, himc);
@@ -204,10 +270,25 @@ fn update_imm_position(hwnd: Ptr, rect: crate::LogicalRect, scale: f64) {
 
 #[repr(C)]
 #[derive(Copy, Clone, PartialEq, Eq)]
-struct Guid { d1: u32, d2: u16, d3: u16, d4: [u8; 8] }
+struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
 
-const IID_IUNKNOWN: Guid = Guid { d1: 0x0000_0000, d2: 0x0000, d3: 0x0000, d4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] };
-const IID_IDROPTARGET: Guid = Guid { d1: 0x0000_0122, d2: 0x0000, d3: 0x0000, d4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] };
+const IID_IUNKNOWN: Guid = Guid {
+    d1: 0x0000_0000,
+    d2: 0x0000,
+    d3: 0x0000,
+    d4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const IID_IDROPTARGET: Guid = Guid {
+    d1: 0x0000_0122,
+    d2: 0x0000,
+    d3: 0x0000,
+    d4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
 
 const S_OK: i32 = 0;
 const S_FALSE: i32 = 1;
@@ -222,7 +303,10 @@ const TYMED_HGLOBAL: u32 = 1;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-struct PointL { x: i32, y: i32 }
+struct PointL {
+    x: i32,
+    y: i32,
+}
 
 #[repr(C)]
 struct FormatEtc {
@@ -251,7 +335,9 @@ struct IDataObjectVtbl {
 }
 
 #[repr(C)]
-struct IDataObjectRaw { vtbl: *const IDataObjectVtbl }
+struct IDataObjectRaw {
+    vtbl: *const IDataObjectVtbl,
+}
 
 #[repr(C)]
 struct IDropTargetVtbl {
@@ -285,22 +371,52 @@ struct Ole32 {
 fn ole32() -> Option<&'static Ole32> {
     static OLE: OnceLock<Option<Ole32>> = OnceLock::new();
     OLE.get_or_init(|| unsafe {
-        let h = LoadLibraryExW(windows_sys::w!("ole32.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if h.is_null() { return None; }
+        let h = LoadLibraryExW(
+            windows_sys::w!("ole32.dll"),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if h.is_null() {
+            return None;
+        }
         type FarProc = unsafe extern "system" fn() -> isize;
         Some(Ole32 {
-            ole_initialize: std::mem::transmute::<FarProc, unsafe extern "system" fn(Ptr) -> i32>(GetProcAddress(h, c"OleInitialize".as_ptr().cast())?),
-            ole_uninitialize: std::mem::transmute::<FarProc, unsafe extern "system" fn()>(GetProcAddress(h, c"OleUninitialize".as_ptr().cast())?),
-            register_drag_drop: std::mem::transmute::<FarProc, unsafe extern "system" fn(Ptr, Ptr) -> i32>(GetProcAddress(h, c"RegisterDragDrop".as_ptr().cast())?),
-            revoke_drag_drop: std::mem::transmute::<FarProc, unsafe extern "system" fn(Ptr) -> i32>(GetProcAddress(h, c"RevokeDragDrop".as_ptr().cast())?),
-            release_stg_medium: std::mem::transmute::<FarProc, unsafe extern "system" fn(*mut StgMedium)>(GetProcAddress(h, c"ReleaseStgMedium".as_ptr().cast())?),
+            ole_initialize: std::mem::transmute::<FarProc, unsafe extern "system" fn(Ptr) -> i32>(
+                GetProcAddress(h, c"OleInitialize".as_ptr().cast())?,
+            ),
+            ole_uninitialize: std::mem::transmute::<FarProc, unsafe extern "system" fn()>(
+                GetProcAddress(h, c"OleUninitialize".as_ptr().cast())?,
+            ),
+            register_drag_drop: std::mem::transmute::<
+                FarProc,
+                unsafe extern "system" fn(Ptr, Ptr) -> i32,
+            >(GetProcAddress(
+                h,
+                c"RegisterDragDrop".as_ptr().cast(),
+            )?),
+            revoke_drag_drop: std::mem::transmute::<FarProc, unsafe extern "system" fn(Ptr) -> i32>(
+                GetProcAddress(h, c"RevokeDragDrop".as_ptr().cast())?,
+            ),
+            release_stg_medium: std::mem::transmute::<
+                FarProc,
+                unsafe extern "system" fn(*mut StgMedium),
+            >(GetProcAddress(
+                h,
+                c"ReleaseStgMedium".as_ptr().cast(),
+            )?),
         })
     })
     .as_ref()
 }
 
 fn hdrop_format_etc() -> FormatEtc {
-    FormatEtc { cf_format: CF_HDROP, ptd: null_mut(), dw_aspect: DVASPECT_CONTENT, lindex: -1, tymed: TYMED_HGLOBAL }
+    FormatEtc {
+        cf_format: CF_HDROP,
+        ptd: null_mut(),
+        dw_aspect: DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL,
+    }
 }
 
 unsafe fn query_hdrop_paths(hdrop: Ptr) -> Vec<String> {
@@ -310,7 +426,11 @@ unsafe fn query_hdrop_paths(hdrop: Ptr) -> Vec<String> {
         let len = unsafe { DragQueryFileW(hdrop, i, null_mut(), 0) } as usize;
         let mut buf = vec![0u16; len + 1];
         let got = unsafe { DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32) } as usize;
-        if let Ok(s) = String::from_utf16(&buf[..got]) && !s.is_empty() { paths.push(s); }
+        if let Ok(s) = String::from_utf16(&buf[..got])
+            && !s.is_empty()
+        {
+            paths.push(s);
+        }
     }
     paths
 }
@@ -321,10 +441,18 @@ unsafe fn screen_to_client_pt(hwnd: Ptr, pt: PointL) -> (f32, f32) {
     (cpt.x as f32, cpt.y as f32)
 }
 
-unsafe extern "system" fn dt_qi(this: *mut Win32DropTarget, riid: *const Guid, out: *mut Ptr) -> i32 {
-    if out.is_null() { return E_POINTER; }
+unsafe extern "system" fn dt_qi(
+    this: *mut Win32DropTarget,
+    riid: *const Guid,
+    out: *mut Ptr,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
     unsafe { *out = null_mut() };
-    if this.is_null() || riid.is_null() { return E_POINTER; }
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
     let id = unsafe { *riid };
     if id == IID_IUNKNOWN || id == IID_IDROPTARGET {
         unsafe {
@@ -337,11 +465,15 @@ unsafe extern "system" fn dt_qi(this: *mut Win32DropTarget, riid: *const Guid, o
     }
 }
 unsafe extern "system" fn dt_add_ref(this: *mut Win32DropTarget) -> u32 {
-    if this.is_null() { return 0; }
+    if this.is_null() {
+        return 0;
+    }
     unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
 }
 unsafe extern "system" fn dt_release(this: *mut Win32DropTarget) -> u32 {
-    if this.is_null() { return 0; }
+    if this.is_null() {
+        return 0;
+    }
     let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
     if prev == 1 {
         unsafe { drop(Box::from_raw(this)) };
@@ -350,23 +482,33 @@ unsafe extern "system" fn dt_release(this: *mut Win32DropTarget) -> u32 {
         prev - 1
     }
 }
-unsafe extern "system" fn dt_drag_enter(this: *mut Win32DropTarget, data_obj: Ptr, _keys: u32, pt: PointL, effect: *mut u32) -> i32 {
-    if this.is_null() || effect.is_null() { return E_POINTER; }
+unsafe extern "system" fn dt_drag_enter(
+    this: *mut Win32DropTarget,
+    data_obj: Ptr,
+    _keys: u32,
+    pt: PointL,
+    effect: *mut u32,
+) -> i32 {
+    if this.is_null() || effect.is_null() {
+        return E_POINTER;
+    }
     let dt = unsafe { &mut *this };
     if dt.detached.load(Ordering::Acquire) || dt.state.is_null() {
         unsafe { *effect = DROPEFFECT_NONE };
         return E_UNEXPECTED;
     }
     let fmt = hdrop_format_etc();
-    let ok = !data_obj.is_null() && unsafe {
-        let obj = &*data_obj.cast::<IDataObjectRaw>();
-        !obj.vtbl.is_null() && ((*obj.vtbl).query_get_data)(data_obj, &fmt) == S_OK
-    };
+    let ok = !data_obj.is_null()
+        && unsafe {
+            let obj = &*data_obj.cast::<IDataObjectRaw>();
+            !obj.vtbl.is_null() && ((*obj.vtbl).query_get_data)(data_obj, &fmt) == S_OK
+        };
     dt.has_files = ok;
     if ok {
         let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
         let st = unsafe { &mut *dt.state };
-        st.file_drops.push(InboundDropEvent::Enter(DropData::Files(Vec::new())));
+        st.file_drops
+            .push(InboundDropEvent::Enter(DropData::Files(Vec::new())));
         st.file_drops.push(InboundDropEvent::Hover { x, y });
         unsafe { *effect &= DROPEFFECT_COPY };
     } else {
@@ -374,8 +516,15 @@ unsafe extern "system" fn dt_drag_enter(this: *mut Win32DropTarget, data_obj: Pt
     }
     S_OK
 }
-unsafe extern "system" fn dt_drag_over(this: *mut Win32DropTarget, _keys: u32, pt: PointL, effect: *mut u32) -> i32 {
-    if this.is_null() || effect.is_null() { return E_POINTER; }
+unsafe extern "system" fn dt_drag_over(
+    this: *mut Win32DropTarget,
+    _keys: u32,
+    pt: PointL,
+    effect: *mut u32,
+) -> i32 {
+    if this.is_null() || effect.is_null() {
+        return E_POINTER;
+    }
     let dt = unsafe { &mut *this };
     if dt.detached.load(Ordering::Acquire) || dt.state.is_null() {
         unsafe { *effect = DROPEFFECT_NONE };
@@ -383,7 +532,9 @@ unsafe extern "system" fn dt_drag_over(this: *mut Win32DropTarget, _keys: u32, p
     }
     if dt.has_files {
         let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
-        unsafe { &mut *dt.state }.file_drops.push(InboundDropEvent::Hover { x, y });
+        unsafe { &mut *dt.state }
+            .file_drops
+            .push(InboundDropEvent::Hover { x, y });
         unsafe { *effect &= DROPEFFECT_COPY };
     } else {
         unsafe { *effect = DROPEFFECT_NONE };
@@ -391,15 +542,30 @@ unsafe extern "system" fn dt_drag_over(this: *mut Win32DropTarget, _keys: u32, p
     S_OK
 }
 unsafe extern "system" fn dt_drag_leave(this: *mut Win32DropTarget) -> i32 {
-    if this.is_null() { return E_POINTER; }
+    if this.is_null() {
+        return E_POINTER;
+    }
     let dt = unsafe { &mut *this };
-    if !dt.detached.load(Ordering::Acquire) && !dt.state.is_null() && std::mem::take(&mut dt.has_files) {
-        unsafe { &mut *dt.state }.file_drops.push(InboundDropEvent::Leave);
+    if !dt.detached.load(Ordering::Acquire)
+        && !dt.state.is_null()
+        && std::mem::take(&mut dt.has_files)
+    {
+        unsafe { &mut *dt.state }
+            .file_drops
+            .push(InboundDropEvent::Leave);
     }
     S_OK
 }
-unsafe extern "system" fn dt_drop(this: *mut Win32DropTarget, data_obj: Ptr, _keys: u32, pt: PointL, effect: *mut u32) -> i32 {
-    if this.is_null() || effect.is_null() { return E_POINTER; }
+unsafe extern "system" fn dt_drop(
+    this: *mut Win32DropTarget,
+    data_obj: Ptr,
+    _keys: u32,
+    pt: PointL,
+    effect: *mut u32,
+) -> i32 {
+    if this.is_null() || effect.is_null() {
+        return E_POINTER;
+    }
     let dt = unsafe { &mut *this };
     if dt.detached.load(Ordering::Acquire) || dt.state.is_null() {
         unsafe { *effect = DROPEFFECT_NONE };
@@ -407,12 +573,20 @@ unsafe extern "system" fn dt_drop(this: *mut Win32DropTarget, data_obj: Ptr, _ke
     }
     dt.has_files = false;
     let fmt = hdrop_format_etc();
-    let mut medium = StgMedium { tymed: 0, data: null_mut(), p_unk_for_release: null_mut() };
+    let mut medium = StgMedium {
+        tymed: 0,
+        data: null_mut(),
+        p_unk_for_release: null_mut(),
+    };
     let mut paths = Vec::new();
     if !data_obj.is_null() {
         let hr = unsafe {
             let obj = &*data_obj.cast::<IDataObjectRaw>();
-            if obj.vtbl.is_null() { E_UNEXPECTED } else { ((*obj.vtbl).get_data)(data_obj, &fmt, &mut medium) }
+            if obj.vtbl.is_null() {
+                E_UNEXPECTED
+            } else {
+                ((*obj.vtbl).get_data)(data_obj, &fmt, &mut medium)
+            }
         };
         if hr == S_OK && medium.tymed == TYMED_HGLOBAL && !medium.data.is_null() {
             paths = unsafe { query_hdrop_paths(medium.data) };
@@ -425,7 +599,8 @@ unsafe extern "system" fn dt_drop(this: *mut Win32DropTarget, data_obj: Ptr, _ke
     if !paths.is_empty() {
         let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
         st.file_drops.push(InboundDropEvent::Hover { x, y });
-        st.file_drops.push(InboundDropEvent::Drop(DropData::Files(paths)));
+        st.file_drops
+            .push(InboundDropEvent::Drop(DropData::Files(paths)));
         unsafe { *effect &= DROPEFFECT_COPY };
     } else {
         st.file_drops.push(InboundDropEvent::Leave);
@@ -445,16 +620,68 @@ static DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
 };
 
 #[derive(Debug)]
+pub(super) struct Win32NamedMutex {
+    handle: Ptr,
+    owned: bool,
+}
+
+unsafe impl Send for Win32NamedMutex {}
+
+impl Win32NamedMutex {
+    pub(super) fn acquire(name: &str, timeout_ms: u32) -> Self {
+        let wide_name = wide(name);
+        let handle = unsafe { CreateMutexW(null(), 0, wide_name.as_ptr()) };
+        if handle.is_null() {
+            return Self {
+                handle: null_mut(),
+                owned: false,
+            };
+        }
+        let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
+        let owned = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+        Self { handle, owned }
+    }
+}
+
+impl Drop for Win32NamedMutex {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                if self.owned {
+                    let _ = ReleaseMutex(self.handle);
+                }
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = null_mut();
+            self.owned = false;
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Win32Wake(Ptr);
 unsafe impl Send for Win32Wake {}
 unsafe impl Sync for Win32Wake {}
 impl Win32Wake {
-    fn new() -> Self { Self(unsafe { CreateEventW(null_mut(), 0, 0, null()) }) }
-    fn raw(&self) -> Ptr { self.0 }
-    pub(super) fn wake(&self) { if !self.0.is_null() { unsafe { SetEvent(self.0) }; } }
+    fn new() -> Self {
+        Self(unsafe { CreateEventW(null_mut(), 0, 0, null()) })
+    }
+    fn raw(&self) -> Ptr {
+        self.0
+    }
+    pub(super) fn wake(&self) {
+        if !self.0.is_null() {
+            unsafe { SetEvent(self.0) };
+        }
+    }
 }
 impl Drop for Win32Wake {
-    fn drop(&mut self) { if !self.0.is_null() { unsafe { CloseHandle(self.0) }; self.0 = null_mut(); } }
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+            self.0 = null_mut();
+        }
+    }
 }
 
 struct Win32State {
@@ -462,6 +689,7 @@ struct Win32State {
     ime_events: Vec<NativeImeEvent>,
     file_drops: Vec<InboundDropEvent>,
     scale: f64,
+    refresh_hz: f64,
     tracking_mouse: bool,
     captured_mask: u8,
     last_pos: (f32, f32),
@@ -477,62 +705,174 @@ struct Win32State {
     parent: Ptr,
     keys: crate::keys::KeyGate,
     skip_char: bool,
+    last_keydown_vk: Option<u32>,
     ime_composing: bool,
     ime_rect: Option<crate::LogicalRect>,
+    drop_target: *mut Win32DropTarget,
+    drag_drop_registered: bool,
 }
 
 fn pending_char(hwnd: Ptr) -> String {
     let mut m = MSG::default();
-    if unsafe { PeekMessageW(&mut m, hwnd, 0x0102, 0x0102, 0) } == 0 { return String::new(); }
-    char::from_u32((m.wParam & 0xFFFF) as u32).filter(|c| !c.is_control()).map_or_else(String::new, |c| c.to_string())
+    if unsafe { PeekMessageW(&mut m, hwnd, 0x0102, 0x0102, 0) } == 0 {
+        return String::new();
+    }
+    char::from_u32((m.wParam & 0xFFFF) as u32)
+        .filter(|c| !c.is_control())
+        .map_or_else(String::new, |c| c.to_string())
 }
 
 fn admit_key(hwnd: Ptr, st: &mut Win32State, msg: u32, wp: usize, lp: isize) -> bool {
-    let (pressed, key, mods) = (matches!(msg, 0x0100 | 0x0104), win_vk(wp as u32), win_mods());
-    let text = if pressed { pending_char(hwnd) } else { String::new() };
+    let (pressed, key, mods) = (
+        matches!(msg, 0x0100 | 0x0104),
+        win_vk(wp as u32),
+        win_mods(),
+    );
+    let text = if pressed {
+        pending_char(hwnd)
+    } else {
+        String::new()
+    };
     let kept = st.keys.admit(key, &text, mods, pressed);
-    if pressed { st.skip_char = !kept; }
+    if pressed {
+        st.skip_char = !kept;
+    }
     if !kept {
         unsafe { PostMessageW(st.parent, msg, wp, lp) };
-        st.events.push(NativeEvent::KeyPassed { key, mods, pressed, xkb: None });
+        st.events.push(NativeEvent::KeyPassed {
+            key,
+            mods,
+            pressed,
+            xkb: None,
+        });
     }
     kept
 }
 
-fn scale_for_dpi(dpi: u32) -> f64 { (f64::from(dpi) / 96.0).clamp(1.0, 4.0) }
+fn scale_for_dpi(dpi: u32) -> f64 {
+    (f64::from(dpi) / 96.0).clamp(1.0, 4.0)
+}
 
 fn user32_proc(name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
     let h = unsafe { GetModuleHandleW(windows_sys::w!("user32.dll")) };
-    if h.is_null() { None } else { unsafe { GetProcAddress(h, name.as_ptr().cast()) } }
+    if h.is_null() {
+        None
+    } else {
+        unsafe { GetProcAddress(h, name.as_ptr().cast()) }
+    }
 }
 fn dpi_for_window(hwnd: Ptr) -> u32 {
     if let Some(f) = user32_proc(c"GetDpiForWindow") {
         let f: unsafe extern "system" fn(Ptr) -> u32 = unsafe { std::mem::transmute(f) };
         let dpi = unsafe { f(hwnd) };
-        if dpi > 0 { return dpi; }
+        if dpi > 0 {
+            return dpi;
+        }
     }
     let dc = unsafe { GetDC(hwnd) };
-    let dpi = if dc.is_null() { 0 } else { let d = unsafe { GetDeviceCaps(dc, LOGPIXELSX as i32) }; unsafe { ReleaseDC(hwnd, dc) }; d };
+    let dpi = if dc.is_null() {
+        0
+    } else {
+        let d = unsafe { GetDeviceCaps(dc, LOGPIXELSX as i32) };
+        unsafe { ReleaseDC(hwnd, dc) };
+        d
+    };
     if dpi > 0 { dpi as u32 } else { 96 }
 }
-fn adjust_window_rect_for_dpi(rect: *mut RECT, style: u32, menu: i32, ex_style: u32, dpi: u32) -> i32 {
+fn adjust_window_rect_for_dpi(
+    rect: *mut RECT,
+    style: u32,
+    menu: i32,
+    ex_style: u32,
+    dpi: u32,
+) -> i32 {
     if let Some(f) = user32_proc(c"AdjustWindowRectExForDpi") {
-        let f: unsafe extern "system" fn(*mut RECT, u32, i32, u32, u32) -> i32 = unsafe { std::mem::transmute(f) };
+        let f: unsafe extern "system" fn(*mut RECT, u32, i32, u32, u32) -> i32 =
+            unsafe { std::mem::transmute(f) };
         return unsafe { f(rect, style, menu, ex_style, dpi) };
     }
     unsafe { AdjustWindowRectEx(rect, style, menu, ex_style) }
 }
 
 fn outer_bounds(style: u32, ex_style: u32, dpi: u32, width: u32, height: u32) -> RECT {
-    let mut rect = RECT { left: 0, top: 0, right: width.min(i32::MAX as u32) as i32, bottom: height.min(i32::MAX as u32) as i32 };
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: width.min(i32::MAX as u32) as i32,
+        bottom: height.min(i32::MAX as u32) as i32,
+    };
     let _ = adjust_window_rect_for_dpi(&mut rect, style, 0, ex_style, dpi.max(96));
     rect
 }
 fn physical(size: (u32, u32), scale: f64) -> (u32, u32) {
-    ((f64::from(size.0) * scale).round() as u32, (f64::from(size.1) * scale).round() as u32)
+    (
+        (f64::from(size.0) * scale).round() as u32,
+        (f64::from(size.1) * scale).round() as u32,
+    )
 }
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
-fn class_name() -> Vec<u16> { wide(&format!("MorfNativeWindow_{:x}", wnd_proc as *const () as usize)) }
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+static CLASS_USERS: Mutex<usize> = Mutex::new(0);
+
+fn register_window_class(inst: Ptr, cls: &[u16]) -> Result<(), WindowError> {
+    let mut users = CLASS_USERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if *users == 0 {
+        let wc = WNDCLASSW {
+            style: 0x0003,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: inst,
+            lpszClassName: cls.as_ptr(),
+            ..Default::default()
+        };
+        if unsafe { RegisterClassW(&wc) } == 0
+            && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
+        {
+            return Err(WindowError::WindowCreateFailed);
+        }
+    }
+    *users += 1;
+    Ok(())
+}
+
+fn unregister_window_class(inst: Ptr) {
+    let mut users = CLASS_USERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if *users > 0 {
+        *users -= 1;
+        if *users == 0 {
+            let cls = class_name();
+            unsafe { UnregisterClassW(cls.as_ptr(), inst) };
+        }
+    }
+}
+
+fn query_refresh_hz(hwnd: Ptr) -> f64 {
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !mon.is_null() {
+            let mut mi: MONITORINFOEXW = std::mem::zeroed();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(mon, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>()) != 0 {
+                let mut dm: DEVMODEW = std::mem::zeroed();
+                dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                if EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+                    && (20..=1000).contains(&dm.dmDisplayFrequency)
+                {
+                    return f64::from(dm.dmDisplayFrequency);
+                }
+            }
+        }
+    }
+    Dwm::load().composition_refresh_hz().unwrap_or(60.0)
+}
+
+fn class_name() -> Vec<u16> {
+    wide(&format!(
+        "MorfNativeWindow_{:x}",
+        wnd_proc as *const () as usize
+    ))
+}
 fn client_size(hwnd: Ptr) -> (u32, u32) {
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect) };
@@ -541,63 +881,155 @@ fn client_size(hwnd: Ptr) -> (u32, u32) {
 
 struct Dwm(Ptr);
 impl Dwm {
-    fn load() -> Self { Self(unsafe { LoadLibraryExW(wide("dwmapi.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }) }
+    fn load() -> Self {
+        Self(unsafe {
+            LoadLibraryExW(
+                wide("dwmapi.dll").as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        })
+    }
 
     fn composition_refresh_hz(&self) -> Option<f64> {
-        if self.0.is_null() { return None; }
+        if self.0.is_null() {
+            return None;
+        }
         unsafe {
             let f = GetProcAddress(self.0, c"DwmGetCompositionTimingInfo".as_ptr().cast())?;
-            let get_timing: unsafe extern "system" fn(Ptr, *mut DwmTimingInfo) -> i32 = std::mem::transmute(f);
+            let get_timing: unsafe extern "system" fn(Ptr, *mut DwmTimingInfo) -> i32 =
+                std::mem::transmute(f);
             let mut info: DwmTimingInfo = std::mem::zeroed();
             info.cb_size = std::mem::size_of::<DwmTimingInfo>() as u32;
-            if get_timing(null_mut(), &mut info) < 0 { return None; }
+            if get_timing(null_mut(), &mut info) < 0 {
+                return None;
+            }
             let num = info.rate_refresh_num;
             let den = info.rate_refresh_den;
-            if den == 0 { return None; }
+            if den == 0 {
+                return None;
+            }
             let hz = f64::from(num) / f64::from(den);
             (hz.is_finite() && (20.0..=1000.0).contains(&hz)).then_some(hz)
         }
     }
 
+    fn apply_dark_titlebar(&self, hwnd: Ptr) {
+        if self.0.is_null() {
+            return;
+        }
+        let (major, build) = windows_os_version();
+        let Some(attr) = win32_dark_mode_attr(major, build) else {
+            return;
+        };
+        unsafe {
+            let Some(f) = GetProcAddress(self.0, c"DwmSetWindowAttribute".as_ptr().cast()) else {
+                return;
+            };
+            let set_attr: unsafe extern "system" fn(Ptr, u32, *const u32, u32) -> i32 =
+                std::mem::transmute(f);
+            let enabled: u32 = 1;
+            let _ = set_attr(hwnd, attr, &enabled, 4);
+        }
+    }
+
     fn apply(&self, hwnd: Ptr, requested: crate::Backdrop) -> crate::Backdrop {
         use crate::Backdrop::{Frosted, Opaque, Translucent};
-        if self.0.is_null() { return Opaque; }
+        if self.0.is_null() {
+            return Opaque;
+        }
         let (major, build) = windows_os_version();
-        let can_system_backdrop = win32_supports_system_backdrop(major, build);
+        if !win32_supports_system_backdrop(major, build) {
+            return Opaque;
+        }
         unsafe {
-            let Some(extend) = GetProcAddress(self.0, c"DwmExtendFrameIntoClientArea".as_ptr().cast()) else { return Opaque; };
-            let extend: unsafe extern "system" fn(Ptr, *const Margins) -> i32 = std::mem::transmute(extend);
-            let set_attr = if can_system_backdrop {
-                GetProcAddress(self.0, c"DwmSetWindowAttribute".as_ptr().cast())
-                    .map(|f| std::mem::transmute::<_, unsafe extern "system" fn(Ptr, u32, *const u32, u32) -> i32>(f))
-            } else {
-                None
+            let Some(extend) =
+                GetProcAddress(self.0, c"DwmExtendFrameIntoClientArea".as_ptr().cast())
+            else {
+                return Opaque;
             };
+            let extend: unsafe extern "system" fn(Ptr, *const Margins) -> i32 =
+                std::mem::transmute(extend);
+            let set_attr =
+                GetProcAddress(self.0, c"DwmSetWindowAttribute".as_ptr().cast()).map(|f| {
+                    std::mem::transmute::<
+                        _,
+                        unsafe extern "system" fn(Ptr, u32, *const u32, u32) -> i32,
+                    >(f)
+                });
             // Only touch DWMWA_SYSTEMBACKDROP_TYPE (attr 38) on Windows 11 22H2 (build 22621+).
-            if requested != Frosted && let Some(sa) = set_attr { let _ = sa(hwnd, 38, &1, 4); }
+            if requested != Frosted
+                && let Some(sa) = set_attr
+            {
+                let _ = sa(hwnd, 38, &1, 4);
+            }
             if requested == Opaque {
-                let _ = extend(hwnd, &Margins { left: 0, right: 0, top: 0, bottom: 0 });
+                let _ = extend(
+                    hwnd,
+                    &Margins {
+                        left: 0,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                    },
+                );
                 return Opaque;
             }
-            if extend(hwnd, &Margins { left: -1, right: -1, top: -1, bottom: -1 }) < 0 { return Opaque; }
-            if requested == Frosted && let Some(sa) = set_attr && sa(hwnd, 38, &3, 4) >= 0 { return Frosted; }
+            if extend(
+                hwnd,
+                &Margins {
+                    left: -1,
+                    right: -1,
+                    top: -1,
+                    bottom: -1,
+                },
+            ) < 0
+            {
+                return Opaque;
+            }
+            if requested == Frosted
+                && let Some(sa) = set_attr
+                && sa(hwnd, 38, &3, 4) >= 0
+            {
+                return Frosted;
+            }
         }
         Translucent
     }
 }
-impl Drop for Dwm { fn drop(&mut self) { if !self.0.is_null() { unsafe { FreeLibrary(self.0) }; } } }
+impl Drop for Dwm {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { FreeLibrary(self.0) };
+        }
+    }
+}
 
 fn win_mods() -> NativeMods {
     let down = |vk: i32| (unsafe { GetKeyState(vk) } as u16 & 0x8000) != 0;
-    NativeMods { shift: down(0x10), ctrl: down(0x11), alt: down(0x12), meta: down(0x5B) || down(0x5C) }
+    NativeMods {
+        shift: down(0x10),
+        ctrl: down(0x11),
+        alt: down(0x12),
+        meta: down(0x5B) || down(0x5C),
+    }
 }
 fn win_vk(vk: u32) -> NativeKey {
     match vk {
-        0x08 => NativeKey::Backspace, 0x09 => NativeKey::Tab, 0x0D => NativeKey::Enter,
-        0x1B => NativeKey::Escape, 0x20 => NativeKey::Space, 0x21 => NativeKey::PageUp,
-        0x22 => NativeKey::PageDown, 0x23 => NativeKey::End, 0x24 => NativeKey::Home,
-        0x25 => NativeKey::Left, 0x26 => NativeKey::Up, 0x27 => NativeKey::Right,
-        0x28 => NativeKey::Down, 0x2E => NativeKey::Delete,
+        0x08 => NativeKey::Backspace,
+        0x09 => NativeKey::Tab,
+        0x0D => NativeKey::Enter,
+        0x1B => NativeKey::Escape,
+        0x20 => NativeKey::Space,
+        0x21 => NativeKey::PageUp,
+        0x22 => NativeKey::PageDown,
+        0x23 => NativeKey::End,
+        0x24 => NativeKey::Home,
+        0x25 => NativeKey::Left,
+        0x26 => NativeKey::Up,
+        0x27 => NativeKey::Right,
+        0x28 => NativeKey::Down,
+        0x2E => NativeKey::Delete,
         0x30..=0x39 | 0x41..=0x5A => NativeKey::Char((vk as u8 as char).to_ascii_lowercase()),
         _ => NativeKey::Unknown(vk),
     }
@@ -605,22 +1037,61 @@ fn win_vk(vk: u32) -> NativeKey {
 
 unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) -> isize {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
-    if ptr.is_null() { return unsafe { DefWindowProcW(hwnd, msg, wp, lp) }; }
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
     let (x, y) = ((lp as i16) as f32, ((lp >> 16) as i16) as f32);
     match msg {
+        0x0002 => unsafe {
+            let st = &mut *ptr;
+            if !st.drop_target.is_null() {
+                (*st.drop_target).detached.store(true, Ordering::Release);
+                (*st.drop_target).state = null_mut();
+                st.drop_target = null_mut();
+            }
+            if st.drag_drop_registered {
+                st.drag_drop_registered = false;
+                if let Some(ole) = ole32() {
+                    let _ = (ole.revoke_drag_drop)(hwnd);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        },
         0x0005 if wp != 1 => {
-            let (w, h) = client_size(hwnd);
-            let st = unsafe { &mut *ptr };
-            st.configured_size = (w, h);
-            st.events.push(NativeEvent::Resize(w, h));
+            let mut rect = RECT::default();
+            unsafe { GetClientRect(hwnd, &mut rect) };
+            if rect.right > 0 && rect.bottom > 0 {
+                let (w, h) = (rect.right as u32, rect.bottom as u32);
+                let st = unsafe { &mut *ptr };
+                st.configured_size = (w, h);
+                st.events.push(NativeEvent::Resize(w, h));
+            }
             0
         }
-        0x0020 if lp & 0xFFFF == 1 => { unsafe { SetCursor((*ptr).cursor) }; 1 }
+        0x007E => {
+            unsafe { (*ptr).refresh_hz = query_refresh_hz(hwnd) };
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        0x0020 if lp & 0xFFFF == 1 => {
+            unsafe { SetCursor((*ptr).cursor) };
+            1
+        }
+        0x0021 => MA_ACTIVATE,
+        0x0087 => {
+            let st = unsafe { &*ptr };
+            win32_dlg_code(st.parent.is_null(), st.keys.wants_any_key())
+        }
         0x0024 => {
             let st = unsafe { &*ptr };
             if let Some(min) = st.min_logical {
                 let (w, h) = physical(min, st.scale);
-                let bounds = outer_bounds(st.style, st.ex_style, (st.scale * 96.0).round() as u32, w, h);
+                let bounds = outer_bounds(
+                    st.style,
+                    st.ex_style,
+                    (st.scale * 96.0).round() as u32,
+                    w,
+                    h,
+                );
                 let info = unsafe { &mut *(lp as *mut MINMAXINFO) };
                 info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(bounds.right - bounds.left);
                 info.ptMinTrackSize.y = info.ptMinTrackSize.y.max(bounds.bottom - bounds.top);
@@ -634,15 +1105,34 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             DefWindowProcW(hwnd, msg, wp, lp)
         },
         0x02E0 | 0x02E3 => {
-            let scale = scale_for_dpi(if msg == 0x02E0 { (wp & 0xFFFF) as u32 } else { dpi_for_window(hwnd) });
+            let scale = scale_for_dpi(if msg == 0x02E0 {
+                (wp & 0xFFFF) as u32
+            } else {
+                dpi_for_window(hwnd)
+            });
+            let hz = query_refresh_hz(hwnd);
             let top_level = {
                 let st = unsafe { &mut *ptr };
-                if st.scale != scale { st.scale = scale; st.events.push(NativeEvent::ScaleChanged(scale)); }
+                st.refresh_hz = hz;
+                if st.scale != scale {
+                    st.scale = scale;
+                    st.events.push(NativeEvent::ScaleChanged(scale));
+                }
                 st.style & 0x4000_0000 == 0
             };
             if msg == 0x02E0 && top_level && lp != 0 {
                 let rc = unsafe { &*(lp as *const RECT) };
-                unsafe { SetWindowPos(hwnd, null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, 0x0014) };
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        rc.left,
+                        rc.top,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        0x0014,
+                    )
+                };
             }
             0
         }
@@ -650,90 +1140,199 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let need_track = {
                 let st = unsafe { &mut *ptr };
                 st.last_pos = (x, y);
-                if !st.tracking_mouse { st.tracking_mouse = true; true } else { false }
+                if !st.tracking_mouse {
+                    st.tracking_mouse = true;
+                    true
+                } else {
+                    false
+                }
             };
             if need_track {
-                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: 2, hwndTrack: hwnd, dwHoverTime: 0 };
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: 2,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
                 unsafe { TrackMouseEvent(&mut tme) };
                 unsafe { &mut *ptr }.events.push(NativeEvent::PointerEnter);
             }
             let mods = win_mods();
-            unsafe { &mut *ptr }.events.push(NativeEvent::PointerMove(x, y, mods));
+            unsafe { &mut *ptr }
+                .events
+                .push(NativeEvent::PointerMove(x, y, mods));
             0
         }
-        0x02A3 => { { let st = unsafe { &mut *ptr }; st.tracking_mouse = false; st.events.push(NativeEvent::PointerLeave); } 0 }
-        0x0215 => { unsafe { &mut *ptr }.captured_mask = 0; 0 }
+        0x02A3 => {
+            {
+                let st = unsafe { &mut *ptr };
+                st.tracking_mouse = false;
+                st.events.push(NativeEvent::PointerLeave);
+            }
+            0
+        }
+        0x0215 => {
+            unsafe { &mut *ptr }.captured_mask = 0;
+            0
+        }
         0x0201 | 0x0204 | 0x0207 => {
-            let (btn, bit) = match msg { 0x0201 => (1u8, 1u8), 0x0204 => (3, 2), _ => (2, 4) };
+            let (btn, bit) = match msg {
+                0x0201 => (1u8, 1u8),
+                0x0204 => (3, 2),
+                _ => (2, 4),
+            };
             let ts = unsafe { GetMessageTime() as u32 };
-            let need_cap = {
+            let (need_cap, need_focus) = {
                 let st = unsafe { &mut *ptr };
                 st.last_pos = (x, y);
                 st.last_input_time = ts;
                 let was_zero = st.captured_mask == 0;
                 st.captured_mask |= bit;
-                was_zero
+                let want_focus = msg == 0x0201 && (st.parent.is_null() || st.keys.wants_any_key());
+                (was_zero, want_focus)
             };
-            if need_cap { unsafe { SetCapture(hwnd) }; }
+            if need_focus && unsafe { GetFocus() } != hwnd {
+                let _ = unsafe { SetFocus(hwnd) };
+            }
+            if need_cap {
+                unsafe { SetCapture(hwnd) };
+            }
             let mods = win_mods();
-            unsafe { &mut *ptr }.events.push(NativeEvent::PointerDown(btn, x, y, mods));
+            unsafe { &mut *ptr }
+                .events
+                .push(NativeEvent::PointerDown(btn, x, y, mods));
             0
         }
         0x0202 | 0x0205 | 0x0208 => {
-            let (btn, bit) = match msg { 0x0202 => (1u8, 1u8), 0x0205 => (3, 2), _ => (2, 4) };
+            let (btn, bit) = match msg {
+                0x0202 => (1u8, 1u8),
+                0x0205 => (3, 2),
+                _ => (2, 4),
+            };
             let ts = unsafe { GetMessageTime() as u32 };
             let need_rel = {
                 let st = unsafe { &mut *ptr };
                 st.last_pos = (x, y);
                 st.last_input_time = ts;
-                if msg == 0x0202 { st.lbutton_up_seq = st.lbutton_up_seq.wrapping_add(1); }
+                if msg == 0x0202 {
+                    st.lbutton_up_seq = st.lbutton_up_seq.wrapping_add(1);
+                }
                 let had_cap = st.captured_mask != 0;
                 st.captured_mask &= !bit;
                 had_cap && st.captured_mask == 0
             };
-            if need_rel { unsafe { ReleaseCapture() }; }
+            if need_rel {
+                unsafe { ReleaseCapture() };
+            }
             let mods = win_mods();
-            unsafe { &mut *ptr }.events.push(NativeEvent::PointerUp(btn, x, y, mods));
+            unsafe { &mut *ptr }
+                .events
+                .push(NativeEvent::PointerUp(btn, x, y, mods));
             0
         }
-        0x020A => { let mods = win_mods(); unsafe { &mut *ptr }.events.push(NativeEvent::Wheel(0.0, f32::from((wp >> 16) as i16) / 120.0, mods)); 0 }
-        0x020E => { let mods = win_mods(); unsafe { &mut *ptr }.events.push(NativeEvent::Wheel(f32::from((wp >> 16) as i16) / 120.0, 0.0, mods)); 0 }
+        0x020A => {
+            let mods = win_mods();
+            unsafe { &mut *ptr }.events.push(NativeEvent::Wheel(
+                0.0,
+                f32::from((wp >> 16) as i16) / 120.0,
+                mods,
+            ));
+            0
+        }
+        0x020E => {
+            let mods = win_mods();
+            unsafe { &mut *ptr }.events.push(NativeEvent::Wheel(
+                f32::from((wp >> 16) as i16) / 120.0,
+                0.0,
+                mods,
+            ));
+            0
+        }
         0x0100 | 0x0104 => {
             let st = unsafe { &mut *ptr };
             st.last_input_time = unsafe { GetMessageTime() as u32 };
-            if !admit_key(hwnd, st, msg, wp, lp) { return 0; }
-            st.events.push(NativeEvent::KeyDown { key: win_vk(wp as u32), text: String::new(), mods: win_mods() });
-            if msg == 0x0104 { unsafe { DefWindowProcW(hwnd, msg, wp, lp) } } else { 0 }
+            let vk = wp as u32;
+            if is_win_modifier_vk(vk) {
+                st.events.push(NativeEvent::KeyDown {
+                    key: NativeKey::Unknown(vk),
+                    text: String::new(),
+                    mods: win_mods(),
+                });
+                return if msg == 0x0104 {
+                    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+                } else {
+                    0
+                };
+            }
+            if !admit_key(hwnd, st, msg, wp, lp) {
+                return 0;
+            }
+            st.last_keydown_vk = Some(vk);
+            st.events.push(NativeEvent::KeyDown {
+                key: win_vk(vk),
+                text: String::new(),
+                mods: win_mods(),
+            });
+            if msg == 0x0104 {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            } else {
+                0
+            }
         }
         0x0102 => {
             let code = (wp & 0xFFFF) as u16;
             let st = unsafe { &mut *ptr };
-            if std::mem::take(&mut st.skip_char) { return 0; }
+            if std::mem::take(&mut st.skip_char) {
+                return 0;
+            }
             let ch_opt = if (0xD800..=0xDBFF).contains(&code) {
                 st.high_surrogate = Some(code);
                 None
             } else if (0xDC00..=0xDFFF).contains(&code) {
-                st.high_surrogate.take().and_then(|hi| String::from_utf16(&[hi, code]).ok()).and_then(|s| s.chars().next())
+                st.high_surrogate
+                    .take()
+                    .and_then(|hi| String::from_utf16(&[hi, code]).ok())
+                    .and_then(|s| s.chars().next())
             } else {
                 st.high_surrogate = None;
                 char::from_u32(u32::from(code))
             };
-            if let Some(ch) = ch_opt && !ch.is_control() {
+            if let Some(ch) = ch_opt {
                 let mods = win_mods();
-                if let Some(NativeEvent::KeyDown { text, .. }) = st.events.last_mut() && text.is_empty() {
-                    text.push(ch);
-                } else {
-                    st.events.push(NativeEvent::KeyDown { key: NativeKey::Char(ch), text: ch.to_string(), mods });
-                }
+                win32_apply_char(&mut st.events, &mut st.last_keydown_vk, ch, mods);
             }
             0
         }
         0x0101 | 0x0105 => {
             let st = unsafe { &mut *ptr };
             st.last_input_time = unsafe { GetMessageTime() as u32 };
-            if !admit_key(hwnd, st, msg, wp, lp) { return 0; }
-            st.events.push(NativeEvent::KeyUp { key: win_vk(wp as u32), mods: win_mods() });
-            if msg == 0x0105 { unsafe { DefWindowProcW(hwnd, msg, wp, lp) } } else { 0 }
+            let vk = wp as u32;
+            if is_win_modifier_vk(vk) {
+                st.events.push(NativeEvent::KeyUp {
+                    key: NativeKey::Unknown(vk),
+                    mods: win_mods(),
+                });
+                return if msg == 0x0105 {
+                    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+                } else {
+                    0
+                };
+            }
+            if st.last_keydown_vk == Some(vk) {
+                st.last_keydown_vk = None;
+            }
+            if !admit_key(hwnd, st, msg, wp, lp) {
+                return 0;
+            }
+            st.events.push(NativeEvent::KeyUp {
+                key: win_vk(vk),
+                mods: win_mods(),
+            });
+            if msg == 0x0105 {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            } else {
+                0
+            }
         }
         WM_IME_STARTCOMPOSITION => {
             let (rect, scale) = {
@@ -741,19 +1340,28 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 st.ime_composing = true;
                 (st.ime_rect, st.scale)
             };
-            if let Some(r) = rect { update_imm_position(hwnd, r, scale); }
+            if let Some(r) = rect {
+                update_imm_position(hwnd, r, scale);
+            }
             0
         }
         WM_IME_COMPOSITION => {
             let flags = lp as u32;
             let mut consumed_result = false;
-            if (flags & GCS_RESULTSTR) != 0 && let Some(committed) = read_imm_string(hwnd, GCS_RESULTSTR) && !committed.is_empty() {
+            if (flags & GCS_RESULTSTR) != 0
+                && let Some(committed) = read_imm_string(hwnd, GCS_RESULTSTR)
+                && !committed.is_empty()
+            {
                 let st = unsafe { &mut *ptr };
-                if st.ime_composing { st.ime_events.push(NativeImeEvent::Clear); }
+                if st.ime_composing {
+                    st.ime_events.push(NativeImeEvent::Clear);
+                }
                 st.ime_events.push(NativeImeEvent::Commit(committed));
                 consumed_result = true;
             }
-            if (flags & GCS_COMPSTR) != 0 && let Some(preedit) = read_imm_string(hwnd, GCS_COMPSTR) {
+            if (flags & GCS_COMPSTR) != 0
+                && let Some(preedit) = read_imm_string(hwnd, GCS_COMPSTR)
+            {
                 let st = unsafe { &mut *ptr };
                 if preedit.is_empty() {
                     st.ime_events.push(NativeImeEvent::Clear);
@@ -762,7 +1370,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                     st.ime_events.push(NativeImeEvent::Preedit(preedit));
                 }
             }
-            if consumed_result { 0 } else { unsafe { DefWindowProcW(hwnd, msg, wp, lp) } }
+            if consumed_result {
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
         }
         WM_IME_ENDCOMPOSITION => {
             let st = unsafe { &mut *ptr };
@@ -771,17 +1383,28 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
-        0x0007 => { unsafe { &mut *ptr }.events.push(NativeEvent::FocusChanged(true)); 0 }
+        0x0007 => {
+            unsafe { &mut *ptr }
+                .events
+                .push(NativeEvent::FocusChanged(true));
+            0
+        }
         0x0008 => {
             let st = unsafe { &mut *ptr };
             st.high_surrogate = None;
-            if std::mem::take(&mut st.ime_composing) { st.ime_events.push(NativeImeEvent::Clear); }
+            st.last_keydown_vk = None;
+            if std::mem::take(&mut st.ime_composing) {
+                st.ime_events.push(NativeImeEvent::Clear);
+            }
             st.events.push(NativeEvent::FocusChanged(false));
             0
         }
         0x000F => {
             let mut ps = PAINTSTRUCT::default();
-            unsafe { BeginPaint(hwnd, &mut ps); EndPaint(hwnd, &ps); }
+            unsafe {
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+            }
             unsafe { &mut *ptr }.events.push(NativeEvent::Expose);
             0
         }
@@ -793,12 +1416,21 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             unsafe { DragFinish(hdrop) };
             if !paths.is_empty() {
                 let st = unsafe { &mut *ptr };
-                st.file_drops.push(InboundDropEvent::Hover { x: pt.x as f32, y: pt.y as f32 });
-                st.file_drops.push(InboundDropEvent::Drop(DropData::Files(paths)));
+                st.file_drops.push(InboundDropEvent::Hover {
+                    x: pt.x as f32,
+                    y: pt.y as f32,
+                });
+                st.file_drops
+                    .push(InboundDropEvent::Drop(DropData::Files(paths)));
             }
             0
         }
-        0x0010 => { unsafe { &mut *ptr }.events.push(NativeEvent::CloseRequested); 0 }
+        0x0010 => {
+            unsafe { &mut *ptr }
+                .events
+                .push(NativeEvent::CloseRequested);
+            0
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
@@ -815,26 +1447,39 @@ pub(super) struct Win32Window {
     granted_backdrop: crate::Backdrop,
     drop_target: *mut Win32DropTarget,
     ole_inited: bool,
+    class_registered: bool,
 }
 
 impl std::fmt::Debug for Win32Window {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Win32Window").field("hwnd", &self.hwnd).finish()
+        f.debug_struct("Win32Window")
+            .field("hwnd", &self.hwnd)
+            .finish()
     }
 }
 
 impl Win32Window {
-    pub(super) fn open_with_options(parent: usize, w: u32, h: u32, title: &str, options: &super::WindowOpenOptions) -> Result<Self, WindowError> {
+    pub(super) fn open_with_options(
+        parent: usize,
+        w: u32,
+        h: u32,
+        title: &str,
+        options: &super::WindowOpenOptions,
+    ) -> Result<Self, WindowError> {
         let cls = class_name();
         let mut inst: Ptr = null_mut();
-        if unsafe { GetModuleHandleExW(0x0000_0004 | 0x0000_0002, wnd_proc as *const () as *const u16, &mut inst) } == 0 {
-            inst = unsafe { GetModuleHandleW(null()) };
+        if unsafe {
+            GetModuleHandleExW(
+                0x0000_0004 | 0x0000_0002,
+                wnd_proc as *const () as *const u16,
+                &mut inst,
+            )
+        } == 0
+            || inst.is_null()
+        {
+            return Err(WindowError::WindowCreateFailed);
         }
-        static REG: Once = Once::new();
-        REG.call_once(|| {
-            let wc = WNDCLASSW { style: 0x0003, lpfnWndProc: Some(wnd_proc), hInstance: inst, lpszClassName: cls.as_ptr(), ..Default::default() };
-            unsafe { RegisterClassW(&wc) };
-        });
+        register_window_class(inst, &cls)?;
         let ttl: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
         let is_dock = parent == 0 && options.dock.is_some();
         let (style, ex_style) = if is_dock {
@@ -844,19 +1489,60 @@ impl Win32Window {
         } else {
             (0x00CF_0000, 0)
         };
-        let hwnd = unsafe { CreateWindowExW(ex_style, cls.as_ptr(), ttl.as_ptr(), style, 0, 0, w as i32, h as i32, parent as Ptr, null_mut(), inst, null_mut()) };
-        if hwnd.is_null() { return Err(WindowError::WindowCreateFailed); }
-        let mut window = Self::from_hwnd(hwnd, inst, parent as Ptr, (style & !WS_VISIBLE, ex_style), None, Arc::new(Win32Wake::new()));
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                cls.as_ptr(),
+                ttl.as_ptr(),
+                style,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                parent as Ptr,
+                null_mut(),
+                inst,
+                null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            unregister_window_class(inst);
+            return Err(WindowError::WindowCreateFailed);
+        }
+        let mut window = Self::from_hwnd(
+            hwnd,
+            inst,
+            parent as Ptr,
+            (style & !WS_VISIBLE, ex_style),
+            None,
+            Arc::new(Win32Wake::new()),
+        );
         if is_dock && let Some(opts) = &options.dock {
-            window.dock_options = Some(crate::shell::DockOptions::new(opts.edge, opts.thickness_px, opts.output.clone()));
-            let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: 0x0400 + 42, ..Default::default() };
+            window.dock_options = Some(crate::shell::DockOptions::new(
+                opts.edge,
+                opts.thickness_px,
+                opts.output.clone(),
+            ));
+            let mut abd = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                hWnd: hwnd,
+                uCallbackMessage: 0x0400 + 42,
+                ..Default::default()
+            };
             window.dock_reserved = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } != 0;
             let _ = window.apply_appbar();
         } else if parent == 0 {
             window.resize(w, h);
         }
-        if parent == 0 && options.backdrop != crate::Backdrop::Opaque { let _ = window.set_backdrop(options.backdrop); }
-        unsafe { ShowWindow(hwnd, 5); }
+        if parent == 0 {
+            Dwm::load().apply_dark_titlebar(hwnd);
+            if options.backdrop != crate::Backdrop::Opaque {
+                let _ = window.set_backdrop(options.backdrop);
+            }
+        }
+        unsafe {
+            ShowWindow(hwnd, if parent != 0 { 4 } else { 5 });
+        }
         Ok(window)
     }
 
@@ -867,13 +1553,34 @@ impl Win32Window {
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
-                (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom)
-            } else { (0, 0, 1920, 1080) }
+                (
+                    mi.rcMonitor.left,
+                    mi.rcMonitor.top,
+                    mi.rcMonitor.right,
+                    mi.rcMonitor.bottom,
+                )
+            } else {
+                (0, 0, 1920, 1080)
+            }
         };
-        let (u_edge, (mut rl, mut rt, mut rr, mut rb)) = super::dock::win32_appbar_edge_and_rect(opts.edge, opts.thickness_px, mon_rect);
+        let (u_edge, (mut rl, mut rt, mut rr, mut rb)) =
+            super::dock::win32_appbar_edge_and_rect(opts.edge, opts.thickness_px, mon_rect);
         if self.dock_reserved {
-            let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uEdge: u_edge, rc: RECT { left: rl, top: rt, right: rr, bottom: rb }, ..Default::default() };
-            unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut abd); }
+            let mut abd = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                hWnd: self.hwnd,
+                uEdge: u_edge,
+                rc: RECT {
+                    left: rl,
+                    top: rt,
+                    right: rr,
+                    bottom: rb,
+                },
+                ..Default::default()
+            };
+            unsafe {
+                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            }
             let thick = super::dock::clamp_dock_thickness(opts.thickness_px) as i32;
             match opts.edge {
                 crate::shell::DockEdge::Left => abd.rc.right = abd.rc.left.saturating_add(thick),
@@ -881,40 +1588,84 @@ impl Win32Window {
                 crate::shell::DockEdge::Top => abd.rc.bottom = abd.rc.top.saturating_add(thick),
                 crate::shell::DockEdge::Bottom => abd.rc.top = abd.rc.bottom.saturating_sub(thick),
             }
-            unsafe { SHAppBarMessage(ABM_SETPOS, &mut abd); }
+            unsafe {
+                SHAppBarMessage(ABM_SETPOS, &mut abd);
+            }
             (rl, rt, rr, rb) = (abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom);
         }
         let (pw, ph) = (rr.saturating_sub(rl).max(1), rb.saturating_sub(rt).max(1));
-        unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, rl, rt, pw, ph, SWP_NOACTIVATE); }
+        unsafe {
+            SetWindowPos(self.hwnd, HWND_TOPMOST, rl, rt, pw, ph, SWP_NOACTIVATE);
+        }
         Some((pw as u32, ph as u32))
     }
 
-    pub(super) fn granted_backdrop(&self) -> crate::Backdrop { self.granted_backdrop }
-    pub(super) fn set_backdrop(&mut self, requested: crate::Backdrop) -> crate::Backdrop {
-        let is_top_level = (unsafe { (*self.state).style } & 0x4000_0000) == 0;
-        self.granted_backdrop = if is_top_level { Dwm::load().apply(self.hwnd, requested) } else { crate::Backdrop::Opaque };
+    pub(super) fn granted_backdrop(&self) -> crate::Backdrop {
         self.granted_backdrop
     }
-    pub(super) fn is_dock_reserved(&self) -> bool { self.dock_reserved }
-    pub(super) fn dock_edge(&self) -> Option<crate::shell::DockEdge> { self.dock_options.as_ref().map(|d| d.edge) }
+    pub(super) fn set_backdrop(&mut self, requested: crate::Backdrop) -> crate::Backdrop {
+        let is_top_level = (unsafe { (*self.state).style } & 0x4000_0000) == 0;
+        self.granted_backdrop = if is_top_level {
+            Dwm::load().apply(self.hwnd, requested)
+        } else {
+            crate::Backdrop::Opaque
+        };
+        self.granted_backdrop
+    }
+    pub(super) fn is_dock_reserved(&self) -> bool {
+        self.dock_reserved
+    }
+    pub(super) fn dock_edge(&self) -> Option<crate::shell::DockEdge> {
+        self.dock_options.as_ref().map(|d| d.edge)
+    }
     pub(super) fn set_dock_thickness(&mut self, thickness_px: u32) -> Option<(u32, u32)> {
         let opts = self.dock_options.as_mut()?;
         opts.thickness_px = super::dock::clamp_dock_thickness(thickness_px);
         self.apply_appbar()
     }
 
-    fn from_hwnd(hwnd: Ptr, hinstance: Ptr, parent: Ptr, (style, ex_style): (u32, u32), min_logical: Option<(u32, u32)>, wake: Arc<Win32Wake>) -> Self {
+    fn from_hwnd(
+        hwnd: Ptr,
+        hinstance: Ptr,
+        parent: Ptr,
+        (style, ex_style): (u32, u32),
+        min_logical: Option<(u32, u32)>,
+        wake: Arc<Win32Wake>,
+    ) -> Self {
         let scale = scale_for_dpi(dpi_for_window(hwnd));
+        let refresh_hz = query_refresh_hz(hwnd);
         let initial = client_size(hwnd);
         let cursor = unsafe { LoadCursorW(null_mut(), 32512 as *const u16) };
         let state = Box::into_raw(Box::new(Win32State {
-            events: Vec::new(), ime_events: Vec::new(), file_drops: Vec::new(), scale,
-            tracking_mouse: false, captured_mask: 0, last_pos: (0.0, 0.0), last_input_time: 0, lbutton_up_seq: 0,
-            high_surrogate: None, cursor, alive: true, style, ex_style, configured_size: initial, min_logical,
-            parent, keys: crate::keys::KeyGate::default(), skip_char: false,
-            ime_composing: false, ime_rect: None,
+            events: Vec::new(),
+            ime_events: Vec::new(),
+            file_drops: Vec::new(),
+            scale,
+            refresh_hz,
+            tracking_mouse: false,
+            captured_mask: 0,
+            last_pos: (0.0, 0.0),
+            last_input_time: 0,
+            lbutton_up_seq: 0,
+            high_surrogate: None,
+            cursor,
+            alive: true,
+            style,
+            ex_style,
+            configured_size: initial,
+            min_logical,
+            parent,
+            keys: crate::keys::KeyGate::default(),
+            skip_char: false,
+            last_keydown_vk: None,
+            ime_composing: false,
+            ime_rect: None,
+            drop_target: null_mut(),
+            drag_drop_registered: false,
         }));
-        unsafe { SetWindowLongPtrW(hwnd, -21, state as isize); }
+        unsafe {
+            SetWindowLongPtrW(hwnd, -21, state as isize);
+        }
 
         // Prefer OLE IDropTarget for modern Enter/Hover/Leave/Drop semantics; fall back to WM_DROPFILES if OLE unavailable.
         let mut drop_target: *mut Win32DropTarget = null_mut();
@@ -933,6 +1684,10 @@ impl Win32Window {
                 }));
                 if unsafe { (ole.register_drag_drop)(hwnd, dt.cast()) } == S_OK {
                     drop_target = dt;
+                    unsafe {
+                        (*state).drop_target = dt;
+                        (*state).drag_drop_registered = true;
+                    }
                 } else {
                     unsafe { dt_release(dt) };
                 }
@@ -943,9 +1698,18 @@ impl Win32Window {
         }
 
         Self {
-            hinstance, hwnd, parent, state, wake, bgra: Vec::new(),
-            dock_options: None, dock_reserved: false, granted_backdrop: crate::Backdrop::Opaque,
-            drop_target, ole_inited,
+            hinstance,
+            hwnd,
+            parent,
+            state,
+            wake,
+            bgra: Vec::new(),
+            dock_options: None,
+            dock_reserved: false,
+            granted_backdrop: crate::Backdrop::Opaque,
+            drop_target,
+            ole_inited,
+            class_registered: true,
         }
     }
 
@@ -964,18 +1728,32 @@ impl Win32Window {
     pub(super) fn finish_outbound_drag(&mut self, pre_up_seq: u64) {
         let st = unsafe { &mut *self.state };
         st.captured_mask &= !1;
-        if super::dnd_outbound::win32_should_synthesize_lmb_up(pre_up_seq, st.lbutton_up_seq, unsafe { GetKeyState(0x01) }) {
+        if super::dnd_outbound::win32_should_synthesize_lmb_up(
+            pre_up_seq,
+            st.lbutton_up_seq,
+            unsafe { GetKeyState(0x01) },
+        ) {
             let (lx, ly) = st.last_pos;
-            st.events.push(NativeEvent::PointerUp(1, lx, ly, win_mods()));
+            st.events
+                .push(NativeEvent::PointerUp(1, lx, ly, win_mods()));
             self.wake.wake();
         }
     }
     pub(super) fn raw_surface_handle(&self) -> Option<RawSurfaceHandle> {
-        unsafe { (*self.state).alive }.then_some(RawSurfaceHandle::Win32 { hinstance: self.hinstance as usize, hwnd: self.hwnd as usize })
+        unsafe { (*self.state).alive }.then_some(RawSurfaceHandle::Win32 {
+            hinstance: self.hinstance as usize,
+            hwnd: self.hwnd as usize,
+        })
     }
-    pub(super) fn initial_size(&self) -> (u32, u32) { client_size(self.hwnd) }
-    pub(super) fn wake(&self) -> Arc<Win32Wake> { Arc::clone(&self.wake) }
-    pub(super) fn scale_factor(&self) -> f64 { unsafe { (*self.state).scale } }
+    pub(super) fn initial_size(&self) -> (u32, u32) {
+        client_size(self.hwnd)
+    }
+    pub(super) fn wake(&self) -> Arc<Win32Wake> {
+        Arc::clone(&self.wake)
+    }
+    pub(super) fn scale_factor(&self) -> f64 {
+        unsafe { (*self.state).scale }
+    }
     pub(super) fn set_scale(&mut self, scale: f64) {
         if scale.is_finite() && scale > 0.0 {
             unsafe { (*self.state).scale = scale.clamp(0.25, 8.0) };
@@ -984,51 +1762,67 @@ impl Win32Window {
     pub(super) fn sync_configured_size(&mut self, w: u32, h: u32) {
         let (w, h) = (w.max(1), h.max(1));
         unsafe { (*self.state).configured_size = (w, h) };
-        if let Some(bytes) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4))
+        if let Some(bytes) = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
             && self.bgra.len() != bytes
         {
             self.bgra.clear();
         }
     }
-    pub(super) fn last_input_stamp(&self) -> (u32, u32) { (0, unsafe { (*self.state).last_input_time }) }
+    pub(super) fn last_input_stamp(&self) -> (u32, u32) {
+        (0, unsafe { (*self.state).last_input_time })
+    }
 
-    /// Queries the active monitor refresh rate via `EnumDisplaySettingsW`, falling back to
-    /// `DwmGetCompositionTimingInfo` and finally `60.0`.
+    /// Returns the cached active monitor refresh rate (updated on open, `WM_DISPLAYCHANGE`, and DPI changes).
     pub(super) fn refresh_hz(&self) -> f64 {
-        unsafe {
-            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            if !mon.is_null() {
-                let mut mi: MONITORINFOEXW = std::mem::zeroed();
-                mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-                if GetMonitorInfoW(mon, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>()) != 0 {
-                    let mut dm: DEVMODEW = std::mem::zeroed();
-                    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-                    if EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
-                        && (20..=1000).contains(&dm.dmDisplayFrequency)
-                    {
-                        return f64::from(dm.dmDisplayFrequency);
-                    }
-                }
-            }
-        }
-        Dwm::load().composition_refresh_hz().unwrap_or(60.0)
+        unsafe { (*self.state).refresh_hz }
     }
 
     pub(super) fn set_title(&mut self, title: &str) {
-        if !unsafe { (*self.state).alive } { return; }
+        if !unsafe { (*self.state).alive } {
+            return;
+        }
         let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
         unsafe { SetWindowTextW(self.hwnd, wide.as_ptr()) };
     }
-    pub(super) fn set_visible(&mut self, visible: bool) { if unsafe { (*self.state).alive } { unsafe { ShowWindow(self.hwnd, if visible { 4 } else { 0 }) }; } }
-    pub(super) fn focus(&mut self) -> bool { unsafe { (*self.state).alive && SetForegroundWindow(self.hwnd) != 0 } }
+    pub(super) fn set_visible(&mut self, visible: bool) {
+        if unsafe { (*self.state).alive } {
+            unsafe { ShowWindow(self.hwnd, if visible { 4 } else { 0 }) };
+        }
+    }
+    pub(super) fn focus(&mut self) -> bool {
+        unsafe { (*self.state).alive && SetForegroundWindow(self.hwnd) != 0 }
+    }
     pub(super) fn work_area_for_scale(&self, scale: f64) -> Option<(i32, i32, u32, u32)> {
         let mon = unsafe { MonitorFromWindow(self.hwnd, 2) };
-        if mon.is_null() { return None; }
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if unsafe { GetMonitorInfoW(mon, &mut mi) } == 0 { return None; }
-        let s = if scale.is_finite() && scale > 0.0 { scale } else { self.scale_factor().max(1.0) };
-        let RECT { left: l, top: t, right: r, bottom: b } = mi.rcWork;
-        Some(((f64::from(l) / s).round() as i32, (f64::from(t) / s).round() as i32, (f64::from((r - l).max(1)) / s).floor().max(1.0) as u32, (f64::from((b - t).max(1)) / s).floor().max(1.0) as u32))
+        if mon.is_null() {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(mon, &mut mi) } == 0 {
+            return None;
+        }
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            self.scale_factor().max(1.0)
+        };
+        let RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        } = mi.rcWork;
+        Some((
+            (f64::from(l) / s).round() as i32,
+            (f64::from(t) / s).round() as i32,
+            (f64::from((r - l).max(1)) / s).floor().max(1.0) as u32,
+            (f64::from((b - t).max(1)) / s).floor().max(1.0) as u32,
+        ))
     }
     pub(super) fn window_caps(&self) -> crate::WindowCaps {
         let dwm = Dwm::load();
@@ -1040,44 +1834,120 @@ impl Win32Window {
             backdrop: win32_backdrop_cap(!dwm.0.is_null(), major, build),
         }
     }
-    pub(super) fn open_top_level(&self, req: &crate::WindowRequest) -> Result<(Self, crate::Backdrop), WindowError> {
+    pub(super) fn open_top_level(
+        &self,
+        req: &crate::WindowRequest,
+    ) -> Result<(Self, crate::Backdrop), WindowError> {
         let caps = self.window_caps();
         let granted = crate::Backdrop::grant(req.backdrop, caps);
         let s = self.scale_factor().max(1.0);
-        let wa = self.work_area_for_scale(s).unwrap_or((0, 0, crate::FALLBACK_WORK_AREA.0, crate::FALLBACK_WORK_AREA.1));
-        let (lw, lh) = crate::clamp_size_to_bounds(req.size, req.min_size, None, Some((wa.2, wa.3)));
+        let wa = self.work_area_for_scale(s).unwrap_or((
+            0,
+            0,
+            crate::FALLBACK_WORK_AREA.0,
+            crate::FALLBACK_WORK_AREA.1,
+        ));
+        let (lw, lh) =
+            crate::clamp_size_to_bounds(req.size, req.min_size, None, Some((wa.2, wa.3)));
         let mut rc = RECT::default();
         let _ = unsafe { GetWindowRect(self.hwnd, &mut rc) };
-        let ed = ((f64::from(rc.left) / s).round() as i32, (f64::from(rc.top) / s).round() as i32, (f64::from((rc.right - rc.left).max(1)) / s).round() as u32, (f64::from((rc.bottom - rc.top).max(1)) / s).round() as u32);
+        let ed = (
+            (f64::from(rc.left) / s).round() as i32,
+            (f64::from(rc.top) / s).round() as i32,
+            (f64::from((rc.right - rc.left).max(1)) / s).round() as u32,
+            (f64::from((rc.bottom - rc.top).max(1)) / s).round() as u32,
+        );
         let (lx, ly) = crate::resolve_placement(req.placement, (lw, lh), ed, wa);
-        let (px, py, pw, ph) = ((f64::from(lx) * s).round() as i32, (f64::from(ly) * s).round() as i32, (f64::from(lw) * s).round().max(1.0) as u32, (f64::from(lh) * s).round().max(1.0) as u32);
-        let owner = unsafe { let a = GetAncestor(if !self.parent.is_null() { self.parent } else { self.hwnd }, 2); if a.is_null() { self.hwnd } else { a } };
+        let (px, py, pw, ph) = (
+            (f64::from(lx) * s).round() as i32,
+            (f64::from(ly) * s).round() as i32,
+            (f64::from(lw) * s).round().max(1.0) as u32,
+            (f64::from(lh) * s).round().max(1.0) as u32,
+        );
+        let owner = unsafe {
+            let a = GetAncestor(
+                if !self.parent.is_null() {
+                    self.parent
+                } else {
+                    self.hwnd
+                },
+                2,
+            );
+            if a.is_null() { self.hwnd } else { a }
+        };
         let cls = class_name();
+        register_window_class(self.hinstance, &cls)?;
         let ttl: Vec<u16> = req.title.encode_utf16().chain(Some(0)).collect();
         let style = 0x00C8_0000 | if req.resizable { 0x0004_0000 } else { 0 };
         let ex_style = 0x0000_0080;
         let bounds = outer_bounds(style, ex_style, dpi_for_window(self.hwnd), pw, ph);
-        let hwnd = unsafe { CreateWindowExW(ex_style, cls.as_ptr(), ttl.as_ptr(), style, px, py, bounds.right - bounds.left, bounds.bottom - bounds.top, owner, null_mut(), self.hinstance, null_mut()) };
-        if hwnd.is_null() { return Err(WindowError::WindowCreateFailed); }
-        let mut child = Self::from_hwnd(hwnd, self.hinstance, owner, (style, ex_style), Some((req.min_size.0.max(1), req.min_size.1.max(1))), Arc::clone(&self.wake));
-        let granted = Dwm::load().apply(hwnd, granted);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                cls.as_ptr(),
+                ttl.as_ptr(),
+                style,
+                px,
+                py,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                owner,
+                null_mut(),
+                self.hinstance,
+                null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            unregister_window_class(self.hinstance);
+            return Err(WindowError::WindowCreateFailed);
+        }
+        let mut child = Self::from_hwnd(
+            hwnd,
+            self.hinstance,
+            owner,
+            (style, ex_style),
+            Some((req.min_size.0.max(1), req.min_size.1.max(1))),
+            Arc::clone(&self.wake),
+        );
+        let dwm = Dwm::load();
+        dwm.apply_dark_titlebar(hwnd);
+        let granted = dwm.apply(hwnd, granted);
         child.granted_backdrop = granted;
-        unsafe { ShowWindow(hwnd, if req.focus { 5 } else { 4 }); }
+        unsafe {
+            ShowWindow(hwnd, if req.focus { 5 } else { 4 });
+        }
         Ok((child, granted))
     }
     pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
-        if unsafe { (*self.state).alive } { unsafe { (*self.state).keys.set(claims, !self.parent.is_null()) }; }
+        if unsafe { (*self.state).alive } {
+            unsafe { (*self.state).keys.set(claims, !self.parent.is_null()) };
+        }
     }
-    pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
-        if !unsafe { (*self.state).alive } { return; }
+    pub(super) fn set_keyboard_focus(&mut self, focused: bool) -> bool {
+        if !unsafe { (*self.state).alive } {
+            return false;
+        }
         unsafe {
-            if focused { SetFocus(self.hwnd); }
-            else if GetFocus() == self.hwnd { SetFocus(self.parent); }
+            if focused {
+                if GetFocus() != self.hwnd {
+                    let _ = SetFocus(self.hwnd);
+                }
+                GetFocus() == self.hwnd
+            } else {
+                if GetFocus() == self.hwnd && !self.parent.is_null() {
+                    let _ = SetFocus(self.parent);
+                }
+                GetFocus() == self.hwnd
+            }
         }
     }
     pub(super) fn clipboard_get(&self) -> Option<String> {
-        if unsafe { IsClipboardFormatAvailable(13) } == 0 { return None; }
-        if unsafe { OpenClipboard(self.hwnd) } == 0 { return None; }
+        if unsafe { IsClipboardFormatAvailable(13) } == 0 {
+            return None;
+        }
+        if unsafe { OpenClipboard(self.hwnd) } == 0 {
+            return None;
+        }
         let mut res = None;
         let h = unsafe { GetClipboardData(13) };
         if !h.is_null() {
@@ -1096,13 +1966,18 @@ impl Win32Window {
     }
     pub(super) fn clipboard_set(&mut self, text: &str) -> bool {
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        if unsafe { OpenClipboard(self.hwnd) } == 0 { return false; }
+        if unsafe { OpenClipboard(self.hwnd) } == 0 {
+            return false;
+        }
         unsafe { EmptyClipboard() };
         let h = unsafe { GlobalAlloc(2, wide.len() * 2) };
         let ok = if !h.is_null() {
             let dst = unsafe { GlobalLock(h) }.cast::<u16>();
             if !dst.is_null() {
-                unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len()); GlobalUnlock(h); }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    GlobalUnlock(h);
+                }
                 if !unsafe { SetClipboardData(13, h) }.is_null() {
                     true
                 } else {
@@ -1113,25 +1988,41 @@ impl Win32Window {
                 unsafe { GlobalFree(h) };
                 false
             }
-        } else { false };
+        } else {
+            false
+        };
         unsafe { CloseClipboard() };
         ok
     }
     pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
         let state = unsafe { &*self.state };
-        if !state.events.is_empty() || !state.file_drops.is_empty() || !state.ime_events.is_empty() { return true; }
+        if !state.events.is_empty() || !state.file_drops.is_empty() || !state.ime_events.is_empty()
+        {
+            return true;
+        }
         let ms = timeout_ms.map_or(u32::MAX, |t| t.min(u32::MAX - 1));
         let h = self.wake.raw();
         let count = u32::from(!h.is_null());
         let handles = if count == 0 { null() } else { &h };
-        let result = unsafe { MsgWaitForMultipleObjectsEx(count, handles, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        let result = unsafe {
+            MsgWaitForMultipleObjectsEx(count, handles, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
         result <= count
     }
     pub(super) fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
-        if unsafe { (*self.state).alive } {
+        // Only pump the Win32 message queue on top-level/owned popup windows (non-`WS_CHILD`).
+        // Embedded `WS_CHILD` HWNDs live on the DAW host's UI thread where the host already pumps messages.
+        let (alive, is_top_level) = unsafe {
+            let st = &*self.state;
+            (st.alive, (st.style & 0x4000_0000) == 0)
+        };
+        if is_top_level && alive {
             let mut m = MSG::default();
             while unsafe { PeekMessageW(&mut m, self.hwnd, 0, 0, 1) } != 0 {
-                unsafe { TranslateMessage(&m); DispatchMessageW(&m); }
+                unsafe {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
             }
         }
         out.append(&mut unsafe { &mut *self.state }.events);
@@ -1153,38 +2044,96 @@ impl Win32Window {
         out.append(&mut unsafe { &mut *self.state }.file_drops);
     }
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
-        if !unsafe { (*self.state).alive } { return Err(WindowError::PresentFailed); }
+        if !unsafe { (*self.state).alive } {
+            return Err(WindowError::PresentFailed);
+        }
         rgba_to_bgra(rgba, &mut self.bgra);
         let dc = unsafe { GetDC(self.hwnd) };
-        if dc.is_null() { return Err(WindowError::PresentFailed); }
-        let bmi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-        let r = unsafe { StretchDIBits(dc, 0, 0, w as i32, h as i32, 0, 0, w as i32, h as i32, self.bgra.as_ptr().cast(), &bmi, 0, 0x00CC_0020) };
+        if dc.is_null() {
+            return Err(WindowError::PresentFailed);
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: 40,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r = unsafe {
+            StretchDIBits(
+                dc,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                self.bgra.as_ptr().cast(),
+                &bmi,
+                0,
+                0x00CC_0020,
+            )
+        };
         unsafe { ReleaseDC(self.hwnd, dc) };
-        if r <= 0 { Err(WindowError::PresentFailed) } else { Ok(()) }
+        if r < 0 {
+            Err(WindowError::PresentFailed)
+        } else {
+            Ok(())
+        }
     }
     pub(super) fn set_min_size(&mut self, min: Option<(u32, u32)>) {
         let state = unsafe { &mut *self.state };
-        state.min_logical = min.map(|(w, h)| ((f64::from(w) / state.scale).ceil() as u32, (f64::from(h) / state.scale).ceil() as u32));
+        state.min_logical = min.map(|(w, h)| {
+            (
+                (f64::from(w) / state.scale).ceil() as u32,
+                (f64::from(h) / state.scale).ceil() as u32,
+            )
+        });
     }
     pub(super) fn resize(&mut self, w: u32, h: u32) {
         let state = unsafe { &*self.state };
-        if !state.alive { return; }
+        if !state.alive {
+            return;
+        }
         let bounds = outer_bounds(state.style, state.ex_style, dpi_for_window(self.hwnd), w, h);
-        unsafe { SetWindowPos(self.hwnd, null_mut(), 0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top, 0x0016); }
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                0,
+                0,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                0x0016,
+            );
+        }
     }
     pub(super) fn set_cursor(&mut self, c: NativeCursor) {
         let id: usize = match c {
-            NativeCursor::Default => 32512, NativeCursor::Pointer => 32649, NativeCursor::Text => 32513,
+            NativeCursor::Default => 32512,
+            NativeCursor::Pointer => 32649,
+            NativeCursor::Text => 32513,
             NativeCursor::Grab | NativeCursor::Grabbing | NativeCursor::Move => 32646,
-            NativeCursor::EwResize => 32644, NativeCursor::NsResize => 32645,
-            NativeCursor::NwseResize => 32642, NativeCursor::NeswResize => 32643,
-            NativeCursor::Crosshair => 32515, NativeCursor::NotAllowed => 32648,
+            NativeCursor::EwResize => 32644,
+            NativeCursor::NsResize => 32645,
+            NativeCursor::NwseResize => 32642,
+            NativeCursor::NeswResize => 32643,
+            NativeCursor::Crosshair => 32515,
+            NativeCursor::NotAllowed => 32648,
         };
         let h = unsafe { LoadCursorW(null_mut(), id as *const u16) };
         if !h.is_null() {
             let st = unsafe { &mut *self.state };
             st.cursor = h;
-            if st.tracking_mouse || st.captured_mask != 0 { unsafe { SetCursor(h) }; }
+            if st.tracking_mouse || st.captured_mask != 0 {
+                unsafe { SetCursor(h) };
+            }
         }
     }
     pub(super) fn destroy(&mut self) {
@@ -1192,22 +2141,41 @@ impl Win32Window {
             if !self.drop_target.is_null() {
                 (*self.drop_target).detached.store(true, Ordering::Release);
                 (*self.drop_target).state = null_mut();
-                if let Some(ole) = ole32() && (*self.state).alive {
-                    let _ = (ole.revoke_drag_drop)(self.hwnd);
+                (*self.state).drop_target = null_mut();
+                if (*self.state).drag_drop_registered {
+                    (*self.state).drag_drop_registered = false;
+                    if let Some(ole) = ole32()
+                        && (*self.state).alive
+                    {
+                        let _ = (ole.revoke_drag_drop)(self.hwnd);
+                    }
                 }
                 dt_release(self.drop_target);
                 self.drop_target = null_mut();
             }
             if self.dock_reserved {
-                let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, ..Default::default() };
+                let mut abd = APPBARDATA {
+                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                    hWnd: self.hwnd,
+                    ..Default::default()
+                };
                 SHAppBarMessage(ABM_REMOVE, &mut abd);
                 self.dock_reserved = false;
             }
-            if (*self.state).alive { SetWindowLongPtrW(self.hwnd, -21, 0); DestroyWindow(self.hwnd); }
+            if (*self.state).alive {
+                SetWindowLongPtrW(self.hwnd, -21, 0);
+                DestroyWindow(self.hwnd);
+            }
             drop(Box::from_raw(self.state));
             if self.ole_inited {
-                if let Some(ole) = ole32() { (ole.ole_uninitialize)(); }
+                if let Some(ole) = ole32() {
+                    (ole.ole_uninitialize)();
+                }
                 self.ole_inited = false;
+            }
+            if self.class_registered {
+                self.class_registered = false;
+                unregister_window_class(self.hinstance);
             }
         }
     }
