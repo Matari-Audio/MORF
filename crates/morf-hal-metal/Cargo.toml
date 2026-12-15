@@ -16,4 +16,58 @@ morf-hal-core.workspace = true
 
 [features]
 default = []
-metal-ffi = ["morf-hal-core/ffi-staging"]
+metal-ffi = [
+    "morf-hal-core/ffi-staging",
+    "dep:objc2",
+    "dep:objc2-core-foundation",
+    "dep:objc2-foundation",
+    "dep:objc2-metal",
+    "dep:objc2-quartz-core",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes", "objc2"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSArray",
+    "NSError",
+    "NSObject",
+    "NSRange",
+    "NSString",
+    "NSURL",
+    "std",
+], optional = true }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "MTLAllocation",
+    "MTLBinaryArchive",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDataType",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLFunctionConstantValues",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLSampler",
+    "MTLTexture",
+    "MTLTypes",
+    "bitflags",
+    "objc2-core-foundation",
+    "std",
+], optional = true }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "CALayer",
+    "CAMetalLayer",
+    "objc2-core-foundation",
+    "objc2-metal",
+    "std",
+], optional = true }

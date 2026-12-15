@@ -364,6 +364,7 @@ impl SoftwareRenderer {
                         let shaped = shape_cached(&mut self.shaped_cache, face, face_hash, line, ssz, axis_pairs);
                         let lx = srect.x + align_x(shaped.last().map_or(0.0, |(_, g)| g.x_offset + g.x_advance));
                         let by = (line_y + if face.units_per_em > 0 { f32::from(face.ascent.max(0)) * (ssz / f32::from(face.units_per_em)) } else { ssz * 0.8 }).round() as i32;
+                        let hint_ppem = morf_font::hint_ppem_for_px(ssz);
                         for (fi, sg) in shaped.iter() {
                             let gx = lx + sg.x_offset;
                             if let Some(c) = clip && (gx + sg.x_advance + ssz < c.x || gx - ssz > c.x + c.w) { continue; }
@@ -372,7 +373,13 @@ impl SoftwareRenderer {
                             let ghash = if *fi == 0 { face_hash } else { gface.content_hash() };
                             let raster = &mut self.raster_scratch;
                             let glyph = self.glyph_cache.get_or_rasterize(RasterGlyphKey::new(ghash, sg.glyph_id, ssz, axes_hash, subpx_x), || {
-                                let r = gface.rasterize_glyph_subpixel(sg.glyph_id, ssz, f32::from(subpx_x) * 0.25, axis_pairs, raster)?;
+                                let outline = if hint_ppem != 0 {
+                                    gface.outline_glyph_hinted(sg.glyph_id, f32::from(hint_ppem) * 0.5, axis_pairs)
+                                        .or_else(|_| gface.outline_glyph_with_axes(sg.glyph_id, axis_pairs))
+                                } else {
+                                    gface.outline_glyph_with_axes(sg.glyph_id, axis_pairs)
+                                }.ok()?;
+                                let r = morf_font::rasterize_outline_subpixel(&outline, ssz, f32::from(subpx_x) * 0.25, raster);
                                 Some(CachedGlyph { width: r.width, height: r.height, bearing_x: r.bearing_x, bearing_y: r.bearing_y, alpha: r.bitmap })
                             });
                             if let Some(g) = glyph && g.width > 0 && g.height > 0 {

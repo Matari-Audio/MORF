@@ -6,5 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+skrifa = { version = "=0.46.2", default-features = false, features = ["std"] }
+
 [lints]
 workspace = true

@@ -681,35 +681,36 @@ fn vulkan_sdf_shaders_match_cpu_linear_framebuffer() {
     assert!(max_err <= 0.02, "pixel ({}, {}): gpu {:?} cpu {:?}", worst as u32 % w, worst as u32 / w, gpu[worst], cpu.pixels[worst]);
 }
 
-#[cfg(feature = "vulkan-ffi")]
+#[cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
 mod vulkan_mock {
     use super::*;
     use core::ffi::c_void;
-    use morf_hal_native::ffi_executors::vulkan::*;
+    use morf_hal_native::ffi_executors::vulkan::{self, ash, vk};
     use std::sync::Mutex;
+    use vk::Handle;
 
     static LOG: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     type Copy = (u64, [i32; 2], [u32; 2]);
     static COPIES: Mutex<Vec<Copy>> = Mutex::new(Vec::new());
     fn log(s: &'static str) { LOG.lock().expect("log").push(s); }
-    unsafe extern "system" fn bind(_: VkCommandBuffer, _: u32, _: VkPipeline) { log("bind"); }
-    unsafe extern "system" fn viewport(_: VkCommandBuffer, _: u32, _: u32, _: *const VkViewport) { log("viewport"); }
-    unsafe extern "system" fn scissor(_: VkCommandBuffer, _: u32, _: u32, _: *const VkRect2D) { log("scissor"); }
-    unsafe extern "system" fn draw(_: VkCommandBuffer, _: u32, _: u32, _: u32, _: u32) { log("draw"); }
-    unsafe extern "system" fn sets(_: VkCommandBuffer, _: u32, _: VkHandle, _: u32, n: u32, _: *const VkHandle, _: u32, _: *const u32) { assert_eq!(n, 1); log("sets"); }
+    unsafe extern "system" fn bind(_: vk::CommandBuffer, _: vk::PipelineBindPoint, _: vk::Pipeline) { log("bind"); }
+    unsafe extern "system" fn viewport(_: vk::CommandBuffer, _: u32, _: u32, _: *const vk::Viewport) { log("viewport"); }
+    unsafe extern "system" fn scissor(_: vk::CommandBuffer, _: u32, _: u32, _: *const vk::Rect2D) { log("scissor"); }
+    unsafe extern "system" fn draw(_: vk::CommandBuffer, _: u32, _: u32, _: u32, _: u32) { log("draw"); }
+    unsafe extern "system" fn sets(_: vk::CommandBuffer, _: vk::PipelineBindPoint, _: vk::PipelineLayout, _: u32, n: u32, _: *const vk::DescriptorSet, _: u32, _: *const u32) { assert_eq!(n, 1); log("sets"); }
     static PUSHED: Mutex<Vec<[f32; 4]>> = Mutex::new(Vec::new());
-    unsafe extern "system" fn push(_: VkCommandBuffer, _: VkHandle, _: u32, offset: u32, size: u32, data: *const c_void) {
+    unsafe extern "system" fn push(_: vk::CommandBuffer, _: vk::PipelineLayout, _: vk::ShaderStageFlags, offset: u32, size: u32, data: *const c_void) {
         assert_eq!((offset, size as usize), (0, size_of::<[f32; 4]>()));
         // SAFETY: the executor passes `size` readable bytes.
         PUSHED.lock().expect("push").push(unsafe { data.cast::<[f32; 4]>().read_unaligned() });
         log("push");
     }
-    unsafe extern "system" fn begin(_: VkCommandBuffer, _: *const VkRenderingInfo) { log("begin"); }
-    unsafe extern "system" fn end(_: VkCommandBuffer) { log("end"); }
-    unsafe extern "system" fn clear_att(_: VkCommandBuffer, _: u32, _: *const VkClearAttachment, _: u32, _: *const VkClearRect) { log("clear_att"); }
-    unsafe extern "system" fn barrier(_: VkCommandBuffer, _: u32, _: u32, _: u32, _: u32, _: *const VkMemoryBarrier, _: u32, _: *const c_void, _: u32, _: *const VkImageMemoryBarrier) { log("barrier"); }
-    unsafe extern "system" fn copy_buf(_: VkCommandBuffer, _: VkBuffer, _: VkBuffer, _: u32, _: *const VkBufferCopy) { log("copy_buf"); }
-    unsafe extern "system" fn copy(_: VkCommandBuffer, _: VkBuffer, _: VkImage, _: u32, _: u32, r: *const VkBufferImageCopy) {
+    unsafe extern "system" fn begin(_: vk::CommandBuffer, _: *const vk::RenderingInfo<'_>) { log("begin"); }
+    unsafe extern "system" fn end(_: vk::CommandBuffer) { log("end"); }
+    unsafe extern "system" fn clear_att(_: vk::CommandBuffer, _: u32, _: *const vk::ClearAttachment, _: u32, _: *const vk::ClearRect) { log("clear_att"); }
+    unsafe extern "system" fn barrier(_: vk::CommandBuffer, _: vk::PipelineStageFlags, _: vk::PipelineStageFlags, _: vk::DependencyFlags, _: u32, _: *const vk::MemoryBarrier<'_>, _: u32, _: *const vk::BufferMemoryBarrier<'_>, _: u32, _: *const vk::ImageMemoryBarrier<'_>) { log("barrier"); }
+    unsafe extern "system" fn copy_buf(_: vk::CommandBuffer, _: vk::Buffer, _: vk::Buffer, _: u32, _: *const vk::BufferCopy) { log("copy_buf"); }
+    unsafe extern "system" fn copy(_: vk::CommandBuffer, _: vk::Buffer, _: vk::Image, _: vk::ImageLayout, _: u32, r: *const vk::BufferImageCopy) {
         // SAFETY: the executor passes one live stack region.
         let r = unsafe { *r };
         COPIES.lock().expect("copies").push((r.buffer_offset, [r.image_offset.x, r.image_offset.y], [r.image_extent.width, r.image_extent.height]));
@@ -719,23 +720,54 @@ mod vulkan_mock {
     #[test]
     fn vulkan_abi_sizes_and_executor_stages_packed_atlas_rows() {
         use core::mem::size_of;
-        assert_eq!((size_of::<VkRect2D>(), size_of::<VkViewport>(), size_of::<VkImageMemoryBarrier>(), size_of::<VkBufferImageCopy>()), (16, 24, 72, 56));
-        assert_eq!((size_of::<VkRenderingAttachmentInfo>(), size_of::<VkRenderingInfo>(), size_of::<VkGraphicsPipelineCreateInfo>(), size_of::<VkImageCreateInfo>()), (72, 72, 144, 88));
-        assert_eq!((size_of::<VkPhysicalDeviceMemoryProperties>(), size_of::<VkSubmitInfo>(), size_of::<VkBufferCreateInfo>(), size_of::<VkQueryPoolCreateInfo>()), (520, 72, 56, 32));
-        assert!(matches!(VulkanLoader::load(), Ok(_) | Err(VulkanLoadError::LibraryNotFound)));
+        assert_eq!((size_of::<vk::Rect2D>(), size_of::<vk::Viewport>(), size_of::<vk::ImageMemoryBarrier<'_>>(), size_of::<vk::BufferImageCopy>()), (16, 24, 72, 56));
+        assert_eq!((size_of::<vk::RenderingAttachmentInfo<'_>>(), size_of::<vk::RenderingInfo<'_>>(), size_of::<vk::GraphicsPipelineCreateInfo<'_>>(), size_of::<vk::ImageCreateInfo<'_>>()), (72, 72, 144, 88));
+        assert_eq!((size_of::<vk::PhysicalDeviceMemoryProperties>(), size_of::<vk::SubmitInfo<'_>>(), size_of::<vk::BufferCreateInfo<'_>>(), size_of::<vk::QueryPoolCreateInfo<'_>>()), (520, 72, 56, 32));
+        // SAFETY: dynamically loads `libvulkan.so.1` via `libloading` and drops cleanly.
+        assert!(matches!(unsafe { ash::Entry::load() }, Ok(_) | Err(ash::LoadingError::LibraryLoadFailure(_))));
 
-        assert_eq!((size_of::<VkClearAttachment>(), size_of::<VkClearRect>()), (24, 24));
-        let fns = VkCmdFns { cmd_bind_pipeline: bind, cmd_set_viewport: viewport, cmd_set_scissor: scissor, cmd_draw: draw, cmd_begin_rendering: begin, cmd_end_rendering: end, cmd_clear_attachments: clear_att, cmd_pipeline_barrier: barrier, cmd_copy_buffer: copy_buf, cmd_copy_buffer_to_image: copy, cmd_bind_descriptor_sets: sets, cmd_push_constants: push };
+        assert_eq!((size_of::<vk::ClearAttachment>(), size_of::<vk::ClearRect>()), (24, 24));
+        // SAFETY: mock function pointers match the Vulkan C ABI and ignore the null command buffer.
+        let mock_device = unsafe {
+            ash::Device::load_with(
+                |name| match name.to_bytes() {
+                    b"vkCmdBindPipeline" => bind as *const c_void,
+                    b"vkCmdSetViewport" => viewport as *const c_void,
+                    b"vkCmdSetScissor" => scissor as *const c_void,
+                    b"vkCmdDraw" => draw as *const c_void,
+                    b"vkCmdBeginRendering" => begin as *const c_void,
+                    b"vkCmdEndRendering" => end as *const c_void,
+                    b"vkCmdClearAttachments" => clear_att as *const c_void,
+                    b"vkCmdPipelineBarrier" => barrier as *const c_void,
+                    b"vkCmdCopyBuffer" => copy_buf as *const c_void,
+                    b"vkCmdCopyBufferToImage" => copy as *const c_void,
+                    b"vkCmdBindDescriptorSets" => sets as *const c_void,
+                    b"vkCmdPushConstants" => push as *const c_void,
+                    _ => core::ptr::null(),
+                },
+                vk::Device::null(),
+            )
+        };
         let mut staging = vec![0u8; 4096];
-        let st = VulkanStaging { buffer: 1, ptr: staging.as_mut_ptr(), ring_capacity: 256, atlas_offset: 256, capacity: staging.len() };
+        let st = vulkan::VulkanStaging { buffer: vk::Buffer::from_raw(1), ptr: staging.as_mut_ptr(), ring_capacity: 256, atlas_offset: 256, capacity: staging.len() };
         let t = AtlasTextureDesc { id: AtlasTextureId(2), format: AtlasFormat::Rgba8Unorm, width: 32, height: 32, storage: false };
-        let atlases = [(t, VulkanImage { image: 5, memory: 6, view: 7 })];
+        let atlases = [(t, vulkan::VulkanImage { image: vk::Image::from_raw(5), memory: vk::DeviceMemory::from_raw(6), view: vk::ImageView::from_raw(7) })];
         let src: Vec<u8> = (0..32 * 32 * 4).map(|i| (i % 251) as u8).collect();
         let rect = AtlasUploadRect { x: 3, y: 4, width: 5, height: 6 };
         let up = upload(&t, rect, 32 * 4, &src[(4 * 32 + 3) * 4..]);
-        let (pipes, bindings) = ([0x10u64], VulkanBindings { layout: 0x20, set: 0x30 });
+        let (pipes, bindings) = ([vk::Pipeline::from_raw(0x10)], vulkan::VulkanBindings { layout: vk::PipelineLayout::from_raw(0x20), set: vk::DescriptorSet::from_raw(0x30) });
         // SAFETY: mock command table ignores the null command buffer; `staging` outlives the executor.
-        let mut exec = unsafe { VulkanFfiExecutor::new(core::ptr::null_mut(), &fns, &pipes, bindings, st, &atlases, VulkanTarget { image: 8, view: 9, extent: [64, 64] }) };
+        let mut exec = unsafe {
+            vulkan::VulkanFfiExecutor::new(
+                vk::CommandBuffer::null(),
+                &mock_device,
+                &pipes,
+                bindings,
+                st,
+                &atlases,
+                vulkan::VulkanTarget { image: vk::Image::from_raw(8), view: vk::ImageView::from_raw(9), extent: [64, 64] },
+            )
+        };
         exec.upload_slice(0, &[7; 16]).expect("ring upload");
         assert!(matches!(exec.upload_slice(250, &[0; 16]), Err(FfiError::UploadOutOfBounds { .. })), "ring region is bounded by ring_capacity");
         exec.upload_atlas_rect(up).expect("atlas upload");

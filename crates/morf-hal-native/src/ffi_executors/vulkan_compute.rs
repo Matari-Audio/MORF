@@ -1,4 +1,4 @@
-//! Generic Vulkan 1.3/1.4 zero-readback GPU compute hook.
+//! Generic Vulkan 1.1+ zero-readback GPU compute hook.
 //!
 //! Used by [`VulkanDevice`] inside `vulkan.rs`: manages application-registered compute pipelines
 //! (`ComputePipelineId`), persistent `DEVICE_LOCAL` storage buffers (`ComputeBufferId`), per-slot
@@ -15,20 +15,6 @@ use morf_hal_core::compute::{
 use std::collections::BTreeMap;
 use std::ffi::CString;
 
-const L_GENERAL: u32 = 1;
-const A_SHADER_WRITE: u32 = 0x40;
-const S_COMPUTE: u32 = 0x800;
-const D_STORAGE_IMAGE: u32 = 3;
-const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x20;
-const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
-const VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT: u32 = 0x2;
-const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
-const VK_BUFFER_USAGE_TRANSFER_SRC: u32 = 0x1;
-const VK_BUFFER_USAGE_TRANSFER_DST: u32 = 0x2;
-const VK_BUFFER_USAGE_STORAGE: u32 = 0x20;
-const VK_IMAGE_USAGE_TRANSFER_DST: u32 = 0x2;
-const VK_IMAGE_USAGE_STORAGE: u32 = 0x8;
-
 /// Minimum Vulkan 1.0 guaranteed compute shared memory and workgroup X limits.
 const MIN_COMPUTE_SHARED_BYTES: u32 = 16_384;
 const MIN_COMPUTE_WORKGROUP_X: u32 = 128;
@@ -41,12 +27,12 @@ const DUMMY_SSBO_BYTES: usize = 16;
 
 /// Queries hardware compute capability from typed Vulkan physical-device limits and format features.
 pub(super) fn query_compute_capability(
-    limits: &VkPhysicalDeviceLimits,
-    queue_flags: u32,
-    rgba8_optimal_features: u32,
+    limits: &vk::PhysicalDeviceLimits,
+    queue_flags: vk::QueueFlags,
+    rgba8_optimal_features: vk::FormatFeatureFlags,
 ) -> ComputeCapability {
-    let has_compute_queue = (queue_flags & 0x2) != 0;
-    let has_storage_rgba8 = (rgba8_optimal_features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+    let has_compute_queue = queue_flags.contains(vk::QueueFlags::COMPUTE);
+    let has_storage_rgba8 = rgba8_optimal_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
     let supported = has_compute_queue
         && has_storage_rgba8
         && limits.max_compute_shared_memory_size >= MIN_COMPUTE_SHARED_BYTES
@@ -65,49 +51,48 @@ pub(super) fn query_compute_capability(
 /// RAII cleanup guard preventing Vulkan buffer/memory leaks on partial initialization failure.
 struct ScopedVulkanBuffer<'a> {
     dev: &'a VulkanDevice,
-    f: &'a VkDeviceFns,
+    d: &'a ash::Device,
     buf: VulkanBuffer,
 }
 
 impl<'a> ScopedVulkanBuffer<'a> {
     fn new_mapped_staging(
         dev: &'a VulkanDevice,
-        f: &'a VkDeviceFns,
+        d: &'a ash::Device,
         cap: usize,
-        usage: u32,
+        usage: vk::BufferUsageFlags,
     ) -> Result<(VulkanBuffer, *mut u8), FfiError> {
-        let sci = VkBufferCreateInfo {
-            s_type: 12,
-            size: cap as u64,
-            usage,
-            ..Zero::ZERO
-        };
-        let mut handle = 0;
-        // SAFETY: stack create-info, valid out-pointer on live device.
-        vk("vkCreateBuffer(compute_staging)", unsafe {
-            (f.create_buffer)(dev.device, &sci, null(), &mut handle)
+        let sci = vk::BufferCreateInfo::default()
+            .size(cap as u64)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: stack create-info on live device.
+        let handle = vk_res("vkCreateBuffer(compute_staging)", unsafe {
+            d.create_buffer(&sci, None)
         })?;
         let mut guard = Self {
             dev,
-            f,
+            d,
             buf: VulkanBuffer {
                 buffer: handle,
-                memory: 0,
+                memory: vk::DeviceMemory::null(),
                 capacity: cap,
             },
         };
-        let mut req = VkMemoryRequirements::ZERO;
-        // SAFETY: live buffer handle, valid out-pointer.
-        unsafe { (f.buffer_requirements)(dev.device, handle, &mut req) };
-        guard.buf.memory = dev.allocate(f, req, 0x2 | 0x4)?;
+        // SAFETY: live buffer handle on `d`.
+        let req = unsafe { d.get_buffer_memory_requirements(handle) };
+        guard.buf.memory = dev.allocate(
+            d,
+            req,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
         // SAFETY: fresh buffer and host-visible coherent allocation sized to `req`.
-        vk("vkBindBufferMemory(compute_staging)", unsafe {
-            (f.bind_buffer_memory)(dev.device, handle, guard.buf.memory, 0)
+        vk_res("vkBindBufferMemory(compute_staging)", unsafe {
+            d.bind_buffer_memory(handle, guard.buf.memory, 0)
         })?;
-        let mut mapped: *mut c_void = null_mut();
         // SAFETY: host-visible allocation of `cap` bytes, mapped once for its lifetime.
-        vk("vkMapMemory(compute_staging)", unsafe {
-            (f.map_memory)(dev.device, guard.buf.memory, 0, cap as u64, 0, &mut mapped)
+        let mapped = vk_res("vkMapMemory(compute_staging)", unsafe {
+            d.map_memory(guard.buf.memory, 0, cap as u64, vk::MemoryMapFlags::empty())
         })?;
         if mapped.is_null() {
             return Err(FfiError::Backend(
@@ -122,17 +107,17 @@ impl<'a> ScopedVulkanBuffer<'a> {
 impl Drop for ScopedVulkanBuffer<'_> {
     fn drop(&mut self) {
         let buf = core::mem::take(&mut self.buf);
-        self.dev.destroy_buffer(self.f, buf);
+        self.dev.destroy_buffer(self.d, buf);
     }
 }
 
 /// One application-registered Vulkan compute pipeline and its descriptor/pipeline layouts.
 #[derive(Debug)]
 struct RegisteredPipeline {
-    module: VkHandle,
-    set_layout: VkHandle,
-    pipe_layout: VkHandle,
-    pipe: VkPipeline,
+    module: vk::ShaderModule,
+    set_layout: vk::DescriptorSetLayout,
+    pipe_layout: vk::PipelineLayout,
+    pipe: vk::Pipeline,
     push_constant_size: u32,
     bindings: Vec<ComputeBindingDesc>,
 }
@@ -140,11 +125,10 @@ struct RegisteredPipeline {
 impl RegisteredPipeline {
     fn create(
         dev: &VulkanDevice,
-        f: &VkDeviceFns,
+        d: &ash::Device,
         desc: &ComputePipelineDesc,
     ) -> Result<Self, FfiError> {
         desc.validate()?;
-        let d = dev.device;
         let words: Vec<u32> = desc
             .spirv
             .as_chunks::<4>()
@@ -156,101 +140,77 @@ impl RegisteredPipeline {
             .map_err(|_| FfiError::Backend("invalid compute shader entry point"))?;
 
         let mut rp = Self {
-            module: 0,
-            set_layout: 0,
-            pipe_layout: 0,
-            pipe: 0,
+            module: vk::ShaderModule::null(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            pipe_layout: vk::PipelineLayout::null(),
+            pipe: vk::Pipeline::null(),
             push_constant_size: desc.push_constant_size,
             bindings: desc.bindings.clone(),
         };
 
         let init = (|| -> Result<(), FfiError> {
-            let sm = VkShaderModuleCreateInfo {
-                s_type: 16,
-                code_size: core::mem::size_of_val(words.as_slice()),
-                p_code: words.as_ptr(),
-                ..Zero::ZERO
-            };
+            let sm = vk::ShaderModuleCreateInfo::default().code(&words);
             // SAFETY: `words` is a 4-byte-aligned valid SPIR-V binary living through the call.
-            vk("vkCreateShaderModule(compute)", unsafe {
-                (f.create_shader_module)(d, &sm, null(), &mut rp.module)
+            rp.module = vk_res("vkCreateShaderModule(compute)", unsafe {
+                d.create_shader_module(&sm, None)
             })?;
 
-            let vk_bindings: Vec<VkDescriptorSetLayoutBinding> = desc
+            let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = desc
                 .bindings
                 .iter()
-                .map(|b| VkDescriptorSetLayoutBinding {
-                    binding: b.binding,
-                    descriptor_type: match b.kind {
-                        ComputeBindingKind::StorageBuffer => D_STORAGE,
-                        ComputeBindingKind::StorageImage => D_STORAGE_IMAGE,
-                    },
-                    descriptor_count: 1,
-                    stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-                    p_immutable_samplers: null(),
+                .map(|b| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(b.binding)
+                        .descriptor_type(match b.kind {
+                            ComputeBindingKind::StorageBuffer => vk::DescriptorType::STORAGE_BUFFER,
+                            ComputeBindingKind::StorageImage => vk::DescriptorType::STORAGE_IMAGE,
+                        })
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 })
                 .collect();
-            let slci = VkDescriptorSetLayoutCreateInfo {
-                s_type: 32,
-                binding_count: vk_bindings.len() as u32,
-                p_bindings: if vk_bindings.is_empty() {
-                    null()
-                } else {
-                    vk_bindings.as_ptr()
-                },
-                ..Zero::ZERO
-            };
+            let slci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
             // SAFETY: stack create-info and `vk_bindings` live through the call.
-            vk("vkCreateDescriptorSetLayout(compute)", unsafe {
-                (f.create_set_layout)(d, &slci, null(), &mut rp.set_layout)
+            rp.set_layout = vk_res("vkCreateDescriptorSetLayout(compute)", unsafe {
+                d.create_descriptor_set_layout(&slci, None)
             })?;
 
-            let push_range = VkPushConstantRange {
-                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-                offset: 0,
-                size: desc.push_constant_size,
-            };
-            let plci = VkPipelineLayoutCreateInfo {
-                s_type: 30,
-                set_layout_count: 1,
-                p_set_layouts: ptr::from_ref(&rp.set_layout).cast(),
-                push_constant_range_count: u32::from(desc.push_constant_size > 0),
-                p_push_constant_ranges: if desc.push_constant_size > 0 {
-                    ptr::from_ref(&push_range).cast()
-                } else {
-                    null()
-                },
-                ..Zero::ZERO
-            };
+            let set_layouts = [rp.set_layout];
+            let push_range = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .offset(0)
+                .size(desc.push_constant_size)];
+            let mut plci = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+            if desc.push_constant_size > 0 {
+                plci = plci.push_constant_ranges(&push_range);
+            }
             // SAFETY: stack create-info referencing live `set_layout` and optional `push_range`.
-            vk("vkCreatePipelineLayout(compute)", unsafe {
-                (f.create_pipeline_layout)(d, &plci, null(), &mut rp.pipe_layout)
+            rp.pipe_layout = vk_res("vkCreatePipelineLayout(compute)", unsafe {
+                d.create_pipeline_layout(&plci, None)
             })?;
 
-            let ci = VkComputePipelineCreateInfo {
-                s_type: 29,
-                stage: VkPipelineShaderStageCreateInfo {
-                    s_type: 18,
-                    stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                    module: rp.module,
-                    p_name: entry.as_ptr(),
-                    ..Zero::ZERO
-                },
-                layout: rp.pipe_layout,
-                base_pipeline_index: -1,
-                ..Zero::ZERO
-            };
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(rp.module)
+                .name(&entry);
+            let ci = vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(rp.pipe_layout);
             // SAFETY: create-info references live `module`, `entry`, and `pipe_layout`.
-            vk("vkCreateComputePipelines", unsafe {
-                (f.create_compute_pipelines)(
-                    d,
-                    dev.pipeline_cache,
-                    1,
-                    &ci,
-                    null(),
-                    &mut rp.pipe,
-                )
-            })?;
+            let pipes = match unsafe { d.create_compute_pipelines(dev.pipeline_cache, &[ci], None) }
+            {
+                Ok(p) => p,
+                Err((partial, res)) => {
+                    for p in partial {
+                        if !p.is_null() {
+                            // SAFETY: partial pipeline created on `d`, never exposed.
+                            unsafe { d.destroy_pipeline(p, None) };
+                        }
+                    }
+                    return Err(vk_err("vkCreateComputePipelines", res));
+                }
+            };
+            rp.pipe = pipes[0];
             dev.pipeline_cache_dirty.set(true);
             Ok(())
         })();
@@ -258,30 +218,30 @@ impl RegisteredPipeline {
         match init {
             Ok(()) => Ok(rp),
             Err(e) => {
-                rp.destroy(d, f);
+                rp.destroy(d);
                 Err(e)
             }
         }
     }
 
-    fn destroy(&mut self, d: VkDevice, f: &VkDeviceFns) {
+    fn destroy(&mut self, d: &ash::Device) {
         // SAFETY: every handle belongs to `d`, device is idle (or init failed), and is freed once.
         unsafe {
-            if self.pipe != 0 {
-                (f.destroy_pipeline)(d, self.pipe, null());
-                self.pipe = 0;
+            if !self.pipe.is_null() {
+                d.destroy_pipeline(self.pipe, None);
+                self.pipe = vk::Pipeline::null();
             }
-            if self.pipe_layout != 0 {
-                (f.destroy_pipeline_layout)(d, self.pipe_layout, null());
-                self.pipe_layout = 0;
+            if !self.pipe_layout.is_null() {
+                d.destroy_pipeline_layout(self.pipe_layout, None);
+                self.pipe_layout = vk::PipelineLayout::null();
             }
-            if self.set_layout != 0 {
-                (f.destroy_set_layout)(d, self.set_layout, null());
-                self.set_layout = 0;
+            if !self.set_layout.is_null() {
+                d.destroy_descriptor_set_layout(self.set_layout, None);
+                self.set_layout = vk::DescriptorSetLayout::null();
             }
-            if self.module != 0 {
-                (f.destroy_shader_module)(d, self.module, null());
-                self.module = 0;
+            if !self.module.is_null() {
+                d.destroy_shader_module(self.module, None);
+                self.module = vk::ShaderModule::null();
             }
         }
     }
@@ -290,7 +250,7 @@ impl RegisteredPipeline {
 /// Per-frame-slot resettable descriptor pool and lazy host-visible staging buffer.
 #[derive(Debug)]
 struct ComputeSlot {
-    desc_pool: VkHandle,
+    desc_pool: vk::DescriptorPool,
     staging: VulkanBuffer,
     staging_ptr: *mut u8,
 }
@@ -298,7 +258,7 @@ struct ComputeSlot {
 impl Default for ComputeSlot {
     fn default() -> Self {
         Self {
-            desc_pool: 0,
+            desc_pool: vk::DescriptorPool::null(),
             staging: VulkanBuffer::default(),
             staging_ptr: null_mut(),
         }
@@ -309,7 +269,7 @@ impl ComputeSlot {
     fn ensure_staging(
         &mut self,
         dev: &VulkanDevice,
-        f: &VkDeviceFns,
+        d: &ash::Device,
         needed_bytes: usize,
     ) -> Result<(), FfiError> {
         let target = needed_bytes.max(DEFAULT_STAGING_SLOT_BYTES);
@@ -319,23 +279,23 @@ impl ComputeSlot {
         let grow = target.next_power_of_two().max(DEFAULT_STAGING_SLOT_BYTES);
         let (buf, ptr) = ScopedVulkanBuffer::new_mapped_staging(
             dev,
-            f,
+            d,
             grow,
-            VK_BUFFER_USAGE_TRANSFER_SRC | VK_BUFFER_USAGE_TRANSFER_DST,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
         )?;
-        dev.destroy_buffer(f, core::mem::take(&mut self.staging));
+        dev.destroy_buffer(d, core::mem::take(&mut self.staging));
         self.staging = buf;
         self.staging_ptr = ptr;
         Ok(())
     }
 
-    fn destroy(&mut self, dev: &VulkanDevice, f: &VkDeviceFns) {
-        if self.desc_pool != 0 {
+    fn destroy(&mut self, dev: &VulkanDevice, d: &ash::Device) {
+        if !self.desc_pool.is_null() {
             // SAFETY: live descriptor pool on idle device, destroyed once.
-            unsafe { (f.destroy_descriptor_pool)(dev.device, self.desc_pool, null()) };
-            self.desc_pool = 0;
+            unsafe { d.destroy_descriptor_pool(self.desc_pool, None) };
+            self.desc_pool = vk::DescriptorPool::null();
         }
-        dev.destroy_buffer(f, core::mem::take(&mut self.staging));
+        dev.destroy_buffer(d, core::mem::take(&mut self.staging));
         self.staging_ptr = null_mut();
     }
 }
@@ -345,60 +305,54 @@ impl ComputeSlot {
 pub(super) struct PendingCompute(ComputeOp);
 
 struct PreparedDispatch {
-    pipe: VkPipeline,
-    pipe_layout: VkHandle,
-    desc_set: VkHandle,
+    pipe: vk::Pipeline,
+    pipe_layout: vk::PipelineLayout,
+    desc_set: vk::DescriptorSet,
     push: [u8; MAX_COMPUTE_PUSH_BYTES],
     push_len: u32,
     workgroups: [u32; 3],
-    target_images: Vec<VkImage>,
-    read_buffers: Vec<VkBuffer>,
-    write_buffers: Vec<VkBuffer>,
+    target_images: Vec<vk::Image>,
+    read_buffers: Vec<vk::Buffer>,
+    write_buffers: Vec<vk::Buffer>,
 }
 
 enum PreparedStep {
     CopyBuffer {
-        src_buf: VkBuffer,
-        dst_buf: VkBuffer,
-        region: VkBufferCopy,
+        src_buf: vk::Buffer,
+        dst_buf: vk::Buffer,
+        region: vk::BufferCopy,
     },
     Dispatch(PreparedDispatch),
 }
 
 /// Prepared per-slot GPU compute batch ready to record into an active command buffer.
 pub(super) struct PreparedComputeBatch {
-    init_dummy_img: VkImage,
+    init_dummy_img: vk::Image,
     steps: Vec<PreparedStep>,
 }
 
 #[inline]
 fn memory_barrier(
-    c: &VkCmdFns,
-    cmd: VkCommandBuffer,
-    src_stage: u32,
-    dst_stage: u32,
-    src_access: u32,
-    dst_access: u32,
+    d: &ash::Device,
+    cmd: vk::CommandBuffer,
+    src_stage: vk::PipelineStageFlags,
+    dst_stage: vk::PipelineStageFlags,
+    src_access: vk::AccessFlags,
+    dst_access: vk::AccessFlags,
 ) {
-    let barrier = VkMemoryBarrier {
-        s_type: 46,
-        p_next: null(),
-        src_access_mask: src_access,
-        dst_access_mask: dst_access,
-    };
+    let barrier = vk::MemoryBarrier::default()
+        .src_access_mask(src_access)
+        .dst_access_mask(dst_access);
     // SAFETY: active recording command buffer and stack barrier struct valid for call duration.
     unsafe {
-        (c.cmd_pipeline_barrier)(
+        d.cmd_pipeline_barrier(
             cmd,
             src_stage,
             dst_stage,
-            0,
-            1,
-            &barrier,
-            0,
-            null(),
-            0,
-            null(),
+            vk::DependencyFlags::empty(),
+            &[barrier],
+            &[],
+            &[],
         );
     }
 }
@@ -406,18 +360,21 @@ fn memory_barrier(
 impl PreparedComputeBatch {
     /// Records the barrier chain (`COMPUTE -> TRANSFER -> COMPUTE -> COMPUTE -> FRAGMENT`)
     /// directly before graphics draws with zero extra `vkQueueSubmit` calls or fence stalls.
-    pub(super) fn record(&self, f: &VkDeviceFns, c: &VkCmdFns, cmd: VkCommandBuffer) {
-        if self.steps.is_empty() && self.init_dummy_img == 0 {
+    pub(super) fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
+        if self.steps.is_empty() && self.init_dummy_img.is_null() {
             return;
         }
-        if self.init_dummy_img != 0 {
+        if !self.init_dummy_img.is_null() {
             image_barrier(
-                c,
+                d,
                 cmd,
                 self.init_dummy_img,
-                [L_UNDEFINED, L_GENERAL],
-                [0, A_SHADER_WRITE],
-                [S_TOP, S_COMPUTE],
+                [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL],
+                [vk::AccessFlags::empty(), vk::AccessFlags::SHADER_WRITE],
+                [
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                ],
             );
         }
 
@@ -426,8 +383,8 @@ impl PreparedComputeBatch {
         // persistent buffers on the same queue before this batch overwrites them.
         let mut compute_since_transfer_guard = true;
         let mut cross_frame_write_guard_done = false;
-        let mut dirty_written_buffers: Vec<VkBuffer> = Vec::new();
-        let mut transitioned_images: Vec<VkImage> = Vec::new();
+        let mut dirty_written_buffers: Vec<vk::Buffer> = Vec::new();
+        let mut transitioned_images: Vec<vk::Image> = Vec::new();
 
         for step in &self.steps {
             match step {
@@ -438,119 +395,126 @@ impl PreparedComputeBatch {
                 } => {
                     if compute_since_transfer_guard {
                         memory_barrier(
-                            c,
+                            d,
                             cmd,
-                            S_COMPUTE,
-                            S_TRANSFER,
-                            A_SHADER_READ | A_SHADER_WRITE,
-                            A_TRANSFER_WRITE,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                            vk::AccessFlags::TRANSFER_WRITE,
                         );
                         compute_since_transfer_guard = false;
                         dirty_written_buffers.clear();
                     }
                     // SAFETY: recording buffer; validated staging and destination byte bounds.
-                    unsafe { (c.cmd_copy_buffer)(cmd, *src_buf, *dst_buf, 1, region) };
+                    unsafe { d.cmd_copy_buffer(cmd, *src_buf, *dst_buf, &[*region]) };
                     transfer_dirty = true;
                 }
-                PreparedStep::Dispatch(d) => {
+                PreparedStep::Dispatch(disp) => {
                     if transfer_dirty {
                         memory_barrier(
-                            c,
+                            d,
                             cmd,
-                            S_TRANSFER,
-                            S_COMPUTE,
-                            A_TRANSFER_WRITE,
-                            A_SHADER_READ | A_SHADER_WRITE,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
                         );
                         transfer_dirty = false;
                     }
-                    let writes_any = !d.write_buffers.is_empty();
-                    let reads_dirty = d
+                    let writes_any = !disp.write_buffers.is_empty();
+                    let reads_dirty = disp
                         .read_buffers
                         .iter()
                         .any(|b| dirty_written_buffers.contains(b))
-                        || d.write_buffers
+                        || disp
+                            .write_buffers
                             .iter()
                             .any(|b| dirty_written_buffers.contains(b));
 
                     if writes_any && !cross_frame_write_guard_done {
                         memory_barrier(
-                            c,
+                            d,
                             cmd,
-                            S_COMPUTE,
-                            S_COMPUTE,
-                            A_SHADER_READ | A_SHADER_WRITE,
-                            A_SHADER_READ | A_SHADER_WRITE,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
                         );
                         cross_frame_write_guard_done = true;
                         dirty_written_buffers.clear();
                     } else if reads_dirty {
                         memory_barrier(
-                            c,
+                            d,
                             cmd,
-                            S_COMPUTE,
-                            S_COMPUTE,
-                            A_SHADER_WRITE,
-                            A_SHADER_READ | A_SHADER_WRITE,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::AccessFlags::SHADER_WRITE,
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
                         );
                         dirty_written_buffers.clear();
                     }
 
-                    for &img in &d.target_images {
+                    for &img in &disp.target_images {
                         if !transitioned_images.contains(&img) {
                             image_barrier(
-                                c,
+                                d,
                                 cmd,
                                 img,
-                                [L_SHADER_READ, L_GENERAL],
-                                [A_SHADER_READ, A_SHADER_WRITE],
-                                [S_FRAGMENT, S_COMPUTE],
+                                [
+                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    vk::ImageLayout::GENERAL,
+                                ],
+                                [vk::AccessFlags::SHADER_READ, vk::AccessFlags::SHADER_WRITE],
+                                [
+                                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                                ],
                             );
                             transitioned_images.push(img);
                         } else {
                             image_barrier(
-                                c,
+                                d,
                                 cmd,
                                 img,
-                                [L_GENERAL, L_GENERAL],
-                                [A_SHADER_WRITE, A_SHADER_WRITE],
-                                [S_COMPUTE, S_COMPUTE],
+                                [vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL],
+                                [vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_WRITE],
+                                [
+                                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                                ],
                             );
                         }
                     }
 
                     // SAFETY: recording buffer; pipeline, layout, descriptor set, and push bytes are valid.
                     unsafe {
-                        (c.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipe);
-                        (c.cmd_bind_descriptor_sets)(
+                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, disp.pipe);
+                        d.cmd_bind_descriptor_sets(
                             cmd,
-                            VK_PIPELINE_BIND_POINT_COMPUTE,
-                            d.pipe_layout,
+                            vk::PipelineBindPoint::COMPUTE,
+                            disp.pipe_layout,
                             0,
-                            1,
-                            &d.desc_set,
-                            0,
-                            null(),
+                            &[disp.desc_set],
+                            &[],
                         );
-                        if d.push_len > 0 {
-                            (c.cmd_push_constants)(
+                        if disp.push_len > 0 {
+                            d.cmd_push_constants(
                                 cmd,
-                                d.pipe_layout,
-                                VK_SHADER_STAGE_COMPUTE_BIT,
+                                disp.pipe_layout,
+                                vk::ShaderStageFlags::COMPUTE,
                                 0,
-                                d.push_len,
-                                d.push.as_ptr().cast(),
+                                &disp.push[..disp.push_len as usize],
                             );
                         }
-                        (f.cmd_dispatch)(
+                        d.cmd_dispatch(
                             cmd,
-                            d.workgroups[0],
-                            d.workgroups[1],
-                            d.workgroups[2],
+                            disp.workgroups[0],
+                            disp.workgroups[1],
+                            disp.workgroups[2],
                         );
                     }
 
-                    for &b in &d.write_buffers {
+                    for &b in &disp.write_buffers {
                         if !dirty_written_buffers.contains(&b) {
                             dirty_written_buffers.push(b);
                         }
@@ -562,22 +526,28 @@ impl PreparedComputeBatch {
 
         if transfer_dirty {
             memory_barrier(
-                c,
+                d,
                 cmd,
-                S_TRANSFER,
-                S_COMPUTE,
-                A_TRANSFER_WRITE,
-                A_SHADER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
             );
         }
         for img in transitioned_images {
             image_barrier(
-                c,
+                d,
                 cmd,
                 img,
-                [L_GENERAL, L_SHADER_READ],
-                [A_SHADER_WRITE, A_SHADER_READ],
-                [S_COMPUTE, S_FRAGMENT],
+                [
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ],
+                [vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ],
+                [
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                ],
             );
         }
     }
@@ -592,12 +562,11 @@ pub(super) struct VulkanCompute {
     dummy_ssbo: VulkanBuffer,
     dummy_storage_img: VulkanImage,
     dummy_img_ready: bool,
-    timer_pool: VkHandle,
+    timer_pool: vk::QueryPool,
 }
 
 impl VulkanCompute {
-    pub(super) fn create(dev: &VulkanDevice, f: &VkDeviceFns) -> Result<Self, FfiError> {
-        let d = dev.device;
+    pub(super) fn create(dev: &VulkanDevice, d: &ash::Device) -> Result<Self, FfiError> {
         let mut comp = Self {
             pipelines: BTreeMap::new(),
             buffers: BTreeMap::new(),
@@ -605,58 +574,49 @@ impl VulkanCompute {
             dummy_ssbo: VulkanBuffer::default(),
             dummy_storage_img: VulkanImage::default(),
             dummy_img_ready: false,
-            timer_pool: 0,
+            timer_pool: vk::QueryPool::null(),
         };
 
         let init = (|| -> Result<(), FfiError> {
             comp.dummy_ssbo = dev.create_device_buffer(
-                f,
+                d,
                 DUMMY_SSBO_BYTES,
-                VK_BUFFER_USAGE_TRANSFER_DST | VK_BUFFER_USAGE_STORAGE,
+                vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
             )?;
             comp.dummy_storage_img = dev.create_image_in(
-                f,
+                d,
                 1,
                 1,
-                VK_FORMAT_R8G8B8A8_UNORM,
-                VK_IMAGE_USAGE_STORAGE | VK_IMAGE_USAGE_TRANSFER_DST,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
                 None,
             )?;
 
             let pool_sizes = [
-                VkDescriptorPoolSize {
-                    descriptor_type: D_STORAGE,
-                    descriptor_count: MAX_SLOT_DISPATCHES * MAX_COMPUTE_BINDINGS as u32,
-                },
-                VkDescriptorPoolSize {
-                    descriptor_type: D_STORAGE_IMAGE,
-                    descriptor_count: MAX_SLOT_DISPATCHES * 4,
-                },
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(MAX_SLOT_DISPATCHES * MAX_COMPUTE_BINDINGS as u32),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(MAX_SLOT_DISPATCHES * 4),
             ];
-            let dpci = VkDescriptorPoolCreateInfo {
-                s_type: 33,
-                max_sets: MAX_SLOT_DISPATCHES,
-                pool_size_count: pool_sizes.len() as u32,
-                p_pool_sizes: pool_sizes.as_ptr(),
-                ..Zero::ZERO
-            };
+            let dpci = vk::DescriptorPoolCreateInfo::default()
+                .max_sets(MAX_SLOT_DISPATCHES)
+                .pool_sizes(&pool_sizes);
             for slot in &mut comp.slots {
-                // SAFETY: stack create-info, valid out-pointer.
-                vk("vkCreateDescriptorPool(compute)", unsafe {
-                    (f.create_descriptor_pool)(d, &dpci, null(), &mut slot.desc_pool)
+                // SAFETY: stack create-info on live device.
+                slot.desc_pool = vk_res("vkCreateDescriptorPool(compute)", unsafe {
+                    d.create_descriptor_pool(&dpci, None)
                 })?;
             }
 
             if dev.timer.1 > 0.0 {
-                let qci = VkQueryPoolCreateInfo {
-                    s_type: 11,
-                    query_type: 2,
-                    query_count: 2,
-                    ..Zero::ZERO
-                };
-                // SAFETY: stack create-info, valid out-pointer.
-                vk("vkCreateQueryPool(compute)", unsafe {
-                    (f.create_query_pool)(d, &qci, null(), &mut comp.timer_pool)
+                let qci = vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2);
+                // SAFETY: stack create-info on live device.
+                comp.timer_pool = vk_res("vkCreateQueryPool(compute)", unsafe {
+                    d.create_query_pool(&qci, None)
                 })?;
             }
             Ok(())
@@ -665,7 +625,7 @@ impl VulkanCompute {
         match init {
             Ok(()) => Ok(comp),
             Err(e) => {
-                comp.destroy(dev, f);
+                comp.destroy(dev, d);
                 Err(e)
             }
         }
@@ -677,24 +637,23 @@ impl VulkanCompute {
         (device_local, host_staging)
     }
 
-    pub(super) fn destroy(&mut self, dev: &VulkanDevice, f: &VkDeviceFns) {
-        let d = dev.device;
+    pub(super) fn destroy(&mut self, dev: &VulkanDevice, d: &ash::Device) {
         for mut rp in core::mem::take(&mut self.pipelines).into_values() {
-            rp.destroy(d, f);
+            rp.destroy(d);
         }
         for buf in core::mem::take(&mut self.buffers).into_values() {
-            dev.destroy_buffer(f, buf);
+            dev.destroy_buffer(d, buf);
         }
-        dev.destroy_buffer(f, core::mem::take(&mut self.dummy_ssbo));
-        dev.destroy_image(f, core::mem::take(&mut self.dummy_storage_img));
+        dev.destroy_buffer(d, core::mem::take(&mut self.dummy_ssbo));
+        dev.destroy_image(d, core::mem::take(&mut self.dummy_storage_img));
         self.dummy_img_ready = false;
-        if self.timer_pool != 0 {
+        if !self.timer_pool.is_null() {
             // SAFETY: live query pool on idle device, destroyed once.
-            unsafe { (f.destroy_query_pool)(d, self.timer_pool, null()) };
-            self.timer_pool = 0;
+            unsafe { d.destroy_query_pool(self.timer_pool, None) };
+            self.timer_pool = vk::QueryPool::null();
         }
         for slot in &mut self.slots {
-            slot.destroy(dev, f);
+            slot.destroy(dev, d);
         }
     }
 }
@@ -747,8 +706,8 @@ impl VulkanDevice {
             ));
         }
         if self.compute.is_none() {
-            let (f, _) = self.fns()?;
-            self.compute = Some(VulkanCompute::create(self, &f)?);
+            let d = self.dev()?.clone();
+            self.compute = Some(VulkanCompute::create(self, &d)?);
         }
         Ok(())
     }
@@ -775,11 +734,11 @@ impl VulkanDevice {
         if replacing {
             self.finish()?;
         }
-        let (f, _) = self.fns()?;
-        let rp = RegisteredPipeline::create(self, &f, &desc)?;
+        let d = self.dev()?.clone();
+        let rp = RegisteredPipeline::create(self, &d, &desc)?;
         let comp = self.compute.as_mut().expect("compute ensured");
         if let Some(mut old) = comp.pipelines.insert(desc.id, rp) {
-            old.destroy(self.device, &f);
+            old.destroy(&d);
         }
         Ok(())
     }
@@ -794,9 +753,9 @@ impl VulkanDevice {
             return Ok(());
         }
         self.finish()?;
-        let (f, _) = self.fns()?;
+        let d = self.dev()?.clone();
         if let Some(mut old) = self.compute.as_mut().and_then(|c| c.pipelines.remove(&id)) {
-            old.destroy(self.device, &f);
+            old.destroy(&d);
         }
         Ok(())
     }
@@ -812,17 +771,19 @@ impl VulkanDevice {
         if replacing {
             self.finish()?;
         }
-        let (f, _) = self.fns()?;
+        let d = self.dev()?.clone();
         let size = usize::try_from(desc.size)
             .map_err(|_| FfiError::Backend("compute buffer size exceeds address space"))?;
         let buf = self.create_device_buffer(
-            &f,
+            &d,
             size,
-            VK_BUFFER_USAGE_TRANSFER_SRC | VK_BUFFER_USAGE_TRANSFER_DST | VK_BUFFER_USAGE_STORAGE,
+            vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let comp = self.compute.as_mut().expect("compute ensured");
         if let Some(old) = comp.buffers.insert(desc.id, buf) {
-            self.destroy_buffer(&f, old);
+            self.destroy_buffer(&d, old);
         }
         Ok(())
     }
@@ -837,9 +798,9 @@ impl VulkanDevice {
             return Ok(());
         }
         self.finish()?;
-        let (f, _) = self.fns()?;
+        let d = self.dev()?.clone();
         if let Some(old) = self.compute.as_mut().and_then(|c| c.buffers.remove(&id)) {
-            self.destroy_buffer(&f, old);
+            self.destroy_buffer(&d, old);
         }
         Ok(())
     }
@@ -902,7 +863,7 @@ impl VulkanDevice {
         ops: &[ComputeOp],
     ) -> Result<PreparedComputeBatch, FfiError> {
         self.ensure_compute()?;
-        let (f, _) = self.fns()?;
+        let dev_ash = self.dev()?.clone();
         let max_wg = self.compute_cap.max_workgroup_count;
 
         // Pass 1: validate ops and compute total staging bytes required for this batch.
@@ -938,33 +899,32 @@ impl VulkanDevice {
                             });
                         }
                         if !up.data.is_empty() {
-                            let aligned = align_up(total_staging_bytes, 8).ok_or(
-                                FfiError::Backend("compute staging offset overflow"),
-                            )?;
+                            let aligned = align_up(total_staging_bytes, 8)
+                                .ok_or(FfiError::Backend("compute staging offset overflow"))?;
                             total_staging_bytes = aligned
                                 .checked_add(up.data.len())
                                 .ok_or(FfiError::Backend("compute staging size overflow"))?;
                         }
                     }
-                    ComputeOp::Dispatch(d) => {
+                    ComputeOp::Dispatch(disp) => {
                         dispatch_count += 1;
                         let rp = comp
                             .pipelines
-                            .get(&d.pipeline)
+                            .get(&disp.pipeline)
                             .ok_or(FfiError::Backend("unknown compute pipeline"))?;
-                        if d.workgroups.contains(&0)
-                            || d.workgroups[0] > max_wg[0]
-                            || d.workgroups[1] > max_wg[1]
-                            || d.workgroups[2] > max_wg[2]
+                        if disp.workgroups.contains(&0)
+                            || disp.workgroups[0] > max_wg[0]
+                            || disp.workgroups[1] > max_wg[1]
+                            || disp.workgroups[2] > max_wg[2]
                         {
                             return Err(FfiError::Backend("invalid compute workgroup count"));
                         }
-                        if d.push_constants.len() > rp.push_constant_size as usize
-                            || !d.push_constants.len().is_multiple_of(4)
+                        if disp.push_constants.len() > rp.push_constant_size as usize
+                            || !disp.push_constants.len().is_multiple_of(4)
                         {
                             return Err(FfiError::Backend("invalid compute push-constant payload"));
                         }
-                        for b in &d.bindings {
+                        for b in &disp.bindings {
                             match *b {
                                 ComputeBinding::StorageBuffer {
                                     binding,
@@ -1001,8 +961,9 @@ impl VulkanDevice {
                                             },
                                         )?
                                     } else {
-                                        usize::try_from(size)
-                                            .map_err(|_| FfiError::Backend("buffer size overflow"))?
+                                        usize::try_from(size).map_err(|_| {
+                                            FfiError::Backend("buffer size overflow")
+                                        })?
                                     };
                                     if eff_size == 0
                                         || off_usize
@@ -1051,20 +1012,23 @@ impl VulkanDevice {
         let res = (|| -> Result<PreparedComputeBatch, FfiError> {
             if total_staging_bytes > 0 {
                 for slot in &mut comp.slots {
-                    slot.ensure_staging(self, &f, DEFAULT_STAGING_SLOT_BYTES)?;
+                    slot.ensure_staging(self, &dev_ash, DEFAULT_STAGING_SLOT_BYTES)?;
                 }
-                comp.slots[k].ensure_staging(self, &f, total_staging_bytes)?;
+                comp.slots[k].ensure_staging(self, &dev_ash, total_staging_bytes)?;
             }
             if dispatch_count > 0 {
                 // SAFETY: slot `k` is idle (its fence was waited on), so resetting its descriptor pool is valid.
-                vk("vkResetDescriptorPool(compute)", unsafe {
-                    (f.reset_descriptor_pool)(self.device, comp.slots[k].desc_pool, 0)
+                vk_res("vkResetDescriptorPool(compute)", unsafe {
+                    dev_ash.reset_descriptor_pool(
+                        comp.slots[k].desc_pool,
+                        vk::DescriptorPoolResetFlags::empty(),
+                    )
                 })?;
             }
 
             let mut staging_used = 0usize;
             let mut steps = Vec::with_capacity(ops.len());
-            let mut init_dummy_img: VkImage = 0;
+            let mut init_dummy_img = vk::Image::null();
             let desc_pool = comp.slots[k].desc_pool;
             let staging_buf = comp.slots[k].staging.buffer;
             let staging_ptr = comp.slots[k].staging_ptr;
@@ -1090,43 +1054,37 @@ impl VulkanDevice {
                         steps.push(PreparedStep::CopyBuffer {
                             src_buf: staging_buf,
                             dst_buf,
-                            region: VkBufferCopy {
+                            region: vk::BufferCopy {
                                 src_offset: src_off as u64,
                                 dst_offset: up.dst_offset,
                                 size: up.data.len() as u64,
                             },
                         });
                     }
-                    ComputeOp::Dispatch(d) => {
-                        let rp = &comp.pipelines[&d.pipeline];
-                        let ai = VkDescriptorSetAllocateInfo {
-                            s_type: 34,
-                            descriptor_pool: desc_pool,
-                            descriptor_set_count: 1,
-                            p_set_layouts: ptr::from_ref(&rp.set_layout).cast(),
-                            ..Zero::ZERO
-                        };
-                        let mut desc_set = 0;
-                        // SAFETY: valid pool and layout on live device, valid out-pointer.
-                        vk("vkAllocateDescriptorSets(compute)", unsafe {
-                            (f.allocate_descriptor_sets)(self.device, &ai, &mut desc_set)
-                        })?;
+                    ComputeOp::Dispatch(disp) => {
+                        let rp = &comp.pipelines[&disp.pipeline];
+                        let layouts = [rp.set_layout];
+                        let ai = vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(desc_pool)
+                            .set_layouts(&layouts);
+                        // SAFETY: valid pool and layout on live device.
+                        let desc_set = vk_res("vkAllocateDescriptorSets(compute)", unsafe {
+                            dev_ash.allocate_descriptor_sets(&ai)
+                        })?[0];
 
-                        let mut buf_infos =
-                            [VkDescriptorBufferInfo::ZERO; MAX_COMPUTE_BINDINGS];
-                        let mut img_infos =
-                            [VkDescriptorImageInfo::ZERO; MAX_COMPUTE_BINDINGS];
-                        let mut writes = [VkWriteDescriptorSet::ZERO; MAX_COMPUTE_BINDINGS];
-                        let mut write_count = 0usize;
+                        enum BoundDesc {
+                            Buf(u32, vk::DescriptorBufferInfo),
+                            Img(u32, vk::DescriptorImageInfo),
+                        }
+                        let mut bound: Vec<BoundDesc> = Vec::with_capacity(rp.bindings.len());
                         let mut target_images = Vec::new();
                         let mut read_buffers = Vec::new();
                         let mut write_buffers = Vec::new();
 
                         for decl in &rp.bindings {
-                            let idx = write_count;
                             match decl.kind {
                                 ComputeBindingKind::StorageBuffer => {
-                                    let found = d.bindings.iter().find_map(|b| match *b {
+                                    let found = disp.bindings.iter().find_map(|b| match *b {
                                         ComputeBinding::StorageBuffer {
                                             binding,
                                             buffer,
@@ -1151,31 +1109,20 @@ impl VulkanDevice {
                                         if access.writes() && !write_buffers.contains(&vb.buffer) {
                                             write_buffers.push(vb.buffer);
                                         }
-                                        VkDescriptorBufferInfo {
-                                            buffer: vb.buffer,
-                                            offset: off,
-                                            range,
-                                        }
+                                        vk::DescriptorBufferInfo::default()
+                                            .buffer(vb.buffer)
+                                            .offset(off)
+                                            .range(range)
                                     } else {
-                                        VkDescriptorBufferInfo {
-                                            buffer: comp.dummy_ssbo.buffer,
-                                            offset: 0,
-                                            range: DUMMY_SSBO_BYTES as u64,
-                                        }
+                                        vk::DescriptorBufferInfo::default()
+                                            .buffer(comp.dummy_ssbo.buffer)
+                                            .offset(0)
+                                            .range(DUMMY_SSBO_BYTES as u64)
                                     };
-                                    buf_infos[idx] = info;
-                                    writes[idx] = VkWriteDescriptorSet {
-                                        s_type: 35,
-                                        dst_set: desc_set,
-                                        dst_binding: decl.binding,
-                                        descriptor_count: 1,
-                                        descriptor_type: D_STORAGE,
-                                        p_buffer_info: &buf_infos[idx],
-                                        ..Zero::ZERO
-                                    };
+                                    bound.push(BoundDesc::Buf(decl.binding, info));
                                 }
                                 ComputeBindingKind::StorageImage => {
-                                    let found = d.bindings.iter().find_map(|b| match *b {
+                                    let found = disp.bindings.iter().find_map(|b| match *b {
                                         ComputeBinding::StorageImage { binding, atlas }
                                             if binding == decl.binding =>
                                         {
@@ -1196,47 +1143,47 @@ impl VulkanDevice {
                                         }
                                         comp.dummy_storage_img.view
                                     };
-                                    img_infos[idx] = VkDescriptorImageInfo {
-                                        sampler: 0,
-                                        image_view: view,
-                                        image_layout: L_GENERAL,
-                                    };
-                                    writes[idx] = VkWriteDescriptorSet {
-                                        s_type: 35,
-                                        dst_set: desc_set,
-                                        dst_binding: decl.binding,
-                                        descriptor_count: 1,
-                                        descriptor_type: D_STORAGE_IMAGE,
-                                        p_image_info: &img_infos[idx],
-                                        ..Zero::ZERO
-                                    };
+                                    let info = vk::DescriptorImageInfo::default()
+                                        .image_view(view)
+                                        .image_layout(vk::ImageLayout::GENERAL);
+                                    bound.push(BoundDesc::Img(decl.binding, info));
                                 }
                             }
-                            write_count += 1;
                         }
 
-                        if write_count > 0 {
-                            // SAFETY: freshly allocated descriptor set; `buf_infos`, `img_infos`, and `writes` live for the call.
-                            unsafe {
-                                (f.update_descriptor_sets)(
-                                    self.device,
-                                    write_count as u32,
-                                    writes.as_ptr(),
-                                    0,
-                                    null(),
-                                );
-                            }
+                        if !bound.is_empty() {
+                            let writes: Vec<vk::WriteDescriptorSet<'_>> = bound
+                                .iter()
+                                .map(|b| match b {
+                                    BoundDesc::Buf(binding, info) => {
+                                        vk::WriteDescriptorSet::default()
+                                            .dst_set(desc_set)
+                                            .dst_binding(*binding)
+                                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                            .buffer_info(core::slice::from_ref(info))
+                                    }
+                                    BoundDesc::Img(binding, info) => {
+                                        vk::WriteDescriptorSet::default()
+                                            .dst_set(desc_set)
+                                            .dst_binding(*binding)
+                                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                                            .image_info(core::slice::from_ref(info))
+                                    }
+                                })
+                                .collect();
+                            // SAFETY: freshly allocated descriptor set; `bound` and `writes` live for the call.
+                            unsafe { dev_ash.update_descriptor_sets(&writes, &[]) };
                         }
 
                         let mut push = [0u8; MAX_COMPUTE_PUSH_BYTES];
-                        push[..d.push_constants.len()].copy_from_slice(&d.push_constants);
+                        push[..disp.push_constants.len()].copy_from_slice(&disp.push_constants);
                         steps.push(PreparedStep::Dispatch(PreparedDispatch {
                             pipe: rp.pipe,
                             pipe_layout: rp.pipe_layout,
                             desc_set,
                             push,
-                            push_len: d.push_constants.len() as u32,
-                            workgroups: d.workgroups,
+                            push_len: disp.push_constants.len() as u32,
+                            workgroups: disp.workgroups,
                             target_images,
                             read_buffers,
                             write_buffers,
@@ -1263,45 +1210,49 @@ impl VulkanDevice {
         }
         self.finish()?;
         let batch = self.stage_compute_ops(0, ops)?;
-        let timer_pool = self.compute.as_ref().map_or(0, |c| c.timer_pool);
+        let timer_pool = self
+            .compute
+            .as_ref()
+            .map_or(vk::QueryPool::null(), |c| c.timer_pool);
         let period = self.timer.1;
 
-        self.submit([0; 2], |_, f, c, cmd| {
-            if timer_pool != 0 {
+        self.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
+            if !timer_pool.is_null() {
                 // SAFETY: recording buffer; `timer_pool` has 2 timestamp queries.
                 unsafe {
-                    (f.cmd_reset_query_pool)(cmd, timer_pool, 0, 2);
-                    (f.cmd_write_timestamp)(cmd, S_TOP, timer_pool, 0);
+                    d.cmd_reset_query_pool(cmd, timer_pool, 0, 2);
+                    d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, timer_pool, 0);
                 }
             }
-            batch.record(f, c, cmd);
-            if timer_pool != 0 {
+            batch.record(d, cmd);
+            if !timer_pool.is_null() {
                 // SAFETY: recording buffer; `timer_pool` holds query index 1.
                 unsafe {
-                    (f.cmd_write_timestamp)(cmd, S_BOTTOM, timer_pool, 1);
+                    d.cmd_write_timestamp(
+                        cmd,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        timer_pool,
+                        1,
+                    );
                 }
             }
             Ok(())
         })?;
 
         let mut gpu_ns = None;
-        if timer_pool != 0 && period > 0.0 {
-            let (f, _) = self.fns()?;
+        if !timer_pool.is_null() && period > 0.0 {
+            let d = self.dev()?;
             let mut ts = [0u64; 2];
             // SAFETY: fence completed in `submit`; `ts` holds 2 u64 timestamps.
             let r = unsafe {
-                (f.get_query_results)(
-                    self.device,
+                d.get_query_pool_results(
                     timer_pool,
                     0,
-                    2,
-                    16,
-                    ts.as_mut_ptr().cast(),
-                    8,
-                    0x1 | 0x2,
+                    &mut ts,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
                 )
             };
-            if r == 0 && ts[1] >= ts[0] {
+            if r.is_ok() && ts[1] >= ts[0] {
                 gpu_ns = Some((ts[1].saturating_sub(ts[0]) as f64 * period) as u64);
             }
         }
@@ -1378,12 +1329,12 @@ impl VulkanDevice {
             ));
         }
         self.finish()?;
-        let (f, _) = self.fns()?;
+        let dev_ash = self.dev()?.clone();
         let mut comp = self
             .compute
             .take()
             .ok_or(FfiError::Backend("compute subsystem not initialized"))?;
-        let prep = (|| -> Result<(VkBuffer, VkBuffer, *mut u8), FfiError> {
+        let prep = (|| -> Result<(vk::Buffer, vk::Buffer, *mut u8), FfiError> {
             let src = comp
                 .buffers
                 .get(&id)
@@ -1399,31 +1350,42 @@ impl VulkanDevice {
             }
             let src_buf = src.buffer;
             for slot in &mut comp.slots {
-                slot.ensure_staging(self, &f, DEFAULT_STAGING_SLOT_BYTES)?;
+                slot.ensure_staging(self, &dev_ash, DEFAULT_STAGING_SLOT_BYTES)?;
             }
-            comp.slots[0].ensure_staging(self, &f, size)?;
-            Ok((src_buf, comp.slots[0].staging.buffer, comp.slots[0].staging_ptr))
+            comp.slots[0].ensure_staging(self, &dev_ash, size)?;
+            Ok((
+                src_buf,
+                comp.slots[0].staging.buffer,
+                comp.slots[0].staging_ptr,
+            ))
         })();
         self.compute = Some(comp);
         let (src_buf, dst_buf, dst_ptr) = prep?;
 
-        self.submit([0; 2], |_, _, c, cmd| {
+        self.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
             memory_barrier(
-                c,
+                d,
                 cmd,
-                S_COMPUTE,
-                S_TRANSFER,
-                A_SHADER_WRITE,
-                A_TRANSFER_READ,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
             );
-            let copy = VkBufferCopy {
+            let copy = vk::BufferCopy {
                 src_offset: offset,
                 dst_offset: 0,
                 size: size as u64,
             };
             // SAFETY: recording buffer; bounds validated above and staging fits `size`.
-            unsafe { (c.cmd_copy_buffer)(cmd, src_buf, dst_buf, 1, &copy) };
-            memory_barrier(c, cmd, S_TRANSFER, S_HOST, A_TRANSFER_WRITE, A_HOST_READ);
+            unsafe { d.cmd_copy_buffer(cmd, src_buf, dst_buf, &[copy]) };
+            memory_barrier(
+                d,
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::HOST_READ,
+            );
             Ok(())
         })?;
 
@@ -1454,37 +1416,60 @@ impl VulkanDevice {
                 capacity: st.capacity - st.atlas_offset,
             });
         }
-        self.submit([0; 2], |_, f, c, cmd| {
+        self.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
             image_barrier(
-                c,
+                d,
                 cmd,
                 img.image,
-                [L_SHADER_READ, L_TRANSFER_SRC],
-                [A_SHADER_READ, A_TRANSFER_READ],
-                [S_FRAGMENT, S_TRANSFER],
+                [
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                ],
+                [vk::AccessFlags::SHADER_READ, vk::AccessFlags::TRANSFER_READ],
+                [
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                ],
             );
-            let region = VkBufferImageCopy {
-                buffer_offset: st.atlas_offset as u64,
-                image_subresource: COLOR_LAYERS,
-                image_extent: VkExtent3D {
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(st.atlas_offset as u64)
+                .image_subresource(COLOR_LAYERS)
+                .image_extent(vk::Extent3D {
                     width: desc.width,
                     height: desc.height,
                     depth: 1,
-                },
-                ..Zero::ZERO
-            };
+                });
             // SAFETY: recording buffer; image in TRANSFER_SRC layout; `len` fits after `atlas_offset`.
             unsafe {
-                (f.cmd_copy_image_to_buffer)(cmd, img.image, L_TRANSFER_SRC, st.buffer, 1, &region);
+                d.cmd_copy_image_to_buffer(
+                    cmd,
+                    img.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    st.buffer,
+                    &[region],
+                );
             }
-            memory_barrier(c, cmd, S_TRANSFER, S_HOST, A_TRANSFER_WRITE, A_HOST_READ);
+            memory_barrier(
+                d,
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::HOST_READ,
+            );
             image_barrier(
-                c,
+                d,
                 cmd,
                 img.image,
-                [L_TRANSFER_SRC, L_SHADER_READ],
-                [A_TRANSFER_READ, A_SHADER_READ],
-                [S_TRANSFER, S_FRAGMENT],
+                [
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ],
+                [vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::SHADER_READ],
+                [
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                ],
             );
             Ok(())
         })?;
