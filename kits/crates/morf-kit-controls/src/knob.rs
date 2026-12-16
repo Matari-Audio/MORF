@@ -5,12 +5,25 @@
 use morf::Id;
 use morf::geometry::Point;
 use morf::prelude::{
-    A11y, Align, CanvasKey, Color, Draw, El, IntoEl, Len, MemoToken, canvas_keyed, col, row,
+    A11y, Align, CanvasKey, Color, Cursor, Draw, El, IntoEl, Join, Len, MemoToken, Path, XS,
+    canvas_keyed, col, row,
 };
-use morf_kit::paint::{conic_sweep, disc, on_sweep, radial_stops, solid, stroke, sweep};
+use morf_kit::paint::{
+    conic_sweep, conic_sweep_padded, disc, on_sweep, radial_stops, solid, stroke, sweep,
+};
 use morf_kit::{
-    Axis, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, drive, ink_text,
+    Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, drive_travel, ink_text,
 };
+
+/// Centered procedural vector icon for hollow icon-ring dials ([`KnobStyle::hollow_ring`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DialGlyph {
+    Phase,
+    Click,
+    Length,
+    Gain,
+    Tilt,
+}
 
 /// A knob's value mark: a radial line from `from` to `to` (shares of the radius) `width` wide, and
 /// a dot of radius `dot` at `to`. `tone: None` paints it in the arc's tone.
@@ -37,6 +50,8 @@ pub enum KnobBody {
     /// Hollow architectural donut ring (`Obsidian`): stroked at `ring` with stroke
     /// `width` (shares of the radius), leaving the center hole unobstructed so the background shows.
     Donut { ring: f32, width: f32 },
+    /// Translucent floating hollow icon-ring dial with soft touch halo, inner well, and arc bloom.
+    Hollow,
 }
 
 /// How a [`knob`] is painted.
@@ -150,6 +165,26 @@ impl KnobStyle {
         Self::graphite()
     }
 
+    /// **Hollow Ring** dial: sleek floating round-capped 270° smoked track, high-contrast
+    /// conic-gradient active sweep, and unobstructed hollow center for [`DialGlyph`].
+    #[must_use]
+    pub const fn hollow_ring() -> Self {
+        Self {
+            ring: 0.85,
+            width: 0.125,
+            hover_width: 0.148,
+            inset: 0.0,
+            round: true,
+            body: KnobBody::Hollow,
+            gradient: true,
+            track: Tone::Ink,
+            arc: Tone::Accent,
+            face: None,
+            pointer: None,
+            captions: false,
+        }
+    }
+
     /// Mixes the face's geometry into `k`. Every field is named so a new one must be keyed before
     /// this compiles; tones are keyed as resolved colours, and captions are not drawn by the face.
     fn key(self, k: CanvasKey) -> CanvasKey {
@@ -179,6 +214,7 @@ impl KnobStyle {
             KnobBody::Donut { ring, width } => k.u64(1).f32(ring).f32(width),
             KnobBody::Floating { shadow } => k.u64(2).f32(shadow),
             KnobBody::Outline { rim } => k.u64(3).f32(rim),
+            KnobBody::Hollow => k.u64(4),
         };
         match pointer {
             Some(Pointer {
@@ -199,7 +235,7 @@ impl Default for KnobStyle {
     }
 }
 
-/// A knob bound to `v`. Drag up or down over its height; double-click for the default.
+/// A knob bound to `v`. Drag diagonally/vertically over its throw; double-click for the default.
 #[derive(Clone)]
 pub struct Knob<'t> {
     t: &'t Tokens,
@@ -208,12 +244,14 @@ pub struct Knob<'t> {
     id: Id,
     norm: f64,
     hover: f32,
+    press: f32,
     focus: bool,
     a11y: bool,
     style: KnobStyle,
     polarity: Polarity,
     modulation: Option<ModSpan>,
     mod_reach: Option<ModReach>,
+    glyph: Option<DialGlyph>,
     fill: bool,
 }
 
@@ -225,12 +263,13 @@ impl std::fmt::Debug for Knob<'_> {
             .field("style", &self.style)
             .field("polarity", &self.polarity)
             .field("modulation", &self.modulation)
+            .field("glyph", &self.glyph)
             .finish_non_exhaustive()
     }
 }
 
 pub fn knob<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -> Knob<'t> {
-    let norm = drive(ui, v, Axis::Vertical, false);
+    let norm = drive_travel(ui, v, 160.0, true);
     let id = v.hit_id();
     let polarity = if v.bipolar() {
         Polarity::Bipolar
@@ -242,6 +281,7 @@ pub fn knob<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -
         v,
         memo: ui.memo_token(),
         hover: morf_kit::hover(ui, t, id),
+        press: morf_kit::press(ui, t, id),
         focus: ui.focus_visible(id),
         a11y: ui.accessibility(),
         id,
@@ -250,6 +290,7 @@ pub fn knob<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -
         polarity,
         modulation: None,
         mod_reach: None,
+        glyph: None,
         fill: false,
     }
 }
@@ -292,6 +333,12 @@ impl Knob<'_> {
         self.mod_reach = Some(reach);
         self
     }
+    /// Draws a centered procedural vector instrument glyph inside the dial.
+    #[must_use]
+    pub fn glyph(mut self, g: DialGlyph) -> Self {
+        self.glyph = Some(g);
+        self
+    }
     /// The face fills the box its parent gives it, captions included, instead of the knob size.
     #[must_use]
     pub fn fill(mut self) -> Self {
@@ -303,10 +350,80 @@ impl Knob<'_> {
     pub fn norm(&self) -> f64 {
         self.norm
     }
+    /// The bound value's formatted readout text after this frame's gesture step.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.v.text()
+    }
+    /// Current eased hover progress (`0.0..=1.0`), sampled once for this frame.
+    #[must_use]
+    pub const fn hover(&self) -> f32 {
+        self.hover
+    }
+    /// Current eased press progress (`0.0..=1.0`), sampled once for this frame.
+    #[must_use]
+    pub const fn press(&self) -> f32 {
+        self.press
+    }
+    /// Composes `[hollow_ring_face.size(face_px, face_px).pass_through(), readout.pass_through()]`
+    /// inside a unified interactive pill capsule bound to `v.hit_id()`, so pointer drag,
+    /// double-click reset, keyboard focus, hover, press, and accessibility slider semantics span
+    /// 100% of the capsule (both ring and readout) with a single [`morf_kit::hover`] sample.
+    #[must_use]
+    pub fn capsule(self, face_px: f32, readout: El) -> El {
+        let (t, norm) = (self.t, self.norm as f32);
+        let args = FaceArgs {
+            style: self.style,
+            polarity: self.polarity,
+            modulation: self.modulation,
+            mod_reach: self.mod_reach,
+            glyph: self.glyph,
+            norm,
+            hover: self.hover,
+            press: self.press,
+            focus: false,
+        };
+        let pal = resolve_face(t, &args);
+        let fkey = face_key(t, &args, &pal);
+        let ring = face(t, args, pal, fkey)
+            .size(face_px, face_px)
+            .fixed()
+            .pass_through();
+        let a11y = if self.a11y {
+            A11y::new(self.v.label(), "slider").value(self.v.text())
+        } else {
+            A11y::new(self.v.label(), "slider")
+        };
+        let mut el = row([ring, readout.pass_through()])
+            .gap(XS)
+            .align(Align::Center)
+            .radius(t.radius.pill)
+            .cursor(Cursor::Pointer);
+        if self.focus {
+            el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
+        }
+        el.a11y(a11y).focusable().id(self.id)
+    }
     #[must_use]
     pub fn el(self) -> El {
         self.into_el()
     }
+}
+
+/// Builds a unified interactive hollow-ring capsule dial (`[ring, readout]`) bound to `v`,
+/// returning `(capsule_el, hover_progress)` with [`morf_kit::hover`] and [`morf_kit::press`]
+/// sampled once per frame.
+pub fn dial_capsule<'t, V: Value + 't>(
+    ui: &mut morf::Ui,
+    t: &'t Tokens,
+    v: &'t mut V,
+    glyph: DialGlyph,
+    face_px: f32,
+    readout: El,
+) -> (El, f32) {
+    let d = knob(ui, t, v).style(KnobStyle::hollow_ring()).glyph(glyph);
+    let hov = d.hover();
+    (d.capsule(face_px, readout), hov)
 }
 
 /// Standalone painted knob face (no captions or internal gesture driver), for design crates
@@ -329,8 +446,10 @@ pub fn knob_face(t: &Tokens, norm: f32) -> KnobFace<'_> {
             polarity: Polarity::Unipolar,
             modulation: None,
             mod_reach: None,
+            glyph: None,
             norm: norm.clamp(0.0, 1.0),
             hover: 0.0,
+            press: 0.0,
             focus: false,
         },
         size: None,
@@ -364,6 +483,11 @@ impl KnobFace<'_> {
         self
     }
     #[must_use]
+    pub fn press(mut self, press: f32) -> Self {
+        self.args.press = press.clamp(0.0, 1.0);
+        self
+    }
+    #[must_use]
     pub fn focus(mut self, focus: bool) -> Self {
         self.args.focus = focus;
         self
@@ -381,6 +505,11 @@ impl KnobFace<'_> {
     #[must_use]
     pub fn mod_reach(mut self, reach: ModReach) -> Self {
         self.args.mod_reach = Some(reach);
+        self
+    }
+    #[must_use]
+    pub fn glyph(mut self, g: DialGlyph) -> Self {
+        self.args.glyph = Some(g);
         self
     }
     #[must_use]
@@ -419,39 +548,54 @@ struct FaceArgs {
     polarity: Polarity,
     modulation: Option<ModSpan>,
     mod_reach: Option<ModReach>,
+    glyph: Option<DialGlyph>,
     norm: f32,
     hover: f32,
+    press: f32,
     focus: bool,
 }
 
 struct FacePalette {
-    track: morf::prelude::Color,
-    face: Option<morf::prelude::Color>,
-    rim: Option<morf::prelude::Color>,
-    arc: morf::prelude::Color,
-    focus: Option<morf::prelude::Color>,
-    mark: Option<morf::prelude::Color>,
-    detent: Option<morf::prelude::Color>,
-    mod_c: Option<morf::prelude::Color>,
+    track: Color,
+    face: Option<Color>,
+    rim: Option<Color>,
+    arc: Color,
+    ink: Color,
+    glyph_c: Option<Color>,
+    focus: Option<Color>,
+    mark: Option<Color>,
+    detent: Option<Color>,
+    mod_c: Option<Color>,
 }
 
 fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
     let s = a.style;
+    let hollow = matches!(s.body, KnobBody::Hollow);
+    let ink = t.tone(Tone::Ink);
     let arc = if a.hover == 0.0 {
         t.tone(s.arc)
     } else {
-        t.tone(s.arc).mix(t.tone(Tone::Ink), a.hover * 0.25)
+        t.tone(s.arc).mix(ink, a.hover * 0.25)
     };
-    let rim = matches!(s.body, KnobBody::Outline { .. }).then(|| {
+    let track = if hollow {
+        ink.with_alpha(0.038 + 0.024 * a.hover)
+    } else {
+        t.tone(s.track)
+    };
+    let glyph_c = a.glyph.map(|_| {
         t.tone(Tone::Dim)
-            .mix(t.tone(Tone::Ink), a.hover * 0.3)
-            .with_alpha(0.55)
+            .mix(ink, (a.hover + a.press).clamp(0.0, 1.0))
+            .mix(arc, 0.35 * a.press)
     });
+    let rim = matches!(s.body, KnobBody::Outline { .. })
+        .then(|| t.tone(Tone::Dim).mix(ink, a.hover * 0.3).with_alpha(0.55));
     FacePalette {
-        track: t.tone(s.track),
+        track,
         face: s.face.map(|f| t.tone(f)),
         rim,
         arc,
+        ink,
+        glyph_c,
         focus: a.focus.then(|| t.tone(t.chrome.focus_ring)),
         mark: s.pointer.map(|p| p.tone.map_or(arc, |c| t.tone(c))),
         detent: (a.polarity == Polarity::Bipolar).then(|| t.tone(Tone::Dim)),
@@ -471,7 +615,9 @@ fn face_key(t: &Tokens, a: &FaceArgs, p: &FacePalette) -> u64 {
         .key(CanvasKey::new(0x6b6e_6f62))
         .f32(a.norm)
         .f32(a.hover)
+        .f32(a.press)
         .u64(a.polarity as u64)
+        .u64(a.glyph.map_or(0, |g| 1 + g as u64))
         .f32(t.chrome.focus_width)
         .f32(t.stroke.hairline)
         .f32(t.chrome.gradient_tail)
@@ -479,6 +625,8 @@ fn face_key(t: &Tokens, a: &FaceArgs, p: &FacePalette) -> u64 {
         .opt_color(p.face)
         .opt_color(p.rim)
         .color(p.arc)
+        .color(p.ink)
+        .opt_color(p.glyph_c)
         .opt_color(p.focus)
         .opt_color(p.mark)
         .opt_color(p.detent)
@@ -497,6 +645,78 @@ fn face_key(t: &Tokens, a: &FaceArgs, p: &FacePalette) -> u64 {
         .finish()
 }
 
+fn draw_dial_glyph(out: &mut Vec<Draw>, c: Point, gr: f32, glyph: DialGlyph, gc: Color) {
+    if gr <= 0.5 {
+        return;
+    }
+    let pt = |dx: f32, dy: f32| Point::new(c.x + dx * gr, c.y + dy * gr);
+    let mut st = stroke(1.4, true);
+    st.join = Join::Round;
+    match glyph {
+        DialGlyph::Phase => {
+            out.push(Draw::stroke(disc(c, 0.72 * gr), solid(gc), st.clone()));
+            out.push(Draw::stroke(
+                Path::polyline(&[pt(-0.82, 0.82), pt(0.82, -0.82)]),
+                solid(gc),
+                st,
+            ));
+        }
+        DialGlyph::Click => {
+            let pts = [
+                pt(-0.84, 0.24),
+                pt(-0.36, 0.24),
+                pt(-0.10, -0.82),
+                pt(0.16, 0.64),
+                pt(0.38, 0.08),
+                pt(0.84, 0.08),
+            ];
+            out.push(Draw::stroke(Path::polyline(&pts), solid(gc), st));
+        }
+        DialGlyph::Length => {
+            let mut p = Path::new();
+            p.move_to(pt(-0.85, 0.0)).line_to(pt(0.85, 0.0));
+            p.move_to(pt(-0.47, -0.38))
+                .line_to(pt(-0.85, 0.0))
+                .line_to(pt(-0.47, 0.38));
+            p.move_to(pt(0.47, -0.38))
+                .line_to(pt(0.85, 0.0))
+                .line_to(pt(0.47, 0.38));
+            out.push(Draw::stroke(p, solid(gc), st));
+        }
+        DialGlyph::Gain => {
+            let mut cone = Path::new();
+            cone.move_to(pt(-0.82, -0.26))
+                .line_to(pt(-0.52, -0.26))
+                .line_to(pt(-0.14, -0.62))
+                .line_to(pt(-0.14, 0.62))
+                .line_to(pt(-0.52, 0.26))
+                .line_to(pt(-0.82, 0.26))
+                .close();
+            out.push(Draw::stroke(cone, solid(gc), st.clone()));
+            let wc = pt(-0.08, 0.0);
+            let mut w1 = Path::new();
+            w1.arc(wc, 0.46 * gr, -0.58, 1.16);
+            out.push(Draw::stroke(w1, solid(gc), st.clone()));
+            let mut w2 = Path::new();
+            w2.arc(wc, 0.82 * gr, -0.68, 1.36);
+            out.push(Draw::stroke(w2, solid(gc), st));
+        }
+        DialGlyph::Tilt => {
+            let mut base_st = stroke(1.15, true);
+            base_st.join = Join::Round;
+            let mut fulcrum = Path::new();
+            fulcrum.move_to(pt(-0.56, 0.0)).line_to(pt(0.56, 0.0));
+            fulcrum.move_to(pt(0.0, 0.05)).line_to(pt(0.0, 0.38));
+            out.push(Draw::stroke(fulcrum, solid(gc.with_alpha(0.42)), base_st));
+            let (p0, p1) = (pt(-0.82, 0.48), pt(0.82, -0.48));
+            out.push(Draw::stroke(Path::polyline(&[p0, p1]), solid(gc), st));
+            let dr = (0.16 * gr).max(1.35);
+            out.push(Draw::fill(disc(p0, dr), solid(gc)));
+            out.push(Draw::fill(disc(p1, dr), solid(gc)));
+        }
+    }
+}
+
 fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
     let s = a.style;
     let mod_info = a
@@ -511,7 +731,7 @@ fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
         t.chrome.focus_width,
         t.chrome.gradient_tail.clamp(0.05, 0.9),
     );
-    let (norm, polarity, hover) = (a.norm, a.polarity, a.hover);
+    let (norm, polarity, hover, press, glyph) = (a.norm, a.polarity, a.hover, a.press, a.glyph);
     canvas_keyed(key, move |r| {
         let rad = r.w.min(r.h) / 2.0;
         let c = Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
@@ -520,38 +740,57 @@ fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
         let active_w = rad * (s.width + grow);
         let active_ring = ring_r + (active_w - w) * 0.5;
         let floating = matches!(s.body, KnobBody::Floating { .. });
+        let hollow = matches!(s.body, KnobBody::Hollow);
         let (track_ring, track_w) = if floating {
             (active_ring, active_w)
         } else {
             (ring_r, w)
         };
-        let mut out = vec![Draw::stroke(
+        let mut out = Vec::with_capacity(10);
+        if hollow && (hover > 0.0 || press > 0.0) {
+            out.push(Draw::stroke(
+                disc(c, active_ring),
+                solid(p.arc.with_alpha(0.018 * hover + 0.028 * press)),
+                stroke(active_w * 2.1, false),
+            ));
+        }
+        out.push(Draw::stroke(
             sweep(c, track_ring, 0.0, 1.0),
             solid(p.track),
             stroke(track_w, s.round),
-        )];
+        ));
         if let Some(dim) = p.detent {
             let (d0, d1) = (
                 on_sweep(c, (active_ring - active_w * 0.65).max(0.0), 0.5),
                 on_sweep(c, (active_ring + active_w * 0.65).min(rad), 0.5),
             );
             out.push(Draw::stroke(
-                morf::prelude::Path::polyline(&[d0, d1]),
-                solid(dim.with_alpha(0.7)),
+                Path::polyline(&[d0, d1]),
+                solid(dim.with_alpha(0.45)),
                 stroke(hair, false),
             ));
         }
         let (lo, hi) = polarity.span(norm);
+        let cap_turn = if s.round && active_ring > 1e-3 {
+            ((active_w * 0.65) / (active_ring * std::f32::consts::TAU)).clamp(0.004, 0.06)
+        } else {
+            0.0
+        };
+        let sweep_paint = |lo: f32, hi: f32, tail: Color, head: Color, rev: bool| {
+            if cap_turn > 0.0 {
+                conic_sweep_padded(c, lo, hi, cap_turn, tail, head, rev)
+            } else {
+                conic_sweep(c, lo, hi, tail, head, rev)
+            }
+        };
         if hi - lo > 1e-4 {
+            let tail = if hollow {
+                p.arc.with_alpha(0.045)
+            } else {
+                p.arc.with_alpha(tail_alpha)
+            };
             let paint = if s.gradient {
-                conic_sweep(
-                    c,
-                    lo,
-                    hi,
-                    p.arc.with_alpha(tail_alpha),
-                    p.arc,
-                    polarity.is_negative(norm),
-                )
+                sweep_paint(lo, hi, tail, p.arc, polarity.is_negative(norm))
             } else {
                 solid(p.arc)
             };
@@ -570,28 +809,14 @@ fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
                     if mid - rlo > 1e-4 {
                         out.push(Draw::stroke(
                             sweep(c, active_ring, rlo, mid),
-                            conic_sweep(
-                                c,
-                                rlo,
-                                mid,
-                                mc.with_alpha(tail),
-                                mc.with_alpha(alpha),
-                                true,
-                            ),
+                            sweep_paint(rlo, mid, mc.with_alpha(tail), mc.with_alpha(alpha), true),
                             stroke(active_w * 0.72, s.round),
                         ));
                     }
                     if rhi - mid > 1e-4 {
                         out.push(Draw::stroke(
                             sweep(c, active_ring, mid, rhi),
-                            conic_sweep(
-                                c,
-                                mid,
-                                rhi,
-                                mc.with_alpha(tail),
-                                mc.with_alpha(alpha),
-                                false,
-                            ),
+                            sweep_paint(mid, rhi, mc.with_alpha(tail), mc.with_alpha(alpha), false),
                             stroke(active_w, s.round),
                         ));
                     }
@@ -605,7 +830,7 @@ fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
             }
             if let Some(((llo, lhi), neg)) = live {
                 let paint = if s.gradient {
-                    conic_sweep(c, llo, lhi, mc.with_alpha(0.55), mc, neg)
+                    sweep_paint(llo, lhi, mc.with_alpha(0.55), mc, neg)
                 } else {
                     solid(mc)
                 };
@@ -617,7 +842,7 @@ fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
             }
         } else if let Some(((mlo, mhi), neg, Some(mc))) = mod_info {
             let paint = if s.gradient {
-                conic_sweep(c, mlo, mhi, mc.with_alpha(0.45), mc, neg)
+                sweep_paint(mlo, mhi, mc.with_alpha(0.45), mc, neg)
             } else {
                 solid(mc)
             };
@@ -683,7 +908,11 @@ fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
                     solid(fill),
                     stroke(rad * dw, false),
                 )),
+                KnobBody::Hollow => {}
             }
+        }
+        if let (Some(g), Some(gc)) = (glyph, p.glyph_c) {
+            draw_dial_glyph(&mut out, c, rad * 0.44, g, gc);
         }
         if let (Some(pt), Some(ink)) = (s.pointer, p.mark) {
             let (a, b) = (
@@ -692,7 +921,7 @@ fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
             );
             if pt.width > 0.0 {
                 out.push(Draw::stroke(
-                    morf::prelude::Path::polyline(&[a, b]),
+                    Path::polyline(&[a, b]),
                     solid(ink),
                     stroke(rad * pt.width, s.round),
                 ));
@@ -769,8 +998,10 @@ impl IntoEl for Knob<'_> {
             polarity: self.polarity,
             modulation: self.modulation,
             mod_reach: self.mod_reach,
+            glyph: self.glyph,
             norm,
             hover: self.hover,
+            press: self.press,
             focus: self.focus,
         };
         let pal = resolve_face(t, &args);

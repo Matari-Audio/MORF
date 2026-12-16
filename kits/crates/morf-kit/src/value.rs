@@ -389,6 +389,97 @@ pub fn drive(ui: &mut Ui, v: &mut impl Value, axis: Axis, jump: bool) -> f64 {
     shown
 }
 
+/// Drives a rotary or fixed-throw control `v` over `throw_px` pixels of pointer travel rather than
+/// the widget's bounding rect height: when `diagonal` is `true`, both rightward (`+d.x`) and upward
+/// (`-d.y`) pointer motion increase the value (`px = d.x - d.y`), Shift scales travel by
+/// [`FINE_DRAG`], double-click restores [`Value::default_norm`], and focused arrow/Home/End keys
+/// step in whole gestures.
+pub fn drive_travel(ui: &mut Ui, v: &mut impl Value, throw_px: f32, diagonal: bool) -> f64 {
+    let key = v.hit_id();
+    let edit = ui.edit(key);
+    let held = {
+        let items = &ui.local::<ActiveGrips>(Id::default()).items;
+        if items.is_empty() {
+            Grip::default()
+        } else {
+            items
+                .iter()
+                .find(|&&(id, _)| id == key)
+                .map_or(Grip::default(), |&(_, g)| g)
+        }
+    };
+    if edit.is_none() && held.base.is_none() && !ui.focused(key) {
+        return v.norm();
+    }
+    let extent = throw_px.max(1.0);
+    let steps = v.steps();
+    let mut grip = held;
+    if edit == Some(Edit::Begin) {
+        v.begin();
+        let start = if ui.double_click(key) {
+            v.default_norm()
+        } else {
+            v.norm()
+        };
+        if (start - v.norm()).abs() > f64::EPSILON {
+            v.set(start);
+        }
+        grip = Grip {
+            base: Some(start),
+            travel: 0.0,
+            last: start,
+        };
+    }
+    if let Some(base) = grip.base {
+        let d = ui.drag_delta_px(key);
+        let px = if diagonal { d.x - d.y } else { -d.y };
+        if px != 0.0 {
+            grip.travel += px * if ui.mods().shift { FINE_DRAG } else { 1.0 };
+            let next = snap(base + f64::from(grip.travel / extent), steps);
+            if (next - grip.last).abs() > f64::EPSILON {
+                v.set(next);
+                grip.last = next;
+            }
+        }
+    } else if ui.focused(key) {
+        let step = if steps > 0 { 1.0 / steps as f64 } else { 0.05 };
+        let keys: Vec<_> = ui.keys().to_vec();
+        for k in keys {
+            let fine = if k.mods.shift && steps == 0 { 0.1 } else { 1.0 };
+            let next = match k.key {
+                Key::Up | Key::Right => v.norm() + step * fine,
+                Key::Down | Key::Left => v.norm() - step * fine,
+                Key::Home => 0.0,
+                Key::End => 1.0,
+                _ => continue,
+            };
+            commit(v, snap(next, steps));
+        }
+    }
+    let shown = if grip.base.is_some() {
+        grip.last
+    } else {
+        v.norm()
+    };
+    let orphaned = grip.base.is_some() && edit != Some(Edit::Begin) && !ui.active(key);
+    if (edit == Some(Edit::End) || orphaned) && grip.base.take().is_some() {
+        v.end();
+    }
+    if grip != held {
+        let items = &mut ui.local::<ActiveGrips>(Id::default()).items;
+        if grip.base.is_none() {
+            if let Some(i) = items.iter().position(|&(id, _)| id == key) {
+                items.swap_remove(i);
+            }
+        } else if let Some(entry) = items.iter_mut().find(|(id, _)| *id == key) {
+            entry.1 = grip;
+        } else {
+            items.push((key, grip));
+        }
+    }
+    shown
+}
+
 /// Whether the control `id` was activated this frame: clicked, or Enter/Space while focused.
 #[must_use]
 pub fn activated(ui: &Ui, id: impl Into<Id>) -> bool {

@@ -5,15 +5,19 @@
 
 mod button;
 mod knob;
+mod signal_glyph;
 mod slider;
 
 pub use button::{
     Button, Segmented, Toggle, ToggleStyle, Variant, button, icon_button, segmented, stepped,
     toggle,
 };
-pub use knob::{Knob, KnobBody, KnobFace, KnobStyle, Pointer, knob, knob_face};
+pub use knob::{
+    DialGlyph, Knob, KnobBody, KnobFace, KnobStyle, Pointer, dial_capsule, knob, knob_face,
+};
 pub use morf_kit::{Dial, DialStyle, dial};
 pub use morf_kit::{ModReach, ModSpan, Polarity, Tokens, Tone, Value};
+pub use signal_glyph::{SignalGlyph, mod_iris, signal_glyph, signal_trace};
 pub use slider::{
     DragValue, Fader, FaderMeter, FaderStyle, PanWedges, Slider, SliderFace, SliderStyle, Wedge,
     drag_value, fader, fader_meter, pan_wedges, slider, slider_face, vslider, wedge,
