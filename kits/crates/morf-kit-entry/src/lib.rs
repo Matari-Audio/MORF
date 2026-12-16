@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 //! `morf-kit-entry`: one-line text entry (caret, selection, word and line selection, undo,
-//! clipboard, IME, secret and length cap) and the field row around it. Multiline edit, typed
-//! values on controls and the colour picker follow (design-system spec, task 4).
+//! clipboard, IME, secret and length cap), the field row around it, and the 2D studio colour picker.
+
+mod color_picker;
+pub use color_picker::color_picker;
 
 use morf::Ui;
 use morf::geometry::Rect;

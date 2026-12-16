@@ -1,14 +1,22 @@
 //! Token-driven building blocks every component and design crate composes: text by type role,
 //! icons centred on their ink, vector art in token tones, lamps, panels and placement.
 
-use morf::geometry::Point;
+use morf::geometry::{Point, Rect};
 use morf::prelude::{
     A11y, Align, CanvasKey, Color, Draw, El, Id, IntoEl, Len, Path, block, canvas_keyed, col,
     spacer, stack, text,
 };
 
-use crate::paint::{fill_at, outline, solid, stroke};
+use crate::paint::{fill_at, linear_stops, outline, solid, stroke};
 use crate::tokens::{Face, Ink, Tokens, Tone, Type};
+
+const fn default_weight(ty: Type) -> f32 {
+    match ty {
+        Type::Title => 650.0,
+        Type::Label | Type::Micro => 500.0,
+        Type::Body | Type::Caption => 450.0,
+    }
+}
 
 /// Names a control for assistive tech, makes it focusable and gives it its hit id.
 #[must_use]
@@ -34,6 +42,7 @@ pub struct Label<'t> {
     ty: Type,
     face: Face,
     tone: Tone,
+    weight: Option<f32>,
 }
 
 /// Text set in the label role, the body face and the ink tone.
@@ -45,6 +54,7 @@ pub fn label(t: &Tokens, s: impl Into<String>) -> Label<'_> {
         ty: Type::Label,
         face: Face::Body,
         tone: Tone::Ink,
+        weight: None,
     }
 }
 
@@ -64,6 +74,12 @@ impl Label<'_> {
         self.tone = tone;
         self
     }
+    /// Overrides the variable-font `wght` axis on this label.
+    #[must_use]
+    pub fn weight(mut self, w: f32) -> Self {
+        self.weight = Some(w);
+        self
+    }
     #[must_use]
     pub fn el(self) -> El {
         self.into_el()
@@ -72,13 +88,17 @@ impl Label<'_> {
 
 impl IntoEl for Label<'_> {
     fn into_el(self) -> El {
-        ink_text(
+        let el = ink_text(
             self.t,
             self.text,
             self.ty,
             self.face,
             self.t.tone(self.tone),
-        )
+        );
+        match self.weight {
+            Some(w) => el.axes(&[("wght", w)]),
+            None => el,
+        }
     }
 }
 
@@ -175,7 +195,10 @@ pub fn glyph(t: &Tokens, ch: char, ink: Color, side: f32) -> El {
 /// Text in a type role and face, in an exact colour.
 #[must_use]
 pub fn ink_text(t: &Tokens, s: impl Into<String>, ty: Type, face: Face, ink: Color) -> El {
-    let el = text(s).text_size(t.text.get(ty)).fill(ink);
+    let el = text(s)
+        .text_size(t.text.get(ty))
+        .axes(&[("wght", default_weight(ty))])
+        .fill(ink);
     match t.fonts.get(face) {
         Some(f) => el.font(f.clone()),
         None => el,
@@ -374,6 +397,47 @@ pub fn swatch(t: &Tokens, color: Color) -> El {
 #[must_use]
 pub fn rule(t: &Tokens) -> El {
     block(Len::Fill, t.stroke.hairline).fill(t.tone(Tone::Hairline))
+}
+
+/// A 1px luminous horizontal 5-stop spectral gradient seam across its parent (`0.0 => c0@0`,
+/// `0.20 => c0@alpha`, `0.50 => c1@alpha`, `0.80 => c2@alpha`, `1.0 => c2@0`).
+#[must_use]
+pub fn spectral_seam(t: &Tokens, tones: [Tone; 3], alpha: f32) -> El {
+    let a = alpha.clamp(0.0, 1.0);
+    let [c0, c1, c2] = tones.map(|tone| t.tone(tone));
+    let key = CanvasKey::new(0x7365_616d)
+        .color(c0)
+        .color(c1)
+        .color(c2)
+        .f32(a)
+        .finish();
+    canvas_keyed(key, move |r| {
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return vec![];
+        }
+        let mut p = Path::new();
+        p.rect(Rect {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+        });
+        let mid_y = r.y + r.h * 0.5;
+        let paint = linear_stops(
+            Point::new(r.x, mid_y),
+            Point::new(r.x + r.w, mid_y),
+            &[
+                (0.0, c0.with_alpha(0.0)),
+                (0.20, c0.with_alpha(a)),
+                (0.50, c1.with_alpha(a)),
+                (0.80, c2.with_alpha(a)),
+                (1.0, c2.with_alpha(0.0)),
+            ],
+        );
+        vec![Draw::fill(p, paint)]
+    })
+    .w(Len::Fill)
+    .h(1.0)
 }
 
 /// A filled, padded panel of `children` in a column, styled by `t.chrome.panel`.

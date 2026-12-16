@@ -30,6 +30,8 @@ pub enum Variant {
     Outline,
     /// Dim ink only, easing to the tone under the pointer.
     Ghost,
+    /// Dual-accent 90° horizontal gradient jewel pill between two tones.
+    DualGradient(Tone, Tone),
 }
 
 /// A pressable control; [`Button::clicked`] reports this frame's activation.
@@ -42,6 +44,7 @@ pub struct Button<'t> {
     name: String,
     clicked: bool,
     hover: f32,
+    press: f32,
     focus: bool,
     variant: Variant,
     tone: Tone,
@@ -70,6 +73,7 @@ pub fn button<'t>(
         name: name.into(),
         clicked: activated(ui, id),
         hover: morf_kit::hover(ui, t, id),
+        press: morf_kit::press(ui, t, id),
         focus: ui.focus_visible(id),
         variant: Variant::Solid,
         tone: Tone::Accent,
@@ -138,6 +142,12 @@ impl Button<'_> {
         self.variant = v;
         self
     }
+    /// Paints a dual-accent 90° horizontal gradient jewel pill between `start` and `end`.
+    #[must_use]
+    pub fn dual_gradient(mut self, start: Tone, end: Tone) -> Self {
+        self.variant = Variant::DualGradient(start, end);
+        self
+    }
     #[must_use]
     pub fn tone(mut self, tone: Tone) -> Self {
         self.tone = tone;
@@ -169,6 +179,16 @@ impl Button<'_> {
     pub fn clicked(&self) -> bool {
         self.clicked
     }
+    /// Current eased hover progress (`0.0..=1.0`), sampled once for this frame.
+    #[must_use]
+    pub const fn hover(&self) -> f32 {
+        self.hover
+    }
+    /// Current eased press progress (`0.0..=1.0`), sampled once for this frame.
+    #[must_use]
+    pub const fn press(&self) -> f32 {
+        self.press
+    }
     /// The ink this frame: the variant's ink, eased toward the tone under a ghost's pointer.
     #[must_use]
     pub fn ink(&self) -> Color {
@@ -190,6 +210,7 @@ impl Button<'_> {
                 Family::Studio | Family::Obsidian => t.tone(self.tone),
             },
             Variant::Ghost => t.tone(Tone::Dim).mix(t.tone(self.tone), self.hover),
+            Variant::DualGradient(_, _) => t.tone(Tone::Ink),
         }
     }
     #[must_use]
@@ -210,7 +231,11 @@ fn build_button(b: Button<'_>) -> El {
         parts.push(glyph(t, ch, ink, side));
     }
     if let Some(s) = b.text {
-        parts.push(ink_text(t, s, b.ty, b.face, ink));
+        let mut txt = ink_text(t, s, b.ty, b.face, ink);
+        if matches!(b.variant, Variant::DualGradient(_, _)) {
+            txt = txt.axes(&[("wght", 600.0)]);
+        }
+        parts.push(txt);
     }
     let icon_only = parts.len() == 1 && b.icon.is_some() && b.content.is_none();
     if let Some(c) = b.content {
@@ -224,15 +249,24 @@ fn build_button(b: Button<'_>) -> El {
         .justify(Justify::Center)
         .radius(bc.radius);
     let well = t.tone(Tone::Well);
+    let press = b.press;
+    let sink = |c: Color| {
+        if press > 0.0 {
+            c.mix(well, 0.18 * press)
+        } else {
+            c
+        }
+    };
     el = match b.variant {
         Variant::Solid => {
             if t.chrome.gradient_accent {
-                let tail = tone.mix(well, 0.60);
-                let head = tone.mix(t.tone(Tone::Ink), b.hover * 0.18);
+                let tail = sink(tone.mix(well, 0.60));
+                let head = sink(tone.mix(t.tone(Tone::Ink), b.hover * 0.18));
+                let rim = (0.85 + 0.10 * press).min(1.0);
                 el.fill(box_fade(90.0, tail, head))
-                    .stroke(tone.with_alpha(0.85), t.stroke.hairline)
+                    .stroke(tone.with_alpha(rim), t.stroke.hairline)
             } else {
-                let e = el.fill(tone.mix(t.tone(Tone::Ink), b.hover * 0.15));
+                let e = el.fill(sink(tone.mix(t.tone(Tone::Ink), b.hover * 0.15)));
                 if t.family() == Family::Graphite {
                     e.stroke(tone, t.stroke.hairline)
                 } else {
@@ -241,40 +275,67 @@ fn build_button(b: Button<'_>) -> El {
             }
         }
         Variant::Soft => match t.family() {
-            Family::Studio => el.fill(
+            Family::Studio => el.fill(sink(
                 t.tone(Tone::Field)
                     .mix(t.tone(Tone::Raised), b.hover * 0.45),
-            ),
-            Family::Graphite => el
-                .fill(
+            )),
+            Family::Graphite => {
+                let bd = if press > 0.0 {
+                    t.tone(Tone::Hairline).mix(t.tone(Tone::Ink), 0.12 * press)
+                } else {
+                    t.tone(Tone::Hairline)
+                };
+                el.fill(sink(
                     t.tone(Tone::Raised)
                         .mix(t.tone(Tone::Field), b.hover * 0.35),
-                )
-                .stroke(t.tone(Tone::Hairline), t.stroke.hairline),
+                ))
+                .stroke(bd, t.stroke.hairline)
+            }
             Family::Obsidian => {
-                let tail = well.mix(tone, 0.10);
-                let head = well.mix(tone, 0.30 + 0.14 * b.hover);
-                el.fill(box_fade(90.0, tail, head))
-                    .stroke(tone.with_alpha(0.45), t.stroke.hairline)
+                let tail = sink(well.mix(tone, 0.10));
+                let head = sink(well.mix(tone, (0.30 + 0.14 * b.hover - 0.04 * press).max(0.10)));
+                el.fill(box_fade(90.0, tail, head)).stroke(
+                    tone.with_alpha((0.45 + 0.12 * press).min(1.0)),
+                    t.stroke.hairline,
+                )
             }
         },
         Variant::Outline => {
             let base = if t.family() == Family::Graphite {
-                t.tone(Tone::Surface).mix(t.tone(Tone::Raised), b.hover)
+                sink(t.tone(Tone::Surface).mix(t.tone(Tone::Raised), b.hover))
             } else if t.chrome.gradient_accent {
-                well.mix(tone, 0.10 * b.hover)
+                sink(well.mix(tone, 0.10 * b.hover))
             } else {
-                tone.with_alpha(0.10 * b.hover)
+                tone.with_alpha((0.10 * b.hover - 0.03 * press).max(0.0))
             };
-            el.stroke(tone.with_alpha(0.85), t.stroke.hairline)
+            let rim = (0.85 + 0.10 * press).min(1.0);
+            el.stroke(tone.with_alpha(rim), t.stroke.hairline)
                 .fill(base)
         }
         Variant::Ghost => {
-            if b.hover > 0.0 {
-                el.fill(tone.with_alpha(0.08 * b.hover))
+            if press > 0.0 {
+                let a = (0.036 * b.hover - 0.014 * press).max(0.014 * press);
+                el.fill(tone.with_alpha(a))
+            } else if b.hover > 0.0 {
+                el.fill(tone.with_alpha(0.036 * b.hover))
             } else {
                 el
             }
+        }
+        Variant::DualGradient(start, end) => {
+            let sink_dual = |c: Color| {
+                if press > 0.0 {
+                    c.mix(well, 0.16 * press)
+                } else {
+                    c
+                }
+            };
+            let (c_start, c_end) = (sink_dual(t.tone(start)), sink_dual(t.tone(end)));
+            let a = (0.22 + 0.12 * b.hover - 0.05 * press).clamp(0.0, 1.0);
+            let rim_a = (0.20 + 0.14 * b.hover + 0.08 * press).clamp(0.0, 1.0);
+            let rim = c_start.mix(c_end, 0.5).mix(t.tone(Tone::Ink), 0.35);
+            el.fill(box_fade(90.0, c_start.with_alpha(a), c_end.with_alpha(a)))
+                .stroke(rim.with_alpha(rim_a), 1.0)
         }
     };
     if !b.inline && !icon_only {
@@ -315,19 +376,26 @@ impl IntoEl for Button<'_> {
             .f32(side)
             .bool(self.inline)
             .bool(icon_only)
-            .u64(self.variant as u64)
             .color(tone)
             .f32(self.hover)
+            .f32(self.press)
             .f32(t.space.xs)
             .f32(bc.radius)
             .bool(self.focus);
         k = match self.variant {
-            Variant::Solid => k.color(t.tone(Tone::Ink)),
+            Variant::Solid => k.u64(0).color(t.tone(Tone::Ink)).f32(t.stroke.hairline),
             Variant::Soft => k
-                .opt_color(bc.border.map(|bd| t.tone(bd)))
-                .f32(bc.border_width),
-            Variant::Outline => k.f32(t.stroke.hairline),
-            Variant::Ghost => k,
+                .u64(1)
+                .color(t.tone(Tone::Hairline))
+                .color(t.tone(Tone::Ink))
+                .f32(t.stroke.hairline),
+            Variant::Outline => k.u64(2).f32(t.stroke.hairline),
+            Variant::Ghost => k.u64(3),
+            Variant::DualGradient(start, end) => k
+                .u64(4)
+                .color(t.tone(start))
+                .color(t.tone(end))
+                .color(t.tone(Tone::Ink)),
         };
         if !self.inline && !icon_only {
             k = k.f32(t.size.control).f32(t.space.s);

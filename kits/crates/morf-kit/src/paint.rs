@@ -22,15 +22,39 @@ fn stop(offset: f32, c: Color) -> ColorStop {
 /// fading from `tail` to `head` (or reversed when `reverse` is true for counter-clockwise bipolar).
 #[must_use]
 pub fn conic_sweep(c: Point, lo: f32, hi: f32, tail: Color, head: Color, reverse: bool) -> Paint {
+    conic_sweep_padded(c, lo, hi, 0.0, tail, head, reverse)
+}
+
+/// Like [`conic_sweep`], expanding the angular gradient span symmetrically outward by `pad_turn`
+/// full-circle turns on each end (clamped so `sweep_angle <= 0.98 * TAU`) so `Cap::Round`
+/// semicircular endcaps protruding past `lo` or `hi` stay strictly inside `[0.0, 1.0]` without
+/// wrapping across the `ConicEx` `mod(..., TAU)` branch cut.
+#[must_use]
+pub fn conic_sweep_padded(
+    c: Point,
+    lo: f32,
+    hi: f32,
+    pad_turn: f32,
+    tail: Color,
+    head: Color,
+    reverse: bool,
+) -> Paint {
     let pi = std::f32::consts::PI;
+    let tau = std::f32::consts::TAU;
     let (lo, hi) = (lo.min(hi).clamp(0.0, 1.0), lo.max(hi).clamp(0.0, 1.0));
+    let base_sweep = 1.5 * pi * (hi - lo);
+    let max_pad = 0.5 * (0.98 * tau - base_sweep).max(0.0);
+    let pad_rad = (pad_turn.max(0.0) * tau).min(max_pad);
+    // Perceptual midpoint in linear-light blending (~55% sRGB contrast halfway around the arc)
+    // while keeping mirror-symmetry at offset 0.5 for counter-clockwise bipolar sweeps.
+    let mid = tail.mix(head, 0.28);
     let (a, b) = if reverse { (head, tail) } else { (tail, head) };
     Paint::Gradient(Gradient::ConicEx {
         center: c,
-        start_angle: 0.75 * pi + 1.5 * pi * lo,
-        sweep_angle: (1.5 * pi * (hi - lo)).max(1e-3),
+        start_angle: 0.75 * pi + 1.5 * pi * lo - pad_rad,
+        sweep_angle: (base_sweep + 2.0 * pad_rad).max(1e-3),
         spread: SpreadMode::Clamp,
-        stops: vec![stop(0.0, a), stop(1.0, b)].into(),
+        stops: vec![stop(0.0, a), stop(0.5, mid), stop(1.0, b)].into(),
     })
 }
 

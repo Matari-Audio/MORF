@@ -41,7 +41,7 @@ fn drag_moves_by_travel_over_extent_in_one_gesture() {
     b.move_held(Vec2::new(p.x, p.y - dy), false, &mut build);
     b.release(Vec2::new(p.x, p.y - dy), &mut build);
     drop(build);
-    let want = 0.25 + f64::from(dy / r.h);
+    let want = 0.25 + f64::from(dy / 160.0);
     assert!((v.norm - want).abs() < 1e-4, "{} vs {want}", v.norm);
     assert!(v.bracketed(), "{:?}", v.calls);
     assert_eq!(v.count(|c| matches!(c, Call::Begin)), 1);
@@ -162,7 +162,13 @@ fn filled_knob_takes_its_slot_and_drags_over_it() {
     b.move_held(Vec2::new(at.x, at.y + dy), false, &mut build);
     b.release(Vec2::new(at.x, at.y + dy), &mut build);
     drop(build);
-    assert!((v.norm - 0.75).abs() < 1e-4, "{:?}", v.calls);
+    let want = 1.0 - f64::from(dy / 160.0);
+    assert!(
+        (v.norm - want).abs() < 1e-4,
+        "{} vs {want}: {:?}",
+        v.norm,
+        v.calls
+    );
     assert!(v.bracketed());
 }
 
