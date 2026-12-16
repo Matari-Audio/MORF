@@ -29,7 +29,7 @@ env:
 jobs:
   linux-vulkan-validation:
     name: Layer 1 — Linux Vulkan SyncVal + GPU-AV (lavapipe)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -106,7 +106,7 @@ jobs:
 
   linux-window-protocols:
     name: Layer 2 — Linux X11 (Xvfb) + Wayland (headless weston)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -297,7 +297,7 @@ jobs:
 
   macos-metal-validation:
     name: Layer 5 — macOS Metal Debug Layer + Main-Thread Open
-    runs-on: macos-15
+    runs-on: ${{ vars.RUNNER_OSS_MACOS || 'macos-15' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -351,7 +351,7 @@ jobs:
       - windows-d3d-validation
       - macos-metal-validation
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - name: Verify all GPU & protocol layers passed
