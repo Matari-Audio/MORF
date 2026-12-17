@@ -24,10 +24,12 @@ use objc2_foundation::{
     NSRangePointer, NSRect, NSSize, NSString, NSURL,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_void};
 use std::ptr::{NonNull, null, null_mut};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 type Ptr = *mut c_void;
 
@@ -43,6 +45,15 @@ struct CfRunLoopSourceContext {
     schedule: Option<unsafe extern "C" fn(Ptr, Ptr, Ptr)>,
     cancel: Option<unsafe extern "C" fn(Ptr, Ptr, Ptr)>,
     perform: Option<unsafe extern "C" fn(Ptr)>,
+}
+
+#[repr(C)]
+struct CfRunLoopTimerContext {
+    version: isize,
+    info: Ptr,
+    retain: Option<unsafe extern "C" fn(Ptr) -> Ptr>,
+    release: Option<unsafe extern "C" fn(Ptr)>,
+    copy_description: Option<unsafe extern "C" fn(Ptr) -> Ptr>,
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -78,7 +89,9 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFRunLoopDefaultMode: Ptr;
+    static kCFRunLoopCommonModes: Ptr;
     fn CFRunLoopGetCurrent() -> Ptr;
+    fn CFRunLoopGetMain() -> Ptr;
     fn CFRunLoopWakeUp(rl: Ptr);
     fn CFRunLoopSourceCreate(
         allocator: Ptr,
@@ -89,9 +102,35 @@ unsafe extern "C" {
     fn CFRunLoopSourceInvalidate(source: Ptr);
     fn CFRunLoopAddSource(rl: Ptr, source: Ptr, mode: Ptr);
     fn CFRunLoopRemoveSource(rl: Ptr, source: Ptr, mode: Ptr);
+    fn CFRunLoopTimerCreate(
+        allocator: Ptr,
+        fire_date: f64,
+        interval: f64,
+        flags: usize,
+        order: isize,
+        callout: unsafe extern "C" fn(Ptr, Ptr),
+        context: *mut CfRunLoopTimerContext,
+    ) -> Ptr;
+    fn CFRunLoopTimerSetNextFireDate(timer: Ptr, fire_date: f64);
+    fn CFRunLoopTimerInvalidate(timer: Ptr);
+    fn CFRunLoopAddTimer(rl: Ptr, timer: Ptr, mode: Ptr);
+    fn CFRunLoopRemoveTimer(rl: Ptr, timer: Ptr, mode: Ptr);
+    fn CFAbsoluteTimeGetCurrent() -> f64;
     fn CFRetain(cf: Ptr) -> Ptr;
     fn CFRelease(cf: Ptr);
     fn CFRunLoopRunInMode(mode: Ptr, seconds: f64, return_after_source_handled: u8) -> i32;
+}
+
+const FAR_FUTURE_CFA: f64 = 1.0e15;
+
+#[inline]
+unsafe fn common_runloop_mode() -> Ptr {
+    let m = unsafe { kCFRunLoopCommonModes };
+    if m.is_null() {
+        unsafe { kCFRunLoopDefaultMode }
+    } else {
+        m
+    }
 }
 
 unsafe extern "C" fn wake_source_perform(_info: Ptr) {}
@@ -131,8 +170,8 @@ impl MacWake {
             // SAFETY: `ctx` is initialized for version 0 and copied by `CFRunLoopSourceCreate`.
             source = unsafe { CFRunLoopSourceCreate(null_mut(), 0, &mut ctx) };
             if !source.is_null() {
-                // SAFETY: `rl`, `source`, and `kCFRunLoopDefaultMode` are valid CoreFoundation refs.
-                unsafe { CFRunLoopAddSource(rl, source, kCFRunLoopDefaultMode) };
+                // SAFETY: `rl`, `source`, and `common_runloop_mode()` are valid CoreFoundation refs.
+                unsafe { CFRunLoopAddSource(rl, source, common_runloop_mode()) };
             }
         }
         Self(Mutex::new(MacWakeInner { rl, source }))
@@ -161,7 +200,7 @@ impl MacWake {
         if !source.is_null() {
             if !rl.is_null() {
                 // SAFETY: `rl` and `source` are still retained and valid until `CFRelease` below.
-                unsafe { CFRunLoopRemoveSource(rl, source, kCFRunLoopDefaultMode) };
+                unsafe { CFRunLoopRemoveSource(rl, source, common_runloop_mode()) };
             }
             // SAFETY: `source` was created in `current()` and is invalidated/released once here.
             unsafe {
@@ -181,11 +220,504 @@ impl Drop for MacWake {
     }
 }
 
+// ---- Safe Main-Thread Dispatcher & CFRunLoop Pump (`CFRunLoopGetMain` + `kCFRunLoopCommonModes`) ----
+
+pub(super) fn is_main_thread() -> bool {
+    MainThreadMarker::new().is_some()
+}
+
+struct GlobalMainQueue {
+    rl: Ptr,
+    source: Ptr,
+    tasks: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+}
+
+// SAFETY: `CFRunLoopRef` and `CFRunLoopSourceRef` are thread-safe to signal/wake across threads,
+// and `tasks` is synchronized via `Mutex`.
+unsafe impl Send for GlobalMainQueue {}
+unsafe impl Sync for GlobalMainQueue {}
+
+unsafe extern "C" fn global_main_queue_perform(info: Ptr) {
+    if info.is_null() || MainThreadMarker::new().is_none() {
+        return;
+    }
+    let q = unsafe { &*info.cast::<GlobalMainQueue>() };
+    autoreleasepool(|_| {
+        // Bound per-turn drain to current queue length (NASA Power of 10: no unbounded re-queue spin).
+        let bound = q.tasks.lock().unwrap_or_else(|e| e.into_inner()).len();
+        for _ in 0..bound {
+            let next = q
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            let Some(task) = next else { break };
+            task();
+        }
+        let still_pending = !q.tasks.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if still_pending && !q.source.is_null() && !q.rl.is_null() {
+            unsafe {
+                CFRunLoopSourceSignal(q.source);
+                CFRunLoopWakeUp(q.rl);
+            }
+        }
+    });
+}
+
+fn global_main_queue() -> Option<&'static GlobalMainQueue> {
+    static QUEUE: OnceLock<Option<&'static GlobalMainQueue>> = OnceLock::new();
+    *QUEUE.get_or_init(|| unsafe {
+        let rl = CFRunLoopGetMain();
+        if rl.is_null() {
+            return None;
+        }
+        CFRetain(rl);
+        let boxed = Box::into_raw(Box::new(GlobalMainQueue {
+            rl,
+            source: null_mut(),
+            tasks: Mutex::new(VecDeque::new()),
+        }));
+        let mut ctx = CfRunLoopSourceContext {
+            version: 0,
+            info: boxed.cast(),
+            retain: None,
+            release: None,
+            copy_description: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(global_main_queue_perform),
+        };
+        let source = CFRunLoopSourceCreate(null_mut(), 0, &mut ctx);
+        if source.is_null() {
+            drop(Box::from_raw(boxed));
+            CFRelease(rl);
+            return None;
+        }
+        (*boxed).source = source;
+        CFRunLoopAddSource(rl, source, common_runloop_mode());
+        Some(&*boxed)
+    })
+}
+
+pub(super) fn dispatch_on_main(
+    task: impl FnOnce() + Send + 'static,
+) -> Result<(), super::MainThreadError> {
+    let q = global_main_queue().ok_or(super::MainThreadError::RunLoopUnavailable)?;
+    q.tasks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(Box::new(task));
+    unsafe {
+        CFRunLoopSourceSignal(q.source);
+        CFRunLoopWakeUp(q.rl);
+    }
+    Ok(())
+}
+
+pub(super) fn run_on_main<R: Send + 'static>(
+    timeout: Option<Duration>,
+    task: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, super::MainThreadError> {
+    if MainThreadMarker::new().is_some() {
+        return Ok(autoreleasepool(|_| task()));
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    dispatch_on_main(move || {
+        let _ = tx.send(task());
+    })?;
+    match timeout {
+        Some(dur) => rx.recv_timeout(dur).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => super::MainThreadError::TimedOut,
+            mpsc::RecvTimeoutError::Disconnected => super::MainThreadError::Closed,
+        }),
+        None => rx.recv().map_err(|_| super::MainThreadError::Closed),
+    }
+}
+
+trait MainPumpTask {
+    fn step(&mut self) -> super::MainThreadStep;
+}
+
+struct TypedPumpTask<S, F> {
+    state: S,
+    step: F,
+}
+
+impl<S, F: FnMut(&mut S) -> super::MainThreadStep> MainPumpTask for TypedPumpTask<S, F> {
+    fn step(&mut self) -> super::MainThreadStep {
+        (self.step)(&mut self.state)
+    }
+}
+
+thread_local! {
+    static MAIN_PUMPS: RefCell<HashMap<u64, Box<dyn MainPumpTask>>> = RefCell::default();
+}
+
+struct MacPumpCtrl {
+    rl: Ptr,
+    source: Ptr,
+    timer: Ptr,
+    pending_init: Option<Box<dyn FnOnce() -> Box<dyn MainPumpTask> + Send>>,
+}
+
+// SAFETY: `CFRunLoopRef`, `CFRunLoopSourceRef`, and `CFRunLoopTimerRef` are thread-safe to signal,
+// reschedule, and invalidate under `Mutex` synchronization.
+unsafe impl Send for MacPumpCtrl {}
+
+pub(super) struct MacPumpShared {
+    id: u64,
+    active: AtomicBool,
+    closing: AtomicBool,
+    ctrl: Mutex<MacPumpCtrl>,
+}
+
+impl std::fmt::Debug for MacPumpShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacPumpShared")
+            .field("id", &self.id)
+            .field("active", &self.active.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+unsafe extern "C" fn cf_retain_pump(info: Ptr) -> Ptr {
+    if !info.is_null() {
+        unsafe { Arc::increment_strong_count(info.cast::<MacPumpShared>()) };
+    }
+    info
+}
+
+unsafe extern "C" fn cf_release_pump(info: Ptr) {
+    if !info.is_null() {
+        unsafe { Arc::decrement_strong_count(info.cast::<MacPumpShared>()) };
+    }
+}
+
+unsafe extern "C" fn pump_source_perform(info: Ptr) {
+    if !info.is_null() {
+        pump_drive_on_main(unsafe { &*info.cast::<MacPumpShared>() });
+    }
+}
+
+unsafe extern "C" fn pump_timer_callout(_timer: Ptr, info: Ptr) {
+    if !info.is_null() {
+        pump_drive_on_main(unsafe { &*info.cast::<MacPumpShared>() });
+    }
+}
+
+fn pump_detach_cf(shared: &MacPumpShared) {
+    let (rl, source, timer, stale_init) = {
+        let mut g = shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        let tup = (g.rl, g.source, g.timer, g.pending_init.take());
+        g.rl = null_mut();
+        g.source = null_mut();
+        g.timer = null_mut();
+        tup
+    };
+    drop(stale_init);
+    unsafe {
+        let mode = common_runloop_mode();
+        if !source.is_null() {
+            if !rl.is_null() {
+                CFRunLoopRemoveSource(rl, source, mode);
+            }
+            CFRunLoopSourceInvalidate(source);
+            CFRelease(source);
+        }
+        if !timer.is_null() {
+            if !rl.is_null() {
+                CFRunLoopRemoveTimer(rl, timer, mode);
+            }
+            CFRunLoopTimerInvalidate(timer);
+            CFRelease(timer);
+        }
+        if !rl.is_null() {
+            CFRelease(rl);
+        }
+    }
+}
+
+fn pump_drive_on_main(shared: &MacPumpShared) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    autoreleasepool(|_| {
+        if shared.closing.load(Ordering::Acquire) {
+            let removed = MAIN_PUMPS
+                .try_with(|m| m.borrow_mut().remove(&shared.id))
+                .ok()
+                .flatten();
+            drop(removed);
+            shared.active.store(false, Ordering::Release);
+            pump_detach_cf(shared);
+            return;
+        }
+        let init_fn = shared
+            .ctrl
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_init
+            .take();
+        if let Some(init) = init_fn {
+            let task = init();
+            MAIN_PUMPS.with_borrow_mut(|m| {
+                m.insert(shared.id, task);
+            });
+        }
+        let Some(mut task) = MAIN_PUMPS
+            .try_with(|m| m.borrow_mut().remove(&shared.id))
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        let step_res = if shared.closing.load(Ordering::Acquire) {
+            super::MainThreadStep::Close
+        } else {
+            task.step()
+        };
+        if shared.closing.load(Ordering::Acquire)
+            || matches!(step_res, super::MainThreadStep::Close)
+        {
+            shared.closing.store(true, Ordering::Release);
+            shared.active.store(false, Ordering::Release);
+            drop(task);
+            pump_detach_cf(shared);
+            return;
+        }
+        MAIN_PUMPS.with_borrow_mut(|m| {
+            m.insert(shared.id, task);
+        });
+        if shared.closing.load(Ordering::Acquire) {
+            let raced = MAIN_PUMPS.with_borrow_mut(|m| m.remove(&shared.id));
+            drop(raced);
+            shared.active.store(false, Ordering::Release);
+            pump_detach_cf(shared);
+            return;
+        }
+        let next_fire = match step_res {
+            super::MainThreadStep::Idle => FAR_FUTURE_CFA,
+            super::MainThreadStep::After(dur) => unsafe {
+                CFAbsoluteTimeGetCurrent() + dur.as_secs_f64().max(0.0)
+            },
+            super::MainThreadStep::Close => FAR_FUTURE_CFA,
+        };
+        let g = shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.timer.is_null() {
+            unsafe { CFRunLoopTimerSetNextFireDate(g.timer, next_fire) };
+        }
+    });
+}
+
+impl MacPumpShared {
+    pub(super) fn spawn<S: 'static>(
+        init: impl FnOnce(super::MainThreadWaker) -> S + Send + 'static,
+        step: impl FnMut(&mut S) -> super::MainThreadStep + Send + 'static,
+    ) -> Result<Arc<Self>, super::MainThreadError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let rl = unsafe { CFRunLoopGetMain() };
+        if rl.is_null() {
+            return Err(super::MainThreadError::RunLoopUnavailable);
+        }
+        unsafe { CFRetain(rl) };
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(Self {
+            id,
+            active: AtomicBool::new(true),
+            closing: AtomicBool::new(false),
+            ctrl: Mutex::new(MacPumpCtrl {
+                rl,
+                source: null_mut(),
+                timer: null_mut(),
+                pending_init: None,
+            }),
+        });
+        let waker = super::MainThreadWaker::from_mac(Arc::clone(&shared));
+        let info_ptr = Arc::as_ptr(&shared) as Ptr;
+        let mut src_ctx = CfRunLoopSourceContext {
+            version: 0,
+            info: info_ptr,
+            retain: Some(cf_retain_pump),
+            release: Some(cf_release_pump),
+            copy_description: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(pump_source_perform),
+        };
+        let source = unsafe { CFRunLoopSourceCreate(null_mut(), 0, &mut src_ctx) };
+        if source.is_null() {
+            unsafe { CFRelease(rl) };
+            return Err(super::MainThreadError::RunLoopUnavailable);
+        }
+        let mut tmr_ctx = CfRunLoopTimerContext {
+            version: 0,
+            info: info_ptr,
+            retain: Some(cf_retain_pump),
+            release: Some(cf_release_pump),
+            copy_description: None,
+        };
+        let timer = unsafe {
+            CFRunLoopTimerCreate(
+                null_mut(),
+                FAR_FUTURE_CFA,
+                FAR_FUTURE_CFA,
+                0,
+                0,
+                pump_timer_callout,
+                &mut tmr_ctx,
+            )
+        };
+        if timer.is_null() {
+            unsafe {
+                CFRunLoopSourceInvalidate(source);
+                CFRelease(source);
+                CFRelease(rl);
+            }
+            return Err(super::MainThreadError::RunLoopUnavailable);
+        }
+        if MainThreadMarker::new().is_some() {
+            let task: Box<dyn MainPumpTask> = Box::new(TypedPumpTask {
+                state: autoreleasepool(|_| init(waker)),
+                step,
+            });
+            MAIN_PUMPS.with_borrow_mut(|m| {
+                m.insert(id, task);
+            });
+            {
+                let mut g = shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                g.source = source;
+                g.timer = timer;
+            }
+            unsafe {
+                let mode = common_runloop_mode();
+                CFRunLoopAddSource(rl, source, mode);
+                CFRunLoopAddTimer(rl, timer, mode);
+                CFRunLoopSourceSignal(source);
+                CFRunLoopWakeUp(rl);
+            }
+        } else {
+            let init_box: Box<dyn FnOnce() -> Box<dyn MainPumpTask> + Send> = Box::new(move || {
+                Box::new(TypedPumpTask {
+                    state: init(waker),
+                    step,
+                })
+            });
+            {
+                let mut g = shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                g.source = source;
+                g.timer = timer;
+                g.pending_init = Some(init_box);
+            }
+            unsafe {
+                let mode = common_runloop_mode();
+                CFRunLoopAddSource(rl, source, mode);
+                CFRunLoopAddTimer(rl, timer, mode);
+                CFRunLoopSourceSignal(source);
+                CFRunLoopWakeUp(rl);
+            }
+        }
+        Ok(shared)
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire)
+    }
+
+    pub(super) fn wake(&self) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let g = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.source.is_null() && !g.rl.is_null() {
+            unsafe {
+                CFRunLoopSourceSignal(g.source);
+                CFRunLoopWakeUp(g.rl);
+            }
+        }
+    }
+
+    pub(super) fn set_next_fire(&self, after: Option<Duration>) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let fire = after.map_or(FAR_FUTURE_CFA, |d| unsafe {
+            CFAbsoluteTimeGetCurrent() + d.as_secs_f64().max(0.0)
+        });
+        let g = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.timer.is_null() && !g.rl.is_null() {
+            unsafe {
+                CFRunLoopTimerSetNextFireDate(g.timer, fire);
+                CFRunLoopWakeUp(g.rl);
+            }
+        }
+    }
+
+    pub(super) fn close(self: &Arc<Self>) {
+        self.closing.store(true, Ordering::Release);
+        if MainThreadMarker::new().is_some() {
+            pump_drive_on_main(self);
+            return;
+        }
+        let already_detached = {
+            let g = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            !self.active.load(Ordering::Acquire) && g.source.is_null() && g.timer.is_null()
+        };
+        if already_detached {
+            return;
+        }
+        let me = Arc::clone(self);
+        if run_on_main(Some(Duration::from_secs(2)), move || {
+            pump_drive_on_main(&me);
+        })
+        .is_err()
+        {
+            let g = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.source.is_null() && !g.rl.is_null() {
+                unsafe {
+                    CFRunLoopSourceSignal(g.source);
+                    CFRunLoopWakeUp(g.rl);
+                }
+            }
+        }
+    }
+}
+
+fn query_screen_names(mtm: MainThreadMarker) -> Vec<String> {
+    autoreleasepool(|_| {
+        let mut names = Vec::new();
+        for scr in NSScreen::screens(mtm).iter() {
+            let name = scr.localizedName().to_string();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    })
+}
+
+pub(super) fn dock_outputs() -> Vec<String> {
+    if let Some(mtm) = MainThreadMarker::new() {
+        return query_screen_names(mtm);
+    }
+    run_on_main(Some(Duration::from_millis(50)), || {
+        MainThreadMarker::new()
+            .map(query_screen_names)
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
 struct AppKitEventQueue {
     events: Vec<NativeEvent>,
     ime_events: Vec<NativeImeEvent>,
     drops: Vec<InboundDropEvent>,
+    event_waker: Option<super::MainThreadWaker>,
     scale: f64,
+    last_phys_size: (u32, u32),
     dragging: bool,
     family: usize,
     cursor: NativeCursor,
@@ -196,6 +728,9 @@ struct AppKitEventQueue {
     ime_rect: Option<crate::LogicalRect>,
     marked_text: String,
     ime_handled_keydown: bool,
+    dock: Option<crate::shell::DockOptions>,
+    owned_panel: Option<*mut NSWindow>,
+    observing_screen_params: bool,
 }
 
 thread_local! {
@@ -208,10 +743,24 @@ fn view_key(view: &NSView) -> usize {
 }
 
 fn with_view<T>(view: &NSView, f: impl FnOnce(&mut AppKitEventQueue) -> T) -> Option<T> {
-    VIEWS
-        .try_with(|views| views.borrow_mut().get_mut(&view_key(view)).map(f))
+    let (out, waker) = VIEWS
+        .try_with(|views| {
+            let mut map = views.borrow_mut();
+            let q = map.get_mut(&view_key(view))?;
+            let before = (q.events.len(), q.ime_events.len(), q.drops.len());
+            let res = f(q);
+            let grew = q.events.len() > before.0
+                || q.ime_events.len() > before.1
+                || q.drops.len() > before.2;
+            let wake = if grew { q.event_waker.clone() } else { None };
+            Some((res, wake))
+        })
         .ok()
-        .flatten()
+        .flatten()?;
+    if let Some(w) = waker {
+        w.wake();
+    }
+    Some(out)
 }
 
 fn push_view_event(view: &NSView, ev: NativeEvent) {
@@ -428,13 +977,14 @@ extern "C-unwind" fn set_frame_size_imp(view: *const NSView, _cmd: Sel, size: NS
     // SAFETY: `view` is a subclass of `NSView`; forwarding `setFrameSize:` to `NSView` superclass.
     let _: () = unsafe { msg_send![super(view, NSView::class()), setFrameSize: size] };
     let s = view_scale(view);
-    push_view_event(
-        view,
-        NativeEvent::Resize(
-            (size.width * s).round() as u32,
-            (size.height * s).round() as u32,
-        ),
+    let (pw, ph) = (
+        (size.width * s).round().max(1.0) as u32,
+        (size.height * s).round().max(1.0) as u32,
     );
+    with_view(view, |q| {
+        q.last_phys_size = (pw, ph);
+        q.events.push(NativeEvent::Resize(pw, ph));
+    });
 }
 
 extern "C-unwind" fn backing_changed_imp(view: *const NSView, _cmd: Sel) {
@@ -445,28 +995,131 @@ extern "C-unwind" fn backing_changed_imp(view: *const NSView, _cmd: Sel) {
     // SAFETY: `view` is a subclass of `NSView`; forwarding `viewDidChangeBackingProperties` to superclass.
     let _: () = unsafe { msg_send![super(view, NSView::class()), viewDidChangeBackingProperties] };
     let scale = query_scale(view);
+    let r = view.bounds();
+    let (pw, ph) = (
+        (r.size.width * scale).round().max(1.0) as u32,
+        (r.size.height * scale).round().max(1.0) as u32,
+    );
     let changed = with_view(view, |q| {
-        if q.scale == scale {
+        if (q.scale - scale).abs() <= 1e-4 {
             return false;
         }
         q.scale = scale;
+        q.last_phys_size = (pw, ph);
         q.events.push(NativeEvent::ScaleChanged(scale));
+        q.events.push(NativeEvent::Resize(pw, ph));
         true
     })
     .unwrap_or(false);
-    if changed {
-        if let Some(layer) = view.layer() {
-            layer.setContentsScale(scale);
-        }
-        let r = view.bounds();
-        push_view_event(
-            view,
-            NativeEvent::Resize(
-                (r.size.width * scale).round() as u32,
-                (r.size.height * scale).round() as u32,
-            ),
-        );
+    if changed && let Some(layer) = view.layer() {
+        layer.setContentsScale(scale);
     }
+}
+
+extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel) {
+    // SAFETY: AppKit invokes `viewDidMoveToWindow` with a live `NSView` subclass receiver.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
+    // SAFETY: `view` is a subclass of `NSView`; forwarding `viewDidMoveToWindow` to superclass.
+    let _: () = unsafe { msg_send![super(view, NSView::class()), viewDidMoveToWindow] };
+    let Some(win) = view.window() else {
+        return;
+    };
+    let scale = query_scale(view);
+    let r = view.bounds();
+    let (pw, ph) = (
+        (r.size.width * scale).round().max(1.0) as u32,
+        (r.size.height * scale).round().max(1.0) as u32,
+    );
+    let scale_changed = with_view(view, |q| {
+        let sc = (q.scale - scale).abs() > 1e-4;
+        if sc {
+            q.scale = scale;
+            q.events.push(NativeEvent::ScaleChanged(scale));
+        }
+        if sc || q.last_phys_size != (pw, ph) {
+            q.last_phys_size = (pw, ph);
+            q.events.push(NativeEvent::Resize(pw, ph));
+        }
+        sc
+    })
+    .unwrap_or(false);
+    if scale_changed && let Some(layer) = view.layer() {
+        layer.setContentsScale(scale);
+    }
+    win.invalidateCursorRectsForView(view);
+}
+
+extern "C-unwind" fn screen_params_changed_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    _notif: *const AnyObject,
+) {
+    // SAFETY: `NSNotificationCenter` invokes selector on main thread while observer is registered.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
+    let Some((opts, panel_ptr)) =
+        with_view(view, |q| Some((q.dock.clone()?, q.owned_panel?))).flatten()
+    else {
+        return;
+    };
+    if panel_ptr.is_null() {
+        return;
+    }
+    let mtm = view.mtm();
+    autoreleasepool(|_| {
+        // SAFETY: `owned_panel` is cleared before `panel.close()` in `AppKitWindow::destroy`.
+        let panel = unsafe { &*panel_ptr };
+        let scr = if opts.output.is_some() {
+            find_screen(mtm, opts.output.as_deref()).or_else(|| panel.screen())
+        } else {
+            panel.screen().or_else(|| NSScreen::mainScreen(mtm))
+        };
+        let Some(scr) = scr else { return };
+        let vf = scr.visibleFrame();
+        let (fx, fy, fw, fh) = super::dock::macos_dock_frame(
+            opts.edge,
+            opts.thickness_px,
+            (vf.origin.x, vf.origin.y, vf.size.width, vf.size.height),
+        );
+        let new_scale = scr.backingScaleFactor();
+        let new_scale = if new_scale.is_finite() && new_scale > 0.0 {
+            new_scale.clamp(0.25, 8.0)
+        } else {
+            1.0
+        };
+        let scale_changed = with_view(view, |q| {
+            if (q.scale - new_scale).abs() <= 1e-4 {
+                return false;
+            }
+            q.scale = new_scale;
+            q.events.push(NativeEvent::ScaleChanged(new_scale));
+            true
+        })
+        .unwrap_or(false);
+        if scale_changed && let Some(layer) = view.layer() {
+            layer.setContentsScale(new_scale);
+        }
+        let target = NSRect::new(NSPoint::new(fx, fy), NSSize::new(fw, fh));
+        if panel.frame() != target {
+            panel.setFrame_display(target, true);
+        }
+        let target_size = NSSize::new(fw, fh);
+        if view.bounds().size != target_size {
+            view.setFrameSize(target_size);
+        } else if scale_changed {
+            let (pw, ph) = (
+                (fw * new_scale).round().max(1.0) as u32,
+                (fh * new_scale).round().max(1.0) as u32,
+            );
+            with_view(view, |q| {
+                q.last_phys_size = (pw, ph);
+                q.events.push(NativeEvent::Resize(pw, ph));
+            });
+        }
+    });
 }
 
 #[allow(deprecated)]
@@ -1032,6 +1685,15 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
                 backing_changed_imp as extern "C-unwind" fn(*const NSView, Sel),
             );
             builder.add_method(
+                sel!(viewDidMoveToWindow),
+                view_did_move_to_window_imp as extern "C-unwind" fn(*const NSView, Sel),
+            );
+            builder.add_method(
+                sel!(morfScreenParamsChanged:),
+                screen_params_changed_imp
+                    as extern "C-unwind" fn(*const NSView, Sel, *const AnyObject),
+            );
+            builder.add_method(
                 sel!(becomeFirstResponder),
                 gain_focus_imp as extern "C-unwind" fn(*const NSView, Sel) -> Bool,
             );
@@ -1163,6 +1825,105 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
     })
 }
 
+extern "C-unwind" fn yes_panel_imp(_panel: *const NSPanel, _cmd: Sel) -> Bool {
+    Bool::YES
+}
+
+extern "C-unwind" fn no_panel_imp(_panel: *const NSPanel, _cmd: Sel) -> Bool {
+    Bool::NO
+}
+
+/// Registers a per-dylib-unique borderless non-activating `NSPanel` subclass overriding
+/// `canBecomeKeyWindow -> YES` and `canBecomeMainWindow -> NO` so docked panels accept keyboard
+/// input on click without stealing active-app or main-window status from the host DAW.
+fn ensure_dock_panel_class() -> Option<&'static AnyClass> {
+    static PANEL_CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+    *PANEL_CLASS.get_or_init(|| {
+        let name = CString::new(format!(
+            "MorfDockPanel_{:x}",
+            yes_panel_imp as *const () as usize
+        ))
+        .ok()?;
+        if let Some(existing) = AnyClass::get(&name) {
+            return Some(existing);
+        }
+        let mut builder = ClassBuilder::new(&name, NSPanel::class())?;
+        // SAFETY: `canBecomeKeyWindow` and `canBecomeMainWindow` take no extra arguments and return `BOOL`.
+        unsafe {
+            builder.add_method(
+                sel!(canBecomeKeyWindow),
+                yes_panel_imp as extern "C-unwind" fn(*const NSPanel, Sel) -> Bool,
+            );
+            builder.add_method(
+                sel!(canBecomeMainWindow),
+                no_panel_imp as extern "C-unwind" fn(*const NSPanel, Sel) -> Bool,
+            );
+        }
+        Some(builder.register())
+    })
+}
+
+fn alloc_dock_panel(
+    cls: &'static AnyClass,
+    rect: NSRect,
+    mask: NSWindowStyleMask,
+    _mtm: MainThreadMarker,
+) -> Option<Retained<NSPanel>> {
+    // SAFETY: `cls` is a registered `NSPanel` subclass and we hold `MainThreadMarker`.
+    let alloc: Allocated<NSPanel> = unsafe { msg_send![cls, alloc] };
+    // SAFETY: `initWithContentRect:styleMask:backing:defer:` is `NSPanel`'s designated initializer.
+    unsafe {
+        msg_send![
+            alloc,
+            initWithContentRect: rect,
+            styleMask: mask,
+            backing: NSBackingStoreType::Buffered,
+            defer: Bool::NO
+        ]
+    }
+}
+
+fn register_screen_params_observer(view: &NSView) -> bool {
+    let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") else {
+        return false;
+    };
+    let notif_name = NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
+    // SAFETY: `NSNotificationCenter.defaultCenter` is valid on main thread; observer is removed in `destroy`.
+    unsafe {
+        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+        if center.is_null() {
+            return false;
+        }
+        let _: () = msg_send![
+            center,
+            addObserver: view,
+            selector: sel!(morfScreenParamsChanged:),
+            name: &*notif_name,
+            object: null::<AnyObject>()
+        ];
+    }
+    true
+}
+
+fn unregister_screen_params_observer(view: &NSView) {
+    let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") else {
+        return;
+    };
+    let notif_name = NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
+    // SAFETY: Removes our `NSApplicationDidChangeScreenParametersNotification` observer before view teardown.
+    unsafe {
+        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+        if !center.is_null() {
+            let _: () = msg_send![
+                center,
+                removeObserver: view,
+                name: &*notif_name,
+                object: null::<AnyObject>()
+            ];
+        }
+    }
+}
+
 fn alloc_custom_view(
     cls: &'static AnyClass,
     frame: NSRect,
@@ -1190,13 +1951,18 @@ fn query_scale(view_or_parent: &NSView) -> f64 {
         1.0
     };
     if s.is_finite() && s > 0.0 {
-        s.clamp(1.0, 4.0)
+        s.clamp(0.25, 8.0)
     } else {
         1.0
     }
 }
 
 fn setup_view(view: &NSView, scale: f64, family: usize) {
+    let r = view.bounds();
+    let init_phys = (
+        (r.size.width * scale).round().max(1.0) as u32,
+        (r.size.height * scale).round().max(1.0) as u32,
+    );
     VIEWS.with_borrow_mut(|views| {
         views.insert(
             view_key(view),
@@ -1204,7 +1970,9 @@ fn setup_view(view: &NSView, scale: f64, family: usize) {
                 events: Vec::new(),
                 ime_events: Vec::new(),
                 drops: Vec::new(),
+                event_waker: None,
                 scale,
+                last_phys_size: init_phys,
                 dragging: false,
                 family,
                 cursor: NativeCursor::Default,
@@ -1215,6 +1983,9 @@ fn setup_view(view: &NSView, scale: f64, family: usize) {
                 ime_rect: None,
                 marked_text: String::new(),
                 ime_handled_keydown: false,
+                dock: None,
+                owned_panel: None,
+                observing_screen_params: false,
             },
         );
     });
@@ -1286,13 +2057,16 @@ impl AppKitWindow {
             if parent == 0
                 && let Some(opts) = &options.dock
             {
-                let clamped = crate::shell::DockOptions::new(
+                let mut clamped = crate::shell::DockOptions::new(
                     opts.edge,
                     opts.thickness_px,
                     opts.output.clone(),
                 );
+                clamped.namespace = opts.namespace.clone();
                 let view_cls =
                     ensure_view_class().ok_or(WindowError::LibraryUnavailable("AppKit"))?;
+                let panel_cls =
+                    ensure_dock_panel_class().ok_or(WindowError::LibraryUnavailable("AppKit"))?;
                 let scr = find_screen(mtm, clamped.output.as_deref());
                 let vf = scr.as_deref().map_or_else(
                     || {
@@ -1309,30 +2083,39 @@ impl AppKitWindow {
                     (vf.origin.x, vf.origin.y, vf.size.width, vf.size.height),
                 );
                 let win_rect = NSRect::new(NSPoint::new(fx, fy), NSSize::new(fw, fh));
-                // SAFETY: valid borderless buffered `NSWindow` initialized on the main thread.
-                let win = unsafe {
-                    NSWindow::initWithContentRect_styleMask_backing_defer(
-                        NSWindow::alloc(mtm),
-                        win_rect,
-                        NSWindowStyleMask::Borderless,
-                        NSBackingStoreType::Buffered,
-                        false,
-                    )
-                };
+                let mask = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+                let panel = alloc_dock_panel(panel_cls, win_rect, mask, mtm)
+                    .ok_or(WindowError::WindowCreateFailed)?;
+                panel.setFloatingPanel(true);
+                panel.setHidesOnDeactivate(false);
+                panel.setBecomesKeyOnlyIfNeeded(true);
+                let win: Retained<NSWindow> = Retained::into_super(panel);
                 let scale = scr
                     .as_deref()
-                    .map_or(1.0, |s| s.backingScaleFactor().max(1.0));
+                    .map_or(1.0, |s| s.backingScaleFactor().clamp(0.25, 8.0));
                 let view_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(fw, fh));
                 let view = alloc_custom_view(view_cls, view_rect, mtm)
                     .ok_or(WindowError::WindowCreateFailed)?;
                 let family = view_key(&view);
                 setup_view(&view, scale, family);
                 win.setLevel(3);
-                win.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces);
-                // SAFETY: `Retained<NSWindow>` owns the window lifetime; disable AppKit release-on-close.
+                win.setCollectionBehavior(
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::Stationary
+                        | NSWindowCollectionBehavior::IgnoresCycle
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary,
+                );
+                // SAFETY: `Retained<NSWindow>` owns the panel lifetime; disable AppKit release-on-close.
                 unsafe { win.setReleasedWhenClosed(false) };
                 win.setDelegate(Some(view_as_window_delegate(&view)));
                 win.setContentView(Some(&view));
+                let observing = register_screen_params_observer(&view);
+                let panel_ptr = Retained::as_ptr(&win) as *mut NSWindow;
+                with_view(&view, |q| {
+                    q.dock = Some(clamped.clone());
+                    q.owned_panel = Some(panel_ptr);
+                    q.observing_screen_params = observing;
+                });
                 let mut docked = Self {
                     view,
                     parent: None,
@@ -1348,6 +2131,62 @@ impl AppKitWindow {
                 docked.set_title(title);
                 docked.set_visible(true);
                 return Ok(docked);
+            }
+            if parent == 0 {
+                let view_cls =
+                    ensure_view_class().ok_or(WindowError::LibraryUnavailable("AppKit"))?;
+                let scr = NSScreen::mainScreen(mtm);
+                let scale = scr
+                    .as_deref()
+                    .map_or(1.0, |s| s.backingScaleFactor().clamp(0.25, 8.0));
+                let lw = (f64::from(w) / scale).max(1.0);
+                let lh = (f64::from(h) / scale).max(1.0);
+                let (fx, fy) = scr.as_deref().map_or((100.0, 100.0), |s| {
+                    let vf = s.visibleFrame();
+                    (
+                        vf.origin.x + ((vf.size.width - lw) * 0.5).max(0.0),
+                        vf.origin.y + ((vf.size.height - lh) * 0.5).max(0.0),
+                    )
+                });
+                let mask = NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::Resizable
+                    | NSWindowStyleMask::UtilityWindow;
+                let win_rect = NSRect::new(NSPoint::new(fx, fy), NSSize::new(lw, lh));
+                let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+                    NSPanel::alloc(mtm),
+                    win_rect,
+                    mask,
+                    NSBackingStoreType::Buffered,
+                    false,
+                );
+                panel.setFloatingPanel(true);
+                panel.setHidesOnDeactivate(false);
+                let win: Retained<NSWindow> = Retained::into_super(panel);
+                let view_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(lw, lh));
+                let view = alloc_custom_view(view_cls, view_rect, mtm)
+                    .ok_or(WindowError::WindowCreateFailed)?;
+                let family = view_key(&view);
+                setup_view(&view, scale, family);
+                // SAFETY: `Retained<NSWindow>` owns the panel lifetime; disable AppKit release-on-close.
+                unsafe { win.setReleasedWhenClosed(false) };
+                win.setDelegate(Some(view_as_window_delegate(&view)));
+                win.setContentView(Some(&view));
+                let mut floating = Self {
+                    view,
+                    parent: None,
+                    panel: Some(win),
+                    family,
+                    wake: Arc::new(MacWake::current()),
+                    dock_options: None,
+                    dock_reserved: false,
+                    granted_backdrop: crate::Backdrop::Opaque,
+                    effect_view: None,
+                };
+                let _ = floating.set_backdrop(options.backdrop);
+                floating.set_title(title);
+                let _ = floating.focus();
+                return Ok(floating);
             }
             let parent_ptr =
                 NonNull::new(parent as *mut NSView).ok_or(WindowError::WindowCreateFailed)?;
@@ -1432,7 +2271,10 @@ impl AppKitWindow {
         let panel = self.panel.as_deref()?;
         let opts = self.dock_options.as_mut()?;
         opts.thickness_px = super::dock::clamp_dock_thickness(thickness_px);
-        let (edge, clamped_px, output) = (opts.edge, opts.thickness_px, opts.output.clone());
+        let updated = opts.clone();
+        let (edge, clamped_px, output) =
+            (updated.edge, updated.thickness_px, updated.output.clone());
+        with_view(&self.view, |q| q.dock = Some(updated));
         let mtm = self.view.mtm();
         let s = view_scale(&self.view);
         autoreleasepool(|_| {
@@ -1456,6 +2298,10 @@ impl AppKitWindow {
 
     pub(super) fn wake(&self) -> Arc<MacWake> {
         Arc::clone(&self.wake)
+    }
+
+    pub(super) fn set_event_waker(&mut self, waker: Option<super::MainThreadWaker>) {
+        with_view(&self.view, |q| q.event_waker = waker);
     }
 
     pub(super) fn scale_factor(&self) -> f64 {
@@ -1534,8 +2380,8 @@ impl AppKitWindow {
         let r = self.view.bounds();
         let s = self.scale_factor();
         (
-            (r.size.width * s).round() as u32,
-            (r.size.height * s).round() as u32,
+            (r.size.width * s).round().max(1.0) as u32,
+            (r.size.height * s).round().max(1.0) as u32,
         )
     }
 
@@ -1872,11 +2718,14 @@ impl AppKitWindow {
     }
 
     pub(super) fn resize(&mut self, w: u32, h: u32) {
-        let scale = self.scale_factor();
+        let scale = self.scale_factor().max(0.25);
         let size = NSSize::new(f64::from(w) / scale, f64::from(h) / scale);
         if let Some(panel) = self.panel.as_deref() {
             panel.setContentSize(size);
         } else {
+            if self.view.frame().origin != NSPoint::ZERO {
+                self.view.setFrameOrigin(NSPoint::ZERO);
+            }
             self.view.setFrameSize(size);
         }
     }
@@ -1936,6 +2785,14 @@ impl AppKitWindow {
     pub(super) fn destroy(&mut self) {
         autoreleasepool(|_| {
             self.wake.detach();
+            let was_observing = with_view(&self.view, |q| {
+                q.owned_panel = None;
+                std::mem::take(&mut q.observing_screen_params)
+            })
+            .unwrap_or(false);
+            if was_observing {
+                unregister_screen_params_observer(&self.view);
+            }
             let _ = VIEWS.try_with(|views| {
                 views.borrow_mut().remove(&view_key(&self.view));
             });

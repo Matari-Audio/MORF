@@ -5,7 +5,11 @@ pub use morf_gpu::{ShaderData, ShaderFn, ShaderInput, ShaderResources};
 
 /// One field of a shader's packed parameters: `len` f32s from f32 `offset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParamField { pub name: &'static str, pub offset: u32, pub len: u32 }
+pub struct ParamField {
+    pub name: &'static str,
+    pub offset: u32,
+    pub len: u32,
+}
 
 /// A shader's parameter struct (`#[derive(morf_shade::Params)]`): f32 and `[f32; 2..=4]` fields packed in
 /// declaration order, vec3/vec4 on a multiple of 4 floats and vec2 on a multiple of 2.
@@ -27,7 +31,19 @@ impl ShaderParams for () {
 /// `id` hashes the source. `source_path` holds the `.wgsl` file path in debug builds (for `moose-morf/hot-reload`);
 /// `None` in release.
 #[derive(Debug)]
-pub struct ShaderDesc { pub name: &'static str, pub id: u64, pub spirv: &'static [u32], pub msl: &'static str, pub hlsl: &'static str, pub cpu: ShaderFn, pub params: &'static [ParamField], pub reads_time: bool, pub reads_pointer: bool, pub extended: bool, pub source_path: Option<&'static str> }
+pub struct ShaderDesc {
+    pub name: &'static str,
+    pub id: u64,
+    pub spirv: &'static [u32],
+    pub msl: &'static str,
+    pub hlsl: &'static str,
+    pub cpu: ShaderFn,
+    pub params: &'static [ParamField],
+    pub reads_time: bool,
+    pub reads_pointer: bool,
+    pub extended: bool,
+    pub source_path: Option<&'static str>,
+}
 
 type ShaderCpuFn = dyn Fn(&ShaderInput<'_>, &[f32]) -> [f32; 4] + Send + Sync;
 
@@ -36,33 +52,61 @@ type ShaderCpuFn = dyn Fn(&ShaderInput<'_>, &[f32]) -> [f32; 4] + Send + Sync;
 pub struct ShaderCpuOverride(std::sync::Arc<ShaderCpuFn>);
 
 impl ShaderCpuOverride {
-    #[must_use] pub fn new<F: Fn(&ShaderInput<'_>, &[f32]) -> [f32; 4] + Send + Sync + 'static>(f: F) -> Self { Self(std::sync::Arc::new(f)) }
-    #[inline] #[must_use] pub fn call(&self, input: &ShaderInput<'_>, params: &[f32]) -> [f32; 4] { (self.0)(input, params) }
+    #[must_use]
+    pub fn new<F: Fn(&ShaderInput<'_>, &[f32]) -> [f32; 4] + Send + Sync + 'static>(f: F) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+    #[inline]
+    #[must_use]
+    pub fn call(&self, input: &ShaderInput<'_>, params: &[f32]) -> [f32; 4] {
+        (self.0)(input, params)
+    }
 }
 
 impl core::fmt::Debug for ShaderCpuOverride {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str("ShaderCpuOverride(..)") }
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ShaderCpuOverride(..)")
+    }
 }
 
 /// A custom fill whose parameters are a `P`.
 #[derive(Debug)]
-pub struct ShaderFill<P> { pub desc: ShaderDesc, params: core::marker::PhantomData<fn() -> P> }
+pub struct ShaderFill<P> {
+    pub desc: ShaderDesc,
+    params: core::marker::PhantomData<fn() -> P>,
+}
 
 impl<P> ShaderFill<P> {
-    #[must_use] pub const fn new(desc: ShaderDesc) -> Self { Self { desc, params: core::marker::PhantomData } }
+    #[must_use]
+    pub const fn new(desc: ShaderDesc) -> Self {
+        Self {
+            desc,
+            params: core::marker::PhantomData,
+        }
+    }
 }
 
 /// Whether `P`'s fields equal the WGSL `struct Params` fields `(name, offset, len)`: `shader!` asserts it at
 /// compile time.
-#[must_use] pub const fn shader_params_match<P: ShaderParams>(wgsl: &[(&str, u32, u32)]) -> bool {
+#[must_use]
+pub const fn shader_params_match<P: ShaderParams>(wgsl: &[(&str, u32, u32)]) -> bool {
     let f = P::FIELDS;
-    if f.len() != wgsl.len() { return false; }
+    if f.len() != wgsl.len() {
+        return false;
+    }
     let mut i = 0;
     while i < f.len() {
         let (a, b) = (f[i].name.as_bytes(), wgsl[i].0.as_bytes());
-        if a.len() != b.len() || f[i].offset != wgsl[i].1 || f[i].len != wgsl[i].2 { return false; }
+        if a.len() != b.len() || f[i].offset != wgsl[i].1 || f[i].len != wgsl[i].2 {
+            return false;
+        }
         let mut j = 0;
-        while j < a.len() { if a[j] != b[j] { return false; } j += 1; }
+        while j < a.len() {
+            if a[j] != b[j] {
+                return false;
+            }
+            j += 1;
+        }
         i += 1;
     }
     true
@@ -80,6 +124,10 @@ pub struct ShaderPaint {
 
 impl PartialEq for ShaderPaint {
     fn eq(&self, o: &Self) -> bool {
-        self.shader.id == o.shader.id && self.params == o.params && self.data == o.data && self.image == o.image && self.ramp == o.ramp
+        self.shader.id == o.shader.id
+            && self.params == o.params
+            && self.data == o.data
+            && self.image == o.image
+            && self.ramp == o.ramp
     }
 }

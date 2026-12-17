@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use morf::geometry::Point;
 use morf::geometry::vector::{Cap, Draw, Paint, Path, StrokeStyle};
-use morf::prelude::{stack, 
-    A11y, CanvasKey, Color, Cursor, El, Id, IntoEl, Pixmap, PointerInput, Rect, SoftwareRenderer, Ui, Vec2, block,
-    canvas_keyed, col, row, text,
+use morf::prelude::{
+    A11y, CanvasKey, Color, Cursor, El, Id, IntoEl, Pixmap, PointerInput, Rect, SoftwareRenderer,
+    Ui, Vec2, block, canvas_keyed, col, row, stack, text,
 };
 use morf::{Button, Input, Key, KeyPress, Mods, Size};
 
@@ -19,7 +19,10 @@ const KNOBS: usize = 4;
 fn arc_draw(r: Rect, v: f32) -> Vec<Draw> {
     let mut arc = Path::new();
     arc.arc(
-        Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 },
+        Point {
+            x: r.x + r.w * 0.5,
+            y: r.y + r.h * 0.5,
+        },
         r.w.min(r.h) * 0.38,
         -2.35,
         4.7 * v.max(0.05),
@@ -27,7 +30,11 @@ fn arc_draw(r: Rect, v: f32) -> Vec<Draw> {
     vec![Draw::stroke(
         arc,
         Paint::Solid([0.2 + 0.6 * v, 0.7, 1.0 - 0.5 * v, 1.0]),
-        StrokeStyle { width: 1.5, cap: Cap::Round, ..StrokeStyle::default() },
+        StrokeStyle {
+            width: 1.5,
+            cap: Cap::Round,
+            ..StrokeStyle::default()
+        },
     )]
 }
 
@@ -45,21 +52,36 @@ fn build_tree(
 ) -> El {
     let mut rows = Vec::with_capacity(RACKS + 2);
     for r in 0..RACKS {
-        if !shown[r] { continue; }
-        let rk = (0..KNOBS).fold(CanvasKey::new(0x6d65_6d6f).u64(r as u64), |k, c| k.f32(vals[r][c])).finish();
+        if !shown[r] {
+            continue;
+        }
+        let rk = (0..KNOBS)
+            .fold(CanvasKey::new(0x6d65_6d6f).u64(r as u64), |k, c| {
+                k.f32(vals[r][c])
+            })
+            .finish();
         let make_rack = |ui: &mut Ui| {
-            if let Some(bc) = build_counts { bc[r].fetch_add(1, Relaxed); }
+            if let Some(bc) = build_counts {
+                bc[r].fetch_add(1, Relaxed);
+            }
             let knobs = (0..KNOBS).map(|c| {
                 let v = vals[r][c];
                 let id = Id::from(format!("r{r}k{c}"));
-                let ck = CanvasKey::new(0x4b4e_4f42).u64((r * KNOBS + c) as u64).f32(v).finish();
+                let ck = CanvasKey::new(0x4b4e_4f42)
+                    .u64((r * KNOBS + c) as u64)
+                    .f32(v)
+                    .finish();
                 let mut el = canvas_keyed(ck, move |b| arc_draw(b, v))
                     .size(20.0, 18.0)
                     .focusable()
                     .cursor(Cursor::Pointer)
                     .id(id);
-                if c == 0 { el = el.tip(format!("rack {r}")); }
-                if c == 1 { el = el.a11y(A11y::new("val", "textbox")); }
+                if c == 0 {
+                    el = el.tip(format!("rack {r}"));
+                }
+                if c == 1 {
+                    el = el.a11y(A11y::new("val", "textbox"));
+                }
                 el
             });
             let _ = ui;
@@ -70,33 +92,59 @@ fn build_tree(
                 .radius(4.0)
                 .id(format!("rack{r}"))
         };
-        let rack = if use_memo { ui.memo(r as u64, rk, make_rack) } else { make_rack(ui) };
+        let rack = if use_memo {
+            ui.memo(r as u64, rk, make_rack)
+        } else {
+            make_rack(ui)
+        };
         rows.push(rack);
     }
     // A memoized scrolled list (exercises scroll_key + scroll_gen invalidation).
     let sk = CanvasKey::new(0x5343_524c).u64(scroll_tab).finish();
     let make_scroll = |_ui: &mut Ui| {
-        col((0..5).map(|i| block(40.0, 16.0).fill(Color::oklch(0.3 + 0.05 * i as f32, 0.05, 180.0))))
-            .gap(2.0)
-            .w(50.0)
-            .h(36.0)
-            .scroll()
-            .scroll_key(scroll_tab)
-            .id("sc")
+        col((0..5)
+            .map(|i| block(40.0, 16.0).fill(Color::oklch(0.3 + 0.05 * i as f32, 0.05, 180.0))))
+        .gap(2.0)
+        .w(50.0)
+        .h(36.0)
+        .scroll()
+        .scroll_key(scroll_tab)
+        .id("sc")
     };
-    rows.push(if use_memo { ui.memo(100, sk, make_scroll) } else { make_scroll(ui) });
+    rows.push(if use_memo {
+        ui.memo(100, sk, make_scroll)
+    } else {
+        make_scroll(ui)
+    });
     // A nested memo + duplicate-slot fallback check.
     let nested_k = CanvasKey::new(0x4e45_5354).f32(vals[0][0]).finish();
     let make_nested = |ui: &mut Ui| {
         let inner_k = CanvasKey::new(0x494e_4e52).f32(vals[0][0]).finish();
-        let inner = if use_memo { ui.memo(201, inner_k, |_| text("ok").fill(Color::oklch(0.9, 0.01, 250.0))) } else { text("ok").fill(Color::oklch(0.9, 0.01, 250.0)) };
+        let inner = if use_memo {
+            ui.memo(201, inner_k, |_| {
+                text("ok").fill(Color::oklch(0.9, 0.01, 250.0))
+            })
+        } else {
+            text("ok").fill(Color::oklch(0.9, 0.01, 250.0))
+        };
         row([inner]).pad(2.0)
     };
-    rows.push(if use_memo { ui.memo(200, nested_k, make_nested) } else { make_nested(ui) });
+    rows.push(if use_memo {
+        ui.memo(200, nested_k, make_nested)
+    } else {
+        make_nested(ui)
+    });
 
-    let mut root = col(rows).gap(gap).pad(6.0).fill(Color::oklch(0.12, 0.01, 260.0));
-    if parent_disabled { root = root.disabled(); }
-    if parent_clip { root = root.clip(); }
+    let mut root = col(rows)
+        .gap(gap)
+        .pad(6.0)
+        .fill(Color::oklch(0.12, 0.01, 260.0));
+    if parent_disabled {
+        root = root.disabled();
+    }
+    if parent_clip {
+        root = root.clip();
+    }
     root.into_el()
 }
 
@@ -110,7 +158,12 @@ fn memo_matches_unmemoized_twin_over_random_frames() {
     let (mut w, mut h, mut gap) = (260.0f32, 240.0f32, 3.0f32);
     let (mut p_dis, mut p_clip, mut scroll_tab) = (false, false, 0u64);
     let mut seed = 0x517c_c1b7_u32;
-    let mut rnd = |n: u32| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed % n };
+    let mut rnd = |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
     let (mut reused_racks, mut dirty_racks, mut resizes) = (0usize, 0usize, 0usize);
 
     for f in 0..70u32 {
@@ -122,9 +175,16 @@ fn memo_matches_unmemoized_twin_over_random_frames() {
                     vals[r][c] = 0.05 + 0.9 * (rnd(1000) as f32 / 1000.0);
                     dirty_racks += 1;
                 }
-                2 => { w = 220.0 + rnd(80) as f32; h = 210.0 + rnd(60) as f32; resizes += 1; }
+                2 => {
+                    w = 220.0 + rnd(80) as f32;
+                    h = 210.0 + rnd(60) as f32;
+                    resizes += 1;
+                }
                 3 => gap = 2.0 + rnd(5) as f32,
-                4 => { let r = rnd(RACKS as u32) as usize; shown[r] = !shown[r]; }
+                4 => {
+                    let r = rnd(RACKS as u32) as usize;
+                    shown[r] = !shown[r];
+                }
                 5 => p_dis = !p_dis,
                 6 => p_clip = !p_clip,
                 7 => {
@@ -135,11 +195,18 @@ fn memo_matches_unmemoized_twin_over_random_frames() {
                 _ => {
                     input.pointer = PointerInput {
                         pos: Some(Vec2::new(15.0 + rnd(90) as f32, 15.0 + rnd(120) as f32)),
-                        pressed: if f.is_multiple_of(2) { Some(Button::Primary) } else { None },
+                        pressed: if f.is_multiple_of(2) {
+                            Some(Button::Primary)
+                        } else {
+                            None
+                        },
                         ..PointerInput::default()
                     };
                     if f.is_multiple_of(3) {
-                        input.keys.push(KeyPress { key: Key::Tab, mods: Mods::default() });
+                        input.keys.push(KeyPress {
+                            key: Key::Tab,
+                            mods: Mods::default(),
+                        });
                     }
                 }
             }
@@ -147,31 +214,77 @@ fn memo_matches_unmemoized_twin_over_random_frames() {
         let vp = Size::new(w, h);
         let before: [usize; RACKS] = std::array::from_fn(|r| counts[r].load(Relaxed));
         memo_ui.begin_frame(input.clone(), vp, 1.0 / 60.0);
-        let m_tree = build_tree(&mut memo_ui, &vals, &shown, gap, p_dis, p_clip, scroll_tab, true, Some(&counts));
+        let m_tree = build_tree(
+            &mut memo_ui,
+            &vals,
+            &shown,
+            gap,
+            p_dis,
+            p_clip,
+            scroll_tab,
+            true,
+            Some(&counts),
+        );
         let m_cursor = memo_ui.end_frame(m_tree).cursor;
 
         twin_ui.begin_frame(input, vp, 1.0 / 60.0);
-        let t_tree = build_tree(&mut twin_ui, &vals, &shown, gap, p_dis, p_clip, scroll_tab, false, None);
+        let t_tree = build_tree(
+            &mut twin_ui,
+            &vals,
+            &shown,
+            gap,
+            p_dis,
+            p_clip,
+            scroll_tab,
+            false,
+            None,
+        );
         let t_cursor = twin_ui.end_frame(t_tree).cursor;
 
-        assert_eq!(memo_ui.scene().node_count, twin_ui.scene().node_count, "frame {f}: node_count differs");
+        assert_eq!(
+            memo_ui.scene().node_count,
+            twin_ui.scene().node_count,
+            "frame {f}: node_count differs"
+        );
         assert_eq!(
             format!("{:?}", memo_ui.scene().commands),
             format!("{:?}", twin_ui.scene().commands),
             "frame {f}: commands differ"
         );
         assert_eq!(m_cursor, t_cursor, "frame {f}: cursor differs");
-        assert_eq!(memo_ui.focus_key(), twin_ui.focus_key(), "frame {f}: focus_key differs");
-        assert_eq!(memo_ui.scroll_y("sc"), twin_ui.scroll_y("sc"), "frame {f}: scroll_y differs");
+        assert_eq!(
+            memo_ui.focus_key(),
+            twin_ui.focus_key(),
+            "frame {f}: focus_key differs"
+        );
+        assert_eq!(
+            memo_ui.scroll_y("sc"),
+            twin_ui.scroll_y("sc"),
+            "frame {f}: scroll_y differs"
+        );
         for r in 0..RACKS {
             let rid = format!("rack{r}");
-            assert_eq!(memo_ui.rect(rid.as_str()), twin_ui.rect(rid.as_str()), "frame {f}: rack{r} rect differs");
+            assert_eq!(
+                memo_ui.rect(rid.as_str()),
+                twin_ui.rect(rid.as_str()),
+                "frame {f}: rack{r} rect differs"
+            );
             for c in 0..KNOBS {
                 let kid = format!("r{r}k{c}");
-                assert_eq!(memo_ui.rect(kid.as_str()), twin_ui.rect(kid.as_str()), "frame {f}: {kid} rect differs");
-                assert_eq!(memo_ui.hovered(kid.as_str()), twin_ui.hovered(kid.as_str()), "frame {f}: {kid} hovered differs");
+                assert_eq!(
+                    memo_ui.rect(kid.as_str()),
+                    twin_ui.rect(kid.as_str()),
+                    "frame {f}: {kid} rect differs"
+                );
+                assert_eq!(
+                    memo_ui.hovered(kid.as_str()),
+                    twin_ui.hovered(kid.as_str()),
+                    "frame {f}: {kid} hovered differs"
+                );
             }
-            if shown[r] && counts[r].load(Relaxed) == before[r] { reused_racks += 1; }
+            if shown[r] && counts[r].load(Relaxed) == before[r] {
+                reused_racks += 1;
+            }
         }
 
         // Verify CPU rendered pixels + damage match twin on every 5th frame (and frame 0/1).
@@ -181,10 +294,17 @@ fn memo_matches_unmemoized_twin_over_random_frames() {
             memo_ren.render_scene_scaled(memo_ui.scene(), 1.0, &mut mp);
             twin_ren.render_scene_scaled(twin_ui.scene(), 1.0, &mut tp);
             assert!(mp.data() == tp.data(), "frame {f}: CPU pixels differ");
-            assert_eq!(memo_ren.last_damage_rects(), twin_ren.last_damage_rects(), "frame {f}: damage differs");
+            assert_eq!(
+                memo_ren.last_damage_rects(),
+                twin_ren.last_damage_rects(),
+                "frame {f}: damage differs"
+            );
         }
     }
-    assert!(reused_racks > 100 && dirty_racks > 0 && resizes > 0, "insufficient exercise: reused={reused_racks}, dirty={dirty_racks}, resizes={resizes}");
+    assert!(
+        reused_racks > 100 && dirty_racks > 0 && resizes > 0,
+        "insufficient exercise: reused={reused_racks}, dirty={dirty_racks}, resizes={resizes}"
+    );
 }
 
 #[test]
@@ -208,17 +328,31 @@ fn memo_token_outer_overrides_and_cross_ui_clone_match_twin() {
         ui_memo.begin_frame(Input::default(), vp, 0.016);
         let tok = ui_memo.memo_token();
         let make_inner = || {
-            col([block(20.0, 12.0).fill(Color::oklch(0.3 + val * 0.5, 0.1, 200.0)).radius(2.0)])
-                .pad(2.0)
-                .fill(Color::oklch(0.2, 0.01, 260.0))
-                .focusable()
-                .id("ctrl")
+            col([block(20.0, 12.0)
+                .fill(Color::oklch(0.3 + val * 0.5, 0.1, 200.0))
+                .radius(2.0)])
+            .pad(2.0)
+            .fill(Color::oklch(0.2, 0.01, 260.0))
+            .focusable()
+            .id("ctrl")
         };
-        let mut el_m = tok.memo(42, CanvasKey::new(42).f32(val).finish(), || { builds += 1; make_inner() });
+        let mut el_m = tok.memo(42, CanvasKey::new(42).f32(val).finish(), || {
+            builds += 1;
+            make_inner()
+        });
         let mut el_r = make_inner();
-        if let Some((w, h)) = sz { el_m = el_m.size(w, h); el_r = el_r.size(w, h); }
-        if pill { el_m = el_m.pill(); el_r = el_r.pill(); }
-        if dis { el_m = el_m.disabled(); el_r = el_r.disabled(); }
+        if let Some((w, h)) = sz {
+            el_m = el_m.size(w, h);
+            el_r = el_r.size(w, h);
+        }
+        if pill {
+            el_m = el_m.pill();
+            el_r = el_r.pill();
+        }
+        if dis {
+            el_m = el_m.disabled();
+            el_r = el_r.disabled();
+        }
         let root_m = row([el_m]).pad(8.0);
         let root_r = row([el_r]).pad(8.0);
         let cloned_m = root_m.clone();
@@ -228,13 +362,31 @@ fn memo_token_outer_overrides_and_cross_ui_clone_match_twin() {
         ui_ref.end_frame(root_r);
 
         let want_built = step == 0 || step == 5;
-        assert_eq!(builds > b0, want_built, "step {step}: builds={builds} b0={b0}");
-        assert_eq!(ui_memo.rect("ctrl"), ui_ref.rect("ctrl"), "step {step}: rect mismatch");
-        assert_eq!(format!("{:?}", ui_memo.scene().commands), format!("{:?}", ui_ref.scene().commands), "step {step}: cmds mismatch");
+        assert_eq!(
+            builds > b0,
+            want_built,
+            "step {step}: builds={builds} b0={b0}"
+        );
+        assert_eq!(
+            ui_memo.rect("ctrl"),
+            ui_ref.rect("ctrl"),
+            "step {step}: rect mismatch"
+        );
+        assert_eq!(
+            format!("{:?}", ui_memo.scene().commands),
+            format!("{:?}", ui_ref.scene().commands),
+            "step {step}: cmds mismatch"
+        );
 
         let mut fresh = Ui::new(morf::Look::StudioDark);
-        fresh.frame(cloned_m, Some(vp), Input::default(), 0.016).expect("fresh");
-        assert_eq!(format!("{:?}", fresh.scene().commands), format!("{:?}", ui_ref.scene().commands), "step {step}: cross-Ui clone mismatch");
+        fresh
+            .frame(cloned_m, Some(vp), Input::default(), 0.016)
+            .expect("fresh");
+        assert_eq!(
+            format!("{:?}", fresh.scene().commands),
+            format!("{:?}", ui_ref.scene().commands),
+            "step {step}: cross-Ui clone mismatch"
+        );
     }
 }
 
@@ -243,7 +395,8 @@ fn nested_memo_survives_1250_cached_frames_and_layout_gen_bump() {
     let mut memo_ui = Ui::new(morf::Look::StudioDark);
     let mut twin_ui = Ui::new(morf::Look::StudioDark);
     let vp = Size::new(400.0, 200.0);
-    let (mut outer_builds, mut mid_builds, mut inner_builds, mut tok_builds) = (0usize, 0usize, 0usize, 0usize);
+    let (mut outer_builds, mut mid_builds, mut inner_builds, mut tok_builds) =
+        (0usize, 0usize, 0usize, 0usize);
 
     for f in 0..=1255usize {
         // Non-resize layout_gen bump on frame 1250: sibling width changes while outer memo key stays constant.
@@ -258,39 +411,66 @@ fn nested_memo_survives_1250_cached_frames_and_layout_gen_bump() {
                 let inner = ui.memo(300, 0xC001, |_| {
                     inner_builds += 1;
                     col([
-                        block(80.0, 32.0).fill(Color::oklch(0.65, 0.16, 145.0)).id("inner_box"),
+                        block(80.0, 32.0)
+                            .fill(Color::oklch(0.65, 0.16, 145.0))
+                            .id("inner_box"),
                         text("Nested").id("inner_txt"),
-                    ]).gap(4.0)
+                    ])
+                    .gap(4.0)
                 });
                 let tok_inner = tok.memo(301, 0xD001, || {
                     tok_builds += 1;
-                    block(60.0, 24.0).fill(Color::oklch(0.6, 0.18, 250.0)).id("tok_inner_box")
+                    block(60.0, 24.0)
+                        .fill(Color::oklch(0.6, 0.18, 250.0))
+                        .id("tok_inner_box")
                 });
                 row([inner, tok_inner]).gap(8.0).id("mid_row")
             });
             col([mid]).pad(6.0).id("outer_col")
         });
-        let root_m = row([block(sibling_w, 20.0).id("sibling"), outer_m]).gap(6.0).size(400.0, 200.0);
+        let root_m = row([block(sibling_w, 20.0).id("sibling"), outer_m])
+            .gap(6.0)
+            .size(400.0, 200.0);
         memo_ui.end_frame(root_m);
 
         twin_ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
         let outer_t = col([row([
             col([
-                block(80.0, 32.0).fill(Color::oklch(0.65, 0.16, 145.0)).id("inner_box"),
+                block(80.0, 32.0)
+                    .fill(Color::oklch(0.65, 0.16, 145.0))
+                    .id("inner_box"),
                 text("Nested").id("inner_txt"),
-            ]).gap(4.0),
-            block(60.0, 24.0).fill(Color::oklch(0.6, 0.18, 250.0)).id("tok_inner_box"),
-        ]).gap(8.0).id("mid_row")]).pad(6.0).id("outer_col");
-        let root_t = row([block(sibling_w, 20.0).id("sibling"), outer_t]).gap(6.0).size(400.0, 200.0);
+            ])
+            .gap(4.0),
+            block(60.0, 24.0)
+                .fill(Color::oklch(0.6, 0.18, 250.0))
+                .id("tok_inner_box"),
+        ])
+        .gap(8.0)
+        .id("mid_row")])
+        .pad(6.0)
+        .id("outer_col");
+        let root_t = row([block(sibling_w, 20.0).id("sibling"), outer_t])
+            .gap(6.0)
+            .size(400.0, 200.0);
         twin_ui.end_frame(root_t);
 
         if matches!(f, 0 | 605 | 1205 | 1250 | 1255) {
-            for id in ["outer_col", "mid_row", "inner_box", "inner_txt", "tok_inner_box"] {
+            for id in [
+                "outer_col",
+                "mid_row",
+                "inner_box",
+                "inner_txt",
+                "tok_inner_box",
+            ] {
                 let got = memo_ui.rect(id);
                 let want = twin_ui.rect(id);
                 assert_eq!(got, want, "frame {f}: rect mismatch for {id}");
                 let r = got.expect("rect present");
-                assert!(r.w >= 10.0 && r.h >= 10.0, "frame {f}: {id} collapsed to {r:?}");
+                assert!(
+                    r.w >= 10.0 && r.h >= 10.0,
+                    "frame {f}: {id} collapsed to {r:?}"
+                );
             }
             assert_eq!(
                 format!("{:?}", memo_ui.scene().commands),
@@ -299,29 +479,49 @@ fn nested_memo_survives_1250_cached_frames_and_layout_gen_bump() {
             );
         }
     }
-    assert_eq!((outer_builds, mid_builds, inner_builds, tok_builds), (1, 1, 1, 1));
+    assert_eq!(
+        (outer_builds, mid_builds, inner_builds, tok_builds),
+        (1, 1, 1, 1)
+    );
 }
 
 #[test]
 fn dead_nested_memo_is_still_evicted_after_keep_window() {
     let mut ui = Ui::new(morf::Look::StudioDark);
     let vp = Size::new(240.0, 120.0);
-    let (outer_b, inner_b, tok_b) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let (outer_b, inner_b, tok_b) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
 
     let run_with_memo = |ui: &mut Ui| {
         ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
         let tok = ui.memo_token();
         let m = ui.memo(500, 0xE001, |ui| {
             outer_b.fetch_add(1, Relaxed);
-            let inner = ui.memo(501, 0xE002, |_| { inner_b.fetch_add(1, Relaxed); block(40.0, 20.0) });
-            let shared = tok.memo(502, 0xE003, || { tok_b.fetch_add(1, Relaxed); block(30.0, 20.0) });
+            let inner = ui.memo(501, 0xE002, |_| {
+                inner_b.fetch_add(1, Relaxed);
+                block(40.0, 20.0)
+            });
+            let shared = tok.memo(502, 0xE003, || {
+                tok_b.fetch_add(1, Relaxed);
+                block(30.0, 20.0)
+            });
             row([inner, shared])
         });
         ui.end_frame(m);
     };
 
     run_with_memo(&mut ui);
-    assert_eq!((outer_b.load(Relaxed), inner_b.load(Relaxed), tok_b.load(Relaxed)), (1, 1, 1));
+    assert_eq!(
+        (
+            outer_b.load(Relaxed),
+            inner_b.load(Relaxed),
+            tok_b.load(Relaxed)
+        ),
+        (1, 1, 1)
+    );
 
     // Drop the outer memo for > 1200 frames (2 sweep windows) so both outer and nested slots must be swept.
     for _ in 0..1250 {
@@ -330,7 +530,15 @@ fn dead_nested_memo_is_still_evicted_after_keep_window() {
     }
 
     run_with_memo(&mut ui);
-    assert_eq!((outer_b.load(Relaxed), inner_b.load(Relaxed), tok_b.load(Relaxed)), (2, 2, 2), "unreferenced outer and nested memos must be evicted");
+    assert_eq!(
+        (
+            outer_b.load(Relaxed),
+            inner_b.load(Relaxed),
+            tok_b.load(Relaxed)
+        ),
+        (2, 2, 2),
+        "unreferenced outer and nested memos must be evicted"
+    );
 }
 
 #[test]
@@ -352,7 +560,9 @@ fn passthrough_overlay_parent_allows_child_memo_spans_to_record_and_replay() {
             let card_a = ui.memo(901, 0xCA01, |_| {
                 card_a_builds += 1;
                 col([
-                    block(120.0, 40.0).fill(Color::oklch(0.62, 0.16, 200.0)).id("card_a_box"),
+                    block(120.0, 40.0)
+                        .fill(Color::oklch(0.62, 0.16, 200.0))
+                        .id("card_a_box"),
                     text("Card A").id("card_a_txt"),
                 ])
                 .gap(4.0)
@@ -361,14 +571,19 @@ fn passthrough_overlay_parent_allows_child_memo_spans_to_record_and_replay() {
             let card_b = ui.memo(902, card_b_key, |_| {
                 card_b_builds += 1;
                 col([
-                    block(120.0, 40.0).fill(Color::oklch(0.55, 0.16, 40.0 + card_b_key as f32 * 5.0)).id("card_b_box"),
+                    block(120.0, 40.0)
+                        .fill(Color::oklch(0.55, 0.16, 40.0 + card_b_key as f32 * 5.0))
+                        .id("card_b_box"),
                     text(format!("Card B {card_b_key}")).id("card_b_txt"),
                 ])
                 .gap(4.0)
                 .id("card_b")
             });
             // Root contains an overlay, forcing it into passthrough so child memos record & replay directly.
-            let badge = block(24.0, 14.0).fill(Color::oklch(0.75, 0.15, 120.0)).overlay().id("root_ov");
+            let badge = block(24.0, 14.0)
+                .fill(Color::oklch(0.75, 0.15, 120.0))
+                .overlay()
+                .id("root_ov");
             stack([row([card_a, card_b]).gap(8.0), badge]).size(400.0, 200.0)
         });
         memo_ui.end_frame(root_m);
@@ -377,20 +592,27 @@ fn passthrough_overlay_parent_allows_child_memo_spans_to_record_and_replay() {
         let root_t = stack([
             row([
                 col([
-                    block(120.0, 40.0).fill(Color::oklch(0.62, 0.16, 200.0)).id("card_a_box"),
+                    block(120.0, 40.0)
+                        .fill(Color::oklch(0.62, 0.16, 200.0))
+                        .id("card_a_box"),
                     text("Card A").id("card_a_txt"),
                 ])
                 .gap(4.0)
                 .id("card_a"),
                 col([
-                    block(120.0, 40.0).fill(Color::oklch(0.55, 0.16, 40.0 + card_b_key as f32 * 5.0)).id("card_b_box"),
+                    block(120.0, 40.0)
+                        .fill(Color::oklch(0.55, 0.16, 40.0 + card_b_key as f32 * 5.0))
+                        .id("card_b_box"),
                     text(format!("Card B {card_b_key}")).id("card_b_txt"),
                 ])
                 .gap(4.0)
                 .id("card_b"),
             ])
             .gap(8.0),
-            block(24.0, 14.0).fill(Color::oklch(0.75, 0.15, 120.0)).overlay().id("root_ov"),
+            block(24.0, 14.0)
+                .fill(Color::oklch(0.75, 0.15, 120.0))
+                .overlay()
+                .id("root_ov"),
         ])
         .size(400.0, 200.0);
         twin_ui.end_frame(root_t);
@@ -400,8 +622,20 @@ fn passthrough_overlay_parent_allows_child_memo_spans_to_record_and_replay() {
             format!("{:?}", twin_ui.scene().commands),
             "frame {f}: commands diverged from unmemoized twin",
         );
-        for id in ["card_a", "card_a_box", "card_a_txt", "card_b", "card_b_box", "card_b_txt", "root_ov"] {
-            assert_eq!(memo_ui.rect(id), twin_ui.rect(id), "frame {f}: rect mismatch for {id}");
+        for id in [
+            "card_a",
+            "card_a_box",
+            "card_a_txt",
+            "card_b",
+            "card_b_box",
+            "card_b_txt",
+            "root_ov",
+        ] {
+            assert_eq!(
+                memo_ui.rect(id),
+                twin_ui.rect(id),
+                "frame {f}: rect mismatch for {id}"
+            );
         }
         // Frame 0 discovers passthrough on root; frames 1+ must publish keyed spans for child cards,
         // and card_a's drawing id must remain stable across frames 1..4 (replaying even when root & card_b rebuild!).
@@ -413,7 +647,10 @@ fn passthrough_overlay_parent_allows_child_memo_spans_to_record_and_replay() {
             );
             let card_a_drawing = memo_ui.scene().keyed[0].drawing;
             if let Some(prev) = last_card_a_drawing {
-                assert_eq!(card_a_drawing, prev, "frame {f}: card_a span must replay without re-emitting");
+                assert_eq!(
+                    card_a_drawing, prev,
+                    "frame {f}: card_a span must replay without re-emitting"
+                );
             }
             last_card_a_drawing = Some(card_a_drawing);
         }
@@ -437,10 +674,8 @@ fn surface_flags_matches_surfaces_for_focusable_and_disabled() {
     .size(320.0, 160.0);
     ui.end_frame(root);
 
-    let via_iter: std::collections::HashMap<_, _> = ui
-        .surfaces()
-        .map(|(id, r, f, d)| (id, (r, f, d)))
-        .collect();
+    let via_iter: std::collections::HashMap<_, _> =
+        ui.surfaces().map(|(id, r, f, d)| (id, (r, f, d))).collect();
     for name in ["plain", "focusable", "disabled", "both"] {
         let got = ui.surface_flags(name).expect("surface present");
         let want = via_iter[&morf::prelude::Id::of(name)];
@@ -473,76 +708,152 @@ fn nested_outer_memo_replays_as_single_span_and_clean_children_replay_on_outer_m
         // Frame 3: 1 of 16 inner controls changes -> outer misses, 15/16 inner controls hit.
         // Frames 4..=7: panel unchanged again while sibling meter keeps ticking.
         let meter_h = 10.0 + (f % 4) as f32 * 8.0;
-        if f == 3 { vals[7] = 0.9; }
-        let outer_key = vals.iter().fold(CanvasKey::new(0x5041_4e4c), |k, &v| k.f32(v)).finish();
+        if f == 3 {
+            vals[7] = 0.9;
+        }
+        let outer_key = vals
+            .iter()
+            .fold(CanvasKey::new(0x5041_4e4c), |k, &v| k.f32(v))
+            .finish();
 
         memo_ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
         let tok = memo_ui.memo_token();
         let panel_m = memo_ui.memo(700, outer_key, |ui| {
             outer_builds += 1;
-            let kids: Vec<El> = (0..N).map(|i| {
-                let v = vals[i];
-                let ik = CanvasKey::new(0x494e_4e00 + i as u64).f32(v).finish();
-                if i % 2 == 0 {
-                    ui.memo(701 + i as u64, ik, |_| {
-                        inner_builds[i] += 1;
-                        block(16.0, 16.0).fill(Color::oklch(0.3 + v * 0.4, 0.12, 200.0)).id(format!("ctl_{i}"))
-                    })
-                } else {
-                    tok.memo(701 + i as u64, ik, || {
-                        inner_builds[i] += 1;
-                        block(16.0, 16.0).fill(Color::oklch(0.3 + v * 0.4, 0.12, 120.0)).id(format!("ctl_{i}"))
-                    })
-                }
-            }).collect();
-            row(kids).gap(2.0).pad(4.0).fill(Color::oklch(0.18, 0.01, 250.0)).id("panel_outer")
+            let kids: Vec<El> = (0..N)
+                .map(|i| {
+                    let v = vals[i];
+                    let ik = CanvasKey::new(0x494e_4e00 + i as u64).f32(v).finish();
+                    if i % 2 == 0 {
+                        ui.memo(701 + i as u64, ik, |_| {
+                            inner_builds[i] += 1;
+                            block(16.0, 16.0)
+                                .fill(Color::oklch(0.3 + v * 0.4, 0.12, 200.0))
+                                .id(format!("ctl_{i}"))
+                        })
+                    } else {
+                        tok.memo(701 + i as u64, ik, || {
+                            inner_builds[i] += 1;
+                            block(16.0, 16.0)
+                                .fill(Color::oklch(0.3 + v * 0.4, 0.12, 120.0))
+                                .id(format!("ctl_{i}"))
+                        })
+                    }
+                })
+                .collect();
+            row(kids)
+                .gap(2.0)
+                .pad(4.0)
+                .fill(Color::oklch(0.18, 0.01, 250.0))
+                .id("panel_outer")
         });
-        let meter_m = col([block(20.0, meter_h).fill(Color::oklch(0.7, 0.2, 140.0)).id("meter_bar")]).size(24.0, 60.0);
+        let meter_m = col([block(20.0, meter_h)
+            .fill(Color::oklch(0.7, 0.2, 140.0))
+            .id("meter_bar")])
+        .size(24.0, 60.0);
         memo_ui.end_frame(row([panel_m, meter_m]).gap(6.0).pad(4.0).size(420.0, 220.0));
 
         twin_ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
-        let kids_t: Vec<El> = (0..N).map(|i| {
-            let v = vals[i];
-            let hue = if i % 2 == 0 { 200.0 } else { 120.0 };
-            block(16.0, 16.0).fill(Color::oklch(0.3 + v * 0.4, 0.12, hue)).id(format!("ctl_{i}"))
-        }).collect();
-        let panel_t = row(kids_t).gap(2.0).pad(4.0).fill(Color::oklch(0.18, 0.01, 250.0)).id("panel_outer");
-        let meter_t = col([block(20.0, meter_h).fill(Color::oklch(0.7, 0.2, 140.0)).id("meter_bar")]).size(24.0, 60.0);
+        let kids_t: Vec<El> = (0..N)
+            .map(|i| {
+                let v = vals[i];
+                let hue = if i % 2 == 0 { 200.0 } else { 120.0 };
+                block(16.0, 16.0)
+                    .fill(Color::oklch(0.3 + v * 0.4, 0.12, hue))
+                    .id(format!("ctl_{i}"))
+            })
+            .collect();
+        let panel_t = row(kids_t)
+            .gap(2.0)
+            .pad(4.0)
+            .fill(Color::oklch(0.18, 0.01, 250.0))
+            .id("panel_outer");
+        let meter_t = col([block(20.0, meter_h)
+            .fill(Color::oklch(0.7, 0.2, 140.0))
+            .id("meter_bar")])
+        .size(24.0, 60.0);
         twin_ui.end_frame(row([panel_t, meter_t]).gap(6.0).pad(4.0).size(420.0, 220.0));
 
-        assert_eq!(memo_ui.scene().node_count, twin_ui.scene().node_count, "frame {f}: node_count");
-        assert_eq!(format!("{:?}", memo_ui.scene().commands), format!("{:?}", twin_ui.scene().commands), "frame {f}: commands");
-        assert_eq!(memo_ui.rect("panel_outer"), twin_ui.rect("panel_outer"), "frame {f}: outer rect");
-        assert_eq!(memo_ui.rect("ctl_7"), twin_ui.rect("ctl_7"), "frame {f}: ctl_7 rect");
+        assert_eq!(
+            memo_ui.scene().node_count,
+            twin_ui.scene().node_count,
+            "frame {f}: node_count"
+        );
+        assert_eq!(
+            format!("{:?}", memo_ui.scene().commands),
+            format!("{:?}", twin_ui.scene().commands),
+            "frame {f}: commands"
+        );
+        assert_eq!(
+            memo_ui.rect("panel_outer"),
+            twin_ui.rect("panel_outer"),
+            "frame {f}: outer rect"
+        );
+        assert_eq!(
+            memo_ui.rect("ctl_7"),
+            twin_ui.rect("ctl_7"),
+            "frame {f}: ctl_7 rect"
+        );
 
         // Outer memo must publish ONE outermost KeyedSpan covering all 16 controls + panel background (17 cmds),
         // never degrading to passthrough!
-        assert_eq!(memo_ui.scene().keyed.len(), 1, "frame {f}: expected 1 outermost KeyedSpan, got {:?}", memo_ui.scene().keyed);
-        assert_eq!(memo_ui.scene().keyed[0].len, N + 1, "frame {f}: outer span must cover panel + all {N} controls");
+        assert_eq!(
+            memo_ui.scene().keyed.len(),
+            1,
+            "frame {f}: expected 1 outermost KeyedSpan, got {:?}",
+            memo_ui.scene().keyed
+        );
+        assert_eq!(
+            memo_ui.scene().keyed[0].len,
+            N + 1,
+            "frame {f}: outer span must cover panel + all {N} controls"
+        );
         let cur_drawing = memo_ui.scene().keyed[0].drawing;
-        if f == 0 { first_outer_drawing = Some(cur_drawing); }
+        if f == 0 {
+            first_outer_drawing = Some(cur_drawing);
+        }
         if f == 1 || f == 2 {
             // Even though meter_h changed (bumping global layout_gen), outer panel did NOT move and has no dynamic layout -> replays!
-            assert_eq!(Some(cur_drawing), first_outer_drawing, "frame {f}: outer memo must replay across unrelated layout_gen bump");
+            assert_eq!(
+                Some(cur_drawing),
+                first_outer_drawing,
+                "frame {f}: outer memo must replay across unrelated layout_gen bump"
+            );
         }
         if f == 3 {
-            assert_ne!(Some(cur_drawing), first_outer_drawing, "frame 3: dirty outer memo must emit a fresh drawing");
+            assert_ne!(
+                Some(cur_drawing),
+                first_outer_drawing,
+                "frame 3: dirty outer memo must emit a fresh drawing"
+            );
             first_outer_drawing = Some(cur_drawing);
         }
         if f >= 4 {
-            assert_eq!(Some(cur_drawing), first_outer_drawing, "frame {f}: outer memo must replay again after rebuild");
+            assert_eq!(
+                Some(cur_drawing),
+                first_outer_drawing,
+                "frame {f}: outer memo must replay again after rebuild"
+            );
         }
 
         let (mut mp, mut tp) = (Pixmap::new(420, 220), Pixmap::new(420, 220));
         memo_ren.render_scene_scaled(memo_ui.scene(), 1.0, &mut mp);
         twin_ren.render_scene_scaled(twin_ui.scene(), 1.0, &mut tp);
-        assert!(mp.data() == tp.data(), "frame {f}: pixels diverged from unmemoized twin");
+        assert!(
+            mp.data() == tp.data(),
+            "frame {f}: pixels diverged from unmemoized twin"
+        );
     }
 
-    assert_eq!(outer_builds, 2, "outer panel should build on frame 0 and frame 3 only");
+    assert_eq!(
+        outer_builds, 2,
+        "outer panel should build on frame 0 and frame 3 only"
+    );
     for (i, &b) in inner_builds.iter().enumerate() {
         let want = if i == 7 { 2 } else { 1 };
-        assert_eq!(b, want, "inner control {i} built {b} times (expected {want})");
+        assert_eq!(
+            b, want,
+            "inner control {i} built {b} times (expected {want})"
+        );
     }
 }
-

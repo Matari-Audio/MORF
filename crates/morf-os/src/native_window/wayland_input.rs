@@ -1,8 +1,11 @@
 use super::dnd_outbound::spawn_fd_writer;
 use super::linux_sys::{POLLIN, PollFd, Ptr, dlclose, dlopen, dlsym, poll, x11_keysym};
-use super::wayland::{WL_MARSHAL_FLAG_DESTROY as DESTROY, WlInputState, WlMarshalFlagsFn, protocol_interface};
+use super::wayland::{
+    WL_MARSHAL_FLAG_DESTROY as DESTROY, WlInputState, WlMarshalFlagsFn, protocol_interface,
+};
 use super::{NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods};
 use crate::dnd::{DropData, InboundDropEvent, parse_uri_list};
+use rustix::event::epoll;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{self, Read};
@@ -11,8 +14,9 @@ use std::os::unix::net::UnixStream;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use rustix::event::epoll;
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+    Shape, WpCursorShapeDeviceV1,
+};
 
 fn shape(cursor: NativeCursor) -> (Shape, &'static CStr, &'static CStr) {
     use NativeCursor::*;
@@ -33,9 +37,19 @@ fn shape(cursor: NativeCursor) -> (Shape, &'static CStr, &'static CStr) {
 }
 
 #[repr(C)]
-struct CursorImage { width: u32, height: u32, hot_x: u32, hot_y: u32, delay: u32 }
+struct CursorImage {
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    delay: u32,
+}
 #[repr(C)]
-struct Cursor { count: u32, images: *const *mut CursorImage, name: *const c_char }
+struct Cursor {
+    count: u32,
+    images: *const *mut CursorImage,
+    name: *const c_char,
+}
 
 struct Theme {
     lib: Ptr,
@@ -49,23 +63,52 @@ impl Theme {
     fn load(shm: Ptr) -> Option<Self> {
         // SAFETY: libwayland-cursor consumes the live wl_shm from the same connection.
         let lib = unsafe { dlopen(c"libwayland-cursor.so.0".as_ptr(), 1) };
-        if lib.is_null() { return None; }
+        if lib.is_null() {
+            return None;
+        }
         let theme = (|| {
-            macro_rules! opt_sym { ($name:literal, $ty:ty) => {{
-                let symbol = unsafe { dlsym(lib, $name.as_ptr()) };
-                if symbol.is_null() { return None; }
-                unsafe { std::mem::transmute::<Ptr, $ty>(symbol) }
-            }}; }
-            let load = opt_sym!(c"wl_cursor_theme_load", unsafe extern "C" fn(*const c_char, i32, Ptr) -> Ptr);
+            macro_rules! opt_sym {
+                ($name:literal, $ty:ty) => {{
+                    let symbol = unsafe { dlsym(lib, $name.as_ptr()) };
+                    if symbol.is_null() {
+                        return None;
+                    }
+                    unsafe { std::mem::transmute::<Ptr, $ty>(symbol) }
+                }};
+            }
+            let load = opt_sym!(
+                c"wl_cursor_theme_load",
+                unsafe extern "C" fn(*const c_char, i32, Ptr) -> Ptr
+            );
             let destroy = opt_sym!(c"wl_cursor_theme_destroy", unsafe extern "C" fn(Ptr));
-            let lookup = opt_sym!(c"wl_cursor_theme_get_cursor", unsafe extern "C" fn(Ptr, *const c_char) -> *const Cursor);
-            let buffer = opt_sym!(c"wl_cursor_image_get_buffer", unsafe extern "C" fn(*mut CursorImage) -> Ptr);
-            let size = std::env::var("XCURSOR_SIZE").ok().and_then(|s| s.parse::<i32>().ok()).unwrap_or(24).clamp(1, 256);
-            let name = std::env::var("XCURSOR_THEME").ok().and_then(|s| std::ffi::CString::new(s).ok());
+            let lookup = opt_sym!(
+                c"wl_cursor_theme_get_cursor",
+                unsafe extern "C" fn(Ptr, *const c_char) -> *const Cursor
+            );
+            let buffer = opt_sym!(
+                c"wl_cursor_image_get_buffer",
+                unsafe extern "C" fn(*mut CursorImage) -> Ptr
+            );
+            let size = std::env::var("XCURSOR_SIZE")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(24)
+                .clamp(1, 256);
+            let name = std::env::var("XCURSOR_THEME")
+                .ok()
+                .and_then(|s| std::ffi::CString::new(s).ok());
             let theme = unsafe { load(name.as_ref().map_or(null(), |n| n.as_ptr()), size, shm) };
-            (!theme.is_null()).then_some(Self { lib, theme, destroy, lookup, buffer })
+            (!theme.is_null()).then_some(Self {
+                lib,
+                theme,
+                destroy,
+                lookup,
+                buffer,
+            })
         })();
-        if theme.is_none() { unsafe { dlclose(lib) }; }
+        if theme.is_none() {
+            unsafe { dlclose(lib) };
+        }
         theme
     }
 
@@ -73,12 +116,20 @@ impl Theme {
         for name in names {
             // SAFETY: libwayland-cursor owns its cursor and image arrays until theme destruction.
             unsafe {
-                let Some(cursor) = (self.lookup)(self.theme, name.as_ptr()).as_ref() else { continue; };
-                if cursor.count == 0 || cursor.images.is_null() { continue; }
+                let Some(cursor) = (self.lookup)(self.theme, name.as_ptr()).as_ref() else {
+                    continue;
+                };
+                if cursor.count == 0 || cursor.images.is_null() {
+                    continue;
+                }
                 let image = *cursor.images;
-                if image.is_null() { continue; }
+                if image.is_null() {
+                    continue;
+                }
                 let buffer = (self.buffer)(image);
-                if !buffer.is_null() { return Some((image, buffer)); }
+                if !buffer.is_null() {
+                    return Some((image, buffer));
+                }
             }
         }
         None
@@ -86,7 +137,12 @@ impl Theme {
 }
 
 impl Drop for Theme {
-    fn drop(&mut self) { unsafe { (self.destroy)(self.theme); dlclose(self.lib); } }
+    fn drop(&mut self) {
+        unsafe {
+            (self.destroy)(self.theme);
+            dlclose(self.lib);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -100,11 +156,22 @@ pub(super) struct PointerCursor {
 }
 
 impl PointerCursor {
-    pub(super) fn init(&mut self, mf: WlMarshalFlagsFn, manager: Ptr, compositor: Ptr, surface_iface: *const c_void, version: u32, shm: Ptr) {
+    pub(super) fn init(
+        &mut self,
+        mf: WlMarshalFlagsFn,
+        manager: Ptr,
+        compositor: Ptr,
+        surface_iface: *const c_void,
+        version: u32,
+        shm: Ptr,
+    ) {
         self.version = version;
         // SAFETY: all proxies belong to the same Wayland connection and queue.
         unsafe {
-            if manager.is_null() && !shm.is_null() && let Some(theme) = Theme::load(shm) {
+            if manager.is_null()
+                && !shm.is_null()
+                && let Some(theme) = Theme::load(shm)
+            {
                 self.surface = mf(compositor, 0, surface_iface, version, 0, null::<c_void>());
                 self.theme = Some(theme);
             }
@@ -114,23 +181,56 @@ impl PointerCursor {
     pub(super) fn attach(&mut self, mf: WlMarshalFlagsFn, manager: Ptr, pointer: Ptr) {
         self.detach(mf);
         if !manager.is_null() {
-            self.device = unsafe { mf(manager, 1, protocol_interface::<WpCursorShapeDeviceV1>(), 1, 0, null::<c_void>(), pointer) };
+            self.device = unsafe {
+                mf(
+                    manager,
+                    1,
+                    protocol_interface::<WpCursorShapeDeviceV1>(),
+                    1,
+                    0,
+                    null::<c_void>(),
+                    pointer,
+                )
+            };
         }
     }
 
     pub(super) fn apply(&self, mf: WlMarshalFlagsFn, pointer: Ptr, version: u32) {
-        if pointer.is_null() { return; }
+        if pointer.is_null() {
+            return;
+        }
         let (shape, name, alias) = shape(self.requested);
         unsafe {
             if !self.device.is_null() {
                 mf(self.device, 1, null(), 1, 0, self.serial, shape as u32);
-            } else if !self.surface.is_null() && let Some(theme) = &self.theme
+            } else if !self.surface.is_null()
+                && let Some(theme) = &self.theme
                 && let Some((image, buffer)) = theme.image([name, alias, c"left_ptr"])
             {
                 let image = &*image;
-                mf(pointer, 0, null(), version, 0, self.serial, self.surface, image.hot_x as i32, image.hot_y as i32);
+                mf(
+                    pointer,
+                    0,
+                    null(),
+                    version,
+                    0,
+                    self.serial,
+                    self.surface,
+                    image.hot_x as i32,
+                    image.hot_y as i32,
+                );
                 mf(self.surface, 1, null(), self.version, 0, buffer, 0i32, 0i32);
-                mf(self.surface, 2, null(), self.version, 0, 0i32, 0i32, image.width as i32, image.height as i32);
+                mf(
+                    self.surface,
+                    2,
+                    null(),
+                    self.version,
+                    0,
+                    0i32,
+                    0i32,
+                    image.width as i32,
+                    image.height as i32,
+                );
                 mf(self.surface, 6, null(), self.version, 0);
             }
         }
@@ -145,7 +245,10 @@ impl PointerCursor {
 
     pub(super) fn destroy(&mut self, mf: WlMarshalFlagsFn) {
         self.detach(mf);
-        if !self.surface.is_null() { unsafe { mf(self.surface, 0, null(), self.version, DESTROY) }; self.surface = null_mut(); }
+        if !self.surface.is_null() {
+            unsafe { mf(self.surface, 0, null(), self.version, DESTROY) };
+            self.surface = null_mut();
+        }
         self.theme.take();
     }
 }
@@ -162,7 +265,13 @@ const COPY: u32 = 1;
 pub(super) const CLIPBOARD_MIMES: [&CStr; 3] = [TEXT_PLAIN_UTF8, UTF8_STRING, TEXT_PLAIN];
 
 fn match_uri_mime(mime: &CStr) -> Option<&'static CStr> {
-    if mime == URI_LIST { Some(URI_LIST) } else if mime == URI_LIST_UTF8 { Some(URI_LIST_UTF8) } else { None }
+    if mime == URI_LIST {
+        Some(URI_LIST)
+    } else if mime == URI_LIST_UTF8 {
+        Some(URI_LIST_UTF8)
+    } else {
+        None
+    }
 }
 
 fn match_text_mime(mime: &CStr) -> Option<(&'static CStr, u8)> {
@@ -196,17 +305,28 @@ pub(super) struct WlClipboardSource {
 
 impl WlClipboardSource {
     pub(super) fn new(proxy: Ptr, version: u32, text: &str) -> Self {
-        Self { proxy, version, bytes: Arc::<[u8]>::from(text.as_bytes()), cancelled: false }
+        Self {
+            proxy,
+            version,
+            bytes: Arc::<[u8]>::from(text.as_bytes()),
+            cancelled: false,
+        }
     }
-    pub(super) fn is_cancelled(&self) -> bool { self.cancelled }
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
     pub(super) fn text(&self) -> Option<String> {
         (!self.cancelled).then(|| String::from_utf8_lossy(&self.bytes).into_owned())
     }
     pub(super) fn on_send(&self, mime: &CStr, fd: OwnedFd) {
-        if self.cancelled || match_text_mime(mime).is_none() { return; }
+        if self.cancelled || match_text_mime(mime).is_none() {
+            return;
+        }
         spawn_fd_writer(fd, Arc::clone(&self.bytes));
     }
-    pub(super) fn on_cancelled(&mut self) { self.cancelled = true; }
+    pub(super) fn on_cancelled(&mut self) {
+        self.cancelled = true;
+    }
 }
 
 #[repr(C)]
@@ -221,12 +341,18 @@ struct WlClipSourceListener {
 unsafe extern "C" fn clip_src_target(_: Ptr, _: Ptr, _: *const c_char) {}
 unsafe extern "C" fn clip_src_send(data: Ptr, _: Ptr, mime: *const c_char, fd: c_int) {
     let owned_fd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
-    if data.is_null() || mime.is_null() { return; }
-    let Some(owned_fd) = owned_fd else { return; };
+    if data.is_null() || mime.is_null() {
+        return;
+    }
+    let Some(owned_fd) = owned_fd else {
+        return;
+    };
     unsafe { (&*data.cast::<WlClipboardSource>()).on_send(CStr::from_ptr(mime), owned_fd) };
 }
 unsafe extern "C" fn clip_src_cancelled(data: Ptr, _: Ptr) {
-    if !data.is_null() { unsafe { &mut *data.cast::<WlClipboardSource>() }.on_cancelled(); }
+    if !data.is_null() {
+        unsafe { &mut *data.cast::<WlClipboardSource>() }.on_cancelled();
+    }
 }
 unsafe extern "C" fn clip_src_noop(_: Ptr, _: Ptr) {}
 unsafe extern "C" fn clip_src_action(_: Ptr, _: Ptr, _: u32) {}
@@ -244,11 +370,18 @@ pub(super) fn clipboard_source_listener() -> *const *const c_void {
     std::ptr::from_ref(&WL_CLIP_SOURCE_LISTENER).cast()
 }
 
-pub(super) fn sweep_clipboard_sources(sources: &mut Vec<*mut WlClipboardSource>, mf: WlMarshalFlagsFn, force_all: bool) {
+pub(super) fn sweep_clipboard_sources(
+    sources: &mut Vec<*mut WlClipboardSource>,
+    mf: WlMarshalFlagsFn,
+    force_all: bool,
+) {
     let mut idx = 0;
     while idx < sources.len() {
         let ptr = sources[idx];
-        if ptr.is_null() { sources.swap_remove(idx); continue; }
+        if ptr.is_null() {
+            sources.swap_remove(idx);
+            continue;
+        }
         if force_all || unsafe { (*ptr).is_cancelled() } {
             sources.swap_remove(idx);
             let mut src = unsafe { Box::from_raw(ptr) };
@@ -273,16 +406,26 @@ pub(super) fn read_clipboard_pipe(mut rx: UnixStream, timeout: Duration) -> Opti
         match rx.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                if buf.len().saturating_add(n) > MAX_CLIPBOARD_BYTES { return None; }
+                if buf.len().saturating_add(n) > MAX_CLIPBOARD_BYTES {
+                    return None;
+                }
                 buf.extend_from_slice(&chunk[..n]);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() { return None; }
-                let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
+                if rem.is_zero() {
+                    return None;
+                }
+                let mut pfd = PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                };
                 let rc = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
-                if rc <= 0 && Instant::now() >= deadline { return None; }
+                if rc <= 0 && Instant::now() >= deadline {
+                    return None;
+                }
             }
             Err(_) => return None,
         }
@@ -305,11 +448,17 @@ pub(super) struct FileDrops {
 
 impl FileDrops {
     fn record_mime(&mut self, offer: Ptr, mime: &CStr) {
-        let Some(entry) = self.offers.get_mut(&offer) else { return; };
-        if let Some(matched) = match_uri_mime(mime) && (entry.uri_mime.is_none() || matched == URI_LIST) {
+        let Some(entry) = self.offers.get_mut(&offer) else {
+            return;
+        };
+        if let Some(matched) = match_uri_mime(mime)
+            && (entry.uri_mime.is_none() || matched == URI_LIST)
+        {
             entry.uri_mime = Some(matched);
         }
-        if let Some((matched, prio)) = match_text_mime(mime) && prio > entry.text_priority {
+        if let Some((matched, prio)) = match_text_mime(mime)
+            && prio > entry.text_priority
+        {
             entry.text_mime = Some(matched);
             entry.text_priority = prio;
         }
@@ -317,7 +466,9 @@ impl FileDrops {
 
     pub(super) fn set_selection_with(&mut self, offer: Ptr, mut on_destroy: impl FnMut(Ptr)) {
         let next = (!offer.is_null()).then_some(offer);
-        if let Some(old) = self.clipboard_offer.take() && Some(old) != next {
+        if let Some(old) = self.clipboard_offer.take()
+            && Some(old) != next
+        {
             self.release_with(old, &mut on_destroy);
         }
         if let Some(o) = next {
@@ -338,30 +489,64 @@ impl FileDrops {
 
     fn release(&mut self, mf: WlMarshalFlagsFn, offer: Ptr) {
         let ver = self.version;
-        self.release_with(offer, |o| unsafe { let _ = mf(o, 2, null(), ver, DESTROY); });
+        self.release_with(offer, |o| unsafe {
+            let _ = mf(o, 2, null(), ver, DESTROY);
+        });
     }
     fn release_with(&mut self, offer: Ptr, on_destroy: impl FnOnce(Ptr)) {
-        if self.offers.remove(&offer).is_some() { on_destroy(offer); }
+        if self.offers.remove(&offer).is_some() {
+            on_destroy(offer);
+        }
     }
-    fn enter_offer_with(&mut self, on_self: bool, pos: InboundDropEvent, offer: Ptr, mut on_destroy: impl FnMut(Ptr), on_accept: impl FnOnce(Ptr, &'static CStr)) {
-        if let Some(old) = self.active.take() && old != offer { self.release_with(old, &mut on_destroy); }
-        if let Some(old) = self.foreign.take() && old != offer { self.release_with(old, &mut on_destroy); }
-        if !offer.is_null() && on_self && self.epoll.is_some() && let Some(mime) = self.offers.get(&offer).and_then(|o| o.uri_mime) {
+    fn enter_offer_with(
+        &mut self,
+        on_self: bool,
+        pos: InboundDropEvent,
+        offer: Ptr,
+        mut on_destroy: impl FnMut(Ptr),
+        on_accept: impl FnOnce(Ptr, &'static CStr),
+    ) {
+        if let Some(old) = self.active.take()
+            && old != offer
+        {
+            self.release_with(old, &mut on_destroy);
+        }
+        if let Some(old) = self.foreign.take()
+            && old != offer
+        {
+            self.release_with(old, &mut on_destroy);
+        }
+        if !offer.is_null()
+            && on_self
+            && self.epoll.is_some()
+            && let Some(mime) = self.offers.get(&offer).and_then(|o| o.uri_mime)
+        {
             self.active = Some(offer);
             on_accept(offer, mime);
-            self.events.extend([InboundDropEvent::Enter(DropData::Files(Vec::new())), pos]);
-        } else if !offer.is_null() { self.foreign = Some(offer); }
+            self.events
+                .extend([InboundDropEvent::Enter(DropData::Files(Vec::new())), pos]);
+        } else if !offer.is_null() {
+            self.foreign = Some(offer);
+        }
     }
     fn leave_offer_with(&mut self, mut on_destroy: impl FnMut(Ptr)) {
-        if let Some(offer) = self.active.take() { self.release_with(offer, &mut on_destroy); self.events.push(InboundDropEvent::Leave); }
-        if let Some(offer) = self.foreign.take() { self.release_with(offer, &mut on_destroy); }
+        if let Some(offer) = self.active.take() {
+            self.release_with(offer, &mut on_destroy);
+            self.events.push(InboundDropEvent::Leave);
+        }
+        if let Some(offer) = self.foreign.take() {
+            self.release_with(offer, &mut on_destroy);
+        }
     }
 
     pub(super) fn drain(&mut self, mf: WlMarshalFlagsFn) {
         let mut completed = None;
         self.drain_with(|offer, accepted| completed = Some((offer, accepted)));
         if let Some((offer, accepted)) = completed {
-            if accepted && self.version >= 3 && self.offers.get(&offer).is_some_and(|o| o.action == COPY) {
+            if accepted
+                && self.version >= 3
+                && self.offers.get(&offer).is_some_and(|o| o.action == COPY)
+            {
                 unsafe { mf(offer, 3, null(), self.version, 0) };
             }
             self.release(mf, offer);
@@ -369,23 +554,50 @@ impl FileDrops {
     }
 
     fn drain_with(&mut self, mut on_done: impl FnMut(Ptr, bool)) {
-        let Some((offer, pipe, buf)) = self.transfer.as_mut() else { return; };
+        let Some((offer, pipe, buf)) = self.transfer.as_mut() else {
+            return;
+        };
         let result = pipe.read_to_end(buf);
-        if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock) { return; }
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+        {
+            return;
+        }
         let offer = *offer;
-        let paths = if result.is_ok() && buf.len() as u64 <= MAX_DROP_BYTES { parse_uri_list(buf) } else { Vec::new() };
+        let paths = if result.is_ok() && buf.len() as u64 <= MAX_DROP_BYTES {
+            parse_uri_list(buf)
+        } else {
+            Vec::new()
+        };
         self.transfer = None;
         let accepted = !paths.is_empty();
-        self.events.push(if accepted { InboundDropEvent::Drop(DropData::Files(paths)) } else { InboundDropEvent::Leave });
+        self.events.push(if accepted {
+            InboundDropEvent::Drop(DropData::Files(paths))
+        } else {
+            InboundDropEvent::Leave
+        });
         on_done(offer, accepted);
     }
 
-    pub(super) fn destroy(&mut self, mf: WlMarshalFlagsFn, proxy_destroy: unsafe extern "C" fn(Ptr)) {
+    pub(super) fn destroy(
+        &mut self,
+        mf: WlMarshalFlagsFn,
+        proxy_destroy: unsafe extern "C" fn(Ptr),
+    ) {
         self.transfer = None;
         (self.active, self.foreign, self.clipboard_offer) = (None, None, None);
-        for (offer, _) in self.offers.drain() { unsafe { mf(offer, 2, null(), self.version, DESTROY) }; }
+        for (offer, _) in self.offers.drain() {
+            unsafe { mf(offer, 2, null(), self.version, DESTROY) };
+        }
         if !self.device.is_null() {
-            unsafe { if self.version >= 2 { mf(self.device, 2, null(), self.version, DESTROY); } else { proxy_destroy(self.device); } }
+            unsafe {
+                if self.version >= 2 {
+                    mf(self.device, 2, null(), self.version, DESTROY);
+                } else {
+                    proxy_destroy(self.device);
+                }
+            }
             self.device = null_mut();
         }
     }
@@ -410,7 +622,11 @@ struct HeldRepeatKey {
 
 impl Default for KeyRepeatState {
     fn default() -> Self {
-        Self { rate_hz: 25, delay_ms: 600, held: None }
+        Self {
+            rate_hz: 25,
+            delay_ms: 600,
+            held: None,
+        }
     }
 }
 
@@ -423,13 +639,26 @@ impl KeyRepeatState {
         }
     }
 
-    pub(super) fn arm(&mut self, evdev: u32, key: NativeKey, text: String, mods: NativeMods, now: Instant) {
+    pub(super) fn arm(
+        &mut self,
+        evdev: u32,
+        key: NativeKey,
+        text: String,
+        mods: NativeMods,
+        now: Instant,
+    ) {
         if self.rate_hz <= 0 {
             self.held = None;
             return;
         }
         let delay = Duration::from_millis(self.delay_ms.max(1) as u64);
-        self.held = Some(HeldRepeatKey { evdev, key, text, mods, next_fire: now + delay });
+        self.held = Some(HeldRepeatKey {
+            evdev,
+            key,
+            text,
+            mods,
+            next_fire: now + delay,
+        });
     }
 
     pub(super) fn disarm(&mut self, evdev: u32) {
@@ -453,12 +682,18 @@ impl KeyRepeatState {
             self.held = None;
             return 0;
         }
-        let Some(held) = self.held.as_mut() else { return 0; };
+        let Some(held) = self.held.as_mut() else {
+            return 0;
+        };
         let interval = Duration::from_micros((1_000_000u64 / (self.rate_hz as u64)).max(1000));
         let mut fired = 0usize;
         const MAX_REPEATS_PER_POLL: usize = 8;
         while now >= held.next_fire && fired < MAX_REPEATS_PER_POLL {
-            out.push(NativeEvent::KeyDown { key: held.key, text: held.text.clone(), mods: held.mods });
+            out.push(NativeEvent::KeyDown {
+                key: held.key,
+                text: held.text.clone(),
+                mods: held.mods,
+            });
             held.next_fire += interval;
             fired += 1;
         }
@@ -543,52 +778,133 @@ listener!(device_listener { data_offer(Ptr, Ptr, Ptr), enter(Ptr, Ptr, u32, Ptr,
 pub(super) use device_listener::ptr as data_device_listener;
 
 unsafe extern "C" fn mime(data: Ptr, offer: Ptr, mime: *const c_char) {
-    if data.is_null() || mime.is_null() { return; }
-    unsafe { &mut *data.cast::<WlInputState>() }.drops.record_mime(offer, unsafe { CStr::from_ptr(mime) });
+    if data.is_null() || mime.is_null() {
+        return;
+    }
+    unsafe { &mut *data.cast::<WlInputState>() }
+        .drops
+        .record_mime(offer, unsafe { CStr::from_ptr(mime) });
 }
 unsafe extern "C" fn source_actions(_: Ptr, _: Ptr, _: u32) {}
 unsafe extern "C" fn action(data: Ptr, offer: Ptr, action: u32) {
-    if !data.is_null() && let Some(offer) = unsafe { &mut *data.cast::<WlInputState>() }.drops.offers.get_mut(&offer) { offer.action = action; }
+    if !data.is_null()
+        && let Some(offer) = unsafe { &mut *data.cast::<WlInputState>() }
+            .drops
+            .offers
+            .get_mut(&offer)
+    {
+        offer.action = action;
+    }
 }
 unsafe extern "C" fn data_offer(data: Ptr, _: Ptr, offer: Ptr) {
-    if data.is_null() || offer.is_null() { return; }
+    if data.is_null() || offer.is_null() {
+        return;
+    }
     let st = unsafe { &mut *data.cast::<WlInputState>() };
     st.drops.offers.insert(offer, Offer::default());
     unsafe { (st.proxy_add_listener)(offer, offer_listener::ptr(), data) };
 }
 unsafe extern "C" fn selection(data: Ptr, _: Ptr, offer: Ptr) {
-    if data.is_null() { return; }
+    if data.is_null() {
+        return;
+    }
     let st = unsafe { &mut *data.cast::<WlInputState>() };
     let (mf, ver) = (st.marshal_flags, st.drops.version);
-    st.drops.set_selection_with(offer, |o| unsafe { let _ = mf(o, 2, null(), ver, DESTROY); });
-}
-unsafe extern "C" fn enter(data: Ptr, _: Ptr, serial: u32, surface: Ptr, x: i32, y: i32, offer: Ptr) {
-    if data.is_null() { return; }
-    let st = unsafe { &mut *data.cast::<WlInputState>() };
-    let (mf, ver) = (st.marshal_flags, st.drops.version);
-    st.drops.enter_offer_with(surface == st.surface, hover(x, y, st.scale), offer, |o| unsafe { let _ = mf(o, 2, null(), ver, DESTROY); }, |o, mime| unsafe {
-        mf(o, 0, null(), ver, 0, serial, mime.as_ptr());
-        if ver >= 3 { mf(o, 4, null(), ver, 0, COPY, COPY); }
+    st.drops.set_selection_with(offer, |o| unsafe {
+        let _ = mf(o, 2, null(), ver, DESTROY);
     });
 }
-fn hover(x: i32, y: i32, scale: f32) -> InboundDropEvent { InboundDropEvent::Hover { x: x as f32 * scale / 256.0, y: y as f32 * scale / 256.0 } }
+unsafe extern "C" fn enter(
+    data: Ptr,
+    _: Ptr,
+    serial: u32,
+    surface: Ptr,
+    x: i32,
+    y: i32,
+    offer: Ptr,
+) {
+    if data.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *data.cast::<WlInputState>() };
+    let (mf, ver) = (st.marshal_flags, st.drops.version);
+    st.drops.enter_offer_with(
+        surface == st.surface,
+        hover(x, y, st.scale),
+        offer,
+        |o| unsafe {
+            let _ = mf(o, 2, null(), ver, DESTROY);
+        },
+        |o, mime| unsafe {
+            mf(o, 0, null(), ver, 0, serial, mime.as_ptr());
+            if ver >= 3 {
+                mf(o, 4, null(), ver, 0, COPY, COPY);
+            }
+        },
+    );
+}
+fn hover(x: i32, y: i32, scale: f32) -> InboundDropEvent {
+    InboundDropEvent::Hover {
+        x: x as f32 * scale / 256.0,
+        y: y as f32 * scale / 256.0,
+    }
+}
 unsafe extern "C" fn motion(data: Ptr, _: Ptr, _: u32, x: i32, y: i32) {
-    if !data.is_null() { let st = unsafe { &mut *data.cast::<WlInputState>() }; if st.drops.active.is_some() { st.drops.events.push(hover(x, y, st.scale)); } }
+    if !data.is_null() {
+        let st = unsafe { &mut *data.cast::<WlInputState>() };
+        if st.drops.active.is_some() {
+            st.drops.events.push(hover(x, y, st.scale));
+        }
+    }
 }
 unsafe extern "C" fn leave(data: Ptr, _: Ptr) {
-    if !data.is_null() { let st = unsafe { &mut *data.cast::<WlInputState>() }; let (mf, ver) = (st.marshal_flags, st.drops.version); st.drops.leave_offer_with(|o| unsafe { let _ = mf(o, 2, null(), ver, DESTROY); }); }
+    if !data.is_null() {
+        let st = unsafe { &mut *data.cast::<WlInputState>() };
+        let (mf, ver) = (st.marshal_flags, st.drops.version);
+        st.drops.leave_offer_with(|o| unsafe {
+            let _ = mf(o, 2, null(), ver, DESTROY);
+        });
+    }
 }
 unsafe extern "C" fn drop_file(data: Ptr, _: Ptr) {
-    if data.is_null() { return; }
+    if data.is_null() {
+        return;
+    }
     let st = unsafe { &mut *data.cast::<WlInputState>() };
-    let Some(offer) = st.drops.active.take() else { return; };
-    if let Some(epoll) = &st.drops.epoll && let Ok((rx, tx)) = UnixStream::pair()
+    let Some(offer) = st.drops.active.take() else {
+        return;
+    };
+    if let Some(epoll) = &st.drops.epoll
+        && let Ok((rx, tx)) = UnixStream::pair()
         && rx.set_nonblocking(true).is_ok()
-        && epoll::add(epoll, rx.as_fd(), epoll::EventData::new_u64(0), epoll::EventFlags::IN).is_ok()
+        && epoll::add(
+            epoll,
+            rx.as_fd(),
+            epoll::EventData::new_u64(0),
+            epoll::EventFlags::IN,
+        )
+        .is_ok()
     {
-        if let Some((old, _, _)) = st.drops.transfer.take() { st.drops.release(st.marshal_flags, old); }
-        let mime = st.drops.offers.get(&offer).and_then(|o| o.uri_mime).unwrap_or(URI_LIST);
-        unsafe { (st.marshal_flags)(offer, 1, null(), st.drops.version, 0, mime.as_ptr(), tx.as_raw_fd()) };
+        if let Some((old, _, _)) = st.drops.transfer.take() {
+            st.drops.release(st.marshal_flags, old);
+        }
+        let mime = st
+            .drops
+            .offers
+            .get(&offer)
+            .and_then(|o| o.uri_mime)
+            .unwrap_or(URI_LIST);
+        unsafe {
+            (st.marshal_flags)(
+                offer,
+                1,
+                null(),
+                st.drops.version,
+                0,
+                mime.as_ptr(),
+                tx.as_raw_fd(),
+            )
+        };
         st.drops.transfer = Some((offer, rx.take(MAX_DROP_BYTES + 1), Vec::new()));
     } else {
         st.drops.release(st.marshal_flags, offer);
@@ -598,7 +914,9 @@ unsafe extern "C" fn drop_file(data: Ptr, _: Ptr) {
 
 fn read_keymap_bytes(file: &std::fs::File, size: u32) -> Option<Vec<u8>> {
     use std::os::unix::fs::FileExt;
-    if !(1..=1_048_576).contains(&size) { return None; }
+    if !(1..=1_048_576).contains(&size) {
+        return None;
+    }
     let mut bytes = vec![0u8; size as usize];
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -628,16 +946,29 @@ impl Keyboard {
         // SAFETY: each constructor is checked, and child objects retain their parent.
         unsafe {
             let ctx = (api.xkb_context_new)(xkb_context_flags::XKB_CONTEXT_NO_FLAGS);
-            if ctx.is_null() { return None; }
-            let map = (api.xkb_keymap_new_from_string)(ctx, text.as_ptr(), xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1, xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS);
+            if ctx.is_null() {
+                return None;
+            }
+            let map = (api.xkb_keymap_new_from_string)(
+                ctx,
+                text.as_ptr(),
+                xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1,
+                xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
+            );
             (api.xkb_context_unref)(ctx);
-            if map.is_null() { return None; }
+            if map.is_null() {
+                return None;
+            }
             let state = (api.xkb_state_new)(map);
             if state.is_null() {
                 (api.xkb_keymap_unref)(map);
                 return None;
             }
-            Some(Self { api, state, keymap: map })
+            Some(Self {
+                api,
+                state,
+                keymap: map,
+            })
         }
     }
 
@@ -646,12 +977,32 @@ impl Keyboard {
         unsafe { (self.api.xkb_keymap_key_repeats)(self.keymap, evdev.saturating_add(8)) != 0 }
     }
 
-    pub(super) fn update(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) -> NativeMods {
-        use xkbcommon_dl::{xkb_state_component, XKB_MOD_NAME_ALT, XKB_MOD_NAME_CTRL, XKB_MOD_NAME_LOGO, XKB_MOD_NAME_SHIFT};
+    pub(super) fn update(
+        &mut self,
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    ) -> NativeMods {
+        use xkbcommon_dl::{
+            XKB_MOD_NAME_ALT, XKB_MOD_NAME_CTRL, XKB_MOD_NAME_LOGO, XKB_MOD_NAME_SHIFT,
+            xkb_state_component,
+        };
         unsafe {
             (self.api.xkb_state_update_mask)(self.state, depressed, latched, locked, 0, 0, group);
-            let active = |name: &[u8]| (self.api.xkb_state_mod_name_is_active)(self.state, name.as_ptr().cast(), xkb_state_component::XKB_STATE_MODS_EFFECTIVE) > 0;
-            NativeMods { shift: active(XKB_MOD_NAME_SHIFT), ctrl: active(XKB_MOD_NAME_CTRL), alt: active(XKB_MOD_NAME_ALT), meta: active(XKB_MOD_NAME_LOGO) }
+            let active = |name: &[u8]| {
+                (self.api.xkb_state_mod_name_is_active)(
+                    self.state,
+                    name.as_ptr().cast(),
+                    xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
+                ) > 0
+            };
+            NativeMods {
+                shift: active(XKB_MOD_NAME_SHIFT),
+                ctrl: active(XKB_MOD_NAME_CTRL),
+                alt: active(XKB_MOD_NAME_ALT),
+                meta: active(XKB_MOD_NAME_LOGO),
+            }
         }
     }
 
@@ -664,9 +1015,14 @@ impl Keyboard {
     pub(super) fn key(&self, evdev: u32) -> (NativeKey, String) {
         let keycode = evdev.saturating_add(8);
         let (sym, text) = unsafe {
-            ((self.api.xkb_state_key_get_one_sym)(self.state, keycode), (self.api.xkb_state_key_get_utf32)(self.state, keycode))
+            (
+                (self.api.xkb_state_key_get_one_sym)(self.state, keycode),
+                (self.api.xkb_state_key_get_utf32)(self.state, keycode),
+            )
         };
-        let text = char::from_u32(text).filter(|c| !c.is_control()).map_or_else(String::new, |c| c.to_string());
+        let text = char::from_u32(text)
+            .filter(|c| !c.is_control())
+            .map_or_else(String::new, |c| c.to_string());
         (x11_keysym(sym.into(), &text), text)
     }
 }
@@ -696,13 +1052,26 @@ mod tests {
     fn keymap_pread_preserves_shared_fd_offset_and_accepts_nul_padding() {
         use std::io::{Seek, Write};
         let path = std::env::temp_dir().join(format!("morf_km_test_{}.xkb", std::process::id()));
-        let mut f = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         let _ = std::fs::remove_file(&path);
         f.write_all(b"xkb_keymap {}\0\0\0").unwrap();
         assert_eq!(f.stream_position().unwrap(), 16);
         let bytes = read_keymap_bytes(&f, 16).unwrap();
-        assert_eq!(CStr::from_bytes_until_nul(&bytes).unwrap(), c"xkb_keymap {}");
-        assert_eq!(f.stream_position().unwrap(), 16, "pread must not mutate shared compositor fd offset");
+        assert_eq!(
+            CStr::from_bytes_until_nul(&bytes).unwrap(),
+            c"xkb_keymap {}"
+        );
+        assert_eq!(
+            f.stream_position().unwrap(),
+            16,
+            "pread must not mutate shared compositor fd offset"
+        );
     }
 
     #[test]
@@ -710,7 +1079,10 @@ mod tests {
         use std::io::Write;
         let (rx, mut tx) = UnixStream::pair().unwrap();
         rx.set_nonblocking(true).unwrap();
-        let mut drops = FileDrops { transfer: Some((null_mut(), rx.take(MAX_DROP_BYTES + 1), Vec::new())), ..Default::default() };
+        let mut drops = FileDrops {
+            transfer: Some((null_mut(), rx.take(MAX_DROP_BYTES + 1), Vec::new())),
+            ..Default::default()
+        };
         let mut done = None;
         tx.write_all(b"file:///tmp/a").unwrap();
         drops.drain_with(|_, ok| done = Some(ok));
@@ -719,16 +1091,53 @@ mod tests {
         drop(tx);
         drops.drain_with(|_, ok| done = Some(ok));
         assert!(drops.transfer.is_none() && done == Some(true));
-        assert_eq!(drops.events, vec![InboundDropEvent::Drop(DropData::Files(vec!["/tmp/a b.wav".into()]))]);
+        assert_eq!(
+            drops.events,
+            vec![InboundDropEvent::Drop(DropData::Files(vec![
+                "/tmp/a b.wav".into()
+            ]))]
+        );
     }
 
     #[test]
     fn foreign_surface_enter_defers_offer_destroy_until_leave_or_next_enter() {
-        let (o1, o2, mut destroyed, mut d) = (3usize as Ptr, 4usize as Ptr, Vec::new(), FileDrops::default());
-        d.offers.extend([(o1, Offer { uri_mime: Some(URI_LIST), ..Default::default() }), (o2, Offer { uri_mime: Some(URI_LIST), ..Default::default() })]);
-        d.enter_offer_with(false, hover(0, 0, 1.0), o1, |o| destroyed.push(o), |_, _| panic!("foreign must not accept"));
+        let (o1, o2, mut destroyed, mut d) = (
+            3usize as Ptr,
+            4usize as Ptr,
+            Vec::new(),
+            FileDrops::default(),
+        );
+        d.offers.extend([
+            (
+                o1,
+                Offer {
+                    uri_mime: Some(URI_LIST),
+                    ..Default::default()
+                },
+            ),
+            (
+                o2,
+                Offer {
+                    uri_mime: Some(URI_LIST),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        d.enter_offer_with(
+            false,
+            hover(0, 0, 1.0),
+            o1,
+            |o| destroyed.push(o),
+            |_, _| panic!("foreign must not accept"),
+        );
         assert!(destroyed.is_empty() && d.foreign == Some(o1) && d.events.is_empty());
-        d.enter_offer_with(false, hover(0, 0, 1.0), o2, |o| destroyed.push(o), |_, _| panic!("foreign must not accept"));
+        d.enter_offer_with(
+            false,
+            hover(0, 0, 1.0),
+            o2,
+            |o| destroyed.push(o),
+            |_, _| panic!("foreign must not accept"),
+        );
         assert!(destroyed == [o1] && d.foreign == Some(o2));
         d.leave_offer_with(|o| destroyed.push(o));
         assert!(destroyed == [o1, o2] && d.foreign.is_none() && d.events.is_empty());
@@ -737,16 +1146,39 @@ mod tests {
     #[test]
     fn inbound_offers_accept_uri_list_and_utf8_variant() {
         let (o1, o2, o3) = (11usize as Ptr, 12usize as Ptr, 13usize as Ptr);
-        let mut drops = FileDrops { epoll: epoll::create(epoll::CreateFlags::CLOEXEC).ok(), ..Default::default() };
-        for o in [o1, o2, o3] { drops.offers.insert(o, Offer::default()); }
+        let mut drops = FileDrops {
+            epoll: epoll::create(epoll::CreateFlags::CLOEXEC).ok(),
+            ..Default::default()
+        };
+        for o in [o1, o2, o3] {
+            drops.offers.insert(o, Offer::default());
+        }
         drops.record_mime(o1, c"text/uri-list;charset=utf-8");
         drops.record_mime(o2, c"text/uri-list;charset=utf-8");
         drops.record_mime(o2, c"text/uri-list");
         drops.record_mime(o3, c"text/plain");
         let mut accepted = Vec::new();
-        drops.enter_offer_with(true, hover(0, 0, 1.0), o1, |_| {}, |o, m| accepted.push((o, m)));
-        drops.enter_offer_with(true, hover(0, 0, 1.0), o2, |_| {}, |o, m| accepted.push((o, m)));
-        drops.enter_offer_with(true, hover(0, 0, 1.0), o3, |_| {}, |o, m| accepted.push((o, m)));
+        drops.enter_offer_with(
+            true,
+            hover(0, 0, 1.0),
+            o1,
+            |_| {},
+            |o, m| accepted.push((o, m)),
+        );
+        drops.enter_offer_with(
+            true,
+            hover(0, 0, 1.0),
+            o2,
+            |_| {},
+            |o, m| accepted.push((o, m)),
+        );
+        drops.enter_offer_with(
+            true,
+            hover(0, 0, 1.0),
+            o3,
+            |_| {},
+            |o, m| accepted.push((o, m)),
+        );
         assert_eq!(accepted, vec![(o1, URI_LIST_UTF8), (o2, URI_LIST)]);
         assert_eq!(drops.active, None);
         assert_eq!(drops.foreign, Some(o3));
@@ -756,22 +1188,35 @@ mod tests {
     fn wayland_selection_offer_retains_best_text_mime_and_replaces_old_offer() {
         let (o1, o2, o3) = (21usize as Ptr, 22usize as Ptr, 23usize as Ptr);
         let (mut d, mut destroyed) = (FileDrops::default(), Vec::new());
-        for o in [o1, o2, o3] { d.offers.insert(o, Offer::default()); }
+        for o in [o1, o2, o3] {
+            d.offers.insert(o, Offer::default());
+        }
         d.record_mime(o1, c"text/plain");
         d.record_mime(o1, c"text/plain;charset=utf-8");
         d.record_mime(o2, c"UTF8_STRING");
         d.record_mime(o3, c"image/png");
 
         d.set_selection_with(o1, |o| destroyed.push(o));
-        assert!(destroyed.is_empty(), "selection must NOT destroy live text offer");
+        assert!(
+            destroyed.is_empty(),
+            "selection must NOT destroy live text offer"
+        );
         assert_eq!(d.clipboard_offer_and_mime(), Some((o1, TEXT_PLAIN_UTF8)));
 
         d.set_selection_with(o2, |o| destroyed.push(o));
-        assert_eq!(destroyed, vec![o1], "new selection replaces and destroys previous offer");
+        assert_eq!(
+            destroyed,
+            vec![o1],
+            "new selection replaces and destroys previous offer"
+        );
         assert_eq!(d.clipboard_offer_and_mime(), Some((o2, UTF8_STRING)));
 
         d.set_selection_with(o3, |o| destroyed.push(o));
-        assert_eq!(destroyed, vec![o1, o2, o3], "non-text selection offer is released cleanly");
+        assert_eq!(
+            destroyed,
+            vec![o1, o2, o3],
+            "non-text selection offer is released cleanly"
+        );
         assert_eq!(d.clipboard_offer_and_mime(), None);
     }
 
@@ -780,7 +1225,10 @@ mod tests {
         let src = WlClipboardSource::new(null_mut(), 3, "MORF Wayland \u{1F3B5}");
         let (rx, tx) = UnixStream::pair().unwrap();
         src.on_send(TEXT_PLAIN_UTF8, tx.into());
-        assert_eq!(read_clipboard_pipe(rx, Duration::from_millis(200)).as_deref(), Some("MORF Wayland \u{1F3B5}"));
+        assert_eq!(
+            read_clipboard_pipe(rx, Duration::from_millis(200)).as_deref(),
+            Some("MORF Wayland \u{1F3B5}")
+        );
         assert_eq!(src.text().as_deref(), Some("MORF Wayland \u{1F3B5}"));
     }
 
@@ -789,7 +1237,13 @@ mod tests {
         let mut rep = KeyRepeatState::default();
         rep.set_info(20, 400); // 20 Hz = 50ms interval, 400ms initial delay
         let t0 = Instant::now();
-        rep.arm(30, NativeKey::Char('a'), "a".into(), NativeMods::default(), t0);
+        rep.arm(
+            30,
+            NativeKey::Char('a'),
+            "a".into(),
+            NativeMods::default(),
+            t0,
+        );
 
         let mut evs = Vec::new();
         assert_eq!(rep.fire_due(t0 + Duration::from_millis(399), &mut evs), 0);
@@ -798,12 +1252,25 @@ mod tests {
         assert_eq!(evs.len(), 3);
 
         rep.disarm(30);
-        assert_eq!(rep.time_until_next_ms(t0 + Duration::from_millis(600)), None);
+        assert_eq!(
+            rep.time_until_next_ms(t0 + Duration::from_millis(600)),
+            None
+        );
         assert_eq!(rep.fire_due(t0 + Duration::from_millis(700), &mut evs), 0);
 
         rep.set_info(0, 400);
-        rep.arm(30, NativeKey::Char('a'), "a".into(), NativeMods::default(), t0);
-        assert_eq!(rep.time_until_next_ms(t0), None, "rate == 0 disables repeat");
+        rep.arm(
+            30,
+            NativeKey::Char('a'),
+            "a".into(),
+            NativeMods::default(),
+            t0,
+        );
+        assert_eq!(
+            rep.time_until_next_ms(t0),
+            None,
+            "rate == 0 disables repeat"
+        );
     }
 
     #[test]
@@ -811,7 +1278,10 @@ mod tests {
         let mut ti = TextInputState::default();
         ti.on_enter(true);
         ti.on_preedit(Some("ni".into()));
-        assert!(ti.events.is_empty(), "preedit is double-buffered until done");
+        assert!(
+            ti.events.is_empty(),
+            "preedit is double-buffered until done"
+        );
         ti.on_done();
         assert_eq!(ti.events, vec![NativeImeEvent::Preedit("ni".into())]);
 
@@ -831,6 +1301,9 @@ mod tests {
         ti.on_preedit(Some("ho".into()));
         ti.on_done();
         ti.on_leave();
-        assert_eq!(ti.events, vec![NativeImeEvent::Preedit("ho".into()), NativeImeEvent::Clear]);
+        assert_eq!(
+            ti.events,
+            vec![NativeImeEvent::Preedit("ho".into()), NativeImeEvent::Clear]
+        );
     }
 }

@@ -56,7 +56,12 @@ impl HeadlessState {
             scale: 1.0,
             dock: None,
             dock_reserved: false,
-            dock_work_area: work_area.unwrap_or((0, 0, crate::FALLBACK_WORK_AREA.0, crate::FALLBACK_WORK_AREA.1)),
+            dock_work_area: work_area.unwrap_or((
+                0,
+                0,
+                crate::FALLBACK_WORK_AREA.0,
+                crate::FALLBACK_WORK_AREA.1,
+            )),
         }
     }
 }

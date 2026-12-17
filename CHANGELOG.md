@@ -2,6 +2,11 @@
 
 All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documented here.
 
+## Unreleased
+
+- feat: **Declarative `HostBounds`, `ResizePolicy` (`Reflow`, `Proportional`, default 50/50 `Weighted`), `window_resize_grip`, and zoom-aware `min_host_size_for_floor`** — Unified viewport scaling and floor solving in `morf` (`#![forbid(unsafe_code)]`) plus `EditorBoundsHandle` dynamic host `min_size` / resize updates in `moose-morf`, preserving logical window dimensions on initial Retina/Win32 `2.0x` open and forwarding unsolicited OS DPI changes cleanly.
+- feat: **Universal opt-in desktop edge-docking protocol (`moose_morf::dock`) & 4-OS `morf-os` ABI parity** — Added `EditorDock`, `DockSlot`, `DockConfig`, `dock_resize_edge`, `morf_os::dock_outputs()`, and 0 Hz AppKit `MainThreadPump` (`kCFRunLoopCommonModes`), with full multi-monitor Win32 `SHAppBarMessage` (`ABN_POSCHANGED`, `ABN_FULLSCREENAPP`, `TaskbarCreated`), macOS non-activating floating `NSPanel`, Wayland `wp_fractional_scale_v1` layer-shell + Mutter fallback, and X11 embedded `1.0` `os_dpi` + multi-monitor `_NET_WM_STRUT_PARTIAL`.
+
 ## 2.0.0 — 2026-12-11
 
 ### Native GPU Engine & Multi-Backend HAL

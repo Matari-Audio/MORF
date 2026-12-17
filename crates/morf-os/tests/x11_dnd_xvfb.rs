@@ -30,7 +30,8 @@ fn x11_outbound_drag_rejects_missing_press_and_ungrabs_xlib_pointer_before_xdnd(
     if std::env::var_os("DISPLAY").is_none() {
         return;
     }
-    let Ok(mut win) = NativeWindow::open(ParentWindow::X11(0), 200, 120, "MORF X11 DnD Xvfb") else {
+    let Ok(mut win) = NativeWindow::open(ParentWindow::X11(0), 200, 120, "MORF X11 DnD Xvfb")
+    else {
         return;
     };
     let Some(RawSurfaceHandle::Xlib { display, window }) = win.raw_surface_handle() else {
@@ -53,17 +54,43 @@ fn x11_outbound_drag_rejects_missing_press_and_ungrabs_xlib_pointer_before_xdnd(
     // and deliver a real X11 ButtonPress event to the window, then drain it via poll_events.
     let (conn, screen_num) = RustConnection::connect(None).expect("x11rb connect");
     let root = conn.setup().roots[screen_num].root;
-    let stamp_atom = conn.intern_atom(false, b"_MORF_TEST_STAMP").expect("intern").reply().expect("atom").atom;
-    conn.change_window_attributes(window as u32, &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE)).expect("select prop");
-    conn.change_property(x11rb::protocol::xproto::PropMode::APPEND, window as u32, stamp_atom, x11rb::protocol::xproto::AtomEnum::STRING, 8, 0, &[]).expect("touch prop");
+    let stamp_atom = conn
+        .intern_atom(false, b"_MORF_TEST_STAMP")
+        .expect("intern")
+        .reply()
+        .expect("atom")
+        .atom;
+    conn.change_window_attributes(
+        window as u32,
+        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+            .event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .expect("select prop");
+    conn.change_property(
+        x11rb::protocol::xproto::PropMode::APPEND,
+        window as u32,
+        stamp_atom,
+        x11rb::protocol::xproto::AtomEnum::STRING,
+        8,
+        0,
+        &[],
+    )
+    .expect("touch prop");
     conn.flush().expect("flush prop");
     let server_time = loop {
         match conn.wait_for_event().expect("wait prop") {
-            x11rb::protocol::Event::PropertyNotify(ev) if ev.window == window as u32 && ev.atom == stamp_atom => break ev.time,
+            x11rb::protocol::Event::PropertyNotify(ev)
+                if ev.window == window as u32 && ev.atom == stamp_atom =>
+            {
+                break ev.time;
+            }
             _ => {}
         }
     };
-    assert_ne!(server_time, CURRENT_TIME, "Xvfb server timestamp must be non-zero");
+    assert_ne!(
+        server_time, CURRENT_TIME,
+        "Xvfb server timestamp must be non-zero"
+    );
 
     let press = ButtonPressEvent {
         response_type: BUTTON_PRESS_EVENT,
@@ -98,7 +125,10 @@ fn x11_outbound_drag_rejects_missing_press_and_ungrabs_xlib_pointer_before_xdnd(
         }
         events.clear();
     }
-    assert!(saw_down, "X11Window must receive and emit PointerDown from ButtonPress");
+    assert!(
+        saw_down,
+        "X11Window must receive and emit PointerDown from ButtonPress"
+    );
 
     // 3. Simulate Xlib's implicit button-press pointer grab on the window's Xlib Display*.
     // Without XUngrabPointer + XSync in start_outbound_drag, x11rb's grab_pointer fails with ALREADY_GRABBED.
@@ -106,7 +136,15 @@ fn x11_outbound_drag_rejects_missing_press_and_ungrabs_xlib_pointer_before_xdnd(
         let lib = dlopen(c"libX11.so.6".as_ptr(), 1);
         assert!(!lib.is_null(), "libX11.so.6 must open");
         type XGrabPointerFn = unsafe extern "C" fn(
-            *mut c_void, c_ulong, c_int, c_uint, c_int, c_int, c_ulong, c_ulong, c_ulong,
+            *mut c_void,
+            c_ulong,
+            c_int,
+            c_uint,
+            c_int,
+            c_int,
+            c_ulong,
+            c_ulong,
+            c_ulong,
         ) -> c_int;
         type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
         let grab_sym = dlsym(lib, c"XGrabPointer".as_ptr());
@@ -127,7 +165,10 @@ fn x11_outbound_drag_rejects_missing_press_and_ungrabs_xlib_pointer_before_xdnd(
         );
         xsync(display as *mut c_void, 0);
         dlclose(lib);
-        assert_eq!(status, 0, "XGrabPointer on Xlib display must succeed (GrabSuccess = 0)");
+        assert_eq!(
+            status, 0,
+            "XGrabPointer on Xlib display must succeed (GrabSuccess = 0)"
+        );
     }
 
     // 4. Start outbound drag: XUngrabPointer must clear Xlib's grab so X11Session starts cleanly.

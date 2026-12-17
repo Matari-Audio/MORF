@@ -5,7 +5,10 @@ use morf::InputState;
 use morf::prelude::*;
 
 fn ptr_move(x: f32, y: f32) -> Input {
-    Input::from(PointerInput { pos: Some(Vec2::new(x, y)), ..PointerInput::default() })
+    Input::from(PointerInput {
+        pos: Some(Vec2::new(x, y)),
+        ..PointerInput::default()
+    })
 }
 
 fn ptr_press(x: f32, y: f32) -> Input {
@@ -35,7 +38,11 @@ fn ptr_release(x: f32, y: f32) -> Input {
 
 fn wheel_at(x: f32, y: f32, dx: f32, dy: f32, mods: Mods) -> Input {
     Input {
-        pointer: PointerInput { pos: Some(Vec2::new(x, y)), mods, ..PointerInput::default() },
+        pointer: PointerInput {
+            pos: Some(Vec2::new(x, y)),
+            mods,
+            ..PointerInput::default()
+        },
         wheel: Vec2::new(dx, dy),
         ..Input::default()
     }
@@ -55,37 +62,73 @@ fn vertical_scrollbar_drag_track_click_and_blocks_underlying_items() {
     // Frame 0: initial layout (content_h = 400, inner_h = 100, max_y = 300, thumb_h = 25, travel = 75).
     ui.begin_frame(Input::default(), vp, 0.016);
     let frame = ui.end_frame(build());
-    let idle_thumb = frame.scene.commands.iter().rev().find_map(|c| match c {
-        PaintCmd::Quad { rect, .. } if (rect.w - 4.0).abs() < 0.01 => Some(*rect),
-        _ => None,
-    }).expect("idle vertical scrollbar thumb should paint at 4px width");
-    assert!((idle_thumb.h - 25.0).abs() < 0.1, "thumb_h = 100 * (100/400) = 25, got {}", idle_thumb.h);
+    let idle_thumb = frame
+        .scene
+        .commands
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            PaintCmd::Quad { rect, .. } if (rect.w - 4.0).abs() < 0.01 => Some(*rect),
+            _ => None,
+        })
+        .expect("idle vertical scrollbar thumb should paint at 4px width");
+    assert!(
+        (idle_thumb.h - 25.0).abs() < 0.1,
+        "thumb_h = 100 * (100/400) = 25, got {}",
+        idle_thumb.h
+    );
 
     // Hover over scrollbar gutter (x = 195 inside 10px gutter): widens to 6px and suppresses item hover.
     let gen_before_hover = ui.scroll_gen();
     ui.begin_frame(ptr_move(195.0, 10.0), vp, 0.016);
-    assert!(!ui.hovered("item-0") && !ui.hovered("vlist"), "hovering scrollbar gutter must not hover underlying item");
-    assert!(ui.scroll_gen() > gen_before_hover, "hovering scrollbar should bump scroll_gen for visual feedback");
+    assert!(
+        !ui.hovered("item-0") && !ui.hovered("vlist"),
+        "hovering scrollbar gutter must not hover underlying item"
+    );
+    assert!(
+        ui.scroll_gen() > gen_before_hover,
+        "hovering scrollbar should bump scroll_gen for visual feedback"
+    );
     let frame = ui.end_frame(build());
     assert_eq!(frame.cursor, Cursor::Pointer);
-    let hover_thumb = frame.scene.commands.iter().rev().find_map(|c| match c {
-        PaintCmd::Quad { rect, .. } if (rect.w - 6.0).abs() < 0.01 && (rect.h - 25.0).abs() < 0.1 => Some(*rect),
-        _ => None,
-    }).expect("hovered scrollbar thumb should widen to 6px");
+    let hover_thumb = frame
+        .scene
+        .commands
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            PaintCmd::Quad { rect, .. }
+                if (rect.w - 6.0).abs() < 0.01 && (rect.h - 25.0).abs() < 0.1 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("hovered scrollbar thumb should widen to 6px");
     assert!((hover_thumb.y - 0.0).abs() < 0.1);
 
     // Press on thumb at (195, 10) and drag down by 37.5px while moving pointer FAR outside gutter (x = 12).
     // travel = 75, max_scroll = 300 => +37.5px drag = +150px scroll (exact 1:1 mapping).
     ui.begin_frame(ptr_press(195.0, 10.0), vp, 0.016);
-    assert!(!ui.active("item-0") && !ui.active("vlist"), "pressing scrollbar must not activate underlying item");
+    assert!(
+        !ui.active("item-0") && !ui.active("vlist"),
+        "pressing scrollbar must not activate underlying item"
+    );
     let _ = ui.end_frame(build());
 
     ui.begin_frame(ptr_drag(12.0, 47.5), vp, 0.016);
     for i in 0..10 {
-        assert!(!ui.hovered(format!("item-{i}")), "dragging scrollbar outside gutter must not hover item-{i}");
+        assert!(
+            !ui.hovered(format!("item-{i}")),
+            "dragging scrollbar outside gutter must not hover item-{i}"
+        );
     }
     let _ = ui.end_frame(build());
-    assert!((ui.scroll_y("vlist") - 150.0).abs() < 0.25, "expected 150.0, got {}", ui.scroll_y("vlist"));
+    assert!(
+        (ui.scroll_y("vlist") - 150.0).abs() < 0.25,
+        "expected 150.0, got {}",
+        ui.scroll_y("vlist")
+    );
     assert!((ui.rect("item-0").unwrap().y - (-150.0)).abs() < 0.25);
 
     // Drag past bottom clamps cleanly to max_y = 300.0.
@@ -96,7 +139,10 @@ fn vertical_scrollbar_drag_track_click_and_blocks_underlying_items() {
     // Release ends drag and does not click any underlying item.
     ui.begin_frame(ptr_release(12.0, 500.0), vp, 0.016);
     for i in 0..10 {
-        assert!(!ui.clicked(format!("item-{i}")), "item-{i} must not be clicked on scrollbar release");
+        assert!(
+            !ui.clicked(format!("item-{i}")),
+            "item-{i} must not be clicked on scrollbar release"
+        );
     }
     let _ = ui.end_frame(build());
 
@@ -111,34 +157,62 @@ fn vertical_scrollbar_drag_track_click_and_blocks_underlying_items() {
     assert!(ui.scroll_gen() > gen_before_track);
     let _ = ui.end_frame(build());
     let after_up_jump = ui.scroll_y("vlist");
-    assert!(after_up_jump < 100.0, "track click above thumb should jump upward, got {after_up_jump}");
+    assert!(
+        after_up_jump < 100.0,
+        "track click above thumb should jump upward, got {after_up_jump}"
+    );
 
     ui.begin_frame(ptr_release(195.0, 20.0), vp, 0.016);
     for i in 0..10 {
-        assert!(!ui.clicked(format!("item-{i}")), "track click must never fall through to item-{i}");
+        assert!(
+            !ui.clicked(format!("item-{i}")),
+            "track click must never fall through to item-{i}"
+        );
     }
     let _ = ui.end_frame(build());
 
     // Track click BELOW thumb (click at y = 85 inside gutter): jumps downward cleanly.
     ui.begin_frame(ptr_press(195.0, 85.0), vp, 0.016);
     let _ = ui.end_frame(build());
-    assert!(ui.scroll_y("vlist") > after_up_jump + 100.0, "track click below thumb should jump downward");
+    assert!(
+        ui.scroll_y("vlist") > after_up_jump + 100.0,
+        "track click below thumb should jump downward"
+    );
 }
 
 #[test]
 fn tiny_scroll_container_clamps_thumb_without_inverting_travel() {
     let mut ui = Ui::default();
     let vp = Size::new(100.0, 12.0); // inner_h = 12 < 16 (min thumb)
-    let build = || col([block(100.0, 40.0), block(100.0, 40.0)]).w(100.0).h(12.0).scroll().id("tiny");
+    let build = || {
+        col([block(100.0, 40.0), block(100.0, 40.0)])
+            .w(100.0)
+            .h(12.0)
+            .scroll()
+            .id("tiny")
+    };
 
     ui.begin_frame(Input::default(), vp, 0.016);
     let frame = ui.end_frame(build());
-    let thumb = frame.scene.commands.iter().rev().find_map(|c| match c {
-        PaintCmd::Quad { rect, .. } if (rect.w - 4.0).abs() < 0.01 => Some(*rect),
-        _ => None,
-    }).expect("tiny container should still render a clamped scrollbar thumb");
-    assert!(thumb.h <= 12.0 + 0.01, "thumb_h must be clamped <= inner_h, got {}", thumb.h);
-    assert!(thumb.y >= 0.0 && thumb.y + thumb.h <= 12.01, "thumb must stay inside track: {thumb:?}");
+    let thumb = frame
+        .scene
+        .commands
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            PaintCmd::Quad { rect, .. } if (rect.w - 4.0).abs() < 0.01 => Some(*rect),
+            _ => None,
+        })
+        .expect("tiny container should still render a clamped scrollbar thumb");
+    assert!(
+        thumb.h <= 12.0 + 0.01,
+        "thumb_h must be clamped <= inner_h, got {}",
+        thumb.h
+    );
+    assert!(
+        thumb.y >= 0.0 && thumb.y + thumb.h <= 12.01,
+        "thumb must stay inside track: {thumb:?}"
+    );
 }
 
 #[test]
@@ -156,7 +230,11 @@ fn horizontal_row_scroll_wheel_x_shift_wheel_and_horizontal_scrollbar() {
     // Also verify scrollable Row has 0 horizontal min_size floor (does not force window wider than viewport).
     ui.begin_frame(Input::default(), vp, 0.016);
     let _ = ui.end_frame(build());
-    assert!(ui.min_size().w <= 0.1, "scrollable Row min_size.w must not force content width, got {}", ui.min_size().w);
+    assert!(
+        ui.min_size().w <= 0.1,
+        "scrollable Row min_size.w must not force content width, got {}",
+        ui.min_size().w
+    );
     assert!((ui.rect("strip-0").unwrap().x - 0.0).abs() < 0.01);
 
     // Horizontal wheel (wheel.x = +80) scrolls right.
@@ -166,7 +244,10 @@ fn horizontal_row_scroll_wheel_x_shift_wheel_and_horizontal_scrollbar() {
     assert!((ui.rect("strip-0").unwrap().x - (-80.0)).abs() < 0.01);
 
     // Shift + wheel.y (+60) also scrolls horizontal container right.
-    let shift = Mods { shift: true, ..Mods::default() };
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
     ui.begin_frame(wheel_at(100.0, 40.0, 0.0, 60.0, shift), vp, 0.016);
     let _ = ui.end_frame(build());
     assert!((ui.scroll_x("hrow") - 140.0).abs() < 0.01);
@@ -176,25 +257,39 @@ fn horizontal_row_scroll_wheel_x_shift_wheel_and_horizontal_scrollbar() {
     // Press on horizontal thumb at (70, 76), drag right by +50px even while leaving bottom gutter (y = 5).
     ui.begin_frame(ptr_press(70.0, 76.0), vp, 0.016);
     for i in 0..10 {
-        assert!(!ui.active(format!("strip-{i}")), "pressing horizontal scrollbar must not activate strip-{i}");
+        assert!(
+            !ui.active(format!("strip-{i}")),
+            "pressing horizontal scrollbar must not activate strip-{i}"
+        );
     }
     let _ = ui.end_frame(build());
 
     ui.begin_frame(ptr_drag(120.0, 5.0), vp, 0.016);
     let _ = ui.end_frame(build());
     // delta_x = +50, max_scroll/travel = 400 / 133.3333 = 3.0 => +150 => 140 + 150 = 290.
-    assert!((ui.scroll_x("hrow") - 290.0).abs() < 0.5, "expected ~290, got {}", ui.scroll_x("hrow"));
+    assert!(
+        (ui.scroll_x("hrow") - 290.0).abs() < 0.5,
+        "expected ~290, got {}",
+        ui.scroll_x("hrow")
+    );
 
     ui.begin_frame(ptr_release(120.0, 5.0), vp, 0.016);
     for i in 0..10 {
-        assert!(!ui.clicked(format!("strip-{i}")), "horizontal scrollbar interaction must not click strip-{i}");
+        assert!(
+            !ui.clicked(format!("strip-{i}")),
+            "horizontal scrollbar interaction must not click strip-{i}"
+        );
     }
     let _ = ui.end_frame(build());
 
     // Track click left of thumb jumps left.
     ui.begin_frame(ptr_press(10.0, 76.0), vp, 0.016);
     let _ = ui.end_frame(build());
-    assert!(ui.scroll_x("hrow") < 50.0, "track click left of thumb should jump left, got {}", ui.scroll_x("hrow"));
+    assert!(
+        ui.scroll_x("hrow") < 50.0,
+        "track click left of thumb should jump left, got {}",
+        ui.scroll_x("hrow")
+    );
 }
 
 #[test]
@@ -212,19 +307,42 @@ fn stack_and_block_2d_scroll_with_corner_clearance_and_grid_scroll() {
     ui.begin_frame(Input::default(), vp, 0.016);
     let frame = ui.end_frame(build_stack());
     // Both vertical and horizontal thumbs should paint with corner clearance (no overlap).
-    let thumbs: Vec<Rect> = frame.scene.commands.iter().filter_map(|c| match c {
-        PaintCmd::Quad { rect, .. } if (rect.w - 4.0).abs() < 0.01 || (rect.h - 4.0).abs() < 0.01 => Some(*rect),
-        _ => None,
-    }).collect();
-    assert_eq!(thumbs.len(), 2, "expected both vertical and horizontal thumbs, got {thumbs:?}");
-    let v_thumb = thumbs.iter().find(|r| (r.w - 4.0).abs() < 0.01).expect("vertical thumb");
-    let h_thumb = thumbs.iter().find(|r| (r.h - 4.0).abs() < 0.01).expect("horizontal thumb");
+    let thumbs: Vec<Rect> = frame
+        .scene
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            PaintCmd::Quad { rect, .. }
+                if (rect.w - 4.0).abs() < 0.01 || (rect.h - 4.0).abs() < 0.01 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        thumbs.len(),
+        2,
+        "expected both vertical and horizontal thumbs, got {thumbs:?}"
+    );
+    let v_thumb = thumbs
+        .iter()
+        .find(|r| (r.w - 4.0).abs() < 0.01)
+        .expect("vertical thumb");
+    let h_thumb = thumbs
+        .iter()
+        .find(|r| (r.h - 4.0).abs() < 0.01)
+        .expect("horizontal thumb");
     // Corner clearance ensures vertical track ends by y <= 90 and horizontal track ends by x <= 190.
     assert!(v_thumb.y + v_thumb.h <= 90.1);
     assert!(h_thumb.x + h_thumb.w <= 190.1);
 
     // 2D wheel scrolls both axes simultaneously.
-    ui.begin_frame(wheel_at(100.0, 50.0, 75.0, 90.0, Mods::default()), vp, 0.016);
+    ui.begin_frame(
+        wheel_at(100.0, 50.0, 75.0, 90.0, Mods::default()),
+        vp,
+        0.016,
+    );
     let _ = ui.end_frame(build_stack());
     assert_eq!(ui.scroll_offset("pan2d"), Vec2::new(75.0, 90.0));
     let child = ui.rect("canvas-child").unwrap();
@@ -246,7 +364,9 @@ fn stack_and_block_2d_scroll_with_corner_clearance_and_grid_scroll() {
     // Grid with .scroll() scrolls vertically.
     let mut ui_grid = Ui::default();
     let build_grid = || {
-        let cells: Vec<El> = (0..12).map(|i| block(80.0, 40.0).id(format!("cell-{i}"))).collect();
+        let cells: Vec<El> = (0..12)
+            .map(|i| block(80.0, 40.0).id(format!("cell-{i}")))
+            .collect();
         grid(2, cells).w(200.0).h(100.0).scroll().id("gscroll")
     };
     ui_grid.begin_frame(Input::default(), vp, 0.016);
@@ -297,7 +417,11 @@ fn nested_scroll_wheel_chaining_and_conditional_scroll_gen() {
     // 1. No-op wheel UP at offset 0.0 must NOT bump scroll_gen.
     let gen0 = ui.scroll_gen();
     ui.begin_frame(wheel_at(50.0, 40.0, 0.0, -40.0, Mods::default()), vp, 0.016);
-    assert_eq!(ui.scroll_gen(), gen0, "no-op wheel at top boundary must not bump scroll_gen");
+    assert_eq!(
+        ui.scroll_gen(),
+        gen0,
+        "no-op wheel at top boundary must not bump scroll_gen"
+    );
     let tree = build(&mut ui);
     let _ = ui.end_frame(tree);
 
@@ -350,7 +474,11 @@ fn nested_scroll_wheel_chaining_and_conditional_scroll_gen() {
     let _ = ui.end_frame(tree);
     let gen_at_bottom = ui.scroll_gen();
     ui.begin_frame(wheel_at(50.0, 10.0, 0.0, 100.0, Mods::default()), vp, 0.016);
-    assert_eq!(ui.scroll_gen(), gen_at_bottom, "no-op wheel at bottom boundary must not bump scroll_gen");
+    assert_eq!(
+        ui.scroll_gen(),
+        gen_at_bottom,
+        "no-op wheel at bottom boundary must not bump scroll_gen"
+    );
 }
 
 #[test]
@@ -361,13 +489,19 @@ fn driver_coalesces_wheel_events_and_preserves_refresh_rate_pacing() {
     impl View for WheelView {
         fn build(&mut self, _ui: &mut Ui) -> El {
             self.builds.set(self.builds.get() + 1);
-            col((0..20).map(|_| block(180.0, 30.0))).w(200.0).h(100.0).scroll().id("list")
+            col((0..20).map(|_| block(180.0, 30.0)))
+                .w(200.0)
+                .h(100.0)
+                .scroll()
+                .id("list")
         }
     }
 
     let builds = Rc::new(Cell::new(0));
     let mut driver = Driver::new(
-        WheelView { builds: Rc::clone(&builds) },
+        WheelView {
+            builds: Rc::clone(&builds),
+        },
         Ui::default(),
         Size::new(200.0, 100.0),
         1.0,
@@ -377,7 +511,10 @@ fn driver_coalesces_wheel_events_and_preserves_refresh_rate_pacing() {
     assert_eq!(builds.get(), 1);
 
     // Push 6 pure wheel events (plus an intervening same-position hover) before advancing.
-    let mut st = InputState { pos: Some(Vec2::new(50.0, 50.0)), ..InputState::default() };
+    let mut st = InputState {
+        pos: Some(Vec2::new(50.0, 50.0)),
+        ..InputState::default()
+    };
     for i in 0..6 {
         driver.push_input(st.wheel(Vec2::new(0.0, 10.0), Mods::default()));
         if i == 2 {
@@ -390,21 +527,46 @@ fn driver_coalesces_wheel_events_and_preserves_refresh_rate_pacing() {
     }
 
     assert!(driver.advance(0.016).is_some());
-    assert_eq!(builds.get(), 2, "6 coalesced wheel events must run exactly ONE build+layout+emit pass");
-    assert!((driver.ui().scroll_y("list") - 60.0).abs() < 0.01, "coalesced wheel delta must equal sum (60.0)");
+    assert_eq!(
+        builds.get(),
+        2,
+        "6 coalesced wheel events must run exactly ONE build+layout+emit pass"
+    );
+    assert!(
+        (driver.ui().scroll_y("list") - 60.0).abs() < 0.01,
+        "coalesced wheel delta must equal sum (60.0)"
+    );
 
     // Different modifiers (plain wheel then Shift+wheel) must NOT be merged into one event.
-    let shift = Mods { shift: true, ..Mods::default() };
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
     driver.push_input(st.wheel(Vec2::new(0.0, 15.0), Mods::default()));
     driver.push_input(st.wheel(Vec2::new(0.0, 20.0), shift));
     assert!(!driver.has_discrete_input());
     assert!(driver.advance(0.016).is_some());
-    assert_eq!(builds.get(), 4, "wheel events with distinct modifiers must stay separate");
-    assert!((driver.ui().scroll_y("list") - 75.0).abs() < 0.01, "only non-shifted +15 scrolled vertical list");
+    assert_eq!(
+        builds.get(),
+        4,
+        "wheel events with distinct modifiers must stay separate"
+    );
+    assert!(
+        (driver.ui().scroll_y("list") - 75.0).abs() < 0.01,
+        "only non-shifted +15 scrolled vertical list"
+    );
 
     // Discrete click still triggers has_discrete_input() == true.
-    driver.push_input(st.button(Button::Primary, true, Vec2::new(50.0, 50.0), Mods::default()));
-    assert!(driver.has_discrete_input(), "primary click must still be discrete");
+    driver.push_input(st.button(
+        Button::Primary,
+        true,
+        Vec2::new(50.0, 50.0),
+        Mods::default(),
+    ));
+    assert!(
+        driver.has_discrete_input(),
+        "primary click must still be discrete"
+    );
 }
 
 #[test]
@@ -412,8 +574,15 @@ fn deferred_reveal_on_grow_and_post_layout_clamp_writeback_on_shrink() {
     let mut ui = Ui::default();
     let vp = Size::new(200.0, 100.0);
     let build = |count: usize, key: &str| {
-        let items: Vec<El> = (0..count).map(|i| block(180.0, 30.0).id(format!("row-{i}"))).collect();
-        col(items).w(200.0).h(100.0).scroll().scroll_key(key).id("vlist")
+        let items: Vec<El> = (0..count)
+            .map(|i| block(180.0, 30.0).id(format!("row-{i}")))
+            .collect();
+        col(items)
+            .w(200.0)
+            .h(100.0)
+            .scroll()
+            .scroll_key(key)
+            .id("vlist")
     };
 
     // Start with small list (2 items = 60px <= 100px viewport => previous max_y = 0).
@@ -443,12 +612,19 @@ fn deferred_reveal_on_grow_and_post_layout_clamp_writeback_on_shrink() {
         "shrinking content must write back clamped scroll_y (50.0), got {}",
         ui.scroll_y("vlist")
     );
-    assert!(ui.scroll_gen() > gen_before_shrink, "clamping write-back must bump scroll_gen");
+    assert!(
+        ui.scroll_gen() > gen_before_shrink,
+        "clamping write-back must bump scroll_gen"
+    );
 
     // Shrink further to 2 items (60px <= 100px => max_y = 0): scroll_y must clamp back to 0.0.
     ui.begin_frame(Input::default(), vp, 0.016);
     let _ = ui.end_frame(build(2, "lib-large"));
-    assert_eq!(ui.scroll_y("vlist"), 0.0, "shrinking below viewport must write back scroll_y = 0.0");
+    assert_eq!(
+        ui.scroll_y("vlist"),
+        0.0,
+        "shrinking below viewport must write back scroll_y = 0.0"
+    );
 
     // Verify Driver schedules exactly one follow-up frame when a virtualized list's scroll offset is clamped on shrink.
     struct ShrinkView {
@@ -458,10 +634,22 @@ fn deferred_reveal_on_grow_and_post_layout_clamp_writeback_on_shrink() {
     impl View for ShrinkView {
         fn build(&mut self, ui: &mut Ui) -> El {
             self.last_seen_scroll_y = ui.scroll_y("list");
-            col((0..self.count).map(|_| block(180.0, 30.0))).w(200.0).h(100.0).scroll().id("list")
+            col((0..self.count).map(|_| block(180.0, 30.0)))
+                .w(200.0)
+                .h(100.0)
+                .scroll()
+                .id("list")
         }
     }
-    let mut driver = Driver::new(ShrinkView { count: 20, last_seen_scroll_y: 0.0 }, Ui::default(), vp, 1.0);
+    let mut driver = Driver::new(
+        ShrinkView {
+            count: 20,
+            last_seen_scroll_y: 0.0,
+        },
+        Ui::default(),
+        vp,
+        1.0,
+    );
     assert!(driver.advance(0.016).is_some());
     driver.ui_mut().set_scroll_y("list", 400.0);
     driver.mark_dirty();
@@ -473,10 +661,20 @@ fn deferred_reveal_on_grow_and_post_layout_clamp_writeback_on_shrink() {
     driver.mark_dirty();
     assert!(driver.advance(0.016).is_some());
     assert_eq!(driver.ui().scroll_y("list"), 0.0);
-    assert!(driver.wants_frame(), "Driver must schedule a rebuild frame after clamping write-back");
+    assert!(
+        driver.wants_frame(),
+        "Driver must schedule a rebuild frame after clamping write-back"
+    );
     assert!(driver.advance(0.016).is_some());
-    assert_eq!(driver.view().last_seen_scroll_y, 0.0, "follow-up build observes clamped scroll_y = 0.0");
-    assert!(!driver.wants_frame(), "Driver settles to idle after one clamped rebuild");
+    assert_eq!(
+        driver.view().last_seen_scroll_y,
+        0.0,
+        "follow-up build observes clamped scroll_y = 0.0"
+    );
+    assert!(
+        !driver.wants_frame(),
+        "Driver settles to idle after one clamped rebuild"
+    );
 }
 
 #[test]
@@ -567,7 +765,11 @@ fn hover_only_on_target_change_skips_intra_widget_moves_but_wakes_on_enter_leave
         fn build(&mut self, _ui: &mut Ui) -> El {
             self.builds += 1;
             col![
-                block(100.0, 40.0).fixed().cursor(Cursor::Pointer).tip("Save").id("btn"),
+                block(100.0, 40.0)
+                    .fixed()
+                    .cursor(Cursor::Pointer)
+                    .tip("Save")
+                    .id("btn"),
                 block(100.0, 40.0).fixed().id("plain"),
             ]
         }
@@ -576,7 +778,12 @@ fn hover_only_on_target_change_skips_intra_widget_moves_but_wakes_on_enter_leave
         }
     }
 
-    let mut driver = Driver::new(TargetHoverView { builds: 0 }, Ui::default(), Size::new(240.0, 160.0), 1.0);
+    let mut driver = Driver::new(
+        TargetHoverView { builds: 0 },
+        Ui::default(),
+        Size::new(240.0, 160.0),
+        1.0,
+    );
     assert!(driver.advance(0.016).is_some());
     let builds_0 = driver.view().builds;
 
@@ -585,7 +792,10 @@ fn hover_only_on_target_change_skips_intra_widget_moves_but_wakes_on_enter_leave
         let mut mv = Input::default();
         mv.pointer.pos = Some(Vec2::new(x, 120.0));
         driver.push_input(mv);
-        assert!(driver.advance(0.016).is_none(), "intra-background move must skip rebuild");
+        assert!(
+            driver.advance(0.016).is_none(),
+            "intra-background move must skip rebuild"
+        );
     }
     assert_eq!(driver.view().builds, builds_0);
 
@@ -593,21 +803,29 @@ fn hover_only_on_target_change_skips_intra_widget_moves_but_wakes_on_enter_leave
     let mut enter_plain = Input::default();
     enter_plain.pointer.pos = Some(Vec2::new(20.0, 60.0));
     driver.push_input(enter_plain);
-    assert!(driver.advance(0.016).is_some(), "entering named widget must wake");
+    assert!(
+        driver.advance(0.016).is_some(),
+        "entering named widget must wake"
+    );
     let builds_1 = driver.view().builds;
 
     // Move within `"plain"` -> same hovered id, same cursor, no tip -> must skip rebuild.
     let mut inside_plain = Input::default();
     inside_plain.pointer.pos = Some(Vec2::new(40.0, 65.0));
     driver.push_input(inside_plain);
-    assert!(driver.advance(0.016).is_none(), "intra-widget move must skip rebuild");
+    assert!(
+        driver.advance(0.016).is_none(),
+        "intra-widget move must skip rebuild"
+    );
     assert_eq!(driver.view().builds, builds_1);
 
     // Enter `"btn"` (pointer cursor + tooltip) -> must wake and set Cursor::Pointer.
     let mut enter_btn = Input::default();
     enter_btn.pointer.pos = Some(Vec2::new(20.0, 20.0));
     driver.push_input(enter_btn);
-    let f = driver.advance(0.016).expect("entering button with cursor+tip must wake");
+    let f = driver
+        .advance(0.016)
+        .expect("entering button with cursor+tip must wake");
     assert_eq!(f.cursor, Cursor::Pointer);
 
     // Leave `"btn"` to empty background -> must wake and restore Cursor::Default.

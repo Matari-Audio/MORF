@@ -11,7 +11,13 @@ pub const fn codepoint(cp: u32) -> Option<char> {
 fn name_matches(canonical: &str, query: &str) -> bool {
     let (a, b) = (canonical.as_bytes(), query.as_bytes());
     a.len() == b.len()
-        && a.iter().zip(b.iter()).all(|(&x, &y)| x == if y == b'-' { b'_' } else { y.to_ascii_uppercase() })
+        && a.iter().zip(b.iter()).all(|(&x, &y)| {
+            x == if y == b'-' {
+                b'_'
+            } else {
+                y.to_ascii_uppercase()
+            }
+        })
 }
 
 macro_rules! define_symbols {

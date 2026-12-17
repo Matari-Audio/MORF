@@ -7,7 +7,10 @@ use super::linux_sys::{
     POLLERR, POLLHUP, POLLIN, PollFd, Ptr, WakeFd, dlclose, dlopen, dlsym, poll, poll_two_fds,
     x11_keysym, x11_mods,
 };
-use super::{NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods, RawSurfaceHandle, WindowError, rgba_to_bgra};
+use super::{
+    NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods, RawSurfaceHandle,
+    WindowError, rgba_to_bgra,
+};
 use std::ffi::{CStr, c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use std::os::fd::AsRawFd;
 use std::ptr::{null, null_mut};
@@ -23,14 +26,21 @@ const _: () = assert!(
 macro_rules! sym {
     ($h:expr, $n:literal, $t:ty) => {{
         let p = unsafe { dlsym($h, concat!($n, "\0").as_ptr().cast()) };
-        if p.is_null() { unsafe { dlclose($h) }; return Err(WindowError::LibraryUnavailable($n)); }
+        if p.is_null() {
+            unsafe { dlclose($h) };
+            return Err(WindowError::LibraryUnavailable($n));
+        }
         unsafe { std::mem::transmute::<Ptr, $t>(p) }
     }};
 }
 macro_rules! opt_sym {
     ($h:expr, $n:literal, $t:ty) => {{
         let p = unsafe { dlsym($h, concat!($n, "\0").as_ptr().cast()) };
-        if p.is_null() { None } else { Some(unsafe { std::mem::transmute::<Ptr, $t>(p) }) }
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<Ptr, $t>(p) })
+        }
     }};
 }
 
@@ -45,33 +55,302 @@ const IPC_PRIVATE: c_int = 0;
 const IPC_CREAT: c_int = 0o1000;
 const IPC_RMID: c_int = 0;
 
-#[repr(C, align(8))] struct XEventBuf([i32; 48]);
-const _: () = assert!(std::mem::align_of::<XEventBuf>() == 8 && std::mem::size_of::<XEventBuf>() == 192);
-#[repr(C)] struct XAnyEvent { ev_type: c_int, serial: c_ulong, send_event: c_int, display: Ptr, window: c_ulong }
-#[repr(C)] #[allow(dead_code)] struct XWindowAttributes { x: c_int, y: c_int, width: c_int, height: c_int, _pad: [u64; 18] }
-#[repr(C)] struct XSetWindowAttributes { bg_pixmap: c_ulong, bg_pixel: c_ulong, border_pixmap: c_ulong, border_pixel: c_ulong, bit_gravity: c_int, win_gravity: c_int, backing_store: c_int, backing_planes: c_ulong, backing_pixel: c_ulong, save_under: c_int, event_mask: c_long, do_not_propagate_mask: c_long, override_redirect: c_int, colormap: c_ulong, cursor: c_ulong }
-#[repr(C)] #[allow(dead_code)] struct XImageFuncs { create_image: Ptr, destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>, get_pixel: Ptr, put_pixel: Ptr, sub_image: Ptr, add_pixel: Ptr }
-#[repr(C)] #[allow(dead_code)] struct XImage { width: c_int, height: c_int, xoffset: c_int, format: c_int, data: *mut c_char, byte_order: c_int, bitmap_unit: c_int, bitmap_bit_order: c_int, bitmap_pad: c_int, depth: c_int, bytes_per_line: c_int, bits_per_pixel: c_int, red_mask: c_ulong, green_mask: c_ulong, blue_mask: c_ulong, obdata: *mut c_char, f: XImageFuncs }
-const _: () = assert!(std::mem::offset_of!(XImage, data) == 16 && std::mem::size_of::<XImage>() == 136);
-#[repr(C)] struct XShmSegmentInfo { shmseg: c_ulong, shmid: c_int, shmaddr: *mut c_char, read_only: c_int }
-#[repr(C)] struct XSelectionRequestEvent { ev_type: c_int, serial: c_ulong, send_event: c_int, display: Ptr, owner: c_ulong, requestor: c_ulong, selection: c_ulong, target: c_ulong, property: c_ulong, time: c_ulong }
-#[repr(C)] struct XSelectionEvent { ev_type: c_int, serial: c_ulong, send_event: c_int, display: Ptr, requestor: c_ulong, selection: c_ulong, target: c_ulong, property: c_ulong, time: c_ulong }
-#[repr(C)] struct XPropertyEvent { ev_type: c_int, serial: c_ulong, send_event: c_int, display: Ptr, window: c_ulong, atom: c_ulong, time: c_ulong, state: c_int }
-#[repr(C)] struct XClientMessageEvent { ev_type: c_int, serial: c_ulong, send_event: c_int, display: Ptr, window: c_ulong, message_type: c_ulong, format: c_int, data: [c_long; 5] }
-#[repr(C)] struct XKeyEvent { ev_type: c_int, serial: c_ulong, send_event: c_int, display: Ptr, window: c_ulong, root: c_ulong, subwindow: c_ulong, time: c_ulong, x: c_int, y: c_int, x_root: c_int, y_root: c_int, state: c_uint, keycode: c_uint, same_screen: c_int }
-#[repr(C)] struct XMotionEvent { ev_type: c_int, serial: c_ulong, send_event: c_int, display: Ptr, window: c_ulong, root: c_ulong, subwindow: c_ulong, time: c_ulong, x: c_int, y: c_int, x_root: c_int, y_root: c_int, state: c_uint, is_hint: c_char, same_screen: c_int }
-#[repr(C)] struct XConfigureEvent { ev_type: c_int, serial: c_ulong, send_event: c_int, display: Ptr, event: c_ulong, window: c_ulong, x: c_int, y: c_int, width: c_int, height: c_int, border_width: c_int, above: c_ulong, override_redirect: c_int }
-#[repr(C)] #[allow(dead_code)] struct XVisualInfo { visual: Ptr, visualid: c_ulong, screen: c_int, depth: c_int, class: c_int, red_mask: c_ulong, green_mask: c_ulong, blue_mask: c_ulong, colormap_size: c_int, bits_per_rgb: c_int }
-#[repr(C)] struct XSizeHints { flags: c_long, pad1: [c_int; 4], min_w: c_int, min_h: c_int, max_w: c_int, max_h: c_int, pad2: [c_int; 9] }
-#[repr(C)] struct XPoint { x: c_short, y: c_short }
-#[repr(C)] struct XimStyles { count_styles: u16, supported_styles: *mut c_ulong }
-#[repr(C)] struct XimCallback { client_data: Ptr, callback: Option<unsafe extern "C" fn(Ptr, Ptr, Ptr)> }
-#[repr(C)] struct XimText { length: u16, feedback: *mut c_ulong, encoding_is_wchar: c_int, string: *mut c_char }
-#[repr(C)] struct XimPreeditDrawCallbackStruct { caret: c_int, chg_first: c_int, chg_length: c_int, text: *mut XimText }
-#[repr(C)] struct XrrModeInfo { id: c_ulong, width: c_uint, height: c_uint, dot_clock: c_ulong, h_sync_start: c_uint, h_sync_end: c_uint, h_total: c_uint, h_skew: c_uint, v_sync_start: c_uint, v_sync_end: c_uint, v_total: c_uint, name: *mut c_char, name_len: c_uint, mode_flags: c_ulong }
-#[repr(C)] struct XrrScreenResources { timestamp: c_ulong, config_timestamp: c_ulong, ncrtc: c_int, crtcs: *mut c_ulong, noutput: c_int, outputs: *mut c_ulong, nmode: c_int, modes: *mut XrrModeInfo }
-#[repr(C)] struct XrrCrtcInfo { timestamp: c_ulong, x: c_int, y: c_int, width: c_uint, height: c_uint, mode: c_ulong, rotation: u16, noutput: c_int, outputs: *mut c_ulong, rotations: u16, npossible: c_int, possible: *mut c_ulong }
-#[repr(C)] #[allow(dead_code)] struct XrrOutputInfo { timestamp: c_ulong, crtc: c_ulong, name: *mut c_char, name_len: c_int, mm_width: c_ulong, mm_height: c_ulong, connection: u16, subpixel_order: u16, ncrtc: c_int, crtcs: *mut c_ulong, nclone: c_int, clones: *mut c_ulong, nmode: c_int, npreferred: c_int, modes: *mut c_ulong }
+#[repr(C, align(8))]
+struct XEventBuf([i32; 48]);
+const _: () =
+    assert!(std::mem::align_of::<XEventBuf>() == 8 && std::mem::size_of::<XEventBuf>() == 192);
+#[repr(C)]
+struct XAnyEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    window: c_ulong,
+}
+#[repr(C)]
+#[allow(dead_code)]
+struct XWindowAttributes {
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    _pad: [u64; 18],
+}
+#[repr(C)]
+struct XSetWindowAttributes {
+    bg_pixmap: c_ulong,
+    bg_pixel: c_ulong,
+    border_pixmap: c_ulong,
+    border_pixel: c_ulong,
+    bit_gravity: c_int,
+    win_gravity: c_int,
+    backing_store: c_int,
+    backing_planes: c_ulong,
+    backing_pixel: c_ulong,
+    save_under: c_int,
+    event_mask: c_long,
+    do_not_propagate_mask: c_long,
+    override_redirect: c_int,
+    colormap: c_ulong,
+    cursor: c_ulong,
+}
+#[repr(C)]
+#[allow(dead_code)]
+struct XImageFuncs {
+    create_image: Ptr,
+    destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>,
+    get_pixel: Ptr,
+    put_pixel: Ptr,
+    sub_image: Ptr,
+    add_pixel: Ptr,
+}
+#[repr(C)]
+#[allow(dead_code)]
+struct XImage {
+    width: c_int,
+    height: c_int,
+    xoffset: c_int,
+    format: c_int,
+    data: *mut c_char,
+    byte_order: c_int,
+    bitmap_unit: c_int,
+    bitmap_bit_order: c_int,
+    bitmap_pad: c_int,
+    depth: c_int,
+    bytes_per_line: c_int,
+    bits_per_pixel: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+    obdata: *mut c_char,
+    f: XImageFuncs,
+}
+const _: () =
+    assert!(std::mem::offset_of!(XImage, data) == 16 && std::mem::size_of::<XImage>() == 136);
+#[repr(C)]
+struct XShmSegmentInfo {
+    shmseg: c_ulong,
+    shmid: c_int,
+    shmaddr: *mut c_char,
+    read_only: c_int,
+}
+#[repr(C)]
+struct XSelectionRequestEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    owner: c_ulong,
+    requestor: c_ulong,
+    selection: c_ulong,
+    target: c_ulong,
+    property: c_ulong,
+    time: c_ulong,
+}
+#[repr(C)]
+struct XSelectionEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    requestor: c_ulong,
+    selection: c_ulong,
+    target: c_ulong,
+    property: c_ulong,
+    time: c_ulong,
+}
+#[repr(C)]
+struct XPropertyEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    window: c_ulong,
+    atom: c_ulong,
+    time: c_ulong,
+    state: c_int,
+}
+#[repr(C)]
+struct XClientMessageEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    window: c_ulong,
+    message_type: c_ulong,
+    format: c_int,
+    data: [c_long; 5],
+}
+#[repr(C)]
+struct XKeyEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    window: c_ulong,
+    root: c_ulong,
+    subwindow: c_ulong,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    keycode: c_uint,
+    same_screen: c_int,
+}
+#[repr(C)]
+struct XMotionEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    window: c_ulong,
+    root: c_ulong,
+    subwindow: c_ulong,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    is_hint: c_char,
+    same_screen: c_int,
+}
+#[repr(C)]
+struct XConfigureEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    event: c_ulong,
+    window: c_ulong,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    border_width: c_int,
+    above: c_ulong,
+    override_redirect: c_int,
+}
+#[repr(C)]
+#[allow(dead_code)]
+struct XVisualInfo {
+    visual: Ptr,
+    visualid: c_ulong,
+    screen: c_int,
+    depth: c_int,
+    class: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+    colormap_size: c_int,
+    bits_per_rgb: c_int,
+}
+#[repr(C)]
+struct XSizeHints {
+    flags: c_long,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    min_w: c_int,
+    min_h: c_int,
+    max_w: c_int,
+    max_h: c_int,
+    pad2: [c_int; 9],
+}
+#[repr(C)]
+struct XPoint {
+    x: c_short,
+    y: c_short,
+}
+#[repr(C)]
+struct XimStyles {
+    count_styles: u16,
+    supported_styles: *mut c_ulong,
+}
+#[repr(C)]
+struct XimCallback {
+    client_data: Ptr,
+    callback: Option<unsafe extern "C" fn(Ptr, Ptr, Ptr)>,
+}
+#[repr(C)]
+struct XimText {
+    length: u16,
+    feedback: *mut c_ulong,
+    encoding_is_wchar: c_int,
+    string: *mut c_char,
+}
+#[repr(C)]
+struct XimPreeditDrawCallbackStruct {
+    caret: c_int,
+    chg_first: c_int,
+    chg_length: c_int,
+    text: *mut XimText,
+}
+#[repr(C)]
+struct XrrModeInfo {
+    id: c_ulong,
+    width: c_uint,
+    height: c_uint,
+    dot_clock: c_ulong,
+    h_sync_start: c_uint,
+    h_sync_end: c_uint,
+    h_total: c_uint,
+    h_skew: c_uint,
+    v_sync_start: c_uint,
+    v_sync_end: c_uint,
+    v_total: c_uint,
+    name: *mut c_char,
+    name_len: c_uint,
+    mode_flags: c_ulong,
+}
+#[repr(C)]
+struct XrrScreenResources {
+    timestamp: c_ulong,
+    config_timestamp: c_ulong,
+    ncrtc: c_int,
+    crtcs: *mut c_ulong,
+    noutput: c_int,
+    outputs: *mut c_ulong,
+    nmode: c_int,
+    modes: *mut XrrModeInfo,
+}
+#[repr(C)]
+struct XrrCrtcInfo {
+    timestamp: c_ulong,
+    x: c_int,
+    y: c_int,
+    width: c_uint,
+    height: c_uint,
+    mode: c_ulong,
+    rotation: u16,
+    noutput: c_int,
+    outputs: *mut c_ulong,
+    rotations: u16,
+    npossible: c_int,
+    possible: *mut c_ulong,
+}
+#[repr(C)]
+#[allow(dead_code)]
+struct XrrOutputInfo {
+    timestamp: c_ulong,
+    crtc: c_ulong,
+    name: *mut c_char,
+    name_len: c_int,
+    mm_width: c_ulong,
+    mm_height: c_ulong,
+    connection: u16,
+    subpixel_order: u16,
+    ncrtc: c_int,
+    crtcs: *mut c_ulong,
+    nclone: c_int,
+    clones: *mut c_ulong,
+    nmode: c_int,
+    npreferred: c_int,
+    modes: *mut c_ulong,
+}
 
 const XIM_PREEDIT_CALLBACKS: c_ulong = 0x0002;
 const XIM_PREEDIT_NOTHING: c_ulong = 0x0008;
@@ -83,33 +362,98 @@ const X_LOOKUP_KEY_SYM: c_int = 3;
 const X_LOOKUP_BOTH: c_int = 4;
 
 fn parse_xft_dpi(rm: *const c_char) -> f64 {
-    if rm.is_null() { return 1.0; }
-    let Ok(s) = unsafe { CStr::from_ptr(rm) }.to_str() else { return 1.0; };
+    if rm.is_null() {
+        return 1.0;
+    }
+    let Ok(s) = unsafe { CStr::from_ptr(rm) }.to_str() else {
+        return 1.0;
+    };
     for line in s.lines() {
-        if let Some(rest) = line.trim().strip_prefix("Xft.dpi:") && let Ok(dpi) = rest.trim().parse::<f64>() && dpi.is_finite() && dpi > 0.0 {
-            return (dpi / 96.0).clamp(1.0, 4.0);
+        if let Some(rest) = line.trim().strip_prefix("Xft.dpi:")
+            && let Ok(dpi) = rest.trim().parse::<f64>()
+            && dpi.is_finite()
+            && dpi > 0.0
+        {
+            return (dpi / 96.0).clamp(0.25, 8.0);
         }
     }
     1.0
 }
 
+/// Applies a root `RESOURCE_MANAGER` (`Xft.dpi`) update on X11.
+/// Embedded DAW child windows (`is_embedded == true`) keep `os_dpi = 1.0` and suppress `ScaleChanged`;
+/// top-level windows update `os_dpi` and emit `ScaleChanged` unless an explicit `host_override` is active.
+pub(super) fn x11_apply_root_dpi_change(
+    os_dpi: &mut f64,
+    scale: &mut f64,
+    host_override: Option<f64>,
+    is_embedded: bool,
+    new_xft_scale: f64,
+) -> Option<f64> {
+    if is_embedded {
+        *os_dpi = 1.0;
+        return None;
+    }
+    if !new_xft_scale.is_finite() || new_xft_scale <= 0.0 {
+        return None;
+    }
+    let clamped = new_xft_scale.clamp(0.25, 8.0);
+    *os_dpi = clamped;
+    if host_override.is_some() {
+        return None;
+    }
+    if (*scale - clamped).abs() > 1e-4 {
+        *scale = clamped;
+        Some(clamped)
+    } else {
+        None
+    }
+}
+
 fn x11_key_to_keysym(key: NativeKey) -> c_ulong {
     match key {
-        NativeKey::Enter => 0xFF0D, NativeKey::Escape => 0xFF1B, NativeKey::Backspace => 0xFF08, NativeKey::Delete => 0xFFFF,
-        NativeKey::Tab => 0xFF09, NativeKey::Left => 0xFF51, NativeKey::Up => 0xFF52, NativeKey::Right => 0xFF53,
-        NativeKey::Down => 0xFF54, NativeKey::Home => 0xFF50, NativeKey::End => 0xFF57, NativeKey::PageUp => 0xFF55,
-        NativeKey::PageDown => 0xFF56, NativeKey::Space => 0x0020, NativeKey::Unknown(raw) => c_ulong::from(raw),
-        NativeKey::Char(c) => { let u = c as u32; c_ulong::from(if (0x20..=0x7E).contains(&u) || (0xA0..=0xFF).contains(&u) { u } else { 0x0100_0000 + u }) }
+        NativeKey::Enter => 0xFF0D,
+        NativeKey::Escape => 0xFF1B,
+        NativeKey::Backspace => 0xFF08,
+        NativeKey::Delete => 0xFFFF,
+        NativeKey::Tab => 0xFF09,
+        NativeKey::Left => 0xFF51,
+        NativeKey::Up => 0xFF52,
+        NativeKey::Right => 0xFF53,
+        NativeKey::Down => 0xFF54,
+        NativeKey::Home => 0xFF50,
+        NativeKey::End => 0xFF57,
+        NativeKey::PageUp => 0xFF55,
+        NativeKey::PageDown => 0xFF56,
+        NativeKey::Space => 0x0020,
+        NativeKey::Unknown(raw) => c_ulong::from(raw),
+        NativeKey::Char(c) => {
+            let u = c as u32;
+            c_ulong::from(
+                if (0x20..=0x7E).contains(&u) || (0xA0..=0xFF).contains(&u) {
+                    u
+                } else {
+                    0x0100_0000 + u
+                },
+            )
+        }
     }
 }
 
 /// Decodes key text bytes from `Xutf8LookupString` (UTF-8) or fallback `XLookupString` (ISO-8859-1),
 /// stripping ASCII/Unicode control characters without silently dropping non-ASCII UTF-8 or Latin-1 text.
 pub(super) fn decode_x11_key_bytes(bytes: &[u8]) -> String {
-    if bytes.is_empty() { return String::new(); }
+    if bytes.is_empty() {
+        return String::new();
+    }
     match std::str::from_utf8(bytes) {
         Ok(s) => s.chars().filter(|c| !c.is_control()).collect(),
-        Err(_) => bytes.iter().copied().map(char::from).filter(|c| !c.is_control()).collect(),
+        Err(_) => bytes
+            .iter()
+            .copied()
+            .map(char::from)
+            .filter(|c| !c.is_control())
+            .collect(),
     }
 }
 
@@ -125,30 +469,82 @@ pub(super) fn x11_backdrop_cap(has_argb: bool, has_kde_blur: bool) -> crate::Bac
 
 fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
     let lib = unsafe { dlopen(c"libXrandr.so.2".as_ptr(), 1) };
-    if lib.is_null() { return 60.0; }
-    let get_res_cur: Option<unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources> = opt_sym!(lib, "XRRGetScreenResourcesCurrent", unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources);
-    let get_res: Option<unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources> = opt_sym!(lib, "XRRGetScreenResources", unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources);
-    let free_res: Option<unsafe extern "C" fn(*mut XrrScreenResources)> = opt_sym!(lib, "XRRFreeScreenResources", unsafe extern "C" fn(*mut XrrScreenResources));
-    let get_crtc: Option<unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo> = opt_sym!(lib, "XRRGetCrtcInfo", unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo);
-    let free_crtc: Option<unsafe extern "C" fn(*mut XrrCrtcInfo)> = opt_sym!(lib, "XRRFreeCrtcInfo", unsafe extern "C" fn(*mut XrrCrtcInfo));
+    if lib.is_null() {
+        return 60.0;
+    }
+    let get_res_cur: Option<unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources> = opt_sym!(
+        lib,
+        "XRRGetScreenResourcesCurrent",
+        unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources
+    );
+    let get_res: Option<unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources> = opt_sym!(
+        lib,
+        "XRRGetScreenResources",
+        unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources
+    );
+    let free_res: Option<unsafe extern "C" fn(*mut XrrScreenResources)> = opt_sym!(
+        lib,
+        "XRRFreeScreenResources",
+        unsafe extern "C" fn(*mut XrrScreenResources)
+    );
+    let get_crtc: Option<
+        unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo,
+    > = opt_sym!(
+        lib,
+        "XRRGetCrtcInfo",
+        unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo
+    );
+    let free_crtc: Option<unsafe extern "C" fn(*mut XrrCrtcInfo)> = opt_sym!(
+        lib,
+        "XRRFreeCrtcInfo",
+        unsafe extern "C" fn(*mut XrrCrtcInfo)
+    );
     let mut hz = 60.0;
     if let (Some(fr), Some(gc), Some(fc)) = (free_res, get_crtc, free_crtc) {
         let res = get_res_cur.map_or(null_mut(), |f| unsafe { f(dpy, root) });
-        let res = if res.is_null() { get_res.map_or(null_mut(), |f| unsafe { f(dpy, root) }) } else { res };
+        let res = if res.is_null() {
+            get_res.map_or(null_mut(), |f| unsafe { f(dpy, root) })
+        } else {
+            res
+        };
         if !res.is_null() {
             unsafe {
-                let crtcs = if (*res).ncrtc > 0 && !(*res).crtcs.is_null() { std::slice::from_raw_parts((*res).crtcs, (*res).ncrtc as usize) } else { &[] };
-                let modes = if (*res).nmode > 0 && !(*res).modes.is_null() { std::slice::from_raw_parts((*res).modes, (*res).nmode as usize) } else { &[] };
+                let crtcs = if (*res).ncrtc > 0 && !(*res).crtcs.is_null() {
+                    std::slice::from_raw_parts((*res).crtcs, (*res).ncrtc as usize)
+                } else {
+                    &[]
+                };
+                let modes = if (*res).nmode > 0 && !(*res).modes.is_null() {
+                    std::slice::from_raw_parts((*res).modes, (*res).nmode as usize)
+                } else {
+                    &[]
+                };
                 'outer: for &crtc in crtcs {
                     let ci = gc(dpy, res, crtc);
                     if !ci.is_null() {
-                        let (mode_id, active) = ((*ci).mode, (*ci).mode != 0 && (*ci).width > 0 && (*ci).height > 0);
+                        let (mode_id, active) = (
+                            (*ci).mode,
+                            (*ci).mode != 0 && (*ci).width > 0 && (*ci).height > 0,
+                        );
                         fc(ci);
-                        if active && let Some(m) = modes.iter().find(|m| m.id == mode_id) && m.h_total > 0 && m.v_total > 0 && m.dot_clock > 0 {
-                            let mut rate = (m.dot_clock as f64) / ((m.h_total as f64) * (m.v_total as f64));
-                            if (m.mode_flags & 0x10) != 0 { rate *= 2.0; }
-                            if (m.mode_flags & 0x20) != 0 { rate *= 0.5; }
-                            if rate.is_finite() && (20.0..=1000.0).contains(&rate) { hz = rate; break 'outer; }
+                        if active
+                            && let Some(m) = modes.iter().find(|m| m.id == mode_id)
+                            && m.h_total > 0
+                            && m.v_total > 0
+                            && m.dot_clock > 0
+                        {
+                            let mut rate =
+                                (m.dot_clock as f64) / ((m.h_total as f64) * (m.v_total as f64));
+                            if (m.mode_flags & 0x10) != 0 {
+                                rate *= 2.0;
+                            }
+                            if (m.mode_flags & 0x20) != 0 {
+                                rate *= 0.5;
+                            }
+                            if rate.is_finite() && (20.0..=1000.0).contains(&rate) {
+                                hz = rate;
+                                break 'outer;
+                            }
                         }
                     }
                 }
@@ -159,37 +555,101 @@ fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
     hz
 }
 
-struct X11Monitor { name: String, rect: (i32, i32, u32, u32), primary: bool }
+struct X11Monitor {
+    name: String,
+    rect: (i32, i32, u32, u32),
+    primary: bool,
+}
 fn query_xrandr_monitors(dpy: Ptr, root: c_ulong) -> Vec<X11Monitor> {
     let mut out = Vec::new();
     let lib = unsafe { dlopen(c"libXrandr.so.2".as_ptr(), 1) };
-    if lib.is_null() { return out; }
-    let get_res_cur = opt_sym!(lib, "XRRGetScreenResourcesCurrent", unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources);
-    let get_res = opt_sym!(lib, "XRRGetScreenResources", unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources);
-    let free_res = opt_sym!(lib, "XRRFreeScreenResources", unsafe extern "C" fn(*mut XrrScreenResources));
-    let get_out = opt_sym!(lib, "XRRGetOutputInfo", unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrOutputInfo);
-    let free_out = opt_sym!(lib, "XRRFreeOutputInfo", unsafe extern "C" fn(*mut XrrOutputInfo));
-    let get_crtc = opt_sym!(lib, "XRRGetCrtcInfo", unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo);
-    let free_crtc = opt_sym!(lib, "XRRFreeCrtcInfo", unsafe extern "C" fn(*mut XrrCrtcInfo));
-    let get_primary = opt_sym!(lib, "XRRGetOutputPrimary", unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong);
-    let (Some(fr), Some(go), Some(fo), Some(gc), Some(fc)) = (free_res, get_out, free_out, get_crtc, free_crtc) else { return out; };
+    if lib.is_null() {
+        return out;
+    }
+    let get_res_cur = opt_sym!(
+        lib,
+        "XRRGetScreenResourcesCurrent",
+        unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources
+    );
+    let get_res = opt_sym!(
+        lib,
+        "XRRGetScreenResources",
+        unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources
+    );
+    let free_res = opt_sym!(
+        lib,
+        "XRRFreeScreenResources",
+        unsafe extern "C" fn(*mut XrrScreenResources)
+    );
+    let get_out = opt_sym!(
+        lib,
+        "XRRGetOutputInfo",
+        unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrOutputInfo
+    );
+    let free_out = opt_sym!(
+        lib,
+        "XRRFreeOutputInfo",
+        unsafe extern "C" fn(*mut XrrOutputInfo)
+    );
+    let get_crtc = opt_sym!(
+        lib,
+        "XRRGetCrtcInfo",
+        unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo
+    );
+    let free_crtc = opt_sym!(
+        lib,
+        "XRRFreeCrtcInfo",
+        unsafe extern "C" fn(*mut XrrCrtcInfo)
+    );
+    let get_primary = opt_sym!(
+        lib,
+        "XRRGetOutputPrimary",
+        unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong
+    );
+    let (Some(fr), Some(go), Some(fo), Some(gc), Some(fc)) =
+        (free_res, get_out, free_out, get_crtc, free_crtc)
+    else {
+        return out;
+    };
     let res = get_res_cur.map_or(null_mut(), |f| unsafe { f(dpy, root) });
-    let res = if res.is_null() { get_res.map_or(null_mut(), |f| unsafe { f(dpy, root) }) } else { res };
-    if res.is_null() { return out; }
+    let res = if res.is_null() {
+        get_res.map_or(null_mut(), |f| unsafe { f(dpy, root) })
+    } else {
+        res
+    };
+    if res.is_null() {
+        return out;
+    }
     let primary = get_primary.map_or(0, |f| unsafe { f(dpy, root) });
     unsafe {
-        let outputs = if (*res).noutput > 0 && !(*res).outputs.is_null() { std::slice::from_raw_parts((*res).outputs, (*res).noutput as usize) } else { &[] };
+        let outputs = if (*res).noutput > 0 && !(*res).outputs.is_null() {
+            std::slice::from_raw_parts((*res).outputs, (*res).noutput as usize)
+        } else {
+            &[]
+        };
         for &oid in outputs {
             let oi = go(dpy, res, oid);
-            if oi.is_null() { continue; }
+            if oi.is_null() {
+                continue;
+            }
             if (*oi).crtc != 0 && (*oi).connection == 0 {
                 let name = if !(*oi).name.is_null() && (*oi).name_len > 0 {
-                    String::from_utf8_lossy(std::slice::from_raw_parts((*oi).name.cast::<u8>(), (*oi).name_len as usize)).into_owned()
-                } else { String::new() };
+                    String::from_utf8_lossy(std::slice::from_raw_parts(
+                        (*oi).name.cast::<u8>(),
+                        (*oi).name_len as usize,
+                    ))
+                    .into_owned()
+                } else {
+                    String::new()
+                };
                 let ci = gc(dpy, res, (*oi).crtc);
                 if !ci.is_null() {
                     if (*ci).width > 0 && (*ci).height > 0 {
-                        out.push(X11Monitor { name, rect: ((*ci).x, (*ci).y, (*ci).width, (*ci).height), primary: oid == primary });
+                        out.push(X11Monitor {
+                            name,
+                            rect: ((*ci).x, (*ci).y, (*ci).width, (*ci).height),
+                            primary: oid == primary,
+                        });
                     }
                     fc(ci);
                 }
@@ -199,6 +659,109 @@ fn query_xrandr_monitors(dpy: Ptr, root: c_ulong) -> Vec<X11Monitor> {
         fr(res);
     }
     out
+}
+
+pub(super) fn dock_outputs() -> Vec<String> {
+    if std::env::var_os("DISPLAY").is_none() {
+        return Vec::new();
+    }
+    let lib = unsafe { dlopen(c"libX11.so.6".as_ptr(), 1) };
+    if lib.is_null() {
+        return Vec::new();
+    }
+    let run = || -> Result<Vec<String>, WindowError> {
+        let open_dpy = sym!(
+            lib,
+            "XOpenDisplay",
+            unsafe extern "C" fn(*const c_char) -> Ptr
+        );
+        let default_root = sym!(
+            lib,
+            "XDefaultRootWindow",
+            unsafe extern "C" fn(Ptr) -> c_ulong
+        );
+        let close_dpy = sym!(lib, "XCloseDisplay", unsafe extern "C" fn(Ptr) -> c_int);
+        let dpy = unsafe { open_dpy(null()) };
+        if dpy.is_null() {
+            unsafe { dlclose(lib) };
+            return Ok(Vec::new());
+        }
+        let root = unsafe { default_root(dpy) };
+        let mut names = Vec::new();
+        for m in query_xrandr_monitors(dpy, root) {
+            if !m.name.is_empty() && !names.contains(&m.name) {
+                names.push(m.name);
+            }
+        }
+        unsafe {
+            close_dpy(dpy);
+            dlclose(lib);
+        }
+        Ok(names)
+    };
+    run().unwrap_or_default()
+}
+
+fn wm_supports_atom(
+    dpy: Ptr,
+    root_win: c_ulong,
+    get_win_prop: Option<XGetWindowPropertyFn>,
+    xfree: Option<unsafe extern "C" fn(Ptr) -> c_int>,
+    atom_net_supported: c_ulong,
+    target_atom: c_ulong,
+) -> bool {
+    if dpy.is_null() || root_win == 0 || atom_net_supported == 0 || target_atom == 0 {
+        return false;
+    }
+    let (Some(gwp), Some(xf)) = (get_win_prop, xfree) else {
+        return false;
+    };
+    let (mut ty, mut fmt, mut n, mut after, mut prop) = (0, 0, 0, 0, null_mut());
+    let mut supported = false;
+    if unsafe {
+        gwp(
+            dpy,
+            root_win,
+            atom_net_supported,
+            0,
+            4096,
+            0,
+            4,
+            &mut ty,
+            &mut fmt,
+            &mut n,
+            &mut after,
+            &mut prop,
+        )
+    } == 0
+        && !prop.is_null()
+    {
+        if fmt == 32 && n > 0 {
+            supported = unsafe { std::slice::from_raw_parts(prop.cast::<c_ulong>(), n as usize) }
+                .contains(&target_atom);
+        }
+        unsafe { xf(prop.cast()) };
+    }
+    supported
+}
+
+fn set_fallback_position_hints(
+    dpy: Ptr,
+    win: c_ulong,
+    set_wm_normal_hints: Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints)>,
+    (x, y, w, h): (i32, i32, u32, u32),
+) {
+    let Some(snh) = set_wm_normal_hints else {
+        return;
+    };
+    let cw = w.min(i32::MAX as u32) as c_int;
+    let ch = h.min(i32::MAX as u32) as c_int;
+    let mut hints: XSizeHints = unsafe { std::mem::zeroed() };
+    // USPosition | PPosition | PMinSize | PMaxSize so tiling WMs float and honor exact strip size.
+    hints.flags = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 5);
+    (hints.x, hints.y, hints.width, hints.height) = (x, y, cw, ch);
+    (hints.min_w, hints.min_h, hints.max_w, hints.max_h) = (cw, ch, cw, ch);
+    unsafe { snh(dpy, win, &mut hints) };
 }
 
 const XA_STRING: c_ulong = 31;
@@ -219,8 +782,15 @@ pub(super) fn is_supported_x11_text_type(actual_type: c_ulong, atoms: X11Clipboa
             || (atoms.string != 0 && actual_type == atoms.string))
 }
 
-pub(super) fn decode_x11_clipboard_bytes(actual_type: c_ulong, actual_fmt: c_int, bytes: &[u8], atoms: X11ClipboardAtoms) -> Option<String> {
-    if actual_fmt != 8 || actual_type == 0 || bytes.is_empty() { return None; }
+pub(super) fn decode_x11_clipboard_bytes(
+    actual_type: c_ulong,
+    actual_fmt: c_int,
+    bytes: &[u8],
+    atoms: X11ClipboardAtoms,
+) -> Option<String> {
+    if actual_fmt != 8 || actual_type == 0 || bytes.is_empty() {
+        return None;
+    }
     if (atoms.utf8_string != 0 && actual_type == atoms.utf8_string)
         || (atoms.text_plain_utf8 != 0 && actual_type == atoms.text_plain_utf8)
     {
@@ -239,52 +809,141 @@ pub(super) struct IncrAssembler {
 }
 
 impl IncrAssembler {
-    pub(super) fn new(atoms: X11ClipboardAtoms) -> Self { Self { buf: Vec::new(), actual_type: None, atoms } }
-    pub(super) fn push_chunk(&mut self, actual_type: c_ulong, actual_fmt: c_int, chunk: &[u8]) -> Result<bool, ()> {
-        if chunk.is_empty() { return Ok(false); }
-        if actual_fmt != 8 { return Err(()); }
+    pub(super) fn new(atoms: X11ClipboardAtoms) -> Self {
+        Self {
+            buf: Vec::new(),
+            actual_type: None,
+            atoms,
+        }
+    }
+    pub(super) fn push_chunk(
+        &mut self,
+        actual_type: c_ulong,
+        actual_fmt: c_int,
+        chunk: &[u8],
+    ) -> Result<bool, ()> {
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        if actual_fmt != 8 {
+            return Err(());
+        }
         if let Some(prev) = self.actual_type {
-            if actual_type != prev { return Err(()); }
+            if actual_type != prev {
+                return Err(());
+            }
         } else if is_supported_x11_text_type(actual_type, self.atoms) {
             self.actual_type = Some(actual_type);
         } else {
             return Err(());
         }
-        if self.buf.len().saturating_add(chunk.len()) > MAX_X11_CLIPBOARD_BYTES { return Err(()); }
+        if self.buf.len().saturating_add(chunk.len()) > MAX_X11_CLIPBOARD_BYTES {
+            return Err(());
+        }
         self.buf.extend_from_slice(chunk);
         Ok(true)
     }
-    pub(super) fn finish(self) -> Option<String> { decode_x11_clipboard_bytes(self.actual_type?, 8, &self.buf, self.atoms) }
+    pub(super) fn finish(self) -> Option<String> {
+        decode_x11_clipboard_bytes(self.actual_type?, 8, &self.buf, self.atoms)
+    }
 }
 
 type XErrorHandler = Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>;
 static X11_ERR_LOCK: Mutex<()> = Mutex::new(());
 static X11_SHM_ERR: AtomicBool = AtomicBool::new(false);
-unsafe extern "C" fn x11_ignore_error(_dpy: Ptr, _ev: Ptr) -> c_int { 0 }
+unsafe extern "C" fn x11_ignore_error(_dpy: Ptr, _ev: Ptr) -> c_int {
+    0
+}
 unsafe extern "C" fn x11_record_shm_error(_dpy: Ptr, _ev: Ptr) -> c_int {
     X11_SHM_ERR.store(true, Ordering::Release);
     0
 }
 
 struct XShmFns {
-    create_image: unsafe extern "C" fn(Ptr, Ptr, c_uint, c_int, *mut c_char, *mut XShmSegmentInfo, c_uint, c_uint) -> *mut XImage,
+    create_image: unsafe extern "C" fn(
+        Ptr,
+        Ptr,
+        c_uint,
+        c_int,
+        *mut c_char,
+        *mut XShmSegmentInfo,
+        c_uint,
+        c_uint,
+    ) -> *mut XImage,
     attach: unsafe extern "C" fn(Ptr, *mut XShmSegmentInfo) -> c_int,
     detach: unsafe extern "C" fn(Ptr, *mut XShmSegmentInfo) -> c_int,
-    put_image: unsafe extern "C" fn(Ptr, c_ulong, Ptr, *mut XImage, c_int, c_int, c_int, c_int, c_uint, c_uint, c_int) -> c_int,
+    put_image: unsafe extern "C" fn(
+        Ptr,
+        c_ulong,
+        Ptr,
+        *mut XImage,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+        c_int,
+    ) -> c_int,
 }
 
 impl XShmFns {
     fn load(dpy: Ptr) -> Option<Self> {
         // Never dlclose libXext after registering extension hooks on `dpy`.
         let lib = unsafe { dlopen(c"libXext.so.6".as_ptr(), 1) };
-        if lib.is_null() { return None; }
-        let query = opt_sym!(lib, "XShmQueryExtension", unsafe extern "C" fn(Ptr) -> c_int)?;
-        if unsafe { query(dpy) } == 0 { return None; }
+        if lib.is_null() {
+            return None;
+        }
+        let query = opt_sym!(
+            lib,
+            "XShmQueryExtension",
+            unsafe extern "C" fn(Ptr) -> c_int
+        )?;
+        if unsafe { query(dpy) } == 0 {
+            return None;
+        }
         Some(Self {
-            create_image: opt_sym!(lib, "XShmCreateImage", unsafe extern "C" fn(Ptr, Ptr, c_uint, c_int, *mut c_char, *mut XShmSegmentInfo, c_uint, c_uint) -> *mut XImage)?,
-            attach: opt_sym!(lib, "XShmAttach", unsafe extern "C" fn(Ptr, *mut XShmSegmentInfo) -> c_int)?,
-            detach: opt_sym!(lib, "XShmDetach", unsafe extern "C" fn(Ptr, *mut XShmSegmentInfo) -> c_int)?,
-            put_image: opt_sym!(lib, "XShmPutImage", unsafe extern "C" fn(Ptr, c_ulong, Ptr, *mut XImage, c_int, c_int, c_int, c_int, c_uint, c_uint, c_int) -> c_int)?,
+            create_image: opt_sym!(
+                lib,
+                "XShmCreateImage",
+                unsafe extern "C" fn(
+                    Ptr,
+                    Ptr,
+                    c_uint,
+                    c_int,
+                    *mut c_char,
+                    *mut XShmSegmentInfo,
+                    c_uint,
+                    c_uint,
+                ) -> *mut XImage
+            )?,
+            attach: opt_sym!(
+                lib,
+                "XShmAttach",
+                unsafe extern "C" fn(Ptr, *mut XShmSegmentInfo) -> c_int
+            )?,
+            detach: opt_sym!(
+                lib,
+                "XShmDetach",
+                unsafe extern "C" fn(Ptr, *mut XShmSegmentInfo) -> c_int
+            )?,
+            put_image: opt_sym!(
+                lib,
+                "XShmPutImage",
+                unsafe extern "C" fn(
+                    Ptr,
+                    c_ulong,
+                    Ptr,
+                    *mut XImage,
+                    c_int,
+                    c_int,
+                    c_int,
+                    c_int,
+                    c_uint,
+                    c_uint,
+                    c_int,
+                ) -> c_int
+            )?,
         })
     }
 }
@@ -308,12 +967,16 @@ impl XShmBuffer {
         unsafe {
             if self.attached {
                 (fns.detach)(dpy, self.info.as_mut());
-                if let Some(xsync) = sync { xsync(dpy, 0); }
+                if let Some(xsync) = sync {
+                    xsync(dpy, 0);
+                }
                 self.attached = false;
             }
             if !self.image.is_null() {
                 (*self.image).data = null_mut();
-                if let Some(d) = (*self.image).f.destroy_image { d(self.image); }
+                if let Some(d) = (*self.image).f.destroy_image {
+                    d(self.image);
+                }
                 self.image = null_mut();
             }
             if !self.info.shmaddr.is_null() && self.info.shmaddr != (-1isize) as *mut c_char {
@@ -331,20 +994,34 @@ struct X11ImeState {
 }
 
 impl X11ImeState {
-    fn new() -> Self { Self { preedit: String::new(), events: Vec::new() } }
+    fn new() -> Self {
+        Self {
+            preedit: String::new(),
+            events: Vec::new(),
+        }
+    }
     fn apply_draw(&mut self, chg_first: i32, chg_length: i32, insert: Option<&str>) {
         let chars: Vec<char> = self.preedit.chars().collect();
         let start = (chg_first.max(0) as usize).min(chars.len());
-        let end = start.saturating_add(chg_length.max(0) as usize).min(chars.len());
+        let end = start
+            .saturating_add(chg_length.max(0) as usize)
+            .min(chars.len());
         let mut next = String::new();
-        for &c in &chars[..start] { next.push(c); }
-        if let Some(s) = insert { next.push_str(s); }
-        for &c in &chars[end..] { next.push(c); }
+        for &c in &chars[..start] {
+            next.push(c);
+        }
+        if let Some(s) = insert {
+            next.push_str(s);
+        }
+        for &c in &chars[end..] {
+            next.push(c);
+        }
         self.preedit = next;
         if self.preedit.is_empty() {
             self.events.push(NativeImeEvent::Clear);
         } else {
-            self.events.push(NativeImeEvent::Preedit(self.preedit.clone()));
+            self.events
+                .push(NativeImeEvent::Preedit(self.preedit.clone()));
         }
     }
     fn clear(&mut self) {
@@ -380,8 +1057,16 @@ unsafe fn decode_xim_text(t: &XimText) -> Option<String> {
     }
 }
 
-fn shm_image_matches_packed_rgba32(bits_per_pixel: c_int, bytes_per_line: c_int, img_height: c_int, w: u32, h: u32) -> Option<usize> {
-    let expected_stride = (w as usize).checked_mul(4).and_then(|n| c_int::try_from(n).ok())?;
+fn shm_image_matches_packed_rgba32(
+    bits_per_pixel: c_int,
+    bytes_per_line: c_int,
+    img_height: c_int,
+    w: u32,
+    h: u32,
+) -> Option<usize> {
+    let expected_stride = (w as usize)
+        .checked_mul(4)
+        .and_then(|n| c_int::try_from(n).ok())?;
     let expected_height = c_int::try_from(h).ok()?;
     if bits_per_pixel != 32 || bytes_per_line != expected_stride || img_height != expected_height {
         return None;
@@ -390,13 +1075,19 @@ fn shm_image_matches_packed_rgba32(bits_per_pixel: c_int, bytes_per_line: c_int,
     (size > 0).then_some(size)
 }
 
-unsafe extern "C" fn xim_preedit_start(_ic: Ptr, _client: Ptr, _call: Ptr) -> c_int { -1 }
+unsafe extern "C" fn xim_preedit_start(_ic: Ptr, _client: Ptr, _call: Ptr) -> c_int {
+    -1
+}
 unsafe extern "C" fn xim_preedit_done(_ic: Ptr, client: Ptr, _call: Ptr) {
-    if !client.is_null() { unsafe { &mut *client.cast::<X11ImeState>() }.clear(); }
+    if !client.is_null() {
+        unsafe { &mut *client.cast::<X11ImeState>() }.clear();
+    }
 }
 unsafe extern "C" fn xim_preedit_caret(_ic: Ptr, _client: Ptr, _call: Ptr) {}
 unsafe extern "C" fn xim_preedit_draw(_ic: Ptr, client: Ptr, call: Ptr) {
-    if client.is_null() || call.is_null() { return; }
+    if client.is_null() || call.is_null() {
+        return;
+    }
     let st = unsafe { &mut *client.cast::<X11ImeState>() };
     let draw = unsafe { &*call.cast::<XimPreeditDrawCallbackStruct>() };
     let insert = if !draw.text.is_null() {
@@ -408,25 +1099,79 @@ unsafe extern "C" fn xim_preedit_draw(_ic: Ptr, client: Ptr, call: Ptr) {
     st.apply_draw(draw.chg_first, draw.chg_length, insert.as_deref());
 }
 
-type XGetWindowPropertyFn = unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_long, c_long, c_int, c_ulong, *mut c_ulong, *mut c_int, *mut c_ulong, *mut c_ulong, *mut *mut u8) -> c_int;
-type Xutf8LookupStringFn = unsafe extern "C" fn(Ptr, Ptr, *mut c_char, c_int, *mut c_ulong, *mut c_int) -> c_int;
+type XGetWindowPropertyFn = unsafe extern "C" fn(
+    Ptr,
+    c_ulong,
+    c_ulong,
+    c_long,
+    c_long,
+    c_int,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_int,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut *mut u8,
+) -> c_int;
+type Xutf8LookupStringFn =
+    unsafe extern "C" fn(Ptr, Ptr, *mut c_char, c_int, *mut c_ulong, *mut c_int) -> c_int;
 type XCreateIcFn = unsafe extern "C" fn(Ptr, ...) -> Ptr;
 type XSetIcValuesFn = unsafe extern "C" fn(Ptr, ...) -> *mut c_char;
 type XVaCreateNestedListFn = unsafe extern "C" fn(c_int, ...) -> Ptr;
 
 pub(super) struct X11Window {
-    lib: Ptr, dpy: Ptr, screen: c_int, win: c_ulong, parent: c_ulong, root_win: c_ulong, gc: Ptr, visual: Ptr, depth: c_uint, colormap: c_ulong,
-    scale: f64, refresh_hz: f64, cur_w: u32, cur_h: u32, wake: Arc<WakeFd>, bgra: Vec<u8>, clipboard: Option<String>,
-    atom_clipboard: c_ulong, atom_utf8: c_ulong, atom_text_plain_utf8: c_ulong, atom_incr: c_ulong, atom_targets: c_ulong, atom_atom: c_ulong, atom_prop: c_ulong, atom_rm: c_ulong,
-    atom_workarea: c_ulong, atom_net_wm_name: c_ulong, atom_wm_protocols: c_ulong, atom_wm_delete: c_ulong,
-    atom_strut_partial: c_ulong, atom_strut: c_ulong,
-    dock_options: Option<crate::shell::DockOptions>, dock_reserved: bool, granted_backdrop: crate::Backdrop,
-    dock_monitor_rect: (i32, i32, u32, u32), dock_root_size: (u32, u32), pending_dock_resize: Option<(u32, u32)>,
-    xdnd: [c_ulong; 10], xdnd_src: c_ulong, xdnd_has_uri: bool, file_drops: Vec<crate::dnd::InboundDropEvent>,
-    pub(super) cur_cursor: c_ulong, last_cursor: Option<NativeCursor>,
-    last_input_time: u32, last_press: Option<matari_audio_drag_and_drop::X11PointerEvent>,
-    x11rb_conn: Option<Box<x11rb::rust_connection::RustConnection>>, outbound_drag: Option<matari_audio_drag_and_drop::X11Session>,
-    disconnected: bool, close_pending: bool, keys: crate::keys::KeyGate,
+    lib: Ptr,
+    dpy: Ptr,
+    screen: c_int,
+    win: c_ulong,
+    parent: c_ulong,
+    root_win: c_ulong,
+    gc: Ptr,
+    visual: Ptr,
+    depth: c_uint,
+    colormap: c_ulong,
+    scale: f64,
+    os_dpi: f64,
+    host_override: Option<f64>,
+    refresh_hz: f64,
+    cur_w: u32,
+    cur_h: u32,
+    wake: Arc<WakeFd>,
+    bgra: Vec<u8>,
+    clipboard: Option<String>,
+    atom_clipboard: c_ulong,
+    atom_utf8: c_ulong,
+    atom_text_plain_utf8: c_ulong,
+    atom_incr: c_ulong,
+    atom_targets: c_ulong,
+    atom_atom: c_ulong,
+    atom_prop: c_ulong,
+    atom_rm: c_ulong,
+    atom_workarea: c_ulong,
+    atom_net_wm_name: c_ulong,
+    atom_wm_protocols: c_ulong,
+    atom_wm_delete: c_ulong,
+    atom_strut_partial: c_ulong,
+    atom_strut: c_ulong,
+    dock_options: Option<crate::shell::DockOptions>,
+    dock_reserved: bool,
+    granted_backdrop: crate::Backdrop,
+    dock_monitor_rect: (i32, i32, u32, u32),
+    dock_root_size: (u32, u32),
+    pending_dock_resize: Option<(u32, u32)>,
+    xdnd: [c_ulong; 10],
+    xdnd_src: c_ulong,
+    xdnd_has_uri: bool,
+    file_drops: Vec<crate::dnd::InboundDropEvent>,
+    pub(super) cur_cursor: c_ulong,
+    last_cursor: Option<NativeCursor>,
+    last_input_time: u32,
+    last_press: Option<matari_audio_drag_and_drop::X11PointerEvent>,
+    x11rb_conn: Option<Box<x11rb::rust_connection::RustConnection>>,
+    outbound_drag: Option<matari_audio_drag_and_drop::X11Session>,
+    disconnected: bool,
+    close_pending: bool,
+    keys: crate::keys::KeyGate,
     // MIT-SHM state
     shm_fns: Option<XShmFns>,
     shm_buf: Option<XShmBuffer>,
@@ -436,16 +1181,45 @@ pub(super) struct X11Window {
     xic: Ptr,
     ime_state: *mut X11ImeState,
     // Resolved libX11 symbols
-    pending: unsafe extern "C" fn(Ptr) -> c_int, next_event: unsafe extern "C" fn(Ptr, Ptr) -> c_int,
-    create_image: unsafe extern "C" fn(Ptr, Ptr, c_uint, c_int, c_int, *mut c_char, c_uint, c_uint, c_int, c_int) -> *mut XImage,
-    put_image: unsafe extern "C" fn(Ptr, c_ulong, Ptr, *mut XImage, c_int, c_int, c_int, c_int, c_uint, c_uint) -> c_int,
-    flush: unsafe extern "C" fn(Ptr) -> c_int, resize_win: unsafe extern "C" fn(Ptr, c_ulong, c_uint, c_uint) -> c_int,
-    move_resize_win: Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int>,
-    map_win: unsafe extern "C" fn(Ptr, c_ulong) -> c_int, unmap_win: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_int>,
-    free_gc: unsafe extern "C" fn(Ptr, Ptr) -> c_int, destroy_win: unsafe extern "C" fn(Ptr, c_ulong) -> c_int,
-    close_dpy: unsafe extern "C" fn(Ptr) -> c_int, connection_number: unsafe extern "C" fn(Ptr) -> c_int,
+    pending: unsafe extern "C" fn(Ptr) -> c_int,
+    next_event: unsafe extern "C" fn(Ptr, Ptr) -> c_int,
+    create_image: unsafe extern "C" fn(
+        Ptr,
+        Ptr,
+        c_uint,
+        c_int,
+        c_int,
+        *mut c_char,
+        c_uint,
+        c_uint,
+        c_int,
+        c_int,
+    ) -> *mut XImage,
+    put_image: unsafe extern "C" fn(
+        Ptr,
+        c_ulong,
+        Ptr,
+        *mut XImage,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+    ) -> c_int,
+    flush: unsafe extern "C" fn(Ptr) -> c_int,
+    resize_win: unsafe extern "C" fn(Ptr, c_ulong, c_uint, c_uint) -> c_int,
+    move_resize_win:
+        Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int>,
+    map_win: unsafe extern "C" fn(Ptr, c_ulong) -> c_int,
+    unmap_win: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_int>,
+    free_gc: unsafe extern "C" fn(Ptr, Ptr) -> c_int,
+    destroy_win: unsafe extern "C" fn(Ptr, c_ulong) -> c_int,
+    close_dpy: unsafe extern "C" fn(Ptr) -> c_int,
+    connection_number: unsafe extern "C" fn(Ptr) -> c_int,
     get_attrs: Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XWindowAttributes) -> c_int>,
-    lookup_string: Option<unsafe extern "C" fn(Ptr, *mut c_char, c_int, *mut c_ulong, Ptr) -> c_int>,
+    lookup_string:
+        Option<unsafe extern "C" fn(Ptr, *mut c_char, c_int, *mut c_ulong, Ptr) -> c_int>,
     utf8_lookup_string: Option<Xutf8LookupStringFn>,
     filter_event: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_int>,
     set_ic_focus: Option<unsafe extern "C" fn(Ptr)>,
@@ -455,14 +1229,27 @@ pub(super) struct X11Window {
     set_ic_values: Option<XSetIcValuesFn>,
     va_create_nested_list: Option<XVaCreateNestedListFn>,
     set_wm_normal_hints: Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints)>,
-    get_wm_normal_hints: Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int>,
+    get_wm_normal_hints:
+        Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int>,
     set_input_focus: Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int>,
     set_error_handler: Option<unsafe extern "C" fn(XErrorHandler) -> XErrorHandler>,
     sync: Option<unsafe extern "C" fn(Ptr, c_int) -> c_int>,
     set_sel_owner: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong) -> c_int>,
     get_sel_owner: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong>,
-    convert_sel: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int>,
-    change_prop: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong, c_int, c_int, *const u8, c_int) -> c_int>,
+    convert_sel:
+        Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int>,
+    change_prop: Option<
+        unsafe extern "C" fn(
+            Ptr,
+            c_ulong,
+            c_ulong,
+            c_ulong,
+            c_int,
+            c_int,
+            *const u8,
+            c_int,
+        ) -> c_int,
+    >,
     delete_prop: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int>,
     get_win_prop: Option<XGetWindowPropertyFn>,
     xfree: Option<unsafe extern "C" fn(Ptr) -> c_int>,
@@ -470,7 +1257,18 @@ pub(super) struct X11Window {
     check_typed_win_event: Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, Ptr) -> c_int>,
     keysym_to_keycode: Option<unsafe extern "C" fn(Ptr, c_ulong) -> u8>,
     rm_string: Option<unsafe extern "C" fn(Ptr) -> *const c_char>,
-    translate_coords: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_int, c_int, *mut c_int, *mut c_int, *mut c_ulong) -> c_int>,
+    translate_coords: Option<
+        unsafe extern "C" fn(
+            Ptr,
+            c_ulong,
+            c_ulong,
+            c_int,
+            c_int,
+            *mut c_int,
+            *mut c_int,
+            *mut c_ulong,
+        ) -> c_int,
+    >,
     create_font_cursor: Option<unsafe extern "C" fn(Ptr, c_uint) -> c_ulong>,
     define_cursor: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int>,
     undefine_cursor: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_int>,
@@ -480,25 +1278,52 @@ pub(super) struct X11Window {
 
 impl std::fmt::Debug for X11Window {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("X11Window").field("win", &self.win).field("scale", &self.scale).field("refresh_hz", &self.refresh_hz).finish()
+        f.debug_struct("X11Window")
+            .field("win", &self.win)
+            .field("scale", &self.scale)
+            .field("refresh_hz", &self.refresh_hz)
+            .finish()
     }
 }
 
 impl X11Window {
-    pub(super) fn open_with_options(parent_xid: u32, w: u32, h: u32, options: &super::WindowOpenOptions) -> Result<Self, WindowError> {
-        let mut win = Self::open_inner(parent_xid, (0, 0), w, h, parent_xid == 0 && options.backdrop >= crate::Backdrop::Translucent, options.dock.as_ref())?;
-        if parent_xid == 0 && options.backdrop != crate::Backdrop::Opaque { let _ = win.set_backdrop(options.backdrop); }
+    pub(super) fn open_with_options(
+        parent_xid: u32,
+        w: u32,
+        h: u32,
+        options: &super::WindowOpenOptions,
+    ) -> Result<Self, WindowError> {
+        let mut win = Self::open_inner(
+            parent_xid,
+            (0, 0),
+            w,
+            h,
+            parent_xid == 0 && options.backdrop >= crate::Backdrop::Translucent,
+            options.dock.as_ref(),
+        )?;
+        if parent_xid == 0 && options.backdrop != crate::Backdrop::Opaque {
+            let _ = win.set_backdrop(options.backdrop);
+        }
         Ok(win)
     }
-    pub(super) fn granted_backdrop(&self) -> crate::Backdrop { self.granted_backdrop }
+    pub(super) fn granted_backdrop(&self) -> crate::Backdrop {
+        self.granted_backdrop
+    }
     pub(super) fn set_backdrop(&mut self, requested: crate::Backdrop) -> crate::Backdrop {
-        if self.depth < 32 { self.granted_backdrop = crate::Backdrop::Opaque; return crate::Backdrop::Opaque; }
+        if self.depth < 32 {
+            self.granted_backdrop = crate::Backdrop::Opaque;
+            return crate::Backdrop::Opaque;
+        }
         let granted = crate::Backdrop::grant(requested, self.window_caps());
         let blur = self.intern(b"_KDE_NET_WM_BLUR_BEHIND_REGION\0");
         if blur != 0 {
-            if granted == crate::Backdrop::Frosted && let Some(cp) = self.change_prop {
+            if granted == crate::Backdrop::Frosted
+                && let Some(cp) = self.change_prop
+            {
                 unsafe { cp(self.dpy, self.win, blur, 6, 32, 0, null(), 0) };
-            } else if granted != crate::Backdrop::Frosted && let Some(dp) = self.delete_prop {
+            } else if granted != crate::Backdrop::Frosted
+                && let Some(dp) = self.delete_prop
+            {
                 unsafe { dp(self.dpy, self.win, blur) };
             }
             unsafe { (self.flush)(self.dpy) };
@@ -514,23 +1339,45 @@ impl X11Window {
         xfree: Option<unsafe extern "C" fn(Ptr) -> c_int>,
         ime_state: *mut X11ImeState,
     ) -> (Ptr, Ptr) {
-        let open_im = opt_sym!(lib, "XOpenIM", unsafe extern "C" fn(Ptr, Ptr, *mut c_char, *mut c_char) -> Ptr);
+        let open_im = opt_sym!(
+            lib,
+            "XOpenIM",
+            unsafe extern "C" fn(Ptr, Ptr, *mut c_char, *mut c_char) -> Ptr
+        );
         let create_ic = opt_sym!(lib, "XCreateIC", XCreateIcFn);
-        let get_im_values = opt_sym!(lib, "XGetIMValues", unsafe extern "C" fn(Ptr, ...) -> *mut c_char);
+        let get_im_values = opt_sym!(
+            lib,
+            "XGetIMValues",
+            unsafe extern "C" fn(Ptr, ...) -> *mut c_char
+        );
         let va_list = opt_sym!(lib, "XVaCreateNestedList", XVaCreateNestedListFn);
-        let (Some(open_im), Some(create_ic)) = (open_im, create_ic) else { return (null_mut(), null_mut()); };
+        let (Some(open_im), Some(create_ic)) = (open_im, create_ic) else {
+            return (null_mut(), null_mut());
+        };
         let xim = unsafe { open_im(dpy, null_mut(), null_mut(), null_mut()) };
-        if xim.is_null() { return (null_mut(), null_mut()); }
+        if xim.is_null() {
+            return (null_mut(), null_mut());
+        }
 
         let mut callback_style: Option<c_ulong> = None;
         if let Some(giv) = get_im_values {
             let mut styles: *mut XimStyles = null_mut();
-            let err = unsafe { giv(xim, c"queryInputStyle".as_ptr(), &mut styles as *mut *mut XimStyles, null::<c_void>()) };
+            let err = unsafe {
+                giv(
+                    xim,
+                    c"queryInputStyle".as_ptr(),
+                    &mut styles as *mut *mut XimStyles,
+                    null::<c_void>(),
+                )
+            };
             if err.is_null() && !styles.is_null() {
                 unsafe {
                     let s = &*styles;
                     if s.count_styles > 0 && !s.supported_styles.is_null() {
-                        let list = std::slice::from_raw_parts(s.supported_styles, usize::from(s.count_styles));
+                        let list = std::slice::from_raw_parts(
+                            s.supported_styles,
+                            usize::from(s.count_styles),
+                        );
                         for candidate in [
                             XIM_PREEDIT_CALLBACKS | XIM_STATUS_NOTHING,
                             XIM_PREEDIT_CALLBACKS | XIM_STATUS_NONE,
@@ -541,24 +1388,49 @@ impl X11Window {
                             }
                         }
                     }
-                    if let Some(xf) = xfree { xf(styles.cast()); }
+                    if let Some(xf) = xfree {
+                        xf(styles.cast());
+                    }
                 }
             }
         }
 
         let mut xic = null_mut();
-        if let Some(style) = callback_style && let Some(va) = va_list {
-            let start_cb = XimCallback { client_data: ime_state.cast(), callback: Some(unsafe { std::mem::transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr) -> c_int, unsafe extern "C" fn(Ptr, Ptr, Ptr)>(xim_preedit_start) }) };
-            let done_cb = XimCallback { client_data: ime_state.cast(), callback: Some(xim_preedit_done) };
-            let draw_cb = XimCallback { client_data: ime_state.cast(), callback: Some(xim_preedit_draw) };
-            let caret_cb = XimCallback { client_data: ime_state.cast(), callback: Some(xim_preedit_caret) };
+        if let Some(style) = callback_style
+            && let Some(va) = va_list
+        {
+            let start_cb = XimCallback {
+                client_data: ime_state.cast(),
+                callback: Some(unsafe {
+                    std::mem::transmute::<
+                        unsafe extern "C" fn(Ptr, Ptr, Ptr) -> c_int,
+                        unsafe extern "C" fn(Ptr, Ptr, Ptr),
+                    >(xim_preedit_start)
+                }),
+            };
+            let done_cb = XimCallback {
+                client_data: ime_state.cast(),
+                callback: Some(xim_preedit_done),
+            };
+            let draw_cb = XimCallback {
+                client_data: ime_state.cast(),
+                callback: Some(xim_preedit_draw),
+            };
+            let caret_cb = XimCallback {
+                client_data: ime_state.cast(),
+                callback: Some(xim_preedit_caret),
+            };
             let preedit_attr = unsafe {
                 va(
                     0,
-                    c"preeditStartCallback".as_ptr(), &start_cb as *const XimCallback,
-                    c"preeditDoneCallback".as_ptr(), &done_cb as *const XimCallback,
-                    c"preeditDrawCallback".as_ptr(), &draw_cb as *const XimCallback,
-                    c"preeditCaretCallback".as_ptr(), &caret_cb as *const XimCallback,
+                    c"preeditStartCallback".as_ptr(),
+                    &start_cb as *const XimCallback,
+                    c"preeditDoneCallback".as_ptr(),
+                    &done_cb as *const XimCallback,
+                    c"preeditDrawCallback".as_ptr(),
+                    &draw_cb as *const XimCallback,
+                    c"preeditCaretCallback".as_ptr(),
+                    &caret_cb as *const XimCallback,
                     null::<c_void>(),
                 )
             };
@@ -566,14 +1438,20 @@ impl X11Window {
                 xic = unsafe {
                     create_ic(
                         xim,
-                        c"inputStyle".as_ptr(), style,
-                        c"clientWindow".as_ptr(), win,
-                        c"focusWindow".as_ptr(), win,
-                        c"preeditAttributes".as_ptr(), preedit_attr,
+                        c"inputStyle".as_ptr(),
+                        style,
+                        c"clientWindow".as_ptr(),
+                        win,
+                        c"focusWindow".as_ptr(),
+                        win,
+                        c"preeditAttributes".as_ptr(),
+                        preedit_attr,
                         null::<c_void>(),
                     )
                 };
-                if let Some(xf) = xfree { unsafe { xf(preedit_attr) }; }
+                if let Some(xf) = xfree {
+                    unsafe { xf(preedit_attr) };
+                }
             }
         }
         if xic.is_null() {
@@ -584,222 +1462,845 @@ impl X11Window {
                 xic = unsafe {
                     create_ic(
                         xim,
-                        c"inputStyle".as_ptr(), fallback_style,
-                        c"clientWindow".as_ptr(), win,
-                        c"focusWindow".as_ptr(), win,
+                        c"inputStyle".as_ptr(),
+                        fallback_style,
+                        c"clientWindow".as_ptr(),
+                        win,
+                        c"focusWindow".as_ptr(),
+                        win,
                         null::<c_void>(),
                     )
                 };
-                if !xic.is_null() { break; }
+                if !xic.is_null() {
+                    break;
+                }
             }
         }
         (xim, xic)
     }
 
-    fn open_inner(parent_xid: u32, mut pos: (i32, i32), mut w: u32, mut h: u32, argb32: bool, dock: Option<&crate::shell::DockOptions>) -> Result<Self, WindowError> {
+    fn open_inner(
+        parent_xid: u32,
+        mut pos: (i32, i32),
+        mut w: u32,
+        mut h: u32,
+        argb32: bool,
+        dock: Option<&crate::shell::DockOptions>,
+    ) -> Result<Self, WindowError> {
         let lib = unsafe { dlopen(c"libX11.so.6".as_ptr(), 1) };
-        if lib.is_null() { return Err(WindowError::LibraryUnavailable("libX11.so.6")); }
-        let (open_dpy, default_root, default_screen) = (sym!(lib, "XOpenDisplay", unsafe extern "C" fn(*const c_char) -> Ptr), sym!(lib, "XDefaultRootWindow", unsafe extern "C" fn(Ptr) -> c_ulong), sym!(lib, "XDefaultScreen", unsafe extern "C" fn(Ptr) -> c_int));
-        let (default_depth, default_visual) = (sym!(lib, "XDefaultDepth", unsafe extern "C" fn(Ptr, c_int) -> c_int), sym!(lib, "XDefaultVisual", unsafe extern "C" fn(Ptr, c_int) -> Ptr));
-        let create_win = sym!(lib, "XCreateSimpleWindow", unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> c_ulong);
-        let create_window = opt_sym!(lib, "XCreateWindow", unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_int, c_uint, Ptr, c_ulong, *mut XSetWindowAttributes) -> c_ulong);
-        let match_visual = opt_sym!(lib, "XMatchVisualInfo", unsafe extern "C" fn(Ptr, c_int, c_int, c_int, *mut XVisualInfo) -> c_int);
-        let create_cmap = opt_sym!(lib, "XCreateColormap", unsafe extern "C" fn(Ptr, c_ulong, Ptr, c_int) -> c_ulong);
-        let free_cmap = opt_sym!(lib, "XFreeColormap", unsafe extern "C" fn(Ptr, c_ulong) -> c_int);
-        let (select_input, map_win, create_gc, free_gc) = (sym!(lib, "XSelectInput", unsafe extern "C" fn(Ptr, c_ulong, c_long) -> c_int), sym!(lib, "XMapWindow", unsafe extern "C" fn(Ptr, c_ulong) -> c_int), sym!(lib, "XCreateGC", unsafe extern "C" fn(Ptr, c_ulong, c_ulong, Ptr) -> Ptr), sym!(lib, "XFreeGC", unsafe extern "C" fn(Ptr, Ptr) -> c_int));
-        let unmap_win = opt_sym!(lib, "XUnmapWindow", unsafe extern "C" fn(Ptr, c_ulong) -> c_int);
-        let (pending, next_event, flush) = (sym!(lib, "XPending", unsafe extern "C" fn(Ptr) -> c_int), sym!(lib, "XNextEvent", unsafe extern "C" fn(Ptr, Ptr) -> c_int), sym!(lib, "XFlush", unsafe extern "C" fn(Ptr) -> c_int));
-        let create_image = sym!(lib, "XCreateImage", unsafe extern "C" fn(Ptr, Ptr, c_uint, c_int, c_int, *mut c_char, c_uint, c_uint, c_int, c_int) -> *mut XImage);
-        let put_image = sym!(lib, "XPutImage", unsafe extern "C" fn(Ptr, c_ulong, Ptr, *mut XImage, c_int, c_int, c_int, c_int, c_uint, c_uint) -> c_int);
-        let (resize_win, destroy_win, close_dpy, connection_number) = (sym!(lib, "XResizeWindow", unsafe extern "C" fn(Ptr, c_ulong, c_uint, c_uint) -> c_int), sym!(lib, "XDestroyWindow", unsafe extern "C" fn(Ptr, c_ulong) -> c_int), sym!(lib, "XCloseDisplay", unsafe extern "C" fn(Ptr) -> c_int), sym!(lib, "XConnectionNumber", unsafe extern "C" fn(Ptr) -> c_int));
-        let move_resize_win = opt_sym!(lib, "XMoveResizeWindow", unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int);
-        let get_attrs = opt_sym!(lib, "XGetWindowAttributes", unsafe extern "C" fn(Ptr, c_ulong, *mut XWindowAttributes) -> c_int);
-        let change_attrs = opt_sym!(lib, "XChangeWindowAttributes", unsafe extern "C" fn(Ptr, c_ulong, c_ulong, *mut XSetWindowAttributes) -> c_int);
-        let rm_string = opt_sym!(lib, "XResourceManagerString", unsafe extern "C" fn(Ptr) -> *const c_char);
-        let lookup_string = opt_sym!(lib, "XLookupString", unsafe extern "C" fn(Ptr, *mut c_char, c_int, *mut c_ulong, Ptr) -> c_int);
+        if lib.is_null() {
+            return Err(WindowError::LibraryUnavailable("libX11.so.6"));
+        }
+        let (open_dpy, default_root, default_screen) = (
+            sym!(
+                lib,
+                "XOpenDisplay",
+                unsafe extern "C" fn(*const c_char) -> Ptr
+            ),
+            sym!(
+                lib,
+                "XDefaultRootWindow",
+                unsafe extern "C" fn(Ptr) -> c_ulong
+            ),
+            sym!(lib, "XDefaultScreen", unsafe extern "C" fn(Ptr) -> c_int),
+        );
+        let (default_depth, default_visual) = (
+            sym!(
+                lib,
+                "XDefaultDepth",
+                unsafe extern "C" fn(Ptr, c_int) -> c_int
+            ),
+            sym!(
+                lib,
+                "XDefaultVisual",
+                unsafe extern "C" fn(Ptr, c_int) -> Ptr
+            ),
+        );
+        let create_win = sym!(
+            lib,
+            "XCreateSimpleWindow",
+            unsafe extern "C" fn(
+                Ptr,
+                c_ulong,
+                c_int,
+                c_int,
+                c_uint,
+                c_uint,
+                c_uint,
+                c_ulong,
+                c_ulong,
+            ) -> c_ulong
+        );
+        let create_window = opt_sym!(
+            lib,
+            "XCreateWindow",
+            unsafe extern "C" fn(
+                Ptr,
+                c_ulong,
+                c_int,
+                c_int,
+                c_uint,
+                c_uint,
+                c_uint,
+                c_int,
+                c_uint,
+                Ptr,
+                c_ulong,
+                *mut XSetWindowAttributes,
+            ) -> c_ulong
+        );
+        let match_visual = opt_sym!(
+            lib,
+            "XMatchVisualInfo",
+            unsafe extern "C" fn(Ptr, c_int, c_int, c_int, *mut XVisualInfo) -> c_int
+        );
+        let create_cmap = opt_sym!(
+            lib,
+            "XCreateColormap",
+            unsafe extern "C" fn(Ptr, c_ulong, Ptr, c_int) -> c_ulong
+        );
+        let free_cmap = opt_sym!(
+            lib,
+            "XFreeColormap",
+            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
+        );
+        let (select_input, map_win, create_gc, free_gc) = (
+            sym!(
+                lib,
+                "XSelectInput",
+                unsafe extern "C" fn(Ptr, c_ulong, c_long) -> c_int
+            ),
+            sym!(
+                lib,
+                "XMapWindow",
+                unsafe extern "C" fn(Ptr, c_ulong) -> c_int
+            ),
+            sym!(
+                lib,
+                "XCreateGC",
+                unsafe extern "C" fn(Ptr, c_ulong, c_ulong, Ptr) -> Ptr
+            ),
+            sym!(lib, "XFreeGC", unsafe extern "C" fn(Ptr, Ptr) -> c_int),
+        );
+        let unmap_win = opt_sym!(
+            lib,
+            "XUnmapWindow",
+            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
+        );
+        let (pending, next_event, flush) = (
+            sym!(lib, "XPending", unsafe extern "C" fn(Ptr) -> c_int),
+            sym!(lib, "XNextEvent", unsafe extern "C" fn(Ptr, Ptr) -> c_int),
+            sym!(lib, "XFlush", unsafe extern "C" fn(Ptr) -> c_int),
+        );
+        let create_image = sym!(
+            lib,
+            "XCreateImage",
+            unsafe extern "C" fn(
+                Ptr,
+                Ptr,
+                c_uint,
+                c_int,
+                c_int,
+                *mut c_char,
+                c_uint,
+                c_uint,
+                c_int,
+                c_int,
+            ) -> *mut XImage
+        );
+        let put_image = sym!(
+            lib,
+            "XPutImage",
+            unsafe extern "C" fn(
+                Ptr,
+                c_ulong,
+                Ptr,
+                *mut XImage,
+                c_int,
+                c_int,
+                c_int,
+                c_int,
+                c_uint,
+                c_uint,
+            ) -> c_int
+        );
+        let (resize_win, destroy_win, close_dpy, connection_number) = (
+            sym!(
+                lib,
+                "XResizeWindow",
+                unsafe extern "C" fn(Ptr, c_ulong, c_uint, c_uint) -> c_int
+            ),
+            sym!(
+                lib,
+                "XDestroyWindow",
+                unsafe extern "C" fn(Ptr, c_ulong) -> c_int
+            ),
+            sym!(lib, "XCloseDisplay", unsafe extern "C" fn(Ptr) -> c_int),
+            sym!(lib, "XConnectionNumber", unsafe extern "C" fn(Ptr) -> c_int),
+        );
+        let move_resize_win = opt_sym!(
+            lib,
+            "XMoveResizeWindow",
+            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int
+        );
+        let get_attrs = opt_sym!(
+            lib,
+            "XGetWindowAttributes",
+            unsafe extern "C" fn(Ptr, c_ulong, *mut XWindowAttributes) -> c_int
+        );
+        let change_attrs = opt_sym!(
+            lib,
+            "XChangeWindowAttributes",
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong, *mut XSetWindowAttributes) -> c_int
+        );
+        let rm_string = opt_sym!(
+            lib,
+            "XResourceManagerString",
+            unsafe extern "C" fn(Ptr) -> *const c_char
+        );
+        let lookup_string = opt_sym!(
+            lib,
+            "XLookupString",
+            unsafe extern "C" fn(Ptr, *mut c_char, c_int, *mut c_ulong, Ptr) -> c_int
+        );
         let utf8_lookup_string = opt_sym!(lib, "Xutf8LookupString", Xutf8LookupStringFn);
-        let filter_event = opt_sym!(lib, "XFilterEvent", unsafe extern "C" fn(Ptr, c_ulong) -> c_int);
+        let filter_event = opt_sym!(
+            lib,
+            "XFilterEvent",
+            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
+        );
         let set_ic_focus = opt_sym!(lib, "XSetICFocus", unsafe extern "C" fn(Ptr));
         let unset_ic_focus = opt_sym!(lib, "XUnsetICFocus", unsafe extern "C" fn(Ptr));
         let destroy_ic = opt_sym!(lib, "XDestroyIC", unsafe extern "C" fn(Ptr));
         let close_im = opt_sym!(lib, "XCloseIM", unsafe extern "C" fn(Ptr) -> c_int);
         let set_ic_values = opt_sym!(lib, "XSetICValues", XSetIcValuesFn);
         let va_create_nested_list = opt_sym!(lib, "XVaCreateNestedList", XVaCreateNestedListFn);
-        let set_wm_normal_hints = opt_sym!(lib, "XSetWMNormalHints", unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints));
-        let get_wm_normal_hints = opt_sym!(lib, "XGetWMNormalHints", unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int);
-        let set_input_focus = opt_sym!(lib, "XSetInputFocus", unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int);
-        let set_error_handler = opt_sym!(lib, "XSetErrorHandler", unsafe extern "C" fn(XErrorHandler) -> XErrorHandler);
+        let set_wm_normal_hints = opt_sym!(
+            lib,
+            "XSetWMNormalHints",
+            unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints)
+        );
+        let get_wm_normal_hints = opt_sym!(
+            lib,
+            "XGetWMNormalHints",
+            unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int
+        );
+        let set_input_focus = opt_sym!(
+            lib,
+            "XSetInputFocus",
+            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int
+        );
+        let set_error_handler = opt_sym!(
+            lib,
+            "XSetErrorHandler",
+            unsafe extern "C" fn(XErrorHandler) -> XErrorHandler
+        );
         let sync = opt_sym!(lib, "XSync", unsafe extern "C" fn(Ptr, c_int) -> c_int);
-        let intern_atom = opt_sym!(lib, "XInternAtom", unsafe extern "C" fn(Ptr, *const c_char, c_int) -> c_ulong);
-        let set_sel_owner = opt_sym!(lib, "XSetSelectionOwner", unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong) -> c_int);
-        let get_sel_owner = opt_sym!(lib, "XGetSelectionOwner", unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong);
-        let convert_sel = opt_sym!(lib, "XConvertSelection", unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int);
-        let change_prop = opt_sym!(lib, "XChangeProperty", unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong, c_int, c_int, *const u8, c_int) -> c_int);
-        let delete_prop = opt_sym!(lib, "XDeleteProperty", unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int);
+        let intern_atom = opt_sym!(
+            lib,
+            "XInternAtom",
+            unsafe extern "C" fn(Ptr, *const c_char, c_int) -> c_ulong
+        );
+        let set_sel_owner = opt_sym!(
+            lib,
+            "XSetSelectionOwner",
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong) -> c_int
+        );
+        let get_sel_owner = opt_sym!(
+            lib,
+            "XGetSelectionOwner",
+            unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong
+        );
+        let convert_sel = opt_sym!(
+            lib,
+            "XConvertSelection",
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int
+        );
+        let change_prop = opt_sym!(
+            lib,
+            "XChangeProperty",
+            unsafe extern "C" fn(
+                Ptr,
+                c_ulong,
+                c_ulong,
+                c_ulong,
+                c_int,
+                c_int,
+                *const u8,
+                c_int,
+            ) -> c_int
+        );
+        let delete_prop = opt_sym!(
+            lib,
+            "XDeleteProperty",
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int
+        );
         let get_win_prop = opt_sym!(lib, "XGetWindowProperty", XGetWindowPropertyFn);
         let xfree = opt_sym!(lib, "XFree", unsafe extern "C" fn(Ptr) -> c_int);
-        let send_event = opt_sym!(lib, "XSendEvent", unsafe extern "C" fn(Ptr, c_ulong, c_int, c_long, Ptr) -> c_int);
-        let check_typed_win_event = opt_sym!(lib, "XCheckTypedWindowEvent", unsafe extern "C" fn(Ptr, c_ulong, c_int, Ptr) -> c_int);
-        let keysym_to_keycode = opt_sym!(lib, "XKeysymToKeycode", unsafe extern "C" fn(Ptr, c_ulong) -> u8);
-        let translate_coords = opt_sym!(lib, "XTranslateCoordinates", unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_int, c_int, *mut c_int, *mut c_int, *mut c_ulong) -> c_int);
-        let create_font_cursor = opt_sym!(lib, "XCreateFontCursor", unsafe extern "C" fn(Ptr, c_uint) -> c_ulong);
-        let define_cursor = opt_sym!(lib, "XDefineCursor", unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int);
-        let undefine_cursor = opt_sym!(lib, "XUndefineCursor", unsafe extern "C" fn(Ptr, c_ulong) -> c_int);
-        let free_cursor = opt_sym!(lib, "XFreeCursor", unsafe extern "C" fn(Ptr, c_ulong) -> c_int);
-        let ungrab_pointer = opt_sym!(lib, "XUngrabPointer", unsafe extern "C" fn(Ptr, c_ulong) -> c_int);
+        let send_event = opt_sym!(
+            lib,
+            "XSendEvent",
+            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_long, Ptr) -> c_int
+        );
+        let check_typed_win_event = opt_sym!(
+            lib,
+            "XCheckTypedWindowEvent",
+            unsafe extern "C" fn(Ptr, c_ulong, c_int, Ptr) -> c_int
+        );
+        let keysym_to_keycode = opt_sym!(
+            lib,
+            "XKeysymToKeycode",
+            unsafe extern "C" fn(Ptr, c_ulong) -> u8
+        );
+        let translate_coords = opt_sym!(
+            lib,
+            "XTranslateCoordinates",
+            unsafe extern "C" fn(
+                Ptr,
+                c_ulong,
+                c_ulong,
+                c_int,
+                c_int,
+                *mut c_int,
+                *mut c_int,
+                *mut c_ulong,
+            ) -> c_int
+        );
+        let create_font_cursor = opt_sym!(
+            lib,
+            "XCreateFontCursor",
+            unsafe extern "C" fn(Ptr, c_uint) -> c_ulong
+        );
+        let define_cursor = opt_sym!(
+            lib,
+            "XDefineCursor",
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int
+        );
+        let undefine_cursor = opt_sym!(
+            lib,
+            "XUndefineCursor",
+            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
+        );
+        let free_cursor = opt_sym!(
+            lib,
+            "XFreeCursor",
+            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
+        );
+        let ungrab_pointer = opt_sym!(
+            lib,
+            "XUngrabPointer",
+            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
+        );
 
         let dpy = unsafe { open_dpy(null()) };
-        if dpy.is_null() { unsafe { dlclose(lib) }; return Err(WindowError::DisplayOpenFailed); }
+        if dpy.is_null() {
+            unsafe { dlclose(lib) };
+            return Err(WindowError::DisplayOpenFailed);
+        }
         let screen = unsafe { default_screen(dpy) };
-        let (mut depth, mut visual, mut colormap) = (c_uint::try_from(unsafe { default_depth(dpy, screen) }).unwrap_or(24), unsafe { default_visual(dpy, screen) }, 0 as c_ulong);
-        let scale = rm_string.map_or(1.0, |f| parse_xft_dpi(unsafe { f(dpy) }));
+        let (mut depth, mut visual, mut colormap) = (
+            c_uint::try_from(unsafe { default_depth(dpy, screen) }).unwrap_or(24),
+            unsafe { default_visual(dpy, screen) },
+            0 as c_ulong,
+        );
+        let parent = c_ulong::from(parent_xid);
+        let os_dpi = if parent != 0 {
+            1.0
+        } else {
+            rm_string.map_or(1.0, |f| parse_xft_dpi(unsafe { f(dpy) }))
+        };
+        let scale = os_dpi;
         let root_win = unsafe { default_root(dpy) };
         let refresh_hz = query_xrandr_refresh_hz(dpy, root_win);
-        let intern = |name: &[u8]| intern_atom.map_or(0, |f| unsafe { f(dpy, name.as_ptr().cast(), 0) });
-        let (atom_clipboard, atom_utf8, atom_text_plain_utf8, atom_incr, atom_targets, atom_atom, atom_prop, atom_rm) = (
-            intern(b"CLIPBOARD\0"), intern(b"UTF8_STRING\0"), intern(b"text/plain;charset=utf-8\0"), intern(b"INCR\0"),
-            intern(b"TARGETS\0"), intern(b"ATOM\0"), intern(b"MORF_CLIPBOARD\0"), intern(b"RESOURCE_MANAGER\0"),
+        let intern =
+            |name: &[u8]| intern_atom.map_or(0, |f| unsafe { f(dpy, name.as_ptr().cast(), 0) });
+        let (
+            atom_clipboard,
+            atom_utf8,
+            atom_text_plain_utf8,
+            atom_incr,
+            atom_targets,
+            atom_atom,
+            atom_prop,
+            atom_rm,
+        ) = (
+            intern(b"CLIPBOARD\0"),
+            intern(b"UTF8_STRING\0"),
+            intern(b"text/plain;charset=utf-8\0"),
+            intern(b"INCR\0"),
+            intern(b"TARGETS\0"),
+            intern(b"ATOM\0"),
+            intern(b"MORF_CLIPBOARD\0"),
+            intern(b"RESOURCE_MANAGER\0"),
         );
         let (atom_workarea, atom_net_wm_name, atom_wm_protocols, atom_wm_delete) = (
-            intern(b"_NET_WORKAREA\0"), intern(b"_NET_WM_NAME\0"), intern(b"WM_PROTOCOLS\0"), intern(b"WM_DELETE_WINDOW\0"),
+            intern(b"_NET_WORKAREA\0"),
+            intern(b"_NET_WM_NAME\0"),
+            intern(b"WM_PROTOCOLS\0"),
+            intern(b"WM_DELETE_WINDOW\0"),
         );
-        let (atom_strut_partial, atom_strut) = (intern(b"_NET_WM_STRUT_PARTIAL\0"), intern(b"_NET_WM_STRUT\0"));
+        let (atom_strut_partial, atom_strut) = (
+            intern(b"_NET_WM_STRUT_PARTIAL\0"),
+            intern(b"_NET_WM_STRUT\0"),
+        );
         let xdnd = [
-            intern(b"XdndAware\0"), intern(b"XdndEnter\0"), intern(b"XdndPosition\0"), intern(b"XdndLeave\0"), intern(b"XdndDrop\0"),
-            intern(b"XdndStatus\0"), intern(b"XdndFinished\0"), intern(b"XdndSelection\0"), intern(b"XdndActionCopy\0"), intern(b"text/uri-list\0"),
+            intern(b"XdndAware\0"),
+            intern(b"XdndEnter\0"),
+            intern(b"XdndPosition\0"),
+            intern(b"XdndLeave\0"),
+            intern(b"XdndDrop\0"),
+            intern(b"XdndStatus\0"),
+            intern(b"XdndFinished\0"),
+            intern(b"XdndSelection\0"),
+            intern(b"XdndActionCopy\0"),
+            intern(b"text/uri-list\0"),
         ];
-        let parent = c_ulong::from(parent_xid);
-        let (mut dock_options, mut dock_reserved, mut dock_monitor_rect, mut dock_root_size) = (None, false, (0, 0, w, h), (w, h));
-        let mut dock_struts: Option<([u32; 12], [u32; 4])> = None;
-        if parent == 0 && let Some(opts) = dock {
-            let clamped = crate::shell::DockOptions::new(opts.edge, opts.thickness_px, opts.output.clone());
+        let (mut dock_options, mut dock_reserved, mut dock_monitor_rect, mut dock_root_size) =
+            (None, false, (0, 0, w, h), (w, h));
+        let mut dock_struts: Option<([u32; 12], Option<[u32; 4]>)> = None;
+        if parent == 0
+            && let Some(opts) = dock
+        {
+            let mut clamped =
+                crate::shell::DockOptions::new(opts.edge, opts.thickness_px, opts.output.clone());
+            clamped.namespace = opts.namespace.clone();
             if let Some(ga) = get_attrs {
                 let mut rattrs: XWindowAttributes = unsafe { std::mem::zeroed() };
-                if unsafe { ga(dpy, root_win, &mut rattrs) } != 0 && rattrs.width > 0 && rattrs.height > 0 {
+                if unsafe { ga(dpy, root_win, &mut rattrs) } != 0
+                    && rattrs.width > 0
+                    && rattrs.height > 0
+                {
                     dock_root_size = (rattrs.width as u32, rattrs.height as u32);
                 }
             }
             let monitors = query_xrandr_monitors(dpy, root_win);
-            dock_monitor_rect = clamped.output.as_deref()
+            let monitor_rects: Vec<(i32, i32, u32, u32)> =
+                monitors.iter().map(|m| m.rect).collect();
+            dock_monitor_rect = clamped
+                .output
+                .as_deref()
                 .and_then(|name| monitors.iter().find(|m| m.name == name))
                 .or_else(|| monitors.iter().find(|m| m.primary))
                 .or_else(|| monitors.first())
                 .map_or((0, 0, dock_root_size.0, dock_root_size.1), |m| m.rect);
-            match super::dock::x11_dock_geometry_and_strut(clamped.edge, clamped.thickness_px, dock_monitor_rect, dock_root_size, true) {
-                Ok(((px, py, pw, ph), partial, strut)) => { pos = (px, py); w = pw; h = ph; dock_reserved = true; dock_struts = Some((partial, strut)); }
-                Err(_) => { let (px, py, pw, ph) = super::dock::x11_fallback_dock_rect(clamped.edge, clamped.thickness_px, dock_monitor_rect); pos = (px, py); w = pw; h = ph; }
+            let wm_supports_strut = wm_supports_atom(
+                dpy,
+                root_win,
+                get_win_prop,
+                xfree,
+                intern(b"_NET_SUPPORTED\0"),
+                atom_strut_partial,
+            );
+            if wm_supports_strut
+                && let Ok(((px, py, pw, ph), partial, legacy_strut)) =
+                    super::dock::x11_dock_geometry_and_strut(
+                        clamped.edge,
+                        clamped.thickness_px,
+                        scale,
+                        dock_monitor_rect,
+                        &monitor_rects,
+                        dock_root_size,
+                        true,
+                    )
+            {
+                pos = (px, py);
+                w = pw;
+                h = ph;
+                dock_reserved = true;
+                dock_struts = Some((partial, legacy_strut));
+            } else {
+                let (px, py, pw, ph) = super::dock::x11_fallback_dock_rect(
+                    clamped.edge,
+                    clamped.thickness_px,
+                    scale,
+                    dock_monitor_rect,
+                );
+                pos = (px, py);
+                w = pw;
+                h = ph;
             }
             dock_options = Some(clamped);
         }
         let root = if parent != 0 {
             if let Some(ga) = get_attrs {
                 let mut attrs: XWindowAttributes = unsafe { std::mem::zeroed() };
-                if unsafe { ga(dpy, parent, &mut attrs) } != 0 && attrs.width > 0 && attrs.height > 0 { (w, h) = (attrs.width as u32, attrs.height as u32); }
+                if unsafe { ga(dpy, parent, &mut attrs) } != 0
+                    && attrs.width > 0
+                    && attrs.height > 0
+                {
+                    (w, h) = (attrs.width as u32, attrs.height as u32);
+                }
             }
             parent
-        } else { root_win };
+        } else {
+            root_win
+        };
         let cm_name = format!("_NET_WM_CM_S{screen}\0");
         let cm_atom = intern(cm_name.as_bytes());
-        let has_cm = cm_atom != 0 && get_sel_owner.is_some_and(|gso| unsafe { gso(dpy, cm_atom) } != 0);
+        let has_cm =
+            cm_atom != 0 && get_sel_owner.is_some_and(|gso| unsafe { gso(dpy, cm_atom) } != 0);
         let want_argb32 = parent == 0 && (argb32 || has_cm);
-        let win = if want_argb32 && let (Some(cw), Some(mv), Some(cc)) = (create_window, match_visual, create_cmap) {
+        let win = if want_argb32
+            && let (Some(cw), Some(mv), Some(cc)) = (create_window, match_visual, create_cmap)
+        {
             let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
             if unsafe { mv(dpy, screen, 32, 4, &mut vi) } != 0 && !vi.visual.is_null() {
                 colormap = unsafe { cc(dpy, root_win, vi.visual, 0) };
                 (depth, visual) = (32, vi.visual);
                 let mut swa: XSetWindowAttributes = unsafe { std::mem::zeroed() };
-                (swa.colormap, swa.border_pixel, swa.bg_pixel, swa.bit_gravity) = (colormap, 0, 0, 1);
-                unsafe { cw(dpy, root, pos.0, pos.1, w, h, 0, 32, 1, visual, 0x201A, &mut swa) }
-            } else { unsafe { create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) } }
-        } else { unsafe { create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) } };
+                (
+                    swa.colormap,
+                    swa.border_pixel,
+                    swa.bg_pixel,
+                    swa.bit_gravity,
+                ) = (colormap, 0, 0, 1);
+                unsafe {
+                    cw(
+                        dpy, root, pos.0, pos.1, w, h, 0, 32, 1, visual, 0x201A, &mut swa,
+                    )
+                }
+            } else {
+                unsafe { create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
+            }
+        } else {
+            unsafe { create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
+        };
         if win == 0 {
-            if colormap != 0 && let Some(fc) = free_cmap { unsafe { fc(dpy, colormap) }; }
-            unsafe { close_dpy(dpy); dlclose(lib) };
+            if colormap != 0
+                && let Some(fc) = free_cmap
+            {
+                unsafe { fc(dpy, colormap) };
+            }
+            unsafe {
+                close_dpy(dpy);
+                dlclose(lib)
+            };
             return Err(WindowError::WindowCreateFailed);
         }
-        if colormap == 0 && let Some(ca) = change_attrs {
+        if colormap == 0
+            && let Some(ca) = change_attrs
+        {
             let mut swa: XSetWindowAttributes = unsafe { std::mem::zeroed() };
             swa.bit_gravity = 1;
             unsafe { ca(dpy, win, 0x10, &mut swa) };
         }
-        if xdnd[0] != 0 && let Some(cp) = change_prop {
+        if xdnd[0] != 0
+            && let Some(cp) = change_prop
+        {
             let ver: c_ulong = 5;
-            unsafe { cp(dpy, win, xdnd[0], if atom_atom != 0 { atom_atom } else { 4 }, 32, 0, (&ver as *const c_ulong).cast(), 1) };
+            unsafe {
+                cp(
+                    dpy,
+                    win,
+                    xdnd[0],
+                    if atom_atom != 0 { atom_atom } else { 4 },
+                    32,
+                    0,
+                    (&ver as *const c_ulong).cast(),
+                    1,
+                )
+            };
         }
-        if parent == 0 && atom_wm_protocols != 0 && atom_wm_delete != 0 && let Some(cp) = change_prop {
-            unsafe { cp(dpy, win, atom_wm_protocols, if atom_atom != 0 { atom_atom } else { 4 }, 32, 0, (&atom_wm_delete as *const c_ulong).cast(), 1) };
+        if parent == 0
+            && atom_wm_protocols != 0
+            && atom_wm_delete != 0
+            && let Some(cp) = change_prop
+        {
+            unsafe {
+                cp(
+                    dpy,
+                    win,
+                    atom_wm_protocols,
+                    if atom_atom != 0 { atom_atom } else { 4 },
+                    32,
+                    0,
+                    (&atom_wm_delete as *const c_ulong).cast(),
+                    1,
+                )
+            };
         }
         if parent == 0 && dock_options.is_some() {
             let atom_ty = if atom_atom != 0 { atom_atom } else { 4 };
             if let Some(cp) = change_prop {
                 let motif = intern(b"_MOTIF_WM_HINTS\0");
-                if motif != 0 { let hints: [c_ulong; 5] = [2, 0, 0, 0, 0]; unsafe { cp(dpy, win, motif, motif, 32, 0, hints.as_ptr().cast(), 5) }; }
-                let (wm_state, above) = (intern(b"_NET_WM_STATE\0"), intern(b"_NET_WM_STATE_ABOVE\0"));
+                if motif != 0 {
+                    let hints: [c_ulong; 5] = [2, 0, 0, 0, 0];
+                    unsafe { cp(dpy, win, motif, motif, 32, 0, hints.as_ptr().cast(), 5) };
+                }
+                let (wm_state, above) =
+                    (intern(b"_NET_WM_STATE\0"), intern(b"_NET_WM_STATE_ABOVE\0"));
                 if dock_reserved {
-                    let (wtype, dock_ty) = (intern(b"_NET_WM_WINDOW_TYPE\0"), intern(b"_NET_WM_WINDOW_TYPE_DOCK\0"));
-                    if wtype != 0 && dock_ty != 0 { unsafe { cp(dpy, win, wtype, atom_ty, 32, 0, (&dock_ty as *const c_ulong).cast(), 1) }; }
-                    let sticky = intern(b"_NET_WM_STATE_STICKY\0");
-                    if wm_state != 0 && sticky != 0 && above != 0 { let st: [c_ulong; 2] = [sticky, above]; unsafe { cp(dpy, win, wm_state, atom_ty, 32, 0, st.as_ptr().cast(), 2) }; }
-                    if let Some((partial, strut)) = dock_struts {
-                        let (p32, s32) = (partial.map(c_ulong::from), strut.map(c_ulong::from));
-                        if atom_strut_partial != 0 { unsafe { cp(dpy, win, atom_strut_partial, 6, 32, 0, p32.as_ptr().cast(), 12) }; }
-                        if atom_strut != 0 { unsafe { cp(dpy, win, atom_strut, 6, 32, 0, s32.as_ptr().cast(), 4) }; }
+                    let (wtype, dock_ty) = (
+                        intern(b"_NET_WM_WINDOW_TYPE\0"),
+                        intern(b"_NET_WM_WINDOW_TYPE_DOCK\0"),
+                    );
+                    if wtype != 0 && dock_ty != 0 {
+                        unsafe {
+                            cp(
+                                dpy,
+                                win,
+                                wtype,
+                                atom_ty,
+                                32,
+                                0,
+                                (&dock_ty as *const c_ulong).cast(),
+                                1,
+                            )
+                        };
                     }
-                } else if wm_state != 0 && above != 0 {
-                    unsafe { cp(dpy, win, wm_state, atom_ty, 32, 0, (&above as *const c_ulong).cast(), 1) };
+                    let sticky = intern(b"_NET_WM_STATE_STICKY\0");
+                    if wm_state != 0 && sticky != 0 && above != 0 {
+                        let st: [c_ulong; 2] = [sticky, above];
+                        unsafe { cp(dpy, win, wm_state, atom_ty, 32, 0, st.as_ptr().cast(), 2) };
+                    }
+                    if let Some((partial, legacy_strut)) = dock_struts {
+                        let p32 = partial.map(c_ulong::from);
+                        if atom_strut_partial != 0 {
+                            unsafe {
+                                cp(
+                                    dpy,
+                                    win,
+                                    atom_strut_partial,
+                                    6,
+                                    32,
+                                    0,
+                                    p32.as_ptr().cast(),
+                                    12,
+                                )
+                            };
+                        }
+                        if atom_strut != 0 {
+                            if let Some(strut) = legacy_strut {
+                                let s32 = strut.map(c_ulong::from);
+                                unsafe {
+                                    cp(dpy, win, atom_strut, 6, 32, 0, s32.as_ptr().cast(), 4)
+                                };
+                            } else if let Some(dp) = delete_prop {
+                                unsafe { dp(dpy, win, atom_strut) };
+                            }
+                        }
+                    }
+                } else {
+                    let (wtype, util_ty) = (
+                        intern(b"_NET_WM_WINDOW_TYPE\0"),
+                        intern(b"_NET_WM_WINDOW_TYPE_UTILITY\0"),
+                    );
+                    if wtype != 0 && util_ty != 0 {
+                        unsafe {
+                            cp(
+                                dpy,
+                                win,
+                                wtype,
+                                atom_ty,
+                                32,
+                                0,
+                                (&util_ty as *const c_ulong).cast(),
+                                1,
+                            )
+                        };
+                    }
+                    if wm_state != 0 && above != 0 {
+                        unsafe {
+                            cp(
+                                dpy,
+                                win,
+                                wm_state,
+                                atom_ty,
+                                32,
+                                0,
+                                (&above as *const c_ulong).cast(),
+                                1,
+                            )
+                        };
+                    }
+                    set_fallback_position_hints(
+                        dpy,
+                        win,
+                        set_wm_normal_hints,
+                        (pos.0, pos.1, w, h),
+                    );
                 }
             }
-            if let Some(mrw) = move_resize_win { unsafe { mrw(dpy, win, pos.0, pos.1, w, h) }; }
+            if let Some(mrw) = move_resize_win {
+                unsafe { mrw(dpy, win, pos.0, pos.1, w, h) };
+            }
         }
         let gc = unsafe { create_gc(dpy, win, 0, null_mut()) };
         if gc.is_null() {
             unsafe { destroy_win(dpy, win) };
-            if colormap != 0 && let Some(fc) = free_cmap { unsafe { fc(dpy, colormap) }; }
-            unsafe { close_dpy(dpy); dlclose(lib) };
+            if colormap != 0
+                && let Some(fc) = free_cmap
+            {
+                unsafe { fc(dpy, colormap) };
+            }
+            unsafe {
+                close_dpy(dpy);
+                dlclose(lib)
+            };
             return Err(WindowError::WindowCreateFailed);
         }
         unsafe {
             select_input(dpy, win, 0x0062_807F);
-            if parent != 0 { select_input(dpy, parent, 0x0002_0000); }
-            if root_win != 0 && root_win != win && root_win != parent { select_input(dpy, root_win, 0x0040_0000); }
-            map_win(dpy, win); flush(dpy);
+            if parent != 0 {
+                select_input(dpy, parent, 0x0002_0000);
+            }
+            if parent == 0 && root_win != 0 && root_win != win {
+                select_input(dpy, root_win, 0x0040_0000);
+            }
+            map_win(dpy, win);
+            flush(dpy);
         }
         let shm_fns = XShmFns::load(dpy);
         let ime_state = Box::into_raw(Box::new(X11ImeState::new()));
         let (xim, xic) = Self::init_xim(lib, dpy, win, xfree, ime_state);
         Ok(Self {
-            lib, dpy, screen, win, parent, root_win, gc, visual, depth, colormap, scale, refresh_hz, cur_w: w, cur_h: h,
-            wake: Arc::new(WakeFd::new()), bgra: Vec::new(), clipboard: None,
-            atom_clipboard, atom_utf8, atom_text_plain_utf8, atom_incr, atom_targets, atom_atom, atom_prop, atom_rm,
-            atom_workarea, atom_net_wm_name, atom_wm_protocols, atom_wm_delete,
-            atom_strut_partial, atom_strut, dock_options, dock_reserved, granted_backdrop: crate::Backdrop::Opaque,
-            dock_monitor_rect, dock_root_size, pending_dock_resize: None,
-            xdnd, xdnd_src: 0, xdnd_has_uri: false, file_drops: Vec::new(), cur_cursor: 0, last_cursor: None,
-            last_input_time: 0, last_press: None, x11rb_conn: None, outbound_drag: None, disconnected: false, close_pending: false,
+            lib,
+            dpy,
+            screen,
+            win,
+            parent,
+            root_win,
+            gc,
+            visual,
+            depth,
+            colormap,
+            scale,
+            os_dpi,
+            host_override: None,
+            refresh_hz,
+            cur_w: w,
+            cur_h: h,
+            wake: Arc::new(WakeFd::new()),
+            bgra: Vec::new(),
+            clipboard: None,
+            atom_clipboard,
+            atom_utf8,
+            atom_text_plain_utf8,
+            atom_incr,
+            atom_targets,
+            atom_atom,
+            atom_prop,
+            atom_rm,
+            atom_workarea,
+            atom_net_wm_name,
+            atom_wm_protocols,
+            atom_wm_delete,
+            atom_strut_partial,
+            atom_strut,
+            dock_options,
+            dock_reserved,
+            granted_backdrop: crate::Backdrop::Opaque,
+            dock_monitor_rect,
+            dock_root_size,
+            pending_dock_resize: None,
+            xdnd,
+            xdnd_src: 0,
+            xdnd_has_uri: false,
+            file_drops: Vec::new(),
+            cur_cursor: 0,
+            last_cursor: None,
+            last_input_time: 0,
+            last_press: None,
+            x11rb_conn: None,
+            outbound_drag: None,
+            disconnected: false,
+            close_pending: false,
             keys: crate::keys::KeyGate::default(),
-            shm_fns, shm_buf: None, shm_disabled: false,
-            xim, xic, ime_state,
-            pending, next_event, create_image, put_image, flush, resize_win, move_resize_win, map_win, unmap_win, free_gc, destroy_win, close_dpy, connection_number, get_attrs,
-            lookup_string, utf8_lookup_string, filter_event, set_ic_focus, unset_ic_focus, destroy_ic, close_im,
-            set_ic_values, va_create_nested_list, set_wm_normal_hints, get_wm_normal_hints,
-            set_input_focus, set_error_handler, sync, set_sel_owner, get_sel_owner, convert_sel, change_prop, delete_prop,
-            get_win_prop, xfree, send_event, check_typed_win_event, keysym_to_keycode, rm_string, translate_coords,
-            create_font_cursor, define_cursor, undefine_cursor, free_cursor, ungrab_pointer,
+            shm_fns,
+            shm_buf: None,
+            shm_disabled: false,
+            xim,
+            xic,
+            ime_state,
+            pending,
+            next_event,
+            create_image,
+            put_image,
+            flush,
+            resize_win,
+            move_resize_win,
+            map_win,
+            unmap_win,
+            free_gc,
+            destroy_win,
+            close_dpy,
+            connection_number,
+            get_attrs,
+            lookup_string,
+            utf8_lookup_string,
+            filter_event,
+            set_ic_focus,
+            unset_ic_focus,
+            destroy_ic,
+            close_im,
+            set_ic_values,
+            va_create_nested_list,
+            set_wm_normal_hints,
+            get_wm_normal_hints,
+            set_input_focus,
+            set_error_handler,
+            sync,
+            set_sel_owner,
+            get_sel_owner,
+            convert_sel,
+            change_prop,
+            delete_prop,
+            get_win_prop,
+            xfree,
+            send_event,
+            check_typed_win_event,
+            keysym_to_keycode,
+            rm_string,
+            translate_coords,
+            create_font_cursor,
+            define_cursor,
+            undefine_cursor,
+            free_cursor,
+            ungrab_pointer,
         })
     }
 
     fn intern(&self, name: &[u8]) -> c_ulong {
-        let f = opt_sym!(self.lib, "XInternAtom", unsafe extern "C" fn(Ptr, *const c_char, c_int) -> c_ulong);
+        let f = opt_sym!(
+            self.lib,
+            "XInternAtom",
+            unsafe extern "C" fn(Ptr, *const c_char, c_int) -> c_ulong
+        );
         f.map_or(0, |ia| unsafe { ia(self.dpy, name.as_ptr().cast(), 0) })
     }
     fn top_level_ancestor(&self) -> c_ulong {
-        let mut cur = if self.parent != 0 { self.parent } else { self.win };
-        let Some(qt) = opt_sym!(self.lib, "XQueryTree", unsafe extern "C" fn(Ptr, c_ulong, *mut c_ulong, *mut c_ulong, *mut *mut c_ulong, *mut c_uint) -> c_int) else { return cur; };
+        let mut cur = if self.parent != 0 {
+            self.parent
+        } else {
+            self.win
+        };
+        let Some(qt) = opt_sym!(
+            self.lib,
+            "XQueryTree",
+            unsafe extern "C" fn(
+                Ptr,
+                c_ulong,
+                *mut c_ulong,
+                *mut c_ulong,
+                *mut *mut c_ulong,
+                *mut c_uint,
+            ) -> c_int
+        ) else {
+            return cur;
+        };
         for _ in 0..32 {
             let (mut r, mut p, mut ch, mut n) = (0, 0, null_mut(), 0);
-            if unsafe { qt(self.dpy, cur, &mut r, &mut p, &mut ch, &mut n) } == 0 { break; }
-            if !ch.is_null() && let Some(xf) = self.xfree { unsafe { xf(ch.cast()) }; }
-            if p == 0 || p == r { break; }
+            if unsafe { qt(self.dpy, cur, &mut r, &mut p, &mut ch, &mut n) } == 0 {
+                break;
+            }
+            if !ch.is_null()
+                && let Some(xf) = self.xfree
+            {
+                unsafe { xf(ch.cast()) };
+            }
+            if p == 0 || p == r {
+                break;
+            }
             cur = p;
         }
         cur
@@ -807,83 +2308,246 @@ impl X11Window {
     pub(super) fn window_caps(&self) -> crate::WindowCaps {
         let cm_name = format!("_NET_WM_CM_S{}\0", self.screen);
         let cm_atom = self.intern(cm_name.as_bytes());
-        let has_cm = cm_atom != 0 && self.get_sel_owner.is_some_and(|gso| unsafe { gso(self.dpy, cm_atom) } != 0);
-        let has_argb = has_cm && opt_sym!(self.lib, "XMatchVisualInfo", unsafe extern "C" fn(Ptr, c_int, c_int, c_int, *mut XVisualInfo) -> c_int)
-            .is_some_and(|mv| { let mut vi: XVisualInfo = unsafe { std::mem::zeroed() }; unsafe { mv(self.dpy, self.screen, 32, 4, &mut vi) != 0 } });
+        let has_cm = cm_atom != 0
+            && self
+                .get_sel_owner
+                .is_some_and(|gso| unsafe { gso(self.dpy, cm_atom) } != 0);
+        let has_argb = has_cm
+            && opt_sym!(
+                self.lib,
+                "XMatchVisualInfo",
+                unsafe extern "C" fn(Ptr, c_int, c_int, c_int, *mut XVisualInfo) -> c_int
+            )
+            .is_some_and(|mv| {
+                let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
+                unsafe { mv(self.dpy, self.screen, 32, 4, &mut vi) != 0 }
+            });
         let mut has_blur = false;
         if has_argb && let (Some(gwp), Some(xf)) = (self.get_win_prop, self.xfree) {
-            let (sup, blur) = (self.intern(b"_NET_SUPPORTED\0"), self.intern(b"_KDE_NET_WM_BLUR_BEHIND_REGION\0"));
+            let (sup, blur) = (
+                self.intern(b"_NET_SUPPORTED\0"),
+                self.intern(b"_KDE_NET_WM_BLUR_BEHIND_REGION\0"),
+            );
             if sup != 0 && blur != 0 {
                 let (mut ty, mut fmt, mut n, mut after, mut prop) = (0, 0, 0, 0, null_mut());
-                if unsafe { gwp(self.dpy, self.root_win, sup, 0, 1024, 0, 4, &mut ty, &mut fmt, &mut n, &mut after, &mut prop) } == 0 && !prop.is_null() {
-                    if fmt == 32 && n > 0 { has_blur = unsafe { std::slice::from_raw_parts(prop.cast::<c_ulong>(), n as usize) }.contains(&blur); }
+                if unsafe {
+                    gwp(
+                        self.dpy,
+                        self.root_win,
+                        sup,
+                        0,
+                        1024,
+                        0,
+                        4,
+                        &mut ty,
+                        &mut fmt,
+                        &mut n,
+                        &mut after,
+                        &mut prop,
+                    )
+                } == 0
+                    && !prop.is_null()
+                {
+                    if fmt == 32 && n > 0 {
+                        has_blur = unsafe {
+                            std::slice::from_raw_parts(prop.cast::<c_ulong>(), n as usize)
+                        }
+                        .contains(&blur);
+                    }
                     unsafe { xf(prop.cast()) };
                 }
             }
         }
-        crate::WindowCaps { windows: true, transient: true, positioning: true, backdrop: x11_backdrop_cap(has_argb, has_blur) }
+        crate::WindowCaps {
+            windows: true,
+            transient: true,
+            positioning: true,
+            backdrop: x11_backdrop_cap(has_argb, has_blur),
+        }
     }
     pub(super) fn set_visible(&mut self, visible: bool) {
-        if visible { unsafe { (self.map_win)(self.dpy, self.win); (self.flush)(self.dpy); } }
-        else if let Some(um) = self.unmap_win { unsafe { um(self.dpy, self.win); (self.flush)(self.dpy); } }
+        if visible {
+            unsafe {
+                (self.map_win)(self.dpy, self.win);
+                (self.flush)(self.dpy);
+            }
+        } else if let Some(um) = self.unmap_win {
+            unsafe {
+                um(self.dpy, self.win);
+                (self.flush)(self.dpy);
+            }
+        }
     }
     pub(super) fn focus(&mut self, intent: &crate::UserIntent) -> bool {
         let active = self.intern(b"_NET_ACTIVE_WINDOW\0");
         let user_time = self.intern(b"_NET_WM_USER_TIME\0");
-        if user_time != 0 && intent.time_ms() != 0 && let Some(cp) = self.change_prop {
+        if user_time != 0
+            && intent.time_ms() != 0
+            && let Some(cp) = self.change_prop
+        {
             let t = c_ulong::from(intent.time_ms());
-            unsafe { cp(self.dpy, self.win, user_time, 6, 32, 0, (&t as *const c_ulong).cast(), 1) };
+            unsafe {
+                cp(
+                    self.dpy,
+                    self.win,
+                    user_time,
+                    6,
+                    32,
+                    0,
+                    (&t as *const c_ulong).cast(),
+                    1,
+                )
+            };
         }
-        if active != 0 && let Some(se) = self.send_event {
-            let mut cm = XClientMessageEvent { ev_type: 33, serial: 0, send_event: 1, display: self.dpy, window: self.win, message_type: active, format: 32, data: [1, c_long::from(intent.time_ms()), 0, 0, 0] };
-            unsafe { se(self.dpy, self.root_win, 0, 0x0018_0000, (&mut cm as *mut XClientMessageEvent).cast()); (self.flush)(self.dpy); }
+        if active != 0
+            && let Some(se) = self.send_event
+        {
+            let mut cm = XClientMessageEvent {
+                ev_type: 33,
+                serial: 0,
+                send_event: 1,
+                display: self.dpy,
+                window: self.win,
+                message_type: active,
+                format: 32,
+                data: [1, c_long::from(intent.time_ms()), 0, 0, 0],
+            };
+            unsafe {
+                se(
+                    self.dpy,
+                    self.root_win,
+                    0,
+                    0x0018_0000,
+                    (&mut cm as *mut XClientMessageEvent).cast(),
+                );
+                (self.flush)(self.dpy);
+            }
             return true;
         }
         false
     }
-    pub(super) fn open_top_level(&self, req: &crate::WindowRequest, intent: &crate::UserIntent) -> Result<(Self, crate::Backdrop), WindowError> {
+    pub(super) fn open_top_level(
+        &self,
+        req: &crate::WindowRequest,
+        intent: &crate::UserIntent,
+    ) -> Result<(Self, crate::Backdrop), WindowError> {
         let caps = self.window_caps();
         let granted = crate::Backdrop::grant(req.backdrop, caps);
-        let wa = self.work_area_for_scale(self.scale).unwrap_or((0, 0, crate::FALLBACK_WORK_AREA.0, crate::FALLBACK_WORK_AREA.1));
-        let (lw, lh) = crate::clamp_size_to_bounds(req.size, req.min_size, None, Some((wa.2, wa.3)));
-        let mut ex = 0; let mut ey = 0; let mut ch = 0 as c_ulong;
-        if let Some(tc) = self.translate_coords { unsafe { tc(self.dpy, self.win, self.root_win, 0, 0, &mut ex, &mut ey, &mut ch) }; }
+        let wa = self.work_area_for_scale(self.scale).unwrap_or((
+            0,
+            0,
+            crate::FALLBACK_WORK_AREA.0,
+            crate::FALLBACK_WORK_AREA.1,
+        ));
+        let (lw, lh) =
+            crate::clamp_size_to_bounds(req.size, req.min_size, None, Some((wa.2, wa.3)));
+        let mut ex = 0;
+        let mut ey = 0;
+        let mut ch = 0 as c_ulong;
+        if let Some(tc) = self.translate_coords {
+            unsafe {
+                tc(
+                    self.dpy,
+                    self.win,
+                    self.root_win,
+                    0,
+                    0,
+                    &mut ex,
+                    &mut ey,
+                    &mut ch,
+                )
+            };
+        }
         let s = self.scale.clamp(0.25, 8.0);
-        let ed_rect = ((f64::from(ex) / s).round() as i32, (f64::from(ey) / s).round() as i32, (f64::from(self.cur_w) / s).round() as u32, (f64::from(self.cur_h) / s).round() as u32);
+        let ed_rect = (
+            (f64::from(ex) / s).round() as i32,
+            (f64::from(ey) / s).round() as i32,
+            (f64::from(self.cur_w) / s).round() as u32,
+            (f64::from(self.cur_h) / s).round() as u32,
+        );
         let (lx, ly) = crate::resolve_placement(req.placement, (lw, lh), ed_rect, wa);
-        let (px, py) = ((f64::from(lx) * s).round() as i32, (f64::from(ly) * s).round() as i32);
-        let (pw, ph) = ((f64::from(lw) * s).round().max(1.0) as u32, (f64::from(lh) * s).round().max(1.0) as u32);
-        let mut child = Self::open_inner(0, (px, py), pw, ph, granted >= crate::Backdrop::Translucent, None)?;
+        let (px, py) = (
+            (f64::from(lx) * s).round() as i32,
+            (f64::from(ly) * s).round() as i32,
+        );
+        let (pw, ph) = (
+            (f64::from(lw) * s).round().max(1.0) as u32,
+            (f64::from(lh) * s).round().max(1.0) as u32,
+        );
+        let mut child = Self::open_inner(
+            0,
+            (px, py),
+            pw,
+            ph,
+            granted >= crate::Backdrop::Translucent,
+            None,
+        )?;
         child.set_scale(s);
         child.set_title(&req.title);
         let host_top = self.top_level_ancestor();
-        if host_top != 0 && let Some(stf) = opt_sym!(child.lib, "XSetTransientForHint", unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int) {
+        if host_top != 0
+            && let Some(stf) = opt_sym!(
+                child.lib,
+                "XSetTransientForHint",
+                unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int
+            )
+        {
             unsafe { stf(child.dpy, child.win, host_top) };
         }
         if let Some(cp) = child.change_prop {
-            let (wtype, util) = (child.intern(b"_NET_WM_WINDOW_TYPE\0"), child.intern(b"_NET_WM_WINDOW_TYPE_UTILITY\0"));
-            if wtype != 0 && util != 0 { unsafe { cp(child.dpy, child.win, wtype, 4, 32, 0, (&util as *const c_ulong).cast(), 1) }; }
+            let (wtype, util) = (
+                child.intern(b"_NET_WM_WINDOW_TYPE\0"),
+                child.intern(b"_NET_WM_WINDOW_TYPE_UTILITY\0"),
+            );
+            if wtype != 0 && util != 0 {
+                unsafe {
+                    cp(
+                        child.dpy,
+                        child.win,
+                        wtype,
+                        4,
+                        32,
+                        0,
+                        (&util as *const c_ulong).cast(),
+                        1,
+                    )
+                };
+            }
             let _ = child.set_backdrop(granted);
         }
         if let Some(snh) = child.set_wm_normal_hints {
-            let (min_pw, min_ph) = ((f64::from(req.min_size.0.max(1)) * s).round() as c_int, (f64::from(req.min_size.1.max(1)) * s).round() as c_int);
+            let (min_pw, min_ph) = (
+                (f64::from(req.min_size.0.max(1)) * s).round() as c_int,
+                (f64::from(req.min_size.1.max(1)) * s).round() as c_int,
+            );
             let mut hints: XSizeHints = unsafe { std::mem::zeroed() };
-            hints.flags = 1 << 4; (hints.min_w, hints.min_h) = (min_pw, min_ph);
-            if !req.resizable { hints.flags |= 1 << 5; (hints.min_w, hints.min_h, hints.max_w, hints.max_h) = (pw as c_int, ph as c_int, pw as c_int, ph as c_int); }
+            hints.flags = 1 << 4;
+            (hints.min_w, hints.min_h) = (min_pw, min_ph);
+            if !req.resizable {
+                hints.flags |= 1 << 5;
+                (hints.min_w, hints.min_h, hints.max_w, hints.max_h) =
+                    (pw as c_int, ph as c_int, pw as c_int, ph as c_int);
+            }
             unsafe { snh(child.dpy, child.win, &mut hints) };
         }
         let granted = child.granted_backdrop();
-        if req.focus { let _ = child.focus(intent); }
+        if req.focus {
+            let _ = child.focus(intent);
+        }
         unsafe { (child.flush)(child.dpy) };
         Ok((child, granted))
     }
 
     pub(super) fn set_min_size(&mut self, min: Option<(u32, u32)>) {
-        let Some(snh) = self.set_wm_normal_hints else { return; };
+        let Some(snh) = self.set_wm_normal_hints else {
+            return;
+        };
         let mut hints: XSizeHints = unsafe { std::mem::zeroed() };
         let mut supplied: c_long = 0;
         if let Some(gnh) = self.get_wm_normal_hints {
-            unsafe { let _ = gnh(self.dpy, self.win, &mut hints, &mut supplied); }
+            unsafe {
+                let _ = gnh(self.dpy, self.win, &mut hints, &mut supplied);
+            }
         }
         match min {
             Some((w, h)) => {
@@ -899,7 +2563,11 @@ impl X11Window {
         }
         unsafe {
             snh(self.dpy, self.win, &mut hints);
-            (self.flush)(self.dpy);
+            if let Some(xsync) = self.sync {
+                xsync(self.dpy, 0);
+            } else {
+                (self.flush)(self.dpy);
+            }
         }
     }
 
@@ -907,68 +2575,210 @@ impl X11Window {
         (self.cur_w, self.cur_h) = (w.max(1), h.max(1));
     }
 
-    pub(super) fn initial_size(&self) -> (u32, u32) { (self.cur_w, self.cur_h) }
-    pub(super) fn event_fd(&self) -> Option<c_int> { let fd = unsafe { (self.connection_number)(self.dpy) }; (fd >= 0).then_some(fd) }
-    pub(super) fn last_input_stamp(&self) -> (u32, u32) { (0, self.last_input_time) }
+    pub(super) fn initial_size(&self) -> (u32, u32) {
+        (self.cur_w, self.cur_h)
+    }
+    pub(super) fn event_fd(&self) -> Option<c_int> {
+        let fd = unsafe { (self.connection_number)(self.dpy) };
+        (fd >= 0).then_some(fd)
+    }
+    pub(super) fn last_input_stamp(&self) -> (u32, u32) {
+        (0, self.last_input_time)
+    }
     pub(super) fn set_title(&mut self, title: &str) {
         if let Some(cp) = self.change_prop {
             if self.atom_net_wm_name != 0 && self.atom_utf8 != 0 {
-                unsafe { cp(self.dpy, self.win, self.atom_net_wm_name, self.atom_utf8, 8, 0, title.as_ptr(), title.len() as c_int) };
+                unsafe {
+                    cp(
+                        self.dpy,
+                        self.win,
+                        self.atom_net_wm_name,
+                        self.atom_utf8,
+                        8,
+                        0,
+                        title.as_ptr(),
+                        title.len() as c_int,
+                    )
+                };
             }
-            unsafe { cp(self.dpy, self.win, 39, XA_STRING, 8, 0, title.as_ptr(), title.len() as c_int); (self.flush)(self.dpy); }
+            unsafe {
+                cp(
+                    self.dpy,
+                    self.win,
+                    39,
+                    XA_STRING,
+                    8,
+                    0,
+                    title.as_ptr(),
+                    title.len() as c_int,
+                );
+                (self.flush)(self.dpy);
+            }
         }
     }
     pub(super) fn work_area_for_scale(&self, scale: f64) -> Option<(i32, i32, u32, u32)> {
-        let s = if scale.is_finite() && scale > 0.0 { scale } else { self.scale.max(1.0) };
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            self.scale.max(1.0)
+        };
         let mut phys: Option<(i32, i32, u32, u32)> = None;
-        if self.atom_workarea != 0 && self.root_win != 0 && let (Some(gwp), Some(xf)) = (self.get_win_prop, self.xfree) {
+        if self.atom_workarea != 0
+            && self.root_win != 0
+            && let (Some(gwp), Some(xf)) = (self.get_win_prop, self.xfree)
+        {
             let (mut ty, mut fmt, mut n, mut after, mut prop) = (0, 0, 0, 0, null_mut());
-            if unsafe { gwp(self.dpy, self.root_win, self.atom_workarea, 0, 4, 0, 6, &mut ty, &mut fmt, &mut n, &mut after, &mut prop) } == 0 && !prop.is_null() {
+            if unsafe {
+                gwp(
+                    self.dpy,
+                    self.root_win,
+                    self.atom_workarea,
+                    0,
+                    4,
+                    0,
+                    6,
+                    &mut ty,
+                    &mut fmt,
+                    &mut n,
+                    &mut after,
+                    &mut prop,
+                )
+            } == 0
+                && !prop.is_null()
+            {
                 if fmt == 32 && n >= 4 {
                     let vals = unsafe { std::slice::from_raw_parts(prop.cast::<c_ulong>(), 4) };
-                    let (x, y, w, h) = (vals[0] as i32, vals[1] as i32, vals[2] as u32, vals[3] as u32);
-                    if w > 0 && h > 0 { phys = Some((x, y, w, h)); }
+                    let (x, y, w, h) = (
+                        vals[0] as i32,
+                        vals[1] as i32,
+                        vals[2] as u32,
+                        vals[3] as u32,
+                    );
+                    if w > 0 && h > 0 {
+                        phys = Some((x, y, w, h));
+                    }
                 }
                 unsafe { xf(prop.cast()) };
             }
         }
-        if phys.is_none() && self.root_win != 0 && let Some(ga) = self.get_attrs {
+        if phys.is_none()
+            && self.root_win != 0
+            && let Some(ga) = self.get_attrs
+        {
             let mut attrs: XWindowAttributes = unsafe { std::mem::zeroed() };
-            if unsafe { ga(self.dpy, self.root_win, &mut attrs) } != 0 && attrs.width > 0 && attrs.height > 0 {
+            if unsafe { ga(self.dpy, self.root_win, &mut attrs) } != 0
+                && attrs.width > 0
+                && attrs.height > 0
+            {
                 phys = Some((0, 0, attrs.width as u32, attrs.height as u32));
             }
         }
-        phys.map(|(x, y, w, h)| ((f64::from(x) / s).round() as i32, (f64::from(y) / s).round() as i32, (f64::from(w) / s).floor().max(1.0) as u32, (f64::from(h) / s).floor().max(1.0) as u32))
+        phys.map(|(x, y, w, h)| {
+            (
+                (f64::from(x) / s).round() as i32,
+                (f64::from(y) / s).round() as i32,
+                (f64::from(w) / s).floor().max(1.0) as u32,
+                (f64::from(h) / s).floor().max(1.0) as u32,
+            )
+        })
     }
     pub(super) fn raw_surface_handle(&self) -> Option<RawSurfaceHandle> {
-        if self.dpy.is_null() || self.win == 0 { None } else { Some(RawSurfaceHandle::Xlib { display: self.dpy as usize, window: self.win }) }
+        if self.dpy.is_null() || self.win == 0 {
+            None
+        } else {
+            Some(RawSurfaceHandle::Xlib {
+                display: self.dpy as usize,
+                window: self.win,
+            })
+        }
     }
-    fn delete_clip_prop(&self) { if let Some(dp) = self.delete_prop { unsafe { dp(self.dpy, self.win, self.atom_prop); (self.flush)(self.dpy); } } }
+    fn delete_clip_prop(&self) {
+        if let Some(dp) = self.delete_prop {
+            unsafe {
+                dp(self.dpy, self.win, self.atom_prop);
+                (self.flush)(self.dpy);
+            }
+        }
+    }
     fn clipboard_atoms(&self) -> X11ClipboardAtoms {
-        X11ClipboardAtoms { utf8_string: self.atom_utf8, string: XA_STRING, text_plain_utf8: self.atom_text_plain_utf8, incr: self.atom_incr }
+        X11ClipboardAtoms {
+            utf8_string: self.atom_utf8,
+            string: XA_STRING,
+            text_plain_utf8: self.atom_text_plain_utf8,
+            incr: self.atom_incr,
+        }
     }
-    pub(super) fn scale_factor(&self) -> f64 { self.scale }
-    pub(super) fn set_scale(&mut self, scale: f64) { if scale.is_finite() && scale > 0.0 { self.scale = scale.clamp(0.25, 8.0); } }
-    pub(super) fn refresh_hz(&self) -> f64 { self.refresh_hz }
-    pub(super) fn wake_fd(&self) -> Arc<WakeFd> { Arc::clone(&self.wake) }
+    pub(super) fn scale_factor(&self) -> f64 {
+        self.scale
+    }
+    pub(super) fn set_scale(&mut self, scale: f64) {
+        if scale.is_finite() && scale > 0.0 {
+            let clamped = scale.clamp(0.25, 8.0);
+            self.scale = clamped;
+            if self.host_override.is_some() {
+                self.host_override = Some(clamped);
+            }
+        }
+    }
+    pub(super) fn set_host_scale_override(&mut self, scale: Option<f64>) {
+        match scale.filter(|s| s.is_finite() && *s > 0.0) {
+            Some(s) => {
+                let clamped = s.clamp(0.25, 8.0);
+                self.host_override = Some(clamped);
+                self.scale = clamped;
+            }
+            None => {
+                self.host_override = None;
+                self.scale = self.os_dpi;
+            }
+        }
+    }
+    pub(super) fn refresh_hz(&self) -> f64 {
+        self.refresh_hz
+    }
+    pub(super) fn wake_fd(&self) -> Arc<WakeFd> {
+        Arc::clone(&self.wake)
+    }
     pub(super) fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
         if !self.ime_state.is_null() {
             out.append(&mut unsafe { &mut *self.ime_state }.events);
         }
     }
     pub(super) fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
-        if self.xic.is_null() { return; }
-        let Some(rect) = rect else { return; };
-        let (Some(set_ic), Some(va), Some(xf)) = (self.set_ic_values, self.va_create_nested_list, self.xfree) else { return; };
+        if self.xic.is_null() {
+            return;
+        }
+        let Some(rect) = rect else {
+            return;
+        };
+        let (Some(set_ic), Some(va), Some(xf)) =
+            (self.set_ic_values, self.va_create_nested_list, self.xfree)
+        else {
+            return;
+        };
         let s = self.scale.clamp(0.25, 8.0);
         let spot = XPoint {
-            x: (f64::from(rect.x) * s).round().clamp(f64::from(c_short::MIN), f64::from(c_short::MAX)) as c_short,
-            y: (f64::from(rect.bottom()) * s).round().clamp(f64::from(c_short::MIN), f64::from(c_short::MAX)) as c_short,
+            x: (f64::from(rect.x) * s)
+                .round()
+                .clamp(f64::from(c_short::MIN), f64::from(c_short::MAX)) as c_short,
+            y: (f64::from(rect.bottom()) * s)
+                .round()
+                .clamp(f64::from(c_short::MIN), f64::from(c_short::MAX)) as c_short,
         };
         unsafe {
-            let preedit_attr = va(0, c"spotLocation".as_ptr(), &spot as *const XPoint, null::<c_void>());
+            let preedit_attr = va(
+                0,
+                c"spotLocation".as_ptr(),
+                &spot as *const XPoint,
+                null::<c_void>(),
+            );
             if !preedit_attr.is_null() {
-                let _ = set_ic(self.xic, c"preeditAttributes".as_ptr(), preedit_attr, null::<c_void>());
+                let _ = set_ic(
+                    self.xic,
+                    c"preeditAttributes".as_ptr(),
+                    preedit_attr,
+                    null::<c_void>(),
+                );
                 xf(preedit_attr);
             }
             (self.flush)(self.dpy);
@@ -976,20 +2786,53 @@ impl X11Window {
     }
 
     fn read_root_scale(&self) -> Option<f64> {
-        if let (Some(gwp), Some(xf)) = (self.get_win_prop, self.xfree) && self.atom_rm != 0 && self.root_win != 0 {
+        if let (Some(gwp), Some(xf)) = (self.get_win_prop, self.xfree)
+            && self.atom_rm != 0
+            && self.root_win != 0
+        {
             let (mut actual_type, mut actual_fmt, mut nitems, mut bytes_after) = (0, 0, 0, 0);
             let mut prop: *mut u8 = null_mut();
-            if unsafe { gwp(self.dpy, self.root_win, self.atom_rm, 0, 65536, 0, 31, &mut actual_type, &mut actual_fmt, &mut nitems, &mut bytes_after, &mut prop) } == 0 && !prop.is_null() {
-                let s = if actual_fmt == 8 && nitems > 0 { std::ffi::CString::new(unsafe { std::slice::from_raw_parts(prop, nitems as usize) }).ok().map(|cs| parse_xft_dpi(cs.as_ptr())) } else { None };
+            if unsafe {
+                gwp(
+                    self.dpy,
+                    self.root_win,
+                    self.atom_rm,
+                    0,
+                    65536,
+                    0,
+                    31,
+                    &mut actual_type,
+                    &mut actual_fmt,
+                    &mut nitems,
+                    &mut bytes_after,
+                    &mut prop,
+                )
+            } == 0
+                && !prop.is_null()
+            {
+                let s = if actual_fmt == 8 && nitems > 0 {
+                    std::ffi::CString::new(unsafe {
+                        std::slice::from_raw_parts(prop, nitems as usize)
+                    })
+                    .ok()
+                    .map(|cs| parse_xft_dpi(cs.as_ptr()))
+                } else {
+                    None
+                };
                 unsafe { xf(prop.cast()) };
-                if s.is_some() { return s; }
+                if s.is_some() {
+                    return s;
+                }
             }
         }
-        self.rm_string.map(|f| parse_xft_dpi(unsafe { f(self.dpy) }))
+        self.rm_string
+            .map(|f| parse_xft_dpi(unsafe { f(self.dpy) }))
     }
 
     fn with_ignored_x11_errors<R>(&self, f: impl FnOnce() -> R) -> R {
-        let Some(set_handler) = self.set_error_handler else { return f(); };
+        let Some(set_handler) = self.set_error_handler else {
+            return f();
+        };
         let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = unsafe { set_handler(Some(x11_ignore_error)) };
         let res = f();
@@ -1003,80 +2846,219 @@ impl X11Window {
     }
 
     fn serve_selection_request(&self, req: &XSelectionRequestEvent) {
-        let Some(se) = self.send_event else { return; };
-        let prop = if req.property != 0 { req.property } else { req.target };
+        let Some(se) = self.send_event else {
+            return;
+        };
+        let prop = if req.property != 0 {
+            req.property
+        } else {
+            req.target
+        };
         let mut notify_prop = 0;
         self.with_ignored_x11_errors(|| {
-            if req.selection == self.atom_clipboard && self.atom_clipboard != 0 && let Some(cp) = self.change_prop {
+            if req.selection == self.atom_clipboard
+                && self.atom_clipboard != 0
+                && let Some(cp) = self.change_prop
+            {
                 if req.target == self.atom_targets && self.atom_targets != 0 {
                     let mut targets = [self.atom_targets, self.atom_utf8, 31 as c_ulong];
-                    let atom_ty = if self.atom_atom != 0 { self.atom_atom } else { 4 };
-                    unsafe { cp(self.dpy, req.requestor, prop, atom_ty, 32, 0, targets.as_mut_ptr().cast(), targets.len() as c_int) };
+                    let atom_ty = if self.atom_atom != 0 {
+                        self.atom_atom
+                    } else {
+                        4
+                    };
+                    unsafe {
+                        cp(
+                            self.dpy,
+                            req.requestor,
+                            prop,
+                            atom_ty,
+                            32,
+                            0,
+                            targets.as_mut_ptr().cast(),
+                            targets.len() as c_int,
+                        )
+                    };
                     notify_prop = prop;
-                } else if (req.target == self.atom_utf8 || req.target == 31) && let Some(ref text) = self.clipboard {
-                    unsafe { cp(self.dpy, req.requestor, prop, req.target, 8, 0, text.as_ptr(), text.len() as c_int) };
+                } else if (req.target == self.atom_utf8 || req.target == 31)
+                    && let Some(ref text) = self.clipboard
+                {
+                    unsafe {
+                        cp(
+                            self.dpy,
+                            req.requestor,
+                            prop,
+                            req.target,
+                            8,
+                            0,
+                            text.as_ptr(),
+                            text.len() as c_int,
+                        )
+                    };
                     notify_prop = prop;
                 }
             }
-            let mut notify = XSelectionEvent { ev_type: 31, serial: 0, send_event: 1, display: self.dpy, requestor: req.requestor, selection: req.selection, target: req.target, property: notify_prop, time: req.time };
-            unsafe { se(self.dpy, req.requestor, 0, 0, (&mut notify as *mut XSelectionEvent).cast()) };
+            let mut notify = XSelectionEvent {
+                ev_type: 31,
+                serial: 0,
+                send_event: 1,
+                display: self.dpy,
+                requestor: req.requestor,
+                selection: req.selection,
+                target: req.target,
+                property: notify_prop,
+                time: req.time,
+            };
+            unsafe {
+                se(
+                    self.dpy,
+                    req.requestor,
+                    0,
+                    0,
+                    (&mut notify as *mut XSelectionEvent).cast(),
+                )
+            };
         });
     }
 
     pub(super) fn clipboard_get(&self) -> Option<String> {
-        if self.atom_clipboard == 0 { return self.clipboard.clone(); }
+        if self.atom_clipboard == 0 {
+            return self.clipboard.clone();
+        }
         if let Some(gso) = self.get_sel_owner {
             let owner = unsafe { gso(self.dpy, self.atom_clipboard) };
-            if owner == self.win { return self.clipboard.clone(); }
-            if owner == 0 { return None; }
+            if owner == self.win {
+                return self.clipboard.clone();
+            }
+            if owner == 0 {
+                return None;
+            }
         }
-        let (Some(cs), Some(ctwe), Some(gwp), Some(xf)) = (self.convert_sel, self.check_typed_win_event, self.get_win_prop, self.xfree) else { return self.clipboard.clone(); };
-        if self.atom_utf8 == 0 || self.atom_prop == 0 { return self.clipboard.clone(); }
-        unsafe { cs(self.dpy, self.atom_clipboard, self.atom_utf8, self.atom_prop, self.win, 0); (self.flush)(self.dpy); }
+        let (Some(cs), Some(ctwe), Some(gwp), Some(xf)) = (
+            self.convert_sel,
+            self.check_typed_win_event,
+            self.get_win_prop,
+            self.xfree,
+        ) else {
+            return self.clipboard.clone();
+        };
+        if self.atom_utf8 == 0 || self.atom_prop == 0 {
+            return self.clipboard.clone();
+        }
+        unsafe {
+            cs(
+                self.dpy,
+                self.atom_clipboard,
+                self.atom_utf8,
+                self.atom_prop,
+                self.win,
+                0,
+            );
+            (self.flush)(self.dpy);
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         let mut ev = XEventBuf([0; 48]);
         let fd = unsafe { (self.connection_number)(self.dpy) };
         let atoms = self.clipboard_atoms();
         loop {
-            if std::time::Instant::now() >= deadline { return None; }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
             if unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0 {
                 let sel = unsafe { &*(&ev as *const XEventBuf).cast::<XSelectionEvent>() };
-                if sel.selection != self.atom_clipboard { continue; }
-                if sel.property == 0 { return None; }
+                if sel.selection != self.atom_clipboard {
+                    continue;
+                }
+                if sel.property == 0 {
+                    return None;
+                }
                 let (mut actual_type, mut actual_fmt, mut nitems, mut bytes_after) = (0, 0, 0, 0);
                 let mut prop: *mut u8 = null_mut();
-                let rc = unsafe { gwp(self.dpy, self.win, self.atom_prop, 0, 262_144, 1, 0, &mut actual_type, &mut actual_fmt, &mut nitems, &mut bytes_after, &mut prop) };
+                let rc = unsafe {
+                    gwp(
+                        self.dpy,
+                        self.win,
+                        self.atom_prop,
+                        0,
+                        262_144,
+                        1,
+                        0,
+                        &mut actual_type,
+                        &mut actual_fmt,
+                        &mut nitems,
+                        &mut bytes_after,
+                        &mut prop,
+                    )
+                };
                 if rc != 0 || prop.is_null() {
-                    if !prop.is_null() { unsafe { xf(prop.cast()) }; }
+                    if !prop.is_null() {
+                        unsafe { xf(prop.cast()) };
+                    }
                     return None;
                 }
                 let is_incr = atoms.incr != 0 && actual_type == atoms.incr;
                 if !is_incr {
-                    if bytes_after > 0 { unsafe { xf(prop.cast()) }; self.delete_clip_prop(); return None; }
+                    if bytes_after > 0 {
+                        unsafe { xf(prop.cast()) };
+                        self.delete_clip_prop();
+                        return None;
+                    }
                     let bytes = unsafe { std::slice::from_raw_parts(prop, nitems as usize) };
                     let out = decode_x11_clipboard_bytes(actual_type, actual_fmt, bytes, atoms);
                     unsafe { xf(prop.cast()) };
                     return out;
                 }
-                unsafe { xf(prop.cast()); (self.flush)(self.dpy); }
+                unsafe {
+                    xf(prop.cast());
+                    (self.flush)(self.dpy);
+                }
                 let mut incr = IncrAssembler::new(atoms);
-                let incr_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                let incr_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(500);
                 loop {
-                    if std::time::Instant::now() >= incr_deadline { return None; }
-                    if unsafe { ctwe(self.dpy, self.win, 28, (&mut ev as *mut XEventBuf).cast()) } != 0 {
+                    if std::time::Instant::now() >= incr_deadline {
+                        return None;
+                    }
+                    if unsafe { ctwe(self.dpy, self.win, 28, (&mut ev as *mut XEventBuf).cast()) }
+                        != 0
+                    {
                         let pev = unsafe { &*(&ev as *const XEventBuf).cast::<XPropertyEvent>() };
                         if pev.atom == self.atom_prop && pev.state == 0 {
                             let (mut c_ty, mut c_fmt, mut c_n, mut c_after) = (0, 0, 0, 0);
                             let mut c_prop: *mut u8 = null_mut();
-                            let crc = unsafe { gwp(self.dpy, self.win, self.atom_prop, 0, 262_144, 1, 0, &mut c_ty, &mut c_fmt, &mut c_n, &mut c_after, &mut c_prop) };
+                            let crc = unsafe {
+                                gwp(
+                                    self.dpy,
+                                    self.win,
+                                    self.atom_prop,
+                                    0,
+                                    262_144,
+                                    1,
+                                    0,
+                                    &mut c_ty,
+                                    &mut c_fmt,
+                                    &mut c_n,
+                                    &mut c_after,
+                                    &mut c_prop,
+                                )
+                            };
                             if crc != 0 || c_prop.is_null() {
-                                if !c_prop.is_null() { unsafe { xf(c_prop.cast()) }; }
+                                if !c_prop.is_null() {
+                                    unsafe { xf(c_prop.cast()) };
+                                }
                                 return None;
                             }
-                            if c_after > 0 { unsafe { xf(c_prop.cast()) }; self.delete_clip_prop(); return None; }
+                            if c_after > 0 {
+                                unsafe { xf(c_prop.cast()) };
+                                self.delete_clip_prop();
+                                return None;
+                            }
                             let chunk = unsafe { std::slice::from_raw_parts(c_prop, c_n as usize) };
                             let step = incr.push_chunk(c_ty, c_fmt, chunk);
-                            unsafe { xf(c_prop.cast()); (self.flush)(self.dpy); }
+                            unsafe {
+                                xf(c_prop.cast());
+                                (self.flush)(self.dpy);
+                            }
                             match step {
                                 Ok(true) => continue,
                                 Ok(false) => return incr.finish(),
@@ -1086,56 +3068,157 @@ impl X11Window {
                         continue;
                     }
                     let rem = incr_deadline.saturating_duration_since(std::time::Instant::now());
-                    if rem.is_zero() || fd < 0 { return None; }
-                    let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
+                    if rem.is_zero() || fd < 0 {
+                        return None;
+                    }
+                    let mut pfd = PollFd {
+                        fd,
+                        events: POLLIN,
+                        revents: 0,
+                    };
                     let _ = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
                 }
             }
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            if rem.is_zero() || fd < 0 { return None; }
-            let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
+            if rem.is_zero() || fd < 0 {
+                return None;
+            }
+            let mut pfd = PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            };
             let _ = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
         }
     }
 
     pub(super) fn clipboard_set(&mut self, text: &str) -> bool {
         self.clipboard = Some(text.to_owned());
-        if self.atom_clipboard != 0 && let Some(sso) = self.set_sel_owner { unsafe { sso(self.dpy, self.atom_clipboard, self.win, 0); (self.flush)(self.dpy); } }
+        if self.atom_clipboard != 0
+            && let Some(sso) = self.set_sel_owner
+        {
+            unsafe {
+                sso(self.dpy, self.atom_clipboard, self.win, 0);
+                (self.flush)(self.dpy);
+            }
+        }
         true
     }
-    pub(super) fn forward_key_to_parent(&mut self, key: NativeKey, mods: NativeMods, pressed: bool) {
-        if self.parent == 0 { return; }
-        let (Some(se), Some(k2c)) = (self.send_event, self.keysym_to_keycode) else { return; };
+    pub(super) fn forward_key_to_parent(
+        &mut self,
+        key: NativeKey,
+        mods: NativeMods,
+        pressed: bool,
+    ) {
+        if self.parent == 0 {
+            return;
+        }
+        let (Some(se), Some(k2c)) = (self.send_event, self.keysym_to_keycode) else {
+            return;
+        };
         let kc = unsafe { k2c(self.dpy, x11_key_to_keysym(key)) };
-        if kc == 0 { return; }
-        let state = (if mods.shift { 1 } else { 0 }) | (if mods.ctrl { 4 } else { 0 }) | (if mods.alt { 8 } else { 0 }) | (if mods.meta { 64 } else { 0 });
-        let mut ev = XKeyEvent { ev_type: if pressed { 2 } else { 3 }, serial: 0, send_event: 1, display: self.dpy, window: self.parent, root: self.root_win, subwindow: 0, time: 0, x: 0, y: 0, x_root: 0, y_root: 0, state, keycode: c_uint::from(kc), same_screen: 1 };
+        if kc == 0 {
+            return;
+        }
+        let state = (if mods.shift { 1 } else { 0 })
+            | (if mods.ctrl { 4 } else { 0 })
+            | (if mods.alt { 8 } else { 0 })
+            | (if mods.meta { 64 } else { 0 });
+        let mut ev = XKeyEvent {
+            ev_type: if pressed { 2 } else { 3 },
+            serial: 0,
+            send_event: 1,
+            display: self.dpy,
+            window: self.parent,
+            root: self.root_win,
+            subwindow: 0,
+            time: 0,
+            x: 0,
+            y: 0,
+            x_root: 0,
+            y_root: 0,
+            state,
+            keycode: c_uint::from(kc),
+            same_screen: 1,
+        };
         let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = self.set_error_handler.map(|seh| unsafe { seh(Some(x11_ignore_error)) });
-        unsafe { se(self.dpy, self.parent, 0, if pressed { 1 } else { 2 }, (&mut ev as *mut XKeyEvent).cast()); if let Some(xsync) = self.sync { xsync(self.dpy, 0); } else { (self.flush)(self.dpy); } }
-        if let (Some(seh), Some(p)) = (self.set_error_handler, prev) { unsafe { seh(p) }; }
+        let prev = self
+            .set_error_handler
+            .map(|seh| unsafe { seh(Some(x11_ignore_error)) });
+        unsafe {
+            se(
+                self.dpy,
+                self.parent,
+                0,
+                if pressed { 1 } else { 2 },
+                (&mut ev as *mut XKeyEvent).cast(),
+            );
+            if let Some(xsync) = self.sync {
+                xsync(self.dpy, 0);
+            } else {
+                (self.flush)(self.dpy);
+            }
+        }
+        if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
+            unsafe { seh(p) };
+        }
     }
     pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
-        self.keys.set(claims, self.parent != 0 && self.parent != self.root_win);
+        self.keys
+            .set(claims, self.parent != 0 && self.parent != self.root_win);
     }
     fn forward_raw_key(&mut self, ev: &XEventBuf) {
-        let Some(se) = self.send_event else { return; };
-        if self.parent == 0 { return; }
+        let Some(se) = self.send_event else {
+            return;
+        };
+        if self.parent == 0 {
+            return;
+        }
         let mut key = unsafe { std::ptr::read((ev as *const XEventBuf).cast::<XKeyEvent>()) };
         (key.window, key.subwindow, key.send_event) = (self.parent, 0, 1);
         let mask = if key.ev_type == 2 { 1 } else { 2 };
         let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = self.set_error_handler.map(|seh| unsafe { seh(Some(x11_ignore_error)) });
-        unsafe { se(self.dpy, self.parent, 1, mask, (&mut key as *mut XKeyEvent).cast()); (self.flush)(self.dpy); }
-        if let (Some(seh), Some(p)) = (self.set_error_handler, prev) { unsafe { seh(p) }; }
+        let prev = self
+            .set_error_handler
+            .map(|seh| unsafe { seh(Some(x11_ignore_error)) });
+        unsafe {
+            se(
+                self.dpy,
+                self.parent,
+                1,
+                mask,
+                (&mut key as *mut XKeyEvent).cast(),
+            );
+            (self.flush)(self.dpy);
+        }
+        if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
+            unsafe { seh(p) };
+        }
     }
     pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
         if let Some(f) = self.set_input_focus {
-            let target = if focused { self.win } else if self.parent != 0 { self.parent } else { return; };
+            let target = if focused {
+                self.win
+            } else if self.parent != 0 {
+                self.parent
+            } else {
+                return;
+            };
             let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = self.set_error_handler.map(|seh| unsafe { seh(Some(x11_ignore_error)) });
-            unsafe { f(self.dpy, target, 2, 0); if let Some(xsync) = self.sync { xsync(self.dpy, 0); } else { (self.flush)(self.dpy); } }
-            if let (Some(seh), Some(p)) = (self.set_error_handler, prev) { unsafe { seh(p) }; }
+            let prev = self
+                .set_error_handler
+                .map(|seh| unsafe { seh(Some(x11_ignore_error)) });
+            unsafe {
+                f(self.dpy, target, 2, 0);
+                if let Some(xsync) = self.sync {
+                    xsync(self.dpy, 0);
+                } else {
+                    (self.flush)(self.dpy);
+                }
+            }
+            if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
+                unsafe { seh(p) };
+            }
         }
     }
     pub(super) fn start_outbound_drag(
@@ -1145,28 +3228,48 @@ impl X11Window {
     ) -> Result<(), super::dnd_outbound::OutboundStartErr> {
         use super::dnd_outbound::OutboundStartErr;
         let Some(press) = self.last_press else {
-            return Err(OutboundStartErr::Rejected(ticket.reject(std::io::Error::other(
-                "X11 outbound drag requires an initiating pointer button press",
-            ))));
+            return Err(OutboundStartErr::Rejected(ticket.reject(
+                std::io::Error::other(
+                    "X11 outbound drag requires an initiating pointer button press",
+                ),
+            )));
         };
         if self.x11rb_conn.is_none() {
             match x11rb::rust_connection::RustConnection::connect(None) {
                 Ok((conn, _)) => self.x11rb_conn = Some(Box::new(conn)),
-                Err(err) => return Err(OutboundStartErr::Rejected(ticket.reject(std::io::Error::other(format!("x11rb connect failed: {err}"))))),
+                Err(err) => {
+                    return Err(OutboundStartErr::Rejected(ticket.reject(
+                        std::io::Error::other(format!("x11rb connect failed: {err}")),
+                    )));
+                }
             }
         }
         let conn = self.x11rb_conn.as_deref().expect("connected");
-        if let Some(old) = self.outbound_drag.take() { let _ = old.supersede(conn); }
-        if let Some(ungrab) = self.ungrab_pointer { unsafe { ungrab(self.dpy, c_ulong::from(press.time)) }; }
-        if let Some(sync) = self.sync { unsafe { sync(self.dpy, 0) }; } else { unsafe { (self.flush)(self.dpy) }; }
+        if let Some(old) = self.outbound_drag.take() {
+            let _ = old.supersede(conn);
+        }
+        if let Some(ungrab) = self.ungrab_pointer {
+            unsafe { ungrab(self.dpy, c_ulong::from(press.time)) };
+        }
+        if let Some(sync) = self.sync {
+            unsafe { sync(self.dpy, 0) };
+        } else {
+            unsafe { (self.flush)(self.dpy) };
+        }
         match ticket.start_x11(conn, origin, press) {
-            Ok(session) => { self.outbound_drag = Some(session); Ok(()) }
+            Ok(session) => {
+                self.outbound_drag = Some(session);
+                Ok(())
+            }
             Err(err) => Err(OutboundStartErr::Failed(err.to_string())),
         }
     }
     fn pump_outbound_drag(&mut self, out: &mut Vec<NativeEvent>) {
         use x11rb::connection::Connection;
-        let (Some(session), Some(conn)) = (self.outbound_drag.as_mut(), self.x11rb_conn.as_deref()) else { return; };
+        let (Some(session), Some(conn)) = (self.outbound_drag.as_mut(), self.x11rb_conn.as_deref())
+        else {
+            return;
+        };
         let mut finished = false;
         loop {
             match conn.poll_for_event() {
@@ -1176,17 +3279,25 @@ impl X11Window {
                     }
                     match session.handle_event(conn, &ev) {
                         Ok(matari_audio_drag_and_drop::X11SessionStatus::Active) => {}
-                        Ok(matari_audio_drag_and_drop::X11SessionStatus::Finished) | Err(_) => { finished = true; break; }
+                        Ok(matari_audio_drag_and_drop::X11SessionStatus::Finished) | Err(_) => {
+                            finished = true;
+                            break;
+                        }
                     }
                 }
                 Ok(None) => break,
-                Err(_) => { finished = true; break; }
+                Err(_) => {
+                    finished = true;
+                    break;
+                }
             }
         }
         if !finished {
             match session.poll(conn) {
                 Ok(matari_audio_drag_and_drop::X11SessionStatus::Active) => {}
-                Ok(matari_audio_drag_and_drop::X11SessionStatus::Finished) | Err(_) => { finished = true; }
+                Ok(matari_audio_drag_and_drop::X11SessionStatus::Finished) | Err(_) => {
+                    finished = true;
+                }
             }
         }
         if finished {
@@ -1195,87 +3306,217 @@ impl X11Window {
         }
     }
     pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
-        if self.close_pending || !self.file_drops.is_empty() || self.pending_dock_resize.is_some()
+        if self.close_pending
+            || !self.file_drops.is_empty()
+            || self.pending_dock_resize.is_some()
             || (!self.ime_state.is_null() && !unsafe { &*self.ime_state }.events.is_empty())
-        { return true; }
-        if self.disconnected { return false; }
-        if unsafe { (self.pending)(self.dpy) } > 0 { return true; }
+        {
+            return true;
+        }
+        if self.disconnected {
+            return false;
+        }
+        if unsafe { (self.pending)(self.dpy) } > 0 {
+            return true;
+        }
         unsafe { (self.flush)(self.dpy) };
         let dpy_fd = unsafe { (self.connection_number)(self.dpy) };
-        if self.outbound_drag.is_some() && let Some(conn) = &self.x11rb_conn {
+        if self.outbound_drag.is_some()
+            && let Some(conn) = &self.x11rb_conn
+        {
             let x11rb_fd = conn.stream().as_raw_fd();
             let cap_ms = timeout_ms.map_or(16, |ms| ms.min(16)) as c_int;
             let wfd = self.wake.raw();
             let mut pfds = [
-                PollFd { fd: dpy_fd, events: POLLIN, revents: 0 },
-                PollFd { fd: x11rb_fd, events: POLLIN, revents: 0 },
-                PollFd { fd: wfd, events: POLLIN, revents: 0 },
+                PollFd {
+                    fd: dpy_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: x11rb_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: wfd,
+                    events: POLLIN,
+                    revents: 0,
+                },
             ];
             let nfds = if wfd >= 0 { 3 } else { 2 };
             let rc = unsafe { poll(pfds.as_mut_ptr(), nfds, cap_ms) };
             if rc > 0 {
                 if dpy_fd >= 0 && (pfds[0].revents & (POLLHUP | POLLERR)) != 0 {
-                    self.disconnected = true; self.close_pending = true; return true;
+                    self.disconnected = true;
+                    self.close_pending = true;
+                    return true;
                 }
-                if wfd >= 0 && (pfds[2].revents & POLLIN) != 0 { self.wake.drain(); }
+                if wfd >= 0 && (pfds[2].revents & POLLIN) != 0 {
+                    self.wake.drain();
+                }
                 return true;
             }
             return rc == 0 && timeout_ms != Some(0);
         }
         let (dpy_ready, wake_ready, dpy_disc) = poll_two_fds(dpy_fd, &self.wake, timeout_ms);
-        if dpy_disc { self.disconnected = true; self.close_pending = true; return true; }
+        if dpy_disc {
+            self.disconnected = true;
+            self.close_pending = true;
+            return true;
+        }
         dpy_ready || wake_ready
     }
 
     fn send_xdnd_msg(&self, target: c_ulong, msg_type: c_ulong, data: [c_long; 5]) {
-        if target == 0 || msg_type == 0 { return; }
-        let Some(se) = self.send_event else { return; };
-        let mut cm = XClientMessageEvent { ev_type: 33, serial: 0, send_event: 1, display: self.dpy, window: target, message_type: msg_type, format: 32, data };
+        if target == 0 || msg_type == 0 {
+            return;
+        }
+        let Some(se) = self.send_event else {
+            return;
+        };
+        let mut cm = XClientMessageEvent {
+            ev_type: 33,
+            serial: 0,
+            send_event: 1,
+            display: self.dpy,
+            window: target,
+            message_type: msg_type,
+            format: 32,
+            data,
+        };
         self.with_ignored_x11_errors(|| {
-            unsafe { se(self.dpy, target, 0, 0, (&mut cm as *mut XClientMessageEvent).cast()) };
+            unsafe {
+                se(
+                    self.dpy,
+                    target,
+                    0,
+                    0,
+                    (&mut cm as *mut XClientMessageEvent).cast(),
+                )
+            };
         });
     }
     fn xdnd_has_file_offer(&self, message: &XClientMessageEvent, uri_atom: c_ulong) -> bool {
-        if uri_atom == 0 { return false; }
-        if message.data[1] & 1 == 0 { return message.data[2..].contains(&(uri_atom as c_long)); }
-        let (Some(get), Some(free), Some(set_handler)) = (self.get_win_prop, self.xfree, self.set_error_handler) else { return false; };
+        if uri_atom == 0 {
+            return false;
+        }
+        if message.data[1] & 1 == 0 {
+            return message.data[2..].contains(&(uri_atom as c_long));
+        }
+        let (Some(get), Some(free), Some(set_handler)) =
+            (self.get_win_prop, self.xfree, self.set_error_handler)
+        else {
+            return false;
+        };
         let (mut ty, mut fmt, mut count, mut rest, mut data) = (0, 0, 0, 0, null_mut());
         let type_list = self.intern(b"XdndTypeList\0");
-        if type_list == 0 { return false; }
+        if type_list == 0 {
+            return false;
+        }
         let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let status = unsafe {
             let previous = set_handler(Some(x11_ignore_error));
-            let status = get(self.dpy, message.data[0] as c_ulong, type_list, 0, 256, 0, 4, &mut ty, &mut fmt, &mut count, &mut rest, &mut data);
+            let status = get(
+                self.dpy,
+                message.data[0] as c_ulong,
+                type_list,
+                0,
+                256,
+                0,
+                4,
+                &mut ty,
+                &mut fmt,
+                &mut count,
+                &mut rest,
+                &mut data,
+            );
             set_handler(previous);
             status
         };
-        let matched = status == 0 && ty == 4 && fmt == 32 && !data.is_null()
-            && unsafe { std::slice::from_raw_parts(data.cast::<c_ulong>(), count as usize) }.contains(&uri_atom);
-        if !data.is_null() { unsafe { free(data.cast()) }; }
+        let matched = status == 0
+            && ty == 4
+            && fmt == 32
+            && !data.is_null()
+            && unsafe { std::slice::from_raw_parts(data.cast::<c_ulong>(), count as usize) }
+                .contains(&uri_atom);
+        if !data.is_null() {
+            unsafe { free(data.cast()) };
+        }
         matched
     }
     fn fetch_xdnd_uris(&self, time: c_ulong) -> Vec<String> {
-        let (Some(cs), Some(ctwe), Some(gwp), Some(xf)) = (self.convert_sel, self.check_typed_win_event, self.get_win_prop, self.xfree) else { return Vec::new(); };
+        let (Some(cs), Some(ctwe), Some(gwp), Some(xf)) = (
+            self.convert_sel,
+            self.check_typed_win_event,
+            self.get_win_prop,
+            self.xfree,
+        ) else {
+            return Vec::new();
+        };
         let (sel, uri_atom, prop_atom) = (self.xdnd[7], self.xdnd[9], self.atom_prop);
-        if sel == 0 || uri_atom == 0 || prop_atom == 0 { return Vec::new(); }
-        unsafe { cs(self.dpy, sel, uri_atom, prop_atom, self.win, time); (self.flush)(self.dpy); }
-        let (deadline, fd, mut ev) = (std::time::Instant::now() + std::time::Duration::from_millis(120), unsafe { (self.connection_number)(self.dpy) }, XEventBuf([0; 48]));
+        if sel == 0 || uri_atom == 0 || prop_atom == 0 {
+            return Vec::new();
+        }
+        unsafe {
+            cs(self.dpy, sel, uri_atom, prop_atom, self.win, time);
+            (self.flush)(self.dpy);
+        }
+        let (deadline, fd, mut ev) = (
+            std::time::Instant::now() + std::time::Duration::from_millis(120),
+            unsafe { (self.connection_number)(self.dpy) },
+            XEventBuf([0; 48]),
+        );
         while std::time::Instant::now() < deadline {
             if unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0 {
                 let s = unsafe { &*(&ev as *const XEventBuf).cast::<XSelectionEvent>() };
-                if s.selection != sel || s.property == 0 { return Vec::new(); }
+                if s.selection != sel || s.property == 0 {
+                    return Vec::new();
+                }
                 let (mut ty, mut fmt, mut n, mut after, mut ptr) = (0, 0, 0, 0, null_mut());
-                let ok = unsafe { gwp(self.dpy, self.win, prop_atom, 0, 65536, 1, 0, &mut ty, &mut fmt, &mut n, &mut after, &mut ptr) } == 0 && !ptr.is_null();
-                let paths = if ok && ty == uri_atom && fmt == 8 && n > 0 && after == 0 { crate::dnd::parse_uri_list(unsafe { std::slice::from_raw_parts(ptr, n as usize) }) } else { Vec::new() };
-                if !ptr.is_null() { unsafe { xf(ptr.cast()) }; }
+                let ok = unsafe {
+                    gwp(
+                        self.dpy, self.win, prop_atom, 0, 65536, 1, 0, &mut ty, &mut fmt, &mut n,
+                        &mut after, &mut ptr,
+                    )
+                } == 0
+                    && !ptr.is_null();
+                let paths = if ok && ty == uri_atom && fmt == 8 && n > 0 && after == 0 {
+                    crate::dnd::parse_uri_list(unsafe {
+                        std::slice::from_raw_parts(ptr, n as usize)
+                    })
+                } else {
+                    Vec::new()
+                };
+                if !ptr.is_null() {
+                    unsafe { xf(ptr.cast()) };
+                }
                 return paths;
             }
-            if fd >= 0 { let mut pfd = PollFd { fd, events: POLLIN, revents: 0 }; let _ = unsafe { poll(&mut pfd, 1, 10) }; }
+            if fd >= 0 {
+                let mut pfd = PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                let _ = unsafe { poll(&mut pfd, 1, 10) };
+            }
         }
         Vec::new()
     }
     fn handle_xdnd(&mut self, cm: &XClientMessageEvent) -> bool {
-        let [_, enter, pos, leave, drop_ev, status, finished, _, copy, uri_atom] = self.xdnd;
+        let [
+            _,
+            enter,
+            pos,
+            leave,
+            drop_ev,
+            status,
+            finished,
+            _,
+            copy,
+            uri_atom,
+        ] = self.xdnd;
         if cm.message_type == enter && enter != 0 {
             self.xdnd_src = cm.data[0] as c_ulong;
             self.xdnd_has_uri = self.xdnd_has_file_offer(cm, uri_atom);
@@ -1283,12 +3524,37 @@ impl X11Window {
         }
         if cm.message_type == pos && pos != 0 {
             self.xdnd_src = cm.data[0] as c_ulong;
-            let (rx, ry) = (c_int::from((cm.data[2] >> 16) as i16), c_int::from(cm.data[2] as i16));
+            let (rx, ry) = (
+                c_int::from((cm.data[2] >> 16) as i16),
+                c_int::from(cm.data[2] as i16),
+            );
             let (mut wx, mut wy, mut child) = (rx, ry, 0 as c_ulong);
-            if let Some(tc) = self.translate_coords { unsafe { tc(self.dpy, self.root_win, self.win, rx, ry, &mut wx, &mut wy, &mut child) }; }
-            let (acc, act) = if self.xdnd_has_uri { (1, copy as c_long) } else { (0, 0) };
+            if let Some(tc) = self.translate_coords {
+                unsafe {
+                    tc(
+                        self.dpy,
+                        self.root_win,
+                        self.win,
+                        rx,
+                        ry,
+                        &mut wx,
+                        &mut wy,
+                        &mut child,
+                    )
+                };
+            }
+            let (acc, act) = if self.xdnd_has_uri {
+                (1, copy as c_long)
+            } else {
+                (0, 0)
+            };
             self.send_xdnd_msg(self.xdnd_src, status, [self.win as c_long, acc, 0, 0, act]);
-            if self.xdnd_has_uri { self.file_drops.push(crate::dnd::InboundDropEvent::Hover { x: wx as f32, y: wy as f32 }); }
+            if self.xdnd_has_uri {
+                self.file_drops.push(crate::dnd::InboundDropEvent::Hover {
+                    x: wx as f32,
+                    y: wy as f32,
+                });
+            }
             return true;
         }
         if cm.message_type == leave && leave != 0 {
@@ -1297,27 +3563,72 @@ impl X11Window {
             return true;
         }
         if cm.message_type == drop_ev && drop_ev != 0 {
-            let src = if cm.data[0] != 0 { cm.data[0] as c_ulong } else { self.xdnd_src };
-            let paths = if self.xdnd_has_uri { self.fetch_xdnd_uris(cm.data[2] as c_ulong) } else { Vec::new() };
-            self.send_xdnd_msg(src, finished, [self.win as c_long, c_long::from(!paths.is_empty()), if paths.is_empty() { 0 } else { copy as c_long }, 0, 0]);
+            let src = if cm.data[0] != 0 {
+                cm.data[0] as c_ulong
+            } else {
+                self.xdnd_src
+            };
+            let paths = if self.xdnd_has_uri {
+                self.fetch_xdnd_uris(cm.data[2] as c_ulong)
+            } else {
+                Vec::new()
+            };
+            self.send_xdnd_msg(
+                src,
+                finished,
+                [
+                    self.win as c_long,
+                    c_long::from(!paths.is_empty()),
+                    if paths.is_empty() { 0 } else { copy as c_long },
+                    0,
+                    0,
+                ],
+            );
             (self.xdnd_src, self.xdnd_has_uri) = (0, false);
-            if !paths.is_empty() { self.file_drops.push(crate::dnd::InboundDropEvent::Drop(crate::dnd::DropData::Files(paths))); }
+            if !paths.is_empty() {
+                self.file_drops.push(crate::dnd::InboundDropEvent::Drop(
+                    crate::dnd::DropData::Files(paths),
+                ));
+            }
             return true;
         }
         false
     }
 
-    pub(super) fn poll_file_drops(&mut self, out: &mut Vec<crate::dnd::InboundDropEvent>) { out.append(&mut self.file_drops); }
+    pub(super) fn poll_file_drops(&mut self, out: &mut Vec<crate::dnd::InboundDropEvent>) {
+        out.append(&mut self.file_drops);
+    }
 
     fn lookup_key_event(&self, ev: &mut XEventBuf, is_press: bool) -> (c_ulong, String, bool) {
         let mut ks: c_ulong = 0;
-        if is_press && !self.xic.is_null() && let Some(utf8_fn) = self.utf8_lookup_string {
+        if is_press
+            && !self.xic.is_null()
+            && let Some(utf8_fn) = self.utf8_lookup_string
+        {
             let mut buf = vec![0u8; 64];
             let mut status: c_int = 0;
-            let mut n = unsafe { utf8_fn(self.xic, (ev as *mut XEventBuf).cast(), buf.as_mut_ptr().cast(), buf.len() as c_int, &mut ks, &mut status) };
+            let mut n = unsafe {
+                utf8_fn(
+                    self.xic,
+                    (ev as *mut XEventBuf).cast(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as c_int,
+                    &mut ks,
+                    &mut status,
+                )
+            };
             if status == X_BUFFER_OVERFLOW && n > 0 && n <= 4096 {
                 buf.resize(n as usize, 0);
-                n = unsafe { utf8_fn(self.xic, (ev as *mut XEventBuf).cast(), buf.as_mut_ptr().cast(), buf.len() as c_int, &mut ks, &mut status) };
+                n = unsafe {
+                    utf8_fn(
+                        self.xic,
+                        (ev as *mut XEventBuf).cast(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len() as c_int,
+                        &mut ks,
+                        &mut status,
+                    )
+                };
             }
             let text = if matches!(status, X_LOOKUP_CHARS | X_LOOKUP_BOTH) && n > 0 {
                 decode_x11_key_bytes(&buf[..(n as usize).min(buf.len())])
@@ -1325,23 +3636,46 @@ impl X11Window {
                 String::new()
             };
             let is_ime_commit = status == X_LOOKUP_CHARS && !text.is_empty();
-            if status == X_LOOKUP_KEY_SYM { return (ks, String::new(), false); }
+            if status == X_LOOKUP_KEY_SYM {
+                return (ks, String::new(), false);
+            }
             return (ks, text, is_ime_commit);
         }
         let mut buf = [0u8; 32];
-        let n = self.lookup_string.map_or(0, |f| unsafe { f((ev as *mut XEventBuf).cast(), buf.as_mut_ptr().cast(), buf.len() as c_int, &mut ks, null_mut()) });
-        let text = if is_press && n > 0 { decode_x11_key_bytes(&buf[..(n as usize).min(buf.len())]) } else { String::new() };
+        let n = self.lookup_string.map_or(0, |f| unsafe {
+            f(
+                (ev as *mut XEventBuf).cast(),
+                buf.as_mut_ptr().cast(),
+                buf.len() as c_int,
+                &mut ks,
+                null_mut(),
+            )
+        });
+        let text = if is_press && n > 0 {
+            decode_x11_key_bytes(&buf[..(n as usize).min(buf.len())])
+        } else {
+            String::new()
+        };
         (ks, text, false)
     }
 
     pub(super) fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
-        if self.close_pending { self.close_pending = false; out.push(NativeEvent::CloseRequested); return; }
-        if self.disconnected { return; }
+        if self.close_pending {
+            self.close_pending = false;
+            out.push(NativeEvent::CloseRequested);
+            return;
+        }
+        if self.disconnected {
+            return;
+        }
         let mut ev = XEventBuf([0; 48]);
         let mut pending_resize: Option<(u32, u32, bool)> = None;
         while unsafe { (self.pending)(self.dpy) } > 0 {
             unsafe { (self.next_event)(self.dpy, (&mut ev as *mut XEventBuf).cast()) };
-            if !self.xic.is_null() && let Some(fe) = self.filter_event && unsafe { fe((&mut ev as *mut XEventBuf).cast(), 0) } != 0 {
+            if !self.xic.is_null()
+                && let Some(fe) = self.filter_event
+                && unsafe { fe((&mut ev as *mut XEventBuf).cast(), 0) } != 0
+            {
                 continue;
             }
             let any = unsafe { &*(&ev as *const XEventBuf).cast::<XAnyEvent>() };
@@ -1353,13 +3687,23 @@ impl X11Window {
             }
             if ev_type == 28 && ev_win == self.root_win && self.atom_rm != 0 {
                 let prop_ev = unsafe { &*(&ev as *const XEventBuf).cast::<XPropertyEvent>() };
-                if prop_ev.atom == self.atom_rm && let Some(new_scale) = self.read_root_scale() && (new_scale - self.scale).abs() > 1e-4 {
-                    self.scale = new_scale;
-                    out.push(NativeEvent::ScaleChanged(new_scale));
+                if prop_ev.atom == self.atom_rm
+                    && let Some(new_scale) = self.read_root_scale()
+                    && let Some(changed) = x11_apply_root_dpi_change(
+                        &mut self.os_dpi,
+                        &mut self.scale,
+                        self.host_override,
+                        self.parent != 0,
+                        new_scale,
+                    )
+                {
+                    out.push(NativeEvent::ScaleChanged(changed));
                 }
                 continue;
             }
-            if ev_win != self.win { continue; }
+            if ev_win != self.win {
+                continue;
+            }
             match ev_type {
                 2 | 3 => {
                     let key_ev = unsafe { &*(&ev as *const XEventBuf).cast::<XKeyEvent>() };
@@ -1378,7 +3722,12 @@ impl X11Window {
                     let key = x11_keysym(ks, &text);
                     if !self.keys.admit(key, &text, mods, is_press) {
                         self.forward_raw_key(&ev);
-                        out.push(NativeEvent::KeyPassed { key, mods, pressed: is_press, xkb: None });
+                        out.push(NativeEvent::KeyPassed {
+                            key,
+                            mods,
+                            pressed: is_press,
+                            xkb: None,
+                        });
                     } else if is_press {
                         out.push(NativeEvent::KeyDown { key, text, mods });
                     } else {
@@ -1386,14 +3735,23 @@ impl X11Window {
                     }
                 }
                 4 => {
-                    let btn_ev = unsafe { &*(&ev as *const XEventBuf).cast::<super::dnd_outbound::XButtonEvent>() };
+                    let btn_ev = unsafe {
+                        &*(&ev as *const XEventBuf).cast::<super::dnd_outbound::XButtonEvent>()
+                    };
                     self.last_input_time = btn_ev.time as u32;
-                    if let Some(press) = super::dnd_outbound::x11_pointer_event_from_button(btn_ev) {
+                    if let Some(press) = super::dnd_outbound::x11_pointer_event_from_button(btn_ev)
+                    {
                         self.last_press = Some(press);
                     }
-                    if btn_ev.button == 1 && let (Some(session), Some(conn)) = (self.outbound_drag.as_mut(), self.x11rb_conn.as_deref()) {
+                    if btn_ev.button == 1
+                        && let (Some(session), Some(conn)) =
+                            (self.outbound_drag.as_mut(), self.x11rb_conn.as_deref())
+                    {
                         let syn = super::dnd_outbound::x11_synthetic_button_press(btn_ev);
-                        if !matches!(session.handle_event(conn, &syn), Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)) {
+                        if !matches!(
+                            session.handle_event(conn, &syn),
+                            Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)
+                        ) {
                             self.outbound_drag = None;
                             self.wake.wake();
                         }
@@ -1404,41 +3762,76 @@ impl X11Window {
                         5 => out.push(NativeEvent::Wheel(0.0, -1.0, mods)),
                         6 => out.push(NativeEvent::Wheel(-1.0, 0.0, mods)),
                         7 => out.push(NativeEvent::Wheel(1.0, 0.0, mods)),
-                        btn => out.push(NativeEvent::PointerDown(btn as u8, btn_ev.x as f32, btn_ev.y as f32, mods)),
+                        btn => out.push(NativeEvent::PointerDown(
+                            btn as u8,
+                            btn_ev.x as f32,
+                            btn_ev.y as f32,
+                            mods,
+                        )),
                     }
                 }
                 5 => {
-                    let btn_ev = unsafe { &*(&ev as *const XEventBuf).cast::<super::dnd_outbound::XButtonEvent>() };
+                    let btn_ev = unsafe {
+                        &*(&ev as *const XEventBuf).cast::<super::dnd_outbound::XButtonEvent>()
+                    };
                     self.last_input_time = btn_ev.time as u32;
                     match btn_ev.button {
                         4..=7 => {}
-                        btn => out.push(NativeEvent::PointerUp(btn as u8, btn_ev.x as f32, btn_ev.y as f32, x11_mods(btn_ev.state as i32))),
+                        btn => out.push(NativeEvent::PointerUp(
+                            btn as u8,
+                            btn_ev.x as f32,
+                            btn_ev.y as f32,
+                            x11_mods(btn_ev.state as i32),
+                        )),
                     }
                 }
                 6 => {
                     let mot = unsafe { &*(&ev as *const XEventBuf).cast::<XMotionEvent>() };
-                    out.push(NativeEvent::PointerMove(mot.x as f32, mot.y as f32, x11_mods(mot.state as i32)));
+                    out.push(NativeEvent::PointerMove(
+                        mot.x as f32,
+                        mot.y as f32,
+                        x11_mods(mot.state as i32),
+                    ));
                 }
                 7 => out.push(NativeEvent::PointerEnter),
                 8 => out.push(NativeEvent::PointerLeave),
                 9 => {
-                    if !self.xic.is_null() && let Some(f) = self.set_ic_focus { unsafe { f(self.xic) }; }
+                    if !self.xic.is_null()
+                        && let Some(f) = self.set_ic_focus
+                    {
+                        unsafe { f(self.xic) };
+                    }
                     out.push(NativeEvent::FocusChanged(true));
                 }
                 10 => {
-                    if !self.xic.is_null() && let Some(f) = self.unset_ic_focus { unsafe { f(self.xic) }; }
-                    if !self.ime_state.is_null() { unsafe { &mut *self.ime_state }.clear(); }
+                    if !self.xic.is_null()
+                        && let Some(f) = self.unset_ic_focus
+                    {
+                        unsafe { f(self.xic) };
+                    }
+                    if !self.ime_state.is_null() {
+                        unsafe { &mut *self.ime_state }.clear();
+                    }
                     out.push(NativeEvent::FocusChanged(false));
                 }
                 12 => out.push(NativeEvent::Expose),
-                22 => if !pending_resize.is_some_and(|(_, _, fp)| fp) {
-                    let cfg = unsafe { &*(&ev as *const XEventBuf).cast::<XConfigureEvent>() };
-                    pending_resize = Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32, false));
-                },
-                30 => self.serve_selection_request(unsafe { &*(&ev as *const XEventBuf).cast::<XSelectionRequestEvent>() }),
+                22 => {
+                    if !pending_resize.is_some_and(|(_, _, fp)| fp) {
+                        let cfg = unsafe { &*(&ev as *const XEventBuf).cast::<XConfigureEvent>() };
+                        pending_resize =
+                            Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32, false));
+                    }
+                }
+                30 => self.serve_selection_request(unsafe {
+                    &*(&ev as *const XEventBuf).cast::<XSelectionRequestEvent>()
+                }),
                 33 => {
                     let cm = unsafe { &*(&ev as *const XEventBuf).cast::<XClientMessageEvent>() };
-                    if !self.handle_xdnd(cm) && self.atom_wm_delete != 0 && cm.data[0] as c_ulong == self.atom_wm_delete && cm.message_type == self.atom_wm_protocols {
+                    if !self.handle_xdnd(cm)
+                        && self.atom_wm_delete != 0
+                        && cm.data[0] as c_ulong == self.atom_wm_delete
+                        && cm.message_type == self.atom_wm_protocols
+                    {
                         out.push(NativeEvent::CloseRequested);
                     }
                 }
@@ -1448,39 +3841,84 @@ impl X11Window {
         if let Some((w, h)) = self.pending_dock_resize.take() {
             out.push(NativeEvent::Resize(w, h));
         }
-        if let Some((w, h, from_parent)) = pending_resize && (w, h) != (self.cur_w, self.cur_h) {
+        if let Some((w, h, from_parent)) = pending_resize
+            && (w, h) != (self.cur_w, self.cur_h)
+        {
             (self.cur_w, self.cur_h) = (w, h);
-            if from_parent { unsafe { (self.resize_win)(self.dpy, self.win, w, h); (self.flush)(self.dpy); } }
+            if from_parent {
+                unsafe {
+                    (self.resize_win)(self.dpy, self.win, w, h);
+                    (self.flush)(self.dpy);
+                }
+            }
             out.push(NativeEvent::Resize(w, h));
         }
         self.pump_outbound_drag(out);
     }
 
     fn ensure_shm_buffer(&mut self, w: u32, h: u32) -> bool {
-        if self.shm_disabled { return false; }
-        let Some(fns) = self.shm_fns.as_ref() else { return false; };
-        if self.shm_buf.as_ref().is_some_and(|b| b.width == w && b.height == h && b.attached) {
+        if self.shm_disabled {
+            return false;
+        }
+        let Some(fns) = self.shm_fns.as_ref() else {
+            return false;
+        };
+        if self
+            .shm_buf
+            .as_ref()
+            .is_some_and(|b| b.width == w && b.height == h && b.attached)
+        {
             return true;
         }
         if let Some(old) = self.shm_buf.take() {
             old.destroy(self.dpy, fns, self.sync);
         }
-        let mut info = Box::new(XShmSegmentInfo { shmseg: 0, shmid: -1, shmaddr: null_mut(), read_only: 0 });
-        let img = unsafe { (fns.create_image)(self.dpy, self.visual, self.depth, 2, null_mut(), info.as_mut(), w, h) };
+        let mut info = Box::new(XShmSegmentInfo {
+            shmseg: 0,
+            shmid: -1,
+            shmaddr: null_mut(),
+            read_only: 0,
+        });
+        let img = unsafe {
+            (fns.create_image)(
+                self.dpy,
+                self.visual,
+                self.depth,
+                2,
+                null_mut(),
+                info.as_mut(),
+                w,
+                h,
+            )
+        };
         if img.is_null() {
             self.shm_disabled = true;
             return false;
         }
         let Some(size) = (unsafe {
-            shm_image_matches_packed_rgba32((*img).bits_per_pixel, (*img).bytes_per_line, (*img).height, w, h)
+            shm_image_matches_packed_rgba32(
+                (*img).bits_per_pixel,
+                (*img).bytes_per_line,
+                (*img).height,
+                w,
+                h,
+            )
         }) else {
-            unsafe { if let Some(d) = (*img).f.destroy_image { d(img); } }
+            unsafe {
+                if let Some(d) = (*img).f.destroy_image {
+                    d(img);
+                }
+            }
             self.shm_disabled = true;
             return false;
         };
         let shmid = unsafe { shmget(IPC_PRIVATE, size, IPC_CREAT | 0o600) };
         if shmid < 0 {
-            unsafe { if let Some(d) = (*img).f.destroy_image { d(img); } }
+            unsafe {
+                if let Some(d) = (*img).f.destroy_image {
+                    d(img);
+                }
+            }
             self.shm_disabled = true;
             return false;
         }
@@ -1488,7 +3926,9 @@ impl X11Window {
         if addr.is_null() || addr == (-1isize) as *mut c_void {
             unsafe {
                 shmctl(shmid, IPC_RMID, null_mut());
-                if let Some(d) = (*img).f.destroy_image { d(img); }
+                if let Some(d) = (*img).f.destroy_image {
+                    d(img);
+                }
             }
             self.shm_disabled = true;
             return false;
@@ -1496,15 +3936,25 @@ impl X11Window {
         info.shmid = shmid;
         info.shmaddr = addr.cast();
         info.read_only = 0;
-        unsafe { (*img).data = addr.cast(); }
+        unsafe {
+            (*img).data = addr.cast();
+        }
 
         let attached = {
             let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             X11_SHM_ERR.store(false, Ordering::Release);
-            let prev = self.set_error_handler.map(|seh| unsafe { seh(Some(x11_record_shm_error)) });
+            let prev = self
+                .set_error_handler
+                .map(|seh| unsafe { seh(Some(x11_record_shm_error)) });
             let ok = unsafe { (fns.attach)(self.dpy, info.as_mut()) } != 0;
-            if let Some(xsync) = self.sync { unsafe { xsync(self.dpy, 0) }; } else { unsafe { (self.flush)(self.dpy) }; }
-            if let (Some(seh), Some(p)) = (self.set_error_handler, prev) { unsafe { seh(p) }; }
+            if let Some(xsync) = self.sync {
+                unsafe { xsync(self.dpy, 0) };
+            } else {
+                unsafe { (self.flush)(self.dpy) };
+            }
+            if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
+                unsafe { seh(p) };
+            }
             ok && !X11_SHM_ERR.load(Ordering::Acquire)
         };
         // Mark segment for automatic kernel reclaim once both server and client detach.
@@ -1512,13 +3962,22 @@ impl X11Window {
         if !attached {
             unsafe {
                 (*img).data = null_mut();
-                if let Some(d) = (*img).f.destroy_image { d(img); }
+                if let Some(d) = (*img).f.destroy_image {
+                    d(img);
+                }
                 shmdt(addr);
             }
             self.shm_disabled = true;
             return false;
         }
-        self.shm_buf = Some(XShmBuffer { image: img, info, width: w, height: h, size, attached: true });
+        self.shm_buf = Some(XShmBuffer {
+            image: img,
+            info,
+            width: w,
+            height: h,
+            size,
+            attached: true,
+        });
         true
     }
 
@@ -1532,24 +3991,52 @@ impl X11Window {
             && let (Some(fns), Some(shm)) = (self.shm_fns.as_ref(), self.shm_buf.as_mut())
             && shm.size >= rgba.len()
         {
-            let dst = unsafe { std::slice::from_raw_parts_mut(shm.info.shmaddr.cast::<u8>(), rgba.len()) };
-            for (s, d) in rgba.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(shm.info.shmaddr.cast::<u8>(), rgba.len())
+            };
+            for (s, d) in rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
                 d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
             }
             unsafe {
                 (fns.put_image)(self.dpy, self.win, self.gc, shm.image, 0, 0, 0, 0, w, h, 0);
-                if let Some(xsync) = self.sync { xsync(self.dpy, 0); } else { (self.flush)(self.dpy); }
+                if let Some(xsync) = self.sync {
+                    xsync(self.dpy, 0);
+                } else {
+                    (self.flush)(self.dpy);
+                }
             }
             return Ok(());
         }
         rgba_to_bgra(rgba, &mut self.bgra);
-        let img = unsafe { (self.create_image)(self.dpy, self.visual, self.depth, 2, 0, self.bgra.as_mut_ptr().cast(), w, h, 32, 0) };
-        if img.is_null() { return Err(WindowError::PresentFailed); }
+        let img = unsafe {
+            (self.create_image)(
+                self.dpy,
+                self.visual,
+                self.depth,
+                2,
+                0,
+                self.bgra.as_mut_ptr().cast(),
+                w,
+                h,
+                32,
+                0,
+            )
+        };
+        if img.is_null() {
+            return Err(WindowError::PresentFailed);
+        }
         unsafe {
             (self.put_image)(self.dpy, self.win, self.gc, img, 0, 0, 0, 0, w, h);
             (self.flush)(self.dpy);
             (*img).data = null_mut();
-            if let Some(d) = (*img).f.destroy_image { d(img); }
+            if let Some(d) = (*img).f.destroy_image {
+                d(img);
+            }
         }
         Ok(())
     }
@@ -1557,21 +4044,75 @@ impl X11Window {
     pub(super) fn resize(&mut self, w: u32, h: u32) {
         let (w, h) = (w.max(1), h.max(1));
         (self.cur_w, self.cur_h) = (w, h);
-        unsafe { (self.resize_win)(self.dpy, self.win, w, h); (self.flush)(self.dpy); }
+        unsafe {
+            (self.resize_win)(self.dpy, self.win, w, h);
+            (self.flush)(self.dpy);
+        }
     }
-    pub(super) fn is_dock_reserved(&self) -> bool { self.dock_reserved }
-    pub(super) fn dock_edge(&self) -> Option<crate::shell::DockEdge> { self.dock_options.as_ref().map(|d| d.edge) }
+    fn refresh_dock_geometry(&mut self, output: Option<&str>) -> Vec<(i32, i32, u32, u32)> {
+        if self.root_win != 0
+            && let Some(ga) = self.get_attrs
+        {
+            let mut rattrs: XWindowAttributes = unsafe { std::mem::zeroed() };
+            if unsafe { ga(self.dpy, self.root_win, &mut rattrs) } != 0
+                && rattrs.width > 0
+                && rattrs.height > 0
+            {
+                self.dock_root_size = (rattrs.width as u32, rattrs.height as u32);
+            }
+        }
+        let monitors = query_xrandr_monitors(self.dpy, self.root_win);
+        let rects: Vec<(i32, i32, u32, u32)> = monitors.iter().map(|m| m.rect).collect();
+        self.dock_monitor_rect = output
+            .and_then(|name| monitors.iter().find(|m| m.name == name))
+            .or_else(|| monitors.iter().find(|m| m.primary))
+            .or_else(|| monitors.first())
+            .map_or((0, 0, self.dock_root_size.0, self.dock_root_size.1), |m| {
+                m.rect
+            });
+        rects
+    }
+
+    pub(super) fn is_dock_reserved(&self) -> bool {
+        self.dock_reserved
+    }
+    pub(super) fn dock_edge(&self) -> Option<crate::shell::DockEdge> {
+        self.dock_options.as_ref().map(|d| d.edge)
+    }
     pub(super) fn set_dock_thickness(&mut self, thickness_px: u32) -> Option<(u32, u32)> {
-        let opts = self.dock_options.as_mut()?;
-        opts.thickness_px = super::dock::clamp_dock_thickness(thickness_px);
-        let (edge, thick) = (opts.edge, opts.thickness_px);
+        let (edge, thick, output) = {
+            let opts = self.dock_options.as_mut()?;
+            opts.thickness_px = super::dock::clamp_dock_thickness(thickness_px);
+            (opts.edge, opts.thickness_px, opts.output.clone())
+        };
+        let monitor_rects = self.refresh_dock_geometry(output.as_deref());
+        let scale = self.scale;
         let (px, py, pw, ph, struts) = if self.dock_reserved {
-            match super::dock::x11_dock_geometry_and_strut(edge, thick, self.dock_monitor_rect, self.dock_root_size, true) {
-                Ok(((px, py, pw, ph), partial, strut)) => (px, py, pw, ph, Some((partial, strut))),
-                Err(_) => { let (px, py, pw, ph) = super::dock::x11_fallback_dock_rect(edge, thick, self.dock_monitor_rect); (px, py, pw, ph, None) }
+            match super::dock::x11_dock_geometry_and_strut(
+                edge,
+                thick,
+                scale,
+                self.dock_monitor_rect,
+                &monitor_rects,
+                self.dock_root_size,
+                true,
+            ) {
+                Ok(((px, py, pw, ph), partial, legacy_strut)) => {
+                    (px, py, pw, ph, Some((partial, legacy_strut)))
+                }
+                Err(_) => {
+                    let (px, py, pw, ph) = super::dock::x11_fallback_dock_rect(
+                        edge,
+                        thick,
+                        scale,
+                        self.dock_monitor_rect,
+                    );
+                    (px, py, pw, ph, None)
+                }
             }
         } else {
-            let (px, py, pw, ph) = super::dock::x11_fallback_dock_rect(edge, thick, self.dock_monitor_rect);
+            let (px, py, pw, ph) =
+                super::dock::x11_fallback_dock_rect(edge, thick, scale, self.dock_monitor_rect);
             (px, py, pw, ph, None)
         };
         if (pw, ph) != (self.cur_w, self.cur_h) {
@@ -1580,35 +4121,114 @@ impl X11Window {
         }
         (self.cur_w, self.cur_h) = (pw, ph);
         unsafe {
-            if let Some(mrw) = self.move_resize_win { mrw(self.dpy, self.win, px, py, pw, ph); }
-            else { (self.resize_win)(self.dpy, self.win, pw, ph); }
-            if let (Some((partial, strut)), Some(cp)) = (struts, self.change_prop) {
-                let (p32, s32) = (partial.map(c_ulong::from), strut.map(c_ulong::from));
-                if self.atom_strut_partial != 0 { cp(self.dpy, self.win, self.atom_strut_partial, 6, 32, 0, p32.as_ptr().cast(), 12); }
-                if self.atom_strut != 0 { cp(self.dpy, self.win, self.atom_strut, 6, 32, 0, s32.as_ptr().cast(), 4); }
+            if struts.is_none() {
+                set_fallback_position_hints(
+                    self.dpy,
+                    self.win,
+                    self.set_wm_normal_hints,
+                    (px, py, pw, ph),
+                );
+            }
+            if let Some(mrw) = self.move_resize_win {
+                mrw(self.dpy, self.win, px, py, pw, ph);
+            } else {
+                (self.resize_win)(self.dpy, self.win, pw, ph);
+            }
+            if let Some((partial, legacy_strut)) = struts {
+                if let Some(cp) = self.change_prop {
+                    let p32 = partial.map(c_ulong::from);
+                    if self.atom_strut_partial != 0 {
+                        cp(
+                            self.dpy,
+                            self.win,
+                            self.atom_strut_partial,
+                            6,
+                            32,
+                            0,
+                            p32.as_ptr().cast(),
+                            12,
+                        );
+                    }
+                    if self.atom_strut != 0 {
+                        if let Some(strut) = legacy_strut {
+                            let s32 = strut.map(c_ulong::from);
+                            cp(
+                                self.dpy,
+                                self.win,
+                                self.atom_strut,
+                                6,
+                                32,
+                                0,
+                                s32.as_ptr().cast(),
+                                4,
+                            );
+                        } else if let Some(dp) = self.delete_prop {
+                            dp(self.dpy, self.win, self.atom_strut);
+                        }
+                    }
+                }
+            } else if self.dock_reserved
+                && let Some(dp) = self.delete_prop
+            {
+                if self.atom_strut_partial != 0 {
+                    dp(self.dpy, self.win, self.atom_strut_partial);
+                }
+                if self.atom_strut != 0 {
+                    dp(self.dpy, self.win, self.atom_strut);
+                }
             }
             (self.flush)(self.dpy);
-            if let Some(s) = self.sync { s(self.dpy, 0); }
+            if let Some(s) = self.sync {
+                s(self.dpy, 0);
+            }
         }
         Some((pw, ph))
     }
     pub(super) fn set_cursor(&mut self, c: NativeCursor) {
-        if self.last_cursor == Some(c) { return; }
+        if self.last_cursor == Some(c) {
+            return;
+        }
         self.last_cursor = Some(c);
-        if self.cur_cursor != 0 && let Some(fc) = self.free_cursor { unsafe { fc(self.dpy, self.cur_cursor) }; self.cur_cursor = 0; }
+        if self.cur_cursor != 0
+            && let Some(fc) = self.free_cursor
+        {
+            unsafe { fc(self.dpy, self.cur_cursor) };
+            self.cur_cursor = 0;
+        }
         let shape = match c {
-            NativeCursor::Default => { if let Some(uc) = self.undefine_cursor { unsafe { uc(self.dpy, self.win); (self.flush)(self.dpy); } } return; }
-            NativeCursor::Pointer => 60, NativeCursor::Text => 152, NativeCursor::Grab | NativeCursor::Grabbing | NativeCursor::Move => 52,
-            NativeCursor::EwResize => 108, NativeCursor::NsResize => 116, NativeCursor::NwseResize => 136, NativeCursor::NeswResize => 134,
-            NativeCursor::Crosshair => 34, NativeCursor::NotAllowed => 0,
+            NativeCursor::Default => {
+                if let Some(uc) = self.undefine_cursor {
+                    unsafe {
+                        uc(self.dpy, self.win);
+                        (self.flush)(self.dpy);
+                    }
+                }
+                return;
+            }
+            NativeCursor::Pointer => 60,
+            NativeCursor::Text => 152,
+            NativeCursor::Grab | NativeCursor::Grabbing | NativeCursor::Move => 52,
+            NativeCursor::EwResize => 108,
+            NativeCursor::NsResize => 116,
+            NativeCursor::NwseResize => 136,
+            NativeCursor::NeswResize => 134,
+            NativeCursor::Crosshair => 34,
+            NativeCursor::NotAllowed => 0,
         };
         if let (Some(cfc), Some(dc)) = (self.create_font_cursor, self.define_cursor) {
             let cid = unsafe { cfc(self.dpy, shape) };
-            if cid != 0 { self.cur_cursor = cid; unsafe { dc(self.dpy, self.win, cid); (self.flush)(self.dpy); } }
+            if cid != 0 {
+                self.cur_cursor = cid;
+                unsafe {
+                    dc(self.dpy, self.win, cid);
+                    (self.flush)(self.dpy);
+                }
+            }
         }
     }
     pub(super) fn destroy(&mut self) {
-        if let (Some(session), Some(conn)) = (self.outbound_drag.take(), self.x11rb_conn.as_deref()) {
+        if let (Some(session), Some(conn)) = (self.outbound_drag.take(), self.x11rb_conn.as_deref())
+        {
             let _ = session.cancel(conn);
         }
         self.x11rb_conn = None;
@@ -1617,24 +4237,55 @@ impl X11Window {
             shm.destroy(self.dpy, fns, self.sync);
         }
         if !self.xic.is_null() {
-            if let Some(dic) = self.destroy_ic { unsafe { dic(self.xic) }; }
+            if let Some(dic) = self.destroy_ic {
+                unsafe { dic(self.xic) };
+            }
             self.xic = null_mut();
         }
         if !self.xim.is_null() {
-            if let Some(cim) = self.close_im { unsafe { cim(self.xim) }; }
+            if let Some(cim) = self.close_im {
+                unsafe { cim(self.xim) };
+            }
             self.xim = null_mut();
         }
         if !self.ime_state.is_null() {
-            unsafe { drop(Box::from_raw(self.ime_state)); }
+            unsafe {
+                drop(Box::from_raw(self.ime_state));
+            }
             self.ime_state = null_mut();
         }
-        if self.cur_cursor != 0 && let Some(fc) = self.free_cursor { unsafe { fc(self.dpy, self.cur_cursor) }; self.cur_cursor = 0; }
-        if self.dock_reserved && let Some(dp) = self.delete_prop {
-            if self.atom_strut_partial != 0 { unsafe { dp(self.dpy, self.win, self.atom_strut_partial) }; }
-            if self.atom_strut != 0 { unsafe { dp(self.dpy, self.win, self.atom_strut) }; }
+        if self.cur_cursor != 0
+            && let Some(fc) = self.free_cursor
+        {
+            unsafe { fc(self.dpy, self.cur_cursor) };
+            self.cur_cursor = 0;
         }
-        if self.colormap != 0 && let Some(fc) = opt_sym!(self.lib, "XFreeColormap", unsafe extern "C" fn(Ptr, c_ulong) -> c_int) { unsafe { fc(self.dpy, self.colormap) }; self.colormap = 0; }
-        unsafe { (self.free_gc)(self.dpy, self.gc); (self.destroy_win)(self.dpy, self.win); (self.close_dpy)(self.dpy); dlclose(self.lib); }
+        if self.dock_reserved
+            && let Some(dp) = self.delete_prop
+        {
+            if self.atom_strut_partial != 0 {
+                unsafe { dp(self.dpy, self.win, self.atom_strut_partial) };
+            }
+            if self.atom_strut != 0 {
+                unsafe { dp(self.dpy, self.win, self.atom_strut) };
+            }
+        }
+        if self.colormap != 0
+            && let Some(fc) = opt_sym!(
+                self.lib,
+                "XFreeColormap",
+                unsafe extern "C" fn(Ptr, c_ulong) -> c_int
+            )
+        {
+            unsafe { fc(self.dpy, self.colormap) };
+            self.colormap = 0;
+        }
+        unsafe {
+            (self.free_gc)(self.dpy, self.gc);
+            (self.destroy_win)(self.dpy, self.win);
+            (self.close_dpy)(self.dpy);
+            dlclose(self.lib);
+        }
     }
 }
 
@@ -1644,20 +4295,54 @@ mod tests {
 
     #[test]
     fn x11_clipboard_type_checking_and_decoding() {
-        let atoms = X11ClipboardAtoms { utf8_string: 100, string: 31, text_plain_utf8: 101, incr: 102 };
-        assert_eq!(decode_x11_clipboard_bytes(100, 8, "Hello \u{1F3B5}".as_bytes(), atoms).as_deref(), Some("Hello \u{1F3B5}"));
-        assert_eq!(decode_x11_clipboard_bytes(101, 8, b"text/plain utf8", atoms).as_deref(), Some("text/plain utf8"));
-        assert_eq!(decode_x11_clipboard_bytes(31, 8, b"Caf\xe9", atoms).as_deref(), Some("Caf\u{00E9}"));
-        assert_eq!(decode_x11_clipboard_bytes(100, 8, &[0xFF, 0xFE, 0x80], atoms), None, "invalid UTF-8 must be rejected");
-        assert_eq!(decode_x11_clipboard_bytes(200, 8, b"\x89PNG\r\n", atoms), None, "image/png MIME type must be rejected");
-        assert_eq!(decode_x11_clipboard_bytes(100, 32, b"abcd", atoms), None, "non-8-bit format must be rejected");
+        let atoms = X11ClipboardAtoms {
+            utf8_string: 100,
+            string: 31,
+            text_plain_utf8: 101,
+            incr: 102,
+        };
+        assert_eq!(
+            decode_x11_clipboard_bytes(100, 8, "Hello \u{1F3B5}".as_bytes(), atoms).as_deref(),
+            Some("Hello \u{1F3B5}")
+        );
+        assert_eq!(
+            decode_x11_clipboard_bytes(101, 8, b"text/plain utf8", atoms).as_deref(),
+            Some("text/plain utf8")
+        );
+        assert_eq!(
+            decode_x11_clipboard_bytes(31, 8, b"Caf\xe9", atoms).as_deref(),
+            Some("Caf\u{00E9}")
+        );
+        assert_eq!(
+            decode_x11_clipboard_bytes(100, 8, &[0xFF, 0xFE, 0x80], atoms),
+            None,
+            "invalid UTF-8 must be rejected"
+        );
+        assert_eq!(
+            decode_x11_clipboard_bytes(200, 8, b"\x89PNG\r\n", atoms),
+            None,
+            "image/png MIME type must be rejected"
+        );
+        assert_eq!(
+            decode_x11_clipboard_bytes(100, 32, b"abcd", atoms),
+            None,
+            "non-8-bit format must be rejected"
+        );
     }
 
     #[test]
     fn x11_clipboard_incr_chunk_assembly() {
-        let atoms = X11ClipboardAtoms { utf8_string: 100, string: 31, text_plain_utf8: 101, incr: 102 };
+        let atoms = X11ClipboardAtoms {
+            utf8_string: 100,
+            string: 31,
+            text_plain_utf8: 101,
+            incr: 102,
+        };
         let mut incr = IncrAssembler::new(atoms);
-        assert_eq!(incr.push_chunk(100, 8, &[b'H', b'i', b' ', 0xF0, 0x9F]), Ok(true));
+        assert_eq!(
+            incr.push_chunk(100, 8, &[b'H', b'i', b' ', 0xF0, 0x9F]),
+            Ok(true)
+        );
         assert_eq!(incr.push_chunk(100, 8, &[0x8E, 0xB5]), Ok(true));
         assert_eq!(incr.push_chunk(100, 8, &[]), Ok(false));
         assert_eq!(incr.finish().as_deref(), Some("Hi \u{1F3B5}"));
@@ -1668,14 +4353,26 @@ mod tests {
         let mut too_big = IncrAssembler::new(atoms);
         let half = vec![b'a'; 600 * 1024];
         assert_eq!(too_big.push_chunk(100, 8, &half), Ok(true));
-        assert_eq!(too_big.push_chunk(100, 8, &half), Err(()), "INCR > 1 MiB must be rejected");
+        assert_eq!(
+            too_big.push_chunk(100, 8, &half),
+            Err(()),
+            "INCR > 1 MiB must be rejected"
+        );
     }
 
     #[test]
     fn x11_utf8_and_latin1_key_decoding_and_ime_preedit() {
         assert_eq!(decode_x11_key_bytes("café 日本".as_bytes()), "café 日本");
-        assert_eq!(decode_x11_key_bytes(&[0xE9]), "é", "Latin-1 fallback must not drop accented chars");
-        assert_eq!(decode_x11_key_bytes(b"\x03a\x1B"), "a", "control bytes stripped");
+        assert_eq!(
+            decode_x11_key_bytes(&[0xE9]),
+            "é",
+            "Latin-1 fallback must not drop accented chars"
+        );
+        assert_eq!(
+            decode_x11_key_bytes(b"\x03a\x1B"),
+            "a",
+            "control bytes stripped"
+        );
 
         let mut ime = X11ImeState::new();
         ime.apply_draw(0, 0, Some("に"));
@@ -1717,7 +4414,13 @@ mod tests {
             chg_length: 0,
             text: &mut mb_text,
         };
-        unsafe { xim_preedit_draw(null_mut(), client, (&mut mb_draw as *mut XimPreeditDrawCallbackStruct).cast()) };
+        unsafe {
+            xim_preedit_draw(
+                null_mut(),
+                client,
+                (&mut mb_draw as *mut XimPreeditDrawCallbackStruct).cast(),
+            )
+        };
 
         // 2. Wide-char (`encoding_is_wchar = 1`): replace 2 chars with "日本語" (3 u32 codepoints).
         let mut wc: Vec<u32> = vec!['日' as u32, '本' as u32, '語' as u32];
@@ -1733,7 +4436,13 @@ mod tests {
             chg_length: 2,
             text: &mut wc_text,
         };
-        unsafe { xim_preedit_draw(null_mut(), client, (&mut wc_draw as *mut XimPreeditDrawCallbackStruct).cast()) };
+        unsafe {
+            xim_preedit_draw(
+                null_mut(),
+                client,
+                (&mut wc_draw as *mut XimPreeditDrawCallbackStruct).cast(),
+            )
+        };
         unsafe { xim_preedit_done(null_mut(), client, null_mut()) };
 
         assert_eq!(
@@ -1748,10 +4457,25 @@ mod tests {
 
     #[test]
     fn x11_mit_shm_stride_guard_rejects_padded_or_non_32bpp_images() {
-        assert_eq!(shm_image_matches_packed_rgba32(32, 64 * 4, 48, 64, 48), Some(64 * 4 * 48));
-        assert_eq!(shm_image_matches_packed_rgba32(32, 64 * 4 + 16, 48, 64, 48), None, "padded stride must fall back");
-        assert_eq!(shm_image_matches_packed_rgba32(24, 64 * 4, 48, 64, 48), None, "non-32bpp must fall back");
-        assert_eq!(shm_image_matches_packed_rgba32(32, 64 * 4, 40, 64, 48), None, "height mismatch must fall back");
+        assert_eq!(
+            shm_image_matches_packed_rgba32(32, 64 * 4, 48, 64, 48),
+            Some(64 * 4 * 48)
+        );
+        assert_eq!(
+            shm_image_matches_packed_rgba32(32, 64 * 4 + 16, 48, 64, 48),
+            None,
+            "padded stride must fall back"
+        );
+        assert_eq!(
+            shm_image_matches_packed_rgba32(24, 64 * 4, 48, 64, 48),
+            None,
+            "non-32bpp must fall back"
+        );
+        assert_eq!(
+            shm_image_matches_packed_rgba32(32, 64 * 4, 40, 64, 48),
+            None,
+            "height mismatch must fall back"
+        );
     }
 
     #[test]
@@ -1763,25 +4487,78 @@ mod tests {
     }
 
     #[test]
+    fn x11_embedded_os_dpi_stays_one_and_top_level_honors_host_override() {
+        // Embedded (parent != 0): os_dpi remains 1.0 and root Xft.dpi ScaleChanged is suppressed.
+        let (mut os_dpi, mut scale) = (1.0, 1.0);
+        assert_eq!(
+            x11_apply_root_dpi_change(&mut os_dpi, &mut scale, None, true, 1.5),
+            None
+        );
+        assert_eq!((os_dpi, scale), (1.0, 1.0));
+        scale = 1.25; // Host called gui_set_scale(1.25)
+        assert_eq!(
+            x11_apply_root_dpi_change(&mut os_dpi, &mut scale, Some(1.25), true, 2.0),
+            None
+        );
+        assert_eq!((os_dpi, scale), (1.0, 1.25));
+
+        // Top-level (parent == 0) without host_override updates os_dpi and scale.
+        let (mut top_os, mut top_scale) = (1.0, 1.0);
+        assert_eq!(
+            x11_apply_root_dpi_change(&mut top_os, &mut top_scale, None, false, 1.5),
+            Some(1.5)
+        );
+        assert_eq!((top_os, top_scale), (1.5, 1.5));
+
+        // Top-level with explicit host_override = Some(1.0) records os_dpi without overwriting scale.
+        top_scale = 1.0;
+        assert_eq!(
+            x11_apply_root_dpi_change(&mut top_os, &mut top_scale, Some(1.0), false, 2.0),
+            None
+        );
+        assert_eq!((top_os, top_scale), (2.0, 1.0));
+    }
+
+    #[test]
     fn x11_window_set_cursor_caches_last_cursor_and_presents_via_mit_shm_and_fallback() {
-        if std::env::var_os("DISPLAY").is_none() { return; }
-        let Ok(mut win) = X11Window::open_with_options(0, 64, 64, &super::super::WindowOpenOptions::default()) else { return; };
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let Ok(mut win) =
+            X11Window::open_with_options(0, 64, 64, &super::super::WindowOpenOptions::default())
+        else {
+            return;
+        };
         win.set_cursor(NativeCursor::Pointer);
         let first_id = win.cur_cursor;
-        assert_ne!(first_id, 0, "XCreateFontCursor should allocate a non-zero cursor handle");
+        assert_ne!(
+            first_id, 0,
+            "XCreateFontCursor should allocate a non-zero cursor handle"
+        );
         win.set_cursor(NativeCursor::Pointer);
-        assert_eq!(win.cur_cursor, first_id, "unchanged cursor must reuse existing X11 cursor without recreating it");
+        assert_eq!(
+            win.cur_cursor, first_id,
+            "unchanged cursor must reuse existing X11 cursor without recreating it"
+        );
         win.set_cursor(NativeCursor::Default);
-        assert_eq!(win.cur_cursor, 0, "Default cursor should undefine custom cursor");
+        assert_eq!(
+            win.cur_cursor, 0,
+            "Default cursor should undefine custom cursor"
+        );
 
         let frame = vec![0x80u8; 64 * 64 * 4];
-        win.present_rgba8(64, 64, &frame).expect("MIT-SHM or PutImage present must succeed");
+        win.present_rgba8(64, 64, &frame)
+            .expect("MIT-SHM or PutImage present must succeed");
         if win.shm_fns.is_some() && !win.shm_disabled {
-            assert!(win.uses_mit_shm(), "Xvfb with MIT-SHM must use XShm fast path");
+            assert!(
+                win.uses_mit_shm(),
+                "Xvfb with MIT-SHM must use XShm fast path"
+            );
         }
         // Force fallback to XPutImage and verify it also succeeds seamlessly.
         win.shm_disabled = true;
-        win.present_rgba8(64, 64, &frame).expect("PutImage fallback must succeed");
+        win.present_rgba8(64, 64, &frame)
+            .expect("PutImage fallback must succeed");
         win.destroy();
     }
 }
