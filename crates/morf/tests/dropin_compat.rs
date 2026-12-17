@@ -7,13 +7,21 @@ fn morf_dsl_frame_works() {
     let mut ui = Ui::default();
     let root = col![
         body("Filter"),
-        block(Len::Fill, 24.0).fill(Role::Field).focusable().id("cutoff"),
+        block(Len::Fill, 24.0)
+            .fill(Role::Field)
+            .focusable()
+            .id("cutoff"),
     ]
     .gap(S)
     .pad(M)
     .fill(Role::Surface);
     let frame = ui
-        .frame(root, Some(Size::new(240.0, 96.0)), Input::default(), 1.0 / 60.0)
+        .frame(
+            root,
+            Some(Size::new(240.0, 96.0)),
+            Input::default(),
+            1.0 / 60.0,
+        )
         .expect("frame succeeds");
     assert!(frame.scene.commands.len() >= 3);
     assert!(frame.edits.is_empty());
@@ -39,21 +47,21 @@ fn dsl_builders_and_mui_prelude_work() {
     let mut ui = Ui::default();
     let mut cutoff: f32 = 0.4;
     let strip = legacy_plugin::filter_strip(&mut ui, &mut cutoff);
-    let editor = col![
-        "STUDIO",
-        strip,
-        divider_hairline(),
-        chip("LPF 24"),
-    ]
-    .pad(M)
-    .full()
-    .preset(panel())
-    .clip()
-    .id("editor");
+    let editor = col!["STUDIO", strip, divider_hairline(), chip("LPF 24"),]
+        .pad(M)
+        .full()
+        .preset(panel())
+        .clip()
+        .id("editor");
 
     assert_eq!(editor.children().len(), 4);
     let frame = ui
-        .frame(editor, Some(Size::new(960.0, 600.0)), Input::default(), 1.0 / 60.0)
+        .frame(
+            editor,
+            Some(Size::new(960.0, 600.0)),
+            Input::default(),
+            1.0 / 60.0,
+        )
         .expect("mui frame");
     assert!(frame.scene.commands.len() >= 5);
     assert!(frame.scene.node_count >= 6);

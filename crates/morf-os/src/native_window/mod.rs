@@ -354,6 +354,314 @@ pub fn acquire_named_mutex(name: &str, timeout_ms: u32) -> NamedMutexGuard {
     }
 }
 
+/// Enumerates active desktop display output identifiers suitable for [`crate::DockOptions::output`]:
+/// - **Windows**: Win32 `MONITORINFOEXW::szDevice` names via `EnumDisplayMonitors` (e.g. `"\\\\.\\DISPLAY1"`).
+/// - **macOS**: AppKit `NSScreen::localizedName` strings across `NSScreen::screens`.
+/// - **Linux**: Wayland output names (`wl_output::name` / `zxdg_output_v1::name`) when a Wayland
+///   session is active, falling back to XRandR output names on X11 (e.g. `"DP-1"`, `"HDMI-A-1"`).
+#[must_use]
+pub fn dock_outputs() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::dock_outputs()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::dock_outputs()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let wl = wayland::dock_outputs();
+        if !wl.is_empty() {
+            wl
+        } else {
+            x11::dock_outputs()
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Error returned by safe macOS main-runloop execution helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainThreadError {
+    /// Current target OS does not use an AppKit main-thread runloop pump (no-op on non-macOS).
+    UnsupportedPlatform,
+    /// `CFRunLoopGetMain()` or CoreFoundation source/timer creation was unavailable.
+    RunLoopUnavailable,
+    /// Synchronous `run_on_main_thread` exceeded the caller-supplied timeout.
+    TimedOut,
+    /// Main-thread task channel closed before producing a result.
+    Closed,
+}
+
+impl fmt::Display for MainThreadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for MainThreadError {}
+
+/// Next scheduling action returned by a [`MainThreadPump`] step callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainThreadStep {
+    /// Disarm the repeating timer (true 0 Hz sleep until woken via [`MainThreadWaker::wake`]).
+    Idle,
+    /// Schedule the next `CFRunLoopTimer` wakeup after `Duration`.
+    After(std::time::Duration),
+    /// Stop the pump, detach from `CFRunLoopGetMain()`, and drop main-thread state.
+    Close,
+}
+
+/// Thread-safe (`Clone + Send + Sync + 'static`) wakeup and timer handle for a [`MainThreadPump`].
+#[derive(Clone, Debug)]
+pub struct MainThreadWaker {
+    #[cfg(target_os = "macos")]
+    inner: Option<Arc<macos::MacPumpShared>>,
+}
+
+impl MainThreadWaker {
+    /// Creates an inert no-op waker (useful for tests or non-macOS code paths).
+    #[must_use]
+    pub const fn noop() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            inner: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    const fn from_mac(shared: Arc<macos::MacPumpShared>) -> Self {
+        Self {
+            inner: Some(shared),
+        }
+    }
+
+    /// Signals `CFRunLoopSource` and wakes `CFRunLoopGetMain()` from any thread (no-op if closed or non-macOS).
+    pub fn wake(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(s) = &self.inner {
+            s.wake();
+        }
+    }
+
+    /// Arms or disarms (`None`) the pump's `CFRunLoopTimer` on `CFRunLoopGetMain()` from any thread.
+    #[allow(unused_variables)]
+    pub fn set_next_fire(&self, after: Option<std::time::Duration>) {
+        #[cfg(target_os = "macos")]
+        if let Some(s) = &self.inner {
+            s.set_next_fire(after);
+        }
+    }
+
+    /// Returns `true` while the associated [`MainThreadPump`] remains active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.as_ref().is_some_and(|s| s.is_active())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+}
+
+/// Safe cross-platform handle driving main-thread UI/panel state on macOS via `CFRunLoopSource`
+/// and `CFRunLoopTimer` attached to `CFRunLoopGetMain()` in `kCFRunLoopCommonModes`.
+///
+/// - `S` is constructed, stepped, and dropped **exclusively on the macOS main thread**, so `S`
+///   does **not** need to implement `Send` (allowing `!Send` `NativeWindow` / `MorfEditor` panels
+///   to be hosted safely from any thread or outlive DAW `gui_destroy`).
+/// - Dropping `MainThreadPump` automatically schedules clean main-thread teardown unless
+///   [`MainThreadPump::detach`] was called.
+#[derive(Debug)]
+pub struct MainThreadPump {
+    #[cfg(target_os = "macos")]
+    inner: Option<Arc<macos::MacPumpShared>>,
+    detached: bool,
+}
+
+impl MainThreadPump {
+    /// True on macOS where `CFRunLoopGetMain()` backs [`MainThreadPump`]; `false` on other platforms.
+    #[must_use]
+    pub const fn is_supported() -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    /// True when the calling thread is the macOS main thread (`MainThreadMarker::new().is_some()`).
+    #[must_use]
+    pub fn is_main_thread() -> bool {
+        is_macos_main_thread()
+    }
+
+    /// Installs a push-driven + timer-paced state machine onto `CFRunLoopGetMain()` in
+    /// `kCFRunLoopCommonModes` on macOS, or returns [`MainThreadError::UnsupportedPlatform`] on non-macOS.
+    #[allow(unused_variables)]
+    pub fn spawn<S: 'static>(
+        init: impl FnOnce(MainThreadWaker) -> S + Send + 'static,
+        step: impl FnMut(&mut S) -> MainThreadStep + Send + 'static,
+    ) -> Result<Self, MainThreadError> {
+        #[cfg(target_os = "macos")]
+        {
+            let shared = macos::MacPumpShared::spawn(init, step)?;
+            Ok(Self {
+                inner: Some(shared),
+                detached: false,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(MainThreadError::UnsupportedPlatform)
+        }
+    }
+
+    /// Returns a cloneable [`MainThreadWaker`] that can wake or re-arm the pump from any thread.
+    #[must_use]
+    pub fn waker(&self) -> MainThreadWaker {
+        #[cfg(target_os = "macos")]
+        if let Some(s) = &self.inner {
+            return MainThreadWaker::from_mac(Arc::clone(s));
+        }
+        MainThreadWaker::noop()
+    }
+
+    /// Signals an immediate main-runloop step from any thread.
+    pub fn wake(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(s) = &self.inner {
+            s.wake();
+        }
+    }
+
+    /// Updates or disarms (`None`) the pump's next timer deadline on `CFRunLoopGetMain()`.
+    #[allow(unused_variables)]
+    pub fn set_next_fire(&self, after: Option<std::time::Duration>) {
+        #[cfg(target_os = "macos")]
+        if let Some(s) = &self.inner {
+            s.set_next_fire(after);
+        }
+    }
+
+    /// Returns `true` while the pump has not closed.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.as_ref().is_some_and(|s| s.is_active())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Stops the pump and tears down `S` on the macOS main thread.
+    pub fn close(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(s) = &self.inner {
+            s.close();
+        }
+    }
+
+    /// Detaches lifetime ownership so the pump continues running on `CFRunLoopGetMain()` (e.g. after
+    /// DAW `gui_destroy`) until its `step` callback returns [`MainThreadStep::Close`].
+    pub fn detach(mut self) -> MainThreadWaker {
+        self.detached = true;
+        self.waker()
+    }
+}
+
+impl Drop for MainThreadPump {
+    fn drop(&mut self) {
+        if !self.detached {
+            self.close();
+        }
+    }
+}
+
+/// Returns `true` iff the current thread is the macOS AppKit main thread (`false` on non-macOS).
+#[must_use]
+pub fn is_macos_main_thread() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_main_thread()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Schedules a one-shot closure onto `CFRunLoopGetMain()` in `kCFRunLoopCommonModes` on macOS
+/// without blocking the caller; returns [`MainThreadError::UnsupportedPlatform`] on non-macOS.
+#[allow(unused_variables)]
+pub fn dispatch_on_main_thread(
+    task: impl FnOnce() + Send + 'static,
+) -> Result<(), MainThreadError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::dispatch_on_main(task)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(MainThreadError::UnsupportedPlatform)
+    }
+}
+
+/// Runs `task` synchronously on the macOS main thread (inline if already on the main thread, or via
+/// `CFRunLoopGetMain()` in `kCFRunLoopCommonModes` with optional bounded `timeout`); returns
+/// [`MainThreadError::UnsupportedPlatform`] on non-macOS.
+#[allow(unused_variables)]
+pub fn run_on_main_thread<R: Send + 'static>(
+    timeout: Option<std::time::Duration>,
+    task: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, MainThreadError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::run_on_main(timeout, task)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(MainThreadError::UnsupportedPlatform)
+    }
+}
+
+/// Converts a Win32 window DPI (`96 = 1.0x`) into a scale factor clamped to `[0.25, 8.0]`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn win32_scale_for_dpi(dpi: u32) -> f64 {
+    (f64::from(dpi) / 96.0).clamp(0.25, 8.0)
+}
+
+/// Applies an OS `WM_DPICHANGED` / `WM_DPICHANGED_AFTERPARENT` scale update on Win32.
+/// Always records the latest `os_scale`, but refuses to clobber `effective_scale` or emit
+/// `NativeEvent::ScaleChanged` when an explicit `host_override` is active (including `Some(1.0)`).
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn win32_apply_dpi_change(
+    os_scale: &mut f64,
+    effective_scale: &mut f64,
+    host_override: Option<f64>,
+    new_os_scale: f64,
+) -> Option<f64> {
+    if !new_os_scale.is_finite() || new_os_scale <= 0.0 {
+        return None;
+    }
+    let clamped = new_os_scale.clamp(0.25, 8.0);
+    *os_scale = clamped;
+    if host_override.is_some() {
+        return None;
+    }
+    if (*effective_scale - clamped).abs() > f64::EPSILON {
+        *effective_scale = clamped;
+        Some(clamped)
+    } else {
+        None
+    }
+}
+
 /// Embedded Win32 child window styles: `WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN` with
 /// `WS_EX_NOPARENTNOTIFY` to prevent synchronous `WM_PARENTNOTIFY` deadlocks against DAW hosts.
 #[cfg(any(target_os = "windows", test))]
@@ -705,6 +1013,7 @@ pub struct NativeWindow {
     width: u32,
     height: u32,
     min_size: Option<(u32, u32)>,
+    host_scale_override: Option<f64>,
     cursor: NativeCursor,
     backend: Backend,
     #[cfg(not(target_arch = "wasm32"))]
@@ -728,6 +1037,7 @@ impl NativeWindow {
             width,
             height,
             min_size: None,
+            host_scale_override: None,
             cursor: NativeCursor::Default,
             backend,
             #[cfg(not(target_arch = "wasm32"))]
@@ -760,8 +1070,9 @@ impl NativeWindow {
                 let (dw, dh, dock_clamped, dock_reserved, dock_wa) = if let Some(opts) =
                     options.dock
                 {
-                    let clamped =
+                    let mut clamped =
                         crate::shell::DockOptions::new(opts.edge, opts.thickness_px, opts.output);
+                    clamped.namespace = opts.namespace;
                     let wa = (
                         0,
                         0,
@@ -841,23 +1152,15 @@ impl NativeWindow {
             ParentWindow::Win32(hwnd) => {
                 let win =
                     win32::Win32Window::open_with_options(hwnd, width, height, title, &options)?;
-                let (iw, ih) = if options.dock.is_some() {
-                    win.initial_size()
-                } else {
-                    (width, height)
-                };
-                (iw, ih, Backend::Win32(win))
+                let (iw, ih) = win.initial_size();
+                (iw.max(1), ih.max(1), Backend::Win32(win))
             }
             #[cfg(target_os = "macos")]
             ParentWindow::AppKit(view) => {
                 let win =
                     macos::AppKitWindow::open_with_options(view, width, height, title, &options)?;
-                let (iw, ih) = if options.dock.is_some() {
-                    win.initial_size()
-                } else {
-                    (width, height)
-                };
-                (iw, ih, Backend::AppKit(win))
+                let (iw, ih) = win.initial_size();
+                (iw.max(1), ih.max(1), Backend::AppKit(win))
             }
             _ => return Err(WindowError::LibraryUnavailable("unsupported_parent_for_os")),
         };
@@ -1060,7 +1363,11 @@ impl NativeWindow {
                 }
             }
             #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.set_dock_thickness(clamped),
+            Backend::Wayland(w) => {
+                if let Some((nw, nh)) = w.set_dock_thickness(clamped) {
+                    (self.width, self.height) = (nw, nh);
+                }
+            }
             #[cfg(target_os = "windows")]
             Backend::Win32(w) => {
                 if let Some((nw, nh)) = w.set_dock_thickness(clamped) {
@@ -1353,6 +1660,17 @@ impl NativeWindow {
         }
     }
 
+    /// Attaches an optional [`MainThreadWaker`] notified whenever the native window enqueues an
+    /// input, resize, DPI, IME, drag-and-drop, or close event (enabling true 0 Hz [`MainThreadPump`]
+    /// sleep on macOS).
+    #[allow(unused_variables)]
+    pub fn set_main_thread_waker(&mut self, waker: Option<MainThreadWaker>) {
+        #[cfg(target_os = "macos")]
+        if let Backend::AppKit(w) = &mut self.backend {
+            w.set_event_waker(waker);
+        }
+    }
+
     pub fn scale_factor(&self) -> f64 {
         match &self.backend {
             Backend::Headless(h) => h.scale,
@@ -1381,6 +1699,46 @@ impl NativeWindow {
             Backend::Win32(w) => w.set_scale(scale),
             #[cfg(target_os = "macos")]
             Backend::AppKit(w) => w.set_scale(scale),
+        }
+    }
+
+    /// Returns the explicit host DPI scale override, if any (`Some(1.0)` is distinct from `None`).
+    #[must_use]
+    pub const fn host_scale_override(&self) -> Option<f64> {
+        self.host_scale_override
+    }
+
+    /// Sets or clears an explicit host DPI scale override so OS DPI notifications (`WM_DPICHANGED`,
+    /// `Xft.dpi`) cannot clobber a host-mandated scale (including `Some(1.0)`).
+    pub fn set_host_scale_override(&mut self, scale: Option<f64>) {
+        let clamped = scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(0.25, 8.0));
+        self.host_scale_override = clamped;
+        match &mut self.backend {
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_host_scale_override(clamped),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.set_host_scale_override(clamped),
+            // Wayland and AppKit report scale only through the host/compositor, so the override
+            // is simply applied; there is no OS DPI notification left to suppress.
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => {
+                if let Some(s) = clamped {
+                    w.set_scale(s);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => {
+                if let Some(s) = clamped {
+                    w.set_scale(s);
+                }
+            }
+            Backend::Headless(h) => {
+                if let Some(s) = clamped {
+                    h.scale = s;
+                }
+            }
         }
     }
 
@@ -2105,5 +2463,69 @@ mod tests {
                 NativeImeEvent::Clear,
             ]
         );
+    }
+
+    #[test]
+    fn win32_dpi_change_respects_explicit_host_override() {
+        let mut os_scale = 1.0;
+        let mut eff_scale = 1.0;
+
+        // Without host_override, OS DPI change updates effective scale and emits ScaleChanged.
+        assert_eq!(
+            win32_apply_dpi_change(&mut os_scale, &mut eff_scale, None, 1.5),
+            Some(1.5)
+        );
+        assert_eq!(os_scale, 1.5);
+        assert_eq!(eff_scale, 1.5);
+
+        // With explicit host_override = Some(1.0), OS DPI change records os_scale but does NOT clobber eff_scale.
+        eff_scale = 1.0;
+        assert_eq!(
+            win32_apply_dpi_change(&mut os_scale, &mut eff_scale, Some(1.0), 2.0),
+            None
+        );
+        assert_eq!(os_scale, 2.0);
+        assert_eq!(eff_scale, 1.0);
+    }
+
+    #[test]
+    fn win32_scale_for_dpi_clamps_to_quarter_through_eight_x() {
+        assert_eq!(win32_scale_for_dpi(0), 0.25);
+        assert_eq!(win32_scale_for_dpi(24), 0.25);
+        assert_eq!(win32_scale_for_dpi(48), 0.5);
+        assert_eq!(win32_scale_for_dpi(96), 1.0);
+        assert_eq!(win32_scale_for_dpi(144), 1.5);
+        assert_eq!(win32_scale_for_dpi(192), 2.0);
+        assert_eq!(win32_scale_for_dpi(576), 6.0);
+        assert_eq!(win32_scale_for_dpi(768), 8.0);
+        assert_eq!(win32_scale_for_dpi(1200), 8.0);
+    }
+
+    #[test]
+    fn safe_main_thread_pump_and_dock_outputs_contracts() {
+        let outputs = dock_outputs();
+        assert!(outputs.iter().all(|s| !s.is_empty()));
+
+        let waker = MainThreadWaker::noop();
+        waker.wake();
+        waker.set_next_fire(Some(std::time::Duration::from_millis(16)));
+        assert!(!waker.is_active());
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!MainThreadPump::is_supported());
+            assert!(!MainThreadPump::is_main_thread());
+            assert!(!is_macos_main_thread());
+            assert_eq!(
+                dispatch_on_main_thread(|| {}),
+                Err(MainThreadError::UnsupportedPlatform)
+            );
+            assert_eq!(
+                run_on_main_thread(Some(std::time::Duration::from_millis(5)), || 42u32),
+                Err(MainThreadError::UnsupportedPlatform)
+            );
+            let res = MainThreadPump::spawn(|_| 0u32, |_| MainThreadStep::Close);
+            assert_eq!(res.unwrap_err(), MainThreadError::UnsupportedPlatform);
+        }
     }
 }

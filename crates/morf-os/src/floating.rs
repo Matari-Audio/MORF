@@ -19,9 +19,18 @@ pub struct UserIntent {
 }
 
 impl UserIntent {
-    #[must_use] pub const fn from_input(serial: u32, time_ms: u32) -> Self { Self { serial, time_ms } }
-    #[must_use] pub const fn serial(&self) -> u32 { self.serial }
-    #[must_use] pub const fn time_ms(&self) -> u32 { self.time_ms }
+    #[must_use]
+    pub const fn from_input(serial: u32, time_ms: u32) -> Self {
+        Self { serial, time_ms }
+    }
+    #[must_use]
+    pub const fn serial(&self) -> u32 {
+        self.serial
+    }
+    #[must_use]
+    pub const fn time_ms(&self) -> u32 {
+        self.time_ms
+    }
 }
 
 /// See-through level for top-level windows, ordered: `Opaque < Translucent < Frosted`.
@@ -44,7 +53,8 @@ pub struct WindowCaps {
 
 impl Backdrop {
     /// Granted backdrop: `min(requested, caps.backdrop)`.
-    #[must_use] pub const fn grant(requested: Self, caps: WindowCaps) -> Self {
+    #[must_use]
+    pub const fn grant(requested: Self, caps: WindowCaps) -> Self {
         match (requested, caps.backdrop) {
             (Self::Opaque, _) | (_, Self::Opaque) => Self::Opaque,
             (Self::Translucent, _) | (_, Self::Translucent) => Self::Translucent,
@@ -58,10 +68,17 @@ impl Backdrop {
 pub struct WindowId(pub NonZeroU32);
 
 impl WindowId {
-    #[must_use] pub const fn new(raw: u32) -> Option<Self> {
-        match NonZeroU32::new(raw) { Some(n) => Some(Self(n)), None => None }
+    #[must_use]
+    pub const fn new(raw: u32) -> Option<Self> {
+        match NonZeroU32::new(raw) {
+            Some(n) => Some(Self(n)),
+            None => None,
+        }
     }
-    #[must_use] pub const fn get(self) -> u32 { self.0.get() }
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
 }
 
 /// Initial placement for a plugin window (ignored when `WindowCaps::positioning` is false).
@@ -111,7 +128,11 @@ pub enum PluginWindowEvent {
 /// Editor-thread handle to plugin-owned top-level windows (plain `T`, never `Send`).
 pub trait PluginWindows {
     fn caps(&self) -> WindowCaps;
-    fn open(&mut self, request: WindowRequest, intent: UserIntent) -> Result<OpenedWindow, WindowRefused>;
+    fn open(
+        &mut self,
+        request: WindowRequest,
+        intent: UserIntent,
+    ) -> Result<OpenedWindow, WindowRefused>;
     fn close(&mut self, id: WindowId);
     fn focus(&mut self, id: WindowId, intent: UserIntent) -> bool;
     fn set_title(&mut self, id: WindowId, title: &str);
@@ -120,26 +141,52 @@ pub trait PluginWindows {
 
 /// Clamps logical `size` into `[min, upper]` where `upper = min(work_area, max_size).max(min)`.
 /// `min` wins when a monitor's work area is smaller than the declared minimum.
-#[must_use] pub fn clamp_size_to_bounds(size: (u32, u32), min: (u32, u32), max: Option<(u32, u32)>, work: Option<(u32, u32)>) -> (u32, u32) {
+#[must_use]
+pub fn clamp_size_to_bounds(
+    size: (u32, u32),
+    min: (u32, u32),
+    max: Option<(u32, u32)>,
+    work: Option<(u32, u32)>,
+) -> (u32, u32) {
     let (min_w, min_h) = (min.0.max(1), min.1.max(1));
-    let (mut hi_w, mut hi_h) = work.filter(|&(w, h)| w > 0 && h > 0).unwrap_or(FALLBACK_WORK_AREA);
-    if let Some((mw, mh)) = max.filter(|&(w, h)| w > 0 && h > 0) { (hi_w, hi_h) = (hi_w.min(mw), hi_h.min(mh)); }
+    let (mut hi_w, mut hi_h) = work
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or(FALLBACK_WORK_AREA);
+    if let Some((mw, mh)) = max.filter(|&(w, h)| w > 0 && h > 0) {
+        (hi_w, hi_h) = (hi_w.min(mw), hi_h.min(mh));
+    }
     let (hi_w, hi_h) = (hi_w.max(min_w), hi_h.max(min_h));
     (size.0.clamp(min_w, hi_w), size.1.clamp(min_h, hi_h))
 }
 
 /// Resolves logical `(x, y)` for `placement` relative to `editor` (`(x, y, w, h)`) and clamps into `work` (`(x, y, w, h)`).
-#[must_use] pub fn resolve_placement(placement: Placement, size: (u32, u32), editor: (i32, i32, u32, u32), work: (i32, i32, u32, u32)) -> (i32, i32) {
+#[must_use]
+pub fn resolve_placement(
+    placement: Placement,
+    size: (u32, u32),
+    editor: (i32, i32, u32, u32),
+    work: (i32, i32, u32, u32),
+) -> (i32, i32) {
     let (mut x, mut y) = match placement {
-        Placement::NearEditor { dx, dy } => (editor.0.saturating_add(dx), editor.1.saturating_add(dy)),
+        Placement::NearEditor { dx, dy } => {
+            (editor.0.saturating_add(dx), editor.1.saturating_add(dy))
+        }
         Placement::Centered => (
-            editor.0.saturating_add((editor.2 as i32 - size.0 as i32) / 2),
-            editor.1.saturating_add((editor.3 as i32 - size.1 as i32) / 2),
+            editor
+                .0
+                .saturating_add((editor.2 as i32 - size.0 as i32) / 2),
+            editor
+                .1
+                .saturating_add((editor.3 as i32 - size.1 as i32) / 2),
         ),
         Placement::At { x, y } => (x, y),
     };
-    let max_x = work.0.saturating_add((work.2 as i32 - size.0 as i32).max(0));
-    let max_y = work.1.saturating_add((work.3 as i32 - size.1 as i32).max(0));
+    let max_x = work
+        .0
+        .saturating_add((work.2 as i32 - size.0 as i32).max(0));
+    let max_y = work
+        .1
+        .saturating_add((work.3 as i32 - size.1 as i32).max(0));
     x = x.clamp(work.0, max_x);
     y = y.clamp(work.1, max_y);
     (x, y)

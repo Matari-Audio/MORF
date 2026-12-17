@@ -27,7 +27,14 @@ fn all_five_studio_widgets_work_end_to_end() {
         ti.handle_key(Key::Char(c), Modifiers::default(), &mut cb);
     }
     assert_eq!(ti.text(), "Morf");
-    assert!(ti.handle_key(Key::Char('z'), Modifiers { ctrl_or_cmd: true, ..Default::default() }, &mut cb));
+    assert!(ti.handle_key(
+        Key::Char('z'),
+        Modifiers {
+            ctrl_or_cmd: true,
+            ..Default::default()
+        },
+        &mut cb
+    ));
     assert_eq!(ti.text(), "");
 
     let mut sv = ScrollView::new(240_000.0, 240.0);
@@ -38,7 +45,11 @@ fn all_five_studio_widgets_work_end_to_end() {
     let vis = sv.visible_range(24.0, 10_000);
     assert!(vis.len() <= 12 && vis.start >= 95);
 
-    let mut ce = CurveEditor::new(vec![Knot::new(0.0, 0.0, 0.0), Knot::new(0.5, 0.8, 0.2), Knot::new(1.0, 0.0, 0.0)]);
+    let mut ce = CurveEditor::new(vec![
+        Knot::new(0.0, 0.0, 0.0),
+        Knot::new(0.5, 0.8, 0.2),
+        Knot::new(1.0, 0.0, 0.0),
+    ]);
     assert!((ce.evaluate(0.5) - 0.8).abs() < 1e-4);
     ce.move_knot(1, 0.9, 0.5, true, true);
     assert!((ce.knots()[1].y - 0.8).abs() < 1e-4);
@@ -63,7 +74,10 @@ fn all_five_studio_widgets_work_end_to_end() {
 fn text_input_reopen_long_text_scrolls_to_caret() {
     let (mut cb, saved) = (MemClip(None), "MatariAudio_Studio_MasterBus_Preset_042");
     let mut ti = TextInput::with_text(saved, false, 16);
-    assert!(ti.scroll_x() > 0.0, "reopening with long text must scroll caret into view");
+    assert!(
+        ti.scroll_x() > 0.0,
+        "reopening with long text must scroll caret into view"
+    );
     ti.handle_key(Key::Home, Modifiers::default(), &mut cb);
     assert_eq!((ti.caret(), ti.scroll_x()), (0, 0.0));
     ti.handle_key(Key::End, Modifiers::default(), &mut cb);
@@ -75,11 +89,20 @@ fn text_input_reopen_long_text_scrolls_to_caret() {
 fn text_input_keys_cut_redo_delete_home_end_enter_escape() {
     let mut cb = MemClip(None);
     let (ctrl, shift, mut ti) = (
-        Modifiers { ctrl_or_cmd: true, ..Default::default() },
-        Modifiers { shift: true, ..Default::default() },
+        Modifiers {
+            ctrl_or_cmd: true,
+            ..Default::default()
+        },
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
         TextInput::with_text("STUDIO", false, 16),
     );
-    assert!(ti.handle_key(Key::Home, Modifiers::default(), &mut cb) && ti.handle_key(Key::Delete, Modifiers::default(), &mut cb));
+    assert!(
+        ti.handle_key(Key::Home, Modifiers::default(), &mut cb)
+            && ti.handle_key(Key::Delete, Modifiers::default(), &mut cb)
+    );
     assert_eq!(ti.text(), "TUDIO");
     assert!(ti.handle_key(Key::End, shift, &mut cb));
     assert_eq!(ti.selected_text(), "TUDIO");
@@ -97,13 +120,19 @@ fn text_input_keys_cut_redo_delete_home_end_enter_escape() {
 #[test]
 fn text_input_rejects_replacement_and_control_chars_and_enforces_max_len() {
     let mut cb = MemClip(Some("A\u{FFFD}\x00\x1B\nB\rCDEFG".into()));
-    let ctrl = Modifiers { ctrl_or_cmd: true, ..Default::default() };
+    let ctrl = Modifiers {
+        ctrl_or_cmd: true,
+        ..Default::default()
+    };
     let mut ti = TextInput::with_text("", false, 16).with_max_len(Some(4));
     assert!(ti.handle_key(Key::Char('v'), ctrl, &mut cb) && ti.text() == "ABCD");
     assert!(!ti.handle_key(Key::Char('\u{FFFD}'), Modifiers::default(), &mut cb));
     ti.insert_str("\u{FFFD}\x07", EditKind::Other);
     assert_eq!(ti.text(), "ABCD");
-    let shift = Modifiers { shift: true, ..Default::default() };
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
     ti.handle_key(Key::Left, shift, &mut cb);
     ti.handle_key(Key::Left, shift, &mut cb);
     ti.insert_str("XYZ", EditKind::Other);
@@ -112,7 +141,12 @@ fn text_input_rejects_replacement_and_control_chars_and_enforces_max_len() {
 
 #[test]
 fn select_menu_popover_rect_handles_empty_and_clamps_to_viewport() {
-    let r_empty = SelectMenu::new(vec![]).popover_rect(Rect::new(20.0, 20.0, 120.0, 28.0), 24.0, 800.0, 600.0);
+    let r_empty = SelectMenu::new(vec![]).popover_rect(
+        Rect::new(20.0, 20.0, 120.0, 28.0),
+        24.0,
+        800.0,
+        600.0,
+    );
     assert!(r_empty.h >= 24.0 && r_empty.w >= 140.0);
     let menu = SelectMenu::new((0..8).map(|i| format!("Preset {i}")).collect());
     let r_br = menu.popover_rect(Rect::new(760.0, 580.0, 120.0, 28.0), 24.0, 800.0, 600.0);
@@ -136,21 +170,46 @@ fn axiom_tokens_and_field_slot_non_overlap() {
 #[test]
 fn axiom_ellipsis_truncation_empty_short_and_very_long() {
     let measure = |s: &str| s.chars().count() as f32 * 7.0;
-    assert_eq!((truncate_ellipsis("", 40.0, measure), truncate_ellipsis("Gain", 40.0, measure)), ("".into(), "Gain".into()));
-    let out = truncate_ellipsis("Very Long Modulation Routing Destination Label Name", 70.0, measure);
+    assert_eq!(
+        (
+            truncate_ellipsis("", 40.0, measure),
+            truncate_ellipsis("Gain", 40.0, measure)
+        ),
+        ("".into(), "Gain".into())
+    );
+    let out = truncate_ellipsis(
+        "Very Long Modulation Routing Destination Label Name",
+        70.0,
+        measure,
+    );
     assert!(out.ends_with('…') && measure(&out) <= 70.0);
     assert_eq!(
-        (truncate_ellipsis("abc", 0.0, measure), truncate_ellipsis_chars("abcdef", 4), truncate_ellipsis_chars("", 4)),
+        (
+            truncate_ellipsis("abc", 0.0, measure),
+            truncate_ellipsis_chars("abcdef", 4),
+            truncate_ellipsis_chars("", 4)
+        ),
         ("".into(), "abc…".into(), "".into())
     );
 }
 
 #[test]
 fn axiom_hit_area_at_least_visible_and_clamped_to_slot() {
-    let (slot, tiny_vis, edge_vis) = (Rect::new(0.0, 0.0, 32.0, 26.0), Rect::new(10.0, 7.0, 12.0, 12.0), Rect::new(24.0, 2.0, 8.0, 22.0));
+    let (slot, tiny_vis, edge_vis) = (
+        Rect::new(0.0, 0.0, 32.0, 26.0),
+        Rect::new(10.0, 7.0, 12.0, 12.0),
+        Rect::new(24.0, 2.0, 8.0, 22.0),
+    );
     let hit = clamp_hit_to_slot(expand_hit_at_least(tiny_vis, 24.0), slot);
     assert!(hit.w >= 24.0 && hit.h >= 24.0 && audit_hit_bounds(tiny_vis, hit, slot).passed);
-    assert!(audit_hit_bounds(edge_vis, clamp_hit_to_slot(expand_hit_at_least(edge_vis, 24.0), slot), slot).passed);
+    assert!(
+        audit_hit_bounds(
+            edge_vis,
+            clamp_hit_to_slot(expand_hit_at_least(edge_vis, 24.0), slot),
+            slot
+        )
+        .passed
+    );
 }
 
 #[test]
@@ -194,11 +253,19 @@ fn axiom_fader_and_knob_gestures_fine_drag_wheel_and_reset() {
 
 #[test]
 fn axiom_discrete_controls_states_and_keyboard_activation() {
-    let (slot, vis) = (Rect::new(0.0, 0.0, 80.0, 26.0), Rect::new(4.0, 4.0, 18.0, 18.0));
+    let (slot, vis) = (
+        Rect::new(0.0, 0.0, 80.0, 26.0),
+        Rect::new(4.0, 4.0, 18.0, 18.0),
+    );
     let mut tog = DiscreteContract::new(DiscreteKind::Toggle, vis, slot, 24.0, 1);
     assert!(audit_hit_bounds(vis, tog.hit_rect(), slot).passed);
     tog.focused = true;
-    assert!(tog.key_activate(Key::Char(' ')) && tog.selected && tog.key_activate(Key::Enter) && !tog.selected);
+    assert!(
+        tog.key_activate(Key::Char(' '))
+            && tog.selected
+            && tog.key_activate(Key::Enter)
+            && !tog.selected
+    );
     tog.disabled = true;
     tog.pointer_down();
     assert!(!tog.active && !tog.pointer_up(true) && !tog.key_activate(Key::Enter));
@@ -220,25 +287,51 @@ fn axiom_m3_shape_scale_monotonic_and_full_resolution() {
         prev = base;
     }
     assert_eq!(
-        (ShapeToken::Full.base_radius(), ShapeToken::Full.resolve(120.0, 36.0), ShapeToken::Full.resolve(24.0, 80.0), ShapeToken::Full.resolve(0.0, 40.0)),
+        (
+            ShapeToken::Full.base_radius(),
+            ShapeToken::Full.resolve(120.0, 36.0),
+            ShapeToken::Full.resolve(24.0, 80.0),
+            ShapeToken::Full.resolve(0.0, 40.0)
+        ),
         (None, 18.0, 12.0, 0.0)
     );
     assert_eq!(
-        ShapeCorners::from_tokens([ShapeToken::Large, ShapeToken::ExtraSmall, ShapeToken::ExtraSmall, ShapeToken::Large], 120.0, 40.0),
+        ShapeCorners::from_tokens(
+            [
+                ShapeToken::Large,
+                ShapeToken::ExtraSmall,
+                ShapeToken::ExtraSmall,
+                ShapeToken::Large
+            ],
+            120.0,
+            40.0
+        ),
         ShapeCorners::new(16.0, 4.0, 4.0, 16.0)
     );
 }
 
 #[test]
 fn axiom_shape_morph_lerp_endpoints_and_clamping() {
-    let (sq, pill) = (ShapeToken::Medium.corners(100.0, 40.0), ShapeToken::Full.corners(100.0, 40.0));
+    let (sq, pill) = (
+        ShapeToken::Medium.corners(100.0, 40.0),
+        ShapeToken::Full.corners(100.0, 40.0),
+    );
     assert_eq!(
-        (ShapeMorph::lerp(sq, pill, 0.0), ShapeMorph::lerp(sq, pill, 1.0), ShapeMorph::lerp(sq, pill, -2.0), ShapeMorph::lerp(sq, pill, 3.5), ShapeMorph::lerp(sq, pill, f32::NAN)),
+        (
+            ShapeMorph::lerp(sq, pill, 0.0),
+            ShapeMorph::lerp(sq, pill, 1.0),
+            ShapeMorph::lerp(sq, pill, -2.0),
+            ShapeMorph::lerp(sq, pill, 3.5),
+            ShapeMorph::lerp(sq, pill, f32::NAN)
+        ),
         (sq, pill, sq, pill, sq)
     );
     assert_eq!(ShapeMorph::lerp(sq, pill, 0.5), ShapeCorners::uniform(16.0));
     let morph = ShapeMorph::new(ShapeToken::Small, ShapeToken::Full);
-    assert_eq!((morph.sample(80.0, 32.0, 0.0), morph.sample(80.0, 32.0, 1.0)), (ShapeCorners::uniform(8.0), ShapeCorners::uniform(16.0)));
+    assert_eq!(
+        (morph.sample(80.0, 32.0, 0.0), morph.sample(80.0, 32.0, 1.0)),
+        (ShapeCorners::uniform(8.0), ShapeCorners::uniform(16.0))
+    );
 }
 
 #[test]
@@ -247,22 +340,52 @@ fn axiom_m3_motion_effects_never_overshoot_and_spatial_bounces() {
         let sp = tok.spring();
         assert!(sp.stiffness > 0.0 && sp.damping_ratio > 0.0);
         if tok.is_effects() {
-            assert!(sp.damping_ratio >= 1.0 && sp.is_critically_damped() && !sp.allows_overshoot(), "{tok:?} must not overshoot");
+            assert!(
+                sp.damping_ratio >= 1.0 && sp.is_critically_damped() && !sp.allows_overshoot(),
+                "{tok:?} must not overshoot"
+            );
         } else {
-            assert!(sp.damping_ratio < 1.0 && sp.allows_overshoot() && !sp.is_critically_damped(), "{tok:?} should allow expressive bounce");
+            assert!(
+                sp.damping_ratio < 1.0 && sp.allows_overshoot() && !sp.is_critically_damped(),
+                "{tok:?} should allow expressive bounce"
+            );
         }
     }
-    assert!(MotionToken::FastSpatial.spring().stiffness > MotionToken::DefaultSpatial.spring().stiffness && MotionToken::DefaultSpatial.spring().stiffness > MotionToken::SlowSpatial.spring().stiffness);
-    assert!(MotionToken::FastEffects.spring().stiffness > MotionToken::DefaultEffects.spring().stiffness && MotionToken::DefaultEffects.spring().stiffness > MotionToken::SlowEffects.spring().stiffness);
+    assert!(
+        MotionToken::FastSpatial.spring().stiffness
+            > MotionToken::DefaultSpatial.spring().stiffness
+            && MotionToken::DefaultSpatial.spring().stiffness
+                > MotionToken::SlowSpatial.spring().stiffness
+    );
+    assert!(
+        MotionToken::FastEffects.spring().stiffness
+            > MotionToken::DefaultEffects.spring().stiffness
+            && MotionToken::DefaultEffects.spring().stiffness
+                > MotionToken::SlowEffects.spring().stiffness
+    );
 }
 
 #[test]
 fn axiom_studio_dark_state_layers_and_contrast_legibility() {
     let tok = KitTokens::studio_dark();
     let sl = tok.state_layer;
-    assert_eq!((sl.hover, sl.focus, sl.pressed, sl.dragged, sl.disabled_container, sl.disabled_content), (0.08, 0.10, 0.10, 0.16, 0.12, 0.38));
+    assert_eq!(
+        (
+            sl.hover,
+            sl.focus,
+            sl.pressed,
+            sl.dragged,
+            sl.disabled_container,
+            sl.disabled_content
+        ),
+        (0.08, 0.10, 0.10, 0.16, 0.12, 0.38)
+    );
     let rep = audit_kit_contrast(&tok);
-    assert!(rep.passed, "studio_dark contrast failed: {:?}", rep.violations);
+    assert!(
+        rep.passed,
+        "studio_dark contrast failed: {:?}",
+        rep.violations
+    );
     let hovered = StateLayer::blend(tok.surface, tok.text, sl.hover);
     assert!(hovered.l > tok.surface.l && hovered.l < tok.text.l);
     let mut bad = tok;

@@ -79,12 +79,19 @@ pub fn cluster_weld_groups(plates: &[WeldPlate], default_k: f32) -> Vec<WeldGrou
                 _ => default_k,
             };
             for j in 0..n {
-                if visited[j] { continue; }
+                if visited[j] {
+                    continue;
+                }
                 let k_j = match eligible[j].policy {
                     WeldPolicy::Delta(d) => d.max(0.0),
                     _ => default_k,
                 };
-                if eligible[cur].shape.rect.inflate(k_cur.max(k_j)).intersects(eligible[j].shape.rect) {
+                if eligible[cur]
+                    .shape
+                    .rect
+                    .inflate(k_cur.max(k_j))
+                    .intersects(eligible[j].shape.rect)
+                {
                     visited[j] = true;
                     stack.push(j);
                 }
@@ -152,7 +159,9 @@ pub fn eval_weld_group(group: &WeldGroup, p: Point) -> WeldSample {
 }
 
 fn eval_distance(group: &WeldGroup, p: Point) -> f32 {
-    let Some(first) = group.plates.first() else { return f32::INFINITY; };
+    let Some(first) = group.plates.first() else {
+        return f32::INFINITY;
+    };
     let mut d = first.shape.sdf(p);
     for plate in &group.plates[1..] {
         d = smin_poly(d, plate.shape.sdf(p), group.weld_k).0;
@@ -202,7 +211,10 @@ mod tests {
             shape: RoundedRect::uniform(Rect::new(20.0, 0.0, 50.0, 50.0), 6.0),
             color_linear: [0.0, 1.0, 0.0, 1.0],
             policy: WeldPolicy::All,
-            isolation: WeldIsolation { scroll: true, ..WeldIsolation::default() },
+            isolation: WeldIsolation {
+                scroll: true,
+                ..WeldIsolation::default()
+            },
         };
 
         let groups = cluster_weld_groups(&[p1, p2, isolated], 10.0);

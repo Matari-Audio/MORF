@@ -22,6 +22,7 @@ use x11rb::protocol::xproto::{
     KeyPressEvent,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 const P_MIN_SIZE: u32 = 1 << 4;
 
@@ -34,6 +35,7 @@ fn open_x11_window(w: u32, h: u32, title: &str) -> (NativeWindow, u32) {
 }
 
 fn read_u32_prop(conn: &RustConnection, win: u32, prop: u32, ty: AtomEnum) -> Vec<u32> {
+    let _ = conn.sync();
     let reply = conn
         .get_property(false, win, prop, ty, 0, 32)
         .expect("get_property")
@@ -82,7 +84,11 @@ fn x11_set_min_size_publishes_and_clears_wm_normal_hints() {
         hints.len() >= 7,
         "expected ICCCM WM_NORMAL_HINTS (>=7 u32s), got {hints:?}",
     );
-    assert_ne!(hints[0] & P_MIN_SIZE, 0, "expected PMinSize flag set in {hints:?}");
+    assert_ne!(
+        hints[0] & P_MIN_SIZE,
+        0,
+        "expected PMinSize flag set in {hints:?}"
+    );
     assert_eq!(hints[5], 320, "expected min_width=320 in {hints:?}");
     assert_eq!(hints[6], 240, "expected min_height=240 in {hints:?}");
 
@@ -193,6 +199,9 @@ fn x11_key_events_and_ime_hooks_work_on_live_window() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    assert!(saw_down, "expected KeyDown('a') with UTF-8 text from Xutf8LookupString");
+    assert!(
+        saw_down,
+        "expected KeyDown('a') with UTF-8 text from Xutf8LookupString"
+    );
     assert!(saw_up, "expected KeyUp('a') from X11 window");
 }

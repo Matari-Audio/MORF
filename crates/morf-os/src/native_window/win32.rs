@@ -3,8 +3,9 @@
 use super::{
     MA_ACTIVATE, NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods,
     RawSurfaceHandle, WindowError, decode_win32_unicode_clipboard, is_win_modifier_vk,
-    rgba_to_bgra, win32_apply_char, win32_backdrop_cap, win32_dark_mode_attr, win32_dlg_code,
-    win32_embedded_window_styles, win32_supports_system_backdrop,
+    rgba_to_bgra, win32_apply_char, win32_apply_dpi_change, win32_backdrop_cap,
+    win32_dark_mode_attr, win32_dlg_code, win32_embedded_window_styles, win32_scale_for_dpi,
+    win32_supports_system_backdrop,
 };
 use crate::dnd::{DropData, InboundDropEvent};
 use std::ffi::c_void;
@@ -16,14 +17,14 @@ type Ptr = *mut c_void;
 
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, FreeLibrary, GetLastError, GlobalFree, POINT, RECT, WAIT_ABANDONED,
+        CloseHandle, FreeLibrary, GetLastError, GlobalFree, LPARAM, POINT, RECT, WAIT_ABANDONED,
         WAIT_OBJECT_0,
     },
     Graphics::Gdi::{
         BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DEVMODEW, ENUM_CURRENT_SETTINGS, EndPaint,
-        EnumDisplaySettingsW, GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow, PAINTSTRUCT,
-        ReleaseDC, ScreenToClient, StretchDIBits,
+        EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDeviceCaps, GetMonitorInfoW, HDC,
+        HMONITOR, LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW,
+        MonitorFromWindow, PAINTSTRUCT, ReleaseDC, ScreenToClient, StretchDIBits,
     },
     System::{
         DataExchange::{
@@ -43,17 +44,19 @@ use windows_sys::Win32::{
             TRACKMOUSEEVENT, TrackMouseEvent,
         },
         Shell::{
-            ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, DragAcceptFiles, DragFinish,
+            ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_WINDOWPOSCHANGED,
+            ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA, DragAcceptFiles, DragFinish,
             DragQueryFileW, DragQueryPoint, SHAppBarMessage,
         },
         WindowsAndMessaging::{
             AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
             GetAncestor, GetClientRect, GetMessageTime, GetWindowLongPtrW, GetWindowRect,
-            HWND_TOPMOST, LoadCursorW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
+            HWND_BOTTOM, HWND_TOPMOST, LoadCursorW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
             MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassW,
-            SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-            SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, WNDCLASSW,
-            WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+            RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+            SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+            ShowWindow, TranslateMessage, UnregisterClassW, WNDCLASSW, WS_CLIPCHILDREN,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
         },
     },
 };
@@ -684,11 +687,24 @@ impl Drop for Win32Wake {
     }
 }
 
+const APPBAR_CALLBACK_MSG: u32 = 0x042A;
+
+struct Win32AppBarState {
+    options: crate::shell::DockOptions,
+    registered: bool,
+    in_sync: bool,
+    fullscreen_obscured: bool,
+    visible: bool,
+    taskbar_created_msg: u32,
+}
+
 struct Win32State {
     events: Vec<NativeEvent>,
     ime_events: Vec<NativeImeEvent>,
     file_drops: Vec<InboundDropEvent>,
     scale: f64,
+    os_scale: f64,
+    host_override: Option<f64>,
     refresh_hz: f64,
     tracking_mouse: bool,
     captured_mask: u8,
@@ -710,6 +726,200 @@ struct Win32State {
     ime_rect: Option<crate::LogicalRect>,
     drop_target: *mut Win32DropTarget,
     drag_drop_registered: bool,
+    appbar: Option<Win32AppBarState>,
+}
+
+fn enumerate_win32_monitors() -> Vec<(HMONITOR, String, RECT)> {
+    unsafe extern "system" fn visit(mon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> i32 {
+        let out = unsafe { &mut *(data as *mut Vec<(HMONITOR, String, RECT)>) };
+        let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe {
+            GetMonitorInfoW(
+                mon,
+                (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>(),
+            )
+        } != 0
+        {
+            let len = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let name = String::from_utf16_lossy(&info.szDevice[..len]);
+            if !name.is_empty() {
+                out.push((mon, name, info.monitorInfo.rcMonitor));
+            }
+        }
+        1
+    }
+    let mut monitors = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(visit),
+            (&mut monitors as *mut Vec<(HMONITOR, String, RECT)>) as LPARAM,
+        );
+    }
+    monitors
+}
+
+pub(super) fn dock_outputs() -> Vec<String> {
+    enumerate_win32_monitors()
+        .into_iter()
+        .map(|(_, name, _)| name)
+        .collect()
+}
+
+fn resolve_appbar_monitor_rect(hwnd: Ptr, output: Option<&str>) -> (i32, i32, i32, i32) {
+    if let Some(want) = output
+        && let Some((_, _, rc)) = enumerate_win32_monitors()
+            .into_iter()
+            .find(|(_, name, _)| name == want)
+    {
+        return (rc.left, rc.top, rc.right, rc.bottom);
+    }
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+            (
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mi.rcMonitor.right,
+                mi.rcMonitor.bottom,
+            )
+        } else {
+            (0, 0, 1920, 1080)
+        }
+    }
+}
+
+struct AppBarSyncGuard(*mut Win32State);
+impl Drop for AppBarSyncGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                if let Some(ab) = (*self.0).appbar.as_mut() {
+                    ab.in_sync = false;
+                }
+            }
+        }
+    }
+}
+
+fn appbar_data(hwnd: Ptr) -> APPBARDATA {
+    APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        uCallbackMessage: APPBAR_CALLBACK_MSG,
+        ..Default::default()
+    }
+}
+
+fn remove_appbar(hwnd: Ptr, state_ptr: *mut Win32State) {
+    if hwnd.is_null() || state_ptr.is_null() {
+        return;
+    }
+    let was_registered = unsafe {
+        (*state_ptr)
+            .appbar
+            .as_mut()
+            .is_some_and(|ab| std::mem::replace(&mut ab.registered, false))
+    };
+    if was_registered {
+        let mut abd = appbar_data(hwnd);
+        unsafe {
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+    }
+}
+
+fn apply_appbar(hwnd: Ptr, state_ptr: *mut Win32State) -> Option<(u32, u32)> {
+    if hwnd.is_null() || state_ptr.is_null() {
+        return None;
+    }
+    let (opts, mut registered, obscured) = unsafe {
+        let ab = (*state_ptr).appbar.as_mut()?;
+        if ab.in_sync || !ab.visible {
+            return None;
+        }
+        ab.in_sync = true;
+        (ab.options.clone(), ab.registered, ab.fullscreen_obscured)
+    };
+    let _sync_guard = AppBarSyncGuard(state_ptr);
+    if !registered {
+        let mut reg_abd = appbar_data(hwnd);
+        registered = unsafe { SHAppBarMessage(ABM_NEW, &mut reg_abd) } != 0;
+        unsafe {
+            if let Some(ab) = (*state_ptr).appbar.as_mut() {
+                ab.registered = registered;
+            }
+        }
+    }
+    let mon_rect = resolve_appbar_monitor_rect(hwnd, opts.output.as_deref());
+    let scale = scale_for_dpi(dpi_for_window(hwnd));
+    let (u_edge, (mut rl, mut rt, mut rr, mut rb)) =
+        super::dock::win32_appbar_edge_and_rect(opts.edge, opts.thickness_px, scale, mon_rect);
+    if registered {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            uCallbackMessage: APPBAR_CALLBACK_MSG,
+            uEdge: u_edge,
+            rc: RECT {
+                left: rl,
+                top: rt,
+                right: rr,
+                bottom: rb,
+            },
+            ..Default::default()
+        };
+        unsafe {
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+        }
+        let mw = mon_rect.2.saturating_sub(mon_rect.0).max(1);
+        let mh = mon_rect.3.saturating_sub(mon_rect.1).max(1);
+        let span = match opts.edge {
+            crate::shell::DockEdge::Left | crate::shell::DockEdge::Right => mw,
+            crate::shell::DockEdge::Top | crate::shell::DockEdge::Bottom => mh,
+        };
+        let thick = (super::dock::scale_dock_thickness_px(opts.thickness_px, scale) as i32)
+            .min((span.max(2) / 2).max(1));
+        match opts.edge {
+            crate::shell::DockEdge::Left => abd.rc.right = abd.rc.left.saturating_add(thick),
+            crate::shell::DockEdge::Right => abd.rc.left = abd.rc.right.saturating_sub(thick),
+            crate::shell::DockEdge::Top => abd.rc.bottom = abd.rc.top.saturating_add(thick),
+            crate::shell::DockEdge::Bottom => abd.rc.top = abd.rc.bottom.saturating_sub(thick),
+        }
+        unsafe {
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+        (rl, rt, rr, rb) = (abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom);
+    }
+    let (pw, ph) = (rr.saturating_sub(rl).max(1), rb.saturating_sub(rt).max(1));
+    let mut cur = RECT::default();
+    let have_rect = unsafe { GetWindowRect(hwnd, &mut cur) } != 0;
+    if !have_rect || cur.left != rl || cur.top != rt || cur.right != rr || cur.bottom != rb {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                if obscured { HWND_BOTTOM } else { HWND_TOPMOST },
+                rl,
+                rt,
+                pw,
+                ph,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+    let size = (pw as u32, ph as u32);
+    unsafe {
+        (*state_ptr).configured_size = size;
+    }
+    Some(size)
 }
 
 fn pending_char(hwnd: Ptr) -> String {
@@ -750,7 +960,7 @@ fn admit_key(hwnd: Ptr, st: &mut Win32State, msg: u32, wp: usize, lp: isize) -> 
 }
 
 fn scale_for_dpi(dpi: u32) -> f64 {
-    (f64::from(dpi) / 96.0).clamp(1.0, 4.0)
+    win32_scale_for_dpi(dpi)
 }
 
 fn user32_proc(name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
@@ -873,10 +1083,13 @@ fn class_name() -> Vec<u16> {
         wnd_proc as *const () as usize
     ))
 }
-fn client_size(hwnd: Ptr) -> (u32, u32) {
+fn client_size(hwnd: Ptr, fallback: (u32, u32)) -> (u32, u32) {
     let mut rect = RECT::default();
-    unsafe { GetClientRect(hwnd, &mut rect) };
-    (rect.right.max(1) as u32, rect.bottom.max(1) as u32)
+    if unsafe { GetClientRect(hwnd, &mut rect) } != 0 && rect.right > 0 && rect.bottom > 0 {
+        (rect.right as u32, rect.bottom as u32)
+    } else {
+        fallback
+    }
 }
 
 struct Dwm(Ptr);
@@ -1043,6 +1256,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
     let (x, y) = ((lp as i16) as f32, ((lp >> 16) as i16) as f32);
     match msg {
         0x0002 => unsafe {
+            remove_appbar(hwnd, ptr);
             let st = &mut *ptr;
             if !st.drop_target.is_null() {
                 (*st.drop_target).detached.store(true, Ordering::Release);
@@ -1068,9 +1282,87 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             }
             0
         }
-        0x007E => {
-            unsafe { (*ptr).refresh_hz = query_refresh_hz(hwnd) };
+        0x0006 => {
+            let registered = unsafe { (*ptr).appbar.as_ref().is_some_and(|ab| ab.registered) };
+            if registered {
+                let mut abd = appbar_data(hwnd);
+                unsafe {
+                    SHAppBarMessage(ABM_ACTIVATE, &mut abd);
+                }
+            }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        0x0018 => {
+            let show = wp != 0;
+            let has_appbar = unsafe {
+                if let Some(ab) = (*ptr).appbar.as_mut() {
+                    ab.visible = show;
+                    true
+                } else {
+                    false
+                }
+            };
+            if has_appbar {
+                if show {
+                    let _ = apply_appbar(hwnd, ptr);
+                } else {
+                    remove_appbar(hwnd, ptr);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        0x0047 => {
+            let registered = unsafe { (*ptr).appbar.as_ref().is_some_and(|ab| ab.registered) };
+            if registered {
+                let mut abd = appbar_data(hwnd);
+                unsafe {
+                    SHAppBarMessage(ABM_WINDOWPOSCHANGED, &mut abd);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        0x007E => {
+            let has_appbar = unsafe {
+                (*ptr).refresh_hz = query_refresh_hz(hwnd);
+                (*ptr).appbar.is_some()
+            };
+            if has_appbar {
+                let _ = apply_appbar(hwnd, ptr);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        APPBAR_CALLBACK_MSG => {
+            match wp as u32 {
+                ABN_POSCHANGED => {
+                    let _ = apply_appbar(hwnd, ptr);
+                }
+                ABN_FULLSCREENAPP => {
+                    let obscured = lp != 0;
+                    let registered = unsafe {
+                        if let Some(ab) = (*ptr).appbar.as_mut() {
+                            ab.fullscreen_obscured = obscured;
+                            ab.registered
+                        } else {
+                            false
+                        }
+                    };
+                    if registered {
+                        unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                if obscured { HWND_BOTTOM } else { HWND_TOPMOST },
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+            0
         }
         0x0020 if lp & 0xFFFF == 1 => {
             unsafe { SetCursor((*ptr).cursor) };
@@ -1111,16 +1403,19 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 dpi_for_window(hwnd)
             });
             let hz = query_refresh_hz(hwnd);
-            let top_level = {
+            let (top_level, is_docked) = {
                 let st = unsafe { &mut *ptr };
                 st.refresh_hz = hz;
-                if st.scale != scale {
-                    st.scale = scale;
-                    st.events.push(NativeEvent::ScaleChanged(scale));
+                if let Some(changed) =
+                    win32_apply_dpi_change(&mut st.os_scale, &mut st.scale, st.host_override, scale)
+                {
+                    st.events.push(NativeEvent::ScaleChanged(changed));
                 }
-                st.style & 0x4000_0000 == 0
+                (st.style & 0x4000_0000 == 0, st.appbar.is_some())
             };
-            if msg == 0x02E0 && top_level && lp != 0 {
+            if is_docked {
+                let _ = apply_appbar(hwnd, ptr);
+            } else if msg == 0x02E0 && top_level && lp != 0 {
                 let rc = unsafe { &*(lp as *const RECT) };
                 unsafe {
                     SetWindowPos(
@@ -1431,7 +1726,23 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 .push(NativeEvent::CloseRequested);
             0
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        _ => {
+            let is_taskbar_created = unsafe {
+                msg != 0
+                    && (*ptr).appbar.as_ref().is_some_and(|ab| {
+                        ab.taskbar_created_msg != 0 && ab.taskbar_created_msg == msg
+                    })
+            };
+            if is_taskbar_created {
+                unsafe {
+                    if let Some(ab) = (*ptr).appbar.as_mut() {
+                        ab.registered = false;
+                    }
+                }
+                let _ = apply_appbar(hwnd, ptr);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
     }
 }
 
@@ -1442,8 +1753,6 @@ pub(super) struct Win32Window {
     state: *mut Win32State,
     wake: Arc<Win32Wake>,
     bgra: Vec<u8>,
-    dock_options: Option<crate::shell::DockOptions>,
-    dock_reserved: bool,
     granted_backdrop: crate::Backdrop,
     drop_target: *mut Win32DropTarget,
     ole_inited: bool,
@@ -1514,23 +1823,27 @@ impl Win32Window {
             inst,
             parent as Ptr,
             (style & !WS_VISIBLE, ex_style),
+            (w.max(1), h.max(1)),
             None,
             Arc::new(Win32Wake::new()),
         );
         if is_dock && let Some(opts) = &options.dock {
-            window.dock_options = Some(crate::shell::DockOptions::new(
-                opts.edge,
-                opts.thickness_px,
-                opts.output.clone(),
-            ));
-            let mut abd = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: hwnd,
-                uCallbackMessage: 0x0400 + 42,
-                ..Default::default()
-            };
-            window.dock_reserved = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } != 0;
-            let _ = window.apply_appbar();
+            let mut clamped =
+                crate::shell::DockOptions::new(opts.edge, opts.thickness_px, opts.output.clone());
+            clamped.namespace = opts.namespace.clone();
+            let taskbar_created_msg =
+                unsafe { RegisterWindowMessageW(windows_sys::w!("TaskbarCreated")) };
+            unsafe {
+                (*window.state).appbar = Some(Win32AppBarState {
+                    options: clamped,
+                    registered: false,
+                    in_sync: false,
+                    fullscreen_obscured: false,
+                    visible: true,
+                    taskbar_created_msg,
+                });
+            }
+            let _ = apply_appbar(hwnd, window.state);
         } else if parent == 0 {
             window.resize(w, h);
         }
@@ -1546,60 +1859,6 @@ impl Win32Window {
         Ok(window)
     }
 
-    fn apply_appbar(&mut self) -> Option<(u32, u32)> {
-        let opts = self.dock_options.as_ref()?;
-        let mon_rect = unsafe {
-            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi: MONITORINFO = std::mem::zeroed();
-            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
-                (
-                    mi.rcMonitor.left,
-                    mi.rcMonitor.top,
-                    mi.rcMonitor.right,
-                    mi.rcMonitor.bottom,
-                )
-            } else {
-                (0, 0, 1920, 1080)
-            }
-        };
-        let (u_edge, (mut rl, mut rt, mut rr, mut rb)) =
-            super::dock::win32_appbar_edge_and_rect(opts.edge, opts.thickness_px, mon_rect);
-        if self.dock_reserved {
-            let mut abd = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: self.hwnd,
-                uEdge: u_edge,
-                rc: RECT {
-                    left: rl,
-                    top: rt,
-                    right: rr,
-                    bottom: rb,
-                },
-                ..Default::default()
-            };
-            unsafe {
-                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            }
-            let thick = super::dock::clamp_dock_thickness(opts.thickness_px) as i32;
-            match opts.edge {
-                crate::shell::DockEdge::Left => abd.rc.right = abd.rc.left.saturating_add(thick),
-                crate::shell::DockEdge::Right => abd.rc.left = abd.rc.right.saturating_sub(thick),
-                crate::shell::DockEdge::Top => abd.rc.bottom = abd.rc.top.saturating_add(thick),
-                crate::shell::DockEdge::Bottom => abd.rc.top = abd.rc.bottom.saturating_sub(thick),
-            }
-            unsafe {
-                SHAppBarMessage(ABM_SETPOS, &mut abd);
-            }
-            (rl, rt, rr, rb) = (abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom);
-        }
-        let (pw, ph) = (rr.saturating_sub(rl).max(1), rb.saturating_sub(rt).max(1));
-        unsafe {
-            SetWindowPos(self.hwnd, HWND_TOPMOST, rl, rt, pw, ph, SWP_NOACTIVATE);
-        }
-        Some((pw as u32, ph as u32))
-    }
-
     pub(super) fn granted_backdrop(&self) -> crate::Backdrop {
         self.granted_backdrop
     }
@@ -1613,15 +1872,22 @@ impl Win32Window {
         self.granted_backdrop
     }
     pub(super) fn is_dock_reserved(&self) -> bool {
-        self.dock_reserved
+        unsafe {
+            (*self.state)
+                .appbar
+                .as_ref()
+                .is_some_and(|ab| ab.registered)
+        }
     }
     pub(super) fn dock_edge(&self) -> Option<crate::shell::DockEdge> {
-        self.dock_options.as_ref().map(|d| d.edge)
+        unsafe { (*self.state).appbar.as_ref().map(|ab| ab.options.edge) }
     }
     pub(super) fn set_dock_thickness(&mut self, thickness_px: u32) -> Option<(u32, u32)> {
-        let opts = self.dock_options.as_mut()?;
-        opts.thickness_px = super::dock::clamp_dock_thickness(thickness_px);
-        self.apply_appbar()
+        unsafe {
+            let ab = (*self.state).appbar.as_mut()?;
+            ab.options.thickness_px = super::dock::clamp_dock_thickness(thickness_px);
+        }
+        apply_appbar(self.hwnd, self.state)
     }
 
     fn from_hwnd(
@@ -1629,18 +1895,21 @@ impl Win32Window {
         hinstance: Ptr,
         parent: Ptr,
         (style, ex_style): (u32, u32),
+        fallback_size: (u32, u32),
         min_logical: Option<(u32, u32)>,
         wake: Arc<Win32Wake>,
     ) -> Self {
         let scale = scale_for_dpi(dpi_for_window(hwnd));
         let refresh_hz = query_refresh_hz(hwnd);
-        let initial = client_size(hwnd);
+        let initial = client_size(hwnd, fallback_size);
         let cursor = unsafe { LoadCursorW(null_mut(), 32512 as *const u16) };
         let state = Box::into_raw(Box::new(Win32State {
             events: Vec::new(),
             ime_events: Vec::new(),
             file_drops: Vec::new(),
             scale,
+            os_scale: scale,
+            host_override: None,
             refresh_hz,
             tracking_mouse: false,
             captured_mask: 0,
@@ -1662,6 +1931,7 @@ impl Win32Window {
             ime_rect: None,
             drop_target: null_mut(),
             drag_drop_registered: false,
+            appbar: None,
         }));
         unsafe {
             SetWindowLongPtrW(hwnd, -21, state as isize);
@@ -1704,8 +1974,6 @@ impl Win32Window {
             state,
             wake,
             bgra: Vec::new(),
-            dock_options: None,
-            dock_reserved: false,
             granted_backdrop: crate::Backdrop::Opaque,
             drop_target,
             ole_inited,
@@ -1746,7 +2014,7 @@ impl Win32Window {
         })
     }
     pub(super) fn initial_size(&self) -> (u32, u32) {
-        client_size(self.hwnd)
+        client_size(self.hwnd, unsafe { (*self.state).configured_size })
     }
     pub(super) fn wake(&self) -> Arc<Win32Wake> {
         Arc::clone(&self.wake)
@@ -1756,7 +2024,30 @@ impl Win32Window {
     }
     pub(super) fn set_scale(&mut self, scale: f64) {
         if scale.is_finite() && scale > 0.0 {
-            unsafe { (*self.state).scale = scale.clamp(0.25, 8.0) };
+            let clamped = scale.clamp(0.25, 8.0);
+            unsafe {
+                let st = &mut *self.state;
+                st.scale = clamped;
+                if st.host_override.is_some() {
+                    st.host_override = Some(clamped);
+                }
+            }
+        }
+    }
+    pub(super) fn set_host_scale_override(&mut self, scale: Option<f64>) {
+        unsafe {
+            let st = &mut *self.state;
+            match scale.filter(|s| s.is_finite() && *s > 0.0) {
+                Some(s) => {
+                    let clamped = s.clamp(0.25, 8.0);
+                    st.host_override = Some(clamped);
+                    st.scale = clamped;
+                }
+                None => {
+                    st.host_override = None;
+                    st.scale = st.os_scale;
+                }
+            }
         }
     }
     pub(super) fn sync_configured_size(&mut self, w: u32, h: u32) {
@@ -1906,6 +2197,7 @@ impl Win32Window {
             self.hinstance,
             owner,
             (style, ex_style),
+            (pw, ph),
             Some((req.min_size.0.max(1), req.min_size.1.max(1))),
             Arc::clone(&self.wake),
         );
@@ -2153,18 +2445,12 @@ impl Win32Window {
                 dt_release(self.drop_target);
                 self.drop_target = null_mut();
             }
-            if self.dock_reserved {
-                let mut abd = APPBARDATA {
-                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                    hWnd: self.hwnd,
-                    ..Default::default()
-                };
-                SHAppBarMessage(ABM_REMOVE, &mut abd);
-                self.dock_reserved = false;
-            }
             if (*self.state).alive {
+                remove_appbar(self.hwnd, self.state);
                 SetWindowLongPtrW(self.hwnd, -21, 0);
                 DestroyWindow(self.hwnd);
+            } else if let Some(ab) = (*self.state).appbar.as_mut() {
+                ab.registered = false;
             }
             drop(Box::from_raw(self.state));
             if self.ole_inited {

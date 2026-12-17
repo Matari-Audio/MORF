@@ -31,8 +31,14 @@ fn box_fill_gradient_stroke_radius_paint_real_pixels_in_tree_order() {
         morf_geometry::Point::new(0.0, 0.0),
         morf_geometry::Point::new(60.0, 0.0),
         vec![
-            ColorStop { offset: 0.0, rgba: [1.0, 0.0, 0.0, 1.0] },
-            ColorStop { offset: 1.0, rgba: [0.0, 0.0, 1.0, 1.0] },
+            ColorStop {
+                offset: 0.0,
+                rgba: [1.0, 0.0, 0.0, 1.0],
+            },
+            ColorStop {
+                offset: 1.0,
+                rgba: [0.0, 0.0, 1.0, 1.0],
+            },
         ],
     );
 
@@ -45,41 +51,56 @@ fn box_fill_gradient_stroke_radius_paint_real_pixels_in_tree_order() {
         col![block(20.0, 20.0).fill(green)].pad((30.0, 30.0)),
     ];
 
-    let frame = ui.frame(root, Some(Size::new(100.0, 100.0)), Input::default(), 0.016).unwrap();
+    let frame = ui
+        .frame(root, Some(Size::new(100.0, 100.0)), Input::default(), 0.016)
+        .unwrap();
     let mut pm = Pixmap::new(100, 100);
     let mut r = SoftwareRenderer::new(100, 100);
     r.render_scene(frame.scene, &mut pm);
 
     // Outer border at (40, 1) should be blue (from stroke)
     let border_px = pm.pixel(40, 1);
-    assert!(border_px[2] > border_px[0] + 40, "expected blue stroke, got {border_px:?}");
+    assert!(
+        border_px[2] > border_px[0] + 40,
+        "expected blue stroke, got {border_px:?}"
+    );
 
     // Inside red box at (10, 40) should be red
     let red_px = pm.pixel(10, 40);
-    assert!(red_px[0] > 180 && red_px[1] < 100, "expected red fill, got {red_px:?}");
+    assert!(
+        red_px[0] > 180 && red_px[1] < 100,
+        "expected red fill, got {red_px:?}"
+    );
 
     // Corner at (0, 0) is rounded away by radius(8.0) -> dark clear color, not red/blue
     let corner_px = pm.pixel(0, 0);
-    assert!(corner_px[0] < 80 && corner_px[2] < 80, "expected rounded corner clear, got {corner_px:?}");
+    assert!(
+        corner_px[0] < 80 && corner_px[2] < 80,
+        "expected rounded corner clear, got {corner_px:?}"
+    );
 
     // Gradient right side at (72, 40) should be blue-dominant
     let grad_right = pm.pixel(72, 40);
-    assert!(grad_right[2] > grad_right[0] + 40, "expected blue end of gradient, got {grad_right:?}");
+    assert!(
+        grad_right[2] > grad_right[0] + 40,
+        "expected blue end of gradient, got {grad_right:?}"
+    );
 
     // Topmost green box at (40, 40) paints over gradient & red in exact tree order!
     let top_px = pm.pixel(40, 40);
-    assert!(top_px[1] > 180 && top_px[0] < 100, "expected green on top, got {top_px:?}");
+    assert!(
+        top_px[1] > 180 && top_px[0] < 100,
+        "expected green on top, got {top_px:?}"
+    );
 }
 
 #[test]
 fn unstyled_block_fits_canvas_do_not_paint_backgrounds() {
     let mut ui = Ui::new(Look::StudioDark);
-    let root = col![
-        block(40.0, 20.0),
-        fits![block(30.0, 20.0)],
-        canvas(vec![]),
-    ];
-    let frame = ui.frame(root, Some(Size::new(100.0, 100.0)), Input::default(), 0.016).unwrap();
+    let root = col![block(40.0, 20.0), fits![block(30.0, 20.0)], canvas(vec![]),];
+    let frame = ui
+        .frame(root, Some(Size::new(100.0, 100.0)), Input::default(), 0.016)
+        .unwrap();
     assert!(
         frame.scene.commands.is_empty(),
         "unstyled Block/Fits/Canvas must not emit background PaintCmds, got {:?}",
@@ -103,12 +124,18 @@ fn exact_pixel_pad_gap_grow_shrink_and_pct_layout() {
     // Viewport width = 214.0 -> inner_w = 214 - 14 = 200.0
     // p25 = 25% of 200 = 50.0; gaps = 2 * 5.0 = 10.0; bases = 50 + 10 + 10 = 70; free = 120.0
     // g1 = 10 + 40 = 50.0; g2 = 10 + 80 = 90.0
-    let _ = ui.frame(root, Some(Size::new(214.0, 60.0)), Input::default(), 0.016).unwrap();
+    let _ = ui
+        .frame(root, Some(Size::new(214.0, 60.0)), Input::default(), 0.016)
+        .unwrap();
     let r_p25 = ui.rect("p25").unwrap();
     let r_g1 = ui.rect("g1").unwrap();
     let r_g2 = ui.rect("g2").unwrap();
 
-    assert!((r_p25.x - 7.0).abs() < 1e-3 && (r_p25.y - 7.0).abs() < 1e-3 && (r_p25.w - 50.0).abs() < 1e-3);
+    assert!(
+        (r_p25.x - 7.0).abs() < 1e-3
+            && (r_p25.y - 7.0).abs() < 1e-3
+            && (r_p25.w - 50.0).abs() < 1e-3
+    );
     assert!((r_g1.x - 62.0).abs() < 1e-3 && (r_g1.w - 50.0).abs() < 1e-3);
     assert!((r_g2.x - 117.0).abs() < 1e-3 && (r_g2.w - 90.0).abs() < 1e-3);
 
@@ -117,14 +144,22 @@ fn exact_pixel_pad_gap_grow_shrink_and_pct_layout() {
         block(100.0, 20.0).shrink(1.0).id("s1"),
         block(100.0, 20.0).shrink(3.0).id("s3"),
     ];
-    let _ = ui.frame(shrink_root, Some(Size::new(120.0, 40.0)), Input::default(), 0.016).unwrap();
+    let _ = ui
+        .frame(
+            shrink_root,
+            Some(Size::new(120.0, 40.0)),
+            Input::default(),
+            0.016,
+        )
+        .unwrap();
     assert!((ui.rect("s1").unwrap().w - 80.0).abs() < 1e-3);
     assert!((ui.rect("s3").unwrap().w - 40.0).abs() < 1e-3);
 }
 
 fn build_synthetic_ttf() -> Vec<u8> {
     let num_glyphs: u16 = 3; // 0=.notdef, 1='A', 2='B'
-    let (mut head, mut hhea, mut maxp, mut hmtx) = (vec![0u8; 54], vec![0u8; 36], vec![0u8; 6], Vec::new());
+    let (mut head, mut hhea, mut maxp, mut hmtx) =
+        (vec![0u8; 54], vec![0u8; 36], vec![0u8; 6], Vec::new());
     head[18..20].copy_from_slice(&1000u16.to_be_bytes());
     head[50..52].copy_from_slice(&1i16.to_be_bytes());
     hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
@@ -138,20 +173,38 @@ fn build_synthetic_ttf() -> Vec<u8> {
     }
     let groups: &[(u32, u32, u32)] = &[('A' as u32, 'A' as u32, 1), ('B' as u32, 'B' as u32, 2)];
     let mut sub = Vec::new();
-    for v in [12u16, 0] { sub.extend_from_slice(&v.to_be_bytes()); }
-    for v in [(16 + groups.len() * 12) as u32, 0, groups.len() as u32] { sub.extend_from_slice(&v.to_be_bytes()); }
-    for &(st, en, g) in groups { for v in [st, en, g] { sub.extend_from_slice(&v.to_be_bytes()); } }
+    for v in [12u16, 0] {
+        sub.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [(16 + groups.len() * 12) as u32, 0, groups.len() as u32] {
+        sub.extend_from_slice(&v.to_be_bytes());
+    }
+    for &(st, en, g) in groups {
+        for v in [st, en, g] {
+            sub.extend_from_slice(&v.to_be_bytes());
+        }
+    }
     let mut cmap = Vec::new();
-    for v in [0u16, 1, 3, 10] { cmap.extend_from_slice(&v.to_be_bytes()); }
+    for v in [0u16, 1, 3, 10] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
     cmap.extend_from_slice(&12u32.to_be_bytes());
     cmap.extend_from_slice(&sub);
 
     let mut g1 = Vec::new();
-    for v in [1i16, 100, 0, 500, 800] { g1.extend_from_slice(&v.to_be_bytes()); }
-    for v in [2u16, 0] { g1.extend_from_slice(&v.to_be_bytes()); }
+    for v in [1i16, 100, 0, 500, 800] {
+        g1.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [2u16, 0] {
+        g1.extend_from_slice(&v.to_be_bytes());
+    }
     g1.extend_from_slice(&[0x01, 0x01, 0x01]);
-    for v in [100i16, 400, -200, 0, 0, 800] { g1.extend_from_slice(&v.to_be_bytes()); }
-    while g1.len() % 4 != 0 { g1.push(0); }
+    for v in [100i16, 400, -200, 0, 0, 800] {
+        g1.extend_from_slice(&v.to_be_bytes());
+    }
+    while g1.len() % 4 != 0 {
+        g1.push(0);
+    }
     let (mut glyf, mut loca) = (Vec::new(), Vec::new());
     loca.extend_from_slice(&0u32.to_be_bytes());
     for _ in 1..num_glyphs {
@@ -161,14 +214,21 @@ fn build_synthetic_ttf() -> Vec<u8> {
     loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
 
     let mut tables = vec![
-        (*b"cmap", cmap), (*b"glyf", glyf), (*b"head", head),
-        (*b"hhea", hhea), (*b"hmtx", hmtx), (*b"loca", loca), (*b"maxp", maxp),
+        (*b"cmap", cmap),
+        (*b"glyf", glyf),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
     ];
     tables.sort_by_key(|(t, _)| *t);
     let n = tables.len() as u16;
     let mut out = Vec::new();
     out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-    for v in [n, 16u16, 0, 0] { out.extend_from_slice(&v.to_be_bytes()); }
+    for v in [n, 16u16, 0, 0] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
     let mut off = 12 + usize::from(n) * 16;
     for (tag, data) in &tables {
         out.extend_from_slice(tag);
@@ -177,14 +237,21 @@ fn build_synthetic_ttf() -> Vec<u8> {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
         off += (data.len() + 3) & !3;
     }
-    for (_, data) in tables { out.extend_from_slice(&data); while out.len() % 4 != 0 { out.push(0); } }
+    for (_, data) in tables {
+        out.extend_from_slice(&data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
     out
 }
 
 #[test]
 fn real_font_face_measurement_matches_shape_text_width() {
     let ttf = build_synthetic_ttf();
-    let font = Font::from_bytes("Synth", &ttf).expect("parse synth ttf").with_size(20.0);
+    let font = Font::from_bytes("Synth", &ttf)
+        .expect("parse synth ttf")
+        .with_size(20.0);
     let face = font.face.as_ref().unwrap();
     let shaped = face.shape_text("AAB", 20.0, &[]);
     let expected_w = shaped.last().map_or(0.0, |g| g.x_offset + g.x_advance);
@@ -194,22 +261,43 @@ fn real_font_face_measurement_matches_shape_text_width() {
     let mut ui = Ui::new(Look::StudioDark);
     ui.set_default_font(font);
     let root = row![text("AAB").text_size(20.0).id("lbl")];
-    let _ = ui.frame(root, Some(Size::new(200.0, 60.0)), Input::default(), 0.016).unwrap();
+    let _ = ui
+        .frame(root, Some(Size::new(200.0, 60.0)), Input::default(), 0.016)
+        .unwrap();
     let rect = ui.rect("lbl").unwrap();
-    assert!((rect.w - expected_w).abs() < 1e-3, "expected {}, got {}", expected_w, rect.w);
+    assert!(
+        (rect.w - expected_w).abs() < 1e-3,
+        "expected {}, got {}",
+        expected_w,
+        rect.w
+    );
 }
 
 #[test]
 fn canvas_unit_and_canvas_sized_scale_to_laid_out_rect() {
     let mut ui = Ui::new(Look::StudioDark);
     let mut unit_sq = Path::new();
-    unit_sq.rect(morf_geometry::Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 });
+    unit_sq.rect(morf_geometry::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    });
 
     let root = row![
-        canvas_unit(vec![Draw::fill(unit_sq, Paint::Solid([0.0, 1.0, 0.0, 1.0]))]).size(40.0, 30.0),
+        canvas_unit(vec![Draw::fill(
+            unit_sq,
+            Paint::Solid([0.0, 1.0, 0.0, 1.0])
+        )])
+        .size(40.0, 30.0),
         canvas_sized(|r| {
             let mut p = Path::new();
-            p.rect(morf_geometry::Rect { x: r.x, y: r.y, w: r.w, h: r.h });
+            p.rect(morf_geometry::Rect {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            });
             vec![Draw::fill(p, Paint::Solid([0.0, 0.0, 1.0, 1.0]))]
         })
         .size(40.0, 30.0),
@@ -217,18 +305,26 @@ fn canvas_unit_and_canvas_sized_scale_to_laid_out_rect() {
     .pad(10.0)
     .gap(10.0);
 
-    let frame = ui.frame(root, Some(Size::new(120.0, 60.0)), Input::default(), 0.016).unwrap();
+    let frame = ui
+        .frame(root, Some(Size::new(120.0, 60.0)), Input::default(), 0.016)
+        .unwrap();
     let mut pm = Pixmap::new(120, 60);
     let mut r = SoftwareRenderer::new(120, 60);
     r.render_scene(frame.scene, &mut pm);
 
     // First canvas_unit covers (10..50, 10..40) in green
     let g_px = pm.pixel(30, 25);
-    assert!(g_px[1] > 200 && g_px[0] < 50, "expected green canvas_unit pixel, got {g_px:?}");
+    assert!(
+        g_px[1] > 200 && g_px[0] < 50,
+        "expected green canvas_unit pixel, got {g_px:?}"
+    );
 
     // Second canvas_sized covers (60..100, 10..40) in blue
     let b_px = pm.pixel(80, 25);
-    assert!(b_px[2] > 200 && b_px[0] < 50, "expected blue canvas_sized pixel, got {b_px:?}");
+    assert!(
+        b_px[2] > 200 && b_px[0] < 50,
+        "expected blue canvas_sized pixel, got {b_px:?}"
+    );
 }
 
 #[test]
@@ -281,9 +377,16 @@ fn begin_frame_zero_lag_click_drag_double_click_wheel_and_local_pos() {
 fn host_driver_holds_idle_and_wakes_on_input() {
     struct TestView;
     impl morf::host::View for TestView {
-        fn build(&mut self, _ui: &mut Ui) -> El { row([text("Gain")]).pad(8.0) }
+        fn build(&mut self, _ui: &mut Ui) -> El {
+            row([text("Gain")]).pad(8.0)
+        }
     }
-    let mut drv = morf::host::Driver::new(TestView, Ui::new(Look::StudioDark), Size::new(200.0, 100.0), 1.0);
+    let mut drv = morf::host::Driver::new(
+        TestView,
+        Ui::new(Look::StudioDark),
+        Size::new(200.0, 100.0),
+        1.0,
+    );
     assert!(drv.advance(0.016).is_some());
     assert!(drv.advance(0.016).is_none());
     drv.push_input(Input::default());
@@ -301,12 +404,17 @@ fn popover_and_dialog_render_in_deferred_overlay_pass() {
         popover(&mut ui, "pop", true, block(60.0, 60.0).fill(red)),
         block(60.0, 60.0).fill(blue),
     ];
-    let frame = ui.frame(root, Some(Size::new(80.0, 80.0)), Input::default(), 0.016).unwrap();
+    let frame = ui
+        .frame(root, Some(Size::new(80.0, 80.0)), Input::default(), 0.016)
+        .unwrap();
     let mut pm = Pixmap::new(80, 80);
     let mut r = SoftwareRenderer::new(80, 80);
     r.render_scene(frame.scene, &mut pm);
     let px = pm.pixel(30, 30);
-    assert!(px[0] > 180 && px[2] < 100, "expected deferred overlay red on top of blue, got {px:?}");
+    assert!(
+        px[0] > 180 && px[2] < 100,
+        "expected deferred overlay red on top of blue, got {px:?}"
+    );
 }
 
 /// An explicit `min_w` replaces the content's floor, as CSS `min-width`
@@ -318,10 +426,15 @@ fn an_explicit_min_width_lowers_the_window_floor_below_fixed_content() {
     let (n, w, own) = (8, 50.0_f32, 30.0_f32);
     let floor = |strip_min: Option<f32>| {
         let strip = row(blocks(n, w));
-        let strip = match strip_min { Some(m) => strip.min_w(m), None => strip };
+        let strip = match strip_min {
+            Some(m) => strip.min_w(m),
+            None => strip,
+        };
         let root = row([strip, block(own, 10.0).shrink(0)]);
         let mut ui = Ui::new(Look::StudioDark);
-        let _ = ui.frame(root, Some(Size::new(100.0, 40.0)), Input::default(), 0.016).unwrap();
+        let _ = ui
+            .frame(root, Some(Size::new(100.0, 40.0)), Input::default(), 0.016)
+            .unwrap();
         ui.min_size().w
     };
     // Unmarked, the floor holds every fixed block and the trailing one.

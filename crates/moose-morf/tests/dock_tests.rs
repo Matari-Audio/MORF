@@ -1,19 +1,26 @@
 #![forbid(unsafe_code)]
 //! Integration tests for `PluginEditor` and `MorfEditor` native desktop edge docking.
 
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use moose_core::editor::{Editor, for_test_params};
-use moose_morf::{Backdrop, DockEdge, DockOptions, MorfEditor, ParentWindow, PluginEditor, WindowOpenOptions};
+use moose_morf::{
+    Backdrop, DockEdge, DockOptions, MorfEditor, ParentWindow, PluginEditor, WindowOpenOptions,
+};
 use moose_params::DynamicParams;
-use morf::prelude::{IntoEl, Ui, text};
 use morf::host::View;
+use morf::prelude::{IntoEl, Ui, text};
 
 #[derive(Default)]
 struct DockView;
 impl View for DockView {
-    fn build(&mut self, _ui: &mut Ui) -> morf::El { text("DOCK").into_el() }
+    fn build(&mut self, _ui: &mut Ui) -> morf::El {
+        text("DOCK").into_el()
+    }
 }
 
 fn test_ctx() -> moose_core::editor::PluginContext {
@@ -23,7 +30,9 @@ fn test_ctx() -> moose_core::editor::PluginContext {
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if pred() { return true; }
+        if pred() {
+            return true;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     pred()
@@ -103,19 +112,31 @@ fn morf_editor_resize_event_syncs_window_size_and_backdrop_toggles_clear_color()
         backdrop: Backdrop::Frosted,
     };
     let mut ed = MorfEditor::open_with_options(
-        ParentWindow::Headless, 400, 300, 1.5, "MORF — Side Panel (Left)", Backdrop::Frosted, opts, DockView,
-    ).expect("open frosted docked editor");
+        ParentWindow::Headless,
+        400,
+        300,
+        1.5,
+        "MORF — Side Panel (Left)",
+        Backdrop::Frosted,
+        opts,
+        DockView,
+    )
+    .expect("open frosted docked editor");
     assert_eq!(ed.backdrop(), Backdrop::Frosted);
     assert_eq!(ed.window().granted_backdrop(), Backdrop::Frosted);
 
     // Compositor-driven resize (e.g. Wayland zwlr_layer_surface_configure) must sync NativeWindow::size
-    ed.window_mut().push_event(moose_morf::NativeEvent::Resize(480, 1620));
+    ed.window_mut()
+        .push_event(moose_morf::NativeEvent::Resize(480, 1620));
     let _ = ed.tick(1.0 / 60.0).expect("tick after resize");
     assert_eq!(ed.window().size(), (480, 1620));
     assert_eq!(ed.logical_size(), (320, 1080));
 
     // Live backdrop toggle: Frosted -> Translucent -> Opaque
-    assert_eq!(ed.set_backdrop(Backdrop::Translucent), Backdrop::Translucent);
+    assert_eq!(
+        ed.set_backdrop(Backdrop::Translucent),
+        Backdrop::Translucent
+    );
     assert_eq!(ed.backdrop(), Backdrop::Translucent);
     assert_eq!(ed.set_backdrop(Backdrop::Opaque), Backdrop::Opaque);
     assert_eq!(ed.backdrop(), Backdrop::Opaque);
@@ -130,15 +151,19 @@ fn plugin_editor_with_backdrop_propagates_clamps_and_updates_live() {
     let closed = Arc::new(AtomicBool::new(false));
     let cb = Arc::clone(&closed);
     assert!(ed.open_docked_headless(
-        test_ctx(), "MORF — Side Panel (Left)",
+        test_ctx(),
+        "MORF — Side Panel (Left)",
         DockOptions::new(DockEdge::Left, 220, None),
-        Some((0, 0, 1920, 1080)), Arc::new(move || cb.store(true, Ordering::Release)),
+        Some((0, 0, 1920, 1080)),
+        Arc::new(move || cb.store(true, Ordering::Release)),
     ));
     assert_eq!(ed.granted_backdrop(), Backdrop::Frosted);
     ed.set_backdrop(Backdrop::Opaque);
     assert!(
-        wait_until(Duration::from_secs(2), || ed.granted_backdrop() == Backdrop::Opaque),
-        "expected live set_backdrop(Opaque), got {:?}", ed.granted_backdrop(),
+        wait_until(Duration::from_secs(2), || ed.granted_backdrop()
+            == Backdrop::Opaque),
+        "expected live set_backdrop(Opaque), got {:?}",
+        ed.granted_backdrop(),
     );
     ed.close();
     assert_eq!(ed.granted_backdrop(), Backdrop::Opaque);
@@ -147,8 +172,14 @@ fn plugin_editor_with_backdrop_propagates_clamps_and_updates_live() {
     let mut ed2 = PluginEditor::new("MORF", (640, 480), (200, 200), |_| DockView)
         .with_backdrop(Backdrop::Frosted);
     ed2.open_headless_with(
-        test_ctx(), None,
-        Some(moose_morf::WindowCaps { windows: true, transient: true, positioning: true, backdrop: Backdrop::Translucent }),
+        test_ctx(),
+        None,
+        Some(moose_morf::WindowCaps {
+            windows: true,
+            transient: true,
+            positioning: true,
+            backdrop: Backdrop::Translucent,
+        }),
     );
     assert_eq!(ed2.granted_backdrop(), Backdrop::Translucent);
     ed2.close();

@@ -5,9 +5,9 @@ pub use morf_core as core;
 pub use morf_font as font;
 pub use morf_geometry as geometry;
 pub use morf_gpu as gpu;
+pub use morf_interact as interact;
 pub use morf_layout as layout;
 pub use morf_layout::motion;
-pub use morf_interact as interact;
 pub use morf_os as os;
 pub use morf_text as text;
 pub use morf_theme as theme;
@@ -17,6 +17,7 @@ pub use morf_widgets as widgets;
 pub mod compute;
 pub mod dsl;
 pub mod effect;
+pub mod grip;
 pub mod host;
 pub mod image;
 pub mod layout_el;
@@ -25,48 +26,77 @@ pub mod runtime;
 pub mod shader;
 pub mod symbols;
 pub mod ux;
+pub mod viewport;
 
-pub use dsl::{A11y, BorderRamp, El, Fit, Font, GridTrack, Id, Image, ImageFilter, ImageFormat, ImageStyle, IntoOutline, MemoToken, Outline, ScrollAxis, TextAlign, TextStr, ValueToneMap, presets, text_fmt, text_str};
-pub use effect::{BlendMode, ColorMatrix, Effect, EffectChain, EffectFn, EffectOp, EffectShaderDesc, ShaderEffect};
-pub use morf_geometry::{Border, BorderAlign};
-pub use morf_core::{Rect, Size};
-pub use morf_theme::{Color, Corners, Look};
-pub use shader::{ParamField, ShaderCpuOverride, ShaderData, ShaderDesc, ShaderFill, ShaderInput, ShaderParams, ShaderResources, shader_params_match};
-pub use renderer::{GroupSpan, KeyedSpan, PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer, fallback_glyph_bits};
-pub use runtime::{
-    Axis, Button, Buttons, Clipboard, DRAG_THRESHOLD, Edit, FileDrag, Frame, FrameStages, Ime, Input, InputState, Key, KeyPress,
-    Mods, MotionPolicy, OutboundDragEvent, OutboundDragOutcome, PointerInput, TipPolicy, Ui, Vec2,
+pub use dsl::{
+    A11y, BorderRamp, El, Fit, Font, GridTrack, Id, Image, ImageFilter, ImageFormat, ImageStyle,
+    IntoOutline, MemoToken, Outline, ScrollAxis, TextAlign, TextStr, ValueToneMap, presets,
+    text_fmt, text_str,
 };
+pub use effect::{
+    BlendMode, ColorMatrix, Effect, EffectChain, EffectFn, EffectOp, EffectShaderDesc, ShaderEffect,
+};
+pub use grip::{
+    WINDOW_RESIZE_EDGE_THICKNESS, WINDOW_RESIZE_GRIP_SIZE, window_resize_grip,
+    window_resize_grip_with_edges,
+};
+pub use morf_core::{Rect, Size};
+pub use morf_geometry::{Border, BorderAlign};
+pub use morf_theme::{Color, Corners, Look};
+pub use renderer::{
+    GroupSpan, KeyedSpan, PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer, fallback_glyph_bits,
+};
+pub use runtime::{
+    Axis, Button, Buttons, Clipboard, DRAG_THRESHOLD, Edit, FileDrag, Frame, FrameStages, Ime,
+    Input, InputState, Key, KeyPress, Mods, MotionPolicy, OutboundDragEvent, OutboundDragOutcome,
+    PointerInput, TipPolicy, Ui, Vec2,
+};
+pub use shader::{
+    ParamField, ShaderCpuOverride, ShaderData, ShaderDesc, ShaderFill, ShaderInput, ShaderParams,
+    ShaderResources, shader_params_match,
+};
+pub use viewport::{HostBounds, ResizePolicy, ResolvedViewport, ViewportState};
 
 /// Ergonomic MORF prelude (`use morf::prelude::*;` or `use mui::prelude::*;`).
 pub mod prelude {
     pub use crate::dsl::presets::{card, chip, glass, panel, tile};
     pub use crate::dsl::{
-        A11y, Align, BorderRamp, CanvasContent, CanvasKey, Color, Corners, Cursor, El, ElKind, Fill, Fit,
-        Font, GridTrack, Id, Image, ImageFilter, ImageStyle, IntoEl, IntoOutline, IntoPin, Justify, L, Len, M, MemoToken, Outline, Padding, Pin, PinAlign, PinEdge, PxVal, Radius, Role, S,
-        ScrollAxis, SpacingToken, Style, TextAlign, TextStr, XL, XS, Xl, Xs, bar, block, body, canvas, canvas_keyed, canvas_sized,
-        canvas_unit, caption, clamp_len, col, cq, divider_hairline, fits, grid, icon, icon_glyph,
-        icon_morph, icon_svg, image, pct, row, spacer, stack, text, text_fmt, text_str, title,
+        A11y, Align, BorderRamp, CanvasContent, CanvasKey, Color, Corners, Cursor, El, ElKind,
+        Fill, Fit, Font, GridTrack, Id, Image, ImageFilter, ImageStyle, IntoEl, IntoOutline,
+        IntoPin, Justify, L, Len, M, MemoToken, Outline, Padding, Pin, PinAlign, PinEdge, PxVal,
+        Radius, Role, S, ScrollAxis, SpacingToken, Style, TextAlign, TextStr, XL, XS, Xl, Xs, bar,
+        block, body, canvas, canvas_keyed, canvas_sized, canvas_unit, caption, clamp_len, col, cq,
+        divider_hairline, fits, grid, icon, icon_glyph, icon_morph, icon_svg, image, pct, row,
+        spacer, stack, text, text_fmt, text_str, title,
     };
     pub use crate::effect::{BlendMode, ColorMatrix, Effect, EffectChain, ShaderEffect};
-    pub use crate::shader::{ShaderData, ShaderResources};
+    pub use crate::grip::{
+        WINDOW_RESIZE_EDGE_THICKNESS, WINDOW_RESIZE_GRIP_SIZE, window_resize_grip,
+        window_resize_grip_with_edges,
+    };
     pub use crate::host::{Driver, Shared, View, lock};
     pub use crate::renderer::{PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer};
     pub use crate::runtime::{
-        Axis, Button, Buttons, Clipboard, DRAG_THRESHOLD, Edit, FINE_DRAG, FileDrag, Frame, Ime, Input, Key,
-        KeyPress, Mods, MotionPolicy, OutboundDragEvent, OutboundDragOutcome, PointerInput, TipPolicy, Ui, Vec2, dialog, popover,
+        Axis, Button, Buttons, Clipboard, DRAG_THRESHOLD, Edit, FINE_DRAG, FileDrag, Frame, Ime,
+        Input, Key, KeyPress, Mods, MotionPolicy, OutboundDragEvent, OutboundDragOutcome,
+        PointerInput, TipPolicy, Ui, Vec2, dialog, popover,
     };
+    pub use crate::shader::{ShaderData, ShaderResources};
     pub use crate::symbols as sym;
     pub use crate::ux::{
         AudioValueParser, DEFAULT_TOOLTIP_DELAY_SECS, TooltipController, WARM_WINDOW_SECS,
         parse_audio_value,
     };
+    pub use crate::viewport::{HostBounds, ResizePolicy, ResolvedViewport, ViewportState};
     pub use crate::{col, fits, grid, row, stack};
     pub use morf_core::{Rect, Size};
     pub use morf_geometry::morph::{AnimatedSvg, morph_paths};
-    pub use morf_geometry::svg::{SvgDocument, SvgError, SvgShape, parse_svg_color, parse_svg_path_data};
+    pub use morf_geometry::svg::{
+        SvgDocument, SvgError, SvgShape, parse_svg_color, parse_svg_path_data,
+    };
     pub use morf_geometry::vector::{
-        Border, BorderAlign, CanvasCache, Cap, ColorStop, ColorStops, Draw, FillRule, Gradient, Join, Paint, Path, StrokeStyle,
+        Border, BorderAlign, CanvasCache, Cap, ColorStop, ColorStops, Draw, FillRule, Gradient,
+        Join, Paint, Path, StrokeStyle,
     };
     pub use morf_gpu::compositor::{LinearFramebuffer, linear_to_srgb};
     pub use morf_layout::motion::{Ease, Spring, Tween};

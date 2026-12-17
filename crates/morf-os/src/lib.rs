@@ -12,7 +12,9 @@ pub use keys::{FieldClaim, KeyClaims};
 
 /// Desktop edge-docking configuration types shared across all OS window backends.
 pub mod shell {
+    /// Minimum dock strip thickness in logical points (`100..=1024`).
     pub const MIN_DOCK_THICKNESS_PX: u32 = 100;
+    /// Maximum dock strip thickness in logical points (`100..=1024`).
     pub const MAX_DOCK_THICKNESS_PX: u32 = 1024;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,6 +28,7 @@ pub mod shell {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct DockOptions {
         pub edge: DockEdge,
+        /// Requested dock strip thickness in logical points (scaled by monitor DPI on physical backends).
         pub thickness_px: u32,
         pub output: Option<String>,
         pub namespace: Option<String>,
@@ -58,9 +61,10 @@ pub use floating::{
 #[cfg(target_os = "linux")]
 pub use native_window::probe_linux_display_libs;
 pub use native_window::{
-    NamedMutexGuard, NativeEvent, NativeImeEvent, NativeKey, NativeMods, NativeWindow,
-    ParentWindow, RawSurfaceHandle, WakeHandle, WindowError, WindowOpenOptions,
-    acquire_named_mutex,
+    MainThreadError, MainThreadPump, MainThreadStep, MainThreadWaker, NamedMutexGuard, NativeEvent,
+    NativeImeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle,
+    WakeHandle, WindowError, WindowOpenOptions, acquire_named_mutex, dispatch_on_main_thread,
+    dock_outputs, is_macos_main_thread, run_on_main_thread,
 };
 pub use shell::{DockEdge, DockOptions};
 
