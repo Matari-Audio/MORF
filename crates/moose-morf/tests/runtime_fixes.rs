@@ -720,6 +720,7 @@ fn bug8_partial_damage_atlas_reset_preserves_off_tile_images() {
         ..ResolvedScene::default()
     };
     let mut enc = GpuSceneEncoder::new();
+    enc.set_image_side(4096); // the 4096 fallback atlas this packing is laid out for
     enc.encode(&scene_full, 1.0, [360, 120], None);
     assert!(enc.is_complete());
     assert!(!enc.atlas_reset(), "initial fill without overflow must not set atlas_reset");
@@ -755,6 +756,7 @@ fn bug8_partial_damage_atlas_reset_preserves_off_tile_images() {
 
     // Sub-case B: pending_bytes() pre-reset on a culled frame must also preserve off-tile entries!
     let mut enc2 = GpuSceneEncoder::new();
+    enc2.set_image_side(4096);
     let img_mut = Image::blank(2048, 2048, ImageFormat::Rgba8);
     let img_static_off = make_img(64, 64, 0x55);
     let scene_pre = ResolvedScene {
