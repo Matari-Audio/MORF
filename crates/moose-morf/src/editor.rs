@@ -755,6 +755,12 @@ pub struct MorfEditor<V: View> {
     dnd: DragCoordinator,
     pace: ResizePace,
     diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    /// Watchdog probe over frame and event handling (`hang` report if one is stuck).
+    ui_probe: moose_core::diagnostics::HangProbe,
+    /// When this editor opened, and how many pointer events reached it since; reported on
+    /// drop so "input never arrives" (`unresponsive`) can be detected.
+    opened_at: std::time::Instant,
+    pointer_events: u64,
     first_frame_reported: bool,
     #[cfg(feature = "hot-reload")]
     hot_reload: ShaderHotReloader,
@@ -1008,6 +1014,10 @@ impl ResizePace {
 
 impl<V: View> Drop for MorfEditor<V> {
     fn drop(&mut self) {
+        if let Some(session) = &self.diag_session {
+            let open_ms = u64::try_from(self.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            session.record_editor_visit(open_ms, self.pointer_events);
+        }
         self.gpu.detach_surface();
         self.driver.cancel();
     }
@@ -1643,6 +1653,12 @@ impl<V: View> MorfEditor<V> {
             dnd: DragCoordinator::new(),
             pace: ResizePace::default(),
             diag_session: moose_core::diagnostics::current_session(),
+            ui_probe: moose_core::diagnostics::HangProbe::new(
+                "ui.frame",
+                moose_core::diagnostics::UI_HANG_MS,
+            ),
+            opened_at: std::time::Instant::now(),
+            pointer_events: 0,
             first_frame_reported: false,
             #[cfg(feature = "hot-reload")]
             hot_reload: ShaderHotReloader::new(),
@@ -1816,6 +1832,14 @@ impl<V: View> MorfEditor<V> {
     }
 
     pub(crate) fn handle_event(&mut self, ev: NativeEvent) -> Result<bool, WindowError> {
+        let probe = self.ui_probe.clone();
+        let _busy = probe.enter();
+        if matches!(
+            ev,
+            NativeEvent::PointerMove(..) | NativeEvent::PointerDown(..) | NativeEvent::Wheel(..)
+        ) {
+            self.pointer_events = self.pointer_events.saturating_add(1);
+        }
         match ev {
             NativeEvent::Resize(w, h) if w > 0 && h > 0 => {
                 self.window.sync_configured_size(w, h);
@@ -1931,6 +1955,13 @@ impl<V: View> MorfEditor<V> {
             NativeEvent::FocusChanged(false) if std::mem::take(&mut self.self_releasing_focus) => {
                 self.keyboard_focused = false
             }
+            // GNOME/mutter (and other X11 WMs) hand focus back to their toplevel right after an embedded
+            // editor takes it on a click, so a FocusOut lands between press and release. Keyboard focus
+            // is gone, but the press is not: the pointer grab still delivers the release here. Cancelling
+            // it ate every click (and every double-click). Only a focus loss with no button held cancels.
+            NativeEvent::FocusChanged(false) if !self.input.buttons.is_empty() => {
+                (self.keyboard_focused, self.input.mods) = (false, Mods::default());
+            }
             NativeEvent::FocusChanged(false) => {
                 (self.keyboard_focused, self.input.buttons, self.input.mods) =
                     (false, Buttons::default(), Mods::default());
@@ -2033,6 +2064,8 @@ impl<V: View> MorfEditor<V> {
     }
 
     pub fn tick(&mut self, dt: f64) -> Result<bool, WindowError> {
+        let probe = self.ui_probe.clone();
+        let _busy = probe.enter();
         let needs_expose = self.pump()?;
         self.pace.clock += if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let interval = self.refresh_interval();
@@ -3535,7 +3568,11 @@ fn rect_to_px_clamped(r: Rect, vw: u32, vh: u32) -> [u32; 4] {
 /// tiles remain pairwise-disjoint. Returns `None` (triggering [`FrameDamage::Full`]) if
 /// `viewport_area <= 0.0` (or non-finite), `max_tiles == 0` with non-empty input, or the final
 /// total area exceeds 55% of `viewport_area`.
-fn coalesce_damage_tiles(rects: &[Rect], max_tiles: usize, viewport_area: f32) -> Option<Vec<Rect>> {
+fn coalesce_damage_tiles(
+    rects: &[Rect],
+    max_tiles: usize,
+    viewport_area: f32,
+) -> Option<Vec<Rect>> {
     if !viewport_area.is_finite() || viewport_area <= 0.0 {
         return None;
     }
@@ -4113,9 +4150,39 @@ mod tests {
         ed.handle_event(NativeEvent::FocusChanged(false))
             .expect("ext blur");
         assert!(
-            ed.input.buttons.is_empty(),
-            "external FocusChanged(false) must clear buttons"
+            !ed.keyboard_focused && !ed.input.buttons.is_empty(),
+            "external FocusChanged(false) mid-press drops keyboard focus but keeps the press"
         );
+        ed.handle_event(NativeEvent::PointerUp(1, 300.0, 100.0, m))
+            .expect("up");
+        ed.handle_event(NativeEvent::FocusChanged(false))
+            .expect("idle blur");
+        assert!(
+            ed.input.buttons.is_empty(),
+            "external FocusChanged(false) with no button held clears input"
+        );
+        ed.close();
+    }
+
+    /// Diego (Zorin/X11, VST3): the WM takes focus back between press and release; clicks must land.
+    #[test]
+    fn a_window_manager_taking_focus_back_mid_press_does_not_cancel_the_click() {
+        let mut ed = open_ed(440, 156, 1.0, HiDpiRightButtonView::default());
+        let r = ed.driver().ui().rect("right_btn").expect("rect");
+        let (x, y, m) = (r.x + r.w / 2.0, r.y + r.h / 2.0, NativeMods::default());
+        for n in 1..=2 {
+            ed.handle_event(NativeEvent::PointerDown(1, x, y, m))
+                .expect("down");
+            ed.handle_event(NativeEvent::FocusChanged(true))
+                .expect("focus in");
+            let _ = ed.tick(1.0 / 60.0).expect("down tick");
+            ed.handle_event(NativeEvent::FocusChanged(false))
+                .expect("wm takes focus back");
+            ed.handle_event(NativeEvent::PointerUp(1, x, y, m))
+                .expect("up");
+            let _ = ed.tick(1.0 / 60.0).expect("up tick");
+            assert_eq!(ed.driver().view().clicks, n, "click {n} must land");
+        }
         ed.close();
     }
 
@@ -4797,10 +4864,7 @@ mod tests {
         for r in &rects {
             assert!(
                 out.iter().any(|t| {
-                    t.x <= r.x
-                        && t.y <= r.y
-                        && t.x + t.w >= r.x + r.w
-                        && t.y + t.h >= r.y + r.h
+                    t.x <= r.x && t.y <= r.y && t.x + t.w >= r.x + r.w && t.y + t.h >= r.y + r.h
                 }),
                 "coalesced tiles must cover input rect {r:?}"
             );
