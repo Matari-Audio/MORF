@@ -1305,6 +1305,10 @@ struct OpenOpts {
 pub(crate) type BuildView = dyn Fn(PluginContext, EditorWindows) -> Box<dyn View> + Send + Sync;
 type WakeHook = dyn Fn(Option<WakeHandle>) + Send + Sync;
 type CloseSizeHook = dyn Fn((u32, u32)) + Send + Sync;
+type CloseHook = dyn Fn() + Send + Sync;
+type ScaleSyncHook = dyn Fn() -> Option<f32> + Send + Sync;
+type BackdropHook = dyn Fn() -> Backdrop + Send + Sync;
+type TopLevelBackdropHook = dyn Fn(Option<Backdrop>) + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct DetachedSpec {
@@ -1318,6 +1322,7 @@ pub(crate) struct DetachedSpec {
     pub(crate) bounds_handle: EditorBoundsHandle,
     pub(crate) backdrop: Backdrop,
     pub(crate) build: Arc<BuildView>,
+    pub(crate) wake_slot: WakeSlot,
 }
 
 /// Bounded stack size (8 MiB) for background editor threads (Linux X11 / floating Wayland / headless).
@@ -1414,11 +1419,19 @@ pub struct PluginEditor {
     docking: Option<crate::dock::DockAttachment>,
     detached_dock_ctrl: Option<crate::dock::EditorDock>,
     build: Arc<BuildView>,
+    wake_slot: WakeSlot,
     on_wake: Option<Arc<WakeHook>>,
     on_close_size: Option<Arc<CloseSizeHook>>,
+    on_close: Option<Arc<CloseHook>>,
+    can_maximize_override: Option<bool>,
+    scale_sync: Option<Arc<ScaleSyncHook>>,
+    dynamic_backdrop: Option<Arc<BackdropHook>>,
+    on_top_level_backdrop: Option<Arc<TopLevelBackdropHook>>,
     backdrop: Backdrop,
+    is_top_level: bool,
     last_transient: Option<String>,
     last_activation_token: Option<String>,
+    active_ctx: Option<PluginContext>,
     active: Option<ActiveEditor>,
 }
 
@@ -1472,11 +1485,19 @@ impl PluginEditor {
             docking: None,
             detached_dock_ctrl: None,
             build: Arc::new(build),
+            wake_slot: WakeSlot::new(),
             on_wake: None,
             on_close_size: None,
+            on_close: None,
+            can_maximize_override: None,
+            scale_sync: None,
+            dynamic_backdrop: None,
+            on_top_level_backdrop: None,
             backdrop: Backdrop::Opaque,
+            is_top_level: false,
             last_transient: None,
             last_activation_token: None,
+            active_ctx: None,
             active: None,
         }
     }
@@ -1519,6 +1540,23 @@ impl PluginEditor {
         self.resize_policy = Some(bounds.policy);
         self.host_bounds = Some(bounds);
         self.bounds_handle.set_base_min_size(min);
+        self
+    }
+
+    /// Applies a persisted initial logical `(width, height)` before the editor opens, ignoring
+    /// zero dimensions and clamping via [`morf::HostBounds`] when present (or `[min, max]`
+    /// otherwise).
+    #[must_use]
+    pub fn with_initial_size(mut self, w: u32, h: u32) -> Self {
+        if w == 0 || h == 0 {
+            return self;
+        }
+        let (cw, ch) = if let Some(bounds) = self.host_bounds {
+            bounds.clamp_size(w as f32, h as f32)
+        } else {
+            self.fit_size((w, h))
+        };
+        let _ = Editor::set_size(&mut self, cw, ch);
         self
     }
 
@@ -1609,11 +1647,19 @@ impl PluginEditor {
             docking: None,
             detached_dock_ctrl: Some(dock),
             build: Arc::clone(&spec.build),
+            wake_slot: spec.wake_slot.clone(),
             on_wake: None,
             on_close_size: None,
+            on_close: None,
+            can_maximize_override: None,
+            scale_sync: None,
+            dynamic_backdrop: None,
+            on_top_level_backdrop: None,
             backdrop: spec.backdrop,
+            is_top_level: false,
             last_transient: None,
             last_activation_token: None,
+            active_ctx: None,
             active: None,
         }
     }
@@ -1630,6 +1676,7 @@ impl PluginEditor {
             bounds_handle: self.bounds_handle.clone(),
             backdrop: self.backdrop,
             build: Arc::clone(&self.build),
+            wake_slot: self.wake_slot.clone(),
         }
     }
 
@@ -1669,12 +1716,155 @@ impl PluginEditor {
         self
     }
 
+    /// Binds a shared [`WakeSlot`] to this editor's open/close lifecycle so any background or
+    /// host thread can wake the open UI without manually managing `Arc<Mutex<Option<WakeHandle>>>`.
+    /// [`PluginEditor`] automatically wires `PluginContext::set_editor_waker` to this slot on open
+    /// and clears it on close, and composes independently with [`Self::on_wake`].
+    #[must_use]
+    pub fn with_wake_slot(mut self, slot: WakeSlot) -> Self {
+        self.wake_slot = slot;
+        self
+    }
+}
+
+/// Thread-safe, poison-tolerant slot holding the open editor's [`WakeHandle`].
+///
+/// Replaces the per-plugin `Arc<Mutex<Option<WakeHandle>>>` + `ctx.set_editor_waker(...)`
+/// boilerplate: pass [`Self::waker`] to `PluginContext::set_editor_waker` (or call
+/// [`Self::wake`] directly from telemetry/background threads) and attach the slot via
+/// [`PluginEditor::with_wake_slot`].
+#[derive(Clone, Default)]
+pub struct WakeSlot {
+    inner: Arc<Mutex<Option<WakeHandle>>>,
+}
+
+impl std::fmt::Debug for WakeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let active = lock_unpoison(&self.inner).is_some();
+        f.debug_struct("WakeSlot").field("active", &active).finish()
+    }
+}
+
+impl WakeSlot {
+    /// Creates an empty wake slot (no editor currently open).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Updates the active wake handle (called on editor open with `Some` and close with `None`).
+    pub fn set(&self, handle: Option<WakeHandle>) {
+        *lock_unpoison(&self.inner) = handle;
+    }
+
+    /// Signals the open editor to render a frame. No-op when no editor is open.
+    pub fn wake(&self) {
+        if let Some(handle) = lock_unpoison(&self.inner).as_ref() {
+            handle.wake();
+        }
+    }
+
+    /// Returns a host-compatible waker closure for `PluginContext::set_editor_waker`.
+    #[must_use]
+    pub fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let slot = self.clone();
+        Arc::new(move || slot.wake())
+    }
+}
+
+impl PluginEditor {
+
     /// Called once when an open editor closes, with the final clamped logical `(width, height)`.
     /// Never called per frame or per intermediate host resize.
     #[must_use]
     pub fn on_close_size(mut self, hook: impl Fn((u32, u32)) + Send + Sync + 'static) -> Self {
         self.on_close_size = Some(Arc::new(hook));
         self
+    }
+
+    /// Called on every [`Editor::close`] and [`Drop`] (even if the editor was never opened) so
+    /// plugins can detach host-side wake handles or release per-editor resources without a
+    /// custom `Editor` wrapper.
+    #[must_use]
+    pub fn on_close(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_close = Some(Arc::new(hook));
+        self
+    }
+
+    /// Explicitly overrides [`Editor::can_maximize`] instead of deriving it from resize/max/aspect
+    /// constraints.
+    #[must_use]
+    pub const fn with_can_maximize(mut self, allow: bool) -> Self {
+        self.can_maximize_override = Some(allow);
+        self
+    }
+
+    /// Synchronizes [`EditorBoundsHandle::set_user_scale_override`] immediately, on open, on
+    /// [`Editor::state_changed`], and before headless screenshots.
+    #[must_use]
+    pub fn with_scale_sync(
+        mut self,
+        f: impl Fn() -> Option<f32> + Send + Sync + 'static,
+    ) -> Self {
+        self.bounds_handle.set_user_scale_override(f());
+        self.scale_sync = Some(Arc::new(f));
+        self
+    }
+
+    /// Dynamically resolves the desired OS [`Backdrop`] on top-level open and on [`Editor::idle`],
+    /// calling [`Self::set_backdrop`] automatically whenever the desired backdrop changes.
+    #[must_use]
+    pub fn with_dynamic_backdrop(
+        mut self,
+        f: impl Fn() -> Backdrop + Send + Sync + 'static,
+    ) -> Self {
+        self.backdrop = f();
+        self.dynamic_backdrop = Some(Arc::new(f));
+        self
+    }
+
+    /// Notifies the plugin whenever the editor opens embedded (`None`), opens top-level
+    /// (`Some(granted_backdrop)`), or live-updates its top-level backdrop via
+    /// [`Self::with_dynamic_backdrop`].
+    #[must_use]
+    pub fn on_top_level_backdrop(
+        mut self,
+        f: impl Fn(Option<Backdrop>) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_top_level_backdrop = Some(Arc::new(f));
+        self
+    }
+
+    fn sync_user_scale(&mut self) {
+        if let Some(hook) = &self.scale_sync {
+            let scale = hook();
+            if self.bounds_handle.user_scale_override() != scale {
+                self.bounds_handle.set_user_scale_override(scale);
+                self.notify_mailbox(|_| {});
+            }
+        }
+    }
+
+    fn sync_dynamic_backdrop(&mut self) {
+        let Some(hook) = self.dynamic_backdrop.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let want = hook();
+        if want != self.backdrop {
+            self.set_backdrop(want);
+            if self.is_top_level
+                && let Some(cb) = &self.on_top_level_backdrop
+            {
+                cb(Some(self.granted_backdrop()));
+            }
+        }
+    }
+
+    fn notify_top_level_open(&mut self, opened: bool) {
+        self.is_top_level = opened;
+        if opened && let Some(cb) = &self.on_top_level_backdrop {
+            cb(Some(self.granted_backdrop()));
+        }
     }
 
     /// Sets an optional maximum logical `(width, height)` for resize clamping.
@@ -1848,6 +2038,8 @@ impl PluginEditor {
     }
 
     fn open_threaded(&mut self, parent: ParentWindow, context: PluginContext, opts: OpenOpts) {
+        let ctx_for_close = context.clone();
+        context.set_editor_waker(Some(self.wake_slot.waker()));
         let mailbox = Arc::new(EditorMailbox::new_with_bounds(
             opts.size,
             Some(opts.bounds_handle.clone()),
@@ -1932,6 +2124,7 @@ impl PluginEditor {
         let thread = match thread {
             Ok(t) => t,
             Err(e) => {
+                ctx_for_close.set_editor_waker(None);
                 crate::diagnostics::log_event(
                     "error",
                     "editor.thread_spawn_failed",
@@ -1943,6 +2136,7 @@ impl PluginEditor {
         let wake = match rx.recv_timeout(EDITOR_THREAD_STARTUP_TIMEOUT) {
             Ok(wake) => wake,
             Err(err) => {
+                ctx_for_close.set_editor_waker(None);
                 mailbox.stop.store(true, Ordering::Release);
                 crate::diagnostics::log_event(
                     "error",
@@ -1955,6 +2149,8 @@ impl PluginEditor {
                 return;
             }
         };
+        self.wake_slot.set(Some(wake.clone()));
+        self.active_ctx = Some(ctx_for_close);
         if let Some(hook) = &self.on_wake {
             hook(Some(wake.clone()));
         }
@@ -1993,6 +2189,7 @@ impl PluginEditor {
             self.sync_docking_spec();
         }
         let ctx_for_dock = context.clone();
+        context.set_editor_waker(Some(self.wake_slot.waker()));
         let eff_scale = if is_top_level && self.host_scale_override.is_some() {
             1.0
         } else {
@@ -2026,6 +2223,7 @@ impl PluginEditor {
         let (mut ed, mgr, win_handle, init_size) = match state {
             Ok(s) => s,
             Err(e) => {
+                ctx_for_dock.set_editor_waker(None);
                 crate::diagnostics::log_event(
                     "error",
                     "editor.embedded_open_failed",
@@ -2062,6 +2260,8 @@ impl PluginEditor {
             },
             mailbox,
         );
+        self.wake_slot.set(Some(wake.clone()));
+        self.active_ctx = Some(ctx_for_dock.clone());
         if let Some(hook) = &self.on_wake {
             hook(Some(wake.clone()));
         }
@@ -2081,11 +2281,17 @@ impl PluginEditor {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         self.close();
+        self.sync_user_scale();
+        if let Some(hook) = &self.dynamic_backdrop {
+            self.backdrop = hook();
+        }
         let mut opts = self.top_level_open_opts(title.to_owned());
         opts.headless_work_area = work_area;
         opts.on_native_close = Some(closed);
         self.open_threaded(parent, context, opts);
-        self.is_open()
+        let ok = self.is_open();
+        self.notify_top_level_open(ok);
+        ok
     }
 
     /// Opens a top-level floating OS window using the native backend for the current OS
@@ -2138,6 +2344,10 @@ impl PluginEditor {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         self.close();
+        self.sync_user_scale();
+        if let Some(hook) = &self.dynamic_backdrop {
+            self.backdrop = hook();
+        }
         let win = NativeWindow::open_with_options(
             ParentWindow::AppKit(0),
             self.size.0,
@@ -2155,7 +2365,9 @@ impl PluginEditor {
             crate::dock::HostDisplayBackend::DefaultOs,
             Some(closed),
         );
-        self.is_open()
+        let ok = self.is_open();
+        self.notify_top_level_open(ok);
+        ok
     }
 
     /// Opens a headless top-level floating editor (never inheriting DAW `host_scale_override`).
@@ -2188,12 +2400,18 @@ impl PluginEditor {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         self.close();
+        self.sync_user_scale();
+        if let Some(hook) = &self.dynamic_backdrop {
+            self.backdrop = hook();
+        }
         let mut opts = self.top_level_open_opts(title.to_owned());
         opts.dock = Some(dock);
         opts.headless_work_area = work_area;
         opts.on_native_close = Some(closed);
         self.open_threaded(parent, context, opts);
-        self.is_open()
+        let ok = self.is_open();
+        self.notify_top_level_open(ok);
+        ok
     }
 
     /// Opens a top-level docked editor strip using the native backend for the current OS.
@@ -2353,7 +2571,9 @@ impl Editor for PluginEditor {
         min.0 < max.0 || min.1 < max.1
     }
     fn can_maximize(&self) -> bool {
-        self.can_resize() && self.max.is_none() && self.aspect_ratio().is_none()
+        self.can_maximize_override.unwrap_or_else(|| {
+            self.can_resize() && self.max.is_none() && self.aspect_ratio().is_none()
+        })
     }
     fn min_size(&self) -> (u32, u32) {
         let dyn_min = self.bounds_handle.effective_min_size();
@@ -2493,7 +2713,13 @@ impl Editor for PluginEditor {
         self.on_fd();
     }
     fn idle(&mut self) {
+        if self.is_top_level {
+            self.sync_dynamic_backdrop();
+        }
         self.on_timer();
+    }
+    fn state_changed(&mut self) {
+        self.sync_user_scale();
     }
     fn on_host_key(&mut self, event: moose_core::HostKeyEvent) -> bool {
         match &self.active {
@@ -2539,6 +2765,11 @@ impl Editor for PluginEditor {
 
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
         self.close();
+        self.is_top_level = false;
+        if let Some(cb) = &self.on_top_level_backdrop {
+            cb(None);
+        }
+        self.sync_user_scale();
         self.sync_docking_spec();
         let host_backend = crate::dock::HostDisplayBackend::from_raw_parent(&parent);
         let (pw, ph) = phys_size(self.size, self.scale);
@@ -2567,12 +2798,20 @@ impl Editor for PluginEditor {
     }
 
     fn close(&mut self) {
+        self.is_top_level = false;
         let Some(active) = self.active.take() else {
+            if let Some(hook) = &self.on_close {
+                hook();
+            }
             return;
         };
         if let Some(dock) = &self.docking {
             dock.shared.on_embedded_close();
         }
+        if let Some(ctx) = self.active_ctx.take() {
+            ctx.set_editor_waker(None);
+        }
+        self.wake_slot.set(None);
         if let Some(hook) = &self.on_wake {
             hook(None);
         }
@@ -2614,11 +2853,15 @@ impl Editor for PluginEditor {
         if let Some(hook) = &self.on_close_size {
             hook(final_size);
         }
+        if let Some(hook) = &self.on_close {
+            hook();
+        }
     }
 
     /// Renders one frame of the view at the current logical size and scale in a headless window
     /// (what `cargo moose screenshot` and `moose_test::assert_screenshot` capture): RGBA8 at physical size.
     fn screenshot(&mut self, params: Arc<dyn moose_params::Params>) -> Option<(Vec<u8>, u32, u32)> {
+        self.sync_user_scale();
         let wins =
             EditorWindows::new_with_dock(WindowCaps::default(), self.active_dock_controller());
         let view = DynView {

@@ -1,0 +1,538 @@
+//! Composable Settings panel supporting Sidebar, Tabs, and ModalCard layouts, built-in common
+//! preferences (UI scale, reduced motion, tooltips, diagnostics opt-in), hoisted floating popups,
+//! and pluggable custom tabs.
+
+use morf::Ui;
+use morf::prelude::{A11y, Align, Cursor, El, Len, col, row, spacer};
+use morf_kit::{Face, Tokens, Tone, Type, activated, hover, ink_text, panel, rule};
+
+use crate::{
+    escape_pressed, shell_button, shell_row, shell_section, shell_select, shell_toggle, vrule,
+};
+
+/// Structural layout for [`settings_panel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsLayout {
+    /// Left navigation sidebar with active tab header and scrollable body on the right.
+    #[default]
+    Sidebar,
+    /// Horizontal top tab strip over the scrollable tab body.
+    Tabs,
+    /// Compact single-card modal layout (shows a compact tab strip only when multiple tabs exist).
+    ModalCard,
+}
+
+/// Shared application preferences built into the default General tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommonSettings {
+    pub ui_scale_pct: u16,
+    pub ui_scale_choices: Vec<u16>,
+    pub reduced_motion: bool,
+    pub show_tooltips: bool,
+    pub diagnostics_opt_in: bool,
+}
+
+impl Default for CommonSettings {
+    fn default() -> Self {
+        Self {
+            ui_scale_pct: 100,
+            ui_scale_choices: vec![75, 100, 125, 150, 200],
+            reduced_motion: false,
+            show_tooltips: true,
+            diagnostics_opt_in: false,
+        }
+    }
+}
+
+/// A caller-supplied tab injected into [`settings_panel`] (e.g. Audio, MIDI, or a private
+/// plugin-specific license tab).
+#[derive(Debug, Clone)]
+pub struct SettingsTab {
+    pub id: String,
+    pub label: String,
+    pub body: El,
+}
+
+impl SettingsTab {
+    /// Creates a new custom settings tab.
+    #[must_use]
+    pub fn new(id: impl Into<String>, label: impl Into<String>, body: El) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            body,
+        }
+    }
+}
+
+/// Configuration for [`settings_panel`].
+#[derive(Debug)]
+pub struct SettingsSpec<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub layout: SettingsLayout,
+    pub show_common_tab: bool,
+    pub common_tab_label: &'a str,
+    pub custom_tabs: Vec<SettingsTab>,
+    pub footer: Vec<El>,
+}
+
+impl<'a> SettingsSpec<'a> {
+    /// Default sidebar settings panel with the built-in General tab enabled.
+    #[must_use]
+    pub fn new(id: &'a str) -> Self {
+        Self {
+            id,
+            title: "Settings",
+            layout: SettingsLayout::Sidebar,
+            show_common_tab: true,
+            common_tab_label: "General",
+            custom_tabs: Vec::new(),
+            footer: Vec::new(),
+        }
+    }
+}
+
+/// Persistent UI state for [`settings_panel`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsState {
+    pub active_tab: usize,
+    pub scale_menu_open: bool,
+    pub common: CommonSettings,
+}
+
+/// Output of [`settings_panel`] for the current frame.
+#[derive(Debug, Clone)]
+pub struct SettingsOutput {
+    pub el: El,
+    /// Hoisted floating popup (e.g. open scale dropdown) so the caller can render it above the
+    /// clipped settings container.
+    pub floating: Option<El>,
+    pub open: bool,
+    pub changed: bool,
+}
+
+fn tab_button(ui: &mut Ui, t: &Tokens, id: &str, label: &str, active: bool) -> (El, bool) {
+    let clicked = activated(ui, id);
+    let h = hover(ui, t, id);
+    let bc = t.chrome.button;
+    let (fill, ink) = if active {
+        (t.tone(bc.active_fill), t.tone(bc.active_ink))
+    } else {
+        (
+            t.tone(Tone::Surface).mix(t.tone(bc.hover_fill), h),
+            t.tone(Tone::Ink),
+        )
+    };
+    let el = row([ink_text(t, label, Type::Label, Face::Body, ink).lines(1)])
+        .align(Align::Center)
+        .h(t.size.control)
+        .pad((t.space.s, 0.0))
+        .radius(t.chrome.field.radius)
+        .fill(fill)
+        .cursor(Cursor::Pointer)
+        .a11y(A11y::new(label, "tab").value(if active { "selected" } else { "" }))
+        .focusable()
+        .id(id);
+    (el, clicked)
+}
+
+fn build_common_tab(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    state: &mut SettingsState,
+    floating: &mut Option<El>,
+    changed: &mut bool,
+) -> El {
+    let scale_labels: Vec<String> = state
+        .common
+        .ui_scale_choices
+        .iter()
+        .map(|s| format!("{s}%"))
+        .collect();
+    let selected = state
+        .common
+        .ui_scale_choices
+        .iter()
+        .position(|&s| s == state.common.ui_scale_pct)
+        .unwrap_or(0);
+    let scale_id = format!("{id}.common.scale");
+    let (scale_el, scale_pop, picked) = shell_select(
+        ui,
+        t,
+        &scale_id,
+        &mut state.scale_menu_open,
+        selected,
+        &scale_labels,
+    );
+    if scale_pop.is_some() {
+        *floating = scale_pop;
+    }
+    if let Some(idx) = picked
+        && let Some(&pct) = state.common.ui_scale_choices.get(idx)
+        && pct != state.common.ui_scale_pct
+    {
+        state.common.ui_scale_pct = pct;
+        *changed = true;
+    }
+
+    let motion_id = format!("{id}.common.reduced_motion");
+    let (motion_el, motion_hit) = shell_toggle(
+        ui,
+        t,
+        &motion_id,
+        "Reduced motion",
+        state.common.reduced_motion,
+    );
+    if motion_hit {
+        state.common.reduced_motion = !state.common.reduced_motion;
+        *changed = true;
+    }
+
+    let tips_id = format!("{id}.common.tooltips");
+    let (tips_el, tips_hit) =
+        shell_toggle(ui, t, &tips_id, "Show tooltips", state.common.show_tooltips);
+    if tips_hit {
+        state.common.show_tooltips = !state.common.show_tooltips;
+        *changed = true;
+    }
+
+    let diag_id = format!("{id}.common.diagnostics");
+    let (diag_el, diag_hit) = shell_toggle(
+        ui,
+        t,
+        &diag_id,
+        "Share anonymous diagnostics",
+        state.common.diagnostics_opt_in,
+    );
+    if diag_hit {
+        state.common.diagnostics_opt_in = !state.common.diagnostics_opt_in;
+        *changed = true;
+    }
+
+    col([
+        shell_section(
+            t,
+            "Interface",
+            vec![
+                shell_row(t, "UI scale", scale_el),
+                shell_row(t, "Reduced motion", motion_el),
+                shell_row(t, "Show tooltips", tips_el),
+            ],
+        ),
+        rule(t),
+        shell_section(
+            t,
+            "Privacy",
+            vec![shell_row(t, "Anonymous diagnostics", diag_el)],
+        ),
+    ])
+    .gap(t.space.m)
+    .align(Align::Stretch)
+}
+
+/// Renders a composable Settings panel with the chosen [`SettingsLayout`], built-in common
+/// controls, pluggable `custom_tabs`, and a hoisted `floating` popup slot.
+pub fn settings_panel(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut SettingsState,
+    spec: SettingsSpec<'_>,
+) -> SettingsOutput {
+    let had_popup = state.scale_menu_open;
+    let esc = escape_pressed(ui);
+    let close_id = format!("{}.close", spec.id);
+    let (close_btn, close_hit) = shell_button(ui, t, &close_id, "Close", false);
+    if esc && had_popup {
+        state.scale_menu_open = false;
+    }
+    let open = !(close_hit || (esc && !had_popup));
+
+    let mut floating: Option<El> = None;
+    let mut changed = false;
+
+    let mut tabs: Vec<SettingsTab> =
+        Vec::with_capacity(spec.custom_tabs.len() + usize::from(spec.show_common_tab));
+    if spec.show_common_tab {
+        let common_body = build_common_tab(ui, t, spec.id, state, &mut floating, &mut changed);
+        tabs.push(SettingsTab::new(
+            "common",
+            spec.common_tab_label,
+            common_body,
+        ));
+    }
+    tabs.extend(spec.custom_tabs);
+
+    if tabs.is_empty() {
+        let empty = panel(t, Tone::Surface, [close_btn])
+            .a11y(A11y::new(spec.title, "dialog"))
+            .id(spec.id);
+        return SettingsOutput {
+            el: empty,
+            floating,
+            open,
+            changed,
+        };
+    }
+
+    if state.active_tab >= tabs.len() {
+        state.active_tab = 0;
+    }
+
+    let mut nav_els: Vec<El> = Vec::with_capacity(tabs.len());
+    for (idx, tab) in tabs.iter().enumerate() {
+        let tid = format!("{}.tab.{}", spec.id, tab.id);
+        let (btn, hit) = tab_button(ui, t, &tid, &tab.label, idx == state.active_tab);
+        if hit && idx != state.active_tab {
+            state.active_tab = idx;
+            state.scale_menu_open = false;
+            floating = None;
+        }
+        nav_els.push(btn);
+    }
+
+    let active = tabs.swap_remove(state.active_tab);
+    let scroll_body = col([active.body])
+        .align(Align::Stretch)
+        .scroll()
+        .id(format!("{}.body.{}", spec.id, active.id))
+        .min_h(0.0)
+        .grow(1.0);
+
+    let mut pane_items: Vec<El> = Vec::new();
+    match spec.layout {
+        SettingsLayout::Sidebar => {
+            let header = row([
+                ink_text(t, &active.label, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
+                spacer(),
+                close_btn,
+            ])
+            .gap(t.space.s)
+            .align(Align::Center);
+            pane_items.push(header);
+            pane_items.push(rule(t));
+            pane_items.push(scroll_body);
+            if !spec.footer.is_empty() {
+                pane_items.push(rule(t));
+                pane_items.push(row(spec.footer).gap(t.space.s).align(Align::Center));
+            }
+            let sidebar = col(nav_els)
+                .gap(t.space.xxs)
+                .align(Align::Stretch)
+                .w(t.text.body * 11.0)
+                .fixed();
+            let content = col(pane_items)
+                .gap(t.space.s)
+                .align(Align::Stretch)
+                .min_w(0.0)
+                .min_h(0.0)
+                .grow(1.0);
+            let el = panel(
+                t,
+                Tone::Surface,
+                [row([sidebar, vrule(t), content])
+                    .gap(t.space.m)
+                    .align(Align::Stretch)
+                    .min_h(0.0)
+                    .grow(1.0)],
+            )
+            .w(Len::Pct(100.0))
+            .h(Len::Pct(100.0))
+            .max_w(t.text.body * 52.0)
+            .max_h(t.text.body * 42.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .a11y(A11y::new(spec.title, "dialog"))
+            .id(spec.id);
+            SettingsOutput {
+                el,
+                floating,
+                open,
+                changed,
+            }
+        }
+        SettingsLayout::Tabs | SettingsLayout::ModalCard => {
+            let header = row([
+                ink_text(t, spec.title, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
+                spacer(),
+                close_btn,
+            ])
+            .gap(t.space.s)
+            .align(Align::Center);
+            pane_items.push(header);
+            let show_strip = matches!(spec.layout, SettingsLayout::Tabs) || nav_els.len() > 1;
+            if show_strip {
+                pane_items.push(row(nav_els).gap(t.space.xs).align(Align::Center));
+            }
+            pane_items.push(rule(t));
+            pane_items.push(scroll_body);
+            if !spec.footer.is_empty() {
+                pane_items.push(rule(t));
+                pane_items.push(row(spec.footer).gap(t.space.s).align(Align::Center));
+            }
+            let max_w = if matches!(spec.layout, SettingsLayout::ModalCard) {
+                t.text.body * 38.0
+            } else {
+                t.text.body * 50.0
+            };
+            let el = panel(t, Tone::Surface, pane_items)
+                .w(Len::Pct(100.0))
+                .h(Len::Pct(100.0))
+                .max_w(max_w)
+                .max_h(t.text.body * 40.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .a11y(A11y::new(spec.title, "dialog"))
+                .id(spec.id);
+            SettingsOutput {
+                el,
+                floating,
+                open,
+                changed,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::prelude::{Input, Key, stack};
+    use morf_kit::testing::{Bench, centre};
+
+    #[test]
+    fn settings_panel_switches_custom_tabs_toggles_and_hoists_popup() {
+        let tokens = Tokens::default();
+        let mut state = SettingsState::default();
+        let mut bench = Bench::new((720.0, 560.0));
+        let mut last_changed = false;
+        let mut last_open = true;
+        let mut has_floating = false;
+
+        let step = |ui: &mut Ui,
+                    state: &mut SettingsState,
+                    last_changed: &mut bool,
+                    last_open: &mut bool,
+                    has_floating: &mut bool| {
+            let mut spec = SettingsSpec::new("settings");
+            spec.custom_tabs.push(SettingsTab::new(
+                "audio",
+                "Audio",
+                ink_text(
+                    &tokens,
+                    "Audio settings",
+                    Type::Body,
+                    Face::Body,
+                    tokens.tone(Tone::Ink),
+                ),
+            ));
+            let out = settings_panel(ui, &tokens, state, spec);
+            *last_changed = out.changed;
+            *last_open = out.open;
+            *has_floating = out.floating.is_some();
+            if let Some(pop) = out.floating {
+                stack([out.el, pop])
+            } else {
+                out.el
+            }
+        };
+
+        bench.frame(Input::default(), &mut |ui| {
+            step(
+                ui,
+                &mut state,
+                &mut last_changed,
+                &mut last_open,
+                &mut has_floating,
+            )
+        });
+        assert!(last_open);
+        assert!(!has_floating);
+
+        // Toggle reduced motion.
+        let motion_pos = centre(bench.rect("settings.common.reduced_motion"));
+        bench.click(motion_pos, &mut |ui| {
+            step(
+                ui,
+                &mut state,
+                &mut last_changed,
+                &mut last_open,
+                &mut has_floating,
+            )
+        });
+        assert!(state.common.reduced_motion);
+        assert!(last_changed);
+
+        // Open scale dropdown -> hoists floating popup.
+        let scale_pos = centre(bench.rect("settings.common.scale"));
+        bench.click(scale_pos, &mut |ui| {
+            step(
+                ui,
+                &mut state,
+                &mut last_changed,
+                &mut last_open,
+                &mut has_floating,
+            )
+        });
+        assert!(state.scale_menu_open);
+        assert!(has_floating);
+
+        // Escape closes popup first, keeping panel open.
+        bench.key(Key::Escape, &mut |ui| {
+            step(
+                ui,
+                &mut state,
+                &mut last_changed,
+                &mut last_open,
+                &mut has_floating,
+            )
+        });
+        assert!(!state.scale_menu_open);
+        assert!(last_open);
+
+        // Switch to custom Audio tab.
+        let audio_tab = centre(bench.rect("settings.tab.audio"));
+        bench.click(audio_tab, &mut |ui| {
+            step(
+                ui,
+                &mut state,
+                &mut last_changed,
+                &mut last_open,
+                &mut has_floating,
+            )
+        });
+        assert_eq!(state.active_tab, 1);
+
+        // Escape now closes the panel.
+        bench.key(Key::Escape, &mut |ui| {
+            step(
+                ui,
+                &mut state,
+                &mut last_changed,
+                &mut last_open,
+                &mut has_floating,
+            )
+        });
+        assert!(!last_open);
+    }
+
+    #[test]
+    fn settings_panel_supports_tabs_and_modal_card_layouts() {
+        let tokens = Tokens::default();
+        for layout in [
+            SettingsLayout::Sidebar,
+            SettingsLayout::Tabs,
+            SettingsLayout::ModalCard,
+        ] {
+            let mut state = SettingsState::default();
+            let mut bench = Bench::new((640.0, 480.0));
+            bench.frame(Input::default(), &mut |ui| {
+                let mut spec = SettingsSpec::new("s");
+                spec.layout = layout;
+                settings_panel(ui, &tokens, &mut state, spec).el
+            });
+            assert!(bench.rect("s").w > 0.0);
+        }
+    }
+}

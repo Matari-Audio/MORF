@@ -2109,8 +2109,15 @@ struct CachedDrawn {
 }
 #[derive(Debug, Clone, Copy)]
 enum SpanReuse {
-    FromPrev(usize),
+    FromPrev { from: usize, balanced: bool },
     Ready(CmdRec),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DrawnSpan {
+    start: usize,
+    len: usize,
+    balanced: bool,
 }
 
 /// The tile diff's state: last and current frame records and reused output buffers (no per-frame allocation).
@@ -2121,15 +2128,22 @@ struct DiffScratch {
     dirty: Vec<Rect>,
     clips: Vec<Rect>,
     spans: Vec<[u32; 4]>,
-    /// Each keyed drawing's first record and count in `prev` / `curr`, and the scale both were recorded at.
+    /// Each keyed drawing's first record, count, and clip/layer balance in `prev` / `curr`, plus scale.
     prev_drawn: Drawn,
     curr_drawn: Drawn,
     /// Per-drawing local hash and bounds cache for `PaintCmd::Draws` (survives moves and temporary hiding).
     drawn: crate::dsl::FastMap<u64, CachedDrawn>,
     /// This record's reused spans: first index in `curr`, count, and where the records come from.
     copies: Vec<(usize, usize, SpanReuse)>,
+    /// Newly recorded keyed spans needing one-time clip/layer stack balance verification after `curr` is built.
+    pending_balance: Vec<(u64, usize, usize)>,
+    /// Sorted, non-overlapping, stack-balanced `(start, end)` ranges copied verbatim from `prev[start..end]`
+    /// into `curr[start..end]`, enabling O(1) span skipping during `tile_damage`.
+    unchanged_spans: Vec<(usize, usize)>,
     frame: u64,
     copied: usize,
+    #[cfg(test)]
+    skipped_records: usize,
     prev_meta: Option<(u64, u32, u32, u32, [u32; 4])>,
     curr_meta: Option<(u64, u32, u32, u32, [u32; 4])>,
     same_as_prev: bool,
@@ -2142,8 +2156,34 @@ struct DiffScratch {
 }
 #[derive(Debug, Default)]
 struct Drawn {
-    at: crate::dsl::FastMap<u64, (usize, usize)>,
+    at: crate::dsl::FastMap<u64, DrawnSpan>,
     scale: u32,
+}
+
+/// Returns true iff `recs` has balanced `Push`/`Pop` and `PushLayer`/`PopLayer` nesting (depth never drops
+/// below 0 and ends at 0), so skipping the entire span leaves the caller's clip and layer stacks unchanged.
+fn is_stack_balanced(recs: &[CmdRec]) -> bool {
+    let (mut clip_depth, mut layer_depth) = (0isize, 0isize);
+    for r in recs {
+        match r.kind {
+            RecKind::Push(_) => clip_depth += 1,
+            RecKind::Pop => {
+                clip_depth -= 1;
+                if clip_depth < 0 {
+                    return false;
+                }
+            }
+            RecKind::PushLayer(_) => layer_depth += 1,
+            RecKind::PopLayer => {
+                layer_depth -= 1;
+                if layer_depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    clip_depth == 0 && layer_depth == 0
 }
 
 fn hash_draws_local(draws: &[Draw]) -> u64 {
@@ -2297,6 +2337,8 @@ impl DiffScratch {
             curr_drawn,
             drawn,
             copies,
+            pending_balance,
+            unchanged_spans,
             copied,
             prev_meta,
             curr_meta,
@@ -2307,6 +2349,8 @@ impl DiffScratch {
         curr_drawn.scale = sb;
         curr_drawn.at.clear();
         copies.clear();
+        pending_balance.clear();
+        unchanged_spans.clear();
         *copied = 0;
         for k in &scene.keyed {
             if k.start
@@ -2347,14 +2391,38 @@ impl DiffScratch {
                 copies.push((k.start, 1, SpanReuse::Ready(rec)));
                 continue;
             }
-            curr_drawn.at.insert(k.drawing, (k.start, k.len));
             if prev_drawn.scale == sb
-                && let Some(&(from, len)) = prev_drawn.at.get(&k.drawing)
-                && len == k.len
-                && from + len <= prev.len()
+                && let Some(&prev_span) = prev_drawn.at.get(&k.drawing)
+                && prev_span.len == k.len
+                && prev_span.start + prev_span.len <= prev.len()
             {
-                *copied += len;
-                copies.push((k.start, len, SpanReuse::FromPrev(from)));
+                *copied += prev_span.len;
+                copies.push((
+                    k.start,
+                    prev_span.len,
+                    SpanReuse::FromPrev {
+                        from: prev_span.start,
+                        balanced: prev_span.balanced,
+                    },
+                ));
+                curr_drawn.at.insert(
+                    k.drawing,
+                    DrawnSpan {
+                        start: k.start,
+                        len: k.len,
+                        balanced: prev_span.balanced,
+                    },
+                );
+            } else {
+                curr_drawn.at.insert(
+                    k.drawing,
+                    DrawnSpan {
+                        start: k.start,
+                        len: k.len,
+                        balanced: false,
+                    },
+                );
+                pending_balance.push((k.drawing, k.start, k.len));
             }
         }
         if !copies
@@ -2362,7 +2430,7 @@ impl DiffScratch {
         {
             copies.sort_unstable_by_key(|c| (c.0, std::cmp::Reverse(c.1)));
         }
-        // O(spans) fast path: entire command list is partitioned by unchanged `FromPrev(start)` spans at identical offsets.
+        // O(spans) fast path: entire command list is partitioned by unchanged `FromPrev` spans at identical offsets.
         if let Some((ph, psb, pw, phh, pclear)) = *prev_meta
             && (psb, pw, phh, pclear) == (sb, w, h, clear_bits)
             && prev.len() == cmds.len()
@@ -2374,7 +2442,9 @@ impl DiffScratch {
                 if start < covered {
                     continue;
                 }
-                if start != covered || !matches!(how, SpanReuse::FromPrev(from) if from == start) {
+                if start != covered
+                    || !matches!(how, SpanReuse::FromPrev { from, .. } if from == start)
+                {
                     all_ident = false;
                     break;
                 }
@@ -2395,11 +2465,30 @@ impl DiffScratch {
             curr.extend(cmds[i..start].iter().map(|c| cmd_rec(c, s)));
             match how {
                 SpanReuse::Ready(rec) => curr.push(rec),
-                SpanReuse::FromPrev(from) => curr.extend_from_slice(&prev[from..from + len]),
+                SpanReuse::FromPrev { from, balanced } => {
+                    curr.extend_from_slice(&prev[from..from + len]);
+                    if balanced && from == start && len > 0 {
+                        if let Some(last) = unchanged_spans.last_mut()
+                            && last.1 == start
+                        {
+                            last.1 = start + len;
+                        } else {
+                            unchanged_spans.push((start, start + len));
+                        }
+                    }
+                }
             }
             i = start + len;
         }
         curr.extend(cmds[i..].iter().map(|c| cmd_rec(c, s)));
+        for (drawing, start, len) in pending_balance.drain(..) {
+            if let Some(span) = curr_drawn.at.get_mut(&drawing)
+                && span.start == start
+                && span.len == len
+            {
+                span.balanced = is_stack_balanced(&curr[start..start + len]);
+            }
+        }
         let hsh = hash_records(curr, s, w, h, clear);
         *curr_meta = Some((hsh, sb, w, h, clear_bits));
         hsh
@@ -2417,6 +2506,7 @@ impl DiffScratch {
     fn forget(&mut self) {
         self.prev.clear();
         self.prev_drawn.at.clear();
+        self.unchanged_spans.clear();
         self.prev_meta = None;
         self.same_as_prev = false;
     }
@@ -2664,8 +2754,39 @@ impl DiffScratch {
                 }
             }
         };
+        #[cfg(test)]
+        {
+            self.skipped_records = 0;
+        }
         let mut shifted = false;
-        for (i, (a, b)) in self.prev.iter().zip(&self.curr).enumerate() {
+        let mut span_idx = 0usize;
+        let mut i = 0usize;
+        let n = self.curr.len();
+        while i < n {
+            // O(1) span skip for stack-balanced `FromPrev` ranges copied verbatim at identical offsets.
+            while self
+                .unchanged_spans
+                .get(span_idx)
+                .is_some_and(|&(s_start, _)| s_start < i)
+            {
+                span_idx += 1;
+            }
+            if let Some(&(s_start, s_end)) = self.unchanged_spans.get(span_idx)
+                && i == s_start
+            {
+                if first_diff.is_none() && self.clips.is_empty() && layers.is_empty() {
+                    safe_prefix = i;
+                }
+                #[cfg(test)]
+                {
+                    self.skipped_records += s_end - s_start;
+                }
+                i = s_end;
+                span_idx += 1;
+                continue;
+            }
+            let a = &self.prev[i];
+            let b = &self.curr[i];
             if first_diff.is_none() {
                 if self.clips.is_empty() && layers.is_empty() {
                     safe_prefix = i;
@@ -2708,7 +2829,6 @@ impl DiffScratch {
                             clip,
                         ));
                     }
-                    continue;
                 } else if let (RecKind::Push(ra), RecKind::Push(rb)) = (a.kind, b.kind) {
                     mark(intersect_core(ra, clip));
                     mark(intersect_core(rb, clip));
@@ -2745,6 +2865,7 @@ impl DiffScratch {
                 }
                 _ => {}
             }
+            i += 1;
         }
         if shifted || grid.dirty_ratio() >= 0.75 {
             return self.tile_damage_aligned(grid, vw, vh);
@@ -2991,5 +3112,128 @@ mod tests {
                 text.len()
             );
         }
+    }
+
+    #[test]
+    fn unchanged_from_prev_span_skips_in_o1_with_identical_damage() {
+        let solid = |x: f32, y: f32, r: f32| PaintCmd::Quad {
+            rect: Rect {
+                x,
+                y,
+                w: 40.0,
+                h: 40.0,
+            },
+            radius: [0.0; 4],
+            squircle_n: 2.0,
+            fill: Some(Paint::Solid([r, 0.2, 0.3, 1.0])),
+            stroke: None,
+        };
+        let make_scene = |dyn_red: f32, keyed: Vec<KeyedSpan>| ResolvedScene {
+            commands: vec![
+                // Span A (indices 0..4): balanced clip + 2 rects
+                PaintCmd::PushClip(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 200.0,
+                    h: 200.0,
+                }),
+                solid(10.0, 10.0, 0.1),
+                solid(60.0, 10.0, 0.2),
+                PaintCmd::PopClip,
+                // Span B (index 4): dynamic rect
+                solid(300.0, 300.0, dyn_red),
+                // Span C (indices 5..7): 2 static rects after the diff
+                solid(10.0, 120.0, 0.4),
+                solid(60.0, 120.0, 0.5),
+            ],
+            node_count: 7,
+            keyed,
+            groups: Vec::new(),
+        };
+        let id_a = KeyedSpan::fresh_drawing();
+        let id_c = KeyedSpan::fresh_drawing();
+        let keyed_spans = vec![
+            KeyedSpan {
+                drawing: id_a,
+                start: 0,
+                len: 4,
+            },
+            KeyedSpan {
+                drawing: id_c,
+                start: 5,
+                len: 2,
+            },
+        ];
+
+        let clear = [0.0, 0.0, 0.0, 1.0];
+        let (mut fast, mut plain) = (DiffScratch::default(), DiffScratch::default());
+        let (mut grid_fast, mut grid_plain) = (TileGrid::new(512, 512), TileGrid::new(512, 512));
+
+        // Frame 1: establish baseline
+        fast.record(&make_scene(0.1, keyed_spans.clone()), 1.0, 512, 512, clear);
+        fast.commit();
+        plain.record(&make_scene(0.1, Vec::new()), 1.0, 512, 512, clear);
+        plain.commit();
+
+        // Frame 2: only command 4 changes; spans A (4 cmds) and C (2 cmds) are unchanged FromPrev
+        let h_fast = fast.record(&make_scene(0.9, keyed_spans), 1.0, 512, 512, clear);
+        let h_plain = plain.record(&make_scene(0.9, Vec::new()), 1.0, 512, 512, clear);
+        assert_eq!(h_fast, h_plain);
+        assert_eq!(fast.unchanged_spans, vec![(0, 4), (5, 7)]);
+
+        let p_fast = fast.tile_damage(&mut grid_fast, 512, 512);
+        let p_plain = plain.tile_damage(&mut grid_plain, 512, 512);
+        assert_eq!(p_fast, p_plain);
+        assert_eq!(fast.dirty, plain.dirty);
+        assert_eq!(fast.skipped_records, 6);
+    }
+
+    #[test]
+    fn unbalanced_keyed_span_is_not_skipped_in_tile_damage() {
+        let solid = |x: f32, r: f32| PaintCmd::Quad {
+            rect: Rect {
+                x,
+                y: 10.0,
+                w: 30.0,
+                h: 30.0,
+            },
+            radius: [0.0; 4],
+            squircle_n: 2.0,
+            fill: Some(Paint::Solid([r, 0.2, 0.3, 1.0])),
+            stroke: None,
+        };
+        let id_unbal = KeyedSpan::fresh_drawing();
+        let make_scene = |dyn_red: f32| ResolvedScene {
+            commands: vec![
+                // Unbalanced keyed span: pushes a clip without popping it inside the span.
+                PaintCmd::PushClip(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 100.0,
+                    h: 100.0,
+                }),
+                solid(10.0, 0.1),
+                // Dynamic command inside that clip, followed by PopClip.
+                solid(50.0, dyn_red),
+                PaintCmd::PopClip,
+            ],
+            node_count: 4,
+            keyed: vec![KeyedSpan {
+                drawing: id_unbal,
+                start: 0,
+                len: 2,
+            }],
+            groups: Vec::new(),
+        };
+        let clear = [0.0, 0.0, 0.0, 1.0];
+        let mut diff = DiffScratch::default();
+        let mut grid = TileGrid::new(256, 256);
+        diff.record(&make_scene(0.1), 1.0, 256, 256, clear);
+        diff.commit();
+        diff.record(&make_scene(0.9), 1.0, 256, 256, clear);
+        assert!(diff.unchanged_spans.is_empty());
+        let prefix = diff.tile_damage(&mut grid, 256, 256);
+        assert_eq!(prefix, Some(0));
+        assert_eq!(diff.skipped_records, 0);
     }
 }

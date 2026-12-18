@@ -1,0 +1,471 @@
+//! Diagnostics & issue-reporting surface: optional live audio/frame metrics, scrollable activity
+//! log, Copy SysInfo with 1.5s `"Copied"` latch, and configurable report targets (`None`,
+//! `GitHubIssue`, `HttpsEndpoint`).
+
+use std::fmt::Write as _;
+use std::time::Instant;
+
+use morf::Ui;
+use morf::prelude::{A11y, Align, El, col, row, spacer};
+use morf_kit::{Face, Tokens, Tone, Type, dot, ink_text, panel, rule};
+
+use crate::{COPIED_LATCH, shell_button, shell_section};
+
+/// Destination for submitting a diagnostics report or bug issue.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ReportTarget {
+    /// Hide the report/issue button (copy-only diagnostics).
+    #[default]
+    None,
+    /// Open a pre-filled GitHub issue URL in the user's browser.
+    GitHubIssue {
+        repo_url: String,
+        label: Option<String>,
+    },
+    /// Submit a diagnostics payload to an HTTPS endpoint.
+    HttpsEndpoint { url: String, label: Option<String> },
+}
+
+/// Optional runtime performance metrics displayed in the diagnostics header.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiagnosticsMetrics {
+    pub cpu_pct: Option<f32>,
+    pub peak_pct: Option<f32>,
+    pub voices: Option<u32>,
+    pub xruns: Option<u64>,
+    pub frame_p50_ms: Option<f32>,
+    pub frame_p95_ms: Option<f32>,
+    pub frame_p99_ms: Option<f32>,
+}
+
+/// Severity level for an [`ActivityItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivitySeverity {
+    #[default]
+    Info,
+    Warning,
+    Error,
+}
+
+impl ActivitySeverity {
+    const fn tone(self) -> Tone {
+        match self {
+            Self::Info => Tone::Dim,
+            Self::Warning => Tone::Warning,
+            Self::Error => Tone::Danger,
+        }
+    }
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warning => "WARN",
+            Self::Error => "ERR",
+        }
+    }
+}
+
+/// A single entry in the diagnostics activity log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityItem {
+    pub timestamp: String,
+    pub severity: ActivitySeverity,
+    pub message: String,
+}
+
+/// Configuration for [`diagnostics_panel`].
+#[derive(Debug, Clone)]
+pub struct DiagnosticsSpec<'a> {
+    pub id: &'a str,
+    pub sys_info: &'a str,
+    pub metrics: &'a DiagnosticsMetrics,
+    pub activity: &'a [ActivityItem],
+    pub report_target: &'a ReportTarget,
+}
+
+/// Persistent UI state for [`diagnostics_panel`].
+#[derive(Debug, Clone, Default)]
+pub struct DiagnosticsState {
+    copied_until: Option<Instant>,
+}
+
+impl DiagnosticsState {
+    /// Returns `true` while the 1.5s `"Copied"` confirmation latch is active.
+    #[must_use]
+    pub fn is_copied(&self) -> bool {
+        self.copied_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Activates the 1.5s `"Copied"` confirmation latch.
+    pub fn mark_copied(&mut self) {
+        self.copied_until = Some(Instant::now() + COPIED_LATCH);
+    }
+
+    /// Clears the copy latch.
+    pub fn reset(&mut self) {
+        self.copied_until = None;
+    }
+}
+
+/// Action emitted by [`diagnostics_panel`] when the user triggers an export or report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosticsAction {
+    CopySysInfo(String),
+    OpenIssue { url: String, body: String },
+    SubmitReport { url: String, payload: String },
+}
+
+/// Output of [`diagnostics_panel`] for the current frame.
+#[derive(Debug, Clone)]
+pub struct DiagnosticsOutput {
+    pub el: El,
+    pub action: Option<DiagnosticsAction>,
+}
+
+/// Formats system info, populated metrics, and activity entries into a plain-text report.
+#[must_use]
+pub fn format_diagnostics_report(spec: &DiagnosticsSpec<'_>) -> String {
+    let mut out = String::new();
+    if !spec.sys_info.trim().is_empty() {
+        out.push_str(spec.sys_info.trim());
+    }
+    let m = spec.metrics;
+    let mut metrics = Vec::new();
+    if let Some(v) = m.cpu_pct {
+        metrics.push(format!("CPU: {v:.1}%"));
+    }
+    if let Some(v) = m.peak_pct {
+        metrics.push(format!("Peak: {v:.1}%"));
+    }
+    if let Some(v) = m.voices {
+        metrics.push(format!("Voices: {v}"));
+    }
+    if let Some(v) = m.xruns {
+        metrics.push(format!("XRuns: {v}"));
+    }
+    if let Some(v) = m.frame_p50_ms {
+        metrics.push(format!("p50: {v:.2} ms"));
+    }
+    if let Some(v) = m.frame_p95_ms {
+        metrics.push(format!("p95: {v:.2} ms"));
+    }
+    if let Some(v) = m.frame_p99_ms {
+        metrics.push(format!("p99: {v:.2} ms"));
+    }
+    if !metrics.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let _ = write!(out, "Metrics: {}", metrics.join(" | "));
+    }
+    if !spec.activity.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("Activity:");
+        for item in spec.activity {
+            let _ = write!(
+                out,
+                "\n[{}] {} {}",
+                item.timestamp,
+                item.severity.tag(),
+                item.message
+            );
+        }
+    }
+    out
+}
+
+fn metric_tile(t: &Tokens, label: &str, value: String, tone: Tone) -> El {
+    panel(
+        t,
+        Tone::Raised,
+        [
+            ink_text(t, label, Type::Micro, Face::Body, t.tone(Tone::Dim)).lines(1),
+            ink_text(t, value, Type::Body, Face::Mono, t.tone(tone)).lines(1),
+        ],
+    )
+    .pad((t.space.s, t.space.xs))
+    .gap(t.space.hair)
+    .grow(1.0)
+    .min_w(0.0)
+}
+
+/// Renders a Diagnostics panel with optional live metrics, a scrollable activity log, a
+/// Copy SysInfo action, and an optional issue/report target button.
+pub fn diagnostics_panel(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut DiagnosticsState,
+    spec: &DiagnosticsSpec<'_>,
+) -> DiagnosticsOutput {
+    let mut sections: Vec<El> = Vec::new();
+    let m = spec.metrics;
+    let mut tiles: Vec<El> = Vec::new();
+    if let Some(cpu) = m.cpu_pct {
+        let tone = if cpu >= 85.0 {
+            Tone::Danger
+        } else if cpu >= 65.0 {
+            Tone::Warning
+        } else {
+            Tone::Ink
+        };
+        tiles.push(metric_tile(t, "CPU", format!("{cpu:.1}%"), tone));
+    }
+    if let Some(peak) = m.peak_pct {
+        tiles.push(metric_tile(t, "Peak", format!("{peak:.1}%"), Tone::Ink));
+    }
+    if let Some(voices) = m.voices {
+        tiles.push(metric_tile(t, "Voices", voices.to_string(), Tone::Ink));
+    }
+    if let Some(xruns) = m.xruns {
+        let tone = if xruns > 0 {
+            Tone::Danger
+        } else {
+            Tone::Success
+        };
+        tiles.push(metric_tile(t, "XRuns", xruns.to_string(), tone));
+    }
+    if let Some(p50) = m.frame_p50_ms {
+        tiles.push(metric_tile(
+            t,
+            "Frame p50",
+            format!("{p50:.1}ms"),
+            Tone::Ink,
+        ));
+    }
+    if let Some(p95) = m.frame_p95_ms {
+        tiles.push(metric_tile(
+            t,
+            "Frame p95",
+            format!("{p95:.1}ms"),
+            Tone::Ink,
+        ));
+    }
+    if let Some(p99) = m.frame_p99_ms {
+        tiles.push(metric_tile(
+            t,
+            "Frame p99",
+            format!("{p99:.1}ms"),
+            Tone::Ink,
+        ));
+    }
+    if !tiles.is_empty() {
+        sections.push(shell_section(
+            t,
+            "Performance",
+            vec![row(tiles).gap(t.space.xs).align(Align::Stretch)],
+        ));
+        sections.push(rule(t));
+    }
+
+    let activity_el = if spec.activity.is_empty() {
+        ink_text(
+            t,
+            "No activity recorded yet.",
+            Type::Caption,
+            Face::Body,
+            t.tone(Tone::Dim),
+        )
+    } else {
+        let rows: Vec<El> = spec
+            .activity
+            .iter()
+            .map(|item| {
+                row([
+                    dot(t, item.severity.tone()),
+                    ink_text(
+                        t,
+                        &item.timestamp,
+                        Type::Micro,
+                        Face::Mono,
+                        t.tone(Tone::Dim),
+                    )
+                    .lines(1)
+                    .fixed(),
+                    ink_text(
+                        t,
+                        &item.message,
+                        Type::Caption,
+                        Face::Body,
+                        t.tone(Tone::Ink),
+                    )
+                    .lines(2)
+                    .min_w(0.0)
+                    .grow(1.0),
+                ])
+                .gap(t.space.xs)
+                .align(Align::Center)
+            })
+            .collect();
+        col(rows).gap(t.space.xxs).align(Align::Stretch)
+    };
+
+    sections.push(
+        col([
+            ink_text(t, "Activity", Type::Label, Face::Head, t.tone(Tone::Dim)).lines(1),
+            col([activity_el])
+                .align(Align::Stretch)
+                .scroll()
+                .id(format!("{}.activity", spec.id))
+                .min_h(0.0)
+                .grow(1.0),
+        ])
+        .gap(t.space.xs)
+        .align(Align::Stretch)
+        .min_h(0.0)
+        .grow(1.0),
+    );
+    sections.push(rule(t));
+
+    let mut action: Option<DiagnosticsAction> = None;
+    let copy_id = format!("{}.copy_sysinfo", spec.id);
+    let (copy_btn, copy_hit) = shell_button(
+        ui,
+        t,
+        &copy_id,
+        if state.is_copied() {
+            "Copied"
+        } else {
+            "Copy SysInfo"
+        },
+        false,
+    );
+    if copy_hit {
+        let report = format_diagnostics_report(spec);
+        ui.set_clipboard(report.clone());
+        state.mark_copied();
+        action = Some(DiagnosticsAction::CopySysInfo(report));
+    }
+
+    let mut actions_row = vec![copy_btn, spacer()];
+    match spec.report_target {
+        ReportTarget::None => {}
+        ReportTarget::GitHubIssue { repo_url, label } => {
+            let btn_id = format!("{}.report", spec.id);
+            let text = label.as_deref().unwrap_or("Open Issue");
+            let (btn, hit) = shell_button(ui, t, &btn_id, text, true);
+            if hit {
+                let base = repo_url.trim_end_matches('/');
+                action = Some(DiagnosticsAction::OpenIssue {
+                    url: format!("{base}/issues/new"),
+                    body: format_diagnostics_report(spec),
+                });
+            }
+            actions_row.push(btn);
+        }
+        ReportTarget::HttpsEndpoint { url, label } => {
+            let btn_id = format!("{}.report", spec.id);
+            let text = label.as_deref().unwrap_or("Submit Report");
+            let (btn, hit) = shell_button(ui, t, &btn_id, text, true);
+            if hit {
+                action = Some(DiagnosticsAction::SubmitReport {
+                    url: url.clone(),
+                    payload: format_diagnostics_report(spec),
+                });
+            }
+            actions_row.push(btn);
+        }
+    }
+    sections.push(row(actions_row).gap(t.space.s).align(Align::Center));
+
+    let el = col(sections)
+        .gap(t.space.s)
+        .align(Align::Stretch)
+        .min_h(0.0)
+        .grow(1.0)
+        .a11y(A11y::new("Diagnostics", "region"))
+        .id(spec.id);
+
+    DiagnosticsOutput { el, action }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::prelude::Input;
+    use morf_kit::testing::{Bench, centre};
+
+    #[test]
+    fn format_diagnostics_report_collects_sysinfo_metrics_and_activity() {
+        let metrics = DiagnosticsMetrics {
+            cpu_pct: Some(12.5),
+            peak_pct: Some(24.0),
+            voices: Some(8),
+            xruns: Some(1),
+            frame_p50_ms: Some(2.1),
+            frame_p95_ms: None,
+            frame_p99_ms: Some(6.4),
+        };
+        let activity = [ActivityItem {
+            timestamp: "12:00:01".into(),
+            severity: ActivitySeverity::Warning,
+            message: "Buffer underrun".into(),
+        }];
+        let spec = DiagnosticsSpec {
+            id: "diag",
+            sys_info: "App 1.0 | Linux x86_64",
+            metrics: &metrics,
+            activity: &activity,
+            report_target: &ReportTarget::None,
+        };
+        let report = format_diagnostics_report(&spec);
+        assert!(report.contains("App 1.0 | Linux x86_64"));
+        assert!(report.contains("CPU: 12.5%"));
+        assert!(report.contains("XRuns: 1"));
+        assert!(report.contains("p99: 6.40 ms"));
+        assert!(report.contains("[12:00:01] WARN Buffer underrun"));
+    }
+
+    #[test]
+    fn diagnostics_panel_emits_copy_and_report_actions() {
+        let tokens = Tokens::default();
+        let metrics = DiagnosticsMetrics {
+            cpu_pct: Some(18.0),
+            voices: Some(4),
+            ..DiagnosticsMetrics::default()
+        };
+        let target = ReportTarget::GitHubIssue {
+            repo_url: "https://github.com/example/plugin".into(),
+            label: None,
+        };
+        let spec = DiagnosticsSpec {
+            id: "diag",
+            sys_info: "Plugin 2.0",
+            metrics: &metrics,
+            activity: &[],
+            report_target: &target,
+        };
+        let mut state = DiagnosticsState::default();
+        let mut bench = Bench::new((640.0, 400.0));
+        let mut last_action = None;
+
+        let step = |ui: &mut Ui,
+                    state: &mut DiagnosticsState,
+                    last_action: &mut Option<DiagnosticsAction>| {
+            let out = diagnostics_panel(ui, &tokens, state, &spec);
+            *last_action = out.action;
+            out.el
+        };
+
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut state, &mut last_action)
+        });
+        let copy_pos = centre(bench.rect("diag.copy_sysinfo"));
+        bench.click(copy_pos, &mut |ui| step(ui, &mut state, &mut last_action));
+        assert!(matches!(
+            last_action,
+            Some(DiagnosticsAction::CopySysInfo(_))
+        ));
+        assert!(state.is_copied());
+
+        let report_pos = centre(bench.rect("diag.report"));
+        bench.click(report_pos, &mut |ui| step(ui, &mut state, &mut last_action));
+        assert!(matches!(
+            last_action,
+            Some(DiagnosticsAction::OpenIssue { ref url, .. })
+                if url == "https://github.com/example/plugin/issues/new"
+        ));
+    }
+}

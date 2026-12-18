@@ -673,7 +673,7 @@ dependencies = [
 [[package]]
 name = "moose-core"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#1ed83bda6b3f4462cba117972532ae7422960d02"
+source = "git+https://github.com/Matari-Audio/moose#c5994768085a53e4d23fd73fbfaf5eb20b80cb4a"
 dependencies = [
  "bitflags",
  "crossbeam-queue",
@@ -699,7 +699,7 @@ dependencies = [
 [[package]]
 name = "moose-params"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#1ed83bda6b3f4462cba117972532ae7422960d02"
+source = "git+https://github.com/Matari-Audio/moose#c5994768085a53e4d23fd73fbfaf5eb20b80cb4a"
 dependencies = [
  "bitflags",
 ]
@@ -707,7 +707,7 @@ dependencies = [
 [[package]]
 name = "moose-utils"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#1ed83bda6b3f4462cba117972532ae7422960d02"
+source = "git+https://github.com/Matari-Audio/moose#c5994768085a53e4d23fd73fbfaf5eb20b80cb4a"
 
 [[package]]
 name = "morf"

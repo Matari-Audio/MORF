@@ -51,7 +51,7 @@ pub use morf_os::{
     WindowCaps, WindowId, WindowOpenOptions, WindowRefused, WindowRequest,
 };
 pub use plugin::{
-    EditorBoundsHandle, EditorWindows, Param, Params, PluginEditor, PluginWindowManager,
+    EditorBoundsHandle, EditorWindows, Param, Params, PluginEditor, PluginWindowManager, WakeSlot,
 };
 
 use std::sync::{
