@@ -29,7 +29,8 @@ pub use morf_hal_native::{
 };
 
 use morf::{
-    Button, Buttons, Color, Edit, FileDrag, Input, Key, Look, Mods, PointerInput, Size, Ui, Vec2,
+    Button, Buttons, Color, Edit, FileDrag, Input, Key, Look, Mods, PointerInput, Rect, Size, Ui,
+    Vec2,
     host::{Driver, View},
     renderer::{Pixmap, SoftwareRenderer},
 };
@@ -2852,6 +2853,22 @@ impl<V: View> MorfEditor<V> {
             } else {
                 FrameDamage::Tiles { rects: tiles, len }
             }
+        } else if let Some(coalesced) =
+            coalesce_damage_tiles(dmg_rects, FrameDamage::MAX_TILES, (pw as f32) * (ph as f32))
+        {
+            let (mut tiles, mut len) = ([[0u32; 4]; FrameDamage::MAX_TILES], 0usize);
+            for r in coalesced {
+                let px = rect_to_px_clamped(r, pw, ph);
+                if px[2] > 0 && px[3] > 0 && len < FrameDamage::MAX_TILES {
+                    tiles[len] = px;
+                    len += 1;
+                }
+            }
+            if len == 0 {
+                FrameDamage::None
+            } else {
+                FrameDamage::Tiles { rects: tiles, len }
+            }
         } else {
             FrameDamage::Full
         };
@@ -3436,6 +3453,108 @@ const fn is_modifier_native_key(key: NativeKey) -> bool {
         key,
         NativeKey::Unknown(0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xFFE1..=0xFFEE)
     )
+}
+
+/// Maximum fraction of viewport area allowed for coalesced partial-damage tiles before
+/// escalating to [`FrameDamage::Full`].
+const DAMAGE_COALESCE_AREA_LIMIT: f32 = 0.55;
+
+#[inline]
+fn rect_area(r: Rect) -> f32 {
+    r.w.max(0.0) * r.h.max(0.0)
+}
+
+#[inline]
+fn rect_union(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.w.max(0.0)).max(b.x + b.w.max(0.0));
+    let y1 = (a.y + a.h.max(0.0)).max(b.y + b.h.max(0.0));
+    Rect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(0.0),
+        h: (y1 - y0).max(0.0),
+    }
+}
+
+#[inline]
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    let ax1 = a.x + a.w.max(0.0);
+    let ay1 = a.y + a.h.max(0.0);
+    let bx1 = b.x + b.w.max(0.0);
+    let by1 = b.y + b.h.max(0.0);
+    a.x < bx1 && b.x < ax1 && a.y < by1 && b.y < ay1
+}
+
+#[inline]
+fn rect_to_px_clamped(r: Rect, vw: u32, vh: u32) -> [u32; 4] {
+    let x0 = (r.x.floor().max(0.0) as u32).min(vw);
+    let y0 = (r.y.floor().max(0.0) as u32).min(vh);
+    let x1 = ((r.x + r.w).ceil().max(0.0) as u32).min(vw);
+    let y1 = ((r.y + r.h).ceil().max(0.0) as u32).min(vh);
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+/// Greedily coalesces damage rects down to `<= max_tiles` by merging the pair whose union adds
+/// the least extra area (minimum area bloat), resolving any transitive overlaps so resulting
+/// tiles remain pairwise-disjoint. Returns `None` (triggering [`FrameDamage::Full`]) if
+/// `viewport_area <= 0.0` (or non-finite), `max_tiles == 0` with non-empty input, or the final
+/// total area exceeds 55% of `viewport_area`.
+fn coalesce_damage_tiles(rects: &[Rect], max_tiles: usize, viewport_area: f32) -> Option<Vec<Rect>> {
+    if !viewport_area.is_finite() || viewport_area <= 0.0 {
+        return None;
+    }
+    if rects.is_empty() {
+        return Some(Vec::new());
+    }
+    if max_tiles == 0 {
+        return None;
+    }
+    let mut tiles = rects.to_vec();
+    while tiles.len() > max_tiles {
+        let mut best_pair = (0usize, 1usize);
+        let mut best_bloat = f32::INFINITY;
+        for i in 0..tiles.len() {
+            let area_i = rect_area(tiles[i]);
+            for j in (i + 1)..tiles.len() {
+                let u_area = rect_area(rect_union(tiles[i], tiles[j]));
+                let bloat = u_area - area_i - rect_area(tiles[j]);
+                if bloat < best_bloat {
+                    best_bloat = bloat;
+                    best_pair = (i, j);
+                }
+            }
+        }
+        let (mut keep, drop_idx) = best_pair;
+        tiles[keep] = rect_union(tiles[keep], tiles[drop_idx]);
+        tiles.remove(drop_idx);
+        // Resolve any transitive overlap introduced by the enlarged bounding box so tiles stay disjoint.
+        loop {
+            let mut merged_any = false;
+            let mut k = 0usize;
+            while k < tiles.len() {
+                if k != keep && rects_overlap(tiles[keep], tiles[k]) {
+                    tiles[keep] = rect_union(tiles[keep], tiles[k]);
+                    tiles.remove(k);
+                    if k < keep {
+                        keep -= 1;
+                    }
+                    merged_any = true;
+                } else {
+                    k += 1;
+                }
+            }
+            if !merged_any {
+                break;
+            }
+        }
+    }
+    let total_area: f32 = tiles.iter().copied().map(rect_area).sum();
+    if total_area > viewport_area * DAMAGE_COALESCE_AREA_LIMIT {
+        return None;
+    }
+    Some(tiles)
 }
 
 /// Unions every compute `target_image` screen rect into `damage`, merging overlapping tiles into
@@ -4606,5 +4725,91 @@ mod tests {
         ed.try_reattach_gpu_surface();
         assert!(!ed.gpu_surface_needs_reattach);
         ed.close();
+    }
+
+    #[test]
+    fn coalesce_damage_tiles_passes_through_when_within_max_tiles() {
+        let rects: Vec<Rect> = (0..16)
+            .map(|i| Rect {
+                x: (i % 4) as f32 * 50.0,
+                y: (i / 4) as f32 * 50.0,
+                w: 20.0,
+                h: 20.0,
+            })
+            .collect();
+        let viewport_area = 1000.0 * 1000.0;
+        let out = coalesce_damage_tiles(&rects, FrameDamage::MAX_TILES, viewport_area)
+            .expect("<= 16 small rects should not fall back to Full");
+        assert_eq!(out, rects);
+    }
+
+    #[test]
+    fn coalesce_damage_tiles_merges_twenty_small_rects_without_full_fallback() {
+        // 20 small modulated cards/meters laid out in a 5x4 grid inside a 1200x800 viewport.
+        let rects: Vec<Rect> = (0..20)
+            .map(|i| Rect {
+                x: 20.0 + (i % 5) as f32 * 60.0,
+                y: 20.0 + (i / 5) as f32 * 60.0,
+                w: 24.0,
+                h: 24.0,
+            })
+            .collect();
+        let viewport_area = 1200.0 * 800.0;
+        let out = coalesce_damage_tiles(&rects, FrameDamage::MAX_TILES, viewport_area)
+            .expect("20 small rects should coalesce cleanly to <= 16 tiles");
+        assert!(out.len() <= FrameDamage::MAX_TILES);
+        assert!(!out.is_empty());
+        // Every input rect must be fully contained in at least one output tile.
+        for r in &rects {
+            assert!(
+                out.iter().any(|t| {
+                    t.x <= r.x
+                        && t.y <= r.y
+                        && t.x + t.w >= r.x + r.w
+                        && t.y + t.h >= r.y + r.h
+                }),
+                "coalesced tiles must cover input rect {r:?}"
+            );
+        }
+        // Coalesced tiles must remain pairwise disjoint.
+        for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                assert!(
+                    !rects_overlap(out[i], out[j]),
+                    "coalesced tiles {i} and {j} must be disjoint: {:?} vs {:?}",
+                    out[i],
+                    out[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coalesce_damage_tiles_falls_back_to_none_above_area_threshold_or_zero_viewport() {
+        let huge = vec![
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 600.0,
+                h: 500.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 500.0,
+                w: 600.0,
+                h: 500.0,
+            },
+        ];
+        // 600_000 / 1_000_000 = 60% > 55% threshold => None (FrameDamage::Full).
+        assert!(coalesce_damage_tiles(&huge, FrameDamage::MAX_TILES, 1_000_000.0).is_none());
+        // Zero / negative viewport area => None.
+        let small = vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+        }];
+        assert!(coalesce_damage_tiles(&small, FrameDamage::MAX_TILES, 0.0).is_none());
+        assert!(coalesce_damage_tiles(&small, FrameDamage::MAX_TILES, -100.0).is_none());
     }
 }

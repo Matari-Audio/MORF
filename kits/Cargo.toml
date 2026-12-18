@@ -9,6 +9,8 @@ members = [
     "crates/morf-kit-data",
     "crates/morf-kit-entry",
     "crates/morf-kit-overlay",
+    "crates/morf-kit-presets",
+    "crates/morf-kit-shell",
     "crates/morf-kit-classic",
     "crates/morf-kit-classic-compat",
 ]
@@ -20,8 +22,8 @@ rust-version = "1.100"
 license = "MIT"
 
 [workspace.metadata.morf-doctor]
-# 3,000 LOC per crate (the doctor's default), 9,000 for all kits; no crate may use unsafe.
-max_total_loc = 9000
+# 3,000 LOC per crate (the doctor's default), 12,000 for all kits; no crate may use unsafe.
+max_total_loc = 12000
 unsafe_free = "all"
 
 [workspace.lints.rust]
