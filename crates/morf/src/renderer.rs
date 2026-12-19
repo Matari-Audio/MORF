@@ -174,6 +174,18 @@ impl Pixmap {
             ],
         }
     }
+    /// Resize the output for a full repaint. Existing bytes are unspecified.
+    pub fn resize_for_redraw(&mut self, width: u32, height: u32) {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .expect("pixmap overflow");
+        if self.data.capacity() > len.saturating_mul(2) {
+            self.data = Vec::new();
+        }
+        self.data.resize(len, 0);
+        (self.width, self.height) = (width, height);
+    }
     #[inline]
     pub fn width(&self) -> u32 {
         self.width
@@ -351,10 +363,16 @@ impl SoftwareRenderer {
         self.diff.copied
     }
     /// The linear framebuffer is allocated by the first CPU render at a size, so GPU-presented editors never hold it.
-    /// Drops the pixels for a `w` x `h` frame. The diff baseline stays, so [`Self::prepare_scaled`] damages only what
+    /// Invalidates the pixels but keeps nearby sizes reusable. The diff baseline stays, so [`Self::prepare_scaled`] damages only what
     /// changed plus the newly exposed edge; [`Self::render_scene_scaled`] repaints its new framebuffer in full.
     pub fn resize(&mut self, w: u32, h: u32) {
+        let mut pixels = std::mem::take(&mut self.fb.pixels);
+        let len = (w as usize).saturating_mul(h as usize);
+        if pixels.capacity() > len.saturating_mul(2) {
+            pixels = Vec::new();
+        }
         self.fb = LinearFramebuffer::new(0, 0);
+        self.fb.pixels = pixels;
         self.tile_grid.resize(w, h);
         self.static_fb = None;
         self.static_prefix_len = 0;
@@ -473,6 +491,7 @@ impl SoftwareRenderer {
             .saturating_mul(out.height as usize)
             .saturating_mul(4);
         if out.data.len() == expected_len
+            && (self.fb.width, self.fb.height) == (out.width, out.height)
             && self.last_scene_hash == Some((scene_hash, out.width, out.height))
         {
             self.last_damage_rects.clear();
@@ -481,7 +500,8 @@ impl SoftwareRenderer {
         if self.fb.width != out.width || self.fb.height != out.height {
             self.resize(out.width, out.height);
             self.diff.forget();
-            self.fb = LinearFramebuffer::new(out.width, out.height);
+            self.fb.pixels.resize(expected_len / 4, [0.0; 4]);
+            (self.fb.width, self.fb.height) = (out.width, out.height);
         }
         let [cr, cg, cb, ca] = self.clear_color;
         let (clear_lin, vp) = (

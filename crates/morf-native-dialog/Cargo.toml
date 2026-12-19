@@ -11,6 +11,10 @@ workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+morf-os.workspace = true
+
 [features]
 default = []
 xdg-portal = ["dep:async-channel", "dep:tokio", "dep:futures-lite", "dep:url", "dep:zbus"]

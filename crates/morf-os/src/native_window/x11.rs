@@ -467,10 +467,28 @@ pub(super) fn x11_backdrop_cap(has_argb: bool, has_kde_blur: bool) -> crate::Bac
     }
 }
 
-fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
+struct OutputMode {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    hz: f64,
+}
+
+impl OutputMode {
+    fn overlap(&self, x: i32, y: i32, width: u32, height: u32) -> i64 {
+        let axis = |a: i32, len: u32, b: i32, other: u32| {
+            let end = (i64::from(a) + i64::from(len)).min(i64::from(b) + i64::from(other));
+            (end - i64::from(a.max(b))).max(0)
+        };
+        axis(self.x, self.width, x, width).saturating_mul(axis(self.y, self.height, y, height))
+    }
+}
+
+fn query_xrandr_modes(dpy: Ptr, root: c_ulong) -> Vec<OutputMode> {
     let lib = unsafe { dlopen(c"libXrandr.so.2".as_ptr(), 1) };
     if lib.is_null() {
-        return 60.0;
+        return Vec::new();
     }
     let get_res_cur: Option<unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources> = opt_sym!(
         lib,
@@ -499,7 +517,7 @@ fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
         "XRRFreeCrtcInfo",
         unsafe extern "C" fn(*mut XrrCrtcInfo)
     );
-    let mut hz = 60.0;
+    let mut outputs = Vec::new();
     if let (Some(fr), Some(gc), Some(fc)) = (free_res, get_crtc, free_crtc) {
         let res = get_res_cur.map_or(null_mut(), |f| unsafe { f(dpy, root) });
         let res = if res.is_null() {
@@ -519,13 +537,14 @@ fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
                 } else {
                     &[]
                 };
-                'outer: for &crtc in crtcs {
+                for &crtc in crtcs {
                     let ci = gc(dpy, res, crtc);
                     if !ci.is_null() {
                         let (mode_id, active) = (
                             (*ci).mode,
                             (*ci).mode != 0 && (*ci).width > 0 && (*ci).height > 0,
                         );
+                        let (x, y, width, height) = ((*ci).x, (*ci).y, (*ci).width, (*ci).height);
                         fc(ci);
                         if active
                             && let Some(m) = modes.iter().find(|m| m.id == mode_id)
@@ -542,8 +561,13 @@ fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
                                 rate *= 0.5;
                             }
                             if rate.is_finite() && (20.0..=1000.0).contains(&rate) {
-                                hz = rate;
-                                break 'outer;
+                                outputs.push(OutputMode {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                    hz: rate,
+                                });
                             }
                         }
                     }
@@ -552,7 +576,7 @@ fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
             }
         }
     }
-    hz
+    outputs
 }
 
 struct X11Monitor {
@@ -1134,6 +1158,7 @@ pub(super) struct X11Window {
     os_dpi: f64,
     host_override: Option<f64>,
     refresh_hz: f64,
+    output_modes: Vec<OutputMode>,
     cur_w: u32,
     cur_h: u32,
     wake: Arc<WakeFd>,
@@ -1151,6 +1176,9 @@ pub(super) struct X11Window {
     atom_net_wm_name: c_ulong,
     atom_wm_protocols: c_ulong,
     atom_wm_delete: c_ulong,
+    atom_xembed: c_ulong,
+    atom_xembed_info: c_ulong,
+    xembed_active: bool,
     atom_strut_partial: c_ulong,
     atom_strut: c_ulong,
     dock_options: Option<crate::shell::DockOptions>,
@@ -1231,7 +1259,6 @@ pub(super) struct X11Window {
     set_wm_normal_hints: Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints)>,
     get_wm_normal_hints:
         Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int>,
-    set_input_focus: Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int>,
     set_error_handler: Option<unsafe extern "C" fn(XErrorHandler) -> XErrorHandler>,
     sync: Option<unsafe extern "C" fn(Ptr, c_int) -> c_int>,
     set_sel_owner: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong) -> c_int>,
@@ -1685,11 +1712,6 @@ impl X11Window {
             "XGetWMNormalHints",
             unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int
         );
-        let set_input_focus = opt_sym!(
-            lib,
-            "XSetInputFocus",
-            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int
-        );
         let set_error_handler = opt_sym!(
             lib,
             "XSetErrorHandler",
@@ -1811,7 +1833,8 @@ impl X11Window {
         };
         let scale = os_dpi;
         let root_win = unsafe { default_root(dpy) };
-        let refresh_hz = query_xrandr_refresh_hz(dpy, root_win);
+        let output_modes = query_xrandr_modes(dpy, root_win);
+        let refresh_hz = output_modes.first().map_or(60.0, |mode| mode.hz);
         let intern =
             |name: &[u8]| intern_atom.map_or(0, |f| unsafe { f(dpy, name.as_ptr().cast(), 0) });
         let (
@@ -2147,13 +2170,11 @@ impl X11Window {
             if parent == 0 && root_win != 0 && root_win != win {
                 select_input(dpy, root_win, 0x0040_0000);
             }
-            map_win(dpy, win);
-            flush(dpy);
         }
         let shm_fns = XShmFns::load(dpy);
         let ime_state = Box::into_raw(Box::new(X11ImeState::new()));
         let (xim, xic) = Self::init_xim(lib, dpy, win, xfree, ime_state);
-        Ok(Self {
+        let mut window = Self {
             lib,
             dpy,
             screen,
@@ -2168,6 +2189,7 @@ impl X11Window {
             os_dpi,
             host_override: None,
             refresh_hz,
+            output_modes,
             cur_w: w,
             cur_h: h,
             wake: Arc::new(WakeFd::new()),
@@ -2185,6 +2207,13 @@ impl X11Window {
             atom_net_wm_name,
             atom_wm_protocols,
             atom_wm_delete,
+            atom_xembed: if parent == 0 { 0 } else { intern(b"_XEMBED\0") },
+            atom_xembed_info: if parent == 0 {
+                0
+            } else {
+                intern(b"_XEMBED_INFO\0")
+            },
+            xembed_active: false,
             atom_strut_partial,
             atom_strut,
             dock_options,
@@ -2237,7 +2266,6 @@ impl X11Window {
             va_create_nested_list,
             set_wm_normal_hints,
             get_wm_normal_hints,
-            set_input_focus,
             set_error_handler,
             sync,
             set_sel_owner,
@@ -2257,7 +2285,41 @@ impl X11Window {
             undefine_cursor,
             free_cursor,
             ungrab_pointer,
-        })
+        };
+        window.set_visible(true);
+        window.update_refresh(w, h);
+        Ok(window)
+    }
+
+    fn update_refresh(&mut self, width: u32, height: u32) {
+        if self.output_modes.len() < 2 {
+            return;
+        }
+        let Some(translate) = self.translate_coords else {
+            return;
+        };
+        let (mut x, mut y, mut child) = (0, 0, 0);
+        // SAFETY: both XIDs belong to this connection and the output pointers are live.
+        let ok = unsafe {
+            translate(
+                self.dpy,
+                self.win,
+                self.root_win,
+                0,
+                0,
+                &mut x,
+                &mut y,
+                &mut child,
+            )
+        };
+        if ok != 0
+            && let Some(mode) = self
+                .output_modes
+                .iter()
+                .max_by_key(|m| m.overlap(x, y, width, height))
+        {
+            self.refresh_hz = mode.hz;
+        }
     }
 
     fn intern(&self, name: &[u8]) -> c_ulong {
@@ -2366,6 +2428,30 @@ impl X11Window {
         }
     }
     pub(super) fn set_visible(&mut self, visible: bool) {
+        if self.atom_xembed_info != 0
+            && let Some(change) = self.change_prop
+        {
+            // XEmbed version 0, XEMBED_MAPPED. Xlib consumes longs for format 32.
+            let info = [0, c_ulong::from(visible)];
+            // SAFETY: change copies the two elements before returning.
+            unsafe {
+                change(
+                    self.dpy,
+                    self.win,
+                    self.atom_xembed_info,
+                    self.atom_xembed_info,
+                    32,
+                    0,
+                    info.as_ptr().cast(),
+                    2,
+                );
+            }
+            if self.xembed_active {
+                // A negotiated embedder owns the actual map/unmap requests.
+                unsafe { (self.flush)(self.dpy) };
+                return;
+            }
+        }
         if visible {
             unsafe {
                 (self.map_win)(self.dpy, self.win);
@@ -3113,7 +3199,7 @@ impl X11Window {
         if self.parent == 0 {
             return;
         }
-        let (Some(se), Some(k2c)) = (self.send_event, self.keysym_to_keycode) else {
+        let Some(k2c) = self.keysym_to_keycode else {
             return;
         };
         let kc = unsafe { k2c(self.dpy, x11_key_to_keysym(key)) };
@@ -3124,7 +3210,7 @@ impl X11Window {
             | (if mods.ctrl { 4 } else { 0 })
             | (if mods.alt { 8 } else { 0 })
             | (if mods.meta { 64 } else { 0 });
-        let mut ev = XKeyEvent {
+        let ev = XKeyEvent {
             ev_type: if pressed { 2 } else { 3 },
             serial: 0,
             send_event: 1,
@@ -3141,85 +3227,86 @@ impl X11Window {
             keycode: c_uint::from(kc),
             same_screen: 1,
         };
-        let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = self
-            .set_error_handler
-            .map(|seh| unsafe { seh(Some(x11_ignore_error)) });
-        unsafe {
-            se(
-                self.dpy,
-                self.parent,
-                0,
-                if pressed { 1 } else { 2 },
-                (&mut ev as *mut XKeyEvent).cast(),
-            );
-            if let Some(xsync) = self.sync {
-                xsync(self.dpy, 0);
-            } else {
-                (self.flush)(self.dpy);
-            }
-        }
-        if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
-            unsafe { seh(p) };
-        }
+        self.send_parent_key(&ev, false);
     }
     pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
         self.keys
             .set(claims, self.parent != 0 && self.parent != self.root_win);
     }
-    fn forward_raw_key(&mut self, ev: &XEventBuf) {
-        let Some(se) = self.send_event else {
+    // The host may destroy its window between events. Keep BadWindow errors on
+    // a checked connection instead of changing the process-wide Xlib handler.
+    fn checked_connection(
+        slot: &mut Option<Box<x11rb::rust_connection::RustConnection>>,
+    ) -> Result<&x11rb::rust_connection::RustConnection, x11rb::errors::ConnectError> {
+        if slot.is_none() {
+            let (conn, _) = x11rb::rust_connection::RustConnection::connect(None)?;
+            *slot = Some(Box::new(conn));
+        }
+        Ok(slot.as_deref().expect("connected"))
+    }
+
+    fn send_parent_key(&mut self, key: &XKeyEvent, propagate: bool) {
+        use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyPressEvent};
+        let parent = self.parent as u32;
+        if parent == 0 {
+            return;
+        }
+        let Ok(conn) = Self::checked_connection(&mut self.x11rb_conn) else {
             return;
         };
-        if self.parent == 0 {
-            return;
-        }
-        let mut key = unsafe { std::ptr::read((ev as *const XEventBuf).cast::<XKeyEvent>()) };
-        (key.window, key.subwindow, key.send_event) = (self.parent, 0, 1);
-        let mask = if key.ev_type == 2 { 1 } else { 2 };
-        let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = self
-            .set_error_handler
-            .map(|seh| unsafe { seh(Some(x11_ignore_error)) });
-        unsafe {
-            se(
-                self.dpy,
-                self.parent,
-                1,
-                mask,
-                (&mut key as *mut XKeyEvent).cast(),
-            );
-            (self.flush)(self.dpy);
-        }
-        if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
-            unsafe { seh(p) };
+        let mask = if key.ev_type == 2 {
+            EventMask::KEY_PRESS
+        } else {
+            EventMask::KEY_RELEASE
+        };
+        let event = KeyPressEvent {
+            response_type: key.ev_type as u8,
+            detail: key.keycode as u8,
+            sequence: 0,
+            time: key.time as u32,
+            root: key.root as u32,
+            event: parent,
+            child: 0,
+            root_x: key.x_root as i16,
+            root_y: key.y_root as i16,
+            event_x: key.x as i16,
+            event_y: key.y as i16,
+            state: (key.state as u16).into(),
+            same_screen: key.same_screen != 0,
+        };
+        if let Ok(cookie) = conn.send_event(propagate, parent, mask, event) {
+            let _ = cookie.check();
         }
     }
-    pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
-        if let Some(f) = self.set_input_focus {
-            let target = if focused {
-                self.win
-            } else if self.parent != 0 {
-                self.parent
-            } else {
-                return;
-            };
-            let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = self
-                .set_error_handler
-                .map(|seh| unsafe { seh(Some(x11_ignore_error)) });
-            unsafe {
-                f(self.dpy, target, 2, 0);
-                if let Some(xsync) = self.sync {
-                    xsync(self.dpy, 0);
-                } else {
-                    (self.flush)(self.dpy);
-                }
-            }
-            if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
-                unsafe { seh(p) };
-            }
+
+    pub(super) fn set_keyboard_focus(&mut self, focused: bool) -> bool {
+        use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask, InputFocus};
+        let parent = self.parent as u32;
+        let target = if focused { self.win as u32 } else { parent };
+        if target == 0 {
+            return false;
         }
+        if self.xembed_active {
+            if !focused {
+                return false;
+            }
+            // XEMBED_REQUEST_FOCUS. The embedder owns the keyboard focus proxy.
+            let request = ClientMessageEvent::new(
+                32,
+                parent,
+                self.atom_xembed as u32,
+                [self.last_input_time, 3, 0, 0, 0],
+            );
+            return Self::checked_connection(&mut self.x11rb_conn).is_ok_and(|conn| {
+                conn.send_event(false, parent, EventMask::NO_EVENT, request)
+                    .is_ok_and(|cookie| cookie.check().is_ok())
+            });
+        }
+        let sent = Self::checked_connection(&mut self.x11rb_conn).is_ok_and(|conn| {
+            conn.set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME)
+                .is_ok_and(|cookie| cookie.check().is_ok())
+        });
+        sent && focused
     }
     pub(super) fn start_outbound_drag(
         &mut self,
@@ -3234,17 +3321,14 @@ impl X11Window {
                 ),
             )));
         };
-        if self.x11rb_conn.is_none() {
-            match x11rb::rust_connection::RustConnection::connect(None) {
-                Ok((conn, _)) => self.x11rb_conn = Some(Box::new(conn)),
-                Err(err) => {
-                    return Err(OutboundStartErr::Rejected(ticket.reject(
-                        std::io::Error::other(format!("x11rb connect failed: {err}")),
-                    )));
-                }
+        let conn = match Self::checked_connection(&mut self.x11rb_conn) {
+            Ok(conn) => conn,
+            Err(err) => {
+                return Err(OutboundStartErr::Rejected(ticket.reject(
+                    std::io::Error::other(format!("x11rb connect failed: {err}")),
+                )));
             }
-        }
-        let conn = self.x11rb_conn.as_deref().expect("connected");
+        };
         if let Some(old) = self.outbound_drag.take() {
             let _ = old.supersede(conn);
         }
@@ -3659,6 +3743,25 @@ impl X11Window {
         (ks, text, false)
     }
 
+    fn focus_changed(&mut self, focused: bool, out: &mut Vec<NativeEvent>) {
+        let update = if focused {
+            self.set_ic_focus
+        } else {
+            self.unset_ic_focus
+        };
+        if !self.xic.is_null()
+            && let Some(update) = update
+        {
+            // SAFETY: the input context belongs to this live window.
+            unsafe { update(self.xic) };
+        }
+        if !focused && !self.ime_state.is_null() {
+            // SAFETY: the window owns the IME state throughout event dispatch.
+            unsafe { &mut *self.ime_state }.clear();
+        }
+        out.push(NativeEvent::FocusChanged(focused));
+    }
+
     pub(super) fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
         if self.close_pending {
             self.close_pending = false;
@@ -3721,7 +3824,9 @@ impl X11Window {
                     }
                     let key = x11_keysym(ks, &text);
                     if !self.keys.admit(key, &text, mods, is_press) {
-                        self.forward_raw_key(&ev);
+                        // SAFETY: lookup_key_event has finished modifying this key event.
+                        let raw = unsafe { &*(&ev as *const XEventBuf).cast::<XKeyEvent>() };
+                        self.send_parent_key(raw, true);
                         out.push(NativeEvent::KeyPassed {
                             key,
                             mods,
@@ -3795,25 +3900,7 @@ impl X11Window {
                 }
                 7 => out.push(NativeEvent::PointerEnter),
                 8 => out.push(NativeEvent::PointerLeave),
-                9 => {
-                    if !self.xic.is_null()
-                        && let Some(f) = self.set_ic_focus
-                    {
-                        unsafe { f(self.xic) };
-                    }
-                    out.push(NativeEvent::FocusChanged(true));
-                }
-                10 => {
-                    if !self.xic.is_null()
-                        && let Some(f) = self.unset_ic_focus
-                    {
-                        unsafe { f(self.xic) };
-                    }
-                    if !self.ime_state.is_null() {
-                        unsafe { &mut *self.ime_state }.clear();
-                    }
-                    out.push(NativeEvent::FocusChanged(false));
-                }
+                9 | 10 => self.focus_changed(ev_type == 9, out),
                 12 => out.push(NativeEvent::Expose),
                 22 => {
                     if !pending_resize.is_some_and(|(_, _, fp)| fp) {
@@ -3827,6 +3914,19 @@ impl X11Window {
                 }),
                 33 => {
                     let cm = unsafe { &*(&ev as *const XEventBuf).cast::<XClientMessageEvent>() };
+                    if self.atom_xembed != 0
+                        && cm.message_type == self.atom_xembed
+                        && cm.format == 32
+                    {
+                        match cm.data[1] {
+                            // XEMBED_EMBEDDED_NOTIFY identifies the actual embedding window.
+                            0 if cm.data[3] as c_ulong == self.parent => self.xembed_active = true,
+                            // XEMBED_FOCUS_IN and XEMBED_FOCUS_OUT share the core XIM path.
+                            4 | 5 if self.xembed_active => self.focus_changed(cm.data[1] == 4, out),
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if !self.handle_xdnd(cm)
                         && self.atom_wm_delete != 0
                         && cm.data[0] as c_ulong == self.atom_wm_delete
@@ -3840,6 +3940,9 @@ impl X11Window {
         }
         if let Some((w, h)) = self.pending_dock_resize.take() {
             out.push(NativeEvent::Resize(w, h));
+        }
+        if let Some((w, h, _)) = pending_resize {
+            self.update_refresh(w, h);
         }
         if let Some((w, h, from_parent)) = pending_resize
             && (w, h) != (self.cur_w, self.cur_h)
@@ -4292,6 +4395,19 @@ impl X11Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_overlap_handles_negative_desktop_coordinates() {
+        let left = OutputMode {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            hz: 60.0,
+        };
+        assert_eq!(left.overlap(-100, 0, 150, 200), 20_000);
+        assert_eq!(left.overlap(0, 0, 100, 100), 0);
+    }
 
     #[test]
     fn x11_clipboard_type_checking_and_decoding() {

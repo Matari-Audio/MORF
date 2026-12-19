@@ -953,8 +953,10 @@ impl Default for Ui {
 impl Drop for Ui {
     fn drop(&mut self) {
         crate::dsl::memo_shared_clear_ui(self.memos.ui_id);
-        crate::dsl::keyed_fns_clear();
-        crate::dsl::child_lists_clear();
+        if self.keyed.frame != 0 {
+            crate::dsl::keyed_fns_clear();
+            crate::dsl::child_lists_clear();
+        }
     }
 }
 
@@ -4123,6 +4125,7 @@ impl Ui {
     }
     pub fn cancel(&mut self) {
         self.gesture.cancel();
+        self.last_buttons = Buttons::default();
         self.held_keys.clear();
         (self.grip_drag, self.pending_host_resize) = (None, None);
         let sb_cleared =

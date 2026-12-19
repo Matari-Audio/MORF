@@ -727,6 +727,8 @@ struct AppKitEventQueue {
     keys: crate::keys::KeyGate,
     ime_rect: Option<crate::LogicalRect>,
     marked_text: String,
+    marked_selection: NSRange,
+    interpreting_key: bool,
     ime_handled_keydown: bool,
     dock: Option<crate::shell::DockOptions>,
     owned_panel: Option<*mut NSWindow>,
@@ -1407,13 +1409,19 @@ extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
         let active =
             (q.ime_rect.is_some() || !q.marked_text.is_empty()) && !mods.ctrl && !mods.meta;
         q.ime_handled_keydown = false;
+        q.interpreting_key = active;
         active
     })
     .unwrap_or(false);
     if route_to_ime {
         let arr = NSArray::from_slice(&[ev]);
         view.interpretKeyEvents(&arr);
-        if with_view(view, |q| std::mem::take(&mut q.ime_handled_keydown)).unwrap_or(false) {
+        if with_view(view, |q| {
+            q.interpreting_key = false;
+            std::mem::take(&mut q.ime_handled_keydown)
+        })
+        .unwrap_or(false)
+        {
             return;
         }
     }
@@ -1450,7 +1458,10 @@ extern "C-unwind" fn insert_text_imp(
         if was_marked {
             q.ime_events.push(NativeImeEvent::Clear);
         }
-        if !text.is_empty() && (was_marked || text.chars().count() > 1 || !text.is_ascii()) {
+        // Only a synchronous plain ASCII key has a KeyDown fallback. An input
+        // service can call insertText directly, without any enclosing key event.
+        let plain_key = q.interpreting_key && !was_marked && text.len() == 1;
+        if !text.is_empty() && !plain_key {
             q.ime_events.push(NativeImeEvent::Commit(text));
             q.ime_handled_keydown = true;
         }
@@ -1461,7 +1472,7 @@ extern "C-unwind" fn set_marked_text_imp(
     view: *const NSView,
     _cmd: Sel,
     text_obj: *const AnyObject,
-    _selected: NSRange,
+    selected: NSRange,
     _replacement: NSRange,
 ) {
     // SAFETY: AppKit invokes `setMarkedText:selectedRange:replacementRange:` with a live `NSView`.
@@ -1471,6 +1482,10 @@ extern "C-unwind" fn set_marked_text_imp(
     // SAFETY: `text_obj` is either null or a live `NSString`/`NSAttributedString`.
     let text = ns_string_or_attributed_to_rust(unsafe { text_obj.as_ref() });
     with_view(view, |q| {
+        // The composition buffer begins at zero. AppKit offsets count UTF-16 units.
+        let units = text.encode_utf16().count();
+        let start = selected.location.min(units);
+        q.marked_selection = NSRange::new(start, selected.length.min(units - start));
         q.marked_text = text.clone();
         q.ime_handled_keydown = true;
         if text.is_empty() {
@@ -1521,11 +1536,16 @@ extern "C-unwind" fn marked_range_imp(view: *const NSView, _cmd: Sel) -> NSRange
     }
 }
 
-extern "C-unwind" fn selected_range_imp(_view: *const NSView, _cmd: Sel) -> NSRange {
-    NSRange {
-        location: 0,
-        length: 0,
-    }
+extern "C-unwind" fn selected_range_imp(view: *const NSView, _cmd: Sel) -> NSRange {
+    // SAFETY: AppKit invokes selectedRange on the live MORF view.
+    unsafe { view.as_ref() }
+        .and_then(|view| {
+            with_view(view, |q| {
+                (!q.marked_text.is_empty()).then_some(q.marked_selection)
+            })
+        })
+        .flatten()
+        .unwrap_or(NSRange::new(0, 0))
 }
 
 extern "C-unwind" fn valid_attrs_imp(
@@ -1982,6 +2002,8 @@ fn setup_view(view: &NSView, scale: f64, family: usize) {
                 keys: crate::keys::KeyGate::default(),
                 ime_rect: None,
                 marked_text: String::new(),
+                marked_selection: NSRange::new(0, 0),
+                interpreting_key: false,
                 ime_handled_keydown: false,
                 dock: None,
                 owned_panel: None,

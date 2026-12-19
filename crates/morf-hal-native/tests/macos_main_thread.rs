@@ -140,7 +140,6 @@ fn main() {
                 96,
             )
             .expect("attach Metal surface to main-thread NSView");
-        presenter.detach_surface();
 
         let prims = [GpuPrimitive {
             rect_px: [16.0, 16.0, 96.0, 64.0],
@@ -154,6 +153,40 @@ fn main() {
             border_linear: [0.0; 4],
             specular_linear: [0.0; 4],
         }];
+        // SAFETY: the main-thread NSView retains the attached CAMetalLayer
+        // until detach. The three selectors below are zero-argument getters.
+        let layer = unsafe {
+            let get: unsafe extern "C" fn(Id, Sel) -> Id =
+                core::mem::transmute(objc_msgSend as *const ());
+            get(view, sel_registerName(c"layer".as_ptr()))
+        };
+        assert!(!layer.is_null());
+        let layer_flag = |name: &core::ffi::CStr| {
+            // SAFETY: Objective-C BOOL uses the low byte on both Darwin ABIs.
+            unsafe {
+                let get: unsafe extern "C" fn(Id, Sel) -> u8 =
+                    core::mem::transmute(objc_msgSend as *const ());
+                get(layer, sel_registerName(name.as_ptr())) != 0
+            }
+        };
+        assert!(layer_flag(c"allowsNextDrawableTimeout"));
+        for viewport in [[128, 96], [160, 112], [128, 96]] {
+            let receipt = presenter
+                .submit_frame(&GpuFrame {
+                    damage: FrameDamage::Full,
+                    prims: &prims,
+                    styles: &styles,
+                    atlas_uploads: &[],
+                    viewport,
+                    clear_color: Some([0.0; 4]),
+                    shaders: &[],
+                })
+                .expect("attached Metal submit");
+            assert!(receipt.hardware_dispatched);
+            assert!(!layer_flag(c"presentsWithTransaction"));
+        }
+        presenter.finish().expect("finish attached Metal frames");
+        presenter.detach_surface();
         let receipt = presenter
             .submit_frame(&GpuFrame {
                 damage: FrameDamage::Full,

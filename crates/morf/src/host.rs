@@ -72,6 +72,7 @@ pub trait View {
 pub struct Driver<V: View> {
     // Declared before `ui` so any retained `El` drops before `Ui::drop` clears thread-local pools.
     last_root: Option<crate::El>,
+    canvas_cache: crate::dsl::KeyedFns,
     ui: crate::Ui,
     view: V,
     size: crate::Size,
@@ -116,6 +117,7 @@ impl<V: View> Driver<V> {
         ui.set_viewport_state(viewport);
         Self {
             last_root: None,
+            canvas_cache: crate::dsl::KeyedFns::default(),
             ui,
             view,
             size,
@@ -399,6 +401,21 @@ impl<V: View> Driver<V> {
                 || ('a'..='z').any(|c| self.view.claims_key(&Key::Char(c), m))
         })
     }
+    /// Drop queued pointer transitions that belonged to a lost grab. Preserve
+    /// keyboard and text events even when they carried a pressed-button snapshot.
+    pub fn cancel_pointer(&mut self) {
+        for input in self.pending.iter_mut().rev() {
+            if input.pointer.released.is_some() && input.pointer.down.is_empty() {
+                break;
+            }
+            input.pointer.down = Default::default();
+            input.pointer.pressed = None;
+            input.pointer.released = None;
+            input.trail.clear();
+        }
+        self.cancel();
+    }
+
     pub fn cancel(&mut self) {
         if let Some(old) = self.last_root.take() {
             crate::dsl::recycle_el(old);
@@ -657,6 +674,7 @@ impl<V: View> Driver<V> {
         dt: f64,
         keep: bool,
     ) {
+        let canvas_scope = self.canvas_cache.enter();
         self.ui.begin_frame(input, layout_size, dt);
         self.ui.reset_layout_read();
         let mut root = self.view.build(&mut self.ui);
@@ -674,6 +692,7 @@ impl<V: View> Driver<V> {
         } else {
             self.ui.finish_layout_and_paint(root);
         }
+        drop(canvas_scope);
         if viewport.w < layout_size.w || viewport.h < layout_size.h {
             self.ui.clip_scene_to(crate::Rect {
                 x: 0.0,

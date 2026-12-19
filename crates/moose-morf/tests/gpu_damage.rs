@@ -219,7 +219,8 @@ fn compute_target_image_repaints_left_of_moving_playhead_under_partial_damage() 
     use morf::geometry::{Image, ImageFilter, ImageFormat, ImageStyle, Rect};
     use morf::prelude::canvas;
 
-    const W: u32 = 320;
+    // Force growth from the initial 1024 atlas with a GPU-only target pinned.
+    const W: u32 = 1104;
     const H: u32 = 160;
     const FILL_PIPE: ComputePipelineId = ComputePipelineId(1);
     const FILL_SPVASM: &str = r#"OpCapability Shader
@@ -420,6 +421,12 @@ OpFunctionEnd
     // Frame 1: fill compute surface with red + bar at x=240.
     queue_fill(&compute, &image, [0.9, 0.2, 0.1, 1.0]);
     ed.tick(1.0 / 60.0).expect("frame 1");
+    assert_eq!(ed.gpu_encoder().images().side(), 2048);
+    assert!(compute.atlas_epoch() > 0);
+    assert_eq!(compute.dispatch_count(), 1);
+    let first = ed.gpu_presenter_mut().read_present_rgba8().expect("red frame");
+    let right = ((H / 2 * W + 1080) * 4) as usize;
+    assert!(first[right] > first[right + 2], "new atlas must contain the compute result");
 
     // Frame 2: move bar 20 px right (240 -> 260, producing non-empty partial dmg_rects strictly on the right!)
     // while GPU compute overwrites the SAME gpu_surface with blue without moving ring origin!

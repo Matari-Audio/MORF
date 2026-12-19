@@ -155,6 +155,8 @@ pub enum NativeEvent {
     PointerMove(f32, f32, NativeMods),
     PointerDown(u8, f32, f32, NativeMods),
     PointerUp(u8, f32, f32, NativeMods),
+    /// The OS transferred capture without delivering a button release.
+    PointerCancel,
     PointerEnter,
     PointerLeave,
     Wheel(f32, f32, NativeMods),
@@ -340,6 +342,21 @@ pub(super) fn win32_apply_char(
 pub struct NamedMutexGuard {
     #[cfg(target_os = "windows")]
     _inner: win32::Win32NamedMutex,
+}
+
+impl NamedMutexGuard {
+    /// Whether this thread owns the mutex, including abandoned acquisitions.
+    #[must_use]
+    pub fn acquired(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self._inner.owned
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            true
+        }
+    }
 }
 
 /// Acquires an OS-level named mutex with a bounded wait timeout in milliseconds.
@@ -1823,10 +1840,7 @@ impl NativeWindow {
                 focused
             }
             #[cfg(target_os = "linux")]
-            Backend::X11(w) => {
-                w.set_keyboard_focus(focused);
-                focused
-            }
+            Backend::X11(w) => w.set_keyboard_focus(focused),
             #[cfg(target_os = "linux")]
             Backend::Wayland(w) => {
                 w.set_keyboard_focus(focused);
@@ -2060,6 +2074,15 @@ impl NativeWindow {
             #[cfg(target_os = "macos")]
             Backend::AppKit(w) => w.set_cursor(cursor),
         }
+    }
+
+    /// Borrow the editor as a modal dialog owner for the current UI thread.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub fn dialog_owner(
+        &mut self,
+    ) -> Option<impl raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle + '_>
+    {
+        self.raw_surface_handle().map(dnd_outbound::RawHandleProxy)
     }
 
     /// Returns the OS-native surface handle for zero-unsafe GPU swapchain creation, or `None` on headless windows.

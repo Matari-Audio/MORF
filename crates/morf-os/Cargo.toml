@@ -9,6 +9,10 @@ publish = false
 [lints]
 workspace = true
 
+[[test]]
+name = "appkit_text_input"
+harness = false
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 matari-audio-drag-and-drop = { git = "https://github.com/Matari-Audio/matari-audio-drag-and-drop" }
 raw-window-handle = "0.6"

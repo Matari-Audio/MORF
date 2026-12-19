@@ -26,6 +26,118 @@ use x11rb::wrapper::ConnectionExt as _;
 
 const P_MIN_SIZE: u32 = 1 << 4;
 
+#[test]
+fn embedded_child_advertises_mapping_and_accepts_host_focus() {
+    use x11rb::protocol::xproto::ClientMessageEvent;
+    if std::env::var_os("DISPLAY").is_none() {
+        return;
+    }
+    let (conn, screen) = RustConnection::connect(None).unwrap();
+    let parent = conn.generate_id().unwrap();
+    conn.create_window(
+        0,
+        parent,
+        conn.setup().roots[screen].root,
+        0,
+        0,
+        300,
+        200,
+        0,
+        x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+        0,
+        &Default::default(),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    conn.map_window(parent).unwrap().check().unwrap();
+    let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+    let info = atom(b"_XEMBED_INFO");
+    let protocol = atom(b"_XEMBED");
+    let mut child = NativeWindow::open(ParentWindow::X11(parent), 160, 90, "Child").unwrap();
+    let Some(RawSurfaceHandle::Xlib { window, .. }) = child.raw_surface_handle() else {
+        panic!("expected Xlib child");
+    };
+    let xid = window as u32;
+    let flags = || {
+        let reply = conn
+            .get_property(false, xid, info, info, 0, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(reply.type_, info);
+        reply.value32().unwrap().collect::<Vec<_>>()
+    };
+    assert_eq!(flags(), [0, 1]);
+    child.set_visible(false);
+    assert_eq!(flags(), [0, 0]);
+    child.set_visible(true);
+    assert_eq!(flags(), [0, 1]);
+    assert!(child.set_keyboard_focus(true));
+    assert_eq!(conn.get_input_focus().unwrap().reply().unwrap().focus, xid);
+    assert!(!child.set_keyboard_focus(false));
+    assert_eq!(
+        conn.get_input_focus().unwrap().reply().unwrap().focus,
+        parent
+    );
+    conn.change_window_attributes(
+        parent,
+        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+            .event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    child.forward_key_to_parent(NativeKey::Space, Default::default(), true);
+    child.forward_key_to_parent(NativeKey::Space, Default::default(), false);
+    let Some(x11rb::protocol::Event::KeyPress(press)) = conn.poll_for_event().unwrap() else {
+        panic!("missing host key press");
+    };
+    let Some(x11rb::protocol::Event::KeyRelease(release)) = conn.poll_for_event().unwrap() else {
+        panic!("missing host key release");
+    };
+    assert_eq!(press.event, parent);
+    assert_eq!(press.detail, release.detail);
+    let send = |data: [u32; 5]| {
+        let msg = ClientMessageEvent::new(32, xid, protocol, data);
+        conn.send_event(false, xid, EventMask::NO_EVENT, msg)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    send([0, 0, 0, parent, 0]);
+    let mut events = vec![];
+    child.poll_events(&mut events);
+    assert!(child.set_keyboard_focus(true));
+    conn.sync().unwrap();
+    let Some(x11rb::protocol::Event::ClientMessage(request)) = conn.poll_for_event().unwrap()
+    else {
+        panic!("missing XEMBED_REQUEST_FOCUS");
+    };
+    assert_eq!(request.type_, protocol);
+    assert_eq!(request.data.as_data32()[1], 3);
+    assert_eq!(
+        conn.get_input_focus().unwrap().reply().unwrap().focus,
+        parent
+    );
+    child.set_visible(false);
+    assert_eq!(flags(), [0, 0]);
+    child.set_visible(true);
+    assert_eq!(flags(), [0, 1]);
+    events.clear();
+    send([0, 4, 0, 0, 0]);
+    send([0, 5, 0, 0, 0]);
+    child.poll_events(&mut events);
+    let changes: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NativeEvent::FocusChanged(value) => Some(*value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes, [true, false]);
+}
+
 fn open_x11_window(w: u32, h: u32, title: &str) -> (NativeWindow, u32) {
     let win = NativeWindow::open(ParentWindow::X11(0), w, h, title).expect("open X11 window");
     let Some(RawSurfaceHandle::Xlib { window, .. }) = win.raw_surface_handle() else {

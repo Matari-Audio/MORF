@@ -592,6 +592,7 @@ impl PluginWindowManager {
             DynView::plain(Box::new(view)),
         )
         .map_err(|_| WindowRefused::Platform)?;
+        editor.set_host_visible(self.host_visible);
         editor.set_declared_min_size(request.min_size);
         let raw = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
@@ -634,7 +635,7 @@ impl PluginWindowManager {
     pub fn set_host_visibility(&mut self, visible: bool) {
         self.host_visible = visible;
         for w in &mut self.windows {
-            w.editor.window_mut().set_visible(visible);
+            w.editor.set_host_visible(visible);
         }
     }
 
@@ -888,6 +889,8 @@ struct ColdCommands {
     dock_thickness: Option<u32>,
     backdrop: Option<Backdrop>,
     request_close: bool,
+    host_focus: Option<bool>,
+    host_wheel: f32,
 }
 
 #[derive(Default)]
@@ -974,36 +977,34 @@ impl EditorMailbox {
             (None, None) => {}
         }
         if self.visibility_dirty.swap(false, Ordering::AcqRel) {
-            mgr.set_host_visibility(self.host_visible.load(Ordering::Acquire));
+            let visible = self.host_visible.load(Ordering::Acquire);
+            ed.set_host_visible(visible);
+            mgr.set_host_visibility(visible);
         }
-        let cold = {
-            let mut g = lock_unpoison(&self.cold);
-            (
-                g.title.take(),
-                g.transient.take(),
-                g.activation_token.take(),
-                g.dock_thickness.take(),
-                g.backdrop.take(),
-                std::mem::take(&mut g.request_close),
-            )
-        };
-        if let Some(title) = cold.0 {
+        let cold = std::mem::take(&mut *lock_unpoison(&self.cold));
+        if let Some(title) = cold.title {
             ed.window_mut().set_title(&title);
         }
-        if let Some(handle) = cold.1 {
+        if let Some(handle) = cold.transient {
             let _ = ed.window_mut().set_wayland_transient(&handle);
         }
-        if let Some(token) = cold.2 {
+        if let Some(token) = cold.activation_token {
             let _ = ed.window_mut().set_wayland_activation_token(&token);
         }
-        if let Some(thickness) = cold.3 {
+        if let Some(thickness) = cold.dock_thickness {
             ed.window_mut().set_dock_thickness(thickness);
         }
-        if let Some(backdrop) = cold.4 {
+        if let Some(backdrop) = cold.backdrop {
             self.granted_backdrop
                 .store(backdrop_to_u8(ed.set_backdrop(backdrop)), Ordering::Release);
         }
-        if cold.5 {
+        if let Some(focused) = cold.host_focus {
+            let _ = ed.handle_event(morf_os::NativeEvent::FocusChanged(focused));
+        }
+        if cold.host_wheel != 0.0 {
+            ed.host_wheel(cold.host_wheel);
+        }
+        if cold.request_close {
             let _ = ed.handle_event(morf_os::NativeEvent::CloseRequested);
         }
     }
@@ -2708,6 +2709,28 @@ impl Editor for PluginEditor {
         if let Some(ActiveEditor::Embedded(slot)) = &self.active {
             slot.with(|h| h.pump(&slot.mailbox));
         }
+    }
+    fn on_host_view_event(&mut self, event: moose_core::HostViewEvent) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        let mut accepted = false;
+        self.notify_mailbox(|mailbox| {
+            if !mailbox.host_visible.load(Ordering::Acquire) {
+                return;
+            }
+            accepted = true;
+            let mut commands = lock_unpoison(&mailbox.cold);
+            match event {
+                moose_core::HostViewEvent::Focus(focused) => commands.host_focus = Some(focused),
+                moose_core::HostViewEvent::Wheel(delta) => commands.host_wheel += delta,
+            }
+        });
+        accepted
+    }
+    fn set_visible(&mut self, visible: bool) -> bool {
+        self.host_visibility(visible);
+        self.is_open()
     }
     fn on_timer(&mut self) {
         self.on_fd();

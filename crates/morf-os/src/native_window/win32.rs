@@ -485,6 +485,32 @@ unsafe extern "system" fn dt_release(this: *mut Win32DropTarget) -> u32 {
         prev - 1
     }
 }
+
+// Calls into a foreign IDataObject can pump the STA, destroy our HWND and
+// revoke the registration. Pin the COM object, then recheck the window state
+// after returning from the source before borrowing it or queuing any event.
+struct DropTargetPin(*mut Win32DropTarget);
+
+impl DropTargetPin {
+    unsafe fn new(target: *mut Win32DropTarget) -> Self {
+        // SAFETY: the caller is in a live IDropTarget callback.
+        unsafe { dt_add_ref(target) };
+        Self(target)
+    }
+
+    fn detached(&self) -> bool {
+        // SAFETY: the pin retains the target and callbacks run on its STA.
+        unsafe { (*self.0).detached.load(Ordering::Acquire) || (*self.0).state.is_null() }
+    }
+}
+
+impl Drop for DropTargetPin {
+    fn drop(&mut self) {
+        // SAFETY: balance the reference acquired by new.
+        unsafe { dt_release(self.0) };
+    }
+}
+
 unsafe extern "system" fn dt_drag_enter(
     this: *mut Win32DropTarget,
     data_obj: Ptr,
@@ -495,8 +521,9 @@ unsafe extern "system" fn dt_drag_enter(
     if this.is_null() || effect.is_null() {
         return E_POINTER;
     }
-    let dt = unsafe { &mut *this };
-    if dt.detached.load(Ordering::Acquire) || dt.state.is_null() {
+    // SAFETY: this is the non-null target of the current COM call.
+    let pin = unsafe { DropTargetPin::new(this) };
+    if pin.detached() {
         unsafe { *effect = DROPEFFECT_NONE };
         return E_UNEXPECTED;
     }
@@ -506,6 +533,11 @@ unsafe extern "system" fn dt_drag_enter(
             let obj = &*data_obj.cast::<IDataObjectRaw>();
             !obj.vtbl.is_null() && ((*obj.vtbl).query_get_data)(data_obj, &fmt) == S_OK
         };
+    if pin.detached() {
+        unsafe { *effect = DROPEFFECT_NONE };
+        return E_UNEXPECTED;
+    }
+    let dt = unsafe { &mut *this };
     dt.has_files = ok;
     if ok {
         let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
@@ -569,12 +601,13 @@ unsafe extern "system" fn dt_drop(
     if this.is_null() || effect.is_null() {
         return E_POINTER;
     }
-    let dt = unsafe { &mut *this };
-    if dt.detached.load(Ordering::Acquire) || dt.state.is_null() {
+    // SAFETY: this is the non-null target of the current COM call.
+    let pin = unsafe { DropTargetPin::new(this) };
+    if pin.detached() {
         unsafe { *effect = DROPEFFECT_NONE };
         return E_UNEXPECTED;
     }
-    dt.has_files = false;
+    unsafe { (*this).has_files = false };
     let fmt = hdrop_format_etc();
     let mut medium = StgMedium {
         tymed: 0,
@@ -591,13 +624,20 @@ unsafe extern "system" fn dt_drop(
                 ((*obj.vtbl).get_data)(data_obj, &fmt, &mut medium)
             }
         };
-        if hr == S_OK && medium.tymed == TYMED_HGLOBAL && !medium.data.is_null() {
-            paths = unsafe { query_hdrop_paths(medium.data) };
+        if hr == S_OK {
+            if medium.tymed == TYMED_HGLOBAL && !medium.data.is_null() {
+                paths = unsafe { query_hdrop_paths(medium.data) };
+            }
             if let Some(ole) = ole32() {
                 unsafe { (ole.release_stg_medium)(&mut medium) };
             }
         }
     }
+    if pin.detached() {
+        unsafe { *effect = DROPEFFECT_NONE };
+        return E_UNEXPECTED;
+    }
+    let dt = unsafe { &mut *this };
     let st = unsafe { &mut *dt.state };
     if !paths.is_empty() {
         let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
@@ -622,13 +662,75 @@ static DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
     drop_fn: dt_drop,
 };
 
+#[test]
+fn ole_source_detaching_during_query_or_read_cancels_the_drop() {
+    #[repr(C)]
+    struct Source {
+        object: IDataObjectRaw,
+        target: *mut Win32DropTarget,
+    }
+    unsafe extern "system" fn qi(_: Ptr, _: *const Guid, _: *mut Ptr) -> i32 {
+        E_NOINTERFACE
+    }
+    unsafe extern "system" fn count(_: Ptr) -> u32 {
+        1
+    }
+    unsafe extern "system" fn query(source: Ptr, _: *const FormatEtc) -> i32 {
+        // Simulate WM_DESTROY reentering through the source. Keep the backing
+        // state live so even a stale event is observable without freeing memory.
+        let target = unsafe { (*source.cast::<Source>()).target };
+        unsafe { (*target).detached.store(true, Ordering::Release) };
+        S_OK
+    }
+    unsafe extern "system" fn read(source: Ptr, fmt: *const FormatEtc, _: *mut StgMedium) -> i32 {
+        // SAFETY: both callbacks receive the same test source.
+        unsafe { query(source, fmt) };
+        E_UNEXPECTED
+    }
+    let table = IDataObjectVtbl {
+        query_interface: qi,
+        add_ref: count,
+        release: count,
+        get_data: read,
+        get_data_here: null_mut(),
+        query_get_data: query,
+    };
+    let host = crate::NativeWindow::open(crate::ParentWindow::Win32(0), 120, 80, "OLE").unwrap();
+    let super::Backend::Win32(window) = &host.backend else {
+        panic!("expected Win32 backend");
+    };
+    let target = window.drop_target;
+    assert!(!target.is_null());
+    let mut source = Source {
+        object: IDataObjectRaw { vtbl: &table },
+        target,
+    };
+    for callback in [dt_drag_enter, dt_drop] {
+        let mut effect = DROPEFFECT_COPY;
+        // SAFETY: host, target, source and vtable span both synchronous calls.
+        let result = unsafe {
+            callback(
+                target,
+                (&raw mut source).cast(),
+                0,
+                PointL { x: 0, y: 0 },
+                &mut effect,
+            )
+        };
+        assert_eq!((result, effect), (E_UNEXPECTED, DROPEFFECT_NONE));
+        // SAFETY: only the detached flag was altered by the simulated source.
+        unsafe {
+            assert!((*window.state).file_drops.is_empty());
+            (*target).detached.store(false, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Win32NamedMutex {
     handle: Ptr,
-    owned: bool,
+    pub(super) owned: bool,
 }
-
-unsafe impl Send for Win32NamedMutex {}
 
 impl Win32NamedMutex {
     pub(super) fn acquire(name: &str, timeout_ms: u32) -> Self {
@@ -706,6 +808,7 @@ struct Win32State {
     os_scale: f64,
     host_override: Option<f64>,
     refresh_hz: f64,
+    refresh_monitor: HMONITOR,
     tracking_mouse: bool,
     captured_mask: u8,
     last_pos: (f32, f32),
@@ -989,6 +1092,154 @@ fn dpi_for_window(hwnd: Ptr) -> u32 {
     };
     if dpi > 0 { dpi as u32 } else { 96 }
 }
+
+// Windows 10 1607 introduced these exports. Older systems retain their
+// existing thread context. A plugin must never change process DPI policy.
+struct ParentDpiScope {
+    set: unsafe extern "system" fn(Ptr) -> Ptr,
+    previous: Ptr,
+}
+
+impl ParentDpiScope {
+    fn enter(parent: Ptr) -> Option<Self> {
+        if parent.is_null() {
+            return None;
+        }
+        let get = user32_proc(c"GetWindowDpiAwarenessContext")?;
+        let set = user32_proc(c"SetThreadDpiAwarenessContext")?;
+        // SAFETY: these are USER32's SDK signatures. An invalid HWND returns NULL.
+        let get: unsafe extern "system" fn(Ptr) -> Ptr = unsafe { std::mem::transmute(get) };
+        let set: unsafe extern "system" fn(Ptr) -> Ptr = unsafe { std::mem::transmute(set) };
+        let context = unsafe { get(parent) };
+        if context.is_null() {
+            return None;
+        }
+        // SAFETY: USER32 supplied this context. The guard is thread-bound.
+        let previous = unsafe { set(context) };
+        if previous.is_null() {
+            return None;
+        }
+        Some(Self { set, previous })
+    }
+}
+
+impl Drop for ParentDpiScope {
+    fn drop(&mut self) {
+        // SAFETY: the successful setter returned this thread's previous context.
+        unsafe { (self.set)(self.previous) };
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_child_inherits_parent_dpi_and_restores_caller() {
+    use crate::{NativeWindow, ParentWindow};
+    let (Some(get), Some(set), Some(current), Some(equal)) = (
+        user32_proc(c"GetWindowDpiAwarenessContext"),
+        user32_proc(c"SetThreadDpiAwarenessContext"),
+        user32_proc(c"GetThreadDpiAwarenessContext"),
+        user32_proc(c"AreDpiAwarenessContextsEqual"),
+    ) else {
+        return; // Windows 10 before 1607.
+    };
+    // SAFETY: the dynamically resolved USER32 exports have the SDK signatures.
+    let get: unsafe extern "system" fn(Ptr) -> Ptr = unsafe { std::mem::transmute(get) };
+    let set: unsafe extern "system" fn(Ptr) -> Ptr = unsafe { std::mem::transmute(set) };
+    let current: unsafe extern "system" fn() -> Ptr = unsafe { std::mem::transmute(current) };
+    let equal: unsafe extern "system" fn(Ptr, Ptr) -> i32 = unsafe { std::mem::transmute(equal) };
+    let parent = NativeWindow::open(ParentWindow::Win32(0), 300, 180, "DPI host").unwrap();
+    let Some(RawSurfaceHandle::Win32 { hwnd, .. }) = parent.raw_surface_handle() else {
+        panic!("expected Win32 parent");
+    };
+    // SAFETY: the parent stays alive and both pseudo-handles are defined by USER32.
+    let parent_context = unsafe { get(hwnd as Ptr) };
+    let unaware = -1isize as Ptr;
+    let alternate = if unsafe { equal(parent_context, unaware) } != 0 {
+        -2isize as Ptr
+    } else {
+        unaware
+    };
+    // SAFETY: both pseudo-handles are valid and the guard restores the test thread.
+    let previous = unsafe { set(alternate) };
+    assert!(!previous.is_null());
+    let _restore = ParentDpiScope { set, previous };
+    {
+        let _scope = ParentDpiScope::enter(hwnd as Ptr).expect("parent DPI scope");
+        assert_ne!(unsafe { equal(current(), parent_context) }, 0);
+    }
+    assert_ne!(unsafe { equal(current(), alternate) }, 0);
+    let child = NativeWindow::open(ParentWindow::Win32(hwnd), 120, 80, "DPI child");
+    let restored = unsafe { current() };
+    assert_ne!(unsafe { equal(restored, alternate) }, 0);
+    let child = child.unwrap();
+    let super::Backend::Win32(window) = &child.backend else {
+        panic!("expected Win32 backend");
+    };
+    assert!(!window.drop_target.is_null(), "OLE registration on the STA");
+    let Some(RawSurfaceHandle::Win32 { hwnd, .. }) = child.raw_surface_handle() else {
+        panic!("expected Win32 child");
+    };
+    assert_ne!(unsafe { equal(get(hwnd as Ptr), parent_context) }, 0);
+}
+
+#[test]
+fn hiding_a_pressed_editor_releases_its_capture_once() {
+    use crate::{NativeWindow, ParentWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN};
+    let mut window = NativeWindow::open(ParentWindow::Win32(0), 160, 90, "Capture").unwrap();
+    let Some(RawSurfaceHandle::Win32 { hwnd, .. }) = window.raw_surface_handle() else {
+        panic!("expected HWND");
+    };
+    // SAFETY: the HWND belongs to this thread and the window outlives the call.
+    unsafe {
+        SendMessageW(hwnd as Ptr, WM_LBUTTONDOWN, 1, 0);
+        assert_eq!(GetCapture(), hwnd as Ptr);
+    }
+    window.set_visible(false);
+    assert_ne!(unsafe { GetCapture() }, hwnd as Ptr);
+    window.set_visible(true);
+    let mut events = Vec::new();
+    window.poll_events(&mut events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| matches!(ev, NativeEvent::PointerCancel))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unicode_input_probe_and_scalar_delivery() {
+    use crate::{NativeWindow, ParentWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CHAR, WM_UNICHAR};
+
+    let mut window = NativeWindow::open(ParentWindow::Win32(0), 160, 90, "Unicode").unwrap();
+    let Some(RawSurfaceHandle::Win32 { hwnd, .. }) = window.raw_surface_handle() else {
+        panic!("expected HWND");
+    };
+    // SAFETY: the window is live on this thread and the messages contain only integers.
+    unsafe {
+        assert_eq!(SendMessageW(hwnd as Ptr, WM_UNICHAR, 0xffff, 0), 1);
+        SendMessageW(hwnd as Ptr, WM_CHAR, 0xd83c, 0);
+        SendMessageW(hwnd as Ptr, WM_UNICHAR, 0x1f3b9, 0);
+        SendMessageW(hwnd as Ptr, WM_CHAR, 0xdfb9, 0);
+        SendMessageW(hwnd as Ptr, WM_UNICHAR, 0xd800, 0);
+        SendMessageW(hwnd as Ptr, WM_UNICHAR, 0x110000, 0);
+        SendMessageW(hwnd as Ptr, WM_CHAR, 0x03bb, 0);
+    }
+    let mut events = Vec::new();
+    window.poll_events(&mut events);
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            NativeEvent::KeyDown { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "🎹λ");
+}
+
 fn adjust_window_rect_for_dpi(
     rect: *mut RECT,
     style: u32,
@@ -1294,6 +1545,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         }
         0x0018 => {
             let show = wp != 0;
+            // Hiding a window need not release its mouse grab. ReleaseCapture sends
+            // WM_CAPTURECHANGED synchronously, which ends the active gesture once.
+            if !show && unsafe { GetCapture() } == hwnd {
+                unsafe { ReleaseCapture() };
+            }
             let has_appbar = unsafe {
                 if let Some(ab) = (*ptr).appbar.as_mut() {
                     ab.visible = show;
@@ -1312,6 +1568,15 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         0x0047 => {
+            // Moving between equal-DPI displays need not produce WM_DPICHANGED.
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if monitor != unsafe { (*ptr).refresh_monitor } {
+                let hz = query_refresh_hz(hwnd);
+                unsafe {
+                    (*ptr).refresh_monitor = monitor;
+                    (*ptr).refresh_hz = hz;
+                }
+            }
             let registered = unsafe { (*ptr).appbar.as_ref().is_some_and(|ab| ab.registered) };
             if registered {
                 let mut abd = appbar_data(hwnd);
@@ -1467,7 +1732,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             0
         }
         0x0215 => {
-            unsafe { &mut *ptr }.captured_mask = 0;
+            let st = unsafe { &mut *ptr };
+            // Normal release and outbound drag clear the mask before ReleaseCapture.
+            if std::mem::take(&mut st.captured_mask) != 0 {
+                st.events.push(NativeEvent::PointerCancel);
+            }
             0
         }
         0x0201 | 0x0204 | 0x0207 => {
@@ -1573,6 +1842,20 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             } else {
                 0
             }
+        }
+        0x0109 => {
+            // WM_UNICHAR carries one UTF-32 scalar. UNICODE_NOCHAR only probes support.
+            if wp == 0xffff {
+                return 1;
+            }
+            let st = unsafe { &mut *ptr };
+            st.high_surrogate = None;
+            if let Ok(code) = u32::try_from(wp)
+                && let Some(ch) = char::from_u32(code)
+            {
+                win32_apply_char(&mut st.events, &mut st.last_keydown_vk, ch, win_mods());
+            }
+            0
         }
         0x0102 => {
             let code = (wp & 0xFFFF) as u16;
@@ -1686,6 +1969,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         }
         0x0008 => {
             let st = unsafe { &mut *ptr };
+            st.skip_char = false;
             st.high_surrogate = None;
             st.last_keydown_vk = None;
             if std::mem::take(&mut st.ime_composing) {
@@ -1798,6 +2082,7 @@ impl Win32Window {
         } else {
             (0x00CF_0000, 0)
         };
+        let parent_dpi = ParentDpiScope::enter(parent as Ptr);
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
@@ -1814,6 +2099,7 @@ impl Win32Window {
                 null_mut(),
             )
         };
+        drop(parent_dpi);
         if hwnd.is_null() {
             unregister_window_class(inst);
             return Err(WindowError::WindowCreateFailed);
@@ -1911,6 +2197,7 @@ impl Win32Window {
             os_scale: scale,
             host_override: None,
             refresh_hz,
+            refresh_monitor: unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) },
             tracking_mouse: false,
             captured_mask: 0,
             last_pos: (0.0, 0.0),

@@ -2211,17 +2211,39 @@ pub fn canvas_keyed(key: u64, f: impl Fn(Rect) -> Vec<Draw> + Send + Sync + 'sta
 
 /// [`canvas_keyed`]'s closures by key, each with the epoch (painted frame) it was last built in.
 #[derive(Default)]
-struct KeyedFns {
+pub(crate) struct KeyedFns {
+    scoped: bool,
     map: FastMap<u64, (SizedCanvas, u64)>,
     epoch: u64,
 }
 thread_local! { static KEYED_FNS: std::cell::RefCell<KeyedFns> = std::cell::RefCell::default(); }
-/// A closure not built for this many painted frames (of any `Ui` on the thread) is dropped, with what it holds.
+/// Swap a driver's own cache in for a view build, including nested builds.
+pub(crate) struct CanvasScope<'a>(&'a mut KeyedFns);
+
+impl KeyedFns {
+    pub(crate) fn enter(&mut self) -> CanvasScope<'_> {
+        self.scoped = true;
+        KEYED_FNS.with(|cache| std::mem::swap(self, &mut cache.borrow_mut()));
+        CanvasScope(self)
+    }
+}
+
+impl Drop for CanvasScope<'_> {
+    fn drop(&mut self) {
+        KEYED_FNS.with(|cache| std::mem::swap(self.0, &mut cache.borrow_mut()));
+    }
+}
+
+/// A closure not built for this many painted frames is dropped with its captures.
 const KEYED_FN_EPOCHS: u64 = 4;
-/// A `Ui` closed: drop every kept closure, so nothing they hold outlives the editor on its thread.
+/// Unscoped builders share the thread's fallback cache. Drivers drop their
+/// own closure tables independently, even when several editors share a thread.
 /// The closures drop after the borrow ends (one may own a `Ui`), and not at all once the thread's locals are gone.
 pub(crate) fn keyed_fns_clear() {
-    drop(KEYED_FNS.try_with(|k| std::mem::take(&mut k.borrow_mut().map)));
+    drop(KEYED_FNS.try_with(|k| {
+        let mut cache = k.try_borrow_mut().ok()?;
+        (!cache.scoped).then(|| std::mem::take(&mut cache.map))
+    }));
 }
 /// A `Ui` painted a frame: advance the epoch and, every [`KEYED_FN_EPOCHS`], drop closures not built since.
 pub(crate) fn keyed_fns_frame() {
@@ -2300,30 +2322,46 @@ pub mod presets {
     }
 }
 
+/// Keep common small child lists on the stack. Large lists use the heap
+/// to bound stack usage in deeply nested views.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __morf_children {
+    ($a:expr, $b:expr, $c:expr, $d:expr, $($rest:expr),+) => {
+        ::std::vec![
+            $crate::dsl::IntoEl::into_el($a),
+            $crate::dsl::IntoEl::into_el($b),
+            $crate::dsl::IntoEl::into_el($c),
+            $crate::dsl::IntoEl::into_el($d),
+            $( $crate::dsl::IntoEl::into_el($rest) ),+
+        ]
+    };
+    ($($item:expr),+) => { [$( $crate::dsl::IntoEl::into_el($item) ),+] };
+}
 #[macro_export]
 macro_rules! col {
     () => { $crate::dsl::col(::core::iter::empty()) };
-    ($($item:expr),+ $(,)?) => { $crate::dsl::col(::std::vec![$( $crate::dsl::IntoEl::into_el($item) ),+]) };
+    ($($item:expr),+ $(,)?) => { $crate::dsl::col($crate::__morf_children!($($item),+)) };
 }
 #[macro_export]
 macro_rules! row {
     () => { $crate::dsl::row(::core::iter::empty()) };
-    ($($item:expr),+ $(,)?) => { $crate::dsl::row(::std::vec![$( $crate::dsl::IntoEl::into_el($item) ),+]) };
+    ($($item:expr),+ $(,)?) => { $crate::dsl::row($crate::__morf_children!($($item),+)) };
 }
 #[macro_export]
 macro_rules! stack {
     () => { $crate::dsl::stack(::core::iter::empty()) };
-    ($($item:expr),+ $(,)?) => { $crate::dsl::stack(::std::vec![$( $crate::dsl::IntoEl::into_el($item) ),+]) };
+    ($($item:expr),+ $(,)?) => { $crate::dsl::stack($crate::__morf_children!($($item),+)) };
 }
 #[macro_export]
 macro_rules! grid {
     ($cols:expr $(;)?) => { $crate::dsl::grid($cols, ::core::iter::empty()) };
-    ($cols:expr; $($item:expr),+ $(,)?) => { $crate::dsl::grid($cols, ::std::vec![$( $crate::dsl::IntoEl::into_el($item) ),+]) };
+    ($cols:expr; $($item:expr),+ $(,)?) => { $crate::dsl::grid($cols, $crate::__morf_children!($($item),+)) };
 }
 #[macro_export]
 macro_rules! fits {
     () => { $crate::dsl::fits(::core::iter::empty()) };
-    ($($item:expr),+ $(,)?) => { $crate::dsl::fits(::std::vec![$( $crate::dsl::IntoEl::into_el($item) ),+]) };
+    ($($item:expr),+ $(,)?) => { $crate::dsl::fits($crate::__morf_children!($($item),+)) };
 }
 
 #[cfg(test)]

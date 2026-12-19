@@ -333,8 +333,7 @@ impl Default for ImageSlots {
 }
 
 impl ImageSlots {
-    /// Creates image slots for an atlas of `side` texels (8192 normally, or
-    /// the hardware's smaller limit when the full atlas cannot be registered).
+    /// Creates image slots for an atlas of `side` texels.
     #[must_use]
     pub fn new_side(side: u32) -> Self {
         let side = side.max(1);
@@ -344,6 +343,12 @@ impl ImageSlots {
             touched_gpu: Vec::new(),
             pinned_gpu: Vec::new(),
         }
+    }
+    /// Rebuild the CPU packing first. The device texture stays valid until
+    /// the full scene fits and registration of the new backing succeeds.
+    pub(crate) fn repack(&mut self, side: u32) {
+        self.reset();
+        self.atlas.side = side;
     }
     /// Side of the image atlas in texels.
     #[must_use] pub fn side(&self) -> u32 { self.atlas.side }

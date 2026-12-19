@@ -281,7 +281,10 @@ impl WlInputState {
         }
         unsafe {
             if let Some(rect) = self.ime.cursor_rect {
-                (self.marshal_flags)(self.text_input, 1, null(), 1, 0); // enable
+                // Enabling again resets the compositor's active preedit.
+                if !self.ime.enabled {
+                    (self.marshal_flags)(self.text_input, 1, null(), 1, 0); // enable
+                }
                 (self.marshal_flags)(
                     self.text_input,
                     6,
@@ -1007,10 +1010,35 @@ struct WlXdgState {
     bounds_logical: Option<(u32, u32)>,
     output_phys: Option<(u32, u32)>,
     output_scale: i32,
-    output_refresh_hz: f64,
+    entered_outputs: Vec<Ptr>,
     ext_bg_caps: u32,
     layer_configured: Option<(u32, u32)>,
 }
+
+// The compositor is bound at v4 or lower, where enter and leave are the
+// complete wl_surface listener. The window owns the state until surface teardown.
+#[repr(C)]
+struct SurfaceListener {
+    enter: unsafe extern "C" fn(Ptr, Ptr, Ptr),
+    leave: unsafe extern "C" fn(Ptr, Ptr, Ptr),
+}
+
+unsafe extern "C" fn surface_enter(data: Ptr, _: Ptr, output: Ptr) {
+    let state = unsafe { &mut *data.cast::<WlXdgState>() };
+    if !state.entered_outputs.contains(&output) {
+        state.entered_outputs.push(output);
+    }
+}
+
+unsafe extern "C" fn surface_leave(data: Ptr, _: Ptr, output: Ptr) {
+    let state = unsafe { &mut *data.cast::<WlXdgState>() };
+    state.entered_outputs.retain(|&id| id != output);
+}
+
+static SURFACE_LISTENER: SurfaceListener = SurfaceListener {
+    enter: surface_enter,
+    leave: surface_leave,
+};
 
 unsafe extern "C" fn xdg_wm_base_ping(data: Ptr, wm_base: Ptr, serial: u32) {
     if data.is_null() {
@@ -1108,9 +1136,6 @@ unsafe extern "C" fn wl_out_mode(data: Ptr, _: Ptr, flags: u32, w: i32, h: i32, 
             let hz = f64::from(refresh_mhz) / 1000.0;
             if hz.is_finite() && (20.0..=1000.0).contains(&hz) {
                 entry.refresh_hz = Some(hz);
-                if !entry.xdg_state.is_null() {
-                    unsafe { &mut *entry.xdg_state }.output_refresh_hz = hz;
-                }
             }
         }
         if !entry.xdg_state.is_null() {
@@ -1701,6 +1726,8 @@ pub(super) struct WaylandWindow {
     wants_write: bool,
     destroyed: bool,
     disconnect: unsafe extern "C" fn(Ptr),
+    roundtrip: unsafe extern "C" fn(Ptr) -> c_int,
+    roundtrip_queue: Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>,
     dispatch_pending: unsafe extern "C" fn(Ptr) -> c_int,
     prepare_read: unsafe extern "C" fn(Ptr) -> c_int,
     read_events: unsafe extern "C" fn(Ptr) -> c_int,
@@ -1966,7 +1993,7 @@ impl WaylandWindow {
                 bounds_logical: None,
                 output_phys: None,
                 output_scale: 1,
-                output_refresh_hz: 60.0,
+                entered_outputs: Vec::new(),
                 ext_bg_caps: 0,
                 layer_configured: None,
             })),
@@ -1987,6 +2014,8 @@ impl WaylandWindow {
             wants_write: false,
             destroyed: false,
             disconnect,
+            roundtrip,
+            roundtrip_queue,
             dispatch_pending,
             prepare_read,
             read_events,
@@ -2336,6 +2365,11 @@ impl WaylandWindow {
         }
         unsafe {
             (*win.xdg_state).surface = win.surface;
+            proxy_add_listener(
+                win.surface,
+                (&SURFACE_LISTENER as *const SurfaceListener).cast(),
+                win.xdg_state.cast(),
+            );
             (*win.xdg_state).compositor_ver = win.compositor_ver;
             (*win.xdg_state).input = win.input;
             (*win.xdg_state).scale = win.scale;
@@ -2931,12 +2965,21 @@ impl WaylandWindow {
         if self.xdg_state.is_null() {
             return 60.0;
         }
-        let hz = unsafe { (*self.xdg_state).output_refresh_hz };
-        if hz.is_finite() && (20.0..=1000.0).contains(&hz) {
-            hz
-        } else {
-            60.0
-        }
+        // wl_surface has membership but no global position. Pace a spanning
+        // window to the fastest active output, ignoring unrelated mode events.
+        let entered = unsafe { &(*self.xdg_state).entered_outputs };
+        self.outputs
+            .iter()
+            .filter_map(|&ptr| {
+                let output = unsafe { &*ptr };
+                if self.outputs.len() == 1 || entered.contains(&output.proxy) {
+                    output.refresh_hz
+                } else {
+                    None
+                }
+            })
+            .reduce(f64::max)
+            .unwrap_or(60.0)
     }
     pub(super) fn window_caps(&self) -> crate::WindowCaps {
         if self.is_nested || self.xdg_wm_base.is_null() {
@@ -3195,23 +3238,19 @@ impl WaylandWindow {
                 (self.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
             }
             self.flush_track();
-        } else {
-            let prev = 1 - (self.next_slot & 1);
-            if !self.slots[prev].buffer.is_null() {
-                unsafe {
-                    (self.marshal_flags)(
-                        self.surface,
-                        1,
-                        null(),
-                        self.compositor_ver,
-                        0,
-                        self.slots[prev].buffer,
-                        0i32,
-                        0i32,
-                    );
-                    (self.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
+        } else if !self.xdg_surface.is_null() || !self.layer_surface.is_null() {
+            // After unmapping, start a new configure handshake before the next
+            // paint. Never reattach a stale (possibly busy) software buffer.
+            // SAFETY: use the same live connection and queue as initial setup.
+            unsafe {
+                (self.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
+                if !self.queue.is_null()
+                    && let Some(sync) = self.roundtrip_queue
+                {
+                    sync(self.dpy, self.queue);
+                } else {
+                    (self.roundtrip)(self.dpy);
                 }
-                self.flush_track();
             }
         }
     }
