@@ -234,10 +234,49 @@ pub struct BlueprintHandle {
     pub active: bool,
 }
 
-/// Exhaustive 6-shape 2D drafting view model shared by rendering, hit-testing, and Oracle 10.
+/// Pure commodity drafting shape codes (`0..=18`) decoupling 2D elevation/section blueprints
+/// from the 6 base continuum topologies.
+pub const DRAFT_SHAPE_BELL: u8 = 0;
+pub const DRAFT_SHAPE_CYLINDER_BELL: u8 = 1;
+pub const DRAFT_SHAPE_HANDBELL: u8 = 2;
+pub const DRAFT_SHAPE_PRISM_BELL: u8 = 3;
+pub const DRAFT_SHAPE_TUBE: u8 = 4;
+pub const DRAFT_SHAPE_HEMISPHERE_BOWL: u8 = 5;
+pub const DRAFT_SHAPE_CYLINDER_BOWL: u8 = 6;
+pub const DRAFT_SHAPE_NESTED_BOWLS: u8 = 7;
+pub const DRAFT_SHAPE_GOBLET: u8 = 8;
+pub const DRAFT_SHAPE_GONG: u8 = 9;
+pub const DRAFT_SHAPE_CYMBAL: u8 = 10;
+pub const DRAFT_SHAPE_CROTALE: u8 = 11;
+pub const DRAFT_SHAPE_RECT_PLATE: u8 = 12;
+pub const DRAFT_SHAPE_L_SLAB: u8 = 13;
+pub const DRAFT_SHAPE_MALLET_BAR: u8 = 14;
+pub const DRAFT_SHAPE_TRIANGLE: u8 = 15;
+pub const DRAFT_SHAPE_JINGLE_CLUSTER: u8 = 16;
+pub const DRAFT_SHAPE_FACET_BELL: u8 = 17;
+pub const DRAFT_SHAPE_CRYSTAL_CLUSTER: u8 = 18;
+
+const fn default_draft_shape(topology: BlueprintTopology) -> u8 {
+    match topology {
+        BlueprintTopology::CastShell => DRAFT_SHAPE_BELL,
+        BlueprintTopology::BeamTube => DRAFT_SHAPE_TUBE,
+        BlueprintTopology::StemmedVessel => DRAFT_SHAPE_GOBLET,
+        BlueprintTopology::ShallowPlate => DRAFT_SHAPE_GONG,
+        BlueprintTopology::MindlinSlab => DRAFT_SHAPE_L_SLAB,
+        BlueprintTopology::CoupledCluster => DRAFT_SHAPE_CRYSTAL_CLUSTER,
+    }
+}
+
+/// Exhaustive 2D drafting view model shared by rendering, hit-testing, and contract tests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlueprintViewModel {
     pub topology: BlueprintTopology,
+    /// Decoupled commodity drafting shape code (`DRAFT_SHAPE_*`, `0..=18`).
+    pub geometry: u8,
+    /// Commodity mounting hardware code (`0..=7`).
+    pub mount_kind: u8,
+    /// Commodity shape variant flag (`0` default).
+    pub variant: u8,
     pub shape: BlueprintShape5D,
     pub axis_labels: [&'static str; 5],
     pub water_fill: f64,
@@ -266,6 +305,9 @@ impl BlueprintViewModel {
         let shape = shape.clamped();
         Self {
             topology,
+            geometry: default_draft_shape(topology),
+            mount_kind: 0,
+            variant: 0,
             shape,
             axis_labels: topology.axis_labels(),
             water_fill: 0.0,
@@ -372,6 +414,27 @@ impl BlueprintViewModel {
         self
     }
 
+    #[must_use]
+    pub fn with_geometry(mut self, geometry: u8, mount_kind: u8, variant: u8) -> Self {
+        self.geometry = geometry.min(DRAFT_SHAPE_CRYSTAL_CLUSTER);
+        self.mount_kind = mount_kind;
+        self.variant = variant;
+        self
+    }
+
+    /// Whether this drafting shape uses the axisymmetric cast-bell meridian & caliper layout.
+    #[inline]
+    #[must_use]
+    pub const fn uses_cast_meridian(&self) -> bool {
+        matches!(
+            self.geometry,
+            DRAFT_SHAPE_BELL
+                | DRAFT_SHAPE_CYLINDER_BELL
+                | DRAFT_SHAPE_HANDBELL
+                | DRAFT_SHAPE_FACET_BELL
+        )
+    }
+
     /// Returns all 7 interactive 2D handles (5 `Shape5D` axes + `StrikeHeight` + `StrikeAngle`)
     /// projected into screen coordinates inside `r`.
     #[must_use]
@@ -384,6 +447,27 @@ impl BlueprintViewModel {
             label,
             active: self.active_hit == Some(hit),
         };
+
+        let horizontal_shape = matches!(
+            self.geometry,
+            DRAFT_SHAPE_NESTED_BOWLS
+                | DRAFT_SHAPE_CYMBAL
+                | DRAFT_SHAPE_CROTALE
+                | DRAFT_SHAPE_MALLET_BAR
+                | DRAFT_SHAPE_TRIANGLE
+        );
+        if !self.uses_cast_meridian()
+            && !matches!(
+                self.geometry,
+                DRAFT_SHAPE_TUBE
+                    | DRAFT_SHAPE_GOBLET
+                    | DRAFT_SHAPE_GONG
+                    | DRAFT_SHAPE_L_SLAB
+                    | DRAFT_SHAPE_CRYSTAL_CLUSTER
+            )
+        {
+            return self.archetype_handles(bed, labels, horizontal_shape);
+        }
 
         match self.topology {
             BlueprintTopology::CastShell => {
@@ -709,7 +793,7 @@ impl BlueprintViewModel {
         if !pt.x.is_finite() || !pt.y.is_finite() {
             return BlueprintSectionHit::None;
         }
-        if self.topology == BlueprintTopology::CastShell {
+        if self.uses_cast_meridian() {
             let cs = self.caliper_state(false, false);
             return match hit_zone(r, pt, &cs) {
                 CaliperZone::OuterLip => BlueprintSectionHit::OuterScale,
@@ -742,17 +826,28 @@ impl BlueprintViewModel {
     ) -> f64 {
         let dx = f64::from(cur_pt.x - start_pt.x);
         let dy = f64::from(start_pt.y - cur_pt.y);
+        let is_horiz = matches!(
+            self.geometry,
+            DRAFT_SHAPE_NESTED_BOWLS
+                | DRAFT_SHAPE_CYMBAL
+                | DRAFT_SHAPE_CROTALE
+                | DRAFT_SHAPE_MALLET_BAR
+                | DRAFT_SHAPE_TRIANGLE
+        );
         match hit {
             BlueprintHit::StrikeHeight => {
-                if self.topology == BlueprintTopology::CastShell {
+                if self.uses_cast_meridian() {
                     strike_xi_from_point(r, cur_pt, &self.bell_samples)
+                } else if is_horiz {
+                    let bed = inset_bed(r);
+                    f64::from((cur_pt.x - bed.x) / bed.w.max(1.0)).clamp(0.02, 0.85)
                 } else {
                     let bed = inset_bed(r);
                     (1.0 - f64::from((cur_pt.y - bed.y) / bed.h.max(1.0))).clamp(0.02, 0.85)
                 }
             }
             BlueprintHit::StrikeAngle => {
-                if self.topology == BlueprintTopology::CastShell {
+                if self.uses_cast_meridian() {
                     let mer = self.cast_shell_meridian_state(&[]);
                     strike_angle_from_point(r, cur_pt, &mer)
                 } else {
@@ -760,7 +855,7 @@ impl BlueprintViewModel {
                 }
             }
             BlueprintHit::Axis(BlueprintAxis::Scale) => {
-                let delta = if self.topology == BlueprintTopology::BeamTube {
+                let delta = if self.geometry == DRAFT_SHAPE_TUBE {
                     dy * 0.010
                 } else {
                     dx * 0.010
@@ -809,77 +904,107 @@ impl BlueprintViewModel {
         let bed = inset_bed(r);
         let handles = self.handles(r);
 
-        match self.topology {
-            BlueprintTopology::CastShell => {
-                let lay = MeridianLayout::compute(r, &self.bell_samples);
-                let s0 = sample_at_xi(&self.bell_samples, 0.0);
-                let s1 = sample_at_xi(&self.bell_samples, 0.14);
-                let s2 = sample_at_xi(&self.bell_samples, 0.50);
-                let s3 = sample_at_xi(&self.bell_samples, 0.78);
-                let s4 = sample_at_xi(&self.bell_samples, 1.0);
-                let knots = [
-                    KnotHandle {
-                        xi: 0.0,
-                        r_out: s0.r_out,
-                        z: s0.z,
-                        active: self.active_hit == Some(BlueprintHit::Axis(BlueprintAxis::Scale)),
-                    },
-                    KnotHandle {
-                        xi: 0.14,
-                        r_out: s1.r_out,
-                        z: s1.z,
-                        active: self.active_hit == Some(BlueprintHit::Axis(BlueprintAxis::Profile)),
-                    },
-                    KnotHandle {
-                        xi: 0.50,
-                        r_out: s2.r_out,
-                        z: s2.z,
-                        active: self.active_hit == Some(BlueprintHit::Axis(BlueprintAxis::Profile)),
-                    },
-                    KnotHandle {
-                        xi: 0.78,
-                        r_out: s3.r_out,
-                        z: s3.z,
-                        active: self.active_hit
-                            == Some(BlueprintHit::Axis(BlueprintAxis::ArchBoss)),
-                    },
-                    KnotHandle {
-                        xi: 1.0,
-                        r_out: s4.r_out,
-                        z: s4.z,
-                        active: self.active_hit
-                            == Some(BlueprintHit::Axis(BlueprintAxis::ArchBoss)),
-                    },
-                ];
-                let mer = self.cast_shell_meridian_state(&knots);
-                let mut ops = draw_meridian_with_palette(r, &mer, pal);
-                // Overlay wall-ratio & asymmetry handles cleanly so all 5 axes are visible & live.
-                let _ = lay;
-                for h in &handles {
-                    if matches!(
-                        h.hit,
-                        BlueprintHit::Axis(BlueprintAxis::WallRatio | BlueprintAxis::Asymmetry)
-                    ) {
-                        draw_handle_marker(&mut ops, h.pos, h.active, pal, true);
+        match self.geometry {
+            DRAFT_SHAPE_PRISM_BELL => self.draw_prism_bell_elevation(bed, pal, &handles, draw_bed),
+            DRAFT_SHAPE_HEMISPHERE_BOWL | DRAFT_SHAPE_CYLINDER_BOWL => self
+                .draw_singing_bowl_elevation(
+                    bed,
+                    pal,
+                    &handles,
+                    draw_bed,
+                    self.geometry == DRAFT_SHAPE_CYLINDER_BOWL,
+                ),
+            DRAFT_SHAPE_NESTED_BOWLS => {
+                self.draw_nested_bowls_elevation(bed, pal, &handles, draw_bed)
+            }
+            DRAFT_SHAPE_CYMBAL | DRAFT_SHAPE_CROTALE => self.draw_cymbal_crotale_elevation(
+                bed,
+                pal,
+                &handles,
+                draw_bed,
+                self.geometry == DRAFT_SHAPE_CROTALE,
+            ),
+            DRAFT_SHAPE_RECT_PLATE => self.draw_rect_plate_elevation(bed, pal, &handles, draw_bed),
+            DRAFT_SHAPE_MALLET_BAR => self.draw_mallet_bar_elevation(bed, pal, &handles, draw_bed),
+            DRAFT_SHAPE_TRIANGLE => self.draw_triangle_elevation(bed, pal, &handles, draw_bed),
+            DRAFT_SHAPE_JINGLE_CLUSTER => {
+                self.draw_jingle_cluster_elevation(bed, pal, &handles, draw_bed)
+            }
+            _ => match self.topology {
+                BlueprintTopology::CastShell => {
+                    let lay = MeridianLayout::compute(r, &self.bell_samples);
+                    let s0 = sample_at_xi(&self.bell_samples, 0.0);
+                    let s1 = sample_at_xi(&self.bell_samples, 0.14);
+                    let s2 = sample_at_xi(&self.bell_samples, 0.50);
+                    let s3 = sample_at_xi(&self.bell_samples, 0.78);
+                    let s4 = sample_at_xi(&self.bell_samples, 1.0);
+                    let knots = [
+                        KnotHandle {
+                            xi: 0.0,
+                            r_out: s0.r_out,
+                            z: s0.z,
+                            active: self.active_hit
+                                == Some(BlueprintHit::Axis(BlueprintAxis::Scale)),
+                        },
+                        KnotHandle {
+                            xi: 0.14,
+                            r_out: s1.r_out,
+                            z: s1.z,
+                            active: self.active_hit
+                                == Some(BlueprintHit::Axis(BlueprintAxis::Profile)),
+                        },
+                        KnotHandle {
+                            xi: 0.50,
+                            r_out: s2.r_out,
+                            z: s2.z,
+                            active: self.active_hit
+                                == Some(BlueprintHit::Axis(BlueprintAxis::Profile)),
+                        },
+                        KnotHandle {
+                            xi: 0.78,
+                            r_out: s3.r_out,
+                            z: s3.z,
+                            active: self.active_hit
+                                == Some(BlueprintHit::Axis(BlueprintAxis::ArchBoss)),
+                        },
+                        KnotHandle {
+                            xi: 1.0,
+                            r_out: s4.r_out,
+                            z: s4.z,
+                            active: self.active_hit
+                                == Some(BlueprintHit::Axis(BlueprintAxis::ArchBoss)),
+                        },
+                    ];
+                    let mer = self.cast_shell_meridian_state(&knots);
+                    let mut ops = draw_meridian_with_palette(r, &mer, pal);
+                    // Overlay wall-ratio & asymmetry handles cleanly so all 5 axes are visible & live.
+                    let _ = lay;
+                    for h in &handles {
+                        if matches!(
+                            h.hit,
+                            BlueprintHit::Axis(BlueprintAxis::WallRatio | BlueprintAxis::Asymmetry)
+                        ) {
+                            draw_handle_marker(&mut ops, h.pos, h.active, pal, true);
+                        }
                     }
+                    ops
                 }
-                ops
-            }
-            BlueprintTopology::BeamTube => {
-                self.draw_beam_tube_elevation(bed, pal, &handles, draw_bed)
-            }
-            BlueprintTopology::StemmedVessel => {
-                self.draw_stemmed_vessel_elevation(bed, pal, &handles, draw_bed)
-            }
-            BlueprintTopology::ShallowPlate => {
-                self.draw_shallow_plate_elevation(bed, pal, &handles, draw_bed)
-            }
-            BlueprintTopology::MindlinSlab => {
-                self.draw_mindlin_slab_elevation(bed, pal, &handles, draw_bed)
-            }
-            BlueprintTopology::CoupledCluster => {
-                self.draw_coupled_cluster_elevation(bed, pal, &handles, draw_bed)
-            }
+                BlueprintTopology::BeamTube => {
+                    self.draw_beam_tube_elevation(bed, pal, &handles, draw_bed)
+                }
+                BlueprintTopology::StemmedVessel => {
+                    self.draw_stemmed_vessel_elevation(bed, pal, &handles, draw_bed)
+                }
+                BlueprintTopology::ShallowPlate => {
+                    self.draw_shallow_plate_elevation(bed, pal, &handles, draw_bed)
+                }
+                BlueprintTopology::MindlinSlab => {
+                    self.draw_mindlin_slab_elevation(bed, pal, &handles, draw_bed)
+                }
+                BlueprintTopology::CoupledCluster => {
+                    self.draw_coupled_cluster_elevation(bed, pal, &handles, draw_bed)
+                }
+            },
         }
     }
 
@@ -918,7 +1043,7 @@ impl BlueprintViewModel {
         hover: BlueprintSectionHit,
         draw_bed: bool,
     ) -> Vec<Draw> {
-        if self.topology == BlueprintTopology::CastShell {
+        if self.uses_cast_meridian() {
             let cs = self.caliper_state(
                 hover == BlueprintSectionHit::OuterScale,
                 hover == BlueprintSectionHit::InnerWall,
@@ -963,52 +1088,61 @@ impl BlueprintViewModel {
             dashed(weight::HAIR, &[4.0, 3.0]),
         ));
 
-        match self.topology {
-            BlueprintTopology::CastShell => unreachable!(),
-            BlueprintTopology::BeamTube => {
-                // Annular bore/wall cross-section + twist indicator
-                let rx = outer_r * (1.0 + 0.14 * self.shape.asymmetry as f32);
-                let ry = outer_r * (1.0 - 0.10 * self.shape.asymmetry as f32);
-                let bore_scale = (0.68 - 0.38 * self.shape.profile as f32).clamp(0.18, 0.86);
-                let brx = (rx - wall_px).max(3.0) * bore_scale;
-                let bry = (ry - wall_px).max(3.0) * bore_scale;
-
-                let mut annulus = Path::new();
-                append_ellipse(&mut annulus, cx, cy, rx, ry, 40);
-                append_ellipse(&mut annulus, cx, cy, brx, bry, 32);
-                let outer = ellipse_path(cx, cy, rx, ry, 40);
-                let inner = ellipse_path(cx, cy, brx, bry, 32);
-                ops.push(Draw::fill_even_odd(annulus, paint(mat_fill)));
+        match self.geometry {
+            DRAFT_SHAPE_PRISM_BELL => {
+                // Rounded-rectangular hollow mouth plan view (even-odd hole!)
+                let rw = outer_r * (1.02 + 0.14 * self.shape.profile as f32).clamp(0.75, 1.18);
+                let rh = outer_r * (0.56 - 0.14 * self.shape.asymmetry as f32).clamp(0.32, 0.72);
+                let tw = (wall_px * 0.75).clamp(3.0, rh * 0.45);
+                let outer = rounded_rect_path(cx, cy, rw, rh, (rh * 0.28).max(4.0));
+                let inner = rounded_rect_path(
+                    cx,
+                    cy,
+                    (rw - tw).max(4.0),
+                    (rh - tw).max(3.0),
+                    ((rh - tw) * 0.25).max(2.0),
+                );
+                let mut wall_ring = Path::new();
+                append_rounded_rect(&mut wall_ring, cx, cy, rw, rh, (rh * 0.28).max(4.0));
+                append_rounded_rect(
+                    &mut wall_ring,
+                    cx,
+                    cy,
+                    (rw - tw).max(4.0),
+                    (rh - tw).max(3.0),
+                    ((rh - tw) * 0.25).max(2.0),
+                );
+                ops.push(Draw::fill_even_odd(wall_ring, paint(mat_fill)));
                 ops.push(Draw::stroke(outer, paint(out_c), stroke(weight::LINE)));
                 ops.push(Draw::stroke(inner, paint(in_c), stroke(weight::LINE)));
-
-                // Twist reference diameter
-                let tw = self.shape.asymmetry as f32 * 0.85;
-                let (st, ct) = tw.sin_cos();
-                ops.push(Draw::stroke(
-                    segment(
-                        Point::new(cx - rx * ct, cy - rx * st),
-                        Point::new(cx + rx * ct, cy + rx * st),
-                    ),
-                    paint(pal.brass()),
-                    dashed(weight::HAIR, &[3.0, 3.0]),
-                ));
+                // Side seam weld ticks
+                for sx in [-1.0_f32, 1.0] {
+                    ops.push(Draw::stroke(
+                        segment(
+                            Point::new(cx + sx * rw, cy - 4.0),
+                            Point::new(cx + sx * (rw + 5.0), cy + 4.0),
+                        ),
+                        paint(pal.brass()),
+                        stroke(weight::LINE),
+                    ));
+                }
             }
-            BlueprintTopology::StemmedVessel => {
-                // Top-down crystal rim caliper with ovality + live water surface disc
-                let rx = outer_r * (1.0 + 0.16 * self.shape.asymmetry as f32);
-                let ry = outer_r * (1.0 - 0.16 * self.shape.asymmetry as f32);
-                let in_rx = (rx - wall_px * 0.7).max(4.0);
-                let in_ry = (ry - wall_px * 0.7).max(4.0);
-                let mut rim_wall = Path::new();
-                append_ellipse(&mut rim_wall, cx, cy, rx, ry, 44);
-                append_ellipse(&mut rim_wall, cx, cy, in_rx, in_ry, 44);
+            DRAFT_SHAPE_HEMISPHERE_BOWL | DRAFT_SHAPE_CYLINDER_BOWL => {
+                // Upright thick-walled singing bowl rim plan + cushion ring + optional water disc
+                let rx = outer_r * (1.0 + 0.12 * self.shape.asymmetry as f32);
+                let ry = outer_r * (1.0 - 0.12 * self.shape.asymmetry as f32);
+                let tw = (wall_px * 1.15).clamp(4.0, outer_r * 0.36);
+                let in_rx = (rx - tw).max(5.0);
+                let in_ry = (ry - tw).max(5.0);
+                let mut ring = Path::new();
+                append_ellipse(&mut ring, cx, cy, rx, ry, 44);
+                append_ellipse(&mut ring, cx, cy, in_rx, in_ry, 40);
                 let outer = ellipse_path(cx, cy, rx, ry, 44);
-                let inner = ellipse_path(cx, cy, in_rx, in_ry, 44);
-                ops.push(Draw::fill_even_odd(rim_wall, paint(mat_fill)));
+                let inner = ellipse_path(cx, cy, in_rx, in_ry, 40);
+                ops.push(Draw::fill_even_odd(ring, paint(mat_fill)));
                 if self.water_fill > 0.02 {
-                    let wf = (0.30 + 0.65 * self.water_fill as f32).clamp(0.25, 0.94);
-                    let wdisc = ellipse_path(cx, cy, (rx - wall_px) * wf, (ry - wall_px) * wf, 36);
+                    let wf = (0.35 + 0.60 * self.water_fill as f32).clamp(0.30, 0.94);
+                    let wdisc = ellipse_path(cx, cy, in_rx * wf, in_ry * wf, 36);
                     ops.push(Draw::fill(wdisc.clone(), paint(pal.blueprint_alpha(0.28))));
                     ops.push(Draw::stroke(
                         wdisc,
@@ -1016,133 +1150,331 @@ impl BlueprintViewModel {
                         dashed(weight::HAIR, &[4.0, 2.0]),
                     ));
                 }
-                // Stem center circle
-                let stem_r = (outer_r * (0.14 + 0.08 * self.shape.arch_boss as f32))
-                    .clamp(3.0, outer_r * 0.30);
-                let mut sp = Path::new();
-                sp.circle(Point::new(cx, cy), stem_r);
-                ops.push(Draw::stroke(sp, paint(pal.ink_dim()), stroke(weight::HAIR)));
+                let cush = ellipse_path(cx, cy, outer_r * 0.58, outer_r * 0.58, 32);
+                ops.push(Draw::stroke(
+                    cush,
+                    paint(pal.ink_dim()),
+                    dashed(weight::HAIR, &[3.0, 3.0]),
+                ));
                 ops.push(Draw::stroke(outer, paint(out_c), stroke(weight::LINE)));
-                ops.push(Draw::stroke(inner, paint(in_c), stroke(weight::HAIR)));
+                ops.push(Draw::stroke(inner, paint(in_c), stroke(weight::LINE)));
             }
-            BlueprintTopology::ShallowPlate => {
-                // Twin suspension cord holes (shifted by asymmetry; punched cleanly via EvenOdd)
-                let cord_dx = outer_r * (0.28 + 0.14 * self.shape.asymmetry as f32);
-                let cord_y = cy - outer_r * 0.78;
-                let mut disc_fill = Path::new();
-                disc_fill.circle(Point::new(cx, cy), outer_r);
-                for sgn in [-1.0_f32, 1.0] {
-                    disc_fill.circle(Point::new(cx + sgn * cord_dx, cord_y), 3.0);
+            DRAFT_SHAPE_NESTED_BOWLS => {
+                // Concentric 7-ring nested glass bowls plan view + central spindle circle
+                for i in 0..7 {
+                    let frac = 1.0 - (i as f32 / 6.0) * 0.66;
+                    let rr = outer_r * frac;
+                    let p = ellipse_path(cx, cy, rr, rr, 36);
+                    if i == 0 {
+                        ops.push(Draw::fill(p.clone(), paint(mat_fill)));
+                        ops.push(Draw::stroke(p, paint(out_c), stroke(weight::LINE)));
+                    } else if i == 6 {
+                        ops.push(Draw::stroke(p, paint(in_c), stroke(weight::LINE)));
+                    } else {
+                        ops.push(Draw::stroke(
+                            p,
+                            paint(pal.blueprint()),
+                            stroke(weight::HAIR),
+                        ));
+                    }
                 }
-                let mut disc = Path::new();
-                disc.circle(Point::new(cx, cy), outer_r);
-                ops.push(Draw::fill_even_odd(disc_fill, paint(mat_fill)));
-                ops.push(Draw::stroke(disc, paint(out_c), stroke(weight::BOLD)));
-
-                // Radial taper ring
-                let taper_r = outer_r * (0.72 + 0.12 * self.shape.profile as f32).clamp(0.45, 0.90);
-                let mut tr = Path::new();
-                tr.circle(Point::new(cx, cy), taper_r);
-                ops.push(Draw::stroke(tr, paint(in_c), stroke(weight::HAIR)));
-
-                // Boss dome circle (grows with arch_boss)
-                let boss_r = outer_r
-                    * (0.16 + 0.22 * ((self.shape.arch_boss as f32 + 1.0) * 0.5)).clamp(0.10, 0.42);
-                let mut br = Path::new();
-                br.circle(Point::new(cx, cy), boss_r);
-                ops.push(Draw::fill(br.clone(), paint(pal.brass_alpha(0.22))));
-                ops.push(Draw::stroke(br, paint(pal.brass()), stroke(weight::LINE)));
-
-                // Nodal ring
-                if self.show_nodes {
-                    let mut nr = Path::new();
-                    nr.circle(Point::new(cx, cy), outer_r * 0.62);
+                let mut sp = Path::new();
+                sp.circle(Point::new(cx, cy), (outer_r * 0.12).max(3.5));
+                ops.push(Draw::fill(sp.clone(), paint(pal.brass_alpha(0.45))));
+                ops.push(Draw::stroke(sp, paint(pal.brass()), stroke(weight::LINE)));
+            }
+            DRAFT_SHAPE_CYMBAL | DRAFT_SHAPE_CROTALE => {
+                // Horizontal concentric lathe-ring disc plan view + central dome + felt/wingnut
+                let is_crotale = self.geometry == DRAFT_SHAPE_CROTALE;
+                let rx = outer_r * (1.0 + 0.08 * self.shape.asymmetry as f32);
+                let ry = outer_r * (1.0 - 0.08 * self.shape.asymmetry as f32);
+                let disc = ellipse_path(cx, cy, rx, ry, 48);
+                ops.push(Draw::fill(disc.clone(), paint(mat_fill)));
+                for frac in [0.80_f32, 0.62] {
+                    let lr = ellipse_path(cx, cy, rx * frac, ry * frac, 36);
                     ops.push(Draw::stroke(
-                        nr,
-                        paint(pal.blueprint()),
-                        dashed(weight::HAIR, &[5.0, 3.0]),
+                        lr,
+                        paint(pal.rule()),
+                        dashed(weight::HAIR, &[3.0, 3.0]),
                     ));
                 }
-
-                for sgn in [-1.0_f32, 1.0] {
-                    let mut h = Path::new();
-                    h.circle(Point::new(cx + sgn * cord_dx, cord_y), 3.0);
-                    ops.push(Draw::stroke(h, paint(pal.ink()), stroke(weight::HAIR)));
-                }
-            }
-            BlueprintTopology::MindlinSlab => {
-                // Bevelled thickness cross-section caliper of the Bianqing L-slab
-                let half_len = outer_r * 0.96;
-                let half_t = (wall_px * 0.85).clamp(5.0, bed.h * 0.24);
-                let taper = (self.shape.asymmetry as f32 * 0.35).clamp(0.0, 0.45);
-                let bevel =
-                    (half_t * (0.28 + 0.14 * self.shape.profile as f32)).clamp(2.0, half_t * 0.65);
-
-                let pts = [
-                    Point::new(cx - half_len, cy - half_t * (1.0 - taper) + bevel),
-                    Point::new(cx - half_len + bevel, cy - half_t * (1.0 - taper)),
-                    Point::new(cx + half_len - bevel, cy - half_t),
-                    Point::new(cx + half_len, cy - half_t + bevel),
-                    Point::new(cx + half_len, cy + half_t - bevel),
-                    Point::new(cx + half_len - bevel, cy + half_t),
-                    Point::new(cx - half_len + bevel, cy + half_t * (1.0 - taper)),
-                    Point::new(cx - half_len, cy + half_t * (1.0 - taper) - bevel),
-                ];
-                let poly = polygon_path(&pts);
-                ops.push(Draw::fill(poly.clone(), paint(mat_fill)));
-                ops.push(Draw::stroke(poly, paint(out_c), stroke(weight::LINE)));
-
-                // Dimension witness arrows for thickness
-                let dim_x = cx + half_len * 0.55;
+                let cup_f = if is_crotale { 0.42 } else { 0.26 };
+                let cup = ellipse_path(cx, cy, rx * cup_f, ry * cup_f, 32);
+                ops.push(Draw::stroke(cup, paint(in_c), stroke(weight::LINE)));
+                ops.push(Draw::stroke(disc, paint(out_c), stroke(weight::LINE)));
+                // Felt washer + wingnut cross
+                let mut fw = Path::new();
+                fw.circle(Point::new(cx, cy), (outer_r * 0.11).max(3.0));
+                ops.push(Draw::stroke(fw, paint(pal.brass()), stroke(weight::LINE)));
                 ops.push(Draw::stroke(
-                    segment(
-                        Point::new(dim_x, cy - half_t),
-                        Point::new(dim_x, cy + half_t),
-                    ),
-                    paint(in_c),
-                    stroke(weight::LINE),
+                    segment(Point::new(cx - 7.0, cy), Point::new(cx + 7.0, cy)),
+                    paint(pal.brass()),
+                    stroke(weight::BOLD),
                 ));
             }
-            BlueprintTopology::CoupledCluster => {
-                // Top-down crystal cluster plan view: polygonal mineral matrix + radial prism footprints
-                let base_r = outer_r * 0.98;
-                let sides = 7usize;
-                let base_pts: Vec<Point> = (0..sides)
-                    .map(|i| {
-                        let a = i as f32 * (TAU as f32) / sides as f32 + 0.2;
-                        let wob = 1.0
-                            + 0.10 * ((i as f32 * 2.3 + self.shape.asymmetry as f32 * 4.0).sin());
-                        Point::new(
-                            cx + base_r * wob * a.cos(),
-                            cy + base_r * wob * a.sin() * 0.88,
-                        )
-                    })
-                    .collect();
-                let bp = polygon_path(&base_pts);
-                ops.push(Draw::fill(bp.clone(), paint(mat_fill)));
-                ops.push(Draw::stroke(bp, paint(out_c), stroke(weight::LINE)));
-
-                let n = self.prisms.len().clamp(1, 12);
-                for (i, pr) in self.prisms.iter().take(n).enumerate() {
-                    let ang = (i as f32 / n as f32) * (TAU as f32) + pr.tilt_rad as f32 * 0.6;
-                    let dist = base_r * (0.20 + 0.44 * (pr.pan.abs() as f32).clamp(0.15, 1.0));
-                    let px = cx + dist * ang.cos();
-                    let py = cy + dist * ang.sin() * 0.88;
-                    let hr = (outer_r
-                        * (0.14 + 0.16 * pr.radius_norm as f32)
-                        * (0.7 + 0.3 * self.shape.wall_ratio as f32))
-                        .clamp(3.5, 14.0);
-                    let hex: Vec<Point> = (0..6)
-                        .map(|k| {
-                            let ha = ang + k as f32 * (PI as f32 / 3.0);
-                            Point::new(px + hr * ha.cos(), py + hr * ha.sin())
-                        })
-                        .collect();
-                    let hp = polygon_path(&hex);
-                    ops.push(Draw::fill(hp.clone(), paint(pal.blueprint_alpha(0.26))));
-                    ops.push(Draw::stroke(hp, paint(in_c), stroke(weight::HAIR)));
+            DRAFT_SHAPE_RECT_PLATE => {
+                // Bevelled rectangular plate thickness cross-section
+                let hw = outer_r * (0.95 + 0.14 * self.shape.profile as f32).clamp(0.72, 1.12);
+                let ht = (wall_px * 0.95).clamp(4.0, outer_r * 0.36);
+                let plate = rounded_rect_path(cx, cy, hw, ht, 3.0);
+                ops.push(Draw::fill(plate.clone(), paint(mat_fill)));
+                ops.push(Draw::stroke(plate, paint(out_c), stroke(weight::LINE)));
+                ops.push(Draw::stroke(
+                    segment(
+                        Point::new(cx - hw * 0.52, cy - ht - 6.0),
+                        Point::new(cx - hw * 0.52, cy + ht + 6.0),
+                    ),
+                    paint(in_c),
+                    dashed(weight::HAIR, &[3.0, 2.0]),
+                ));
+                ops.push(Draw::stroke(
+                    segment(
+                        Point::new(cx + hw * 0.52, cy - ht - 6.0),
+                        Point::new(cx + hw * 0.52, cy + ht + 6.0),
+                    ),
+                    paint(in_c),
+                    dashed(weight::HAIR, &[3.0, 2.0]),
+                ));
+            }
+            DRAFT_SHAPE_MALLET_BAR => {
+                // Rectangular mallet bar cross-section + dashed parabolic underside arch depth line
+                let bw = outer_r * (0.96 - 0.12 * self.shape.asymmetry as f32).clamp(0.68, 1.08);
+                let bt = (wall_px * 1.15).clamp(5.0, outer_r * 0.44);
+                let bar = rounded_rect_path(cx, cy, bw, bt, 3.5);
+                ops.push(Draw::fill(bar.clone(), paint(mat_fill)));
+                ops.push(Draw::stroke(bar, paint(out_c), stroke(weight::LINE)));
+                let u_arch = (0.5 * (self.shape.arch_boss as f32 + 1.0)).clamp(0.0, 1.0);
+                if u_arch > 0.05 {
+                    let arch_y = cy + bt - u_arch * bt * 1.05;
+                    ops.push(Draw::stroke(
+                        segment(
+                            Point::new(cx - bw + 3.0, arch_y),
+                            Point::new(cx + bw - 3.0, arch_y),
+                        ),
+                        paint(in_c),
+                        dashed(weight::LINE, &[4.0, 2.0]),
+                    ));
                 }
             }
+            DRAFT_SHAPE_TRIANGLE => {
+                // Solid round steel rod section + open-corner acoustic gap callout
+                let r_rod = (wall_px * 0.90).clamp(5.0, outer_r * 0.42);
+                let mut rod = Path::new();
+                rod.circle(Point::new(cx, cy), r_rod);
+                ops.push(Draw::fill(rod.clone(), paint(mat_fill)));
+                ops.push(Draw::stroke(rod, paint(out_c), stroke(weight::BOLD)));
+                let ring = ellipse_path(cx, cy, outer_r * 0.85, outer_r * 0.85, 32);
+                ops.push(Draw::stroke(
+                    ring,
+                    paint(in_c),
+                    dashed(weight::HAIR, &[5.0, 4.0]),
+                ));
+            }
+            DRAFT_SHAPE_JINGLE_CLUSTER => {
+                // 5-fold radial jingle bell plan ring around central leather cuff
+                let mut cuff = Path::new();
+                cuff.circle(Point::new(cx, cy), (outer_r * 0.42).max(5.0));
+                ops.push(Draw::fill(cuff.clone(), paint(pal.brass_alpha(0.24))));
+                ops.push(Draw::stroke(cuff, paint(in_c), stroke(weight::LINE)));
+                let jr = (outer_r * 0.24 * (0.82 + 0.18 * self.shape.wall_ratio as f32))
+                    .clamp(4.0, outer_r * 0.32);
+                let ring_r = outer_r * 0.72;
+                for i in 0..5 {
+                    let a = (i as f32 / 5.0) * std::f32::consts::TAU
+                        + self.shape.asymmetry as f32 * 0.25;
+                    let bx = cx + ring_r * a.cos();
+                    let by = cy + ring_r * a.sin();
+                    let mut jb = Path::new();
+                    jb.circle(Point::new(bx, by), jr);
+                    ops.push(Draw::fill(jb.clone(), paint(mat_fill)));
+                    ops.push(Draw::stroke(jb, paint(out_c), stroke(weight::LINE)));
+                }
+            }
+            _ => match self.topology {
+                BlueprintTopology::CastShell => unreachable!(),
+                BlueprintTopology::BeamTube => {
+                    // Annular bore/wall cross-section + twist indicator
+                    let rx = outer_r * (1.0 + 0.14 * self.shape.asymmetry as f32);
+                    let ry = outer_r * (1.0 - 0.10 * self.shape.asymmetry as f32);
+                    let bore_scale = (0.68 - 0.38 * self.shape.profile as f32).clamp(0.18, 0.86);
+                    let brx = (rx - wall_px).max(3.0) * bore_scale;
+                    let bry = (ry - wall_px).max(3.0) * bore_scale;
+
+                    let mut annulus = Path::new();
+                    append_ellipse(&mut annulus, cx, cy, rx, ry, 40);
+                    append_ellipse(&mut annulus, cx, cy, brx, bry, 32);
+                    let outer = ellipse_path(cx, cy, rx, ry, 40);
+                    let inner = ellipse_path(cx, cy, brx, bry, 32);
+                    ops.push(Draw::fill_even_odd(annulus, paint(mat_fill)));
+                    ops.push(Draw::stroke(outer, paint(out_c), stroke(weight::LINE)));
+                    ops.push(Draw::stroke(inner, paint(in_c), stroke(weight::LINE)));
+
+                    // Twist reference diameter
+                    let tw = self.shape.asymmetry as f32 * 0.85;
+                    let (st, ct) = tw.sin_cos();
+                    ops.push(Draw::stroke(
+                        segment(
+                            Point::new(cx - rx * ct, cy - rx * st),
+                            Point::new(cx + rx * ct, cy + rx * st),
+                        ),
+                        paint(pal.brass()),
+                        dashed(weight::HAIR, &[3.0, 3.0]),
+                    ));
+                }
+                BlueprintTopology::StemmedVessel => {
+                    // Top-down crystal rim caliper with ovality + live water surface disc
+                    let rx = outer_r * (1.0 + 0.16 * self.shape.asymmetry as f32);
+                    let ry = outer_r * (1.0 - 0.16 * self.shape.asymmetry as f32);
+                    let in_rx = (rx - wall_px * 0.7).max(4.0);
+                    let in_ry = (ry - wall_px * 0.7).max(4.0);
+                    let mut rim_wall = Path::new();
+                    append_ellipse(&mut rim_wall, cx, cy, rx, ry, 44);
+                    append_ellipse(&mut rim_wall, cx, cy, in_rx, in_ry, 44);
+                    let outer = ellipse_path(cx, cy, rx, ry, 44);
+                    let inner = ellipse_path(cx, cy, in_rx, in_ry, 44);
+                    ops.push(Draw::fill_even_odd(rim_wall, paint(mat_fill)));
+                    if self.water_fill > 0.02 {
+                        let wf = (0.30 + 0.65 * self.water_fill as f32).clamp(0.25, 0.94);
+                        let wdisc =
+                            ellipse_path(cx, cy, (rx - wall_px) * wf, (ry - wall_px) * wf, 36);
+                        ops.push(Draw::fill(wdisc.clone(), paint(pal.blueprint_alpha(0.28))));
+                        ops.push(Draw::stroke(
+                            wdisc,
+                            paint(pal.blueprint()),
+                            dashed(weight::HAIR, &[4.0, 2.0]),
+                        ));
+                    }
+                    // Stem center circle
+                    let stem_r = (outer_r * (0.14 + 0.08 * self.shape.arch_boss as f32))
+                        .clamp(3.0, outer_r * 0.30);
+                    let mut sp = Path::new();
+                    sp.circle(Point::new(cx, cy), stem_r);
+                    ops.push(Draw::stroke(sp, paint(pal.ink_dim()), stroke(weight::HAIR)));
+                    ops.push(Draw::stroke(outer, paint(out_c), stroke(weight::LINE)));
+                    ops.push(Draw::stroke(inner, paint(in_c), stroke(weight::HAIR)));
+                }
+                BlueprintTopology::ShallowPlate => {
+                    // Twin suspension cord holes (shifted by asymmetry; punched cleanly via EvenOdd)
+                    let cord_dx = outer_r * (0.28 + 0.14 * self.shape.asymmetry as f32);
+                    let cord_y = cy - outer_r * 0.78;
+                    let mut disc_fill = Path::new();
+                    disc_fill.circle(Point::new(cx, cy), outer_r);
+                    for sgn in [-1.0_f32, 1.0] {
+                        disc_fill.circle(Point::new(cx + sgn * cord_dx, cord_y), 3.0);
+                    }
+                    let mut disc = Path::new();
+                    disc.circle(Point::new(cx, cy), outer_r);
+                    ops.push(Draw::fill_even_odd(disc_fill, paint(mat_fill)));
+                    ops.push(Draw::stroke(disc, paint(out_c), stroke(weight::BOLD)));
+
+                    // Radial taper ring
+                    let taper_r =
+                        outer_r * (0.72 + 0.12 * self.shape.profile as f32).clamp(0.45, 0.90);
+                    let mut tr = Path::new();
+                    tr.circle(Point::new(cx, cy), taper_r);
+                    ops.push(Draw::stroke(tr, paint(in_c), stroke(weight::HAIR)));
+
+                    // Boss dome circle (grows with arch_boss)
+                    let boss_r = outer_r
+                        * (0.16 + 0.22 * ((self.shape.arch_boss as f32 + 1.0) * 0.5))
+                            .clamp(0.10, 0.42);
+                    let mut br = Path::new();
+                    br.circle(Point::new(cx, cy), boss_r);
+                    ops.push(Draw::fill(br.clone(), paint(pal.brass_alpha(0.22))));
+                    ops.push(Draw::stroke(br, paint(pal.brass()), stroke(weight::LINE)));
+
+                    // Nodal ring
+                    if self.show_nodes {
+                        let mut nr = Path::new();
+                        nr.circle(Point::new(cx, cy), outer_r * 0.62);
+                        ops.push(Draw::stroke(
+                            nr,
+                            paint(pal.blueprint()),
+                            dashed(weight::HAIR, &[5.0, 3.0]),
+                        ));
+                    }
+
+                    for sgn in [-1.0_f32, 1.0] {
+                        let mut h = Path::new();
+                        h.circle(Point::new(cx + sgn * cord_dx, cord_y), 3.0);
+                        ops.push(Draw::stroke(h, paint(pal.ink()), stroke(weight::HAIR)));
+                    }
+                }
+                BlueprintTopology::MindlinSlab => {
+                    // Bevelled thickness cross-section caliper of the Bianqing L-slab
+                    let half_len = outer_r * 0.96;
+                    let half_t = (wall_px * 0.85).clamp(5.0, bed.h * 0.24);
+                    let taper = (self.shape.asymmetry as f32 * 0.35).clamp(0.0, 0.45);
+                    let bevel = (half_t * (0.28 + 0.14 * self.shape.profile as f32))
+                        .clamp(2.0, half_t * 0.65);
+
+                    let pts = [
+                        Point::new(cx - half_len, cy - half_t * (1.0 - taper) + bevel),
+                        Point::new(cx - half_len + bevel, cy - half_t * (1.0 - taper)),
+                        Point::new(cx + half_len - bevel, cy - half_t),
+                        Point::new(cx + half_len, cy - half_t + bevel),
+                        Point::new(cx + half_len, cy + half_t - bevel),
+                        Point::new(cx + half_len - bevel, cy + half_t),
+                        Point::new(cx - half_len + bevel, cy + half_t * (1.0 - taper)),
+                        Point::new(cx - half_len, cy + half_t * (1.0 - taper) - bevel),
+                    ];
+                    let poly = polygon_path(&pts);
+                    ops.push(Draw::fill(poly.clone(), paint(mat_fill)));
+                    ops.push(Draw::stroke(poly, paint(out_c), stroke(weight::LINE)));
+
+                    // Dimension witness arrows for thickness
+                    let dim_x = cx + half_len * 0.55;
+                    ops.push(Draw::stroke(
+                        segment(
+                            Point::new(dim_x, cy - half_t),
+                            Point::new(dim_x, cy + half_t),
+                        ),
+                        paint(in_c),
+                        stroke(weight::LINE),
+                    ));
+                }
+                BlueprintTopology::CoupledCluster => {
+                    // Top-down crystal cluster plan view: polygonal mineral matrix + radial prism footprints
+                    let base_r = outer_r * 0.98;
+                    let sides = 7usize;
+                    let base_pts: Vec<Point> = (0..sides)
+                        .map(|i| {
+                            let a = i as f32 * (TAU as f32) / sides as f32 + 0.2;
+                            let wob = 1.0
+                                + 0.10
+                                    * ((i as f32 * 2.3 + self.shape.asymmetry as f32 * 4.0).sin());
+                            Point::new(
+                                cx + base_r * wob * a.cos(),
+                                cy + base_r * wob * a.sin() * 0.88,
+                            )
+                        })
+                        .collect();
+                    let bp = polygon_path(&base_pts);
+                    ops.push(Draw::fill(bp.clone(), paint(mat_fill)));
+                    ops.push(Draw::stroke(bp, paint(out_c), stroke(weight::LINE)));
+
+                    let n = self.prisms.len().clamp(1, 12);
+                    for (i, pr) in self.prisms.iter().take(n).enumerate() {
+                        let ang = (i as f32 / n as f32) * (TAU as f32) + pr.tilt_rad as f32 * 0.6;
+                        let dist = base_r * (0.20 + 0.44 * (pr.pan.abs() as f32).clamp(0.15, 1.0));
+                        let px = cx + dist * ang.cos();
+                        let py = cy + dist * ang.sin() * 0.88;
+                        let hr = (outer_r
+                            * (0.14 + 0.16 * pr.radius_norm as f32)
+                            * (0.7 + 0.3 * self.shape.wall_ratio as f32))
+                            .clamp(3.5, 14.0);
+                        let hex: Vec<Point> = (0..6)
+                            .map(|k| {
+                                let ha = ang + k as f32 * (PI as f32 / 3.0);
+                                Point::new(px + hr * ha.cos(), py + hr * ha.sin())
+                            })
+                            .collect();
+                        let hp = polygon_path(&hex);
+                        ops.push(Draw::fill(hp.clone(), paint(pal.blueprint_alpha(0.26))));
+                        ops.push(Draw::stroke(hp, paint(in_c), stroke(weight::HAIR)));
+                    }
+                }
+            },
         }
 
         // Caliper outer/inner dimension handle dots
@@ -1261,34 +1593,47 @@ impl BlueprintViewModel {
             dashed(weight::LINE, &[4.0, 3.0]),
         ));
 
-        // End-plug / marimba arch undercut curve driven by arch_boss
-        if self.shape.arch_boss >= 0.0 {
-            // Top/bottom end-plug block
-            let plug = polygon_path(&[
-                Point::new(g.cx - g.r_in_bot, g.bot_y - g.plug_h),
-                Point::new(g.cx + g.r_in_bot, g.bot_y - g.plug_h),
-                Point::new(g.cx + g.r_in_bot, g.bot_y),
-                Point::new(g.cx - g.r_in_bot, g.bot_y),
-            ]);
-            ops.push(Draw::fill(plug.clone(), paint(pal.brass_alpha(0.32))));
-            ops.push(Draw::stroke(plug, paint(pal.brass()), stroke(weight::LINE)));
-        } else {
-            // Arch undercut scallop along midsection
-            let depth = (-self.shape.arch_boss as f32) * g.r_out * 0.45;
-            let mut arch = Path::new();
-            let steps = 16usize;
-            for i in 0..=steps {
-                let t = i as f32 / steps as f32;
-                let y = g.top_y + g.height * (0.25 + 0.50 * t);
-                let x = g.cx + g.r_out - depth * (t * PI as f32).sin();
-                if i == 0 {
-                    arch.move_to(Point::new(x, y));
-                } else {
-                    arch.line_to(Point::new(x, y));
-                }
-            }
-            ops.push(Draw::stroke(arch, paint(pal.brass()), stroke(weight::LINE)));
-        }
+        // Top bevelled striker cap plug + twin side suspension bores + inverted-V hanger wires & rack bar
+        let cap_h = (g.plug_h * 0.65).clamp(8.0, g.height * 0.18);
+        let cap_pad = (2.5 + self.shape.arch_boss.max(0.0) as f32 * 3.0).min(7.0);
+        let cap = polygon_path(&[
+            Point::new(g.cx - g.r_top - cap_pad, g.top_y - 2.0),
+            Point::new(g.cx + g.r_top + cap_pad, g.top_y - 2.0),
+            Point::new(g.cx + g.r_top, g.top_y + cap_h),
+            Point::new(g.cx - g.r_top, g.top_y + cap_h),
+        ]);
+        ops.push(Draw::fill(cap.clone(), paint(pal.brass_alpha(0.32))));
+        ops.push(Draw::stroke(cap, paint(pal.brass()), stroke(weight::LINE)));
+        // Twin transverse suspension bore mark at 0.04 L from top + hanger wires & rack crossbar
+        let y_bore = g.top_y + g.height * 0.06;
+        let mut bore = Path::new();
+        bore.circle(Point::new(g.cx, y_bore), 2.5);
+        ops.push(Draw::stroke(bore, paint(pal.ink()), stroke(weight::LINE)));
+        let rack_y = (g.top_y - 12.0).max(bed.y + 4.0);
+        ops.push(Draw::stroke(
+            segment(
+                Point::new(g.cx - g.r_top * 0.5, y_bore),
+                Point::new(g.cx - 5.0, rack_y),
+            ),
+            paint(pal.ink_dim()),
+            stroke(weight::HAIR),
+        ));
+        ops.push(Draw::stroke(
+            segment(
+                Point::new(g.cx + g.r_top * 0.5, y_bore),
+                Point::new(g.cx + 5.0, rack_y),
+            ),
+            paint(pal.ink_dim()),
+            stroke(weight::HAIR),
+        ));
+        ops.push(Draw::stroke(
+            segment(
+                Point::new(g.cx - g.r_out * 1.9, rack_y),
+                Point::new(g.cx + g.r_out * 1.9, rack_y),
+            ),
+            paint(pal.ink()),
+            stroke(weight::BOLD),
+        ));
 
         // Twist diagonal helix indicator (asymmetry)
         if self.shape.asymmetry > 0.02 {
@@ -1717,6 +2062,590 @@ impl BlueprintViewModel {
         draw_strike_and_handles(&mut ops, handles, self.is_bow, self.pulse, pal);
         ops
     }
+
+    // ─── Decoupled Archetype 2D Handles & Elevations ─────────────────────────
+
+    fn archetype_handles(
+        &self,
+        bed: Rect,
+        labels: [&'static str; 5],
+        horizontal: bool,
+    ) -> Vec<BlueprintHandle> {
+        let mk = |hit: BlueprintHit, pos: Point, label: &'static str| BlueprintHandle {
+            hit,
+            pos,
+            label,
+            active: self.active_hit == Some(hit),
+        };
+        let cx = bed.x + bed.w * 0.50;
+        let cy = bed.y + bed.h * 0.50;
+        let sx = (bed.w * 0.38).max(48.0);
+        let sy = (bed.h * 0.35).max(48.0);
+        let sc_n = self.shape.scale_norm() as f32;
+        let w_n = self.shape.wall_norm() as f32;
+        let p_n = self.shape.profile as f32;
+        let ab_n = self.shape.arch_boss as f32;
+        let as_n = self.shape.asymmetry as f32;
+
+        let p_scale = Point::new(cx + sx * (0.76 + 0.22 * sc_n), cy - sy * 0.08);
+        let p_wall = Point::new(cx + sx * (0.64 + 0.22 * w_n), cy + sy * 0.88);
+        let p_prof = Point::new(cx + sx * (0.58 + 0.16 * p_n), cy - sy * 0.88);
+        let p_arch = Point::new(cx, cy + sy * (0.82 - 0.18 * ab_n));
+        let p_asym = Point::new(cx - sx * (0.76 + 0.14 * as_n), cy + sy * 0.84);
+
+        let (impact, normal) = if horizontal {
+            let x = bed.x + bed.w * (0.16 + self.strike_height as f32 * 0.58);
+            (Point::new(x, cy - sy * 0.22), (0.0_f32, -1.0_f32))
+        } else {
+            let y = bed.y + bed.h * (0.72 - self.strike_height as f32 * 0.50);
+            (Point::new(cx - sx * 0.72, y), (-1.0_f32, 0.0_f32))
+        };
+        let (head, _) = strike_vector_head(impact, normal, self.strike_angle_deg, 26.0);
+        vec![
+            mk(BlueprintHit::Axis(BlueprintAxis::Scale), p_scale, labels[0]),
+            mk(
+                BlueprintHit::Axis(BlueprintAxis::WallRatio),
+                p_wall,
+                labels[1],
+            ),
+            mk(
+                BlueprintHit::Axis(BlueprintAxis::Profile),
+                p_prof,
+                labels[2],
+            ),
+            mk(
+                BlueprintHit::Axis(BlueprintAxis::ArchBoss),
+                p_arch,
+                labels[3],
+            ),
+            mk(
+                BlueprintHit::Axis(BlueprintAxis::Asymmetry),
+                p_asym,
+                labels[4],
+            ),
+            mk(BlueprintHit::StrikeHeight, impact, "Strike"),
+            mk(BlueprintHit::StrikeAngle, head, "Angle"),
+        ]
+    }
+
+    fn draw_prism_bell_elevation(
+        &self,
+        bed: Rect,
+        pal: &DraftPalette,
+        handles: &[BlueprintHandle],
+        draw_bed: bool,
+    ) -> Vec<Draw> {
+        let mut ops = Vec::with_capacity(48);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
+        let cx = bed.x + bed.w * 0.50;
+        let cy = bed.y + bed.h * 0.54;
+        let sc = (0.76 + 0.24 * self.shape.scale_norm() as f32).clamp(0.66, 1.04);
+        let hh = bed.h * 0.30 * sc;
+        let w_bot = bed.w * 0.27 * sc * (1.0 + 0.12 * self.shape.profile as f32).clamp(0.78, 1.16);
+        let w_top = w_bot * 0.58;
+        let wall = (4.0 + 5.0 * self.shape.wall_norm() as f32).min(w_top * 0.42);
+        let top_y = cy - hh;
+        let bot_y = cy + hh;
+
+        ops.push(Draw::stroke(
+            segment(Point::new(cx, top_y - 26.0), Point::new(cx, bot_y + 12.0)),
+            paint(pal.rule()),
+            dashed(weight::HAIR, &[5.0, 3.0]),
+        ));
+        let outer = polygon_path(&[
+            Point::new(cx - w_top, top_y),
+            Point::new(cx + w_top, top_y),
+            Point::new(cx + w_bot, bot_y),
+            Point::new(cx - w_bot, bot_y),
+        ]);
+        ops.push(Draw::fill(
+            outer.clone(),
+            paint(srgb_color(self.material_rgb, 0.25)),
+        ));
+        ops.push(Draw::stroke(outer, paint(pal.ink()), stroke(weight::BOLD)));
+        // Dashed inner wall cavity
+        let mut inner = Path::new();
+        inner.move_to(Point::new(cx - w_bot + wall, bot_y));
+        inner.line_to(Point::new(cx - w_top + wall, top_y + wall));
+        inner.line_to(Point::new(cx + w_top - wall, top_y + wall));
+        inner.line_to(Point::new(cx + w_bot - wall, bot_y));
+        ops.push(Draw::stroke(
+            inner,
+            paint(pal.blueprint()),
+            dashed(weight::LINE, &[4.0, 3.0]),
+        ));
+        // Top iron bale + arched strap loop
+        let bale = rounded_rect_path(cx, top_y - 12.0, w_top * 0.44, 12.0, 6.0);
+        ops.push(Draw::stroke(bale, paint(pal.brass()), stroke(weight::LINE)));
+        draw_strike_and_handles(&mut ops, handles, self.is_bow, self.pulse, pal);
+        ops
+    }
+
+    fn draw_singing_bowl_elevation(
+        &self,
+        bed: Rect,
+        pal: &DraftPalette,
+        handles: &[BlueprintHandle],
+        draw_bed: bool,
+        straight_wall: bool,
+    ) -> Vec<Draw> {
+        let mut ops = Vec::with_capacity(56);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
+        let cx = bed.x + bed.w * 0.50;
+        let cy = bed.y + bed.h * 0.48;
+        let sc = (0.76 + 0.24 * self.shape.scale_norm() as f32).clamp(0.66, 1.02);
+        let r_rim = bed.w * 0.34 * sc;
+        let h_bowl = bed.h * 0.26 * sc * (1.0 + 0.14 * self.shape.profile as f32).clamp(0.75, 1.18);
+        let top_y = cy - h_bowl * 0.55;
+        let bot_y = cy + h_bowl * 0.75;
+        let wall = (4.5 + 5.5 * self.shape.wall_norm() as f32).clamp(4.0, r_rim * 0.24);
+
+        ops.push(Draw::stroke(
+            segment(Point::new(cx, top_y - 14.0), Point::new(cx, bot_y + 22.0)),
+            paint(pal.rule()),
+            dashed(weight::HAIR, &[5.0, 3.0]),
+        ));
+        let mut bowl = Path::new();
+        let steps = 20usize;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let a = t * (PI as f32);
+            let x = if straight_wall {
+                let s = -1.0 + 2.0 * t;
+                cx + s * r_rim
+            } else {
+                cx - r_rim * a.cos()
+            };
+            let y = if straight_wall {
+                let u = (t - 0.5).abs() * 2.0;
+                if u > 0.85 {
+                    top_y + (1.0 - (u - 0.85) / 0.15) * (bot_y - top_y)
+                } else {
+                    bot_y
+                }
+            } else {
+                (top_y + (bot_y - top_y) * a.sin()).min(bot_y)
+            };
+            if i == 0 {
+                bowl.move_to(Point::new(x, y));
+            } else {
+                bowl.line_to(Point::new(x, y));
+            }
+        }
+        // Trace inner wall back to left rim so bowl fills cleanly as a U-section
+        for i in (0..=steps).rev() {
+            let t = i as f32 / steps as f32;
+            let a = t * (PI as f32);
+            let ir = (r_rim - wall).max(8.0);
+            let ibot = (bot_y - wall).max(top_y + 8.0);
+            let x = if straight_wall {
+                cx + (-1.0 + 2.0 * t) * ir
+            } else {
+                cx - ir * a.cos()
+            };
+            let y = if straight_wall {
+                let u = (t - 0.5).abs() * 2.0;
+                if u > 0.85 {
+                    top_y + (1.0 - (u - 0.85) / 0.15) * (ibot - top_y)
+                } else {
+                    ibot
+                }
+            } else {
+                (top_y + (ibot - top_y) * a.sin()).min(ibot)
+            };
+            bowl.line_to(Point::new(x, y));
+        }
+        bowl.close();
+        ops.push(Draw::fill(
+            bowl.clone(),
+            paint(srgb_color(self.material_rgb, 0.28)),
+        ));
+        ops.push(Draw::stroke(bowl, paint(pal.ink()), stroke(weight::BOLD)));
+
+        if self.water_fill > 0.02 {
+            let wy = (bot_y - wall) - self.water_fill as f32 * ((bot_y - wall - top_y) * 0.82);
+            let wx = (r_rim - wall * 1.1).max(10.0);
+            ops.push(Draw::stroke(
+                segment(Point::new(cx - wx, wy), Point::new(cx + wx, wy)),
+                paint(pal.blueprint()),
+                dashed(weight::LINE, &[4.0, 2.0]),
+            ));
+        }
+        // Dashed cushion torus resting underneath the bowl
+        let cush = rounded_rect_path(cx, bot_y + 10.0, r_rim * 0.62, 7.0, 6.0);
+        ops.push(Draw::stroke(
+            cush,
+            paint(pal.ink_dim()),
+            dashed(weight::LINE, &[3.0, 3.0]),
+        ));
+        draw_strike_and_handles(&mut ops, handles, self.is_bow, self.pulse, pal);
+        ops
+    }
+
+    fn draw_nested_bowls_elevation(
+        &self,
+        bed: Rect,
+        pal: &DraftPalette,
+        handles: &[BlueprintHandle],
+        draw_bed: bool,
+    ) -> Vec<Draw> {
+        let mut ops = Vec::with_capacity(64);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
+        let cx = bed.x + bed.w * 0.50;
+        let cy = bed.y + bed.h * 0.48;
+        let sc = (0.78 + 0.22 * self.shape.scale_norm() as f32).clamp(0.68, 1.02);
+        let span = bed.w * 0.40 * sc;
+        // Horizontal spindle axis + flywheel + end stanchions + base rail
+        ops.push(Draw::stroke(
+            segment(Point::new(cx - span, cy), Point::new(cx + span, cy)),
+            paint(pal.brass()),
+            stroke(weight::BOLD),
+        ));
+        let fw = rounded_rect_path(cx - span * 0.90, cy, 4.5, bed.h * 0.16 * sc, 2.0);
+        ops.push(Draw::fill(fw.clone(), paint(pal.brass_alpha(0.30))));
+        ops.push(Draw::stroke(fw, paint(pal.brass()), stroke(weight::LINE)));
+        let rail_y = cy + bed.h * 0.28 * sc;
+        ops.push(Draw::stroke(
+            segment(Point::new(cx - span, rail_y), Point::new(cx + span, rail_y)),
+            paint(pal.ink_dim()),
+            stroke(weight::LINE),
+        ));
+        for sx in [-span * 0.96, span * 0.96] {
+            ops.push(Draw::stroke(
+                segment(Point::new(cx + sx, cy), Point::new(cx + sx, rail_y)),
+                paint(pal.ink_dim()),
+                stroke(weight::LINE),
+            ));
+        }
+        // 7 nested concentric blown-glass bowl profiles along X
+        let spread = (1.0 + 0.10 * self.shape.profile as f32).clamp(0.86, 1.08);
+        for i in 0..7 {
+            let fi = i as f32 / 6.0;
+            let xr = cx + (-0.28 + 1.04 * fi) * span * spread;
+            let ry = bed.h * (0.24 - 0.15 * fi) * sc;
+            let depth = ry * 0.72;
+            let mut arc = Path::new();
+            let steps = 14usize;
+            for k in 0..=steps {
+                let a = -0.5 * (PI as f32) + (k as f32 / steps as f32) * (PI as f32);
+                let px = xr - depth * a.cos();
+                let py = cy + ry * a.sin();
+                if k == 0 {
+                    arc.move_to(Point::new(px, py));
+                } else {
+                    arc.line_to(Point::new(px, py));
+                }
+            }
+            ops.push(Draw::stroke(
+                arc,
+                paint(if i == 0 || i == 6 {
+                    pal.ink()
+                } else {
+                    pal.blueprint()
+                }),
+                stroke(if i == 0 { weight::BOLD } else { weight::LINE }),
+            ));
+        }
+        draw_strike_and_handles(&mut ops, handles, self.is_bow, self.pulse, pal);
+        ops
+    }
+
+    fn draw_cymbal_crotale_elevation(
+        &self,
+        bed: Rect,
+        pal: &DraftPalette,
+        handles: &[BlueprintHandle],
+        draw_bed: bool,
+        is_crotale: bool,
+    ) -> Vec<Draw> {
+        let mut ops = Vec::with_capacity(56);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
+        let cx = bed.x + bed.w * 0.50;
+        let cy = bed.y + bed.h * 0.50;
+        let sc = (0.78 + 0.22 * self.shape.scale_norm() as f32).clamp(0.68, 1.04);
+        let half_w = bed.w * (if is_crotale { 0.30 } else { 0.40 }) * sc;
+        let thick = if is_crotale {
+            (7.0 + 6.0 * self.shape.wall_norm() as f32).clamp(6.0, 15.0)
+        } else {
+            (2.8 + 2.8 * self.shape.wall_norm() as f32).clamp(2.5, 6.5)
+        };
+        let cup_h = (12.0 + 8.0 * (0.5 + 0.5 * self.shape.arch_boss as f32)) * sc;
+        let bow_h = if is_crotale { 4.0 } else { 15.0 } * sc;
+        let cup_f = if is_crotale { 0.42 } else { 0.24 };
+
+        let y_of = |u: f32| -> f32 {
+            let bow = bow_h * (1.0 - u.powf(if is_crotale { 2.0 } else { 1.65 }));
+            let t = ((u - cup_f * 0.48) / (cup_f * 0.67)).clamp(0.0, 1.0);
+            let cup = cup_h * (1.0 - t * t * (3.0 - 2.0 * t));
+            cy - bow - cup
+        };
+
+        // Vertical chrome stand post + felt grommet washers + wingnut
+        ops.push(Draw::stroke(
+            segment(
+                Point::new(cx, cy - bow_h - cup_h - 14.0),
+                Point::new(cx, cy + bed.h * 0.26),
+            ),
+            paint(pal.ink_dim()),
+            stroke(weight::BOLD),
+        ));
+        let top_y0 = y_of(0.0);
+        let felt = rounded_rect_path(cx, top_y0 - thick * 0.5 - 4.0, 10.0, 4.0, 2.0);
+        ops.push(Draw::fill(felt.clone(), paint(pal.brass_alpha(0.35))));
+        ops.push(Draw::stroke(felt, paint(pal.brass()), stroke(weight::LINE)));
+
+        // Swept horizontal camber cross-section polygon
+        let mut prof = Path::new();
+        let steps = 28usize;
+        for i in 0..=steps {
+            let s = -1.0 + 2.0 * (i as f32 / steps as f32);
+            let pt = Point::new(cx + s * half_w, y_of(s.abs()) - thick * 0.5);
+            if i == 0 {
+                prof.move_to(pt);
+            } else {
+                prof.line_to(pt);
+            }
+        }
+        for i in (0..=steps).rev() {
+            let s = -1.0 + 2.0 * (i as f32 / steps as f32);
+            prof.line_to(Point::new(cx + s * half_w, y_of(s.abs()) + thick * 0.5));
+        }
+        prof.close();
+        ops.push(Draw::fill(
+            prof.clone(),
+            paint(srgb_color(self.material_rgb, 0.30)),
+        ));
+        ops.push(Draw::stroke(prof, paint(pal.ink()), stroke(weight::BOLD)));
+        draw_strike_and_handles(&mut ops, handles, self.is_bow, self.pulse, pal);
+        ops
+    }
+
+    fn draw_rect_plate_elevation(
+        &self,
+        bed: Rect,
+        pal: &DraftPalette,
+        handles: &[BlueprintHandle],
+        draw_bed: bool,
+    ) -> Vec<Draw> {
+        let mut ops = Vec::with_capacity(48);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
+        let cx = bed.x + bed.w * 0.50;
+        let cy = bed.y + bed.h * 0.54;
+        let sc = (0.76 + 0.24 * self.shape.scale_norm() as f32).clamp(0.66, 1.02);
+        let hw = bed.w * 0.26 * sc * (1.0 + 0.16 * self.shape.profile as f32).clamp(0.76, 1.18);
+        let hh = bed.h * 0.31 * sc;
+        let hx = hw * 0.52;
+        let hy = cy - hh * 0.76;
+
+        // Punch twin top suspension holes via Draw::fill_even_odd (zero opaque paper fills!)
+        let mut plate_eo = Path::new();
+        append_rounded_rect(&mut plate_eo, cx, cy, hw, hh, 5.0);
+        append_ellipse(&mut plate_eo, cx - hx, hy, 4.0, 4.0, 16);
+        append_ellipse(&mut plate_eo, cx + hx, hy, 4.0, 4.0, 16);
+        let outline = rounded_rect_path(cx, cy, hw, hh, 5.0);
+        ops.push(Draw::fill_even_odd(
+            plate_eo,
+            paint(srgb_color(self.material_rgb, 0.26)),
+        ));
+        ops.push(Draw::stroke(
+            outline,
+            paint(pal.ink()),
+            stroke(weight::BOLD),
+        ));
+        let bar_y = (cy - hh - 16.0).max(bed.y + 4.0);
+        for sx in [-hx, hx] {
+            let mut hole = Path::new();
+            hole.circle(Point::new(cx + sx, hy), 4.0);
+            ops.push(Draw::stroke(hole, paint(pal.ink()), stroke(weight::LINE)));
+            ops.push(Draw::stroke(
+                segment(Point::new(cx + sx, hy), Point::new(cx + sx, bar_y)),
+                paint(pal.ink_dim()),
+                stroke(weight::LINE),
+            ));
+        }
+        ops.push(Draw::stroke(
+            segment(
+                Point::new(cx - hw * 0.85, bar_y),
+                Point::new(cx + hw * 0.85, bar_y),
+            ),
+            paint(pal.ink()),
+            stroke(weight::BOLD),
+        ));
+        draw_strike_and_handles(&mut ops, handles, self.is_bow, self.pulse, pal);
+        ops
+    }
+
+    fn draw_mallet_bar_elevation(
+        &self,
+        bed: Rect,
+        pal: &DraftPalette,
+        handles: &[BlueprintHandle],
+        draw_bed: bool,
+    ) -> Vec<Draw> {
+        let mut ops = Vec::with_capacity(56);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
+        let cx = bed.x + bed.w * 0.50;
+        let cy = bed.y + bed.h * 0.44;
+        let sc = (0.78 + 0.22 * self.shape.scale_norm() as f32).clamp(0.68, 1.04);
+        let hl = bed.w * 0.39 * sc;
+        let ht = (8.0 + 7.5 * self.shape.wall_norm() as f32).clamp(7.0, 17.0);
+        let u_arch = (0.5 * (self.shape.arch_boss as f32 + 1.0)).clamp(0.0, 1.0);
+
+        // Horizontal bar with authentic parabolic underside arch undercut
+        let mut bar = Path::new();
+        bar.move_to(Point::new(cx - hl, cy - ht));
+        bar.line_to(Point::new(cx + hl, cy - ht));
+        bar.line_to(Point::new(cx + hl, cy + ht));
+        let steps = 20usize;
+        let x_arch = 0.58 * hl;
+        let depth = 1.08 * ht * u_arch;
+        for i in (0..=steps).rev() {
+            let x = -hl + (i as f32 / steps as f32) * (2.0 * hl);
+            let ux = (x.abs() / x_arch).clamp(0.0, 1.0);
+            let y = cy + ht - depth * (1.0 - ux * ux);
+            bar.line_to(Point::new(cx + x, y));
+        }
+        bar.close();
+        ops.push(Draw::fill(
+            bar.clone(),
+            paint(srgb_color(self.material_rgb, 0.28)),
+        ));
+        ops.push(Draw::stroke(bar, paint(pal.ink()), stroke(weight::BOLD)));
+
+        // Dashed 0.224 L / 0.776 L nodal lines + felt support rails
+        let xn = 0.552 * hl;
+        for sx in [-xn, xn] {
+            if self.show_nodes {
+                ops.push(Draw::stroke(
+                    segment(
+                        Point::new(cx + sx, cy - ht - 12.0),
+                        Point::new(cx + sx, cy + ht + 16.0),
+                    ),
+                    paint(pal.blueprint()),
+                    dashed(weight::HAIR, &[4.0, 2.0]),
+                ));
+            }
+            let rail = rounded_rect_path(cx + sx, cy + ht + 5.0, 6.0, 4.0, 2.0);
+            ops.push(Draw::fill(rail.clone(), paint(pal.brass_alpha(0.32))));
+            ops.push(Draw::stroke(rail, paint(pal.brass()), stroke(weight::LINE)));
+        }
+
+        // Resonator tube underneath (when arch-tuned) or box cue (when variant > 0)
+        if u_arch > 0.25 {
+            let res_h = (bed.h * 0.24).clamp(24.0, 52.0);
+            let res = rounded_rect_path(cx, cy + ht + 12.0 + res_h * 0.5, 13.0, res_h * 0.5, 2.0);
+            ops.push(Draw::stroke(
+                res,
+                paint(pal.blueprint()),
+                dashed(weight::LINE, &[4.0, 3.0]),
+            ));
+        } else if self.variant > 0 {
+            let box_r = rounded_rect_path(cx, cy + ht + 22.0, hl * 0.34, 12.0, 3.0);
+            ops.push(Draw::stroke(
+                box_r,
+                paint(pal.blueprint()),
+                dashed(weight::LINE, &[4.0, 3.0]),
+            ));
+        }
+        draw_strike_and_handles(&mut ops, handles, self.is_bow, self.pulse, pal);
+        ops
+    }
+
+    fn draw_triangle_elevation(
+        &self,
+        bed: Rect,
+        pal: &DraftPalette,
+        handles: &[BlueprintHandle],
+        draw_bed: bool,
+    ) -> Vec<Draw> {
+        let mut ops = Vec::with_capacity(32);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
+        let cx = bed.x + bed.w * 0.50;
+        let cy = bed.y + bed.h * 0.54;
+        let sc = (0.76 + 0.24 * self.shape.scale_norm() as f32).clamp(0.66, 1.02);
+        let side = bed.w.min(bed.h) * 0.66 * sc;
+        let half_s = side * 0.5;
+        let h_tri = side * 0.866;
+        let a = Point::new(cx, cy - h_tri * 0.56);
+        let b = Point::new(cx - half_s, cy + h_tri * 0.44);
+        let gap = (side * (0.14 + 0.05 * self.shape.profile as f32)).clamp(8.0, side * 0.26);
+        let c_bot = Point::new(cx + half_s - gap, cy + h_tri * 0.44);
+        let c_rt = Point::new(cx + half_s - 0.5 * gap, cy + h_tri * 0.44 - 0.866 * gap);
+        let rod_w = (weight::BOLD + 2.2 * self.shape.wall_norm() as f32).clamp(2.5, 6.0);
+
+        let mut tri = Path::new();
+        tri.move_to(c_rt);
+        tri.line_to(a);
+        tri.line_to(b);
+        tri.line_to(c_bot);
+        ops.push(Draw::stroke(tri, paint(pal.ink()), stroke(rod_w)));
+        // Apex nylon suspension loop + clip
+        ops.push(Draw::stroke(
+            segment(a, Point::new(cx, (a.y - 22.0).max(bed.y + 4.0))),
+            paint(pal.brass()),
+            stroke(weight::LINE),
+        ));
+        draw_strike_and_handles(&mut ops, handles, self.is_bow, self.pulse, pal);
+        ops
+    }
+
+    fn draw_jingle_cluster_elevation(
+        &self,
+        bed: Rect,
+        pal: &DraftPalette,
+        handles: &[BlueprintHandle],
+        draw_bed: bool,
+    ) -> Vec<Draw> {
+        let mut ops = Vec::with_capacity(48);
+        if draw_bed {
+            draw_drafting_bed(&mut ops, bed, pal, true);
+        }
+        let cx = bed.x + bed.w * 0.50;
+        let cy = bed.y + bed.h * 0.50;
+        let sc = (0.78 + 0.22 * self.shape.scale_norm() as f32).clamp(0.68, 1.02);
+        let h_tot = bed.h * 0.36 * sc;
+        // Hardwood grip handle + leather cuff
+        let handle = rounded_rect_path(cx, cy + h_tot * 0.58, 9.0 * sc, h_tot * 0.42, 5.0);
+        ops.push(Draw::fill(handle.clone(), paint(pal.brass_alpha(0.24))));
+        ops.push(Draw::stroke(
+            handle,
+            paint(pal.ink_dim()),
+            stroke(weight::LINE),
+        ));
+        let cuff = rounded_rect_path(cx, cy - h_tot * 0.24, 14.0 * sc, h_tot * 0.52, 5.0);
+        ops.push(Draw::stroke(cuff, paint(pal.brass()), stroke(weight::LINE)));
+        // 3 tiers of clustered bronze jingle bells
+        let r_j = (7.5 + 3.5 * self.shape.wall_norm() as f32) * sc;
+        let sp_y = (h_tot * 0.34 * (1.0 + 0.12 * self.shape.profile as f32)).clamp(12.0, 28.0);
+        for tier in -1..=1 {
+            let y = cy - h_tot * 0.24 + tier as f32 * sp_y;
+            for sx in [-21.0_f32, 0.0, 21.0] {
+                let mut jb = Path::new();
+                jb.circle(Point::new(cx + sx * sc, y), r_j);
+                ops.push(Draw::fill(
+                    jb.clone(),
+                    paint(srgb_color(self.material_rgb, 0.30)),
+                ));
+                ops.push(Draw::stroke(jb, paint(pal.ink()), stroke(weight::LINE)));
+            }
+        }
+        draw_strike_and_handles(&mut ops, handles, self.is_bow, self.pulse, pal);
+        ops
+    }
 }
 
 // ─── Shared drafting primitives & parametric per-topology geometry ───────────
@@ -1823,6 +2752,36 @@ fn append_ellipse(p: &mut Path, cx: f32, cy: f32, rx: f32, ry: f32, n: usize) {
 fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32, n: usize) -> Path {
     let mut p = Path::new();
     append_ellipse(&mut p, cx, cy, rx, ry, n);
+    p
+}
+
+fn append_rounded_rect(p: &mut Path, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) {
+    let r = r.min(hw).min(hh).max(0.5);
+    let corners = [
+        (cx + hw - r, cy - hh + r, -0.5 * PI as f32, 0.0_f32),
+        (cx + hw - r, cy + hh - r, 0.0_f32, 0.5 * PI as f32),
+        (cx - hw + r, cy + hh - r, 0.5 * PI as f32, PI as f32),
+        (cx - hw + r, cy - hh + r, PI as f32, 1.5 * PI as f32),
+    ];
+    let mut first = true;
+    for &(qx, qy, a0, a1) in &corners {
+        for s in 0..=4 {
+            let a = a0 + (s as f32 / 4.0) * (a1 - a0);
+            let pt = Point::new(qx + r * a.cos(), qy + r * a.sin());
+            if first {
+                p.move_to(pt);
+                first = false;
+            } else {
+                p.line_to(pt);
+            }
+        }
+    }
+    p.close();
+}
+
+fn rounded_rect_path(cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> Path {
+    let mut p = Path::new();
+    append_rounded_rect(&mut p, cx, cy, hw, hh, r);
     p
 }
 
