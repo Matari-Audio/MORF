@@ -709,6 +709,16 @@ impl GpuPresenter {
         }
         (0, 0)
     }
+    /// Remaining process-local video memory budget in bytes when reported by DXGI.
+    #[must_use]
+    pub fn local_budget_remaining(&self) -> Option<u64> {
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(device) = &self.d3d11 {
+            return device.local_budget_remaining();
+        }
+        None
+    }
+
     /// `(pci_vendor_id, pci_device_id)` when available from the active hardware adapter.
     #[must_use]
     pub fn adapter_pci_ids(&self) -> (u32, u32) {

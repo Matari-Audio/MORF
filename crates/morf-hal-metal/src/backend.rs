@@ -2127,6 +2127,39 @@ pub(crate) mod device {
         }
     }
 
+    // Keep the layer alive through submission, including early errors and an
+    // occluded nextDrawable. There may never be a subsequent steady frame.
+    struct ResizeTransaction(Retained<CAMetalLayer>);
+
+    impl ResizeTransaction {
+        fn begin(layer: &Retained<CAMetalLayer>) -> Option<Self> {
+            if !layer.respondsToSelector(sel!(setPresentsWithTransaction:)) {
+                return None;
+            }
+            layer.setPresentsWithTransaction(true);
+            Some(Self(layer.clone()))
+        }
+    }
+
+    impl Drop for ResizeTransaction {
+        fn drop(&mut self) {
+            self.0.setPresentsWithTransaction(false);
+        }
+    }
+
+    #[test]
+    fn resize_transaction_ends_even_without_another_frame() {
+        autoreleasepool(|_| {
+            let layer = CAMetalLayer::layer();
+            assert!(!layer.presentsWithTransaction());
+            {
+                let _scope = ResizeTransaction::begin(&layer).expect("transaction API");
+                assert!(layer.presentsWithTransaction());
+            }
+            assert!(!layer.presentsWithTransaction());
+        });
+    }
+
     #[derive(Debug)]
     struct MetalSurface {
         ns_view: NonNull<AnyObject>,
@@ -2134,7 +2167,7 @@ pub(crate) mod device {
         format: MTLPixelFormat,
         extent: [u32; 2],
         transparent: bool,
-        presents_with_transaction: bool,
+        last_present_mode: MetalPresentMode,
         tracker: DrawableTracker,
     }
 
@@ -2454,7 +2487,9 @@ pub(crate) mod device {
         #[must_use]
         pub fn swapchain_mode_name(&self) -> &'static str {
             match self.surface.as_ref() {
-                Some(s) if s.presents_with_transaction => "CAMetalLayer/Transaction",
+                Some(s) if s.last_present_mode == MetalPresentMode::Transaction => {
+                    "CAMetalLayer/Transaction"
+                }
                 Some(_) => "CAMetalLayer/Async",
                 None => "Metal/Offscreen",
             }
@@ -2997,9 +3032,8 @@ pub(crate) mod device {
                 layer.setOpaque(!transparent);
                 layer.setMaximumDrawableCount(FRAMES_IN_FLIGHT);
                 layer.setDisplaySyncEnabled(true);
-                if layer.respondsToSelector(sel!(setAllowsNextDrawableTimeout:)) {
-                    layer.setAllowsNextDrawableTimeout(false);
-                }
+                // Keep Apple's default drawable timeout. Disabling it allows
+                // indefinite blocking on the DAW thread under drawable starvation.
                 if layer.respondsToSelector(sel!(setPresentsWithTransaction:)) {
                     layer.setPresentsWithTransaction(false);
                 }
@@ -3019,7 +3053,7 @@ pub(crate) mod device {
                     format: MTLPixelFormat::BGRA8Unorm_sRGB,
                     extent: [width, height],
                     transparent,
-                    presents_with_transaction: false,
+                    last_present_mode: MetalPresentMode::Async,
                     tracker: DrawableTracker::default(),
                 });
                 self.ages.reset(4, [width, height]);
@@ -3771,7 +3805,7 @@ pub(crate) mod device {
             let mut present_fmt = MTLPixelFormat::RGBA8Unorm_sRGB;
             let mut present_ext = viewport;
             let mut present_img_idx = 0usize;
-            let mut present_mode = MetalPresentMode::Async;
+            let mut transaction = None;
             if config.is_some() && changed {
                 if let Some(surf) = self.surface.as_mut() {
                     let extent_changed = surf.extent != viewport;
@@ -3787,22 +3821,13 @@ pub(crate) mod device {
                         surf.tracker.reset();
                         self.ages.reset(4, viewport);
                     }
-                    present_mode = resolve_present_mode(
+                    let mode = resolve_present_mode(
                         extent_changed,
                         self.live_resize,
                         view_in_live_resize(view),
                     );
-                    let want_tx = present_mode == MetalPresentMode::Transaction;
-                    if surf.presents_with_transaction != want_tx {
-                        if surf
-                            .layer
-                            .respondsToSelector(sel!(setPresentsWithTransaction:))
-                        {
-                            surf.layer.setPresentsWithTransaction(want_tx);
-                            surf.presents_with_transaction = want_tx;
-                        } else {
-                            present_mode = MetalPresentMode::Async;
-                        }
+                    if mode == MetalPresentMode::Transaction {
+                        transaction = ResizeTransaction::begin(&surf.layer);
                     }
                     if let Some(d) = surf.layer.nextDrawable() {
                         let tex = d.texture();
@@ -4074,17 +4099,18 @@ pub(crate) mod device {
                 }
             }
             if let Some(d) = drawable.as_deref() {
-                match present_mode {
-                    MetalPresentMode::Async => {
-                        cb.presentDrawable(ProtocolObject::from_ref(d));
-                        cb.commit();
-                    }
-                    MetalPresentMode::Transaction => {
-                        // Apple CAMetalLayer.presentsWithTransaction contract: commit, waitUntilScheduled, then present drawable.
-                        cb.commit();
-                        cb.waitUntilScheduled();
-                        d.present();
-                    }
+                let mode = if transaction.is_some() {
+                    cb.commit();
+                    cb.waitUntilScheduled();
+                    d.present();
+                    MetalPresentMode::Transaction
+                } else {
+                    cb.presentDrawable(ProtocolObject::from_ref(d));
+                    cb.commit();
+                    MetalPresentMode::Async
+                };
+                if let Some(surface) = &mut self.surface {
+                    surface.last_present_mode = mode;
                 }
             } else {
                 if config.is_some() && changed && self.surface.is_none() {
@@ -4092,6 +4118,7 @@ pub(crate) mod device {
                 }
                 cb.commit();
             }
+            drop(transaction);
             self.frames += 1;
             self.slots[k] = MetalSlot {
                 cb: Some(cb),

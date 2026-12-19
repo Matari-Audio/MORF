@@ -723,6 +723,7 @@ impl TextInputState {
 
     pub(super) fn on_leave(&mut self) {
         self.focused_on_self = false;
+        self.enabled = false;
         self.pending_preedit = None;
         self.pending_commit = None;
         if std::mem::take(&mut self.active_preedit) {
@@ -1300,7 +1301,9 @@ mod tests {
         ti.events.clear();
         ti.on_preedit(Some("ho".into()));
         ti.on_done();
+        ti.enabled = true;
         ti.on_leave();
+        assert!(!ti.enabled, "a new focus session requires a fresh enable");
         assert_eq!(
             ti.events,
             vec![NativeImeEvent::Preedit("ho".into()), NativeImeEvent::Clear]

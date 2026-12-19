@@ -735,10 +735,13 @@ pub struct MorfEditor<V: View> {
     self_releasing_focus: bool,
     /// The keys the editor keeps, as last published to the window.
     key_claims: morf_os::KeyClaims,
+    ime_rect: Option<morf_os::LogicalRect>,
+    ime_field: Option<&'static str>,
     /// Hands a Wayland key the editor passed to the host's XKB key forwarding: `[keycode, keysym, mods]`, pressed.
     xkb_forward: Option<XkbForward>,
     /// Notifies an embedding DAW host when unsolicited OS DPI changes (`host_scale_override.is_none()`).
     host_scale_changed: Option<HostScaleChanged>,
+    host_visible: bool,
     last_animating: bool,
     close_requested: bool,
     width: u32,
@@ -757,10 +760,10 @@ pub struct MorfEditor<V: View> {
     diag_session: Option<moose_core::diagnostics::SessionHandle>,
     /// Watchdog probe over frame and event handling (`hang` report if one is stuck).
     ui_probe: moose_core::diagnostics::HangProbe,
-    /// When this editor opened, and how many pointer events reached it since; reported on
-    /// drop so "input never arrives" (`unresponsive`) can be detected.
+    /// Count input only during visible visits, excluding host-hidden time.
     opened_at: std::time::Instant,
-    pointer_events: u64,
+    input_events: u64,
+    pending_host_wheel: f32,
     first_frame_reported: bool,
     #[cfg(feature = "hot-reload")]
     hot_reload: ShaderHotReloader,
@@ -1014,9 +1017,11 @@ impl ResizePace {
 
 impl<V: View> Drop for MorfEditor<V> {
     fn drop(&mut self) {
-        if let Some(session) = &self.diag_session {
+        if self.host_visible
+            && let Some(session) = &self.diag_session
+        {
             let open_ms = u64::try_from(self.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            session.record_editor_visit(open_ms, self.pointer_events);
+            session.record_editor_visit(open_ms, self.input_events);
         }
         self.gpu.detach_surface();
         self.driver.cancel();
@@ -1032,7 +1037,7 @@ const SENTINEL_FINGERPRINT_EPOCH: &str = "v2";
 /// Named Win32 mutex serializing GPU crash-sentinel probes across distinct plugin DLLs inside the
 /// same DAW host process (and user session) so concurrent plugins never falsely trip each other.
 const GPU_PROBE_OS_MUTEX: &str = "Local\\MatariMorfGpuProbeMutex";
-const GPU_PROBE_OS_MUTEX_TIMEOUT_MS: u32 = 10_000;
+const GPU_PROBE_OS_MUTEX_TIMEOUT_MS: u32 = 250;
 
 /// Maximum consecutive surface re-attach attempts after transient `FfiError::Backend(_)` errors
 /// before permanently staying on CPU presentation.
@@ -1067,43 +1072,21 @@ fn platform_driver_fingerprint() -> (&'static str, DriverFingerprint) {
     (backend, fp)
 }
 
-fn register_default_atlases(
-    gpu: &mut GpuPresenter,
-) -> Result<u32, (AtlasTextureId, FfiError)> {
-    let images_storage = gpu.supports_compute();
-    for side in [crate::images::IMAGE_TEXTURE_SIDE, 4096] {
-        let descs = [
-            AtlasTextureDesc::images(AtlasTextureId::IMAGES, side)
-                .with_storage(images_storage),
-            AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES),
-            AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP),
-            AtlasTextureDesc::shader_data(
-                AtlasTextureId::SHADER_DATA,
-                crate::images::DATA_TEXTURE_SIDE,
-            ),
-        ];
-        let mut fallback = None;
-        for desc in descs {
-            let id = desc.id;
-            if let Err(err) = gpu.register_atlas(desc) {
-                if id == AtlasTextureId::IMAGES && side > 4096 {
-                    // Adapters only guaranteed to support 4096 can reject the
-                    // 8192 atlas; retry the registry at the hardware limit
-                    // instead of dropping the whole editor to CPU rendering.
-                    fallback = Some(err);
-                    break;
-                }
-                return Err((id, err));
-            }
-        }
-        if fallback.is_none() {
-            return Ok(side);
-        }
+fn register_default_atlases(gpu: &mut GpuPresenter) -> Result<u32, (AtlasTextureId, FfiError)> {
+    // Most views need little or no image storage. Grow only under image pressure.
+    let side = 1024;
+    for desc in [
+        AtlasTextureDesc::images(AtlasTextureId::IMAGES, side).with_storage(gpu.supports_compute()),
+        AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES),
+        AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP),
+        AtlasTextureDesc::shader_data(
+            AtlasTextureId::SHADER_DATA,
+            crate::images::DATA_TEXTURE_SIDE,
+        ),
+    ] {
+        gpu.register_atlas(desc).map_err(|err| (desc.id, err))?;
     }
-    Err((
-        AtlasTextureId::IMAGES,
-        FfiError::Backend("registered atlas exceeds device image limits"),
-    ))
+    Ok(side)
 }
 
 #[inline(never)]
@@ -1149,8 +1132,12 @@ fn init_gpu_with_sentinel<S: SentinelStore>(
     }
     // Serialize BOTH `is_tripped` and `probe` across threads AND across sibling plugin DLLs
     // loaded in the same DAW process so concurrent probes never race on `.inflight`.
+    let os_guard = morf_os::acquire_named_mutex(GPU_PROBE_OS_MUTEX, GPU_PROBE_OS_MUTEX_TIMEOUT_MS);
+    if !os_guard.acquired() {
+        diagnostics::log_event("warn", "gpu.probe_skipped", "probe mutex unavailable");
+        return (GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER), true);
+    }
     let _in_proc_guard = lock_unpoison(&GPU_PROBE_LOCK);
-    let _os_guard = morf_os::acquire_named_mutex(GPU_PROBE_OS_MUTEX, GPU_PROBE_OS_MUTEX_TIMEOUT_MS);
     let tripped = sentinel.is_tripped(&fp);
     match PresentationPolicy::select(force_cpu, true, tripped, backend) {
         PresentationPath::SoftwareCpuFallback(reason) => {
@@ -1477,7 +1464,10 @@ impl<V: View> MorfEditor<V> {
                         gpu.capabilities().backend
                     );
                     diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
-                    moose_core::diagnostics::record_gpu_failure("gpu.atlas_register_failed", &detail);
+                    moose_core::diagnostics::record_gpu_failure(
+                        "gpu.atlas_register_failed",
+                        &detail,
+                    );
                     eprintln!("morf GPU atlas registration failed ({detail})");
                     if morf_hal_native::gpu_required() {
                         return Err(WindowError::PresentFailed);
@@ -1636,8 +1626,11 @@ impl<V: View> MorfEditor<V> {
             keyboard_focused: false,
             self_releasing_focus: false,
             key_claims: morf_os::KeyClaims::default(),
+            ime_rect: None,
+            ime_field: None,
             xkb_forward: None,
             host_scale_changed: None,
+            host_visible: true,
             last_animating: false,
             close_requested: false,
             width,
@@ -1658,7 +1651,8 @@ impl<V: View> MorfEditor<V> {
                 moose_core::diagnostics::UI_HANG_MS,
             ),
             opened_at: std::time::Instant::now(),
-            pointer_events: 0,
+            input_events: 0,
+            pending_host_wheel: 0.0,
             first_frame_reported: false,
             #[cfg(feature = "hot-reload")]
             hot_reload: ShaderHotReloader::new(),
@@ -1715,10 +1709,52 @@ impl<V: View> MorfEditor<V> {
         Vec2::new((f64::from(x) / s) as f32, (f64::from(y) / s) as f32)
     }
 
+    fn pump_ime(&mut self) {
+        use morf_os::NativeImeEvent;
+        let mut events = Vec::new();
+        self.window.poll_ime_events(&mut events);
+        if events.is_empty() || !self.host_visible || !self.driver.ui().focus_is_text() {
+            return;
+        }
+        let mut input = self.input.entered();
+        input.ime = events
+            .into_iter()
+            .map(|event| match event {
+                NativeImeEvent::Preedit(text) => morf::Ime::Preedit(text),
+                NativeImeEvent::Commit(text) => morf::Ime::Commit(text),
+                NativeImeEvent::Clear => morf::Ime::Clear,
+            })
+            .collect();
+        self.driver.push_input(input);
+    }
+
+    fn sync_ime_rect(&mut self, field: Option<(Vec2, Size)>) {
+        let rect = field
+            .filter(|_| self.driver.ui().focus_is_text())
+            .map(|(pos, size)| {
+                // NativeWindow accepts logical window coordinates and applies OS DPI itself.
+                let zoom = self.driver.zoom() as f32;
+                morf_os::LogicalRect::new(pos.x * zoom, pos.y * zoom, size.w * zoom, size.h * zoom)
+            });
+        let field = rect.and_then(|_| self.driver.ui().focus_key());
+        if self.ime_field != field && self.ime_field.is_some() && field.is_some() {
+            // A new field on the same native surface starts a new composition session.
+            self.window.set_ime_cursor_rect(None);
+        }
+        if rect != self.ime_rect || self.ime_field != field {
+            self.window.set_ime_cursor_rect(rect);
+            self.ime_rect = rect;
+            self.ime_field = field;
+        }
+    }
+
     /// Feeds every queued inbound OS file-drop event into the driver as pointer-positioned [`FileDrag`] input.
     fn pump_file_drops(&mut self) {
         let mut drops = Vec::new();
         self.window.poll_file_drops(&mut drops);
+        if !self.host_visible {
+            return;
+        }
         let to_paths = |d: &DropData| match d {
             DropData::Files(ps) => ps.iter().map(std::path::PathBuf::from).collect(),
             _ => Vec::new(),
@@ -1831,14 +1867,42 @@ impl<V: View> MorfEditor<V> {
         *self.pending_intent.borrow_mut() = Some(UserIntent::from_input(serial, time_ms));
     }
 
+    pub(crate) fn host_wheel(&mut self, delta: f32) {
+        if self.host_visible && delta.is_finite() {
+            self.pending_host_wheel += delta;
+        }
+    }
+
+    fn cancel_pointer(&mut self) {
+        self.input.buttons = Buttons::default();
+        let previous = self.driver.ui().edits().len();
+        self.driver.cancel_pointer();
+        self.frame_edits
+            .extend(self.driver.ui().edits().iter().skip(previous).cloned());
+    }
+
     pub(crate) fn handle_event(&mut self, ev: NativeEvent) -> Result<bool, WindowError> {
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
+        if !self.host_visible
+            && !matches!(
+                ev,
+                NativeEvent::Resize(..)
+                    | NativeEvent::ScaleChanged(_)
+                    | NativeEvent::CloseRequested
+                    | NativeEvent::OutboundDrag(_)
+            )
+        {
+            return Ok(false);
+        }
         if matches!(
             ev,
-            NativeEvent::PointerMove(..) | NativeEvent::PointerDown(..) | NativeEvent::Wheel(..)
+            NativeEvent::PointerMove(..)
+                | NativeEvent::PointerDown(..)
+                | NativeEvent::Wheel(..)
+                | NativeEvent::KeyDown { .. }
         ) {
-            self.pointer_events = self.pointer_events.saturating_add(1);
+            self.input_events = self.input_events.saturating_add(1);
         }
         match ev {
             NativeEvent::Resize(w, h) if w > 0 && h > 0 => {
@@ -1873,6 +1937,7 @@ impl<V: View> MorfEditor<V> {
                 self.driver
                     .push_input(self.input.moved(pos, map_mods(mods)));
             }
+            NativeEvent::PointerCancel => self.cancel_pointer(),
             NativeEvent::PointerDown(btn, x, y, mods) | NativeEvent::PointerUp(btn, x, y, mods) => {
                 let down = matches!(ev, NativeEvent::PointerDown(..));
                 if down && !self.keyboard_focused && self.driver.view_claims_any_key() {
@@ -1981,6 +2046,9 @@ impl<V: View> MorfEditor<V> {
     /// Returns `true` iff the editor consumed the key.
     pub fn handle_host_key(&mut self, event: moose_core::HostKeyEvent) -> bool {
         use moose_core::HostVirtualKey as V;
+        if !self.host_visible {
+            return false;
+        }
         let mods = Mods {
             shift: event.modifiers.shift,
             ctrl: event.modifiers.ctrl,
@@ -2025,6 +2093,7 @@ impl<V: View> MorfEditor<V> {
             if !claimed {
                 return false;
             }
+            self.input_events = self.input_events.saturating_add(1);
             self.record_intent();
             let paste_clip =
                 if (mods.ctrl || mods.meta) && matches!(mapped_key, Some(Key::Char('v' | 'V'))) {
@@ -2050,23 +2119,73 @@ impl<V: View> MorfEditor<V> {
     fn pump(&mut self) -> Result<bool, WindowError> {
         self.events.clear();
         self.window.poll_events(&mut self.events);
+        // Native composition belongs to the field registered on the preceding
+        // frame. Deliver it before a click or Tab can move focus in this batch.
+        self.pump_ime();
         let mut needs_expose = false;
-        let drained = std::mem::take(&mut self.events);
-        for ev in drained {
+        let mut events = std::mem::take(&mut self.events);
+        let mut wheel = std::mem::take(&mut self.pending_host_wheel);
+        for ev in events.drain(..) {
+            if matches!(ev, NativeEvent::Wheel(_, dy, _) if dy != 0.) {
+                // Some hosts also forward the native vertical wheel to IPlugView.
+                wheel = 0.;
+            }
             if matches!(ev, NativeEvent::Expose) {
                 needs_expose = true;
             } else {
                 let _ = self.handle_event(ev)?;
             }
         }
+        if wheel != 0. && wheel.is_finite() && self.host_visible {
+            self.input_events = self.input_events.saturating_add(1);
+            self.driver.push_input(
+                self.input
+                    .wheel(Vec2::new(0., -wheel * 40.), self.input.mods),
+            );
+        }
+        if events.capacity() <= 4096 {
+            self.events = events;
+        }
         self.pump_file_drops();
-        Ok(needs_expose)
+        Ok(needs_expose && self.host_visible)
+    }
+
+    pub(crate) fn set_host_visible(&mut self, visible: bool) {
+        if self.host_visible == visible {
+            return;
+        }
+        if visible {
+            // Hidden editors may receive no timer callbacks before the host shows them.
+            self.pump_ime();
+            self.pump_file_drops();
+        }
+        self.host_visible = visible;
+        if visible {
+            self.opened_at = Instant::now();
+            self.input_events = 0;
+            self.gpu_force_full = true;
+            self.driver.mark_dirty();
+        } else {
+            self.pending_host_wheel = 0.;
+            self.sync_ime_rect(None);
+            self.dnd.handle_inbound(InboundDropEvent::Leave);
+            self.cancel_pointer();
+            if self.has_live_wayland_gpu_surface() {
+                self.gpu.detach_surface();
+                self.gpu_surface_attached = false;
+                self.gpu_surface_needs_reattach = true;
+            }
+        }
+        self.window.set_visible(visible);
     }
 
     pub fn tick(&mut self, dt: f64) -> Result<bool, WindowError> {
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
         let needs_expose = self.pump()?;
+        if !self.host_visible {
+            return Ok(false);
+        }
         self.pace.clock += if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let interval = self.refresh_interval();
         if self.pace.too_soon(interval) {
@@ -2105,7 +2224,7 @@ impl<V: View> MorfEditor<V> {
                     frame_edits.extend(frame.edits.iter().cloned());
                 }
                 #[allow(unused_mut)]
-                let (mut animating, clipboard) = (frame.animating, frame.clipboard);
+                let (mut animating, clipboard, ime) = (frame.animating, frame.clipboard, frame.ime);
                 #[cfg(feature = "hot-reload")]
                 {
                     if hot_reload.poll_scene(driver.ui().scene(), renderer) {
@@ -2124,7 +2243,7 @@ impl<V: View> MorfEditor<V> {
                 } else {
                     renderer.render_scene_scaled(driver.ui().scene(), eff_f32, pixmap);
                 }
-                Some((animating, clipboard, eff_f32))
+                Some((animating, clipboard, ime, eff_f32))
             }),
         );
         #[cfg(feature = "hot-reload")]
@@ -2132,7 +2251,7 @@ impl<V: View> MorfEditor<V> {
             self.gpu_state = GpuState::NeedsFull;
             self.gpu_force_full = true;
         }
-        if let Some((animating, clipboard, eff_scale)) = advanced {
+        if let Some((animating, clipboard, ime, eff_scale)) = advanced {
             if let Some((min_w, min_h)) = self.sync_window_min_size(self.scale)
                 && (self.width < min_w || self.height < min_h)
             {
@@ -2148,6 +2267,7 @@ impl<V: View> MorfEditor<V> {
             }
             self.sync_key_claims();
             self.sync_keyboard_focus();
+            self.sync_ime_rect(ime);
             self.sync_frame_os();
             self.eff_scale = eff_scale;
             // No swapchain and no offscreen present image: nothing would show a GPU frame, so none is drawn, and
@@ -2184,14 +2304,12 @@ impl<V: View> MorfEditor<V> {
                 if want_gpu && require_gpu {
                     return Err(WindowError::PresentFailed);
                 }
-                if self.has_live_wayland_gpu_surface() {
-                    // Never attach a CPU `wl_shm` buffer onto a live Wayland surface still owned
-                    // by a Vulkan swapchain: doing so triggers a compositor protocol disconnect.
-                    // Never set `gpu_force_full = true` here so `should_try_gpu()` backoff stays intact.
-                    return Ok(false);
+                self.detach_surface_for_cpu_fallback();
+                if gpu_draws || (pw, ph) != (self.phys_width, self.phys_height) {
+                    self.present_cpu()?;
+                } else {
+                    self.window.present_rgba8(pw, ph, self.pixmap.data())?;
                 }
-                self.detach_win32_gpu_surface_for_cpu_fallback();
-                self.present_cpu()?;
             }
             if !self.first_frame_reported {
                 self.first_frame_reported = true;
@@ -2225,8 +2343,7 @@ impl<V: View> MorfEditor<V> {
             .present_rgba8(self.phys_width, self.phys_height, self.pixmap.data())
     }
 
-    /// True ONLY when a live Wayland `wl_surface` is still attached to a hardware GPU swapchain.
-    /// Windows, macOS, X11, and detached/lost surfaces can always present via `present_cpu()`.
+    /// Hiding a Wayland surface requires releasing the swapchain before unmapping.
     fn has_live_wayland_gpu_surface(&self) -> bool {
         should_skip_cpu_present_for_wayland(
             self.gpu_surface_attached,
@@ -2277,21 +2394,23 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
-    /// On Windows, GDI `StretchDIBits` is occluded behind a live DXGI Flip/DirectComposition surface.
-    /// Detach the swapchain before CPU presentation and mark it for clean re-attachment if GPU resumes.
-    fn detach_win32_gpu_surface_for_cpu_fallback(&mut self) {
-        if self.gpu_surface_attached
-            && matches!(
-                self.window.raw_surface_handle(),
-                Some(RawSurfaceHandle::Win32 { .. })
-            )
-        {
-            self.detach_gpu_surface("win32_cpu_fallback");
-            self.gpu_surface_needs_reattach = true;
+    /// Transfer presentation to wl_shm, GDI or the Core Graphics backing layer.
+    fn detach_surface_for_cpu_fallback(&mut self) {
+        if !self.gpu_surface_attached {
+            return;
         }
+        let reason = match self.window.raw_surface_handle() {
+            Some(RawSurfaceHandle::Wayland { .. }) => "wayland_cpu_fallback",
+            Some(RawSurfaceHandle::Win32 { .. }) => "win32_cpu_fallback",
+            // Metal detach restores a CALayer that can hold a CGImage.
+            Some(RawSurfaceHandle::Metal { .. }) => "metal_cpu_fallback",
+            _ => return,
+        };
+        self.detach_gpu_surface(reason);
+        self.gpu_surface_needs_reattach = true;
     }
 
-    /// Re-attaches a previously detached Win32 swapchain when GPU presentation resumes after a non-fatal CPU fallback.
+    /// Re-attach only once the fallback policy permits another GPU attempt.
     fn try_reattach_gpu_surface(&mut self) {
         if self.gpu_surface_attached
             || self.gpu_force_cpu
@@ -2377,19 +2496,15 @@ impl<V: View> MorfEditor<V> {
                 return Ok(());
             }
         }
-        if self.has_live_wayland_gpu_surface() {
-            // Never attach a CPU `wl_shm` buffer onto a live Wayland surface still owned by a
-            // Vulkan swapchain (including while in `CpuFallback`), or the compositor disconnects us.
-            return Ok(());
-        }
-        self.detach_win32_gpu_surface_for_cpu_fallback();
+        self.detach_surface_for_cpu_fallback();
         self.present_cpu()
     }
 
     /// A GPU-owned editor reallocates the CPU pixmap only when a CPU frame needs it (23 MB at 3200x1824).
     fn ensure_pixmap(&mut self) {
         if (self.pixmap.width(), self.pixmap.height()) != (self.phys_width, self.phys_height) {
-            self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
+            self.pixmap
+                .resize_for_redraw(self.phys_width, self.phys_height);
         }
     }
 
@@ -2503,7 +2618,7 @@ impl<V: View> MorfEditor<V> {
             }
             self.renderer.resize(phys_w, phys_h);
             if !self.gpu_target() {
-                self.pixmap = Pixmap::new(phys_w, phys_h);
+                self.pixmap.resize_for_redraw(phys_w, phys_h);
             }
         }
         self.renderer.set_scale(self.driver.ui_scale() as f32);
@@ -2534,7 +2649,6 @@ impl<V: View> MorfEditor<V> {
     where
         S: FnMut(&mut Self, f64, &mut Vec<i32>) -> bool,
     {
-        let period = Duration::from_secs_f64(self.refresh_interval());
         let mut last = Instant::now();
         let mut last_frame_at: Option<Instant> = None;
         let mut fds = Vec::new();
@@ -2555,6 +2669,12 @@ impl<V: View> MorfEditor<V> {
             if stop.load(Ordering::Acquire) || self.close_requested {
                 break;
             }
+            if !self.host_visible {
+                last_frame_at = None;
+                self.window.wait_many_timeout(&fds, None);
+                continue;
+            }
+            let period = Duration::from_secs_f64(self.refresh_interval());
             if !(extra_active
                 || self.last_animating
                 || self.pace.owed
@@ -2628,10 +2748,11 @@ impl<V: View> MorfEditor<V> {
     #[inline]
     #[must_use]
     pub fn wants_frame(&self) -> bool {
-        self.last_animating
-            || self.pace.owed
-            || self.driver.ui().is_animating()
-            || self.driver.wants_frame()
+        self.host_visible
+            && (self.last_animating
+                || self.pace.owed
+                || self.driver.ui().is_animating()
+                || self.driver.wants_frame())
     }
 
     /// Runs the editor until `stop` is set or the window asks to close.
@@ -2865,6 +2986,44 @@ impl<V: View> MorfEditor<V> {
     ) -> bool {
         self.gpu_encoder
             .encode(self.driver.ui().scene(), eff_scale, vp, prepend_clear);
+        let original_side = self.gpu_encoder.images().side();
+        while self.gpu_encoder.fallback() == Some(Fallback::Images)
+            && let Some(side) = self.gpu_encoder.next_image_side()
+        {
+            // The old texture is still resident until replacement succeeds.
+            if self
+                .gpu
+                .local_budget_remaining()
+                .is_some_and(|bytes| bytes < u64::from(side).pow(2) * 4)
+            {
+                self.gpu_encoder.images_mut().repack(original_side);
+                self.fallbacks.encode[Fallback::Images.index()] += 1;
+                self.enter_cpu_fallback(
+                    FallbackCause::NotDispatched,
+                    0,
+                    "image atlas exceeds DXGI budget",
+                );
+                return false;
+            }
+            self.gpu_encoder
+                .repack_images(side, self.driver.ui().scene(), eff_scale, vp);
+        }
+        let side = self.gpu_encoder.images().side();
+        if side != original_side {
+            if self.gpu_encoder.is_complete() {
+                let desc = AtlasTextureDesc::images(AtlasTextureId::IMAGES, side)
+                    .with_storage(self.gpu.supports_compute());
+                if let Err(err) = self.register_atlas(desc) {
+                    self.gpu_encoder.images_mut().repack(original_side);
+                    self.fallbacks.encode[Fallback::Images.index()] += 1;
+                    self.enter_cpu_fallback(FallbackCause::NotDispatched, 0, &err.to_string());
+                    return false;
+                }
+            } else {
+                self.gpu_encoder.images_mut().repack(original_side);
+            }
+            self.sync_compute_handle();
+        }
         if let Some(why) = self.gpu_encoder.fallback() {
             self.fallbacks.encode[why.index()] += 1;
             let fp = fallback_fingerprint(self.driver.ui().scene(), why);
@@ -3349,7 +3508,7 @@ impl<V: View> MorfEditor<V> {
                             self.window.raw_surface_handle(),
                             Some(RawSurfaceHandle::Win32 { .. })
                         ) {
-                            self.detach_win32_gpu_surface_for_cpu_fallback();
+                            self.detach_surface_for_cpu_fallback();
                         } else {
                             self.detach_gpu_surface(&format!(
                                 "transient backend submit error: {e}"
@@ -3580,6 +3739,11 @@ fn coalesce_damage_tiles(
         return Some(Vec::new());
     }
     if max_tiles == 0 {
+        return None;
+    }
+    // At 64 inputs the worst case is 43,000 pair comparisons. Beyond
+    // that, repaint rather than spending an unbounded frame on merging.
+    if rects.len() > 64 {
         return None;
     }
     let mut tiles = rects.to_vec();
@@ -3855,6 +4019,70 @@ mod tests {
     }
 
     #[test]
+    fn native_composition_reaches_the_focused_field_once() {
+        use morf_os::NativeImeEvent::{Clear, Commit, Preedit};
+        let mut ed = open_ed(320, 96, 1.0, TextEditView::default());
+        let r = ed.driver().ui().rect("preset_name").unwrap();
+        assert!(click(&mut ed, r.x + r.w * 0.5, r.y + r.h * 0.5));
+        assert!(ed.driver().ui().focus_is_text());
+        assert_eq!(
+            ed.ime_rect,
+            Some(morf_os::LogicalRect::new(r.x, r.y, r.w, r.h))
+        );
+        ed.window_mut().push_ime_event(Preedit("おと".into()));
+        ed.tick(0.016).unwrap();
+        assert!(ed.driver().view().value.is_empty());
+        ed.window_mut().push_ime_event(Clear);
+        ed.window_mut().push_ime_event(Commit("音🎹".into()));
+        ed.tick(0.016).unwrap();
+        assert_eq!(ed.driver().view().value, "音🎹");
+        ed.set_host_visible(false);
+        assert!(ed.ime_rect.is_none());
+        ed.window_mut().push_ime_event(Commit("hidden".into()));
+        ed.window_mut()
+            .push_file_drop(InboundDropEvent::Drop(DropData::Files(vec![
+                "hidden.wav".into(),
+            ])));
+        ed.set_host_visible(true);
+        ed.tick(0.016).unwrap();
+        assert_eq!(ed.driver().view().value, "音🎹");
+        assert!(ed.dnd.take_last_drop().is_none());
+    }
+
+    #[test]
+    fn native_composition_stays_with_its_field_when_clicking_another() {
+        #[derive(Default)]
+        struct Fields(String, String);
+        impl View for Fields {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                col([
+                    probe::text(ui, "first", &mut self.0, (180., 32.)),
+                    probe::text(ui, "second", &mut self.1, (180., 32.)),
+                ])
+            }
+        }
+        let mut ed = open_ed(320, 96, 1., Fields::default());
+        let first = ed.driver().ui().rect("first").unwrap();
+        let second = ed.driver().ui().rect("second").unwrap();
+        assert!(click(&mut ed, first.x + 8., first.y + 8.));
+        assert_eq!(ed.ime_field, Some("first"));
+        ed.window_mut()
+            .push_ime_event(morf_os::NativeImeEvent::Commit("音".into()));
+        for event in [NativeEvent::PointerDown, NativeEvent::PointerUp] {
+            ed.window_mut().push_event(event(
+                1,
+                second.x + 8.,
+                second.y + 8.,
+                NativeMods::default(),
+            ));
+        }
+        ed.tick(0.016).unwrap();
+        assert_eq!(ed.ime_field, Some("second"));
+        assert_eq!(ed.driver().view().0, "音");
+        assert!(ed.driver().view().1.is_empty());
+    }
+
+    #[test]
     fn keyboard_typing_clipboard_paste_and_copy_roundtrip() {
         let mut ed = open_ed(320, 96, 1.0, TextEditView::default());
         let r = ed
@@ -3950,6 +4178,69 @@ mod tests {
         ui.cancel_active_edits();
         bridge.drain_edits(&mut edits);
         assert!(edits.is_empty());
+    }
+
+    #[test]
+    fn hidden_editor_ignores_input_and_redraws_on_show() {
+        let mut ed = open_ed(
+            200,
+            100,
+            1.0,
+            DemoView {
+                bridge: Bridge::new(1, 1),
+                drive: 0.0,
+            },
+        );
+        ed.set_host_visible(false);
+        ed.handle_event(NativeEvent::PointerDown(1, 20., 20., NativeMods::default()))
+            .unwrap();
+        assert!(!ed.wants_frame());
+        assert!(!ed.tick(0.016).unwrap());
+        assert!(ed.input.buttons.is_empty());
+        ed.set_host_visible(true);
+        assert!(ed.tick(0.016).unwrap());
+        assert!(ed.drain_frame_edits().is_empty());
+    }
+
+    #[test]
+    fn lost_capture_ends_only_the_active_gesture() {
+        let mut ed = open_ed(
+            200,
+            100,
+            1.0,
+            DemoView {
+                bridge: Bridge::new(1, 1),
+                drive: 0.0,
+            },
+        );
+        let rect = ed.driver().ui().rect("drive").unwrap();
+        let down = || {
+            NativeEvent::PointerDown(
+                1,
+                rect.x + rect.w * 0.5,
+                rect.y + rect.h * 0.5,
+                NativeMods::default(),
+            )
+        };
+        ed.handle_event(down()).unwrap();
+        ed.tick(0.016).unwrap();
+        ed.handle_event(NativeEvent::PointerCancel).unwrap();
+        ed.handle_event(NativeEvent::PointerCancel).unwrap();
+        ed.tick(0.016).unwrap();
+        let edits = ed.drain_frame_edits();
+        for kind in [Edit::Begin, Edit::End] {
+            assert_eq!(
+                edits
+                    .iter()
+                    .filter(|(id, e)| id == "drive" && *e == kind)
+                    .count(),
+                1
+            );
+        }
+        ed.handle_event(down()).unwrap();
+        ed.handle_event(NativeEvent::PointerCancel).unwrap();
+        ed.tick(0.016).unwrap();
+        assert!(ed.drain_frame_edits().is_empty());
     }
 
     #[test]
@@ -4274,6 +4565,34 @@ mod tests {
             union_compute_target_damage(&maxed, [42u64], |_| Some(spec_rect)),
             FrameDamage::Full
         );
+    }
+
+    #[test]
+    fn nine_slice_grows_image_atlas_without_software_fallback() {
+        struct Panel(morf::Image);
+        impl View for Panel {
+            fn build(&mut self, _: &mut Ui) -> morf::El {
+                morf::prelude::image(self.0.clone())
+                    .nine_slice([4.0; 4])
+                    .size(80.0, 24.0)
+            }
+        }
+        let image = morf::Image::from_rgba(1100, 16, vec![255; 1100 * 16 * 4]).unwrap();
+        let mut ed =
+            MorfEditor::open(ParentWindow::Headless, 80, 24, 1.0, "Panel", Panel(image)).unwrap();
+        // Linear readback requires the intermediate RGBA16F target on D3D11.
+        ed.set_present_config(Some(PresentConfig {
+            direct: false,
+            ..PresentConfig::default()
+        }));
+        assert!(ed.tick(0.016).unwrap());
+        assert_eq!(ed.gpu_encoder.images().side(), 2048);
+        assert_eq!(ed.fallback_counts().encode[Fallback::Images.index()], 0);
+        assert!(ed.gpu_encoder.atlas_reset());
+        if ed.gpu_backend() != GpuActiveBackend::ParallelCpu {
+            let pixels = ed.gpu_presenter_mut().read_target_linear([80, 24]).unwrap();
+            assert!(pixels[12 * 80 + 40].iter().all(|channel| *channel > 0.98));
+        }
     }
 
     #[test]
@@ -4826,6 +5145,19 @@ mod tests {
         ed.try_reattach_gpu_surface();
         assert!(!ed.gpu_surface_needs_reattach);
         ed.close();
+    }
+
+    #[test]
+    fn large_sparse_updates_bypass_pair_search() {
+        let rects: Vec<_> = (0..128)
+            .map(|i| Rect {
+                x: (i % 24 * 128 + 8) as f32,
+                y: (i / 24 * 64 + 8) as f32,
+                w: 8.,
+                h: 8.,
+            })
+            .collect();
+        assert!(coalesce_damage_tiles(&rects, 16, 3200. * 1824.).is_none());
     }
 
     #[test]

@@ -145,6 +145,7 @@ jobs:
           set -euo pipefail
           xvfb-run -a -s "-screen 0 1280x800x24" \
             cargo test --locked -p morf-os --tests
+          MORF_FORCE_CPU=1 cargo test --locked -p moose-morf --lib native_composition
 
       - name: Run Wayland protocol suite under headless weston
         shell: bash
@@ -197,6 +198,33 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: morf-layer4-d3d-windows
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Win32 host lifecycle and text input on software rendering
+        shell: pwsh
+        env:
+          MORF_FORCE_CPU: "1"
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber
+          cargo test --locked -p morf-os --tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p moose-morf --test native_editor_owner
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p moose-morf --lib native_composition
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install DirectX Graphics Tools (ID3D11Debug / IDXGIDebug)
         shell: pwsh
@@ -265,20 +293,6 @@ jobs:
           }
           Write-Host "Verified all $($permutations.Count) MORF SM 5.0 DXBC permutations."
 
-      - name: Install Rust toolchain
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          rustup default stable
-          rustc --version
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: morf-layer4-d3d-windows
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' }}
-
       - name: Run Windows HAL + OS protocol tests under Debug Layer + WARP
         shell: pwsh
         env:
@@ -292,7 +306,13 @@ jobs:
           Write-Host "Selected Windows HAL feature: d3d11-ffi"
           cargo test --locked -p morf-hal-native --features d3d11-ffi --tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p morf-os --tests
+          cargo test --locked -p moose-morf --test native_editor_owner
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p moose-morf --lib --test runtime_fixes -- nine_slice_grows hardware_multi_tile_gap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # This test requires an attached GPU, then deliberately forces one CPU frame.
+          $env:MORF_REQUIRE_GPU = "0"
+          cargo test --locked -p moose-morf --test native_editor_owner -- --surface-recovery
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   macos-metal-validation:
@@ -318,7 +338,20 @@ jobs:
           cache-bin: false
           save-if: ${{ github.event_name == 'push' }}
 
-      - name: Run Metal Debug Layer, OS & moose-morf main-thread tests
+      - name: AppKit host lifecycle and text input on software rendering
+        shell: bash
+        env:
+          MORF_FORCE_CPU: "1"
+          MORF_REQUIRE_MAIN_THREAD: "1"
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          cargo test --locked -p morf-os --tests -- --test-threads=1
+          cargo test --locked -p moose-morf --test native_editor_owner
+          cargo test --locked -p moose-morf --lib native_composition
+
+      - name: Run Metal Debug Layer and main-thread GPU tests
         shell: bash
         env:
           MTL_DEBUG_LAYER: "1"
@@ -334,8 +367,11 @@ jobs:
           : > "$metal_log"
 
           cargo test --locked -p morf-hal-native --features metal-ffi --tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
-          cargo test --locked -p morf-os --tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
+          cargo test --locked -p morf-hal-metal --features metal-ffi --lib -- resize_transaction_ends 2>&1 | tee -a "$metal_log"
           cargo test --locked -p moose-morf --features metal-ffi --test host_windows_tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
+          cargo test --locked -p moose-morf --test native_editor_owner 2>&1 | tee -a "$metal_log"
+          MORF_REQUIRE_GPU=0 cargo test --locked -p moose-morf --test native_editor_owner -- --surface-recovery 2>&1 | tee -a "$metal_log"
+          cargo test --locked -p moose-morf --lib --test runtime_fixes -- nine_slice_grows hardware_multi_tile_gap --test-threads=1 2>&1 | tee -a "$metal_log"
 
           if grep -Eiv "Metal (API|GPU) Validation Enabled" "$metal_log" | grep -Eiq "MTLDebug|Metal API Validation|failed assertion .*Metal"; then
             echo "::error::Metal Debug Layer validation error detected:"

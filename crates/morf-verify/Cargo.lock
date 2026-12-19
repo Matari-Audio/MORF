@@ -284,7 +284,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -447,7 +447,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "matari-audio-drag-and-drop"
 version = "0.1.6"
-source = "git+https://github.com/Matari-Audio/matari-audio-drag-and-drop#623edb14ac8c9925a33e055879e7c13d3a8be06b"
+source = "git+https://github.com/Matari-Audio/matari-audio-drag-and-drop#ab9e2eb5d1faed2edb8547323f205443ca9eb77b"
 dependencies = [
  "libc",
  "objc2",
@@ -501,12 +501,13 @@ dependencies = [
 [[package]]
 name = "moose-core"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#ca8bd2594cac52101affa10e355ac15d96a1cfe6"
+source = "git+https://github.com/Matari-Audio/moose#6f5f7ed463b9c0307f8523c8aa6ffa8384283de6"
 dependencies = [
  "bitflags",
  "crossbeam-queue",
  "crossbeam-utils",
  "keyboard-types",
+ "libc",
  "moose-params",
  "moose-utils",
  "windows-sys 0.61.2",
@@ -526,7 +527,7 @@ dependencies = [
 [[package]]
 name = "moose-params"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#ca8bd2594cac52101affa10e355ac15d96a1cfe6"
+source = "git+https://github.com/Matari-Audio/moose#6f5f7ed463b9c0307f8523c8aa6ffa8384283de6"
 dependencies = [
  "bitflags",
 ]
@@ -534,7 +535,7 @@ dependencies = [
 [[package]]
 name = "moose-utils"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#ca8bd2594cac52101affa10e355ac15d96a1cfe6"
+source = "git+https://github.com/Matari-Audio/moose#6f5f7ed463b9c0307f8523c8aa6ffa8384283de6"
 
 [[package]]
 name = "morf"
@@ -1069,7 +1070,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1286,7 +1287,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1507,6 +1508,7 @@ checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
 dependencies = [
  "dlib",
  "log",
+ "once_cell",
  "pkg-config",
 ]
 

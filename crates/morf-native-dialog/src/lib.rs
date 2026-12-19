@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Native OS file dialog abstraction for MORF (Linux XDG Desktop Portal service).
+//! Native file dialogs for MORF desktop windows.
 
 /// A copied portal identity, never a borrowed native window/display pointer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,3 +42,38 @@ pub type DialogResult = Result<Option<Vec<std::path::PathBuf>>, String>;
 mod portal;
 #[cfg(all(target_os = "linux", feature = "xdg-portal"))]
 pub use portal::{CancelHandle, DialogJob, DialogService};
+
+/// Show a modal dialog on the window's UI thread. The native backend returns
+/// `None` for cancellation or a platform failure. Linux uses the portal service.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn show_modal(owner: &mut morf_os::NativeWindow, request: DialogRequest) -> DialogResult {
+    if request.parent.is_some() {
+        return Err("A portal parent is invalid for a native modal dialog".into());
+    }
+    let parent = owner
+        .dialog_owner()
+        .ok_or("A live native window is required")?;
+    let mut dialog = rfd::FileDialog::new()
+        .set_parent(&parent)
+        .set_title(request.title);
+    if let Some(path) = request.directory {
+        dialog = dialog.set_directory(path);
+    }
+    for filter in request.filters {
+        if !filter.extensions.is_empty() {
+            dialog = dialog.add_filter(filter.name, &filter.extensions);
+        }
+    }
+    Ok(match request.kind {
+        DialogKind::OpenFile { multiple: true } => dialog.pick_files(),
+        DialogKind::OpenFile { multiple: false } => dialog.pick_file().map(|p| vec![p]),
+        DialogKind::PickFolder { multiple: true } => dialog.pick_folders(),
+        DialogKind::PickFolder { multiple: false } => dialog.pick_folder().map(|p| vec![p]),
+        DialogKind::SaveFile { file_name } => {
+            if let Some(name) = file_name {
+                dialog = dialog.set_file_name(name);
+            }
+            dialog.save_file().map(|p| vec![p])
+        }
+    })
+}

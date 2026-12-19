@@ -92,6 +92,7 @@ pub struct GpuSceneEncoder {
     images_full: bool,
     /// A single image could not fit even an empty atlas (retrying cannot help).
     images_unfit: bool,
+    required_image_side: u32,
     data: DataSlots,
     /// A shader data buffer did not fit the R32F data texture during this encode, or any atlas reset on last encode.
     data_full: bool, data_unfit: bool, atlas_reset: bool,
@@ -161,6 +162,28 @@ struct CachedGeo {
 
 impl GpuSceneEncoder {
     #[must_use] pub fn new() -> Self { Self::default() }
+    pub(crate) fn next_image_side(&self) -> Option<u32> {
+        let side = self
+            .images
+            .side()
+            .saturating_mul(2)
+            .max(self.required_image_side);
+        (side <= crate::images::IMAGE_TEXTURE_SIDE).then(|| side.next_power_of_two())
+    }
+
+    pub(crate) fn repack_images(
+        &mut self,
+        side: u32,
+        scene: &ResolvedScene,
+        scale: f32,
+        viewport: [u32; 2],
+    ) {
+        self.images.repack(side);
+        self.set_cull(None);
+        self.encode(scene, scale, viewport, None);
+        self.atlas_reset = true;
+    }
+
     /// Replaces the image atlas slots with `side` texels (before first use).
     pub fn set_image_side(&mut self, side: u32) { self.images = ImageSlots::new_side(side); }
     /// Routes cached path/stroke records through the persistent `DEVICE_LOCAL` `Records` SSBO (binding 6).
@@ -278,6 +301,7 @@ impl GpuSceneEncoder {
         // Uploads no frame carried (CPU presents) that grew past a whole texture: send the visible images/data whole instead.
         let mut reset = false;
         let image_side = self.images.side();
+        self.required_image_side = 0;
         if self.images.pending_bytes() > (image_side * image_side * 4) as usize { self.images.reset(); reset = true; }
         if self.data.pending_bytes() > (DATA_TEXTURE_SIDE * DATA_TEXTURE_SIDE * 4) as usize { self.data.reset(); reset = true; }
         let mut clear = prepend_clear;
@@ -441,9 +465,16 @@ impl GpuSceneEncoder {
                             if t.format() == ImageFormat::Rgba8 {
                                 let [iw, ih] = t.size();
                                 if iw > 0 && ih > 0 {
-                                    if iw > self.images.side() || ih > self.images.side() { (self.images_full, self.images_unfit) = (true, true); }
-                                    else if !self.images_full {
-                                        if let Some(at) = self.images.place(&t) { img_rect = [at[0] as f32, at[1] as f32, iw as f32, ih as f32]; } else { self.images_full = true; }
+                                    if iw > self.images.side() || ih > self.images.side() {
+                                        self.required_image_side = iw.max(ih);
+                                        (self.images_full, self.images_unfit) = (true, true);
+                                    } else if !self.images_full {
+                                        if let Some(at) = self.images.place(&t) {
+                                            img_rect =
+                                                [at[0] as f32, at[1] as f32, iw as f32, ih as f32];
+                                        } else {
+                                            self.images_full = true;
+                                        }
                                     }
                                 }
                             }
@@ -732,6 +763,7 @@ impl GpuSceneEncoder {
         if self.images_full { return; }
         if w > self.images.side() || h > self.images.side() {
             if ss.nine_slice.is_some() || ox != 0 || oy != 0 || t.is_gpu_only() {
+                self.required_image_side = w.max(h);
                 (self.images_full, self.images_unfit) = (true, true);
                 return;
             }

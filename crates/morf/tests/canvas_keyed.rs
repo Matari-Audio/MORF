@@ -297,6 +297,7 @@ fn a_key_built_again_keeps_its_first_closure_until_frames_pass_without_it() {
         2,
         "one closure for the first key"
     );
+    drop(Ui::default());
     let again = build(1);
     assert_eq!(
         Arc::strong_count(&token),

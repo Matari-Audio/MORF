@@ -208,6 +208,26 @@ impl D3d11Device {
         )
     }
     #[must_use]
+    pub fn local_budget_remaining(&self) -> Option<u64> {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+            IDXGIDevice,
+        };
+
+        let device = self.shared.device().cast::<IDXGIDevice>().ok()?;
+        // SAFETY: the retained device owns this adapter. Node zero is the
+        // D3D11 device node, and info is writable for the synchronous query.
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            let adapter = device.GetAdapter().ok()?.cast::<IDXGIAdapter3>().ok()?;
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                .ok()?;
+        }
+        (info.Budget > 0).then(|| info.Budget.saturating_sub(info.CurrentUsage))
+    }
+
+    #[must_use]
     pub fn adapter_pci_ids(&self) -> (u32, u32) {
         (
             self.shared.adapter_telemetry.vendor_id,

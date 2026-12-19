@@ -10,11 +10,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 use moose_morf::{
-    Backdrop, EditorWindows, GpuActiveBackend, GpuSceneEncoder, MorfEditor, NativeEvent, NativeKey,
-    NativeMods, ParentWindow, Placement, PluginEditor, PluginWindowManager, PresentConfig,
-    UserIntent, WindowCaps, WindowRequest,
+    Backdrop, EditorWindows, GpuSceneEncoder, MorfEditor, NativeEvent, NativeKey, NativeMods,
+    ParentWindow, Placement, PluginEditor, PluginWindowManager, UserIntent, WindowCaps,
+    WindowRequest,
 };
-use morf::gpu::linear_to_srgb;
 use morf::prelude::*;
 use morf_hal_native::{FrameDamage, Split};
 
@@ -205,8 +204,12 @@ fn bug1b_multi_tile_damage_with_layer_preserves_gap_content_on_gpu() {
     enc.set_cull(Some(merged.map(|v| v as f32)));
     enc.encode(&scene, 1.0, [320, 200], Some([0.0, 0.0, 0.0, 1.0]));
     assert_eq!(enc.prims().len(), 3, "merged cull must encode gap quad matching GPU scissor bbox");
+}
 
-    // End-to-end live Vulkan differential check against CPU SoftwareRenderer when available.
+#[test]
+fn hardware_multi_tile_gap_matches_cpu() {
+    use moose_morf::{GpuActiveBackend, PresentConfig};
+    use morf::gpu::linear_to_srgb;
     struct TwoCornerView { phase: Arc<AtomicUsize> }
     impl View for TwoCornerView {
         fn changed(&mut self) -> bool { true }
@@ -229,15 +232,24 @@ fn bug1b_multi_tile_damage_with_layer_preserves_gap_content_on_gpu() {
     }
     let phase = Arc::new(AtomicUsize::new(0));
     let mut ed = MorfEditor::open(ParentWindow::Headless, 320, 200, 1.0, "Bug1b", TwoCornerView { phase: Arc::clone(&phase) }).expect("open");
-    if ed.gpu_backend() == GpuActiveBackend::Vulkan {
-        ed.set_present_config(Some(PresentConfig::default()));
+    if ed.gpu_backend() != GpuActiveBackend::ParallelCpu {
+        ed.set_present_config(Some(PresentConfig {
+            direct: false,
+            ..PresentConfig::default()
+        }));
         assert!(ed.tick(1.0 / 60.0).expect("frame 0"));
         phase.store(1, Ordering::Release);
         assert!(ed.tick(1.0 / 60.0).expect("frame 1 partial multi-tile"));
         let mut cpu_pm = Pixmap::new(320, 200);
-        SoftwareRenderer::new(320, 200).render_scene_scaled(ed.driver().ui().scene(), 1.0, &mut cpu_pm);
-        let dev = ed.gpu_presenter_mut().vulkan_device_mut().expect("vulkan device");
-        let gpu = dev.read_target_linear().expect("gpu readback");
+        SoftwareRenderer::new(320, 200).render_scene_scaled(
+            ed.driver().ui().scene(),
+            1.0,
+            &mut cpu_pm,
+        );
+        let gpu = ed
+            .gpu_presenter_mut()
+            .read_target_linear([320, 200])
+            .expect("gpu readback");
         let px_i = 100 * 320 + 160;
         let g = gpu[px_i];
         let a = g[3].clamp(0.0, 1.0);

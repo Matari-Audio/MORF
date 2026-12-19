@@ -26,3 +26,11 @@ metal-ffi = ["morf-hal-native/metal-ffi"]
 d3d11-ffi = ["morf-hal-native/d3d11-ffi"]
 scene3d = ["morf-hal-native/scene3d"]
 hot-reload = ["dep:morf-shade-compiler"]
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication"] }
+
+[[test]]
+name = "native_editor_owner"
+harness = false
