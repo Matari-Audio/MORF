@@ -79,6 +79,8 @@ pub struct ModReach {
     pub hi: f32,
     pub live: Option<f32>,
     pub tone: Option<Tone>,
+    /// Optional explicit modulation colour; overrides `tone` when set.
+    pub color: Option<morf::prelude::Color>,
 }
 
 impl ModReach {
@@ -89,7 +91,13 @@ impl ModReach {
             hi,
             live: None,
             tone: None,
+            color: None,
         }
+    }
+    #[must_use]
+    pub const fn with_color(mut self, color: morf::prelude::Color) -> Self {
+        self.color = Some(color);
+        self
     }
     #[must_use]
     pub const fn with_live(mut self, live: Option<f32>) -> Self {
