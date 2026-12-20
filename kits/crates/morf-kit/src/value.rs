@@ -294,11 +294,24 @@ struct ActiveGrips {
     items: Vec<(Id, Grip)>,
 }
 
+fn clamp_travel(travel: f32, base: f64, extent: f32) -> f32 {
+    if !extent.is_finite() || extent <= 0.0 || !travel.is_finite() {
+        return 0.0;
+    }
+    let b = if base.is_finite() {
+        base.clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    travel.clamp(-b * extent, (1.0 - b) * extent)
+}
+
 /// Drives `v` from the pointer and keys on its control: a press opens one gesture, travel along
-/// `axis` moves it by travel over the control's extent (Shift: [`FINE_DRAG`]), a double-click
-/// restores the default, the release ends it, and each arrow, Home or End key is one gesture.
-/// `jump` moves the value to the pressed point first. Returns the value to draw: the hand's while
-/// held, the value's own otherwise.
+/// `axis` moves it by travel over the control's extent (Shift: [`FINE_DRAG`]), a double-click or
+/// `Alt`-click restores the default, the release ends it, and each arrow, Home or End key is one
+/// gesture. `jump` moves the value to the pressed point first; when `jump` is `false`, travel is
+/// clamped to `[0.0, 1.0]` so reversing after an overshoot responds immediately without dead-zone.
+/// Returns the value to draw: the hand's while held, the value's own otherwise.
 pub fn drive(ui: &mut Ui, v: &mut impl Value, axis: Axis, jump: bool) -> f64 {
     let key = v.hit_id();
     let edit = ui.edit(key);
@@ -323,33 +336,40 @@ pub fn drive(ui: &mut Ui, v: &mut impl Value, axis: Axis, jump: bool) -> f64 {
     let steps = v.steps();
     let mut grip = held;
     if edit == Some(Edit::Begin) {
-        v.begin();
-        let pressed = ui.local_pos(key).filter(|_| jump).map(|p| {
-            f64::from(if axis == Axis::Vertical {
-                1.0 - p.y / extent
-            } else {
-                p.x / extent
-            })
-        });
-        let start = if ui.double_click(key) {
-            v.default_norm()
-        } else {
-            pressed.map_or_else(|| v.norm(), |n| snap(n, steps))
-        };
-        if (start - v.norm()).abs() > f64::EPSILON {
-            v.set(start);
+        if grip.base.take().is_some() {
+            v.end();
         }
-        grip = Grip {
-            base: Some(start),
-            travel: 0.0,
-            last: start,
-        };
+        if ui.double_click(key) || ui.mods().alt {
+            commit(v, v.default_norm());
+            grip = Grip::default();
+        } else {
+            v.begin();
+            let pressed = ui.local_pos(key).filter(|_| jump).map(|p| {
+                f64::from(if axis == Axis::Vertical {
+                    1.0 - p.y / extent
+                } else {
+                    p.x / extent
+                })
+            });
+            let start = pressed.map_or_else(|| v.norm(), |n| snap(n, steps));
+            if (start - v.norm()).abs() > f64::EPSILON {
+                v.set(start);
+            }
+            grip = Grip {
+                base: Some(start),
+                travel: 0.0,
+                last: start,
+            };
+        }
     }
     if let Some(base) = grip.base {
         let d = ui.drag_delta_px(key);
         let px = if axis == Axis::Vertical { -d.y } else { d.x };
         if px != 0.0 {
             grip.travel += px * if ui.mods().shift { FINE_DRAG } else { 1.0 };
+            if !jump {
+                grip.travel = clamp_travel(grip.travel, base, extent);
+            }
             let next = snap(base + f64::from(grip.travel / extent), steps);
             if (next - grip.last).abs() > f64::EPSILON {
                 v.set(next);
@@ -400,8 +420,9 @@ pub fn drive(ui: &mut Ui, v: &mut impl Value, axis: Axis, jump: bool) -> f64 {
 /// Drives a rotary or fixed-throw control `v` over `throw_px` pixels of pointer travel rather than
 /// the widget's bounding rect height: when `diagonal` is `true`, both rightward (`+d.x`) and upward
 /// (`-d.y`) pointer motion increase the value (`px = d.x - d.y`), Shift scales travel by
-/// [`FINE_DRAG`], double-click restores [`Value::default_norm`], and focused arrow/Home/End keys
-/// step in whole gestures.
+/// [`FINE_DRAG`], double-click or `Alt`-click restores [`Value::default_norm`], travel is clamped
+/// to `[0.0, 1.0]` so reversing after an overshoot has zero dead-zone, and focused arrow/Home/End
+/// keys step in whole gestures.
 pub fn drive_travel(ui: &mut Ui, v: &mut impl Value, throw_px: f32, diagonal: bool) -> f64 {
     let key = v.hit_id();
     let edit = ui.edit(key);
@@ -423,26 +444,31 @@ pub fn drive_travel(ui: &mut Ui, v: &mut impl Value, throw_px: f32, diagonal: bo
     let steps = v.steps();
     let mut grip = held;
     if edit == Some(Edit::Begin) {
-        v.begin();
-        let start = if ui.double_click(key) {
-            v.default_norm()
-        } else {
-            v.norm()
-        };
-        if (start - v.norm()).abs() > f64::EPSILON {
-            v.set(start);
+        if grip.base.take().is_some() {
+            v.end();
         }
-        grip = Grip {
-            base: Some(start),
-            travel: 0.0,
-            last: start,
-        };
+        if ui.double_click(key) || ui.mods().alt {
+            commit(v, v.default_norm());
+            grip = Grip::default();
+        } else {
+            v.begin();
+            let start = v.norm();
+            grip = Grip {
+                base: Some(start),
+                travel: 0.0,
+                last: start,
+            };
+        }
     }
     if let Some(base) = grip.base {
         let d = ui.drag_delta_px(key);
         let px = if diagonal { d.x - d.y } else { -d.y };
         if px != 0.0 {
-            grip.travel += px * if ui.mods().shift { FINE_DRAG } else { 1.0 };
+            grip.travel = clamp_travel(
+                grip.travel + px * if ui.mods().shift { FINE_DRAG } else { 1.0 },
+                base,
+                extent,
+            );
             let next = snap(base + f64::from(grip.travel / extent), steps);
             if (next - grip.last).abs() > f64::EPSILON {
                 v.set(next);
@@ -488,16 +514,19 @@ pub fn drive_travel(ui: &mut Ui, v: &mut impl Value, throw_px: f32, diagonal: bo
     shown
 }
 
-/// Whether the control `id` was activated this frame: clicked, or Enter/Space while focused.
+/// Whether the control `id` was activated this frame: clicked, or unmodified Enter/Space while
+/// keyboard-focused (`Ui::focus_visible`).
 #[must_use]
 pub fn activated(ui: &Ui, id: impl Into<Id>) -> bool {
     let id = id.into();
     ui.clicked(id)
-        || (ui.focused(id)
-            && ui
-                .keys()
-                .iter()
-                .any(|k| matches!(k.key, Key::Enter | Key::Space)))
+        || (ui.focus_visible(id)
+            && ui.keys().iter().any(|k| {
+                matches!(k.key, Key::Enter | Key::Space)
+                    && !k.mods.ctrl
+                    && !k.mods.alt
+                    && !k.mods.meta
+            }))
 }
 
 /// A whole-gesture flip of a switch value on activation; returns whether it is on.
@@ -520,4 +549,22 @@ pub fn cycle(ui: &Ui, v: &mut impl Value) -> usize {
     let next = (step + 1) % (steps + 1);
     commit(v, next as f64 / steps as f64);
     next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_travel_guards_non_finite_and_non_positive_inputs() {
+        assert_eq!(clamp_travel(10.0, 0.5, f32::INFINITY), 0.0);
+        assert_eq!(clamp_travel(10.0, 0.0, f32::INFINITY), 0.0);
+        assert_eq!(clamp_travel(10.0, 0.5, f32::NAN), 0.0);
+        assert_eq!(clamp_travel(10.0, 0.5, 0.0), 0.0);
+        assert_eq!(clamp_travel(10.0, 0.5, -10.0), 0.0);
+        assert_eq!(clamp_travel(f32::NAN, 0.5, 160.0), 0.0);
+        assert_eq!(clamp_travel(f32::INFINITY, 0.5, 160.0), 0.0);
+        assert!((clamp_travel(200.0, 0.8, 160.0) - 32.0).abs() < 1e-4);
+        assert!((clamp_travel(-200.0, 0.2, 160.0) + 32.0).abs() < 1e-4);
+    }
 }

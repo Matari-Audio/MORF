@@ -2,7 +2,7 @@
 //! tapered wavy 270° progress arc, radial indicator, and crisp tabular numeral readout.
 
 use crate::paint::{disc, on_sweep, scalloped, solid, stroke, sweep, wavy_sweep};
-use crate::{Axis, Face, Tokens, Tone, Type, Value, drive, label};
+use crate::{Face, Tokens, Tone, Type, Value, drive_travel, label};
 use morf::geometry::Point;
 use morf::prelude::{A11y, CanvasKey, Draw, El, IntoEl, Len, Path, canvas_keyed, col, stack};
 
@@ -87,7 +87,7 @@ pub struct Dial<'t> {
 /// Builds a [`Dial`] bound to `v`.
 pub fn dial<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -> Dial<'t> {
     let id = v.hit_id();
-    let norm = drive(ui, v, Axis::Vertical, false);
+    let norm = drive_travel(ui, v, 160.0, true);
     Dial {
         t,
         id,
