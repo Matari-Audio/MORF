@@ -4,13 +4,13 @@
 //!   mirror symmetry, Obsidian hollow center background check, and modulation arc/bar pixel checks.
 
 use morf::geometry::Point;
-use morf::prelude::{Align, Color, Key, Len, Vec2, block, col, row};
+use morf::prelude::{Align, Color, Cursor, Key, KeyPress, Len, Mods, Vec2, block, col, row, text};
 use morf_kit::paint::on_sweep;
 use morf_kit::testing::{Bench, Call, Recorder, centre, pixel};
 use morf_kit::{Family, ModReach, Polarity, Tokens, Tone};
 use morf_kit_controls::{
-    KnobBody, KnobStyle, MAX_TICKS, SliderStyle, Variant, button, fader, fader_meter, knob,
-    knob_face, pan_wedges, segmented, slider, stepped, toggle, wedge,
+    KnobBody, KnobStyle, MAX_TICKS, SliderStyle, Variant, button, drag_value, fader, fader_meter,
+    knob, knob_face, pan_wedges, segmented, slider, stepped, toggle, vslider, wedge,
 };
 
 fn near(a: [u8; 4], b: [u8; 4], tol: u8) -> bool {
@@ -1308,4 +1308,385 @@ fn obsidian_slider_face_paints_gradient_and_mod_reach() {
         near(dark_px, well, 8),
         "unlit slider tail must remain well {well:?}: {dark_px:?}"
     );
+}
+
+#[test]
+fn drag_value_uses_fixed_120px_throw_and_shift_fine_drag() {
+    let t = Tokens::obsidian();
+    let mut v = Recorder::new("dv", 0.25);
+    let mut b = Bench::new((160.0, 100.0));
+    let mut build = |ui: &mut morf::Ui| {
+        row([drag_value(ui, &t, &mut v).el().w(96.0)])
+            .pad(24.0)
+            .w(Len::Fill)
+            .h(Len::Fill)
+    };
+    b.frame(Default::default(), &mut build);
+    let r = b.rect("dv");
+    assert!(r.h <= 32.0, "compact drag_value height: {r:?}");
+    let p = centre(r);
+
+    // Normal 24px upward drag: 24 / 120 = +0.20 (NOT +1.0 from dividing by rect.h).
+    b.hover(p, &mut build);
+    b.press(p, &mut build);
+    b.move_held(Vec2::new(p.x, p.y - 24.0), false, &mut build);
+    b.release(Vec2::new(p.x, p.y - 24.0), &mut build);
+    drop(build);
+    let after_coarse = v.norm;
+    assert!(
+        (after_coarse - 0.45).abs() < 1e-3,
+        "24px drag must move ~0.20 on 120px throw (got {after_coarse})"
+    );
+    assert!(v.bracketed(), "coarse drag bracketed: {:?}", v.calls);
+    assert_eq!(v.count(|c| matches!(c, Call::Begin)), 1);
+
+    // Shift + 24px upward drag: advance past double-click window, then 24 * 0.1 / 120 = +0.02.
+    let mut build = |ui: &mut morf::Ui| {
+        row([drag_value(ui, &t, &mut v).el().w(96.0)])
+            .pad(24.0)
+            .w(Len::Fill)
+            .h(Len::Fill)
+    };
+    for _ in 0..25 {
+        b.frame(Default::default(), &mut build);
+    }
+    b.press(p, &mut build);
+    b.move_held(Vec2::new(p.x, p.y - 24.0), true, &mut build);
+    b.release(Vec2::new(p.x, p.y - 24.0), &mut build);
+    drop(build);
+    assert!(
+        (v.norm - 0.47).abs() < 1e-3,
+        "Shift+24px drag must move ~0.02 (got {})",
+        v.norm
+    );
+    assert!(v.bracketed(), "fine drag bracketed: {:?}", v.calls);
+    assert_eq!(v.count(|c| matches!(c, Call::Begin)), 2);
+}
+
+#[test]
+fn focus_visible_paints_focus_ring_across_all_controls() {
+    let mut t = Tokens::graphite();
+    t.chrome.focus_ring = Tone::Danger;
+
+    let check = |name: &str,
+                 focus_id: &str,
+                 sample: fn(morf::Rect) -> (f32, f32),
+                 t: &Tokens,
+                 build: &mut dyn FnMut(&mut morf::Ui) -> morf::El| {
+        let want = t.tone(Tone::Danger).to_srgb_rgba8();
+        let mut b = Bench::new((220.0, 120.0));
+        b.frame(Default::default(), build);
+        let r = b.rect(focus_id);
+        let idle_px = b.render(2.0);
+
+        // Warm Ui transitions from unfocused -> keyboard-visible focus.
+        b.ui.focus(focus_id);
+        b.frame(Default::default(), build);
+        let focused_px = b.render(2.0);
+        assert_eq!(
+            b.rect(focus_id),
+            r,
+            "{name}: focus must not shift layout rect"
+        );
+
+        let (sx, sy) = sample(r);
+        let before = pixel(&idle_px, sx * 2.0, sy * 2.0);
+        let after = pixel(&focused_px, sx * 2.0, sy * 2.0);
+        assert!(
+            !near(before, after, 12) && near(after, want, 24),
+            "{name}: focus ring must render {want:?} at ({sx:.1}, {sy:.1}), before={before:?}, after={after:?}"
+        );
+    };
+
+    let top_mid = |r: morf::Rect| (r.x + r.w * 0.5, r.y + 0.75);
+
+    // 1. Horizontal slider (Graphite + Studio).
+    for (label, tok) in [
+        ("slider(graphite)", t.clone()),
+        ("slider(studio)", {
+            let mut ts = Tokens::studio();
+            ts.chrome.focus_ring = Tone::Danger;
+            ts
+        }),
+    ] {
+        let mut v = Recorder::new("s", 0.5);
+        check(label, "s", top_mid, &tok, &mut |ui| {
+            col([slider(ui, &tok, &mut v).el()])
+                .align(Align::Stretch)
+                .pad(16.0)
+                .fill(tok.tone(Tone::Canvas))
+        });
+    }
+
+    // 2. Vertical slider.
+    {
+        let mut v = Recorder::new("vs", 0.5);
+        check("vslider", "vs", top_mid, &t, &mut |ui| {
+            row([vslider(ui, &t, &mut v).el().h(80.0)])
+                .pad(16.0)
+                .fill(t.tone(Tone::Canvas))
+        });
+    }
+
+    // 3. Fader over opaque child block.
+    {
+        let mut v = Recorder::new("fd", 0.5);
+        check("fader", "fd", top_mid, &t, &mut |ui| {
+            row([fader(
+                ui,
+                &t,
+                &mut v,
+                block(Len::Fill, Len::Fill).fill(t.tone(Tone::Well)),
+                false,
+            )
+            .w(t.size.control)
+            .el()])
+            .align(Align::Stretch)
+            .h(Len::Fill)
+            .pad(16.0)
+            .fill(t.tone(Tone::Canvas))
+        });
+    }
+
+    // 4. DragValue across all three families: verify BOTH top edge and bottom edge (over meter_line).
+    let bottom_left = |r: morf::Rect| (r.x + r.w * 0.25, r.y + r.h - 0.75);
+    for family in [Family::Studio, Family::Graphite, Family::Obsidian] {
+        let mut tf = Tokens::for_family(family);
+        tf.chrome.focus_ring = Tone::Danger;
+        let mut v = Recorder::new("dv", 0.5);
+        check(
+            &format!("drag_value({family:?}, top)"),
+            "dv",
+            top_mid,
+            &tf,
+            &mut |ui| {
+                row([drag_value(ui, &tf, &mut v).el().w(96.0)])
+                    .pad(16.0)
+                    .fill(tf.tone(Tone::Canvas))
+            },
+        );
+        check(
+            &format!("drag_value({family:?}, bottom)"),
+            "dv",
+            bottom_left,
+            &tf,
+            &mut |ui| {
+                row([drag_value(ui, &tf, &mut v).el().w(96.0)])
+                    .pad(16.0)
+                    .fill(tf.tone(Tone::Canvas))
+            },
+        );
+    }
+    {
+        let mut v = Recorder::new("dv_fit", 0.5);
+        let mut b = Bench::new((220.0, 80.0));
+        let mut build = |ui: &mut morf::Ui| {
+            row([drag_value(ui, &t, &mut v).el()])
+                .pad(16.0)
+                .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Default::default(), &mut build);
+        let idle_r = b.rect("dv_fit");
+        b.ui.focus("dv_fit");
+        b.frame(Default::default(), &mut build);
+        let focused_r = b.rect("dv_fit");
+        assert!(
+            idle_r.w > 0.0 && focused_r == idle_r,
+            "intrinsic drag_value width preserved: idle={idle_r:?}, focused={focused_r:?}"
+        );
+    }
+
+    // 5. Wedge.
+    {
+        let mut v = Recorder::new("wg", 0.5);
+        check("wedge", "wg", top_mid, &t, &mut |ui| {
+            row([wedge(ui, &t, &mut v).el().size(120.0, 24.0)])
+                .pad(16.0)
+                .fill(t.tone(Tone::Canvas))
+        });
+    }
+
+    // 6. PanWedges.
+    {
+        let mut v = Recorder::new("pw", 0.5);
+        check("pan_wedges", "pw", top_mid, &t, &mut |ui| {
+            row([pan_wedges(ui, &t, &mut v).el().size(120.0, 24.0)])
+                .pad(16.0)
+                .fill(t.tone(Tone::Canvas))
+        });
+    }
+
+    // 7. FaderMeter.
+    {
+        let mut v = Recorder::new("fm", 0.5);
+        check("fader_meter", "fm", top_mid, &t, &mut |ui| {
+            row([fader_meter(ui, &t, &mut v, [0.8, 0.8])
+                .el()
+                .size(32.0, 80.0)])
+            .pad(16.0)
+            .fill(t.tone(Tone::Canvas))
+        });
+    }
+
+    // 8. Toggle across all three families (memoized).
+    for family in [Family::Studio, Family::Graphite, Family::Obsidian] {
+        let mut tf = Tokens::for_family(family);
+        tf.chrome.focus_ring = Tone::Danger;
+        let mut sw = Recorder::new("tg", 0.0);
+        sw.steps = 1;
+        check(
+            &format!("toggle({family:?})"),
+            "tg",
+            top_mid,
+            &tf,
+            &mut |ui| {
+                row([toggle(ui, &tf, &mut sw).label("BYPASS").el()])
+                    .pad(16.0)
+                    .fill(tf.tone(Tone::Canvas))
+            },
+        );
+    }
+
+    // 9. Segmented cells (standard and tabs, memoized) including selected Graphite cell bottom edge.
+    for tabs in [false, true] {
+        let mut sel = 0usize;
+        check(
+            if tabs { "segmented(tabs)" } else { "segmented" },
+            "sg:1",
+            top_mid,
+            &t,
+            &mut |ui| {
+                let s = segmented(ui, &t, "sg", &mut sel, &["One", "Two", "Three"]);
+                row([if tabs { s.tabs().el() } else { s.el() }])
+                    .pad(16.0)
+                    .fill(t.tone(Tone::Canvas))
+            },
+        );
+        check(
+            if tabs {
+                "segmented(tabs, selected bottom)"
+            } else {
+                "segmented(selected bottom)"
+            },
+            "sg:0",
+            bottom_left,
+            &t,
+            &mut |ui| {
+                let s = segmented(ui, &t, "sg", &mut sel, &["One", "Two", "Three"]);
+                row([if tabs { s.tabs().el() } else { s.el() }])
+                    .pad(16.0)
+                    .fill(t.tone(Tone::Canvas))
+            },
+        );
+    }
+
+    // 10. Tab-key focus visibly changes Toggle and Segmented memo output.
+    {
+        let mut sw = Recorder::new("tab_tg", 0.0);
+        sw.steps = 1;
+        let mut b = Bench::new((160.0, 60.0));
+        let mut build = |ui: &mut morf::Ui| {
+            row([toggle(ui, &t, &mut sw).label("ON").el()])
+                .pad(16.0)
+                .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Default::default(), &mut build);
+        let idle = format!("{:?}", b.ui.scene().commands);
+        b.frame(
+            morf::prelude::Input {
+                keys: vec![KeyPress {
+                    key: Key::Tab,
+                    mods: Mods::default(),
+                }],
+                ..Default::default()
+            },
+            &mut build,
+        );
+        let focused = format!("{:?}", b.ui.scene().commands);
+        assert!(b.ui.focus_visible("tab_tg"));
+        assert_ne!(idle, focused, "Tab focus must invalidate Toggle memo");
+    }
+}
+
+#[test]
+fn toggle_hover_feedback_changes_rendered_pixels() {
+    for family in [Family::Studio, Family::Graphite, Family::Obsidian] {
+        let t = Tokens::for_family(family);
+        let mut sw = Recorder::new("tg", 0.0);
+        sw.steps = 1;
+        let mut b = Bench::new((160.0, 60.0));
+        let mut build = |ui: &mut morf::Ui| {
+            row([toggle(ui, &t, &mut sw).label("ON").el()])
+                .pad(16.0)
+                .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Default::default(), &mut build);
+        let r = b.rect("tg");
+        let idle_px = b.render(2.0);
+        for _ in 0..16 {
+            b.hover(centre(r), &mut build);
+        }
+        let hover_px = b.render(2.0);
+        let sx = (r.x + 2.0) * 2.0;
+        let sy = (r.y + r.h * 0.5) * 2.0;
+        assert_ne!(
+            pixel(&idle_px, sx, sy),
+            pixel(&hover_px, sx, sy),
+            "{family:?} toggle hover must visibly change fill"
+        );
+    }
+}
+
+#[test]
+fn continuous_controls_report_resize_cursors_and_disabled_keeps_default() {
+    type Make = fn(&mut morf::Ui, &Tokens, &mut Recorder) -> morf::El;
+    let t = Tokens::obsidian();
+    let cases: [(&str, Cursor, Make); 9] = [
+        ("slider", Cursor::EwResize, |ui, t, v| {
+            slider(ui, t, v).el().size(120.0, 24.0)
+        }),
+        ("vslider", Cursor::NsResize, |ui, t, v| {
+            vslider(ui, t, v).el().size(24.0, 80.0)
+        }),
+        ("fader", Cursor::NsResize, |ui, t, v| {
+            fader(ui, t, v, block(Len::Fill, Len::Fill), false)
+                .w(24.0)
+                .el()
+                .h(80.0)
+        }),
+        ("fader_meter", Cursor::NsResize, |ui, t, v| {
+            fader_meter(ui, t, v, [0.5, 0.5]).el().size(28.0, 80.0)
+        }),
+        ("knob", Cursor::NsResize, |ui, t, v| knob(ui, t, v).el()),
+        ("capsule", Cursor::NsResize, |ui, t, v| {
+            knob(ui, t, v).capsule(28.0, text("0.5"))
+        }),
+        ("drag_value", Cursor::NsResize, |ui, t, v| {
+            drag_value(ui, t, v).el().w(80.0)
+        }),
+        ("wedge", Cursor::EwResize, |ui, t, v| {
+            wedge(ui, t, v).el().size(100.0, 20.0)
+        }),
+        ("pan_wedges", Cursor::EwResize, |ui, t, v| {
+            pan_wedges(ui, t, v).el().size(100.0, 20.0)
+        }),
+    ];
+    for (name, want, make) in cases {
+        for disabled in [false, true] {
+            let mut v = Recorder::new(name, 0.5);
+            let mut b = Bench::new((200.0, 160.0));
+            let mut build = |ui: &mut morf::Ui| {
+                let el = make(ui, &t, &mut v);
+                row([if disabled { el.disabled() } else { el }]).pad(16.0)
+            };
+            b.frame(Default::default(), &mut build);
+            b.hover(centre(b.rect(name)), &mut build);
+            let expected = if disabled { Cursor::Default } else { want };
+            assert_eq!(
+                b.ui.cursor(),
+                expected,
+                "{name} (disabled={disabled}) cursor mismatch"
+            );
+        }
+    }
 }

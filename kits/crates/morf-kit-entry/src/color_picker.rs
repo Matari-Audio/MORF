@@ -1,9 +1,9 @@
 //! Interactive 2D saturation-value field + 360° hue strip studio colour picker.
 
 use morf::Ui;
-use morf::geometry::Point;
+use morf::geometry::{Point, Rect};
 use morf::prelude::{
-    A11y, Align, CanvasKey, Color, ColorStop, Cursor, Draw, El, Gradient, Len, Paint, Path,
+    A11y, Align, CanvasKey, Color, ColorStop, Cursor, Draw, El, Gradient, Key, Len, Paint, Path,
     canvas_keyed, col,
 };
 use morf_kit::Tokens;
@@ -132,6 +132,40 @@ pub fn color_picker(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
             changed = true;
         }
     }
+    if ui.focused(&sv_id) {
+        const STEP: f32 = 0.05;
+        for k in ui.keys() {
+            let fine = if k.mods.shift { 0.1 } else { 1.0 };
+            let d = STEP * fine;
+            let (ns, nv) = match k.key {
+                Key::Left => ((state.sat - d).clamp(0.0, 1.0), state.val),
+                Key::Right => ((state.sat + d).clamp(0.0, 1.0), state.val),
+                Key::Down => (state.sat, (state.val - d).clamp(0.0, 1.0)),
+                Key::Up => (state.sat, (state.val + d).clamp(0.0, 1.0)),
+                _ => continue,
+            };
+            if (ns - state.sat).abs() > 1e-5 || (nv - state.val).abs() > 1e-5 {
+                state.sat = ns;
+                state.val = nv;
+                changed = true;
+            }
+        }
+    } else if ui.focused(&hue_id) {
+        const HUE_STEP: f32 = 18.0;
+        for k in ui.keys() {
+            let fine = if k.mods.shift { 0.1 } else { 1.0 };
+            let d = HUE_STEP * fine;
+            let nh = match k.key {
+                Key::Left | Key::Down => (state.hue - d).clamp(0.0, 359.95),
+                Key::Right | Key::Up => (state.hue + d).clamp(0.0, 359.95),
+                _ => continue,
+            };
+            if (nh - state.hue).abs() > 1e-4 {
+                state.hue = nh;
+                changed = true;
+            }
+        }
+    }
 
     if changed {
         *color = hsv_to_color(state.hue, state.sat, state.val);
@@ -140,17 +174,28 @@ pub fn color_picker(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
     *ui.local::<PickerState>(id) = state;
 
     let (hue, sat, val) = (state.hue, state.sat, state.val);
+    let sv_focus = ui
+        .focus_visible(&sv_id)
+        .then(|| t.tone(t.chrome.focus_ring));
+    let hue_focus = ui
+        .focus_visible(&hue_id)
+        .then(|| t.tone(t.chrome.focus_ring));
+    let focus_w = t.chrome.focus_width;
+    let radius = t.chrome.field.radius;
     let sv_key = CanvasKey::new(0x6370_7376)
         .f32((hue * 8.0).round())
         .f32((sat * 512.0).round())
         .f32((val * 512.0).round())
+        .opt_color(sv_focus)
+        .f32(focus_w)
+        .f32(radius)
         .finish();
     let sv_el = canvas_keyed(sv_key, move |r| {
         if r.w <= 1.0 || r.h <= 1.0 {
             return vec![];
         }
         const BANDS: usize = 20;
-        let mut draws = Vec::with_capacity(BANDS + 3);
+        let mut draws = Vec::with_capacity(BANDS + 4);
         let bh = r.h / BANDS as f32;
         for b in 0..BANDS {
             let v_mid = 1.0 - (b as f32 + 0.5) / BANDS as f32;
@@ -188,11 +233,25 @@ pub fn color_picker(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
             solid(Color::from_rgba8(255, 255, 255, 245)),
             stroke(1.5, false),
         ));
+        if let Some(fc) = sv_focus {
+            let half = focus_w * 0.5;
+            let mut p = Path::new();
+            p.rounded_rect(
+                Rect {
+                    x: r.x + half,
+                    y: r.y + half,
+                    w: (r.w - focus_w).max(0.0),
+                    h: (r.h - focus_w).max(0.0),
+                },
+                (radius - half).max(0.0),
+            );
+            draws.push(Draw::stroke(p, solid(fc), stroke(focus_w, false)));
+        }
         draws
     })
     .w(Len::Fill)
     .h(116.0)
-    .radius(t.chrome.field.radius)
+    .radius(radius)
     .clip()
     .cursor(Cursor::Crosshair)
     .a11y(A11y::new("Saturation and brightness", "slider"))
@@ -201,6 +260,9 @@ pub fn color_picker(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
 
     let hue_key = CanvasKey::new(0x6370_6875)
         .f32((hue * 8.0).round())
+        .opt_color(hue_focus)
+        .f32(focus_w)
+        .f32(radius)
         .finish();
     let hue_el = canvas_keyed(hue_key, move |r| {
         if r.w <= 1.0 || r.h <= 1.0 {
@@ -229,11 +291,25 @@ pub fn color_picker(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
             solid(Color::from_rgba8(255, 255, 255, 248)),
             stroke(1.4, false),
         ));
+        if let Some(fc) = hue_focus {
+            let half = focus_w * 0.5;
+            let mut p = Path::new();
+            p.rounded_rect(
+                Rect {
+                    x: r.x + half,
+                    y: r.y + half,
+                    w: (r.w - focus_w).max(0.0),
+                    h: (r.h - focus_w).max(0.0),
+                },
+                (radius - half).max(0.0),
+            );
+            draws.push(Draw::stroke(p, solid(fc), stroke(focus_w, false)));
+        }
         draws
     })
     .w(Len::Fill)
     .h(14.0)
-    .radius(t.chrome.field.radius)
+    .radius(radius)
     .clip()
     .cursor(Cursor::EwResize)
     .a11y(A11y::new("Hue", "slider"))

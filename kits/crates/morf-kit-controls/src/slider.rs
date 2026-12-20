@@ -6,13 +6,18 @@ use std::borrow::Cow;
 use morf::Id;
 use morf::geometry::{Point, Rect};
 use morf::prelude::{
-    A11y, Align, CanvasKey, Color, Draw, El, IntoEl, Len, MemoToken, Path, block, canvas_keyed,
-    col, row, spacer, stack,
+    A11y, Align, CanvasKey, Color, Cursor, Draw, El, IntoEl, Len, MemoToken, Path, block,
+    canvas_keyed, col, row, spacer, stack,
 };
 use morf_kit::paint::{box_fade, disc, linear_fade, linear_stops, solid, stroke};
 use morf_kit::{
-    Axis, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, at, drive, ink_text,
+    Axis, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, at, drive,
+    drive_travel, ink_text,
 };
+
+/// Fixed vertical pointer travel (px) for a full 0..=1 sweep of [`drag_value`],
+/// matching `param_field` so compact numeric boxes never sweep end-to-end in 24 px.
+const DRAG_VALUE_THROW_PX: f32 = 120.0;
 
 /// How a [`slider`] is painted.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -133,6 +138,7 @@ pub struct Slider<'t> {
     said: Option<(Cow<'static, str>, String)>,
     norm: f64,
     hover: f32,
+    focus: bool,
     style: SliderStyle,
     polarity: Polarity,
     modulation: Option<ModSpan>,
@@ -165,6 +171,7 @@ fn linear<'t>(
         t,
         memo: ui.memo_token(),
         hover: morf_kit::hover(ui, t, id),
+        focus: ui.focus_visible(id),
         said: said(ui, v),
         id,
         norm,
@@ -258,6 +265,7 @@ pub fn slider_face(t: &Tokens, norm: f32) -> SliderFace<'_> {
             mod_reach: None,
             norm: norm.clamp(0.0, 1.0),
             hover: 0.0,
+            focus: false,
         },
         thickness: None,
     }
@@ -349,6 +357,7 @@ struct RailArgs {
     mod_reach: Option<ModReach>,
     norm: f32,
     hover: f32,
+    focus: bool,
 }
 
 struct RailPalette {
@@ -359,6 +368,7 @@ struct RailPalette {
     edge: Option<morf::prelude::Color>,
     detent: Option<morf::prelude::Color>,
     mod_c: Option<morf::prelude::Color>,
+    focus: Option<morf::prelude::Color>,
 }
 
 fn resolve_rail(t: &Tokens, a: &RailArgs) -> RailPalette {
@@ -385,6 +395,7 @@ fn resolve_rail(t: &Tokens, a: &RailArgs) -> RailPalette {
                 a.modulation
                     .map(|m| t.tone(m.tone.unwrap_or(t.chrome.mod_tone)))
             }),
+        focus: a.focus.then(|| t.tone(t.chrome.focus_ring)),
     }
 }
 
@@ -398,13 +409,16 @@ fn rail_key(t: &Tokens, a: &RailArgs, p: &RailPalette) -> u64 {
         .f32(t.stroke.regular)
         .f32(t.chrome.gradient_tail)
         .f32(t.chrome.field.border_width)
+        .f32(t.chrome.focus_width)
+        .f32(t.chrome.field.radius)
         .color(p.track)
         .color(p.fill)
         .opt_color(p.thumb)
         .opt_color(p.border)
         .opt_color(p.edge)
         .opt_color(p.detent)
-        .opt_color(p.mod_c);
+        .opt_color(p.mod_c)
+        .opt_color(p.focus);
     let k = a.origin.map_or_else(|| k.u64(0), |o| k.u64(1).f32(o));
     let k = a
         .modulation
@@ -482,10 +496,12 @@ fn rail_canvas(t: &Tokens, a: RailArgs, p: RailPalette, key: u64) -> El {
         let mc = p.mod_c?;
         Some((m.bounds(), m.live_span(a.norm), mc))
     });
-    let (hair, regular, bw, tail_alpha) = (
+    let (hair, regular, bw, fw, field_r, tail_alpha) = (
         t.stroke.hairline,
         t.stroke.regular,
         t.chrome.field.border_width,
+        t.chrome.focus_width,
+        t.chrome.field.radius,
         t.chrome.gradient_tail.clamp(0.08, 0.9),
     );
     let vertical = s.axis == Axis::Vertical;
@@ -594,6 +610,24 @@ fn rail_canvas(t: &Tokens, a: RailArgs, p: RailPalette, key: u64) -> El {
             };
             out.push(Draw::fill(disc(c, tr), solid(ink)));
         }
+        if let Some(fc) = p.focus {
+            let half = fw * 0.5;
+            let ring_r = Rect {
+                x: r.x + half,
+                y: r.y + half,
+                w: (r.w - fw).max(0.0),
+                h: (r.h - fw).max(0.0),
+            };
+            let rr = if s.round {
+                let base_r = if s.rail >= 1.0 { cross * 0.5 } else { field_r };
+                (base_r - half).max(0.0)
+            } else {
+                0.0
+            };
+            let mut p = Path::new();
+            p.rounded_rect(ring_r, rr);
+            out.push(Draw::stroke(p, solid(fc), stroke(fw, false)));
+        }
         out
     })
 }
@@ -619,11 +653,18 @@ impl IntoEl for Slider<'_> {
             mod_reach: self.mod_reach,
             norm,
             hover: self.hover,
+            focus: self.focus,
         };
         let pal = resolve_rail(t, &args);
         let rkey = rail_key(t, &args, &pal);
+        let cursor = if self.style.axis == Axis::Vertical {
+            Cursor::NsResize
+        } else {
+            Cursor::EwResize
+        };
         if self.said.is_some() {
             return said_as(rail(t, args, pal, rkey), self.said, "slider")
+                .cursor(cursor)
                 .focusable()
                 .id(self.id);
         }
@@ -635,7 +676,7 @@ impl IntoEl for Slider<'_> {
             .finish();
         let id = self.id;
         self.memo.memo(slot, key, move || {
-            rail(t, args, pal, rkey).focusable().id(id)
+            rail(t, args, pal, rkey).cursor(cursor).focusable().id(id)
         })
     }
 }
@@ -672,6 +713,7 @@ pub struct Fader<'t> {
     id: Id,
     said: Option<(Cow<'static, str>, String)>,
     norm: f64,
+    focus: bool,
     under: El,
     style: FaderStyle,
     w: Len,
@@ -691,6 +733,7 @@ pub fn fader<'t>(
         said: said(ui, v),
         id,
         norm,
+        focus: ui.focus_visible(id),
         under,
         style: FaderStyle::default(),
         w: Len::Fill,
@@ -775,8 +818,18 @@ impl IntoEl for Fader<'_> {
             1.0 - self.norm as f32,
             grip.id(self.id.join("thumb")).pass_through(),
         ));
+        if self.focus {
+            layers.push(
+                block(Len::Pct(100.0), Len::Pct(100.0))
+                    .stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width)
+                    .pass_through(),
+            );
+        }
         let el = stack(layers).w(self.w).h(Len::Pct(100.0));
-        said_as(el, self.said, "slider").focusable().id(self.id)
+        said_as(el, self.said, "slider")
+            .cursor(Cursor::NsResize)
+            .focusable()
+            .id(self.id)
     }
 }
 
@@ -790,17 +843,19 @@ pub struct DragValue<'t> {
     text: String,
     norm: f32,
     hover: f32,
+    focus: bool,
     label: bool,
     a11y: bool,
 }
 
 pub fn drag_value<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> DragValue<'t> {
-    let norm = drive(ui, v, Axis::Vertical, false) as f32;
+    let norm = drive_travel(ui, v, DRAG_VALUE_THROW_PX, false) as f32;
     let id = v.hit_id();
     DragValue {
         t,
         memo: ui.memo_token(),
         hover: morf_kit::hover(ui, t, id),
+        focus: ui.focus_visible(id),
         name: v.label(),
         text: v.text(),
         norm: norm.clamp(0.0, 1.0),
@@ -833,6 +888,9 @@ impl IntoEl for DragValue<'_> {
             t.tone(fc.fill).mix(t.tone(fc.hover_fill), self.hover)
         };
         let border = fc.border.map(|b| (t.tone(b), fc.border_width));
+        let focus = self.focus;
+        let focus_c = t.tone(t.chrome.focus_ring);
+        let focus_w = t.chrome.focus_width;
         let build = move |name: Cow<'static, str>, text: String, a11y: bool| {
             let mut parts = Vec::new();
             let said = if a11y {
@@ -880,18 +938,33 @@ impl IntoEl for DragValue<'_> {
                 .align(Align::Center)
                 .pad((t.space.s, 0.0))
                 .grow(1.0);
-            let mut el = col([content, meter_line])
+            let mut inner = col([content, meter_line])
                 .align(Align::Stretch)
                 .h(t.size.control)
                 .radius(fc.radius)
                 .clip()
                 .fill(fill);
-            if let Some((bc, bw)) = border
-                && bw > 0.0
-            {
-                el = el.stroke(bc, bw);
-            }
-            said_as(el, said, "slider").focusable().id(self.id)
+            let el = if focus {
+                let ring = block(Len::Pct(100.0), Len::Pct(100.0))
+                    .radius(fc.radius)
+                    .stroke(focus_c, focus_w)
+                    .pass_through();
+                stack([inner.anchor_xy(Align::Stretch, Align::Stretch), ring])
+                    .h(t.size.control)
+                    .radius(fc.radius)
+                    .clip()
+            } else {
+                if let Some((bc, bw)) = border
+                    && bw > 0.0
+                {
+                    inner = inner.stroke(bc, bw);
+                }
+                inner
+            };
+            said_as(el, said, "slider")
+                .cursor(Cursor::NsResize)
+                .focusable()
+                .id(self.id)
         };
         if self.a11y {
             return build(self.name, self.text, true);
@@ -900,6 +973,7 @@ impl IntoEl for DragValue<'_> {
         let mut k = CanvasKey::new(0x4d44_7261)
             .u64(slot)
             .bool(self.label)
+            .bool(focus)
             .f32(self.norm)
             .bool(t.chrome.gradient_accent)
             .color(t.tone(Tone::Accent))
@@ -915,6 +989,9 @@ impl IntoEl for DragValue<'_> {
             .f32(t.space.s)
             .f32(t.size.control)
             .f32(fc.radius);
+        if focus {
+            k = k.color(focus_c).f32(focus_w);
+        }
         if self.label {
             k = k
                 .str(&self.name)
@@ -957,6 +1034,7 @@ pub struct Wedge<'t> {
     said: Option<(Cow<'static, str>, String)>,
     norm: f64,
     hover: f32,
+    focus: bool,
     split: Option<f32>,
     track: Tone,
     fill: Tone,
@@ -971,6 +1049,7 @@ pub fn wedge<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> Wedge<
         t,
         memo: ui.memo_token(),
         hover: morf_kit::hover(ui, t, id),
+        focus: ui.focus_visible(id),
         said: said(ui, v),
         id,
         norm,
@@ -1023,6 +1102,8 @@ impl IntoEl for Wedge<'_> {
             .tone(self.over)
             .mix(t.tone(Tone::Ink), 0.12 + self.hover * 0.14);
         let split = self.split;
+        let focus_c = self.focus.then(|| t.tone(t.chrome.focus_ring));
+        let fw = t.chrome.focus_width;
         let ckey = CanvasKey::new(0x7765_6467)
             .f32(norm)
             .f32(self.hover)
@@ -1031,6 +1112,8 @@ impl IntoEl for Wedge<'_> {
             .color(track_c)
             .color(fill_c)
             .color(over_c)
+            .opt_color(focus_c)
+            .f32(fw)
             .finish();
         let h_default = (t.size.control * 0.62).max(10.0);
         let build = |id: Id, said: Option<(Cow<'static, str>, String)>| {
@@ -1060,11 +1143,22 @@ impl IntoEl for Wedge<'_> {
                         out.push(Draw::fill(trap(0.0, norm), solid(fill_c)));
                     }
                 }
+                if let Some(fc) = focus_c {
+                    let half = fw * 0.5;
+                    out.push(Draw::stroke(
+                        fill_rect(x + half, y + half, (w - fw).max(0.0), (h - fw).max(0.0)),
+                        solid(fc),
+                        stroke(fw, false),
+                    ));
+                }
                 out
             })
             .w(Len::Fill)
             .h(h_default);
-            said_as(el, said, "slider").focusable().id(id)
+            said_as(el, said, "slider")
+                .cursor(Cursor::EwResize)
+                .focusable()
+                .id(id)
         };
         if self.said.is_some() {
             return build(self.id, self.said);
@@ -1092,6 +1186,7 @@ pub struct PanWedges<'t> {
     said: Option<(Cow<'static, str>, String)>,
     norm: f64,
     hover: f32,
+    focus: bool,
     track: Tone,
     fill: Tone,
 }
@@ -1104,6 +1199,7 @@ pub fn pan_wedges<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> P
         t,
         memo: ui.memo_token(),
         hover: morf_kit::hover(ui, t, id),
+        focus: ui.focus_visible(id),
         said: said(ui, v),
         id,
         norm,
@@ -1141,12 +1237,16 @@ impl IntoEl for PanWedges<'_> {
         let track_c = t.tone(Tone::Well).mix(t.tone(self.track), 0.52);
         let fill_c = t.tone(self.fill).mix(t.tone(Tone::Ink), self.hover * 0.16);
         let ink_c = t.tone(Tone::Ink);
+        let focus_c = self.focus.then(|| t.tone(t.chrome.focus_ring));
+        let fw = t.chrome.focus_width;
         let ckey = CanvasKey::new(0x7061_6e77)
             .f32(val)
             .f32(self.hover)
             .color(track_c)
             .color(fill_c)
             .color(ink_c)
+            .opt_color(focus_c)
+            .f32(fw)
             .finish();
         let h_default = (t.size.control * 0.65).max(12.0);
         let build = |id: Id, said: Option<(Cow<'static, str>, String)>| {
@@ -1204,11 +1304,22 @@ impl IntoEl for PanWedges<'_> {
                         solid(ink_c),
                     ));
                 }
+                if let Some(fc) = focus_c {
+                    let half = fw * 0.5;
+                    out.push(Draw::stroke(
+                        fill_rect(x + half, y + half, (w - fw).max(0.0), (h - fw).max(0.0)),
+                        solid(fc),
+                        stroke(fw, false),
+                    ));
+                }
                 out
             })
             .w(Len::Fill)
             .h(h_default);
-            said_as(el, said, "slider").focusable().id(id)
+            said_as(el, said, "slider")
+                .cursor(Cursor::EwResize)
+                .focusable()
+                .id(id)
         };
         if self.said.is_some() {
             return build(self.id, self.said);
@@ -1237,6 +1348,7 @@ pub struct FaderMeter<'t> {
     said: Option<(Cow<'static, str>, String)>,
     norm: f64,
     hover: f32,
+    focus: bool,
     peaks: [f32; 2],
     zero_at: f32,
     ticks: Vec<f32>,
@@ -1256,6 +1368,7 @@ pub fn fader_meter<'t>(
         t,
         memo: ui.memo_token(),
         hover: morf_kit::hover(ui, t, id),
+        focus: ui.focus_visible(id),
         said: said(ui, v),
         id,
         norm,
@@ -1301,6 +1414,8 @@ impl IntoEl for FaderMeter<'_> {
         let border_c = t.tone(Tone::Hairline);
         let cap_c = ink_c.mix(Color::from_hex(0xFFFFFF), self.hover * 0.25);
         let hair = t.stroke.hairline;
+        let focus_c = self.focus.then(|| t.tone(t.chrome.focus_ring));
+        let fw = t.chrome.focus_width;
         let mut ck = CanvasKey::new(0x6661_6d74)
             .f32(norm)
             .f32(self.hover)
@@ -1311,6 +1426,8 @@ impl IntoEl for FaderMeter<'_> {
             .color(ink_c)
             .color(border_c)
             .color(cap_c)
+            .opt_color(focus_c)
+            .f32(fw)
             .f32(hair)
             .u64(ticks.len() as u64);
         for &tk in &ticks {
@@ -1420,11 +1537,22 @@ impl IntoEl for FaderMeter<'_> {
                     fill_rect(x + 2.0, cy - 0.5, (w - 4.0).max(1.0), 1.0),
                     solid(well_c.with_alpha(0.28)),
                 ));
+                if let Some(fc) = focus_c {
+                    let half = fw * 0.5;
+                    out.push(Draw::stroke(
+                        fill_rect(x + half, y + half, (w - fw).max(0.0), (h - fw).max(0.0)),
+                        solid(fc),
+                        stroke(fw, false),
+                    ));
+                }
                 out
             })
             .w(w_default)
             .h(Len::Fill);
-            said_as(el, said, "slider").focusable().id(id)
+            said_as(el, said, "slider")
+                .cursor(Cursor::NsResize)
+                .focusable()
+                .id(id)
         };
         if self.said.is_some() {
             return build(self.id, self.said);

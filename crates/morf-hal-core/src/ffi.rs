@@ -465,6 +465,91 @@ pub struct ValidatedStrokeWindow {
     pub height: u32,
 }
 
+/// Summary of stroke commands in a [`CommandStream`] used by all GPU backends to pre-size
+/// pipelines and the union-stroke coverage scratch texture before recording a render pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StrokeStreamSummary {
+    pub has_stroke: bool,
+    pub union_scratch_extent: Option<[u32; 2]>,
+}
+
+/// Scans `stream` once for stroke commands, returning whether any stroke is drawn and the
+/// maximum `[width, height]` extent required by any union stroke coverage window.
+#[must_use]
+pub fn scan_stroke_requirements(stream: &crate::CommandStream<'_>) -> StrokeStreamSummary {
+    let mut summary = StrokeStreamSummary::default();
+    for cmd in stream.commands() {
+        if let crate::GpuCommand::DrawStroke(s) = cmd {
+            summary.has_stroke = true;
+            if s.union {
+                let w = s.window[2].saturating_sub(s.window[0]);
+                let h = s.window[3].saturating_sub(s.window[1]);
+                if w > 0 && h > 0 {
+                    summary.union_scratch_extent = Some(match summary.union_scratch_extent {
+                        Some([aw, ah]) => [aw.max(w), ah.max(h)],
+                        None => [w, h],
+                    });
+                }
+            }
+        }
+    }
+    summary
+}
+
+/// Computes the monotonic 64 px-bucketed scratch texture extent covering both `current` and
+/// `need`, returning `None` when `current` already covers `need` (and is non-empty).
+///
+/// Growing monotonically in 64 px steps prevents both 1 px reallocation churn during animated
+/// resizes and alternating wide/tall aspect-ratio thrashing across frames.
+#[inline]
+#[must_use]
+pub const fn grow_stroke_scratch_extent(current: [u32; 2], need: [u32; 2]) -> Option<[u32; 2]> {
+    if need[0] == 0 || need[1] == 0 {
+        return None;
+    }
+    if current[0] >= need[0] && current[1] >= need[1] {
+        return None;
+    }
+    let w = if need[0] > current[0] {
+        need[0]
+    } else {
+        current[0]
+    };
+    let h = if need[1] > current[1] {
+        need[1]
+    } else {
+        current[1]
+    };
+    let bw = if w < 64 { 64 } else { w };
+    let bh = if h < 64 { 64 } else { h };
+    let aw = match bw.checked_next_multiple_of(64) {
+        Some(v) => v,
+        None => bw,
+    };
+    let ah = match bh.checked_next_multiple_of(64) {
+        Some(v) => v,
+        None => bh,
+    };
+    Some([aw, ah])
+}
+
+/// Converts a floating-point root-space stroke bounding rect `[x, y, w, h]` into a clamped
+/// integer coverage window `[x0, y0, x1, y1]` guaranteed to satisfy `x0 < x1 <= viewport[0]`
+/// and `y0 < y1 <= viewport[1]`. Returns `None` for non-finite, empty, or off-viewport rects.
+#[inline]
+#[must_use]
+pub fn stroke_window_for_rect(rect_px: [f32; 4], viewport: [u32; 2]) -> Option<[u32; 4]> {
+    if !rect_px.iter().all(|v| v.is_finite()) || viewport[0] == 0 || viewport[1] == 0 {
+        return None;
+    }
+    let [vw, vh] = viewport;
+    let x0 = (rect_px[0].floor().max(0.0) as u32).min(vw);
+    let y0 = (rect_px[1].floor().max(0.0) as u32).min(vh);
+    let x1 = ((rect_px[0] + rect_px[2]).ceil().max(0.0) as u32).min(vw);
+    let y1 = ((rect_px[1] + rect_px[3]).ceil().max(0.0) as u32).min(vh);
+    (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
+}
+
 /// Validates a root-space union-stroke coverage `window` (`[x0, y0, x1, y1]`) against
 /// the root framebuffer extent (`root_extent`) and allocated scratch texture extent
 /// (`scratch_extent`). Returns the validated root-space origin and non-zero dimensions.
@@ -741,3 +826,126 @@ impl fmt::Display for GpuSubmitError {
     }
 }
 impl core::error::Error for GpuSubmitError {}
+
+#[cfg(test)]
+mod stroke_window_tests {
+    use super::*;
+    use crate::{CommandEncoder, FrameDamage, Split, StrokeDraw};
+
+    #[test]
+    fn stroke_window_for_rect_clamps_valid_rects_and_rejects_non_finite() {
+        // Exact 33x9 stroke rect inside a root viewport.
+        assert_eq!(
+            stroke_window_for_rect([100.2, 40.4, 32.1, 8.2], [320, 240]),
+            Some([100, 40, 133, 49])
+        );
+        // Partially off-viewport rect clamps cleanly within [0..vw, 0..vh].
+        assert_eq!(
+            stroke_window_for_rect([-5.5, 235.2, 38.0, 20.0], [320, 240]),
+            Some([0, 235, 33, 240])
+        );
+        // Non-finite inputs must never silently become [0, 0, vw, vh].
+        assert_eq!(
+            stroke_window_for_rect([f32::NAN, 10.0, 33.0, 9.0], [320, 240]),
+            None
+        );
+        assert_eq!(
+            stroke_window_for_rect([10.0, 10.0, f32::INFINITY, 9.0], [320, 240]),
+            None
+        );
+        // Off-screen or zero-area rects yield None.
+        assert_eq!(
+            stroke_window_for_rect([320.0, 10.0, 33.0, 9.0], [320, 240]),
+            None
+        );
+        assert_eq!(
+            stroke_window_for_rect([10.0, 10.0, 0.0, 9.0], [320, 240]),
+            None
+        );
+        assert_eq!(
+            stroke_window_for_rect([10.0, 10.0, 33.0, 9.0], [0, 240]),
+            None
+        );
+    }
+
+    #[test]
+    fn grow_stroke_scratch_extent_is_monotonic_and_64px_aligned() {
+        // First allocation for 33x9 union stroke rounds up to 64x64.
+        assert_eq!(grow_stroke_scratch_extent([0, 0], [33, 9]), Some([64, 64]));
+        // Subsequent 33x9 or 64x64 strokes reuse existing scratch with zero reallocation.
+        assert_eq!(grow_stroke_scratch_extent([64, 64], [33, 9]), None);
+        assert_eq!(grow_stroke_scratch_extent([64, 64], [64, 64]), None);
+        // Alternating wide-short (200x9) then narrow-tall (33x150) grows monotonically without shrinking.
+        assert_eq!(
+            grow_stroke_scratch_extent([64, 64], [200, 9]),
+            Some([256, 64])
+        );
+        assert_eq!(
+            grow_stroke_scratch_extent([256, 64], [33, 150]),
+            Some([256, 192])
+        );
+        assert_eq!(grow_stroke_scratch_extent([256, 192], [200, 9]), None);
+        assert_eq!(grow_stroke_scratch_extent([256, 192], [33, 150]), None);
+        // Zero need never allocates.
+        assert_eq!(grow_stroke_scratch_extent([0, 0], [0, 9]), None);
+    }
+
+    #[test]
+    fn scan_stroke_requirements_and_validate_window_round_trip() {
+        let mut enc = CommandEncoder::with_capacity(16);
+        let splits = [
+            Split::Stroke(StrokeDraw {
+                prim: 0,
+                end_prim: 1,
+                target: 0,
+                segs: 4,
+                union: false,
+                batch: false,
+                window: [0; 4],
+            }),
+            Split::Stroke(StrokeDraw {
+                prim: 1,
+                end_prim: 2,
+                target: 1,
+                segs: 6,
+                union: true,
+                batch: false,
+                window: [100, 40, 133, 49],
+            }),
+            Split::Stroke(StrokeDraw {
+                prim: 2,
+                end_prim: 3,
+                target: 2,
+                segs: 3,
+                union: true,
+                batch: false,
+                window: [10, 20, 22, 95],
+            }),
+        ];
+        let stream = enc
+            .encode_frame(1, [320, 240], &FrameDamage::Full, &[], 0, 3, &splits)
+            .expect("encode");
+        let summary = scan_stroke_requirements(&stream);
+        assert!(summary.has_stroke);
+        assert_eq!(summary.union_scratch_extent, Some([33, 75]));
+        let alloc =
+            grow_stroke_scratch_extent([0, 0], summary.union_scratch_extent.unwrap()).unwrap();
+        assert_eq!(alloc, [64, 128]);
+        assert_eq!(
+            validate_stroke_window([100, 40, 133, 49], [320, 240], alloc),
+            Ok(ValidatedStrokeWindow {
+                origin: RootPx { x: 100, y: 40 },
+                width: 33,
+                height: 9,
+            })
+        );
+        // Missing/zero scratch fails with the exact 33x9 window dimensions.
+        assert_eq!(
+            validate_stroke_window([100, 40, 133, 49], [320, 240], [0, 0]),
+            Err(FfiError::InvalidDimensions {
+                width: 33,
+                height: 9
+            })
+        );
+    }
+}

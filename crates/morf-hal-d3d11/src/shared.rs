@@ -18,9 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use morf_hal_core::atlas::AtlasFormat;
 use morf_hal_core::compute::ComputePipelineDesc;
 use morf_hal_core::ffi::FfiError;
-use morf_hal_core::{
-    AdapterFilter, AdapterInfo, BlendMode, DeviceType, FallbackReason, HardwareSelection,
-};
+use morf_hal_core::{AdapterFilter, AdapterInfo, BlendMode, DeviceType, FallbackReason};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3,
@@ -1188,7 +1186,7 @@ pub(crate) struct SharedD3d11 {
     _dll_d3d11: OwnedHModule,
 }
 
-static SHARED_SINGLETON: SharedSingletonSlot<SharedD3d11, (bool, Option<PathBuf>)> =
+static SHARED_SINGLETON: SharedSingletonSlot<SharedD3d11, (bool, bool, Option<PathBuf>)> =
     SharedSingletonSlot::new();
 /// Serializes process-wide DXGI/D3D11 device creation, DXGI adapter probing, and debug-layer
 /// teardown (`ReportLiveDeviceObjects` + `dxgidebug.dll::ReportLiveObjects` + `FreeLibrary`).
@@ -1225,15 +1223,16 @@ impl SharedD3d11 {
             ));
         }
         let force_warp = env_truthy("MORF_FORCE_WARP");
+        let allow_warp = env_truthy("MORF_ALLOW_WARP") || env_truthy("MORF_ALLOW_SOFTWARE_GPU");
         let cache_probe = pipeline_cache_path(0, 0);
         SHARED_SINGLETON.acquire_or_create(
-            (force_warp, cache_probe),
+            (force_warp, allow_warp, cache_probe),
             |arc| !arc.is_device_lost(),
             || {
                 let _dxgi_guard = DXGI_LIFECYCLE_LOCK
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                Self::create(filter, force_warp)
+                Self::create(filter, force_warp, allow_warp)
             },
         )
     }
@@ -1389,7 +1388,11 @@ impl SharedD3d11 {
         select_d3d11_probe_fingerprint(&infos, &versions, false, allow_warp)
     }
 
-    fn create(filter: &AdapterFilter, force_warp: bool) -> Result<Self, FfiError> {
+    fn create(
+        filter: &AdapterFilter,
+        force_warp: bool,
+        allow_warp: bool,
+    ) -> Result<Self, FfiError> {
         // Locals drop in reverse order: declaring DLL handles first guarantees any early `?`
         // error return drops every COM smart pointer *before* `FreeLibrary` runs.
         let dll_d3d11 = OwnedHModule::load_system("d3d11.dll")
@@ -1480,7 +1483,7 @@ impl SharedD3d11 {
         };
 
         let (device, dc, adapter_key, tier_label, adapter_name, adapter_telemetry) =
-            Self::select_and_create(&factory1, filter, force_warp, &try_create)?;
+            Self::select_and_create(&factory1, filter, force_warp, allow_warp, &try_create)?;
         // Enable D3D11 immediate-context multithread protection so `IDXGISwapChain::Present`
         // (invoked after unlocking `SharedState` to prevent Win32 re-entrant lock deadlocks)
         // stays sound across multiple plugin instances / threads sharing this device.
@@ -1522,6 +1525,7 @@ impl SharedD3d11 {
         factory1: &IDXGIFactory1,
         filter: &AdapterFilter,
         force_warp: bool,
+        allow_warp: bool,
         try_create: &F,
     ) -> Result<
         (
@@ -1534,6 +1538,7 @@ impl SharedD3d11 {
         ),
         FfiError,
     > {
+        let mut try_warp = force_warp;
         if !force_warp {
             let (mut adapters, mut infos, mut keys, mut telems) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1581,31 +1586,12 @@ impl SharedD3d11 {
                 });
                 adapters.push(ad);
             }
-            match filter.select_hardware(&infos) {
-                HardwareSelection::Hardware(_) => {
-                    let mut ranked: Vec<(usize, u8, u64)> = infos
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, a)| {
-                            !AdapterFilter::is_software_adapter(a)
-                                && (a.device_type != DeviceType::VirtualGpu
-                                    || filter.allow_virtual_gpu)
-                                && a.vram_bytes >= filter.min_vram_bytes
-                        })
-                        .map(|(idx, a)| {
-                            let tier = match (a.device_type, filter.prefer_discrete) {
-                                (DeviceType::DiscreteGpu, true)
-                                | (DeviceType::IntegratedGpu, false) => 4,
-                                (DeviceType::IntegratedGpu, true)
-                                | (DeviceType::DiscreteGpu, false) => 3,
-                                (DeviceType::VirtualGpu, _) => 2,
-                                _ => 1,
-                            };
-                            (idx, tier, a.vram_bytes)
-                        })
-                        .collect();
-                    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-                    for (i, _, _) in ranked {
+            match plan_d3d11_adapters(&infos, filter, force_warp, allow_warp) {
+                D3d11AdapterPlan::Hardware {
+                    ranked_indices,
+                    allow_warp_fallback,
+                } => {
+                    for i in ranked_indices {
                         let label = if infos[i].device_type == DeviceType::DiscreteGpu {
                             "Direct3D 11 (Discrete GPU)"
                         } else {
@@ -1620,19 +1606,26 @@ impl SharedD3d11 {
                             return Ok((dev, dc, key, label, name, telem));
                         }
                     }
+                    if !allow_warp_fallback {
+                        let reason = if infos.iter().any(AdapterFilter::is_software_adapter) {
+                            FallbackReason::OnlySoftwareAdapters
+                        } else {
+                            FallbackReason::NoAdaptersFound
+                        };
+                        return Err(FfiError::NoHardwareAdapter(reason));
+                    }
+                    try_warp = true;
                 }
-                HardwareSelection::FallbackToCpu {
-                    reason: FallbackReason::InsufficientVram,
-                    ..
-                } => {
-                    return Err(FfiError::NoHardwareAdapter(
-                        FallbackReason::InsufficientVram,
-                    ));
+                D3d11AdapterPlan::Warp => {
+                    try_warp = true;
                 }
-                HardwareSelection::FallbackToCpu { .. } => {}
+                D3d11AdapterPlan::FallbackToCpu(reason) => {
+                    return Err(FfiError::NoHardwareAdapter(reason));
+                }
             }
         }
-        // Guaranteed inbox `D3D_DRIVER_TYPE_WARP` FL 11_0 fallback (VM / CI / RDP / legacy GPU).
+        debug_assert!(try_warp);
+        // Opted-in `D3D_DRIVER_TYPE_WARP` FL 11_0 path (`MORF_FORCE_WARP` / `MORF_ALLOW_WARP` / `MORF_ALLOW_SOFTWARE_GPU`).
         match try_create(None, D3D_DRIVER_TYPE_WARP) {
             Ok((dev, dc)) => Ok((
                 dev,
