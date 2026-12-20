@@ -109,6 +109,8 @@ impl InputState {
         Input { pointer: self.pointer(), outbound_drags: vec![event], ..Input::default() }
     }
     #[must_use] pub fn paste(&self, text: String) -> Input { Input { pointer: self.pointer(), clipboard: Some(text.clone()), paste: Some(text), ..Input::default() } }
+    /// OS IME composition/commit/clear events, preserving current pointer, button, and modifier state.
+    #[must_use] pub fn ime(&self, ime: Vec<Ime>) -> Input { Input { pointer: self.pointer(), ime, ..Input::default() } }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

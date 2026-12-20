@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "addr2line"
+version = "0.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e567177890eb1617b1f774005b66b26b2377afd138a2ca37aae7d8f0c81429d4"
+dependencies = [
+ "gimli",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -68,6 +77,27 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "backtrace"
+version = "0.3.77"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42f4220217f3288537b83684130f42fad43320b1c3b805f1910d683d52ded24f"
+dependencies = [
+ "addr2line",
+ "cfg-if",
+ "libc",
+ "miniz_oxide 0.9.1",
+ "object",
+ "rustc-demangle",
+ "windows-link",
+]
+
+[[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bitflags"
@@ -155,6 +185,18 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "clap-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a76abbdb2907f6fd97fb6bc0b7be96b77d328f2dd9669d1075cc03369ed22154"
+
+[[package]]
+name = "com-scrape-types"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ce183b975b8fc736a20919c4002717255fbd867df575c792aeefa9a56a73ad0"
 
 [[package]]
 name = "concurrent-queue"
@@ -409,6 +451,12 @@ dependencies = [
  "libc",
  "r-efi",
 ]
+
+[[package]]
+name = "gimli"
+version = "0.34.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
 
 [[package]]
 name = "hashbrown"
@@ -671,10 +719,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "moose"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+dependencies = [
+ "moose-au",
+ "moose-clap",
+ "moose-core",
+ "moose-derive",
+ "moose-loader",
+ "moose-params",
+ "moose-plugin",
+ "moose-simd",
+ "moose-vst3",
+]
+
+[[package]]
+name = "moose-au"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+dependencies = [
+ "cc",
+ "crossbeam-queue",
+ "moose-core",
+ "moose-params",
+ "moose-shim-types",
+]
+
+[[package]]
+name = "moose-build"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+dependencies = [
+ "base64",
+ "moose-utils",
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "moose-clap"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+dependencies = [
+ "clap-sys",
+ "crossbeam-queue",
+ "log",
+ "moose-core",
+ "moose-params",
+ "objc2",
+]
+
+[[package]]
 name = "moose-core"
 version = "7.1.0"
 source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
 dependencies = [
+ "backtrace",
  "bitflags",
  "crossbeam-queue",
  "crossbeam-utils",
@@ -682,7 +783,40 @@ dependencies = [
  "libc",
  "moose-params",
  "moose-utils",
+ "png",
  "windows-sys",
+]
+
+[[package]]
+name = "moose-derive"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+dependencies = [
+ "moose-build",
+ "moose-params",
+ "moose-utils",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "moose-driver"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+dependencies = [
+ "moose-core",
+ "moose-params",
+]
+
+[[package]]
+name = "moose-loader"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+dependencies = [
+ "moose-core",
+ "moose-params",
+ "moose-plugin",
 ]
 
 [[package]]
@@ -706,9 +840,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "moose-plugin"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+dependencies = [
+ "moose-core",
+ "moose-params",
+]
+
+[[package]]
+name = "moose-shim-types"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+
+[[package]]
+name = "moose-simd"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+
+[[package]]
+name = "moose-test"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+dependencies = [
+ "moose-build",
+ "moose-core",
+ "moose-driver",
+ "moose-params",
+ "moose-plugin",
+ "toml",
+]
+
+[[package]]
 name = "moose-utils"
 version = "7.1.0"
 source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+
+[[package]]
+name = "moose-vst3"
+version = "7.1.0"
+source = "git+https://github.com/Matari-Audio/moose#0574bd81a554ec9208fadffe62ca21ba75c987c8"
+dependencies = [
+ "crossbeam-queue",
+ "libc",
+ "moose-core",
+ "moose-params",
+ "vst3",
+]
 
 [[package]]
 name = "morf"
@@ -816,6 +994,24 @@ version = "2.0.0"
 dependencies = [
  "morf-core",
  "morf-text",
+]
+
+[[package]]
+name = "morf-metaplugin"
+version = "2.0.0"
+dependencies = [
+ "clap-sys",
+ "moose",
+ "moose-au",
+ "moose-clap",
+ "moose-core",
+ "moose-morf",
+ "moose-params",
+ "moose-test",
+ "moose-vst3",
+ "morf",
+ "morf-geometry",
+ "morf-os",
 ]
 
 [[package]]
@@ -954,6 +1150,15 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation",
  "objc2-metal",
+]
+
+[[package]]
+name = "object"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -1122,6 +1327,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
+
+[[package]]
 name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1185,6 +1396,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
 ]
 
 [[package]]
@@ -1365,6 +1585,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1393,6 +1628,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
@@ -1479,6 +1720,15 @@ dependencies = [
  "js-sys",
  "serde_core",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "vst3"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e31e3fe7a6f028ded8c5a9984cf283319e6dc63572c9b71da1d4ee9d71d3b6bf"
+dependencies = [
+ "com-scrape-types",
 ]
 
 [[package]]

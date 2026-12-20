@@ -1,0 +1,282 @@
+# Cross-Platform MORF 2 + Moose Metaplugin Format & Real-GUI Validator CI
+#
+# Builds `morf-metaplugin` on Linux, Windows, and macOS, runs the Rust integration
+# and stress suite (`cargo test -p morf-metaplugin`), packages real `.clap`, `.vst3`,
+# and (on macOS) `.component` bundles, and runs pinned official validators:
+#   - clap-validator
+#   - Steinberg vst3validator
+#   - Tracktion pluginval --strictness-level 5 WITH REAL GUI TESTS (NO --skip-gui-tests!)
+#   - Apple auval (macOS AU v2)
+name: Metaplugin Validators CI
+
+on:
+  push:
+    branches: [v2, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metaplugin-validators-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  linux-metaplugin-validators:
+    name: Linux — Stress Suite + CLAP / VST3 / Real-GUI pluginval
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux audio, X11, Vulkan & validator build deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config unzip \
+            libvulkan-dev vulkan-tools mesa-vulkan-drivers \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev \
+            libxcursor-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libasound2-dev libfreetype-dev libfontconfig1-dev \
+            xvfb xauth
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: morf-metaplugin-linux
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Cache pinned official validators
+        id: cache-validators
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/validators
+          key: morf-validators-linux-${{ hashFiles('scripts/ci/validators.toml') }}
+
+      - name: Install pinned validators
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/validators.py install \
+            --dest "${RUNNER_TEMP}/validators" \
+            --jobs 4 \
+            --github-env "$GITHUB_ENV" \
+            --github-path "$GITHUB_PATH"
+
+      - name: Configure lavapipe ICD
+        shell: bash
+        run: |
+          set -euo pipefail
+          lvp_icd=$(dpkg -L mesa-vulkan-drivers | grep -E 'lvp_icd.*\.json$' | head -n 1 || true)
+          if [[ -z "$lvp_icd" ]]; then
+            lvp_icd=$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' 2>/dev/null | head -n 1 || true)
+          fi
+          if [[ -z "$lvp_icd" || ! -f "$lvp_icd" ]]; then
+            echo "::error::lavapipe ICD json not found"
+            exit 1
+          fi
+          echo "VK_DRIVER_FILES=${lvp_icd}" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=${lvp_icd}" >> "$GITHUB_ENV"
+
+      - name: Run morf-metaplugin integration & rt-paranoid tests
+        shell: bash
+        env:
+          MORF_ALLOW_SOFTWARE_GPU: "1"
+        run: |
+          set -euo pipefail
+          cargo test --locked -p morf-metaplugin --features rt-paranoid
+
+      - name: Build and bundle release CLAP + VST3
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 crates/morf-metaplugin/scripts/bundle.py \
+            --formats clap,vst3 \
+            --profile release \
+            --locked \
+            --out-dir "${RUNNER_TEMP}/bundles"
+
+      - name: Validate bundles under single shared Xvfb (lavapipe GPU + CPU fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/validators.py validate \
+            --bundles-dir "${RUNNER_TEMP}/bundles" \
+            --strictness 5 \
+            --gui \
+            --xvfb \
+            --gpu-modes software,cpu
+
+  windows-metaplugin-validators:
+    name: Windows — Stress Suite + CLAP / VST3 / Real-GUI pluginval (Win32 + WARP/D3D11)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: morf-metaplugin-windows
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Cache pinned official validators
+        id: cache-validators
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}\validators
+          key: morf-validators-windows-${{ hashFiles('scripts/ci/validators.toml') }}
+
+      - name: Install pinned validators
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/ci/validators.py install `
+            --dest "$env:RUNNER_TEMP\validators" `
+            --jobs 4 `
+            --github-env "$env:GITHUB_ENV" `
+            --github-path "$env:GITHUB_PATH"
+
+      - name: Run morf-metaplugin integration & rt-paranoid tests
+        shell: pwsh
+        env:
+          MORF_ALLOW_SOFTWARE_GPU: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p morf-metaplugin --features rt-paranoid
+
+      - name: Build and bundle release CLAP + VST3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python crates/morf-metaplugin/scripts/bundle.py `
+            --formats clap,vst3 `
+            --profile release `
+            --locked `
+            --out-dir "$env:RUNNER_TEMP\bundles"
+
+      - name: Validate bundles (Win32 + WARP/D3D11 Real-GUI pluginval)
+        shell: pwsh
+        env:
+          MORF_ALLOW_SOFTWARE_GPU: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/ci/validators.py validate `
+            --bundles-dir "$env:RUNNER_TEMP\bundles" `
+            --strictness 5 `
+            --gui
+
+  macos-metaplugin-validators:
+    name: macOS — Stress Suite + CLAP / VST3 / AUv2 / Real-GUI pluginval + auval (AppKit + Metal)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: morf-metaplugin-macos
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Cache pinned official validators
+        id: cache-validators
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/validators
+          key: morf-validators-macos-${{ hashFiles('scripts/ci/validators.toml') }}
+
+      - name: Install pinned validators
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/validators.py install \
+            --dest "${RUNNER_TEMP}/validators" \
+            --jobs 4 \
+            --github-env "$GITHUB_ENV" \
+            --github-path "$GITHUB_PATH"
+
+      - name: Run morf-metaplugin integration & rt-paranoid tests
+        shell: bash
+        env:
+          MORF_ALLOW_SOFTWARE_GPU: "1"
+        run: |
+          set -euo pipefail
+          cargo test --locked -p morf-metaplugin --features rt-paranoid
+
+      - name: Build and bundle release CLAP + VST3 + AU v2
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 crates/morf-metaplugin/scripts/bundle.py \
+            --formats clap,vst3,au \
+            --profile release \
+            --locked \
+            --out-dir "${RUNNER_TEMP}/bundles"
+
+      - name: Install AU v2 component for auval
+        shell: bash
+        run: |
+          set -euo pipefail
+          comp="${RUNNER_TEMP}/bundles/MORF Metaplugin.component"
+          if [[ ! -d "$comp" ]]; then
+            echo "::error::Expected AU v2 bundle at ${comp}"
+            exit 1
+          fi
+          sudo mkdir -p /Library/Audio/Plug-Ins/Components
+          sudo rm -rf "/Library/Audio/Plug-Ins/Components/MORF Metaplugin.component"
+          sudo cp -R "$comp" "/Library/Audio/Plug-Ins/Components/"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+
+      - name: Validate CLAP, VST3 (Real-GUI pluginval), and AU v2 (auval)
+        shell: bash
+        env:
+          MORF_ALLOW_SOFTWARE_GPU: "1"
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/validators.py validate \
+            --bundles-dir "${RUNNER_TEMP}/bundles" \
+            --strictness 5 \
+            --gui \
+            --auval "aumf MmpS Mtri"

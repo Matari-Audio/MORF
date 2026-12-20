@@ -22,6 +22,7 @@ members = [
     "crates/morf",
     "crates/morf-native-dialog",
     "crates/morf-headless",
+    "crates/morf-metaplugin",
 ]
 
 [workspace.package]

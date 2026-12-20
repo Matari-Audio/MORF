@@ -391,9 +391,10 @@ jobs:
 
           metal_err_log="${RUNNER_TEMP}/metal-validation-errors.log"
           awk '
-            BEGIN { IGNORECASE = 1; hit = 0 }
-            /Metal (API|GPU) Validation Enabled/ { next }
-            /Set Scissor Rect Validation|End Encoding Validation|MTLDebug|Metal API Validation|failed assertion .*Metal/ {
+            BEGIN { hit = 0 }
+            { line = tolower($0) }
+            line ~ /metal (api|gpu) validation enabled/ { next }
+            line ~ /set scissor rect validation|end encoding validation|mtldebug|metal api validation|failed assertion .*metal/ {
               print
               hit = 1
             }
