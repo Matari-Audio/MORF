@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 //! `morf-kit-shell`: composable, zero-branding application shell surfaces built on MORF 2 and
 //! [`morf_kit::Tokens`] — About modals with changelog rendering, multi-layout Settings panels
-//! with pluggable tabs and hoisted popups, and Diagnostics / issue-reporting panels.
+//! with pluggable tabs and hoisted popups, Diagnostics / issue-reporting panels, generic License
+//! & Account surfaces, and a unified active-modal overlay coordinator.
 
 pub mod about;
 pub mod diagnostics;
+pub mod license;
+pub mod overlay;
 pub mod settings;
 
 pub use about::{
@@ -15,6 +18,15 @@ pub use diagnostics::{
     ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsOutput,
     DiagnosticsSpec, DiagnosticsState, ReportTarget, diagnostics_panel, format_diagnostics_report,
 };
+pub use license::{
+    LicenseAction, LicenseCapabilities, LicenseConfirm, LicenseDeviceRow, LicenseLinkCta,
+    LicenseModalOutput, LicenseState, LicenseStatusKind, LicenseViewModel, license_card,
+    license_modal, license_panel, license_pill,
+};
+pub use overlay::{
+    OVERLAY_CARD_ID, OVERLAY_SCRIM_ID, PluginShellOverlay, ShellModal, ShellOverlayState,
+    modal_card, shell_overlay_frame,
+};
 pub use settings::{
     CommonSettings, SettingsLayout, SettingsOutput, SettingsSpec, SettingsState, SettingsTab,
     diagnostics_opt_out_row, settings_panel,
@@ -23,13 +35,31 @@ pub use settings::{
 use std::time::Duration;
 
 use morf::Ui;
-use morf::prelude::{A11y, Align, Cursor, El, Key, Len, block, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, activated, hover, ink_text, press};
+use morf::prelude::{A11y, Align, El, Id, Key, Len, MemoToken, block, col, row, spacer};
+use morf_kit::{Face, Family, Tokens, Tone, Type, Value, activated, hover, ink_text};
+use morf_kit_controls::Variant;
 
 pub(crate) const COPIED_LATCH: Duration = Duration::from_millis(1500);
 
+const ESCAPE_GUARD_ID: &str = "morf_kit_shell.__escape_guard";
+
+#[derive(Debug, Default)]
+struct EscapeGuard {
+    consumed_at: Option<MemoToken>,
+}
+
 pub(crate) fn escape_pressed(ui: &Ui) -> bool {
     ui.keys().iter().any(|k| k.key == Key::Escape)
+}
+
+pub(crate) fn consume_escape(ui: &mut Ui) {
+    let tok = ui.memo_token();
+    ui.local::<EscapeGuard>(ESCAPE_GUARD_ID).consumed_at = Some(tok);
+}
+
+pub(crate) fn escape_consumed(ui: &mut Ui) -> bool {
+    let tok = ui.memo_token();
+    ui.local::<EscapeGuard>(ESCAPE_GUARD_ID).consumed_at == Some(tok)
 }
 
 pub(crate) fn vrule(t: &Tokens) -> El {
@@ -45,146 +75,150 @@ pub(crate) fn shell_button(
     label: &str,
     primary: bool,
 ) -> (El, bool) {
-    let clicked = activated(ui, id);
-    let h = hover(ui, t, id);
-    let p = press(ui, t, id);
-    let bc = t.chrome.button;
-    let (base_fill, hover_fill, ink) = if primary {
-        (
-            t.tone(bc.active_fill),
-            t.tone(bc.active_fill).mix(t.tone(Tone::Ink), 0.15),
-            t.tone(bc.active_ink),
-        )
-    } else {
-        (t.tone(bc.fill), t.tone(bc.hover_fill), t.tone(bc.ink))
-    };
-    let fill = base_fill
-        .mix(hover_fill, h)
-        .mix(t.tone(Tone::Well), p * 0.2);
-    let mut el = row([ink_text(t, label, Type::Label, Face::Body, ink).lines(1)])
-        .align(Align::Center)
-        .h(t.size.control)
-        .pad((t.space.m, 0.0))
-        .radius(bc.radius)
-        .fill(fill)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(label, "button"))
-        .focusable()
-        .id(id);
-    if ui.focus_visible(id) {
-        el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-    } else if !primary
-        && let Some(b) = bc.border
-        && bc.border_width > 0.0
-    {
-        el = el.stroke(t.tone(b), bc.border_width);
-    }
-    (el, clicked)
+    let b = morf_kit_controls::button(ui, t, id, label)
+        .label(label)
+        .variant(if primary {
+            Variant::Solid
+        } else {
+            Variant::Soft
+        });
+    let clicked = b.clicked();
+    (b.el(), clicked)
 }
 
 pub(crate) fn shell_link(ui: &mut Ui, t: &Tokens, id: &str, label: &str) -> (El, bool) {
-    let clicked = activated(ui, id);
-    let h = hover(ui, t, id);
-    let ink = t.tone(Tone::Accent).mix(t.tone(Tone::Ink), h * 0.3);
-    let el = row([ink_text(t, label, Type::Label, Face::Body, ink).lines(1)])
-        .align(Align::Center)
-        .pad((t.space.xxs, t.space.xxs))
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(label, "link"))
-        .focusable()
-        .id(id);
-    (el, clicked)
+    let b = morf_kit_controls::button(ui, t, id, label)
+        .label(label)
+        .variant(Variant::Ghost)
+        .tone(Tone::Accent)
+        .inline()
+        .role("link");
+    let clicked = b.clicked();
+    (b.el(), clicked)
 }
 
-pub(crate) fn shell_toggle(ui: &mut Ui, t: &Tokens, id: &str, name: &str, on: bool) -> (El, bool) {
-    let clicked = activated(ui, id);
-    let h = hover(ui, t, id);
-    let tc = t.chrome.toggle;
-    let fill = if on {
-        t.tone(tc.active_fill).mix(t.tone(Tone::Ink), h * 0.12)
-    } else {
-        t.tone(tc.fill).mix(t.tone(tc.hover_fill), h)
-    };
-    let ink = if on {
-        t.tone(tc.active_ink)
-    } else {
-        t.tone(tc.ink)
-    };
-    let text = if on { "On" } else { "Off" };
-    let mut el = row([ink_text(t, text, Type::Label, Face::Body, ink).lines(1)])
-        .align(Align::Center)
-        .h(t.size.control)
-        .pad((t.space.m, 0.0))
-        .radius(tc.radius)
-        .fill(fill)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(name, "switch").value(text))
-        .focusable()
-        .id(id);
-    if ui.focus_visible(id) {
-        el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-    } else if !on
-        && let Some(b) = tc.border
-        && tc.border_width > 0.0
-    {
-        el = el.stroke(t.tone(b), tc.border_width);
+struct SwitchValue<'a> {
+    id: Id,
+    name: &'a str,
+    on: &'a mut bool,
+}
+
+impl Value for SwitchValue<'_> {
+    fn id(&self) -> String {
+        self.id.into()
     }
-    (el, clicked)
+    fn name(&self) -> String {
+        self.name.to_owned()
+    }
+    fn hit_id(&self) -> Id {
+        self.id
+    }
+    fn norm(&self) -> f64 {
+        if *self.on { 1.0 } else { 0.0 }
+    }
+    fn default_norm(&self) -> f64 {
+        0.0
+    }
+    fn steps(&self) -> usize {
+        1
+    }
+    fn text(&self) -> String {
+        if *self.on { "On" } else { "Off" }.to_owned()
+    }
+    fn begin(&mut self) {}
+    fn set(&mut self, norm: f64) {
+        *self.on = norm >= 0.5;
+    }
+    fn end(&mut self) {}
 }
 
+pub(crate) fn shell_toggle(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    name: &str,
+    on: &mut bool,
+) -> (El, bool) {
+    let before = *on;
+    let mut v = SwitchValue {
+        id: Id::of(id),
+        name,
+        on,
+    };
+    let tog = morf_kit_controls::toggle(ui, t, &mut v);
+    let now = tog.on();
+    let el = tog.label(if now { "On" } else { "Off" }).el();
+    (el, now != before)
+}
+
+/// Composes a combobox trigger with [`morf_kit_overlay::menu`] and [`morf_kit_overlay::chevron`]
+/// using `*open` as the single source of truth so callers can hoist the floating menu cleanly.
 pub(crate) fn shell_select(
     ui: &mut Ui,
     t: &Tokens,
     id: &str,
     open: &mut bool,
-    selected: usize,
-    options: &[String],
-) -> (El, Option<El>, Option<usize>) {
-    let menu_id = format!("{id}:menu");
-    let opt_id = |i: usize| format!("{id}:{i}");
+    selected: &mut usize,
+    options: &[&str],
+) -> (El, Option<El>, bool) {
     let trigger_hit = activated(ui, id);
-    let picked = if *open {
-        (0..options.len()).find(|&i| activated(ui, opt_id(i)))
-    } else {
-        None
-    };
-    let dismissed = *open && ui.dismissed(&[id, menu_id.as_str()]);
+    let before = *selected;
 
-    if *open {
-        if picked.is_some() || trigger_hit || dismissed {
+    let floating = if *open {
+        if trigger_hit {
             *open = false;
+            None
+        } else {
+            let (pop_el, picked) = morf_kit_overlay::menu(ui, t, id, open, options);
+            if let Some(i) = picked {
+                *selected = i;
+            }
+            (*open).then_some(pop_el)
         }
     } else if trigger_hit && !options.is_empty() {
         *open = true;
+        let (pop_el, _) = morf_kit_overlay::menu(ui, t, id, open, options);
+        (*open).then_some(pop_el)
+    } else {
+        None
+    };
+
+    if *open && ui.focused(id) {
+        for k in ui.keys() {
+            match k.key {
+                Key::Up => *selected = selected.saturating_sub(1),
+                Key::Down => *selected = (*selected + 1).min(options.len().saturating_sub(1)),
+                _ => {}
+            }
+        }
     }
 
-    let h = hover(ui, t, id);
+    let hovered = hover(ui, t, id);
+    let shown = options.get(*selected).copied().unwrap_or_default();
     let fc = t.chrome.field;
-    let shown = options.get(selected).map_or("", String::as_str);
-    let fill = t.tone(fc.fill).mix(t.tone(fc.hover_fill), h * 0.5);
+    let base_fill = if t.family() == Family::Studio {
+        t.tone(Tone::Well)
+    } else {
+        t.tone(fc.fill)
+    };
+    let fill = base_fill.mix(t.tone(fc.hover_fill), hovered * 0.5);
+    let chev_ink = if *open {
+        t.tone(Tone::Accent)
+    } else {
+        t.tone(Tone::Dim)
+    };
     let mut trigger = row([
         ink_text(t, shown, Type::Label, Face::Body, t.tone(fc.ink)).lines(1),
         spacer(),
-        ink_text(
-            t,
-            if *open { "^" } else { "v" },
-            Type::Caption,
-            Face::Mono,
-            t.tone(if *open { Tone::Accent } else { Tone::Dim }),
-        )
-        .lines(1),
+        morf_kit_overlay::chevron(*open, chev_ink),
     ])
-    .gap(t.space.s)
+    .gap(t.space.xs)
     .align(Align::Center)
     .h(t.size.control)
     .min_w(t.size.knob * 1.4)
     .pad((t.space.s, 0.0))
     .radius(fc.radius)
-    .fill(fill)
-    .cursor(Cursor::Pointer)
-    .a11y(A11y::new(shown, "combobox").value(if *open { "expanded" } else { "collapsed" }))
-    .focusable()
-    .id(id);
+    .fill(fill);
     if *open || ui.focus_visible(id) {
         trigger = trigger.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
     } else if let Some(b) = fc.border
@@ -192,55 +226,12 @@ pub(crate) fn shell_select(
     {
         trigger = trigger.stroke(t.tone(b), fc.border_width);
     }
+    trigger = trigger
+        .a11y(A11y::new(shown, "combobox").value(if *open { "expanded" } else { "collapsed" }))
+        .focusable()
+        .id(id);
 
-    let floating = if *open {
-        let pc = t.chrome.popup;
-        let items: Vec<El> = options
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                let oid = opt_id(i);
-                let oh = hover(ui, t, &oid);
-                let lit = i == selected;
-                let (item_fill, item_ink) = if lit {
-                    (t.tone(pc.active_fill), t.tone(pc.active_ink))
-                } else {
-                    (
-                        t.tone(pc.fill).mix(t.tone(pc.hover_fill), oh),
-                        t.tone(pc.ink),
-                    )
-                };
-                row([ink_text(t, label, Type::Label, Face::Body, item_ink).lines(1)])
-                    .align(Align::Center)
-                    .h(t.size.control)
-                    .pad((t.space.s, 0.0))
-                    .radius(fc.radius)
-                    .fill(item_fill)
-                    .cursor(Cursor::Pointer)
-                    .a11y(A11y::new(label, "option"))
-                    .focusable()
-                    .id(oid)
-            })
-            .collect();
-        let width = ui.rect(id).map_or(t.size.knob * 1.4, |r| r.w);
-        let mut pop = col(items)
-            .gap(t.space.hair)
-            .pad(t.space.xxs)
-            .align(Align::Stretch)
-            .min_w(width)
-            .radius(pc.radius)
-            .fill(t.tone(pc.fill));
-        if let Some(b) = pc.border
-            && pc.border_width > 0.0
-        {
-            pop = pop.stroke(t.tone(b), pc.border_width);
-        }
-        Some(pop.id(menu_id).pin(id))
-    } else {
-        None
-    };
-
-    (trigger, floating, picked)
+    (trigger, floating, *selected != before)
 }
 
 pub(crate) fn shell_row(t: &Tokens, label: &str, control: El) -> El {
