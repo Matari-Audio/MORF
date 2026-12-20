@@ -7,6 +7,7 @@
 
 pub mod cff;
 pub mod opentype;
+pub mod placement;
 pub mod variable;
 
 pub use opentype::{GposTable, GsubTable, ShapedGlyph};
@@ -20,7 +21,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 const MAX_COMPOUND_DEPTH: u8 = 8;
-const HINT_CACHE_CAPACITY: usize = 32;
+const HINT_CACHE_CAPACITY: usize = 64;
 
 /// Returns the quantized half-pixel hinting bucket (`hint_px = bucket * 0.5`) for `px_size`,
 /// or `0` for unhinted outlines (`px_size <= 0.0`, non-finite, or `px_size > 48.0`).
@@ -33,6 +34,26 @@ pub fn hint_ppem_for_px(px_size: f32) -> u16 {
         0
     }
 }
+
+/// Returns the 26.6-precision (`1/64 px`) hinting key for `px_size`, or `0` for unhinted outlines
+/// (`px_size <= 0.0`, non-finite, or `px_size > 48.0`).
+///
+/// Represents standard fractional DPI scales (`1.25x`, `1.5x`, `1.75x`, `2.25x`) bit-exactly and
+/// bounds scale mismatch below `0.008 px` so grid-fitted stems are never rescaled off the pixel grid.
+#[inline]
+#[must_use]
+pub fn hint_size_q6(px_size: f32) -> u16 {
+    if px_size.is_finite() && px_size > 0.0 && px_size <= 48.0 {
+        (px_size * 64.0).round().clamp(64.0, 48.0 * 64.0) as u16
+    } else {
+        0
+    }
+}
+
+/// Converts a non-zero `1/64 px` hinting key from [`hint_size_q6`] back to device pixels.
+#[inline]
+#[must_use]
+pub fn hint_px_from_q6(q6: u16) -> f32 { f32::from(q6) / 64.0 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FontError {
@@ -202,6 +223,7 @@ impl fmt::Debug for HintCache {
 #[derive(Debug, Clone)]
 pub struct FontFace {
     pub units_per_em: u16, pub ascent: i16, pub descent: i16, pub line_gap: i16, pub num_glyphs: u16,
+    pub x_min: i16, pub y_min: i16, pub x_max: i16, pub y_max: i16,
     content_hash: u64, raw_bytes: Arc<[u8]>, face_index: u32, hint_cache: HintCache,
     hmtx: Vec<(u16, i16)>, cmap: CmapTable, ascii_glyphs: [u16; 128], outlines: GlyphOutlines,
     fvar: Option<FvarTable>, gvar: Option<GvarTable>, hvar: Option<HvarTable>,
@@ -234,6 +256,7 @@ impl FontFace {
         if head.len() < 54 { return Err(FontError::MalformedTable("head")); }
         let mut hr = Reader::new(head);
         hr.seek(18)?; let units_per_em = hr.u16()?;
+        hr.seek(36)?; let (x_min, y_min, x_max, y_max) = (hr.i16()?, hr.i16()?, hr.i16()?, hr.i16()?);
         hr.seek(50)?; let loca_fmt = hr.i16()?;
 
         let mut hhr = Reader::new(table(*b"hhea")?);
@@ -277,7 +300,7 @@ impl FontFace {
         };
 
         Ok(Self {
-            units_per_em, ascent, descent, line_gap, num_glyphs, content_hash: fnv1a_64(bytes),
+            units_per_em, ascent, descent, line_gap, num_glyphs, x_min, y_min, x_max, y_max, content_hash: fnv1a_64(bytes),
             raw_bytes: Arc::from(bytes), face_index: 0, hint_cache: HintCache::default(),
             hmtx, cmap, ascii_glyphs, outlines,
             fvar: opt_table(*b"fvar").and_then(|d| FvarTable::parse(d).ok()),
@@ -291,6 +314,18 @@ impl FontFace {
     }
 
     #[inline] #[must_use] pub const fn content_hash(&self) -> u64 { self.content_hash }
+    /// Font-wide ink ascent in font units (`ascent.max(y_max)`, clamped against malformed `head.yMax`).
+    #[inline] #[must_use] pub const fn ink_ascent(&self) -> i16 {
+        let cap = self.ascent.saturating_add((self.units_per_em / 2) as i16);
+        let ym = if self.y_max > cap { cap } else { self.y_max };
+        if ym > self.ascent { ym } else { self.ascent }
+    }
+    /// Font-wide ink descent in font units (`descent.min(y_min)`, clamped against malformed `head.yMin`).
+    #[inline] #[must_use] pub const fn ink_descent(&self) -> i16 {
+        let floor = self.descent.saturating_sub((self.units_per_em / 2) as i16);
+        let ym = if self.y_min < floor { floor } else { self.y_min };
+        if ym < self.descent { ym } else { self.descent }
+    }
     #[inline] #[must_use] pub fn fallbacks(&self) -> &[std::sync::Arc<Self>] { &self.fallbacks }
     /// Returns a cloned face with `fallback` appended to its glyph fallback chain and folded into `content_hash`.
     #[must_use]
@@ -452,8 +487,8 @@ impl FontFace {
     pub fn outline_glyph_hinted(&self, gid: u16, px_size: f32, axes: &[(&str, f32)]) -> Result<GlyphOutline, FontError> {
         let idx = usize::from(gid);
         if idx >= usize::from(self.num_glyphs) { return Err(FontError::InvalidGlyphId(gid)); }
-        let hint_ppem = hint_ppem_for_px(px_size);
-        if hint_ppem == 0 || self.units_per_em == 0 {
+        let hint_q6 = hint_size_q6(px_size);
+        if hint_q6 == 0 || self.units_per_em == 0 {
             return self.outline_glyph_with_axes(gid, axes);
         }
         let Ok(font_ref) = FontRef::from_index(&self.raw_bytes, self.face_index) else {
@@ -470,10 +505,10 @@ impl FontFace {
         };
         let loc_ref = LocationRef::from(&location);
         let axes_hash = hash_location_coords(loc_ref);
-        let Some(hinter) = self.cached_hinter(&outlines, hint_ppem, axes_hash, loc_ref) else {
+        let Some(hinter) = self.cached_hinter(&outlines, hint_q6, axes_hash, loc_ref) else {
             return self.outline_glyph_with_axes(gid, axes);
         };
-        let hint_px = f32::from(hint_ppem) * 0.5;
+        let hint_px = hint_px_from_q6(hint_q6);
         let inv_scale = f32::from(self.units_per_em) / hint_px;
         let mut pen = HintOutlinePen::new(inv_scale);
         if glyph.draw(DrawSettings::hinted(&hinter, false), &mut pen).is_err() || pen.non_finite {
@@ -490,7 +525,7 @@ impl FontFace {
     fn cached_hinter(
         &self,
         outlines: &skrifa::OutlineGlyphCollection<'_>,
-        hint_ppem: u16,
+        hint_q6: u16,
         axes_hash: u64,
         loc_ref: LocationRef<'_>,
     ) -> Option<Arc<HintingInstance>> {
@@ -498,7 +533,7 @@ impl FontFace {
         {
             let mut guard = self.hint_cache.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(pos) = guard.iter().position(|(p, h, inst)| {
-                *p == hint_ppem
+                *p == hint_q6
                     && *h == axes_hash
                     && inst.as_ref().is_none_or(|hi| hi.location().coords() == want_coords)
             }) {
@@ -511,11 +546,18 @@ impl FontFace {
                 return hit;
             }
         }
-        let hint_px = f32::from(hint_ppem) * 0.5;
+        let hint_px = hint_px_from_q6(hint_q6);
+        // Use the vertical-only autohinter for TrueType outlines (matching FreeType's FT_LOAD_TARGET_LIGHT)
+        // so modern variable/Google Fonts TTFs that ship a stub `prep` table without glyph bytecode still get
+        // crisp horizontal stem snapping; keep `Engine::AutoFallback` for CFF/OTF native stem hinting.
+        let engine = match self.outlines {
+            GlyphOutlines::Truetype { .. } => Engine::Auto(None),
+            GlyphOutlines::Cff(_) => Engine::AutoFallback,
+        };
         let opts = HintingOptions {
-            engine: Engine::AutoFallback,
+            engine,
             target: Target::Smooth {
-                mode: SmoothMode::Normal,
+                mode: SmoothMode::Light,
                 preserve_linear_metrics: true,
                 symmetric_rendering: false,
             },
@@ -524,7 +566,7 @@ impl FontFace {
         {
             let mut guard = self.hint_cache.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = guard.iter().find(|(p, h, inst)| {
-                *p == hint_ppem
+                *p == hint_q6
                     && *h == axes_hash
                     && inst.as_ref().is_none_or(|hi| hi.location().coords() == want_coords)
             }) {
@@ -533,7 +575,7 @@ impl FontFace {
             if guard.len() >= HINT_CACHE_CAPACITY {
                 guard.remove(0);
             }
-            guard.push((hint_ppem, axes_hash, built.clone()));
+            guard.push((hint_q6, axes_hash, built.clone()));
         }
         built
     }

@@ -91,10 +91,11 @@ impl<'a> AtlasUploadDesc<'a> {
     #[must_use] pub fn packed_len(&self) -> usize { (self.rect.width as usize).saturating_mul(self.rect.height as usize).saturating_mul(self.format.bytes_per_texel() as usize) }
 }
 
-/// Packs the glyph outline rows written since the last call into `scratch` (zero past the last texel) as one
-/// upload of whole rows.
-pub fn glyph_curve_uploads<'s>(curves: &mut GlyphCurves, texture: AtlasTextureId, scratch: &'s mut Vec<u8>) -> Option<AtlasUploadDesc<'s>> {
-    let (first, end) = curves.take_dirty_rows()?;
+/// Packs pending dirty glyph outline rows into `scratch` (zero past the last texel) without clearing
+/// `curves`' dirty range. Call [`GlyphCurves::clear_dirty`] only after GPU submission succeeds so
+/// recoverable submit failures never lose pending curve uploads.
+pub fn pending_glyph_curve_uploads<'s>(curves: &GlyphCurves, texture: AtlasTextureId, scratch: &'s mut Vec<u8>) -> Option<AtlasUploadDesc<'s>> {
+    let (first, end) = curves.dirty_rows()?;
     let w = GLYPH_CURVE_WIDTH as usize;
     let (from, to) = (first as usize * w, end as usize * w);
     scratch.clear();
@@ -106,11 +107,20 @@ pub fn glyph_curve_uploads<'s>(curves: &mut GlyphCurves, texture: AtlasTextureId
     })
 }
 
-/// Converts only the dirty ramp rows to RGBA16F in `scratch` and batches runs of
-/// consecutive rows into one upload each.
-pub fn ramp_atlas_uploads<'s>(atlas: &mut ColorRampAtlas, texture: AtlasTextureId, scratch: &'s mut Vec<u8>) -> Vec<AtlasUploadDesc<'s>> {
+/// Packs the glyph outline rows written since the last call into `scratch` (zero past the last texel) as one
+/// upload of whole rows, consuming the dirty range immediately.
+pub fn glyph_curve_uploads<'s>(curves: &mut GlyphCurves, texture: AtlasTextureId, scratch: &'s mut Vec<u8>) -> Option<AtlasUploadDesc<'s>> {
+    let upload = pending_glyph_curve_uploads(curves, texture, scratch)?;
+    curves.clear_dirty();
+    Some(upload)
+}
+
+/// Converts pending dirty ramp rows to RGBA16F in `scratch` and batches runs of consecutive rows
+/// without clearing `atlas`' dirty list. Call [`ColorRampAtlas::clear_dirty`] only after GPU submission
+/// succeeds so recoverable submit failures never lose pending ramp uploads.
+pub fn pending_ramp_atlas_uploads<'s>(atlas: &ColorRampAtlas, texture: AtlasTextureId, scratch: &'s mut Vec<u8>) -> Vec<AtlasUploadDesc<'s>> {
     if atlas.dirty_rows().is_empty() { return Vec::new(); }
-    let mut rows = atlas.take_dirty_rows();
+    let mut rows = atlas.dirty_rows().to_vec();
     rows.sort_unstable();
     rows.dedup();
     scratch.clear();
@@ -129,6 +139,14 @@ pub fn ramp_atlas_uploads<'s>(atlas: &mut ColorRampAtlas, texture: AtlasTextureI
         texture, format: AtlasFormat::Rgba16Float, rect: AtlasUploadRect { x: 0, y: first, width: RAMP_WIDTH as u32, height: count },
         bytes_per_row: row_bytes as u32, bytes: scratch.get(off..off + count as usize * row_bytes)?,
     })).collect()
+}
+
+/// Converts only the dirty ramp rows to RGBA16F in `scratch` and batches runs of
+/// consecutive rows into one upload each, consuming the dirty list immediately.
+pub fn ramp_atlas_uploads<'s>(atlas: &mut ColorRampAtlas, texture: AtlasTextureId, scratch: &'s mut Vec<u8>) -> Vec<AtlasUploadDesc<'s>> {
+    let uploads = pending_ramp_atlas_uploads(atlas, texture, scratch);
+    atlas.clear_dirty();
+    uploads
 }
 
 /// IEEE 754 binary32 to binary16 with round-to-nearest-even, subnormals, Inf and NaN.

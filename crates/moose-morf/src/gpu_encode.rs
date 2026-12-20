@@ -10,17 +10,19 @@
 
 use core::f32::consts::{PI, TAU};
 use core::ops::Range;
-use morf::font::{FontFace, Segment, hint_ppem_for_px};
+use morf::font::placement::{FallbackLineMetrics, LineMetrics, PackedAxes, TextAlignMode, align_line_x, outline_for_render, resolve_glyph_face};
+use morf::font::{FontFace, Segment, hint_px_from_q6};
 use morf::geometry::Point;
 use morf::geometry::vector::{Border, BorderAlign, Cap, Draw, FillRule, Gradient, Paint, Path, PathCmd, detect_circular_arc};
 use morf::gpu::path::{PathTile, PathTiles};
 use morf::gpu::stroke::{StrokeRun, StrokeScratch, clipped_stroke_rect};
 use morf::gpu::glyph::{Curve, CurvesFull, GlyphCurveKey, GlyphCurves, GlyphSlot};
 use morf::gpu::{BlendMode, ColorMatrix, ColorRampAtlas, ColorStop, EffectOp, GpuPrimitive, GpuStyle, PathTileMode, PrimitiveKind, WIDE_COUNT, backdrop_blur_region, backdrop_effect_region, fold_effects, wide_header};
-use morf::text::{quantize_subpixel_x, wrap_lines};
+use morf::renderer::for_each_text_line;
+use morf::text::quantize_subpixel_x;
 use morf::theme::LinearRgba;
 use morf::image::{Image, ImageFilter, ImageFormat, ImageStyle, fit_rect, resolve_nine_slice};
-use morf::{PaintCmd, Rect, ResolvedScene, TextAlign};
+use morf::{PaintCmd, Rect, ResolvedScene};
 use morf_hal_native::{GpuBackdrop, GpuEffectOp, GpuFrameEffects, GpuLayer, RecordArena, Split};
 
 use crate::images::{DATA_TEXTURE_SIDE, DataSlots, ImageSlots};
@@ -469,51 +471,20 @@ impl GpuSceneEncoder {
                     self.push_shape((k * s).max(0.0), 2.0, &Paint::Solid(fill.to_linear_rgba().to_array()), stroke.as_ref(), s, clip);
                 }
                 PaintCmd::Text { rect, text, size_px, color, font, weight, axes, align, max_lines, wrap } => {
-                    let (clip, srect, ssz) = (self.clip(vp), scaled_rect(*rect, s), (*size_px * s).max(1.0));
-                    let col = color.to_linear_rgba().to_array();
-                    if let Some(face) = font {
-                        if face.units_per_em == 0 { continue; }
-                        let (mut axis_buf, mut axis_len) = ([("", 0.0f32); 4], 0usize);
-                        for (tag, val) in axes { if axis_len < 4 && let Ok(t) = core::str::from_utf8(tag) { axis_buf[axis_len] = (t, *val); axis_len += 1; } }
-                        if *weight != 400 && axis_len < 4 && !axis_buf[..axis_len].iter().any(|(t, _)| *t == "wght") { axis_buf[axis_len] = ("wght", f32::from(*weight)); axis_len += 1; }
-                        let axis_pairs = &axis_buf[..axis_len];
-                        let (axes_hash, face_hash, sc) = (hash_axes(axis_pairs), face.content_hash(), ssz / f32::from(face.units_per_em));
-                        let hint_ppem = hint_ppem_for_px(ssz);
-                        let glyph_h = (f32::from(face.ascent) - f32::from(face.descent)) * sc;
-                        let line_h = ((f32::from(face.ascent) - f32::from(face.descent) + f32::from(face.line_gap.max(0))) * sc).max(ssz * 1.15);
-                        let sid = self.push_style(GpuStyle { fill_linear: col, border_linear: [sc, 0.0, 0.0, 0.0], specular_linear: [0.0; 4] });
-                        for_each_text_line(text, srect, *wrap, *max_lines, ssz, line_h, Some(glyph_h), clip, |l| face.measure_text_width(l, ssz, axis_pairs), |line, line_y| {
-                            let shaped = self.shaped(face, face_hash, axes_hash, line, ssz, axis_pairs);
-                            let lx = align_x(srect, *align, shaped.last().map_or(0.0, |(_, g)| g.x_offset + g.x_advance));
-                            let by = (line_y + f32::from(face.ascent.max(0)) * sc).round() as i32;
-                            for (fi, sg) in shaped.iter() {
-                                let gx = lx + sg.x_offset;
-                                if gx + sg.x_advance + ssz < clip[0] || gx - ssz > clip[0] + clip[2] { continue; }
-                                let (px_x, subpx_x) = quantize_subpixel_x(gx, ssz);
-                                let gface = face.face_at(*fi);
-                                if gface.units_per_em == 0 { continue; }
-                                let ghash = if *fi == 0 { face_hash } else { gface.content_hash() };
-                                let (gsc, gsid) = if *fi == 0 || gface.units_per_em == face.units_per_em {
-                                    (sc, sid)
-                                } else {
-                                    let s2 = ssz / f32::from(gface.units_per_em);
-                                    (s2, self.push_style(GpuStyle { fill_linear: col, border_linear: [s2, 0.0, 0.0, 0.0], specular_linear: [0.0; 4] }))
-                                };
-                                let key = GlyphCurveKey { font_hash: ghash, axes_hash, glyph_id: sg.glyph_id, hint_ppem };
-                                let Some(GlyphSlot::At(base)) = self.curves.get(key).or_else(|| self.add_glyph(gface, key, axis_pairs)) else { continue };
-                                let bb = self.curves.texels()[base as usize];
-                                let o = [px_x as f32 + f32::from(subpx_x) * 0.25, by as f32];
-                                let gr = [o[0] + bb[0] * gsc - 0.5, o[1] - bb[3] * gsc - 0.5, (bb[2] - bb[0]) * gsc + 1.0, (bb[3] - bb[1]) * gsc + 1.0];
-                                if overlaps(gr, clip) && !self.culled(gr) { self.push_prim(GpuPrimitive::glyph(gr, base, gsid, 0)); }
-                            }
-                        });
-                    } else {
-                        let width = |l: &str| l.chars().count() as f32 * ssz * 0.56;
-                        let sid = self.push_solid(col);
-                        for_each_text_line(text, srect, *wrap, *max_lines, ssz, ssz * 1.25, None, clip, width, |line, line_y| {
-                            self.push_fallback_line(line, align_x(srect, *align, width(line)), line_y, ssz, sid, clip);
-                        });
-                    }
+                    self.encode_text(
+                        scaled_rect(*rect, s),
+                        text,
+                        (*size_px * s).max(1.0),
+                        color.to_linear_rgba().to_array(),
+                        font.as_deref(),
+                        *weight,
+                        axes,
+                        (*align).into(),
+                        false,
+                        *max_lines,
+                        *wrap,
+                        vp,
+                    );
                 }
                 PaintCmd::BackdropBlur { rect, radius, blur_px, tint } => {
                     let sigma = (*blur_px * s).max(0.0);
@@ -715,7 +686,104 @@ impl GpuSceneEncoder {
                 self.push_prim(GpuPrimitive::graph_fill(r, first, n, sid, 0));
             }
             Draw::Image { rect, image, style } => self.encode_image([rect.x + offset[0], rect.y + offset[1], rect.w, rect.h], image, style, s, vp),
+            Draw::Text(t) => {
+                if t.text.is_empty() || !t.size_px.is_finite() || t.size_px <= 0.0 { return; }
+                let srect = geo_rect(t.rect, s, [ox, oy]);
+                let ssz = (t.size_px * s).max(1.0);
+                let face = t.font.as_ref().and_then(|f| f.downcast_ref::<FontFace>());
+                let align = match t.align {
+                    morf::geometry::DrawTextAlign::Start => TextAlignMode::Start,
+                    morf::geometry::DrawTextAlign::Center => TextAlignMode::Center,
+                    morf::geometry::DrawTextAlign::End => TextAlignMode::End,
+                };
+                if let Some(c) = t.clip {
+                    let (prims, styles) = (self.prims.len(), self.styles.len());
+                    self.push_clip(geo_rect(c, s, [ox, oy]), vp);
+                    let cr = self.clip(vp);
+                    if cr[2] > 0.0 && cr[3] > 0.0 && !self.culled(cr) {
+                        self.encode_text(srect, &t.text, ssz, t.color, face, t.weight, &t.axes, align, true, None, false, vp);
+                    }
+                    self.clip_stack.pop();
+                    if self.prims.len() == prims { self.styles.truncate(styles); }
+                } else {
+                    self.encode_text(srect, &t.text, ssz, t.color, face, t.weight, &t.axes, align, true, None, false, vp);
+                }
+            }
             Draw::Hit { .. } => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_text(
+        &mut self,
+        srect: [f32; 4],
+        text: &str,
+        ssz: f32,
+        col: [f32; 4],
+        font: Option<&FontFace>,
+        weight: u16,
+        axes: &[([u8; 4], f32)],
+        align: TextAlignMode,
+        point_anchor: bool,
+        max_lines: Option<usize>,
+        wrap: bool,
+        vp: [f32; 4],
+    ) {
+        let clip = self.clip(vp);
+        let metrics = LineMetrics::for_face(font, ssz);
+        if let Some(face) = font {
+            if face.units_per_em == 0 { return; }
+            let packed = PackedAxes::pack(axes, weight);
+            let axis_pairs = packed.as_slice();
+            let (axes_hash, face_hash) = (packed.hash(), face.content_hash());
+            let sid = self.push_style(GpuStyle { fill_linear: col, border_linear: [metrics.outline_scale, 0.0, 0.0, 0.0], specular_linear: [0.0; 4] });
+            for_each_text_line(
+                text,
+                srect,
+                wrap,
+                max_lines,
+                &metrics,
+                Some(clip),
+                |l| face.measure_text_width(l, ssz, axis_pairs),
+                |_li, _n, line, _line_y, by| {
+                    let shaped = self.shaped(face, face_hash, axes_hash, line, ssz, axis_pairs);
+                    let lw = shaped.last().map_or(0.0, |(_, g)| g.x_offset + g.x_advance);
+                    let lx = align_line_x(srect[0], srect[2], align, lw, point_anchor);
+                    for (fi, sg) in shaped.iter() {
+                        let gx = lx + sg.x_offset;
+                        if gx + sg.x_advance + ssz < clip[0] || gx - ssz > clip[0] + clip[2] { continue; }
+                        let (px_x, subpx_x) = quantize_subpixel_x(gx, ssz);
+                        let (gface, ghash, gsc) = resolve_glyph_face(face, face_hash, *fi, metrics.outline_px);
+                        if gsc <= 0.0 { continue; }
+                        let gsid = if *fi == 0 || gface.units_per_em == face.units_per_em {
+                            sid
+                        } else {
+                            self.push_style(GpuStyle { fill_linear: col, border_linear: [gsc, 0.0, 0.0, 0.0], specular_linear: [0.0; 4] })
+                        };
+                        let key = GlyphCurveKey { font_hash: ghash, axes_hash, glyph_id: sg.glyph_id, hint_ppem: metrics.hint_q6 };
+                        let Some(GlyphSlot::At(base)) = self.curves.get(key).or_else(|| self.add_glyph(gface, key, axis_pairs)) else { continue };
+                        let bb = self.curves.texels()[base as usize];
+                        let o = [px_x as f32 + f32::from(subpx_x) * 0.25, by as f32];
+                        let gr = [o[0] + bb[0] * gsc - 0.5, o[1] - bb[3] * gsc - 0.5, (bb[2] - bb[0]) * gsc + 1.0, (bb[3] - bb[1]) * gsc + 1.0];
+                        if overlaps(gr, clip) && !self.culled(gr) { self.push_prim(GpuPrimitive::glyph(gr, base, gsid, 0)); }
+                    }
+                },
+            );
+        } else {
+            let sid = self.push_solid(col);
+            for_each_text_line(
+                text,
+                srect,
+                wrap,
+                max_lines,
+                &metrics,
+                Some(clip),
+                |l| FallbackLineMetrics::measure_width(l, ssz),
+                |_li, _n, line, line_y, _by| {
+                    let lx = align_line_x(srect[0], srect[2], align, FallbackLineMetrics::measure_width(line, ssz), point_anchor);
+                    self.push_fallback_line(line, lx, line_y, ssz, sid, clip);
+                },
+            );
         }
     }
 
@@ -1023,13 +1091,11 @@ impl GpuSceneEncoder {
     /// Stores `key`'s outline in the curve texture (the CPU raster's outline: same contours, no implicit closing
     /// edge). `None` when the texture is full: the frame is encoded again into an emptied texture.
     fn add_glyph(&mut self, face: &FontFace, key: GlyphCurveKey, axes: &[(&str, f32)]) -> Option<GlyphSlot> {
-        let outline = if key.hint_ppem != 0 {
-            face.outline_glyph_hinted(key.glyph_id, f32::from(key.hint_ppem) * 0.5, axes)
-                .or_else(|_| face.outline_glyph_with_axes(key.glyph_id, axes))
-        } else {
-            face.outline_glyph_with_axes(key.glyph_id, axes)
+        let outline_px = if key.hint_ppem != 0 { hint_px_from_q6(key.hint_ppem) } else { 0.0 };
+        let Ok(outline) = outline_for_render(face, key.glyph_id, key.hint_ppem, outline_px, axes) else {
+            self.curves.insert_blank(key);
+            return Some(GlyphSlot::Blank);
         };
-        let Ok(outline) = outline else { self.curves.insert_blank(key); return Some(GlyphSlot::Blank); };
         self.curve_buf.clear();
         for c in &outline.contours {
             let mut cur = [c.start.x, c.start.y];
@@ -1051,25 +1117,21 @@ impl GpuSceneEncoder {
     /// One line of the faceless fallback font as whole-pixel quads, laid out as the CPU's `draw_fallback_text`:
     /// each lit 5x7 cell covers the device pixels whose scaled cell index is it, so every pixel is wholly in or out.
     fn push_fallback_line(&mut self, line: &str, x: f32, line_y: f32, size_px: f32, sid: u32, clip: [f32; 4]) {
-        let sz = if size_px.is_finite() { size_px.max(6.0) } else { 14.0 };
-        let (adv, dst_y) = (sz * 0.56, (line_y + sz * 0.14).round() as i32);
-        let (gw, gh) = ((adv * 0.84).round().max(1.0) as u32, (sz * 0.78).round().max(1.0) as u32);
-        // Pixels p of a cell c of n over `len` px: (p * n) / len == c, so p runs from ceil(c * len / n).
-        let span = |c: u32, n: u32, len: u32| ((c * len).div_ceil(n), ((c + 1) * len).div_ceil(n));
+        let fm = FallbackLineMetrics::for_line(line_y, size_px);
         for (i, ch) in line.chars().enumerate() {
-            let x0 = (x + i as f32 * adv).round() as i32;
+            let x0 = (x + i as f32 * fm.adv).round() as i32;
             let bits = morf::fallback_glyph_bits(ch);
             if bits == 0 { continue; }
             for row in 0..7u32 {
-                let (y0, y1) = span(row, 7, gh);
+                let (y0, y1) = FallbackLineMetrics::cell_span(row, 7, fm.gh);
                 let mut col = 0u32;
                 while col < 5 {
                     let lit = |c: u32| (bits >> ((6 - row) * 5 + (4 - c))) & 1 != 0;
                     if !lit(col) { col += 1; continue; }
                     let first = col;
                     while col < 5 && lit(col) { col += 1; }
-                    let ((xa, _), (_, xb)) = (span(first, 5, gw), span(col - 1, 5, gw));
-                    let r = [(x0 + xa as i32) as f32, (dst_y + y0 as i32) as f32, (xb - xa) as f32, (y1 - y0) as f32];
+                    let ((xa, _), (_, xb)) = (FallbackLineMetrics::cell_span(first, 5, fm.gw), FallbackLineMetrics::cell_span(col - 1, 5, fm.gw));
+                    let r = [(x0 + xa as i32) as f32, (fm.dst_y + y0 as i32) as f32, (xb - xa) as f32, (y1 - y0) as f32];
                     if r[2] > 0.0 && r[3] > 0.0 && overlaps(r, clip) && !self.culled(r) {
                         self.push_prim(GpuPrimitive { rect_px: r, kind_flags_radius: PrimitiveKind::Quad as u32, style_id: sid, clip_id: 0, payload: 0.0 });
                     }
@@ -1328,22 +1390,6 @@ fn emit_tiles(styles: &mut Vec<GpuStyle>, prims: &mut Vec<GpuPrimitive>, cull: &
 #[inline] fn scaled_rect(r: Rect, s: f32) -> [f32; 4] { [r.x * s, r.y * s, r.w * s, r.h * s] }
 #[inline] fn geo_rect(r: morf::geometry::Rect, s: f32, o: [f32; 2]) -> [f32; 4] { [r.x * s + o[0], r.y * s + o[1], r.w * s, r.h * s] }
 #[inline] fn pad_rect(r: [f32; 4], p: f32) -> [f32; 4] { [r[0] - p, r[1] - p, r[2] + 2.0 * p, r[3] + 2.0 * p] }
-// Text, rect, wrapping, scale, line metrics, clip and callback are all independent inputs.
-#[allow(clippy::too_many_arguments)]
-fn for_each_text_line(text: &str, srect: [f32; 4], wrap: bool, max_lines: Option<usize>, ssz: f32, line_h: f32, single_h: Option<f32>, clip: [f32; 4], measure: impl Fn(&str) -> f32, mut f: impl FnMut(&str, f32)) {
-    let wrapped = (wrap || max_lines.is_some()).then(|| wrap_lines(text, srect[2], max_lines, measure));
-    let n_lines = wrapped.as_ref().map_or(1, Vec::len);
-    let block_h = if n_lines == 1 { single_h.unwrap_or(line_h) } else { n_lines as f32 * line_h };
-    let top_y = if srect[3] > 0.0 { srect[1] + (srect[3] - block_h) * 0.5 } else { srect[1] };
-    for li in 0..n_lines {
-        let (line, line_y) = (wrapped.as_ref().map_or(text, |v| v[li].as_str()), top_y + li as f32 * line_h);
-        if line_y + line_h + ssz * 0.5 >= clip[1] && line_y - ssz * 0.5 <= clip[1] + clip[3] { f(line, line_y); }
-    }
-}
-
-#[inline] fn align_x(r: [f32; 4], align: TextAlign, w: f32) -> f32 {
-    r[0] + match align { TextAlign::Start => 0.0, TextAlign::Center => ((r[2] - w) * 0.5).max(0.0), TextAlign::End => (r[2] - w).max(0.0) }
-}
 fn pack_f32_vec4s(vals: &[f32]) -> impl Iterator<Item = [f32; 4]> + '_ {
     vals.chunks(4).map(|c| core::array::from_fn(|i| c.get(i).copied().unwrap_or(0.0)))
 }
@@ -1406,6 +1452,10 @@ fn span_extent(cmds: &[PaintCmd], s: f32) -> Option<Option<[f32; 4]>> {
 /// Conservative device-px rect [`GpuSceneEncoder::encode_draw`] culls `draw` by (via `Draw::fast_bounds` so
 /// culled paths avoid `detect_circular_arc` and cubic-root `Path::bounds`); `None` when it draws nothing.
 fn draw_extent(draw: &Draw, s: f32) -> Option<[f32; 4]> {
+    if let Draw::Text(t) = draw {
+        let b = t.ink_bounds_scaled(s)?;
+        return Some([b.x, b.y, b.w, b.h]);
+    }
     let b = draw.fast_bounds()?;
     if matches!(draw, Draw::Clip { .. } | Draw::ClipRounded { .. } | Draw::ClipPath { .. }) && (b.w <= 0.0 || b.h <= 0.0) { return None; }
     let sr = geo_rect(b, s, [0.0, 0.0]);
@@ -1433,11 +1483,4 @@ impl GpuSceneEncoder {
         bucket.push(ShapeEntry { face: face_hash, size: sb, axes: axes_hash, text: line.into(), used: frame, glyphs: std::sync::Arc::clone(&glyphs) });
         glyphs
     }
-}
-
-fn hash_axes(axes: &[(&str, f32)]) -> u64 {
-    use std::hash::Hasher;
-    let mut h = WordHasher(0xcbf2_9ce4_8422_2325);
-    for &(tag, val) in axes { h.write(tag.as_bytes()); h.write_u32(val.to_bits()); }
-    h.finish()
 }

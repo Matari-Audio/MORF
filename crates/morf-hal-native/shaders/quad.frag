@@ -32,6 +32,7 @@ bool gradient = false;
 const float PI = 3.14159265358979;
 const float TAU = 6.28318530717959;
 const uint GLYPH_CURVE_WIDTH = 1024u;   // morf-gpu `glyph::GLYPH_CURVE_WIDTH`
+const int GLYPH_ATLAS_SIDE = 1024;      // morf-gpu `glyph::GLYPH_ATLAS_SIDE`
 
 vec4 premul(vec4 c) { float a = clamp(c.a, 0.0, 1.0); return vec4(c.rgb * a, a); }
 // t * t * (3 - 2 t), t = clamp(0.5 - x, 0, 1): the CPU `aa_coverage` ramp.
@@ -398,7 +399,14 @@ void main() {
         uint g = meta.w;
         if (!bake && (flags & 1u) != 0u) {
             ivec2 atl = ivec2(int(g & 65535u), int(g >> 16));
-            col = premul(fill) * texelFetch(glyph_atlas, atl + ivec2(floor(frag_px)) - ivec2(rect.xy), 0).r;
+            ivec2 loc = ivec2(floor(frag_px)) - ivec2(floor(rect.xy));
+            ivec2 sz = ivec2(rect.zw);
+            float cov = 0.0;
+            if (loc.x >= 0 && loc.y >= 0 && loc.x < sz.x && loc.y < sz.y) {
+                ivec2 tc = clamp(atl + loc, ivec2(0), ivec2(GLYPH_ATLAS_SIDE - 1));
+                cov = texelFetch(glyph_atlas, tc, 0).r;
+            }
+            col = premul(fill) * cov;
         } else {
             vec4 bb = gc(g);
             float sc = bake ? fill.z : styles[s3 + 1u].x;

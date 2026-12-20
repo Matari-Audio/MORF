@@ -795,6 +795,11 @@ impl GpuPresenter {
     pub const fn glyph_atlas_stats(&self) -> (u64, u64, u64) {
         self.glyph_cache.stats()
     }
+    /// Synchronizes the GPU glyph atlas cache with an explicit monotonic `GLYPH_CURVES` generation ID
+    /// (from [`morf_gpu::glyph::GlyphCurves::generation`]).
+    pub fn set_glyph_curve_generation(&mut self, generation: u64) {
+        self.glyph_cache.note_curve_generation(generation);
+    }
     /// Refuses CPU fallback even when `MORF_REQUIRE_GPU` is not set in the environment.
     pub fn set_require_gpu(&mut self, require: bool) {
         self.require_gpu = require;
@@ -1120,6 +1125,7 @@ impl GpuPresenter {
     ) -> Result<GpuSubmitReceipt, GpuSubmitError> {
         let [w, h] = frame.viewport;
         if w == 0 || h == 0 {
+            self.glyph_cache.discard_staged();
             return Err(FfiError::InvalidDimensions {
                 width: w,
                 height: h,
@@ -1134,7 +1140,13 @@ impl GpuPresenter {
             })
         };
         let (instances, atlas_count) =
-            (count(frame.prims.len())?, count(frame.atlas_uploads.len())?);
+            match (count(frame.prims.len()), count(frame.atlas_uploads.len())) {
+                (Ok(i), Ok(a)) => (i, a),
+                (Err(e), _) | (_, Err(e)) => {
+                    self.glyph_cache.discard_staged();
+                    return Err(e.into());
+                }
+            };
         let is_direct = |p: &GpuPrimitive| {
             p.kind() == Some(morf_gpu::PrimitiveKind::Stroke)
                 && ((p.kind_flags_radius >> 8) & 1) == 0
@@ -1156,10 +1168,17 @@ impl GpuPresenter {
             }
             ok
         };
+        let mut had_curve_upload = false;
         if use_glyph_atlas {
             for u in frame.atlas_uploads {
                 if u.texture == AtlasTextureId::GLYPH_CURVES {
-                    self.glyph_cache.note_curve_upload(u.rect.y, u.bytes);
+                    had_curve_upload = true;
+                    self.glyph_cache.stage_curve_upload(
+                        u.rect.y,
+                        u.rect.height,
+                        u.bytes_per_row,
+                        u.bytes,
+                    );
                 }
             }
         }
@@ -1206,7 +1225,8 @@ impl GpuPresenter {
         }
         let (bake_prims, bake_styles, clear_glyph_atlas): (&[GpuPrimitive], &[GpuStyle], bool) =
             if has_glyphs {
-                self.glyph_cache.prepare(&mut self.reordered, frame.styles)
+                self.glyph_cache
+                    .prepare_staged(&mut self.reordered, frame.styles)
             } else {
                 (&[], &[], false)
             };
@@ -1377,13 +1397,32 @@ impl GpuPresenter {
         let record_len: usize = records.iter().map(|r| r.records.len() * 48).sum();
         let total = record_off + record_len;
         if total > self.ring.slot_capacity() {
-            self.ring = TripleRingBuffer::new(total.next_power_of_two())?;
+            match TripleRingBuffer::new(total.next_power_of_two()) {
+                Ok(ring) => self.ring = ring,
+                Err(e) => {
+                    self.glyph_cache.discard_staged();
+                    return Err(e.into());
+                }
+            }
         }
 
         let epoch = self.frame_index + 1;
-        let handle = self.ring.begin_frame(epoch)?;
+        let handle = match self.ring.begin_frame(epoch) {
+            Ok(h) => h,
+            Err(e) => {
+                self.glyph_cache.discard_staged();
+                return Err(e.into());
+            }
+        };
         self.frame_index = epoch;
-        let all = self.ring.reserve(&handle, total)?;
+        let all = match self.ring.reserve(&handle, total) {
+            Ok(a) => a,
+            Err(e) => {
+                self.glyph_cache.discard_staged();
+                self.ring.signal_gpu_completed(epoch);
+                return Err(e.into());
+            }
+        };
         // One host write straight into the mapped staging ring; `VulkanDevice::execute` copies only the active
         // slices into `DEVICE_LOCAL` VRAM. Ring slot `epoch % 3` is free: at most two frames are in flight.
         #[allow(unused_mut)]
@@ -1394,9 +1433,7 @@ impl GpuPresenter {
             match dev.ring_mut_with_atlas(self.ring.as_slice().len(), atlas_bytes) {
                 Ok(s) => dst = Some(s),
                 Err(e) => {
-                    if !bake_prims.is_empty() {
-                        self.glyph_cache.invalidate();
-                    }
+                    self.glyph_cache.discard_staged();
                     if vulkan::is_fatal_vulkan_error(&e) {
                         (self.vulkan, self.caps) = (None, CPU_CAPS);
                     }
@@ -1410,9 +1447,7 @@ impl GpuPresenter {
             match dev.ring_slot_mut(self.ring.as_slice().len(), all.slot_index) {
                 Ok(s) => dst = Some(s),
                 Err(e) => {
-                    if !bake_prims.is_empty() {
-                        self.glyph_cache.invalidate();
-                    }
+                    self.glyph_cache.discard_staged();
                     if dev.is_device_lost() {
                         (self.metal, self.caps) = (None, CPU_CAPS);
                     }
@@ -1426,9 +1461,7 @@ impl GpuPresenter {
             match dev.ring_slot_mut(self.ring.as_slice().len(), all.slot_index) {
                 Ok(s) => dst = Some(s),
                 Err(e) => {
-                    if !bake_prims.is_empty() {
-                        self.glyph_cache.invalidate();
-                    }
+                    self.glyph_cache.discard_staged();
                     if dev.is_device_lost() {
                         (self.d3d11, self.caps) = (None, CPU_CAPS);
                     }
@@ -1516,7 +1549,7 @@ impl GpuPresenter {
                 ..all
             },
         ];
-        let stream = self.encoder.encode_frame(
+        let stream = match self.encoder.encode_frame(
             epoch,
             frame.viewport,
             &frame.damage,
@@ -1524,7 +1557,14 @@ impl GpuPresenter {
             atlas_count,
             instances,
             &self.splits,
-        )?;
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                self.glyph_cache.discard_staged();
+                self.ring.signal_gpu_completed(epoch);
+                return Err(e.into());
+            }
+        };
         let mut receipt = GpuSubmitReceipt {
             backend: self.caps.backend,
             hardware_dispatched: false,
@@ -1581,8 +1621,12 @@ impl GpuPresenter {
                 frame.shaders,
                 &eff_fx,
             );
-            if res.is_err() && bake_spec.is_some() {
-                self.glyph_cache.invalidate();
+            if res.is_err() {
+                if bake_spec.is_some() || had_curve_upload || clear_glyph_atlas {
+                    self.glyph_cache.invalidate();
+                } else {
+                    self.glyph_cache.discard_staged();
+                }
             }
             result = Some(res);
             (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
@@ -1615,8 +1659,12 @@ impl GpuPresenter {
                 frame.shaders,
                 &eff_fx,
             );
-            if res.is_err() && bake_spec.is_some() {
-                self.glyph_cache.invalidate();
+            if res.is_err() {
+                if bake_spec.is_some() || had_curve_upload || clear_glyph_atlas {
+                    self.glyph_cache.invalidate();
+                } else {
+                    self.glyph_cache.discard_staged();
+                }
             }
             result = Some(res);
             (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
@@ -1648,8 +1696,12 @@ impl GpuPresenter {
                     frame.shaders,
                     &eff_fx,
                 );
-                if res.is_err() && bake_spec.is_some() {
-                    self.glyph_cache.invalidate();
+                if res.is_err() {
+                    if bake_spec.is_some() || had_curve_upload || clear_glyph_atlas {
+                        self.glyph_cache.invalidate();
+                    } else {
+                        self.glyph_cache.discard_staged();
+                    }
                 }
                 result = Some(res);
                 (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
@@ -1663,6 +1715,7 @@ impl GpuPresenter {
         }
         if result.is_none() && !stream.is_empty() {
             if self.require_gpu || gpu_required() {
+                self.glyph_cache.discard_staged();
                 self.ring.signal_gpu_completed(epoch);
                 return Err(FfiError::GpuRequired(
                     "MORF_REQUIRE_GPU=1 set, but no hardware GPU backend dispatched the frame",
@@ -1684,8 +1737,12 @@ impl GpuPresenter {
         // frame before reusing it, so by the time this ring slot comes round again (three frames on) it is free.
         self.ring.signal_gpu_completed(epoch);
         match result {
-            None => Ok(receipt),
+            None => {
+                self.glyph_cache.commit_staged();
+                Ok(receipt)
+            }
             Some(Ok(st)) => {
+                self.glyph_cache.commit_staged();
                 (
                     receipt.draw_calls,
                     receipt.atlas_uploads,
@@ -1700,6 +1757,7 @@ impl GpuPresenter {
                 Ok(receipt)
             }
             Some(Err(e)) => {
+                self.glyph_cache.discard_staged();
                 #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
                 if vulkan::is_fatal_vulkan_error(&e) {
                     (self.vulkan, self.caps) = (None, CPU_CAPS);

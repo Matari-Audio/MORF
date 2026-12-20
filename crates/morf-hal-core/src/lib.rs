@@ -15,7 +15,11 @@ pub mod scene3d;
 pub mod shared;
 
 pub use arena::{RecordArena, RecordUpload};
-pub use atlas::{AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect, f32_to_f16, glyph_curve_uploads, ramp_atlas_uploads};
+pub use atlas::{
+    AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect, f32_to_f16,
+    glyph_curve_uploads, pending_glyph_curve_uploads, pending_ramp_atlas_uploads,
+    ramp_atlas_uploads,
+};
 pub use compute::{
     ComputeAccess, ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc,
     ComputeBufferId, ComputeBufferUpload, ComputeCapability, ComputeDispatch, ComputeOp,
