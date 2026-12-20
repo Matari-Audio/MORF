@@ -848,6 +848,36 @@ macro_rules! merge_opts {
     ($dst:expr, $src:expr, $($f:ident),* $(,)?) => { $(if $src.$f.is_some() { $dst.$f = $src.$f; })* };
 }
 
+macro_rules! style_extra_fields {
+    ($m:ident, $d:expr, $s:expr) => {
+        $m!(
+            $d,
+            $s,
+            stroke,
+            stroke_width,
+            border_align,
+            border_ramp,
+            squircle_n,
+            shadows,
+            backdrop_blur,
+            image_fit,
+            image_filter,
+            image_tint,
+            image_nine_slice,
+            shader,
+            opacity,
+            blend,
+            alpha_mask,
+            effects,
+            backdrop_effects
+        )
+    };
+}
+
+macro_rules! merge_ref_opts {
+    ($d:expr, $s:expr, $($f:ident),* $(,)?) => { $(clone_into_opt(&mut $d.$f, &$s.$f);)* };
+}
+
 impl Style {
     #[inline]
     pub fn new() -> Self {
@@ -876,29 +906,69 @@ impl Style {
         merge_opts!(self, other, fill, radius);
         if let Some(oe) = other.extra {
             let e = self.extra_mut();
-            merge_opts!(
-                e,
-                oe,
-                stroke,
-                stroke_width,
-                border_align,
-                border_ramp,
-                squircle_n,
-                shadows,
-                backdrop_blur,
-                image_fit,
-                image_filter,
-                image_tint,
-                image_nine_slice,
-                shader,
-                opacity,
-                blend,
-                alpha_mask,
-                effects,
-                backdrop_effects
-            );
+            style_extra_fields!(merge_opts, e, oe);
         }
         self
+    }
+
+    pub(crate) fn merge_ref(&mut self, other: &Style) {
+        clone_into_opt(&mut self.fill, &other.fill);
+        if other.radius.is_some() {
+            self.radius = other.radius;
+        }
+        if let Some(oe) = &other.extra {
+            let e = self.extra_mut();
+            style_extra_fields!(merge_ref_opts, e, oe);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn copy_from(&mut self, src: &Style) {
+        self.fill.clone_from(&src.fill);
+        self.radius = src.radius;
+        copy_pooled_box(
+            &mut self.extra,
+            &src.extra,
+            &STYLE_EXTRA_POOL,
+            recycle_style_extra,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn has_overrides(&self) -> bool {
+        self.fill.is_some() || self.radius.is_some() || self.extra.is_some()
+    }
+}
+
+#[inline]
+fn clone_into_opt<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
+    if let Some(s) = src {
+        match dst {
+            Some(d) => d.clone_from(s),
+            None => *dst = Some(s.clone()),
+        }
+    }
+}
+
+#[inline]
+fn copy_pooled_box<T: Clone + Default + 'static>(
+    dst: &mut Option<Box<T>>,
+    src: &Option<Box<T>>,
+    pool: &'static std::thread::LocalKey<std::cell::RefCell<Vec<Box<T>>>>,
+    recycle: fn(Box<T>),
+) {
+    match (dst, src) {
+        (Some(d), Some(s)) => d.clone_from(s),
+        (d @ None, Some(s)) => {
+            let mut b = pool_take(pool);
+            b.clone_from(s);
+            *d = Some(b);
+        }
+        (d, None) => {
+            if let Some(old) = d.take() {
+                recycle(old);
+            }
+        }
     }
 }
 
@@ -1892,241 +1962,138 @@ pub(crate) fn memo_shared_clear_ui(ui_id: u64) {
     });
 }
 
-impl El {
-    pub(crate) fn copy_header_from(&mut self, src: &El) {
-        (self.id, self.style, self.gap, self.pad) = (src.id, src.style.clone(), src.gap, src.pad);
-        (self.width, self.height, self.grow, self.shrink, self.basis) =
-            (src.width, src.height, src.grow, src.shrink, src.basis);
-        (self.align, self.align_self, self.justify) = (src.align, src.align_self, src.justify);
-        (
-            self.scroll,
-            self.clip,
-            self.disabled,
-            self.focusable,
-            self.pass_through,
-            self.overlay,
-        ) = (
-            src.scroll,
-            src.clip,
-            src.disabled,
-            src.focusable,
-            src.pass_through,
-            src.overlay,
-        );
-        (self.tip, self.a11y, self.rare) = (src.tip.clone(), src.a11y.clone(), src.rare.clone());
-    }
-    pub(crate) fn clone_header(&self) -> El {
-        let mut h = El::empty();
-        h.copy_header_from(self);
-        h
-    }
-
-    /// True when any layout, style, or interaction modifier was chained onto an `ElKind::Memo` wrapper.
+trait KeyField {
+    fn hash_key(&self, k: CanvasKey) -> Option<CanvasKey>;
+}
+macro_rules! impl_key_field {
+    ($($t:ty => |$v:ident, $k:ident| $body:expr),* $(,)?) => {
+        $(impl KeyField for $t { #[inline] fn hash_key(&self, $k: CanvasKey) -> Option<CanvasKey> { let $v = self; $body } })*
+    };
+}
+impl_key_field!(
+    f32 => |v, k| Some(k.f32(*v)),
+    [f32; 4] => |v, k| Some(k.f32(v[0]).f32(v[1]).f32(v[2]).f32(v[3])),
+    (f32, f32) => |v, k| Some(k.f32(v.0).f32(v.1)),
+    Len => |v, k| Some(k.len(*v)),
+    Id => |v, k| Some(k.of(v)),
+    Align => |v, k| Some(k.u64(*v as u64 + 1)),
+    Justify => |v, k| Some(k.u64(*v as u64 + 1)),
+    Cursor => |v, k| Some(k.u64(*v as u64 + 1)),
+    String => |v, k| Some(k.str(v)),
+    Box<A11y> => |v, k| v.value.hash_key(k.str(&v.name).str(&v.role)),
+);
+impl<T: KeyField> KeyField for Option<T> {
     #[inline]
-    pub(crate) fn has_overrides(&self) -> bool {
-        self.id.is_some()
-            || self.style.fill.is_some()
-            || self.style.radius.is_some()
-            || self.style.extra.is_some()
-            || self.gap != 0.0
-            || self.pad != [0.0; 4]
-            || self.width != Len::Fit
-            || self.height != Len::Fit
-            || self.grow != 0.0
-            || self.shrink != 1.0
-            || self.basis.is_some()
-            || self.align.is_some()
-            || self.align_self.is_some()
-            || self.justify.is_some()
-            || self.scroll
-            || self.clip
-            || self.disabled
-            || self.focusable
-            || self.pass_through
-            || self.overlay
-            || self.tip.is_some()
-            || self.a11y.is_some()
-            || self.rare.is_some()
+    fn hash_key(&self, k: CanvasKey) -> Option<CanvasKey> {
+        match self {
+            Some(v) => v.hash_key(k.u64(1)),
+            None => Some(k.u64(0)),
+        }
     }
-
-    /// Fast O(1) hash of common chained outer modifiers (`None` when rare `style.extra` or complex `ElRare` fields
-    /// are set, which still apply cleanly via [`Self::apply_overrides`] without risking hash drift).
-    pub(crate) fn override_key(&self) -> Option<u64> {
-        if self.style.extra.is_some() {
+}
+impl KeyField for Style {
+    fn hash_key(&self, k: CanvasKey) -> Option<CanvasKey> {
+        if self.extra.is_some() {
             return None;
         }
-        let mut k = CanvasKey::new(0x4d4f_5652).of(&self.id);
-        k = match &self.style.fill {
+        let k = match &self.fill {
             None => k.u64(0),
             Some(Fill::Color(c)) => k.u64(1).color(*c),
             Some(Fill::Role(r)) => k.u64(2).of(r),
             Some(Fill::Paint(_)) => return None,
         };
-        k = match self.style.radius {
+        Some(match self.radius {
             None => k.u64(0),
             Some(Radius::Px(r)) => k.u64(1).f32(r),
             Some(Radius::Corners(c)) => k.u64(2).f32(c[0]).f32(c[1]).f32(c[2]).f32(c[3]),
             Some(Radius::Pill) => k.u64(3),
-        };
-        k = k
-            .len(self.width)
-            .len(self.height)
-            .f32(self.gap)
-            .f32(self.pad[0])
-            .f32(self.pad[1])
-            .f32(self.pad[2])
-            .f32(self.pad[3])
-            .f32(self.grow)
-            .f32(self.shrink)
-            .opt_f32(self.basis)
-            .u64(self.align.map_or(0, |a| a as u64 + 1))
-            .u64(self.align_self.map_or(0, |a| a as u64 + 1))
-            .u64(self.justify.map_or(0, |j| j as u64 + 1))
-            .u64(
-                u64::from(self.scroll)
-                    | (u64::from(self.clip) << 1)
-                    | (u64::from(self.disabled) << 2)
-                    | (u64::from(self.focusable) << 3)
-                    | (u64::from(self.pass_through) << 4)
-                    | (u64::from(self.overlay) << 5),
-            );
-        k = self.tip.as_deref().map_or(k.u64(0), |t| k.u64(1).str(t));
-        k = match &self.a11y {
-            Some(a) => {
-                let k = k.u64(1).str(&a.name).str(&a.role);
-                a.value.as_deref().map_or(k.u64(0), |v| k.u64(1).str(v))
-            }
-            None => k.u64(0),
-        };
-        if let Some(r) = &self.rare {
-            if r.text_size.is_some()
-                || r.text_align != TextAlign::Start
-                || r.wrap_text
-                || r.max_lines.is_some()
-                || r.scroll_key.is_some()
-                || r.scroll_axis != ScrollAxis::Auto
-                || r.wrap
-                || r.weld_k.is_some()
-                || r.font.is_some()
-                || !r.axes.is_empty()
-                || r.overlay_pos.is_some()
-                || r.pin_to.is_some()
-                || r.min_col.is_some()
-                || !r.grid_tracks.is_empty()
-                || r.reserve.is_some()
-                || !r.reserve_all.is_empty()
-                || r.line_gap.is_some()
-                || r.rotation.is_some()
-                || r.no_scrollbar
-                || r.layout_spring.is_some()
-                || r.anchor.is_some()
-                || r.union_weld
-                || r.concave_radius.is_some()
-                || r.outline.is_some()
-            {
-                return None;
-            }
-            k = k
-                .u64(1)
-                .opt_f32(r.min_w)
-                .opt_f32(r.min_h)
-                .opt_f32(r.max_w)
-                .opt_f32(r.max_h)
-                .opt_f32(r.aspect)
-                .u64(r.cursor.map_or(0, |c| c as u64 + 1))
-                .bool(r.centered)
-                .f32(r.nudge.0)
-                .f32(r.nudge.1);
-        } else {
-            k = k.u64(0);
-        }
-        Some(k.finish())
-    }
-
-    /// Overlays non-default fields from `outer` (an `ElKind::Memo` wrapper) onto `self`.
-    pub(crate) fn apply_overrides(&mut self, outer: &El) {
-        macro_rules! or_bools { ($d:expr, $s:expr, $($f:ident),*) => { $(if $s.$f { $d.$f = true; })* }; }
-        macro_rules! opt_clones { ($d:expr, $s:expr, $($f:ident),*) => { $(if $s.$f.is_some() { $d.$f = $s.$f.clone(); })* }; }
-        merge_opts!(self, outer, id, basis, align, align_self, justify);
-        if outer.style.fill.is_some() || outer.style.radius.is_some() || outer.style.extra.is_some()
-        {
-            self.style = std::mem::take(&mut self.style).merge(outer.style.clone());
-        }
-        if outer.gap != 0.0 {
-            self.gap = outer.gap;
-        }
-        if outer.pad != [0.0; 4] {
-            self.pad = outer.pad;
-        }
-        if outer.width != Len::Fit {
-            self.width = outer.width;
-        }
-        if outer.height != Len::Fit {
-            self.height = outer.height;
-        }
-        if outer.grow != 0.0 {
-            self.grow = outer.grow;
-        }
-        if outer.shrink != 1.0 {
-            self.shrink = outer.shrink;
-        }
-        or_bools!(
-            self,
-            outer,
-            scroll,
-            clip,
-            disabled,
-            focusable,
-            pass_through,
-            overlay
-        );
-        opt_clones!(self, outer, tip, a11y);
-        if let Some(or) = &outer.rare {
-            let dr = self.rare_mut();
-            merge_opts!(
-                dr,
-                or,
-                min_w,
-                min_h,
-                max_w,
-                max_h,
-                text_size,
-                max_lines,
-                scroll_key,
-                aspect,
-                weld_k,
-                cursor,
-                overlay_pos,
-                min_col,
-                line_gap,
-                rotation,
-                layout_spring,
-                anchor,
-                concave_radius
-            );
-            or_bools!(dr, or, wrap_text, wrap, centered, no_scrollbar, union_weld);
-            opt_clones!(dr, or, font, pin_to, reserve, outline);
-            if or.text_align != TextAlign::Start {
-                dr.text_align = or.text_align;
-            }
-            if or.scroll_axis != ScrollAxis::Auto {
-                dr.scroll_axis = or.scroll_axis;
-            }
-            if !or.axes.is_empty() {
-                dr.axes = or.axes.clone();
-            }
-            if !or.grid_tracks.is_empty() {
-                dr.grid_tracks = or.grid_tracks.clone();
-            }
-            if !or.reserve_all.is_empty() {
-                dr.reserve_all = or.reserve_all.clone();
-            }
-            if or.nudge != (0.0, 0.0) {
-                dr.nudge = or.nudge;
-            }
-        }
+        })
     }
 }
+
+macro_rules! impl_el_rare_ops {
+    (
+        hash_opt: [$($ho:ident),*], hash_bool: [$($hb:ident),*], hash_val: [$(($hv:ident, $hd:expr)),*],
+        bypass_opt: [$($bo:ident),*], bypass_clone: [$($bc:ident),*],
+        bypass_bool: [$($bb:ident),*], bypass_val: [$(($bv:ident, $bd:expr)),*], bypass_vec: [$($bvec:ident),*] $(,)?
+    ) => {
+        impl ElRare {
+            /// Hashes fast-path `ElRare` fields or returns `None` when any complex field is non-default.
+            /// Exhaustive destructuring enforces compile-time sync when fields are added to `ElRare`.
+            fn hash_override(&self, mut k: CanvasKey) -> Option<CanvasKey> {
+                let Self { $($ho,)* $($hb,)* $($hv,)* $($bo,)* $($bc,)* $($bb,)* $($bv,)* $($bvec,)* } = self;
+                if false $(|| $bo.is_some())* $(|| $bc.is_some())* $(|| *$bb)* $(|| *$bv != $bd)* $(|| !$bvec.is_empty())* {
+                    return None;
+                }
+                $(k = $ho.hash_key(k)?;)* $(k = k.bool(*$hb);)* $(k = $hv.hash_key(k)?;)*
+                Some(k)
+            }
+            fn apply_from(&mut self, src: &Self) {
+                merge_opts!(self, src, $($ho,)* $($bo,)*);
+                $(if src.$hb { self.$hb = true; })* $(if src.$bb { self.$bb = true; })*
+                $(if src.$hv != $hd { self.$hv = src.$hv; })* $(if src.$bv != $bd { self.$bv = src.$bv; })*
+                $(clone_into_opt(&mut self.$bc, &src.$bc);)*
+                $(if !src.$bvec.is_empty() { self.$bvec.clone_from(&src.$bvec); })*
+            }
+        }
+    };
+}
+
+impl_el_rare_ops!(
+    hash_opt: [min_w, min_h, max_w, max_h, aspect, cursor],
+    hash_bool: [centered],
+    hash_val: [(nudge, (0.0, 0.0))],
+    bypass_opt: [text_size, max_lines, scroll_key, weld_k, overlay_pos, min_col, line_gap, rotation, layout_spring, anchor, concave_radius],
+    bypass_clone: [font, pin_to, reserve, outline],
+    bypass_bool: [wrap_text, wrap, no_scrollbar, union_weld],
+    bypass_val: [(text_align, TextAlign::Start), (scroll_axis, ScrollAxis::Auto)],
+    bypass_vec: [axes, grid_tracks, reserve_all],
+);
+
+macro_rules! impl_el_header_ops {
+    (opt: [$($oc:ident),*], val: [$(($vc:ident, $vd:expr)),*], bools: [$($b:ident),*], clone: [$($ocl:ident),*] $(,)?) => {
+        impl El {
+            pub(crate) fn copy_header_from(&mut self, src: &El) {
+                $(self.$oc = src.$oc;)* $(self.$vc = src.$vc;)* $(self.$b = src.$b;)*
+                $(self.$ocl.clone_from(&src.$ocl);)*
+                self.style.copy_from(&src.style);
+                copy_pooled_box(&mut self.rare, &src.rare, &RARE_POOL, recycle_rare);
+            }
+            pub(crate) fn clone_header(&self) -> El { let mut h = El::empty(); h.copy_header_from(self); h }
+            /// True when any layout, style, or interaction modifier was chained onto an `ElKind::Memo` wrapper.
+            #[inline]
+            pub(crate) fn has_overrides(&self) -> bool {
+                self.style.has_overrides() || self.rare.is_some()
+                    $(|| self.$oc.is_some())* $(|| self.$vc != $vd)* $(|| self.$b)* $(|| self.$ocl.is_some())*
+            }
+            /// Fast O(1) hash of common chained outer modifiers (`None` when rare `style.extra` or complex `ElRare` fields
+            /// are set, which still apply cleanly via [`Self::apply_overrides`] without risking hash drift).
+            pub(crate) fn override_key(&self) -> Option<u64> {
+                let mut k = self.style.hash_key(CanvasKey::new(0x4d4f_5652))?;
+                $(k = self.$oc.hash_key(k)?;)* $(k = self.$vc.hash_key(k)?;)*
+                $(k = k.bool(self.$b);)* $(k = self.$ocl.hash_key(k)?;)*
+                k = match &self.rare { Some(r) => r.hash_override(k.u64(1))?, None => k.u64(0) };
+                Some(k.finish())
+            }
+            /// Overlays non-default fields from `outer` (an `ElKind::Memo` wrapper) onto `self`.
+            pub(crate) fn apply_overrides(&mut self, outer: &El) {
+                merge_opts!(self, outer, $($oc,)*);
+                $(if outer.$vc != $vd { self.$vc = outer.$vc; })*
+                $(if outer.$b { self.$b = true; })*
+                $(clone_into_opt(&mut self.$ocl, &outer.$ocl);)*
+                if outer.style.has_overrides() { self.style.merge_ref(&outer.style); }
+                if let Some(or) = &outer.rare { self.rare_mut().apply_from(or); }
+            }
+        }
+    };
+}
+
+impl_el_header_ops!(
+    opt: [id, basis, align, align_self, justify],
+    val: [(gap, 0.0), (pad, [0.0; 4]), (width, Len::Fit), (height, Len::Fit), (grow, 0.0), (shrink, 1.0)],
+    bools: [scroll, clip, disabled, focusable, pass_through, overlay],
+    clone: [tip, a11y],
+);
 
 pub(crate) fn recycle_el(mut el: El) {
     let mut kids = std::mem::take(&mut el.children);

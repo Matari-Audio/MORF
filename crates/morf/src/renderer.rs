@@ -394,10 +394,12 @@ impl SoftwareRenderer {
             ] {
                 if px[2] > 0 && px[3] > 0 {
                     self.tile_grid.mark_rect(px);
-                    self.diff.dirty.push(px_to_rect(px));
                 }
             }
-            self.damage_spans(w, h);
+            if !self.damage_spans(w, h) {
+                self.last_damage_rects.clear();
+                self.last_damage_rects.push(px_to_rect([0, 0, w, h]));
+            }
         } else {
             self.last_damage_rects.clear();
             self.last_damage_rects.push(px_to_rect([0, 0, w, h]));
@@ -411,52 +413,25 @@ impl SoftwareRenderer {
         ) = (s, self.clear_color, Some((scene_hash, w, h)), true);
     }
 
-    /// Merges the diff's dirty rects into vertical pixel spans (`diff.spans`) over the dirty tiles; also sets
-    /// [`Self::last_damage_rects`]. Reuses its buffers: no allocation once they have grown.
-    fn damage_spans(&mut self, w: u32, h: u32) {
+    /// Extracts at most 16 pairwise-disjoint tight pixel damage rects into `diff.spans` and
+    /// [`Self::last_damage_rects`] directly from `TileGrid`, returning `false` when dirty area exceeds
+    /// the partial-repaint threshold (75% for direct `<= 16` spans, 55% when coalescing `> 16` spans).
+    fn damage_spans(&mut self, _w: u32, _h: u32) -> bool {
+        const MAX_DAMAGE_RECTS: usize = 16;
+        const DIRECT_AREA_LIMIT: f32 = 0.75;
+        const COALESCE_AREA_LIMIT: f32 = 0.55;
         self.last_damage_rects.clear();
-        let spans = &mut self.diff.spans;
-        spans.clear();
-        for span in self.tile_grid.iter_dirty_spans() {
-            let sr = px_to_rect(span);
-            let mut tight: Option<Rect> = None;
-            for &r in &self.diff.dirty {
-                let ov = intersect_core(r, sr);
-                if ov.w > 0.0 && ov.h > 0.0 {
-                    tight = Some(tight.map_or(ov, |t| union_rect(t, ov)));
-                }
-            }
-            let Some(t) = tight else {
-                continue;
-            };
-            let px_rect = to_px_rect(t, w, h);
-            if px_rect[2] == 0 || px_rect[3] == 0 {
-                continue;
-            }
-            if let Some((i, prev)) = spans.iter_mut().enumerate().find(|(_, p)| {
-                if p[1] + p[3] != px_rect[1] {
-                    return false;
-                }
-                let (ux0, ux1) = (
-                    p[0].min(px_rect[0]),
-                    (p[0] + p[2]).max(px_rect[0] + px_rect[2]),
-                );
-                let union = u64::from(ux1 - ux0) * u64::from(p[3] + px_rect[3]);
-                let sum = u64::from(p[2]) * u64::from(p[3])
-                    + u64::from(px_rect[2]) * u64::from(px_rect[3]);
-                union * 4 <= sum * 5
-            }) {
-                let (ux0, ux1) = (
-                    prev[0].min(px_rect[0]),
-                    (prev[0] + prev[2]).max(px_rect[0] + px_rect[2]),
-                );
-                *prev = [ux0, prev[1], ux1 - ux0, prev[3] + px_rect[3]];
-                self.last_damage_rects[i] = px_to_rect(*prev);
-                continue;
-            }
-            spans.push(px_rect);
-            self.last_damage_rects.push(px_to_rect(px_rect));
+        if !self.tile_grid.extract_damage_rects_tiered(
+            MAX_DAMAGE_RECTS,
+            DIRECT_AREA_LIMIT,
+            COALESCE_AREA_LIMIT,
+            &mut self.diff.spans,
+        ) {
+            return false;
         }
+        self.last_damage_rects
+            .extend(self.diff.spans.iter().copied().map(px_to_rect));
+        true
     }
 
     fn replay_cleared(&mut self, cmds: &[PaintCmd], s: f32, vp: Rect, clear_lin: LinearRgba) {
@@ -484,9 +459,12 @@ impl SoftwareRenderer {
             return;
         }
         if self.fb.width != out.width || self.fb.height != out.height {
-            self.resize(out.width, out.height);
+            self.fb.resize(out.width, out.height);
+            self.tile_grid.resize(out.width, out.height);
+            self.static_prefix_len = 0;
+            self.static_prefix_hash = 0;
+            self.last_damage_rects.clear();
             self.diff.forget();
-            self.fb = LinearFramebuffer::new(out.width, out.height);
         }
         let [cr, cg, cb, ca] = self.clear_color;
         let (clear_lin, vp) = (
@@ -502,8 +480,9 @@ impl SoftwareRenderer {
         } else {
             None
         };
-        if let Some(prefix_len) = tile_dmg {
-            self.damage_spans(out.width, out.height);
+        if let Some(prefix_len) = tile_dmg
+            && self.damage_spans(out.width, out.height)
+        {
             let spans = std::mem::take(&mut self.diff.spans);
             if prefix_len > 0 && !spans.is_empty() {
                 let ph = hash_records(
@@ -523,8 +502,10 @@ impl SoftwareRenderer {
                     let mut sfb = self
                         .static_fb
                         .take()
-                        .filter(|b| b.width == out.width && b.height == out.height)
-                        .unwrap_or_else(|| LinearFramebuffer::new(out.width, out.height));
+                        .unwrap_or_else(|| LinearFramebuffer::new(0, 0));
+                    if sfb.width != out.width || sfb.height != out.height {
+                        sfb.resize(out.width, out.height);
+                    }
                     std::mem::swap(&mut self.fb, &mut sfb);
                     self.replay_cleared(&scene.commands[..prefix_len], s, vp, clear_lin);
                     std::mem::swap(&mut self.fb, &mut sfb);
@@ -2171,7 +2152,6 @@ struct DrawnSpan {
 struct DiffScratch {
     prev: Vec<CmdRec>,
     curr: Vec<CmdRec>,
-    dirty: Vec<Rect>,
     clips: Vec<Rect>,
     spans: Vec<[u32; 4]>,
     /// Each keyed drawing's first record, count, and clip/layer balance in `prev` / `curr`, plus scale.
@@ -2566,11 +2546,10 @@ impl DiffScratch {
         self.same_as_prev = false;
     }
 
-    /// Marks the tiles `prev` -> `curr` changed and fills `dirty`; returns the length of the unchanged prefix
+    /// Marks the tiles `prev` -> `curr` changed; returns the length of the unchanged prefix
     /// outside any clip, or `None` when the frame must be repainted in full.
     fn tile_damage_aligned(&mut self, grid: &mut TileGrid, vw: u32, vh: u32) -> Option<usize> {
         grid.clear();
-        self.dirty.clear();
         self.clips.clear();
         let vp = px_to_rect([0, 0, vw, vh]);
         let min_len = self.prev.len().min(self.curr.len());
@@ -2663,8 +2642,7 @@ impl DiffScratch {
         let consume_unmatched = |c: &CmdRec,
                                  clips: &mut Vec<(Rect, u64)>,
                                  layers: &mut Vec<(Rect, u64)>,
-                                 grid: &mut TileGrid,
-                                 dirty: &mut Vec<Rect>|
+                                 grid: &mut TileGrid|
          -> Option<()> {
             match c.kind {
                 RecKind::Push(sr) => {
@@ -2681,7 +2659,6 @@ impl DiffScratch {
                         let px = to_px_rect(r, vw, vh);
                         if px[2] > 0 && px[3] > 0 {
                             grid.mark_rect(px);
-                            dirty.push(r);
                         }
                     }
                     let next = layers.last().map_or(lr, |&(p, _)| union_rect(p, lr));
@@ -2706,7 +2683,6 @@ impl DiffScratch {
                         let px = to_px_rect(r, vw, vh);
                         if px[2] > 0 && px[3] > 0 {
                             grid.mark_rect(px);
-                            dirty.push(r);
                         }
                     }
                 }
@@ -2749,28 +2725,28 @@ impl DiffScratch {
             }
             if let Some((pa, ca)) = best {
                 while pi < pa {
-                    consume_unmatched(&p_slice[pi], p_clips, p_layers, grid, &mut self.dirty)?;
+                    consume_unmatched(&p_slice[pi], p_clips, p_layers, grid)?;
                     pi += 1;
                 }
                 while ci < ca {
-                    consume_unmatched(&c_slice[ci], c_clips, c_layers, grid, &mut self.dirty)?;
+                    consume_unmatched(&c_slice[ci], c_clips, c_layers, grid)?;
                     ci += 1;
                 }
             } else if pi < p_slice.len()
                 && ci < c_slice.len()
                 && p_slice[pi].hash == c_slice[ci].hash
             {
-                consume_unmatched(&p_slice[pi], p_clips, p_layers, grid, &mut self.dirty)?;
-                consume_unmatched(&c_slice[ci], c_clips, c_layers, grid, &mut self.dirty)?;
+                consume_unmatched(&p_slice[pi], p_clips, p_layers, grid)?;
+                consume_unmatched(&c_slice[ci], c_clips, c_layers, grid)?;
                 pi += 1;
                 ci += 1;
             } else {
                 while pi < p_slice.len() {
-                    consume_unmatched(&p_slice[pi], p_clips, p_layers, grid, &mut self.dirty)?;
+                    consume_unmatched(&p_slice[pi], p_clips, p_layers, grid)?;
                     pi += 1;
                 }
                 while ci < c_slice.len() {
-                    consume_unmatched(&c_slice[ci], c_clips, c_layers, grid, &mut self.dirty)?;
+                    consume_unmatched(&c_slice[ci], c_clips, c_layers, grid)?;
                     ci += 1;
                 }
             }
@@ -2796,7 +2772,6 @@ impl DiffScratch {
             return self.tile_damage_aligned(grid, vw, vh);
         }
         grid.clear();
-        self.dirty.clear();
         self.clips.clear();
         let vp = px_to_rect([0, 0, vw, vh]);
         let (mut first_diff, mut safe_prefix, mut layers) = (None, 0usize, Vec::<Rect>::new());
@@ -2805,7 +2780,6 @@ impl DiffScratch {
                 let px = to_px_rect(r, vw, vh);
                 if px[2] > 0 && px[3] > 0 {
                     grid.mark_rect(px);
-                    self.dirty.push(r);
                 }
             }
         };
@@ -3219,7 +3193,7 @@ mod tests {
         let p_fast = fast.tile_damage(&mut grid_fast, 512, 512);
         let p_plain = plain.tile_damage(&mut grid_plain, 512, 512);
         assert_eq!(p_fast, p_plain);
-        assert_eq!(fast.dirty, plain.dirty);
+        assert_eq!(grid_fast, grid_plain);
         assert_eq!(fast.skipped_records, 6);
     }
 
