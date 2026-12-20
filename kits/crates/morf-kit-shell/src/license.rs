@@ -8,8 +8,8 @@ use morf_kit::{Face, Tokens, Tone, Type, activated, dot, ink_text, rule};
 use morf_kit_controls::{Variant, button};
 use morf_kit_entry::{EntryOpts, EntryState, entry};
 
-use crate::overlay::{ShellModal, modal_card, shell_overlay_frame};
-use crate::{consume_escape, escape_pressed, shell_button, shell_link};
+use crate::shell_overlay::{ShellModal, modal_card, shell_overlay_frame};
+use crate::{consume_escape, escape_pressed, heading_pair, section_group};
 
 const KEY_ENTRY_ID: &str = "license.key";
 const DEVICES_SCROLL_ID: &str = "license.devices";
@@ -249,25 +249,9 @@ fn status_strip(t: &Tokens, status: &LicenseStatusKind, busy: bool) -> El {
             (!detail.trim().is_empty()).then_some(detail.as_str()),
         ),
     };
-    let mut text_lines = vec![
-        ink_text(t, headline, Type::Label, Face::Head, t.tone(Tone::Ink))
-            .lines(1)
-            .min_w(0.0),
-    ];
-    if let Some(sub) = detail {
-        text_lines.push(
-            ink_text(t, sub, Type::Caption, Face::Body, t.tone(Tone::Dim))
-                .wrap_text()
-                .min_w(0.0),
-        );
-    }
     let mut items = vec![
         dot(t, tone),
-        col(text_lines)
-            .gap(t.space.hair)
-            .align(Align::Stretch)
-            .min_w(0.0)
-            .grow(1.0),
+        heading_pair(t, headline, detail).min_w(0.0).grow(1.0),
     ];
     if busy {
         items.push(
@@ -333,18 +317,24 @@ fn resolve_device_confirm_inputs(
     if switched {
         return;
     }
-    match state.confirm.clone() {
-        LicenseConfirm::None => {}
-        LicenseConfirm::DeactivateDevice(id) => {
+    let pending = match &state.confirm {
+        LicenseConfirm::None => None,
+        LicenseConfirm::DeactivateDevice(id) => Some(Some(id.as_str())),
+        LicenseConfirm::DeactivateCurrent => Some(None),
+    };
+    match pending {
+        None => {}
+        Some(Some(id)) => {
             if can_act && activated(ui, format!("license.device.{id}.confirm")) && action.is_none()
             {
+                let dev_id = id.to_owned();
                 state.confirm = LicenseConfirm::None;
-                *action = Some(LicenseAction::DeactivateDevice(id));
+                *action = Some(LicenseAction::DeactivateDevice(dev_id));
             } else if activated(ui, format!("license.device.{id}.cancel")) {
                 state.confirm = LicenseConfirm::None;
             }
         }
-        LicenseConfirm::DeactivateCurrent => {
+        Some(None) => {
             if can_act && activated(ui, "license.deactivate_current.confirm") && action.is_none() {
                 state.confirm = LicenseConfirm::None;
                 *action = Some(LicenseAction::DeactivateCurrent);
@@ -408,32 +398,33 @@ pub fn license_panel(
                 action = Some(LicenseAction::ActivateKey(trimmed.to_owned()));
             }
         }
-        sections.push(
-            col([
-                ink_text(t, "License Key", Type::Label, Face::Head, t.tone(Tone::Dim)).lines(1),
-                row([key_resp.el.min_w(0.0).grow(1.0), activate_btn.el()])
-                    .gap(t.space.s)
-                    .align(Align::Center),
-            ])
-            .gap(t.space.xs)
-            .align(Align::Stretch),
-        );
+        sections.push(section_group(
+            t,
+            "License Key",
+            None,
+            row([key_resp.el.min_w(0.0).grow(1.0), activate_btn.el()])
+                .gap(t.space.s)
+                .align(Align::Center),
+        ));
     } else {
         state.entry_was_focused = false;
     }
 
     let mut secondary: Vec<El> = Vec::new();
     if vm.capabilities.trial {
-        let (btn, hit) = shell_button(ui, t, "license.start_trial", "Start Trial", false);
-        if can_act && hit && action.is_none() {
+        let btn = button(ui, t, "license.start_trial", "Start Trial")
+            .label("Start Trial")
+            .variant(Variant::Soft);
+        if can_act && btn.clicked() && action.is_none() {
             action = Some(LicenseAction::StartTrial);
         }
-        secondary.push(btn);
+        secondary.push(btn.el());
     }
     if vm.capabilities.offline_file {
-        let (import_btn, import_hit) =
-            shell_button(ui, t, "license.import_file", "Import File", false);
-        if can_act && import_hit && action.is_none() {
+        let import_btn = button(ui, t, "license.import_file", "Import File")
+            .label("Import File")
+            .variant(Variant::Soft);
+        if can_act && import_btn.clicked() && action.is_none() {
             action = Some(LicenseAction::ImportFile);
         }
         let copy_btn = button(ui, t, "license.copy_request", "Copy Request")
@@ -442,7 +433,7 @@ pub fn license_panel(
         if can_act && copy_btn.clicked() && action.is_none() {
             action = Some(LicenseAction::CopyRequest);
         }
-        secondary.push(import_btn);
+        secondary.push(import_btn.el());
         secondary.push(copy_btn.el());
     }
     if vm.capabilities.storefront_refresh {
@@ -451,11 +442,13 @@ pub fn license_panel(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Refresh License");
-        let (btn, hit) = shell_button(ui, t, "license.refresh", label, false);
-        if can_act && hit && action.is_none() {
+        let btn = button(ui, t, "license.refresh", label)
+            .label(label)
+            .variant(Variant::Soft);
+        if can_act && btn.clicked() && action.is_none() {
             action = Some(LicenseAction::RefreshStorefront);
         }
-        secondary.push(btn);
+        secondary.push(btn.el());
     }
     if vm.error_banner.is_some() || matches!(vm.status, LicenseStatusKind::Locked { .. }) {
         let retry_btn = button(ui, t, "license.retry", "Retry")
@@ -467,28 +460,38 @@ pub fn license_panel(
         secondary.push(retry_btn.el());
     }
     if !secondary.is_empty() {
-        sections.push(row(secondary).gap(t.space.xs).align(Align::Center));
+        sections.push(row(secondary).gap(t.space.s).align(Align::Center));
     }
 
     // Also inspect CTA links before resolving device confirmation so clicking a link clears any
     // pending inline confirmation on the same frame.
     let mut link_els: Vec<El> = Vec::new();
     if let Some(cta) = &vm.primary_cta {
-        let (el, hit) = shell_link(ui, t, "license.cta.primary", &cta.label);
-        if hit && action.is_none() {
+        let btn = button(ui, t, "license.cta.primary", &cta.label)
+            .label(&cta.label)
+            .variant(Variant::Ghost)
+            .tone(Tone::Accent)
+            .inline()
+            .role("link");
+        if btn.clicked() && action.is_none() {
             action = Some(LicenseAction::OpenUrl(cta.url.clone()));
         }
-        link_els.push(el);
+        link_els.push(btn.el());
     }
     if let Some(cta) = &vm.secondary_cta {
         if !link_els.is_empty() {
             link_els.push(ink_text(t, "·", Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1));
         }
-        let (el, hit) = shell_link(ui, t, "license.cta.secondary", &cta.label);
-        if hit && action.is_none() {
+        let btn = button(ui, t, "license.cta.secondary", &cta.label)
+            .label(&cta.label)
+            .variant(Variant::Ghost)
+            .tone(Tone::Accent)
+            .inline()
+            .role("link");
+        if btn.clicked() && action.is_none() {
             action = Some(LicenseAction::OpenUrl(cta.url.clone()));
         }
-        link_els.push(el);
+        link_els.push(btn.el());
     }
 
     if action.is_some() {
@@ -498,9 +501,7 @@ pub fn license_panel(
     }
 
     if vm.capabilities.manage_devices && (!vm.devices.is_empty() || vm.show_deactivate_current) {
-        sections.push(rule(t));
-        let mut device_section: Vec<El> =
-            vec![ink_text(t, "Devices", Type::Label, Face::Head, t.tone(Tone::Dim)).lines(1)];
+        let mut device_section: Vec<El> = Vec::new();
 
         if !vm.devices.is_empty() {
             let mut device_rows = Vec::with_capacity(vm.devices.len());
@@ -520,16 +521,11 @@ pub fn license_panel(
                     format!("{} · {}", dev.platform, dev.last_seen)
                 };
                 let mut row_items = vec![
-                    col([
-                        ink_text(t, title, Type::Body, Face::Body, t.tone(Tone::Ink))
-                            .lines(1)
-                            .min_w(0.0),
-                        ink_text(t, meta, Type::Micro, Face::Mono, t.tone(Tone::Dim))
-                            .lines(1)
-                            .min_w(0.0),
-                    ])
-                    .gap(t.space.hair)
-                    .align(Align::Stretch)
+                    heading_pair(
+                        t,
+                        &title,
+                        (!meta.trim().is_empty()).then_some(meta.as_str()),
+                    )
                     .min_w(0.0)
                     .grow(1.0),
                 ];
@@ -639,7 +635,12 @@ pub fn license_panel(
             device_section.push(row(btns).gap(t.space.xs).align(Align::Center));
         }
 
-        sections.push(col(device_section).gap(t.space.xs).align(Align::Stretch));
+        sections.push(section_group(
+            t,
+            "Devices",
+            None,
+            col(device_section).gap(t.space.s).align(Align::Stretch),
+        ));
     }
 
     if !link_els.is_empty() {
@@ -649,7 +650,7 @@ pub fn license_panel(
     }
 
     let el = col(sections)
-        .gap(t.space.s)
+        .gap(t.space.l)
         .align(Align::Stretch)
         .min_h(0.0)
         .grow(1.0)
@@ -669,8 +670,11 @@ pub fn license_card(
     dismissible: bool,
 ) -> LicenseModalOutput {
     let (close_btn, close_hit) = if dismissible {
-        let (btn, hit) = shell_button(ui, t, "license.modal.close", "Close", false);
-        (Some(btn), hit)
+        let btn = button(ui, t, "license.modal.close", "Close")
+            .label("Close")
+            .variant(Variant::Soft);
+        let hit = btn.clicked();
+        (Some(btn.el()), hit)
     } else {
         (None, false)
     };

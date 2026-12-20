@@ -34,8 +34,8 @@ pub use editor::{
     Bridge, ComputeAccess, ComputeBinding, ComputeBindingDesc, ComputeBindingKind,
     ComputeBufferDesc, ComputeBufferId, ComputeBufferUpload, ComputeCapability, ComputeDispatch,
     ComputeOp, ComputePipelineDesc, ComputePipelineId, ComputeReceipt, FallbackCounts,
-    GpuActiveBackend, GpuComputeHandle, ImageAtlasSlot, MorfEditor, ParamEdit, PresentConfig,
-    TypedBridge,
+    GpuActiveBackend, GpuComputeHandle, GpuInitStatus, ImageAtlasSlot, MorfEditor, ParamEdit,
+    PresentConfig, TypedBridge,
 };
 pub use gpu_encode::{Fallback, GpuSceneEncoder};
 pub use morf::{

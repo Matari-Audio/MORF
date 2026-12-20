@@ -218,13 +218,6 @@ pub(crate) struct KeyGate {
 
 impl KeyGate {
     /// Creates a gate already configured for an embedded window sitting over a host.
-    #[cfg_attr(
-        not(any(test, kani)),
-        expect(
-            dead_code,
-            reason = "constructor ready for embedded native window backends"
-        )
-    )]
     #[must_use]
     pub(crate) fn new_hosted() -> Self {
         Self {
@@ -287,6 +280,7 @@ impl KeyGate {
     ///
     /// Treats `pressed == true` as a fresh press (`is_repeat = false`); backends
     /// with OS auto-repeat info should call [`Self::admit_key`] directly.
+    #[cfg(any(test, kani))]
     pub(crate) fn admit(
         &mut self,
         key: NativeKey,

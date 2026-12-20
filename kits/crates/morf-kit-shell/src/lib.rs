@@ -1,14 +1,30 @@
 #![forbid(unsafe_code)]
-//! `morf-kit-shell`: composable, zero-branding application shell surfaces built on MORF 2 and
-//! [`morf_kit::Tokens`] — About modals with changelog rendering, multi-layout Settings panels
-//! with pluggable tabs and hoisted popups, Diagnostics / issue-reporting panels, generic License
-//! & Account surfaces, and a unified active-modal overlay coordinator.
+//! `morf-kit-shell`: unified MORF 2 plugin shell facade and zero-branding shell surfaces built
+//! on [`morf_kit::Tokens`] — About modals with cached changelog rendering, lazy multi-layout
+//! Settings panels with hoisted popups, Diagnostics / issue-reporting panels, generic License &
+//! Account surfaces, and a fixed-capacity `[Layer; 8]` active-modal overlay coordinator.
 
 pub mod about;
 pub mod diagnostics;
+pub mod layer;
+pub mod layer_core;
 pub mod license;
-pub mod overlay;
 pub mod settings;
+mod shell_overlay;
+
+/// Re-exported design-token & primitive kit.
+pub use morf_kit as kit;
+/// Re-exported shared controls kit.
+pub use morf_kit_controls as controls;
+/// Re-exported text-entry & color-picker kit.
+pub use morf_kit_entry as entry;
+
+/// Unified overlay facade combining `morf_kit_overlay` popups/menus/drawers with the shell's
+/// active-modal coordinator (`PluginShellOverlay`, `ShellModal`, `modal_card`, `shell_overlay_frame`).
+pub mod overlay {
+    pub use crate::shell_overlay::*;
+    pub use morf_kit_overlay::*;
+}
 
 pub use about::{
     AboutBrand, AboutLink, AboutOutput, AboutSpec, AboutState, BuildInfo, ChangelogRelease,
@@ -18,28 +34,115 @@ pub use diagnostics::{
     ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsOutput,
     DiagnosticsSpec, DiagnosticsState, ReportTarget, diagnostics_panel, format_diagnostics_report,
 };
+pub use layer::{
+    AnchorId, FocusId, Layer, LayerEffect, LayerEvent, LayerHost, LayerId, LayerKind, LayerStack,
+    MAX_INK_PER_LAYER, MAX_LAYERS,
+};
 pub use license::{
     LicenseAction, LicenseCapabilities, LicenseConfirm, LicenseDeviceRow, LicenseLinkCta,
     LicenseModalOutput, LicenseState, LicenseStatusKind, LicenseViewModel, license_card,
     license_modal, license_panel, license_pill,
 };
-pub use overlay::{
+pub use settings::{
+    CommonSettings, LazySettingsSpec, LazySettingsTab, SettingsLayout, SettingsOutput,
+    SettingsSpec, SettingsState, SettingsTab, diagnostics_opt_out_row, settings_panel,
+    settings_panel_lazy,
+};
+pub use shell_overlay::{
     OVERLAY_CARD_ID, OVERLAY_SCRIM_ID, PluginShellOverlay, ShellModal, ShellOverlayState,
     modal_card, shell_overlay_frame,
 };
-pub use settings::{
-    CommonSettings, SettingsLayout, SettingsOutput, SettingsSpec, SettingsState, SettingsTab,
-    diagnostics_opt_out_row, settings_panel,
-};
 
-use std::time::Duration;
+/// Concise plugin-facing prelude re-exporting the shell facade and sibling kits.
+pub mod prelude {
+    pub use crate::about::{
+        AboutBrand, AboutLink, AboutOutput, AboutSpec, AboutState, BuildInfo, ChangelogRelease,
+        about_modal, format_version_info, parse_changelog,
+    };
+    pub use crate::diagnostics::{
+        ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsOutput,
+        DiagnosticsSpec, DiagnosticsState, ReportTarget, diagnostics_panel,
+        format_diagnostics_report,
+    };
+    pub use crate::layer::{
+        AnchorId, FocusId, Layer, LayerEffect, LayerEvent, LayerHost, LayerId, LayerKind,
+        LayerStack, MAX_INK_PER_LAYER, MAX_LAYERS,
+    };
+    pub use crate::license::{
+        LicenseAction, LicenseCapabilities, LicenseConfirm, LicenseDeviceRow, LicenseLinkCta,
+        LicenseModalOutput, LicenseState, LicenseStatusKind, LicenseViewModel, license_card,
+        license_modal, license_panel, license_pill,
+    };
+    pub use crate::settings::{
+        CommonSettings, LazySettingsSpec, LazySettingsTab, SettingsLayout, SettingsOutput,
+        SettingsSpec, SettingsState, SettingsTab, diagnostics_opt_out_row, settings_panel,
+        settings_panel_lazy,
+    };
+    pub use crate::shell_overlay::{
+        OVERLAY_CARD_ID, OVERLAY_SCRIM_ID, PluginShellOverlay, ShellModal, ShellOverlayState,
+        modal_card, shell_overlay_frame,
+    };
+    pub use crate::{CopyFlash, controls, entry, heading_pair, kit, overlay, section_group};
+}
+
+use std::time::{Duration, Instant};
 
 use morf::Ui;
-use morf::prelude::{A11y, Align, El, Id, Key, Len, MemoToken, block, col, row, spacer};
-use morf_kit::{Face, Family, Tokens, Tone, Type, Value, activated, hover, ink_text};
-use morf_kit_controls::Variant;
+use morf::prelude::{Align, El, Key, Len, MemoToken, block, col, row};
+use morf_kit::{Face, Tokens, Tone, Type, ink_text};
 
-pub(crate) const COPIED_LATCH: Duration = Duration::from_millis(1500);
+/// Shared 1.5-second clipboard confirmation latch stored directly on surface state.
+///
+/// Requests frames only while active (so `"Copied"` cleanly reverts after 1.5s and then settles
+/// immediately to 0 Hz idle). Hosts using external timer schedulers can read [`Self::expires_at`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopyFlash {
+    copied_until: Option<Instant>,
+}
+
+impl CopyFlash {
+    /// Duration a `"Copied"` confirmation stays active.
+    pub const LATCH: Duration = Duration::from_millis(1500);
+
+    /// Polls whether the latch is still active, clearing it once expired and requesting a frame
+    /// only while the 1.5s latch is running so the label reverts cleanly and then idles at 0 Hz.
+    pub fn poll_active(&mut self, ui: &mut Ui) -> bool {
+        let now = Instant::now();
+        match self.copied_until {
+            Some(until) if now < until => {
+                ui.request_frame();
+                true
+            }
+            Some(_) => {
+                self.copied_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Expiry instant if the latch is still active.
+    #[must_use]
+    pub fn expires_at(&self) -> Option<Instant> {
+        self.copied_until.filter(|&until| Instant::now() < until)
+    }
+
+    /// Returns `true` while this latch has not expired.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.expires_at().is_some()
+    }
+
+    /// Marks this latch active for [`Self::LATCH`].
+    pub fn mark(&mut self) {
+        self.copied_until = Some(Instant::now() + Self::LATCH);
+    }
+
+    /// Clears this latch.
+    pub fn clear(&mut self) {
+        self.copied_until = None;
+    }
+}
 
 const ESCAPE_GUARD_ID: &str = "morf_kit_shell.__escape_guard";
 
@@ -68,170 +171,34 @@ pub(crate) fn vrule(t: &Tokens) -> El {
         .fixed()
 }
 
-pub(crate) fn shell_button(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: &str,
-    label: &str,
-    primary: bool,
-) -> (El, bool) {
-    let b = morf_kit_controls::button(ui, t, id, label)
-        .label(label)
-        .variant(if primary {
-            Variant::Solid
-        } else {
-            Variant::Soft
-        });
-    let clicked = b.clicked();
-    (b.el(), clicked)
+/// Tightly couples a heading with an optional subtitle (`t.space.xs` gap) using Gestalt proximity
+/// so typography establishes hierarchy without enclosing border boxes.
+#[must_use]
+pub fn heading_pair(t: &Tokens, title: &str, subtitle: Option<&str>) -> El {
+    let mut lines = vec![
+        ink_text(t, title, Type::Label, Face::Head, t.tone(Tone::Ink))
+            .lines(1)
+            .min_w(0.0),
+    ];
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        lines.push(
+            ink_text(t, sub, Type::Caption, Face::Body, t.tone(Tone::Dim))
+                .wrap_text()
+                .min_w(0.0),
+        );
+    }
+    col(lines).gap(t.space.xs).align(Align::Stretch)
 }
 
-pub(crate) fn shell_link(ui: &mut Ui, t: &Tokens, id: &str, label: &str) -> (El, bool) {
-    let b = morf_kit_controls::button(ui, t, id, label)
-        .label(label)
-        .variant(Variant::Ghost)
-        .tone(Tone::Accent)
-        .inline()
-        .role("link");
-    let clicked = b.clicked();
-    (b.el(), clicked)
-}
-
-struct SwitchValue<'a> {
-    id: Id,
-    name: &'a str,
-    on: &'a mut bool,
-}
-
-impl Value for SwitchValue<'_> {
-    fn id(&self) -> String {
-        self.id.into()
-    }
-    fn name(&self) -> String {
-        self.name.to_owned()
-    }
-    fn hit_id(&self) -> Id {
-        self.id
-    }
-    fn norm(&self) -> f64 {
-        if *self.on { 1.0 } else { 0.0 }
-    }
-    fn default_norm(&self) -> f64 {
-        0.0
-    }
-    fn steps(&self) -> usize {
-        1
-    }
-    fn text(&self) -> String {
-        if *self.on { "On" } else { "Off" }.to_owned()
-    }
-    fn begin(&mut self) {}
-    fn set(&mut self, norm: f64) {
-        *self.on = norm >= 0.5;
-    }
-    fn end(&mut self) {}
-}
-
-pub(crate) fn shell_toggle(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: &str,
-    name: &str,
-    on: &mut bool,
-) -> (El, bool) {
-    let before = *on;
-    let mut v = SwitchValue {
-        id: Id::of(id),
-        name,
-        on,
-    };
-    let tog = morf_kit_controls::toggle(ui, t, &mut v);
-    let now = tog.on();
-    let el = tog.label(if now { "On" } else { "Off" }).el();
-    (el, now != before)
-}
-
-/// Composes a combobox trigger with [`morf_kit_overlay::menu`] and [`morf_kit_overlay::chevron`]
-/// using `*open` as the single source of truth so callers can hoist the floating menu cleanly.
-pub(crate) fn shell_select(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: &str,
-    open: &mut bool,
-    selected: &mut usize,
-    options: &[&str],
-) -> (El, Option<El>, bool) {
-    let trigger_hit = activated(ui, id);
-    let before = *selected;
-
-    let floating = if *open {
-        if trigger_hit {
-            *open = false;
-            None
-        } else {
-            let (pop_el, picked) = morf_kit_overlay::menu(ui, t, id, open, options);
-            if let Some(i) = picked {
-                *selected = i;
-            }
-            (*open).then_some(pop_el)
-        }
-    } else if trigger_hit && !options.is_empty() {
-        *open = true;
-        let (pop_el, _) = morf_kit_overlay::menu(ui, t, id, open, options);
-        (*open).then_some(pop_el)
-    } else {
-        None
-    };
-
-    if *open && ui.focused(id) {
-        for k in ui.keys() {
-            match k.key {
-                Key::Up => *selected = selected.saturating_sub(1),
-                Key::Down => *selected = (*selected + 1).min(options.len().saturating_sub(1)),
-                _ => {}
-            }
-        }
-    }
-
-    let hovered = hover(ui, t, id);
-    let shown = options.get(*selected).copied().unwrap_or_default();
-    let fc = t.chrome.field;
-    let base_fill = if t.family() == Family::Studio {
-        t.tone(Tone::Well)
-    } else {
-        t.tone(fc.fill)
-    };
-    let fill = base_fill.mix(t.tone(fc.hover_fill), hovered * 0.5);
-    let chev_ink = if *open {
-        t.tone(Tone::Accent)
-    } else {
-        t.tone(Tone::Dim)
-    };
-    let mut trigger = row([
-        ink_text(t, shown, Type::Label, Face::Body, t.tone(fc.ink)).lines(1),
-        spacer(),
-        morf_kit_overlay::chevron(*open, chev_ink),
-    ])
-    .gap(t.space.xs)
-    .align(Align::Center)
-    .h(t.size.control)
-    .min_w(t.size.knob * 1.4)
-    .pad((t.space.s, 0.0))
-    .radius(fc.radius)
-    .fill(fill);
-    if *open || ui.focus_visible(id) {
-        trigger = trigger.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-    } else if let Some(b) = fc.border
-        && fc.border_width > 0.0
-    {
-        trigger = trigger.stroke(t.tone(b), fc.border_width);
-    }
-    trigger = trigger
-        .a11y(A11y::new(shown, "combobox").value(if *open { "expanded" } else { "collapsed" }))
-        .focusable()
-        .id(id);
-
-    (trigger, floating, *selected != before)
+/// Groups a heading/subtitle pair with its body using semantic proximity spacing:
+/// - `t.space.xs` between heading and subtitle
+/// - `t.space.m` breathing room below the heading block
+/// - typography-first separation (`t.space.l` between sibling sections) without `.stroke()` boxes
+#[must_use]
+pub fn section_group(t: &Tokens, title: &str, subtitle: Option<&str>, body: El) -> El {
+    col([heading_pair(t, title, subtitle), body])
+        .gap(t.space.m)
+        .align(Align::Stretch)
 }
 
 pub(crate) fn shell_row(t: &Tokens, label: &str, control: El) -> El {
@@ -242,14 +209,7 @@ pub(crate) fn shell_row(t: &Tokens, label: &str, control: El) -> El {
             .grow(1.0),
         control,
     ])
-    .gap(t.space.m)
+    .gap(t.space.s)
     .align(Align::Center)
     .min_h(t.size.control)
-}
-
-pub(crate) fn shell_section(t: &Tokens, title: &str, rows: Vec<El>) -> El {
-    let mut children = Vec::with_capacity(rows.len() + 1);
-    children.push(ink_text(t, title, Type::Label, Face::Head, t.tone(Tone::Dim)).lines(1));
-    children.extend(rows);
-    col(children).gap(t.space.s).align(Align::Stretch)
 }

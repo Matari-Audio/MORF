@@ -281,24 +281,37 @@ impl WlInputState {
         }
         unsafe {
             if let Some(rect) = self.ime.cursor_rect {
-                (self.marshal_flags)(self.text_input, 1, null(), 1, 0); // enable
-                (self.marshal_flags)(
-                    self.text_input,
-                    6,
-                    null(),
-                    1,
-                    0,
+                let coords = [
                     rect.x.round() as i32,
                     rect.y.round() as i32,
                     rect.width.round().max(1.0) as i32,
                     rect.height.round().max(1.0) as i32,
-                ); // set_cursor_rectangle
-                (self.marshal_flags)(self.text_input, 7, null(), 1, 0); // commit
-                self.ime.enabled = true;
+                ];
+                if !self.ime.enabled {
+                    (self.marshal_flags)(self.text_input, 1, null(), 1, 0); // enable
+                    self.ime.enabled = true;
+                    self.ime.last_sent_rect = None;
+                }
+                if self.ime.last_sent_rect != Some(coords) {
+                    (self.marshal_flags)(
+                        self.text_input,
+                        6,
+                        null(),
+                        1,
+                        0,
+                        coords[0],
+                        coords[1],
+                        coords[2],
+                        coords[3],
+                    ); // set_cursor_rectangle
+                    (self.marshal_flags)(self.text_input, 7, null(), 1, 0); // commit
+                    self.ime.last_sent_rect = Some(coords);
+                }
             } else if self.ime.enabled {
                 (self.marshal_flags)(self.text_input, 2, null(), 1, 0); // disable
                 (self.marshal_flags)(self.text_input, 7, null(), 1, 0); // commit
                 self.ime.enabled = false;
+                self.ime.last_sent_rect = None;
             }
         }
     }
@@ -484,6 +497,7 @@ unsafe extern "C" fn wl_kb_leave(d: Ptr, _: Ptr, _: u32, surf: Ptr) {
     if surf == st.surface && st.kb_on_self {
         st.kb_on_self = false;
         st.repeat.clear();
+        st.keys.clear_held();
         st.events.push(NativeEvent::FocusChanged(false));
     }
 }
@@ -500,28 +514,32 @@ unsafe extern "C" fn wl_kb_key(d: Ptr, _: Ptr, serial: u32, time: u32, key: u32,
         .keymap
         .as_ref()
         .map_or_else(|| evdev_key(key, st.mods.shift), |keymap| keymap.key(key));
-    if !st.keys.admit(k, &text, st.mods, state == 1) {
+    let pressed = state == 1 || state == 2;
+    let is_repeat = state == 2;
+    if !st.keys.admit_key(k, &text, st.mods, pressed, is_repeat) {
         st.repeat.disarm(key);
         let sym = st.keymap.as_ref().map_or(0, |keymap| keymap.sym(key));
         st.events.push(NativeEvent::KeyPassed {
             key: k,
             mods: st.mods,
-            pressed: state == 1,
+            pressed,
             xkb: Some([key.saturating_add(8), sym, st.raw_mods]),
         });
         return;
     }
-    if state == 1 {
-        let repeatable = st
-            .keymap
-            .as_ref()
-            .map_or(!matches!(k, NativeKey::Unknown(_)), |km| {
-                km.key_repeats(key)
-            });
-        if repeatable {
-            st.repeat.arm(key, k, text.clone(), st.mods, Instant::now());
-        } else {
-            st.repeat.disarm(key);
+    if pressed {
+        if !is_repeat {
+            let repeatable = st
+                .keymap
+                .as_ref()
+                .map_or(!matches!(k, NativeKey::Unknown(_)), |km| {
+                    km.key_repeats(key)
+                });
+            if repeatable {
+                st.repeat.arm(key, k, text.clone(), st.mods, Instant::now());
+            } else {
+                st.repeat.disarm(key);
+            }
         }
         st.events.push(NativeEvent::KeyDown {
             key: k,
@@ -685,6 +703,7 @@ unsafe extern "C" fn wl_seat_caps(d: Ptr, seat: Ptr, caps: u32) {
         st.keyboard = null_mut();
         st.keymap = None;
         st.repeat.clear();
+        st.keys.clear_held();
         st.mods = NativeMods::default();
         if std::mem::take(&mut st.kb_on_self) {
             st.events.push(NativeEvent::FocusChanged(false));
@@ -2607,7 +2626,12 @@ impl WaylandWindow {
                 outbound_sources: Vec::new(),
                 clipboard_sources: Vec::new(),
                 events: NativeInputQueue::new(),
-                keys: crate::keys::KeyGate::default(),
+                keys: if win.is_nested || !win.subsurface.is_null() || !win.clap_embedded.is_null()
+                {
+                    crate::keys::KeyGate::new_hosted()
+                } else {
+                    crate::keys::KeyGate::default()
+                },
                 raw_mods: 0,
             }));
             unsafe {
@@ -3113,12 +3137,14 @@ impl WaylandWindow {
         let st = unsafe { &mut *self.input };
         if !focused {
             st.repeat.clear();
+            st.keys.clear_held();
             if st.ime.enabled && !st.text_input.is_null() {
                 unsafe {
                     (self.marshal_flags)(st.text_input, 2, null(), 1, 0); // zwp_text_input_v3::disable
                     (self.marshal_flags)(st.text_input, 7, null(), 1, 0); // zwp_text_input_v3::commit
                 }
                 st.ime.enabled = false;
+                st.ime.last_sent_rect = None;
                 self.flush_track();
             }
         } else {
@@ -4047,7 +4073,9 @@ impl WaylandWindow {
             st.drops.drain(self.marshal_flags);
             st.drops.flush_into(&mut st.events);
             st.ime.flush_into(&mut st.events);
-            let _ = st.repeat.fire_due_queue(Instant::now(), &mut st.events);
+            let _ = st
+                .repeat
+                .fire_due_gated(Instant::now(), &mut st.keys, &mut st.events);
             let pref = st.pending_preferred_scale.take();
             st.events.drain_into(out);
             if let Some(s) = pref {
@@ -5197,6 +5225,182 @@ mod tests {
         assert_eq!(
             wayland_set_visible_transition(&mut sub_readiness, &mut sub_cfg, false, true),
             WaylandVisibilityAction::ReattachOrExpose
+        );
+    }
+
+    #[test]
+    fn wayland_ime_cursor_rect_sends_enable_rect_commit_and_avoids_redundant_enable() {
+        use std::sync::Mutex;
+
+        static OPCODES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn noop_destroy(_: Ptr) {}
+        unsafe extern "C" fn noop_add(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+        unsafe extern "C" fn record_mf(
+            _: Ptr,
+            opcode: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            OPCODES.lock().expect("lock").push(opcode);
+            std::ptr::null_mut()
+        }
+
+        OPCODES.lock().expect("lock").clear();
+        let mut st = WlInputState::new_for_test(noop_destroy, record_mf, noop_add);
+        let dummy_surf = 0x100usize as Ptr;
+        let dummy_ti = 0x200usize as Ptr;
+        st.surface = dummy_surf;
+        st.text_input = dummy_ti;
+
+        // Before `ti_enter`, setting cursor rect buffers it without sending protocol requests.
+        st.ime.cursor_rect = Some(crate::LogicalRect::new(10.4, 20.6, 2.0, 16.0));
+        st.apply_text_input_state();
+        assert!(OPCODES.lock().expect("lock").is_empty());
+
+        // `ti_enter` on our surface enables text input, sends `set_cursor_rectangle`, and commits.
+        unsafe { ti_enter((&mut st as *mut WlInputState).cast(), dummy_ti, dummy_surf) };
+        assert_eq!(*OPCODES.lock().expect("lock"), vec![1, 6, 7]);
+        assert_eq!(st.ime.last_sent_rect, Some([10, 21, 2, 16]));
+
+        // Identical rounded rect while already enabled is a no-op (no spam commits).
+        OPCODES.lock().expect("lock").clear();
+        st.ime.cursor_rect = Some(crate::LogicalRect::new(10.2, 20.9, 2.1, 16.0));
+        st.apply_text_input_state();
+        assert!(OPCODES.lock().expect("lock").is_empty());
+
+        // Moving the caret while already enabled sends `set_cursor_rectangle` + `commit` only (no redundant `enable`).
+        st.ime.cursor_rect = Some(crate::LogicalRect::new(44.0, 21.0, 1.0, 16.0));
+        st.apply_text_input_state();
+        assert_eq!(*OPCODES.lock().expect("lock"), vec![6, 7]);
+        assert_eq!(st.ime.last_sent_rect, Some([44, 21, 1, 16]));
+
+        // Clearing cursor rect disables + commits.
+        OPCODES.lock().expect("lock").clear();
+        st.ime.cursor_rect = None;
+        st.apply_text_input_state();
+        assert_eq!(*OPCODES.lock().expect("lock"), vec![2, 7]);
+        assert!(!st.ime.enabled && st.ime.last_sent_rect.is_none());
+
+        // Leaving while enabled resets state so next `ti_enter` re-enables cleanly.
+        st.ime.cursor_rect = Some(crate::LogicalRect::new(5.0, 6.0, 3.0, 14.0));
+        st.apply_text_input_state();
+        assert!(st.ime.enabled);
+        OPCODES.lock().expect("lock").clear();
+        unsafe { ti_leave((&mut st as *mut WlInputState).cast(), dummy_ti, dummy_surf) };
+        assert!(!st.ime.enabled && st.ime.last_sent_rect.is_none());
+        unsafe { ti_enter((&mut st as *mut WlInputState).cast(), dummy_ti, dummy_surf) };
+        assert_eq!(*OPCODES.lock().expect("lock"), vec![1, 6, 7]);
+        assert_eq!(st.ime.last_sent_rect, Some([5, 6, 3, 14]));
+    }
+
+    #[test]
+    fn wayland_hosted_keyboard_repeat_and_leave_clear_held() {
+        unsafe extern "C" fn noop_destroy(_: Ptr) {}
+        unsafe extern "C" fn noop_mf(
+            _: Ptr,
+            _: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn noop_add(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+
+        let mut st = WlInputState::new_for_test(noop_destroy, noop_mf, noop_add);
+        let dummy_surf = 0x300usize as Ptr;
+        st.surface = dummy_surf;
+        st.keys = crate::keys::KeyGate::new_hosted();
+        st.repeat.set_info(25, 100);
+        let st_ptr: Ptr = (&mut st as *mut WlInputState).cast();
+
+        // Enter surface.
+        unsafe {
+            wl_kb_enter(
+                st_ptr,
+                std::ptr::null_mut(),
+                1,
+                dummy_surf,
+                std::ptr::null_mut(),
+            )
+        };
+        let mut evs = Vec::new();
+        st.events.drain_into(&mut evs);
+        assert_eq!(evs, vec![NativeEvent::FocusChanged(true)]);
+
+        // Unclaimed key (evdev 30 = 'a') passes to host and does not arm repeat.
+        unsafe { wl_kb_key(st_ptr, std::ptr::null_mut(), 2, 10, 30, 1) };
+        // Even if text focus turns on mid-hold, wl_keyboard v10 repeat (state=2) stays with host.
+        st.keys.set(
+            &crate::KeyClaims {
+                field: crate::FieldClaim::Text,
+                ..crate::KeyClaims::default()
+            },
+            true,
+        );
+        unsafe { wl_kb_key(st_ptr, std::ptr::null_mut(), 3, 20, 30, 2) };
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert!(
+            matches!(
+                evs.as_slice(),
+                [
+                    NativeEvent::KeyPassed {
+                        key: NativeKey::Char('a'),
+                        pressed: true,
+                        ..
+                    },
+                    NativeEvent::KeyPassed {
+                        key: NativeKey::Char('a'),
+                        pressed: true,
+                        ..
+                    }
+                ]
+            ),
+            "unclaimed press and mid-hold repeat must both pass to host: {evs:?}"
+        );
+
+        // Leave clears held ownership and disarms repeats.
+        unsafe { wl_kb_leave(st_ptr, std::ptr::null_mut(), 4, dummy_surf) };
+        unsafe {
+            wl_kb_enter(
+                st_ptr,
+                std::ptr::null_mut(),
+                5,
+                dummy_surf,
+                std::ptr::null_mut(),
+            )
+        };
+        evs.clear();
+        st.events.drain_into(&mut evs);
+
+        // Now with Text claims active, fresh press of 'a' is admitted and arms repeat.
+        unsafe { wl_kb_key(st_ptr, std::ptr::null_mut(), 6, 30, 30, 1) };
+        // Even if claims drop mid-hold, client-driven repeat stays admitted via `admit_key(..., true)`.
+        st.keys.set(&crate::KeyClaims::default(), true);
+        let fired = st.repeat.fire_due_gated(
+            Instant::now() + std::time::Duration::from_millis(150),
+            &mut st.keys,
+            &mut st.events,
+        );
+        assert!(fired >= 1, "admitted key must continue repeating mid-hold");
+        // If `clear_held()` happens (e.g. focus loss), subsequent gated repeat stops cleanly.
+        st.keys.clear_held();
+        let fired_after_clear = st.repeat.fire_due_gated(
+            Instant::now() + std::time::Duration::from_millis(300),
+            &mut st.keys,
+            &mut st.events,
+        );
+        assert_eq!(
+            fired_after_clear, 0,
+            "after clear_held with empty claims, repeats must stop immediately"
         );
     }
 }

@@ -1,16 +1,16 @@
 //! Composable Settings panel supporting Sidebar, Tabs, and ModalCard layouts, built-in common
 //! preferences (UI scale, reduced motion, tooltips, diagnostics opt-out enabled by default),
-//! hoisted floating popups, and pluggable custom tabs.
+//! hoisted floating popups, and lazy pluggable custom tabs.
+
+use std::fmt;
 
 use morf::Ui;
 use morf::dsl::Elevation;
-use morf::prelude::{A11y, Align, Cursor, El, Len, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, activated, hover, ink_text, panel, rule};
+use morf::prelude::{A11y, Align, El, Id, Key, Len, col, row, spacer};
+use morf_kit::{Face, Tokens, Tone, Type, Value, activated, ink_text, panel, rule};
+use morf_kit_controls::{Variant, button, toggle};
 
-use crate::{
-    escape_consumed, escape_pressed, shell_button, shell_row, shell_section, shell_select,
-    shell_toggle, vrule,
-};
+use crate::{consume_escape, escape_consumed, escape_pressed, section_group, shell_row, vrule};
 
 /// Structural layout for [`settings_panel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,6 +77,42 @@ impl SettingsTab {
     }
 }
 
+type TabBuilder<'a> = Box<dyn FnOnce(&mut Ui, &Tokens) -> El + 'a>;
+
+/// A lazily constructed tab injected into [`settings_panel_lazy`] whose closure executes ONLY
+/// while that tab is active (inactive tabs build zero elements and receive zero input).
+pub struct LazySettingsTab<'a> {
+    pub id: String,
+    pub label: String,
+    build: TabBuilder<'a>,
+}
+
+impl fmt::Debug for LazySettingsTab<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LazySettingsTab")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("build", &"<closure>")
+            .finish()
+    }
+}
+
+impl<'a> LazySettingsTab<'a> {
+    /// Creates a new lazily constructed settings tab.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        build: impl FnOnce(&mut Ui, &Tokens) -> El + 'a,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            build: Box::new(build),
+        }
+    }
+}
+
 /// Configuration for [`settings_panel`].
 #[derive(Debug)]
 pub struct SettingsSpec<'a> {
@@ -91,6 +127,34 @@ pub struct SettingsSpec<'a> {
 
 impl<'a> SettingsSpec<'a> {
     /// Default sidebar settings panel with the built-in General tab enabled.
+    #[must_use]
+    pub fn new(id: &'a str) -> Self {
+        Self {
+            id,
+            title: "Settings",
+            layout: SettingsLayout::Sidebar,
+            show_common_tab: true,
+            common_tab_label: "General",
+            custom_tabs: Vec::new(),
+            footer: Vec::new(),
+        }
+    }
+}
+
+/// Configuration for [`settings_panel_lazy`].
+#[derive(Debug)]
+pub struct LazySettingsSpec<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub layout: SettingsLayout,
+    pub show_common_tab: bool,
+    pub common_tab_label: &'a str,
+    pub custom_tabs: Vec<LazySettingsTab<'a>>,
+    pub footer: Vec<El>,
+}
+
+impl<'a> LazySettingsSpec<'a> {
+    /// Default sidebar lazy settings panel with the built-in General tab enabled.
     #[must_use]
     pub fn new(id: &'a str) -> Self {
         Self {
@@ -138,29 +202,54 @@ pub struct SettingsOutput {
     pub diagnostics_toggled: Option<bool>,
 }
 
-fn tab_button(ui: &mut Ui, t: &Tokens, id: &str, label: &str, active: bool) -> (El, bool) {
-    let clicked = activated(ui, id);
-    let h = hover(ui, t, id);
-    let bc = t.chrome.button;
-    let (fill, ink) = if active {
-        (t.tone(bc.active_fill), t.tone(bc.active_ink))
-    } else {
-        (
-            t.tone(Tone::Surface).mix(t.tone(bc.hover_fill), h),
-            t.tone(Tone::Ink),
-        )
+struct BoolValue<'a> {
+    id: Id,
+    name: &'a str,
+    on: &'a mut bool,
+}
+
+impl Value for BoolValue<'_> {
+    fn id(&self) -> String {
+        self.id.into()
+    }
+    fn name(&self) -> String {
+        self.name.to_owned()
+    }
+    fn hit_id(&self) -> Id {
+        self.id
+    }
+    fn norm(&self) -> f64 {
+        if *self.on { 1.0 } else { 0.0 }
+    }
+    fn default_norm(&self) -> f64 {
+        0.0
+    }
+    fn steps(&self) -> usize {
+        1
+    }
+    fn text(&self) -> String {
+        if *self.on { "On" } else { "Off" }.to_owned()
+    }
+    fn begin(&mut self) {}
+    fn set(&mut self, norm: f64) {
+        *self.on = norm >= 0.5;
+    }
+    fn end(&mut self) {}
+}
+
+fn kit_toggle(ui: &mut Ui, t: &Tokens, id: &str, name: &str, on: &mut bool) -> (El, bool) {
+    let before = *on;
+    let mut v = BoolValue {
+        id: Id::of(id),
+        name,
+        on,
     };
-    let el = row([ink_text(t, label, Type::Label, Face::Body, ink).lines(1)])
-        .align(Align::Center)
-        .h(t.size.control)
-        .pad((t.space.s, 0.0))
-        .radius(t.chrome.field.radius)
-        .fill(fill)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(label, "tab").value(if active { "selected" } else { "" }))
-        .focusable()
-        .id(id);
-    (el, clicked)
+    let tog = toggle(ui, t, &mut v);
+    let now = tog.on();
+    (
+        tog.label(if now { "On" } else { "Off" }).el(),
+        now != before,
+    )
 }
 
 /// Standalone row for toggling anonymous diagnostics auto-upload (opt-out by default).
@@ -169,17 +258,38 @@ fn tab_button(ui: &mut Ui, t: &Tokens, id: &str, label: &str, active: bool) -> (
 /// name `"Share anonymous diagnostics"`), mutates `*enabled` in place when activated, and returns
 /// `(row_el, Some(new_enabled))` on the frame it is toggled (or `(row_el, None)` otherwise).
 ///
-/// Shared by [`settings_panel`]'s built-in Privacy section so custom Settings popovers inherit the
-/// exact same row layout, copy, and accessibility semantics with a single call.
+/// Shared by [`settings_panel`] and [`settings_panel_lazy`]'s built-in Privacy section so custom
+/// Settings popovers inherit the exact same row layout, copy, and accessibility semantics.
 pub fn diagnostics_opt_out_row(
     ui: &mut Ui,
     t: &Tokens,
     id: &str,
     enabled: &mut bool,
 ) -> (El, Option<bool>) {
-    let (toggle_el, hit) = shell_toggle(ui, t, id, "Share anonymous diagnostics", enabled);
+    let (toggle_el, hit) = kit_toggle(ui, t, id, "Share anonymous diagnostics", enabled);
     let toggled = hit.then_some(*enabled);
     (shell_row(t, "Anonymous diagnostics", toggle_el), toggled)
+}
+
+fn highlight_scale_popup(t: &Tokens, pop: &mut El, selected: usize) {
+    let pc = t.chrome.popup;
+    let active_fill = t.tone(pc.active_fill);
+    let active_ink = t.tone(pc.active_ink);
+    for (i, item) in pop.children.iter_mut().enumerate() {
+        let is_selected = i == selected;
+        if let Some(a11y) = item.a11y.as_deref_mut() {
+            a11y.role = "option".to_owned();
+            a11y.value = is_selected.then(|| "selected".to_owned());
+        }
+        if is_selected {
+            item.style.fill = Some(active_fill.into());
+            for child in &mut item.children {
+                if matches!(child.kind, morf::prelude::ElKind::Text(_)) {
+                    child.style.fill = Some(active_ink.into());
+                }
+            }
+        }
+    }
 }
 
 fn build_common_tab(
@@ -191,32 +301,104 @@ fn build_common_tab(
     changed: &mut bool,
     diagnostics_toggled: &mut Option<bool>,
 ) -> El {
-    let scale_labels: Vec<String> = state
-        .common
-        .ui_scale_choices
-        .iter()
-        .map(|s| format!("{s}%"))
-        .collect();
-    let scale_refs: Vec<&str> = scale_labels.iter().map(String::as_str).collect();
-    let mut selected = state
-        .common
-        .ui_scale_choices
+    let choices = &state.common.ui_scale_choices;
+    let mut selected = choices
         .iter()
         .position(|&s| s == state.common.ui_scale_pct)
         .unwrap_or(0);
     let scale_id = format!("{id}.common.scale");
-    let (scale_el, scale_pop, scale_changed) = shell_select(
-        ui,
-        t,
-        &scale_id,
-        &mut state.scale_menu_open,
-        &mut selected,
-        &scale_refs,
-    );
+    let trigger_hit = activated(ui, &scale_id);
+    let before_scale = selected;
+
+    let scale_pop = if state.scale_menu_open {
+        if trigger_hit {
+            state.scale_menu_open = false;
+            None
+        } else {
+            let scale_labels: Vec<String> = choices.iter().map(|s| format!("{s}%")).collect();
+            let scale_refs: Vec<&str> = scale_labels.iter().map(String::as_str).collect();
+            let (mut pop_el, picked) =
+                morf_kit_overlay::menu(ui, t, &scale_id, &mut state.scale_menu_open, &scale_refs);
+            if let Some(i) = picked {
+                selected = i;
+            }
+            if state.scale_menu_open {
+                highlight_scale_popup(t, &mut pop_el, selected);
+                Some(pop_el)
+            } else {
+                None
+            }
+        }
+    } else if trigger_hit && !choices.is_empty() {
+        state.scale_menu_open = true;
+        let scale_labels: Vec<String> = choices.iter().map(|s| format!("{s}%")).collect();
+        let scale_refs: Vec<&str> = scale_labels.iter().map(String::as_str).collect();
+        let (mut pop_el, _) =
+            morf_kit_overlay::menu(ui, t, &scale_id, &mut state.scale_menu_open, &scale_refs);
+        if state.scale_menu_open {
+            highlight_scale_popup(t, &mut pop_el, selected);
+            Some(pop_el)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if state.scale_menu_open && ui.focused(&scale_id) {
+        for k in ui.keys() {
+            match k.key {
+                Key::Up => selected = selected.saturating_sub(1),
+                Key::Down => selected = (selected + 1).min(choices.len().saturating_sub(1)),
+                _ => {}
+            }
+        }
+    }
+
+    let shown = choices
+        .get(selected)
+        .map_or_else(String::new, |s| format!("{s}%"));
+    let chev_ink = if state.scale_menu_open {
+        t.tone(Tone::Accent)
+    } else {
+        t.tone(Tone::Dim)
+    };
+    let trigger_content = row([
+        ink_text(t, &shown, Type::Label, Face::Body, t.tone(Tone::Ink)).lines(1),
+        spacer(),
+        morf_kit_overlay::chevron(state.scale_menu_open, chev_ink),
+    ])
+    .gap(t.space.xs)
+    .align(Align::Center)
+    .min_w(t.size.knob * 1.4);
+    let scale_btn = button(ui, t, &scale_id, &shown)
+        .content(trigger_content)
+        .variant(Variant::Soft)
+        .tone(Tone::Accent)
+        .role("combobox")
+        .el()
+        .a11y(
+            A11y::new(&shown, "combobox").value(if state.scale_menu_open {
+                "expanded"
+            } else {
+                "collapsed"
+            }),
+        );
+    let scale_el = if state.scale_menu_open {
+        scale_btn.shadow(
+            0.0,
+            0.0,
+            0.0,
+            t.chrome.focus_width,
+            t.tone(t.chrome.focus_ring),
+        )
+    } else {
+        scale_btn
+    };
     if scale_pop.is_some() {
         *floating = scale_pop;
     }
-    if scale_changed
+    if selected != before_scale
         && let Some(&pct) = state.common.ui_scale_choices.get(selected)
         && pct != state.common.ui_scale_pct
     {
@@ -225,7 +407,7 @@ fn build_common_tab(
     }
 
     let motion_id = format!("{id}.common.reduced_motion");
-    let (motion_el, motion_hit) = shell_toggle(
+    let (motion_el, motion_hit) = kit_toggle(
         ui,
         t,
         &motion_id,
@@ -237,7 +419,7 @@ fn build_common_tab(
     }
 
     let tips_id = format!("{id}.common.tooltips");
-    let (tips_el, tips_hit) = shell_toggle(
+    let (tips_el, tips_hit) = kit_toggle(
         ui,
         t,
         &tips_id,
@@ -257,37 +439,81 @@ fn build_common_tab(
     }
 
     col([
-        shell_section(
+        section_group(
             t,
             "Interface",
-            vec![
+            Some("Scale, motion, and interface hints."),
+            col([
                 shell_row(t, "UI scale", scale_el),
                 shell_row(t, "Reduced motion", motion_el),
                 shell_row(t, "Show tooltips", tips_el),
-            ],
+            ])
+            .gap(t.space.s)
+            .align(Align::Stretch),
         ),
-        rule(t),
-        shell_section(t, "Privacy", vec![diag_row]),
+        section_group(
+            t,
+            "Privacy",
+            Some("Diagnostics and telemetry preferences."),
+            diag_row,
+        ),
     ])
-    .gap(t.space.m)
+    .gap(t.space.l)
     .align(Align::Stretch)
 }
 
 /// Renders a composable Settings panel with the chosen [`SettingsLayout`], built-in common
 /// controls, pluggable `custom_tabs`, and a hoisted `floating` popup slot.
+///
+/// Routes directly through [`settings_panel_lazy`]; prefer [`settings_panel_lazy`] when inactive
+/// tab bodies are expensive to build.
 pub fn settings_panel(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut SettingsState,
     spec: SettingsSpec<'_>,
 ) -> SettingsOutput {
+    let custom_tabs = spec
+        .custom_tabs
+        .into_iter()
+        .map(|tab| LazySettingsTab::new(tab.id, tab.label, move |_, _| tab.body))
+        .collect();
+    settings_panel_lazy(
+        ui,
+        t,
+        state,
+        LazySettingsSpec {
+            id: spec.id,
+            title: spec.title,
+            layout: spec.layout,
+            show_common_tab: spec.show_common_tab,
+            common_tab_label: spec.common_tab_label,
+            custom_tabs,
+            footer: spec.footer,
+        },
+    )
+}
+
+/// Lazily renders a composable Settings panel so only the active tab builds elements or reads
+/// input on any frame.
+pub fn settings_panel_lazy(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut SettingsState,
+    spec: LazySettingsSpec<'_>,
+) -> SettingsOutput {
     let had_popup = state.scale_menu_open;
     let esc = escape_pressed(ui);
     let esc_consumed = escape_consumed(ui);
     let close_id = format!("{}.close", spec.id);
-    let (close_btn, close_hit) = shell_button(ui, t, &close_id, "Close", false);
+    let close_b = button(ui, t, &close_id, "Close")
+        .label("Close")
+        .variant(Variant::Soft);
+    let close_hit = close_b.clicked();
+    let close_btn = close_b.el();
     if esc && had_popup {
         state.scale_menu_open = false;
+        consume_escape(ui);
     }
     let open = !(close_hit || (esc && !had_popup && !esc_consumed));
     if !open {
@@ -322,14 +548,16 @@ pub fn settings_panel(
     // clears `scale_menu_open` before `build_common_tab` can emit a floating popup.
     let mut tab_headers: Vec<(String, String)> = Vec::with_capacity(tab_count);
     if spec.show_common_tab {
-        tab_headers.push(("common".to_owned(), spec.common_tab_label.to_owned()));
+        tab_headers.push((
+            format!("{}.tab.common", spec.id),
+            spec.common_tab_label.to_owned(),
+        ));
     }
     for tab in &spec.custom_tabs {
-        tab_headers.push((tab.id.clone(), tab.label.clone()));
+        tab_headers.push((format!("{}.tab.{}", spec.id, tab.id), tab.label.clone()));
     }
-    for (idx, (tid_part, _)) in tab_headers.iter().enumerate() {
-        let tid = format!("{}.tab.{tid_part}", spec.id);
-        if activated(ui, &tid) && idx != state.active_tab {
+    for (idx, (tid, _)) in tab_headers.iter().enumerate() {
+        if activated(ui, tid) && idx != state.active_tab {
             state.active_tab = idx;
             state.scale_menu_open = false;
         }
@@ -338,10 +566,18 @@ pub fn settings_panel(
     let nav_els: Vec<El> = tab_headers
         .iter()
         .enumerate()
-        .map(|(idx, (tid_part, label))| {
-            let tid = format!("{}.tab.{tid_part}", spec.id);
-            let (btn, _) = tab_button(ui, t, &tid, label, idx == state.active_tab);
-            btn
+        .map(|(idx, (tid, label))| {
+            let active = idx == state.active_tab;
+            button(ui, t, tid, label)
+                .label(label)
+                .variant(if active {
+                    Variant::Soft
+                } else {
+                    Variant::Ghost
+                })
+                .tone(if active { Tone::Accent } else { Tone::Ink })
+                .role("tab")
+                .el()
         })
         .collect();
 
@@ -350,7 +586,7 @@ pub fn settings_panel(
         state.scale_menu_open = false;
     }
 
-    let active = if common_active {
+    let (active_id, active_label, active_body) = if common_active {
         let common_body = build_common_tab(
             ui,
             t,
@@ -360,19 +596,25 @@ pub fn settings_panel(
             &mut changed,
             &mut diagnostics_toggled,
         );
-        SettingsTab::new("common", spec.common_tab_label, common_body)
+        (
+            "common".to_owned(),
+            spec.common_tab_label.to_owned(),
+            common_body,
+        )
     } else {
         let custom_idx = state.active_tab - usize::from(spec.show_common_tab);
         let mut custom = spec.custom_tabs;
-        custom.swap_remove(custom_idx)
+        let tab = custom.swap_remove(custom_idx);
+        let body = (tab.build)(ui, t);
+        (tab.id, tab.label, body)
     };
     if !open {
         floating = None;
     }
-    let scroll_body = col([active.body])
+    let scroll_body = col([active_body])
         .align(Align::Stretch)
         .scroll()
-        .id(format!("{}.body.{}", spec.id, active.id))
+        .id(format!("{}.body.{active_id}", spec.id))
         .min_h(0.0)
         .grow(1.0);
 
@@ -380,7 +622,7 @@ pub fn settings_panel(
     match spec.layout {
         SettingsLayout::Sidebar => {
             let header = row([
-                ink_text(t, &active.label, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
+                ink_text(t, &active_label, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
                 spacer(),
                 close_btn,
             ])

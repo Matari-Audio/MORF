@@ -1192,3 +1192,203 @@ fn double_click_uses_ergonomic_default_thresholds_and_supports_configuration() {
         "typing between two clicks must break any pending double-click chain"
     );
 }
+
+#[test]
+fn end_frame_prunes_focus_when_element_vanishes_or_becomes_disabled() {
+    let vp = Size::new(240.0, 120.0);
+    let mut ui = Ui::new(Look::StudioDark);
+
+    // Frame 1: emit two focusable elements and focus "field" programmatically (focus_visible = true).
+    let tree_enabled = || {
+        col![
+            block(160.0, 28.0)
+                .a11y(A11y::new("Preset", "textbox"))
+                .focusable()
+                .id("field"),
+            block(80.0, 28.0).focusable().id("btn"),
+        ]
+        .gap(8.0)
+    };
+    let _ = ui
+        .frame(tree_enabled(), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    ui.focus("field");
+    let ime_focused = ui
+        .frame(tree_enabled(), Some(vp), Input::default(), 0.016)
+        .unwrap()
+        .ime;
+    assert!(ui.focused("field") && ui.focus_visible("field") && ui.has_visible_focus());
+    assert!(ime_focused.is_some(), "focused textbox exposes IME rect");
+
+    // Frame 2: "field" vanishes (e.g., modal/panel closed) -> end_frame must prune focus & IME.
+    let ime_vanished = ui
+        .frame(
+            col![block(80.0, 28.0).focusable().id("btn")],
+            Some(vp),
+            Input::default(),
+            0.016,
+        )
+        .unwrap()
+        .ime;
+    assert!(
+        !ui.focused("field") && !ui.focus_visible("field") && !ui.has_visible_focus(),
+        "vanished element must not retain stale focus or focus_visible"
+    );
+    assert_eq!(ui.focus_key(), None);
+    assert_eq!(
+        ime_vanished, None,
+        "pruned focus must clear frame.ime on the same frame"
+    );
+
+    // Frame 3: re-focus "field", then disable it directly -> end_frame must prune focus.
+    let _ = ui
+        .frame(tree_enabled(), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    ui.focus("field");
+    let _ = ui
+        .frame(tree_enabled(), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    assert!(ui.focused("field") && ui.focus_visible("field"));
+
+    let ime_disabled = ui
+        .frame(
+            col![
+                block(160.0, 28.0)
+                    .a11y(A11y::new("Preset", "textbox"))
+                    .focusable()
+                    .disabled()
+                    .id("field"),
+                block(80.0, 28.0).focusable().id("btn"),
+            ]
+            .gap(8.0),
+            Some(vp),
+            Input::default(),
+            0.016,
+        )
+        .unwrap()
+        .ime;
+    assert!(
+        !ui.focused("field") && !ui.focus_visible("field") && !ui.has_visible_focus(),
+        "directly disabled element must lose focus on end_frame"
+    );
+    assert_eq!(ime_disabled, None);
+
+    // Frame 4: re-focus "field", then disable its parent container -> end_frame must prune focus.
+    let _ = ui
+        .frame(tree_enabled(), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    ui.focus("field");
+    let _ = ui
+        .frame(tree_enabled(), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    assert!(ui.focused("field") && ui.focus_visible("field"));
+
+    let _ = ui
+        .frame(
+            col![block(160.0, 28.0).focusable().id("field")].disabled(),
+            Some(vp),
+            Input::default(),
+            0.016,
+        )
+        .unwrap();
+    assert!(
+        !ui.focused("field") && !ui.focus_visible("field") && !ui.has_visible_focus(),
+        "element inside disabled ancestor must lose focus on end_frame"
+    );
+}
+
+#[test]
+fn cancel_clears_focus_focus_visible_active_drag_and_emits_edit_end() {
+    let vp = Size::new(240.0, 120.0);
+    let mut ui = Ui::new(Look::StudioDark);
+    let tree = || col![block(120.0, 40.0).focusable().id("knob")];
+
+    let _ = ui.frame(tree(), Some(vp), Input::default(), 0.016).unwrap();
+    ui.focus("knob");
+    assert!(ui.focused("knob") && ui.focus_visible("knob"));
+
+    let pos = center(&ui, "knob");
+    let _ = ui
+        .frame(tree(), Some(vp), press(pos, Button::Primary), 0.016)
+        .unwrap();
+    assert!(ui.active("knob"), "pointer press activates drag target");
+
+    // Re-enable focus_visible programmatically before cancel to verify both flags clear.
+    ui.focus("knob");
+    assert!(ui.focused("knob") && ui.focus_visible("knob"));
+
+    ui.cancel();
+    assert!(
+        !ui.focused("knob") && !ui.focus_visible("knob") && !ui.has_visible_focus(),
+        "cancel() must clear focused and focus_visible"
+    );
+    assert_eq!(ui.focus_key(), None);
+    assert!(!ui.active("knob"), "cancel() must clear active capture");
+    assert!(
+        ui.edits()
+            .iter()
+            .any(|(id, e)| *id == Id::from("knob") && *e == Edit::End),
+        "cancel() must emit Edit::End for the interrupted active drag"
+    );
+}
+
+#[test]
+fn end_frame_preserves_focus_when_scrolled_outside_viewport_clip() {
+    let vp = Size::new(200.0, 100.0);
+    let mut ui = Ui::new(Look::StudioDark);
+    let make_tree = |target_disabled: bool| {
+        let mut target = block(160.0, 30.0).focusable().id("top_item");
+        if target_disabled {
+            target = target.disabled();
+        }
+        col![
+            target,
+            block(160.0, 30.0).id("spacer_1"),
+            block(160.0, 30.0).id("spacer_2"),
+            block(160.0, 30.0).id("spacer_3"),
+            block(160.0, 30.0).id("spacer_4"),
+            block(160.0, 30.0).focusable().id("bottom_item"),
+        ]
+        .gap(10.0)
+        .h(80.0)
+        .scroll()
+        .id("scroller")
+    };
+
+    // Frame 1: focus "top_item" while visible at scroll y = 0.
+    let _ = ui
+        .frame(make_tree(false), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    ui.focus("top_item");
+    let _ = ui
+        .frame(make_tree(false), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    assert!(ui.focused("top_item") && ui.focus_visible("top_item"));
+
+    // Frame 2: scroll down past "top_item" so its clipped hit_rect has 0 height (omitted from hit_entries).
+    ui.set_scroll_offset("scroller", Vec2::new(0.0, 150.0));
+    let _ = ui
+        .frame(make_tree(false), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    let top_rect = ui
+        .rect("top_item")
+        .expect("scrolled-out item still has laid-out rect");
+    let scroller_rect = ui.rect("scroller").expect("scroller rect");
+    assert!(
+        top_rect.y + top_rect.h <= scroller_rect.y,
+        "test precondition: top_item ({top_rect:?}) must be scrolled completely above scroller viewport ({scroller_rect:?})"
+    );
+    assert!(
+        ui.focused("top_item") && ui.focus_visible("top_item"),
+        "scrolling a focused element outside its scroll viewport clip rect must preserve keyboard focus"
+    );
+
+    // Frame 3: disabling the scrolled-out focused element still prunes focus cleanly.
+    let _ = ui
+        .frame(make_tree(true), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    assert!(
+        !ui.focused("top_item") && !ui.focus_visible("top_item") && !ui.has_visible_focus(),
+        "disabled scrolled-out element must still have focus pruned"
+    );
+}

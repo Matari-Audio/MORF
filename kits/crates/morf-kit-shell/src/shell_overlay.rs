@@ -1,12 +1,13 @@
 //! Unified active-modal overlay coordinator (`PluginShellOverlay`) and Spectrum-styled modal
-//! card framing with dimmed backdrop scrim, Escape/backdrop dismissal, and hoisted floating popup
-//! rendering above the modal card.
+//! card framing with dimmed backdrop scrim, fixed-capacity [`LayerHost`] coordination,
+//! non-cascading Escape/backdrop dismissal, focus restoration, and hoisted floating popup rendering.
 
 use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, El, Len, block, col, row, spacer, stack};
 use morf::{Edit, Ui};
 use morf_kit::{Face, Tokens, Tone, Type, ink_text, rule};
 
+use crate::layer::{LayerEvent, LayerHost, LayerId, LayerKind, SHELL_MODAL_ANCHOR};
 use crate::{escape_consumed, escape_pressed};
 
 /// Hit-test ID of the full-viewport dimmed backdrop scrim rendered behind active modals.
@@ -32,6 +33,16 @@ impl ShellModal {
     #[must_use]
     pub const fn is_open(self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    const fn layer_id(self) -> Option<LayerId> {
+        match self {
+            Self::None => None,
+            Self::Settings => Some(10),
+            Self::About => Some(20),
+            Self::Diagnostics => Some(30),
+            Self::License => Some(40),
+        }
     }
 }
 
@@ -77,22 +88,9 @@ impl ShellOverlayState {
     }
 }
 
-#[derive(Debug, Default)]
-struct OverlayMemory {
-    had_floating: bool,
-    suppress_scrim_click: bool,
-}
-
-fn reset_overlay_memory(ui: &mut Ui) {
-    let mem = ui.local::<OverlayMemory>(OVERLAY_SCRIM_ID);
-    mem.had_floating = false;
-    mem.suppress_scrim_click = false;
-}
-
-/// Frames a modal card with Spectrum-inspired surface separation: elevated `Tone::Surface` card
-/// with a crisp 1px `Tone::Hairline` outer edge, header row, hairline divider, and flexible body
-/// (inner sections separate via surface elevation, spacing, and hairline dividers rather than
-/// nested 1px boxes).
+/// Frames a modal card with clean surface separation: elevated `Tone::Surface` card with a crisp
+/// 1px `Tone::Hairline` outer edge, header row, hairline divider, and flexible body (inner
+/// sections separate via typography and spacing rather than nested 1px boxes).
 #[must_use]
 pub fn modal_card(
     t: &Tokens,
@@ -129,15 +127,23 @@ pub fn modal_card(
         .id(id)
 }
 
+fn with_layer_host<R>(ui: &mut Ui, f: impl FnOnce(&mut LayerHost, &mut Ui) -> R) -> R {
+    let mut host = std::mem::take(ui.local::<LayerHost>(OVERLAY_SCRIM_ID));
+    let out = f(&mut host, ui);
+    *ui.local::<LayerHost>(OVERLAY_SCRIM_ID) = host;
+    out
+}
+
 /// Renders the active modal `content` centered over a dimmed backdrop scrim, with any hoisted
 /// `floating` popup (such as an open dropdown from [`crate::settings_panel`]) layered above the
 /// modal card so popups never clip.
 ///
-/// Returns `(overlay_el, dismissed)`:
-/// - When `active == ShellModal::None`, returns `(None, false)`.
-/// - When `dismissible == true`, pressing Escape or clicking the backdrop scrim sets
-///   `dismissed = true` and returns `(None, true)` — unless a hoisted `floating` popup or focused
-///   entry consumed the dismissal first, in which case the modal remains open.
+/// Coordinated by [`LayerHost`]:
+/// - When `active == ShellModal::None`, closes any tracked layers, restores opener focus, and
+///   returns `(None, false)`.
+/// - When `dismissible == true`, Escape or a backdrop scrim click pops ONLY the top layer (popup
+///   first, never cascading to the modal on the same frame). Dismissing the modal restores focus
+///   to its opener and returns `(None, true)`.
 /// - When `dismissible == false`, Escape and backdrop clicks are ignored while the scrim still
 ///   absorbs pointer hits behind the blocking modal.
 pub fn shell_overlay_frame(
@@ -148,35 +154,86 @@ pub fn shell_overlay_frame(
     content: El,
     floating: Option<El>,
 ) -> (Option<El>, bool) {
-    if !active.is_open() {
-        reset_overlay_memory(ui);
+    let Some(modal_id) = active.layer_id() else {
+        with_layer_host(ui, LayerHost::close_all);
         return (None, false);
-    }
+    };
 
     let scrim_pressed = ui.edit(OVERLAY_SCRIM_ID) == Some(Edit::Begin);
     let scrim_active = ui.active(OVERLAY_SCRIM_ID);
     let scrim_clicked = ui.clicked(OVERLAY_SCRIM_ID);
+    let esc_pressed = escape_pressed(ui);
     let esc_consumed = escape_consumed(ui);
 
-    let (had_floating, suppress_click) = {
-        let mem = ui.local::<OverlayMemory>(OVERLAY_SCRIM_ID);
-        let prev_floating = mem.had_floating;
-        if prev_floating && scrim_pressed {
-            mem.suppress_scrim_click = true;
+    let dismissed = with_layer_host(ui, |host, ui| {
+        let mut opener_focus = None;
+        let prev_modal = host.active_modal();
+        if prev_modal != Some(modal_id) {
+            let captured = host.capture_focus(ui);
+            // Switching directly between modals keeps the original opener focus if one existed.
+            if prev_modal.is_some()
+                && let Some(prev) = host.stack().as_slice().first().copied()
+                && prev.kind == LayerKind::Modal
+            {
+                opener_focus = Some(prev.opener_focus);
+            }
+            host.clear_stack();
+            let _ = host.apply(LayerEvent::Open {
+                id: modal_id,
+                anchor: SHELL_MODAL_ANCHOR,
+                kind: LayerKind::Modal,
+                opener_focus: opener_focus.unwrap_or(captured),
+                dismissible,
+            });
+        } else if let Some(prev) = host.stack().as_slice().first().copied()
+            && prev.kind == LayerKind::Modal
+            && prev.dismissible != dismissible
+        {
+            let _ = host.apply(LayerEvent::Open {
+                id: modal_id,
+                anchor: SHELL_MODAL_ANCHOR,
+                kind: LayerKind::Modal,
+                opener_focus: prev.opener_focus,
+                dismissible,
+            });
         }
-        let suppressed = mem.suppress_scrim_click;
-        if !scrim_active {
-            mem.suppress_scrim_click = false;
-        }
-        mem.had_floating = floating.is_some();
-        (prev_floating, suppressed)
-    };
 
-    let esc_dismiss = escape_pressed(ui) && !had_floating && !esc_consumed;
-    let scrim_dismiss = scrim_clicked && !had_floating && !suppress_click;
-    let dismissed = dismissible && (esc_dismiss || scrim_dismiss);
+        let had_floating = host.had_popup();
+        let suppress_click = host.scrim_suppressed(scrim_pressed, scrim_active);
+
+        let mut closed = false;
+        let mut restore_focus = None;
+        if esc_pressed && !esc_consumed {
+            let eff = host.apply(LayerEvent::Escape);
+            if eff.closed_id == Some(modal_id) {
+                closed = true;
+                restore_focus = eff.restore_focus;
+            }
+        } else if scrim_clicked && !suppress_click {
+            let eff = host.apply(LayerEvent::OutsidePress { target: 0 });
+            if eff.closed_id == Some(modal_id) {
+                closed = true;
+                restore_focus = eff.restore_focus;
+            }
+        }
+
+        if closed {
+            host.restore_focus(ui, restore_focus);
+            return true;
+        }
+
+        // If Escape or scrim click dismissed a popup on this frame, keep it closed regardless
+        // of whether the caller cleared its flag yet; otherwise sync with `floating.is_some()`.
+        let popup_should_be_open = if had_floating && (esc_pressed || scrim_clicked) {
+            false
+        } else {
+            floating.is_some()
+        };
+        host.sync_popup(ui, popup_should_be_open);
+        false
+    });
+
     if dismissed {
-        reset_overlay_memory(ui);
         return (None, true);
     }
 
@@ -272,13 +329,13 @@ impl PluginShellOverlay {
         build: impl FnOnce(&mut Ui, ShellModal) -> (El, Option<El>, bool),
     ) -> Option<El> {
         if !self.state.is_open() {
-            reset_overlay_memory(ui);
+            with_layer_host(ui, LayerHost::close_all);
             return None;
         }
         let (content, floating, keep_open) = build(ui, self.state.active);
         if !keep_open {
             self.state.close();
-            reset_overlay_memory(ui);
+            with_layer_host(ui, LayerHost::close_all);
             return None;
         }
         self.frame(ui, t, dismissible, content, floating)

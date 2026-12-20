@@ -1167,6 +1167,16 @@ fn pending_char(hwnd: Ptr) -> String {
         .map_or_else(String::new, |c| c.to_string())
 }
 
+#[inline]
+const fn win32_lparam_is_repeat(pressed: bool, lp: isize) -> bool {
+    pressed && ((lp as usize) & (1usize << 30)) != 0
+}
+
+#[inline]
+fn win32_is_embedded_child(parent: Ptr, style: u32) -> bool {
+    !parent.is_null() && (style & 0x4000_0000) != 0
+}
+
 fn admit_key(hwnd: Ptr, st: &mut Win32State, msg: u32, wp: usize, lp: isize) -> bool {
     let (pressed, key, mods) = (
         matches!(msg, 0x0100 | 0x0104),
@@ -1178,7 +1188,8 @@ fn admit_key(hwnd: Ptr, st: &mut Win32State, msg: u32, wp: usize, lp: isize) -> 
     } else {
         String::new()
     };
-    let kept = st.keys.admit(key, &text, mods, pressed);
+    let is_repeat = win32_lparam_is_repeat(pressed, lp);
+    let kept = st.keys.admit_key(key, &text, mods, pressed, is_repeat);
     if pressed {
         st.skip_char = !kept;
     }
@@ -1599,12 +1610,22 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             0
         }
         0x0006 => {
+            if (wp & 0xFFFF) == 0 {
+                unsafe { (*ptr).keys.clear_held() };
+            }
             let registered = unsafe { (*ptr).appbar.as_ref().is_some_and(|ab| ab.registered) };
             if registered {
                 let mut abd = appbar_data(hwnd);
                 unsafe {
                     SHAppBarMessage(ABM_ACTIVATE, &mut abd);
                 }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        0x001C => {
+            // WM_ACTIVATEAPP: clear held-key ownership when our process loses activation.
+            if wp == 0 {
+                unsafe { (*ptr).keys.clear_held() };
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
@@ -1800,6 +1821,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             st.captured_mask = 0;
             st.high_surrogate = None;
             st.last_keydown_vk = None;
+            st.keys.clear_held();
             if std::mem::take(&mut st.ime_composing) {
                 st.events.push_ime(NativeImeEvent::Clear);
             }
@@ -2040,6 +2062,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let st = unsafe { &mut *ptr };
             st.high_surrogate = None;
             st.last_keydown_vk = None;
+            st.keys.clear_held();
             if std::mem::take(&mut st.ime_composing) {
                 st.events.push_ime(NativeImeEvent::Clear);
             }
@@ -2286,7 +2309,11 @@ impl Win32Window {
             configured_size: initial,
             min_logical,
             parent,
-            keys: crate::keys::KeyGate::default(),
+            keys: if win32_is_embedded_child(parent, style) {
+                crate::keys::KeyGate::new_hosted()
+            } else {
+                crate::keys::KeyGate::default()
+            },
             skip_char: false,
             last_keydown_vk: None,
             ime_composing: false,
@@ -2554,7 +2581,8 @@ impl Win32Window {
     }
     pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
         if unsafe { (*self.state).alive } {
-            unsafe { (*self.state).keys.set(claims, !self.parent.is_null()) };
+            let hosted = win32_is_embedded_child(self.parent, unsafe { (*self.state).style });
+            unsafe { (*self.state).keys.set(claims, hosted) };
         }
     }
     pub(super) fn set_keyboard_focus(&mut self, focused: bool) -> bool {
@@ -2862,5 +2890,31 @@ impl Win32Window {
 impl Drop for Win32Window {
     fn drop(&mut self) {
         self.destroy();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win32_lparam_is_repeat_checks_bit_30_on_press_only() {
+        assert!(!win32_lparam_is_repeat(true, 0));
+        assert!(win32_lparam_is_repeat(true, 1isize << 30));
+        assert!(!win32_lparam_is_repeat(false, 1isize << 30));
+        assert!(!win32_lparam_is_repeat(false, 0));
+    }
+
+    #[test]
+    fn win32_is_embedded_child_requires_non_null_parent_and_ws_child() {
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+        let owner = 0x1234usize as Ptr;
+        assert!(!win32_is_embedded_child(null_mut(), WS_CHILD));
+        assert!(
+            !win32_is_embedded_child(owner, WS_OVERLAPPEDWINDOW),
+            "owned top-level floating window must not be treated as embedded hosted child"
+        );
+        assert!(win32_is_embedded_child(owner, WS_CHILD));
     }
 }

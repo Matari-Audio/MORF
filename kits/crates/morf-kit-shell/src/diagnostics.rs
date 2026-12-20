@@ -1,15 +1,16 @@
 //! Diagnostics & issue-reporting surface: optional live audio/frame metrics, scrollable activity
-//! log, Copy SysInfo with 1.5s `"Copied"` latch, and configurable report targets (`None`,
-//! `GitHubIssue`, `HttpsEndpoint`).
+//! log, Copy SysInfo with unified 1.5s [`CopyFlash`] latch, and configurable report targets
+//! (`None`, `GitHubIssue`, `HttpsEndpoint`).
 
 use std::fmt::Write as _;
 use std::time::Instant;
 
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, dot, ink_text, rule};
+use morf_kit::{Face, Tokens, Tone, Type, activated, dot, ink_text, rule};
+use morf_kit_controls::{Variant, button};
 
-use crate::{COPIED_LATCH, shell_button, shell_section};
+use crate::{CopyFlash, section_group};
 
 /// Destination for submitting a diagnostics report or bug issue.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,25 +87,30 @@ pub struct DiagnosticsSpec<'a> {
 /// Persistent UI state for [`diagnostics_panel`].
 #[derive(Debug, Clone, Default)]
 pub struct DiagnosticsState {
-    copied_until: Option<Instant>,
+    flash: CopyFlash,
 }
 
 impl DiagnosticsState {
     /// Returns `true` while the 1.5s `"Copied"` confirmation latch is active.
     #[must_use]
     pub fn is_copied(&self) -> bool {
-        self.copied_until
-            .is_some_and(|until| Instant::now() < until)
+        self.flash.active()
+    }
+
+    /// Expiry instant if the 1.5s `"Copied"` latch is currently active.
+    #[must_use]
+    pub fn expires_at(&self) -> Option<Instant> {
+        self.flash.expires_at()
     }
 
     /// Activates the 1.5s `"Copied"` confirmation latch.
     pub fn mark_copied(&mut self) {
-        self.copied_until = Some(Instant::now() + COPIED_LATCH);
+        self.flash.mark();
     }
 
     /// Clears the copy latch.
     pub fn reset(&mut self) {
-        self.copied_until = None;
+        self.flash.clear();
     }
 }
 
@@ -251,12 +257,12 @@ pub fn diagnostics_panel(
         ));
     }
     if !tiles.is_empty() {
-        sections.push(shell_section(
+        sections.push(section_group(
             t,
             "Performance",
-            vec![row(tiles).gap(t.space.xs).align(Align::Stretch)],
+            None,
+            row(tiles).gap(t.space.s).align(Align::Stretch),
         ));
-        sections.push(rule(t));
     }
 
     let activity_el = if spec.activity.is_empty() {
@@ -301,76 +307,71 @@ pub fn diagnostics_panel(
         col(rows).gap(t.space.xxs).align(Align::Stretch)
     };
 
-    sections.push(
-        col([
-            ink_text(t, "Activity", Type::Label, Face::Head, t.tone(Tone::Dim)).lines(1),
-            col([activity_el])
-                .align(Align::Stretch)
-                .scroll()
-                .id(format!("{}.activity", spec.id))
-                .min_h(0.0)
-                .grow(1.0),
-        ])
-        .gap(t.space.xs)
+    let activity_scroll = col([activity_el])
         .align(Align::Stretch)
+        .scroll()
+        .id(format!("{}.activity", spec.id))
         .min_h(0.0)
-        .grow(1.0),
+        .grow(1.0);
+    sections.push(
+        section_group(t, "Activity", None, activity_scroll)
+            .min_h(0.0)
+            .grow(1.0),
     );
     sections.push(rule(t));
 
     let mut action: Option<DiagnosticsAction> = None;
     let copy_id = format!("{}.copy_sysinfo", spec.id);
-    let (copy_btn, copy_hit) = shell_button(
-        ui,
-        t,
-        &copy_id,
-        if state.is_copied() {
-            "Copied"
-        } else {
-            "Copy SysInfo"
-        },
-        false,
-    );
-    if copy_hit {
+    if activated(ui, &copy_id) {
         let report = format_diagnostics_report(spec);
         ui.set_clipboard(report.clone());
         state.mark_copied();
         action = Some(DiagnosticsAction::CopySysInfo(report));
     }
+    let copied = state.flash.poll_active(ui);
+    let copy_label = if copied { "Copied" } else { "Copy SysInfo" };
+    let copy_b = button(ui, t, &copy_id, copy_label)
+        .label(copy_label)
+        .variant(Variant::Soft)
+        .tone(if copied { Tone::Success } else { Tone::Accent });
 
-    let mut actions_row = vec![copy_btn, spacer()];
+    let mut actions_row = vec![copy_b.el(), spacer()];
     match spec.report_target {
         ReportTarget::None => {}
         ReportTarget::GitHubIssue { repo_url, label } => {
             let btn_id = format!("{}.report", spec.id);
             let text = label.as_deref().unwrap_or("Open Issue");
-            let (btn, hit) = shell_button(ui, t, &btn_id, text, true);
-            if hit {
+            let b = button(ui, t, &btn_id, text)
+                .label(text)
+                .variant(Variant::Solid);
+            if b.clicked() {
                 let base = repo_url.trim_end_matches('/');
                 action = Some(DiagnosticsAction::OpenIssue {
                     url: format!("{base}/issues/new"),
                     body: format_diagnostics_report(spec),
                 });
             }
-            actions_row.push(btn);
+            actions_row.push(b.el());
         }
         ReportTarget::HttpsEndpoint { url, label } => {
             let btn_id = format!("{}.report", spec.id);
             let text = label.as_deref().unwrap_or("Submit Report");
-            let (btn, hit) = shell_button(ui, t, &btn_id, text, true);
-            if hit {
+            let b = button(ui, t, &btn_id, text)
+                .label(text)
+                .variant(Variant::Solid);
+            if b.clicked() {
                 action = Some(DiagnosticsAction::SubmitReport {
                     url: url.clone(),
                     payload: format_diagnostics_report(spec),
                 });
             }
-            actions_row.push(btn);
+            actions_row.push(b.el());
         }
     }
     sections.push(row(actions_row).gap(t.space.s).align(Align::Center));
 
     let el = col(sections)
-        .gap(t.space.s)
+        .gap(t.space.l)
         .align(Align::Stretch)
         .min_h(0.0)
         .grow(1.0)

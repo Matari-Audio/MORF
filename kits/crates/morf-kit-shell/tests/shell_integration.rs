@@ -1310,3 +1310,154 @@ fn license_pill_and_all_shell_surfaces_render_cleanly_across_all_three_token_fam
         Some(DiagnosticsAction::SubmitReport { ref url, .. }) if url == "https://example.org/report"
     ));
 }
+
+#[test]
+fn facade_reexports_and_gestalt_helpers_compose_cleanly() {
+    use morf::prelude::row;
+
+    let tokens = morf_kit_shell::kit::Tokens::default();
+    let mut bench = Bench::new((480.0, 240.0));
+    bench.frame(Input::default(), &mut |ui| {
+        let btn = morf_kit_shell::controls::button(ui, &tokens, "facade.btn", "Action")
+            .label("Action")
+            .el();
+        let chev =
+            morf_kit_shell::overlay::chevron(false, tokens.tone(morf_kit_shell::kit::Tone::Dim));
+        let pair = morf_kit_shell::heading_pair(&tokens, "Audio", Some("Driver and latency."));
+        morf_kit_shell::section_group(
+            &tokens,
+            "Section",
+            Some("Grouped by proximity."),
+            col([pair, row([btn, chev])]),
+        )
+    });
+    assert!(bench.rect("facade.btn").w > 0.0);
+    let _modal: morf_kit_shell::overlay::ShellModal = morf_kit_shell::overlay::ShellModal::None;
+    let _entry_state = morf_kit_shell::entry::EntryState::default();
+}
+
+#[test]
+fn settings_panel_lazy_builds_only_active_tab() {
+    use morf_kit_shell::kit::{Face, Tone, Type, ink_text};
+    use std::cell::Cell;
+
+    let tokens = Tokens::default();
+    let mut state = SettingsState::default();
+    let audio_builds = Cell::new(0usize);
+    let midi_builds = Cell::new(0usize);
+    let mut bench = Bench::new((720.0, 520.0));
+
+    let step = |ui: &mut Ui, state: &mut SettingsState| {
+        let mut spec = morf_kit_shell::LazySettingsSpec::new("lazy");
+        spec.custom_tabs.push(morf_kit_shell::LazySettingsTab::new(
+            "audio",
+            "Audio",
+            |_, t| {
+                audio_builds.set(audio_builds.get() + 1);
+                ink_text(t, "Audio body", Type::Body, Face::Body, t.tone(Tone::Ink))
+            },
+        ));
+        spec.custom_tabs.push(morf_kit_shell::LazySettingsTab::new(
+            "midi",
+            "MIDI",
+            |_, t| {
+                midi_builds.set(midi_builds.get() + 1);
+                ink_text(t, "MIDI body", Type::Body, Face::Body, t.tone(Tone::Ink))
+            },
+        ));
+        morf_kit_shell::settings_panel_lazy(ui, &tokens, state, spec).el
+    };
+
+    // Frame 1: General tab active -> neither custom tab closure runs.
+    bench.frame(Input::default(), &mut |ui| step(ui, &mut state));
+    assert_eq!(audio_builds.get(), 0);
+    assert_eq!(midi_builds.get(), 0);
+
+    // Switch to Audio -> only Audio closure executes (MIDI stays at 0).
+    let audio_tab = centre(bench.rect("lazy.tab.audio"));
+    bench.click(audio_tab, &mut |ui| step(ui, &mut state));
+    assert_eq!(state.active_tab, 1);
+    let audio_after_switch = audio_builds.get();
+    assert!(audio_after_switch > 0);
+    assert_eq!(midi_builds.get(), 0);
+
+    // Switch to MIDI -> on subsequent idle frames, Audio builds 0 times and MIDI builds once.
+    let midi_tab = centre(bench.rect("lazy.tab.midi"));
+    bench.click(midi_tab, &mut |ui| step(ui, &mut state));
+    assert_eq!(state.active_tab, 2);
+    let audio_before_idle = audio_builds.get();
+    let midi_before_idle = midi_builds.get();
+    assert!(midi_before_idle > 0);
+    bench.frame(Input::default(), &mut |ui| step(ui, &mut state));
+    assert_eq!(audio_builds.get(), audio_before_idle);
+    assert_eq!(midi_builds.get(), midi_before_idle + 1);
+}
+
+#[test]
+fn overlay_restores_opener_focus_on_escape_close() {
+    let tokens = Tokens::default();
+    let mut overlay = PluginShellOverlay::new();
+    let mut bench = Bench::new((720.0, 520.0));
+
+    let step = |ui: &mut Ui, overlay: &mut PluginShellOverlay| {
+        let opener = morf_kit_shell::controls::button(ui, &tokens, "opener.btn", "Open About")
+            .label("Open About")
+            .el();
+        let modal = overlay.render_with(ui, &tokens, true, |_, _| {
+            let card = modal_card(&tokens, "about.card", "About", None, col([]), 400.0, 300.0);
+            (card, None, true)
+        });
+        if let Some(ov) = modal {
+            stack([opener, ov])
+        } else {
+            opener
+        }
+    };
+
+    bench.frame(Input::default(), &mut |ui| step(ui, &mut overlay));
+    bench.ui.focus("opener.btn");
+    assert!(bench.ui.focused("opener.btn"));
+
+    overlay.open(ShellModal::About);
+    bench.frame(Input::default(), &mut |ui| step(ui, &mut overlay));
+    assert_eq!(overlay.active(), ShellModal::About);
+
+    press_key(&mut bench, Key::Escape, &mut |ui| step(ui, &mut overlay));
+    assert_eq!(overlay.active(), ShellModal::None);
+    assert!(
+        bench.ui.focused("opener.btn"),
+        "closing modal via Escape must restore focus to opener"
+    );
+}
+
+#[test]
+fn copy_flash_animates_only_while_active_and_idles_when_expired() {
+    let mut bench = Bench::new((320.0, 120.0));
+    let mut flash = morf_kit_shell::CopyFlash::default();
+
+    // Idle before trigger -> 0 Hz (not animating).
+    bench.frame(Input::default(), &mut |ui| {
+        assert!(!flash.poll_active(ui));
+        col([])
+    });
+    assert!(!bench.ui.is_animating());
+    assert!(flash.expires_at().is_none());
+
+    // Triggered -> active and requests frames so the label reverts cleanly after 1.5s.
+    flash.mark();
+    assert!(flash.expires_at().is_some());
+    bench.frame(Input::default(), &mut |ui| {
+        assert!(flash.poll_active(ui));
+        col([])
+    });
+    assert!(bench.ui.is_animating());
+
+    // Reset / expired -> immediately settles back to 0 Hz idle.
+    flash.clear();
+    assert!(flash.expires_at().is_none());
+    bench.frame(Input::default(), &mut |ui| {
+        assert!(!flash.poll_active(ui));
+        col([])
+    });
+    assert!(!bench.ui.is_animating());
+}

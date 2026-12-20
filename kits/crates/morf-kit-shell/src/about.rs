@@ -1,14 +1,15 @@
-//! About modal surface: two-column build info + O(releases) scrollable changelog, optional brand
-//! attribution, external links, and a 1.5s `"Copied"` clipboard latch.
+//! About modal surface: two-column build info + cached O(releases) scrollable changelog,
+//! optional brand attribution, external links, and a unified 1.5s [`CopyFlash`] clipboard latch.
 
 use std::time::Instant;
 
 use morf::Ui;
 use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, El, Len, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, ink_text, panel, rule};
+use morf_kit::{Face, Tokens, Tone, Type, activated, ink_text, panel, rule};
+use morf_kit_controls::{Variant, button};
 
-use crate::{COPIED_LATCH, escape_consumed, escape_pressed, shell_button, shell_link, vrule};
+use crate::{CopyFlash, escape_consumed, escape_pressed, heading_pair, vrule};
 
 /// Build metadata displayed in the About modal and formatted for clipboard copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -165,25 +166,73 @@ pub struct AboutSpec<'a> {
 /// Persistent UI state for [`about_modal`].
 #[derive(Debug, Clone, Default)]
 pub struct AboutState {
-    copied_until: Option<Instant>,
+    flash: CopyFlash,
 }
 
 impl AboutState {
     /// Returns `true` while the 1.5s `"Copied"` confirmation latch is active.
     #[must_use]
     pub fn is_copied(&self) -> bool {
-        self.copied_until
-            .is_some_and(|until| Instant::now() < until)
+        self.flash.active()
+    }
+
+    /// Expiry instant if the 1.5s `"Copied"` latch is currently active.
+    #[must_use]
+    pub fn expires_at(&self) -> Option<Instant> {
+        self.flash.expires_at()
     }
 
     /// Activates the 1.5s `"Copied"` confirmation latch.
     pub fn mark_copied(&mut self) {
-        self.copied_until = Some(Instant::now() + COPIED_LATCH);
+        self.flash.mark();
     }
 
     /// Clears the copy latch.
     pub fn reset(&mut self) {
-        self.copied_until = None;
+        self.flash.clear();
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Debug, Default)]
+struct ChangelogCache {
+    source_len: usize,
+    source_hash: u64,
+    initialized: bool,
+    entries: Vec<(String, String)>,
+}
+
+impl ChangelogCache {
+    fn get_or_parse(&mut self, md: &str) -> &[(String, String)] {
+        let len = md.len();
+        let hash = fnv1a64(md.as_bytes());
+        if self.initialized && self.source_len == len && self.source_hash == hash {
+            return &self.entries;
+        }
+        self.source_len = len;
+        self.source_hash = hash;
+        self.initialized = true;
+        self.entries = parse_changelog(md)
+            .into_iter()
+            .map(|rel| {
+                let body = rel
+                    .lines
+                    .iter()
+                    .map(|l| format!("•  {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (rel.heading, body)
+            })
+            .collect();
+        &self.entries
     }
 }
 
@@ -206,7 +255,10 @@ pub fn about_modal(
 ) -> AboutOutput {
     let close_id = format!("{}.close", spec.id);
     let copy_id = format!("{}.copy", spec.id);
-    let (close_btn, close_hit) = shell_button(ui, t, &close_id, "Close", false);
+    let close_b = button(ui, t, &close_id, "Close")
+        .label("Close")
+        .variant(Variant::Soft);
+    let close_hit = close_b.clicked();
     let open = !(close_hit || (escape_pressed(ui) && !escape_consumed(ui)));
 
     let mut open_url: Option<String> = None;
@@ -217,18 +269,8 @@ pub fn about_modal(
         left_items.push(*logo);
     }
     if !spec.build.app_name.is_empty() {
-        left_items.push(
-            ink_text(
-                t,
-                &spec.build.app_name,
-                Type::Title,
-                Face::Head,
-                t.tone(Tone::Ink),
-            )
-            .lines(1),
-        );
-    }
-    if let Some(summary) = spec.summary.filter(|s| !s.is_empty()) {
+        left_items.push(heading_pair(t, &spec.build.app_name, spec.summary));
+    } else if let Some(summary) = spec.summary.filter(|s| !s.is_empty()) {
         left_items.push(
             ink_text(t, summary, Type::Caption, Face::Body, t.tone(Tone::Dim))
                 .wrap_text()
@@ -270,11 +312,16 @@ pub fn about_modal(
         let mut brand_col: Vec<El> = Vec::new();
         if let Some(url) = brand.url.as_deref().filter(|s| !s.is_empty()) {
             let brand_id = format!("{}.brand", spec.id);
-            let (link_el, hit) = shell_link(ui, t, &brand_id, &brand.name);
-            if hit {
+            let b = button(ui, t, &brand_id, &brand.name)
+                .label(&brand.name)
+                .variant(Variant::Ghost)
+                .tone(Tone::Accent)
+                .inline()
+                .role("link");
+            if b.clicked() {
                 open_url = Some(url.to_owned());
             }
-            brand_col.push(link_el);
+            brand_col.push(b.el());
         } else {
             brand_col.push(
                 ink_text(t, &brand.name, Type::Label, Face::Head, t.tone(Tone::Ink)).lines(1),
@@ -288,26 +335,24 @@ pub fn about_modal(
                     .min_w(0.0),
             );
         }
-        left_items.push(col(brand_col).gap(t.space.xxs).align(Align::Start));
+        left_items.push(col(brand_col).gap(t.space.xs).align(Align::Start));
     }
 
     left_items.push(spacer());
 
     let mut copy_text: Option<String> = None;
-    let copied = state.is_copied();
-    let (copy_btn, copy_hit) = shell_button(
-        ui,
-        t,
-        &copy_id,
-        if copied { "Copied" } else { "Copy info" },
-        false,
-    );
-    if copy_hit {
+    if activated(ui, &copy_id) {
         let formatted = spec.build.format_version_info();
         ui.set_clipboard(formatted.clone());
         state.mark_copied();
         copy_text = Some(formatted);
     }
+    let copied = state.flash.poll_active(ui);
+    let copy_label = if copied { "Copied" } else { "Copy info" };
+    let copy_b = button(ui, t, &copy_id, copy_label)
+        .label(copy_label)
+        .variant(Variant::Soft)
+        .tone(if copied { Tone::Success } else { Tone::Accent });
 
     let mut footer_row: Vec<El> = Vec::new();
     for (idx, link) in spec.links.iter().enumerate() {
@@ -316,14 +361,19 @@ pub fn about_modal(
                 .push(ink_text(t, "·", Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1));
         }
         let lid = format!("{}.link.{idx}", spec.id);
-        let (el, hit) = shell_link(ui, t, &lid, &link.label);
-        if hit {
+        let b = button(ui, t, &lid, &link.label)
+            .label(&link.label)
+            .variant(Variant::Ghost)
+            .tone(Tone::Accent)
+            .inline()
+            .role("link");
+        if b.clicked() {
             open_url = Some(link.url.clone());
         }
-        footer_row.push(el);
+        footer_row.push(b.el());
     }
     footer_row.push(spacer());
-    footer_row.push(copy_btn);
+    footer_row.push(copy_b.el());
     left_items.push(row(footer_row).gap(t.space.xs).align(Align::Center));
 
     let left = col(left_items)
@@ -332,53 +382,64 @@ pub fn about_modal(
         .w(t.text.body * 20.0)
         .fixed();
 
-    // Right column: changelog with O(releases) text nodes.
+    // Right column: cached changelog with O(releases) text nodes parsed only when markdown changes.
     let mut right_head = vec![
-        ink_text(t, "Changelog", Type::Label, Face::Head, t.tone(Tone::Dim)).lines(1),
+        ink_text(t, "Changelog", Type::Label, Face::Head, t.tone(Tone::Ink)).lines(1),
         spacer(),
     ];
     if let Some(url) = spec.full_changelog_url.filter(|s| !s.is_empty()) {
         let full_id = format!("{}.changelog.full", spec.id);
-        let (el, hit) = shell_link(ui, t, &full_id, "Full changelog");
-        if hit {
+        let b = button(ui, t, &full_id, "Full changelog")
+            .label("Full changelog")
+            .variant(Variant::Ghost)
+            .tone(Tone::Accent)
+            .inline()
+            .role("link");
+        if b.clicked() {
             open_url = Some(url.to_owned());
         }
-        right_head.push(el);
+        right_head.push(b.el());
     }
 
-    let releases = spec.changelog_md.map(parse_changelog).unwrap_or_default();
-    let log_el = if releases.is_empty() {
-        ink_text(
+    let changelog_id = format!("{}.changelog", spec.id);
+    let log_el = match spec.changelog_md {
+        Some(md) if !md.is_empty() => {
+            let entries = ui.local::<ChangelogCache>(&changelog_id).get_or_parse(md);
+            if entries.is_empty() {
+                ink_text(
+                    t,
+                    "No changelog entries available.",
+                    Type::Caption,
+                    Face::Body,
+                    t.tone(Tone::Dim),
+                )
+            } else {
+                let mut nodes: Vec<El> = Vec::with_capacity(entries.len() * 2);
+                for (heading, body) in entries {
+                    nodes.push(
+                        ink_text(t, heading, Type::Label, Face::Head, t.tone(Tone::Ink))
+                            .lines(1)
+                            .min_w(0.0),
+                    );
+                    if !body.is_empty() {
+                        nodes.push(
+                            ink_text(t, body, Type::Caption, Face::Body, t.tone(Tone::Ink))
+                                .wrap_text()
+                                .w(Len::Pct(100.0))
+                                .min_w(0.0),
+                        );
+                    }
+                }
+                col(nodes).gap(t.space.xs).align(Align::Stretch)
+            }
+        }
+        _ => ink_text(
             t,
             "No changelog entries available.",
             Type::Caption,
             Face::Body,
             t.tone(Tone::Dim),
-        )
-    } else {
-        let mut nodes: Vec<El> = Vec::with_capacity(releases.len() * 2);
-        for rel in releases {
-            nodes.push(
-                ink_text(t, rel.heading, Type::Label, Face::Head, t.tone(Tone::Ink))
-                    .lines(1)
-                    .min_w(0.0),
-            );
-            if !rel.lines.is_empty() {
-                let joined = rel
-                    .lines
-                    .iter()
-                    .map(|l| format!("•  {l}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                nodes.push(
-                    ink_text(t, joined, Type::Caption, Face::Body, t.tone(Tone::Ink))
-                        .wrap_text()
-                        .w(Len::Pct(100.0))
-                        .min_w(0.0),
-                );
-            }
-        }
-        col(nodes).gap(t.space.xs).align(Align::Stretch)
+        ),
     };
 
     let right = col([
@@ -386,11 +447,11 @@ pub fn about_modal(
         col([log_el])
             .align(Align::Stretch)
             .scroll()
-            .id(format!("{}.changelog", spec.id))
+            .id(changelog_id)
             .min_h(0.0)
             .grow(1.0),
     ])
-    .gap(t.space.s)
+    .gap(t.space.m)
     .align(Align::Stretch)
     .min_w(0.0)
     .min_h(0.0)
@@ -399,7 +460,7 @@ pub fn about_modal(
     let header = row([
         ink_text(t, "About", Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
         spacer(),
-        close_btn,
+        close_b.el(),
     ])
     .gap(t.space.s)
     .align(Align::Center);
