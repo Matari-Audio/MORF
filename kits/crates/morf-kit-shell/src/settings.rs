@@ -161,6 +161,30 @@ fn tab_button(ui: &mut Ui, t: &Tokens, id: &str, label: &str, active: bool) -> (
     (el, clicked)
 }
 
+/// Standalone row for toggling anonymous diagnostics auto-upload (opt-out by default).
+///
+/// Renders the canonical `"Anonymous diagnostics"` label paired with a switch control (`id`, a11y
+/// name `"Share anonymous diagnostics"`), mutates `*enabled` in place when activated, and returns
+/// `(row_el, Some(new_enabled))` on the frame it is toggled (or `(row_el, None)` otherwise).
+///
+/// Shared by [`settings_panel`]'s built-in Privacy section so custom Settings popovers inherit the
+/// exact same row layout, copy, and accessibility semantics with a single call.
+pub fn diagnostics_opt_out_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    enabled: &mut bool,
+) -> (El, Option<bool>) {
+    let (toggle_el, hit) = shell_toggle(ui, t, id, "Share anonymous diagnostics", *enabled);
+    let toggled = if hit {
+        *enabled = !*enabled;
+        Some(*enabled)
+    } else {
+        None
+    };
+    (shell_row(t, "Anonymous diagnostics", toggle_el), toggled)
+}
+
 fn build_common_tab(
     ui: &mut Ui,
     t: &Tokens,
@@ -224,17 +248,11 @@ fn build_common_tab(
     }
 
     let diag_id = format!("{id}.common.diagnostics");
-    let (diag_el, diag_hit) = shell_toggle(
-        ui,
-        t,
-        &diag_id,
-        "Share anonymous diagnostics",
-        state.common.diagnostics_opt_in,
-    );
-    if diag_hit {
-        state.common.diagnostics_opt_in = !state.common.diagnostics_opt_in;
+    let (diag_row, diag_toggled) =
+        diagnostics_opt_out_row(ui, t, &diag_id, &mut state.common.diagnostics_opt_in);
+    if let Some(enabled) = diag_toggled {
         *changed = true;
-        *diagnostics_toggled = Some(state.common.diagnostics_opt_in);
+        *diagnostics_toggled = Some(enabled);
     }
 
     col([
@@ -248,11 +266,7 @@ fn build_common_tab(
             ],
         ),
         rule(t),
-        shell_section(
-            t,
-            "Privacy",
-            vec![shell_row(t, "Anonymous diagnostics", diag_el)],
-        ),
+        shell_section(t, "Privacy", vec![diag_row]),
     ])
     .gap(t.space.m)
     .align(Align::Stretch)
@@ -663,5 +677,120 @@ mod tests {
         assert!(state.common.diagnostics_opt_in);
         assert!(!last_changed);
         assert_eq!(last_diag_toggled, None);
+    }
+
+    fn collect_texts(el: &El, out: &mut Vec<String>) {
+        if let morf::prelude::ElKind::Text(ref s) = el.kind {
+            out.push(s.as_str().to_owned());
+        }
+        for child in &el.children {
+            collect_texts(child, out);
+        }
+    }
+
+    fn find_row_containing_id(el: &El, target: morf::Id) -> Option<&El> {
+        if el.children.iter().any(|c| c.id == Some(target)) {
+            return Some(el);
+        }
+        el.children
+            .iter()
+            .find_map(|c| find_row_containing_id(c, target))
+    }
+
+    #[test]
+    fn diagnostics_opt_out_row_toggles_standalone_and_matches_settings_panel_parity() {
+        let tokens = Tokens::default();
+        let mut enabled = true;
+        let mut last_toggled: Option<bool> = None;
+        let mut bench = Bench::new((480.0, 120.0));
+
+        let step = |ui: &mut Ui, enabled: &mut bool, last_toggled: &mut Option<bool>| {
+            let (row_el, toggled) = diagnostics_opt_out_row(ui, &tokens, "custom.diag", enabled);
+            *last_toggled = toggled;
+            row_el
+        };
+
+        // Idle frame: stays enabled, emits None.
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut enabled, &mut last_toggled)
+        });
+        assert!(enabled);
+        assert_eq!(last_toggled, None);
+
+        // Click opts out (`true -> false`) and emits `Some(false)`.
+        let pos = centre(bench.rect("custom.diag"));
+        bench.click(pos, &mut |ui| step(ui, &mut enabled, &mut last_toggled));
+        assert!(!enabled);
+        assert_eq!(last_toggled, Some(false));
+
+        // Next idle frame emits `None`.
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut enabled, &mut last_toggled)
+        });
+        assert!(!enabled);
+        assert_eq!(last_toggled, None);
+
+        // Click opts back in (`false -> true`) and emits `Some(true)`.
+        let pos = centre(bench.rect("custom.diag"));
+        bench.click(pos, &mut |ui| step(ui, &mut enabled, &mut last_toggled));
+        assert!(enabled);
+        assert_eq!(last_toggled, Some(true));
+
+        // Single-source parity: standalone row and `settings_panel` produce identical copy & a11y
+        // for both `true` and `false` states.
+        for initial in [true, false] {
+            let mut standalone_ui = Ui::default();
+            let mut standalone_flag = initial;
+            let (standalone_row, standalone_sig) = diagnostics_opt_out_row(
+                &mut standalone_ui,
+                &tokens,
+                "standalone.diag",
+                &mut standalone_flag,
+            );
+            assert_eq!(standalone_sig, None);
+
+            let mut panel_ui = Ui::default();
+            let mut panel_state = SettingsState::default().with_diagnostics_enabled(initial);
+            let panel_out = settings_panel(
+                &mut panel_ui,
+                &tokens,
+                &mut panel_state,
+                SettingsSpec::new("settings"),
+            );
+            let panel_diag_id = morf::Id::of("settings.common.diagnostics");
+            let panel_row = find_row_containing_id(&panel_out.el, panel_diag_id)
+                .expect("settings_panel contains diagnostics row");
+
+            let mut standalone_texts = Vec::new();
+            collect_texts(&standalone_row, &mut standalone_texts);
+            let mut panel_texts = Vec::new();
+            collect_texts(panel_row, &mut panel_texts);
+            assert_eq!(standalone_texts, panel_texts);
+            assert_eq!(
+                standalone_texts,
+                vec![
+                    "Anonymous diagnostics".to_owned(),
+                    if initial { "On" } else { "Off" }.to_owned()
+                ]
+            );
+
+            let standalone_toggle = standalone_row
+                .children
+                .iter()
+                .find(|c| c.id == Some(morf::Id::of("standalone.diag")))
+                .expect("standalone toggle present");
+            let panel_toggle = panel_row
+                .children
+                .iter()
+                .find(|c| c.id == Some(panel_diag_id))
+                .expect("panel toggle present");
+            let sa = standalone_toggle.a11y.as_deref().expect("standalone a11y");
+            let pa = panel_toggle.a11y.as_deref().expect("panel a11y");
+            assert_eq!(sa.name, pa.name);
+            assert_eq!(sa.role, pa.role);
+            assert_eq!(sa.value, pa.value);
+            assert_eq!(sa.name, "Share anonymous diagnostics");
+            assert_eq!(sa.role, "switch");
+        }
     }
 }
