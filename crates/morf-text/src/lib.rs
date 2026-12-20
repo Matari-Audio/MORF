@@ -706,8 +706,7 @@ pub fn wrap_lines(
                     next.push(ch);
                     if !chunk.is_empty() && measure(&next) > limit {
                         lines.push(chunk);
-                        chunk = String::new();
-                        chunk.push(ch);
+                        chunk = String::from(ch);
                     } else {
                         chunk = next;
                     }
