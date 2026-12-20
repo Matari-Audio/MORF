@@ -31,7 +31,9 @@ pub use ffi::{
     CommandStream as FfiCommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError,
     FfiExecutor, GpuCommand as FfiGpuCommand, GpuFrame, GpuShader, GpuSubmitError, LayerOrigin,
     NativeSurface, PassPx, PipelineId, PresentAges, PresentConfig, RenderPassDesc, RootPx,
-    ScissorRect, SurfaceId, ValidatedStrokeWindow, dispatch_stream, validate_stroke_window,
+    ScissorRect, StrokeStreamSummary, SurfaceId, ValidatedStrokeWindow, dispatch_stream,
+    grow_stroke_scratch_extent, scan_stroke_requirements, stroke_window_for_rect,
+    validate_stroke_window,
 };
 pub use morf_core::FrameDamage;
 pub use morf_gpu::{BlendMode, ColorRampAtlas, ColorStop, GpuClip, GpuPrimitive, GpuStyle, PrimitiveKind};

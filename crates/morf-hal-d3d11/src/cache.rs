@@ -381,6 +381,73 @@ pub fn warp_probe_info() -> morf_hal_core::resilience::AdapterProbeInfo {
     }
 }
 
+/// Outcome of resolving D3D11 adapter selection against the WARP opt-in policy.
+///
+/// By default, D3D11 rejects software-only WARP hosts (and hardware device creation failures)
+/// so plugins automatically use MORF's native CPU `TileGrid` rasterizer instead of stalling on
+/// multi-second WARP shader compilation (`hang:ui.frame`). Explicit opt-in via `MORF_FORCE_WARP`,
+/// `MORF_ALLOW_WARP`, or `MORF_ALLOW_SOFTWARE_GPU` preserves WARP for CI and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum D3d11AdapterPlan {
+    /// Try hardware adapters in ranked index order; fall back to WARP only when `allow_warp_fallback` is true.
+    Hardware {
+        ranked_indices: Vec<usize>,
+        allow_warp_fallback: bool,
+    },
+    /// Create a `D3D_DRIVER_TYPE_WARP` device directly (explicitly forced or opted in).
+    Warp,
+    /// Decline D3D11 device creation so `GpuPresenter` uses MORF's native CPU `TileGrid` rasterizer.
+    FallbackToCpu(morf_hal_core::FallbackReason),
+}
+
+/// Pure, cross-platform D3D11 adapter ranking and WARP opt-in policy shared by device creation
+/// (`SharedD3d11::select_and_create`) and probe telemetry (`select_d3d11_probe_fingerprint`).
+#[must_use]
+pub fn plan_d3d11_adapters(
+    infos: &[morf_hal_core::AdapterInfo],
+    filter: &morf_hal_core::AdapterFilter,
+    force_warp: bool,
+    allow_warp: bool,
+) -> D3d11AdapterPlan {
+    use morf_hal_core::{AdapterFilter, DeviceType, FallbackReason, HardwareSelection};
+    if force_warp {
+        return D3d11AdapterPlan::Warp;
+    }
+    match filter.select_hardware(infos) {
+        HardwareSelection::Hardware(_) => {
+            let mut ranked: Vec<(usize, u8, u64)> = infos
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| {
+                    !AdapterFilter::is_software_adapter(a)
+                        && (a.device_type != DeviceType::VirtualGpu || filter.allow_virtual_gpu)
+                        && a.vram_bytes >= filter.min_vram_bytes
+                })
+                .map(|(idx, a)| {
+                    let tier = match (a.device_type, filter.prefer_discrete) {
+                        (DeviceType::DiscreteGpu, true) | (DeviceType::IntegratedGpu, false) => 4,
+                        (DeviceType::IntegratedGpu, true) | (DeviceType::DiscreteGpu, false) => 3,
+                        (DeviceType::VirtualGpu, _) => 2,
+                        _ => 1,
+                    };
+                    (idx, tier, a.vram_bytes)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+            D3d11AdapterPlan::Hardware {
+                ranked_indices: ranked.into_iter().map(|(idx, _, _)| idx).collect(),
+                allow_warp_fallback: allow_warp,
+            }
+        }
+        HardwareSelection::FallbackToCpu {
+            reason: FallbackReason::InsufficientVram,
+            ..
+        } => D3d11AdapterPlan::FallbackToCpu(FallbackReason::InsufficientVram),
+        HardwareSelection::FallbackToCpu { .. } if allow_warp => D3d11AdapterPlan::Warp,
+        HardwareSelection::FallbackToCpu { reason, .. } => D3d11AdapterPlan::FallbackToCpu(reason),
+    }
+}
+
 /// Pure DXGI adapter selection for `probe_driver_fingerprint()`, mirroring
 /// `SharedD3d11::select_and_create` (`MORF_FORCE_WARP`, `MORF_ALLOW_WARP`, `MORF_ALLOW_SOFTWARE_GPU`).
 #[must_use]
@@ -390,15 +457,16 @@ pub fn select_d3d11_probe_fingerprint(
     force_warp: bool,
     allow_warp: bool,
 ) -> morf_hal_core::resilience::AdapterProbeInfo {
+    use morf_hal_core::AdapterFilter;
     use morf_hal_core::resilience::{AdapterProbeInfo, DriverFingerprint};
-    use morf_hal_core::{AdapterFilter, HardwareSelection};
-    if force_warp {
-        return warp_probe_info();
-    }
-    let filter = AdapterFilter::default();
-    match filter.select_hardware(infos) {
-        HardwareSelection::Hardware(a) => {
-            let idx = infos.iter().position(|i| core::ptr::eq(i, a)).unwrap_or(0);
+    match plan_d3d11_adapters(infos, &AdapterFilter::default(), force_warp, allow_warp) {
+        D3d11AdapterPlan::Warp => warp_probe_info(),
+        D3d11AdapterPlan::FallbackToCpu(_) => AdapterProbeInfo::no_hardware("d3d11"),
+        D3d11AdapterPlan::Hardware { ranked_indices, .. } => {
+            let Some(&idx) = ranked_indices.first() else {
+                return AdapterProbeInfo::no_hardware("d3d11");
+            };
+            let a = &infos[idx];
             let ver = versions.get(idx).cloned().unwrap_or_default();
             let driver_version = if ver.is_empty() {
                 a.name.clone()
@@ -416,8 +484,6 @@ pub fn select_d3d11_probe_fingerprint(
                 },
             }
         }
-        HardwareSelection::FallbackToCpu { .. } if allow_warp => warp_probe_info(),
-        HardwareSelection::FallbackToCpu { .. } => AdapterProbeInfo::no_hardware("d3d11"),
     }
 }
 
@@ -724,10 +790,96 @@ mod tests {
         assert_eq!(allowed_sw.fingerprint.device_id, 0x008C);
 
         // Software-only host without allow_warp reports no hardware adapter.
-        let denied_sw = select_d3d11_probe_fingerprint(&[sw], &[String::new()], false, false);
+        let denied_sw = select_d3d11_probe_fingerprint(
+            core::slice::from_ref(&sw),
+            &[String::new()],
+            false,
+            false,
+        );
         assert!(!denied_sw.has_hw_adapter);
         assert_eq!(denied_sw.fingerprint.vendor_id, 0);
         assert_eq!(denied_sw.fingerprint.device_id, 0);
+    }
+
+    #[test]
+    fn plan_d3d11_adapters_blocks_unopted_warp_and_preserves_ci_opt_in() {
+        use morf_hal_core::{AdapterFilter, AdapterInfo, DeviceType, FallbackReason};
+
+        let hw = AdapterInfo {
+            name: String::from("AMD Radeon RX 7900"),
+            driver_name: String::from("D3D11"),
+            device_type: DeviceType::DiscreteGpu,
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            vram_bytes: 20 << 30,
+        };
+        let igpu = AdapterInfo {
+            name: String::from("Intel Iris Xe"),
+            driver_name: String::from("D3D11"),
+            device_type: DeviceType::IntegratedGpu,
+            vendor_id: 0x8086,
+            device_id: 0x9A49,
+            vram_bytes: 4 << 30,
+        };
+        let warp = AdapterInfo {
+            name: String::from("Microsoft Basic Render Driver"),
+            driver_name: String::from("D3D11"),
+            device_type: DeviceType::Cpu,
+            vendor_id: 0x1414,
+            device_id: 0x008C,
+            vram_bytes: 0,
+        };
+        let default_filter = AdapterFilter::default();
+
+        // Production default on WARP-only host: refuse WARP so editor uses native CPU TileGrid.
+        assert_eq!(
+            plan_d3d11_adapters(core::slice::from_ref(&warp), &default_filter, false, false),
+            D3d11AdapterPlan::FallbackToCpu(FallbackReason::OnlySoftwareAdapters)
+        );
+        // Production default on empty adapter list: refuse WARP.
+        assert_eq!(
+            plan_d3d11_adapters(&[], &default_filter, false, false),
+            D3d11AdapterPlan::FallbackToCpu(FallbackReason::NoAdaptersFound)
+        );
+        // Production default with hardware GPU: rank discrete before integrated and NEVER silently fall back to WARP.
+        assert_eq!(
+            plan_d3d11_adapters(
+                &[warp.clone(), igpu.clone(), hw.clone()],
+                &default_filter,
+                false,
+                false
+            ),
+            D3d11AdapterPlan::Hardware {
+                ranked_indices: vec![2, 1],
+                allow_warp_fallback: false,
+            }
+        );
+        // Explicit opt-in (MORF_ALLOW_WARP / MORF_ALLOW_SOFTWARE_GPU) enables WARP on WARP-only hosts and HW failure.
+        assert_eq!(
+            plan_d3d11_adapters(core::slice::from_ref(&warp), &default_filter, false, true),
+            D3d11AdapterPlan::Warp
+        );
+        assert_eq!(
+            plan_d3d11_adapters(core::slice::from_ref(&hw), &default_filter, false, true),
+            D3d11AdapterPlan::Hardware {
+                ranked_indices: vec![0],
+                allow_warp_fallback: true,
+            }
+        );
+        // Explicit MORF_FORCE_WARP=1 overrides hardware adapters.
+        assert_eq!(
+            plan_d3d11_adapters(core::slice::from_ref(&hw), &default_filter, true, false),
+            D3d11AdapterPlan::Warp
+        );
+        // InsufficientVram must NEVER silently fall back to WARP even when allow_warp=true.
+        let strict = AdapterFilter {
+            min_vram_bytes: 64 << 30,
+            ..default_filter
+        };
+        assert_eq!(
+            plan_d3d11_adapters(&[hw, warp], &strict, false, true),
+            D3d11AdapterPlan::FallbackToCpu(FallbackReason::InsufficientVram)
+        );
     }
 
     #[test]

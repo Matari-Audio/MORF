@@ -25,7 +25,9 @@ use morf_hal_core::ffi::{
     copy_staging, stage_atlas_rows, validate_pass_dims,
 };
 #[cfg(target_os = "macos")]
-use morf_hal_core::ffi::{LayerOrigin, validate_stroke_window};
+use morf_hal_core::ffi::{
+    LayerOrigin, grow_stroke_scratch_extent, scan_stroke_requirements, validate_stroke_window,
+};
 use morf_hal_core::resilience::AdapterProbeInfo;
 #[cfg(target_os = "macos")]
 use morf_hal_core::resilience::DriverFingerprint;
@@ -1674,8 +1676,7 @@ pub(crate) mod device {
         sampler: &'a ProtocolObject<dyn MTLSamplerState>,
         dummy_tex: &'a ProtocolObject<dyn MTLTexture>,
         tex_slots: [&'a ProtocolObject<dyn MTLTexture>; 6],
-        blur_scratch: Option<&'a ProtocolObject<dyn MTLTexture>>,
-        blur_extent: [u32; 2],
+        blur_scratch: Option<(&'a ProtocolObject<dyn MTLTexture>, [u32; 2])>,
         stroke_direct: Option<&'a ProtocolObject<dyn MTLRenderPipelineState>>,
         stroke_cov: Option<&'a ProtocolObject<dyn MTLRenderPipelineState>>,
         has_stroke_grad: bool,
@@ -2186,13 +2187,9 @@ pub(crate) mod device {
                 self.cur_pipe = Some(stroke_direct.retain());
                 return Ok(());
             }
-            let scratch_extent = if self.ctx.blur_scratch.is_some() {
-                self.ctx.blur_extent
-            } else {
-                [0; 2]
-            };
+            let scratch_extent = self.ctx.blur_scratch.map_or([0; 2], |(_, ext)| ext);
             let win = validate_stroke_window(stroke.window, self.root_extent(), scratch_extent)?;
-            let Some(blur_scratch) = self.ctx.blur_scratch else {
+            let Some((blur_scratch, _)) = self.ctx.blur_scratch else {
                 return Err(FfiError::InvalidDimensions {
                     width: win.width,
                     height: win.height,
@@ -3440,13 +3437,14 @@ pub(crate) mod device {
         }
 
         fn ensure_blur(&mut self, need: [u32; 2]) -> Result<(), FfiError> {
-            if self.blur.0[0] >= need[0] && self.blur.0[1] >= need[1] && self.blur.1.is_some() {
+            let have = if self.blur.1.is_some() {
+                self.blur.0
+            } else {
+                [0; 2]
+            };
+            let Some([w, h]) = grow_stroke_scratch_extent(have, need) else {
                 return Ok(());
-            }
-            let [w, h] = [
-                need[0].max(64).next_multiple_of(64),
-                need[1].max(64).next_multiple_of(64),
-            ];
+            };
             let tex = make_tex(&self.shared.device, w, h, MTLPixelFormat::RGBA16Float, true)?;
             if let Some(old) = core::mem::replace(&mut self.blur, ([w, h], Some(tex))).1 {
                 self.retire(old);
@@ -4026,22 +4024,9 @@ pub(crate) mod device {
                 self.fx_pools[k].reset_frame();
             }
 
-            let mut has_stroke = false;
-            let mut scratch_need: Option<[u32; 2]> = None;
-            for c in stream.commands() {
-                if let GpuCommand::DrawStroke(s) = c {
-                    has_stroke = true;
-                    if s.union {
-                        let e = stroke_window_extent(s.window);
-                        if e[0] > 0 && e[1] > 0 {
-                            scratch_need = Some(match scratch_need {
-                                Some(a) => [a[0].max(e[0]), a[1].max(e[1])],
-                                None => e,
-                            });
-                        }
-                    }
-                }
-            }
+            let stroke_req = scan_stroke_requirements(stream);
+            let (has_stroke, scratch_need) =
+                (stroke_req.has_stroke, stroke_req.union_scratch_extent);
             if let Some(need) = scratch_need {
                 self.ensure_blur(need)?;
             }
@@ -4252,8 +4237,7 @@ pub(crate) mod device {
                 sampler: &self.sampler,
                 dummy_tex: &self.dummy_tex,
                 tex_slots,
-                blur_scratch: self.blur.1.as_deref(),
-                blur_extent: self.blur.0,
+                blur_scratch: self.blur.1.as_deref().map(|t| (t, self.blur.0)),
                 stroke_direct: stroke_direct.as_deref(),
                 stroke_cov: stroke_cov.as_deref(),
                 has_stroke_grad,
@@ -4842,7 +4826,7 @@ pub(crate) mod device {
                 self.target = None;
                 self.grown_from = None;
                 self.glyph_atlas = None;
-                self.blur.1 = None;
+                self.blur = ([0; 2], None);
                 self.post.output = None;
                 for t in &mut self.post.bloom {
                     *t = None;
