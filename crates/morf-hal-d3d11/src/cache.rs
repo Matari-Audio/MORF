@@ -364,6 +364,123 @@ pub const fn is_device_lost_hr(hr: i32) -> bool {
     )
 }
 
+/// Canonical [`morf_hal_core::resilience::AdapterProbeInfo`] for D3D11 WARP (`0x1414:0x008c`),
+/// matching `SharedD3d11::select_and_create`.
+#[must_use]
+pub fn warp_probe_info() -> morf_hal_core::resilience::AdapterProbeInfo {
+    use morf_hal_core::resilience::{AdapterProbeInfo, DriverFingerprint};
+    AdapterProbeInfo {
+        backend: "d3d11",
+        has_hw_adapter: true,
+        fingerprint: DriverFingerprint {
+            backend: String::from("d3d11"),
+            vendor_id: 0x1414,
+            device_id: 0x008c,
+            driver_version: String::from("WARP (Microsoft Basic Render Driver (WARP))"),
+        },
+    }
+}
+
+/// Pure DXGI adapter selection for `probe_driver_fingerprint()`, mirroring
+/// `SharedD3d11::select_and_create` (`MORF_FORCE_WARP`, `MORF_ALLOW_WARP`, `MORF_ALLOW_SOFTWARE_GPU`).
+#[must_use]
+pub fn select_d3d11_probe_fingerprint(
+    infos: &[morf_hal_core::AdapterInfo],
+    versions: &[String],
+    force_warp: bool,
+    allow_warp: bool,
+) -> morf_hal_core::resilience::AdapterProbeInfo {
+    use morf_hal_core::resilience::{AdapterProbeInfo, DriverFingerprint};
+    use morf_hal_core::{AdapterFilter, HardwareSelection};
+    if force_warp {
+        return warp_probe_info();
+    }
+    let filter = AdapterFilter::default();
+    match filter.select_hardware(infos) {
+        HardwareSelection::Hardware(a) => {
+            let idx = infos.iter().position(|i| core::ptr::eq(i, a)).unwrap_or(0);
+            let ver = versions.get(idx).cloned().unwrap_or_default();
+            let driver_version = if ver.is_empty() {
+                a.name.clone()
+            } else {
+                format!("{ver} ({})", a.name)
+            };
+            AdapterProbeInfo {
+                backend: "d3d11",
+                has_hw_adapter: true,
+                fingerprint: DriverFingerprint {
+                    backend: String::from("d3d11"),
+                    vendor_id: a.vendor_id,
+                    device_id: a.device_id,
+                    driver_version,
+                },
+            }
+        }
+        HardwareSelection::FallbackToCpu { .. } if allow_warp => warp_probe_info(),
+        HardwareSelection::FallbackToCpu { .. } => AdapterProbeInfo::no_hardware("d3d11"),
+    }
+}
+
+/// Process-local weak singleton slot that serializes cold-start creation and defers dropping any
+/// retired/unusable `Arc<T>` until after the slot mutex is released.
+///
+/// Holding the slot lock across `create()` prevents concurrent multi-instance startup from
+/// creating duplicate `ID3D11Device` instances and racing teardown, while deferring the drop of a
+/// retired device-lost `Arc<T>` guarantees `T::drop` (which acquires `DXGI_LIFECYCLE_LOCK`) can
+/// never invert lock order or deadlock against `acquire_or_create`.
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "d3d11-ffi")),
+    allow(dead_code)
+)]
+pub(crate) struct SharedSingletonSlot<T, K> {
+    inner: std::sync::Mutex<Option<(K, std::sync::Weak<T>)>>,
+}
+
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "d3d11-ffi")),
+    allow(dead_code)
+)]
+impl<T, K: PartialEq> SharedSingletonSlot<T, K> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn acquire_or_create<E>(
+        &self,
+        key: K,
+        is_usable: impl Fn(&T) -> bool,
+        create: impl FnOnce() -> Result<T, E>,
+    ) -> Result<std::sync::Arc<T>, E> {
+        // Declared BEFORE locking `self.inner` so any unusable upgraded `Arc<T>` drops strictly
+        // AFTER `guard` is released (including on early error return from `create`).
+        let mut retired: Option<std::sync::Arc<T>> = None;
+        let result = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((slot_key, weak)) = guard.as_ref()
+                && *slot_key == key
+                && let Some(arc) = weak.upgrade()
+            {
+                if is_usable(&arc) {
+                    return Ok(arc);
+                }
+                retired = Some(arc);
+            }
+            match create() {
+                Ok(value) => {
+                    let created = std::sync::Arc::new(value);
+                    *guard = Some((key, std::sync::Arc::downgrade(&created)));
+                    Ok(created)
+                }
+                Err(err) => Err(err),
+            }
+        };
+        drop(retired);
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +659,242 @@ mod tests {
         assert_eq!(format_umd_driver_version(0), "");
         let packed = (31i64 << 48) | (101i64 << 16) | 2125i64;
         assert_eq!(format_umd_driver_version(packed), "31.0.101.2125");
+    }
+
+    #[test]
+    fn select_d3d11_probe_fingerprint_honors_force_warp_and_allow_warp() {
+        use morf_hal_core::{AdapterInfo, DeviceType};
+
+        let hw = AdapterInfo {
+            name: String::from("NVIDIA GeForce RTX 4080"),
+            driver_name: String::from("D3D11"),
+            device_type: DeviceType::DiscreteGpu,
+            vendor_id: 0x10DE,
+            device_id: 0x2704,
+            vram_bytes: 16 << 30,
+        };
+        let sw = AdapterInfo {
+            name: String::from("Microsoft Basic Render Driver"),
+            driver_name: String::from("D3D11"),
+            device_type: DeviceType::Cpu,
+            vendor_id: 0x1414,
+            device_id: 0x008C,
+            vram_bytes: 0,
+        };
+
+        // MORF_FORCE_WARP=1 always yields WARP even when discrete hardware exists.
+        let forced = select_d3d11_probe_fingerprint(
+            core::slice::from_ref(&hw),
+            &[String::from("31.0.15.5599")],
+            true,
+            false,
+        );
+        assert!(forced.has_hw_adapter);
+        assert_eq!(forced.fingerprint.vendor_id, 0x1414);
+        assert_eq!(forced.fingerprint.device_id, 0x008C);
+        assert_eq!(
+            forced.fingerprint.driver_version,
+            "WARP (Microsoft Basic Render Driver (WARP))"
+        );
+
+        // Hardware present without force_warp selects real hardware adapter + UMD version.
+        let picked_hw = select_d3d11_probe_fingerprint(
+            &[sw.clone(), hw],
+            &[String::new(), String::from("31.0.15.5599")],
+            false,
+            true,
+        );
+        assert!(picked_hw.has_hw_adapter);
+        assert_eq!(picked_hw.fingerprint.vendor_id, 0x10DE);
+        assert_eq!(picked_hw.fingerprint.device_id, 0x2704);
+        assert_eq!(
+            picked_hw.fingerprint.driver_version,
+            "31.0.15.5599 (NVIDIA GeForce RTX 4080)"
+        );
+
+        // Software-only host with MORF_ALLOW_WARP / MORF_ALLOW_SOFTWARE_GPU selects WARP (has_hw_adapter=true).
+        let allowed_sw = select_d3d11_probe_fingerprint(
+            core::slice::from_ref(&sw),
+            &[String::new()],
+            false,
+            true,
+        );
+        assert!(allowed_sw.has_hw_adapter);
+        assert_eq!(allowed_sw.fingerprint.vendor_id, 0x1414);
+        assert_eq!(allowed_sw.fingerprint.device_id, 0x008C);
+
+        // Software-only host without allow_warp reports no hardware adapter.
+        let denied_sw = select_d3d11_probe_fingerprint(&[sw], &[String::new()], false, false);
+        assert!(!denied_sw.has_hw_adapter);
+        assert_eq!(denied_sw.fingerprint.vendor_id, 0);
+        assert_eq!(denied_sw.fingerprint.device_id, 0);
+    }
+
+    #[test]
+    fn shared_singleton_slot_serializes_concurrent_cold_start_and_defers_lost_drop() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        struct FakeDevice {
+            id: usize,
+            lost: AtomicBool,
+            lifecycle_lock: Arc<Mutex<()>>,
+            active_lifecycle_ops: Arc<AtomicUsize>,
+            drop_count: Arc<AtomicUsize>,
+            assert_slot_unlocked: Arc<dyn Fn() + Send + Sync>,
+        }
+
+        impl Drop for FakeDevice {
+            fn drop(&mut self) {
+                (self.assert_slot_unlocked)();
+                let _guard = self
+                    .lifecycle_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let prev = self.active_lifecycle_ops.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(prev, 0, "Drop must never overlap create/teardown");
+                thread::sleep(Duration::from_millis(5));
+                self.drop_count.fetch_add(1, Ordering::SeqCst);
+                self.active_lifecycle_ops.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let slot = Arc::new(SharedSingletonSlot::<FakeDevice, (bool, u32)>::new());
+        let slot_for_drop = Arc::downgrade(&slot);
+        let assert_slot_unlocked: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(s) = slot_for_drop.upgrade() {
+                assert!(
+                    s.inner.try_lock().is_ok(),
+                    "SharedSingletonSlot mutex must NOT be held while dropping retired device"
+                );
+            }
+        });
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+        let active_lifecycle_ops = Arc::new(AtomicUsize::new(0));
+        let create_count = Arc::new(AtomicUsize::new(0));
+        let drop_count = Arc::new(AtomicUsize::new(0));
+
+        // 1. 8 concurrent threads race cold-start acquisition (mirroring Windows Layer 4 harness).
+        //    Exactly ONE device must be created and shared by all 8 threads.
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let slot = Arc::clone(&slot);
+                let lifecycle_lock = Arc::clone(&lifecycle_lock);
+                let active_lifecycle_ops = Arc::clone(&active_lifecycle_ops);
+                let create_count = Arc::clone(&create_count);
+                let drop_count = Arc::clone(&drop_count);
+                let assert_slot_unlocked = Arc::clone(&assert_slot_unlocked);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    slot.acquire_or_create(
+                        (true, 1),
+                        |d| !d.lost.load(Ordering::Acquire),
+                        || -> Result<FakeDevice, ()> {
+                            let _guard = lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let prev = active_lifecycle_ops.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(prev, 0, "create must never overlap another lifecycle op");
+                            thread::sleep(Duration::from_millis(15));
+                            let id = create_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            active_lifecycle_ops.fetch_sub(1, Ordering::SeqCst);
+                            Ok(FakeDevice {
+                                id,
+                                lost: AtomicBool::new(false),
+                                lifecycle_lock: Arc::clone(&lifecycle_lock),
+                                active_lifecycle_ops: Arc::clone(&active_lifecycle_ops),
+                                drop_count: Arc::clone(&drop_count),
+                                assert_slot_unlocked: Arc::clone(&assert_slot_unlocked),
+                            })
+                        },
+                    )
+                    .expect("cold-start acquire")
+                })
+            })
+            .collect();
+
+        let devices: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("worker join"))
+            .collect();
+        assert_eq!(
+            create_count.load(Ordering::SeqCst),
+            1,
+            "8 concurrent cold-start callers must share a single created device"
+        );
+        for d in &devices[1..] {
+            assert!(Arc::ptr_eq(&devices[0], d));
+            assert_eq!(d.id, 1);
+        }
+
+        // 2. Mark device #1 lost and have `is_usable` drop the last external `Arc` so the slot's
+        //    upgraded `Arc` becomes the final strong reference. Its `Drop` MUST run AFTER the
+        //    slot mutex is released (proven by `try_lock().is_ok()` inside `Drop`) and serialized
+        //    against `create` via `lifecycle_lock` (zero overlap, zero deadlock).
+        devices[0].lost.store(true, Ordering::Release);
+        let external_holder = Mutex::new(Some(devices));
+        let dev2 = slot
+            .acquire_or_create(
+                (true, 1),
+                |d| {
+                    // Release all external strong refs while the slot holds its upgraded `Arc`.
+                    drop(
+                        external_holder
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take(),
+                    );
+                    !d.lost.load(Ordering::Acquire)
+                },
+                || -> Result<FakeDevice, ()> {
+                    let _guard = lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev = active_lifecycle_ops.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(prev, 0, "replacement create must not overlap Drop");
+                    let id = create_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    active_lifecycle_ops.fetch_sub(1, Ordering::SeqCst);
+                    Ok(FakeDevice {
+                        id,
+                        lost: AtomicBool::new(false),
+                        lifecycle_lock: Arc::clone(&lifecycle_lock),
+                        active_lifecycle_ops: Arc::clone(&active_lifecycle_ops),
+                        drop_count: Arc::clone(&drop_count),
+                        assert_slot_unlocked: Arc::clone(&assert_slot_unlocked),
+                    })
+                },
+            )
+            .expect("replace lost device");
+        assert_eq!(dev2.id, 2);
+        assert_eq!(create_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            drop_count.load(Ordering::SeqCst),
+            1,
+            "retired device #1 must have dropped right after slot unlock"
+        );
+
+        // 3. Key change creates a distinct device without reusing dev2.
+        let dev3 = slot
+            .acquire_or_create(
+                (false, 1),
+                |d| !d.lost.load(Ordering::Acquire),
+                || -> Result<FakeDevice, ()> {
+                    let _guard = lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let id = create_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(FakeDevice {
+                        id,
+                        lost: AtomicBool::new(false),
+                        lifecycle_lock: Arc::clone(&lifecycle_lock),
+                        active_lifecycle_ops: Arc::clone(&active_lifecycle_ops),
+                        drop_count: Arc::clone(&drop_count),
+                        assert_slot_unlocked: Arc::clone(&assert_slot_unlocked),
+                    })
+                },
+            )
+            .expect("key change acquire");
+        assert_eq!(dev3.id, 3);
+        drop(dev2);
+        drop(dev3);
+        assert_eq!(drop_count.load(Ordering::SeqCst), 3);
     }
 }

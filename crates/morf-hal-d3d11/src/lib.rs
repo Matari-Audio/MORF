@@ -57,3 +57,16 @@ pub use cache::*;
 pub use device::D3d11Device;
 #[cfg(feature = "d3d11-ffi")]
 pub use executor::*;
+
+/// Lightweight D3D11/DXGI hardware adapter fingerprint probe (`DXGI_ADAPTER_DESC1` on Windows).
+#[must_use]
+pub fn probe_driver_fingerprint() -> morf_hal_core::resilience::AdapterProbeInfo {
+    #[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
+    {
+        shared::SharedD3d11::probe_d3d11_driver_fingerprint()
+    }
+    #[cfg(not(all(target_os = "windows", feature = "d3d11-ffi")))]
+    {
+        morf_hal_core::resilience::AdapterProbeInfo::no_hardware("d3d11")
+    }
+}

@@ -11,6 +11,9 @@
 
 use super::*;
 use crate::atlas::{AtlasFormat, AtlasTextureId};
+use crate::resilience::{
+    AdapterProbeInfo, DriverFingerprint, GpuErrorClass, classify_vulkan_result,
+};
 use crate::{AdapterFilter, AdapterInfo, DeviceType, HardwareSelection};
 
 pub use ash;
@@ -27,10 +30,14 @@ pub mod scene3d;
 
 use core::ffi::{CStr, c_char, c_void};
 use core::ptr::{self, null_mut};
+use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 pub const VK_SUCCESS: i32 = vk::Result::SUCCESS.as_raw();
 pub const VK_INCOMPLETE: i32 = vk::Result::INCOMPLETE.as_raw();
 pub const VK_SUBOPTIMAL_KHR: i32 = vk::Result::SUBOPTIMAL_KHR.as_raw();
+pub const VK_ERROR_OUT_OF_HOST_MEMORY: i32 = vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw();
+pub const VK_ERROR_OUT_OF_DEVICE_MEMORY: i32 = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw();
 pub const VK_ERROR_OUT_OF_DATE_KHR: i32 = vk::Result::ERROR_OUT_OF_DATE_KHR.as_raw();
 pub const VK_ERROR_SURFACE_LOST_KHR: i32 = vk::Result::ERROR_SURFACE_LOST_KHR.as_raw();
 pub const VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: i32 =
@@ -39,25 +46,126 @@ pub const VK_ERROR_DEVICE_LOST: i32 = vk::Result::ERROR_DEVICE_LOST.as_raw();
 pub const VK_API_VERSION_1_1: u32 = vk::API_VERSION_1_1;
 pub const VK_API_VERSION_1_3: u32 = vk::API_VERSION_1_3;
 
+// Pin core classification constants to the exact Vulkan C ABI (`ash::vk::Result`) at compile time.
+const _: () = {
+    assert!(matches!(
+        classify_vulkan_result(VK_ERROR_OUT_OF_DATE_KHR),
+        GpuErrorClass::SwapchainOutOfDate
+    ));
+    assert!(matches!(
+        classify_vulkan_result(VK_SUBOPTIMAL_KHR),
+        GpuErrorClass::SwapchainOutOfDate
+    ));
+    assert!(matches!(
+        classify_vulkan_result(VK_ERROR_SURFACE_LOST_KHR),
+        GpuErrorClass::SurfaceLost
+    ));
+    assert!(matches!(
+        classify_vulkan_result(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR),
+        GpuErrorClass::SurfaceLost
+    ));
+    assert!(matches!(
+        classify_vulkan_result(VK_ERROR_OUT_OF_HOST_MEMORY),
+        GpuErrorClass::OutOfMemory
+    ));
+    assert!(matches!(
+        classify_vulkan_result(VK_ERROR_OUT_OF_DEVICE_MEMORY),
+        GpuErrorClass::OutOfMemory
+    ));
+    assert!(matches!(
+        classify_vulkan_result(VK_ERROR_DEVICE_LOST),
+        GpuErrorClass::DeviceLost
+    ));
+};
+
 /// Returns `true` when `result` is a recoverable WSI surface error rather than a lost logical device.
 #[inline]
 #[must_use]
 pub const fn is_recoverable_surface_error(result: i32) -> bool {
     matches!(
-        result,
-        VK_ERROR_SURFACE_LOST_KHR | VK_ERROR_OUT_OF_DATE_KHR | VK_ERROR_NATIVE_WINDOW_IN_USE_KHR
+        classify_vulkan_result(result),
+        GpuErrorClass::SwapchainOutOfDate | GpuErrorClass::SurfaceLost
     )
 }
 
+/// Classifies a Vulkan [`FfiError`] into a structured [`GpuErrorClass`].
+#[inline]
+#[must_use]
+pub fn classify_vulkan_error(err: &FfiError) -> GpuErrorClass {
+    err.classify()
+}
+
 /// Returns `true` when `err` represents a fatal Vulkan device error that requires tearing down [`VulkanDevice`].
-/// Recoverable WSI surface errors (`VK_ERROR_SURFACE_LOST_KHR`, `VK_ERROR_OUT_OF_DATE_KHR`) return `false`.
+/// Recoverable WSI surface errors (`SwapchainOutOfDate`, `SurfaceLost`) and bounded `OutOfMemory` return `false`.
 #[inline]
 #[must_use]
 pub const fn is_fatal_vulkan_error(err: &FfiError) -> bool {
     match *err {
-        FfiError::Vulkan { result, .. } => !is_recoverable_surface_error(result),
+        FfiError::Vulkan { result, .. } => {
+            matches!(classify_vulkan_result(result), GpuErrorClass::DeviceLost)
+        }
         _ => false,
     }
+}
+
+/// RAII guard armed immediately after `vkAcquireNextImageKHR` succeeds.
+///
+/// Dropping an armed guard (via any early `?` error or unwind between `vkAcquireNextImageKHR`
+/// and `vkQueueSubmit` taking ownership of the acquire semaphore) latches `aborted = true` so
+/// the device marks the swapchain dirty and invalidates frame ages before the next acquire.
+#[must_use = "dropping an armed AcquiredImageGuard marks the swapchain dirty"]
+#[derive(Debug)]
+pub struct AcquiredImageGuard {
+    image_index: u32,
+    armed: bool,
+    aborted: Arc<AtomicBool>,
+}
+
+impl AcquiredImageGuard {
+    /// Arms a new guard for acquired swapchain image `image_index`.
+    pub fn arm(image_index: u32, aborted: Arc<AtomicBool>) -> Self {
+        Self {
+            image_index,
+            armed: true,
+            aborted,
+        }
+    }
+
+    /// Disarms the guard once `vkQueueSubmit` has successfully taken ownership of the acquire semaphore.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Returns `true` while the guard will trigger swapchain invalidation on drop.
+    #[must_use]
+    pub const fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Acquired swapchain image index tracked by this guard.
+    #[must_use]
+    pub const fn image_index(&self) -> u32 {
+        self.image_index
+    }
+}
+
+impl Drop for AcquiredImageGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.aborted.store(true, AtomicOrdering::Release);
+        }
+    }
+}
+
+/// Executes `body` under an armed [`AcquiredImageGuard`], returning `body`'s result.
+/// Any early `Err` or unwind before `body` calls `guard.disarm()` leaves `aborted` latched `true`.
+pub fn run_acquired_frame_boundary<T>(
+    aborted: &Arc<AtomicBool>,
+    image_index: u32,
+    body: impl FnOnce(&mut AcquiredImageGuard) -> Result<T, FfiError>,
+) -> Result<T, FfiError> {
+    let mut guard = AcquiredImageGuard::arm(image_index, Arc::clone(aborted));
+    body(&mut guard)
 }
 
 /// Returns the `pWaitDstStageMask` used for the swapchain acquire semaphore in `vkQueueSubmit`.
@@ -758,6 +866,9 @@ pub struct VulkanDevice {
     wayland: Option<ash::khr::wayland_surface::Instance>,
     sc: Option<ash::khr::swapchain::Device>,
     swapchain: Option<Swapchain>,
+    /// Atomic abort latch set by [`AcquiredImageGuard::drop`] whenever a post-acquire step errors
+    /// or unwinds before `vkQueueSubmit` takes ownership of the acquire semaphore.
+    acquire_aborted: Arc<AtomicBool>,
     /// Timestamp query pool, two per slot (null when the queue cannot time); ns per tick; valid-bit mask;
     /// `(frame, GPU ns)` of the newest finished frame.
     timer: (vk::QueryPool, f64, u64, Option<(u64, u64)>),
@@ -895,6 +1006,101 @@ fn create_graphics_pipeline_raw(
     Ok(pipes[0])
 }
 
+/// Lightweight Vulkan hardware adapter fingerprint probe using a temporary `VkInstance` and
+/// `vkGetPhysicalDeviceProperties` (no logical device, queues, or VRAM allocations).
+#[must_use]
+pub fn probe_driver_fingerprint() -> AdapterProbeInfo {
+    // SAFETY: dynamically loads `libvulkan.so.1` via `libloading`; zero link-time `DT_NEEDED`.
+    let Ok(entry) = (unsafe { ash::Entry::load() }) else {
+        return AdapterProbeInfo::no_hardware("vulkan");
+    };
+    let app = vk::ApplicationInfo::default()
+        .application_name(c"MORF")
+        .application_version(1)
+        .engine_name(c"MORF")
+        .engine_version(1)
+        .api_version(vk::API_VERSION_1_1);
+    let ici = vk::InstanceCreateInfo::default().application_info(&app);
+    // SAFETY: `app` outlives `create_instance`; instance is destroyed before returning.
+    let Ok(instance) = (unsafe { entry.create_instance(&ici, None) }) else {
+        return AdapterProbeInfo::no_hardware("vulkan");
+    };
+    // SAFETY: `instance` is live.
+    let pds = unsafe { instance.enumerate_physical_devices() }.unwrap_or_default();
+    let mut infos = Vec::with_capacity(pds.len());
+    for pd in pds {
+        // SAFETY: `pd` belongs to `instance`.
+        let (props, mem) = unsafe {
+            (
+                instance.get_physical_device_properties(pd),
+                instance.get_physical_device_memory_properties(pd),
+            )
+        };
+        if props.api_version < vk::API_VERSION_1_1 {
+            continue;
+        }
+        let name = props
+            .device_name_as_c_str()
+            .map_or_else(|_| String::new(), |c| c.to_string_lossy().into_owned());
+        let heaps = mem
+            .memory_heaps
+            .get(..mem.memory_heap_count as usize)
+            .unwrap_or(&[]);
+        let device_type = match props.device_type {
+            vk::PhysicalDeviceType::INTEGRATED_GPU => DeviceType::IntegratedGpu,
+            vk::PhysicalDeviceType::DISCRETE_GPU => DeviceType::DiscreteGpu,
+            vk::PhysicalDeviceType::VIRTUAL_GPU => DeviceType::VirtualGpu,
+            vk::PhysicalDeviceType::CPU => DeviceType::Cpu,
+            _ => DeviceType::Other,
+        };
+        let vram_bytes = heaps
+            .iter()
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size)
+            .max()
+            .unwrap_or(0);
+        infos.push(AdapterInfo {
+            name,
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            device_type,
+            driver_name: format_vk_driver_version(props.vendor_id, props.driver_version),
+            vram_bytes,
+        });
+    }
+    // SAFETY: no logical devices or surfaces were created on `instance`.
+    unsafe { instance.destroy_instance(None) };
+    let filter = AdapterFilter::default();
+    let allow_sw =
+        std::env::var_os("MORF_ALLOW_SOFTWARE_GPU").is_some_and(|v| !v.is_empty() && v != "0");
+    let chosen = match filter.select_hardware(&infos) {
+        HardwareSelection::Hardware(a) => Some(a),
+        HardwareSelection::FallbackToCpu {
+            reason: crate::FallbackReason::OnlySoftwareAdapters,
+            ..
+        } if allow_sw => infos.first(),
+        HardwareSelection::FallbackToCpu { .. } => None,
+    };
+    let Some(a) = chosen else {
+        return AdapterProbeInfo::no_hardware("vulkan");
+    };
+    let driver_version = if a.driver_name.is_empty() {
+        a.name.clone()
+    } else {
+        format!("{} ({})", a.driver_name, a.name)
+    };
+    AdapterProbeInfo {
+        backend: "vulkan",
+        has_hw_adapter: true,
+        fingerprint: DriverFingerprint {
+            backend: String::from("vulkan"),
+            vendor_id: a.vendor_id,
+            device_id: a.device_id,
+            driver_version,
+        },
+    }
+}
+
 impl VulkanDevice {
     /// Loads Vulkan dynamically via `ash::Entry::load()`, picks the adapter `filter` selects among
     /// Vulkan 1.1+ devices, and builds the queue, command buffer, fence, and pipelines. WSI extensions
@@ -1028,6 +1234,7 @@ impl VulkanDevice {
             wayland,
             sc: None,
             swapchain: None,
+            acquire_aborted: Arc::new(AtomicBool::new(false)),
             timer: (vk::QueryPool::null(), 0.0, 0, None),
             compute_cap: crate::ComputeCapability::unsupported(),
             compute: None,
@@ -3236,9 +3443,6 @@ impl VulkanDevice {
             let d = self.dev()?.clone();
             self.fx_pools[k].reset_frame(&d)?;
         }
-        let mut pipelines = core::mem::take(&mut self.frame_pipes);
-        let mut blend_pipes = core::mem::take(&mut self.frame_blend_pipes);
-        let mut eff_pipes = core::mem::take(&mut self.frame_effect_pipes);
         let frame_spec = core::mem::take(&mut self.frame_spec);
         let has_clip = (frame_spec & 2) != 0;
         let quad_spec = u32::from(ldr) | (frame_spec & 2);
@@ -3253,19 +3457,43 @@ impl VulkanDevice {
             bloom,
             has_fx,
         )?;
-        self.prepare_frame_pipes(
-            first,
-            (format, ldr, has_clip),
-            stream,
-            shaders,
-            &mut pipelines,
-            &mut blend_pipes,
-        )?;
-        self.effect_pipes(fx_desc.effect_shaders, &mut eff_pipes)?;
-        let bindings = self.update_descriptors(set, ssbo, false)?;
-        if blur_need.is_some() || self.glyph_bake.is_some() {
-            self.update_descriptors(coverage_set, ssbo, true)?;
-        }
+        let mut pipelines = core::mem::take(&mut self.frame_pipes);
+        let mut blend_pipes = core::mem::take(&mut self.frame_blend_pipes);
+        let mut eff_pipes = core::mem::take(&mut self.frame_effect_pipes);
+        let prep_res = (|| -> Result<VulkanBindings, FfiError> {
+            self.prepare_frame_pipes(
+                first,
+                (format, ldr, has_clip),
+                stream,
+                shaders,
+                &mut pipelines,
+                &mut blend_pipes,
+            )?;
+            self.effect_pipes(fx_desc.effect_shaders, &mut eff_pipes)?;
+            let bindings = self.update_descriptors(set, ssbo, false)?;
+            if blur_need.is_some() || self.glyph_bake.is_some() {
+                self.update_descriptors(coverage_set, ssbo, true)?;
+            }
+            if config.is_some() && changed {
+                // Prepare offscreen post targets and descriptor sets BEFORE acquiring a swapchain
+                // image so fallible post-chain allocations or descriptor writes never leak an acquire.
+                self.ensure_post(viewport, bloom)?;
+                if self.slots[k].post_generation != self.post.generation {
+                    self.write_post_sets(&post)?;
+                    self.slots[k].post_generation = self.post.generation;
+                }
+            }
+            Ok(bindings)
+        })();
+        let bindings = match prep_res {
+            Ok(b) => b,
+            Err(e) => {
+                self.frame_pipes = pipelines;
+                self.frame_blend_pipes = blend_pipes;
+                self.frame_effect_pipes = eff_pipes;
+                return Err(e);
+            }
+        };
         let styles_info = vk::DescriptorBufferInfo::default()
             .buffer(self.device_ring.buffer)
             .offset(ssbo[1].0 as u64)
@@ -3275,15 +3503,22 @@ impl VulkanDevice {
             .iter()
             .find(|(a, _)| a.id == AtlasTextureId::COLOR_RAMP)
             .map_or(self.dummies[1].view, |(_, img)| img.view);
-        let mut out = match config {
-            Some(_) if changed => Some(self.begin_present(viewport, k, bloom, ldr)?),
-            _ => None,
+        let present_res = match config {
+            Some(_) if changed => self
+                .begin_present(viewport, k, bloom, ldr)
+                .map(|(o, g)| (Some(o), g)),
+            _ => Ok((None, None)),
         };
-        // The present passes read the target through the post sets.
-        if out.is_some() && self.slots[k].post_generation != self.post.generation {
-            self.write_post_sets(&post)?;
-            self.slots[k].post_generation = self.post.generation;
-        }
+        let (mut out, mut acquire_guard) = match present_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.reconcile_aborted_acquire();
+                self.frame_pipes = pipelines;
+                self.frame_blend_pipes = blend_pipes;
+                self.frame_effect_pipes = eff_pipes;
+                return Err(e);
+            }
+        };
         let mut copy_tiles: &[[u32; 4]] = &[];
         let mut copy_tiles_buf = [[0u32; 4]; 16];
         let damage_tiles_len = core::mem::take(&mut self.damage_tiles_len);
@@ -3712,12 +3947,6 @@ impl VulkanDevice {
             self.retire(old);
         }
         match (out, &stats) {
-            // An acquired image that was never submitted: rebuild (fresh semaphores) before the next frame.
-            (Some(PresentOut { swap: Some(_), .. }), Err(_)) => {
-                if let Some(s) = self.swapchain.as_mut() {
-                    s.dirty = true;
-                }
-            }
             (
                 Some(PresentOut {
                     swap: Some(index),
@@ -3725,11 +3954,86 @@ impl VulkanDevice {
                     ..
                 }),
                 Ok(_),
-            ) => self.queue_present(index, sems[1])?,
-            (Some(_), Ok(_)) => self.post.presented = true,
-            _ => {}
+            ) => {
+                // `vkQueueSubmit` succeeded and took ownership of the acquire semaphore.
+                if let Some(guard) = acquire_guard.as_mut() {
+                    guard.disarm();
+                }
+                drop(acquire_guard);
+                if let Err(e) = self.queue_present(index, sems[1]) {
+                    if let Some(s) = self.swapchain.as_mut() {
+                        s.dirty = true;
+                    }
+                    self.ages.invalidate();
+                    return Err(e);
+                }
+            }
+            (Some(_), Ok(_)) => {
+                if let Some(guard) = acquire_guard.as_mut() {
+                    guard.disarm();
+                }
+                drop(acquire_guard);
+                self.post.presented = true;
+            }
+            // Any error before queue submission leaves `acquire_guard` armed; dropping it sets
+            // `acquire_aborted` and `reconcile_aborted_acquire()` dirties the swapchain + ages.
+            _ => {
+                drop(acquire_guard);
+                self.reconcile_aborted_acquire();
+            }
         }
         stats
+    }
+
+    /// Reconciles any aborted post-acquire frame latched by [`AcquiredImageGuard::drop`].
+    fn reconcile_aborted_acquire(&mut self) {
+        if self.acquire_aborted.swap(false, AtomicOrdering::AcqRel) {
+            if let Some(s) = self.swapchain.as_mut() {
+                s.dirty = true;
+            }
+            self.ages.invalidate();
+        }
+    }
+
+    /// Marks the swapchain dirty so the next frame rebuilds it cleanly without retiring the device.
+    pub fn invalidate_swapchain(&mut self) {
+        if let Some(s) = self.swapchain.as_mut() {
+            s.dirty = true;
+        }
+        self.ages.invalidate();
+    }
+
+    /// Evicts transient post-chain, blur-scratch, and layer-pool allocations under memory pressure
+    /// (`VK_ERROR_OUT_OF_HOST_MEMORY` / `VK_ERROR_OUT_OF_DEVICE_MEMORY`) for bounded OOM recovery.
+    pub fn shrink_caches_for_oom(&mut self) {
+        let _ = self.finish();
+        for img in core::mem::take(&mut self.post.bloom)
+            .into_iter()
+            .chain([core::mem::take(&mut self.post.output)])
+        {
+            if !img.image.is_null() {
+                self.retire(img);
+            }
+        }
+        self.post.extent = [0; 2];
+        self.post.cap = [0; 2];
+        self.post.presented = false;
+        self.post.generation = self.post.generation.wrapping_add(1);
+        let blur_img = core::mem::take(&mut self.blur.1);
+        self.blur.0 = [0; 2];
+        if !blur_img.image.is_null() {
+            self.retire(blur_img);
+        }
+        if let Some((_, old)) = self.grown_from.take() {
+            self.retire(old);
+        }
+        if let Ok(d) = self.dev().cloned() {
+            for i in 0..self.fx_pools.len() {
+                let mut pool = core::mem::take(&mut self.fx_pools[i]);
+                pool.destroy(&d, |img| self.destroy_image(&d, img));
+            }
+        }
+        self.ages.invalidate();
     }
 
     /// (Re)creates the offscreen output for `extent` (using 256 px size-class capacity when `!bloom` so
@@ -4147,8 +4451,11 @@ impl VulkanDevice {
         );
     }
 
-    /// Picks this frame's present destination: an acquired swapchain image, else the offscreen output.
+    /// Picks this frame's present destination: an acquired swapchain image (paired with an armed
+    /// [`AcquiredImageGuard`]), else the offscreen output.
     /// Direct LDR frames present via `vkCmdCopyImage` (`record_copy`) and never compile a present pipeline.
+    /// Fallible present pipelines are prepared BEFORE `vkAcquireNextImageKHR` so pipeline compilation
+    /// errors never leak an acquired swapchain image.
     /// Recoverable WSI errors (`VK_ERROR_SURFACE_LOST_KHR`, `VK_ERROR_OUT_OF_DATE_KHR`) recreate `VkSurfaceKHR`
     /// and the swapchain (or render offscreen for this frame) without killing [`VulkanDevice`].
     fn begin_present(
@@ -4157,7 +4464,8 @@ impl VulkanDevice {
         slot: usize,
         bloom: bool,
         ldr: bool,
-    ) -> Result<PresentOut, FfiError> {
+    ) -> Result<(PresentOut, Option<AcquiredImageGuard>), FfiError> {
+        self.reconcile_aborted_acquire();
         self.ensure_post(viewport, bloom)?;
         // A new viewport or a suboptimal present asks the surface first: while the window system has not applied a
         // resize yet, the surface keeps its old extent and a rebuild would recreate the same swapchain.
@@ -4205,6 +4513,17 @@ impl VulkanDevice {
         }
         for attempt in 0..2 {
             let timeout = self.fence_timeout_ns();
+            let sc_format = match self.swapchain.as_ref() {
+                Some(s) if !s.handle.is_null() && self.sc.is_some() => s.format,
+                _ => break,
+            };
+            // Resolve the present pipeline BEFORE `vkAcquireNextImageKHR` so any pipeline
+            // compilation / OOM error returns cleanly without leaking an acquired image.
+            let pipe = if ldr {
+                vk::Pipeline::null()
+            } else {
+                self.present_pipe(sc_format)?
+            };
             let (Some(sc), Some(s)) = (self.sc.clone(), self.swapchain.as_mut()) else {
                 break;
             };
@@ -4217,6 +4536,9 @@ impl VulkanDevice {
             };
             match r {
                 Ok((index, suboptimal)) => {
+                    // Arm RAII guard IMMEDIATELY on acquire success so ANY subsequent `?` before
+                    // `vkQueueSubmit` cleanly dirties the swapchain and invalidates ages.
+                    let guard = AcquiredImageGuard::arm(index, Arc::clone(&self.acquire_aborted));
                     s.recheck |= suboptimal;
                     let &(image, view, done) = s
                         .images
@@ -4230,24 +4552,22 @@ impl VulkanDevice {
                             vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
                                 | vk::CompositeAlphaFlagsKHR::INHERIT
                         );
-                    let pipe = if ldr {
-                        vk::Pipeline::null()
-                    } else {
-                        self.present_pipe(format)?
-                    };
-                    return Ok(PresentOut {
-                        image,
-                        view,
-                        format,
-                        extent,
-                        fb_extent: extent,
-                        pipe,
-                        srgb_hw,
-                        premul,
-                        swap: Some(index),
-                        sems: [acquire, done],
-                        area: [0, 0, extent[0], extent[1]],
-                    });
+                    return Ok((
+                        PresentOut {
+                            image,
+                            view,
+                            format,
+                            extent,
+                            fb_extent: extent,
+                            pipe,
+                            srgb_hw,
+                            premul,
+                            swap: Some(index),
+                            sems: [acquire, done],
+                            area: [0, 0, extent[0], extent[1]],
+                        },
+                        Some(guard),
+                    ));
                 }
                 Err(vk::Result::ERROR_SURFACE_LOST_KHR) if attempt == 0 => {
                     s.surface_lost = true;
@@ -4288,19 +4608,22 @@ impl VulkanDevice {
         } else {
             self.present_pipe(OUTPUT_FORMAT)?
         };
-        Ok(PresentOut {
-            image: o.image,
-            view: o.view,
-            format: OUTPUT_FORMAT,
-            extent: viewport,
-            fb_extent: self.post.cap,
-            pipe,
-            srgb_hw: false,
-            premul: false,
-            swap: None,
-            sems: [vk::Semaphore::null(); 2],
-            area: [0, 0, viewport[0], viewport[1]],
-        })
+        Ok((
+            PresentOut {
+                image: o.image,
+                view: o.view,
+                format: OUTPUT_FORMAT,
+                extent: viewport,
+                fb_extent: self.post.cap,
+                pipe,
+                srgb_hw: false,
+                premul: false,
+                swap: None,
+                sems: [vk::Semaphore::null(); 2],
+                area: [0, 0, viewport[0], viewport[1]],
+            },
+            None,
+        ))
     }
 
     /// Bloom (optional) and present passes; the present redraws only `out.area` and keeps the rest of the
@@ -6847,6 +7170,217 @@ mod composite_alpha_tests {
             dev.finish()
                 .expect("device still healthy after surface-lost frame");
             dev.swapchain = None;
+        }
+    }
+
+    #[test]
+    fn vulkan_error_classification_separates_recoverable_oom_and_fatal_classes() {
+        assert_eq!(
+            classify_vulkan_result(VK_ERROR_OUT_OF_DATE_KHR),
+            GpuErrorClass::SwapchainOutOfDate
+        );
+        assert_eq!(
+            classify_vulkan_result(VK_SUBOPTIMAL_KHR),
+            GpuErrorClass::SwapchainOutOfDate
+        );
+        assert_eq!(
+            classify_vulkan_result(VK_ERROR_SURFACE_LOST_KHR),
+            GpuErrorClass::SurfaceLost
+        );
+        assert_eq!(
+            classify_vulkan_result(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR),
+            GpuErrorClass::SurfaceLost
+        );
+        assert_eq!(
+            classify_vulkan_result(VK_ERROR_OUT_OF_HOST_MEMORY),
+            GpuErrorClass::OutOfMemory
+        );
+        assert_eq!(
+            classify_vulkan_result(VK_ERROR_OUT_OF_DEVICE_MEMORY),
+            GpuErrorClass::OutOfMemory
+        );
+        assert_eq!(
+            classify_vulkan_result(VK_ERROR_DEVICE_LOST),
+            GpuErrorClass::DeviceLost
+        );
+        assert_eq!(
+            classify_vulkan_result(vk::Result::NOT_READY.as_raw()),
+            GpuErrorClass::TransientBackend
+        );
+        assert_eq!(
+            classify_vulkan_result(vk::Result::TIMEOUT.as_raw()),
+            GpuErrorClass::TransientBackend
+        );
+
+        // Recoverable classes and OOM must NOT be classified as immediately fatal.
+        for code in [
+            VK_ERROR_OUT_OF_DATE_KHR,
+            VK_SUBOPTIMAL_KHR,
+            VK_ERROR_SURFACE_LOST_KHR,
+            VK_ERROR_NATIVE_WINDOW_IN_USE_KHR,
+            VK_ERROR_OUT_OF_HOST_MEMORY,
+            VK_ERROR_OUT_OF_DEVICE_MEMORY,
+        ] {
+            let err = FfiError::Vulkan {
+                call: "vkAcquireNextImageKHR",
+                result: code,
+            };
+            assert!(
+                !is_fatal_vulkan_error(&err),
+                "VkResult {code} must not be fatal"
+            );
+            assert!(classify_vulkan_error(&err).is_recoverable());
+        }
+        let lost = FfiError::Vulkan {
+            call: "vkQueueSubmit",
+            result: VK_ERROR_DEVICE_LOST,
+        };
+        assert!(is_fatal_vulkan_error(&lost));
+        assert!(!classify_vulkan_error(&lost).is_recoverable());
+    }
+
+    #[test]
+    fn acquired_image_guard_cleans_up_every_fallible_boundary_between_acquire_and_submit() {
+        // 1. Pre-acquire failure (e.g., present_pipe compilation error) never arms guard -> clean.
+        let aborted = Arc::new(AtomicBool::new(false));
+        let pre_acquire_err: Result<(), FfiError> = (|| {
+            Err(FfiError::Backend("present_pipe compile failed"))?;
+            let mut g = AcquiredImageGuard::arm(0, Arc::clone(&aborted));
+            g.disarm();
+            Ok(())
+        })();
+        assert!(pre_acquire_err.is_err());
+        assert!(
+            !aborted.load(AtomicOrdering::Acquire),
+            "pre-acquire error must not mark swapchain aborted"
+        );
+
+        // 2..5. Post-acquire early `?` boundaries BEFORE `vkQueueSubmit`:
+        // invalid swapchain image index, write_post_sets failure, command recording/dispatch failure,
+        // and vkQueueSubmit failure MUST all trigger RAII guard drop -> aborted = true.
+        let failure_boundaries: [(&str, FfiError); 4] = [
+            (
+                "swapchain_image_index",
+                FfiError::Backend("swapchain image index"),
+            ),
+            (
+                "write_post_sets",
+                FfiError::Vulkan {
+                    call: "vkUpdateDescriptorSets",
+                    result: VK_ERROR_OUT_OF_HOST_MEMORY,
+                },
+            ),
+            (
+                "record_or_dispatch",
+                FfiError::Backend("dispatch_stream failed"),
+            ),
+            (
+                "vkQueueSubmit",
+                FfiError::Vulkan {
+                    call: "vkQueueSubmit",
+                    result: VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                },
+            ),
+        ];
+        for (stage, err) in failure_boundaries {
+            aborted.store(false, AtomicOrdering::Release);
+            let res: Result<(), FfiError> = run_acquired_frame_boundary(&aborted, 2, |guard| {
+                assert!(guard.is_armed());
+                assert_eq!(guard.image_index(), 2);
+                Err(err)?;
+                guard.disarm();
+                Ok(())
+            });
+            assert_eq!(res, Err(err), "boundary {stage} must propagate error");
+            assert!(
+                aborted.load(AtomicOrdering::Acquire),
+                "boundary {stage} must trip AcquiredImageGuard on early `?` before submit"
+            );
+        }
+
+        // 6. Panic unwind between acquire and submit must ALSO trip the RAII guard.
+        aborted.store(false, AtomicOrdering::Release);
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_acquired_frame_boundary(&aborted, 1, |_guard| -> Result<(), FfiError> {
+                panic!("simulated post-acquire unwind");
+            });
+        }));
+        assert!(unwind_res.is_err());
+        assert!(
+            aborted.load(AtomicOrdering::Acquire),
+            "panic unwind after acquire must trip AcquiredImageGuard"
+        );
+
+        // 7. Successful `vkQueueSubmit` disarms the guard -> swapchain stays clean on drop.
+        aborted.store(false, AtomicOrdering::Release);
+        let ok_res: Result<u32, FfiError> = run_acquired_frame_boundary(&aborted, 3, |guard| {
+            let idx = guard.image_index();
+            guard.disarm();
+            assert!(!guard.is_armed());
+            Ok(idx)
+        });
+        assert_eq!(ok_res, Ok(3));
+        assert!(
+            !aborted.load(AtomicOrdering::Acquire),
+            "disarmed guard after vkQueueSubmit must not dirty swapchain"
+        );
+    }
+
+    #[test]
+    fn reconcile_aborted_acquire_dirties_swapchain_and_invalidates_ages_on_live_device() {
+        let Ok(mut dev) = VulkanDevice::new(&AdapterFilter::default()) else {
+            return;
+        };
+        dev.ages.reset(2, [128, 128]);
+        let _ = dev.ages.present(0, Some([0, 0, 128, 128]));
+        // Image 0 is now clean for empty damage until invalidated.
+        assert_eq!(dev.ages.present(0, Some([0, 0, 0, 0])), [0, 0, 0, 0]);
+        dev.swapchain = Some(Swapchain {
+            dirty: false,
+            ..Swapchain::default()
+        });
+        // Simulate an armed guard dropping before submit.
+        {
+            let _guard = AcquiredImageGuard::arm(0, Arc::clone(&dev.acquire_aborted));
+        }
+        assert!(dev.acquire_aborted.load(AtomicOrdering::Acquire));
+        dev.reconcile_aborted_acquire();
+        assert!(!dev.acquire_aborted.load(AtomicOrdering::Acquire));
+        assert!(
+            dev.swapchain.as_ref().is_some_and(|s| s.dirty),
+            "reconcile_aborted_acquire must mark swapchain dirty"
+        );
+        assert_eq!(
+            dev.ages.present(0, Some([0, 0, 0, 0])),
+            [0, 0, 128, 128],
+            "reconcile_aborted_acquire must invalidate frame ages"
+        );
+        dev.swapchain = None;
+
+        // Exercise OOM cache shrinking on live device: must succeed without killing device.
+        dev.shrink_caches_for_oom();
+        dev.finish()
+            .expect("device must stay healthy after shrink_caches_for_oom");
+    }
+
+    #[test]
+    fn probe_driver_fingerprint_reports_real_nonzero_ids_on_live_vulkan() {
+        let probe = probe_driver_fingerprint();
+        assert_eq!(probe.backend, "vulkan");
+        if let Ok(dev) = VulkanDevice::new(&AdapterFilter::default()) {
+            assert!(
+                probe.has_hw_adapter,
+                "live Vulkan host must report has_hw_adapter = true"
+            );
+            assert!(
+                probe.fingerprint.is_hardware_identified(),
+                "live Vulkan DriverFingerprint must have non-zero vendor/device IDs: {:?}",
+                probe.fingerprint
+            );
+            let (vid, did) = dev.adapter_pci_ids();
+            assert_eq!(probe.fingerprint.vendor_id, vid);
+            assert_eq!(probe.fingerprint.device_id, did);
+            assert!(!probe.fingerprint.driver_version.is_empty());
         }
     }
 }

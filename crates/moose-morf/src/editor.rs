@@ -13,7 +13,8 @@ use crate::diagnostics;
 use crate::gpu_encode::{Fallback, GpuSceneEncoder};
 use crate::guard::CallbackGuard;
 use morf_hal_native::resilience::{
-    CrashSentinel, DriverFingerprint, FileSentinelStore, MemSentinelStore, PresentationPath,
+    AdapterProbeInfo, CrashSentinel, DriverFingerprint, FileSentinelStore, GpuErrorClass,
+    GpuRecoveryAction, HardwareRetryDecision, MemSentinelStore, PresentationPath,
     PresentationPolicy, ProbeError, SentinelStore,
 };
 use morf_hal_native::{
@@ -1048,27 +1049,16 @@ const FORCE_CPU_FILTER: AdapterFilter = AdapterFilter {
     allow_virtual_gpu: false,
 };
 
+#[cfg(test)]
 fn platform_driver_fingerprint() -> (&'static str, DriverFingerprint) {
-    let backend = if cfg!(target_os = "linux") {
-        "vulkan"
-    } else if cfg!(target_os = "macos") {
-        "metal"
-    } else if cfg!(target_os = "windows") {
-        "d3d11"
-    } else {
-        "cpu"
-    };
-    let fp = DriverFingerprint {
-        backend: backend.to_owned(),
-        vendor_id: 0,
-        device_id: 0,
-        driver_version: format!(
-            "{}-{}-{SENTINEL_FINGERPRINT_EPOCH}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ),
-    };
-    (backend, fp)
+    let probe = platform_adapter_probe();
+    (probe.backend, probe.fingerprint)
+}
+
+fn platform_adapter_probe() -> AdapterProbeInfo {
+    let mut probe = GpuPresenter::probe_driver_fingerprint();
+    probe.fingerprint = probe.fingerprint.with_epoch_suffix(SENTINEL_FINGERPRINT_EPOCH);
+    probe
 }
 
 fn register_default_atlases(gpu: &mut GpuPresenter) -> Result<u32, (AtlasTextureId, FfiError)> {
@@ -1135,7 +1125,21 @@ fn init_gpu_with_sentinel<S: SentinelStore>(
     force_cpu: bool,
     probe_fn: impl FnOnce() -> GpuPresenter,
 ) -> (GpuPresenter, bool) {
-    let (backend, fp) = platform_driver_fingerprint();
+    let probe = platform_adapter_probe();
+    init_gpu_with_probe(sentinel, force_cpu, probe, probe_fn)
+}
+
+fn init_gpu_with_probe<S: SentinelStore>(
+    sentinel: &mut CrashSentinel<S>,
+    force_cpu: bool,
+    probe: AdapterProbeInfo,
+    probe_fn: impl FnOnce() -> GpuPresenter,
+) -> (GpuPresenter, bool) {
+    let AdapterProbeInfo {
+        backend,
+        has_hw_adapter,
+        fingerprint: fp,
+    } = probe;
     moose_core::diagnostics::record_milestone(
         moose_core::diagnostics::Milestone::GpuProbeEnter,
         backend,
@@ -1153,7 +1157,7 @@ fn init_gpu_with_sentinel<S: SentinelStore>(
     let _in_proc_guard = lock_unpoison(&GPU_PROBE_LOCK);
     let _os_guard = morf_os::acquire_named_mutex(GPU_PROBE_OS_MUTEX, GPU_PROBE_OS_MUTEX_TIMEOUT_MS);
     let tripped = sentinel.is_tripped(&fp);
-    match PresentationPolicy::select(force_cpu, true, tripped, backend) {
+    match PresentationPolicy::select(force_cpu, has_hw_adapter, tripped, backend) {
         PresentationPath::SoftwareCpuFallback(reason) => {
             diagnostics::log_event(
                 "info",
@@ -1617,6 +1621,8 @@ impl<V: View> MorfEditor<V> {
         if backdrop >= Backdrop::Translucent {
             renderer.set_clear_color(Color::oklcha(0.0, 0.0, 0.0, 0.0));
         }
+        let diag_session = moose_core::diagnostics::current_session();
+        let ui_probe = Self::build_ui_probe(diag_session.as_ref());
         Ok(Self {
             window,
             driver,
@@ -1665,17 +1671,37 @@ impl<V: View> MorfEditor<V> {
             pending_intent: Rc::new(RefCell::new(None)),
             dnd: DragCoordinator::new(),
             pace: ResizePace::default(),
-            diag_session: moose_core::diagnostics::current_session(),
-            ui_probe: moose_core::diagnostics::HangProbe::new(
-                "ui.frame",
-                moose_core::diagnostics::UI_HANG_MS,
-            ),
+            diag_session,
+            ui_probe,
             opened_at: std::time::Instant::now(),
             pointer_events: 0,
             first_frame_reported: false,
             #[cfg(feature = "hot-reload")]
             hot_reload: ShaderHotReloader::new(),
         })
+    }
+
+    fn build_ui_probe(
+        diag_session: Option<&moose_core::diagnostics::SessionHandle>,
+    ) -> moose_core::diagnostics::HangProbe {
+        match diag_session {
+            Some(session) => moose_core::diagnostics::HangProbe::new_for_session(
+                "ui.frame",
+                moose_core::diagnostics::UI_HANG_MS,
+                session,
+            ),
+            None => moose_core::diagnostics::HangProbe::new(
+                "ui.frame",
+                moose_core::diagnostics::UI_HANG_MS,
+            ),
+        }
+    }
+
+    /// Explicitly binds this editor and its UI watchdog probe to `session`, ensuring UI stall
+    /// reports attribute strictly to the owning plugin instance.
+    pub fn bind_diagnostics_session(&mut self, session: moose_core::diagnostics::SessionHandle) {
+        self.ui_probe.bind_session(&session);
+        self.diag_session = Some(session);
     }
 
     /// Opens the editor and attaches `window.wake_handle()` to `bridge` for true 0 Hz audio wake.
@@ -2214,6 +2240,15 @@ impl<V: View> MorfEditor<V> {
                 self.gpu_force_full = true;
                 return Ok(false);
             }
+            // If GPU was retired at runtime (not user-forced CPU), re-probe the platform
+            // DriverFingerprint on a throttled cooldown (8 s) so a driver update unlocks recovery.
+            if self.gpu_force_cpu && self.gpu.retry_gate().is_retired() {
+                let now = Instant::now();
+                if self.gpu.should_reprobe_driver_fingerprint(now) {
+                    let probed = GpuPresenter::probe_driver_fingerprint().fingerprint;
+                    let _ = self.evaluate_gpu_retry_after_fallback(now, &probed);
+                }
+            }
             // No swapchain and no offscreen present image: nothing would show a GPU frame, so none is drawn, and
             // the first GPU frame after a target appears is a full one.
             let want_gpu = !self.gpu_force_cpu
@@ -2281,7 +2316,8 @@ impl<V: View> MorfEditor<V> {
         Ok(false)
     }
 
-    /// Rasterizes the scene on the CPU if the last pass only diffed it, then blits the pixmap.
+    /// Rasterizes the scene on the CPU if the last pass only diffed it, enforces the
+    /// premultiplied-alpha sRGB tight-pitch pixel contract, and blits the pixmap.
     fn present_cpu(&mut self) -> Result<(), WindowError> {
         if !self.window.surface_ready() {
             self.deferred_present_until_ready = true;
@@ -2293,6 +2329,39 @@ impl<V: View> MorfEditor<V> {
             self.eff_scale,
             &mut self.pixmap,
         );
+        let contract_ok = self.pixmap.width() == self.phys_width
+            && self.pixmap.height() == self.phys_height
+            && GpuPresenter::validate_cpu_fallback_buffer(
+                self.phys_width,
+                self.phys_height,
+                self.pixmap.data().len(),
+            )
+            .is_ok();
+        if !contract_ok {
+            diagnostics::log_event(
+                "warn",
+                "gpu.cpu_fallback_pixmap_rebuilt",
+                "pixmap violated premultiplied sRGB tight-pitch contract before present_cpu",
+            );
+            if self.phys_width == 0 || self.phys_height == 0 {
+                return Err(WindowError::PresentFailed);
+            }
+            self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
+            self.renderer.render_scene_scaled(
+                self.driver.ui().scene(),
+                self.eff_scale,
+                &mut self.pixmap,
+            );
+            if GpuPresenter::validate_cpu_fallback_buffer(
+                self.phys_width,
+                self.phys_height,
+                self.pixmap.data().len(),
+            )
+            .is_err()
+            {
+                return Err(WindowError::PresentFailed);
+            }
+        }
         self.window
             .present_rgba8(self.phys_width, self.phys_height, self.pixmap.data())
     }
@@ -2893,6 +2962,15 @@ impl<V: View> MorfEditor<V> {
                 retry_in,
                 ..
             } => {
+                // When a real HAL failure armed `GpuRetryGate`, govern retries by wall-clock
+                // exponential cooldown (500 ms..8000 ms) + DriverFingerprint via PresentationPolicy.
+                if self.gpu.retry_gate().attempts() > 0 || self.gpu.retry_gate().is_retired() {
+                    let current_fp = self.gpu.driver_fingerprint();
+                    return matches!(
+                        self.evaluate_gpu_retry_after_fallback(Instant::now(), &current_fp),
+                        HardwareRetryDecision::RetryHardware { .. }
+                    );
+                }
                 if *retry_in > 0 {
                     *retry_in -= 1;
                     false
@@ -3345,6 +3423,7 @@ impl<V: View> MorfEditor<V> {
                 if receipt.hardware_dispatched {
                     self.gpu_state = GpuState::Active;
                     self.gpu_reattach_attempts = 0;
+                    self.gpu.record_submit_success();
                     if !matches!(damage, FrameDamage::None) {
                         self.last_gpu_had_effects = self.encoder_has_effects();
                     }
@@ -3401,52 +3480,123 @@ impl<V: View> MorfEditor<V> {
                     self.compute
                         .record_failure(format!("submit_frame failed with queued compute: {e}"));
                 }
-                let backend_is_cpu =
-                    self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu;
-                let hard_fatal = backend_is_cpu
-                    || matches!(
-                        e,
-                        GpuSubmitError::Ffi(
-                            FfiError::Vulkan { .. } | FfiError::NoHardwareAdapter(_)
-                        )
-                    );
-                let transient_backend =
-                    !hard_fatal && matches!(e, GpuSubmitError::Ffi(FfiError::Backend(_)));
-                if hard_fatal {
-                    self.gpu_surface_needs_reattach = false;
-                    self.detach_gpu_surface(&format!("fatal submit error: {e}"));
-                } else if transient_backend {
-                    if self.gpu_reattach_attempts < MAX_GPU_REATTACH_ATTEMPTS {
-                        if matches!(
-                            self.window.raw_surface_handle(),
-                            Some(RawSurfaceHandle::Win32 { .. })
-                        ) {
-                            self.detach_win32_gpu_surface_for_cpu_fallback();
-                        } else {
-                            self.detach_gpu_surface(&format!(
-                                "transient backend submit error: {e}"
-                            ));
-                            self.gpu_surface_needs_reattach = true;
-                        }
-                    } else {
-                        self.gpu_surface_needs_reattach = false;
-                        self.detach_gpu_surface(&format!("backend submit retries exhausted: {e}"));
-                    }
-                }
-                self.fallbacks.submit_failed += 1;
-                let detail = format!(
-                    "{:?}: submit_frame failed: {e}",
-                    self.gpu.capabilities().backend
-                );
-                self.record_gpu_failure("gpu.submit_failed", &detail);
-                self.enter_cpu_fallback(
-                    FallbackCause::SubmitFailed,
-                    0,
-                    &format!("submit_frame failed: {e}"),
-                );
+                let _ = self.handle_gpu_submit_error(&e, Instant::now());
                 false
             }
         }
+    }
+
+    /// Routes a GPU submission error through HAL [`GpuErrorClass`] + [`PresentationPolicy`]
+    /// recovery actions (swapchain rebuild vs surface recreation vs bounded OOM cache eviction
+    /// vs permanent device retirement), validating CPU fallback pixel invariants and forcing
+    /// full target reconstruction across CPU <-> GPU backend transitions.
+    fn handle_gpu_submit_error(&mut self, e: &GpuSubmitError, now: Instant) -> GpuRecoveryAction {
+        let error_class = if self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
+            GpuErrorClass::DeviceLost
+        } else {
+            e.classify()
+        };
+        let action = self.gpu.record_submit_failure(error_class, now);
+        // Any fallback to CPU invalidates incremental GPU target history so recovery rebuilds cleanly.
+        self.gpu_force_full = true;
+        match action {
+            GpuRecoveryAction::RebuildSwapchain => {
+                self.gpu.invalidate_swapchain();
+                self.detach_win32_gpu_surface_for_cpu_fallback();
+            }
+            GpuRecoveryAction::RecreateSurface => {
+                if self.gpu_reattach_attempts < MAX_GPU_REATTACH_ATTEMPTS {
+                    if matches!(
+                        self.window.raw_surface_handle(),
+                        Some(RawSurfaceHandle::Win32 { .. })
+                    ) {
+                        self.detach_win32_gpu_surface_for_cpu_fallback();
+                    } else {
+                        self.detach_gpu_surface(&format!("surface lost: {e}"));
+                        self.gpu_surface_needs_reattach = true;
+                    }
+                } else {
+                    self.gpu_surface_needs_reattach = false;
+                    self.gpu_force_cpu = true;
+                    self.detach_gpu_surface(&format!("surface recovery retries exhausted: {e}"));
+                }
+            }
+            GpuRecoveryAction::ShrinkCachesAndRetry => {
+                self.gpu.reclaim_memory_for_oom();
+                self.detach_win32_gpu_surface_for_cpu_fallback();
+            }
+            GpuRecoveryAction::RetryAfterBackoff => {
+                if self.gpu_reattach_attempts < MAX_GPU_REATTACH_ATTEMPTS {
+                    if matches!(
+                        self.window.raw_surface_handle(),
+                        Some(RawSurfaceHandle::Win32 { .. })
+                    ) {
+                        self.detach_win32_gpu_surface_for_cpu_fallback();
+                    } else {
+                        self.detach_gpu_surface(&format!("transient backend submit error: {e}"));
+                        self.gpu_surface_needs_reattach = true;
+                    }
+                } else {
+                    self.gpu_surface_needs_reattach = false;
+                    self.gpu_force_cpu = true;
+                    self.detach_gpu_surface(&format!("backend submit retries exhausted: {e}"));
+                }
+            }
+            GpuRecoveryAction::RetireToCpuFallback => {
+                self.gpu_surface_needs_reattach = false;
+                self.gpu_force_cpu = true;
+                self.detach_gpu_surface(&format!("fatal submit error ({error_class:?}): {e}"));
+            }
+        }
+        if self.phys_width > 0
+            && self.phys_height > 0
+            && !self.pixmap.data().is_empty()
+            && let Err(reason) = GpuPresenter::validate_cpu_fallback_buffer(
+                self.phys_width,
+                self.phys_height,
+                self.pixmap.data().len(),
+            )
+        {
+            // Reconstruct pixmap to uphold premultiplied-alpha sRGB tight-pitch invariants.
+            self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
+            diagnostics::log_event("warn", "gpu.cpu_fallback_pixmap_rebuilt", reason);
+        }
+        self.fallbacks.submit_failed += 1;
+        let detail = format!(
+            "{:?}: submit_frame failed ({error_class:?} -> {action:?}): {e}",
+            self.gpu.capabilities().backend
+        );
+        self.record_gpu_failure("gpu.submit_failed", &detail);
+        self.enter_cpu_fallback(
+            FallbackCause::SubmitFailed,
+            0,
+            &format!("submit_frame failed ({error_class:?}): {e}"),
+        );
+        action
+    }
+
+    /// Evaluates bounded hardware recovery by elapsed cooldown time and [`DriverFingerprint`] change,
+    /// forcing full target reconstruction whenever transitioning back from CPU fallback to hardware.
+    fn evaluate_gpu_retry_after_fallback(
+        &mut self,
+        now: Instant,
+        current_fp: &DriverFingerprint,
+    ) -> HardwareRetryDecision {
+        let decision = self.gpu.evaluate_hardware_retry(now, current_fp);
+        if let HardwareRetryDecision::RetryHardware {
+            force_full_target_rebuild,
+        } = decision
+        {
+            self.gpu_force_cpu = false;
+            if force_full_target_rebuild {
+                self.gpu_force_full = true;
+                self.gpu_state = GpuState::NeedsFull;
+            }
+            if !self.gpu_surface_attached && self.window.raw_surface_handle().is_some() {
+                self.gpu_surface_needs_reattach = true;
+            }
+        }
+        decision
     }
 
     /// Frames presented from the CPU pixmap because the GPU did not draw them, by reason.
@@ -4899,8 +5049,194 @@ mod tests {
         ed.gpu_surface_needs_reattach = true;
         ed.gpu_reattach_attempts = MAX_GPU_REATTACH_ATTEMPTS;
         ed.try_reattach_gpu_surface();
-        assert!(!ed.gpu_surface_needs_reattach);
+        assert!(
+            !ed.gpu_surface_needs_reattach
+        );
         ed.close();
+    }
+
+    #[test]
+    fn recoverable_gpu_errors_preserve_hardware_while_device_lost_retires_and_retry_respects_time_and_fingerprint() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 60.0)
+            }
+        }
+        let mut ed = open_ed(120, 60, 1.0, EmptyView);
+        if ed.gpu_backend() == GpuActiveBackend::ParallelCpu {
+            // Host has no hardware adapter; verify real probe behavior separately below.
+            ed.close();
+            return;
+        }
+        let t0 = Instant::now();
+        let fp_orig = ed.gpu.driver_fingerprint();
+        assert!(
+            fp_orig.is_hardware_identified(),
+            "live hardware GPU must populate non-zero DriverFingerprint: {fp_orig:?}"
+        );
+
+        // 1. SwapchainOutOfDate -> RebuildSwapchain, must NOT retire GPU.
+        let out_of_date = GpuSubmitError::Ffi(FfiError::Vulkan {
+            call: "vkAcquireNextImageKHR",
+            result: -1_000_001_004,
+        });
+        assert_eq!(
+            ed.handle_gpu_submit_error(&out_of_date, t0),
+            GpuRecoveryAction::RebuildSwapchain
+        );
+        assert!(!ed.gpu_forced_cpu_mode(), "SwapchainOutOfDate must not retire GPU");
+        assert!(ed.gpu_force_full, "fallback transition must force full target reconstruction");
+
+        // 2. SurfaceLost -> RecreateSurface, must NOT retire GPU.
+        let surface_lost = GpuSubmitError::Ffi(FfiError::Vulkan {
+            call: "vkAcquireNextImageKHR",
+            result: -1_000_000_000,
+        });
+        assert_eq!(
+            ed.handle_gpu_submit_error(&surface_lost, t0 + Duration::from_millis(600)),
+            GpuRecoveryAction::RecreateSurface
+        );
+        assert!(!ed.gpu_forced_cpu_mode(), "SurfaceLost must not retire GPU");
+
+        // 3. OutOfMemory (within budget) -> ShrinkCachesAndRetry; reaching max_attempts (3)
+        // immediately returns RetireToCpuFallback + sets retired = true (no stuck-Wayland gap).
+        let oom = GpuSubmitError::Ffi(FfiError::Vulkan {
+            call: "vkAllocateMemory",
+            result: -2,
+        });
+        assert_eq!(
+            ed.handle_gpu_submit_error(&oom, t0 + Duration::from_millis(1200)),
+            GpuRecoveryAction::RetireToCpuFallback,
+            "3rd consecutive failure (max_attempts) must immediately retire GPU and detach surface"
+        );
+        assert!(ed.gpu.retry_gate().is_retired());
+        assert!(ed.gpu_forced_cpu_mode());
+        assert!(!ed.gpu_surface_attached());
+
+        // Reset via successful frame, then verify OOM recovers within budget and wall-clock
+        // backoff is enforced by production `should_try_gpu()`.
+        ed.gpu_force_cpu = false;
+        ed.gpu.record_submit_success();
+        let t_fail = Instant::now();
+        assert_eq!(
+            ed.handle_gpu_submit_error(&oom, t_fail),
+            GpuRecoveryAction::ShrinkCachesAndRetry
+        );
+        assert!(!ed.gpu_forced_cpu_mode(), "bounded OutOfMemory must not retire GPU");
+        assert!(
+            !ed.should_try_gpu(),
+            "production should_try_gpu() must respect wall-clock GpuRetryGate cooldown immediately after failure"
+        );
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_fail + Duration::from_millis(100), &fp_orig),
+            HardwareRetryDecision::StayCpu,
+            "bounded retry must wait for elapsed cooldown before retrying same driver"
+        );
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_fail + Duration::from_millis(600), &fp_orig),
+            HardwareRetryDecision::RetryHardware {
+                force_full_target_rebuild: true,
+            }
+        );
+        assert!(ed.gpu_force_full);
+        assert_eq!(ed.gpu_state, GpuState::NeedsFull);
+
+        // Production present_cpu() enforces CpuFallbackPixelContract even if pixmap was mismatched.
+        ed.pixmap = Pixmap::new(1, 1);
+        ed.present_cpu().expect("present_cpu must rebuild mismatched pixmap to match contract");
+        assert_eq!((ed.pixmap.width(), ed.pixmap.height()), (ed.phys_width, ed.phys_height));
+        assert_eq!(
+            GpuPresenter::validate_cpu_fallback_buffer(
+                ed.phys_width,
+                ed.phys_height,
+                ed.pixmap.data().len()
+            ),
+            Ok(morf_hal_native::resilience::CpuFallbackPixelContract::rgba8_premul_srgb(
+                ed.phys_width,
+                ed.phys_height
+            ))
+        );
+
+        // 4. DeviceLost -> RetireToCpuFallback permanently on same DriverFingerprint.
+        let device_lost = GpuSubmitError::Ffi(FfiError::Vulkan {
+            call: "vkQueueSubmit",
+            result: -4,
+        });
+        let t_lost = t_fail + Duration::from_secs(1);
+        assert_eq!(
+            ed.handle_gpu_submit_error(&device_lost, t_lost),
+            GpuRecoveryAction::RetireToCpuFallback
+        );
+        assert!(ed.gpu_forced_cpu_mode(), "DeviceLost must retire cleanly into CPU fallback");
+        assert!(!ed.gpu_surface_attached());
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_lost + Duration::from_secs(60), &fp_orig),
+            HardwareRetryDecision::StayCpu,
+            "retired DeviceLost must stay on CPU while DriverFingerprint is unchanged"
+        );
+        // Retired driver re-probe throttle: blocked before 8 s, allowed at >= 8 s, and matching
+        // live probe fingerprint matches `driver_fingerprint()` so unchanged driver stays retired.
+        assert!(!ed.gpu.should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(1)));
+        assert!(ed.gpu.should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(9)));
+        assert!(!ed.gpu.should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(10)));
+        let live_probed = GpuPresenter::probe_driver_fingerprint().fingerprint;
+        assert_eq!(
+            live_probed, fp_orig,
+            "live probe_driver_fingerprint() must match GpuPresenter::driver_fingerprint() so retired reprobe does not spuriously unlock on unchanged driver"
+        );
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_lost + Duration::from_secs(9), &live_probed),
+            HardwareRetryDecision::StayCpu
+        );
+
+        // 5. DriverFingerprint change unlocks recovery and forces full target reconstruction.
+        let mut fp_updated = fp_orig;
+        fp_updated.driver_version.push_str("-upgraded");
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_lost, &fp_updated),
+            HardwareRetryDecision::RetryHardware {
+                force_full_target_rebuild: true,
+            }
+        );
+        assert!(!ed.gpu_forced_cpu_mode());
+        assert!(ed.gpu_force_full);
+        assert_eq!(ed.gpu_state, GpuState::NeedsFull);
+        ed.close();
+    }
+
+    #[test]
+    fn presentation_policy_respects_no_hardware_adapter_probe_without_invoking_probe_fn() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let mut sentinel = CrashSentinel::new(MemSentinelStore::new());
+        let calls = AtomicUsize::new(0);
+        let (gpu, forced_cpu) = init_gpu_with_probe(
+            &mut sentinel,
+            false,
+            AdapterProbeInfo::no_hardware("vulkan"),
+            || {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                GpuPresenter::probe()
+            },
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        assert!(forced_cpu);
+        assert_eq!(gpu.capabilities().backend, GpuActiveBackend::ParallelCpu);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
+    #[test]
+    fn platform_driver_fingerprint_is_nonzero_on_live_vulkan() {
+        let probe = platform_adapter_probe();
+        assert_eq!(probe.backend, "vulkan");
+        if GpuPresenter::probe().capabilities().backend == GpuActiveBackend::Vulkan {
+            assert!(probe.has_hw_adapter);
+            assert!(
+                probe.fingerprint.is_hardware_identified(),
+                "live Vulkan platform_driver_fingerprint must be non-zero: {:?}",
+                probe.fingerprint
+            );
+        }
     }
 
     #[test]
@@ -5267,5 +5603,185 @@ mod tests {
             "completing remap configure must trigger a full redraw"
         );
         assert!(!ed.deferred_present_until_ready);
+    }
+
+    #[test]
+    fn morf_editor_ui_probe_binds_to_owning_session_not_global_fallback() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 80.0)
+            }
+        }
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, take_pending_crash_reports_in,
+            with_active_session,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-ui-probe-session-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let sample_info = |id: &str| SessionInfo {
+            plugin_id: id.to_owned(),
+            plugin_name: id.to_owned(),
+            plugin_version: "0.1.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "TestHost".to_owned(),
+        };
+
+        let id_a = "com.matari.test.morf_ui_probe.a";
+        let id_b = "com.matari.test.morf_ui_probe.b";
+        let id_c = "com.matari.test.morf_ui_probe.c";
+
+        // 1. Open editor A without TLS active session (only `current_session()` sees A).
+        //    `HangProbe::new` would leave `ui_probe` unbound here; `HangProbe::new_for_session`
+        //    must bind `ui_probe` directly to session A.
+        let guard_a = SessionGuard::begin_in(&dir, sample_info(id_a));
+        let handle_a = guard_a.handle();
+        let ed_a = MorfEditor::open(ParentWindow::Headless, 120, 80, 1.0, "ProbeA", EmptyView)
+            .expect("open A");
+        assert_eq!(
+            ed_a.diag_session
+                .as_ref()
+                .expect("editor A captures session A")
+                .snapshot()
+                .plugin_id,
+            id_a
+        );
+        assert_eq!(ed_a.ui_probe.stage(), "ui.frame");
+
+        // 2. Create session C, then session B so PROCESS_ACTIVE_SESSION points at B.
+        let guard_c = SessionGuard::begin_in(&dir, sample_info(id_c));
+        let handle_c = guard_c.handle();
+        let _guard_b = SessionGuard::begin_in(&dir, sample_info(id_b));
+
+        // 3. Opening under `with_active_session(&handle_a, ...)` while B is process-active
+        //    must bind strictly to A, never B.
+        let ed_a_tls = with_active_session(&handle_a, || {
+            MorfEditor::open(ParentWindow::Headless, 120, 80, 1.0, "ProbeATls", EmptyView)
+                .expect("open A under TLS")
+        });
+        assert_eq!(
+            ed_a_tls
+                .diag_session
+                .as_ref()
+                .expect("editor A TLS captures session A")
+                .snapshot()
+                .plugin_id,
+            id_a
+        );
+
+        // 4. Open an editor under B, then explicitly rebind it to C via `bind_diagnostics_session`.
+        let mut ed_rebound =
+            MorfEditor::open(ParentWindow::Headless, 120, 80, 1.0, "ProbeRebound", EmptyView)
+                .expect("open rebound");
+        ed_rebound.bind_diagnostics_session(handle_c);
+        assert_eq!(
+            ed_rebound
+                .diag_session
+                .as_ref()
+                .expect("rebound editor holds session C")
+                .snapshot()
+                .plugin_id,
+            id_c
+        );
+
+        // 5. Stall both `ed_a.ui_probe` and `ed_rebound.ui_probe` while PROCESS_ACTIVE_SESSION
+        //    points at B and TLS is unset. Live watchdog must attribute strictly to A and C,
+        //    never to B.
+        let _busy_a = ed_a.ui_probe.enter();
+        let _sub_a = ed_a.ui_probe.enter_stage("test.editor_a_stall");
+        let _busy_c = ed_rebound.ui_probe.enter();
+        let _sub_c = ed_rebound.ui_probe.enter_stage("test.editor_c_rebind");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut hang_a = Vec::new();
+        let mut hang_c = Vec::new();
+        while Instant::now() < deadline {
+            if hang_a.is_empty() {
+                hang_a.extend(
+                    take_pending_crash_reports_in(&dir, id_a)
+                        .into_iter()
+                        .filter(|p| p.report.kind == ReportKind::Hang),
+                );
+            }
+            if hang_c.is_empty() {
+                hang_c.extend(
+                    take_pending_crash_reports_in(&dir, id_c)
+                        .into_iter()
+                        .filter(|p| p.report.kind == ReportKind::Hang),
+                );
+            }
+            if !hang_a.is_empty() && !hang_c.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let hang_b: Vec<_> = take_pending_crash_reports_in(&dir, id_b)
+            .into_iter()
+            .filter(|p| p.report.kind == ReportKind::Hang)
+            .collect();
+
+        assert_eq!(
+            hang_a.len(),
+            1,
+            "stalled editor A ui_probe must report hang strictly to session A"
+        );
+        assert_eq!(hang_a[0].report.last_milestone, "hang:ui.frame");
+        assert!(
+            hang_a[0]
+                .report
+                .breadcrumbs
+                .last()
+                .is_some_and(|b| b.detail.contains("substage=test.editor_a_stall")),
+            "session A hang breadcrumb must preserve substage: {:?}",
+            hang_a[0].report.breadcrumbs.last()
+        );
+
+        assert_eq!(
+            hang_c.len(),
+            1,
+            "rebound editor C ui_probe must report hang strictly to session C"
+        );
+        assert_eq!(hang_c[0].report.last_milestone, "hang:ui.frame");
+        assert!(
+            hang_c[0]
+                .report
+                .breadcrumbs
+                .last()
+                .is_some_and(|b| b.detail.contains("substage=test.editor_c_rebind")),
+            "session C hang breadcrumb must preserve substage: {:?}",
+            hang_c[0].report.breadcrumbs.last()
+        );
+
+        assert!(
+            hang_b.is_empty(),
+            "unrelated newer PROCESS_ACTIVE_SESSION B must receive zero hang reports"
+        );
+
+        drop(_sub_c);
+        drop(_busy_c);
+        drop(_sub_a);
+        drop(_busy_a);
+        ed_rebound.close();
+        ed_a_tls.close();
+        ed_a.close();
     }
 }

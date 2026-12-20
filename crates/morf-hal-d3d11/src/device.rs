@@ -233,6 +233,19 @@ impl D3d11Device {
             self.shared.adapter_telemetry.device_id,
         )
     }
+
+    /// Evicts transient render-target pools and bloom/blur scratch textures under memory pressure.
+    pub fn shrink_caches_for_oom(&mut self) {
+        self.fx_pool = D3d11FxPool::default();
+        self.post = D3d11Post::default();
+        self.blur = ([0; 2], None);
+        self.ages.invalidate();
+    }
+
+    /// Forces full swapchain redraw on the next present.
+    pub fn invalidate_swapchain(&mut self) {
+        self.ages.invalidate();
+    }
     #[must_use]
     pub fn swapchain_mode_name(&self) -> &'static str {
         self.swapchain.as_ref().map_or("None", |s| s.mode.as_str())

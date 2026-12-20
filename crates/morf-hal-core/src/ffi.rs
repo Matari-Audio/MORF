@@ -5,6 +5,7 @@
 #[cfg(feature = "ffi-staging")]
 use crate::atlas::AtlasTextureDesc;
 use crate::atlas::{AtlasTextureId, AtlasUploadDesc, AtlasUploadRect};
+use crate::resilience::{GpuErrorClass, classify_d3d11_hresult, classify_vulkan_result};
 use crate::{
     BackdropBarrier, FallbackReason, FrameDamage, GpuPrimitive, GpuStyle, HalError, StrokeDraw,
 };
@@ -128,12 +129,46 @@ pub enum FfiError {
         call: &'static str,
         result: i32,
     },
+    D3d11 {
+        call: &'static str,
+        hresult: i32,
+    },
     NoHardwareAdapter(FallbackReason),
     /// The frame switches between the 8-bit and the HDR target, which only a full frame may do: encode
     /// everything and submit it again with `FrameDamage::Full`.
     NeedsFullFrame,
     /// `MORF_REQUIRE_GPU=1` was set, refusing a silent fallback to the CPU renderer.
     GpuRequired(&'static str),
+}
+
+impl FfiError {
+    /// Classifies this FFI/HAL error into a structured [`GpuErrorClass`] for recovery routing.
+    #[must_use]
+    pub fn classify(&self) -> GpuErrorClass {
+        match *self {
+            Self::Vulkan { result, .. } => classify_vulkan_result(result),
+            Self::D3d11 { hresult, .. } => classify_d3d11_hresult(hresult),
+            Self::NoHardwareAdapter(_) => GpuErrorClass::DeviceLost,
+            Self::Backend(msg) => {
+                if msg.contains("device removed")
+                    || msg.contains("device lost")
+                    || msg.contains("DEVICE_REMOVED")
+                    || msg.contains("DEVICE_LOST")
+                {
+                    GpuErrorClass::DeviceLost
+                } else if msg.contains("out of memory") || msg.contains("OutOfMemory") {
+                    GpuErrorClass::OutOfMemory
+                } else if msg.contains("surface lost") || msg.contains("SURFACE_LOST") {
+                    GpuErrorClass::SurfaceLost
+                } else if msg.contains("out of date") || msg.contains("swapchain") {
+                    GpuErrorClass::SwapchainOutOfDate
+                } else {
+                    GpuErrorClass::TransientBackend
+                }
+            }
+            _ => GpuErrorClass::TransientBackend,
+        }
+    }
 }
 
 impl fmt::Display for FfiError {
@@ -679,6 +714,16 @@ pub enum NativeSurface {
 pub enum GpuSubmitError {
     Hal(HalError),
     Ffi(FfiError),
+}
+impl GpuSubmitError {
+    /// Classifies this submission error into a structured [`GpuErrorClass`].
+    #[must_use]
+    pub fn classify(&self) -> GpuErrorClass {
+        match self {
+            Self::Ffi(err) => err.classify(),
+            Self::Hal(_) => GpuErrorClass::TransientBackend,
+        }
+    }
 }
 impl From<HalError> for GpuSubmitError {
     fn from(e: HalError) -> Self {

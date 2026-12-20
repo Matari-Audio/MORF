@@ -46,6 +46,67 @@ fn presentation_policy_and_image_pin_port() {
     assert_eq!((evaluate_thread_detach(&StubPinner(true)), evaluate_thread_detach(&StubPinner(false))), (DetachDecision::SafeToDetach, DetachDecision::MustJoinSynchronously));
 }
 
+#[test]
+fn presentation_policy_recovery_actions_bounded_retry_and_cpu_fallback_contract() {
+    // Distinct recoverable classes map to dedicated actions; DeviceLost retires immediately.
+    assert_eq!(PresentationPolicy::recovery_action(GpuErrorClass::SwapchainOutOfDate, 0, 3), GpuRecoveryAction::RebuildSwapchain);
+    assert_eq!(PresentationPolicy::recovery_action(GpuErrorClass::SurfaceLost, 0, 3), GpuRecoveryAction::RecreateSurface);
+    assert_eq!(PresentationPolicy::recovery_action(GpuErrorClass::OutOfMemory, 0, 3), GpuRecoveryAction::ShrinkCachesAndRetry);
+    assert_eq!(PresentationPolicy::recovery_action(GpuErrorClass::TransientBackend, 0, 3), GpuRecoveryAction::RetryAfterBackoff);
+    assert_eq!(PresentationPolicy::recovery_action(GpuErrorClass::DeviceLost, 0, 3), GpuRecoveryAction::RetireToCpuFallback);
+    // Exhausted retry budget retires recoverable errors cleanly.
+    assert_eq!(PresentationPolicy::recovery_action(GpuErrorClass::OutOfMemory, 3, 3), GpuRecoveryAction::RetireToCpuFallback);
+
+    // Bounded retry respects elapsed cooldown time AND DriverFingerprint change.
+    let v1 = fp("550.54.14");
+    let v2 = fp("560.35.03");
+    let mut gate = GpuRetryGate::new(v1.clone(), 2, 500, 4_000);
+    assert_eq!(gate.record_failure(GpuErrorClass::OutOfMemory, v1.clone()), GpuRecoveryAction::ShrinkCachesAndRetry);
+    assert!(!gate.is_retired());
+    assert_eq!(gate.cooldown_ms(), 500);
+    assert_eq!(gate.evaluate_retry(250, &v1), HardwareRetryDecision::StayCpu);
+    assert_eq!(gate.evaluate_retry(500, &v1), HardwareRetryDecision::RetryHardware { force_full_target_rebuild: true });
+
+    // Second recoverable failure reaches max_attempts (2) -> immediately retires AND sets retired=true
+    // so Wayland surfaces detach cleanly instead of leaving evaluate_retry stuck in StayCpu with a live swapchain.
+    assert_eq!(gate.record_failure(GpuErrorClass::SurfaceLost, v1.clone()), GpuRecoveryAction::RetireToCpuFallback);
+    assert!(gate.is_retired(), "max_attempts-th failure must set retired = true immediately");
+    assert_eq!(gate.evaluate_retry(10_000, &v1), HardwareRetryDecision::StayCpu);
+    // DriverFingerprint change unlocks a fresh hardware retry with full target reconstruction!
+    assert_eq!(gate.evaluate_retry(0, &v2), HardwareRetryDecision::RetryHardware { force_full_target_rebuild: true });
+
+    // D3D11 HRESULT error propagation (`FfiError::D3d11`) routes through `classify_d3d11_hresult`.
+    use morf_hal_native::FfiError;
+    assert_eq!(FfiError::D3d11 { call: "CreateTexture2D", hresult: 0x8007_000Eu32 as i32 }.classify(), GpuErrorClass::OutOfMemory);
+    assert_eq!(FfiError::D3d11 { call: "Present1", hresult: 0x887A_0005u32 as i32 }.classify(), GpuErrorClass::DeviceLost);
+    assert_eq!(FfiError::D3d11 { call: "Present1", hresult: 0x887A_0006u32 as i32 }.classify(), GpuErrorClass::DeviceLost);
+    assert_eq!(FfiError::D3d11 { call: "Present1", hresult: 0x887A_0007u32 as i32 }.classify(), GpuErrorClass::DeviceLost);
+    assert_eq!(FfiError::D3d11 { call: "Present1", hresult: 0x887A_0020u32 as i32 }.classify(), GpuErrorClass::DeviceLost);
+    assert_eq!(FfiError::D3d11 { call: "ResizeBuffers", hresult: 0x887A_0022u32 as i32 }.classify(), GpuErrorClass::SwapchainOutOfDate);
+
+    // DeviceLost immediately retires on the same driver, but a new driver fingerprint unlocks retry.
+    let mut lost_gate = GpuRetryGate::new(v1.clone(), 3, 500, 4_000);
+    assert_eq!(lost_gate.record_failure(GpuErrorClass::DeviceLost, v1.clone()), GpuRecoveryAction::RetireToCpuFallback);
+    assert!(lost_gate.is_retired());
+    assert_eq!(lost_gate.evaluate_retry(60_000, &v1), HardwareRetryDecision::StayCpu);
+    assert_eq!(lost_gate.evaluate_retry(0, &v2), HardwareRetryDecision::RetryHardware { force_full_target_rebuild: true });
+
+    // Explicit premultiplied-alpha / sRGB / tight row-pitch invariants for CPU fallback buffers.
+    let ok = CpuFallbackPixelContract::rgba8_premul_srgb(320, 200);
+    assert!(ok.premultiplied_alpha && ok.srgb_color_space && ok.row_pitch_bytes == 320 * 4);
+    assert_eq!(ok.validate_buffer(320 * 200 * 4), Ok(()));
+    assert!(ok.validate_buffer(320 * 200 * 4 - 4).is_err());
+    let mut non_premul = ok;
+    non_premul.premultiplied_alpha = false;
+    assert!(non_premul.validate_buffer(320 * 200 * 4).is_err());
+    let mut non_srgb = ok;
+    non_srgb.srgb_color_space = false;
+    assert!(non_srgb.validate_buffer(320 * 200 * 4).is_err());
+    let mut bad_pitch = ok;
+    bad_pitch.row_pitch_bytes = 320 * 3;
+    assert!(bad_pitch.validate_buffer(320 * 200 * 3).is_err());
+}
+
 #[cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
 #[test]
 fn size_classed_post_output_reuses_image_and_matches_oracle() {
