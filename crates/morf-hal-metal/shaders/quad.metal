@@ -384,8 +384,16 @@ fragment float4 fs_main(VsOut in [[stage_in]],
         uint g = meta.w;
         if (!bake && (flags & 1u) != 0u) {
             int2 atl = int2(int(g & 65535u), int(g >> 16u));
-            int2 tc = atl + int2(floor(frag_px)) - int2(rect.xy);
-            col = premul(fill) * glyph_atlas.read(uint2(uint(tc.x), uint(tc.y)), 0).r;
+            int2 loc = int2(floor(frag_px)) - int2(floor(rect.xy));
+            int2 sz = int2(rect.zw);
+            float cov = 0.0f;
+            if (loc.x >= 0 && loc.y >= 0 && loc.x < sz.x && loc.y < sz.y) {
+                int max_x = max(int(glyph_atlas.get_width()) - 1, 0);
+                int max_y = max(int(glyph_atlas.get_height()) - 1, 0);
+                int2 tc = int2(clamp(atl.x + loc.x, 0, max_x), clamp(atl.y + loc.y, 0, max_y));
+                cov = glyph_atlas.read(uint2(uint(tc.x), uint(tc.y)), 0).r;
+            }
+            col = premul(fill) * cov;
         } else {
             float4 bb = gc(glyph_curves, g);
             float sc = bake ? fill.z : styles[s3 + 1u].x;

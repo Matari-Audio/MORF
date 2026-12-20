@@ -991,6 +991,220 @@ impl Border {
     }
 }
 
+/// Horizontal alignment for [`Draw::Text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DrawTextAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+/// Font metrics snapshot carried by [`DrawFont`] so [`Draw::bounds`] computes exact ink extents
+/// without coupling `morf-geometry` to `morf-font`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawFontMetrics {
+    pub units_per_em: u16,
+    pub ascent: i16,
+    pub ink_ascent: i16,
+    pub descent: i16,
+    pub ink_descent: i16,
+    pub x_min: i16,
+    pub x_max: i16,
+    pub line_gap: i16,
+}
+
+type DrawFontMeasureFn = fn(&(dyn std::any::Any + Send + Sync), &str, f32, &[([u8; 4], f32)], u16) -> f32;
+
+/// Opaque handle to a parsed font face (e.g. `morf_font::FontFace`) carried inside [`DrawText`].
+#[derive(Clone)]
+pub struct DrawFont {
+    content_hash: u64,
+    metrics: DrawFontMetrics,
+    measure_fn: DrawFontMeasureFn,
+    face: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for DrawFont {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrawFont").field("content_hash", &self.content_hash).field("metrics", &self.metrics).finish()
+    }
+}
+
+impl PartialEq for DrawFont {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.face, &other.face) || self.content_hash == other.content_hash
+    }
+}
+
+impl DrawFont {
+    /// Creates an opaque font handle wrapping `face` with its `content_hash`, `metrics`, and width measurer.
+    #[must_use]
+    pub fn new<T: Send + Sync + 'static>(
+        face: std::sync::Arc<T>,
+        content_hash: u64,
+        metrics: DrawFontMetrics,
+        measure_fn: DrawFontMeasureFn,
+    ) -> Self {
+        Self { content_hash, metrics, measure_fn, face }
+    }
+
+    #[inline] #[must_use] pub const fn content_hash(&self) -> u64 { self.content_hash }
+    #[inline] #[must_use] pub const fn metrics(&self) -> DrawFontMetrics { self.metrics }
+    #[inline] #[must_use] pub fn downcast_ref<T: 'static>(&self) -> Option<&T> { self.face.downcast_ref::<T>() }
+    #[inline] #[must_use] pub fn measure_width(&self, text: &str, size_px: f32, axes: &[([u8; 4], f32)], weight: u16) -> f32 {
+        (self.measure_fn)(&*self.face, text, size_px, axes, weight)
+    }
+}
+
+/// Shaped-text draw specification for [`Draw::Text`] inside vector canvases (e.g. plot axes and readouts).
+///
+/// When `rect.w <= 0.0`, `align` anchors around the point `rect.x` (`Start`: left at `x`, `Center`: centered at `x`,
+/// `End`: right at `x`). When `rect.w > 0.0`, `align` aligns inside `[rect.x, rect.x + rect.w]` matching `PaintCmd::Text`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawText {
+    pub rect: Rect,
+    pub text: String,
+    pub size_px: f32,
+    pub color: [f32; 4],
+    pub font: Option<DrawFont>,
+    pub weight: u16,
+    pub axes: Vec<([u8; 4], f32)>,
+    pub align: DrawTextAlign,
+    pub clip: Option<Rect>,
+}
+
+impl DrawText {
+    /// Creates a point-anchored text spec at `pos` (`rect.w = 0, rect.h = 0`).
+    #[must_use]
+    pub fn new(pos: Point, text: impl Into<String>, size_px: f32, color: [f32; 4]) -> Self {
+        Self {
+            rect: Rect { x: pos.x, y: pos.y, w: 0.0, h: 0.0 },
+            text: text.into(),
+            size_px,
+            color,
+            font: None,
+            weight: 400,
+            axes: Vec::new(),
+            align: DrawTextAlign::Start,
+            clip: None,
+        }
+    }
+
+    /// Creates a box-anchored text spec inside `rect` (matching `PaintCmd::Text` placement).
+    #[must_use]
+    pub fn in_rect(rect: Rect, text: impl Into<String>, size_px: f32, color: [f32; 4]) -> Self {
+        Self { rect, ..Self::new(Point::new(rect.x, rect.y), text, size_px, color) }
+    }
+
+    #[must_use] pub fn font(mut self, face: DrawFont) -> Self { self.font = Some(face); self }
+    #[must_use] pub fn font_opt(mut self, face: Option<DrawFont>) -> Self { self.font = face; self }
+    #[must_use] pub fn weight(mut self, weight: u16) -> Self { self.weight = weight; self }
+    #[must_use] pub fn axes(mut self, axes: Vec<([u8; 4], f32)>) -> Self { self.axes = axes; self }
+    #[must_use] pub fn align(mut self, align: DrawTextAlign) -> Self { self.align = align; self }
+    #[must_use] pub fn clip(mut self, clip: Rect) -> Self { self.clip = Some(clip); self }
+
+    /// Conservative ink bounding rectangle in this draw's coordinate space.
+    #[must_use]
+    pub fn ink_bounds(&self) -> Option<Rect> { self.ink_bounds_scaled(1.0) }
+
+    /// Conservative ink bounding rectangle scaled uniformly by `s` (zero heap allocations).
+    #[must_use]
+    pub fn ink_bounds_scaled(&self, s: f32) -> Option<Rect> {
+        if self.text.is_empty()
+            || !s.is_finite()
+            || s <= 0.0
+            || !self.size_px.is_finite()
+            || self.size_px <= 0.0
+            || !self.rect.x.is_finite()
+            || !self.rect.y.is_finite()
+            || !self.rect.w.is_finite()
+            || !self.rect.h.is_finite()
+        {
+            return None;
+        }
+        let rect = Rect { x: self.rect.x * s, y: self.rect.y * s, w: self.rect.w * s, h: self.rect.h * s };
+        let ssz = (self.size_px * s).max(1.0);
+        let fb_sz = ssz.max(6.0);
+        let mut n_lines = 0usize;
+        let mut max_w = 0.0f32;
+        for line in self.text.split('\n') {
+            n_lines += 1;
+            let lw = self.font.as_ref().map_or_else(
+                || line.chars().count() as f32 * fb_sz * 0.56,
+                |f| f.measure_width(line, ssz, &self.axes, self.weight),
+            );
+            max_w = max_w.max(lw);
+        }
+        let n_lines = n_lines.max(1);
+        let (asc, ink_asc, desc, ink_desc, line_h, glyph_h, left_oh, right_oh) = if let Some(m) = self
+            .font
+            .as_ref()
+            .map(DrawFont::metrics)
+            .filter(|m| m.units_per_em > 0)
+        {
+            let sc = ssz / f32::from(m.units_per_em);
+            let a = f32::from(m.ascent.max(0)) * sc;
+            let ia = f32::from(m.ink_ascent.max(0)) * sc;
+            let d = f32::from(m.descent.min(0)) * sc;
+            let id = f32::from(m.ink_descent.min(0)) * sc;
+            let lh = ((f32::from(m.ascent) - f32::from(m.descent) + f32::from(m.line_gap.max(0))) * sc).max(ssz * 1.15);
+            let lo = (-f32::from(m.x_min.min(0))) * sc;
+            let ro = (f32::from(m.x_max) - f32::from(m.units_per_em)).max(0.0) * sc;
+            (a, ia, d, id, lh, (a - d).max(0.0), lo, ro)
+        } else {
+            let lh = fb_sz * 1.25;
+            (fb_sz * 0.8, fb_sz * 0.8, -(fb_sz * 0.2), -(fb_sz * 0.2), lh, lh, 0.0, 0.0)
+        };
+        let top_y = if rect.h > 0.0 {
+            let block_h = if n_lines <= 1 { glyph_h } else { n_lines as f32 * line_h };
+            rect.y + (rect.h - block_h) * 0.5
+        } else {
+            rect.y
+        };
+        let first_by = if n_lines <= 1 {
+            let raw = if rect.h > 0.0 {
+                (rect.y + rect.h * 0.5) + (asc + desc) * 0.5
+            } else {
+                rect.y + asc
+            };
+            (raw + 1e-3).round()
+        } else {
+            (top_y + asc + 1e-3).round()
+        };
+        let last_by = if n_lines <= 1 {
+            first_by
+        } else {
+            (top_y + (n_lines - 1) as f32 * line_h + asc + 1e-3).round()
+        };
+        let lx = if rect.w <= 0.0 {
+            match self.align {
+                DrawTextAlign::Start => rect.x,
+                DrawTextAlign::Center => rect.x - max_w * 0.5,
+                DrawTextAlign::End => rect.x - max_w,
+            }
+        } else {
+            rect.x + match self.align {
+                DrawTextAlign::Start => 0.0,
+                DrawTextAlign::Center => ((rect.w - max_w) * 0.5).max(0.0),
+                DrawTextAlign::End => (rect.w - max_w).max(0.0),
+            }
+        };
+        let pad_x = (ssz * 0.25).max(3.0);
+        let pad_y = 2.0f32;
+        let x0 = lx - pad_x.max(left_oh + 2.0);
+        let x1 = (lx + max_w).max(rect.x + rect.w) + pad_x.max(right_oh + 2.0);
+        let y0 = (first_by - ink_asc).min(rect.y) - pad_y;
+        let y1 = (last_by - ink_desc).max(rect.y + rect.h) + pad_y;
+        let r = Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) };
+        let r = match self.clip {
+            Some(c) => intersect_rect(r, Rect { x: c.x * s, y: c.y * s, w: c.w * s, h: c.h * s }),
+            None => r,
+        };
+        (r.w > 0.0 && r.h > 0.0).then_some(r)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Draw {
     Fill { path: Path, paint: Paint, rule: FillRule },
@@ -1015,6 +1229,8 @@ pub enum Draw {
     GraphFill { rect: Rect, values: Vec<f32>, baseline: f32, fill_pos: [f32; 4], fill_neg: [f32; 4] },
     /// An [`crate::Image`] drawn inside `rect` with [`crate::ImageStyle`] (MORF 1 `Draw::image` equivalent).
     Image { rect: Rect, image: crate::Image, style: crate::ImageStyle },
+    /// Shaped text rendered through the shared glyph-atlas pipeline (CPU and GPU parity with `PaintCmd::Text`).
+    Text(Box<DrawText>),
 }
 
 impl Draw {
@@ -1035,6 +1251,18 @@ impl Draw {
     /// Draws `image` across `rect` with explicit [`crate::ImageStyle`] (filter, tint, fit, radii, 9-slice).
     pub fn image_styled(rect: Rect, image: crate::Image, style: crate::ImageStyle) -> Self {
         Self::Image { rect, image, style }
+    }
+    /// Draws point-anchored text at `pos` with linear RGBA `color`.
+    pub fn text(pos: Point, text: impl Into<String>, size_px: f32, color: [f32; 4]) -> Self {
+        Self::Text(Box::new(DrawText::new(pos, text, size_px, color)))
+    }
+    /// Draws box-anchored text inside `rect` with linear RGBA `color` (matching `PaintCmd::Text`).
+    pub fn text_in(rect: Rect, text: impl Into<String>, size_px: f32, color: [f32; 4]) -> Self {
+        Self::Text(Box::new(DrawText::in_rect(rect, text, size_px, color)))
+    }
+    /// Draws styled text specified by [`DrawText`].
+    pub fn text_styled(spec: DrawText) -> Self {
+        Self::Text(Box::new(spec))
     }
     /// Clips `ops` to a rounded or squircle rectangle (`squircle_n = 2.0` for circular corners).
     pub fn clip_rounded(rect: Rect, radii: [f32; 4], squircle_n: f32, ops: Vec<Draw>) -> Self {
@@ -1094,10 +1322,22 @@ impl Draw {
                 Self::GraphFill { rect: xr(rect), values, baseline: *baseline * sy + ty, fill_pos: fp, fill_neg: fn_ }
             }
             Self::Image { rect, image, style } => Self::Image { rect: xr(rect), image: image.clone(), style: style.scaled(s) },
+            Self::Text(t) => Self::Text(Box::new(DrawText {
+                rect: xr(&t.rect),
+                text: t.text.clone(),
+                size_px: t.size_px * s,
+                color: t.color,
+                font: t.font.clone(),
+                weight: t.weight,
+                axes: t.axes.clone(),
+                align: t.align,
+                clip: t.clip.map(|c| xr(&c)),
+            })),
         }
     }
 
     /// Rotates vector draw commands clockwise by `radians` around `(cx, cy)`.
+    /// (`Draw::Text` orbits its anchor upright and translates any attached clip rect alongside it.)
     #[must_use]
     pub fn rotate_around(&self, cx: f32, cy: f32, radians: f32) -> Self {
         if !cx.is_finite() || !cy.is_finite() || !radians.is_finite() || radians == 0.0 {
@@ -1137,6 +1377,19 @@ impl Draw {
                 paint: paint.rotate_around(cx, cy, radians),
             },
             Self::Columns { .. } | Self::GraphFill { .. } | Self::Image { .. } => self.clone(),
+            Self::Text(t) => {
+                let c = t.rect.center();
+                let rc = rp(c);
+                let (dx, dy) = (rc.x - c.x, rc.y - c.y);
+                let mut next = (**t).clone();
+                next.rect.x += dx;
+                next.rect.y += dy;
+                if let Some(clip) = &mut next.clip {
+                    clip.x += dx;
+                    clip.y += dy;
+                }
+                Self::Text(Box::new(next))
+            }
         }
     }
 
@@ -1152,6 +1405,7 @@ impl Draw {
             Self::Polyline { points, .. } => points.iter().map(|&(p, w)| grow(Rect { x: p.x, y: p.y, w: 0.0, h: 0.0 }, w.max(0.0) * 0.5 * core::f32::consts::SQRT_2)).reduce(union_rect),
             Self::Columns { rect, .. } | Self::Image { rect, .. } | Self::GraphFill { rect, .. } => Some(*rect),
             Self::Wedge { center, radius, .. } => { let r = radius.max(0.0); Some(Rect { x: center.x - r, y: center.y - r, w: r * 2.0, h: r * 2.0 }) }
+            Self::Text(t) => t.ink_bounds(),
         }
     }
 

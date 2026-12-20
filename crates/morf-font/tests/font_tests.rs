@@ -1506,3 +1506,254 @@ fn outline_glyph_hinted_real_system_truetype_font_if_present() {
             .is_empty()
     );
 }
+
+#[test]
+fn hint_size_q6_represents_fractional_dpi_sizes_exactly_and_disables_hero_or_invalid() {
+    for &px in &[9.5f32, 11.0, 11.875, 13.75, 14.25, 16.5, 48.0] {
+        let q6 = morf_font::hint_size_q6(px);
+        assert!(q6 > 0, "expected non-zero q6 for {px}");
+        assert!(
+            (morf_font::hint_px_from_q6(q6) - px).abs() < 1e-6,
+            "fractional DPI size {px} must round-trip bit-exactly via q6={q6}"
+        );
+    }
+    assert_eq!(morf_font::hint_size_q6(0.25), 64);
+    assert_eq!(morf_font::hint_size_q6(48.01), 0);
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(morf_font::hint_size_q6(bad), 0, "expected 0 for {bad}");
+    }
+}
+
+#[test]
+fn fractional_dpi_hinting_is_monotonic_with_zero_cap_slits_even_with_stub_prep_table() {
+    // Synthetic TrueType font modeled after modern variable grotesks:
+    // - cap height 700, x-height 486, head.yMax = 1081 > ascent = 984 (+10% overshoot), descent = -292
+    // - includes a minimal 8-byte `prep` stub table (no fpgm/cvt/glyph instructions), verifying the
+    //   vertical autohinter still runs instead of falling into an instruction-less native TT no-op.
+    let glyph_t = encode_simple_glyf(&[&[
+        (240, 0, true),
+        (360, 0, true),
+        (360, 590, true),
+        (560, 590, true),
+        (560, 700, true),
+        (40, 700, true),
+        (40, 590, true),
+        (240, 590, true),
+    ]]);
+    let glyph_h = encode_simple_glyf(&[&[
+        (80, 0, true),
+        (190, 0, true),
+        (190, 300, true),
+        (450, 300, true),
+        (450, 0, true),
+        (560, 0, true),
+        (560, 700, true),
+        (450, 700, true),
+        (450, 400, true),
+        (190, 400, true),
+        (190, 700, true),
+        (80, 700, true),
+    ]]);
+    let glyph_o = encode_simple_glyf(&[
+        &[
+            (320, 0, true),
+            (600, 0, false),
+            (600, 350, true),
+            (600, 700, false),
+            (320, 700, true),
+            (40, 700, false),
+            (40, 350, true),
+            (40, 0, false),
+        ],
+        &[
+            (320, 100, true),
+            (140, 100, false),
+            (140, 350, true),
+            (140, 600, false),
+            (320, 600, true),
+            (500, 600, false),
+            (500, 350, true),
+            (500, 100, false),
+        ],
+    ]);
+    let glyphs = [Vec::new(), glyph_t, glyph_h, glyph_o];
+    let mut loca_u32 = vec![0u32];
+    for g in &glyphs {
+        loca_u32.push(loca_u32.last().copied().unwrap_or(0) + g.len() as u32);
+    }
+    let loca: Vec<u8> = loca_u32.into_iter().flat_map(u32::to_be_bytes).collect();
+    let cmap = build_cmap_fmt12(&[
+        ('T' as u32, 'T' as u32, 1),
+        ('H' as u32, 'H' as u32, 2),
+        ('O' as u32, 'O' as u32, 3),
+    ]);
+    let mut tables =
+        valid_base_tables(4, &[(500, 0), (600, 40), (640, 80), (640, 40)], cmap, false);
+    // Patch head.yMin = -274, head.yMax = 1081 and hhea.ascent = 984, hhea.descent = -292.
+    for (tag, data) in &mut tables {
+        if tag == b"head" {
+            data[38..40].copy_from_slice(&(-274i16).to_be_bytes());
+            data[42..44].copy_from_slice(&1081i16.to_be_bytes());
+        } else if tag == b"hhea" {
+            data[4..6].copy_from_slice(&984i16.to_be_bytes());
+            data[6..8].copy_from_slice(&(-292i16).to_be_bytes());
+        }
+    }
+    // Add a stub `prep` table (PUSHW 511, SCANCTRL, PUSHB 1, SCANTYPE) with no fpgm/cvt.
+    let prep = vec![0xB8, 0x01, 0xFF, 0x85, 0xB0, 0x01, 0x8D, 0x00];
+    tables.extend([
+        (*b"glyf", glyphs.concat()),
+        (*b"loca", loca),
+        (*b"prep", prep),
+    ]);
+    let face =
+        FontFace::from_bytes(&pack_sfnt_sorted(0x0001_0000, tables)).expect("parse stub-prep ttf");
+    assert_eq!(face.ascent, 984);
+    assert_eq!(face.y_max, 1081);
+    assert_eq!(face.ink_ascent(), 1081);
+
+    let mut scratch = RasterScratch::new();
+    let mut prev_cap_y = 0.0f32;
+    for px in [9.5f32, 11.0, 11.875, 13.75, 14.25, 16.5] {
+        let m = morf_font::placement::LineMetrics::for_face(Some(&face), px);
+        let out_t =
+            morf_font::placement::outline_for_render(&face, 1, m.hint_q6, m.outline_px, &[])
+                .expect("hinted T");
+        let out_h =
+            morf_font::placement::outline_for_render(&face, 2, m.hint_q6, m.outline_px, &[])
+                .expect("hinted H");
+        let max_y = |out: &morf_font::GlyphOutline| {
+            out.contours
+                .iter()
+                .flat_map(|c| {
+                    std::iter::once(c.start.y).chain(c.segments.iter().map(|s| match *s {
+                        Segment::Line { to } | Segment::Quad { to, .. } => to.y,
+                    }))
+                })
+                .fold(f32::NEG_INFINITY, f32::max)
+                * m.outline_scale
+        };
+        let ty = max_y(&out_t);
+        let hy = max_y(&out_h);
+        assert!(
+            (ty - ty.round()).abs() < 0.01 && (hy - hy.round()).abs() < 0.01,
+            "px={px}: cap-height must snap to integer grid, got T={ty:.4}, H={hy:.4}"
+        );
+        assert!(
+            (ty - hy).abs() < 0.01,
+            "px={px}: sibling caps T and H must share cap-height row ({ty:.3} vs {hy:.3})"
+        );
+        assert!(
+            ty + 1e-4 >= prev_cap_y,
+            "px={px}: cap-height dropped non-monotonically from {prev_cap_y:.3} to {ty:.3}"
+        );
+        prev_cap_y = ty;
+
+        let rt = rasterize_outline_subpixel(&out_t, m.outline_px, 0.0, &mut scratch);
+        let top_max = (0..rt.width).map(|x| rt.bitmap[x]).max().unwrap_or(0);
+        assert!(
+            top_max >= 200,
+            "px={px}: flat cap top row must be crisp (>= 200/255, zero horizontal slit), got {top_max}"
+        );
+    }
+
+    // Sibling baseline snapping stability near a half-pixel boundary.
+    let m = morf_font::placement::LineMetrics::for_face(Some(&face), 11.875);
+    let by_a = morf_font::placement::line_baseline(100.0 - 1e-5, 20.0, 100.0, 0, 1, &m);
+    let by_b = morf_font::placement::line_baseline(100.0 + 1e-5, 20.0, 100.0, 0, 1, &m);
+    assert_eq!(
+        by_a, by_b,
+        "sibling labels on the same row must never diverge by 1px"
+    );
+}
+
+#[test]
+fn head_ymax_overshoot_keeps_typographic_line_and_baseline_while_expanding_ink_bounds() {
+    let build_face = |head_y_max: i16| {
+        let mut tables = valid_base_tables(
+            2,
+            &[(500, 0), (600, 0)],
+            build_cmap_fmt4_single(u16::from(b'H'), 1),
+            false,
+        );
+        for (tag, data) in &mut tables {
+            if tag == b"head" {
+                data[18..20].copy_from_slice(&1000u16.to_be_bytes());
+                data[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+                data[42..44].copy_from_slice(&head_y_max.to_be_bytes());
+            } else if tag == b"hhea" {
+                data[4..6].copy_from_slice(&1000i16.to_be_bytes());
+                data[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+                data[8..10].copy_from_slice(&0i16.to_be_bytes());
+            }
+        }
+        let (glyf, loca) = build_triangle_glyf_loca(2);
+        tables.extend([(*b"glyf", glyf), (*b"loca", loca)]);
+        FontFace::from_bytes(&pack_sfnt_sorted(0x0001_0000, tables)).expect("parse synthetic ttf")
+    };
+
+    let regular = build_face(1000);
+    let overshoot = build_face(1200);
+    assert_eq!(regular.ascent, 1000);
+    assert_eq!(overshoot.ascent, 1000);
+    assert_eq!(regular.ink_ascent(), 1000);
+    assert_eq!(overshoot.ink_ascent(), 1200);
+
+    let px = 15.0f32;
+    let m_reg = morf_font::placement::LineMetrics::for_face(Some(&regular), px);
+    let m_ov = morf_font::placement::LineMetrics::for_face(Some(&overshoot), px);
+
+    // Typographic layout metrics and baselines MUST NOT shift when head.yMax > ascent.
+    assert_eq!(m_reg.glyph_h, m_ov.glyph_h);
+    assert_eq!(m_reg.line_h, m_ov.line_h);
+    let rect = [10.0f32, 20.0, 120.0, 24.0];
+    let top_reg = morf_font::placement::text_block_top_y(rect[1], rect[3], 1, &m_reg);
+    let top_ov = morf_font::placement::text_block_top_y(rect[1], rect[3], 1, &m_ov);
+    assert_eq!(top_reg, top_ov);
+    assert_eq!(
+        morf_font::placement::line_baseline(rect[1], rect[3], top_reg, 0, 1, &m_reg),
+        morf_font::placement::line_baseline(rect[1], rect[3], top_ov, 0, 1, &m_ov),
+    );
+    let top2_reg = morf_font::placement::text_block_top_y(rect[1], rect[3], 2, &m_reg);
+    let top2_ov = morf_font::placement::text_block_top_y(rect[1], rect[3], 2, &m_ov);
+    assert_eq!(top2_reg, top2_ov);
+    assert_eq!(
+        morf_font::placement::line_baseline(rect[1], rect[3], top2_reg, 1, 2, &m_reg),
+        morf_font::placement::line_baseline(rect[1], rect[3], top2_ov, 1, 2, &m_ov),
+    );
+
+    // Ink/damage bounds MUST still extend upward to cover head.yMax overshoot inside a tight box.
+    let tight_rect = [10.0f32, 20.0, 120.0, m_reg.glyph_h];
+    let ink_reg = morf_font::placement::text_ink_bounds(
+        tight_rect,
+        morf_font::placement::TextAlignMode::Start,
+        false,
+        40.0,
+        1,
+        Some(&regular),
+        px,
+    );
+    let ink_ov = morf_font::placement::text_ink_bounds(
+        tight_rect,
+        morf_font::placement::TextAlignMode::Start,
+        false,
+        40.0,
+        1,
+        Some(&overshoot),
+        px,
+    );
+    assert!(
+        ink_ov[1] < ink_reg[1] - 2.5,
+        "head.yMax=1200 must expand ink_bounds top upward vs head.yMax=1000 ({ink_ov:?} vs {ink_reg:?})"
+    );
+
+    // Faceless fallback measurement must clamp to 6.0 px (matching rasterization) so tiny labels never under-damage.
+    let tiny_w =
+        morf_font::placement::FallbackLineMetrics::measure_width("01234567890123456789", 4.0);
+    let fm = morf_font::placement::FallbackLineMetrics::for_line(0.0, 4.0);
+    assert!(
+        (tiny_w - 20.0 * fm.adv).abs() < 1e-4 && tiny_w >= 67.0,
+        "4px faceless fallback measure_width ({tiny_w}) must match 6px raster advance ({})",
+        20.0 * fm.adv
+    );
+}

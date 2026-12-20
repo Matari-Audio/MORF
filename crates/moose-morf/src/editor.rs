@@ -17,9 +17,9 @@ use morf_hal_native::resilience::{
     PresentationPolicy, ProbeError, SentinelStore,
 };
 use morf_hal_native::{
-    AdapterFilter, AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect,
-    BlendMode, FfiError, FrameDamage, GpuFrame, GpuPresenter, GpuSubmitError, NativeSurface,
-    glyph_curve_uploads, ramp_atlas_uploads,
+    AdapterFilter, AtlasTextureDesc, AtlasTextureId, BlendMode, FfiError, FrameDamage, GpuFrame,
+    GpuPresenter, GpuSubmitError, NativeSurface, pending_glyph_curve_uploads,
+    pending_ramp_atlas_uploads,
 };
 pub use morf_hal_native::{
     ComputeAccess, ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc,
@@ -3113,19 +3113,21 @@ impl<V: View> MorfEditor<V> {
         let has_queued_compute = !pending_receipts.is_empty() || !pending_uploads.is_empty();
         self.sync_compute_handle();
         let mut damage = damage;
+        let mut curve_uploads = self.gpu_encoder.glyph_curves().dirty_rows().is_some();
+        let mut ramp_uploads = !self.gpu_encoder.ramp_atlas().dirty_rows().is_empty();
         let mut image_uploads = self.gpu_encoder.images().pending_bytes() > 0;
         let mut data_uploads = self.gpu_encoder.data().pending_bytes() > 0;
         let mut has_records = self.gpu_encoder.record_arena().has_pending();
         let submit_res = {
-            let mut uploads: Vec<_> = glyph_curve_uploads(
-                self.gpu_encoder.glyph_curves_mut(),
+            let mut uploads: Vec<_> = pending_glyph_curve_uploads(
+                self.gpu_encoder.glyph_curves(),
                 AtlasTextureId::GLYPH_CURVES,
                 &mut self.curve_staging,
             )
             .into_iter()
             .collect();
-            uploads.extend(ramp_atlas_uploads(
-                self.gpu_encoder.ramp_atlas_mut(),
+            uploads.extend(pending_ramp_atlas_uploads(
+                self.gpu_encoder.ramp_atlas(),
                 AtlasTextureId::COLOR_RAMP,
                 &mut self.ramp_staging,
             ));
@@ -3161,6 +3163,8 @@ impl<V: View> MorfEditor<V> {
                 Vec::new()
             };
             let fx = self.gpu_encoder.effects();
+            self.gpu
+                .set_glyph_curve_generation(self.gpu_encoder.glyph_curves().generation());
             match self.gpu.submit_frame_full(
                 &GpuFrame {
                     damage,
@@ -3177,26 +3181,6 @@ impl<V: View> MorfEditor<V> {
                 Err(GpuSubmitError::Ffi(FfiError::NeedsFullFrame))
                     if !matches!(damage, FrameDamage::Full) =>
                 {
-                    // Preserve any already-drained glyph/ramp uploads before re-encoding in full.
-                    let saved: Vec<(AtlasTextureId, AtlasFormat, AtlasUploadRect, u32, Vec<u8>)> =
-                        uploads
-                            .iter()
-                            .filter(|u| {
-                                matches!(
-                                    u.texture,
-                                    AtlasTextureId::GLYPH_CURVES | AtlasTextureId::COLOR_RAMP
-                                )
-                            })
-                            .map(|u| {
-                                (
-                                    u.texture,
-                                    u.format,
-                                    u.rect,
-                                    u.bytes_per_row,
-                                    u.bytes.to_vec(),
-                                )
-                            })
-                            .collect();
                     drop((rec_uploads, uploads));
                     self.gpu_encoder.set_cull(None);
                     if !self.encode_gpu(eff_scale, [pw, ph], None) {
@@ -3210,28 +3194,20 @@ impl<V: View> MorfEditor<V> {
                         return false;
                     }
                     damage = FrameDamage::Full;
+                    curve_uploads = self.gpu_encoder.glyph_curves().dirty_rows().is_some();
+                    ramp_uploads = !self.gpu_encoder.ramp_atlas().dirty_rows().is_empty();
                     image_uploads = self.gpu_encoder.images().pending_bytes() > 0;
                     data_uploads = self.gpu_encoder.data().pending_bytes() > 0;
                     has_records = self.gpu_encoder.record_arena().has_pending();
-                    let mut retry_uploads: Vec<AtlasUploadDesc<'_>> = saved
-                        .iter()
-                        .map(
-                            |(texture, format, rect, bytes_per_row, bytes)| AtlasUploadDesc {
-                                texture: *texture,
-                                format: *format,
-                                rect: *rect,
-                                bytes_per_row: *bytes_per_row,
-                                bytes: bytes.as_slice(),
-                            },
-                        )
-                        .collect();
-                    retry_uploads.extend(glyph_curve_uploads(
-                        self.gpu_encoder.glyph_curves_mut(),
+                    let mut retry_uploads: Vec<_> = pending_glyph_curve_uploads(
+                        self.gpu_encoder.glyph_curves(),
                         AtlasTextureId::GLYPH_CURVES,
                         &mut self.curve_staging,
-                    ));
-                    retry_uploads.extend(ramp_atlas_uploads(
-                        self.gpu_encoder.ramp_atlas_mut(),
+                    )
+                    .into_iter()
+                    .collect();
+                    retry_uploads.extend(pending_ramp_atlas_uploads(
+                        self.gpu_encoder.ramp_atlas(),
                         AtlasTextureId::COLOR_RAMP,
                         &mut self.ramp_staging,
                     ));
@@ -3256,6 +3232,8 @@ impl<V: View> MorfEditor<V> {
                         Vec::new()
                     };
                     let fx = self.gpu_encoder.effects();
+                    self.gpu
+                        .set_glyph_curve_generation(self.gpu_encoder.glyph_curves().generation());
                     self.gpu.submit_frame_full(
                         &GpuFrame {
                             damage,
@@ -3285,6 +3263,12 @@ impl<V: View> MorfEditor<V> {
                     self.compute.record_upload_bytes(&pending_uploads);
                     for r in pending_receipts {
                         self.compute.record_receipt(r);
+                    }
+                    if curve_uploads {
+                        self.gpu_encoder.glyph_curves_mut().clear_dirty();
+                    }
+                    if ramp_uploads {
+                        self.gpu_encoder.ramp_atlas_mut().clear_dirty();
                     }
                     if image_uploads {
                         self.gpu_encoder.images_mut().sent();

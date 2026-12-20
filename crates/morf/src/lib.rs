@@ -30,8 +30,8 @@ pub mod viewport;
 
 pub use dsl::{
     A11y, BorderRamp, El, Fit, Font, GridTrack, Id, Image, ImageFilter, ImageFormat, ImageStyle,
-    IntoOutline, MemoToken, Outline, ScrollAxis, TextAlign, TextStr, ValueToneMap, presets,
-    text_fmt, text_str,
+    IntoOutline, MemoToken, Outline, ScrollAxis, TextAlign, TextStr, ValueToneMap, draw_font,
+    presets, text_fmt, text_str,
 };
 pub use effect::{
     BlendMode, ColorMatrix, Effect, EffectChain, EffectFn, EffectOp, EffectShaderDesc, ShaderEffect,
@@ -41,7 +41,7 @@ pub use grip::{
     window_resize_grip_with_edges,
 };
 pub use morf_core::{Rect, Size};
-pub use morf_geometry::{Border, BorderAlign};
+pub use morf_geometry::{Border, BorderAlign, DrawFont, DrawFontMetrics, DrawText, DrawTextAlign};
 pub use morf_theme::{Color, Corners, Look};
 pub use renderer::{
     GroupSpan, KeyedSpan, PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer, fallback_glyph_bits,

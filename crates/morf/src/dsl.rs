@@ -82,6 +82,59 @@ impl Font {
     pub fn measure(&self, text: &str, size_px: f32, axes: &[([u8; 4], f32)]) -> Size {
         measure_text_with_face(self.face.as_deref(), text, size_px, axes)
     }
+
+    /// Wraps this font's parsed face into a [`morf_geometry::DrawFont`] for [`morf_geometry::Draw::Text`].
+    #[must_use]
+    pub fn draw_font(&self) -> Option<morf_geometry::DrawFont> {
+        self.face.as_ref().map(draw_font)
+    }
+}
+
+/// Wraps a parsed [`morf_font::FontFace`] into a [`morf_geometry::DrawFont`] for [`morf_geometry::Draw::Text`].
+#[must_use]
+pub fn draw_font(face: &Arc<morf_font::FontFace>) -> morf_geometry::DrawFont {
+    fn measure(
+        any: &(dyn std::any::Any + Send + Sync),
+        text: &str,
+        size_px: f32,
+        axes: &[([u8; 4], f32)],
+        weight: u16,
+    ) -> f32 {
+        let Some(f) = any.downcast_ref::<morf_font::FontFace>() else {
+            return morf_font::placement::FallbackLineMetrics::measure_width(text, size_px);
+        };
+        let packed = morf_font::placement::PackedAxes::pack(axes, weight);
+        f.measure_text_width(text, size_px, packed.as_slice())
+    }
+    let mut ink_ascent = face.ink_ascent();
+    let mut ink_descent = face.ink_descent();
+    let mut x_min = face.x_min;
+    let mut x_max = face.x_max;
+    if face.units_per_em > 0 {
+        for sub in face.fallbacks() {
+            if sub.units_per_em == 0 {
+                continue;
+            }
+            let ratio = f32::from(face.units_per_em) / f32::from(sub.units_per_em);
+            let clamp_i16 = |v: f32| v.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            ink_ascent = ink_ascent.max(clamp_i16((f32::from(sub.ink_ascent()) * ratio).ceil()));
+            ink_descent =
+                ink_descent.min(clamp_i16((f32::from(sub.ink_descent()) * ratio).floor()));
+            x_min = x_min.min(clamp_i16((f32::from(sub.x_min) * ratio).floor()));
+            x_max = x_max.max(clamp_i16((f32::from(sub.x_max) * ratio).ceil()));
+        }
+    }
+    let metrics = morf_geometry::DrawFontMetrics {
+        units_per_em: face.units_per_em,
+        ascent: face.ascent,
+        ink_ascent,
+        descent: face.descent,
+        ink_descent,
+        x_min,
+        x_max,
+        line_gap: face.line_gap,
+    };
+    morf_geometry::DrawFont::new(Arc::clone(face), face.content_hash(), metrics, measure)
 }
 
 /// Compact UTF-8 string for [`ElKind::Text`] and [`crate::PaintCmd::Text`]: up to 22 bytes inline (0 heap allocs),
@@ -870,6 +923,17 @@ pub enum TextAlign {
     Start,
     Center,
     End,
+}
+
+impl From<TextAlign> for morf_font::placement::TextAlignMode {
+    #[inline]
+    fn from(a: TextAlign) -> Self {
+        match a {
+            TextAlign::Start => Self::Start,
+            TextAlign::Center => Self::Center,
+            TextAlign::End => Self::End,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

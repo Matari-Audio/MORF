@@ -81,6 +81,8 @@ pub struct GlyphCurves {
     dirty_from: Option<usize>,
     /// Times the texture filled and was cleared.
     pub resets: u64,
+    /// Monotonic curve-texture generation ID (starts at 1, increments on every [`Self::reset`]).
+    generation: u64,
     bands: Vec<Vec<u32>>,
 }
 
@@ -88,6 +90,9 @@ pub struct GlyphCurves {
 impl GlyphCurves {
     /// Texels the texture holds.
     pub const CAPACITY: usize = (GLYPH_CURVE_WIDTH * GLYPH_CURVE_ROWS) as usize;
+
+    /// Monotonic generation ID incremented whenever [`Self::reset`] clears the curve texture.
+    #[inline] #[must_use] pub const fn generation(&self) -> u64 { self.generation.wrapping_add(1) }
 
     #[must_use] pub fn get(&self, key: impl Into<GlyphCurveKey>) -> Option<GlyphSlot> { self.slots.get(&key.into()).copied() }
     #[must_use] pub fn texels(&self) -> &[[f32; 4]] { &self.texels }
@@ -152,34 +157,77 @@ impl GlyphCurves {
         self.slots.clear();
         self.dirty_from = Some(0);
         self.resets += 1;
+        self.generation = self.generation.wrapping_add(1);
     }
+
+    /// Pending dirty rows `first..end` written since the last [`Self::clear_dirty`] (non-consuming).
+    #[must_use]
+    pub fn dirty_rows(&self) -> Option<(u32, u32)> {
+        let from = self.dirty_from?;
+        let w = GLYPH_CURVE_WIDTH as usize;
+        Some(((from / w) as u32, self.texels.len().div_ceil(w).max(from / w + 1) as u32))
+    }
+
+    /// Marks all currently pending dirty rows as committed/uploaded to the GPU.
+    #[inline]
+    pub fn clear_dirty(&mut self) { self.dirty_from = None; }
 
     /// Rows `first..end` written since the last call (texels past [`Self::len`] in them are zero).
     pub fn take_dirty_rows(&mut self) -> Option<(u32, u32)> {
-        let from = self.dirty_from.take()?;
-        let w = GLYPH_CURVE_WIDTH as usize;
-        Some(((from / w) as u32, self.texels.len().div_ceil(w).max(from / w + 1) as u32))
+        let rows = self.dirty_rows()?;
+        self.clear_dirty();
+        Some(rows)
     }
 }
 
 /// Side length (texels) of the GPU-baked `R16_SFLOAT` glyph coverage atlas (2 MiB VRAM).
 pub const GLYPH_ATLAS_SIDE: u32 = 1024;
+/// Empty gutter (texels) separating adjacent tiles in the GPU glyph atlas (prevents neighbor bleed).
+pub const GLYPH_ATLAS_GUTTER: u32 = 1;
 /// Flag bit in `GpuPrimitive::kind_flags_radius` (`flags & 1`): glyph reads the GPU-baked atlas.
 pub const GLYPH_FLAG_ATLAS: u32 = 1 << 8;
 /// Largest cached glyph cell side (px); bigger glyphs stay on inline curve evaluation.
 const MAX_CACHED_GLYPH_PX: u32 = 128;
 
+type GlyphAtlasKey = (u32, u32, u16, u16);
+
+fn alloc_shelf_cursor(cursor: &mut (u32, u32, u32), w: u32, h: u32) -> Option<[u16; 2]> {
+    let (mut x, mut y, mut sh) = *cursor;
+    if x + w > GLYPH_ATLAS_SIDE {
+        (x, y, sh) = (0, y.saturating_add(sh).saturating_add(GLYPH_ATLAS_GUTTER), 0);
+    }
+    if y + h > GLYPH_ATLAS_SIDE { return None; }
+    *cursor = (x.saturating_add(w).saturating_add(GLYPH_ATLAS_GUTTER), y, sh.max(h));
+    Some([x as u16, y as u16])
+}
+
 /// Shelf-packed cache mapping `(glyph_base, scale_bits, qfx, qfy)` to texels baked on the GPU
 /// from [`GlyphCurves`]. Zero CPU rasterization; steady frames allocate nothing.
+///
+/// Uses a two-phase staged model ([`Self::prepare_staged`] + [`Self::commit_staged`] / [`Self::discard_staged`])
+/// so failed uploads, ring allocations, or GPU submits never commit unbaked glyph mappings.
 #[derive(Debug, Default)]
 pub struct GlyphAtlasCache {
-    slots: HashMap<(u32, u32, u16, u16), [u16; 2]>,
+    slots: HashMap<GlyphAtlasKey, [u16; 2]>,
     cursor: (u32, u32, u32),
-    row0_sig: Option<[u8; 64]>,
+    curve_generation: u64,
+    curve_rows: HashMap<u32, Vec<u8>>,
     full: bool,
     need_clear: bool,
     bake_prims: Vec<crate::GpuPrimitive>,
     bake_styles: Vec<crate::GpuStyle>,
+    staged_slots: Vec<(GlyphAtlasKey, [u16; 2])>,
+    staged_cursor: (u32, u32, u32),
+    staged_reset: bool,
+    staged_prepared: bool,
+    staged_full: bool,
+    staged_clear_consumed: bool,
+    staged_bakes: u64,
+    staged_hits: u64,
+    staged_clears: u64,
+    staged_curve_generation: Option<u64>,
+    staged_curve_rows: Vec<(u32, Vec<u8>)>,
+    has_staged: bool,
     bakes: u64,
     hits: u64,
     clears: u64,
@@ -189,7 +237,10 @@ impl GlyphAtlasCache {
     /// Cumulative `(gpu_bakes, atlas_hits, atlas_clears)` counters for tests and diagnostics.
     #[must_use] pub const fn stats(&self) -> (u64, u64, u64) { (self.bakes, self.hits, self.clears) }
 
-    /// Drops every cached slot so subsequent frames re-bake from the current curve texture.
+    /// Current committed monotonic curve-texture generation ID.
+    #[must_use] pub const fn curve_generation(&self) -> u64 { self.curve_generation }
+
+    /// Drops every cached slot immediately so subsequent frames re-bake from the current curve texture.
     fn reset_slots(&mut self) {
         self.slots.clear();
         self.cursor = (0, 0, 0);
@@ -199,40 +250,83 @@ impl GlyphAtlasCache {
     }
 
     pub fn invalidate(&mut self) {
-        self.row0_sig = None;
+        self.discard_staged();
+        self.curve_rows.clear();
+        self.curve_generation = self.curve_generation.wrapping_add(1);
         self.reset_slots();
     }
 
-    /// Detects a `GLYPH_CURVES` reset or font swap: append-only row-0 uploads only turn zero
-    /// bytes non-zero, whereas a reset/overwrite changes previously non-zero header bytes.
-    pub fn note_curve_upload(&mut self, y: u32, bytes: &[u8]) {
-        if y != 0 { return; }
-        let mut sig = [0u8; 64];
-        let n = bytes.len().min(64);
-        sig[..n].copy_from_slice(&bytes[..n]);
-        if let Some(prev) = self.row0_sig
-            && prev.iter().zip(&sig).any(|(&a, &b)| a != 0 && a != b)
-        {
-            self.invalidate();
+    /// Synchronizes the cache against an explicit monotonic curve-texture generation ID
+    /// (from [`GlyphCurves::generation`]). Advancing the generation stages a full atlas reset
+    /// that is committed only when [`Self::commit_staged`] succeeds.
+    pub fn note_curve_generation(&mut self, generation: u64) {
+        if generation != self.curve_generation {
+            self.staged_reset = true;
+            self.staged_curve_generation = Some(generation);
+            self.has_staged = true;
         }
-        self.row0_sig = Some(sig);
     }
 
-    fn alloc_shelf(&mut self, w: u32, h: u32) -> Option<[u16; 2]> {
-        let (mut x, mut y, mut sh) = self.cursor;
-        if x + w > GLYPH_ATLAS_SIDE { (x, y, sh) = (0, y + sh, 0); }
-        if y + h > GLYPH_ATLAS_SIDE { return None; }
-        self.cursor = (x + w, y, sh.max(h));
-        Some([x as u16, y as u16])
+    /// Inspects a raw `GLYPH_CURVES` upload covering rows `y .. y + height` across ALL bytes of
+    /// every uploaded row (not only the first 64 bytes of row 0). Append-only curve uploads only
+    /// turn zero bytes non-zero; overwriting any previously non-zero byte at any offset advances
+    /// the staged curve generation and invalidates cached atlas tiles.
+    ///
+    /// Changes are staged and only committed on [`Self::commit_staged`] so a failed GPU upload
+    /// cannot corrupt curve-tracking state.
+    pub fn stage_curve_upload(&mut self, y: u32, height: u32, bytes_per_row: u32, bytes: &[u8]) {
+        let stride = bytes_per_row as usize;
+        if height == 0 || stride == 0 { return; }
+        let mut overwritten = false;
+        for row_off in 0..height {
+            let start = (row_off as usize).saturating_mul(stride);
+            let end = start.saturating_add(stride).min(bytes.len());
+            if start >= end { break; }
+            let row_idx = y.saturating_add(row_off);
+            let slice = &bytes[start..end];
+            if !self.staged_reset {
+                let prev = self.staged_curve_rows.iter().rev()
+                    .find(|(r, _)| *r == row_idx).map(|(_, b)| b.as_slice())
+                    .or_else(|| self.curve_rows.get(&row_idx).map(Vec::as_slice));
+                if let Some(prev) = prev && prev.iter().zip(slice).any(|(&a, &b)| a != 0 && a != b) {
+                    overwritten = true;
+                }
+            }
+            if let Some((_, dst)) = self.staged_curve_rows.iter_mut().find(|(r, _)| *r == row_idx) {
+                dst.clear();
+                dst.extend_from_slice(slice);
+            } else {
+                self.staged_curve_rows.push((row_idx, slice.to_vec()));
+            }
+        }
+        if overwritten {
+            self.staged_reset = true;
+            let next_gen = self.staged_curve_generation.unwrap_or(self.curve_generation).wrapping_add(1);
+            self.staged_curve_generation = Some(next_gen);
+        }
+        self.has_staged = true;
     }
 
     /// Rewrites cacheable `PrimitiveKind::Glyph` entries in `prims` to read the GPU-baked atlas
-    /// (`GLYPH_FLAG_ATLAS`), returning `(bake_prims, bake_styles, clear_atlas)` for cache misses.
-    pub fn prepare(&mut self, prims: &mut [crate::GpuPrimitive], styles: &[crate::GpuStyle]) -> (&[crate::GpuPrimitive], &[crate::GpuStyle], bool) {
+    /// (`GLYPH_FLAG_ATLAS`), staging any new tile allocations without committing them yet.
+    /// Call [`Self::commit_staged`] once the GPU frame/upload succeeds, or [`Self::discard_staged`]
+    /// (or [`Self::invalidate`]) if submission fails.
+    pub fn prepare_staged(&mut self, prims: &mut [crate::GpuPrimitive], styles: &[crate::GpuStyle]) -> (&[crate::GpuPrimitive], &[crate::GpuStyle], bool) {
         self.bake_prims.clear();
         self.bake_styles.clear();
-        if self.full { self.reset_slots(); }
-        let clear = core::mem::take(&mut self.need_clear);
+        self.staged_slots.clear();
+        let reset = self.staged_reset || self.full;
+        self.staged_reset = reset;
+        self.staged_cursor = if reset { (0, 0, 0) } else { self.cursor };
+        self.staged_full = false;
+        self.staged_bakes = 0;
+        self.staged_hits = 0;
+        self.staged_clears = u64::from(reset);
+        let clear = self.need_clear || reset;
+        self.staged_clear_consumed = clear;
+        self.staged_prepared = true;
+        self.has_staged = true;
+
         for p in prims.iter_mut() {
             if p.kind() != Some(crate::PrimitiveKind::Glyph) || (p.kind_flags_radius & GLYPH_FLAG_ATLAS) != 0 { continue; }
             let sc = styles.get(p.style_id as usize).map_or(0.0, |s| s.border_linear[0]);
@@ -249,24 +343,93 @@ impl GlyphAtlasCache {
             let (qfx, qfy) = ((fx * 1024.0).round().clamp(0.0, 1024.0) as u16, (fy * 1024.0).round().clamp(0.0, 1024.0) as u16);
             let g = p.payload.to_bits();
             let key = (g, sc.to_bits(), qfx, qfy);
-            let pos = if let Some(&pos) = self.slots.get(&key) {
-                self.hits += 1;
+            let existing = self.staged_slots.iter().find(|(k, _)| *k == key).map(|&(_, pos)| pos)
+                .or_else(|| (!reset).then(|| self.slots.get(&key).copied()).flatten());
+            let pos = if let Some(pos) = existing {
+                self.staged_hits += 1;
                 pos
-            } else if let Some(pos) = self.alloc_shelf(iw as u32, ih as u32) {
+            } else if let Some(pos) = alloc_shelf_cursor(&mut self.staged_cursor, iw as u32, ih as u32) {
                 let bsid = self.bake_styles.len() as u32;
                 self.bake_styles.push(crate::GpuStyle { fill_linear: [fx, fy, sc, 0.0], border_linear: [0.0; 4], specular_linear: [0.0; 4] });
                 self.bake_prims.push(crate::GpuPrimitive::glyph([f32::from(pos[0]), f32::from(pos[1]), iw as f32, ih as f32], g, bsid, 0));
-                self.slots.insert(key, pos);
-                self.bakes += 1;
+                self.staged_slots.push((key, pos));
+                self.staged_bakes += 1;
                 pos
             } else {
-                self.full = true;
+                self.staged_full = true;
                 continue;
             };
             p.rect_px = [ix, iy, iw as f32, ih as f32];
             p.kind_flags_radius |= GLYPH_FLAG_ATLAS;
             p.payload = f32::from_bits(u32::from(pos[0]) | (u32::from(pos[1]) << 16));
         }
+        (&self.bake_prims, &self.bake_styles, clear)
+    }
+
+    /// Commits staged glyph-atlas mappings, curve generation, and uploaded curve rows after a
+    /// successful GPU submission.
+    pub fn commit_staged(&mut self) {
+        if !self.has_staged { return; }
+        if self.staged_reset {
+            self.slots.clear();
+            self.curve_rows.clear();
+        }
+        if let Some(gen_id) = self.staged_curve_generation.take() {
+            self.curve_generation = gen_id;
+        }
+        for (row_idx, bytes) in self.staged_curve_rows.drain(..) {
+            self.curve_rows.insert(row_idx, bytes);
+        }
+        for (key, pos) in self.staged_slots.drain(..) {
+            self.slots.insert(key, pos);
+        }
+        if self.staged_clear_consumed {
+            self.need_clear = false;
+        }
+        if self.staged_prepared {
+            if self.staged_reset || self.staged_bakes > 0 || self.staged_full {
+                self.cursor = self.staged_cursor;
+                self.full = self.staged_full;
+            }
+        } else if self.staged_reset {
+            self.need_clear = true;
+            self.cursor = (0, 0, 0);
+            self.full = false;
+            self.clears += 1;
+        }
+        self.bakes += self.staged_bakes;
+        self.hits += self.staged_hits;
+        self.clears += self.staged_clears;
+        self.staged_reset = false;
+        self.staged_prepared = false;
+        self.staged_full = false;
+        self.staged_clear_consumed = false;
+        self.staged_bakes = 0;
+        self.staged_hits = 0;
+        self.staged_clears = 0;
+        self.has_staged = false;
+    }
+
+    /// Discards uncommitted staged mappings and curve-upload state after a pre-submit failure,
+    /// preserving all previously committed atlas tiles intact.
+    pub fn discard_staged(&mut self) {
+        self.staged_slots.clear();
+        self.staged_curve_rows.clear();
+        self.staged_curve_generation = None;
+        self.staged_reset = false;
+        self.staged_prepared = false;
+        self.staged_full = false;
+        self.staged_clear_consumed = false;
+        self.staged_bakes = 0;
+        self.staged_hits = 0;
+        self.staged_clears = 0;
+        self.has_staged = false;
+    }
+
+    /// Convenience one-step prepare + commit for callers that do not stage submissions separately.
+    pub fn prepare(&mut self, prims: &mut [crate::GpuPrimitive], styles: &[crate::GpuStyle]) -> (&[crate::GpuPrimitive], &[crate::GpuStyle], bool) {
+        let (_, _, clear) = self.prepare_staged(prims, styles);
+        self.commit_staged();
         (&self.bake_prims, &self.bake_styles, clear)
     }
 }
@@ -344,5 +507,110 @@ mod tests {
         assert_eq!(g.get((1, 0, 7)), Some(unhinted));
         assert_eq!(g.get((1, 0, 7, 24)), Some(hinted_12));
         assert_eq!(g.get((1, 0, 7, 28)), Some(hinted_14));
+    }
+
+    #[test]
+    fn glyph_atlas_cache_enforces_gutter_generation_full_row_and_staged_rollback() {
+        let style = crate::GpuStyle { fill_linear: [1.0; 4], border_linear: [0.012, 0.0, 0.0, 0.0], specular_linear: [0.0; 4] };
+        let styles = [style];
+        let mk = |g: u32, w: f32, h: f32| crate::GpuPrimitive::glyph([9.5, 9.5, w + 1.0, h + 1.0], g, 0, 0);
+
+        // 1. 1 px gutter between horizontal neighbors AND between shelf rows.
+        let mut cache = GlyphAtlasCache::default();
+        let mut prims: Vec<_> = (0..12u32).map(|i| mk(i, 100.0, if i == 3 { 30.0 } else { 20.0 })).collect();
+        let (bakes, _, _) = cache.prepare(&mut prims, &styles);
+        assert_eq!(bakes.len(), 12);
+        // Tile 0 at x=0, tile 1 at x = 100 + GLYPH_ATLAS_GUTTER = 101.
+        assert_eq!(bakes[0].rect_px[0], 0.0);
+        assert_eq!(bakes[1].rect_px[0], 100.0 + GLYPH_ATLAS_GUTTER as f32);
+        // 10 tiles fit on row 0: 10 * 100 + 9 * 1 = 1009 <= 1024; tile 10 wraps to row 1 at y = 30 + GLYPH_ATLAS_GUTTER = 31.
+        assert_eq!(bakes[10].rect_px[0], 0.0);
+        assert_eq!(bakes[10].rect_px[1], 30.0 + GLYPH_ATLAS_GUTTER as f32);
+
+        // 2. Explicit monotonic generation ID invalidates cached slots.
+        let (_, _, c0) = cache.stats();
+        cache.note_curve_generation(2);
+        let mut p1 = [mk(0, 100.0, 20.0)];
+        let (b1, _, clear1) = cache.prepare(&mut p1, &styles);
+        assert!(clear1 && b1.len() == 1, "bumping curve generation must clear and re-bake");
+        assert_eq!(cache.stats().2, c0 + 1);
+        assert_eq!(cache.curve_generation(), 2);
+
+        // 3. Curve overwrite PAST byte 64 (byte 512 of row 0) invalidates cached slots.
+        let mut row0 = vec![0u8; 1024];
+        row0[0] = 1;
+        row0[512] = 7;
+        cache.stage_curve_upload(0, 1, 1024, &row0);
+        let mut p2 = [mk(0, 100.0, 20.0)];
+        let _ = cache.prepare(&mut p2, &styles);
+        let (_, _, c1) = cache.stats();
+
+        // Keep bytes 0..64 IDENTICAL, mutate byte 512 (old 64-byte fingerprint missed this!).
+        row0[512] = 9;
+        cache.stage_curve_upload(0, 1, 1024, &row0);
+        let mut p3 = [mk(0, 100.0, 20.0)];
+        let (b3, _, clear3) = cache.prepare(&mut p3, &styles);
+        assert!(clear3 && b3.len() == 1, "curve overwrite past byte 64 must invalidate atlas");
+        assert_eq!(cache.stats().2, c1 + 1);
+
+        // 4. Staged rollback (upload/submit failure) NEVER commits unbaked mappings.
+        let stats_before = cache.stats();
+        let mut failed_frame = [mk(99, 40.0, 20.0)];
+        let (b_fail, _, _) = cache.prepare_staged(&mut failed_frame, &styles);
+        assert_eq!(b_fail.len(), 1);
+        cache.discard_staged();
+        assert_eq!(cache.stats(), stats_before, "discarded frame must not mutate committed stats");
+
+        // Next frame must STILL bake glyph 99 (it was never falsely committed).
+        let mut retry_frame = [mk(99, 40.0, 20.0)];
+        let (b_retry, _, _) = cache.prepare_staged(&mut retry_frame, &styles);
+        assert_eq!(b_retry.len(), 1, "uncommitted glyph must re-bake after failed upload");
+        cache.commit_staged();
+        assert_eq!(cache.stats().0, stats_before.0 + 1);
+    }
+
+    #[test]
+    fn glyph_atlas_cache_preserves_clear_and_cursor_when_reset_committed_without_prepare() {
+        let style = crate::GpuStyle { fill_linear: [1.0; 4], border_linear: [0.012, 0.0, 0.0, 0.0], specular_linear: [0.0; 4] };
+        let styles = [style];
+        let mk = |g: u32, w: f32, h: f32| crate::GpuPrimitive::glyph([9.5, 9.5, w + 1.0, h + 1.0], g, 0, 0);
+
+        // Frame 1: populate glyphs so the shelf cursor advances past (0, 0).
+        let mut cache = GlyphAtlasCache::default();
+        let mut f1 = [mk(1, 80.0, 24.0), mk(2, 80.0, 24.0)];
+        let (b1, _, _) = cache.prepare_staged(&mut f1, &styles);
+        assert_eq!(b1.len(), 2);
+        cache.commit_staged();
+        let (_, _, clears_after_f1) = cache.stats();
+
+        // Frame 2: curve generation bumps on a frame WITHOUT glyphs (prepare_staged is skipped), then commits.
+        cache.note_curve_generation(2);
+        cache.commit_staged();
+        assert_eq!(cache.curve_generation(), 2);
+        assert_eq!(cache.stats().2, clears_after_f1 + 1, "committing a reset without prepare must record the clear");
+
+        // Frame 3: next frame with glyphs MUST request GPU atlas clear AND pack starting at (0, 0) (no leaked cursor).
+        let mut f3 = [mk(1, 80.0, 24.0)];
+        let (b3, _, clear3) = cache.prepare_staged(&mut f3, &styles);
+        assert!(clear3, "Frame 3 must clear the GPU glyph atlas after a glyph-less reset frame");
+        assert_eq!(b3.len(), 1);
+        assert_eq!(b3[0].rect_px[0], 0.0, "shelf cursor must reset to x=0");
+        assert_eq!(b3[0].rect_px[1], 0.0, "shelf cursor must reset to y=0");
+        cache.commit_staged();
+    }
+
+    #[test]
+    fn glyph_curves_dirty_rows_survives_peek_until_clear_dirty() {
+        let mut g = GlyphCurves::default();
+        assert_eq!(g.dirty_rows(), None);
+        g.insert((1, 0, 1), &tri(0.0), 1000).expect("insert 1");
+        assert_eq!(g.dirty_rows(), Some((0, 1)));
+        // Peeking again without clear_dirty (simulating failed submit) MUST preserve the dirty range.
+        assert_eq!(g.dirty_rows(), Some((0, 1)));
+        // Adding another glyph widens or preserves the dirty range without dropping row 0.
+        g.insert((1, 0, 2), &tri(10.0), 1000).expect("insert 2");
+        assert_eq!(g.dirty_rows(), Some((0, 1)));
+        g.clear_dirty();
+        assert_eq!(g.dirty_rows(), None);
     }
 }

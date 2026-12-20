@@ -817,6 +817,11 @@ impl LinearFramebuffer {
                     }
                 }
                 Draw::Hit { .. } => {}
+                Draw::Text(_) => {
+                    // Shaped `Draw::Text` is lowered through `SoftwareRenderer` (CPU glyph cache)
+                    // and `GpuSceneEncoder` (GPU curve/atlas cache) so `morf-gpu` stays decoupled
+                    // from `morf-font`.
+                }
                 Draw::Polyline { points, paint, cap } => {
                     let mut pts: Vec<(Point, f32)> = Vec::with_capacity(points.len());
                     for &(p, w) in points { if p.x.is_finite() && p.y.is_finite() && pts.last().is_none_or(|l| l.0 != p) { pts.push((p, w.max(0.0))); } }

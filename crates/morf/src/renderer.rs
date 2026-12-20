@@ -3,8 +3,13 @@
 
 use crate::dsl::TextAlign;
 use morf_core::Rect;
+pub use morf_font::placement::fallback_glyph_bits;
+use morf_font::placement::{
+    FallbackLineMetrics, LineMetrics, PackedAxes, TextAlignMode, align_line_x, outline_for_render,
+    resolve_glyph_face, text_ink_bounds,
+};
 use morf_geometry::vector::{Border, BorderAlign, Draw, Gradient, Paint, Path, PathCmd};
-use morf_gpu::compositor::{LinearFramebuffer, TileGrid};
+use morf_gpu::compositor::{ClipMask, LinearFramebuffer, TileGrid};
 use morf_text::{CachedGlyph, RasterGlyphCache, RasterGlyphKey, quantize_subpixel_x, wrap_lines};
 use morf_theme::{Color, LinearRgba};
 use std::collections::HashMap;
@@ -907,7 +912,7 @@ impl SoftwareRenderer {
                     } else {
                         draw.clone()
                     };
-                    self.fb.composite_draw_list(std::slice::from_ref(&d), clip);
+                    self.render_draw(&d, clip);
                 }
                 PaintCmd::Draws { draws, offset } => {
                     let (tx, ty) = (offset[0] * s, offset[1] * s);
@@ -918,7 +923,7 @@ impl SoftwareRenderer {
                         } else {
                             draw.clone()
                         };
-                        self.fb.composite_draw_list(std::slice::from_ref(&d), clip);
+                        self.render_draw(&d, clip);
                     }
                 }
                 PaintCmd::Text {
@@ -933,190 +938,23 @@ impl SoftwareRenderer {
                     max_lines,
                     wrap,
                 } => {
-                    let (srect, ssz, color_linear) = (
-                        Rect {
-                            x: rect.x * s,
-                            y: rect.y * s,
-                            w: rect.w * s,
-                            h: rect.h * s,
-                        },
-                        (*size_px * s).max(1.0),
-                        color.to_linear_rgba().to_array(),
+                    let srect = [rect.x * s, rect.y * s, rect.w * s, rect.h * s];
+                    let ssz = (*size_px * s).max(1.0);
+                    let color_linear = color.to_linear_rgba().to_array();
+                    self.render_text_run(
+                        srect,
+                        text.as_str(),
+                        ssz,
+                        color_linear,
+                        font.as_deref(),
+                        *weight,
+                        axes,
+                        (*align).into(),
+                        false,
+                        *max_lines,
+                        *wrap,
+                        clip,
                     );
-                    let (mut axis_buf, mut axis_len) = ([("", 0.0f32); 4], 0usize);
-                    for (tag, val) in axes {
-                        if axis_len < 4
-                            && let Ok(t) = std::str::from_utf8(tag)
-                        {
-                            axis_buf[axis_len] = (t, *val);
-                            axis_len += 1;
-                        }
-                    }
-                    if *weight != 400
-                        && axis_len < 4
-                        && !axis_buf[..axis_len].iter().any(|(t, _)| *t == "wght")
-                    {
-                        axis_buf[axis_len] = ("wght", f32::from(*weight));
-                        axis_len += 1;
-                    }
-                    let axis_pairs = &axis_buf[..axis_len];
-                    let (axes_hash, face_hash) = (
-                        hash_axes(axis_pairs),
-                        font.as_ref().map_or(0, |f| f.content_hash()),
-                    );
-                    let wrapped = (*wrap || max_lines.is_some()).then(|| {
-                        wrap_lines(text, srect.w, *max_lines, |line| {
-                            font.as_deref().map_or_else(
-                                || line.chars().count() as f32 * ssz * 0.56,
-                                |face| face.measure_text_width(line, ssz, axis_pairs),
-                            )
-                        })
-                    });
-                    let line_h =
-                        font.as_deref()
-                            .filter(|f| f.units_per_em > 0)
-                            .map_or(ssz * 1.25, |f| {
-                                ((f32::from(f.ascent) - f32::from(f.descent)
-                                    + f32::from(f.line_gap.max(0)))
-                                    * (ssz / f32::from(f.units_per_em)))
-                                .max(ssz * 1.15)
-                            });
-                    let n_lines = wrapped.as_ref().map_or(1, Vec::len);
-                    let glyph_h =
-                        font.as_deref()
-                            .filter(|f| f.units_per_em > 0)
-                            .map_or(line_h, |f| {
-                                (f32::from(f.ascent) - f32::from(f.descent))
-                                    * (ssz / f32::from(f.units_per_em))
-                            });
-                    let top_y = if srect.h > 0.0 {
-                        srect.y
-                            + (srect.h
-                                - if n_lines == 1 {
-                                    glyph_h
-                                } else {
-                                    n_lines as f32 * line_h
-                                })
-                                * 0.5
-                    } else {
-                        srect.y
-                    };
-                    let align_x = |lw: f32| match align {
-                        TextAlign::Start => 0.0,
-                        TextAlign::Center => ((srect.w - lw) * 0.5).max(0.0),
-                        TextAlign::End => (srect.w - lw).max(0.0),
-                    };
-                    for li in 0..n_lines {
-                        let (line, line_y) = (
-                            wrapped.as_ref().map_or(text.as_str(), |v| v[li].as_str()),
-                            top_y + li as f32 * line_h,
-                        );
-                        if let Some(c) = clip
-                            && (line_y + line_h + ssz * 0.5 < c.y || line_y - ssz * 0.5 > c.y + c.h)
-                        {
-                            continue;
-                        }
-                        let Some(face) = font.as_ref() else {
-                            let x_off = align_x(line.chars().count() as f32 * ssz * 0.56);
-                            draw_fallback_text(
-                                &mut self.fb,
-                                Rect {
-                                    x: srect.x + x_off,
-                                    y: line_y,
-                                    w: srect.w,
-                                    h: line_h,
-                                },
-                                line,
-                                ssz,
-                                color_linear,
-                                clip,
-                            );
-                            continue;
-                        };
-                        let shaped = shape_cached(
-                            &mut self.shaped_cache,
-                            face,
-                            face_hash,
-                            line,
-                            ssz,
-                            axis_pairs,
-                        );
-                        let lx = srect.x
-                            + align_x(shaped.last().map_or(0.0, |(_, g)| g.x_offset + g.x_advance));
-                        let by = (line_y
-                            + if face.units_per_em > 0 {
-                                f32::from(face.ascent.max(0)) * (ssz / f32::from(face.units_per_em))
-                            } else {
-                                ssz * 0.8
-                            })
-                        .round() as i32;
-                        let hint_ppem = morf_font::hint_ppem_for_px(ssz);
-                        for (fi, sg) in shaped.iter() {
-                            let gx = lx + sg.x_offset;
-                            if let Some(c) = clip
-                                && (gx + sg.x_advance + ssz < c.x || gx - ssz > c.x + c.w)
-                            {
-                                continue;
-                            }
-                            let (px_x, subpx_x) = quantize_subpixel_x(gx, ssz);
-                            let gface = face.face_at(*fi);
-                            let ghash = if *fi == 0 {
-                                face_hash
-                            } else {
-                                gface.content_hash()
-                            };
-                            let raster = &mut self.raster_scratch;
-                            let glyph = self.glyph_cache.get_or_rasterize(
-                                RasterGlyphKey::new(ghash, sg.glyph_id, ssz, axes_hash, subpx_x),
-                                || {
-                                    let outline = if hint_ppem != 0 {
-                                        gface
-                                            .outline_glyph_hinted(
-                                                sg.glyph_id,
-                                                f32::from(hint_ppem) * 0.5,
-                                                axis_pairs,
-                                            )
-                                            .or_else(|_| {
-                                                gface.outline_glyph_with_axes(
-                                                    sg.glyph_id,
-                                                    axis_pairs,
-                                                )
-                                            })
-                                    } else {
-                                        gface.outline_glyph_with_axes(sg.glyph_id, axis_pairs)
-                                    }
-                                    .ok()?;
-                                    let r = morf_font::rasterize_outline_subpixel(
-                                        &outline,
-                                        ssz,
-                                        f32::from(subpx_x) * 0.25,
-                                        raster,
-                                    );
-                                    Some(CachedGlyph {
-                                        width: r.width,
-                                        height: r.height,
-                                        bearing_x: r.bearing_x,
-                                        bearing_y: r.bearing_y,
-                                        alpha: r.bitmap,
-                                    })
-                                },
-                            );
-                            if let Some(g) = glyph
-                                && g.width > 0
-                                && g.height > 0
-                            {
-                                self.fb.composite_glyph_bitmap_clipped(
-                                    px_x + g.bearing_x,
-                                    by - g.bearing_y,
-                                    g.width as u32,
-                                    g.height as u32,
-                                    &g.alpha,
-                                    color_linear,
-                                    clip,
-                                );
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1124,6 +962,295 @@ impl SoftwareRenderer {
         self.fb.set_blend_mode(morf_gpu::BlendMode::SrcOver);
         self.fb.clear_clip_masks();
     }
+
+    fn render_draw(&mut self, draw: &Draw, clip: Option<morf_geometry::Rect>) {
+        let sub_clip = |r: morf_geometry::Rect| {
+            clip.map_or_else(
+                || (r.w > 0.0 && r.h > 0.0).then_some(r),
+                |cur| intersect_geo_rects(cur, r),
+            )
+        };
+        match draw {
+            Draw::Text(t) => {
+                if t.text.is_empty() || !t.size_px.is_finite() || t.size_px <= 0.0 {
+                    return;
+                }
+                let eff_clip = match (clip, t.clip) {
+                    (Some(a), Some(b)) => {
+                        let Some(c) = intersect_geo_rects(a, b) else {
+                            return;
+                        };
+                        Some(c)
+                    }
+                    (a, b) => a.or(b),
+                };
+                let face = t
+                    .font
+                    .as_ref()
+                    .and_then(|f| f.downcast_ref::<morf_font::FontFace>());
+                let align = match t.align {
+                    morf_geometry::DrawTextAlign::Start => TextAlignMode::Start,
+                    morf_geometry::DrawTextAlign::Center => TextAlignMode::Center,
+                    morf_geometry::DrawTextAlign::End => TextAlignMode::End,
+                };
+                self.render_text_run(
+                    [t.rect.x, t.rect.y, t.rect.w, t.rect.h],
+                    t.text.as_str(),
+                    t.size_px.max(1.0),
+                    t.color,
+                    face,
+                    t.weight,
+                    &t.axes,
+                    align,
+                    true,
+                    None,
+                    false,
+                    eff_clip,
+                );
+            }
+            Draw::Clip { rect, ops } if draws_contain_text(ops) => {
+                if let Some(c) = sub_clip(*rect) {
+                    for op in ops {
+                        self.render_draw(op, Some(c));
+                    }
+                }
+            }
+            Draw::ClipRounded {
+                rect,
+                radii,
+                squircle_n,
+                ops,
+            } if draws_contain_text(ops) => {
+                if let Some(c) =
+                    sub_clip(morf_gpu::mask_clip_rect([rect.x, rect.y, rect.w, rect.h]))
+                {
+                    self.fb.push_clip_mask(ClipMask::rounded(
+                        [rect.x, rect.y, rect.w, rect.h],
+                        *radii,
+                        *squircle_n,
+                    ));
+                    for op in ops {
+                        self.render_draw(op, Some(c));
+                    }
+                    self.fb.pop_clip_mask();
+                }
+            }
+            Draw::ClipPath { path, rule, ops } if draws_contain_text(ops) => {
+                let edges = morf_gpu::fill::path_edges(path);
+                if let Some(eb) = morf_gpu::fill::edges_bounds(&edges)
+                    && let Some(c) = sub_clip(morf_gpu::mask_clip_rect(eb))
+                {
+                    self.fb
+                        .push_clip_mask(ClipMask::Path { edges, rule: *rule });
+                    for op in ops {
+                        self.render_draw(op, Some(c));
+                    }
+                    self.fb.pop_clip_mask();
+                }
+            }
+            other => {
+                self.fb
+                    .composite_draw_list(std::slice::from_ref(other), clip);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_text_run(
+        &mut self,
+        srect: [f32; 4],
+        text: &str,
+        ssz: f32,
+        color_linear: [f32; 4],
+        font: Option<&morf_font::FontFace>,
+        weight: u16,
+        axes: &[([u8; 4], f32)],
+        align: TextAlignMode,
+        point_anchor: bool,
+        max_lines: Option<usize>,
+        wrap: bool,
+        clip: Option<morf_geometry::Rect>,
+    ) {
+        let packed = PackedAxes::pack(axes, weight);
+        let axis_pairs = packed.as_slice();
+        let axes_hash = packed.hash();
+        let face_hash = font.map_or(0, morf_font::FontFace::content_hash);
+        let metrics = LineMetrics::for_face(font, ssz);
+        let clip_arr = clip.map(|c| [c.x, c.y, c.w, c.h]);
+        for_each_text_line(
+            text,
+            srect,
+            wrap,
+            max_lines,
+            &metrics,
+            clip_arr,
+            |line| {
+                font.map_or_else(
+                    || FallbackLineMetrics::measure_width(line, ssz),
+                    |face| face.measure_text_width(line, ssz, axis_pairs),
+                )
+            },
+            |_li, _n_lines, line, line_y, by| {
+                let Some(face) = font else {
+                    let lx = align_line_x(
+                        srect[0],
+                        srect[2],
+                        align,
+                        FallbackLineMetrics::measure_width(line, ssz),
+                        point_anchor,
+                    );
+                    draw_fallback_text(
+                        &mut self.fb,
+                        Rect {
+                            x: lx,
+                            y: line_y,
+                            w: srect[2],
+                            h: metrics.line_h,
+                        },
+                        line,
+                        ssz,
+                        color_linear,
+                        clip,
+                    );
+                    return;
+                };
+                let shaped = shape_cached(
+                    &mut self.shaped_cache,
+                    face,
+                    face_hash,
+                    line,
+                    ssz,
+                    axis_pairs,
+                );
+                let lw = shaped.last().map_or(0.0, |(_, g)| g.x_offset + g.x_advance);
+                let lx = align_line_x(srect[0], srect[2], align, lw, point_anchor);
+                for (fi, sg) in shaped.iter() {
+                    let gx = lx + sg.x_offset;
+                    if let Some(c) = clip
+                        && (gx + sg.x_advance + ssz < c.x || gx - ssz > c.x + c.w)
+                    {
+                        continue;
+                    }
+                    let (px_x, subpx_x) = quantize_subpixel_x(gx, ssz);
+                    let (gface, ghash, _) =
+                        resolve_glyph_face(face, face_hash, *fi, metrics.outline_px);
+                    let raster = &mut self.raster_scratch;
+                    let glyph = self.glyph_cache.get_or_rasterize(
+                        RasterGlyphKey::new(
+                            ghash,
+                            sg.glyph_id,
+                            metrics.outline_px,
+                            axes_hash,
+                            subpx_x,
+                        ),
+                        || {
+                            let outline = outline_for_render(
+                                gface,
+                                sg.glyph_id,
+                                metrics.hint_q6,
+                                metrics.outline_px,
+                                axis_pairs,
+                            )
+                            .ok()?;
+                            let r = morf_font::rasterize_outline_subpixel(
+                                &outline,
+                                metrics.outline_px,
+                                f32::from(subpx_x) * 0.25,
+                                raster,
+                            );
+                            Some(CachedGlyph {
+                                width: r.width,
+                                height: r.height,
+                                bearing_x: r.bearing_x,
+                                bearing_y: r.bearing_y,
+                                alpha: r.bitmap,
+                            })
+                        },
+                    );
+                    if let Some(g) = glyph
+                        && g.width > 0
+                        && g.height > 0
+                    {
+                        self.fb.composite_glyph_bitmap_clipped(
+                            px_x + g.bearing_x,
+                            by - g.bearing_y,
+                            g.width as u32,
+                            g.height as u32,
+                            &g.alpha,
+                            color_linear,
+                            clip,
+                        );
+                    }
+                }
+            },
+        );
+    }
+}
+
+/// Iterates visible wrapped/split lines of `text` inside device-px `srect`, yielding
+/// `(line_idx, n_lines, line_str, line_y, baseline_y)` using unified `morf_font::placement` math.
+/// Shared by `SoftwareRenderer` (CPU) and `GpuSceneEncoder` (GPU) to prevent placement drift.
+#[allow(clippy::too_many_arguments)]
+pub fn for_each_text_line(
+    text: &str,
+    srect: [f32; 4],
+    wrap: bool,
+    max_lines: Option<usize>,
+    metrics: &LineMetrics,
+    clip: Option<[f32; 4]>,
+    measure: impl Fn(&str) -> f32,
+    mut emit: impl FnMut(usize, usize, &str, f32, i32),
+) {
+    let wrapped =
+        (wrap || max_lines.is_some()).then(|| wrap_lines(text, srect[2], max_lines, measure));
+    let n_lines = wrapped
+        .as_ref()
+        .map_or_else(|| text.split('\n').count().max(1), Vec::len);
+    let top_y = morf_font::placement::text_block_top_y(srect[1], srect[3], n_lines, metrics);
+    let mut visit = |li: usize, line: &str| {
+        let line_y = top_y + li as f32 * metrics.line_h;
+        if let Some(c) = clip
+            && (line_y + metrics.line_h + metrics.ssz * 0.5 < c[1]
+                || line_y - metrics.ssz * 0.5 > c[1] + c[3])
+        {
+            return;
+        }
+        let by =
+            morf_font::placement::line_baseline(srect[1], srect[3], top_y, li, n_lines, metrics);
+        emit(li, n_lines, line, line_y, by);
+    };
+    if let Some(lines) = wrapped.as_ref() {
+        for (li, line) in lines.iter().enumerate() {
+            visit(li, line.as_str());
+        }
+    } else {
+        for (li, line) in text.split('\n').enumerate() {
+            visit(li, line);
+        }
+    }
+}
+
+fn draws_contain_text(ops: &[Draw]) -> bool {
+    ops.iter().any(|op| match op {
+        Draw::Text(_) => true,
+        Draw::Clip { ops, .. } | Draw::ClipRounded { ops, .. } | Draw::ClipPath { ops, .. } => {
+            draws_contain_text(ops)
+        }
+        _ => false,
+    })
+}
+
+#[inline]
+fn intersect_geo_rects(
+    a: morf_geometry::Rect,
+    b: morf_geometry::Rect,
+) -> Option<morf_geometry::Rect> {
+    let (x0, y0) = (a.x.max(b.x), a.y.max(b.y));
+    let (w, h) = (
+        (a.x + a.w).min(b.x + b.w) - x0,
+        (a.y + a.h).min(b.y + b.h) - y0,
+    );
+    (w > 0.0 && h > 0.0).then_some(morf_geometry::Rect { x: x0, y: y0, w, h })
 }
 
 /// The diff's content hash, delegating its FxHash core to [`crate::dsl::CanvasKey`].
@@ -1421,6 +1548,28 @@ impl Mix64 {
                 self.u32(9);
                 self.rect(to_core(*rect));
                 self.image(image, style);
+            }
+            Draw::Text(t) => {
+                self.u32(10);
+                self.rect(to_core(t.rect));
+                self.bytes(t.text.as_bytes());
+                self.f32(t.size_px);
+                self.f32s(&t.color);
+                self.u64(t.font.as_ref().map_or(0, |f| f.content_hash()));
+                self.u32(u32::from(t.weight));
+                self.u32(t.axes.len() as u32);
+                for (tag, val) in &t.axes {
+                    self.bytes(tag);
+                    self.f32(*val);
+                }
+                self.u32(t.align as u32);
+                match t.clip {
+                    None => self.u32(0),
+                    Some(c) => {
+                        self.u32(1);
+                        self.rect(to_core(c));
+                    }
+                }
             }
         }
     }
@@ -1789,113 +1938,6 @@ fn find_opaque_cover(cmds: &[PaintCmd], s: f32, target: Rect) -> Option<(usize, 
     best
 }
 
-fn hash_axes(axes: &[(&str, f32)]) -> u64 {
-    let mut h = Mix64::new();
-    for &(tag, val) in axes {
-        h.bytes(tag.as_bytes());
-        h.f32(val);
-    }
-    h.finish()
-}
-
-const FONT_5X7: [u64; 95] = [
-    0x000000000,
-    0x108421004,
-    0x294000000,
-    0x2bea57d40,
-    0x11f4717c4,
-    0x674444c60,
-    0x324a6564e,
-    0x108800000,
-    0x088842082,
-    0x208210888,
-    0x009575480,
-    0x0084f9080,
-    0x000001088,
-    0x0000f8000,
-    0x000000084,
-    0x044444000,
-    0x3a75ae62e,
-    0x11c42108e,
-    0x3a213221f,
-    0x3a213062e,
-    0x08ca97c42,
-    0x7e1e0862e,
-    0x3a1e8c62e,
-    0x7c2222108,
-    0x3a317462e,
-    0x3a317844e,
-    0x008401080,
-    0x008401088,
-    0x088882082,
-    0x001f07c00,
-    0x208208888,
-    0x3a2131004,
-    0x3a37ade0e,
-    0x11518fe31,
-    0x7a31f463e,
-    0x3a308422e,
-    0x7a318c63e,
-    0x7e10f421f,
-    0x7e10f4210,
-    0x3a30bc62f,
-    0x4631fc631,
-    0x38842108e,
-    0x1c4214a4c,
-    0x4654c5251,
-    0x42108421f,
-    0x47758c631,
-    0x47359c631,
-    0x3a318c62e,
-    0x7a31f4210,
-    0x3a318d64f,
-    0x7a31f5251,
-    0x3a307062e,
-    0x7c8421084,
-    0x46318c62e,
-    0x46318c544,
-    0x46318d771,
-    0x462a22a31,
-    0x462a21084,
-    0x7c222221f,
-    0x39084210e,
-    0x410410400,
-    0x38421084e,
-    0x115100000,
-    0x00000001f,
-    0x208000000,
-    0x000e0be2f,
-    0x421e8c63e,
-    0x000e8422e,
-    0x042f8c62f,
-    0x000e8fe0e,
-    0x191e42108,
-    0x01f18bc2e,
-    0x421e8c631,
-    0x100e2108e,
-    0x080610a4c,
-    0x4212a6292,
-    0x30842108e,
-    0x001aad631,
-    0x001e8c631,
-    0x000e8c62e,
-    0x001e8fa10,
-    0x000f8bc21,
-    0x0016cc210,
-    0x000f8383e,
-    0x211e42126,
-    0x00118c62f,
-    0x00118c544,
-    0x00118d6aa,
-    0x001151151,
-    0x00118bc2e,
-    0x001f1111f,
-    0x190882106,
-    0x108421084,
-    0x30420884c,
-    0x015400000,
-];
-
 fn shape_cached(
     cache: &mut ShapedCache,
     face: &morf_font::FontFace,
@@ -2032,6 +2074,7 @@ fn cmd_bounds(cmd: &PaintCmd, s: f32) -> Option<Rect> {
             font,
             weight,
             axes,
+            align,
             wrap,
             max_lines,
             ..
@@ -2051,20 +2094,23 @@ fn cmd_bounds(cmd: &PaintCmd, s: f32) -> Option<Rect> {
                 axes
             };
             let m = crate::dsl::measure_text_with_face(font.as_deref(), text.as_str(), sz, ax);
-            let extra_y = if rect.h > 0.0 {
-                ((m.h - rect.h) * 0.5).max(0.0)
-            } else {
-                0.0
-            };
-            Some(exp(
-                Rect {
-                    x: rect.x,
-                    y: rect.y - extra_y,
-                    w: rect.w.max(m.w),
-                    h: rect.h.max(m.h),
-                },
-                (sz * s * 0.25).max(3.0),
-            ))
+            let srect = [rect.x * s, rect.y * s, rect.w * s, rect.h * s];
+            let ssz = (sz * s).max(1.0);
+            let b = text_ink_bounds(
+                srect,
+                (*align).into(),
+                false,
+                m.w * s,
+                1,
+                font.as_deref(),
+                ssz,
+            );
+            Some(Rect {
+                x: b[0],
+                y: b[1],
+                w: b[2],
+                h: b[3],
+            })
         }
         PaintCmd::PushLayer {
             bounds, effects, ..
@@ -2214,6 +2260,15 @@ fn draw_bounds(d: &Draw, s: f32) -> Rect {
         },
         Draw::Clip { rect, .. } | Draw::ClipRounded { rect, .. } => exp(to_core(*rect), 1.0),
         Draw::ClipPath { path, .. } => exp(to_core(path.bounds()), 1.0),
+        Draw::Text(t) => t.ink_bounds_scaled(s).map_or(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            },
+            to_core,
+        ),
         other => other.bounds().map_or(
             Rect {
                 x: 0.0,
@@ -2992,17 +3047,6 @@ fn intersect_rect(a: morf_geometry::Rect, b: morf_geometry::Rect) -> morf_geomet
     to_geo(intersect_core(to_core(a), to_core(b)))
 }
 
-/// The 5x7 cells of `ch` in the faceless fallback font: bit `(6 - row) * 5 + (4 - col)` is lit.
-#[must_use]
-pub fn fallback_glyph_bits(ch: char) -> u64 {
-    match ch {
-        ' '..='~' => FONT_5X7[(ch as usize) - 32],
-        '•' => 0x1dff_fdc0,
-        '…' => 0x000000015,
-        _ => FONT_5X7[(b'?' as usize) - 32],
-    }
-}
-
 fn draw_fallback_text(
     fb: &mut LinearFramebuffer,
     rect: Rect,
@@ -3011,26 +3055,17 @@ fn draw_fallback_text(
     color_linear: [f32; 4],
     clip: Option<morf_geometry::Rect>,
 ) {
-    let sz = if size_px.is_finite() {
-        size_px.max(6.0)
-    } else {
-        14.0
-    };
-    let (adv, dst_y) = (sz * 0.56, (rect.y + sz * 0.14).round() as i32);
-    let (gw, gh) = (
-        (adv * 0.84).round().max(1.0) as u32,
-        (sz * 0.78).round().max(1.0) as u32,
-    );
-    let mut buf = vec![0u8; (gw * gh) as usize];
+    let fm = FallbackLineMetrics::for_line(rect.y, size_px);
+    let mut buf = vec![0u8; (fm.gw * fm.gh) as usize];
     if let Some(c) = clip
-        && ((dst_y + gh as i32) as f32 <= c.y || (dst_y as f32) >= c.y + c.h)
+        && ((fm.dst_y + fm.gh as i32) as f32 <= c.y || (fm.dst_y as f32) >= c.y + c.h)
     {
         return;
     }
     for (i, ch) in text.chars().enumerate() {
-        let gx = rect.x + i as f32 * adv;
+        let gx = rect.x + i as f32 * fm.adv;
         if let Some(c) = clip
-            && (gx + adv < c.x || gx > c.x + c.w)
+            && (gx + fm.adv < c.x || gx > c.x + c.w)
         {
             continue;
         }
@@ -3038,11 +3073,11 @@ fn draw_fallback_text(
         if bits == 0 {
             continue;
         }
-        for py in 0..gh {
-            let row = (py * 7) / gh;
-            for px in 0..gw {
-                buf[(py * gw + px) as usize] =
-                    if (bits >> ((6 - row) * 5 + (4 - (px * 5) / gw))) & 1 != 0 {
+        for py in 0..fm.gh {
+            let row = (py * 7) / fm.gh;
+            for px in 0..fm.gw {
+                buf[(py * fm.gw + px) as usize] =
+                    if (bits >> ((6 - row) * 5 + (4 - (px * 5) / fm.gw))) & 1 != 0 {
                         255
                     } else {
                         0
@@ -3051,9 +3086,9 @@ fn draw_fallback_text(
         }
         fb.composite_glyph_bitmap_clipped(
             gx.round() as i32,
-            dst_y,
-            gw,
-            gh,
+            fm.dst_y,
+            fm.gw,
+            fm.gh,
             &buf,
             color_linear,
             clip,

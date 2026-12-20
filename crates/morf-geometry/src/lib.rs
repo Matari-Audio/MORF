@@ -11,7 +11,7 @@ pub mod vector;
 pub use image::{Fit, Image, ImageFilter, ImageFormat, ImageStyle, RAW_DB_MIN, RAW_DB_SPAN, Texels, ValueToneMap};
 pub use morph::{AnimatedSvg, SvgKeyframe, align_contour_phase, morph_paths, resample_contour};
 pub use svg::{SvgDocument, SvgError, SvgShape, parse_svg_color, parse_svg_path_data};
-pub use vector::{Border, BorderAlign, CanvasCache, Cap, ColorStop, ColorStops, Draw, FillRule, Gradient, Join, Paint, Path, PathCmd, SpreadMode, StrokeStyle, dash_polyline, expand_stroke};
+pub use vector::{Border, BorderAlign, CanvasCache, Cap, ColorStop, ColorStops, Draw, DrawFont, DrawFontMetrics, DrawText, DrawTextAlign, FillRule, Gradient, Join, Paint, Path, PathCmd, SpreadMode, StrokeStyle, dash_polyline, expand_stroke};
 
 use std::f32::consts::{PI, TAU};
 use std::ops::{Add, Mul, Neg, Sub};

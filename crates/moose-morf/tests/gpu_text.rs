@@ -256,3 +256,208 @@ fn text_list_damage_is_tight_single_strip_and_matches_full_oracle() {
     full.render_scene_scaled(&sc_wide, 1.0, &mut pix_f);
     assert_eq!(pix_p.data(), pix_f.data(), "partial-damage render disagreed with full oracle after growing text");
 }
+
+#[test]
+fn vulkan_draw_text_uses_cached_atlas_and_matches_cpu_and_paint_cmd_text() {
+    use morf::geometry::vector::{Draw, DrawText, DrawTextAlign};
+    let mut p = GpuPresenter::probe();
+    if p.capabilities().backend != GpuActiveBackend::Vulkan {
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set without Vulkan"
+        );
+        return;
+    }
+    p.register_atlas(AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES)).expect("curves");
+    p.register_atlas(AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP)).expect("ramp");
+    let font = Font::from_bytes("Curved", &curved_ttf()).expect("curved ttf");
+    let face = font.face.clone().expect("face");
+    let white = [1.0f32; 4];
+    let (w, h) = (320u32, 96u32);
+    let mut enc = GpuSceneEncoder::new();
+    let (mut curve_scratch, mut ramp_scratch) = (Vec::new(), Vec::new());
+
+    for scale in [1.0f32, 1.25, 1.5] {
+        let rect = morf::geometry::Rect::new(12.0, 14.0, 200.0, 24.0);
+        let draw_scene = ResolvedScene {
+            groups: Vec::new(),
+            keyed: Vec::new(),
+            node_count: 1,
+            commands: vec![PaintCmd::Draw(Draw::text_styled(
+                DrawText::in_rect(rect, "OlvOlv", 11.0, white)
+                    .font(morf::draw_font(&face))
+                    .align(DrawTextAlign::Center),
+            ))],
+        };
+        let mut cpu = SoftwareRenderer::new(w, h);
+        cpu.set_clear_color(Color::TRANSPARENT);
+        let mut pix = Pixmap::new(w, h);
+        cpu.render_scene_scaled(&draw_scene, scale, &mut pix);
+
+        enc.encode(&draw_scene, scale, [w, h], None);
+        let mut ups: Vec<_> = glyph_curve_uploads(
+            enc.glyph_curves_mut(),
+            AtlasTextureId::GLYPH_CURVES,
+            &mut curve_scratch,
+        )
+        .into_iter()
+        .collect();
+        ups.extend(ramp_atlas_uploads(
+            enc.ramp_atlas_mut(),
+            AtlasTextureId::COLOR_RAMP,
+            &mut ramp_scratch,
+        ));
+        p.set_glyph_curve_generation(enc.glyph_curves().generation());
+        let (b0, _, _) = p.glyph_atlas_stats();
+        let frame1 = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: enc.prims(),
+            styles: enc.styles(),
+            atlas_uploads: &ups,
+            viewport: [w, h],
+            clear_color: Some([0.0; 4]),
+            shaders: &[],
+        };
+        assert!(p.submit_frame(&frame1).expect("frame 1").hardware_dispatched);
+        let (b1, h1, _) = p.glyph_atlas_stats();
+        assert!(b1 > b0, "scale={scale}: Draw::Text frame 1 must bake glyphs into GPU atlas");
+        assert!(h1 > 0, "scale={scale}: repeated glyphs in Draw::Text must hit atlas");
+
+        // Frame 2: steady frame must perform 0 new bakes.
+        let frame2 = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: enc.prims(),
+            styles: enc.styles(),
+            atlas_uploads: &[],
+            viewport: [w, h],
+            clear_color: Some([0.0; 4]),
+            shaders: &[],
+        };
+        assert!(p.submit_frame(&frame2).expect("frame 2").hardware_dispatched);
+        let (b2, h2, _) = p.glyph_atlas_stats();
+        assert_eq!(b2, b1, "scale={scale}: steady Draw::Text frame must perform 0 GPU bakes");
+        assert!(h2 > h1, "scale={scale}: steady Draw::Text frame must hit atlas");
+
+        let got: Vec<f32> = p
+            .vulkan_device_mut()
+            .expect("vk")
+            .read_target_linear()
+            .expect("readback")
+            .iter()
+            .map(|t| t[3])
+            .collect();
+        let worst = got
+            .iter()
+            .zip(pix.data().as_chunks::<4>().0)
+            .map(|(&g, c)| (g - f32::from(c[3]) / 255.0).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst <= 0.05,
+            "scale={scale}: Draw::Text GPU-vs-CPU parity error {worst:.5} exceeded bound"
+        );
+    }
+}
+
+#[test]
+fn vulkan_recoverable_submit_failure_preserves_dirty_glyph_curves_and_matches_clean_render() {
+    use morf_hal_native::{
+        AtlasFormat, AtlasUploadDesc, AtlasUploadRect, pending_glyph_curve_uploads,
+        pending_ramp_atlas_uploads,
+    };
+    let mut ref_p = GpuPresenter::probe();
+    if ref_p.capabilities().backend != GpuActiveBackend::Vulkan {
+        assert!(std::env::var_os("MORF_REQUIRE_GPU").is_none(), "MORF_REQUIRE_GPU set without Vulkan");
+        return;
+    }
+    let font = Font::from_bytes("Curved", &curved_ttf()).expect("curved ttf");
+    let face = font.face.clone().expect("face");
+    let (w, h) = (256u32, 64u32);
+    let scene = ResolvedScene {
+        groups: Vec::new(),
+        keyed: Vec::new(),
+        node_count: 1,
+        commands: vec![PaintCmd::Text {
+            rect: Rect { x: 16.0, y: 12.0, w: 200.0, h: 32.0 },
+            text: "OlvOlv".into(),
+            size_px: 18.0,
+            color: Color::oklch(1.0, 0.0, 0.0),
+            font: Some(face),
+            weight: 400,
+            axes: Vec::new(),
+            align: TextAlign::Start,
+            max_lines: None,
+            wrap: false,
+        }],
+    };
+
+    // Clean oracle render on a fresh presenter.
+    ref_p.register_atlas(AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES)).expect("curves");
+    ref_p.register_atlas(AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP)).expect("ramp");
+    let mut ref_enc = GpuSceneEncoder::new();
+    let (mut ref_c_scratch, mut ref_r_scratch) = (Vec::new(), Vec::new());
+    ref_enc.encode(&scene, 1.0, [w, h], None);
+    let mut ref_ups: Vec<_> = pending_glyph_curve_uploads(ref_enc.glyph_curves(), AtlasTextureId::GLYPH_CURVES, &mut ref_c_scratch).into_iter().collect();
+    ref_ups.extend(pending_ramp_atlas_uploads(ref_enc.ramp_atlas(), AtlasTextureId::COLOR_RAMP, &mut ref_r_scratch));
+    ref_p.set_glyph_curve_generation(ref_enc.glyph_curves().generation());
+    assert!(ref_p.submit_frame(&GpuFrame {
+        damage: FrameDamage::Full, prims: ref_enc.prims(), styles: ref_enc.styles(),
+        atlas_uploads: &ref_ups, viewport: [w, h], clear_color: Some([0.0; 4]), shaders: &[],
+    }).expect("clean submit").hardware_dispatched);
+    ref_enc.glyph_curves_mut().clear_dirty();
+    ref_enc.ramp_atlas_mut().clear_dirty();
+    let clean_px = ref_p.vulkan_device_mut().expect("vk").read_target_linear().expect("readback");
+    assert!(clean_px.iter().any(|t| t[3] > 0.9), "clean render must have opaque glyph pixels");
+
+    // Failing-then-recovering presenter using the exact non-consuming peek + commit-on-success protocol from MorfEditor.
+    let mut p = GpuPresenter::probe();
+    p.register_atlas(AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES)).expect("curves");
+    p.register_atlas(AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP)).expect("ramp");
+    let mut enc = GpuSceneEncoder::new();
+    let (mut c_scratch, mut r_scratch) = (Vec::new(), Vec::new());
+    enc.encode(&scene, 1.0, [w, h], None);
+    let mut bad_ups: Vec<_> = pending_glyph_curve_uploads(enc.glyph_curves(), AtlasTextureId::GLYPH_CURVES, &mut c_scratch).into_iter().collect();
+    bad_ups.extend(pending_ramp_atlas_uploads(enc.ramp_atlas(), AtlasTextureId::COLOR_RAMP, &mut r_scratch));
+    assert!(!bad_ups.is_empty(), "frame 1 must have pending curve upload");
+    // Inject a recoverable UnknownAtlas submit error (unregistered IMAGES atlas) after curve staging.
+    bad_ups.push(AtlasUploadDesc {
+        texture: AtlasTextureId::IMAGES,
+        format: AtlasFormat::Rgba8Unorm,
+        rect: AtlasUploadRect { x: 0, y: 0, width: 1, height: 1 },
+        bytes_per_row: 4,
+        bytes: &[0u8; 4],
+    });
+    p.set_glyph_curve_generation(enc.glyph_curves().generation());
+    let err = p.submit_frame(&GpuFrame {
+        damage: FrameDamage::Full, prims: enc.prims(), styles: enc.styles(),
+        atlas_uploads: &bad_ups, viewport: [w, h], clear_color: Some([0.0; 4]), shaders: &[],
+    });
+    assert!(err.is_err(), "injected UnknownAtlas upload must fail recoverably");
+    // Submit failed -> do NOT clear dirty ranges; producer must keep them queued.
+    assert!(enc.glyph_curves().dirty_rows().is_some(), "failed submit must keep GlyphCurves dirty rows queued");
+
+    // Frame 2: encoder re-encodes the same scene (hitting cached GlyphCurves slots); pending curve upload MUST still be emitted.
+    enc.encode(&scene, 1.0, [w, h], None);
+    let mut retry_ups: Vec<_> = pending_glyph_curve_uploads(enc.glyph_curves(), AtlasTextureId::GLYPH_CURVES, &mut c_scratch).into_iter().collect();
+    retry_ups.extend(pending_ramp_atlas_uploads(enc.ramp_atlas(), AtlasTextureId::COLOR_RAMP, &mut r_scratch));
+    assert!(!retry_ups.is_empty(), "recoverable submit failure MUST NOT drop pending glyph curve upload rows");
+    p.set_glyph_curve_generation(enc.glyph_curves().generation());
+    let receipt = p.submit_frame(&GpuFrame {
+        damage: FrameDamage::Full, prims: enc.prims(), styles: enc.styles(),
+        atlas_uploads: &retry_ups, viewport: [w, h], clear_color: Some([0.0; 4]), shaders: &[],
+    }).expect("recovered submit");
+    assert!(receipt.hardware_dispatched);
+    enc.glyph_curves_mut().clear_dirty();
+    enc.ramp_atlas_mut().clear_dirty();
+
+    let recovered_px = p.vulkan_device_mut().expect("vk").read_target_linear().expect("readback");
+    assert_eq!(recovered_px, clean_px, "recovered glyph render must match clean oracle pixel-for-pixel");
+
+    // Frame 3: after successful commit, dirty rows are cleared and steady frame performs 0 bakes & 0 curve uploads.
+    assert!(pending_glyph_curve_uploads(enc.glyph_curves(), AtlasTextureId::GLYPH_CURVES, &mut c_scratch).is_none());
+    let (b2, _, _) = p.glyph_atlas_stats();
+    assert!(p.submit_frame(&GpuFrame {
+        damage: FrameDamage::Full, prims: enc.prims(), styles: enc.styles(),
+        atlas_uploads: &[], viewport: [w, h], clear_color: Some([0.0; 4]), shaders: &[],
+    }).expect("steady submit").hardware_dispatched);
+    assert_eq!(p.glyph_atlas_stats().0, b2, "steady frame after recovery must perform 0 new GPU bakes");
+}

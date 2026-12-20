@@ -125,6 +125,8 @@ struct level { float v; explicit level(float x) : v(x) {} };
 
 template<typename T>
 struct texture2d {
+    uint get_width() const { return 1024u; }
+    uint get_height() const { return 1024u; }
     float4 read(uint2 coord, uint lod = 0) const { (void)coord; (void)lod; return float4(0.0f); }
     float4 sample(sampler s, float2 uv, level l = level(0.0f)) const { (void)s; (void)uv; (void)l; return float4(0.0f); }
 };
@@ -149,6 +151,7 @@ inline float3 pow(float3 a, float3 b) { return {std::pow(a.x, b.x), std::pow(a.y
 inline float sign(float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); }
 inline float min(float a, float b) { return a < b ? a : b; }
 inline uint min(uint a, uint b) { return a < b ? a : b; }
+inline int max(int a, int b) { return a > b ? a : b; }
 inline float max(float a, float b) { return a > b ? a : b; }
 inline uint max(uint a, uint b) { return a > b ? a : b; }
 inline float2 min(float2 a, float2 b) { return {min(a.x, b.x), min(a.y, b.y)}; }

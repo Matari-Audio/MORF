@@ -1380,3 +1380,317 @@ fn compat_layout_reserve_all_line_gap_fit_stack_rotation_and_spring() {
         "spring should converge to 100, got {final_x}"
     );
 }
+
+fn build_overshoot_ttf() -> Vec<u8> {
+    fn glyf(contours: &[&[(i16, i16, bool)]]) -> Vec<u8> {
+        let pts: Vec<(i16, i16, bool)> = contours.iter().flat_map(|c| c.iter().copied()).collect();
+        let (x0, y0) = (
+            pts.iter().map(|p| p.0).min().unwrap_or(0),
+            pts.iter().map(|p| p.1).min().unwrap_or(0),
+        );
+        let (x1, y1) = (
+            pts.iter().map(|p| p.0).max().unwrap_or(0),
+            pts.iter().map(|p| p.1).max().unwrap_or(0),
+        );
+        let mut g = Vec::new();
+        for v in [contours.len() as i16, x0, y0, x1, y1] {
+            g.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut end = 0u16;
+        for c in contours {
+            end += c.len() as u16;
+            g.extend_from_slice(&(end - 1).to_be_bytes());
+        }
+        g.extend_from_slice(&0u16.to_be_bytes());
+        g.extend(pts.iter().map(|p| u8::from(p.2)));
+        let (mut px, mut py) = (0i16, 0i16);
+        for p in &pts {
+            g.extend_from_slice(&(p.0 - px).to_be_bytes());
+            px = p.0;
+        }
+        for p in &pts {
+            g.extend_from_slice(&(p.1 - py).to_be_bytes());
+            py = p.1;
+        }
+        while g.len() % 4 != 0 {
+            g.push(0);
+        }
+        g
+    }
+    // 'H': cap-height 700; 'A': overshooting accent reaching y = 1080 > ascent (984).
+    let h = glyf(&[&[
+        (80, 0, true),
+        (190, 0, true),
+        (190, 300, true),
+        (450, 300, true),
+        (450, 0, true),
+        (560, 0, true),
+        (560, 700, true),
+        (450, 700, true),
+        (450, 400, true),
+        (190, 400, true),
+        (190, 700, true),
+        (80, 700, true),
+    ]]);
+    let accent = glyf(&[
+        &[
+            (100, 0, true),
+            (500, 0, true),
+            (500, 700, true),
+            (100, 700, true),
+        ],
+        &[
+            (200, 960, true),
+            (400, 960, true),
+            (400, 1080, true),
+            (200, 1080, true),
+        ],
+    ]);
+    let glyphs = [Vec::new(), h, accent];
+    let (advances, n) = ([500u16, 640, 640], 3u16);
+    let (mut head, mut hhea, mut maxp, mut hmtx) =
+        (vec![0u8; 54], vec![0u8; 36], vec![0u8; 6], Vec::new());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[38..40].copy_from_slice(&(-274i16).to_be_bytes());
+    head[42..44].copy_from_slice(&1081i16.to_be_bytes());
+    head[50..52].copy_from_slice(&1i16.to_be_bytes());
+    hhea[4..6].copy_from_slice(&984i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-292i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&n.to_be_bytes());
+    maxp[4..6].copy_from_slice(&n.to_be_bytes());
+    for adv in advances {
+        hmtx.extend_from_slice(&adv.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+    }
+    let groups = [(u32::from(b'H'), 1u32), (u32::from(b'A'), 2u32)];
+    let mut sub = Vec::new();
+    for v in [12u16, 0] {
+        sub.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [16 + 12 * groups.len() as u32, 0, groups.len() as u32] {
+        sub.extend_from_slice(&v.to_be_bytes());
+    }
+    for (c, g) in groups {
+        for v in [c, c, g] {
+            sub.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    let mut cmap = Vec::new();
+    for v in [0u16, 1, 3, 10] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&sub);
+    let mut loca = vec![0u32];
+    for g in &glyphs {
+        loca.push(loca.last().copied().unwrap_or(0) + g.len() as u32);
+    }
+    let loca: Vec<u8> = loca.into_iter().flat_map(u32::to_be_bytes).collect();
+    let mut tables = vec![
+        (*b"cmap", cmap),
+        (*b"glyf", glyphs.concat()),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+    ];
+    let (mut out, mut off) = (Vec::new(), 12 + tables.len() * 16);
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    for v in [tables.len() as u16, 64, 2, 48] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    for (tag, data) in &mut tables {
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(off as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        off += data.len();
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(&data);
+    }
+    out
+}
+
+#[test]
+fn draw_text_matches_paint_cmd_text_and_invalidates_damage_bounds() {
+    let font = Font::from_bytes("Overshoot", &build_overshoot_ttf()).expect("parse ttf");
+    let face = font.face.clone().expect("face");
+    let ink = Color::oklch(0.95, 0.0, 0.0);
+    let ink_lin = ink.to_linear_rgba().to_array();
+    let rect = Rect {
+        x: 16.0,
+        y: 20.0,
+        w: 140.0,
+        h: 24.0,
+    };
+
+    // 1. Box-anchored Draw::Text must match PaintCmd::Text bit-for-bit on CPU at fractional DPI (1.25x).
+    let scene_cmd = ResolvedScene {
+        groups: Vec::new(),
+        keyed: Vec::new(),
+        node_count: 1,
+        commands: vec![PaintCmd::Text {
+            rect,
+            text: "HAHA".into(),
+            size_px: 11.0,
+            color: ink,
+            font: Some(face.clone()),
+            weight: 400,
+            axes: Vec::new(),
+            align: TextAlign::Center,
+            max_lines: None,
+            wrap: false,
+        }],
+    };
+    let scene_draw = ResolvedScene {
+        groups: Vec::new(),
+        keyed: Vec::new(),
+        node_count: 1,
+        commands: vec![PaintCmd::Draw(Draw::text_styled(
+            morf::DrawText::in_rect(
+                morf_geometry::Rect::new(rect.x, rect.y, rect.w, rect.h),
+                "HAHA",
+                11.0,
+                ink_lin,
+            )
+            .font(morf::draw_font(&face))
+            .align(morf::DrawTextAlign::Center),
+        ))],
+    };
+    let (w, h) = (240u32, 80u32);
+    let (mut r1, mut r2) = (SoftwareRenderer::new(w, h), SoftwareRenderer::new(w, h));
+    let (mut p1, mut p2) = (Pixmap::new(w, h), Pixmap::new(w, h));
+    r1.render_scene_scaled(&scene_cmd, 1.25, &mut p1);
+    r2.render_scene_scaled(&scene_draw, 1.25, &mut p2);
+    assert_eq!(
+        p1.data(),
+        p2.data(),
+        "Draw::Text must render bit-for-bit identically to PaintCmd::Text"
+    );
+    assert!(
+        p1.data().as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+        "Draw::Text must render visible crisp glyphs"
+    );
+
+    // 2. Partial damage invalidation when Draw::Text changes text (zero stale pixels vs full oracle).
+    let scene_draw_short = ResolvedScene {
+        groups: Vec::new(),
+        keyed: Vec::new(),
+        node_count: 1,
+        commands: vec![PaintCmd::Draw(Draw::text_styled(
+            morf::DrawText::in_rect(
+                morf_geometry::Rect::new(rect.x, rect.y, rect.w, rect.h),
+                "H",
+                11.0,
+                ink_lin,
+            )
+            .font(morf::draw_font(&face))
+            .align(morf::DrawTextAlign::Start),
+        ))],
+    };
+    let mut r_full = SoftwareRenderer::new(w, h);
+    let mut p_full = Pixmap::new(w, h);
+    r2.render_scene_scaled(&scene_draw_short, 1.25, &mut p2);
+    r_full.render_scene_scaled(&scene_draw_short, 1.25, &mut p_full);
+    assert_eq!(
+        p2.data(),
+        p_full.data(),
+        "partial-damage Draw::Text update must leave zero stale pixels"
+    );
+
+    // 3. Head yMax overshoot above typographic ascent must still be covered by partial-damage bounds
+    //    (leaving zero stale pixels when erased) WITHOUT inflating typographic line height.
+    let measured = font.measure("A", 14.0, &[]);
+    let expected_typographic_h = ((984.0f32 - (-292.0)) * (14.0 / 1000.0)).max(14.0);
+    assert!(
+        (measured.h - expected_typographic_h).abs() < 1e-4,
+        "measure() must stay typographic ({expected_typographic_h}), not head.yMax inflated ({})",
+        measured.h
+    );
+    let tight_rect = Rect {
+        x: 12.0,
+        y: 12.0,
+        w: 60.0,
+        h: measured.h,
+    };
+    let overshoot_scene = ResolvedScene {
+        groups: Vec::new(),
+        keyed: Vec::new(),
+        node_count: 1,
+        commands: vec![PaintCmd::Text {
+            rect: tight_rect,
+            text: "A".into(),
+            size_px: 14.0,
+            color: ink,
+            font: Some(face.clone()),
+            weight: 400,
+            axes: Vec::new(),
+            align: TextAlign::Start,
+            max_lines: Some(1),
+            wrap: false,
+        }],
+    };
+    let cleared_scene = ResolvedScene {
+        groups: Vec::new(),
+        keyed: Vec::new(),
+        node_count: 0,
+        commands: Vec::new(),
+    };
+    let (mut r_part, mut r_full) = (
+        SoftwareRenderer::new(120, 60),
+        SoftwareRenderer::new(120, 60),
+    );
+    let (mut p_part, mut p_full) = (Pixmap::new(120, 60), Pixmap::new(120, 60));
+    r_part.render_scene_scaled(&overshoot_scene, 1.25, &mut p_part);
+    r_part.render_scene_scaled(&cleared_scene, 1.25, &mut p_part);
+    r_full.render_scene_scaled(&cleared_scene, 1.25, &mut p_full);
+    assert_eq!(
+        p_part.data(),
+        p_full.data(),
+        "partial-damage erase must clear head.yMax top overshoot above rect.y"
+    );
+
+    // 4. Zero-alloc DrawText::ink_bounds_scaled matches Draw::transform().bounds(), and
+    //    Draw::rotate_around translates attached clip alongside rect.
+    let spec = morf::DrawText::in_rect(
+        morf_geometry::Rect::new(20.0, 16.0, 80.0, 20.0),
+        "HA",
+        14.0,
+        [1.0; 4],
+    )
+    .font(morf::draw_font(&face))
+    .clip(morf_geometry::Rect::new(18.0, 10.0, 90.0, 32.0));
+    let expected_scaled = Draw::Text(Box::new(spec.clone()))
+        .transform(1.25, 1.25, 0.0, 0.0)
+        .bounds();
+    assert_eq!(spec.ink_bounds_scaled(1.25), expected_scaled);
+    let Draw::Text(rot) =
+        Draw::Text(Box::new(spec.clone())).rotate_around(0.0, 0.0, std::f32::consts::FRAC_PI_2)
+    else {
+        unreachable!();
+    };
+    let dx = rot.rect.x - spec.rect.x;
+    let dy = rot.rect.y - spec.rect.y;
+    let orig_clip = spec.clip.expect("orig clip");
+    let rot_clip = rot.clip.expect("rotated clip");
+    assert!((rot_clip.x - (orig_clip.x + dx)).abs() < 1e-4);
+    assert!((rot_clip.y - (orig_clip.y + dy)).abs() < 1e-4);
+
+    // 5. Tiny 4px faceless Draw::Text bounds must clamp to 6px (matching 5x7 rasterizer) with zero stale pixels on erase.
+    let tiny_fb = morf::DrawText::new(
+        morf_geometry::Point::new(10.0, 10.0),
+        "01234567890123456789",
+        4.0,
+        [1.0; 4],
+    );
+    let fb_b = tiny_fb.ink_bounds().expect("faceless bounds");
+    assert!(
+        fb_b.x + fb_b.w >= 10.0 + 20.0 * 6.0 * 0.56,
+        "4px faceless DrawText bounds ({fb_b:?}) must cover 6px rasterized width"
+    );
+}
