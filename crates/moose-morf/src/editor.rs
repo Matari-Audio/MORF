@@ -279,6 +279,25 @@ impl<P: ParamIndex> TypedBridge<P> {
     }
 }
 
+/// Outcome of GPU presenter initialization in [`MorfEditor`], distinguishing intentional
+/// CPU-only environments from unexpected hardware GPU initialization failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuInitStatus {
+    /// Hardware (or explicitly opted-in software) GPU presenter initialized cleanly.
+    Active,
+    /// Host has no hardware GPU adapter (`ParallelCpu` fallback).
+    NoHardwareAdapter,
+    /// CPU presentation was explicitly requested (`MORF_FORCE_CPU=1` / `force_cpu`).
+    UserForcedCpu,
+    /// Host probed an emulated software GPU (WARP / llvmpipe) without opt-in and degraded
+    /// cleanly to MORF's native CPU `TileGrid` rasterizer.
+    SoftwareGpuDegraded,
+    /// A hardware GPU adapter was detected, but initialization failed (tripped crash sentinel,
+    /// probe panic, unexpected `ParallelCpu` fallback despite hardware adapter, or atlas
+    /// registration failure).
+    InitFailed,
+}
+
 /// Frames the GPU did not draw (the CPU pixmap was presented instead), by reason.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FallbackCounts {
@@ -720,6 +739,8 @@ pub struct MorfEditor<V: View> {
     /// When `true` (`MORF_FORCE_CPU=1`, tripped crash sentinel, or unrecoverable atlas failure),
     /// presentation stays on CPU without attempting GPU dispatches.
     gpu_force_cpu: bool,
+    /// Outcome of initial GPU presenter selection and atlas setup.
+    gpu_init_status: GpuInitStatus,
     /// A present config without a surface: the offscreen present image is the frame, as a swapchain image is.
     gpu_offscreen: bool,
     /// GPU presentation state (active incremental, needs full frame, or CPU fallback with fingerprint/backoff gate).
@@ -1122,11 +1143,12 @@ fn record_gpu_probe_result(gpu: &GpuPresenter, fallback_driver_version: &str) {
     );
 }
 
+#[cfg(test)]
 fn init_gpu_with_sentinel<S: SentinelStore>(
     sentinel: &mut CrashSentinel<S>,
     force_cpu: bool,
     probe_fn: impl FnOnce() -> GpuPresenter,
-) -> (GpuPresenter, bool) {
+) -> (GpuPresenter, bool, GpuInitStatus) {
     let probe = platform_adapter_probe();
     init_gpu_with_probe(sentinel, force_cpu, probe, probe_fn)
 }
@@ -1136,7 +1158,7 @@ fn init_gpu_with_probe<S: SentinelStore>(
     force_cpu: bool,
     probe: AdapterProbeInfo,
     probe_fn: impl FnOnce() -> GpuPresenter,
-) -> (GpuPresenter, bool) {
+) -> (GpuPresenter, bool, GpuInitStatus) {
     let AdapterProbeInfo {
         backend,
         has_hw_adapter,
@@ -1152,7 +1174,11 @@ fn init_gpu_with_probe<S: SentinelStore>(
             "gpu.probe_skipped",
             &format!("{backend}: UserForcedSoftware"),
         );
-        return (GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER), true);
+        return (
+            GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
+            true,
+            GpuInitStatus::UserForcedCpu,
+        );
     }
     // Serialize BOTH `is_tripped` and `probe` across threads AND across sibling plugin DLLs
     // loaded in the same DAW process so concurrent probes never race on `.inflight`.
@@ -1166,7 +1192,23 @@ fn init_gpu_with_probe<S: SentinelStore>(
                 "gpu.probe_skipped",
                 &format!("{backend}: {reason:?}"),
             );
-            (GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER), true)
+            let status = match reason {
+                morf_hal_native::resilience::FallbackReason::UserForcedSoftware => {
+                    GpuInitStatus::UserForcedCpu
+                }
+                morf_hal_native::resilience::FallbackReason::NoHardwareAdapter
+                | morf_hal_native::resilience::FallbackReason::LegacyDriverTier1 => {
+                    GpuInitStatus::NoHardwareAdapter
+                }
+                morf_hal_native::resilience::FallbackReason::SentinelTripped => {
+                    GpuInitStatus::InitFailed
+                }
+            };
+            (
+                GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
+                true,
+                status,
+            )
         }
         PresentationPath::Hardware(_) => {
             let mut probe_opt = Some(probe_fn);
@@ -1190,20 +1232,37 @@ fn init_gpu_with_probe<S: SentinelStore>(
                             gpu.adapter_name()
                         ),
                     );
-                    (gpu, false)
+                    let status = if gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
+                        if has_hw_adapter {
+                            GpuInitStatus::InitFailed
+                        } else {
+                            GpuInitStatus::NoHardwareAdapter
+                        }
+                    } else {
+                        GpuInitStatus::Active
+                    };
+                    (gpu, false, status)
                 }
                 Err(ProbeError::AlreadyTripped) => {
                     let detail = format!("{backend}: already tripped");
                     diagnostics::log_event("warn", "gpu.sentinel_tripped", &detail);
                     moose_core::diagnostics::record_gpu_failure("gpu.sentinel_tripped", &detail);
-                    (GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER), true)
+                    (
+                        GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
+                        true,
+                        GpuInitStatus::InitFailed,
+                    )
                 }
                 Err(ProbeError::Panicked(msg)) => {
                     let detail = format!("{backend}: {msg}");
                     diagnostics::log_event("error", "gpu.probe_panicked", &detail);
                     moose_core::diagnostics::record_gpu_failure("gpu.probe_panicked", &detail);
                     eprintln!("morf GPU probe panicked ({backend}): {msg}");
-                    (GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER), true)
+                    (
+                        GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
+                        true,
+                        GpuInitStatus::InitFailed,
+                    )
                 }
                 Err(ProbeError::StoreError(msg)) => {
                     diagnostics::log_event("warn", "gpu.sentinel_store_error", &msg);
@@ -1212,11 +1271,22 @@ fn init_gpu_with_probe<S: SentinelStore>(
                         (None, Some(f)) => f(),
                         (None, None) => GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
                     };
-                    (gpu, false)
+                    let status = if gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
+                        if has_hw_adapter {
+                            GpuInitStatus::InitFailed
+                        } else {
+                            GpuInitStatus::NoHardwareAdapter
+                        }
+                    } else {
+                        GpuInitStatus::Active
+                    };
+                    (gpu, false, status)
                 }
-                Err(ProbeError::Failed(())) => {
-                    (GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER), true)
-                }
+                Err(ProbeError::Failed(())) => (
+                    GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
+                    true,
+                    GpuInitStatus::InitFailed,
+                ),
             }
         }
     }
@@ -1441,11 +1511,99 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
+    /// Opens a headless editor with an explicit [`AdapterProbeInfo`], `force_cpu`, and GPU probe
+    /// closure for deterministic CPU-only and GPU-init-failure contract tests.
+    #[cfg(test)]
+    pub(crate) fn open_with_gpu_probe_for_test(
+        width: u32,
+        height: u32,
+        scale: f64,
+        force_cpu: bool,
+        probe: AdapterProbeInfo,
+        probe_fn: impl FnOnce() -> GpuPresenter,
+        view: V,
+    ) -> Result<Self, WindowError> {
+        let (pw, ph) = (physical_dim(width, scale), physical_dim(height, scale));
+        let window = NativeWindow::open(ParentWindow::Headless, pw, ph, "GpuProbeTest")?;
+        let mut sentinel = CrashSentinel::new(MemSentinelStore::new());
+        Self::from_window_with_probe_and_sentinel(
+            window,
+            width,
+            height,
+            scale,
+            None,
+            Backdrop::Opaque,
+            GpuComputeHandle::new_unavailable(),
+            force_cpu,
+            probe,
+            &mut sentinel,
+            probe_fn,
+            move |_| view,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_cpu_only_for_test(
+        width: u32,
+        height: u32,
+        scale: f64,
+        force_cpu: bool,
+        view: V,
+    ) -> Result<Self, WindowError> {
+        Self::open_with_gpu_probe_for_test(
+            width,
+            height,
+            scale,
+            force_cpu,
+            AdapterProbeInfo::no_hardware("cpu"),
+            || GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
+            view,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_gpu_init_status_for_test(&mut self, status: GpuInitStatus) {
+        self.gpu_init_status = status;
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal constructor injecting sentinel store and probe for deterministic tests"
     )]
     fn from_window_with_sentinel<S: SentinelStore>(
+        window: NativeWindow,
+        width: u32,
+        height: u32,
+        scale: f64,
+        host_scale_override: Option<f64>,
+        backdrop: Backdrop,
+        compute: GpuComputeHandle,
+        force_cpu: bool,
+        sentinel: &mut CrashSentinel<S>,
+        probe_fn: impl FnOnce() -> GpuPresenter,
+        build_view: impl FnOnce(&GpuComputeHandle) -> V,
+    ) -> Result<Self, WindowError> {
+        Self::from_window_with_probe_and_sentinel(
+            window,
+            width,
+            height,
+            scale,
+            host_scale_override,
+            backdrop,
+            compute,
+            force_cpu,
+            platform_adapter_probe(),
+            sentinel,
+            probe_fn,
+            build_view,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor injecting adapter probe, sentinel store, and probe closure"
+    )]
+    fn from_window_with_probe_and_sentinel<S: SentinelStore>(
         mut window: NativeWindow,
         width: u32,
         height: u32,
@@ -1454,6 +1612,7 @@ impl<V: View> MorfEditor<V> {
         backdrop: Backdrop,
         compute: GpuComputeHandle,
         force_cpu: bool,
+        adapter_probe: AdapterProbeInfo,
         sentinel: &mut CrashSentinel<S>,
         probe_fn: impl FnOnce() -> GpuPresenter,
         build_view: impl FnOnce(&GpuComputeHandle) -> V,
@@ -1507,7 +1666,8 @@ impl<V: View> MorfEditor<V> {
                 logical_dim(phys_height, scale),
             )
         };
-        let (mut gpu, mut gpu_force_cpu) = init_gpu_with_sentinel(sentinel, force_cpu, probe_fn);
+        let (mut gpu, mut gpu_force_cpu, mut gpu_init_status) =
+            init_gpu_with_probe(sentinel, force_cpu, adapter_probe, probe_fn);
         record_gpu_probe_result(
             &gpu,
             &format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
@@ -1533,6 +1693,7 @@ impl<V: View> MorfEditor<V> {
                 ),
             );
             gpu_force_cpu = true;
+            gpu_init_status = GpuInitStatus::SoftwareGpuDegraded;
         }
         let mut fallbacks = FallbackCounts::default();
         let mut image_atlas_side = crate::images::IMAGE_TEXTURE_SIDE;
@@ -1556,6 +1717,7 @@ impl<V: View> MorfEditor<V> {
                         return Err(WindowError::PresentFailed);
                     }
                     gpu_force_cpu = true;
+                    gpu_init_status = GpuInitStatus::InitFailed;
                 }
             }
         }
@@ -1710,6 +1872,7 @@ impl<V: View> MorfEditor<V> {
             deferred_present_until_ready: !surface_ready,
             gpu_reattach_attempts: 0,
             gpu_force_cpu,
+            gpu_init_status,
             gpu_offscreen: false,
             gpu_state: GpuState::NeedsFull,
             #[cfg(test)]
@@ -3701,6 +3864,16 @@ impl<V: View> MorfEditor<V> {
     pub const fn gpu_forced_cpu_mode(&self) -> bool {
         self.gpu_force_cpu
     }
+    /// Outcome of initial GPU presenter selection and atlas registration.
+    #[must_use]
+    pub const fn gpu_init_status(&self) -> GpuInitStatus {
+        self.gpu_init_status
+    }
+    /// Whether GPU initialization unexpectedly failed despite a hardware adapter being present.
+    #[must_use]
+    pub const fn had_gpu_init_failure(&self) -> bool {
+        matches!(self.gpu_init_status, GpuInitStatus::InitFailed)
+    }
     /// Sets the HDR present pass. Without a surface, a config makes the offscreen present image the frame: the
     /// CPU then only diffs for damage, exactly as with a swapchain (benchmarks, GPU screenshots).
     pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
@@ -4744,7 +4917,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         let mut sentinel = CrashSentinel::new(MemSentinelStore::new());
         let probe_calls = AtomicUsize::new(0);
-        let (gpu, forced_cpu) = init_gpu_with_sentinel(&mut sentinel, true, || {
+        let (gpu, forced_cpu, status) = init_gpu_with_sentinel(&mut sentinel, true, || {
             probe_calls.fetch_add(1, AtomicOrdering::SeqCst);
             GpuPresenter::probe()
         });
@@ -4754,6 +4927,7 @@ mod tests {
             "MORF_FORCE_CPU=1 must skip hardware GPU probe"
         );
         assert!(forced_cpu, "force_cpu must report forced_cpu=true");
+        assert_eq!(status, GpuInitStatus::UserForcedCpu);
         assert_eq!(gpu.capabilities().backend, GpuActiveBackend::ParallelCpu);
 
         // Verify env parser accepts truthy values and rejects falsy/empty values.
@@ -4775,17 +4949,18 @@ mod tests {
         // First startup: hardware probe panics -> CrashSentinel catches it, leaves tripped marker
         // on disk, and falls back cleanly to ParallelCpu.
         let mut first_sentinel = CrashSentinel::new(FileSentinelStore::new(&dir));
-        let (gpu1, forced1) = init_gpu_with_sentinel(&mut first_sentinel, false, || {
+        let (gpu1, forced1, status1) = init_gpu_with_sentinel(&mut first_sentinel, false, || {
             panic!("simulated driver crash during GPU probe");
         });
         assert!(forced1, "panicked probe must fall back to forced CPU mode");
+        assert_eq!(status1, GpuInitStatus::InitFailed);
         assert_eq!(gpu1.capabilities().backend, GpuActiveBackend::ParallelCpu);
 
         // Second startup in the same sentinel directory: tripped marker must short-circuit BEFORE
         // calling the hardware probe closure at all!
         let mut second_sentinel = CrashSentinel::new(FileSentinelStore::new(&dir));
         let second_probe_calls = AtomicUsize::new(0);
-        let (gpu2, forced2) = init_gpu_with_sentinel(&mut second_sentinel, false, || {
+        let (gpu2, forced2, status2) = init_gpu_with_sentinel(&mut second_sentinel, false, || {
             second_probe_calls.fetch_add(1, AtomicOrdering::SeqCst);
             GpuPresenter::probe()
         });
@@ -4795,6 +4970,7 @@ mod tests {
             "tripped CrashSentinel must skip probe on restart"
         );
         assert!(forced2);
+        assert_eq!(status2, GpuInitStatus::InitFailed);
         assert_eq!(gpu2.capabilities().backend, GpuActiveBackend::ParallelCpu);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5315,7 +5491,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         let mut sentinel = CrashSentinel::new(MemSentinelStore::new());
         let calls = AtomicUsize::new(0);
-        let (gpu, forced_cpu) = init_gpu_with_probe(
+        let (gpu, forced_cpu, status) = init_gpu_with_probe(
             &mut sentinel,
             false,
             AdapterProbeInfo::no_hardware("vulkan"),
@@ -5326,6 +5502,7 @@ mod tests {
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
         assert!(forced_cpu);
+        assert_eq!(status, GpuInitStatus::NoHardwareAdapter);
         assert_eq!(gpu.capabilities().backend, GpuActiveBackend::ParallelCpu);
     }
 
@@ -5938,7 +6115,7 @@ mod tests {
         // WARP-only D3D11 probe (no hardware adapter) skips device creation and routes directly to ParallelCpu.
         let mut sentinel = CrashSentinel::new(MemSentinelStore::new());
         let mut probe_calls = 0usize;
-        let (gpu, forced_cpu) = init_gpu_with_probe(
+        let (gpu, forced_cpu, status) = init_gpu_with_probe(
             &mut sentinel,
             false,
             AdapterProbeInfo::no_hardware("d3d11"),
@@ -5949,6 +6126,7 @@ mod tests {
         );
         assert_eq!(probe_calls, 0);
         assert!(forced_cpu);
+        assert_eq!(status, GpuInitStatus::NoHardwareAdapter);
         assert_eq!(gpu.capabilities().backend, GpuActiveBackend::ParallelCpu);
     }
 

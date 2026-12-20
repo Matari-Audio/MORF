@@ -1,8 +1,8 @@
-//! `morf-theme`: Fail-safe hierarchical self-theming engine.
+//! `morf-theme`: Perceptual colour science and hierarchical theme resolution.
 //!
-//! Computes every surface, border, specular highlight, shadow, hover/press/focus
-//! state, concentric corner radius, and APCA-guaranteed ink color mathematically
-//! from a 3-parameter [`ThemeSeed`] and the node's nesting depth `d = 0..=4`.
+//! Computes OKLCH/OKLab gamut-mapped colours, APCA-W3 contrast-enforced ink,
+//! seed-derived [`Palette`]s, and depth-based [`ResolvedSurface`] tokens from a
+//! [`ThemeSeed`] and nesting depth `d = 0..=4`.
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +12,7 @@ pub mod oklch;
 
 pub use apca::{apca_lc, enforce_apca};
 pub use hierarchy::{
-    ControlVisualState, Corners, Look, Polarity, ResolvedSurface, ShadowSpec, SurfaceRole, Theme,
+    ControlVisualState, Corners, Look, Palette, Polarity, ResolvedSurface, SurfaceRole, Theme,
     ThemeSeed,
 };
 pub use oklch::{Color, LinearRgba, Oklch};

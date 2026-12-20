@@ -683,7 +683,12 @@ impl KeyRepeatState {
         Some(rem.as_millis().min(u128::from(u32::MAX)) as u32)
     }
 
-    pub(super) fn fire_due_queue(&mut self, now: Instant, out: &mut NativeInputQueue) -> usize {
+    pub(super) fn fire_due_gated(
+        &mut self,
+        now: Instant,
+        keys: &mut crate::keys::KeyGate,
+        out: &mut NativeInputQueue,
+    ) -> usize {
         if self.rate_hz <= 0 {
             self.held = None;
             return 0;
@@ -693,8 +698,13 @@ impl KeyRepeatState {
         };
         let interval = Duration::from_micros((1_000_000u64 / (self.rate_hz as u64)).max(1000));
         let mut fired = 0usize;
+        let mut revoked = false;
         const MAX_REPEATS_PER_POLL: usize = 8;
         while now >= held.next_fire && fired < MAX_REPEATS_PER_POLL {
+            if !keys.admit_key(held.key, &held.text, held.mods, true, true) {
+                revoked = true;
+                break;
+            }
             out.push(NativeEvent::KeyDown {
                 key: held.key,
                 text: held.text.clone(),
@@ -703,7 +713,9 @@ impl KeyRepeatState {
             held.next_fire += interval;
             fired += 1;
         }
-        if now >= held.next_fire {
+        if revoked {
+            self.held = None;
+        } else if now >= held.next_fire {
             held.next_fire = now + interval;
         }
         fired
@@ -712,7 +724,8 @@ impl KeyRepeatState {
     #[cfg(test)]
     pub(super) fn fire_due(&mut self, now: Instant, out: &mut Vec<NativeEvent>) -> usize {
         let mut q = NativeInputQueue::new();
-        let n = self.fire_due_queue(now, &mut q);
+        let mut keys = crate::keys::KeyGate::default();
+        let n = self.fire_due_gated(now, &mut keys, &mut q);
         q.drain_into(out);
         n
     }
@@ -724,6 +737,7 @@ pub(super) struct TextInputState {
     pub(super) focused_on_self: bool,
     pub(super) enabled: bool,
     pub(super) cursor_rect: Option<crate::LogicalRect>,
+    pub(super) last_sent_rect: Option<[i32; 4]>,
     pending_preedit: Option<Option<String>>,
     pending_commit: Option<String>,
     active_preedit: bool,
@@ -742,6 +756,7 @@ impl TextInputState {
         // explicitly sends `enable` + `commit`; discard any stale double-buffered state.
         self.focused_on_self = on_self;
         self.enabled = false;
+        self.last_sent_rect = None;
         self.pending_preedit = None;
         self.pending_commit = None;
         if !on_self && std::mem::take(&mut self.active_preedit) {
@@ -754,6 +769,7 @@ impl TextInputState {
         // compositor side and invalidates all pending double-buffered preedit/commit state.
         self.focused_on_self = false;
         self.enabled = false;
+        self.last_sent_rect = None;
         self.pending_preedit = None;
         self.pending_commit = None;
         if std::mem::take(&mut self.active_preedit) {

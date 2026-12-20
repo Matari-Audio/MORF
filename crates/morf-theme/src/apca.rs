@@ -49,7 +49,11 @@ pub fn apca_lc(text: LinearRgba, bg: LinearRgba) -> f32 {
 /// Automatically adjust `fg`'s OKLCH lightness until `|apca_lc(fg, bg)| >= min_abs_lc`.
 /// Guarantees unreadable foregrounds are mathematically impossible.
 pub fn enforce_apca(fg: Oklch, bg: Oklch, min_abs_lc: f32) -> Oklch {
-    let bg_lin = bg.to_linear_srgb();
+    enforce_apca_on(fg, bg.to_linear_srgb(), min_abs_lc)
+}
+
+/// Same as [`enforce_apca`], taking a precomputed linear-sRGB background `bg_lin`.
+pub(crate) fn enforce_apca_on(fg: Oklch, bg_lin: LinearRgba, min_abs_lc: f32) -> Oklch {
     if apca_lc(fg.to_linear_srgb(), bg_lin).abs() >= min_abs_lc {
         return fg;
     }
