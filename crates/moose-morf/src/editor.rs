@@ -3534,20 +3534,7 @@ fn rect_area(r: Rect) -> f32 {
     r.w.max(0.0) * r.h.max(0.0)
 }
 
-#[inline]
-fn rect_union(a: Rect, b: Rect) -> Rect {
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = (a.x + a.w.max(0.0)).max(b.x + b.w.max(0.0));
-    let y1 = (a.y + a.h.max(0.0)).max(b.y + b.h.max(0.0));
-    Rect {
-        x: x0,
-        y: y0,
-        w: (x1 - x0).max(0.0),
-        h: (y1 - y0).max(0.0),
-    }
-}
-
+#[cfg(test)]
 #[inline]
 fn rects_overlap(a: Rect, b: Rect) -> bool {
     let ax1 = a.x + a.w.max(0.0);
@@ -3566,11 +3553,10 @@ fn rect_to_px_clamped(r: Rect, vw: u32, vh: u32) -> [u32; 4] {
     [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
 }
 
-/// Greedily coalesces damage rects down to `<= max_tiles` by merging the pair whose union adds
-/// the least extra area (minimum area bloat), resolving any transitive overlaps so resulting
-/// tiles remain pairwise-disjoint. Returns `None` (triggering [`FrameDamage::Full`]) if
-/// `viewport_area <= 0.0` (or non-finite), `max_tiles == 0` with non-empty input, or the final
-/// total area exceeds 55% of `viewport_area`.
+/// Coalesces damage rects down to `<= max_tiles` pairwise-disjoint rects via
+/// [`morf::gpu::compositor::TileGrid::extract_damage_rects`]. Returns `None` (triggering
+/// [`FrameDamage::Full`]) if `viewport_area <= 0.0` (or non-finite), `max_tiles == 0` with
+/// non-empty input, or the final total area exceeds 55% of `viewport_area`.
 fn coalesce_damage_tiles(
     rects: &[Rect],
     max_tiles: usize,
@@ -3585,50 +3571,67 @@ fn coalesce_damage_tiles(
     if max_tiles == 0 {
         return None;
     }
-    let mut tiles = rects.to_vec();
-    while tiles.len() > max_tiles {
-        let mut best_pair = (0usize, 1usize);
-        let mut best_bloat = f32::INFINITY;
-        for i in 0..tiles.len() {
-            let area_i = rect_area(tiles[i]);
-            for j in (i + 1)..tiles.len() {
-                let u_area = rect_area(rect_union(tiles[i], tiles[j]));
-                let bloat = u_area - area_i - rect_area(tiles[j]);
-                if bloat < best_bloat {
-                    best_bloat = bloat;
-                    best_pair = (i, j);
-                }
-            }
-        }
-        let (mut keep, drop_idx) = best_pair;
-        tiles[keep] = rect_union(tiles[keep], tiles[drop_idx]);
-        tiles.remove(drop_idx);
-        // Resolve any transitive overlap introduced by the enlarged bounding box so tiles stay disjoint.
-        loop {
-            let mut merged_any = false;
-            let mut k = 0usize;
-            while k < tiles.len() {
-                if k != keep && rects_overlap(tiles[keep], tiles[k]) {
-                    tiles[keep] = rect_union(tiles[keep], tiles[k]);
-                    tiles.remove(k);
-                    if k < keep {
-                        keep -= 1;
-                    }
-                    merged_any = true;
-                } else {
-                    k += 1;
-                }
-            }
-            if !merged_any {
-                break;
-            }
-        }
+    let area_limit = viewport_area * DAMAGE_COALESCE_AREA_LIMIT;
+    if rects.len() <= max_tiles {
+        let total_area: f32 = rects.iter().copied().map(rect_area).sum();
+        return (total_area <= area_limit).then(|| rects.to_vec());
     }
-    let total_area: f32 = tiles.iter().copied().map(rect_area).sum();
-    if total_area > viewport_area * DAMAGE_COALESCE_AREA_LIMIT {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &r in rects {
+        if !(r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()) {
+            return None;
+        }
+        if r.w <= 0.0 || r.h <= 0.0 {
+            continue;
+        }
+        (min_x, min_y) = (min_x.min(r.x), min_y.min(r.y));
+        (max_x, max_y) = (max_x.max(r.x + r.w), max_y.max(r.y + r.h));
+    }
+    if !min_x.is_finite() {
+        return Some(Vec::new());
+    }
+    let (ox, oy) = (min_x.floor(), min_y.floor());
+    let (sw, sh) = (max_x - ox, max_y - oy);
+    if !sw.is_finite() || !sh.is_finite() || sw > 65_536.0 || sh > 65_536.0 {
         return None;
     }
-    Some(tiles)
+    let (gw, gh) = (sw.ceil() as u32, sh.ceil() as u32);
+    let mut grid = morf::gpu::compositor::TileGrid::new(gw, gh);
+    for &r in rects {
+        if r.w > 0.0 && r.h > 0.0 {
+            let x0 = (r.x - ox).floor().max(0.0) as u32;
+            let y0 = (r.y - oy).floor().max(0.0) as u32;
+            let x1 = ((r.x + r.w - ox).ceil().max(0.0) as u32).min(gw);
+            let y1 = ((r.y + r.h - oy).ceil().max(0.0) as u32).min(gh);
+            if x1 > x0 && y1 > y0 {
+                grid.mark_rect([x0, y0, x1 - x0, y1 - y0]);
+            }
+        }
+    }
+    let mut spans = Vec::with_capacity(max_tiles);
+    if !grid.extract_damage_rects(max_tiles, 1.0, &mut spans) {
+        return None;
+    }
+    let total_area: f32 = spans.iter().map(|p| (p[2] as f32) * (p[3] as f32)).sum();
+    if total_area > area_limit {
+        return None;
+    }
+    Some(
+        spans
+            .into_iter()
+            .map(|p| Rect {
+                x: ox + p[0] as f32,
+                y: oy + p[1] as f32,
+                w: p[2] as f32,
+                h: p[3] as f32,
+            })
+            .collect(),
+    )
 }
 
 /// Unions every compute `target_image` screen rect into `damage`, merging overlapping tiles into
