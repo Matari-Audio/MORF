@@ -1,6 +1,6 @@
 //! Headless in-memory window backend for tests and offscreen hosts.
 
-use super::{NativeEvent, NativeImeEvent};
+use super::NativeInputQueue;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -9,10 +9,8 @@ pub(super) struct HeadlessState {
     pub(super) pixels: Vec<u8>,
     pub(super) wake: Arc<AtomicBool>,
     pub(super) clipboard: Option<String>,
-    pub(super) queued: Vec<NativeEvent>,
-    pub(super) ime_events: Vec<NativeImeEvent>,
+    pub(super) queue: NativeInputQueue,
     pub(super) ime_cursor_rect: Option<crate::LogicalRect>,
-    pub(super) file_drops: Vec<crate::dnd::InboundDropEvent>,
     pub(super) outbound_drags: Vec<(Vec<std::path::PathBuf>, Option<crate::dnd::DragPreview>)>,
     pub(super) work_area: Option<(i32, i32, u32, u32)>,
     pub(super) caps: crate::WindowCaps,
@@ -25,6 +23,7 @@ pub(super) struct HeadlessState {
     pub(super) dock: Option<crate::shell::DockOptions>,
     pub(super) dock_reserved: bool,
     pub(super) dock_work_area: (i32, i32, u32, u32),
+    pub(super) surface_ready: bool,
 }
 
 impl HeadlessState {
@@ -41,10 +40,8 @@ impl HeadlessState {
             pixels: vec![0; (w as usize).saturating_mul(h as usize).saturating_mul(4)],
             wake: Arc::new(AtomicBool::new(false)),
             clipboard: None,
-            queued: Vec::new(),
-            ime_events: Vec::new(),
+            queue: NativeInputQueue::new(),
             ime_cursor_rect: None,
-            file_drops: Vec::new(),
             outbound_drags: Vec::new(),
             work_area,
             caps,
@@ -62,6 +59,7 @@ impl HeadlessState {
                 crate::FALLBACK_WORK_AREA.0,
                 crate::FALLBACK_WORK_AREA.1,
             )),
+            surface_ready: true,
         }
     }
 }

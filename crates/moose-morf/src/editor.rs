@@ -29,8 +29,7 @@ pub use morf_hal_native::{
 };
 
 use morf::{
-    Button, Buttons, Color, Edit, FileDrag, Ime, Input, Key, Look, Mods, PointerInput, Rect, Size,
-    Ui, Vec2,
+    Button, Buttons, Color, Edit, FileDrag, Ime, Key, Look, Mods, Rect, Size, Ui, Vec2,
     host::{Driver, View},
     renderer::{Pixmap, SoftwareRenderer},
 };
@@ -711,6 +710,10 @@ pub struct MorfEditor<V: View> {
     gpu_surface_attached: bool,
     /// True after detaching a live Win32 swapchain for a non-fatal CPU fallback so GPU retry re-attaches it.
     gpu_surface_needs_reattach: bool,
+    /// True while a native surface awaits its compositor configure handshake (e.g. Wayland
+    /// `xdg_surface::configure` / `zwlr_layer_surface_v1::configure` on initial open or remap),
+    /// deferring GPU swapchain attach/submit and CPU `wl_shm` commits until `surface_ready()`.
+    deferred_present_until_ready: bool,
     /// Number of consecutive surface re-attach attempts since the last hardware-dispatched GPU frame.
     gpu_reattach_attempts: u8,
     /// When `true` (`MORF_FORCE_CPU=1`, tripped crash sentinel, or unrecoverable atlas failure),
@@ -733,6 +736,7 @@ pub struct MorfEditor<V: View> {
     input: morf::InputState,
     keyboard_focused: bool,
     self_releasing_focus: bool,
+    ime_composing: bool,
     /// The keys the editor keeps, as last published to the window.
     key_claims: morf_os::KeyClaims,
     /// Hands a Wayland key the editor passed to the host's XKB key forwarding: `[keycode, keysym, mods]`, pressed.
@@ -1067,14 +1071,11 @@ fn platform_driver_fingerprint() -> (&'static str, DriverFingerprint) {
     (backend, fp)
 }
 
-fn register_default_atlases(
-    gpu: &mut GpuPresenter,
-) -> Result<u32, (AtlasTextureId, FfiError)> {
+fn register_default_atlases(gpu: &mut GpuPresenter) -> Result<u32, (AtlasTextureId, FfiError)> {
     let images_storage = gpu.supports_compute();
     for side in [crate::images::IMAGE_TEXTURE_SIDE, 4096] {
         let descs = [
-            AtlasTextureDesc::images(AtlasTextureId::IMAGES, side)
-                .with_storage(images_storage),
+            AtlasTextureDesc::images(AtlasTextureId::IMAGES, side).with_storage(images_storage),
             AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES),
             AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP),
             AtlasTextureDesc::shader_data(
@@ -1477,7 +1478,10 @@ impl<V: View> MorfEditor<V> {
                         gpu.capabilities().backend
                     );
                     diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
-                    moose_core::diagnostics::record_gpu_failure("gpu.atlas_register_failed", &detail);
+                    moose_core::diagnostics::record_gpu_failure(
+                        "gpu.atlas_register_failed",
+                        &detail,
+                    );
                     eprintln!("morf GPU atlas registration failed ({detail})");
                     if morf_hal_native::gpu_required() {
                         return Err(WindowError::PresentFailed);
@@ -1487,10 +1491,16 @@ impl<V: View> MorfEditor<V> {
             }
         }
         let has_native_surface = window.raw_surface_handle().is_some();
+        let surface_ready = window.surface_ready();
+        let deferred_gpu_attach = !gpu_force_cpu
+            && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu
+            && has_native_surface
+            && !surface_ready;
         let display_hz = window.refresh_hz().round().clamp(0.0, f64::from(u32::MAX)) as u32;
         let display_scale_pct = (scale * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
         let gpu_surface_attached = if gpu_force_cpu
             || gpu.capabilities().backend == GpuActiveBackend::ParallelCpu
+            || deferred_gpu_attach
         {
             false
         } else {
@@ -1542,6 +1552,7 @@ impl<V: View> MorfEditor<V> {
             }
         };
         if has_native_surface
+            && !deferred_gpu_attach
             && (!gpu_surface_attached || gpu_force_cpu || gpu.is_software_rasterizer())
         {
             let mode_name = if gpu_surface_attached {
@@ -1620,7 +1631,8 @@ impl<V: View> MorfEditor<V> {
             last_gpu_receipt: None,
             fallbacks,
             gpu_surface_attached,
-            gpu_surface_needs_reattach: false,
+            gpu_surface_needs_reattach: deferred_gpu_attach,
+            deferred_present_until_ready: !surface_ready,
             gpu_reattach_attempts: 0,
             gpu_force_cpu,
             gpu_offscreen: false,
@@ -1635,6 +1647,7 @@ impl<V: View> MorfEditor<V> {
             input: morf::InputState::default(),
             keyboard_focused: false,
             self_releasing_focus: false,
+            ime_composing: false,
             key_claims: morf_os::KeyClaims::default(),
             xkb_forward: None,
             host_scale_changed: None,
@@ -1715,65 +1728,48 @@ impl<V: View> MorfEditor<V> {
         Vec2::new((f64::from(x) / s) as f32, (f64::from(y) / s) as f32)
     }
 
-    /// Feeds every queued inbound OS file-drop event into the driver as pointer-positioned [`FileDrag`] input.
-    fn pump_file_drops(&mut self) {
-        let mut drops = Vec::new();
-        self.window.poll_file_drops(&mut drops);
+    /// Feeds one inbound OS file-drop event into the driver in exact causal arrival order.
+    fn handle_file_drop(&mut self, ev: InboundDropEvent) {
         let to_paths = |d: &DropData| match d {
             DropData::Files(ps) => ps.iter().map(std::path::PathBuf::from).collect(),
             _ => Vec::new(),
         };
-        for ev in drops {
-            let pos = match &ev {
-                InboundDropEvent::Hover { x, y } => Some(self.to_logical_pos(*x, *y)),
-                _ => self
-                    .dnd
-                    .inbound_position()
-                    .map(|(x, y)| self.to_logical_pos(x, y)),
-            };
-            let files = match &ev {
-                InboundDropEvent::Enter(d) => Some(FileDrag {
-                    paths: to_paths(d),
-                    dropped: false,
-                }),
-                InboundDropEvent::Hover { .. } => self.dnd.inbound_active().map(|d| FileDrag {
-                    paths: to_paths(d),
-                    dropped: false,
-                }),
-                InboundDropEvent::Leave => Some(FileDrag::default()),
-                InboundDropEvent::Drop(d) => Some(FileDrag {
-                    paths: to_paths(d),
-                    dropped: true,
-                }),
-            };
-            self.dnd.handle_inbound(ev);
-            self.driver.push_input(Input {
-                pointer: PointerInput {
-                    pos,
-                    ..PointerInput::default()
-                },
-                files,
-                ..Input::default()
-            });
+        let pos = match &ev {
+            InboundDropEvent::Hover { x, y } => Some(self.to_logical_pos(*x, *y)),
+            _ => self
+                .dnd
+                .inbound_position()
+                .map(|(x, y)| self.to_logical_pos(x, y)),
+        };
+        let files = match &ev {
+            InboundDropEvent::Enter(d) => Some(FileDrag {
+                paths: to_paths(d),
+                dropped: false,
+            }),
+            InboundDropEvent::Hover { .. } => self.dnd.inbound_active().map(|d| FileDrag {
+                paths: to_paths(d),
+                dropped: false,
+            }),
+            InboundDropEvent::Leave => Some(FileDrag::default()),
+            InboundDropEvent::Drop(d) => Some(FileDrag {
+                paths: to_paths(d),
+                dropped: true,
+            }),
+        };
+        self.dnd.handle_inbound(ev);
+        self.driver.push_input(self.input.files(pos, files));
+    }
+
+    fn clear_ime_if_active(&mut self) {
+        if std::mem::take(&mut self.ime_composing) {
+            self.driver.push_input(self.input.ime(vec![Ime::Clear]));
         }
     }
 
-    /// Feeds every queued OS IME composition event (`Preedit`/`Commit`/`Clear`) into the driver.
-    fn pump_ime_events(&mut self) {
-        let mut ime_events = Vec::new();
-        self.window.poll_ime_events(&mut ime_events);
-        if ime_events.is_empty() {
-            return;
+    fn clear_inbound_drag_if_active(&mut self) {
+        if self.dnd.inbound_active().is_some() {
+            self.handle_file_drop(InboundDropEvent::Leave);
         }
-        let ime = ime_events
-            .into_iter()
-            .map(|ev| match ev {
-                NativeImeEvent::Preedit(s) => Ime::Preedit(s),
-                NativeImeEvent::Commit(s) => Ime::Commit(s),
-                NativeImeEvent::Clear => Ime::Clear,
-            })
-            .collect();
-        self.driver.push_input(self.input.ime(ime));
     }
 
     /// Applies the frame's resolved cursor shape and hands any `Ui::drag_files` request to the OS drag source.
@@ -1908,6 +1904,12 @@ impl<V: View> MorfEditor<V> {
             }
             NativeEvent::PointerEnter => self.driver.push_input(self.input.entered()),
             NativeEvent::PointerLeave => self.driver.push_input(self.input.left()),
+            NativeEvent::PointerCancel => {
+                self.driver.push_input(self.input.cancel_pointer());
+                self.clear_inbound_drag_if_active();
+                self.clear_ime_if_active();
+                self.driver.cancel();
+            }
             NativeEvent::Wheel(dx, dy, mods) => self.driver.push_input(
                 self.input
                     .wheel(Vec2::new(dx * 40.0, -dy * 40.0), map_mods(mods)),
@@ -1963,6 +1965,24 @@ impl<V: View> MorfEditor<V> {
                     self.key_passed();
                 }
             }
+            NativeEvent::Ime(ime) => {
+                let mapped = match ime {
+                    NativeImeEvent::Preedit(s) => {
+                        self.ime_composing = !s.is_empty();
+                        Ime::Preedit(s)
+                    }
+                    NativeImeEvent::Commit(s) => {
+                        self.ime_composing = false;
+                        Ime::Commit(s)
+                    }
+                    NativeImeEvent::Clear => {
+                        self.ime_composing = false;
+                        Ime::Clear
+                    }
+                };
+                self.driver.push_input(self.input.ime(vec![mapped]));
+            }
+            NativeEvent::FileDrop(drop_ev) => self.handle_file_drop(drop_ev),
             NativeEvent::OutboundDrag(ev) => self.driver.push_input(
                 self.input
                     .outbound_drag(morf::runtime::map_os_outbound_drag(ev)),
@@ -1971,7 +1991,8 @@ impl<V: View> MorfEditor<V> {
                 (self.keyboard_focused, self.self_releasing_focus) = (true, false)
             }
             NativeEvent::FocusChanged(false) if std::mem::take(&mut self.self_releasing_focus) => {
-                self.keyboard_focused = false
+                self.keyboard_focused = false;
+                self.clear_ime_if_active();
             }
             // GNOME/mutter (and other X11 WMs) hand focus back to their toplevel right after an embedded
             // editor takes it on a click, so a FocusOut lands between press and release. Keyboard focus
@@ -1979,10 +2000,13 @@ impl<V: View> MorfEditor<V> {
             // it ate every click (and every double-click). Only a focus loss with no button held cancels.
             NativeEvent::FocusChanged(false) if !self.input.buttons.is_empty() => {
                 (self.keyboard_focused, self.input.mods) = (false, Mods::default());
+                self.clear_ime_if_active();
             }
             NativeEvent::FocusChanged(false) => {
                 (self.keyboard_focused, self.input.buttons, self.input.mods) =
                     (false, Buttons::default(), Mods::default());
+                self.clear_ime_if_active();
+                self.clear_inbound_drag_if_active();
                 self.driver.cancel();
             }
             NativeEvent::Expose => {
@@ -2064,7 +2088,8 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
-    /// Handles every queued window event without rendering; returns whether an `Expose` arrived.
+    /// Handles every queued window event in exact causal arrival order without rendering;
+    /// returns whether an `Expose` arrived.
     fn pump(&mut self) -> Result<bool, WindowError> {
         self.events.clear();
         self.window.poll_events(&mut self.events);
@@ -2077,8 +2102,6 @@ impl<V: View> MorfEditor<V> {
                 let _ = self.handle_event(ev)?;
             }
         }
-        self.pump_file_drops();
-        self.pump_ime_events();
         Ok(needs_expose)
     }
 
@@ -2086,16 +2109,30 @@ impl<V: View> MorfEditor<V> {
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
         let needs_expose = self.pump()?;
+        let surface_ready = self.window.surface_ready();
+        let newly_ready = surface_ready && self.deferred_present_until_ready;
+        if newly_ready {
+            self.deferred_present_until_ready = false;
+            self.gpu_force_full = true;
+            if !self.gpu_force_cpu
+                && !self.gpu_target()
+                && self.window.raw_surface_handle().is_some()
+                && self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu
+            {
+                self.gpu_surface_needs_reattach = true;
+            }
+        }
         self.pace.clock += if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let interval = self.refresh_interval();
         if self.pace.too_soon(interval) {
             self.pace.deferred_dt += dt;
-            self.pace.deferred_expose |= needs_expose;
+            self.pace.deferred_expose |= needs_expose || newly_ready;
             return Ok(false);
         }
         self.pace.answered(interval);
         let dt = dt + std::mem::take(&mut self.pace.deferred_dt);
-        let needs_expose = needs_expose || std::mem::take(&mut self.pace.deferred_expose);
+        let needs_expose =
+            needs_expose || newly_ready || std::mem::take(&mut self.pace.deferred_expose);
         // With a swapchain the GPU draws and the CPU pass only diffs for damage. After a CPU-presented frame the
         // pixmap stays current with incremental renders, so a scene that keeps falling back never repaints in full.
         let gpu_draws = !self.gpu_force_cpu && self.gpu_target() && self.gpu_state.is_active();
@@ -2169,6 +2206,14 @@ impl<V: View> MorfEditor<V> {
             self.sync_keyboard_focus();
             self.sync_frame_os();
             self.eff_scale = eff_scale;
+            if !surface_ready {
+                // Surface has not completed its compositor configure handshake yet (e.g. Wayland
+                // initial xdg/layer configure or post-unmap remap): never attach a Vulkan
+                // swapchain or commit any CPU/GPU buffer until `surface_ready()` becomes `true`.
+                self.deferred_present_until_ready = true;
+                self.gpu_force_full = true;
+                return Ok(false);
+            }
             // No swapchain and no offscreen present image: nothing would show a GPU frame, so none is drawn, and
             // the first GPU frame after a target appears is a full one.
             let want_gpu = !self.gpu_force_cpu
@@ -2226,6 +2271,10 @@ impl<V: View> MorfEditor<V> {
         self.last_animating = false;
         self.sync_keyboard_focus();
         if needs_expose {
+            if !surface_ready {
+                self.deferred_present_until_ready = true;
+                return Ok(false);
+            }
             self.present_expose()?;
             return Ok(true);
         }
@@ -2234,6 +2283,10 @@ impl<V: View> MorfEditor<V> {
 
     /// Rasterizes the scene on the CPU if the last pass only diffed it, then blits the pixmap.
     fn present_cpu(&mut self) -> Result<(), WindowError> {
+        if !self.window.surface_ready() {
+            self.deferred_present_until_ready = true;
+            return Ok(());
+        }
         self.ensure_pixmap();
         self.renderer.render_scene_scaled(
             self.driver.ui().scene(),
@@ -2319,6 +2372,11 @@ impl<V: View> MorfEditor<V> {
             self.gpu_surface_needs_reattach = false;
             return;
         }
+        if !self.window.surface_ready() {
+            // Keep `gpu_surface_needs_reattach = true` and do not burn a reattach attempt while
+            // the compositor configure handshake (e.g. Wayland `ack_configure`) is still pending.
+            return;
+        }
         let Some(raw) = self.window.raw_surface_handle() else {
             self.gpu_surface_needs_reattach = false;
             return;
@@ -2380,6 +2438,10 @@ impl<V: View> MorfEditor<V> {
 
     /// Redraws a window region the system lost: a full GPU frame when the swapchain owns the window, else the pixmap.
     fn present_expose(&mut self) -> Result<(), WindowError> {
+        if !self.window.surface_ready() {
+            self.deferred_present_until_ready = true;
+            return Ok(());
+        }
         if !self.gpu_force_cpu
             && !self.gpu_target()
             && self.gpu_surface_needs_reattach
@@ -2649,6 +2711,7 @@ impl<V: View> MorfEditor<V> {
     pub fn wants_frame(&self) -> bool {
         self.last_animating
             || self.pace.owed
+            || (self.deferred_present_until_ready && self.window.surface_ready())
             || self.driver.ui().is_animating()
             || self.driver.wants_frame()
     }
@@ -2894,6 +2957,12 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn sync_gpu_frame(&mut self, eff_scale: f32) -> bool {
+        if !self.window.surface_ready() {
+            self.deferred_present_until_ready = true;
+            self.gpu_force_full = true;
+            self.gpu_encoder.images_mut().clear_pending_gpu_pins();
+            return false;
+        }
         // Always drain pending compute ops up front so CPU fallbacks never leak queued staging buffers.
         let compute_ops = self.compute.drain_pending();
         let (pw, ph) = (self.phys_width, self.phys_height);
@@ -4912,5 +4981,288 @@ mod tests {
         }];
         assert!(coalesce_damage_tiles(&small, FrameDamage::MAX_TILES, 0.0).is_none());
         assert!(coalesce_damage_tiles(&small, FrameDamage::MAX_TILES, -100.0).is_none());
+    }
+
+    #[test]
+    fn ordered_input_pump_preserves_pointer_across_ime_and_cancels_on_pointer_cancel() {
+        type PointerSnapshot = (Option<Vec2>, Buttons, Mods);
+        struct CaptureView {
+            seen_ime: Rc<RefCell<Vec<Ime>>>,
+            seen_files: Rc<RefCell<Vec<FileDrag>>>,
+            pointer_during_ime: Rc<RefCell<Vec<PointerSnapshot>>>,
+        }
+        impl View for CaptureView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if !ui.ime().is_empty() {
+                    self.seen_ime.borrow_mut().extend(ui.ime().iter().cloned());
+                    self.pointer_during_ime.borrow_mut().push((
+                        ui.last_pointer(),
+                        ui.last_buttons(),
+                        ui.mods(),
+                    ));
+                }
+                if let Some(files) = ui.files() {
+                    self.seen_files.borrow_mut().push(files.clone());
+                }
+                row([text("CAP")])
+            }
+        }
+
+        let seen_ime = Rc::new(RefCell::new(Vec::new()));
+        let seen_files = Rc::new(RefCell::new(Vec::new()));
+        let pointer_during_ime = Rc::new(RefCell::new(Vec::new()));
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            200,
+            100,
+            1.0,
+            "ordered-input",
+            CaptureView {
+                seen_ime: Rc::clone(&seen_ime),
+                seen_files: Rc::clone(&seen_files),
+                pointer_during_ime: Rc::clone(&pointer_during_ime),
+            },
+        )
+        .expect("open");
+        ed.tick(0.016).expect("initial tick");
+
+        let shift = NativeMods {
+            shift: true,
+            ..NativeMods::default()
+        };
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(1, 50.0, 25.0, shift));
+        ed.window_mut()
+            .push_ime_event(NativeImeEvent::Preedit("ni".into()));
+        ed.window_mut()
+            .push_ime_event(NativeImeEvent::Commit("日".into()));
+        ed.window_mut()
+            .push_file_drop(InboundDropEvent::Enter(DropData::Files(vec![
+                "/tmp/sample.wav".into(),
+            ])));
+        ed.tick(0.016).expect("ordered tick");
+
+        assert_eq!(
+            *seen_ime.borrow(),
+            vec![Ime::Preedit("ni".into()), Ime::Commit("日".into())],
+            "IME events must be pumped via the unified ordered event queue"
+        );
+        assert!(
+            pointer_during_ime
+                .borrow()
+                .iter()
+                .all(|&(pos, btns, mods)| pos == Some(Vec2::new(50.0, 25.0))
+                    && btns == Buttons::PRIMARY
+                    && mods.shift),
+            "IME events must preserve pointer pos, buttons, and mods: {:?}",
+            pointer_during_ime.borrow()
+        );
+        assert!(
+            ed.dnd.inbound_active().is_some(),
+            "inbound file drag should be active after Enter"
+        );
+
+        // Start a fresh IME composition, then deliver PointerCancel and verify capture,
+        // active inbound drag, and active IME composition are all cleaned up.
+        seen_ime.borrow_mut().clear();
+        ed.window_mut()
+            .push_ime_event(NativeImeEvent::Preedit("ho".into()));
+        ed.window_mut().push_event(NativeEvent::PointerCancel);
+        ed.tick(0.016).expect("cancel tick");
+
+        assert!(
+            ed.input.buttons.is_empty(),
+            "PointerCancel must clear held buttons"
+        );
+        assert!(
+            ed.dnd.inbound_active().is_none(),
+            "PointerCancel must clear active inbound drag"
+        );
+        assert!(
+            !ed.ime_composing,
+            "PointerCancel must clear active IME composition state"
+        );
+        assert_eq!(
+            *seen_ime.borrow(),
+            vec![Ime::Preedit("ho".into()), Ime::Clear],
+            "PointerCancel must emit Ime::Clear when composition was active"
+        );
+    }
+
+    #[test]
+    fn pointer_leave_preserves_inbound_file_drag_while_cancel_and_drop_leave_clear_it() {
+        type HoverSnapshot = (Option<Vec2>, Option<FileDrag>);
+        struct DragSpy {
+            snapshots: Rc<RefCell<Vec<HoverSnapshot>>>,
+        }
+        impl View for DragSpy {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                self.snapshots
+                    .borrow_mut()
+                    .push((ui.last_pointer(), ui.files().cloned()));
+                row([text("DND")])
+            }
+        }
+
+        let snapshots = Rc::new(RefCell::new(Vec::new()));
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            400,
+            300,
+            1.0,
+            "pointer-leave-dnd",
+            DragSpy {
+                snapshots: Rc::clone(&snapshots),
+            },
+        )
+        .expect("headless editor");
+        ed.tick(0.016).expect("initial tick");
+        snapshots.borrow_mut().clear();
+
+        // During an inbound OS file drag from an external app, our window holds no mouse buttons
+        // (`input.buttons.is_empty() == true`) and compositors routinely emit `PointerLeave`
+        // (Wayland wl_pointer::leave on wl_data_device::enter, Win32 WM_MOUSELEAVE, X11 NotifyGrab).
+        // PointerLeave MUST NOT cancel the active inbound OS file drag.
+        ed.window_mut()
+            .push_file_drop(InboundDropEvent::Enter(DropData::Files(vec![
+                "/tmp/stem.wav".into(),
+            ])));
+        ed.window_mut().push_event(NativeEvent::PointerLeave);
+        ed.window_mut()
+            .push_file_drop(InboundDropEvent::Hover { x: 120.0, y: 80.0 });
+        ed.tick(0.016).expect("drag hover after PointerLeave");
+
+        assert!(
+            ed.input.buttons.is_empty(),
+            "inbound external file drag should not require local held buttons"
+        );
+        assert!(
+            ed.dnd.inbound_active().is_some(),
+            "PointerLeave must NOT prematurely cancel an active inbound OS file drag"
+        );
+        assert!(
+            snapshots.borrow().iter().any(|(pos, files)| {
+                *pos == Some(Vec2::new(120.0, 80.0))
+                    && files.as_ref().is_some_and(|f| {
+                        !f.dropped && f.paths == vec![std::path::PathBuf::from("/tmp/stem.wav")]
+                    })
+            }),
+            "inbound drag hover after PointerLeave must still reach the view with active paths: {:?}",
+            snapshots.borrow()
+        );
+
+        // Protocol drag-exit (`InboundDropEvent::Leave`) cleanly ends the inbound drag.
+        ed.window_mut().push_file_drop(InboundDropEvent::Leave);
+        ed.tick(0.016).expect("drag leave tick");
+        assert!(
+            ed.dnd.inbound_active().is_none(),
+            "InboundDropEvent::Leave must clear active inbound drag"
+        );
+
+        // Re-entering and receiving `PointerCancel` still cleanly aborts the active inbound drag.
+        ed.window_mut()
+            .push_file_drop(InboundDropEvent::Enter(DropData::Files(vec![
+                "/tmp/stem2.wav".into(),
+            ])));
+        ed.tick(0.016).expect("re-enter tick");
+        assert!(ed.dnd.inbound_active().is_some());
+
+        ed.window_mut().push_event(NativeEvent::PointerCancel);
+        ed.tick(0.016).expect("cancel tick");
+        assert!(
+            ed.dnd.inbound_active().is_none(),
+            "PointerCancel must still clear active inbound drag"
+        );
+    }
+
+    #[test]
+    fn delayed_surface_readiness_defers_gpu_attach_and_cpu_present_until_ready_then_redraws() {
+        struct SolidView;
+        impl View for SolidView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                row([text("WAYLAND READY")])
+            }
+        }
+
+        let mut win = NativeWindow::open(ParentWindow::Headless, 200, 100, "delayed-configure")
+            .expect("headless window");
+        win.set_headless_surface_ready(false);
+
+        let mut ed = MorfEditor::from_window(win, 200, 100, 1.0, Backdrop::Opaque, SolidView)
+            .expect("editor");
+        assert!(
+            ed.deferred_present_until_ready,
+            "opening on an unconfigured surface must defer initial presentation"
+        );
+        assert!(!ed.gpu_surface_attached());
+
+        // Ticking while unconfigured must NOT commit CPU buffers or attempt GPU attach.
+        assert!(
+            !ed.tick(0.0).expect("unready tick(0.0)"),
+            "tick(0.0) while unconfigured must defer presentation"
+        );
+        assert!(
+            !ed.tick(0.016).expect("unready tick(0.016)"),
+            "subsequent ticks while unconfigured must defer presentation"
+        );
+        ed.present_expose().expect("unready present_expose");
+        assert!(
+            ed.window()
+                .headless_pixels()
+                .expect("headless pixels")
+                .iter()
+                .all(|&b| b == 0),
+            "unconfigured surface must never receive a CPU buffer commit"
+        );
+
+        // Even if GPU reattach is pending, `try_reattach_gpu_surface` must not burn attempts
+        // or clear `gpu_surface_needs_reattach` while `!window.surface_ready()`.
+        ed.gpu_surface_needs_reattach = true;
+        ed.try_reattach_gpu_surface();
+        assert!(
+            ed.gpu_surface_needs_reattach,
+            "unconfigured surface must retain pending GPU attach until surface_ready"
+        );
+        assert_eq!(
+            ed.gpu_reattach_attempts, 0,
+            "unconfigured surface must not attempt GPU swapchain attach"
+        );
+
+        // Compositor delivers initial `ack_configure` -> `surface_ready()` flips to `true`.
+        ed.window_mut().set_headless_surface_ready(true);
+        assert!(
+            ed.wants_frame(),
+            "transitioning to surface_ready with a deferred present must request a frame"
+        );
+        assert!(
+            ed.tick(0.016).expect("ready tick"),
+            "first tick after surface_ready must present a full redraw"
+        );
+        assert!(!ed.deferred_present_until_ready);
+        assert!(
+            ed.window()
+                .headless_pixels()
+                .expect("headless pixels")
+                .iter()
+                .any(|&b| b != 0),
+            "configured surface must render non-blank pixels once ready"
+        );
+
+        // Simulate unmap (`set_visible(false)`) -> remap awaiting fresh configure:
+        // expose while unready defers cleanly, and becoming ready again triggers redraw.
+        ed.window_mut().set_headless_surface_ready(false);
+        ed.window_mut().push_event(NativeEvent::Expose);
+        assert!(
+            !ed.tick(0.016).expect("unmapped expose tick"),
+            "expose while unmapped must defer until reconfigured"
+        );
+        assert!(ed.deferred_present_until_ready);
+
+        ed.window_mut().set_headless_surface_ready(true);
+        assert!(
+            ed.tick(0.016).expect("remapped ready tick"),
+            "completing remap configure must trigger a full redraw"
+        );
+        assert!(!ed.deferred_present_until_ready);
     }
 }

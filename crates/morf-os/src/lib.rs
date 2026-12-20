@@ -62,9 +62,10 @@ pub use floating::{
 pub use native_window::probe_linux_display_libs;
 pub use native_window::{
     MainThreadError, MainThreadPump, MainThreadStep, MainThreadWaker, NamedMutexGuard, NativeEvent,
-    NativeImeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle,
-    WakeHandle, WindowError, WindowOpenOptions, acquire_named_mutex, dispatch_on_main_thread,
-    dock_outputs, is_macos_main_thread, run_on_main_thread,
+    NativeImeEvent, NativeInputEvent, NativeInputQueue, NativeKey, NativeMods, NativeWindow,
+    ParentWindow, RawSurfaceHandle, WakeHandle, WindowError, WindowOpenOptions,
+    acquire_named_mutex, dispatch_on_main_thread, dock_outputs, is_macos_main_thread,
+    run_on_main_thread,
 };
 pub use shell::{DockEdge, DockOptions};
 

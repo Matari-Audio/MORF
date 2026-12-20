@@ -3,7 +3,7 @@ use super::linux_sys::{POLLIN, PollFd, Ptr, dlclose, dlopen, dlsym, poll, x11_ke
 use super::wayland::{
     WL_MARSHAL_FLAG_DESTROY as DESTROY, WlInputState, WlMarshalFlagsFn, protocol_interface,
 };
-use super::{NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods};
+use super::{NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey, NativeMods};
 use crate::dnd::{DropData, InboundDropEvent, parse_uri_list};
 use rustix::event::epoll;
 use std::collections::HashMap;
@@ -539,6 +539,12 @@ impl FileDrops {
         }
     }
 
+    pub(super) fn flush_into(&mut self, queue: &mut NativeInputQueue) {
+        for ev in self.events.drain(..) {
+            queue.push_file_drop(ev);
+        }
+    }
+
     pub(super) fn drain(&mut self, mf: WlMarshalFlagsFn) {
         let mut completed = None;
         self.drain_with(|offer, accepted| completed = Some((offer, accepted)));
@@ -677,7 +683,7 @@ impl KeyRepeatState {
         Some(rem.as_millis().min(u128::from(u32::MAX)) as u32)
     }
 
-    pub(super) fn fire_due(&mut self, now: Instant, out: &mut Vec<NativeEvent>) -> usize {
+    pub(super) fn fire_due_queue(&mut self, now: Instant, out: &mut NativeInputQueue) -> usize {
         if self.rate_hz <= 0 {
             self.held = None;
             return 0;
@@ -702,6 +708,14 @@ impl KeyRepeatState {
         }
         fired
     }
+
+    #[cfg(test)]
+    pub(super) fn fire_due(&mut self, now: Instant, out: &mut Vec<NativeEvent>) -> usize {
+        let mut q = NativeInputQueue::new();
+        let n = self.fire_due_queue(now, &mut q);
+        q.drain_into(out);
+        n
+    }
 }
 
 /// Double-buffered state machine for `zwp_text_input_v3` IME events.
@@ -717,12 +731,29 @@ pub(super) struct TextInputState {
 }
 
 impl TextInputState {
+    pub(super) fn flush_into(&mut self, queue: &mut NativeInputQueue) {
+        for ev in self.events.drain(..) {
+            queue.push_ime(ev);
+        }
+    }
+
     pub(super) fn on_enter(&mut self, on_self: bool) {
+        // Per zwp_text_input_v3 protocol, entering a surface starts disabled until the client
+        // explicitly sends `enable` + `commit`; discard any stale double-buffered state.
         self.focused_on_self = on_self;
+        self.enabled = false;
+        self.pending_preedit = None;
+        self.pending_commit = None;
+        if !on_self && std::mem::take(&mut self.active_preedit) {
+            self.events.push(NativeImeEvent::Clear);
+        }
     }
 
     pub(super) fn on_leave(&mut self) {
+        // Per zwp_text_input_v3 protocol, `leave` implicitly disables the text input on the
+        // compositor side and invalidates all pending double-buffered preedit/commit state.
         self.focused_on_self = false;
+        self.enabled = false;
         self.pending_preedit = None;
         self.pending_commit = None;
         if std::mem::take(&mut self.active_preedit) {
@@ -731,16 +762,30 @@ impl TextInputState {
     }
 
     pub(super) fn on_preedit(&mut self, text: Option<String>) {
+        if !self.focused_on_self {
+            return;
+        }
         self.pending_preedit = Some(text);
     }
 
     pub(super) fn on_commit(&mut self, text: Option<String>) {
+        if !self.focused_on_self {
+            return;
+        }
         self.pending_commit = text.filter(|s| !s.is_empty());
     }
 
     pub(super) fn on_done(&mut self) {
         let commit = self.pending_commit.take();
         let preedit = self.pending_preedit.take();
+        if !self.focused_on_self {
+            // Stale `done` arriving after `leave` (or while focused on another surface) must
+            // never deliver stale preedit/commit events.
+            if std::mem::take(&mut self.active_preedit) {
+                self.events.push(NativeImeEvent::Clear);
+            }
+            return;
+        }
         if let Some(committed) = commit {
             if std::mem::take(&mut self.active_preedit) {
                 self.events.push(NativeImeEvent::Clear);
@@ -842,6 +887,7 @@ unsafe extern "C" fn enter(
             }
         },
     );
+    st.drops.flush_into(&mut st.events);
 }
 fn hover(x: i32, y: i32, scale: f32) -> InboundDropEvent {
     InboundDropEvent::Hover {
@@ -853,7 +899,7 @@ unsafe extern "C" fn motion(data: Ptr, _: Ptr, _: u32, x: i32, y: i32) {
     if !data.is_null() {
         let st = unsafe { &mut *data.cast::<WlInputState>() };
         if st.drops.active.is_some() {
-            st.drops.events.push(hover(x, y, st.scale));
+            st.events.push_file_drop(hover(x, y, st.scale));
         }
     }
 }
@@ -864,6 +910,7 @@ unsafe extern "C" fn leave(data: Ptr, _: Ptr) {
         st.drops.leave_offer_with(|o| unsafe {
             let _ = mf(o, 2, null(), ver, DESTROY);
         });
+        st.drops.flush_into(&mut st.events);
     }
 }
 unsafe extern "C" fn drop_file(data: Ptr, _: Ptr) {
@@ -908,7 +955,7 @@ unsafe extern "C" fn drop_file(data: Ptr, _: Ptr) {
         st.drops.transfer = Some((offer, rx.take(MAX_DROP_BYTES + 1), Vec::new()));
     } else {
         st.drops.release(st.marshal_flags, offer);
-        st.drops.events.push(InboundDropEvent::Leave);
+        st.events.push_file_drop(InboundDropEvent::Leave);
     }
 }
 
@@ -1304,6 +1351,63 @@ mod tests {
         assert_eq!(
             ti.events,
             vec![NativeImeEvent::Preedit("ho".into()), NativeImeEvent::Clear]
+        );
+    }
+
+    #[test]
+    fn wayland_text_input_v3_leave_resets_enabled_and_ignores_stale_done() {
+        let mut ti = TextInputState::default();
+        ti.on_enter(true);
+        ti.enabled = true;
+        ti.on_preedit(Some("ni".into()));
+        ti.on_done();
+        let mut queue = NativeInputQueue::new();
+        ti.flush_into(&mut queue);
+        assert_eq!(
+            queue.as_slice(),
+            &[NativeEvent::Ime(NativeImeEvent::Preedit("ni".into()))]
+        );
+        queue.clear();
+
+        // Compositor buffers preedit+commit, then sends `leave` before `done`.
+        ti.on_preedit(Some("nihon".into()));
+        ti.on_commit(Some("日".into()));
+        ti.on_leave();
+        assert!(
+            !ti.enabled,
+            "leave must reset `enabled` to false so next enter re-enables text_input_v3"
+        );
+        assert!(!ti.focused_on_self);
+        ti.flush_into(&mut queue);
+        assert_eq!(
+            queue.as_slice(),
+            &[NativeEvent::Ime(NativeImeEvent::Clear)],
+            "leave must clear active preedit immediately"
+        );
+        queue.clear();
+
+        // Stale `done` arriving after `leave` must be ignored completely.
+        ti.on_done();
+        // Additional stale preedit/commit/done while unfocused must also be ignored.
+        ti.on_preedit(Some("stale".into()));
+        ti.on_commit(Some("stale".into()));
+        ti.on_done();
+        ti.flush_into(&mut queue);
+        assert!(
+            queue.is_empty(),
+            "stale preedit/commit/done after leave must not emit IME events: {:?}",
+            queue.as_slice()
+        );
+
+        // Re-entering starts disabled until client sends enable+commit, then works cleanly.
+        ti.on_enter(true);
+        assert!(!ti.enabled);
+        ti.on_preedit(Some("ka".into()));
+        ti.on_done();
+        ti.flush_into(&mut queue);
+        assert_eq!(
+            queue.as_slice(),
+            &[NativeEvent::Ime(NativeImeEvent::Preedit("ka".into()))]
         );
     }
 }
