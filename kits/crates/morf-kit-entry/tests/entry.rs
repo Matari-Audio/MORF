@@ -2,10 +2,13 @@
 //! click-to-type, and double-click-to-reset state oracle.
 
 use morf::Ui;
-use morf::prelude::{Align, Color, Cursor, El, Input, Key, KeyPress, Len, Mods, Vec2, col};
+use morf::prelude::{Align, Color, Cursor, El, Ime, Input, Key, KeyPress, Len, Mods, Vec2, col};
 use morf_kit::testing::{Bench, Call, Recorder, centre, pixel};
-use morf_kit::{Tokens, Tone};
-use morf_kit_entry::{EntryOpts, color_picker, entry, param_field};
+use morf_kit::{Ranged, Tokens, Tone};
+use morf_kit_entry::{
+    ColorPickerMode, EntryOpts, color_picker, color_picker_oklch, color_picker_with_mode, entry,
+    param_field,
+};
 
 fn press_key(b: &mut Bench, key: Key, ctrl: bool, build: &mut dyn FnMut(&mut Ui) -> El) {
     b.frame(
@@ -404,5 +407,221 @@ fn color_picker_sliders_render_focus_ring_and_step_with_arrows() {
     assert!(
         !step(&mut b, arrow(Key::Right, false), &mut color),
         "Right on cp::hue at 359.95 must report changed == false"
+    );
+}
+
+#[test]
+fn oklch_color_picker_round_trips_drags_and_handles_wheel() {
+    let t = Tokens::studio();
+    let initial = Color::oklch(0.62, 0.15, 210.0);
+    let mut color = initial;
+    let mut b = Bench::new((260.0, 200.0));
+    let mut build = |ui: &mut Ui| {
+        let (el, _) = color_picker_oklch(ui, &t, "ok", &mut color);
+        col([el]).pad(16.0).fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    let lc_rect = b.rect("ok::lc");
+    let hue_rect = b.rect("ok::hue");
+    drop(build);
+    // Idle frame preserves incoming OKLCH color untouched.
+    assert!((color.0.l - initial.0.l).abs() < 1e-4);
+    assert!((color.0.c - initial.0.c).abs() < 1e-4);
+    assert!((color.0.h - initial.0.h).abs() < 1e-3);
+
+    // Drag inside the 2D L-C plane to (x=0.5 -> c≈0.17, y=0.25 -> l≈0.75).
+    let target_lc = Vec2::new(lc_rect.x + lc_rect.w * 0.5, lc_rect.y + lc_rect.h * 0.25);
+    let mut changed = false;
+    let mut build = |ui: &mut Ui| {
+        let (el, ch) = color_picker_with_mode(ui, &t, "ok", &mut color, ColorPickerMode::Oklch);
+        changed |= ch;
+        col([el]).pad(16.0).fill(t.tone(Tone::Canvas))
+    };
+    b.hover(target_lc, &mut build);
+    b.press(target_lc, &mut build);
+    b.move_held(target_lc, false, &mut build);
+    b.release(target_lc, &mut build);
+    drop(build);
+    assert!(changed, "dragging ok::lc must mutate color");
+    assert!(
+        (color.0.l - 0.75).abs() < 0.03,
+        "expected L≈0.75, got {}",
+        color.0.l
+    );
+    assert!(
+        (color.0.c - 0.17).abs() < 0.02,
+        "expected C≈0.17, got {}",
+        color.0.c
+    );
+
+    // Drag hue strip to midpoint (h≈180°).
+    let target_h = Vec2::new(hue_rect.x + hue_rect.w * 0.5, hue_rect.y + hue_rect.h * 0.5);
+    let mut changed = false;
+    let mut build = |ui: &mut Ui| {
+        let (el, ch) = color_picker_oklch(ui, &t, "ok", &mut color);
+        changed |= ch;
+        col([el]).pad(16.0).fill(t.tone(Tone::Canvas))
+    };
+    b.hover(target_h, &mut build);
+    b.press(target_h, &mut build);
+    b.move_held(target_h, false, &mut build);
+    b.release(target_h, &mut build);
+    drop(build);
+    assert!(changed, "dragging ok::hue must mutate hue");
+    assert!(
+        (color.0.h - 180.0).abs() < 5.0,
+        "expected H≈180°, got {}",
+        color.0.h
+    );
+
+    // Round-trip through sRGB and back into OKLCH picker preserves perceptual coordinates closely.
+    let srgb_rt = Color::from_linear_rgba(color.to_linear_rgba());
+    let mut rt_color = srgb_rt;
+    let mut build = |ui: &mut Ui| {
+        let (el, _) = color_picker_oklch(ui, &t, "ok_rt", &mut rt_color);
+        col([el]).pad(16.0).fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    drop(build);
+    assert!((rt_color.0.l - color.0.l).abs() < 0.02);
+    assert!((rt_color.0.h - color.0.h).abs() < 3.0);
+
+    // Wheel over ok::lc adjusts lightness; wheel over ok::hue adjusts hue.
+    let l_before = color.0.l;
+    let mut wheel_ch = false;
+    let mut build = |ui: &mut Ui| {
+        let (el, ch) = color_picker_oklch(ui, &t, "ok", &mut color);
+        wheel_ch |= ch;
+        col([el]).pad(16.0).fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    let mut inp = Input::default();
+    inp.pointer.pos = Some(centre(lc_rect));
+    inp.wheel = Vec2::new(0.0, -1.0);
+    b.frame(inp, &mut build);
+    drop(build);
+    assert!(
+        wheel_ch && color.0.l > l_before,
+        "wheel up increases OKLCH L"
+    );
+
+    let h_before = color.0.h;
+    let mut wheel_h_ch = false;
+    let mut build = |ui: &mut Ui| {
+        let (el, ch) = color_picker_oklch(ui, &t, "ok", &mut color);
+        wheel_h_ch |= ch;
+        col([el]).pad(16.0).fill(t.tone(Tone::Canvas))
+    };
+    let mut inp = Input::default();
+    inp.pointer.pos = Some(centre(hue_rect));
+    inp.wheel = Vec2::new(0.0, -1.0);
+    b.frame(inp, &mut build);
+    drop(build);
+    assert!(
+        wheel_h_ch && color.0.h > h_before,
+        "wheel up increases OKLCH hue"
+    );
+}
+
+#[test]
+fn param_field_wheel_steps_ranged_value_and_fine_shift() {
+    let t = Tokens::studio();
+    let mut val = 50.0_f32;
+    let mut b = Bench::new((240.0, 80.0));
+    let mut build = |ui: &mut Ui| {
+        let mut r = Ranged::new("pfw", &mut val, 0.0..=100.0);
+        col([param_field(ui, &t, &mut r, |_| None).el.w(120.0)]).pad(t.space.m)
+    };
+    b.frame(Default::default(), &mut build);
+    let p = centre(b.rect("pfw"));
+
+    // Scroll up (-y) increases by +5.0 (+0.05 normalized).
+    let mut up_inp = Input::default();
+    up_inp.pointer.pos = Some(p);
+    up_inp.wheel = Vec2::new(0.0, -1.0);
+    b.frame(up_inp, &mut build);
+    // Scroll down (+y) with Shift decreases finely by -0.5 (-0.005 normalized).
+    let mut down_inp = Input::default();
+    down_inp.pointer.pos = Some(p);
+    down_inp.pointer.mods.shift = true;
+    down_inp.wheel = Vec2::new(0.0, 1.0);
+    b.frame(down_inp, &mut build);
+    drop(build);
+    assert!(
+        (val - 54.5).abs() < 1e-3,
+        "expected 50.0 + 5.0 - 0.5 = 54.5, got {val}"
+    );
+}
+
+#[test]
+fn secret_entry_masks_ime_preedit_and_never_leaks_on_cut() {
+    let mut t = Tokens::studio();
+    let font_bytes = include_bytes!("../../morf-kit-data/assets/Barlow-Regular-latin.ttf");
+    let font = morf::Font::from_bytes("Barlow", font_bytes).expect("font");
+    t.fonts.body = Some(font);
+
+    let render_entry = |value: &str, preedit: Option<&str>, secret: bool| -> Vec<u8> {
+        let mut s = value.to_owned();
+        let opts = EntryOpts {
+            secret,
+            ..EntryOpts::default()
+        };
+        let mut b = Bench::new((180.0, 56.0));
+        let mut build = |ui: &mut Ui| {
+            col([entry(ui, &t, "sec", &mut s, &opts).el.w(Len::Fill)])
+                .align(Align::Stretch)
+                .pad(8.0)
+                .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Default::default(), &mut build);
+        b.click(centre(b.rect("sec")), &mut build);
+        if let Some(pe) = preedit {
+            b.frame(
+                Input {
+                    ime: vec![Ime::Preedit(pe.into())],
+                    ..Input::default()
+                },
+                &mut build,
+            );
+        }
+        b.render(2.0).data().to_vec()
+    };
+
+    // Secret entry with IME preedit "ABC" must render identical pixels to secret entry with "ABC"
+    // committed (masked dots), and strictly different from a plain entry with IME preedit "ABC".
+    let secret_preedit_px = render_entry("", Some("ABC"), true);
+    let secret_plain_val_px = render_entry("ABC", None, true);
+    let visible_preedit_px = render_entry("", Some("ABC"), false);
+    assert_eq!(
+        secret_preedit_px, secret_plain_val_px,
+        "secret IME preedit must be masked identically to secret value dots"
+    );
+    assert_ne!(
+        secret_preedit_px, visible_preedit_px,
+        "secret IME preedit must NOT render raw unmasked characters"
+    );
+
+    // Ctrl+X cut on a secret entry deletes selected text without leaking to clipboard.
+    let mut secret_val = String::from("topsecret");
+    let opts = EntryOpts {
+        secret: true,
+        ..EntryOpts::default()
+    };
+    let mut b = Bench::new((200.0, 56.0));
+    let mut build = |ui: &mut Ui| {
+        col([entry(ui, &t, "cut", &mut secret_val, &opts).el.w(Len::Fill)])
+            .align(Align::Stretch)
+            .pad(8.0)
+    };
+    b.frame(Default::default(), &mut build);
+    b.click(centre(b.rect("cut")), &mut build);
+    press_key(&mut b, Key::Char('a'), true, &mut build);
+    press_key(&mut b, Key::Char('x'), true, &mut build);
+    let cut_clip = b.clipboard.take();
+    drop(build);
+    assert_eq!(secret_val, "");
+    assert_eq!(
+        cut_clip, None,
+        "secret Ctrl+X must emit zero clipboard payload"
     );
 }

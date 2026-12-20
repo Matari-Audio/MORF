@@ -3,7 +3,7 @@
 //! clipboard, IME, secret and length cap), the field row around it, and the 2D studio colour picker.
 
 mod color_picker;
-pub use color_picker::color_picker;
+pub use color_picker::{ColorPickerMode, color_picker, color_picker_oklch, color_picker_with_mode};
 
 use morf::Ui;
 use morf::geometry::Rect;
@@ -491,7 +491,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
         let view = rect.map_or(f32::MAX, |r| (r.w - 2.0 * pad).max(1.0));
         let mut prefix = shown(&value[..st.caret], opts.secret);
         if !st.preedit.is_empty() {
-            prefix.push_str(&st.preedit);
+            prefix.push_str(&shown(&st.preedit, opts.secret));
         }
         let cx = width(font.as_ref(), &prefix, px);
         if cx - st.scroll_x > view {
@@ -502,15 +502,24 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
         }
         st.scroll_x = st.scroll_x.max(0.0);
     }
-    let st = st.clone();
+    let view = EntryView {
+        caret: st.caret,
+        anchor: st.anchor,
+        scroll_x: st.scroll_x,
+        preedit: if st.preedit.is_empty() {
+            String::new()
+        } else {
+            st.preedit.clone()
+        },
+    };
     if let Some(c) = copy {
         ui.set_clipboard(c);
     }
     if submitted {
         ui.blur();
     }
-    let caret = (focused && ui.caret_visible()).then_some(st.caret);
-    let el = draw(t, value, &st, caret, focused, opts, font, px, pad);
+    let caret = (focused && ui.caret_visible()).then_some(view.caret);
+    let el = draw(t, value, &view, caret, focused, opts, font, px, pad);
     Response {
         changed,
         submitted,
@@ -522,11 +531,20 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
     }
 }
 
+/// Lightweight per-frame display snapshot extracted from [`EntryState`] so `draw` never clones
+/// undo/redo history buffers.
+struct EntryView {
+    caret: usize,
+    anchor: usize,
+    scroll_x: f32,
+    preedit: String,
+}
+
 #[expect(clippy::too_many_arguments, reason = "one private paint step")]
 fn draw(
     t: &Tokens,
     value: &str,
-    st: &EntryState,
+    st: &EntryView,
     caret: Option<usize>,
     focused: bool,
     opts: &EntryOpts,
@@ -550,10 +568,15 @@ fn draw(
             width(font.as_ref(), &text[..at(hi)], px),
         )
     });
-    if !st.preedit.is_empty() {
-        text.insert_str(at(st.caret), &st.preedit);
+    let preedit_shown = if st.preedit.is_empty() {
+        String::new()
+    } else {
+        shown(&st.preedit, opts.secret)
+    };
+    if !preedit_shown.is_empty() {
+        text.insert_str(at(st.caret), &preedit_shown);
     }
-    let caret_x = caret.map(|c| width(font.as_ref(), &text[..at(c) + st.preedit.len()], px));
+    let caret_x = caret.map(|c| width(font.as_ref(), &text[..at(c) + preedit_shown.len()], px));
     let caret_w = t.stroke.regular;
     let opt2 =
         |k: CanvasKey, v: Option<(f32, f32)>| v.map_or(k.u64(0), |(a, b)| k.u64(1).f32(a).f32(b));
@@ -841,6 +864,26 @@ pub fn param_field<V: Value>(
     if blur_after_drag && ui.focused(id) {
         ui.blur();
     }
+    if enter_edit.is_none() && !ui.local::<ParamFieldState>(id).pressing {
+        let w = ui.wheel_over(id);
+        let dir = if w.y.abs() >= w.x.abs() {
+            if w.y.abs() > 1e-4 { -w.y.signum() } else { 0.0 }
+        } else if w.x.abs() > 1e-4 {
+            w.x.signum()
+        } else {
+            0.0
+        };
+        if dir != 0.0 {
+            let step = if steps > 0 { 1.0 / steps as f64 } else { 0.05 };
+            let fine = if shift && steps == 0 { 0.1 } else { 1.0 };
+            let before = v.norm();
+            let next = snap(before + f64::from(dir) * step * fine, steps);
+            if (next - before).abs() > f64::EPSILON {
+                commit(v, next);
+                changed = true;
+            }
+        }
+    }
     if enter_edit.is_none() && ui.focused(id) && !ui.local::<ParamFieldState>(id).pressing {
         if ui.focus_visible(id) {
             let enter_pressed = ui
@@ -876,7 +919,9 @@ pub fn param_field<V: Value>(
         }
         if enter_edit.is_none() {
             let step = if steps > 0 { 1.0 / steps as f64 } else { 0.05 };
-            for k in ui.keys().to_vec() {
+            let key_len = ui.keys().len();
+            for ki in 0..key_len {
+                let k = ui.keys()[ki];
                 let fine = if k.mods.shift && steps == 0 { 0.1 } else { 1.0 };
                 let next = match k.key {
                     Key::Up | Key::Right => v.norm() + step * fine,
@@ -908,14 +953,19 @@ pub fn param_field<V: Value>(
                 (true, fresh_click, dirty, buf.clone());
         }
         ui.focus(id);
-        let es_snap = {
+        let es_view = {
             let es = ui.local::<EntryState>(id);
             es.reset_selected(caret);
             es.anchor = anchor;
             es.caret = caret;
             es.was_focused = true;
             es.pre_edit = Some(initial);
-            es.clone()
+            EntryView {
+                caret: es.caret,
+                anchor: es.anchor,
+                scroll_x: es.scroll_x,
+                preedit: String::new(),
+            }
         };
         let opts = EntryOpts {
             face: Face::Mono,
@@ -928,8 +978,8 @@ pub fn param_field<V: Value>(
         let el = draw(
             t,
             &buf,
-            &es_snap,
-            Some(es_snap.caret),
+            &es_view,
+            Some(es_view.caret),
             true,
             &opts,
             font,

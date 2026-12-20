@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use morf::Ui;
-use morf::prelude::{Key, Len, Vec2, col, row};
-use morf_kit::testing::{Bench, centre};
+use morf::prelude::{Input, Key, Len, Vec2, col, row};
+use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit::{Face, Family, Tokens, Tone, Type, ink_text};
 use morf_kit_overlay::{
     FilePathAction, FilePathMenuActions, clamped_modal_bounds, drawer, file_path_menu, menu, select,
@@ -479,4 +479,306 @@ fn file_path_menu_picks_actions_and_handles_subsets() {
     drop(build);
     assert!(!open);
     assert_eq!(picked, None);
+}
+
+#[test]
+fn active_popup_coordinator_closes_previous_popup_when_another_opens() {
+    let t = Tokens::default();
+    let opts_a = ["Alpha", "Beta", "Gamma"];
+    let opts_b = ["One", "Two", "Three"];
+    let (mut sel_a, mut sel_b) = (0_usize, 0_usize);
+    let mut b = Bench::new((400.0, 300.0));
+    let mut build = |ui: &mut Ui| {
+        let ra = select(ui, &t, "sa", &mut sel_a, &opts_a);
+        let rb = select(ui, &t, "sb", &mut sel_b, &opts_b);
+        row([ra.el.w(120.0), rb.el.w(120.0)])
+            .gap(t.space.m)
+            .pad(t.space.m)
+    };
+    b.frame(Default::default(), &mut build);
+
+    // Open select A.
+    b.click(centre(b.rect("sa")), &mut build);
+    assert!(b.ui.rect("sa:menu").is_some(), "popup A should be open");
+    assert!(b.ui.rect("sb:menu").is_none(), "popup B should be closed");
+
+    // Open select B via keyboard focus + Enter -> coordinator closes popup A automatically.
+    b.ui.focus("sb");
+    b.key(Key::Enter, &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(b.ui.rect("sb:menu").is_some(), "popup B should now be open");
+    assert!(
+        b.ui.rect("sa:menu").is_none(),
+        "opening popup B must automatically close popup A"
+    );
+
+    // Clicking popup A's trigger while B is open closes B and opens A.
+    b.click(centre(b.rect("sa")), &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(b.ui.rect("sa:menu").is_some(), "popup A should reopen");
+    assert!(
+        b.ui.rect("sb:menu").is_none(),
+        "opening popup A must automatically close popup B"
+    );
+    drop(build);
+
+    // Also verify coordinator across two `menu` instances (programmatic open B closes A).
+    let (mut open_a, mut open_b) = (true, false);
+    let mut bm = Bench::new((400.0, 300.0));
+    let mut build_m = |ui: &mut Ui| {
+        let (ma, _) = menu(ui, &t, "ma", &mut open_a, &opts_a);
+        let (mb, _) = menu(ui, &t, "mb", &mut open_b, &opts_b);
+        row([
+            col([row([]).w(100.0).h(t.size.control).id("ma"), ma]),
+            col([row([]).w(100.0).h(t.size.control).id("mb"), mb]),
+        ])
+        .gap(t.space.m)
+        .pad(t.space.m)
+    };
+    bm.frame(Default::default(), &mut build_m);
+    bm.frame(Default::default(), &mut build_m);
+    assert!(bm.ui.rect("ma:menu").is_some());
+    drop(build_m);
+
+    open_b = true;
+    let mut build_m = |ui: &mut Ui| {
+        let (ma, _) = menu(ui, &t, "ma", &mut open_a, &opts_a);
+        let (mb, _) = menu(ui, &t, "mb", &mut open_b, &opts_b);
+        row([
+            col([row([]).w(100.0).h(t.size.control).id("ma"), ma]),
+            col([row([]).w(100.0).h(t.size.control).id("mb"), mb]),
+        ])
+        .gap(t.space.m)
+        .pad(t.space.m)
+    };
+    bm.frame(Default::default(), &mut build_m);
+    bm.frame(Default::default(), &mut build_m);
+    assert!(bm.ui.rect("mb:menu").is_some(), "menu B should be open");
+    assert!(
+        bm.ui.rect("ma:menu").is_none(),
+        "menu A must be closed when menu B opens"
+    );
+    drop(build_m);
+    assert!(!open_a && open_b);
+}
+
+#[test]
+fn select_and_menu_keyboard_navigation_commits_and_escape_reverts() {
+    let t = Tokens::default();
+    let options = ["Zero", "One", "Two", "Three", "Four"];
+    let mut sel = 1_usize;
+    let mut changes = 0_usize;
+    let mut b = Bench::new((320.0, 320.0));
+    let mut build = |ui: &mut Ui| {
+        let r = select(ui, &t, "k", &mut sel, &options);
+        changes += usize::from(r.changed);
+        col([r.el.w(160.0)]).pad(t.space.m)
+    };
+    b.frame(Default::default(), &mut build);
+
+    // Open via click -> Down (2) -> Down (3) -> Up (2): arrows move highlight ONLY, zero mutation!
+    b.click(centre(b.rect("k")), &mut build);
+    b.key(Key::Down, &mut build);
+    b.key(Key::Down, &mut build);
+    b.key(Key::Up, &mut build);
+    drop(build);
+    assert_eq!(
+        (sel, changes),
+        (1, 0),
+        "arrow keys must NOT mutate selection or emit changed before Enter"
+    );
+
+    // Enter commits index 2 and closes.
+    let mut build = |ui: &mut Ui| {
+        let r = select(ui, &t, "k", &mut sel, &options);
+        changes += usize::from(r.changed);
+        col([r.el.w(160.0)]).pad(t.space.m)
+    };
+    b.key(Key::Enter, &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(b.ui.rect("k:menu").is_none(), "Enter closes select");
+    drop(build);
+    assert_eq!(
+        (sel, changes),
+        (2, 1),
+        "Down, Down, Up, Enter from 1 must select 2"
+    );
+
+    // Reopen -> End (4) -> Space commits index 4.
+    let mut build = |ui: &mut Ui| {
+        let r = select(ui, &t, "k", &mut sel, &options);
+        col([r.el.w(160.0)]).pad(t.space.m)
+    };
+    b.click(centre(b.rect("k")), &mut build);
+    b.key(Key::End, &mut build);
+    b.key(Key::Space, &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(b.ui.rect("k:menu").is_none(), "Space closes select");
+    drop(build);
+    assert_eq!(sel, 4, "End + Space must select last item");
+
+    // Reopen -> Home (0) -> Enter commits index 0.
+    let mut build = |ui: &mut Ui| {
+        let r = select(ui, &t, "k", &mut sel, &options);
+        col([r.el.w(160.0)]).pad(t.space.m)
+    };
+    b.click(centre(b.rect("k")), &mut build);
+    b.key(Key::Home, &mut build);
+    b.key(Key::Enter, &mut build);
+    b.frame(Default::default(), &mut build);
+    drop(build);
+    assert_eq!(sel, 0, "Home + Enter must select first item");
+
+    // Reopen -> Down -> Down -> Escape closes and REVERTS without mutating selection!
+    let mut build = |ui: &mut Ui| {
+        let r = select(ui, &t, "k", &mut sel, &options);
+        col([r.el.w(160.0)]).pad(t.space.m)
+    };
+    b.click(centre(b.rect("k")), &mut build);
+    b.key(Key::Down, &mut build);
+    b.key(Key::Down, &mut build);
+    b.key(Key::Escape, &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(b.ui.rect("k:menu").is_none(), "Escape closes select");
+    drop(build);
+    assert_eq!(
+        sel, 0,
+        "Escape after arrow movement must revert without mutating selection"
+    );
+
+    // Menu keyboard navigation: Down, Down, Up, Enter picks index 1; Escape picks None.
+    let (mut open, mut picked) = (true, Vec::new());
+    let mut bm = Bench::new((320.0, 320.0));
+    let mut build_m = |ui: &mut Ui| {
+        let (m, p) = menu(ui, &t, "km", &mut open, &options);
+        picked.extend(p);
+        col([row([]).w(140.0).h(t.size.control).id("km"), m]).pad(t.space.m)
+    };
+    bm.frame(Default::default(), &mut build_m);
+    bm.key(Key::Down, &mut build_m);
+    bm.key(Key::Down, &mut build_m);
+    bm.key(Key::Up, &mut build_m);
+    bm.key(Key::Enter, &mut build_m);
+    bm.frame(Default::default(), &mut build_m);
+    drop(build_m);
+    assert_eq!(picked, vec![1]);
+    assert!(!open);
+
+    // Wheel over open select moves highlight, Enter commits moved item.
+    let mut sel_w = 0_usize;
+    let mut bw = Bench::new((320.0, 320.0));
+    let mut build_w = |ui: &mut Ui| {
+        let r = select(ui, &t, "kw", &mut sel_w, &options);
+        col([r.el.w(160.0)]).pad(t.space.m)
+    };
+    bw.frame(Default::default(), &mut build_w);
+    bw.click(centre(bw.rect("kw")), &mut build_w);
+    let menu_c = centre(bw.rect("kw:menu"));
+    let mut wheel_inp = Input::default();
+    wheel_inp.pointer.pos = Some(menu_c);
+    wheel_inp.wheel = Vec2::new(0.0, 1.0);
+    bw.frame(wheel_inp, &mut build_w);
+    bw.key(Key::Enter, &mut build_w);
+    drop(build_w);
+    assert_eq!(sel_w, 1, "wheel down over open popup advances highlight");
+
+    // Opening `select` by pointer click (no keyboard focus_visible) must NOT render the focus ring;
+    // focusing via keyboard (`focus_visible`) renders the focus ring cleanly.
+    let mut t_ring = Tokens::graphite();
+    t_ring.chrome.focus_ring = Tone::Danger;
+    let danger = t_ring.tone(Tone::Danger).to_srgb_rgba8();
+    let near = |a: [u8; 4], w: [u8; 4], tol: u8| a.iter().zip(w).all(|(g, w)| g.abs_diff(w) <= tol);
+    let mut sel_r = 0_usize;
+    let mut br = Bench::new((260.0, 200.0));
+    let mut build_r = |ui: &mut Ui| {
+        let r = select(ui, &t_ring, "sr", &mut sel_r, &options);
+        col([r.el.w(140.0)])
+            .pad(20.0)
+            .fill(t_ring.tone(Tone::Canvas))
+    };
+    br.frame(Default::default(), &mut build_r);
+    let trig = br.rect("sr");
+    br.click(centre(trig), &mut build_r);
+    assert!(br.ui.rect("sr:menu").is_some(), "opened by mouse click");
+    assert!(
+        !br.ui.focus_visible("sr"),
+        "mouse click is not focus_visible"
+    );
+    let open_px = br.render(2.0);
+    let ring_sample = pixel(
+        &open_px,
+        (trig.x + trig.w * 0.5) * 2.0,
+        (trig.y - 0.75) * 2.0,
+    );
+    assert!(
+        !near(ring_sample, danger, 24),
+        "OPEN alone must NOT draw focus ring: sample={ring_sample:?}, danger={danger:?}"
+    );
+    br.ui.focus("sr");
+    br.frame(Default::default(), &mut build_r);
+    let fv_px = br.render(2.0);
+    let fv_sample = pixel(&fv_px, (trig.x + trig.w * 0.5) * 2.0, (trig.y - 0.75) * 2.0);
+    assert!(
+        near(fv_sample, danger, 32),
+        "focus_visible must draw focus ring: sample={fv_sample:?}, danger={danger:?}"
+    );
+    drop(build_r);
+
+    // Menu opened programmatically without kb_nav and without focus on the menu must NOT blindly
+    // commit item 0 on Enter; Tab-focusing option 2 and pressing Enter commits 2.
+    let (mut open_g, mut picked_g) = (true, Vec::new());
+    let mut bg = Bench::new((320.0, 260.0));
+    let mut build_g = |ui: &mut Ui| {
+        let (m, p) = menu(ui, &t, "mg", &mut open_g, &options);
+        picked_g.extend(p);
+        col([row([]).w(140.0).h(t.size.control).id("mg"), m]).pad(t.space.m)
+    };
+    bg.frame(Default::default(), &mut build_g);
+    bg.frame(Default::default(), &mut build_g);
+    bg.key(Key::Enter, &mut build_g);
+    drop(build_g);
+    assert!(
+        picked_g.is_empty() && open_g,
+        "unfocused menu without kb_nav must NOT blindly execute item 0 on Enter"
+    );
+
+    let mut build_g = |ui: &mut Ui| {
+        let (m, p) = menu(ui, &t, "mg", &mut open_g, &options);
+        picked_g.extend(p);
+        col([row([]).w(140.0).h(t.size.control).id("mg"), m]).pad(t.space.m)
+    };
+    bg.ui.focus("mg:2");
+    bg.key(Key::Enter, &mut build_g);
+    drop(build_g);
+    assert_eq!(
+        picked_g,
+        vec![2],
+        "Tab-focused menu item 2 commits on Enter"
+    );
+    assert!(!open_g);
+
+    // Emptying `options` while a `select` is open cleanly closes the popup instead of rendering an
+    // empty box.
+    let mut sel_e = 0_usize;
+    let mut be = Bench::new((260.0, 200.0));
+    {
+        let mut build_e = |ui: &mut Ui| {
+            let r = select(ui, &t, "se", &mut sel_e, &options);
+            col([r.el.w(140.0)]).pad(t.space.m)
+        };
+        be.frame(Default::default(), &mut build_e);
+        be.click(centre(be.rect("se")), &mut build_e);
+        assert!(be.ui.rect("se:menu").is_some());
+    }
+    {
+        let mut build_empty = |ui: &mut Ui| {
+            let r = select(ui, &t, "se", &mut sel_e, &[]);
+            col([r.el.w(140.0)]).pad(t.space.m)
+        };
+        be.frame(Default::default(), &mut build_empty);
+        assert!(
+            be.ui.rect("se:menu").is_none(),
+            "empty options while open must close the popup cleanly"
+        );
+    }
 }
