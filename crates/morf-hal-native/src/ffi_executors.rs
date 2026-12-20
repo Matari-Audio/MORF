@@ -11,8 +11,9 @@ use morf_hal_core::ffi::validate_upload;
 pub use morf_hal_core::ffi::{
     CommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor, GpuCommand,
     GpuFrame, GpuShader, GpuSubmitError, LayerOrigin, NativeSurface, PassPx, PipelineId,
-    PresentAges, PresentConfig, RenderPassDesc, RootPx, ScissorRect, SurfaceId,
-    ValidatedStrokeWindow, dispatch_stream, validate_stroke_window,
+    PresentAges, PresentConfig, RenderPassDesc, RootPx, ScissorRect, StrokeStreamSummary,
+    SurfaceId, ValidatedStrokeWindow, dispatch_stream, grow_stroke_scratch_extent,
+    scan_stroke_requirements, stroke_window_for_rect, validate_stroke_window,
 };
 #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
 use morf_hal_core::ffi::{
@@ -589,6 +590,7 @@ pub struct GpuPresenter {
     record_copies: Vec<(usize, usize, usize)>,
     glyph_cache: morf_gpu::glyph::GlyphAtlasCache,
     require_gpu: bool,
+    probe_fallback_reason: Option<crate::FallbackReason>,
     retry_gate: GpuRetryGate,
     last_failure_at: Option<std::time::Instant>,
     last_driver_reprobe_at: Option<std::time::Instant>,
@@ -613,8 +615,17 @@ impl GpuPresenter {
     pub fn probe_with_filter(filter: &crate::AdapterFilter) -> Self {
         #[allow(unused_mut)]
         let mut caps = CPU_CAPS;
+        #[allow(unused_mut)]
+        let mut probe_fallback_reason: Option<crate::FallbackReason> = None;
         #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        let vulkan = vulkan::VulkanDevice::new(filter).ok().map(Box::new);
+        let vulkan = match vulkan::VulkanDevice::new(filter) {
+            Ok(dev) => Some(Box::new(dev)),
+            Err(FfiError::NoHardwareAdapter(reason)) => {
+                probe_fallback_reason = Some(reason);
+                None
+            }
+            Err(_) => None,
+        };
         #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
         if let Some(dev) = &vulkan {
             caps = GpuCapabilities {
@@ -624,7 +635,14 @@ impl GpuPresenter {
             };
         }
         #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        let metal = metal::MetalDevice::new(filter).ok().map(Box::new);
+        let metal = match metal::MetalDevice::new(filter) {
+            Ok(dev) => Some(Box::new(dev)),
+            Err(FfiError::NoHardwareAdapter(reason)) => {
+                probe_fallback_reason = Some(reason);
+                None
+            }
+            Err(_) => None,
+        };
         #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
         if let Some(dev) = &metal {
             caps = GpuCapabilities {
@@ -634,7 +652,14 @@ impl GpuPresenter {
             };
         }
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        let d3d11 = d3d11::D3d11Device::new(filter).ok().map(Box::new);
+        let d3d11 = match d3d11::D3d11Device::new(filter) {
+            Ok(dev) => Some(Box::new(dev)),
+            Err(FfiError::NoHardwareAdapter(reason)) => {
+                probe_fallback_reason = Some(reason);
+                None
+            }
+            Err(_) => None,
+        };
         #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
         if let Some(dev) = &d3d11 {
             caps = GpuCapabilities {
@@ -660,6 +685,7 @@ impl GpuPresenter {
             record_copies: Vec::new(),
             glyph_cache: morf_gpu::glyph::GlyphAtlasCache::default(),
             require_gpu: false,
+            probe_fallback_reason,
             retry_gate: GpuRetryGate::new(
                 AdapterProbeInfo::no_hardware("cpu").fingerprint,
                 3,
@@ -972,7 +998,19 @@ impl GpuPresenter {
             || self.caps.device_name.contains("WARP")
             || self.caps.device_name.contains("Software")
             || self.adapter_name().contains("WARP")
+            || self.adapter_name().contains("Basic Render")
             || self.adapter_name().contains("llvmpipe")
+    }
+    /// `true` when a native GPU backend resolved to an emulated software rasterizer
+    /// (e.g. D3D11 WARP or Vulkan llvmpipe) rather than either hardware GPU or MORF's native `ParallelCpu`.
+    #[must_use]
+    pub fn is_gpu_software_rasterizer(&self) -> bool {
+        self.caps.backend != GpuActiveBackend::ParallelCpu && self.is_software_rasterizer()
+    }
+    /// Hardware adapter rejection reason recorded when [`Self::probe_with_filter`] fell back to `ParallelCpu`.
+    #[must_use]
+    pub const fn probe_fallback_reason(&self) -> Option<crate::FallbackReason> {
+        self.probe_fallback_reason
     }
     #[must_use]
     pub const fn frame_count(&self) -> u64 {
@@ -1499,24 +1537,18 @@ impl GpuPresenter {
                             window: [0; 4],
                         }));
                     }
-                } else {
-                    let win = [
-                        r[0].floor().max(0.0) as u32,
-                        r[1].floor().max(0.0) as u32,
-                        (r[0] + r[2]).ceil().max(0.0).min(w as f32) as u32,
-                        (r[1] + r[3]).ceil().max(0.0).min(h as f32) as u32,
-                    ];
-                    if segs > 0 && win[0] < win[2] && win[1] < win[3] {
-                        self.splits.push(Split::Stroke(StrokeDraw {
-                            prim: i as u32,
-                            end_prim: i as u32 + 1,
-                            target: i as u32,
-                            segs,
-                            union: true,
-                            batch: false,
-                            window: win,
-                        }));
-                    }
+                } else if segs > 0
+                    && let Some(win) = stroke_window_for_rect(r, [w, h])
+                {
+                    self.splits.push(Split::Stroke(StrokeDraw {
+                        prim: i as u32,
+                        end_prim: i as u32 + 1,
+                        target: i as u32,
+                        segs,
+                        union: true,
+                        batch: false,
+                        window: win,
+                    }));
                 }
             } else if p.kind() == Some(morf_gpu::PrimitiveKind::Backdrop) {
                 if let Some(bd) = fx.backdrops.iter().find(|b| b.prim == i as u32) {

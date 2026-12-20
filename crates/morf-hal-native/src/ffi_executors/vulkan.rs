@@ -418,6 +418,21 @@ pub struct VulkanStroke {
     pub direct: vk::Pipeline,
     pub cov: vk::Pipeline,
     pub scratch: VulkanImage,
+    /// Allocated pixel extent of `scratch` (`[0, 0]` when `scratch.image.is_null()`).
+    /// Bundled with `scratch` so executor validation can never desync from the backing image.
+    pub scratch_extent: [u32; 2],
+}
+
+impl VulkanStroke {
+    #[inline]
+    #[must_use]
+    pub fn validated_scratch_extent(self) -> [u32; 2] {
+        if self.scratch.image.is_null() {
+            [0; 2]
+        } else {
+            self.scratch_extent
+        }
+    }
 }
 
 /// Pipeline layout and descriptor set bound with every pipeline.
@@ -3055,13 +3070,16 @@ impl VulkanDevice {
         Ok(())
     }
 
-    /// Grows the backdrop scratch to hold a `need` window (a colour attachment the quad shader samples).
+    /// Grows the stroke coverage scratch to hold `need` (monotonic 64 px buckets).
     fn ensure_blur(&mut self, need: [u32; 2]) -> Result<(), FfiError> {
-        let have = self.blur.0;
-        if need[0] <= have[0] && need[1] <= have[1] && !self.blur.1.image.is_null() {
+        let have = if self.blur.1.image.is_null() {
+            [0; 2]
+        } else {
+            self.blur.0
+        };
+        let Some(extent) = grow_stroke_scratch_extent(have, need) else {
             return Ok(());
-        }
-        let extent = [need[0].max(have[0]).max(1), need[1].max(have[1]).max(1)];
+        };
         let img = self.cleared_image(
             extent[0],
             extent[1],
@@ -3417,25 +3435,8 @@ impl VulkanDevice {
             ..
         } = self.slots[k];
         // Scan strokes once: direct-stroke draws need `stroke_direct`; union strokes also need `stroke_cov` and scratch.
-        let mut has_stroke = false;
-        let mut blur_need: Option<[u32; 2]> = None;
-        for c in stream.commands() {
-            if let crate::GpuCommand::DrawStroke(s) = c {
-                has_stroke = true;
-                if s.union {
-                    let e = [
-                        s.window[2].saturating_sub(s.window[0]),
-                        s.window[3].saturating_sub(s.window[1]),
-                    ];
-                    if e[0] > 0 && e[1] > 0 {
-                        blur_need = Some(match blur_need {
-                            Some(a) => [a[0].max(e[0]), a[1].max(e[1])],
-                            None => e,
-                        });
-                    }
-                }
-            }
-        }
+        let stroke_req = scan_stroke_requirements(stream);
+        let (has_stroke, blur_need) = (stroke_req.has_stroke, stroke_req.union_scratch_extent);
         if let Some(need) = blur_need {
             self.ensure_blur(need)?;
         }
@@ -3768,7 +3769,7 @@ impl VulkanDevice {
                         },
                     )
                 };
-                exec.set_render_pass(rp_ctx, dev.target_format, dev.target_cap, dev.blur.0);
+                exec.set_render_pass(rp_ctx, dev.target_format, dev.target_cap);
                 exec.coverage_set = coverage_set;
                 if !clear_tiles.is_empty() {
                     exec.set_clear_tiles(clear_tiles);
@@ -3779,6 +3780,7 @@ impl VulkanDevice {
                         direct: stroke_direct,
                         cov: stroke_cov,
                         scratch: dev.blur.1,
+                        scratch_extent: dev.blur.0,
                     });
                 }
                 exec.set_blend_pipes(&blend_pipes);
@@ -5728,7 +5730,6 @@ pub struct VulkanFfiExecutor<'a> {
     target: VulkanTarget,
     target_format: vk::Format,
     target_fb_extent: [u32; 2],
-    blur_extent: [u32; 2],
     atlas_cursor: usize,
     pass_extent: [u32; 2],
     in_pass: bool,
@@ -5793,7 +5794,6 @@ impl<'a> VulkanFfiExecutor<'a> {
             target,
             target_format: TARGET_FORMAT,
             target_fb_extent: target.extent,
-            blur_extent: [0; 2],
             atlas_cursor: staging.atlas_offset,
             pass_extent: [0; 2],
             in_pass: false,
@@ -5818,14 +5818,9 @@ impl<'a> VulkanFfiExecutor<'a> {
         rp: RenderPassCtx<'a>,
         target_format: vk::Format,
         target_fb_extent: [u32; 2],
-        blur_extent: [u32; 2],
     ) {
-        (
-            self.rp,
-            self.target_format,
-            self.target_fb_extent,
-            self.blur_extent,
-        ) = (Some(rp), target_format, target_fb_extent, blur_extent);
+        (self.rp, self.target_format, self.target_fb_extent) =
+            (Some(rp), target_format, target_fb_extent);
     }
     pub fn set_blend_pipes(
         &mut self,
@@ -6431,12 +6426,11 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
             unsafe { self.device.cmd_draw(self.cmd, 6, stroke.segs, 0, 0) };
             return Ok(());
         }
-        let scratch_extent = if st.scratch.image.is_null() {
-            [0; 2]
-        } else {
-            self.blur_extent
-        };
+        let scratch_extent = st.validated_scratch_extent();
         let win = validate_stroke_window(stroke.window, self.root_extent(), scratch_extent)?;
+        if stroke.segs == 0 {
+            return Ok(());
+        }
         let (d, cmd, target, scratch, ww, wh) = (
             self.device,
             self.cmd,
@@ -6445,7 +6439,7 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
             win.width,
             win.height,
         );
-        let blur_ext = self.blur_extent;
+        let blur_ext = scratch_extent;
         self.end_pass_raw();
         image_barrier(
             d,
@@ -7382,5 +7376,295 @@ mod composite_alpha_tests {
             assert_eq!(probe.fingerprint.device_id, did);
             assert!(!probe.fingerprint.driver_version.is_empty());
         }
+    }
+
+    #[test]
+    fn vulkan_executor_direct_set_stroke_validates_33x9_window_without_private_set_render_pass() {
+        let Ok(mut dev) = VulkanDevice::new(&AdapterFilter::default()) else {
+            return;
+        };
+        dev.ensure_blur([33, 9]).expect("ensure_blur");
+        let (scratch_extent, scratch) = dev.blur;
+        let d = dev.dev().expect("live device");
+        // SAFETY: handles belong to `dev`; we only invoke `draw_stroke` with `segs: 0` so no GPU commands are recorded.
+        let mut exec = unsafe {
+            VulkanFfiExecutor::new(
+                dev.cmd,
+                d,
+                &[],
+                VulkanBindings::default(),
+                dev.slot_staging(0),
+                &[],
+                VulkanTarget {
+                    image: scratch.image,
+                    view: scratch.view,
+                    extent: [160, 120],
+                },
+            )
+        };
+        exec.in_pass = true;
+        exec.bound = true;
+        exec.pass_extent = [160, 120];
+        // SAFETY: `scratch` is live on `dev`.
+        unsafe {
+            exec.set_stroke(VulkanStroke {
+                direct: vk::Pipeline::null(),
+                cov: vk::Pipeline::null(),
+                scratch,
+                scratch_extent,
+            });
+        }
+        let res = exec.draw_stroke(crate::StrokeDraw {
+            prim: 0,
+            end_prim: 1,
+            target: 0,
+            segs: 0,
+            union: true,
+            batch: false,
+            window: [10, 10, 43, 19],
+        });
+        assert_eq!(
+            res,
+            Ok(()),
+            "33x9 union stroke with live scratch must validate without private set_render_pass"
+        );
+        // Null scratch must still be rejected with the exact 33x9 dimensions even if scratch_extent is non-zero.
+        // SAFETY: null handles are rejected before recording any GPU command.
+        unsafe {
+            exec.set_stroke(VulkanStroke {
+                direct: vk::Pipeline::null(),
+                cov: vk::Pipeline::null(),
+                scratch: VulkanImage::default(),
+                scratch_extent: [64, 64],
+            });
+        }
+        assert_eq!(
+            exec.draw_stroke(crate::StrokeDraw {
+                prim: 0,
+                end_prim: 1,
+                target: 0,
+                segs: 0,
+                union: true,
+                batch: false,
+                window: [10, 10, 43, 19],
+            }),
+            Err(FfiError::InvalidDimensions {
+                width: 33,
+                height: 9,
+            })
+        );
+    }
+
+    #[test]
+    fn vulkan_union_stroke_33x9_survives_first_frame_resize_nested_layer_oom_and_aspect_flip() {
+        let Ok(mut dev) = VulkanDevice::new(&AdapterFilter::default()) else {
+            return;
+        };
+        let mut enc = crate::CommandEncoder::with_capacity(32);
+        let ring = dev.ring_mut(1024).expect("ring");
+        ring[..512].fill(0);
+        let slices = [
+            crate::RingSlice {
+                epoch: 1,
+                slot_index: 0,
+                offset_bytes: 0,
+                len_bytes: 64,
+                element_count: 2,
+            },
+            crate::RingSlice {
+                epoch: 1,
+                slot_index: 0,
+                offset_bytes: 256,
+                len_bytes: 192,
+                element_count: 4,
+            },
+        ];
+
+        // 1. First frame: unallocated scratch must allocate 64x64 and execute a 33x9 union stroke cleanly.
+        let split_33x9 = [crate::Split::Stroke(crate::StrokeDraw {
+            prim: 0,
+            end_prim: 1,
+            target: 0,
+            segs: 1,
+            union: true,
+            batch: false,
+            window: [10, 10, 43, 19],
+        })];
+        let s1 = enc
+            .encode_frame(
+                1,
+                [160, 120],
+                &crate::FrameDamage::Full,
+                &slices,
+                0,
+                1,
+                &split_33x9,
+            )
+            .expect("encode 1");
+        dev.execute(
+            &s1,
+            [(0, 64), (256, 192)],
+            &[],
+            &[],
+            Some([0.0; 4]),
+            [160, 120],
+            0.5,
+            None,
+            &[],
+        )
+        .expect("first-frame 33x9 union stroke");
+        assert_eq!(dev.blur.0, [64, 64]);
+
+        // 2. Viewport resize / DPR scale change (160x120 -> 320x240) + nested layer smaller than root coords.
+        let layer = crate::GpuLayer {
+            rect: [80, 60, 64, 48],
+            opacity: 1.0,
+            blend: crate::BlendMode::SrcOver,
+            tail_matrix_vec4: None,
+            mask_vec4: None,
+            effects_start: 0,
+            effects_len: 0,
+            clip: None,
+        };
+        let layer_splits = [
+            crate::Split::PushLayer { prim: 0, layer: 0 },
+            crate::Split::Stroke(crate::StrokeDraw {
+                prim: 0,
+                end_prim: 1,
+                target: 0,
+                segs: 1,
+                union: true,
+                batch: false,
+                window: [90, 70, 123, 79],
+            }),
+            crate::Split::PopLayer { prim: 1, layer: 0 },
+        ];
+        let fx = crate::GpuFrameEffects {
+            layers: core::slice::from_ref(&layer),
+            ..crate::GpuFrameEffects::EMPTY
+        };
+        let s2 = enc
+            .encode_frame(
+                2,
+                [320, 240],
+                &crate::FrameDamage::Full,
+                &slices,
+                0,
+                1,
+                &layer_splits,
+            )
+            .expect("encode 2");
+        dev.execute_effects(
+            &s2,
+            [(0, 64), (256, 192)],
+            &[],
+            &[],
+            Some([0.0; 4]),
+            [320, 240],
+            0.5,
+            None,
+            &[],
+            &fx,
+        )
+        .expect("resized nested-layer 33x9 union stroke");
+
+        // 3. OOM cache shrink evicts blur scratch to [0, 0]; next 33x9 union stroke must self-heal.
+        dev.shrink_caches_for_oom();
+        assert_eq!(dev.blur.0, [0, 0]);
+        assert!(dev.blur.1.image.is_null());
+        let s3 = enc
+            .encode_frame(
+                3,
+                [140, 100],
+                &crate::FrameDamage::Full,
+                &slices,
+                0,
+                1,
+                &split_33x9,
+            )
+            .expect("encode 3");
+        dev.execute(
+            &s3,
+            [(0, 64), (256, 192)],
+            &[],
+            &[],
+            Some([0.0; 4]),
+            [140, 100],
+            0.5,
+            None,
+            &[],
+        )
+        .expect("post-OOM 33x9 union stroke");
+        assert_eq!(dev.blur.0, [64, 64]);
+
+        // 4. Alternating wide-short (200x9) then narrow-tall (33x150) grows monotonically without shrinking.
+        let wide = [crate::Split::Stroke(crate::StrokeDraw {
+            prim: 0,
+            end_prim: 1,
+            target: 0,
+            segs: 1,
+            union: true,
+            batch: false,
+            window: [10, 10, 210, 19],
+        })];
+        let s4 = enc
+            .encode_frame(
+                4,
+                [320, 240],
+                &crate::FrameDamage::Full,
+                &slices,
+                0,
+                1,
+                &wide,
+            )
+            .expect("encode 4");
+        dev.execute(
+            &s4,
+            [(0, 64), (256, 192)],
+            &[],
+            &[],
+            Some([0.0; 4]),
+            [320, 240],
+            0.5,
+            None,
+            &[],
+        )
+        .expect("wide union stroke");
+        assert_eq!(dev.blur.0, [256, 64]);
+
+        let tall = [crate::Split::Stroke(crate::StrokeDraw {
+            prim: 0,
+            end_prim: 1,
+            target: 0,
+            segs: 1,
+            union: true,
+            batch: false,
+            window: [10, 10, 43, 160],
+        })];
+        let s5 = enc
+            .encode_frame(
+                5,
+                [320, 240],
+                &crate::FrameDamage::Full,
+                &slices,
+                0,
+                1,
+                &tall,
+            )
+            .expect("encode 5");
+        dev.execute(
+            &s5,
+            [(0, 64), (256, 192)],
+            &[],
+            &[],
+            Some([0.0; 4]),
+            [320, 240],
+            0.5,
+            None,
+            &[],
+        )
+        .expect("tall union stroke");
+        assert_eq!(dev.blur.0, [256, 192]);
+        dev.finish().expect("finish");
     }
 }

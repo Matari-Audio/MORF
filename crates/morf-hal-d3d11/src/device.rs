@@ -14,7 +14,7 @@ use morf_hal_core::compute::{
 use morf_hal_core::effects::GpuFrameEffects;
 use morf_hal_core::ffi::{
     DispatchStats, FfiError, GpuShader, NativeSurface, PresentAges, PresentConfig, SurfaceId,
-    dispatch_stream, f16_to_f32,
+    dispatch_stream, f16_to_f32, grow_stroke_scratch_extent, scan_stroke_requirements,
 };
 use morf_hal_core::{AdapterFilter, BlendMode, CommandStream, GpuCommand};
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT};
@@ -1020,13 +1020,14 @@ impl D3d11Device {
     }
 
     fn ensure_blur(&mut self, need: [u32; 2]) -> Result<(), FfiError> {
-        if self.blur.0[0] >= need[0] && self.blur.0[1] >= need[1] && self.blur.1.is_some() {
+        let have = if self.blur.1.is_some() {
+            self.blur.0
+        } else {
+            [0; 2]
+        };
+        let Some([w, h]) = grow_stroke_scratch_extent(have, need) else {
             return Ok(());
-        }
-        let [w, h] = [
-            need[0].max(64).next_multiple_of(64),
-            need[1].max(64).next_multiple_of(64),
-        ];
+        };
         let next = create_tex_rtv_srv(self.shared.device(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
         self.blur = ([w, h], Some(next));
         Ok(())
@@ -1470,21 +1471,8 @@ impl D3d11Device {
             self.fx_pool.reset_frame();
         }
 
-        let (mut has_stroke, mut scratch_need) = (false, None::<[u32; 2]>);
-        for c in stream.commands() {
-            if let GpuCommand::DrawStroke(s) = c {
-                has_stroke = true;
-                if s.union {
-                    let e = stroke_window_extent(s.window);
-                    if e[0] > 0 && e[1] > 0 {
-                        scratch_need = Some(match scratch_need {
-                            Some(a) => [a[0].max(e[0]), a[1].max(e[1])],
-                            None => e,
-                        });
-                    }
-                }
-            }
-        }
+        let stroke_req = scan_stroke_requirements(stream);
+        let (has_stroke, scratch_need) = (stroke_req.has_stroke, stroke_req.union_scratch_extent);
         if let Some(need) = scratch_need {
             self.ensure_blur(need)?;
         }
@@ -2142,7 +2130,7 @@ impl Drop for D3d11Device {
         self.atlases.clear();
         self.target = None;
         self.grown_from = None;
-        self.blur.1 = None;
+        self.blur = ([0; 2], None);
         self.glyph_atlas = None;
         self.post.output = None;
         self.post.bloom = [None, None, None];

@@ -751,6 +751,9 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
                 height: win.height,
             });
         };
+        if stroke.segs == 0 {
+            return Ok(());
+        }
         let cov_pipe =
             stroke_cov.ok_or(FfiError::Backend("missing D3D11 coverage stroke pipeline"))?;
         let (ww, wh) = (win.width, win.height);
