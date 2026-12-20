@@ -365,6 +365,95 @@ pub fn validate_pass_dims(desc: RenderPassDesc) -> Result<(), FfiError> {
     }
 }
 
+/// Pixel coordinates relative to the root framebuffer origin `[0, 0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RootPx {
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Pixel coordinates relative to the active render pass target origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PassPx {
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Origin of the active render pass target in root framebuffer pixels (`[0, 0]` on root).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayerOrigin {
+    pub x: u32,
+    pub y: u32,
+}
+
+impl LayerOrigin {
+    pub const ZERO: Self = Self { x: 0, y: 0 };
+
+    #[inline]
+    #[must_use]
+    pub const fn new(x: u32, y: u32) -> Self {
+        Self { x, y }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_array(self) -> [u32; 2] {
+        [self.x, self.y]
+    }
+
+    /// Converts a pass-local point into root framebuffer pixels with saturating arithmetic.
+    #[inline]
+    #[must_use]
+    pub const fn to_root(self, p: PassPx) -> RootPx {
+        RootPx {
+            x: self.x.saturating_add(p.x),
+            y: self.y.saturating_add(p.y),
+        }
+    }
+
+    /// Converts a root-space point inside this layer into pass-local coordinates.
+    #[inline]
+    #[must_use]
+    pub const fn to_pass(self, p: RootPx) -> Option<PassPx> {
+        match (p.x.checked_sub(self.x), p.y.checked_sub(self.y)) {
+            (Some(x), Some(y)) => Some(PassPx { x, y }),
+            _ => None,
+        }
+    }
+}
+
+/// Validated root-space coverage window for a union stroke pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedStrokeWindow {
+    pub origin: RootPx,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Validates a root-space union-stroke coverage `window` (`[x0, y0, x1, y1]`) against
+/// the root framebuffer extent (`root_extent`) and allocated scratch texture extent
+/// (`scratch_extent`). Returns the validated root-space origin and non-zero dimensions.
+#[inline]
+pub fn validate_stroke_window(
+    window: [u32; 4],
+    root_extent: [u32; 2],
+    scratch_extent: [u32; 2],
+) -> Result<ValidatedStrokeWindow, FfiError> {
+    let [x0, y0, x1, y1] = window;
+    let width = x1.saturating_sub(x0);
+    let height = y1.saturating_sub(y0);
+    let [rw, rh] = root_extent;
+    let [sw, sh] = scratch_extent;
+    if x0 >= x1 || y0 >= y1 || x1 > rw || y1 > rh || width > sw || height > sh {
+        return Err(FfiError::InvalidDimensions { width, height });
+    }
+    Ok(ValidatedStrokeWindow {
+        origin: RootPx { x: x0, y: y0 },
+        width,
+        height,
+    })
+}
+
 #[inline]
 pub fn validate_scissor_i32(rect: ScissorRect) -> Result<(i32, i32, i32, i32), FfiError> {
     let oob = || FfiError::ScissorOutOfBounds {

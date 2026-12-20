@@ -6,7 +6,8 @@
 #define STROKE_GRAD 1
 #endif
 struct Prim { float4 rect; uint4 meta; };
-cbuffer StrokePush : register(b0) { float2 vp; uint prim_idx; uint mode; uint ldr_flag; uint3 _pad; };
+// mode_ldr packs `mode` in bits 0..8 and `ldr_flag` in bit 31 so StrokePush stays 32 B.
+cbuffer StrokePush : register(b0) { float2 vp; uint prim_idx; uint mode_ldr; uint2 origin; uint2 win_origin; };
 StructuredBuffer<Prim> prims : register(t0);
 StructuredBuffer<float4> styles : register(t1);
 Texture2D<float4> color_ramp : register(t3);
@@ -149,6 +150,7 @@ float4 seg_aabb(bool persist, float2 shift, uint base, float width, float miter_
 }
 
 StrokeOut StrokeVS(uint v : SV_VertexID, uint inst : SV_InstanceID) {
+    uint mode = mode_ldr & 0xffu;
     uint p_id = prim_idx, i = inst;
     if (mode == 3u) {
         float4 entry = styles[prim_idx + (inst >> 1u)];
@@ -173,8 +175,8 @@ StrokeOut StrokeVS(uint v : SV_VertexID, uint inst : SV_InstanceID) {
     o.v_prev_bb = float4(1e30f, 1e30f, -1e30f, -1e30f); o.v_next_bb = float4(1e30f, 1e30f, -1e30f, -1e30f);
     float2 corner = float2((float)((26u >> v) & 1u), (float)((52u >> v) & 1u));
     if (mode == 2u) {
-        float2 lo = floor(prim.rect.xy), hi = ceil(prim.rect.xy + prim.rect.zw);
-        float2 px = lerp(lo, hi, corner);
+        float2 lo = float2(win_origin), hi = ceil(prim.rect.xy + prim.rect.zw);
+        float2 px = lerp(lo, hi, corner) - float2(origin);
         o.v_m01 = float4(lo, 0.0f, 0.0f);
         o.pos = float4(px.x * 2.0f / vp.x - 1.0f, 1.0f - px.y * 2.0f / vp.y, 0.0f, 1.0f);
         return o;
@@ -255,11 +257,11 @@ StrokeOut StrokeVS(uint v : SV_VertexID, uint inst : SV_InstanceID) {
         u_lo = min(u_lo, tu - 1.0f); u_hi = max(u_hi, tu + 1.0f); v_lo = min(v_lo, tv - 1.0f); v_hi = max(v_hi, tv + 1.0f);
     }
     float2 px = a + dir * lerp(u_lo, u_hi, corner.x) + nrm * lerp(v_lo, v_hi, corner.y);
-    float2 out_px = mode == 1u ? (px - floor(prim.rect.xy)) : px;
+    float2 out_px = px - (mode == 1u ? float2(win_origin) : float2(origin));
     o.pos = float4(out_px.x * 2.0f / vp.x - 1.0f, 1.0f - out_px.y * 2.0f / vp.y, 0.0f, 1.0f);
     o.v_ab = float4(a, b); o.v_r_cuta = float4(ra, rb, cut_a); o.v_w_cutb = float4(weight, has_miter_a ? 1.0f : 0.0f, cut_b);
     o.v_m01 = float4(p0r.xy, qa); o.v_m23 = float4(qt, qb);
-    if (mode == 1u) o.v_clip = float4(floor(prim.rect.xy), 0.0f, 0.0f);
+    if (mode == 1u) o.v_clip = float4(float2(win_origin), 0.0f, 0.0f);
     if (mode == 0u || mode == 3u) {
         if (closed || i > 0u) o.v_prev_bb = seg_aabb(persist, shift, base, width, miter_limit, n_pts, segs, closed, cap, join, i > 0u ? (i - 1u) : (segs - 1u));
         if (closed || i + 1u < segs) o.v_next_bb = seg_aabb(persist, shift, base, width, miter_limit, n_pts, segs, closed, cap, join, (i + 1u) < segs ? (i + 1u) : 0u);
@@ -434,7 +436,7 @@ float4 shade_paint(float4 v_paint, uint4 v_info, float2 p, float cov) {
 #endif
     float4 col = premul(raw) * cov;
 #if STROKE_GRAD
-    if (ldr_flag != 0u && is_grad && col.a > 1e-6f) {
+    if ((mode_ldr & 0x80000000u) != 0u && is_grad && col.a > 1e-6f) {
         float3 s = saturate(col.rgb / col.a);
         float3 e = sel3(s <= (float3)0.0031308f, s * 12.92f, 1.055f * pow(s, (float3)(1.0f / 2.4f)) - 0.055f);
         e = saturate(e + (frac(52.982918f * frac(dot(floor(p), float2(0.06711056f, 0.00583715f)))) - 0.5f) / 255.0f);
@@ -446,13 +448,14 @@ float4 shade_paint(float4 v_paint, uint4 v_info, float2 p, float cov) {
 }
 
 float4 StrokePS(StrokeOut input) : SV_TARGET {
-    float2 p = input.pos.xy;
+    uint mode = mode_ldr & 0xffu;
     if (mode == 1u) {
-        float2 dp = p + input.v_clip.xy;
+        float2 dp = input.pos.xy + input.v_clip.xy;
         float sd = cut_capsule_sd(dp, input.v_ab.xy, input.v_ab.zw, input.v_r_cuta.x, input.v_r_cuta.y, input.v_r_cuta.zw, input.v_w_cutb.zw);
         if (input.v_w_cutb.y > 0.5f) sd = min(sd, sd_quad(dp, input.v_m01, input.v_m23));
         return float4(saturate(0.5f - sd) * input.v_w_cutb.x, 0.0f, 0.0f, 0.0f);
     }
+    float2 p = input.pos.xy + float2(origin);
 #if HAS_CLIP
     float cc = clip_coverage(input.v_clip_id, p);
     if (cc <= 0.0f) discard;

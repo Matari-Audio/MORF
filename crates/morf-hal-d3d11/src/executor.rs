@@ -4,11 +4,10 @@
 use core::fmt::Debug;
 
 use morf_hal_core::atlas::{AtlasTextureDesc, AtlasUploadDesc};
-#[cfg(target_os = "windows")]
 use morf_hal_core::effects::GpuLayer;
 use morf_hal_core::ffi::{
-    DrawCall, FfiError, FfiExecutor, PipelineId, RenderPassDesc, ScissorRect, SurfaceId,
-    validate_pass_dims, validate_scissor_i32, validate_upload,
+    DrawCall, FfiError, FfiExecutor, LayerOrigin, PipelineId, RenderPassDesc, ScissorRect,
+    SurfaceId, validate_pass_dims, validate_scissor_i32, validate_stroke_window, validate_upload,
 };
 use morf_hal_core::{BackdropBarrier, BlendMode, StrokeDraw};
 
@@ -276,6 +275,7 @@ pub struct D3d11Context<S: D3d11CmdSink> {
     pub quad_srvs: [Option<S::Srv>; 9],
     pub stroke_cov_srvs: [Option<S::Srv>; 9],
     pub blur_rtv: Option<S::Rtv>,
+    pub blur_extent: [u32; 2],
     pub stroke_direct: Option<D3d11Pipe<S>>,
     pub stroke_cov: Option<D3d11Pipe<S>>,
     pub ldr: bool,
@@ -311,8 +311,7 @@ impl<S: D3d11CmdSink> Debug for D3d11GlyphBake<S> {
 }
 
 /// Saved render target state across nested `PushLayer` / `BackdropBlur` effect passes.
-#[cfg(target_os = "windows")]
-pub(crate) struct D3d11SavedTarget<S: D3d11CmdSink> {
+pub struct D3d11SavedTarget<S: D3d11CmdSink> {
     pub tex: S::Texture,
     pub rtv: S::Rtv,
     pub srv: S::Srv,
@@ -321,9 +320,18 @@ pub(crate) struct D3d11SavedTarget<S: D3d11CmdSink> {
     pub scissor: D3d11Rect,
 }
 
+impl<S: D3d11CmdSink> Debug for D3d11SavedTarget<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("D3d11SavedTarget")
+            .field("pass_extent", &self.pass_extent)
+            .field("origin", &self.origin)
+            .field("scissor", &self.scissor)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Allocated pooled layer target returned by [`D3d11FxHooks::push_layer`].
-#[cfg(target_os = "windows")]
-pub(crate) struct PushedLayer<S: D3d11CmdSink> {
+pub struct PushedLayer<S: D3d11CmdSink> {
     pub pool_idx: usize,
     pub layer: GpuLayer,
     pub tex: S::Texture,
@@ -332,9 +340,19 @@ pub(crate) struct PushedLayer<S: D3d11CmdSink> {
     pub extent: [u32; 2],
 }
 
-/// Effects hook implemented by `effects::D3d11Fx` for `ID3D11DeviceContext` on Windows.
-#[cfg(target_os = "windows")]
-pub(crate) trait D3d11FxHooks<S: D3d11CmdSink> {
+impl<S: D3d11CmdSink> Debug for PushedLayer<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PushedLayer")
+            .field("pool_idx", &self.pool_idx)
+            .field("layer", &self.layer)
+            .field("extent", &self.extent)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Effects hook implemented by `effects::D3d11Fx` for `ID3D11DeviceContext` on Windows
+/// and by mock effect recorders in cross-platform parity tests.
+pub trait D3d11FxHooks<S: D3d11CmdSink> {
     fn push_layer(&mut self, layer_id: u32) -> Result<PushedLayer<S>, FfiError>;
     fn pop_layer(
         &mut self,
@@ -361,16 +379,14 @@ pub struct D3d11FfiExecutor<'a, S: D3d11CmdSink> {
     ctx: Option<D3d11Context<S>>,
     glyph_bake: Option<D3d11GlyphBake<S>>,
     pass_extent: [u32; 2],
-    origin: [u32; 2],
+    origin: LayerOrigin,
     scissor: D3d11Rect,
     active_pipe: Option<D3d11Pipe<S>>,
     cur_pipe: Option<D3d11Pipe<S>>,
     multiply_pass2: Option<D3d11Pipe<S>>,
     in_pass: bool,
     bound: bool,
-    #[cfg(target_os = "windows")]
     layers: Vec<(usize, GpuLayer, D3d11SavedTarget<S>)>,
-    #[cfg(target_os = "windows")]
     dfx: Option<&'a mut dyn D3d11FxHooks<S>>,
 }
 
@@ -406,16 +422,14 @@ impl<'a, S: D3d11CmdSink> D3d11FfiExecutor<'a, S> {
             ctx: None,
             glyph_bake: None,
             pass_extent: [0; 2],
-            origin: [0; 2],
+            origin: LayerOrigin::ZERO,
             scissor: D3d11Rect::default(),
             active_pipe: None,
             cur_pipe: None,
             multiply_pass2: None,
             in_pass: false,
             bound: false,
-            #[cfg(target_os = "windows")]
             layers: Vec::new(),
-            #[cfg(target_os = "windows")]
             dfx: None,
         }
     }
@@ -424,8 +438,7 @@ impl<'a, S: D3d11CmdSink> D3d11FfiExecutor<'a, S> {
         self.blend_pipes = blend_pipes;
     }
 
-    #[cfg(target_os = "windows")]
-    pub(crate) fn set_fx(&mut self, dfx: &'a mut dyn D3d11FxHooks<S>) {
+    pub fn set_fx(&mut self, dfx: &'a mut dyn D3d11FxHooks<S>) {
         self.dfx = Some(dfx);
     }
 
@@ -447,8 +460,8 @@ impl<'a, S: D3d11CmdSink> D3d11FfiExecutor<'a, S> {
         [
             (self.pass_extent[0] as f32).to_bits(),
             (self.pass_extent[1] as f32).to_bits(),
-            (self.origin[0] as f32).to_bits(),
-            (self.origin[1] as f32).to_bits(),
+            (self.origin.x as f32).to_bits(),
+            (self.origin.y as f32).to_bits(),
             first_instance,
             u32::from(ldr),
             0,
@@ -457,15 +470,15 @@ impl<'a, S: D3d11CmdSink> D3d11FfiExecutor<'a, S> {
     }
 
     #[inline]
+    fn root_extent(&self) -> [u32; 2] {
+        self.layers
+            .first()
+            .map_or(self.pass_extent, |l| l.2.pass_extent)
+    }
+
+    #[inline]
     fn in_root_layer(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            self.layers.is_empty()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            true
-        }
+        self.layers.is_empty()
     }
 
     /// Hazard-free RTV bind: unbinds PS SRVs first, binds `rtv`, optionally clears, sets viewport & scissor.
@@ -498,7 +511,6 @@ impl<'a, S: D3d11CmdSink> D3d11FfiExecutor<'a, S> {
         Ok(())
     }
 
-    #[cfg(target_os = "windows")]
     fn reopen_parent_pass(&mut self, parent: D3d11SavedTarget<S>) -> Result<(), FfiError> {
         let rtv = parent.rtv.clone();
         let (ext, origin, scissor) = (parent.pass_extent, parent.origin, parent.scissor);
@@ -506,7 +518,8 @@ impl<'a, S: D3d11CmdSink> D3d11FfiExecutor<'a, S> {
             (c.target_tex, c.target_rtv, c.target_srv, c.target_extent) =
                 (parent.tex, parent.rtv, parent.srv, parent.pass_extent);
         }
-        (self.pass_extent, self.origin, self.scissor) = (ext, origin, scissor);
+        (self.pass_extent, self.origin, self.scissor) =
+            (ext, LayerOrigin::new(origin[0], origin[1]), scissor);
         self.bind_rtv(&rtv, ext, scissor, None);
         let first = self
             .pipelines
@@ -561,7 +574,7 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
             self.sink.draw_instanced(6, bake.count, 0, 0);
             self.sink.set_render_target(None);
         }
-        (self.pass_extent, self.origin) = ([desc.width, desc.height], [0; 2]);
+        (self.pass_extent, self.origin) = ([desc.width, desc.height], LayerOrigin::ZERO);
         self.scissor = D3d11Rect {
             left: 0,
             top: 0,
@@ -685,7 +698,7 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
         if !self.bound {
             return Err(FfiError::NoPipelineBound);
         }
-        let (ldr_flag, stroke_direct, stroke_cov, blur_rtv, target_rtv, cov_srvs) = {
+        let (ldr_flag, stroke_direct, stroke_cov, blur_rtv, blur_extent, target_rtv, cov_srvs) = {
             let ctx = self.ctx.as_ref().ok_or(FfiError::Backend(
                 "D3D11 draw_stroke requires D3d11Device context",
             ))?;
@@ -694,15 +707,21 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
                 ctx.stroke_direct.clone(),
                 ctx.stroke_cov.clone(),
                 ctx.blur_rtv.clone(),
+                ctx.blur_extent,
                 ctx.target_rtv.clone(),
                 ctx.stroke_cov_srvs.clone(),
             )
         };
         let [pw, ph] = self.pass_extent;
-        let ldr = u32::from(ldr_flag && self.in_root_layer());
+        let ldr_bit = if ldr_flag && self.in_root_layer() {
+            0x8000_0000u32
+        } else {
+            0
+        };
         let direct_pipe =
             stroke_direct.ok_or(FfiError::Backend("missing D3D11 direct stroke pipeline"))?;
         if !stroke.union {
+            let mode = if stroke.batch { 3 } else { 0 };
             self.bind_pipe_and_srvs(
                 &direct_pipe,
                 None,
@@ -710,9 +729,9 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
                     (pw as f32).to_bits(),
                     (ph as f32).to_bits(),
                     stroke.target,
-                    if stroke.batch { 3 } else { 0 },
-                    ldr,
-                    0,
+                    mode | ldr_bit,
+                    self.origin.x,
+                    self.origin.y,
                     0,
                     0,
                 ],
@@ -720,22 +739,21 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
             self.sink.draw_instanced(6, stroke.segs, 0, 0);
             return Ok(());
         }
-        let [x0, y0, x1, y1] = stroke.window;
+        let scratch_extent = if blur_rtv.is_some() {
+            blur_extent
+        } else {
+            [0; 2]
+        };
+        let win = validate_stroke_window(stroke.window, self.root_extent(), scratch_extent)?;
         let Some(blur_rtv) = blur_rtv else {
             return Err(FfiError::InvalidDimensions {
-                width: x1.saturating_sub(x0),
-                height: y1.saturating_sub(y0),
+                width: win.width,
+                height: win.height,
             });
         };
-        if x0 >= x1 || y0 >= y1 || x1 > pw || y1 > ph {
-            return Err(FfiError::InvalidDimensions {
-                width: x1.saturating_sub(x0),
-                height: y1.saturating_sub(y0),
-            });
-        }
         let cov_pipe =
             stroke_cov.ok_or(FfiError::Backend("missing D3D11 coverage stroke pipeline"))?;
-        let (ww, wh) = (x1 - x0, y1 - y0);
+        let (ww, wh) = (win.width, win.height);
         self.bind_rtv(
             &blur_rtv,
             [ww, wh],
@@ -757,8 +775,8 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
                 1,
                 0,
                 0,
-                0,
-                0,
+                win.origin.x,
+                win.origin.y,
             ],
         )?;
         self.sink.draw_instanced(6, stroke.segs, 0, 0);
@@ -771,11 +789,11 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
                 (pw as f32).to_bits(),
                 (ph as f32).to_bits(),
                 stroke.prim,
-                2,
-                ldr,
-                0,
-                0,
-                0,
+                2 | ldr_bit,
+                self.origin.x,
+                self.origin.y,
+                win.origin.x,
+                win.origin.y,
             ],
         )?;
         self.sink.draw_instanced(6, 1, 0, 0);
@@ -789,121 +807,90 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
         if !self.bound {
             return Err(FfiError::NoPipelineBound);
         }
-        #[cfg(target_os = "windows")]
-        {
-            let ctx = self.ctx.as_ref().ok_or(FfiError::Backend(
-                "D3D11 backdrop blur requires D3d11Device context",
-            ))?;
-            let parent = D3d11SavedTarget {
-                tex: ctx.target_tex.clone(),
-                rtv: ctx.target_rtv.clone(),
-                srv: ctx.target_srv.clone(),
-                pass_extent: self.pass_extent,
-                origin: self.origin,
-                scissor: self.scissor,
-            };
-            let dfx = self
-                .dfx
-                .as_mut()
-                .ok_or(FfiError::Backend("backdrop effect without D3d11Fx"))?;
-            dfx.backdrop_effect(barrier.prim, &parent, self.cb_ring)?;
-            self.reopen_parent_pass(parent)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = barrier;
-            if self.ctx.is_none() {
-                return Err(FfiError::Backend(
-                    "D3D11 backdrop blur requires D3d11Device context",
-                ));
-            }
-            Err(FfiError::Backend("D3D11 requires Windows"))
-        }
+        let ctx = self.ctx.as_ref().ok_or(FfiError::Backend(
+            "D3D11 backdrop blur requires D3d11Device context",
+        ))?;
+        let parent = D3d11SavedTarget {
+            tex: ctx.target_tex.clone(),
+            rtv: ctx.target_rtv.clone(),
+            srv: ctx.target_srv.clone(),
+            pass_extent: self.pass_extent,
+            origin: self.origin.as_array(),
+            scissor: self.scissor,
+        };
+        let dfx = self
+            .dfx
+            .as_mut()
+            .ok_or(FfiError::Backend("backdrop effect without D3d11Fx"))?;
+        dfx.backdrop_effect(barrier.prim, &parent, self.cb_ring)?;
+        self.reopen_parent_pass(parent)
     }
 
     fn push_layer(&mut self, layer_id: u32) -> Result<(), FfiError> {
         if !self.in_pass {
             return Err(FfiError::CommandOutsideRenderPass("PushLayer"));
         }
-        #[cfg(target_os = "windows")]
-        {
-            let ctx = self.ctx.as_ref().ok_or(FfiError::Backend(
-                "D3D11 PushLayer requires D3d11Device context",
-            ))?;
-            let parent = D3d11SavedTarget {
-                tex: ctx.target_tex.clone(),
-                rtv: ctx.target_rtv.clone(),
-                srv: ctx.target_srv.clone(),
-                pass_extent: self.pass_extent,
-                origin: self.origin,
-                scissor: self.scissor,
-            };
-            let dfx = self
-                .dfx
-                .as_mut()
-                .ok_or(FfiError::Backend("PushLayer without D3d11Fx"))?;
-            let pushed = dfx.push_layer(layer_id)?;
-            self.layers.push((pushed.pool_idx, pushed.layer, parent));
-            if let Some(c) = self.ctx.as_mut() {
-                (c.target_tex, c.target_rtv, c.target_srv, c.target_extent) =
-                    (pushed.tex, pushed.rtv.clone(), pushed.srv, pushed.extent);
-            }
-            (self.pass_extent, self.origin) =
-                (pushed.extent, [pushed.layer.rect[0], pushed.layer.rect[1]]);
-            self.scissor = D3d11Rect {
-                left: 0,
-                top: 0,
-                right: pushed.extent[0] as i32,
-                bottom: pushed.extent[1] as i32,
-            };
-            self.bind_rtv(&pushed.rtv, pushed.extent, self.scissor, Some([0.0; 4]));
-            let first = self
-                .pipelines
-                .first()
-                .ok_or(FfiError::UnknownPipeline(PipelineId(0)))?
-                .clone();
-            (
-                self.active_pipe,
-                self.cur_pipe,
-                self.multiply_pass2,
-                self.bound,
-            ) = (Some(first.clone()), None, None, true);
-            let push = self.quad_push(0, false);
-            self.bind_pipe_and_srvs(&first, None, push)
+        let ctx = self.ctx.as_ref().ok_or(FfiError::Backend(
+            "D3D11 PushLayer requires D3d11Device context",
+        ))?;
+        let parent = D3d11SavedTarget {
+            tex: ctx.target_tex.clone(),
+            rtv: ctx.target_rtv.clone(),
+            srv: ctx.target_srv.clone(),
+            pass_extent: self.pass_extent,
+            origin: self.origin.as_array(),
+            scissor: self.scissor,
+        };
+        let dfx = self
+            .dfx
+            .as_mut()
+            .ok_or(FfiError::Backend("PushLayer without D3d11Fx"))?;
+        let pushed = dfx.push_layer(layer_id)?;
+        self.layers.push((pushed.pool_idx, pushed.layer, parent));
+        if let Some(c) = self.ctx.as_mut() {
+            (c.target_tex, c.target_rtv, c.target_srv, c.target_extent) =
+                (pushed.tex, pushed.rtv.clone(), pushed.srv, pushed.extent);
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = layer_id;
-            if self.ctx.is_none() {
-                return Err(FfiError::Backend(
-                    "D3D11 PushLayer requires D3d11Device context",
-                ));
-            }
-            Err(FfiError::Backend("D3D11 requires Windows"))
-        }
+        (self.pass_extent, self.origin) = (
+            pushed.extent,
+            LayerOrigin::new(pushed.layer.rect[0], pushed.layer.rect[1]),
+        );
+        self.scissor = D3d11Rect {
+            left: 0,
+            top: 0,
+            right: pushed.extent[0] as i32,
+            bottom: pushed.extent[1] as i32,
+        };
+        self.bind_rtv(&pushed.rtv, pushed.extent, self.scissor, Some([0.0; 4]));
+        let first = self
+            .pipelines
+            .first()
+            .ok_or(FfiError::UnknownPipeline(PipelineId(0)))?
+            .clone();
+        (
+            self.active_pipe,
+            self.cur_pipe,
+            self.multiply_pass2,
+            self.bound,
+        ) = (Some(first.clone()), None, None, true);
+        let push = self.quad_push(0, false);
+        self.bind_pipe_and_srvs(&first, None, push)
     }
 
     fn pop_layer(&mut self, _layer_id: u32) -> Result<(), FfiError> {
         if !self.in_pass {
             return Err(FfiError::CommandOutsideRenderPass("PopLayer"));
         }
-        #[cfg(target_os = "windows")]
-        {
-            let (pool_idx, layer, parent) = self
-                .layers
-                .pop()
-                .ok_or(FfiError::Backend("PopLayer without matching PushLayer"))?;
-            let dfx = self
-                .dfx
-                .as_mut()
-                .ok_or(FfiError::Backend("PopLayer without D3d11Fx"))?;
-            dfx.pop_layer(pool_idx, layer, &parent, self.cb_ring)?;
-            self.reopen_parent_pass(parent)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Err(FfiError::Backend("D3D11 requires Windows"))
-        }
+        let (pool_idx, layer, parent) = self
+            .layers
+            .pop()
+            .ok_or(FfiError::Backend("PopLayer without matching PushLayer"))?;
+        let dfx = self
+            .dfx
+            .as_mut()
+            .ok_or(FfiError::Backend("PopLayer without D3d11Fx"))?;
+        dfx.pop_layer(pool_idx, layer, &parent, self.cb_ring)?;
+        self.reopen_parent_pass(parent)
     }
 
     fn bind_shader(&mut self, slot: Option<u32>, blend: BlendMode) -> Result<(), FfiError> {

@@ -10,7 +10,7 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 ## 2.0.0 — 2026-12-11
 
 ### Native GPU Engine & Multi-Backend HAL
-- feat: **Vulkan 1.3, Metal, and Direct3D 12 HAL parity** — 3-slot pipelined native GPU executors (`morf-hal-native`, `morf-hal-metal`, `morf-hal-d3d12`), R16F glyph baking, specialization constants, binary pipeline caches, L-shape damage rects, dynamic Vulkan staging, and automatic `GpuState` software fallback breaker.
+- feat: **Vulkan 1.3, Metal, and Direct3D 11 HAL parity** — 3-slot pipelined native GPU executors (`morf-hal-native`, `morf-hal-metal`, `morf-hal-d3d11`), R16F glyph baking, specialization constants, binary pipeline caches, L-shape damage rects, dynamic Vulkan staging, and automatic `GpuState` software fallback breaker.
 - feat: **Full GPU vector & shader-fill pipeline** — GPU outline text, drop shadows, linear/radial/conical gradients, arcs/wedges, concave SDF plate welds (`morf-weld`), multi-rule vector fills, strokes, clip masks, HDR parity, and generic GPU compute hooks for external offscreen VRAM passes.
 - feat: **`morf-shade` build-time shader compiler** — Compiles a WGSL subset at build time into SPIR-V and native Rust CPU evaluators for custom `shader!` fills.
 - optimization: **Incremental subtree layout & 4096×4096 LRU atlas** — Incremental layout caching, nested memoization with `El::nudge` and outer opacity replay, `O(1)` surface flags, native scene snapshot caching, and display-refresh pointer move coalescing.

@@ -319,7 +319,7 @@ fragment float4 fs_main(VsOut in [[stage_in]],
     const device Prim* prims [[buffer(0)]], const device float4* styles [[buffer(1)]],
     constant float4& pc [[buffer(2)]], const device float4* records [[buffer(3)]],
     texture2d<float> glyph_curves [[texture(0)]], texture2d<float> color_ramp [[texture(1)]],
-    texture2d<float> backdrop [[texture(2)]], texture2d<float> images [[texture(3)]],
+    texture2d<float> images [[texture(3)]],
     texture2d<float> glyph_atlas [[texture(5)]],
     sampler samp [[sampler(0)]]) {
     bool bake = pc.z < -0.5f;

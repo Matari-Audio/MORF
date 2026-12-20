@@ -340,6 +340,264 @@ fn surface_lost_detach_and_recreate_resilience() {
     );
 }
 
+#[test]
+fn strokes_in_offset_layers_preserve_device_coordinates() {
+    use morf_hal_native::{BlendMode, GpuFrameEffects, GpuLayer, Split};
+
+    if !has_compiled_native_gpu() {
+        return;
+    }
+    let Some(mut presenter) = probe_hardware_or_skip() else {
+        return;
+    };
+    let layer = GpuLayer {
+        rect: [40, 30, 16, 16],
+        opacity: 1.0,
+        blend: BlendMode::SrcOver,
+        tail_matrix_vec4: None,
+        mask_vec4: None,
+        effects_start: 0,
+        effects_len: 0,
+        clip: None,
+    };
+    let fx = GpuFrameEffects {
+        layers: &[layer],
+        layer_splits: &[
+            Split::PushLayer { prim: 0, layer: 0 },
+            Split::PopLayer { prim: 1, layer: 0 },
+        ],
+        effect_shaders: &[],
+        effect_ops: &[],
+        backdrops: &[],
+    };
+    // One vertical segment inside a 5 × 7 coverage window in root coordinates.
+    let styles = [
+        plain_style([1.0; 4]),
+        GpuStyle {
+            fill_linear: [4.0, 2.0, 2.0, 1.0],
+            border_linear: [44.5, 33.5, 44.5, 37.5],
+            specular_linear: [0.0; 4],
+        },
+    ];
+    for union in [true, false] {
+        let stroke = GpuPrimitive::stroke([42.0, 32.0, 5.0, 7.0], 3, 1, false, union, 1, 0, 0, 0);
+        let receipt = presenter
+            .submit_frame_effects(
+                &GpuFrame {
+                    damage: FrameDamage::Full,
+                    prims: &[stroke],
+                    styles: &styles,
+                    atlas_uploads: &[],
+                    viewport: [80, 64],
+                    clear_color: Some([0.0; 4]),
+                    shaders: &[],
+                },
+                &fx,
+            )
+            .expect("offset stroke");
+        assert!(receipt.hardware_dispatched);
+        presenter.finish().expect("finish");
+        let pixels = presenter.read_target_linear([80, 64]).expect("readback");
+        assert!(
+            pixels[35 * 80 + 44][3] > 0.9,
+            "missing stroke, union={union}"
+        );
+        assert_eq!(pixels[5 * 80 + 4][3], 0.0, "stroke leaked to root");
+        assert_eq!(pixels[35 * 80 + 51][3], 0.0, "coverage exceeded bounds");
+    }
+}
+
+#[test]
+fn strokes_in_nested_offset_layers_preserve_device_coordinates() {
+    use morf_hal_native::{BlendMode, GpuFrameEffects, GpuLayer, Split};
+
+    if !has_compiled_native_gpu() {
+        return;
+    }
+    let Some(mut presenter) = probe_hardware_or_skip() else {
+        return;
+    };
+    let layers = [
+        GpuLayer {
+            rect: [20, 12, 40, 40],
+            opacity: 1.0,
+            blend: BlendMode::SrcOver,
+            tail_matrix_vec4: None,
+            mask_vec4: None,
+            effects_start: 0,
+            effects_len: 0,
+            clip: None,
+        },
+        GpuLayer {
+            rect: [40, 30, 16, 16],
+            opacity: 1.0,
+            blend: BlendMode::SrcOver,
+            tail_matrix_vec4: None,
+            mask_vec4: None,
+            effects_start: 0,
+            effects_len: 0,
+            clip: None,
+        },
+    ];
+    let fx = GpuFrameEffects {
+        layers: &layers,
+        layer_splits: &[
+            Split::PushLayer { prim: 0, layer: 0 },
+            Split::PushLayer { prim: 0, layer: 1 },
+            Split::PopLayer { prim: 1, layer: 1 },
+            Split::PopLayer { prim: 1, layer: 0 },
+        ],
+        effect_shaders: &[],
+        effect_ops: &[],
+        backdrops: &[],
+    };
+    let styles = [
+        plain_style([1.0; 4]),
+        GpuStyle {
+            fill_linear: [4.0, 2.0, 2.0, 1.0],
+            border_linear: [44.5, 33.5, 44.5, 37.5],
+            specular_linear: [0.0; 4],
+        },
+    ];
+    for union in [true, false] {
+        let stroke = GpuPrimitive::stroke([42.0, 32.0, 5.0, 7.0], 3, 1, false, union, 1, 0, 0, 0);
+        let receipt = presenter
+            .submit_frame_effects(
+                &GpuFrame {
+                    damage: FrameDamage::Full,
+                    prims: &[stroke],
+                    styles: &styles,
+                    atlas_uploads: &[],
+                    viewport: [80, 64],
+                    clear_color: Some([0.0; 4]),
+                    shaders: &[],
+                },
+                &fx,
+            )
+            .expect("nested offset stroke");
+        assert!(receipt.hardware_dispatched);
+        presenter.finish().expect("finish");
+        let pixels = presenter.read_target_linear([80, 64]).expect("readback");
+        assert!(
+            pixels[35 * 80 + 44][3] > 0.9,
+            "missing nested stroke, union={union}"
+        );
+        assert_eq!(
+            pixels[23 * 80 + 24][3],
+            0.0,
+            "nested stroke leaked to outer layer"
+        );
+        assert_eq!(pixels[5 * 80 + 4][3], 0.0, "nested stroke leaked to root");
+        assert_eq!(
+            pixels[35 * 80 + 51][3],
+            0.0,
+            "nested coverage exceeded bounds"
+        );
+    }
+}
+
+#[test]
+fn negative_origin_clipped_union_stroke_stays_in_bounds() {
+    if !has_compiled_native_gpu() {
+        return;
+    }
+    let Some(mut presenter) = probe_hardware_or_skip() else {
+        return;
+    };
+    // Stroke bounding box starts at (-4, -3) with size (12, 11), so clamped window is [0, 0, 8, 8].
+    // U-shape with left leg at x=2.5, bottom at y=6.5, right leg at x=6.5.
+    // Under the old floor(prim.rect.xy) shift, root x=6.5 wrote to scratch x=10.5 (clipped out!).
+    let styles = [
+        plain_style([1.0; 4]),
+        GpuStyle {
+            fill_linear: [4.0, 2.0, 4.0, 3.0],
+            border_linear: [2.5, 1.5, 2.5, 6.5],
+            specular_linear: [6.5, 6.5, 6.5, 1.5],
+        },
+    ];
+    let stroke = GpuPrimitive::stroke([-4.0, -3.0, 12.0, 11.0], 3, 3, false, true, 1, 0, 0, 0);
+    let receipt = presenter
+        .submit_frame(&GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &[stroke],
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport: [80, 64],
+            clear_color: Some([0.0; 4]),
+            shaders: &[],
+        })
+        .expect("negative-origin clipped union stroke");
+    assert!(receipt.hardware_dispatched);
+    presenter.finish().expect("finish");
+    let pixels = presenter.read_target_linear([80, 64]).expect("readback");
+    assert!(
+        pixels[3 * 80 + 2][3] > 0.9,
+        "missing left segment of negative-origin union stroke: {:?}",
+        pixels[3 * 80 + 2]
+    );
+    assert!(
+        pixels[3 * 80 + 6][3] > 0.9,
+        "missing right segment of negative-origin union stroke (floor(rect.xy) OOB!): {:?}",
+        pixels[3 * 80 + 6]
+    );
+    assert_eq!(
+        pixels[20 * 80 + 20][3],
+        0.0,
+        "stroke leaked outside clipped window"
+    );
+}
+
+#[test]
+fn dry_run_verifier_validates_union_stroke_against_root_bounds() {
+    use morf_hal_native::StrokeDraw;
+    use morf_hal_native::ffi_executors::{
+        DryRunFfiVerifier, FfiExecutor, RenderPassDesc, ScissorRect,
+    };
+
+    let mut exec = DryRunFfiVerifier::new(1, 1024);
+    exec.begin_render_pass(RenderPassDesc {
+        width: 80,
+        height: 64,
+        clear_color: Some([0.0; 4]),
+    })
+    .expect("begin");
+    exec.set_scissor(ScissorRect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 64,
+    })
+    .expect("scissor");
+    exec.push_layer(0).expect("push");
+    assert!(
+        exec.draw_stroke(StrokeDraw {
+            prim: 0,
+            end_prim: 1,
+            target: 0,
+            segs: 1,
+            union: true,
+            batch: false,
+            window: [42, 32, 47, 39],
+        })
+        .is_ok()
+    );
+    assert_eq!(
+        exec.draw_stroke(StrokeDraw {
+            prim: 0,
+            end_prim: 1,
+            target: 0,
+            segs: 1,
+            union: true,
+            batch: false,
+            window: [78, 32, 81, 39],
+        }),
+        Err(FfiError::InvalidDimensions { width: 3, height: 7 })
+    );
+    exec.pop_layer(0).expect("pop");
+    exec.end_render_pass().expect("end");
+    exec.finish().expect("finish");
+}
+
 /// Layer 1–5: Multi-instance isolation across concurrent OS threads (distinct viewports & colors).
 #[test]
 fn multi_instance_isolation_and_concurrent_presenters() {

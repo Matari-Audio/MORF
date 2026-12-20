@@ -1,6 +1,6 @@
 # MORF 2 (`v2.0.0`) — Native GPU UI Engine & Design-System Kits for Rust
 
-A first-principles, zero-external-UI-dependency Rust `1.100+` (Edition 2024) UI engine built for real-time audio plugins and desktop applications, featuring true native Vulkan, Metal, and Direct3D 12 backends, a 0 Hz idle event loop, OKLCH/APCA perceptual theming, and a 3-family component kit.
+A first-principles, zero-external-UI-dependency Rust `1.100+` (Edition 2024) UI engine built for real-time audio plugins and desktop applications, featuring true native Vulkan, Metal, and Direct3D 11 backends, a 0 Hz idle event loop, OKLCH/APCA perceptual theming, and a 3-family component kit.
 
 ## Workspace Layout
 

@@ -147,6 +147,10 @@ impl D3d11CmdSink for MockContext {
             f32::from_bits(words[2]),
             words[4]
         ));
+        self.push(format!(
+            "cb_raw {},{},{},{},{},{},{},{}",
+            words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]
+        ));
         self.push(format!("vs_cb(0,1)={cb:#x}"));
         self.push(format!("ps_cb(0,1)={cb:#x}"));
         Ok(())
@@ -234,6 +238,7 @@ fn executor_cb_ring_glyph_bake_union_stroke_and_atlas_upload_are_hazard_free() {
         quad_srvs: srvs,
         stroke_cov_srvs: srvs,
         blur_rtv: Some(0x8001),
+        blur_extent: [128, 128],
         stroke_direct: Some(D3d11Pipe {
             vs: 0x6001,
             ps: 0x6002,
@@ -375,4 +380,243 @@ fn executor_cb_ring_glyph_bake_union_stroke_and_atlas_upload_are_hazard_free() {
     );
     // Final end_render_pass unbinds RTV (`rtv=0x0`) to prevent post-pass SRV/RTV hazard.
     assert_eq!(log.last().map(String::as_str), Some("rtv=0x0"));
+}
+
+struct MockFx {
+    layers: Vec<morf_hal_core::effects::GpuLayer>,
+}
+
+impl D3d11FxHooks<MockContext> for MockFx {
+    fn push_layer(&mut self, layer_id: u32) -> Result<PushedLayer<MockContext>, FfiError> {
+        let layer = self.layers[layer_id as usize];
+        let id = 0xA000 + layer_id as usize * 0x10;
+        Ok(PushedLayer {
+            pool_idx: layer_id as usize,
+            layer,
+            tex: id,
+            rtv: id + 1,
+            srv: id + 2,
+            extent: [layer.rect[2], layer.rect[3]],
+        })
+    }
+
+    fn pop_layer(
+        &mut self,
+        _layer_idx: usize,
+        _layer: morf_hal_core::effects::GpuLayer,
+        _parent: &D3d11SavedTarget<MockContext>,
+        _cb_ring: &mut D3d11CbRing<usize>,
+    ) -> Result<(), FfiError> {
+        Ok(())
+    }
+
+    fn backdrop_effect(
+        &mut self,
+        _prim: u32,
+        _parent: &D3d11SavedTarget<MockContext>,
+        _cb_ring: &mut D3d11CbRing<usize>,
+    ) -> Result<(), FfiError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn offset_nested_and_negative_origin_strokes_validate_against_root_and_scratch() {
+    use morf_hal_core::BlendMode;
+    use morf_hal_core::effects::GpuLayer;
+    use morf_hal_core::ffi::{LayerOrigin, PassPx, RootPx, validate_stroke_window};
+
+    let origin = LayerOrigin::new(40, 30);
+    assert_eq!(
+        origin.to_root(PassPx { x: 4, y: 5 }),
+        RootPx { x: 44, y: 35 }
+    );
+    assert_eq!(
+        origin.to_pass(RootPx { x: 44, y: 35 }),
+        Some(PassPx { x: 4, y: 5 })
+    );
+    assert_eq!(origin.to_pass(RootPx { x: 39, y: 35 }), None);
+    assert_eq!(
+        validate_stroke_window([42, 32, 47, 39], [80, 64], [5, 7]),
+        Ok(morf_hal_core::ffi::ValidatedStrokeWindow {
+            origin: RootPx { x: 42, y: 32 },
+            width: 5,
+            height: 7,
+        })
+    );
+    assert_eq!(
+        validate_stroke_window([42, 32, 47, 39], [80, 64], [4, 7]),
+        Err(FfiError::InvalidDimensions {
+            width: 5,
+            height: 7
+        })
+    );
+
+    let mock = MockContext::default();
+    let mut cb_ring = D3d11CbRing {
+        bufs: core::array::from_fn(|i| 0x9000 + i * 0x10),
+        cursor: 0,
+    };
+    let pipes = [D3d11Pipe::<MockContext> {
+        vs: 0x3001,
+        ps: 0x3002,
+        blend: 0x3003,
+    }];
+    let mut fx = MockFx {
+        layers: vec![
+            GpuLayer {
+                rect: [20, 12, 40, 40],
+                opacity: 1.0,
+                blend: BlendMode::SrcOver,
+                tail_matrix_vec4: None,
+                mask_vec4: None,
+                effects_start: 0,
+                effects_len: 0,
+                clip: None,
+            },
+            GpuLayer {
+                rect: [40, 30, 16, 16],
+                opacity: 1.0,
+                blend: BlendMode::SrcOver,
+                tail_matrix_vec4: None,
+                mask_vec4: None,
+                effects_start: 0,
+                effects_len: 0,
+                clip: None,
+            },
+        ],
+    };
+    let mut exec = D3d11FfiExecutor::new(&mock, &pipes, 1024, &mut cb_ring, &[]);
+    let srvs = [Some(0x10usize); 9];
+    exec.set_context(D3d11Context {
+        target_tex: 0x4000,
+        target_rtv: 0x4001,
+        target_srv: 0x4002,
+        target_extent: [80, 64],
+        rasterizer: 0x5000,
+        sampler: 0x5001,
+        quad_srvs: srvs,
+        stroke_cov_srvs: srvs,
+        blur_rtv: Some(0x8001),
+        blur_extent: [12, 12],
+        stroke_direct: Some(D3d11Pipe {
+            vs: 0x6001,
+            ps: 0x6002,
+            blend: 0x6003,
+        }),
+        stroke_cov: Some(D3d11Pipe {
+            vs: 0x6001,
+            ps: 0x6004,
+            blend: 0x6005,
+        }),
+        ldr: true,
+    });
+    exec.set_fx(&mut fx);
+
+    exec.begin_render_pass(RenderPassDesc {
+        width: 80,
+        height: 64,
+        clear_color: Some([0.0; 4]),
+    })
+    .expect("begin");
+    exec.bind_pipeline(PipelineId(0)).expect("bind");
+    // Root-layer negative-origin clipped union stroke uses clamped win.xy = [0, 0] and sets LDR bit 31.
+    exec.draw_stroke(StrokeDraw {
+        prim: 0,
+        end_prim: 1,
+        target: 0,
+        segs: 1,
+        union: true,
+        batch: false,
+        window: [0, 0, 8, 8],
+    })
+    .expect("root clipped union stroke");
+    // Exceeding blur_extent [12, 12] must fail explicitly instead of silently clamping.
+    assert_eq!(
+        exec.draw_stroke(StrokeDraw {
+            prim: 0,
+            end_prim: 1,
+            target: 0,
+            segs: 1,
+            union: true,
+            batch: false,
+            window: [0, 0, 13, 8],
+        }),
+        Err(FfiError::InvalidDimensions {
+            width: 13,
+            height: 8
+        })
+    );
+    // Push outer then nested inner offset layer (`16x16` target at root `[40, 30]`).
+    exec.push_layer(0).expect("push outer");
+    exec.push_layer(1).expect("push inner");
+    exec.draw_stroke(StrokeDraw {
+        prim: 1,
+        end_prim: 2,
+        target: 1,
+        segs: 1,
+        union: false,
+        batch: false,
+        window: [0; 4],
+    })
+    .expect("nested direct stroke");
+    exec.draw_stroke(StrokeDraw {
+        prim: 1,
+        end_prim: 2,
+        target: 1,
+        segs: 1,
+        union: true,
+        batch: false,
+        window: [42, 32, 47, 39],
+    })
+    .expect("nested 5x7 union stroke");
+    // Exceeding root_extent `[80, 64]` must still be rejected inside the nested layer.
+    assert_eq!(
+        exec.draw_stroke(StrokeDraw {
+            prim: 1,
+            end_prim: 2,
+            target: 1,
+            segs: 1,
+            union: true,
+            batch: false,
+            window: [75, 32, 81, 39],
+        }),
+        Err(FfiError::InvalidDimensions { width: 6, height: 7 })
+    );
+    exec.pop_layer(1).expect("pop inner");
+    exec.pop_layer(0).expect("pop outer");
+    exec.end_render_pass().expect("end");
+
+    let log = mock.log.borrow().clone();
+    let expected_root_cov = format!(
+        "cb_raw {},{},0,1,0,0,0,0",
+        8.0f32.to_bits(),
+        8.0f32.to_bits()
+    );
+    let expected_root_comp = format!(
+        "cb_raw {},{},0,{},0,0,0,0",
+        80.0f32.to_bits(),
+        64.0f32.to_bits(),
+        2u32 | 0x8000_0000u32
+    );
+    let expected_nested_direct = format!(
+        "cb_raw {},{},1,0,40,30,0,0",
+        16.0f32.to_bits(),
+        16.0f32.to_bits()
+    );
+    let expected_nested_cov = format!(
+        "cb_raw {},{},1,1,0,0,42,32",
+        5.0f32.to_bits(),
+        7.0f32.to_bits()
+    );
+    let expected_nested_comp = format!(
+        "cb_raw {},{},1,2,40,30,42,32",
+        16.0f32.to_bits(),
+        16.0f32.to_bits()
+    );
+    assert!(log.contains(&expected_root_cov), "missing root cov: {log:?}");
+    assert!(log.contains(&expected_root_comp), "missing root comp (with LDR bit): {log:?}");
+    assert!(log.contains(&expected_nested_direct), "missing nested direct: {log:?}");
+    assert!(log.contains(&expected_nested_cov), "missing nested cov: {log:?}");
+    assert!(log.contains(&expected_nested_comp), "missing nested comp (LDR cleared): {log:?}");
 }

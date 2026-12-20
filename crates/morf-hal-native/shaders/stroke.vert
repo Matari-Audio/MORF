@@ -3,17 +3,19 @@
 // Inspired by zgui `marks_polyline.wgsl` (Apache-2.0, commits b1da38a and 4809ebd).
 //
 // Push constants:
-//   vp       = [target_w, target_h] (or scratch [ww, wh] in mode 1)
-//   prim_idx = index into prims[] of the PrimitiveKind::Stroke primitive
-//   mode     = 0: direct Voronoi paint into target (prim_idx = prim index)
-//              1: MAX-blend coverage into scratch (shifted by -floor(prim.rect.xy))
-//              2: composite scratch coverage into target (1 screen-aligned quad over prim.rect)
-//              3: batched direct Voronoi (prim_idx = vec4 table base of [prim, seg] pairs, 2 per vec4)
+//   vp         = [target_w, target_h] (or scratch [ww, wh] in mode 1)
+//   prim_idx   = index into prims[] of the PrimitiveKind::Stroke primitive
+//   mode       = 0: direct Voronoi paint into target (prim_idx = prim index)
+//                1: MAX-blend coverage into scratch (shifted by -win_origin)
+//                2: composite scratch coverage into target (1 screen-aligned quad over [win_origin, hi])
+//                3: batched direct Voronoi (prim_idx = vec4 table base of [prim, seg] pairs, 2 per vec4)
+//   origin     = active layer origin in root framebuffer pixels (modes 0/2/3; [0, 0] in mode 1)
+//   win_origin = clamped integer union-stroke window origin in root pixels (modes 1/2; [0, 0] in modes 0/3)
 struct Prim { vec4 rect; uvec4 meta; };
 layout(std430, set = 0, binding = 0) readonly buffer Prims { Prim prims[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Styles { vec4 styles[]; };
 layout(std430, set = 0, binding = 6) readonly buffer Records { vec4 records[]; };
-layout(push_constant) uniform Push { vec2 vp; uint prim_idx; uint mode; };
+layout(push_constant) uniform Push { vec2 vp; uint prim_idx; uint mode; uvec2 origin; uvec2 win_origin; };
 
 layout(location = 0) flat out vec4 v_ab;      // (a.xy, b.xy)
 layout(location = 1) flat out vec4 v_r_cuta;  // (ra, rb, cut_a.xy)
@@ -131,9 +133,9 @@ void main() {
 
     vec2 corner = vec2(float((26u >> v) & 1u), float((52u >> v) & 1u));
     if (mode == 2u) {
-        vec2 lo = floor(prim.rect.xy);
+        vec2 lo = vec2(win_origin);
         vec2 hi = ceil(prim.rect.xy + prim.rect.zw);
-        vec2 px = mix(lo, hi, corner);
+        vec2 px = mix(lo, hi, corner) - vec2(origin);
         v_m01 = vec4(lo, 0.0, 0.0);
         gl_Position = vec4(px * 2.0 / vp - 1.0, 0.0, 1.0);
         return;
@@ -236,7 +238,7 @@ void main() {
         v_lo = min(v_lo, tv - 1.0); v_hi = max(v_hi, tv + 1.0);
     }
     vec2 px = a + dir * mix(u_lo, u_hi, corner.x) + nrm * mix(v_lo, v_hi, corner.y);
-    vec2 out_px = mode == 1u ? (px - floor(prim.rect.xy)) : px;
+    vec2 out_px = px - (mode == 1u ? vec2(win_origin) : vec2(origin));
     gl_Position = vec4(out_px * 2.0 / vp - 1.0, 0.0, 1.0);
 
     v_ab = vec4(a, b);
@@ -244,7 +246,7 @@ void main() {
     v_w_cutb = vec4(weight, has_miter_a ? 1.0 : 0.0, cut_b);
     v_m01 = vec4(p0r.xy, qa);
     v_m23 = vec4(qt, qb);
-    if (mode == 1u) v_clip = vec4(floor(prim.rect.xy), 0.0, 0.0);
+    if (mode == 1u) v_clip = vec4(vec2(win_origin), 0.0, 0.0);
 
     if (mode == 0u || mode == 3u) {
         vec4 bbs[2] = vec4[2](vec4(1e30, 1e30, -1e30, -1e30), vec4(1e30, 1e30, -1e30, -1e30));
