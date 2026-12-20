@@ -467,6 +467,84 @@ pub(super) fn x11_backdrop_cap(has_argb: bool, has_kde_blur: bool) -> crate::Bac
     }
 }
 
+/// Whether a new X11 window should request a 32-bit ARGB visual.
+///
+/// Only top-level windows (`parent == 0`) that explicitly request a translucent/frosted backdrop
+/// (`argb32`) while a compositor is running (`has_cm`) should opt into a 32-bit ARGB visual.
+/// Opaque top-level windows must stay on the screen's default visual so compositors such as
+/// Mutter / GNOME / NVIDIA do not treat opaque surfaces as transparent.
+#[inline]
+const fn x11_want_argb32(parent: c_ulong, argb32: bool, has_cm: bool) -> bool {
+    parent == 0 && argb32 && has_cm
+}
+
+const XEMBED_WINDOW_ACTIVATE: c_long = 1;
+const XEMBED_WINDOW_DEACTIVATE: c_long = 2;
+const XEMBED_FOCUS_IN: c_long = 4;
+const XEMBED_FOCUS_OUT: c_long = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum X11ClientMessageAction {
+    CloseRequested,
+    TakeFocus { timestamp: u32 },
+    FocusChanged { focused: bool, timestamp: u32 },
+    Ignore,
+}
+
+fn classify_x11_client_message(
+    format: c_int,
+    message_type: c_ulong,
+    data: &[c_long; 5],
+    atom_wm_protocols: c_ulong,
+    atom_wm_delete: c_ulong,
+    atom_wm_take_focus: c_ulong,
+    atom_xembed: c_ulong,
+) -> X11ClientMessageAction {
+    if format != 32 {
+        return X11ClientMessageAction::Ignore;
+    }
+    if atom_wm_protocols != 0 && message_type == atom_wm_protocols {
+        let protocol = data[0] as c_ulong;
+        if atom_wm_delete != 0 && protocol == atom_wm_delete {
+            return X11ClientMessageAction::CloseRequested;
+        }
+        if atom_wm_take_focus != 0 && protocol == atom_wm_take_focus {
+            return X11ClientMessageAction::TakeFocus {
+                timestamp: data[1] as u32,
+            };
+        }
+    } else if atom_xembed != 0 && message_type == atom_xembed {
+        let timestamp = data[0] as u32;
+        match data[1] {
+            // Per XEmbed 0.5, only XEMBED_FOCUS_IN grants keyboard focus to the embedded
+            // client; XEMBED_WINDOW_ACTIVATE merely signals top-level activation and must not
+            // emit FocusChanged(true) (which would steal focus from host widgets).
+            XEMBED_FOCUS_IN => {
+                return X11ClientMessageAction::FocusChanged {
+                    focused: true,
+                    timestamp,
+                };
+            }
+            XEMBED_WINDOW_DEACTIVATE | XEMBED_FOCUS_OUT => {
+                return X11ClientMessageAction::FocusChanged {
+                    focused: false,
+                    timestamp,
+                };
+            }
+            XEMBED_WINDOW_ACTIVATE => {}
+            _ => {}
+        }
+    }
+    X11ClientMessageAction::Ignore
+}
+
+type XErrorHandler = Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>;
+static X11_FALLBACK_ERR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+unsafe extern "C" fn x11_ignore_error(_dpy: Ptr, _err: Ptr) -> c_int {
+    0
+}
+
 fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
     let lib = unsafe { dlopen(c"libXrandr.so.2".as_ptr(), 1) };
     if lib.is_null() {
@@ -1486,6 +1564,8 @@ pub(super) struct X11Window {
     atom_net_wm_name: c_ulong,
     atom_wm_protocols: c_ulong,
     atom_wm_delete: c_ulong,
+    atom_wm_take_focus: c_ulong,
+    atom_xembed: c_ulong,
     atom_strut_partial: c_ulong,
     atom_strut: c_ulong,
     dock_options: Option<crate::shell::DockOptions>,
@@ -1569,6 +1649,8 @@ pub(super) struct X11Window {
     set_wm_normal_hints: Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints)>,
     get_wm_normal_hints:
         Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int>,
+    set_input_focus: Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int>,
+    set_error_handler: Option<unsafe extern "C" fn(XErrorHandler) -> XErrorHandler>,
     sync: Option<unsafe extern "C" fn(Ptr, c_int) -> c_int>,
     set_sel_owner: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong) -> c_int>,
     get_sel_owner: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong>,
@@ -2021,6 +2103,16 @@ impl X11Window {
             "XGetWMNormalHints",
             unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int
         );
+        let set_input_focus = opt_sym!(
+            lib,
+            "XSetInputFocus",
+            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int
+        );
+        let set_error_handler = opt_sym!(
+            lib,
+            "XSetErrorHandler",
+            unsafe extern "C" fn(XErrorHandler) -> XErrorHandler
+        );
         let sync = opt_sym!(lib, "XSync", unsafe extern "C" fn(Ptr, c_int) -> c_int);
         let intern_atom = opt_sym!(
             lib,
@@ -2159,11 +2251,22 @@ impl X11Window {
             intern(b"MORF_CLIPBOARD\0"),
             intern(b"RESOURCE_MANAGER\0"),
         );
-        let (atom_workarea, atom_net_wm_name, atom_wm_protocols, atom_wm_delete) = (
+        let (
+            atom_workarea,
+            atom_net_wm_name,
+            atom_wm_protocols,
+            atom_wm_delete,
+            atom_wm_take_focus,
+            atom_xembed,
+            atom_xembed_info,
+        ) = (
             intern(b"_NET_WORKAREA\0"),
             intern(b"_NET_WM_NAME\0"),
             intern(b"WM_PROTOCOLS\0"),
             intern(b"WM_DELETE_WINDOW\0"),
+            intern(b"WM_TAKE_FOCUS\0"),
+            intern(b"_XEMBED\0"),
+            intern(b"_XEMBED_INFO\0"),
         );
         let (atom_strut_partial, atom_strut) = (
             intern(b"_NET_WM_STRUT_PARTIAL\0"),
@@ -2265,7 +2368,7 @@ impl X11Window {
         let cm_atom = intern(cm_name.as_bytes());
         let has_cm =
             cm_atom != 0 && get_sel_owner.is_some_and(|gso| unsafe { gso(dpy, cm_atom) } != 0);
-        let want_argb32 = parent == 0 && (argb32 || has_cm);
+        let want_argb32 = x11_want_argb32(parent, argb32, has_cm);
         let win = if want_argb32
             && let (Some(cw), Some(mv), Some(cc)) = (create_window, match_visual, create_cmap)
         {
@@ -2329,19 +2432,52 @@ impl X11Window {
         }
         if parent == 0
             && atom_wm_protocols != 0
-            && atom_wm_delete != 0
             && let Some(cp) = change_prop
         {
+            let mut protocols = [0 as c_ulong; 2];
+            let mut count = 0usize;
+            if atom_wm_delete != 0 {
+                protocols[count] = atom_wm_delete;
+                count += 1;
+            }
+            if atom_wm_take_focus != 0 {
+                protocols[count] = atom_wm_take_focus;
+                count += 1;
+            }
+            if count > 0 {
+                // SAFETY: `dpy` and `win` are valid X11 handles; `protocols[..count]` holds `count`
+                // format-32 `c_ulong` atoms as required by Xlib's LP64 `XChangeProperty` ABI.
+                unsafe {
+                    cp(
+                        dpy,
+                        win,
+                        atom_wm_protocols,
+                        if atom_atom != 0 { atom_atom } else { 4 },
+                        32,
+                        0,
+                        protocols.as_ptr().cast(),
+                        count as c_int,
+                    )
+                };
+            }
+        }
+        if parent != 0
+            && atom_xembed_info != 0
+            && let Some(cp) = change_prop
+        {
+            // XEmbed v0 with XEMBED_MAPPED (1 << 0) so XEmbed-capable hosts deliver focus/activation.
+            let info: [c_ulong; 2] = [0, 1];
+            // SAFETY: `dpy` and `win` are valid X11 handles; `info` holds 2 format-32 `c_ulong` values.
             unsafe {
                 cp(
                     dpy,
                     win,
-                    atom_wm_protocols,
-                    if atom_atom != 0 { atom_atom } else { 4 },
+                    atom_xembed_info,
+                    atom_xembed_info,
                     32,
                     0,
-                    (&atom_wm_delete as *const c_ulong).cast(),
-                    1,
+                    info.as_ptr().cast(),
+                    2,
                 )
             };
         }
@@ -2512,6 +2648,8 @@ impl X11Window {
             atom_net_wm_name,
             atom_wm_protocols,
             atom_wm_delete,
+            atom_wm_take_focus,
+            atom_xembed,
             atom_strut_partial,
             atom_strut,
             dock_options,
@@ -2566,6 +2704,8 @@ impl X11Window {
             va_create_nested_list,
             set_wm_normal_hints,
             get_wm_normal_hints,
+            set_input_focus,
+            set_error_handler,
             sync,
             set_sel_owner,
             get_sel_owner,
@@ -3460,10 +3600,44 @@ impl X11Window {
         unsafe { (self.flush)(self.dpy) };
         let _ = xcb.send_event_checked(true, self.parent as u32, mask, &wire);
     }
-    pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
-        let Some(xcb) = self.xcb.as_ref() else {
+    fn set_input_focus_window(&self, target: c_ulong, timestamp: u32) {
+        const REVERT_TO_PARENT: u8 = 2;
+        if let Some(xcb) = self.xcb.as_ref() {
+            // SAFETY: `self.dpy` is a live X11 display handle; flush pending Xlib requests before XCB.
+            unsafe { (self.flush)(self.dpy) };
+            let _ = xcb.set_input_focus_checked(REVERT_TO_PARENT, target as u32, timestamp);
+            return;
+        }
+        // Fallback when `libX11-xcb.so.1` is unavailable: only permitted on standalone top-level
+        // windows (`self.parent == 0`) where we own the process — never swap the process-global
+        // Xlib error handler inside an embedded host process where other UI toolkits run threads.
+        // Require `XSync` so all async errors are drained before restoring `prev`.
+        if self.parent != 0 {
+            return;
+        }
+        let (Some(f), Some(seh), Some(xsync)) =
+            (self.set_input_focus, self.set_error_handler, self.sync)
+        else {
             return;
         };
+        let _guard = X11_FALLBACK_ERR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized by `X11_FALLBACK_ERR_LOCK`; `prev` is restored after `XSync`.
+        let prev = unsafe { seh(Some(x11_ignore_error)) };
+        // SAFETY: `self.dpy` is live; `XSync` drains any `BadMatch`/`BadWindow` before restore.
+        unsafe {
+            f(
+                self.dpy,
+                target,
+                c_int::from(REVERT_TO_PARENT),
+                c_ulong::from(timestamp),
+            );
+            xsync(self.dpy, 0);
+            seh(prev);
+        }
+    }
+    pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
         let target = if focused {
             self.win
         } else if self.parent != 0 {
@@ -3471,8 +3645,7 @@ impl X11Window {
         } else {
             return;
         };
-        unsafe { (self.flush)(self.dpy) };
-        let _ = xcb.set_input_focus_checked(2, target as u32, 0);
+        self.set_input_focus_window(target, 0);
     }
     pub(super) fn start_outbound_drag(
         &mut self,
@@ -4058,12 +4231,60 @@ impl X11Window {
                 }),
                 33 => {
                     let cm = unsafe { &*(&ev as *const XEventBuf).cast::<XClientMessageEvent>() };
-                    if !self.handle_xdnd(cm)
-                        && self.atom_wm_delete != 0
-                        && cm.data[0] as c_ulong == self.atom_wm_delete
-                        && cm.message_type == self.atom_wm_protocols
-                    {
-                        self.queued.push(NativeEvent::CloseRequested);
+                    if !self.handle_xdnd(cm) {
+                        match classify_x11_client_message(
+                            cm.format,
+                            cm.message_type,
+                            &cm.data,
+                            self.atom_wm_protocols,
+                            self.atom_wm_delete,
+                            self.atom_wm_take_focus,
+                            self.atom_xembed,
+                        ) {
+                            X11ClientMessageAction::CloseRequested => {
+                                self.queued.push(NativeEvent::CloseRequested);
+                            }
+                            X11ClientMessageAction::TakeFocus { timestamp } => {
+                                if timestamp != 0 {
+                                    self.last_input_time = timestamp;
+                                }
+                                self.set_input_focus_window(self.win, timestamp);
+                                if !self.xic.is_null()
+                                    && let Some(f) = self.set_ic_focus
+                                {
+                                    // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
+                                    unsafe { f(self.xic) };
+                                }
+                            }
+                            X11ClientMessageAction::FocusChanged { focused, timestamp } => {
+                                if timestamp != 0 {
+                                    self.last_input_time = timestamp;
+                                }
+                                if focused {
+                                    if !self.xic.is_null()
+                                        && let Some(f) = self.set_ic_focus
+                                    {
+                                        // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
+                                        unsafe { f(self.xic) };
+                                    }
+                                    self.queued.push(NativeEvent::FocusChanged(true));
+                                } else {
+                                    if !self.xic.is_null()
+                                        && let Some(f) = self.unset_ic_focus
+                                    {
+                                        // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
+                                        unsafe { f(self.xic) };
+                                    }
+                                    if !self.ime_state.is_null() {
+                                        // SAFETY: `self.ime_state` is owned by `self` and accessed on the UI thread.
+                                        unsafe { &mut *self.ime_state }.clear();
+                                        self.flush_ime_state_into_queued();
+                                    }
+                                    self.queued.push(NativeEvent::FocusChanged(false));
+                                }
+                            }
+                            X11ClientMessageAction::Ignore => {}
+                        }
                     }
                 }
                 _ => {}
@@ -4929,6 +5150,169 @@ mod tests {
             xcb.get_property_u32_vec(bogus_win, 4, 4, 16).is_none(),
             "checked GetProperty on nonexistent window must return None instead of crashing"
         );
+        win.destroy();
+    }
+
+    #[test]
+    fn x11_want_argb32_never_forces_32bit_visual_on_opaque_windows() {
+        // Opaque top-level window MUST stay on the screen default visual even with a compositor.
+        assert!(!x11_want_argb32(0, false, false));
+        assert!(!x11_want_argb32(0, false, true));
+        // Embedded child windows (parent != 0) never request top-level ARGB32 visuals.
+        assert!(!x11_want_argb32(42, false, false));
+        assert!(!x11_want_argb32(42, false, true));
+        assert!(!x11_want_argb32(42, true, false));
+        assert!(!x11_want_argb32(42, true, true));
+        // Translucent top-level window requests ARGB32 only when a compositor is active.
+        assert!(!x11_want_argb32(0, true, false));
+        assert!(x11_want_argb32(0, true, true));
+    }
+
+    #[test]
+    fn x11_client_message_classifies_wm_delete_wm_take_focus_and_xembed() {
+        const WM_PROTOCOLS: c_ulong = 100;
+        const WM_DELETE: c_ulong = 101;
+        const WM_TAKE_FOCUS: c_ulong = 102;
+        const XEMBED: c_ulong = 200;
+
+        assert_eq!(
+            classify_x11_client_message(
+                32,
+                WM_PROTOCOLS,
+                &[WM_DELETE as c_long, 0, 0, 0, 0],
+                WM_PROTOCOLS,
+                WM_DELETE,
+                WM_TAKE_FOCUS,
+                XEMBED,
+            ),
+            X11ClientMessageAction::CloseRequested
+        );
+        assert_eq!(
+            classify_x11_client_message(
+                32,
+                WM_PROTOCOLS,
+                &[WM_TAKE_FOCUS as c_long, 0x1234_5678, 0, 0, 0],
+                WM_PROTOCOLS,
+                WM_DELETE,
+                WM_TAKE_FOCUS,
+                XEMBED,
+            ),
+            X11ClientMessageAction::TakeFocus {
+                timestamp: 0x1234_5678,
+            }
+        );
+        assert_eq!(
+            classify_x11_client_message(
+                32,
+                XEMBED,
+                &[9001, XEMBED_FOCUS_IN, 0, 0, 0],
+                WM_PROTOCOLS,
+                WM_DELETE,
+                WM_TAKE_FOCUS,
+                XEMBED,
+            ),
+            X11ClientMessageAction::FocusChanged {
+                focused: true,
+                timestamp: 9001,
+            }
+        );
+        // XEMBED_WINDOW_ACTIVATE must NOT emit FocusChanged(true) (host top-level activation
+        // does not grant keyboard focus to the embedded client).
+        assert_eq!(
+            classify_x11_client_message(
+                32,
+                XEMBED,
+                &[9001, XEMBED_WINDOW_ACTIVATE, 0, 0, 0],
+                WM_PROTOCOLS,
+                WM_DELETE,
+                WM_TAKE_FOCUS,
+                XEMBED,
+            ),
+            X11ClientMessageAction::Ignore
+        );
+        for opcode in [XEMBED_WINDOW_DEACTIVATE, XEMBED_FOCUS_OUT] {
+            assert_eq!(
+                classify_x11_client_message(
+                    32,
+                    XEMBED,
+                    &[9002, opcode, 0, 0, 0],
+                    WM_PROTOCOLS,
+                    WM_DELETE,
+                    WM_TAKE_FOCUS,
+                    XEMBED,
+                ),
+                X11ClientMessageAction::FocusChanged {
+                    focused: false,
+                    timestamp: 9002,
+                }
+            );
+        }
+        // Non-32-bit ClientMessage format, unknown XEmbed opcode, and zero atoms are ignored.
+        assert_eq!(
+            classify_x11_client_message(
+                8,
+                WM_PROTOCOLS,
+                &[WM_DELETE as c_long, 0, 0, 0, 0],
+                WM_PROTOCOLS,
+                WM_DELETE,
+                WM_TAKE_FOCUS,
+                XEMBED,
+            ),
+            X11ClientMessageAction::Ignore
+        );
+        assert_eq!(
+            classify_x11_client_message(
+                16,
+                XEMBED,
+                &[9001, XEMBED_FOCUS_IN, 0, 0, 0],
+                WM_PROTOCOLS,
+                WM_DELETE,
+                WM_TAKE_FOCUS,
+                XEMBED,
+            ),
+            X11ClientMessageAction::Ignore
+        );
+        assert_eq!(
+            classify_x11_client_message(
+                32,
+                XEMBED,
+                &[0, 99, 0, 0, 0],
+                WM_PROTOCOLS,
+                WM_DELETE,
+                WM_TAKE_FOCUS,
+                XEMBED,
+            ),
+            X11ClientMessageAction::Ignore
+        );
+        assert_eq!(
+            classify_x11_client_message(32, 0, &[0; 5], 0, 0, 0, 0),
+            X11ClientMessageAction::Ignore
+        );
+    }
+
+    #[test]
+    fn x11_xlib_focus_fallback_handles_missing_xcb_without_crashing() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let Ok(mut win) =
+            X11Window::open_with_options(0, 64, 64, &super::super::WindowOpenOptions::default())
+        else {
+            return;
+        };
+        assert_ne!(
+            win.atom_wm_take_focus, 0,
+            "WM_TAKE_FOCUS atom must be interned on live X11 display"
+        );
+        assert_ne!(
+            win.atom_xembed, 0,
+            "_XEMBED atom must be interned on live X11 display"
+        );
+        // Simulate missing libX11-xcb.so.1 and exercise the Xlib XSetInputFocus fallback
+        // on both the live window and a bogus XID (must trap BadWindow without aborting).
+        win.xcb = None;
+        win.set_keyboard_focus(true);
+        win.set_input_focus_window(0x07FF_FFFE, 0);
         win.destroy();
     }
 }

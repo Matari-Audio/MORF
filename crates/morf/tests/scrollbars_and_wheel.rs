@@ -835,3 +835,192 @@ fn hover_only_on_target_change_skips_intra_widget_moves_but_wakes_on_enter_leave
     let f = driver.advance(0.016).expect("leaving button must wake");
     assert_eq!(f.cursor, Cursor::Default);
 }
+
+#[test]
+fn plain_vertical_wheel_scrolls_horizontal_only_strip_even_over_child_controls() {
+    let mut ui = Ui::default();
+    let vp = Size::new(200.0, 80.0);
+    let build = || {
+        let cards: Vec<El> = (0..10)
+            .map(|i| {
+                col([block(40.0, 30.0).id(format!("knob-{i}")).focusable()])
+                    .w(60.0)
+                    .h(80.0)
+                    .id(format!("card-{i}"))
+            })
+            .collect();
+        row(cards).w(200.0).h(80.0).scroll().id("hstrip")
+    };
+
+    ui.begin_frame(Input::default(), vp, 0.016);
+    let _ = ui.end_frame(build());
+
+    // Hovering a child knob inside the horizontal strip: exact `hovered("hstrip")` is false,
+    // while `hovered_within("hstrip")` and `wheel_in("hstrip")` match, and plain vertical wheel
+    // (no Shift) automatically scrolls the horizontal-only strip.
+    let gen0 = ui.scroll_gen();
+    ui.begin_frame(wheel_at(20.0, 15.0, 0.0, -40.0, Mods::default()), vp, 0.016);
+    assert!(ui.hovered("knob-0"));
+    assert!(!ui.hovered("hstrip"));
+    assert!(ui.hovered_within("hstrip"));
+    assert_eq!(ui.wheel_in("hstrip"), Vec2::new(0.0, -40.0));
+    assert_eq!(ui.scroll_x("hstrip"), 0.0);
+    assert_eq!(
+        ui.scroll_gen(),
+        gen0,
+        "no-op vertical wheel at left boundary must not bump scroll_gen"
+    );
+    let _ = ui.end_frame(build());
+
+    // Plain vertical wheel DOWN (+60) over child knob scrolls horizontally to +60.
+    ui.begin_frame(wheel_at(20.0, 15.0, 0.0, 60.0, Mods::default()), vp, 0.016);
+    assert!(ui.hovered("knob-0"));
+    assert!(ui.hovered_within("hstrip"));
+    assert_eq!(ui.wheel_in("hstrip"), Vec2::new(0.0, 60.0));
+    assert!((ui.scroll_x("hstrip") - 60.0).abs() < 0.01);
+    let _ = ui.end_frame(build());
+
+    // Plain vertical wheel UP (-20) scrolls back to 40.
+    ui.begin_frame(wheel_at(80.0, 15.0, 0.0, -20.0, Mods::default()), vp, 0.016);
+    assert!((ui.scroll_x("hstrip") - 40.0).abs() < 0.01);
+    let _ = ui.end_frame(build());
+
+    // Explicit Shift+wheel (+30) still scrolls horizontally cleanly (40 -> 70).
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    ui.begin_frame(wheel_at(80.0, 15.0, 0.0, 30.0, shift), vp, 0.016);
+    assert!((ui.scroll_x("hstrip") - 70.0).abs() < 0.01);
+    let _ = ui.end_frame(build());
+
+    // Native trackpad 2D diagonal wheel (dx = +25, dy = +50) must apply ONLY dx (+25),
+    // never adding dy onto dx (70 -> 95).
+    ui.begin_frame(wheel_at(80.0, 15.0, 25.0, 50.0, Mods::default()), vp, 0.016);
+    assert!((ui.scroll_x("hstrip") - 95.0).abs() < 0.01);
+    let _ = ui.end_frame(build());
+}
+
+#[test]
+fn nested_vertical_inside_horizontal_keeps_vertical_wheel_before_horizontal_fallback() {
+    let mut ui = Ui::default();
+    let vp = Size::new(200.0, 100.0);
+    let build = || {
+        // Inner vertical scroll: viewport 100, content 180 -> max_y = 80.
+        let inner_v = col((0..6).map(|i| block(100.0, 30.0).id(format!("vitem-{i}"))))
+            .w(100.0)
+            .h(100.0)
+            .scroll()
+            .id("inner-v");
+        // Outer horizontal-only strip: viewport 200, content 460 -> max_x = 260, max_y = 0.
+        row([
+            inner_v,
+            block(120.0, 100.0).id("slot-1"),
+            block(120.0, 100.0).id("slot-2"),
+            block(120.0, 100.0).id("slot-3"),
+        ])
+        .w(200.0)
+        .h(100.0)
+        .scroll()
+        .id("outer-h")
+    };
+
+    ui.begin_frame(Input::default(), vp, 0.016);
+    let _ = ui.end_frame(build());
+
+    // 0. Overscrolling UP at top boundary (scroll_y == 0) of inner-v must NOT yank outer-h.
+    let gen_before = ui.scroll_gen();
+    ui.begin_frame(wheel_at(50.0, 50.0, 0.0, -40.0, Mods::default()), vp, 0.016);
+    assert_eq!(ui.scroll_y("inner-v"), 0.0);
+    assert_eq!(ui.scroll_x("outer-h"), 0.0);
+    assert_eq!(ui.scroll_gen(), gen_before);
+    let _ = ui.end_frame(build());
+
+    // 1. Over inner vertical list, plain vertical wheel (+50) scrolls inner-v ONLY.
+    ui.begin_frame(wheel_at(50.0, 50.0, 0.0, 50.0, Mods::default()), vp, 0.016);
+    assert!((ui.scroll_y("inner-v") - 50.0).abs() < 0.01);
+    assert_eq!(ui.scroll_x("outer-h"), 0.0);
+    let _ = ui.end_frame(build());
+
+    // 2. Partial consumption (+60 when only 30 remains in inner-v): inner-v clamps at 80 and
+    //    outer-h must NOT snap sideways on the same tick that hit vertical bottom.
+    ui.begin_frame(wheel_at(50.0, 50.0, 0.0, 60.0, Mods::default()), vp, 0.016);
+    assert!((ui.scroll_y("inner-v") - 80.0).abs() < 0.01);
+    assert_eq!(ui.scroll_x("outer-h"), 0.0);
+    let _ = ui.end_frame(build());
+
+    // 3. Subsequent vertical overscroll (+40) at bottom of inner-v must STILL keep outer-h at 0.0
+    //    (overscrolling an inner vertical list never hijacks an outer horizontal strip sideways).
+    let gen_at_bottom = ui.scroll_gen();
+    ui.begin_frame(wheel_at(50.0, 50.0, 0.0, 40.0, Mods::default()), vp, 0.016);
+    assert!((ui.scroll_y("inner-v") - 80.0).abs() < 0.01);
+    assert_eq!(ui.scroll_x("outer-h"), 0.0);
+    assert_eq!(ui.scroll_gen(), gen_at_bottom);
+    let _ = ui.end_frame(build());
+
+    // 4. Over a non-vertically-scrollable sibling slot inside outer-h (outside inner-v),
+    //    plain vertical wheel directly scrolls outer-h horizontally.
+    ui.begin_frame(wheel_at(150.0, 50.0, 0.0, 35.0, Mods::default()), vp, 0.016);
+    assert!((ui.scroll_x("outer-h") - 35.0).abs() < 0.01);
+    let _ = ui.end_frame(build());
+}
+
+#[test]
+fn subtree_hovered_within_and_wheel_in_handle_children_scrollbars_siblings_and_overlays() {
+    let mut ui = Ui::default();
+    let vp = Size::new(240.0, 120.0);
+    let build = |show_overlay: bool| {
+        let dock = row((0..6).map(|i| block(80.0, 80.0).id(format!("dock-card-{i}")).focusable()))
+            .w(200.0)
+            .h(80.0)
+            .scroll()
+            .id("dock");
+        // Sibling badge painted on top of right edge of dock (x = 160..220, y = 0..40).
+        let sibling = row([
+            block(160.0, 1.0).pass_through(),
+            block(60.0, 40.0).id("sibling-top"),
+        ])
+        .pass_through();
+        let mut layers = vec![dock, sibling];
+        if show_overlay {
+            layers.push(block(100.0, 100.0).id("popup-ov").overlay_at(0.0, 0.0));
+        }
+        stack(layers).w(240.0).h(120.0)
+    };
+
+    ui.begin_frame(Input::default(), vp, 0.016);
+    let _ = ui.end_frame(build(false));
+
+    // Over child card inside dock: hovered_within("dock") and wheel_in("dock") succeed.
+    ui.begin_frame(wheel_at(40.0, 30.0, 0.0, 20.0, Mods::default()), vp, 0.016);
+    assert!(ui.hovered("dock-card-0"));
+    assert!(!ui.hovered("dock"));
+    assert!(ui.hovered_within("dock"));
+    assert_eq!(ui.wheel_in("dock"), Vec2::new(0.0, 20.0));
+    let _ = ui.end_frame(build(false));
+
+    // Over dock's horizontal scrollbar gutter (y = 76 inside 0..80): still within dock.
+    ui.begin_frame(wheel_at(40.0, 76.0, 0.0, 15.0, Mods::default()), vp, 0.016);
+    assert!(!ui.hovered("dock"));
+    assert!(ui.hovered_within("dock"));
+    assert_eq!(ui.wheel_in("dock"), Vec2::new(0.0, 15.0));
+    let _ = ui.end_frame(build(false));
+
+    // Over foreground sibling occluding dock: NOT within dock.
+    ui.begin_frame(wheel_at(180.0, 20.0, 0.0, 12.0, Mods::default()), vp, 0.016);
+    assert!(ui.hovered("sibling-top"));
+    assert!(!ui.hovered_within("dock"));
+    assert_eq!(ui.wheel_in("dock"), Vec2::ZERO);
+    let _ = ui.end_frame(build(false));
+
+    // With overlay covering dock: NOT within dock, and plain vertical wheel does not scroll dock.
+    ui.begin_frame(Input::default(), vp, 0.016);
+    let _ = ui.end_frame(build(true));
+    let x_before = ui.scroll_x("dock");
+    ui.begin_frame(wheel_at(40.0, 30.0, 0.0, 30.0, Mods::default()), vp, 0.016);
+    assert!(ui.hovered("popup-ov"));
+    assert!(!ui.hovered_within("dock"));
+    assert_eq!(ui.wheel_in("dock"), Vec2::ZERO);
+    assert_eq!(ui.scroll_x("dock"), x_before);
+    let _ = ui.end_frame(build(true));
+}

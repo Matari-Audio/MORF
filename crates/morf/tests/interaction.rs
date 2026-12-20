@@ -1054,3 +1054,141 @@ fn nudged_content_clips_to_its_parent_and_damages_old_and_new() {
         "damage {dmg:?} covers old {inner0:?} and new {inner1:?}"
     );
 }
+
+#[test]
+fn double_click_uses_ergonomic_default_thresholds_and_supports_configuration() {
+    let mut ui = Ui::default();
+    assert!(
+        (ui.double_click_max_secs() - morf::DEFAULT_DOUBLE_CLICK_MAX_SECS).abs() < 1e-9
+            && ui.double_click_max_secs() >= 0.45,
+        "default double-click window should match desktop ergonomics (got {}s)",
+        ui.double_click_max_secs()
+    );
+    assert!(
+        (ui.double_click_max_px() - morf::DEFAULT_DOUBLE_CLICK_MAX_PX).abs() < 1e-6
+            && ui.double_click_max_px() >= 6.0,
+        "default double-click spatial tolerance should be >= 6px (got {}px)",
+        ui.double_click_max_px()
+    );
+    settle(&mut ui);
+    let a = center(&ui, "a");
+
+    // 450ms apart and 7px travel: must register under the default 500ms / 8px thresholds.
+    step(&mut ui, press(a, Button::Primary), 1.0);
+    assert!(!ui.double_click("a"));
+    step(&mut ui, release(a, Button::Primary), 0.20);
+    step(
+        &mut ui,
+        press(Vec2::new(a.x + 7.0, a.y), Button::Primary),
+        0.25,
+    );
+    assert!(
+        ui.double_click("a"),
+        "450ms / 7px second press should count as double-click with desktop defaults"
+    );
+
+    // Beyond 500ms (550ms) must NOT double-click.
+    step(&mut ui, release(a, Button::Primary), 0.10);
+    step(&mut ui, press(a, Button::Primary), 1.0);
+    step(&mut ui, release(a, Button::Primary), 0.25);
+    step(&mut ui, press(a, Button::Primary), 0.30);
+    assert!(
+        !ui.double_click("a"),
+        "550ms second press exceeds default 500ms threshold"
+    );
+
+    // Beyond 8px (9.5px) must NOT double-click even when fast.
+    step(&mut ui, release(a, Button::Primary), 0.02);
+    step(&mut ui, press(a, Button::Primary), 1.0);
+    step(&mut ui, release(a, Button::Primary), 0.02);
+    step(
+        &mut ui,
+        press(Vec2::new(a.x + 9.5, a.y), Button::Primary),
+        0.02,
+    );
+    assert!(
+        !ui.double_click("a"),
+        "9.5px travel exceeds default 8px threshold"
+    );
+
+    // Custom thresholds tighten both timing and distance.
+    ui.set_double_click_thresholds(0.20, 4.0);
+    assert_eq!(ui.double_click_max_secs(), 0.20);
+    assert_eq!(ui.double_click_max_px(), 4.0);
+    step(&mut ui, release(a, Button::Primary), 0.01);
+    step(&mut ui, press(a, Button::Primary), 1.0);
+    step(&mut ui, release(a, Button::Primary), 0.12);
+    step(&mut ui, press(a, Button::Primary), 0.13);
+    assert!(
+        !ui.double_click("a"),
+        "250ms exceeds custom 200ms threshold"
+    );
+    step(&mut ui, release(a, Button::Primary), 0.05);
+    step(
+        &mut ui,
+        press(Vec2::new(a.x + 3.0, a.y), Button::Primary),
+        0.05,
+    );
+    assert!(
+        ui.double_click("a"),
+        "100ms / 3px fits custom 200ms / 4px thresholds"
+    );
+
+    // Negative / NaN / ±INFINITY inputs sanitize cleanly.
+    ui.set_double_click_thresholds(-1.0, f32::NAN);
+    assert_eq!(ui.double_click_max_secs(), 0.0);
+    assert_eq!(ui.double_click_max_px(), morf::DEFAULT_DOUBLE_CLICK_MAX_PX);
+    ui.set_double_click_thresholds(f64::INFINITY, f32::NEG_INFINITY);
+    assert_eq!(
+        ui.double_click_max_secs(),
+        morf::DEFAULT_DOUBLE_CLICK_MAX_SECS
+    );
+    assert_eq!(ui.double_click_max_px(), morf::DEFAULT_DOUBLE_CLICK_MAX_PX);
+    ui.set_double_click_thresholds(f64::NEG_INFINITY, f32::INFINITY);
+    assert_eq!(
+        ui.double_click_max_secs(),
+        morf::DEFAULT_DOUBLE_CLICK_MAX_SECS
+    );
+    assert_eq!(ui.double_click_max_px(), morf::DEFAULT_DOUBLE_CLICK_MAX_PX);
+
+    // Dragging beyond threshold breaks the multi-click chain so a follow-up click is NOT a
+    // double-click even within 500ms at the original press point.
+    step(&mut ui, release(a, Button::Primary), 0.02);
+    step(&mut ui, press(a, Button::Primary), 1.0);
+    step(
+        &mut ui,
+        PointerInput {
+            pos: Some(Vec2::new(a.x, a.y - 30.0)),
+            down: Buttons::default().set(Button::Primary, true),
+            ..PointerInput::default()
+        }
+        .into(),
+        0.02,
+    );
+    step(
+        &mut ui,
+        release(Vec2::new(a.x, a.y - 30.0), Button::Primary),
+        0.02,
+    );
+    step(&mut ui, press(a, Button::Primary), 0.20);
+    assert!(
+        !ui.double_click("a"),
+        "a 30px drag must break any pending double-click chain"
+    );
+
+    // Typing or pressing a key between two clicks breaks the multi-click chain.
+    step(&mut ui, release(a, Button::Primary), 0.02);
+    step(
+        &mut ui,
+        Input {
+            text: "75".into(),
+            ..Input::default()
+        },
+        0.02,
+    );
+    step(&mut ui, press(a, Button::Primary), 0.20);
+    assert!(
+        !ui.double_click("a"),
+        "typing between two clicks must break any pending double-click chain"
+    );
+}

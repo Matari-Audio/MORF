@@ -39,8 +39,12 @@ pub fn map_os_outbound_drag(ev: morf_os::dnd::OutboundDragEvent) -> OutboundDrag
         }),
     }
 }
-const DOUBLE_CLICK_MAX_SECS: f64 = 0.35;
-const DOUBLE_CLICK_MAX_PX: f32 = 6.0;
+/// Default maximum interval (seconds) between two primary presses to register a double-click.
+///
+/// Matches standard desktop OS defaults (500 ms on Windows/macOS/web, covering GTK's 400 ms).
+pub const DEFAULT_DOUBLE_CLICK_MAX_SECS: f64 = 0.50;
+/// Default maximum pointer travel (logical px) between two primary presses to register a double-click.
+pub const DEFAULT_DOUBLE_CLICK_MAX_PX: f32 = 8.0;
 const BLINK_INTERVAL_S: f64 = 0.53;
 const SURFACE_FOCUSABLE: u8 = 1;
 const SURFACE_DISABLED: u8 = 2;
@@ -272,6 +276,8 @@ pub struct Ui {
     clicked_ids: Vec<(Id, Button)>,
     double_clicked_ids: Vec<Id>,
     triple_clicked_ids: Vec<Id>,
+    double_click_max_secs: f64,
+    double_click_max_px: f32,
     caret_blink_epoch_s: f64,
     dismissed_dialogs: Vec<Id>,
     text_buf: String,
@@ -1016,6 +1022,8 @@ impl Ui {
             clicked_ids: Vec::new(),
             double_clicked_ids: Vec::new(),
             triple_clicked_ids: Vec::new(),
+            double_click_max_secs: DEFAULT_DOUBLE_CLICK_MAX_SECS,
+            double_click_max_px: DEFAULT_DOUBLE_CLICK_MAX_PX,
             caret_blink_epoch_s: 0.0,
             dismissed_dialogs: Vec::new(),
             text_buf: String::new(),
@@ -1033,7 +1041,7 @@ impl Ui {
             layout_gen: 0,
             theme_gen: 0,
             scroll_gen: 0,
-            layout_reads: std::cell::RefCell::new(LayoutReads::default(),),
+            layout_reads: std::cell::RefCell::new(LayoutReads::default()),
             stages: FrameStages::default(),
             local_state: FastMap::default(),
             files: None,
@@ -1550,6 +1558,38 @@ impl Ui {
     pub fn triple_clicked(&self, id: impl Into<Id>) -> bool {
         self.triple_clicked_ids.contains(&id.into())
     }
+    /// Maximum interval (seconds) between consecutive primary presses to register a
+    /// [`Ui::double_click`] or [`Ui::triple_clicked`].
+    #[inline]
+    #[must_use]
+    pub const fn double_click_max_secs(&self) -> f64 {
+        self.double_click_max_secs
+    }
+    /// Maximum pointer travel (logical px) between consecutive primary presses to register a
+    /// [`Ui::double_click`] or [`Ui::triple_clicked`].
+    #[inline]
+    #[must_use]
+    pub const fn double_click_max_px(&self) -> f32 {
+        self.double_click_max_px
+    }
+    /// Configures the timing window (seconds) and spatial tolerance (logical px) shared by
+    /// [`Ui::double_click`] and [`Ui::triple_clicked`] detection.
+    ///
+    /// Negative values clamp to `0.0`; non-finite inputs (`NaN`, `±INFINITY`) fall back to the
+    /// defaults ([`DEFAULT_DOUBLE_CLICK_MAX_SECS`] / [`DEFAULT_DOUBLE_CLICK_MAX_PX`]).
+    #[inline]
+    pub fn set_double_click_thresholds(&mut self, max_secs: f64, max_px: f32) {
+        self.double_click_max_secs = if max_secs.is_finite() {
+            max_secs.max(0.0)
+        } else {
+            DEFAULT_DOUBLE_CLICK_MAX_SECS
+        };
+        self.double_click_max_px = if max_px.is_finite() {
+            max_px.max(0.0)
+        } else {
+            DEFAULT_DOUBLE_CLICK_MAX_PX
+        };
+    }
     /// Seconds of frame time the UI has advanced: the sum of the `dt` of the frames that ran.
     #[inline]
     #[must_use]
@@ -1644,6 +1684,33 @@ impl Ui {
             return Vec2::ZERO;
         }
         self.last_wheel
+    }
+
+    /// Whether the pointer is hovering `id`, any descendant nested under `id`, or a scrollbar
+    /// owned by `id` (or a descendant), respecting z-order, clipping, and overlays.
+    #[inline]
+    #[must_use]
+    pub fn hovered_within(&self, id: impl Into<Id>) -> bool {
+        let id = id.into();
+        self.ancestry.within(self.hovered, id)
+            || self
+                .hovered_scrollbar
+                .is_some_and(|(sid, _)| self.ancestry.within(Some(sid), id))
+    }
+
+    /// Raw scroll wheel delta for this frame when the pointer hovers `id` or any descendant
+    /// nested under `id` (including scrollbars in the subtree), respecting z-order and overlays.
+    ///
+    /// Matching [`Ui::wheel_over`], this returns the frame's raw `self.last_wheel` even if a
+    /// built-in `.scroll()` container in the hit chain also consumed wheel delta this frame.
+    #[inline]
+    #[must_use]
+    pub fn wheel_in(&self, id: impl Into<Id>) -> Vec2 {
+        if self.hovered_within(id) {
+            self.last_wheel
+        } else {
+            Vec2::ZERO
+        }
     }
 
     #[inline]
@@ -2018,7 +2085,8 @@ impl Ui {
         };
         self.active_tooltip = tip_txt.zip(pos);
 
-        let (mut rem_x, mut rem_y) = if input.pointer.mods.shift && input.wheel.x.abs() == 0.0 {
+        let plain_vertical_wheel = !input.pointer.mods.shift && input.wheel.x.abs() <= 1e-4;
+        let (mut rem_x, mut rem_y) = if input.pointer.mods.shift && input.wheel.x.abs() <= 1e-4 {
             (input.wheel.y, 0.0)
         } else {
             (input.wheel.x, input.wheel.y)
@@ -2028,6 +2096,7 @@ impl Ui {
         {
             let over_overlay = self.overlay_rects.iter().any(|&or| rect_contains(or, p));
             let mut any_scrolled = false;
+            let mut has_vertical_scrollable = false;
             for e in self.hit_entries.iter().rev() {
                 if rem_x.abs() <= 1e-4 && rem_y.abs() <= 1e-4 {
                     break;
@@ -2041,6 +2110,9 @@ impl Ui {
                 let Some(&bounds) = self.scroll_bounds.get(&e.id) else {
                     continue;
                 };
+                if bounds.scroll_y && bounds.max_y() > 1e-4 {
+                    has_vertical_scrollable = true;
+                }
                 let sid = e.id;
                 let mut cur = self.scroll_offsets.get(&sid).copied().unwrap_or(Vec2::ZERO);
                 let mut changed = false;
@@ -2073,6 +2145,42 @@ impl Ui {
                 if changed {
                     self.scroll_offsets.insert(sid, cur);
                     any_scrolled = true;
+                }
+            }
+            // Plain vertical wheel fallback: when no vertically-scrollable container exists in the
+            // hit chain, route `rem_y` to horizontal-only scrollable containers
+            // (`max_x > 0 && max_y == 0`) so mouse wheels scroll horizontal strips without Shift,
+            // while overscrolling a nested vertical list at its boundary never yanks an outer
+            // horizontal strip sideways.
+            if plain_vertical_wheel && !has_vertical_scrollable && rem_y.abs() > 1e-4 {
+                for e in self.hit_entries.iter().rev() {
+                    if rem_y.abs() <= 1e-4 {
+                        break;
+                    }
+                    if e.disabled || !e.id.is_named() || !e.contains(p) {
+                        continue;
+                    }
+                    if !e.in_overlay && over_overlay {
+                        continue;
+                    }
+                    let Some(&bounds) = self.scroll_bounds.get(&e.id) else {
+                        continue;
+                    };
+                    let max_x = bounds.max_x();
+                    if !(bounds.scroll_x && max_x > 0.0 && bounds.max_y() <= 1e-4) {
+                        continue;
+                    }
+                    let sid = e.id;
+                    let mut cur = self.scroll_offsets.get(&sid).copied().unwrap_or(Vec2::ZERO);
+                    let prev = cur.x.clamp(0.0, max_x);
+                    let next = (prev + rem_y).clamp(0.0, max_x);
+                    let consumed = next - prev;
+                    if consumed.abs() > 1e-4 {
+                        cur.x = next;
+                        rem_y -= consumed;
+                        self.scroll_offsets.insert(sid, cur);
+                        any_scrolled = true;
+                    }
                 }
             }
             if any_scrolled {
@@ -2171,8 +2279,9 @@ impl Ui {
                     if let Some(p) = pos {
                         let count = self.last_click.as_ref().map_or(1, |lc| {
                             if lc.id == id
-                                && (self.clock_s - lc.time_s) <= DOUBLE_CLICK_MAX_SECS
-                                && (p.x - lc.pos.x).hypot(p.y - lc.pos.y) <= DOUBLE_CLICK_MAX_PX
+                                && (self.clock_s - lc.time_s) <= self.double_click_max_secs
+                                && (p.x - lc.pos.x).hypot(p.y - lc.pos.y)
+                                    <= self.double_click_max_px
                             {
                                 lc.count.saturating_add(1)
                             } else {
@@ -2194,12 +2303,14 @@ impl Ui {
                     }
                 } else {
                     self.focused = None;
+                    self.last_click = None;
                 }
             }
         }
         for (i, b) in [Button::Secondary, Button::Middle].into_iter().enumerate() {
             if input.pointer.pressed == Some(b) {
                 self.held_by[i] = self.hovered;
+                self.last_click = None;
             }
             if input.pointer.released == Some(b)
                 && let Some(id) = self.held_by[i].take()
@@ -2275,6 +2386,8 @@ impl Ui {
                 .is_none_or(|(a, b)| (a.x - b.x).hypot(a.y - b.y) <= DRAG_THRESHOLD);
             if self.hovered == Some(active_id) && within {
                 self.clicked_ids.push((active_id, Button::Primary));
+            } else {
+                self.last_click = None;
             }
             self.press_pos = None;
         }
@@ -2288,6 +2401,9 @@ impl Ui {
             if let Ime::Commit(s) = ime {
                 self.text_buf.push_str(s);
             }
+        }
+        if !input.text.is_empty() || !self.last_ime.is_empty() || !self.last_keys.is_empty() {
+            self.last_click = None;
         }
         if self.focus_is_text()
             && (!self.last_keys.is_empty()
