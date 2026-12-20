@@ -242,7 +242,8 @@ impl InputState {
             ..Input::default()
         }
     }
-    /// A key press. `text` is what it types, dropped under Ctrl/Cmd; `paste` is the clipboard an accelerator pasted.
+    /// A key press. `text` is what it types, dropped under Ctrl/Cmd (except AltGr `Ctrl+Alt`
+    /// printable text); `paste` is the clipboard an accelerator pasted.
     pub fn key(
         &mut self,
         key: Option<Key>,
@@ -251,8 +252,15 @@ impl InputState {
         paste: Option<String>,
     ) -> Input {
         self.mods = mods;
-        let text = if mods.ctrl || mods.meta {
+        let text = if mods.meta || (mods.ctrl && !mods.alt) {
             String::new()
+        } else if mods.ctrl && mods.alt {
+            // AltGr arrives as Ctrl+Alt on Windows; keep printable text, drop control bytes.
+            if text.chars().all(|c| !c.is_control()) {
+                text
+            } else {
+                String::new()
+            }
         } else {
             text
         };
@@ -605,5 +613,94 @@ mod tests {
         );
         assert_eq!(cancelled.pointer.pos, Some(Vec2::new(42.0, 17.0)));
         assert!(st.buttons.is_empty());
+    }
+
+    #[test]
+    fn altgr_preserves_printable_text_without_leaking_ctrl_or_meta() {
+        let mut st = InputState::default();
+        let altgr = Mods {
+            ctrl: true,
+            alt: true,
+            ..Mods::default()
+        };
+        let ctrl_only = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let meta_altgr = Mods {
+            ctrl: true,
+            alt: true,
+            meta: true,
+            ..Mods::default()
+        };
+
+        for ch in ["@", "€", "{", "}", "[", "]", "\\", "~"] {
+            let inp = st.key(Some(Key::Char('q')), ch.into(), altgr, None);
+            assert_eq!(inp.text, ch, "AltGr must preserve printable {ch:?}");
+        }
+        let ctrl_alt_ctl = st.key(Some(Key::Char('c')), "\x03".into(), altgr, None);
+        assert!(
+            ctrl_alt_ctl.text.is_empty(),
+            "Ctrl+Alt control byte must still be dropped"
+        );
+        let ctrl_alt_mixed = st.key(Some(Key::Char('a')), "a\x03".into(), altgr, None);
+        assert!(
+            ctrl_alt_mixed.text.is_empty(),
+            "Ctrl+Alt mixed control string must be dropped"
+        );
+        let pure_ctrl = st.key(Some(Key::Char('c')), "c".into(), ctrl_only, None);
+        assert!(pure_ctrl.text.is_empty(), "pure Ctrl must drop text");
+        let meta = st.key(Some(Key::Char('q')), "@".into(), meta_altgr, None);
+        assert!(meta.text.is_empty(), "Meta must always drop text");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_altgr_delivered_without_ctrl_leak() {
+        let ch1: char = kani::any();
+        let has_ch2: bool = kani::any();
+        let ch2: char = kani::any();
+        let mods = Mods {
+            shift: kani::any(),
+            ctrl: kani::any(),
+            alt: kani::any(),
+            meta: kani::any(),
+        };
+        let key = if kani::any() {
+            Some(Key::Char(ch1))
+        } else {
+            None
+        };
+
+        let mut buf1 = [0u8; 4];
+        let mut buf2 = [0u8; 4];
+        let s1: &str = ch1.encode_utf8(&mut buf1);
+        let mut text = String::from(s1);
+        if has_ch2 {
+            let s2: &str = ch2.encode_utf8(&mut buf2);
+            text.push_str(s2);
+        }
+        let expected = text.clone();
+        let all_printable = !ch1.is_control() && (!has_ch2 || !ch2.is_control());
+
+        let mut state = InputState::default();
+        let input = state.key(key, text, mods, None);
+
+        if mods.meta || (mods.ctrl && !mods.alt) {
+            assert!(input.text.is_empty());
+        } else if mods.ctrl && mods.alt {
+            if all_printable {
+                assert!(input.text == expected);
+            } else {
+                assert!(input.text.is_empty());
+            }
+        } else {
+            assert!(input.text == expected);
+        }
     }
 }
