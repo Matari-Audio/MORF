@@ -17,7 +17,7 @@ pub use diagnostics::{
 };
 pub use settings::{
     CommonSettings, SettingsLayout, SettingsOutput, SettingsSpec, SettingsState, SettingsTab,
-    settings_panel,
+    diagnostics_opt_out_row, settings_panel,
 };
 
 use std::time::Duration;

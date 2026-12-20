@@ -3,6 +3,10 @@
 //! trigger with a menu pinned under it), a menu pinned under any anchor, and a drawer — all
 //! token-styled via [`Tokens::chrome`].
 
+pub mod file_actions;
+
+pub use file_actions::{FilePathAction, FilePathMenuActions, file_path_menu};
+
 use morf::Ui;
 use morf::geometry::Point;
 use morf::prelude::{
@@ -257,4 +261,38 @@ pub fn drawer(t: &Tokens, id: &str, title: &str, actions: Vec<El>, body: Vec<El>
         el = el.stroke(t.tone(b), pc.border_width);
     }
     el.id(id)
+}
+
+fn clamp_modal_axis(viewport: f32, preferred: f32, min: f32, margin: f32) -> f32 {
+    if !viewport.is_finite() || viewport <= 0.0 {
+        return 0.0;
+    }
+    let clean_margin = if margin.is_finite() {
+        margin.max(0.0)
+    } else {
+        0.0
+    };
+    let available = (viewport - 2.0 * clean_margin).max(0.0);
+    let clean_min = if min.is_finite() { min.max(0.0) } else { 0.0 };
+    let floor = clean_min.min(available);
+    let pref = if preferred.is_nan() { floor } else { preferred };
+    pref.clamp(floor, available)
+}
+
+/// Computes viewport-safe `(width, height)` bounds for a modal or dialog surface.
+///
+/// Leaves `margin` pixels on each edge (`available = (viewport - 2 * margin).max(0.0)`), clamps
+/// `preferred` into `min.min(available)..=available` per axis, and sanitizes non-finite or
+/// negative inputs so the returned dimensions are always finite and non-negative without panicking.
+#[must_use]
+pub fn clamped_modal_bounds(
+    viewport: (f32, f32),
+    preferred: (f32, f32),
+    min: (f32, f32),
+    margin: f32,
+) -> (f32, f32) {
+    (
+        clamp_modal_axis(viewport.0, preferred.0, min.0, margin),
+        clamp_modal_axis(viewport.1, preferred.1, min.1, margin),
+    )
 }
