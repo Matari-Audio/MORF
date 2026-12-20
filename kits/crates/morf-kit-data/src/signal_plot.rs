@@ -4,12 +4,13 @@
 use std::fmt;
 use std::sync::Arc;
 
-use morf::geometry::Point;
+use morf::geometry::{Point, Rect as GeoRect};
 use morf::prelude::{
     CanvasKey, Color, ColorStop, Cursor, Draw, El, Font, Gradient, Len, Paint, Path, Rect,
     StrokeStyle, canvas_keyed, canvas_sized, stack,
 };
-use morf_kit::paint::{fill_at, outline, solid, stroke};
+use morf::{DrawFont, DrawText, DrawTextAlign};
+use morf_kit::paint::{solid, stroke};
 
 /// Theme and typography of a signal plot. The caller supplies the editor's colors and faces.
 #[derive(Clone, Debug)]
@@ -395,26 +396,61 @@ fn line(a: Point, b: Point, ink: Color, width: f32) -> Draw {
     Draw::stroke(polyline([a, b], false), solid(ink), stroke(width, true))
 }
 
+fn measure_plot_text(font: &Font, draw_font: Option<&DrawFont>, text: &str, size_px: f32) -> f32 {
+    if text.trim().is_empty() {
+        return 0.0;
+    }
+    if let Some(df) = draw_font {
+        df.measure_width(text, size_px, &[], font.weight).max(0.0)
+    } else {
+        // Matches `DrawText::ink_bounds_scaled` and `FallbackLineMetrics::measure_width`.
+        text.chars().count() as f32 * size_px.max(6.0) * 0.56
+    }
+}
+
+fn plot_text_in(
+    rect: GeoRect,
+    text: impl Into<String>,
+    size_px: f32,
+    color: Color,
+    font: Option<DrawFont>,
+    weight: u16,
+    align: DrawTextAlign,
+) -> Draw {
+    Draw::text_styled(
+        DrawText::in_rect(rect, text, size_px, color.to_linear_rgba().to_array())
+            .font_opt(font)
+            .weight(weight)
+            .align(align),
+    )
+}
+
 fn draw_readout_pill(
     draws: &mut Vec<Draw>,
     t: &SignalPlotStyle,
+    font_handle: Option<&DrawFont>,
     size: Rect,
     at: Point,
     lift: f32,
-    flip_below: bool,
     text: &str,
 ) {
-    let Some((path, b)) = outline(&t.font, text, 11.0) else {
+    const READOUT_PX: f32 = 11.0;
+    let text_w = measure_plot_text(&t.font, font_handle, text, READOUT_PX);
+    if text_w <= 0.0 {
         return;
-    };
+    }
     let pad_x = 7.5;
     let h = 20.0;
-    let w = b.w + 2.0 * pad_x;
-    let x = (at.x - w * 0.5).clamp(2.0, (size.w - w - 2.0).max(2.0));
-    let y = if flip_below && at.y - lift < RULER + 3.0 {
-        (at.y + 10.0).min((size.h - h - 2.0).max(RULER + 3.0))
+    let w = (text_w + 2.0 * pad_x).ceil();
+    let x = (at.x - w * 0.5)
+        .round()
+        .clamp(2.0, (size.w - w - 2.0).floor().max(2.0));
+    let y = if at.y - lift < RULER + 3.0 {
+        (at.y + 10.0)
+            .round()
+            .min((size.h - h - 2.0).floor().max(RULER + 3.0))
     } else {
-        (at.y - lift).max(RULER + 3.0)
+        (at.y - lift).round().max(RULER + 3.0)
     };
     draws.push(Draw::fill(
         round_box_at(
@@ -439,7 +475,15 @@ fn draw_readout_pill(
         solid(t.ink1.mix(t.accent, 0.22).with_alpha(0.09)),
         stroke(1.0, true),
     ));
-    draws.push(fill_at(&path, x + pad_x - b.x, y + 13.5, t.ink1));
+    draws.push(plot_text_in(
+        GeoRect::new(x, y, w, h),
+        text,
+        READOUT_PX,
+        t.ink1,
+        font_handle.cloned(),
+        t.font.weight,
+        DrawTextAlign::Center,
+    ));
 }
 
 /// The waveform envelope reads both edges and any samples between them.
@@ -735,7 +779,14 @@ fn wave(
     }
 }
 
-fn axes(draws: &mut Vec<Draw>, p: &Plot, f: PlotFrame, t: &SignalPlotStyle) {
+fn axes(
+    draws: &mut Vec<Draw>,
+    p: &Plot,
+    f: PlotFrame,
+    t: &SignalPlotStyle,
+    font_handle: Option<&DrawFont>,
+) {
+    const AXIS_LABEL_PX: f32 = 9.0;
     let font = &t.font;
     let grid = t.ink1.with_alpha(0.032);
     let major_tick = t.ink1.with_alpha(0.20);
@@ -771,15 +822,22 @@ fn axes(draws: &mut Vec<Draw>, p: &Plot, f: PlotFrame, t: &SignalPlotStyle) {
         }
         prev_tick_x = Some(x);
 
-        let glyph = (!text.is_empty())
-            .then(|| outline(font, text, 9.0))
-            .flatten();
-        let labeled = if let Some((path, b)) = glyph
-            && x - b.w * 0.5 > last_label_right + 20.0
-        {
-            let left = (x - b.w * 0.5).clamp(2.0, (f.size.w - b.w - 2.0).max(2.0));
-            draws.push(fill_at(&path, left, 12.0, t.ink2));
-            last_label_right = left + b.w;
+        let text_w = measure_plot_text(font, font_handle, text, AXIS_LABEL_PX);
+        let labeled = if text_w > 0.0 && x - text_w * 0.5 > last_label_right + 20.0 {
+            let w = text_w.ceil();
+            let left = (x - w * 0.5)
+                .round()
+                .clamp(2.0, (f.size.w - w - 2.0).floor().max(2.0));
+            draws.push(plot_text_in(
+                GeoRect::new(left, 1.0, w, 14.0),
+                text,
+                AXIS_LABEL_PX,
+                t.ink2,
+                font_handle.cloned(),
+                font.weight,
+                DrawTextAlign::Center,
+            ));
+            last_label_right = left + w;
             true
         } else {
             false
@@ -813,18 +871,31 @@ fn axes(draws: &mut Vec<Draw>, p: &Plot, f: PlotFrame, t: &SignalPlotStyle) {
             continue;
         }
         draws.push(line(Point::new(INSET, y), Point::new(edge, y), grid, 0.85));
-        if let Some((path, b)) = outline(font, text, 9.0) {
-            let y = y.clamp(RULER + 6.0, RULER + f.height() - 1.0);
+        let text_w = measure_plot_text(font, font_handle, text, AXIS_LABEL_PX);
+        if text_w > 0.0 {
+            let y_max = (RULER + f.height() - 1.0).max(RULER + 6.5);
+            let y = y.clamp(RULER + 6.5, y_max);
             let lx = INSET + 8.0;
+            let pill_y0 = (y - 6.5).round();
+            let pill_h = 12.0;
+            let pill_w = (text_w + 6.0).ceil();
             draws.push(Draw::fill(
                 round_box_at(
-                    Point::new(lx - 2.2, y - 6.5),
-                    Point::new(lx + b.w + 4.3, y + 5.0),
+                    Point::new(lx - 3.0, pill_y0),
+                    Point::new(lx - 3.0 + pill_w, pill_y0 + pill_h),
                     3.0,
                 ),
                 solid(t.plot.with_alpha(0.76)),
             ));
-            draws.push(fill_at(&path, lx, y + 2.0, t.ink2));
+            draws.push(plot_text_in(
+                GeoRect::new(lx - 3.0, pill_y0, pill_w, pill_h),
+                text,
+                AXIS_LABEL_PX,
+                t.ink2,
+                font_handle.cloned(),
+                font.weight,
+                DrawTextAlign::Center,
+            ));
         }
     }
 }
@@ -882,7 +953,9 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             }
             _ => {}
         }
-        axes(&mut draws, &p, f, t);
+        let font_handle = t.font.draw_font();
+        let symbols_handle = t.symbols.draw_font();
+        axes(&mut draws, &p, f, t, font_handle.as_ref());
         if !has_waveform && let Some(head) = p.head {
             let hx = f.point([head, 0.5]).x;
             let start = (hx - 48.0).max(INSET);
@@ -1131,20 +1204,28 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
                     stroke(0.9, true),
                 ));
                 let is_phase = matches!(ch, 'Φ' | 'φ' | 'Ø' | 'ø' | 'P' | 'p');
-                let glyph_outline = (!is_phase
+                let has_glyph = !is_phase
+                    && !ch.is_whitespace()
                     && t.symbols
                         .face
                         .as_deref()
                         .and_then(|face| face.glyph_index(ch))
-                        .is_some())
-                .then(|| outline(&t.symbols, &ch.to_string(), 12.0))
-                .flatten();
-                if let Some((path, bounds)) = glyph_outline {
-                    draws.push(fill_at(
-                        &path,
-                        center.x - bounds.x - bounds.w * 0.5,
-                        center.y - bounds.y - bounds.h * 0.5,
+                        .is_some();
+                if has_glyph {
+                    const BADGE_PX: f32 = 12.0;
+                    let mut buf = [0u8; 4];
+                    let sym = ch.encode_utf8(&mut buf);
+                    let glyph_w =
+                        measure_plot_text(&t.symbols, symbols_handle.as_ref(), sym, BADGE_PX);
+                    let box_w = 16.0_f32.max(glyph_w.ceil());
+                    draws.push(plot_text_in(
+                        GeoRect::new(center.x - box_w * 0.5, center.y - 8.0, box_w, 16.0),
+                        sym,
+                        BADGE_PX,
                         ink,
+                        symbols_handle.clone(),
+                        t.symbols.weight,
+                        DrawTextAlign::Center,
                     ));
                 } else {
                     draws.push(Draw::stroke(
@@ -1175,7 +1256,15 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
                 at.x.clamp(INSET, INSET + f.width()),
                 at.y.clamp(RULER, RULER + f.height()),
             );
-            draw_readout_pill(&mut draws, t, size, clamped, 27.0, true, text);
+            draw_readout_pill(
+                &mut draws,
+                t,
+                font_handle.as_ref(),
+                size,
+                clamped,
+                27.0,
+                text,
+            );
         } else if let Some((index, label)) = &p.marks.label
             && let Some(&knot) = p.points.get(*index)
         {
@@ -1186,7 +1275,7 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
                 } else {
                     29.0
                 };
-                draw_readout_pill(&mut draws, t, size, at, lift, true, label);
+                draw_readout_pill(&mut draws, t, font_handle.as_ref(), size, at, lift, label);
             }
         }
         draws

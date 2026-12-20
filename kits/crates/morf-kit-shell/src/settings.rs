@@ -1,6 +1,6 @@
 //! Composable Settings panel supporting Sidebar, Tabs, and ModalCard layouts, built-in common
-//! preferences (UI scale, reduced motion, tooltips, diagnostics opt-in), hoisted floating popups,
-//! and pluggable custom tabs.
+//! preferences (UI scale, reduced motion, tooltips, diagnostics opt-out enabled by default),
+//! hoisted floating popups, and pluggable custom tabs.
 
 use morf::Ui;
 use morf::prelude::{A11y, Align, Cursor, El, Len, col, row, spacer};
@@ -29,7 +29,17 @@ pub struct CommonSettings {
     pub ui_scale_choices: Vec<u16>,
     pub reduced_motion: bool,
     pub show_tooltips: bool,
+    /// Whether anonymous diagnostics auto-upload is enabled (`true` by default; opt-out toggle).
     pub diagnostics_opt_in: bool,
+}
+
+impl CommonSettings {
+    /// Sets whether anonymous diagnostics auto-upload is enabled.
+    #[must_use]
+    pub fn with_diagnostics_enabled(mut self, enabled: bool) -> Self {
+        self.diagnostics_opt_in = enabled;
+        self
+    }
 }
 
 impl Default for CommonSettings {
@@ -39,7 +49,7 @@ impl Default for CommonSettings {
             ui_scale_choices: vec![75, 100, 125, 150, 200],
             reduced_motion: false,
             show_tooltips: true,
-            diagnostics_opt_in: false,
+            diagnostics_opt_in: true,
         }
     }
 }
@@ -101,6 +111,15 @@ pub struct SettingsState {
     pub common: CommonSettings,
 }
 
+impl SettingsState {
+    /// Sets whether anonymous diagnostics auto-upload is enabled in `self.common`.
+    #[must_use]
+    pub fn with_diagnostics_enabled(mut self, enabled: bool) -> Self {
+        self.common = self.common.with_diagnostics_enabled(enabled);
+        self
+    }
+}
+
 /// Output of [`settings_panel`] for the current frame.
 #[derive(Debug, Clone)]
 pub struct SettingsOutput {
@@ -110,6 +129,11 @@ pub struct SettingsOutput {
     pub floating: Option<El>,
     pub open: bool,
     pub changed: bool,
+    /// `Some(enabled)` on the frame the user toggles anonymous diagnostics, `None` otherwise.
+    ///
+    /// Host shells can persist this opt-out signal without coupling `morf-kit-shell` to runtime
+    /// diagnostics crates.
+    pub diagnostics_toggled: Option<bool>,
 }
 
 fn tab_button(ui: &mut Ui, t: &Tokens, id: &str, label: &str, active: bool) -> (El, bool) {
@@ -144,6 +168,7 @@ fn build_common_tab(
     state: &mut SettingsState,
     floating: &mut Option<El>,
     changed: &mut bool,
+    diagnostics_toggled: &mut Option<bool>,
 ) -> El {
     let scale_labels: Vec<String> = state
         .common
@@ -209,6 +234,7 @@ fn build_common_tab(
     if diag_hit {
         state.common.diagnostics_opt_in = !state.common.diagnostics_opt_in;
         *changed = true;
+        *diagnostics_toggled = Some(state.common.diagnostics_opt_in);
     }
 
     col([
@@ -251,11 +277,20 @@ pub fn settings_panel(
 
     let mut floating: Option<El> = None;
     let mut changed = false;
+    let mut diagnostics_toggled: Option<bool> = None;
 
     let mut tabs: Vec<SettingsTab> =
         Vec::with_capacity(spec.custom_tabs.len() + usize::from(spec.show_common_tab));
     if spec.show_common_tab {
-        let common_body = build_common_tab(ui, t, spec.id, state, &mut floating, &mut changed);
+        let common_body = build_common_tab(
+            ui,
+            t,
+            spec.id,
+            state,
+            &mut floating,
+            &mut changed,
+            &mut diagnostics_toggled,
+        );
         tabs.push(SettingsTab::new(
             "common",
             spec.common_tab_label,
@@ -273,6 +308,7 @@ pub fn settings_panel(
             floating,
             open,
             changed,
+            diagnostics_toggled,
         };
     }
 
@@ -350,6 +386,7 @@ pub fn settings_panel(
                 floating,
                 open,
                 changed,
+                diagnostics_toggled,
             }
         }
         SettingsLayout::Tabs | SettingsLayout::ModalCard => {
@@ -390,6 +427,7 @@ pub fn settings_panel(
                 floating,
                 open,
                 changed,
+                diagnostics_toggled,
             }
         }
     }
@@ -534,5 +572,96 @@ mod tests {
             });
             assert!(bench.rect("s").w > 0.0);
         }
+    }
+
+    #[test]
+    fn diagnostics_defaults_enabled_and_toggle_emits_opt_out_signal() {
+        assert!(CommonSettings::default().diagnostics_opt_in);
+        assert!(SettingsState::default().common.diagnostics_opt_in);
+        assert!(
+            !CommonSettings::default()
+                .with_diagnostics_enabled(false)
+                .diagnostics_opt_in
+        );
+        assert!(
+            !SettingsState::default()
+                .with_diagnostics_enabled(false)
+                .common
+                .diagnostics_opt_in
+        );
+        assert!(
+            SettingsState::default()
+                .with_diagnostics_enabled(false)
+                .with_diagnostics_enabled(true)
+                .common
+                .diagnostics_opt_in
+        );
+
+        let tokens = Tokens::default();
+        let mut state = SettingsState::default();
+        let mut bench = Bench::new((720.0, 560.0));
+        let mut last_changed = false;
+        let mut last_diag_toggled: Option<bool> = None;
+
+        let step = |ui: &mut Ui,
+                    state: &mut SettingsState,
+                    last_changed: &mut bool,
+                    last_diag_toggled: &mut Option<bool>| {
+            let out = settings_panel(ui, &tokens, state, SettingsSpec::new("settings"));
+            *last_changed = out.changed;
+            *last_diag_toggled = out.diagnostics_toggled;
+            out.el
+        };
+
+        // Initial idle frame: diagnostics ON by default, no toggle event emitted.
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut state, &mut last_changed, &mut last_diag_toggled)
+        });
+        assert!(state.common.diagnostics_opt_in);
+        assert!(!last_changed);
+        assert_eq!(last_diag_toggled, None);
+
+        // Clicking an unrelated toggle sets `changed` without firing `diagnostics_toggled`.
+        let motion_pos = centre(bench.rect("settings.common.reduced_motion"));
+        bench.click(motion_pos, &mut |ui| {
+            step(ui, &mut state, &mut last_changed, &mut last_diag_toggled)
+        });
+        assert!(state.common.reduced_motion);
+        assert!(last_changed);
+        assert_eq!(last_diag_toggled, None);
+
+        // Clicking diagnostics opts out (`true -> false`) and emits `Some(false)`.
+        let diag_pos = centre(bench.rect("settings.common.diagnostics"));
+        bench.click(diag_pos, &mut |ui| {
+            step(ui, &mut state, &mut last_changed, &mut last_diag_toggled)
+        });
+        assert!(!state.common.diagnostics_opt_in);
+        assert!(last_changed);
+        assert_eq!(last_diag_toggled, Some(false));
+
+        // Subsequent frame without clicking emits `None`.
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut state, &mut last_changed, &mut last_diag_toggled)
+        });
+        assert!(!state.common.diagnostics_opt_in);
+        assert!(!last_changed);
+        assert_eq!(last_diag_toggled, None);
+
+        // Clicking diagnostics again re-enables (`false -> true`) and emits `Some(true)`.
+        let diag_pos = centre(bench.rect("settings.common.diagnostics"));
+        bench.click(diag_pos, &mut |ui| {
+            step(ui, &mut state, &mut last_changed, &mut last_diag_toggled)
+        });
+        assert!(state.common.diagnostics_opt_in);
+        assert!(last_changed);
+        assert_eq!(last_diag_toggled, Some(true));
+
+        // Subsequent frame without clicking emits `None` again.
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut state, &mut last_changed, &mut last_diag_toggled)
+        });
+        assert!(state.common.diagnostics_opt_in);
+        assert!(!last_changed);
+        assert_eq!(last_diag_toggled, None);
     }
 }
