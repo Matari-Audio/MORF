@@ -966,11 +966,9 @@ impl GpuSceneEncoder {
             }
             _ => (CachedKind::Fill { tiles: Vec::new(), mode: PathTileMode::NonZero }, false),
         };
-        let arena_range = (self.persistent_records && can_persist && !records.is_empty()).then(|| {
-            let range = self.record_arena.alloc_and_stage(&records);
-            records = Vec::new();
-            range
-        });
+        let arena_range = (self.persistent_records && can_persist && !records.is_empty())
+            .then(|| self.record_arena.alloc_and_stage(&records));
+        let records = if arena_range.is_some() { Vec::new() } else { records };
         let entry = CachedGeo { draw: draw.clone(), norm, scale_bits: sb, hash, kind, records, arena_range, used: frame };
         let slot = match self.free_cached.pop() {
             Some(slot) => { self.cached[slot] = Some(entry); slot }
