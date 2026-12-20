@@ -2056,69 +2056,77 @@ impl PluginEditor {
             Arc::clone(&done),
         );
         let (tx, rx) = mpsc::sync_channel::<WakeHandle>(1);
+        let diag_session = moose_core::diagnostics::current_session();
         let thread = std::thread::Builder::new()
             .name(format!("{}-editor", self.title.to_lowercase()))
             .stack_size(EDITOR_THREAD_STACK_SIZE)
             .spawn(move || {
                 let _exit = ThreadExitSignal(done_worker);
-                let (pw, ph) = phys_size(opts.size, opts.scale);
-                let win_opts = WindowOpenOptions {
-                    dock: opts.dock.clone(),
-                    backdrop: opts.backdrop,
-                };
-                let open_res =
-                    NativeWindow::open_with_options(parent, pw, ph, &opts.title, win_opts)
-                        .and_then(|mut win| {
-                            if let Some(wa) = opts.headless_work_area {
-                                win.set_work_area(Some(wa));
-                            }
-                            if let Some(c) = opts.headless_caps {
-                                win.set_window_caps(c);
-                            }
-                            mb.dock_reserved
-                                .store(win.is_dock_reserved(), Ordering::Release);
-                            let (mut ed, mut mgr, win_handle, _) = build_editor_state_full(
-                                win,
-                                opts.size,
-                                opts.min,
-                                opts.max,
-                                opts.scale,
-                                opts.host_scale_override,
-                                opts.resize_policy,
-                                opts.host_bounds,
-                                Some(&opts.bounds_handle),
-                                opts.dock_ctrl.clone(),
-                                opts.is_top_level,
-                                opts.embedded_dock_stub,
-                                context,
-                                &*build,
-                            )?;
-                            mb.apply_to(&mut ed, &mut mgr);
-                            mb.publish_live(&ed, mgr.count());
-                            let _ = tx.send(ed.wake_handle());
-                            let res = ed.run_with(&mb.stop, |ed, dt, fds| {
-                                mb.apply_to(ed, &mut mgr);
-                                step_windows(ed, &mut mgr, &win_handle, &mb, dt, Some(fds))
+                let run_editor = || {
+                    let (pw, ph) = phys_size(opts.size, opts.scale);
+                    let win_opts = WindowOpenOptions {
+                        dock: opts.dock.clone(),
+                        backdrop: opts.backdrop,
+                    };
+                    let open_res =
+                        NativeWindow::open_with_options(parent, pw, ph, &opts.title, win_opts)
+                            .and_then(|mut win| {
+                                if let Some(wa) = opts.headless_work_area {
+                                    win.set_work_area(Some(wa));
+                                }
+                                if let Some(c) = opts.headless_caps {
+                                    win.set_window_caps(c);
+                                }
+                                mb.dock_reserved
+                                    .store(win.is_dock_reserved(), Ordering::Release);
+                                let (mut ed, mut mgr, win_handle, _) = build_editor_state_full(
+                                    win,
+                                    opts.size,
+                                    opts.min,
+                                    opts.max,
+                                    opts.scale,
+                                    opts.host_scale_override,
+                                    opts.resize_policy,
+                                    opts.host_bounds,
+                                    Some(&opts.bounds_handle),
+                                    opts.dock_ctrl.clone(),
+                                    opts.is_top_level,
+                                    opts.embedded_dock_stub,
+                                    context,
+                                    &*build,
+                                )?;
+                                mb.apply_to(&mut ed, &mut mgr);
+                                mb.publish_live(&ed, mgr.count());
+                                let _ = tx.send(ed.wake_handle());
+                                let res = ed.run_with(&mb.stop, |ed, dt, fds| {
+                                    mb.apply_to(ed, &mut mgr);
+                                    step_windows(ed, &mut mgr, &win_handle, &mb, dt, Some(fds))
+                                });
+                                let final_sz = ed.clamp_logical_size(ed.logical_size());
+                                mb.live_size
+                                    .store(pack_size(final_sz.0, final_sz.1), Ordering::Release);
+                                mgr.close_all();
+                                mb.plugin_window_count.store(0, Ordering::Release);
+                                if ed.close_requested()
+                                    && let Some(cb) = &opts.on_native_close
+                                {
+                                    cb();
+                                }
+                                res
                             });
-                            let final_sz = ed.clamp_logical_size(ed.logical_size());
-                            mb.live_size
-                                .store(pack_size(final_sz.0, final_sz.1), Ordering::Release);
-                            mgr.close_all();
-                            mb.plugin_window_count.store(0, Ordering::Release);
-                            if ed.close_requested()
-                                && let Some(cb) = &opts.on_native_close
-                            {
-                                cb();
-                            }
-                            res
-                        });
-                if let Err(error) = open_res {
-                    crate::diagnostics::log_event(
-                        "error",
-                        "editor.threaded_open_failed",
-                        &format!("{}: {error}", opts.title),
-                    );
-                    eprintln!("{} editor: {error}", opts.title);
+                    if let Err(error) = open_res {
+                        crate::diagnostics::log_event(
+                            "error",
+                            "editor.threaded_open_failed",
+                            &format!("{}: {error}", opts.title),
+                        );
+                        eprintln!("{} editor: {error}", opts.title);
+                    }
+                };
+                if let Some(session) = diag_session {
+                    moose_core::diagnostics::with_active_session(&session, run_editor);
+                } else {
+                    run_editor();
                 }
             });
         let thread = match thread {

@@ -92,32 +92,71 @@ fn blend_cov_over(dst: &mut [f32; 4], paint: &Paint, solid_pm: Option<[f32; 4]>,
     *dst = src_over([pm[0] * cov, pm[1] * cov, pm[2] * cov, pm[3] * cov], *dst);
 }
 
+/// Reusable scratch buffers for zero-allocation exact-area CPU path fills.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PathFillScratch {
+    edges: Vec<[f32; 4]>,
+    row_offsets: Vec<usize>,
+    row_cursors: Vec<usize>,
+    sorted_edges: Vec<[f32; 4]>,
+    active: Vec<[f32; 4]>,
+    area: Vec<f32>,
+    delta: Vec<f32>,
+}
+
 /// Exact-area CPU rasterizer for `path` with optional non-rectangular `clip_masks`.
 #[allow(clippy::too_many_arguments)]
 pub fn composite_path_fill_masked(pixels: &mut [[f32; 4]], width: u32, height: u32, path: &Path, paint: &Paint, rule: FillRule, clip: Option<Rect>, clip_masks: &[ClipMask]) {
-    let edges = path_edges(path);
-    let Some([bx, by, bw, bh]) = edges_bounds(&edges) else { return; };
+    let mut scratch = PathFillScratch::default();
+    composite_path_fill_with_scratch(pixels, width, height, path, paint, rule, clip, clip_masks, &mut scratch);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn composite_path_fill_with_scratch(pixels: &mut [[f32; 4]], width: u32, height: u32, path: &Path, paint: &Paint, rule: FillRule, clip: Option<Rect>, clip_masks: &[ClipMask], scratch: &mut PathFillScratch) {
+    scratch.edges.clear();
+    for (pts, _) in path.flatten(FLATTEN_TOLERANCE) {
+        if pts.len() >= 3 { push_ring(&mut scratch.edges, &pts); }
+    }
+    let Some([bx, by, bw, bh]) = edges_bounds(&scratch.edges) else { return; };
     let Some([x0, y0, x1, y1]) = clipped_span([bx, by, bx + bw, by + bh], width, height, clip) else { return; };
     let (span_w, row_count) = (x1 - x0, y1 - y0);
     let (y0_f, y1_f, x0_f, x1_f) = (y0 as f32, y1 as f32, x0 as f32, x1 as f32);
-    let mut buckets: Vec<Vec<[f32; 4]>> = vec![Vec::new(); row_count];
-    for &e in &edges {
+    scratch.row_offsets.clear();
+    scratch.row_offsets.resize(row_count + 1, 0);
+    for &e in &scratch.edges {
         let (ey_min, ey_max) = (e[1].min(e[3]), e[1].max(e[3]));
         if ey_max <= y0_f || ey_min >= y1_f { continue; }
         let row = ((ey_min.floor() as i64 - y0 as i64).max(0) as usize).min(row_count - 1);
-        buckets[row].push(e);
+        scratch.row_offsets[row + 1] += 1;
+    }
+    for r in 0..row_count { scratch.row_offsets[r + 1] += scratch.row_offsets[r]; }
+    let total = scratch.row_offsets[row_count];
+    scratch.sorted_edges.resize(total, [0.0; 4]);
+    scratch.row_cursors.clear();
+    scratch.row_cursors.extend_from_slice(&scratch.row_offsets[..row_count]);
+    for &e in &scratch.edges {
+        let (ey_min, ey_max) = (e[1].min(e[3]), e[1].max(e[3]));
+        if ey_max <= y0_f || ey_min >= y1_f { continue; }
+        let row = ((ey_min.floor() as i64 - y0 as i64).max(0) as usize).min(row_count - 1);
+        let dst = scratch.row_cursors[row];
+        scratch.sorted_edges[dst] = e;
+        scratch.row_cursors[row] = dst + 1;
     }
     let solid_pm = match paint { Paint::Solid(c) => Some(premultiply(*c)), Paint::Gradient(_) => None };
-    let (mut active, mut area, mut delta, w) = (Vec::<[f32; 4]>::new(), vec![0.0f32; span_w], vec![0.0f32; span_w], width as usize);
-    for (row_idx, bucket) in buckets.iter().enumerate() {
+    scratch.active.clear();
+    scratch.area.resize(span_w, 0.0);
+    scratch.delta.resize(span_w, 0.0);
+    let w = width as usize;
+    for row_idx in 0..row_count {
         let (py, py_f) = (y0 + row_idx, (y0 + row_idx) as f32);
-        if !bucket.is_empty() { active.extend_from_slice(bucket); }
-        active.retain(|e| e[1].max(e[3]) > py_f);
-        if active.is_empty() { continue; }
-        area.fill(0.0);
-        delta.fill(0.0);
+        let bucket = &scratch.sorted_edges[scratch.row_offsets[row_idx]..scratch.row_offsets[row_idx + 1]];
+        if !bucket.is_empty() { scratch.active.extend_from_slice(bucket); }
+        scratch.active.retain(|e| e[1].max(e[3]) > py_f);
+        if scratch.active.is_empty() { continue; }
+        scratch.area[..span_w].fill(0.0);
+        scratch.delta[..span_w].fill(0.0);
         let mut winding_left = 0.0f32;
-        for &e in &active {
+        for &e in &scratch.active {
             let (cy0, cy1) = (e[1].clamp(py_f, py_f + 1.0), e[3].clamp(py_f, py_f + 1.0));
             let dy = cy1 - cy0;
             if dy == 0.0 { continue; }
@@ -129,15 +168,15 @@ pub fn composite_path_fill_masked(pixels: &mut [[f32; 4]], width: u32, height: u
             } else if ex_lo < x1_f {
                 let px_s = (ex_lo.floor() as i64).clamp(x0 as i64, x1 as i64) as usize;
                 let px_e = (ex_hi.ceil() as i64).clamp(x0 as i64, x1 as i64) as usize;
-                for px in px_s..px_e { area[px - x0] += edge_area(e, px as f32, py_f); }
-                if px_e < x1 { delta[px_e - x0] += dy; }
+                for px in px_s..px_e { scratch.area[px - x0] += edge_area(e, px as f32, py_f); }
+                if px_e < x1 { scratch.delta[px_e - x0] += dy; }
             }
         }
         let mut winding = winding_left;
         let row = &mut pixels[py * w..py * w + w];
         for dx in 0..span_w {
-            winding += delta[dx];
-            let cov = fill_coverage(winding + area[dx], rule);
+            winding += scratch.delta[dx];
+            let cov = fill_coverage(winding + scratch.area[dx], rule);
             if cov <= 0.0 { continue; }
             let px = x0 + dx;
             let cov = cov * eval_clip_masks(clip_masks, px, py);
@@ -146,19 +185,38 @@ pub fn composite_path_fill_masked(pixels: &mut [[f32; 4]], width: u32, height: u
     }
 }
 
+#[inline(always)]
+fn len2(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sd_arc_trig(px: f32, py: f32, s: f32, c: f32, sx: f32, cy: f32, ra: f32, rb: f32, round_caps: bool) -> f32 {
+    let (qx, qy) = ((px * s - py * c).abs(), px * c + py * s);
+    if cy * qx > sx * qy {
+        let (dx, dy) = (qx - sx * ra, qy - cy * ra);
+        if round_caps { return len2(dx, dy) - rb; }
+        return len2(((dx * sx + dy * cy).abs() - rb).max(0.0), (dx * cy - dy * sx).max(0.0));
+    }
+    (len2(qx, qy) - ra).abs() - rb
+}
+
 /// Signed distance to a circular arc of radius `ra`, half-width `rb`, matching `quad.frag::sd_arc`.
 #[inline]
 #[must_use]
 pub fn sd_arc(px: f32, py: f32, start: f32, sweep: f32, ra: f32, rb: f32, round_caps: bool) -> f32 {
     let (s, c) = (start + sweep * 0.5).sin_cos();
-    let (qx, qy) = ((px * s - py * c).abs(), px * c + py * s);
     let (sx, cy) = (sweep.abs() * 0.5).clamp(1e-4, core::f32::consts::PI).sin_cos();
-    if cy * qx > sx * qy {
-        let (dx, dy) = (qx - sx * ra, qy - cy * ra);
-        if round_caps { return dx.hypot(dy) - rb; }
-        return ((dx * sx + dy * cy).abs() - rb).max(0.0).hypot((dx * cy - dy * sx).max(0.0));
-    }
-    (qx.hypot(qy) - ra).abs() - rb
+    sd_arc_trig(px, py, s, c, sx, cy, ra, rb, round_caps)
+}
+
+#[inline]
+fn sd_wedge_trig(px: f32, py: f32, s: f32, c: f32, sx: f32, cy: f32, r: f32) -> f32 {
+    let (qx, qy) = ((px * s - py * c).abs(), px * c + py * s);
+    let l = len2(qx, qy) - r;
+    let proj = (qx * sx + qy * cy).clamp(0.0, r);
+    let m = len2(qx - sx * proj, qy - cy * proj);
+    let side = cy * qx - sx * qy;
+    l.max(m * if side > 0.0 { 1.0 } else if side < 0.0 { -1.0 } else { 0.0 })
 }
 
 /// Signed distance to a circular pie wedge of radius `r`, matching `quad.frag::sd_wedge`.
@@ -166,27 +224,40 @@ pub fn sd_arc(px: f32, py: f32, start: f32, sweep: f32, ra: f32, rb: f32, round_
 #[must_use]
 pub fn sd_wedge(px: f32, py: f32, start: f32, sweep: f32, r: f32) -> f32 {
     let ap = (sweep.abs() * 0.5).clamp(1e-4, core::f32::consts::PI);
-    if ap >= core::f32::consts::PI - 1e-4 { return px.hypot(py) - r; }
+    if ap >= core::f32::consts::PI - 1e-4 { return len2(px, py) - r; }
     let (s, c) = (start + sweep * 0.5).sin_cos();
-    let (qx, qy) = ((px * s - py * c).abs(), px * c + py * s);
     let (sx, cy) = ap.sin_cos();
-    let l = qx.hypot(qy) - r;
-    let proj = (qx * sx + qy * cy).clamp(0.0, r);
-    let m = (qx - sx * proj).hypot(qy - cy * proj);
-    let side = cy * qx - sx * qy;
-    l.max(m * if side > 0.0 { 1.0 } else if side < 0.0 { -1.0 } else { 0.0 })
+    sd_wedge_trig(px, py, s, c, sx, cy, r)
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn composite_masked_cov(pixels: &mut [[f32; 4]], width: u32, height: u32, bounds: [f32; 4], paint: &Paint, clip: Option<Rect>, clip_masks: &[ClipMask], cov_at: impl Fn(f32, f32) -> f32) {
-    let Some([x0, y0, x1, y1]) = clipped_span(bounds, width, height, clip) else { return; };
-    let (solid_pm, w) = (match paint { Paint::Solid(c) => Some(premultiply(*c)), Paint::Gradient(_) => None }, width as usize);
-    for py in y0..y1 {
-        let py_c = py as f32 + 0.5;
-        let row = &mut pixels[py * w..py * w + w];
-        for (px, dst) in row.iter_mut().enumerate().take(x1).skip(x0) {
+fn composite_row_span(
+    pixels: &mut [[f32; 4]], w: usize, py: usize, py_c: f32, x0: usize, x1: usize,
+    paint: &Paint, solid_pm: Option<[f32; 4]>, clip_masks: &[ClipMask], cov_at: &impl Fn(f32, f32) -> f32,
+) {
+    if x0 >= x1 { return; }
+    let row = &mut pixels[py * w + x0..py * w + x1];
+    if clip_masks.is_empty() {
+        if let Some(pm) = solid_pm {
+            for (dx, dst) in row.iter_mut().enumerate() {
+                let cov = cov_at((x0 + dx) as f32 + 0.5, py_c);
+                if cov > 0.0 { *dst = src_over([pm[0] * cov, pm[1] * cov, pm[2] * cov, pm[3] * cov], *dst); }
+            }
+        } else {
+            for (dx, dst) in row.iter_mut().enumerate() {
+                let px_c = (x0 + dx) as f32 + 0.5;
+                let cov = cov_at(px_c, py_c);
+                if cov > 0.0 { blend_cov_over(dst, paint, None, px_c, py_c, cov); }
+            }
+        }
+    } else {
+        for (dx, dst) in row.iter_mut().enumerate() {
+            let px = x0 + dx;
             let px_c = px as f32 + 0.5;
-            let cov = cov_at(px_c, py_c) * eval_clip_masks(clip_masks, px, py);
+            let cov = cov_at(px_c, py_c);
+            if cov <= 0.0 { continue; }
+            let cov = cov * eval_clip_masks(clip_masks, px, py);
             if cov > 0.0 { blend_cov_over(dst, paint, solid_pm, px_c, py_c, cov); }
         }
     }
@@ -198,9 +269,34 @@ pub fn composite_arc_into_masked(pixels: &mut [[f32; 4]], width: u32, height: u3
     if !radius.is_finite() || radius < 0.0 || !thickness_px.is_finite() || thickness_px <= 0.0 || !sweep_rad.is_finite() || sweep_rad.abs() <= 1e-5 { return; }
     let ((rb, weight), (ra, outer)) = ((thickness_px.max(1.0) * 0.5, thickness_px.min(1.0)), (radius.max(0.5), radius + thickness_px.max(1.0) * 0.5));
     let b = [center.x - outer - 1.0, center.y - outer - 1.0, center.x + outer + 1.0, center.y + outer + 1.0];
-    composite_masked_cov(pixels, width, height, b, paint, clip, clip_masks, |px_c, py_c| {
-        (0.5 - sd_arc(px_c - center.x, py_c - center.y, start_rad, sweep_rad, ra, rb, round_caps)).clamp(0.0, 1.0) * weight
-    });
+    let Some([x0, y0, x1, y1]) = clipped_span(b, width, height, clip) else { return; };
+    let (s, c) = (start_rad + sweep_rad * 0.5).sin_cos();
+    let (sx, cy) = (sweep_rad.abs() * 0.5).clamp(1e-4, core::f32::consts::PI).sin_cos();
+    let (r_out, r_in) = (ra + rb + 0.51, (ra - rb - 0.51).max(0.0));
+    let (r_out_sq, r_in_sq) = (r_out * r_out, r_in * r_in);
+    let (solid_pm, w) = (match paint { Paint::Solid(col) => Some(premultiply(*col)), Paint::Gradient(_) => None }, width as usize);
+    let cov_at = |px_c: f32, py_c: f32| -> f32 {
+        (0.5 - sd_arc_trig(px_c - center.x, py_c - center.y, s, c, sx, cy, ra, rb, round_caps)).clamp(0.0, 1.0) * weight
+    };
+    for py in y0..y1 {
+        let py_c = py as f32 + 0.5;
+        let dy = py_c - center.y;
+        let rem_out = r_out_sq - dy * dy;
+        if rem_out <= 0.0 { continue; }
+        let span_out = rem_out.sqrt();
+        let ox0 = ((center.x - span_out - 0.5).floor().max(0.0) as usize).clamp(x0, x1);
+        let ox1 = ((center.x + span_out + 0.5).ceil().max(0.0) as usize).clamp(ox0, x1);
+        let rem_in = r_in_sq - dy * dy;
+        if rem_in > 0.0 {
+            let span_in = rem_in.sqrt();
+            let ix0 = ((center.x - span_in + 0.5).ceil().max(0.0) as usize).clamp(ox0, ox1);
+            let ix1 = ((center.x + span_in - 0.5).floor().max(0.0) as usize).clamp(ix0, ox1);
+            composite_row_span(pixels, w, py, py_c, ox0, ix0, paint, solid_pm, clip_masks, &cov_at);
+            composite_row_span(pixels, w, py, py_c, ix1, ox1, paint, solid_pm, clip_masks, &cov_at);
+        } else {
+            composite_row_span(pixels, w, py, py_c, ox0, ox1, paint, solid_pm, clip_masks, &cov_at);
+        }
+    }
 }
 
 /// Exact analytic CPU rasterizer for a filled circular pie wedge with optional non-rectangular `clip_masks`.
@@ -208,9 +304,29 @@ pub fn composite_arc_into_masked(pixels: &mut [[f32; 4]], width: u32, height: u3
 pub fn composite_wedge_into_masked(pixels: &mut [[f32; 4]], width: u32, height: u32, center: Point, radius: f32, start_rad: f32, sweep_rad: f32, paint: &Paint, clip: Option<Rect>, clip_masks: &[ClipMask]) {
     if !radius.is_finite() || radius <= 0.0 || !sweep_rad.is_finite() || sweep_rad.abs() <= 1e-5 { return; }
     let b = [center.x - radius - 1.0, center.y - radius - 1.0, center.x + radius + 1.0, center.y + radius + 1.0];
-    composite_masked_cov(pixels, width, height, b, paint, clip, clip_masks, |px_c, py_c| {
-        (0.5 - sd_wedge(px_c - center.x, py_c - center.y, start_rad, sweep_rad, radius)).clamp(0.0, 1.0)
-    });
+    let Some([x0, y0, x1, y1]) = clipped_span(b, width, height, clip) else { return; };
+    let r_out = radius + 0.51;
+    let r_out_sq = r_out * r_out;
+    let (solid_pm, w) = (match paint { Paint::Solid(col) => Some(premultiply(*col)), Paint::Gradient(_) => None }, width as usize);
+    let ap = (sweep_rad.abs() * 0.5).clamp(1e-4, core::f32::consts::PI);
+    let full_disk = ap >= core::f32::consts::PI - 1e-4;
+    let (s, c) = (start_rad + sweep_rad * 0.5).sin_cos();
+    let (sx, cy) = ap.sin_cos();
+    let cov_at = |px_c: f32, py_c: f32| -> f32 {
+        let (dx, dy) = (px_c - center.x, py_c - center.y);
+        let sd = if full_disk { len2(dx, dy) - radius } else { sd_wedge_trig(dx, dy, s, c, sx, cy, radius) };
+        (0.5 - sd).clamp(0.0, 1.0)
+    };
+    for py in y0..y1 {
+        let py_c = py as f32 + 0.5;
+        let dy = py_c - center.y;
+        let rem_out = r_out_sq - dy * dy;
+        if rem_out <= 0.0 { continue; }
+        let span_out = rem_out.sqrt();
+        let ox0 = ((center.x - span_out - 0.5).floor().max(0.0) as usize).clamp(x0, x1);
+        let ox1 = ((center.x + span_out + 0.5).ceil().max(0.0) as usize).clamp(ox0, x1);
+        composite_row_span(pixels, w, py, py_c, ox0, ox1, paint, solid_pm, clip_masks, &cov_at);
+    }
 }
 
 /// M4 column LOD decimation for dense monotonic x-ordered polylines (`n > 4 * ceil(|dx|)`).

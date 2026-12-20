@@ -18,6 +18,10 @@ pub use morf_hal_core::ffi::{
 use morf_hal_core::ffi::{
     copy_staging, stage_atlas_rows, validate_pass_dims, validate_scissor_i32,
 };
+use morf_hal_core::resilience::{
+    AdapterProbeInfo, CpuFallbackPixelContract, DriverFingerprint, GpuErrorClass,
+    GpuRecoveryAction, GpuRetryGate, HardwareRetryDecision,
+};
 
 // ============================================================================
 // Zero-dependency SPIR-V 1.3 assembler + shader artifacts, MSL, and HLSL SM 5.0
@@ -585,6 +589,9 @@ pub struct GpuPresenter {
     record_copies: Vec<(usize, usize, usize)>,
     glyph_cache: morf_gpu::glyph::GlyphAtlasCache,
     require_gpu: bool,
+    retry_gate: GpuRetryGate,
+    last_failure_at: Option<std::time::Instant>,
+    last_driver_reprobe_at: Option<std::time::Instant>,
     #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
     vulkan: Option<Box<vulkan::VulkanDevice>>,
     #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
@@ -641,7 +648,7 @@ impl GpuPresenter {
             Ok(r) => r,
             Err(_) => unreachable!("non-zero ring capacity"),
         };
-        Self {
+        let mut presenter = Self {
             caps,
             frame_index: 0,
             ring,
@@ -653,12 +660,193 @@ impl GpuPresenter {
             record_copies: Vec::new(),
             glyph_cache: morf_gpu::glyph::GlyphAtlasCache::default(),
             require_gpu: false,
+            retry_gate: GpuRetryGate::new(
+                AdapterProbeInfo::no_hardware("cpu").fingerprint,
+                3,
+                500,
+                8_000,
+            ),
+            last_failure_at: None,
+            last_driver_reprobe_at: None,
             #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
             vulkan,
             #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
             metal,
             #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
             d3d11,
+        };
+        let fp = presenter.driver_fingerprint();
+        presenter.retry_gate = GpuRetryGate::new(fp, 3, 500, 8_000);
+        presenter
+    }
+
+    /// Lightweight platform hardware adapter fingerprint probe (real Vulkan `VkPhysicalDeviceProperties`,
+    /// D3D11 `DXGI_ADAPTER_DESC1`, or Metal `MTLDevice` `registryID`/name) without creating a full device.
+    #[must_use]
+    pub fn probe_driver_fingerprint() -> AdapterProbeInfo {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        {
+            vulkan::probe_driver_fingerprint()
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        {
+            morf_hal_metal::probe_driver_fingerprint()
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        {
+            morf_hal_d3d11::probe_driver_fingerprint()
+        }
+        #[cfg(not(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")),
+        )))]
+        {
+            let backend = if cfg!(target_os = "linux") {
+                "vulkan"
+            } else if cfg!(target_os = "macos") {
+                "metal"
+            } else if cfg!(target_os = "windows") {
+                "d3d11"
+            } else {
+                "cpu"
+            };
+            AdapterProbeInfo::no_hardware(backend)
+        }
+    }
+
+    /// Returns the real [`DriverFingerprint`] of the currently active backend/adapter.
+    #[must_use]
+    pub fn driver_fingerprint(&self) -> DriverFingerprint {
+        let backend = match self.caps.backend {
+            GpuActiveBackend::Vulkan => "vulkan",
+            GpuActiveBackend::Metal => "metal",
+            GpuActiveBackend::D3d11 => "d3d11",
+            GpuActiveBackend::ParallelCpu => "cpu",
+        };
+        let (vendor_id, device_id) = self.adapter_pci_ids();
+        let ver = self.adapter_driver_version();
+        let name = self.adapter_name();
+        let driver_version = if !ver.is_empty() && !name.is_empty() && ver != name {
+            format!("{ver} ({name})")
+        } else if !ver.is_empty() {
+            ver.to_owned()
+        } else if !name.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+        };
+        DriverFingerprint {
+            backend: backend.to_owned(),
+            vendor_id,
+            device_id,
+            driver_version,
+        }
+    }
+
+    /// Records a classified GPU submission failure and returns the [`GpuRecoveryAction`] selected by
+    /// [`morf_hal_core::resilience::PresentationPolicy`].
+    pub fn record_submit_failure(
+        &mut self,
+        class: GpuErrorClass,
+        now: std::time::Instant,
+    ) -> GpuRecoveryAction {
+        let fp = self.driver_fingerprint();
+        self.last_failure_at = Some(now);
+        let action = self.retry_gate.record_failure(class, fp);
+        if matches!(action, GpuRecoveryAction::RetireToCpuFallback) {
+            self.last_driver_reprobe_at = Some(now);
+        }
+        action
+    }
+
+    /// Resets bounded recovery counters after a hardware-dispatched frame succeeds.
+    pub fn record_submit_success(&mut self) {
+        let fp = self.driver_fingerprint();
+        self.last_failure_at = None;
+        self.last_driver_reprobe_at = None;
+        self.retry_gate.record_success(Some(fp));
+    }
+
+    /// Throttled check (`max_cooldown_ms`, 8 s) for whether a retired GPU path should re-probe
+    /// the live platform [`DriverFingerprint`] to detect a driver update or adapter hotplug.
+    pub fn should_reprobe_driver_fingerprint(&mut self, now: std::time::Instant) -> bool {
+        if !self.retry_gate.is_retired() {
+            return false;
+        }
+        let interval_ms = self.retry_gate.max_cooldown_ms();
+        let ready = self.last_driver_reprobe_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev).as_millis() as u64 >= interval_ms
+        });
+        if ready {
+            self.last_driver_reprobe_at = Some(now);
+        }
+        ready
+    }
+
+    /// Evaluates whether hardware presentation may be retried based on elapsed cooldown time and
+    /// whether `current_fp` differs from the [`DriverFingerprint`] that last failed.
+    #[must_use]
+    pub fn evaluate_hardware_retry(
+        &self,
+        now: std::time::Instant,
+        current_fp: &DriverFingerprint,
+    ) -> HardwareRetryDecision {
+        let elapsed_ms = self.last_failure_at.map_or(u64::MAX, |t| {
+            now.saturating_duration_since(t).as_millis() as u64
+        });
+        self.retry_gate.evaluate_retry(elapsed_ms, current_fp)
+    }
+
+    /// Current bounded recovery gate state.
+    #[must_use]
+    pub const fn retry_gate(&self) -> &GpuRetryGate {
+        &self.retry_gate
+    }
+
+    /// Validates premultiplied-alpha, sRGB color-space, and tight row-pitch invariants before
+    /// presenting a CPU fallback buffer over a native surface.
+    pub const fn validate_cpu_fallback_buffer(
+        width: u32,
+        height: u32,
+        byte_len: usize,
+    ) -> Result<CpuFallbackPixelContract, &'static str> {
+        let contract = CpuFallbackPixelContract::rgba8_premul_srgb(width, height);
+        match contract.validate_buffer(byte_len) {
+            Ok(()) => Ok(contract),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Marks the active swapchain dirty so the next frame rebuilds it cleanly without retiring GPU.
+    pub fn invalidate_swapchain(&mut self) {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() {
+            dev.invalidate_swapchain();
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() {
+            dev.invalidate_swapchain();
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_mut() {
+            dev.invalidate_swapchain();
+        }
+    }
+
+    /// Evicts transient GPU caches/pools under OOM pressure for bounded recovery.
+    pub fn reclaim_memory_for_oom(&mut self) {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(dev) = self.vulkan.as_mut() {
+            dev.shrink_caches_for_oom();
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(dev) = self.metal.as_mut() {
+            dev.shrink_caches_for_oom();
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(dev) = self.d3d11.as_mut() {
+            dev.shrink_caches_for_oom();
         }
     }
 

@@ -547,3 +547,82 @@ fn stroke_window_validator_rejects_inverted_root_oob_and_scratch_overflow() {
         RootPx { x: 15, y: 12 }
     );
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn consolidated_metal_executor_validates_uploads_draws_and_shader_bindings() {
+    use morf_hal_core::atlas::{AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect};
+    use morf_hal_core::BlendMode;
+    use morf_hal_metal::metal_device_id;
+
+    let mut staging = [0u8; 64];
+    let atlas_desc = AtlasTextureDesc {
+        id: AtlasTextureId(1),
+        width: 4,
+        height: 4,
+        format: AtlasFormat::Rgba8Unorm,
+        storage: false,
+    };
+    let atlases = [(core::ptr::null_mut(), atlas_desc)];
+    // SAFETY: null Metal handles are never dereferenced on validation / non-macOS paths; `staging` is live.
+    let mut exec = unsafe {
+        MetalFfiExecutor::new(
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &[],
+            staging.as_mut_ptr(),
+            staging.len(),
+            &atlases,
+        )
+    };
+    // Upload slice copies bytes into staging and rejects out-of-bounds.
+    assert_eq!(exec.upload_slice(8, &[1, 2, 3, 4]), Ok(4));
+    assert_eq!(&staging[8..12], &[1, 2, 3, 4]);
+    assert!(matches!(exec.upload_slice(60, &[0u8; 8]), Err(FfiError::UploadOutOfBounds { .. })));
+
+    // Commands outside a render pass fail with exact FfiError variants.
+    assert_eq!(
+        exec.draw_instanced(morf_hal_core::ffi::DrawCall {
+            vertex_count: 6,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        }),
+        Err(FfiError::CommandOutsideRenderPass("DrawInstanced"))
+    );
+    assert_eq!(
+        exec.bind_shader(None, BlendMode::SrcOver),
+        Err(FfiError::CommandOutsideRenderPass("BindShader"))
+    );
+    assert_eq!(exec.end_render_pass(), Err(FfiError::NoActiveRenderPass));
+
+    // Inside a pass, atlas upload and present are rejected; unknown pipelines are rejected.
+    exec.begin_render_pass(RenderPassDesc { width: 64, height: 64, clear_color: None })
+        .expect("begin pass");
+    assert_eq!(
+        exec.upload_atlas_rect(AtlasUploadDesc {
+            texture: AtlasTextureId(1),
+            rect: AtlasUploadRect { x: 0, y: 0, width: 1, height: 1 },
+            format: AtlasFormat::Rgba8Unorm,
+            bytes: &[0u8; 4],
+            bytes_per_row: 4,
+        }),
+        Err(FfiError::UploadInsideRenderPass)
+    );
+    assert_eq!(exec.present(morf_hal_core::ffi::SurfaceId(0)), Err(FfiError::PresentInsideRenderPass));
+    assert_eq!(exec.bind_pipeline(morf_hal_core::ffi::PipelineId(0)), Err(FfiError::UnknownPipeline(morf_hal_core::ffi::PipelineId(0))));
+    assert_eq!(
+        exec.bind_shader(Some(9), BlendMode::SrcOver),
+        Err(FfiError::Backend("shader slot outside the frame's shaders"))
+    );
+    assert_eq!(
+        exec.bind_shader(None, BlendMode::Multiply),
+        Err(FfiError::Backend("shader/blend pipeline missing"))
+    );
+
+    // Metal 64-bit registryID -> non-zero 32-bit device_id mapping.
+    assert_eq!(metal_device_id(0x0000_0001_0000_042a), 0x0000_042a);
+    assert_eq!(metal_device_id(0x0000_0002_0000_0000), 0x0000_0002);
+    assert_eq!(metal_device_id(0), 0);
+}

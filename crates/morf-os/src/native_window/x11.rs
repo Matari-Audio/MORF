@@ -8,14 +8,13 @@ use super::linux_sys::{
     x11_keysym, x11_mods,
 };
 use super::{
-    NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods, RawSurfaceHandle,
-    WindowError, rgba_to_bgra,
+    NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey, NativeMods,
+    RawSurfaceHandle, WindowError, rgba_to_bgra,
 };
 use std::ffi::{CStr, c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use std::os::fd::AsRawFd;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const _: () = assert!(
     std::mem::size_of::<c_long>() == 8
@@ -45,6 +44,7 @@ macro_rules! opt_sym {
 }
 
 unsafe extern "C" {
+    fn free(ptr: *mut c_void);
     fn shmget(key: c_int, size: usize, shmflg: c_int) -> c_int;
     fn shmat(shmid: c_int, shmaddr: *const c_void, shmflg: c_int) -> *mut c_void;
     fn shmdt(shmaddr: *const c_void) -> c_int;
@@ -848,15 +848,362 @@ impl IncrAssembler {
     }
 }
 
-type XErrorHandler = Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>;
-static X11_ERR_LOCK: Mutex<()> = Mutex::new(());
-static X11_SHM_ERR: AtomicBool = AtomicBool::new(false);
-unsafe extern "C" fn x11_ignore_error(_dpy: Ptr, _ev: Ptr) -> c_int {
-    0
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XcbVoidCookie {
+    sequence: u32,
 }
-unsafe extern "C" fn x11_record_shm_error(_dpy: Ptr, _ev: Ptr) -> c_int {
-    X11_SHM_ERR.store(true, Ordering::Release);
-    0
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XcbGetPropertyCookie {
+    sequence: u32,
+}
+
+#[repr(C)]
+struct XcbGetPropertyReply {
+    response_type: u8,
+    format: u8,
+    sequence: u16,
+    length: u32,
+    ty: u32,
+    bytes_after: u32,
+    value_len: u32,
+    pad0: [u8; 12],
+}
+
+/// Process-wide cached `libX11-xcb` / `libxcb` / `libxcb-shm` symbol table.
+///
+/// Loaded once via `OnceLock` so repeated X11 window opens never increment `dlopen` refcounts.
+struct XcbFns {
+    get_conn: unsafe extern "C" fn(Ptr) -> Ptr,
+    request_check: unsafe extern "C" fn(Ptr, XcbVoidCookie) -> Ptr,
+    generate_id: unsafe extern "C" fn(Ptr) -> u32,
+    change_property_checked:
+        unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u8, u32, *const c_void) -> XcbVoidCookie,
+    send_event_checked: unsafe extern "C" fn(Ptr, u8, u32, u32, *const c_char) -> XcbVoidCookie,
+    set_input_focus_checked: unsafe extern "C" fn(Ptr, u8, u32, u32) -> XcbVoidCookie,
+    get_property: unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u32, u32) -> XcbGetPropertyCookie,
+    get_property_reply:
+        unsafe extern "C" fn(Ptr, XcbGetPropertyCookie, *mut Ptr) -> *mut XcbGetPropertyReply,
+    get_property_value: unsafe extern "C" fn(*const XcbGetPropertyReply) -> *const c_void,
+    shm_attach_checked: Option<unsafe extern "C" fn(Ptr, u32, u32, u8) -> XcbVoidCookie>,
+    shm_detach_checked: Option<unsafe extern "C" fn(Ptr, u32) -> XcbVoidCookie>,
+}
+
+impl XcbFns {
+    fn load() -> Option<Self> {
+        let x11_xcb = unsafe { dlopen(c"libX11-xcb.so.1".as_ptr(), 1) };
+        if x11_xcb.is_null() {
+            return None;
+        }
+        let get_conn = opt_sym!(
+            x11_xcb,
+            "XGetXCBConnection",
+            unsafe extern "C" fn(Ptr) -> Ptr
+        )?;
+        let xcb = unsafe { dlopen(c"libxcb.so.1".as_ptr(), 1) };
+        if xcb.is_null() {
+            return None;
+        }
+        let xcb_shm = unsafe { dlopen(c"libxcb-shm.so.0".as_ptr(), 1) };
+        let (shm_attach_checked, shm_detach_checked) = if xcb_shm.is_null() {
+            (None, None)
+        } else {
+            (
+                opt_sym!(
+                    xcb_shm,
+                    "xcb_shm_attach_checked",
+                    unsafe extern "C" fn(Ptr, u32, u32, u8) -> XcbVoidCookie
+                ),
+                opt_sym!(
+                    xcb_shm,
+                    "xcb_shm_detach_checked",
+                    unsafe extern "C" fn(Ptr, u32) -> XcbVoidCookie
+                ),
+            )
+        };
+        Some(Self {
+            get_conn,
+            request_check: opt_sym!(
+                xcb,
+                "xcb_request_check",
+                unsafe extern "C" fn(Ptr, XcbVoidCookie) -> Ptr
+            )?,
+            generate_id: opt_sym!(xcb, "xcb_generate_id", unsafe extern "C" fn(Ptr) -> u32)?,
+            change_property_checked: opt_sym!(
+                xcb,
+                "xcb_change_property_checked",
+                unsafe extern "C" fn(
+                    Ptr,
+                    u8,
+                    u32,
+                    u32,
+                    u32,
+                    u8,
+                    u32,
+                    *const c_void,
+                ) -> XcbVoidCookie
+            )?,
+            send_event_checked: opt_sym!(
+                xcb,
+                "xcb_send_event_checked",
+                unsafe extern "C" fn(Ptr, u8, u32, u32, *const c_char) -> XcbVoidCookie
+            )?,
+            set_input_focus_checked: opt_sym!(
+                xcb,
+                "xcb_set_input_focus_checked",
+                unsafe extern "C" fn(Ptr, u8, u32, u32) -> XcbVoidCookie
+            )?,
+            get_property: opt_sym!(
+                xcb,
+                "xcb_get_property",
+                unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u32, u32) -> XcbGetPropertyCookie
+            )?,
+            get_property_reply: opt_sym!(
+                xcb,
+                "xcb_get_property_reply",
+                unsafe extern "C" fn(
+                    Ptr,
+                    XcbGetPropertyCookie,
+                    *mut Ptr,
+                ) -> *mut XcbGetPropertyReply
+            )?,
+            get_property_value: opt_sym!(
+                xcb,
+                "xcb_get_property_value",
+                unsafe extern "C" fn(*const XcbGetPropertyReply) -> *const c_void
+            )?,
+            shm_attach_checked,
+            shm_detach_checked,
+        })
+    }
+}
+
+static XCB_FNS: std::sync::OnceLock<Option<XcbFns>> = std::sync::OnceLock::new();
+
+/// Checked XCB request dispatcher over an existing Xlib `Display*` (`XGetXCBConnection`).
+///
+/// Crucially, we NEVER call `XSetEventQueueOwner(..., XCBOwnsEventQueue)` — Xlib keeps event
+/// queue ownership so XIM (`XFilterEvent`) and XEmbed (`FocusIn` / `ClientMessage`) continue
+/// working identically, while fallible requests check their per-request XCB cookies directly
+/// without ever mutating the process-global `XSetErrorHandler`.
+struct XcbChecked {
+    conn: Ptr,
+    fns: &'static XcbFns,
+}
+
+impl XcbChecked {
+    fn load(dpy: Ptr) -> Option<Self> {
+        let fns = XCB_FNS.get_or_init(XcbFns::load).as_ref()?;
+        let conn = unsafe { (fns.get_conn)(dpy) };
+        if conn.is_null() {
+            return None;
+        }
+        Some(Self { conn, fns })
+    }
+
+    fn check(&self, cookie: XcbVoidCookie) -> bool {
+        let err = unsafe { (self.fns.request_check)(self.conn, cookie) };
+        if err.is_null() {
+            true
+        } else {
+            unsafe { free(err) };
+            false
+        }
+    }
+
+    fn replace_property_u32_checked(
+        &self,
+        window: u32,
+        property: u32,
+        ty: u32,
+        values: &[u32],
+    ) -> bool {
+        let cookie = unsafe {
+            (self.fns.change_property_checked)(
+                self.conn,
+                0, // PropModeReplace
+                window,
+                property,
+                ty,
+                32,
+                values.len() as u32,
+                values.as_ptr().cast(),
+            )
+        };
+        self.check(cookie)
+    }
+
+    fn replace_property_bytes_checked(
+        &self,
+        window: u32,
+        property: u32,
+        ty: u32,
+        bytes: &[u8],
+    ) -> bool {
+        let cookie = unsafe {
+            (self.fns.change_property_checked)(
+                self.conn,
+                0, // PropModeReplace
+                window,
+                property,
+                ty,
+                8,
+                bytes.len() as u32,
+                bytes.as_ptr().cast(),
+            )
+        };
+        self.check(cookie)
+    }
+
+    fn send_event_checked(
+        &self,
+        propagate: bool,
+        destination: u32,
+        event_mask: u32,
+        event_wire: &[u8; 32],
+    ) -> bool {
+        let cookie = unsafe {
+            (self.fns.send_event_checked)(
+                self.conn,
+                u8::from(propagate),
+                destination,
+                event_mask,
+                event_wire.as_ptr().cast(),
+            )
+        };
+        self.check(cookie)
+    }
+
+    fn set_input_focus_checked(&self, revert_to: u8, focus: u32, time: u32) -> bool {
+        let cookie =
+            unsafe { (self.fns.set_input_focus_checked)(self.conn, revert_to, focus, time) };
+        self.check(cookie)
+    }
+
+    fn get_property_u32_vec(
+        &self,
+        window: u32,
+        property: u32,
+        ty: u32,
+        long_length: u32,
+    ) -> Option<Vec<u32>> {
+        let cookie =
+            unsafe { (self.fns.get_property)(self.conn, 0, window, property, ty, 0, long_length) };
+        let mut err: Ptr = null_mut();
+        let reply = unsafe { (self.fns.get_property_reply)(self.conn, cookie, &raw mut err) };
+        if !err.is_null() {
+            unsafe { free(err) };
+        }
+        if reply.is_null() {
+            return None;
+        }
+        let result = unsafe {
+            let r = &*reply;
+            if r.ty == ty && r.format == 32 && r.value_len > 0 {
+                let ptr = (self.fns.get_property_value)(reply).cast::<u32>();
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(std::slice::from_raw_parts(ptr, r.value_len as usize).to_vec())
+                }
+            } else {
+                None
+            }
+        };
+        unsafe { free(reply.cast()) };
+        result
+    }
+
+    fn shm_attach_checked(&self, shmid: u32, read_only: bool) -> Option<u32> {
+        let attach = self.fns.shm_attach_checked?;
+        let seg = unsafe { (self.fns.generate_id)(self.conn) };
+        if seg == 0 {
+            return None;
+        }
+        let cookie = unsafe { attach(self.conn, seg, shmid, u8::from(read_only)) };
+        self.check(cookie).then_some(seg)
+    }
+
+    fn shm_detach_checked(&self, seg: u32) -> bool {
+        let Some(detach) = self.fns.shm_detach_checked else {
+            return false;
+        };
+        let cookie = unsafe { detach(self.conn, seg) };
+        self.check(cookie)
+    }
+}
+
+/// Encodes an X11 wire-format `SelectionNotify` event (32 bytes, native endian) for `xcb_send_event_checked`.
+pub(super) fn encode_xcb_selection_notify(
+    time: u32,
+    requestor: u32,
+    selection: u32,
+    target: u32,
+    property: u32,
+) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    buf[0] = 31; // SelectionNotify
+    buf[4..8].copy_from_slice(&time.to_ne_bytes());
+    buf[8..12].copy_from_slice(&requestor.to_ne_bytes());
+    buf[12..16].copy_from_slice(&selection.to_ne_bytes());
+    buf[16..20].copy_from_slice(&target.to_ne_bytes());
+    buf[20..24].copy_from_slice(&property.to_ne_bytes());
+    buf
+}
+
+/// Encodes an X11 wire-format format-32 `ClientMessage` event (32 bytes, native endian) for `xcb_send_event_checked`.
+pub(super) fn encode_xcb_client_message_32(
+    window: u32,
+    message_type: u32,
+    data: [u32; 5],
+) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    buf[0] = 33; // ClientMessage
+    buf[1] = 32; // format = 32
+    buf[4..8].copy_from_slice(&window.to_ne_bytes());
+    buf[8..12].copy_from_slice(&message_type.to_ne_bytes());
+    for (i, word) in data.into_iter().enumerate() {
+        let off = 12 + i * 4;
+        buf[off..off + 4].copy_from_slice(&word.to_ne_bytes());
+    }
+    buf
+}
+
+/// Encodes an X11 wire-format `KeyPress` (2) / `KeyRelease` (3) event (32 bytes, native endian) for `xcb_send_event_checked`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches X11 core KeyPress/KeyRelease wire event fields 1:1"
+)]
+pub(super) fn encode_xcb_key_event(
+    pressed: bool,
+    keycode: u8,
+    time: u32,
+    root: u32,
+    event_win: u32,
+    child: u32,
+    root_x: i16,
+    root_y: i16,
+    event_x: i16,
+    event_y: i16,
+    state: u16,
+    same_screen: bool,
+) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    buf[0] = if pressed { 2 } else { 3 };
+    buf[1] = keycode;
+    buf[4..8].copy_from_slice(&time.to_ne_bytes());
+    buf[8..12].copy_from_slice(&root.to_ne_bytes());
+    buf[12..16].copy_from_slice(&event_win.to_ne_bytes());
+    buf[16..20].copy_from_slice(&child.to_ne_bytes());
+    buf[20..22].copy_from_slice(&root_x.to_ne_bytes());
+    buf[22..24].copy_from_slice(&root_y.to_ne_bytes());
+    buf[24..26].copy_from_slice(&event_x.to_ne_bytes());
+    buf[26..28].copy_from_slice(&event_y.to_ne_bytes());
+    buf[28..30].copy_from_slice(&state.to_ne_bytes());
+    buf[30] = u8::from(same_screen);
+    buf
 }
 
 struct XShmFns {
@@ -870,8 +1217,6 @@ struct XShmFns {
         c_uint,
         c_uint,
     ) -> *mut XImage,
-    attach: unsafe extern "C" fn(Ptr, *mut XShmSegmentInfo) -> c_int,
-    detach: unsafe extern "C" fn(Ptr, *mut XShmSegmentInfo) -> c_int,
     put_image: unsafe extern "C" fn(
         Ptr,
         c_ulong,
@@ -917,16 +1262,6 @@ impl XShmFns {
                     c_uint,
                 ) -> *mut XImage
             )?,
-            attach: opt_sym!(
-                lib,
-                "XShmAttach",
-                unsafe extern "C" fn(Ptr, *mut XShmSegmentInfo) -> c_int
-            )?,
-            detach: opt_sym!(
-                lib,
-                "XShmDetach",
-                unsafe extern "C" fn(Ptr, *mut XShmSegmentInfo) -> c_int
-            )?,
             put_image: opt_sym!(
                 lib,
                 "XShmPutImage",
@@ -961,14 +1296,14 @@ impl XShmBuffer {
     fn destroy(
         mut self,
         dpy: Ptr,
-        fns: &XShmFns,
-        sync: Option<unsafe extern "C" fn(Ptr, c_int) -> c_int>,
+        flush: unsafe extern "C" fn(Ptr) -> c_int,
+        xcb: Option<&XcbChecked>,
     ) {
         unsafe {
             if self.attached {
-                (fns.detach)(dpy, self.info.as_mut());
-                if let Some(xsync) = sync {
-                    xsync(dpy, 0);
+                flush(dpy);
+                if let Some(xcb) = xcb {
+                    let _ = xcb.shm_detach_checked(self.info.shmseg as u32);
                 }
                 self.attached = false;
             }
@@ -1162,7 +1497,7 @@ pub(super) struct X11Window {
     xdnd: [c_ulong; 10],
     xdnd_src: c_ulong,
     xdnd_has_uri: bool,
-    file_drops: Vec<crate::dnd::InboundDropEvent>,
+    queued: NativeInputQueue,
     pub(super) cur_cursor: c_ulong,
     last_cursor: Option<NativeCursor>,
     last_input_time: u32,
@@ -1171,7 +1506,10 @@ pub(super) struct X11Window {
     outbound_drag: Option<matari_audio_drag_and_drop::X11Session>,
     disconnected: bool,
     close_pending: bool,
+    destroyed: bool,
     keys: crate::keys::KeyGate,
+    // Checked XCB dispatcher over `dpy` (keeps Xlib owning events; zero `XSetErrorHandler`)
+    xcb: Option<XcbChecked>,
     // MIT-SHM state
     shm_fns: Option<XShmFns>,
     shm_buf: Option<XShmBuffer>,
@@ -1231,8 +1569,6 @@ pub(super) struct X11Window {
     set_wm_normal_hints: Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints)>,
     get_wm_normal_hints:
         Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int>,
-    set_input_focus: Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int>,
-    set_error_handler: Option<unsafe extern "C" fn(XErrorHandler) -> XErrorHandler>,
     sync: Option<unsafe extern "C" fn(Ptr, c_int) -> c_int>,
     set_sel_owner: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong) -> c_int>,
     get_sel_owner: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong>,
@@ -1684,16 +2020,6 @@ impl X11Window {
             lib,
             "XGetWMNormalHints",
             unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int
-        );
-        let set_input_focus = opt_sym!(
-            lib,
-            "XSetInputFocus",
-            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int
-        );
-        let set_error_handler = opt_sym!(
-            lib,
-            "XSetErrorHandler",
-            unsafe extern "C" fn(XErrorHandler) -> XErrorHandler
         );
         let sync = opt_sym!(lib, "XSync", unsafe extern "C" fn(Ptr, c_int) -> c_int);
         let intern_atom = opt_sym!(
@@ -2150,6 +2476,7 @@ impl X11Window {
             map_win(dpy, win);
             flush(dpy);
         }
+        let xcb = XcbChecked::load(dpy);
         let shm_fns = XShmFns::load(dpy);
         let ime_state = Box::into_raw(Box::new(X11ImeState::new()));
         let (xim, xic) = Self::init_xim(lib, dpy, win, xfree, ime_state);
@@ -2196,7 +2523,7 @@ impl X11Window {
             xdnd,
             xdnd_src: 0,
             xdnd_has_uri: false,
-            file_drops: Vec::new(),
+            queued: NativeInputQueue::new(),
             cur_cursor: 0,
             last_cursor: None,
             last_input_time: 0,
@@ -2205,7 +2532,9 @@ impl X11Window {
             outbound_drag: None,
             disconnected: false,
             close_pending: false,
+            destroyed: false,
             keys: crate::keys::KeyGate::default(),
+            xcb,
             shm_fns,
             shm_buf: None,
             shm_disabled: false,
@@ -2237,8 +2566,6 @@ impl X11Window {
             va_create_nested_list,
             set_wm_normal_hints,
             get_wm_normal_hints,
-            set_input_focus,
-            set_error_handler,
             sync,
             set_sel_owner,
             get_sel_owner,
@@ -2740,9 +3067,8 @@ impl X11Window {
         Arc::clone(&self.wake)
     }
     pub(super) fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
-        if !self.ime_state.is_null() {
-            out.append(&mut unsafe { &mut *self.ime_state }.events);
-        }
+        self.pump_x11_events();
+        self.queued.drain_ime_into(out);
     }
     pub(super) fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
         if self.xic.is_null() {
@@ -2829,24 +3155,8 @@ impl X11Window {
             .map(|f| parse_xft_dpi(unsafe { f(self.dpy) }))
     }
 
-    fn with_ignored_x11_errors<R>(&self, f: impl FnOnce() -> R) -> R {
-        let Some(set_handler) = self.set_error_handler else {
-            return f();
-        };
-        let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = unsafe { set_handler(Some(x11_ignore_error)) };
-        let res = f();
-        if let Some(sync) = self.sync {
-            unsafe { sync(self.dpy, 0) };
-        } else {
-            unsafe { (self.flush)(self.dpy) };
-        }
-        unsafe { set_handler(prev) };
-        res
-    }
-
     fn serve_selection_request(&self, req: &XSelectionRequestEvent) {
-        let Some(se) = self.send_event else {
+        let Some(xcb) = self.xcb.as_ref() else {
             return;
         };
         let prop = if req.property != 0 {
@@ -2854,71 +3164,44 @@ impl X11Window {
         } else {
             req.target
         };
-        let mut notify_prop = 0;
-        self.with_ignored_x11_errors(|| {
-            if req.selection == self.atom_clipboard
-                && self.atom_clipboard != 0
-                && let Some(cp) = self.change_prop
-            {
-                if req.target == self.atom_targets && self.atom_targets != 0 {
-                    let mut targets = [self.atom_targets, self.atom_utf8, 31 as c_ulong];
-                    let atom_ty = if self.atom_atom != 0 {
-                        self.atom_atom
-                    } else {
-                        4
-                    };
-                    unsafe {
-                        cp(
-                            self.dpy,
-                            req.requestor,
-                            prop,
-                            atom_ty,
-                            32,
-                            0,
-                            targets.as_mut_ptr().cast(),
-                            targets.len() as c_int,
-                        )
-                    };
-                    notify_prop = prop;
-                } else if (req.target == self.atom_utf8 || req.target == 31)
-                    && let Some(ref text) = self.clipboard
-                {
-                    unsafe {
-                        cp(
-                            self.dpy,
-                            req.requestor,
-                            prop,
-                            req.target,
-                            8,
-                            0,
-                            text.as_ptr(),
-                            text.len() as c_int,
-                        )
-                    };
-                    notify_prop = prop;
+        let mut notify_prop = 0u32;
+        unsafe { (self.flush)(self.dpy) };
+        if req.selection == self.atom_clipboard && self.atom_clipboard != 0 {
+            if req.target == self.atom_targets && self.atom_targets != 0 {
+                let targets = [self.atom_targets as u32, self.atom_utf8 as u32, 31u32];
+                let atom_ty = if self.atom_atom != 0 {
+                    self.atom_atom as u32
+                } else {
+                    4
+                };
+                if xcb.replace_property_u32_checked(
+                    req.requestor as u32,
+                    prop as u32,
+                    atom_ty,
+                    &targets,
+                ) {
+                    notify_prop = prop as u32;
                 }
-            }
-            let mut notify = XSelectionEvent {
-                ev_type: 31,
-                serial: 0,
-                send_event: 1,
-                display: self.dpy,
-                requestor: req.requestor,
-                selection: req.selection,
-                target: req.target,
-                property: notify_prop,
-                time: req.time,
-            };
-            unsafe {
-                se(
-                    self.dpy,
-                    req.requestor,
-                    0,
-                    0,
-                    (&mut notify as *mut XSelectionEvent).cast(),
+            } else if (req.target == self.atom_utf8 || req.target == 31)
+                && let Some(ref text) = self.clipboard
+                && xcb.replace_property_bytes_checked(
+                    req.requestor as u32,
+                    prop as u32,
+                    req.target as u32,
+                    text.as_bytes(),
                 )
-            };
-        });
+            {
+                notify_prop = prop as u32;
+            }
+        }
+        let wire = encode_xcb_selection_notify(
+            req.time as u32,
+            req.requestor as u32,
+            req.selection as u32,
+            req.target as u32,
+            notify_prop,
+        );
+        let _ = xcb.send_event_checked(false, req.requestor as u32, 0, &wire);
     }
 
     pub(super) fn clipboard_get(&self) -> Option<String> {
@@ -3113,113 +3396,83 @@ impl X11Window {
         if self.parent == 0 {
             return;
         }
-        let (Some(se), Some(k2c)) = (self.send_event, self.keysym_to_keycode) else {
+        let (Some(xcb), Some(k2c)) = (self.xcb.as_ref(), self.keysym_to_keycode) else {
             return;
         };
         let kc = unsafe { k2c(self.dpy, x11_key_to_keysym(key)) };
         if kc == 0 {
             return;
         }
-        let state = (if mods.shift { 1 } else { 0 })
+        let state = (if mods.shift { 1u16 } else { 0 })
             | (if mods.ctrl { 4 } else { 0 })
             | (if mods.alt { 8 } else { 0 })
             | (if mods.meta { 64 } else { 0 });
-        let mut ev = XKeyEvent {
-            ev_type: if pressed { 2 } else { 3 },
-            serial: 0,
-            send_event: 1,
-            display: self.dpy,
-            window: self.parent,
-            root: self.root_win,
-            subwindow: 0,
-            time: 0,
-            x: 0,
-            y: 0,
-            x_root: 0,
-            y_root: 0,
+        let wire = encode_xcb_key_event(
+            pressed,
+            kc,
+            0,
+            self.root_win as u32,
+            self.parent as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
             state,
-            keycode: c_uint::from(kc),
-            same_screen: 1,
-        };
-        let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = self
-            .set_error_handler
-            .map(|seh| unsafe { seh(Some(x11_ignore_error)) });
-        unsafe {
-            se(
-                self.dpy,
-                self.parent,
-                0,
-                if pressed { 1 } else { 2 },
-                (&mut ev as *mut XKeyEvent).cast(),
-            );
-            if let Some(xsync) = self.sync {
-                xsync(self.dpy, 0);
-            } else {
-                (self.flush)(self.dpy);
-            }
-        }
-        if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
-            unsafe { seh(p) };
-        }
+            true,
+        );
+        unsafe { (self.flush)(self.dpy) };
+        let _ = xcb.send_event_checked(
+            false,
+            self.parent as u32,
+            if pressed { 1 } else { 2 },
+            &wire,
+        );
     }
     pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
         self.keys
             .set(claims, self.parent != 0 && self.parent != self.root_win);
     }
     fn forward_raw_key(&mut self, ev: &XEventBuf) {
-        let Some(se) = self.send_event else {
+        let Some(xcb) = self.xcb.as_ref() else {
             return;
         };
         if self.parent == 0 {
             return;
         }
-        let mut key = unsafe { std::ptr::read((ev as *const XEventBuf).cast::<XKeyEvent>()) };
-        (key.window, key.subwindow, key.send_event) = (self.parent, 0, 1);
-        let mask = if key.ev_type == 2 { 1 } else { 2 };
-        let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = self
-            .set_error_handler
-            .map(|seh| unsafe { seh(Some(x11_ignore_error)) });
-        unsafe {
-            se(
-                self.dpy,
-                self.parent,
-                1,
-                mask,
-                (&mut key as *mut XKeyEvent).cast(),
-            );
-            (self.flush)(self.dpy);
-        }
-        if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
-            unsafe { seh(p) };
-        }
+        let key = unsafe { std::ptr::read((ev as *const XEventBuf).cast::<XKeyEvent>()) };
+        let pressed = key.ev_type == 2;
+        let mask = if pressed { 1u32 } else { 2u32 };
+        let wire = encode_xcb_key_event(
+            pressed,
+            key.keycode as u8,
+            key.time as u32,
+            key.root as u32,
+            self.parent as u32,
+            0,
+            key.x_root as i16,
+            key.y_root as i16,
+            key.x as i16,
+            key.y as i16,
+            key.state as u16,
+            key.same_screen != 0,
+        );
+        unsafe { (self.flush)(self.dpy) };
+        let _ = xcb.send_event_checked(true, self.parent as u32, mask, &wire);
     }
     pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
-        if let Some(f) = self.set_input_focus {
-            let target = if focused {
-                self.win
-            } else if self.parent != 0 {
-                self.parent
-            } else {
-                return;
-            };
-            let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = self
-                .set_error_handler
-                .map(|seh| unsafe { seh(Some(x11_ignore_error)) });
-            unsafe {
-                f(self.dpy, target, 2, 0);
-                if let Some(xsync) = self.sync {
-                    xsync(self.dpy, 0);
-                } else {
-                    (self.flush)(self.dpy);
-                }
-            }
-            if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
-                unsafe { seh(p) };
-            }
-        }
+        let Some(xcb) = self.xcb.as_ref() else {
+            return;
+        };
+        let target = if focused {
+            self.win
+        } else if self.parent != 0 {
+            self.parent
+        } else {
+            return;
+        };
+        unsafe { (self.flush)(self.dpy) };
+        let _ = xcb.set_input_focus_checked(2, target as u32, 0);
     }
     pub(super) fn start_outbound_drag(
         &mut self,
@@ -3264,7 +3517,7 @@ impl X11Window {
             Err(err) => Err(OutboundStartErr::Failed(err.to_string())),
         }
     }
-    fn pump_outbound_drag(&mut self, out: &mut Vec<NativeEvent>) {
+    fn pump_outbound_drag(&mut self) {
         use x11rb::connection::Connection;
         let (Some(session), Some(conn)) = (self.outbound_drag.as_mut(), self.x11rb_conn.as_deref())
         else {
@@ -3275,7 +3528,8 @@ impl X11Window {
             match conn.poll_for_event() {
                 Ok(Some(ev)) => {
                     if let Some((x, y, state)) = super::dnd_outbound::x11_lmb_release_event(&ev) {
-                        out.push(NativeEvent::PointerUp(1, x, y, x11_mods(state)));
+                        self.queued
+                            .push(NativeEvent::PointerUp(1, x, y, x11_mods(state)));
                     }
                     match session.handle_event(conn, &ev) {
                         Ok(matari_audio_drag_and_drop::X11SessionStatus::Active) => {}
@@ -3307,7 +3561,7 @@ impl X11Window {
     }
     pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
         if self.close_pending
-            || !self.file_drops.is_empty()
+            || !self.queued.is_empty()
             || self.pending_dock_resize.is_some()
             || (!self.ime_state.is_null() && !unsafe { &*self.ime_state }.events.is_empty())
         {
@@ -3372,30 +3626,13 @@ impl X11Window {
         if target == 0 || msg_type == 0 {
             return;
         }
-        let Some(se) = self.send_event else {
+        let Some(xcb) = self.xcb.as_ref() else {
             return;
         };
-        let mut cm = XClientMessageEvent {
-            ev_type: 33,
-            serial: 0,
-            send_event: 1,
-            display: self.dpy,
-            window: target,
-            message_type: msg_type,
-            format: 32,
-            data,
-        };
-        self.with_ignored_x11_errors(|| {
-            unsafe {
-                se(
-                    self.dpy,
-                    target,
-                    0,
-                    0,
-                    (&mut cm as *mut XClientMessageEvent).cast(),
-                )
-            };
-        });
+        let wire =
+            encode_xcb_client_message_32(target as u32, msg_type as u32, data.map(|w| w as u32));
+        unsafe { (self.flush)(self.dpy) };
+        let _ = xcb.send_event_checked(false, target as u32, 0, &wire);
     }
     fn xdnd_has_file_offer(&self, message: &XClientMessageEvent, uri_atom: c_ulong) -> bool {
         if uri_atom == 0 {
@@ -3404,46 +3641,16 @@ impl X11Window {
         if message.data[1] & 1 == 0 {
             return message.data[2..].contains(&(uri_atom as c_long));
         }
-        let (Some(get), Some(free), Some(set_handler)) =
-            (self.get_win_prop, self.xfree, self.set_error_handler)
-        else {
+        let Some(xcb) = self.xcb.as_ref() else {
             return false;
         };
-        let (mut ty, mut fmt, mut count, mut rest, mut data) = (0, 0, 0, 0, null_mut());
         let type_list = self.intern(b"XdndTypeList\0");
         if type_list == 0 {
             return false;
         }
-        let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let status = unsafe {
-            let previous = set_handler(Some(x11_ignore_error));
-            let status = get(
-                self.dpy,
-                message.data[0] as c_ulong,
-                type_list,
-                0,
-                256,
-                0,
-                4,
-                &mut ty,
-                &mut fmt,
-                &mut count,
-                &mut rest,
-                &mut data,
-            );
-            set_handler(previous);
-            status
-        };
-        let matched = status == 0
-            && ty == 4
-            && fmt == 32
-            && !data.is_null()
-            && unsafe { std::slice::from_raw_parts(data.cast::<c_ulong>(), count as usize) }
-                .contains(&uri_atom);
-        if !data.is_null() {
-            unsafe { free(data.cast()) };
-        }
-        matched
+        unsafe { (self.flush)(self.dpy) };
+        xcb.get_property_u32_vec(message.data[0] as u32, type_list as u32, 4, 256)
+            .is_some_and(|atoms| atoms.contains(&(uri_atom as u32)))
     }
     fn fetch_xdnd_uris(&self, time: c_ulong) -> Vec<String> {
         let (Some(cs), Some(ctwe), Some(gwp), Some(xf)) = (
@@ -3520,6 +3727,12 @@ impl X11Window {
         if cm.message_type == enter && enter != 0 {
             self.xdnd_src = cm.data[0] as c_ulong;
             self.xdnd_has_uri = self.xdnd_has_file_offer(cm, uri_atom);
+            if self.xdnd_has_uri {
+                self.queued
+                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Enter(
+                        crate::dnd::DropData::Files(Vec::new()),
+                    )));
+            }
             return true;
         }
         if cm.message_type == pos && pos != 0 {
@@ -3550,16 +3763,18 @@ impl X11Window {
             };
             self.send_xdnd_msg(self.xdnd_src, status, [self.win as c_long, acc, 0, 0, act]);
             if self.xdnd_has_uri {
-                self.file_drops.push(crate::dnd::InboundDropEvent::Hover {
-                    x: wx as f32,
-                    y: wy as f32,
-                });
+                self.queued
+                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Hover {
+                        x: wx as f32,
+                        y: wy as f32,
+                    }));
             }
             return true;
         }
         if cm.message_type == leave && leave != 0 {
             (self.xdnd_src, self.xdnd_has_uri) = (0, false);
-            self.file_drops.push(crate::dnd::InboundDropEvent::Leave);
+            self.queued
+                .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Leave));
             return true;
         }
         if cm.message_type == drop_ev && drop_ev != 0 {
@@ -3586,9 +3801,10 @@ impl X11Window {
             );
             (self.xdnd_src, self.xdnd_has_uri) = (0, false);
             if !paths.is_empty() {
-                self.file_drops.push(crate::dnd::InboundDropEvent::Drop(
-                    crate::dnd::DropData::Files(paths),
-                ));
+                self.queued
+                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Drop(
+                        crate::dnd::DropData::Files(paths),
+                    )));
             }
             return true;
         }
@@ -3596,7 +3812,17 @@ impl X11Window {
     }
 
     pub(super) fn poll_file_drops(&mut self, out: &mut Vec<crate::dnd::InboundDropEvent>) {
-        out.append(&mut self.file_drops);
+        self.pump_x11_events();
+        self.queued.drain_file_drops_into(out);
+    }
+
+    fn flush_ime_state_into_queued(&mut self) {
+        if !self.ime_state.is_null() {
+            let st = unsafe { &mut *self.ime_state };
+            for ime_ev in st.events.drain(..) {
+                self.queued.push(NativeEvent::Ime(ime_ev));
+            }
+        }
     }
 
     fn lookup_key_event(&self, ev: &mut XEventBuf, is_press: bool) -> (c_ulong, String, bool) {
@@ -3659,13 +3885,14 @@ impl X11Window {
         (ks, text, false)
     }
 
-    pub(super) fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
+    fn pump_x11_events(&mut self) {
+        self.flush_ime_state_into_queued();
         if self.close_pending {
             self.close_pending = false;
-            out.push(NativeEvent::CloseRequested);
+            self.queued.push(NativeEvent::CloseRequested);
             return;
         }
-        if self.disconnected {
+        if self.destroyed || self.disconnected {
             return;
         }
         let mut ev = XEventBuf([0; 48]);
@@ -3676,8 +3903,10 @@ impl X11Window {
                 && let Some(fe) = self.filter_event
                 && unsafe { fe((&mut ev as *mut XEventBuf).cast(), 0) } != 0
             {
+                self.flush_ime_state_into_queued();
                 continue;
             }
+            self.flush_ime_state_into_queued();
             let any = unsafe { &*(&ev as *const XEventBuf).cast::<XAnyEvent>() };
             let (ev_win, ev_type) = (any.window, any.ev_type);
             if ev_type == 22 && self.parent != 0 && ev_win == self.parent {
@@ -3697,7 +3926,7 @@ impl X11Window {
                         new_scale,
                     )
                 {
-                    out.push(NativeEvent::ScaleChanged(changed));
+                    self.queued.push(NativeEvent::ScaleChanged(changed));
                 }
                 continue;
             }
@@ -3717,21 +3946,22 @@ impl X11Window {
                             st.clear();
                             st.events.push(NativeImeEvent::Commit(text));
                         }
+                        self.flush_ime_state_into_queued();
                         continue;
                     }
                     let key = x11_keysym(ks, &text);
                     if !self.keys.admit(key, &text, mods, is_press) {
                         self.forward_raw_key(&ev);
-                        out.push(NativeEvent::KeyPassed {
+                        self.queued.push(NativeEvent::KeyPassed {
                             key,
                             mods,
                             pressed: is_press,
                             xkb: None,
                         });
                     } else if is_press {
-                        out.push(NativeEvent::KeyDown { key, text, mods });
+                        self.queued.push(NativeEvent::KeyDown { key, text, mods });
                     } else {
-                        out.push(NativeEvent::KeyUp { key, mods });
+                        self.queued.push(NativeEvent::KeyUp { key, mods });
                     }
                 }
                 4 => {
@@ -3758,11 +3988,11 @@ impl X11Window {
                     }
                     let mods = x11_mods(btn_ev.state as i32);
                     match btn_ev.button {
-                        4 => out.push(NativeEvent::Wheel(0.0, 1.0, mods)),
-                        5 => out.push(NativeEvent::Wheel(0.0, -1.0, mods)),
-                        6 => out.push(NativeEvent::Wheel(-1.0, 0.0, mods)),
-                        7 => out.push(NativeEvent::Wheel(1.0, 0.0, mods)),
-                        btn => out.push(NativeEvent::PointerDown(
+                        4 => self.queued.push(NativeEvent::Wheel(0.0, 1.0, mods)),
+                        5 => self.queued.push(NativeEvent::Wheel(0.0, -1.0, mods)),
+                        6 => self.queued.push(NativeEvent::Wheel(-1.0, 0.0, mods)),
+                        7 => self.queued.push(NativeEvent::Wheel(1.0, 0.0, mods)),
+                        btn => self.queued.push(NativeEvent::PointerDown(
                             btn as u8,
                             btn_ev.x as f32,
                             btn_ev.y as f32,
@@ -3777,7 +4007,7 @@ impl X11Window {
                     self.last_input_time = btn_ev.time as u32;
                     match btn_ev.button {
                         4..=7 => {}
-                        btn => out.push(NativeEvent::PointerUp(
+                        btn => self.queued.push(NativeEvent::PointerUp(
                             btn as u8,
                             btn_ev.x as f32,
                             btn_ev.y as f32,
@@ -3787,21 +4017,21 @@ impl X11Window {
                 }
                 6 => {
                     let mot = unsafe { &*(&ev as *const XEventBuf).cast::<XMotionEvent>() };
-                    out.push(NativeEvent::PointerMove(
+                    self.queued.push(NativeEvent::PointerMove(
                         mot.x as f32,
                         mot.y as f32,
                         x11_mods(mot.state as i32),
                     ));
                 }
-                7 => out.push(NativeEvent::PointerEnter),
-                8 => out.push(NativeEvent::PointerLeave),
+                7 => self.queued.push(NativeEvent::PointerEnter),
+                8 => self.queued.push(NativeEvent::PointerLeave),
                 9 => {
                     if !self.xic.is_null()
                         && let Some(f) = self.set_ic_focus
                     {
                         unsafe { f(self.xic) };
                     }
-                    out.push(NativeEvent::FocusChanged(true));
+                    self.queued.push(NativeEvent::FocusChanged(true));
                 }
                 10 => {
                     if !self.xic.is_null()
@@ -3811,10 +4041,11 @@ impl X11Window {
                     }
                     if !self.ime_state.is_null() {
                         unsafe { &mut *self.ime_state }.clear();
+                        self.flush_ime_state_into_queued();
                     }
-                    out.push(NativeEvent::FocusChanged(false));
+                    self.queued.push(NativeEvent::FocusChanged(false));
                 }
-                12 => out.push(NativeEvent::Expose),
+                12 => self.queued.push(NativeEvent::Expose),
                 22 => {
                     if !pending_resize.is_some_and(|(_, _, fp)| fp) {
                         let cfg = unsafe { &*(&ev as *const XEventBuf).cast::<XConfigureEvent>() };
@@ -3832,14 +4063,14 @@ impl X11Window {
                         && cm.data[0] as c_ulong == self.atom_wm_delete
                         && cm.message_type == self.atom_wm_protocols
                     {
-                        out.push(NativeEvent::CloseRequested);
+                        self.queued.push(NativeEvent::CloseRequested);
                     }
                 }
                 _ => {}
             }
         }
         if let Some((w, h)) = self.pending_dock_resize.take() {
-            out.push(NativeEvent::Resize(w, h));
+            self.queued.push(NativeEvent::Resize(w, h));
         }
         if let Some((w, h, from_parent)) = pending_resize
             && (w, h) != (self.cur_w, self.cur_h)
@@ -3851,16 +4082,21 @@ impl X11Window {
                     (self.flush)(self.dpy);
                 }
             }
-            out.push(NativeEvent::Resize(w, h));
+            self.queued.push(NativeEvent::Resize(w, h));
         }
-        self.pump_outbound_drag(out);
+        self.pump_outbound_drag();
+    }
+
+    pub(super) fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
+        self.pump_x11_events();
+        self.queued.drain_into(out);
     }
 
     fn ensure_shm_buffer(&mut self, w: u32, h: u32) -> bool {
         if self.shm_disabled {
             return false;
         }
-        let Some(fns) = self.shm_fns.as_ref() else {
+        let (Some(fns), Some(xcb)) = (self.shm_fns.as_ref(), self.xcb.as_ref()) else {
             return false;
         };
         if self
@@ -3871,7 +4107,7 @@ impl X11Window {
             return true;
         }
         if let Some(old) = self.shm_buf.take() {
-            old.destroy(self.dpy, fns, self.sync);
+            old.destroy(self.dpy, self.flush, Some(xcb));
         }
         let mut info = Box::new(XShmSegmentInfo {
             shmseg: 0,
@@ -3941,21 +4177,13 @@ impl X11Window {
         }
 
         let attached = {
-            let _guard = X11_ERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            X11_SHM_ERR.store(false, Ordering::Release);
-            let prev = self
-                .set_error_handler
-                .map(|seh| unsafe { seh(Some(x11_record_shm_error)) });
-            let ok = unsafe { (fns.attach)(self.dpy, info.as_mut()) } != 0;
-            if let Some(xsync) = self.sync {
-                unsafe { xsync(self.dpy, 0) };
+            unsafe { (self.flush)(self.dpy) };
+            if let Some(seg) = xcb.shm_attach_checked(shmid as u32, false) {
+                info.shmseg = c_ulong::from(seg);
+                true
             } else {
-                unsafe { (self.flush)(self.dpy) };
+                false
             }
-            if let (Some(seh), Some(p)) = (self.set_error_handler, prev) {
-                unsafe { seh(p) };
-            }
-            ok && !X11_SHM_ERR.load(Ordering::Acquire)
         };
         // Mark segment for automatic kernel reclaim once both server and client detach.
         unsafe { shmctl(shmid, IPC_RMID, null_mut()) };
@@ -4227,14 +4455,18 @@ impl X11Window {
         }
     }
     pub(super) fn destroy(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
         if let (Some(session), Some(conn)) = (self.outbound_drag.take(), self.x11rb_conn.as_deref())
         {
             let _ = session.cancel(conn);
         }
         self.x11rb_conn = None;
         self.last_cursor = None;
-        if let (Some(shm), Some(fns)) = (self.shm_buf.take(), self.shm_fns.as_ref()) {
-            shm.destroy(self.dpy, fns, self.sync);
+        if let Some(shm) = self.shm_buf.take() {
+            shm.destroy(self.dpy, self.flush, self.xcb.as_ref());
         }
         if !self.xic.is_null() {
             if let Some(dic) = self.destroy_ic {
@@ -4286,6 +4518,12 @@ impl X11Window {
             (self.close_dpy)(self.dpy);
             dlclose(self.lib);
         }
+    }
+}
+
+impl Drop for X11Window {
+    fn drop(&mut self) {
+        self.destroy();
     }
 }
 
@@ -4559,6 +4797,138 @@ mod tests {
         win.shm_disabled = true;
         win.present_rgba8(64, 64, &frame)
             .expect("PutImage fallback must succeed");
+        win.destroy();
+    }
+
+    #[test]
+    fn x11_xcb_wire_event_encoders_match_x11rb_canonical_wire_format() {
+        use x11rb::protocol::xproto::{
+            ClientMessageData, ClientMessageEvent, KeyPressEvent, KeyReleaseEvent,
+            SelectionNotifyEvent,
+        };
+        use x11rb::x11_utils::Serialize;
+
+        let sn = SelectionNotifyEvent {
+            response_type: 31,
+            sequence: 0,
+            time: 0x1234_5678,
+            requestor: 0x0040_0001,
+            selection: 317,
+            target: 318,
+            property: 319,
+        };
+        let sn_wire = encode_xcb_selection_notify(0x1234_5678, 0x0040_0001, 317, 318, 319);
+        assert_eq!(
+            &sn_wire[..24],
+            &sn.serialize()[..],
+            "SelectionNotify wire bytes must match x11rb canonical serialization"
+        );
+        assert_eq!(
+            &sn_wire[24..],
+            &[0u8; 8],
+            "SelectionNotify trailing pad must be zero"
+        );
+
+        let cm = ClientMessageEvent {
+            response_type: 33,
+            format: 32,
+            sequence: 0,
+            window: 0x0020_0005,
+            type_: 401,
+            data: ClientMessageData::from([1, 2, 3, 4, 5]),
+        };
+        assert_eq!(
+            encode_xcb_client_message_32(0x0020_0005, 401, [1, 2, 3, 4, 5]),
+            cm.serialize(),
+            "ClientMessage(32) wire bytes must match x11rb canonical serialization"
+        );
+
+        let kp = KeyPressEvent {
+            response_type: 2,
+            detail: 38,
+            sequence: 0,
+            time: 0x0102_0304,
+            root: 0x0000_0100,
+            event: 0x0020_0009,
+            child: 0,
+            root_x: 120,
+            root_y: -45,
+            event_x: 10,
+            event_y: 20,
+            state: x11rb::protocol::xproto::KeyButMask::from(5u16),
+            same_screen: true,
+        };
+        assert_eq!(
+            encode_xcb_key_event(
+                true,
+                38,
+                0x0102_0304,
+                0x0000_0100,
+                0x0020_0009,
+                0,
+                120,
+                -45,
+                10,
+                20,
+                5,
+                true
+            ),
+            kp.serialize(),
+            "KeyPress wire bytes must match x11rb canonical serialization"
+        );
+
+        let kr = KeyReleaseEvent {
+            response_type: 3,
+            detail: 65,
+            sequence: 0,
+            time: 99,
+            root: 1,
+            event: 2,
+            child: 0,
+            root_x: 0,
+            root_y: 0,
+            event_x: 0,
+            event_y: 0,
+            state: x11rb::protocol::xproto::KeyButMask::from(0u16),
+            same_screen: true,
+        };
+        assert_eq!(
+            encode_xcb_key_event(false, 65, 99, 1, 2, 0, 0, 0, 0, 0, 0, true),
+            kr.serialize(),
+            "KeyRelease wire bytes must match x11rb canonical serialization"
+        );
+    }
+
+    #[test]
+    fn x11_checked_xcb_absorbs_bad_window_errors_without_xseterrorhandler() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let Ok(mut win) =
+            X11Window::open_with_options(0, 64, 64, &super::super::WindowOpenOptions::default())
+        else {
+            return;
+        };
+        let xcb = win
+            .xcb
+            .as_ref()
+            .expect("libX11-xcb / libxcb must load on live X11 display");
+        // Bogus XID triggers BadWindow from the X server; checked XCB absorbs it per-cookie
+        // without touching process-global XSetErrorHandler or terminating the process.
+        let bogus_win = 0x07FF_FFFE_u32;
+        assert!(
+            !xcb.set_input_focus_checked(2, bogus_win, 0),
+            "checked SetInputFocus on nonexistent window must return false instead of crashing"
+        );
+        let wire = encode_xcb_client_message_32(bogus_win, 4, [0; 5]);
+        assert!(
+            !xcb.send_event_checked(false, bogus_win, 0, &wire),
+            "checked SendEvent on nonexistent window must return false instead of crashing"
+        );
+        assert!(
+            xcb.get_property_u32_vec(bogus_win, 4, 4, 16).is_none(),
+            "checked GetProperty on nonexistent window must return None instead of crashing"
+        );
         win.destroy();
     }
 }

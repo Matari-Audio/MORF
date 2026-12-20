@@ -13,7 +13,8 @@ use crate::diagnostics;
 use crate::gpu_encode::{Fallback, GpuSceneEncoder};
 use crate::guard::CallbackGuard;
 use morf_hal_native::resilience::{
-    CrashSentinel, DriverFingerprint, FileSentinelStore, MemSentinelStore, PresentationPath,
+    AdapterProbeInfo, CrashSentinel, DriverFingerprint, FileSentinelStore, GpuErrorClass,
+    GpuRecoveryAction, HardwareRetryDecision, MemSentinelStore, PresentationPath,
     PresentationPolicy, ProbeError, SentinelStore,
 };
 use morf_hal_native::{
@@ -29,8 +30,7 @@ pub use morf_hal_native::{
 };
 
 use morf::{
-    Button, Buttons, Color, Edit, FileDrag, Ime, Input, Key, Look, Mods, PointerInput, Rect, Size,
-    Ui, Vec2,
+    Button, Buttons, Color, Edit, FileDrag, Ime, Key, Look, Mods, Rect, Size, Ui, Vec2,
     host::{Driver, View},
     renderer::{Pixmap, SoftwareRenderer},
 };
@@ -711,6 +711,10 @@ pub struct MorfEditor<V: View> {
     gpu_surface_attached: bool,
     /// True after detaching a live Win32 swapchain for a non-fatal CPU fallback so GPU retry re-attaches it.
     gpu_surface_needs_reattach: bool,
+    /// True while a native surface awaits its compositor configure handshake (e.g. Wayland
+    /// `xdg_surface::configure` / `zwlr_layer_surface_v1::configure` on initial open or remap),
+    /// deferring GPU swapchain attach/submit and CPU `wl_shm` commits until `surface_ready()`.
+    deferred_present_until_ready: bool,
     /// Number of consecutive surface re-attach attempts since the last hardware-dispatched GPU frame.
     gpu_reattach_attempts: u8,
     /// When `true` (`MORF_FORCE_CPU=1`, tripped crash sentinel, or unrecoverable atlas failure),
@@ -733,6 +737,7 @@ pub struct MorfEditor<V: View> {
     input: morf::InputState,
     keyboard_focused: bool,
     self_releasing_focus: bool,
+    ime_composing: bool,
     /// The keys the editor keeps, as last published to the window.
     key_claims: morf_os::KeyClaims,
     /// Hands a Wayland key the editor passed to the host's XKB key forwarding: `[keycode, keysym, mods]`, pressed.
@@ -1044,37 +1049,23 @@ const FORCE_CPU_FILTER: AdapterFilter = AdapterFilter {
     allow_virtual_gpu: false,
 };
 
+#[cfg(test)]
 fn platform_driver_fingerprint() -> (&'static str, DriverFingerprint) {
-    let backend = if cfg!(target_os = "linux") {
-        "vulkan"
-    } else if cfg!(target_os = "macos") {
-        "metal"
-    } else if cfg!(target_os = "windows") {
-        "d3d11"
-    } else {
-        "cpu"
-    };
-    let fp = DriverFingerprint {
-        backend: backend.to_owned(),
-        vendor_id: 0,
-        device_id: 0,
-        driver_version: format!(
-            "{}-{}-{SENTINEL_FINGERPRINT_EPOCH}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ),
-    };
-    (backend, fp)
+    let probe = platform_adapter_probe();
+    (probe.backend, probe.fingerprint)
 }
 
-fn register_default_atlases(
-    gpu: &mut GpuPresenter,
-) -> Result<u32, (AtlasTextureId, FfiError)> {
+fn platform_adapter_probe() -> AdapterProbeInfo {
+    let mut probe = GpuPresenter::probe_driver_fingerprint();
+    probe.fingerprint = probe.fingerprint.with_epoch_suffix(SENTINEL_FINGERPRINT_EPOCH);
+    probe
+}
+
+fn register_default_atlases(gpu: &mut GpuPresenter) -> Result<u32, (AtlasTextureId, FfiError)> {
     let images_storage = gpu.supports_compute();
     for side in [crate::images::IMAGE_TEXTURE_SIDE, 4096] {
         let descs = [
-            AtlasTextureDesc::images(AtlasTextureId::IMAGES, side)
-                .with_storage(images_storage),
+            AtlasTextureDesc::images(AtlasTextureId::IMAGES, side).with_storage(images_storage),
             AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES),
             AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP),
             AtlasTextureDesc::shader_data(
@@ -1134,7 +1125,21 @@ fn init_gpu_with_sentinel<S: SentinelStore>(
     force_cpu: bool,
     probe_fn: impl FnOnce() -> GpuPresenter,
 ) -> (GpuPresenter, bool) {
-    let (backend, fp) = platform_driver_fingerprint();
+    let probe = platform_adapter_probe();
+    init_gpu_with_probe(sentinel, force_cpu, probe, probe_fn)
+}
+
+fn init_gpu_with_probe<S: SentinelStore>(
+    sentinel: &mut CrashSentinel<S>,
+    force_cpu: bool,
+    probe: AdapterProbeInfo,
+    probe_fn: impl FnOnce() -> GpuPresenter,
+) -> (GpuPresenter, bool) {
+    let AdapterProbeInfo {
+        backend,
+        has_hw_adapter,
+        fingerprint: fp,
+    } = probe;
     moose_core::diagnostics::record_milestone(
         moose_core::diagnostics::Milestone::GpuProbeEnter,
         backend,
@@ -1152,7 +1157,7 @@ fn init_gpu_with_sentinel<S: SentinelStore>(
     let _in_proc_guard = lock_unpoison(&GPU_PROBE_LOCK);
     let _os_guard = morf_os::acquire_named_mutex(GPU_PROBE_OS_MUTEX, GPU_PROBE_OS_MUTEX_TIMEOUT_MS);
     let tripped = sentinel.is_tripped(&fp);
-    match PresentationPolicy::select(force_cpu, true, tripped, backend) {
+    match PresentationPolicy::select(force_cpu, has_hw_adapter, tripped, backend) {
         PresentationPath::SoftwareCpuFallback(reason) => {
             diagnostics::log_event(
                 "info",
@@ -1477,7 +1482,10 @@ impl<V: View> MorfEditor<V> {
                         gpu.capabilities().backend
                     );
                     diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
-                    moose_core::diagnostics::record_gpu_failure("gpu.atlas_register_failed", &detail);
+                    moose_core::diagnostics::record_gpu_failure(
+                        "gpu.atlas_register_failed",
+                        &detail,
+                    );
                     eprintln!("morf GPU atlas registration failed ({detail})");
                     if morf_hal_native::gpu_required() {
                         return Err(WindowError::PresentFailed);
@@ -1487,10 +1495,16 @@ impl<V: View> MorfEditor<V> {
             }
         }
         let has_native_surface = window.raw_surface_handle().is_some();
+        let surface_ready = window.surface_ready();
+        let deferred_gpu_attach = !gpu_force_cpu
+            && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu
+            && has_native_surface
+            && !surface_ready;
         let display_hz = window.refresh_hz().round().clamp(0.0, f64::from(u32::MAX)) as u32;
         let display_scale_pct = (scale * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
         let gpu_surface_attached = if gpu_force_cpu
             || gpu.capabilities().backend == GpuActiveBackend::ParallelCpu
+            || deferred_gpu_attach
         {
             false
         } else {
@@ -1542,6 +1556,7 @@ impl<V: View> MorfEditor<V> {
             }
         };
         if has_native_surface
+            && !deferred_gpu_attach
             && (!gpu_surface_attached || gpu_force_cpu || gpu.is_software_rasterizer())
         {
             let mode_name = if gpu_surface_attached {
@@ -1606,6 +1621,8 @@ impl<V: View> MorfEditor<V> {
         if backdrop >= Backdrop::Translucent {
             renderer.set_clear_color(Color::oklcha(0.0, 0.0, 0.0, 0.0));
         }
+        let diag_session = moose_core::diagnostics::current_session();
+        let ui_probe = Self::build_ui_probe(diag_session.as_ref());
         Ok(Self {
             window,
             driver,
@@ -1620,7 +1637,8 @@ impl<V: View> MorfEditor<V> {
             last_gpu_receipt: None,
             fallbacks,
             gpu_surface_attached,
-            gpu_surface_needs_reattach: false,
+            gpu_surface_needs_reattach: deferred_gpu_attach,
+            deferred_present_until_ready: !surface_ready,
             gpu_reattach_attempts: 0,
             gpu_force_cpu,
             gpu_offscreen: false,
@@ -1635,6 +1653,7 @@ impl<V: View> MorfEditor<V> {
             input: morf::InputState::default(),
             keyboard_focused: false,
             self_releasing_focus: false,
+            ime_composing: false,
             key_claims: morf_os::KeyClaims::default(),
             xkb_forward: None,
             host_scale_changed: None,
@@ -1652,17 +1671,37 @@ impl<V: View> MorfEditor<V> {
             pending_intent: Rc::new(RefCell::new(None)),
             dnd: DragCoordinator::new(),
             pace: ResizePace::default(),
-            diag_session: moose_core::diagnostics::current_session(),
-            ui_probe: moose_core::diagnostics::HangProbe::new(
-                "ui.frame",
-                moose_core::diagnostics::UI_HANG_MS,
-            ),
+            diag_session,
+            ui_probe,
             opened_at: std::time::Instant::now(),
             pointer_events: 0,
             first_frame_reported: false,
             #[cfg(feature = "hot-reload")]
             hot_reload: ShaderHotReloader::new(),
         })
+    }
+
+    fn build_ui_probe(
+        diag_session: Option<&moose_core::diagnostics::SessionHandle>,
+    ) -> moose_core::diagnostics::HangProbe {
+        match diag_session {
+            Some(session) => moose_core::diagnostics::HangProbe::new_for_session(
+                "ui.frame",
+                moose_core::diagnostics::UI_HANG_MS,
+                session,
+            ),
+            None => moose_core::diagnostics::HangProbe::new(
+                "ui.frame",
+                moose_core::diagnostics::UI_HANG_MS,
+            ),
+        }
+    }
+
+    /// Explicitly binds this editor and its UI watchdog probe to `session`, ensuring UI stall
+    /// reports attribute strictly to the owning plugin instance.
+    pub fn bind_diagnostics_session(&mut self, session: moose_core::diagnostics::SessionHandle) {
+        self.ui_probe.bind_session(&session);
+        self.diag_session = Some(session);
     }
 
     /// Opens the editor and attaches `window.wake_handle()` to `bridge` for true 0 Hz audio wake.
@@ -1715,65 +1754,48 @@ impl<V: View> MorfEditor<V> {
         Vec2::new((f64::from(x) / s) as f32, (f64::from(y) / s) as f32)
     }
 
-    /// Feeds every queued inbound OS file-drop event into the driver as pointer-positioned [`FileDrag`] input.
-    fn pump_file_drops(&mut self) {
-        let mut drops = Vec::new();
-        self.window.poll_file_drops(&mut drops);
+    /// Feeds one inbound OS file-drop event into the driver in exact causal arrival order.
+    fn handle_file_drop(&mut self, ev: InboundDropEvent) {
         let to_paths = |d: &DropData| match d {
             DropData::Files(ps) => ps.iter().map(std::path::PathBuf::from).collect(),
             _ => Vec::new(),
         };
-        for ev in drops {
-            let pos = match &ev {
-                InboundDropEvent::Hover { x, y } => Some(self.to_logical_pos(*x, *y)),
-                _ => self
-                    .dnd
-                    .inbound_position()
-                    .map(|(x, y)| self.to_logical_pos(x, y)),
-            };
-            let files = match &ev {
-                InboundDropEvent::Enter(d) => Some(FileDrag {
-                    paths: to_paths(d),
-                    dropped: false,
-                }),
-                InboundDropEvent::Hover { .. } => self.dnd.inbound_active().map(|d| FileDrag {
-                    paths: to_paths(d),
-                    dropped: false,
-                }),
-                InboundDropEvent::Leave => Some(FileDrag::default()),
-                InboundDropEvent::Drop(d) => Some(FileDrag {
-                    paths: to_paths(d),
-                    dropped: true,
-                }),
-            };
-            self.dnd.handle_inbound(ev);
-            self.driver.push_input(Input {
-                pointer: PointerInput {
-                    pos,
-                    ..PointerInput::default()
-                },
-                files,
-                ..Input::default()
-            });
+        let pos = match &ev {
+            InboundDropEvent::Hover { x, y } => Some(self.to_logical_pos(*x, *y)),
+            _ => self
+                .dnd
+                .inbound_position()
+                .map(|(x, y)| self.to_logical_pos(x, y)),
+        };
+        let files = match &ev {
+            InboundDropEvent::Enter(d) => Some(FileDrag {
+                paths: to_paths(d),
+                dropped: false,
+            }),
+            InboundDropEvent::Hover { .. } => self.dnd.inbound_active().map(|d| FileDrag {
+                paths: to_paths(d),
+                dropped: false,
+            }),
+            InboundDropEvent::Leave => Some(FileDrag::default()),
+            InboundDropEvent::Drop(d) => Some(FileDrag {
+                paths: to_paths(d),
+                dropped: true,
+            }),
+        };
+        self.dnd.handle_inbound(ev);
+        self.driver.push_input(self.input.files(pos, files));
+    }
+
+    fn clear_ime_if_active(&mut self) {
+        if std::mem::take(&mut self.ime_composing) {
+            self.driver.push_input(self.input.ime(vec![Ime::Clear]));
         }
     }
 
-    /// Feeds every queued OS IME composition event (`Preedit`/`Commit`/`Clear`) into the driver.
-    fn pump_ime_events(&mut self) {
-        let mut ime_events = Vec::new();
-        self.window.poll_ime_events(&mut ime_events);
-        if ime_events.is_empty() {
-            return;
+    fn clear_inbound_drag_if_active(&mut self) {
+        if self.dnd.inbound_active().is_some() {
+            self.handle_file_drop(InboundDropEvent::Leave);
         }
-        let ime = ime_events
-            .into_iter()
-            .map(|ev| match ev {
-                NativeImeEvent::Preedit(s) => Ime::Preedit(s),
-                NativeImeEvent::Commit(s) => Ime::Commit(s),
-                NativeImeEvent::Clear => Ime::Clear,
-            })
-            .collect();
-        self.driver.push_input(self.input.ime(ime));
     }
 
     /// Applies the frame's resolved cursor shape and hands any `Ui::drag_files` request to the OS drag source.
@@ -1908,6 +1930,12 @@ impl<V: View> MorfEditor<V> {
             }
             NativeEvent::PointerEnter => self.driver.push_input(self.input.entered()),
             NativeEvent::PointerLeave => self.driver.push_input(self.input.left()),
+            NativeEvent::PointerCancel => {
+                self.driver.push_input(self.input.cancel_pointer());
+                self.clear_inbound_drag_if_active();
+                self.clear_ime_if_active();
+                self.driver.cancel();
+            }
             NativeEvent::Wheel(dx, dy, mods) => self.driver.push_input(
                 self.input
                     .wheel(Vec2::new(dx * 40.0, -dy * 40.0), map_mods(mods)),
@@ -1963,6 +1991,24 @@ impl<V: View> MorfEditor<V> {
                     self.key_passed();
                 }
             }
+            NativeEvent::Ime(ime) => {
+                let mapped = match ime {
+                    NativeImeEvent::Preedit(s) => {
+                        self.ime_composing = !s.is_empty();
+                        Ime::Preedit(s)
+                    }
+                    NativeImeEvent::Commit(s) => {
+                        self.ime_composing = false;
+                        Ime::Commit(s)
+                    }
+                    NativeImeEvent::Clear => {
+                        self.ime_composing = false;
+                        Ime::Clear
+                    }
+                };
+                self.driver.push_input(self.input.ime(vec![mapped]));
+            }
+            NativeEvent::FileDrop(drop_ev) => self.handle_file_drop(drop_ev),
             NativeEvent::OutboundDrag(ev) => self.driver.push_input(
                 self.input
                     .outbound_drag(morf::runtime::map_os_outbound_drag(ev)),
@@ -1971,7 +2017,8 @@ impl<V: View> MorfEditor<V> {
                 (self.keyboard_focused, self.self_releasing_focus) = (true, false)
             }
             NativeEvent::FocusChanged(false) if std::mem::take(&mut self.self_releasing_focus) => {
-                self.keyboard_focused = false
+                self.keyboard_focused = false;
+                self.clear_ime_if_active();
             }
             // GNOME/mutter (and other X11 WMs) hand focus back to their toplevel right after an embedded
             // editor takes it on a click, so a FocusOut lands between press and release. Keyboard focus
@@ -1979,10 +2026,13 @@ impl<V: View> MorfEditor<V> {
             // it ate every click (and every double-click). Only a focus loss with no button held cancels.
             NativeEvent::FocusChanged(false) if !self.input.buttons.is_empty() => {
                 (self.keyboard_focused, self.input.mods) = (false, Mods::default());
+                self.clear_ime_if_active();
             }
             NativeEvent::FocusChanged(false) => {
                 (self.keyboard_focused, self.input.buttons, self.input.mods) =
                     (false, Buttons::default(), Mods::default());
+                self.clear_ime_if_active();
+                self.clear_inbound_drag_if_active();
                 self.driver.cancel();
             }
             NativeEvent::Expose => {
@@ -2064,7 +2114,8 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
-    /// Handles every queued window event without rendering; returns whether an `Expose` arrived.
+    /// Handles every queued window event in exact causal arrival order without rendering;
+    /// returns whether an `Expose` arrived.
     fn pump(&mut self) -> Result<bool, WindowError> {
         self.events.clear();
         self.window.poll_events(&mut self.events);
@@ -2077,8 +2128,6 @@ impl<V: View> MorfEditor<V> {
                 let _ = self.handle_event(ev)?;
             }
         }
-        self.pump_file_drops();
-        self.pump_ime_events();
         Ok(needs_expose)
     }
 
@@ -2086,16 +2135,30 @@ impl<V: View> MorfEditor<V> {
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
         let needs_expose = self.pump()?;
+        let surface_ready = self.window.surface_ready();
+        let newly_ready = surface_ready && self.deferred_present_until_ready;
+        if newly_ready {
+            self.deferred_present_until_ready = false;
+            self.gpu_force_full = true;
+            if !self.gpu_force_cpu
+                && !self.gpu_target()
+                && self.window.raw_surface_handle().is_some()
+                && self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu
+            {
+                self.gpu_surface_needs_reattach = true;
+            }
+        }
         self.pace.clock += if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let interval = self.refresh_interval();
         if self.pace.too_soon(interval) {
             self.pace.deferred_dt += dt;
-            self.pace.deferred_expose |= needs_expose;
+            self.pace.deferred_expose |= needs_expose || newly_ready;
             return Ok(false);
         }
         self.pace.answered(interval);
         let dt = dt + std::mem::take(&mut self.pace.deferred_dt);
-        let needs_expose = needs_expose || std::mem::take(&mut self.pace.deferred_expose);
+        let needs_expose =
+            needs_expose || newly_ready || std::mem::take(&mut self.pace.deferred_expose);
         // With a swapchain the GPU draws and the CPU pass only diffs for damage. After a CPU-presented frame the
         // pixmap stays current with incremental renders, so a scene that keeps falling back never repaints in full.
         let gpu_draws = !self.gpu_force_cpu && self.gpu_target() && self.gpu_state.is_active();
@@ -2169,6 +2232,23 @@ impl<V: View> MorfEditor<V> {
             self.sync_keyboard_focus();
             self.sync_frame_os();
             self.eff_scale = eff_scale;
+            if !surface_ready {
+                // Surface has not completed its compositor configure handshake yet (e.g. Wayland
+                // initial xdg/layer configure or post-unmap remap): never attach a Vulkan
+                // swapchain or commit any CPU/GPU buffer until `surface_ready()` becomes `true`.
+                self.deferred_present_until_ready = true;
+                self.gpu_force_full = true;
+                return Ok(false);
+            }
+            // If GPU was retired at runtime (not user-forced CPU), re-probe the platform
+            // DriverFingerprint on a throttled cooldown (8 s) so a driver update unlocks recovery.
+            if self.gpu_force_cpu && self.gpu.retry_gate().is_retired() {
+                let now = Instant::now();
+                if self.gpu.should_reprobe_driver_fingerprint(now) {
+                    let probed = GpuPresenter::probe_driver_fingerprint().fingerprint;
+                    let _ = self.evaluate_gpu_retry_after_fallback(now, &probed);
+                }
+            }
             // No swapchain and no offscreen present image: nothing would show a GPU frame, so none is drawn, and
             // the first GPU frame after a target appears is a full one.
             let want_gpu = !self.gpu_force_cpu
@@ -2226,20 +2306,62 @@ impl<V: View> MorfEditor<V> {
         self.last_animating = false;
         self.sync_keyboard_focus();
         if needs_expose {
+            if !surface_ready {
+                self.deferred_present_until_ready = true;
+                return Ok(false);
+            }
             self.present_expose()?;
             return Ok(true);
         }
         Ok(false)
     }
 
-    /// Rasterizes the scene on the CPU if the last pass only diffed it, then blits the pixmap.
+    /// Rasterizes the scene on the CPU if the last pass only diffed it, enforces the
+    /// premultiplied-alpha sRGB tight-pitch pixel contract, and blits the pixmap.
     fn present_cpu(&mut self) -> Result<(), WindowError> {
+        if !self.window.surface_ready() {
+            self.deferred_present_until_ready = true;
+            return Ok(());
+        }
         self.ensure_pixmap();
         self.renderer.render_scene_scaled(
             self.driver.ui().scene(),
             self.eff_scale,
             &mut self.pixmap,
         );
+        let contract_ok = self.pixmap.width() == self.phys_width
+            && self.pixmap.height() == self.phys_height
+            && GpuPresenter::validate_cpu_fallback_buffer(
+                self.phys_width,
+                self.phys_height,
+                self.pixmap.data().len(),
+            )
+            .is_ok();
+        if !contract_ok {
+            diagnostics::log_event(
+                "warn",
+                "gpu.cpu_fallback_pixmap_rebuilt",
+                "pixmap violated premultiplied sRGB tight-pitch contract before present_cpu",
+            );
+            if self.phys_width == 0 || self.phys_height == 0 {
+                return Err(WindowError::PresentFailed);
+            }
+            self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
+            self.renderer.render_scene_scaled(
+                self.driver.ui().scene(),
+                self.eff_scale,
+                &mut self.pixmap,
+            );
+            if GpuPresenter::validate_cpu_fallback_buffer(
+                self.phys_width,
+                self.phys_height,
+                self.pixmap.data().len(),
+            )
+            .is_err()
+            {
+                return Err(WindowError::PresentFailed);
+            }
+        }
         self.window
             .present_rgba8(self.phys_width, self.phys_height, self.pixmap.data())
     }
@@ -2319,6 +2441,11 @@ impl<V: View> MorfEditor<V> {
             self.gpu_surface_needs_reattach = false;
             return;
         }
+        if !self.window.surface_ready() {
+            // Keep `gpu_surface_needs_reattach = true` and do not burn a reattach attempt while
+            // the compositor configure handshake (e.g. Wayland `ack_configure`) is still pending.
+            return;
+        }
         let Some(raw) = self.window.raw_surface_handle() else {
             self.gpu_surface_needs_reattach = false;
             return;
@@ -2380,6 +2507,10 @@ impl<V: View> MorfEditor<V> {
 
     /// Redraws a window region the system lost: a full GPU frame when the swapchain owns the window, else the pixmap.
     fn present_expose(&mut self) -> Result<(), WindowError> {
+        if !self.window.surface_ready() {
+            self.deferred_present_until_ready = true;
+            return Ok(());
+        }
         if !self.gpu_force_cpu
             && !self.gpu_target()
             && self.gpu_surface_needs_reattach
@@ -2649,6 +2780,7 @@ impl<V: View> MorfEditor<V> {
     pub fn wants_frame(&self) -> bool {
         self.last_animating
             || self.pace.owed
+            || (self.deferred_present_until_ready && self.window.surface_ready())
             || self.driver.ui().is_animating()
             || self.driver.wants_frame()
     }
@@ -2830,6 +2962,15 @@ impl<V: View> MorfEditor<V> {
                 retry_in,
                 ..
             } => {
+                // When a real HAL failure armed `GpuRetryGate`, govern retries by wall-clock
+                // exponential cooldown (500 ms..8000 ms) + DriverFingerprint via PresentationPolicy.
+                if self.gpu.retry_gate().attempts() > 0 || self.gpu.retry_gate().is_retired() {
+                    let current_fp = self.gpu.driver_fingerprint();
+                    return matches!(
+                        self.evaluate_gpu_retry_after_fallback(Instant::now(), &current_fp),
+                        HardwareRetryDecision::RetryHardware { .. }
+                    );
+                }
                 if *retry_in > 0 {
                     *retry_in -= 1;
                     false
@@ -2894,6 +3035,12 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn sync_gpu_frame(&mut self, eff_scale: f32) -> bool {
+        if !self.window.surface_ready() {
+            self.deferred_present_until_ready = true;
+            self.gpu_force_full = true;
+            self.gpu_encoder.images_mut().clear_pending_gpu_pins();
+            return false;
+        }
         // Always drain pending compute ops up front so CPU fallbacks never leak queued staging buffers.
         let compute_ops = self.compute.drain_pending();
         let (pw, ph) = (self.phys_width, self.phys_height);
@@ -3276,6 +3423,7 @@ impl<V: View> MorfEditor<V> {
                 if receipt.hardware_dispatched {
                     self.gpu_state = GpuState::Active;
                     self.gpu_reattach_attempts = 0;
+                    self.gpu.record_submit_success();
                     if !matches!(damage, FrameDamage::None) {
                         self.last_gpu_had_effects = self.encoder_has_effects();
                     }
@@ -3332,52 +3480,123 @@ impl<V: View> MorfEditor<V> {
                     self.compute
                         .record_failure(format!("submit_frame failed with queued compute: {e}"));
                 }
-                let backend_is_cpu =
-                    self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu;
-                let hard_fatal = backend_is_cpu
-                    || matches!(
-                        e,
-                        GpuSubmitError::Ffi(
-                            FfiError::Vulkan { .. } | FfiError::NoHardwareAdapter(_)
-                        )
-                    );
-                let transient_backend =
-                    !hard_fatal && matches!(e, GpuSubmitError::Ffi(FfiError::Backend(_)));
-                if hard_fatal {
-                    self.gpu_surface_needs_reattach = false;
-                    self.detach_gpu_surface(&format!("fatal submit error: {e}"));
-                } else if transient_backend {
-                    if self.gpu_reattach_attempts < MAX_GPU_REATTACH_ATTEMPTS {
-                        if matches!(
-                            self.window.raw_surface_handle(),
-                            Some(RawSurfaceHandle::Win32 { .. })
-                        ) {
-                            self.detach_win32_gpu_surface_for_cpu_fallback();
-                        } else {
-                            self.detach_gpu_surface(&format!(
-                                "transient backend submit error: {e}"
-                            ));
-                            self.gpu_surface_needs_reattach = true;
-                        }
-                    } else {
-                        self.gpu_surface_needs_reattach = false;
-                        self.detach_gpu_surface(&format!("backend submit retries exhausted: {e}"));
-                    }
-                }
-                self.fallbacks.submit_failed += 1;
-                let detail = format!(
-                    "{:?}: submit_frame failed: {e}",
-                    self.gpu.capabilities().backend
-                );
-                self.record_gpu_failure("gpu.submit_failed", &detail);
-                self.enter_cpu_fallback(
-                    FallbackCause::SubmitFailed,
-                    0,
-                    &format!("submit_frame failed: {e}"),
-                );
+                let _ = self.handle_gpu_submit_error(&e, Instant::now());
                 false
             }
         }
+    }
+
+    /// Routes a GPU submission error through HAL [`GpuErrorClass`] + [`PresentationPolicy`]
+    /// recovery actions (swapchain rebuild vs surface recreation vs bounded OOM cache eviction
+    /// vs permanent device retirement), validating CPU fallback pixel invariants and forcing
+    /// full target reconstruction across CPU <-> GPU backend transitions.
+    fn handle_gpu_submit_error(&mut self, e: &GpuSubmitError, now: Instant) -> GpuRecoveryAction {
+        let error_class = if self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
+            GpuErrorClass::DeviceLost
+        } else {
+            e.classify()
+        };
+        let action = self.gpu.record_submit_failure(error_class, now);
+        // Any fallback to CPU invalidates incremental GPU target history so recovery rebuilds cleanly.
+        self.gpu_force_full = true;
+        match action {
+            GpuRecoveryAction::RebuildSwapchain => {
+                self.gpu.invalidate_swapchain();
+                self.detach_win32_gpu_surface_for_cpu_fallback();
+            }
+            GpuRecoveryAction::RecreateSurface => {
+                if self.gpu_reattach_attempts < MAX_GPU_REATTACH_ATTEMPTS {
+                    if matches!(
+                        self.window.raw_surface_handle(),
+                        Some(RawSurfaceHandle::Win32 { .. })
+                    ) {
+                        self.detach_win32_gpu_surface_for_cpu_fallback();
+                    } else {
+                        self.detach_gpu_surface(&format!("surface lost: {e}"));
+                        self.gpu_surface_needs_reattach = true;
+                    }
+                } else {
+                    self.gpu_surface_needs_reattach = false;
+                    self.gpu_force_cpu = true;
+                    self.detach_gpu_surface(&format!("surface recovery retries exhausted: {e}"));
+                }
+            }
+            GpuRecoveryAction::ShrinkCachesAndRetry => {
+                self.gpu.reclaim_memory_for_oom();
+                self.detach_win32_gpu_surface_for_cpu_fallback();
+            }
+            GpuRecoveryAction::RetryAfterBackoff => {
+                if self.gpu_reattach_attempts < MAX_GPU_REATTACH_ATTEMPTS {
+                    if matches!(
+                        self.window.raw_surface_handle(),
+                        Some(RawSurfaceHandle::Win32 { .. })
+                    ) {
+                        self.detach_win32_gpu_surface_for_cpu_fallback();
+                    } else {
+                        self.detach_gpu_surface(&format!("transient backend submit error: {e}"));
+                        self.gpu_surface_needs_reattach = true;
+                    }
+                } else {
+                    self.gpu_surface_needs_reattach = false;
+                    self.gpu_force_cpu = true;
+                    self.detach_gpu_surface(&format!("backend submit retries exhausted: {e}"));
+                }
+            }
+            GpuRecoveryAction::RetireToCpuFallback => {
+                self.gpu_surface_needs_reattach = false;
+                self.gpu_force_cpu = true;
+                self.detach_gpu_surface(&format!("fatal submit error ({error_class:?}): {e}"));
+            }
+        }
+        if self.phys_width > 0
+            && self.phys_height > 0
+            && !self.pixmap.data().is_empty()
+            && let Err(reason) = GpuPresenter::validate_cpu_fallback_buffer(
+                self.phys_width,
+                self.phys_height,
+                self.pixmap.data().len(),
+            )
+        {
+            // Reconstruct pixmap to uphold premultiplied-alpha sRGB tight-pitch invariants.
+            self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
+            diagnostics::log_event("warn", "gpu.cpu_fallback_pixmap_rebuilt", reason);
+        }
+        self.fallbacks.submit_failed += 1;
+        let detail = format!(
+            "{:?}: submit_frame failed ({error_class:?} -> {action:?}): {e}",
+            self.gpu.capabilities().backend
+        );
+        self.record_gpu_failure("gpu.submit_failed", &detail);
+        self.enter_cpu_fallback(
+            FallbackCause::SubmitFailed,
+            0,
+            &format!("submit_frame failed ({error_class:?}): {e}"),
+        );
+        action
+    }
+
+    /// Evaluates bounded hardware recovery by elapsed cooldown time and [`DriverFingerprint`] change,
+    /// forcing full target reconstruction whenever transitioning back from CPU fallback to hardware.
+    fn evaluate_gpu_retry_after_fallback(
+        &mut self,
+        now: Instant,
+        current_fp: &DriverFingerprint,
+    ) -> HardwareRetryDecision {
+        let decision = self.gpu.evaluate_hardware_retry(now, current_fp);
+        if let HardwareRetryDecision::RetryHardware {
+            force_full_target_rebuild,
+        } = decision
+        {
+            self.gpu_force_cpu = false;
+            if force_full_target_rebuild {
+                self.gpu_force_full = true;
+                self.gpu_state = GpuState::NeedsFull;
+            }
+            if !self.gpu_surface_attached && self.window.raw_surface_handle().is_some() {
+                self.gpu_surface_needs_reattach = true;
+            }
+        }
+        decision
     }
 
     /// Frames presented from the CPU pixmap because the GPU did not draw them, by reason.
@@ -3534,20 +3753,7 @@ fn rect_area(r: Rect) -> f32 {
     r.w.max(0.0) * r.h.max(0.0)
 }
 
-#[inline]
-fn rect_union(a: Rect, b: Rect) -> Rect {
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = (a.x + a.w.max(0.0)).max(b.x + b.w.max(0.0));
-    let y1 = (a.y + a.h.max(0.0)).max(b.y + b.h.max(0.0));
-    Rect {
-        x: x0,
-        y: y0,
-        w: (x1 - x0).max(0.0),
-        h: (y1 - y0).max(0.0),
-    }
-}
-
+#[cfg(test)]
 #[inline]
 fn rects_overlap(a: Rect, b: Rect) -> bool {
     let ax1 = a.x + a.w.max(0.0);
@@ -3566,11 +3772,10 @@ fn rect_to_px_clamped(r: Rect, vw: u32, vh: u32) -> [u32; 4] {
     [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
 }
 
-/// Greedily coalesces damage rects down to `<= max_tiles` by merging the pair whose union adds
-/// the least extra area (minimum area bloat), resolving any transitive overlaps so resulting
-/// tiles remain pairwise-disjoint. Returns `None` (triggering [`FrameDamage::Full`]) if
-/// `viewport_area <= 0.0` (or non-finite), `max_tiles == 0` with non-empty input, or the final
-/// total area exceeds 55% of `viewport_area`.
+/// Coalesces damage rects down to `<= max_tiles` pairwise-disjoint rects via
+/// [`morf::gpu::compositor::TileGrid::extract_damage_rects`]. Returns `None` (triggering
+/// [`FrameDamage::Full`]) if `viewport_area <= 0.0` (or non-finite), `max_tiles == 0` with
+/// non-empty input, or the final total area exceeds 55% of `viewport_area`.
 fn coalesce_damage_tiles(
     rects: &[Rect],
     max_tiles: usize,
@@ -3585,50 +3790,67 @@ fn coalesce_damage_tiles(
     if max_tiles == 0 {
         return None;
     }
-    let mut tiles = rects.to_vec();
-    while tiles.len() > max_tiles {
-        let mut best_pair = (0usize, 1usize);
-        let mut best_bloat = f32::INFINITY;
-        for i in 0..tiles.len() {
-            let area_i = rect_area(tiles[i]);
-            for j in (i + 1)..tiles.len() {
-                let u_area = rect_area(rect_union(tiles[i], tiles[j]));
-                let bloat = u_area - area_i - rect_area(tiles[j]);
-                if bloat < best_bloat {
-                    best_bloat = bloat;
-                    best_pair = (i, j);
-                }
-            }
-        }
-        let (mut keep, drop_idx) = best_pair;
-        tiles[keep] = rect_union(tiles[keep], tiles[drop_idx]);
-        tiles.remove(drop_idx);
-        // Resolve any transitive overlap introduced by the enlarged bounding box so tiles stay disjoint.
-        loop {
-            let mut merged_any = false;
-            let mut k = 0usize;
-            while k < tiles.len() {
-                if k != keep && rects_overlap(tiles[keep], tiles[k]) {
-                    tiles[keep] = rect_union(tiles[keep], tiles[k]);
-                    tiles.remove(k);
-                    if k < keep {
-                        keep -= 1;
-                    }
-                    merged_any = true;
-                } else {
-                    k += 1;
-                }
-            }
-            if !merged_any {
-                break;
-            }
-        }
+    let area_limit = viewport_area * DAMAGE_COALESCE_AREA_LIMIT;
+    if rects.len() <= max_tiles {
+        let total_area: f32 = rects.iter().copied().map(rect_area).sum();
+        return (total_area <= area_limit).then(|| rects.to_vec());
     }
-    let total_area: f32 = tiles.iter().copied().map(rect_area).sum();
-    if total_area > viewport_area * DAMAGE_COALESCE_AREA_LIMIT {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &r in rects {
+        if !(r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()) {
+            return None;
+        }
+        if r.w <= 0.0 || r.h <= 0.0 {
+            continue;
+        }
+        (min_x, min_y) = (min_x.min(r.x), min_y.min(r.y));
+        (max_x, max_y) = (max_x.max(r.x + r.w), max_y.max(r.y + r.h));
+    }
+    if !min_x.is_finite() {
+        return Some(Vec::new());
+    }
+    let (ox, oy) = (min_x.floor(), min_y.floor());
+    let (sw, sh) = (max_x - ox, max_y - oy);
+    if !sw.is_finite() || !sh.is_finite() || sw > 65_536.0 || sh > 65_536.0 {
         return None;
     }
-    Some(tiles)
+    let (gw, gh) = (sw.ceil() as u32, sh.ceil() as u32);
+    let mut grid = morf::gpu::compositor::TileGrid::new(gw, gh);
+    for &r in rects {
+        if r.w > 0.0 && r.h > 0.0 {
+            let x0 = (r.x - ox).floor().max(0.0) as u32;
+            let y0 = (r.y - oy).floor().max(0.0) as u32;
+            let x1 = ((r.x + r.w - ox).ceil().max(0.0) as u32).min(gw);
+            let y1 = ((r.y + r.h - oy).ceil().max(0.0) as u32).min(gh);
+            if x1 > x0 && y1 > y0 {
+                grid.mark_rect([x0, y0, x1 - x0, y1 - y0]);
+            }
+        }
+    }
+    let mut spans = Vec::with_capacity(max_tiles);
+    if !grid.extract_damage_rects(max_tiles, 1.0, &mut spans) {
+        return None;
+    }
+    let total_area: f32 = spans.iter().map(|p| (p[2] as f32) * (p[3] as f32)).sum();
+    if total_area > area_limit {
+        return None;
+    }
+    Some(
+        spans
+            .into_iter()
+            .map(|p| Rect {
+                x: ox + p[0] as f32,
+                y: oy + p[1] as f32,
+                w: p[2] as f32,
+                h: p[3] as f32,
+            })
+            .collect(),
+    )
 }
 
 /// Unions every compute `target_image` screen rect into `damage`, merging overlapping tiles into
@@ -4827,8 +5049,194 @@ mod tests {
         ed.gpu_surface_needs_reattach = true;
         ed.gpu_reattach_attempts = MAX_GPU_REATTACH_ATTEMPTS;
         ed.try_reattach_gpu_surface();
-        assert!(!ed.gpu_surface_needs_reattach);
+        assert!(
+            !ed.gpu_surface_needs_reattach
+        );
         ed.close();
+    }
+
+    #[test]
+    fn recoverable_gpu_errors_preserve_hardware_while_device_lost_retires_and_retry_respects_time_and_fingerprint() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 60.0)
+            }
+        }
+        let mut ed = open_ed(120, 60, 1.0, EmptyView);
+        if ed.gpu_backend() == GpuActiveBackend::ParallelCpu {
+            // Host has no hardware adapter; verify real probe behavior separately below.
+            ed.close();
+            return;
+        }
+        let t0 = Instant::now();
+        let fp_orig = ed.gpu.driver_fingerprint();
+        assert!(
+            fp_orig.is_hardware_identified(),
+            "live hardware GPU must populate non-zero DriverFingerprint: {fp_orig:?}"
+        );
+
+        // 1. SwapchainOutOfDate -> RebuildSwapchain, must NOT retire GPU.
+        let out_of_date = GpuSubmitError::Ffi(FfiError::Vulkan {
+            call: "vkAcquireNextImageKHR",
+            result: -1_000_001_004,
+        });
+        assert_eq!(
+            ed.handle_gpu_submit_error(&out_of_date, t0),
+            GpuRecoveryAction::RebuildSwapchain
+        );
+        assert!(!ed.gpu_forced_cpu_mode(), "SwapchainOutOfDate must not retire GPU");
+        assert!(ed.gpu_force_full, "fallback transition must force full target reconstruction");
+
+        // 2. SurfaceLost -> RecreateSurface, must NOT retire GPU.
+        let surface_lost = GpuSubmitError::Ffi(FfiError::Vulkan {
+            call: "vkAcquireNextImageKHR",
+            result: -1_000_000_000,
+        });
+        assert_eq!(
+            ed.handle_gpu_submit_error(&surface_lost, t0 + Duration::from_millis(600)),
+            GpuRecoveryAction::RecreateSurface
+        );
+        assert!(!ed.gpu_forced_cpu_mode(), "SurfaceLost must not retire GPU");
+
+        // 3. OutOfMemory (within budget) -> ShrinkCachesAndRetry; reaching max_attempts (3)
+        // immediately returns RetireToCpuFallback + sets retired = true (no stuck-Wayland gap).
+        let oom = GpuSubmitError::Ffi(FfiError::Vulkan {
+            call: "vkAllocateMemory",
+            result: -2,
+        });
+        assert_eq!(
+            ed.handle_gpu_submit_error(&oom, t0 + Duration::from_millis(1200)),
+            GpuRecoveryAction::RetireToCpuFallback,
+            "3rd consecutive failure (max_attempts) must immediately retire GPU and detach surface"
+        );
+        assert!(ed.gpu.retry_gate().is_retired());
+        assert!(ed.gpu_forced_cpu_mode());
+        assert!(!ed.gpu_surface_attached());
+
+        // Reset via successful frame, then verify OOM recovers within budget and wall-clock
+        // backoff is enforced by production `should_try_gpu()`.
+        ed.gpu_force_cpu = false;
+        ed.gpu.record_submit_success();
+        let t_fail = Instant::now();
+        assert_eq!(
+            ed.handle_gpu_submit_error(&oom, t_fail),
+            GpuRecoveryAction::ShrinkCachesAndRetry
+        );
+        assert!(!ed.gpu_forced_cpu_mode(), "bounded OutOfMemory must not retire GPU");
+        assert!(
+            !ed.should_try_gpu(),
+            "production should_try_gpu() must respect wall-clock GpuRetryGate cooldown immediately after failure"
+        );
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_fail + Duration::from_millis(100), &fp_orig),
+            HardwareRetryDecision::StayCpu,
+            "bounded retry must wait for elapsed cooldown before retrying same driver"
+        );
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_fail + Duration::from_millis(600), &fp_orig),
+            HardwareRetryDecision::RetryHardware {
+                force_full_target_rebuild: true,
+            }
+        );
+        assert!(ed.gpu_force_full);
+        assert_eq!(ed.gpu_state, GpuState::NeedsFull);
+
+        // Production present_cpu() enforces CpuFallbackPixelContract even if pixmap was mismatched.
+        ed.pixmap = Pixmap::new(1, 1);
+        ed.present_cpu().expect("present_cpu must rebuild mismatched pixmap to match contract");
+        assert_eq!((ed.pixmap.width(), ed.pixmap.height()), (ed.phys_width, ed.phys_height));
+        assert_eq!(
+            GpuPresenter::validate_cpu_fallback_buffer(
+                ed.phys_width,
+                ed.phys_height,
+                ed.pixmap.data().len()
+            ),
+            Ok(morf_hal_native::resilience::CpuFallbackPixelContract::rgba8_premul_srgb(
+                ed.phys_width,
+                ed.phys_height
+            ))
+        );
+
+        // 4. DeviceLost -> RetireToCpuFallback permanently on same DriverFingerprint.
+        let device_lost = GpuSubmitError::Ffi(FfiError::Vulkan {
+            call: "vkQueueSubmit",
+            result: -4,
+        });
+        let t_lost = t_fail + Duration::from_secs(1);
+        assert_eq!(
+            ed.handle_gpu_submit_error(&device_lost, t_lost),
+            GpuRecoveryAction::RetireToCpuFallback
+        );
+        assert!(ed.gpu_forced_cpu_mode(), "DeviceLost must retire cleanly into CPU fallback");
+        assert!(!ed.gpu_surface_attached());
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_lost + Duration::from_secs(60), &fp_orig),
+            HardwareRetryDecision::StayCpu,
+            "retired DeviceLost must stay on CPU while DriverFingerprint is unchanged"
+        );
+        // Retired driver re-probe throttle: blocked before 8 s, allowed at >= 8 s, and matching
+        // live probe fingerprint matches `driver_fingerprint()` so unchanged driver stays retired.
+        assert!(!ed.gpu.should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(1)));
+        assert!(ed.gpu.should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(9)));
+        assert!(!ed.gpu.should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(10)));
+        let live_probed = GpuPresenter::probe_driver_fingerprint().fingerprint;
+        assert_eq!(
+            live_probed, fp_orig,
+            "live probe_driver_fingerprint() must match GpuPresenter::driver_fingerprint() so retired reprobe does not spuriously unlock on unchanged driver"
+        );
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_lost + Duration::from_secs(9), &live_probed),
+            HardwareRetryDecision::StayCpu
+        );
+
+        // 5. DriverFingerprint change unlocks recovery and forces full target reconstruction.
+        let mut fp_updated = fp_orig;
+        fp_updated.driver_version.push_str("-upgraded");
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_lost, &fp_updated),
+            HardwareRetryDecision::RetryHardware {
+                force_full_target_rebuild: true,
+            }
+        );
+        assert!(!ed.gpu_forced_cpu_mode());
+        assert!(ed.gpu_force_full);
+        assert_eq!(ed.gpu_state, GpuState::NeedsFull);
+        ed.close();
+    }
+
+    #[test]
+    fn presentation_policy_respects_no_hardware_adapter_probe_without_invoking_probe_fn() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let mut sentinel = CrashSentinel::new(MemSentinelStore::new());
+        let calls = AtomicUsize::new(0);
+        let (gpu, forced_cpu) = init_gpu_with_probe(
+            &mut sentinel,
+            false,
+            AdapterProbeInfo::no_hardware("vulkan"),
+            || {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                GpuPresenter::probe()
+            },
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        assert!(forced_cpu);
+        assert_eq!(gpu.capabilities().backend, GpuActiveBackend::ParallelCpu);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
+    #[test]
+    fn platform_driver_fingerprint_is_nonzero_on_live_vulkan() {
+        let probe = platform_adapter_probe();
+        assert_eq!(probe.backend, "vulkan");
+        if GpuPresenter::probe().capabilities().backend == GpuActiveBackend::Vulkan {
+            assert!(probe.has_hw_adapter);
+            assert!(
+                probe.fingerprint.is_hardware_identified(),
+                "live Vulkan platform_driver_fingerprint must be non-zero: {:?}",
+                probe.fingerprint
+            );
+        }
     }
 
     #[test]
@@ -4912,5 +5320,468 @@ mod tests {
         }];
         assert!(coalesce_damage_tiles(&small, FrameDamage::MAX_TILES, 0.0).is_none());
         assert!(coalesce_damage_tiles(&small, FrameDamage::MAX_TILES, -100.0).is_none());
+    }
+
+    #[test]
+    fn ordered_input_pump_preserves_pointer_across_ime_and_cancels_on_pointer_cancel() {
+        type PointerSnapshot = (Option<Vec2>, Buttons, Mods);
+        struct CaptureView {
+            seen_ime: Rc<RefCell<Vec<Ime>>>,
+            seen_files: Rc<RefCell<Vec<FileDrag>>>,
+            pointer_during_ime: Rc<RefCell<Vec<PointerSnapshot>>>,
+        }
+        impl View for CaptureView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if !ui.ime().is_empty() {
+                    self.seen_ime.borrow_mut().extend(ui.ime().iter().cloned());
+                    self.pointer_during_ime.borrow_mut().push((
+                        ui.last_pointer(),
+                        ui.last_buttons(),
+                        ui.mods(),
+                    ));
+                }
+                if let Some(files) = ui.files() {
+                    self.seen_files.borrow_mut().push(files.clone());
+                }
+                row([text("CAP")])
+            }
+        }
+
+        let seen_ime = Rc::new(RefCell::new(Vec::new()));
+        let seen_files = Rc::new(RefCell::new(Vec::new()));
+        let pointer_during_ime = Rc::new(RefCell::new(Vec::new()));
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            200,
+            100,
+            1.0,
+            "ordered-input",
+            CaptureView {
+                seen_ime: Rc::clone(&seen_ime),
+                seen_files: Rc::clone(&seen_files),
+                pointer_during_ime: Rc::clone(&pointer_during_ime),
+            },
+        )
+        .expect("open");
+        ed.tick(0.016).expect("initial tick");
+
+        let shift = NativeMods {
+            shift: true,
+            ..NativeMods::default()
+        };
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(1, 50.0, 25.0, shift));
+        ed.window_mut()
+            .push_ime_event(NativeImeEvent::Preedit("ni".into()));
+        ed.window_mut()
+            .push_ime_event(NativeImeEvent::Commit("日".into()));
+        ed.window_mut()
+            .push_file_drop(InboundDropEvent::Enter(DropData::Files(vec![
+                "/tmp/sample.wav".into(),
+            ])));
+        ed.tick(0.016).expect("ordered tick");
+
+        assert_eq!(
+            *seen_ime.borrow(),
+            vec![Ime::Preedit("ni".into()), Ime::Commit("日".into())],
+            "IME events must be pumped via the unified ordered event queue"
+        );
+        assert!(
+            pointer_during_ime
+                .borrow()
+                .iter()
+                .all(|&(pos, btns, mods)| pos == Some(Vec2::new(50.0, 25.0))
+                    && btns == Buttons::PRIMARY
+                    && mods.shift),
+            "IME events must preserve pointer pos, buttons, and mods: {:?}",
+            pointer_during_ime.borrow()
+        );
+        assert!(
+            ed.dnd.inbound_active().is_some(),
+            "inbound file drag should be active after Enter"
+        );
+
+        // Start a fresh IME composition, then deliver PointerCancel and verify capture,
+        // active inbound drag, and active IME composition are all cleaned up.
+        seen_ime.borrow_mut().clear();
+        ed.window_mut()
+            .push_ime_event(NativeImeEvent::Preedit("ho".into()));
+        ed.window_mut().push_event(NativeEvent::PointerCancel);
+        ed.tick(0.016).expect("cancel tick");
+
+        assert!(
+            ed.input.buttons.is_empty(),
+            "PointerCancel must clear held buttons"
+        );
+        assert!(
+            ed.dnd.inbound_active().is_none(),
+            "PointerCancel must clear active inbound drag"
+        );
+        assert!(
+            !ed.ime_composing,
+            "PointerCancel must clear active IME composition state"
+        );
+        assert_eq!(
+            *seen_ime.borrow(),
+            vec![Ime::Preedit("ho".into()), Ime::Clear],
+            "PointerCancel must emit Ime::Clear when composition was active"
+        );
+    }
+
+    #[test]
+    fn pointer_leave_preserves_inbound_file_drag_while_cancel_and_drop_leave_clear_it() {
+        type HoverSnapshot = (Option<Vec2>, Option<FileDrag>);
+        struct DragSpy {
+            snapshots: Rc<RefCell<Vec<HoverSnapshot>>>,
+        }
+        impl View for DragSpy {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                self.snapshots
+                    .borrow_mut()
+                    .push((ui.last_pointer(), ui.files().cloned()));
+                row([text("DND")])
+            }
+        }
+
+        let snapshots = Rc::new(RefCell::new(Vec::new()));
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            400,
+            300,
+            1.0,
+            "pointer-leave-dnd",
+            DragSpy {
+                snapshots: Rc::clone(&snapshots),
+            },
+        )
+        .expect("headless editor");
+        ed.tick(0.016).expect("initial tick");
+        snapshots.borrow_mut().clear();
+
+        // During an inbound OS file drag from an external app, our window holds no mouse buttons
+        // (`input.buttons.is_empty() == true`) and compositors routinely emit `PointerLeave`
+        // (Wayland wl_pointer::leave on wl_data_device::enter, Win32 WM_MOUSELEAVE, X11 NotifyGrab).
+        // PointerLeave MUST NOT cancel the active inbound OS file drag.
+        ed.window_mut()
+            .push_file_drop(InboundDropEvent::Enter(DropData::Files(vec![
+                "/tmp/stem.wav".into(),
+            ])));
+        ed.window_mut().push_event(NativeEvent::PointerLeave);
+        ed.window_mut()
+            .push_file_drop(InboundDropEvent::Hover { x: 120.0, y: 80.0 });
+        ed.tick(0.016).expect("drag hover after PointerLeave");
+
+        assert!(
+            ed.input.buttons.is_empty(),
+            "inbound external file drag should not require local held buttons"
+        );
+        assert!(
+            ed.dnd.inbound_active().is_some(),
+            "PointerLeave must NOT prematurely cancel an active inbound OS file drag"
+        );
+        assert!(
+            snapshots.borrow().iter().any(|(pos, files)| {
+                *pos == Some(Vec2::new(120.0, 80.0))
+                    && files.as_ref().is_some_and(|f| {
+                        !f.dropped && f.paths == vec![std::path::PathBuf::from("/tmp/stem.wav")]
+                    })
+            }),
+            "inbound drag hover after PointerLeave must still reach the view with active paths: {:?}",
+            snapshots.borrow()
+        );
+
+        // Protocol drag-exit (`InboundDropEvent::Leave`) cleanly ends the inbound drag.
+        ed.window_mut().push_file_drop(InboundDropEvent::Leave);
+        ed.tick(0.016).expect("drag leave tick");
+        assert!(
+            ed.dnd.inbound_active().is_none(),
+            "InboundDropEvent::Leave must clear active inbound drag"
+        );
+
+        // Re-entering and receiving `PointerCancel` still cleanly aborts the active inbound drag.
+        ed.window_mut()
+            .push_file_drop(InboundDropEvent::Enter(DropData::Files(vec![
+                "/tmp/stem2.wav".into(),
+            ])));
+        ed.tick(0.016).expect("re-enter tick");
+        assert!(ed.dnd.inbound_active().is_some());
+
+        ed.window_mut().push_event(NativeEvent::PointerCancel);
+        ed.tick(0.016).expect("cancel tick");
+        assert!(
+            ed.dnd.inbound_active().is_none(),
+            "PointerCancel must still clear active inbound drag"
+        );
+    }
+
+    #[test]
+    fn delayed_surface_readiness_defers_gpu_attach_and_cpu_present_until_ready_then_redraws() {
+        struct SolidView;
+        impl View for SolidView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                row([text("WAYLAND READY")])
+            }
+        }
+
+        let mut win = NativeWindow::open(ParentWindow::Headless, 200, 100, "delayed-configure")
+            .expect("headless window");
+        win.set_headless_surface_ready(false);
+
+        let mut ed = MorfEditor::from_window(win, 200, 100, 1.0, Backdrop::Opaque, SolidView)
+            .expect("editor");
+        assert!(
+            ed.deferred_present_until_ready,
+            "opening on an unconfigured surface must defer initial presentation"
+        );
+        assert!(!ed.gpu_surface_attached());
+
+        // Ticking while unconfigured must NOT commit CPU buffers or attempt GPU attach.
+        assert!(
+            !ed.tick(0.0).expect("unready tick(0.0)"),
+            "tick(0.0) while unconfigured must defer presentation"
+        );
+        assert!(
+            !ed.tick(0.016).expect("unready tick(0.016)"),
+            "subsequent ticks while unconfigured must defer presentation"
+        );
+        ed.present_expose().expect("unready present_expose");
+        assert!(
+            ed.window()
+                .headless_pixels()
+                .expect("headless pixels")
+                .iter()
+                .all(|&b| b == 0),
+            "unconfigured surface must never receive a CPU buffer commit"
+        );
+
+        // Even if GPU reattach is pending, `try_reattach_gpu_surface` must not burn attempts
+        // or clear `gpu_surface_needs_reattach` while `!window.surface_ready()`.
+        ed.gpu_surface_needs_reattach = true;
+        ed.try_reattach_gpu_surface();
+        assert!(
+            ed.gpu_surface_needs_reattach,
+            "unconfigured surface must retain pending GPU attach until surface_ready"
+        );
+        assert_eq!(
+            ed.gpu_reattach_attempts, 0,
+            "unconfigured surface must not attempt GPU swapchain attach"
+        );
+
+        // Compositor delivers initial `ack_configure` -> `surface_ready()` flips to `true`.
+        ed.window_mut().set_headless_surface_ready(true);
+        assert!(
+            ed.wants_frame(),
+            "transitioning to surface_ready with a deferred present must request a frame"
+        );
+        assert!(
+            ed.tick(0.016).expect("ready tick"),
+            "first tick after surface_ready must present a full redraw"
+        );
+        assert!(!ed.deferred_present_until_ready);
+        assert!(
+            ed.window()
+                .headless_pixels()
+                .expect("headless pixels")
+                .iter()
+                .any(|&b| b != 0),
+            "configured surface must render non-blank pixels once ready"
+        );
+
+        // Simulate unmap (`set_visible(false)`) -> remap awaiting fresh configure:
+        // expose while unready defers cleanly, and becoming ready again triggers redraw.
+        ed.window_mut().set_headless_surface_ready(false);
+        ed.window_mut().push_event(NativeEvent::Expose);
+        assert!(
+            !ed.tick(0.016).expect("unmapped expose tick"),
+            "expose while unmapped must defer until reconfigured"
+        );
+        assert!(ed.deferred_present_until_ready);
+
+        ed.window_mut().set_headless_surface_ready(true);
+        assert!(
+            ed.tick(0.016).expect("remapped ready tick"),
+            "completing remap configure must trigger a full redraw"
+        );
+        assert!(!ed.deferred_present_until_ready);
+    }
+
+    #[test]
+    fn morf_editor_ui_probe_binds_to_owning_session_not_global_fallback() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 80.0)
+            }
+        }
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, take_pending_crash_reports_in,
+            with_active_session,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-ui-probe-session-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let sample_info = |id: &str| SessionInfo {
+            plugin_id: id.to_owned(),
+            plugin_name: id.to_owned(),
+            plugin_version: "0.1.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "TestHost".to_owned(),
+        };
+
+        let id_a = "com.matari.test.morf_ui_probe.a";
+        let id_b = "com.matari.test.morf_ui_probe.b";
+        let id_c = "com.matari.test.morf_ui_probe.c";
+
+        // 1. Open editor A without TLS active session (only `current_session()` sees A).
+        //    `HangProbe::new` would leave `ui_probe` unbound here; `HangProbe::new_for_session`
+        //    must bind `ui_probe` directly to session A.
+        let guard_a = SessionGuard::begin_in(&dir, sample_info(id_a));
+        let handle_a = guard_a.handle();
+        let ed_a = MorfEditor::open(ParentWindow::Headless, 120, 80, 1.0, "ProbeA", EmptyView)
+            .expect("open A");
+        assert_eq!(
+            ed_a.diag_session
+                .as_ref()
+                .expect("editor A captures session A")
+                .snapshot()
+                .plugin_id,
+            id_a
+        );
+        assert_eq!(ed_a.ui_probe.stage(), "ui.frame");
+
+        // 2. Create session C, then session B so PROCESS_ACTIVE_SESSION points at B.
+        let guard_c = SessionGuard::begin_in(&dir, sample_info(id_c));
+        let handle_c = guard_c.handle();
+        let _guard_b = SessionGuard::begin_in(&dir, sample_info(id_b));
+
+        // 3. Opening under `with_active_session(&handle_a, ...)` while B is process-active
+        //    must bind strictly to A, never B.
+        let ed_a_tls = with_active_session(&handle_a, || {
+            MorfEditor::open(ParentWindow::Headless, 120, 80, 1.0, "ProbeATls", EmptyView)
+                .expect("open A under TLS")
+        });
+        assert_eq!(
+            ed_a_tls
+                .diag_session
+                .as_ref()
+                .expect("editor A TLS captures session A")
+                .snapshot()
+                .plugin_id,
+            id_a
+        );
+
+        // 4. Open an editor under B, then explicitly rebind it to C via `bind_diagnostics_session`.
+        let mut ed_rebound =
+            MorfEditor::open(ParentWindow::Headless, 120, 80, 1.0, "ProbeRebound", EmptyView)
+                .expect("open rebound");
+        ed_rebound.bind_diagnostics_session(handle_c);
+        assert_eq!(
+            ed_rebound
+                .diag_session
+                .as_ref()
+                .expect("rebound editor holds session C")
+                .snapshot()
+                .plugin_id,
+            id_c
+        );
+
+        // 5. Stall both `ed_a.ui_probe` and `ed_rebound.ui_probe` while PROCESS_ACTIVE_SESSION
+        //    points at B and TLS is unset. Live watchdog must attribute strictly to A and C,
+        //    never to B.
+        let _busy_a = ed_a.ui_probe.enter();
+        let _sub_a = ed_a.ui_probe.enter_stage("test.editor_a_stall");
+        let _busy_c = ed_rebound.ui_probe.enter();
+        let _sub_c = ed_rebound.ui_probe.enter_stage("test.editor_c_rebind");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut hang_a = Vec::new();
+        let mut hang_c = Vec::new();
+        while Instant::now() < deadline {
+            if hang_a.is_empty() {
+                hang_a.extend(
+                    take_pending_crash_reports_in(&dir, id_a)
+                        .into_iter()
+                        .filter(|p| p.report.kind == ReportKind::Hang),
+                );
+            }
+            if hang_c.is_empty() {
+                hang_c.extend(
+                    take_pending_crash_reports_in(&dir, id_c)
+                        .into_iter()
+                        .filter(|p| p.report.kind == ReportKind::Hang),
+                );
+            }
+            if !hang_a.is_empty() && !hang_c.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let hang_b: Vec<_> = take_pending_crash_reports_in(&dir, id_b)
+            .into_iter()
+            .filter(|p| p.report.kind == ReportKind::Hang)
+            .collect();
+
+        assert_eq!(
+            hang_a.len(),
+            1,
+            "stalled editor A ui_probe must report hang strictly to session A"
+        );
+        assert_eq!(hang_a[0].report.last_milestone, "hang:ui.frame");
+        assert!(
+            hang_a[0]
+                .report
+                .breadcrumbs
+                .last()
+                .is_some_and(|b| b.detail.contains("substage=test.editor_a_stall")),
+            "session A hang breadcrumb must preserve substage: {:?}",
+            hang_a[0].report.breadcrumbs.last()
+        );
+
+        assert_eq!(
+            hang_c.len(),
+            1,
+            "rebound editor C ui_probe must report hang strictly to session C"
+        );
+        assert_eq!(hang_c[0].report.last_milestone, "hang:ui.frame");
+        assert!(
+            hang_c[0]
+                .report
+                .breadcrumbs
+                .last()
+                .is_some_and(|b| b.detail.contains("substage=test.editor_c_rebind")),
+            "session C hang breadcrumb must preserve substage: {:?}",
+            hang_c[0].report.breadcrumbs.last()
+        );
+
+        assert!(
+            hang_b.is_empty(),
+            "unrelated newer PROCESS_ACTIVE_SESSION B must receive zero hang reports"
+        );
+
+        drop(_sub_c);
+        drop(_busy_c);
+        drop(_sub_a);
+        drop(_busy_a);
+        ed_rebound.close();
+        ed_a_tls.close();
+        ed_a.close();
     }
 }

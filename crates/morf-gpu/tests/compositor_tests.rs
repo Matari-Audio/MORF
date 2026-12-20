@@ -427,3 +427,157 @@ fn cpu_fill_exact_area_and_fill_rules() {
     fb.composite_draw_list(&[Draw::fill_with_rule(star, Paint::Solid([1.0, 0.0, 0.0, 1.0]), FillRule::EvenOdd)], None);
     assert_eq!(fb.pixel(16, 16)[3], 0.0, "EvenOdd pentagram center must be empty");
 }
+
+#[test]
+fn tile_grid_extract_damage_rects_disjoint_bounded_and_full_threshold() {
+    let overlaps = |a: [u32; 4], b: [u32; 4]| {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    };
+    let verify = |inputs: &[[u32; 4]], out: &[[u32; 4]], max_rects: usize| {
+        assert!(!out.is_empty() && out.len() <= max_rects, "len={} > {max_rects}", out.len());
+        for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                assert!(!overlaps(out[i], out[j]), "overlapping damage rects {:?} vs {:?}", out[i], out[j]);
+            }
+        }
+        for &r in inputs {
+            // Every pixel in r must be covered by some output rect.
+            for py in [r[1], r[1] + r[3] - 1] {
+                for px in [r[0], r[0] + r[2] - 1] {
+                    assert!(
+                        out.iter().any(|o| px >= o[0] && px < o[0] + o[2] && py >= o[1] && py < o[1] + o[3]),
+                        "pixel ({px},{py}) of input {r:?} missed by {out:?}"
+                    );
+                }
+            }
+        }
+    };
+
+    // (a) 64 disjoint rects in an 8x8 grid inside 1920x1080 -> <= 16 disjoint covering rects.
+    let mut grid = TileGrid::new(1920, 1080);
+    let rects_64: Vec<[u32; 4]> = (0..64)
+        .map(|i| [16 + (i % 8) * 130, 16 + (i / 8) * 130, 12, 12])
+        .collect();
+    for &r in &rects_64 { grid.mark_rect(r); }
+    let mut out = Vec::new();
+    assert!(grid.extract_damage_rects(16, 0.55, &mut out));
+    verify(&rects_64, &out, 16);
+
+    // (b) 20 rects in 2 vertical columns across 10 rows (X-banding beats Y-banding cleanly!).
+    grid.clear();
+    let cols_20: Vec<[u32; 4]> = (0..10)
+        .flat_map(|row| [[10, 10 + row * 96, 16, 16], [1820, 10 + row * 96, 16, 16]])
+        .collect();
+    for &r in &cols_20 { grid.mark_rect(r); }
+    assert!(grid.extract_damage_rects(16, 0.55, &mut out));
+    verify(&cols_20, &out, 16);
+    let area: u64 = out.iter().map(|r| u64::from(r[2]) * u64::from(r[3])).sum();
+    assert!(area < 1920 * 1080 / 20, "two vertical columns must not bloat horizontally, area={area}");
+
+    // (c) >16 horizontal bands (20 disjoint rows) -> <= 16 disjoint strips.
+    grid.resize(640, 2000);
+    let stripes_20: Vec<[u32; 4]> = (0..20).map(|i| [20, 10 + i * 96, 80, 14]).collect();
+    for &r in &stripes_20 { grid.mark_rect(r); }
+    assert!(grid.extract_damage_rects(16, 0.55, &mut out));
+    verify(&stripes_20, &out, 16);
+
+    // (d) >55% dirty area triggers full-repaint fallback (returns false, clears out).
+    grid.resize(1000, 1000);
+    grid.mark_rect([0, 0, 600, 1000]); // 60% > 55%
+    assert!(!grid.extract_damage_rects(16, 0.55, &mut out));
+    assert!(out.is_empty());
+
+    // (e) Blur dilation expands tight bounds across dilated tiles.
+    grid.resize(300, 180);
+    grid.mark_rect([130, 70, 10, 10]);
+    grid.dilate_for_blur(16);
+    assert!(grid.extract_damage_rects(16, 0.75, &mut out));
+    verify(&[[64, 0, 192, 180]], &out, 16);
+
+    // (f) T-shape / wide-over-split-row pattern must stay strictly pairwise disjoint.
+    grid.resize(512, 512);
+    let t_shape = [[0, 0, 192, 64], [0, 64, 64, 10], [128, 64, 128, 10]];
+    for &r in &t_shape { grid.mark_rect(r); }
+    assert!(grid.extract_damage_rects(16, 0.55, &mut out));
+    verify(&t_shape, &out, 16);
+}
+
+#[test]
+fn hoisted_arc_and_wedge_match_scalar_sd_oracle_and_scratch_resize_is_bit_exact() {
+    use morf_gpu::fill::{composite_arc_into_masked, composite_wedge_into_masked, sd_arc, sd_wedge};
+
+    let (w, h) = (128u32, 128u32);
+    let paint = Paint::Solid([0.3, 0.75, 0.95, 0.85]);
+    for &round_caps in &[true, false] {
+        let mut fast = LinearFramebuffer::new(w, h);
+        fast.clear([0.05, 0.06, 0.08, 1.0]);
+        let mut oracle = fast.clone();
+        let (cx, cy, radius, start, sweep, thick) = (64.25f32, 63.75f32, 42.0f32, -2.1f32, 3.8f32, 5.5f32);
+        composite_arc_into_masked(&mut fast.pixels, w, h, Point { x: cx, y: cy }, radius, start, sweep, thick, round_caps, &paint, None, &[]);
+        let (rb, weight, ra) = (thick.max(1.0) * 0.5, thick.min(1.0), radius.max(0.5));
+        let pm = [0.3 * 0.85, 0.75 * 0.85, 0.95 * 0.85, 0.85];
+        for py in 0..h as usize {
+            for px in 0..w as usize {
+                let cov = (0.5 - sd_arc(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy, start, sweep, ra, rb, round_caps)).clamp(0.0, 1.0) * weight;
+                if cov > 0.0 {
+                    let dst = &mut oracle.pixels[py * w as usize + px];
+                    let inv = 1.0 - pm[3] * cov;
+                    *dst = [pm[0] * cov + dst[0] * inv, pm[1] * cov + dst[1] * inv, pm[2] * cov + dst[2] * inv, pm[3] * cov + dst[3] * inv];
+                }
+            }
+        }
+        for i in 0..fast.pixels.len() {
+            for c in 0..4 {
+                assert!((fast.pixels[i][c] - oracle.pixels[i][c]).abs() <= 1e-6, "arc mismatch round_caps={round_caps} px={i} ch={c}");
+            }
+        }
+    }
+
+    for &sweep in &[2.4f32, core::f32::consts::TAU] {
+        let mut fast = LinearFramebuffer::new(w, h);
+        fast.clear([0.05, 0.06, 0.08, 1.0]);
+        let mut oracle = fast.clone();
+        let (cx, cy, radius, start) = (64.0f32, 64.0f32, 44.0f32, -1.2f32);
+        composite_wedge_into_masked(&mut fast.pixels, w, h, Point { x: cx, y: cy }, radius, start, sweep, &paint, None, &[]);
+        let pm = [0.3 * 0.85, 0.75 * 0.85, 0.95 * 0.85, 0.85];
+        for py in 0..h as usize {
+            for px in 0..w as usize {
+                let cov = (0.5 - sd_wedge(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy, start, sweep, radius)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let dst = &mut oracle.pixels[py * w as usize + px];
+                    let inv = 1.0 - pm[3] * cov;
+                    *dst = [pm[0] * cov + dst[0] * inv, pm[1] * cov + dst[1] * inv, pm[2] * cov + dst[2] * inv, pm[3] * cov + dst[3] * inv];
+                }
+            }
+        }
+        for i in 0..fast.pixels.len() {
+            for c in 0..4 {
+                assert!((fast.pixels[i][c] - oracle.pixels[i][c]).abs() <= 1e-6, "wedge mismatch sweep={sweep} px={i} ch={c}");
+            }
+        }
+    }
+
+    // Reused scratch + in-place resize must match a fresh LinearFramebuffer bit-for-bit.
+    let mut reused = LinearFramebuffer::new(160, 120);
+    let draw_scene = |fb: &mut LinearFramebuffer| {
+        fb.clear([0.04, 0.05, 0.06, 1.0]);
+        let mut p = Path::new();
+        p.move_to(Point { x: 10.0, y: 10.0 }).line_to(Point { x: 80.0, y: 20.0 }).line_to(Point { x: 50.0, y: 80.0 }).close();
+        let ops = [
+            Draw::fill(p.clone(), Paint::Solid([0.2, 0.5, 0.8, 0.7])),
+            Draw::stroke(p, Paint::Solid([0.9, 0.8, 0.2, 1.0]), StrokeStyle { width: 2.5, cap: Cap::Round, join: Join::Round, ..StrokeStyle::default() }),
+            Draw::Polyline { points: vec![(Point { x: 12.0, y: 70.0 }, 2.0), (Point { x: 76.0, y: 40.0 }, 2.0)], paint: Paint::Solid([0.9, 0.3, 0.4, 1.0]), cap: Cap::Round },
+        ];
+        fb.composite_draw_list(&ops, None);
+        fb.composite_backdrop_blur([20.0, 20.0, 50.0, 50.0], [4.0; 4], 4.0, LinearRgba::new(0.1, 0.1, 0.2, 0.3));
+    };
+    draw_scene(&mut reused);
+    let cap_before = reused.pixels.capacity();
+    reused.resize(96, 96);
+    assert!(reused.pixels.capacity() >= cap_before, "shrink resize must preserve pixel capacity");
+    assert!(reused.pixels.iter().all(|&p| p == [0.0; 4]), "resize must clear stale pixels to transparent black");
+    draw_scene(&mut reused);
+    let mut fresh = LinearFramebuffer::new(96, 96);
+    draw_scene(&mut fresh);
+    assert_eq!(reused, fresh, "resized framebuffer with reused scratch must equal fresh framebuffer bit-for-bit");
+}

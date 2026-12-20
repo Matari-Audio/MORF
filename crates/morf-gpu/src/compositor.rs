@@ -239,7 +239,7 @@ struct LayerFrame {
 }
 
 /// Premultiplied linear-light `RgbaF32` framebuffer matching the `Rgba16Float` GPU pipeline.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct LinearFramebuffer {
     pub width: u32,
     pub height: u32,
@@ -248,6 +248,24 @@ pub struct LinearFramebuffer {
     clip_masks: Vec<ClipMask>,
     layers: Vec<LayerFrame>,
     pub blend_mode: BlendMode,
+    stroke_cov: Vec<f32>,
+    stroke_pieces: Vec<crate::path::StrokePiece>,
+    polyline_pts: Vec<(Point, f32)>,
+    effect_scratch: Vec<[f32; 4]>,
+    patch_pool: Vec<Vec<[f32; 4]>>,
+    fill_scratch: crate::fill::PathFillScratch,
+}
+
+impl PartialEq for LinearFramebuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.pixels == other.pixels
+            && self.clip_rect == other.clip_rect
+            && self.clip_masks == other.clip_masks
+            && self.layers == other.layers
+            && self.blend_mode == other.blend_mode
+    }
 }
 
 fn parallel_rows<F>(pixels: &mut [[f32; 4]], w: usize, h: usize, y0: usize, y1: usize, span_w: usize, f: F)
@@ -273,20 +291,47 @@ where F: Fn(usize, &mut [[f32; 4]]) + Sync {
 impl LinearFramebuffer {
     /// Allocates a transparent black premultiplied linear-light framebuffer.
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, pixels: vec![[0.0; 4]; (width as usize).saturating_mul(height as usize)], clip_rect: None, clip_masks: Vec::new(), layers: Vec::new(), blend_mode: BlendMode::SrcOver }
+        Self {
+            width,
+            height,
+            pixels: vec![[0.0; 4]; (width as usize).saturating_mul(height as usize)],
+            clip_rect: None,
+            clip_masks: Vec::new(),
+            layers: Vec::new(),
+            blend_mode: BlendMode::SrcOver,
+            stroke_cov: Vec::new(),
+            stroke_pieces: Vec::new(),
+            polyline_pts: Vec::new(),
+            effect_scratch: Vec::new(),
+            patch_pool: Vec::new(),
+            fill_scratch: crate::fill::PathFillScratch::default(),
+        }
     }
 
-    fn copy_patch(&self, x0: usize, y0: usize, w: usize, h: usize) -> Vec<[f32; 4]> {
+    /// Resizes the framebuffer in place, clearing pixels to transparent black while reusing existing capacity and scratch buffers.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let len = (width as usize).saturating_mul(height as usize);
+        self.pixels.clear();
+        self.pixels.resize(len, [0.0; 4]);
+        (self.width, self.height) = (width, height);
+        self.clip_rect = None;
+        self.clip_masks.clear();
+        self.layers.clear();
+        self.blend_mode = BlendMode::SrcOver;
+    }
+
+    fn copy_patch_into(&self, x0: usize, y0: usize, w: usize, h: usize, out: &mut Vec<[f32; 4]>) {
         let fb_w = self.width as usize;
-        let mut out = Vec::with_capacity(w * h);
+        out.clear();
+        out.reserve(w * h);
         for dy in 0..h { let row = (y0 + dy) * fb_w + x0; out.extend_from_slice(&self.pixels[row..row + w]); }
-        out
     }
 
     pub fn push_layer(&mut self, rect: [u32; 4], bounds: [f32; 4], opacity: f32, blend: BlendMode, mask: Option<Paint>) {
         let (lx, ly) = (rect[0].min(self.width), rect[1].min(self.height));
         let (lw, lh) = (rect[2].min(self.width - lx), rect[3].min(self.height - ly));
-        let saved_patch = self.copy_patch(lx as usize, ly as usize, lw as usize, lh as usize);
+        let mut saved_patch = self.patch_pool.pop().unwrap_or_default();
+        self.copy_patch_into(lx as usize, ly as usize, lw as usize, lh as usize, &mut saved_patch);
         let fb_w = self.width as usize;
         for dy in 0..lh as usize { let row = (ly as usize + dy) * fb_w + lx as usize; self.pixels[row..row + lw as usize].fill([0.0; 4]); }
         let (saved_clip, saved_masks) = (self.clip_rect, std::mem::take(&mut self.clip_masks));
@@ -298,13 +343,18 @@ impl LinearFramebuffer {
         let Some(frame) = self.layers.pop() else { return };
         let ([lx, ly], [lw, lh]) = (frame.origin, frame.extent);
         (self.clip_rect, self.clip_masks) = (frame.saved_clip, frame.saved_masks);
-        if lw == 0 || lh == 0 { return; }
-        let mut layer_buf = self.copy_patch(lx as usize, ly as usize, lw as usize, lh as usize);
+        if lw == 0 || lh == 0 {
+            self.patch_pool.push(frame.saved_patch);
+            return;
+        }
+        let mut layer_buf = std::mem::take(&mut self.effect_scratch);
+        self.copy_patch_into(lx as usize, ly as usize, lw as usize, lh as usize, &mut layer_buf);
         let fb_w = self.width as usize;
         for dy in 0..lh as usize {
             let (row, src_row) = ((ly as usize + dy) * fb_w + lx as usize, dy * lw as usize);
             self.pixels[row..row + lw as usize].copy_from_slice(&frame.saved_patch[src_row..src_row + lw as usize]);
         }
+        self.patch_pool.push(frame.saved_patch);
         let (steps, tail) = crate::effects::fold_effects(ops);
         crate::effects::run_effect_chain(&mut layer_buf, lw, lh, &steps, false);
         let (has_tail, [bx, by, bw, bh]) = (!tail.is_identity(), frame.bounds);
@@ -327,6 +377,7 @@ impl LinearFramebuffer {
                 *dst = blend_premul(src, *dst, frame.blend);
             }
         }
+        self.effect_scratch = layer_buf;
     }
 
     /// Sets or clears the active scissor/clip rectangle for SDF, shadow, and weld passes.
@@ -546,7 +597,8 @@ impl LinearFramebuffer {
         if !all_finite(&[tint.r, tint.g, tint.b, tint.a]) { return; }
         let Some(BlurRegion { pixels: [x0, y0, x1, y1], window: [sx0, sy0, sx1, sy1], .. }) = backdrop_effect_region(rect, reach_px, [self.width, self.height], self.clip_rect) else { return; };
         let (fb_w, bw, bh) = (self.width as usize, (sx1 - sx0) as usize, (sy1 - sy0) as usize);
-        let mut buf = self.copy_patch(sx0 as usize, sy0 as usize, bw, bh);
+        let mut buf = std::mem::take(&mut self.effect_scratch);
+        self.copy_patch_into(sx0 as usize, sy0 as usize, bw, bh, &mut buf);
         let (steps, tail) = crate::effects::fold_effects(ops);
         crate::effects::run_effect_chain(&mut buf, bw as u32, bh as u32, &steps, true);
         let (has_tail, (hx, hy), (cx, cy)) = (!tail.is_identity(), (rw * 0.5, rh * 0.5), (rx + rw * 0.5, ry + rh * 0.5));
@@ -566,6 +618,7 @@ impl LinearFramebuffer {
                 *dst = lerp_rgba(*dst, src_over(tint_pm, sample), cov);
             }
         }
+        self.effect_scratch = buf;
     }
 
     pub fn composite_backdrop_blur(&mut self, rect: [f32; 4], radii: [f32; 4], blur_radius: f32, tint: LinearRgba) {
@@ -738,34 +791,45 @@ impl LinearFramebuffer {
 
     /// Composites an exact-area `Path` fill (`NonZero` or `EvenOdd`), matching `quad.frag` kind 7.
     pub fn composite_path_fill(&mut self, path: &morf_geometry::vector::Path, paint: &Paint, rule: morf_geometry::vector::FillRule, clip: Option<Rect>) {
-        crate::fill::composite_path_fill_masked(&mut self.pixels, self.width, self.height, path, paint, rule, clip, &self.clip_masks);
+        let mut scratch = std::mem::take(&mut self.fill_scratch);
+        crate::fill::composite_path_fill_with_scratch(&mut self.pixels, self.width, self.height, path, paint, rule, clip, &self.clip_masks, &mut scratch);
+        self.fill_scratch = scratch;
     }
 
     /// Composites one stroke run (one subpath/dash) by max-coverage union across `pieces` (matches GPU).
     pub fn composite_pieces(&mut self, pieces: &[crate::path::StrokePiece], paint: &Paint, clip: Option<Rect>) {
         let Some(bounds) = pieces.iter().map(crate::path::StrokePiece::bounds).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]) else { return; };
         let Some([x0, y0, x1, y1]) = crate::fill::clipped_span(bounds, self.width, self.height, clip) else { return; };
-        let w = x1 - x0;
-        let mut cov = vec![0.0f32; w * (y1 - y0)];
+        let (w, h) = (x1 - x0, y1 - y0);
+        let mut cov = std::mem::take(&mut self.stroke_cov);
+        cov.clear();
+        cov.resize(w * h, 0.0);
         for p in pieces {
             let Some([px0, py0, px1, py1]) = crate::fill::clipped_span(p.bounds(), self.width, self.height, clip) else { continue; };
             for y in py0.max(y0)..py1.min(y1) {
+                let row = &mut cov[(y - y0) * w..];
                 for x in px0.max(x0)..px1.min(x1) {
-                    let c = &mut cov[(y - y0) * w + x - x0];
+                    let c = &mut row[x - x0];
                     *c = c.max(p.coverage([x as f32 + 0.5, y as f32 + 0.5]));
                 }
             }
         }
         let solid = match paint { Paint::Solid(c) => Some(premultiply(*c)), Paint::Gradient(_) => None };
-        for (i, &c) in cov.iter().enumerate() {
-            if c <= 0.0 { continue; }
-            let (x, y) = (x0 + i % w, y0 + i / w);
-            let c = c * eval_clip_masks(&self.clip_masks, x, y);
-            if c <= 0.0 { continue; }
-            let pm = solid.unwrap_or_else(|| premultiply(sample_paint(paint, x as f32 + 0.5, y as f32 + 0.5)));
-            let px = &mut self.pixels[y * self.width as usize + x];
-            *px = src_over(scale_rgba(pm, c), *px);
+        let fb_w = self.width as usize;
+        for dy in 0..h {
+            let y = y0 + dy;
+            let cov_row = &cov[dy * w..(dy + 1) * w];
+            let fb_row = &mut self.pixels[y * fb_w..y * fb_w + fb_w];
+            for (dx, &c) in cov_row.iter().enumerate() {
+                if c <= 0.0 { continue; }
+                let x = x0 + dx;
+                let c = c * eval_clip_masks(&self.clip_masks, x, y);
+                if c <= 0.0 { continue; }
+                let pm = solid.unwrap_or_else(|| premultiply(sample_paint(paint, x as f32 + 0.5, y as f32 + 0.5)));
+                fb_row[x] = src_over(scale_rgba(pm, c), fb_row[x]);
+            }
         }
+        self.stroke_cov = cov;
     }
 
     /// Composites min/max column spans (`Draw::Columns`) with exact vertical pixel coverage.
@@ -799,7 +863,9 @@ impl LinearFramebuffer {
                     {
                         crate::fill::composite_arc_into_masked(&mut self.pixels, self.width, self.height, Point { x: cx, y: cy }, r, start, sweep, style.width, style.cap == morf_geometry::vector::Cap::Round, paint, clip, &self.clip_masks);
                     } else {
-                        crate::path::stroke_groups(path, style, &mut Vec::new(), |p| self.composite_pieces(p, paint, clip));
+                        let mut pieces = std::mem::take(&mut self.stroke_pieces);
+                        crate::path::stroke_groups(path, style, &mut pieces, |p| self.composite_pieces(p, paint, clip));
+                        self.stroke_pieces = pieces;
                     }
                 }
                 Draw::Clip { rect, ops: children } => if let Some(c) = sub_clip(*rect) { self.composite_draw_list(children, Some(c)); },
@@ -823,12 +889,17 @@ impl LinearFramebuffer {
                     // from `morf-font`.
                 }
                 Draw::Polyline { points, paint, cap } => {
-                    let mut pts: Vec<(Point, f32)> = Vec::with_capacity(points.len());
+                    let mut pts = std::mem::take(&mut self.polyline_pts);
+                    pts.clear();
+                    pts.reserve(points.len());
                     for &(p, w) in points { if p.x.is_finite() && p.y.is_finite() && pts.last().is_none_or(|l| l.0 != p) { pts.push((p, w.max(0.0))); } }
                     crate::fill::decimate_polyline_columns(&mut pts);
-                    let mut pieces = Vec::new();
+                    let mut pieces = std::mem::take(&mut self.stroke_pieces);
+                    pieces.clear();
                     crate::path::polyline_pieces(&pts, *cap, &mut pieces);
                     self.composite_pieces(&pieces, paint, clip);
+                    self.stroke_pieces = pieces;
+                    self.polyline_pts = pts;
                 }
                 Draw::Columns { rect, spans, peak, rms } => self.composite_columns(*rect, spans, *peak, *rms, clip),
                 Draw::Wedge { center, radius, start_angle, sweep, paint } => crate::fill::composite_wedge_into_masked(&mut self.pixels, self.width, self.height, *center, *radius, *start_angle, *sweep, paint, clip, &self.clip_masks),
@@ -1220,8 +1291,8 @@ fn intersect_rects(a: Rect, b: Rect) -> Option<Rect> {
     (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
 }
 
-/// 64x64 bitmask dirty-tile tracker for partial CPU recomposition and presentation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Bitmask dirty-tile tracker with per-tile tight bounds for bounded partial recomposition and presentation.
+#[derive(Debug, Clone)]
 pub struct TileGrid {
     width: u32,
     height: u32,
@@ -1229,13 +1300,43 @@ pub struct TileGrid {
     rows: u32,
     row_words: usize,
     bits: Vec<u64>,
+    /// Per-tile local tight dirty bbox `[lx0, ly0, lx1, ly1]` (in `[0..=TILE_SIZE]`) when `cols * rows <= MAX_TIGHT_TILES`.
+    tight: Vec<[u8; 4]>,
+    dilate_scratch: Vec<u64>,
 }
+
+impl PartialEq for TileGrid {
+    fn eq(&self, other: &Self) -> bool {
+        if (self.width, self.height, self.cols, self.rows, self.row_words, &self.bits)
+            != (other.width, other.height, other.cols, other.rows, other.row_words, &other.bits)
+        {
+            return false;
+        }
+        if self.tight.len() != other.tight.len() { return false; }
+        if !self.tight.is_empty() {
+            let cols = self.cols as usize;
+            for ty in 0..self.rows as usize {
+                let row = &self.bits[ty * self.row_words..(ty + 1) * self.row_words];
+                for (wi, &(mut w)) in row.iter().enumerate() {
+                    while w != 0 {
+                        let tx = (wi << 6) + w.trailing_zeros() as usize;
+                        if self.tight[ty * cols + tx] != other.tight[ty * cols + tx] { return false; }
+                        w &= w - 1;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+impl Eq for TileGrid {}
 
 impl TileGrid {
     pub const TILE_SIZE: u32 = 64;
+    const MAX_TIGHT_TILES: usize = 65_536;
 
     pub fn new(width: u32, height: u32) -> Self {
-        let mut g = Self { width: 0, height: 0, cols: 0, rows: 0, row_words: 0, bits: Vec::new() };
+        let mut g = Self { width: 0, height: 0, cols: 0, rows: 0, row_words: 0, bits: Vec::new(), tight: Vec::new(), dilate_scratch: Vec::new() };
         g.resize(width, height);
         g
     }
@@ -1249,6 +1350,12 @@ impl TileGrid {
         (self.width, self.height, self.cols, self.rows, self.row_words) = (width, height, cols, rows, row_words);
         self.bits.clear();
         self.bits.resize((rows as usize).saturating_mul(row_words), 0);
+        let total = (cols as usize).saturating_mul(rows as usize);
+        if total <= Self::MAX_TIGHT_TILES {
+            self.tight.resize(total, [0; 4]);
+        } else {
+            self.tight.clear();
+        }
     }
 
     #[inline] pub fn clear(&mut self) { self.bits.fill(0); }
@@ -1280,15 +1387,39 @@ impl TileGrid {
 
     pub fn mark_rect(&mut self, rect: [u32; 4]) {
         let Some((tx0, tx1, ty0, ty1)) = self.tile_bounds(rect) else { return; };
+        if !self.tight.is_empty() {
+            let (x0, y0) = (rect[0].min(self.width), rect[1].min(self.height));
+            let (x1, y1) = (rect[0].saturating_add(rect[2]).min(self.width), rect[1].saturating_add(rect[3]).min(self.height));
+            let (cols, ts) = (self.cols as usize, Self::TILE_SIZE);
+            for ty in ty0..=ty1 {
+                let tile_y0 = (ty as u32) * ts;
+                let ly0 = y0.saturating_sub(tile_y0) as u8;
+                let ly1 = (y1.min(tile_y0.saturating_add(ts)) - tile_y0) as u8;
+                let row_bits = &self.bits[ty * self.row_words..(ty + 1) * self.row_words];
+                let tight_row = &mut self.tight[ty * cols..(ty + 1) * cols];
+                for tx in tx0..=tx1 {
+                    let tile_x0 = (tx as u32) * ts;
+                    let lx0 = x0.saturating_sub(tile_x0) as u8;
+                    let lx1 = (x1.min(tile_x0.saturating_add(ts)) - tile_x0) as u8;
+                    if (row_bits[tx >> 6] & (1u64 << (tx & 63))) != 0 {
+                        let t = &mut tight_row[tx];
+                        *t = [t[0].min(lx0), t[1].min(ly0), t[2].max(lx1), t[3].max(ly1)];
+                    } else {
+                        tight_row[tx] = [lx0, ly0, lx1, ly1];
+                    }
+                }
+            }
+        }
         for ty in ty0..=ty1 { Self::set_tile_span(&mut self.bits[ty * self.row_words..(ty + 1) * self.row_words], tx0, tx1); }
     }
 
     pub fn dilate_for_blur(&mut self, blur_px: u32) {
         if blur_px == 0 || self.is_empty() || self.cols == 0 || self.rows == 0 { return; }
         let (pad, cols, rows, rw) = (blur_px.div_ceil(Self::TILE_SIZE) as usize, self.cols as usize, self.rows as usize, self.row_words);
-        let mut horiz = vec![0u64; self.bits.len()];
+        self.dilate_scratch.clear();
+        self.dilate_scratch.resize(self.bits.len(), 0);
         for ty in 0..rows {
-            let (src_row, dst_row) = (&self.bits[ty * rw..(ty + 1) * rw], &mut horiz[ty * rw..(ty + 1) * rw]);
+            let (src_row, dst_row) = (&self.bits[ty * rw..(ty + 1) * rw], &mut self.dilate_scratch[ty * rw..(ty + 1) * rw]);
             for (wi, &(mut w)) in src_row.iter().enumerate() {
                 while w != 0 {
                     let tx = (wi << 6) + w.trailing_zeros() as usize;
@@ -1301,7 +1432,24 @@ impl TileGrid {
         for ty in 0..rows {
             let dst = &mut self.bits[ty * rw..(ty + 1) * rw];
             for sy in ty.saturating_sub(pad)..=(ty + pad).min(rows - 1) {
-                for (d, &s) in dst.iter_mut().zip(&horiz[sy * rw..(sy + 1) * rw]) { *d |= s; }
+                for (d, &s) in dst.iter_mut().zip(&self.dilate_scratch[sy * rw..(sy + 1) * rw]) { *d |= s; }
+            }
+        }
+        if !self.tight.is_empty() {
+            let ts = Self::TILE_SIZE;
+            for ty in 0..rows {
+                let tile_y0 = (ty as u32) * ts;
+                let th = self.height.saturating_sub(tile_y0).min(ts) as u8;
+                let row = &self.bits[ty * rw..(ty + 1) * rw];
+                let tight_row = &mut self.tight[ty * cols..(ty + 1) * cols];
+                for (wi, &(mut w)) in row.iter().enumerate() {
+                    while w != 0 {
+                        let tx = (wi << 6) + w.trailing_zeros() as usize;
+                        let tw = self.width.saturating_sub((tx as u32) * ts).min(ts) as u8;
+                        tight_row[tx] = [0, 0, tw, th];
+                        w &= w - 1;
+                    }
+                }
             }
         }
     }
@@ -1317,6 +1465,192 @@ impl TileGrid {
 
     #[inline] fn is_tile_dirty(&self, tx: u32, ty: u32) -> bool { (self.bits[(ty as usize) * self.row_words + ((tx as usize) >> 6)] & (1u64 << (tx & 63))) != 0 }
     pub fn iter_dirty_spans(&self) -> impl Iterator<Item = [u32; 4]> + '_ { DirtySpanIter { grid: self, tx: 0, ty: 0 } }
+
+    /// Extracts at most `max_rects` pairwise-disjoint tight pixel damage rects `[x, y, w, h]` into `out`
+    /// directly from [`Self::iter_dirty_spans`]. Returns `false` (leaving `out` cleared) when `max_rects == 0`
+    /// with dirty tiles or the disjoint covered area exceeds `max_area_ratio` of the grid viewport.
+    pub fn extract_damage_rects(&self, max_rects: usize, max_area_ratio: f32, out: &mut Vec<[u32; 4]>) -> bool {
+        self.extract_damage_rects_tiered(max_rects, max_area_ratio, max_area_ratio, out)
+    }
+
+    /// Like [`Self::extract_damage_rects`], applying `direct_area_limit` when vertical span merging already
+    /// fits within `max_rects` and `coalesced_area_limit` (e.g. `0.55`) when `> max_rects` spans had to be
+    /// coalesced down to `max_rects`.
+    pub fn extract_damage_rects_tiered(
+        &self,
+        max_rects: usize,
+        direct_area_limit: f32,
+        coalesced_area_limit: f32,
+        out: &mut Vec<[u32; 4]>,
+    ) -> bool {
+        out.clear();
+        if self.width == 0 || self.height == 0 || self.is_empty() { return true; }
+        if max_rects == 0
+            || !direct_area_limit.is_finite() || direct_area_limit <= 0.0
+            || !coalesced_area_limit.is_finite() || coalesced_area_limit <= 0.0
+        {
+            return false;
+        }
+        let (ts, cols, has_tight) = (Self::TILE_SIZE, self.cols as usize, !self.tight.is_empty());
+        for span in self.iter_dirty_spans() {
+            let px_rect = if has_tight {
+                let ty = (span[1] / ts) as usize;
+                let tx0 = (span[0] / ts) as usize;
+                let tx1 = (span[0].saturating_add(span[2]).saturating_sub(1) / ts) as usize;
+                let row = &self.tight[ty * cols..(ty + 1) * cols];
+                let x0 = (tx0 as u32) * ts + u32::from(row[tx0][0]);
+                let x1 = (tx1 as u32) * ts + u32::from(row[tx1][2]);
+                let (mut ly0, mut ly1) = (u8::MAX, 0u8);
+                for t in &row[tx0..=tx1] {
+                    ly0 = ly0.min(t[1]);
+                    ly1 = ly1.max(t[3]);
+                }
+                let y0 = (ty as u32) * ts + u32::from(ly0);
+                let y1 = (ty as u32) * ts + u32::from(ly1);
+                [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+            } else {
+                span
+            };
+            if px_rect[2] == 0 || px_rect[3] == 0 { continue; }
+            let next_x = ((span[0].saturating_add(span[2]).saturating_sub(1) / ts) + 1).saturating_mul(ts);
+            // Merge vertically with an adjacent matching/tight span from the previous tile band without introducing overlaps.
+            let mut merged = false;
+            for i in 0..out.len() {
+                let p = out[i];
+                if p[1].saturating_add(p[3]) != px_rect[1] { continue; }
+                let ux0 = p[0].min(px_rect[0]);
+                let ux1 = p[0].saturating_add(p[2]).max(px_rect[0].saturating_add(px_rect[2]));
+                let exact = p[0] == px_rect[0] && p[2] == px_rect[2];
+                if !exact {
+                    let union = u64::from(ux1 - ux0) * u64::from(p[3] + px_rect[3]);
+                    let sum = u64::from(p[2]) * u64::from(p[3]) + u64::from(px_rect[2]) * u64::from(px_rect[3]);
+                    if union * 4 > sum * 5 { continue; }
+                    // Reject rightward extension into unprocessed dirty tiles further right on the current tile row.
+                    if ux1 > next_x && self.intersects_rect([next_x, px_rect[1], ux1 - next_x, px_rect[3]]) {
+                        continue;
+                    }
+                }
+                let cand = [ux0, p[1], ux1 - ux0, p[3] + px_rect[3]];
+                if exact || out.iter().enumerate().all(|(j, &o)| j == i || !px_rects_overlap(cand, o)) {
+                    out[i] = cand;
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged { out.push(px_rect); }
+        }
+        let coalesced = out.len() > max_rects;
+        if coalesced {
+            let (mut a, mut b) = (Vec::with_capacity(max_rects), Vec::with_capacity(max_rects));
+            let area_a = reduce_disjoint_axis(out, max_rects, false, &mut a);
+            let area_b = reduce_disjoint_axis(out, max_rects, true, &mut b);
+            out.clear();
+            out.extend_from_slice(if area_a <= area_b { &a } else { &b });
+        }
+        let area_limit = if coalesced { coalesced_area_limit } else { direct_area_limit };
+        let total_area: u64 = out.iter().map(|r| u64::from(r[2]) * u64::from(r[3])).sum();
+        let vp_area = u64::from(self.width) * u64::from(self.height);
+        if (total_area as f64) > (vp_area as f64) * f64::from(area_limit) {
+            out.clear();
+            return false;
+        }
+        true
+    }
+}
+
+#[inline]
+fn px_rects_overlap(a: [u32; 4], b: [u32; 4]) -> bool {
+    a[0] < b[0].saturating_add(b[2])
+        && b[0] < a[0].saturating_add(a[2])
+        && a[1] < b[1].saturating_add(b[3])
+        && b[1] < a[1].saturating_add(a[3])
+}
+
+#[inline]
+fn px_rect_union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+    let x1 = a[0].saturating_add(a[2]).max(b[0].saturating_add(b[2]));
+    let y1 = a[1].saturating_add(a[3]).max(b[1].saturating_add(b[3]));
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+fn cut_and_merge_runs(items: &[[u32; 4]], budget: usize, gap_fn: impl Fn([u32; 4], [u32; 4]) -> u32, out: &mut Vec<[u32; 4]>) {
+    if items.len() <= budget { out.extend_from_slice(items); return; }
+    if budget <= 1 {
+        if let Some(&first) = items.first() {
+            out.push(items[1..].iter().copied().fold(first, px_rect_union));
+        }
+        return;
+    }
+    let mut gaps: Vec<(u32, usize)> = (0..items.len() - 1).map(|i| (gap_fn(items[i], items[i + 1]), i + 1)).collect();
+    gaps.sort_unstable_by_key(|a| core::cmp::Reverse(a.0));
+    let mut cuts: Vec<usize> = gaps[..budget - 1].iter().map(|&(_, idx)| idx).collect();
+    cuts.sort_unstable();
+    let mut start = 0usize;
+    for end in cuts.into_iter().chain(core::iter::once(items.len())) {
+        let acc = items[start + 1..end].iter().copied().fold(items[start], px_rect_union);
+        out.push(acc);
+        start = end;
+    }
+}
+
+/// Reduces pairwise-disjoint rects to `<= max_rects` strictly disjoint rects in O(N log N) via
+/// primary-axis banding and largest-gap cuts, returning the exact covered pixel area.
+fn reduce_disjoint_axis(src: &[[u32; 4]], max_rects: usize, transpose: bool, dst: &mut Vec<[u32; 4]>) -> u64 {
+    dst.clear();
+    let mut work: Vec<[u32; 4]> = src.iter().map(|&r| if transpose { [r[1], r[0], r[3], r[2]] } else { r }).collect();
+    work.sort_unstable_by_key(|r| (r[1], r[0]));
+    let mut bands: Vec<(usize, usize, u32)> = Vec::new();
+    for (i, r) in work.iter().enumerate() {
+        let (ry0, ry1) = (r[1], r[1].saturating_add(r[3]));
+        if let Some(last) = bands.last_mut() && ry0 < last.2 {
+            last.1 = i + 1;
+            last.2 = last.2.max(ry1);
+        } else {
+            bands.push((i, i + 1, ry1));
+        }
+    }
+    if bands.len() > max_rects {
+        let boxes: Vec<[u32; 4]> = bands.iter().map(|&(s, e, _)| work[s + 1..e].iter().copied().fold(work[s], px_rect_union)).collect();
+        cut_and_merge_runs(&boxes, max_rects, |a, b| b[1].saturating_sub(a[1].saturating_add(a[3])), dst);
+    } else {
+        let mut x_groups: Vec<[u32; 4]> = Vec::with_capacity(work.len());
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(bands.len());
+        for &(s, e, _) in &bands {
+            work[s..e].sort_unstable_by_key(|r| (r[0], r[1]));
+            let gs = x_groups.len();
+            for &r in &work[s..e] {
+                if let Some(last) = x_groups[gs..].last_mut() && r[0] < last[0].saturating_add(last[2]) {
+                    *last = px_rect_union(*last, r);
+                } else {
+                    x_groups.push(r);
+                }
+            }
+            ranges.push((gs, x_groups.len()));
+        }
+        if x_groups.len() <= max_rects {
+            dst.extend_from_slice(&x_groups);
+        } else {
+            let mut budgets = vec![1usize; ranges.len()];
+            let mut all_gaps: Vec<(u32, usize)> = Vec::with_capacity(x_groups.len());
+            for (bi, &(gs, ge)) in ranges.iter().enumerate() {
+                for i in gs..ge.saturating_sub(1) {
+                    all_gaps.push((x_groups[i + 1][0].saturating_sub(x_groups[i][0].saturating_add(x_groups[i][2])), bi));
+                }
+            }
+            all_gaps.sort_unstable_by_key(|a| core::cmp::Reverse(a.0));
+            for &(_, bi) in all_gaps.iter().take(max_rects - ranges.len()) {
+                budgets[bi] += 1;
+            }
+            for (&(gs, ge), &budget) in ranges.iter().zip(&budgets) {
+                cut_and_merge_runs(&x_groups[gs..ge], budget, |a, b| b[0].saturating_sub(a[0].saturating_add(a[2])), dst);
+            }
+        }
+    }
+    if transpose {
+        for r in dst.iter_mut() { *r = [r[1], r[0], r[3], r[2]]; }
+    }
+    dst.iter().map(|r| u64::from(r[2]) * u64::from(r[3])).sum()
 }
 
 struct DirtySpanIter<'a> { grid: &'a TileGrid, tx: u32, ty: u32 }

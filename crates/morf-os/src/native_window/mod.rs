@@ -157,6 +157,9 @@ pub enum NativeEvent {
     PointerUp(u8, f32, f32, NativeMods),
     PointerEnter,
     PointerLeave,
+    /// OS cancelled active pointer capture or drag (e.g. `WM_CAPTURECHANGED` / `WM_CANCELMODE` /
+    /// `WM_POINTERCAPTURECHANGED`, focus/grab cancel). Must release capture without synthesizing a click.
+    PointerCancel,
     Wheel(f32, f32, NativeMods),
     KeyDown {
         key: NativeKey,
@@ -175,10 +178,123 @@ pub enum NativeEvent {
         pressed: bool,
         xkb: Option<[u32; 3]>,
     },
+    /// OS Input Method Editor (IME) composition or commit event in causal arrival order.
+    Ime(NativeImeEvent),
+    /// Inbound OS file-drag event in causal arrival order.
+    FileDrop(crate::dnd::InboundDropEvent),
     FocusChanged(bool),
     CloseRequested,
     Expose,
     OutboundDrag(crate::dnd::OutboundDragEvent),
+}
+
+/// Alias for the unified, causally ordered native input and window event stream.
+pub type NativeInputEvent = NativeEvent;
+
+/// Single causally ordered event queue preserving exact arrival order across pointer, focus,
+/// keyboard, IME, and drag-and-drop events while coalescing ONLY adjacent compatible
+/// `PointerMove` events (identical modifier mask, never reordering across non-motion boundaries).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct NativeInputQueue {
+    events: Vec<NativeEvent>,
+}
+
+impl NativeInputQueue {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { events: Vec::new() }
+    }
+
+    /// Pushes `ev` into `out`, coalescing adjacent `PointerMove` events with identical modifiers.
+    pub fn push_coalesced(out: &mut Vec<NativeEvent>, ev: NativeEvent) {
+        if let NativeEvent::PointerMove(x, y, mods) = ev
+            && let Some(NativeEvent::PointerMove(px, py, pmods)) = out.last_mut()
+            && *pmods == mods
+        {
+            (*px, *py) = (x, y);
+            return;
+        }
+        out.push(ev);
+    }
+
+    /// Enqueues a [`NativeEvent`] in causal order, coalescing only adjacent compatible `PointerMove`.
+    pub fn push(&mut self, ev: NativeEvent) {
+        Self::push_coalesced(&mut self.events, ev);
+    }
+
+    /// Enqueues an IME event in causal arrival order.
+    pub fn push_ime(&mut self, ev: NativeImeEvent) {
+        self.events.push(NativeEvent::Ime(ev));
+    }
+
+    /// Enqueues an inbound OS file-drop event in causal arrival order.
+    pub fn push_file_drop(&mut self, ev: crate::dnd::InboundDropEvent) {
+        self.events.push(NativeEvent::FileDrop(ev));
+    }
+
+    pub fn extend<I: IntoIterator<Item = NativeEvent>>(&mut self, iter: I) {
+        for ev in iter {
+            self.push(ev);
+        }
+    }
+
+    /// Drains all queued events into `out`, preserving causal order and boundary motion coalescing.
+    pub fn drain_into(&mut self, out: &mut Vec<NativeEvent>) {
+        for ev in self.events.drain(..) {
+            Self::push_coalesced(out, ev);
+        }
+    }
+
+    /// Extracts only queued [`NativeEvent::Ime`] events while leaving all other events in order.
+    pub fn drain_ime_into(&mut self, out: &mut Vec<NativeImeEvent>) {
+        let mut rest = Vec::with_capacity(self.events.len());
+        for ev in self.events.drain(..) {
+            match ev {
+                NativeEvent::Ime(ime) => out.push(ime),
+                other => rest.push(other),
+            }
+        }
+        self.events = rest;
+    }
+
+    /// Extracts only queued [`NativeEvent::FileDrop`] events while leaving all other events in order.
+    pub fn drain_file_drops_into(&mut self, out: &mut Vec<crate::dnd::InboundDropEvent>) {
+        let mut rest = Vec::with_capacity(self.events.len());
+        for ev in self.events.drain(..) {
+            match ev {
+                NativeEvent::FileDrop(drop) => out.push(drop),
+                other => rest.push(other),
+            }
+        }
+        self.events = rest;
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.events.clear();
+    }
+
+    pub fn last_mut(&mut self) -> Option<&mut NativeEvent> {
+        self.events.last_mut()
+    }
+
+    pub fn retain<F: FnMut(&NativeEvent) -> bool>(&mut self, f: F) {
+        self.events.retain(f);
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[NativeEvent] {
+        &self.events
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -293,14 +409,167 @@ pub(super) const fn win32_dlg_code(is_top_level: bool, wants_any_key: bool) -> i
     }
 }
 
-/// Applies a decoded non-control `WM_CHAR` onto the pending Win32 event queue.
+/// Outcome of decoding a Win32 `WM_UNICHAR` `wParam`.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Win32UniChar {
+    /// `UNICODE_NOCHAR` (`0xFFFF`) probe — `WndProc` must return `TRUE` (`1`).
+    NoCharHandshake,
+    /// Valid Unicode scalar value (BMP or astral) to deliver as text input.
+    Scalar(char),
+    /// Surrogate or out-of-range code unit — ignored.
+    Invalid,
+}
+
+/// Decodes a Win32 `WM_CHAR` UTF-16 code unit, pairing high and low surrogates across messages.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn win32_decode_utf16_char(high_surrogate: &mut Option<u16>, code: u16) -> Option<char> {
+    if (0xD800..=0xDBFF).contains(&code) {
+        *high_surrogate = Some(code);
+        None
+    } else if (0xDC00..=0xDFFF).contains(&code) {
+        high_surrogate
+            .take()
+            .and_then(|hi| String::from_utf16(&[hi, code]).ok())
+            .and_then(|s| s.chars().next())
+    } else {
+        *high_surrogate = None;
+        char::from_u32(u32::from(code))
+    }
+}
+
+/// Decodes a Win32 `WM_UNICHAR` `wParam`, recognizing the `UNICODE_NOCHAR` (`0xFFFF`) handshake
+/// and rejecting UTF-16 surrogate halves / out-of-range scalars.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn win32_decode_unichar(wp: usize) -> Win32UniChar {
+    const UNICODE_NOCHAR: usize = 0xFFFF;
+    if wp == UNICODE_NOCHAR {
+        return Win32UniChar::NoCharHandshake;
+    }
+    match u32::try_from(wp).ok().and_then(char::from_u32) {
+        Some(ch) => Win32UniChar::Scalar(ch),
+        None => Win32UniChar::Invalid,
+    }
+}
+
+/// RAII scope guard that unconditionally restores saved state (e.g., Win32 thread DPI awareness
+/// context) on every exit path, including early returns and unwinds.
+#[cfg(any(target_os = "windows", test))]
+pub(super) struct ScopeRestore<F: FnOnce()>(Option<F>);
+
+#[cfg(any(target_os = "windows", test))]
+impl<F: FnOnce()> ScopeRestore<F> {
+    pub(super) const fn new(restore: Option<F>) -> Self {
+        Self(restore)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl<F: FnOnce()> Drop for ScopeRestore<F> {
+    fn drop(&mut self) {
+        if let Some(restore) = self.0.take() {
+            restore();
+        }
+    }
+}
+
+/// Reentrancy-safe Win32 OLE `IDropTarget` state bridge.
+///
+/// Foreign COM calls (`IDataObject::QueryGetData`, `IDataObject::GetData`, `ReleaseStgMedium`)
+/// can pump Win32 messages and synchronously deliver `WM_DESTROY`, detaching the window state
+/// and triggering `RevokeDragDrop` / `Release`. Storing `state` and `has_files` in `Cell`
+/// alongside an atomic `detached` flag guarantees:
+/// - No Rust `&mut` borrow of the drop target or editor state stays live across foreign COM calls.
+/// - Editor state is always re-validated (`!detached && !state.is_null()`) *after* returning from
+///   foreign COM calls before touching `S`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) struct OleDropSlot<S> {
+    pub(super) detached: std::sync::atomic::AtomicBool,
+    pub(super) state: std::cell::Cell<*mut S>,
+    pub(super) has_files: std::cell::Cell<bool>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl<S> OleDropSlot<S> {
+    pub(super) const fn new(state: *mut S) -> Self {
+        Self {
+            detached: std::sync::atomic::AtomicBool::new(false),
+            state: std::cell::Cell::new(state),
+            has_files: std::cell::Cell::new(false),
+        }
+    }
+
+    pub(super) fn detach(&self) {
+        self.detached.store(true, Ordering::Release);
+        self.state.set(std::ptr::null_mut());
+        self.has_files.set(false);
+    }
+
+    #[must_use]
+    pub(super) fn state_ptr(&self) -> Option<*mut S> {
+        if self.detached.load(Ordering::Acquire) {
+            return None;
+        }
+        let ptr = self.state.get();
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    /// Runs `foreign` with zero active borrows of `Self` or `S`, then re-validates attachment
+    /// before invoking `apply`. Returns `None` if detached before or reentrantly during `foreign`.
+    ///
+    /// # Safety
+    /// `slot_ptr` must remain valid for the entire duration of this call (guaranteed by holding
+    /// an owning COM `AddRef`/`Release` guard on the enclosing drop target).
+    pub(super) unsafe fn run_after_foreign_call<R, T, F, G>(
+        slot_ptr: *const Self,
+        foreign: F,
+        apply: G,
+    ) -> Option<R>
+    where
+        F: FnOnce() -> T,
+        G: FnOnce(&Self, *mut S, T) -> R,
+    {
+        let _ = unsafe { &*slot_ptr }.state_ptr()?;
+        let foreign_result = foreign();
+        let slot = unsafe { &*slot_ptr };
+        let state = slot.state_ptr()?;
+        Some(apply(slot, state, foreign_result))
+    }
+}
+
+/// Generates a per-version, per-dylib-address unique Objective-C class identifier so multiple
+/// plugin binaries loaded into one DAW host never collide in `libobjc`.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn macos_unique_objc_class_name(
+    prefix: &str,
+    pkg_version: &str,
+    symbol_addr: usize,
+) -> String {
+    // 64-bit FNV-1a hash over version + symbol address to keep class names compact and collision-free.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in pkg_version.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for b in (symbol_addr as u64).to_le_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let ver_clean: String = pkg_version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("{prefix}_v{ver_clean}_{hash:016x}_{symbol_addr:x}")
+}
+
+/// Applies a decoded non-control `WM_CHAR` / `WM_UNICHAR` onto the pending Win32 event queue.
 ///
 /// Merges into an immediately preceding `KeyDown` when still queued; suppresses a duplicate
 /// `WM_CHAR(' ')` when `WM_KEYDOWN(VK_SPACE)` already emitted `NativeKey::Space` before a
 /// `poll_events` drain; and maps any standalone `' '` to `NativeKey::Space` (never `Char(' ')`).
 #[cfg(any(target_os = "windows", test))]
-pub(super) fn win32_apply_char(
-    events: &mut Vec<NativeEvent>,
+pub(super) fn win32_apply_char_queue(
+    events: &mut NativeInputQueue,
     last_keydown_vk: &mut Option<u32>,
     ch: char,
     mods: NativeMods,
@@ -332,14 +601,31 @@ pub(super) fn win32_apply_char(
     });
 }
 
+#[cfg(test)]
+pub(super) fn win32_apply_char(
+    events: &mut Vec<NativeEvent>,
+    last_keydown_vk: &mut Option<u32>,
+    ch: char,
+    mods: NativeMods,
+) {
+    let mut q = NativeInputQueue {
+        events: std::mem::take(events),
+    };
+    win32_apply_char_queue(&mut q, last_keydown_vk, ch, mods);
+    *events = q.events;
+}
+
 /// RAII guard for an OS-level named mutex (Windows `CreateMutexW`, no-op on other platforms).
 ///
 /// Serializes cross-DLL critical sections (such as GPU crash-sentinel probing across multiple
 /// plugin binaries loaded inside the same DAW host process).
+///
+/// Intentionally `!Send` and `!Sync`: on Windows, `ReleaseMutex` MUST run on the acquiring thread.
 #[derive(Debug)]
 pub struct NamedMutexGuard {
     #[cfg(target_os = "windows")]
     _inner: win32::Win32NamedMutex,
+    _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 /// Acquires an OS-level named mutex with a bounded wait timeout in milliseconds.
@@ -351,6 +637,7 @@ pub fn acquire_named_mutex(name: &str, timeout_ms: u32) -> NamedMutexGuard {
     NamedMutexGuard {
         #[cfg(target_os = "windows")]
         _inner: win32::Win32NamedMutex::acquire(name, timeout_ms),
+        _not_send: std::marker::PhantomData,
     }
 }
 
@@ -1352,7 +1639,7 @@ impl NativeWindow {
                         (dw as usize).saturating_mul(dh as usize).saturating_mul(4),
                         0,
                     );
-                    h.queued.push(NativeEvent::Resize(dw, dh));
+                    h.queue.push(NativeEvent::Resize(dw, dh));
                     h.wake.store(true, Ordering::Release);
                 }
             }
@@ -1871,7 +2158,7 @@ impl NativeWindow {
     #[allow(unused_variables)]
     pub fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
         match &mut self.backend {
-            Backend::Headless(h) => out.append(&mut h.queued),
+            Backend::Headless(h) => h.queue.drain_into(out),
             #[cfg(target_os = "linux")]
             Backend::X11(w) => w.poll_events(out),
             #[cfg(target_os = "linux")]
@@ -1890,15 +2177,18 @@ impl NativeWindow {
     #[allow(irrefutable_let_patterns)]
     pub fn push_event(&mut self, ev: NativeEvent) {
         if let Backend::Headless(h) = &mut self.backend {
-            h.queued.push(ev);
+            h.queue.push(ev);
             h.wake.store(true, Ordering::Release);
         }
     }
 
     /// Drains pending OS Input Method Editor (IME) composition and commit events.
+    ///
+    /// Prefer draining [`NativeEvent::Ime`] through [`Self::poll_events`] to preserve causal
+    /// ordering with pointer, focus, key, and drag-and-drop events.
     pub fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
         match &mut self.backend {
-            Backend::Headless(h) => out.append(&mut h.ime_events),
+            Backend::Headless(h) => h.queue.drain_ime_into(out),
             #[cfg(target_os = "linux")]
             Backend::X11(w) => w.poll_ime_events(out),
             #[cfg(target_os = "linux")]
@@ -1929,15 +2219,18 @@ impl NativeWindow {
     #[allow(irrefutable_let_patterns)]
     pub fn push_ime_event(&mut self, ev: NativeImeEvent) {
         if let Backend::Headless(h) = &mut self.backend {
-            h.ime_events.push(ev);
+            h.queue.push_ime(ev);
             h.wake.store(true, Ordering::Release);
         }
     }
 
     /// Drains pending inbound OS file-drop events.
+    ///
+    /// Prefer draining [`NativeEvent::FileDrop`] through [`Self::poll_events`] to preserve causal
+    /// ordering with pointer, focus, key, and IME events.
     pub fn poll_file_drops(&mut self, out: &mut Vec<crate::dnd::InboundDropEvent>) {
         match &mut self.backend {
-            Backend::Headless(h) => out.append(&mut h.file_drops),
+            Backend::Headless(h) => h.queue.drain_file_drops_into(out),
             #[cfg(target_os = "linux")]
             Backend::X11(w) => w.poll_file_drops(out),
             #[cfg(target_os = "linux")]
@@ -1953,8 +2246,18 @@ impl NativeWindow {
     #[allow(irrefutable_let_patterns)]
     pub fn push_file_drop(&mut self, ev: crate::dnd::InboundDropEvent) {
         if let Backend::Headless(h) = &mut self.backend {
-            h.file_drops.push(ev);
+            h.queue.push_file_drop(ev);
             h.wake.store(true, Ordering::Release);
+        }
+    }
+
+    /// Overrides surface readiness on headless windows (simulating delayed Wayland `ack_configure`).
+    pub fn set_headless_surface_ready(&mut self, ready: bool) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.surface_ready = ready;
+            if ready {
+                h.wake.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1975,6 +2278,9 @@ impl NativeWindow {
         self.height = height;
         match &mut self.backend {
             Backend::Headless(h) => {
+                if !h.surface_ready {
+                    return Ok(());
+                }
                 h.pixels.clear();
                 h.pixels.extend_from_slice(rgba);
                 Ok(())
@@ -2078,6 +2384,24 @@ impl NativeWindow {
         }
     }
 
+    /// True when the native surface has completed any required compositor configuration handshake
+    /// (such as Wayland `xdg_surface::configure` / `zwlr_layer_surface_v1::configure`) and can
+    /// legally receive CPU (`wl_shm`) or GPU (Vulkan/Metal/D3D11) buffer commits.
+    #[must_use]
+    pub fn surface_ready(&self) -> bool {
+        match &self.backend {
+            Backend::Headless(h) => h.surface_ready,
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.surface_ready(),
+            #[cfg(target_os = "linux")]
+            Backend::X11(_) => true,
+            #[cfg(target_os = "windows")]
+            Backend::Win32(_) => true,
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(_) => true,
+        }
+    }
+
     #[allow(unreachable_patterns)]
     pub fn headless_pixels(&self) -> Option<&[u8]> {
         match &self.backend {
@@ -2117,7 +2441,7 @@ impl NativeWindow {
         }
         if let Backend::Headless(h) = &mut self.backend {
             h.outbound_drags.push((files.into_paths(), preview));
-            h.queued.extend([
+            h.queue.extend([
                 NativeEvent::OutboundDrag(crate::dnd::OutboundDragEvent::Started),
                 NativeEvent::OutboundDrag(crate::dnd::OutboundDragEvent::Finished(
                     crate::dnd::OutboundDragOutcome::Copied,
@@ -2526,6 +2850,308 @@ mod tests {
             );
             let res = MainThreadPump::spawn(|_| 0u32, |_| MainThreadStep::Close);
             assert_eq!(res.unwrap_err(), MainThreadError::UnsupportedPlatform);
+        }
+    }
+
+    #[test]
+    fn native_input_queue_preserves_causal_order_and_coalesces_only_adjacent_compatible_motion() {
+        let m0 = NativeMods::default();
+        let shift = NativeMods {
+            shift: true,
+            ..NativeMods::default()
+        };
+        let mut q = NativeInputQueue::new();
+        q.push(NativeEvent::PointerMove(1.0, 2.0, m0));
+        q.push(NativeEvent::PointerMove(5.0, 6.0, m0));
+        // Modifier change breaks motion coalescing so modifier transitions stay ordered.
+        q.push(NativeEvent::PointerMove(7.0, 8.0, shift));
+        q.push(NativeEvent::PointerDown(1, 7.0, 8.0, shift));
+        q.push(NativeEvent::PointerMove(9.0, 10.0, shift));
+        q.push(NativeEvent::PointerMove(11.0, 12.0, shift));
+        q.push(NativeEvent::FocusChanged(true));
+        q.push(NativeEvent::KeyDown {
+            key: NativeKey::Char('a'),
+            text: "a".into(),
+            mods: m0,
+        });
+        q.push_ime(NativeImeEvent::Preedit("ni".into()));
+        q.push_ime(NativeImeEvent::Commit("日".into()));
+        q.push_file_drop(crate::dnd::InboundDropEvent::Enter(
+            crate::dnd::DropData::Files(vec!["/tmp/a.wav".into()]),
+        ));
+        q.push(NativeEvent::PointerCancel);
+        q.push(NativeEvent::PointerMove(13.0, 14.0, m0));
+        q.push(NativeEvent::PointerUp(1, 13.0, 14.0, m0));
+
+        let mut drained = Vec::new();
+        q.drain_into(&mut drained);
+        assert!(q.is_empty());
+        assert_eq!(
+            drained,
+            vec![
+                NativeEvent::PointerMove(5.0, 6.0, m0),
+                NativeEvent::PointerMove(7.0, 8.0, shift),
+                NativeEvent::PointerDown(1, 7.0, 8.0, shift),
+                NativeEvent::PointerMove(11.0, 12.0, shift),
+                NativeEvent::FocusChanged(true),
+                NativeEvent::KeyDown {
+                    key: NativeKey::Char('a'),
+                    text: "a".into(),
+                    mods: m0,
+                },
+                NativeEvent::Ime(NativeImeEvent::Preedit("ni".into())),
+                NativeEvent::Ime(NativeImeEvent::Commit("日".into())),
+                NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Enter(
+                    crate::dnd::DropData::Files(vec!["/tmp/a.wav".into()])
+                )),
+                NativeEvent::PointerCancel,
+                NativeEvent::PointerMove(13.0, 14.0, m0),
+                NativeEvent::PointerUp(1, 13.0, 14.0, m0),
+            ],
+            "queue must coalesce only adjacent same-modifier PointerMove without reordering across boundaries"
+        );
+
+        // Headless NativeWindow::poll_events delivers pointer -> focus -> key -> IME -> file drop in causal order.
+        let mut win =
+            NativeWindow::open(ParentWindow::Headless, 200, 100, "ordered").expect("open");
+        win.push_event(NativeEvent::PointerDown(1, 10.0, 10.0, m0));
+        win.push_event(NativeEvent::FocusChanged(true));
+        win.push_ime_event(NativeImeEvent::Preedit("ka".into()));
+        win.push_file_drop(crate::dnd::InboundDropEvent::Leave);
+        win.push_ime_event(NativeImeEvent::Commit("か".into()));
+        let mut out = Vec::new();
+        win.poll_events(&mut out);
+        assert_eq!(
+            out,
+            vec![
+                NativeEvent::PointerDown(1, 10.0, 10.0, m0),
+                NativeEvent::FocusChanged(true),
+                NativeEvent::Ime(NativeImeEvent::Preedit("ka".into())),
+                NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Leave),
+                NativeEvent::Ime(NativeImeEvent::Commit("か".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn win32_unichar_handshake_surrogate_and_scope_restore_invariants() {
+        assert_eq!(win32_decode_unichar(0xFFFF), Win32UniChar::NoCharHandshake);
+        assert_eq!(
+            win32_decode_unichar('A' as usize),
+            Win32UniChar::Scalar('A')
+        );
+        assert_eq!(
+            win32_decode_unichar('🎵' as usize),
+            Win32UniChar::Scalar('🎵')
+        );
+        assert_eq!(win32_decode_unichar(0xD800), Win32UniChar::Invalid);
+        assert_eq!(win32_decode_unichar(0xDFFF), Win32UniChar::Invalid);
+        assert_eq!(win32_decode_unichar(0x11_0000), Win32UniChar::Invalid);
+
+        // Surrogate pair decoding across WM_CHAR messages: U+1F3B5 ('🎵') = 0xD83C, 0xDFB5.
+        let mut hi = None;
+        assert_eq!(win32_decode_utf16_char(&mut hi, 0xD83C), None);
+        assert_eq!(hi, Some(0xD83C));
+        assert_eq!(win32_decode_utf16_char(&mut hi, 0xDFB5), Some('🎵'));
+        assert_eq!(hi, None);
+        // Orphan low surrogate produces None without panicking.
+        assert_eq!(win32_decode_utf16_char(&mut hi, 0xDFB5), None);
+        // BMP char after stale high surrogate clears high surrogate.
+        assert_eq!(win32_decode_utf16_char(&mut hi, 0xD83C), None);
+        assert_eq!(win32_decode_utf16_char(&mut hi, 'x' as u16), Some('x'));
+        assert_eq!(hi, None);
+
+        // ScopeRestore executes on normal exit, early return, and panic unwind.
+        let restored = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let c = Arc::clone(&restored);
+            let _g = ScopeRestore::new(Some(move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        assert_eq!(restored.load(Ordering::Relaxed), 1);
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let c = Arc::clone(&restored);
+            let _g = ScopeRestore::new(Some(move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            }));
+            panic!("simulated CreateWindowExW unwind");
+        }));
+        assert_eq!(
+            restored.load(Ordering::Relaxed),
+            2,
+            "ScopeRestore must restore DPI context even across unwind"
+        );
+    }
+
+    #[test]
+    fn win32_ole_reentrant_detach_during_query_and_get_data_never_dereferences_freed_state() {
+        use std::sync::atomic::AtomicU32;
+
+        struct FakeEditorState {
+            events: NativeInputQueue,
+            dropped_flag: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for FakeEditorState {
+            fn drop(&mut self) {
+                self.dropped_flag.store(true, Ordering::Release);
+            }
+        }
+        struct FakeDropTarget {
+            refs: AtomicU32,
+            slot: OleDropSlot<FakeEditorState>,
+            target_freed: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for FakeDropTarget {
+            fn drop(&mut self) {
+                self.target_freed.store(true, Ordering::Release);
+            }
+        }
+        struct FakeComPin(*mut FakeDropTarget);
+        impl FakeComPin {
+            unsafe fn acquire(ptr: *mut FakeDropTarget) -> Self {
+                unsafe { (*ptr).refs.fetch_add(1, Ordering::Relaxed) };
+                Self(ptr)
+            }
+        }
+        impl Drop for FakeComPin {
+            fn drop(&mut self) {
+                if unsafe { (*self.0).refs.fetch_sub(1, Ordering::AcqRel) } == 1 {
+                    unsafe { drop(Box::from_raw(self.0)) };
+                }
+            }
+        }
+        let release_external = |ptr: *mut FakeDropTarget| {
+            if unsafe { (*ptr).refs.fetch_sub(1, Ordering::AcqRel) } == 1 {
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
+        };
+
+        // Scenario A: WM_DESTROY fires reentrantly during foreign `IDataObject::QueryGetData`
+        // (dt_drag_enter), detaching and freeing editor state + revoking the external COM ref.
+        let state_freed_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target_freed_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut state_a = Some(Box::new(FakeEditorState {
+            events: NativeInputQueue::new(),
+            dropped_flag: Arc::clone(&state_freed_a),
+        }));
+        let state_a_ptr: *mut FakeEditorState = state_a.as_mut().unwrap().as_mut();
+        let dt_a = Box::into_raw(Box::new(FakeDropTarget {
+            refs: AtomicU32::new(1),
+            slot: OleDropSlot::new(state_a_ptr),
+            target_freed: Arc::clone(&target_freed_a),
+        }));
+        let mut apply_called_a = false;
+        {
+            let _pin = unsafe { FakeComPin::acquire(dt_a) };
+            let res = unsafe {
+                OleDropSlot::run_after_foreign_call(
+                    &raw const (*dt_a).slot,
+                    || {
+                        // Simulate foreign QueryGetData pumping WM_DESTROY -> detach + state free + OLE Release.
+                        (*dt_a).slot.detach();
+                        drop(state_a.take());
+                        release_external(dt_a);
+                        assert!(
+                            !target_freed_a.load(Ordering::Acquire),
+                            "COM pin must keep drop target alive across reentrant RevokeDragDrop Release"
+                        );
+                        true
+                    },
+                    |_slot, _st, _ok| {
+                        apply_called_a = true;
+                    },
+                )
+            };
+            assert!(
+                res.is_none(),
+                "detached drop target must abort after foreign QueryGetData"
+            );
+            assert!(state_freed_a.load(Ordering::Acquire));
+            assert!(
+                !apply_called_a,
+                "editor state must never be dereferenced after reentrant detach"
+            );
+        }
+        assert!(
+            target_freed_a.load(Ordering::Acquire),
+            "drop target must be freed once the COM pin drops"
+        );
+
+        // Scenario B: WM_DESTROY fires reentrantly during foreign `IDataObject::GetData` /
+        // `ReleaseStgMedium` (dt_drop).
+        let state_freed_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target_freed_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut state_b = Some(Box::new(FakeEditorState {
+            events: NativeInputQueue::new(),
+            dropped_flag: Arc::clone(&state_freed_b),
+        }));
+        let state_b_ptr: *mut FakeEditorState = state_b.as_mut().unwrap().as_mut();
+        let dt_b = Box::into_raw(Box::new(FakeDropTarget {
+            refs: AtomicU32::new(1),
+            slot: OleDropSlot::new(state_b_ptr),
+            target_freed: Arc::clone(&target_freed_b),
+        }));
+        let mut apply_called_b = false;
+        {
+            let _pin = unsafe { FakeComPin::acquire(dt_b) };
+            let res = unsafe {
+                OleDropSlot::run_after_foreign_call(
+                    &raw const (*dt_b).slot,
+                    || {
+                        // Simulate foreign GetData / ReleaseStgMedium pumping WM_DESTROY.
+                        (*dt_b).slot.detach();
+                        drop(state_b.take());
+                        release_external(dt_b);
+                        vec!["/tmp/reentrant.wav".to_owned()]
+                    },
+                    |_slot, st, paths| {
+                        apply_called_b = true;
+                        (*st)
+                            .events
+                            .push_file_drop(crate::dnd::InboundDropEvent::Drop(
+                                crate::dnd::DropData::Files(paths),
+                            ));
+                    },
+                )
+            };
+            assert!(
+                res.is_none(),
+                "detached drop target must abort after foreign GetData"
+            );
+            assert!(state_freed_b.load(Ordering::Acquire));
+            assert!(
+                !apply_called_b,
+                "dt_drop must never dereference detached/freed state"
+            );
+        }
+        assert!(
+            target_freed_b.load(Ordering::Acquire),
+            "drop target must be freed once the COM pin drops"
+        );
+    }
+
+    #[test]
+    fn macos_unique_objc_class_name_avoids_collisions_across_versions_and_dylibs() {
+        let a = macos_unique_objc_class_name("MorfNativeView", "2.0.0", 0x1000_1234);
+        let b = macos_unique_objc_class_name("MorfNativeView", "2.0.1", 0x1000_1234);
+        let c = macos_unique_objc_class_name("MorfNativeView", "2.0.0", 0x2000_5678);
+        assert_ne!(
+            a, b,
+            "distinct versions must produce distinct ObjC class names"
+        );
+        assert_ne!(
+            a, c,
+            "distinct dylib image addresses must produce distinct ObjC class names"
+        );
+        for name in [&a, &b, &c] {
+            assert!(name.starts_with("MorfNativeView_v"));
+            assert!(
+                name.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+                "ObjC class name must be a valid ASCII identifier: {name}"
+            );
         }
     }
 }

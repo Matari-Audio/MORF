@@ -13,7 +13,7 @@ use core::ptr::{null, null_mut};
 use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use morf_hal_core::atlas::AtlasFormat;
 use morf_hal_core::compute::ComputePipelineDesc;
@@ -154,16 +154,20 @@ pub(crate) fn hr(call: &'static str, code: HRESULT) -> Result<(), FfiError> {
             "[morf-hal-d3d11] {call} failed: HRESULT=0x{:08X}",
             code.0 as u32
         );
-        Err(FfiError::Backend(call))
+        Err(FfiError::D3d11 {
+            call,
+            hresult: code.0,
+        })
     }
 }
 
 pub(crate) fn hr_err(call: &'static str, err: windows_core::Error) -> FfiError {
+    let hresult = err.code().0;
     eprintln!(
         "[morf-hal-d3d11] {call} failed: HRESULT=0x{:08X}",
-        err.code().0 as u32
+        hresult as u32
     );
-    FfiError::Backend(call)
+    FfiError::D3d11 { call, hresult }
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -1169,7 +1173,7 @@ pub(crate) struct D3d11AdapterTelemetry {
 #[derive(Debug)]
 pub(crate) struct SharedD3d11 {
     pub state: Mutex<SharedState>,
-    info_queue: Option<ID3D11InfoQueue>,
+    info_queue: Mutex<Option<ID3D11InfoQueue>>,
     debug: Option<ID3D11Debug>,
     device: Option<ID3D11Device>,
     factory2: Option<IDXGIFactory2>,
@@ -1184,12 +1188,15 @@ pub(crate) struct SharedD3d11 {
     _dll_d3d11: OwnedHModule,
 }
 
-struct SharedSlot {
-    weak: Weak<SharedD3d11>,
-    force_warp: bool,
-    cache_probe: Option<PathBuf>,
-}
-static SHARED_SINGLETON: Mutex<Option<SharedSlot>> = Mutex::new(None);
+static SHARED_SINGLETON: SharedSingletonSlot<SharedD3d11, (bool, Option<PathBuf>)> =
+    SharedSingletonSlot::new();
+/// Serializes process-wide DXGI/D3D11 device creation, DXGI adapter probing, and debug-layer
+/// teardown (`ReportLiveDeviceObjects` + `dxgidebug.dll::ReportLiveObjects` + `FreeLibrary`).
+///
+/// Lock order: `SHARED_SINGLETON` -> `DXGI_LIFECYCLE_LOCK`. `SharedD3d11::drop` acquires ONLY
+/// `DXGI_LIFECYCLE_LOCK` (never `SHARED_SINGLETON`), and `SharedSingletonSlot` defers dropping
+/// retired device-lost `Arc`s until after releasing `SHARED_SINGLETON`.
+static DXGI_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 
 impl SharedD3d11 {
     #[inline]
@@ -1219,24 +1226,16 @@ impl SharedD3d11 {
         }
         let force_warp = env_truthy("MORF_FORCE_WARP");
         let cache_probe = pipeline_cache_path(0, 0);
-        if let Ok(guard) = SHARED_SINGLETON.lock()
-            && let Some(slot) = guard.as_ref()
-            && slot.force_warp == force_warp
-            && slot.cache_probe == cache_probe
-            && let Some(arc) = slot.weak.upgrade()
-            && !arc.is_device_lost()
-        {
-            return Ok(arc);
-        }
-        let created = Arc::new(Self::create(filter, force_warp)?);
-        if let Ok(mut guard) = SHARED_SINGLETON.lock() {
-            *guard = Some(SharedSlot {
-                weak: Arc::downgrade(&created),
-                force_warp,
-                cache_probe,
-            });
-        }
-        Ok(created)
+        SHARED_SINGLETON.acquire_or_create(
+            (force_warp, cache_probe),
+            |arc| !arc.is_device_lost(),
+            || {
+                let _dxgi_guard = DXGI_LIFECYCLE_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                Self::create(filter, force_warp)
+            },
+        )
     }
 
     pub(crate) fn is_device_lost(&self) -> bool {
@@ -1257,7 +1256,10 @@ impl SharedD3d11 {
 
     /// Drains `ID3D11InfoQueue`; returns `Err` on Error/Corruption when `MORF_D3D_VALIDATE=1`.
     pub(crate) fn drain_debug_messages(&self) -> Result<(), FfiError> {
-        let Some(iq) = self.info_queue.as_ref() else {
+        // Serialize the entire `GetNumStoredMessages -> GetMessage -> ClearStoredMessages`
+        // sequence so concurrent threads sharing `SharedD3d11` cannot corrupt `d3d11sdklayers.dll`.
+        let iq_guard = self.info_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(iq) = iq_guard.as_ref() else {
             return Ok(());
         };
         // SAFETY: `iq` is a live `ID3D11InfoQueue`.
@@ -1311,6 +1313,80 @@ impl SharedD3d11 {
         } else {
             Ok(())
         }
+    }
+
+    /// Lightweight DXGI adapter fingerprint probe using `CreateDXGIFactory1` + `EnumAdapters1` + `GetDesc1`.
+    /// Populates real `VendorId`, `DeviceId`, and UMD driver version without creating a D3D11 device,
+    /// honoring `MORF_FORCE_WARP`, `MORF_ALLOW_WARP`, and `MORF_ALLOW_SOFTWARE_GPU` identically to
+    /// `SharedD3d11::select_and_create`.
+    #[must_use]
+    pub(crate) fn probe_d3d11_driver_fingerprint() -> morf_hal_core::resilience::AdapterProbeInfo {
+        use morf_hal_core::resilience::AdapterProbeInfo;
+        let force_warp = env_truthy("MORF_FORCE_WARP");
+        if force_warp {
+            return warp_probe_info();
+        }
+        let allow_warp = env_truthy("MORF_ALLOW_WARP") || env_truthy("MORF_ALLOW_SOFTWARE_GPU");
+        let _dxgi_guard = DXGI_LIFECYCLE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(dll_dxgi) = OwnedHModule::load_system("dxgi.dll") else {
+            return if allow_warp {
+                warp_probe_info()
+            } else {
+                AdapterProbeInfo::no_hardware("d3d11")
+            };
+        };
+        let Some(p_fac) = dll_dxgi.get_proc(c"CreateDXGIFactory1") else {
+            return if allow_warp {
+                warp_probe_info()
+            } else {
+                AdapterProbeInfo::no_hardware("d3d11")
+            };
+        };
+        // SAFETY: signature matches `dxgi.h::CreateDXGIFactory1`.
+        let create_fac: PfnCreateFactory1 = unsafe { core::mem::transmute(p_fac) };
+        let mut fac_raw = null_mut();
+        // SAFETY: stack out-pointer for `IDXGIFactory1`.
+        if unsafe { create_fac(&IDXGIFactory1::IID, &mut fac_raw) }.is_err() || fac_raw.is_null() {
+            return if allow_warp {
+                warp_probe_info()
+            } else {
+                AdapterProbeInfo::no_hardware("d3d11")
+            };
+        }
+        // SAFETY: `fac_raw` is an owning `IDXGIFactory1` (+1 refcount) dropped before `dll_dxgi`.
+        let factory1 = unsafe { IDXGIFactory1::from_raw(fac_raw) };
+        let (mut infos, mut versions) = (Vec::new(), Vec::new());
+        for idx in 0..16u32 {
+            // SAFETY: `factory1` is a live `IDXGIFactory1`.
+            let Ok(ad) = (unsafe { factory1.EnumAdapters1(idx) }) else {
+                break;
+            };
+            // SAFETY: `ad` is a live `IDXGIAdapter1`.
+            let Ok(d) = (unsafe { ad.GetDesc1() }) else {
+                continue;
+            };
+            // SAFETY: queries UMD driver version from DXGI adapter.
+            let umd_ver = unsafe { ad.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
+            let dev_type = if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                DeviceType::Cpu
+            } else if d.DedicatedVideoMemory >= (256 << 20) {
+                DeviceType::DiscreteGpu
+            } else {
+                DeviceType::IntegratedGpu
+            };
+            infos.push(AdapterInfo {
+                name: decode_dxgi_adapter_name(&d.Description),
+                driver_name: String::from("D3D11"),
+                device_type: dev_type,
+                vendor_id: d.VendorId,
+                device_id: d.DeviceId,
+                vram_bytes: (d.DedicatedVideoMemory as u64).max(d.SharedSystemMemory as u64),
+            });
+            versions.push(format_umd_driver_version(umd_ver));
+        }
+        select_d3d11_probe_fingerprint(&infos, &versions, false, allow_warp)
     }
 
     fn create(filter: &AdapterFilter, force_warp: bool) -> Result<Self, FfiError> {
@@ -1422,7 +1498,7 @@ impl SharedD3d11 {
         let state = Self::init_shared_state(&device, dc, adapter_key)?;
         Ok(Self {
             state: Mutex::new(state),
-            info_queue,
+            info_queue: Mutex::new(info_queue),
             debug,
             device: Some(device),
             factory2,
@@ -1680,6 +1756,12 @@ impl Drop for SharedD3d11 {
             .unwrap_or_else(|e| e.into_inner())
             .shutdown_com();
         let _ = self.drain_debug_messages();
+        // Hold `DXGI_LIFECYCLE_LOCK` across `ReportLiveDeviceObjects`, final COM release, and
+        // `report_dxgi_live_objects_locked` so teardown never races a concurrent
+        // `D3D11CreateDevice`, `CreateDXGIFactory1`, or sibling `dxgidebug.dll` call.
+        let dxgi_guard = DXGI_LIFECYCLE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let had_debug = self.debug.is_some();
         if let Some(dbg) = self.debug.as_ref() {
             // SAFETY: all child objects released and immediate context flushed above.
@@ -1687,20 +1769,20 @@ impl Drop for SharedD3d11 {
                 dbg.ReportLiveDeviceObjects(D3D11_RLDO_DETAIL | D3D11_RLDO_IGNORE_INTERNAL)
             };
         }
-        // Explicitly release D3D11/DXGI COM interfaces before `report_dxgi_live_objects` and
+        // Explicitly release D3D11/DXGI COM interfaces before `report_dxgi_live_objects_locked` and
         // before `_dll_dxgi` / `_dll_d3d11` drop at the end of struct teardown.
-        self.info_queue = None;
+        *self.info_queue.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         self.debug = None;
         self.device = None;
         self.factory2 = None;
         self.factory1 = None;
         if had_debug {
-            report_dxgi_live_objects();
+            report_dxgi_live_objects_locked(&dxgi_guard);
         }
     }
 }
 
-fn report_dxgi_live_objects() {
+fn report_dxgi_live_objects_locked(_dxgi_guard: &MutexGuard<'_, ()>) {
     let Some(dll) = OwnedHModule::load_system("dxgidebug.dll") else {
         return;
     };
@@ -1719,8 +1801,11 @@ fn report_dxgi_live_objects() {
                     DXGI_DEBUG_RLO_DETAIL | DXGI_DEBUG_RLO_IGNORE_INTERNAL,
                 )
             };
+            // Explicitly release `IDXGIDebug` before `dll` drops and calls `FreeLibrary`.
+            drop(dxgi_dbg);
         }
     }
+    drop(dll);
 }
 
 /// Bitwise helper for combining `D3D11_BIND_FLAG` values into `u32` `BindFlags`.
