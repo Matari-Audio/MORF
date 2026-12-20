@@ -18,9 +18,9 @@ use morf_hal_native::resilience::{
     PresentationPolicy, ProbeError, SentinelStore,
 };
 use morf_hal_native::{
-    AdapterFilter, AtlasTextureDesc, AtlasTextureId, BlendMode, FfiError, FrameDamage, GpuFrame,
-    GpuPresenter, GpuSubmitError, NativeSurface, pending_glyph_curve_uploads,
-    pending_ramp_atlas_uploads,
+    AdapterFilter, AtlasTextureDesc, AtlasTextureId, BlendMode, FallbackReason, FfiError,
+    FrameDamage, GpuFrame, GpuPresenter, GpuSubmitError, NativeSurface,
+    pending_glyph_curve_uploads, pending_ramp_atlas_uploads,
 };
 pub use morf_hal_native::{
     ComputeAccess, ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc,
@@ -1057,7 +1057,9 @@ fn platform_driver_fingerprint() -> (&'static str, DriverFingerprint) {
 
 fn platform_adapter_probe() -> AdapterProbeInfo {
     let mut probe = GpuPresenter::probe_driver_fingerprint();
-    probe.fingerprint = probe.fingerprint.with_epoch_suffix(SENTINEL_FINGERPRINT_EPOCH);
+    probe.fingerprint = probe
+        .fingerprint
+        .with_epoch_suffix(SENTINEL_FINGERPRINT_EPOCH);
     probe
 }
 
@@ -1242,6 +1244,47 @@ const fn should_skip_cpu_present_for_wayland(
     gpu_surface_attached
         && !matches!(backend, GpuActiveBackend::ParallelCpu)
         && matches!(surface, Some(RawSurfaceHandle::Wayland { .. }))
+}
+
+fn env_flag_truthy(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// `true` when the host explicitly opted into running a software GPU rasterizer (CI / diagnostics).
+fn software_gpu_opt_in() -> bool {
+    env_flag_truthy("MORF_ALLOW_WARP")
+        || env_flag_truthy("MORF_FORCE_WARP")
+        || env_flag_truthy("MORF_ALLOW_SOFTWARE_GPU")
+}
+
+/// Returns `true` when a probed GPU software rasterizer (e.g. D3D11 WARP or llvmpipe) should
+/// automatically degrade to MORF's native CPU `TileGrid` `SoftwareRenderer` to prevent
+/// multi-second software shader compilation stalls (`hang:ui.frame`).
+const fn should_degrade_software_gpu_to_cpu(
+    is_gpu_software_rasterizer: bool,
+    allow_software_gpu: bool,
+    require_gpu: bool,
+) -> bool {
+    is_gpu_software_rasterizer && !allow_software_gpu && !require_gpu
+}
+
+const fn software_render_telemetry_reason(
+    is_warp_adapter: bool,
+    gpu_force_cpu: bool,
+    backend: GpuActiveBackend,
+    fallback_reason: Option<FallbackReason>,
+) -> &'static str {
+    if is_warp_adapter {
+        "probe.warp_rasterizer"
+    } else if matches!(fallback_reason, Some(FallbackReason::OnlySoftwareAdapters)) {
+        "probe.software_adapter_rejected"
+    } else if gpu_force_cpu {
+        "init.gpu_forced_software"
+    } else if matches!(backend, GpuActiveBackend::ParallelCpu) {
+        "probe.parallel_cpu"
+    } else {
+        "init.surface_attach_failed"
+    }
 }
 
 impl<V: View> MorfEditor<V> {
@@ -1469,6 +1512,28 @@ impl<V: View> MorfEditor<V> {
             &gpu,
             &format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         );
+        // Defense-in-depth WARP / software-GPU guard: if a native backend still resolved to an
+        // emulated software rasterizer (WARP / llvmpipe) without explicit opt-in, degrade cleanly
+        // to MORF's native CPU TileGrid rasterizer before registering atlases or compiling shaders.
+        let warp_degraded_to_cpu = !gpu_force_cpu
+            && should_degrade_software_gpu_to_cpu(
+                gpu.is_gpu_software_rasterizer(),
+                software_gpu_opt_in(),
+                morf_hal_native::gpu_required(),
+            );
+        if warp_degraded_to_cpu {
+            diagnostics::log_event(
+                "info",
+                "gpu.warp_degraded_to_cpu",
+                &format!(
+                    "backend={:?} ({}) adapter={} -> native CPU TileGrid",
+                    gpu.capabilities().backend,
+                    gpu.capabilities().device_name,
+                    gpu.adapter_name(),
+                ),
+            );
+            gpu_force_cpu = true;
+        }
         let mut fallbacks = FallbackCounts::default();
         let mut image_atlas_side = crate::images::IMAGE_TEXTURE_SIDE;
         if !gpu_force_cpu {
@@ -1566,23 +1631,27 @@ impl<V: View> MorfEditor<V> {
             };
             moose_core::diagnostics::record_display_info(mode_name, display_hz, display_scale_pct);
             if !force_cpu {
-                let reason = if gpu.capabilities().device_name.contains("WARP")
+                let is_warp_adapter = gpu.capabilities().device_name.contains("WARP")
                     || gpu.adapter_name().contains("WARP")
-                {
-                    "probe.warp_rasterizer"
-                } else if gpu_force_cpu {
-                    "init.gpu_forced_software"
-                } else if gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
-                    "probe.parallel_cpu"
+                    || gpu.adapter_name().contains("Basic Render");
+                let reason = software_render_telemetry_reason(
+                    is_warp_adapter,
+                    gpu_force_cpu,
+                    gpu.capabilities().backend,
+                    gpu.probe_fallback_reason(),
+                );
+                let fallback_tag = if warp_degraded_to_cpu {
+                    " fallback=cpu_tile_grid"
                 } else {
-                    "init.surface_attach_failed"
+                    ""
                 };
                 let detail = format!(
-                    "backend={:?} ({}) adapter={} swapchain={} {}x{} @ {}Hz {}%",
+                    "backend={:?} ({}) adapter={} swapchain={}{} {}x{} @ {}Hz {}%",
                     gpu.capabilities().backend,
                     gpu.capabilities().device_name,
                     gpu.adapter_name(),
                     mode_name,
+                    fallback_tag,
                     phys_width,
                     phys_height,
                     display_hz,
@@ -5049,14 +5118,13 @@ mod tests {
         ed.gpu_surface_needs_reattach = true;
         ed.gpu_reattach_attempts = MAX_GPU_REATTACH_ATTEMPTS;
         ed.try_reattach_gpu_surface();
-        assert!(
-            !ed.gpu_surface_needs_reattach
-        );
+        assert!(!ed.gpu_surface_needs_reattach);
         ed.close();
     }
 
     #[test]
-    fn recoverable_gpu_errors_preserve_hardware_while_device_lost_retires_and_retry_respects_time_and_fingerprint() {
+    fn recoverable_gpu_errors_preserve_hardware_while_device_lost_retires_and_retry_respects_time_and_fingerprint()
+     {
         struct EmptyView;
         impl View for EmptyView {
             fn build(&mut self, _ui: &mut Ui) -> morf::El {
@@ -5085,8 +5153,14 @@ mod tests {
             ed.handle_gpu_submit_error(&out_of_date, t0),
             GpuRecoveryAction::RebuildSwapchain
         );
-        assert!(!ed.gpu_forced_cpu_mode(), "SwapchainOutOfDate must not retire GPU");
-        assert!(ed.gpu_force_full, "fallback transition must force full target reconstruction");
+        assert!(
+            !ed.gpu_forced_cpu_mode(),
+            "SwapchainOutOfDate must not retire GPU"
+        );
+        assert!(
+            ed.gpu_force_full,
+            "fallback transition must force full target reconstruction"
+        );
 
         // 2. SurfaceLost -> RecreateSurface, must NOT retire GPU.
         let surface_lost = GpuSubmitError::Ffi(FfiError::Vulkan {
@@ -5123,7 +5197,10 @@ mod tests {
             ed.handle_gpu_submit_error(&oom, t_fail),
             GpuRecoveryAction::ShrinkCachesAndRetry
         );
-        assert!(!ed.gpu_forced_cpu_mode(), "bounded OutOfMemory must not retire GPU");
+        assert!(
+            !ed.gpu_forced_cpu_mode(),
+            "bounded OutOfMemory must not retire GPU"
+        );
         assert!(
             !ed.should_try_gpu(),
             "production should_try_gpu() must respect wall-clock GpuRetryGate cooldown immediately after failure"
@@ -5144,18 +5221,24 @@ mod tests {
 
         // Production present_cpu() enforces CpuFallbackPixelContract even if pixmap was mismatched.
         ed.pixmap = Pixmap::new(1, 1);
-        ed.present_cpu().expect("present_cpu must rebuild mismatched pixmap to match contract");
-        assert_eq!((ed.pixmap.width(), ed.pixmap.height()), (ed.phys_width, ed.phys_height));
+        ed.present_cpu()
+            .expect("present_cpu must rebuild mismatched pixmap to match contract");
+        assert_eq!(
+            (ed.pixmap.width(), ed.pixmap.height()),
+            (ed.phys_width, ed.phys_height)
+        );
         assert_eq!(
             GpuPresenter::validate_cpu_fallback_buffer(
                 ed.phys_width,
                 ed.phys_height,
                 ed.pixmap.data().len()
             ),
-            Ok(morf_hal_native::resilience::CpuFallbackPixelContract::rgba8_premul_srgb(
-                ed.phys_width,
-                ed.phys_height
-            ))
+            Ok(
+                morf_hal_native::resilience::CpuFallbackPixelContract::rgba8_premul_srgb(
+                    ed.phys_width,
+                    ed.phys_height
+                )
+            )
         );
 
         // 4. DeviceLost -> RetireToCpuFallback permanently on same DriverFingerprint.
@@ -5168,7 +5251,10 @@ mod tests {
             ed.handle_gpu_submit_error(&device_lost, t_lost),
             GpuRecoveryAction::RetireToCpuFallback
         );
-        assert!(ed.gpu_forced_cpu_mode(), "DeviceLost must retire cleanly into CPU fallback");
+        assert!(
+            ed.gpu_forced_cpu_mode(),
+            "DeviceLost must retire cleanly into CPU fallback"
+        );
         assert!(!ed.gpu_surface_attached());
         assert_eq!(
             ed.evaluate_gpu_retry_after_fallback(t_lost + Duration::from_secs(60), &fp_orig),
@@ -5177,9 +5263,18 @@ mod tests {
         );
         // Retired driver re-probe throttle: blocked before 8 s, allowed at >= 8 s, and matching
         // live probe fingerprint matches `driver_fingerprint()` so unchanged driver stays retired.
-        assert!(!ed.gpu.should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(1)));
-        assert!(ed.gpu.should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(9)));
-        assert!(!ed.gpu.should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(10)));
+        assert!(
+            !ed.gpu
+                .should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(1))
+        );
+        assert!(
+            ed.gpu
+                .should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(9))
+        );
+        assert!(
+            !ed.gpu
+                .should_reprobe_driver_fingerprint(t_lost + Duration::from_secs(10))
+        );
         let live_probed = GpuPresenter::probe_driver_fingerprint().fingerprint;
         assert_eq!(
             live_probed, fp_orig,
@@ -5688,9 +5783,15 @@ mod tests {
         );
 
         // 4. Open an editor under B, then explicitly rebind it to C via `bind_diagnostics_session`.
-        let mut ed_rebound =
-            MorfEditor::open(ParentWindow::Headless, 120, 80, 1.0, "ProbeRebound", EmptyView)
-                .expect("open rebound");
+        let mut ed_rebound = MorfEditor::open(
+            ParentWindow::Headless,
+            120,
+            80,
+            1.0,
+            "ProbeRebound",
+            EmptyView,
+        )
+        .expect("open rebound");
         ed_rebound.bind_diagnostics_session(handle_c);
         assert_eq!(
             ed_rebound
@@ -5783,5 +5884,61 @@ mod tests {
         ed_rebound.close();
         ed_a_tls.close();
         ed_a.close();
+    }
+
+    #[test]
+    fn warp_software_gpu_degrades_to_cpu_tile_grid_unless_explicitly_opted_in() {
+        // Production default: emulated GPU software rasterizer (D3D11 WARP / llvmpipe) degrades to native CPU TileGrid.
+        assert!(should_degrade_software_gpu_to_cpu(true, false, false));
+        // Explicit opt-in (MORF_ALLOW_WARP / MORF_FORCE_WARP / MORF_ALLOW_SOFTWARE_GPU) preserves opted-in backend.
+        assert!(!should_degrade_software_gpu_to_cpu(true, true, false));
+        // MORF_REQUIRE_GPU preserves GPU path for fail-closed CI.
+        assert!(!should_degrade_software_gpu_to_cpu(true, false, true));
+        // Real hardware GPU is never degraded.
+        assert!(!should_degrade_software_gpu_to_cpu(false, false, false));
+        assert!(!should_degrade_software_gpu_to_cpu(false, true, true));
+
+        // Telemetry preserves exact WARP & software-rejection attribution even when degraded to CPU TileGrid.
+        assert_eq!(
+            software_render_telemetry_reason(true, true, GpuActiveBackend::D3d11, None),
+            "probe.warp_rasterizer"
+        );
+        assert_eq!(
+            software_render_telemetry_reason(
+                false,
+                true,
+                GpuActiveBackend::ParallelCpu,
+                Some(FallbackReason::OnlySoftwareAdapters),
+            ),
+            "probe.software_adapter_rejected"
+        );
+        assert_eq!(
+            software_render_telemetry_reason(false, true, GpuActiveBackend::ParallelCpu, None),
+            "init.gpu_forced_software"
+        );
+        assert_eq!(
+            software_render_telemetry_reason(false, false, GpuActiveBackend::ParallelCpu, None),
+            "probe.parallel_cpu"
+        );
+        assert_eq!(
+            software_render_telemetry_reason(false, false, GpuActiveBackend::D3d11, None),
+            "init.surface_attach_failed"
+        );
+
+        // WARP-only D3D11 probe (no hardware adapter) skips device creation and routes directly to ParallelCpu.
+        let mut sentinel = CrashSentinel::new(MemSentinelStore::new());
+        let mut probe_calls = 0usize;
+        let (gpu, forced_cpu) = init_gpu_with_probe(
+            &mut sentinel,
+            false,
+            AdapterProbeInfo::no_hardware("d3d11"),
+            || {
+                probe_calls += 1;
+                GpuPresenter::probe()
+            },
+        );
+        assert_eq!(probe_calls, 0);
+        assert!(forced_cpu);
+        assert_eq!(gpu.capabilities().backend, GpuActiveBackend::ParallelCpu);
     }
 }
