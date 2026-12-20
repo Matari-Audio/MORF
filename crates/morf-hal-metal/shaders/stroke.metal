@@ -3,7 +3,8 @@ using namespace metal;
 
 // Vertex-extruded oriented segment quads with caps, bevels, and miter joins (Metal 2.1+, parity with stroke.{vert,frag}).
 struct Prim { float4 rect; uint4 meta; };
-struct StrokePush { float2 vp; uint prim_idx; uint mode; };
+struct StrokePush { float2 vp; uint prim_idx; uint mode; uint2 origin; uint2 win_origin; };
+inline float2 u2f(uint2 v) { return float2(float(v.x), float(v.y)); }
 struct StrokeOut {
     float4 pos [[position]];
     float4 v_ab [[flat]];
@@ -160,8 +161,8 @@ vertex StrokeOut stroke_vs(uint v [[vertex_id]], uint inst [[instance_id]],
     o.v_prev_bb = float4(1e30f, 1e30f, -1e30f, -1e30f); o.v_next_bb = float4(1e30f, 1e30f, -1e30f, -1e30f);
     float2 corner = float2(float((26u >> v) & 1u), float((52u >> v) & 1u));
     if (pc.mode == 2u) {
-        float2 lo = floor(prim.rect.xy), hi = ceil(prim.rect.xy + prim.rect.zw);
-        float2 px = mix(lo, hi, corner);
+        float2 lo = u2f(pc.win_origin), hi = ceil(prim.rect.xy + prim.rect.zw);
+        float2 px = mix(lo, hi, corner) - u2f(pc.origin);
         o.v_m01 = float4(lo, 0.0f, 0.0f);
         o.pos = float4(px.x * 2.0f / pc.vp.x - 1.0f, 1.0f - px.y * 2.0f / pc.vp.y, 0.0f, 1.0f);
         return o;
@@ -242,11 +243,11 @@ vertex StrokeOut stroke_vs(uint v [[vertex_id]], uint inst [[instance_id]],
         u_lo = min(u_lo, tu - 1.0f); u_hi = max(u_hi, tu + 1.0f); v_lo = min(v_lo, tv - 1.0f); v_hi = max(v_hi, tv + 1.0f);
     }
     float2 px = a + dir * mix(u_lo, u_hi, corner.x) + nrm * mix(v_lo, v_hi, corner.y);
-    float2 out_px = pc.mode == 1u ? (px - floor(prim.rect.xy)) : px;
+    float2 out_px = px - (pc.mode == 1u ? u2f(pc.win_origin) : u2f(pc.origin));
     o.pos = float4(out_px.x * 2.0f / pc.vp.x - 1.0f, 1.0f - out_px.y * 2.0f / pc.vp.y, 0.0f, 1.0f);
     o.v_ab = float4(a, b); o.v_r_cuta = float4(ra, rb, cut_a); o.v_w_cutb = float4(weight, has_miter_a ? 1.0f : 0.0f, cut_b);
     o.v_m01 = float4(p0r.xy, qa); o.v_m23 = float4(qt, qb);
-    if (pc.mode == 1u) o.v_clip = float4(floor(prim.rect.xy), 0.0f, 0.0f);
+    if (pc.mode == 1u) o.v_clip = float4(u2f(pc.win_origin), 0.0f, 0.0f);
     if (pc.mode == 0u || pc.mode == 3u) {
         if (closed || i > 0u) o.v_prev_bb = seg_aabb(styles, records, persist, shift, base, width, miter_limit, n_pts, segs, closed, cap, join, i > 0u ? (i - 1u) : (segs - 1u));
         if (closed || i + 1u < segs) o.v_next_bb = seg_aabb(styles, records, persist, shift, base, width, miter_limit, n_pts, segs, closed, cap, join, (i + 1u) < segs ? (i + 1u) : 0u);
@@ -437,13 +438,13 @@ fragment float4 stroke_fs(StrokeOut in [[stage_in]],
     const device float4* styles [[buffer(1)]], constant StrokePush& pc [[buffer(2)]],
     const device float4* records [[buffer(3)]],
     texture2d<float> color_ramp [[texture(1)]], texture2d<float> backdrop [[texture(2)]], sampler samp [[sampler(0)]]) {
-    float2 p = in.pos.xy;
     if (pc.mode == 1u) {
-        float2 dp = p + in.v_clip.xy;
+        float2 dp = in.pos.xy + in.v_clip.xy;
         float sd = cut_capsule_sd(dp, in.v_ab.xy, in.v_ab.zw, in.v_r_cuta.x, in.v_r_cuta.y, in.v_r_cuta.zw, in.v_w_cutb.zw);
         if (in.v_w_cutb.y > 0.5f) sd = min(sd, sd_quad(dp, in.v_m01, in.v_m23));
         return float4(clamp(0.5f - sd, 0.0f, 1.0f) * in.v_w_cutb.x, 0.0f, 0.0f, 0.0f);
     }
+    float2 p = in.pos.xy + u2f(pc.origin);
     float cc = 1.0f;
     if (HAS_CLIP) {
         cc = clip_coverage(styles, in.v_clip_id, p);

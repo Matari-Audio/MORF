@@ -9,7 +9,8 @@ use std::process::Command;
 
 use morf_hal_metal::{
     ATLAS_STAGING_BYTES, CGSize, DEFAULT_FRAME_SPEC, DrawableTracker, FRAMES_IN_FLIGHT,
-    MTLClearColor, MTLOrigin, MTLRegion, MTLScissorRect, MTLSize, MTLViewport, MetalFfiExecutor,
+    MTLClearColor, MTLOrigin, MTLRegion, MTLScissorRect, MTLSize, MTLViewport, MetalEncoderCache,
+    MetalFfiExecutor,
     POST_MSL_SRC, QUAD_MSL_SRC, STROKE_MSL_SRC, atlas_staging_range, builtin_shader_fingerprint,
     clamp_damage_tiles, consume_frame_spec, pipeline_cache_path, present_uv_scale, quad_spec_flags,
     set_pipeline_cache_dir, staging_layout, stroke_spec_flags, stroke_window_extent,
@@ -471,4 +472,75 @@ fn darwin_hardening_invariants_rtld_present_mode_tmp_paths_and_shared_registry()
     drop(d1);
     drop(d2);
     assert_eq!(reg.live_count(), 0);
+}
+
+#[test]
+fn encoder_cache_suppresses_redundant_state_and_tracks_push_lengths() {
+    let mut cache = MetalEncoderCache::new();
+    assert!(cache.needs_pipe(0x100));
+    assert!(!cache.needs_pipe(0x100));
+    assert!(cache.needs_pipe(0x200));
+
+    assert!(cache.needs_scissor([0, 0, 100, 80]));
+    assert!(!cache.needs_scissor([0, 0, 100, 80]));
+    assert!(cache.needs_scissor([10, 10, 20, 20]));
+
+    assert!(cache.needs_vbuf(0, 0xA000, 0));
+    assert!(!cache.needs_vbuf(0, 0xA000, 0));
+    assert!(cache.needs_vbuf(0, 0xA000, 256));
+    assert!(cache.needs_fbuf(1, 0xA000, 512));
+    assert!(!cache.needs_fbuf(1, 0xA000, 512));
+
+    // Switching from 4-word quad push constants to 8-word stroke push constants must invalidate.
+    assert!(cache.needs_vbytes(&[1, 2, 3, 4]));
+    assert!(!cache.needs_vbytes(&[1, 2, 3, 4]));
+    assert!(cache.needs_vbytes(&[1, 2, 3, 4, 0, 0, 0, 0]));
+    assert!(!cache.needs_vbytes(&[1, 2, 3, 4, 0, 0, 0, 0]));
+    assert!(cache.needs_fbytes(&[1, 2, 3, 4]));
+    assert!(!cache.needs_fbytes(&[1, 2, 3, 4]));
+
+    assert!(cache.needs_ftex(2, 0xB000));
+    assert!(!cache.needs_ftex(2, 0xB000));
+    assert!(cache.needs_fsamp(0xC000));
+    assert!(!cache.needs_fsamp(0xC000));
+
+    cache.reset();
+    assert!(cache.needs_pipe(0x200));
+    assert!(cache.needs_scissor([10, 10, 20, 20]));
+    assert!(cache.needs_vbuf(0, 0xA000, 256));
+    assert!(cache.needs_fbuf(1, 0xA000, 512));
+    assert!(cache.needs_vbytes(&[1, 2, 3, 4, 0, 0, 0, 0]));
+    assert!(cache.needs_fbytes(&[1, 2, 3, 4]));
+    assert!(cache.needs_ftex(2, 0xB000));
+    assert!(cache.needs_fsamp(0xC000));
+}
+
+#[test]
+fn stroke_window_validator_rejects_inverted_root_oob_and_scratch_overflow() {
+    use morf_hal_core::ffi::{LayerOrigin, PassPx, RootPx, ValidatedStrokeWindow, validate_stroke_window};
+
+    assert_eq!(
+        validate_stroke_window([10, 20, 15, 27], [80, 64], [5, 7]),
+        Ok(ValidatedStrokeWindow {
+            origin: RootPx { x: 10, y: 20 },
+            width: 5,
+            height: 7,
+        })
+    );
+    assert_eq!(
+        validate_stroke_window([15, 20, 10, 27], [80, 64], [64, 64]),
+        Err(FfiError::InvalidDimensions { width: 0, height: 7 })
+    );
+    assert_eq!(
+        validate_stroke_window([10, 20, 81, 27], [80, 64], [128, 64]),
+        Err(FfiError::InvalidDimensions { width: 71, height: 7 })
+    );
+    assert_eq!(
+        validate_stroke_window([10, 20, 16, 27], [80, 64], [5, 7]),
+        Err(FfiError::InvalidDimensions { width: 6, height: 7 })
+    );
+    assert_eq!(
+        LayerOrigin::new(12, 8).to_root(PassPx { x: 3, y: 4 }),
+        RootPx { x: 15, y: 12 }
+    );
 }

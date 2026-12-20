@@ -144,7 +144,7 @@ const COLOR_LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
     layer_count: 1,
 };
 
-/// Vertex + fragment stages for the 16-byte push constants `[viewport_w, viewport_h, 0, 0]`.
+/// Vertex + fragment stages for the push constants (16 B for quads, 32 B for strokes).
 const PUSH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
@@ -162,15 +162,6 @@ fn vk_err(call: &'static str, result: vk::Result) -> FfiError {
 #[inline]
 fn vk_res<T>(call: &'static str, res: ash::prelude::VkResult<T>) -> Result<T, FfiError> {
     res.map_err(|e| vk_err(call, e))
-}
-
-#[inline]
-fn u32x4_to_bytes(v: [u32; 4]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for (i, w) in v.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
-    }
-    out
 }
 
 #[inline]
@@ -256,6 +247,27 @@ fn has_extension(props: &[vk::ExtensionProperties], name: &CStr) -> bool {
     props
         .iter()
         .any(|p| p.extension_name_as_c_str().ok() == Some(name))
+}
+
+// One image must fit on one local heap. Skip heaps whose driver reports a zero
+// budget limit so an unreported heap does not abort headroom checks for others.
+fn local_heap_headroom(
+    heaps: &[vk::MemoryHeap],
+    budget: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
+) -> Option<u64> {
+    let mut largest = None;
+    for (i, heap) in heaps.iter().enumerate() {
+        if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            continue;
+        }
+        let limit = budget.heap_budget[i];
+        if limit == 0 {
+            continue;
+        }
+        let remaining = limit.saturating_sub(budget.heap_usage[i]);
+        largest = Some(remaining.max(largest.unwrap_or(0)));
+    }
+    largest
 }
 
 /// Image, its memory, and a 2D colour view (null handles are absent).
@@ -434,13 +446,14 @@ struct PostChain {
     present_pipes: Vec<(vk::Format, vk::Pipeline)>,
 }
 
-/// One frame in flight: command buffer, fence, quad set, post sets (and the post generation they show),
+/// One frame in flight: command buffer, fence, quad and coverage sets, post sets (and their generation),
 /// and the number of the frame it last submitted (0 = idle).
 #[derive(Debug, Clone, Copy, Default)]
 struct Slot {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     set: vk::DescriptorSet,
+    coverage_set: vk::DescriptorSet,
     post: [vk::DescriptorSet; 7],
     post_generation: u64,
     frame: u64,
@@ -663,6 +676,7 @@ pub struct VulkanDevice {
     device: Option<ash::Device>,
     queue: vk::Queue,
     mem: vk::PhysicalDeviceMemoryProperties,
+    has_memory_budget: bool,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -934,6 +948,7 @@ impl VulkanDevice {
             device: None,
             queue: vk::Queue::null(),
             mem: vk::PhysicalDeviceMemoryProperties::default(),
+            has_memory_budget: false,
             pool: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
@@ -1162,6 +1177,7 @@ impl VulkanDevice {
         let dev_exts =
             unsafe { dev.instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
         let swap_ext = dev.wsi.is_some() && has_extension(&dev_exts, ash::khr::swapchain::NAME);
+        dev.has_memory_budget = has_extension(&dev_exts, ash::ext::memory_budget::NAME);
         let prios = [1.0f32];
         let qcis = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(dev.family)
@@ -1335,6 +1351,25 @@ impl VulkanDevice {
             self.adapter.vram_bytes / (1024 * 1024),
             self.shared_mem_bytes / (1024 * 1024),
         )
+    }
+    #[must_use]
+    pub fn local_budget_remaining(&self) -> Option<u64> {
+        if !self.has_memory_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the selected physical device belongs to this Vulkan 1.1 instance
+        // and advertises EXT_memory_budget. Both output structs live through the call.
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.phys, &mut props);
+        }
+        let heaps = self
+            .mem
+            .memory_heaps
+            .get(..self.mem.memory_heap_count as usize)?;
+        local_heap_headroom(heaps, &budget)
     }
     #[must_use]
     pub fn adapter_pci_ids(&self) -> (u32, u32) {
@@ -1562,20 +1597,20 @@ impl VulkanDevice {
         let sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count((3 + 7) * F),
+                .descriptor_count((3 * 2 + 7) * F),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count((6 + 3 * 7) * F),
+                .descriptor_count((6 * 2 + 3 * 7) * F),
         ];
         let pci = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(8 * F)
+            .max_sets(9 * F)
             .pool_sizes(&sizes);
         // SAFETY: `sizes` outlives the call on live `d`.
         self.pool_desc = vk_res("vkCreateDescriptorPool", unsafe {
             d.create_descriptor_pool(&pci, None)
         })?;
 
-        let quad_layouts = [self.set_layout; FRAMES_IN_FLIGHT];
+        let quad_layouts = [self.set_layout; 2 * FRAMES_IN_FLIGHT];
         let post_layouts = [self.post_set_layout; 7 * FRAMES_IN_FLIGHT];
         let quad_ai = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.pool_desc)
@@ -1591,20 +1626,20 @@ impl VulkanDevice {
         let post_sets = vk_res("vkAllocateDescriptorSets", unsafe {
             d.allocate_descriptor_sets(&post_ai)
         })?;
-        for ((slot, set), post_chunk) in self
+        for ((slot, &[set, coverage_set]), post_chunk) in self
             .slots
             .iter_mut()
-            .zip(quad_sets)
+            .zip(quad_sets.as_chunks::<2>().0)
             .zip(post_sets.as_chunks::<7>().0)
         {
-            (slot.set, slot.post) = (set, *post_chunk);
+            (slot.set, slot.coverage_set, slot.post) = (set, coverage_set, *post_chunk);
         }
 
         let quad_set_layouts = [self.set_layout];
         let quad_push = [vk::PushConstantRange::default()
             .stage_flags(PUSH_STAGES)
             .offset(0)
-            .size(16)];
+            .size(32)]; // Strokes append layer origin and clamped window origin (8 u32 words).
         let quad_plci = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&quad_set_layouts)
             .push_constant_ranges(&quad_push);
@@ -2805,10 +2840,9 @@ impl VulkanDevice {
             vk::ImageUsageFlags::empty()
         };
         let img = self.cleared_image(desc.width, desc.height, vk_format(desc.format), extra)?;
-        let d = self.dev()?.clone();
         if let Some(i) = self.atlases.iter().position(|(a, _)| a.id == desc.id) {
             let (_, old) = self.atlases.swap_remove(i);
-            self.destroy_image(&d, old);
+            self.retire(old);
         }
         self.atlases.push((desc, img));
         Ok(())
@@ -2918,6 +2952,7 @@ impl VulkanDevice {
         &self,
         set: vk::DescriptorSet,
         ssbo: [(usize, usize); 2],
+        coverage: bool,
     ) -> Result<VulkanBindings, FfiError> {
         let d = self.dev()?;
         let ring_end = |(o, l): (usize, usize)| {
@@ -2955,12 +2990,14 @@ impl VulkanDevice {
             atlas(AtlasTextureId::GLYPH_CURVES, self.dummies[0]),
             atlas(AtlasTextureId::COLOR_RAMP, self.dummies[1]),
         );
-        let scratch = if self.blur.1.view.is_null() {
+        // Coverage draws write the stroke scratch or glyph atlas. A runtime shader
+        // branch cannot exclude the corresponding sampled image from static use.
+        let scratch = if coverage || self.blur.1.view.is_null() {
             self.dummies[1].view
         } else {
             self.blur.1.view
         };
-        let gview = if self.glyph_atlas.view.is_null() {
+        let gview = if coverage || self.glyph_atlas.view.is_null() {
             self.dummies[1].view
         } else {
             self.glyph_atlas.view
@@ -3168,6 +3205,7 @@ impl VulkanDevice {
             cmd,
             fence,
             set,
+            coverage_set,
             post,
             ..
         } = self.slots[k];
@@ -3178,11 +3216,16 @@ impl VulkanDevice {
             if let crate::GpuCommand::DrawStroke(s) = c {
                 has_stroke = true;
                 if s.union {
-                    let e = [s.window[2] - s.window[0], s.window[3] - s.window[1]];
-                    blur_need = Some(match blur_need {
-                        Some(a) => [a[0].max(e[0]), a[1].max(e[1])],
-                        None => e,
-                    });
+                    let e = [
+                        s.window[2].saturating_sub(s.window[0]),
+                        s.window[3].saturating_sub(s.window[1]),
+                    ];
+                    if e[0] > 0 && e[1] > 0 {
+                        blur_need = Some(match blur_need {
+                            Some(a) => [a[0].max(e[0]), a[1].max(e[1])],
+                            None => e,
+                        });
+                    }
                 }
             }
         }
@@ -3219,7 +3262,10 @@ impl VulkanDevice {
             &mut blend_pipes,
         )?;
         self.effect_pipes(fx_desc.effect_shaders, &mut eff_pipes)?;
-        let bindings = self.update_descriptors(set, ssbo)?;
+        let bindings = self.update_descriptors(set, ssbo, false)?;
+        if blur_need.is_some() || self.glyph_bake.is_some() {
+            self.update_descriptors(coverage_set, ssbo, true)?;
+        }
         let styles_info = vk::DescriptorBufferInfo::default()
             .buffer(self.device_ring.buffer)
             .offset(ssbo[1].0 as u64)
@@ -3488,6 +3534,7 @@ impl VulkanDevice {
                     )
                 };
                 exec.set_render_pass(rp_ctx, dev.target_format, dev.target_cap, dev.blur.0);
+                exec.coverage_set = coverage_set;
                 if !clear_tiles.is_empty() {
                     exec.set_clear_tiles(clear_tiles);
                 }
@@ -4358,12 +4405,12 @@ impl VulkanDevice {
             }
         }
         let full = out.area == [0, 0, out.extent[0], out.extent[1]];
-        let out_old = if full || (out.swap.is_none() && !self.post.presented) {
-            vk::ImageLayout::UNDEFINED
-        } else if out.swap.is_some() {
-            vk::ImageLayout::PRESENT_SRC_KHR
-        } else {
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        // A full redraw discards pixels, but reusing an offscreen image still
+        // needs the previous render or transfer write in the source scope.
+        let out_old = match out.swap {
+            Some(_) if !full => vk::ImageLayout::PRESENT_SRC_KHR,
+            None if self.post.presented => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            _ => vk::ImageLayout::UNDEFINED,
         };
         let out_src_acc = if out_old == vk::ImageLayout::UNDEFINED || out.swap.is_some() {
             vk::AccessFlags::empty()
@@ -5363,13 +5410,14 @@ pub struct VulkanFfiExecutor<'a> {
     pass_extent: [u32; 2],
     in_pass: bool,
     bound: bool,
-    /// Currently bound pipeline in `cmd`, active quad/shader pipeline, optional 2nd-pass Multiply pipeline, and whether `bindings.set` is bound.
+    /// Currently bound pipeline in `cmd`, active quad/shader pipeline, and optional 2nd-pass Multiply pipeline.
     cur_pipe: vk::Pipeline,
     active_pipe: vk::Pipeline,
     multiply_pass2: vk::Pipeline,
-    set_bound: bool,
-    /// Active target origin in viewport pixels (`[0, 0]` on main target, `[lx, ly]` inside a nested layer).
-    origin: [u32; 2],
+    set_bound: vk::DescriptorSet,
+    coverage_set: vk::DescriptorSet,
+    /// Active target origin in root framebuffer pixels (`ZERO` on main target, layer rect origin inside a nested layer).
+    origin: LayerOrigin,
     /// The last scissor set (layers, backdrops, and union strokes restore it after their passes); scratch resources.
     scissor: vk::Rect2D,
     stroke: Option<VulkanStroke>,
@@ -5430,8 +5478,9 @@ impl<'a> VulkanFfiExecutor<'a> {
             cur_pipe: vk::Pipeline::null(),
             active_pipe: vk::Pipeline::null(),
             multiply_pass2: vk::Pipeline::null(),
-            set_bound: false,
-            origin: [0; 2],
+            set_bound: vk::DescriptorSet::null(),
+            coverage_set: bindings.set,
+            origin: LayerOrigin::ZERO,
             scissor: vk::Rect2D::default(),
             stroke: None,
             glyph_bake: None,
@@ -5535,44 +5584,64 @@ impl<'a> VulkanFfiExecutor<'a> {
         }
     }
 
-    /// Binds `pipe` with the frame's descriptor set (once per layout switch) and 16-byte push constants.
-    fn bind_raw(&mut self, pipe: vk::Pipeline, push: [u32; 4]) {
+    #[inline]
+    fn root_extent(&self) -> [u32; 2] {
+        self.layers
+            .first()
+            .map_or(self.pass_extent, |l| l.2.pass_extent)
+    }
+
+    fn bind_raw<const N: usize>(&mut self, pipe: vk::Pipeline, push: [u32; N]) {
+        self.bind_with_set(pipe, self.bindings.set, push);
+    }
+
+    fn bind_with_set<const N: usize>(
+        &mut self,
+        pipe: vk::Pipeline,
+        set: vk::DescriptorSet,
+        push: [u32; N],
+    ) {
         let b = self.bindings;
-        let bytes = u32x4_to_bytes(push);
+        let bytes = push.map(u32::to_ne_bytes);
         // SAFETY: recording buffer inside an active render pass; pipeline and set use the quad layout; the push
-        // range matches the layout's 16-byte vertex+fragment range.
+        // data fits the layout's 32-byte vertex+fragment range.
         unsafe {
             if self.cur_pipe != pipe {
                 self.device
                     .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
                 self.cur_pipe = pipe;
             }
-            if !self.set_bound {
+            if self.set_bound != set {
                 self.device.cmd_bind_descriptor_sets(
                     self.cmd,
                     vk::PipelineBindPoint::GRAPHICS,
                     b.layout,
                     0,
-                    &[b.set],
+                    &[set],
                     &[],
                 );
-                self.set_bound = true;
+                self.set_bound = set;
             }
-            self.device
-                .cmd_push_constants(self.cmd, b.layout, PUSH_STAGES, 0, &bytes);
+            self.device.cmd_push_constants(
+                self.cmd,
+                b.layout,
+                PUSH_STAGES,
+                0,
+                bytes.as_flattened(),
+            );
         }
     }
 
     /// Binds quad pipeline `pipe` with push constants `[w, h, origin_x, origin_y]`.
     fn bind_quad(&mut self, pipe: vk::Pipeline) {
-        let ([w, h], [ox, oy]) = (self.pass_extent, self.origin);
+        let [w, h] = self.pass_extent;
         self.bind_raw(
             pipe,
             [
                 (w as f32).to_bits(),
                 (h as f32).to_bits(),
-                (ox as f32).to_bits(),
-                (oy as f32).to_bits(),
+                (self.origin.x as f32).to_bits(),
+                (self.origin.y as f32).to_bits(),
             ],
         );
     }
@@ -5610,10 +5679,13 @@ impl<'a> VulkanFfiExecutor<'a> {
         self.target_format = parent.format;
         self.target_fb_extent = parent.fb_extent;
         self.pass_extent = parent.pass_extent;
-        self.origin = parent.origin;
+        self.origin = LayerOrigin::new(parent.origin[0], parent.origin[1]);
         self.scissor = parent.scissor;
-        (self.cur_pipe, self.set_bound, self.multiply_pass2) =
-            (vk::Pipeline::null(), false, vk::Pipeline::null());
+        (self.cur_pipe, self.set_bound, self.multiply_pass2) = (
+            vk::Pipeline::null(),
+            vk::DescriptorSet::null(),
+            vk::Pipeline::null(),
+        );
         let first = *self
             .pipelines
             .first()
@@ -5689,8 +5761,9 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
                 self.device.cmd_set_viewport(self.cmd, 0, &[vp]);
                 self.device.cmd_set_scissor(self.cmd, 0, &[area]);
             }
-            self.bind_raw(
+            self.bind_with_set(
                 pipe,
+                self.coverage_set,
                 [
                     (side as f32).to_bits(),
                     (side as f32).to_bits(),
@@ -5827,7 +5900,7 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
             false,
             vk::Pipeline::null(),
             vk::Pipeline::null(),
-            false,
+            vk::DescriptorSet::null(),
         );
         Ok(())
     }
@@ -6025,28 +6098,31 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
                     (ph as f32).to_bits(),
                     stroke.target,
                     if stroke.batch { 3 } else { 0 },
+                    self.origin.x,
+                    self.origin.y,
+                    0,
+                    0,
                 ],
             );
             // SAFETY: recording buffer inside render pass with stroke pipeline bound.
             unsafe { self.device.cmd_draw(self.cmd, 6, stroke.segs, 0, 0) };
             return Ok(());
         }
-        let [x0, y0, x1, y1] = stroke.window;
-        if x0 >= x1 || y0 >= y1 || x1 > pw || y1 > ph || st.scratch.image.is_null() {
-            return Err(FfiError::InvalidDimensions {
-                width: x1.saturating_sub(x0),
-                height: y1.saturating_sub(y0),
-            });
-        }
+        let scratch_extent = if st.scratch.image.is_null() {
+            [0; 2]
+        } else {
+            self.blur_extent
+        };
+        let win = validate_stroke_window(stroke.window, self.root_extent(), scratch_extent)?;
         let (d, cmd, target, scratch, ww, wh) = (
             self.device,
             self.cmd,
             self.target,
             st.scratch,
-            x1 - x0,
-            y1 - y0,
+            win.width,
+            win.height,
         );
-        let blur_ext = [self.blur_extent[0].max(ww), self.blur_extent[1].max(wh)];
+        let blur_ext = self.blur_extent;
         self.end_pass_raw();
         image_barrier(
             d,
@@ -6093,9 +6169,19 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
             d.cmd_set_viewport(cmd, 0, &[vp]);
             d.cmd_set_scissor(cmd, 0, &[area]);
         }
-        self.bind_raw(
+        self.bind_with_set(
             st.cov,
-            [(ww as f32).to_bits(), (wh as f32).to_bits(), stroke.prim, 1],
+            self.coverage_set,
+            [
+                (ww as f32).to_bits(),
+                (wh as f32).to_bits(),
+                stroke.prim,
+                1,
+                0,
+                0,
+                win.origin.x,
+                win.origin.y,
+            ],
         );
         // SAFETY: recording buffer inside scratch render pass with `st.cov` bound.
         unsafe { d.cmd_draw(cmd, 6, stroke.segs, 0, 0) };
@@ -6147,7 +6233,16 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
         }
         self.bind_raw(
             st.direct,
-            [(pw as f32).to_bits(), (ph as f32).to_bits(), stroke.prim, 2],
+            [
+                (pw as f32).to_bits(),
+                (ph as f32).to_bits(),
+                stroke.prim,
+                2,
+                self.origin.x,
+                self.origin.y,
+                win.origin.x,
+                win.origin.y,
+            ],
         );
         // SAFETY: recording buffer inside target render pass with `st.direct` bound.
         unsafe { d.cmd_draw(cmd, 6, 1, 0, 0) };
@@ -6166,7 +6261,7 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
             format: self.target_format,
             fb_extent: self.target_fb_extent,
             pass_extent: self.pass_extent,
-            origin: self.origin,
+            origin: self.origin.as_array(),
             scissor: self.scissor,
         };
         let cmd = self.cmd;
@@ -6213,7 +6308,7 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
             format: self.target_format,
             fb_extent: self.target_fb_extent,
             pass_extent: self.pass_extent,
-            origin: self.origin,
+            origin: self.origin.as_array(),
             scissor: self.scissor,
         };
         let cmd = self.cmd;
@@ -6238,7 +6333,7 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
         self.target_format = TARGET_FORMAT;
         self.target_fb_extent = fb_extent;
         self.pass_extent = target.extent;
-        self.origin = [layer.rect[0], layer.rect[1]];
+        self.origin = LayerOrigin::new(layer.rect[0], layer.rect[1]);
         self.scissor = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D {
@@ -6246,8 +6341,11 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
                 height: target.extent[1],
             },
         };
-        (self.cur_pipe, self.set_bound, self.multiply_pass2) =
-            (vk::Pipeline::null(), false, vk::Pipeline::null());
+        (self.cur_pipe, self.set_bound, self.multiply_pass2) = (
+            vk::Pipeline::null(),
+            vk::DescriptorSet::null(),
+            vk::Pipeline::null(),
+        );
         let first = *self
             .pipelines
             .first()
@@ -6423,6 +6521,27 @@ fn blend_attachment(
         .dst_alpha_blend_factor(da)
         .alpha_blend_op(oa)
         .color_write_mask(mask)
+}
+
+#[test]
+fn atlas_budget_skips_zero_limit_heaps_and_tolerates_missing_reports() {
+    let local = vk::MemoryHeap::default().flags(vk::MemoryHeapFlags::DEVICE_LOCAL);
+    let heaps = [local, vk::MemoryHeap::default(), local];
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    assert_eq!(local_heap_headroom(&heaps, &budget), None);
+    budget.heap_budget[..3].copy_from_slice(&[100, 1000, 150]);
+    budget.heap_usage[..3].copy_from_slice(&[20, 0, 40]);
+    assert_eq!(local_heap_headroom(&heaps, &budget), Some(110));
+    budget.heap_usage[2] = 180;
+    assert_eq!(local_heap_headroom(&heaps, &budget), Some(80));
+    budget.heap_usage[0] = 100;
+    assert_eq!(local_heap_headroom(&heaps, &budget), Some(0));
+    // A zero-limit local heap must be skipped rather than hiding headroom on another heap.
+    budget.heap_budget[0] = 0;
+    budget.heap_usage[2] = 40;
+    assert_eq!(local_heap_headroom(&heaps, &budget), Some(110));
+    budget.heap_budget[2] = 0;
+    assert_eq!(local_heap_headroom(&heaps, &budget), None);
 }
 
 #[cfg(test)]

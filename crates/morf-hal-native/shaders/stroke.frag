@@ -18,7 +18,7 @@ layout(std430, set = 0, binding = 1) readonly buffer Styles { vec4 styles[]; };
 layout(std430, set = 0, binding = 6) readonly buffer Records { vec4 records[]; };
 layout(set = 0, binding = 3) uniform sampler2D color_ramp;
 layout(set = 0, binding = 4) uniform sampler2D backdrop;
-layout(push_constant) uniform Push { vec2 vp; uint prim_idx; uint mode; };
+layout(push_constant) uniform Push { vec2 vp; uint prim_idx; uint mode; uvec2 origin; uvec2 win_origin; };
 layout(constant_id = 0) const bool LDR = false;
 layout(constant_id = 1) const bool CLIP = false;
 layout(constant_id = 2) const bool GRAD = false;
@@ -330,15 +330,15 @@ vec4 shade_paint(vec2 p, float cov) {
 }
 
 void main() {
-    vec2 p = gl_FragCoord.xy;
     if (mode == 1u) {
-        vec2 dp = p + v_clip.xy;
+        vec2 dp = gl_FragCoord.xy + v_clip.xy;
         float sd = cut_capsule_sd(dp, v_ab.xy, v_ab.zw, v_r_cuta.x, v_r_cuta.y, v_r_cuta.zw, v_w_cutb.zw);
         if (v_w_cutb.y > 0.5) sd = min(sd, sd_quad(dp, v_m01, v_m23));
         float cov = clamp(0.5 - sd, 0.0, 1.0) * v_w_cutb.x;
         o = vec4(cov, 0.0, 0.0, 0.0);
         return;
     }
+    vec2 p = gl_FragCoord.xy + vec2(origin);
 
     float cc = 1.0;
     if (CLIP) {

@@ -10,8 +10,9 @@ use crate::{
 use morf_hal_core::ffi::validate_upload;
 pub use morf_hal_core::ffi::{
     CommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor, GpuCommand,
-    GpuFrame, GpuShader, GpuSubmitError, NativeSurface, PipelineId, PresentAges, PresentConfig,
-    RenderPassDesc, ScissorRect, SurfaceId, dispatch_stream,
+    GpuFrame, GpuShader, GpuSubmitError, LayerOrigin, NativeSurface, PassPx, PipelineId,
+    PresentAges, PresentConfig, RenderPassDesc, RootPx, ScissorRect, SurfaceId,
+    ValidatedStrokeWindow, dispatch_stream, validate_stroke_window,
 };
 #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
 use morf_hal_core::ffi::{
@@ -183,6 +184,8 @@ pub struct DryRunFfiVerifier {
     max_pipelines: u32,
     staging_capacity: usize,
     active_pass: Option<(u32, u32)>,
+    root_extent: [u32; 2],
+    layer_depth: u32,
     bound_pipeline: Option<PipelineId>,
     scissor_set: bool,
     report: DryRunReport,
@@ -199,6 +202,8 @@ impl DryRunFfiVerifier {
             max_pipelines,
             staging_capacity,
             active_pass: None,
+            root_extent: [0; 2],
+            layer_depth: 0,
             bound_pipeline: None,
             scissor_set: false,
             report: DryRunReport {
@@ -252,6 +257,8 @@ impl FfiExecutor for DryRunFfiVerifier {
             });
         }
         self.active_pass = Some((desc.width, desc.height));
+        self.root_extent = [desc.width, desc.height];
+        self.layer_depth = 0;
         self.bound_pipeline = None;
         self.scissor_set = false;
         self.report.render_passes += 1;
@@ -348,7 +355,7 @@ impl FfiExecutor for DryRunFfiVerifier {
         Ok(())
     }
     fn draw_stroke(&mut self, s: StrokeDraw) -> Result<(), FfiError> {
-        let Some((pw, ph)) = self.active_pass else {
+        let Some((_pw, _ph)) = self.active_pass else {
             return Err(FfiError::CommandOutsideRenderPass("DrawStroke"));
         };
         if self.bound_pipeline.is_none() {
@@ -360,12 +367,8 @@ impl FfiExecutor for DryRunFfiVerifier {
         if s.segs == 0 {
             return Err(FfiError::EmptyDrawCall);
         }
-        let [x0, y0, x1, y1] = s.window;
-        if s.union && (x0 >= x1 || y0 >= y1 || x1 > pw || y1 > ph) {
-            return Err(FfiError::InvalidDimensions {
-                width: x1.saturating_sub(x0),
-                height: y1.saturating_sub(y0),
-            });
+        if s.union {
+            validate_stroke_window(s.window, self.root_extent, [u32::MAX; 2])?;
         }
         self.report.draw_calls += 1 + u32::from(s.union);
         self.report.total_vertices += if s.union { 12 } else { 6 };
@@ -388,6 +391,7 @@ impl FfiExecutor for DryRunFfiVerifier {
         if self.active_pass.is_none() {
             return Err(FfiError::CommandOutsideRenderPass("PushLayer"));
         }
+        self.layer_depth += 1;
         self.bound_pipeline = Some(PipelineId(0));
         Ok(())
     }
@@ -395,6 +399,10 @@ impl FfiExecutor for DryRunFfiVerifier {
         if self.active_pass.is_none() {
             return Err(FfiError::CommandOutsideRenderPass("PopLayer"));
         }
+        if self.layer_depth == 0 {
+            return Err(FfiError::Backend("PopLayer without matching PushLayer"));
+        }
+        self.layer_depth -= 1;
         self.bound_pipeline = Some(PipelineId(0));
         self.report.draw_calls += 1;
         Ok(())
@@ -403,6 +411,8 @@ impl FfiExecutor for DryRunFfiVerifier {
         if self.active_pass.take().is_none() {
             return Err(FfiError::NoActiveRenderPass);
         }
+        self.root_extent = [0; 2];
+        self.layer_depth = 0;
         self.bound_pipeline = None;
         self.scissor_set = false;
         Ok(())
@@ -709,6 +719,24 @@ impl GpuPresenter {
         }
         (0, 0)
     }
+    /// Estimated bytes available for one new local texture, when reported by the driver.
+    #[must_use]
+    pub fn local_budget_remaining(&self) -> Option<u64> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        if let Some(device) = &self.vulkan {
+            return device.local_budget_remaining();
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        if let Some(device) = &self.metal {
+            return device.local_budget_remaining();
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        if let Some(device) = &self.d3d11 {
+            return device.local_budget_remaining();
+        }
+        None
+    }
+
     /// `(pci_vendor_id, pci_device_id)` when available from the active hardware adapter.
     #[must_use]
     pub fn adapter_pci_ids(&self) -> (u32, u32) {

@@ -24,6 +24,8 @@ use morf_hal_core::ffi::{
     DrawCall, FfiError, FfiExecutor, PipelineId, RenderPassDesc, ScissorRect, SurfaceId,
     copy_staging, stage_atlas_rows, validate_pass_dims,
 };
+#[cfg(target_os = "macos")]
+use morf_hal_core::ffi::{LayerOrigin, validate_stroke_window};
 #[cfg(all(target_os = "macos", feature = "scene3d"))]
 use morf_hal_core::scene3d::{
     MeshBufferDesc, MeshBufferId, Scene3dBufferUpload, Scene3dCapability, Scene3dExecutor,
@@ -284,6 +286,164 @@ pub const fn stroke_window_extent(window: [u32; 4]) -> [u32; 2] {
         window[2].saturating_sub(window[0]),
         window[3].saturating_sub(window[1]),
     ]
+}
+
+/// Which shader resource slots an active Metal render pipeline declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetalBindProfile {
+    /// Built-in `quad.metal`: VS buf 0/2; FS buf 0/1/2/3, tex 0/1/3/5, samp 0.
+    Quad,
+    /// Custom `morf-shade` fill shader: adds FS tex 2/4 (`BACKDROP`/`SHADER_DATA`).
+    CustomShader,
+    /// Built-in `stroke.metal`: VS buf 0/1/2/3; FS buf 1/2/3, tex 2 (plus tex 1 and samp 0 iff `STROKE_GRAD`).
+    Stroke {
+        /// Whether the bound pipeline was specialized with `STROKE_GRAD = true`.
+        grad: bool,
+    },
+}
+
+impl MetalBindProfile {
+    #[must_use]
+    pub const fn is_stroke(self) -> bool {
+        matches!(self, Self::Stroke { .. })
+    }
+
+    #[must_use]
+    pub const fn fragment_texture_slots(self) -> &'static [usize] {
+        match self {
+            Self::Quad => &[0, 1, 3, 5],
+            Self::CustomShader => &[0, 1, 2, 3, 4, 5],
+            Self::Stroke { grad: true } => &[1, 2],
+            Self::Stroke { grad: false } => &[2],
+        }
+    }
+
+    #[must_use]
+    pub const fn uses_fragment_sampler(self) -> bool {
+        !matches!(self, Self::Stroke { grad: false })
+    }
+}
+
+/// Per-encoder binding cache that suppresses redundant `setScissorRect`, pipeline,
+/// buffer, push-constant, texture, and sampler calls within one `MTLRenderCommandEncoder`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetalEncoderCache {
+    pipe: Option<usize>,
+    scissor: Option<[usize; 4]>,
+    vbuf: [Option<(usize, usize)>; 4],
+    fbuf: [Option<(usize, usize)>; 4],
+    vbytes: Option<(usize, [u32; 8])>,
+    fbytes: Option<(usize, [u32; 8])>,
+    ftex: [Option<usize>; 6],
+    fsamp: Option<usize>,
+}
+
+impl MetalEncoderCache {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pipe: None,
+            scissor: None,
+            vbuf: [None; 4],
+            fbuf: [None; 4],
+            vbytes: None,
+            fbytes: None,
+            ftex: [None; 6],
+            fsamp: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn needs_pipe(&mut self, id: usize) -> bool {
+        if self.pipe == Some(id) {
+            false
+        } else {
+            self.pipe = Some(id);
+            true
+        }
+    }
+
+    pub fn needs_scissor(&mut self, r: [usize; 4]) -> bool {
+        if self.scissor == Some(r) {
+            false
+        } else {
+            self.scissor = Some(r);
+            true
+        }
+    }
+
+    pub fn needs_vbuf(&mut self, idx: usize, ptr: usize, off: usize) -> bool {
+        let val = Some((ptr, off));
+        if self.vbuf[idx] == val {
+            false
+        } else {
+            self.vbuf[idx] = val;
+            true
+        }
+    }
+
+    pub fn needs_fbuf(&mut self, idx: usize, ptr: usize, off: usize) -> bool {
+        let val = Some((ptr, off));
+        if self.fbuf[idx] == val {
+            false
+        } else {
+            self.fbuf[idx] = val;
+            true
+        }
+    }
+
+    pub fn needs_vbytes(&mut self, words: &[u32]) -> bool {
+        if words.len() > 8 {
+            return true;
+        }
+        let mut key = [0u32; 8];
+        key[..words.len()].copy_from_slice(words);
+        let val = Some((words.len(), key));
+        if self.vbytes == val {
+            false
+        } else {
+            self.vbytes = val;
+            true
+        }
+    }
+
+    pub fn needs_fbytes(&mut self, words: &[u32]) -> bool {
+        if words.len() > 8 {
+            return true;
+        }
+        let mut key = [0u32; 8];
+        key[..words.len()].copy_from_slice(words);
+        let val = Some((words.len(), key));
+        if self.fbytes == val {
+            false
+        } else {
+            self.fbytes = val;
+            true
+        }
+    }
+
+    pub fn needs_ftex(&mut self, idx: usize, ptr: usize) -> bool {
+        let val = Some(ptr);
+        if self.ftex[idx] == val {
+            false
+        } else {
+            self.ftex[idx] = val;
+            true
+        }
+    }
+
+    pub fn needs_fsamp(&mut self, ptr: usize) -> bool {
+        let val = Some(ptr);
+        if self.fsamp == val {
+            false
+        } else {
+            self.fsamp = val;
+            true
+        }
+    }
 }
 
 /// Clamps partial-damage tiles to `viewport`, dropping empty rects; returns the count written to `out`.
@@ -1362,12 +1522,23 @@ pub(crate) mod device {
         dummy_tex: &'a ProtocolObject<dyn MTLTexture>,
         tex_slots: [&'a ProtocolObject<dyn MTLTexture>; 6],
         blur_scratch: Option<&'a ProtocolObject<dyn MTLTexture>>,
+        blur_extent: [u32; 2],
         stroke_direct: Option<&'a ProtocolObject<dyn MTLRenderPipelineState>>,
         stroke_cov: Option<&'a ProtocolObject<dyn MTLRenderPipelineState>>,
+        has_stroke_grad: bool,
+    }
+
+    struct PendingMetalPass {
+        tex: Retained<ProtocolObject<dyn MTLTexture>>,
+        extent: [u32; 2],
+        clear: Option<[f32; 4]>,
+        load_existing: bool,
     }
 
     struct MetalTypedExecutor<'a> {
         encoder: Option<MtlRenderEnc>,
+        pending_pass: Option<PendingMetalPass>,
+        enc_cache: MetalEncoderCache,
         command_buffer: &'a ProtocolObject<dyn MTLCommandBuffer>,
         pipelines: &'a [MtlPso],
         blend_pipes: &'a [BlendPipeEntry],
@@ -1378,9 +1549,10 @@ pub(crate) mod device {
         atlas_cursor: usize,
         glyph_bake: Option<GlyphBakeArgs<'a>>,
         pass_extent: [u32; 2],
-        origin: [u32; 2],
+        origin: LayerOrigin,
         scissor: MetalScissorRect,
         active_pipe: Option<MtlPso>,
+        active_profile: MetalBindProfile,
         cur_pipe: Option<MtlPso>,
         multiply_pass2: Option<MtlPso>,
         in_pass: bool,
@@ -1403,6 +1575,8 @@ pub(crate) mod device {
             let atlas_cursor = ctx.atlas_staging_offset;
             Self {
                 encoder: None,
+                pending_pass: None,
+                enc_cache: MetalEncoderCache::new(),
                 command_buffer,
                 pipelines,
                 blend_pipes,
@@ -1413,7 +1587,7 @@ pub(crate) mod device {
                 atlas_cursor,
                 glyph_bake: None,
                 pass_extent: [0; 2],
-                origin: [0; 2],
+                origin: LayerOrigin::ZERO,
                 scissor: MetalScissorRect {
                     x: 0,
                     y: 0,
@@ -1421,6 +1595,7 @@ pub(crate) mod device {
                     height: 0,
                 },
                 active_pipe: None,
+                active_profile: MetalBindProfile::Quad,
                 cur_pipe: None,
                 multiply_pass2: None,
                 in_pass: false,
@@ -1431,22 +1606,89 @@ pub(crate) mod device {
             }
         }
 
+        #[inline]
+        fn root_extent(&self) -> [u32; 2] {
+            self.layers
+                .first()
+                .map_or(self.pass_extent, |l| l.2.pass_extent)
+        }
+
         fn quad_push(&self) -> [u32; 4] {
-            let ([w, h], [ox, oy]) = (self.pass_extent, self.origin);
+            let [w, h] = self.pass_extent;
             [
                 (w as f32).to_bits(),
                 (h as f32).to_bits(),
-                (ox as f32).to_bits(),
-                (oy as f32).to_bits(),
+                (self.origin.x as f32).to_bits(),
+                (self.origin.y as f32).to_bits(),
             ]
         }
 
-        fn end_current_encoder(&mut self) -> Result<(), FfiError> {
-            let enc = self
-                .encoder
+        fn open_encoder_now(
+            cb: &ProtocolObject<dyn MTLCommandBuffer>,
+            pass: PendingMetalPass,
+        ) -> Result<MtlRenderEnc, FfiError> {
+            let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+            // SAFETY: color attachment index 0 is always valid on `MTLRenderPassDescriptor`.
+            let att0 = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+            att0.setTexture(Some(&pass.tex));
+            let load_action = if pass.clear.is_some() {
+                MTLLoadAction::Clear
+            } else if pass.load_existing {
+                MTLLoadAction::Load
+            } else {
+                MTLLoadAction::DontCare
+            };
+            att0.setLoadAction(load_action);
+            att0.setStoreAction(MTLStoreAction::Store);
+            if let Some(c) = pass.clear {
+                att0.setClearColor(MetalClearColor {
+                    red: f64::from(c[0]),
+                    green: f64::from(c[1]),
+                    blue: f64::from(c[2]),
+                    alpha: f64::from(c[3]),
+                });
+            }
+            let enc = cb
+                .renderCommandEncoderWithDescriptor(&rpd)
+                .ok_or(FfiError::Backend(
+                    "Metal renderCommandEncoderWithDescriptor failed",
+                ))?;
+            enc.setViewport(MetalViewport {
+                originX: 0.0,
+                originY: 0.0,
+                width: f64::from(pass.extent[0]),
+                height: f64::from(pass.extent[1]),
+                znear: 0.0,
+                zfar: 1.0,
+            });
+            enc.setCullMode(MTLCullMode::None);
+            Ok(enc)
+        }
+
+        fn ensure_encoder(&mut self) -> Result<(), FfiError> {
+            if self.encoder.is_some() {
+                return Ok(());
+            }
+            let pass = self
+                .pending_pass
                 .take()
                 .ok_or(FfiError::Backend("null Metal render encoder"))?;
-            enc.endEncoding();
+            self.encoder = Some(Self::open_encoder_now(self.command_buffer, pass)?);
+            self.enc_cache.reset();
+            Ok(())
+        }
+
+        fn end_current_encoder(&mut self) -> Result<(), FfiError> {
+            if let Some(enc) = self.encoder.take() {
+                enc.endEncoding();
+            } else if let Some(pass) = self.pending_pass.take()
+                && pass.clear.is_some()
+            {
+                // Preserve required clears even when no draw calls followed.
+                let enc = Self::open_encoder_now(self.command_buffer, pass)?;
+                enc.endEncoding();
+            }
+            self.enc_cache.reset();
             Ok(())
         }
 
@@ -1457,85 +1699,97 @@ pub(crate) mod device {
             clear: Option<[f32; 4]>,
             load_existing: bool,
         ) -> Result<(), FfiError> {
-            let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
-            // SAFETY: color attachment index 0 is always valid on `MTLRenderPassDescriptor`.
-            let att0 = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
-            att0.setTexture(Some(&tex));
-            let load_action = if clear.is_some() {
-                MTLLoadAction::Clear
-            } else if load_existing {
-                MTLLoadAction::Load
-            } else {
-                MTLLoadAction::DontCare
-            };
-            att0.setLoadAction(load_action);
-            att0.setStoreAction(MTLStoreAction::Store);
-            if let Some(c) = clear {
-                att0.setClearColor(MetalClearColor {
-                    red: f64::from(c[0]),
-                    green: f64::from(c[1]),
-                    blue: f64::from(c[2]),
-                    alpha: f64::from(c[3]),
-                });
-            }
-            let enc = self
-                .command_buffer
-                .renderCommandEncoderWithDescriptor(&rpd)
-                .ok_or(FfiError::Backend(
-                    "Metal renderCommandEncoderWithDescriptor failed",
-                ))?;
-            enc.setViewport(MetalViewport {
-                originX: 0.0,
-                originY: 0.0,
-                width: f64::from(extent[0]),
-                height: f64::from(extent[1]),
-                znear: 0.0,
-                zfar: 1.0,
+            // Defer encoder creation until the first draw so empty Load/DontCare passes
+            // never trigger `endEncoding` without draw validation warnings.
+            self.active_target = Some(tex.clone());
+            self.pending_pass = Some(PendingMetalPass {
+                tex,
+                extent,
+                clear,
+                load_existing,
             });
-            enc.setCullMode(MTLCullMode::None);
-            self.encoder = Some(enc);
-            self.active_target = Some(tex);
+            self.enc_cache.reset();
             Ok(())
         }
 
-        fn bind_quad_resources(
-            &self,
+        fn bind_resources<const N: usize>(
+            &mut self,
             pipe: &ProtocolObject<dyn MTLRenderPipelineState>,
-            push: [u32; 4],
+            profile: MetalBindProfile,
+            push: [u32; N],
+            backdrop_override: Option<&ProtocolObject<dyn MTLTexture>>,
         ) -> Result<(), FfiError> {
+            self.ensure_encoder()?;
             let enc = self
                 .encoder
                 .as_deref()
                 .ok_or(FfiError::Backend("null Metal render encoder"))?;
-            enc.setRenderPipelineState(pipe);
-            for (idx, &(off, _)) in self.ctx.ssbo.iter().enumerate() {
-                // SAFETY: `staging_buf` outlives the command buffer and `off` is within capacity.
-                unsafe {
-                    enc.setVertexBuffer_offset_atIndex(Some(self.ctx.staging_buf), off, idx);
-                    enc.setFragmentBuffer_offset_atIndex(Some(self.ctx.staging_buf), off, idx);
+            let sc = [
+                self.scissor.x,
+                self.scissor.y,
+                self.scissor.width,
+                self.scissor.height,
+            ];
+            if self.enc_cache.needs_scissor(sc) {
+                enc.setScissorRect(self.scissor);
+            }
+            let pipe_ptr = core::ptr::from_ref(pipe).cast::<()>() as usize;
+            if self.enc_cache.needs_pipe(pipe_ptr) {
+                enc.setRenderPipelineState(pipe);
+            }
+            let staging_ptr = core::ptr::from_ref(self.ctx.staging_buf).cast::<()>() as usize;
+            let (p_off, _) = self.ctx.ssbo[0];
+            let (s_off, _) = self.ctx.ssbo[1];
+            // SAFETY: `staging_buf` outlives the command buffer and offsets are validated.
+            unsafe {
+                if self.enc_cache.needs_vbuf(0, staging_ptr, p_off) {
+                    enc.setVertexBuffer_offset_atIndex(Some(self.ctx.staging_buf), p_off, 0);
+                }
+                if profile.is_stroke() && self.enc_cache.needs_vbuf(1, staging_ptr, s_off) {
+                    enc.setVertexBuffer_offset_atIndex(Some(self.ctx.staging_buf), s_off, 1);
+                }
+                if !profile.is_stroke() && self.enc_cache.needs_fbuf(0, staging_ptr, p_off) {
+                    enc.setFragmentBuffer_offset_atIndex(Some(self.ctx.staging_buf), p_off, 0);
+                }
+                if self.enc_cache.needs_fbuf(1, staging_ptr, s_off) {
+                    enc.setFragmentBuffer_offset_atIndex(Some(self.ctx.staging_buf), s_off, 1);
                 }
             }
-            // SAFETY: `push` is a 16-byte `[u32; 4]` copied immediately into the command encoder.
+            // SAFETY: encoder immediately copies all four quad or eight stroke push words.
             unsafe {
-                enc.setVertexBytes_length_atIndex(
-                    NonNull::from(&push).cast(),
-                    core::mem::size_of_val(&push),
-                    2,
-                );
-                enc.setFragmentBytes_length_atIndex(
-                    NonNull::from(&push).cast(),
-                    core::mem::size_of_val(&push),
-                    2,
-                );
+                if self.enc_cache.needs_vbytes(&push) {
+                    enc.setVertexBytes_length_atIndex(
+                        NonNull::from(&push).cast(),
+                        core::mem::size_of_val(&push),
+                        2,
+                    );
+                }
+                if self.enc_cache.needs_fbytes(&push) {
+                    enc.setFragmentBytes_length_atIndex(
+                        NonNull::from(&push).cast(),
+                        core::mem::size_of_val(&push),
+                        2,
+                    );
+                }
             }
             if let Some(records_buf) = self.ctx.records_buf {
+                let rec_ptr = core::ptr::from_ref(records_buf).cast::<()>() as usize;
                 // SAFETY: `records_buf` outlives the command buffer.
                 unsafe {
-                    enc.setVertexBuffer_offset_atIndex(Some(records_buf), 0, 3);
-                    enc.setFragmentBuffer_offset_atIndex(Some(records_buf), 0, 3);
+                    if profile.is_stroke() && self.enc_cache.needs_vbuf(3, rec_ptr, 0) {
+                        enc.setVertexBuffer_offset_atIndex(Some(records_buf), 0, 3);
+                    }
+                    if self.enc_cache.needs_fbuf(3, rec_ptr, 0) {
+                        enc.setFragmentBuffer_offset_atIndex(Some(records_buf), 0, 3);
+                    }
                 }
             }
-            for (i, &slot_tex) in self.ctx.tex_slots.iter().enumerate() {
+            for &i in profile.fragment_texture_slots() {
+                let slot_tex = if i == 2 {
+                    backdrop_override.unwrap_or(self.ctx.tex_slots[i])
+                } else {
+                    self.ctx.tex_slots[i]
+                };
                 // Avoid Metal validation R/W hazards whenever a sampled slot aliases the active render target
                 // (e.g. `glyph_atlas` during glyph bake or `blur_scratch` during union stroke Pass 1).
                 let t = if self
@@ -1547,14 +1801,22 @@ pub(crate) mod device {
                 } else {
                     slot_tex
                 };
-                // SAFETY: `t` outlives the command buffer.
-                unsafe {
-                    enc.setFragmentTexture_atIndex(Some(t), i);
+                let t_ptr = core::ptr::from_ref(t).cast::<()>() as usize;
+                if self.enc_cache.needs_ftex(i, t_ptr) {
+                    // SAFETY: `t` outlives the command buffer.
+                    unsafe {
+                        enc.setFragmentTexture_atIndex(Some(t), i);
+                    }
                 }
             }
-            // SAFETY: `sampler` outlives the command buffer.
-            unsafe {
-                enc.setFragmentSamplerState_atIndex(Some(self.ctx.sampler), 0);
+            if profile.uses_fragment_sampler() {
+                let samp_ptr = core::ptr::from_ref(self.ctx.sampler).cast::<()>() as usize;
+                if self.enc_cache.needs_fsamp(samp_ptr) {
+                    // SAFETY: `sampler` outlives the command buffer.
+                    unsafe {
+                        enc.setFragmentSamplerState_atIndex(Some(self.ctx.sampler), 0);
+                    }
+                }
             }
             Ok(())
         }
@@ -1566,21 +1828,17 @@ pub(crate) mod device {
             self.ctx.target = parent.tex.clone();
             self.ctx.target_extent = parent.pass_extent;
             self.pass_extent = parent.pass_extent;
-            self.origin = parent.origin;
+            self.origin = LayerOrigin::new(parent.origin[0], parent.origin[1]);
             self.scissor = parent.scissor;
             self.open_target_pass(parent.tex, parent.pass_extent, None, true)?;
-            if let Some(enc) = self.encoder.as_deref() {
-                enc.setScissorRect(self.scissor);
-            }
             let first = self
                 .pipelines
                 .first()
                 .ok_or(FfiError::UnknownPipeline(PipelineId(0)))?
                 .clone();
-            let push = self.quad_push();
-            self.bind_quad_resources(&first, push)?;
-            self.active_pipe = Some(first.clone());
-            self.cur_pipe = Some(first);
+            self.active_pipe = Some(first);
+            self.active_profile = MetalBindProfile::Quad;
+            self.cur_pipe = None;
             self.multiply_pass2 = None;
             Ok(())
         }
@@ -1592,7 +1850,9 @@ pub(crate) mod device {
             if self.in_pass {
                 return Err(FfiError::NestedRenderPass);
             }
-            if let Some((atlas_tex, bake_pipe, first, count, clear)) = self.glyph_bake.take() {
+            if let Some((atlas_tex, bake_pipe, first, count, clear)) = self.glyph_bake.take()
+                && (count > 0 || clear)
+            {
                 let side = morf_gpu::glyph::GLYPH_ATLAS_SIDE;
                 self.open_target_pass(
                     atlas_tex.retain(),
@@ -1600,39 +1860,38 @@ pub(crate) mod device {
                     clear.then_some([0.0; 4]),
                     !clear,
                 )?;
-                let sc = MetalScissorRect {
+                self.scissor = MetalScissorRect {
                     x: 0,
                     y: 0,
                     width: side as usize,
                     height: side as usize,
                 };
-                let enc = self
-                    .encoder
-                    .as_deref()
-                    .ok_or(FfiError::Backend("null Metal render encoder"))?;
-                enc.setScissorRect(sc);
-                self.bind_quad_resources(
-                    bake_pipe,
-                    [
-                        (side as f32).to_bits(),
-                        (side as f32).to_bits(),
-                        (-1.0f32).to_bits(),
-                        0,
-                    ],
-                )?;
-                let enc = self
-                    .encoder
-                    .as_deref()
-                    .ok_or(FfiError::Backend("null Metal render encoder"))?;
-                // SAFETY: `count` glyph quad instances starting at `first` were uploaded into staging.
-                unsafe {
-                    enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                        MTLPrimitiveType::Triangle,
-                        0,
-                        6,
-                        count as usize,
-                        first as usize,
-                    );
+                if count > 0 {
+                    self.bind_resources(
+                        bake_pipe,
+                        MetalBindProfile::Quad,
+                        [
+                            (side as f32).to_bits(),
+                            (side as f32).to_bits(),
+                            (-1.0f32).to_bits(),
+                            0,
+                        ],
+                        None,
+                    )?;
+                    let enc = self
+                        .encoder
+                        .as_deref()
+                        .ok_or(FfiError::Backend("null Metal render encoder"))?;
+                    // SAFETY: `count` glyph quad instances starting at `first` were uploaded into staging.
+                    unsafe {
+                        enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::Triangle,
+                            0,
+                            6,
+                            count as usize,
+                            first as usize,
+                        );
+                    }
                 }
                 self.end_current_encoder()?;
             }
@@ -1645,14 +1904,11 @@ pub(crate) mod device {
             };
             let target = self.ctx.target.clone();
             self.open_target_pass(target, [desc.width, desc.height], desc.clear_color, true)?;
-            if let Some(enc) = self.encoder.as_deref() {
-                enc.setScissorRect(self.scissor);
-            }
             self.in_pass = true;
             self.bound = false;
             self.cur_pipe = None;
             self.multiply_pass2 = None;
-            self.origin = [0; 2];
+            self.origin = LayerOrigin::ZERO;
             Ok(())
         }
 
@@ -1662,10 +1918,13 @@ pub(crate) mod device {
                 .get(pipeline.0 as usize)
                 .ok_or(FfiError::UnknownPipeline(pipeline))?
                 .clone();
-            let push = self.quad_push();
-            self.bind_quad_resources(&pso, push)?;
-            self.active_pipe = Some(pso.clone());
-            self.cur_pipe = Some(pso);
+            self.active_pipe = Some(pso);
+            self.active_profile = if pipeline.0 == 0 {
+                MetalBindProfile::Quad
+            } else {
+                MetalBindProfile::CustomShader
+            };
+            self.cur_pipe = None;
             self.multiply_pass2 = None;
             self.bound = true;
             Ok(())
@@ -1691,11 +1950,11 @@ pub(crate) mod device {
                 height: rect.height as usize,
             };
             self.scissor = r;
-            let enc = self
-                .encoder
-                .as_deref()
-                .ok_or(FfiError::Backend("null Metal render encoder"))?;
-            enc.setScissorRect(r);
+            if let Some(enc) = self.encoder.as_deref()
+                && self.enc_cache.needs_scissor([r.x, r.y, r.width, r.height])
+            {
+                enc.setScissorRect(r);
+            }
             Ok(())
         }
 
@@ -1806,14 +2065,28 @@ pub(crate) mod device {
                 .as_ref()
                 .ok_or(FfiError::NoPipelineBound)?
                 .clone();
-            let needs_rebind = self
-                .cur_pipe
-                .as_deref()
-                .is_none_or(|cur| !core::ptr::eq(cur, &*active));
+            if draw.vertex_count == 0 || draw.instance_count == 0 {
+                return Ok(());
+            }
+            let needs_rebind = self.encoder.is_none()
+                || self
+                    .cur_pipe
+                    .as_deref()
+                    .is_none_or(|cur| !core::ptr::eq(cur, &*active));
             if needs_rebind {
                 let push = self.quad_push();
-                self.bind_quad_resources(&active, push)?;
+                self.bind_resources(&active, self.active_profile, push, None)?;
                 self.cur_pipe = Some(active.clone());
+            } else if let Some(enc) = self.encoder.as_deref() {
+                let sc = [
+                    self.scissor.x,
+                    self.scissor.y,
+                    self.scissor.width,
+                    self.scissor.height,
+                ];
+                if self.enc_cache.needs_scissor(sc) {
+                    enc.setScissorRect(self.scissor);
+                }
             }
             let enc = self
                 .encoder
@@ -1873,13 +2146,27 @@ pub(crate) mod device {
                 .ok_or(FfiError::Backend("Metal stroke pipeline missing"))?;
             let [pw, ph] = self.pass_extent;
             if !stroke.union {
+                if stroke.segs == 0 {
+                    return Ok(());
+                }
                 let push = [
                     (pw as f32).to_bits(),
                     (ph as f32).to_bits(),
                     stroke.target,
                     if stroke.batch { 3 } else { 0 },
+                    self.origin.x,
+                    self.origin.y,
+                    0,
+                    0,
                 ];
-                self.bind_quad_resources(stroke_direct, push)?;
+                self.bind_resources(
+                    stroke_direct,
+                    MetalBindProfile::Stroke {
+                        grad: self.ctx.has_stroke_grad,
+                    },
+                    push,
+                    None,
+                )?;
                 self.cur_pipe = Some(stroke_direct.retain());
                 let enc = self
                     .encoder
@@ -1897,39 +2184,50 @@ pub(crate) mod device {
                 }
                 return Ok(());
             }
-            let [x0, y0, x1, y1] = stroke.window;
+            let scratch_extent = if self.ctx.blur_scratch.is_some() {
+                self.ctx.blur_extent
+            } else {
+                [0; 2]
+            };
+            let win = validate_stroke_window(stroke.window, self.root_extent(), scratch_extent)?;
             let Some(blur_scratch) = self.ctx.blur_scratch else {
                 return Err(FfiError::InvalidDimensions {
-                    width: x1.saturating_sub(x0),
-                    height: y1.saturating_sub(y0),
+                    width: win.width,
+                    height: win.height,
                 });
             };
-            if x0 >= x1 || y0 >= y1 || x1 > pw || y1 > ph {
-                return Err(FfiError::InvalidDimensions {
-                    width: x1.saturating_sub(x0),
-                    height: y1.saturating_sub(y0),
-                });
+            if stroke.segs == 0 {
+                return Ok(());
             }
             let stroke_cov = self
                 .ctx
                 .stroke_cov
                 .ok_or(FfiError::Backend("Metal stroke coverage pipeline missing"))?;
-            let (ww, wh) = (x1 - x0, y1 - y0);
+            let (ww, wh) = (win.width, win.height);
+            let saved_scissor = self.scissor;
             self.end_current_encoder()?;
             // Pass 1: MAX-blend coverage into scratch (cleared to 0).
             self.open_target_pass(blur_scratch.retain(), [ww, wh], Some([0.0; 4]), false)?;
-            let sc = MetalScissorRect {
+            self.scissor = MetalScissorRect {
                 x: 0,
                 y: 0,
                 width: ww as usize,
                 height: wh as usize,
             };
-            if let Some(enc) = self.encoder.as_deref() {
-                enc.setScissorRect(sc);
-            }
-            self.bind_quad_resources(
+            self.bind_resources(
                 stroke_cov,
-                [(ww as f32).to_bits(), (wh as f32).to_bits(), stroke.prim, 1],
+                MetalBindProfile::Stroke { grad: false },
+                [
+                    (ww as f32).to_bits(),
+                    (wh as f32).to_bits(),
+                    stroke.prim,
+                    1,
+                    0,
+                    0,
+                    win.origin.x,
+                    win.origin.y,
+                ],
+                None,
             )?;
             let enc = self
                 .encoder
@@ -1947,23 +2245,33 @@ pub(crate) mod device {
             }
             self.end_current_encoder()?;
             // Pass 2: composite scratch coverage into target (load existing).
+            self.scissor = saved_scissor;
             let target = self.ctx.target.clone();
             self.open_target_pass(target, [pw, ph], None, true)?;
-            if let Some(enc) = self.encoder.as_deref() {
-                enc.setScissorRect(self.scissor);
-            }
-            self.bind_quad_resources(
+            self.bind_resources(
                 stroke_direct,
-                [(pw as f32).to_bits(), (ph as f32).to_bits(), stroke.prim, 2],
+                MetalBindProfile::Stroke {
+                    grad: self.ctx.has_stroke_grad,
+                },
+                [
+                    (pw as f32).to_bits(),
+                    (ph as f32).to_bits(),
+                    stroke.prim,
+                    2,
+                    self.origin.x,
+                    self.origin.y,
+                    win.origin.x,
+                    win.origin.y,
+                ],
+                Some(blur_scratch),
             )?;
             self.cur_pipe = Some(stroke_direct.retain());
             let enc = self
                 .encoder
                 .as_deref()
                 .ok_or(FfiError::Backend("null Metal render encoder"))?;
-            // SAFETY: `blur_scratch` outlives the command buffer; 1 quad composited.
+            // SAFETY: `blur_scratch` was bound directly at texture slot 2 and outlives the command buffer.
             unsafe {
-                enc.setFragmentTexture_atIndex(Some(blur_scratch), 2);
                 enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                     MTLPrimitiveType::Triangle,
                     0,
@@ -1985,7 +2293,7 @@ pub(crate) mod device {
             let parent = effects::MetalSavedTarget {
                 tex: self.ctx.target.clone(),
                 pass_extent: self.pass_extent,
-                origin: self.origin,
+                origin: self.origin.as_array(),
                 scissor: self.scissor,
             };
             self.end_current_encoder()?;
@@ -2010,7 +2318,7 @@ pub(crate) mod device {
             let parent = effects::MetalSavedTarget {
                 tex: self.ctx.target.clone(),
                 pass_extent: self.pass_extent,
-                origin: self.origin,
+                origin: self.origin.as_array(),
                 scissor: self.scissor,
             };
             self.end_current_encoder()?;
@@ -2028,7 +2336,7 @@ pub(crate) mod device {
             self.ctx.target = tex.clone();
             self.ctx.target_extent = extent;
             self.pass_extent = extent;
-            self.origin = [layer.rect[0], layer.rect[1]];
+            self.origin = LayerOrigin::new(layer.rect[0], layer.rect[1]);
             self.scissor = MetalScissorRect {
                 x: 0,
                 y: 0,
@@ -2036,18 +2344,14 @@ pub(crate) mod device {
                 height: extent[1] as usize,
             };
             self.open_target_pass(tex, extent, Some([0.0; 4]), false)?;
-            if let Some(enc) = self.encoder.as_deref() {
-                enc.setScissorRect(self.scissor);
-            }
             let first = self
                 .pipelines
                 .first()
                 .ok_or(FfiError::UnknownPipeline(PipelineId(0)))?
                 .clone();
-            let push = self.quad_push();
-            self.bind_quad_resources(&first, push)?;
-            self.active_pipe = Some(first.clone());
-            self.cur_pipe = Some(first);
+            self.active_pipe = Some(first);
+            self.active_profile = MetalBindProfile::Quad;
+            self.cur_pipe = None;
             self.multiply_pass2 = None;
             self.bound = true;
             Ok(())
@@ -2092,10 +2396,13 @@ pub(crate) mod device {
             } else {
                 return Err(FfiError::Backend("shader/blend pipeline missing"));
             };
-            let push = self.quad_push();
-            self.bind_quad_resources(&pso, push)?;
-            self.active_pipe = Some(pso.clone());
-            self.cur_pipe = Some(pso);
+            self.active_pipe = Some(pso);
+            self.active_profile = if slot.is_none() {
+                MetalBindProfile::Quad
+            } else {
+                MetalBindProfile::CustomShader
+            };
+            self.cur_pipe = None;
             self.multiply_pass2 = pass2;
             self.bound = true;
             Ok(())
@@ -2127,6 +2434,39 @@ pub(crate) mod device {
         }
     }
 
+    // Keep the layer alive through submission, including early errors and an
+    // occluded nextDrawable. There may never be a subsequent steady frame.
+    struct ResizeTransaction(Retained<CAMetalLayer>);
+
+    impl ResizeTransaction {
+        fn begin(layer: &Retained<CAMetalLayer>) -> Option<Self> {
+            if !layer.respondsToSelector(sel!(setPresentsWithTransaction:)) {
+                return None;
+            }
+            layer.setPresentsWithTransaction(true);
+            Some(Self(layer.clone()))
+        }
+    }
+
+    impl Drop for ResizeTransaction {
+        fn drop(&mut self) {
+            self.0.setPresentsWithTransaction(false);
+        }
+    }
+
+    #[test]
+    fn resize_transaction_ends_even_without_another_frame() {
+        autoreleasepool(|_| {
+            let layer = CAMetalLayer::layer();
+            assert!(!layer.presentsWithTransaction());
+            {
+                let _scope = ResizeTransaction::begin(&layer).expect("transaction API");
+                assert!(layer.presentsWithTransaction());
+            }
+            assert!(!layer.presentsWithTransaction());
+        });
+    }
+
     #[derive(Debug)]
     struct MetalSurface {
         ns_view: NonNull<AnyObject>,
@@ -2134,7 +2474,7 @@ pub(crate) mod device {
         format: MTLPixelFormat,
         extent: [u32; 2],
         transparent: bool,
-        presents_with_transaction: bool,
+        last_present_mode: MetalPresentMode,
         tracker: DrawableTracker,
     }
 
@@ -2448,13 +2788,21 @@ pub(crate) mod device {
             }
         }
         #[must_use]
+        pub fn local_budget_remaining(&self) -> Option<u64> {
+            let device = &self.shared.device;
+            let limit = device.recommendedMaxWorkingSetSize();
+            (limit > 0).then(|| limit.saturating_sub(device.currentAllocatedSize() as u64))
+        }
+        #[must_use]
         pub fn adapter_pci_ids(&self) -> (u32, u32) {
             (0x106B, self.shared.registry_id as u32)
         }
         #[must_use]
         pub fn swapchain_mode_name(&self) -> &'static str {
             match self.surface.as_ref() {
-                Some(s) if s.presents_with_transaction => "CAMetalLayer/Transaction",
+                Some(s) if s.last_present_mode == MetalPresentMode::Transaction => {
+                    "CAMetalLayer/Transaction"
+                }
                 Some(_) => "CAMetalLayer/Async",
                 None => "Metal/Offscreen",
             }
@@ -2997,9 +3345,7 @@ pub(crate) mod device {
                 layer.setOpaque(!transparent);
                 layer.setMaximumDrawableCount(FRAMES_IN_FLIGHT);
                 layer.setDisplaySyncEnabled(true);
-                if layer.respondsToSelector(sel!(setAllowsNextDrawableTimeout:)) {
-                    layer.setAllowsNextDrawableTimeout(false);
-                }
+                // Keep Apple's default drawable timeout so drawable starvation cannot block indefinitely.
                 if layer.respondsToSelector(sel!(setPresentsWithTransaction:)) {
                     layer.setPresentsWithTransaction(false);
                 }
@@ -3019,7 +3365,7 @@ pub(crate) mod device {
                     format: MTLPixelFormat::BGRA8Unorm_sRGB,
                     extent: [width, height],
                     transparent,
-                    presents_with_transaction: false,
+                    last_present_mode: MetalPresentMode::Async,
                     tracker: DrawableTracker::default(),
                 });
                 self.ages.reset(4, [width, height]);
@@ -3041,11 +3387,17 @@ pub(crate) mod device {
             autoreleasepool(|_| {
                 let _ = self.finish();
                 if let Some(s) = self.surface.take() {
+                    if s.layer
+                        .respondsToSelector(sel!(setPresentsWithTransaction:))
+                    {
+                        s.layer.setPresentsWithTransaction(false);
+                    }
                     // Restore a fresh backing `CALayer` (NEVER `nil`) so `AppKitWindow::present_rgba8`
                     // continues to have a live layer after detaching Metal.
                     // SAFETY: `s.ns_view` was attached as a live `NSView` by the caller and remains valid until detach.
                     let view = unsafe { s.ns_view.as_ref() };
                     let backing = CALayer::layer();
+                    backing.setContentsScale(s.layer.contentsScale());
                     sync_layer_scale(view, &backing);
                     backing.setOpaque(!s.transparent);
                     // SAFETY: `view` is a live `NSView`; setting `backing` before `setWantsLayer:YES` follows AppKit contract.
@@ -3771,7 +4123,7 @@ pub(crate) mod device {
             let mut present_fmt = MTLPixelFormat::RGBA8Unorm_sRGB;
             let mut present_ext = viewport;
             let mut present_img_idx = 0usize;
-            let mut present_mode = MetalPresentMode::Async;
+            let mut transaction = None;
             if config.is_some() && changed {
                 if let Some(surf) = self.surface.as_mut() {
                     let extent_changed = surf.extent != viewport;
@@ -3787,22 +4139,13 @@ pub(crate) mod device {
                         surf.tracker.reset();
                         self.ages.reset(4, viewport);
                     }
-                    present_mode = resolve_present_mode(
+                    let mode = resolve_present_mode(
                         extent_changed,
                         self.live_resize,
                         view_in_live_resize(view),
                     );
-                    let want_tx = present_mode == MetalPresentMode::Transaction;
-                    if surf.presents_with_transaction != want_tx {
-                        if surf
-                            .layer
-                            .respondsToSelector(sel!(setPresentsWithTransaction:))
-                        {
-                            surf.layer.setPresentsWithTransaction(want_tx);
-                            surf.presents_with_transaction = want_tx;
-                        } else {
-                            present_mode = MetalPresentMode::Async;
-                        }
+                    if mode == MetalPresentMode::Transaction {
+                        transaction = ResizeTransaction::begin(&surf.layer);
                     }
                     if let Some(d) = surf.layer.nextDrawable() {
                         let tex = d.texture();
@@ -3939,8 +4282,10 @@ pub(crate) mod device {
                 dummy_tex: &self.dummy_tex,
                 tex_slots,
                 blur_scratch: self.blur.1.as_deref(),
+                blur_extent: self.blur.0,
                 stroke_direct: stroke_direct.as_deref(),
                 stroke_cov: stroke_cov.as_deref(),
+                has_stroke_grad,
             };
             let mut exec = MetalTypedExecutor::new(
                 &cb,
@@ -4074,17 +4419,19 @@ pub(crate) mod device {
                 }
             }
             if let Some(d) = drawable.as_deref() {
-                match present_mode {
-                    MetalPresentMode::Async => {
-                        cb.presentDrawable(ProtocolObject::from_ref(d));
-                        cb.commit();
-                    }
-                    MetalPresentMode::Transaction => {
-                        // Apple CAMetalLayer.presentsWithTransaction contract: commit, waitUntilScheduled, then present drawable.
-                        cb.commit();
-                        cb.waitUntilScheduled();
-                        d.present();
-                    }
+                let mode = if transaction.is_some() {
+                    // Apple CAMetalLayer.presentsWithTransaction contract: commit, waitUntilScheduled, then present drawable.
+                    cb.commit();
+                    cb.waitUntilScheduled();
+                    d.present();
+                    MetalPresentMode::Transaction
+                } else {
+                    cb.presentDrawable(ProtocolObject::from_ref(d));
+                    cb.commit();
+                    MetalPresentMode::Async
+                };
+                if let Some(surface) = &mut self.surface {
+                    surface.last_present_mode = mode;
                 }
             } else {
                 if config.is_some() && changed && self.surface.is_none() {
@@ -4092,6 +4439,7 @@ pub(crate) mod device {
                 }
                 cb.commit();
             }
+            drop(transaction);
             self.frames += 1;
             self.slots[k] = MetalSlot {
                 cb: Some(cb),
@@ -4247,6 +4595,12 @@ pub(crate) mod device {
             push: [f32; 8],
             load: bool,
         ) -> Result<(), FfiError> {
+            let has_rect = rects.iter().any(|&[sx, sy, sw, sh]| {
+                sw.min(w.saturating_sub(sx)) > 0 && sh.min(h.saturating_sub(sy)) > 0
+            });
+            if !has_rect {
+                return Ok(());
+            }
             let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
             // SAFETY: color attachment index 0 is always valid on `MTLRenderPassDescriptor`.
             let att0 = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
@@ -4290,17 +4644,22 @@ pub(crate) mod device {
                 enc.setFragmentTexture_atIndex(Some(&self.dummy_tex), 2);
                 enc.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
             }
+            let mut last_scissor: Option<[usize; 4]> = None;
             for &[sx, sy, sw, sh] in rects {
                 let (rw, rh) = (sw.min(w.saturating_sub(sx)), sh.min(h.saturating_sub(sy)));
                 if rw == 0 || rh == 0 {
                     continue;
                 }
-                enc.setScissorRect(MetalScissorRect {
-                    x: sx as usize,
-                    y: sy as usize,
-                    width: rw as usize,
-                    height: rh as usize,
-                });
+                let sc = [sx as usize, sy as usize, rw as usize, rh as usize];
+                if last_scissor != Some(sc) {
+                    enc.setScissorRect(MetalScissorRect {
+                        x: sc[0],
+                        y: sc[1],
+                        width: sc[2],
+                        height: sc[3],
+                    });
+                    last_scissor = Some(sc);
+                }
                 // SAFETY: fullscreen triangle draws 3 vertices.
                 unsafe {
                     enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
@@ -4696,5 +5055,32 @@ mod tests {
             "replacement device must drop once its last holder closes"
         );
         assert_eq!(reg.live_count(), 0);
+    }
+
+    #[test]
+    fn metal_bind_profile_matches_specialized_shader_slots() {
+        assert!(!MetalBindProfile::Quad.is_stroke());
+        assert_eq!(
+            MetalBindProfile::Quad.fragment_texture_slots(),
+            &[0, 1, 3, 5]
+        );
+        assert!(MetalBindProfile::Quad.uses_fragment_sampler());
+
+        assert!(!MetalBindProfile::CustomShader.is_stroke());
+        assert_eq!(
+            MetalBindProfile::CustomShader.fragment_texture_slots(),
+            &[0, 1, 2, 3, 4, 5]
+        );
+        assert!(MetalBindProfile::CustomShader.uses_fragment_sampler());
+
+        let stroke_flat = MetalBindProfile::Stroke { grad: false };
+        assert!(stroke_flat.is_stroke());
+        assert_eq!(stroke_flat.fragment_texture_slots(), &[2]);
+        assert!(!stroke_flat.uses_fragment_sampler());
+
+        let stroke_grad = MetalBindProfile::Stroke { grad: true };
+        assert!(stroke_grad.is_stroke());
+        assert_eq!(stroke_grad.fragment_texture_slots(), &[1, 2]);
+        assert!(stroke_grad.uses_fragment_sampler());
     }
 }

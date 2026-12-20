@@ -24,9 +24,10 @@ pub use compute::{
 };
 pub use effects::{GpuBackdrop, GpuEffectOp, GpuFrameEffects, GpuLayer, intersect_parent_area};
 pub use ffi::{
-    CommandStream as FfiCommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor,
-    GpuCommand as FfiGpuCommand, GpuFrame, GpuShader, GpuSubmitError, NativeSurface, PipelineId,
-    PresentAges, PresentConfig, RenderPassDesc, ScissorRect, SurfaceId, dispatch_stream,
+    CommandStream as FfiCommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError,
+    FfiExecutor, GpuCommand as FfiGpuCommand, GpuFrame, GpuShader, GpuSubmitError, LayerOrigin,
+    NativeSurface, PassPx, PipelineId, PresentAges, PresentConfig, RenderPassDesc, RootPx,
+    ScissorRect, SurfaceId, ValidatedStrokeWindow, dispatch_stream, validate_stroke_window,
 };
 pub use morf_core::FrameDamage;
 pub use morf_gpu::{BlendMode, ColorRampAtlas, ColorStop, GpuClip, GpuPrimitive, GpuStyle, PrimitiveKind};
