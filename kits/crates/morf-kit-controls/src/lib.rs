@@ -13,7 +13,8 @@ pub use button::{
     toggle,
 };
 pub use knob::{
-    DialGlyph, Knob, KnobBody, KnobFace, KnobStyle, Pointer, dial_capsule, knob, knob_face,
+    DialGlyph, Knob, KnobBody, KnobFace, KnobStyle, MAX_TICKS, Pointer, dial_capsule, knob,
+    knob_face,
 };
 pub use morf_kit::{Dial, DialStyle, dial};
 pub use morf_kit::{ModReach, ModSpan, Polarity, Tokens, Tone, Value};

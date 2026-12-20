@@ -4,13 +4,13 @@
 //!   mirror symmetry, Obsidian hollow center background check, and modulation arc/bar pixel checks.
 
 use morf::geometry::Point;
-use morf::prelude::{Align, Key, Len, Vec2, block, col, row};
+use morf::prelude::{Align, Color, Key, Len, Vec2, block, col, row};
 use morf_kit::paint::on_sweep;
 use morf_kit::testing::{Bench, Call, Recorder, centre, pixel};
-use morf_kit::{Family, Polarity, Tokens, Tone};
+use morf_kit::{Family, ModReach, Polarity, Tokens, Tone};
 use morf_kit_controls::{
-    KnobBody, KnobStyle, SliderStyle, Variant, button, fader, fader_meter, knob, pan_wedges,
-    segmented, slider, stepped, toggle, wedge,
+    KnobBody, KnobStyle, MAX_TICKS, SliderStyle, Variant, button, fader, fader_meter, knob,
+    knob_face, pan_wedges, segmented, slider, stepped, toggle, wedge,
 };
 
 fn near(a: [u8; 4], b: [u8; 4], tol: u8) -> bool {
@@ -227,8 +227,14 @@ fn three_family_knobs_polarity_symmetry_modulation_and_obsidian_hollow_center() 
             "{family:?}: bipolar symmetry failed: pos@0.75={bi_pos_right:?} vs neg@0.25={bi_neg_left:?}"
         );
 
-        // Modulation arc at fraction 0.65 (inside [0.4, 0.75]) shows mod_tone, not track.
-        let mod_p = on_sweep(c, rad * style.ring, 0.65);
+        // Modulation paints its distinct tone: on the outer rim lane when `mod_lane > 0`
+        // (Obsidian), or over the value arc otherwise.
+        let mod_r = if style.mod_lane > 0.0 {
+            rad - t.stroke.hairline * 0.5
+        } else {
+            rad * style.ring
+        };
+        let mod_p = on_sweep(c, mod_r, 0.65);
         let mod_got = pixel(&mod_px, mod_p.x * 2.0, mod_p.y * 2.0);
         let mod_want = t.tone(t.chrome.mod_tone).to_srgb_rgba8();
         assert!(
@@ -244,13 +250,15 @@ fn three_family_knobs_polarity_symmetry_modulation_and_obsidian_hollow_center() 
                 near(center_got, canvas_want, 4),
                 "Obsidian knob center must be hollow canvas {canvas_want:?}, got {center_got:?}"
             );
-            // Matte slate donut ring at r = 0.42*rad (opposite the pointer) is Raised!
+            // Matte slate donut ring at r = 0.42*rad (opposite the pointer) matches style.face!
             let donut_p = on_sweep(c, rad * 0.42, 0.2);
             let donut_got = pixel(&uni_px, donut_p.x * 2.0, donut_p.y * 2.0);
-            let raised_want = t.tone(Tone::Raised).to_srgb_rgba8();
+            let face_want = t
+                .tone(style.face.expect("Obsidian donut specifies a face tone"))
+                .to_srgb_rgba8();
             assert!(
-                near(donut_got, raised_want, 8),
-                "Obsidian donut ring must be Raised {raised_want:?}, got {donut_got:?}"
+                near(donut_got, face_want, 8),
+                "Obsidian donut ring must match style.face {face_want:?}, got {donut_got:?}"
             );
         } else {
             // Studio & Graphite have solid raised caps (center is NOT canvas).
@@ -513,14 +521,15 @@ fn filled_segmented_cells_share_the_width() {
 }
 
 /// Independent pixel & geometry oracle for Obsidian knob fidelity:
-/// - Zero white handle/notch pixels across the hollow donut ring at the value angle.
-/// - Arc-to-donut gap strictly tighter than the legacy 0.26 R value.
+/// - An accent (never white Ink) pointer crosses the hollow donut ring at the value angle.
+/// - The value arc's inner edge meets the donut's outer edge: no dark gap.
 #[test]
-fn obsidian_knob_has_no_handle_and_tight_arc_to_donut_gap() {
+fn obsidian_knob_has_accent_pointer_and_arc_touching_donut() {
     let style = KnobStyle::obsidian();
+    let pointer = style.pointer.expect("Obsidian knob draws a pointer");
     assert!(
-        style.pointer.is_none(),
-        "Obsidian knob must not have a pointer/handle"
+        pointer.tone.is_none(),
+        "Obsidian pointer wears the arc tone"
     );
     let KnobBody::Donut {
         ring: d_ring,
@@ -533,8 +542,8 @@ fn obsidian_knob_has_no_handle_and_tight_arc_to_donut_gap() {
     let arc_inner = style.ring - style.width * 0.5;
     let gap = arc_inner - donut_outer;
     assert!(
-        gap > 0.04 && gap < 0.16,
-        "Obsidian arc-to-donut gap {gap:.3} R must be tight (< 0.16, old was 0.26) and > 0.04"
+        gap.abs() < 1e-3,
+        "Obsidian arc must touch the donut, gap {gap:.3} R"
     );
 
     let mut t = Tokens::obsidian();
@@ -558,33 +567,30 @@ fn obsidian_knob_has_no_handle_and_tight_arc_to_donut_gap() {
     let px = b.render(2.0);
     let c = Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
     let rad = r.w.min(r.h) / 2.0;
-    let raised = t.tone(Tone::Raised).to_srgb_rgba8();
+    let accent = t.tone(Tone::Accent).to_srgb_rgba8();
     let ink = t.tone(Tone::Ink).to_srgb_rgba8();
     let canvas = t.tone(Tone::Canvas).to_srgb_rgba8();
 
-    // Walk along the value angle (0.72) across the donut interior [0.40 R..0.60 R]:
-    // every sample must be matte slate Raised, never bright white Ink handle pixels.
-    for step in 0..=8 {
-        let frac = 0.40 + 0.20 * (step as f32 / 8.0);
-        let p = on_sweep(c, rad * frac, 0.72);
-        let got = pixel(&px, p.x * 2.0, p.y * 2.0);
-        assert!(
-            near(got, raised, 10),
-            "Ghost donut at {frac:.2} R along value ray should be matte Raised {raised:?}, got {got:?}"
-        );
-        assert!(
-            !near(got, ink, 40),
-            "Ghost donut must not draw white handle pixels ({ink:?}), got {got:?}"
-        );
-    }
-
-    // Midpoint of the shrunk gap must show unobstructed Canvas background.
-    let gap_mid = (donut_outer + arc_inner) * 0.5;
-    let gp = on_sweep(c, rad * gap_mid, 0.72);
-    let gap_got = pixel(&px, gp.x * 2.0, gp.y * 2.0);
+    // Walk along the value angle (0.72) across the donut interior: the pointer is the
+    // arc's accent, never a white Ink handle.
+    let mid = (pointer.from + pointer.to) * 0.5;
+    let p = on_sweep(c, rad * mid, 0.72);
+    let got = pixel(&px, p.x * 2.0, p.y * 2.0);
     assert!(
-        near(gap_got, canvas, 12),
-        "Ghost gap midpoint at {gap_mid:.2} R should be Canvas {canvas:?}, got {gap_got:?}"
+        near(got, accent, 40),
+        "Obsidian pointer at {mid:.2} R should be the accent {accent:?}, got {got:?}"
+    );
+    assert!(
+        !near(got, ink, 40),
+        "no white handle ({ink:?}), got {got:?}"
+    );
+
+    // Where the arc meets the donut (past the value, on the bare track) is never the canvas.
+    let seam = on_sweep(c, rad * donut_outer, 0.95);
+    let seam_got = pixel(&px, seam.x * 2.0, seam.y * 2.0);
+    assert!(
+        !near(seam_got, canvas, 6),
+        "the arc-donut seam must not show the Canvas {canvas:?}, got {seam_got:?}"
     );
 }
 
@@ -973,16 +979,302 @@ fn obsidian_knob_face_hollow_hover_and_mod_reach_oracles() {
         "hover arc must expand outward to 0.91R: {hot_outer:?}"
     );
 
-    // 3. ModReach paints distinct yellow modulation pixels past 0.65 (at 0.80 on the 270° sweep).
-    let a = std::f32::consts::PI * (0.75 + 1.5 * 0.80);
-    let mx = (r_idle.x + r_idle.w * 0.5 + rad * 0.80 * a.cos()) * 2.0;
-    let my = (r_idle.y + r_idle.h * 0.5 + rad * 0.80 * a.sin()) * 2.0;
-    let mod_px = pixel(&px_mod, mx, my);
-    let idle_px = pixel(&px_idle, mx, my);
+    // 3. ModReach paints a warm yellow band on the rim, outside the value arc, over the live
+    //    span (0.80 on the 270° sweep lies between the value 0.65 and the live 0.88).
+    let at = |px: &morf::prelude::Pixmap, t_: f32, r: f32| {
+        let a = std::f32::consts::PI * (0.75 + 1.5 * t_);
+        let x = (r_idle.x + r_idle.w * 0.5 + rad * r * a.cos()) * 2.0;
+        let y = (r_idle.y + r_idle.h * 0.5 + rad * r * a.sin()) * 2.0;
+        pixel(px, x, y)
+    };
+    let style = KnobStyle::obsidian();
+    let rim = (rad - t.stroke.hairline * 0.5) / rad;
+    let (mod_px, idle_px) = (at(&px_mod, 0.80, rim), at(&px_idle, 0.80, rim));
     assert!(
         !near(mod_px, idle_px, 40) && mod_px[0] > 140 && mod_px[1] > 130,
-        "Obsidian mod_reach must paint warm yellow arc at 0.70: got {mod_px:?} vs idle {idle_px:?}"
+        "Obsidian mod_reach must paint a warm yellow rim band: got {mod_px:?} vs idle {idle_px:?}"
     );
+    // The lane never covers the arc or track: inside the arc's band, both the active value
+    // (0.40) and the bare track under the reach (0.80) match the unmodulated knob.
+    let mid = style.ring;
+    for t_ in [0.40, 0.80] {
+        let (m, i) = (at(&px_mod, t_, mid), at(&px_idle, t_, mid));
+        assert!(
+            near(m, i, 6),
+            "mod lane must not cover the arc at {t_}: {m:?} vs idle {i:?}"
+        );
+    }
+}
+
+#[test]
+fn knob_face_cap_shadow_darkens_below_donut_and_disables_at_zero() {
+    let t = Tokens::obsidian();
+    let bg = Color::from_hex(0x606878);
+    let render = |cap_shadow: f32| {
+        let style = KnobStyle {
+            cap_shadow,
+            ..KnobStyle::obsidian()
+        };
+        let mut b = Bench::new((140.0, 140.0));
+        let mut build = |_: &mut morf::Ui| {
+            row([knob_face(&t, 0.25).style(style).size(100.0).el().id("kf")])
+                .pad(20.0)
+                .w(Len::Fill)
+                .h(Len::Fill)
+                .fill(bg)
+        };
+        b.frame(Default::default(), &mut build);
+        (b.rect("kf"), b.render(2.0))
+    };
+
+    let (r, px_none) = render(0.0);
+    let (_, px_shadow) = render(0.14);
+    let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let rad = r.w.min(r.h) * 0.5;
+    // Sample directly beneath the donut in the open 90° bottom gap (outside the 270° track),
+    // where the downward-right shadow projects over the background.
+    let sample_x = (c.x + rad * 0.04) * 2.0;
+    let sample_y = (c.y + rad * 0.72) * 2.0;
+    let lit = pixel(&px_none, sample_x, sample_y);
+    let shaded = pixel(&px_shadow, sample_x, sample_y);
+    let bg_u8 = bg.to_srgb_rgba8();
+    assert!(
+        near(lit, bg_u8, 4),
+        "cap_shadow = 0.0 must leave background clean {bg_u8:?}, got {lit:?}"
+    );
+    let lit_sum: u16 = u16::from(lit[0]) + u16::from(lit[1]) + u16::from(lit[2]);
+    let sh_sum: u16 = u16::from(shaded[0]) + u16::from(shaded[1]) + u16::from(shaded[2]);
+    assert!(
+        sh_sum + 25 < lit_sum,
+        "cap_shadow > 0.0 must darken below the donut: lit={lit:?} vs shaded={shaded:?}"
+    );
+}
+
+#[test]
+fn knob_face_ticks_render_rest_active_and_suppress_above_max_ticks() {
+    let t = Tokens::obsidian();
+    let ring = Color::from_hex(0x9096A4);
+    let style = KnobStyle {
+        cap_shadow: 0.0,
+        pointer: None,
+        ..KnobStyle::obsidian()
+    };
+    let render = |ticks: Option<(&[f32], bool)>| {
+        let mut b = Bench::new((140.0, 140.0));
+        let mut build = |_: &mut morf::Ui| {
+            let mut k = knob_face(&t, 0.20)
+                .style(style)
+                .ring_color(ring)
+                .size(100.0);
+            if let Some((at, active)) = ticks {
+                k = k.ticks(at, active);
+            }
+            row([k.el().id("kf")])
+                .pad(20.0)
+                .w(Len::Fill)
+                .h(Len::Fill)
+                .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Default::default(), &mut build);
+        (b.rect("kf"), b.render(2.0))
+    };
+
+    let marks = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let too_many: Vec<f32> = (0..=MAX_TICKS)
+        .map(|i| i as f32 / MAX_TICKS as f32)
+        .collect();
+    let (r, px_plain) = render(None);
+    let (_, px_rest) = render(Some((&marks, false)));
+    let (_, px_active) = render(Some((&marks, true)));
+    let (_, px_dense) = render(Some((&too_many, true)));
+
+    let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let rad = r.w.min(r.h) * 0.5;
+    // Tick at 0.5 (12 o'clock) crosses r = 0.52 * rad on the donut ring.
+    let p = on_sweep(c, rad * 0.52, 0.5);
+    let plain = pixel(&px_plain, p.x * 2.0, p.y * 2.0);
+    let rest = pixel(&px_rest, p.x * 2.0, p.y * 2.0);
+    let active = pixel(&px_active, p.x * 2.0, p.y * 2.0);
+    let dense = pixel(&px_dense, p.x * 2.0, p.y * 2.0);
+
+    assert!(
+        near(plain, ring.to_srgb_rgba8(), 6),
+        "plain donut ring must match ring_color {:?}, got {plain:?}",
+        ring.to_srgb_rgba8()
+    );
+    assert!(
+        !near(rest, plain, 10),
+        "resting tick notch must visibly contrast against ring {plain:?}, got {rest:?}"
+    );
+    assert!(
+        !near(active, rest, 20) && !near(active, plain, 20),
+        "active tick notch must draw brighter accent core than rest: active={active:?}, rest={rest:?}, plain={plain:?}"
+    );
+    assert_eq!(
+        dense, plain,
+        "more than MAX_TICKS ({MAX_TICKS}) ticks must draw none"
+    );
+}
+
+#[test]
+fn knob_face_ring_color_overrides_donut_body_color() {
+    let t = Tokens::obsidian();
+    let custom = Color::from_hex(0xD85090);
+    let style = KnobStyle {
+        cap_shadow: 0.0,
+        ..KnobStyle::obsidian()
+    };
+    let mut b = Bench::new((140.0, 140.0));
+    let mut build = |_: &mut morf::Ui| {
+        row([knob_face(&t, 0.75)
+            .style(style)
+            .ring_color(custom)
+            .size(100.0)
+            .el()
+            .id("kf")])
+        .pad(20.0)
+        .w(Len::Fill)
+        .h(Len::Fill)
+        .fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    let r = b.rect("kf");
+    let px = b.render(2.0);
+    let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let rad = r.w.min(r.h) * 0.5;
+    let sample = on_sweep(c, rad * 0.50, 0.25);
+    let got = pixel(&px, sample.x * 2.0, sample.y * 2.0);
+    let want = custom.to_srgb_rgba8();
+    assert!(
+        near(got, want, 6),
+        "ring_color must paint the donut in {want:?}, got {got:?}"
+    );
+    let center = pixel(&px, c.x * 2.0, c.y * 2.0);
+    let bg = t.tone(Tone::Canvas).to_srgb_rgba8();
+    assert!(
+        near(center, bg, 4),
+        "ring_color must keep the donut center hollow {bg:?}, got {center:?}"
+    );
+}
+
+#[test]
+fn knob_face_mod_reach_with_color_overrides_mod_tone_on_lane_and_arc() {
+    let custom = Color::from_hex(0x20E0B8);
+    let want = custom.to_srgb_rgba8();
+
+    // 1. Rim lane (`mod_lane > 0.0`, Obsidian).
+    let t_ob = Tokens::obsidian();
+    let mut b = Bench::new((140.0, 140.0));
+    let mut build = |_: &mut morf::Ui| {
+        row([knob_face(&t_ob, 0.45)
+            .mod_reach(
+                ModReach::new(0.45, 0.90)
+                    .with_live(Some(0.85))
+                    .with_color(custom),
+            )
+            .size(100.0)
+            .el()
+            .id("kf")])
+        .pad(20.0)
+        .w(Len::Fill)
+        .h(Len::Fill)
+        .fill(t_ob.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    let r = b.rect("kf");
+    let px = b.render(2.0);
+    let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let rad = r.w.min(r.h) * 0.5;
+    let rim_p = on_sweep(c, rad - t_ob.stroke.hairline * 0.5, 0.72);
+    let rim_got = pixel(&px, rim_p.x * 2.0, rim_p.y * 2.0);
+    assert!(
+        near(rim_got, want, 45),
+        "ModReach::with_color must tint the rim mod_lane to {want:?}, got {rim_got:?}"
+    );
+
+    // 2. On-arc modulation (`mod_lane == 0.0`, Studio).
+    let t_st = Tokens::studio();
+    let mut b_st = Bench::new((140.0, 140.0));
+    let mut build_st = |_: &mut morf::Ui| {
+        row([knob_face(&t_st, 0.45)
+            .mod_reach(
+                ModReach::new(0.45, 0.90)
+                    .with_live(Some(0.85))
+                    .with_color(custom),
+            )
+            .size(100.0)
+            .el()
+            .id("kf")])
+        .pad(20.0)
+        .w(Len::Fill)
+        .h(Len::Fill)
+        .fill(t_st.tone(Tone::Canvas))
+    };
+    b_st.frame(Default::default(), &mut build_st);
+    let r_st = b_st.rect("kf");
+    let px_st = b_st.render(2.0);
+    let c_st = Point::new(r_st.x + r_st.w * 0.5, r_st.y + r_st.h * 0.5);
+    let rad_st = r_st.w.min(r_st.h) * 0.5;
+    let arc_p = on_sweep(c_st, rad_st * KnobStyle::studio().ring, 0.72);
+    let arc_got = pixel(&px_st, arc_p.x * 2.0, arc_p.y * 2.0);
+    assert!(
+        near(arc_got, want, 25),
+        "ModReach::with_color must tint on-arc modulation to {want:?}, got {arc_got:?}"
+    );
+
+    // 3. Empty ModReach (zero span, no live) does not clamp hover arc growth on mod_lane knobs.
+    let render_hover = |reach: Option<ModReach>| {
+        let mut b_h = Bench::new((120.0, 120.0));
+        let mut build_h = |_: &mut morf::Ui| {
+            let mut k = knob_face(&t_ob, 0.65).hover(1.0).size(80.0);
+            if let Some(m) = reach {
+                k = k.mod_reach(m);
+            }
+            row([k.el().id("kf")])
+                .pad(20.0)
+                .w(Len::Fill)
+                .h(Len::Fill)
+                .fill(t_ob.tone(Tone::Canvas))
+        };
+        b_h.frame(Default::default(), &mut build_h);
+        (b_h.rect("kf"), b_h.render(2.0))
+    };
+    let (rh, px_no_reach) = render_hover(None);
+    let (_, px_empty_reach) = render_hover(Some(ModReach::new(0.65, 0.65)));
+    let ch = Point::new(rh.x + rh.w * 0.5, rh.y + rh.h * 0.5);
+    let rad_h = rh.w.min(rh.h) * 0.5;
+    let outer_p = on_sweep(ch, rad_h * 0.91, 0.5);
+    assert_eq!(
+        pixel(&px_empty_reach, outer_p.x * 2.0, outer_p.y * 2.0),
+        pixel(&px_no_reach, outer_p.x * 2.0, outer_p.y * 2.0),
+        "empty ModReach must not clamp hover arc growth on a mod_lane knob"
+    );
+}
+
+#[test]
+fn non_obsidian_default_knob_styles_keep_zero_cap_shadow_and_mod_lane() {
+    for style in [
+        KnobStyle::default(),
+        KnobStyle::studio(),
+        KnobStyle::graphite(),
+        KnobStyle::clean(),
+        KnobStyle::hollow_ring(),
+    ] {
+        assert_eq!(
+            style.cap_shadow, 0.0,
+            "{style:?} cap_shadow must default to 0.0"
+        );
+        assert_eq!(
+            style.mod_lane, 0.0,
+            "{style:?} mod_lane must default to 0.0"
+        );
+    }
+    let ob = KnobStyle::obsidian();
+    assert!(
+        ob.cap_shadow > 0.0,
+        "Obsidian enables soft donut cap_shadow"
+    );
+    assert!(ob.mod_lane > 0.0, "Obsidian enables rim mod_lane");
 }
 
 #[test]

@@ -77,6 +77,12 @@ pub struct KnobStyle {
     pub pointer: Option<Pointer>,
     /// Name and value text under the face.
     pub captions: bool,
+    /// Soft drop shadow (down, slightly right) cast by a [`KnobBody::Donut`] cap, as its reach in
+    /// shares of the radius. `0.0` casts none.
+    pub cap_shadow: f32,
+    /// Modulation drawn as a thin hairline lane this far (share of the radius) outside the active
+    /// arc's outer edge, instead of over the arc. `0.0` paints modulation on the arc.
+    pub mod_lane: f32,
 }
 
 impl KnobStyle {
@@ -98,6 +104,8 @@ impl KnobStyle {
             face: Some(Tone::Raised),
             pointer: None,
             captions: true,
+            cap_shadow: 0.0,
+            mod_lane: 0.0,
         }
     }
 
@@ -126,15 +134,17 @@ impl KnobStyle {
         }
     }
 
-    /// **Obsidian** knob: pointerless hollow inner slate donut ring (`0.37..0.63 R`)
-    /// with unobstructed canvas center, tight `0.10 R` concentric gap, and separated outer conic-gradient
-    /// arc (`0.73..0.87 R`) thickening outward to `0.94 R` on hover.
+    /// **Obsidian** knob: hollow inner donut ring (`0.37..0.63 R`, one tone lighter than `Raised`)
+    /// with unobstructed canvas center and an accent pointer across it, an outer conic-gradient
+    /// arc (`0.63..0.87 R`) touching the donut and thickening outward to `0.94 R` on hover, a soft
+    /// cap shadow, and modulation as a hairline lane outside the arc.
     #[must_use]
     pub const fn obsidian() -> Self {
         Self {
-            ring: 0.80,
-            width: 0.14,
-            hover_width: 0.21,
+            // Inner edge `0.63 R` meets the donut's outer edge: no dark gap.
+            ring: 0.75,
+            width: 0.24,
+            hover_width: 0.31,
             inset: 0.0,
             round: false,
             body: KnobBody::Donut {
@@ -143,8 +153,16 @@ impl KnobStyle {
             },
             gradient: true,
             track: Tone::Well,
-            face: Some(Tone::Raised),
-            pointer: None,
+            face: Some(Tone::Hairline),
+            pointer: Some(Pointer {
+                from: 0.37,
+                to: 0.63,
+                width: 0.09,
+                dot: 0.0,
+                tone: None,
+            }),
+            cap_shadow: 0.12,
+            mod_lane: 0.05,
             ..Self::studio()
         }
     }
@@ -182,6 +200,8 @@ impl KnobStyle {
             face: None,
             pointer: None,
             captions: false,
+            cap_shadow: 0.0,
+            mod_lane: 0.0,
         }
     }
 
@@ -201,12 +221,16 @@ impl KnobStyle {
             face: _,
             pointer,
             captions: _,
+            cap_shadow,
+            mod_lane,
         } = self;
         let k = k
             .f32(ring)
             .f32(width)
             .f32(hover_width)
             .f32(inset)
+            .f32(cap_shadow)
+            .f32(mod_lane)
             .bool(round)
             .bool(gradient);
         let k = match body {
@@ -382,10 +406,12 @@ impl Knob<'_> {
             hover: self.hover,
             press: self.press,
             focus: false,
+            ticks: Ticks::NONE,
+            ring: None,
         };
         let pal = resolve_face(t, &args);
         let fkey = face_key(t, &args, &pal);
-        let ring = face(t, args, pal, fkey)
+        let ring = face(t, &args, &pal, fkey)
             .size(face_px, face_px)
             .fixed()
             .pass_through();
@@ -451,6 +477,8 @@ pub fn knob_face(t: &Tokens, norm: f32) -> KnobFace<'_> {
             hover: 0.0,
             press: 0.0,
             focus: false,
+            ticks: Ticks::NONE,
+            ring: None,
         },
         size: None,
         fill: false,
@@ -507,6 +535,20 @@ impl KnobFace<'_> {
         self.args.mod_reach = Some(reach);
         self
     }
+    /// Tick marks at the normalized snap positions `at` on a [`KnobBody::Donut`] ring: faint at
+    /// rest, brighter while `active` (snapping live). More than [`MAX_TICKS`] draws none.
+    #[must_use]
+    pub fn ticks(mut self, at: &[f32], active: bool) -> Self {
+        self.args.ticks = Ticks::new(at, active);
+        self
+    }
+    /// Paints the body (the [`KnobBody::Donut`] ring, or the cap) in `c` instead of the style's
+    /// `face` tone, for a design crate whose ring colour is not one of the kit's tones.
+    #[must_use]
+    pub fn ring_color(mut self, c: Color) -> Self {
+        self.args.ring = Some(c);
+        self
+    }
     #[must_use]
     pub fn glyph(mut self, g: DialGlyph) -> Self {
         self.args.glyph = Some(g);
@@ -532,7 +574,7 @@ impl IntoEl for KnobFace<'_> {
     fn into_el(self) -> El {
         let pal = resolve_face(self.t, &self.args);
         let key = face_key(self.t, &self.args, &pal);
-        let el = face(self.t, self.args, pal, key);
+        let el = face(self.t, &self.args, &pal, key);
         if self.fill {
             el.w(Len::Pct(100.0)).h(Len::Pct(100.0))
         } else {
@@ -553,8 +595,52 @@ struct FaceArgs {
     hover: f32,
     press: f32,
     focus: bool,
+    ticks: Ticks,
+    /// Body colour override (see [`KnobFace::ring_color`]).
+    ring: Option<Color>,
 }
 
+/// The most snap ticks a face draws; a denser grid draws none.
+pub const MAX_TICKS: usize = 48;
+
+/// Snap-increment tick marks on a [`KnobBody::Donut`] ring, at normalized positions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Ticks {
+    at: [f32; MAX_TICKS],
+    len: u8,
+    /// Snapping is live (the snap modifier is held on this knob): ticks draw brighter.
+    active: bool,
+}
+
+impl Ticks {
+    const NONE: Self = Self {
+        at: [0.0; MAX_TICKS],
+        len: 0,
+        active: false,
+    };
+
+    fn new(at: &[f32], active: bool) -> Self {
+        if at.len() > MAX_TICKS {
+            return Self::NONE;
+        }
+        let Ok(len) = u8::try_from(at.len()) else {
+            return Self::NONE;
+        };
+        let mut t = Self {
+            len,
+            active,
+            ..Self::NONE
+        };
+        t.at[..at.len()].copy_from_slice(at);
+        t
+    }
+
+    fn as_slice(&self) -> &[f32] {
+        &self.at[..usize::from(self.len)]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct FacePalette {
     track: Color,
     face: Option<Color>,
@@ -566,6 +652,14 @@ struct FacePalette {
     mark: Option<Color>,
     detent: Option<Color>,
     mod_c: Option<Color>,
+    /// Resolved radial tick appearance on a [`KnobBody::Donut`] ring.
+    notch: Option<Notch>,
+}
+
+/// Resolved snap-increment notch colour for a [`KnobBody::Donut`] ring.
+#[derive(Debug, Clone, Copy)]
+struct Notch {
+    color: Color,
 }
 
 fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
@@ -591,7 +685,7 @@ fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
         .then(|| t.tone(Tone::Dim).mix(ink, a.hover * 0.3).with_alpha(0.55));
     FacePalette {
         track,
-        face: s.face.map(|f| t.tone(f)),
+        face: a.ring.or_else(|| s.face.map(|f| t.tone(f))),
         rim,
         arc,
         ink,
@@ -601,11 +695,24 @@ fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
         detent: (a.polarity == Polarity::Bipolar).then(|| t.tone(Tone::Dim)),
         mod_c: a
             .mod_reach
-            .map(|m| t.tone(m.tone.unwrap_or(t.chrome.mod_tone)))
+            .map(|m| {
+                m.color
+                    .unwrap_or_else(|| t.tone(m.tone.unwrap_or(t.chrome.mod_tone)))
+            })
             .or_else(|| {
                 a.modulation
                     .map(|m| t.tone(m.tone.unwrap_or(t.chrome.mod_tone)))
             }),
+        notch: (a.ticks.len > 0).then(|| {
+            let color = if a.ticks.active {
+                arc.mix(Color::from_hex(0xFFFFFF), 0.15)
+            } else {
+                t.tone(Tone::Well)
+                    .mix(Color::from_hex(0x000000), 0.45)
+                    .with_alpha(0.32)
+            };
+            Notch { color }
+        }),
     }
 }
 
@@ -630,7 +737,13 @@ fn face_key(t: &Tokens, a: &FaceArgs, p: &FacePalette) -> u64 {
         .opt_color(p.focus)
         .opt_color(p.mark)
         .opt_color(p.detent)
-        .opt_color(p.mod_c);
+        .opt_color(p.mod_c)
+        .opt_color(p.notch.map(|n| n.color));
+    let k = a
+        .ticks
+        .as_slice()
+        .iter()
+        .fold(k.u64(u64::from(a.ticks.len)), |k, &at| k.f32(at));
     let k = a
         .modulation
         .map_or_else(|| k.u64(0), |m| k.u64(1).f32(m.delta));
@@ -717,27 +830,40 @@ fn draw_dial_glyph(out: &mut Vec<Draw>, c: Point, gr: f32, glyph: DialGlyph, gc:
     }
 }
 
-fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
+fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
     let s = a.style;
+    let p = *p;
     let mod_info = a
         .modulation
         .and_then(|m| m.span(a.norm).map(|sp| (sp, m.delta < 0.0, p.mod_c)));
     let reach_info = a.mod_reach.and_then(|m| {
         let mc = p.mod_c?;
-        Some((m.bounds(), m.live_span(a.norm), mc))
+        let bounds = m.bounds();
+        let live = m.live_span(a.norm);
+        (bounds.is_some() || live.is_some()).then_some((bounds, live, mc))
     });
     let (hair, fw, tail_alpha) = (
         t.stroke.hairline,
         t.chrome.focus_width,
         t.chrome.gradient_tail.clamp(0.05, 0.9),
     );
-    let (norm, polarity, hover, press, glyph) = (a.norm, a.polarity, a.hover, a.press, a.glyph);
+    let (norm, polarity, hover, press, glyph, ticks) =
+        (a.norm, a.polarity, a.hover, a.press, a.glyph, a.ticks);
     canvas_keyed(key, move |r| {
         let rad = r.w.min(r.h) / 2.0;
         let c = Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
         let (ring_r, w) = (rad * s.ring, rad * s.width);
         let grow = (s.hover_width - s.width).max(0.0) * hover;
-        let active_w = rad * (s.width + grow);
+        // A mod lane sits on the face's rim, `mod_lane` clear of the arc: while one is drawn
+        // the arc's hover growth stops short of that gap, so the lane never covers the arc.
+        let lane =
+            s.mod_lane > 0.0 && (reach_info.is_some() || matches!(mod_info, Some((_, _, Some(_)))));
+        let lane_w = hair;
+        let mut active_w = rad * (s.width + grow);
+        if lane {
+            let room = rad - lane_w - rad * s.mod_lane - (ring_r - w * 0.5);
+            active_w = active_w.min(room).max(w);
+        }
         let active_ring = ring_r + (active_w - w) * 0.5;
         let floating = matches!(s.body, KnobBody::Floating { .. });
         let hollow = matches!(s.body, KnobBody::Hollow);
@@ -800,7 +926,67 @@ fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
                 stroke(active_w, s.round),
             ));
         }
-        if let Some((bounds, live, mc)) = reach_info {
+        // Modulation either rides the arc (`mod_lane == 0`) or runs as a hairline band on the
+        // face's rim outside the arc: reach at partial strength, live span at full strength, and
+        // a bright bead with a crisp dark outline at the live head (or static span head).
+        let lane_spans = lane
+            .then(|| {
+                reach_info
+                    .map(|(bounds, live, mc)| {
+                        let head = live.map(|((llo, lhi), neg)| if neg { llo } else { lhi });
+                        (bounds, live, head, mc)
+                    })
+                    .or_else(|| {
+                        mod_info.and_then(|((mlo, mhi), neg, mc)| {
+                            Some((
+                                Some((mlo, mhi)),
+                                Some(((mlo, mhi), neg)),
+                                Some(if neg { mlo } else { mhi }),
+                                mc?,
+                            ))
+                        })
+                    })
+            })
+            .flatten();
+        if let Some((bounds, live, head, mc)) = lane_spans {
+            let arc_out = active_ring + active_w * 0.5;
+            let band_r = rad - lane_w * 0.5;
+            if let Some((rlo, rhi)) = bounds {
+                out.push(Draw::stroke(
+                    sweep(c, band_r, rlo, rhi),
+                    solid(mc.with_alpha(if live.is_some() { 0.45 } else { 0.85 })),
+                    stroke(lane_w, false),
+                ));
+            }
+            if let Some(((llo, lhi), neg)) = live {
+                let paint = if s.gradient {
+                    conic_sweep(c, llo, lhi, mc.with_alpha(0.7), mc, neg)
+                } else {
+                    solid(mc)
+                };
+                out.push(Draw::stroke(
+                    sweep(c, band_r, llo, lhi),
+                    paint,
+                    stroke(lane_w, false),
+                ));
+            }
+            if let Some(at) = head {
+                // A bead as wide as the room between the arc and the rim allows, its dark
+                // outline included, so it never reaches the arc.
+                let bead = ((rad - arc_out - hair) * 0.5).min(lane_w * 0.8);
+                if bead > 0.0 {
+                    let at_c = on_sweep(c, rad - hair * 0.5 - bead, at);
+                    out.push(Draw::fill(
+                        disc(at_c, bead + hair * 0.5),
+                        solid(Color::from_hex(0x080A0C).with_alpha(0.75)),
+                    ));
+                    out.push(Draw::fill(
+                        disc(at_c, bead),
+                        solid(mc.mix(Color::from_hex(0xFFFFFF), 0.4)),
+                    ));
+                }
+            }
+        } else if let Some((bounds, live, mc)) = reach_info {
             if let Some((rlo, rhi)) = bounds {
                 let alpha = if live.is_some() { 0.42 } else { 0.88 };
                 let tail = if live.is_some() { 0.16 } else { 0.28 };
@@ -903,11 +1089,48 @@ fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
                 KnobBody::Donut {
                     ring: dr,
                     width: dw,
-                } => out.push(Draw::stroke(
-                    disc(c, rad * dr),
-                    solid(fill),
-                    stroke(rad * dw, false),
-                )),
+                } => {
+                    if s.cap_shadow > 0.0 {
+                        // Soft drop shadow, down and slightly right: concentric ring strokes,
+                        // each wider and fainter, so their stacked alpha feathers the edge.
+                        let reach = rad * s.cap_shadow;
+                        let sh_c = Point::new(c.x + reach * 0.3, c.y + reach * 0.55);
+                        let blk = Color::from_hex(0x080808);
+                        const LAYERS: u8 = 4;
+                        for i in (1..=LAYERS).rev() {
+                            let f = f32::from(i) / f32::from(LAYERS);
+                            out.push(Draw::stroke(
+                                disc(sh_c, rad * dr),
+                                solid(blk.with_alpha(0.16 * (1.0 - f * 0.5))),
+                                stroke(rad * dw + reach * f * 2.0, false),
+                            ));
+                        }
+                    }
+                    out.push(Draw::stroke(
+                        disc(c, rad * dr),
+                        solid(fill),
+                        stroke(rad * dw, false),
+                    ));
+                    // Flat radial hairline snap ticks across the donut ring.
+                    if let Some(n) = p.notch {
+                        let (r0, r1) = (rad * (dr - dw * 0.10), rad * (dr + dw * 0.28));
+                        let pitch = (hair * 3.0) / (r1 * 1.5 * std::f32::consts::PI).max(1.0);
+                        let mut last = f32::NEG_INFINITY;
+                        for &at in ticks.as_slice() {
+                            if at - last < pitch {
+                                continue;
+                            }
+                            last = at;
+                            let p0 = on_sweep(c, r0, at);
+                            let p1 = on_sweep(c, r1, at);
+                            out.push(Draw::stroke(
+                                Path::polyline(&[p0, p1]),
+                                solid(n.color),
+                                stroke(hair, false),
+                            ));
+                        }
+                    }
+                }
                 KnobBody::Hollow => {}
             }
         }
@@ -944,8 +1167,8 @@ fn face(t: &Tokens, a: FaceArgs, p: FacePalette, key: u64) -> El {
 #[expect(clippy::too_many_arguments, reason = "internal memo builder")]
 fn build_knob(
     t: &Tokens,
-    args: FaceArgs,
-    pal: FacePalette,
+    args: &FaceArgs,
+    pal: &FacePalette,
     fill: bool,
     fkey: u64,
     id: Id,
@@ -1003,13 +1226,15 @@ impl IntoEl for Knob<'_> {
             hover: self.hover,
             press: self.press,
             focus: self.focus,
+            ticks: Ticks::NONE,
+            ring: None,
         };
         let pal = resolve_face(t, &args);
         let fkey = face_key(t, &args, &pal);
         let captions = self.style.captions.then(|| (self.v.label(), self.v.text()));
         if self.a11y {
             let a11y = Some((self.v.label(), self.v.text()));
-            return build_knob(t, args, pal, self.fill, fkey, self.id, captions, a11y);
+            return build_knob(t, &args, &pal, self.fill, fkey, self.id, captions, a11y);
         }
         let slot = CanvasKey::new(0x4d4b_6e6f).of(&self.id).finish();
         let mut k = CanvasKey::new(0x4d4b_6e6f)
@@ -1037,7 +1262,7 @@ impl IntoEl for Knob<'_> {
         };
         let (fill, id) = (self.fill, self.id);
         self.memo.memo(slot, k.finish(), move || {
-            build_knob(t, args, pal, fill, fkey, id, captions, None)
+            build_knob(t, &args, &pal, fill, fkey, id, captions, None)
         })
     }
 }
