@@ -2,10 +2,10 @@
 //! click-to-type, and double-click-to-reset state oracle.
 
 use morf::Ui;
-use morf::prelude::{Align, El, Input, Key, KeyPress, Len, Mods, Vec2, col};
-use morf_kit::Tokens;
-use morf_kit::testing::{Bench, Call, Recorder, centre};
-use morf_kit_entry::{EntryOpts, entry, param_field};
+use morf::prelude::{Align, Color, Cursor, El, Input, Key, KeyPress, Len, Mods, Vec2, col};
+use morf_kit::testing::{Bench, Call, Recorder, centre, pixel};
+use morf_kit::{Tokens, Tone};
+use morf_kit_entry::{EntryOpts, color_picker, entry, param_field};
 
 fn press_key(b: &mut Bench, key: Key, ctrl: bool, build: &mut dyn FnMut(&mut Ui) -> El) {
     b.frame(
@@ -218,4 +218,191 @@ fn param_field_drag_type_escape_and_double_click_reset() {
     );
     assert!(v.bracketed());
     assert_eq!(v.count(|c| matches!(c, Call::Begin)), 1);
+}
+
+#[test]
+fn color_picker_sliders_render_focus_ring_and_step_with_arrows() {
+    let mut t = Tokens::graphite();
+    t.chrome.focus_ring = Tone::Danger;
+    let want = t.tone(Tone::Danger).to_srgb_rgba8();
+    let near = |a: [u8; 4], b: [u8; 4], tol: u8| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= tol);
+
+    let mut color = Color::from_rgba8(64, 128, 192, 255);
+    let mut b = Bench::new((220.0, 180.0));
+    let step = |b: &mut Bench, input: Input, color: &mut Color| -> bool {
+        let mut ch = false;
+        let mut build = |ui: &mut Ui| {
+            let (el, c) = color_picker(ui, &t, "cp", color);
+            ch = c;
+            col([el]).pad(16.0).fill(t.tone(Tone::Canvas))
+        };
+        b.frame(input, &mut build);
+        ch
+    };
+    let arrow = |key: Key, shift: bool| Input {
+        keys: vec![KeyPress {
+            key,
+            mods: Mods {
+                shift,
+                ..Mods::default()
+            },
+        }],
+        ..Input::default()
+    };
+
+    // 1. Focus rings appear on both cp::sv and cp::hue on a warm Ui.
+    step(&mut b, Input::default(), &mut color);
+    let idle_px = b.render(2.0);
+    for id in ["cp::sv", "cp::hue"] {
+        let r = b.rect(id);
+        let (sx, sy) = ((r.x + r.w * 0.5) * 2.0, (r.y + 0.75) * 2.0);
+        let before = pixel(&idle_px, sx, sy);
+        b.ui.focus(id);
+        step(&mut b, Input::default(), &mut color);
+        let focused_px = b.render(2.0);
+        let after = pixel(&focused_px, sx, sy);
+        assert!(
+            !near(before, after, 12) && near(after, want, 24),
+            "{id}: focus ring must render {want:?}, before={before:?}, after={after:?}"
+        );
+    }
+
+    // 2. Cursor hints match slider interactions.
+    let mut build_hover = |ui: &mut Ui| {
+        let (el, _) = color_picker(ui, &t, "cp", &mut color);
+        col([el]).pad(16.0).fill(t.tone(Tone::Canvas))
+    };
+    b.hover(centre(b.rect("cp::sv")), &mut build_hover);
+    assert_eq!(b.ui.cursor(), Cursor::Crosshair);
+    b.hover(centre(b.rect("cp::hue")), &mut build_hover);
+    assert_eq!(b.ui.cursor(), Cursor::EwResize);
+    drop(build_hover);
+
+    // 3. Keyboard arrow stepping on SV field (Left/Right = sat, Shift = fine step).
+    b.ui.focus("cp::sv");
+    let before_sv = color.to_srgb_rgba8();
+    assert!(
+        step(&mut b, arrow(Key::Right, false), &mut color),
+        "Right on cp::sv must change color"
+    );
+    let after_right = color.to_srgb_rgba8();
+    assert_ne!(after_right, before_sv);
+    assert!(
+        step(&mut b, arrow(Key::Right, true), &mut color),
+        "Shift+Right on cp::sv must change color finely"
+    );
+    let after_fine = color.to_srgb_rgba8();
+    let coarse_diff: i32 = after_right
+        .iter()
+        .zip(before_sv)
+        .map(|(&a, b)| (i32::from(a) - i32::from(b)).abs())
+        .sum();
+    let fine_diff: i32 = after_fine
+        .iter()
+        .zip(after_right)
+        .map(|(&a, b)| (i32::from(a) - i32::from(b)).abs())
+        .sum();
+    assert!(
+        fine_diff > 0 && fine_diff < coarse_diff,
+        "Shift+Right diff ({fine_diff}) must be smaller than Right diff ({coarse_diff})"
+    );
+    assert!(
+        step(&mut b, arrow(Key::Left, false), &mut color),
+        "Left on cp::sv must step saturation back"
+    );
+    assert_ne!(color.to_srgb_rgba8(), after_fine);
+
+    // 3b. Up/Down step brightness on cp::sv, and clamping at 0.0/1.0 returns changed == false.
+    let before_val = color.to_srgb_rgba8();
+    assert!(
+        step(&mut b, arrow(Key::Up, false), &mut color),
+        "Up on cp::sv must step brightness up"
+    );
+    let after_up = color.to_srgb_rgba8();
+    assert_ne!(after_up, before_val);
+    assert!(
+        step(&mut b, arrow(Key::Down, false), &mut color),
+        "Down on cp::sv must step brightness down"
+    );
+    assert_ne!(color.to_srgb_rgba8(), after_up);
+    for _ in 0..25 {
+        step(&mut b, arrow(Key::Up, false), &mut color);
+    }
+    assert!(
+        !step(&mut b, arrow(Key::Up, false), &mut color),
+        "Up on cp::sv at val=1.0 must report changed == false"
+    );
+    for _ in 0..25 {
+        step(&mut b, arrow(Key::Right, false), &mut color);
+    }
+    assert!(
+        !step(&mut b, arrow(Key::Right, false), &mut color),
+        "Right on cp::sv at sat=1.0 must report changed == false"
+    );
+    for _ in 0..25 {
+        step(&mut b, arrow(Key::Left, false), &mut color);
+    }
+    assert!(
+        !step(&mut b, arrow(Key::Left, false), &mut color),
+        "Left on cp::sv at sat=0.0 must report changed == false"
+    );
+    for _ in 0..25 {
+        step(&mut b, arrow(Key::Down, false), &mut color);
+    }
+    assert!(
+        !step(&mut b, arrow(Key::Down, false), &mut color),
+        "Down on cp::sv at val=0.0 must report changed == false"
+    );
+
+    // Restore non-black color so hue arrow diffs are visible in RGB.
+    color = Color::from_rgba8(64, 128, 192, 255);
+    step(&mut b, Input::default(), &mut color);
+
+    // 4. Keyboard arrow stepping on Hue slider (Right/Left, Shift = fine step, bounds clamp).
+    b.ui.focus("cp::hue");
+    let before_hue = color.to_srgb_rgba8();
+    assert!(
+        step(&mut b, arrow(Key::Right, false), &mut color),
+        "Right on cp::hue must change color"
+    );
+    let after_hue_right = color.to_srgb_rgba8();
+    assert_ne!(after_hue_right, before_hue);
+    assert!(
+        step(&mut b, arrow(Key::Right, true), &mut color),
+        "Shift+Right on cp::hue must change color finely"
+    );
+    let after_hue_fine = color.to_srgb_rgba8();
+    let hue_coarse: i32 = after_hue_right
+        .iter()
+        .zip(before_hue)
+        .map(|(&a, b)| (i32::from(a) - i32::from(b)).abs())
+        .sum();
+    let hue_fine: i32 = after_hue_fine
+        .iter()
+        .zip(after_hue_right)
+        .map(|(&a, b)| (i32::from(a) - i32::from(b)).abs())
+        .sum();
+    assert!(
+        hue_fine > 0 && hue_fine < hue_coarse,
+        "Shift+Right hue diff ({hue_fine}) must be smaller than Right hue diff ({hue_coarse})"
+    );
+    assert!(
+        step(&mut b, arrow(Key::Left, false), &mut color),
+        "Left on cp::hue must step hue back"
+    );
+    assert_ne!(color.to_srgb_rgba8(), after_hue_fine);
+    for _ in 0..25 {
+        step(&mut b, arrow(Key::Left, false), &mut color);
+    }
+    assert!(
+        !step(&mut b, arrow(Key::Left, false), &mut color),
+        "Left on cp::hue at 0.0 must report changed == false"
+    );
+    for _ in 0..25 {
+        step(&mut b, arrow(Key::Right, false), &mut color);
+    }
+    assert!(
+        !step(&mut b, arrow(Key::Right, false), &mut color),
+        "Right on cp::hue at 359.95 must report changed == false"
+    );
 }

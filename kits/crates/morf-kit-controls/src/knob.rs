@@ -424,7 +424,7 @@ impl Knob<'_> {
             .gap(XS)
             .align(Align::Center)
             .radius(t.radius.pill)
-            .cursor(Cursor::Pointer);
+            .cursor(Cursor::NsResize);
         if self.focus {
             el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
         }
@@ -1210,7 +1210,7 @@ fn build_knob(
         Some((label, text)) => el.a11y(A11y::new(label, "slider").value(text)),
         None => el,
     };
-    el.focusable().id(id)
+    el.cursor(Cursor::NsResize).focusable().id(id)
 }
 
 impl IntoEl for Knob<'_> {

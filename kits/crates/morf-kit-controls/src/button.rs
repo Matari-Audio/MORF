@@ -2,7 +2,7 @@
 //! segmented choices (and their tab form).
 
 use morf::prelude::{
-    A11y, Align, CanvasKey, Color, El, IntoEl, Justify, Key, Len, MemoToken, block, col, row,
+    A11y, Align, CanvasKey, Color, El, IntoEl, Justify, Key, Len, MemoToken, block, col, row, stack,
 };
 use morf_kit::paint::box_fade;
 use morf_kit::{Face, Family, Tokens, Tone, Type, Value, activated, cycle, flip, glyph, ink_text};
@@ -470,6 +470,8 @@ pub struct Toggle<'t> {
     id: morf::Id,
     name: std::borrow::Cow<'static, str>,
     on: bool,
+    hover: f32,
+    focus: bool,
     label: Option<String>,
     style: ToggleStyle,
     w: Len,
@@ -478,14 +480,17 @@ pub struct Toggle<'t> {
 pub fn toggle<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> Toggle<'t> {
     let on = flip(ui, v);
     let name = v.label();
+    let id = v.hit_id();
     Toggle {
         t,
         memo: ui.memo_token(),
         a11y: ui.accessibility(),
-        id: v.hit_id(),
+        id,
         label: None,
         name,
         on,
+        hover: morf_kit::hover(ui, t, id),
+        focus: ui.focus_visible(id),
         style: ToggleStyle::lamp(Tone::Accent),
         w: Len::Fit,
     }
@@ -551,8 +556,24 @@ impl IntoEl for Toggle<'_> {
         } else {
             s.outline
         };
-        let (fill_c, ink_c, outline_c) = (t.tone(fill), t.tone(ink), t.tone(outline));
         let tc = t.chrome.toggle;
+        let base_fill_c = t.tone(fill);
+        let fill_c = if self.hover == 0.0 {
+            base_fill_c
+        } else if filled {
+            base_fill_c.mix(t.tone(Tone::Ink), self.hover * 0.15)
+        } else {
+            base_fill_c.mix(t.tone(tc.hover_fill), self.hover)
+        };
+        let ink_base = t.tone(ink);
+        let ink_c = if !self.on && self.hover > 0.0 {
+            ink_base.mix(t.tone(Tone::Ink), self.hover * 0.35)
+        } else {
+            ink_base
+        };
+        let outline_c = t.tone(outline);
+        let focus_c = t.tone(t.chrome.focus_ring);
+        let focus_w = t.chrome.focus_width;
         let build = move |label: Option<String>, name: std::borrow::Cow<'static, str>| {
             let shown = label.unwrap_or_else(|| name.clone().into_owned());
             let mut items = Vec::with_capacity(2);
@@ -568,9 +589,13 @@ impl IntoEl for Toggle<'_> {
             let bg: morf::prelude::Fill = if t.chrome.gradient_accent && self.on {
                 let well = t.tone(Tone::Well);
                 if filled {
-                    box_fade(90.0, fill_c.mix(well, 0.56), fill_c)
+                    box_fade(
+                        90.0,
+                        base_fill_c.mix(well, 0.56),
+                        base_fill_c.mix(t.tone(Tone::Ink), self.hover * 0.18),
+                    )
                 } else {
-                    box_fade(90.0, well, outline_c.with_alpha(0.22))
+                    box_fade(90.0, well, outline_c.with_alpha(0.22 + 0.10 * self.hover))
                 }
             } else {
                 fill_c.into()
@@ -583,7 +608,9 @@ impl IntoEl for Toggle<'_> {
                 .pad((t.space.xs, 0.0))
                 .radius(tc.radius)
                 .fill(bg);
-            if tc.border_width > 0.0 {
+            if self.focus {
+                el = el.stroke(focus_c, focus_w);
+            } else if tc.border_width > 0.0 {
                 let bw = if self.on && t.family() == Family::Graphite && filled {
                     t.stroke.hairline
                 } else {
@@ -600,28 +627,34 @@ impl IntoEl for Toggle<'_> {
         }
         let label_str: &str = self.label.as_deref().unwrap_or(&self.name);
         let slot = CanvasKey::new(0x4d54_6f67).of(&self.id).finish();
-        let key = len_key(CanvasKey::new(0x4d54_6f67), self.w)
+        let mut key = len_key(CanvasKey::new(0x4d54_6f67), self.w)
             .u64(slot)
             .u64(t.family() as u64)
             .bool(self.on)
             .bool(filled)
             .bool(t.chrome.gradient_accent)
+            .f32(self.hover)
+            .bool(self.focus)
             .str(&self.name)
             .str(label_str)
+            .color(base_fill_c)
             .color(fill_c)
             .color(ink_c)
             .color(outline_c)
             .color(t.tone(Tone::Well))
+            .color(t.tone(Tone::Ink))
             .f32(t.text.micro)
             .font(t.fonts.get(Face::Body))
             .f32(t.size.line)
             .f32(t.size.dot)
             .f32(t.space.xs)
             .f32(tc.radius)
-            .f32(tc.border_width)
-            .finish();
+            .f32(tc.border_width);
+        if self.focus {
+            key = key.color(focus_c).f32(focus_w);
+        }
         let (memo, label, name) = (self.memo, self.label, self.name);
-        memo.memo(slot, key, move || build(label, name))
+        memo.memo(slot, key.finish(), move || build(label, name))
     }
 }
 
@@ -635,6 +668,7 @@ pub struct Segmented<'t> {
     options: Vec<String>,
     selected: usize,
     hovers: Vec<f32>,
+    focused: Option<usize>,
     changed: bool,
     idle: (Tone, Tone),
     tabs: bool,
@@ -668,6 +702,7 @@ pub fn segmented<'t>(
     let hovers = (0..options.len())
         .map(|i| morf_kit::hover(ui, t, cell(i)))
         .collect();
+    let focused = (0..options.len()).find(|&i| ui.focus_visible(cell(i)));
     Segmented {
         t,
         memo: ui.memo_token(),
@@ -676,6 +711,7 @@ pub fn segmented<'t>(
         options: options.iter().map(|s| (*s).to_owned()).collect(),
         selected: *selected,
         hovers,
+        focused,
         changed: *selected != before,
         idle: (Tone::Field, Tone::Dim),
         tabs: false,
@@ -722,7 +758,7 @@ fn build_segmented(seg: Segmented<'_>) -> El {
     };
     let flat_tabs = t.family() == Family::Graphite && seg.tabs;
     let cells = seg.options.into_iter().enumerate().map(|(i, s)| {
-        let (lit, hover) = (i == seg.selected, seg.hovers[i]);
+        let (lit, hover, focused) = (i == seg.selected, seg.hovers[i], seg.focused == Some(i));
         let ink = if lit {
             if flat_tabs {
                 t.tone(Tone::Ink)
@@ -792,8 +828,20 @@ fn build_segmented(seg: Segmented<'_>) -> El {
             }
             c
         };
+        let has_bottom_bar = flat_tabs || (t.family() == Family::Graphite && lit);
         if seg.tabs && lit && !flat_tabs {
             cell = cell.stroke(t.tone(Tone::Accent), t.stroke.hairline);
+        }
+        if focused {
+            if has_bottom_bar {
+                let ring = block(Len::Pct(100.0), Len::Pct(100.0))
+                    .radius(0.0)
+                    .stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width)
+                    .pass_through();
+                cell = stack([cell.anchor_xy(Align::Stretch, Align::Stretch), ring]);
+            } else {
+                cell = cell.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
+            }
         }
         if seg.fill {
             cell = cell.grow(1.0).basis(0.0);
@@ -873,6 +921,13 @@ impl IntoEl for Segmented<'_> {
         for &h in &self.hovers {
             k = k.f32(h);
         }
+        k = match self.focused {
+            Some(i) => k
+                .u64(1 + i as u64)
+                .color(t.tone(t.chrome.focus_ring))
+                .f32(t.chrome.focus_width),
+            None => k.u64(0),
+        };
         self.memo
             .memo(slot, k.finish(), move || build_segmented(self))
     }
