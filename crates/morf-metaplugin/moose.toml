@@ -1,0 +1,16 @@
+[vendor]
+name = "Matari Audio"
+id = "com.matariaudio"
+url = "https://github.com/Matari-Audio/MORF"
+au_manufacturer = "Mtri"
+
+[[plugin]]
+name = "MORF Metaplugin"
+bundle_id = "morf-metaplugin"
+crate = "morf-metaplugin"
+category = "effect"
+midi_input = true
+fourcc = "MmpS"
+au_tag = "Effects"
+vst3_subcategory = "Fx|Tools"
+description = "Kitchen-sink MORF 2 + Moose cross-platform stress fixture for CLAP, VST3, and AU validation."

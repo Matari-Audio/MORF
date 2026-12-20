@@ -29,8 +29,8 @@ pub use morf_hal_native::{
 };
 
 use morf::{
-    Button, Buttons, Color, Edit, FileDrag, Input, Key, Look, Mods, PointerInput, Rect, Size, Ui,
-    Vec2,
+    Button, Buttons, Color, Edit, FileDrag, Ime, Input, Key, Look, Mods, PointerInput, Rect, Size,
+    Ui, Vec2,
     host::{Driver, View},
     renderer::{Pixmap, SoftwareRenderer},
 };
@@ -38,8 +38,8 @@ use morf_os::dnd::{DragCoordinator, DropData, InboundDropEvent};
 use morf_os::{
     Backdrop, UserIntent, clamp_size_to_bounds,
     native_window::{
-        NativeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle,
-        WakeHandle, WindowError, WindowOpenOptions,
+        NativeEvent, NativeImeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow,
+        RawSurfaceHandle, WakeHandle, WindowError, WindowOpenOptions,
     },
 };
 
@@ -1758,6 +1758,24 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
+    /// Feeds every queued OS IME composition event (`Preedit`/`Commit`/`Clear`) into the driver.
+    fn pump_ime_events(&mut self) {
+        let mut ime_events = Vec::new();
+        self.window.poll_ime_events(&mut ime_events);
+        if ime_events.is_empty() {
+            return;
+        }
+        let ime = ime_events
+            .into_iter()
+            .map(|ev| match ev {
+                NativeImeEvent::Preedit(s) => Ime::Preedit(s),
+                NativeImeEvent::Commit(s) => Ime::Commit(s),
+                NativeImeEvent::Clear => Ime::Clear,
+            })
+            .collect();
+        self.driver.push_input(self.input.ime(ime));
+    }
+
     /// Applies the frame's resolved cursor shape and hands any `Ui::drag_files` request to the OS drag source.
     fn sync_frame_os(&mut self) {
         self.window.set_cursor(self.driver.ui().cursor());
@@ -2060,6 +2078,7 @@ impl<V: View> MorfEditor<V> {
             }
         }
         self.pump_file_drops();
+        self.pump_ime_events();
         Ok(needs_expose)
     }
 

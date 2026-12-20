@@ -1,0 +1,40 @@
+[package]
+name = "morf-metaplugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Public kitchen-sink MORF 2 + Moose audio plugin stress fixture (CLAP, VST3, AU)"
+
+[lib]
+# cdylib: Linux/Windows CLAP & VST3, macOS AU v2
+# staticlib: macOS CLAP & VST3 MH_BUNDLE via `clang -bundle`
+# rlib: Rust integration & stress tests
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["clap", "vst3"]
+clap = ["dep:moose-clap", "dep:clap-sys", "moose/clap"]
+vst3 = ["dep:moose-vst3", "moose/vst3"]
+au = ["dep:moose-au", "moose/au"]
+rt-paranoid = ["moose/rt-paranoid"]
+
+[dependencies]
+morf = { path = "../morf" }
+moose-morf = { path = "../moose-morf" }
+morf-os.workspace = true
+morf-geometry.workspace = true
+moose = { git = "https://github.com/Matari-Audio/moose", default-features = false }
+moose-core = { git = "https://github.com/Matari-Audio/moose" }
+moose-params = { git = "https://github.com/Matari-Audio/moose" }
+moose-clap = { git = "https://github.com/Matari-Audio/moose", optional = true }
+moose-vst3 = { git = "https://github.com/Matari-Audio/moose", optional = true }
+moose-au = { git = "https://github.com/Matari-Audio/moose", optional = true }
+clap-sys = { version = "0.5", optional = true }
+
+[dev-dependencies]
+moose-test = { git = "https://github.com/Matari-Audio/moose" }
+
+[lints]
+workspace = true
