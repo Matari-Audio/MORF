@@ -1,16 +1,17 @@
 //! Native Windows Win32 window backend (`windows-sys`, dynamic `dwmapi`/`ole32`/`imm32`/`ntdll`).
 
 use super::{
-    MA_ACTIVATE, NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods,
-    RawSurfaceHandle, WindowError, decode_win32_unicode_clipboard, is_win_modifier_vk,
-    rgba_to_bgra, win32_apply_char, win32_apply_dpi_change, win32_backdrop_cap,
-    win32_dark_mode_attr, win32_dlg_code, win32_embedded_window_styles, win32_scale_for_dpi,
+    MA_ACTIVATE, NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey,
+    NativeMods, RawSurfaceHandle, ScopeRestore, Win32UniChar, WindowError,
+    decode_win32_unicode_clipboard, is_win_modifier_vk, rgba_to_bgra, win32_apply_char_queue,
+    win32_apply_dpi_change, win32_backdrop_cap, win32_dark_mode_attr, win32_decode_unichar,
+    win32_decode_utf16_char, win32_dlg_code, win32_embedded_window_styles, win32_scale_for_dpi,
     win32_supports_system_backdrop,
 };
 use crate::dnd::{DropData, InboundDropEvent};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 type Ptr = *mut c_void;
@@ -36,7 +37,10 @@ use windows_sys::Win32::{
             LoadLibraryExW,
         },
         Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Threading::{CreateEventW, CreateMutexW, ReleaseMutex, SetEvent, WaitForSingleObject},
+        Threading::{
+            CreateEventW, CreateMutexW, GetCurrentThreadId, ReleaseMutex, SetEvent,
+            WaitForSingleObject,
+        },
     },
     UI::{
         Input::KeyboardAndMouse::{
@@ -357,10 +361,26 @@ struct IDropTargetVtbl {
 struct Win32DropTarget {
     vtbl: *const IDropTargetVtbl,
     refs: AtomicU32,
-    detached: AtomicBool,
     hwnd: Ptr,
-    state: *mut Win32State,
-    has_files: bool,
+    slot: super::OleDropSlot<Win32State>,
+}
+
+/// RAII COM reference guard keeping `Win32DropTarget` alive across foreign COM calls
+/// (`IDataObject::QueryGetData`, `IDataObject::GetData`, `ReleaseStgMedium`) that may
+/// pump Win32 messages and trigger reentrant `WM_DESTROY` / `RevokeDragDrop` / `Release`.
+struct DropTargetRefGuard(*mut Win32DropTarget);
+
+impl DropTargetRefGuard {
+    unsafe fn acquire(this: *mut Win32DropTarget) -> Self {
+        unsafe { dt_add_ref(this) };
+        Self(this)
+    }
+}
+
+impl Drop for DropTargetRefGuard {
+    fn drop(&mut self) {
+        unsafe { dt_release(self.0) };
+    }
 }
 
 struct Ole32 {
@@ -495,29 +515,39 @@ unsafe extern "system" fn dt_drag_enter(
     if this.is_null() || effect.is_null() {
         return E_POINTER;
     }
-    let dt = unsafe { &mut *this };
-    if dt.detached.load(Ordering::Acquire) || dt.state.is_null() {
-        unsafe { *effect = DROPEFFECT_NONE };
-        return E_UNEXPECTED;
-    }
-    let fmt = hdrop_format_etc();
-    let ok = !data_obj.is_null()
-        && unsafe {
-            let obj = &*data_obj.cast::<IDataObjectRaw>();
-            !obj.vtbl.is_null() && ((*obj.vtbl).query_get_data)(data_obj, &fmt) == S_OK
-        };
-    dt.has_files = ok;
-    if ok {
-        let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
-        let st = unsafe { &mut *dt.state };
-        st.file_drops
-            .push(InboundDropEvent::Enter(DropData::Files(Vec::new())));
-        st.file_drops.push(InboundDropEvent::Hover { x, y });
-        unsafe { *effect &= DROPEFFECT_COPY };
+    let _pin = unsafe { DropTargetRefGuard::acquire(this) };
+    let hwnd = unsafe { (*this).hwnd };
+    let applied = unsafe {
+        super::OleDropSlot::run_after_foreign_call(
+            &raw const (*this).slot,
+            || {
+                let fmt = hdrop_format_etc();
+                !data_obj.is_null() && {
+                    let obj = &*data_obj.cast::<IDataObjectRaw>();
+                    !obj.vtbl.is_null() && ((*obj.vtbl).query_get_data)(data_obj, &fmt) == S_OK
+                }
+            },
+            |slot, st_ptr, ok| {
+                slot.has_files.set(ok);
+                if ok {
+                    let (x, y) = screen_to_client_pt(hwnd, pt);
+                    let st = &mut *st_ptr;
+                    st.events
+                        .push_file_drop(InboundDropEvent::Enter(DropData::Files(Vec::new())));
+                    st.events.push_file_drop(InboundDropEvent::Hover { x, y });
+                    *effect &= DROPEFFECT_COPY;
+                } else {
+                    *effect = DROPEFFECT_NONE;
+                }
+            },
+        )
+    };
+    if applied.is_some() {
+        S_OK
     } else {
         unsafe { *effect = DROPEFFECT_NONE };
+        E_UNEXPECTED
     }
-    S_OK
 }
 unsafe extern "system" fn dt_drag_over(
     this: *mut Win32DropTarget,
@@ -528,16 +558,17 @@ unsafe extern "system" fn dt_drag_over(
     if this.is_null() || effect.is_null() {
         return E_POINTER;
     }
-    let dt = unsafe { &mut *this };
-    if dt.detached.load(Ordering::Acquire) || dt.state.is_null() {
+    let _pin = unsafe { DropTargetRefGuard::acquire(this) };
+    let dt = unsafe { &*this };
+    let Some(st_ptr) = dt.slot.state_ptr() else {
         unsafe { *effect = DROPEFFECT_NONE };
         return E_UNEXPECTED;
-    }
-    if dt.has_files {
+    };
+    if dt.slot.has_files.get() {
         let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
-        unsafe { &mut *dt.state }
-            .file_drops
-            .push(InboundDropEvent::Hover { x, y });
+        unsafe { &mut *st_ptr }
+            .events
+            .push_file_drop(InboundDropEvent::Hover { x, y });
         unsafe { *effect &= DROPEFFECT_COPY };
     } else {
         unsafe { *effect = DROPEFFECT_NONE };
@@ -548,14 +579,14 @@ unsafe extern "system" fn dt_drag_leave(this: *mut Win32DropTarget) -> i32 {
     if this.is_null() {
         return E_POINTER;
     }
-    let dt = unsafe { &mut *this };
-    if !dt.detached.load(Ordering::Acquire)
-        && !dt.state.is_null()
-        && std::mem::take(&mut dt.has_files)
+    let _pin = unsafe { DropTargetRefGuard::acquire(this) };
+    let dt = unsafe { &*this };
+    if let Some(st_ptr) = dt.slot.state_ptr()
+        && dt.slot.has_files.replace(false)
     {
-        unsafe { &mut *dt.state }
-            .file_drops
-            .push(InboundDropEvent::Leave);
+        unsafe { &mut *st_ptr }
+            .events
+            .push_file_drop(InboundDropEvent::Leave);
     }
     S_OK
 }
@@ -569,47 +600,61 @@ unsafe extern "system" fn dt_drop(
     if this.is_null() || effect.is_null() {
         return E_POINTER;
     }
-    let dt = unsafe { &mut *this };
-    if dt.detached.load(Ordering::Acquire) || dt.state.is_null() {
-        unsafe { *effect = DROPEFFECT_NONE };
-        return E_UNEXPECTED;
-    }
-    dt.has_files = false;
-    let fmt = hdrop_format_etc();
-    let mut medium = StgMedium {
-        tymed: 0,
-        data: null_mut(),
-        p_unk_for_release: null_mut(),
+    let _pin = unsafe { DropTargetRefGuard::acquire(this) };
+    let hwnd = unsafe { (*this).hwnd };
+    let applied = unsafe {
+        (*this).slot.has_files.set(false);
+        super::OleDropSlot::run_after_foreign_call(
+            &raw const (*this).slot,
+            || {
+                let fmt = hdrop_format_etc();
+                let mut medium = StgMedium {
+                    tymed: 0,
+                    data: null_mut(),
+                    p_unk_for_release: null_mut(),
+                };
+                let mut paths = Vec::new();
+                if !data_obj.is_null() {
+                    let hr = {
+                        let obj = &*data_obj.cast::<IDataObjectRaw>();
+                        if obj.vtbl.is_null() {
+                            E_UNEXPECTED
+                        } else {
+                            ((*obj.vtbl).get_data)(data_obj, &fmt, &mut medium)
+                        }
+                    };
+                    if hr == S_OK {
+                        if medium.tymed == TYMED_HGLOBAL && !medium.data.is_null() {
+                            paths = query_hdrop_paths(medium.data);
+                        }
+                        if let Some(ole) = ole32() {
+                            (ole.release_stg_medium)(&mut medium);
+                        }
+                    }
+                }
+                paths
+            },
+            |_slot, st_ptr, paths| {
+                let st = &mut *st_ptr;
+                if !paths.is_empty() {
+                    let (x, y) = screen_to_client_pt(hwnd, pt);
+                    st.events.push_file_drop(InboundDropEvent::Hover { x, y });
+                    st.events
+                        .push_file_drop(InboundDropEvent::Drop(DropData::Files(paths)));
+                    *effect &= DROPEFFECT_COPY;
+                } else {
+                    st.events.push_file_drop(InboundDropEvent::Leave);
+                    *effect = DROPEFFECT_NONE;
+                }
+            },
+        )
     };
-    let mut paths = Vec::new();
-    if !data_obj.is_null() {
-        let hr = unsafe {
-            let obj = &*data_obj.cast::<IDataObjectRaw>();
-            if obj.vtbl.is_null() {
-                E_UNEXPECTED
-            } else {
-                ((*obj.vtbl).get_data)(data_obj, &fmt, &mut medium)
-            }
-        };
-        if hr == S_OK && medium.tymed == TYMED_HGLOBAL && !medium.data.is_null() {
-            paths = unsafe { query_hdrop_paths(medium.data) };
-            if let Some(ole) = ole32() {
-                unsafe { (ole.release_stg_medium)(&mut medium) };
-            }
-        }
-    }
-    let st = unsafe { &mut *dt.state };
-    if !paths.is_empty() {
-        let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
-        st.file_drops.push(InboundDropEvent::Hover { x, y });
-        st.file_drops
-            .push(InboundDropEvent::Drop(DropData::Files(paths)));
-        unsafe { *effect &= DROPEFFECT_COPY };
+    if applied.is_some() {
+        S_OK
     } else {
-        st.file_drops.push(InboundDropEvent::Leave);
         unsafe { *effect = DROPEFFECT_NONE };
+        E_UNEXPECTED
     }
-    S_OK
 }
 
 static DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
@@ -622,35 +667,147 @@ static DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
     drop_fn: dt_drop,
 };
 
+/// Creating-thread-pinned OLE `IDropTarget` registration guard.
+///
+/// Windows `RegisterDragDrop` / `RevokeDragDrop` and `OleInitialize` / `OleUninitialize` are
+/// strictly STA-thread-affine. `DropTargetPin` records the creating thread ID and enforces that
+/// revocation and OLE teardown only execute on that thread while always detaching the Rust
+/// `Win32State` pointer atomically to prevent UAF on any late COM callback.
+struct DropTargetPin {
+    hwnd: Ptr,
+    drop_target: *mut Win32DropTarget,
+    owner_thread_id: u32,
+    ole_inited: bool,
+}
+
+impl DropTargetPin {
+    fn register(hwnd: Ptr, state: *mut Win32State) -> Self {
+        let owner_thread_id = unsafe { GetCurrentThreadId() };
+        let mut drop_target: *mut Win32DropTarget = null_mut();
+        let mut ole_inited = false;
+        if let Some(ole) = ole32() {
+            let hr = unsafe { (ole.ole_initialize)(null_mut()) };
+            if hr == S_OK || hr == S_FALSE {
+                ole_inited = true;
+                let dt = Box::into_raw(Box::new(Win32DropTarget {
+                    vtbl: &DROP_TARGET_VTBL,
+                    refs: AtomicU32::new(1),
+                    hwnd,
+                    slot: super::OleDropSlot::new(state),
+                }));
+                if unsafe { (ole.register_drag_drop)(hwnd, dt.cast()) } == S_OK {
+                    drop_target = dt;
+                    unsafe {
+                        (*state).drop_target = dt;
+                        (*state).drag_drop_registered = true;
+                    }
+                } else {
+                    unsafe { dt_release(dt) };
+                }
+            }
+        }
+        if drop_target.is_null() {
+            unsafe { DragAcceptFiles(hwnd, 1) };
+        }
+        Self {
+            hwnd,
+            drop_target,
+            owner_thread_id,
+            ole_inited,
+        }
+    }
+
+    fn revoke_and_detach(&mut self, state: *mut Win32State) {
+        let current_tid = unsafe { GetCurrentThreadId() };
+        let on_owner_thread = current_tid == self.owner_thread_id;
+        debug_assert!(
+            on_owner_thread,
+            "Win32 OLE DropTarget must be torn down on its creating thread (owner={}, current={})",
+            self.owner_thread_id, current_tid
+        );
+        unsafe {
+            if !self.drop_target.is_null() {
+                (*self.drop_target).slot.detach();
+                if !state.is_null() {
+                    (*state).drop_target = null_mut();
+                    if (*state).drag_drop_registered {
+                        (*state).drag_drop_registered = false;
+                        if on_owner_thread
+                            && (*state).alive
+                            && let Some(ole) = ole32()
+                        {
+                            let _ = (ole.revoke_drag_drop)(self.hwnd);
+                        }
+                    }
+                }
+                dt_release(self.drop_target);
+                self.drop_target = null_mut();
+            }
+        }
+    }
+
+    fn uninit_ole(&mut self) {
+        if self.ole_inited {
+            let current_tid = unsafe { GetCurrentThreadId() };
+            let on_owner_thread = current_tid == self.owner_thread_id;
+            debug_assert!(
+                on_owner_thread,
+                "Win32 OleUninitialize must run on the OleInitialize thread (owner={}, current={})",
+                self.owner_thread_id, current_tid
+            );
+            if on_owner_thread && let Some(ole) = ole32() {
+                unsafe { (ole.ole_uninitialize)() };
+            }
+            self.ole_inited = false;
+        }
+    }
+}
+
+/// Thread-affine Win32 named mutex handle (`CreateMutexW` / `ReleaseMutex`).
+///
+/// Intentionally `!Send` and `!Sync`: Windows `ReleaseMutex` fails with `ERROR_NOT_OWNER` if
+/// invoked from a thread other than the acquiring thread, which would leave the mutex permanently
+/// locked until thread exit.
 #[derive(Debug)]
 pub(super) struct Win32NamedMutex {
     handle: Ptr,
     owned: bool,
+    owner_thread_id: u32,
 }
-
-unsafe impl Send for Win32NamedMutex {}
 
 impl Win32NamedMutex {
     pub(super) fn acquire(name: &str, timeout_ms: u32) -> Self {
+        let owner_thread_id = unsafe { GetCurrentThreadId() };
         let wide_name = wide(name);
         let handle = unsafe { CreateMutexW(null(), 0, wide_name.as_ptr()) };
         if handle.is_null() {
             return Self {
                 handle: null_mut(),
                 owned: false,
+                owner_thread_id,
             };
         }
         let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
         let owned = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
-        Self { handle, owned }
+        Self {
+            handle,
+            owned,
+            owner_thread_id,
+        }
     }
 }
 
 impl Drop for Win32NamedMutex {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            let current_tid = unsafe { GetCurrentThreadId() };
+            debug_assert_eq!(
+                current_tid, self.owner_thread_id,
+                "Win32NamedMutex dropped on wrong thread (owner={}, current={})",
+                self.owner_thread_id, current_tid
+            );
             unsafe {
-                if self.owned {
+                if self.owned && current_tid == self.owner_thread_id {
                     let _ = ReleaseMutex(self.handle);
                 }
                 let _ = CloseHandle(self.handle);
@@ -699,9 +856,7 @@ struct Win32AppBarState {
 }
 
 struct Win32State {
-    events: Vec<NativeEvent>,
-    ime_events: Vec<NativeImeEvent>,
-    file_drops: Vec<InboundDropEvent>,
+    events: NativeInputQueue,
     scale: f64,
     os_scale: f64,
     host_override: Option<f64>,
@@ -969,6 +1124,56 @@ fn user32_proc(name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> i
         None
     } else {
         unsafe { GetProcAddress(h, name.as_ptr().cast()) }
+    }
+}
+
+/// RAII scope that temporarily switches the calling thread's DPI awareness context to match a
+/// parent HWND (Windows 10 1607+ mixed-mode DPI hosting) and unconditionally restores the
+/// previous context on drop (including early returns or unwinds).
+struct ParentDpiScope {
+    _restore: ScopeRestore<Box<dyn FnOnce()>>,
+}
+
+impl ParentDpiScope {
+    fn enter(parent: Ptr) -> Self {
+        if parent.is_null() {
+            return Self {
+                _restore: ScopeRestore::new(None),
+            };
+        }
+        let Some(get_ctx) = user32_proc(c"GetWindowDpiAwarenessContext") else {
+            return Self {
+                _restore: ScopeRestore::new(None),
+            };
+        };
+        let Some(set_ctx) = user32_proc(c"SetThreadDpiAwarenessContext") else {
+            return Self {
+                _restore: ScopeRestore::new(None),
+            };
+        };
+        let get_ctx: unsafe extern "system" fn(Ptr) -> Ptr =
+            unsafe { std::mem::transmute(get_ctx) };
+        let set_ctx: unsafe extern "system" fn(Ptr) -> Ptr =
+            unsafe { std::mem::transmute(set_ctx) };
+        let parent_ctx = unsafe { get_ctx(parent) };
+        if parent_ctx.is_null() {
+            return Self {
+                _restore: ScopeRestore::new(None),
+            };
+        }
+        let prev_ctx = unsafe { set_ctx(parent_ctx) };
+        if prev_ctx.is_null() {
+            return Self {
+                _restore: ScopeRestore::new(None),
+            };
+        }
+        let prev_addr = prev_ctx as usize;
+        Self {
+            _restore: ScopeRestore::new(Some(Box::new(move || {
+                // SAFETY: `prev_addr` was returned by `SetThreadDpiAwarenessContext` on this thread.
+                let _ = unsafe { set_ctx(prev_addr as Ptr) };
+            }))),
+        }
     }
 }
 fn dpi_for_window(hwnd: Ptr) -> u32 {
@@ -1259,8 +1464,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             remove_appbar(hwnd, ptr);
             let st = &mut *ptr;
             if !st.drop_target.is_null() {
-                (*st.drop_target).detached.store(true, Ordering::Release);
-                (*st.drop_target).state = null_mut();
+                (*st.drop_target).slot.detach();
                 st.drop_target = null_mut();
             }
             if st.drag_drop_registered {
@@ -1467,8 +1671,35 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             0
         }
         0x0215 => {
-            unsafe { &mut *ptr }.captured_mask = 0;
+            // WM_CAPTURECHANGED: emit PointerCancel when capture was stolen externally while
+            // buttons were held (normal button-up clears captured_mask before ReleaseCapture).
+            let st = unsafe { &mut *ptr };
+            if st.captured_mask != 0 {
+                st.captured_mask = 0;
+                st.events.push(NativeEvent::PointerCancel);
+            }
             0
+        }
+        0x001F | 0x024C => {
+            // WM_CANCELMODE (0x001F) / WM_POINTERCAPTURECHANGED (0x024C): release capture,
+            // cancel active pointer gesture & IME composition cleanly.
+            let had_capture = unsafe { GetCapture() } == hwnd;
+            let st = unsafe { &mut *ptr };
+            st.captured_mask = 0;
+            st.high_surrogate = None;
+            st.last_keydown_vk = None;
+            if std::mem::take(&mut st.ime_composing) {
+                st.events.push_ime(NativeImeEvent::Clear);
+            }
+            st.events.push(NativeEvent::PointerCancel);
+            if had_capture {
+                unsafe { ReleaseCapture() };
+            }
+            if msg == 0x001F {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            } else {
+                0
+            }
         }
         0x0201 | 0x0204 | 0x0207 => {
             let (btn, bit) = match msg {
@@ -1580,23 +1811,32 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             if std::mem::take(&mut st.skip_char) {
                 return 0;
             }
-            let ch_opt = if (0xD800..=0xDBFF).contains(&code) {
-                st.high_surrogate = Some(code);
-                None
-            } else if (0xDC00..=0xDFFF).contains(&code) {
-                st.high_surrogate
-                    .take()
-                    .and_then(|hi| String::from_utf16(&[hi, code]).ok())
-                    .and_then(|s| s.chars().next())
-            } else {
-                st.high_surrogate = None;
-                char::from_u32(u32::from(code))
-            };
-            if let Some(ch) = ch_opt {
+            if let Some(ch) = win32_decode_utf16_char(&mut st.high_surrogate, code) {
                 let mods = win_mods();
-                win32_apply_char(&mut st.events, &mut st.last_keydown_vk, ch, mods);
+                win32_apply_char_queue(&mut st.events, &mut st.last_keydown_vk, ch, mods);
             }
             0
+        }
+        0x0109 => {
+            // WM_UNICHAR: respond TRUE (1) to UNICODE_NOCHAR (0xFFFF) handshake, and deliver
+            // UTF-32 Unicode scalar values (including astral characters) directly into the queue.
+            match win32_decode_unichar(wp) {
+                Win32UniChar::NoCharHandshake => 1,
+                Win32UniChar::Scalar(ch) => {
+                    let st = unsafe { &mut *ptr };
+                    st.high_surrogate = None;
+                    if std::mem::take(&mut st.skip_char) {
+                        return 0;
+                    }
+                    let mods = win_mods();
+                    win32_apply_char_queue(&mut st.events, &mut st.last_keydown_vk, ch, mods);
+                    0
+                }
+                Win32UniChar::Invalid => {
+                    unsafe { &mut *ptr }.high_surrogate = None;
+                    0
+                }
+            }
         }
         0x0101 | 0x0105 => {
             let st = unsafe { &mut *ptr };
@@ -1649,9 +1889,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             {
                 let st = unsafe { &mut *ptr };
                 if st.ime_composing {
-                    st.ime_events.push(NativeImeEvent::Clear);
+                    st.events.push_ime(NativeImeEvent::Clear);
                 }
-                st.ime_events.push(NativeImeEvent::Commit(committed));
+                st.events.push_ime(NativeImeEvent::Commit(committed));
                 consumed_result = true;
             }
             if (flags & GCS_COMPSTR) != 0
@@ -1659,10 +1899,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             {
                 let st = unsafe { &mut *ptr };
                 if preedit.is_empty() {
-                    st.ime_events.push(NativeImeEvent::Clear);
+                    st.events.push_ime(NativeImeEvent::Clear);
                 } else {
                     st.ime_composing = true;
-                    st.ime_events.push(NativeImeEvent::Preedit(preedit));
+                    st.events.push_ime(NativeImeEvent::Preedit(preedit));
                 }
             }
             if consumed_result {
@@ -1674,7 +1914,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         WM_IME_ENDCOMPOSITION => {
             let st = unsafe { &mut *ptr };
             if std::mem::take(&mut st.ime_composing) {
-                st.ime_events.push(NativeImeEvent::Clear);
+                st.events.push_ime(NativeImeEvent::Clear);
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
@@ -1689,7 +1929,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             st.high_surrogate = None;
             st.last_keydown_vk = None;
             if std::mem::take(&mut st.ime_composing) {
-                st.ime_events.push(NativeImeEvent::Clear);
+                st.events.push_ime(NativeImeEvent::Clear);
             }
             st.events.push(NativeEvent::FocusChanged(false));
             0
@@ -1711,12 +1951,12 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             unsafe { DragFinish(hdrop) };
             if !paths.is_empty() {
                 let st = unsafe { &mut *ptr };
-                st.file_drops.push(InboundDropEvent::Hover {
+                st.events.push_file_drop(InboundDropEvent::Hover {
                     x: pt.x as f32,
                     y: pt.y as f32,
                 });
-                st.file_drops
-                    .push(InboundDropEvent::Drop(DropData::Files(paths)));
+                st.events
+                    .push_file_drop(InboundDropEvent::Drop(DropData::Files(paths)));
             }
             0
         }
@@ -1754,9 +1994,9 @@ pub(super) struct Win32Window {
     wake: Arc<Win32Wake>,
     bgra: Vec<u8>,
     granted_backdrop: crate::Backdrop,
-    drop_target: *mut Win32DropTarget,
-    ole_inited: bool,
+    drop_target_pin: DropTargetPin,
     class_registered: bool,
+    destroyed: bool,
 }
 
 impl std::fmt::Debug for Win32Window {
@@ -1798,6 +2038,7 @@ impl Win32Window {
         } else {
             (0x00CF_0000, 0)
         };
+        let _dpi_scope = ParentDpiScope::enter(parent as Ptr);
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
@@ -1814,6 +2055,7 @@ impl Win32Window {
                 null_mut(),
             )
         };
+        drop(_dpi_scope);
         if hwnd.is_null() {
             unregister_window_class(inst);
             return Err(WindowError::WindowCreateFailed);
@@ -1904,9 +2146,7 @@ impl Win32Window {
         let initial = client_size(hwnd, fallback_size);
         let cursor = unsafe { LoadCursorW(null_mut(), 32512 as *const u16) };
         let state = Box::into_raw(Box::new(Win32State {
-            events: Vec::new(),
-            ime_events: Vec::new(),
-            file_drops: Vec::new(),
+            events: NativeInputQueue::new(),
             scale,
             os_scale: scale,
             host_override: None,
@@ -1937,35 +2177,9 @@ impl Win32Window {
             SetWindowLongPtrW(hwnd, -21, state as isize);
         }
 
-        // Prefer OLE IDropTarget for modern Enter/Hover/Leave/Drop semantics; fall back to WM_DROPFILES if OLE unavailable.
-        let mut drop_target: *mut Win32DropTarget = null_mut();
-        let mut ole_inited = false;
-        if let Some(ole) = ole32() {
-            let hr = unsafe { (ole.ole_initialize)(null_mut()) };
-            if hr == S_OK || hr == S_FALSE {
-                ole_inited = true;
-                let dt = Box::into_raw(Box::new(Win32DropTarget {
-                    vtbl: &DROP_TARGET_VTBL,
-                    refs: AtomicU32::new(1),
-                    detached: AtomicBool::new(false),
-                    hwnd,
-                    state,
-                    has_files: false,
-                }));
-                if unsafe { (ole.register_drag_drop)(hwnd, dt.cast()) } == S_OK {
-                    drop_target = dt;
-                    unsafe {
-                        (*state).drop_target = dt;
-                        (*state).drag_drop_registered = true;
-                    }
-                } else {
-                    unsafe { dt_release(dt) };
-                }
-            }
-        }
-        if drop_target.is_null() {
-            unsafe { DragAcceptFiles(hwnd, 1) };
-        }
+        // Prefer OLE IDropTarget (creating-thread-pinned) for Enter/Hover/Leave/Drop semantics;
+        // fall back to WM_DROPFILES if OLE is unavailable.
+        let drop_target_pin = DropTargetPin::register(hwnd, state);
 
         Self {
             hinstance,
@@ -1975,9 +2189,9 @@ impl Win32Window {
             wake,
             bgra: Vec::new(),
             granted_backdrop: crate::Backdrop::Opaque,
-            drop_target,
-            ole_inited,
+            drop_target_pin,
             class_registered: true,
+            destroyed: false,
         }
     }
 
@@ -2172,6 +2386,7 @@ impl Win32Window {
         let style = 0x00C8_0000 | if req.resizable { 0x0004_0000 } else { 0 };
         let ex_style = 0x0000_0080;
         let bounds = outer_bounds(style, ex_style, dpi_for_window(self.hwnd), pw, ph);
+        let _dpi_scope = ParentDpiScope::enter(owner);
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
@@ -2188,6 +2403,7 @@ impl Win32Window {
                 null_mut(),
             )
         };
+        drop(_dpi_scope);
         if hwnd.is_null() {
             unregister_window_class(self.hinstance);
             return Err(WindowError::WindowCreateFailed);
@@ -2288,8 +2504,7 @@ impl Win32Window {
     }
     pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
         let state = unsafe { &*self.state };
-        if !state.events.is_empty() || !state.file_drops.is_empty() || !state.ime_events.is_empty()
-        {
+        if !state.events.is_empty() {
             return true;
         }
         let ms = timeout_ms.map_or(u32::MAX, |t| t.min(u32::MAX - 1));
@@ -2317,10 +2532,10 @@ impl Win32Window {
                 }
             }
         }
-        out.append(&mut unsafe { &mut *self.state }.events);
+        unsafe { &mut *self.state }.events.drain_into(out);
     }
     pub(super) fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
-        out.append(&mut unsafe { &mut *self.state }.ime_events);
+        unsafe { &mut *self.state }.events.drain_ime_into(out);
     }
     pub(super) fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
         let (alive, scale) = {
@@ -2333,7 +2548,9 @@ impl Win32Window {
         }
     }
     pub(super) fn poll_file_drops(&mut self, out: &mut Vec<InboundDropEvent>) {
-        out.append(&mut unsafe { &mut *self.state }.file_drops);
+        unsafe { &mut *self.state }
+            .events
+            .drain_file_drops_into(out);
     }
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
         if !unsafe { (*self.state).alive } {
@@ -2429,40 +2646,34 @@ impl Win32Window {
         }
     }
     pub(super) fn destroy(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
+        self.drop_target_pin.revoke_and_detach(self.state);
         unsafe {
-            if !self.drop_target.is_null() {
-                (*self.drop_target).detached.store(true, Ordering::Release);
-                (*self.drop_target).state = null_mut();
-                (*self.state).drop_target = null_mut();
-                if (*self.state).drag_drop_registered {
-                    (*self.state).drag_drop_registered = false;
-                    if let Some(ole) = ole32()
-                        && (*self.state).alive
-                    {
-                        let _ = (ole.revoke_drag_drop)(self.hwnd);
-                    }
+            if !self.state.is_null() {
+                if (*self.state).alive {
+                    remove_appbar(self.hwnd, self.state);
+                    SetWindowLongPtrW(self.hwnd, -21, 0);
+                    DestroyWindow(self.hwnd);
+                } else if let Some(ab) = (*self.state).appbar.as_mut() {
+                    ab.registered = false;
                 }
-                dt_release(self.drop_target);
-                self.drop_target = null_mut();
-            }
-            if (*self.state).alive {
-                remove_appbar(self.hwnd, self.state);
-                SetWindowLongPtrW(self.hwnd, -21, 0);
-                DestroyWindow(self.hwnd);
-            } else if let Some(ab) = (*self.state).appbar.as_mut() {
-                ab.registered = false;
-            }
-            drop(Box::from_raw(self.state));
-            if self.ole_inited {
-                if let Some(ole) = ole32() {
-                    (ole.ole_uninitialize)();
-                }
-                self.ole_inited = false;
-            }
-            if self.class_registered {
-                self.class_registered = false;
-                unregister_window_class(self.hinstance);
+                drop(Box::from_raw(self.state));
+                self.state = null_mut();
             }
         }
+        self.drop_target_pin.uninit_ole();
+        if self.class_registered {
+            self.class_registered = false;
+            unregister_window_class(self.hinstance);
+        }
+    }
+}
+
+impl Drop for Win32Window {
+    fn drop(&mut self) {
+        self.destroy();
     }
 }

@@ -9,8 +9,8 @@ use super::wayland_input::{
     WlClipboardSource, clipboard_source_listener, read_clipboard_pipe, sweep_clipboard_sources,
 };
 use super::{
-    NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods, RawSurfaceHandle,
-    WindowError, rgba_to_bgra,
+    NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey, NativeMods,
+    RawSurfaceHandle, WindowError, rgba_to_bgra,
 };
 use rustix::event::epoll;
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
@@ -213,7 +213,7 @@ pub(super) struct WlInputState {
     last_time: u32,
     pub(super) outbound_sources: Vec<*mut super::dnd_outbound::WlOutboundSource>,
     clipboard_sources: Vec<*mut WlClipboardSource>,
-    events: Vec<NativeEvent>,
+    pub(super) events: NativeInputQueue,
     pub(super) keys: crate::keys::KeyGate,
     raw_mods: u32,
 }
@@ -257,7 +257,7 @@ impl WlInputState {
             last_time: 0,
             outbound_sources: Vec::new(),
             clipboard_sources: Vec::new(),
-            events: Vec::new(),
+            events: NativeInputQueue::new(),
             keys: crate::keys::KeyGate::default(),
             raw_mods: 0,
         }
@@ -579,6 +579,7 @@ unsafe extern "C" fn ti_enter(d: Ptr, _: Ptr, surf: Ptr) {
     }
     let st = unsafe { &mut *d.cast::<WlInputState>() };
     st.ime.on_enter(surf == st.surface);
+    st.ime.flush_into(&mut st.events);
     st.apply_text_input_state();
 }
 unsafe extern "C" fn ti_leave(d: Ptr, _: Ptr, surf: Ptr) {
@@ -588,6 +589,7 @@ unsafe extern "C" fn ti_leave(d: Ptr, _: Ptr, surf: Ptr) {
     let st = unsafe { &mut *d.cast::<WlInputState>() };
     if surf == st.surface || st.ime.focused_on_self {
         st.ime.on_leave();
+        st.ime.flush_into(&mut st.events);
     }
 }
 unsafe extern "C" fn ti_preedit(d: Ptr, _: Ptr, text: *const c_char, _: i32, _: i32) {
@@ -619,7 +621,9 @@ unsafe extern "C" fn ti_done(d: Ptr, _: Ptr, _: u32) {
     if d.is_null() {
         return;
     }
-    unsafe { &mut *d.cast::<WlInputState>() }.ime.on_done();
+    let st = unsafe { &mut *d.cast::<WlInputState>() };
+    st.ime.on_done();
+    st.ime.flush_into(&mut st.events);
 }
 static ZWP_TEXT_INPUT_V3_LISTENER: ZwpTextInputV3Listener = ZwpTextInputV3Listener {
     enter: ti_enter,
@@ -861,10 +865,10 @@ struct WpFracScaleListener {
     preferred_scale: unsafe extern "C" fn(Ptr, Ptr, u32),
 }
 
-pub(super) fn apply_preferred_scale(
+pub(super) fn apply_preferred_scale_queue(
     pending: &mut Option<f64>,
     input_scale: &mut f32,
-    events: &mut Vec<NativeEvent>,
+    events: &mut NativeInputQueue,
     scale_120: u32,
 ) -> Option<f64> {
     if scale_120 == 0 {
@@ -878,6 +882,19 @@ pub(super) fn apply_preferred_scale(
         events.push(NativeEvent::ScaleChanged(s));
     }
     Some(s)
+}
+
+#[cfg(test)]
+pub(super) fn apply_preferred_scale(
+    pending: &mut Option<f64>,
+    input_scale: &mut f32,
+    events: &mut Vec<NativeEvent>,
+    scale_120: u32,
+) -> Option<f64> {
+    let mut q = NativeInputQueue::new();
+    let res = apply_preferred_scale_queue(pending, input_scale, &mut q, scale_120);
+    q.drain_into(events);
+    res
 }
 pub(super) fn layer_physical_size((cw, ch): (u32, u32), scale: f64) -> (u32, u32) {
     let s = if scale.is_finite() && scale > 0.0 {
@@ -988,12 +1005,108 @@ unsafe extern "C" fn wp_frac_preferred_scale(data: Ptr, _: Ptr, scale: u32) {
         return;
     }
     let st = unsafe { &mut *data.cast::<WlInputState>() };
-    apply_preferred_scale(
+    apply_preferred_scale_queue(
         &mut st.pending_preferred_scale,
         &mut st.scale,
         &mut st.events,
         scale,
     );
+}
+
+/// Async Wayland surface readiness state machine.
+///
+/// Replaces blocking synchronous `wl_display_roundtrip` waits after `xdg_surface` /
+/// `zwlr_layer_surface_v1` creation so a stalled compositor cannot freeze the DAW UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaylandSurfaceReadiness {
+    /// Surface is ready for buffer attach/commit (`wl_subsurface`, `clap_embedded`, or configured shell surface).
+    Ready,
+    /// Shell surface sent its initial empty `wl_surface::commit` + non-blocking flush and awaits
+    /// the compositor's first `configure` event before attaching a buffer.
+    AwaitingInitialConfigure,
+}
+
+impl WaylandSurfaceReadiness {
+    #[must_use]
+    pub(super) const fn can_commit_buffer(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// Transitions `AwaitingInitialConfigure -> Ready` when the compositor's first configure arrives.
+    /// Returns `true` when transitioning so the caller emits `NativeEvent::Expose`.
+    pub(super) fn on_configure(&mut self, configured: bool) -> bool {
+        if configured && matches!(self, Self::AwaitingInitialConfigure) {
+            *self = Self::Ready;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resets a shell surface back to `AwaitingInitialConfigure` after an unmap (`set_visible(false)`).
+    ///
+    /// Per `xdg-shell` / `wlr-layer-shell`, committing a null buffer unmaps the surface, and
+    /// remapping MUST send a fresh empty `wl_surface::commit` and await a new `configure` +
+    /// `ack_configure` before attaching any CPU (`wl_shm`) or GPU (Vulkan) buffer.
+    pub(super) fn reset_for_remap(&mut self) {
+        *self = Self::AwaitingInitialConfigure;
+    }
+}
+
+/// Protocol action returned by [`wayland_set_visible_transition`] for `set_visible`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaylandVisibilityAction {
+    /// Attach a null buffer and commit to unmap the surface.
+    Unmap,
+    /// Send an empty `wl_surface::commit` (no buffer) and wait for a fresh `configure`.
+    RequestRemapConfigure,
+    /// Non-shell subsurface or already-configured surface: safe to reattach/expose.
+    ReattachOrExpose,
+}
+
+pub(super) fn wayland_set_visible_transition(
+    readiness: &mut WaylandSurfaceReadiness,
+    xdg_configured: &mut bool,
+    requires_shell_configure: bool,
+    visible: bool,
+) -> WaylandVisibilityAction {
+    if !visible {
+        if requires_shell_configure {
+            readiness.reset_for_remap();
+            *xdg_configured = false;
+        }
+        WaylandVisibilityAction::Unmap
+    } else if requires_shell_configure {
+        if !readiness.can_commit_buffer() {
+            *xdg_configured = false;
+            WaylandVisibilityAction::RequestRemapConfigure
+        } else {
+            WaylandVisibilityAction::ReattachOrExpose
+        }
+    } else {
+        WaylandVisibilityAction::ReattachOrExpose
+    }
+}
+
+/// Ordered Wayland teardown phases enforced by [`WaylandWindow::destroy`] and struct drop order.
+///
+/// Proxies whose listeners hold raw pointers to `WlInputState` or `WlXdgState` (including
+/// `wl_surface` / `wl_subsurface`) MUST be destroyed before freeing those heap allocations,
+/// and all child proxies MUST be destroyed before `wl_event_queue`, `wl_display`, and `dlclose`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaylandTeardownPhase {
+    ShmSlots,
+    RegistryAndRegState,
+    SeatInputChildren,
+    ShellAndExtensionProxies,
+    FrameCallback,
+    SurfaceAndSubsurface,
+    BoxedXdgAndInputState,
+    CoreGlobals,
+    EventQueue,
+    DisplayDisconnect,
+    LibraryClose,
 }
 
 struct WlXdgState {
@@ -1002,6 +1115,7 @@ struct WlXdgState {
     compositor_ver: u32,
     input: *mut WlInputState,
     scale: f64,
+    configured: bool,
     close_pending: bool,
     pending_resize: Option<(u32, u32)>,
     bounds_logical: Option<(u32, u32)>,
@@ -1023,7 +1137,8 @@ unsafe extern "C" fn xdg_surface_configure(data: Ptr, xdg_surf: Ptr, serial: u32
     if data.is_null() {
         return;
     }
-    let st = unsafe { &*data.cast::<WlXdgState>() };
+    let st = unsafe { &mut *data.cast::<WlXdgState>() };
+    st.configured = true;
     unsafe {
         (st.marshal_flags)(xdg_surf, 4, null(), 1, 0, serial);
         (st.marshal_flags)(st.surface, 6, null(), st.compositor_ver, 0);
@@ -1163,6 +1278,7 @@ unsafe extern "C" fn zwlr_layer_surface_configure(
         return;
     }
     let st = unsafe { &mut *data.cast::<WlXdgState>() };
+    st.configured = true;
     unsafe { (st.marshal_flags)(layer_surf, 6, null(), 1, 0, serial) };
     if w > 0 && h > 0 {
         st.layer_configured = Some((w, h));
@@ -1640,59 +1756,244 @@ impl ShmSlot {
     }
 }
 
-pub(super) struct WaylandWindow {
-    lib: Ptr,
+/// Maximum wait for a bounded initial Wayland `wl_display::sync` handshake so a stalled
+/// compositor cannot deadlock the DAW UI thread.
+const WAYLAND_INIT_SYNC_TIMEOUT_MS: u64 = 250;
+
+struct WlSyncDone {
+    done: AtomicBool,
+    proxy_destroy: unsafe extern "C" fn(Ptr),
+}
+
+unsafe extern "C" fn wl_sync_done(data: Ptr, cb: Ptr, _: u32) {
+    if !data.is_null() {
+        let st = unsafe { &*data.cast::<WlSyncDone>() };
+        st.done.store(true, Ordering::Release);
+        if !cb.is_null() {
+            unsafe { (st.proxy_destroy)(cb) };
+        }
+    }
+}
+
+static WL_SYNC_CALLBACK_LISTENER: WlCallbackListener = WlCallbackListener { done: wl_sync_done };
+
+struct BoundedSyncFns {
+    marshal_flags: WlMarshalFlagsFn,
+    proxy_destroy: unsafe extern "C" fn(Ptr),
+    proxy_add_listener: unsafe extern "C" fn(Ptr, *const *const c_void, Ptr) -> c_int,
+    proxy_create_wrapper: Option<unsafe extern "C" fn(Ptr) -> Ptr>,
+    proxy_wrapper_destroy: Option<unsafe extern "C" fn(Ptr)>,
+    proxy_set_queue: Option<unsafe extern "C" fn(Ptr, Ptr)>,
+    flush: unsafe extern "C" fn(Ptr) -> c_int,
+    get_fd: unsafe extern "C" fn(Ptr) -> c_int,
+    prepare_read: unsafe extern "C" fn(Ptr) -> c_int,
+    prepare_read_queue: Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>,
+    read_events: unsafe extern "C" fn(Ptr) -> c_int,
+    cancel_read: unsafe extern "C" fn(Ptr),
+    dispatch_pending: unsafe extern "C" fn(Ptr) -> c_int,
+    dispatch_queue_pending: Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>,
+    callback_iface: *const c_void,
+}
+
+/// Non-blocking / bounded `wl_display::sync` replacement for unbounded `wl_display_roundtrip`.
+///
+/// Sends `wl_display::sync` on `queue` (or default queue if null), flushes, and polls the
+/// Wayland socket with a strict deadline (`timeout_ms`) so a stalled compositor fails cleanly
+/// instead of freezing the DAW UI thread indefinitely.
+unsafe fn bounded_wayland_sync(
     dpy: Ptr,
     queue: Ptr,
-    registry: Ptr,
+    fns: &BoundedSyncFns,
+    timeout_ms: u64,
+) -> bool {
+    if dpy.is_null() || fns.callback_iface.is_null() {
+        return false;
+    }
+    let dpy_target = if !queue.is_null()
+        && let (Some(cw), Some(psq)) = (fns.proxy_create_wrapper, fns.proxy_set_queue)
+    {
+        let w = unsafe { cw(dpy) };
+        if !w.is_null() {
+            unsafe { psq(w, queue) };
+            w
+        } else {
+            dpy
+        }
+    } else {
+        dpy
+    };
+    let cb = unsafe {
+        (fns.marshal_flags)(
+            dpy_target,
+            0, // wl_display::sync
+            fns.callback_iface,
+            1,
+            0,
+            null::<c_void>(),
+        )
+    };
+    if dpy_target != dpy
+        && let Some(wd) = fns.proxy_wrapper_destroy
+    {
+        unsafe { wd(dpy_target) };
+    }
+    if cb.is_null() {
+        return false;
+    }
+    if !queue.is_null()
+        && let Some(psq) = fns.proxy_set_queue
+    {
+        unsafe { psq(cb, queue) };
+    }
+    let sync_state = WlSyncDone {
+        done: AtomicBool::new(false),
+        proxy_destroy: fns.proxy_destroy,
+    };
+    unsafe {
+        (fns.proxy_add_listener)(
+            cb,
+            (&WL_SYNC_CALLBACK_LISTENER as *const WlCallbackListener).cast(),
+            (&raw const sync_state).cast_mut().cast(),
+        );
+    }
+    let disp = |d: Ptr, q: Ptr| -> c_int {
+        if !q.is_null()
+            && let Some(dq) = fns.dispatch_queue_pending
+        {
+            unsafe { dq(d, q) }
+        } else {
+            unsafe { (fns.dispatch_pending)(d) }
+        }
+    };
+    let prep = |d: Ptr, q: Ptr| -> c_int {
+        if !q.is_null()
+            && let Some(pq) = fns.prepare_read_queue
+        {
+            unsafe { pq(d, q) }
+        } else {
+            unsafe { (fns.prepare_read)(d) }
+        }
+    };
+    let fd = unsafe { (fns.get_fd)(dpy) };
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let _ = unsafe { (fns.flush)(dpy) };
+    while !sync_state.done.load(Ordering::Acquire) {
+        if disp(dpy, queue) < 0 {
+            break;
+        }
+        if sync_state.done.load(Ordering::Acquire) {
+            break;
+        }
+        if prep(dpy, queue) != 0 {
+            continue;
+        }
+        let _ = unsafe { (fns.flush)(dpy) };
+        let now = Instant::now();
+        if now >= deadline {
+            unsafe { (fns.cancel_read)(dpy) };
+            break;
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as c_int;
+        let mut pfd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let n = unsafe { poll(&raw mut pfd, 1, rem_ms) };
+        if n <= 0 || (pfd.revents & (POLLHUP | POLLERR)) != 0 {
+            unsafe { (fns.cancel_read)(dpy) };
+            if n < 0 || (pfd.revents & (POLLHUP | POLLERR)) != 0 {
+                break;
+            }
+            continue;
+        }
+        if (pfd.revents & POLLIN) != 0 {
+            if unsafe { (fns.read_events)(dpy) } != 0 {
+                break;
+            }
+            if disp(dpy, queue) < 0 {
+                break;
+            }
+        } else {
+            unsafe { (fns.cancel_read)(dpy) };
+        }
+    }
+    let finished = sync_state.done.load(Ordering::Acquire);
+    if !finished {
+        // Destroy the timed-out wl_callback before `sync_state` goes out of scope so
+        // libwayland cannot later invoke `wl_sync_done` with a dangling stack pointer.
+        unsafe { (fns.proxy_destroy)(cb) };
+    }
+    finished
+}
+
+/// Native Wayland window handle.
+///
+/// Field declaration order mirrors the required child-before-parent teardown sequence (also
+/// enforced explicitly in [`Self::destroy`]):
+/// 1. SHM slots and child role/extension proxies (`layer_surface`, `xdg_toplevel`, `xdg_surface`,
+///    `clap_embedded`, `viewport`, `frac_scale`, `ext_bg_surf`, `kde_blur`, `zxdg_imported`).
+/// 2. Surface hierarchy (`subsurface`, `surface`) — destroyed before freeing listener user_data.
+/// 3. Boxed listener state (`frame_cb`, `xdg_state`, `input`, `reg_state`) and `fallback_epoll`.
+/// 4. Bound globals (`seat`, `outputs`, shell/extension managers, `subcompositor`, `shm`, `compositor`, `registry`).
+/// 5. Event queue (`queue`), Wayland display (`dpy`), and `libwayland-client` handle (`lib`).
+pub(super) struct WaylandWindow {
+    slots: [ShmSlot; 2],
+    next_slot: usize,
+    layer_surface: Ptr,
+    xdg_toplevel: Ptr,
+    xdg_surface: Ptr,
+    clap_embedded: Ptr,
+    zxdg_imported: Ptr,
+    ext_bg_surf: Ptr,
+    kde_blur: Ptr,
+    viewport: Ptr,
+    frac_scale: Ptr,
+    subsurface: Ptr,
+    pub(super) surface: Ptr,
+    frame_cb: *mut WlFrameCallbackState,
+    xdg_state: *mut WlXdgState,
+    pub(super) input: *mut WlInputState,
     reg_state: *mut WlRegState,
-    owns_display: bool,
-    is_nested: bool,
-    pub(super) compositor: Ptr,
-    pub(super) compositor_ver: u32,
-    pub(super) shm: Ptr,
-    subcompositor: Ptr,
+    fallback_epoll: Option<OwnedFd>,
+    text_input_mgr: Ptr,
+    cursor_manager: Ptr,
+    pub(super) data_manager: Ptr,
     seat: Ptr,
     outputs: Vec<*mut WlOutputEntry>,
     xdg_output_mgr: Ptr,
-    cursor_manager: Ptr,
-    pub(super) data_manager: Ptr,
-    text_input_mgr: Ptr,
-    pub(super) surface: Ptr,
-    subsurface: Ptr,
-    xdg_wm_base: Ptr,
-    xdg_surface: Ptr,
-    xdg_toplevel: Ptr,
     layer_shell: Ptr,
     layer_shell_ver: u32,
-    layer_surface: Ptr,
+    xdg_wm_base: Ptr,
+    clap_embed: Ptr,
+    zxdg_importer: Ptr,
+    xdg_activation: Ptr,
+    ext_bg_mgr: Ptr,
+    kde_blur_mgr: Ptr,
+    viewporter: Ptr,
+    frac_mgr: Ptr,
+    subcompositor: Ptr,
+    pub(super) shm: Ptr,
+    pub(super) compositor: Ptr,
+    pub(super) compositor_ver: u32,
+    registry: Ptr,
+    queue: Ptr,
+    dpy: Ptr,
+    lib: Ptr,
+    owns_display: bool,
+    is_nested: bool,
+    readiness: WaylandSurfaceReadiness,
     dock_options: Option<crate::shell::DockOptions>,
     dock_reserved: bool,
     granted_backdrop: crate::Backdrop,
     backdrop_region: Option<(i32, i32)>,
-    clap_embed: Ptr,
-    clap_embedded: Ptr,
-    zxdg_importer: Ptr,
-    zxdg_imported: Ptr,
-    xdg_activation: Ptr,
-    ext_bg_mgr: Ptr,
-    ext_bg_surf: Ptr,
-    kde_blur_mgr: Ptr,
-    kde_blur: Ptr,
-    viewporter: Ptr,
-    viewport: Ptr,
-    frac_mgr: Ptr,
-    frac_scale: Ptr,
-    xdg_state: *mut WlXdgState,
-    pub(super) input: *mut WlInputState,
-    frame_cb: *mut WlFrameCallbackState,
-    slots: [ShmSlot; 2],
-    next_slot: usize,
     buf_w: u32,
     buf_h: u32,
     pub(super) scale: f64,
     pub(super) wake: Arc<WakeFd>,
-    fallback_epoll: Option<OwnedFd>,
     bgra: Vec<u8>,
     last_transient: Option<String>,
     last_activation_token: Option<String>,
@@ -1805,11 +2106,6 @@ impl WaylandWindow {
             unsafe extern "C" fn(c_int) -> Ptr
         );
         let disconnect = sym!(lib, "wl_display_disconnect", unsafe extern "C" fn(Ptr));
-        let roundtrip = sym!(
-            lib,
-            "wl_display_roundtrip",
-            unsafe extern "C" fn(Ptr) -> c_int
-        );
         let dispatch_pending = sym!(
             lib,
             "wl_display_dispatch_pending",
@@ -1849,11 +2145,6 @@ impl WaylandWindow {
         );
         let proxy_wrapper_destroy =
             opt_sym!(lib, "wl_proxy_wrapper_destroy", unsafe extern "C" fn(Ptr));
-        let roundtrip_queue = opt_sym!(
-            lib,
-            "wl_display_roundtrip_queue",
-            unsafe extern "C" fn(Ptr, Ptr) -> c_int
-        );
         let dispatch_queue_pending = opt_sym!(
             lib,
             "wl_display_dispatch_queue_pending",
@@ -1920,6 +2211,7 @@ impl WaylandWindow {
             reg_state: null_mut(),
             owns_display,
             is_nested: nested.is_some(),
+            readiness: WaylandSurfaceReadiness::Ready,
             compositor: null_mut(),
             compositor_ver: 1,
             shm: null_mut(),
@@ -1961,6 +2253,7 @@ impl WaylandWindow {
                 compositor_ver: 1,
                 input: null_mut(),
                 scale: 1.0,
+                configured: false,
                 close_pending: false,
                 pending_resize: None,
                 bounds_logical: None,
@@ -2076,14 +2369,22 @@ impl WaylandWindow {
             text_input_mgr: null_mut(),
         }));
         win.reg_state = reg_ptr;
-        let do_roundtrip = |d: Ptr, q: Ptr| -> c_int {
-            if !q.is_null()
-                && let Some(rtq) = roundtrip_queue
-            {
-                unsafe { rtq(d, q) }
-            } else {
-                unsafe { roundtrip(d) }
-            }
+        let sync_fns = BoundedSyncFns {
+            marshal_flags,
+            proxy_destroy,
+            proxy_add_listener,
+            proxy_create_wrapper,
+            proxy_wrapper_destroy,
+            proxy_set_queue,
+            flush,
+            get_fd,
+            prepare_read,
+            prepare_read_queue,
+            read_events,
+            cancel_read,
+            dispatch_pending,
+            dispatch_queue_pending,
+            callback_iface,
         };
         let (data_version, xdg_version, seat_ver, xdg_output_mgr_ver, outputs_discovered) = unsafe {
             proxy_add_listener(
@@ -2091,7 +2392,7 @@ impl WaylandWindow {
                 (&WL_REGISTRY_LISTENER as *const WlRegistryListener).cast(),
                 reg_ptr.cast(),
             );
-            let rt = do_roundtrip(dpy, queue);
+            let synced = bounded_wayland_sync(dpy, queue, &sync_fns, WAYLAND_INIT_SYNC_TIMEOUT_MS);
             let reg = &mut *reg_ptr;
             reg.discovery_done = true;
             win.compositor = reg.compositor;
@@ -2114,7 +2415,7 @@ impl WaylandWindow {
             win.layer_shell_ver = reg.layer_shell_ver;
             win.xdg_output_mgr = reg.xdg_output_mgr;
             let outs: Vec<(u32, Ptr, u32)> = std::mem::take(&mut reg.outputs);
-            if rt < 0 || win.compositor.is_null() || win.shm.is_null() {
+            if !synced || win.compositor.is_null() || win.shm.is_null() {
                 for (_, op, ov) in outs {
                     if ov >= 3 {
                         marshal_flags(op, 0, null(), ov, WL_MARSHAL_FLAG_DESTROY);
@@ -2305,7 +2606,7 @@ impl WaylandWindow {
                 last_time: 0,
                 outbound_sources: Vec::new(),
                 clipboard_sources: Vec::new(),
-                events: Vec::new(),
+                events: NativeInputQueue::new(),
                 keys: crate::keys::KeyGate::default(),
                 raw_mods: 0,
             }));
@@ -2425,7 +2726,10 @@ impl WaylandWindow {
                 crate::shell::DockOptions::new(opts.edge, opts.thickness_px, opts.output.clone());
             clamped.namespace = opts.namespace.clone();
             if !win.outputs.is_empty() && clamped.output.is_some() {
-                let _ = do_roundtrip(dpy, queue);
+                // Bounded sync to resolve wl_output::name before binding layer_surface to a named output.
+                let _ = unsafe {
+                    bounded_wayland_sync(dpy, queue, &sync_fns, WAYLAND_INIT_SYNC_TIMEOUT_MS)
+                };
             }
             if !win.layer_shell.is_null() {
                 let target_out = clamped
@@ -2471,7 +2775,12 @@ impl WaylandWindow {
                         let kb_mode: u32 = if win.layer_shell_ver >= 4 { 2 } else { 0 };
                         marshal_flags(ls, 4, null(), win.layer_shell_ver, 0, kb_mode);
                         marshal_flags(win.surface, 6, null(), win.compositor_ver, 0);
-                        let _ = do_roundtrip(dpy, queue);
+                        // Non-blocking flush + async readiness: layer_surface configure arrives via
+                        // the normal event loop instead of blocking the DAW UI thread on roundtrip.
+                        win.readiness = WaylandSurfaceReadiness::AwaitingInitialConfigure;
+                        win.flush_track();
+                        let _ = win.dispatch_with_timeout(Some(0));
+                        win.readiness.on_configure((*win.xdg_state).configured);
                         win.dock_reserved = true;
                     }
                 }
@@ -2506,7 +2815,9 @@ impl WaylandWindow {
                     win.xdg_state.cast(),
                 );
                 marshal_flags(win.surface, 6, null(), win.compositor_ver, 0);
-                let _ = do_roundtrip(dpy, queue);
+                // Non-blocking flush + immediate zero-timeout drain: never stall the DAW UI thread.
+                win.flush_track();
+                let _ = win.dispatch_with_timeout(Some(0));
                 if (*win.xdg_state).close_pending {
                     return Err(WindowError::WindowCreateFailed);
                 }
@@ -2558,7 +2869,12 @@ impl WaylandWindow {
                         }
                     }
                     marshal_flags(win.surface, 6, null(), win.compositor_ver, 0);
-                    let _ = do_roundtrip(dpy, queue);
+                    // Non-blocking flush + async readiness: xdg_surface::configure transitions
+                    // `readiness` -> `Ready` in `poll_events` / `present_rgba8` without blocking init.
+                    win.readiness = WaylandSurfaceReadiness::AwaitingInitialConfigure;
+                    win.flush_track();
+                    let _ = win.dispatch_with_timeout(Some(0));
+                    win.readiness.on_configure((*win.xdg_state).configured);
                 }
             }
         } else if !win.dock_reserved
@@ -2567,7 +2883,10 @@ impl WaylandWindow {
                 || !win.input.is_null()
                 || !win.frac_scale.is_null())
         {
-            let _ = do_roundtrip(dpy, queue);
+            // Non-blocking flush + zero-timeout drain; any late scale/output/seat events arrive
+            // through the regular event loop.
+            win.flush_track();
+            let _ = win.dispatch_with_timeout(Some(0));
         }
         let pref = (!win.input.is_null())
             .then(|| unsafe { (*win.input).pending_preferred_scale.take() })
@@ -2761,9 +3080,10 @@ impl WaylandWindow {
         if self.input.is_null() {
             return;
         }
-        let drops = &mut unsafe { &mut *self.input }.drops;
-        drops.drain(self.marshal_flags);
-        out.append(&mut drops.events);
+        let st = unsafe { &mut *self.input };
+        st.drops.drain(self.marshal_flags);
+        st.drops.flush_into(&mut st.events);
+        st.events.drain_file_drops_into(out);
         self.flush_track();
     }
 
@@ -2771,7 +3091,9 @@ impl WaylandWindow {
         if self.input.is_null() {
             return;
         }
-        out.append(&mut unsafe { &mut *self.input }.ime.events);
+        let st = unsafe { &mut *self.input };
+        st.ime.flush_into(&mut st.events);
+        st.events.drain_ime_into(out);
     }
 
     pub(super) fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
@@ -3176,28 +3498,35 @@ impl WaylandWindow {
         self.flush_track();
         true
     }
+    fn requires_shell_configure(&self) -> bool {
+        !self.xdg_surface.is_null() || !self.layer_surface.is_null()
+    }
+
+    pub(super) fn surface_ready(&self) -> bool {
+        self.readiness.can_commit_buffer()
+    }
+
     pub(super) fn set_visible(&mut self, visible: bool) {
         if self.surface.is_null() {
             return;
         }
-        if !visible {
-            unsafe {
-                (self.marshal_flags)(
-                    self.surface,
-                    1,
-                    null(),
-                    self.compositor_ver,
-                    0,
-                    null::<c_void>(),
-                    0i32,
-                    0i32,
-                );
-                (self.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
-            }
-            self.flush_track();
+        let requires_shell = self.requires_shell_configure();
+        let mut xdg_configured = if !self.xdg_state.is_null() {
+            unsafe { (*self.xdg_state).configured }
         } else {
-            let prev = 1 - (self.next_slot & 1);
-            if !self.slots[prev].buffer.is_null() {
+            false
+        };
+        let action = wayland_set_visible_transition(
+            &mut self.readiness,
+            &mut xdg_configured,
+            requires_shell,
+            visible,
+        );
+        if !self.xdg_state.is_null() {
+            unsafe { (*self.xdg_state).configured = xdg_configured };
+        }
+        match action {
+            WaylandVisibilityAction::Unmap => {
                 unsafe {
                     (self.marshal_flags)(
                         self.surface,
@@ -3205,13 +3534,57 @@ impl WaylandWindow {
                         null(),
                         self.compositor_ver,
                         0,
-                        self.slots[prev].buffer,
+                        null::<c_void>(),
                         0i32,
                         0i32,
                     );
                     (self.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
                 }
                 self.flush_track();
+            }
+            WaylandVisibilityAction::RequestRemapConfigure => {
+                // Remapping an unmapped xdg/layer surface requires a fresh empty commit +
+                // configure/ack_configure handshake before attaching any CPU or GPU buffer.
+                unsafe {
+                    (self.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
+                }
+                self.flush_track();
+                if !self.disconnected {
+                    let _ = self.dispatch_with_timeout(Some(0));
+                }
+                if !self.xdg_state.is_null() {
+                    let configured = unsafe { (*self.xdg_state).configured };
+                    if self.readiness.on_configure(configured) && !self.input.is_null() {
+                        unsafe { (*self.input).events.push(NativeEvent::Expose) };
+                    }
+                }
+            }
+            WaylandVisibilityAction::ReattachOrExpose => {
+                if requires_shell {
+                    // Already configured shell surface: request a redraw instead of attaching a
+                    // stale CPU shm buffer over a potentially Vulkan-owned surface.
+                    if !self.input.is_null() {
+                        unsafe { (*self.input).events.push(NativeEvent::Expose) };
+                    }
+                } else {
+                    let prev = 1 - (self.next_slot & 1);
+                    if !self.slots[prev].buffer.is_null() {
+                        unsafe {
+                            (self.marshal_flags)(
+                                self.surface,
+                                1,
+                                null(),
+                                self.compositor_ver,
+                                0,
+                                self.slots[prev].buffer,
+                                0i32,
+                                0i32,
+                            );
+                            (self.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
+                        }
+                        self.flush_track();
+                    }
+                }
             }
         }
     }
@@ -3650,17 +4023,20 @@ impl WaylandWindow {
         }
         if !self.xdg_state.is_null() {
             let st = unsafe { &mut *self.xdg_state };
+            if self.readiness.on_configure(st.configured) {
+                NativeInputQueue::push_coalesced(out, NativeEvent::Expose);
+            }
             if let Some((w, h)) = st.pending_resize.take() {
-                out.push(NativeEvent::Resize(w, h));
+                NativeInputQueue::push_coalesced(out, NativeEvent::Resize(w, h));
             }
             if st.close_pending {
                 st.close_pending = false;
-                out.push(NativeEvent::CloseRequested);
+                NativeInputQueue::push_coalesced(out, NativeEvent::CloseRequested);
             }
         }
         if self.close_pending {
             self.close_pending = false;
-            out.push(NativeEvent::CloseRequested);
+            NativeInputQueue::push_coalesced(out, NativeEvent::CloseRequested);
         }
         if self.sweep_outbound_sources(false) && !self.disconnected {
             self.flush_track();
@@ -3668,9 +4044,12 @@ impl WaylandWindow {
         if !self.input.is_null() {
             let st = unsafe { &mut *self.input };
             sweep_clipboard_sources(&mut st.clipboard_sources, self.marshal_flags, false);
-            let _ = st.repeat.fire_due(Instant::now(), &mut st.events);
+            st.drops.drain(self.marshal_flags);
+            st.drops.flush_into(&mut st.events);
+            st.ime.flush_into(&mut st.events);
+            let _ = st.repeat.fire_due_queue(Instant::now(), &mut st.events);
             let pref = st.pending_preferred_scale.take();
-            out.append(&mut st.events);
+            st.events.drain_into(out);
             if let Some(s) = pref {
                 self.scale = s;
                 let layer_cfg = if !self.xdg_state.is_null() {
@@ -3694,6 +4073,21 @@ impl WaylandWindow {
         }
     }
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
+        if !self.readiness.can_commit_buffer() {
+            if !self.disconnected {
+                let _ = self.dispatch_with_timeout(Some(0));
+            }
+            if !self.xdg_state.is_null() {
+                let configured = unsafe { (*self.xdg_state).configured };
+                let _ = self.readiness.on_configure(configured);
+            }
+            if !self.readiness.can_commit_buffer() {
+                // Initial xdg/layer configure has not arrived yet; avoid committing an
+                // unconfigured buffer (Wayland protocol error) and wake once configure arrives.
+                self.flush_track();
+                return Ok(());
+            }
+        }
         let mut chosen = None;
         for pass in 0..2 {
             let (first, second) = (self.next_slot & 1, 1 - (self.next_slot & 1));
@@ -4000,15 +4394,8 @@ impl WaylandWindow {
                 self.frame_cb = null_mut();
                 cb.cleanup();
             }
-            if !self.xdg_state.is_null() {
-                drop(Box::from_raw(self.xdg_state));
-                self.xdg_state = null_mut();
-            }
-            if !self.input.is_null() {
-                drop(Box::from_raw(self.input));
-                self.input = null_mut();
-            }
-            self.fallback_epoll = None;
+            // Destroy `subsurface` and `surface` BEFORE freeing `xdg_state` / `input` because
+            // `wl_surface` carries `WL_SURFACE_LISTENER` pointing at `xdg_state`.
             if !self.subsurface.is_null() {
                 mf(self.subsurface, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
                 self.subsurface = null_mut();
@@ -4023,6 +4410,15 @@ impl WaylandWindow {
                 );
                 self.surface = null_mut();
             }
+            if !self.xdg_state.is_null() {
+                drop(Box::from_raw(self.xdg_state));
+                self.xdg_state = null_mut();
+            }
+            if !self.input.is_null() {
+                drop(Box::from_raw(self.input));
+                self.input = null_mut();
+            }
+            self.fallback_epoll = None;
             if !self.subcompositor.is_null() {
                 mf(self.subcompositor, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
                 self.subcompositor = null_mut();
@@ -4144,11 +4540,24 @@ pub(super) fn dock_outputs() -> Vec<String> {
             unsafe extern "C" fn(*const c_char) -> Ptr
         );
         let disconnect = sym!(lib, "wl_display_disconnect", unsafe extern "C" fn(Ptr));
-        let roundtrip = sym!(
+        let dispatch_pending = sym!(
             lib,
-            "wl_display_roundtrip",
+            "wl_display_dispatch_pending",
             unsafe extern "C" fn(Ptr) -> c_int
         );
+        let prepare_read = sym!(
+            lib,
+            "wl_display_prepare_read",
+            unsafe extern "C" fn(Ptr) -> c_int
+        );
+        let read_events = sym!(
+            lib,
+            "wl_display_read_events",
+            unsafe extern "C" fn(Ptr) -> c_int
+        );
+        let cancel_read = sym!(lib, "wl_display_cancel_read", unsafe extern "C" fn(Ptr));
+        let flush = sym!(lib, "wl_display_flush", unsafe extern "C" fn(Ptr) -> c_int);
+        let get_fd = sym!(lib, "wl_display_get_fd", unsafe extern "C" fn(Ptr) -> c_int);
         let marshal_flags = sym!(lib, "wl_proxy_marshal_flags", WlMarshalFlagsFn);
         let proxy_destroy = sym!(lib, "wl_proxy_destroy", unsafe extern "C" fn(Ptr));
         let proxy_add_listener = sym!(
@@ -4157,6 +4566,7 @@ pub(super) fn dock_outputs() -> Vec<String> {
             unsafe extern "C" fn(Ptr, *const *const c_void, Ptr) -> c_int
         );
         let registry_iface = iface_sym!(lib, "wl_registry_interface");
+        let callback_iface = iface_sym!(lib, "wl_callback_interface");
         let output_iface = unsafe { dlsym(lib, c"wl_output_interface".as_ptr()).cast_const() };
         if output_iface.is_null() {
             unsafe { dlclose(lib) };
@@ -4167,6 +4577,23 @@ pub(super) fn dock_outputs() -> Vec<String> {
             unsafe { dlclose(lib) };
             return Ok(Vec::new());
         }
+        let sync_fns = BoundedSyncFns {
+            marshal_flags,
+            proxy_destroy,
+            proxy_add_listener,
+            proxy_create_wrapper: None,
+            proxy_wrapper_destroy: None,
+            proxy_set_queue: None,
+            flush,
+            get_fd,
+            prepare_read,
+            prepare_read_queue: None,
+            read_events,
+            cancel_read,
+            dispatch_pending,
+            dispatch_queue_pending: None,
+            callback_iface,
+        };
         let mut names = Vec::new();
         unsafe {
             let registry = marshal_flags(dpy, 1, registry_iface, 1, 0, null::<c_void>());
@@ -4183,7 +4610,9 @@ pub(super) fn dock_outputs() -> Vec<String> {
                     (&WL_PROBE_REGISTRY_LISTENER as *const WlRegistryListener).cast(),
                     (&raw mut probe).cast(),
                 );
-                if roundtrip(dpy) >= 0 && !probe.outputs.is_empty() {
+                if bounded_wayland_sync(dpy, null_mut(), &sync_fns, WAYLAND_INIT_SYNC_TIMEOUT_MS)
+                    && !probe.outputs.is_empty()
+                {
                     let mut entries: Vec<Box<WlOutputEntry>> = probe
                         .outputs
                         .iter()
@@ -4227,7 +4656,12 @@ pub(super) fn dock_outputs() -> Vec<String> {
                             }
                         }
                     }
-                    let _ = roundtrip(dpy);
+                    let _ = bounded_wayland_sync(
+                        dpy,
+                        null_mut(),
+                        &sync_fns,
+                        WAYLAND_INIT_SYNC_TIMEOUT_MS,
+                    );
                     for entry in &entries {
                         if let Some(n) = entry.name.as_ref().filter(|s| !s.is_empty())
                             && !names.contains(n)
@@ -4658,6 +5092,111 @@ mod tests {
         assert_eq!(
             fallback_dock_surface_size(crate::shell::DockEdge::Bottom, 180, 2.0, (1440, 900)),
             (1440, 360)
+        );
+    }
+
+    #[test]
+    fn wayland_async_readiness_and_teardown_order_invariants() {
+        let mut readiness = WaylandSurfaceReadiness::AwaitingInitialConfigure;
+        assert!(
+            !readiness.can_commit_buffer(),
+            "unconfigured shell surface must defer buffer commit without blocking on roundtrip"
+        );
+        assert!(!readiness.on_configure(false));
+        assert!(!readiness.can_commit_buffer());
+        assert!(
+            readiness.on_configure(true),
+            "first configure transitions readiness to Ready and signals Expose"
+        );
+        assert!(readiness.can_commit_buffer());
+        assert!(
+            !readiness.on_configure(true),
+            "subsequent configures must not re-trigger initial transition"
+        );
+
+        let teardown = [
+            WaylandTeardownPhase::ShmSlots,
+            WaylandTeardownPhase::RegistryAndRegState,
+            WaylandTeardownPhase::SeatInputChildren,
+            WaylandTeardownPhase::ShellAndExtensionProxies,
+            WaylandTeardownPhase::FrameCallback,
+            WaylandTeardownPhase::SurfaceAndSubsurface,
+            WaylandTeardownPhase::BoxedXdgAndInputState,
+            WaylandTeardownPhase::CoreGlobals,
+            WaylandTeardownPhase::EventQueue,
+            WaylandTeardownPhase::DisplayDisconnect,
+            WaylandTeardownPhase::LibraryClose,
+        ];
+        let pos = |p: WaylandTeardownPhase| teardown.iter().position(|&x| x == p).expect("phase");
+        assert!(
+            pos(WaylandTeardownPhase::SurfaceAndSubsurface)
+                < pos(WaylandTeardownPhase::BoxedXdgAndInputState),
+            "wl_surface/wl_subsurface must be destroyed before freeing WlXdgState/WlInputState"
+        );
+        assert!(
+            pos(WaylandTeardownPhase::SeatInputChildren)
+                < pos(WaylandTeardownPhase::BoxedXdgAndInputState),
+            "pointer/keyboard/text_input/data_device must be destroyed before freeing WlInputState"
+        );
+        assert!(
+            pos(WaylandTeardownPhase::BoxedXdgAndInputState)
+                < pos(WaylandTeardownPhase::EventQueue)
+                && pos(WaylandTeardownPhase::EventQueue)
+                    < pos(WaylandTeardownPhase::DisplayDisconnect)
+                && pos(WaylandTeardownPhase::DisplayDisconnect)
+                    < pos(WaylandTeardownPhase::LibraryClose),
+            "listener boxes must drop before queue, display disconnect, and dlclose"
+        );
+    }
+
+    #[test]
+    fn wayland_set_visible_unmap_remap_resets_readiness_until_reconfigured() {
+        // Configured xdg/layer shell surface: unmap resets readiness and xdg_configured.
+        let mut readiness = WaylandSurfaceReadiness::Ready;
+        let mut xdg_configured = true;
+        assert_eq!(
+            wayland_set_visible_transition(&mut readiness, &mut xdg_configured, true, false),
+            WaylandVisibilityAction::Unmap
+        );
+        assert!(
+            !readiness.can_commit_buffer(),
+            "set_visible(false) on shell surface must reset readiness so no buffer attaches while unmapped"
+        );
+        assert!(!xdg_configured);
+
+        // Remapping requests a fresh empty-commit configure handshake rather than reattaching an old buffer.
+        assert_eq!(
+            wayland_set_visible_transition(&mut readiness, &mut xdg_configured, true, true),
+            WaylandVisibilityAction::RequestRemapConfigure
+        );
+        assert!(
+            !readiness.can_commit_buffer(),
+            "set_visible(true) must stay unready until fresh ack_configure arrives"
+        );
+
+        // Once the compositor delivers a fresh configure + ack_configure, readiness returns to Ready.
+        xdg_configured = true;
+        assert!(readiness.on_configure(xdg_configured));
+        assert!(readiness.can_commit_buffer());
+
+        // Redundant set_visible(true) while already configured does not reset readiness.
+        assert_eq!(
+            wayland_set_visible_transition(&mut readiness, &mut xdg_configured, true, true),
+            WaylandVisibilityAction::ReattachOrExpose
+        );
+        assert!(readiness.can_commit_buffer());
+
+        // Embedded subsurface (no shell configure) stays ready across hide/show.
+        let mut sub_readiness = WaylandSurfaceReadiness::Ready;
+        let mut sub_cfg = false;
+        assert_eq!(
+            wayland_set_visible_transition(&mut sub_readiness, &mut sub_cfg, false, false),
+            WaylandVisibilityAction::Unmap
+        );
+        assert!(sub_readiness.can_commit_buffer());
+        assert_eq!(
+            wayland_set_visible_transition(&mut sub_readiness, &mut sub_cfg, false, true),
+            WaylandVisibilityAction::ReattachOrExpose
         );
     }
 }

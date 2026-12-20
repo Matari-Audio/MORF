@@ -1,9 +1,9 @@
 //! Native macOS AppKit / CoreGraphics window backend (typed `objc2` / `objc2-app-kit` / `objc2-foundation` / `objc2-quartz-core`).
 
 use super::{
-    NativeCursor, NativeEvent, NativeImeEvent, NativeKey, NativeMods, RawSurfaceHandle,
-    WindowError, macos_key_from_parts, macos_screen_rect_to_top_left,
-    macos_top_left_to_screen_origin,
+    NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey, NativeMods,
+    RawSurfaceHandle, WindowError, macos_key_from_parts, macos_screen_rect_to_top_left,
+    macos_top_left_to_screen_origin, macos_unique_objc_class_name,
 };
 use crate::dnd::{DropData, InboundDropEvent};
 use objc2::rc::{Allocated, Retained, autoreleasepool};
@@ -25,13 +25,65 @@ use objc2_foundation::{
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{CString, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 type Ptr = *mut c_void;
+
+#[repr(C)]
+struct DlInfo {
+    dli_fname: *const c_char,
+    dli_fbase: *mut c_void,
+    dli_sname: *const c_char,
+    dli_saddr: *mut c_void,
+}
+
+const RTLD_NOLOAD: c_int = 0x10;
+const RTLD_NODELETE: c_int = 0x80;
+
+unsafe extern "C" {
+    fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+}
+
+/// Pins the Mach-O dylib containing our dynamically registered Objective-C classes (`RTLD_NODELETE`)
+/// so host DAW plugin unloads (`dlclose`) cannot leave `libobjc` holding dangling IMP pointers.
+fn pin_current_dylib_once() {
+    static PINNED: OnceLock<()> = OnceLock::new();
+    PINNED.get_or_init(|| {
+        let mut info = DlInfo {
+            dli_fname: null(),
+            dli_fbase: null_mut(),
+            dli_sname: null(),
+            dli_saddr: null_mut(),
+        };
+        // SAFETY: `pin_current_dylib_once` is a valid code address in this Mach-O image,
+        // and `info` is a properly aligned `DlInfo` out-parameter.
+        let ok = unsafe {
+            dladdr(
+                pin_current_dylib_once as *const () as *const c_void,
+                &mut info,
+            )
+        };
+        if ok != 0 && !info.dli_fname.is_null() {
+            // SAFETY: `dli_fname` is a NUL-terminated path owned by dyld for the loaded image.
+            let _ = unsafe { dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NODELETE) };
+        }
+    });
+}
+
+#[inline]
+fn require_main_thread(op: &'static str) -> Option<MainThreadMarker> {
+    let mtm = MainThreadMarker::new();
+    debug_assert!(
+        mtm.is_some(),
+        "AppKit entrypoint `{op}` must be called on the macOS main thread"
+    );
+    mtm
+}
 
 #[repr(C)]
 struct CfRunLoopSourceContext {
@@ -712,9 +764,7 @@ pub(super) fn dock_outputs() -> Vec<String> {
 }
 
 struct AppKitEventQueue {
-    events: Vec<NativeEvent>,
-    ime_events: Vec<NativeImeEvent>,
-    drops: Vec<InboundDropEvent>,
+    events: NativeInputQueue,
     event_waker: Option<super::MainThreadWaker>,
     scale: f64,
     last_phys_size: (u32, u32),
@@ -747,11 +797,9 @@ fn with_view<T>(view: &NSView, f: impl FnOnce(&mut AppKitEventQueue) -> T) -> Op
         .try_with(|views| {
             let mut map = views.borrow_mut();
             let q = map.get_mut(&view_key(view))?;
-            let before = (q.events.len(), q.ime_events.len(), q.drops.len());
+            let before = q.events.len();
             let res = f(q);
-            let grew = q.events.len() > before.0
-                || q.ime_events.len() > before.1
-                || q.drops.len() > before.2;
+            let grew = q.events.len() > before;
             let wake = if grew { q.event_waker.clone() } else { None };
             Some((res, wake))
         })
@@ -852,7 +900,7 @@ fn handle_drag_updated(
         if !q.dragging {
             return NSDragOperation::None;
         }
-        q.drops.push(InboundDropEvent::Hover { x, y });
+        q.events.push_file_drop(InboundDropEvent::Hover { x, y });
         NSDragOperation::Copy
     })
     .unwrap_or(NSDragOperation::None)
@@ -1197,7 +1245,7 @@ extern "C-unwind" fn lose_focus_imp(view: *const NSView, _cmd: Sel) -> Bool {
         with_view(view, |q| {
             if !q.marked_text.is_empty() {
                 q.marked_text.clear();
-                q.ime_events.push(NativeImeEvent::Clear);
+                q.events.push_ime(NativeImeEvent::Clear);
             }
             q.events.push(NativeEvent::FocusChanged(false));
         });
@@ -1256,8 +1304,8 @@ extern "C-unwind" fn drag_entered_imp(
     with_view(view, |q| {
         q.dragging = !paths.is_empty();
         if q.dragging {
-            q.drops
-                .push(InboundDropEvent::Enter(DropData::Files(paths)));
+            q.events
+                .push_file_drop(InboundDropEvent::Enter(DropData::Files(paths)));
         }
     });
     handle_drag_updated(view, drag)
@@ -1286,7 +1334,7 @@ extern "C-unwind" fn drag_exited_imp(
     };
     with_view(view, |q| {
         if std::mem::take(&mut q.dragging) {
-            q.drops.push(InboundDropEvent::Leave);
+            q.events.push_file_drop(InboundDropEvent::Leave);
         }
     });
 }
@@ -1305,7 +1353,7 @@ extern "C-unwind" fn drag_performed_imp(
         with_view(view, |q| {
             q.dragging = false;
             let valid = !paths.is_empty();
-            q.drops.push(if valid {
+            q.events.push_file_drop(if valid {
                 InboundDropEvent::Drop(DropData::Files(paths))
             } else {
                 InboundDropEvent::Leave
@@ -1448,10 +1496,10 @@ extern "C-unwind" fn insert_text_imp(
         let was_marked = !q.marked_text.is_empty();
         q.marked_text.clear();
         if was_marked {
-            q.ime_events.push(NativeImeEvent::Clear);
+            q.events.push_ime(NativeImeEvent::Clear);
         }
         if !text.is_empty() && (was_marked || text.chars().count() > 1 || !text.is_ascii()) {
-            q.ime_events.push(NativeImeEvent::Commit(text));
+            q.events.push_ime(NativeImeEvent::Commit(text));
             q.ime_handled_keydown = true;
         }
     });
@@ -1474,9 +1522,9 @@ extern "C-unwind" fn set_marked_text_imp(
         q.marked_text = text.clone();
         q.ime_handled_keydown = true;
         if text.is_empty() {
-            q.ime_events.push(NativeImeEvent::Clear);
+            q.events.push_ime(NativeImeEvent::Clear);
         } else {
-            q.ime_events.push(NativeImeEvent::Preedit(text));
+            q.events.push_ime(NativeImeEvent::Preedit(text));
         }
     });
 }
@@ -1489,7 +1537,7 @@ extern "C-unwind" fn unmark_text_imp(view: *const NSView, _cmd: Sel) {
     with_view(view, |q| {
         if !q.marked_text.is_empty() {
             q.marked_text.clear();
-            q.ime_events.push(NativeImeEvent::Clear);
+            q.events.push_ime(NativeImeEvent::Clear);
             q.ime_handled_keydown = true;
         }
     });
@@ -1580,6 +1628,26 @@ extern "C-unwind" fn char_index_for_point_imp(
 
 extern "C-unwind" fn do_command_by_sel_imp(_view: *const NSView, _cmd: Sel, _sel: Sel) {}
 
+extern "C-unwind" fn cancel_operation_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    _sender: *const AnyObject,
+) {
+    // SAFETY: AppKit invokes `cancelOperation:` with a live `NSView` receiver.
+    if let Some(view) = unsafe { view.as_ref() } {
+        with_view(view, |q| {
+            if !q.marked_text.is_empty() {
+                q.marked_text.clear();
+                q.events.push_ime(NativeImeEvent::Clear);
+            }
+            if std::mem::take(&mut q.dragging) {
+                q.events.push_file_drop(InboundDropEvent::Leave);
+            }
+            q.events.push(NativeEvent::PointerCancel);
+        });
+    }
+}
+
 unsafe extern "C" fn release_rgba_box(_: Ptr, data: *const c_void, size: usize) {
     if !data.is_null() {
         // SAFETY: `data` was produced by `Box::into_raw(rgba.to_vec().into_boxed_slice())` with length `size`.
@@ -1597,9 +1665,11 @@ unsafe extern "C" fn release_rgba_box(_: Ptr, data: *const c_void, size: usize) 
 fn ensure_view_class() -> Option<&'static AnyClass> {
     static VIEW_CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
     *VIEW_CLASS.get_or_init(|| {
-        let name = CString::new(format!(
-            "MorfNativeView_{:x}",
-            yes_imp as *const () as usize
+        pin_current_dylib_once();
+        let name = CString::new(macos_unique_objc_class_name(
+            "MorfNativeView",
+            env!("CARGO_PKG_VERSION"),
+            yes_imp as *const () as usize,
         ))
         .ok()?;
         if let Some(existing) = AnyClass::get(&name) {
@@ -1814,6 +1884,10 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
                 sel!(doCommandBySelector:),
                 do_command_by_sel_imp as extern "C-unwind" fn(*const NSView, Sel, Sel),
             );
+            builder.add_method(
+                sel!(cancelOperation:),
+                cancel_operation_imp as extern "C-unwind" fn(*const NSView, Sel, *const AnyObject),
+            );
         }
         if let Some(proto) = AnyProtocol::get(c"NSTextInputClient") {
             builder.add_protocol(proto);
@@ -1839,9 +1913,11 @@ extern "C-unwind" fn no_panel_imp(_panel: *const NSPanel, _cmd: Sel) -> Bool {
 fn ensure_dock_panel_class() -> Option<&'static AnyClass> {
     static PANEL_CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
     *PANEL_CLASS.get_or_init(|| {
-        let name = CString::new(format!(
-            "MorfDockPanel_{:x}",
-            yes_panel_imp as *const () as usize
+        pin_current_dylib_once();
+        let name = CString::new(macos_unique_objc_class_name(
+            "MorfDockPanel",
+            env!("CARGO_PKG_VERSION"),
+            yes_panel_imp as *const () as usize,
         ))
         .ok()?;
         if let Some(existing) = AnyClass::get(&name) {
@@ -1967,9 +2043,7 @@ fn setup_view(view: &NSView, scale: f64, family: usize) {
         views.insert(
             view_key(view),
             AppKitEventQueue {
-                events: Vec::new(),
-                ime_events: Vec::new(),
-                drops: Vec::new(),
+                events: NativeInputQueue::new(),
                 event_waker: None,
                 scale,
                 last_phys_size: init_phys,
@@ -2040,6 +2114,7 @@ pub(super) struct AppKitWindow {
     dock_reserved: bool,
     granted_backdrop: crate::Backdrop,
     effect_view: Option<Retained<NSVisualEffectView>>,
+    destroyed: bool,
 }
 
 impl AppKitWindow {
@@ -2126,6 +2201,7 @@ impl AppKitWindow {
                     dock_reserved: false,
                     granted_backdrop: crate::Backdrop::Opaque,
                     effect_view: None,
+                    destroyed: false,
                 };
                 let _ = docked.set_backdrop(options.backdrop);
                 docked.set_title(title);
@@ -2182,6 +2258,7 @@ impl AppKitWindow {
                     dock_reserved: false,
                     granted_backdrop: crate::Backdrop::Opaque,
                     effect_view: None,
+                    destroyed: false,
                 };
                 let _ = floating.set_backdrop(options.backdrop);
                 floating.set_title(title);
@@ -2212,6 +2289,7 @@ impl AppKitWindow {
                 dock_reserved: false,
                 granted_backdrop: crate::Backdrop::Opaque,
                 effect_view: None,
+                destroyed: false,
             })
         })
     }
@@ -2221,6 +2299,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn set_backdrop(&mut self, requested: crate::Backdrop) -> crate::Backdrop {
+        if require_main_thread("set_backdrop").is_none() {
+            return self.granted_backdrop;
+        }
         let Some(panel) = self.panel.as_deref() else {
             self.granted_backdrop = crate::Backdrop::Opaque;
             return crate::Backdrop::Opaque;
@@ -2268,6 +2349,7 @@ impl AppKitWindow {
     }
 
     pub(super) fn set_dock_thickness(&mut self, thickness_px: u32) -> Option<(u32, u32)> {
+        require_main_thread("set_dock_thickness")?;
         let panel = self.panel.as_deref()?;
         let opts = self.dock_options.as_mut()?;
         opts.thickness_px = super::dock::clamp_dock_thickness(thickness_px);
@@ -2305,10 +2387,16 @@ impl AppKitWindow {
     }
 
     pub(super) fn scale_factor(&self) -> f64 {
+        if require_main_thread("scale_factor").is_none() {
+            return 1.0;
+        }
         view_scale(&self.view)
     }
 
     pub(super) fn set_scale(&mut self, scale: f64) {
+        if require_main_thread("set_scale").is_none() {
+            return;
+        }
         if scale.is_finite() && scale > 0.0 {
             let clamped = scale.clamp(0.25, 8.0);
             with_view(&self.view, |q| q.scale = clamped);
@@ -2319,6 +2407,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn sync_configured_size(&mut self, w: u32, h: u32) {
+        if require_main_thread("sync_configured_size").is_none() {
+            return;
+        }
         let scale = self.scale_factor().max(1.0);
         if let Some(layer) = self.view.layer() {
             layer.setContentsScale(scale);
@@ -2331,7 +2422,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn refresh_hz(&self) -> f64 {
-        let mtm = self.view.mtm();
+        let Some(mtm) = require_main_thread("refresh_hz") else {
+            return 60.0;
+        };
         autoreleasepool(|_| {
             let scr = self
                 .panel
@@ -2377,6 +2470,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn initial_size(&self) -> (u32, u32) {
+        if require_main_thread("initial_size").is_none() {
+            return (1, 1);
+        }
         let r = self.view.bounds();
         let s = self.scale_factor();
         (
@@ -2386,6 +2482,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn set_title(&mut self, title: &str) {
+        if require_main_thread("set_title").is_none() {
+            return;
+        }
         let Some(panel) = self.panel.as_deref() else {
             return;
         };
@@ -2396,6 +2495,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn set_visible(&mut self, visible: bool) {
+        if require_main_thread("set_visible").is_none() {
+            return;
+        }
         let Some(panel) = self.panel.as_deref() else {
             return;
         };
@@ -2407,6 +2509,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn focus(&mut self) -> bool {
+        if require_main_thread("focus").is_none() {
+            return false;
+        }
         let Some(panel) = self.panel.as_deref() else {
             return false;
         };
@@ -2416,7 +2521,7 @@ impl AppKitWindow {
 
     /// Returns the work area in cross-platform top-left logical coordinates.
     pub(super) fn work_area(&self) -> Option<(i32, i32, u32, u32)> {
-        let mtm = self.view.mtm();
+        let mtm = require_main_thread("work_area")?;
         autoreleasepool(|_| {
             let scr = self
                 .panel
@@ -2449,7 +2554,9 @@ impl AppKitWindow {
         &self,
         req: &crate::WindowRequest,
     ) -> Result<(Self, crate::Backdrop), WindowError> {
-        let mtm = self.view.mtm();
+        let Some(mtm) = require_main_thread("open_top_level") else {
+            return Err(WindowError::WindowCreateFailed);
+        };
         autoreleasepool(|_| {
             let caps = self.window_caps();
             let granted = crate::Backdrop::grant(req.backdrop, caps);
@@ -2524,6 +2631,7 @@ impl AppKitWindow {
                 dock_reserved: false,
                 granted_backdrop: crate::Backdrop::Opaque,
                 effect_view: None,
+                destroyed: false,
             };
             let granted = child.set_backdrop(granted);
             child.set_title(&req.title);
@@ -2548,6 +2656,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
+        if require_main_thread("set_keyboard_focus").is_none() {
+            return;
+        }
         if let Some(win) = self.view.window() {
             if focused {
                 let _ = win.makeFirstResponder(Some(&self.view));
@@ -2562,6 +2673,7 @@ impl AppKitWindow {
     }
 
     pub(super) fn clipboard_get(&self) -> Option<String> {
+        require_main_thread("clipboard_get")?;
         autoreleasepool(|_| {
             let pb = NSPasteboard::generalPasteboard();
             for ty_name in ["public.utf8-plain-text", "NSStringPboardType"] {
@@ -2575,6 +2687,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn clipboard_set(&mut self, text: &str) -> bool {
+        if require_main_thread("clipboard_set").is_none() {
+            return false;
+        }
         autoreleasepool(|_| {
             let pb = NSPasteboard::generalPasteboard();
             let ns_str = NSString::from_str(text);
@@ -2585,11 +2700,13 @@ impl AppKitWindow {
     }
 
     pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
+        if require_main_thread("wait_events_timeout").is_none() {
+            return false;
+        }
         if VIEWS.with_borrow(|views| {
-            views.values().any(|q| {
-                q.family == self.family
-                    && (!q.events.is_empty() || !q.drops.is_empty() || !q.ime_events.is_empty())
-            })
+            views
+                .values()
+                .any(|q| q.family == self.family && !q.events.is_empty())
         }) {
             return true;
         }
@@ -2604,19 +2721,28 @@ impl AppKitWindow {
     }
 
     pub(super) fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
-        with_view(&self.view, |q| out.append(&mut q.events));
+        if require_main_thread("poll_events").is_none() {
+            return;
+        }
+        with_view(&self.view, |q| q.events.drain_into(out));
     }
 
     pub(super) fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
-        with_view(&self.view, |q| out.append(&mut q.ime_events));
+        if require_main_thread("poll_ime_events").is_none() {
+            return;
+        }
+        with_view(&self.view, |q| q.events.drain_ime_into(out));
     }
 
     pub(super) fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
+        if require_main_thread("set_ime_cursor_rect").is_none() {
+            return;
+        }
         with_view(&self.view, |q| {
             q.ime_rect = rect;
             if rect.is_none() && !q.marked_text.is_empty() {
                 q.marked_text.clear();
-                q.ime_events.push(NativeImeEvent::Clear);
+                q.events.push_ime(NativeImeEvent::Clear);
             }
         });
         if let Some(ic) = self.view.inputContext() {
@@ -2628,7 +2754,10 @@ impl AppKitWindow {
     }
 
     pub(super) fn poll_file_drops(&mut self, out: &mut Vec<InboundDropEvent>) {
-        with_view(&self.view, |q| out.append(&mut q.drops));
+        if require_main_thread("poll_file_drops").is_none() {
+            return;
+        }
+        with_view(&self.view, |q| q.events.drain_file_drops_into(out));
     }
 
     pub(super) fn present_rgba8(
@@ -2637,6 +2766,9 @@ impl AppKitWindow {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), WindowError> {
+        if require_main_thread("present_rgba8").is_none() {
+            return Err(WindowError::PresentFailed);
+        }
         autoreleasepool(|_| {
             // SAFETY: `CGColorSpaceCreateDeviceRGB` creates an owned RGB colorspace released below.
             let cs = unsafe { CGColorSpaceCreateDeviceRGB() };
@@ -2704,6 +2836,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn set_min_size(&mut self, min: Option<(u32, u32)>) {
+        if require_main_thread("set_min_size").is_none() {
+            return;
+        }
         let Some(panel) = self.panel.as_deref() else {
             return;
         };
@@ -2718,6 +2853,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn resize(&mut self, w: u32, h: u32) {
+        if require_main_thread("resize").is_none() {
+            return;
+        }
         let scale = self.scale_factor().max(0.25);
         let size = NSSize::new(f64::from(w) / scale, f64::from(h) / scale);
         if let Some(panel) = self.panel.as_deref() {
@@ -2731,6 +2869,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn set_cursor(&mut self, cursor: NativeCursor) {
+        if require_main_thread("set_cursor").is_none() {
+            return;
+        }
         with_view(&self.view, |q| q.cursor = cursor);
         if let Some(window) = self.view.window() {
             window.invalidateCursorRectsForView(&self.view);
@@ -2743,6 +2884,11 @@ impl AppKitWindow {
         ticket: matari_audio_drag_and_drop::StartTicket,
     ) -> Result<(), super::dnd_outbound::OutboundStartErr> {
         use super::dnd_outbound::OutboundStartErr;
+        if require_main_thread("start_outbound_drag").is_none() {
+            return Err(OutboundStartErr::Rejected(ticket.reject(
+                std::io::Error::other("AppKit outbound drag must start on the main thread"),
+            )));
+        }
         let mtm = self.view.mtm();
         autoreleasepool(|_| {
             let ev = with_view(&self.view, |q| q.drag_event.take())
@@ -2783,19 +2929,44 @@ impl AppKitWindow {
     }
 
     pub(super) fn destroy(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
+        self.wake.detach();
+        self.parent = None;
+        let key = view_key(&self.view);
+        if require_main_thread("destroy").is_none() {
+            // Avoid calling AppKit off the main thread; clear the main-thread VIEWS map so any
+            // subsequent Objective-C message sent to the view sees a detached entry instead of UAF.
+            let _ = dispatch_on_main(move || {
+                let _ = VIEWS.try_with(|views| {
+                    views.borrow_mut().remove(&key);
+                });
+            });
+            return;
+        }
         autoreleasepool(|_| {
-            self.wake.detach();
-            let was_observing = with_view(&self.view, |q| {
-                q.owned_panel = None;
-                std::mem::take(&mut q.observing_screen_params)
-            })
-            .unwrap_or(false);
+            // Invalidate Rust callback state first so no nested AppKit notification during
+            // close/removeFromSuperview can observe half-torn-down state.
+            let was_observing = VIEWS
+                .try_with(|views| {
+                    views.borrow_mut().remove(&key).is_some_and(|mut q| {
+                        q.owned_panel = None;
+                        q.drag_event = None;
+                        q.event_waker = None;
+                        q.observing_screen_params
+                    })
+                })
+                .unwrap_or(false);
             if was_observing {
                 unregister_screen_params_observer(&self.view);
             }
-            let _ = VIEWS.try_with(|views| {
-                views.borrow_mut().remove(&view_key(&self.view));
-            });
+            self.view.unregisterDraggedTypes();
+            let areas = self.view.trackingAreas();
+            for area in areas.iter() {
+                self.view.removeTrackingArea(&area);
+            }
             self.effect_view = None;
             if let Some(panel) = self.panel.take() {
                 if let Some(pwin) = panel.parentWindow() {
@@ -2806,5 +2977,11 @@ impl AppKitWindow {
             }
             self.view.removeFromSuperview();
         });
+    }
+}
+
+impl Drop for AppKitWindow {
+    fn drop(&mut self) {
+        self.destroy();
     }
 }
