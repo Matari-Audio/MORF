@@ -191,6 +191,7 @@ unsafe extern "C" fn wake_source_perform(_info: Ptr) {}
 struct MacWakeInner {
     rl: Ptr,
     source: Ptr,
+    pump_waker: Option<super::MainThreadWaker>,
 }
 
 // SAFETY: `CFRunLoopRef` and `CFRunLoopSourceRef` are documented thread-safe for signaling/wakeup;
@@ -226,28 +227,42 @@ impl MacWake {
                 unsafe { CFRunLoopAddSource(rl, source, common_runloop_mode()) };
             }
         }
-        Self(Mutex::new(MacWakeInner { rl, source }))
+        Self(Mutex::new(MacWakeInner {
+            rl,
+            source,
+            pump_waker: None,
+        }))
+    }
+
+    pub(super) fn set_pump_waker(&self, waker: Option<super::MainThreadWaker>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).pump_waker = waker;
     }
 
     pub(super) fn wake(&self) {
-        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.source.is_null() {
-            // SAFETY: `g.source` is live while held under the mutex before `detach`.
-            unsafe { CFRunLoopSourceSignal(g.source) };
-        }
-        if !g.rl.is_null() {
-            // SAFETY: `g.rl` is live while held under the mutex before `detach`.
-            unsafe { CFRunLoopWakeUp(g.rl) };
+        let pump_waker = {
+            let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.source.is_null() {
+                // SAFETY: `g.source` is live while held under the mutex before `detach`.
+                unsafe { CFRunLoopSourceSignal(g.source) };
+            }
+            if !g.rl.is_null() {
+                // SAFETY: `g.rl` is live while held under the mutex before `detach`.
+                unsafe { CFRunLoopWakeUp(g.rl) };
+            }
+            g.pump_waker.clone()
+        };
+        if let Some(w) = pump_waker {
+            w.wake();
         }
     }
 
     fn detach(&self) {
-        let (rl, source) = {
+        let (rl, source, _stale_waker) = {
             let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let pair = (g.rl, g.source);
+            let tuple = (g.rl, g.source, g.pump_waker.take());
             g.rl = null_mut();
             g.source = null_mut();
-            pair
+            tuple
         };
         if !source.is_null() {
             if !rl.is_null() {
@@ -449,13 +464,25 @@ unsafe extern "C" fn cf_release_pump(info: Ptr) {
 
 unsafe extern "C" fn pump_source_perform(info: Ptr) {
     if !info.is_null() {
-        pump_drive_on_main(unsafe { &*info.cast::<MacPumpShared>() });
+        let p = info.cast::<MacPumpShared>();
+        // SAFETY: `info` is a live `Arc<MacPumpShared>` retained by CoreFoundation for the
+        // duration of the callback; retaining a local strong guard keeps `MacPumpShared` alive
+        // even if `task.step()` drops the owning `MainThreadPump` and detaches the runloop source.
+        unsafe { Arc::increment_strong_count(p) };
+        let guard = unsafe { Arc::from_raw(p) };
+        pump_drive_on_main(&guard);
     }
 }
 
 unsafe extern "C" fn pump_timer_callout(_timer: Ptr, info: Ptr) {
     if !info.is_null() {
-        pump_drive_on_main(unsafe { &*info.cast::<MacPumpShared>() });
+        let p = info.cast::<MacPumpShared>();
+        // SAFETY: `info` is a live `Arc<MacPumpShared>` retained by CoreFoundation for the
+        // duration of the callback; retaining a local strong guard keeps `MacPumpShared` alive
+        // even if `task.step()` drops the owning `MainThreadPump` and detaches the runloop timer.
+        unsafe { Arc::increment_strong_count(p) };
+        let guard = unsafe { Arc::from_raw(p) };
+        pump_drive_on_main(&guard);
     }
 }
 
@@ -2383,6 +2410,7 @@ impl AppKitWindow {
     }
 
     pub(super) fn set_event_waker(&mut self, waker: Option<super::MainThreadWaker>) {
+        self.wake.set_pump_waker(waker.clone());
         with_view(&self.view, |q| q.event_waker = waker);
     }
 

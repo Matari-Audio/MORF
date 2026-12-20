@@ -324,6 +324,202 @@ impl WakeHandle {
     }
 }
 
+/// Which event source woke [`NativeWindow::wait_many_timeout_detailed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitWake {
+    /// The wait timed out with no ready event source.
+    Timeout,
+    /// Only the primary window event source or wake handle became ready.
+    Primary,
+    /// One or more extra (child/popup) event sources became ready (possibly alongside primary).
+    Extra,
+}
+
+impl WaitWake {
+    /// Returns `true` when any event source became ready before timeout.
+    #[must_use]
+    pub const fn woke(self) -> bool {
+        !matches!(self, Self::Timeout)
+    }
+
+    /// Returns `true` when an extra (child/popup) event source became ready.
+    #[must_use]
+    pub const fn extra_ready(self) -> bool {
+        matches!(self, Self::Extra)
+    }
+}
+
+/// Result returned by an embedded child-window wake callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddedWakeOutcome {
+    /// All windows settled to idle; disarm any active animation timer (0 Hz sleep).
+    Idle,
+    /// At least one window wants another frame soon; keep a lightweight frame timer armed.
+    Active,
+    /// Re-entrant invocation while an outer pump is already running; leave timer state unchanged.
+    Reentrant,
+}
+
+#[derive(Clone)]
+pub(super) struct EmbeddedWakeCallback(Arc<dyn Fn() -> EmbeddedWakeOutcome + Send + Sync>);
+
+impl EmbeddedWakeCallback {
+    pub(super) fn new(f: Arc<dyn Fn() -> EmbeddedWakeOutcome + Send + Sync>) -> Self {
+        Self(f)
+    }
+
+    pub(super) fn invoke(&self) -> EmbeddedWakeOutcome {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for EmbeddedWakeCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EmbeddedWakeCallback(..)")
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Win32TimerAction {
+    Arm,
+    Disarm,
+    NoChange,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) const fn win32_next_wake_timer_action(
+    currently_armed: bool,
+    outcome: EmbeddedWakeOutcome,
+) -> Win32TimerAction {
+    match outcome {
+        EmbeddedWakeOutcome::Active => {
+            if currently_armed {
+                Win32TimerAction::NoChange
+            } else {
+                Win32TimerAction::Arm
+            }
+        }
+        EmbeddedWakeOutcome::Idle => {
+            if currently_armed {
+                Win32TimerAction::Disarm
+            } else {
+                Win32TimerAction::NoChange
+            }
+        }
+        EmbeddedWakeOutcome::Reentrant => Win32TimerAction::NoChange,
+    }
+}
+
+/// Stable Linux `epoll` multiplexer combining an embedded editor's primary `event_fd` with
+/// dynamically opened/closed child/popup window fds under one host-polled `RawFd`.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct EventFdMux {
+    epoll: rustix::fd::OwnedFd,
+    primary_fd: Option<i32>,
+    children: Vec<(u64, i32)>,
+}
+
+#[cfg(target_os = "linux")]
+impl EventFdMux {
+    /// Creates a `CLOEXEC` epoll multiplexer watching `primary_fd` (when valid).
+    #[must_use]
+    pub fn new(primary_fd: Option<i32>) -> Option<Self> {
+        use rustix::event::epoll;
+        use rustix::fd::BorrowedFd;
+
+        let ep = epoll::create(epoll::CreateFlags::CLOEXEC).ok()?;
+        let primary = primary_fd.filter(|&fd| fd >= 0);
+        if let Some(fd) = primary {
+            // SAFETY: `fd` is a live primary OS event fd owned by the embedded `NativeWindow`.
+            let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+            epoll::add(
+                &ep,
+                borrowed,
+                epoll::EventData::new_u64(0),
+                epoll::EventFlags::IN,
+            )
+            .ok()?;
+        }
+        Some(Self {
+            epoll: ep,
+            primary_fd: primary,
+            children: Vec::new(),
+        })
+    }
+
+    /// Stable raw epoll fd handed once to the DAW host (`Editor::event_fd`).
+    #[must_use]
+    pub fn raw_fd(&self) -> i32 {
+        use rustix::fd::AsRawFd as _;
+        self.epoll.as_raw_fd()
+    }
+
+    /// Reconciles the set of watched child `(window_id, event_fd)` pairs with the live child set.
+    ///
+    /// Handles closed-and-reused fd numbers safely by keying on `(window_id, fd)`.
+    pub fn sync_children(&mut self, next: &[(u64, i32)]) {
+        use rustix::event::epoll;
+        use rustix::fd::BorrowedFd;
+
+        let desired: Vec<(u64, i32)> = next
+            .iter()
+            .copied()
+            .filter(|&(_, fd)| fd >= 0 && Some(fd) != self.primary_fd)
+            .collect();
+
+        for &(old_id, old_fd) in &self.children {
+            if !desired.contains(&(old_id, old_fd)) {
+                let still_watched = self
+                    .children
+                    .iter()
+                    .any(|&(id, fd)| fd == old_fd && desired.contains(&(id, fd)));
+                if !still_watched {
+                    // SAFETY: `epoll::delete` ignores `EBADF`/`ENOENT` if `old_fd` was already
+                    // closed by its owning child window.
+                    let borrowed = unsafe { BorrowedFd::borrow_raw(old_fd) };
+                    let _ = epoll::delete(&self.epoll, borrowed);
+                }
+            }
+        }
+
+        for &(new_id, new_fd) in &desired {
+            if !self.children.contains(&(new_id, new_fd)) {
+                // SAFETY: `new_fd` belongs to a live child `NativeWindow` for the duration of
+                // `sync_children`; closed children are deregistered on the next sync or close_all.
+                let borrowed = unsafe { BorrowedFd::borrow_raw(new_fd) };
+                let _ = epoll::add(
+                    &self.epoll,
+                    borrowed,
+                    epoll::EventData::new_u64(new_id),
+                    epoll::EventFlags::IN,
+                );
+            }
+        }
+
+        self.children = desired;
+    }
+
+    /// Number of currently registered child window fd entries.
+    #[must_use]
+    pub fn child_count(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Non-blocking readiness check on the multiplexed epoll fd (`timeout = 0`).
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        use rustix::event::{Timespec, epoll};
+        let mut buf = [std::mem::MaybeUninit::<epoll::Event>::uninit(); 4];
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        epoll::wait(&self.epoll, &mut buf, Some(&zero)).is_ok_and(|(events, _)| !events.is_empty())
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(super) fn rgba_to_bgra(rgba: &[u8], out: &mut Vec<u8>) {
     out.resize(rgba.len(), 0);
@@ -1162,16 +1358,35 @@ pub(super) mod linux_sys {
         }
     }
 
-    pub(super) fn poll_many_fds(fds: &[c_int], wake: &WakeFd, timeout_ms: Option<u32>) -> bool {
+    pub(super) fn poll_many_fds_detailed(
+        primary: Option<c_int>,
+        extra_fds: &[c_int],
+        wake: &WakeFd,
+        timeout_ms: Option<u32>,
+    ) -> super::WaitWake {
         let wfd = wake.raw();
-        let mut pfds = Vec::with_capacity(fds.len() + usize::from(wfd >= 0));
-        for &fd in fds {
+        let mut pfds = Vec::with_capacity(
+            extra_fds.len() + usize::from(primary.is_some()) + usize::from(wfd >= 0),
+        );
+        let mut is_extra = Vec::with_capacity(pfds.capacity());
+        if let Some(fd) = primary.filter(|&f| f >= 0) {
+            pfds.push(PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            });
+            // If an extra fd aliases the primary fd (e.g. fallback raw Wayland socket), treat
+            // readiness as waking extra windows too so the coalescing loop pumps them promptly.
+            is_extra.push(extra_fds.contains(&fd));
+        }
+        for &fd in extra_fds {
             if fd >= 0 && !pfds.iter().any(|p: &PollFd| p.fd == fd) {
                 pfds.push(PollFd {
                     fd,
                     events: POLLIN,
                     revents: 0,
                 });
+                is_extra.push(true);
             }
         }
         let wake_idx = if wfd >= 0 {
@@ -1180,12 +1395,13 @@ pub(super) mod linux_sys {
                 events: POLLIN,
                 revents: 0,
             });
+            is_extra.push(false);
             Some(pfds.len() - 1)
         } else {
             None
         };
         if pfds.is_empty() {
-            return false;
+            return super::WaitWake::Timeout;
         }
         let deadline = timeout_ms
             .map(|m| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(m)));
@@ -1202,18 +1418,45 @@ pub(super) mod linux_sys {
                 {
                     continue;
                 }
-                return false;
+                return super::WaitWake::Timeout;
             }
             if rc == 0 {
-                return false;
+                return super::WaitWake::Timeout;
             }
             if let Some(i) = wake_idx
                 && (pfds[i].revents & POLLIN) != 0
             {
                 wake.drain();
             }
-            return true;
+            let extra_ready = pfds
+                .iter()
+                .zip(&is_extra)
+                .any(|(p, &extra)| extra && p.revents != 0);
+            return if extra_ready {
+                super::WaitWake::Extra
+            } else {
+                super::WaitWake::Primary
+            };
         }
+    }
+
+    pub(super) fn poll_extra_fds(extra_fds: &[c_int], timeout_ms: Option<u32>) -> bool {
+        let mut pfds = Vec::with_capacity(extra_fds.len());
+        for &fd in extra_fds {
+            if fd >= 0 && !pfds.iter().any(|p: &PollFd| p.fd == fd) {
+                pfds.push(PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        if pfds.is_empty() {
+            return false;
+        }
+        let timeout = timeout_ms.map_or(-1, |m| m.min(c_int::MAX as u32) as c_int);
+        let rc = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as c_ulong, timeout) };
+        rc > 0 && pfds.iter().any(|p| p.revents != 0)
     }
 
     unsafe fn probe_lib(lib: &[u8], syms: &[&[u8]]) -> bool {
@@ -1756,14 +1999,26 @@ impl NativeWindow {
     }
 
     /// Underlying OS event fd for host-driven event loops (Wayland / X11 on Linux).
+    #[allow(unreachable_patterns)]
     #[must_use]
     pub fn event_fd(&self) -> Option<i32> {
         match &self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::Headless(h) => h.event_fd_override,
             #[cfg(target_os = "linux")]
             Backend::X11(w) => w.event_fd(),
             #[cfg(target_os = "linux")]
             Backend::Wayland(w) => w.event_fd(),
             _ => None,
+        }
+    }
+
+    /// Overrides the raw Linux event fd exposed by a headless window (for deterministic embedded
+    /// `EventFdMux` integration tests).
+    #[cfg(target_os = "linux")]
+    pub fn set_headless_event_fd(&mut self, fd: Option<i32>) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.event_fd_override = fd;
         }
     }
 
@@ -1867,36 +2122,80 @@ impl NativeWindow {
     }
 
     /// Waits on `self`'s event source plus any additional plugin windows' fds under one OS sleep.
-    #[allow(unused_variables)]
     pub fn wait_many_timeout(&mut self, extra_fds: &[i32], timeout_ms: Option<u32>) -> bool {
+        self.wait_many_timeout_detailed(extra_fds, timeout_ms)
+            .woke()
+    }
+
+    /// Like [`Self::wait_many_timeout`], distinguishing whether timeout expired, only the primary
+    /// window woke, or one or more extra (child/popup) event sources became ready.
+    #[allow(unused_variables)]
+    pub fn wait_many_timeout_detailed(
+        &mut self,
+        extra_fds: &[i32],
+        timeout_ms: Option<u32>,
+    ) -> WaitWake {
+        #[cfg(target_os = "windows")]
+        if let Backend::Win32(w) = &mut self.backend {
+            return w.wait_many_timeout_detailed(timeout_ms);
+        }
         if extra_fds.is_empty() {
-            return self.wait_events_timeout(timeout_ms);
+            return if self.wait_events_timeout(timeout_ms) {
+                WaitWake::Primary
+            } else {
+                WaitWake::Timeout
+            };
         }
         match &mut self.backend {
-            Backend::Headless(_) => self.wait_events_timeout(timeout_ms),
+            Backend::Headless(h) => {
+                if h.wake.swap(false, Ordering::AcqRel) {
+                    return WaitWake::Primary;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let slice = timeout_ms.map(|m| m.min(2)).or(Some(2));
+                    if linux_sys::poll_extra_fds(extra_fds, slice) {
+                        return WaitWake::Extra;
+                    }
+                    if h.wake.swap(false, Ordering::AcqRel) {
+                        WaitWake::Primary
+                    } else {
+                        WaitWake::Timeout
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    if self.wait_events_timeout(timeout_ms) {
+                        WaitWake::Primary
+                    } else {
+                        WaitWake::Timeout
+                    }
+                }
+            }
             #[cfg(target_os = "linux")]
             Backend::X11(w) => {
-                let mut all = Vec::with_capacity(extra_fds.len() + 1);
-                if let Some(fd) = w.event_fd() {
-                    all.push(fd);
-                }
-                all.extend_from_slice(extra_fds);
-                linux_sys::poll_many_fds(&all, &w.wake_fd(), timeout_ms)
+                linux_sys::poll_many_fds_detailed(w.event_fd(), extra_fds, &w.wake_fd(), timeout_ms)
             }
             #[cfg(target_os = "linux")]
             Backend::Wayland(w) => {
-                let mut all = Vec::with_capacity(extra_fds.len() + 1);
-                if let Some(fd) = w.event_fd() {
-                    all.push(fd);
-                }
-                all.extend_from_slice(extra_fds);
                 let eff_timeout = w.clamp_repeat_timeout(timeout_ms);
-                linux_sys::poll_many_fds(&all, &w.wake_fd(), eff_timeout)
+                linux_sys::poll_many_fds_detailed(
+                    w.event_fd(),
+                    extra_fds,
+                    &w.wake_fd(),
+                    eff_timeout,
+                )
             }
             #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.wait_events_timeout(timeout_ms),
+            Backend::Win32(w) => w.wait_many_timeout_detailed(timeout_ms),
             #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.wait_events_timeout(timeout_ms),
+            Backend::AppKit(w) => {
+                if w.wait_events_timeout(timeout_ms) {
+                    WaitWake::Primary
+                } else {
+                    WaitWake::Timeout
+                }
+            }
         }
     }
 
@@ -1955,6 +2254,72 @@ impl NativeWindow {
         #[cfg(target_os = "macos")]
         if let Backend::AppKit(w) = &mut self.backend {
             w.set_event_waker(waker);
+        }
+    }
+
+    /// Attaches an optional UI-thread wake callback invoked asynchronously whenever this native
+    /// window receives OS events (used on embedded Win32 hosts so owned child/popup windows pump
+    /// reliably even when the DAW host pauses or throttles `on_timer`; Linux uses `raw_event_fd`
+    /// and macOS uses `set_main_thread_waker`).
+    #[allow(unused_variables)]
+    pub fn set_embedded_wake_callback(
+        &mut self,
+        callback: Option<Arc<dyn Fn() -> EmbeddedWakeOutcome + Send + Sync>>,
+    ) {
+        let wrapped = callback.map(EmbeddedWakeCallback::new);
+        if let Backend::Headless(h) = &mut self.backend {
+            h.embedded_wake = wrapped;
+            if h.embedded_wake.is_none() {
+                h.embedded_wake_active = false;
+            }
+        } else {
+            #[cfg(target_os = "windows")]
+            if let Backend::Win32(w) = &mut self.backend {
+                w.set_embedded_wake_callback(wrapped);
+            }
+        }
+    }
+
+    /// Updates whether an embedded child window's on-demand animation timer should be armed (`true`)
+    /// or disarmed (`false`, 0 Hz idle; Win32/Headless counterpart to Linux `raw_event_fd` and
+    /// macOS `MainThreadPump`).
+    #[allow(unused_variables)]
+    pub fn set_embedded_wake_active(&mut self, active: bool) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.embedded_wake_active = active && h.embedded_wake.is_some();
+        } else {
+            #[cfg(target_os = "windows")]
+            if let Backend::Win32(w) = &mut self.backend {
+                w.set_embedded_wake_active(active);
+            }
+        }
+    }
+
+    /// Invokes a headless window's attached embedded wake callback (for testing embedded popup
+    /// wake paths without an OS message loop).
+    #[must_use]
+    pub fn trigger_headless_embedded_wake(&mut self) -> Option<EmbeddedWakeOutcome> {
+        let cb = match &self.backend {
+            Backend::Headless(h) => h.embedded_wake.clone()?,
+            _ => return None,
+        };
+        let outcome = cb.invoke();
+        if let Backend::Headless(h) = &mut self.backend {
+            match outcome {
+                EmbeddedWakeOutcome::Active => h.embedded_wake_active = h.embedded_wake.is_some(),
+                EmbeddedWakeOutcome::Idle => h.embedded_wake_active = false,
+                EmbeddedWakeOutcome::Reentrant => {}
+            }
+        }
+        Some(outcome)
+    }
+
+    /// Returns whether a headless window currently has an armed embedded wake timer.
+    #[must_use]
+    pub fn headless_embedded_wake_active(&self) -> Option<bool> {
+        match &self.backend {
+            Backend::Headless(h) => Some(h.embedded_wake_active),
+            _ => None,
         }
     }
 
@@ -3153,5 +3518,229 @@ mod tests {
                 "ObjC class name must be a valid ASCII identifier: {name}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct TestPipe {
+        read_fd: std::ffi::c_int,
+        write_fd: std::ffi::c_int,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl TestPipe {
+        fn new() -> Self {
+            unsafe extern "C" {
+                fn pipe(fds: *mut std::ffi::c_int) -> std::ffi::c_int;
+            }
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+            Self {
+                read_fd: fds[0],
+                write_fd: fds[1],
+            }
+        }
+
+        fn write_byte(&self) {
+            unsafe extern "C" {
+                fn write(fd: std::ffi::c_int, buf: *const std::ffi::c_void, n: usize) -> isize;
+            }
+            let byte = [1u8];
+            assert_eq!(unsafe { write(self.write_fd, byte.as_ptr().cast(), 1) }, 1);
+        }
+
+        fn drain_byte(&self) {
+            unsafe extern "C" {
+                fn read(fd: std::ffi::c_int, buf: *mut std::ffi::c_void, n: usize) -> isize;
+            }
+            let mut buf = [0u8; 4];
+            let _ = unsafe { read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestPipe {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            unsafe {
+                close(self.read_fd);
+                close(self.write_fd);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_poll_many_fds_detailed_distinguishes_primary_extra_and_timeout() {
+        let primary = TestPipe::new();
+        let child = TestPipe::new();
+        let wake = linux_sys::WakeFd::new();
+
+        assert_eq!(
+            linux_sys::poll_many_fds_detailed(
+                Some(primary.read_fd),
+                &[child.read_fd],
+                &wake,
+                Some(0)
+            ),
+            WaitWake::Timeout,
+            "idle fds must time out"
+        );
+
+        child.write_byte();
+        assert_eq!(
+            linux_sys::poll_many_fds_detailed(
+                Some(primary.read_fd),
+                &[child.read_fd],
+                &wake,
+                Some(50)
+            ),
+            WaitWake::Extra,
+            "readable child fd must report WaitWake::Extra"
+        );
+        child.drain_byte();
+
+        primary.write_byte();
+        assert_eq!(
+            linux_sys::poll_many_fds_detailed(
+                Some(primary.read_fd),
+                &[child.read_fd],
+                &wake,
+                Some(50)
+            ),
+            WaitWake::Primary,
+            "readable primary fd alone must report WaitWake::Primary"
+        );
+
+        // When both primary and extra are readable simultaneously, Extra takes precedence so the
+        // coalescing loop breaks and pumps the child window immediately.
+        child.write_byte();
+        assert_eq!(
+            linux_sys::poll_many_fds_detailed(
+                Some(primary.read_fd),
+                &[child.read_fd],
+                &wake,
+                Some(50)
+            ),
+            WaitWake::Extra,
+            "simultaneous primary+child readiness must report WaitWake::Extra"
+        );
+        primary.drain_byte();
+        child.drain_byte();
+
+        wake.wake();
+        assert_eq!(
+            linux_sys::poll_many_fds_detailed(
+                Some(primary.read_fd),
+                &[child.read_fd],
+                &wake,
+                Some(50)
+            ),
+            WaitWake::Primary,
+            "wake eventfd alone must report WaitWake::Primary and drain"
+        );
+        assert_eq!(
+            linux_sys::poll_many_fds_detailed(
+                Some(primary.read_fd),
+                &[child.read_fd],
+                &wake,
+                Some(0)
+            ),
+            WaitWake::Timeout,
+            "drained wake eventfd must return to Timeout"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_event_fd_mux_multiplexes_children_and_handles_fd_reuse() {
+        let primary = TestPipe::new();
+        let mut mux = EventFdMux::new(Some(primary.read_fd)).expect("epoll mux");
+        let mux_fd = mux.raw_fd();
+        let wake = linux_sys::WakeFd::new();
+
+        assert_eq!(
+            linux_sys::poll_two_fds(mux_fd, &wake, Some(0)),
+            (false, false, false),
+            "idle mux must not signal readiness"
+        );
+
+        let child1 = TestPipe::new();
+        mux.sync_children(&[(1, child1.read_fd)]);
+        assert_eq!(mux.child_count(), 1);
+
+        child1.write_byte();
+        let (ready, _, disc) = linux_sys::poll_two_fds(mux_fd, &wake, Some(50));
+        assert!(
+            ready && !disc,
+            "child fd write must wake host-polled mux fd"
+        );
+
+        child1.drain_byte();
+        assert_eq!(
+            linux_sys::poll_two_fds(mux_fd, &wake, Some(0)),
+            (false, false, false),
+            "draining child fd must return mux to 0 Hz idle"
+        );
+
+        // Close child 1 and open child 2 (which will often reuse child1's exact fd number on Linux);
+        // keying by (window_id, fd) guarantees child 2 is added cleanly even on fd reuse.
+        drop(child1);
+        let child2 = TestPipe::new();
+        mux.sync_children(&[(2, child2.read_fd)]);
+        assert_eq!(mux.child_count(), 1);
+        child2.write_byte();
+        let (ready, _, disc) = linux_sys::poll_two_fds(mux_fd, &wake, Some(50));
+        assert!(
+            ready && !disc,
+            "new child fd (even when reusing a closed fd number) must wake mux"
+        );
+        child2.drain_byte();
+
+        // Deregister children while primary still wakes cleanly.
+        mux.sync_children(&[]);
+        assert_eq!(mux.child_count(), 0);
+        child2.write_byte();
+        assert_eq!(
+            linux_sys::poll_two_fds(mux_fd, &wake, Some(0)),
+            (false, false, false),
+            "deregistered child fd must no longer wake mux"
+        );
+        primary.write_byte();
+        let (ready, _, disc) = linux_sys::poll_two_fds(mux_fd, &wake, Some(50));
+        assert!(
+            ready && !disc,
+            "primary fd must remain watched after child removal"
+        );
+        primary.drain_byte();
+    }
+
+    #[test]
+    fn win32_wake_timer_state_machine_disarms_on_idle_and_ignores_reentrant() {
+        assert_eq!(
+            win32_next_wake_timer_action(false, EmbeddedWakeOutcome::Active),
+            Win32TimerAction::Arm
+        );
+        assert_eq!(
+            win32_next_wake_timer_action(true, EmbeddedWakeOutcome::Active),
+            Win32TimerAction::NoChange
+        );
+        assert_eq!(
+            win32_next_wake_timer_action(true, EmbeddedWakeOutcome::Reentrant),
+            Win32TimerAction::NoChange
+        );
+        assert_eq!(
+            win32_next_wake_timer_action(false, EmbeddedWakeOutcome::Reentrant),
+            Win32TimerAction::NoChange
+        );
+        assert_eq!(
+            win32_next_wake_timer_action(true, EmbeddedWakeOutcome::Idle),
+            Win32TimerAction::Disarm
+        );
+        assert_eq!(
+            win32_next_wake_timer_action(false, EmbeddedWakeOutcome::Idle),
+            Win32TimerAction::NoChange
+        );
     }
 }

@@ -11,7 +11,7 @@ use super::{
 use crate::dnd::{DropData, InboundDropEvent};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 type Ptr = *mut c_void;
@@ -55,12 +55,13 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
             GetAncestor, GetClientRect, GetMessageTime, GetWindowLongPtrW, GetWindowRect,
-            HWND_BOTTOM, HWND_TOPMOST, LoadCursorW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
-            MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassW,
-            RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-            SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-            ShowWindow, TranslateMessage, UnregisterClassW, WNDCLASSW, WS_CLIPCHILDREN,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+            HWND_BOTTOM, HWND_TOPMOST, IsWindow, KillTimer, LoadCursorW, MINMAXINFO, MSG,
+            MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+            QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer,
+            SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+            UnregisterClassW, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_POPUP, WS_VISIBLE,
         },
     },
 };
@@ -535,6 +536,7 @@ unsafe extern "system" fn dt_drag_enter(
                     st.events
                         .push_file_drop(InboundDropEvent::Enter(DropData::Files(Vec::new())));
                     st.events.push_file_drop(InboundDropEvent::Hover { x, y });
+                    post_win32_embedded_wake(hwnd, st);
                     *effect &= DROPEFFECT_COPY;
                 } else {
                     *effect = DROPEFFECT_NONE;
@@ -566,9 +568,9 @@ unsafe extern "system" fn dt_drag_over(
     };
     if dt.slot.has_files.get() {
         let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
-        unsafe { &mut *st_ptr }
-            .events
-            .push_file_drop(InboundDropEvent::Hover { x, y });
+        let st = unsafe { &mut *st_ptr };
+        st.events.push_file_drop(InboundDropEvent::Hover { x, y });
+        post_win32_embedded_wake(dt.hwnd, st);
         unsafe { *effect &= DROPEFFECT_COPY };
     } else {
         unsafe { *effect = DROPEFFECT_NONE };
@@ -584,9 +586,9 @@ unsafe extern "system" fn dt_drag_leave(this: *mut Win32DropTarget) -> i32 {
     if let Some(st_ptr) = dt.slot.state_ptr()
         && dt.slot.has_files.replace(false)
     {
-        unsafe { &mut *st_ptr }
-            .events
-            .push_file_drop(InboundDropEvent::Leave);
+        let st = unsafe { &mut *st_ptr };
+        st.events.push_file_drop(InboundDropEvent::Leave);
+        post_win32_embedded_wake(dt.hwnd, st);
     }
     S_OK
 }
@@ -641,9 +643,11 @@ unsafe extern "system" fn dt_drop(
                     st.events.push_file_drop(InboundDropEvent::Hover { x, y });
                     st.events
                         .push_file_drop(InboundDropEvent::Drop(DropData::Files(paths)));
+                    post_win32_embedded_wake(hwnd, st);
                     *effect &= DROPEFFECT_COPY;
                 } else {
                     st.events.push_file_drop(InboundDropEvent::Leave);
+                    post_win32_embedded_wake(hwnd, st);
                     *effect = DROPEFFECT_NONE;
                 }
             },
@@ -819,32 +823,60 @@ impl Drop for Win32NamedMutex {
 }
 
 #[derive(Debug)]
-pub(super) struct Win32Wake(Ptr);
+pub(super) struct Win32Wake {
+    event: Ptr,
+    wake_hwnd: AtomicUsize,
+    wake_posted: AtomicBool,
+}
 unsafe impl Send for Win32Wake {}
 unsafe impl Sync for Win32Wake {}
 impl Win32Wake {
     fn new() -> Self {
-        Self(unsafe { CreateEventW(null_mut(), 0, 0, null()) })
+        Self {
+            event: unsafe { CreateEventW(null_mut(), 0, 0, null()) },
+            wake_hwnd: AtomicUsize::new(0),
+            wake_posted: AtomicBool::new(false),
+        }
     }
     fn raw(&self) -> Ptr {
-        self.0
+        self.event
+    }
+    fn set_wake_hwnd(&self, hwnd: Ptr) {
+        self.wake_hwnd.store(hwnd as usize, Ordering::Release);
+        if hwnd.is_null() {
+            self.wake_posted.store(false, Ordering::Release);
+        }
+    }
+    fn clear_posted(&self) {
+        self.wake_posted.store(false, Ordering::Release);
     }
     pub(super) fn wake(&self) {
-        if !self.0.is_null() {
-            unsafe { SetEvent(self.0) };
+        if !self.event.is_null() {
+            unsafe { SetEvent(self.event) };
+        }
+        let hwnd = self.wake_hwnd.load(Ordering::Acquire) as Ptr;
+        if !hwnd.is_null()
+            && !self.wake_posted.swap(true, Ordering::AcqRel)
+            && unsafe { PostMessageW(hwnd, WM_MORF_WAKE, 0, 0) } == 0
+        {
+            self.wake_posted.store(false, Ordering::Release);
         }
     }
 }
 impl Drop for Win32Wake {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CloseHandle(self.0) };
-            self.0 = null_mut();
+        if !self.event.is_null() {
+            unsafe { CloseHandle(self.event) };
+            self.event = null_mut();
         }
     }
 }
 
 const APPBAR_CALLBACK_MSG: u32 = 0x042A;
+const WM_MORF_WAKE: u32 = 0x042B;
+const WM_TIMER_MSG: u32 = 0x0113;
+const EMBEDDED_PUMP_TIMER_ID: usize = 0x4D4F_5246;
+const EMBEDDED_PUMP_TIMER_MS: u32 = 16;
 
 struct Win32AppBarState {
     options: crate::shell::DockOptions,
@@ -882,6 +914,54 @@ struct Win32State {
     drop_target: *mut Win32DropTarget,
     drag_drop_registered: bool,
     appbar: Option<Win32AppBarState>,
+    wake_signal: Arc<Win32Wake>,
+    embedded_wake: Option<super::EmbeddedWakeCallback>,
+    wake_posted: bool,
+    wake_timer_armed: bool,
+}
+
+fn post_win32_embedded_wake(hwnd: Ptr, st: &mut Win32State) {
+    if st.alive && st.embedded_wake.is_some() && !st.wake_posted {
+        st.wake_posted = true;
+        // SAFETY: `hwnd` is a live window handle on this thread; posting `WM_MORF_WAKE` is async.
+        if unsafe { PostMessageW(hwnd, WM_MORF_WAKE, 0, 0) } == 0 {
+            st.wake_posted = false;
+        }
+    }
+}
+
+fn sync_win32_wake_timer(hwnd: Ptr, outcome: super::EmbeddedWakeOutcome) {
+    if matches!(outcome, super::EmbeddedWakeOutcome::Reentrant) {
+        return;
+    }
+    // Re-query `GWLP_USERDATA` after invoking `embedded_wake` because the pump callback may have
+    // closed and destroyed this child window, freeing its `Win32State`.
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+    let live_ptr = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
+    if live_ptr.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *live_ptr };
+    let effective = if !st.alive || st.embedded_wake.is_none() {
+        super::EmbeddedWakeOutcome::Idle
+    } else {
+        outcome
+    };
+    match super::win32_next_wake_timer_action(st.wake_timer_armed, effective) {
+        super::Win32TimerAction::Arm => {
+            if unsafe { SetTimer(hwnd, EMBEDDED_PUMP_TIMER_ID, EMBEDDED_PUMP_TIMER_MS, None) } != 0
+            {
+                st.wake_timer_armed = true;
+            }
+        }
+        super::Win32TimerAction::Disarm => {
+            st.wake_timer_armed = false;
+            unsafe { KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID) };
+        }
+        super::Win32TimerAction::NoChange => {}
+    }
 }
 
 fn enumerate_win32_monitors() -> Vec<(HMONITOR, String, RECT)> {
@@ -1458,11 +1538,43 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
+    if msg == WM_MORF_WAKE {
+        let cb = {
+            let st = unsafe { &mut *ptr };
+            st.wake_posted = false;
+            st.wake_signal.clear_posted();
+            st.embedded_wake.clone()
+        };
+        if let Some(cb) = cb {
+            let outcome = cb.invoke();
+            sync_win32_wake_timer(hwnd, outcome);
+        }
+        return 0;
+    }
+    if msg == WM_TIMER_MSG && wp == EMBEDDED_PUMP_TIMER_ID {
+        let cb = unsafe { (*ptr).embedded_wake.clone() };
+        if let Some(cb) = cb {
+            let outcome = cb.invoke();
+            sync_win32_wake_timer(hwnd, outcome);
+        } else {
+            unsafe {
+                (*ptr).wake_timer_armed = false;
+                KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID);
+            }
+        }
+        return 0;
+    }
     let (x, y) = ((lp as i16) as f32, ((lp >> 16) as i16) as f32);
-    match msg {
+    let result = match msg {
         0x0002 => unsafe {
             remove_appbar(hwnd, ptr);
             let st = &mut *ptr;
+            st.wake_signal.set_wake_hwnd(null_mut());
+            st.embedded_wake = None;
+            if st.wake_timer_armed {
+                st.wake_timer_armed = false;
+                KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID);
+            }
             if !st.drop_target.is_null() {
                 (*st.drop_target).slot.detach();
                 st.drop_target = null_mut();
@@ -1983,7 +2095,17 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
+    };
+    if msg != 0x0002 && msg != 0x0082 && unsafe { IsWindow(hwnd) } != 0 {
+        let live_ptr = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
+        if !live_ptr.is_null() {
+            let st = unsafe { &mut *live_ptr };
+            if !st.events.is_empty() {
+                post_win32_embedded_wake(hwnd, st);
+            }
+        }
     }
+    result
 }
 
 pub(super) struct Win32Window {
@@ -2172,6 +2294,10 @@ impl Win32Window {
             drop_target: null_mut(),
             drag_drop_registered: false,
             appbar: None,
+            wake_signal: Arc::clone(&wake),
+            embedded_wake: None,
+            wake_posted: false,
+            wake_timer_armed: false,
         }));
         unsafe {
             SetWindowLongPtrW(hwnd, -21, state as isize);
@@ -2502,6 +2628,39 @@ impl Win32Window {
         unsafe { CloseClipboard() };
         ok
     }
+    pub(super) fn set_embedded_wake_callback(
+        &mut self,
+        callback: Option<super::EmbeddedWakeCallback>,
+    ) {
+        let st = unsafe { &mut *self.state };
+        let has_cb = callback.is_some();
+        st.embedded_wake = callback;
+        if has_cb && st.alive {
+            st.wake_signal.set_wake_hwnd(self.hwnd);
+            if !st.events.is_empty() {
+                post_win32_embedded_wake(self.hwnd, st);
+            }
+        } else {
+            st.wake_signal.set_wake_hwnd(null_mut());
+            st.wake_posted = false;
+            if st.wake_timer_armed {
+                st.wake_timer_armed = false;
+                if st.alive {
+                    unsafe { KillTimer(self.hwnd, EMBEDDED_PUMP_TIMER_ID) };
+                }
+            }
+        }
+    }
+    pub(super) fn set_embedded_wake_active(&mut self, active: bool) {
+        sync_win32_wake_timer(
+            self.hwnd,
+            if active {
+                super::EmbeddedWakeOutcome::Active
+            } else {
+                super::EmbeddedWakeOutcome::Idle
+            },
+        );
+    }
     pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
         let state = unsafe { &*self.state };
         if !state.events.is_empty() {
@@ -2515,6 +2674,28 @@ impl Win32Window {
             MsgWaitForMultipleObjectsEx(count, handles, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
         result <= count
+    }
+    pub(super) fn wait_many_timeout_detailed(
+        &mut self,
+        timeout_ms: Option<u32>,
+    ) -> super::WaitWake {
+        if !self.wait_events_timeout(timeout_ms) {
+            return super::WaitWake::Timeout;
+        }
+        let state = unsafe { &*self.state };
+        if state.events.is_empty() && state.alive {
+            let mut own_msg = MSG::default();
+            let mut any_msg = MSG::default();
+            let has_own = unsafe { PeekMessageW(&mut own_msg, self.hwnd, 0, 0, 0) } != 0;
+            if !has_own
+                && unsafe { PeekMessageW(&mut any_msg, null_mut(), 0, 0, 0) } != 0
+                && !any_msg.hwnd.is_null()
+                && any_msg.hwnd != self.hwnd
+            {
+                return super::WaitWake::Extra;
+            }
+        }
+        super::WaitWake::Primary
     }
     pub(super) fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
         // Only pump the Win32 message queue on top-level/owned popup windows (non-`WS_CHILD`).
@@ -2653,7 +2834,13 @@ impl Win32Window {
         self.drop_target_pin.revoke_and_detach(self.state);
         unsafe {
             if !self.state.is_null() {
+                (*self.state).wake_signal.set_wake_hwnd(null_mut());
+                (*self.state).embedded_wake = None;
                 if (*self.state).alive {
+                    if (*self.state).wake_timer_armed {
+                        (*self.state).wake_timer_armed = false;
+                        KillTimer(self.hwnd, EMBEDDED_PUMP_TIMER_ID);
+                    }
                     remove_appbar(self.hwnd, self.state);
                     SetWindowLongPtrW(self.hwnd, -21, 0);
                     DestroyWindow(self.hwnd);
