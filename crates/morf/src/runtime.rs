@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use morf_core::{Rect, Size};
 use morf_geometry::vector::{Draw, Paint};
-use morf_theme::{Color, ControlVisualState, Look, SurfaceRole, Theme};
+use morf_theme::{AccentScope, Color, ColorTokens, Look, Plane, PlaneContext, PlaneRole, Theme};
 
 use crate::dsl::{
     CanvasContent, CanvasKey, Cursor, El, ElKind, FastMap, Fill, Font, Id, IntoEl, Len, Radius,
@@ -177,55 +177,6 @@ struct LastClick {
     count: u8,
 }
 
-struct ThemeCache {
-    background: Color,
-    surface: Color,
-    raised: Color,
-    field: Color,
-    levels: [Color; 5],
-    accent: Color,
-    secondary: Color,
-    tertiary: Color,
-    success: Color,
-    warning: Color,
-    danger: Color,
-    ink: Color,
-    dim: Color,
-}
-impl ThemeCache {
-    fn new(theme: &Theme) -> Self {
-        let s =
-            |sr: SurfaceRole, d: u8| theme.resolve(d, sr, ControlVisualState::default(), None, 0.0);
-        let (p1, p2, p3) = (
-            s(SurfaceRole::Panel, 1),
-            s(SurfaceRole::Panel, 2),
-            s(SurfaceRole::Panel, 3),
-        );
-        let c = Color::from_linear_rgba;
-        Self {
-            background: c(s(SurfaceRole::Canvas, 0).fill),
-            surface: c(p1.fill),
-            raised: c(p2.fill),
-            field: c(s(SurfaceRole::Field, 1).fill),
-            levels: [
-                c(s(SurfaceRole::Panel, 0).fill),
-                c(p1.fill),
-                c(p2.fill),
-                c(p3.fill),
-                c(s(SurfaceRole::Panel, 4).fill),
-            ],
-            accent: c(s(SurfaceRole::Accent, 1).accent),
-            secondary: c(s(SurfaceRole::Control, 2).fill),
-            tertiary: c(p3.fill),
-            success: Color::oklch(0.72, 0.16, 145.0),
-            warning: Color::oklch(0.78, 0.16, 80.0),
-            danger: Color::oklch(0.65, 0.20, 25.0),
-            ink: c(p1.ink),
-            dim: c(p1.ink_muted),
-        }
-    }
-}
-
 pub struct Ui {
     theme: Theme,
     viewport: Size,
@@ -264,7 +215,9 @@ pub struct Ui {
     frame_clipboard_out: Option<String>,
     paste_text: Option<String>,
     input_clipboard: Option<String>,
-    theme_cache: ThemeCache,
+    colors: ColorTokens,
+    /// The plane and accent the element being emitted sits on.
+    plane_ctx: PlaneContext,
     layout_cache: LayoutCache,
     rects: FastMap<Id, Rect>,
     surface_flags: FastMap<Id, u8>,
@@ -416,12 +369,17 @@ impl KeyedCanvases {
         &mut self,
         key: u64,
         rect: Rect,
+        plane_ctx: PlaneContext,
         cb: &crate::dsl::SizedCanvas,
         cmds: &mut Vec<PaintCmd>,
         overlay: bool,
     ) -> [f32; 4] {
         let (cache_key, start, frame) = (
-            CanvasKey::new(key).f32(rect.w).f32(rect.h).finish(),
+            CanvasKey::new(key)
+                .f32(rect.w)
+                .f32(rect.h)
+                .u64(plane_ctx.key())
+                .finish(),
             cmds.len(),
             self.frame,
         );
@@ -457,7 +415,7 @@ impl KeyedCanvases {
 /// (holding the `ArcInner` address pinned so ABA pointer reuse is impossible). Cleared on every full `View::build`.
 #[derive(Default)]
 struct SizedCanvases {
-    map: FastMap<(usize, [u32; 4]), SizedEntry>,
+    map: FastMap<(usize, [u32; 4], PlaneContext), SizedEntry>,
 }
 struct SizedEntry {
     weak: std::sync::Weak<dyn Fn(Rect) -> Vec<Draw> + Send + Sync>,
@@ -473,6 +431,7 @@ impl SizedCanvases {
         &mut self,
         cb: &crate::dsl::SizedCanvas,
         rect: Rect,
+        plane_ctx: PlaneContext,
         cmds: &mut Vec<PaintCmd>,
         keyed: &mut KeyedCanvases,
         overlay: bool,
@@ -487,7 +446,7 @@ impl SizedCanvases {
             ],
             cmds.len(),
         );
-        let (draws, bounds, drawing) = if let Some(e) = self.map.get(&(ptr, rb))
+        let (draws, bounds, drawing) = if let Some(e) = self.map.get(&(ptr, rb, plane_ctx))
             && e.weak.strong_count() > 0
             && std::ptr::eq(
                 e.weak.as_ptr() as *const (),
@@ -498,7 +457,7 @@ impl SizedCanvases {
             let draws: Arc<[Draw]> = Arc::from((cb.0)(rect));
             let (bounds, drawing) = (draws_ink_bounds(&draws), crate::KeyedSpan::fresh_drawing());
             self.map.insert(
-                (ptr, rb),
+                (ptr, rb, plane_ctx),
                 SizedEntry {
                     weak: Arc::downgrade(&cb.0),
                     draws: Arc::clone(&draws),
@@ -580,6 +539,7 @@ struct MemoEmit {
     layout_gen: u64,
     layout_hash: u64,
     theme_gen: u64,
+    plane_ctx: PlaneContext,
     scroll_gens: Vec<(Id, u64)>,
     own_rect: [u32; 4],
     parent: Option<Id>,
@@ -1064,10 +1024,10 @@ impl Drop for Ui {
 impl Ui {
     pub fn new(look: Look) -> Self {
         let theme = Theme::from_look(look);
-        let theme_cache = ThemeCache::new(&theme);
         Self {
             theme,
-            theme_cache,
+            colors: morf_theme::derive(&look.spec()),
+            plane_ctx: PlaneContext::default(),
             layout_cache: LayoutCache::default(),
             viewport: Size::new(960.0, 600.0),
             viewport_state: crate::ViewportState::default(),
@@ -1165,6 +1125,20 @@ impl Ui {
     pub fn theme(&self) -> &Theme {
         &self.theme
     }
+    /// The colours every [`Role`] resolves to.
+    #[inline]
+    #[must_use]
+    pub const fn color_tokens(&self) -> &ColorTokens {
+        &self.colors
+    }
+    /// Repaints with `colors` (from [`morf_theme::derive`]). Cheap to call every frame: only a change
+    /// drops retained drawings.
+    pub fn set_color_tokens(&mut self, colors: &ColorTokens) {
+        if self.colors != *colors {
+            self.colors = *colors;
+            self.theme_gen += 1;
+        }
+    }
     /// Read-only view of the current centralized [`crate::ViewportState`] (DPI, resize policy, zoom, layout canvas).
     #[inline]
     #[must_use]
@@ -1219,7 +1193,10 @@ impl Ui {
     }
     #[inline]
     pub(crate) fn grip_colors(&self) -> (Color, Color) {
-        (self.theme_cache.ink, self.theme_cache.accent)
+        (
+            self.colors.ink,
+            self.colors.accent(AccentScope::Primary).fill,
+        )
     }
     #[inline]
     pub(crate) fn resize_grip_hover_would_change(&self, pos: Option<Vec2>) -> bool {
@@ -2795,6 +2772,7 @@ impl Ui {
             groups,
         };
         let mut root_ink = Ink::EMPTY;
+        self.plane_ctx = PlaneContext::default();
         self.emit_tree(
             root,
             owned,
@@ -3117,6 +3095,7 @@ impl Ui {
             && let Some(e) = self.memos.emits.get_mut(&key)
             && e.ready
             && e.own_rect == own_rect
+            && e.plane_ctx == self.plane_ctx
             && (!dyn_layout
                 || e.layout_gen == self.layout_gen
                 || hash_layout_subtree(ctx.nodes, node_idx) == e.layout_hash)
@@ -3273,8 +3252,8 @@ impl Ui {
                 let e = self.memos.emits.entry(key).or_default();
                 (e.ink, e.drawing, e.group_hash) =
                     (memo_ink, crate::KeyedSpan::fresh_drawing(), group_hash);
-                (e.layout_gen, e.layout_hash, e.theme_gen) =
-                    (self.layout_gen, layout_hash, self.theme_gen);
+                (e.layout_gen, e.layout_hash, e.theme_gen, e.plane_ctx) =
+                    (self.layout_gen, layout_hash, self.theme_gen, self.plane_ctx);
                 e.scroll_gens.clear();
                 for &sid in &f.scroll_ids {
                     e.scroll_gens
@@ -3372,6 +3351,38 @@ impl Ui {
             );
             return;
         }
+        let outer = self.plane_ctx;
+        self.plane_ctx = outer.enter(el.plane, el.accent);
+        self.emit_node(
+            el,
+            owned,
+            node_idx,
+            parent,
+            in_overlay,
+            parent_disabled,
+            clip_rect,
+            memo_depth,
+            ctx,
+            parent_ink,
+        );
+        self.plane_ctx = outer;
+    }
+
+    /// Emits one resolved element and its children on [`Self::plane_ctx`].
+    #[allow(clippy::too_many_arguments)]
+    fn emit_node(
+        &mut self,
+        el: &mut El,
+        owned: bool,
+        node_idx: usize,
+        parent: Option<Id>,
+        in_overlay: bool,
+        parent_disabled: bool,
+        clip_rect: Option<Rect>,
+        memo_depth: usize,
+        ctx: &mut EmitCtx<'_>,
+        parent_ink: &mut Ink,
+    ) {
         self.last_scene.node_count += 1;
         let laid = ctx.nodes[node_idx];
         let (is_overlay, is_disabled, is_text, rect) = (
@@ -3645,7 +3656,13 @@ impl Ui {
                 })
                 .collect();
             let fill = el.style.fill.as_ref().map_or_else(
-                || self.resolve_color(&Fill::Role(Role::Surface)),
+                || {
+                    self.resolve_color(&Fill::Role(if el.plane == PlaneRole::Inherit {
+                        Role::Surface
+                    } else {
+                        Role::Plane
+                    }))
+                },
                 |f| self.resolve_color(f),
             );
             let bounds = plates
@@ -3665,7 +3682,15 @@ impl Ui {
                 stroke,
             });
         } else if !clipped_out && !is_text {
-            let fill = el.style.fill.as_ref().map(|f| self.resolve_fill(f, rect));
+            let fill = match &el.style.fill {
+                Some(f) => Some(self.resolve_fill(f, rect)),
+                None if el.plane != PlaneRole::Inherit
+                    && ex_opt.is_none_or(|e| e.shader.is_none()) =>
+                {
+                    Some(self.resolve_fill(&Fill::Role(Role::Plane), rect))
+                }
+                None => None,
+            };
             let stroke = self.resolve_border(&el.style, rect);
             if let Some(blur_px) = ex_opt.and_then(|e| e.backdrop_blur)
                 && blur_px > 0.0
@@ -4047,6 +4072,8 @@ impl Ui {
                 }
                 ElKind::Canvas(content) => {
                     let cache_sized = ctx.cache_sized;
+                    let plane_ctx = self.plane_ctx;
+                    let _painting = crate::dsl::PaintingOn::enter(plane_ctx);
                     let rot = el.rare.as_deref().and_then(|r| r.rotation);
                     let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
                     let cmds = ctx.cmds(is_overlay);
@@ -4074,8 +4101,14 @@ impl Ui {
                         }
                         CanvasContent::Sized(cb) => {
                             if !owned && cache_sized && rot.is_none() {
-                                let b =
-                                    self.sized.emit(cb, rect, cmds, &mut self.keyed, is_overlay);
+                                let b = self.sized.emit(
+                                    cb,
+                                    rect,
+                                    plane_ctx,
+                                    cmds,
+                                    &mut self.keyed,
+                                    is_overlay,
+                                );
                                 inner_ink.add_shifted(b, 0.0, 0.0);
                             } else {
                                 for d in (cb.0)(rect) {
@@ -4092,7 +4125,8 @@ impl Ui {
                                     );
                                 }
                             } else {
-                                let b = self.keyed.emit(*key, rect, cb, cmds, is_overlay);
+                                let b =
+                                    self.keyed.emit(*key, rect, plane_ctx, cb, cmds, is_overlay);
                                 inner_ink.add_shifted(b, rect.x, rect.y);
                             }
                         }
@@ -4223,21 +4257,17 @@ impl Ui {
                             radius: [thick * 0.5; 4],
                             squircle_n: 2.0,
                             fill: Some(Paint::Solid(
-                                self.theme_cache
-                                    .ink
-                                    .with_alpha(0.08)
-                                    .to_linear_rgba()
-                                    .to_array(),
+                                self.colors.ink.with_alpha(0.08).to_linear_rgba().to_array(),
                             )),
                             stroke: None,
                         });
                     }
                     let thumb_color = if is_drag {
-                        self.theme_cache.ink.with_alpha(0.80)
+                        self.colors.ink.with_alpha(0.80)
                     } else if is_hov {
-                        self.theme_cache.ink.with_alpha(0.55)
+                        self.colors.ink.with_alpha(0.55)
                     } else {
-                        self.theme_cache.dim.with_alpha(0.45)
+                        self.colors.dim.with_alpha(0.45)
                     };
                     let tr = Rect {
                         x,
@@ -4329,21 +4359,17 @@ impl Ui {
                             radius: [thick * 0.5; 4],
                             squircle_n: 2.0,
                             fill: Some(Paint::Solid(
-                                self.theme_cache
-                                    .ink
-                                    .with_alpha(0.08)
-                                    .to_linear_rgba()
-                                    .to_array(),
+                                self.colors.ink.with_alpha(0.08).to_linear_rgba().to_array(),
                             )),
                             stroke: None,
                         });
                     }
                     let thumb_color = if is_drag {
-                        self.theme_cache.ink.with_alpha(0.80)
+                        self.colors.ink.with_alpha(0.80)
                     } else if is_hov {
-                        self.theme_cache.ink.with_alpha(0.55)
+                        self.colors.ink.with_alpha(0.55)
                     } else {
-                        self.theme_cache.dim.with_alpha(0.45)
+                        self.colors.dim.with_alpha(0.45)
                     };
                     let tr = Rect {
                         x: thumb_x,
@@ -4454,7 +4480,12 @@ impl Ui {
 
     #[inline]
     fn ink_color(&self) -> Color {
-        self.theme_cache.ink
+        self.colors.ink
+    }
+
+    #[inline]
+    const fn scoped_accent(&self) -> &morf_theme::Accent {
+        self.colors.accent(self.plane_ctx.scope())
     }
 
     #[inline]
@@ -4465,24 +4496,34 @@ impl Ui {
                 Paint::Solid(rgba) => Color::from_linear_rgba(morf_theme::LinearRgba::new(
                     rgba[0], rgba[1], rgba[2], rgba[3],
                 )),
-                Paint::Gradient(_) => self.theme_cache.ink,
+                Paint::Gradient(_) => self.colors.ink,
             },
             Fill::Role(role) => match role {
-                Role::Background => self.theme_cache.background,
-                Role::Surface => self.theme_cache.surface,
-                Role::Raised => self.theme_cache.raised,
-                Role::Field => self.theme_cache.field,
-                Role::Level(d) | Role::Lift(d) => {
-                    self.theme_cache.levels[(*d).clamp(0, 4) as usize]
+                Role::Background => self.colors.plane(Plane::Page),
+                Role::Surface | Role::Level(..=1) | Role::Lift(..=1) => {
+                    self.colors.plane(Plane::Panel)
                 }
-                Role::Primary | Role::Accent => self.theme_cache.accent,
-                Role::Secondary => self.theme_cache.secondary,
-                Role::Tertiary => self.theme_cache.tertiary,
-                Role::Success => self.theme_cache.success,
-                Role::Warning => self.theme_cache.warning,
-                Role::Danger => self.theme_cache.danger,
-                Role::Ink => self.theme_cache.ink,
-                Role::Dim => self.theme_cache.dim,
+                Role::Raised | Role::Level(2) | Role::Lift(2) => self.colors.plane(Plane::Raised),
+                Role::Secondary | Role::Tertiary | Role::Level(_) | Role::Lift(_) => {
+                    self.colors.plane(Plane::Overlay)
+                }
+                Role::Field => self.colors.plane(Plane::Well),
+                Role::Primary | Role::Accent => self.scoped_accent().fill,
+                Role::AccentText => self.scoped_accent().text,
+                Role::OnAccent => self.scoped_accent().on,
+                Role::AccentWash(n) => self
+                    .colors
+                    .washed_accent(self.plane_ctx, f32::from(*n) / 255.0),
+                Role::Plane => self.colors.plane(self.plane_ctx.plane),
+                Role::Wash(n) => self
+                    .colors
+                    .washed_plane(self.plane_ctx, f32::from(*n) / 255.0),
+                Role::Success => self.colors.accent(AccentScope::Positive).fill,
+                Role::Warning => self.colors.accent(AccentScope::Warn).fill,
+                Role::Danger => self.colors.accent(AccentScope::Danger).fill,
+                Role::Ink => self.colors.ink,
+                Role::Dim => self.colors.dim,
+                Role::Edge => self.colors.edge,
             },
         }
     }

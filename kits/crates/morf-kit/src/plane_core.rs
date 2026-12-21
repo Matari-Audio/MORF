@@ -3,6 +3,11 @@
 //! Kept free of `morf` / platform dependencies so formal symbolic proofs (`#[cfg(kani)]`) verify
 //! the exact production policy table exhaustively over every input combination.
 
+#[cfg(kani_standalone)]
+use super::plane::{Plane, PlaneRole};
+#[cfg(not(kani_standalone))]
+use morf::theme::{Plane, PlaneRole};
+
 /// A colour role. Components name a tone; the palette gives its colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
@@ -25,6 +30,21 @@ pub enum Tone {
     Hairline,
 }
 
+impl Tone {
+    /// The tone that names `plane`'s surface.
+    #[inline]
+    #[must_use]
+    pub const fn of(plane: Plane) -> Self {
+        match plane {
+            Plane::Well => Self::Well,
+            Plane::Page => Self::Canvas,
+            Plane::Panel => Self::Surface,
+            Plane::Raised => Self::Raised,
+            Plane::Overlay => Self::Overlay,
+        }
+    }
+}
+
 /// Structural surface role in the Unified Design Plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
@@ -39,6 +59,32 @@ pub enum Role {
     Floating,
     Modal,
     Scrim,
+}
+
+impl Role {
+    /// How this role moves from its parent's plane.
+    #[inline]
+    #[must_use]
+    pub const fn plane_role(self) -> PlaneRole {
+        match self {
+            Self::Canvas => PlaneRole::Page,
+            Self::Section | Self::Scrim => PlaneRole::Inherit,
+            Self::Group | Self::Control => PlaneRole::Card,
+            Self::Inset | Self::Field => PlaneRole::Well,
+            Self::Floating | Self::Modal => PlaneRole::Overlay,
+        }
+    }
+
+    /// The plane a surface of this role sits on when it stands directly on the page: what naming a
+    /// parent by role alone can say about where that parent is.
+    #[inline]
+    #[must_use]
+    pub const fn assumed_plane(self) -> Plane {
+        match self {
+            Self::Control => Plane::Raised,
+            _ => Plane::Page.enter(self.plane_role()),
+        }
+    }
 }
 
 /// Visual emphasis within a layer (`Ink` = primary action).
@@ -116,25 +162,26 @@ impl State {
     }
 }
 
-/// Boundary stroke taxonomy: passive structural hairline vs. WCAG 1.4.11 >=3:1 control edge.
+/// Whether a surface draws a boundary. There is no decorative edge: a line is either absent or meets
+/// WCAG 1.4.11.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Edge {
     #[default]
     None,
-    /// Quiet passive divider (~14-15% contrast).
-    Hairline,
     /// Interactive control boundary meeting WCAG 1.4.11 >= 3:1 non-text contrast.
     Control,
 }
 
-/// Surface separation strategy.
+/// What separates one surface from the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Separation {
+    /// Lightness steps alone.
     #[default]
     Tonal,
-    Hairline,
+    /// High-contrast mode: every boundary also draws an [`Edge::Control`].
+    Edged,
 }
 
 /// Accent fill rendering mode.
@@ -170,6 +217,8 @@ pub enum Elevation {
 /// Discrete surface treatment produced by [`treat`] and formally verified by Kani.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Treatment {
+    /// The plane this surface and its children sit on.
+    pub plane: Plane,
     pub fill: Tone,
     pub edge: Edge,
     pub lift: Elevation,
@@ -193,178 +242,57 @@ pub const fn active_layers(s: State) -> (bool, bool) {
     }
 }
 
-/// Pure, first-principles Unified Design Plane decision table.
+/// The surface law: what a `role` on `parent` paints.
+///
+/// 1. A filled surface takes the plane [`Plane::enter`] gives it, so it never merges with its parent.
+/// 2. Nothing is bordered at rest; only an explicit outline or [`Separation::Edged`] draws an edge.
+/// 3. Focus is a ring, never an edge, and a disabled surface has neither ring nor state layers.
 #[must_use]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pure exhaustive policy decision table verified directly by Kani"
-)]
-pub const fn treat(
-    role: Role,
-    parent: Role,
-    e: Emphasis,
-    s: State,
-    sep: Separation,
-    dark: bool,
-    tonal_gap: bool,
-    fill_clears_3_1: bool,
-) -> Treatment {
-    let disabled = s.has(State::DISABLED);
-    let selected = s.has(State::SELECTED);
-    let ring = if s.has(State::FOCUS_VISIBLE) && !disabled {
-        Ring::Outset
+pub const fn treat(role: Role, parent: Plane, e: Emphasis, s: State, sep: Separation) -> Treatment {
+    let control = matches!(role, Role::Control);
+    let accented = (control && (matches!(e, Emphasis::Ink) || s.has(State::SELECTED)))
+        || (matches!(role, Role::Field) && s.has(State::SELECTED));
+    // Resting outline and quiet controls show their parent through.
+    let clear = matches!(role, Role::Section | Role::Scrim)
+        || (control && !accented && matches!(e, Emphasis::Outline | Emphasis::Quiet));
+    let plane = if clear {
+        parent
     } else {
-        Ring::None
+        parent.enter(role.plane_role())
     };
-
-    match role {
-        Role::Canvas | Role::Section => Treatment {
-            fill: Tone::Canvas,
-            edge: Edge::None,
-            lift: Elevation::Flat,
-            opaque: true,
-            ring,
-            ink: Tone::Ink,
+    let edged = matches!(sep, Separation::Edged)
+        && !accented
+        && !matches!(role, Role::Canvas | Role::Section | Role::Scrim)
+        && !(control && matches!(e, Emphasis::Quiet));
+    Treatment {
+        plane,
+        fill: if accented {
+            Tone::Accent
+        } else {
+            Tone::of(plane)
         },
-        Role::Scrim => Treatment {
-            fill: Tone::Well,
-            edge: Edge::None,
-            lift: Elevation::Flat,
-            opaque: false,
-            ring,
-            ink: Tone::Ink,
+        edge: if edged || (control && matches!(e, Emphasis::Outline)) {
+            Edge::Control
+        } else {
+            Edge::None
         },
-        Role::Group => {
-            let nested = matches!(parent, Role::Group | Role::Inset);
-            let edge = if !nested && (!tonal_gap || matches!(sep, Separation::Hairline)) {
-                Edge::Hairline
-            } else {
-                Edge::None
-            };
-            Treatment {
-                fill: Tone::Surface,
-                edge,
-                lift: Elevation::Flat,
-                opaque: true,
-                ring,
-                ink: Tone::Ink,
-            }
-        }
-        Role::Inset => {
-            let nested = matches!(parent, Role::Group | Role::Inset);
-            let edge = if !nested && (!tonal_gap || matches!(sep, Separation::Hairline)) {
-                Edge::Hairline
-            } else {
-                Edge::None
-            };
-            Treatment {
-                fill: Tone::Well,
-                edge,
-                lift: Elevation::Flat,
-                opaque: true,
-                ring,
-                ink: Tone::Ink,
-            }
-        }
-        Role::Control => match e {
-            Emphasis::Ink => Treatment {
-                fill: Tone::Accent,
-                edge: Edge::None,
-                lift: if !dark {
-                    Elevation::Raised
-                } else {
-                    Elevation::Flat
-                },
-                opaque: true,
-                ring,
-                ink: Tone::OnAccent,
-            },
-            Emphasis::Tonal => {
-                let (fill, ink) = if selected {
-                    (Tone::Accent, Tone::OnAccent)
-                } else {
-                    (Tone::Field, Tone::Ink)
-                };
-                Treatment {
-                    fill,
-                    edge: if !fill_clears_3_1 {
-                        Edge::Control
-                    } else {
-                        Edge::None
-                    },
-                    lift: Elevation::Flat,
-                    opaque: true,
-                    ring,
-                    ink,
-                }
-            }
-            Emphasis::Outline => {
-                let (fill, ink, opaque) = if selected {
-                    (Tone::Accent, Tone::OnAccent, true)
-                } else {
-                    (Tone::Field, Tone::Ink, false)
-                };
-                Treatment {
-                    fill,
-                    edge: Edge::Control,
-                    lift: Elevation::Flat,
-                    opaque,
-                    ring,
-                    ink,
-                }
-            }
-            Emphasis::Quiet => {
-                let (fill, ink, opaque) = if selected {
-                    (Tone::Accent, Tone::OnAccent, true)
-                } else {
-                    (Tone::Field, Tone::Ink, false)
-                };
-                Treatment {
-                    fill,
-                    edge: Edge::None,
-                    lift: Elevation::Flat,
-                    opaque,
-                    ring,
-                    ink,
-                }
-            }
+        lift: if matches!(role, Role::Floating | Role::Modal) {
+            Elevation::Floating
+        } else {
+            Elevation::Flat
         },
-        Role::Field => {
-            let (fill, ink) = if selected {
-                (Tone::Accent, Tone::OnAccent)
-            } else {
-                (Tone::Field, Tone::Ink)
-            };
-            Treatment {
-                fill,
-                edge: if !fill_clears_3_1 {
-                    Edge::Control
-                } else {
-                    Edge::None
-                },
-                lift: Elevation::Flat,
-                opaque: true,
-                ring,
-                ink,
-            }
-        }
-        Role::Floating | Role::Modal => Treatment {
-            fill: Tone::Overlay,
-            edge: if dark || matches!(sep, Separation::Hairline) {
-                Edge::Hairline
-            } else {
-                Edge::None
-            },
-            lift: Elevation::Floating,
-            opaque: true,
-            ring,
-            ink: Tone::Ink,
+        opaque: !clear,
+        ring: if s.has(State::FOCUS_VISIBLE) && !s.has(State::DISABLED) {
+            Ring::Outset
+        } else {
+            Ring::None
         },
+        ink: if accented { Tone::OnAccent } else { Tone::Ink },
     }
 }
 
 /// Gestalt spatial & semantic proximity rhythm derived from a base spacing unit `u`:
-/// `pair < peer < group < section` (`0.5u`, `1.0u`, `1.75u`, `3.0u`).
+/// `pair < peer < group < section` (`0.5u`, `1u`, `2u`, `3u`: 4/8/16/24 on an 8 px grid).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rhythm {
     /// Tight semantic coupling (title <-> subtitle, label <-> value).
@@ -395,14 +323,18 @@ impl Rhythm {
         Self {
             pair: u * 0.5,
             peer: u,
-            group: u * 1.75,
+            group: u * 2.0,
             section: u * 3.0,
         }
     }
 }
 
-/// Concentric corner radius `max(0, parent_r - pad)`. Total on all IEEE-754 inputs: non-finite
-/// or non-positive `parent_r` returns `0.0`; non-finite or non-positive `pad` preserves `parent_r`.
+/// The smallest radius a corner nested in a rounded parent takes.
+pub const MIN_NESTED_RADIUS: f32 = 2.0;
+
+/// Concentric corner radius `max(parent_r - pad, MIN_NESTED_RADIUS)`, never above `parent_r`: a
+/// rounded parent never holds a square corner. Total on all IEEE-754 inputs: a square or non-finite
+/// `parent_r` returns `0.0`; a non-finite or non-positive `pad` preserves `parent_r`.
 #[inline]
 #[must_use]
 pub const fn concentric(parent_r: f32, pad: f32) -> f32 {
@@ -413,5 +345,11 @@ pub const fn concentric(parent_r: f32, pad: f32) -> f32 {
         return parent_r;
     }
     let r = parent_r - pad;
-    if r > 0.0 { r } else { 0.0 }
+    if r >= MIN_NESTED_RADIUS {
+        r
+    } else if parent_r < MIN_NESTED_RADIUS {
+        parent_r
+    } else {
+        MIN_NESTED_RADIUS
+    }
 }

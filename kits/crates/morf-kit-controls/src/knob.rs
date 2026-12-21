@@ -155,7 +155,7 @@ impl KnobStyle {
             },
             gradient: true,
             track: Tone::Well,
-            face: Some(Tone::Hairline),
+            face: Some(Tone::Overlay),
             pointer: Some(Pointer {
                 from: 0.37,
                 to: 0.63,

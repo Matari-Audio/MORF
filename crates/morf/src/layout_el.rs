@@ -204,6 +204,8 @@ fn el_own_layout_key(el: &El, env: Option<LayoutEnv<'_>>) -> (CanvasKey, bool) {
         focusable: _,
         pass_through: _,
         overlay,
+        plane: _,
+        accent: _,
         tip: _,
         a11y: _,
         rare,

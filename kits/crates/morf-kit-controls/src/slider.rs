@@ -78,7 +78,7 @@ impl SliderStyle {
             rail: 1.0,
             round: false,
             leading_edge: true,
-            track: Tone::Field,
+            track: Tone::Well,
             thumb: None,
             ..Self::studio()
         }
@@ -108,7 +108,7 @@ impl SliderStyle {
             gradient: t.chrome.gradient_accent,
             leading_edge: !round || hairline,
             fill: Tone::Accent,
-            track: if round { Tone::Well } else { Tone::Field },
+            track: Tone::Well,
             thumb: if round { Some(Tone::Ink) } else { None },
         }
     }

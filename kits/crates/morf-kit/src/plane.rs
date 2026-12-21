@@ -4,14 +4,17 @@
 //! Focus rings render as blur-0 spread [`ShadowSpec`]s so they NEVER overwrite `.stroke()`.
 
 use morf::dsl::Elevation as DslElevation;
-use morf::prelude::{CanvasKey, Color, El};
+use morf::prelude::{CanvasKey, Color, El, Role as Paint};
+use morf::theme::{Plane, ThemeSpec, wash};
 
 use crate::paint::box_fade;
 pub use crate::plane_core::{
-    AccentFill, Edge, Elevation, Emphasis, Rhythm, Ring, Role, Separation, State, Treatment,
-    active_layers, concentric, treat,
+    AccentFill, Edge, Elevation, Emphasis, MIN_NESTED_RADIUS, Rhythm, Ring, Role, Separation,
+    State, Treatment, active_layers, concentric, treat,
 };
-use crate::tokens::{BorderPolicy, Family, Palette, Radii, RadiusRole, Tokens, Tone, delta_e};
+use crate::tokens::{Family, Palette, Radii, RadiusRole, Tokens, Tone};
+use morf::theme::contrast::wash_away;
+pub use morf::theme::contrast::{AA_TEXT, NON_TEXT, contrast_ratio, ink_on, readable};
 
 impl From<Elevation> for DslElevation {
     fn from(lift: Elevation) -> Self {
@@ -36,26 +39,29 @@ pub struct Surface {
     pub ring: Option<(Color, f32, Ring)>,
 }
 
-/// Declarative studio style recipe (`Style::STUDIO`, `Style::GRAPHITE`, `Style::OBSIDIAN`).
+/// A studio family as data: one [`ThemeSpec`] for its colours plus its geometry.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Style {
     pub family: Family,
-    pub separation: Separation,
+    pub spec: ThemeSpec,
     pub accent_fill: AccentFill,
-    pub dark: bool,
     pub radii: Radii,
     pub body_px: f32,
     pub space_unit: f32,
-    pub palette: Palette,
 }
 
 impl Style {
-    /// **Studio**: rounded neutral graphite, tonal separation, flat accents.
+    const SQUARE: Radii = Radii {
+        control: 0.0,
+        panel: 0.0,
+        pill: 0.0,
+    };
+
+    /// **Studio**: rounded neutral graphite, flat accents.
     pub const STUDIO: Self = Self {
         family: Family::Studio,
-        separation: Separation::Tonal,
+        spec: ThemeSpec::new(Color::oklch(0.28, 0.0, 0.0), Color::oklch(0.93, 0.0, 0.0)),
         accent_fill: AccentFill::Flat,
-        dark: true,
         radii: Radii {
             control: 5.0,
             panel: 12.0,
@@ -63,133 +69,192 @@ impl Style {
         },
         body_px: 13.0,
         space_unit: 8.0,
-        palette: Palette {
-            canvas: Color::oklch(0.34, 0.0, 0.0),
-            surface: Color::oklch(0.39, 0.0, 0.0),
-            raised: Color::oklch(0.48, 0.0, 0.0),
-            field: Color::oklch(0.43, 0.0, 0.0),
-            well: Color::oklch(0.26, 0.0, 0.0),
-            ink: Color::oklch(0.94, 0.0, 0.0),
-            dim: Color::oklch(0.72, 0.0, 0.0),
-            accent: Color::oklch(0.93, 0.0, 0.0),
-            on_accent: Color::oklch(0.29, 0.0, 0.0),
-            success: Color::oklch(0.66, 0.09, 173.0),
-            warning: Color::oklch(0.73, 0.10, 232.0),
-            danger: Color::oklch(0.70, 0.15, 6.0),
-            hairline: Color::oklch(0.47, 0.0, 0.0),
-        },
     };
 
-    /// **Graphite**: strictly achromatic 0px-radius studio chrome with quiet structural hairlines.
+    /// **Graphite**: strictly achromatic, square corners.
     pub const GRAPHITE: Self = Self {
         family: Family::Graphite,
-        separation: Separation::Hairline,
-        accent_fill: AccentFill::Flat,
-        dark: true,
-        radii: Radii {
-            control: 0.0,
-            panel: 0.0,
-            pill: 0.0,
-        },
-        body_px: 13.0,
-        space_unit: 8.0,
-        palette: Palette {
-            canvas: Color::oklch(0.22, 0.0, 0.0),
-            surface: Color::oklch(0.26, 0.0, 0.0),
-            raised: Color::oklch(0.31, 0.0, 0.0),
-            field: Color::oklch(0.16, 0.0, 0.0),
-            well: Color::oklch(0.14, 0.0, 0.0),
-            ink: Color::oklch(0.93, 0.0, 0.0),
-            dim: Color::oklch(0.72, 0.0, 0.0),
-            accent: Color::oklch(0.84, 0.0, 0.0),
-            on_accent: Color::oklch(0.14, 0.0, 0.0),
-            success: Color::oklch(0.72, 0.14, 145.0),
-            warning: Color::oklch(0.75, 0.15, 105.0),
-            danger: Color::oklch(0.62, 0.20, 25.0),
-            hairline: Color::oklcha(0.93, 0.0, 0.0, 0.14),
-        },
+        spec: ThemeSpec::new(Color::oklch(0.22, 0.0, 0.0), Color::oklch(0.84, 0.0, 0.0)),
+        radii: Self::SQUARE,
+        ..Self::STUDIO
     };
 
-    /// **Obsidian**: nocturnal 0px-radius architectural chrome with gradient cyan accent ramps.
+    /// **Obsidian**: nocturnal violet ground, square corners, gradient cyan accent.
     pub const OBSIDIAN: Self = Self {
         family: Family::Obsidian,
-        separation: Separation::Hairline,
+        spec: ThemeSpec::new(
+            Color::oklch(0.19, 0.03, 282.0),
+            Color::oklch(0.68, 0.15, 244.0),
+        ),
         accent_fill: AccentFill::Ramp { tail: 0.14 },
-        dark: true,
-        radii: Radii {
-            control: 0.0,
-            panel: 0.0,
-            pill: 0.0,
-        },
-        body_px: 13.0,
-        space_unit: 8.0,
-        palette: Palette {
-            canvas: Color::oklch(0.19, 0.03, 282.0),
-            surface: Color::oklch(0.22, 0.04, 282.0),
-            raised: Color::oklch(0.36, 0.03, 282.0),
-            field: Color::oklch(0.17, 0.03, 282.0),
-            well: Color::oklch(0.14, 0.03, 282.0),
-            ink: Color::oklch(0.95, 0.01, 270.0),
-            dim: Color::oklch(0.65, 0.03, 278.0),
-            accent: Color::oklch(0.68, 0.15, 244.0),
-            on_accent: Color::oklch(0.18, 0.02, 260.0),
-            success: Color::oklch(0.78, 0.14, 162.0),
-            warning: Color::oklch(0.86, 0.12, 101.0),
-            danger: Color::oklch(0.65, 0.19, 15.0),
-            hairline: Color::oklch(0.31, 0.04, 282.0),
-        },
+        radii: Self::SQUARE,
+        ..Self::STUDIO
     };
+
+    /// The recipe of a built-in family.
+    #[must_use]
+    pub const fn of(family: Family) -> Self {
+        match family {
+            Family::Studio => Self::STUDIO,
+            Family::Graphite => Self::GRAPHITE,
+            Family::Obsidian => Self::OBSIDIAN,
+        }
+    }
 }
 
 /// Builds a complete [`Tokens`] bundle from a declarative [`Style`].
 #[must_use]
 pub fn tokens_from_style(style: &Style) -> Tokens {
-    let mut t = Tokens::for_family(style.family);
-    t.color = style.palette;
-    t.text = crate::tokens::TypeScale::around(style.body_px);
-    t.space = crate::tokens::Space::on(style.space_unit);
-    t.radius = style.radii;
-    t.size = crate::tokens::Sizes::derive(&t.text, &t.space);
-    t.chrome = crate::tokens::Chrome::for_family(style.family, style.radii, t.stroke);
-    match style.accent_fill {
-        AccentFill::Flat => {
-            t.chrome.gradient_accent = false;
-            t.chrome.gradient_tail = 0.0;
-        }
-        AccentFill::Ramp { tail } => {
-            t.chrome.gradient_accent = true;
-            t.chrome.gradient_tail = tail;
-        }
-    }
+    let mut t = Tokens::from_parts(
+        style.family,
+        &Palette::from_spec(&style.spec),
+        style.body_px,
+        style.space_unit,
+        style.radii,
+    );
+    (t.chrome.gradient_accent, t.chrome.gradient_tail) = match style.accent_fill {
+        AccentFill::Flat => (false, 0.0),
+        AccentFill::Ramp { tail } => (true, tail),
+    };
     t
 }
 
-/// WCAG 2.1 relative luminance contrast ratio (`1.0..=21.0`) of `fg` alpha-composited over `bg`
-/// in linear sRGB space.
+/// A surface that takes its plane, accent and wash from where it is emitted: name what it is, not
+/// what it sits on.
+///
+/// ```
+/// use morf::prelude::row;
+/// use morf_kit::{Emphasis, Skin, Tokens};
+/// let t = Tokens::studio();
+/// let button = Skin::control(Emphasis::Tonal).hover(0.4).apply(&t, row([]));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[must_use]
-pub fn contrast_ratio(fg: Color, bg: Color) -> f32 {
-    let f = fg.to_linear_rgba();
-    let b = bg.to_linear_rgba();
-    let a = if f.a.is_finite() {
-        f.a.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let (br, bg_g, bb) = (
-        b.r.clamp(0.0, 1.0),
-        b.g.clamp(0.0, 1.0),
-        b.b.clamp(0.0, 1.0),
-    );
-    let cr = (f.r.clamp(0.0, 1.0) * a + br * (1.0 - a)).clamp(0.0, 1.0);
-    let cg = (f.g.clamp(0.0, 1.0) * a + bg_g * (1.0 - a)).clamp(0.0, 1.0);
-    let cb = (f.b.clamp(0.0, 1.0) * a + bb * (1.0 - a)).clamp(0.0, 1.0);
-    let l1 = (0.2126 * cr + 0.7152 * cg + 0.0722 * cb).clamp(0.0, 1.0);
-    let l2 = (0.2126 * br + 0.7152 * bg_g + 0.0722 * bb).clamp(0.0, 1.0);
-    let (hi, lo) = (l1.max(l2), l1.min(l2));
-    (hi + 0.05) / (lo + 0.05)
+pub struct Skin {
+    role: Role,
+    emphasis: Emphasis,
+    state: State,
+    wash: (f32, f32),
 }
 
-/// Resolves a concrete [`Surface`] from `t` and the Unified Design Plane policy [`treat`].
+impl Skin {
+    pub const fn new(role: Role) -> Self {
+        Self {
+            role,
+            emphasis: Emphasis::Tonal,
+            state: State::NONE,
+            wash: (0.0, 0.0),
+        }
+    }
+    pub const fn control(emphasis: Emphasis) -> Self {
+        Self {
+            emphasis,
+            ..Self::new(Role::Control)
+        }
+    }
+    pub const fn state(mut self, state: State) -> Self {
+        self.state = state;
+        self
+    }
+    /// Eased hover factor from [`crate::hover`].
+    pub const fn hover(mut self, hover: f32) -> Self {
+        self.wash.0 = hover;
+        self
+    }
+    /// Eased press factor from [`crate::press`].
+    pub const fn press(mut self, press: f32) -> Self {
+        self.wash.1 = press;
+        self
+    }
+
+    /// The parent only decides the plane, which the emitter resolves; nothing else depends on it.
+    fn treatment(&self, t: &Tokens) -> Treatment {
+        let sep = if t.edged() {
+            Separation::Edged
+        } else {
+            Separation::Tonal
+        };
+        treat(self.role, Plane::Page, self.emphasis, self.state, sep)
+    }
+
+    /// The colour role for this surface's text and icons.
+    #[must_use]
+    pub fn ink(&self, t: &Tokens) -> Paint {
+        match self.treatment(t).ink {
+            Tone::OnAccent => Paint::OnAccent,
+            _ => Paint::Ink,
+        }
+    }
+
+    /// Paints the surface on `el`.
+    #[must_use]
+    pub fn apply(self, t: &Tokens, el: El) -> El {
+        let tr = self.treatment(t);
+        let amount = if self.state.has(State::DISABLED) {
+            0.0
+        } else {
+            wash(self.wash.0, self.wash.1)
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "wash() is within 0..=0.15"
+        )]
+        let n = (amount * 255.0).round() as u8;
+        let mut el = el.radius(role_radius(t, self.role));
+        if self.role == Role::Scrim {
+            return el.fill(SCRIM);
+        }
+        if tr.opaque {
+            el = el.plane(self.role.plane_role());
+        }
+        el = match tr.fill {
+            Tone::Accent => el.fill(Paint::AccentWash(n)),
+            _ if tr.opaque || n > 0 => el.fill(Paint::Wash(n)),
+            _ => el,
+        };
+        if tr.edge == Edge::Control {
+            el = el.stroke(Paint::Edge, t.stroke.hairline);
+        }
+        el = lifted(el, tr.lift);
+        match tr.ring {
+            Ring::None => el,
+            _ if t.chrome.focus_width <= 0.0 => el,
+            Ring::Outset if tr.opaque => {
+                el.shadow(0.0, 0.0, 0.0, t.chrome.focus_width, Paint::Accent)
+            }
+            _ => el.inset_shadow(0.0, 0.0, 0.0, t.chrome.focus_width, Paint::Accent),
+        }
+    }
+}
+
+const SCRIM: Color = Color::oklcha(0.0, 0.0, 0.0, 0.32);
+
+const fn role_radius(t: &Tokens, role: Role) -> f32 {
+    match role {
+        Role::Canvas | Role::Section | Role::Scrim => 0.0,
+        Role::Group | Role::Inset => t.radius.role(RadiusRole::Container),
+        Role::Control | Role::Field => t.radius.role(RadiusRole::Control),
+        Role::Floating | Role::Modal => t.radius.role(RadiusRole::Floating),
+    }
+}
+
+fn lifted(mut el: El, lift: Elevation) -> El {
+    for sh in DslElevation::from(lift).shadows() {
+        let ([x, y], color) = (sh.offset, sh.color.clone());
+        el = if sh.inset {
+            el.inset_shadow(x, y, sh.blur, sh.spread, color)
+        } else {
+            el.shadow(x, y, sh.blur, sh.spread, color)
+        };
+    }
+    el
+}
+
+/// Resolves a concrete [`Surface`] from `t` and the surface law [`treat`], for painters that need
+/// finished colours. `parent` names the surface underneath by role and stands for that role directly
+/// on the page; prefer [`Skin`], which inherits the real plane.
+///
 /// `hover` and `press` are `0.0..=1.0` tween factors (`morf_kit::hover()`/`morf_kit::press()`
 /// when animated, or `1.0` for static/reduced-motion); both are suppressed to `0.0` when
 /// [`State::DISABLED`] is set.
@@ -224,131 +289,79 @@ pub fn surface_toned(
     press: f32,
     tone_override: Option<Tone>,
 ) -> Surface {
-    let dark = t.color.canvas.0.l < 0.5;
-    let sep = match t.chrome.border_policy() {
-        BorderPolicy::Hairline => Separation::Hairline,
-        BorderPolicy::Layer | BorderPolicy::Minimal => Separation::Tonal,
+    let sep = if t.edged() {
+        Separation::Edged
+    } else {
+        Separation::Tonal
     };
-    let tonal_gap = delta_e(t.tone(Tone::Surface), t.tone(Tone::Canvas)) >= 0.03;
-    let fill_clears_3_1 = contrast_ratio(t.tone(Tone::Field), t.tone(Tone::Surface)) >= 3.0;
-    let tr = treat(role, parent, e, s, sep, dark, tonal_gap, fill_clears_3_1);
-
+    let on = parent.assumed_plane();
+    let tr = treat(role, on, e, s, sep);
+    let under = t.tone(Tone::of(on));
     let disabled = s.has(State::DISABLED);
-    let h = if disabled || !hover.is_finite() {
-        0.0
-    } else {
-        hover.clamp(0.0, 1.0)
-    };
-    let p = if disabled || !press.is_finite() {
-        0.0
-    } else {
-        press.clamp(0.0, 1.0)
+    let amount = if disabled { 0.0 } else { wash(hover, press) };
+
+    let tint = tone_override.filter(|&x| x != Tone::Accent);
+    let accented = tr.fill == Tone::Accent;
+    let (rest, rest_ink) = match tint {
+        Some(tone) if accented => (t.tone(tone), ink_on(t.tone(tone))),
+        Some(tone) if role == Role::Control && e == Emphasis::Tonal => {
+            (t.tone(tr.fill).mix(t.tone(tone), 0.16), t.tone(tone))
+        }
+        _ if role == Role::Control && e == Emphasis::Outline && !accented => {
+            (t.tone(tr.fill), t.tone(tone_override.unwrap_or(tr.ink)))
+        }
+        _ => (t.tone(tr.fill), t.tone(tr.ink)),
     };
 
-    let custom_tone = tone_override.filter(|&x| x != Tone::Accent);
-    let filled_accent = tr.fill == Tone::Accent;
-    let (base_fill, base_ink) = if filled_accent && let Some(tone) = custom_tone {
-        let f = t.tone(tone);
-        let on_acc = t.tone(Tone::OnAccent);
-        let body_ink = t.tone(Tone::Ink);
-        let best = if contrast_ratio(on_acc, f) >= contrast_ratio(body_ink, f) {
-            on_acc
-        } else {
-            body_ink
-        };
-        (f, best)
-    } else if !filled_accent
-        && matches!(role, Role::Control)
-        && matches!(e, Emphasis::Tonal)
-        && let Some(tone) = custom_tone
-    {
-        let tint = t.tone(tr.fill).mix(t.tone(tone), 0.16);
-        let tc = t.tone(tone);
-        let best = if contrast_ratio(tc, tint) >= 4.5 {
-            tc
-        } else {
-            t.tone(tr.ink)
-        };
-        (tint, best)
-    } else if matches!(role, Role::Control)
-        && matches!(e, Emphasis::Outline)
-        && !s.has(State::SELECTED)
-        && let Some(tone) = tone_override
-    {
-        (t.tone(tr.fill), t.tone(tone))
-    } else {
-        (t.tone(tr.fill), t.tone(tr.ink))
-    };
-
+    let body = t.tone(Tone::Ink);
     let fill = if role == Role::Scrim {
-        Some(Color::oklcha(0.0, 0.0, 0.0, 0.32))
+        Some(SCRIM)
+    } else if accented {
+        Some(wash_away(rest, rest_ink, amount))
     } else if tr.opaque {
-        let mut c = base_fill;
-        if h > 0.0 {
-            c = c.mix(base_ink, h * 0.08);
-        }
-        if p > 0.0 {
-            c = c.mix(base_ink, p * 0.14);
-        }
-        Some(c)
-    } else if h > 0.0 || p > 0.0 {
-        Some(
-            t.tone(Tone::Ink)
-                .with_alpha((h * 0.08 + p * 0.14).min(0.24)),
-        )
+        Some(rest.mix(body, amount))
+    } else if amount > 0.0 {
+        Some(body.with_alpha(amount))
     } else {
         None
     };
-
-    let ramp = if filled_accent && t.chrome.gradient_accent {
-        let head = fill.unwrap_or(base_fill);
-        Some(head.mix(t.tone(Tone::Well), t.chrome.gradient_tail.clamp(0.0, 1.0)))
-    } else {
-        None
+    let ramp = (accented && t.chrome.gradient_accent).then(|| {
+        fill.unwrap_or(rest)
+            .mix(t.tone(Tone::Well), t.chrome.gradient_tail.clamp(0.0, 1.0))
+    });
+    // What the label is really read against: the washed fill, or the parent showing through.
+    let ground = match fill {
+        Some(c) if tr.opaque => c,
+        Some(c) if role != Role::Scrim => under.mix(c.with_alpha(1.0), c.0.a),
+        _ => under,
     };
-
-    let edge = match tr.edge {
-        Edge::None => None,
-        Edge::Hairline => Some((t.tone(Tone::Hairline), t.stroke.hairline)),
-        Edge::Control => {
-            if matches!(role, Role::Control)
-                && matches!(e, Emphasis::Outline)
-                && !s.has(State::SELECTED)
-                && let Some(tone) = custom_tone
-            {
-                Some((t.tone(tone), t.stroke.hairline))
-            } else {
-                let base = t.tone(Tone::Hairline);
-                let bg = t.tone(Tone::Surface);
-                let ink = t.tone(Tone::Ink);
-                let mut c = base;
-                for step in [0.45_f32, 0.65, 0.85, 1.0] {
-                    if contrast_ratio(c, bg) >= 3.0 {
-                        break;
-                    }
-                    c = base.mix(ink, step);
-                }
-                Some((c, t.stroke.hairline))
-            }
+    let grounds = [ground, ramp.unwrap_or(ground)];
+    let legible = |c: Color| {
+        if grounds.iter().all(|&g| contrast_ratio(c, g) >= AA_TEXT) {
+            c
+        } else {
+            readable(c, &grounds, AA_TEXT)
         }
     };
-
-    let radius = match role {
-        Role::Canvas | Role::Section | Role::Scrim => 0.0,
-        Role::Group | Role::Inset => t.radius.role(RadiusRole::Container),
-        Role::Control | Role::Field => t.radius.role(RadiusRole::Control),
-        Role::Floating | Role::Modal => t.radius.role(RadiusRole::Floating),
-    };
-
     let (ink, muted) = if disabled {
         (
-            base_ink.with_alpha(0.38),
+            rest_ink.with_alpha(0.38),
             t.tone(Tone::Dim).with_alpha(0.38),
         )
+    } else if role == Role::Scrim {
+        (body, t.tone(Tone::Dim))
     } else {
-        (base_ink, t.tone(Tone::Dim))
+        (legible(rest_ink), legible(t.tone(Tone::Dim)))
     };
 
+    let edge = (tr.edge == Edge::Control).then(|| {
+        let mut c = tint.map_or(t.tone(Tone::Hairline), |tone| t.tone(tone));
+        if contrast_ratio(c, under) < NON_TEXT {
+            c = readable(under.mix(body, 0.5), &[under], NON_TEXT);
+        }
+        (c, t.stroke.hairline)
+    });
+    let radius = role_radius(t, role);
     let ring = match tr.ring {
         Ring::None => None,
         r @ (Ring::Inset | Ring::Outset) => {
@@ -438,25 +451,7 @@ pub fn apply(mut el: El, s: &Surface) -> El {
     {
         el = el.stroke(c, w);
     }
-    for sh in DslElevation::from(s.lift).shadows() {
-        el = if sh.inset {
-            el.inset_shadow(
-                sh.offset[0],
-                sh.offset[1],
-                sh.blur,
-                sh.spread,
-                sh.color.clone(),
-            )
-        } else {
-            el.shadow(
-                sh.offset[0],
-                sh.offset[1],
-                sh.blur,
-                sh.spread,
-                sh.color.clone(),
-            )
-        };
-    }
+    el = lifted(el, s.lift);
     if let Some((rc, rw, rk)) = s.ring
         && rw > 0.0
     {

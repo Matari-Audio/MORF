@@ -5,8 +5,8 @@ use morf::theme::Look;
 use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit::{
     BorderPolicy, ControlStyle, Edge, Elevation, Emphasis, Family, ModReach, ModSpan, Palette,
-    Polarity, RadiusRole, Ranged, Rhythm, Ring, Role, Separation, Shape, State, Style, Tokens,
-    Tone, Value, apply_surface, art, at, concentric, contrast_ratio, heading_pair, named,
+    Plane, Polarity, RadiusRole, Ranged, Rhythm, Ring, Role, Separation, Shape, State, Style,
+    Tokens, Tone, Value, apply_surface, art, at, concentric, contrast_ratio, heading_pair, named,
     resolve_surface, section_group, snap, surface, swatch, tokens_from_style, treat,
 };
 
@@ -445,7 +445,8 @@ fn unified_design_plane_styles_elevation_contrast_and_focus_ring_apply() {
 
     // Concentric radius & Gestalt Rhythm math are total and strictly ordered.
     assert_eq!(concentric(12.0, 4.0), 8.0);
-    assert_eq!(concentric(4.0, 12.0), 0.0);
+    assert_eq!(concentric(4.0, 12.0), 2.0, "never square inside round");
+    assert_eq!(concentric(0.0, 12.0), 0.0);
     assert_eq!(concentric(f32::NAN, 4.0), 0.0);
     assert_eq!(concentric(12.0, f32::NAN), 12.0);
     let rh = gr.rhythm();
@@ -484,48 +485,36 @@ fn unified_design_plane_styles_elevation_contrast_and_focus_ring_apply() {
     // adds an outset ring without changing border edge.
     let nested = treat(
         Role::Group,
-        Role::Group,
+        Plane::Panel,
         Emphasis::Tonal,
         State::NONE,
-        Separation::Hairline,
-        true,
-        false,
-        false,
+        Separation::Tonal,
     );
-    assert_eq!(nested.edge, Edge::None);
+    assert_eq!((nested.edge, nested.plane), (Edge::None, Plane::Raised));
     let open_only = treat(
         Role::Control,
-        Role::Group,
+        Plane::Panel,
         Emphasis::Outline,
         State::OPEN,
         Separation::Tonal,
-        true,
-        true,
-        false,
     );
     assert_eq!(open_only.ring, Ring::None);
     assert_eq!(open_only.edge, Edge::Control);
     let fv = treat(
         Role::Control,
-        Role::Group,
+        Plane::Panel,
         Emphasis::Outline,
         State::OPEN.with(State::FOCUS_VISIBLE),
         Separation::Tonal,
-        true,
-        true,
-        false,
     );
     assert_eq!(fv.ring, Ring::Outset);
     assert_eq!(fv.edge, Edge::Control);
     let modal = treat(
         Role::Modal,
-        Role::Canvas,
+        Plane::Page,
         Emphasis::Tonal,
         State::NONE,
         Separation::Tonal,
-        true,
-        true,
-        true,
     );
     assert!(modal.fill == Tone::Overlay && modal.opaque && modal.lift == Elevation::Floating);
 

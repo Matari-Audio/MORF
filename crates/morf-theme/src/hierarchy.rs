@@ -1,7 +1,8 @@
 //! Recursive depth-based fail-safe self-theming.
 
 use crate::apca::enforce_apca_on;
-use crate::oklch::{LinearRgba, Oklch};
+use crate::oklch::{Color, LinearRgba, Oklch};
+use crate::spec::ThemeSpec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Polarity { Dark, Light }
@@ -26,6 +27,19 @@ impl ThemeSeed {
     ) -> Self {
         Self { neutral_hue, neutral_chroma, accent_hue, accent_chroma, polarity }
     }
+
+    /// The [`ThemeSpec`] this seed stands for: the one input of the token pipeline.
+    #[must_use]
+    pub const fn spec(self) -> ThemeSpec {
+        let (ground, accent) = match self.polarity {
+            Polarity::Dark => (0.14, 0.72),
+            Polarity::Light => (0.94, 0.48),
+        };
+        ThemeSpec::new(
+            Color::oklch(ground, self.neutral_chroma, self.neutral_hue),
+            Color::oklch(accent, self.accent_chroma, self.accent_hue),
+        )
+    }
 }
 
 /// Built-in curated studio presets.
@@ -42,6 +56,10 @@ impl Look {
             Self::PaperLight => ThemeSeed::new(240.0, 0.006, 235.0, 0.16, Polarity::Light),
         }
     }
+
+    /// The look as a [`ThemeSpec`].
+    #[must_use]
+    pub const fn spec(self) -> ThemeSpec { self.seed().spec() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,50 +129,6 @@ pub struct ResolvedSurface {
     pub ink_muted: LinearRgba,
     pub accent: LinearRgba,
     pub border: LinearRgba,
-}
-
-/// Contrast-verified core colour palette derived directly from a [`ThemeSeed`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Palette {
-    pub canvas: LinearRgba,
-    pub panel: LinearRgba,
-    pub raised: LinearRgba,
-    pub field: LinearRgba,
-    pub control: LinearRgba,
-    pub ink: LinearRgba,
-    pub ink_muted: LinearRgba,
-    pub accent: LinearRgba,
-    pub border: LinearRgba,
-}
-
-impl Palette {
-    /// Derive a contrast-verified palette directly from a [`ThemeSeed`] (3 APCA solves vs `panel`).
-    #[inline]
-    pub fn from_seed(seed: ThemeSeed) -> Self {
-        let is_dark = seed.polarity == Polarity::Dark;
-        let neutral = |role, depth| {
-            Oklch::new(base_lightness(is_dark, role, depth), seed.neutral_chroma, seed.neutral_hue)
-        };
-        let panel_ok = neutral(SurfaceRole::Panel, 1);
-        let control_ok = neutral(SurfaceRole::Control, 2);
-        let panel_lin = panel_ok.to_linear_srgb();
-
-        let (ink, ink_muted, accent) =
-            solve_foregrounds(seed, is_dark, panel_lin, 75.0, 60.0);
-        let border = neutral_border(control_ok, is_dark);
-
-        Self {
-            canvas: neutral(SurfaceRole::Canvas, 0).to_linear_srgb(),
-            panel: panel_lin,
-            raised: neutral(SurfaceRole::Panel, 2).to_linear_srgb(),
-            field: neutral(SurfaceRole::Field, 1).to_linear_srgb(),
-            control: control_ok.to_linear_srgb(),
-            ink,
-            ink_muted,
-            accent,
-            border,
-        }
-    }
 }
 
 #[inline]
@@ -287,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn every_look_and_depth_guarantees_apca_readability_and_palette() {
+    fn every_look_and_depth_guarantees_apca_readability() {
         for look in ALL_LOOKS {
             let theme = Theme::from_look(look);
             for d in 0..=4 {
@@ -297,11 +271,6 @@ mod tests {
                     assert!(lc >= 74.0, "Look {look:?} depth {d} role {role:?} had Lc={lc}");
                 }
             }
-            let p = Palette::from_seed(look.seed());
-            let ink_lc = apca_lc(p.ink, p.panel);
-            let accent_lc = apca_lc(p.accent, p.panel);
-            assert!(ink_lc.abs() >= 74.0, "Look {look:?} palette ink Lc={ink_lc}");
-            assert!(accent_lc.abs() >= 60.0, "Look {look:?} palette accent Lc={accent_lc}");
         }
     }
 
