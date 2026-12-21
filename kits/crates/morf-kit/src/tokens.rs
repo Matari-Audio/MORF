@@ -1,26 +1,160 @@
 //! The design-system contract: every colour, size, radius, stroke and motion a kit component
 //! uses, by role. Components ask for a role; a plugin's `<p>-design` crate fills the values.
 
+use std::fmt;
+
 use morf::Font;
 use morf::motion::Ease;
 use morf::theme::{Color, ControlVisualState, Look, SurfaceRole, Theme};
 
-/// A colour role. Components name a tone; the palette gives its colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Tone {
-    Canvas,
-    Surface,
-    Raised,
-    Field,
-    Well,
-    Ink,
-    Dim,
-    Accent,
-    OnAccent,
-    Success,
-    Warning,
-    Danger,
+pub use crate::plane_core::Tone;
+
+/// Minimum perceptual OKLCH lightness step between adjacent elevation rungs
+/// (`Well -> Canvas -> Surface -> Raised -> Overlay`).
+pub const MIN_ELEVATION_STEP: f32 = 0.008;
+
+/// An elevation ladder check failure returned by [`Palette::validate_elevation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElevationViolation {
+    pub lower: Tone,
+    pub upper: Tone,
+    pub lower_l: f32,
+    pub upper_l: f32,
+    pub min_step: f32,
+}
+
+impl fmt::Display for ElevationViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "elevation step {:?} ({:.4}) -> {:?} ({:.4}) below minimum {:.4}",
+            self.lower, self.lower_l, self.upper, self.upper_l, self.min_step
+        )
+    }
+}
+
+impl std::error::Error for ElevationViolation {}
+
+/// Tonal separation vs. structural border policy (Adobe Spectrum-inspired).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BorderPolicy {
+    /// Tonal-elevation separation only; no unnecessary hairline borders.
+    #[default]
+    Layer,
+    /// Quiet 1px structural hairline on controls, containers, and floating overlays.
     Hairline,
+    /// Floating overlay edge only (`RadiusRole::Floating`); nested surfaces stay borderless.
+    Minimal,
+}
+
+impl BorderPolicy {
+    /// Whether this policy draws a structural border for `role`.
+    #[must_use]
+    pub const fn applies_to(self, role: RadiusRole) -> bool {
+        match self {
+            Self::Layer => false,
+            Self::Hairline => true,
+            Self::Minimal => matches!(role, RadiusRole::Floating),
+        }
+    }
+    /// The border colour role for `role`, or `None` when tonal separation suffices.
+    #[must_use]
+    pub const fn border_tone(self, role: RadiusRole) -> Option<Tone> {
+        if self.applies_to(role) {
+            Some(Tone::Hairline)
+        } else {
+            None
+        }
+    }
+}
+
+/// Semantic corner-radius role mapped through [`Radii`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RadiusRole {
+    Control,
+    Container,
+    Floating,
+}
+
+/// Spectrum-style surface/control recipe combining tonal elevation, [`RadiusRole`], and
+/// [`BorderPolicy`]. Defaults to tonal separation without redundant `.stroke()` borders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ControlStyle {
+    pub fill: Tone,
+    pub hover_fill: Tone,
+    pub active_fill: Tone,
+    pub ink: Tone,
+    pub radius: RadiusRole,
+    pub border: BorderPolicy,
+}
+
+impl ControlStyle {
+    /// Container surface defaulting to tonal-layer separation (`BorderPolicy::Layer`).
+    #[must_use]
+    pub const fn surface(fill: Tone) -> Self {
+        Self {
+            fill,
+            hover_fill: Tone::Raised,
+            active_fill: Tone::Accent,
+            ink: Tone::Ink,
+            radius: RadiusRole::Container,
+            border: BorderPolicy::Layer,
+        }
+    }
+    /// Interactive control defaulting to tonal-layer separation (`BorderPolicy::Layer`).
+    #[must_use]
+    pub const fn control() -> Self {
+        Self {
+            fill: Tone::Field,
+            hover_fill: Tone::Raised,
+            active_fill: Tone::Accent,
+            ink: Tone::Ink,
+            radius: RadiusRole::Control,
+            border: BorderPolicy::Layer,
+        }
+    }
+    /// Floating menu/popover/modal on [`Tone::Overlay`] with [`BorderPolicy::Minimal`].
+    #[must_use]
+    pub const fn floating() -> Self {
+        Self {
+            fill: Tone::Overlay,
+            hover_fill: Tone::Raised,
+            active_fill: Tone::Accent,
+            ink: Tone::Ink,
+            radius: RadiusRole::Floating,
+            border: BorderPolicy::Minimal,
+        }
+    }
+    #[must_use]
+    pub const fn with_border(mut self, border: BorderPolicy) -> Self {
+        self.border = border;
+        self
+    }
+    #[must_use]
+    pub const fn with_radius(mut self, radius: RadiusRole) -> Self {
+        self.radius = radius;
+        self
+    }
+    /// Resolves this recipe against `t` into a concrete [`SurfaceStyle`].
+    #[must_use]
+    pub const fn to_surface_style(self, t: &Tokens) -> SurfaceStyle {
+        let border = self.border.border_tone(self.radius);
+        SurfaceStyle {
+            fill: self.fill,
+            hover_fill: self.hover_fill,
+            active_fill: self.active_fill,
+            ink: self.ink,
+            active_ink: Tone::OnAccent,
+            border,
+            border_width: if border.is_some() {
+                t.stroke.hairline
+            } else {
+                0.0
+            },
+            radius: t.radius.role(self.radius),
+            gradient: 0.0,
+        }
+    }
 }
 
 /// One colour per [`Tone`].
@@ -42,12 +176,48 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// Floating overlay surface colour derived one perceptual elevation step above [`Self::raised`].
+    #[must_use]
+    pub const fn overlay(&self) -> Color {
+        const fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+            if x < lo {
+                lo
+            } else if x > hi {
+                hi
+            } else {
+                x
+            }
+        }
+        let raised = self.raised.0;
+        let base_l = if raised.l.is_finite() { raised.l } else { 0.0 };
+        let surf_l = if self.surface.0.l.is_finite() {
+            self.surface.0.l
+        } else {
+            base_l
+        };
+        let raw = base_l - surf_l;
+        let step = if raw > 0.005 {
+            clamp_f32(raw, 0.025, 0.06)
+        } else if raw < -0.005 {
+            -clamp_f32(-raw, 0.025, 0.06)
+        } else {
+            0.04
+        };
+        Color::oklcha(
+            clamp_f32(base_l + step, 0.0, 1.0),
+            raised.c,
+            raised.h,
+            raised.a,
+        )
+    }
+
     #[must_use]
     pub const fn get(&self, tone: Tone) -> Color {
         match tone {
             Tone::Canvas => self.canvas,
             Tone::Surface => self.surface,
             Tone::Raised => self.raised,
+            Tone::Overlay => self.overlay(),
             Tone::Field => self.field,
             Tone::Well => self.well,
             Tone::Ink => self.ink,
@@ -59,6 +229,53 @@ impl Palette {
             Tone::Danger => self.danger,
             Tone::Hairline => self.hairline,
         }
+    }
+
+    /// Checks perceptual OKLCH lightness monotonicity and minimum separation across the 5-rung
+    /// elevation ladder `Well -> Canvas -> Surface -> Raised -> Overlay`.
+    ///
+    /// # Errors
+    /// Returns the first adjacent pair whose display OKLCH lightness fails to increase by at least
+    /// [`MIN_ELEVATION_STEP`].
+    pub fn validate_elevation(&self) -> Result<(), ElevationViolation> {
+        self.validate_elevation_with_min(MIN_ELEVATION_STEP)
+    }
+
+    /// Like [`Self::validate_elevation`] with a caller-specified minimum OKLCH lightness step.
+    ///
+    /// # Errors
+    /// Returns the first adjacent pair failing monotonicity or `min_step` separation.
+    pub fn validate_elevation_with_min(&self, min_step: f32) -> Result<(), ElevationViolation> {
+        const LADDER: [Tone; 5] = [
+            Tone::Well,
+            Tone::Canvas,
+            Tone::Surface,
+            Tone::Raised,
+            Tone::Overlay,
+        ];
+        let min_step = if min_step.is_finite() {
+            min_step.max(0.0)
+        } else {
+            MIN_ELEVATION_STEP
+        };
+        let display_l = |tone: Tone| {
+            let rgba = self.get(tone).to_linear_rgba();
+            Color::from_linear_rgba(rgba).0.l
+        };
+        for pair in LADDER.windows(2) {
+            let (lower, upper) = (pair[0], pair[1]);
+            let (lower_l, upper_l) = (display_l(lower), display_l(upper));
+            if !lower_l.is_finite() || !upper_l.is_finite() || (upper_l - lower_l) < min_step {
+                return Err(ElevationViolation {
+                    lower,
+                    upper,
+                    lower_l,
+                    upper_l,
+                    min_step,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// The `k`-th categorical colour: four hues 90° apart (from the accent's) on each of four
@@ -295,6 +512,24 @@ pub struct Radii {
     pub pill: f32,
 }
 
+impl Radii {
+    /// Resolves a semantic [`RadiusRole`] to pixels.
+    #[must_use]
+    pub const fn role(&self, role: RadiusRole) -> f32 {
+        match role {
+            RadiusRole::Control => self.control,
+            RadiusRole::Container => self.panel,
+            RadiusRole::Floating => {
+                if self.panel >= self.control {
+                    self.panel
+                } else {
+                    self.control
+                }
+            }
+        }
+    }
+}
+
 /// Stroke widths by role.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Strokes {
@@ -448,8 +683,8 @@ impl Chrome {
                     0.0,
                 ),
                 popup: s(
-                    Tone::Surface,
-                    Tone::Field,
+                    Tone::Overlay,
+                    Tone::Raised,
                     Tone::Ink,
                     b,
                     bw,
@@ -476,7 +711,7 @@ impl Chrome {
                 button: s(Tone::Raised, Tone::Field, Tone::Ink, b, bw, 0.0, 0.0),
                 field: s(Tone::Field, Tone::Surface, Tone::Ink, b, bw, 0.0, 0.0),
                 panel: s(Tone::Surface, Tone::Raised, Tone::Ink, b, bw, 0.0, 0.0),
-                popup: s(Tone::Raised, Tone::Surface, Tone::Ink, b, bw, 0.0, 0.0),
+                popup: s(Tone::Overlay, Tone::Raised, Tone::Ink, b, bw, 0.0, 0.0),
                 toggle: s(Tone::Field, Tone::Raised, Tone::Dim, b, bw, 0.0, 0.0),
                 focus_ring: Tone::Accent,
                 focus_width: stroke.regular,
@@ -489,7 +724,7 @@ impl Chrome {
                 button: s(Tone::Accent, Tone::Surface, Tone::Ink, b, bw, 0.0, 1.0),
                 field: s(Tone::Field, Tone::Surface, Tone::Ink, b, bw, 0.0, 0.0),
                 panel: s(Tone::Surface, Tone::Raised, Tone::Ink, b, bw, 0.0, 0.0),
-                popup: s(Tone::Canvas, Tone::Surface, Tone::Ink, b, bw, 0.0, 1.0),
+                popup: s(Tone::Overlay, Tone::Raised, Tone::Ink, b, bw, 0.0, 1.0),
                 toggle: s(Tone::Field, Tone::Surface, Tone::Dim, b, bw, 0.0, 1.0),
                 focus_ring: Tone::Accent,
                 focus_width: stroke.regular,
@@ -497,6 +732,18 @@ impl Chrome {
                 gradient_tail: 0.14,
                 mod_tone: Tone::Warning,
             },
+        }
+    }
+
+    /// The effective [`BorderPolicy`] inferred from this chrome's panel and popup border usage.
+    #[must_use]
+    pub const fn border_policy(&self) -> BorderPolicy {
+        if self.panel.border.is_some() && self.panel.border_width > 0.0 {
+            BorderPolicy::Hairline
+        } else if self.popup.border.is_some() && self.popup.border_width > 0.0 {
+            BorderPolicy::Minimal
+        } else {
+            BorderPolicy::Layer
         }
     }
 }
@@ -674,6 +921,15 @@ impl Tokens {
     #[must_use]
     pub const fn tone(&self, tone: Tone) -> Color {
         self.color.get(tone)
+    }
+    #[must_use]
+    pub const fn radius_for(&self, role: RadiusRole) -> f32 {
+        self.radius.role(role)
+    }
+    /// Gestalt spatial proximity rhythm derived from `self.space.m`.
+    #[must_use]
+    pub const fn rhythm(&self) -> crate::plane_core::Rhythm {
+        crate::plane_core::Rhythm::from_unit(self.space.m)
     }
     #[must_use]
     pub fn ink(&self, ink: impl Into<Ink>) -> Color {

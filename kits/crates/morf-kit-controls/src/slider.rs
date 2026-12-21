@@ -10,9 +10,10 @@ use morf::prelude::{
     canvas_keyed, col, row, spacer, stack,
 };
 use morf_kit::paint::{box_fade, disc, linear_fade, linear_stops, solid, stroke};
+use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{
-    Axis, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, at, drive,
-    drive_travel, ink_text,
+    Axis, BorderPolicy, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, at,
+    drive, drive_travel, ink_text,
 };
 
 /// Fixed vertical pointer travel (px) for a full 0..=1 sweep of [`drag_value`],
@@ -94,6 +95,24 @@ impl SliderStyle {
         }
     }
 
+    /// Derives a slider style directly from orthogonal token properties (corner radius, gradient
+    /// accent, and border policy) rather than matching a family enum.
+    #[must_use]
+    pub const fn from_tokens(t: &Tokens) -> Self {
+        let round = t.radius.control > 0.0;
+        let hairline = matches!(t.chrome.border_policy(), BorderPolicy::Hairline);
+        Self {
+            axis: Axis::Horizontal,
+            rail: if round { 0.28 } else { 1.0 },
+            round,
+            gradient: t.chrome.gradient_accent,
+            leading_edge: !round || hairline,
+            fill: Tone::Accent,
+            track: if round { Tone::Well } else { Tone::Field },
+            thumb: if round { Some(Tone::Ink) } else { None },
+        }
+    }
+
     /// The canonical slider style for `family`.
     #[must_use]
     pub const fn for_family(family: Family) -> Self {
@@ -146,12 +165,12 @@ pub struct Slider<'t> {
 }
 
 pub fn slider<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> Slider<'t> {
-    linear(ui, t, v, SliderStyle::for_family(t.family()))
+    linear(ui, t, v, SliderStyle::from_tokens(t))
 }
 
 /// A vertical [`slider`].
 pub fn vslider<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> Slider<'t> {
-    linear(ui, t, v, SliderStyle::for_family(t.family()).vertical())
+    linear(ui, t, v, SliderStyle::from_tokens(t).vertical())
 }
 
 fn linear<'t>(
@@ -258,7 +277,7 @@ pub fn slider_face(t: &Tokens, norm: f32) -> SliderFace<'_> {
     SliderFace {
         t,
         args: RailArgs {
-            style: SliderStyle::for_family(t.family()),
+            style: SliderStyle::from_tokens(t),
             polarity: Polarity::Unipolar,
             origin: None,
             modulation: None,
@@ -364,7 +383,7 @@ struct RailPalette {
     track: morf::prelude::Color,
     fill: morf::prelude::Color,
     thumb: Option<morf::prelude::Color>,
-    border: Option<morf::prelude::Color>,
+    border: Option<(morf::prelude::Color, f32)>,
     edge: Option<morf::prelude::Color>,
     detent: Option<morf::prelude::Color>,
     mod_c: Option<morf::prelude::Color>,
@@ -378,13 +397,14 @@ fn resolve_rail(t: &Tokens, a: &RailArgs) -> RailPalette {
     } else {
         t.tone(s.fill).mix(t.tone(Tone::Ink), a.hover * 0.2)
     };
+    let border =
+        (!s.round && t.chrome.border_policy() == BorderPolicy::Hairline && t.stroke.hairline > 0.0)
+            .then(|| (t.tone(Tone::Hairline), t.stroke.hairline));
     RailPalette {
         track: t.tone(s.track),
         fill,
         thumb: s.thumb.map(|c| t.tone(c)),
-        border: (!s.round)
-            .then(|| t.chrome.field.border.map(|b| t.tone(b)))
-            .flatten(),
+        border,
         edge: s.leading_edge.then(|| t.tone(Tone::Ink)),
         detent: (a.polarity == Polarity::Bipolar || a.origin.is_some_and(|o| o > 0.01 && o < 0.99))
             .then(|| t.tone(Tone::Dim)),
@@ -408,13 +428,13 @@ fn rail_key(t: &Tokens, a: &RailArgs, p: &RailPalette) -> u64 {
         .f32(t.stroke.hairline)
         .f32(t.stroke.regular)
         .f32(t.chrome.gradient_tail)
-        .f32(t.chrome.field.border_width)
         .f32(t.chrome.focus_width)
-        .f32(t.chrome.field.radius)
+        .f32(t.radius.control)
         .color(p.track)
         .color(p.fill)
         .opt_color(p.thumb)
-        .opt_color(p.border)
+        .opt_color(p.border.map(|(c, _)| c))
+        .f32(p.border.map_or(0.0, |(_, w)| w))
         .opt_color(p.edge)
         .opt_color(p.detent)
         .opt_color(p.mod_c)
@@ -496,12 +516,11 @@ fn rail_canvas(t: &Tokens, a: RailArgs, p: RailPalette, key: u64) -> El {
         let mc = p.mod_c?;
         Some((m.bounds(), m.live_span(a.norm), mc))
     });
-    let (hair, regular, bw, fw, field_r, tail_alpha) = (
+    let (hair, regular, fw, field_r, tail_alpha) = (
         t.stroke.hairline,
         t.stroke.regular,
-        t.chrome.field.border_width,
         t.chrome.focus_width,
-        t.chrome.field.radius,
+        t.radius.control,
         t.chrome.gradient_tail.clamp(0.08, 0.9),
     );
     let vertical = s.axis == Axis::Vertical;
@@ -586,9 +605,7 @@ fn rail_canvas(t: &Tokens, a: RailArgs, p: RailPalette, key: u64) -> El {
                 stroke(regular, false),
             ));
         }
-        if let Some(bc) = p.border
-            && bw > 0.0
-        {
+        if let Some((bc, bw)) = p.border {
             out.push(Draw::stroke(
                 bar_path(rail, false, 0.0),
                 solid(bc),
@@ -881,41 +898,35 @@ impl DragValue<'_> {
 impl IntoEl for DragValue<'_> {
     fn into_el(self) -> El {
         let t = self.t;
-        let fc = t.chrome.field;
-        let fill = if self.hover == 0.0 {
-            t.tone(fc.fill)
-        } else {
-            t.tone(fc.fill).mix(t.tone(fc.hover_fill), self.hover)
-        };
-        let border = fc.border.map(|b| (t.tone(b), fc.border_width));
-        let focus = self.focus;
-        let focus_c = t.tone(t.chrome.focus_ring);
-        let focus_w = t.chrome.focus_width;
+        let state = State::interactive(self.hover > 0.0, false, self.focus, false);
+        let surf = plane::surface(
+            t,
+            Role::Field,
+            Role::Canvas,
+            Emphasis::Tonal,
+            state,
+            self.hover,
+            0.0,
+        );
         let build = move |name: Cow<'static, str>, text: String, a11y: bool| {
             let mut parts = Vec::new();
             let said = if a11y {
                 if self.label {
                     parts.extend([
-                        ink_text(t, name.clone(), Type::Label, Face::Body, t.tone(Tone::Dim)),
+                        ink_text(t, name.clone(), Type::Label, Face::Body, surf.muted),
                         spacer(),
                     ]);
                 }
-                parts.push(ink_text(
-                    t,
-                    text.clone(),
-                    Type::Label,
-                    Face::Mono,
-                    t.tone(fc.ink),
-                ));
+                parts.push(ink_text(t, text.clone(), Type::Label, Face::Mono, surf.ink));
                 Some((name, text))
             } else {
                 if self.label {
                     parts.extend([
-                        ink_text(t, name, Type::Label, Face::Body, t.tone(Tone::Dim)),
+                        ink_text(t, name, Type::Label, Face::Body, surf.muted),
                         spacer(),
                     ]);
                 }
-                parts.push(ink_text(t, text, Type::Label, Face::Mono, t.tone(fc.ink)));
+                parts.push(ink_text(t, text, Type::Label, Face::Mono, surf.ink));
                 None
             };
             let accent = t.tone(Tone::Accent);
@@ -938,29 +949,13 @@ impl IntoEl for DragValue<'_> {
                 .align(Align::Center)
                 .pad((t.space.s, 0.0))
                 .grow(1.0);
-            let mut inner = col([content, meter_line])
-                .align(Align::Stretch)
-                .h(t.size.control)
-                .radius(fc.radius)
-                .clip()
-                .fill(fill);
-            let el = if focus {
-                let ring = block(Len::Pct(100.0), Len::Pct(100.0))
-                    .radius(fc.radius)
-                    .stroke(focus_c, focus_w)
-                    .pass_through();
-                stack([inner.anchor_xy(Align::Stretch, Align::Stretch), ring])
+            let el = plane::apply(
+                col([content, meter_line])
+                    .align(Align::Stretch)
                     .h(t.size.control)
-                    .radius(fc.radius)
-                    .clip()
-            } else {
-                if let Some((bc, bw)) = border
-                    && bw > 0.0
-                {
-                    inner = inner.stroke(bc, bw);
-                }
-                inner
-            };
+                    .clip(),
+                &surf,
+            );
             said_as(el, said, "slider")
                 .cursor(Cursor::NsResize)
                 .focusable()
@@ -970,33 +965,22 @@ impl IntoEl for DragValue<'_> {
             return build(self.name, self.text, true);
         }
         let slot = CanvasKey::new(0x4d44_7261).of(&self.id).finish();
-        let mut k = CanvasKey::new(0x4d44_7261)
+        let mut k = plane::key(CanvasKey::new(0x4d44_7261), &surf)
             .u64(slot)
             .bool(self.label)
-            .bool(focus)
             .f32(self.norm)
             .bool(t.chrome.gradient_accent)
             .color(t.tone(Tone::Accent))
             .color(t.tone(Tone::Well))
+            .f32(t.stroke.regular)
             .str(&self.text)
-            .color(fill)
-            .color(t.tone(fc.ink))
-            .opt_color(border.map(|(c, _)| c))
-            .f32(fc.border_width)
             .f32(t.text.label)
             .font(t.fonts.get(Face::Mono))
             .f32(t.space.xs)
             .f32(t.space.s)
-            .f32(t.size.control)
-            .f32(fc.radius);
-        if focus {
-            k = k.color(focus_c).f32(focus_w);
-        }
+            .f32(t.size.control);
         if self.label {
-            k = k
-                .str(&self.name)
-                .color(t.tone(Tone::Dim))
-                .font(t.fonts.get(Face::Body));
+            k = k.str(&self.name).font(t.fonts.get(Face::Body));
         }
         let (memo, name, text) = (self.memo, self.name, self.text);
         memo.memo(slot, k.finish(), move || build(name, text, false))

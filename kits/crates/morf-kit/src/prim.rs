@@ -8,7 +8,7 @@ use morf::prelude::{
 };
 
 use crate::paint::{fill_at, linear_stops, outline, solid, stroke};
-use crate::tokens::{Face, Ink, Tokens, Tone, Type};
+use crate::tokens::{ControlStyle, Face, Ink, Tokens, Tone, Type};
 
 const fn default_weight(ty: Type) -> f32 {
     match ty {
@@ -438,6 +438,60 @@ pub fn spectral_seam(t: &Tokens, tones: [Tone; 3], alpha: f32) -> El {
     })
     .w(Len::Fill)
     .h(1.0)
+}
+
+/// Applies a [`ControlStyle`] (tonal fill, semantic radius, and policy-gated border) to `el`.
+/// Surfaces default to tonal separation without redundant nested hairline `.stroke()` borders.
+#[must_use]
+pub fn surface(t: &Tokens, style: ControlStyle, el: El) -> El {
+    let el = el
+        .radius(t.radius_for(style.radius))
+        .fill(t.tone(style.fill));
+    match style.border.border_tone(style.radius) {
+        Some(b) if t.stroke.hairline > 0.0 => el.stroke(t.tone(b), t.stroke.hairline),
+        _ => el,
+    }
+}
+
+/// Tight semantic heading + subtitle pair (`rhythm.pair` gap, `rhythm.group` bottom breathing
+/// room) for typography-first Gestalt hierarchy without box borders.
+#[must_use]
+pub fn heading_pair(t: &Tokens, title: impl Into<String>, subtitle: impl Into<String>) -> El {
+    let r = t.rhythm();
+    let sub = subtitle.into();
+    let mut items = Vec::with_capacity(2);
+    items.push(
+        label(t, title)
+            .ty(Type::Title)
+            .face(Face::Head)
+            .tone(Tone::Ink)
+            .el(),
+    );
+    if !sub.is_empty() {
+        items.push(label(t, sub).ty(Type::Caption).tone(Tone::Dim).el());
+    }
+    col(items)
+        .gap(r.pair)
+        .align(Align::Stretch)
+        .pad((0.0, 0.0, r.group, 0.0))
+}
+
+/// Borderless semantic section: a [`heading_pair`] above `body` controls spaced by `rhythm.peer`,
+/// with `rhythm.section` trailing separation replacing structural box borders.
+#[must_use]
+pub fn section_group(
+    t: &Tokens,
+    title: impl Into<String>,
+    subtitle: impl Into<String>,
+    body: impl IntoIterator<Item = El>,
+) -> El {
+    let r = t.rhythm();
+    col([
+        heading_pair(t, title, subtitle),
+        col(body).gap(r.peer).align(Align::Stretch),
+    ])
+    .align(Align::Stretch)
+    .pad((0.0, 0.0, r.section, 0.0))
 }
 
 /// A filled, padded panel of `children` in a column, styled by `t.chrome.panel`.

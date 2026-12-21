@@ -3,11 +3,13 @@
 //! hoisted floating popups, and pluggable custom tabs.
 
 use morf::Ui;
+use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, Cursor, El, Len, col, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, hover, ink_text, panel, rule};
 
 use crate::{
-    escape_pressed, shell_button, shell_row, shell_section, shell_select, shell_toggle, vrule,
+    escape_consumed, escape_pressed, shell_button, shell_row, shell_section, shell_select,
+    shell_toggle, vrule,
 };
 
 /// Structural layout for [`settings_panel`].
@@ -175,13 +177,8 @@ pub fn diagnostics_opt_out_row(
     id: &str,
     enabled: &mut bool,
 ) -> (El, Option<bool>) {
-    let (toggle_el, hit) = shell_toggle(ui, t, id, "Share anonymous diagnostics", *enabled);
-    let toggled = if hit {
-        *enabled = !*enabled;
-        Some(*enabled)
-    } else {
-        None
-    };
+    let (toggle_el, hit) = shell_toggle(ui, t, id, "Share anonymous diagnostics", enabled);
+    let toggled = hit.then_some(*enabled);
     (shell_row(t, "Anonymous diagnostics", toggle_el), toggled)
 }
 
@@ -200,26 +197,27 @@ fn build_common_tab(
         .iter()
         .map(|s| format!("{s}%"))
         .collect();
-    let selected = state
+    let scale_refs: Vec<&str> = scale_labels.iter().map(String::as_str).collect();
+    let mut selected = state
         .common
         .ui_scale_choices
         .iter()
         .position(|&s| s == state.common.ui_scale_pct)
         .unwrap_or(0);
     let scale_id = format!("{id}.common.scale");
-    let (scale_el, scale_pop, picked) = shell_select(
+    let (scale_el, scale_pop, scale_changed) = shell_select(
         ui,
         t,
         &scale_id,
         &mut state.scale_menu_open,
-        selected,
-        &scale_labels,
+        &mut selected,
+        &scale_refs,
     );
     if scale_pop.is_some() {
         *floating = scale_pop;
     }
-    if let Some(idx) = picked
-        && let Some(&pct) = state.common.ui_scale_choices.get(idx)
+    if scale_changed
+        && let Some(&pct) = state.common.ui_scale_choices.get(selected)
         && pct != state.common.ui_scale_pct
     {
         state.common.ui_scale_pct = pct;
@@ -232,18 +230,21 @@ fn build_common_tab(
         t,
         &motion_id,
         "Reduced motion",
-        state.common.reduced_motion,
+        &mut state.common.reduced_motion,
     );
     if motion_hit {
-        state.common.reduced_motion = !state.common.reduced_motion;
         *changed = true;
     }
 
     let tips_id = format!("{id}.common.tooltips");
-    let (tips_el, tips_hit) =
-        shell_toggle(ui, t, &tips_id, "Show tooltips", state.common.show_tooltips);
+    let (tips_el, tips_hit) = shell_toggle(
+        ui,
+        t,
+        &tips_id,
+        "Show tooltips",
+        &mut state.common.show_tooltips,
+    );
     if tips_hit {
-        state.common.show_tooltips = !state.common.show_tooltips;
         *changed = true;
     }
 
@@ -282,39 +283,26 @@ pub fn settings_panel(
 ) -> SettingsOutput {
     let had_popup = state.scale_menu_open;
     let esc = escape_pressed(ui);
+    let esc_consumed = escape_consumed(ui);
     let close_id = format!("{}.close", spec.id);
     let (close_btn, close_hit) = shell_button(ui, t, &close_id, "Close", false);
     if esc && had_popup {
         state.scale_menu_open = false;
     }
-    let open = !(close_hit || (esc && !had_popup));
+    let open = !(close_hit || (esc && !had_popup && !esc_consumed));
+    if !open {
+        state.scale_menu_open = false;
+    }
 
     let mut floating: Option<El> = None;
     let mut changed = false;
     let mut diagnostics_toggled: Option<bool> = None;
 
-    let mut tabs: Vec<SettingsTab> =
-        Vec::with_capacity(spec.custom_tabs.len() + usize::from(spec.show_common_tab));
-    if spec.show_common_tab {
-        let common_body = build_common_tab(
-            ui,
-            t,
-            spec.id,
-            state,
-            &mut floating,
-            &mut changed,
-            &mut diagnostics_toggled,
-        );
-        tabs.push(SettingsTab::new(
-            "common",
-            spec.common_tab_label,
-            common_body,
-        ));
-    }
-    tabs.extend(spec.custom_tabs);
-
-    if tabs.is_empty() {
+    let tab_count = spec.custom_tabs.len() + usize::from(spec.show_common_tab);
+    if tab_count == 0 {
         let empty = panel(t, Tone::Surface, [close_btn])
+            .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
+            .elevation(Elevation::Floating)
             .a11y(A11y::new(spec.title, "dialog"))
             .id(spec.id);
         return SettingsOutput {
@@ -326,23 +314,61 @@ pub fn settings_panel(
         };
     }
 
-    if state.active_tab >= tabs.len() {
+    if state.active_tab >= tab_count {
         state.active_tab = 0;
     }
 
-    let mut nav_els: Vec<El> = Vec::with_capacity(tabs.len());
-    for (idx, tab) in tabs.iter().enumerate() {
-        let tid = format!("{}.tab.{}", spec.id, tab.id);
-        let (btn, hit) = tab_button(ui, t, &tid, &tab.label, idx == state.active_tab);
-        if hit && idx != state.active_tab {
+    // Resolve navigation clicks/keyboard activations first so switching away from the General tab
+    // clears `scale_menu_open` before `build_common_tab` can emit a floating popup.
+    let mut tab_headers: Vec<(String, String)> = Vec::with_capacity(tab_count);
+    if spec.show_common_tab {
+        tab_headers.push(("common".to_owned(), spec.common_tab_label.to_owned()));
+    }
+    for tab in &spec.custom_tabs {
+        tab_headers.push((tab.id.clone(), tab.label.clone()));
+    }
+    for (idx, (tid_part, _)) in tab_headers.iter().enumerate() {
+        let tid = format!("{}.tab.{tid_part}", spec.id);
+        if activated(ui, &tid) && idx != state.active_tab {
             state.active_tab = idx;
             state.scale_menu_open = false;
-            floating = None;
         }
-        nav_els.push(btn);
     }
 
-    let active = tabs.swap_remove(state.active_tab);
+    let nav_els: Vec<El> = tab_headers
+        .iter()
+        .enumerate()
+        .map(|(idx, (tid_part, label))| {
+            let tid = format!("{}.tab.{tid_part}", spec.id);
+            let (btn, _) = tab_button(ui, t, &tid, label, idx == state.active_tab);
+            btn
+        })
+        .collect();
+
+    let common_active = spec.show_common_tab && state.active_tab == 0;
+    if !common_active {
+        state.scale_menu_open = false;
+    }
+
+    let active = if common_active {
+        let common_body = build_common_tab(
+            ui,
+            t,
+            spec.id,
+            state,
+            &mut floating,
+            &mut changed,
+            &mut diagnostics_toggled,
+        );
+        SettingsTab::new("common", spec.common_tab_label, common_body)
+    } else {
+        let custom_idx = state.active_tab - usize::from(spec.show_common_tab);
+        let mut custom = spec.custom_tabs;
+        custom.swap_remove(custom_idx)
+    };
+    if !open {
+        floating = None;
+    }
     let scroll_body = col([active.body])
         .align(Align::Stretch)
         .scroll()
@@ -393,6 +419,8 @@ pub fn settings_panel(
             .max_h(t.text.body * 42.0)
             .min_w(0.0)
             .min_h(0.0)
+            .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
+            .elevation(Elevation::Floating)
             .a11y(A11y::new(spec.title, "dialog"))
             .id(spec.id);
             SettingsOutput {
@@ -434,6 +462,8 @@ pub fn settings_panel(
                 .max_h(t.text.body * 40.0)
                 .min_w(0.0)
                 .min_h(0.0)
+                .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
+                .elevation(Elevation::Floating)
                 .a11y(A11y::new(spec.title, "dialog"))
                 .id(spec.id);
             SettingsOutput {
@@ -740,6 +770,7 @@ mod tests {
         // for both `true` and `false` states.
         for initial in [true, false] {
             let mut standalone_ui = Ui::default();
+            standalone_ui.set_accessibility(true);
             let mut standalone_flag = initial;
             let (standalone_row, standalone_sig) = diagnostics_opt_out_row(
                 &mut standalone_ui,
@@ -750,6 +781,7 @@ mod tests {
             assert_eq!(standalone_sig, None);
 
             let mut panel_ui = Ui::default();
+            panel_ui.set_accessibility(true);
             let mut panel_state = SettingsState::default().with_diagnostics_enabled(initial);
             let panel_out = settings_panel(
                 &mut panel_ui,

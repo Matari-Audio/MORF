@@ -1,35 +1,48 @@
 #![forbid(unsafe_code)]
 //! `morf-kit`: the MORF 2 design system. [`Tokens`] hold every colour, size, radius, stroke and
-//! motion by role; [`Value`] binds a control to what it edits and [`drive`] turns pointer and keys
-//! into whole gestures; [`prim`] holds the building blocks the kit crates and design crates
-//! compose. Only kit crates use [`paint`].
+//! motion by role; [`plane`] provides the Unified Design Plane declarative surface resolver;
+//! [`Value`] binds a control to what it edits and [`drive`] turns pointer and keys into whole
+//! gestures; [`prim`] holds the building blocks the kit crates and design crates compose. Only kit
+//! crates use [`paint`].
 
 #[cfg(feature = "moose")]
 mod bind;
 pub mod dial;
 pub mod paint;
+pub mod plane;
+mod plane_core;
 pub mod prim;
+#[cfg(kani)]
+mod proofs;
 pub mod scope;
 pub mod testing;
 pub mod tokens;
 pub mod value;
+mod value_core;
 
 #[cfg(feature = "moose")]
 pub use bind::{Bind, Bound};
 pub use dial::{Dial, DialStyle, dial};
+pub use plane::{
+    AccentFill, Edge, Elevation, Emphasis, Rhythm, Ring, Role, Separation, State, Style, Surface,
+    Treatment, active_layers, apply as apply_surface, apply_ring, concentric, contrast_ratio,
+    surface as resolve_surface, surface_toned, tokens_from_style, treat,
+};
 pub use prim::{
-    Icon, Label, Shape, Side, art, at, dot, glyph, icon, ink_text, label, named, panel, rule,
-    spectral_seam, swatch, vertical_label,
+    Icon, Label, Shape, Side, art, at, dot, glyph, heading_pair, icon, ink_text, label, named,
+    panel, rule, section_group, spectral_seam, surface, swatch, vertical_label,
 };
 pub use scope::{PhaseScopeData, phase_scope};
 pub use tokens::{
-    Chrome, Face, Faces, Family, Ink, Motion, Palette, Radii, SERIES, SERIES_GAP, Sizes, Space,
+    BorderPolicy, Chrome, ControlStyle, ElevationViolation, Face, Faces, Family, Ink,
+    MIN_ELEVATION_STEP, Motion, Palette, Radii, RadiusRole, SERIES, SERIES_GAP, Sizes, Space,
     Strokes, SurfaceStyle, Tokens, Tone, Type, TypeScale, delta_e,
 };
 pub use value::{
-    Axis, ModReach, ModSpan, Polarity, Ranged, Value, activated, commit, cycle, drive,
-    drive_travel, flip, snap,
+    Axis, Grip, GripEffect, GripEvent, ModReach, ModSpan, Polarity, Ranged, Value, activated,
+    apply_grip_effect, commit, cycle, drive, drive_travel, flip, snap, step_grip,
 };
+pub use value_core::AnimSet;
 
 use morf::prelude::{El, IntoEl};
 
@@ -48,79 +61,78 @@ impl IntoEl for Response {
 }
 
 #[derive(Default)]
-struct HoverSet {
-    active: Vec<morf::Id>,
+struct HoverAnim(AnimSet<morf::Id, (), 64>);
+
+#[derive(Default)]
+struct PressAnim(AnimSet<morf::Id, (), 64>);
+
+fn anim_channel<T: Default + 'static>(
+    ui: &mut morf::Ui,
+    t: &Tokens,
+    id: morf::Id,
+    tag: &'static str,
+    on: bool,
+    dur: f32,
+    get: fn(&mut T) -> &mut AnimSet<morf::Id, (), 64>,
+) -> f32 {
+    if !on {
+        let set = get(ui.local::<T>(morf::Id::default()));
+        if set.is_empty() || !set.contains(id) {
+            return 0.0;
+        }
+    } else {
+        let set = get(ui.local::<T>(morf::Id::default()));
+        if !set.contains(id) {
+            set.insert(id, ());
+            let aid = id.join(tag);
+            let _ = ui.tween_ease(aid, 0.0, 0.0, t.motion.ease);
+            return ui.tween_ease(aid, 1.0, dur, t.motion.ease);
+        }
+    }
+    let v = ui.tween_ease(id.join(tag), if on { 1.0 } else { 0.0 }, dur, t.motion.ease);
+    if !on && v == 0.0 {
+        let _ = get(ui.local::<T>(morf::Id::default())).remove(id);
+    }
+    v
 }
 
 /// How hovered `id` is, eased over the tokens' hover time: 0 at rest, 1 under the pointer.
 pub fn hover(ui: &mut morf::Ui, t: &Tokens, id: impl Into<morf::Id>) -> f32 {
     let id = id.into();
     let on = ui.hovered(id) || ui.active(id);
-    if !on {
-        let active = &ui.local::<HoverSet>(morf::Id::default()).active;
-        if active.is_empty() || !active.contains(&id) {
-            return 0.0;
-        }
-    } else {
-        let active = &mut ui.local::<HoverSet>(morf::Id::default()).active;
-        if !active.contains(&id) {
-            active.push(id);
-            let hid = id.join("hover");
-            let _ = ui.tween_ease(hid, 0.0, 0.0, t.motion.ease);
-            return ui.tween_ease(hid, 1.0, t.motion.hover_s, t.motion.ease);
-        }
-    }
-    let v = ui.tween_ease(
-        id.join("hover"),
-        if on { 1.0 } else { 0.0 },
-        t.motion.hover_s,
-        t.motion.ease,
-    );
-    if !on && v == 0.0 {
-        let active = &mut ui.local::<HoverSet>(morf::Id::default()).active;
-        if let Some(i) = active.iter().position(|&x| x == id) {
-            active.swap_remove(i);
-        }
-    }
-    v
+    anim_channel::<HoverAnim>(ui, t, id, "hover", on, t.motion.hover_s, |a| &mut a.0)
 }
 
-#[derive(Default)]
-struct PressSet {
-    active: Vec<morf::Id>,
+const MAX_PART_ID_CACHE: usize = 1024;
+
+thread_local! {
+    static PART_IDS: std::cell::RefCell<std::collections::HashMap<(morf::Id, usize), morf::Id>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Zero-alloc-on-hit interned `"{base}:{index}"` id (bounded cache), preserving exact
+/// string IDs for segmented cells, select options, and menu items.
+#[must_use]
+pub fn part_id(base: morf::Id, index: usize) -> morf::Id {
+    PART_IDS.with(|cache| {
+        if let Some(&id) = cache.borrow().get(&(base, index)) {
+            return id;
+        }
+        let id = morf::Id::of(&format!("{}:{index}", base.as_str()));
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_PART_ID_CACHE {
+            map.clear();
+        }
+        map.insert((base, index), id);
+        id
+    })
 }
 
 /// How actively pressed `id` is, eased over `(t.motion.hover_s * 0.55).max(0.04)`: 0 at rest, 1
-/// while held. Tracked in a separate [`PressSet`] so an untouched idle editor requests 0 Hz frames.
+/// while held. Tracked in a separate [`AnimSet`] so an untouched idle editor requests 0 Hz frames.
 pub fn press(ui: &mut morf::Ui, t: &Tokens, id: impl Into<morf::Id>) -> f32 {
     let id = id.into();
     let on = ui.active(id);
     let dur = (t.motion.hover_s * 0.55).max(0.04);
-    if !on {
-        let active = &ui.local::<PressSet>(morf::Id::default()).active;
-        if active.is_empty() || !active.contains(&id) {
-            return 0.0;
-        }
-    } else {
-        let active = &mut ui.local::<PressSet>(morf::Id::default()).active;
-        if !active.contains(&id) {
-            active.push(id);
-            let pid = id.join("press");
-            let _ = ui.tween_ease(pid, 0.0, 0.0, t.motion.ease);
-            return ui.tween_ease(pid, 1.0, dur, t.motion.ease);
-        }
-    }
-    let v = ui.tween_ease(
-        id.join("press"),
-        if on { 1.0 } else { 0.0 },
-        dur,
-        t.motion.ease,
-    );
-    if !on && v == 0.0 {
-        let active = &mut ui.local::<PressSet>(morf::Id::default()).active;
-        if let Some(i) = active.iter().position(|&x| x == id) {
-            active.swap_remove(i);
-        }
-    }
-    v
+    anim_channel::<PressAnim>(ui, t, id, "press", on, dur, |a| &mut a.0)
 }

@@ -4,10 +4,11 @@
 use std::time::Instant;
 
 use morf::Ui;
+use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, El, Len, col, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, ink_text, panel, rule};
 
-use crate::{COPIED_LATCH, escape_pressed, shell_button, shell_link, vrule};
+use crate::{COPIED_LATCH, escape_consumed, escape_pressed, shell_button, shell_link, vrule};
 
 /// Build metadata displayed in the About modal and formatted for clipboard copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -206,7 +207,7 @@ pub fn about_modal(
     let close_id = format!("{}.close", spec.id);
     let copy_id = format!("{}.copy", spec.id);
     let (close_btn, close_hit) = shell_button(ui, t, &close_id, "Close", false);
-    let open = !(close_hit || escape_pressed(ui));
+    let open = !(close_hit || (escape_pressed(ui) && !escape_consumed(ui)));
 
     let mut open_url: Option<String> = None;
 
@@ -416,6 +417,8 @@ pub fn about_modal(
         .max_h(t.text.body * 38.0)
         .min_w(0.0)
         .min_h(0.0)
+        .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
+        .elevation(Elevation::Floating)
         .a11y(A11y::new("About", "dialog"))
         .id(spec.id);
 

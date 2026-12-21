@@ -2,10 +2,12 @@
 //! segmented choices (and their tab form).
 
 use morf::prelude::{
-    A11y, Align, CanvasKey, Color, El, IntoEl, Justify, Key, Len, MemoToken, block, col, row, stack,
+    A11y, Align, CanvasKey, Color, El, Id, IntoEl, Justify, Key, Len, MemoToken, block, col, row,
+    stack,
 };
 use morf_kit::paint::box_fade;
-use morf_kit::{Face, Family, Tokens, Tone, Type, Value, activated, cycle, flip, glyph, ink_text};
+use morf_kit::plane::{self, Emphasis, Ring, Role, State};
+use morf_kit::{Face, Tokens, Tone, Type, Value, activated, cycle, flip, glyph, ink_text, part_id};
 
 fn len_key(k: CanvasKey, len: Len) -> CanvasKey {
     match len {
@@ -189,29 +191,11 @@ impl Button<'_> {
     pub const fn press(&self) -> f32 {
         self.press
     }
-    /// The ink this frame: the variant's ink, eased toward the tone under a ghost's pointer.
+    /// The ink this frame: derived from the exact [`plane::Surface`] resolved for this button
+    /// (so ink and fill never diverge on contrast), eased toward the tone under a ghost's pointer.
     #[must_use]
     pub fn ink(&self) -> Color {
-        let t = self.t;
-        match self.variant {
-            Variant::Solid => {
-                if t.chrome.gradient_accent {
-                    t.tone(Tone::Ink)
-                } else {
-                    t.tone(Tone::OnAccent)
-                }
-            }
-            Variant::Soft => match t.family() {
-                Family::Studio | Family::Graphite => t.tone(Tone::Ink),
-                Family::Obsidian => t.tone(self.tone),
-            },
-            Variant::Outline => match t.family() {
-                Family::Graphite => t.tone(Tone::Ink),
-                Family::Studio | Family::Obsidian => t.tone(self.tone),
-            },
-            Variant::Ghost => t.tone(Tone::Dim).mix(t.tone(self.tone), self.hover),
-            Variant::DualGradient(_, _) => t.tone(Tone::Ink),
-        }
+        resolve_button_surface(self).ink
     }
     #[must_use]
     pub fn el(self) -> El {
@@ -219,8 +203,46 @@ impl Button<'_> {
     }
 }
 
-fn build_button(b: Button<'_>) -> El {
-    let (t, ink) = (b.t, b.ink());
+fn resolve_button_surface(b: &Button<'_>) -> plane::Surface {
+    let t = b.t;
+    let emphasis = match b.variant {
+        Variant::Solid => Emphasis::Ink,
+        Variant::Soft => Emphasis::Tonal,
+        Variant::Outline => Emphasis::Outline,
+        Variant::Ghost | Variant::DualGradient(_, _) => Emphasis::Quiet,
+    };
+    let state = State::interactive(b.hover > 0.0, b.press > 0.0, b.focus, false);
+    let tone_override = match b.variant {
+        Variant::DualGradient(_, _) => None,
+        _ => Some(b.tone),
+    };
+    let mut surf = plane::surface_toned(
+        t,
+        Role::Control,
+        Role::Group,
+        emphasis,
+        state,
+        b.hover,
+        b.press,
+        tone_override,
+    );
+    match b.variant {
+        Variant::Ghost => {
+            surf.ink = surf.muted.mix(t.tone(b.tone), b.hover);
+        }
+        Variant::DualGradient(_, _) => {
+            surf.fill = None;
+            surf.ramp = None;
+            surf.edge = None;
+            surf.ink = t.tone(Tone::Ink);
+        }
+        _ => {}
+    }
+    surf
+}
+
+fn build_button(b: Button<'_>, surf: plane::Surface) -> El {
+    let (t, ink) = (b.t, surf.ink);
     let side = if b.inline {
         t.size.line
     } else {
@@ -241,169 +263,72 @@ fn build_button(b: Button<'_>) -> El {
     if let Some(c) = b.content {
         parts.push(c);
     }
-    let tone = t.tone(b.tone);
-    let bc = t.chrome.button;
-    let mut el = row(parts)
-        .gap(t.space.xs)
-        .align(Align::Center)
-        .justify(Justify::Center)
-        .radius(bc.radius);
-    let well = t.tone(Tone::Well);
-    let press = b.press;
-    let sink = |c: Color| {
-        if press > 0.0 {
-            c.mix(well, 0.18 * press)
-        } else {
-            c
-        }
-    };
-    el = match b.variant {
-        Variant::Solid => {
-            if t.chrome.gradient_accent {
-                let tail = sink(tone.mix(well, 0.60));
-                let head = sink(tone.mix(t.tone(Tone::Ink), b.hover * 0.18));
-                let rim = (0.85 + 0.10 * press).min(1.0);
-                el.fill(box_fade(90.0, tail, head))
-                    .stroke(tone.with_alpha(rim), t.stroke.hairline)
+    let mut el = plane::apply(
+        row(parts)
+            .gap(t.space.xs)
+            .align(Align::Center)
+            .justify(Justify::Center),
+        &surf,
+    );
+    if let Variant::DualGradient(start, end) = b.variant {
+        let well = t.tone(Tone::Well);
+        let sink = |c: Color| {
+            if b.press > 0.0 {
+                c.mix(well, 0.16 * b.press)
             } else {
-                let e = el.fill(sink(tone.mix(t.tone(Tone::Ink), b.hover * 0.15)));
-                if t.family() == Family::Graphite {
-                    e.stroke(tone, t.stroke.hairline)
-                } else {
-                    e
-                }
+                c
             }
-        }
-        Variant::Soft => match t.family() {
-            Family::Studio => el.fill(sink(
-                t.tone(Tone::Field)
-                    .mix(t.tone(Tone::Raised), b.hover * 0.45),
-            )),
-            Family::Graphite => {
-                let bd = if press > 0.0 {
-                    t.tone(Tone::Hairline).mix(t.tone(Tone::Ink), 0.12 * press)
-                } else {
-                    t.tone(Tone::Hairline)
-                };
-                el.fill(sink(
-                    t.tone(Tone::Raised)
-                        .mix(t.tone(Tone::Field), b.hover * 0.35),
-                ))
-                .stroke(bd, t.stroke.hairline)
-            }
-            Family::Obsidian => {
-                let tail = sink(well.mix(tone, 0.10));
-                let head = sink(well.mix(tone, (0.30 + 0.14 * b.hover - 0.04 * press).max(0.10)));
-                el.fill(box_fade(90.0, tail, head)).stroke(
-                    tone.with_alpha((0.45 + 0.12 * press).min(1.0)),
-                    t.stroke.hairline,
-                )
-            }
-        },
-        Variant::Outline => {
-            let base = if t.family() == Family::Graphite {
-                sink(t.tone(Tone::Surface).mix(t.tone(Tone::Raised), b.hover))
-            } else if t.chrome.gradient_accent {
-                sink(well.mix(tone, 0.10 * b.hover))
-            } else {
-                tone.with_alpha((0.10 * b.hover - 0.03 * press).max(0.0))
-            };
-            let rim = (0.85 + 0.10 * press).min(1.0);
-            el.stroke(tone.with_alpha(rim), t.stroke.hairline)
-                .fill(base)
-        }
-        Variant::Ghost => {
-            if press > 0.0 {
-                let a = (0.036 * b.hover - 0.014 * press).max(0.014 * press);
-                el.fill(tone.with_alpha(a))
-            } else if b.hover > 0.0 {
-                el.fill(tone.with_alpha(0.036 * b.hover))
-            } else {
-                el
-            }
-        }
-        Variant::DualGradient(start, end) => {
-            let sink_dual = |c: Color| {
-                if press > 0.0 {
-                    c.mix(well, 0.16 * press)
-                } else {
-                    c
-                }
-            };
-            let (c_start, c_end) = (sink_dual(t.tone(start)), sink_dual(t.tone(end)));
-            let a = (0.22 + 0.12 * b.hover - 0.05 * press).clamp(0.0, 1.0);
-            let rim_a = (0.20 + 0.14 * b.hover + 0.08 * press).clamp(0.0, 1.0);
-            let rim = c_start.mix(c_end, 0.5).mix(t.tone(Tone::Ink), 0.35);
-            el.fill(box_fade(90.0, c_start.with_alpha(a), c_end.with_alpha(a)))
-                .stroke(rim.with_alpha(rim_a), 1.0)
-        }
-    };
+        };
+        let (c_start, c_end) = (sink(t.tone(start)), sink(t.tone(end)));
+        let a = (0.22 + 0.12 * b.hover - 0.05 * b.press).clamp(0.0, 1.0);
+        let rim_a = (0.20 + 0.14 * b.hover + 0.08 * b.press).clamp(0.0, 1.0);
+        let rim = c_start.mix(c_end, 0.5).mix(t.tone(Tone::Ink), 0.35);
+        el = el
+            .fill(box_fade(90.0, c_start.with_alpha(a), c_end.with_alpha(a)))
+            .stroke(rim.with_alpha(rim_a), 1.0);
+    }
     if !b.inline && !icon_only {
         el = el.h(t.size.control).pad((t.space.s, 0.0));
-    }
-    if b.focus {
-        el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
     }
     el.a11y(A11y::new(b.name, b.role)).focusable().id(b.id)
 }
 
 impl IntoEl for Button<'_> {
     fn into_el(self) -> El {
+        let surf = resolve_button_surface(&self);
         if self.content.is_some() || self.a11y {
-            return build_button(self);
+            return build_button(self, surf);
         }
-        let (t, ink) = (self.t, self.ink());
-        let bc = t.chrome.button;
+        let t = self.t;
         let side = if self.inline {
             t.size.line
         } else {
             t.size.control
         };
         let icon_only = self.icon.is_some() && self.text.is_none();
-        let tone = t.tone(self.tone);
         let slot = CanvasKey::new(0x4d42_746e).of(&self.id).finish();
-        let mut k = CanvasKey::new(0x4d42_746e)
+        let mut k = plane::key(CanvasKey::new(0x4d42_746e), &surf)
             .u64(slot)
-            .u64(t.family() as u64)
-            .bool(t.chrome.gradient_accent)
-            .color(t.tone(Tone::Well))
-            .color(t.tone(Tone::Field))
-            .color(t.tone(Tone::Surface))
-            .color(t.tone(Tone::Raised))
             .str(&self.name)
             .str(self.role)
-            .color(ink)
             .f32(side)
             .bool(self.inline)
             .bool(icon_only)
-            .color(tone)
-            .f32(self.hover)
-            .f32(self.press)
-            .f32(t.space.xs)
-            .f32(bc.radius)
-            .bool(self.focus);
-        k = match self.variant {
-            Variant::Solid => k.u64(0).color(t.tone(Tone::Ink)).f32(t.stroke.hairline),
-            Variant::Soft => k
+            .f32(t.space.xs);
+        if let Variant::DualGradient(start, end) = self.variant {
+            k = k
                 .u64(1)
-                .color(t.tone(Tone::Hairline))
-                .color(t.tone(Tone::Ink))
-                .f32(t.stroke.hairline),
-            Variant::Outline => k.u64(2).f32(t.stroke.hairline),
-            Variant::Ghost => k.u64(3),
-            Variant::DualGradient(start, end) => k
-                .u64(4)
                 .color(t.tone(start))
                 .color(t.tone(end))
-                .color(t.tone(Tone::Ink)),
-        };
+                .color(t.tone(Tone::Well))
+                .color(t.tone(Tone::Ink))
+                .f32(self.hover)
+                .f32(self.press);
+        } else {
+            k = k.u64(0);
+        }
         if !self.inline && !icon_only {
             k = k.f32(t.size.control).f32(t.space.s);
-        }
-        if self.focus {
-            k = k
-                .color(t.tone(t.chrome.focus_ring))
-                .f32(t.chrome.focus_width);
         }
         k = match self.icon {
             Some(ch) => k
@@ -421,7 +346,8 @@ impl IntoEl for Button<'_> {
                 .font(t.fonts.get(self.face)),
             None => k.u64(0),
         };
-        self.memo.memo(slot, k.finish(), move || build_button(self))
+        self.memo
+            .memo(slot, k.finish(), move || build_button(self, surf))
     }
 }
 
@@ -526,133 +452,84 @@ impl IntoEl for Toggle<'_> {
     fn into_el(self) -> El {
         let (t, s) = (self.t, self.style);
         let filled = self.on && s.on_fill.is_some();
-        let active_tone = s.on_fill.unwrap_or(s.on_ink);
-        let fill = if filled {
-            match t.family() {
-                Family::Graphite => Tone::Raised,
-                Family::Studio | Family::Obsidian => active_tone,
-            }
+        let is_lamp = s.on_fill.is_none();
+        let state = State::interactive(self.hover > 0.0, false, self.focus, filled);
+        let mut surf = plane::surface_toned(
+            t,
+            Role::Control,
+            Role::Group,
+            Emphasis::Tonal,
+            state,
+            self.hover,
+            0.0,
+            filled.then_some(s.on_fill).flatten(),
+        );
+        if !filled && s.off_fill != Tone::Field {
+            surf.fill = Some(t.tone(s.off_fill).mix(surf.ink, self.hover * 0.08));
+        }
+        if !filled && s.outline != Tone::Hairline {
+            surf.edge = Some((t.tone(s.outline), t.stroke.hairline));
+        }
+        let lamp_ink = t.tone(s.on_ink);
+        if self.on && is_lamp {
+            let base = surf.fill.unwrap_or_else(|| t.tone(s.off_fill));
+            surf.fill = Some(base.mix(lamp_ink, 0.14));
+        }
+        let ink_c = if self.on && is_lamp {
+            lamp_ink
+        } else if !self.on && self.hover > 0.0 {
+            t.tone(s.off_ink).mix(surf.ink, self.hover * 0.35)
+        } else if !self.on {
+            t.tone(s.off_ink)
         } else {
-            s.off_fill
+            surf.ink
         };
-        let ink = if self.on {
-            if filled {
-                match t.family() {
-                    Family::Studio => Tone::OnAccent,
-                    Family::Graphite | Family::Obsidian => Tone::Ink,
-                }
-            } else {
-                s.on_ink
-            }
-        } else {
-            s.off_ink
-        };
-        let outline = if self.on {
-            if filled || t.chrome.gradient_accent {
-                active_tone
-            } else {
-                s.outline
-            }
-        } else {
-            s.outline
-        };
-        let tc = t.chrome.toggle;
-        let base_fill_c = t.tone(fill);
-        let fill_c = if self.hover == 0.0 {
-            base_fill_c
-        } else if filled {
-            base_fill_c.mix(t.tone(Tone::Ink), self.hover * 0.15)
-        } else {
-            base_fill_c.mix(t.tone(tc.hover_fill), self.hover)
-        };
-        let ink_base = t.tone(ink);
-        let ink_c = if !self.on && self.hover > 0.0 {
-            ink_base.mix(t.tone(Tone::Ink), self.hover * 0.35)
-        } else {
-            ink_base
-        };
-        let outline_c = t.tone(outline);
-        let focus_c = t.tone(t.chrome.focus_ring);
-        let focus_w = t.chrome.focus_width;
+        let pip_stroke = if self.on { lamp_ink } else { ink_c };
         let build = move |label: Option<String>, name: std::borrow::Cow<'static, str>| {
             let shown = label.unwrap_or_else(|| name.clone().into_owned());
             let mut items = Vec::with_capacity(2);
-            if t.family() == Family::Studio {
-                let d = (t.size.dot * 1.15).max(6.0);
-                let mut ring = block(d, d).pill().stroke(ink_c, t.stroke.hairline).fixed();
-                if self.on && !filled {
-                    ring = ring.fill(ink_c);
-                }
-                items.push(ring);
+            if is_lamp {
+                // Crisp 4px status pip across every theme: hollow hairline ring OFF, filled ON.
+                let pip = block(4.0, 4.0).pill().fixed();
+                let pip = if self.on {
+                    pip.fill(lamp_ink)
+                } else {
+                    pip.stroke(pip_stroke, t.stroke.hairline)
+                };
+                items.push(pip);
             }
             items.push(ink_text(t, shown, Type::Micro, Face::Body, ink_c));
-            let bg: morf::prelude::Fill = if t.chrome.gradient_accent && self.on {
-                let well = t.tone(Tone::Well);
-                if filled {
-                    box_fade(
-                        90.0,
-                        base_fill_c.mix(well, 0.56),
-                        base_fill_c.mix(t.tone(Tone::Ink), self.hover * 0.18),
-                    )
-                } else {
-                    box_fade(90.0, well, outline_c.with_alpha(0.22 + 0.10 * self.hover))
-                }
-            } else {
-                fill_c.into()
-            };
-            let mut el = row(items)
-                .gap(t.space.xs)
-                .center()
-                .w(self.w)
-                .h(t.size.line)
-                .pad((t.space.xs, 0.0))
-                .radius(tc.radius)
-                .fill(bg);
-            if self.focus {
-                el = el.stroke(focus_c, focus_w);
-            } else if tc.border_width > 0.0 {
-                let bw = if self.on && t.family() == Family::Graphite && filled {
-                    t.stroke.hairline
-                } else {
-                    tc.border_width
-                };
-                el = el.stroke(outline_c, bw);
-            }
-            el.a11y(A11y::new(name, "switch").value(if self.on { "on" } else { "off" }))
-                .focusable()
-                .id(self.id)
+            plane::apply(
+                row(items)
+                    .gap(t.space.xs)
+                    .center()
+                    .w(self.w)
+                    .h(t.size.line)
+                    .pad((t.space.xs, 0.0)),
+                &surf,
+            )
+            .a11y(A11y::new(name, "switch").value(if self.on { "on" } else { "off" }))
+            .focusable()
+            .id(self.id)
         };
         if self.a11y {
             return build(self.label, self.name);
         }
         let label_str: &str = self.label.as_deref().unwrap_or(&self.name);
         let slot = CanvasKey::new(0x4d54_6f67).of(&self.id).finish();
-        let mut key = len_key(CanvasKey::new(0x4d54_6f67), self.w)
+        let key = plane::key(len_key(CanvasKey::new(0x4d54_6f67), self.w), &surf)
             .u64(slot)
-            .u64(t.family() as u64)
             .bool(self.on)
-            .bool(filled)
-            .bool(t.chrome.gradient_accent)
-            .f32(self.hover)
-            .bool(self.focus)
+            .bool(is_lamp)
+            .color(pip_stroke)
+            .f32(t.stroke.hairline)
             .str(&self.name)
             .str(label_str)
-            .color(base_fill_c)
-            .color(fill_c)
             .color(ink_c)
-            .color(outline_c)
-            .color(t.tone(Tone::Well))
-            .color(t.tone(Tone::Ink))
             .f32(t.text.micro)
             .font(t.fonts.get(Face::Body))
             .f32(t.size.line)
-            .f32(t.size.dot)
-            .f32(t.space.xs)
-            .f32(tc.radius)
-            .f32(tc.border_width);
-        if self.focus {
-            key = key.color(focus_c).f32(focus_w);
-        }
+            .f32(t.space.xs);
         let (memo, label, name) = (self.memo, self.label, self.name);
         memo.memo(slot, key.finish(), move || build(label, name))
     }
@@ -660,12 +537,12 @@ impl IntoEl for Toggle<'_> {
 
 /// One of a few choices, in a pill; `.tabs()` draws it as a tab strip.
 #[derive(Debug, Clone)]
-pub struct Segmented<'t> {
+pub struct Segmented<'t, 'a> {
     t: &'t Tokens,
     memo: MemoToken,
     a11y: bool,
-    id: String,
-    options: Vec<String>,
+    base_id: Id,
+    options: &'a [&'a str],
     selected: usize,
     hovers: Vec<f32>,
     focused: Option<usize>,
@@ -676,21 +553,32 @@ pub struct Segmented<'t> {
 }
 
 /// Cell `i` has the id `"{id}:{i}"`. A click or an arrow key on a focused cell selects.
-pub fn segmented<'t>(
+pub fn segmented<'t, 'a>(
     ui: &mut morf::Ui,
     t: &'t Tokens,
     id: &str,
     selected: &mut usize,
-    options: &[&str],
-) -> Segmented<'t> {
-    let cell = |i: usize| format!("{id}:{i}");
+    options: &'a [&'a str],
+) -> Segmented<'t, 'a> {
+    let base_id = Id::of(id);
     let before = *selected;
+    let mut any_focused = false;
+    let mut focused = None;
+    let mut hovers = Vec::with_capacity(options.len());
     for i in 0..options.len() {
-        if activated(ui, cell(i)) {
+        let cid = part_id(base_id, i);
+        if activated(ui, cid) {
             *selected = i;
         }
+        if !any_focused && ui.focused(cid) {
+            any_focused = true;
+        }
+        if focused.is_none() && ui.focus_visible(cid) {
+            focused = Some(i);
+        }
+        hovers.push(morf_kit::hover(ui, t, cid));
     }
-    if !options.is_empty() && (0..options.len()).any(|i| ui.focused(cell(i))) {
+    if any_focused {
         for k in ui.keys() {
             match k.key {
                 Key::Left | Key::Up => *selected = selected.saturating_sub(1),
@@ -699,16 +587,12 @@ pub fn segmented<'t>(
             }
         }
     }
-    let hovers = (0..options.len())
-        .map(|i| morf_kit::hover(ui, t, cell(i)))
-        .collect();
-    let focused = (0..options.len()).find(|&i| ui.focus_visible(cell(i)));
     Segmented {
         t,
         memo: ui.memo_token(),
         a11y: ui.accessibility(),
-        id: id.to_owned(),
-        options: options.iter().map(|s| (*s).to_owned()).collect(),
+        base_id,
+        options,
         selected: *selected,
         hovers,
         focused,
@@ -719,7 +603,7 @@ pub fn segmented<'t>(
     }
 }
 
-impl Segmented<'_> {
+impl Segmented<'_, '_> {
     /// The unlit cells' (fill, ink).
     #[must_use]
     pub fn idle(mut self, fill: Tone, ink: Tone) -> Self {
@@ -747,188 +631,164 @@ impl Segmented<'_> {
     }
 }
 
-fn build_segmented(seg: Segmented<'_>) -> El {
-    let t = seg.t;
-    let bc = t.chrome.button;
-    let fc = t.chrome.field;
-    let strip_radius = if t.family() == Family::Studio {
-        bc.radius
-    } else {
-        fc.radius
-    };
-    let flat_tabs = t.family() == Family::Graphite && seg.tabs;
-    let cells = seg.options.into_iter().enumerate().map(|(i, s)| {
-        let (lit, hover, focused) = (i == seg.selected, seg.hovers[i], seg.focused == Some(i));
-        let ink = if lit {
-            if flat_tabs {
-                t.tone(Tone::Ink)
-            } else if seg.tabs {
-                t.tone(Tone::Accent)
-            } else {
-                match t.family() {
-                    Family::Studio => t.tone(Tone::OnAccent),
-                    Family::Graphite | Family::Obsidian => t.tone(Tone::Ink),
-                }
-            }
-        } else {
-            t.tone(seg.idle.1).mix(t.tone(Tone::Ink), hover)
-        };
-        let fill: morf::prelude::Fill = if lit {
-            if seg.tabs {
-                t.tone(seg.idle.0).into()
-            } else if t.chrome.gradient_accent {
-                let acc = t.tone(Tone::Accent);
-                box_fade(90.0, acc.mix(t.tone(Tone::Well), 0.56), acc)
-            } else if t.family() == Family::Graphite {
-                t.tone(Tone::Raised).into()
-            } else {
-                t.tone(Tone::Accent).into()
-            }
-        } else {
-            t.tone(seg.idle.0).mix(t.tone(Tone::Raised), hover).into()
-        };
-        let mut cell = if flat_tabs {
-            let line = if lit {
-                t.tone(Tone::Accent)
-            } else {
-                t.tone(Tone::Accent).with_alpha(0.0)
-            };
-            let tab_bg = t
-                .tone(Tone::Ink)
-                .with_alpha(if lit { 0.0 } else { hover * 0.06 });
-            col([
-                row([ink_text(t, s.clone(), Type::Caption, Face::Head, ink)])
-                    .center()
-                    .pad((t.space.s, t.space.xxs))
-                    .grow(1.0),
-                block(Len::Fit, t.stroke.regular).fill(line),
-            ])
-            .align(Align::Stretch)
-            .radius(0.0)
-            .fill(tab_bg)
-        } else if t.family() == Family::Graphite && lit {
-            col([
-                row([ink_text(t, s.clone(), Type::Caption, Face::Head, ink)])
-                    .center()
-                    .pad((t.space.s, t.space.xxs))
-                    .grow(1.0),
-                block(Len::Fit, t.stroke.regular).fill(t.tone(Tone::Accent)),
-            ])
-            .align(Align::Stretch)
-            .radius(0.0)
-            .fill(fill)
-        } else {
-            let mut c = row([ink_text(t, s.clone(), Type::Caption, Face::Head, ink)])
-                .center()
-                .pad((t.space.s, t.space.xxs))
-                .radius(bc.radius)
-                .fill(fill);
-            if lit && t.chrome.gradient_accent && !seg.tabs {
-                c = c.stroke(t.tone(Tone::Accent).with_alpha(0.85), t.stroke.hairline);
-            }
-            c
-        };
-        let has_bottom_bar = flat_tabs || (t.family() == Family::Graphite && lit);
-        if seg.tabs && lit && !flat_tabs {
-            cell = cell.stroke(t.tone(Tone::Accent), t.stroke.hairline);
-        }
-        if focused {
-            if has_bottom_bar {
-                let ring = block(Len::Pct(100.0), Len::Pct(100.0))
-                    .radius(0.0)
-                    .stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width)
-                    .pass_through();
-                cell = stack([cell.anchor_xy(Align::Stretch, Align::Stretch), ring]);
-            } else {
-                cell = cell.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-            }
-        }
-        if seg.fill {
-            cell = cell.grow(1.0).basis(0.0);
-        }
-        cell.a11y(
-            A11y::new(s, if seg.tabs { "tab" } else { "radio" }).value(if lit {
-                "selected"
-            } else {
-                ""
-            }),
-        )
-        .focusable()
-        .id(format!("{}:{i}", seg.id))
-    });
-    let strip = if flat_tabs {
-        row(cells).gap(t.space.xs).align(Align::Stretch).radius(0.0)
-    } else {
-        let mut s = row(cells)
-            .gap(t.space.xxs)
-            .pad(t.space.xxs)
-            .align(Align::Stretch)
-            .radius(strip_radius)
-            .fill(t.tone(seg.idle.0));
-        if let Some(bd) = fc.border
-            && fc.border_width > 0.0
-        {
-            s = s.stroke(t.tone(bd), fc.border_width);
-        }
-        s
-    };
-    let strip = if seg.fill { strip.w(Len::Fill) } else { strip };
-    strip.id(seg.id)
+struct SegResolved {
+    strip: plane::Surface,
+    cells: Vec<(plane::Surface, Color)>,
 }
 
-impl IntoEl for Segmented<'_> {
+fn resolve_segmented(seg: &Segmented<'_, '_>) -> SegResolved {
+    let t = seg.t;
+    let mut strip = plane::surface(
+        t,
+        Role::Group,
+        Role::Canvas,
+        Emphasis::Tonal,
+        State::NONE,
+        0.0,
+        0.0,
+    );
+    strip.fill = Some(t.tone(seg.idle.0));
+    let cell_r = if seg.tabs {
+        0.0
+    } else {
+        plane::concentric(strip.radius, t.space.xxs)
+    };
+    let cells = seg
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let (lit, hover, focused) = (i == seg.selected, seg.hovers[i], seg.focused == Some(i));
+            let state = State::interactive(hover > 0.0, false, focused, lit && !seg.tabs);
+            let emphasis = if seg.tabs {
+                Emphasis::Quiet
+            } else {
+                Emphasis::Tonal
+            };
+            let mut surf =
+                plane::surface(t, Role::Control, Role::Group, emphasis, state, hover, 0.0);
+            surf.radius = cell_r;
+            // Tightly packed / strip-bounded cells use Ring::Inset so focus never clips or bleeds.
+            if let Some((rc, rw, _)) = surf.ring {
+                surf.ring = Some((rc, rw, Ring::Inset));
+            }
+            let ink = if seg.tabs {
+                if lit {
+                    t.tone(Tone::Ink)
+                } else {
+                    t.tone(seg.idle.1).mix(surf.ink, hover)
+                }
+            } else if lit {
+                surf.ink
+            } else {
+                surf.fill = Some(t.tone(seg.idle.0).mix(t.tone(Tone::Raised), hover));
+                surf.edge = None;
+                t.tone(seg.idle.1).mix(surf.ink, hover)
+            };
+            (surf, ink)
+        })
+        .collect();
+    SegResolved { strip, cells }
+}
+
+fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
+    let t = seg.t;
+    let accent = t.tone(Tone::Accent);
+    let cells =
+        seg.options
+            .iter()
+            .copied()
+            .zip(res.cells)
+            .enumerate()
+            .map(|(i, (s, (mut surf, ink)))| {
+                let lit = i == seg.selected;
+                let mut cell = if seg.tabs {
+                    let line = if lit { accent } else { accent.with_alpha(0.0) };
+                    let has_ring = surf.ring.is_some();
+                    surf.ring = None;
+                    let inner = plane::apply(
+                        col([
+                            row([ink_text(t, s, Type::Caption, Face::Head, ink)])
+                                .center()
+                                .pad((t.space.s, t.space.xxs))
+                                .grow(1.0),
+                            block(Len::Fit, t.stroke.regular).fill(line),
+                        ])
+                        .align(Align::Stretch),
+                        &surf,
+                    );
+                    if has_ring {
+                        let overlay = plane::apply_ring(
+                            block(Len::Pct(100.0), Len::Pct(100.0)).pass_through(),
+                            t,
+                            Ring::Inset,
+                        );
+                        stack([inner.anchor_xy(Align::Stretch, Align::Stretch), overlay])
+                    } else {
+                        inner
+                    }
+                } else {
+                    plane::apply(
+                        row([ink_text(t, s, Type::Caption, Face::Head, ink)])
+                            .center()
+                            .pad((t.space.s, t.space.xxs)),
+                        &surf,
+                    )
+                };
+                if seg.fill {
+                    cell = cell.grow(1.0).basis(0.0);
+                }
+                cell.a11y(
+                    A11y::new(s, if seg.tabs { "tab" } else { "radio" }).value(if lit {
+                        "selected"
+                    } else {
+                        ""
+                    }),
+                )
+                .focusable()
+                .id(part_id(seg.base_id, i))
+            });
+    let strip = if seg.tabs {
+        row(cells).gap(t.space.xs).align(Align::Stretch)
+    } else {
+        plane::apply(
+            row(cells)
+                .gap(t.space.xxs)
+                .pad(t.space.xxs)
+                .align(Align::Stretch),
+            &res.strip,
+        )
+    };
+    let strip = if seg.fill { strip.w(Len::Fill) } else { strip };
+    strip.id(seg.base_id)
+}
+
+impl IntoEl for Segmented<'_, '_> {
     fn into_el(self) -> El {
+        let res = resolve_segmented(&self);
         if self.a11y {
-            return build_segmented(self);
+            return build_segmented(self, res);
         }
         let t = self.t;
-        let (bc, fc) = (t.chrome.button, t.chrome.field);
-        let slot = CanvasKey::new(0x4d53_6567).str(&self.id).finish();
-        let mut k = CanvasKey::new(0x4d53_6567)
-            .str(&self.id)
-            .u64(t.family() as u64)
-            .bool(t.chrome.gradient_accent)
-            .color(t.tone(Tone::Well))
+        let slot = CanvasKey::new(0x4d53_6567).of(&self.base_id).finish();
+        let mut k = plane::key(CanvasKey::new(0x4d53_6567), &res.strip)
+            .u64(slot)
             .u64(self.selected as u64)
             .bool(self.tabs)
             .bool(self.fill)
-            .color(t.tone(self.idle.0))
-            .color(t.tone(self.idle.1))
-            .color(t.tone(Tone::Accent))
-            .color(t.tone(Tone::Raised))
-            .color(t.tone(Tone::Ink))
-            .opt_color(fc.border.map(|b| t.tone(b)))
-            .f32(fc.border_width)
             .f32(t.text.caption)
             .font(t.fonts.get(Face::Head))
             .f32(t.space.s)
             .f32(t.space.xxs)
-            .f32(bc.radius)
-            .f32(fc.radius)
+            .f32(t.stroke.regular)
             .u64(self.options.len() as u64);
         if self.tabs {
-            k = k
-                .f32(t.stroke.hairline)
-                .f32(t.stroke.regular)
-                .f32(t.space.xs);
-        } else {
-            k = k.color(t.tone(Tone::OnAccent)).f32(t.stroke.regular);
+            k = k.color(t.tone(Tone::Accent)).f32(t.space.xs);
         }
-        for s in &self.options {
-            k = k.str(s);
+        for (&s, (surf, ink)) in self.options.iter().zip(&res.cells) {
+            k = plane::key(k.str(s), surf).color(*ink);
         }
-        k = k.u64(self.hovers.len() as u64);
-        for &h in &self.hovers {
-            k = k.f32(h);
-        }
-        k = match self.focused {
-            Some(i) => k
-                .u64(1 + i as u64)
-                .color(t.tone(t.chrome.focus_ring))
-                .f32(t.chrome.focus_width),
-            None => k.u64(0),
-        };
         self.memo
-            .memo(slot, k.finish(), move || build_segmented(self))
+            .memo(slot, k.finish(), move || build_segmented(self, res))
     }
 }
