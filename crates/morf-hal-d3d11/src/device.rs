@@ -1724,32 +1724,32 @@ impl D3d11Device {
             if bloom || full_present {
                 self.ages.invalidate();
             }
-            let area = self.ages.present(
+            let frame_rects: Option<&[[u32; 4]]> = if full_present {
+                None
+            } else if damage.is_some() && damage_tiles_len > 0 {
+                Some(&self.damage_tiles[..damage_tiles_len])
+            } else {
+                damage.as_ref().map(core::slice::from_ref)
+            };
+            let present_dmg = self.ages.present_rects(
                 if self.swapchain.is_some() {
                     swap_present_idx
                 } else {
                     0
                 },
-                if full_present { None } else { damage },
+                frame_rects,
             );
+            let area = present_dmg.bbox(viewport);
             let mut copy_tiles_buf = [[0u32; 4]; 16];
-            // Partial tile copy is safe only on single-buffered offscreen (`post.output`), never on
-            // multi-buffered swapchains or first-present backbuffers where `PresentAges` tracks one bbox.
-            let copy_tiles_n = if !bloom
-                && !full_present
-                && damage == Some(area)
-                && damage_tiles_len > 0
-                && self.swapchain.is_none()
-                && self.post.presented
-            {
-                clamp_damage_tiles(
-                    &self.damage_tiles[..damage_tiles_len],
-                    viewport,
-                    &mut copy_tiles_buf,
-                )
-            } else {
-                0
-            };
+            let copy_tiles_n =
+                if !bloom && !full_present && (self.swapchain.is_some() || self.post.presented) {
+                    let rects = present_dmg.rects();
+                    let count = rects.len().min(copy_tiles_buf.len());
+                    copy_tiles_buf[..count].copy_from_slice(&rects[..count]);
+                    count
+                } else {
+                    0
+                };
             let fallback = [if area[2] > 0 && area[3] > 0 {
                 area
             } else {

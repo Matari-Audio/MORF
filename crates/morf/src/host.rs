@@ -529,9 +529,9 @@ impl<V: View> Driver<V> {
                 down: self.ui.last_buttons(),
                 ..crate::PointerInput::default()
             });
-            let mut root = self.last_root.take().expect("checked is_some");
+            let root = self.last_root.as_mut().expect("checked is_some");
             self.ui.begin_frame(input, layout_size, dt);
-            self.ui.finish_layout_and_paint_retained(&mut root, true);
+            self.ui.finish_layout_and_paint_retained(root, true);
             if logical.w < layout_size.w || logical.h < layout_size.h {
                 self.ui.clip_scene_to(crate::Rect {
                     x: 0.0,
@@ -540,7 +540,6 @@ impl<V: View> Driver<V> {
                     h: logical.h,
                 });
             }
-            self.last_root = Some(root);
             hover_shifted = self.ui.hover_changed_at_last_pointer();
             self.view.after_frame(&mut self.ui);
         } else {

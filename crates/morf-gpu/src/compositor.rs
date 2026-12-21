@@ -1302,6 +1302,7 @@ pub struct TileGrid {
     bits: Vec<u64>,
     /// Per-tile local tight dirty bbox `[lx0, ly0, lx1, ly1]` (in `[0..=TILE_SIZE]`) when `cols * rows <= MAX_TIGHT_TILES`.
     tight: Vec<[u8; 4]>,
+    tight_valid: bool,
     dilate_scratch: Vec<u64>,
 }
 
@@ -1313,14 +1314,18 @@ impl PartialEq for TileGrid {
             return false;
         }
         if self.tight.len() != other.tight.len() { return false; }
-        if !self.tight.is_empty() {
-            let cols = self.cols as usize;
+        if self.tight_valid || other.tight_valid {
+            let (cols, ts) = (self.cols as usize, Self::TILE_SIZE);
             for ty in 0..self.rows as usize {
                 let row = &self.bits[ty * self.row_words..(ty + 1) * self.row_words];
+                let th = self.height.saturating_sub((ty as u32).saturating_mul(ts)).min(ts) as u8;
                 for (wi, &(mut w)) in row.iter().enumerate() {
                     while w != 0 {
                         let tx = (wi << 6) + w.trailing_zeros() as usize;
-                        if self.tight[ty * cols + tx] != other.tight[ty * cols + tx] { return false; }
+                        let tw = self.width.saturating_sub((tx as u32).saturating_mul(ts)).min(ts) as u8;
+                        let a = if self.tight_valid { self.tight[ty * cols + tx] } else { [0, 0, tw, th] };
+                        let b = if other.tight_valid { other.tight[ty * cols + tx] } else { [0, 0, tw, th] };
+                        if a != b { return false; }
                         w &= w - 1;
                     }
                 }
@@ -1336,7 +1341,7 @@ impl TileGrid {
     const MAX_TIGHT_TILES: usize = 65_536;
 
     pub fn new(width: u32, height: u32) -> Self {
-        let mut g = Self { width: 0, height: 0, cols: 0, rows: 0, row_words: 0, bits: Vec::new(), tight: Vec::new(), dilate_scratch: Vec::new() };
+        let mut g = Self { width: 0, height: 0, cols: 0, rows: 0, row_words: 0, bits: Vec::new(), tight: Vec::new(), tight_valid: false, dilate_scratch: Vec::new() };
         g.resize(width, height);
         g
     }
@@ -1353,17 +1358,22 @@ impl TileGrid {
         let total = (cols as usize).saturating_mul(rows as usize);
         if total <= Self::MAX_TIGHT_TILES {
             self.tight.resize(total, [0; 4]);
+            self.tight_valid = total > 0;
         } else {
             self.tight.clear();
+            self.tight_valid = false;
         }
     }
 
-    #[inline] pub fn clear(&mut self) { self.bits.fill(0); }
+    #[inline] pub fn clear(&mut self) { self.bits.fill(0); self.tight_valid = !self.tight.is_empty(); }
     #[inline] pub fn is_empty(&self) -> bool { self.bits.iter().all(|&w| w == 0) }
+    #[inline] pub const fn cols(&self) -> u32 { self.cols }
+    #[inline] pub const fn rows(&self) -> u32 { self.rows }
+    #[inline] pub fn dirty_tile_count(&self) -> u32 { self.bits.iter().map(|w| w.count_ones()).sum() }
 
     pub fn dirty_ratio(&self) -> f32 {
         let total = (self.cols as usize).saturating_mul(self.rows as usize);
-        if total == 0 { 0.0 } else { self.bits.iter().map(|w| w.count_ones()).sum::<u32>() as f32 / total as f32 }
+        if total == 0 { 0.0 } else { self.dirty_tile_count() as f32 / total as f32 }
     }
 
     #[inline] fn tile_bounds(&self, rect: [u32; 4]) -> Option<(usize, usize, usize, usize)> {
@@ -1378,7 +1388,7 @@ impl TileGrid {
 
     #[inline] fn set_tile_span(row: &mut [u64], tx0: usize, tx1: usize) {
         let (w0, w1, lo, hi) = Self::span_masks(tx0, tx1);
-        if w0 == w1 { row[w0] |= lo & hi; } else {
+        if row.len() == 1 || w0 == w1 { row[w0] |= lo & hi; } else {
             row[w0] |= lo;
             row[w0 + 1..w1].fill(u64::MAX);
             row[w1] |= hi;
@@ -1387,17 +1397,17 @@ impl TileGrid {
 
     pub fn mark_rect(&mut self, rect: [u32; 4]) {
         let Some((tx0, tx1, ty0, ty1)) = self.tile_bounds(rect) else { return; };
-        if !self.tight.is_empty() {
+        if self.tight_valid {
             let (x0, y0) = (rect[0].min(self.width), rect[1].min(self.height));
             let (x1, y1) = (rect[0].saturating_add(rect[2]).min(self.width), rect[1].saturating_add(rect[3]).min(self.height));
             let (cols, ts) = (self.cols as usize, Self::TILE_SIZE);
-            for ty in ty0..=ty1 {
+            for ty in ty0..(ty1 + 1) {
                 let tile_y0 = (ty as u32) * ts;
                 let ly0 = y0.saturating_sub(tile_y0) as u8;
                 let ly1 = (y1.min(tile_y0.saturating_add(ts)) - tile_y0) as u8;
                 let row_bits = &self.bits[ty * self.row_words..(ty + 1) * self.row_words];
                 let tight_row = &mut self.tight[ty * cols..(ty + 1) * cols];
-                for tx in tx0..=tx1 {
+                for tx in tx0..(tx1 + 1) {
                     let tile_x0 = (tx as u32) * ts;
                     let lx0 = x0.saturating_sub(tile_x0) as u8;
                     let lx1 = (x1.min(tile_x0.saturating_add(ts)) - tile_x0) as u8;
@@ -1410,54 +1420,138 @@ impl TileGrid {
                 }
             }
         }
-        for ty in ty0..=ty1 { Self::set_tile_span(&mut self.bits[ty * self.row_words..(ty + 1) * self.row_words], tx0, tx1); }
+        for ty in ty0..(ty1 + 1) { Self::set_tile_span(&mut self.bits[ty * self.row_words..(ty + 1) * self.row_words], tx0, tx1); }
+    }
+
+    /// Inflates a `[x, y, w, h]` pixel rect by `pad` px on all four sides, clamped to `[0..max_w, 0..max_h]`.
+    #[inline]
+    pub fn inflate_rect(rect: [u32; 4], pad: u32, max_w: u32, max_h: u32) -> [u32; 4] {
+        if rect[2] == 0 || rect[3] == 0 || max_w == 0 || max_h == 0 {
+            return [0; 4];
+        }
+        let (x0, y0) = (rect[0].min(max_w), rect[1].min(max_h));
+        let (x1, y1) = (rect[0].saturating_add(rect[2]).min(max_w), rect[1].saturating_add(rect[3]).min(max_h));
+        if x1 <= x0 || y1 <= y0 {
+            return [0; 4];
+        }
+        let (ix0, iy0) = (x0.saturating_sub(pad), y0.saturating_sub(pad));
+        let (ix1, iy1) = (x1.saturating_add(pad).min(max_w), y1.saturating_add(pad).min(max_h));
+        [ix0, iy0, ix1.saturating_sub(ix0), iy1.saturating_sub(iy0)]
     }
 
     pub fn dilate_for_blur(&mut self, blur_px: u32) {
         if blur_px == 0 || self.is_empty() || self.cols == 0 || self.rows == 0 { return; }
         let (pad, cols, rows, rw) = (blur_px.div_ceil(Self::TILE_SIZE) as usize, self.cols as usize, self.rows as usize, self.row_words);
-        self.dilate_scratch.clear();
-        self.dilate_scratch.resize(self.bits.len(), 0);
-        for ty in 0..rows {
-            let (src_row, dst_row) = (&self.bits[ty * rw..(ty + 1) * rw], &mut self.dilate_scratch[ty * rw..(ty + 1) * rw]);
-            for (wi, &(mut w)) in src_row.iter().enumerate() {
-                while w != 0 {
-                    let tx = (wi << 6) + w.trailing_zeros() as usize;
-                    Self::set_tile_span(dst_row, tx.saturating_sub(pad), (tx + pad).min(cols - 1));
-                    w &= w - 1;
+        if self.dilate_scratch.len() != self.bits.len() {
+            self.dilate_scratch.resize(self.bits.len(), 0);
+        } else {
+            self.dilate_scratch.fill(0);
+        }
+        if rw == 1 {
+            let row_mask = if cols >= 64 { u64::MAX } else { (1u64 << cols) - 1 };
+            for ty in 0..rows {
+                let w = self.bits[ty] & row_mask;
+                if w == 0 { continue; }
+                if pad >= cols.saturating_sub(1) {
+                    self.dilate_scratch[ty] = row_mask;
+                } else {
+                    // Exact branchless horizontal bitmask smearing by `pad` tiles in <= 6 steps.
+                    let (mut acc, mut rem, mut step) = (w, pad, 1usize);
+                    while rem > 0 {
+                        let s = step.min(rem);
+                        acc |= (acc << s) | (acc >> s);
+                        rem -= s;
+                        step <<= 1;
+                    }
+                    self.dilate_scratch[ty] = acc & row_mask;
                 }
             }
-        }
-        self.bits.fill(0);
-        for ty in 0..rows {
-            let dst = &mut self.bits[ty * rw..(ty + 1) * rw];
-            for sy in ty.saturating_sub(pad)..=(ty + pad).min(rows - 1) {
-                for (d, &s) in dst.iter_mut().zip(&self.dilate_scratch[sy * rw..(sy + 1) * rw]) { *d |= s; }
+            if rows == 1 {
+                self.bits[0] = self.dilate_scratch[0];
+            } else {
+                self.bits.fill(0);
+                for ty in 0..rows {
+                    let (sy0, sy1) = (ty.saturating_sub(pad), ty.saturating_add(pad).min(rows - 1));
+                    let mut acc = 0u64;
+                    for &w in &self.dilate_scratch[sy0..=sy1] { acc |= w; }
+                    self.bits[ty] = acc;
+                }
             }
-        }
-        if !self.tight.is_empty() {
-            let ts = Self::TILE_SIZE;
+        } else {
             for ty in 0..rows {
-                let tile_y0 = (ty as u32) * ts;
-                let th = self.height.saturating_sub(tile_y0).min(ts) as u8;
-                let row = &self.bits[ty * rw..(ty + 1) * rw];
-                let tight_row = &mut self.tight[ty * cols..(ty + 1) * cols];
-                for (wi, &(mut w)) in row.iter().enumerate() {
+                let (src_row, dst_row) = (&self.bits[ty * rw..(ty + 1) * rw], &mut self.dilate_scratch[ty * rw..(ty + 1) * rw]);
+                for (wi, &(mut w)) in src_row.iter().enumerate() {
                     while w != 0 {
                         let tx = (wi << 6) + w.trailing_zeros() as usize;
-                        let tw = self.width.saturating_sub((tx as u32) * ts).min(ts) as u8;
-                        tight_row[tx] = [0, 0, tw, th];
+                        if tx < cols {
+                            Self::set_tile_span(dst_row, tx.saturating_sub(pad), tx.saturating_add(pad).min(cols - 1));
+                        }
                         w &= w - 1;
                     }
                 }
             }
+            self.bits.fill(0);
+            for ty in 0..rows {
+                let (sy0, sy1) = (ty.saturating_sub(pad), ty.saturating_add(pad).min(rows - 1));
+                for sy in sy0..(sy1 + 1) {
+                    for wi in 0..rw {
+                        self.bits[ty * rw + wi] |= self.dilate_scratch[sy * rw + wi];
+                    }
+                }
+            }
         }
+        // Dilated tiles cover full tile bounds; disable sub-tile tight tracking until `clear()`.
+        self.tight_valid = false;
+    }
+
+    /// Iteratively propagates dirty tiles to fixed point over `(bounds_px, reach_px)` backdrop-blur regions.
+    ///
+    /// A backdrop blur covering `bounds` samples pixels from `inflate_rect(bounds, reach + 1)`.
+    /// Whenever that sampling window intersects any dirty tile, every tile of `bounds` is marked
+    /// dirty (which may in turn fall inside another blur's sampling halo). Repeats until fixed
+    /// point or `dirty_ratio() >= max_ratio`, returning `true` for partial damage or `false` to
+    /// escalate to full-frame damage.
+    pub fn dilate_blurs_fixed_point(&mut self, blurs: &mut [([u32; 4], u32)], max_ratio: f32) -> bool {
+        if self.is_empty() || self.cols == 0 || self.rows == 0 { return true; }
+        if !max_ratio.is_finite() || max_ratio <= 0.0 { return false; }
+        let total = (self.cols as usize).saturating_mul(self.rows as usize);
+        let limit = if max_ratio >= 1.0 {
+            total.min(u32::MAX as usize) as u32
+        } else {
+            let prod = (total as f32) * max_ratio;
+            let fl = prod as u32;
+            if (fl as f32) < prod { fl.saturating_add(1) } else { fl }
+        };
+        for _ in 0..blurs.len() {
+            if self.dirty_tile_count() >= limit { return false; }
+            let mut any_hit = false;
+            for (bounds, reach) in blurs.iter_mut() {
+                if bounds[2] == 0 || bounds[3] == 0 { continue; }
+                let sample_win = Self::inflate_rect(*bounds, reach.saturating_add(1), self.width, self.height);
+                if self.intersects_rect(sample_win) {
+                    self.mark_rect(*bounds);
+                    bounds[2] = 0;
+                    any_hit = true;
+                }
+            }
+            if !any_hit {
+                return self.dirty_tile_count() < limit;
+            }
+        }
+        self.dirty_tile_count() < limit
     }
 
     pub fn intersects_rect(&self, rect: [u32; 4]) -> bool {
         let Some((tx0, tx1, ty0, ty1)) = self.tile_bounds(rect) else { return false; };
         let (w0, w1, lo, hi) = Self::span_masks(tx0, tx1);
-        (ty0..=ty1).any(|ty| {
+        if self.row_words == 1 {
+            let mask = lo & hi;
+            for &w in &self.bits[ty0..=ty1] {
+                if (w & mask) != 0 { return true; }
+            }
+            return false;
+        }
+        (ty0..(ty1 + 1)).any(|ty| {
             let row = &self.bits[ty * self.row_words..(ty + 1) * self.row_words];
             if w0 == w1 { (row[w0] & lo & hi) != 0 } else { (row[w0] & lo) != 0 || (row[w1] & hi) != 0 || row[w0 + 1..w1].iter().any(|&w| w != 0) }
         })
@@ -1491,7 +1585,7 @@ impl TileGrid {
         {
             return false;
         }
-        let (ts, cols, has_tight) = (Self::TILE_SIZE, self.cols as usize, !self.tight.is_empty());
+        let (ts, cols, has_tight) = (Self::TILE_SIZE, self.cols as usize, self.tight_valid);
         for span in self.iter_dirty_spans() {
             let px_rect = if has_tight {
                 let ty = (span[1] / ts) as usize;
@@ -1709,5 +1803,132 @@ mod tests {
             crate::pool::parallel_chunks_mut(&mut after, 8, |_, s| s.fill(7));
             assert!(after.iter().all(|&v| v == 7), "pool must remain healthy after panic");
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::TileGrid;
+
+    /// Proves that `TileGrid::dilate_for_blur(blur_px)` marks EVERY tile `(tx, ty)` within
+    /// `ceil(blur_px / TILE_SIZE)` tiles of any initially dirty tile `(sx, sy)` as dirty,
+    /// preserves all previously dirty tiles, and never panics or overflows.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_dilate_for_blur_covers_radius() {
+        let mut grid = TileGrid::new(125, 120);
+
+        let rx: u32 = kani::any();
+        let ry: u32 = kani::any();
+        let rw: u32 = kani::any();
+        let rh: u32 = kani::any();
+        grid.mark_rect([rx, ry, rw, rh]);
+
+        let sx: usize = kani::any();
+        let sy: usize = kani::any();
+        let tx: usize = kani::any();
+        let ty: usize = kani::any();
+        kani::assume(sx < 2 && sy < 2 && tx < 2 && ty < 2);
+
+        let was_dirty = grid.is_tile_dirty(sx as u32, sy as u32);
+        let blur_px: u32 = kani::any();
+        let pad = blur_px.div_ceil(TileGrid::TILE_SIZE) as usize;
+
+        grid.dilate_for_blur(blur_px);
+
+        if was_dirty {
+            assert!(grid.is_tile_dirty(sx as u32, sy as u32));
+            if sx.abs_diff(tx) <= pad && sy.abs_diff(ty) <= pad {
+                assert!(grid.is_tile_dirty(tx as u32, ty as u32));
+            }
+        }
+    }
+
+    /// Proves iterative fixed-point blur halo propagation across chained blurs: whenever partial
+    /// damage is returned (`true`), `dirty_ratio < 0.75`, every initially dirty tile stays dirty,
+    /// and for EVERY blur `(b, r)` whose sampling halo `inflate_rect(b, r + 1)` intersects ANY
+    /// dirty tile in the final dirty set, EVERY tile of `b` itself is guaranteed dirty.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_dilate_blurs_fixed_point_chained_soundness() {
+        let (w, h) = (125u32, 120u32); // 2x2 non-multiple-of-64 grid (total = 4 tiles, 75% limit = 3)
+        let mut grid = TileGrid::new(w, h);
+        // Arbitrary initial dirty-tile subset (covers all 2^4 bitmasks across both X and Y).
+        grid.bits[0] = kani::any::<u64>() & 0b11;
+        grid.bits[1] = kani::any::<u64>() & 0b11;
+        grid.tight_valid = false;
+        let init_bits = [grid.bits[0], grid.bits[1]];
+
+        let b1: [u32; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+        let r1: u32 = kani::any();
+        let b2: [u32; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+        let r2: u32 = kani::any();
+
+        let orig = [(b1, r1), (b2, r2)];
+        let mut work = orig;
+        let partial = grid.dilate_blurs_fixed_point(&mut work, 0.75);
+
+        // Monotonicity: initially dirty tiles are never cleared.
+        assert!((grid.bits[0] & init_bits[0]) == init_bits[0]);
+        assert!((grid.bits[1] & init_bits[1]) == init_bits[1]);
+
+        if partial {
+            assert!(grid.dirty_tile_count() < 3);
+            let tx: usize = kani::any();
+            let ty: usize = kani::any();
+            kani::assume(tx < 2 && ty < 2);
+
+            for &(b, r) in &orig {
+                let halo = TileGrid::inflate_rect(b, r.saturating_add(1), w, h);
+                if grid.intersects_rect(halo) {
+                    let x0 = b[0].min(w);
+                    let y0 = b[1].min(h);
+                    let x1 = b[0].saturating_add(b[2]).min(w);
+                    let y1 = b[1].saturating_add(b[3]).min(h);
+                    if x0 < x1 && y0 < y1 {
+                        let bx0 = (x0 / TileGrid::TILE_SIZE) as usize;
+                        let bx1 = ((x1 - 1) / TileGrid::TILE_SIZE) as usize;
+                        let by0 = (y0 / TileGrid::TILE_SIZE) as usize;
+                        let by1 = ((y1 - 1) / TileGrid::TILE_SIZE) as usize;
+                        if (bx0..=bx1).contains(&tx) && (by0..=by1).contains(&ty) {
+                            assert!(grid.is_tile_dirty(tx as u32, ty as u32));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Proves `dilate_for_blur` and `dilate_blurs_fixed_point` never panic or overflow on zero
+    /// dimensions `(0, 0)` / `(0, 64)` with arbitrary `u32::MAX` radii/rects.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_dilate_for_blur_hostile_zero_never_panic() {
+        let r: [u32; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+        let blur_px: u32 = kani::any();
+        let b: [u32; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+        let br: u32 = kani::any();
+        let mut g0 = TileGrid::new(0, 0);
+        g0.mark_rect(r);
+        g0.dilate_for_blur(blur_px);
+        let mut blurs0 = [(b, br)];
+        assert!(g0.dilate_blurs_fixed_point(&mut blurs0, 0.75));
+        let mut g1 = TileGrid::new(0, 64);
+        g1.mark_rect(r);
+        g1.dilate_for_blur(blur_px);
+        let mut blurs1 = [(b, br)];
+        assert!(g1.dilate_blurs_fixed_point(&mut blurs1, 0.75));
+    }
+
+    /// Proves `dilate_for_blur` never panics or overflows on non-multiple boundary dimensions
+    /// `(63, 65)` with arbitrary `u32::MAX` radii and hostile rects.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_dilate_for_blur_hostile_partial_tile_never_panic() {
+        let r: [u32; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+        let blur_px: u32 = kani::any();
+        let mut grid = TileGrid::new(63, 65);
+        grid.mark_rect(r);
+        grid.dilate_for_blur(blur_px);
     }
 }

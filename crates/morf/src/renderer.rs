@@ -142,11 +142,13 @@ pub struct KeyedSpan {
 }
 
 /// `len` balanced non-overlay commands from `start` in [`ResolvedScene::commands`] whose ink lies in `bounds` (logical px).
+/// `hash` is a non-zero structural content+bounds hash of `commands[start..start + len]`, or `0` when unhashed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GroupSpan {
     pub start: usize,
     pub len: usize,
     pub bounds: Rect,
+    pub hash: u64,
 }
 
 impl KeyedSpan {
@@ -247,6 +249,8 @@ pub struct SoftwareRenderer {
     shader_overrides: Vec<(u64, crate::ShaderCpuOverride)>,
     /// Optional HDR present + Dual-Kawase bloom config matching GPU `PresentConfig` / `post.frag`.
     hdr_present: Option<morf_gpu::HdrPresentConfig>,
+    /// Number of inner commands skipped via whole-`GroupSpan` culling during the last CPU partial render.
+    last_skipped_group_cmds: usize,
 }
 
 impl SoftwareRenderer {
@@ -271,6 +275,7 @@ impl SoftwareRenderer {
             pixels_stale: false,
             shader_overrides: Vec::new(),
             hdr_present: None,
+            last_skipped_group_cmds: 0,
         }
     }
     /// Configures HDR present (exposure, C1 soft roll-off above 0.95, and 3-level Dual-Kawase bloom)
@@ -355,6 +360,18 @@ impl SoftwareRenderer {
     pub const fn copied_records(&self) -> usize {
         self.diff.copied
     }
+    /// How many [`GroupSpan`] subtrees matched verbatim in [`DiffScratch::record`] on the last frame.
+    #[inline]
+    #[must_use]
+    pub const fn skipped_group_spans(&self) -> usize {
+        self.diff.skipped_group_spans
+    }
+    /// How many inner commands were skipped via whole-[`GroupSpan`] culling during the last CPU partial render.
+    #[inline]
+    #[must_use]
+    pub const fn skipped_group_cmds(&self) -> usize {
+        self.last_skipped_group_cmds
+    }
     /// The linear framebuffer is allocated by the first CPU render at a size, so GPU-presented editors never hold it.
     /// Drops the pixels for a `w` x `h` frame. The diff baseline stays, so [`Self::prepare_scaled`] damages only what
     /// changed plus the newly exposed edge; [`Self::render_scene_scaled`] repaints its new framebuffer in full.
@@ -416,7 +433,9 @@ impl SoftwareRenderer {
     /// Extracts at most 16 pairwise-disjoint tight pixel damage rects into `diff.spans` and
     /// [`Self::last_damage_rects`] directly from `TileGrid`, returning `false` when dirty area exceeds
     /// the partial-repaint threshold (75% for direct `<= 16` spans, 55% when coalescing `> 16` spans).
-    fn damage_spans(&mut self, _w: u32, _h: u32) -> bool {
+    /// Also ensures no active `BackdropBlur`/`BackdropEffect` sampling window is split across multiple
+    /// disjoint spans (which would cause partial-window blur/ghosting artifacts).
+    fn damage_spans(&mut self, w: u32, h: u32) -> bool {
         const MAX_DAMAGE_RECTS: usize = 16;
         const DIRECT_AREA_LIMIT: f32 = 0.75;
         const COALESCE_AREA_LIMIT: f32 = 0.55;
@@ -429,6 +448,120 @@ impl SoftwareRenderer {
         ) {
             return false;
         }
+        if !self.diff.spans.is_empty() && w > 0 && h > 0 {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for c in &self.diff.curr {
+                    let RecKind::Blur(reach) = c.kind else {
+                        continue;
+                    };
+                    if reach == u32::MAX {
+                        self.diff.spans.clear();
+                        return false;
+                    }
+                    let Some(b) = c.bounds else {
+                        self.diff.spans.clear();
+                        return false;
+                    };
+                    let bpx = to_px_rect(b, w, h);
+                    if bpx[2] == 0 || bpx[3] == 0 {
+                        continue;
+                    }
+                    let bx1 = bpx[0].saturating_add(bpx[2]);
+                    let by1 = bpx[1].saturating_add(bpx[3]);
+                    // Blur sampling reads `window = inflate(bpx, reach + 1)`; every dirty span
+                    // intersecting `window` must be painted in the same replay pass as `bpx`.
+                    let win = TileGrid::inflate_rect(bpx, reach.saturating_add(1), w, h);
+                    let (wx0, wy0, wx1, wy1) = (
+                        win[0],
+                        win[1],
+                        win[0].saturating_add(win[2]),
+                        win[1].saturating_add(win[3]),
+                    );
+                    let mut hit_count = 0usize;
+                    let mut single_contains_blur = false;
+                    for &sp in &self.diff.spans {
+                        let sx1 = sp[0].saturating_add(sp[2]);
+                        let sy1 = sp[1].saturating_add(sp[3]);
+                        if sp[0] < wx1 && wx0 < sx1 && sp[1] < wy1 && wy0 < sy1 {
+                            hit_count += 1;
+                            if sp[0] <= bpx[0] && sp[1] <= bpx[1] && sx1 >= bx1 && sy1 >= by1 {
+                                single_contains_blur = true;
+                            }
+                        }
+                    }
+                    if hit_count > 0 && !(hit_count == 1 && single_contains_blur) {
+                        // First union `bpx` with every span intersecting the sampling halo `win`.
+                        let mut merged = [bpx[0], bpx[1], bx1, by1];
+                        let mut i = 0usize;
+                        while i < self.diff.spans.len() {
+                            let sp = self.diff.spans[i];
+                            let sx1 = sp[0].saturating_add(sp[2]);
+                            let sy1 = sp[1].saturating_add(sp[3]);
+                            if sp[0] < wx1 && wx0 < sx1 && sp[1] < wy1 && wy0 < sy1 {
+                                merged = [
+                                    merged[0].min(sp[0]),
+                                    merged[1].min(sp[1]),
+                                    merged[2].max(sx1),
+                                    merged[3].max(sy1),
+                                ];
+                                self.diff.spans.swap_remove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        // Then absorb any remaining span overlapping `merged` so spans stay pairwise disjoint.
+                        let mut absorbed = true;
+                        while absorbed {
+                            absorbed = false;
+                            let mut j = 0usize;
+                            while j < self.diff.spans.len() {
+                                let sp = self.diff.spans[j];
+                                let sx1 = sp[0].saturating_add(sp[2]);
+                                let sy1 = sp[1].saturating_add(sp[3]);
+                                if sp[0] < merged[2]
+                                    && merged[0] < sx1
+                                    && sp[1] < merged[3]
+                                    && merged[1] < sy1
+                                {
+                                    merged = [
+                                        merged[0].min(sp[0]),
+                                        merged[1].min(sp[1]),
+                                        merged[2].max(sx1),
+                                        merged[3].max(sy1),
+                                    ];
+                                    self.diff.spans.swap_remove(j);
+                                    absorbed = true;
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                        }
+                        self.diff.spans.push([
+                            merged[0],
+                            merged[1],
+                            merged[2] - merged[0],
+                            merged[3] - merged[1],
+                        ]);
+                        changed = true;
+                    }
+                }
+            }
+            let total_area: u64 = self
+                .diff
+                .spans
+                .iter()
+                .map(|r| u64::from(r[2]) * u64::from(r[3]))
+                .sum();
+            let vp_area = u64::from(w) * u64::from(h);
+            if self.diff.spans.len() > MAX_DAMAGE_RECTS
+                || (total_area as f64) > (vp_area as f64) * f64::from(DIRECT_AREA_LIMIT)
+            {
+                self.diff.spans.clear();
+                return false;
+            }
+        }
         self.last_damage_rects
             .extend(self.diff.spans.iter().copied().map(px_to_rect));
         true
@@ -437,7 +570,7 @@ impl SoftwareRenderer {
     fn replay_cleared(&mut self, cmds: &[PaintCmd], s: f32, vp: Rect, clear_lin: LinearRgba) {
         let (start, fill) = find_opaque_cover(cmds, s, vp).unwrap_or((0, clear_lin));
         self.fb.clear_parallel(fill);
-        self.replay_commands(&cmds[start..], s, None);
+        self.replay_commands(&cmds[start..], &[], start, s, None);
     }
 
     pub fn render_scene_scaled(&mut self, scene: &ResolvedScene, scale: f32, out: &mut Pixmap) {
@@ -480,6 +613,7 @@ impl SoftwareRenderer {
         } else {
             None
         };
+        self.last_skipped_group_cmds = 0;
         if let Some(prefix_len) = tile_dmg
             && self.damage_spans(out.width, out.height)
         {
@@ -523,12 +657,24 @@ impl SoftwareRenderer {
                     && let Some(sfb) = self.static_fb.as_ref()
                 {
                     self.fb.blit_rect_from(sfb, px_rect);
-                    self.replay_commands(&scene.commands[prefix_len..], s, Some(dmg_clip));
+                    self.replay_commands(
+                        &scene.commands[prefix_len..],
+                        &scene.groups,
+                        prefix_len,
+                        s,
+                        Some(dmg_clip),
+                    );
                 } else {
                     let (start, fill) =
                         find_opaque_cover(&scene.commands, s, dmg_r).unwrap_or((0, clear_lin));
                     self.fb.clear_rect_parallel(px_rect, fill);
-                    self.replay_commands(&scene.commands[start..], s, Some(dmg_clip));
+                    self.replay_commands(
+                        &scene.commands[start..],
+                        &scene.groups,
+                        start,
+                        s,
+                        Some(dmg_clip),
+                    );
                 }
                 if self.hdr_present.is_none() {
                     self.fb.write_srgb_rgba8_rect(px_rect, true, &mut out.data);
@@ -559,6 +705,8 @@ impl SoftwareRenderer {
     fn replay_commands(
         &mut self,
         commands: &[PaintCmd],
+        groups: &[GroupSpan],
+        cmd_offset: usize,
         s: f32,
         base_clip: Option<morf_geometry::Rect>,
     ) {
@@ -580,7 +728,41 @@ impl SoftwareRenderer {
                 fb.push_clip_mask(m);
             }
         };
-        for cmd in commands {
+        let mut idx = 0usize;
+        let mut gi = groups.partition_point(|g| g.start < cmd_offset);
+        while idx < commands.len() {
+            let abs_idx = cmd_offset + idx;
+            if let Some(dmg) = base_clip
+                && layer_ops.is_empty()
+            {
+                while gi < groups.len() && (groups[gi].len == 0 || groups[gi].start < abs_idx) {
+                    gi += 1;
+                }
+                let mut skipped_len = 0usize;
+                while gi < groups.len() && groups[gi].start == abs_idx {
+                    let g = groups[gi];
+                    if g.len > 0 && idx + g.len <= commands.len() {
+                        let gb = Rect {
+                            x: g.bounds.x * s - 2.0,
+                            y: g.bounds.y * s - 2.0,
+                            w: g.bounds.w * s + 4.0,
+                            h: g.bounds.h * s + 4.0,
+                        };
+                        if !rects_overlap(gb, to_core(dmg)) {
+                            skipped_len = g.len;
+                            break;
+                        }
+                    }
+                    gi += 1;
+                }
+                if skipped_len > 0 {
+                    idx += skipped_len;
+                    self.last_skipped_group_cmds += skipped_len;
+                    continue;
+                }
+            }
+            let cmd = &commands[idx];
+            idx += 1;
             let eff_base = layer_ops.last().and_then(|(_, lr)| *lr).or(base_clip);
             let clip = clip_stack.last().map(|c| c.0).or(eff_base);
             if let Some(dmg) = base_clip
@@ -1608,7 +1790,53 @@ fn invoke_hot_shader(input: &crate::ShaderInput<'_>, params: &[f32]) -> [f32; 4]
         .unwrap_or([0.0; 4])
 }
 
-fn hash_cmd(cmd: &PaintCmd) -> u64 {
+/// Computes a non-zero hierarchical structural content+bounds hash for `cmds[start..start + len]`,
+/// reusing any already-hashed nested [`GroupSpan`]s in `groups[first_child_group..]` in O(1) so
+/// every command across the scene is hashed at most once.
+pub(crate) fn hash_group_span(
+    cmds: &[PaintCmd],
+    groups: &[GroupSpan],
+    first_child_group: usize,
+    start: usize,
+    len: usize,
+    bounds: Rect,
+) -> u64 {
+    let mut hsh = Mix64::new();
+    hsh.u64(len as u64);
+    hsh.rect(bounds);
+    let end = start.saturating_add(len).min(cmds.len());
+    let mut i = start;
+    let mut gi = first_child_group;
+    while i < end {
+        while gi < groups.len()
+            && (groups[gi].len == 0 || groups[gi].hash == 0 || groups[gi].start < i)
+        {
+            gi += 1;
+        }
+        if let Some(g) = groups.get(gi)
+            && g.start == i
+            && g.start.saturating_add(g.len) <= end
+        {
+            hsh.u32(1);
+            hsh.u64(g.len as u64);
+            hsh.u64(g.hash);
+            let g_end = g.start + g.len;
+            i = g_end;
+            gi += 1;
+            while gi < groups.len() && groups[gi].start < g_end {
+                gi += 1;
+            }
+        } else {
+            hsh.u32(0);
+            hsh.u64(hash_cmd(&cmds[i]));
+            i += 1;
+        }
+    }
+    let h = hsh.finish();
+    if h == 0 { 1 } else { h }
+}
+
+pub(crate) fn hash_cmd(cmd: &PaintCmd) -> u64 {
     let mut hsh = Mix64::new();
     match cmd {
         PaintCmd::Quad {
@@ -2116,7 +2344,8 @@ struct CmdRec {
 enum RecKind {
     Other,
     Text,
-    Blur,
+    /// `BackdropBlur`/`BackdropEffect` with device-px reach (`u32::MAX` = non-finite -> escalate to full).
+    Blur(u32),
     Push(Rect),
     Pop,
     PushLayer(Rect),
@@ -2147,6 +2376,25 @@ struct DrawnSpan {
     balanced: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CachedGroup {
+    start: usize,
+    len: usize,
+    bounds_bits: [u32; 4],
+    hash: u64,
+    balanced: bool,
+}
+
+#[inline]
+fn group_bounds_bits(r: Rect) -> [u32; 4] {
+    [
+        crate::dsl::f32_bits(r.x),
+        crate::dsl::f32_bits(r.y),
+        crate::dsl::f32_bits(r.w),
+        crate::dsl::f32_bits(r.h),
+    ]
+}
+
 /// The tile diff's state: last and current frame records and reused output buffers (no per-frame allocation).
 #[derive(Debug, Default)]
 struct DiffScratch {
@@ -2157,6 +2405,13 @@ struct DiffScratch {
     /// Each keyed drawing's first record, count, and clip/layer balance in `prev` / `curr`, plus scale.
     prev_drawn: Drawn,
     curr_drawn: Drawn,
+    /// Previous and current frames' hashed [`GroupSpan`]s for zero-rehash reuse and group-aligned diffing.
+    prev_groups: Vec<CachedGroup>,
+    curr_groups: Vec<CachedGroup>,
+    prev_group_map: crate::dsl::FastMap<u64, usize>,
+    curr_group_anchors: crate::dsl::FastMap<u64, usize>,
+    /// Reusable scratch list of `(bounds_px, reach_px)` blur regions for fixed-point tile dilation.
+    blur_scratch: Vec<([u32; 4], u32)>,
     /// Per-drawing local hash and bounds cache for `PaintCmd::Draws` (survives moves and temporary hiding).
     drawn: crate::dsl::FastMap<u64, CachedDrawn>,
     /// This record's reused spans: first index in `curr`, count, and where the records come from.
@@ -2168,6 +2423,7 @@ struct DiffScratch {
     unchanged_spans: Vec<(usize, usize)>,
     frame: u64,
     copied: usize,
+    skipped_group_spans: usize,
     #[cfg(test)]
     skipped_records: usize,
     prev_meta: Option<(u64, u32, u32, u32, [u32; 4])>,
@@ -2303,7 +2559,24 @@ fn cmd_rec(c: &PaintCmd, s: f32) -> CmdRec {
         bounds,
         kind: match c {
             PaintCmd::Text { .. } => RecKind::Text,
-            PaintCmd::BackdropBlur { .. } | PaintCmd::BackdropEffect { .. } => RecKind::Blur,
+            PaintCmd::BackdropBlur { blur_px, .. } => {
+                let r = morf_gpu::blur_reach_px(*blur_px * s);
+                let reach = if r.is_finite() && r >= 0.0 {
+                    r.ceil().min(u32::MAX as f32) as u32
+                } else {
+                    u32::MAX
+                };
+                RecKind::Blur(reach)
+            }
+            PaintCmd::BackdropEffect { effects, .. } => {
+                let r = effects.reach_px(s);
+                let reach = if r.is_finite() && r >= 0.0 {
+                    r.ceil().min(u32::MAX as f32) as u32
+                } else {
+                    u32::MAX
+                };
+                RecKind::Blur(reach)
+            }
             PaintCmd::PopClip => RecKind::Pop,
             PaintCmd::PushClip(r) => RecKind::Push(Rect {
                 x: r.x * s,
@@ -2370,11 +2643,15 @@ impl DiffScratch {
             curr,
             prev_drawn,
             curr_drawn,
+            prev_groups,
+            curr_groups,
+            prev_group_map,
             drawn,
             copies,
             pending_balance,
             unchanged_spans,
             copied,
+            skipped_group_spans,
             prev_meta,
             curr_meta,
             same_as_prev,
@@ -2383,10 +2660,12 @@ impl DiffScratch {
         *same_as_prev = false;
         curr_drawn.scale = sb;
         curr_drawn.at.clear();
+        curr_groups.clear();
         copies.clear();
         pending_balance.clear();
         unchanged_spans.clear();
         *copied = 0;
+        *skipped_group_spans = 0;
         for k in &scene.keyed {
             if k.start
                 .checked_add(k.len)
@@ -2460,6 +2739,60 @@ impl DiffScratch {
                 pending_balance.push((k.drawing, k.start, k.len));
             }
         }
+        // Match structural `GroupSpan`s against previous frame's stack-balanced groups to skip
+        // per-command `hash_cmd` + `cmd_bounds` even for unmemoized subtrees.
+        if prev_drawn.scale == sb && !prev_groups.is_empty() {
+            let mut matched_until = 0usize;
+            for g in &scene.groups {
+                if g.len < 4
+                    || g.hash == 0
+                    || g.start < matched_until
+                    || g.start
+                        .checked_add(g.len)
+                        .is_none_or(|end| end > cmds.len())
+                {
+                    continue;
+                }
+                let gb = group_bounds_bits(g.bounds);
+                let matched_prev = match prev_group_map.get(&g.hash).copied() {
+                    Some(idx) if idx != usize::MAX => {
+                        let pg = prev_groups[idx];
+                        (pg.len == g.len
+                            && pg.bounds_bits == gb
+                            && pg.balanced
+                            && pg.start + pg.len <= prev.len())
+                        .then_some(pg.start)
+                    }
+                    Some(_) => {
+                        let idx = prev_groups.partition_point(|pg| pg.start < g.start);
+                        prev_groups[idx..]
+                            .iter()
+                            .take_while(|pg| pg.start == g.start)
+                            .find(|pg| {
+                                pg.hash == g.hash
+                                    && pg.len == g.len
+                                    && pg.bounds_bits == gb
+                                    && pg.balanced
+                                    && pg.start + pg.len <= prev.len()
+                            })
+                            .map(|pg| pg.start)
+                    }
+                    None => None,
+                };
+                if let Some(from) = matched_prev {
+                    *skipped_group_spans += 1;
+                    copies.push((
+                        g.start,
+                        g.len,
+                        SpanReuse::FromPrev {
+                            from,
+                            balanced: true,
+                        },
+                    ));
+                    matched_until = g.start + g.len;
+                }
+            }
+        }
         if !copies
             .is_sorted_by(|a, b| (a.0, std::cmp::Reverse(a.1)) <= (b.0, std::cmp::Reverse(b.1)))
         {
@@ -2524,6 +2857,23 @@ impl DiffScratch {
                 span.balanced = is_stack_balanced(&curr[start..start + len]);
             }
         }
+        for g in &scene.groups {
+            if g.len >= 4
+                && g.hash != 0
+                && g.start
+                    .checked_add(g.len)
+                    .is_some_and(|end| end <= curr.len())
+            {
+                let balanced = is_stack_balanced(&curr[g.start..g.start + g.len]);
+                curr_groups.push(CachedGroup {
+                    start: g.start,
+                    len: g.len,
+                    bounds_bits: group_bounds_bits(g.bounds),
+                    hash: g.hash,
+                    balanced,
+                });
+            }
+        }
         let hsh = hash_records(curr, s, w, h, clear);
         *curr_meta = Some((hsh, sb, w, h, clear_bits));
         hsh
@@ -2535,15 +2885,56 @@ impl DiffScratch {
         }
         std::mem::swap(&mut self.prev, &mut self.curr);
         std::mem::swap(&mut self.prev_drawn, &mut self.curr_drawn);
+        std::mem::swap(&mut self.prev_groups, &mut self.curr_groups);
+        self.prev_group_map.clear();
+        for (i, g) in self.prev_groups.iter().enumerate() {
+            if g.balanced && g.hash != 0 {
+                self.prev_group_map
+                    .entry(g.hash)
+                    .and_modify(|slot| *slot = usize::MAX)
+                    .or_insert(i);
+            }
+        }
         self.prev_meta = self.curr_meta;
     }
     /// Drops the baseline: the next diff damages everything.
     fn forget(&mut self) {
         self.prev.clear();
         self.prev_drawn.at.clear();
+        self.prev_groups.clear();
+        self.prev_group_map.clear();
         self.unchanged_spans.clear();
         self.prev_meta = None;
         self.same_as_prev = false;
+    }
+
+    /// Dilates dirty tiles iteratively to fixed point over all `BackdropBlur`/`BackdropEffect`
+    /// commands in `curr` and `prev` using [`TileGrid::dilate_blurs_fixed_point`]. Returns `false`
+    /// (escalating to full-frame damage) if any blur has non-finite bounds/reach or dilated dirty
+    /// ratio reaches `0.75`.
+    fn expand_blur_damage(&mut self, grid: &mut TileGrid, vw: u32, vh: u32) -> bool {
+        self.blur_scratch.clear();
+        for c in self.curr.iter().chain(&self.prev) {
+            if let RecKind::Blur(reach) = c.kind {
+                if reach == u32::MAX {
+                    return false;
+                }
+                let Some(b) = c.bounds else {
+                    return false;
+                };
+                if !(b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite()) {
+                    return false;
+                }
+                let px = to_px_rect(b, vw, vh);
+                if px[2] > 0 && px[3] > 0 {
+                    self.blur_scratch.push((px, reach));
+                }
+            }
+        }
+        if self.blur_scratch.is_empty() {
+            return grid.dirty_ratio() < 0.75;
+        }
+        grid.dilate_blurs_fixed_point(&mut self.blur_scratch, 0.75)
     }
 
     /// Marks the tiles `prev` -> `curr` changed; returns the length of the unchanged prefix
@@ -2609,6 +3000,19 @@ impl DiffScratch {
                 .entry(c.hash)
                 .and_modify(|slot| *slot = u32::MAX)
                 .or_insert(ci as u32);
+        }
+        self.curr_group_anchors.clear();
+        for (idx, cg) in self.curr_groups.iter().enumerate() {
+            if cg.balanced
+                && cg.hash != 0
+                && cg.start >= prefix
+                && cg.start.saturating_add(cg.len) <= curr_end
+            {
+                self.curr_group_anchors
+                    .entry(cg.hash)
+                    .and_modify(|slot| *slot = usize::MAX)
+                    .or_insert(idx);
+            }
         }
         self.p_clips.clear();
         self.c_clips.clear();
@@ -2690,7 +3094,36 @@ impl DiffScratch {
             Some(())
         };
         let (mut pi, mut ci) = (0usize, 0usize);
+        let mut pg_cursor = self.prev_groups.partition_point(|g| g.start < prefix);
         while pi < p_slice.len() || ci < c_slice.len() {
+            while pg_cursor < self.prev_groups.len()
+                && self.prev_groups[pg_cursor].start < prefix + pi
+            {
+                pg_cursor += 1;
+            }
+            // O(1) balanced GroupSpan skip when both cursors sit at identical matched groups.
+            if p_clips == c_clips
+                && p_layers == c_layers
+                && let Some(&pg) = self.prev_groups.get(pg_cursor)
+                && pg.balanced
+                && pg.hash != 0
+                && pg.start == prefix + pi
+                && pi + pg.len <= p_slice.len()
+                && let Some(&cg_idx) = self.curr_group_anchors.get(&pg.hash)
+                && cg_idx != usize::MAX
+            {
+                let cg = self.curr_groups[cg_idx];
+                if cg.start == prefix + ci
+                    && cg.len == pg.len
+                    && cg.bounds_bits == pg.bounds_bits
+                    && ci + cg.len <= c_slice.len()
+                {
+                    pi += pg.len;
+                    ci += cg.len;
+                    pg_cursor += 1;
+                    continue;
+                }
+            }
             if pi < p_slice.len()
                 && ci < c_slice.len()
                 && p_slice[pi].hash == c_slice[ci].hash
@@ -2723,6 +3156,44 @@ impl DiffScratch {
                 }
                 p += 1;
             }
+            // Group-aligned anchor synchronization: bridges >256-command insertions/deletions
+            // without linear tail blowup by scanning O(groups) instead of O(commands).
+            const MAX_GROUP_ANCHOR_SCAN: usize = 256;
+            let g_end = self
+                .prev_groups
+                .len()
+                .min(pg_cursor.saturating_add(MAX_GROUP_ANCHOR_SCAN));
+            for pg in &self.prev_groups[pg_cursor..g_end] {
+                if !pg.balanced
+                    || pg.hash == 0
+                    || pg.start < prefix + pi
+                    || pg.start.saturating_add(pg.len) > prev_end
+                {
+                    continue;
+                }
+                let pa = pg.start - prefix;
+                if pa - pi >= best_cost {
+                    break;
+                }
+                if let Some(&cg_idx) = self.curr_group_anchors.get(&pg.hash)
+                    && cg_idx != usize::MAX
+                {
+                    let cg = self.curr_groups[cg_idx];
+                    if cg.len == pg.len
+                        && cg.bounds_bits == pg.bounds_bits
+                        && cg.start >= prefix + ci
+                    {
+                        let ca = cg.start - prefix;
+                        if pa > pi || ca > ci {
+                            let cost = (pa - pi) + (ca - ci);
+                            if cost < best_cost {
+                                best_cost = cost;
+                                best = Some((pa, ca));
+                            }
+                        }
+                    }
+                }
+            }
             if let Some((pa, ca)) = best {
                 while pi < pa {
                     consume_unmatched(&p_slice[pi], p_clips, p_layers, grid)?;
@@ -2751,17 +3222,7 @@ impl DiffScratch {
                 }
             }
         }
-        for c in self.curr.iter().chain(&self.prev) {
-            if c.kind == RecKind::Blur
-                && let Some(b) = c.bounds
-            {
-                let px = to_px_rect(b, vw, vh);
-                if px[2] > 0 && px[3] > 0 && grid.intersects_rect(px) {
-                    return None;
-                }
-            }
-        }
-        (grid.dirty_ratio() < 0.75).then_some(prefix)
+        self.expand_blur_damage(grid, vw, vh).then_some(prefix)
     }
 
     fn tile_damage(&mut self, grid: &mut TileGrid, vw: u32, vh: u32) -> Option<usize> {
@@ -2899,17 +3360,7 @@ impl DiffScratch {
         if shifted || grid.dirty_ratio() >= 0.75 {
             return self.tile_damage_aligned(grid, vw, vh);
         }
-        for c in self.curr.iter().chain(&self.prev) {
-            if c.kind == RecKind::Blur
-                && let Some(b) = c.bounds
-            {
-                let px = to_px_rect(b, vw, vh);
-                if px[2] > 0 && px[3] > 0 && grid.intersects_rect(px) {
-                    return None;
-                }
-            }
-        }
-        Some(safe_prefix)
+        self.expand_blur_damage(grid, vw, vh).then_some(safe_prefix)
     }
 }
 

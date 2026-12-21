@@ -678,85 +678,444 @@ pub struct GpuFrame<'a> {
     pub shaders: &'a [GpuShader<'a>],
 }
 
+/// Maximum pairwise-disjoint damage rects tracked per swapchain image by [`PresentAges`].
+pub const MAX_AGE_RECTS: usize = 16;
+
+/// Accumulated stale damage for a single present image returned by [`PresentAges::present_rects`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "fixed-capacity Copy stack buffer avoids heap allocation on present hot path"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentDamage {
+    /// Image already shows the current frame; zero pixels need redrawing.
+    Empty,
+    /// Whole viewport must be redrawn (`[0, 0, extent[0], extent[1]]`).
+    Full,
+    /// `len` pairwise-disjoint `[x, y, w, h]` pixel rects clamped inside `extent`.
+    Rects {
+        rects: [[u32; 4]; MAX_AGE_RECTS],
+        len: usize,
+    },
+}
+
+impl PresentDamage {
+    /// Returns the slice of disjoint `[x, y, w, h]` damage rects (empty for `Empty` or `Full`).
+    #[must_use]
+    pub fn rects(&self) -> &[[u32; 4]] {
+        match self {
+            Self::Rects { rects, len } => &rects[..(*len).min(MAX_AGE_RECTS)],
+            Self::Empty | Self::Full => &[],
+        }
+    }
+
+    /// Returns the tight `[x, y, w, h]` bounding box of this damage inside `extent` (`[0; 4]` if empty).
+    #[must_use]
+    pub fn bbox(&self, extent: [u32; 2]) -> [u32; 4] {
+        let [w, h] = extent;
+        if w == 0 || h == 0 {
+            return [0; 4];
+        }
+        match self {
+            Self::Empty => [0; 4],
+            Self::Full => [0, 0, w, h],
+            Self::Rects { rects, len } => {
+                let n = (*len).min(MAX_AGE_RECTS);
+                if n == 0 {
+                    return [0; 4];
+                }
+                let [mut x0, mut y0, mut x1, mut y1] = [u32::MAX, u32::MAX, 0u32, 0u32];
+                for &[rx, ry, rw, rh] in &rects[..n] {
+                    if rw == 0 || rh == 0 {
+                        continue;
+                    }
+                    x0 = x0.min(rx);
+                    y0 = y0.min(ry);
+                    x1 = x1.max(rx.saturating_add(rw).min(w));
+                    y1 = y1.max(ry.saturating_add(rh).min(h));
+                }
+                if x1 > x0 && y1 > y0 {
+                    [x0, y0, x1 - x0, y1 - y0]
+                } else {
+                    [0; 4]
+                }
+            }
+        }
+    }
+}
+
+/// Per-image fixed-capacity pairwise-disjoint stale rect set stored as exclusive `[x0, y0, x1, y1]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageStale<const CAP: usize = MAX_AGE_RECTS> {
+    rects: [[u32; 4]; CAP],
+    len: u8,
+    full: bool,
+}
+
+impl<const CAP: usize> ImageStale<CAP> {
+    const EMPTY: Self = Self {
+        rects: [[0; 4]; CAP],
+        len: 0,
+        full: false,
+    };
+    const FULL: Self = Self {
+        rects: [[0; 4]; CAP],
+        len: 0,
+        full: true,
+    };
+
+    #[inline]
+    fn rect_area(r: [u32; 4]) -> u64 {
+        u64::from(r[2].saturating_sub(r[0])) * u64::from(r[3].saturating_sub(r[1]))
+    }
+
+    #[inline]
+    fn rect_overlaps(a: [u32; 4], b: [u32; 4]) -> bool {
+        a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+    }
+
+    #[inline]
+    fn rect_contains(outer: [u32; 4], inner: [u32; 4]) -> bool {
+        outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
+    }
+
+    #[inline]
+    fn rect_union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]
+    }
+
+    #[inline]
+    fn rect_eq_full(r: [u32; 4], extent: [u32; 2]) -> bool {
+        r[0] == 0 && r[1] == 0 && r[2] == extent[0] && r[3] == extent[1]
+    }
+
+    /// Absorbs every stored rect overlapping `cand` into `cand`, preserving pairwise disjointness
+    /// among all remaining stored rects and guaranteeing `cand` is disjoint from them all.
+    fn absorb_overlaps(&mut self, mut cand: [u32; 4]) -> [u32; 4] {
+        // Each merging pass reduces `self.len` by >= 1 (starting from <= CAP), so at most `CAP`
+        // passes can occur, and each inner step either decrements `self.len` or increments `i`.
+        for _ in 0..CAP {
+            if self.len == 0 {
+                break;
+            }
+            let mut merged = false;
+            let mut i = 0usize;
+            for _ in 0..CAP {
+                if i >= self.len as usize {
+                    break;
+                }
+                if Self::rect_overlaps(cand, self.rects[i]) {
+                    cand = Self::rect_union(cand, self.rects[i]);
+                    let last = (self.len as usize) - 1;
+                    self.rects[i] = self.rects[last];
+                    self.len -= 1;
+                    merged = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
+        cand
+    }
+
+    /// Escalates to `Full` if the disjoint area covers at least 75% of the viewport.
+    fn check_area_escalation(&mut self, extent: [u32; 2]) {
+        if self.full || self.len == 0 {
+            return;
+        }
+        let vp_area = u64::from(extent[0]) * u64::from(extent[1]);
+        if vp_area == 0 {
+            *self = Self::EMPTY;
+            return;
+        }
+        let mut total = 0u64;
+        for i in 0..CAP {
+            if i >= self.len as usize {
+                break;
+            }
+            total = total.saturating_add(Self::rect_area(self.rects[i]));
+        }
+        // Exact overflow-free 75% threshold: `4 * total >= 3 * vp_area` iff `total >= vp_area - (vp_area >> 2)`.
+        if total >= vp_area - (vp_area >> 2) {
+            *self = Self::FULL;
+        }
+    }
+
+    /// Selects the pair `(a, b)` with `0 <= a < b <= CAP` among `self.rects[..CAP]` and `cand`
+    /// (index `CAP`) whose bounding-box union adds the least area bloat.
+    fn pick_min_bloat_pair(&self, cand: [u32; 4]) -> (usize, usize) {
+        if CAP <= 1 {
+            return (0, CAP);
+        }
+        let mut best_bloat = u64::MAX;
+        let mut best_pair = (0usize, CAP);
+        let get = |rects: &[[u32; 4]; CAP], idx: usize| -> [u32; 4] {
+            if idx < CAP { rects[idx] } else { cand }
+        };
+        for i in 0..=CAP {
+            let ri = get(&self.rects, i);
+            let ai = Self::rect_area(ri);
+            for j in (i + 1)..=CAP {
+                let rj = get(&self.rects, j);
+                let u = Self::rect_union(ri, rj);
+                let bloat =
+                    Self::rect_area(u).saturating_sub(ai.saturating_add(Self::rect_area(rj)));
+                if bloat < best_bloat {
+                    best_bloat = bloat;
+                    best_pair = (i, j);
+                }
+            }
+        }
+        best_pair
+    }
+
+    /// Merges pair `(a, b)` (`a < b <= CAP`) at capacity (`self.len as usize == CAP`), absorbs any
+    /// resulting overlaps, preserves `len <= CAP` and pairwise disjointness, and escalates to `Full`
+    /// at >= 75% coverage.
+    fn merge_pair_and_insert(&mut self, cand: [u32; 4], (a, b): (usize, usize), extent: [u32; 2]) {
+        let get = |rects: &[[u32; 4]; CAP], idx: usize| -> [u32; 4] {
+            if idx < CAP { rects[idx] } else { cand }
+        };
+        let merged = Self::rect_union(get(&self.rects, a), get(&self.rects, b));
+        if b == CAP {
+            // `a < CAP`: remove `a` (swap with last), then insert `merged` absorbing overlaps.
+            let last = (self.len as usize) - 1;
+            self.rects[a] = self.rects[last];
+            self.len -= 1;
+        } else {
+            // Both `a < b < CAP`: remove `b` then `a`, insert `cand` into the freed slot,
+            // leaving `len == CAP - 1`, then absorb overlaps with `merged`.
+            let last = (self.len as usize) - 1;
+            self.rects[b] = self.rects[last];
+            self.len -= 1;
+            let last2 = (self.len as usize) - 1;
+            self.rects[a] = self.rects[last2];
+            self.rects[last2] = cand;
+        }
+        let final_rect = self.absorb_overlaps(merged);
+        if Self::rect_eq_full(final_rect, extent) {
+            *self = Self::FULL;
+            return;
+        }
+        self.rects[self.len as usize] = final_rect;
+        self.len += 1;
+        self.check_area_escalation(extent);
+    }
+
+    /// Inserts a non-empty clamped exclusive rect `d = [x0, y0, x1, y1]` inside `extent`.
+    fn add_rect(&mut self, d: [u32; 4], extent: [u32; 2]) {
+        if self.full || extent[0] == 0 || extent[1] == 0 || d[2] <= d[0] || d[3] <= d[1] {
+            return;
+        }
+        if Self::rect_eq_full(d, extent) {
+            *self = Self::FULL;
+            return;
+        }
+        for i in 0..CAP {
+            if i >= self.len as usize {
+                break;
+            }
+            if Self::rect_contains(self.rects[i], d) {
+                return;
+            }
+        }
+        let cand = self.absorb_overlaps(d);
+        if Self::rect_eq_full(cand, extent) {
+            *self = Self::FULL;
+            return;
+        }
+        if (self.len as usize) < CAP {
+            self.rects[self.len as usize] = cand;
+            self.len += 1;
+            self.check_area_escalation(extent);
+            return;
+        }
+        let pair = self.pick_min_bloat_pair(cand);
+        self.merge_pair_and_insert(cand, pair, extent);
+    }
+
+    fn clamp_to_extent(&mut self, extent: [u32; 2]) {
+        let [w, h] = extent;
+        if w == 0 || h == 0 {
+            *self = Self::EMPTY;
+            return;
+        }
+        if self.full {
+            return;
+        }
+        let mut write = 0usize;
+        for read in 0..self.len as usize {
+            let r = self.rects[read];
+            let c = [r[0].min(w), r[1].min(h), r[2].min(w), r[3].min(h)];
+            if c[2] > c[0] && c[3] > c[1] {
+                self.rects[write] = c;
+                write += 1;
+            }
+        }
+        self.len = write as u8;
+        self.check_area_escalation(extent);
+    }
+}
+
+impl ImageStale<MAX_AGE_RECTS> {
+    fn into_damage(self, extent: [u32; 2]) -> PresentDamage {
+        if extent[0] == 0 || extent[1] == 0 {
+            return PresentDamage::Empty;
+        }
+        if self.full {
+            return PresentDamage::Full;
+        }
+        if self.len == 0 {
+            return PresentDamage::Empty;
+        }
+        let mut out = [[0u32; 4]; MAX_AGE_RECTS];
+        let n = (self.len as usize).min(MAX_AGE_RECTS);
+        for i in 0..n {
+            let r = self.rects[i];
+            out[i] = [r[0], r[1], r[2] - r[0], r[3] - r[1]];
+        }
+        PresentDamage::Rects { rects: out, len: n }
+    }
+}
+
+/// Generic fixed-capacity multi-rect present-age tracker shared by [`PresentAges`] (`CAP = MAX_AGE_RECTS`).
+#[derive(Debug, Clone, Default)]
+struct PresentAgesInner<const CAP: usize> {
+    extent: [u32; 2],
+    stale: Vec<ImageStale<CAP>>,
+}
+
+impl<const CAP: usize> PresentAgesInner<CAP> {
+    fn reset(&mut self, images: usize, extent: [u32; 2]) {
+        self.extent = extent;
+        self.stale.clear();
+        let init = if extent[0] == 0 || extent[1] == 0 {
+            ImageStale::EMPTY
+        } else {
+            ImageStale::FULL
+        };
+        self.stale.resize(images, init);
+    }
+    fn set_extent(&mut self, extent: [u32; 2]) {
+        let [ow, oh] = self.extent;
+        self.extent = extent;
+        let ([w, h], multi) = (extent, self.stale.len() > 1);
+        for s in &mut self.stale {
+            if multi && (w > ow || h > oh) && w > 0 && h > 0 {
+                *s = ImageStale::FULL;
+            } else {
+                s.clamp_to_extent(extent);
+            }
+        }
+    }
+    fn invalidate(&mut self) {
+        let init = if self.extent[0] == 0 || self.extent[1] == 0 {
+            ImageStale::EMPTY
+        } else {
+            ImageStale::FULL
+        };
+        self.stale.fill(init);
+    }
+    #[inline]
+    const fn len(&self) -> usize {
+        self.stale.len()
+    }
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.stale.is_empty()
+    }
+    #[inline]
+    const fn extent(&self) -> [u32; 2] {
+        self.extent
+    }
+    fn present_stale(&mut self, image: usize, damage: Option<&[[u32; 4]]>) -> ImageStale<CAP> {
+        let [w, h] = self.extent;
+        if w == 0 || h == 0 {
+            if let Some(slot) = self.stale.get_mut(image) {
+                *slot = ImageStale::EMPTY;
+            }
+            return ImageStale::EMPTY;
+        }
+        match damage {
+            None => self.stale.fill(ImageStale::FULL),
+            Some(rects) => {
+                for &[x, y, dw, dh] in rects {
+                    let x0 = x.min(w);
+                    let y0 = y.min(h);
+                    let x1 = x.saturating_add(dw).min(w);
+                    let y1 = y.saturating_add(dh).min(h);
+                    if x1 > x0 && y1 > y0 {
+                        for s in &mut self.stale {
+                            s.add_rect([x0, y0, x1, y1], self.extent);
+                        }
+                    }
+                }
+            }
+        }
+        match self.stale.get_mut(image) {
+            Some(slot) => core::mem::replace(slot, ImageStale::EMPTY),
+            None => ImageStale::FULL,
+        }
+    }
+}
+
 /// Which part of each present image (swapchain images, then the offscreen output) no longer shows the
-/// current frame, so a present pass redraws only that. Rects are `[x, y, w, h]` px; images start fully stale.
+/// current frame, so a present pass redraws only those pairwise-disjoint rects. Rects are `[x, y, w, h]` px;
+/// images start fully stale.
 #[derive(Debug, Clone, Default)]
 pub struct PresentAges {
-    extent: [u32; 2],
-    stale: Vec<[u32; 4]>,
+    inner: PresentAgesInner<MAX_AGE_RECTS>,
 }
 
 impl PresentAges {
     /// `images` present images of `extent`, all fully stale.
     pub fn reset(&mut self, images: usize, extent: [u32; 2]) {
-        self.extent = extent;
-        self.stale.clear();
-        self.stale.resize(images, [0, 0, extent[0], extent[1]]);
+        self.inner.reset(images, extent);
     }
     /// Updates `extent` when an offscreen output keeps its pooled allocation across a resize without discarding pixels.
     pub fn set_extent(&mut self, extent: [u32; 2]) {
-        let [ow, oh] = self.extent;
-        self.extent = extent;
-        // Clamp existing stale rects to the new extent; on multi-buffer swapchains, grow marks exposed edges stale.
-        let ([w, h], multi) = (extent, self.stale.len() > 1);
-        for s in &mut self.stale {
-            if s[2] > s[0] && s[3] > s[1] {
-                *s = [s[0].min(w), s[1].min(h), s[2].min(w), s[3].min(h)];
-            }
-            if multi && (w > ow || h > oh) {
-                *s = [0, 0, w, h];
-            }
-        }
+        self.inner.set_extent(extent);
     }
     /// Marks every image fully stale (a whole-frame effect such as bloom, or new present settings).
     pub fn invalidate(&mut self) {
-        let [w, h] = self.extent;
-        self.stale.fill([0, 0, w, h]);
+        self.inner.invalidate();
     }
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.stale.len()
+        self.inner.len()
     }
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.stale.is_empty()
+        self.inner.is_empty()
+    }
+    #[must_use]
+    pub const fn extent(&self) -> [u32; 2] {
+        self.inner.extent()
+    }
+    /// Records a frame that changed `damage` (`None` = everything; `Some(rects)` = multi-rect damage)
+    /// and presents it into `image`: returns the pairwise-disjoint [`PresentDamage`] that `image`
+    /// must redraw and marks `image` current. Unknown images redraw fully.
+    pub fn present_rects(&mut self, image: usize, damage: Option<&[[u32; 4]]>) -> PresentDamage {
+        self.inner
+            .present_stale(image, damage)
+            .into_damage(self.inner.extent)
     }
     /// Records a frame that changed `damage` (`None` = everything) and presents it into `image`: returns the
-    /// rect `image` must redraw (zero-sized when none) and marks `image` current. Unknown images redraw fully.
+    /// bounding rect `image` must redraw (zero-sized when none) and marks `image` current. Unknown images redraw fully.
     pub fn present(&mut self, image: usize, damage: Option<[u32; 4]>) -> [u32; 4] {
-        let [w, h] = self.extent;
-        let d = damage.map_or([0, 0, w, h], |[x, y, dw, dh]| {
-            [
-                x.min(w),
-                y.min(h),
-                x.saturating_add(dw).min(w),
-                y.saturating_add(dh).min(h),
-            ]
-        });
-        let empty = |r: [u32; 4]| r[2] <= r[0] || r[3] <= r[1];
-        for s in &mut self.stale {
-            if !empty(d) {
-                *s = if empty(*s) {
-                    d
-                } else {
-                    [
-                        s[0].min(d[0]),
-                        s[1].min(d[1]),
-                        s[2].max(d[2]),
-                        s[3].max(d[3]),
-                    ]
-                };
-            }
-        }
-        let r = self
-            .stale
-            .get_mut(image)
-            .map_or([0, 0, w, h], core::mem::take);
-        if empty(r) {
-            [0; 4]
-        } else {
-            [r[0], r[1], r[2] - r[0], r[3] - r[1]]
-        }
+        let res = match damage {
+            Some(r) => self.present_rects(image, Some(core::slice::from_ref(&r))),
+            None => self.present_rects(image, None),
+        };
+        res.bbox(self.inner.extent)
     }
 }
 
@@ -947,5 +1306,271 @@ mod stroke_window_tests {
                 height: 9
             })
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{ImageStale, PresentAgesInner};
+
+    #[inline]
+    fn pixel_in_xywh(px: u32, py: u32, r: [u32; 4], w: u32, h: u32) -> bool {
+        let x0 = r[0].min(w);
+        let y0 = r[1].min(h);
+        let x1 = r[0].saturating_add(r[2]).min(w);
+        let y1 = r[1].saturating_add(r[3]).min(h);
+        px >= x0 && px < x1 && py >= y0 && py < y1
+    }
+
+    #[inline]
+    fn stale_covers<const CAP: usize>(
+        s: &ImageStale<CAP>,
+        px: u32,
+        py: u32,
+        w: u32,
+        h: u32,
+    ) -> bool {
+        if s.full {
+            return px < w && py < h;
+        }
+        let mut i = 0usize;
+        while i < s.len as usize {
+            let r = s.rects[i];
+            if px >= r[0] && px < r[2] && py >= r[1] && py < r[3] {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[inline]
+    fn assert_stale_well_formed<const CAP: usize>(s: &ImageStale<CAP>, w: u32, h: u32) {
+        assert!((s.len as usize) <= CAP);
+        if s.full {
+            return;
+        }
+        let n = s.len as usize;
+        let mut i = 0usize;
+        while i < n {
+            let a = s.rects[i];
+            assert!(a[0] < a[2] && a[2] <= w && a[1] < a[3] && a[3] <= h);
+            let mut j = i + 1;
+            while j < n {
+                let b = s.rects[j];
+                assert!(a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]);
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    /// Proves the single-step induction invariant of `ImageStale::<2>::add_rect` end-to-end
+    /// (including `absorb_overlaps`, `pick_min_bloat_pair`, `merge_pair_and_insert`, and 75% `Full`
+    /// escalation): from ANY well-formed state (`len in 0..=2` pairwise-disjoint in-bounds rects,
+    /// or `Full`), inserting ANY rect `d` preserves universal pixel coverage, pairwise disjointness,
+    /// viewport bounds, and `len <= CAP`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_present_ages_add_rect_soundness() {
+        const CAP: usize = 2;
+        let (w, h) = (16u32, 16u32);
+        let extent = [w, h];
+        let mut stale = ImageStale::<CAP>::EMPTY;
+        let full: bool = kani::any();
+        stale.full = full;
+        if !full {
+            let len: u8 = kani::any();
+            kani::assume(len <= CAP as u8);
+            stale.len = len;
+            let mut i = 0usize;
+            while i < len as usize {
+                let x0: u32 = kani::any();
+                let y0: u32 = kani::any();
+                let x1: u32 = kani::any();
+                let y1: u32 = kani::any();
+                kani::assume(x0 < x1 && x1 <= w && y0 < y1 && y1 <= h);
+                stale.rects[i] = [x0, y0, x1, y1];
+                let mut j = 0usize;
+                while j < i {
+                    let b = stale.rects[j];
+                    kani::assume(x1 <= b[0] || b[2] <= x0 || y1 <= b[1] || b[3] <= y0);
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+
+        let x0: u32 = kani::any();
+        let y0: u32 = kani::any();
+        let x1: u32 = kani::any();
+        let y1: u32 = kani::any();
+        kani::assume(x0 <= w && y0 <= h && x1 <= w && y1 <= h);
+        let d = [x0, y0, x1, y1];
+
+        let px: u32 = kani::any();
+        let py: u32 = kani::any();
+        kani::assume(px < w && py < h);
+
+        let before = stale_covers(&stale, px, py, w, h);
+        let in_new = x0 < x1 && y0 < y1 && px >= x0 && px < x1 && py >= y0 && py < y1;
+
+        stale.add_rect(d, extent);
+
+        assert_stale_well_formed(&stale, w, h);
+        if before || in_new {
+            assert!(stale_covers(&stale, px, py, w, h));
+        }
+    }
+
+    /// Shared verifier proving multi-buffer swapchain ring soundness for a concrete swapchain
+    /// length `IMAGES` (`2`, `3`, or `4`), arbitrary acquire sequences, and arbitrary damage
+    /// sequences (`None` full frame or `Some(&[r0])` arbitrary rect): every pixel `(px, py)`
+    /// dirtied since image `i` was last presented is guaranteed covered by `present_stale(i, ...)`
+    /// (or `Full`), and all returned rects are in-bounds and pairwise-disjoint.
+    fn verify_ring_soundness<const IMAGES: usize>() {
+        let (w, h) = (8u32, 8u32);
+
+        let px: u32 = kani::any();
+        let py: u32 = kani::any();
+        kani::assume(px < w && py < h);
+
+        let mut ages = PresentAgesInner::<1>::default();
+        ages.reset(IMAGES, [w, h]);
+
+        let mut scene_ver: u8 = 0;
+        let mut img_ver: [u8; IMAGES] = [u8::MAX; IMAGES];
+
+        let mut step = 0usize;
+        while step < 4 {
+            let full_frame: bool = kani::any();
+            let img: usize = kani::any();
+            kani::assume(img < IMAGES);
+
+            let dmg = if full_frame {
+                scene_ver = scene_ver.wrapping_add(1);
+                ages.present_stale(img, None)
+            } else {
+                let r0: [u32; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+                if pixel_in_xywh(px, py, r0, w, h) {
+                    scene_ver = scene_ver.wrapping_add(1);
+                }
+                ages.present_stale(img, Some(&[r0]))
+            };
+
+            assert_stale_well_formed(&dmg, w, h);
+            let covered = stale_covers(&dmg, px, py, w, h);
+            if img_ver[img] != scene_ver {
+                assert!(covered);
+            }
+            if covered {
+                img_ver[img] = scene_ver;
+            }
+            assert_eq!(img_ver[img], scene_ver);
+            step += 1;
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_present_ages_ring_2_buffers() {
+        verify_ring_soundness::<2>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_present_ages_ring_3_buffers() {
+        verify_ring_soundness::<3>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_present_ages_ring_4_buffers() {
+        verify_ring_soundness::<4>();
+    }
+
+    /// Proves that `pick_min_bloat_pair` ALWAYS returns a valid pair `0 <= a < b <= CAP` with zero
+    /// arithmetic overflow on arbitrary rects (including `u32::MAX` coordinates).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_present_ages_pick_min_bloat_pair_bounds() {
+        const CAP: usize = 3;
+        let mut stale = ImageStale::<CAP>::EMPTY;
+        stale.rects = [
+            [kani::any(), kani::any(), kani::any(), kani::any()],
+            [kani::any(), kani::any(), kani::any(), kani::any()],
+            [kani::any(), kani::any(), kani::any(), kani::any()],
+        ];
+        stale.len = CAP as u8;
+        let cand: [u32; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+        let (a, b) = stale.pick_min_bloat_pair(cand);
+        assert!(a < b && b <= CAP);
+    }
+
+    /// Proves that `merge_pair_and_insert` is sound for EVERY valid pair `0 <= a < b <= CAP`
+    /// (strictly stronger than proving only the min-bloat choice!): preserves coverage of every
+    /// previously-covered pixel and every pixel of `cand`, maintains `len <= CAP`, and enforces
+    /// strict pairwise disjointness and viewport bounds.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_present_ages_coalescer_at_capacity() {
+        const CAP: usize = 3;
+        let (w, h) = (32u32, 32u32);
+        let extent = [w, h];
+        let mut stale = ImageStale::<CAP>::EMPTY;
+        stale.rects = [[1, 1, 3, 3], [28, 1, 30, 3], [1, 28, 3, 30]];
+        stale.len = CAP as u8;
+
+        let x0: u32 = kani::any();
+        let y0: u32 = kani::any();
+        let x1: u32 = kani::any();
+        let y1: u32 = kani::any();
+        kani::assume(x0 < x1 && x1 <= w && y0 < y1 && y1 <= h);
+        let d = [x0, y0, x1, y1];
+
+        let px: u32 = kani::any();
+        let py: u32 = kani::any();
+        kani::assume(px < w && py < h);
+
+        let before_in_stale = stale_covers(&stale, px, py, w, h);
+        let in_new = px >= d[0] && px < d[2] && py >= d[1] && py < d[3];
+
+        let cand = stale.absorb_overlaps(d);
+        if ImageStale::<CAP>::rect_eq_full(cand, extent) {
+            stale = ImageStale::FULL;
+        } else if (stale.len as usize) < CAP {
+            stale.rects[stale.len as usize] = cand;
+            stale.len += 1;
+            stale.check_area_escalation(extent);
+        } else {
+            let a: usize = kani::any();
+            let b: usize = kani::any();
+            kani::assume(a < b && b <= CAP);
+            stale.merge_pair_and_insert(cand, (a, b), extent);
+        }
+
+        assert_stale_well_formed(&stale, w, h);
+        if before_in_stale || in_new {
+            assert!(stale_covers(&stale, px, py, w, h));
+        }
+    }
+
+    /// Proves hostile dimensions (`0`, `u32::MAX`), hostile rects (`u32::MAX`), and out-of-range
+    /// image indices never panic or overflow in `PresentAgesInner` (`reset`, `set_extent`,
+    /// `invalidate`, `present_stale`).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_present_ages_hostile_never_panics() {
+        let mut ages = PresentAgesInner::<3>::default();
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        ages.reset(3, [w, h]);
+        let idx: usize = kani::any();
+        let _ = ages.present_stale(idx, None);
+        let nw: u32 = kani::any();
+        let nh: u32 = kani::any();
+        ages.set_extent([nw, nh]);
+        ages.invalidate();
+        let _ = ages.present_stale(idx, None);
     }
 }

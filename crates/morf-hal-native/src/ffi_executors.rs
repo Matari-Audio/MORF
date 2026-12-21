@@ -10,10 +10,11 @@ use crate::{
 use morf_hal_core::ffi::validate_upload;
 pub use morf_hal_core::ffi::{
     CommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor, GpuCommand,
-    GpuFrame, GpuShader, GpuSubmitError, LayerOrigin, NativeSurface, PassPx, PipelineId,
-    PresentAges, PresentConfig, RenderPassDesc, RootPx, ScissorRect, StrokeStreamSummary,
-    SurfaceId, ValidatedStrokeWindow, dispatch_stream, grow_stroke_scratch_extent,
-    scan_stroke_requirements, stroke_window_for_rect, validate_stroke_window,
+    GpuFrame, GpuShader, GpuSubmitError, LayerOrigin, MAX_AGE_RECTS, NativeSurface, PassPx,
+    PipelineId, PresentAges, PresentConfig, PresentDamage, RenderPassDesc, RootPx, ScissorRect,
+    StrokeStreamSummary, SurfaceId, ValidatedStrokeWindow, dispatch_stream,
+    grow_stroke_scratch_extent, scan_stroke_requirements, stroke_window_for_rect,
+    validate_stroke_window,
 };
 #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
 use morf_hal_core::ffi::{

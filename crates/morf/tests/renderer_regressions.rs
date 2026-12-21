@@ -408,24 +408,29 @@ fn oversized_glyph_backdrop_blur_and_scale_edge_cases() {
         },
         &mut pix2,
     );
-    r2.render_scene(
-        &ResolvedScene {
-            groups: Vec::new(),
-            commands: vec![bg.clone(), dot(28.0), blur],
-            node_count: 3,
-            keyed: Vec::new(),
-        },
-        &mut pix2,
+    let scene_b = ResolvedScene {
+        groups: Vec::new(),
+        commands: vec![bg.clone(), dot(28.0), blur],
+        node_count: 3,
+        keyed: Vec::new(),
+    };
+    r2.render_scene(&scene_b, &mut pix2);
+    let dmg = r2.last_damage_rects();
+    assert_eq!(dmg.len(), 1, "expected single localized blur damage rect, got {dmg:?}");
+    assert!(
+        dmg[0].x <= 40.0
+            && dmg[0].y <= 40.0
+            && dmg[0].x + dmg[0].w >= 120.0
+            && dmg[0].y + dmg[0].h >= 120.0,
+        "blur damage rect must cover the entire backdrop blur region: {dmg:?}"
     );
-    assert_eq!(
-        r2.last_damage_rects(),
-        &[Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 300.0,
-            h: 200.0
-        }]
+    assert!(
+        dmg[0].w * dmg[0].h < 300.0 * 200.0,
+        "localized backdrop blur edit should not bail out to full frame: {dmg:?}"
     );
+    let (mut r2_fresh, mut pix2_fresh) = (SoftwareRenderer::new(300, 200), Pixmap::new(300, 200));
+    r2_fresh.render_scene(&scene_b, &mut pix2_fresh);
+    assert_eq!(pix2.data(), pix2_fresh.data(), "localized backdrop blur render must match fresh render bit-for-bit");
 
     let (mut r3, mut pix3) = (SoftwareRenderer::new(200, 100), Pixmap::new(200, 100));
     r3.render_scene_scaled(
