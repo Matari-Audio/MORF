@@ -2000,19 +2000,13 @@ impl<V: View> MorfEditor<V> {
                 .map(|(x, y)| self.to_logical_pos(x, y)),
         };
         let files = match &ev {
-            InboundDropEvent::Enter(d) => Some(FileDrag {
-                paths: to_paths(d),
-                dropped: false,
-            }),
-            InboundDropEvent::Hover { .. } => self.dnd.inbound_active().map(|d| FileDrag {
-                paths: to_paths(d),
-                dropped: false,
-            }),
-            InboundDropEvent::Leave => Some(FileDrag::default()),
-            InboundDropEvent::Drop(d) => Some(FileDrag {
-                paths: to_paths(d),
-                dropped: true,
-            }),
+            InboundDropEvent::Enter(d) => Some(FileDrag::hover(to_paths(d))),
+            InboundDropEvent::Hover { .. } => self
+                .dnd
+                .inbound_active()
+                .map(|d| FileDrag::hover(to_paths(d))),
+            InboundDropEvent::Leave => Some(FileDrag::leave()),
+            InboundDropEvent::Drop(d) => Some(FileDrag::drop(to_paths(d))),
         };
         self.dnd.handle_inbound(ev);
         self.driver.push_input(self.input.files(pos, files));

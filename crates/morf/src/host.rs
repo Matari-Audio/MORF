@@ -277,13 +277,21 @@ impl<V: View> Driver<V> {
     pub fn next_blink_deadline(&self) -> Option<f64> {
         self.ui.next_blink_deadline()
     }
-    /// Seconds of UI clock until the caret blink is due, so an idle loop can sleep exactly that long.
+    /// Seconds of UI clock until the next scheduled idle wakeup (caret blink or hover tooltip),
+    /// so an idle loop can sleep at 0 Hz for exactly that long.
     #[inline]
     #[must_use]
     pub fn blink_wait_s(&self) -> Option<f64> {
-        self.ui
-            .next_blink_deadline()
-            .map(|dl| (dl - self.ui.clock_s()).max(0.0))
+        let now = self.ui.clock_s();
+        let blink = self.ui.next_blink_deadline().map(|dl| (dl - now).max(0.0));
+        let tip = self
+            .ui
+            .next_tooltip_deadline()
+            .map(|dl| (dl - now).max(0.0));
+        match (blink, tip) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     /// Whether the next [`Self::advance`] would render without new input: a dirty tree, an animation, view request, or queued input.
     #[inline]
@@ -475,11 +483,16 @@ impl<V: View> Driver<V> {
             .ui
             .next_blink_deadline()
             .is_some_and(|dl| self.ui.clock_s() + dt >= dl);
+        let tip_due = self
+            .ui
+            .next_tooltip_deadline()
+            .is_some_and(|dl| self.ui.clock_s() + dt >= dl);
+        let timer_due = blink_due || tip_due;
         let any_dirty = self.dirty_build || self.dirty_layout;
-        if !any_dirty && !changed && !wants && !blink_due && self.pending.is_empty() {
+        if !any_dirty && !changed && !wants && !timer_due && self.pending.is_empty() {
             return None;
         }
-        if !any_dirty && !changed && !wants && !blink_due && self.pending.iter().all(is_pure_hover)
+        if !any_dirty && !changed && !wants && !timer_due && self.pending.iter().all(is_pure_hover)
         {
             let scaled_pos = self.pending.back().and_then(|i| {
                 i.pointer.pos.map(|p| {
@@ -513,7 +526,7 @@ impl<V: View> Driver<V> {
         let can_reuse = !self.dirty_build
             && !changed
             && !wants
-            && !blink_due
+            && !timer_due
             && self.pending.is_empty()
             && !self.ui.layout_read_global()
             && !self.ui.is_animating()

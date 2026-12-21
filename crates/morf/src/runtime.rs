@@ -1775,6 +1775,16 @@ impl Ui {
             ((self.clock_s - self.caret_blink_epoch_s).max(0.0) / BLINK_INTERVAL_S).floor() as u64;
         Some(self.caret_blink_epoch_s + ((phase + 1) as f64) * BLINK_INTERVAL_S)
     }
+    /// Next UI clock deadline at which a pending hover tooltip becomes visible, if any.
+    #[inline]
+    pub fn next_tooltip_deadline(&self) -> Option<f64> {
+        if self.tip_policy == TipPolicy::Off {
+            return None;
+        }
+        self.tooltip_ctrl
+            .remaining_delay_s()
+            .map(|rem| self.clock_s + f64::from(rem))
+    }
     /// Whether a text caret shows this frame: it blinks from the last edit unless motion is off.
     #[inline]
     pub fn caret_visible(&self) -> bool {
@@ -2151,7 +2161,7 @@ impl Ui {
         (self.paste_text, self.input_clipboard) = (input.paste, input.clipboard);
         (self.last_ime, self.last_outbound_drags) = (input.ime, input.outbound_drags);
         match input.files {
-            Some(f) => self.files = (!f.paths.is_empty()).then_some(f),
+            Some(f) => self.files = f.is_active().then_some(f),
             None if self.files.as_ref().is_some_and(|f| f.dropped) => self.files = None,
             None => {}
         }
@@ -3322,7 +3332,7 @@ impl Ui {
         } else {
             clip_rect
         };
-        if !in_overlay && el.overlay && rect.w > 0.0 && rect.h > 0.0 {
+        if !in_overlay && el.overlay && !el.pass_through && rect.w > 0.0 && rect.h > 0.0 {
             self.overlay_rects.push(rect);
         }
         let rec = self.memo_rec.is_active();

@@ -815,13 +815,26 @@ fn os_file_drop_delivers_hover_ancestry_once_drop_and_leave() {
     assert_eq!(ed.driver().view().window_files, 0);
 
     // Enter then Leave clears hover
-    ed.window_mut().push_file_drop(InboundDropEvent::Enter(DropData::Files(wav)));
+    ed.window_mut().push_file_drop(InboundDropEvent::Enter(DropData::Files(wav.clone())));
     ed.window_mut().push_file_drop(InboundDropEvent::Hover { x: 40.0, y: 40.0 });
     assert!(ed.tick(1.0 / 60.0).expect("re-enter"));
     assert!(ed.driver().view().audio_hover);
     ed.window_mut().push_file_drop(InboundDropEvent::Leave);
     assert!(ed.tick(1.0 / 60.0).expect("leave"));
     assert!(!ed.driver().view().audio_hover && ed.driver().view().window_files == 0);
+
+    // Pending-path hover (Linux X11/Wayland & Win32 DragEnter before Drop) still activates
+    // hover targets and clears cleanly on Leave or Drop.
+    ed.window_mut().push_file_drop(InboundDropEvent::Enter(DropData::Files(Vec::new())));
+    ed.window_mut().push_file_drop(InboundDropEvent::Hover { x: 40.0, y: 40.0 });
+    assert!(ed.tick(1.0 / 60.0).expect("pending-path hover"));
+    assert!(ed.driver().view().inner_hover && ed.driver().view().audio_hover);
+    ed.window_mut().push_file_drop(InboundDropEvent::Drop(DropData::Files(wav)));
+    assert!(ed.tick(1.0 / 60.0).expect("pending-path drop"));
+    assert_eq!(ed.driver().view().received.len(), 2);
+    ed.driver_mut().mark_dirty();
+    assert!(ed.tick(1.0 / 60.0).expect("post-pending-drop"));
+    assert!(!ed.driver().view().inner_hover && !ed.driver().view().audio_hover);
 }
 
 #[test]

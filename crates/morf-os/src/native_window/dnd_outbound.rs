@@ -350,6 +350,28 @@ mod linux_impl {
         })
     }
 
+    /// Converts an Xlib `ButtonRelease` into an x11rb `Event::ButtonRelease` so an active
+    /// `X11Session` observes releases even when Xlib receives them instead of the x11rb grab.
+    pub(in super::super) fn x11_synthetic_button_release(
+        btn: &XButtonEvent,
+    ) -> x11rb::protocol::Event {
+        x11rb::protocol::Event::ButtonRelease(x11rb::protocol::xproto::ButtonReleaseEvent {
+            response_type: 5,
+            detail: btn.button as u8,
+            sequence: 0,
+            time: btn.time as u32,
+            root: btn.root as u32,
+            event: btn.window as u32,
+            child: btn.subwindow as u32,
+            root_x: btn.x_root.clamp(i16::MIN as c_int, i16::MAX as c_int) as i16,
+            root_y: btn.y_root.clamp(i16::MIN as c_int, i16::MAX as c_int) as i16,
+            event_x: btn.x.clamp(i16::MIN as c_int, i16::MAX as c_int) as i16,
+            event_y: btn.y.clamp(i16::MIN as c_int, i16::MAX as c_int) as i16,
+            state: x11rb::protocol::xproto::KeyButMask::from(btn.state as u16),
+            same_screen: btn.same_screen != 0,
+        })
+    }
+
     pub(in super::super) struct WaylandDragIcon {
         surface: Ptr,
         buffer: Ptr,
@@ -881,7 +903,7 @@ pub(super) use linux_impl::make_test_source;
 #[cfg(target_os = "linux")]
 pub(super) use linux_impl::{
     WlOutboundSource, XButtonEvent, spawn_fd_writer, sweep_outbound_sources, x11_lmb_release_event,
-    x11_pointer_event_from_button, x11_synthetic_button_press,
+    x11_pointer_event_from_button, x11_synthetic_button_press, x11_synthetic_button_release,
 };
 
 #[cfg(test)]
@@ -1201,5 +1223,7 @@ mod tests {
             }
             other => panic!("expected ButtonPress, got {other:?}"),
         }
+        let rel = x11_synthetic_button_release(&btn);
+        assert_eq!(x11_lmb_release_event(&rel), Some((12.0, 34.0, 4)));
     }
 }

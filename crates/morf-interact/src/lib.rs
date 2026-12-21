@@ -173,11 +173,41 @@ pub enum OutboundDragEvent {
     Finished(OutboundDragOutcome),
 }
 
-/// Files an OS drag holds over the window (`dropped` false) or lets go on it. No paths: the drag left.
+/// Inbound OS file drag state over the window (`dropped` false while hovering, true on drop).
+/// Platforms that only resolve file paths on Drop (Linux X11/Wayland, Win32 `DragEnter`) set
+/// `hovering = true` while `paths` is still empty; a default
+/// (`!hovering && !dropped && paths.is_empty()`) clears the active drag on Leave.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileDrag {
     pub paths: Vec<std::path::PathBuf>,
     pub dropped: bool,
+    pub hovering: bool,
+}
+impl FileDrag {
+    #[must_use]
+    pub fn hover(paths: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            paths,
+            dropped: false,
+            hovering: true,
+        }
+    }
+    #[must_use]
+    pub fn drop(paths: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            paths,
+            dropped: true,
+            hovering: false,
+        }
+    }
+    #[must_use]
+    pub fn leave() -> Self {
+        Self::default()
+    }
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.hovering || self.dropped || !self.paths.is_empty()
+    }
 }
 impl From<PointerInput> for Input {
     fn from(pointer: PointerInput) -> Self {
