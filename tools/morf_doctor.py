@@ -14,7 +14,7 @@ BANNED_DEPS = frozenset({"wgpu", "winit"})
 NO_UNSAFE_CRATES = frozenset({
     "morf-core", "morf-theme", "morf-geometry", "morf-weld", "morf-layout",
     "morf-text", "morf-font", "morf-interact", "morf-widgets",
-    "moose-morf", "morf", "mui", "morf-access", "morf-native-dialog", "morf-headless", "morf-verify",
+    "moose-morf", "morf", "mui", "morf-access", "morf-native-dialog", "morf-verify",
 })
 MAX_CRATE_LOC = 3_000
 # User decision 2026-12-03: `morf` keeps the CPU rasterizer & DSL runtime (4,035 floor after #701); raised to 4,250.

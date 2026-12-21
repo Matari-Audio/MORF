@@ -981,10 +981,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "morf-headless"
-version = "2.0.0"
-
-[[package]]
 name = "morf-interact"
 version = "2.0.0"
 
@@ -1057,13 +1053,6 @@ version = "2.0.0"
 [[package]]
 name = "morf-theme"
 version = "2.0.0"
-
-[[package]]
-name = "morf-web"
-version = "2.0.0"
-dependencies = [
- "morf",
-]
 
 [[package]]
 name = "morf-weld"
