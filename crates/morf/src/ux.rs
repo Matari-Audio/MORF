@@ -41,6 +41,12 @@ impl TooltipController {
         self.hovered_id.is_some() && !self.visible
     }
 
+    #[inline]
+    pub fn remaining_delay_s(&self) -> Option<f32> {
+        self.is_pending()
+            .then(|| (self.delay_secs - self.hover_elapsed).max(0.0))
+    }
+
     pub fn update(
         &mut self,
         hovered: Option<(&str, &str)>,

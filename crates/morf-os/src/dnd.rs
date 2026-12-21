@@ -259,14 +259,33 @@ pub fn parse_uri_list(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn is_local_file_host(host: &str) -> bool {
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(local) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            && host.eq_ignore_ascii_case(local.trim())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn local_file_uri(uri: &str) -> Option<String> {
-    let (scheme, mut path) = uri.trim().split_once(':')?;
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (scheme, mut path) = trimmed.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("file") {
         return None;
     }
     if let Some(authority) = path.strip_prefix("//") {
         let (host, _) = authority.split_once('/')?;
-        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        if !is_local_file_host(host) {
             return None;
         }
         path = &authority[host.len()..];

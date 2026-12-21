@@ -979,6 +979,7 @@ struct XcbFns {
     generate_id: unsafe extern "C" fn(Ptr) -> u32,
     change_property_checked:
         unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u8, u32, *const c_void) -> XcbVoidCookie,
+    delete_property_checked: unsafe extern "C" fn(Ptr, u32, u32) -> XcbVoidCookie,
     send_event_checked: unsafe extern "C" fn(Ptr, u8, u32, u32, *const c_char) -> XcbVoidCookie,
     set_input_focus_checked: unsafe extern "C" fn(Ptr, u8, u32, u32) -> XcbVoidCookie,
     get_property: unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u32, u32) -> XcbGetPropertyCookie,
@@ -1042,6 +1043,11 @@ impl XcbFns {
                     u32,
                     *const c_void,
                 ) -> XcbVoidCookie
+            )?,
+            delete_property_checked: opt_sym!(
+                xcb,
+                "xcb_delete_property_checked",
+                unsafe extern "C" fn(Ptr, u32, u32) -> XcbVoidCookie
             )?,
             send_event_checked: opt_sym!(
                 xcb,
@@ -1178,6 +1184,29 @@ impl XcbChecked {
         let cookie =
             unsafe { (self.fns.set_input_focus_checked)(self.conn, revert_to, focus, time) };
         self.check(cookie)
+    }
+
+    fn delete_property_checked(&self, window: u32, property: u32) -> bool {
+        let cookie = unsafe { (self.fns.delete_property_checked)(self.conn, window, property) };
+        self.check(cookie)
+    }
+
+    fn has_property(&self, window: u32, property: u32) -> bool {
+        let cookie = unsafe { (self.fns.get_property)(self.conn, 0, window, property, 0, 0, 4) };
+        let mut err: Ptr = null_mut();
+        let reply = unsafe { (self.fns.get_property_reply)(self.conn, cookie, &raw mut err) };
+        if !err.is_null() {
+            unsafe { free(err) };
+        }
+        if reply.is_null() {
+            return false;
+        }
+        let present = unsafe {
+            let r = &*reply;
+            r.ty != 0 && r.value_len > 0
+        };
+        unsafe { free(reply.cast()) };
+        present
     }
 
     fn get_property_u32_vec(
@@ -1595,8 +1624,16 @@ pub(super) struct X11Window {
     dock_root_size: (u32, u32),
     pending_dock_resize: Option<(u32, u32)>,
     xdnd: [c_ulong; 10],
+    xdnd_extra_uris: [c_ulong; 4],
+    xdnd_proxy_atom: c_ulong,
+    xdnd_proxy_win: c_ulong,
+    xdnd_proxy_owner: c_ulong,
+    xdnd_proxy_set_aware: bool,
     xdnd_src: c_ulong,
-    xdnd_has_uri: bool,
+    xdnd_offer_atom: c_ulong,
+    xdnd_entered: bool,
+    xdnd_cached_paths: Vec<String>,
+    xdnd_peeked: bool,
     queued: NativeInputQueue,
     pub(super) cur_cursor: c_ulong,
     last_cursor: Option<NativeCursor>,
@@ -1604,6 +1641,7 @@ pub(super) struct X11Window {
     last_press: Option<matari_audio_drag_and_drop::X11PointerEvent>,
     x11rb_conn: Option<Box<x11rb::rust_connection::RustConnection>>,
     outbound_drag: Option<matari_audio_drag_and_drop::X11Session>,
+    outbound_drag_lmb_released: bool,
     disconnected: bool,
     close_pending: bool,
     destroyed: bool,
@@ -2307,6 +2345,13 @@ impl X11Window {
             intern(b"XdndActionCopy\0"),
             intern(b"text/uri-list\0"),
         ];
+        let xdnd_extra_uris = [
+            intern(b"x-special/gnome-copied-files\0"),
+            intern(b"text/plain;charset=utf-8\0"),
+            intern(b"UTF8_STRING\0"),
+            intern(b"text/plain\0"),
+        ];
+        let xdnd_proxy_atom = intern(b"XdndProxy\0");
         let (mut dock_options, mut dock_reserved, mut dock_monitor_rect, mut dock_root_size) =
             (None, false, (0, 0, w, h), (w, h));
         let mut dock_struts: Option<([u32; 12], Option<[u32; 4]>)> = None;
@@ -2436,6 +2481,43 @@ impl X11Window {
             swa.bit_gravity = 1;
             unsafe { ca(dpy, win, 0x10, &mut swa) };
         }
+        let xdnd_proxy_win = if parent != 0 {
+            let pw = unsafe { create_win(dpy, root_win, -100, -100, 1, 1, 0, 0, 0) };
+            if pw != 0
+                && xdnd[0] != 0
+                && let Some(cp) = change_prop
+            {
+                let ver: c_ulong = 5;
+                let atom_ty = if atom_atom != 0 { atom_atom } else { 4 };
+                unsafe {
+                    cp(
+                        dpy,
+                        pw,
+                        xdnd[0],
+                        atom_ty,
+                        32,
+                        0,
+                        (&ver as *const c_ulong).cast(),
+                        1,
+                    );
+                    if xdnd_proxy_atom != 0 {
+                        cp(
+                            dpy,
+                            pw,
+                            xdnd_proxy_atom,
+                            33,
+                            32,
+                            0,
+                            (&pw as *const c_ulong).cast(),
+                            1,
+                        );
+                    }
+                }
+            }
+            pw
+        } else {
+            0
+        };
         if xdnd[0] != 0
             && let Some(cp) = change_prop
         {
@@ -2639,7 +2721,7 @@ impl X11Window {
         let shm_fns = XShmFns::load(dpy);
         let ime_state = Box::into_raw(Box::new(X11ImeState::new()));
         let (xim, xic) = Self::init_xim(lib, dpy, win, xfree, ime_state);
-        Ok(Self {
+        let mut this = Self {
             lib,
             dpy,
             screen,
@@ -2682,8 +2764,16 @@ impl X11Window {
             dock_root_size,
             pending_dock_resize: None,
             xdnd,
+            xdnd_extra_uris,
+            xdnd_proxy_atom,
+            xdnd_proxy_win,
+            xdnd_proxy_owner: 0,
+            xdnd_proxy_set_aware: false,
             xdnd_src: 0,
-            xdnd_has_uri: false,
+            xdnd_offer_atom: 0,
+            xdnd_entered: false,
+            xdnd_cached_paths: Vec::new(),
+            xdnd_peeked: false,
             queued: NativeInputQueue::new(),
             cur_cursor: 0,
             last_cursor: None,
@@ -2691,6 +2781,7 @@ impl X11Window {
             last_press: None,
             x11rb_conn: None,
             outbound_drag: None,
+            outbound_drag_lmb_released: false,
             disconnected: false,
             close_pending: false,
             destroyed: false,
@@ -2753,7 +2844,11 @@ impl X11Window {
             undefine_cursor,
             free_cursor,
             ungrab_pointer,
-        })
+        };
+        if this.parent != 0 {
+            this.install_xdnd_proxy();
+        }
+        Ok(this)
     }
 
     fn intern(&self, name: &[u8]) -> c_ulong {
@@ -3718,6 +3813,7 @@ impl X11Window {
         match ticket.start_x11(conn, origin, press) {
             Ok(session) => {
                 self.outbound_drag = Some(session);
+                self.outbound_drag_lmb_released = false;
                 Ok(())
             }
             Err(err) => Err(OutboundStartErr::Failed(err.to_string())),
@@ -3734,6 +3830,7 @@ impl X11Window {
             match conn.poll_for_event() {
                 Ok(Some(ev)) => {
                     if let Some((x, y, state)) = super::dnd_outbound::x11_lmb_release_event(&ev) {
+                        self.outbound_drag_lmb_released = true;
                         self.queued
                             .push(NativeEvent::PointerUp(1, x, y, x11_mods(state)));
                     }
@@ -3761,7 +3858,15 @@ impl X11Window {
             }
         }
         if finished {
+            if !self.outbound_drag_lmb_released {
+                // When a Hyprland Wayland drag finishes outside XWayland, X11 never delivers
+                // `ButtonRelease`; emit a synthetic primary release so MORF's button/drag state
+                // never stays latched down after the drag completes.
+                self.queued
+                    .push(NativeEvent::PointerUp(1, 0.0, 0.0, NativeMods::default()));
+            }
             self.outbound_drag = None;
+            self.outbound_drag_lmb_released = false;
             self.wake.wake();
         }
     }
@@ -3840,25 +3945,140 @@ impl X11Window {
         unsafe { (self.flush)(self.dpy) };
         let _ = xcb.send_event_checked(false, target as u32, 0, &wire);
     }
-    fn xdnd_has_file_offer(&self, message: &XClientMessageEvent, uri_atom: c_ulong) -> bool {
-        if uri_atom == 0 {
-            return false;
+    fn uninstall_xdnd_proxy(&mut self) {
+        if self.xdnd_proxy_owner != 0 {
+            let top = self.xdnd_proxy_owner as u32;
+            let proxy = self.xdnd_proxy_atom as u32;
+            let aware = self.xdnd[0] as u32;
+            let target = self.xdnd_proxy_win as u32;
+            let clear_aware = self.xdnd_proxy_set_aware;
+            // Only remove XdndProxy / XdndAware from `top` if our proxy window is still installed;
+            // never clobber a proxy subsequently replaced by the host or another plugin.
+            if let Some(xcb) = self.xcb.as_ref() {
+                let still_ours = proxy != 0
+                    && target != 0
+                    && xcb
+                        .get_property_u32_vec(top, proxy, 33, 1)
+                        .is_some_and(|vals| vals.first().copied() == Some(target));
+                if still_ours {
+                    unsafe { (self.flush)(self.dpy) };
+                    if proxy != 0 {
+                        let _ = xcb.delete_property_checked(top, proxy);
+                    }
+                    if clear_aware && aware != 0 {
+                        let _ = xcb.delete_property_checked(top, aware);
+                    }
+                }
+            }
+            self.xdnd_proxy_owner = 0;
+            self.xdnd_proxy_set_aware = false;
         }
-        if message.data[1] & 1 == 0 {
-            return message.data[2..].contains(&(uri_atom as c_long));
+    }
+
+    fn install_xdnd_proxy(&mut self) {
+        let aware = self.xdnd[0];
+        let proxy = self.xdnd_proxy_atom;
+        let target = self.xdnd_proxy_win;
+        if aware == 0 || proxy == 0 || target == 0 || self.xcb.is_none() {
+            return;
+        }
+        let top = self.top_level_ancestor();
+        if top == 0 || top == self.win || top == target || top == self.root_win {
+            return;
+        }
+        if top == self.xdnd_proxy_owner {
+            return;
+        }
+        if self.xdnd_proxy_owner != 0 {
+            self.uninstall_xdnd_proxy();
         }
         let Some(xcb) = self.xcb.as_ref() else {
-            return false;
+            return;
+        };
+        // Never hijack a top-level host window that already declares `XdndProxy` or `XdndAware`
+        // (e.g. a DAW main window with its own drop targets; X11 sources still walk to `self.win`
+        // directly since `self.win` carries `XdndAware=5`). Only attach our proxy to wrapper
+        // toplevels that have neither property (such as XWayland floating plugin popups).
+        if xcb.has_property(top as u32, proxy as u32) || xcb.has_property(top as u32, aware as u32)
+        {
+            return;
+        }
+        let win_ty: u32 = 33; // XA_WINDOW
+        let atom_ty: u32 = if self.atom_atom != 0 {
+            self.atom_atom as u32
+        } else {
+            4
+        };
+        let target_u32 = target as u32;
+        let top_u32 = top as u32;
+        let proxy_u32 = proxy as u32;
+        let aware_u32 = aware as u32;
+        unsafe { (self.flush)(self.dpy) };
+        // Per XDND v5 proxy spec, both the top-level wrapper and dedicated proxy window
+        // carry `XdndProxy = target` (`xdnd_proxy_win`), keeping direct `self.win` drops
+        // distinguishable from toplevel-proxied XWayland/compositor drops.
+        let target_ok =
+            xcb.replace_property_u32_checked(target_u32, proxy_u32, win_ty, &[target_u32]);
+        let top_proxy_ok = target_ok
+            && xcb.replace_property_u32_checked(top_u32, proxy_u32, win_ty, &[target_u32]);
+        let top_aware_ok =
+            top_proxy_ok && xcb.replace_property_u32_checked(top_u32, aware_u32, atom_ty, &[5]);
+        if top_aware_ok {
+            self.xdnd_proxy_owner = top;
+            self.xdnd_proxy_set_aware = true;
+        } else if top_proxy_ok {
+            let _ = xcb.delete_property_checked(top_u32, proxy_u32);
+        }
+    }
+
+    fn xdnd_pick_file_offer_from_src(
+        &self,
+        src: c_ulong,
+        inline: Option<&[c_long]>,
+        has_type_list: bool,
+    ) -> c_ulong {
+        let candidates = [
+            self.xdnd[9],
+            self.xdnd_extra_uris[0],
+            self.xdnd_extra_uris[1],
+            self.xdnd_extra_uris[2],
+            self.xdnd_extra_uris[3],
+        ];
+        if let Some(inline_types) = inline {
+            for &cand in &candidates {
+                if cand != 0 && inline_types.contains(&(cand as c_long)) {
+                    return cand;
+                }
+            }
+        }
+        if !has_type_list || src == 0 {
+            return 0;
+        }
+        let Some(xcb) = self.xcb.as_ref() else {
+            return 0;
         };
         let type_list = self.intern(b"XdndTypeList\0");
         if type_list == 0 {
-            return false;
+            return 0;
         }
         unsafe { (self.flush)(self.dpy) };
-        xcb.get_property_u32_vec(message.data[0] as u32, type_list as u32, 4, 256)
-            .is_some_and(|atoms| atoms.contains(&(uri_atom as u32)))
+        let Some(list) = xcb.get_property_u32_vec(src as u32, type_list as u32, 4, 256) else {
+            return 0;
+        };
+        for &cand in &candidates {
+            if cand != 0 && list.contains(&(cand as u32)) {
+                return cand;
+            }
+        }
+        0
     }
-    fn fetch_xdnd_uris(&self, time: c_ulong) -> Vec<String> {
+
+    fn fetch_xdnd_uris(
+        &mut self,
+        offer_atom: c_ulong,
+        time: c_ulong,
+        is_peek: bool,
+    ) -> Vec<String> {
         let (Some(cs), Some(ctwe), Some(gwp), Some(xf)) = (
             self.convert_sel,
             self.check_typed_win_event,
@@ -3867,82 +4087,168 @@ impl X11Window {
         ) else {
             return Vec::new();
         };
-        let (sel, uri_atom, prop_atom) = (self.xdnd[7], self.xdnd[9], self.atom_prop);
-        if sel == 0 || uri_atom == 0 || prop_atom == 0 {
+        let (sel, prop_atom) = (self.xdnd[7], self.atom_prop);
+        if sel == 0 || offer_atom == 0 || prop_atom == 0 {
             return Vec::new();
         }
-        unsafe {
-            cs(self.dpy, sel, uri_atom, prop_atom, self.win, time);
-            (self.flush)(self.dpy);
-        }
-        let (deadline, fd, mut ev) = (
-            std::time::Instant::now() + std::time::Duration::from_millis(120),
-            unsafe { (self.connection_number)(self.dpy) },
-            XEventBuf([0; 48]),
-        );
-        while std::time::Instant::now() < deadline {
-            if unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0 {
-                let s = unsafe { &*(&ev as *const XEventBuf).cast::<XSelectionEvent>() };
-                if s.selection != sel || s.property == 0 {
-                    return Vec::new();
-                }
-                let (mut ty, mut fmt, mut n, mut after, mut ptr) = (0, 0, 0, 0, null_mut());
-                let ok = unsafe {
-                    gwp(
-                        self.dpy, self.win, prop_atom, 0, 65536, 1, 0, &mut ty, &mut fmt, &mut n,
-                        &mut after, &mut ptr,
-                    )
-                } == 0
-                    && !ptr.is_null();
-                let paths = if ok && ty == uri_atom && fmt == 8 && n > 0 && after == 0 {
-                    crate::dnd::parse_uri_list(unsafe {
-                        std::slice::from_raw_parts(ptr, n as usize)
-                    })
-                } else {
-                    Vec::new()
-                };
-                if !ptr.is_null() {
-                    unsafe { xf(ptr.cast()) };
-                }
-                return paths;
+        // During hover peek (`is_peek`), do a single fast non-blocking attempt (80 ms cap) so we
+        // capture eager Wayland drag offers *before* compositors like Hyprland's XWM overwrite
+        // `m_dndDataOffers[0]` with the Wayland clipboard on `dropDrag -> onKeyboardFocus`.
+        // On drop (`!is_peek`), retry briefly if the source rejects with `property == 0` while
+        // focus/selection settles.
+        let delays: &[u64] = if is_peek { &[0] } else { &[0, 15, 30, 50] };
+        let timeout_ms = if is_peek { 80 } else { 400 };
+        let fd = unsafe { (self.connection_number)(self.dpy) };
+        let mut ev = XEventBuf([0; 48]);
+        for (attempt, &delay_ms) in delays.iter().enumerate() {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
-            if fd >= 0 {
-                let mut pfd = PollFd {
-                    fd,
-                    events: POLLIN,
-                    revents: 0,
-                };
-                let _ = unsafe { poll(&mut pfd, 1, 10) };
+            // Drain any stale queued `SelectionNotify` before issuing a fresh request so a late
+            // reply from a timed-out hover peek cannot masquerade as the answer to this request.
+            while unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0 {
+            }
+            let req_time = if attempt == 0 { time } else { 0 };
+            unsafe {
+                cs(self.dpy, sel, offer_atom, prop_atom, self.win, req_time);
+                (self.flush)(self.dpy);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let mut rejected = false;
+            while std::time::Instant::now() < deadline {
+                if unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0
+                {
+                    let s = unsafe { &*(&ev as *const XEventBuf).cast::<XSelectionEvent>() };
+                    if s.selection != sel {
+                        continue;
+                    }
+                    if s.property == 0 {
+                        rejected = true;
+                        break;
+                    }
+                    let (mut ty, mut fmt, mut n, mut after, mut ptr) = (0, 0, 0, 0, null_mut());
+                    let ok = unsafe {
+                        gwp(
+                            self.dpy, self.win, s.property, 0, 65536, 1, 0, &mut ty, &mut fmt,
+                            &mut n, &mut after, &mut ptr,
+                        )
+                    } == 0
+                        && !ptr.is_null();
+                    let paths = if ok && fmt == 8 && n > 0 {
+                        let raw = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
+                        let mut parsed = crate::dnd::parse_uri_list(raw);
+                        if parsed.is_empty()
+                            && let Ok(text) = std::str::from_utf8(raw)
+                        {
+                            for line in text.lines().map(str::trim) {
+                                if line.starts_with('/') && !line.contains('\0') {
+                                    parsed.push(line.to_owned());
+                                }
+                            }
+                        }
+                        parsed
+                    } else {
+                        Vec::new()
+                    };
+                    if !ptr.is_null() {
+                        unsafe { xf(ptr.cast()) };
+                    }
+                    return paths;
+                }
+                if fd >= 0 {
+                    let mut pfd = PollFd {
+                        fd,
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    let _ = unsafe { poll(&mut pfd, 1, 10) };
+                }
+            }
+            if !rejected {
+                break;
             }
         }
         Vec::new()
     }
     fn handle_xdnd(&mut self, cm: &XClientMessageEvent) -> bool {
-        let [
-            _,
-            enter,
-            pos,
-            leave,
-            drop_ev,
-            status,
-            finished,
-            _,
-            copy,
-            uri_atom,
-        ] = self.xdnd;
+        let [_, enter, pos, leave, drop_ev, status, finished, _, copy, _] = self.xdnd;
+        let via_proxy = self.xdnd_proxy_win != 0 && cm.window == self.xdnd_proxy_win;
+        let reply_win = if via_proxy && self.xdnd_proxy_owner != 0 {
+            self.xdnd_proxy_owner
+        } else {
+            self.win
+        };
+        // Once LMB has been released on an outbound drag, any newly arriving `XdndEnter`
+        // is a fresh inbound drag (even if the compositor never sent `dnd_finished` for our
+        // previous outbound drag). Retire the stale outbound session immediately so it never
+        // blocks subsequent inbound drops as a false self-drag.
+        if cm.message_type == enter
+            && enter != 0
+            && self.outbound_drag.is_some()
+            && self.outbound_drag_lmb_released
+        {
+            if let (Some(session), Some(conn)) =
+                (self.outbound_drag.take(), self.x11rb_conn.as_deref())
+            {
+                let _ = session.supersede(conn);
+            }
+            self.outbound_drag_lmb_released = false;
+        }
+        let is_self_drag = |src: c_ulong| {
+            self.outbound_drag.is_some()
+                || src == self.win
+                || (self.xdnd_proxy_win != 0 && src == self.xdnd_proxy_win)
+        };
         if cm.message_type == enter && enter != 0 {
-            self.xdnd_src = cm.data[0] as c_ulong;
-            self.xdnd_has_uri = self.xdnd_has_file_offer(cm, uri_atom);
-            if self.xdnd_has_uri {
+            let src = cm.data[0] as c_ulong;
+            if is_self_drag(src) {
+                return true;
+            }
+            if self.xdnd_entered {
+                self.xdnd_entered = false;
+                self.queued
+                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Leave));
+            }
+            self.xdnd_src = src;
+            self.xdnd_cached_paths.clear();
+            self.xdnd_peeked = false;
+            self.xdnd_offer_atom =
+                self.xdnd_pick_file_offer_from_src(src, Some(&cm.data[2..]), cm.data[1] & 1 != 0);
+            // Direct drops targeting `self.win` are already inside our bounds: peek the URI list
+            // once while the compositor's drag offer is still active (Hyprland's XWM overwrites
+            // `m_dndDataOffers[0]` with the Wayland clipboard when `dropDrag` triggers
+            // `onKeyboardFocus -> sendSelectionToDevice`). Proxied drops on `top` defer peeking
+            // and `Enter` until `XdndPosition` confirms the pointer is inside `self.win`.
+            if !via_proxy && self.xdnd_offer_atom != 0 {
+                self.xdnd_peeked = true;
+                self.xdnd_cached_paths = self.fetch_xdnd_uris(self.xdnd_offer_atom, 0, true);
+                self.xdnd_entered = true;
                 self.queued
                     .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Enter(
-                        crate::dnd::DropData::Files(Vec::new()),
+                        crate::dnd::DropData::Files(self.xdnd_cached_paths.clone()),
                     )));
             }
             return true;
         }
         if cm.message_type == pos && pos != 0 {
-            self.xdnd_src = cm.data[0] as c_ulong;
+            let src = cm.data[0] as c_ulong;
+            if is_self_drag(src) {
+                // Always reply `XdndStatus` (reject) per XDND v5 so XWayland's XWM bridge
+                // never stalls waiting for a reply during our own outbound drag.
+                self.send_xdnd_msg(src, status, [reply_win as c_long, 0, 0, 0, 0]);
+                return true;
+            }
+            if self.xdnd_src != src {
+                if self.xdnd_entered {
+                    self.xdnd_entered = false;
+                    self.queued
+                        .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Leave));
+                }
+                self.xdnd_src = src;
+                self.xdnd_cached_paths.clear();
+                self.xdnd_peeked = false;
+                self.xdnd_offer_atom = self.xdnd_pick_file_offer_from_src(src, None, true);
+            }
             let (rx, ry) = (
                 c_int::from((cm.data[2] >> 16) as i16),
                 c_int::from(cm.data[2] as i16),
@@ -3962,13 +4268,39 @@ impl X11Window {
                     )
                 };
             }
-            let (acc, act) = if self.xdnd_has_uri {
-                (1, copy as c_long)
+            let inside = !via_proxy
+                || (wx >= 0
+                    && wy >= 0
+                    && (wx as u32) < self.cur_w.max(1)
+                    && (wy as u32) < self.cur_h.max(1));
+            let accepted = self.xdnd_offer_atom != 0 && inside;
+            if accepted && !self.xdnd_peeked && self.xdnd_cached_paths.is_empty() {
+                self.xdnd_peeked = true;
+                self.xdnd_cached_paths =
+                    self.fetch_xdnd_uris(self.xdnd_offer_atom, cm.data[3] as c_ulong, true);
+            }
+            if accepted && !self.xdnd_entered {
+                self.xdnd_entered = true;
+                self.queued
+                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Enter(
+                        crate::dnd::DropData::Files(self.xdnd_cached_paths.clone()),
+                    )));
+            } else if !accepted && self.xdnd_entered {
+                self.xdnd_entered = false;
+                self.queued
+                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Leave));
+            }
+            let (acc, act) = if accepted {
+                (3, copy as c_long)
+            } else if via_proxy && self.xdnd_offer_atom != 0 {
+                // Reject outside `self.win`, but keep bit 1 (`want_position`) set so the source
+                // keeps streaming `XdndPosition` as the pointer moves across `top` toward us.
+                (2, 0)
             } else {
                 (0, 0)
             };
-            self.send_xdnd_msg(self.xdnd_src, status, [self.win as c_long, acc, 0, 0, act]);
-            if self.xdnd_has_uri {
+            self.send_xdnd_msg(self.xdnd_src, status, [reply_win as c_long, acc, 0, 0, act]);
+            if accepted {
                 self.queued
                     .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Hover {
                         x: wx as f32,
@@ -3978,9 +4310,14 @@ impl X11Window {
             return true;
         }
         if cm.message_type == leave && leave != 0 {
-            (self.xdnd_src, self.xdnd_has_uri) = (0, false);
-            self.queued
-                .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Leave));
+            (self.xdnd_src, self.xdnd_offer_atom) = (0, 0);
+            self.xdnd_cached_paths.clear();
+            self.xdnd_peeked = false;
+            if self.xdnd_entered {
+                self.xdnd_entered = false;
+                self.queued
+                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Leave));
+            }
             return true;
         }
         if cm.message_type == drop_ev && drop_ev != 0 {
@@ -3989,8 +4326,33 @@ impl X11Window {
             } else {
                 self.xdnd_src
             };
-            let paths = if self.xdnd_has_uri {
-                self.fetch_xdnd_uris(cm.data[2] as c_ulong)
+            if is_self_drag(src) {
+                self.send_xdnd_msg(src, finished, [reply_win as c_long, 0, 0, 0, 0]);
+                return true;
+            }
+            if via_proxy && !self.xdnd_entered {
+                self.send_xdnd_msg(src, finished, [reply_win as c_long, 0, 0, 0, 0]);
+                (self.xdnd_src, self.xdnd_offer_atom) = (0, 0);
+                self.xdnd_cached_paths.clear();
+                self.xdnd_peeked = false;
+                return true;
+            }
+            let offer = if self.xdnd_offer_atom != 0 {
+                self.xdnd_offer_atom
+            } else {
+                self.xdnd_pick_file_offer_from_src(src, None, true)
+            };
+            let cached = if src == self.xdnd_src {
+                std::mem::take(&mut self.xdnd_cached_paths)
+            } else {
+                self.xdnd_cached_paths.clear();
+                Vec::new()
+            };
+            self.xdnd_peeked = false;
+            let paths = if !cached.is_empty() {
+                cached
+            } else if offer != 0 {
+                self.fetch_xdnd_uris(offer, cm.data[2] as c_ulong, false)
             } else {
                 Vec::new()
             };
@@ -3998,19 +4360,22 @@ impl X11Window {
                 src,
                 finished,
                 [
-                    self.win as c_long,
+                    reply_win as c_long,
                     c_long::from(!paths.is_empty()),
                     if paths.is_empty() { 0 } else { copy as c_long },
                     0,
                     0,
                 ],
             );
-            (self.xdnd_src, self.xdnd_has_uri) = (0, false);
+            (self.xdnd_src, self.xdnd_offer_atom, self.xdnd_entered) = (0, 0, false);
             if !paths.is_empty() {
                 self.queued
                     .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Drop(
                         crate::dnd::DropData::Files(paths),
                     )));
+            } else {
+                self.queued
+                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Leave));
             }
             return true;
         }
@@ -4149,6 +4514,20 @@ impl X11Window {
                 }
                 continue;
             }
+            if ev_type == 33 && self.xdnd_proxy_win != 0 && ev_win == self.xdnd_proxy_win {
+                let cm = unsafe { &*(&ev as *const XEventBuf).cast::<XClientMessageEvent>() };
+                let _ = self.handle_xdnd(cm);
+                continue;
+            }
+            if (ev_type == 19 || ev_type == 21)
+                && self.parent != 0
+                && (ev_win == self.win || ev_win == self.parent)
+            {
+                self.install_xdnd_proxy();
+                if ev_win != self.win {
+                    continue;
+                }
+            }
             if ev_win != self.win {
                 continue;
             }
@@ -4218,6 +4597,7 @@ impl X11Window {
                             Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)
                         ) {
                             self.outbound_drag = None;
+                            self.outbound_drag_lmb_released = false;
                             self.wake.wake();
                         }
                     }
@@ -4240,6 +4620,21 @@ impl X11Window {
                         &*(&ev as *const XEventBuf).cast::<super::dnd_outbound::XButtonEvent>()
                     };
                     self.last_input_time = btn_ev.time as u32;
+                    if btn_ev.button == 1
+                        && let (Some(session), Some(conn)) =
+                            (self.outbound_drag.as_mut(), self.x11rb_conn.as_deref())
+                    {
+                        self.outbound_drag_lmb_released = true;
+                        let syn = super::dnd_outbound::x11_synthetic_button_release(btn_ev);
+                        if !matches!(
+                            session.handle_event(conn, &syn),
+                            Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)
+                        ) {
+                            self.outbound_drag = None;
+                            self.outbound_drag_lmb_released = false;
+                            self.wake.wake();
+                        }
+                    }
                     match btn_ev.button {
                         4..=7 => {}
                         btn => self.queued.push(NativeEvent::PointerUp(
@@ -4786,6 +5181,11 @@ impl X11Window {
         {
             unsafe { fc(self.dpy, self.cur_cursor) };
             self.cur_cursor = 0;
+        }
+        self.uninstall_xdnd_proxy();
+        if self.xdnd_proxy_win != 0 {
+            unsafe { (self.destroy_win)(self.dpy, self.xdnd_proxy_win) };
+            self.xdnd_proxy_win = 0;
         }
         if self.dock_reserved
             && let Some(dp) = self.delete_prop
