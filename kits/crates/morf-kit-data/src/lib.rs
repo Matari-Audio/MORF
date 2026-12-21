@@ -7,12 +7,18 @@
 pub mod drafting;
 mod keyframe_filmstrip;
 mod response_plot;
+pub mod scope_pipeline;
 pub mod signal_plot;
 pub use keyframe_filmstrip::{
     FilmstripAction, FilmstripOutput, KEYFRAME_FILMSTRIP_H, KeyframeThumb, SINGLE_KEYFRAME_HINT,
     filmstrip_card_rect, filmstrip_card_rect_warped, keyframe_filmstrip, keyframe_filmstrip_warped,
 };
 pub use response_plot::{ResponsePlotCanvas, response_plot_canvas};
+pub use scope_pipeline::{
+    ScopeConfig, ScopeFace, ScopeFrame, ScopeGate, ScopePipeline, ScopeReducer, ScopeStyle,
+    ScopeTap, ScopeTrigger, SnapshotMeta, TriggerContext, TriggerMatch, scope_phase_lens,
+    scope_view,
+};
 
 use std::sync::Arc;
 use std::time::Instant;
