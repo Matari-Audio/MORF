@@ -1588,6 +1588,7 @@ pub(super) struct X11Window {
     close_pending: bool,
     destroyed: bool,
     keys: crate::keys::KeyGate,
+    pending_repeat_key: Option<(c_uint, c_ulong)>,
     // Checked XCB dispatcher over `dpy` (keeps Xlib owning events; zero `XSetErrorHandler`)
     xcb: Option<XcbChecked>,
     // MIT-SHM state
@@ -1601,6 +1602,7 @@ pub(super) struct X11Window {
     // Resolved libX11 symbols
     pending: unsafe extern "C" fn(Ptr) -> c_int,
     next_event: unsafe extern "C" fn(Ptr, Ptr) -> c_int,
+    peek_event: Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>,
     create_image: unsafe extern "C" fn(
         Ptr,
         Ptr,
@@ -2010,6 +2012,7 @@ impl X11Window {
             sym!(lib, "XNextEvent", unsafe extern "C" fn(Ptr, Ptr) -> c_int),
             sym!(lib, "XFlush", unsafe extern "C" fn(Ptr) -> c_int),
         );
+        let peek_event = opt_sym!(lib, "XPeekEvent", unsafe extern "C" fn(Ptr, Ptr) -> c_int);
         let create_image = sym!(
             lib,
             "XCreateImage",
@@ -2671,7 +2674,12 @@ impl X11Window {
             disconnected: false,
             close_pending: false,
             destroyed: false,
-            keys: crate::keys::KeyGate::default(),
+            keys: if parent != 0 && parent != root_win {
+                crate::keys::KeyGate::new_hosted()
+            } else {
+                crate::keys::KeyGate::default()
+            },
+            pending_repeat_key: None,
             xcb,
             shm_fns,
             shm_buf: None,
@@ -2681,6 +2689,7 @@ impl X11Window {
             ime_state,
             pending,
             next_event,
+            peek_event,
             create_image,
             put_image,
             flush,
@@ -3638,6 +3647,10 @@ impl X11Window {
         }
     }
     pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
+        if !focused {
+            self.pending_repeat_key = None;
+            self.keys.clear_held();
+        }
         let target = if focused {
             self.win
         } else if self.parent != 0 {
@@ -4058,6 +4071,19 @@ impl X11Window {
         (ks, text, false)
     }
 
+    /// Detects X11 synthetic auto-repeat `(KeyRelease, KeyPress)` pairs sharing
+    /// identical window, keycode, and server timestamp.
+    fn is_auto_repeat_pair(release: &XKeyEvent, next: &XEventBuf, win: c_ulong) -> bool {
+        // SAFETY: `XEventBuf` matches `XEvent` alignment and size; `XAnyEvent` is the common prefix.
+        let any = unsafe { &*(next as *const XEventBuf).cast::<XAnyEvent>() };
+        if any.ev_type != 2 || any.window != win {
+            return false;
+        }
+        // SAFETY: `ev_type == 2` is `KeyPress`, whose layout is `XKeyEvent`.
+        let press = unsafe { &*(next as *const XEventBuf).cast::<XKeyEvent>() };
+        press.keycode == release.keycode && press.time == release.time
+    }
+
     fn pump_x11_events(&mut self) {
         self.flush_ime_state_into_queued();
         if self.close_pending {
@@ -4110,8 +4136,24 @@ impl X11Window {
                 2 | 3 => {
                     let key_ev = unsafe { &*(&ev as *const XEventBuf).cast::<XKeyEvent>() };
                     self.last_input_time = key_ev.time as u32;
-                    let mods = x11_mods(key_ev.state as i32);
                     let is_press = ev_type == 2;
+                    if !is_press {
+                        if let Some(peek) = self.peek_event
+                            && unsafe { (self.pending)(self.dpy) } > 0
+                        {
+                            let mut next = XEventBuf([0; 48]);
+                            // SAFETY: `self.dpy` is live and `next` has `XEvent` alignment and size.
+                            unsafe { peek(self.dpy, (&mut next as *mut XEventBuf).cast()) };
+                            if Self::is_auto_repeat_pair(key_ev, &next, self.win) {
+                                self.pending_repeat_key = Some((key_ev.keycode, key_ev.time));
+                                continue;
+                            }
+                        }
+                        self.pending_repeat_key = None;
+                    }
+                    let is_repeat = is_press
+                        && self.pending_repeat_key.take() == Some((key_ev.keycode, key_ev.time));
+                    let mods = x11_mods(key_ev.state as i32);
                     let (ks, text, is_ime_commit) = self.lookup_key_event(&mut ev, is_press);
                     if is_ime_commit && !self.ime_state.is_null() {
                         unsafe {
@@ -4123,7 +4165,7 @@ impl X11Window {
                         continue;
                     }
                     let key = x11_keysym(ks, &text);
-                    if !self.keys.admit(key, &text, mods, is_press) {
+                    if !self.keys.admit_key(key, &text, mods, is_press, is_repeat) {
                         self.forward_raw_key(&ev);
                         self.queued.push(NativeEvent::KeyPassed {
                             key,
@@ -4207,6 +4249,8 @@ impl X11Window {
                     self.queued.push(NativeEvent::FocusChanged(true));
                 }
                 10 => {
+                    self.pending_repeat_key = None;
+                    self.keys.clear_held();
                     if !self.xic.is_null()
                         && let Some(f) = self.unset_ic_focus
                     {
@@ -4269,6 +4313,8 @@ impl X11Window {
                                     }
                                     self.queued.push(NativeEvent::FocusChanged(true));
                                 } else {
+                                    self.pending_repeat_key = None;
+                                    self.keys.clear_held();
                                     if !self.xic.is_null()
                                         && let Some(f) = self.unset_ic_focus
                                     {
@@ -5314,5 +5360,77 @@ mod tests {
         win.set_keyboard_focus(true);
         win.set_input_focus_window(0x07FF_FFFE, 0);
         win.destroy();
+    }
+
+    #[test]
+    fn x11_auto_repeat_pair_detection_requires_matching_window_keycode_and_time() {
+        fn make_key_event(
+            ev_type: c_int,
+            window: c_ulong,
+            keycode: c_uint,
+            time: c_ulong,
+        ) -> XEventBuf {
+            let mut buf = XEventBuf([0; 48]);
+            // SAFETY: `XEventBuf` has `XEvent` alignment and size >= `size_of::<XKeyEvent>()`.
+            let kev = unsafe { &mut *(&mut buf as *mut XEventBuf).cast::<XKeyEvent>() };
+            kev.ev_type = ev_type;
+            kev.window = window;
+            kev.keycode = keycode;
+            kev.time = time;
+            buf
+        }
+
+        let rel_buf = make_key_event(3, 42, 38, 12345);
+        // SAFETY: initialized as `XKeyEvent` above.
+        let rel = unsafe { &*(&rel_buf as *const XEventBuf).cast::<XKeyEvent>() };
+
+        let matching_press = make_key_event(2, 42, 38, 12345);
+        assert!(
+            X11Window::is_auto_repeat_pair(rel, &matching_press, 42),
+            "identical window/keycode/time KeyPress after KeyRelease is X11 auto-repeat"
+        );
+        assert!(
+            !X11Window::is_auto_repeat_pair(rel, &make_key_event(2, 42, 38, 12346), 42),
+            "different server timestamp is not auto-repeat"
+        );
+        assert!(
+            !X11Window::is_auto_repeat_pair(rel, &make_key_event(2, 42, 39, 12345), 42),
+            "different keycode is not auto-repeat"
+        );
+        assert!(
+            !X11Window::is_auto_repeat_pair(rel, &make_key_event(2, 99, 38, 12345), 42),
+            "different window is not auto-repeat"
+        );
+        assert!(
+            !X11Window::is_auto_repeat_pair(rel, &make_key_event(3, 42, 38, 12345), 42),
+            "non-KeyPress next event is not auto-repeat"
+        );
+    }
+
+    #[test]
+    fn x11_hosted_keygate_repeat_ownership_and_focus_loss_clear() {
+        let mut gate = crate::keys::KeyGate::new_hosted();
+        let none = NativeMods::default();
+        // Hosted window before any claims: unclaimed key passes to host.
+        assert!(!gate.admit_key(NativeKey::Space, " ", none, true, false));
+        // Even if text field takes focus mid-hold, repeat stays with the host.
+        gate.set(
+            &crate::KeyClaims {
+                field: crate::FieldClaim::Text,
+                ..crate::KeyClaims::default()
+            },
+            true,
+        );
+        assert!(
+            !gate.admit_key(NativeKey::Space, " ", none, true, true),
+            "auto-repeat must preserve host ownership mid-hold"
+        );
+        // Focus loss clears held keys so next fresh press evaluates live claims cleanly.
+        gate.clear_held();
+        assert!(
+            gate.admit_key(NativeKey::Space, " ", none, true, false),
+            "fresh press after focus-loss clear_held must use current claims"
+        );
+        assert!(gate.admit_key(NativeKey::Space, "", none, false, false));
     }
 }

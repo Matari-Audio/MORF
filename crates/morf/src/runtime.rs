@@ -264,6 +264,7 @@ pub struct Ui {
     layout_cache: LayoutCache,
     rects: FastMap<Id, Rect>,
     surface_flags: FastMap<Id, u8>,
+    disabled_ids: Vec<Id>,
     hit_entries: Vec<HitEntry>,
     overlay_rects: Vec<Rect>,
     scratch_overlay_cmds: Vec<PaintCmd>,
@@ -584,6 +585,7 @@ struct MemoEmit {
     cmds: Vec<PaintCmd>,
     ready: bool,
     rects: Vec<(Id, Rect)>,
+    disabled_ids: Vec<Id>,
     ancestry: Vec<(Id, Id)>,
     focus_order: Vec<Id>,
     text_input_ids: Vec<(Id, bool)>,
@@ -600,6 +602,7 @@ struct MemoRecFrame {
     span_idx: usize,
     scroll_ids: Vec<Id>,
     rects: Vec<(Id, Rect)>,
+    disabled_ids: Vec<Id>,
     ancestry: Vec<(Id, Id)>,
     scroll_bounds: Vec<(Id, ScrollBounds)>,
     nested_revs: Vec<((u64, u64), u64)>,
@@ -630,6 +633,7 @@ impl MemoRecStack {
         (f.has_live_time_shader, f.has_overlay, f.span_idx) = (false, false, span_idx);
         f.scroll_ids.clear();
         f.rects.clear();
+        f.disabled_ids.clear();
         f.ancestry.clear();
         f.scroll_bounds.clear();
         f.nested_revs.clear();
@@ -657,6 +661,7 @@ impl MemoRecStack {
             }
         }
         p.rects.extend_from_slice(&c.rects);
+        p.disabled_ids.extend_from_slice(&c.disabled_ids);
         p.ancestry.extend_from_slice(&c.ancestry);
         p.scroll_bounds.extend_from_slice(&c.scroll_bounds);
         p.nested_revs.extend_from_slice(&c.nested_revs);
@@ -1094,6 +1099,7 @@ impl Ui {
             input_clipboard: None,
             rects: FastMap::default(),
             surface_flags: FastMap::default(),
+            disabled_ids: Vec::new(),
             hit_entries: Vec::new(),
             overlay_rects: Vec::new(),
             scratch_overlay_cmds: Vec::new(),
@@ -2306,7 +2312,6 @@ impl Ui {
 
         if self.last_keys.iter().any(|k| k.key == Key::Escape) {
             self.cancel();
-            self.focused = None;
         }
         if input.pointer.pressed.is_some() {
             self.focus_visible = false;
@@ -2678,6 +2683,7 @@ impl Ui {
         (self.min_size, self.preferred_size) = (min_sz, pref_sz);
         let t2 = std::time::Instant::now();
         self.rects.clear();
+        self.disabled_ids.clear();
         self.overlay_rects.clear();
         self.scroll_bounds.clear();
         self.focus_order.clear();
@@ -2836,9 +2842,25 @@ impl Ui {
         for &id in &self.focus_order {
             *self.surface_flags.entry(id).or_insert(0) |= SURFACE_FOCUSABLE;
         }
+        for &id in &self.disabled_ids {
+            *self.surface_flags.entry(id).or_insert(0) |= SURFACE_DISABLED;
+        }
         for h in &self.hit_entries {
             if h.disabled && h.id.is_named() {
                 *self.surface_flags.entry(h.id).or_insert(0) |= SURFACE_DISABLED;
+            }
+        }
+        // Prune keyboard focus if the focused element was not emitted in this frame or became disabled.
+        // Uses clip-independent emitted state (`focus_order` + `rects`/`surface_flags`) so scrolling
+        // a focused control outside a scroll viewport clip rect preserves keyboard focus.
+        if let Some(focused_id) = self.focused {
+            let still_live = self.focus_order.contains(&focused_id)
+                || (self.rects.contains_key(&focused_id)
+                    && (self.surface_flags.get(&focused_id).copied().unwrap_or(0)
+                        & SURFACE_DISABLED)
+                        == 0);
+            if !still_live {
+                (self.focused, self.focus_visible) = (None, false);
             }
         }
         self.keyed.publish(&mut self.last_scene.keyed);
@@ -3042,6 +3064,7 @@ impl Ui {
             ctx.base_cmds.append(&mut e.cmds);
             e.ready = false;
             self.rects.extend(e.rects.iter().copied());
+            self.disabled_ids.extend_from_slice(&e.disabled_ids);
             for &(c, p) in &e.ancestry {
                 self.ancestry.link(c, p);
             }
@@ -3093,6 +3116,7 @@ impl Ui {
                     }
                 }
                 top.rects.extend_from_slice(&e.rects);
+                top.disabled_ids.extend_from_slice(&e.disabled_ids);
                 top.ancestry.extend_from_slice(&e.ancestry);
                 top.scroll_bounds.extend_from_slice(&e.scroll_bounds);
                 top.nested_revs.push((key, slot_rev));
@@ -3195,6 +3219,7 @@ impl Ui {
                 (e.node_count, e.ready) = (self.last_scene.node_count - nc0, false);
                 e.cmds.clear();
                 e.rects.clone_from(&f.rects);
+                e.disabled_ids.clone_from(&f.disabled_ids);
                 e.ancestry.clone_from(&f.ancestry);
                 e.scroll_bounds.clone_from(&f.scroll_bounds);
                 e.nested_revs.clone_from(&f.nested_revs);
@@ -3369,6 +3394,12 @@ impl Ui {
             self.rects.insert(id, rect);
             if rec {
                 self.memo_rec.top_mut().rects.push((id, rect));
+            }
+            if is_disabled {
+                self.disabled_ids.push(id);
+                if rec {
+                    self.memo_rec.top_mut().disabled_ids.push(id);
+                }
             }
             if let Some(p) = parent {
                 self.ancestry.link(id, p);
@@ -4449,15 +4480,21 @@ impl Ui {
         (
             self.hovered,
             self.focused,
+            self.focus_visible,
             self.active_scrollbar,
             self.hovered_scrollbar,
-        ) = (None, None, None, None);
+        ) = (None, None, false, None, None);
+        self.held_by = [None; 2];
+        self.last_click = None;
         (self.grip_drag, self.pending_host_resize) = (None, None);
         self.edits.clone()
     }
     pub fn cancel(&mut self) {
         self.gesture.cancel();
         self.held_keys.clear();
+        (self.focused, self.focus_visible) = (None, false);
+        self.held_by = [None; 2];
+        self.last_click = None;
         (self.grip_drag, self.pending_host_resize) = (None, None);
         let act_sb = self.active_scrollbar.take();
         let hov_sb = self.hovered_scrollbar.take();

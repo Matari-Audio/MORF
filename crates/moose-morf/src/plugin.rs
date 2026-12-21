@@ -946,6 +946,7 @@ struct ColdCommands {
     activation_token: Option<String>,
     dock_thickness: Option<u32>,
     backdrop: Option<Backdrop>,
+    focus: Option<bool>,
     request_close: bool,
 }
 
@@ -1033,7 +1034,9 @@ impl EditorMailbox {
             (None, None) => {}
         }
         if self.visibility_dirty.swap(false, Ordering::AcqRel) {
-            mgr.set_host_visibility(self.host_visible.load(Ordering::Acquire));
+            let visible = self.host_visible.load(Ordering::Acquire);
+            ed.window_mut().set_visible(visible);
+            mgr.set_host_visibility(visible);
         }
         let cold = {
             let mut g = lock_unpoison(&self.cold);
@@ -1043,6 +1046,7 @@ impl EditorMailbox {
                 g.activation_token.take(),
                 g.dock_thickness.take(),
                 g.backdrop.take(),
+                g.focus.take(),
                 std::mem::take(&mut g.request_close),
             )
         };
@@ -1062,7 +1066,10 @@ impl EditorMailbox {
             self.granted_backdrop
                 .store(backdrop_to_u8(ed.set_backdrop(backdrop)), Ordering::Release);
         }
-        if cold.5 {
+        if let Some(focused) = cold.5 {
+            let _ = ed.handle_event(morf_os::NativeEvent::FocusChanged(focused));
+        }
+        if cold.6 {
             let _ = ed.handle_event(morf_os::NativeEvent::CloseRequested);
         }
     }
@@ -1797,6 +1804,7 @@ pub struct PluginEditor {
     last_activation_token: Option<String>,
     active_ctx: Option<PluginContext>,
     active: Option<ActiveEditor>,
+    lifecycle: moose_core::EditorLifecycle,
 }
 
 impl Debug for PluginEditor {
@@ -1865,6 +1873,7 @@ impl PluginEditor {
             last_activation_token: None,
             active_ctx: None,
             active: None,
+            lifecycle: moose_core::EditorLifecycle::new(),
         }
     }
 
@@ -2077,6 +2086,7 @@ impl PluginEditor {
             last_activation_token: None,
             active_ctx: None,
             active: None,
+            lifecycle: moose_core::EditorLifecycle::new(),
         }
     }
 
@@ -2411,9 +2421,17 @@ impl PluginEditor {
         opts
     }
 
+    /// Explicit host view lifecycle state (`created`, `attached`, `visible`, `destroyed`,
+    /// and callback-invalidation generation token).
+    #[must_use]
+    pub const fn lifecycle(&self) -> moose_core::EditorLifecycle {
+        self.lifecycle
+    }
+
     /// The host showed (`true`) or hid (`false`) the editor without destroying it.
     /// Plugin floating windows hide and return with it without changing [`Self::plugin_window_count`].
     pub fn host_visibility(&mut self, visible: bool) {
+        let _ = self.lifecycle.set_visible(visible);
         self.notify_mailbox(|mb| {
             mb.host_visible.store(visible, Ordering::Release);
             mb.visibility_dirty.store(true, Ordering::Release);
@@ -2588,6 +2606,9 @@ impl PluginEditor {
             thread,
             done,
         });
+        let _ = self.lifecycle.mark_created();
+        let _ = self.lifecycle.mark_attached();
+        let _ = self.lifecycle.set_visible(true);
     }
 
     #[cfg(test)]
@@ -2700,6 +2721,9 @@ impl PluginEditor {
             hook(Some(wake.clone()));
         }
         self.active = Some(ActiveEditor::Embedded(slot));
+        let _ = self.lifecycle.mark_created();
+        let _ = self.lifecycle.mark_attached();
+        let _ = self.lifecycle.set_visible(true);
         if !is_top_level && let Some(dock) = &self.docking {
             dock.shared
                 .on_embedded_open(&ctx_for_dock, host_backend, self.size, wake);
@@ -3169,6 +3193,75 @@ impl Editor for PluginEditor {
             _ => false,
         }
     }
+    fn set_visible(&mut self, visible: bool) -> bool {
+        if !self.is_open() || !self.lifecycle.set_visible(visible) {
+            return false;
+        }
+        match &self.active {
+            Some(ActiveEditor::Embedded(slot)) => {
+                slot.mailbox.host_visible.store(visible, Ordering::Release);
+                slot.mailbox
+                    .visibility_dirty
+                    .store(false, Ordering::Release);
+                let _ = slot.with(|h| {
+                    h.ed.window_mut().set_visible(visible);
+                    h.mgr.set_host_visibility(visible);
+                });
+                true
+            }
+            Some(ActiveEditor::Threaded { mailbox, wake, .. }) => {
+                mailbox.host_visible.store(visible, Ordering::Release);
+                mailbox.visibility_dirty.store(true, Ordering::Release);
+                wake.wake();
+                true
+            }
+            None => false,
+        }
+    }
+    fn on_host_view_event(&mut self, event: moose_core::HostViewEvent) -> bool {
+        match event {
+            moose_core::HostViewEvent::Visibility(visible) => self.set_visible(visible),
+            moose_core::HostViewEvent::ScaleFactor(scale) => {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return false;
+                }
+                self.set_scale_factor(scale);
+                true
+            }
+            moose_core::HostViewEvent::ParentAttached(attached) => {
+                if attached {
+                    self.lifecycle.mark_attached()
+                } else {
+                    self.lifecycle.mark_detached()
+                }
+            }
+            moose_core::HostViewEvent::Focus(focused) => match &self.active {
+                Some(ActiveEditor::Embedded(slot)) => slot
+                    .with(|h| {
+                        let _ =
+                            h.ed.handle_event(morf_os::NativeEvent::FocusChanged(focused));
+                        h.pump(&slot.mailbox);
+                        true
+                    })
+                    .unwrap_or(false),
+                Some(ActiveEditor::Threaded {
+                    mailbox,
+                    wake,
+                    thread,
+                    ..
+                }) => {
+                    if thread.is_finished() {
+                        return false;
+                    }
+                    lock_unpoison(&mailbox.cold).focus = Some(focused);
+                    wake.wake();
+                    true
+                }
+                None => false,
+            },
+            moose_core::HostViewEvent::Wheel(_) | _ => false,
+        }
+    }
     fn wants_write(&self) -> bool {
         match &self.active {
             Some(ActiveEditor::Embedded(slot)) => {
@@ -3233,6 +3326,7 @@ impl Editor for PluginEditor {
 
     fn close(&mut self) {
         self.is_top_level = false;
+        let _ = self.lifecycle.mark_destroyed();
         let Some(active) = self.active.take() else {
             if let Some(hook) = &self.on_close {
                 hook();
@@ -4776,5 +4870,94 @@ mod child_window_tests {
             "host retired re-entrantly during pump_embedded_slot_by_key must not be reinserted into EMBEDDED_TABLE"
         );
         editor.close();
+    }
+
+    #[test]
+    fn plugin_editor_wires_moose_core_editor_lifecycle_hide_resize_show_and_destroy() {
+        use moose_core::HostViewEvent;
+
+        struct LifecycleView;
+        impl View for LifecycleView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(320.0, 200.0).fill(Color::from_rgba8(20, 24, 28, 255))
+            }
+        }
+
+        let mut editor =
+            PluginEditor::new("LifecycleTest", (320, 200), (160, 100), |_| LifecycleView);
+        let init = editor.lifecycle();
+        assert!(
+            !init.is_created() && !init.is_attached() && !init.is_visible() && !init.is_destroyed()
+        );
+        assert!(
+            !editor.set_visible(true),
+            "closed editor rejects set_visible"
+        );
+
+        // Open embedded headless editor (same path as macOS/Win32/Wayland embedded hosts).
+        let ctx = empty_test_ctx();
+        editor.open_embedded_window(
+            NativeWindow::open(ParentWindow::Headless, 320, 200, "LifecycleTest"),
+            ctx,
+        );
+        assert!(editor.is_open());
+        let open_lc = editor.lifecycle();
+        let gen1 = open_lc.generation();
+        assert!(
+            open_lc.is_created()
+                && open_lc.is_attached()
+                && open_lc.is_visible()
+                && !open_lc.is_destroyed()
+                && open_lc.can_resize()
+                && open_lc.is_callback_valid(gen1)
+        );
+
+        // Hide preserves open state, attachment, generation, and resize eligibility.
+        assert!(editor.set_visible(false));
+        assert!(editor.is_open(), "hide must not close the editor");
+        let hidden_lc = editor.lifecycle();
+        assert!(
+            hidden_lc.is_created()
+                && hidden_lc.is_attached()
+                && !hidden_lc.is_visible()
+                && !hidden_lc.is_destroyed()
+                && hidden_lc.can_resize()
+                && hidden_lc.is_callback_valid(gen1)
+        );
+
+        // Resize while hidden succeeds and persists across show.
+        assert!(editor.set_size(480, 300));
+        assert_eq!(editor.size(), (480, 300));
+        assert!(editor.on_host_view_event(HostViewEvent::Visibility(true)));
+        assert!(editor.lifecycle().is_visible());
+        assert_eq!(editor.size(), (480, 300));
+
+        // Host view events: Focus, ScaleFactor, Wheel (unhandled), ParentAttached.
+        assert!(editor.on_host_view_event(HostViewEvent::Focus(false)));
+        assert!(editor.on_host_view_event(HostViewEvent::ScaleFactor(1.5)));
+        assert!(!editor.on_host_view_event(HostViewEvent::ScaleFactor(0.0)));
+        assert!(!editor.on_host_view_event(HostViewEvent::Wheel(1.0)));
+        assert!(editor.on_host_view_event(HostViewEvent::ParentAttached(false)));
+        assert!(!editor.lifecycle().is_attached() && !editor.lifecycle().is_visible());
+        assert!(!editor.lifecycle().is_callback_valid(gen1));
+        assert!(editor.on_host_view_event(HostViewEvent::ParentAttached(true)));
+        assert!(editor.lifecycle().is_attached());
+
+        // Close marks destroyed and invalidates callback generation idempotently.
+        let gen_before_close = editor.lifecycle().generation();
+        editor.close();
+        assert!(!editor.is_open());
+        let closed_lc = editor.lifecycle();
+        assert!(
+            !closed_lc.is_created()
+                && !closed_lc.is_attached()
+                && !closed_lc.is_visible()
+                && closed_lc.is_destroyed()
+                && !closed_lc.is_callback_valid(gen_before_close)
+        );
+        // Second close is an idempotent no-op.
+        let gen_after_close = closed_lc.generation();
+        editor.close();
+        assert_eq!(editor.lifecycle().generation(), gen_after_close);
     }
 }

@@ -2487,10 +2487,7 @@ impl NativeWindow {
             #[cfg(target_os = "windows")]
             Backend::Win32(w) => w.set_keyboard_focus(focused),
             #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => {
-                w.set_keyboard_focus(focused);
-                focused
-            }
+            Backend::AppKit(w) => w.set_keyboard_focus(focused),
         }
     }
 

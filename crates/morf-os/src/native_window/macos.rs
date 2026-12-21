@@ -14,7 +14,7 @@ use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, Message, msg
 use objc2_app_kit::{
     NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSCursor,
     NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSDragOperation, NSDraggingInfo,
-    NSEvent, NSEventModifierFlags, NSPanel, NSPasteboard, NSScreen, NSTrackingArea,
+    NSEvent, NSEventModifierFlags, NSEventType, NSPanel, NSPasteboard, NSScreen, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectState,
     NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
     NSWindowOrderingMode, NSWindowStyleMask,
@@ -808,6 +808,7 @@ struct AppKitEventQueue {
     dock: Option<crate::shell::DockOptions>,
     owned_panel: Option<*mut NSWindow>,
     observing_screen_params: bool,
+    observing_window_resign_key: bool,
 }
 
 thread_local! {
@@ -1098,9 +1099,15 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
     };
     // SAFETY: `view` is a subclass of `NSView`; forwarding `viewDidMoveToWindow` to superclass.
     let _: () = unsafe { msg_send![super(view, NSView::class()), viewDidMoveToWindow] };
+    unregister_window_resign_key_observer(view);
     let Some(win) = view.window() else {
+        with_view(view, |q| {
+            q.observing_window_resign_key = false;
+            q.keys.clear_held();
+        });
         return;
     };
+    let observing_resign = register_window_resign_key_observer(view, &win);
     let scale = query_scale(view);
     let r = view.bounds();
     let (pw, ph) = (
@@ -1108,6 +1115,7 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
         (r.size.height * scale).round().max(1.0) as u32,
     );
     let scale_changed = with_view(view, |q| {
+        q.observing_window_resign_key = observing_resign;
         let sc = (q.scale - scale).abs() > 1e-4;
         if sc {
             q.scale = scale;
@@ -1270,6 +1278,7 @@ extern "C-unwind" fn lose_focus_imp(view: *const NSView, _cmd: Sel) -> Bool {
     // SAFETY: AppKit invokes `resignFirstResponder` with a live `NSView` receiver.
     if let Some(view) = unsafe { view.as_ref() } {
         with_view(view, |q| {
+            q.keys.clear_held();
             if !q.marked_text.is_empty() {
                 q.marked_text.clear();
                 q.events.push_ime(NativeImeEvent::Clear);
@@ -1278,6 +1287,19 @@ extern "C-unwind" fn lose_focus_imp(view: *const NSView, _cmd: Sel) -> Bool {
         });
     }
     Bool::YES
+}
+
+extern "C-unwind" fn window_did_resign_key_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    _notification: *const AnyObject,
+) {
+    // SAFETY: AppKit invokes `windowDidResignKey:` with our live delegate `NSView`.
+    if let Some(view) = unsafe { view.as_ref() } {
+        with_view(view, |q| {
+            q.keys.clear_held();
+        });
+    }
 }
 
 extern "C-unwind" fn request_close_imp(
@@ -1417,7 +1439,11 @@ extern "C-unwind" fn perform_key_equivalent_imp(
         let unmodified = ns_event_chars_ignoring_mods(ev);
         let typed = ns_event_chars(ev);
         let key = macos_key_from_parts(code, &unmodified, &typed);
-        let kept = with_view(view, |q| q.keys.admit(key, &typed, mods, true)).unwrap_or(false);
+        let is_repeat = ev.r#type() == NSEventType::KeyDown && ev.isARepeat();
+        let kept = with_view(view, |q| {
+            q.keys.admit_key(key, &typed, mods, true, is_repeat)
+        })
+        .unwrap_or(false);
         if kept {
             record_event_time(view, ev);
             push_view_event(
@@ -1447,7 +1473,13 @@ fn admit_key(
     let unmodified = ns_event_chars_ignoring_mods(ev);
     let text = ns_event_chars(ev);
     let (key, mods) = (macos_key_from_parts(code, &unmodified, &text), ns_mods(ev));
-    if with_view(view, |q| q.keys.admit(key, &text, mods, pressed)).unwrap_or(true) {
+    // `NSEvent::isARepeat` is only valid on `NSEventType::KeyDown` (AppKit raises otherwise).
+    let is_repeat = pressed && ev.r#type() == NSEventType::KeyDown && ev.isARepeat();
+    if with_view(view, |q| {
+        q.keys.admit_key(key, &text, mods, pressed, is_repeat)
+    })
+    .unwrap_or(true)
+    {
         record_event_time(view, ev);
         return Some((key, text, mods));
     }
@@ -1816,6 +1848,16 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
                     as extern "C-unwind" fn(*const NSView, Sel, *const NSWindow) -> Bool,
             );
             builder.add_method(
+                sel!(windowDidResignKey:),
+                window_did_resign_key_imp
+                    as extern "C-unwind" fn(*const NSView, Sel, *const AnyObject),
+            );
+            builder.add_method(
+                sel!(morfWindowDidResignKey:),
+                window_did_resign_key_imp
+                    as extern "C-unwind" fn(*const NSView, Sel, *const AnyObject),
+            );
+            builder.add_method(
                 sel!(draggingEntered:),
                 drag_entered_imp
                     as extern "C-unwind" fn(
@@ -2027,6 +2069,47 @@ fn unregister_screen_params_observer(view: &NSView) {
     }
 }
 
+fn register_window_resign_key_observer(view: &NSView, win: &NSWindow) -> bool {
+    let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") else {
+        return false;
+    };
+    let notif_name = NSString::from_str("NSWindowDidResignKeyNotification");
+    // SAFETY: `NSNotificationCenter.defaultCenter` is valid on main thread; observer is removed on window change and in `destroy`.
+    unsafe {
+        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+        if center.is_null() {
+            return false;
+        }
+        let _: () = msg_send![
+            center,
+            addObserver: view,
+            selector: sel!(morfWindowDidResignKey:),
+            name: &*notif_name,
+            object: win
+        ];
+    }
+    true
+}
+
+fn unregister_window_resign_key_observer(view: &NSView) {
+    let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") else {
+        return;
+    };
+    let notif_name = NSString::from_str("NSWindowDidResignKeyNotification");
+    // SAFETY: Passing `object: nil` removes any `NSWindowDidResignKeyNotification` observation for `view` across window changes and teardown.
+    unsafe {
+        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+        if !center.is_null() {
+            let _: () = msg_send![
+                center,
+                removeObserver: view,
+                name: &*notif_name,
+                object: null::<AnyObject>()
+            ];
+        }
+    }
+}
+
 fn alloc_custom_view(
     cls: &'static AnyClass,
     frame: NSRect,
@@ -2060,7 +2143,7 @@ fn query_scale(view_or_parent: &NSView) -> f64 {
     }
 }
 
-fn setup_view(view: &NSView, scale: f64, family: usize) {
+fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
     let r = view.bounds();
     let init_phys = (
         (r.size.width * scale).round().max(1.0) as u32,
@@ -2080,13 +2163,18 @@ fn setup_view(view: &NSView, scale: f64, family: usize) {
                 drag_event: None,
                 last_pos: (0.0, 0.0),
                 last_input_ms: 0,
-                keys: crate::keys::KeyGate::default(),
+                keys: if hosted {
+                    crate::keys::KeyGate::new_hosted()
+                } else {
+                    crate::keys::KeyGate::default()
+                },
                 ime_rect: None,
                 marked_text: String::new(),
                 ime_handled_keydown: false,
                 dock: None,
                 owned_panel: None,
                 observing_screen_params: false,
+                observing_window_resign_key: false,
             },
         );
     });
@@ -2199,7 +2287,7 @@ impl AppKitWindow {
                 let view = alloc_custom_view(view_cls, view_rect, mtm)
                     .ok_or(WindowError::WindowCreateFailed)?;
                 let family = view_key(&view);
-                setup_view(&view, scale, family);
+                setup_view(&view, scale, family, false);
                 win.setLevel(3);
                 win.setCollectionBehavior(
                     NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -2270,7 +2358,7 @@ impl AppKitWindow {
                 let view = alloc_custom_view(view_cls, view_rect, mtm)
                     .ok_or(WindowError::WindowCreateFailed)?;
                 let family = view_key(&view);
-                setup_view(&view, scale, family);
+                setup_view(&view, scale, family, false);
                 // SAFETY: `Retained<NSWindow>` owns the panel lifetime; disable AppKit release-on-close.
                 unsafe { win.setReleasedWhenClosed(false) };
                 win.setDelegate(Some(view_as_window_delegate(&view)));
@@ -2304,7 +2392,7 @@ impl AppKitWindow {
             );
             let view = alloc_custom_view(cls, frame, mtm).ok_or(WindowError::WindowCreateFailed)?;
             let family = view_key(&view);
-            setup_view(&view, scale, family);
+            setup_view(&view, scale, family, true);
             parent_view.addSubview(&view);
             Ok(Self {
                 view,
@@ -2636,7 +2724,7 @@ impl AppKitWindow {
             );
             let view = alloc_custom_view(view_cls, view_rect, mtm)
                 .ok_or(WindowError::WindowCreateFailed)?;
-            setup_view(&view, scale, self.family);
+            setup_view(&view, scale, self.family, false);
             // SAFETY: `Retained<NSWindow>` owns the panel lifetime; disable AppKit release-on-close.
             unsafe { panel.setReleasedWhenClosed(false) };
             panel.setDelegate(Some(view_as_window_delegate(&view)));
@@ -2683,20 +2771,39 @@ impl AppKitWindow {
         with_view(&self.view, |q| q.keys.set(claims, hosted));
     }
 
-    pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
+    pub(super) fn set_keyboard_focus(&mut self, focused: bool) -> bool {
         if require_main_thread("set_keyboard_focus").is_none() {
-            return;
+            return false;
         }
-        if let Some(win) = self.view.window() {
-            if focused {
-                let _ = win.makeFirstResponder(Some(&self.view));
-            } else if let Some(parent_ptr) = self.parent {
+        let view_is_first_responder = |win: &NSWindow, view: &NSView| -> bool {
+            win.firstResponder().is_some_and(|fr| {
+                std::ptr::eq(
+                    Retained::as_ptr(&fr).cast::<AnyObject>(),
+                    std::ptr::from_ref(view).cast::<AnyObject>(),
+                )
+            })
+        };
+        let Some(win) = self.view.window() else {
+            if !focused {
+                with_view(&self.view, |q| q.keys.clear_held());
+            }
+            return false;
+        };
+        if focused {
+            win.makeFirstResponder(Some(&self.view)) && view_is_first_responder(&win, &self.view)
+        } else {
+            let resigned = if let Some(parent_ptr) = self.parent {
                 // SAFETY: `parent_ptr` is the live host `NSView` passed to `open_with_options`.
                 let parent_view = unsafe { parent_ptr.as_ref() };
-                let _ = win.makeFirstResponder(Some(parent_view));
+                win.makeFirstResponder(Some(parent_view)) || win.makeFirstResponder(None)
             } else {
-                let _ = win.makeFirstResponder(None);
+                win.makeFirstResponder(None)
+            };
+            let still_focused = !resigned && view_is_first_responder(&win, &self.view);
+            if !still_focused {
+                with_view(&self.view, |q| q.keys.clear_held());
             }
+            still_focused
         }
     }
 
@@ -2977,18 +3084,24 @@ impl AppKitWindow {
         autoreleasepool(|_| {
             // Invalidate Rust callback state first so no nested AppKit notification during
             // close/removeFromSuperview can observe half-torn-down state.
-            let was_observing = VIEWS
+            let (was_observing_screen, was_observing_resign) = VIEWS
                 .try_with(|views| {
-                    views.borrow_mut().remove(&key).is_some_and(|mut q| {
-                        q.owned_panel = None;
-                        q.drag_event = None;
-                        q.event_waker = None;
-                        q.observing_screen_params
-                    })
+                    views
+                        .borrow_mut()
+                        .remove(&key)
+                        .map_or((false, false), |mut q| {
+                            q.owned_panel = None;
+                            q.drag_event = None;
+                            q.event_waker = None;
+                            (q.observing_screen_params, q.observing_window_resign_key)
+                        })
                 })
-                .unwrap_or(false);
-            if was_observing {
+                .unwrap_or((false, false));
+            if was_observing_screen {
                 unregister_screen_params_observer(&self.view);
+            }
+            if was_observing_resign {
+                unregister_window_resign_key_observer(&self.view);
             }
             self.view.unregisterDraggedTypes();
             let areas = self.view.trackingAreas();
