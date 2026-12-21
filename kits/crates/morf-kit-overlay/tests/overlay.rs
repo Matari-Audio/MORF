@@ -8,7 +8,8 @@ use morf::prelude::{Input, Key, Len, Vec2, col, row};
 use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit::{Face, Family, Tokens, Tone, Type, ink_text};
 use morf_kit_overlay::{
-    FilePathAction, FilePathMenuActions, clamped_modal_bounds, drawer, file_path_menu, menu, select,
+    FilePathAction, FilePathMenuActions, PopoverHeader, clamped_modal_bounds, dismiss_popover,
+    drawer, file_path_menu, menu, popover_frame, select,
 };
 
 #[test]
@@ -817,4 +818,87 @@ fn popup_item_paints_inset_focus_ring_when_tab_focused() {
         !near(outside_after, danger, 24),
         "popup_item Ring::Inset must not bleed outside bounds: outside={outside_after:?}"
     );
+}
+
+#[test]
+fn popover_frame_renders_header_close_and_dismisses_consistently() {
+    let t = Tokens::default();
+    let mut b = Bench::new((600.0, 400.0));
+    let mut open = true;
+    let mut build = |ui: &mut Ui| {
+        if open && dismiss_popover(ui, Some("anchor"), "pop") {
+            open = false;
+        }
+        let anchor = row([]).w(80.0).h(t.size.control).id("anchor");
+        if open {
+            let body = vec![ink_text(
+                &t,
+                "Body",
+                Type::Body,
+                Face::Body,
+                t.tone(Tone::Ink),
+            )];
+            let pop = popover_frame(
+                ui,
+                &t,
+                "pop",
+                Some(PopoverHeader::titled("Inspector")),
+                body,
+            )
+            .w(220.0)
+            .pin("anchor");
+            col([anchor, pop]).pad(t.space.m)
+        } else {
+            col([anchor]).pad(t.space.m)
+        }
+    };
+    b.frame(Default::default(), &mut build);
+    b.frame(Default::default(), &mut build);
+    let pop_rect = b.rect("pop");
+    let close_rect = b.rect("pop.close");
+    assert!(
+        close_rect.x >= pop_rect.x + pop_rect.w * 0.5,
+        "close button sits on the right side of the header: {close_rect:?} in {pop_rect:?}"
+    );
+    assert!(
+        close_rect.y >= pop_rect.y && close_rect.y + close_rect.h <= pop_rect.y + pop_rect.h,
+        "close button sits inside popover: {close_rect:?} in {pop_rect:?}"
+    );
+    // Clicking the close button dismisses the popover.
+    b.click(centre(close_rect), &mut build);
+    drop(build);
+    assert!(!open, "close button must fire dismiss_popover");
+
+    // Clicking outside dismisses the popover.
+    let mut open = true;
+    let mut build = |ui: &mut Ui| {
+        if open && dismiss_popover(ui, Some("anchor"), "pop") {
+            open = false;
+        }
+        let anchor = row([]).w(80.0).h(t.size.control).id("anchor");
+        let pop = popover_frame(ui, &t, "pop", Some(PopoverHeader::titled("Opts")), vec![])
+            .w(200.0)
+            .pin("anchor");
+        col([anchor, pop]).pad(t.space.m)
+    };
+    b.frame(Default::default(), &mut build);
+    b.frame(Default::default(), &mut build);
+    b.click(Vec2::new(560.0, 360.0), &mut build);
+    drop(build);
+    assert!(!open, "outside press must fire dismiss_popover");
+
+    // Escape dismisses the popover.
+    let mut open = true;
+    let mut build = |ui: &mut Ui| {
+        if open && dismiss_popover(ui, None, "pop") {
+            open = false;
+        }
+        let pop =
+            popover_frame(ui, &t, "pop", Some(PopoverHeader::titled("Opts")), vec![]).w(200.0);
+        col([pop]).pad(t.space.m)
+    };
+    b.frame(Default::default(), &mut build);
+    b.key(Key::Escape, &mut build);
+    drop(build);
+    assert!(!open, "Escape must fire dismiss_popover");
 }

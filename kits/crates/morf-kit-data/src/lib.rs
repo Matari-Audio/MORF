@@ -5,8 +5,13 @@
 
 #[cfg(feature = "drafting")]
 pub mod drafting;
+mod keyframe_filmstrip;
 mod response_plot;
 pub mod signal_plot;
+pub use keyframe_filmstrip::{
+    FilmstripAction, FilmstripOutput, KEYFRAME_FILMSTRIP_H, KeyframeThumb, SINGLE_KEYFRAME_HINT,
+    filmstrip_card_rect, filmstrip_card_rect_warped, keyframe_filmstrip, keyframe_filmstrip_warped,
+};
 pub use response_plot::{ResponsePlotCanvas, response_plot_canvas};
 
 use std::sync::Arc;

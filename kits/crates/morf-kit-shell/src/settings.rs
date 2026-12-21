@@ -118,6 +118,8 @@ impl<'a> LazySettingsTab<'a> {
 pub struct SettingsSpec<'a> {
     pub id: &'a str,
     pub title: &'a str,
+    pub version: Option<&'a str>,
+    pub width: Option<f32>,
     pub layout: SettingsLayout,
     pub show_common_tab: bool,
     pub common_tab_label: &'a str,
@@ -132,6 +134,8 @@ impl<'a> SettingsSpec<'a> {
         Self {
             id,
             title: "Settings",
+            version: None,
+            width: None,
             layout: SettingsLayout::Sidebar,
             show_common_tab: true,
             common_tab_label: "General",
@@ -139,6 +143,45 @@ impl<'a> SettingsSpec<'a> {
             footer: Vec::new(),
         }
     }
+
+    /// Displays a subtle version label in the panel header (prefixed with `v` unless already prefixed).
+    #[must_use]
+    pub fn version(mut self, version: &'a str) -> Self {
+        self.version = Some(version);
+        self
+    }
+
+    /// Sets an explicit panel width (useful when embedding the settings panel inside a popover).
+    #[must_use]
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+}
+
+fn format_version_tag(version: &str) -> Option<String> {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.starts_with('v') || trimmed.starts_with('V') {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("v{trimmed}"))
+    }
+}
+
+fn header_row(t: &Tokens, id: &str, heading: &str, version: Option<&str>, close_btn: El) -> El {
+    let mut items = vec![ink_text(t, heading, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1)];
+    if let Some(ver) = version.and_then(format_version_tag) {
+        items.push(
+            ink_text(t, ver, Type::Caption, Face::Mono, t.tone(Tone::Dim))
+                .lines(1)
+                .id(format!("{id}.version")),
+        );
+    }
+    items.push(spacer());
+    items.push(close_btn);
+    row(items).gap(t.space.s).align(Align::Center)
 }
 
 /// Configuration for [`settings_panel_lazy`].
@@ -146,6 +189,10 @@ impl<'a> SettingsSpec<'a> {
 pub struct LazySettingsSpec<'a> {
     pub id: &'a str,
     pub title: &'a str,
+    /// Optional compact version label displayed beside the header title (e.g. `"1.3.3"` -> `"v1.3.3"`).
+    pub version: Option<&'a str>,
+    /// Optional explicit panel width in logical pixels (defaults to `560 px` for `Sidebar`, `420 px` for `Tabs`).
+    pub width: Option<f32>,
     pub layout: SettingsLayout,
     pub show_common_tab: bool,
     pub common_tab_label: &'a str,
@@ -160,12 +207,28 @@ impl<'a> LazySettingsSpec<'a> {
         Self {
             id,
             title: "Settings",
+            version: None,
+            width: None,
             layout: SettingsLayout::Sidebar,
             show_common_tab: true,
             common_tab_label: "General",
             custom_tabs: Vec::new(),
             footer: Vec::new(),
         }
+    }
+
+    /// Displays a subtle muted version tag beside the Settings header title.
+    #[must_use]
+    pub const fn version(mut self, version: &'a str) -> Self {
+        self.version = Some(version);
+        self
+    }
+
+    /// Overrides the default panel width in logical pixels.
+    #[must_use]
+    pub const fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
     }
 }
 
@@ -485,6 +548,8 @@ pub fn settings_panel(
         LazySettingsSpec {
             id: spec.id,
             title: spec.title,
+            version: spec.version,
+            width: spec.width,
             layout: spec.layout,
             show_common_tab: spec.show_common_tab,
             common_tab_label: spec.common_tab_label,
@@ -621,14 +686,13 @@ pub fn settings_panel_lazy(
     let mut pane_items: Vec<El> = Vec::new();
     match spec.layout {
         SettingsLayout::Sidebar => {
-            let header = row([
-                ink_text(t, &active_label, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
-                spacer(),
+            pane_items.push(header_row(
+                t,
+                spec.id,
+                &active_label,
+                spec.version,
                 close_btn,
-            ])
-            .gap(t.space.s)
-            .align(Align::Center);
-            pane_items.push(header);
+            ));
             pane_items.push(rule(t));
             pane_items.push(scroll_body);
             if !spec.footer.is_empty() {
@@ -654,10 +718,14 @@ pub fn settings_panel_lazy(
                     .align(Align::Stretch)
                     .min_h(0.0)
                     .grow(1.0)],
-            )
-            .w(Len::Pct(100.0))
-            .h(Len::Pct(100.0))
-            .max_w(t.text.body * 52.0)
+            );
+            let el = match spec.width {
+                Some(w) => el.w(w).max_w(w),
+                None => el
+                    .w(Len::Pct(100.0))
+                    .h(Len::Pct(100.0))
+                    .max_w(t.text.body * 52.0),
+            }
             .max_h(t.text.body * 42.0)
             .min_w(0.0)
             .min_h(0.0)
@@ -674,14 +742,7 @@ pub fn settings_panel_lazy(
             }
         }
         SettingsLayout::Tabs | SettingsLayout::ModalCard => {
-            let header = row([
-                ink_text(t, spec.title, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
-                spacer(),
-                close_btn,
-            ])
-            .gap(t.space.s)
-            .align(Align::Center);
-            pane_items.push(header);
+            pane_items.push(header_row(t, spec.id, spec.title, spec.version, close_btn));
             let show_strip = matches!(spec.layout, SettingsLayout::Tabs) || nav_els.len() > 1;
             if show_strip {
                 pane_items.push(row(nav_els).gap(t.space.xs).align(Align::Center));
@@ -697,17 +758,18 @@ pub fn settings_panel_lazy(
             } else {
                 t.text.body * 50.0
             };
-            let el = panel(t, Tone::Surface, pane_items)
-                .w(Len::Pct(100.0))
-                .h(Len::Pct(100.0))
-                .max_w(max_w)
-                .max_h(t.text.body * 40.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
-                .elevation(Elevation::Floating)
-                .a11y(A11y::new(spec.title, "dialog"))
-                .id(spec.id);
+            let el = panel(t, Tone::Surface, pane_items);
+            let el = match spec.width {
+                Some(w) => el.w(w).max_w(w),
+                None => el.w(Len::Pct(100.0)).h(Len::Pct(100.0)).max_w(max_w),
+            }
+            .max_h(t.text.body * 40.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
+            .elevation(Elevation::Floating)
+            .a11y(A11y::new(spec.title, "dialog"))
+            .id(spec.id);
             SettingsOutput {
                 el,
                 floating,
@@ -1065,6 +1127,40 @@ mod tests {
             assert_eq!(sa.value, pa.value);
             assert_eq!(sa.name, "Share anonymous diagnostics");
             assert_eq!(sa.role, "switch");
+        }
+    }
+
+    #[test]
+    fn settings_panel_renders_version_and_respects_explicit_width() {
+        assert_eq!(format_version_tag("1.2.3").as_deref(), Some("v1.2.3"));
+        assert_eq!(format_version_tag("v2.0.0").as_deref(), Some("v2.0.0"));
+        assert_eq!(format_version_tag("  "), None);
+
+        let tokens = Tokens::default();
+        for layout in [
+            SettingsLayout::Sidebar,
+            SettingsLayout::Tabs,
+            SettingsLayout::ModalCard,
+        ] {
+            let mut state = SettingsState::default();
+            let mut bench = Bench::new((720.0, 520.0));
+            bench.frame(Input::default(), &mut |ui| {
+                let spec = SettingsSpec::new("sp").version("1.4.0").width(380.0);
+                let spec = SettingsSpec { layout, ..spec };
+                settings_panel(ui, &tokens, &mut state, spec).el
+            });
+            let panel_r = bench.rect("sp");
+            let ver_r = bench.rect("sp.version");
+            let close_r = bench.rect("sp.close");
+            assert!(
+                (panel_r.w - 380.0).abs() < 0.5,
+                "{layout:?}: expected width 380.0, got {}",
+                panel_r.w
+            );
+            assert!(
+                ver_r.x >= panel_r.x && ver_r.x + ver_r.w <= close_r.x + 0.5,
+                "{layout:?}: version label sits inside header before close: {ver_r:?} vs {close_r:?}"
+            );
         }
     }
 }
