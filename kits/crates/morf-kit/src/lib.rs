@@ -35,7 +35,7 @@ pub use plane::{
 };
 pub use prim::{
     Icon, Label, Shape, Side, art, at, dot, glyph, icon, ink_text, label, named, panel, rule,
-    spectral_seam, surface, swatch, vertical_label,
+    spectral_seam, surface, swatch, vertical_label, vertical_label_centered,
 };
 #[expect(deprecated, reason = "kept until every caller names `container`")]
 pub use prim::{heading_pair, section_group};

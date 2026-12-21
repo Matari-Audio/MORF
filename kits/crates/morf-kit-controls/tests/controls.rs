@@ -881,6 +881,75 @@ fn fader_meter_paints_clip_red_studio_green_and_white_fader_cap() {
     );
 }
 
+#[test]
+fn fader_meter_mono_flush_renders_single_solid_bar() {
+    let t = Tokens::graphite();
+    let mut v = Recorder::new("fm_mono", 0.50);
+    let mut b = Bench::new((80.0, 200.0));
+    let mut build = |ui: &mut morf::Ui| {
+        row([fader_meter(ui, &t, &mut v, [0.95, 0.0])
+            .mono(true)
+            .cap_flush(true)
+            .border(false)
+            .el()
+            .size(30.0, 140.0)])
+        .pad(16.0)
+        .w(Len::Fill)
+        .h(Len::Fill)
+        .fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    let r = b.rect("fm_mono");
+    let px = b.render(2.0);
+    // Center x = 50% must be lit studio green (no stereo split gap!).
+    let mid = pixel(&px, (r.x + r.w * 0.50) * 2.0, (r.y + r.h * 0.85) * 2.0);
+    assert!(
+        mid[1] > mid[0].saturating_add(20),
+        "mono fader_meter must draw a single solid bar across the center: {mid:?}"
+    );
+}
+
+#[test]
+fn pan_bar_and_send_bar_paint_flat_square_fills() {
+    let t = Tokens::graphite();
+    let mut pan_v = Recorder::new("pb", 0.90);
+    let mut send_v = Recorder::new("sb", 0.50);
+    let mut b = Bench::new((160.0, 80.0));
+    let mut build = |ui: &mut morf::Ui| {
+        col([
+            morf_kit_controls::pan_bar(ui, &t, &mut pan_v)
+                .el()
+                .size(80.0, 12.0),
+            morf_kit_controls::send_bar(ui, &t, &mut send_v)
+                .el()
+                .size(80.0, 16.0),
+        ])
+        .gap(8.0)
+        .pad(16.0)
+        .w(Len::Fill)
+        .h(Len::Fill)
+        .fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    let pr = b.rect("pb");
+    let sr = b.rect("sb");
+    let px = b.render(2.0);
+    // Pan bar at 0.9: right side of center filled brighter than left side.
+    let pl = pixel(&px, (pr.x + pr.w * 0.25) * 2.0, (pr.y + pr.h * 0.5) * 2.0);
+    let pr_px = pixel(&px, (pr.x + pr.w * 0.72) * 2.0, (pr.y + pr.h * 0.5) * 2.0);
+    assert!(
+        pr_px[0] > pl[0].saturating_add(10),
+        "pan_bar right side must be filled: left={pl:?} right={pr_px:?}"
+    );
+    // Send bar at 0.5: left half filled brighter than right half.
+    let sl = pixel(&px, (sr.x + sr.w * 0.25) * 2.0, (sr.y + sr.h * 0.5) * 2.0);
+    let sr_px = pixel(&px, (sr.x + sr.w * 0.75) * 2.0, (sr.y + sr.h * 0.5) * 2.0);
+    assert!(
+        sl[0] > sr_px[0].saturating_add(10),
+        "send_bar left half must be filled: left={sl:?} right={sr_px:?}"
+    );
+}
+
 /// Independent pixel oracle: Graphite `segmented(...).tabs()` draws bare text tabs with a crisp
 /// `1.5px` bottom accent underline on the selected tab only (and transparent under idle tabs).
 #[test]

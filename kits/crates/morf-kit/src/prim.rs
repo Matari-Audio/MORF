@@ -492,6 +492,16 @@ pub fn panel(t: &Tokens, tone: Tone, children: impl IntoIterator<Item = El>) -> 
 /// with an ellipsis until it fits the rail it is given.
 #[must_use]
 pub fn vertical_label(t: &Tokens, s: &str, face: Face, tone: Tone) -> El {
+    vertical_label_aligned(t, s, face, tone, false)
+}
+
+/// Like [`vertical_label`], centred vertically along the rail instead of anchored to the bottom.
+#[must_use]
+pub fn vertical_label_centered(t: &Tokens, s: &str, face: Face, tone: Tone) -> El {
+    vertical_label_aligned(t, s, face, tone, true)
+}
+
+fn vertical_label_aligned(t: &Tokens, s: &str, face: Face, tone: Tone, centered: bool) -> El {
     let (font, label, ink) = (t.fonts.get(face).cloned(), s.to_owned(), t.tone(tone));
     let (big, small, margin, edge) = (t.text.caption, t.text.micro, t.space.m, t.space.xs);
     let key = CanvasKey::new(0x766c_6162)
@@ -502,6 +512,7 @@ pub fn vertical_label(t: &Tokens, s: &str, face: Face, tone: Tone) -> El {
         .f32(small)
         .f32(margin)
         .f32(edge)
+        .bool(centered)
         .finish();
     canvas_keyed(key, move |r| {
         let Some(font) = &font else { return vec![] };
@@ -517,7 +528,12 @@ pub fn vertical_label(t: &Tokens, s: &str, face: Face, tone: Tone) -> El {
                 && b.h <= r.w - edge
             {
                 // A quarter turn anticlockwise: (x, y) -> (y, -x).
-                let (tx, ty) = (r.x + (r.w - b.h) / 2.0 - b.y, r.y + r.h - edge + b.x);
+                let ty = if centered {
+                    r.y + (r.h + b.w) * 0.5 + b.x
+                } else {
+                    r.y + r.h - edge + b.x
+                };
+                let tx = r.x + (r.w - b.h) * 0.5 - b.y;
                 return vec![Draw::fill(
                     path.map_points(|p| Point::new(p.y + tx, -p.x + ty)),
                     solid(ink),
