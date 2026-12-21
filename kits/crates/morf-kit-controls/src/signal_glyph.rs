@@ -197,44 +197,91 @@ pub fn signal_glyph(t: &Tokens, kind: SignalGlyph, level: f32, active: bool) -> 
                 .map(|(idx, &(dx, dy))| {
                     let th = idx as f32 / 9.0;
                     let local = ((v * 1.15 - th * 0.85) / 0.30).clamp(0.0, 1.0);
-                    let rad = (0.6 + 0.65 * local) * s;
-                    let a = (0.20 + 0.80 * local) * (if active { 1.0 } else { 0.75 }) * base_a;
+                    let rad = (0.78 + 0.72 * local) * s;
+                    let a = (0.32 + 0.68 * local) * (if active { 1.0 } else { 0.78 }) * base_a;
                     Draw::fill(disc(pt(dx, dy), rad), solid(base.with_alpha(a)))
                 })
                 .collect(),
             SignalGlyph::Stereo => {
-                let mut ring_st = stroke(1.2 * s, true);
+                // True mono-to-stereo split: a single crisp centered ring at 0% (with a subtle
+                // mono focus core) that separates smoothly into twin L/R stereo rings as width rises.
+                let mut ring_st = stroke(1.25 * s, true);
                 ring_st.join = Join::Round;
-                let spread = 0.95 + 2.45 * v;
-                let rad = 3.25 * s;
-                vec![
-                    Draw::stroke(
+                let spread = 3.55 * v;
+                let rad = (3.45 - 0.25 * v) * s;
+                let mut out = Vec::with_capacity(3);
+                if v < 0.04 {
+                    out.push(Draw::stroke(disc(pt(8.0, 8.0), rad), solid(ink), ring_st));
+                    out.push(Draw::fill(
+                        disc(pt(8.0, 8.0), 1.05 * s),
+                        solid(ink.with_alpha(alpha * 0.85)),
+                    ));
+                } else {
+                    out.push(Draw::stroke(
                         disc(pt(8.0 - spread, 8.0), rad),
-                        solid(ink.with_alpha(alpha * 0.82)),
+                        solid(ink.with_alpha(alpha * 0.78)),
                         ring_st.clone(),
-                    ),
-                    Draw::stroke(disc(pt(8.0 + spread, 8.0), rad), solid(ink), ring_st),
-                ]
+                    ));
+                    out.push(Draw::stroke(
+                        disc(pt(8.0 + spread, 8.0), rad),
+                        solid(ink),
+                        ring_st,
+                    ));
+                    let mono_core = (1.0 - v * 2.5).clamp(0.0, 1.0);
+                    if mono_core > 0.02 {
+                        out.push(Draw::fill(
+                            disc(pt(8.0, 8.0), 0.9 * s),
+                            solid(ink.with_alpha(alpha * 0.65 * mono_core)),
+                        ));
+                    }
+                }
+                out
             }
             SignalGlyph::Grit => {
-                // Vertical transient grains that separate and thin out as grit/gaps increase.
-                let grains = [(2.6_f32, 3.6_f32), (6.1, 5.4), (9.7, 2.8), (13.2, 4.6)];
-                let mut grain_st = stroke((1.45 - 0.35 * v) * s, true);
-                grain_st.join = Join::Round;
-                grains
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (bx, h))| {
-                        let spread = (i as f32 - 1.5) * 0.55 * v;
-                        let x = (bx + spread).clamp(1.8, 14.2);
-                        let amp = h * (0.45 + 0.55 * (1.0 - 0.35 * v));
-                        Draw::stroke(
-                            Path::polyline(&[pt(x, 8.0 - amp), pt(x, 8.0 + amp)]),
-                            solid(ink),
-                            grain_st.clone(),
-                        )
-                    })
-                    .collect()
+                // Fracturing crackle/dropout wave: smooth unbroken horizontal trace at 0% grit;
+                // as grit rises, sharp serrated transient spikes erupt while crisp dropout gaps
+                // tear open across the trace.
+                let mut out = Vec::with_capacity(5);
+                out.push(Draw::stroke(
+                    Path::polyline(&[pt(1.5, 8.0), pt(14.5, 8.0)]),
+                    solid(ghost),
+                    stroke(1.0 * s, true),
+                ));
+                let mut crack_st = stroke(1.3 * s, true);
+                crack_st.join = Join::Round;
+                // 3 burst clusters separated by growing dropout gaps.
+                type GritSeg = (f32, f32, [(f32, f32); 4]);
+                let gap = 1.65 * v;
+                let spikes = 0.55 + 4.45 * v;
+                let segs: [GritSeg; 3] = [
+                    (
+                        1.6,
+                        (5.2 - gap * 0.55).max(2.6),
+                        [(0.0, 0.0), (0.35, -0.78), (0.68, 0.62), (1.0, 0.0)],
+                    ),
+                    (
+                        (5.8 + gap * 0.45).min(6.9),
+                        (10.2 - gap * 0.45).max(9.1),
+                        [(0.0, 0.0), (0.32, 1.0), (0.66, -0.95), (1.0, 0.0)],
+                    ),
+                    (
+                        (10.8 + gap * 0.55).min(13.4),
+                        14.4,
+                        [(0.0, 0.0), (0.36, -0.82), (0.70, 0.54), (1.0, 0.0)],
+                    ),
+                ];
+                for (x0, x1, shape) in segs {
+                    let pts: Vec<Point> = shape
+                        .iter()
+                        .map(|&(u, amp)| pt(x0 + (x1 - x0) * u, 8.0 + amp * spikes))
+                        .collect();
+                    out.push(Draw::stroke(
+                        Path::polyline(&pts),
+                        solid(ink),
+                        crack_st.clone(),
+                    ));
+                }
+                out
             }
         }
     })

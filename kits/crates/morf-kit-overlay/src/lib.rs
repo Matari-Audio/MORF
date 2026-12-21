@@ -11,12 +11,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use morf::Ui;
-use morf::geometry::Point;
+use morf::geometry::{Point, Rect as GeomRect};
 use morf::prelude::{
-    A11y, Align, CanvasKey, Color, Draw, El, Id, Key, Len, Path, block, canvas_keyed, col, row,
-    spacer,
+    A11y, Align, CanvasKey, Cap, Color, Cursor, Draw, El, Id, Key, Len, Path, StrokeStyle, block,
+    canvas_keyed, col, row, spacer,
 };
-use morf_kit::paint::solid;
+use morf_kit::paint::{solid, stroke};
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{Face, Response, Tokens, Tone, Type, activated, ink_text, part_id, rule};
 
@@ -137,7 +137,24 @@ fn popup_item(ui: &mut Ui, t: &Tokens, id: Id, text: &str, lit: bool, role: &'st
     .id(id)
 }
 
-fn popup_box(t: &Tokens, items: Vec<El>, anchor: &str, id: Id, width: f32) -> El {
+/// Crisp vector close (`×`) glyph (never falls back to font tofu boxes).
+fn close_glyph(color: Color) -> El {
+    let key = CanvasKey::new(0x636c_6f73).color(color).finish();
+    canvas_keyed(key, move |r| {
+        let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let h = r.w.min(r.h) * 0.32;
+        let mut p = Path::new();
+        p.move_to(Point::new(cx - h, cy - h));
+        p.line_to(Point::new(cx + h, cy + h));
+        p.move_to(Point::new(cx + h, cy - h));
+        p.line_to(Point::new(cx - h, cy + h));
+        vec![Draw::stroke(p, solid(color), stroke(1.4, true))]
+    })
+    .size(10.0, 10.0)
+    .fixed()
+}
+
+fn apply_popup_chrome(t: &Tokens, el: El) -> El {
     let mut surf = plane::surface(
         t,
         Role::Floating,
@@ -150,16 +167,159 @@ fn popup_box(t: &Tokens, items: Vec<El>, anchor: &str, id: Id, width: f32) -> El
     if t.chrome.gradient_accent {
         surf.edge = Some((t.tone(Tone::Accent).with_alpha(0.55), t.stroke.hairline));
     }
+    plane::apply(el, &surf)
+}
+
+fn popup_box(t: &Tokens, items: Vec<El>, anchor: &str, id: Id, width: f32) -> El {
+    let el = col(items)
+        .gap(t.space.hair)
+        .pad(t.space.xxs)
+        .align(Align::Stretch)
+        .min_w(width);
+    apply_popup_chrome(t, el).id(id).pin(anchor)
+}
+
+/// Header specification for [`popover_frame`]: optional title, optional inline center slot
+/// (such as a compact search field on the same header row), right-side close (`×`) button
+/// (id `"{id}.close"`), and optional trailing action elements placed before the close button.
+#[derive(Debug, Clone, Default)]
+pub struct PopoverHeader<'a> {
+    pub title: Option<&'a str>,
+    pub center: Option<El>,
+    pub show_close: bool,
+    pub actions: Vec<El>,
+}
+
+impl<'a> PopoverHeader<'a> {
+    /// Header displaying `title` and a right-side close (`×`) button.
+    #[must_use]
+    pub fn titled(title: &'a str) -> Self {
+        Self {
+            title: Some(title),
+            center: None,
+            show_close: true,
+            actions: Vec::new(),
+        }
+    }
+
+    /// Places an inline flexible element (e.g. a search field) directly on the header row
+    /// between the title and trailing actions, eliminating wasted vertical chrome rows.
+    #[must_use]
+    pub fn center(mut self, el: El) -> Self {
+        self.center = Some(el);
+        self
+    }
+
+    /// Shows or hides the right-side close (`×`) button.
+    #[must_use]
+    pub fn close(mut self, show_close: bool) -> Self {
+        self.show_close = show_close;
+        self
+    }
+
+    /// Sets trailing header actions placed immediately left of the close button.
+    #[must_use]
+    pub fn actions(mut self, actions: Vec<El>) -> Self {
+        self.actions = actions;
+        self
+    }
+}
+
+fn popover_close_button(ui: &mut Ui, t: &Tokens, id: &str) -> El {
+    let hovered = morf_kit::hover(ui, t, id);
+    let focused = ui.focus_visible(id);
+    let state = State::interactive(hovered > 0.0, false, focused, false);
+    let mut surf = plane::surface(
+        t,
+        Role::Control,
+        Role::Floating,
+        Emphasis::Quiet,
+        state,
+        hovered,
+        0.0,
+    );
+    surf.radius = t.chrome.field.radius;
+    if let Some((rc, rw, _)) = surf.ring {
+        surf.ring = Some((rc, rw, Ring::Inset));
+    }
+    let side = (t.size.control - t.space.xs).max(t.size.line);
+    let ink = t.tone(Tone::Dim).mix(surf.ink, hovered);
     plane::apply(
-        col(items)
-            .gap(t.space.hair)
-            .pad(t.space.xxs)
-            .align(Align::Stretch)
-            .min_w(width),
+        row([close_glyph(ink)])
+            .center()
+            .size(side, side)
+            .fixed()
+            .cursor(Cursor::Pointer)
+            .a11y(A11y::new("Close", "button"))
+            .focusable()
+            .id(id),
         &surf,
     )
-    .id(id)
-    .pin(anchor)
+}
+
+/// Returns `true` when a popover using [`popover_frame`] should dismiss this frame: its close
+/// button (`"{popover_id}.close"`) was activated, `Escape` was pressed, or a press landed outside
+/// `anchor` (if provided) and `popover_id`.
+#[must_use]
+pub fn dismiss_popover(ui: &Ui, anchor: Option<&str>, popover_id: &str) -> bool {
+    let close_id = format!("{popover_id}.close");
+    if activated(ui, &close_id) {
+        return true;
+    }
+    match anchor {
+        Some(a) => ui.dismissed(&[a, popover_id]),
+        None => ui.dismissed(&[popover_id]),
+    }
+}
+
+/// Canonical popover container: one border, one radius (`t.chrome.popup.radius`), one floating
+/// elevation shadow, an optional [`PopoverHeader`] (title, trailing actions, and `×` close button
+/// with id `"{id}.close"`), and `body` below a hairline rule. Does not set `w(Len::Fill)` so
+/// pinned overlays stay sized to their content or caller-supplied width.
+pub fn popover_frame(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    header: Option<PopoverHeader<'_>>,
+    body: Vec<El>,
+) -> El {
+    let pc = t.chrome.popup;
+    let mut sections: Vec<El> = Vec::new();
+    if let Some(h) = header
+        && (h.title.is_some() || h.center.is_some() || h.show_close || !h.actions.is_empty())
+    {
+        let mut head = Vec::with_capacity(h.actions.len() + 3);
+        if let Some(title) = h.title {
+            head.push(ink_text(t, title, Type::Label, Face::Head, t.tone(pc.ink)).lines(1));
+        }
+        if let Some(center) = h.center {
+            head.push(center.flex(1.0));
+        } else {
+            head.push(spacer());
+        }
+        head.extend(h.actions);
+        if h.show_close {
+            let close_id = format!("{id}.close");
+            head.push(popover_close_button(ui, t, &close_id));
+        }
+        sections.push(
+            row(head)
+                .gap(t.space.s)
+                .align(Align::Center)
+                .min_h(t.size.control),
+        );
+        if !body.is_empty() {
+            sections.push(rule(t));
+            sections.push(col(body).gap(t.space.s).align(Align::Stretch));
+        }
+    } else {
+        sections.extend(body);
+    }
+    let el = col(sections)
+        .gap(t.space.s)
+        .pad(t.space.m)
+        .align(Align::Stretch);
+    apply_popup_chrome(t, el).id(id)
 }
 
 /// A trigger showing `options[selected]`; a press opens the options in a menu pinned under it
@@ -533,4 +693,51 @@ pub fn clamped_modal_bounds(
         clamp_modal_axis(viewport.0, preferred.0, min.0, margin),
         clamp_modal_axis(viewport.1, preferred.1, min.1, margin),
     )
+}
+
+/// Full-stage inset rounded dashed drop-zone highlight frame (`pass_through`, keyed-canvas cached).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn dashed_drop_frame(
+    accent: Color,
+    wash_alpha: f32,
+    ring_alpha: f32,
+    inset: f32,
+    radius: f32,
+    stroke_width: f32,
+    dash: f32,
+    gap: f32,
+) -> El {
+    let key = CanvasKey::new(0x6472_6f70)
+        .color(accent)
+        .f32(wash_alpha)
+        .f32(ring_alpha)
+        .f32(inset)
+        .f32(radius)
+        .f32(stroke_width)
+        .f32(dash)
+        .f32(gap)
+        .finish();
+    canvas_keyed(key, move |bounds| {
+        let w = (bounds.w - inset * 2.0).max(0.0);
+        let h = (bounds.h - inset * 2.0).max(0.0);
+        if w <= 2.0 || h <= 2.0 {
+            return Vec::new();
+        }
+        let rect = GeomRect::new(inset, inset, w, h);
+        let mut frame_path = Path::new();
+        frame_path.rounded_rect(rect, radius);
+        let style = StrokeStyle {
+            width: stroke_width,
+            cap: Cap::Round,
+            dash: vec![dash, gap],
+            ..StrokeStyle::default()
+        };
+        vec![
+            Draw::fill(frame_path.clone(), solid(accent.with_alpha(wash_alpha))),
+            Draw::stroke(frame_path, solid(accent.with_alpha(ring_alpha)), style),
+        ]
+    })
+    .full()
+    .pass_through()
 }

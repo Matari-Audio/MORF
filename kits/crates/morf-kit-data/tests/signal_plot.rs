@@ -1,12 +1,21 @@
 //! Unit and geometry tests for `morf_kit_data::signal_plot`.
 
+use std::sync::Arc;
+
+use morf::Ui;
 use morf::geometry::Point;
-use morf::prelude::{Color, Draw, Font, PaintCmd, Rect, row};
+use morf::prelude::{Color, Draw, Font, PaintCmd, Rect, Vec2, col, row};
 use morf::{DrawText, DrawTextAlign};
-use morf_kit::testing::{Bench, pixel};
+use morf_kit::Tokens;
+use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit_data::signal_plot::{
-    KeyframePin, Plot, PlotFrame, PlotMarks, PlotView, RULER, SignalPlotStyle, bounds,
-    keyframe_hit_x, keyframe_segment_at, round_box_at, signal_plot, wave_stops_25,
+    DEFAULT_PLAYHEAD_TRAIL_ALPHA, DEFAULT_WAVE_OPACITY, KeyframePin, Plot, PlotFrame, PlotMarks,
+    PlotSignal, PlotView, RULER, SignalPlotStyle, bounds, keyframe_hit_x, keyframe_segment_at,
+    round_box_at, signal_plot, wave_stops_25,
+};
+use morf_kit_data::{
+    FilmstripAction, KEYFRAME_FILMSTRIP_H, KeyframeThumb, filmstrip_card_rect,
+    filmstrip_card_rect_warped, keyframe_filmstrip, keyframe_filmstrip_warped,
 };
 
 #[test]
@@ -390,4 +399,273 @@ fn signal_plot_knot_label_readout_flips_below_top_and_clamps_edges() {
         "top-edge knot label must flip below knot without clipping ruler or bottom: {:?} vs {plot_rect:?}",
         dt.rect
     );
+}
+
+#[test]
+fn signal_plot_defaults_layer_order_and_opacity_scaling() {
+    let p = Plot::default();
+    assert!((p.wave_opacity - DEFAULT_WAVE_OPACITY).abs() < 1e-6);
+    assert!((DEFAULT_WAVE_OPACITY - 0.34).abs() < 1e-6);
+    assert!((p.playhead_trail_alpha - DEFAULT_PLAYHEAD_TRAIL_ALPHA).abs() < 1e-6);
+    assert!((DEFAULT_PLAYHEAD_TRAIL_ALPHA - 0.06).abs() < 1e-6);
+
+    let samples: Arc<Vec<f32>> = Arc::new(vec![1.0; 256]);
+    let mk_plot = |wave_opacity: f32, playhead_trail_alpha: f32| {
+        Plot {
+            points: vec![[0.0, 0.2], [1.0, 0.2]],
+            evaluate: Box::new(|_| 0.2),
+            signal: Some(PlotSignal::Wave {
+                samples: samples.clone(),
+                side: None,
+                duration: 1.0,
+                reference: None,
+            }),
+            head: Some(0.5),
+            ..Plot::default()
+        }
+        .with_wave_opacity(wave_opacity)
+        .with_playhead_trail_alpha(playhead_trail_alpha)
+    };
+
+    // Layer ordering: [waveform, comet, trace].
+    let built = signal_plot(
+        "sig",
+        test_plot_style(),
+        mk_plot(DEFAULT_WAVE_OPACITY, DEFAULT_PLAYHEAD_TRAIL_ALPHA),
+    );
+    assert_eq!(built.children.len(), 3);
+    assert_eq!(built.children[0].id, Some(morf::Id::of("sig::waveform")));
+    assert_eq!(built.children[1].id, Some(morf::Id::of("sig::comet")));
+    assert_eq!(built.children[2].id, Some(morf::Id::of("sig")));
+
+    // Default wave_opacity (0.34) renders noticeably dimmer than wave_opacity (1.0).
+    let mut b_dim = Bench::new((240.0, 140.0));
+    let samples_dim = samples.clone();
+    b_dim.frame(Default::default(), &mut |_| {
+        signal_plot(
+            "sig",
+            test_plot_style(),
+            Plot {
+                signal: Some(PlotSignal::Wave {
+                    samples: samples_dim.clone(),
+                    side: None,
+                    duration: 1.0,
+                    reference: None,
+                }),
+                head: None,
+                ..Plot::default()
+            }
+            .with_wave_opacity(0.34),
+        )
+        .h(140.0)
+    });
+    let mut b_full = Bench::new((240.0, 140.0));
+    let samples_full = samples.clone();
+    b_full.frame(Default::default(), &mut |_| {
+        signal_plot(
+            "sig",
+            test_plot_style(),
+            Plot {
+                signal: Some(PlotSignal::Wave {
+                    samples: samples_full.clone(),
+                    side: None,
+                    duration: 1.0,
+                    reference: None,
+                }),
+                head: None,
+                ..Plot::default()
+            }
+            .with_wave_opacity(1.0),
+        )
+        .h(140.0)
+    });
+    let px_dim = pixel(&b_dim.render(1.0), 120.0, 50.0);
+    let px_full = pixel(&b_full.render(1.0), 120.0, 50.0);
+    assert!(
+        px_dim[2] < px_full[2],
+        "wave_opacity=0.34 must render dimmer waveform than 1.0: {px_dim:?} vs {px_full:?}"
+    );
+
+    // Default playhead_trail_alpha (0.06) renders dimmer trail than 0.16 (without waveform).
+    let render_trail = |alpha: f32| {
+        let mut b = Bench::new((240.0, 140.0));
+        b.frame(Default::default(), &mut |_| {
+            signal_plot(
+                "sig",
+                test_plot_style(),
+                Plot {
+                    head: Some(0.5),
+                    ..Plot::default()
+                }
+                .with_playhead_trail_alpha(alpha),
+            )
+            .h(140.0)
+        });
+        pixel(&b.render(1.0), 116.0, 80.0)
+    };
+    let t_low = render_trail(DEFAULT_PLAYHEAD_TRAIL_ALPHA);
+    let t_high = render_trail(0.16);
+    assert!(
+        t_low[2] < t_high[2],
+        "trail alpha 0.06 must be dimmer than 0.16: {t_low:?} vs {t_high:?}"
+    );
+}
+
+#[test]
+fn keyframe_filmstrip_hint_select_drag_and_double_click_add() {
+    let t = Tokens::default();
+    let spec_a = [0.2_f32, 0.8, 0.5, 0.1];
+    let spec_b = [0.1_f32, 0.3, 0.9, 0.7];
+
+    // Single keyframe shows the helpful hint.
+    let mut b = Bench::new((420.0, 80.0));
+    b.frame(Default::default(), &mut |ui| {
+        let kfs = [KeyframeThumb {
+            position: 0.1,
+            spectrum: &spec_a,
+        }];
+        col([keyframe_filmstrip(ui, &t, "fs", &kfs, 400.0, 0).el])
+    });
+    assert!((KEYFRAME_FILMSTRIP_H - 44.0).abs() < 1e-6);
+    assert!((b.rect("fs").h - KEYFRAME_FILMSTRIP_H).abs() < 0.5);
+    assert!(
+        b.ui.rect("fs::hint").is_some(),
+        "single keyframe shows hint"
+    );
+
+    // Empty keyframe slice also keeps the subtle hint visible.
+    let mut b_empty = Bench::new((420.0, 60.0));
+    b_empty.frame(Default::default(), &mut |ui| {
+        col([keyframe_filmstrip(ui, &t, "fs-empty", &[], 400.0, 0).el])
+    });
+    assert!(
+        b_empty.ui.rect("fs-empty::hint").is_some(),
+        "empty filmstrip keeps hint visible"
+    );
+
+    // Multiple keyframes hide the hint and support select, drag-move, and double-click add.
+    let kfs = [
+        KeyframeThumb {
+            position: 0.1,
+            spectrum: &spec_a,
+        },
+        KeyframeThumb {
+            position: 0.65,
+            spectrum: &spec_b,
+        },
+    ];
+    let last_action: std::cell::Cell<Option<FilmstripAction>> = std::cell::Cell::new(None);
+    let mut b = Bench::new((420.0, 80.0));
+    let mut build = |ui: &mut Ui| {
+        let out = keyframe_filmstrip(ui, &t, "fs", &kfs, 400.0, 0);
+        if out.action.is_some() {
+            last_action.set(out.action);
+        }
+        col([out.el])
+    };
+    b.frame(Default::default(), &mut build);
+    assert!(b.ui.rect("fs::hint").is_none(), "2+ keyframes hide hint");
+
+    // Select card 1 (index 1).
+    let card1 = filmstrip_card_rect(420.0, 0.65, 2);
+    b.click(centre(card1), &mut build);
+    assert_eq!(last_action.get(), Some(FilmstripAction::Select(1)));
+
+    // Drag card 1 horizontally left to ~0.4.
+    last_action.set(None);
+    let start = centre(card1);
+    let end = Vec2::new(170.0, start.y);
+    b.hover(start, &mut build);
+    b.press(start, &mut build);
+    b.move_held(end, false, &mut build);
+    match last_action.get() {
+        Some(FilmstripAction::Move { index: 1, position }) => {
+            assert!(
+                (position - 0.4).abs() < 0.05,
+                "unexpected dragged position: {position}"
+            );
+        }
+        other => panic!("expected Move for index 1, got {other:?}"),
+    }
+    b.release(end, &mut build);
+
+    // Double-click empty timeline area (x = 390.0 is well right of card 1).
+    last_action.set(None);
+    let empty = Vec2::new(390.0, KEYFRAME_FILMSTRIP_H * 0.5);
+    b.click(empty, &mut build);
+    b.press(empty, &mut build);
+    b.release(empty, &mut build);
+    match last_action.get() {
+        Some(FilmstripAction::AddAt(pos)) => {
+            assert!(pos > 0.85, "expected AddAt near right edge, got {pos}");
+        }
+        other => panic!("expected AddAt, got {other:?}"),
+    }
+}
+
+#[test]
+fn keyframe_filmstrip_warped_matches_plot_view_warp_and_unwarp() {
+    let t = Tokens::default();
+    let bend = 0.35_f32;
+    let strip_w = 420.0_f32;
+    let view = PlotView {
+        bend,
+        time: [0.0, 1.0],
+        value: [0.0, 1.0],
+        ..PlotView::default()
+    };
+    let linear_pos = 0.2_f32;
+    let warped_rect = filmstrip_card_rect_warped(strip_w, linear_pos, 2, bend);
+    let linear_rect = filmstrip_card_rect(strip_w, linear_pos, 2);
+    let expected_cx = 10.0 + view.warp(linear_pos) * (strip_w - 20.0);
+    assert!(
+        (warped_rect.x + warped_rect.w * 0.5 - expected_cx).abs() < 0.01,
+        "warped card center must align with PlotView::warp"
+    );
+    assert!(
+        warped_rect.x > linear_rect.x + 20.0,
+        "attack-focus bend must expand early keyframe positions rightwards"
+    );
+
+    let spec_a = [0.2_f32, 0.8, 0.5, 0.1];
+    let spec_b = [0.1_f32, 0.3, 0.9, 0.7];
+    let kfs = [
+        KeyframeThumb {
+            position: linear_pos,
+            spectrum: &spec_a,
+        },
+        KeyframeThumb {
+            position: 0.75,
+            spectrum: &spec_b,
+        },
+    ];
+    let last_action: std::cell::Cell<Option<FilmstripAction>> = std::cell::Cell::new(None);
+    let mut b = Bench::new((strip_w, 60.0));
+    let mut build = |ui: &mut Ui| {
+        let out = keyframe_filmstrip_warped(ui, &t, "fs-w", &kfs, 400.0, 0, bend);
+        if out.action.is_some() {
+            last_action.set(out.action);
+        }
+        col([out.el])
+    };
+    b.frame(Default::default(), &mut build);
+
+    // Drag card 0 to mid-strip x = 210.0 (warped 0.5) and verify Move position matches unwarp(0.5).
+    let start = centre(warped_rect);
+    let mid_x = 10.0 + 0.5 * (strip_w - 20.0);
+    let end = Vec2::new(mid_x, start.y);
+    b.hover(start, &mut build);
+    b.press(start, &mut build);
+    b.move_held(end, false, &mut build);
+    match last_action.get() {
+        Some(FilmstripAction::Move { index: 0, position }) => {
+            let expected = view.unwarp(0.5);
+            assert!(
+                (position - expected).abs() < 0.01,
+                "expected unwarp(0.5)={expected}, got {position}"
+            );
+        }
+        other => panic!("expected Move for warped card 0, got {other:?}"),
+    }
+    b.release(end, &mut build);
 }
