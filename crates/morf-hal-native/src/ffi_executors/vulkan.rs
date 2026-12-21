@@ -3552,22 +3552,24 @@ impl VulkanDevice {
             let image = o
                 .swap
                 .map_or(self.ages.len().saturating_sub(1), |i| i as usize);
-            o.area = if o.extent == viewport {
-                self.ages.present(image, damage)
+            let frame_rects: Option<&[[u32; 4]]> = if damage.is_some() && damage_tiles_len > 0 {
+                Some(&self.damage_tiles[..damage_tiles_len])
             } else {
-                [0, 0, o.extent[0], o.extent[1]]
+                damage.as_ref().map(core::slice::from_ref)
             };
-            if o.swap.is_none()
-                && ldr
-                && self.post.presented
-                && !bloom
-                && o.extent == viewport
-                && damage == Some(o.area)
-                && damage_tiles_len > 0
-            {
-                copy_tiles_buf[..damage_tiles_len]
-                    .copy_from_slice(&self.damage_tiles[..damage_tiles_len]);
-                copy_tiles = &copy_tiles_buf[..damage_tiles_len];
+            if o.extent == viewport {
+                let present_dmg = self.ages.present_rects(image, frame_rects);
+                o.area = present_dmg.bbox(o.extent);
+                if ldr && !bloom {
+                    let rects = present_dmg.rects();
+                    if !rects.is_empty() && (o.swap.is_some() || self.post.presented) {
+                        let n = rects.len().min(copy_tiles_buf.len());
+                        copy_tiles_buf[..n].copy_from_slice(&rects[..n]);
+                        copy_tiles = &copy_tiles_buf[..n];
+                    }
+                }
+            } else {
+                o.area = [0, 0, o.extent[0], o.extent[1]];
             }
         }
         let glyph_bake = self.glyph_bake.take();

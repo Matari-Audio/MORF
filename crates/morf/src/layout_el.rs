@@ -146,32 +146,47 @@ fn layout_node_eq(a: &LayoutNode, b: &LayoutNode) -> bool {
         && f32_bits(a.rect.h) == f32_bits(b.rect.h)
 }
 
-/// Computes `el`'s standalone subtree hash and records `SubMeta` for every container / resolved memo root.
-fn subtree_key_el(el: &El, env: LayoutEnv<'_>, sub_meta: &mut FastMap<usize, SubMeta>) -> SubMeta {
-    if let ElKind::Memo(uid, id) = el.kind {
-        if let Some((cached, dynamic, inner)) = env.memos.layout_info(uid, id) {
-            if !dynamic {
-                let meta = SubMeta {
-                    key: cached,
-                    has_overlay: false,
-                };
-                if !inner.children.is_empty() {
-                    sub_meta.insert(std::ptr::from_ref(inner) as usize, meta);
-                }
-                return meta;
-            }
-            return subtree_key_el(inner, env, sub_meta);
-        }
-        return SubMeta {
-            key: CanvasKey::raw(0).u64(12).finish(),
-            has_overlay: false,
+/// Computes an exhaustive structural hash of the laid-out [`LayoutNode`] subtree rooted at `idx`.
+/// Used for scoped per-memo layout invalidation so unrelated sibling moves do not invalidate memos
+/// whose own laid-out subtree geometry did not change.
+pub(crate) fn hash_layout_subtree(nodes: &[LayoutNode], idx: usize) -> u64 {
+    fn walk(nodes: &[LayoutNode], idx: usize, mut k: CanvasKey) -> CanvasKey {
+        let Some(&LayoutNode {
+            rect,
+            first_child,
+            child_count,
+            fits_chosen,
+            content_w,
+            content_h,
+        }) = nodes.get(idx)
+        else {
+            return k.u64(0);
         };
+        k = k
+            .u64(1)
+            .u64(u64::from(f32_bits(rect.x)) | (u64::from(f32_bits(rect.y)) << 32))
+            .u64(u64::from(f32_bits(rect.w)) | (u64::from(f32_bits(rect.h)) << 32))
+            .u64(u64::from(f32_bits(content_w)) | (u64::from(f32_bits(content_h)) << 32))
+            .u64(u64::from(child_count))
+            .u64(fits_chosen.map_or(0, |c| (c as u64).wrapping_add(1)));
+        let first = first_child as usize;
+        let count = child_count as usize;
+        for c in first..first.saturating_add(count).min(nodes.len()) {
+            k = walk(nodes, c, k);
+        }
+        k
     }
+    walk(nodes, idx, CanvasKey::raw(0)).finish()
+}
+
+/// Computes `el`'s own layout key prefix (excluding children) and whether `el` itself introduces an overlay.
+/// Passing `env = None` computes the exact standalone key for static subtrees without allocating throwaway state.
+fn el_own_layout_key(el: &El, env: Option<LayoutEnv<'_>>) -> (CanvasKey, bool) {
     // Every field is named: a new one does not compile until it is hashed or marked as not read by layout.
     let El {
         kind,
         id,
-        children,
+        children: _,
         style: _,
         gap,
         pad,
@@ -296,7 +311,7 @@ fn subtree_key_el(el: &El, env: LayoutEnv<'_>, sub_meta: &mut FastMap<usize, Sub
                 .str(anchor)
                 .u64(*edge as u64 | (*align as u64) << 8 | u64::from(*match_width) << 16)
                 .f32_norm(*gap);
-            k = match env.rects.get(&Id::of(anchor)) {
+            k = match env.and_then(|e| e.rects.get(&Id::of(anchor))) {
                 Some(r) => k.f32_norm(r.x).f32_norm(r.y).f32_norm(r.w).f32_norm(r.h),
                 None => k.u64(0),
             };
@@ -319,14 +334,49 @@ fn subtree_key_el(el: &El, env: LayoutEnv<'_>, sub_meta: &mut FastMap<usize, Sub
         k = k.u64(0);
     }
     if *scroll && let Some(id) = id {
-        let off = env.scroll_offsets.get(id).copied();
+        let off = env.and_then(|e| e.scroll_offsets.get(id).copied());
         k = k
             .str(id)
             .opt_f32_norm(off.map(|v| v.x))
             .opt_f32_norm(off.map(|v| v.y));
     }
-    k = k.u64(children.len() as u64);
-    for c in children {
+    (k, has_overlay)
+}
+
+/// Computes `el`'s standalone subtree key with zero throwaway allocations (`!dyn_l` memos only).
+fn standalone_subtree_key_el(el: &El) -> u64 {
+    let (mut k, _) = el_own_layout_key(el, None);
+    k = k.u64(el.children.len() as u64);
+    for c in &el.children {
+        k = k.u64(standalone_subtree_key_el(c));
+    }
+    k.finish()
+}
+
+/// Computes `el`'s standalone subtree hash and records `SubMeta` for every container / resolved memo root.
+fn subtree_key_el(el: &El, env: LayoutEnv<'_>, sub_meta: &mut FastMap<usize, SubMeta>) -> SubMeta {
+    if let ElKind::Memo(uid, id) = el.kind {
+        if let Some((cached, dynamic, inner)) = env.memos.layout_info(uid, id) {
+            if !dynamic {
+                let meta = SubMeta {
+                    key: cached,
+                    has_overlay: false,
+                };
+                if !inner.children.is_empty() {
+                    sub_meta.insert(std::ptr::from_ref(inner) as usize, meta);
+                }
+                return meta;
+            }
+            return subtree_key_el(inner, env, sub_meta);
+        }
+        return SubMeta {
+            key: CanvasKey::raw(0).u64(12).finish(),
+            has_overlay: false,
+        };
+    }
+    let (mut k, mut has_overlay) = el_own_layout_key(el, Some(env));
+    k = k.u64(el.children.len() as u64);
+    for c in &el.children {
         let cm = subtree_key_el(c, env, sub_meta);
         has_overlay |= cm.has_overlay;
         k = k.u64(cm.key);
@@ -335,7 +385,7 @@ fn subtree_key_el(el: &El, env: LayoutEnv<'_>, sub_meta: &mut FastMap<usize, Sub
         key: k.finish(),
         has_overlay,
     };
-    if !children.is_empty() {
+    if !el.children.is_empty() {
         sub_meta.insert(std::ptr::from_ref(el) as usize, meta);
     }
     meta
@@ -373,22 +423,7 @@ pub(crate) fn memo_meta(el: &El) -> (u64, bool, bool) {
     let key = if dyn_l {
         0
     } else {
-        let (em, es, er, theme) = (
-            MemoStore::default(),
-            FastMap::default(),
-            FastMap::default(),
-            Theme::from_look(morf_theme::Look::StudioDark),
-        );
-        let env = LayoutEnv {
-            memos: &em,
-            viewport: Size::new(0.0, 0.0),
-            rects: &er,
-            default_font: None,
-            theme: &theme,
-            scroll_offsets: &es,
-        };
-        let mut scratch = FastMap::default();
-        subtree_key_el(el, env, &mut scratch).key
+        standalone_subtree_key_el(el)
     };
     (key, dyn_l, sk)
 }

@@ -4298,25 +4298,27 @@ pub(crate) mod device {
                 if bloom || present_ext != viewport {
                     self.ages.invalidate();
                 }
-                let area = if present_ext == viewport {
-                    self.ages.present(present_img_idx, damage)
-                } else {
-                    [0, 0, present_ext[0], present_ext[1]]
-                };
                 let mut copy_tiles_buf = [[0u32; 4]; 16];
-                let copy_tiles_n = if !bloom
-                    && present_ext == viewport
-                    && damage == Some(area)
-                    && damage_tiles_len > 0
-                    && (self.surface.is_some() || self.post.presented)
-                {
-                    clamp_damage_tiles(
-                        &self.damage_tiles[..damage_tiles_len],
-                        viewport,
-                        &mut copy_tiles_buf,
-                    )
+                let (area, copy_tiles_n) = if present_ext == viewport {
+                    let frame_rects: Option<&[[u32; 4]]> =
+                        if damage.is_some() && damage_tiles_len > 0 {
+                            Some(&self.damage_tiles[..damage_tiles_len])
+                        } else {
+                            damage.as_ref().map(core::slice::from_ref)
+                        };
+                    let dmg = self.ages.present_rects(present_img_idx, frame_rects);
+                    let bbox = dmg.bbox(present_ext);
+                    let n = if !bloom && (self.surface.is_some() || self.post.presented) {
+                        let rects = dmg.rects();
+                        let count = rects.len().min(copy_tiles_buf.len());
+                        copy_tiles_buf[..count].copy_from_slice(&rects[..count]);
+                        count
+                    } else {
+                        0
+                    };
+                    (bbox, n)
                 } else {
-                    0
+                    ([0, 0, present_ext[0], present_ext[1]], 0)
                 };
                 let copy_tiles = &copy_tiles_buf[..copy_tiles_n];
                 if ldr && present_ext == viewport {

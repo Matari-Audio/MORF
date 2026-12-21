@@ -14,8 +14,12 @@ use crate::dsl::{
     CanvasContent, CanvasKey, Cursor, El, ElKind, FastMap, Fill, Font, Id, IntoEl, Len, Radius,
     Role, SpacingToken, TextAlign, block, body, col, f32_bits, measure_text_with_face, stack,
 };
-use crate::layout_el::{LayoutCache, LayoutNode, layout_root, memo_meta, text_size_for};
-use crate::renderer::{GroupSpan, PaintCmd, ResolvedScene, intersect_core, to_core};
+use crate::layout_el::{
+    LayoutCache, LayoutNode, hash_layout_subtree, layout_root, memo_meta, text_size_for,
+};
+use crate::renderer::{
+    GroupSpan, PaintCmd, ResolvedScene, hash_group_span, intersect_core, to_core,
+};
 use crate::ux::{DEFAULT_TOOLTIP_DELAY_SECS, TooltipController};
 
 pub use morf_interact::{
@@ -295,6 +299,10 @@ pub struct Ui {
     layout_gen: u64,
     theme_gen: u64,
     scroll_gen: u64,
+    scroll_gens: FastMap<Id, u64>,
+    last_recover_layout_gen: u64,
+    layout_passes: u64,
+    retained_layout_ready: Option<RetainedLayoutReady>,
     layout_reads: std::cell::RefCell<LayoutReads>,
     stages: FrameStages,
     local_state: FastMap<(Id, TypeId), Box<dyn Any>>,
@@ -315,6 +323,17 @@ struct LayoutSpringState {
     target: [f32; 2],
     offset: [f32; 2],
     vel: [f32; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RetainedLayoutReady {
+    root_ptr: usize,
+    memo_frame: u64,
+    theme_gen: u64,
+    scroll_gen: u64,
+    viewport_bits: [u32; 2],
+    min_sz: Size,
+    pref_sz: Size,
 }
 
 /// Where the last [`Ui::end_frame`] spent its time, for profiling: walking the tree for scroll keys, laying it
@@ -510,6 +529,9 @@ pub(crate) struct MemoStore {
     spans: Vec<MemoSpan>,
     /// Reusable scratch flags for preorder span claiming in [`Self::recover`].
     claimed: Vec<bool>,
+    /// Memo `(uid, id) -> LayoutNode index` (or `usize::MAX` if referenced multiple times), populated
+    /// only on frames where `layout_gen` bumped so `recover` can validate per-memo layout hashes.
+    memo_nodes: FastMap<(u64, u64), usize>,
     frame: u64,
 }
 impl Default for MemoStore {
@@ -524,6 +546,7 @@ impl Default for MemoStore {
             cross_els: FastMap::default(),
             spans: Vec::new(),
             claimed: Vec::new(),
+            memo_nodes: FastMap::default(),
             frame: 1,
         }
     }
@@ -548,14 +571,15 @@ struct RelMemoSpan {
 #[derive(Default)]
 struct MemoEmit {
     drawing: u64,
+    group_hash: u64,
     layout_gen: u64,
+    layout_hash: u64,
     theme_gen: u64,
-    scroll_gen: u64,
+    scroll_gens: Vec<(Id, u64)>,
     own_rect: [u32; 4],
     parent: Option<Id>,
     parent_disabled: bool,
     clip_rect: Option<[u32; 4]>,
-    has_scroll: bool,
     node_count: usize,
     cmds: Vec<PaintCmd>,
     ready: bool,
@@ -572,9 +596,9 @@ struct MemoEmit {
 #[derive(Default)]
 struct MemoRecFrame {
     has_live_time_shader: bool,
-    has_scroll: bool,
     has_overlay: bool,
     span_idx: usize,
+    scroll_ids: Vec<Id>,
     rects: Vec<(Id, Rect)>,
     ancestry: Vec<(Id, Id)>,
     scroll_bounds: Vec<(Id, ScrollBounds)>,
@@ -603,12 +627,8 @@ impl MemoRecStack {
             self.frames.push(MemoRecFrame::default());
         }
         let f = &mut self.frames[self.depth];
-        (
-            f.has_live_time_shader,
-            f.has_scroll,
-            f.has_overlay,
-            f.span_idx,
-        ) = (false, false, false, span_idx);
+        (f.has_live_time_shader, f.has_overlay, f.span_idx) = (false, false, span_idx);
+        f.scroll_ids.clear();
         f.rects.clear();
         f.ancestry.clear();
         f.scroll_bounds.clear();
@@ -630,8 +650,12 @@ impl MemoRecStack {
         let (lo, hi) = self.frames.split_at_mut(popped);
         let (p, c) = (&mut lo[popped - 1], &hi[0]);
         p.has_live_time_shader |= c.has_live_time_shader;
-        p.has_scroll |= c.has_scroll;
         p.has_overlay |= c.has_overlay;
+        for &sid in &c.scroll_ids {
+            if !p.scroll_ids.contains(&sid) {
+                p.scroll_ids.push(sid);
+            }
+        }
         p.rects.extend_from_slice(&c.rects);
         p.ancestry.extend_from_slice(&c.ancestry);
         p.scroll_bounds.extend_from_slice(&c.scroll_bounds);
@@ -741,8 +765,7 @@ impl MemoStore {
                         }
                     }
                     if check_dyn {
-                        m.emit_dyn_layout =
-                            m.dynamic_layout && subtree_emit_dyn_layout(&m.el, self);
+                        m.emit_dyn_layout = subtree_emit_dyn_layout(&m.el, self);
                     }
                     self.put_slot(uid, id, m);
                 }
@@ -762,9 +785,50 @@ impl MemoStore {
             self.sync_tree_inner(c, parent_hit);
         }
     }
+    /// Records every memo's laid-out `LayoutNode` index for scoped per-memo layout validation.
+    fn index_memo_nodes(&mut self, root: &El, nodes: &[LayoutNode]) {
+        fn walk(
+            el: &El,
+            idx: usize,
+            store: &MemoStore,
+            nodes: &[LayoutNode],
+            out: &mut FastMap<(u64, u64), usize>,
+        ) {
+            if let ElKind::Memo(uid, id) = el.kind {
+                if store.owns(uid) {
+                    out.entry((uid, id))
+                        .and_modify(|slot| *slot = usize::MAX)
+                        .or_insert(idx);
+                }
+                let inner = store.resolve(el);
+                if !std::ptr::eq(inner, el) {
+                    walk(inner, idx, store, nodes, out);
+                }
+                return;
+            }
+            let Some(n) = nodes.get(idx) else {
+                return;
+            };
+            let first = n.first_child as usize;
+            for (i, c) in el.children.iter().enumerate() {
+                walk(c, first + i, store, nodes, out);
+            }
+        }
+        let mut map = std::mem::take(&mut self.memo_nodes);
+        map.clear();
+        walk(root, 0, self, nodes, &mut map);
+        self.memo_nodes = map;
+    }
     /// Moves last frame's valid memo spans out of `cmds` for zero-copy replay (preorder: outer claims whole slice,
     /// dirty outer lets clean nested child spans claim their sub-slices independently).
-    fn recover(&mut self, cmds: &mut [PaintCmd], layout_gen: u64, theme_gen: u64, scroll_gen: u64) {
+    fn recover(
+        &mut self,
+        cmds: &mut [PaintCmd],
+        nodes: &[LayoutNode],
+        layout_gen: u64,
+        theme_gen: u64,
+        scroll_gens: &FastMap<Id, u64>,
+    ) {
         let cur = self.frame;
         self.claimed.clear();
         self.claimed.resize(self.spans.len(), false);
@@ -790,16 +854,30 @@ impl MemoStore {
                         .is_some_and(|cm| cm.rev == rev && !cm.dirty)
                 })
             });
+            let nidx_opt = self.memo_nodes.get(&s.key).copied();
             let Some(e) = self.emits.get_mut(&s.key) else {
                 continue;
             };
             e.cmds.clear();
+            let layout_ok = if !dyn_layout || e.layout_gen == layout_gen {
+                true
+            } else if let Some(nidx) = nidx_opt
+                && nidx != usize::MAX
+            {
+                hash_layout_subtree(nodes, nidx) == e.layout_hash
+            } else {
+                false
+            };
+            let scroll_ok = e
+                .scroll_gens
+                .iter()
+                .all(|&(sid, g)| scroll_gens.get(&sid).copied().unwrap_or(0) == g);
             e.ready = bf == cur
                 && !dirty
                 && revs_ok
-                && (e.layout_gen == layout_gen || !dyn_layout)
+                && layout_ok
                 && e.theme_gen == theme_gen
-                && (!e.has_scroll || e.scroll_gen == scroll_gen);
+                && scroll_ok;
             if e.ready {
                 e.cmds.extend(
                     src.iter_mut()
@@ -907,7 +985,10 @@ fn subtree_emit_dyn_layout(el: &El, store: &MemoStore) -> bool {
     if (el.scroll && el.id.is_some())
         || matches!(el.width, Len::Container(_))
         || matches!(el.height, Len::Container(_))
-        || el.rare.as_deref().is_some_and(|r| r.pin_to.is_some())
+        || el
+            .rare
+            .as_deref()
+            .is_some_and(|r| r.pin_to.is_some() || r.layout_spring.is_some())
     {
         return true;
     }
@@ -935,9 +1016,16 @@ fn sync_slot_outer(m: &mut crate::dsl::MemoSlot, outer: &El) -> bool {
     }
     if changed {
         (m.layout_key, m.dynamic_layout, m.has_scroll_key) = memo_meta(&m.el);
-        m.emit_dyn_layout = m.dynamic_layout;
+        m.emit_dyn_layout = m.dynamic_layout || subtree_has_spring(&m.el);
     }
     changed
+}
+
+fn subtree_has_spring(el: &El) -> bool {
+    el.rare
+        .as_deref()
+        .is_some_and(|r| r.layout_spring.is_some())
+        || el.children.iter().any(subtree_has_spring)
 }
 
 impl std::fmt::Debug for Ui {
@@ -1041,6 +1129,10 @@ impl Ui {
             layout_gen: 0,
             theme_gen: 0,
             scroll_gen: 0,
+            scroll_gens: FastMap::default(),
+            last_recover_layout_gen: 0,
+            layout_passes: 0,
+            retained_layout_ready: None,
             layout_reads: std::cell::RefCell::new(LayoutReads::default()),
             stages: FrameStages::default(),
             local_state: FastMap::default(),
@@ -1194,7 +1286,8 @@ impl Ui {
         ui.memos.touch_all();
         ui.memos.sync_tree(root);
         let mut lc = std::mem::take(&mut ui.layout_cache);
-        let _ = layout_root(
+        ui.layout_passes += 1;
+        let (min_sz, pref_sz) = layout_root(
             &mut lc,
             root,
             &ui.memos,
@@ -1218,11 +1311,21 @@ impl Ui {
             .all(|(&(_, prev), &cur)| rect_bits(prev) == rect_bits(cur));
         drop(lr);
         ui.layout_cache = lc;
+        ui.retained_layout_ready = same.then_some(RetainedLayoutReady {
+            root_ptr: std::ptr::from_ref(root) as usize,
+            memo_frame: ui.memos.frame,
+            theme_gen: ui.theme_gen,
+            scroll_gen: ui.scroll_gen,
+            viewport_bits: [f32_bits(viewport.w), f32_bits(viewport.h)],
+            min_sz,
+            pref_sz,
+        });
         same
     }
     #[inline]
     pub(crate) fn clear_sized_cache(&mut self) {
         self.sized.clear();
+        self.retained_layout_ready = None;
     }
     #[inline]
     pub(crate) fn scroll_clamped(&self) -> bool {
@@ -1436,6 +1539,17 @@ impl Ui {
             .copied()
             .unwrap_or(Vec2::ZERO)
     }
+    #[inline]
+    fn bump_scroll_id(&mut self, id: Id) {
+        *self.scroll_gens.entry(id).or_insert(0) += 1;
+        self.scroll_gen += 1;
+    }
+    /// Total number of `layout_root` passes executed by this `Ui` (for verifying single-layout reuse).
+    #[inline]
+    #[must_use]
+    pub const fn layout_passes(&self) -> u64 {
+        self.layout_passes
+    }
     /// Monotonic generation counter incremented only when scroll offsets or scrollbar interaction state changes.
     #[inline]
     #[must_use]
@@ -1450,7 +1564,7 @@ impl Ui {
         let off = self.scroll_offsets.entry(key).or_insert(Vec2::ZERO);
         if (off.x - nx).abs() > 1e-4 {
             off.x = nx;
-            self.scroll_gen += 1;
+            self.bump_scroll_id(key);
         } else {
             off.x = nx;
         }
@@ -1463,7 +1577,7 @@ impl Ui {
         let off = self.scroll_offsets.entry(key).or_insert(Vec2::ZERO);
         if (off.y - ny).abs() > 1e-4 {
             off.y = ny;
-            self.scroll_gen += 1;
+            self.bump_scroll_id(key);
         } else {
             off.y = ny;
         }
@@ -1485,7 +1599,7 @@ impl Ui {
         let off = self.scroll_offsets.entry(key).or_insert(Vec2::ZERO);
         if (off.x - nx).abs() > 1e-4 || (off.y - ny).abs() > 1e-4 {
             *off = Vec2::new(nx, ny);
-            self.scroll_gen += 1;
+            self.bump_scroll_id(key);
         } else {
             *off = Vec2::new(nx, ny);
         }
@@ -1499,7 +1613,7 @@ impl Ui {
             .insert(key, Vec2::ZERO)
             .unwrap_or(Vec2::ZERO);
         if prev.x.abs() > 1e-4 || prev.y.abs() > 1e-4 {
-            self.scroll_gen += 1;
+            self.bump_scroll_id(key);
         }
     }
     #[inline]
@@ -2144,6 +2258,7 @@ impl Ui {
                 }
                 if changed {
                     self.scroll_offsets.insert(sid, cur);
+                    *self.scroll_gens.entry(sid).or_insert(0) += 1;
                     any_scrolled = true;
                 }
             }
@@ -2179,6 +2294,7 @@ impl Ui {
                         cur.x = next;
                         rem_y -= consumed;
                         self.scroll_offsets.insert(sid, cur);
+                        *self.scroll_gens.entry(sid).or_insert(0) += 1;
                         any_scrolled = true;
                     }
                 }
@@ -2266,10 +2382,10 @@ impl Ui {
                 });
                 self.hovered_scrollbar = Some((sb.scroll_id, sb.axis));
                 self.hovered = None;
-                self.scroll_gen += 1;
+                self.bump_scroll_id(sb.scroll_id);
             } else {
-                if self.active_scrollbar.take().is_some() {
-                    self.scroll_gen += 1;
+                if let Some(old_sb) = self.active_scrollbar.take() {
+                    self.bump_scroll_id(old_sb.scroll_id);
                 }
                 if let Some(id) = self.hovered {
                     (self.active, just_pressed_active, self.focused) = (Some(id), true, Some(id));
@@ -2346,7 +2462,7 @@ impl Ui {
                         Axis::Y => off.y = new_off,
                         Axis::X => off.x = new_off,
                     }
-                    self.scroll_gen += 1;
+                    self.bump_scroll_id(drag.scroll_id);
                 }
             }
             if input.pointer.released == Some(Button::Primary) || !input.pointer.down.primary {
@@ -2354,11 +2470,26 @@ impl Ui {
                 self.hovered_scrollbar = top_scrollbar.map(|s| (s.scroll_id, s.axis));
                 self.hovered = top_named;
                 self.press_pos = None;
-                self.scroll_gen += 1;
+                self.bump_scroll_id(drag.scroll_id);
+                if let Some((nid, _)) = self.hovered_scrollbar
+                    && nid != drag.scroll_id
+                {
+                    self.bump_scroll_id(nid);
+                }
             }
         }
 
         if self.hovered_scrollbar != prev_hov_sb {
+            let old_id = prev_hov_sb.map(|(id, _)| id);
+            let new_id = self.hovered_scrollbar.map(|(id, _)| id);
+            if let Some(oid) = old_id {
+                *self.scroll_gens.entry(oid).or_insert(0) += 1;
+            }
+            if let Some(nid) = new_id
+                && Some(nid) != old_id
+            {
+                *self.scroll_gens.entry(nid).or_insert(0) += 1;
+            }
             self.scroll_gen += 1;
         }
 
@@ -2422,6 +2553,7 @@ impl Ui {
         offsets: &mut FastMap<Id, Vec2>,
         set_this_frame: &[Id],
         scroll_gen: &mut u64,
+        scroll_gens: &mut FastMap<Id, u64>,
     ) {
         if let ElKind::Memo(uid, id) = el.kind {
             let inner = if memos.owns(uid) {
@@ -2436,7 +2568,15 @@ impl Ui {
                     .or_else(|| memos.shared.get(&(uid, id)).map(|m| &m.el))
             };
             if let Some(m_el) = inner {
-                Self::sync_scroll_keys(m_el, memos, keys, offsets, set_this_frame, scroll_gen);
+                Self::sync_scroll_keys(
+                    m_el,
+                    memos,
+                    keys,
+                    offsets,
+                    set_this_frame,
+                    scroll_gen,
+                    scroll_gens,
+                );
             }
             return;
         }
@@ -2446,14 +2586,24 @@ impl Ui {
             && !set_this_frame.contains(&id)
         {
             offsets.insert(id, Vec2::ZERO);
+            *scroll_gens.entry(id).or_insert(0) += 1;
             *scroll_gen += 1;
         }
         for c in &el.children {
-            Self::sync_scroll_keys(c, memos, keys, offsets, set_this_frame, scroll_gen);
+            Self::sync_scroll_keys(
+                c,
+                memos,
+                keys,
+                offsets,
+                set_this_frame,
+                scroll_gen,
+                scroll_gens,
+            );
         }
     }
 
     pub(crate) fn finish_layout_and_paint(&mut self, mut root: El) {
+        self.retained_layout_ready = None;
         self.finish_layout_and_paint_inner(&mut root, true, false);
     }
 
@@ -2477,6 +2627,7 @@ impl Ui {
 
     fn finish_layout_and_paint_body(&mut self, root: &mut El, owned: bool, cache_sized: bool) {
         let t0 = std::time::Instant::now();
+        let pre_laid = self.retained_layout_ready.take();
         if cache_sized {
             self.memos.touch_all();
         }
@@ -2488,24 +2639,40 @@ impl Ui {
             &mut self.scroll_offsets,
             &self.scroll_set_this_frame,
             &mut self.scroll_gen,
+            &mut self.scroll_gens,
         );
         let t1 = std::time::Instant::now();
         let mut layout_cache = std::mem::take(&mut self.layout_cache);
-        let (min_sz, pref_sz) = layout_root(
-            &mut layout_cache,
-            root,
-            &self.memos,
-            self.viewport,
-            self.default_font.as_ref(),
-            &self.theme,
-            &self.scroll_offsets,
-            &self.rects,
-        );
+        let reuse_pre_laid = pre_laid.filter(|p| {
+            cache_sized
+                && p.root_ptr == std::ptr::from_ref(root) as usize
+                && p.memo_frame == self.memos.frame
+                && p.theme_gen == self.theme_gen
+                && p.scroll_gen == self.scroll_gen
+                && p.viewport_bits == [f32_bits(self.viewport.w), f32_bits(self.viewport.h)]
+                && self.scroll_set_this_frame.is_empty()
+                && !layout_cache.nodes.is_empty()
+        });
+        let (min_sz, pref_sz) = if let Some(p) = reuse_pre_laid {
+            (p.min_sz, p.pref_sz)
+        } else {
+            self.layout_passes += 1;
+            layout_root(
+                &mut layout_cache,
+                root,
+                &self.memos,
+                self.viewport,
+                self.default_font.as_ref(),
+                &self.theme,
+                &self.scroll_offsets,
+                &self.rects,
+            )
+        };
         if self.apply_layout_springs(root, &mut layout_cache.nodes) {
             layout_cache.invalidate();
             self.layout_gen += 1;
             self.animating_requested = true;
-        } else if layout_cache.geometry_changed {
+        } else if reuse_pre_laid.is_none() && layout_cache.geometry_changed {
             self.layout_gen += 1;
         }
         (self.min_size, self.preferred_size) = (min_sz, pref_sz);
@@ -2528,11 +2695,16 @@ impl Ui {
             std::mem::take(&mut self.scratch_overlay_hits),
         );
         self.keyed.begin_frame();
+        if self.layout_gen != self.last_recover_layout_gen && !self.memos.spans.is_empty() {
+            self.memos.index_memo_nodes(root, &layout_cache.nodes);
+        }
+        self.last_recover_layout_gen = self.layout_gen;
         self.memos.recover(
             &mut base_cmds,
+            &layout_cache.nodes,
             self.layout_gen,
             self.theme_gen,
-            self.scroll_gen,
+            &self.scroll_gens,
         );
         crate::dsl::keyed_fns_frame();
         base_cmds.clear();
@@ -2633,6 +2805,7 @@ impl Ui {
                 let cy = off.y.clamp(0.0, b.max_y());
                 if (off.x - cx).abs() > 1e-4 || (off.y - cy).abs() > 1e-4 {
                     *off = Vec2::new(cx, cy);
+                    *self.scroll_gens.entry(id).or_insert(0) += 1;
                     clamped_any = true;
                 }
             }
@@ -2645,7 +2818,7 @@ impl Ui {
             if self.hovered_scrollbar == Some((drag.scroll_id, drag.axis)) {
                 self.hovered_scrollbar = None;
             }
-            self.scroll_gen += 1;
+            self.bump_scroll_id(drag.scroll_id);
         }
         if clamped_any {
             self.scroll_gen += 1;
@@ -2856,11 +3029,14 @@ impl Ui {
             && let Some(e) = self.memos.emits.get_mut(&key)
             && e.ready
             && e.own_rect == own_rect
-            && (e.layout_gen == self.layout_gen || !dyn_layout)
+            && (!dyn_layout
+                || e.layout_gen == self.layout_gen
+                || hash_layout_subtree(ctx.nodes, node_idx) == e.layout_hash)
             && e.parent == parent
             && e.parent_disabled == parent_disabled
             && e.clip_rect == clip_bits
         {
+            e.layout_gen = self.layout_gen;
             self.last_scene.node_count += e.node_count;
             let (start, len) = (ctx.base_cmds.len(), e.cmds.len());
             ctx.base_cmds.append(&mut e.cmds);
@@ -2876,7 +3052,12 @@ impl Ui {
             if len >= 4
                 && let Some(bounds) = e.ink.rect()
             {
-                ctx.groups.push(GroupSpan { start, len, bounds });
+                ctx.groups.push(GroupSpan {
+                    start,
+                    len,
+                    bounds,
+                    hash: e.group_hash,
+                });
             }
             parent_ink.merge(e.ink);
             let parent_span = self.memo_rec.current_span();
@@ -2906,7 +3087,11 @@ impl Ui {
             }
             if self.memo_rec.is_active() {
                 let top = self.memo_rec.top_mut();
-                top.has_scroll |= e.has_scroll;
+                for &(sid, _) in &e.scroll_gens {
+                    if !top.scroll_ids.contains(&sid) {
+                        top.scroll_ids.push(sid);
+                    }
+                }
                 top.rects.extend_from_slice(&e.rects);
                 top.ancestry.extend_from_slice(&e.ancestry);
                 top.scroll_bounds.extend_from_slice(&e.scroll_bounds);
@@ -2980,14 +3165,34 @@ impl Ui {
             self.memo_rec.frames[popped].has_overlay = has_overlay;
             if !has_overlay && !has_live {
                 let f = &self.memo_rec.frames[popped];
+                let cmd_len = ctx.base_cmds.len() - cmd0;
+                let group_hash = if cmd_len >= 4
+                    && let Some(bounds) = memo_ink.rect()
+                {
+                    let slot0 = ctx.groups.partition_point(|g| g.start < cmd0);
+                    hash_group_span(&ctx.base_cmds, &ctx.groups, slot0, cmd0, cmd_len, bounds)
+                } else {
+                    0
+                };
+                let layout_hash = if dyn_layout {
+                    hash_layout_subtree(ctx.nodes, node_idx)
+                } else {
+                    0
+                };
+                let scroll_gens = &self.scroll_gens;
                 let e = self.memos.emits.entry(key).or_default();
-                (e.ink, e.drawing) = (memo_ink, crate::KeyedSpan::fresh_drawing());
-                (e.layout_gen, e.theme_gen, e.scroll_gen) =
-                    (self.layout_gen, self.theme_gen, self.scroll_gen);
+                (e.ink, e.drawing, e.group_hash) =
+                    (memo_ink, crate::KeyedSpan::fresh_drawing(), group_hash);
+                (e.layout_gen, e.layout_hash, e.theme_gen) =
+                    (self.layout_gen, layout_hash, self.theme_gen);
+                e.scroll_gens.clear();
+                for &sid in &f.scroll_ids {
+                    e.scroll_gens
+                        .push((sid, scroll_gens.get(&sid).copied().unwrap_or(0)));
+                }
                 (e.own_rect, e.parent, e.parent_disabled, e.clip_rect) =
                     (own_rect, parent, parent_disabled, clip_bits);
-                (e.has_scroll, e.node_count, e.ready) =
-                    (f.has_scroll, self.last_scene.node_count - nc0, false);
+                (e.node_count, e.ready) = (self.last_scene.node_count - nc0, false);
                 e.cmds.clear();
                 e.rects.clone_from(&f.rects);
                 e.ancestry.clone_from(&f.ancestry);
@@ -3189,7 +3394,9 @@ impl Ui {
                 if rec {
                     let t = self.memo_rec.top_mut();
                     t.scroll_bounds.push((id, bounds));
-                    t.has_scroll = true;
+                    if !t.scroll_ids.contains(&id) {
+                        t.scroll_ids.push(id);
+                    }
                 }
             }
             let interactive = el.focusable
@@ -3257,6 +3464,7 @@ impl Ui {
                     start,
                     len: 0,
                     bounds: Rect::default(),
+                    hash: 0,
                 });
                 idx
             });
@@ -3853,8 +4061,11 @@ impl Ui {
         }
 
         if !clipped_out && el.scroll && !no_scrollbar {
-            if rec {
-                self.memo_rec.top_mut().has_scroll = true;
+            if rec && let Some(id) = el.id {
+                let t = self.memo_rec.top_mut();
+                if !t.scroll_ids.contains(&id) {
+                    t.scroll_ids.push(id);
+                }
             }
             let pad_top = el.pad[0].max(0.0);
             let pad_left = el.pad[3].max(0.0);
@@ -4130,7 +4341,14 @@ impl Ui {
             if len >= 4
                 && let Some(bounds) = scoped_ink.rect()
             {
-                ctx.groups[slot] = GroupSpan { start, len, bounds };
+                let hash =
+                    hash_group_span(&ctx.base_cmds, &ctx.groups, slot + 1, start, len, bounds);
+                ctx.groups[slot] = GroupSpan {
+                    start,
+                    len,
+                    bounds,
+                    hash,
+                };
             }
             parent_ink.merge(scoped_ink);
         }
@@ -4241,9 +4459,19 @@ impl Ui {
         self.gesture.cancel();
         self.held_keys.clear();
         (self.grip_drag, self.pending_host_resize) = (None, None);
-        let sb_cleared =
-            self.active_scrollbar.take().is_some() | self.hovered_scrollbar.take().is_some();
-        if sb_cleared {
+        let act_sb = self.active_scrollbar.take();
+        let hov_sb = self.hovered_scrollbar.take();
+        if act_sb.is_some() || hov_sb.is_some() {
+            let aid = act_sb.map(|s| s.scroll_id);
+            let hid = hov_sb.map(|(id, _)| id);
+            if let Some(id) = aid {
+                *self.scroll_gens.entry(id).or_insert(0) += 1;
+            }
+            if let Some(id) = hid
+                && Some(id) != aid
+            {
+                *self.scroll_gens.entry(id).or_insert(0) += 1;
+            }
             self.scroll_gen += 1;
         }
         if let Some(id) = self.active.take() {
