@@ -1,0 +1,15 @@
+[package]
+name = "morf-kit-rack"
+description = "MORF 2 kit: generic rack ordering, drag/keyboard reorder transactions, borderless tonal module cards, collapsible groups, and add slots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit = { path = "../morf-kit" }
+
+[lints]
+workspace = true
