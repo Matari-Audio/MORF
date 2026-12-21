@@ -17,11 +17,9 @@ members = [
     "crates/morf-hal-native",
     "crates/morf-os",
     "crates/morf-widgets",
-    "crates/morf-web",
     "crates/moose-morf",
     "crates/morf",
     "crates/morf-native-dialog",
-    "crates/morf-headless",
     "crates/morf-metaplugin",
 ]
 
