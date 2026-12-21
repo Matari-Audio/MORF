@@ -11,8 +11,10 @@ use morf::prelude::{
 use morf_kit::paint::{
     conic_sweep, conic_sweep_padded, disc, on_sweep, radial_stops, solid, stroke, sweep,
 };
+use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{
-    Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, drive_travel, ink_text,
+    BorderPolicy, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value,
+    drive_travel, ink_text,
 };
 
 /// Centered procedural vector icon for hollow icon-ring dials ([`KnobStyle::hollow_ring`]).
@@ -167,6 +169,20 @@ impl KnobStyle {
         }
     }
 
+    /// Derives a knob style directly from orthogonal token properties (corner radius, gradient
+    /// accent, and border policy) rather than matching a family enum.
+    #[must_use]
+    pub const fn from_tokens(t: &Tokens) -> Self {
+        let round = t.radius.control > 0.0;
+        if t.chrome.gradient_accent {
+            Self::obsidian()
+        } else if !round {
+            Self::graphite()
+        } else {
+            Self::studio()
+        }
+    }
+
     /// The canonical knob style for `family`.
     #[must_use]
     pub const fn for_family(family: Family) -> Self {
@@ -310,7 +326,7 @@ pub fn knob<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -
         a11y: ui.accessibility(),
         id,
         norm,
-        style: KnobStyle::for_family(t.family()),
+        style: KnobStyle::from_tokens(t),
         polarity,
         modulation: None,
         mod_reach: None,
@@ -426,7 +442,8 @@ impl Knob<'_> {
             .radius(t.radius.pill)
             .cursor(Cursor::NsResize);
         if self.focus {
-            el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
+            // Capsule has no opaque fill; Ring::Inset avoids a solid focus-color rectangle behind it.
+            el = plane::apply_ring(el, t, Ring::Inset);
         }
         el.a11y(a11y).focusable().id(self.id)
     }
@@ -468,7 +485,7 @@ pub fn knob_face(t: &Tokens, norm: f32) -> KnobFace<'_> {
     KnobFace {
         t,
         args: FaceArgs {
-            style: KnobStyle::for_family(t.family()),
+            style: KnobStyle::from_tokens(t),
             polarity: Polarity::Unipolar,
             modulation: None,
             mod_reach: None,
@@ -1173,6 +1190,7 @@ fn build_knob(
     fkey: u64,
     id: Id,
     captions: Option<(std::borrow::Cow<'static, str>, String)>,
+    caption_surf: Option<plane::Surface>,
     a11y: Option<(std::borrow::Cow<'static, str>, String)>,
 ) -> El {
     let face = face(t, args, pal, fkey);
@@ -1183,14 +1201,9 @@ fn build_knob(
     };
     let el = if let Some((label, text)) = captions {
         let val = ink_text(t, text, Type::Caption, Face::Mono, t.tone(Tone::Ink));
-        let val = if t.family() == Family::Studio {
-            row([val])
-                .center()
-                .pad((t.space.xs, t.space.hair))
-                .radius(t.chrome.field.radius)
-                .fill(t.tone(Tone::Field))
-        } else {
-            val
+        let val = match caption_surf {
+            Some(ref cs) => plane::apply(row([val]).center().pad((t.space.xs, t.space.hair)), cs),
+            None => val,
         };
         col([
             face,
@@ -1232,9 +1245,34 @@ impl IntoEl for Knob<'_> {
         let pal = resolve_face(t, &args);
         let fkey = face_key(t, &args, &pal);
         let captions = self.style.captions.then(|| (self.v.label(), self.v.text()));
+        let caption_surf =
+            (captions.is_some() && t.chrome.border_policy() != BorderPolicy::Hairline).then(|| {
+                let mut cs = plane::surface(
+                    t,
+                    Role::Group,
+                    Role::Canvas,
+                    Emphasis::Tonal,
+                    State::NONE,
+                    0.0,
+                    0.0,
+                );
+                cs.fill = Some(t.tone(Tone::Field));
+                cs.radius = t.radius.control;
+                cs
+            });
         if self.a11y {
             let a11y = Some((self.v.label(), self.v.text()));
-            return build_knob(t, &args, &pal, self.fill, fkey, self.id, captions, a11y);
+            return build_knob(
+                t,
+                &args,
+                &pal,
+                self.fill,
+                fkey,
+                self.id,
+                captions,
+                caption_surf,
+                a11y,
+            );
         }
         let slot = CanvasKey::new(0x4d4b_6e6f).of(&self.id).finish();
         let mut k = CanvasKey::new(0x4d4b_6e6f)
@@ -1246,23 +1284,26 @@ impl IntoEl for Knob<'_> {
             k = k.f32(t.size.knob);
         }
         k = match &captions {
-            Some((label, text)) => k
-                .u64(1)
-                .u64(t.family() as u64)
-                .str(label)
-                .str(text)
-                .f32(t.text.caption)
-                .f32(t.chrome.field.radius)
-                .color(t.tone(Tone::Dim))
-                .color(t.tone(Tone::Ink))
-                .color(t.tone(Tone::Field))
-                .font(t.fonts.get(Face::Body))
-                .font(t.fonts.get(Face::Mono)),
+            Some((label, text)) => {
+                let k = k
+                    .u64(1)
+                    .str(label)
+                    .str(text)
+                    .f32(t.text.caption)
+                    .color(t.tone(Tone::Dim))
+                    .color(t.tone(Tone::Ink))
+                    .font(t.fonts.get(Face::Body))
+                    .font(t.fonts.get(Face::Mono));
+                match &caption_surf {
+                    Some(cs) => plane::key(k.u64(1), cs).f32(t.space.xs).f32(t.space.hair),
+                    None => k.u64(0),
+                }
+            }
             None => k.u64(0),
         };
         let (fill, id) = (self.fill, self.id);
         self.memo.memo(slot, k.finish(), move || {
-            build_knob(t, &args, &pal, fill, fkey, id, captions, None)
+            build_knob(t, &args, &pal, fill, fkey, id, captions, caption_surf, None)
         })
     }
 }

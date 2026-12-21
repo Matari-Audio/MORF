@@ -4,7 +4,7 @@
 //! Focus rings render as blur-0 spread [`ShadowSpec`]s so they NEVER overwrite `.stroke()`.
 
 use morf::dsl::Elevation as DslElevation;
-use morf::prelude::{Color, El};
+use morf::prelude::{CanvasKey, Color, El};
 
 use crate::paint::box_fade;
 pub use crate::plane_core::{
@@ -203,6 +203,27 @@ pub fn surface(
     hover: f32,
     press: f32,
 ) -> Surface {
+    surface_toned(t, role, parent, e, s, hover, press, None)
+}
+
+/// Like [`surface`], with an optional semantic `tone_override` (e.g. `Tone::Danger` on a
+/// destructive button or latched toggle) that flows through the exact same hover/press/ramp/ink
+/// contrast math so fill, edge, and ink never diverge.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors plane::surface plus optional semantic tone override"
+)]
+pub fn surface_toned(
+    t: &Tokens,
+    role: Role,
+    parent: Role,
+    e: Emphasis,
+    s: State,
+    hover: f32,
+    press: f32,
+    tone_override: Option<Tone>,
+) -> Surface {
     let dark = t.color.canvas.0.l < 0.5;
     let sep = match t.chrome.border_policy() {
         BorderPolicy::Hairline => Separation::Hairline,
@@ -224,11 +245,45 @@ pub fn surface(
         press.clamp(0.0, 1.0)
     };
 
-    let base_ink = t.tone(tr.ink);
+    let custom_tone = tone_override.filter(|&x| x != Tone::Accent);
+    let filled_accent = tr.fill == Tone::Accent;
+    let (base_fill, base_ink) = if filled_accent && let Some(tone) = custom_tone {
+        let f = t.tone(tone);
+        let on_acc = t.tone(Tone::OnAccent);
+        let body_ink = t.tone(Tone::Ink);
+        let best = if contrast_ratio(on_acc, f) >= contrast_ratio(body_ink, f) {
+            on_acc
+        } else {
+            body_ink
+        };
+        (f, best)
+    } else if !filled_accent
+        && matches!(role, Role::Control)
+        && matches!(e, Emphasis::Tonal)
+        && let Some(tone) = custom_tone
+    {
+        let tint = t.tone(tr.fill).mix(t.tone(tone), 0.16);
+        let tc = t.tone(tone);
+        let best = if contrast_ratio(tc, tint) >= 4.5 {
+            tc
+        } else {
+            t.tone(tr.ink)
+        };
+        (tint, best)
+    } else if matches!(role, Role::Control)
+        && matches!(e, Emphasis::Outline)
+        && !s.has(State::SELECTED)
+        && let Some(tone) = tone_override
+    {
+        (t.tone(tr.fill), t.tone(tone))
+    } else {
+        (t.tone(tr.fill), t.tone(tr.ink))
+    };
+
     let fill = if role == Role::Scrim {
         Some(Color::oklcha(0.0, 0.0, 0.0, 0.32))
     } else if tr.opaque {
-        let mut c = t.tone(tr.fill);
+        let mut c = base_fill;
         if h > 0.0 {
             c = c.mix(base_ink, h * 0.08);
         }
@@ -245,11 +300,9 @@ pub fn surface(
         None
     };
 
-    let ramp = if tr.fill == Tone::Accent && t.chrome.gradient_accent {
-        Some(
-            t.tone(Tone::Accent)
-                .mix(t.tone(Tone::Well), t.chrome.gradient_tail.clamp(0.0, 1.0)),
-        )
+    let ramp = if filled_accent && t.chrome.gradient_accent {
+        let head = fill.unwrap_or(base_fill);
+        Some(head.mix(t.tone(Tone::Well), t.chrome.gradient_tail.clamp(0.0, 1.0)))
     } else {
         None
     };
@@ -258,17 +311,25 @@ pub fn surface(
         Edge::None => None,
         Edge::Hairline => Some((t.tone(Tone::Hairline), t.stroke.hairline)),
         Edge::Control => {
-            let base = t.tone(Tone::Hairline);
-            let bg = t.tone(Tone::Surface);
-            let ink = t.tone(Tone::Ink);
-            let mut c = base;
-            for step in [0.45_f32, 0.65, 0.85, 1.0] {
-                if contrast_ratio(c, bg) >= 3.0 {
-                    break;
+            if matches!(role, Role::Control)
+                && matches!(e, Emphasis::Outline)
+                && !s.has(State::SELECTED)
+                && let Some(tone) = custom_tone
+            {
+                Some((t.tone(tone), t.stroke.hairline))
+            } else {
+                let base = t.tone(Tone::Hairline);
+                let bg = t.tone(Tone::Surface);
+                let ink = t.tone(Tone::Ink);
+                let mut c = base;
+                for step in [0.45_f32, 0.65, 0.85, 1.0] {
+                    if contrast_ratio(c, bg) >= 3.0 {
+                        break;
+                    }
+                    c = base.mix(ink, step);
                 }
-                c = base.mix(ink, step);
+                Some((c, t.stroke.hairline))
             }
-            Some((c, t.stroke.hairline))
         }
     };
 
@@ -307,8 +368,61 @@ pub fn surface(
     }
 }
 
+/// Mixes a resolved [`Surface`] into a [`CanvasKey`] so memoized controls stay exact without
+/// manually mirroring every token read by [`surface`]. Destructured exhaustively so new
+/// [`Surface`] fields cannot be silently omitted.
+pub fn key(k: CanvasKey, s: &Surface) -> CanvasKey {
+    let Surface {
+        fill,
+        ramp,
+        edge,
+        lift,
+        radius,
+        ink,
+        muted,
+        ring,
+    } = *s;
+    k.opt_color(fill)
+        .opt_color(ramp)
+        .opt_color(edge.map(|(c, _)| c))
+        .f32(edge.map_or(0.0, |(_, w)| w))
+        .u64(lift as u64)
+        .f32(radius)
+        .color(ink)
+        .color(muted)
+        .opt_color(ring.map(|(c, _, _)| c))
+        .f32(ring.map_or(0.0, |(_, w, _)| w))
+        .u64(ring.map_or(0, |(_, _, r)| r as u64))
+}
+
+/// Appends a blur-0 spread focus ring to `el` using `t`'s focus tokens without touching `.stroke()`.
+///
+/// **Invariant:** In `morf-gpu`, `El::shadow(0, 0, 0, spread, color)` (`inset: false`) paints a
+/// solid rectangle across the entire interior with no cutout and relies on an opaque `.fill()` to
+/// mask it. Callers on transparent or translucent elements **must** pass [`Ring::Inset`], which
+/// renders a true hollow ring via `El::inset_shadow`.
+#[must_use]
+pub fn apply_ring(el: El, t: &Tokens, ring: Ring) -> El {
+    let rw = t.chrome.focus_width;
+    if rw <= 0.0 {
+        return el;
+    }
+    let rc = t.tone(t.chrome.focus_ring);
+    match ring {
+        Ring::Outset => el.shadow(0.0, 0.0, 0.0, rw, rc),
+        Ring::Inset => el.inset_shadow(0.0, 0.0, 0.0, rw, rc),
+        Ring::None => el,
+    }
+}
+
 /// Applies a resolved [`Surface`] to `el`. Appends elevation shadows and blur-0 focus rings via
 /// `El::shadow`/`El::inset_shadow` so pre-existing caller shadows and `.stroke()` borders survive.
+///
+/// **Invariant:** `El::shadow` has no interior cutout, so whenever `s.fill` is `None` or
+/// translucent (`alpha < 0.99`), or `s.ramp` is translucent (`alpha < 0.99`), a [`Ring::Outset`]
+/// request is automatically emitted as [`Ring::Inset`] (`El::inset_shadow`) so resting
+/// `Ghost`/`Outline` buttons and translucent surfaces never get a solid focus-color rectangle
+/// painted behind their content.
 #[must_use]
 pub fn apply(mut el: El, s: &Surface) -> El {
     if s.radius > 0.0 {
@@ -346,7 +460,14 @@ pub fn apply(mut el: El, s: &Surface) -> El {
     if let Some((rc, rw, rk)) = s.ring
         && rw > 0.0
     {
-        match rk {
+        let opaque_fill =
+            s.fill.is_some_and(|c| c.0.a >= 0.99) && s.ramp.is_none_or(|c| c.0.a >= 0.99);
+        let effective = if rk == Ring::Outset && !opaque_fill {
+            Ring::Inset
+        } else {
+            rk
+        };
+        match effective {
             Ring::Outset => el = el.shadow(0.0, 0.0, 0.0, rw, rc),
             Ring::Inset => el = el.inset_shadow(0.0, 0.0, 0.0, rw, rc),
             Ring::None => {}

@@ -782,3 +782,39 @@ fn select_and_menu_keyboard_navigation_commits_and_escape_reverts() {
         );
     }
 }
+
+#[test]
+fn popup_item_paints_inset_focus_ring_when_tab_focused() {
+    let mut t = Tokens::graphite();
+    t.chrome.focus_ring = Tone::Danger;
+    let danger = t.tone(Tone::Danger).to_srgb_rgba8();
+    let near = |a: [u8; 4], w: [u8; 4], tol: u8| a.iter().zip(w).all(|(g, w)| g.abs_diff(w) <= tol);
+    let items = ["Cut", "Copy", "Paste"];
+    let mut open = true;
+    let mut b = Bench::new((260.0, 220.0));
+    let mut build = |ui: &mut Ui| {
+        let (m, _) = menu(ui, &t, "pf", &mut open, &items);
+        col([row([]).w(140.0).h(t.size.control).id("pf"), m])
+            .pad(20.0)
+            .fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    b.frame(Default::default(), &mut build);
+    let r = b.rect("pf:1");
+    let idle_px = b.render(2.0);
+    b.ui.focus("pf:1");
+    b.frame(Default::default(), &mut build);
+    let focused_px = b.render(2.0);
+    let sx = (r.x + r.w * 0.5) * 2.0;
+    let inside_before = pixel(&idle_px, sx, (r.y + 0.75) * 2.0);
+    let inside_after = pixel(&focused_px, sx, (r.y + 0.75) * 2.0);
+    let outside_after = pixel(&focused_px, sx, (r.y - 0.75) * 2.0);
+    assert!(
+        !near(inside_before, inside_after, 12) && near(inside_after, danger, 28),
+        "popup_item must paint Ring::Inset inside bounds: before={inside_before:?}, after={inside_after:?}, want={danger:?}"
+    );
+    assert!(
+        !near(outside_after, danger, 24),
+        "popup_item Ring::Inset must not bleed outside bounds: outside={outside_after:?}"
+    );
+}

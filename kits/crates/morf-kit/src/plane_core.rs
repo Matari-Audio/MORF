@@ -94,6 +94,26 @@ impl State {
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
+
+    /// Packs the four common interactive control flags into a [`State`].
+    #[inline]
+    #[must_use]
+    pub const fn interactive(hover: bool, press: bool, focus: bool, selected: bool) -> Self {
+        let mut s = 0u8;
+        if hover {
+            s |= Self::HOVER.0;
+        }
+        if press {
+            s |= Self::PRESS.0;
+        }
+        if focus {
+            s |= Self::FOCUS_VISIBLE.0;
+        }
+        if selected {
+            s |= Self::SELECTED.0;
+        }
+        Self(s)
+    }
 }
 
 /// Boundary stroke taxonomy: passive structural hairline vs. WCAG 1.4.11 >=3:1 control edge.

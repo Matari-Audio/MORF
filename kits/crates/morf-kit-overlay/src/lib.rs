@@ -16,8 +16,9 @@ use morf::prelude::{
     A11y, Align, CanvasKey, Color, Draw, El, Id, Key, Len, Path, block, canvas_keyed, col, row,
     spacer,
 };
-use morf_kit::paint::{box_fade, solid};
-use morf_kit::{Face, Family, Response, Tokens, Tone, Type, activated, ink_text, rule};
+use morf_kit::paint::solid;
+use morf_kit::plane::{self, Emphasis, Ring, Role, State};
+use morf_kit::{Face, Response, Tokens, Tone, Type, activated, ink_text, part_id, rule};
 
 #[derive(Debug, Default)]
 struct ActivePopup {
@@ -33,7 +34,6 @@ struct PopupState {
 
 thread_local! {
     static MENU_IDS: RefCell<HashMap<Id, Id>> = RefCell::new(HashMap::new());
-    static OPT_IDS: RefCell<HashMap<(Id, usize), Id>> = RefCell::new(HashMap::new());
 }
 
 const MAX_ID_CACHE: usize = 1024;
@@ -50,22 +50,6 @@ fn menu_part_id(base: Id) -> Id {
             map.clear();
         }
         map.insert(base, id);
-        id
-    })
-}
-
-/// Zero-alloc-on-hit interned `"{base}:{i}"` id (bounded cache).
-fn opt_part_id(base: Id, index: usize) -> Id {
-    OPT_IDS.with(|cache| {
-        if let Some(&id) = cache.borrow().get(&(base, index)) {
-            return id;
-        }
-        let id = Id::of(&format!("{}:{index}", base.as_str()));
-        let mut map = cache.borrow_mut();
-        if map.len() >= MAX_ID_CACHE {
-            map.clear();
-        }
-        map.insert((base, index), id);
         id
     })
 }
@@ -113,63 +97,69 @@ pub fn chevron(open: bool, color: Color) -> El {
 /// `Align::Stretch` + `min_w(anchor_width)`; setting `Len::Fill` on children inside a pinned overlay
 /// would stretch the popup across the entire root viewport width.
 fn popup_item(ui: &mut Ui, t: &Tokens, id: Id, text: &str, lit: bool, role: &'static str) -> El {
-    let pc = t.chrome.popup;
     let hovered = morf_kit::hover(ui, t, id);
-    let accent = t.tone(pc.active_fill);
-    let (fill, ink): (morf::prelude::Fill, Color) = if lit {
-        if t.chrome.gradient_accent {
-            (
-                box_fade(90.0, accent.mix(t.tone(Tone::Well), 0.58), accent),
-                t.tone(Tone::Ink),
-            )
-        } else {
-            (accent.into(), t.tone(pc.active_ink))
-        }
-    } else {
-        (
-            t.tone(pc.fill).mix(t.tone(pc.hover_fill), hovered).into(),
-            t.tone(pc.ink).mix(accent, hovered * 0.5),
-        )
-    };
+    let focused = ui.focus_visible(id);
+    let state = State::interactive(hovered > 0.0, false, focused, lit);
+    let mut surf = plane::surface(
+        t,
+        Role::Control,
+        Role::Floating,
+        Emphasis::Quiet,
+        state,
+        hovered,
+        0.0,
+    );
+    // Clipped/tightly-packed popup rows use Ring::Inset so focus rings never clip or bleed.
+    if let Some((rc, rw, _)) = surf.ring {
+        surf.ring = Some((rc, rw, Ring::Inset));
+    }
+    let accent = t.tone(Tone::Accent);
     let mut parts = Vec::with_capacity(2);
     if lit && t.chrome.gradient_accent {
         parts.push(block(t.stroke.bold, Len::Fill).fill(accent).fixed());
     }
-    parts.push(ink_text(t, text, Type::Label, Face::Body, ink));
+    parts.push(ink_text(t, text, Type::Label, Face::Body, surf.ink));
     let pad_l = if lit && t.chrome.gradient_accent {
         t.space.xs
     } else {
         t.space.s
     };
-    row(parts)
-        .gap(t.space.xs)
-        .align(Align::Center)
-        .h(t.size.control)
-        .pad((pad_l, 0.0))
-        .radius(t.chrome.field.radius)
-        .fill(fill)
-        .a11y(A11y::new(text, role))
-        .focusable()
-        .id(id)
+    plane::apply(
+        row(parts)
+            .gap(t.space.xs)
+            .align(Align::Center)
+            .h(t.size.control)
+            .pad((pad_l, 0.0)),
+        &surf,
+    )
+    .a11y(A11y::new(text, role))
+    .focusable()
+    .id(id)
 }
 
 fn popup_box(t: &Tokens, items: Vec<El>, anchor: &str, id: Id, width: f32) -> El {
-    let pc = t.chrome.popup;
-    let mut el = col(items)
-        .gap(t.space.hair)
-        .pad(t.space.xxs)
-        .align(Align::Stretch)
-        .min_w(width)
-        .radius(pc.radius)
-        .fill(t.tone(pc.fill));
+    let mut surf = plane::surface(
+        t,
+        Role::Floating,
+        Role::Canvas,
+        Emphasis::Tonal,
+        State::NONE,
+        0.0,
+        0.0,
+    );
     if t.chrome.gradient_accent {
-        el = el.stroke(t.tone(Tone::Accent).with_alpha(0.55), t.stroke.hairline);
-    } else if let Some(b) = pc.border
-        && pc.border_width > 0.0
-    {
-        el = el.stroke(t.tone(b), pc.border_width);
+        surf.edge = Some((t.tone(Tone::Accent).with_alpha(0.55), t.stroke.hairline));
     }
-    el.id(id).pin(anchor)
+    plane::apply(
+        col(items)
+            .gap(t.space.hair)
+            .pad(t.space.xxs)
+            .align(Align::Stretch)
+            .min_w(width),
+        &surf,
+    )
+    .id(id)
+    .pin(anchor)
 }
 
 /// A trigger showing `options[selected]`; a press opens the options in a menu pinned under it
@@ -197,7 +187,7 @@ pub fn select(
         open = false;
         release_active_popup(ui, popup_id);
     } else if open {
-        let clicked_opt = (0..options.len()).find(|&i| ui.clicked(opt_part_id(base_id, i)));
+        let clicked_opt = (0..options.len()).find(|&i| ui.clicked(part_id(base_id, i)));
         let escape = ui.keys().iter().any(|k| k.key == Key::Escape);
         let outside = ui.clicked_outside(&[base_id.as_str(), popup_id.as_str()]);
         let trigger_click = ui.clicked(base_id);
@@ -210,7 +200,7 @@ pub fn select(
         } else {
             let focus_k = ui.focus_key();
             let focused_opt =
-                (0..options.len()).find(|&i| focus_k == Some(opt_part_id(base_id, i).as_str()));
+                (0..options.len()).find(|&i| focus_k == Some(part_id(base_id, i).as_str()));
             let focus_here = focus_k.is_none()
                 || focus_k == Some(base_id.as_str())
                 || focus_k == Some(popup_id.as_str())
@@ -282,54 +272,46 @@ pub fn select(
 
     let hovered = morf_kit::hover(ui, t, base_id);
     let shown = options.get(*selected).copied().unwrap_or_default();
-    let fc = t.chrome.field;
-    let base_fill = if t.family() == Family::Studio {
-        t.tone(Tone::Well)
-    } else {
-        t.tone(fc.fill)
-    };
-    let fill = base_fill.mix(t.tone(fc.hover_fill), hovered * 0.5);
+    let mut state = State::interactive(hovered > 0.0, false, ui.focus_visible(base_id), false);
+    if open {
+        state = state.with(State::OPEN);
+    }
+    // Focus ring renders ONLY on `focus_visible` (never on `open` alone), via `plane::apply`'s
+    // blur-0 spread shadow so pre-existing shadows and `.stroke()` borders survive intact.
+    let surf = plane::surface(
+        t,
+        Role::Field,
+        Role::Canvas,
+        Emphasis::Tonal,
+        state,
+        hovered,
+        0.0,
+    );
     let chev_ink = if open {
         t.tone(Tone::Accent)
     } else {
         t.tone(Tone::Dim)
     };
-    let mut el = row([
-        ink_text(t, shown, Type::Label, Face::Body, t.tone(fc.ink)),
-        spacer(),
-        chevron(open, chev_ink),
-    ])
-    .gap(t.space.xs)
-    .align(Align::Center)
-    .h(t.size.control)
-    .pad((t.space.s, 0.0))
-    .radius(fc.radius)
-    .fill(fill);
-    if let Some(b) = fc.border
-        && fc.border_width > 0.0
-    {
-        el = el.stroke(t.tone(b), fc.border_width);
-    }
-    // Focus ring renders ONLY on `focus_visible` (never on `open` alone), appended via blur-0
-    // spread shadow so pre-existing shadows and `.stroke()` borders survive intact.
-    if ui.focus_visible(base_id) && t.chrome.focus_width > 0.0 {
-        el = el.shadow(
-            0.0,
-            0.0,
-            0.0,
-            t.chrome.focus_width,
-            t.tone(t.chrome.focus_ring),
-        );
-    }
-    el = el
-        .a11y(A11y::new(shown, "combobox").value(if open { "expanded" } else { "collapsed" }))
-        .focusable()
-        .id(base_id);
+    let mut el = plane::apply(
+        row([
+            ink_text(t, shown, Type::Label, Face::Body, surf.ink),
+            spacer(),
+            chevron(open, chev_ink),
+        ])
+        .gap(t.space.xs)
+        .align(Align::Center)
+        .h(t.size.control)
+        .pad((t.space.s, 0.0)),
+        &surf,
+    )
+    .a11y(A11y::new(shown, "combobox").value(if open { "expanded" } else { "collapsed" }))
+    .focusable()
+    .id(base_id);
     if open {
         let items: Vec<El> = options
             .iter()
             .enumerate()
-            .map(|(i, s)| popup_item(ui, t, opt_part_id(base_id, i), s, i == highlight, "option"))
+            .map(|(i, s)| popup_item(ui, t, part_id(base_id, i), s, i == highlight, "option"))
             .collect();
         let width = ui.rect(base_id).map_or(t.size.knob * 2.0, |r| r.w);
         el.children.push(popup_box(t, items, id, popup_id, width));
@@ -375,7 +357,7 @@ pub fn menu(
         let rows: Vec<El> = items
             .iter()
             .enumerate()
-            .map(|(i, s)| popup_item(ui, t, opt_part_id(base_id, i), s, false, "menuitem"))
+            .map(|(i, s)| popup_item(ui, t, part_id(base_id, i), s, false, "menuitem"))
             .collect();
         let width = ui.rect(base_id).map_or(t.size.knob * 2.0, |r| r.w);
         let el = popup_box(t, rows, anchor, popup_id, width).a11y(A11y::new(anchor, "menu"));
@@ -388,7 +370,7 @@ pub fn menu(
         st_mut.kb_nav = false;
         return (El::empty(), None);
     }
-    let clicked = (0..items.len()).find(|&i| ui.clicked(opt_part_id(base_id, i)));
+    let clicked = (0..items.len()).find(|&i| ui.clicked(part_id(base_id, i)));
     if clicked.is_some() || ui.dismissed(&[base_id.as_str(), popup_id.as_str()]) {
         *open = false;
         let st_mut = ui.local::<PopupState>(base_id);
@@ -400,7 +382,7 @@ pub fn menu(
     let mut highlight = st.highlight.min(items.len() - 1);
     let mut kb_nav = st.kb_nav;
     let focus_k = ui.focus_key();
-    let focused_opt = (0..items.len()).find(|&i| focus_k == Some(opt_part_id(base_id, i).as_str()));
+    let focused_opt = (0..items.len()).find(|&i| focus_k == Some(part_id(base_id, i).as_str()));
     let focus_here = focus_k == Some(base_id.as_str())
         || focus_k == Some(popup_id.as_str())
         || focused_opt.is_some();
@@ -464,7 +446,7 @@ pub fn menu(
             popup_item(
                 ui,
                 t,
-                opt_part_id(base_id, i),
+                part_id(base_id, i),
                 s,
                 kb_nav && i == highlight,
                 "menuitem",
@@ -480,38 +462,43 @@ pub fn menu(
 /// `body` in a column that scrolls under `"{id}.body"`. The panel is `id`.
 #[must_use]
 pub fn drawer(t: &Tokens, id: &str, title: &str, actions: Vec<El>, body: Vec<El>) -> El {
-    let pc = t.chrome.panel;
     let mut head = vec![
         ink_text(t, title, Type::Label, Face::Head, t.tone(Tone::Ink)),
         spacer(),
     ];
     head.extend(actions);
-    let mut el = col([
-        row(head)
-            .gap(t.space.s)
-            .align(Align::Center)
-            .h(t.size.control),
-        rule(t),
-        col(body)
-            .gap(t.space.s)
-            .align(Align::Stretch)
-            .grow(1.0)
-            .basis(0.0)
-            .scroll()
-            .id(format!("{id}.body")),
-    ])
-    .gap(t.space.s)
-    .pad(t.space.m)
-    .align(Align::Stretch)
-    .w(Len::Fill)
-    .radius(pc.radius)
-    .fill(t.tone(Tone::Raised));
-    if let Some(b) = pc.border
-        && pc.border_width > 0.0
-    {
-        el = el.stroke(t.tone(b), pc.border_width);
-    }
-    el.id(id)
+    let mut surf = plane::surface(
+        t,
+        Role::Group,
+        Role::Canvas,
+        Emphasis::Tonal,
+        State::NONE,
+        0.0,
+        0.0,
+    );
+    surf.fill = Some(t.tone(Tone::Raised));
+    plane::apply(
+        col([
+            row(head)
+                .gap(t.space.s)
+                .align(Align::Center)
+                .h(t.size.control),
+            rule(t),
+            col(body)
+                .gap(t.space.s)
+                .align(Align::Stretch)
+                .grow(1.0)
+                .basis(0.0)
+                .scroll()
+                .id(format!("{id}.body")),
+        ])
+        .gap(t.space.s)
+        .pad(t.space.m)
+        .align(Align::Stretch)
+        .w(Len::Fill),
+        &surf,
+    )
+    .id(id)
 }
 
 fn clamp_modal_axis(viewport: f32, preferred: f32, min: f32, margin: f32) -> f32 {

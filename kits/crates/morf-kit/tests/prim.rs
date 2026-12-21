@@ -557,12 +557,24 @@ fn unified_design_plane_styles_elevation_contrast_and_focus_ring_apply() {
     b.frame(Default::default(), &mut build);
     let px = b.render(2.0);
     let r = b.rect("btn");
-    // Outset focus ring sits just outside the top edge (y = r.y - 0.75).
-    let ring_px = pixel(&px, (r.x + r.w * 0.5) * 2.0, (r.y - 0.75) * 2.0);
+    // Transparent Outline surface (`fill == None`) downgrades Ring::Outset to Ring::Inset so
+    // `El::shadow` never paints a solid focus-color rectangle behind the content.
+    let ring_px = pixel(&px, (r.x + r.w * 0.5) * 2.0, (r.y + 0.75) * 2.0);
     let danger = t.tone(Tone::Danger).to_srgb_rgba8();
     assert!(
         ring_px.iter().zip(danger).all(|(g, w)| g.abs_diff(w) <= 32),
-        "outset focus ring must render outside border: got {ring_px:?}, want {danger:?}"
+        "transparent Outline focus ring must render inset on perimeter: got {ring_px:?}, want {danger:?}"
+    );
+    // Sample above the caller's `oy = 12.0` offset drop shadow to verify the inset focus ring
+    // leaves the transparent interior clear of focus color.
+    let interior_px = pixel(&px, (r.x + r.w * 0.5) * 2.0, (r.y + 6.0) * 2.0);
+    let canvas = t.tone(Tone::Canvas).to_srgb_rgba8();
+    assert!(
+        interior_px
+            .iter()
+            .zip(canvas)
+            .all(|(g, w)| g.abs_diff(w) <= 12),
+        "transparent Outline interior must stay canvas (no solid focus fill): got {interior_px:?}, want {canvas:?}"
     );
     // Caller's offset shadow at `y = r.y + r.h + 8.0` MUST survive `apply_surface`.
     let caller_sh_px = pixel(&px, (r.x + r.w * 0.5) * 2.0, (r.y + r.h + 8.0) * 2.0);

@@ -25,8 +25,8 @@ pub use bind::{Bind, Bound};
 pub use dial::{Dial, DialStyle, dial};
 pub use plane::{
     AccentFill, Edge, Elevation, Emphasis, Rhythm, Ring, Role, Separation, State, Style, Surface,
-    Treatment, active_layers, apply as apply_surface, concentric, contrast_ratio,
-    surface as resolve_surface, tokens_from_style, treat,
+    Treatment, active_layers, apply as apply_surface, apply_ring, concentric, contrast_ratio,
+    surface as resolve_surface, surface_toned, tokens_from_style, treat,
 };
 pub use prim::{
     Icon, Label, Shape, Side, art, at, dot, glyph, heading_pair, icon, ink_text, label, named,
@@ -101,6 +101,31 @@ pub fn hover(ui: &mut morf::Ui, t: &Tokens, id: impl Into<morf::Id>) -> f32 {
     let id = id.into();
     let on = ui.hovered(id) || ui.active(id);
     anim_channel::<HoverAnim>(ui, t, id, "hover", on, t.motion.hover_s, |a| &mut a.0)
+}
+
+const MAX_PART_ID_CACHE: usize = 1024;
+
+thread_local! {
+    static PART_IDS: std::cell::RefCell<std::collections::HashMap<(morf::Id, usize), morf::Id>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Zero-alloc-on-hit interned `"{base}:{index}"` id (bounded cache), preserving exact
+/// string IDs for segmented cells, select options, and menu items.
+#[must_use]
+pub fn part_id(base: morf::Id, index: usize) -> morf::Id {
+    PART_IDS.with(|cache| {
+        if let Some(&id) = cache.borrow().get(&(base, index)) {
+            return id;
+        }
+        let id = morf::Id::of(&format!("{}:{index}", base.as_str()));
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_PART_ID_CACHE {
+            map.clear();
+        }
+        map.insert((base, index), id);
+        id
+    })
 }
 
 /// How actively pressed `id` is, eased over `(t.motion.hover_s * 0.55).max(0.04)`: 0 at rest, 1

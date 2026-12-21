@@ -453,7 +453,10 @@ fn segmented_selects_the_clicked_cell_and_lights_it() {
         assert!(w[0].x + w[0].w <= w[1].x + 0.01, "cells overlap: {w:?}");
     }
     b.click(centre(cells[2]), &mut build);
-    b.frame(Default::default(), &mut build);
+    // Move pointer off the clicked cell and settle the hover tween so we assert the resting accent.
+    for _ in 0..16 {
+        b.frame(Default::default(), &mut build);
+    }
     for scale in [1.0, 2.0] {
         let px = b.render(scale);
         let c = centre(cells[2]);
@@ -1399,6 +1402,8 @@ fn focus_visible_paints_focus_ring_across_all_controls() {
     };
 
     let top_mid = |r: morf::Rect| (r.x + r.w * 0.5, r.y + 0.75);
+    let outset_top = |r: morf::Rect| (r.x + r.w * 0.5, r.y - 0.75);
+    let outset_bottom_left = |r: morf::Rect| (r.x + r.w * 0.25, r.y + r.h + 0.75);
 
     // 1. Horizontal slider (Graphite + Studio).
     for (label, tok) in [
@@ -1448,8 +1453,7 @@ fn focus_visible_paints_focus_ring_across_all_controls() {
         });
     }
 
-    // 4. DragValue across all three families: verify BOTH top edge and bottom edge (over meter_line).
-    let bottom_left = |r: morf::Rect| (r.x + r.w * 0.25, r.y + r.h - 0.75);
+    // 4. DragValue across all three families: Ring::Outset renders outside BOTH top & bottom edges.
     for family in [Family::Studio, Family::Graphite, Family::Obsidian] {
         let mut tf = Tokens::for_family(family);
         tf.chrome.focus_ring = Tone::Danger;
@@ -1457,7 +1461,7 @@ fn focus_visible_paints_focus_ring_across_all_controls() {
         check(
             &format!("drag_value({family:?}, top)"),
             "dv",
-            top_mid,
+            outset_top,
             &tf,
             &mut |ui| {
                 row([drag_value(ui, &tf, &mut v).el().w(96.0)])
@@ -1468,7 +1472,7 @@ fn focus_visible_paints_focus_ring_across_all_controls() {
         check(
             &format!("drag_value({family:?}, bottom)"),
             "dv",
-            bottom_left,
+            outset_bottom_left,
             &tf,
             &mut |ui| {
                 row([drag_value(ui, &tf, &mut v).el().w(96.0)])
@@ -1528,7 +1532,7 @@ fn focus_visible_paints_focus_ring_across_all_controls() {
         });
     }
 
-    // 8. Toggle across all three families (memoized).
+    // 8. Toggle across all three families (memoized, Ring::Outset).
     for family in [Family::Studio, Family::Graphite, Family::Obsidian] {
         let mut tf = Tokens::for_family(family);
         tf.chrome.focus_ring = Tone::Danger;
@@ -1537,7 +1541,7 @@ fn focus_visible_paints_focus_ring_across_all_controls() {
         check(
             &format!("toggle({family:?})"),
             "tg",
-            top_mid,
+            outset_top,
             &tf,
             &mut |ui| {
                 row([toggle(ui, &tf, &mut sw).label("BYPASS").el()])
@@ -1547,7 +1551,8 @@ fn focus_visible_paints_focus_ring_across_all_controls() {
         );
     }
 
-    // 9. Segmented cells (standard and tabs, memoized) including selected Graphite cell bottom edge.
+    // 9. Segmented cells (standard and tabs, memoized, Ring::Inset) including selected bottom edge.
+    let inset_bottom_left = |r: morf::Rect| (r.x + r.w * 0.25, r.y + r.h - 0.75);
     for tabs in [false, true] {
         let mut sel = 0usize;
         check(
@@ -1569,7 +1574,7 @@ fn focus_visible_paints_focus_ring_across_all_controls() {
                 "segmented(selected bottom)"
             },
             "sg:0",
-            bottom_left,
+            inset_bottom_left,
             &t,
             &mut |ui| {
                 let s = segmented(ui, &t, "sg", &mut sel, &["One", "Two", "Three"]);
@@ -1606,6 +1611,51 @@ fn focus_visible_paints_focus_ring_across_all_controls() {
         assert!(b.ui.focus_visible("tab_tg"));
         assert_ne!(idle, focused, "Tab focus must invalidate Toggle memo");
     }
+}
+
+#[test]
+fn obsidian_solid_button_clears_wcag_aa_and_soft_honors_tone() {
+    let t = Tokens::obsidian();
+    let mut b = Bench::new((240.0, 80.0));
+    let mut solid_ink = None;
+    let mut build = |ui: &mut morf::Ui| {
+        let solid = button(ui, &t, "solid", "Apply")
+            .label("Apply")
+            .variant(Variant::Solid);
+        solid_ink = Some(solid.ink());
+        row([
+            solid.el(),
+            button(ui, &t, "sa", "A")
+                .label("A")
+                .variant(Variant::Soft)
+                .tone(Tone::Accent)
+                .el(),
+            button(ui, &t, "sd", "D")
+                .label("D")
+                .variant(Variant::Soft)
+                .tone(Tone::Danger)
+                .el(),
+        ])
+        .gap(8.0)
+        .pad(16.0)
+        .fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    let px = b.render(2.0);
+    let ra = b.rect("sa");
+    let rd = b.rect("sd");
+    let soft_accent_fill = pixel(&px, (ra.x + 2.0) * 2.0, (ra.y + ra.h * 0.5) * 2.0);
+    let soft_danger_fill = pixel(&px, (rd.x + 2.0) * 2.0, (rd.y + rd.h * 0.5) * 2.0);
+    let ink = solid_ink.expect("solid ink captured");
+    let ratio = morf_kit::contrast_ratio(ink, t.tone(Tone::Accent));
+    assert!(
+        ratio >= 4.5,
+        "Obsidian Solid button ink must clear WCAG AA (>=4.5:1), got {ratio:.2}:1"
+    );
+    assert_ne!(
+        soft_accent_fill, soft_danger_fill,
+        "Variant::Soft must honor custom .tone(Tone::Danger) vs Accent"
+    );
 }
 
 #[test]
@@ -1688,5 +1738,97 @@ fn continuous_controls_report_resize_cursors_and_disabled_keeps_default() {
                 "{name} (disabled={disabled}) cursor mismatch"
             );
         }
+    }
+}
+
+#[test]
+fn transparent_focus_rings_stay_hollow_on_ghost_button_capsule_and_knob() {
+    let mut t = Tokens::graphite();
+    t.chrome.focus_ring = Tone::Danger;
+    let canvas = t.tone(Tone::Canvas).to_srgb_rgba8();
+    let danger = t.tone(Tone::Danger).to_srgb_rgba8();
+
+    // 1. Resting Ghost button: Ring::Outset must downgrade to Ring::Inset (hollow ring, clear interior).
+    {
+        let mut b = Bench::new((220.0, 80.0));
+        let mut build = |ui: &mut morf::Ui| {
+            row([button(ui, &t, "ghost", "Ghost")
+                .label("Go")
+                .variant(Variant::Ghost)
+                .el()])
+            .pad(16.0)
+            .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Default::default(), &mut build);
+        let r = b.rect("ghost");
+        b.ui.focus("ghost");
+        b.frame(Default::default(), &mut build);
+        let px = b.render(2.0);
+        let edge = pixel(&px, (r.x + r.w * 0.5) * 2.0, (r.y + 0.75) * 2.0);
+        let interior = pixel(&px, (r.x + 3.5) * 2.0, (r.y + r.h * 0.5) * 2.0);
+        assert!(
+            near(edge, danger, 24),
+            "Ghost button perimeter must show hollow focus ring {danger:?}, got {edge:?}"
+        );
+        assert!(
+            near(interior, canvas, 12),
+            "Ghost button interior must stay canvas {canvas:?} (no solid focus fill), got {interior:?}"
+        );
+    }
+
+    // 2. Knob capsule: transparent container uses Ring::Inset (hollow ring, clear interior).
+    {
+        let mut v = Recorder::new("cap", 0.5);
+        let mut b = Bench::new((220.0, 80.0));
+        let mut build = |ui: &mut morf::Ui| {
+            row([knob(ui, &t, &mut v).capsule(28.0, text("0.5"))])
+                .pad(16.0)
+                .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Default::default(), &mut build);
+        let r = b.rect("cap");
+        b.ui.focus("cap");
+        b.frame(Default::default(), &mut build);
+        let px = b.render(2.0);
+        let edge = pixel(&px, (r.x + r.w * 0.5) * 2.0, (r.y + 0.75) * 2.0);
+        let interior = pixel(&px, (r.x + r.w * 0.5) * 2.0, (r.y + 5.0) * 2.0);
+        assert!(
+            near(edge, danger, 24),
+            "Knob capsule perimeter must show hollow focus ring {danger:?}, got {edge:?}"
+        );
+        assert!(
+            near(interior, canvas, 12),
+            "Knob capsule interior must stay canvas {canvas:?} (no solid focus fill), got {interior:?}"
+        );
+    }
+
+    // 3. Regular knob: circular canvas focus ring must not paint solid focus color into box corners.
+    {
+        let mut v = Recorder::new("kn", 0.5);
+        let style = KnobStyle {
+            captions: false,
+            ..KnobStyle::graphite()
+        };
+        let mut b = Bench::new((140.0, 140.0));
+        let mut build = |ui: &mut morf::Ui| {
+            row([knob(ui, &t, &mut v).style(style).el()])
+                .pad(16.0)
+                .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Default::default(), &mut build);
+        let r = b.rect("kn");
+        b.ui.focus("kn");
+        b.frame(Default::default(), &mut build);
+        let px = b.render(2.0);
+        let top_ring = pixel(&px, (r.x + r.w * 0.5) * 2.0, (r.y + 0.75) * 2.0);
+        let corner = pixel(&px, (r.x + 2.0) * 2.0, (r.y + 2.0) * 2.0);
+        assert!(
+            near(top_ring, danger, 24),
+            "Knob top perimeter must show focus ring {danger:?}, got {top_ring:?}"
+        );
+        assert!(
+            near(corner, canvas, 12),
+            "Knob bounding-box corner must stay canvas {canvas:?} (no solid focus fill), got {corner:?}"
+        );
     }
 }
