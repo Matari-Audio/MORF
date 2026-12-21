@@ -133,11 +133,34 @@ pub fn near(a: &[u8], b: &[u8], tol: u8) -> bool {
     a.iter().zip(b).take(3).all(|(x, y)| x.abs_diff(*y) <= tol)
 }
 
+/// Presentation path verified by [`assert_editor_contract_with_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorContractMode {
+    /// Adapts to the active presenter: enforces full offscreen GPU submission and readback when
+    /// a hardware or explicitly opted-in software GPU presenter is active, and enforces the
+    /// CPU-only contract on `ParallelCpu` / forced-CPU hosts without Vulkan/GPU adapters.
+    Auto,
+    /// Enforces the CPU-only (`ParallelCpu` / forced-CPU) contract and fails if a GPU presenter
+    /// is active.
+    CpuOnly,
+    /// Enforces offscreen GPU submission on either hardware or explicitly opted-in software GPU
+    /// rasterizers (e.g. llvmpipe/WARP), failing if the editor degraded to CPU-only.
+    SoftwareOrHardwareGpu,
+    /// Enforces offscreen GPU submission on a hardware GPU adapter, failing on both CPU-only
+    /// hosts and software-GPU rasterizers.
+    HardwareGpu,
+}
+
 /// The contract of a freshly opened headless editor at `logical` size and `scale`: the first frame
 /// fills the physical framebuffer with `bg` in the corner and content on the right half and submits
-/// no GPU work (nothing would show it); once an offscreen target is attached the next tick submits a
-/// full, non-empty GPU frame (hardware-dispatched and readable on Vulkan) without any scene change;
-/// with the target removed again, untouched it idles at 0 Hz.
+/// no GPU work (nothing would show it); when a GPU presenter is active, attaching an offscreen
+/// target makes the next tick submit a full, non-empty GPU frame (hardware-dispatched and readable
+/// on Vulkan) without any scene change; on CPU-only (`ParallelCpu` / forced-CPU) hosts, attaching a
+/// present config submits no spurious GPU work; with the target removed again, untouched it idles
+/// at 0 Hz.
+///
+/// Use [`assert_editor_contract_with_mode`] when a test must strictly require a hardware GPU,
+/// software-or-hardware GPU, or CPU-only path.
 ///
 /// # Panics
 /// When any part of the contract fails.
@@ -146,6 +169,20 @@ pub fn assert_editor_contract<V: View>(
     logical: (u32, u32),
     scale: f64,
     bg: [u8; 4],
+) {
+    assert_editor_contract_with_mode(ed, logical, scale, bg, EditorContractMode::Auto);
+}
+
+/// Like [`assert_editor_contract`], with an explicit [`EditorContractMode`] requirement.
+///
+/// # Panics
+/// When any part of the contract or requested [`EditorContractMode`] fails.
+pub fn assert_editor_contract_with_mode<V: View>(
+    ed: &mut MorfEditor<V>,
+    logical: (u32, u32),
+    scale: f64,
+    bg: [u8; 4],
+    mode: EditorContractMode,
 ) {
     let at = format!("logical={logical:?} scale={scale}");
     assert!(
@@ -183,41 +220,102 @@ pub fn assert_editor_contract<V: View>(
         (0, None),
         "{at}: no GPU work without a target"
     );
-    ed.set_present_config(Some(crate::PresentConfig::default()));
-    assert!(
-        ed.tick(1.0 / 60.0).expect("target tick renders"),
-        "{at}: a new target gets a frame"
-    );
-    let receipt = ed
-        .last_gpu_receipt()
-        .expect("the first tick with a target submits a GPU frame");
-    assert_eq!(receipt.viewport, [w as u32, h as u32], "{at}: GPU viewport");
-    assert!(
-        receipt.primitive_count > 0
-            && receipt.style_count > 0
-            && receipt.uploaded_bytes > 0
-            && receipt.draw_calls >= 1,
-        "{at}: non-empty GPU frame: {receipt:?}"
-    );
-    if ed.gpu_backend() == GpuActiveBackend::Vulkan {
+
+    let has_gpu_presenter =
+        !ed.gpu_forced_cpu_mode() && ed.gpu_backend() != GpuActiveBackend::ParallelCpu;
+    let is_software_gpu = ed.gpu_presenter().is_gpu_software_rasterizer();
+    match mode {
+        EditorContractMode::Auto => assert!(
+            !ed.had_gpu_init_failure() && ed.fallback_counts().surface_attach_failed == 0,
+            "{at}: GPU initialization failed ({:?}, surface_attach_failed={}); refusing to silently pass on CPU fallback",
+            ed.gpu_init_status(),
+            ed.fallback_counts().surface_attach_failed,
+        ),
+        EditorContractMode::CpuOnly => assert!(
+            !has_gpu_presenter,
+            "{at}: expected CPU-only contract, got active GPU backend {:?} (forced_cpu={})",
+            ed.gpu_backend(),
+            ed.gpu_forced_cpu_mode()
+        ),
+        EditorContractMode::SoftwareOrHardwareGpu => assert!(
+            has_gpu_presenter,
+            "{at}: expected GPU presenter (hardware or software GPU), got {:?} (forced_cpu={})",
+            ed.gpu_backend(),
+            ed.gpu_forced_cpu_mode()
+        ),
+        EditorContractMode::HardwareGpu => assert!(
+            has_gpu_presenter && !is_software_gpu,
+            "{at}: expected hardware GPU presenter, got {:?} (forced_cpu={}, software_gpu={})",
+            ed.gpu_backend(),
+            ed.gpu_forced_cpu_mode(),
+            is_software_gpu
+        ),
+    }
+
+    if has_gpu_presenter {
+        ed.set_present_config(Some(crate::PresentConfig::default()));
         assert!(
-            receipt.hardware_dispatched,
-            "{at}: Vulkan hardware-dispatches the frame: {receipt:?}"
+            ed.tick(1.0 / 60.0).expect("target tick renders"),
+            "{at}: a new target gets a frame"
         );
-        #[cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
-        if w * h * 8 <= 4 * 1024 * 1024
-            && let Some(dev) = ed.gpu_presenter_mut().vulkan_device_mut()
-        {
-            // morf-hal-native's readback staging buffer is 4 MiB.
-            let texels = dev.read_target_linear().expect("vulkan target readback");
+        let receipt = ed
+            .last_gpu_receipt()
+            .expect("the first tick with a target submits a GPU frame");
+        assert_eq!(receipt.viewport, [w as u32, h as u32], "{at}: GPU viewport");
+        assert!(
+            receipt.primitive_count > 0
+                && receipt.style_count > 0
+                && receipt.uploaded_bytes > 0
+                && receipt.draw_calls >= 1,
+            "{at}: non-empty GPU frame: {receipt:?}"
+        );
+        if ed.gpu_backend() == GpuActiveBackend::Vulkan {
             assert!(
-                texels.len() == w * h && texels.iter().flatten().any(|&v| v != 0.0),
-                "{at}: Vulkan readback is the frame"
+                receipt.hardware_dispatched,
+                "{at}: Vulkan hardware-dispatches the frame: {receipt:?}"
+            );
+            #[cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
+            if w * h * 8 <= 4 * 1024 * 1024
+                && let Some(dev) = ed.gpu_presenter_mut().vulkan_device_mut()
+            {
+                // morf-hal-native's readback staging buffer is 4 MiB.
+                let texels = dev.read_target_linear().expect("vulkan target readback");
+                assert!(
+                    texels.len() == w * h && texels.iter().flatten().any(|&v| v != 0.0),
+                    "{at}: Vulkan readback is the frame"
+                );
+            }
+        }
+        // Back to the CPU-presented window the plugin tests read pixels from.
+        ed.set_present_config(None);
+    } else if ed.gpu_forced_cpu_mode() {
+        // Forced-CPU / degraded software-GPU host: attaching a present config must not mark
+        // dirty or submit spurious GPU frames.
+        ed.set_present_config(Some(crate::PresentConfig::default()));
+        assert!(
+            !ed.tick(1.0 / 60.0).expect("cpu-only untouched tick"),
+            "{at}: forced-CPU editor does not spuriously render unchanged scene on present config"
+        );
+        assert_eq!(
+            (ed.gpu_presenter().frame_count(), ed.last_gpu_receipt()),
+            (0, None),
+            "{at}: forced-CPU editor submits no GPU frames"
+        );
+        ed.set_present_config(None);
+    } else {
+        // Pure ParallelCpu host (no GPU ICD): ensure present config never triggers a hardware
+        // dispatch claim and cleanly detaches back to 0 Hz CPU idle.
+        ed.set_present_config(Some(crate::PresentConfig::default()));
+        let _ = ed.tick(1.0 / 60.0).expect("parallel-cpu target tick");
+        if let Some(receipt) = ed.last_gpu_receipt() {
+            assert!(
+                !receipt.hardware_dispatched,
+                "{at}: ParallelCpu must never report hardware_dispatched: {receipt:?}"
             );
         }
+        ed.set_present_config(None);
     }
-    // Back to the CPU-presented window the plugin tests read pixels from.
-    ed.set_present_config(None);
+
     let _ = ed.window_mut().wait_events_timeout(Some(0));
     assert!(
         !ed.tick(1.0 / 60.0).expect("idle tick"),
@@ -304,5 +402,129 @@ pub mod probe {
             .a11y(A11y::new(id, "textbox"))
             .focusable()
             .id(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::prelude::{Color, El, Ui, block, row};
+    use morf_os::ParentWindow;
+
+    const BG_U8: [u8; 4] = [24, 26, 30, 255];
+
+    struct ContractProbeView;
+    impl View for ContractProbeView {
+        fn build(&mut self, _ui: &mut Ui) -> El {
+            let bg = Color::from_rgba8(BG_U8[0], BG_U8[1], BG_U8[2], BG_U8[3]);
+            row![
+                block(308.0, 218.0).fill(bg),
+                block(308.0, 218.0)
+                    .fill(Color::from_rgba8(180, 120, 60, 255))
+                    .id("right_panel"),
+            ]
+            .fill(bg)
+        }
+    }
+
+    #[test]
+    fn assert_editor_contract_passes_on_default_host_and_forced_cpu_and_parallel_cpu() {
+        // 1. Default host presenter (exercises full Vulkan/Metal/D3D11 GPU path when present,
+        // or CPU-only path on GPU-less CI runners).
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            616,
+            218,
+            1.0,
+            "ContractDefault",
+            ContractProbeView,
+        )
+        .expect("open default headless editor");
+        assert_editor_contract(&mut ed, (616, 218), 1.0, BG_U8);
+        ed.close();
+
+        // 2. Forced-CPU host (models WARP/llvmpipe auto-degrade & MORF_FORCE_CPU=1,
+        // the exact regression path of Matari-Audio/relay#84).
+        let mut forced_cpu =
+            MorfEditor::open_cpu_only_for_test(616, 218, 1.0, true, ContractProbeView)
+                .expect("open forced-cpu headless editor");
+        assert!(forced_cpu.gpu_forced_cpu_mode());
+        assert_editor_contract(&mut forced_cpu, (616, 218), 1.0, BG_U8);
+        forced_cpu.close();
+
+        let mut forced_cpu_strict =
+            MorfEditor::open_cpu_only_for_test(616, 218, 1.0, true, ContractProbeView)
+                .expect("open forced-cpu strict editor");
+        assert_editor_contract_with_mode(
+            &mut forced_cpu_strict,
+            (616, 218),
+            1.0,
+            BG_U8,
+            EditorContractMode::CpuOnly,
+        );
+        forced_cpu_strict.close();
+
+        // 3. Pure ParallelCpu host (no hardware GPU adapter, force_cpu = false).
+        let mut parallel_cpu =
+            MorfEditor::open_cpu_only_for_test(616, 218, 1.0, false, ContractProbeView)
+                .expect("open parallel-cpu headless editor");
+        assert_eq!(parallel_cpu.gpu_backend(), GpuActiveBackend::ParallelCpu);
+        assert_eq!(
+            parallel_cpu.gpu_init_status(),
+            crate::GpuInitStatus::NoHardwareAdapter
+        );
+        assert_editor_contract(&mut parallel_cpu, (616, 218), 1.0, BG_U8);
+        parallel_cpu.close();
+
+        // 4. Software-GPU degraded to native CPU TileGrid (WARP/llvmpipe without opt-in).
+        let mut sw_degraded =
+            MorfEditor::open_cpu_only_for_test(616, 218, 1.0, true, ContractProbeView)
+                .expect("open software-degraded headless editor");
+        sw_degraded.set_gpu_init_status_for_test(crate::GpuInitStatus::SoftwareGpuDegraded);
+        assert_editor_contract(&mut sw_degraded, (616, 218), 1.0, BG_U8);
+        sw_degraded.close();
+    }
+
+    #[test]
+    #[should_panic(expected = "GPU initialization failed")]
+    fn assert_editor_contract_auto_rejects_broken_hardware_gpu_init() {
+        let hw_probe = morf_hal_native::resilience::AdapterProbeInfo {
+            backend: "vulkan",
+            has_hw_adapter: true,
+            fingerprint: morf_hal_native::resilience::DriverFingerprint {
+                backend: "vulkan".to_owned(),
+                vendor_id: 0x10DE,
+                device_id: 0x2684,
+                driver_version: "test-broken-init".to_owned(),
+            },
+        };
+        let mut broken = MorfEditor::open_with_gpu_probe_for_test(
+            616,
+            218,
+            1.0,
+            false,
+            hw_probe,
+            || panic!("simulated hardware GPU init failure"),
+            ContractProbeView,
+        )
+        .expect("open editor with simulated GPU init panic");
+        assert!(broken.had_gpu_init_failure());
+        assert_eq!(broken.gpu_init_status(), crate::GpuInitStatus::InitFailed);
+        assert_editor_contract(&mut broken, (616, 218), 1.0, BG_U8);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected GPU presenter")]
+    fn assert_editor_contract_gpu_mode_rejects_cpu_only_editor() {
+        let mut forced_cpu =
+            MorfEditor::open_cpu_only_for_test(616, 218, 1.0, true, ContractProbeView)
+                .expect("open forced-cpu editor");
+        assert_editor_contract_with_mode(
+            &mut forced_cpu,
+            (616, 218),
+            1.0,
+            BG_U8,
+            EditorContractMode::SoftwareOrHardwareGpu,
+        );
     }
 }
