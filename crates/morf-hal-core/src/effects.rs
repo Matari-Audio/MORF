@@ -109,21 +109,54 @@ pub struct PooledTarget<T> {
     pub extent: [u32; 2],
     pub item: T,
     pub in_use: bool,
+    pub last_used_frame: u64,
 }
 
 /// Per-frame pool of power-of-two RGBA16F render targets shared across Vulkan, D3D12, and Metal.
 #[derive(Debug)]
 pub struct TargetPool<T> {
     pub targets: Vec<PooledTarget<T>>,
+    frame_tick: u64,
 }
 
 impl<T> Default for TargetPool<T> {
-    fn default() -> Self { Self { targets: Vec::new() } }
+    fn default() -> Self { Self { targets: Vec::new(), frame_tick: 0 } }
 }
 
 impl<T> TargetPool<T> {
+    #[inline] #[must_use] pub fn len(&self) -> usize { self.targets.len() }
+    #[inline] #[must_use] pub fn is_empty(&self) -> bool { self.targets.is_empty() }
+
     pub fn reset_frame(&mut self) {
+        self.frame_tick = self.frame_tick.saturating_add(1);
         for t in &mut self.targets { t.in_use = false; }
+    }
+
+    /// Advances the idle clock by one frame, marks all targets available, and evicts any target
+    /// unused for at least `max_idle_frames` frames.
+    pub fn reset_frame_and_evict(&mut self, max_idle_frames: u64, free: impl FnMut(T)) -> usize {
+        self.reset_frame();
+        self.evict_idle(max_idle_frames, free)
+    }
+
+    /// Evicts targets that are not currently in use and have not been acquired for at least
+    /// `max_idle_frames` frames, invoking `free` for each reclaimed target.
+    pub fn evict_idle(&mut self, max_idle_frames: u64, mut free: impl FnMut(T)) -> usize {
+        let now = self.frame_tick;
+        let mut evicted = 0usize;
+        let mut i = 0usize;
+        while i < self.targets.len() {
+            let expired = !self.targets[i].in_use
+                && now.saturating_sub(self.targets[i].last_used_frame) >= max_idle_frames;
+            if expired {
+                let removed = self.targets.swap_remove(i);
+                free(removed.item);
+                evicted += 1;
+            } else {
+                i += 1;
+            }
+        }
+        evicted
     }
 
     pub fn acquire(
@@ -140,13 +173,15 @@ impl<T> TargetPool<T> {
             .min_by_key(|(_, t)| u64::from(t.extent[0]) * u64::from(t.extent[1]))
             .map(|(i, _)| i);
         if let Some(i) = best {
-            self.targets[i].in_use = true;
+            let t = &mut self.targets[i];
+            t.in_use = true;
+            t.last_used_frame = self.frame_tick;
             return Ok(i);
         }
         let idx = self.targets.len();
         if cap.is_some_and(|c| idx >= c) { return Err(FfiError::Backend(cap_err)); }
         let item = alloc(bw, bh, idx)?;
-        self.targets.push(PooledTarget { extent: [bw, bh], item, in_use: true });
+        self.targets.push(PooledTarget { extent: [bw, bh], item, in_use: true, last_used_frame: self.frame_tick });
         Ok(idx)
     }
 
@@ -353,4 +388,45 @@ pub fn backdrop_effect(ops: &mut impl EffectOps, bd: GpuBackdrop, parent: Parent
     if res_idx != orig_idx { ops.release(res_idx); }
     ops.release(orig_idx);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_pool_evicts_unused_targets_after_idle_frames() {
+        let mut pool = TargetPool::<u32>::default();
+        let mut next_id = 1u32;
+        let a = pool.acquire(100, 100, None, "", |_, _, _| { let id = next_id; next_id += 1; Ok(id) }).unwrap();
+        let b = pool.acquire(200, 200, None, "", |_, _, _| { let id = next_id; next_id += 1; Ok(id) }).unwrap();
+        assert_eq!(pool.len(), 2);
+        pool.release(a);
+        pool.release(b);
+
+        let mut freed = Vec::new();
+        for _ in 0..4 {
+            assert_eq!(pool.reset_frame_and_evict(5, |id| freed.push(id)), 0);
+        }
+        assert_eq!(pool.len(), 2);
+
+        // Keep `b` alive by acquiring it on frame 4; `a` remains idle.
+        let reused_b = pool.acquire(200, 200, None, "", |_, _, _| { let id = next_id; next_id += 1; Ok(id) }).unwrap();
+        assert_eq!(pool.targets[reused_b].item, 2);
+
+        // Frame 5: `a` reaches 5 idle frames and is evicted; `b` is still retained.
+        assert_eq!(pool.reset_frame_and_evict(5, |id| freed.push(id)), 1);
+        assert_eq!(freed, vec![1]);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.targets[0].item, 2);
+
+        // Frame 6..=8 keep `b` (idle 2..=4 frames); frame 9 reaches 5 idle frames and evicts it to zero.
+        for _ in 0..3 {
+            assert_eq!(pool.reset_frame_and_evict(5, |id| freed.push(id)), 0);
+        }
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.reset_frame_and_evict(5, |id| freed.push(id)), 1);
+        assert_eq!(freed, vec![1, 2]);
+        assert!(pool.is_empty());
+    }
 }

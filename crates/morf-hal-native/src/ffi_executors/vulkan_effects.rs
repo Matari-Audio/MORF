@@ -7,6 +7,7 @@ use crate::effects::{GpuBackdrop, GpuFrameEffects, GpuLayer};
 use morf_hal_core::effects::{EffectOps, ParentPass, TargetPool};
 
 const FX_DESC_CAP: u32 = 512;
+pub(super) const FX_TARGET_IDLE_FRAMES: u64 = 120;
 
 /// Per-frame-slot pool of RGBA16F render targets plus a transient post-effect descriptor pool.
 #[derive(Debug, Default)]
@@ -17,22 +18,31 @@ pub(super) struct FxPool {
 }
 
 impl FxPool {
-    pub(super) fn reset_frame(&mut self, device: &ash::Device) -> Result<(), FfiError> {
+    pub(super) fn reset_frame(
+        &mut self,
+        device: &ash::Device,
+        reset_descs: bool,
+    ) -> Result<Vec<VulkanImage>, FfiError> {
         self.targets.reset_frame();
-        self.sets.clear();
-        if !self.desc_pool.is_null() {
-            vk_res(
-                "vkResetDescriptorPool",
-                // SAFETY: caller waited on this frame slot's fence; no sets in this pool are in flight.
-                unsafe {
-                    device.reset_descriptor_pool(
-                        self.desc_pool,
-                        vk::DescriptorPoolResetFlags::empty(),
-                    )
-                },
-            )?;
+        let mut stale = Vec::new();
+        self.targets
+            .evict_idle(FX_TARGET_IDLE_FRAMES, |img| stale.push(img));
+        if reset_descs || !stale.is_empty() {
+            self.sets.clear();
+            if !self.desc_pool.is_null() {
+                vk_res(
+                    "vkResetDescriptorPool",
+                    // SAFETY: caller waited on this frame slot's fence; no sets in this pool are in flight.
+                    unsafe {
+                        device.reset_descriptor_pool(
+                            self.desc_pool,
+                            vk::DescriptorPoolResetFlags::empty(),
+                        )
+                    },
+                )?;
+            }
         }
-        Ok(())
+        Ok(stale)
     }
 
     fn ensure_desc_pool(&mut self, device: &ash::Device) -> Result<(), FfiError> {

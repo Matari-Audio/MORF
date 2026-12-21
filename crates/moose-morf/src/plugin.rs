@@ -951,11 +951,18 @@ struct ColdCommands {
 }
 
 #[derive(Default)]
+struct MailboxSizeState {
+    live: u64,
+    pending: u64,
+    host_gen: u64,
+}
+
+#[derive(Default)]
 pub(crate) struct EditorMailbox {
     stop: AtomicBool,
-    pending_size: AtomicU64,
+    size_state: Mutex<MailboxSizeState>,
+    editor_host_size_gen: AtomicU64,
     pending_scale: AtomicU64,
-    live_size: AtomicU64,
     live_scale: AtomicU64,
     live_min_size: AtomicU64,
     live_min_rev: AtomicU32,
@@ -980,7 +987,11 @@ impl EditorMailbox {
             .as_ref()
             .map_or(0, EditorBoundsHandle::revision);
         Self {
-            live_size: AtomicU64::new(pack_size(size.0, size.1)),
+            size_state: Mutex::new(MailboxSizeState {
+                live: pack_size(size.0, size.1),
+                pending: 0,
+                host_gen: 0,
+            }),
             live_min_rev: AtomicU32::new(init_rev),
             applied_bounds_rev: AtomicU32::new(init_rev),
             bounds_handle,
@@ -989,9 +1000,41 @@ impl EditorMailbox {
         }
     }
 
+    /// Records a host `set_size()` request, atomically advancing `host_gen` so an in-flight
+    /// editor frame or shutdown cannot overwrite it with a stale logical size.
+    pub(crate) fn set_host_size(&self, w: u32, h: u32) {
+        let packed = pack_size(w, h);
+        let mut s = lock_unpoison(&self.size_state);
+        s.host_gen = s.host_gen.wrapping_add(1);
+        s.live = packed;
+        s.pending = packed;
+    }
+
+    /// Current live logical size (preferring any host `set_size()` that has not yet been applied).
+    pub(crate) fn live_size(&self) -> Option<(u32, u32)> {
+        unpack_size(lock_unpoison(&self.size_state).live)
+    }
+
+    /// Atomically publishes the editor's logical size only if no newer host `set_size()` arrived
+    /// since `observed_host_gen`.
+    pub(crate) fn publish_size_if_current(&self, size: (u32, u32), observed_host_gen: u64) -> bool {
+        let mut s = lock_unpoison(&self.size_state);
+        if s.host_gen != observed_host_gen {
+            return false;
+        }
+        s.live = pack_size(size.0, size.1);
+        true
+    }
+
+    fn take_pending_size(&self) -> (u64, u64) {
+        let mut s = lock_unpoison(&self.size_state);
+        let raw = std::mem::take(&mut s.pending);
+        (raw, s.host_gen)
+    }
+
     fn publish_live<V: View>(&self, ed: &MorfEditor<V>, win_count: usize) {
-        let (w, h) = ed.logical_size();
-        self.live_size.store(pack_size(w, h), Ordering::Release);
+        let observed = self.editor_host_size_gen.load(Ordering::Acquire);
+        let _ = self.publish_size_if_current(ed.logical_size(), observed);
         self.live_scale
             .store(ed.window_scale().map_or(0, f64::to_bits), Ordering::Release);
         if ed.window().dock_edge().is_none() {
@@ -1017,7 +1060,8 @@ impl EditorMailbox {
                 ed.set_user_scale_override(bh.user_scale_override());
             }
         }
-        let raw_size = self.pending_size.swap(0, Ordering::AcqRel);
+        let (raw_size, host_gen) = self.take_pending_size();
+        self.editor_host_size_gen.store(host_gen, Ordering::Release);
         let raw_scale = self.pending_scale.swap(0, Ordering::AcqRel);
         let new_scale = (raw_scale != 0)
             .then(|| f64::from_bits(raw_scale))
@@ -2541,8 +2585,8 @@ impl PluginEditor {
                                     step_windows(ed, &mut mgr, &win_handle, &mb, dt, Some(fds))
                                 });
                                 let final_sz = ed.clamp_logical_size(ed.logical_size());
-                                mb.live_size
-                                    .store(pack_size(final_sz.0, final_sz.1), Ordering::Release);
+                                let observed_gen = mb.editor_host_size_gen.load(Ordering::Acquire);
+                                let _ = mb.publish_size_if_current(final_sz, observed_gen);
                                 mgr.close_all();
                                 mb.plugin_window_count.store(0, Ordering::Release);
                                 if ed.close_requested()
@@ -3020,7 +3064,7 @@ impl PluginEditor {
 impl Editor for PluginEditor {
     fn size(&self) -> (u32, u32) {
         self.mailbox()
-            .and_then(|mb| unpack_size(mb.live_size.load(Ordering::Acquire)))
+            .and_then(EditorMailbox::live_size)
             .unwrap_or(self.size)
     }
     fn can_resize(&self) -> bool {
@@ -3085,10 +3129,8 @@ impl Editor for PluginEditor {
         if let Some(d) = &self.docking {
             d.shared.note_host_logical_size((w, h));
         }
-        let packed = pack_size(w, h);
         self.notify_mailbox(|mb| {
-            mb.live_size.store(packed, Ordering::Release);
-            mb.pending_size.store(packed, Ordering::Release);
+            mb.set_host_size(w, h);
         });
         true
     }
@@ -3362,16 +3404,18 @@ impl Editor for PluginEditor {
                     );
                 }
                 mailbox.plugin_window_count.store(0, Ordering::Release);
-                unpack_size(mailbox.live_size.load(Ordering::Acquire)).unwrap_or(self.size)
+                mailbox.live_size().unwrap_or(self.size)
             }
             ActiveEditor::Embedded(slot) => {
+                let observed_gen = slot.mailbox.editor_host_size_gen.load(Ordering::Acquire);
                 let sz = slot
                     .with(|h| {
                         let s = h.final_size();
                         h.close_all(&slot.mailbox);
-                        s
+                        let _ = slot.mailbox.publish_size_if_current(s, observed_gen);
+                        slot.mailbox.live_size().unwrap_or(s)
                     })
-                    .unwrap_or(self.size);
+                    .unwrap_or_else(|| slot.mailbox.live_size().unwrap_or(self.size));
                 drop(slot);
                 sz
             }
@@ -4959,5 +5003,32 @@ mod child_window_tests {
         let gen_after_close = closed_lc.generation();
         editor.close();
         assert_eq!(editor.lifecycle().generation(), gen_after_close);
+    }
+
+    #[test]
+    fn shutdown_does_not_clobber_host_resize_arriving_before_close() {
+        let mb = EditorMailbox::new((800, 600));
+        // Editor observes initial generation 0 with logical size 800x600.
+        let (pending, observed_gen) = mb.take_pending_size();
+        assert_eq!((pending, observed_gen), (0, 0));
+
+        // Host sends set_size(1280, 720) right before/during editor close.
+        mb.set_host_size(1280, 720);
+        assert_eq!(mb.live_size(), Some((1280, 720)));
+
+        // Stale editor shutdown tries to publish 800x600 with old observed_gen 0 -> must NOT overwrite.
+        assert!(!mb.publish_size_if_current((800, 600), observed_gen));
+        assert_eq!(
+            mb.live_size(),
+            Some((1280, 720)),
+            "stale shutdown publish must preserve host's newer size"
+        );
+
+        // Once the editor observes the new host generation, its own resize publishes cleanly.
+        let (pending2, gen2) = mb.take_pending_size();
+        assert_eq!(unpack_size(pending2), Some((1280, 720)));
+        assert_eq!(gen2, 1);
+        assert!(mb.publish_size_if_current((1024, 640), gen2));
+        assert_eq!(mb.live_size(), Some((1024, 640)));
     }
 }

@@ -2483,6 +2483,9 @@ impl<V: View> MorfEditor<V> {
                 && (self.gpu_target() || self.gpu_surface_needs_reattach)
             {
                 if self.should_try_gpu() {
+                    if self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
+                        self.try_rebuild_gpu_backend();
+                    }
                     if !self.gpu_target() && self.gpu_surface_needs_reattach {
                         self.try_reattach_gpu_surface();
                     }
@@ -2658,13 +2661,63 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
+    /// Rebuilds the native GPU backend after a fatal device loss dropped `self.gpu` to `ParallelCpu`,
+    /// re-registering default atlases and resetting encoder GPU caches so full hardware rendering resumes.
+    fn try_rebuild_gpu_backend(&mut self) -> bool {
+        if self.gpu_force_cpu || self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu {
+            return self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu;
+        }
+        match self.gpu.rebuild_backend() {
+            Ok(true) => match register_default_atlases(&mut self.gpu) {
+                Ok(side) => {
+                    self.gpu_encoder.set_image_side(side);
+                    self.gpu_encoder.reset_gpu_resources();
+                    self.gpu_state = GpuState::NeedsFull;
+                    self.gpu_force_full = true;
+                    self.last_gpu_receipt = None;
+                    self.gpu_reattach_attempts = 0;
+                    self.gpu_surface_attached = false;
+                    if self.window.raw_surface_handle().is_some() {
+                        self.gpu_surface_needs_reattach = true;
+                    }
+                    self.driver.mark_dirty();
+                    self.sync_compute_handle();
+                    true
+                }
+                Err((atlas_id, err)) => {
+                    let detail = format!("rebuild atlas {:?}: {err}", atlas_id);
+                    diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
+                    self.record_gpu_failure("gpu.atlas_register_failed", &detail);
+                    self.gpu.simulate_device_loss();
+                    self.gpu_force_cpu = true;
+                    false
+                }
+            },
+            Ok(false) => {
+                self.gpu_force_cpu = true;
+                self.gpu_surface_needs_reattach = false;
+                false
+            }
+            Err(e) => {
+                let detail = format!("gpu backend rebuild failed: {e}");
+                diagnostics::log_event("error", "gpu.rebuild_failed", &detail);
+                self.record_gpu_failure("gpu.rebuild_failed", &detail);
+                self.gpu_force_cpu = true;
+                self.gpu_surface_needs_reattach = false;
+                false
+            }
+        }
+    }
+
     /// Re-attaches a previously detached Win32 swapchain when GPU presentation resumes after a non-fatal CPU fallback.
     fn try_reattach_gpu_surface(&mut self) {
-        if self.gpu_surface_attached
-            || self.gpu_force_cpu
-            || self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu
-        {
+        if self.gpu_surface_attached || self.gpu_force_cpu {
             self.gpu_surface_needs_reattach = false;
+            return;
+        }
+        if self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu
+            && !self.try_rebuild_gpu_backend()
+        {
             return;
         }
         if !self.window.surface_ready() {
@@ -3201,7 +3254,7 @@ impl<V: View> MorfEditor<V> {
                 // When a real HAL failure armed `GpuRetryGate`, govern retries by wall-clock
                 // exponential cooldown (500 ms..8000 ms) + DriverFingerprint via PresentationPolicy.
                 if self.gpu.retry_gate().attempts() > 0 || self.gpu.retry_gate().is_retired() {
-                    let current_fp = self.gpu.driver_fingerprint();
+                    let current_fp = self.gpu.recovery_fingerprint();
                     return matches!(
                         self.evaluate_gpu_retry_after_fallback(Instant::now(), &current_fp),
                         HardwareRetryDecision::RetryHardware { .. }
@@ -3827,6 +3880,7 @@ impl<V: View> MorfEditor<V> {
             if force_full_target_rebuild {
                 self.gpu_force_full = true;
                 self.gpu_state = GpuState::NeedsFull;
+                self.driver.mark_dirty();
             }
             if !self.gpu_surface_attached && self.window.raw_surface_handle().is_some() {
                 self.gpu_surface_needs_reattach = true;
@@ -5477,6 +5531,101 @@ mod tests {
         assert!(!ed.gpu_forced_cpu_mode());
         assert!(ed.gpu_force_full);
         assert_eq!(ed.gpu_state, GpuState::NeedsFull);
+        ed.close();
+    }
+
+    #[test]
+    fn device_loss_preserves_hw_fingerprint_and_resumes_identical_hardware_pixels() {
+        struct ColoredSceneView;
+        impl View for ColoredSceneView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                morf::prelude::stack([
+                    block(120.0, 80.0).fill(morf::Color::from_rgb8(26, 38, 51)),
+                    block(60.0, 40.0).fill(morf::Color::from_rgb8(217, 89, 51)),
+                ])
+                .full()
+            }
+        }
+        let mut fresh = open_ed(120, 80, 1.0, ColoredSceneView);
+        if fresh.gpu_backend() == GpuActiveBackend::ParallelCpu {
+            // silent-skip-ok: no hardware GPU adapter on this host.
+            fresh.close();
+            return;
+        }
+        fresh.set_present_config(Some(PresentConfig::default()));
+        let _ = fresh.tick(0.016).expect("fresh tick");
+        let expected_px = fresh.gpu.read_present_rgba8().expect("fresh pixels");
+        fresh.close();
+
+        let mut ed = open_ed(120, 80, 1.0, ColoredSceneView);
+        ed.set_present_config(Some(PresentConfig::default()));
+        let _ = ed.tick(0.016).expect("initial tick");
+        let fp_orig = ed.gpu.driver_fingerprint();
+        assert!(fp_orig.is_hardware_identified());
+
+        // Inject real device loss: backend drops to ParallelCpu, yet failed_fingerprint preserves fp_orig.
+        let t_lost = Instant::now();
+        ed.gpu.simulate_device_loss();
+        assert_eq!(ed.gpu_backend(), GpuActiveBackend::ParallelCpu);
+        let device_lost = GpuSubmitError::Ffi(FfiError::Vulkan {
+            call: "vkQueueSubmit",
+            result: -4,
+        });
+        assert_eq!(
+            ed.handle_gpu_submit_error(&device_lost, t_lost),
+            GpuRecoveryAction::RetireToCpuFallback
+        );
+        assert_eq!(
+            ed.gpu.retry_gate().failed_fingerprint(),
+            &fp_orig,
+            "failed_fingerprint must preserve pre-drop hardware fingerprint, not cpu zero sentinel"
+        );
+        // Unchanged fingerprint stays retired (no false mismatch unlocking recovery).
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_lost + Duration::from_secs(60), &fp_orig),
+            HardwareRetryDecision::StayCpu
+        );
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(
+                t_lost + Duration::from_secs(60),
+                &ed.gpu.recovery_fingerprint()
+            ),
+            HardwareRetryDecision::StayCpu
+        );
+
+        // Trigger recovery (e.g. driver fingerprint change) and drive rebuild automatically through `ed.tick(...)`.
+        let mut fp_upgraded = fp_orig.clone();
+        fp_upgraded.driver_version.push_str("-recovered");
+        assert_eq!(
+            ed.evaluate_gpu_retry_after_fallback(t_lost + Duration::from_secs(1), &fp_upgraded),
+            HardwareRetryDecision::RetryHardware {
+                force_full_target_rebuild: true,
+            }
+        );
+        ed.last_gpu_receipt = None;
+        let drew = ed.tick(0.016).expect("recovered tick");
+        assert!(
+            drew,
+            "recovered tick must rebuild backend and redraw a full hardware frame"
+        );
+        assert_ne!(
+            ed.gpu_backend(),
+            GpuActiveBackend::ParallelCpu,
+            "ed.tick() must automatically rebuild the native GPU backend"
+        );
+        assert!(
+            ed.last_gpu_receipt.is_some_and(|r| r.hardware_dispatched),
+            "hardware frames must resume after backend rebuild"
+        );
+        assert!(
+            !ed.gpu.retry_gate().is_retired(),
+            "retry_gate must reset after successful backend rebuild"
+        );
+        let recovered_px = ed.gpu.read_present_rgba8().expect("recovered pixels");
+        assert_eq!(
+            recovered_px, expected_px,
+            "recovered hardware pixels must match fresh editor"
+        );
         ed.close();
     }
 

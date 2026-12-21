@@ -837,6 +837,166 @@ fn hover_only_on_target_change_skips_intra_widget_moves_but_wakes_on_enter_leave
 }
 
 #[test]
+fn default_view_skips_50_intra_target_pointer_moves_and_wakes_on_cross_or_drag() {
+    struct StaticView {
+        builds: usize,
+    }
+    impl View for StaticView {
+        fn build(&mut self, _ui: &mut Ui) -> El {
+            self.builds += 1;
+            col![
+                block(100.0, 40.0).fixed().id("btn"),
+                block(100.0, 40.0).fixed().id("other"),
+            ]
+        }
+    }
+
+    let mut driver = Driver::new(
+        StaticView { builds: 0 },
+        Ui::default(),
+        Size::new(240.0, 160.0),
+        1.0,
+    );
+    assert!(driver.advance(0.016).is_some());
+
+    // Enter `"btn"` -> must rebuild once.
+    let mut enter = Input::default();
+    enter.pointer.pos = Some(Vec2::new(20.0, 20.0));
+    driver.push_input(enter);
+    assert!(driver.advance(0.016).is_some());
+    let builds_entered = driver.view().builds;
+
+    // 50 intra-target pointer moves inside `"btn"` -> 0 rebuilds.
+    for i in 0..50 {
+        let mut mv = Input::default();
+        mv.pointer.pos = Some(Vec2::new(20.0 + (i % 50) as f32, 10.0 + (i % 20) as f32));
+        driver.push_input(mv);
+        assert!(
+            driver.advance(0.016).is_none(),
+            "move {i} inside same hovered button must skip rebuild"
+        );
+    }
+    assert_eq!(driver.view().builds, builds_entered);
+
+    // Crossing into `"other"` -> immediate rebuild.
+    let mut cross = Input::default();
+    cross.pointer.pos = Some(Vec2::new(20.0, 60.0));
+    driver.push_input(cross);
+    assert!(
+        driver.advance(0.016).is_some(),
+        "crossing into another target must rebuild"
+    );
+    let builds_crossed = driver.view().builds;
+
+    // Press and drag inside `"other"` -> immediate rebuild.
+    let mut press = Input::default();
+    press.pointer.pos = Some(Vec2::new(20.0, 60.0));
+    press.pointer.down = Buttons {
+        primary: true,
+        ..Buttons::default()
+    };
+    press.pointer.pressed = Some(morf::Button::Primary);
+    driver.push_input(press);
+    assert!(driver.advance(0.016).is_some());
+    let builds_pressed = driver.view().builds;
+
+    let mut drag = Input::default();
+    drag.pointer.pos = Some(Vec2::new(35.0, 65.0));
+    drag.pointer.down = Buttons {
+        primary: true,
+        ..Buttons::default()
+    };
+    driver.push_input(drag);
+    assert!(
+        driver.advance(0.016).is_some(),
+        "active drag must rebuild immediately"
+    );
+    assert!(driver.view().builds > builds_crossed && driver.view().builds > builds_pressed);
+
+    // A view that reads `local_pos` opts into coordinate tracking and still rebuilds on intra-target moves.
+    struct CoordReaderView {
+        builds: usize,
+    }
+    impl View for CoordReaderView {
+        fn build(&mut self, ui: &mut Ui) -> El {
+            self.builds += 1;
+            let _ = ui.local_pos("canvas");
+            block(100.0, 40.0).fixed().id("canvas")
+        }
+    }
+    let mut coord_driver = Driver::new(
+        CoordReaderView { builds: 0 },
+        Ui::default(),
+        Size::new(200.0, 100.0),
+        1.0,
+    );
+    assert!(coord_driver.advance(0.016).is_some());
+    let mut mv1 = Input::default();
+    mv1.pointer.pos = Some(Vec2::new(10.0, 10.0));
+    coord_driver.push_input(mv1);
+    assert!(coord_driver.advance(0.016).is_some());
+    let b1 = coord_driver.view().builds;
+    let mut mv2 = Input::default();
+    mv2.pointer.pos = Some(Vec2::new(25.0, 15.0));
+    coord_driver.push_input(mv2);
+    assert!(
+        coord_driver.advance(0.016).is_some(),
+        "coordinate consumer must still rebuild on intra-target move"
+    );
+    assert_eq!(coord_driver.view().builds, b1 + 1);
+
+    // Regression: after skipped intra-target moves, last_pointer holds the latest coordinate.
+    let mut skipped_end = Input::default();
+    skipped_end.pointer.pos = Some(Vec2::new(73.0, 29.0));
+    driver.push_input(skipped_end);
+    // Lift button first so this is a pure hover move over `"other"`.
+    let mut release = Input::default();
+    release.pointer.pos = Some(Vec2::new(35.0, 65.0));
+    release.pointer.released = Some(morf::Button::Primary);
+    driver.push_input(release);
+    assert!(driver.advance(0.016).is_some());
+    let mut mv_a = Input::default();
+    mv_a.pointer.pos = Some(Vec2::new(62.0, 68.0));
+    driver.push_input(mv_a);
+    assert!(driver.advance(0.016).is_none());
+    let mut mv_b = Input::default();
+    mv_b.pointer.pos = Some(Vec2::new(81.0, 72.0));
+    driver.push_input(mv_b);
+    assert!(driver.advance(0.016).is_none());
+    assert_eq!(
+        driver.ui().last_pointer(),
+        Some(Vec2::new(81.0, 72.0)),
+        "skip_hover must still keep last_pointer updated to latest coordinate"
+    );
+
+    // Regression: reuse_root (e.g. from resize/layout check without View::build) must preserve pointer_pos_read.
+    let mut coord_drv2 = Driver::new(
+        CoordReaderView { builds: 0 },
+        Ui::default(),
+        Size::new(200.0, 100.0),
+        1.0,
+    );
+    assert!(coord_drv2.advance(0.016).is_some());
+    // Trigger a layout-only resize (`dirty_layout = true`, `dirty_build = false`) to exercise
+    // `reuse_root` directly, then verify an intra-target move still wakes the coordinate consumer.
+    coord_drv2.resize(220.0, 100.0, 1.0);
+    assert!(coord_drv2.advance(0.016).is_some());
+    let mut enter_c = Input::default();
+    enter_c.pointer.pos = Some(Vec2::new(12.0, 12.0));
+    coord_drv2.push_input(enter_c);
+    assert!(coord_drv2.advance(0.016).is_some());
+    let b_before = coord_drv2.view().builds;
+    let mut inside_c = Input::default();
+    inside_c.pointer.pos = Some(Vec2::new(40.0, 20.0));
+    coord_drv2.push_input(inside_c);
+    assert!(
+        coord_drv2.advance(0.016).is_some(),
+        "coord consumer must keep receiving intra-target moves after resize/reuse_root"
+    );
+    assert_eq!(coord_drv2.view().builds, b_before + 1);
+}
+
+#[test]
 fn plain_vertical_wheel_scrolls_horizontal_only_strip_even_over_child_controls() {
     let mut ui = Ui::default();
     let vp = Size::new(200.0, 80.0);

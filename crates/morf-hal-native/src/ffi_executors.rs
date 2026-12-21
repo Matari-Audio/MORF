@@ -595,12 +595,120 @@ pub struct GpuPresenter {
     retry_gate: GpuRetryGate,
     last_failure_at: Option<std::time::Instant>,
     last_driver_reprobe_at: Option<std::time::Instant>,
+    /// Last real hardware adapter fingerprint captured before a fatal device loss dropped the backend to CPU.
+    last_hw_fingerprint: Option<DriverFingerprint>,
+    /// Filter used for initial hardware probe, reused when rebuilding a lost backend during recovery.
+    adapter_filter: crate::AdapterFilter,
+    /// Last configured offscreen/HDR present config so rebuilt backends preserve offscreen mode.
+    present_config: Option<PresentConfig>,
     #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
     vulkan: Option<Box<vulkan::VulkanDevice>>,
     #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
     metal: Option<Box<metal::MetalDevice>>,
     #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
     d3d11: Option<Box<d3d11::D3d11Device>>,
+}
+
+fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiError> {
+    presenter.caps = CPU_CAPS;
+    presenter.glyph_cache = morf_gpu::glyph::GlyphAtlasCache::default();
+    presenter.record_copies.clear();
+    presenter.splits.clear();
+    presenter.probe_fallback_reason = None;
+    let filter = presenter.adapter_filter;
+    #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+    {
+        presenter.vulkan = None;
+        match vulkan::VulkanDevice::new(&filter) {
+            Ok(mut dev) => {
+                if let Some(cfg) = presenter.present_config {
+                    dev.set_present_config(Some(cfg));
+                }
+                presenter.caps = GpuCapabilities {
+                    backend: GpuActiveBackend::Vulkan,
+                    driver_loaded: true,
+                    device_name: dev.tier_label(),
+                };
+                presenter.vulkan = Some(Box::new(dev));
+                let fp = presenter.driver_fingerprint();
+                presenter.last_hw_fingerprint = Some(fp.clone());
+                presenter.last_failure_at = None;
+                presenter.last_driver_reprobe_at = None;
+                presenter.retry_gate = GpuRetryGate::new(fp, 3, 500, 8_000);
+                Ok(true)
+            }
+            Err(FfiError::NoHardwareAdapter(reason)) => {
+                presenter.probe_fallback_reason = Some(reason);
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+    {
+        presenter.metal = None;
+        match metal::MetalDevice::new(&filter) {
+            Ok(mut dev) => {
+                if let Some(cfg) = presenter.present_config {
+                    dev.set_present_config(Some(cfg));
+                }
+                presenter.caps = GpuCapabilities {
+                    backend: GpuActiveBackend::Metal,
+                    driver_loaded: true,
+                    device_name: dev.tier_label(),
+                };
+                presenter.metal = Some(Box::new(dev));
+                let fp = presenter.driver_fingerprint();
+                presenter.last_hw_fingerprint = Some(fp.clone());
+                presenter.last_failure_at = None;
+                presenter.last_driver_reprobe_at = None;
+                presenter.retry_gate = GpuRetryGate::new(fp, 3, 500, 8_000);
+                Ok(true)
+            }
+            Err(FfiError::NoHardwareAdapter(reason)) => {
+                presenter.probe_fallback_reason = Some(reason);
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+    {
+        presenter.d3d11 = None;
+        match d3d11::D3d11Device::new(&filter) {
+            Ok(mut dev) => {
+                if let Some(cfg) = presenter.present_config {
+                    dev.set_present_config(Some(cfg));
+                }
+                presenter.caps = GpuCapabilities {
+                    backend: GpuActiveBackend::D3d11,
+                    driver_loaded: true,
+                    device_name: dev.tier_label(),
+                };
+                presenter.d3d11 = Some(Box::new(dev));
+                let fp = presenter.driver_fingerprint();
+                presenter.last_hw_fingerprint = Some(fp.clone());
+                presenter.last_failure_at = None;
+                presenter.last_driver_reprobe_at = None;
+                presenter.retry_gate = GpuRetryGate::new(fp, 3, 500, 8_000);
+                Ok(true)
+            }
+            Err(FfiError::NoHardwareAdapter(reason)) => {
+                presenter.probe_fallback_reason = Some(reason);
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+        all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+        all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")),
+    )))]
+    {
+        let _ = filter;
+        Ok(false)
+    }
 }
 
 impl GpuPresenter {
@@ -695,6 +803,9 @@ impl GpuPresenter {
             ),
             last_failure_at: None,
             last_driver_reprobe_at: None,
+            last_hw_fingerprint: None,
+            adapter_filter: *filter,
+            present_config: None,
             #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
             vulkan,
             #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
@@ -703,8 +814,62 @@ impl GpuPresenter {
             d3d11,
         };
         let fp = presenter.driver_fingerprint();
+        if presenter.caps.backend != GpuActiveBackend::ParallelCpu {
+            presenter.last_hw_fingerprint = Some(fp.clone());
+        }
         presenter.retry_gate = GpuRetryGate::new(fp, 3, 500, 8_000);
         presenter
+    }
+
+    /// Preserves the real pre-drop hardware fingerprint before clearing a lost native GPU device.
+    fn retire_native_device(&mut self) {
+        if self.caps.backend != GpuActiveBackend::ParallelCpu {
+            let fp = self.driver_fingerprint();
+            if fp.is_hardware_identified() || self.last_hw_fingerprint.is_none() {
+                self.last_hw_fingerprint = Some(fp);
+            }
+        }
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        {
+            self.vulkan = None;
+        }
+        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+        {
+            self.metal = None;
+        }
+        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+        {
+            self.d3d11 = None;
+        }
+        self.caps = CPU_CAPS;
+    }
+
+    /// Fingerprint used for failure attribution and retry gating: preserves the last real
+    /// hardware adapter fingerprint even after a fatal device loss dropped `self.caps` to CPU.
+    #[must_use]
+    pub fn recovery_fingerprint(&self) -> DriverFingerprint {
+        if self.caps.backend != GpuActiveBackend::ParallelCpu {
+            self.driver_fingerprint()
+        } else if let Some(fp) = &self.last_hw_fingerprint {
+            fp.clone()
+        } else {
+            self.driver_fingerprint()
+        }
+    }
+
+    /// Tears down any lost/stale backend and rebuilds a fresh native GPU device using the stored
+    /// [`crate::AdapterFilter`], restoring `present_config` and resetting staged glyph state.
+    /// Returns `Ok(true)` when a hardware backend is active after rebuild, `Ok(false)` when no
+    /// hardware adapter is available, or `Err` on fatal creation failure.
+    pub fn rebuild_backend(&mut self) -> Result<bool, FfiError> {
+        rebuild_presenter_backend(self)
+    }
+
+    /// Simulates a fatal GPU device loss by retiring the native backend while preserving its
+    /// pre-drop hardware [`DriverFingerprint`].
+    #[doc(hidden)]
+    pub fn simulate_device_loss(&mut self) {
+        self.retire_native_device();
     }
 
     /// Lightweight platform hardware adapter fingerprint probe (real Vulkan `VkPhysicalDeviceProperties`,
@@ -778,7 +943,7 @@ impl GpuPresenter {
         class: GpuErrorClass,
         now: std::time::Instant,
     ) -> GpuRecoveryAction {
-        let fp = self.driver_fingerprint();
+        let fp = self.recovery_fingerprint();
         self.last_failure_at = Some(now);
         let action = self.retry_gate.record_failure(class, fp);
         if matches!(action, GpuRecoveryAction::RetireToCpuFallback) {
@@ -1158,6 +1323,7 @@ impl GpuPresenter {
     }
     /// Sets (or with `None` disables) the offscreen HDR present pass; an attached surface always presents.
     pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
+        self.present_config = config;
         #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
         if let Some(dev) = self.vulkan.as_mut() {
             dev.set_present_config(config);
@@ -1395,11 +1561,15 @@ impl GpuPresenter {
             }
             ok
         };
+        #[allow(unused_variables)]
         let mut had_curve_upload = false;
         if use_glyph_atlas {
             for u in frame.atlas_uploads {
                 if u.texture == AtlasTextureId::GLYPH_CURVES {
-                    had_curve_upload = true;
+                    #[allow(unused_assignments)]
+                    {
+                        had_curve_upload = true;
+                    }
                     self.glyph_cache.stage_curve_upload(
                         u.rect.y,
                         u.rect.height,
@@ -1656,7 +1826,7 @@ impl GpuPresenter {
                 Err(e) => {
                     self.glyph_cache.discard_staged();
                     if vulkan::is_fatal_vulkan_error(&e) {
-                        (self.vulkan, self.caps) = (None, CPU_CAPS);
+                        self.retire_native_device();
                     }
                     self.ring.signal_gpu_completed(epoch);
                     return Err(e.into());
@@ -1670,7 +1840,7 @@ impl GpuPresenter {
                 Err(e) => {
                     self.glyph_cache.discard_staged();
                     if dev.is_device_lost() {
-                        (self.metal, self.caps) = (None, CPU_CAPS);
+                        self.retire_native_device();
                     }
                     self.ring.signal_gpu_completed(epoch);
                     return Err(e.into());
@@ -1684,7 +1854,7 @@ impl GpuPresenter {
                 Err(e) => {
                     self.glyph_cache.discard_staged();
                     if dev.is_device_lost() {
-                        (self.d3d11, self.caps) = (None, CPU_CAPS);
+                        self.retire_native_device();
                     }
                     self.ring.signal_gpu_completed(epoch);
                     return Err(e.into());
@@ -1981,7 +2151,7 @@ impl GpuPresenter {
                 self.glyph_cache.discard_staged();
                 #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
                 if vulkan::is_fatal_vulkan_error(&e) {
-                    (self.vulkan, self.caps) = (None, CPU_CAPS);
+                    self.retire_native_device();
                 }
                 #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
                 if self
@@ -1989,7 +2159,7 @@ impl GpuPresenter {
                     .as_deref()
                     .is_some_and(metal::MetalDevice::is_device_lost)
                 {
-                    (self.metal, self.caps) = (None, CPU_CAPS);
+                    self.retire_native_device();
                 }
                 #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
                 if self
@@ -1997,7 +2167,7 @@ impl GpuPresenter {
                     .as_deref()
                     .is_some_and(d3d11::D3d11Device::is_device_lost)
                 {
-                    (self.d3d11, self.caps) = (None, CPU_CAPS);
+                    self.retire_native_device();
                 }
                 Err(e.into())
             }
@@ -2010,7 +2180,7 @@ impl GpuPresenter {
         if let Some(dev) = self.vulkan.as_mut() {
             if let Err(e) = dev.finish() {
                 if vulkan::is_fatal_vulkan_error(&e) {
-                    (self.vulkan, self.caps) = (None, CPU_CAPS);
+                    self.retire_native_device();
                 }
                 return Err(e);
             }
@@ -2021,7 +2191,7 @@ impl GpuPresenter {
             let res = dev.finish();
             let gpu_ns = dev.last_gpu_ns();
             if dev.is_device_lost() {
-                (self.metal, self.caps) = (None, CPU_CAPS);
+                self.retire_native_device();
             }
             res?;
             return Ok(gpu_ns);
@@ -2031,7 +2201,7 @@ impl GpuPresenter {
             let res = dev.finish();
             let gpu_ns = dev.last_gpu_ns();
             if dev.is_device_lost() {
-                (self.d3d11, self.caps) = (None, CPU_CAPS);
+                self.retire_native_device();
             }
             res?;
             return Ok(gpu_ns);

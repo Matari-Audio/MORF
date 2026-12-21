@@ -233,7 +233,11 @@ pub struct Ui {
     min_size: Size,
     preferred_size: Size,
     default_font: Option<Font>,
+    default_font_primary_hash: Option<u64>,
     fallback_fonts: Vec<std::sync::Arc<morf_font::FontFace>>,
+    /// Set by pointer-coordinate readers (`last_pointer`, `local_pos`, `reads_pointer` shaders)
+    /// during a frame so intra-target hover skips never freeze coordinate-reactive views.
+    pointer_pos_read: std::cell::Cell<bool>,
     clock_s: f64,
     last_dt: f32,
     hovered: Option<Id>,
@@ -1070,7 +1074,9 @@ impl Ui {
             min_size: Size::new(0.0, 0.0),
             preferred_size: Size::new(0.0, 0.0),
             default_font: None,
+            default_font_primary_hash: None,
             fallback_fonts: Vec::new(),
+            pointer_pos_read: std::cell::Cell::new(false),
             clock_s: 0.0,
             last_dt: 0.0,
             hovered: None,
@@ -1429,7 +1435,41 @@ impl Ui {
         };
         now_id != self.hovered || now_sb != self.hovered_scrollbar
     }
+    #[inline]
+    pub(crate) fn has_pointer_pos_consumer(&self) -> bool {
+        self.pointer_pos_read.get()
+    }
+    #[inline]
+    pub(crate) fn has_active_interaction(&self) -> bool {
+        self.active.is_some() || self.active_scrollbar.is_some() || !self.last_buttons.is_empty()
+    }
+    #[inline]
+    pub(crate) fn has_last_pointer(&self) -> bool {
+        self.last_pointer.is_some()
+    }
+    #[inline]
+    pub(crate) fn last_pointer_silent(&self) -> Option<Vec2> {
+        self.last_pointer
+    }
+    #[inline]
+    pub(crate) fn set_last_pointer_silent(&mut self, pos: Option<Vec2>) {
+        self.last_pointer = pos;
+    }
+    #[inline]
+    pub(crate) fn set_pointer_pos_consumer(&self, read: bool) {
+        self.pointer_pos_read.set(read);
+    }
     pub fn set_default_font(&mut self, mut font: Font) {
+        let incoming_hash = font.face.as_deref().map(morf_font::FontFace::content_hash);
+        let unchanged = self.default_font.as_ref().is_some_and(|cur| {
+            self.default_font_primary_hash == incoming_hash
+                && cur.family == font.family
+                && cur.size_px.to_bits() == font.size_px.to_bits()
+                && cur.weight == font.weight
+        });
+        if unchanged {
+            return;
+        }
         if let Some(primary) = font.face.take() {
             let chained = self
                 .fallback_fonts
@@ -1439,6 +1479,7 @@ impl Ui {
                 });
             font.face = Some(std::sync::Arc::new(chained));
         }
+        self.default_font_primary_hash = incoming_hash;
         self.default_font = Some(font);
         self.theme_gen += 1;
     }
@@ -1450,6 +1491,12 @@ impl Ui {
     /// Registers a fallback font used whenever the primary font lacks a glyph (e.g. `♯`, arrows, icons).
     pub fn fallback_font(&mut self, font: Font) -> &mut Self {
         if let Some(fb) = font.face {
+            let hash = fb.content_hash();
+            if self.fallback_fonts.iter().any(|existing| {
+                std::sync::Arc::ptr_eq(existing, &fb) || existing.content_hash() == hash
+            }) {
+                return self;
+            }
             self.fallback_fonts.push(std::sync::Arc::clone(&fb));
             if let Some(def) = &mut self.default_font
                 && let Some(p) = &def.face
@@ -1463,6 +1510,12 @@ impl Ui {
     #[inline]
     pub fn default_font(&self) -> Option<&Font> {
         self.default_font.as_ref()
+    }
+    /// Monotonic generation counter bumped whenever the theme, default font, or fallback chain changes.
+    #[inline]
+    #[must_use]
+    pub const fn theme_gen(&self) -> u64 {
+        self.theme_gen
     }
     #[inline]
     pub fn request_frame(&mut self) {
@@ -1489,6 +1542,7 @@ impl Ui {
     }
     #[inline]
     pub fn last_pointer(&self) -> Option<Vec2> {
+        self.pointer_pos_read.set(true);
         self.last_pointer
     }
     pub fn rescale_pointer(&mut self, old_scale: f64, new_scale: f64) {
@@ -1658,6 +1712,7 @@ impl Ui {
     }
     #[inline]
     pub fn local_pos(&self, id: impl Into<Id>) -> Option<Vec2> {
+        self.pointer_pos_read.set(true);
         let p = self.last_pointer?;
         let r = self.rect(id)?;
         Some(Vec2::new(p.x - r.x, p.y - r.y))
@@ -2144,6 +2199,7 @@ impl Ui {
         self.dismissed_dialogs.clear();
         self.text_buf.clear();
         self.animating_requested = false;
+        self.pointer_pos_read.set(false);
         (
             self.last_keys,
             self.last_keys_up,
@@ -3659,6 +3715,7 @@ impl Ui {
                     0.0
                 };
                 let (pointer, hovered) = if sp.shader.reads_pointer {
+                    self.pointer_pos_read.set(true);
                     self.last_pointer.map_or(([0.0, 0.0], false), |p| {
                         ([p.x - rect.x, p.y - rect.y], rect_contains(rect, p))
                     })

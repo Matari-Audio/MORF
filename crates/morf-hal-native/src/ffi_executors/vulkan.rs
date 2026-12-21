@@ -810,6 +810,10 @@ pub struct VulkanDevice {
     /// whether the target was just created (the next frame clears it first).
     done: u64,
     graveyard: Vec<(u64, VulkanImage)>,
+    /// Superseded staging / device-ring / records buffers kept alive until their last submitted frame completes.
+    retired_buffers: Vec<(u64, VulkanBuffer)>,
+    /// Queued `(old_records, new_records, used_bytes)` copies encoded into the next submitted frame command buffer.
+    pending_record_grows: Vec<(VulkanBuffer, VulkanBuffer, u64)>,
     fresh_target: bool,
     recycled: MemoryPool,
     staging: VulkanStaging,
@@ -1178,6 +1182,8 @@ impl VulkanDevice {
             ages: PresentAges::default(),
             done: 0,
             graveyard: Vec::new(),
+            retired_buffers: Vec::new(),
+            pending_record_grows: Vec::new(),
             fresh_target: false,
             recycled: MemoryPool::default(),
             staging: VulkanStaging {
@@ -1670,6 +1676,14 @@ impl VulkanDevice {
         {
             let (_, img) = self.graveyard.swap_remove(i);
             self.release(&d, img);
+        }
+        while let Some(i) = self
+            .retired_buffers
+            .iter()
+            .position(|&(last, _)| last <= self.done)
+        {
+            let (_, buf) = self.retired_buffers.swap_remove(i);
+            self.destroy_buffer(&d, buf);
         }
         let (pool, period, mask, last) = self.timer;
         let mut ticks = [0u64; 2];
@@ -2718,6 +2732,43 @@ impl VulkanDevice {
         }
     }
 
+    fn retire_buffer(&mut self, d: &ash::Device, buf: VulkanBuffer) {
+        if buf.buffer.is_null() && buf.memory.is_null() {
+            return;
+        }
+        if self.frames > self.done {
+            self.retired_buffers.push((self.frames, buf));
+        } else {
+            self.destroy_buffer(d, buf);
+        }
+    }
+
+    fn retire_staging(&mut self, d: &ash::Device) {
+        let old_staging = VulkanBuffer {
+            buffer: self.staging.buffer,
+            memory: self.staging_memory,
+            capacity: self.staging.capacity,
+        };
+        if !self.staging_memory.is_null() && !self.staging.ptr.is_null() {
+            // Host unmap does not invalidate in-flight GPU `TRANSFER_SRC` reads from the backing memory.
+            // SAFETY: `self.staging_memory` is mapped and not accessed by the CPU after this point.
+            unsafe { d.unmap_memory(self.staging_memory) };
+        }
+        (self.staging, self.staging_memory) = (
+            VulkanStaging {
+                buffer: vk::Buffer::null(),
+                ptr: null_mut(),
+                ring_capacity: 0,
+                atlas_offset: 0,
+                capacity: 0,
+            },
+            vk::DeviceMemory::null(),
+        );
+        self.retire_buffer(d, old_staging);
+        let ring = core::mem::take(&mut self.device_ring);
+        self.retire_buffer(d, ring);
+    }
+
     fn destroy_staging(&mut self, d: &ash::Device) {
         // SAFETY: buffer and memory belong to this device, are idle, and are destroyed once; freeing unmaps.
         unsafe {
@@ -2762,12 +2813,13 @@ impl VulkanDevice {
         {
             return Ok(());
         }
-        self.finish()?;
+        // Non-blocking growth: retire the superseded staging and device-ring buffers into `retired_buffers`
+        // so in-flight frames finish reading them asynchronously while the new buffers take over immediately.
         let d = self.dev()?.clone();
         let ring_capacity = ring_len
             .max(self.staging.ring_capacity)
             .next_multiple_of(256);
-        self.destroy_staging(&d);
+        self.retire_staging(&d);
         let atlas_total =
             want_atlas
                 .checked_mul(FRAMES_IN_FLIGHT)
@@ -2866,13 +2918,12 @@ impl VulkanDevice {
         self.slots.iter().filter(|s| s.frame != 0).count()
     }
 
-    /// Ensures the persistent `DEVICE_LOCAL` record arena (binding 6) holds at least `needed_bytes`, copying live
-    /// resident bytes on the GPU when growing.
+    /// Ensures the persistent `DEVICE_LOCAL` record arena (binding 6) holds at least `needed_bytes`,
+    /// queueing an asynchronous GPU copy into the next submitted command buffer without blocking on fences.
     fn ensure_records(&mut self, needed_bytes: usize) -> Result<(), FfiError> {
         if !self.records_buf.buffer.is_null() && self.records_buf.capacity >= needed_bytes {
             return Ok(());
         }
-        self.finish()?;
         let d = self.dev()?.clone();
         let new_cap = needed_bytes.max(192 * 1024).next_power_of_two();
         let new_buf = self.create_device_buffer(
@@ -2882,25 +2933,15 @@ impl VulkanDevice {
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
-        let old = self.records_buf;
-        if !old.buffer.is_null() && self.records_used > 0 {
-            let used = self.records_used as u64;
-            if let Err(e) = self.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
-                let region = vk::BufferCopy {
-                    src_offset: 0,
-                    dst_offset: 0,
-                    size: used,
-                };
-                // SAFETY: recording buffer; both buffers are live DEVICE_LOCAL buffers of at least `used` bytes.
-                unsafe { d.cmd_copy_buffer(cmd, old.buffer, new_buf.buffer, &[region]) };
-                Ok(())
-            }) {
-                self.destroy_buffer(&d, new_buf);
-                return Err(e);
+        let old = core::mem::replace(&mut self.records_buf, new_buf);
+        if !old.buffer.is_null() {
+            if self.records_used > 0 {
+                self.pending_record_grows
+                    .push((old, new_buf, self.records_used as u64));
+            } else {
+                self.retire_buffer(&d, old);
             }
         }
-        self.records_buf = new_buf;
-        self.destroy_buffer(&d, old);
         Ok(())
     }
 
@@ -3440,9 +3481,12 @@ impl VulkanDevice {
         if let Some(need) = blur_need {
             self.ensure_blur(need)?;
         }
-        if has_fx {
+        if has_fx || !self.fx_pools[k].targets.is_empty() {
             let d = self.dev()?.clone();
-            self.fx_pools[k].reset_frame(&d)?;
+            let stale = self.fx_pools[k].reset_frame(&d, has_fx)?;
+            for img in stale {
+                self.destroy_image(&d, img);
+            }
         }
         let frame_spec = core::mem::take(&mut self.frame_spec);
         let has_clip = (frame_spec & 2) != 0;
@@ -3575,6 +3619,7 @@ impl VulkanDevice {
         let glyph_bake = self.glyph_bake.take();
         let (pool, q) = (self.timer.0, 2 * k as u32);
         let mut fx_pool = core::mem::take(&mut self.fx_pools[k]);
+        let mut pending_grows = core::mem::take(&mut self.pending_record_grows);
         let wait_stage = swapchain_wait_stage_mask(ldr);
         let stats = self.record_submit(
             cmd,
@@ -3815,6 +3860,35 @@ impl VulkanDevice {
                         fx: *fx_desc,
                     });
                 }
+                // Execute any deferred async `records_buf` grow copies before overwriting `records_buf` with this frame's slices.
+                for &(old_buf, dst_buf, used) in &pending_grows {
+                    let grow_bar = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                        );
+                    // SAFETY: recording buffer outside any render pass; stack memory barrier.
+                    // Always run before every grow copy (including index 0) because a prior in-flight
+                    // frame's `record_copies` only made TRANSFER_WRITE visible to shaders, not TRANSFER_READ.
+                    unsafe {
+                        d.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[grow_bar],
+                            &[],
+                            &[],
+                        );
+                    }
+                    let region = vk::BufferCopy {
+                        src_offset: 0,
+                        dst_offset: 0,
+                        size: used,
+                    };
+                    // SAFETY: recording buffer outside any render pass; both buffers stay live until this frame's fence signals.
+                    unsafe { d.cmd_copy_buffer(cmd, old_buf.buffer, dst_buf.buffer, &[region]) };
+                }
                 // Copy only the active SSBO slices and changed persistent record ranges from staging into DEVICE_LOCAL VRAM.
                 let mut ring_copies = [vk::BufferCopy::default(); 2];
                 let mut ring_n = 0usize;
@@ -3888,7 +3962,7 @@ impl VulkanDevice {
                         }
                     }
                 }
-                if ring_n > 0 || copied_records {
+                if !pending_grows.is_empty() || ring_n > 0 || copied_records {
                     let mb = vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .dst_access_mask(vk::AccessFlags::SHADER_READ);
@@ -3940,10 +4014,19 @@ impl VulkanDevice {
         match stats {
             Ok(_) => {
                 self.frames += 1;
+                for (old_buf, _, _) in pending_grows {
+                    self.retired_buffers.push((self.frames, old_buf));
+                }
                 self.records_used = self.records_used.max(max_records);
                 (self.slots[k].frame, self.fresh_target, self.direct) = (self.frames, false, ldr);
             }
-            Err(_) => self.ages.invalidate(),
+            Err(_) => {
+                if !pending_grows.is_empty() {
+                    pending_grows.append(&mut self.pending_record_grows);
+                    self.pending_record_grows = pending_grows;
+                }
+                self.ages.invalidate();
+            }
         }
         if !self.fresh_target
             && let Some((_, old)) = self.grown_from.take()
@@ -5648,6 +5731,12 @@ impl Drop for VulkanDevice {
                 unsafe { d.free_memory(m, None) };
             }
             self.destroy_staging(&d);
+            for (_, buf) in core::mem::take(&mut self.retired_buffers) {
+                self.destroy_buffer(&d, buf);
+            }
+            for (old_buf, _, _) in core::mem::take(&mut self.pending_record_grows) {
+                self.destroy_buffer(&d, old_buf);
+            }
             let recs = core::mem::take(&mut self.records_buf);
             self.destroy_buffer(&d, recs);
             // SAFETY: as above; destroying the pool frees its command buffers.
@@ -7668,5 +7757,137 @@ mod composite_alpha_tests {
         .expect("tall union stroke");
         assert_eq!(dev.blur.0, [256, 192]);
         dev.finish().expect("finish");
+    }
+
+    #[test]
+    fn dynamic_buffer_growth_retires_async_without_blocking_fence_waits() {
+        let Ok(mut dev) = VulkanDevice::new(&crate::AdapterFilter::default()) else {
+            // silent-skip-ok: no Vulkan 1.3 adapter on this host.
+            return;
+        };
+        let mut encoder = CommandEncoder::with_capacity(64);
+        // Frame 1: allocate initial small staging + device_ring + records_buf with live record data.
+        let mut prims = [0u8; 32];
+        prims[0..4].copy_from_slice(&0.0f32.to_le_bytes());
+        prims[4..8].copy_from_slice(&0.0f32.to_le_bytes());
+        prims[8..12].copy_from_slice(&64.0f32.to_le_bytes());
+        prims[12..16].copy_from_slice(&64.0f32.to_le_bytes());
+        let init_rec = [0x42u8; 256];
+        let s1 = dev.ring_mut_with_atlas(512, 0).expect("initial staging");
+        s1[..32].copy_from_slice(&prims);
+        s1[256..512].copy_from_slice(&init_rec);
+        let st1 = encoder
+            .encode_frame(
+                1,
+                [64, 64],
+                &crate::FrameDamage::Full,
+                &[
+                    crate::RingSlice {
+                        slot_index: 0,
+                        epoch: 1,
+                        offset_bytes: 0,
+                        len_bytes: 32,
+                        element_count: 1,
+                    },
+                    crate::RingSlice {
+                        slot_index: 0,
+                        epoch: 1,
+                        offset_bytes: 256,
+                        len_bytes: 256,
+                        element_count: 5,
+                    },
+                ],
+                0,
+                1,
+                &[],
+            )
+            .expect("encode 1");
+        dev.execute_effects(
+            &st1,
+            [(0, 32), (256, 256)],
+            &[(256, 0, 256)],
+            &[],
+            Some([0.0, 0.0, 0.0, 1.0]),
+            [64, 64],
+            0.5,
+            None,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        )
+        .expect("exec 1");
+        // Frame 1 is in flight (we did NOT call dev.finish()).
+        assert!(dev.frames > dev.done);
+
+        // Grow staging + device_ring and records_buf without waiting on frame 1's fence.
+        let prev_staging_buf = dev.staging.buffer;
+        let prev_records_buf = dev.records_buf.buffer;
+        let s2 = dev
+            .ring_mut_with_atlas(512 * 1024, 0)
+            .expect("grown staging");
+        s2[..32].copy_from_slice(&prims);
+        assert_ne!(dev.staging.buffer, prev_staging_buf);
+        assert!(
+            !dev.retired_buffers.is_empty(),
+            "old staging & device_ring must retire asynchronously instead of blocking on finish()"
+        );
+        // Confirm frame 1 was NOT waited on synchronously during ensure_staging.
+        assert!(dev.frames > dev.done);
+
+        let st2 = encoder
+            .encode_frame(
+                2,
+                [64, 64],
+                &crate::FrameDamage::Full,
+                &[
+                    crate::RingSlice {
+                        slot_index: 1,
+                        epoch: 2,
+                        offset_bytes: 0,
+                        len_bytes: 32,
+                        element_count: 1,
+                    },
+                    crate::RingSlice {
+                        slot_index: 1,
+                        epoch: 2,
+                        offset_bytes: 256,
+                        len_bytes: 256,
+                        element_count: 5,
+                    },
+                ],
+                0,
+                1,
+                &[],
+            )
+            .expect("encode 2");
+        dev.execute_effects(
+            &st2,
+            [(0, 32), (256, 256)],
+            &[(256, 256 * 1024, 256)],
+            &[],
+            Some([0.0, 0.0, 0.0, 1.0]),
+            [64, 64],
+            0.5,
+            None,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        )
+        .expect("exec 2");
+        assert_ne!(dev.records_buf.buffer, prev_records_buf);
+        assert!(
+            dev.pending_record_grows.is_empty(),
+            "queued records grow copy must encode into frame 2 command buffer"
+        );
+        // Old records_buf must now be waiting in retired_buffers until frame 2's fence signals.
+        assert!(
+            dev.retired_buffers
+                .iter()
+                .any(|&(_, b)| b.buffer == prev_records_buf),
+            "superseded records_buf must retire asynchronously with frame 2"
+        );
+        dev.finish().expect("finish");
+        assert!(
+            dev.retired_buffers.is_empty(),
+            "all retired buffers must be destroyed once their frame fences signal"
+        );
     }
 }

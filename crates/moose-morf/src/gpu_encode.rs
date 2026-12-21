@@ -79,6 +79,9 @@ pub struct GpuSceneEncoder {
     cull_len: usize,
     tiler: PathTiles,
     strokes: StrokeScratch,
+    /// Per-frame reusable scratch for unkeyed / transient dynamic stroke & polyline geometry.
+    transient_records: Vec<GpuStyle>,
+    transient_runs: Vec<StrokeRun>,
     /// Local-origin cached vector draws (fills & strokes) in a stable slab indexed by `by_geom` / `by_drawing`.
     cached: Vec<Option<CachedGeo>>,
     free_cached: Vec<usize>,
@@ -96,7 +99,7 @@ pub struct GpuSceneEncoder {
     images_unfit: bool,
     data: DataSlots,
     /// A shader data buffer did not fit the R32F data texture during this encode, or any atlas reset on last encode.
-    data_full: bool, data_unfit: bool, atlas_reset: bool,
+    data_full: bool, data_unfit: bool, atlas_reset: bool, pending_atlas_reset: bool,
     /// The custom fill shaders this encode drew, by slot (`GpuPrimitive::shader`): id + SPIR-V/MSL/HLSL.
     shaders: Vec<morf_hal_native::GpuShader<'static>>,
     /// Custom effect shaders (`post.vert` + user SPIR-V) by slot (`GpuEffectOp::Custom::slot`).
@@ -247,6 +250,30 @@ impl GpuSceneEncoder {
         self.shaders.clear(); self.effect_shaders.clear(); self.effect_ops.clear();
         self.layers.clear(); self.layer_splits.clear(); self.backdrops.clear();
         self.layer_stack.clear(); self.culled_layer_depth = 0; self.blend = BlendMode::SrcOver;
+        self.transient_records.clear(); self.transient_runs.clear();
+    }
+
+    /// Drops all GPU-resident atlas, curve, and persistent-record caches so the next encode
+    /// re-uploads everything whole into a freshly rebuilt native GPU device.
+    pub fn reset_gpu_resources(&mut self) {
+        self.curves.reset();
+        self.ramps = ColorRampAtlas::default();
+        self.images.reset();
+        self.data.reset();
+        self.image_rects.clear();
+        self.cached.clear();
+        self.free_cached.clear();
+        self.by_geom.clear();
+        self.by_drawing.clear();
+        self.drawn.clear();
+        self.shapes.clear();
+        self.record_arena.clear();
+        self.pending_atlas_reset = true;
+    }
+
+    /// Number of retained slab slots currently held in `cached` (for diagnostics & tests).
+    #[inline] #[must_use] pub fn cached_geo_count(&self) -> usize {
+        self.cached.iter().filter(|e| e.is_some()).count()
     }
 
     /// Emits an SDF arc / rotary knob ring primitive with HDR-capable linear RGBA fill (`RGB > 1.0` preserved).
@@ -278,7 +305,7 @@ impl GpuSceneEncoder {
     /// Pass `prepend_clear` on partial-damage tile passes (`LOAD_OP_LOAD`) so damaged tiles reset background cleanly.
     pub fn encode(&mut self, scene: &ResolvedScene, scale: f32, viewport: [u32; 2], prepend_clear: Option<[f32; 4]>) {
         // Uploads no frame carried (CPU presents) that grew past a whole texture: send the visible images/data whole instead.
-        let mut reset = false;
+        let mut reset = core::mem::take(&mut self.pending_atlas_reset);
         let image_side = self.images.side();
         if self.images.pending_bytes() > (image_side * image_side * 4) as usize { self.images.reset(); reset = true; }
         if self.data.pending_bytes() > (DATA_TEXTURE_SIDE * DATA_TEXTURE_SIDE * 4) as usize { self.data.reset(); reset = true; }
@@ -612,6 +639,60 @@ impl GpuSceneEncoder {
                 }
                 let norm = if is_local { [0.0, 0.0] } else { draw_origin(draw) };
                 let dev_shift = [ox + norm[0] * s, oy + norm[1] * s];
+                // Route unkeyed (transient/dynamic) geometry through per-frame reusable scratch
+                // using the exact same local-origin `norm` + `dev_shift` encoding as `cached_geo`
+                // so primitives and styles match keyed retained encoding bit-for-bit without
+                // accumulating in `cached` / `RecordArena`.
+                if keyed.is_none() {
+                    let off = [-norm[0] * s, -norm[1] * s];
+                    let (visible, fill_mode) = match draw {
+                        Draw::Fill { path, rule, .. } => {
+                            self.tiler.clear();
+                            let local = path.transform(s, s, off[0], off[1]);
+                            self.tiler.fill(&local, *rule, [-1e6, -1e6, 2e6, 2e6]);
+                            let vis = self.tiler.tiles.iter().any(|t| {
+                                let r = shift_rect(t.rect, dev_shift);
+                                overlaps(r, clip) && !self.culled(r)
+                            });
+                            (vis, Some(PathTileMode::from(*rule)))
+                        }
+                        Draw::Stroke { path, style, .. } => {
+                            self.transient_records.clear();
+                            self.transient_runs.clear();
+                            self.strokes.encode_path_local(path, style, s, off, &mut self.transient_records, &mut self.transient_runs);
+                            let vis = self.transient_runs.iter().any(|run| {
+                                clipped_stroke_rect(run.bounds, dev_shift, clip).is_some_and(|r| !self.culled(r))
+                            });
+                            (vis, None)
+                        }
+                        Draw::Polyline { points, cap, .. } => {
+                            self.transient_records.clear();
+                            self.transient_runs.clear();
+                            self.strokes.encode_polyline_local(points, *cap, s, off, &mut self.transient_records, &mut self.transient_runs);
+                            let vis = self.transient_runs.iter().any(|run| {
+                                clipped_stroke_rect(run.bounds, dev_shift, clip).is_some_and(|r| !self.culled(r))
+                            });
+                            (vis, None)
+                        }
+                        _ => (false, None),
+                    };
+                    if !visible { return; }
+                    let (sid, clip_id) = (self.path_style_shifted(paint, [ox, oy], dev_shift, s), self.current_clip_blend());
+                    let cull: &[[f32; 4]] = if self.layer_stack.is_empty() { &self.cull[..self.cull_len] } else { &[] };
+                    if let Some(mode) = fill_mode {
+                        emit_tiles(&mut self.styles, &mut self.prims, cull, dev_shift, Some(clip), &self.tiler.records, &self.tiler.tiles, mode, sid, clip_id);
+                    } else {
+                        let base_v4 = self.styles.len() as u32 * 3;
+                        self.styles.extend_from_slice(&self.transient_records);
+                        let hit = |r: [f32; 4]| cull.is_empty() || cull.iter().any(|&c| overlaps(r, c));
+                        for run in &self.transient_runs {
+                            let Some(r) = clipped_stroke_rect(run.bounds, dev_shift, clip) else { continue; };
+                            if !hit(r) { continue; }
+                            self.prims.push(GpuPrimitive::stroke(r, base_v4 + run.first_vec4, run.segs, run.closed, run.union, run.cap, run.join, sid, clip_id));
+                        }
+                    }
+                    return;
+                }
                 let slot = self.cached_geo(draw, norm, keyed, s);
                 let visible = match self.cached[slot].as_ref() {
                     Some(CachedGeo { kind: CachedKind::Fill { tiles, .. }, .. }) => tiles.iter().any(|t| { let r = shift_rect(t.rect, dev_shift); overlaps(r, clip) && !self.culled(r) }),
@@ -1480,5 +1561,124 @@ impl GpuSceneEncoder {
         let glyphs: std::sync::Arc<[(usize, morf::font::ShapedGlyph)]> = face.shape_text_with_fallbacks(line, size, axes).into();
         bucket.push(ShapeEntry { face: face_hash, size: sb, axes: axes_hash, text: line.into(), used: frame, glyphs: std::sync::Arc::clone(&glyphs) });
         glyphs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::geometry::vector::{Cap, Join, Path, StrokeStyle};
+    use morf::geometry::Point;
+    use morf::KeyedSpan;
+
+    #[test]
+    fn unkeyed_animated_geometry_stays_flat_for_2000_frames() {
+        let mut enc = GpuSceneEncoder::new();
+        enc.set_persistent_records(true);
+
+        for frame in 0..2_000u32 {
+            let phase = frame as f32 * 0.05;
+            let mut fill_path = Path::new();
+            fill_path.move_to(Point::new(10.0, 20.0 + phase.sin() * 10.0));
+            fill_path.line_to(Point::new(80.0, 30.0 + phase.cos() * 10.0));
+            fill_path.line_to(Point::new(40.0, 90.0));
+            fill_path.close();
+
+            let mut stroke_path = Path::new();
+            stroke_path.move_to(Point::new(0.0, 100.0));
+            for i in 1..12 {
+                stroke_path.line_to(Point::new(
+                    i as f32 * 10.0,
+                    100.0 + (phase + i as f32 * 0.4).sin() * 20.0,
+                ));
+            }
+            let poly: Vec<(Point, f32)> = (0..8)
+                .map(|i| (Point::new(i as f32 * 12.0, 150.0 + (phase + i as f32).cos() * 8.0), 2.0))
+                .collect();
+
+            let scene = ResolvedScene {
+                keyed: Vec::new(),
+                groups: Vec::new(),
+                node_count: 1,
+                commands: vec![PaintCmd::Draws {
+                    draws: std::sync::Arc::from(vec![
+                        Draw::Fill { path: fill_path, rule: FillRule::NonZero, paint: Paint::Solid([0.8, 0.3, 0.2, 1.0]) },
+                        Draw::Stroke { path: stroke_path, paint: Paint::Solid([0.2, 0.8, 0.5, 1.0]), style: StrokeStyle { width: 2.0, cap: Cap::Round, join: Join::Round, ..StrokeStyle::default() } },
+                        Draw::Polyline { points: poly, cap: Cap::Round, paint: Paint::Solid([0.3, 0.5, 1.0, 1.0]) },
+                    ]),
+                    offset: [0.0, 0.0],
+                }],
+            };
+            enc.encode(&scene, 1.0, [256, 256], None);
+            assert!(enc.is_complete());
+            assert_eq!(enc.record_arena().tail(), 0, "frame {frame}: unkeyed geometry must not grow RecordArena");
+            assert_eq!(enc.record_arena().pending_bytes(), 0, "frame {frame}: unkeyed geometry must not stage persistent records");
+            assert_eq!(enc.record_arena().free_fragment_count(), 0);
+            assert_eq!(enc.cached_geo_count(), 0, "frame {frame}: unkeyed geometry must not accumulate in cached slab");
+        }
+
+        // Keyed retained drawing still uses RecordArena as expected.
+        let mut keyed_path = Path::new();
+        keyed_path.move_to(Point::new(10.0, 10.0));
+        keyed_path.line_to(Point::new(60.0, 10.0));
+        keyed_path.line_to(Point::new(35.0, 50.0));
+        keyed_path.close();
+        let keyed_scene = ResolvedScene {
+            keyed: vec![KeyedSpan { start: 0, len: 1, drawing: 7 }],
+            groups: Vec::new(),
+            node_count: 1,
+            commands: vec![PaintCmd::Draws {
+                draws: std::sync::Arc::from(vec![Draw::Fill { path: keyed_path, rule: FillRule::NonZero, paint: Paint::Solid([1.0, 1.0, 1.0, 1.0]) }]),
+                offset: [0.0, 0.0],
+            }],
+        };
+        enc.encode(&keyed_scene, 1.0, [256, 256], None);
+        assert!(enc.record_arena().tail() > 0, "keyed geometry must still retain in RecordArena");
+        assert_eq!(enc.cached_geo_count(), 1);
+    }
+
+    #[test]
+    fn unkeyed_and_keyed_encode_identical_prims_and_styles() {
+        let mut fill_path = Path::new();
+        fill_path.move_to(Point::new(12.0, 18.0));
+        fill_path.line_to(Point::new(76.0, 24.0));
+        fill_path.line_to(Point::new(44.0, 82.0));
+        fill_path.close();
+
+        let mut stroke_path = Path::new();
+        stroke_path.move_to(Point::new(8.0, 96.0));
+        stroke_path.line_to(Point::new(48.0, 128.0));
+        stroke_path.line_to(Point::new(96.0, 108.0));
+
+        let poly = vec![
+            (Point::new(14.0, 160.0), 2.0),
+            (Point::new(54.0, 178.0), 3.5),
+            (Point::new(94.0, 162.0), 1.5),
+        ];
+
+        let draws: std::sync::Arc<[Draw]> = std::sync::Arc::from(vec![
+            Draw::Fill { path: fill_path, rule: FillRule::NonZero, paint: Paint::Solid([0.8, 0.3, 0.2, 1.0]) },
+            Draw::Stroke { path: stroke_path, paint: Paint::Solid([0.2, 0.8, 0.5, 1.0]), style: StrokeStyle { width: 2.5, cap: Cap::Round, join: Join::Round, ..StrokeStyle::default() } },
+            Draw::Polyline { points: poly, cap: Cap::Round, paint: Paint::Solid([0.3, 0.5, 1.0, 1.0]) },
+        ]);
+        let unkeyed_scene = ResolvedScene {
+            keyed: Vec::new(),
+            groups: Vec::new(),
+            node_count: 1,
+            commands: vec![PaintCmd::Draws { draws: std::sync::Arc::clone(&draws), offset: [7.5, 11.25] }],
+        };
+        let keyed_scene = ResolvedScene {
+            keyed: vec![KeyedSpan { start: 0, len: 1, drawing: 99 }],
+            groups: Vec::new(),
+            node_count: 1,
+            commands: vec![PaintCmd::Draws { draws, offset: [7.5, 11.25] }],
+        };
+
+        let mut enc_u = GpuSceneEncoder::new();
+        let mut enc_k = GpuSceneEncoder::new();
+        enc_u.encode(&unkeyed_scene, 2.0, [320, 420], None);
+        enc_k.encode(&keyed_scene, 2.0, [320, 420], None);
+        assert_eq!(enc_u.prims(), enc_k.prims(), "unkeyed and keyed prims must match bit-for-bit");
+        assert_eq!(enc_u.styles(), enc_k.styles(), "unkeyed and keyed styles must match bit-for-bit");
     }
 }

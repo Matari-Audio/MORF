@@ -1467,7 +1467,7 @@ impl D3d11Device {
         }
         self.ensure_target(viewport, format, bloom)?;
         let ldr = format != DXGI_FORMAT_R16G16B16A16_FLOAT;
-        if has_fx {
+        if has_fx || !self.fx_pool.targets.is_empty() {
             self.fx_pool.reset_frame();
         }
 
