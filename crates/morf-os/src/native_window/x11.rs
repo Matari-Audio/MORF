@@ -171,6 +171,26 @@ struct XPropertyEvent {
     state: c_int,
 }
 #[repr(C)]
+struct XFocusChangeEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    window: c_ulong,
+    mode: c_int,
+    detail: c_int,
+}
+/// Filters out X11 `NotifyPointer` (5) and `NotifyPointerRoot` (6) pseudo-focus notifications,
+/// which track the pointer window during focus transitions on an ancestor/root rather than real
+/// keyboard focus ownership (e.g. `FocusOut(NotifyPointer)` fires immediately before
+/// `FocusIn(NotifyAncestor)` when switching focus from host parent to embedded child).
+#[inline]
+const fn x11_is_real_focus_event(detail: c_int) -> bool {
+    const NOTIFY_POINTER: c_int = 5;
+    const NOTIFY_POINTER_ROOT: c_int = 6;
+    detail != NOTIFY_POINTER && detail != NOTIFY_POINTER_ROOT
+}
+#[repr(C)]
 struct XClientMessageEvent {
     ev_type: c_int,
     serial: c_ulong,
@@ -4241,6 +4261,10 @@ impl X11Window {
                 7 => self.queued.push(NativeEvent::PointerEnter),
                 8 => self.queued.push(NativeEvent::PointerLeave),
                 9 => {
+                    let xf = unsafe { &*(&ev as *const XEventBuf).cast::<XFocusChangeEvent>() };
+                    if !x11_is_real_focus_event(xf.detail) {
+                        continue;
+                    }
                     if !self.xic.is_null()
                         && let Some(f) = self.set_ic_focus
                     {
@@ -4249,6 +4273,10 @@ impl X11Window {
                     self.queued.push(NativeEvent::FocusChanged(true));
                 }
                 10 => {
+                    let xf = unsafe { &*(&ev as *const XEventBuf).cast::<XFocusChangeEvent>() };
+                    if !x11_is_real_focus_event(xf.detail) {
+                        continue;
+                    }
                     self.pending_repeat_key = None;
                     self.keys.clear_held();
                     if !self.xic.is_null()
@@ -5432,5 +5460,28 @@ mod tests {
             "fresh press after focus-loss clear_held must use current claims"
         );
         assert!(gate.admit_key(NativeKey::Space, "", none, false, false));
+    }
+
+    #[test]
+    fn x11_focus_event_filters_notify_pointer_and_pointer_root() {
+        // Real keyboard focus transitions (NotifyAncestor..=NotifyNonlinearVirtual, NotifyDetailNone).
+        for detail in [0, 1, 2, 3, 4, 7] {
+            assert!(
+                x11_is_real_focus_event(detail),
+                "detail {detail} is a real keyboard focus transition"
+            );
+        }
+        // Pseudo-focus notifications that fire when the pointer window observes ancestor/root transitions.
+        assert!(!x11_is_real_focus_event(5), "NotifyPointer must be ignored");
+        assert!(
+            !x11_is_real_focus_event(6),
+            "NotifyPointerRoot must be ignored"
+        );
+        // Verify Xlib ABI layout for XFocusChangeEvent fields after XAnyEvent.
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::offset_of!(XFocusChangeEvent, mode), 40);
+            assert_eq!(std::mem::offset_of!(XFocusChangeEvent, detail), 44);
+        }
     }
 }

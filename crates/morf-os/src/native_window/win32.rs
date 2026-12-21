@@ -1789,7 +1789,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 unsafe { TrackMouseEvent(&mut tme) };
                 unsafe { &mut *ptr }.events.push(NativeEvent::PointerEnter);
             }
-            let mods = win_mods();
+            let mods = super::win32_merge_mouse_mods(win_mods(), wp);
             unsafe { &mut *ptr }
                 .events
                 .push(NativeEvent::PointerMove(x, y, mods));
@@ -1857,7 +1857,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             if need_cap {
                 unsafe { SetCapture(hwnd) };
             }
-            let mods = win_mods();
+            let mods = super::win32_merge_mouse_mods(win_mods(), wp);
             unsafe { &mut *ptr }
                 .events
                 .push(NativeEvent::PointerDown(btn, x, y, mods));
@@ -1884,28 +1884,42 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             if need_rel {
                 unsafe { ReleaseCapture() };
             }
-            let mods = win_mods();
+            let mods = super::win32_merge_mouse_mods(win_mods(), wp);
             unsafe { &mut *ptr }
                 .events
                 .push(NativeEvent::PointerUp(btn, x, y, mods));
             0
         }
-        0x020A => {
-            let mods = win_mods();
-            unsafe { &mut *ptr }.events.push(NativeEvent::Wheel(
-                0.0,
-                f32::from((wp >> 16) as i16) / 120.0,
-                mods,
-            ));
-            0
-        }
-        0x020E => {
-            let mods = win_mods();
-            unsafe { &mut *ptr }.events.push(NativeEvent::Wheel(
-                f32::from((wp >> 16) as i16) / 120.0,
-                0.0,
-                mods,
-            ));
+        0x020A | 0x020E => {
+            let mods = super::win32_merge_mouse_mods(win_mods(), wp);
+            // `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` carry screen coordinates in `lParam`.
+            // Refresh pointer position before emitting `Wheel` when `WM_MOUSELEAVE` cleared
+            // hover (e.g. headless runners where the physical cursor sits outside the window)
+            // or when wheel arrives over a new point without a preceding `WM_MOUSEMOVE`.
+            let (sx, sy) = super::win32_unpack_point(lp);
+            let mut cpt = POINT { x: sx, y: sy };
+            let ok = unsafe { ScreenToClient(hwnd, &mut cpt) } != 0;
+            let st = unsafe { &mut *ptr };
+            if ok {
+                let cpos = (cpt.x as f32, cpt.y as f32);
+                if super::win32_wheel_needs_pointer_move(
+                    st.tracking_mouse,
+                    st.captured_mask,
+                    st.last_pos,
+                    cpos,
+                ) {
+                    st.last_pos = cpos;
+                    st.events
+                        .push(NativeEvent::PointerMove(cpos.0, cpos.1, mods));
+                }
+            }
+            let delta = f32::from((wp >> 16) as i16) / 120.0;
+            let (dx, dy) = if msg == 0x020A {
+                (0.0, delta)
+            } else {
+                (delta, 0.0)
+            };
+            st.events.push(NativeEvent::Wheel(dx, dy, mods));
             0
         }
         0x0100 | 0x0104 => {

@@ -2,8 +2,8 @@
 
 use super::{
     NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey, NativeMods,
-    RawSurfaceHandle, WindowError, macos_key_from_parts, macos_screen_rect_to_top_left,
-    macos_top_left_to_screen_origin, macos_unique_objc_class_name,
+    RawSurfaceHandle, WindowError, filter_macos_event_chars, macos_key_from_parts,
+    macos_screen_rect_to_top_left, macos_top_left_to_screen_origin, macos_unique_objc_class_name,
 };
 use crate::dnd::{DropData, InboundDropEvent};
 use objc2::rc::{Allocated, Retained, autoreleasepool};
@@ -883,9 +883,7 @@ fn ns_string_or_attributed_to_rust(obj: Option<&AnyObject>) -> String {
 }
 
 fn filter_event_chars(ns: Option<Retained<NSString>>) -> String {
-    ns.map_or_else(String::new, |s| {
-        s.to_string().chars().filter(|c| !c.is_control()).collect()
-    })
+    ns.map_or_else(String::new, |s| filter_macos_event_chars(&s.to_string()))
 }
 
 fn ns_event_chars(ev: &NSEvent) -> String {
@@ -1043,6 +1041,32 @@ extern "C-unwind" fn scroll_wheel_imp(view: *const NSView, _cmd: Sel, ev: *const
     let x = -ev.scrollingDeltaX() as f32 / unit;
     let y = ev.scrollingDeltaY() as f32 / unit;
     push_view_event(view, NativeEvent::Wheel(x, y, ns_mods(ev)));
+}
+
+extern "C-unwind" fn resize_with_old_superview_size_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    old_size: NSSize,
+) {
+    // SAFETY: AppKit invokes `resizeWithOldSuperviewSize:` with a live `NSView` subclass receiver.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
+    // SAFETY: AppKit invokes `resizeWithOldSuperviewSize:` on the main thread with a live `NSView`.
+    if let Some(sv) = unsafe { view.superview() } {
+        let cur = view.frame().size;
+        let new_sv = sv.bounds().size;
+        if super::macos_should_skip_autoresize(
+            (cur.width, cur.height),
+            (new_sv.width, new_sv.height),
+            (old_size.width, old_size.height),
+        ) {
+            return;
+        }
+    }
+    // SAFETY: `view` is a subclass of `NSView`; forwarding `resizeWithOldSuperviewSize:` to superclass.
+    let _: () =
+        unsafe { msg_send![super(view, NSView::class()), resizeWithOldSuperviewSize: old_size] };
 }
 
 extern "C-unwind" fn set_frame_size_imp(view: *const NSView, _cmd: Sel, size: NSSize) {
@@ -1550,7 +1574,9 @@ extern "C-unwind" fn insert_text_imp(
         return;
     };
     // SAFETY: `text_obj` is either null or a live `NSString`/`NSAttributedString`.
-    let text = ns_string_or_attributed_to_rust(unsafe { text_obj.as_ref() });
+    let text = filter_macos_event_chars(&ns_string_or_attributed_to_rust(unsafe {
+        text_obj.as_ref()
+    }));
     with_view(view, |q| {
         let was_marked = !q.marked_text.is_empty();
         q.marked_text.clear();
@@ -1576,7 +1602,9 @@ extern "C-unwind" fn set_marked_text_imp(
         return;
     };
     // SAFETY: `text_obj` is either null or a live `NSString`/`NSAttributedString`.
-    let text = ns_string_or_attributed_to_rust(unsafe { text_obj.as_ref() });
+    let text = filter_macos_event_chars(&ns_string_or_attributed_to_rust(unsafe {
+        text_obj.as_ref()
+    }));
     with_view(view, |q| {
         q.marked_text = text.clone();
         q.ime_handled_keydown = true;
@@ -1804,6 +1832,11 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
             builder.add_method(
                 sel!(keyUp:),
                 key_up_imp as extern "C-unwind" fn(*const NSView, Sel, *const NSEvent),
+            );
+            builder.add_method(
+                sel!(resizeWithOldSuperviewSize:),
+                resize_with_old_superview_size_imp
+                    as extern "C-unwind" fn(*const NSView, Sel, NSSize),
             );
             builder.add_method(
                 sel!(setFrameSize:),

@@ -1189,6 +1189,67 @@ pub(super) fn macos_top_left_to_screen_origin(
     )
 }
 
+/// Skips AppKit autoresizing when a host called `Editor::set_size` before resizing the superview,
+/// preventing `NSViewWidthSizable | NSViewHeightSizable` from applying the `(new - old)` delta twice
+/// (e.g. `760 -> 920` then `+160 -> 1080`).
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn macos_should_skip_autoresize(
+    cur: (f64, f64),
+    new_sv: (f64, f64),
+    old_sv: (f64, f64),
+) -> bool {
+    let approx = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5;
+    approx(cur, new_sv) && !approx(cur, old_sv) && !approx(old_sv, new_sv)
+}
+
+/// Unpacks signed 16-bit `(x, y)` coordinates from a Win32 mouse/wheel `lParam`
+/// (preserving negative multi-monitor screen coordinates).
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(super) const fn win32_unpack_point(lparam: isize) -> (i32, i32) {
+    ((lparam as i16) as i32, ((lparam >> 16) as i16) as i32)
+}
+
+/// Whether a Win32 `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` message should synthesize a `PointerMove`
+/// before `Wheel` to refresh hover position (e.g. after `WM_MOUSELEAVE` cleared `self.pos` or when
+/// wheel arrives without a preceding `WM_MOUSEMOVE`). Skipped while a button capture is active.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(super) fn win32_wheel_needs_pointer_move(
+    tracking_mouse: bool,
+    captured_mask: u8,
+    last_pos: (f32, f32),
+    client_pos: (f32, f32),
+) -> bool {
+    captured_mask == 0 && (!tracking_mouse || last_pos != client_pos)
+}
+
+/// Strips control characters and Apple Private Use Area function-key codepoints (`U+F700..=U+F8FF`,
+/// e.g. `NSLeftArrowFunctionKey = U+F702`, `NSHomeFunctionKey = U+F729`, `NSEndFunctionKey = U+F72B`)
+/// so AppKit navigation/function keys never leak into text input or IME commit payloads.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn filter_macos_event_chars(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))
+        .collect()
+}
+
+/// Merges Win32 mouse/wheel message `wParam` modifier flags (`MK_SHIFT`, `MK_CONTROL`) into the
+/// key-state modifiers read from `GetKeyState`.
+///
+/// Mouse and wheel messages carry the exact `MK_SHIFT` / `MK_CONTROL` state at message generation
+/// time in `LOWORD(wParam)`, which stays accurate even when `GetKeyState` lags or messages are
+/// injected via `SendMessageW`.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(super) const fn win32_merge_mouse_mods(mut mods: NativeMods, wparam: usize) -> NativeMods {
+    const MK_SHIFT: usize = 0x0004;
+    const MK_CONTROL: usize = 0x0008;
+    mods.shift |= (wparam & MK_SHIFT) != 0;
+    mods.ctrl |= (wparam & MK_CONTROL) != 0;
+    mods
+}
+
 /// Resolves macOS `NativeKey` preferring `charactersIgnoringModifiers` for shortcut fidelity
 /// when Option/Control alter or strip `characters`.
 #[cfg(any(target_os = "macos", test))]
@@ -3739,5 +3800,120 @@ mod tests {
             win32_next_wake_timer_action(false, EmbeddedWakeOutcome::Idle),
             Win32TimerAction::NoChange
         );
+    }
+
+    #[test]
+    fn macos_filter_event_chars_strips_pua_function_keys_and_controls() {
+        assert_eq!(
+            filter_macos_event_chars("\u{F729}1A\u{F702}Xb\u{F72B}9"),
+            "1AXb9"
+        );
+        assert_eq!(
+            filter_macos_event_chars("\u{F700}\u{F701}\u{F703}\u{F8FF}"),
+            ""
+        );
+        assert_eq!(filter_macos_event_chars("\u{1b}\r\n\x7fok"), "ok");
+        assert_eq!(filter_macos_event_chars("é日本語"), "é日本語");
+    }
+
+    #[test]
+    fn win32_merge_mouse_mods_honors_mk_shift_and_mk_control_wparam_flags() {
+        let base = NativeMods {
+            shift: false,
+            ctrl: false,
+            alt: true,
+            meta: false,
+        };
+        let with_shift = win32_merge_mouse_mods(base, 0x0004);
+        assert!(with_shift.shift && !with_shift.ctrl && with_shift.alt && !with_shift.meta);
+
+        let with_ctrl = win32_merge_mouse_mods(base, 0x0008);
+        assert!(!with_ctrl.shift && with_ctrl.ctrl && with_ctrl.alt && !with_ctrl.meta);
+
+        // Wheel messages carry delta in the high word; only LOWORD MK_* flags should apply.
+        let wheel_both = win32_merge_mouse_mods(NativeMods::default(), (120usize << 16) | 0x000C);
+        assert!(wheel_both.shift && wheel_both.ctrl && !wheel_both.alt && !wheel_both.meta);
+
+        let already_set = win32_merge_mouse_mods(
+            NativeMods {
+                shift: true,
+                ctrl: false,
+                alt: false,
+                meta: true,
+            },
+            0,
+        );
+        assert!(already_set.shift && !already_set.ctrl && !already_set.alt && already_set.meta);
+    }
+
+    #[test]
+    fn macos_should_skip_autoresize_prevents_double_delta_when_child_resized_first() {
+        // Host called editor.set_size(920, 620) before window.setContentSize:(920, 620).
+        assert!(macos_should_skip_autoresize(
+            (920.0, 620.0),
+            (920.0, 620.0),
+            (760.0, 520.0)
+        ));
+        // Shrink case: editor.set_size(760, 520) before window.setContentSize:(760, 520).
+        assert!(macos_should_skip_autoresize(
+            (760.0, 520.0),
+            (760.0, 520.0),
+            (920.0, 620.0)
+        ));
+        // Normal live superview resize (child still at old size): let AppKit autoresizing run.
+        assert!(!macos_should_skip_autoresize(
+            (760.0, 520.0),
+            (920.0, 620.0),
+            (760.0, 520.0)
+        ));
+        // Chrome-padded host (child smaller than superview): let AppKit autoresizing run.
+        assert!(!macos_should_skip_autoresize(
+            (760.0, 520.0),
+            (1000.0, 750.0),
+            (1000.0, 700.0)
+        ));
+        // No-op superview notification: do not skip.
+        assert!(!macos_should_skip_autoresize(
+            (920.0, 620.0),
+            (920.0, 620.0),
+            (920.0, 620.0)
+        ));
+    }
+
+    #[test]
+    fn win32_wheel_unpack_and_pointer_refresh_invariants() {
+        // Positive and negative multi-monitor coordinates.
+        assert_eq!(win32_unpack_point((240isize << 16) | 120), (120, 240));
+        let neg_lp = (((-40i16) as u16 as isize) << 16) | ((-60i16) as u16 as isize);
+        assert_eq!(win32_unpack_point(neg_lp), (-60, -40));
+
+        // After WM_MOUSELEAVE (tracking_mouse == false), refresh hover even at the same coordinates.
+        assert!(win32_wheel_needs_pointer_move(
+            false,
+            0,
+            (105.0, 151.0),
+            (105.0, 151.0)
+        ));
+        // When coordinates changed without a prior WM_MOUSEMOVE, refresh hover.
+        assert!(win32_wheel_needs_pointer_move(
+            true,
+            0,
+            (105.0, 151.0),
+            (250.0, 370.0)
+        ));
+        // Already tracking at the same position: no redundant PointerMove needed.
+        assert!(!win32_wheel_needs_pointer_move(
+            true,
+            0,
+            (105.0, 151.0),
+            (105.0, 151.0)
+        ));
+        // During active drag capture: never inject a synthetic PointerMove from wheel coords.
+        assert!(!win32_wheel_needs_pointer_move(
+            false,
+            1,
+            (105.0, 151.0),
+            (250.0, 370.0)
+        ));
     }
 }
