@@ -82,9 +82,15 @@ pub struct GpuSceneEncoder {
     /// Per-frame reusable scratch for unkeyed / transient dynamic stroke & polyline geometry.
     transient_records: Vec<GpuStyle>,
     transient_runs: Vec<StrokeRun>,
+    /// Lightweight `(geom_hash, scale_bits) -> (distinct_frame_hits, last_frame)` tracker so
+    /// animated unkeyed draws stay completely out of `cached`/`RecordArena`, while static unkeyed
+    /// draws repeating for [`PROMOTE_AFTER_FRAMES`] frames promote into `cached`/`RecordArena`.
+    unkeyed_seen: std::collections::HashMap<(u64, u32), (u32, u64), std::hash::BuildHasherDefault<WordHasher>>,
     /// Local-origin cached vector draws (fills & strokes) in a stable slab indexed by `by_geom` / `by_drawing`.
     cached: Vec<Option<CachedGeo>>,
     free_cached: Vec<usize>,
+    evict_cursor: usize,
+    live_cached_count: usize,
     by_geom: std::collections::HashMap<u64, Vec<usize>, std::hash::BuildHasherDefault<WordHasher>>,
     by_drawing: std::collections::HashMap<(u64, u32, u32), usize, std::hash::BuildHasherDefault<WordHasher>>,
     record_arena: RecordArena,
@@ -140,8 +146,14 @@ impl std::hash::Hasher for WordHasher {
 /// A shaped line and what it was shaped from: face, size, axes and text.
 #[derive(Debug)]
 struct ShapeEntry { face: u64, size: u32, axes: u64, text: Box<str>, used: u64, glyphs: std::sync::Arc<[(usize, morf::font::ShapedGlyph)]> }
-/// Frames a shaped line stays cached after it was last drawn.
+/// Frames a shaped line or promoted persistent geometry stays cached after it was last drawn.
 const SHAPE_KEEP_FRAMES: u64 = 600;
+/// Frames an unkeyed draw must repeat identically before promoting from the per-frame inline ring to `RecordArena`.
+const PROMOTE_AFTER_FRAMES: u32 = 3;
+/// Short grace window for unpromoted transient unkeyed draws (eliminates the 600-frame arena sawtooth).
+const TRANSIENT_KEEP_FRAMES: u64 = 8;
+/// Maximum slab slots inspected per frame by budgeted incremental eviction.
+const INCREMENTAL_EVICT_BUDGET: usize = 32;
 /// Maximum unclipped local fill extent (device px) tiled at local origin; larger fills tile viewport-clipped.
 const MAX_LOCAL_FILL_EXTENT: f32 = 4096.0;
 
@@ -161,6 +173,8 @@ struct CachedGeo {
     kind: CachedKind,
     records: Vec<GpuStyle>,
     arena_range: Option<Range<u32>>,
+    can_persist: bool,
+    hits: u32,
     used: u64,
 }
 
@@ -173,10 +187,14 @@ impl GpuSceneEncoder {
     /// and call [`Self::records_sent`] once dispatched.
     pub fn set_persistent_records(&mut self, on: bool) {
         if self.persistent_records == on { return; }
-        self.cached.clear(); self.free_cached.clear(); self.by_geom.clear(); self.by_drawing.clear();
+        self.cached.clear(); self.free_cached.clear(); self.evict_cursor = 0; self.live_cached_count = 0;
+        self.unkeyed_seen.clear();
+        self.by_geom.clear(); self.by_drawing.clear();
         self.record_arena.clear(); self.persistent_records = on;
     }
     #[inline] #[must_use] pub const fn persistent_records(&self) -> bool { self.persistent_records }
+    /// Number of currently live cached geometry entries in the encoder slab.
+    #[inline] #[must_use] pub const fn live_cached_geo_count(&self) -> usize { self.live_cached_count }
     #[inline] #[must_use] pub const fn record_arena(&self) -> &RecordArena { &self.record_arena }
     #[inline] pub fn records_sent(&mut self) { self.record_arena.mark_sent(); }
     /// Whether the last [`Self::encode`] drew every visible command. When `false`, present the CPU pixmap.
@@ -263,6 +281,9 @@ impl GpuSceneEncoder {
         self.image_rects.clear();
         self.cached.clear();
         self.free_cached.clear();
+        self.evict_cursor = 0;
+        self.live_cached_count = 0;
+        self.unkeyed_seen.clear();
         self.by_geom.clear();
         self.by_drawing.clear();
         self.drawn.clear();
@@ -346,8 +367,11 @@ impl GpuSceneEncoder {
         self.frame += 1;
         let frame = self.frame;
         self.record_arena.reclaim(frame);
+        self.evict_cached_budgeted(frame);
+        if frame.is_multiple_of(TRANSIENT_KEEP_FRAMES) {
+            self.unkeyed_seen.retain(|_, &mut (_, last)| frame.saturating_sub(last) < TRANSIENT_KEEP_FRAMES);
+        }
         if frame.is_multiple_of(SHAPE_KEEP_FRAMES) {
-            self.evict_cached(frame);
             self.shapes.retain(|_, v| { v.retain(|e| frame - e.used < SHAPE_KEEP_FRAMES); !v.is_empty() });
             self.drawn.retain(|_, d| frame - d.used < SHAPE_KEEP_FRAMES);
         }
@@ -642,58 +666,91 @@ impl GpuSceneEncoder {
                 // Route unkeyed (transient/dynamic) geometry through per-frame reusable scratch
                 // using the exact same local-origin `norm` + `dev_shift` encoding as `cached_geo`
                 // so primitives and styles match keyed retained encoding bit-for-bit without
-                // accumulating in `cached` / `RecordArena`.
+                // accumulating in `cached` / `RecordArena`. Static unkeyed draws that repeat
+                // identically for `PROMOTE_AFTER_FRAMES` distinct frames promote into `cached`.
+                let mut promote_unkeyed = false;
                 if keyed.is_none() {
-                    let off = [-norm[0] * s, -norm[1] * s];
-                    let (visible, fill_mode) = match draw {
-                        Draw::Fill { path, rule, .. } => {
-                            self.tiler.clear();
-                            let local = path.transform(s, s, off[0], off[1]);
-                            self.tiler.fill(&local, *rule, [-1e6, -1e6, 2e6, 2e6]);
-                            let vis = self.tiler.tiles.iter().any(|t| {
-                                let r = shift_rect(t.rect, dev_shift);
-                                overlaps(r, clip) && !self.culled(r)
-                            });
-                            (vis, Some(PathTileMode::from(*rule)))
-                        }
-                        Draw::Stroke { path, style, .. } => {
-                            self.transient_records.clear();
-                            self.transient_runs.clear();
-                            self.strokes.encode_path_local(path, style, s, off, &mut self.transient_records, &mut self.transient_runs);
-                            let vis = self.transient_runs.iter().any(|run| {
-                                clipped_stroke_rect(run.bounds, dev_shift, clip).is_some_and(|r| !self.culled(r))
-                            });
-                            (vis, None)
-                        }
-                        Draw::Polyline { points, cap, .. } => {
-                            self.transient_records.clear();
-                            self.transient_runs.clear();
-                            self.strokes.encode_polyline_local(points, *cap, s, off, &mut self.transient_records, &mut self.transient_runs);
-                            let vis = self.transient_runs.iter().any(|run| {
-                                clipped_stroke_rect(run.bounds, dev_shift, clip).is_some_and(|r| !self.culled(r))
-                            });
-                            (vis, None)
-                        }
-                        _ => (false, None),
-                    };
-                    if !visible { return; }
-                    let (sid, clip_id) = (self.path_style_shifted(paint, [ox, oy], dev_shift, s), self.current_clip_blend());
-                    let cull: &[[f32; 4]] = if self.layer_stack.is_empty() { &self.cull[..self.cull_len] } else { &[] };
-                    if let Some(mode) = fill_mode {
-                        emit_tiles(&mut self.styles, &mut self.prims, cull, dev_shift, Some(clip), &self.tiler.records, &self.tiler.tiles, mode, sid, clip_id);
-                    } else {
-                        let base_v4 = self.styles.len() as u32 * 3;
-                        self.styles.extend_from_slice(&self.transient_records);
-                        let hit = |r: [f32; 4]| cull.is_empty() || cull.iter().any(|&c| overlaps(r, c));
-                        for run in &self.transient_runs {
-                            let Some(r) = clipped_stroke_rect(run.bounds, dev_shift, clip) else { continue; };
-                            if !hit(r) { continue; }
-                            self.prims.push(GpuPrimitive::stroke(r, base_v4 + run.first_vec4, run.segs, run.closed, run.union, run.cap, run.join, sid, clip_id));
+                    let sb = s.to_bits();
+                    let hash = hash_geometry(draw, norm, sb);
+                    let already_cached = self.by_geom.get(&hash).is_some_and(|bucket| {
+                        bucket.iter().any(|&slot| {
+                            self.cached.get(slot).and_then(Option::as_ref).is_some_and(|e| {
+                                e.scale_bits == sb && same_shifted_geometry(&e.draw, e.norm, draw, norm)
+                            })
+                        })
+                    });
+                    if !already_cached {
+                        let frame = self.frame;
+                        let hits = match self.unkeyed_seen.entry((hash, sb)) {
+                            std::collections::hash_map::Entry::Occupied(mut o) => {
+                                let (h, last) = o.get_mut();
+                                if *last != frame {
+                                    *h = h.saturating_add(1);
+                                    *last = frame;
+                                }
+                                *h
+                            }
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                v.insert((1, frame));
+                                1
+                            }
+                        };
+                        if hits >= PROMOTE_AFTER_FRAMES {
+                            self.unkeyed_seen.remove(&(hash, sb));
+                            promote_unkeyed = true;
+                        } else {
+                            let off = [-norm[0] * s, -norm[1] * s];
+                            let (visible, fill_mode) = match draw {
+                                Draw::Fill { path, rule, .. } => {
+                                    self.tiler.clear();
+                                    let local = path.transform(s, s, off[0], off[1]);
+                                    self.tiler.fill(&local, *rule, [-1e6, -1e6, 2e6, 2e6]);
+                                    let vis = self.tiler.tiles.iter().any(|t| {
+                                        let r = shift_rect(t.rect, dev_shift);
+                                        overlaps(r, clip) && !self.culled(r)
+                                    });
+                                    (vis, Some(PathTileMode::from(*rule)))
+                                }
+                                Draw::Stroke { path, style, .. } => {
+                                    self.transient_records.clear();
+                                    self.transient_runs.clear();
+                                    self.strokes.encode_path_local(path, style, s, off, &mut self.transient_records, &mut self.transient_runs);
+                                    let vis = self.transient_runs.iter().any(|run| {
+                                        clipped_stroke_rect(run.bounds, dev_shift, clip).is_some_and(|r| !self.culled(r))
+                                    });
+                                    (vis, None)
+                                }
+                                Draw::Polyline { points, cap, .. } => {
+                                    self.transient_records.clear();
+                                    self.transient_runs.clear();
+                                    self.strokes.encode_polyline_local(points, *cap, s, off, &mut self.transient_records, &mut self.transient_runs);
+                                    let vis = self.transient_runs.iter().any(|run| {
+                                        clipped_stroke_rect(run.bounds, dev_shift, clip).is_some_and(|r| !self.culled(r))
+                                    });
+                                    (vis, None)
+                                }
+                                _ => (false, None),
+                            };
+                            if !visible { return; }
+                            let (sid, clip_id) = (self.path_style_shifted(paint, [ox, oy], dev_shift, s), self.current_clip_blend());
+                            let cull: &[[f32; 4]] = if self.layer_stack.is_empty() { &self.cull[..self.cull_len] } else { &[] };
+                            if let Some(mode) = fill_mode {
+                                emit_tiles(&mut self.styles, &mut self.prims, cull, dev_shift, Some(clip), &self.tiler.records, &self.tiler.tiles, mode, sid, clip_id);
+                            } else {
+                                let base_v4 = self.styles.len() as u32 * 3;
+                                self.styles.extend_from_slice(&self.transient_records);
+                                let hit = |r: [f32; 4]| cull.is_empty() || cull.iter().any(|&c| overlaps(r, c));
+                                for run in &self.transient_runs {
+                                    let Some(r) = clipped_stroke_rect(run.bounds, dev_shift, clip) else { continue; };
+                                    if !hit(r) { continue; }
+                                    self.prims.push(GpuPrimitive::stroke(r, base_v4 + run.first_vec4, run.segs, run.closed, run.union, run.cap, run.join, sid, clip_id));
+                                }
+                            }
+                            return;
                         }
                     }
-                    return;
                 }
-                let slot = self.cached_geo(draw, norm, keyed, s);
+                let slot = self.cached_geo(draw, norm, keyed, s, promote_unkeyed);
                 let visible = match self.cached[slot].as_ref() {
                     Some(CachedGeo { kind: CachedKind::Fill { tiles, .. }, .. }) => tiles.iter().any(|t| { let r = shift_rect(t.rect, dev_shift); overlaps(r, clip) && !self.culled(r) }),
                     Some(CachedGeo { kind: CachedKind::Stroke { runs }, .. }) => runs.iter().any(|run| clipped_stroke_rect(run.bounds, dev_shift, clip).is_some_and(|r| !self.culled(r))),
@@ -999,15 +1056,25 @@ impl GpuSceneEncoder {
         }
     }
 
-    /// Returns the slab slot for `draw` encoded at local origin `norm` and scale `s`, encoding and staging into
-    /// `record_arena` (when persistent) on a miss. Keyed `PaintCmd::Draws` hit in O(1) via `by_drawing`.
-    fn cached_geo(&mut self, draw: &Draw, norm: [f32; 2], keyed: Option<(u64, u32)>, s: f32) -> usize {
+    /// Returns the slab slot for `draw` encoded at local origin `norm` and scale `s`.
+    ///
+    /// Geometry Lanes policy:
+    /// - Keyed static drawings (`keyed.is_some()`) stage directly into `record_arena` on frame 0.
+    /// - Unkeyed dynamic draws (`keyed.is_none()`) emit via the per-frame inline style ring by default
+    ///   and promote to `record_arena` only after [`PROMOTE_AFTER_FRAMES`] (3) distinct matching frames.
+    fn cached_geo(&mut self, draw: &Draw, norm: [f32; 2], keyed: Option<(u64, u32)>, s: f32, promote: bool) -> usize {
         let (sb, frame) = (s.to_bits(), self.frame);
         if let Some((drawing, idx)) = keyed
             && let Some(&slot) = self.by_drawing.get(&(drawing, idx, sb))
             && let Some(entry) = self.cached.get_mut(slot).and_then(Option::as_mut)
         {
+            if entry.used != frame { entry.hits = entry.hits.saturating_add(1); }
             entry.used = frame;
+            if self.persistent_records && entry.can_persist && entry.arena_range.is_none() && !entry.records.is_empty() {
+                entry.arena_range = Some(self.record_arena.alloc_and_stage(&entry.records));
+                entry.records.clear();
+                entry.records.shrink_to_fit();
+            }
             return slot;
         }
         let hash = hash_geometry(draw, norm, sb);
@@ -1017,7 +1084,18 @@ impl GpuSceneEncoder {
                     && entry.scale_bits == sb
                     && same_shifted_geometry(&entry.draw, entry.norm, draw, norm)
                 {
+                    if entry.used != frame { entry.hits = entry.hits.saturating_add(1); }
                     entry.used = frame;
+                    if self.persistent_records
+                        && entry.can_persist
+                        && entry.arena_range.is_none()
+                        && !entry.records.is_empty()
+                        && (keyed.is_some() || entry.hits >= PROMOTE_AFTER_FRAMES)
+                    {
+                        entry.arena_range = Some(self.record_arena.alloc_and_stage(&entry.records));
+                        entry.records.clear();
+                        entry.records.shrink_to_fit();
+                    }
                     if let Some((drawing, idx)) = keyed { self.by_drawing.insert((drawing, idx, sb), slot); }
                     return slot;
                 }
@@ -1047,30 +1125,45 @@ impl GpuSceneEncoder {
             }
             _ => (CachedKind::Fill { tiles: Vec::new(), mode: PathTileMode::NonZero }, false),
         };
-        let arena_range = (self.persistent_records && can_persist && !records.is_empty())
+        let arena_range = (self.persistent_records && (keyed.is_some() || promote) && can_persist && !records.is_empty())
             .then(|| self.record_arena.alloc_and_stage(&records));
         let records = if arena_range.is_some() { Vec::new() } else { records };
-        let entry = CachedGeo { draw: draw.clone(), norm, scale_bits: sb, hash, kind, records, arena_range, used: frame };
+        let entry = CachedGeo {
+            draw: draw.clone(), norm, scale_bits: sb, hash, kind, records, arena_range, can_persist, hits: if promote { PROMOTE_AFTER_FRAMES } else { 1 }, used: frame,
+        };
         let slot = match self.free_cached.pop() {
             Some(slot) => { self.cached[slot] = Some(entry); slot }
             None => { self.cached.push(Some(entry)); self.cached.len() - 1 }
         };
+        self.live_cached_count += 1;
         self.by_geom.entry(hash).or_default().push(slot);
         if let Some((drawing, idx)) = keyed { self.by_drawing.insert((drawing, idx, sb), slot); }
         slot
     }
 
-    fn evict_cached(&mut self, frame: u64) {
+    /// Incrementally evicts expired slab entries in O(1) budgeted work per frame:
+    /// unpromoted transient draws expire after [`TRANSIENT_KEEP_FRAMES`], promoted entries after [`SHAPE_KEEP_FRAMES`].
+    fn evict_cached_budgeted(&mut self, frame: u64) {
+        let len = self.cached.len();
+        if len == 0 { return; }
+        let steps = len.min(INCREMENTAL_EVICT_BUDGET.max(len.div_ceil(TRANSIENT_KEEP_FRAMES as usize)));
         let mut evicted = false;
-        for (slot, cell) in self.cached.iter_mut().enumerate() {
-            if !cell.as_ref().is_some_and(|e| frame - e.used >= SHAPE_KEEP_FRAMES) { continue; }
-            let Some(entry) = cell.take() else { continue; };
+        for _ in 0..steps {
+            let slot = self.evict_cursor % len;
+            self.evict_cursor = (slot + 1) % len;
+            let expired = self.cached[slot].as_ref().is_some_and(|e| {
+                let keep = if e.arena_range.is_some() { SHAPE_KEEP_FRAMES } else { TRANSIENT_KEEP_FRAMES };
+                frame.saturating_sub(e.used) >= keep
+            });
+            if !expired { continue; }
+            let Some(entry) = self.cached[slot].take() else { continue; };
             if let Some(bucket) = self.by_geom.get_mut(&entry.hash) {
                 bucket.retain(|&s| s != slot);
                 if bucket.is_empty() { self.by_geom.remove(&entry.hash); }
             }
             if let Some(range) = entry.arena_range { self.record_arena.retire(range, frame); }
             self.free_cached.push(slot);
+            self.live_cached_count = self.live_cached_count.saturating_sub(1);
             evicted = true;
         }
         if evicted { self.by_drawing.retain(|_, &mut slot| self.cached.get(slot).is_some_and(Option::is_some)); }
