@@ -2784,6 +2784,7 @@ impl<V: View> MorfEditor<V> {
                 // 0 ms wake latency on discrete clicks/keys and true 0 Hz OS sleep once input settles.
                 if let Some(frame_at) = last_frame_at {
                     let deadline = frame_at + period;
+                    let mut extra_woke = false;
                     while let Some(left) = deadline
                         .checked_duration_since(Instant::now())
                         .filter(|d| !d.is_zero())
@@ -2791,17 +2792,22 @@ impl<V: View> MorfEditor<V> {
                         if stop.load(Ordering::Acquire) || self.close_requested {
                             break;
                         }
-                        let woke = self
-                            .window
-                            .wait_many_timeout(&fds, Some(left.as_micros().div_ceil(1000) as u32));
+                        let wake = self.window.wait_many_timeout_detailed(
+                            &fds,
+                            Some(left.as_micros().div_ceil(1000) as u32),
+                        );
                         if self.pump()? {
                             self.present_expose()?;
                         }
-                        if self.driver.has_discrete_input() || self.pace.owed || !woke {
+                        if wake.extra_ready() {
+                            extra_woke = true;
+                            break;
+                        }
+                        if self.driver.has_discrete_input() || self.pace.owed || !wake.woke() {
                             break;
                         }
                     }
-                    if self.driver.wants_frame() {
+                    if extra_woke || self.driver.wants_frame() {
                         continue;
                     }
                 }
@@ -2821,10 +2827,14 @@ impl<V: View> MorfEditor<V> {
                 if stop.load(Ordering::Acquire) || self.close_requested {
                     break;
                 }
-                self.window
-                    .wait_many_timeout(&fds, Some(left.as_micros().div_ceil(1000) as u32));
+                let wake = self
+                    .window
+                    .wait_many_timeout_detailed(&fds, Some(left.as_micros().div_ceil(1000) as u32));
                 if self.pump()? {
                     self.present_expose()?;
+                }
+                if wake.extra_ready() {
+                    break;
                 }
             }
         }
@@ -5940,5 +5950,78 @@ mod tests {
         assert_eq!(probe_calls, 0);
         assert!(forced_cpu);
         assert_eq!(gpu.capabilities().backend, GpuActiveBackend::ParallelCpu);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_with_coalescing_loop_breaks_immediately_on_child_fd_wake() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+
+        struct StaticView;
+        impl View for StaticView {
+            fn build(&mut self, _ui: &mut morf::Ui) -> morf::prelude::El {
+                morf::prelude::block(200.0, 120.0)
+            }
+        }
+
+        let (mut child_rx, mut child_tx) = std::io::pipe().expect("pipe");
+        let child_fd = child_rx.as_raw_fd();
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            200,
+            120,
+            1.0,
+            "wake-test",
+            StaticView,
+        )
+        .expect("open headless editor");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_writer = Arc::clone(&stop);
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (wrote_tx, wrote_rx) = std::sync::mpsc::sync_channel::<Instant>(1);
+
+        let writer = std::thread::spawn(move || {
+            if entered_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+                let sent_at = Instant::now();
+                let _ = child_tx.write_all(&[1]);
+                let _ = wrote_tx.send(sent_at);
+            }
+            // Safety fuse so a regression cannot hang CI.
+            std::thread::sleep(Duration::from_millis(500));
+            stop_for_writer.store(true, Ordering::Release);
+        });
+
+        let mut steps = 0usize;
+        let mut woke_at: Option<Instant> = None;
+        let mut entered = Some(entered_tx);
+        ed.run_with(&stop, |_ed, _dt, fds| {
+            steps += 1;
+            fds.push(child_fd);
+            if steps == 1 {
+                if let Some(tx) = entered.take() {
+                    let _ = tx.send(());
+                }
+            } else {
+                woke_at = Some(Instant::now());
+                let mut buf = [0u8; 4];
+                let _ = child_rx.read(&mut buf);
+                stop.store(true, Ordering::Release);
+            }
+            false
+        })
+        .expect("run_with");
+
+        let sent_at = wrote_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("writer sent");
+        let woke_at = woke_at.expect("second step must fire after child fd wake");
+        let latency = woke_at.saturating_duration_since(sent_at);
+        assert!(
+            latency < Duration::from_millis(12),
+            "coalescing loop must break immediately on child fd wake (latency {latency:?}, expected < 12ms vs 16.7ms frame period)"
+        );
+        let _ = writer.join();
     }
 }

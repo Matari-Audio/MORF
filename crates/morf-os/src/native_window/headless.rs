@@ -1,6 +1,6 @@
 //! Headless in-memory window backend for tests and offscreen hosts.
 
-use super::NativeInputQueue;
+use super::{EmbeddedWakeCallback, NativeInputQueue};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -24,6 +24,10 @@ pub(super) struct HeadlessState {
     pub(super) dock_reserved: bool,
     pub(super) dock_work_area: (i32, i32, u32, u32),
     pub(super) surface_ready: bool,
+    pub(super) embedded_wake: Option<EmbeddedWakeCallback>,
+    pub(super) embedded_wake_active: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) event_fd_override: Option<i32>,
 }
 
 impl HeadlessState {
@@ -60,6 +64,10 @@ impl HeadlessState {
                 crate::FALLBACK_WORK_AREA.1,
             )),
             surface_ready: true,
+            embedded_wake: None,
+            embedded_wake_active: false,
+            #[cfg(target_os = "linux")]
+            event_fd_override: None,
         }
     }
 }

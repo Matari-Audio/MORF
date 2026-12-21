@@ -58,15 +58,15 @@ pub use floating::{
     PluginWindows, UserIntent, WindowCaps, WindowId, WindowRefused, WindowRequest,
     clamp_size_to_bounds, resolve_placement,
 };
-#[cfg(target_os = "linux")]
-pub use native_window::probe_linux_display_libs;
 pub use native_window::{
-    MainThreadError, MainThreadPump, MainThreadStep, MainThreadWaker, NamedMutexGuard, NativeEvent,
-    NativeImeEvent, NativeInputEvent, NativeInputQueue, NativeKey, NativeMods, NativeWindow,
-    ParentWindow, RawSurfaceHandle, WakeHandle, WindowError, WindowOpenOptions,
-    acquire_named_mutex, dispatch_on_main_thread, dock_outputs, is_macos_main_thread,
-    run_on_main_thread,
+    EmbeddedWakeOutcome, MainThreadError, MainThreadPump, MainThreadStep, MainThreadWaker,
+    NamedMutexGuard, NativeEvent, NativeImeEvent, NativeInputEvent, NativeInputQueue, NativeKey,
+    NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle, WaitWake, WakeHandle, WindowError,
+    WindowOpenOptions, acquire_named_mutex, dispatch_on_main_thread, dock_outputs,
+    is_macos_main_thread, run_on_main_thread,
 };
+#[cfg(target_os = "linux")]
+pub use native_window::{EventFdMux, probe_linux_display_libs};
 pub use shell::{DockEdge, DockOptions};
 
 use std::collections::VecDeque;

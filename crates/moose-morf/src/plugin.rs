@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -13,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use moose_core::editor::{Editor, PluginContext, RawWindowHandle, for_test_params};
 use moose_core::local_params::LocalParams;
-use moose_params::ParamInfo;
+use moose_core::prefs::Prefs;
+use moose_params::{
+    ParamFlags, ParamInfo, ParamRange, ParamUnit, ParamValueKind, Params as MooseParams,
+};
 use morf::{Ui, host::View};
 use morf_os::{
     Backdrop, DockOptions, MAX_PLUGIN_WINDOWS, NativeWindow, OpenedWindow, ParentWindow,
@@ -488,6 +492,9 @@ struct ChildWindow {
     backdrop: Backdrop,
     editor: Box<MorfEditor<DynView>>,
     last_size: (u32, u32),
+    embedded_wake_attached: bool,
+    #[cfg(target_os = "macos")]
+    main_waker_attached: bool,
 }
 
 /// Editor-thread owner of plugin-spawned floating windows (plain `T`, never `Send`).
@@ -601,6 +608,9 @@ impl PluginWindowManager {
             backdrop: granted,
             editor: Box::new(editor),
             last_size: (lw, lh),
+            embedded_wake_attached: false,
+            #[cfg(target_os = "macos")]
+            main_waker_attached: false,
         });
         Ok(OpenedWindow {
             id,
@@ -642,6 +652,55 @@ impl PluginWindowManager {
         for w in &self.windows {
             if let Some(fd) = w.editor.window().event_fd() {
                 out.push(fd);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn collect_fd_entries(&self, out: &mut Vec<(u64, i32)>) {
+        for w in &self.windows {
+            if let Some(fd) = w.editor.window().event_fd() {
+                out.push((u64::from(w.id.get()), fd));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn attach_main_thread_waker(&mut self, waker: &morf_os::MainThreadWaker) {
+        for w in &mut self.windows {
+            if !w.main_waker_attached {
+                w.editor
+                    .window_mut()
+                    .set_main_thread_waker(Some(waker.clone()));
+                w.main_waker_attached = true;
+            }
+        }
+    }
+
+    pub(crate) fn sync_embedded_wake(
+        &mut self,
+        mut make_cb: impl FnMut() -> Arc<dyn Fn() -> morf_os::EmbeddedWakeOutcome + Send + Sync>,
+        active: bool,
+    ) {
+        for w in &mut self.windows {
+            if !w.embedded_wake_attached {
+                w.editor
+                    .window_mut()
+                    .set_embedded_wake_callback(Some(make_cb()));
+                w.embedded_wake_attached = true;
+            }
+            w.editor.window_mut().set_embedded_wake_active(active);
+        }
+    }
+
+    pub(crate) fn detach_embedded_wake(&mut self) {
+        for w in &mut self.windows {
+            w.editor.window_mut().set_embedded_wake_callback(None);
+            w.editor.window_mut().set_main_thread_waker(None);
+            w.embedded_wake_attached = false;
+            #[cfg(target_os = "macos")]
+            {
+                w.main_waker_attached = false;
             }
         }
     }
@@ -1155,21 +1214,57 @@ pub(crate) fn build_editor_state_full(
 }
 
 struct EmbeddedEditor {
+    slot_key: u64,
+    alive: Arc<AtomicBool>,
     ed: Box<MorfEditor<DynView>>,
     mgr: PluginWindowManager,
     win_handle: EditorWindows,
     last: Instant,
     on_native_close: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(target_os = "linux")]
+    fd_mux: Option<morf_os::EventFdMux>,
+    #[cfg(target_os = "macos")]
+    mac_child_pump: Option<morf_os::MainThreadPump>,
+}
+
+fn pump_embedded_slot_by_key(
+    key: u64,
+    alive: &AtomicBool,
+    mailbox: &Arc<EditorMailbox>,
+) -> morf_os::EmbeddedWakeOutcome {
+    if !alive.load(Ordering::Acquire) {
+        return morf_os::EmbeddedWakeOutcome::Idle;
+    }
+    let Some(mut host) = edit_table(|t| t.windows.remove(&key)).flatten() else {
+        return if alive.load(Ordering::Acquire) {
+            morf_os::EmbeddedWakeOutcome::Reentrant
+        } else {
+            morf_os::EmbeddedWakeOutcome::Idle
+        };
+    };
+    let active = host.pump(mailbox);
+    if !alive.load(Ordering::Acquire) {
+        host.close_all(mailbox);
+        return morf_os::EmbeddedWakeOutcome::Idle;
+    }
+    let _ = edit_table(|t| {
+        t.windows.insert(key, host);
+    });
+    if active {
+        morf_os::EmbeddedWakeOutcome::Active
+    } else {
+        morf_os::EmbeddedWakeOutcome::Idle
+    }
 }
 
 impl EmbeddedEditor {
-    fn pump(&mut self, mailbox: &EditorMailbox) {
+    fn pump(&mut self, mailbox: &Arc<EditorMailbox>) -> bool {
         mailbox.apply_to(&mut self.ed, &mut self.mgr);
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f64();
         self.last = now;
         let ticked = self.ed.tick(dt).unwrap_or(false);
-        let _ = step_windows(
+        let child_active = step_windows(
             &mut self.ed,
             &mut self.mgr,
             &self.win_handle,
@@ -1180,16 +1275,105 @@ impl EmbeddedEditor {
         if ticked {
             let _ = self.ed.take_user_intent();
         }
+        let active = child_active
+            || self.ed.resize_owed()
+            || self.ed.driver().ui().is_animating()
+            || self.ed.driver().wants_frame();
+        self.sync_child_wake(mailbox, active);
         if self.ed.close_requested()
             && let Some(cb) = self.on_native_close.take()
         {
             cb();
         }
+        active
     }
+
+    fn sync_child_wake(&mut self, mailbox: &Arc<EditorMailbox>, active: bool) {
+        #[cfg(target_os = "linux")]
+        if let Some(mux) = &mut self.fd_mux {
+            let mut entries = Vec::with_capacity(self.mgr.count());
+            self.mgr.collect_fd_entries(&mut entries);
+            mux.sync_children(&entries);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if self.mgr.count() > 0 {
+                if !self
+                    .mac_child_pump
+                    .as_ref()
+                    .is_some_and(morf_os::MainThreadPump::is_active)
+                    && morf_os::MainThreadPump::is_supported()
+                {
+                    let key = self.slot_key;
+                    let alive = Arc::clone(&self.alive);
+                    let mb = Arc::clone(mailbox);
+                    self.mac_child_pump = morf_os::MainThreadPump::spawn(
+                        |_waker| (),
+                        move |()| {
+                            if !alive.load(Ordering::Acquire) {
+                                return morf_os::MainThreadStep::Close;
+                            }
+                            match pump_embedded_slot_by_key(key, &alive, &mb) {
+                                morf_os::EmbeddedWakeOutcome::Active => {
+                                    morf_os::MainThreadStep::After(Duration::from_millis(16))
+                                }
+                                morf_os::EmbeddedWakeOutcome::Idle => {
+                                    if mb.plugin_window_count.load(Ordering::Acquire) == 0 {
+                                        morf_os::MainThreadStep::Close
+                                    } else {
+                                        morf_os::MainThreadStep::Idle
+                                    }
+                                }
+                                morf_os::EmbeddedWakeOutcome::Reentrant => {
+                                    morf_os::MainThreadStep::Idle
+                                }
+                            }
+                        },
+                    )
+                    .ok();
+                }
+                if let Some(pump) = &self.mac_child_pump {
+                    let waker = pump.waker();
+                    self.mgr.attach_main_thread_waker(&waker);
+                    if active {
+                        pump.set_next_fire(Some(Duration::from_millis(16)));
+                    }
+                }
+            } else {
+                self.mac_child_pump = None;
+            }
+        }
+
+        if self.mgr.count() > 0 {
+            let key = self.slot_key;
+            let alive = Arc::clone(&self.alive);
+            let mb = Arc::clone(mailbox);
+            self.mgr.sync_embedded_wake(
+                move || {
+                    let alive = Arc::clone(&alive);
+                    let mb = Arc::clone(&mb);
+                    Arc::new(move || pump_embedded_slot_by_key(key, &alive, &mb))
+                },
+                active,
+            );
+        }
+    }
+
     fn final_size(&self) -> (u32, u32) {
         self.ed.clamp_logical_size(self.ed.logical_size())
     }
     fn close_all(&mut self, mailbox: &EditorMailbox) {
+        self.alive.store(false, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        if let Some(mux) = &mut self.fd_mux {
+            mux.sync_children(&[]);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_child_pump = None;
+        }
+        self.mgr.detach_embedded_wake();
         self.mgr.close_all();
         mailbox.plugin_window_count.store(0, Ordering::Release);
     }
@@ -1232,6 +1416,7 @@ fn edit_table<R>(f: impl FnOnce(&mut OwnerTable) -> R) -> Option<R> {
 
 struct EmbeddedSlot {
     key: u64,
+    alive: Arc<AtomicBool>,
     /// The host polls it via `Editor::event_fd`, which exists on unix only.
     #[cfg_attr(not(unix), allow(dead_code))]
     fd: Option<i32>,
@@ -1241,12 +1426,25 @@ struct EmbeddedSlot {
 }
 
 impl EmbeddedSlot {
-    fn adopt(host: EmbeddedEditor, mailbox: Arc<EditorMailbox>) -> Self {
-        let (key, fd, owner) = (
-            NEXT_EMBEDDED_KEY.fetch_add(1, Ordering::Relaxed),
-            host.ed.window().event_fd(),
-            std::thread::current().id(),
-        );
+    fn adopt(mut host: EmbeddedEditor, mailbox: Arc<EditorMailbox>) -> Self {
+        let key = NEXT_EMBEDDED_KEY.fetch_add(1, Ordering::Relaxed);
+        let owner = std::thread::current().id();
+        host.slot_key = key;
+        let alive = Arc::clone(&host.alive);
+        #[cfg(target_os = "linux")]
+        let fd = match host.ed.window().event_fd() {
+            Some(raw) => match morf_os::EventFdMux::new(Some(raw)) {
+                Some(mux) => {
+                    let mux_fd = mux.raw_fd();
+                    host.fd_mux = Some(mux);
+                    Some(mux_fd)
+                }
+                None => Some(raw),
+            },
+            None => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fd = host.ed.window().event_fd();
         let retired = edit_table(|t| {
             t.windows.insert(key, host);
             Arc::clone(&t.retired)
@@ -1254,6 +1452,7 @@ impl EmbeddedSlot {
         .unwrap_or_default();
         Self {
             key,
+            alive,
             fd,
             owner,
             retired,
@@ -1272,6 +1471,7 @@ impl EmbeddedSlot {
 
 impl Drop for EmbeddedSlot {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         if std::thread::current().id() == self.owner {
             if let Some(Some(mut h)) = edit_table(|t| t.windows.remove(&self.key)) {
                 h.close_all(&self.mailbox);
@@ -1401,6 +1601,168 @@ impl ActiveEditor {
     }
 }
 
+const EDITOR_SIZE_WIDTH_ID: u32 = 0;
+const EDITOR_SIZE_HEIGHT_ID: u32 = 1;
+const MAX_PERSISTED_LOGICAL_PX: u32 = 16_384;
+
+#[derive(Default)]
+struct EditorSizePrefs {
+    width: AtomicU32,
+    height: AtomicU32,
+}
+
+impl EditorSizePrefs {
+    fn sanitize_px(value: f64) -> u32 {
+        if !value.is_finite() || value <= 0.0 {
+            0
+        } else {
+            value
+                .round()
+                .clamp(1.0, f64::from(MAX_PERSISTED_LOGICAL_PX)) as u32
+        }
+    }
+
+    fn size(&self) -> Option<(u32, u32)> {
+        let w = self.width.load(Ordering::Acquire);
+        let h = self.height.load(Ordering::Acquire);
+        (w > 0 && h > 0).then_some((w, h))
+    }
+
+    fn info(id: u32, name: &'static str) -> ParamInfo {
+        ParamInfo {
+            id,
+            name,
+            short_name: name,
+            group: "",
+            range: ParamRange::Linear {
+                min: 0.0,
+                max: f64::from(MAX_PERSISTED_LOGICAL_PX),
+            },
+            default_plain: 0.0,
+            flags: ParamFlags::empty(),
+            unit: ParamUnit::None,
+            kind: ParamValueKind::Int,
+            midi_map: None,
+            midi_channel: None,
+        }
+    }
+}
+
+impl moose_params::__private::Sealed for EditorSizePrefs {}
+
+impl MooseParams for EditorSizePrefs {
+    fn param_infos(&self) -> Vec<ParamInfo> {
+        vec![
+            Self::info(EDITOR_SIZE_WIDTH_ID, "editor_width"),
+            Self::info(EDITOR_SIZE_HEIGHT_ID, "editor_height"),
+        ]
+    }
+
+    fn param_string_ids(&self) -> Vec<(u32, String)> {
+        vec![
+            (EDITOR_SIZE_WIDTH_ID, "editor_width".to_owned()),
+            (EDITOR_SIZE_HEIGHT_ID, "editor_height".to_owned()),
+        ]
+    }
+
+    fn count(&self) -> usize {
+        2
+    }
+
+    fn get_normalized(&self, id: u32) -> Option<f64> {
+        Some(self.get_plain(id)? / f64::from(MAX_PERSISTED_LOGICAL_PX))
+    }
+
+    fn set_normalized(&self, id: u32, value: f64) {
+        self.set_plain(id, value * f64::from(MAX_PERSISTED_LOGICAL_PX));
+    }
+
+    fn get_plain(&self, id: u32) -> Option<f64> {
+        match id {
+            EDITOR_SIZE_WIDTH_ID => Some(f64::from(self.width.load(Ordering::Acquire))),
+            EDITOR_SIZE_HEIGHT_ID => Some(f64::from(self.height.load(Ordering::Acquire))),
+            _ => None,
+        }
+    }
+
+    fn set_plain(&self, id: u32, value: f64) {
+        let px = Self::sanitize_px(value);
+        match id {
+            EDITOR_SIZE_WIDTH_ID => self.width.store(px, Ordering::Release),
+            EDITOR_SIZE_HEIGHT_ID => self.height.store(px, Ordering::Release),
+            _ => {}
+        }
+    }
+
+    fn format_value(&self, id: u32, value: f64) -> Option<String> {
+        matches!(id, EDITOR_SIZE_WIDTH_ID | EDITOR_SIZE_HEIGHT_ID)
+            .then(|| format!("{}", Self::sanitize_px(value)))
+    }
+
+    fn parse_value(&self, id: u32, text: &str) -> Option<f64> {
+        matches!(id, EDITOR_SIZE_WIDTH_ID | EDITOR_SIZE_HEIGHT_ID)
+            .then(|| text.trim().parse::<f64>().ok())
+            .flatten()
+            .filter(|v| v.is_finite())
+            .map(|v| f64::from(Self::sanitize_px(v)))
+    }
+
+    fn snap_smoothers(&self) {}
+    fn set_sample_rate(&self, _sample_rate: f64) {}
+    fn serialize_persist(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn collect_values(&self) -> (Vec<u32>, Vec<f64>) {
+        (
+            vec![EDITOR_SIZE_WIDTH_ID, EDITOR_SIZE_HEIGHT_ID],
+            vec![
+                f64::from(self.width.load(Ordering::Acquire)),
+                f64::from(self.height.load(Ordering::Acquire)),
+            ],
+        )
+    }
+
+    fn restore_values(&self, entries: &[(u32, f64)]) {
+        for &(id, value) in entries {
+            self.set_plain(id, value);
+        }
+    }
+}
+
+struct PersistedEditorSize {
+    prefs: Prefs<EditorSizePrefs>,
+}
+
+impl PersistedEditorSize {
+    fn open(vendor: &str, plugin: &str) -> Option<Self> {
+        let prefs = Prefs::<EditorSizePrefs>::open(vendor, plugin).ok()?;
+        Some(Self { prefs })
+    }
+
+    fn at(path: PathBuf) -> Option<Self> {
+        let prefs = Prefs::<EditorSizePrefs>::at(path).ok()?;
+        Some(Self { prefs })
+    }
+
+    fn loaded_size(&self) -> Option<(u32, u32)> {
+        self.prefs.store().params().size()
+    }
+
+    fn save_size(&self, size: (u32, u32)) {
+        if size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        self.prefs
+            .store()
+            .set_plain(EDITOR_SIZE_WIDTH_ID, f64::from(size.0));
+        self.prefs
+            .store()
+            .set_plain(EDITOR_SIZE_HEIGHT_ID, f64::from(size.1));
+        let _ = self.prefs.save();
+    }
+}
+
 /// A complete resizable moose [`Editor`]: host-thread driven (`Embedded`) on macOS AppKit,
 /// embedded Win32 child HWNDs, and embedded Wayland, and threaded (8 MiB stack, 0 Hz sleep) on
 /// Linux X11, floating Wayland, and headless tests.
@@ -1408,6 +1770,8 @@ pub struct PluginEditor {
     title: &'static str,
     base_size: (u32, u32),
     size: (u32, u32),
+    explicit_initial_size: bool,
+    persisted_size: Option<PersistedEditorSize>,
     min: (u32, u32),
     max: Option<(u32, u32)>,
     aspect_ratio: Option<(u32, u32)>,
@@ -1474,6 +1838,8 @@ impl PluginEditor {
             title,
             base_size: size,
             size,
+            explicit_initial_size: false,
+            persisted_size: None,
             min,
             max: None,
             aspect_ratio: None,
@@ -1540,23 +1906,71 @@ impl PluginEditor {
         self.resize_policy = Some(bounds.policy);
         self.host_bounds = Some(bounds);
         self.bounds_handle.set_base_min_size(min);
+        if !self.explicit_initial_size
+            && let Some((pw, ph)) = self
+                .persisted_size
+                .as_ref()
+                .and_then(PersistedEditorSize::loaded_size)
+        {
+            let (cw, ch) = self.clamp_initial_logical_size(pw, ph);
+            let _ = Editor::set_size(&mut self, cw, ch);
+        }
         self
+    }
+
+    fn clamp_initial_logical_size(&self, w: u32, h: u32) -> (u32, u32) {
+        if let Some(bounds) = self.host_bounds {
+            bounds.clamp_size(w as f32, h as f32)
+        } else {
+            self.fit_size((w, h))
+        }
     }
 
     /// Applies a persisted initial logical `(width, height)` before the editor opens, ignoring
     /// zero dimensions and clamping via [`morf::HostBounds`] when present (or `[min, max]`
     /// otherwise).
+    ///
+    /// Explicit non-zero sizes take precedence over [`Self::with_persisted_size`] defaults so
+    /// DAW project-saved window dimensions are respected while still saving on close.
     #[must_use]
     pub fn with_initial_size(mut self, w: u32, h: u32) -> Self {
         if w == 0 || h == 0 {
             return self;
         }
-        let (cw, ch) = if let Some(bounds) = self.host_bounds {
-            bounds.clamp_size(w as f32, h as f32)
-        } else {
-            self.fit_size((w, h))
-        };
+        self.explicit_initial_size = true;
+        let (cw, ch) = self.clamp_initial_logical_size(w, h);
         let _ = Editor::set_size(&mut self, cw, ch);
+        self
+    }
+
+    /// Enables per-user default window-size persistence in
+    /// `<user_config_dir>/<vendor>/<plugin>/prefs.txt` via [`moose_core::prefs::Prefs`].
+    ///
+    /// Restores `editor_width` / `editor_height` (clamped through [`morf::HostBounds`] /
+    /// [`clamp_size_to_bounds`]) whenever no explicit non-zero [`Self::with_initial_size`] was
+    /// provided, and persists the final clamped logical size **once on close** (chaining any
+    /// [`Self::on_close_size`] hook).
+    #[must_use]
+    pub fn with_persisted_size(self, vendor: &'static str, plugin: &'static str) -> Self {
+        self.attach_persisted_size(PersistedEditorSize::open(vendor, plugin))
+    }
+
+    /// Like [`Self::with_persisted_size`], backed by an explicit preferences file `path`.
+    #[must_use]
+    pub fn with_persisted_size_at(self, path: impl Into<PathBuf>) -> Self {
+        self.attach_persisted_size(PersistedEditorSize::at(path.into()))
+    }
+
+    fn attach_persisted_size(mut self, persisted: Option<PersistedEditorSize>) -> Self {
+        if !self.explicit_initial_size
+            && let Some((w, h)) = persisted
+                .as_ref()
+                .and_then(PersistedEditorSize::loaded_size)
+        {
+            let (cw, ch) = self.clamp_initial_logical_size(w, h);
+            let _ = Editor::set_size(&mut self, cw, ch);
+        }
+        self.persisted_size = persisted;
         self
     }
 
@@ -1632,6 +2046,8 @@ impl PluginEditor {
             title: spec.title,
             base_size: spec.size,
             size: init_sz,
+            explicit_initial_size: false,
+            persisted_size: None,
             min: init_min,
             max: if is_docked { None } else { spec.max },
             aspect_ratio: if is_docked { None } else { spec.aspect_ratio },
@@ -1773,7 +2189,6 @@ impl WakeSlot {
 }
 
 impl PluginEditor {
-
     /// Called once when an open editor closes, with the final clamped logical `(width, height)`.
     /// Never called per frame or per intermediate host resize.
     #[must_use]
@@ -1802,10 +2217,7 @@ impl PluginEditor {
     /// Synchronizes [`EditorBoundsHandle::set_user_scale_override`] immediately, on open, on
     /// [`Editor::state_changed`], and before headless screenshots.
     #[must_use]
-    pub fn with_scale_sync(
-        mut self,
-        f: impl Fn() -> Option<f32> + Send + Sync + 'static,
-    ) -> Self {
+    pub fn with_scale_sync(mut self, f: impl Fn() -> Option<f32> + Send + Sync + 'static) -> Self {
         self.bounds_handle.set_user_scale_override(f());
         self.scale_sync = Some(Arc::new(f));
         self
@@ -1877,6 +2289,10 @@ impl PluginEditor {
         {
             *b = b.with_max(max);
         }
+        if self.persisted_size.is_some() {
+            let (cw, ch) = self.clamp_initial_logical_size(self.size.0, self.size.1);
+            let _ = Editor::set_size(&mut self, cw, ch);
+        }
         self
     }
 
@@ -1886,6 +2302,10 @@ impl PluginEditor {
         self.aspect_ratio = (width > 0 && height > 0).then_some((width, height));
         if let Some(b) = &mut self.host_bounds {
             *b = b.with_aspect_ratio(width, height);
+        }
+        if self.persisted_size.is_some() {
+            let (cw, ch) = self.clamp_initial_logical_size(self.size.0, self.size.1);
+            let _ = Editor::set_size(&mut self, cw, ch);
         }
         self
     }
@@ -2260,11 +2680,17 @@ impl PluginEditor {
         mailbox.publish_live(&ed, 0);
         let slot = EmbeddedSlot::adopt(
             EmbeddedEditor {
+                slot_key: 0,
+                alive: Arc::new(AtomicBool::new(true)),
                 ed,
                 mgr,
                 win_handle,
                 last: Instant::now(),
                 on_native_close,
+                #[cfg(target_os = "linux")]
+                fd_mux: None,
+                #[cfg(target_os = "macos")]
+                mac_child_pump: None,
             },
             mailbox,
         );
@@ -2858,6 +3284,9 @@ impl Editor for PluginEditor {
         };
         let final_size = self.fit_size(final_size);
         self.size = final_size;
+        if let Some(prefs) = &self.persisted_size {
+            prefs.save_size(final_size);
+        }
         if let Some(hook) = &self.on_close_size {
             hook(final_size);
         }
@@ -3872,5 +4301,480 @@ mod child_window_tests {
             assert_eq!(editor.size(), (480, 300));
             editor.close();
         }
+    }
+
+    fn empty_test_ctx() -> PluginContext {
+        moose_core::editor::for_test_params(Arc::new(moose_params::DynamicParams::<0>::new()))
+    }
+
+    fn test_popup_request(title: &str) -> WindowRequest {
+        WindowRequest {
+            title: title.to_owned(),
+            size: (320, 200),
+            min_size: (160, 100),
+            resizable: true,
+            backdrop: Backdrop::Opaque,
+            placement: Placement::Centered,
+            focus: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_linux_event_fd_mux_wakes_on_child_fd_and_cleans_up_on_close() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+
+        let (mut primary_rx, mut primary_tx) = std::io::pipe().expect("primary pipe");
+        let (mut child_rx, mut child_tx) = std::io::pipe().expect("child pipe");
+        let child_fd = child_rx.as_raw_fd();
+
+        struct PopupHostView {
+            wins: EditorWindows,
+            did_open: bool,
+        }
+        impl View for PopupHostView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                if !self.did_open {
+                    self.did_open = true;
+                    let req = test_popup_request("Popup");
+                    let _ = self
+                        .wins
+                        .queue_open(req, UserIntent::from_input(1, 1), StaticView);
+                }
+                block(640.0, 400.0)
+            }
+        }
+        struct StaticView;
+        impl View for StaticView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(320.0, 200.0)
+            }
+        }
+
+        let mut win =
+            NativeWindow::open(ParentWindow::Headless, 640, 400, "mux-host").expect("open");
+        win.set_window_caps(WindowCaps {
+            windows: true,
+            transient: true,
+            positioning: true,
+            backdrop: Backdrop::Opaque,
+        });
+        win.set_headless_event_fd(Some(primary_rx.as_raw_fd()));
+
+        let mut editor =
+            PluginEditor::new_with_windows("MuxHost", (640, 400), (320, 200), move |_ctx, wins| {
+                PopupHostView {
+                    wins,
+                    did_open: false,
+                }
+            });
+        editor.open_embedded_window(Ok(win), empty_test_ctx());
+
+        let mux_fd = editor
+            .event_fd()
+            .expect("embedded Linux window with event_fd must expose mux fd");
+        assert_ne!(
+            mux_fd,
+            primary_rx.as_raw_fd(),
+            "event_fd must expose the stable epoll mux rather than raw primary fd"
+        );
+
+        // First pump flushes the View's pending child-open op.
+        editor.on_fd();
+        let child_id = if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            slot.with(|h| {
+                h.mgr
+                    .windows
+                    .first()
+                    .map(|w| w.id)
+                    .expect("popup must be opened")
+            })
+            .expect("slot live")
+        } else {
+            panic!("expected embedded editor");
+        };
+
+        // Attach the child pipe fd and pump once so EventFdMux registers the child fd.
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            slot.with(|h| {
+                h.mgr
+                    .window_mut(child_id)
+                    .expect("child window")
+                    .set_headless_event_fd(Some(child_fd));
+                h.pump(&slot.mailbox);
+                let mux = h.fd_mux.as_ref().expect("fd_mux");
+                assert_eq!(mux.child_count(), 1, "mux must track open child fd");
+                assert!(
+                    !mux.is_ready(),
+                    "idle mux must not be ready before child event"
+                );
+            });
+        }
+
+        // Write to child pipe (primary stays completely silent) -> host-polled mux fd must wake!
+        child_tx.write_all(&[1]).expect("write child pipe");
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            slot.with(|h| {
+                let mux = h.fd_mux.as_ref().expect("fd_mux");
+                assert!(
+                    mux.is_ready(),
+                    "child window fd activity must wake host-polled embedded event_fd"
+                );
+            });
+        }
+        let mut drain = [0u8; 4];
+        let _ = child_rx.read(&mut drain);
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            slot.with(|h| {
+                let mux = h.fd_mux.as_ref().expect("fd_mux");
+                assert!(
+                    !mux.is_ready(),
+                    "drained child fd must return embedded mux to 0 Hz idle"
+                );
+                // Close child window and re-pump so mux deregisters the child fd.
+                h.mgr.close(child_id);
+                h.pump(&slot.mailbox);
+                assert_eq!(
+                    h.fd_mux.as_ref().expect("fd_mux").child_count(),
+                    0,
+                    "closed child fd must be deregistered from mux"
+                );
+            });
+        }
+
+        // Closed child fd no longer wakes mux, while primary fd still wakes mux.
+        child_tx.write_all(&[1]).expect("write detached child pipe");
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            slot.with(|h| {
+                assert!(
+                    !h.fd_mux.as_ref().expect("fd_mux").is_ready(),
+                    "closed child fd must not wake mux"
+                );
+            });
+        }
+        primary_tx.write_all(&[1]).expect("write primary pipe");
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            slot.with(|h| {
+                assert!(
+                    h.fd_mux.as_ref().expect("fd_mux").is_ready(),
+                    "primary fd must continue waking mux after child closes"
+                );
+            });
+        }
+        let _ = primary_rx.read(&mut drain);
+        editor.close();
+    }
+
+    #[test]
+    fn embedded_child_wake_callback_pumps_popup_when_host_timer_paused() {
+        let child_ticks = Arc::new(AtomicUsize::new(0));
+        let child_ticks_for_view = Arc::clone(&child_ticks);
+
+        struct ChildView {
+            ticks: Arc<AtomicUsize>,
+        }
+        impl View for ChildView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                self.ticks.fetch_add(1, Ordering::AcqRel);
+                block(320.0, 200.0)
+            }
+        }
+        struct HostView {
+            wins: EditorWindows,
+            child_ticks: Arc<AtomicUsize>,
+            did_open: bool,
+        }
+        impl View for HostView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                if !self.did_open {
+                    self.did_open = true;
+                    let ticks = Arc::clone(&self.child_ticks);
+                    let req = test_popup_request("Popup");
+                    let _ = self.wins.queue_open(
+                        req,
+                        UserIntent::from_input(1, 1),
+                        ChildView { ticks },
+                    );
+                }
+                block(640.0, 400.0)
+            }
+        }
+
+        let mut win =
+            NativeWindow::open(ParentWindow::Headless, 640, 400, "wake-host").expect("open");
+        win.set_window_caps(WindowCaps {
+            windows: true,
+            transient: true,
+            positioning: true,
+            backdrop: Backdrop::Opaque,
+        });
+        let mut editor = PluginEditor::new_with_windows(
+            "WakeHost",
+            (640, 400),
+            (320, 200),
+            move |_ctx, wins| HostView {
+                wins,
+                child_ticks: Arc::clone(&child_ticks_for_view),
+                did_open: false,
+            },
+        );
+        editor.open_embedded_window(Ok(win), empty_test_ctx());
+        // One initial host pump opens the popup and attaches its embedded wake callback.
+        editor.on_timer();
+        let (slot_key, slot_alive, slot_mb) = match &editor.active {
+            Some(ActiveEditor::Embedded(slot)) => {
+                let child_id = slot
+                    .with(|h| h.mgr.windows.first().map(|w| w.id).expect("popup open"))
+                    .expect("slot live");
+                // Verify re-entrant wake during an active `slot.with` returns Reentrant safely.
+                let reentrant = slot.with(|h| {
+                    let child = h.mgr.window_mut(child_id).expect("child");
+                    assert_eq!(
+                        child.headless_embedded_wake_active(),
+                        Some(false),
+                        "settled popup must leave embedded wake timer disarmed (0 Hz idle)"
+                    );
+                    child.trigger_headless_embedded_wake()
+                });
+                assert_eq!(
+                    reentrant,
+                    Some(Some(morf_os::EmbeddedWakeOutcome::Reentrant)),
+                    "re-entrant wake while host slot is pumping must report Reentrant"
+                );
+                // Now queue a CloseRequested event directly onto the child popup (simulating the
+                // user clicking the popup's close button while REAPER has paused `on_timer`).
+                slot.with(|h| {
+                    h.mgr
+                        .window_mut(child_id)
+                        .expect("child")
+                        .push_event(morf_os::NativeEvent::CloseRequested);
+                });
+                (slot.key, Arc::clone(&slot.alive), Arc::clone(&slot.mailbox))
+            }
+            _ => panic!("expected embedded active editor"),
+        };
+
+        // Fire the embedded wake callback directly WITHOUT calling `editor.on_timer()`.
+        let outcome = pump_embedded_slot_by_key(slot_key, &slot_alive, &slot_mb);
+        assert_eq!(
+            outcome,
+            morf_os::EmbeddedWakeOutcome::Idle,
+            "after popup closes cleanly, wake outcome must settle to Idle"
+        );
+        assert!(
+            child_ticks.load(Ordering::Acquire) >= 1,
+            "child view must have rendered"
+        );
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            let count = slot.with(|h| h.mgr.count()).expect("slot live");
+            assert_eq!(
+                count, 0,
+                "embedded wake callback must process popup CloseRequested even when host on_timer is paused"
+            );
+        }
+        editor.close();
+    }
+
+    fn unique_temp_prefs_path(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "moose-morf-size-persist-{tag}-{}-{n}.txt",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn persisted_size_round_trips_once_on_close_and_chains_on_close_size() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(800.0, 500.0)
+            }
+        }
+
+        let path = unique_temp_prefs_path("roundtrip");
+        let _ = std::fs::remove_file(&path);
+        let bounds = morf::HostBounds::new((640, 400), (800, 500)).with_max((1400, 900));
+        let hook_sizes: Arc<Mutex<Vec<(u32, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_ref = Arc::clone(&hook_sizes);
+
+        let mut editor = PluginEditor::from_bounds("PersistTest", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path)
+            .on_close_size(move |sz| lock_unpoison(&hook_ref).push(sz));
+        assert_eq!(
+            editor.size(),
+            (800, 500),
+            "missing prefs file must keep default HostBounds size"
+        );
+
+        let win = NativeWindow::open(ParentWindow::Headless, 800, 500, "persist").expect("open");
+        editor.open_embedded_window(Ok(win), empty_test_ctx());
+        assert!(editor.set_size(1024, 640));
+        editor.on_timer();
+        assert!(
+            !path.exists(),
+            "intermediate resizes while open must NOT write prefs.txt per pixel"
+        );
+
+        editor.close();
+        assert!(
+            path.exists(),
+            "closing an open editor must persist final clamped logical size once"
+        );
+        assert_eq!(
+            *lock_unpoison(&hook_sizes),
+            vec![(1024, 640)],
+            "on_close_size hook must still fire alongside with_persisted_size"
+        );
+
+        // Fresh editor instance restores the persisted size automatically before open().
+        let reopened = PluginEditor::from_bounds("PersistTest", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        assert_eq!(
+            reopened.size(),
+            (1024, 640),
+            "new editor instance must restore persisted logical size"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn persisted_size_clamps_poisoned_values_preserves_foreign_keys_and_handles_corrupt_files() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(800.0, 500.0)
+            }
+        }
+
+        let path = unique_temp_prefs_path("poisoned");
+        std::fs::write(
+            &path,
+            "custom_user_pref = 42\neditor_width = 4096\neditor_height = 3551\n",
+        )
+        .expect("write poisoned prefs");
+
+        let bounds = morf::HostBounds::new((640, 400), (800, 500)).with_max((1280, 800));
+        let mut editor = PluginEditor::from_bounds("PoisonTest", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        let restored = editor.size();
+        assert!(
+            restored.0 >= 640 && restored.0 <= 1280 && restored.1 >= 400 && restored.1 <= 800,
+            "poisoned 4096x3551 prefs must be clamped into [min, max], got {restored:?}"
+        );
+
+        // Saving on close must preserve unrelated plugin keys in prefs.txt.
+        let win = NativeWindow::open(ParentWindow::Headless, restored.0, restored.1, "poison")
+            .expect("open");
+        editor.open_embedded_window(Ok(win), empty_test_ctx());
+        editor.close();
+        let saved = std::fs::read_to_string(&path).expect("read saved prefs");
+        assert!(
+            saved.contains("custom_user_pref = 42"),
+            "Prefs merge must preserve plugin-owned keys in prefs.txt: {saved:?}"
+        );
+
+        // Corrupt / zero / negative prefs file falls back cleanly to default size.
+        std::fs::write(
+            &path,
+            "editor_width = 0\neditor_height = -120\nnot_even_valid_line\n",
+        )
+        .expect("write corrupt prefs");
+        let corrupt = PluginEditor::from_bounds("PoisonTest", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        assert_eq!(
+            corrupt.size(),
+            (800, 500),
+            "corrupt/zero prefs must fall back to default size"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn persisted_size_respects_explicit_initial_size_precedence_and_skips_unopened_close() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(800.0, 500.0)
+            }
+        }
+
+        let path = unique_temp_prefs_path("precedence");
+        std::fs::write(&path, "editor_width = 1000\neditor_height = 625\n").expect("write prefs");
+
+        let bounds = morf::HostBounds::new((640, 400), (800, 500)).with_max((1400, 900));
+
+        // Explicit non-zero with_initial_size before with_persisted_size wins.
+        let before = PluginEditor::from_bounds("Prec", bounds, |_| EmptyView)
+            .with_initial_size(900, 560)
+            .with_persisted_size_at(&path);
+        assert_eq!(before.size(), (900, 560));
+
+        // Explicit non-zero with_initial_size after with_persisted_size also wins.
+        let mut after = PluginEditor::from_bounds("Prec", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path)
+            .with_initial_size(900, 560);
+        assert_eq!(after.size(), (900, 560));
+
+        // Zero with_initial_size defers to persisted user preference.
+        let zero_init = PluginEditor::from_bounds("Prec", bounds, |_| EmptyView)
+            .with_initial_size(0, 0)
+            .with_persisted_size_at(&path);
+        assert_eq!(zero_init.size(), (1000, 625));
+
+        // Closing an editor that was never opened must NOT overwrite saved prefs with 900x560.
+        after.close();
+        let disk = std::fs::read_to_string(&path).expect("read prefs");
+        assert!(
+            disk.contains("editor_width = 1000") && disk.contains("editor_height = 625"),
+            "closing an unopened editor must not overwrite persisted prefs: {disk:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pump_embedded_slot_by_key_closes_host_on_reentrant_close_without_leaking() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(640.0, 400.0)
+            }
+        }
+
+        let win =
+            NativeWindow::open(ParentWindow::Headless, 640, 400, "reentrant-close").expect("open");
+        let mut editor = PluginEditor::new("ReentrantClose", (640, 400), (320, 200), |_| EmptyView);
+        editor.open_embedded_window(Ok(win), empty_test_ctx());
+
+        let (slot_key, slot_alive, slot_mb) = match &editor.active {
+            Some(ActiveEditor::Embedded(slot)) => {
+                let alive_for_close = Arc::clone(&slot.alive);
+                slot.with(|h| {
+                    // Simulate an on_native_close callback closing/retiring the slot re-entrantly
+                    // while `pump_embedded_slot_by_key` has `host` checked out of `EMBEDDED_TABLE`.
+                    h.on_native_close = Some(Arc::new(move || {
+                        alive_for_close.store(false, Ordering::Release);
+                    }));
+                    h.ed.window_mut()
+                        .push_event(morf_os::NativeEvent::CloseRequested);
+                });
+                (slot.key, Arc::clone(&slot.alive), Arc::clone(&slot.mailbox))
+            }
+            _ => panic!("expected embedded active editor"),
+        };
+
+        let outcome = pump_embedded_slot_by_key(slot_key, &slot_alive, &slot_mb);
+        assert_eq!(outcome, morf_os::EmbeddedWakeOutcome::Idle);
+        let still_in_table = edit_table(|t| t.windows.contains_key(&slot_key)).unwrap_or(false);
+        assert!(
+            !still_in_table,
+            "host retired re-entrantly during pump_embedded_slot_by_key must not be reinserted into EMBEDDED_TABLE"
+        );
+        editor.close();
     }
 }
