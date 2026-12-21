@@ -8,6 +8,7 @@ members = [
     "crates/morf-kit-controls",
     "crates/morf-kit-data",
     "crates/morf-kit-entry",
+    "crates/morf-kit-mod",
     "crates/morf-kit-overlay",
     "crates/morf-kit-presets",
     "crates/morf-kit-shell",
