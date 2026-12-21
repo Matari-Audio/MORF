@@ -5,6 +5,7 @@
 //! gestures; [`prim`] holds the building blocks the kit crates and design crates compose. Only kit
 //! crates use [`paint`].
 
+pub mod behavior;
 #[cfg(feature = "moose")]
 mod bind;
 pub mod dial;

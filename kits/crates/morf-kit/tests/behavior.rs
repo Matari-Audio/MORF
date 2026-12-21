@@ -1,0 +1,836 @@
+//! Gesture traces for every behaviour, fed as pure events. The oracles are the `Edit` contract
+//! (one close per `Begin`, exact restore) and geometry worked out from the inputs.
+
+use std::collections::BTreeSet;
+
+use morf::Id;
+use morf::prelude::{Button, DRAG_THRESHOLD, FINE_DRAG, Key, KeyPress, Mods, Rect, Vec2};
+use morf_kit::behavior::{
+    Behavior, BehaviorState, Dismiss, DismissCause, DragDrop, DragPoint, DragValue, Edit, Event,
+    Geometry, InlineEdit, Marquee, PanZoom, Point, Press, PressOut, Reorder, Span, View, Zone,
+    move_item,
+};
+
+const NONE: Mods = Mods {
+    shift: false,
+    ctrl: false,
+    alt: false,
+    meta: false,
+};
+const SHIFT: Mods = Mods {
+    shift: true,
+    ..NONE
+};
+const CTRL: Mods = Mods { ctrl: true, ..NONE };
+const ALT: Mods = Mods { alt: true, ..NONE };
+const ESC: Event<'static> = Event::key(Key::Escape);
+const G: Geometry = Geometry::new(Rect::new(10.0, 20.0, 200.0, 100.0));
+
+fn at(x: f32, y: f32) -> Vec2 {
+    Vec2::new(x, y)
+}
+fn down(p: Vec2) -> Event<'static> {
+    Event::press(p, Button::Primary, 1, NONE)
+}
+fn double(p: Vec2) -> Event<'static> {
+    Event::press(p, Button::Primary, 2, NONE)
+}
+fn to(p: Vec2) -> Event<'static> {
+    Event::Move { pos: p, mods: NONE }
+}
+fn up(p: Vec2) -> Event<'static> {
+    Event::Release {
+        pos: p,
+        button: Button::Primary,
+        over: true,
+        mods: NONE,
+    }
+}
+fn wheel(p: Vec2, dy: f32, mods: Mods) -> Event<'static> {
+    Event::Wheel {
+        pos: p,
+        delta: at(0.0, dy),
+        mods,
+    }
+}
+
+/// Feeds a whole trace and returns every output.
+fn trace<B: Behavior>(
+    s: &mut BehaviorState<B>,
+    b: &B,
+    v: &mut B::Value,
+    events: &[Event<'_>],
+) -> Vec<B::Out> {
+    events
+        .iter()
+        .flat_map(|e| s.feed(b, v, e, &G).out)
+        .collect()
+}
+
+/// One close per `Begin`, nothing outside a bracket, and each close names the `Begin`'s value.
+/// Returns whether a transaction is still open.
+fn balanced<T: PartialEq + std::fmt::Debug>(edits: &[Edit<T>]) -> bool {
+    let (mut open, mut live) = (None, None);
+    for e in edits {
+        match e {
+            Edit::Begin { before } => {
+                assert!(open.is_none(), "nested Begin in {edits:?}");
+                (open, live) = (Some(before), Some(before));
+            }
+            Edit::Preview { value } => {
+                assert!(open.is_some(), "stray Preview in {edits:?}");
+                live = Some(value);
+            }
+            Edit::Commit { before, after } => {
+                assert_eq!((open.take(), live), (Some(before), Some(after)));
+            }
+            Edit::Cancel { restore } => assert_eq!(open.take(), Some(restore)),
+        }
+    }
+    open.is_some()
+}
+
+#[test]
+fn escape_and_lost_capture_restore_the_exact_value_in_every_editing_behaviour() {
+    fn check<B: Behavior<Out = Edit<T>>, T: PartialEq + std::fmt::Debug>(
+        b: &B,
+        start: B::Value,
+        opening: &[Event<'_>],
+    ) where
+        B::Value: Clone + PartialEq + std::fmt::Debug,
+    {
+        for end in [ESC, Event::Lost] {
+            let (mut s, mut v) = (BehaviorState::<B>::default(), start.clone());
+            let mut out = trace(&mut s, b, &mut v, opening);
+            assert!(s.is_open() && balanced(&out), "gesture is open: {out:?}");
+            assert!(out.iter().any(|e| matches!(e, Edit::Preview { .. })));
+            let last = s.feed(b, &mut v, &end, &G);
+            assert!(last.consumed && matches!(last.out[..], [Edit::Cancel { .. }]));
+            out.extend(last.out);
+            assert!(!balanced(&out) && !s.is_open());
+            assert_eq!(v, start, "the model holds its old value exactly");
+            // The rest of the physical gesture lands on nothing.
+            let rest = trace(
+                &mut s,
+                b,
+                &mut v,
+                &[to(at(0.0, 0.0)), up(at(0.0, 0.0)), ESC],
+            );
+            assert!(rest.is_empty() && v == start);
+        }
+    }
+    let (a, b) = (at(50.0, 50.0), at(90.0, 80.0));
+    let drag = [down(a), to(b)];
+    // A value no slider position rounds back to.
+    check(&DragValue::vertical(), 0.1 + 0.2, &drag);
+    check(&DragValue::horizontal().steps(4), 0.123_456_789, &drag);
+    check(&DragValue::circular(), 0.3, &drag);
+    let unit = Span::UNIT;
+    check(
+        &DragPoint::new(unit, unit),
+        Point::new(0.3, 1.0 / 3.0),
+        &drag,
+    );
+    let zones = [Zone {
+        id: Id::of("z"),
+        rect: G.rect,
+    }];
+    check(&DragDrop::new(&7_u8, &zones), (), &drag);
+    let items = [
+        (1_u8, Rect::new(60.0, 60.0, 10.0, 10.0)),
+        (2, Rect::default()),
+    ];
+    check(&Marquee::new(&items), BTreeSet::from([2_u8, 9]), &drag);
+    let slots = [
+        Rect::new(10.0, 20.0, 60.0, 100.0),
+        Rect::new(70.0, 20.0, 30.0, 100.0),
+    ];
+    check(
+        &Reorder::horizontal(&slots),
+        (),
+        &[down(a), to(at(110.0, 50.0))],
+    );
+    let view = View::new(Span::new(0.2, 0.3), Span::new(0.4, 0.7));
+    let grab = Event::press(a, Button::Primary, 1, ALT);
+    check(&PanZoom::new(View::default()), view, &[grab, to(b)]);
+    let typed = [double(a), Event::Text("x")];
+    check(&InlineEdit::new(), "naïve".to_owned(), &typed);
+}
+
+#[test]
+fn drag_value_travel_fine_reset_steps_and_wheel() {
+    let b = DragValue::vertical().default(0.25);
+    let (mut s, mut v) = (BehaviorState::default(), 0.5);
+    let p = at(50.0, 70.0);
+    let px = 20.0;
+    let share = f64::from(px / G.rect.h);
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} is not {b}");
+
+    // Shift scales only the stretch moved under it, and neither edge of Shift jumps.
+    trace(&mut s, &b, &mut v, &[down(p), to(at(p.x, p.y - px))]);
+    near(v, 0.5 + share);
+    let held = v;
+    let still = Event::Move {
+        pos: at(p.x, p.y - px),
+        mods: SHIFT,
+    };
+    trace(&mut s, &b, &mut v, &[still]);
+    assert_eq!(v, held);
+    let fine = Event::Move {
+        pos: at(p.x, p.y - 2.0 * px),
+        mods: SHIFT,
+    };
+    trace(&mut s, &b, &mut v, &[fine]);
+    near(v, 0.5 + share + share * f64::from(FINE_DRAG));
+    let after_fine = v;
+    let out = trace(&mut s, &b, &mut v, &[up(p)]);
+    let commit = Edit::Commit {
+        before: 0.5,
+        after: after_fine,
+    };
+    assert_eq!(out, [commit]);
+    assert_eq!(out[0].committed(), Some((&0.5, &after_fine)));
+
+    // Double click and Alt-click reset as one whole edit, and the rest of the press is inert.
+    for reset in [double(p), Event::press(p, Button::Primary, 1, ALT)] {
+        v = 0.9;
+        let out = trace(&mut s, &b, &mut v, &[reset, to(at(p.x, 0.0)), up(p)]);
+        let whole = [
+            Edit::Begin { before: 0.9 },
+            Edit::Preview { value: 0.25 },
+            Edit::Commit {
+                before: 0.9,
+                after: 0.25,
+            },
+        ];
+        assert_eq!(out, whole);
+        assert_eq!(v, 0.25);
+    }
+
+    // A press that moves nothing closes with no undo step.
+    let out = trace(&mut s, &b, &mut v, &[down(p), up(p)]);
+    assert!(!balanced(&out) && out.iter().all(|e| e.committed().is_none()));
+
+    // Wheel up raises; Shift is finer by the same factor as a drag.
+    let (mut coarse, mut small) = (0.5, 0.5);
+    let notch = -Event::WHEEL_NOTCH;
+    trace(&mut s, &b, &mut coarse, &[wheel(p, notch, NONE)]);
+    trace(&mut s, &b, &mut small, &[wheel(p, notch, SHIFT)]);
+    assert!(coarse > 0.5);
+    near((small - 0.5) / (coarse - 0.5), f64::from(FINE_DRAG));
+
+    // A stepped value lands on its grid and gathers small wheel deltas into whole steps.
+    let stepped = DragValue::vertical().steps(4);
+    let (mut s, mut v) = (BehaviorState::default(), 0.5);
+    let quarter = [wheel(p, notch / 4.0, NONE); 3];
+    assert!(trace(&mut s, &stepped, &mut v, &quarter).is_empty());
+    trace(&mut s, &stepped, &mut v, &quarter[..1]);
+    assert_eq!(v, 0.75);
+    trace(&mut s, &stepped, &mut v, &[Event::key(Key::Down)]);
+    assert_eq!(v, 0.5);
+}
+
+#[test]
+fn drag_value_circular_follows_the_angle_across_the_seam_and_the_hub() {
+    let b = DragValue::circular();
+    let c = at(G.rect.x + G.rect.w / 2.0, G.rect.y + G.rect.h / 2.0);
+    let on = |deg: f32| {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        at(c.x + 40.0 * cos, c.y + 40.0 * sin)
+    };
+    // Across the ±180° seam, clockwise on screen: 27° of 270° is a tenth.
+    let (mut s, mut v) = (BehaviorState::default(), 0.5);
+    trace(&mut s, &b, &mut v, &[down(on(170.0)), to(on(197.0))]);
+    assert!((v - 0.6).abs() < 1e-5, "{v}");
+    // Through the centre there is no angle, so nothing moves until the pointer is out again.
+    let held = v;
+    trace(&mut s, &b, &mut v, &[to(c), to(on(10.0))]);
+    assert_eq!(v, held);
+    trace(&mut s, &b, &mut v, &[to(on(37.0))]);
+    assert!((v - 0.7).abs() < 1e-5, "{v}");
+}
+
+#[test]
+fn drag_value_jump_puts_the_track_under_the_pointer() {
+    let b = DragValue::horizontal().jump();
+    let (mut s, mut v) = (BehaviorState::default(), 0.9);
+    let frac = 0.25;
+    let p = at(G.rect.x + G.rect.w * frac, 50.0);
+    let out = trace(&mut s, &b, &mut v, &[down(p), ESC]);
+    assert_eq!(
+        out,
+        [
+            Edit::Begin { before: 0.9 },
+            Edit::Preview {
+                value: f64::from(frac)
+            },
+            Edit::Cancel { restore: 0.9 },
+        ]
+    );
+    assert_eq!(v, 0.9);
+}
+
+#[test]
+fn drag_point_maps_the_plot_holds_bounds_locks_an_axis_and_snaps() {
+    let (x, y) = (Span::new(-10.0, 10.0), Span::new(0.0, 4.0));
+    let b = DragPoint::new(x, y);
+    let start = Point::new(0.0, 1.0);
+    let p = at(100.0, 60.0);
+    let (mut s, mut v) = (BehaviorState::default(), start);
+    let (dx, dy) = (30.0, -10.0);
+    trace(&mut s, &b, &mut v, &[down(p), to(at(p.x + dx, p.y + dy))]);
+    let want = Point::new(
+        start.x + f64::from(dx / G.rect.w) * x.len(),
+        start.y - f64::from(dy / G.rect.h) * y.len(),
+    );
+    assert!((v.x - want.x).abs() < 1e-6 && (v.y - want.y).abs() < 1e-6);
+    // Shift mid-drag puts the lesser axis back exactly.
+    let locked = Event::Move {
+        pos: at(p.x + dx, p.y + dy),
+        mods: SHIFT,
+    };
+    trace(&mut s, &b, &mut v, &[locked]);
+    assert_eq!((v.x, v.y), (want.x, start.y));
+    // Far outside holds at the corner; coming back to the press gives the start exactly.
+    trace(&mut s, &b, &mut v, &[to(at(1e6, -1e6))]);
+    assert_eq!((v.x, v.y), (x.hi, y.hi));
+    trace(&mut s, &b, &mut v, &[to(p), up(p)]);
+    assert_eq!(v, start);
+
+    // A snap keeps to the bounds, and a snap that answers NaN is not used.
+    let grid = |p: Point| Point::new((p.x / 3.0).round() * 3.0, p.y);
+    let b = DragPoint::new(x, y).snap(&grid);
+    let mut v = start;
+    trace(&mut s, &b, &mut v, &[down(p), to(at(p.x + 32.0, p.y))]);
+    assert_eq!(v.x, 3.0);
+    trace(&mut s, &b, &mut v, &[to(at(1e6, p.y)), up(p)]);
+    assert_eq!(v.x, 9.0, "the last grid line inside the bounds");
+    // An arrow leaves the grid line even though one nudge is smaller than the grid.
+    trace(&mut s, &b, &mut v, &[Event::key(Key::Left)]);
+    assert_eq!(v.x, 6.0);
+    let bad = |_: Point| Point::new(f64::NAN, 0.0);
+    let b = DragPoint::new(x, y).snap(&bad);
+    let mut v = start;
+    trace(&mut s, &b, &mut v, &[down(p), to(at(p.x + dx, p.y))]);
+    assert!((v.x - want.x).abs() < 1e-6);
+}
+
+#[test]
+fn drag_drop_opens_past_the_threshold_negotiates_and_lands_only_on_a_taker() {
+    let zone = |id: &str, x: f32| Zone {
+        id: Id::of(id),
+        rect: Rect::new(x, 0.0, 50.0, 200.0),
+    };
+    let zones = [zone("under", 100.0), zone("over", 100.0), zone("no", 160.0)];
+    let accepts = |_: &String, id: Id| id != "no";
+    let payload = "lfo".to_owned();
+    let b = DragDrop::new(&payload, &zones).accepts(&accepts);
+    let mut s = BehaviorState::default();
+    let p = at(20.0, 50.0);
+    let small = at(p.x + DRAG_THRESHOLD, p.y);
+    assert!(trace(&mut s, &b, &mut (), &[down(p), to(small), up(small)]).is_empty());
+
+    let hit = at(120.0, 50.0);
+    let out = trace(&mut s, &b, &mut (), &[down(p), to(hit)]);
+    let (carry, ghost) = s.ghost().expect("in flight");
+    assert_eq!((carry.payload.as_str(), ghost), ("lfo", hit));
+    assert_eq!(carry.over, Some(Id::of("over")), "the topmost taker");
+    assert!(balanced(&out));
+    let out = trace(&mut s, &b, &mut (), &[up(hit)]);
+    assert!(matches!(&out[..], [Edit::Commit { after, .. }] if after.over == Some(Id::of("over"))));
+    assert!(s.ghost().is_none());
+
+    // Over a refusing zone, or over nothing after a taker, the release cancels.
+    for away in [at(170.0, 50.0), at(500.0, 500.0)] {
+        let out = trace(&mut s, &b, &mut (), &[down(p), to(hit), to(away), up(away)]);
+        assert!(!balanced(&out) && matches!(out.last(), Some(Edit::Cancel { .. })));
+    }
+}
+
+#[test]
+fn marquee_replaces_adds_toggles_and_a_plain_click_clears() {
+    let cell = |k: u8| {
+        let x = 20.0 + 40.0 * f32::from(k);
+        (k, Rect::new(x, 40.0, 20.0, 20.0))
+    };
+    let items: Vec<_> = (0..4).map(cell).collect();
+    let b = Marquee::new(&items);
+    let base = BTreeSet::from([0, 3]);
+    let (from, over_0_1) = (at(12.0, 30.0), at(70.0, 50.0));
+    let covered = BTreeSet::from([0, 1]);
+    for (mods, want) in [
+        (NONE, covered.clone()),
+        (SHIFT, &base | &covered),
+        (CTRL, &base ^ &covered),
+    ] {
+        let (mut s, mut v) = (BehaviorState::default(), base.clone());
+        let press = Event::press(from, Button::Primary, 1, mods);
+        trace(&mut s, &b, &mut v, &[press, to(over_0_1)]);
+        assert_eq!(v, want, "{mods:?}");
+        let area = s.area().expect("a box");
+        assert_eq!((area.x, area.w), (from.x, over_0_1.x - from.x));
+        // Pulled back off the items, the box gives them back: it never accumulates.
+        trace(&mut s, &b, &mut v, &[to(at(12.0, 20.0))]);
+        assert_eq!(
+            v,
+            if mods == NONE {
+                BTreeSet::new()
+            } else {
+                base.clone()
+            }
+        );
+        trace(&mut s, &b, &mut v, &[up(from)]);
+    }
+    for (mods, want) in [
+        (NONE, BTreeSet::new()),
+        (SHIFT, base.clone()),
+        (CTRL, base.clone()),
+    ] {
+        let (mut s, mut v) = (BehaviorState::default(), base.clone());
+        let press = Event::press(from, Button::Primary, 1, mods);
+        let out = trace(&mut s, &b, &mut v, &[press, up(from)]);
+        assert!(!balanced(&out));
+        assert_eq!(v, want);
+    }
+}
+
+#[test]
+fn reorder_reports_the_index_the_item_lands_at() {
+    // Unequal slots along y. Oracle: sort the items by centre with the held one displaced.
+    let heights = [30.0, 50.0, 20.0, 40.0];
+    let mut y = 0.0;
+    let slots: Vec<Rect> = heights
+        .iter()
+        .map(|&h| {
+            let r = Rect::new(0.0, y, 80.0, h);
+            y += h;
+            r
+        })
+        .collect();
+    let b = Reorder::vertical(&slots);
+    for from in 0..slots.len() {
+        let grab = at(5.0, slots[from].y + 3.0);
+        for travel in [-137.0, -61.0, -33.0, -7.0, 7.0, 33.0, 61.0, 137.0] {
+            let mut centres: Vec<(f32, usize)> = slots
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.y + r.h / 2.0 + if i == from { travel } else { 0.0 }, i))
+                .collect();
+            centres.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let order: Vec<usize> = centres.iter().map(|c| c.1).collect();
+
+            let mut s = BehaviorState::default();
+            let end = at(500.0, grab.y + travel);
+            trace(&mut s, &b, &mut (), &[down(grab), to(end)]);
+            assert_eq!(s.dragged().map(|d| d.0), Some(from));
+            let landed = s.insertion().expect("open");
+            let out = trace(&mut s, &b, &mut (), &[up(end)]);
+            assert_eq!(
+                out,
+                [Edit::Commit {
+                    before: from,
+                    after: landed
+                }]
+            );
+            let mut moved: Vec<usize> = (0..slots.len()).collect();
+            move_item(&mut moved, from, landed);
+            assert_eq!(moved, order, "item {from} by {travel}");
+        }
+        let mut s = BehaviorState::default();
+        assert!(trace(&mut s, &b, &mut (), &[down(grab), up(grab)]).is_empty());
+    }
+    let mut short = [1, 2];
+    move_item(&mut short, 0, 9);
+    move_item(&mut short, 9, 0);
+    assert_eq!(short, [1, 2]);
+}
+
+#[test]
+fn pan_zoom_keeps_the_data_under_the_pointer_and_stays_in_its_limits() {
+    let limits = View::new(Span::new(0.0, 600.0), Span::new(-1.0, 1.0));
+    let start = View::new(Span::new(200.0, 300.0), Span::new(-0.2, 0.2));
+    let b = PanZoom::new(limits).min_span(0.01);
+    let close = |a: (f64, f64), b: (f64, f64)| {
+        let ok = (a.0 - b.0).abs() < 1e-6 * limits.x.len() && (a.1 - b.1).abs() < 1e-5;
+        assert!(ok, "{a:?} is not {b:?}");
+    };
+    for p in [at(15.0, 25.0), at(110.0, 70.0), at(200.0, 111.0)] {
+        for dy in [-90.0, -10.0, 10.0, 40.0] {
+            let (mut s, mut v) = (BehaviorState::default(), start);
+            let before = v.data_at(p, &G).expect("area");
+            let out = trace(&mut s, &b, &mut v, &[wheel(p, dy, NONE)]);
+            assert!(!balanced(&out) && out.len() == 3);
+            assert_eq!(v.x.len() < start.x.len(), dy < 0.0, "wheel up zooms in");
+            close(v.data_at(p, &G).expect("area"), before);
+        }
+        // A pan carries the grabbed data with the hand.
+        let (mut s, mut v) = (BehaviorState::default(), start);
+        let grabbed = v.data_at(p, &G).expect("area");
+        let end = at(p.x + 31.0, p.y - 17.0);
+        let middle = Event::press(p, Button::Middle, 1, NONE);
+        trace(&mut s, &b, &mut v, &[middle, to(end)]);
+        assert!(s.is_panning());
+        close(v.data_at(end, &G).expect("area"), grabbed);
+    }
+    let inside = |v: View| {
+        [(v.x, limits.x), (v.y, limits.y)]
+            .iter()
+            .all(|(v, l)| v.lo >= l.lo && v.hi <= l.hi + 1e-9 && v.len() >= l.len() * 0.01 - 1e-9)
+    };
+    let (mut s, mut v) = (BehaviorState::default(), start);
+    let p = at(60.0, 40.0);
+    for dy in [-1e5, 1e5, -300.0, 1e30, -1e30] {
+        trace(
+            &mut s,
+            &b,
+            &mut v,
+            &[wheel(p, dy, NONE), wheel(p, dy, SHIFT)],
+        );
+        assert!(inside(v), "{v:?}");
+    }
+    // Zooming on against the stop holds still instead of sliding.
+    trace(&mut s, &b, &mut v, &[wheel(p, -1e5, NONE)]);
+    let stopped = v;
+    trace(&mut s, &b, &mut v, &[wheel(at(190.0, 100.0), -50.0, NONE)]);
+    assert!((v.x.lo - stopped.x.lo).abs() < 1e-6);
+    let out = trace(&mut s, &b, &mut v, &[double(p)]);
+    assert!(!balanced(&out));
+    assert!((v.x.lo, v.x.hi) == (0.0, 600.0) && (v.y.lo, v.y.hi) == (-1.0, 1.0));
+
+    // One axis leaves the other alone.
+    let b = PanZoom::timeline(limits.x);
+    let mut v = start;
+    trace(&mut s, &b, &mut v, &[wheel(p, -60.0, NONE)]);
+    assert!(v.y == start.y && v.x.len() < start.x.len());
+}
+
+#[test]
+fn inline_edit_opens_types_commits_and_refuses_bad_text() {
+    let (p, enter) = (at(50.0, 50.0), Event::key(Key::Enter));
+    let b = InlineEdit::new();
+    let (mut s, mut v) = (BehaviorState::default(), "Lead".to_owned());
+    assert!(trace(&mut s, &b, &mut v, &[down(p), Event::Text("x")]).is_empty());
+    let unringed = Event::Key {
+        press: KeyPress {
+            key: Key::Enter,
+            mods: NONE,
+        },
+        ring: false,
+    };
+    assert!(trace(&mut s, &b, &mut v, &[unringed]).is_empty());
+
+    // Opening selects everything, so typing replaces it; carets step by whole characters.
+    trace(&mut s, &b, &mut v, &[enter]);
+    assert!(s.is_editing() && s.selects_all());
+    let keys = [
+        Event::Text("né\r"),
+        Event::key(Key::Left),
+        Event::Text("o"),
+        Event::key(Key::Delete),
+        Event::key(Key::Delete),
+    ];
+    trace(&mut s, &b, &mut v, &keys);
+    assert_eq!((s.draft(), s.caret()), (Some("no"), 2));
+    let undo = Event::Key {
+        press: KeyPress {
+            key: Key::Char('z'),
+            mods: CTRL,
+        },
+        ring: true,
+    };
+    assert!(!s.feed(&b, &mut v, &undo, &G).consumed, "a shortcut passes");
+    let out = trace(&mut s, &b, &mut v, &[enter]);
+    assert_eq!(
+        out[0].committed().map(|(a, b)| (&**a, &**b)),
+        Some(("Lead", "no"))
+    );
+    assert_eq!(v, "no");
+
+    // Losing the focus commits too, and a number field reverts what is not a number.
+    let b = InlineEdit::number();
+    for (text, end, want) in [
+        ("-12.5", Event::Blur, "-12.5"),
+        ("loud", enter, "0"),
+        ("inf", Event::Blur, "0"),
+    ] {
+        let (mut s, mut v) = (BehaviorState::default(), "0".to_owned());
+        let out = trace(&mut s, &b, &mut v, &[double(p), Event::Text(text), end]);
+        assert!(!balanced(&out));
+        assert_eq!(v, want);
+    }
+}
+
+#[test]
+fn press_tells_clicks_holds_and_keys_apart() {
+    let b = Press::new().hold(0.5);
+    let (p, far) = (at(50.0, 50.0), at(50.0 + 2.0 * DRAG_THRESHOLD, 50.0));
+    let mut s = BehaviorState::default();
+    let mut run = |events: &[Event<'_>]| trace(&mut s, &b, &mut (), events);
+    let outside = Event::Release {
+        pos: p,
+        button: Button::Primary,
+        over: false,
+        mods: NONE,
+    };
+    let tick = |now| Event::Tick { now };
+    assert_eq!(run(&[down(p), up(p)]), [PressOut::Click]);
+    assert_eq!(run(&[double(p), up(p)]), [PressOut::DoubleClick]);
+    assert_eq!(run(&[down(p), to(far), up(far)]), []);
+    assert_eq!(run(&[down(p), outside]), []);
+    assert_eq!(run(&[down(p), ESC, up(p)]), [PressOut::Cancel]);
+    let hold = [down(p), tick(9.0), tick(9.4), tick(9.5), tick(9.9), up(p)];
+    assert_eq!(run(&hold), [PressOut::Hold]);
+    assert_eq!(run(&[down(p), tick(1.0), to(far), tick(8.0)]), []);
+    let menu = Event::press(p, Button::Secondary, 1, NONE);
+    let menu_up = Event::Release {
+        pos: p,
+        button: Button::Secondary,
+        over: true,
+        mods: NONE,
+    };
+    assert_eq!(run(&[menu, up(p), menu_up]), [PressOut::SecondaryClick]);
+    let key = |key, mods, ring| Event::Key {
+        press: KeyPress { key, mods },
+        ring,
+    };
+    assert_eq!(run(&[key(Key::Space, NONE, true)]), [PressOut::Click]);
+    assert_eq!(run(&[key(Key::Enter, NONE, true)]), [PressOut::Click]);
+    assert_eq!(run(&[key(Key::Space, NONE, false)]), [], "the host's Space");
+    assert_eq!(run(&[key(Key::Enter, CTRL, true)]), []);
+}
+
+#[test]
+fn dismiss_uses_only_escape_and_outside_presses() {
+    let p = at(50.0, 50.0);
+    let mut s = BehaviorState::<Dismiss>::default();
+    let foreign = [
+        down(p),
+        up(p),
+        Event::key(Key::Enter),
+        Event::Text("a"),
+        Event::Blur,
+    ];
+    for (layer, escape, outside) in [
+        (Dismiss::new(), true, true),
+        (Dismiss::modal(), true, false),
+        (Dismiss::locked(), false, false),
+    ] {
+        for (event, closes, cause) in [
+            (ESC, escape, DismissCause::Escape),
+            (Event::Outside, outside, DismissCause::Outside),
+        ] {
+            let mut open = true;
+            for e in &foreign {
+                assert!(!s.feed(&layer, &mut open, e, &G).consumed && open);
+            }
+            let flow = s.feed(&layer, &mut open, &event, &G);
+            assert_eq!((flow.consumed, open), (closes, !closes));
+            assert_eq!(flow.out.first(), closes.then_some(&cause));
+            // Closed, it leaves the next one to whoever is below.
+            open = false;
+            assert!(!s.feed(&layer, &mut open, &event, &G).consumed);
+        }
+    }
+}
+
+/// A small deterministic generator, so a failure repeats.
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as usize % n
+    }
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())]
+    }
+}
+
+const HOSTILE: [f32; 12] = [
+    f32::NAN,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    f32::MAX,
+    f32::MIN,
+    0.0,
+    -1.0,
+    15.0,
+    40.0,
+    60.0,
+    90.0,
+    1e9,
+];
+
+fn hostile_event(r: &mut Rng) -> Event<'static> {
+    let pos = at(r.pick(&HOSTILE), r.pick(&HOSTILE));
+    let button = r.pick(&[
+        Button::Primary,
+        Button::Primary,
+        Button::Secondary,
+        Button::Middle,
+    ]);
+    let mods = r.pick(&[NONE, NONE, SHIFT, CTRL, ALT]);
+    let key = r.pick(&[
+        Key::Escape,
+        Key::Enter,
+        Key::Left,
+        Key::Up,
+        Key::Home,
+        Key::Backspace,
+        Key::Delete,
+        Key::Char('a'),
+    ]);
+    match r.below(12) {
+        0..=2 => Event::press(pos, button, r.pick(&[0, 1, 1, 2, 3]), mods),
+        3..=5 => Event::Move { pos, mods },
+        6 | 7 => Event::Release {
+            pos,
+            button,
+            over: r.below(2) == 0,
+            mods,
+        },
+        8 => Event::Wheel {
+            pos,
+            delta: at(r.pick(&HOSTILE), r.pick(&HOSTILE)),
+            mods,
+        },
+        9 => Event::Key {
+            press: KeyPress { key, mods },
+            ring: r.below(2) == 0,
+        },
+        10 => r.pick(&[
+            Event::Text("é1"),
+            Event::Text("\u{8}"),
+            Event::Tick { now: f64::NAN },
+        ]),
+        _ => r.pick(&[Event::Blur, Event::Outside, Event::Lost]),
+    }
+}
+
+/// Random hostile streams over random geometry: no panic, every bracket balanced, the model always
+/// equal to the last edit, and `sane` after every event.
+fn torture<B, T>(b: &B, start: B::Value, sane: impl Fn(&B::Value) -> bool)
+where
+    B: Behavior<Out = Edit<T>>,
+    B::Value: Clone,
+    T: PartialEq + std::fmt::Debug,
+{
+    for seed in 1..=300_u64 {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let (mut s, mut v) = (BehaviorState::<B>::default(), start.clone());
+        let mut all = Vec::new();
+        for _ in 0..120 {
+            let rect = Rect::new(
+                r.pick(&[0.0, 10.0, f32::NAN]),
+                0.0,
+                r.pick(&[100.0, 100.0, 0.0, -5.0, f32::INFINITY]),
+                r.pick(&[100.0, 100.0, 0.0, f32::NAN]),
+            );
+            let event = hostile_event(&mut r);
+            all.extend(s.feed(b, &mut v, &event, &Geometry::new(rect)).out);
+            assert!(sane(&v), "seed {seed}: {event:?} over {rect:?}");
+        }
+        all.extend(s.feed(b, &mut v, &Event::Lost, &G).out);
+        assert!(!s.is_open(), "seed {seed}: Lost left it open");
+        assert!(!balanced(&all), "seed {seed}: unclosed {all:?}");
+    }
+}
+
+#[test]
+fn hostile_streams_never_panic_unbalance_or_poison_the_value() {
+    let unit = |v: &f64| (0.0..=1.0).contains(v);
+    for travel in [
+        DragValue::vertical(),
+        DragValue::horizontal().jump(),
+        DragValue::circular().steps(3),
+        DragValue::knob(0.0),
+        DragValue::vertical().throw(f32::NAN).default(f64::NAN),
+    ] {
+        torture(&travel, 0.4, unit);
+    }
+    let (x, y) = (Span::new(0.0, 1.0), Span::new(5.0, -5.0));
+    torture(&DragPoint::new(x, y), Point::new(0.5, 0.0), |p| {
+        (0.0..=1.0).contains(&p.x) && (-5.0..=5.0).contains(&p.y)
+    });
+    let nan = Span::new(f64::NAN, f64::INFINITY);
+    torture(&DragPoint::new(nan, nan), Point::default(), |p| {
+        p.x.is_finite() && p.y.is_finite()
+    });
+    let rects = [
+        Rect::new(10.0, 10.0, 30.0, 30.0),
+        Rect::default(),
+        Rect::new(f32::NAN, 0.0, f32::INFINITY, -4.0),
+        Rect::new(40.0, 40.0, 60.0, 60.0),
+    ];
+    let zones = rects.map(|rect| Zone {
+        id: Id::of("zone"),
+        rect,
+    });
+    torture(&DragDrop::new(&1_u8, &zones), (), |()| true);
+    torture(&Reorder::vertical(&rects), (), |()| true);
+    torture(&Reorder::horizontal(&[]), (), |()| true);
+    let items = [(1_u8, rects[0]), (2, rects[1]), (3, rects[2])];
+    torture(&Marquee::new(&items), BTreeSet::from([9]), |_| true);
+    let wide = View::new(Span::new(0.0, 100.0), Span::new(-1.0, 1.0));
+    let inside = |v: &View| v.x.lo >= 0.0 && v.x.hi <= 100.0 + 1e-6 && v.x.len() > 0.0;
+    torture(&PanZoom::new(wide), wide, inside);
+    torture(&PanZoom::new(wide).min_span(f64::NAN), wide, inside);
+    let flat = View::new(Span::new(3.0, 3.0), Span::new(f64::NAN, 1.0));
+    torture(&PanZoom::new(flat).min_span(9.0), wide, |v| *v == wide);
+    torture(&InlineEdit::new(), "aé".to_owned(), |_| true);
+
+    // `Press` and `Dismiss` have no transaction; they only must not panic.
+    let mut r = Rng(7);
+    let mut press = BehaviorState::<Press>::default();
+    let mut layer = BehaviorState::<Dismiss>::default();
+    let mut open = true;
+    for _ in 0..20_000 {
+        let e = hostile_event(&mut r);
+        press.feed(&Press::new().hold(f64::NAN), &mut (), &e, &G);
+        layer.feed(&Dismiss::new(), &mut open, &e, &G);
+    }
+    assert!(!open);
+}
+
+#[test]
+fn a_second_press_closes_the_first_and_an_out_of_order_release_does_nothing() {
+    let b = DragValue::vertical();
+    let (mut s, mut v) = (BehaviorState::default(), 0.5);
+    let p = at(50.0, 60.0);
+    assert!(trace(&mut s, &b, &mut v, &[up(p), to(p), ESC]).is_empty());
+    let out = trace(&mut s, &b, &mut v, &[down(p), to(at(50.0, 40.0)), down(p)]);
+    let moved = v;
+    assert!(balanced(&out), "the second is open");
+    // The first gesture's release never came, so what it showed is kept.
+    assert!(out.contains(&Edit::Commit {
+        before: 0.5,
+        after: moved
+    }));
+    trace(&mut s, &b, &mut v, &[to(at(50.0, 70.0)), ESC]);
+    assert_eq!(v, moved, "and Escape goes back only to there");
+}
+
+#[test]
+fn edits_replay_onto_another_copy() {
+    let b = DragValue::horizontal();
+    let (mut s, mut v, mut mirror) = (BehaviorState::<DragValue>::default(), 0.2, 0.2);
+    let events = [
+        down(at(20.0, 50.0)),
+        to(at(80.0, 50.0)),
+        to(at(60.0, 50.0)),
+        ESC,
+    ];
+    for e in events {
+        for edit in s.feed(&b, &mut v, &e, &G).out {
+            edit.apply(&mut mirror);
+        }
+        assert_eq!(v, mirror);
+    }
+    let db = Edit::Commit {
+        before: 0.0,
+        after: 1.0,
+    }
+    .map(|n: f64| n * 60.0 - 60.0);
+    assert_eq!(db.committed(), Some((&-60.0, &0.0)));
+}
