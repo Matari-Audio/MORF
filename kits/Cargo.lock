@@ -360,7 +360,7 @@ dependencies = [
 [[package]]
 name = "moose"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#cbfdea50975e1ff42de607b8671226e5bbbcac13"
+source = "git+https://github.com/Matari-Audio/moose#a7378c078b292716103ed0e8252be6b2c228a326"
 dependencies = [
  "moose-core",
  "moose-derive",
@@ -373,7 +373,7 @@ dependencies = [
 [[package]]
 name = "moose-build"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#cbfdea50975e1ff42de607b8671226e5bbbcac13"
+source = "git+https://github.com/Matari-Audio/moose#a7378c078b292716103ed0e8252be6b2c228a326"
 dependencies = [
  "base64",
  "moose-utils",
@@ -384,7 +384,7 @@ dependencies = [
 [[package]]
 name = "moose-core"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#cbfdea50975e1ff42de607b8671226e5bbbcac13"
+source = "git+https://github.com/Matari-Audio/moose#a7378c078b292716103ed0e8252be6b2c228a326"
 dependencies = [
  "backtrace",
  "bitflags",
@@ -400,7 +400,7 @@ dependencies = [
 [[package]]
 name = "moose-derive"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#cbfdea50975e1ff42de607b8671226e5bbbcac13"
+source = "git+https://github.com/Matari-Audio/moose#a7378c078b292716103ed0e8252be6b2c228a326"
 dependencies = [
  "moose-build",
  "moose-params",
@@ -413,7 +413,7 @@ dependencies = [
 [[package]]
 name = "moose-loader"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#cbfdea50975e1ff42de607b8671226e5bbbcac13"
+source = "git+https://github.com/Matari-Audio/moose#a7378c078b292716103ed0e8252be6b2c228a326"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -423,7 +423,7 @@ dependencies = [
 [[package]]
 name = "moose-morf"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -435,7 +435,7 @@ dependencies = [
 [[package]]
 name = "moose-params"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#cbfdea50975e1ff42de607b8671226e5bbbcac13"
+source = "git+https://github.com/Matari-Audio/moose#a7378c078b292716103ed0e8252be6b2c228a326"
 dependencies = [
  "bitflags",
 ]
@@ -443,7 +443,7 @@ dependencies = [
 [[package]]
 name = "moose-plugin"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#cbfdea50975e1ff42de607b8671226e5bbbcac13"
+source = "git+https://github.com/Matari-Audio/moose#a7378c078b292716103ed0e8252be6b2c228a326"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -452,17 +452,17 @@ dependencies = [
 [[package]]
 name = "moose-simd"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#cbfdea50975e1ff42de607b8671226e5bbbcac13"
+source = "git+https://github.com/Matari-Audio/moose#a7378c078b292716103ed0e8252be6b2c228a326"
 
 [[package]]
 name = "moose-utils"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#cbfdea50975e1ff42de607b8671226e5bbbcac13"
+source = "git+https://github.com/Matari-Audio/moose#a7378c078b292716103ed0e8252be6b2c228a326"
 
 [[package]]
 name = "morf"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "morf-core",
  "morf-font",
@@ -481,12 +481,12 @@ dependencies = [
 [[package]]
 name = "morf-core"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 
 [[package]]
 name = "morf-font"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "skrifa",
 ]
@@ -494,7 +494,7 @@ dependencies = [
 [[package]]
 name = "morf-geometry"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "png",
 ]
@@ -502,7 +502,7 @@ dependencies = [
 [[package]]
 name = "morf-gpu"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "morf-core",
  "morf-geometry",
@@ -512,7 +512,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-core"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -521,7 +521,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-d3d11"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -533,7 +533,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-metal"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -548,7 +548,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-native"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "ash",
  "morf-core",
@@ -561,7 +561,7 @@ dependencies = [
 [[package]]
 name = "morf-interact"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 
 [[package]]
 name = "morf-kit"
@@ -624,6 +624,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "morf-kit-mod"
+version = "2.0.0"
+dependencies = [
+ "morf",
+ "morf-kit",
+]
+
+[[package]]
 name = "morf-kit-overlay"
 version = "2.0.0"
 dependencies = [
@@ -656,7 +664,7 @@ dependencies = [
 [[package]]
 name = "morf-layout"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "morf-core",
  "morf-text",
@@ -665,7 +673,7 @@ dependencies = [
 [[package]]
 name = "morf-os"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "matari-audio-drag-and-drop",
  "objc2",
@@ -685,17 +693,17 @@ dependencies = [
 [[package]]
 name = "morf-text"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 
 [[package]]
 name = "morf-theme"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 
 [[package]]
 name = "morf-weld"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 dependencies = [
  "morf-geometry",
 ]
@@ -703,7 +711,7 @@ dependencies = [
 [[package]]
 name = "morf-widgets"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#153e3370c281fb8524c4e644bf910c32441777c2"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ecd49198e737822ef84f019c5923b2c0efa86e55"
 
 [[package]]
 name = "objc2"
