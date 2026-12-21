@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, dot, ink_text, panel, rule};
+use morf_kit::{Face, Tokens, Tone, Type, dot, ink_text, rule};
 
 use crate::{COPIED_LATCH, shell_button, shell_section};
 
@@ -178,16 +178,15 @@ pub fn format_diagnostics_report(spec: &DiagnosticsSpec<'_>) -> String {
 }
 
 fn metric_tile(t: &Tokens, label: &str, value: String, tone: Tone) -> El {
-    panel(
-        t,
-        Tone::Raised,
-        [
-            ink_text(t, label, Type::Micro, Face::Body, t.tone(Tone::Dim)).lines(1),
-            ink_text(t, value, Type::Body, Face::Mono, t.tone(tone)).lines(1),
-        ],
-    )
+    col([
+        ink_text(t, label, Type::Micro, Face::Body, t.tone(Tone::Dim)).lines(1),
+        ink_text(t, value, Type::Body, Face::Mono, t.tone(tone)).lines(1),
+    ])
+    .align(Align::Stretch)
     .pad((t.space.s, t.space.xs))
     .gap(t.space.hair)
+    .radius(t.chrome.field.radius)
+    .fill(t.tone(Tone::Raised))
     .grow(1.0)
     .min_w(0.0)
 }
