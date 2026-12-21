@@ -24,9 +24,12 @@ pub(crate) struct D3d11FxPool {
     pub targets: TargetPool<TexRtvSrv>,
 }
 
+pub(crate) const FX_TARGET_IDLE_FRAMES: u64 = 120;
+
 impl D3d11FxPool {
     pub(crate) fn reset_frame(&mut self) {
-        self.targets.reset_frame();
+        self.targets
+            .reset_frame_and_evict(FX_TARGET_IDLE_FRAMES, drop);
     }
 
     pub(crate) fn acquire(

@@ -902,6 +902,48 @@ fn ui_fallback_font_chains_into_default_font_for_shaping_and_measurement() {
     assert_eq!((shaped[0].0, shaped[0].1.glyph_id), (0, 1));
     assert_eq!((shaped[1].0, shaped[1].1.glyph_id), (1, 1));
     assert!((def.measure("F♯", 20.0, &[]).w - 23.0).abs() < 0.1);
+
+    // Idempotent set_default_font & fallback_font (even after fallback hashes are folded into the face).
+    let gen_after_first = ui.theme_gen();
+    let primary_same = Font::from_bytes("Primary", &minimal_ttf('F', 500)).expect("primary same");
+    let music_same = Font::from_bytes("Music", &minimal_ttf('♯', 650)).expect("music same");
+    ui.set_default_font(primary_same.clone());
+    assert_eq!(
+        ui.theme_gen(),
+        gen_after_first,
+        "identical set_default_font must not bump theme_gen"
+    );
+    ui.set_default_font(primary_same);
+    assert_eq!(
+        ui.theme_gen(),
+        gen_after_first,
+        "repeated set_default_font must remain idempotent"
+    );
+    ui.fallback_font(music_same);
+    assert_eq!(
+        ui.theme_gen(),
+        gen_after_first,
+        "duplicate fallback_font must not bump theme_gen"
+    );
+    assert_eq!(
+        ui.default_font()
+            .unwrap()
+            .face
+            .as_ref()
+            .unwrap()
+            .fallbacks()
+            .len(),
+        1
+    );
+
+    let mut different = Font::from_bytes("Primary", &minimal_ttf('F', 500)).expect("different");
+    different.size_px += 2.0;
+    ui.set_default_font(different);
+    assert_eq!(
+        ui.theme_gen(),
+        gen_after_first + 1,
+        "changed font must bump theme_gen"
+    );
 }
 
 /// A row of three pads and a clipped box holding a pad; `d` nudges the middle pad and the boxed one.

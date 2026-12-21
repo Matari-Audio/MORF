@@ -29,9 +29,12 @@ pub(crate) struct MetalFxPool {
     pub targets: TargetPool<MtlTex>,
 }
 
+pub(crate) const FX_TARGET_IDLE_FRAMES: u64 = 120;
+
 impl MetalFxPool {
     pub(crate) fn reset_frame(&mut self) {
-        self.targets.reset_frame();
+        self.targets
+            .reset_frame_and_evict(FX_TARGET_IDLE_FRAMES, drop);
     }
 
     pub(crate) fn acquire(

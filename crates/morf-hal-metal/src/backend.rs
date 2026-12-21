@@ -2576,6 +2576,8 @@ pub(crate) mod device {
         active_slot: usize,
         done: u64,
         graveyard: Vec<(u64, MtlTex)>,
+        retired_buffers: Vec<(u64, MtlBuf)>,
+        pending_record_grows: Vec<(MtlBuf, MtlBuf, usize)>,
         staging_buf: Option<MtlBuf>,
         staging_ptr: *mut u8,
         ring_capacity: usize,
@@ -2682,6 +2684,8 @@ pub(crate) mod device {
                 active_slot: 0,
                 done: 0,
                 graveyard: Vec::new(),
+                retired_buffers: Vec::new(),
+                pending_record_grows: Vec::new(),
                 staging_buf: None,
                 staging_ptr: null_mut(),
                 ring_capacity: 0,
@@ -2905,6 +2909,11 @@ pub(crate) mod device {
                 self.graveyard.push((self.frames, tex));
             }
         }
+        fn retire_buf(&mut self, buf: MtlBuf) {
+            if self.frames > self.done {
+                self.retired_buffers.push((self.frames, buf));
+            }
+        }
         fn drain_graveyard(&mut self) {
             while let Some(i) = self
                 .graveyard
@@ -2912,6 +2921,13 @@ pub(crate) mod device {
                 .position(|(last, _)| *last <= self.done)
             {
                 let _ = self.graveyard.swap_remove(i);
+            }
+            while let Some(i) = self
+                .retired_buffers
+                .iter()
+                .position(|(last, _)| *last <= self.done)
+            {
+                let _ = self.retired_buffers.swap_remove(i);
             }
         }
 
@@ -2975,11 +2991,6 @@ pub(crate) mod device {
             if len <= self.ring_capacity && self.staging_buf.is_some() {
                 return Ok(());
             }
-            self.finish()?;
-            self.staging_buf = None;
-            self.staging_ptr = null_mut();
-            self.ring_capacity = 0;
-            self.staging_capacity = 0;
             let (ring_cap, total_cap) = staging_layout(len).ok_or(FfiError::AtlasStagingFull {
                 required: usize::MAX,
                 capacity: 0,
@@ -2990,7 +3001,9 @@ pub(crate) mod device {
                 .newBufferWithLength_options(total_cap, MTLResourceOptions::StorageModeShared)
                 .ok_or(FfiError::Backend("Metal staging buffer allocation failed"))?;
             let ptr = buf.contents().as_ptr().cast::<u8>();
-            self.staging_buf = Some(buf);
+            if let Some(old_buf) = self.staging_buf.replace(buf) {
+                self.retire_buf(old_buf);
+            }
             self.staging_ptr = ptr;
             self.ring_capacity = ring_cap;
             self.staging_capacity = total_cap;
@@ -3002,7 +3015,6 @@ pub(crate) mod device {
             if need <= self.records_capacity && self.records_buf.is_some() {
                 return Ok(());
             }
-            self.finish()?;
             let cap = need.max(192 * 1024).next_power_of_two();
             let buf = self
                 .shared
@@ -3011,37 +3023,14 @@ pub(crate) mod device {
                 .ok_or(FfiError::Backend(
                     "Metal persistent records buffer allocation failed",
                 ))?;
-            if let Some(old_buf) = self.records_buf.as_deref()
-                && self.records_used > 0
-            {
-                let cb = self
-                    .shared
-                    .queue
-                    .commandBuffer()
-                    .ok_or(FfiError::Backend("Metal commandBuffer failed"))?;
-                let blit = cb
-                    .blitCommandEncoder()
-                    .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))?;
-                // SAFETY: `self.records_used <= self.records_capacity <= cap`; both buffers outlive `cb`.
-                unsafe {
-                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                        old_buf,
-                        0,
-                        &buf,
-                        0,
-                        self.records_used,
-                    );
-                }
-                blit.endEncoding();
-                cb.commit();
-                cb.waitUntilCompleted();
-                if cb.status() == MTLCommandBufferStatus::Error {
-                    self.device_lost = true;
-                    SHARED_METAL.invalidate(&self.shared);
-                    return Err(FfiError::Backend("Metal records buffer grow copy failed"));
+            if let Some(old_buf) = self.records_buf.replace(buf.clone()) {
+                if self.records_used > 0 {
+                    self.pending_record_grows
+                        .push((old_buf, buf, self.records_used));
+                } else {
+                    self.retire_buf(old_buf);
                 }
             }
-            self.records_buf = Some(buf);
             self.records_capacity = cap;
             Ok(())
         }
@@ -4020,7 +4009,7 @@ pub(crate) mod device {
             let ldr = format != MTLPixelFormat::RGBA16Float;
             let k = self.active_slot % FRAMES_IN_FLIGHT;
             self.wait_slot(k)?;
-            if has_fx {
+            if has_fx || !self.fx_pools[k].targets.is_empty() {
                 self.fx_pools[k].reset_frame();
             }
 
@@ -4183,30 +4172,45 @@ pub(crate) mod device {
                 .staging_buf
                 .as_deref()
                 .ok_or(FfiError::Backend("Metal staging buffer missing"))?;
-            if record_copies.iter().any(|&(_, _, l)| l > 0) {
-                let Some(records_buf) = self.records_buf.as_deref() else {
-                    self.frame_pipes = pipelines;
-                    self.frame_blend_pipes = blend_pipes;
-                    self.frame_effect_pipes = eff_pipes;
-                    return Err(FfiError::Backend("Metal records buffer missing"));
-                };
+            let pending_grows = core::mem::take(&mut self.pending_record_grows);
+            let has_record_copies = record_copies.iter().any(|&(_, _, l)| l > 0);
+            if !pending_grows.is_empty() || has_record_copies {
                 let Some(blit) = cb.blitCommandEncoder() else {
+                    self.pending_record_grows = pending_grows;
                     self.frame_pipes = pipelines;
                     self.frame_blend_pipes = blend_pipes;
                     self.frame_effect_pipes = eff_pipes;
                     return Err(FfiError::Backend("Metal blitCommandEncoder failed"));
                 };
-                for &(src, dst, len) in record_copies {
-                    if len > 0 {
-                        // SAFETY: `src + len <= ring_capacity` and `dst + len <= records_capacity` ensured above.
-                        unsafe {
-                            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                                staging_buf,
-                                src,
-                                records_buf,
-                                dst,
-                                len,
-                            );
+                for (old_buf, dst_buf, used) in &pending_grows {
+                    // SAFETY: `used <= old_buf.length() <= dst_buf.length()`; both buffers remain retained until this cb finishes.
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            old_buf, 0, dst_buf, 0, *used,
+                        );
+                    }
+                }
+                if has_record_copies {
+                    let Some(records_buf) = self.records_buf.as_deref() else {
+                        blit.endEncoding();
+                        self.pending_record_grows = pending_grows;
+                        self.frame_pipes = pipelines;
+                        self.frame_blend_pipes = blend_pipes;
+                        self.frame_effect_pipes = eff_pipes;
+                        return Err(FfiError::Backend("Metal records buffer missing"));
+                    };
+                    for &(src, dst, len) in record_copies {
+                        if len > 0 {
+                            // SAFETY: `src + len <= ring_capacity` and `dst + len <= records_capacity` ensured above.
+                            unsafe {
+                                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                                    staging_buf,
+                                    src,
+                                    records_buf,
+                                    dst,
+                                    len,
+                                );
+                            }
                         }
                     }
                 }
@@ -4284,9 +4288,14 @@ pub(crate) mod device {
             self.frame_blend_pipes = blend_pipes;
             self.frame_effect_pipes = eff_pipes;
             let damage_tiles_len = core::mem::take(&mut self.damage_tiles_len);
+            let mut pending_grows = pending_grows;
             let stats = match stats {
                 Ok(s) => s,
                 Err(e) => {
+                    if !pending_grows.is_empty() {
+                        pending_grows.append(&mut self.pending_record_grows);
+                        self.pending_record_grows = pending_grows;
+                    }
                     self.ages.invalidate();
                     return Err(e);
                 }
@@ -4333,19 +4342,23 @@ pub(crate) mod device {
                         &fallback
                     };
                     blit_copy_tex_rects(&cb, &tgt_tex, ptex, viewport, rects);
-                } else {
-                    self.record_post(
-                        &cb,
-                        cfg,
-                        bloom,
-                        &tgt_tex,
-                        viewport,
-                        ptex,
-                        present_fmt,
-                        present_ext,
-                        area,
-                        copy_tiles,
-                    )?;
+                } else if let Err(e) = self.record_post(
+                    &cb,
+                    cfg,
+                    bloom,
+                    &tgt_tex,
+                    viewport,
+                    ptex,
+                    present_fmt,
+                    present_ext,
+                    area,
+                    copy_tiles,
+                ) {
+                    if !pending_grows.is_empty() {
+                        pending_grows.append(&mut self.pending_record_grows);
+                        self.pending_record_grows = pending_grows;
+                    }
+                    return Err(e);
                 }
             }
             if let Some(d) = drawable.as_deref() {
@@ -4371,6 +4384,9 @@ pub(crate) mod device {
             }
             drop(transaction);
             self.frames += 1;
+            for (old_buf, _, _) in pending_grows {
+                self.retired_buffers.push((self.frames, old_buf));
+            }
             self.slots[k] = MetalSlot {
                 cb: Some(cb),
                 frame: self.frames,
@@ -4818,6 +4834,8 @@ pub(crate) mod device {
                     p.destroy();
                 }
                 self.graveyard.clear();
+                self.retired_buffers.clear();
+                self.pending_record_grows.clear();
                 self.blended_pipes.clear();
                 self.effect_shaders.clear();
                 self.shaders.clear();

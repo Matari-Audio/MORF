@@ -508,9 +508,16 @@ impl<V: View> Driver<V> {
                 && !self.ui.scrollbar_hover_would_change(scaled_pos)
                 && !self.ui.resize_grip_hover_would_change(scaled_pos);
             let skip_hover = !skip_still
-                && self.view.hover_only_on_target_change(&self.ui)
+                && (self.view.hover_only_on_target_change(&self.ui)
+                    || (self.ui.has_last_pointer()
+                        && scaled_pos.is_some()
+                        && !self.ui.has_pointer_pos_consumer()
+                        && !self.ui.has_active_interaction()))
                 && !self.ui.hover_target_would_change(scaled_pos);
             if skip_still || skip_hover {
+                if skip_hover {
+                    self.ui.set_last_pointer_silent(scaled_pos);
+                }
                 self.pending.clear();
                 return None;
             }
@@ -537,13 +544,15 @@ impl<V: View> Driver<V> {
                 .as_ref()
                 .is_some_and(|r| self.ui.retained_layout_reads_unchanged(r, layout_size));
         if reuse_root {
+            let prev_pointer_read = self.ui.has_pointer_pos_consumer();
             let input = crate::Input::from(crate::PointerInput {
-                pos: self.ui.last_pointer(),
+                pos: self.ui.last_pointer_silent(),
                 down: self.ui.last_buttons(),
                 ..crate::PointerInput::default()
             });
             let root = self.last_root.as_mut().expect("checked is_some");
             self.ui.begin_frame(input, layout_size, dt);
+            self.ui.set_pointer_pos_consumer(prev_pointer_read);
             self.ui.finish_layout_and_paint_retained(root, true);
             if logical.w < layout_size.w || logical.h < layout_size.h {
                 self.ui.clip_scene_to(crate::Rect {
@@ -562,7 +571,7 @@ impl<V: View> Driver<V> {
             self.ui.clear_sized_cache();
             if self.pending.is_empty() {
                 let input = crate::Input::from(crate::PointerInput {
-                    pos: self.ui.last_pointer(),
+                    pos: self.ui.last_pointer_silent(),
                     down: self.ui.last_buttons(),
                     ..crate::PointerInput::default()
                 });
