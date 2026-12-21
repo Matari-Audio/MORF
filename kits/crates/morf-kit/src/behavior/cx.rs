@@ -1,0 +1,504 @@
+//! Behaviours on real elements: one call per control, no gesture bookkeeping in the caller.
+//!
+//! ```
+//! use morf_kit::behavior::{Cx, DragPoint, Point, Span, Target};
+//!
+//! fn knot(ui: &mut morf::Ui, knot: &mut Point, undo: &mut Vec<(Point, Point)>) {
+//!     let plot = DragPoint::new(Span::UNIT, Span::UNIT);
+//!     let action = Cx::new(ui).run(Target::new("knot").area("plot"), &plot, knot);
+//!     undo.extend(action.commits().map(|(before, after)| (*before, *after)));
+//! }
+//! ```
+
+use std::any::TypeId;
+use std::marker::PhantomData;
+
+use morf::prelude::{Button, Key, Mods, Rect, Vec2};
+use morf::{Edit as Capture, Id, Ui};
+
+use super::router::{self, Turn};
+use super::{
+    Behavior, Dismiss, DismissCause, DragValue, Edit, Event, Flow, Geometry, Press, PressOut, Zone,
+};
+use crate::value::Value;
+
+/// The element a behaviour listens on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Target<'a> {
+    id: Id,
+    area: Id,
+    handles: &'a [Id],
+}
+
+impl<'a> Target<'a> {
+    #[must_use]
+    pub fn new(id: impl Into<Id>) -> Self {
+        let id = id.into();
+        Self {
+            id,
+            area: id,
+            handles: &[],
+        }
+    }
+    /// Measures against `area` instead: the plot a handle moves in.
+    #[must_use]
+    pub fn area(mut self, area: impl Into<Id>) -> Self {
+        self.area = area.into();
+        self
+    }
+    /// Takes presses on `handles` instead of on the element itself: the rows of a list.
+    #[must_use]
+    pub const fn handles(mut self, handles: &'a [Id]) -> Self {
+        self.handles = handles;
+        self
+    }
+    fn owns(&self, id: Id) -> bool {
+        if self.handles.is_empty() {
+            self.id == id
+        } else {
+            self.handles.contains(&id)
+        }
+    }
+}
+
+impl<T: Into<Id>> From<T> for Target<'_> {
+    fn from(id: T) -> Self {
+        Self::new(id)
+    }
+}
+
+/// What a behaviour did this frame, and how its element should look.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Action<O> {
+    pub out: Vec<O>,
+    /// Whether the behaviour used any input this frame.
+    pub consumed: bool,
+    /// Whether a gesture is open.
+    pub open: bool,
+    pub hovered: bool,
+    /// Whether to draw the keyboard focus ring.
+    pub focus_ring: bool,
+}
+
+impl<O> Action<O> {
+    fn with<U>(self, out: Vec<U>) -> Action<U> {
+        Action {
+            out,
+            consumed: self.consumed,
+            open: self.open,
+            hovered: self.hovered,
+            focus_ring: self.focus_ring,
+        }
+    }
+}
+
+impl<O: PartialEq> Action<O> {
+    #[must_use]
+    pub fn has(&self, out: &O) -> bool {
+        self.out.contains(out)
+    }
+}
+
+impl<T: PartialEq> Action<Edit<T>> {
+    /// The finished changes, `(before, after)`: one undo step each.
+    pub fn commits(&self) -> impl Iterator<Item = (&T, &T)> {
+        self.out.iter().filter_map(Edit::committed)
+    }
+    /// Whether the value moved this frame, a cancel's restore included.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.out
+            .iter()
+            .any(|e| matches!(e, Edit::Preview { .. } | Edit::Cancel { .. }))
+    }
+}
+
+/// A behaviour's state on one element, and what that element holds of the pointer.
+#[derive(Default)]
+struct Slot<S> {
+    state: S,
+    primary: Option<Id>,
+    other: Option<(Button, Id)>,
+    at: Vec2,
+    focused: bool,
+}
+
+/// The value from before a [`Bind`] gesture, in the model's own type.
+struct Saved<P, S>(Option<P>, PhantomData<fn() -> S>);
+
+impl<P, S> Default for Saved<P, S> {
+    fn default() -> Self {
+        Self(None, PhantomData)
+    }
+}
+
+/// Runs behaviours on this frame's `Ui`. It holds nothing itself, so make one wherever it helps.
+#[derive(Debug)]
+pub struct Cx<'u> {
+    ui: &'u mut Ui,
+}
+
+impl<'u> Cx<'u> {
+    #[must_use]
+    pub const fn new(ui: &'u mut Ui) -> Self {
+        Self { ui }
+    }
+
+    #[must_use]
+    pub const fn ui(&mut self) -> &mut Ui {
+        self.ui
+    }
+
+    /// Runs `behavior` on `target`, writing `value` as the hand moves. Call it every frame the
+    /// element is built; an element nobody touches costs a few lookups.
+    pub fn run<'a, B: Behavior>(
+        &mut self,
+        target: impl Into<Target<'a>>,
+        behavior: &B,
+        value: &mut B::Value,
+    ) -> Action<B::Out> {
+        let target = target.into();
+        let (ui, id) = (&mut *self.ui, target.id);
+        let key = (id, TypeId::of::<B::State>());
+        let turn = router::turn(ui);
+        let mut action = Action {
+            out: Vec::new(),
+            consumed: false,
+            open: router::is_open(ui, key),
+            hovered: ui.hovered_id().is_some_and(|h| target.owns(h)),
+            focus_ring: ui.focus_visible(id),
+        };
+        let touched = action.open
+            || action.hovered
+            || ui.focused(id)
+            || ui.hovered_within(id)
+            || router::has_slot_state(ui, key)
+            || ui.edits().iter().any(|(k, _)| target.owns(*k));
+        if !touched {
+            return action;
+        }
+
+        let mut slot = std::mem::take(ui.local::<Slot<B::State>>(id));
+        let text = if B::wants_text(&slot.state) {
+            let typed = ui.take_text(id).unwrap_or_default();
+            let pasted = ui.focused(id).then(|| ui.take_paste()).flatten();
+            typed + pasted.as_deref().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let g = Geometry::new(ui.rect(target.area).unwrap_or_default());
+        for event in events(
+            ui,
+            &target,
+            &mut slot,
+            turn,
+            turn.escape == Some(key),
+            &text,
+        ) {
+            let Flow {
+                out,
+                consumed,
+                wake,
+            } = behavior.event(&mut slot.state, value, &event, &g);
+            action.out.extend(out);
+            action.consumed |= consumed;
+            if wake {
+                ui.request_frame();
+            }
+        }
+        action.open = B::is_open(&slot.state);
+        router::mark_gesture(ui, key, action.open);
+        router::mark_slot_state(
+            ui,
+            key,
+            slot.focused || slot.primary.is_some() || slot.other.is_some(),
+        );
+        *ui.local::<Slot<B::State>>(id) = slot;
+        action
+    }
+
+    /// The state [`Cx::run`] keeps for `B` on `id`: a marquee's box, a drag's ghost, a draft.
+    pub fn state<B: Behavior>(&mut self, id: impl Into<Id>) -> &B::State {
+        &self.ui.local::<Slot<B::State>>(id).state
+    }
+
+    /// A button.
+    pub fn press<'a>(&mut self, target: impl Into<Target<'a>>, press: &Press) -> Action<PressOut> {
+        self.run(target, press, &mut ())
+    }
+
+    /// Drags a control's [`Value`], such as a bound plugin param, with whole host gestures. The
+    /// value supplies the id, the default and the steps; Escape puts its old value back.
+    pub fn value(&mut self, v: &mut impl Value, drag: &DragValue) -> Action<Edit<f64>> {
+        let drag = drag.default(v.default_norm()).steps(v.steps());
+        let action = self.run(v.hit_id(), &drag, &mut v.norm());
+        for edit in &action.out {
+            match *edit {
+                Edit::Begin { .. } => v.begin(),
+                Edit::Preview { value } => v.set(value),
+                Edit::Commit { .. } => v.end(),
+                Edit::Cancel { restore } => {
+                    v.set(restore);
+                    v.end();
+                }
+            }
+        }
+        action
+    }
+
+    /// Closes the open layer `id` on Escape or a press outside it and `keep`, which names the
+    /// button that toggles it. Only the topmost open layer hears either, and an open gesture
+    /// hears Escape first. Call it every frame, open or not.
+    pub fn dismiss(
+        &mut self,
+        id: impl Into<Id>,
+        keep: &[&str],
+        layer: &Dismiss,
+        open: &mut bool,
+    ) -> Option<DismissCause> {
+        let (ui, id) = (&mut *self.ui, id.into());
+        let key = (id, TypeId::of::<Dismiss>());
+        let turn = router::turn(ui);
+        let mut cause = None;
+        if *open {
+            let escape = ui.keys().iter().find(|k| k.key == Key::Escape);
+            let event = if let Some(&press) = escape.filter(|_| turn.escape == Some(key)) {
+                Some(Event::Key { press, ring: false })
+            } else {
+                let ids: Vec<&str> = std::iter::once(id.as_str())
+                    .chain(keep.iter().copied())
+                    .collect();
+                (turn.top_layer == Some(key) && ui.clicked_outside(&ids)).then_some(Event::Outside)
+            };
+            if let Some(event) = event {
+                let flow = layer.event(&mut (), open, &event, &Geometry::default());
+                cause = flow.out.first().copied();
+            }
+        }
+        router::mark_layer(ui, key, *open);
+        cause
+    }
+
+    /// The rects of `ids` from the last paint, for [`super::Reorder`]. One not painted is empty,
+    /// so the indices still match.
+    #[must_use]
+    pub fn rects(&self, ids: &[Id]) -> Vec<Rect> {
+        ids.iter()
+            .map(|id| self.ui.rect(*id).unwrap_or_default())
+            .collect()
+    }
+
+    /// Those of `ids` really under the pointer, past clipping and overlays: the zones for
+    /// [`super::DragDrop`]. Give a drag ghost no id, or it covers them.
+    #[must_use]
+    pub fn zones(&self, ids: &[Id]) -> Vec<Zone> {
+        ids.iter()
+            .filter(|id| self.ui.hovered_within(**id))
+            .filter_map(|&id| self.ui.rect(id).map(|rect| Zone { id, rect }))
+            .collect()
+    }
+}
+
+/// This frame's input as events for one element, in the order they must be heard.
+fn events<'t, S>(
+    ui: &Ui,
+    target: &Target<'_>,
+    slot: &mut Slot<S>,
+    turn: Turn,
+    owns_escape: bool,
+    text: &'t str,
+) -> Vec<Event<'t>> {
+    let mut out = Vec::new();
+    let mods: Mods = ui.mods();
+    let hovered = ui.hovered_id();
+    let edit_on = |want: Capture| {
+        ui.edits()
+            .iter()
+            .find(|(k, e)| *e == want && target.owns(*k))
+            .map(|(k, _)| *k)
+    };
+    let (began, ended) = (edit_on(Capture::Begin), edit_on(Capture::End));
+
+    let focused = ui.focused(target.id);
+    let escape = ui.keys().iter().find(|k| k.key == Key::Escape);
+    if let Some(&press) = escape {
+        // `Ui` drops the capture and the focus on Escape, whoever it was for.
+        if owns_escape {
+            out.push(Event::Key { press, ring: false });
+        } else if slot.primary.is_some() || slot.other.is_some() {
+            out.push(Event::Lost);
+        } else if slot.focused && !focused {
+            out.push(Event::Blur);
+        }
+        slot.primary = None;
+        slot.other = None;
+    } else {
+        let held = |k| ui.active(k) && turn.now.primary;
+        if slot.primary.is_some_and(|k| ended != Some(k) && !held(k)) {
+            out.push(Event::Lost);
+            slot.primary = None;
+        }
+        if slot.focused && !focused {
+            out.push(Event::Blur);
+        }
+    }
+    slot.focused = focused;
+    if !text.is_empty() {
+        out.push(Event::Text(text));
+    }
+    if focused {
+        let ring = ui.focus_visible(target.id);
+        out.extend(
+            ui.keys()
+                .iter()
+                .filter(|k| k.key != Key::Escape)
+                .map(|&press| Event::Key { press, ring }),
+        );
+    }
+
+    let was = slot.at;
+    slot.at = ui.last_pointer().unwrap_or(was);
+    let pos = slot.at;
+    if let Some(k) = began {
+        slot.primary = Some(k);
+        let clicks = if ui.double_click(k) {
+            2
+        } else if ui.triple_clicked(k) {
+            3
+        } else {
+            1
+        };
+        out.push(Event::press(pos, Button::Primary, clicks, mods));
+    }
+    for button in [Button::Secondary, Button::Middle] {
+        // A middle press pans the surface under whatever it landed on; a menu is for one element.
+        let here = hovered.filter(|h| {
+            target.owns(*h) || button == Button::Middle && ui.hovered_within(target.id)
+        });
+        if turn.now.contains(button)
+            && !turn.was.contains(button)
+            && let Some(k) = here
+        {
+            slot.other = Some((button, k));
+            out.push(Event::press(pos, button, 1, mods));
+        }
+    }
+    if slot.primary.is_some() || slot.other.is_some() {
+        // Every frame, moved or not, so a modifier pressed at rest takes effect.
+        out.push(Event::Move { pos, mods });
+        out.push(Event::Tick { now: ui.clock_s() });
+    }
+    let delta = ui.wheel_in(target.id);
+    if delta != Vec2::ZERO {
+        out.push(Event::Wheel { pos, delta, mods });
+    }
+    if let Some(k) = slot.primary.filter(|k| ended == Some(*k)) {
+        slot.primary = None;
+        out.push(Event::Release {
+            pos,
+            button: Button::Primary,
+            over: hovered == Some(k),
+            mods,
+        });
+    }
+    if let Some((button, k)) = slot.other.filter(|(b, _)| !turn.now.contains(*b)) {
+        slot.other = None;
+        let over = if button == Button::Secondary {
+            ui.clicked_with(k, Button::Secondary)
+        } else {
+            hovered == Some(k)
+        };
+        out.push(Event::Release {
+            pos,
+            button,
+            over,
+            mods,
+        });
+    }
+    out
+}
+
+/// A model value seen through a mapping: a frequency dragged on a log scale, a number edited as
+/// text. The edits come out in the model's own type, and a cancel restores the model's own value,
+/// so a mapping that rounds loses nothing.
+///
+/// ```
+/// use morf_kit::behavior::{Bind, Cx, DragValue};
+///
+/// fn cutoff(ui: &mut morf::Ui, hz: &mut f64) {
+///     let (norm, plain) = (|hz: &f64| (hz / 20.0).log(1000.0), |n: &f64| 20.0 * 1000_f64.powf(*n));
+///     Bind::new(hz, norm, plain).drive(&mut Cx::new(ui), "cutoff", &DragValue::vertical());
+/// }
+/// ```
+#[derive(Debug)]
+pub struct Bind<'a, P, V, M> {
+    part: &'a mut P,
+    view: V,
+    model: M,
+}
+
+impl<'a, P: Clone + PartialEq + 'static, V, M> Bind<'a, P, V, M> {
+    /// Shows `part` as `view(part)` and writes it back as `model(value)`.
+    #[must_use]
+    pub const fn new<T>(part: &'a mut P, view: V, model: M) -> Self
+    where
+        V: Fn(&P) -> T,
+        M: Fn(&T) -> P,
+    {
+        Self { part, view, model }
+    }
+
+    /// Runs `behavior` on the mapped value.
+    pub fn drive<'t, T, B>(
+        self,
+        cx: &mut Cx<'_>,
+        target: impl Into<Target<'t>>,
+        behavior: &B,
+    ) -> Action<Edit<P>>
+    where
+        B: Behavior<Value = T, Out = Edit<T>>,
+        V: Fn(&P) -> T,
+        M: Fn(&T) -> P,
+    {
+        let target = target.into();
+        let mut shown = (self.view)(self.part);
+        let mut action = cx.run(target, behavior, &mut shown);
+        if action.out.is_empty() {
+            return action.with(Vec::new());
+        }
+        let saved = &mut cx.ui.local::<Saved<P, B::State>>(target.id).0;
+        let edits = std::mem::take(&mut action.out)
+            .into_iter()
+            .map(|edit| match edit {
+                Edit::Begin { .. } => {
+                    *saved = Some(self.part.clone());
+                    Edit::Begin {
+                        before: self.part.clone(),
+                    }
+                }
+                Edit::Preview { value } => {
+                    *self.part = (self.model)(&value);
+                    Edit::Preview {
+                        value: self.part.clone(),
+                    }
+                }
+                Edit::Commit { .. } => {
+                    let after = self.part.clone();
+                    Edit::Commit {
+                        before: saved.take().unwrap_or_else(|| after.clone()),
+                        after,
+                    }
+                }
+                Edit::Cancel { .. } => {
+                    if let Some(before) = saved.take() {
+                        *self.part = before;
+                    }
+                    Edit::Cancel {
+                        restore: self.part.clone(),
+                    }
+                }
+            })
+            .collect();
+        action.with(edits)
+    }
+}
