@@ -11,13 +11,24 @@
 //!   overlay, focus + IME text input, and an animated stereo meter + waveform canvas.
 //! - `ResizePolicy::Proportional` supporting rapid host size & DPI transitions (`1.0x..=2.0x`).
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use moose_core::editor::PluginContext;
 use moose_core::local_params::LocalParams;
-use moose_morf::{Params as UiParams, PluginEditor, TypedBridge};
+use moose_morf::{
+    Backdrop, EditorWindows, OpenedWindow, Params as UiParams, Placement, PluginEditor,
+    PluginWindowEvent, TypedBridge, WindowId, WindowRefused, WindowRequest,
+};
+use moose_params::FloatParamReadF32;
 use morf::prelude::*;
+use morf::widgets::{
+    Clipboard as WidgetClipboard, EditKind, Key as WidgetKey, Modifiers as WidgetModifiers,
+    TextInput,
+};
 use morf_geometry::Point;
 
 use crate::params::{FilterMode, MetapluginParams, MetapluginParamsParamId as P};
@@ -33,11 +44,198 @@ pub const MAX_EDITOR_SIZE: (u32, u32) = (1600, 1100);
 const KNOB_SENSITIVITY_PX: f32 = 140.0;
 const TAB_TITLES: [&str; 3] = ["Main", "Strokes & Text", "Presets"];
 
+const PROBE_WIDGET_IDS: [&str; 22] = [
+    "knob_gain",
+    "knob_drive",
+    "knob_mix",
+    "knob_cutoff",
+    "knob_reso",
+    "slider_drive",
+    "note_input",
+    "num_drive",
+    "ctx_target",
+    "ctx_menu",
+    "ctx_scrim",
+    "ctx_item_boost",
+    "ctx_item_reset",
+    "ctx_bg_btn",
+    "scroll_contract_v",
+    "scroll_contract_h",
+    "status_scroll_panel",
+    "toggle_popup",
+    "toggle_overlay",
+    "tab_0",
+    "tab_1",
+    "tab_2",
+];
+
+/// Immutable snapshot of live layout geometry and interaction telemetry published by [`MetapluginView`].
+#[derive(Debug, Clone, Default)]
+pub struct ContractSnapshot {
+    /// Monotonic count of `View::build` frames completed.
+    pub frames_built: u64,
+    /// Last-laid-out logical rects for all inspectable contract widgets.
+    pub rects: BTreeMap<String, Rect>,
+    /// Currently focused contract widget ID, if any.
+    pub focused_id: Option<String>,
+    /// Whether MORF currently reports text/numeric keyboard focus (`Ui::focus_is_text`).
+    pub focus_is_text: bool,
+    /// Whether `knob_gain` currently owns an active pointer drag.
+    pub knob_gain_active: bool,
+    /// Last observed normalized value of `knob_gain`.
+    pub knob_gain_norm: f64,
+    /// Current text inside `note_input`.
+    pub note_text: String,
+    /// Current byte caret offset in `note_input`.
+    pub note_caret: usize,
+    /// Current byte selection range `(start, end)` in `note_input`.
+    pub note_selection: (usize, usize),
+    /// Number of times `Enter` committed `note_input`.
+    pub note_commits: u64,
+    /// Number of times `Escape` reverted `note_input`.
+    pub note_cancels: u64,
+    /// Current text displayed/edited in `num_drive`.
+    pub num_text: String,
+    /// Whether `num_drive` is actively being edited.
+    pub num_editing: bool,
+    /// Number of times `Enter` committed `num_drive`.
+    pub num_commits: u64,
+    /// Number of times `Escape` reverted `num_drive`.
+    pub num_cancels: u64,
+    /// Whether the right-click context menu overlay is open.
+    pub ctx_menu_open: bool,
+    /// Last picked context menu action (`"boost"` or `"reset"`).
+    pub ctx_last_action: Option<String>,
+    /// Total number of context menu actions picked.
+    pub ctx_action_count: u64,
+    /// Total number of clicks received by the background button (`ctx_bg_btn`).
+    pub ctx_bg_clicks: u64,
+    /// Current vertical scroll offset of `scroll_contract_v`.
+    pub scroll_v_y: f32,
+    /// Current horizontal scroll offset of `scroll_contract_h`.
+    pub scroll_h_x: f32,
+    /// Current vertical scroll offset of `status_scroll_panel`.
+    pub status_scroll_y: f32,
+    /// Whether the child/popup plugin window is currently open.
+    pub popup_open: bool,
+    /// Whether opening the child/popup window consumed a genuine OS [`UserIntent`].
+    pub popup_used_real_intent: bool,
+    /// Total frames built by the child/popup plugin window.
+    pub popup_frames: u64,
+    /// Total clicks recorded inside the child/popup plugin window.
+    pub popup_clicks: u64,
+    /// Last laid-out logical rect of the interactive `popup_action` button inside the popup.
+    pub popup_action_rect: Option<Rect>,
+    /// Last logical host viewport `(width, height)` reported via `viewport_changed`.
+    pub viewport_logical: (f32, f32),
+    /// Last OS DPI scale reported via `viewport_changed`.
+    pub viewport_os_dpi: f64,
+    /// Last effective DPI scale (`host_override.unwrap_or(os_dpi)`) from `ViewportState::dpi_scale`.
+    pub viewport_effective_dpi: f64,
+    /// Last effective zoom reported via `viewport_changed`.
+    pub viewport_effective_zoom: f32,
+    /// Last modifier flags `(shift, ctrl, alt, meta)` observed by `Ui::mods`.
+    pub last_mods: (bool, bool, bool, bool),
+}
+
+impl ContractSnapshot {
+    /// Center point `(x, y)` in logical coordinates for widget `id`, if laid out.
+    #[must_use]
+    pub fn center_of(&self, id: &str) -> Option<(f32, f32)> {
+        let r = self.rects.get(id)?;
+        Some((r.x + r.w * 0.5, r.y + r.h * 0.5))
+    }
+}
+
+/// Thread-safe, poison-tolerant test-probe handle shared between integration tests and [`MetapluginView`].
+#[derive(Debug, Clone, Default)]
+pub struct ContractProbe {
+    inner: Arc<Mutex<ContractSnapshot>>,
+}
+
+impl ContractProbe {
+    /// Create a fresh empty probe.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clone the latest [`ContractSnapshot`].
+    #[must_use]
+    pub fn snapshot(&self) -> ContractSnapshot {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut ContractSnapshot)) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard);
+    }
+}
+
+struct UiClipboard<'a> {
+    ui: &'a mut Ui,
+}
+
+impl WidgetClipboard for UiClipboard<'_> {
+    fn get_text(&self) -> Option<String> {
+        self.ui.clipboard_in()
+    }
+
+    fn set_text(&mut self, text: &str) {
+        self.ui.set_clipboard(text.to_owned());
+    }
+}
+
+struct PopupContractView {
+    probe: Option<ContractProbe>,
+    clicks: u64,
+}
+
+impl View for PopupContractView {
+    fn build(&mut self, ui: &mut Ui) -> El {
+        if ui.clicked("popup_action") {
+            self.clicks += 1;
+        }
+        if let Some(probe) = &self.probe {
+            let clicks = self.clicks;
+            let action_rect = ui.rect("popup_action");
+            if action_rect.is_none() {
+                ui.request_frame();
+            }
+            probe.update(|s| {
+                s.popup_open = true;
+                s.popup_frames = s.popup_frames.saturating_add(1);
+                s.popup_clicks = clicks;
+                s.popup_action_rect = action_rect;
+            });
+        }
+        col![
+            text("MORF Child Popup").text_size(13.5).fill(Role::Ink),
+            row![
+                text(format!("Popup Clicks: {}", self.clicks))
+                    .text_size(11.5)
+                    .fill(Role::Ink)
+            ]
+            .pad(Padding::xy(M.px(), Xs.px()))
+            .fill(Role::Primary)
+            .radius(6.0)
+            .id("popup_action"),
+        ]
+        .gap(S)
+        .pad(M)
+        .full()
+        .fill(Role::Surface)
+    }
+}
+
+type PopupOpenReply = Rc<RefCell<Option<Result<OpenedWindow, WindowRefused>>>>;
+
 /// Stateful MORF 2 `View` driving the `MORF Metaplugin` UI.
-#[derive(Debug)]
 pub struct MetapluginView {
     params: UiParams<P>,
     shared: Arc<MetapluginParams>,
+    windows: Option<EditorWindows>,
+    probe: Option<ContractProbe>,
     overlay_open: bool,
     ime_preedit: String,
     active_drag: Option<P>,
@@ -46,15 +244,56 @@ pub struct MetapluginView {
     meter_r: f32,
     anim_phase: f32,
     viewport_summary: String,
+    viewport_logical: (f32, f32),
+    viewport_os_dpi: f64,
+    viewport_effective_dpi: f64,
+    viewport_effective_zoom: f32,
     last_tab: u32,
+    note_editor: TextInput,
+    note_was_focused: bool,
+    note_commits: u64,
+    note_cancels: u64,
+    num_editor: TextInput,
+    num_was_focused: bool,
+    num_commits: u64,
+    num_cancels: u64,
+    ctx_menu_open: bool,
+    ctx_last_action: Option<String>,
+    ctx_action_count: u64,
+    ctx_bg_clicks: u64,
+    popup_id: Option<WindowId>,
+    popup_reply: Option<PopupOpenReply>,
+    popup_used_real_intent: bool,
+}
+
+impl std::fmt::Debug for MetapluginView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetapluginView")
+            .field("overlay_open", &self.overlay_open)
+            .field("ctx_menu_open", &self.ctx_menu_open)
+            .field("popup_open", &self.popup_id.is_some())
+            .field("last_tab", &self.last_tab)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MetapluginView {
     /// Construct a host-connected view from a Moose [`PluginContext`] and shared parameter store.
     #[must_use]
     pub fn from_context(ctx: PluginContext, shared: Arc<MetapluginParams>) -> Self {
+        Self::from_context_with_windows(ctx, shared, None, None)
+    }
+
+    /// Construct a host-connected view with optional [`EditorWindows`] and [`ContractProbe`].
+    #[must_use]
+    pub fn from_context_with_windows(
+        ctx: PluginContext,
+        shared: Arc<MetapluginParams>,
+        windows: Option<EditorWindows>,
+        probe: Option<ContractProbe>,
+    ) -> Self {
         let params = UiParams::new(shared.clone(), TypedBridge::new(0), Some(ctx));
-        Self::new(params, shared)
+        Self::new(params, shared, windows, probe)
     }
 
     /// Construct a standalone/headless view bound directly to `shared` without a live DAW host.
@@ -62,14 +301,23 @@ impl MetapluginView {
     pub fn headless(shared: Arc<MetapluginParams>) -> Self {
         let local = LocalParams::new(shared.clone());
         let params = UiParams::local(&local, || {});
-        Self::new(params, shared)
+        Self::new(params, shared, None, None)
     }
 
-    fn new(params: UiParams<P>, shared: Arc<MetapluginParams>) -> Self {
+    fn new(
+        params: UiParams<P>,
+        shared: Arc<MetapluginParams>,
+        windows: Option<EditorWindows>,
+        probe: Option<ContractProbe>,
+    ) -> Self {
         let last_tab = shared.active_tab_index();
+        let initial_note = shared.note_text_string();
+        let initial_drive = format!("{:.2}", shared.drive.value());
         Self {
             params,
             shared,
+            windows,
+            probe,
             overlay_open: false,
             ime_preedit: String::new(),
             active_drag: None,
@@ -81,18 +329,60 @@ impl MetapluginView {
                 "{}x{} @ 1.00x",
                 DEFAULT_EDITOR_SIZE.0, DEFAULT_EDITOR_SIZE.1
             ),
+            viewport_logical: (DEFAULT_EDITOR_SIZE.0 as f32, DEFAULT_EDITOR_SIZE.1 as f32),
+            viewport_os_dpi: 1.0,
+            viewport_effective_dpi: 1.0,
+            viewport_effective_zoom: 1.0,
             last_tab,
+            note_editor: TextInput::with_text(initial_note, false, 32).with_max_len(Some(256)),
+            note_was_focused: false,
+            note_commits: 0,
+            note_cancels: 0,
+            num_editor: TextInput::with_text(initial_drive, false, 16).with_max_len(Some(24)),
+            num_was_focused: false,
+            num_commits: 0,
+            num_cancels: 0,
+            ctx_menu_open: false,
+            ctx_last_action: None,
+            ctx_action_count: 0,
+            ctx_bg_clicks: 0,
+            popup_id: None,
+            popup_reply: None,
+            popup_used_real_intent: false,
         }
     }
 
     /// Build the Moose [`PluginEditor`] wired with `ResizePolicy::Proportional`.
     #[must_use]
     pub fn plugin_editor(shared: Arc<MetapluginParams>) -> PluginEditor {
-        PluginEditor::new(
+        PluginEditor::new_with_windows(
             "MORF Metaplugin",
             DEFAULT_EDITOR_SIZE,
             MIN_EDITOR_SIZE,
-            move |ctx| Self::from_context(ctx, shared.clone()),
+            move |ctx, wins| Self::from_context_with_windows(ctx, shared.clone(), Some(wins), None),
+        )
+        .with_bounds(Self::bounds())
+        .with_resize_policy(ResizePolicy::Proportional)
+    }
+
+    /// Build the Moose [`PluginEditor`] instrumented with a [`ContractProbe`] for OS integration tests.
+    #[must_use]
+    pub fn plugin_editor_with_probe(
+        shared: Arc<MetapluginParams>,
+        probe: ContractProbe,
+    ) -> PluginEditor {
+        PluginEditor::new_with_windows(
+            "MORF Metaplugin",
+            DEFAULT_EDITOR_SIZE,
+            MIN_EDITOR_SIZE,
+            move |ctx, wins| {
+                Self::from_context_with_windows(
+                    ctx,
+                    shared.clone(),
+                    Some(wins),
+                    Some(probe.clone()),
+                )
+            },
         )
         .with_bounds(Self::bounds())
         .with_resize_policy(ResizePolicy::Proportional)
@@ -141,49 +431,102 @@ impl MetapluginView {
         self.overlay_open = open;
     }
 
+    fn map_widget_key(key: Key) -> Option<WidgetKey> {
+        match key {
+            Key::Left => Some(WidgetKey::Left),
+            Key::Right => Some(WidgetKey::Right),
+            Key::Up => Some(WidgetKey::Up),
+            Key::Down => Some(WidgetKey::Down),
+            Key::Home => Some(WidgetKey::Home),
+            Key::End => Some(WidgetKey::End),
+            Key::Backspace => Some(WidgetKey::Backspace),
+            Key::Delete => Some(WidgetKey::Delete),
+            Key::Enter => Some(WidgetKey::Enter),
+            Key::Escape => Some(WidgetKey::Escape),
+            Key::Char(c) => Some(WidgetKey::Char(c)),
+            _ => None,
+        }
+    }
+
+    fn map_widget_mods(mods: Mods) -> WidgetModifiers {
+        WidgetModifiers {
+            shift: mods.shift,
+            alt: mods.alt,
+            ctrl_or_cmd: mods.ctrl || mods.meta,
+        }
+    }
+
     fn process_note_input(&mut self, ui: &mut Ui) {
         if !ui.focused("note_input") {
+            if self.note_was_focused {
+                self.note_was_focused = false;
+                if ui.keys().iter().any(|k| k.key == Key::Escape) {
+                    self.ime_preedit.clear();
+                    let mut clip = UiClipboard { ui };
+                    let _ = self.note_editor.handle_key(
+                        WidgetKey::Escape,
+                        WidgetModifiers::default(),
+                        &mut clip,
+                    );
+                    self.shared.set_note_text(self.note_editor.text());
+                    self.note_cancels = self.note_cancels.saturating_add(1);
+                    return;
+                }
+            }
+            let persisted = self.shared.note_text_string();
+            if self.note_editor.text() != persisted {
+                self.note_editor =
+                    TextInput::with_text(persisted, false, 32).with_max_len(Some(256));
+            }
             return;
         }
-        let mut current = self.shared.note_text_string();
-        let mut modified = false;
+        if !self.note_was_focused {
+            let persisted = self.shared.note_text_string();
+            self.note_editor = TextInput::with_text(persisted, false, 32).with_max_len(Some(256));
+            self.note_was_focused = true;
+        }
 
+        let prev_text = self.note_editor.text().to_owned();
         let keys = ui.keys().to_vec();
-        for press in keys {
-            match press.key {
-                Key::Backspace => {
-                    if current.pop().is_some() {
-                        modified = true;
+        let mut saw_enter = false;
+        let mut saw_escape = false;
+        let mut backspaces = Vec::new();
+
+        // Phase 1: navigation, selection, clipboard shortcuts, and forward-delete before text insertion.
+        {
+            let mut clip = UiClipboard { ui };
+            for press in &keys {
+                match press.key {
+                    Key::Enter => saw_enter = true,
+                    Key::Escape => saw_escape = true,
+                    Key::Backspace => backspaces.push(press.mods),
+                    Key::Char(_) if !(press.mods.ctrl || press.mods.meta) => {
+                        // Printable characters arrive via `Ui::take_text("note_input")`.
+                    }
+                    other => {
+                        if let Some(wk) = Self::map_widget_key(other) {
+                            let _ = self.note_editor.handle_key(
+                                wk,
+                                Self::map_widget_mods(press.mods),
+                                &mut clip,
+                            );
+                        }
                     }
                 }
-                Key::Escape => {
-                    self.ime_preedit.clear();
-                }
-                Key::Char('v' | 'V') if press.mods.ctrl || press.mods.meta => {
-                    if let Some(pasted) = ui.take_paste().or_else(|| ui.clipboard_in()) {
-                        current.extend(pasted.chars().filter(|c| !c.is_control()));
-                        modified = true;
-                    }
-                }
-                Key::Char('c' | 'C') if press.mods.ctrl || press.mods.meta => {
-                    ui.set_clipboard(current.clone());
-                }
-                _ => {}
             }
         }
 
+        // Phase 2: typed text, clipboard paste, and IME preedit/commit.
         if let Some(typed) = ui.take_text("note_input") {
             let clean: String = typed.chars().filter(|c| !c.is_control()).collect();
             if !clean.is_empty() {
-                current.push_str(&clean);
-                modified = true;
+                self.note_editor.insert_str(&clean, EditKind::Typing);
             }
         }
         if let Some(pasted) = ui.take_paste() {
             let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
             if !clean.is_empty() {
-                current.push_str(&clean);
-                modified = true;
+                self.note_editor.insert_str(&clean, EditKind::Other);
             }
         }
 
@@ -201,16 +544,220 @@ impl MetapluginView {
             }
         }
 
-        if modified {
-            // Keep persisted note text bounded for predictable rendering and state sizes.
-            if current.len() > 256 {
-                let mut end = 256;
-                while !current.is_char_boundary(end) && end > 0 {
-                    end -= 1;
-                }
-                current.truncate(end);
+        // Phase 3: backspace after any text coalesced in the same frame.
+        if !backspaces.is_empty() {
+            let mut clip = UiClipboard { ui };
+            for mods in backspaces {
+                let _ = self.note_editor.handle_key(
+                    WidgetKey::Backspace,
+                    Self::map_widget_mods(mods),
+                    &mut clip,
+                );
             }
-            self.shared.set_note_text(current);
+        }
+
+        // Phase 4: Escape reverts and releases focus; Enter commits and releases focus.
+        if saw_escape {
+            self.ime_preedit.clear();
+            let mut clip = UiClipboard { ui };
+            let _ = self.note_editor.handle_key(
+                WidgetKey::Escape,
+                WidgetModifiers::default(),
+                &mut clip,
+            );
+            self.shared.set_note_text(self.note_editor.text());
+            self.note_cancels = self.note_cancels.saturating_add(1);
+            self.note_was_focused = false;
+            ui.blur();
+            return;
+        }
+        if saw_enter {
+            let mut clip = UiClipboard { ui };
+            let _ = self.note_editor.handle_key(
+                WidgetKey::Enter,
+                WidgetModifiers::default(),
+                &mut clip,
+            );
+            self.shared.set_note_text(self.note_editor.text());
+            self.note_commits = self.note_commits.saturating_add(1);
+            self.note_was_focused = false;
+            ui.blur();
+            return;
+        }
+
+        if self.note_editor.text() != prev_text {
+            self.shared.set_note_text(self.note_editor.text());
+        }
+    }
+
+    fn process_num_drive(&mut self, ui: &mut Ui) {
+        if !ui.focused("num_drive") {
+            if self.num_was_focused {
+                self.num_was_focused = false;
+                if ui.keys().iter().any(|k| k.key == Key::Escape) {
+                    self.num_cancels = self.num_cancels.saturating_add(1);
+                }
+            }
+            let formatted = format!("{:.2}", self.shared.drive.value());
+            if self.num_editor.text() != formatted {
+                self.num_editor = TextInput::with_text(formatted, false, 16).with_max_len(Some(24));
+            }
+            return;
+        }
+        if !self.num_was_focused {
+            let formatted = format!("{:.2}", self.shared.drive.value());
+            self.num_editor = TextInput::with_text(formatted, false, 16).with_max_len(Some(24));
+            let mut clip = UiClipboard { ui };
+            let _ = self.num_editor.handle_key(
+                WidgetKey::Char('a'),
+                WidgetModifiers {
+                    ctrl_or_cmd: true,
+                    ..WidgetModifiers::default()
+                },
+                &mut clip,
+            );
+            self.num_was_focused = true;
+        }
+
+        let keys = ui.keys().to_vec();
+        let mut saw_enter = false;
+        let mut saw_escape = false;
+        let mut backspaces = Vec::new();
+
+        {
+            let mut clip = UiClipboard { ui };
+            for press in &keys {
+                match press.key {
+                    Key::Enter => saw_enter = true,
+                    Key::Escape => saw_escape = true,
+                    Key::Backspace => backspaces.push(press.mods),
+                    Key::Char(_) if !(press.mods.ctrl || press.mods.meta) => {}
+                    other => {
+                        if let Some(wk) = Self::map_widget_key(other) {
+                            let _ = self.num_editor.handle_key(
+                                wk,
+                                Self::map_widget_mods(press.mods),
+                                &mut clip,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(typed) = ui.take_text("num_drive") {
+            let clean: String = typed
+                .chars()
+                .filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | '%'))
+                .collect();
+            if !clean.is_empty() {
+                self.num_editor.insert_str(&clean, EditKind::Typing);
+            }
+        }
+
+        if !backspaces.is_empty() {
+            let mut clip = UiClipboard { ui };
+            for mods in backspaces {
+                let _ = self.num_editor.handle_key(
+                    WidgetKey::Backspace,
+                    Self::map_widget_mods(mods),
+                    &mut clip,
+                );
+            }
+        }
+
+        if saw_escape {
+            let formatted = format!("{:.2}", self.shared.drive.value());
+            self.num_editor = TextInput::with_text(formatted, false, 16).with_max_len(Some(24));
+            self.num_cancels = self.num_cancels.saturating_add(1);
+            self.num_was_focused = false;
+            ui.blur();
+            return;
+        }
+
+        if saw_enter {
+            let raw = self.num_editor.text().trim().replace(',', ".");
+            let parsed = if let Some(pct) = raw.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| v / 100.0)
+            } else {
+                raw.parse::<f64>().ok()
+            };
+            if let Some(val) = parsed.filter(|v| v.is_finite()) {
+                let clamped = val.clamp(0.0, 1.0);
+                self.params.set(P::Drive, clamped);
+                self.num_editor =
+                    TextInput::with_text(format!("{clamped:.2}"), false, 16).with_max_len(Some(24));
+                self.num_commits = self.num_commits.saturating_add(1);
+            }
+            self.num_was_focused = false;
+            ui.blur();
+        }
+    }
+
+    fn sync_popup_window(&mut self, ui: &mut Ui) {
+        let resolved = self
+            .popup_reply
+            .as_ref()
+            .and_then(|reply| reply.borrow_mut().take());
+        if let Some(res) = resolved {
+            self.popup_reply = None;
+            if let Ok(opened) = res {
+                self.popup_id = Some(opened.id);
+            }
+        }
+        if let Some(wins) = &self.windows {
+            for ev in wins.drain_events() {
+                if let PluginWindowEvent::Closed(id) = ev
+                    && self.popup_id == Some(id)
+                {
+                    self.popup_id = None;
+                    if let Some(probe) = &self.probe {
+                        probe.update(|s| s.popup_open = false);
+                    }
+                }
+            }
+            if let Some(id) = self.popup_id
+                && !wins.is_open(id)
+            {
+                self.popup_id = None;
+                if let Some(probe) = &self.probe {
+                    probe.update(|s| s.popup_open = false);
+                }
+            }
+        }
+        if ui.clicked("toggle_popup")
+            && let Some(wins) = &self.windows
+        {
+            if let Some(id) = self.popup_id.take() {
+                wins.close(id);
+                if let Some(probe) = &self.probe {
+                    probe.update(|s| {
+                        s.popup_open = false;
+                        s.popup_action_rect = None;
+                    });
+                }
+            } else if let Some(intent) = wins.take_intent() {
+                self.popup_used_real_intent = true;
+                let req = WindowRequest {
+                    title: "MORF Metaplugin Popup".into(),
+                    size: (260, 140),
+                    min_size: (180, 100),
+                    resizable: true,
+                    backdrop: Backdrop::Opaque,
+                    placement: Placement::Centered,
+                    focus: false,
+                };
+                self.popup_reply = Some(wins.queue_open(
+                    req,
+                    intent,
+                    PopupContractView {
+                        probe: self.probe.clone(),
+                        clicks: 0,
+                    },
+                ));
+            } else {
+                self.popup_used_real_intent = false;
+            }
         }
     }
 
@@ -231,16 +778,22 @@ impl MetapluginView {
             self.active_drag = None;
         }
 
-        if dy != 0.0 {
-            norm = (norm - dy / KNOB_SENSITIVITY_PX).clamp(0.0, 1.0);
-            self.params.update(param, f64::from(norm));
-        } else if wheel != 0.0 {
-            norm = (norm + wheel * 0.04).clamp(0.0, 1.0);
-            self.params.set(param, f64::from(norm));
-        } else if ui.clicked_with(id_str, Button::Secondary) {
+        let reset_requested = ui.double_click(id_str)
+            || (ui.clicked(id_str) && ui.mods().alt)
+            || ui.clicked_with(id_str, Button::Secondary);
+
+        if reset_requested {
             let def = self.params.default_norm(param);
             norm = def as f32;
             self.params.set(param, def);
+        } else if dy != 0.0 {
+            let sens = if ui.mods().shift { FINE_DRAG } else { 1.0 };
+            norm = (norm - (dy * sens) / KNOB_SENSITIVITY_PX).clamp(0.0, 1.0);
+            self.params.update(param, f64::from(norm));
+        } else if wheel != 0.0 {
+            // `Ui::wheel_over` uses scroll pixels (negative = wheel up, 40 px per notch).
+            norm = (norm - (wheel / 40.0) * 0.04).clamp(0.0, 1.0);
+            self.params.set(param, f64::from(norm));
         }
 
         let readout = self.params.text(param);
@@ -340,7 +893,7 @@ impl MetapluginView {
             norm = (norm + dx / track_w).clamp(0.0, 1.0);
             self.params.update(P::Drive, f64::from(norm));
         } else if wheel != 0.0 {
-            norm = (norm + wheel * 0.05).clamp(0.0, 1.0);
+            norm = (norm - (wheel / 40.0) * 0.05).clamp(0.0, 1.0);
             self.params.set(P::Drive, f64::from(norm));
         }
 
@@ -631,12 +1184,312 @@ impl MetapluginView {
 
             draws
         })
-        .h(92.0)
+        .h(62.0)
         .full_w()
         .radius(8.0)
         .fill(Role::Field)
         .stroke(Role::Dim, 1.0)
         .id("meter_waveform_canvas")
+    }
+
+    fn build_contract_strip(&mut self, ui: &mut Ui) -> El {
+        self.process_num_drive(ui);
+        self.sync_popup_window(ui);
+
+        if ui.clicked_with("ctx_target", Button::Secondary) {
+            self.ctx_menu_open = true;
+        }
+        if ui.clicked("ctx_bg_btn") {
+            self.ctx_bg_clicks = self.ctx_bg_clicks.saturating_add(1);
+        }
+
+        let num_focused = ui.focused("num_drive");
+        let num_display = if num_focused {
+            format!("{}|", self.num_editor.text())
+        } else {
+            format!("{:.2}", self.shared.drive.value())
+        };
+        let num_box = col![
+            text("Drive Num").text_size(10.5).fill(Role::Dim),
+            row![text(num_display).text_size(11.5).fill(Role::Ink)]
+                .pad(Padding::xy(S.px(), Xs.px()))
+                .size(78.0, 26.0)
+                .align(Align::Center)
+                .fill(Role::Field)
+                .radius(6.0)
+                .stroke(
+                    if num_focused { Role::Accent } else { Role::Dim },
+                    if num_focused { 1.5 } else { 1.0 },
+                )
+                .clip()
+                .focusable()
+                .a11y(A11y::new("Drive Numeric Input", "spinbutton"))
+                .id("num_drive"),
+        ]
+        .gap(Xs);
+
+        let ctx_target = row![text("R-Click Menu").text_size(11.5).fill(Role::Ink)]
+            .pad(Padding::xy(S.px(), Xs.px()))
+            .h(30.0)
+            .align(Align::Center)
+            .fill(if self.ctx_menu_open {
+                Role::Primary
+            } else {
+                Role::Raised
+            })
+            .radius(6.0)
+            .stroke(Role::Dim, 1.0)
+            .id("ctx_target");
+
+        let scroll_v = col![
+            text("V-Row 1").text_size(10.5).fill(Role::Ink),
+            text("V-Row 2").text_size(10.5).fill(Role::Dim),
+            text("V-Row 3").text_size(10.5).fill(Role::Ink),
+            text("V-Row 4").text_size(10.5).fill(Role::Dim),
+            text("V-Row 5").text_size(10.5).fill(Role::Ink),
+            text("V-Row 6").text_size(10.5).fill(Role::Dim),
+        ]
+        .gap(Xs)
+        .pad(Xs)
+        .size(96.0, 44.0)
+        .fill(Role::Field)
+        .radius(6.0)
+        .stroke(Role::Dim, 1.0)
+        .scroll_y()
+        .id("scroll_contract_v");
+
+        let scroll_h = row![
+            row![text("H1").text_size(10.5).fill(Role::Ink)]
+                .size(44.0, 24.0)
+                .center()
+                .fill(Role::Raised)
+                .radius(4.0),
+            row![text("H2").text_size(10.5).fill(Role::Ink)]
+                .size(44.0, 24.0)
+                .center()
+                .fill(Role::Raised)
+                .radius(4.0),
+            row![text("H3").text_size(10.5).fill(Role::Ink)]
+                .size(44.0, 24.0)
+                .center()
+                .fill(Role::Raised)
+                .radius(4.0),
+            row![text("H4").text_size(10.5).fill(Role::Ink)]
+                .size(44.0, 24.0)
+                .center()
+                .fill(Role::Raised)
+                .radius(4.0),
+            row![text("H5").text_size(10.5).fill(Role::Ink)]
+                .size(44.0, 24.0)
+                .center()
+                .fill(Role::Raised)
+                .radius(4.0),
+            row![text("H6").text_size(10.5).fill(Role::Ink)]
+                .size(44.0, 24.0)
+                .center()
+                .fill(Role::Raised)
+                .radius(4.0),
+        ]
+        .gap(Xs)
+        .pad(Xs)
+        .size(96.0, 44.0)
+        .align(Align::Center)
+        .fill(Role::Field)
+        .radius(6.0)
+        .stroke(Role::Dim, 1.0)
+        .scroll_x()
+        .id("scroll_contract_h");
+
+        let popup_btn = row![
+            text(if self.popup_id.is_some() {
+                "Close Popup"
+            } else {
+                "Open Popup"
+            })
+            .text_size(11.5)
+            .fill(Role::Ink)
+        ]
+        .pad(Padding::xy(S.px(), Xs.px()))
+        .h(30.0)
+        .align(Align::Center)
+        .fill(if self.popup_id.is_some() {
+            Role::Accent
+        } else {
+            Role::Raised
+        })
+        .radius(6.0)
+        .stroke(Role::Dim, 1.0)
+        .id("toggle_popup");
+
+        let bg_btn = row![
+            text(format!("Bg ({})", self.ctx_bg_clicks))
+                .text_size(11.5)
+                .fill(Role::Ink)
+        ]
+        .pad(Padding::xy(S.px(), Xs.px()))
+        .h(30.0)
+        .align(Align::Center)
+        .fill(Role::Raised)
+        .radius(6.0)
+        .stroke(Role::Dim, 1.0)
+        .id("ctx_bg_btn");
+
+        row![
+            num_box,
+            ctx_target,
+            scroll_v,
+            scroll_h,
+            popup_btn,
+            spacer(),
+            bg_btn,
+        ]
+        .gap(S)
+        .pad(Padding::xy(S.px(), Xs.px()))
+        .align(Align::Center)
+        .fill(Role::Surface)
+        .radius(8.0)
+        .stroke(Role::Dim, 1.0)
+    }
+
+    fn build_context_menu_overlays(&mut self, ui: &mut Ui) -> (El, El) {
+        if self.ctx_menu_open {
+            if ui.clicked("ctx_item_boost") {
+                self.ctx_last_action = Some("boost".to_owned());
+                self.ctx_action_count = self.ctx_action_count.saturating_add(1);
+                self.params.set(P::GainDb, 0.9);
+                self.ctx_menu_open = false;
+            } else if ui.clicked("ctx_item_reset") {
+                self.ctx_last_action = Some("reset".to_owned());
+                self.ctx_action_count = self.ctx_action_count.saturating_add(1);
+                let def = self.params.default_norm(P::GainDb);
+                self.params.set(P::GainDb, def);
+                self.ctx_menu_open = false;
+            } else if ui.clicked("ctx_scrim")
+                || (ui.keys().iter().any(|k| k.key == Key::Escape) && !ui.focus_is_text())
+            {
+                self.ctx_menu_open = false;
+            }
+        }
+
+        if !self.ctx_menu_open {
+            return (El::empty().overlay(), El::empty().overlay());
+        }
+
+        let scrim = block(Len::Fill, Len::Fill)
+            .fill(Color::from_rgba8(0, 0, 0, 24))
+            .id("ctx_scrim")
+            .full()
+            .overlay();
+
+        let menu_card = col![
+            text("Context Actions").text_size(11.5).fill(Role::Dim),
+            row![text("Boost Gain").text_size(11.5).fill(Role::Ink)]
+                .pad(Padding::xy(S.px(), Xs.px()))
+                .full_w()
+                .fill(Role::Surface)
+                .radius(4.0)
+                .stroke(Role::Dim, 1.0)
+                .id("ctx_item_boost"),
+            row![text("Reset Gain").text_size(11.5).fill(Role::Ink)]
+                .pad(Padding::xy(S.px(), Xs.px()))
+                .full_w()
+                .fill(Role::Surface)
+                .radius(4.0)
+                .stroke(Role::Dim, 1.0)
+                .id("ctx_item_reset"),
+        ]
+        .gap(Xs)
+        .pad(S)
+        .w(Len::Px(150.0))
+        .fill(Role::Raised)
+        .radius(8.0)
+        .stroke(Role::Accent, 1.5)
+        .id("ctx_menu")
+        .overlay_at(28.0, 220.0);
+
+        (scrim, menu_card)
+    }
+
+    fn publish_probe(&self, ui: &mut Ui) {
+        let Some(probe) = &self.probe else {
+            return;
+        };
+        let mut rects = BTreeMap::new();
+        let mut focused_id = None;
+        for id in PROBE_WIDGET_IDS {
+            if let Some(r) = ui.rect(id) {
+                rects.insert(id.to_owned(), r);
+            }
+            if focused_id.is_none() && ui.focused(id) {
+                focused_id = Some(id.to_owned());
+            }
+        }
+        // `Ui::rect` reflects the previous frame's layout pass; when a test probe is attached,
+        // request one follow-up frame on initial mount or freshly opened context menu so the
+        // harness sees settled rects immediately without polling idle windows.
+        if (self.last_tab == 0 && !rects.contains_key("knob_gain"))
+            || (self.ctx_menu_open && !rects.contains_key("ctx_item_boost"))
+        {
+            ui.request_frame();
+        }
+        let mods = ui.mods();
+        let sel = self.note_editor.selection_range();
+        let snapshot_popup_open = self.popup_id.is_some();
+        let popup_used_real_intent = self.popup_used_real_intent;
+        let note_text = self.shared.note_text_string();
+        let note_caret = self.note_editor.caret();
+        let note_commits = self.note_commits;
+        let note_cancels = self.note_cancels;
+        let num_text = self.num_editor.text().to_owned();
+        let num_editing = self.num_was_focused;
+        let num_commits = self.num_commits;
+        let num_cancels = self.num_cancels;
+        let ctx_menu_open = self.ctx_menu_open;
+        let ctx_last_action = self.ctx_last_action.clone();
+        let ctx_action_count = self.ctx_action_count;
+        let ctx_bg_clicks = self.ctx_bg_clicks;
+        let knob_gain_active = ui.active("knob_gain");
+        let knob_gain_norm = self.params.norm(P::GainDb);
+        let focus_is_text = ui.focus_is_text();
+        let scroll_v_y = ui.scroll_y("scroll_contract_v");
+        let scroll_h_x = ui.scroll_x("scroll_contract_h");
+        let status_scroll_y = ui.scroll_y("status_scroll_panel");
+        let vp_log = self.viewport_logical;
+        let vp_dpi = self.viewport_os_dpi;
+        let vp_eff_dpi = ui.viewport().dpi_scale();
+        let vp_zoom = self.viewport_effective_zoom;
+
+        probe.update(|s| {
+            s.frames_built = s.frames_built.saturating_add(1);
+            s.rects = rects;
+            s.focused_id = focused_id;
+            s.focus_is_text = focus_is_text;
+            s.knob_gain_active = knob_gain_active;
+            s.knob_gain_norm = knob_gain_norm;
+            s.note_text = note_text;
+            s.note_caret = note_caret;
+            s.note_selection = (sel.start, sel.end);
+            s.note_commits = note_commits;
+            s.note_cancels = note_cancels;
+            s.num_text = num_text;
+            s.num_editing = num_editing;
+            s.num_commits = num_commits;
+            s.num_cancels = num_cancels;
+            s.ctx_menu_open = ctx_menu_open;
+            s.ctx_last_action = ctx_last_action;
+            s.ctx_action_count = ctx_action_count;
+            s.ctx_bg_clicks = ctx_bg_clicks;
+            s.scroll_v_y = scroll_v_y;
+            s.scroll_h_x = scroll_h_x;
+            s.status_scroll_y = status_scroll_y;
+            s.popup_open = snapshot_popup_open;
+            s.popup_used_real_intent = popup_used_real_intent;
+            s.viewport_logical = vp_log;
+            s.viewport_os_dpi = vp_dpi;
+            s.viewport_effective_dpi = vp_eff_dpi;
+            s.viewport_effective_zoom = vp_zoom;
+            s.last_mods = (mods.shift, mods.ctrl, mods.alt, mods.meta);
+        });
     }
 
     fn build_scroll_status_panel(&self) -> El {
@@ -962,7 +1815,13 @@ impl View for MetapluginView {
                 .radius(8.0)
                 .stroke(Role::Dim, 1.0);
 
-                col![knobs, controls_row, self.build_meter_waveform_canvas(),].gap(S)
+                col![
+                    knobs,
+                    controls_row,
+                    self.build_meter_waveform_canvas(),
+                    self.build_contract_strip(ui),
+                ]
+                .gap(S)
             }
             1 => col![
                 self.build_scroll_status_panel(),
@@ -1004,7 +1863,11 @@ impl View for MetapluginView {
             .full()
             .fill(Role::Background);
 
-        stack![base, self.build_overlay(ui)].full()
+        let overlay = self.build_overlay(ui);
+        let (ctx_scrim, ctx_menu) = self.build_context_menu_overlays(ui);
+        self.publish_probe(ui);
+
+        stack![base, overlay, ctx_scrim, ctx_menu].full()
     }
 
     fn changed(&mut self) -> bool {
@@ -1032,16 +1895,20 @@ impl View for MetapluginView {
     }
 
     fn viewport_changed(&mut self, viewport: &ViewportState) {
+        self.viewport_logical = viewport.host_logical;
+        self.viewport_os_dpi = viewport.os_dpi;
+        self.viewport_effective_dpi = viewport.dpi_scale();
+        self.viewport_effective_zoom = viewport.effective_zoom();
         self.viewport_summary = format!(
             "{:.0}x{:.0} @ {:.2}x (zoom {:.2}x)",
             viewport.host_logical.0,
             viewport.host_logical.1,
-            viewport.os_dpi,
+            viewport.dpi_scale(),
             viewport.effective_zoom()
         );
     }
 
     fn claims_key(&self, key: &Key, _mods: Mods) -> bool {
-        matches!(key, Key::Escape) && self.overlay_open
+        matches!(key, Key::Escape) && (self.overlay_open || self.ctx_menu_open)
     }
 }

@@ -98,13 +98,15 @@ jobs:
           echo "VK_DRIVER_FILES=${lvp_icd}" >> "$GITHUB_ENV"
           echo "VK_ICD_FILENAMES=${lvp_icd}" >> "$GITHUB_ENV"
 
-      - name: Run morf-metaplugin integration & rt-paranoid tests
+      - name: Run morf-metaplugin integration, real-OS X11 & rt-paranoid tests
         shell: bash
         env:
           MORF_ALLOW_SOFTWARE_GPU: "1"
+          MORF_REQUIRE_OS_HOST_TESTS: "1"
         run: |
           set -euo pipefail
-          cargo test --locked -p morf-metaplugin --features rt-paranoid
+          xvfb-run -a -s "-screen 0 1280x1024x24" \
+            cargo test --locked -p morf-metaplugin --features rt-paranoid
 
       - name: Build and bundle release CLAP + VST3
         shell: bash
@@ -167,10 +169,11 @@ jobs:
             --github-env "$env:GITHUB_ENV" `
             --github-path "$env:GITHUB_PATH"
 
-      - name: Run morf-metaplugin integration & rt-paranoid tests
+      - name: Run morf-metaplugin integration, real-OS Win32 & rt-paranoid tests
         shell: pwsh
         env:
           MORF_ALLOW_SOFTWARE_GPU: "1"
+          MORF_REQUIRE_OS_HOST_TESTS: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --locked -p morf-metaplugin --features rt-paranoid
@@ -236,10 +239,11 @@ jobs:
             --github-env "$GITHUB_ENV" \
             --github-path "$GITHUB_PATH"
 
-      - name: Run morf-metaplugin integration & rt-paranoid tests
+      - name: Run morf-metaplugin integration, real-OS AppKit & rt-paranoid tests
         shell: bash
         env:
           MORF_ALLOW_SOFTWARE_GPU: "1"
+          MORF_REQUIRE_OS_HOST_TESTS: "1"
         run: |
           set -euo pipefail
           cargo test --locked -p morf-metaplugin --features rt-paranoid

@@ -17,7 +17,10 @@ pub use params::{
     DEFAULT_NOTE_TEXT, FilterMode, MetapluginParams, MetapluginParamsParamId, WAVEFORM_POINTS,
 };
 pub use presets::{FACTORY_PRESETS, FactoryPreset, apply_preset_direct, apply_preset_from_ui};
-pub use ui::{DEFAULT_EDITOR_SIZE, MAX_EDITOR_SIZE, MIN_EDITOR_SIZE, MetapluginView};
+pub use ui::{
+    ContractProbe, ContractSnapshot, DEFAULT_EDITOR_SIZE, MAX_EDITOR_SIZE, MIN_EDITOR_SIZE,
+    MetapluginView,
+};
 
 /// Moose plugin descriptor for `MORF Metaplugin`.
 #[derive(Debug, Clone, Copy, Default)]
