@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "crates/morf-kit",
     "crates/morf-kit-controls",
+    "crates/morf-kit-curve",
     "crates/morf-kit-data",
     "crates/morf-kit-entry",
     "crates/morf-kit-overlay",
