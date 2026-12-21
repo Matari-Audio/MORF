@@ -1,4 +1,4 @@
-//! Typed `objc2-metal` Metal backend (`MetalFfiExecutor`, macOS `MetalDevice`, MSL shaders, and pooled RGBA16F layers & effects).
+//! Typed `objc2-metal` Metal backend (single unified `MetalTypedExecutor`, macOS `MetalDevice`, MSL shaders, and pooled RGBA16F layers & effects).
 
 #![cfg_attr(not(feature = "metal-ffi"), forbid(unsafe_code))]
 #![cfg_attr(feature = "metal-ffi", allow(unsafe_code))]

@@ -7,6 +7,7 @@ use crate::{
     BackdropBarrier, CommandEncoder, FrameDamage, GpuPrimitive, GpuStyle, RingSlice, Split,
     StrokeDraw, TripleRingBuffer,
 };
+use morf_hal_core::device::{FrameExecDesc, GpuDevice, atlas_uploads_bytes};
 use morf_hal_core::ffi::validate_upload;
 pub use morf_hal_core::ffi::{
     CommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor, GpuCommand,
@@ -561,6 +562,62 @@ fn frame_spec(prims: &[GpuPrimitive], styles: &[GpuStyle]) -> (bool, bool) {
     (has_clip, has_stroke_grad)
 }
 
+#[cfg(any(
+    all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+    all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+))]
+fn frame_has_effects(frame: &GpuFrame<'_>, fx: &crate::GpuFrameEffects<'_>) -> bool {
+    !fx.is_empty()
+        || frame.prims.iter().any(|p| {
+            matches!(
+                p.kind(),
+                Some(morf_gpu::PrimitiveKind::Backdrop | morf_gpu::PrimitiveKind::Shader)
+            ) || p.blend() != crate::BlendMode::SrcOver
+        })
+}
+
+#[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+type ActiveGpuDevice = vulkan::VulkanDevice;
+#[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+const ACTIVE_BACKEND: GpuActiveBackend = GpuActiveBackend::Vulkan;
+
+#[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+type ActiveGpuDevice = metal::MetalDevice;
+#[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
+const ACTIVE_BACKEND: GpuActiveBackend = GpuActiveBackend::Metal;
+
+#[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+type ActiveGpuDevice = d3d11::D3d11Device;
+#[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
+const ACTIVE_BACKEND: GpuActiveBackend = GpuActiveBackend::D3d11;
+
+#[cfg(any(
+    all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+    all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+))]
+fn probe_active_device(
+    filter: &crate::AdapterFilter,
+) -> (
+    Option<Box<ActiveGpuDevice>>,
+    GpuCapabilities,
+    Option<crate::FallbackReason>,
+) {
+    match ActiveGpuDevice::new(filter) {
+        Ok(dev) => {
+            let caps = GpuCapabilities {
+                backend: ACTIVE_BACKEND,
+                driver_loaded: true,
+                device_name: dev.tier_label(),
+            };
+            (Some(Box::new(dev)), caps, None)
+        }
+        Err(FfiError::NoHardwareAdapter(reason)) => (None, CPU_CAPS, Some(reason)),
+        Err(_) => (None, CPU_CAPS, None),
+    }
+}
+
 /// Number of `crate::PipelineKind` variants (pipeline ids `0..PIPELINE_COUNT`).
 pub const PIPELINE_COUNT: u32 = 5;
 const SSBO_ALIGN: usize = 256;
@@ -601,12 +658,12 @@ pub struct GpuPresenter {
     adapter_filter: crate::AdapterFilter,
     /// Last configured offscreen/HDR present config so rebuilt backends preserve offscreen mode.
     present_config: Option<PresentConfig>,
-    #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-    vulkan: Option<Box<vulkan::VulkanDevice>>,
-    #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-    metal: Option<Box<metal::MetalDevice>>,
-    #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-    d3d11: Option<Box<d3d11::D3d11Device>>,
+    #[cfg(any(
+        all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+        all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+        all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+    ))]
+    device: Option<Box<ActiveGpuDevice>>,
 }
 
 fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiError> {
@@ -616,76 +673,24 @@ fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiEr
     presenter.splits.clear();
     presenter.probe_fallback_reason = None;
     let filter = presenter.adapter_filter;
-    #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+    #[cfg(any(
+        all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+        all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+        all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+    ))]
     {
-        presenter.vulkan = None;
-        match vulkan::VulkanDevice::new(&filter) {
+        presenter.device = None;
+        match ActiveGpuDevice::new(&filter) {
             Ok(mut dev) => {
                 if let Some(cfg) = presenter.present_config {
                     dev.set_present_config(Some(cfg));
                 }
                 presenter.caps = GpuCapabilities {
-                    backend: GpuActiveBackend::Vulkan,
+                    backend: ACTIVE_BACKEND,
                     driver_loaded: true,
                     device_name: dev.tier_label(),
                 };
-                presenter.vulkan = Some(Box::new(dev));
-                let fp = presenter.driver_fingerprint();
-                presenter.last_hw_fingerprint = Some(fp.clone());
-                presenter.last_failure_at = None;
-                presenter.last_driver_reprobe_at = None;
-                presenter.retry_gate = GpuRetryGate::new(fp, 3, 500, 8_000);
-                Ok(true)
-            }
-            Err(FfiError::NoHardwareAdapter(reason)) => {
-                presenter.probe_fallback_reason = Some(reason);
-                Ok(false)
-            }
-            Err(e) => Err(e),
-        }
-    }
-    #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-    {
-        presenter.metal = None;
-        match metal::MetalDevice::new(&filter) {
-            Ok(mut dev) => {
-                if let Some(cfg) = presenter.present_config {
-                    dev.set_present_config(Some(cfg));
-                }
-                presenter.caps = GpuCapabilities {
-                    backend: GpuActiveBackend::Metal,
-                    driver_loaded: true,
-                    device_name: dev.tier_label(),
-                };
-                presenter.metal = Some(Box::new(dev));
-                let fp = presenter.driver_fingerprint();
-                presenter.last_hw_fingerprint = Some(fp.clone());
-                presenter.last_failure_at = None;
-                presenter.last_driver_reprobe_at = None;
-                presenter.retry_gate = GpuRetryGate::new(fp, 3, 500, 8_000);
-                Ok(true)
-            }
-            Err(FfiError::NoHardwareAdapter(reason)) => {
-                presenter.probe_fallback_reason = Some(reason);
-                Ok(false)
-            }
-            Err(e) => Err(e),
-        }
-    }
-    #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-    {
-        presenter.d3d11 = None;
-        match d3d11::D3d11Device::new(&filter) {
-            Ok(mut dev) => {
-                if let Some(cfg) = presenter.present_config {
-                    dev.set_present_config(Some(cfg));
-                }
-                presenter.caps = GpuCapabilities {
-                    backend: GpuActiveBackend::D3d11,
-                    driver_loaded: true,
-                    device_name: dev.tier_label(),
-                };
-                presenter.d3d11 = Some(Box::new(dev));
+                presenter.device = Some(Box::new(dev));
                 let fp = presenter.driver_fingerprint();
                 presenter.last_hw_fingerprint = Some(fp.clone());
                 presenter.last_failure_at = None;
@@ -722,61 +727,18 @@ impl GpuPresenter {
     /// adapter passes `filter` or no driver loads.
     #[must_use]
     pub fn probe_with_filter(filter: &crate::AdapterFilter) -> Self {
-        #[allow(unused_mut)]
-        let mut caps = CPU_CAPS;
-        #[allow(unused_mut)]
-        let mut probe_fallback_reason: Option<crate::FallbackReason> = None;
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        let vulkan = match vulkan::VulkanDevice::new(filter) {
-            Ok(dev) => Some(Box::new(dev)),
-            Err(FfiError::NoHardwareAdapter(reason)) => {
-                probe_fallback_reason = Some(reason);
-                None
-            }
-            Err(_) => None,
-        };
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = &vulkan {
-            caps = GpuCapabilities {
-                backend: GpuActiveBackend::Vulkan,
-                driver_loaded: true,
-                device_name: dev.tier_label(),
-            };
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        let metal = match metal::MetalDevice::new(filter) {
-            Ok(dev) => Some(Box::new(dev)),
-            Err(FfiError::NoHardwareAdapter(reason)) => {
-                probe_fallback_reason = Some(reason);
-                None
-            }
-            Err(_) => None,
-        };
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = &metal {
-            caps = GpuCapabilities {
-                backend: GpuActiveBackend::Metal,
-                driver_loaded: true,
-                device_name: dev.tier_label(),
-            };
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        let d3d11 = match d3d11::D3d11Device::new(filter) {
-            Ok(dev) => Some(Box::new(dev)),
-            Err(FfiError::NoHardwareAdapter(reason)) => {
-                probe_fallback_reason = Some(reason);
-                None
-            }
-            Err(_) => None,
-        };
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = &d3d11 {
-            caps = GpuCapabilities {
-                backend: GpuActiveBackend::D3d11,
-                driver_loaded: true,
-                device_name: dev.tier_label(),
-            };
-        }
+        #[cfg(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        ))]
+        let (device, caps, probe_fallback_reason) = probe_active_device(filter);
+        #[cfg(not(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        )))]
+        let (caps, probe_fallback_reason) = (CPU_CAPS, None);
         let _ = filter;
         let ring = match TripleRingBuffer::new(INITIAL_RING_SLOT_BYTES) {
             Ok(r) => r,
@@ -806,12 +768,12 @@ impl GpuPresenter {
             last_hw_fingerprint: None,
             adapter_filter: *filter,
             present_config: None,
-            #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-            vulkan,
-            #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-            metal,
-            #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-            d3d11,
+            #[cfg(any(
+                all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+                all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+                all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+            ))]
+            device,
         };
         let fp = presenter.driver_fingerprint();
         if presenter.caps.backend != GpuActiveBackend::ParallelCpu {
@@ -819,6 +781,46 @@ impl GpuPresenter {
         }
         presenter.retry_gate = GpuRetryGate::new(fp, 3, 500, 8_000);
         presenter
+    }
+
+    #[inline]
+    pub(crate) fn gpu_device(&self) -> Option<&dyn GpuDevice> {
+        #[cfg(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        ))]
+        {
+            self.device.as_deref().map(|d| d as &dyn GpuDevice)
+        }
+        #[cfg(not(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        )))]
+        {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn gpu_device_mut(&mut self) -> Option<&mut dyn GpuDevice> {
+        #[cfg(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        ))]
+        {
+            self.device.as_deref_mut().map(|d| d as &mut dyn GpuDevice)
+        }
+        #[cfg(not(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        )))]
+        {
+            None
+        }
     }
 
     /// Preserves the real pre-drop hardware fingerprint before clearing a lost native GPU device.
@@ -829,17 +831,13 @@ impl GpuPresenter {
                 self.last_hw_fingerprint = Some(fp);
             }
         }
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        #[cfg(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        ))]
         {
-            self.vulkan = None;
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        {
-            self.metal = None;
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        {
-            self.d3d11 = None;
+            self.device = None;
         }
         self.caps = CPU_CAPS;
     }
@@ -1012,32 +1010,14 @@ impl GpuPresenter {
 
     /// Marks the active swapchain dirty so the next frame rebuilds it cleanly without retiring GPU.
     pub fn invalidate_swapchain(&mut self) {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
-            dev.invalidate_swapchain();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            dev.invalidate_swapchain();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
+        if let Some(dev) = self.gpu_device_mut() {
             dev.invalidate_swapchain();
         }
     }
 
     /// Evicts transient GPU caches/pools under OOM pressure for bounded recovery.
     pub fn reclaim_memory_for_oom(&mut self) {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
-            dev.shrink_caches_for_oom();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            dev.shrink_caches_for_oom();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
+        if let Some(dev) = self.gpu_device_mut() {
             dev.shrink_caches_for_oom();
         }
     }
@@ -1050,104 +1030,39 @@ impl GpuPresenter {
     /// D3D11, `"Apple M3 Max"` on Metal, or Vulkan `deviceName`), falling back to the backend tier label.
     #[must_use]
     pub fn adapter_name(&self) -> &str {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_ref() {
-            return dev.adapter_name();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_ref() {
-            return dev.adapter_name();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_ref() {
-            return dev.adapter_name();
-        }
-        self.caps.device_name
+        self.gpu_device()
+            .map_or(self.caps.device_name, GpuDevice::adapter_name)
     }
     /// Exact OS-reported GPU driver version string when available (e.g. `"31.0.101.2125"` on D3D11,
     /// `"Metal Apple9 (Unified)"` on macOS, or Vulkan driver version on Linux).
     #[must_use]
     pub fn adapter_driver_version(&self) -> &str {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_ref() {
-            return dev.adapter_driver_version();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_ref() {
-            return dev.adapter_driver_version();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_ref() {
-            return dev.adapter_driver_version();
-        }
-        ""
+        self.gpu_device()
+            .map_or("", GpuDevice::adapter_driver_version)
     }
     /// `(dedicated_vram_mb, shared_system_mem_mb)` when available from the active hardware adapter.
     #[must_use]
     pub fn adapter_memory_mb(&self) -> (u64, u64) {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_ref() {
-            return dev.adapter_memory_mb();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_ref() {
-            return dev.adapter_memory_mb();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_ref() {
-            return dev.adapter_memory_mb();
-        }
-        (0, 0)
+        self.gpu_device()
+            .map_or((0, 0), GpuDevice::adapter_memory_mb)
     }
     /// Estimated bytes available for one new local texture, when reported by the driver.
     #[must_use]
     pub fn local_budget_remaining(&self) -> Option<u64> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(device) = &self.vulkan {
-            return device.local_budget_remaining();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(device) = &self.metal {
-            return device.local_budget_remaining();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(device) = &self.d3d11 {
-            return device.local_budget_remaining();
-        }
-        None
+        self.gpu_device()
+            .and_then(GpuDevice::local_budget_remaining)
     }
 
     /// `(pci_vendor_id, pci_device_id)` when available from the active hardware adapter.
     #[must_use]
     pub fn adapter_pci_ids(&self) -> (u32, u32) {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_ref() {
-            return dev.adapter_pci_ids();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_ref() {
-            return dev.adapter_pci_ids();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_ref() {
-            return dev.adapter_pci_ids();
-        }
-        (0, 0)
+        self.gpu_device().map_or((0, 0), GpuDevice::adapter_pci_ids)
     }
     /// Active swapchain presentation mode name (e.g. `"BitBltDiscard"`, `"Composition"`, `"FlipSequential"`,
     /// `"CAMetalLayer/Async"`, `"Vulkan/Mailbox"`, `"Software"`).
     #[must_use]
     pub fn swapchain_mode_name(&self) -> &'static str {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_ref() {
-            return dev.swapchain_mode_name();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_ref() {
-            return dev.swapchain_mode_name();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_ref() {
+        if let Some(dev) = self.gpu_device() {
             return dev.swapchain_mode_name();
         }
         match self.caps.backend {
@@ -1200,55 +1115,33 @@ impl GpuPresenter {
     /// The live Vulkan device (atlas/target readback, adapter info), if hardware dispatch is active.
     #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
     pub fn vulkan_device_mut(&mut self) -> Option<&mut vulkan::VulkanDevice> {
-        self.vulkan.as_deref_mut()
+        self.device.as_deref_mut()
     }
     /// The live Metal device on macOS, if hardware dispatch is active.
     #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
     pub fn metal_device_mut(&mut self) -> Option<&mut metal::MetalDevice> {
-        self.metal.as_deref_mut()
+        self.device.as_deref_mut()
     }
     /// The live D3D11 device on Windows, if hardware dispatch is active.
     #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
     pub fn d3d11_device_mut(&mut self) -> Option<&mut d3d11::D3d11Device> {
-        self.d3d11.as_deref_mut()
+        self.device.as_deref_mut()
     }
     /// Reads back the linear RGBA16F render target from whichever hardware backend is active.
     pub fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
-            let _ = viewport;
-            return dev.read_target_linear();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            return dev.read_target_linear(viewport);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
-            return dev.read_target_linear(viewport);
-        }
-        let _ = viewport;
-        Err(FfiError::Backend(
-            "no hardware GPU device for target readback",
-        ))
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "no hardware GPU device for target readback",
+            ))?
+            .read_target_linear(viewport)
     }
     /// Reads back the RGBA8 offscreen present output from whichever hardware backend is active.
     pub fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
-            return dev.read_present_rgba8();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            return dev.read_present_rgba8();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
-            return dev.read_present_rgba8();
-        }
-        Err(FfiError::Backend(
-            "no hardware GPU device for present readback",
-        ))
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "no hardware GPU device for present readback",
+            ))?
+            .read_present_rgba8()
     }
 
     /// Whether a `viewport` frame draws over the pixels the native device already holds, so partial damage
@@ -1267,38 +1160,17 @@ impl GpuPresenter {
         frame: &GpuFrame<'_>,
         fx: &crate::GpuFrameEffects<'_>,
     ) -> bool {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_ref() {
-            let effects = !fx.is_empty()
-                || frame.prims.iter().any(|p| {
-                    matches!(
-                        p.kind(),
-                        Some(morf_gpu::PrimitiveKind::Backdrop | morf_gpu::PrimitiveKind::Shader)
-                    ) || p.blend() != crate::BlendMode::SrcOver
-                });
-            return dev.switches_target(hdr_peak(frame), effects, damage_bounds(&frame.damage));
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_ref() {
-            let effects = !fx.is_empty()
-                || frame.prims.iter().any(|p| {
-                    matches!(
-                        p.kind(),
-                        Some(morf_gpu::PrimitiveKind::Backdrop | morf_gpu::PrimitiveKind::Shader)
-                    ) || p.blend() != crate::BlendMode::SrcOver
-                });
-            return dev.switches_target(hdr_peak(frame), effects, damage_bounds(&frame.damage));
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_ref() {
-            let effects = !fx.is_empty()
-                || frame.prims.iter().any(|p| {
-                    matches!(
-                        p.kind(),
-                        Some(morf_gpu::PrimitiveKind::Backdrop | morf_gpu::PrimitiveKind::Shader)
-                    ) || p.blend() != crate::BlendMode::SrcOver
-                });
-            return dev.switches_target(hdr_peak(frame), effects, damage_bounds(&frame.damage));
+        #[cfg(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        ))]
+        if let Some(dev) = self.gpu_device() {
+            return dev.switches_target(
+                hdr_peak(frame),
+                frame_has_effects(frame, fx),
+                damage_bounds(&frame.damage),
+            );
         }
         let _ = (frame, fx);
         false
@@ -1306,37 +1178,15 @@ impl GpuPresenter {
 
     #[must_use]
     pub fn keeps_target(&self, viewport: [u32; 2]) -> bool {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_ref() {
-            return dev.keeps_target(viewport);
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_ref() {
-            return dev.keeps_target(viewport);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_ref() {
-            return dev.keeps_target(viewport);
-        }
-        let _ = viewport;
-        true
+        self.gpu_device()
+            .is_none_or(|dev| dev.keeps_target(viewport))
     }
     /// Sets (or with `None` disables) the offscreen HDR present pass; an attached surface always presents.
     pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
         self.present_config = config;
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
+        if let Some(dev) = self.gpu_device_mut() {
             dev.set_present_config(config);
         }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            dev.set_present_config(config);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
-            dev.set_present_config(config);
-        }
-        let _ = config;
     }
     /// Presents every later frame to `surface` through a swapchain (Vulkan `VK_KHR_xlib_surface` /
     /// `VK_KHR_wayland_surface`). Errors leave the presenter rendering offscreen.
@@ -1359,49 +1209,19 @@ impl GpuPresenter {
         if width == 0 || height == 0 {
             return Err(FfiError::InvalidDimensions { width, height });
         }
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
-            return dev.attach_surface_with_alpha(surface, width, height, transparent);
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            return dev.attach_surface_with_alpha(surface, width, height, transparent);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
-            return dev.attach_surface_with_alpha(surface, width, height, transparent);
-        }
-        let _ = (surface, transparent);
-        Err(FfiError::Backend("no native presentation backend"))
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend("no native presentation backend"))?
+            .attach_surface_with_alpha(surface, width, height, transparent)
     }
     /// Updates swapchain transparency on an already-attached surface (rebuilding the swapchain if needed).
     pub fn set_surface_transparent(&mut self, transparent: bool) {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
+        if let Some(dev) = self.gpu_device_mut() {
             dev.set_surface_transparent(transparent);
         }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            dev.set_surface_transparent(transparent);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
-            dev.set_surface_transparent(transparent);
-        }
-        let _ = transparent;
     }
     /// Destroys the swapchain and surface (no-op when none is attached); rendering continues offscreen.
     pub fn detach_surface(&mut self) {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
-            dev.detach_surface();
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            dev.detach_surface();
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
+        if let Some(dev) = self.gpu_device_mut() {
             dev.detach_surface();
         }
     }
@@ -1423,34 +1243,9 @@ impl GpuPresenter {
     /// `MTLBinaryArchive`, or D3D11 cache) so the first frame using them does not stall on
     /// compilation. No-op on CPU fallback backends.
     pub fn warm_shaders(&mut self, shaders: &[crate::GpuShader<'_>]) -> Result<(), FfiError> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
-            let pairs: Vec<(u64, &[u32])> = shaders
-                .iter()
-                .filter(|s| !s.spirv.is_empty())
-                .map(|s| (s.id, s.spirv))
-                .collect();
-            dev.warm_shaders(&pairs)?;
+        if let Some(dev) = self.gpu_device_mut() {
+            dev.warm_shaders(shaders)?;
         }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            let pairs: Vec<(u64, &str)> = shaders
-                .iter()
-                .filter(|s| !s.msl.is_empty())
-                .map(|s| (s.id, s.msl))
-                .collect();
-            dev.warm_shaders(&pairs)?;
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
-            let pairs: Vec<(u64, &str)> = shaders
-                .iter()
-                .filter(|s| !s.hlsl.is_empty())
-                .map(|s| (s.id, s.hlsl))
-                .collect();
-            dev.warm_shaders(&pairs)?;
-        }
-        let _ = shaders;
         Ok(())
     }
 
@@ -1465,16 +1260,7 @@ impl GpuPresenter {
         if desc.id == AtlasTextureId::GLYPH_CURVES {
             self.glyph_cache.invalidate();
         }
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
-            dev.register_atlas(desc)?;
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            dev.register_atlas(desc)?;
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
+        if let Some(dev) = self.gpu_device_mut() {
             dev.register_atlas(desc)?;
         }
         self.verifier.register_atlas(desc);
@@ -1544,23 +1330,7 @@ impl GpuPresenter {
             p.kind() == Some(morf_gpu::PrimitiveKind::Stroke)
                 && ((p.kind_flags_radius >> 8) & 1) == 0
         };
-        let use_glyph_atlas = {
-            #[allow(unused_mut)]
-            let mut ok = false;
-            #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-            {
-                ok |= self.vulkan.is_some();
-            }
-            #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-            {
-                ok |= self.metal.is_some();
-            }
-            #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-            {
-                ok |= self.d3d11.is_some();
-            }
-            ok
-        };
+        let use_glyph_atlas = self.gpu_device().is_some();
         #[allow(unused_variables)]
         let mut had_curve_upload = false;
         if use_glyph_atlas {
@@ -1814,99 +1584,112 @@ impl GpuPresenter {
                 return Err(e.into());
             }
         };
-        // One host write straight into the mapped staging ring; `VulkanDevice::execute` copies only the active
+        // One host write straight into the mapped staging ring; the native backend copies only the active
         // slices into `DEVICE_LOCAL` VRAM. Ring slot `epoch % 3` is free: at most two frames are in flight.
-        #[allow(unused_mut)]
-        let mut dst: Option<&mut [u8]> = None;
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
-            let atlas_bytes = vulkan::atlas_uploads_bytes(frame.atlas_uploads);
-            match dev.ring_mut_with_atlas(self.ring.as_slice().len(), atlas_bytes) {
-                Ok(s) => dst = Some(s),
-                Err(e) => {
-                    self.glyph_cache.discard_staged();
-                    if vulkan::is_fatal_vulkan_error(&e) {
-                        self.retire_native_device();
-                    }
-                    self.ring.signal_gpu_completed(epoch);
-                    return Err(e.into());
-                }
+        let ring_len = self.ring.as_slice().len();
+        let atlas_bytes = atlas_uploads_bytes(frame.atlas_uploads);
+        self.record_copies.clear();
+        let record_copies = &mut self.record_copies;
+        let splits = &self.splits;
+        let mut write_ring = |slot: &mut [u8]| {
+            let dst = &mut slot[all.offset_bytes..all.offset_bytes + total];
+            let (prim_dst, rest) = dst.split_at_mut(style_off);
+            let (style_dst, rec_dst) = rest.split_at_mut(record_off - style_off);
+            morf_gpu::glyph::write_prims(prims, 0, prim_dst);
+            if !bake_prims.is_empty() {
+                morf_gpu::glyph::write_prims(
+                    bake_prims,
+                    base_bake_style as u32,
+                    &mut prim_dst[prims.len() * 32..],
+                );
             }
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            match dev.ring_slot_mut(self.ring.as_slice().len(), all.slot_index) {
-                Ok(s) => dst = Some(s),
-                Err(e) => {
-                    self.glyph_cache.discard_staged();
-                    if dev.is_device_lost() {
-                        self.retire_native_device();
+            let (styles_bytes, rest_styles) = style_dst.split_at_mut(frame.styles.len() * 48);
+            morf_gpu::glyph::write_styles(frame.styles, styles_bytes);
+            if table_vec4s > 0 {
+                let (mut cursor, vec4_slots) = (0usize, rest_styles.as_chunks_mut::<16>().0);
+                for split in splits {
+                    let Split::Stroke(st) = *split else { continue };
+                    if !st.batch {
+                        continue;
                     }
-                    self.ring.signal_gpu_completed(epoch);
-                    return Err(e.into());
-                }
-            }
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
-            match dev.ring_slot_mut(self.ring.as_slice().len(), all.slot_index) {
-                Ok(s) => dst = Some(s),
-                Err(e) => {
-                    self.glyph_cache.discard_staged();
-                    if dev.is_device_lost() {
-                        self.retire_native_device();
-                    }
-                    self.ring.signal_gpu_completed(epoch);
-                    return Err(e.into());
-                }
-            }
-        }
-        let dst = &mut dst.unwrap_or_else(|| self.ring.as_mut_slice())
-            [all.offset_bytes..all.offset_bytes + total];
-        let (prim_dst, rest) = dst.split_at_mut(style_off);
-        let (style_dst, rec_dst) = rest.split_at_mut(record_off - style_off);
-        morf_gpu::glyph::write_prims(prims, 0, prim_dst);
-        if !bake_prims.is_empty() {
-            morf_gpu::glyph::write_prims(
-                bake_prims,
-                base_bake_style as u32,
-                &mut prim_dst[prims.len() * 32..],
-            );
-        }
-        let (styles_bytes, rest_styles) = style_dst.split_at_mut(frame.styles.len() * 48);
-        morf_gpu::glyph::write_styles(frame.styles, styles_bytes);
-        if table_vec4s > 0 {
-            let (mut cursor, vec4_slots) = (0usize, rest_styles.as_chunks_mut::<16>().0);
-            for split in &self.splits {
-                let Split::Stroke(st) = *split else { continue };
-                if !st.batch {
-                    continue;
-                }
-                let (mut pair, mut half) = ([0.0f32; 4], 0usize);
-                for pid in st.prim..st.end_prim {
-                    for seg in 0..stroke_segs(&prims[pid as usize]) {
-                        (pair[half * 2], pair[half * 2 + 1], half) =
-                            (pid as f32, seg as f32, half + 1);
-                        if half == 2 {
-                            for (v, o) in pair.iter().zip(vec4_slots[cursor].as_chunks_mut::<4>().0)
-                            {
-                                *o = v.to_le_bytes();
+                    let (mut pair, mut half) = ([0.0f32; 4], 0usize);
+                    for pid in st.prim..st.end_prim {
+                        for seg in 0..stroke_segs(&prims[pid as usize]) {
+                            (pair[half * 2], pair[half * 2 + 1], half) =
+                                (pid as f32, seg as f32, half + 1);
+                            if half == 2 {
+                                for (v, o) in
+                                    pair.iter().zip(vec4_slots[cursor].as_chunks_mut::<4>().0)
+                                {
+                                    *o = v.to_le_bytes();
+                                }
+                                (cursor, half) = (cursor + 1, 0);
                             }
-                            (cursor, half) = (cursor + 1, 0);
                         }
                     }
-                }
-                if half == 1 {
-                    (pair[2], pair[3]) = (0.0, 0.0);
-                    for (v, o) in pair.iter().zip(vec4_slots[cursor].as_chunks_mut::<4>().0) {
-                        *o = v.to_le_bytes();
+                    if half == 1 {
+                        (pair[2], pair[3]) = (0.0, 0.0);
+                        for (v, o) in pair.iter().zip(vec4_slots[cursor].as_chunks_mut::<4>().0) {
+                            *o = v.to_le_bytes();
+                        }
+                        cursor += 1;
                     }
-                    cursor += 1;
                 }
             }
-        }
-        if !bake_styles.is_empty() {
-            morf_gpu::glyph::write_styles(bake_styles, &mut style_dst[base_bake_style * 48..]);
+            if !bake_styles.is_empty() {
+                morf_gpu::glyph::write_styles(bake_styles, &mut style_dst[base_bake_style * 48..]);
+            }
+            let mut rec_cur = 0usize;
+            for r in records {
+                let bytes = r.records.len() * 48;
+                if bytes == 0 {
+                    continue;
+                }
+                morf_gpu::glyph::write_styles(r.records, &mut rec_dst[rec_cur..rec_cur + bytes]);
+                record_copies.push((
+                    all.offset_bytes + record_off + rec_cur,
+                    r.dst_slot as usize * 48,
+                    bytes,
+                ));
+                rec_cur += bytes;
+            }
+        };
+        #[cfg(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        ))]
+        let active_dev = self.device.as_deref_mut();
+        #[cfg(not(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        )))]
+        let active_dev: Option<&mut dyn GpuDevice> = None;
+        let ring_err = match active_dev {
+            Some(dev) => match GpuDevice::ring_slot_mut(dev, ring_len, all.slot_index, atlas_bytes)
+            {
+                Ok(slot) => {
+                    write_ring(slot);
+                    None
+                }
+                Err(e) => {
+                    let fatal = GpuDevice::is_fatal_error(dev, &e);
+                    Some((e, fatal))
+                }
+            },
+            None => {
+                write_ring(self.ring.as_mut_slice());
+                None
+            }
+        };
+        if let Some((e, fatal)) = ring_err {
+            self.glyph_cache.discard_staged();
+            if fatal {
+                self.retire_native_device();
+            }
+            self.ring.signal_gpu_completed(epoch);
+            return Err(e.into());
         }
         #[allow(unused_variables)]
         let bake_spec = (!bake_prims.is_empty()).then_some((
@@ -1914,21 +1697,6 @@ impl GpuPresenter {
             bake_prims.len() as u32,
             clear_glyph_atlas,
         ));
-        self.record_copies.clear();
-        let mut rec_cur = 0usize;
-        for r in records {
-            let bytes = r.records.len() * 48;
-            if bytes == 0 {
-                continue;
-            }
-            morf_gpu::glyph::write_styles(r.records, &mut rec_dst[rec_cur..rec_cur + bytes]);
-            self.record_copies.push((
-                all.offset_bytes + record_off + rec_cur,
-                r.dst_slot as usize * 48,
-                bytes,
-            ));
-            rec_cur += bytes;
-        }
         let slices = [
             RingSlice {
                 len_bytes: prim_len,
@@ -1985,84 +1753,12 @@ impl GpuPresenter {
         };
         #[allow(unused_mut)]
         let mut result: Option<Result<DispatchStats, FfiError>> = None;
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if (!stream.is_empty() || !self.record_copies.is_empty())
-            && let Some(dev) = self.vulkan.as_mut()
-        {
-            let ssbo = [
-                (slices[0].offset_bytes, prim_len),
-                (slices[1].offset_bytes, style_len),
-            ];
-            let (has_clip, has_stroke_grad) = frame_spec(prims, frame.styles);
-            dev.set_glyph_bake(bake_spec);
-            dev.set_frame_spec(has_clip, has_stroke_grad);
-            dev.set_damage_tiles(match frame.damage {
-                FrameDamage::Tiles { ref rects, len } => &rects[..len],
-                _ => &[],
-            });
-            let res = dev.execute_effects(
-                &stream,
-                ssbo,
-                &self.record_copies,
-                frame.atlas_uploads,
-                frame.clear_color,
-                frame.viewport,
-                hdr_peak(frame),
-                damage_bounds(&frame.damage),
-                frame.shaders,
-                &eff_fx,
-            );
-            if res.is_err() {
-                if bake_spec.is_some() || had_curve_upload || clear_glyph_atlas {
-                    self.glyph_cache.invalidate();
-                } else {
-                    self.glyph_cache.discard_staged();
-                }
-            }
-            result = Some(res);
-            (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
-                (true, dev.last_gpu_ns(), dev.direct());
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut()
-            && (!stream.is_empty() || !self.record_copies.is_empty() || dev.has_pending_compute())
-        {
-            let ssbo = [
-                (slices[0].offset_bytes, prim_len),
-                (slices[1].offset_bytes, style_len),
-            ];
-            let (has_clip, has_stroke_grad) = frame_spec(prims, frame.styles);
-            dev.set_glyph_bake(bake_spec);
-            dev.set_frame_spec(has_clip, has_stroke_grad);
-            dev.set_damage_tiles(match frame.damage {
-                FrameDamage::Tiles { ref rects, len } => &rects[..len],
-                _ => &[],
-            });
-            let res = dev.execute(
-                &stream,
-                ssbo,
-                &self.record_copies,
-                frame.atlas_uploads,
-                frame.clear_color,
-                frame.viewport,
-                hdr_peak(frame),
-                damage_bounds(&frame.damage),
-                frame.shaders,
-                &eff_fx,
-            );
-            if res.is_err() {
-                if bake_spec.is_some() || had_curve_upload || clear_glyph_atlas {
-                    self.glyph_cache.invalidate();
-                } else {
-                    self.glyph_cache.discard_staged();
-                }
-            }
-            result = Some(res);
-            (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
-                (true, dev.last_gpu_ns(), dev.direct());
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
+        #[cfg(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        ))]
+        if let Some(dev) = self.device.as_deref_mut() {
             if !stream.is_empty() || !self.record_copies.is_empty() || dev.has_pending_compute() {
                 let ssbo = [
                     (slices[0].offset_bytes, prim_len),
@@ -2075,18 +1771,19 @@ impl GpuPresenter {
                     FrameDamage::Tiles { ref rects, len } => &rects[..len],
                     _ => &[],
                 });
-                let res = dev.execute(
-                    &stream,
+                let exec = FrameExecDesc {
+                    stream: &stream,
                     ssbo,
-                    &self.record_copies,
-                    frame.atlas_uploads,
-                    frame.clear_color,
-                    frame.viewport,
-                    hdr_peak(frame),
-                    damage_bounds(&frame.damage),
-                    frame.shaders,
-                    &eff_fx,
-                );
+                    record_copies: &self.record_copies,
+                    atlas: frame.atlas_uploads,
+                    clear_color: frame.clear_color,
+                    viewport: frame.viewport,
+                    hdr_peak: hdr_peak(frame),
+                    damage: damage_bounds(&frame.damage),
+                    shaders: frame.shaders,
+                    fx: &eff_fx,
+                };
+                let res = GpuDevice::execute_frame(dev, &exec);
                 if res.is_err() {
                     if bake_spec.is_some() || had_curve_upload || clear_glyph_atlas {
                         self.glyph_cache.invalidate();
@@ -2097,9 +1794,9 @@ impl GpuPresenter {
                 result = Some(res);
                 (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
                     (true, dev.last_gpu_ns(), dev.direct());
-            } else {
-                // Empty/no-op frame on an active D3D11 device: mark hardware_dispatched so the
-                // editor does not misclassify it as gpu.submit_not_dispatched and drop the swapchain.
+            } else if dev.mark_empty_frame_dispatched() {
+                // Empty/no-op frame on D3D11: mark hardware_dispatched so the editor does not
+                // misclassify it as gpu.submit_not_dispatched and drop the swapchain.
                 (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
                     (true, dev.last_gpu_ns(), dev.direct());
             }
@@ -2149,24 +1846,7 @@ impl GpuPresenter {
             }
             Some(Err(e)) => {
                 self.glyph_cache.discard_staged();
-                #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-                if vulkan::is_fatal_vulkan_error(&e) {
-                    self.retire_native_device();
-                }
-                #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-                if self
-                    .metal
-                    .as_deref()
-                    .is_some_and(metal::MetalDevice::is_device_lost)
-                {
-                    self.retire_native_device();
-                }
-                #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-                if self
-                    .d3d11
-                    .as_deref()
-                    .is_some_and(d3d11::D3d11Device::is_device_lost)
-                {
+                if self.gpu_device().is_some_and(|dev| dev.is_fatal_error(&e)) {
                     self.retire_native_device();
                 }
                 Err(e.into())
@@ -2176,37 +1856,20 @@ impl GpuPresenter {
 
     /// Waits until the GPU has finished every submitted frame; returns the last frame's GPU ns (timestamps).
     pub fn finish(&mut self) -> Result<Option<u64>, FfiError> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_mut() {
-            if let Err(e) = dev.finish() {
-                if vulkan::is_fatal_vulkan_error(&e) {
-                    self.retire_native_device();
-                }
-                return Err(e);
-            }
-            return Ok(dev.last_gpu_ns());
+        let Some(dev) = self.gpu_device_mut() else {
+            return Ok(None);
+        };
+        let res = dev.finish();
+        let gpu_ns = dev.last_gpu_ns();
+        let retire = match &res {
+            Ok(()) => dev.is_device_lost(),
+            Err(e) => dev.is_fatal_error(e),
+        };
+        if retire {
+            self.retire_native_device();
         }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_mut() {
-            let res = dev.finish();
-            let gpu_ns = dev.last_gpu_ns();
-            if dev.is_device_lost() {
-                self.retire_native_device();
-            }
-            res?;
-            return Ok(gpu_ns);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_mut() {
-            let res = dev.finish();
-            let gpu_ns = dev.last_gpu_ns();
-            if dev.is_device_lost() {
-                self.retire_native_device();
-            }
-            res?;
-            return Ok(gpu_ns);
-        }
-        Ok(None)
+        res?;
+        Ok(gpu_ns)
     }
 
     /// Full-damage frame without atlas uploads; errors yield a non-dispatched receipt.
@@ -2251,19 +1914,10 @@ impl GpuPresenter {
     /// Queries hardware `scene3d` capabilities of the active native GPU backend.
     #[must_use]
     pub fn scene3d_capability(&self) -> morf_hal_core::scene3d::Scene3dCapability {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_deref() {
-            return morf_hal_core::scene3d::Scene3dExecutor::scene3d_capability(dev);
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_deref() {
-            return morf_hal_core::scene3d::Scene3dExecutor::scene3d_capability(dev);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_deref() {
-            return morf_hal_core::scene3d::Scene3dExecutor::scene3d_capability(dev);
-        }
-        morf_hal_core::scene3d::Scene3dCapability::unsupported()
+        self.gpu_device().map_or_else(
+            morf_hal_core::scene3d::Scene3dCapability::unsupported,
+            |dev| dev.as_scene3d().scene3d_capability(),
+        )
     }
 
     /// Creates (or replaces) an offscreen 3D render target and registers its resolved 1× color
@@ -2272,42 +1926,19 @@ impl GpuPresenter {
         &mut self,
         desc: morf_hal_core::scene3d::Scene3dTargetDesc,
     ) -> Result<AtlasTextureId, FfiError> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::create_scene3d_target(dev, desc);
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::create_scene3d_target(dev, desc);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::create_scene3d_target(dev, desc);
-        }
-        let _ = desc;
-        Err(FfiError::Backend(
-            "scene3d operations require a hardware GPU backend",
-        ))
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "scene3d operations require a hardware GPU backend",
+            ))?
+            .as_scene3d_mut()
+            .create_scene3d_target(desc)
     }
 
     /// Destroys a registered 3D render target and its backing attachments if present.
     pub fn destroy_scene3d_target(&mut self, id: morf_hal_core::scene3d::Scene3dTargetId) {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_deref_mut() {
-            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_target(dev, id);
-            return;
+        if let Some(dev) = self.gpu_device_mut() {
+            dev.as_scene3d_mut().destroy_scene3d_target(id);
         }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_deref_mut() {
-            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_target(dev, id);
-            return;
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_deref_mut() {
-            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_target(dev, id);
-            return;
-        }
-        let _ = id;
     }
 
     /// Returns the registered [`AtlasTextureId`] for `id` if the 3D render target currently exists.
@@ -2316,20 +1947,8 @@ impl GpuPresenter {
         &self,
         id: morf_hal_core::scene3d::Scene3dTargetId,
     ) -> Option<AtlasTextureId> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_deref() {
-            return morf_hal_core::scene3d::Scene3dExecutor::target_color_atlas_id(dev, id);
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_deref() {
-            return morf_hal_core::scene3d::Scene3dExecutor::target_color_atlas_id(dev, id);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_deref() {
-            return morf_hal_core::scene3d::Scene3dExecutor::target_color_atlas_id(dev, id);
-        }
-        let _ = id;
-        None
+        self.gpu_device()
+            .and_then(|dev| dev.as_scene3d().target_color_atlas_id(id))
     }
 
     /// Allocates (or replaces) a GPU mesh, index, uniform, or read-only storage buffer.
@@ -2337,42 +1956,19 @@ impl GpuPresenter {
         &mut self,
         desc: morf_hal_core::scene3d::MeshBufferDesc,
     ) -> Result<(), FfiError> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::create_mesh_buffer(dev, desc);
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::create_mesh_buffer(dev, desc);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::create_mesh_buffer(dev, desc);
-        }
-        let _ = desc;
-        Err(FfiError::Backend(
-            "scene3d operations require a hardware GPU backend",
-        ))
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "scene3d operations require a hardware GPU backend",
+            ))?
+            .as_scene3d_mut()
+            .create_mesh_buffer(desc)
     }
 
     /// Destroys a registered mesh buffer if present.
     pub fn destroy_mesh_buffer(&mut self, id: morf_hal_core::scene3d::MeshBufferId) {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_deref_mut() {
-            morf_hal_core::scene3d::Scene3dExecutor::destroy_mesh_buffer(dev, id);
-            return;
+        if let Some(dev) = self.gpu_device_mut() {
+            dev.as_scene3d_mut().destroy_mesh_buffer(id);
         }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_deref_mut() {
-            morf_hal_core::scene3d::Scene3dExecutor::destroy_mesh_buffer(dev, id);
-            return;
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_deref_mut() {
-            morf_hal_core::scene3d::Scene3dExecutor::destroy_mesh_buffer(dev, id);
-            return;
-        }
-        let _ = id;
     }
 
     /// Uploads raw bytes into a registered mesh buffer at `upload.offset`.
@@ -2380,22 +1976,12 @@ impl GpuPresenter {
         &mut self,
         upload: morf_hal_core::scene3d::Scene3dBufferUpload<'_>,
     ) -> Result<(), FfiError> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::upload_mesh_buffer(dev, upload);
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::upload_mesh_buffer(dev, upload);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::upload_mesh_buffer(dev, upload);
-        }
-        let _ = upload;
-        Err(FfiError::Backend(
-            "scene3d operations require a hardware GPU backend",
-        ))
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "scene3d operations require a hardware GPU backend",
+            ))?
+            .as_scene3d_mut()
+            .upload_mesh_buffer(upload)
     }
 
     /// Registers (or replaces) a cross-OS 3D graphics pipeline.
@@ -2403,42 +1989,19 @@ impl GpuPresenter {
         &mut self,
         desc: morf_hal_core::scene3d::Scene3dPipelineDesc,
     ) -> Result<(), FfiError> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::register_scene3d_pipeline(dev, desc);
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::register_scene3d_pipeline(dev, desc);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::register_scene3d_pipeline(dev, desc);
-        }
-        let _ = desc;
-        Err(FfiError::Backend(
-            "scene3d operations require a hardware GPU backend",
-        ))
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "scene3d operations require a hardware GPU backend",
+            ))?
+            .as_scene3d_mut()
+            .register_scene3d_pipeline(desc)
     }
 
     /// Destroys a registered 3D graphics pipeline if present.
     pub fn destroy_scene3d_pipeline(&mut self, id: morf_hal_core::scene3d::Scene3dPipelineId) {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_deref_mut() {
-            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_pipeline(dev, id);
-            return;
+        if let Some(dev) = self.gpu_device_mut() {
+            dev.as_scene3d_mut().destroy_scene3d_pipeline(id);
         }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_deref_mut() {
-            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_pipeline(dev, id);
-            return;
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_deref_mut() {
-            morf_hal_core::scene3d::Scene3dExecutor::destroy_scene3d_pipeline(dev, id);
-            return;
-        }
-        let _ = id;
     }
 
     /// Executes an offscreen 3D render pass, resolving MSAA directly into the target's atlas
@@ -2447,22 +2010,12 @@ impl GpuPresenter {
         &mut self,
         pass: &morf_hal_core::scene3d::Scene3dPass<'_>,
     ) -> Result<morf_hal_core::scene3d::Scene3dReceipt, FfiError> {
-        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
-        if let Some(dev) = self.vulkan.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::execute_scene3d_pass(dev, pass);
-        }
-        #[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")))]
-        if let Some(dev) = self.metal.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::execute_scene3d_pass(dev, pass);
-        }
-        #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
-        if let Some(dev) = self.d3d11.as_deref_mut() {
-            return morf_hal_core::scene3d::Scene3dExecutor::execute_scene3d_pass(dev, pass);
-        }
-        let _ = pass;
-        Err(FfiError::Backend(
-            "scene3d operations require a hardware GPU backend",
-        ))
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "scene3d operations require a hardware GPU backend",
+            ))?
+            .as_scene3d_mut()
+            .execute_scene3d_pass(pass)
     }
 }
 

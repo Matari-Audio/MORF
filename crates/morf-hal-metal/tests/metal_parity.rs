@@ -10,12 +10,13 @@ use std::process::Command;
 use morf_hal_metal::{
     ATLAS_STAGING_BYTES, CGSize, DEFAULT_FRAME_SPEC, DrawableTracker, FRAMES_IN_FLIGHT,
     MTLClearColor, MTLOrigin, MTLRegion, MTLScissorRect, MTLSize, MTLViewport, MetalEncoderCache,
-    MetalFfiExecutor,
+    MetalPassState,
     POST_MSL_SRC, QUAD_MSL_SRC, STROKE_MSL_SRC, atlas_staging_range, builtin_shader_fingerprint,
     clamp_damage_tiles, consume_frame_spec, pipeline_cache_path, present_uv_scale, quad_spec_flags,
-    set_pipeline_cache_dir, staging_layout, stroke_spec_flags, stroke_window_extent,
+    resolve_shader_binding, set_pipeline_cache_dir, staging_layout, stroke_spec_flags,
+    stroke_window_extent,
 };
-use morf_hal_core::ffi::{FfiError, FfiExecutor, RenderPassDesc, ScissorRect};
+use morf_hal_core::ffi::{FfiError, RenderPassDesc, ScissorRect};
 
 /// Strict C++14 stub of `<metal_stdlib>` covering every MSL 2.1+ type, qualifier, texture op, and
 /// math builtin used by `quad.metal`, `stroke.metal`, and `post.metal`.
@@ -404,14 +405,14 @@ fn pipeline_cache_path_and_specialization_flags() {
 #[allow(unsafe_code)]
 fn executor_validates_pass_and_scissor_bounds() {
     let mut staging = [0u8; 64];
-    // SAFETY: null Metal handles are never dereferenced on non-macOS error paths; `staging` is live.
-    let mut exec = unsafe { MetalFfiExecutor::new(core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), &[], staging.as_mut_ptr(), staging.len(), &[]) };
-    assert_eq!(exec.begin_render_pass(RenderPassDesc { width: 0, height: 10, clear_color: None }), Err(FfiError::InvalidDimensions { width: 0, height: 10 }));
-    exec.begin_render_pass(RenderPassDesc { width: 100, height: 80, clear_color: None }).expect("begin");
-    assert_eq!(exec.begin_render_pass(RenderPassDesc { width: 100, height: 80, clear_color: None }), Err(FfiError::NestedRenderPass));
-    assert!(matches!(exec.set_scissor(ScissorRect { x: 90, y: 0, width: 20, height: 10 }), Err(FfiError::ScissorOutOfBounds { .. })));
-    assert!(matches!(exec.set_scissor(ScissorRect { x: 0, y: 0, width: 0, height: 10 }), Err(FfiError::ScissorOutOfBounds { .. })));
-    assert_eq!(exec.finish(), Err(FfiError::UnclosedRenderPass));
+    // SAFETY: `staging` is live and writable for the duration of the test.
+    let mut state = unsafe { MetalPassState::new(staging.as_mut_ptr(), staging.len(), 0) };
+    assert_eq!(state.begin_pass(RenderPassDesc { width: 0, height: 10, clear_color: None }), Err(FfiError::InvalidDimensions { width: 0, height: 10 }));
+    state.begin_pass(RenderPassDesc { width: 100, height: 80, clear_color: None }).expect("begin");
+    assert_eq!(state.begin_pass(RenderPassDesc { width: 100, height: 80, clear_color: None }), Err(FfiError::NestedRenderPass));
+    assert!(matches!(state.set_scissor(ScissorRect { x: 90, y: 0, width: 20, height: 10 }), Err(FfiError::ScissorOutOfBounds { .. })));
+    assert!(matches!(state.set_scissor(ScissorRect { x: 0, y: 0, width: 0, height: 10 }), Err(FfiError::ScissorOutOfBounds { .. })));
+    assert_eq!(state.finish(), Err(FfiError::UnclosedRenderPass));
 }
 
 #[test]
@@ -563,63 +564,64 @@ fn consolidated_metal_executor_validates_uploads_draws_and_shader_bindings() {
         format: AtlasFormat::Rgba8Unorm,
         storage: false,
     };
-    let atlases = [(core::ptr::null_mut(), atlas_desc)];
-    // SAFETY: null Metal handles are never dereferenced on validation / non-macOS paths; `staging` is live.
-    let mut exec = unsafe {
-        MetalFfiExecutor::new(
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            &[],
-            staging.as_mut_ptr(),
-            staging.len(),
-            &atlases,
-        )
-    };
+    let atlases = [((), atlas_desc)];
+    // SAFETY: `staging` is live and writable for the duration of the test.
+    let mut state = unsafe { MetalPassState::new(staging.as_mut_ptr(), staging.len(), 0) };
     // Upload slice copies bytes into staging and rejects out-of-bounds.
-    assert_eq!(exec.upload_slice(8, &[1, 2, 3, 4]), Ok(4));
+    assert_eq!(state.upload_slice(8, &[1, 2, 3, 4], false), Ok(4));
     assert_eq!(&staging[8..12], &[1, 2, 3, 4]);
-    assert!(matches!(exec.upload_slice(60, &[0u8; 8]), Err(FfiError::UploadOutOfBounds { .. })));
+    assert!(matches!(state.upload_slice(60, &[0u8; 8], false), Err(FfiError::UploadOutOfBounds { .. })));
 
     // Commands outside a render pass fail with exact FfiError variants.
     assert_eq!(
-        exec.draw_instanced(morf_hal_core::ffi::DrawCall {
-            vertex_count: 6,
-            instance_count: 1,
-            first_vertex: 0,
-            first_instance: 0,
-        }),
+        state.require_in_pass("DrawInstanced"),
         Err(FfiError::CommandOutsideRenderPass("DrawInstanced"))
     );
     assert_eq!(
-        exec.bind_shader(None, BlendMode::SrcOver),
+        state.require_in_pass("BindShader"),
         Err(FfiError::CommandOutsideRenderPass("BindShader"))
     );
-    assert_eq!(exec.end_render_pass(), Err(FfiError::NoActiveRenderPass));
+    assert_eq!(state.exit_pass(), Err(FfiError::NoActiveRenderPass));
 
-    // Inside a pass, atlas upload and present are rejected; unknown pipelines are rejected.
-    exec.begin_render_pass(RenderPassDesc { width: 64, height: 64, clear_color: None })
+    // Inside a pass, atlas upload rejects; unknown shaders/blends reject via shared resolver.
+    state
+        .begin_pass(RenderPassDesc { width: 64, height: 64, clear_color: None })
         .expect("begin pass");
     assert_eq!(
-        exec.upload_atlas_rect(AtlasUploadDesc {
-            texture: AtlasTextureId(1),
-            rect: AtlasUploadRect { x: 0, y: 0, width: 1, height: 1 },
-            format: AtlasFormat::Rgba8Unorm,
-            bytes: &[0u8; 4],
-            bytes_per_row: 4,
-        }),
+        state
+            .prepare_atlas_upload(
+                &atlases,
+                &AtlasUploadDesc {
+                    texture: AtlasTextureId(1),
+                    rect: AtlasUploadRect { x: 0, y: 0, width: 1, height: 1 },
+                    format: AtlasFormat::Rgba8Unorm,
+                    bytes: &[0u8; 4],
+                    bytes_per_row: 4,
+                },
+            )
+            .map(|_| ()),
         Err(FfiError::UploadInsideRenderPass)
     );
-    assert_eq!(exec.present(morf_hal_core::ffi::SurfaceId(0)), Err(FfiError::PresentInsideRenderPass));
-    assert_eq!(exec.bind_pipeline(morf_hal_core::ffi::PipelineId(0)), Err(FfiError::UnknownPipeline(morf_hal_core::ffi::PipelineId(0))));
     assert_eq!(
-        exec.bind_shader(Some(9), BlendMode::SrcOver),
+        state.require_bound_in_pass("DrawStroke"),
+        Err(FfiError::NoPipelineBound)
+    );
+    let pipelines: &[u32] = &[];
+    let blend_pipes: &[(Option<u32>, BlendMode, u32, Option<u32>)] = &[];
+    assert_eq!(
+        resolve_shader_binding(pipelines, blend_pipes, Some(9), BlendMode::SrcOver, |&(s, b, p1, p2)| {
+            (s == Some(9) && b == BlendMode::SrcOver).then_some((p1, p2))
+        }),
         Err(FfiError::Backend("shader slot outside the frame's shaders"))
     );
     assert_eq!(
-        exec.bind_shader(None, BlendMode::Multiply),
+        resolve_shader_binding(pipelines, blend_pipes, None, BlendMode::Multiply, |&(s, b, p1, p2)| {
+            (s.is_none() && b == BlendMode::Multiply).then_some((p1, p2))
+        }),
         Err(FfiError::Backend("shader/blend pipeline missing"))
     );
+    assert_eq!(state.exit_pass(), Ok(()));
+    assert_eq!(state.finish(), Ok(()));
 
     // Metal 64-bit registryID -> non-zero 32-bit device_id mapping.
     assert_eq!(metal_device_id(0x0000_0001_0000_042a), 0x0000_042a);
