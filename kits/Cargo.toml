@@ -12,6 +12,7 @@ members = [
     "crates/morf-kit-overlay",
     "crates/morf-kit-presets",
     "crates/morf-kit-shell",
+    "crates/morf-kit-timeline",
     "crates/morf-kit-classic",
     "crates/morf-kit-classic-compat",
 ]
