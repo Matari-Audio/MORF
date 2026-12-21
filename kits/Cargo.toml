@@ -30,6 +30,7 @@ unsafe_free = "all"
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(kani_standalone)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

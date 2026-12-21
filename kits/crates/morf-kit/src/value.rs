@@ -7,41 +7,12 @@ use morf::prelude::FINE_DRAG;
 use morf::{Edit, Id, Key, Ui};
 
 use crate::tokens::Tone;
+use crate::value_core::{
+    AnimSet, FINE_DRAG_SCALE, mod_reach_bounds, mod_reach_live_span, mod_span, ranged_to_norm,
+};
+pub use crate::value_core::{Grip, GripEffect, GripEvent, Polarity, snap, step_grip};
 
-/// How a control's active span originates: from the minimum (`0.0`) or from centre (`0.5`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum Polarity {
-    /// Active span runs `0.0 -> norm`.
-    #[default]
-    Unipolar,
-    /// Active span runs `0.5 -> norm` (either side of centre).
-    Bipolar,
-}
-
-impl Polarity {
-    /// Neutral origin in normalized `0..=1` space (`0.0` unipolar, `0.5` bipolar).
-    #[must_use]
-    pub const fn origin(self) -> f32 {
-        match self {
-            Self::Unipolar => 0.0,
-            Self::Bipolar => 0.5,
-        }
-    }
-
-    /// Ordered `(lo, hi)` active span in `0..=1` for `norm`.
-    #[must_use]
-    pub fn span(self, norm: f32) -> (f32, f32) {
-        let n = norm.clamp(0.0, 1.0);
-        let o = self.origin();
-        (o.min(n), o.max(n))
-    }
-
-    /// Whether `norm` lies on the negative side of [`Self::origin`].
-    #[must_use]
-    pub fn is_negative(self, norm: f32) -> bool {
-        self == Self::Bipolar && norm < 0.5
-    }
-}
+const _: () = assert!(FINE_DRAG_SCALE == FINE_DRAG);
 
 /// Optional modulation range layered over a control's normalized value.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,12 +33,10 @@ impl ModSpan {
         self.tone = Some(tone);
         self
     }
-    /// Ordered `(lo, hi)` modulation span starting from `norm`, or `None` if empty.
+    /// Ordered `(lo, hi)` modulation span starting from `norm`, or `None` if empty or `NaN`.
     #[must_use]
     pub fn span(self, norm: f32) -> Option<(f32, f32)> {
-        let a = norm.clamp(0.0, 1.0);
-        let b = (a + self.delta).clamp(0.0, 1.0);
-        ((b - a).abs() > 1e-4).then(|| (a.min(b), a.max(b)))
+        mod_span(norm, self.delta)
     }
 }
 
@@ -111,16 +80,11 @@ impl ModReach {
     }
     #[must_use]
     pub fn bounds(self) -> Option<(f32, f32)> {
-        let a = self.lo.clamp(0.0, 1.0);
-        let b = self.hi.clamp(0.0, 1.0);
-        let (lo, hi) = (a.min(b), a.max(b));
-        (hi - lo > 1e-4).then_some((lo, hi))
+        mod_reach_bounds(self.lo, self.hi)
     }
     #[must_use]
     pub fn live_span(self, norm: f32) -> Option<((f32, f32), bool)> {
-        let a = norm.clamp(0.0, 1.0);
-        let b = self.live?.clamp(0.0, 1.0);
-        ((b - a).abs() > 1e-4).then(|| ((a.min(b), a.max(b)), b < a))
+        mod_reach_live_span(self.live, norm)
     }
 }
 
@@ -158,22 +122,38 @@ pub trait Value {
     fn end(&mut self);
 }
 
-/// Snaps `norm` to the nearest of `steps + 1` positions; continuous when `steps` is 0.
-#[must_use]
-pub fn snap(norm: f64, steps: usize) -> f64 {
-    let n = norm.clamp(0.0, 1.0);
-    if steps == 0 {
-        n
-    } else {
-        (n * steps as f64).round() / steps as f64
-    }
-}
-
 /// A whole gesture that moves `v` to `norm`: begin, set, end.
 pub fn commit(v: &mut impl Value, norm: f64) {
     v.begin();
     v.set(norm);
     v.end();
+}
+
+/// Executes a [`GripEffect`] against a [`Value`].
+pub fn apply_grip_effect(effect: GripEffect, v: &mut impl Value) {
+    match effect {
+        GripEffect::None => {}
+        GripEffect::Commit(n) => commit(v, n),
+        GripEffect::Begin { set } => {
+            v.begin();
+            if let Some(n) = set {
+                v.set(n);
+            }
+        }
+        GripEffect::Restart { set } => {
+            v.end();
+            v.begin();
+            if let Some(n) = set {
+                v.set(n);
+            }
+        }
+        GripEffect::EndThenCommit(n) => {
+            v.end();
+            commit(v, n);
+        }
+        GripEffect::Set(n) => v.set(n),
+        GripEffect::End => v.end(),
+    }
 }
 
 /// A plain `f32` over `lo..=hi`, for a control bound to editor state rather than a host param.
@@ -235,8 +215,11 @@ impl<'a> Ranged<'a> {
         self.unit = unit;
         self
     }
-    fn to_norm(&self, plain: f32) -> f64 {
-        f64::from((plain - self.lo) / (self.hi - self.lo).max(f32::EPSILON)).clamp(0.0, 1.0)
+    /// Maps `plain` into normalized `[0.0, 1.0]`. Total on all inputs: non-finite bounds or
+    /// degenerate ranges (`lo >= hi`) return `0.0`, `NaN`/`-inf` return `0.0`, `+inf` returns `1.0`.
+    #[must_use]
+    pub fn to_norm(&self, plain: f32) -> f64 {
+        ranged_to_norm(plain, self.lo, self.hi)
     }
 }
 
@@ -270,7 +253,13 @@ impl Value for Ranged<'_> {
     }
     fn begin(&mut self) {}
     fn set(&mut self, norm: f64) {
-        *self.value = self.lo + norm as f32 * (self.hi - self.lo);
+        if !self.lo.is_finite() || !self.hi.is_finite() || self.hi <= self.lo {
+            return;
+        }
+        let n = snap(norm, 0);
+        let lo = f64::from(self.lo);
+        let hi = f64::from(self.hi);
+        *self.value = (lo + n * (hi - lo)) as f32;
     }
     fn end(&mut self) {}
 }
@@ -282,28 +271,125 @@ pub enum Axis {
     Horizontal,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-struct Grip {
-    base: Option<f64>,
-    travel: f32,
-    last: f64,
+#[derive(Debug, Clone, Copy)]
+enum Throw {
+    Rect { axis: Axis, jump: bool },
+    Px { px: f32, diagonal: bool },
 }
 
 #[derive(Default)]
-struct ActiveGrips {
-    items: Vec<(Id, Grip)>,
-}
+struct ActiveGrips(AnimSet<Id, Grip, 16>);
 
-fn clamp_travel(travel: f32, base: f64, extent: f32) -> f32 {
-    if !extent.is_finite() || extent <= 0.0 || !travel.is_finite() {
-        return 0.0;
+fn drive_throw(ui: &mut Ui, v: &mut impl Value, throw: Throw) -> f64 {
+    let key = v.hit_id();
+    let edit = ui.edit(key);
+    let held = ui
+        .local::<ActiveGrips>(Id::default())
+        .0
+        .get(key)
+        .unwrap_or(Grip::Idle);
+    if edit.is_none() && !held.is_dragging() && !ui.focused(key) {
+        return v.norm();
     }
-    let b = if base.is_finite() {
-        base.clamp(0.0, 1.0) as f32
-    } else {
-        0.0
+    let (extent, delta_px, jump_norm, clamp_overshoot) = match throw {
+        Throw::Rect { axis, jump } => {
+            let ext = ui
+                .rect(key)
+                .map_or(1.0, |r| if axis == Axis::Vertical { r.h } else { r.w })
+                .max(1.0);
+            let jump_n = ui.local_pos(key).filter(|_| jump).map(|p| {
+                f64::from(if axis == Axis::Vertical {
+                    1.0 - p.y / ext
+                } else {
+                    p.x / ext
+                })
+            });
+            let d = ui.drag_delta_px(key);
+            let px = if axis == Axis::Vertical { -d.y } else { d.x };
+            (ext, px, jump_n, !jump)
+        }
+        Throw::Px { px, diagonal } => {
+            let d = ui.drag_delta_px(key);
+            let delta = if diagonal { d.x - d.y } else { -d.y };
+            (px.max(1.0), delta, None, true)
+        }
     };
-    travel.clamp(-b * extent, (1.0 - b) * extent)
+    let steps = v.steps();
+    let mut grip = held;
+    if edit == Some(Edit::Begin) {
+        let ev = if ui.double_click(key) {
+            GripEvent::DoubleClick {
+                default: v.default_norm(),
+            }
+        } else if ui.mods().alt {
+            GripEvent::Reset {
+                default: v.default_norm(),
+            }
+        } else {
+            GripEvent::Begin {
+                current: v.norm(),
+                jump: jump_norm,
+                steps,
+            }
+        };
+        let (next, eff) = step_grip(grip, ev);
+        grip = next;
+        apply_grip_effect(eff, v);
+    }
+    if grip.is_dragging() {
+        let (next, eff) = step_grip(
+            grip,
+            GripEvent::Drag {
+                delta_px,
+                extent,
+                fine: ui.mods().shift,
+                clamp: clamp_overshoot,
+                steps,
+            },
+        );
+        grip = next;
+        apply_grip_effect(eff, v);
+    } else if ui.focused(key) {
+        let step = if steps > 0 { 1.0 / steps as f64 } else { 0.05 };
+        let key_len = ui.keys().len();
+        for i in 0..key_len {
+            let k = ui.keys()[i];
+            let fine = if k.mods.shift && steps == 0 { 0.1 } else { 1.0 };
+            let target = match k.key {
+                Key::Up | Key::Right => v.norm() + step * fine,
+                Key::Down | Key::Left => v.norm() - step * fine,
+                Key::Home => 0.0,
+                Key::End => 1.0,
+                _ => continue,
+            };
+            let (next, eff) = step_grip(grip, GripEvent::Key { target, steps });
+            grip = next;
+            apply_grip_effect(eff, v);
+        }
+    }
+    let shown = grip.shown(v.norm());
+    // A held grip whose control is no longer active lost its `Edit::End`: `Ui::cancel` (window
+    // close, `View::cancel`) pushes it between frames and the next frame clears it unread.
+    let orphaned = grip.is_dragging() && edit != Some(Edit::Begin) && !ui.active(key);
+    if edit == Some(Edit::End) || orphaned {
+        let ev = if orphaned {
+            GripEvent::Orphan
+        } else {
+            GripEvent::End
+        };
+        let (next, eff) = step_grip(grip, ev);
+        grip = next;
+        apply_grip_effect(eff, v);
+    }
+    if grip != held {
+        let set = &mut ui.local::<ActiveGrips>(Id::default()).0;
+        if grip.is_dragging() {
+            set.insert(key, grip);
+        } else {
+            let _ = set.remove(key);
+        }
+    }
+    shown
 }
 
 /// Drives `v` from the pointer and keys on its control: a press opens one gesture, travel along
@@ -313,108 +399,7 @@ fn clamp_travel(travel: f32, base: f64, extent: f32) -> f32 {
 /// clamped to `[0.0, 1.0]` so reversing after an overshoot responds immediately without dead-zone.
 /// Returns the value to draw: the hand's while held, the value's own otherwise.
 pub fn drive(ui: &mut Ui, v: &mut impl Value, axis: Axis, jump: bool) -> f64 {
-    let key = v.hit_id();
-    let edit = ui.edit(key);
-    let held = {
-        let items = &ui.local::<ActiveGrips>(Id::default()).items;
-        if items.is_empty() {
-            Grip::default()
-        } else {
-            items
-                .iter()
-                .find(|&&(id, _)| id == key)
-                .map_or(Grip::default(), |&(_, g)| g)
-        }
-    };
-    if edit.is_none() && held.base.is_none() && !ui.focused(key) {
-        return v.norm();
-    }
-    let rect = ui.rect(key);
-    let extent = rect
-        .map_or(1.0, |r| if axis == Axis::Vertical { r.h } else { r.w })
-        .max(1.0);
-    let steps = v.steps();
-    let mut grip = held;
-    if edit == Some(Edit::Begin) {
-        if grip.base.take().is_some() {
-            v.end();
-        }
-        if ui.double_click(key) || ui.mods().alt {
-            commit(v, v.default_norm());
-            grip = Grip::default();
-        } else {
-            v.begin();
-            let pressed = ui.local_pos(key).filter(|_| jump).map(|p| {
-                f64::from(if axis == Axis::Vertical {
-                    1.0 - p.y / extent
-                } else {
-                    p.x / extent
-                })
-            });
-            let start = pressed.map_or_else(|| v.norm(), |n| snap(n, steps));
-            if (start - v.norm()).abs() > f64::EPSILON {
-                v.set(start);
-            }
-            grip = Grip {
-                base: Some(start),
-                travel: 0.0,
-                last: start,
-            };
-        }
-    }
-    if let Some(base) = grip.base {
-        let d = ui.drag_delta_px(key);
-        let px = if axis == Axis::Vertical { -d.y } else { d.x };
-        if px != 0.0 {
-            grip.travel += px * if ui.mods().shift { FINE_DRAG } else { 1.0 };
-            if !jump {
-                grip.travel = clamp_travel(grip.travel, base, extent);
-            }
-            let next = snap(base + f64::from(grip.travel / extent), steps);
-            if (next - grip.last).abs() > f64::EPSILON {
-                v.set(next);
-                grip.last = next;
-            }
-        }
-    } else if ui.focused(key) {
-        let step = if steps > 0 { 1.0 / steps as f64 } else { 0.05 };
-        let keys: Vec<_> = ui.keys().to_vec();
-        for k in keys {
-            let fine = if k.mods.shift && steps == 0 { 0.1 } else { 1.0 };
-            let next = match k.key {
-                Key::Up | Key::Right => v.norm() + step * fine,
-                Key::Down | Key::Left => v.norm() - step * fine,
-                Key::Home => 0.0,
-                Key::End => 1.0,
-                _ => continue,
-            };
-            commit(v, snap(next, steps));
-        }
-    }
-    let shown = if grip.base.is_some() {
-        grip.last
-    } else {
-        v.norm()
-    };
-    // A held grip whose control is no longer active lost its `Edit::End`: `Ui::cancel` (window
-    // close, `View::cancel`) pushes it between frames and the next frame clears it unread.
-    let orphaned = grip.base.is_some() && edit != Some(Edit::Begin) && !ui.active(key);
-    if (edit == Some(Edit::End) || orphaned) && grip.base.take().is_some() {
-        v.end();
-    }
-    if grip != held {
-        let items = &mut ui.local::<ActiveGrips>(Id::default()).items;
-        if grip.base.is_none() {
-            if let Some(i) = items.iter().position(|&(id, _)| id == key) {
-                items.swap_remove(i);
-            }
-        } else if let Some(entry) = items.iter_mut().find(|(id, _)| *id == key) {
-            entry.1 = grip;
-        } else {
-            items.push((key, grip));
-        }
-    }
-    shown
+    drive_throw(ui, v, Throw::Rect { axis, jump })
 }
 
 /// Drives a rotary or fixed-throw control `v` over `throw_px` pixels of pointer travel rather than
@@ -424,94 +409,14 @@ pub fn drive(ui: &mut Ui, v: &mut impl Value, axis: Axis, jump: bool) -> f64 {
 /// to `[0.0, 1.0]` so reversing after an overshoot has zero dead-zone, and focused arrow/Home/End
 /// keys step in whole gestures.
 pub fn drive_travel(ui: &mut Ui, v: &mut impl Value, throw_px: f32, diagonal: bool) -> f64 {
-    let key = v.hit_id();
-    let edit = ui.edit(key);
-    let held = {
-        let items = &ui.local::<ActiveGrips>(Id::default()).items;
-        if items.is_empty() {
-            Grip::default()
-        } else {
-            items
-                .iter()
-                .find(|&&(id, _)| id == key)
-                .map_or(Grip::default(), |&(_, g)| g)
-        }
-    };
-    if edit.is_none() && held.base.is_none() && !ui.focused(key) {
-        return v.norm();
-    }
-    let extent = throw_px.max(1.0);
-    let steps = v.steps();
-    let mut grip = held;
-    if edit == Some(Edit::Begin) {
-        if grip.base.take().is_some() {
-            v.end();
-        }
-        if ui.double_click(key) || ui.mods().alt {
-            commit(v, v.default_norm());
-            grip = Grip::default();
-        } else {
-            v.begin();
-            let start = v.norm();
-            grip = Grip {
-                base: Some(start),
-                travel: 0.0,
-                last: start,
-            };
-        }
-    }
-    if let Some(base) = grip.base {
-        let d = ui.drag_delta_px(key);
-        let px = if diagonal { d.x - d.y } else { -d.y };
-        if px != 0.0 {
-            grip.travel = clamp_travel(
-                grip.travel + px * if ui.mods().shift { FINE_DRAG } else { 1.0 },
-                base,
-                extent,
-            );
-            let next = snap(base + f64::from(grip.travel / extent), steps);
-            if (next - grip.last).abs() > f64::EPSILON {
-                v.set(next);
-                grip.last = next;
-            }
-        }
-    } else if ui.focused(key) {
-        let step = if steps > 0 { 1.0 / steps as f64 } else { 0.05 };
-        let keys: Vec<_> = ui.keys().to_vec();
-        for k in keys {
-            let fine = if k.mods.shift && steps == 0 { 0.1 } else { 1.0 };
-            let next = match k.key {
-                Key::Up | Key::Right => v.norm() + step * fine,
-                Key::Down | Key::Left => v.norm() - step * fine,
-                Key::Home => 0.0,
-                Key::End => 1.0,
-                _ => continue,
-            };
-            commit(v, snap(next, steps));
-        }
-    }
-    let shown = if grip.base.is_some() {
-        grip.last
-    } else {
-        v.norm()
-    };
-    let orphaned = grip.base.is_some() && edit != Some(Edit::Begin) && !ui.active(key);
-    if (edit == Some(Edit::End) || orphaned) && grip.base.take().is_some() {
-        v.end();
-    }
-    if grip != held {
-        let items = &mut ui.local::<ActiveGrips>(Id::default()).items;
-        if grip.base.is_none() {
-            if let Some(i) = items.iter().position(|&(id, _)| id == key) {
-                items.swap_remove(i);
-            }
-        } else if let Some(entry) = items.iter_mut().find(|(id, _)| *id == key) {
-            entry.1 = grip;
-        } else {
-            items.push((key, grip));
-        }
-    }
-    shown
+    drive_throw(
+        ui,
+        v,
+        Throw::Px {
+            px: throw_px,
+            diagonal,
+        },
+    )
 }
 
 /// Whether the control `id` was activated this frame: clicked, or unmodified Enter/Space while
@@ -553,7 +458,7 @@ pub fn cycle(ui: &Ui, v: &mut impl Value) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::value_core::clamp_travel;
 
     #[test]
     fn clamp_travel_guards_non_finite_and_non_positive_inputs() {
