@@ -1348,3 +1348,48 @@ fn detached_slot_id_of_is_none_and_duplicate_sibling_ids_stay_consistent() {
         assert_pixels_bit_exact(&px, &fresh_px, "duplicate sibling Id parity");
     }
 }
+
+#[test]
+fn unresolved_dropped_ui_memo_lays_out_paints_and_hit_tests_without_panicking() {
+    let make_stale_memo = |id: u64| {
+        let tmp = Ui::new(Look::StudioDark);
+        let el = tmp.memo_token().memo(id, 1, || {
+            block(32.0, 32.0).fill(Color::from_rgb8(220, 60, 60))
+        });
+        drop(tmp);
+        el
+    };
+
+    let vp = Size::new(160.0, 100.0);
+    let mut ui = Ui::new(Look::StudioDark);
+    let mut ren = SoftwareRenderer::new(160, 100);
+    let mut px = Pixmap::new(160, 100);
+
+    // Frame 1: unresolved cross-UI memo inside a container.
+    let stale_a = make_stale_memo(42);
+    ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
+    ui.end_frame(col([stale_a, block(20.0, 20.0).id("sibling")]).size(160.0, 100.0));
+    ren.render_scene_scaled(ui.scene(), 1.0, &mut px);
+    assert!(ui.rect("sibling").is_some());
+
+    // Frame 2: swap to a different unresolved memo with pointer motion (reconcile + hit-test + paint).
+    let stale_b = make_stale_memo(43);
+    let input = Input {
+        pointer: PointerInput {
+            pos: Some(Vec2::new(10.0, 10.0)),
+            pressed: Some(Button::Primary),
+            ..PointerInput::default()
+        },
+        ..Input::default()
+    };
+    ui.begin_frame(input, vp, 1.0 / 60.0);
+    ui.end_frame(col([stale_b, block(20.0, 20.0).id("sibling")]).size(160.0, 100.0));
+    ren.render_scene_scaled(ui.scene(), 1.0, &mut px);
+    assert!(ui.rect("sibling").is_some());
+
+    // Frame 3: unresolved memo directly as root.
+    let stale_root = make_stale_memo(44);
+    ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
+    ui.end_frame(stale_root);
+    ren.render_scene_scaled(ui.scene(), 1.0, &mut px);
+}
