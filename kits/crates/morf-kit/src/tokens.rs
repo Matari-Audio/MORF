@@ -490,7 +490,9 @@ impl Faces {
     }
 }
 
-/// The spacing scale.
+/// The geometric spacing scale (Spectrum 2 two-track layout rhythm on an 8 px grid:
+/// `xs = 4 / s = 6 / m = 8 / l = 12 / xl = 16`, plus [`Space::xxl`] `= 24`, corresponding to
+/// `spacing-75 / 85 / 100 / 200 / 300 / 400`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Space {
     pub hair: f32,
@@ -515,6 +517,20 @@ impl Space {
             l: unit * 1.5,
             xl: unit * 2.0,
         }
+    }
+
+    /// Canonical Spectrum 2 geometric layout scale on an 8 px base unit
+    /// (`xs = 4, s = 6, m = 8, l = 12, xl = 16, xxl() = 24`).
+    #[must_use]
+    pub fn spectrum2() -> Self {
+        Self::on(8.0)
+    }
+
+    /// Major region separation (`3 * m`, `24 px` on an 8 px grid, Spectrum 2 `spacing-400`).
+    /// Provided as an accessor so existing `Space { .. }` literals remain source-compatible.
+    #[must_use]
+    pub const fn xxl(&self) -> f32 {
+        self.m * 3.0
     }
 }
 

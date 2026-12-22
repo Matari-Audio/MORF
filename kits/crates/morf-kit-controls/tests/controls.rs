@@ -1901,3 +1901,109 @@ fn transparent_focus_rings_stay_hollow_on_ghost_button_capsule_and_knob() {
         );
     }
 }
+
+#[test]
+fn segmented_and_toggle_neutral_use_high_contrast_neutral_fill_not_accent() {
+    use morf_kit_controls::ToggleStyle;
+
+    for (name, mut t) in [
+        ("studio", Tokens::studio()),
+        ("graphite", Tokens::graphite()),
+        ("obsidian", Tokens::obsidian()),
+        (
+            "paper_light",
+            Tokens::from_look(morf::theme::Look::PaperLight),
+        ),
+    ] {
+        // Pick a saturated accent far from neutral gray so accent leaks are unmistakable.
+        t.color.accent = Color::oklch(0.68, 0.22, 240.0);
+        let accent = t.color.accent.to_srgb_rgba8();
+
+        // 1. Segmented neutral pill: selected cell differs from unselected and avoids accent fill.
+        let mut sel = 1usize;
+        let mut b = Bench::new((t.size.knob * 6.0, t.size.knob * 2.0));
+        let mut build = |ui: &mut morf::Ui| {
+            col([
+                segmented(ui, &t, "nseg", &mut sel, &["One", "Two", "Three"])
+                    .neutral()
+                    .el(),
+            ])
+            .pad(t.space.m)
+            .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Default::default(), &mut build);
+        let px = b.render(2.0);
+        let r_unlit = b.rect("nseg:0");
+        let r_lit = b.rect("nseg:1");
+        let unlit_px = pixel(
+            &px,
+            (r_unlit.x + t.space.xxs) * 2.0,
+            centre(r_unlit).y * 2.0,
+        );
+        let lit_px = pixel(&px, (r_lit.x + t.space.xxs) * 2.0, centre(r_lit).y * 2.0);
+        assert!(
+            !near(lit_px, accent, 20),
+            "{name}: neutral segmented selected cell must not paint accent {accent:?}, got {lit_px:?}"
+        );
+        assert!(
+            !near(lit_px, unlit_px, 12),
+            "{name}: neutral segmented selected cell {lit_px:?} must visibly separate from unlit {unlit_px:?}"
+        );
+
+        // 2. Segmented neutral tabs: underline uses Ink instead of Accent.
+        let mut tsel = 0usize;
+        let mut tb = Bench::new((t.size.knob * 6.0, t.size.knob * 2.0));
+        let mut tbuild = |ui: &mut morf::Ui| {
+            col([segmented(ui, &t, "ntab", &mut tsel, &["Alpha", "Beta"])
+                .tabs()
+                .neutral()
+                .el()])
+            .pad(t.space.m)
+            .fill(t.tone(Tone::Canvas))
+        };
+        tb.frame(Default::default(), &mut tbuild);
+        let tpx = tb.render(2.0);
+        let r_tab = tb.rect("ntab:0");
+        let line_px = pixel(&tpx, centre(r_tab).x * 2.0, (r_tab.y + r_tab.h - 0.5) * 2.0);
+        assert!(
+            !near(line_px, accent, 24),
+            "{name}: neutral tab underline must not paint accent {accent:?}, got {line_px:?}"
+        );
+
+        // 3. Toggle neutral style: ON differs from OFF and avoids accent fill.
+        let mut on_val = Recorder::new("ton", 1.0);
+        on_val.steps = 1;
+        let mut off_val = Recorder::new("toff", 0.0);
+        off_val.steps = 1;
+        let mut gb = Bench::new((t.size.knob * 4.0, t.size.knob * 2.0));
+        let mut gbuild = |ui: &mut morf::Ui| {
+            row([
+                toggle(ui, &t, &mut on_val)
+                    .style(ToggleStyle::neutral())
+                    .label("On")
+                    .el(),
+                toggle(ui, &t, &mut off_val)
+                    .style(ToggleStyle::neutral())
+                    .label("Off")
+                    .el(),
+            ])
+            .gap(t.space.m)
+            .pad(t.space.m)
+            .fill(t.tone(Tone::Canvas))
+        };
+        gb.frame(Default::default(), &mut gbuild);
+        let gpx = gb.render(2.0);
+        let r_on = gb.rect("ton");
+        let r_off = gb.rect("toff");
+        let on_px = pixel(&gpx, (r_on.x + 2.0) * 2.0, centre(r_on).y * 2.0);
+        let off_px = pixel(&gpx, (r_off.x + 2.0) * 2.0, centre(r_off).y * 2.0);
+        assert!(
+            !near(on_px, accent, 20),
+            "{name}: neutral toggle ON fill must not paint accent {accent:?}, got {on_px:?}"
+        );
+        assert!(
+            !near(on_px, off_px, 12),
+            "{name}: neutral toggle ON fill {on_px:?} must differ from OFF fill {off_px:?}"
+        );
+    }
+}

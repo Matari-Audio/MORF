@@ -181,3 +181,40 @@ pub fn popover(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
     let body = col(children).gap(r.pair).align(Align::Stretch);
     surface(t, Role::Floating, body, r.peer)
 }
+
+/// Pairs a module or card `header` with its `body` using `t.space.l` (12 px on an 8 px grid,
+/// Spectrum 2 `spacing-200`) to enforce clear header-to-body relational proximity.
+#[must_use]
+pub fn header_body(t: &Tokens, header: El, body: El) -> El {
+    col([header, body]).gap(t.space.l).align(Align::Stretch)
+}
+
+/// Pairs a label directly with its control using a snug `t.space.m` (8 px on an 8 px grid) gap,
+/// avoiding full-width spacer chasms that weaken Gestalt proximity.
+#[must_use]
+pub fn field_row(t: &Tokens, label: impl Into<String>, control: El) -> El {
+    row([
+        ink_text(t, label, Type::Label, Face::Body, t.tone(Tone::Ink)).lines(1),
+        control,
+    ])
+    .gap(t.space.m)
+    .align(Align::Center)
+    .min_h(t.size.control)
+}
+
+/// An aligned Settings or inspector row with a fixed-width label column and a snug `t.space.s`
+/// (6 px on an 8 px grid) gap directly to its control, keeping paired labels and inputs coupled.
+#[must_use]
+pub fn form_pair(t: &Tokens, label: impl Into<String>, label_w: f32, control: El) -> El {
+    row([
+        ink_text(t, label, Type::Label, Face::Body, t.tone(Tone::Ink))
+            .lines(1)
+            .min_w(0.0)
+            .w(label_w)
+            .fixed(),
+        control,
+    ])
+    .gap(t.space.s)
+    .align(Align::Center)
+    .min_h(t.size.control)
+}

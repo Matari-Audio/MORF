@@ -40,6 +40,7 @@ pub struct Choice<'a, T> {
     on_commit: Option<Hook<'a, T>>,
     options: Vec<(T, ChoiceOption)>,
     tabs: bool,
+    neutral: bool,
     fill: bool,
 }
 
@@ -78,6 +79,7 @@ pub fn choice<'a, T: Clone + PartialEq>(id: impl Into<Id>, model: &'a mut T) -> 
         on_commit: None,
         options: Vec::new(),
         tabs: false,
+        neutral: false,
         fill: false,
     }
 }
@@ -93,6 +95,7 @@ pub fn choice_value<'a, V: Value + 'a>(mut v: V) -> Choice<'a, usize> {
         on_commit: None,
         options: Vec::new(),
         tabs: false,
+        neutral: false,
         fill: false,
     }
 }
@@ -125,6 +128,11 @@ impl<'a, T: Clone + PartialEq> Choice<'a, T> {
         self.tabs = true;
         self
     }
+    /// Uses a calm neutral high-contrast selected surface instead of `Tone::Accent`.
+    pub fn neutral(mut self) -> Self {
+        self.neutral = true;
+        self
+    }
     /// Spans the parent's width; the options share it equally.
     pub fn fill(mut self) -> Self {
         self.fill = true;
@@ -151,6 +159,9 @@ impl<'a, T: Clone + PartialEq> Choice<'a, T> {
         }
         if self.tabs {
             strip = strip.tabs();
+        }
+        if self.neutral {
+            strip = strip.neutral();
         }
         if self.fill {
             strip = strip.fill();

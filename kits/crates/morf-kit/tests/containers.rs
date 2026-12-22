@@ -298,3 +298,48 @@ fn strip_nowrap_keeps_overflowing_items_on_one_line() {
     assert!(b.rect("nowrap.0").x < b.rect("nowrap.1").x);
     assert!(b.rect("nowrap.1").x < b.rect("nowrap.2").x);
 }
+
+#[test]
+fn spectrum2_space_scale_and_proximity_containers_enforce_exact_gaps() {
+    let sp = morf_kit::Space::spectrum2();
+    assert_eq!(
+        (sp.xs, sp.s, sp.m, sp.l, sp.xl, sp.xxl()),
+        (4.0, 6.0, 8.0, 12.0, 16.0, 24.0)
+    );
+
+    let t = Tokens::studio();
+    let mut b = Bench::new((640.0, 240.0));
+    b.frame(Input::default(), &mut |_| {
+        col([
+            container::header_body(
+                &t,
+                block(100.0, 20.0).fixed().id("hdr"),
+                block(100.0, 30.0).fixed().id("body"),
+            ),
+            container::field_row(&t, "Gain", block(60.0, 20.0).fixed().id("field_ctrl"))
+                .id("field_row"),
+            container::form_pair(&t, "Scale", 96.0, block(60.0, 20.0).fixed().id("pair_ctrl"))
+                .id("form_pair"),
+        ])
+        .gap(t.space.m)
+        .w(Len::Fill)
+    });
+
+    let (hdr, body) = (b.rect("hdr"), b.rect("body"));
+    assert!(
+        ((body.y - (hdr.y + hdr.h)) - t.space.l).abs() < 0.5,
+        "header_body gap must equal t.space.l (12 px)"
+    );
+
+    let (fr, fc) = (b.rect("field_row"), b.rect("field_ctrl"));
+    assert!(
+        fc.x - fr.x < 160.0,
+        "field_row must keep label and control snug without a full-width spacer chasm: {fr:?} vs {fc:?}"
+    );
+
+    let (fp, pc) = (b.rect("form_pair"), b.rect("pair_ctrl"));
+    assert!(
+        ((pc.x - fp.x) - (96.0 + t.space.s)).abs() < 0.5,
+        "form_pair control must start right after label_w + t.space.s: {fp:?} vs {pc:?}"
+    );
+}
