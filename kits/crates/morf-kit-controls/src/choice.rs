@@ -4,7 +4,7 @@ use morf::Ui;
 use morf::prelude::{El, Id};
 use morf_kit::{Response, Tokens, Value, commit};
 
-use crate::button::segmented;
+use crate::button::{segmented, segmented_with_ids};
 
 /// One option of a [`Choice`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,12 +12,14 @@ use crate::button::segmented;
 pub struct ChoiceOption {
     label: String,
     marked: bool,
+    id: Option<Id>,
 }
 
 pub fn option(label: impl Into<String>) -> ChoiceOption {
     ChoiceOption {
         label: label.into(),
         marked: false,
+        id: None,
     }
 }
 
@@ -25,6 +27,11 @@ impl ChoiceOption {
     /// A dot beside the label: a page with edits, a slot in use.
     pub fn marked(mut self, marked: bool) -> Self {
         self.marked = marked;
+        self
+    }
+    /// Overrides this option's element id (defaults to `"{choice_id}:{i}"`).
+    pub fn id(mut self, id: impl Into<Id>) -> Self {
+        self.id = Some(id.into());
         self
     }
 }
@@ -79,7 +86,7 @@ pub fn choice<'a, T: Clone + PartialEq>(id: impl Into<Id>, model: &'a mut T) -> 
         on_commit: None,
         options: Vec::new(),
         tabs: false,
-        neutral: false,
+        neutral: true,
         fill: false,
     }
 }
@@ -95,7 +102,7 @@ pub fn choice_value<'a, V: Value + 'a>(mut v: V) -> Choice<'a, usize> {
         on_commit: None,
         options: Vec::new(),
         tabs: false,
-        neutral: false,
+        neutral: true,
         fill: false,
     }
 }
@@ -133,6 +140,11 @@ impl<'a, T: Clone + PartialEq> Choice<'a, T> {
         self.neutral = true;
         self
     }
+    /// Opts into `Tone::Accent` selection highlight for live signals or primary choices.
+    pub fn accent(mut self) -> Self {
+        self.neutral = false;
+        self
+    }
     /// Spans the parent's width; the options share it equally.
     pub fn fill(mut self) -> Self {
         self.fill = true;
@@ -153,7 +165,17 @@ impl<'a, T: Clone + PartialEq> Choice<'a, T> {
         let labels: Vec<&str> = self.options.iter().map(|(_, o)| o.label.as_str()).collect();
         let at = self.options.iter().position(|(v, _)| *v == self.current);
         let mut selected = at.unwrap_or(usize::MAX);
-        let mut strip = segmented(ui, t, self.id.as_str(), &mut selected, &labels);
+        let mut strip = if self.options.iter().any(|(_, o)| o.id.is_some()) {
+            let ids = self
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, (_, o))| o.id.unwrap_or_else(|| morf_kit::part_id(self.id, i)))
+                .collect();
+            segmented_with_ids(ui, t, self.id.as_str(), &mut selected, &labels, ids)
+        } else {
+            segmented(ui, t, self.id.as_str(), &mut selected, &labels)
+        };
         if self.options.iter().any(|(_, o)| o.marked) {
             strip = strip.marks(self.options.iter().map(|(_, o)| o.marked).collect());
         }
@@ -162,6 +184,8 @@ impl<'a, T: Clone + PartialEq> Choice<'a, T> {
         }
         if self.neutral {
             strip = strip.neutral();
+        } else {
+            strip = strip.accent();
         }
         if self.fill {
             strip = strip.fill();

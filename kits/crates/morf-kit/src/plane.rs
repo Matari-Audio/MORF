@@ -63,7 +63,7 @@ impl Style {
         spec: ThemeSpec::new(Color::oklch(0.28, 0.0, 0.0), Color::oklch(0.93, 0.0, 0.0)),
         accent_fill: AccentFill::Flat,
         radii: Radii {
-            control: 5.0,
+            control: 4.0,
             panel: 12.0,
             pill: 999.0,
         },

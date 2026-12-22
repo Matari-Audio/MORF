@@ -2,9 +2,10 @@
 //! and floating Spectrum 2 `Tone::Overlay` popup picker with live bidirectional Hex/OKLCH input.
 
 use morf::Ui;
-use morf::prelude::{A11y, Align, Color, Cursor, El, Key, block, col, row, spacer};
+use morf::prelude::{A11y, Align, Color, Cursor, El, Key, Pin, block, col, row, spacer};
 use morf_kit::plane::{self, Ring};
 use morf_kit::{Face, RadiusRole, Tokens, Tone, Type, activated, container, ink_text};
+use morf_kit_controls::{choice, option};
 
 use crate::color_parse::{ColorFormat, format_color, parse_color};
 use crate::color_picker::color_picker_oklch;
@@ -38,34 +39,6 @@ fn apply_parsed_color(dst: &mut Color, parsed: Color) {
         1.0
     };
     *dst = Color::oklcha(parsed.0.l, parsed.0.c, parsed.0.h, alpha);
-}
-
-fn format_tab(ui: &mut Ui, t: &Tokens, id: &str, label: &str, active: bool) -> (El, bool) {
-    let clicked = activated(ui, id);
-    let hovered = morf_kit::hover(ui, t, id);
-    let focused = ui.focus_visible(id);
-    let fill = if active {
-        t.tone(Tone::Raised).mix(t.tone(Tone::Ink), 0.14)
-    } else if hovered > 0.0 {
-        t.tone(Tone::Ink).with_alpha(0.06 * hovered)
-    } else {
-        Color::oklcha(0.0, 0.0, 0.0, 0.0)
-    };
-    let ink = t.tone(if active { Tone::Ink } else { Tone::Dim });
-    let mut el = row([ink_text(t, label, Type::Caption, Face::Body, ink).lines(1)])
-        .center()
-        .h(t.size.line + t.space.xs)
-        .pad((t.space.s, 0.0))
-        .radius(t.radius_for(RadiusRole::Control))
-        .fill(fill)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(label, "tab").value(if active { "selected" } else { "unselected" }))
-        .focusable()
-        .id(id);
-    if focused {
-        el = plane::apply_ring(el, t, Ring::Inset);
-    }
-    (el, clicked)
 }
 
 /// Interactive color swatch button `[■]` with concentric control radius, subtle hairline border,
@@ -116,8 +89,7 @@ pub fn color_picker_popup(
     let popup_id = format!("{id}::popup");
     let picker_id = format!("{id}::picker");
     let input_id = format!("{id}::input");
-    let hex_tab_id = format!("{id}::fmt::hex");
-    let oklch_tab_id = format!("{id}::fmt::oklch");
+    let fmt_id = format!("{id}::fmt");
 
     if !*open {
         let st = ui.local::<ColorPickerPopupState>(id);
@@ -137,30 +109,26 @@ pub fn color_picker_popup(
         return (El::empty(), false);
     }
 
-    let cur_format = ui.local::<ColorPickerPopupState>(id).format;
-    let mut format_switched = false;
-    let (hex_btn, hex_clicked) = format_tab(
-        ui,
-        t,
-        &hex_tab_id,
-        ColorFormat::Hex.label(),
-        cur_format == ColorFormat::Hex,
-    );
-    let (oklch_btn, oklch_clicked) = format_tab(
-        ui,
-        t,
-        &oklch_tab_id,
-        ColorFormat::Oklch.label(),
-        cur_format == ColorFormat::Oklch,
-    );
-    if hex_clicked {
-        let st = ui.local::<ColorPickerPopupState>(id);
-        st.format = ColorFormat::Hex;
-        format_switched = true;
-    } else if oklch_clicked {
-        let st = ui.local::<ColorPickerPopupState>(id);
-        st.format = ColorFormat::Oklch;
-        format_switched = true;
+    let mut cur_format = ui.local::<ColorPickerPopupState>(id).format;
+    let hex_tab_id = format!("{id}::fmt::hex");
+    let oklch_tab_id = format!("{id}::fmt::oklch");
+    let fmt_resp = choice(fmt_id, &mut cur_format)
+        .each(
+            [
+                (ColorFormat::Hex, (ColorFormat::Hex.label(), hex_tab_id)),
+                (
+                    ColorFormat::Oklch,
+                    (ColorFormat::Oklch.label(), oklch_tab_id),
+                ),
+            ],
+            |_, (label, tab_id)| option(label).id(tab_id),
+        )
+        .tabs()
+        .neutral()
+        .show(ui, t);
+    let format_switched = fmt_resp.changed;
+    if format_switched {
+        ui.local::<ColorPickerPopupState>(id).format = cur_format;
     }
 
     let cur_bits_before = color_bits(*color);
@@ -230,9 +198,7 @@ pub fn color_picker_popup(
     }
 
     let header = row([
-        row([hex_btn, oklch_btn])
-            .gap(t.space.xs)
-            .align(Align::Center),
+        fmt_resp.el,
         spacer(),
         block(t.size.line, t.size.line)
             .radius(t.radius_for(RadiusRole::Control))
@@ -260,7 +226,36 @@ pub fn color_picker_popup(
         .gap(t.space.s)
         .align(Align::Stretch)
         .min_w(POPUP_MIN_WIDTH);
-    let popup = container::popover(t, [body]).id(popup_id).pin(anchor);
+    let vp = ui.viewport().layout_size();
+    let margin = t.space.m;
+    let est_w = ui
+        .rect(&popup_id)
+        .map_or(POPUP_MIN_WIDTH + 2.0 * t.space.m, |r| r.w);
+    let est_h = ui.rect(&popup_id).map_or(210.0, |r| r.h);
+    let pin = if let Some(a) = ui.rect(anchor) {
+        let space_below = vp.h - (a.y + a.h) - margin;
+        let space_above = a.y - margin;
+        let p = Pin::to(anchor).gap(t.space.xs);
+        let p = if space_below < est_h && space_above > space_below {
+            p.above()
+        } else {
+            p.below()
+        };
+        if a.x + est_w > vp.w - margin {
+            p.align_end()
+        } else {
+            p.align_start()
+        }
+    } else {
+        Pin::to(anchor).gap(t.space.xs)
+    };
+    let max_w = (vp.w - 2.0 * margin).max(POPUP_MIN_WIDTH);
+    let max_h = (vp.h - 2.0 * margin).max(160.0);
+    let popup = container::popover(t, [body])
+        .max_w(max_w)
+        .max_h(max_h)
+        .id(popup_id)
+        .pin(pin);
     (popup, changed)
 }
 

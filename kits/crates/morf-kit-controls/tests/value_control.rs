@@ -4,15 +4,16 @@ use morf::prelude::{El, Key, Ui, Vec2, col};
 use morf_kit::testing::{Call, Host, Recorder};
 use morf_kit::{ModReach, ModSpan, Ranged, Tokens, Tone};
 use morf_kit_controls::{
-    ControlFace, ControlSize, cell, choice, choice_value, control_grid, knob_row, option,
-    param_strip, segmented, stepper, value,
+    ControlFace, ControlSize, bar_slider, cell, choice, choice_value, control_grid, knob_row,
+    option, param_strip, segmented, stepper, value,
 };
 
-const FACES: [ControlFace; 5] = [
+const FACES: [ControlFace; 6] = [
     ControlFace::Knob,
     ControlFace::Slider,
     ControlFace::Fader,
     ControlFace::Pill,
+    ControlFace::Bar,
     ControlFace::Stepper,
 ];
 
@@ -122,7 +123,7 @@ fn an_exact_value_is_typed_from_any_face() {
         assert!(v.bracketed(), "{face:?} {:?}", v.calls);
         assert_eq!(taken, 1, "{face:?}");
         // A slider's first press jumps to the pointer, which is what a slider is for.
-        if face != ControlFace::Slider {
+        if !matches!(face, ControlFace::Slider | ControlFace::Bar) {
             assert_eq!(v.norm, 0.62, "{face:?}");
         }
         assert_eq!(v.count(|c| *c == Call::Set(0.62)), 1, "{face:?}");
@@ -379,7 +380,12 @@ fn bipolar_override_changes_pixels_and_beats_value_default() {
         h.bench.render(1.0).data().to_vec()
     };
 
-    for face in [ControlFace::Knob, ControlFace::Slider, ControlFace::Pill] {
+    for face in [
+        ControlFace::Knob,
+        ControlFace::Slider,
+        ControlFace::Pill,
+        ControlFace::Bar,
+    ] {
         let uni = shot(face, None, false);
         let bi_override = shot(face, Some(true), false);
         let bi_value = shot(face, None, true);
@@ -397,4 +403,124 @@ fn bipolar_override_changes_pixels_and_beats_value_default() {
             "{face:?}: .bipolar(false) overrides bipolar Value"
         );
     }
+}
+
+fn collect_texts(el: &El, out: &mut Vec<String>) {
+    if let morf::prelude::ElKind::Text(ref s) = el.kind {
+        out.push(s.to_string());
+    }
+    for c in &el.children {
+        collect_texts(c, out);
+    }
+}
+
+#[test]
+fn bar_slider_heights_match_tokens() {
+    let t = Tokens::studio();
+    assert!(
+        (t.size.control - 24.0).abs() < 1e-3,
+        "studio control height snaps to 24px"
+    );
+    for (size, expected) in [
+        (ControlSize::Compact, 20.0),
+        (ControlSize::Regular, t.size.control),
+        (ControlSize::Hero, 28.0),
+    ] {
+        let mut raw = 0.5_f32;
+        let mut build = |ui: &mut Ui| {
+            let mut v = Ranged::new("gain", &mut raw, 0.0..=1.0);
+            page(bar_slider(&mut v).label("Gain").size(size).el(ui, &t))
+        };
+        let h = Host::new(&mut build);
+        let r = h.bench.rect("gain");
+        assert!(
+            (r.h - expected).abs() < 0.51,
+            "{size:?}: expected height {expected}, got {}",
+            r.h
+        );
+    }
+}
+
+#[test]
+fn bar_slider_swaps_label_and_value_on_drag_and_falls_back_when_empty() {
+    use std::cell::RefCell;
+
+    let t = Tokens::studio();
+    let mut raw = 0.25_f32;
+    let last_texts: RefCell<Vec<String>> = RefCell::new(Vec::new());
+
+    let mut build = |ui: &mut Ui| {
+        let mut v = Ranged::new("cutoff", &mut raw, 0.0..=100.0);
+        let el = value(&mut v)
+            .bar()
+            .label("Cutoff")
+            .modulated(ModSpan::new(0.2))
+            .el(ui, &t);
+        let mut texts = Vec::new();
+        collect_texts(&el, &mut texts);
+        *last_texts.borrow_mut() = texts;
+        page(el)
+    };
+    let mut h = Host::new(&mut build);
+    let p = h.centre("cutoff");
+    h.go(Vec2::new(p.x, p.y), &mut build);
+    assert_eq!(*last_texts.borrow(), vec!["Cutoff".to_owned()]);
+
+    h.press(p, &mut build);
+    h.go(Vec2::new(p.x + 24.0, p.y), &mut build);
+    {
+        let drag_texts = last_texts.borrow();
+        assert!(
+            !drag_texts.is_empty() && *drag_texts != vec!["Cutoff".to_owned()],
+            "during drag bar_slider must show live value instead of label, got {drag_texts:?}"
+        );
+    }
+    h.release(Vec2::new(p.x + 24.0, p.y), &mut build);
+
+    // Empty label falls back to formatted value.
+    let mut empty_raw = 0.5_f32;
+    let mut seen_empty = Vec::new();
+    let mut build_empty = |ui: &mut Ui| {
+        let mut v = Ranged::new("bare", &mut empty_raw, 0.0..=1.0);
+        let el = bar_slider(&mut v).label("").el(ui, &t);
+        seen_empty.clear();
+        collect_texts(&el, &mut seen_empty);
+        page(el)
+    };
+    let _ = Host::new(&mut build_empty);
+    assert!(
+        !seen_empty.is_empty() && !seen_empty[0].is_empty(),
+        "empty label must fall back to formatted value, got {seen_empty:?}"
+    );
+}
+
+#[test]
+fn bar_slider_bipolar_centers_at_half() {
+    let t = Tokens::studio();
+    let shot = |norm: f32, bipolar: bool| {
+        let mut raw = norm;
+        let mut build = |ui: &mut Ui| {
+            let mut v = Ranged::new("pan", &mut raw, 0.0..=1.0).bipolar(bipolar);
+            page(bar_slider(&mut v).label("Pan").el(ui, &t))
+        };
+        let mut h = Host::new(&mut build);
+        let r = h.bench.rect("pan");
+        (h.bench.render(1.0), r)
+    };
+    let (bi_mid, r_mid) = shot(0.5, true);
+    let (uni_mid, _) = shot(0.5, false);
+    assert!(
+        bi_mid.data() != uni_mid.data(),
+        "bipolar bar at 0.5 must differ from unipolar half-filled bar"
+    );
+    // Right half pixel just past center vs left half pixel before center should match background
+    // on bipolar at 0.5 (no accent wash on either side of center tick).
+    let y = (r_mid.y + r_mid.h * 0.5) as u32;
+    let left_x = (r_mid.x + r_mid.w * 0.25) as u32;
+    let right_x = (r_mid.x + r_mid.w * 0.75) as u32;
+    assert_eq!(
+        bi_mid.pixel(left_x, y),
+        bi_mid.pixel(right_x, y),
+        "bipolar bar at 0.5 must be balanced left/right of center"
+    );
 }

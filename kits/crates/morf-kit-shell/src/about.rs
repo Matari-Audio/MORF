@@ -7,7 +7,7 @@ use morf::Ui;
 use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, El, Len, col, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, container, ink_text, panel, rule};
-use morf_kit_controls::{Variant, button};
+use morf_kit_controls::{Variant, button, close_btn};
 
 use crate::{CopyFlash, escape_consumed, escape_pressed, vrule};
 
@@ -187,7 +187,7 @@ pub fn parse_changelog(md: &str) -> Vec<ChangelogRelease> {
             continue;
         };
         if let Some(item) = raw.strip_prefix("- ").or_else(|| raw.strip_prefix("* ")) {
-            let clean = strip_markdown(item);
+            let clean = strip_commit_prefix(&strip_markdown(item));
             if !clean.is_empty() {
                 rel.lines.push(clean);
             }
@@ -200,6 +200,17 @@ pub fn parse_changelog(md: &str) -> Vec<ChangelogRelease> {
         }
     }
     releases
+}
+
+fn strip_commit_prefix(s: &str) -> String {
+    let trimmed = s.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["fix:", "feat:", "improvement:", "optimization:"] {
+        if lower.starts_with(prefix) {
+            return trimmed[prefix.len()..].trim_start().to_owned();
+        }
+    }
+    trimmed.to_owned()
 }
 
 fn strip_markdown(s: &str) -> String {
@@ -497,20 +508,18 @@ pub fn about_modal(
 ) -> AboutOutput {
     let close_id = format!("{}.close", spec.id);
     let copy_id = format!("{}.copy", spec.id);
-    let close_b = button(ui, t, &close_id, "Close")
-        .label("Close")
-        .variant(Variant::Soft);
-    let close_hit = close_b.clicked();
+    let (close_el, close_hit) = close_btn(ui, t, &close_id);
     let open = !(close_hit || (escape_pressed(ui) && !escape_consumed(ui)));
 
     let mut open_url: Option<String> = None;
 
     // Left column: identity + build facts + optional brand + links + copy button.
     let mut left_items: Vec<El> = Vec::new();
+    let has_logo = spec.logo.is_some();
     if let Some(logo) = spec.logo {
         left_items.push(*logo);
     }
-    if !spec.build.app_name.is_empty() {
+    if !has_logo && !spec.build.app_name.is_empty() {
         left_items.push(container::item_heading(
             t,
             &spec.build.app_name,
@@ -690,12 +699,14 @@ pub fn about_modal(
 
     let right = col([
         row(right_head).gap(t.space.s).align(Align::Center),
-        col([log_el])
-            .align(Align::Stretch)
-            .scroll()
-            .id(changelog_id)
-            .min_h(0.0)
-            .grow(1.0),
+        col([col([log_el])
+            .pad((0.0, 0.0, t.space.m, 0.0))
+            .align(Align::Stretch)])
+        .align(Align::Stretch)
+        .scroll()
+        .id(changelog_id)
+        .min_h(0.0)
+        .grow(1.0),
     ])
     .gap(t.space.m)
     .align(Align::Stretch)
@@ -706,7 +717,7 @@ pub fn about_modal(
     let header = row([
         ink_text(t, "About", Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
         spacer(),
-        close_b.el(),
+        close_el,
     ])
     .gap(t.space.s)
     .align(Align::Center);
@@ -908,5 +919,27 @@ Preamble text
             step(ui, &mut state, &mut copied, &mut opened)
         });
         assert_eq!(copied.as_deref(), Some("SynthBox 1.2.3 (a1b2c3d)"));
+    }
+
+    #[test]
+    fn parse_changelog_strips_commit_prefixes() {
+        let md = "## 1.0.0\n\
+                  - fix: Prevent click on loop seam\n\
+                  - feat: Add horizontal bar slider\n\
+                  - Improvement: Smoother OKLCH plane\n\
+                  - optimization: Cache frame layout\n\
+                  - Unprefixed release note\n";
+        let releases = parse_changelog(md);
+        assert_eq!(releases.len(), 1);
+        assert_eq!(
+            releases[0].lines,
+            vec![
+                "Prevent click on loop seam",
+                "Add horizontal bar slider",
+                "Smoother OKLCH plane",
+                "Cache frame layout",
+                "Unprefixed release note",
+            ]
+        );
     }
 }

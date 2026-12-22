@@ -1362,9 +1362,9 @@ fn axes(
         draws.push(line(Point::new(INSET, y), Point::new(edge, y), grid, 0.85));
         let text_w = measure_plot_text(font, font_handle, text, AXIS_LABEL_PX);
         if text_w > 0.0 {
-            let y_max = (RULER + f.height() - 1.0).max(RULER + 6.5);
+            let y_max = (RULER + f.height() - 7.0).max(RULER + 6.5);
             let y = y.clamp(RULER + 6.5, y_max);
-            let lx = INSET + 8.0;
+            let lx = INSET + KNOT + 11.0;
             let pill_y0 = (y - 6.5).round();
             let pill_h = 12.0;
             let pill_w = (text_w + 6.0).ceil();
@@ -1682,6 +1682,10 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             if !f.visible(at) {
                 continue;
             }
+            // Clamp rendered endpoint knot centers inside the plot bounds so x=0 / x=1 handles
+            // and their stroke are never sliced in half, while keeping PlotFrame coord math exact.
+            let x_pad = KNOT + 1.5;
+            let draw_at = Point::new(at.x.clamp(x_pad, (size.w - x_pad).max(x_pad)), at.y);
             let badge = p
                 .marks
                 .locked
@@ -1693,12 +1697,12 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             let lit = is_selected || is_hot || badge.is_some();
             if is_hot {
                 draws.push(Draw::fill(
-                    circle(at, KNOT + 4.0),
+                    circle(draw_at, KNOT + 4.0),
                     solid(ink.with_alpha(0.24)),
                 ));
             }
             if is_selected {
-                let sel_ring = circle(at, KNOT + 3.6);
+                let sel_ring = circle(draw_at, KNOT + 3.6);
                 draws.push(Draw::fill(sel_ring.clone(), solid(ink.with_alpha(0.12))));
                 draws.push(Draw::stroke(
                     sel_ring,
@@ -1706,7 +1710,7 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
                     stroke(1.45, true),
                 ));
             }
-            let dot = circle(at, KNOT);
+            let dot = circle(draw_at, KNOT);
             draws.push(Draw::fill(
                 dot.clone(),
                 solid(if lit { ink } else { t.plot }),
@@ -1714,7 +1718,7 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             let rim_ink = if lit { t.ink1 } else { t.ink1.mix(ink, 0.25) };
             draws.push(Draw::stroke(dot, solid(rim_ink), stroke(1.85, true)));
             if let Some(ch) = badge {
-                let center = Point::new(at.x, (at.y - 15.0).max(RULER + 8.0));
+                let center = Point::new(draw_at.x, (draw_at.y - 15.0).max(RULER + 8.0));
                 draws.push(Draw::fill(circle(center, 8.0), solid(t.panel)));
                 draws.push(Draw::stroke(
                     circle(center, 8.0),

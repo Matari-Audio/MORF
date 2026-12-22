@@ -8,7 +8,7 @@ use std::time::Instant;
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, col, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, dot, ink_text, rule};
-use morf_kit_controls::{Variant, button};
+use morf_kit_controls::{Variant, button, close_btn};
 
 use crate::{
     CopyFlash, diagnostics_opt_out_row, escape_consumed, escape_pressed, modal_card, part,
@@ -216,13 +216,10 @@ pub fn diagnostics_modal(
     let card_id = modal
         .card_id
         .map_or_else(|| format!("{}.modal", modal.id), str::to_owned);
-    let (close_btn, close_hit) = if modal.close_button {
+    let (close_el, close_hit) = if modal.close_button {
         let close_id = format!("{card_id}.close");
-        let btn = button(ui, t, &close_id, "Close")
-            .label("Close")
-            .variant(Variant::Soft);
-        let hit = btn.clicked();
-        (Some(btn.el()), hit)
+        let (btn, hit) = close_btn(ui, t, &close_id);
+        (Some(btn), hit)
     } else {
         (None, false)
     };
@@ -259,7 +256,7 @@ pub fn diagnostics_modal(
 
     let max_w = modal.max_w.unwrap_or(t.text.body * 44.0);
     let max_h = modal.max_h.unwrap_or(t.text.body * 34.0);
-    let el = modal_card(t, &card_id, modal.title, close_btn, body, max_w, max_h);
+    let el = modal_card(t, &card_id, modal.title, close_el, body, max_w, max_h);
 
     DiagnosticsModalOutput {
         el,
@@ -472,7 +469,8 @@ pub fn diagnostics_panel(
                         t.tone(Tone::Dim),
                     )
                     .lines(1)
-                    .fixed(),
+                    .min_w(t.text.body * 4.0)
+                    .shrink(0.0),
                     ink_text(
                         t,
                         &item.message,

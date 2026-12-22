@@ -6,10 +6,11 @@ use std::fmt;
 
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, Id, Key, Len, col, row, spacer};
+use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{
     Face, RadiusRole, Tokens, Tone, Type, Value, activated, container, ink_text, panel,
 };
-use morf_kit_controls::{Variant, button, toggle};
+use morf_kit_controls::{Variant, button, close_btn, toggle};
 
 use crate::{consume_escape, escape_consumed, escape_pressed, shell_row};
 
@@ -387,6 +388,19 @@ pub fn diagnostics_opt_out_row(
     (shell_row(t, "Anonymous diagnostics", toggle_el), toggled)
 }
 
+fn footer_row(t: &Tokens, items: Vec<El>) -> El {
+    let items: Vec<El> = items
+        .into_iter()
+        .map(|mut el| {
+            if el.grow <= 0.0 {
+                el.shrink = 0.0;
+            }
+            el
+        })
+        .collect();
+    row(items).gap(t.space.s).align(Align::Center)
+}
+
 fn highlight_scale_popup(t: &Tokens, pop: &mut El, selected: usize) {
     let pc = t.chrome.popup;
     let active_fill = t.tone(pc.active_fill);
@@ -474,43 +488,48 @@ fn build_common_tab(
     let shown = choices
         .get(selected)
         .map_or_else(String::new, |s| format!("{s}%"));
+    let hovered = morf_kit::hover(ui, t, &scale_id);
+    let mut trig_state =
+        State::interactive(hovered > 0.0, false, ui.focus_visible(&scale_id), false);
+    if state.scale_menu_open {
+        trig_state = trig_state.with(State::OPEN);
+    }
+    let trig_surf = plane::surface(
+        t,
+        Role::Field,
+        Role::Canvas,
+        Emphasis::Tonal,
+        trig_state,
+        hovered,
+        0.0,
+    );
     let chev_ink = if state.scale_menu_open {
         t.tone(Tone::Accent)
     } else {
         t.tone(Tone::Dim)
     };
-    let trigger_content = row([
-        ink_text(t, &shown, Type::Label, Face::Body, t.tone(Tone::Ink)).lines(1),
-        spacer(),
-        morf_kit_overlay::chevron(state.scale_menu_open, chev_ink),
-    ])
-    .gap(t.space.xs)
-    .align(Align::Center)
-    .min_w(t.size.knob * 1.4);
-    let scale_btn = button(ui, t, &scale_id, &shown)
-        .content(trigger_content)
-        .variant(Variant::Soft)
-        .tone(Tone::Accent)
-        .role("combobox")
-        .el()
-        .a11y(
-            A11y::new(&shown, "combobox").value(if state.scale_menu_open {
-                "expanded"
-            } else {
-                "collapsed"
-            }),
-        );
-    let scale_el = if state.scale_menu_open {
-        scale_btn.shadow(
-            0.0,
-            0.0,
-            0.0,
-            t.chrome.focus_width,
-            t.tone(t.chrome.focus_ring),
-        )
-    } else {
-        scale_btn
-    };
+    let scale_el = plane::apply(
+        row([
+            ink_text(t, &shown, Type::Label, Face::Body, trig_surf.ink).lines(1),
+            spacer(),
+            morf_kit_overlay::chevron(state.scale_menu_open, chev_ink),
+        ])
+        .gap(t.space.xs)
+        .align(Align::Center)
+        .h(t.size.control)
+        .min_w(t.size.knob * 1.4)
+        .pad((t.space.s, 0.0)),
+        &trig_surf,
+    )
+    .a11y(
+        A11y::new(&shown, "combobox").value(if state.scale_menu_open {
+            "expanded"
+        } else {
+            "collapsed"
+        }),
+    )
+    .focusable()
+    .id(&scale_id);
     if scale_pop.is_some() {
         *floating = scale_pop;
     }
@@ -625,11 +644,7 @@ pub fn settings_panel_lazy(
     let esc = escape_pressed(ui);
     let esc_consumed = escape_consumed(ui);
     let close_id = format!("{}.close", spec.id);
-    let close_b = button(ui, t, &close_id, "Close")
-        .label("Close")
-        .variant(Variant::Soft);
-    let close_hit = close_b.clicked();
-    let close_btn = close_b.el();
+    let (close_btn, close_hit) = close_btn(ui, t, &close_id);
     if esc && had_popup {
         state.scale_menu_open = false;
         consume_escape(ui);
@@ -761,7 +776,7 @@ pub fn settings_panel_lazy(
             }
             pane_items.push(scroll_body);
             if !spec.footer.is_empty() {
-                pane_items.push(row(spec.footer).gap(t.space.s).align(Align::Center));
+                pane_items.push(footer_row(t, spec.footer));
             }
             let sidebar = col(nav_els)
                 .gap(t.space.xxs)
@@ -820,7 +835,7 @@ pub fn settings_panel_lazy(
             }
             pane_items.push(scroll_body);
             if !spec.footer.is_empty() {
-                pane_items.push(row(spec.footer).gap(t.space.s).align(Align::Center));
+                pane_items.push(footer_row(t, spec.footer));
             }
             let max_w = if matches!(spec.layout, SettingsLayout::ModalCard) {
                 t.text.body * 38.0
@@ -1296,7 +1311,20 @@ mod tests {
             "multi-tab Sidebar must not repeat active tab title as a duplicate header: {texts:?}"
         );
         assert!(texts.iter().any(|s| s == "v2.1.0"));
-        assert!(texts.iter().any(|s| s == "Close"));
+        fn has_close_a11y(el: &El) -> bool {
+            if el
+                .a11y
+                .as_deref()
+                .is_some_and(|a| a.name == "Close" && a.role == "button")
+            {
+                return true;
+            }
+            el.children.iter().any(has_close_a11y)
+        }
+        assert!(
+            has_close_a11y(&out.el),
+            "header must include Close icon button"
+        );
 
         // Single-tab Sidebar: keeps the heading title.
         let mut single_ui = Ui::default();

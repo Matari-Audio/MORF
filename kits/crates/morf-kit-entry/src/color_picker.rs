@@ -328,16 +328,16 @@ fn color_picker_hsv(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
         if r.w <= 1.0 || r.h <= 1.0 {
             return vec![];
         }
-        const BANDS: usize = 20;
-        let mut draws = Vec::with_capacity(BANDS + 4);
-        let bh = r.h / BANDS as f32;
-        for b in 0..BANDS {
-            let v_mid = 1.0 - (b as f32 + 0.5) / BANDS as f32;
+        let bands = (r.h.ceil() as usize).clamp(32, 256);
+        let mut draws = Vec::with_capacity(bands + 4);
+        let bh = r.h / bands as f32;
+        for b in 0..bands {
+            let v_mid = 1.0 - (b as f32 + 0.5) / bands as f32;
             let y0 = r.y + b as f32 * bh;
-            let h_band = if b + 1 == BANDS {
+            let h_band = if b + 1 == bands {
                 r.h - b as f32 * bh
             } else {
-                bh + 0.6
+                bh + 0.75
             };
             let c0 = hsv_to_color(hue, 0.0, v_mid);
             let cm = hsv_to_color(hue, 0.5, v_mid);
@@ -567,18 +567,18 @@ fn color_picker_oklch_impl(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color)
         if r.w <= 1.0 || r.h <= 1.0 {
             return vec![];
         }
-        const BANDS: usize = 20;
-        let mut draws = Vec::with_capacity(BANDS + 4);
-        let bh = r.h / BANDS as f32;
-        for b in 0..BANDS {
-            let l_mid = 1.0 - (b as f32 + 0.5) / BANDS as f32;
+        let bands = (r.h.ceil() as usize).clamp(32, 256);
+        let mut draws = Vec::with_capacity(bands + 4);
+        let bh = r.h / bands as f32;
+        for b in 0..bands {
+            let l_mid = 1.0 - (b as f32 + 0.5) / bands as f32;
             let y0 = r.y + b as f32 * bh;
-            let h_band = if b + 1 == BANDS {
+            let h_band = if b + 1 == bands {
                 r.h - b as f32 * bh
             } else {
-                bh + 0.6
+                bh + 0.75
             };
-            let stops: Vec<_> = [0.0, 0.25, 0.5, 0.75, 1.0]
+            let stops: Vec<_> = [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0]
                 .into_iter()
                 .map(|t| stop(t, Color::oklch(l_mid, t * OKLCH_MAX_CHROMA, h)))
                 .collect();

@@ -39,6 +39,7 @@ pub fn audio_glyph(t: &Tokens, kind: AudioGlyph, active: bool) -> El {
         t.tone(Tone::Dim).mix(t.tone(Tone::Ink), 0.25)
     };
     let base_a = base.0.a.clamp(0.0, 1.0);
+    let power_w = t.stroke.regular;
     let ink = base.with_alpha((if active { 1.0 } else { 0.88 }) * base_a);
     let ghost = base.with_alpha((if active { 0.30 } else { 0.24 }) * base_a);
     let fill = base.with_alpha(0.18 * base_a);
@@ -47,6 +48,7 @@ pub fn audio_glyph(t: &Tokens, kind: AudioGlyph, active: bool) -> El {
         .bool(active)
         .color(base)
         .f32(base_a)
+        .f32(power_w)
         .finish();
     canvas_keyed(key, move |r| {
         if r.w <= 0.0 || r.h <= 0.0 {
@@ -233,24 +235,24 @@ pub fn audio_glyph(t: &Tokens, kind: AudioGlyph, active: bool) -> El {
                 ]
             }
             AudioGlyph::Power => {
-                // Open IEC standby arc (~276 deg) centered slightly low so stem sits optically balanced.
+                // Match `morf_kit::Symbol::Power` geometry and optical proportions inside 16x16.
                 let cx = 8.0_f32;
-                let cy = 8.7_f32;
-                let rad = 5.0_f32;
-                let gap = 0.68_f32;
-                let start = -std::f32::consts::FRAC_PI_2 + gap;
-                let end = 1.5 * std::f32::consts::PI - gap;
-                let arc: Vec<Point> = (0..=28)
+                let cy = 8.0_f32;
+                let rad = 5.44_f32;
+                let start = (-55.0_f32).to_radians();
+                let end = 235.0_f32.to_radians();
+                let arc: Vec<Point> = (0..=20)
                     .map(|i| {
-                        let a = start + (end - start) * (i as f32 / 28.0);
+                        let a = start + (end - start) * (i as f32 / 20.0);
                         pt(cx + rad * a.cos(), cy + rad * a.sin())
                     })
                     .collect();
                 let mut stem = Path::new();
-                stem.move_to(pt(cx, 2.3)).line_to(pt(cx, 7.6));
+                stem.move_to(pt(cx, 1.92)).line_to(pt(cx, 7.68));
+                let p_st = stroke(power_w, true);
                 vec![
-                    Draw::stroke(Path::polyline(&arc), solid(ink), st.clone()),
-                    Draw::stroke(stem, solid(ink), st),
+                    Draw::stroke(Path::polyline(&arc), solid(ink), p_st.clone()),
+                    Draw::stroke(stem, solid(ink), p_st),
                 ]
             }
             AudioGlyph::Snap => {
