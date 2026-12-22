@@ -6,10 +6,10 @@ use std::time::Instant;
 use morf::Ui;
 use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, El, Len, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, activated, ink_text, panel, rule};
+use morf_kit::{Face, Tokens, Tone, Type, activated, container, ink_text, panel, rule};
 use morf_kit_controls::{Variant, button};
 
-use crate::{CopyFlash, escape_consumed, escape_pressed, heading_pair, vrule};
+use crate::{CopyFlash, escape_consumed, escape_pressed, vrule};
 
 /// Build metadata displayed in the About modal and formatted for clipboard copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -24,6 +24,51 @@ pub struct BuildInfo {
 }
 
 impl BuildInfo {
+    /// Creates build metadata with the required application name and version string.
+    #[must_use]
+    pub fn new(app_name: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            app_name: app_name.into(),
+            version: version.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the VCS revision/commit string.
+    #[must_use]
+    pub fn revision(mut self, revision: impl Into<String>) -> Self {
+        self.revision = Some(revision.into());
+        self
+    }
+
+    /// Sets the build timestamp/date string.
+    #[must_use]
+    pub fn built_at(mut self, built_at: impl Into<String>) -> Self {
+        self.built_at = Some(built_at.into());
+        self
+    }
+
+    /// Sets the target triple/platform label.
+    #[must_use]
+    pub fn target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+
+    /// Sets the packaged plugin format summary (e.g. `"CLAP · VST3"`).
+    #[must_use]
+    pub fn formats(mut self, formats: impl Into<String>) -> Self {
+        self.formats = Some(formats.into());
+        self
+    }
+
+    /// Sets the edition/tier label.
+    #[must_use]
+    pub fn edition(mut self, edition: impl Into<String>) -> Self {
+        self.edition = Some(edition.into());
+        self
+    }
+
     /// Formats populated build metadata into a single concise support string.
     #[must_use]
     pub fn format_version_info(&self) -> String {
@@ -74,11 +119,47 @@ pub struct AboutBrand {
     pub url: Option<String>,
 }
 
+impl AboutBrand {
+    /// Creates a publisher/brand credit with the given display name.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the brand tagline displayed beneath its name.
+    #[must_use]
+    pub fn tagline(mut self, tagline: impl Into<String>) -> Self {
+        self.tagline = Some(tagline.into());
+        self
+    }
+
+    /// Sets the external URL opened when clicking the brand name.
+    #[must_use]
+    pub fn url(mut self, url: impl Into<String>) -> Self {
+        self.url = Some(url.into());
+        self
+    }
+}
+
 /// A labelled external link displayed in the About modal footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AboutLink {
     pub label: String,
     pub url: String,
+}
+
+impl AboutLink {
+    /// Creates a labelled external footer link.
+    #[must_use]
+    pub fn new(label: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            url: url.into(),
+        }
+    }
 }
 
 /// One parsed release section from a Markdown changelog.
@@ -161,6 +242,167 @@ pub struct AboutSpec<'a> {
     pub brand: Option<&'a AboutBrand>,
     pub links: &'a [AboutLink],
     pub logo: Option<Box<El>>,
+}
+
+impl<'a> AboutSpec<'a> {
+    /// Creates a borrowing [`AboutSpec`] with empty optional fields.
+    #[must_use]
+    pub const fn new(id: &'a str, build: &'a BuildInfo) -> Self {
+        Self {
+            id,
+            build,
+            summary: None,
+            changelog_md: None,
+            full_changelog_url: None,
+            brand: None,
+            links: &[],
+            logo: None,
+        }
+    }
+
+    /// Starts an owned [`AboutModal`] builder with plugin name, version, and short tagline.
+    pub fn plugin(
+        name: impl Into<String>,
+        version: impl Into<String>,
+        tagline: impl Into<String>,
+    ) -> AboutModal {
+        AboutModal::new(name, version, tagline)
+    }
+}
+
+/// Owned builder for a standard two-column About modal, rendered with [`AboutModal::show`].
+#[derive(Debug)]
+#[must_use]
+pub struct AboutModal {
+    id: String,
+    build: BuildInfo,
+    summary: Option<String>,
+    changelog_md: Option<String>,
+    full_changelog_url: Option<String>,
+    brand: Option<AboutBrand>,
+    links: Vec<AboutLink>,
+    logo: Option<Box<El>>,
+}
+
+impl AboutModal {
+    /// Creates an About modal builder with plugin name, version, and summary tagline.
+    pub fn new(
+        name: impl Into<String>,
+        version: impl Into<String>,
+        tagline: impl Into<String>,
+    ) -> Self {
+        let tagline = tagline.into();
+        Self {
+            id: "about".to_owned(),
+            build: BuildInfo::new(name, version),
+            summary: (!tagline.is_empty()).then_some(tagline),
+            changelog_md: None,
+            full_changelog_url: None,
+            brand: None,
+            links: Vec::new(),
+            logo: None,
+        }
+    }
+
+    /// Overrides the modal element id (defaults to `"about"`).
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
+    }
+
+    /// Sets or replaces the summary tagline shown under the plugin name.
+    pub fn summary(mut self, summary: impl Into<String>) -> Self {
+        let s = summary.into();
+        self.summary = (!s.is_empty()).then_some(s);
+        self
+    }
+
+    /// Replaces the entire [`BuildInfo`] block.
+    pub fn build_info(mut self, build: BuildInfo) -> Self {
+        self.build = build;
+        self
+    }
+
+    /// Sets the VCS revision/commit metadata field.
+    pub fn revision(mut self, revision: impl Into<String>) -> Self {
+        self.build = self.build.revision(revision);
+        self
+    }
+
+    /// Sets the build timestamp/date metadata field.
+    pub fn built_at(mut self, built_at: impl Into<String>) -> Self {
+        self.build = self.build.built_at(built_at);
+        self
+    }
+
+    /// Sets the target platform metadata field.
+    pub fn target(mut self, target: impl Into<String>) -> Self {
+        self.build = self.build.target(target);
+        self
+    }
+
+    /// Sets the packaged formats metadata field.
+    pub fn formats(mut self, formats: impl Into<String>) -> Self {
+        self.build = self.build.formats(formats);
+        self
+    }
+
+    /// Sets the edition/tier metadata field.
+    pub fn edition(mut self, edition: impl Into<String>) -> Self {
+        self.build = self.build.edition(edition);
+        self
+    }
+
+    /// Sets the optional publisher/brand credit block.
+    pub fn brand(mut self, brand: AboutBrand) -> Self {
+        self.brand = Some(brand);
+        self
+    }
+
+    /// Appends one footer link.
+    pub fn link(mut self, label: impl Into<String>, url: impl Into<String>) -> Self {
+        self.links.push(AboutLink::new(label, url));
+        self
+    }
+
+    /// Appends multiple footer links.
+    pub fn links(mut self, links: impl IntoIterator<Item = AboutLink>) -> Self {
+        self.links.extend(links);
+        self
+    }
+
+    /// Sets the Markdown changelog source displayed in the right column.
+    pub fn changelog(mut self, md: impl Into<String>) -> Self {
+        self.changelog_md = Some(md.into());
+        self
+    }
+
+    /// Sets the URL opened by the `"Full changelog"` link.
+    pub fn full_changelog_url(mut self, url: impl Into<String>) -> Self {
+        self.full_changelog_url = Some(url.into());
+        self
+    }
+
+    /// Sets an optional logo element rendered above the heading.
+    pub fn logo(mut self, el: El) -> Self {
+        self.logo = Some(Box::new(el));
+        self
+    }
+
+    /// Renders this About modal by delegating to [`about_modal`].
+    pub fn show(self, ui: &mut Ui, t: &Tokens, state: &mut AboutState) -> AboutOutput {
+        let spec = AboutSpec {
+            id: &self.id,
+            build: &self.build,
+            summary: self.summary.as_deref(),
+            changelog_md: self.changelog_md.as_deref(),
+            full_changelog_url: self.full_changelog_url.as_deref(),
+            brand: self.brand.as_ref(),
+            links: &self.links,
+            logo: self.logo,
+        };
+        about_modal(ui, t, state, spec)
+    }
 }
 
 /// Persistent UI state for [`about_modal`].
@@ -269,7 +511,11 @@ pub fn about_modal(
         left_items.push(*logo);
     }
     if !spec.build.app_name.is_empty() {
-        left_items.push(heading_pair(t, &spec.build.app_name, spec.summary));
+        left_items.push(container::item_heading(
+            t,
+            &spec.build.app_name,
+            spec.summary.unwrap_or_default(),
+        ));
     } else if let Some(summary) = spec.summary.filter(|s| !s.is_empty()) {
         left_items.push(
             ink_text(t, summary, Type::Caption, Face::Body, t.tone(Tone::Dim))
@@ -616,5 +862,51 @@ Preamble text
             step(ui, &mut state, &mut copied, &mut still_open)
         });
         assert!(!still_open);
+    }
+
+    #[test]
+    fn about_spec_plugin_builder_renders_brand_links_and_copy() {
+        let tokens = Tokens::default();
+        let mut state = AboutState::default();
+        let mut bench = Bench::new((760.0, 520.0));
+        let mut copied = None;
+        let mut opened = None;
+
+        let step = |ui: &mut Ui,
+                    state: &mut AboutState,
+                    copied: &mut Option<String>,
+                    opened: &mut Option<String>| {
+            let out = AboutSpec::plugin("SynthBox", "1.2.3", "Polyphonic studio synth")
+                .revision("a1b2c3d")
+                .formats("CLAP · VST3")
+                .brand(
+                    AboutBrand::new("Example Audio")
+                        .tagline("Instrument tools")
+                        .url("https://example.org"),
+                )
+                .link("Docs", "https://example.org/docs")
+                .changelog("## 1.2.3\n- Concise builder API\n")
+                .show(ui, &tokens, state);
+            *copied = out.copy_text;
+            *opened = out.open_url;
+            out.el
+        };
+
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut state, &mut copied, &mut opened)
+        });
+        assert!(bench.rect("about").w > 0.0);
+
+        let link_pos = centre(bench.rect("about.link.0"));
+        bench.click(link_pos, &mut |ui| {
+            step(ui, &mut state, &mut copied, &mut opened)
+        });
+        assert_eq!(opened.as_deref(), Some("https://example.org/docs"));
+
+        let copy_pos = centre(bench.rect("about.copy"));
+        bench.click(copy_pos, &mut |ui| {
+            step(ui, &mut state, &mut copied, &mut opened)
+        });
+        assert_eq!(copied.as_deref(), Some("SynthBox 1.2.3 (a1b2c3d)"));
     }
 }

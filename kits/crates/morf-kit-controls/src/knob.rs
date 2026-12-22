@@ -456,6 +456,7 @@ impl Knob<'_> {
 /// Builds a unified interactive hollow-ring capsule dial (`[ring, readout]`) bound to `v`,
 /// returning `(capsule_el, hover_progress)` with [`morf_kit::hover`] and [`morf_kit::press`]
 /// sampled once per frame.
+#[deprecated(note = "use `knob(..).style(KnobStyle::hollow_ring()).glyph(..).capsule(..)`")]
 pub fn dial_capsule<'t, V: Value + 't>(
     ui: &mut morf::Ui,
     t: &'t Tokens,

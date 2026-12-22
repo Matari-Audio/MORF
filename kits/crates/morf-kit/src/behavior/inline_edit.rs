@@ -65,7 +65,7 @@ impl InlineEditState {
         self.all
     }
 
-    fn open(&mut self, value: &str, out: &mut Vec<Edit<String>>) {
+    pub(super) fn open(&mut self, value: &str, out: &mut Vec<Edit<String>>) {
         self.tx.begin(value.to_owned(), out);
         (self.caret, self.all) = (value.len(), !value.is_empty());
     }

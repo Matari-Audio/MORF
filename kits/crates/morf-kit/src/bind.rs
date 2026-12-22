@@ -4,7 +4,7 @@
 
 use moose_morf::{Param, Params};
 
-use crate::value::Value;
+use crate::value::{Value, Values};
 
 /// One param of a plugin's [`Params`], borrowed for one control call.
 #[derive(Debug)]
@@ -21,6 +21,12 @@ pub trait Bind<P: Param> {
 impl<P: Param> Bind<P> for Params<P> {
     fn bind(&mut self, p: P) -> Bound<'_, P> {
         Bound { params: self, p }
+    }
+}
+
+impl<P: Param + Copy> Values<P> for Params<P> {
+    fn value(&mut self, p: P) -> impl Value {
+        self.bind(p)
     }
 }
 

@@ -4,12 +4,12 @@
 
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, block, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, activated, dot, ink_text, rule};
+use morf_kit::{Face, Tokens, Tone, Type, activated, container, dot, ink_text, rule};
 use morf_kit_controls::{Variant, button};
 use morf_kit_entry::{EntryOpts, EntryState, entry};
 
 use crate::shell_overlay::{ShellModal, modal_card, shell_overlay_frame};
-use crate::{consume_escape, escape_pressed, heading_pair, section_group};
+use crate::{consume_escape, escape_pressed, part};
 
 const KEY_ENTRY_ID: &str = "license.key";
 const DEVICES_SCROLL_ID: &str = "license.devices";
@@ -251,7 +251,9 @@ fn status_strip(t: &Tokens, status: &LicenseStatusKind, busy: bool) -> El {
     };
     let mut items = vec![
         dot(t, tone),
-        heading_pair(t, headline, detail).min_w(0.0).grow(1.0),
+        container::item_heading(t, headline, detail.unwrap_or_default())
+            .min_w(0.0)
+            .grow(1.0),
     ];
     if busy {
         items.push(
@@ -398,10 +400,9 @@ pub fn license_panel(
                 action = Some(LicenseAction::ActivateKey(trimmed.to_owned()));
             }
         }
-        sections.push(section_group(
+        sections.push(part(
             t,
             "License Key",
-            None,
             row([key_resp.el.min_w(0.0).grow(1.0), activate_btn.el()])
                 .gap(t.space.s)
                 .align(Align::Center),
@@ -520,15 +521,8 @@ pub fn license_panel(
                 } else {
                     format!("{} · {}", dev.platform, dev.last_seen)
                 };
-                let mut row_items = vec![
-                    heading_pair(
-                        t,
-                        &title,
-                        (!meta.trim().is_empty()).then_some(meta.as_str()),
-                    )
-                    .min_w(0.0)
-                    .grow(1.0),
-                ];
+                let mut row_items =
+                    vec![container::item_heading(t, title, meta).min_w(0.0).grow(1.0)];
 
                 if confirming {
                     row_items.push(
@@ -635,10 +629,9 @@ pub fn license_panel(
             device_section.push(row(btns).gap(t.space.xs).align(Align::Center));
         }
 
-        sections.push(section_group(
+        sections.push(part(
             t,
             "Devices",
-            None,
             col(device_section).gap(t.space.s).align(Align::Stretch),
         ));
     }

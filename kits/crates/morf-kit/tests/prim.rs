@@ -6,8 +6,8 @@ use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit::{
     BorderPolicy, ControlStyle, Edge, Elevation, Emphasis, Family, ModReach, ModSpan, Palette,
     Plane, Polarity, RadiusRole, Ranged, Rhythm, Ring, Role, Separation, Shape, State, Style,
-    Tokens, Tone, Value, apply_surface, art, at, concentric, contrast_ratio, heading_pair, named,
-    resolve_surface, section_group, snap, surface, swatch, tokens_from_style, treat,
+    Tokens, Tone, Value, apply_surface, art, at, concentric, container, contrast_ratio, named,
+    resolve_surface, snap, surface, swatch, tokens_from_style, treat,
 };
 
 #[test]
@@ -453,18 +453,18 @@ fn unified_design_plane_styles_elevation_contrast_and_focus_ring_apply() {
     assert_eq!(rh, Rhythm::from_unit(8.0));
     assert!(0.0 < rh.pair && rh.pair < rh.peer && rh.peer < rh.group && rh.group < rh.section);
 
-    // Gestalt `heading_pair` & `section_group` render borderless proximity hierarchy in real `Ui`.
+    // Gestalt `heading` & `section_with` render borderless proximity hierarchy in real `Ui`.
     let mut bg = Bench::new((240.0, 200.0));
     let mut build_g = |_: &mut morf::Ui| {
         col([
-            section_group(
+            container::section_with(
                 &gr,
                 "Routing",
                 "Signal path",
                 [block(80.0, 20.0).id("p1"), block(80.0, 20.0).id("p2")],
             )
             .id("sec1"),
-            heading_pair(&gr, "Output", "Master bus").id("hp2"),
+            container::heading(&gr, "Output", "Master bus").id("hp2"),
         ])
         .pad(8.0)
     };
@@ -472,13 +472,13 @@ fn unified_design_plane_styles_elevation_contrast_and_focus_ring_apply() {
     let (p1, p2) = (bg.rect("p1"), bg.rect("p2"));
     assert!(
         ((p2.y - (p1.y + p1.h)) - rh.peer).abs() < 0.5,
-        "section_group sibling gap must equal rhythm.peer ({}), got {}",
+        "section sibling gap must equal rhythm.peer ({}), got {}",
         rh.peer,
         p2.y - (p1.y + p1.h)
     );
     assert!(
         bg.rect("hp2").y >= bg.rect("sec1").y + bg.rect("sec1").h - 0.5,
-        "section_group must sit cleanly above next section"
+        "section must sit cleanly above next section"
     );
 
     // Policy spot checks: nested Group has no card cage, OPEN alone has no ring, FOCUS_VISIBLE

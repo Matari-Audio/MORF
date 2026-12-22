@@ -1,6 +1,7 @@
 //! Headless bench for kit component tests: a `Ui` stepped a frame at a time, rendered at any
 //! scale, and a [`Recorder`] value that logs every gesture call as an independent oracle.
 
+use morf::InputState;
 use morf::prelude::{
     Button, Buttons, El, Input, Key, KeyPress, Mods, Pixmap, PointerInput, Rect, Size,
     SoftwareRenderer, Ui, Vec2,
@@ -125,6 +126,81 @@ pub fn centre(r: Rect) -> Vec2 {
 #[must_use]
 pub fn pixel(px: &Pixmap, x: f32, y: f32) -> [u8; 4] {
     px.pixel(x.max(0.0) as u32, y.max(0.0) as u32)
+}
+
+/// A bench driven the way a host drives it: one `Input` per event, buttons and modifiers carried.
+#[derive(Debug)]
+pub struct Host {
+    pub bench: Bench,
+    pub input: InputState,
+}
+
+impl Host {
+    pub fn new(build: &mut dyn FnMut(&mut Ui) -> El) -> Self {
+        Self::sized((400.0, 300.0), build)
+    }
+    /// A window of `size`, with its first frame built.
+    pub fn sized(size: (f32, f32), build: &mut dyn FnMut(&mut Ui) -> El) -> Self {
+        let mut h = Self {
+            bench: Bench::new(size),
+            input: InputState::default(),
+        };
+        h.bench.frame(Input::default(), build);
+        h
+    }
+    pub fn send(
+        &mut self,
+        event: impl FnOnce(&mut InputState) -> Input,
+        build: &mut dyn FnMut(&mut Ui) -> El,
+    ) {
+        let input = event(&mut self.input);
+        self.bench.frame(input, build);
+    }
+    pub fn go(&mut self, p: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
+        self.send(|i| i.moved(p, i.mods), build);
+    }
+    pub fn button(&mut self, b: Button, down: bool, p: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
+        self.send(|i| i.button(b, down, p, i.mods), build);
+    }
+    pub fn press(&mut self, p: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
+        self.go(p, build);
+        self.button(Button::Primary, true, p, build);
+    }
+    pub fn release(&mut self, p: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
+        self.button(Button::Primary, false, p, build);
+    }
+    pub fn click(&mut self, p: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
+        self.press(p, build);
+        self.release(p, build);
+    }
+    pub fn key(&mut self, key: Key, text: &str, build: &mut dyn FnMut(&mut Ui) -> El) {
+        self.send(|i| i.key(Some(key), text.to_owned(), i.mods, None), build);
+    }
+    pub fn centre(&self, id: &str) -> Vec2 {
+        centre(self.bench.rect(id))
+    }
+    /// Two clicks on `id`, quick enough to be one double click.
+    pub fn double_click(&mut self, id: &str, build: &mut dyn FnMut(&mut Ui) -> El) {
+        let p = self.centre(id);
+        self.click(p, build);
+        self.click(p, build);
+    }
+    /// Text as the keyboard sends it: one press per character.
+    pub fn type_text(&mut self, text: &str, build: &mut dyn FnMut(&mut Ui) -> El) {
+        for ch in text.chars() {
+            self.key(Key::Char(ch), &ch.to_string(), build);
+        }
+    }
+    /// Frames with the pointer at rest, for `seconds`.
+    pub fn wait(&mut self, seconds: f64, build: &mut dyn FnMut(&mut Ui) -> El) {
+        let until = self.bench.ui.clock_s() + seconds;
+        while self.bench.ui.clock_s() < until {
+            match self.bench.ui.last_pointer() {
+                Some(at) => self.go(at, build),
+                None => self.bench.frame(Input::default(), build),
+            }
+        }
+    }
 }
 
 /// One gesture call a [`Recorder`] saw.

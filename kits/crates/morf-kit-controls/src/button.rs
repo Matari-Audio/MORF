@@ -550,6 +550,7 @@ pub struct Segmented<'t, 'a> {
     idle: (Tone, Tone),
     tabs: bool,
     fill: bool,
+    marks: Vec<bool>,
 }
 
 /// Cell `i` has the id `"{id}:{i}"`. A click or an arrow key on a focused cell selects.
@@ -579,10 +580,11 @@ pub fn segmented<'t, 'a>(
         hovers.push(morf_kit::hover(ui, t, cid));
     }
     if any_focused {
+        let last = options.len().saturating_sub(1);
         for k in ui.keys() {
             match k.key {
-                Key::Left | Key::Up => *selected = selected.saturating_sub(1),
-                Key::Right | Key::Down => *selected = (*selected + 1).min(options.len() - 1),
+                Key::Left | Key::Up => *selected = selected.saturating_sub(1).min(last),
+                Key::Right | Key::Down => *selected = selected.saturating_add(1).min(last),
                 _ => {}
             }
         }
@@ -600,6 +602,7 @@ pub fn segmented<'t, 'a>(
         idle: (Tone::Field, Tone::Dim),
         tabs: false,
         fill: false,
+        marks: Vec::new(),
     }
 }
 
@@ -619,6 +622,12 @@ impl Segmented<'_, '_> {
     #[must_use]
     pub fn fill(mut self) -> Self {
         self.fill = true;
+        self
+    }
+    /// Puts a dot in every cell whose entry is `true`: a page with edits, a slot in use.
+    #[must_use]
+    pub fn marks(mut self, marks: Vec<bool>) -> Self {
+        self.marks = marks;
         self
     }
     #[must_use]
@@ -702,16 +711,21 @@ fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
             .enumerate()
             .map(|(i, (s, (mut surf, ink)))| {
                 let lit = i == seg.selected;
+                let marked = seg.marks.get(i) == Some(&true);
+                let face = || {
+                    let mut parts = vec![ink_text(t, s, Type::Caption, Face::Head, ink)];
+                    if marked {
+                        parts.push(block(t.space.xs, t.space.xs).pill().fill(ink).fixed());
+                    }
+                    row(parts).gap(t.space.xs)
+                };
                 let mut cell = if seg.tabs {
                     let line = if lit { accent } else { accent.with_alpha(0.0) };
                     let has_ring = surf.ring.is_some();
                     surf.ring = None;
                     let inner = plane::apply(
                         col([
-                            row([ink_text(t, s, Type::Caption, Face::Head, ink)])
-                                .center()
-                                .pad((t.space.s, t.space.xxs))
-                                .grow(1.0),
+                            face().center().pad((t.space.s, t.space.xxs)).grow(1.0),
                             block(Len::Fit, t.stroke.regular).fill(line),
                         ])
                         .align(Align::Stretch),
@@ -728,12 +742,7 @@ fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
                         inner
                     }
                 } else {
-                    plane::apply(
-                        row([ink_text(t, s, Type::Caption, Face::Head, ink)])
-                            .center()
-                            .pad((t.space.s, t.space.xxs)),
-                        &surf,
-                    )
+                    plane::apply(face().center().pad((t.space.s, t.space.xxs)), &surf)
                 };
                 if seg.fill {
                     cell = cell.grow(1.0).basis(0.0);
@@ -787,6 +796,9 @@ impl IntoEl for Segmented<'_, '_> {
         }
         for (&s, (surf, ink)) in self.options.iter().zip(&res.cells) {
             k = plane::key(k.str(s), surf).color(*ink);
+        }
+        for &marked in &self.marks {
+            k = k.bool(marked);
         }
         self.memo
             .memo(slot, k.finish(), move || build_segmented(self, res))

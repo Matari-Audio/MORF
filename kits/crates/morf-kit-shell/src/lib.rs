@@ -9,6 +9,7 @@ pub mod diagnostics;
 pub mod layer;
 pub mod layer_core;
 pub mod license;
+mod plugin_shell;
 pub mod settings;
 mod shell_overlay;
 
@@ -27,12 +28,13 @@ pub mod overlay {
 }
 
 pub use about::{
-    AboutBrand, AboutLink, AboutOutput, AboutSpec, AboutState, BuildInfo, ChangelogRelease,
-    about_modal, format_version_info, parse_changelog,
+    AboutBrand, AboutLink, AboutModal, AboutOutput, AboutSpec, AboutState, BuildInfo,
+    ChangelogRelease, about_modal, format_version_info, parse_changelog,
 };
 pub use diagnostics::{
-    ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsOutput,
-    DiagnosticsSpec, DiagnosticsState, ReportTarget, diagnostics_panel, format_diagnostics_report,
+    ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsModal,
+    DiagnosticsModalOutput, DiagnosticsOutput, DiagnosticsSpec, DiagnosticsState, ReportTarget,
+    diagnostics_modal, diagnostics_panel, format_diagnostics_report,
 };
 pub use layer::{
     AnchorId, FocusId, Layer, LayerEffect, LayerEvent, LayerHost, LayerId, LayerKind, LayerStack,
@@ -42,6 +44,10 @@ pub use license::{
     LicenseAction, LicenseCapabilities, LicenseConfirm, LicenseDeviceRow, LicenseLinkCta,
     LicenseModalOutput, LicenseState, LicenseStatusKind, LicenseViewModel, license_card,
     license_modal, license_panel, license_pill,
+};
+pub use morf_kit_overlay::DockPanel;
+pub use plugin_shell::{
+    AbSlot, PluginShell, ShellAction, ShellBar, ShellBarOutput, plugin_shell, shell_bar,
 };
 pub use settings::{
     CommonSettings, LazySettingsSpec, LazySettingsTab, SettingsLayout, SettingsOutput,
@@ -56,13 +62,13 @@ pub use shell_overlay::{
 /// Concise plugin-facing prelude re-exporting the shell facade and sibling kits.
 pub mod prelude {
     pub use crate::about::{
-        AboutBrand, AboutLink, AboutOutput, AboutSpec, AboutState, BuildInfo, ChangelogRelease,
-        about_modal, format_version_info, parse_changelog,
+        AboutBrand, AboutLink, AboutModal, AboutOutput, AboutSpec, AboutState, BuildInfo,
+        ChangelogRelease, about_modal, format_version_info, parse_changelog,
     };
     pub use crate::diagnostics::{
-        ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsOutput,
-        DiagnosticsSpec, DiagnosticsState, ReportTarget, diagnostics_panel,
-        format_diagnostics_report,
+        ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsModal,
+        DiagnosticsModalOutput, DiagnosticsOutput, DiagnosticsSpec, DiagnosticsState, ReportTarget,
+        diagnostics_modal, diagnostics_panel, format_diagnostics_report,
     };
     pub use crate::layer::{
         AnchorId, FocusId, Layer, LayerEffect, LayerEvent, LayerHost, LayerId, LayerKind,
@@ -73,6 +79,9 @@ pub mod prelude {
         LicenseModalOutput, LicenseState, LicenseStatusKind, LicenseViewModel, license_card,
         license_modal, license_panel, license_pill,
     };
+    pub use crate::plugin_shell::{
+        AbSlot, PluginShell, ShellAction, ShellBar, ShellBarOutput, plugin_shell, shell_bar,
+    };
     pub use crate::settings::{
         CommonSettings, LazySettingsSpec, LazySettingsTab, SettingsLayout, SettingsOutput,
         SettingsSpec, SettingsState, SettingsTab, diagnostics_opt_out_row, settings_panel,
@@ -82,14 +91,16 @@ pub mod prelude {
         OVERLAY_CARD_ID, OVERLAY_SCRIM_ID, PluginShellOverlay, ShellModal, ShellOverlayState,
         modal_card, shell_overlay_frame,
     };
-    pub use crate::{CopyFlash, controls, entry, heading_pair, kit, overlay, section_group};
+    pub use crate::{CopyFlash, DockPanel, controls, entry, kit, overlay};
+    #[expect(deprecated, reason = "kept until every caller names `container`")]
+    pub use crate::{heading_pair, section_group};
 }
 
 use std::time::{Duration, Instant};
 
 use morf::Ui;
 use morf::prelude::{Align, El, Key, Len, MemoToken, block, col, row};
-use morf_kit::{Face, Tokens, Tone, Type, ink_text};
+use morf_kit::{Face, Tokens, Tone, Type, container, ink_text};
 
 /// Shared 1.5-second clipboard confirmation latch stored directly on surface state.
 ///
@@ -171,34 +182,23 @@ pub(crate) fn vrule(t: &Tokens) -> El {
         .fixed()
 }
 
-/// Tightly couples a heading with an optional subtitle (`t.space.xs` gap) using Gestalt proximity
-/// so typography establishes hierarchy without enclosing border boxes.
+/// [`container::item_heading`].
+#[deprecated(note = "use `morf_kit::container::item_heading`, or `heading` over a section")]
 #[must_use]
 pub fn heading_pair(t: &Tokens, title: &str, subtitle: Option<&str>) -> El {
-    let mut lines = vec![
-        ink_text(t, title, Type::Label, Face::Head, t.tone(Tone::Ink))
-            .lines(1)
-            .min_w(0.0),
-    ];
-    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
-        lines.push(
-            ink_text(t, sub, Type::Caption, Face::Body, t.tone(Tone::Dim))
-                .wrap_text()
-                .min_w(0.0),
-        );
-    }
-    col(lines).gap(t.space.xs).align(Align::Stretch)
+    container::item_heading(t, title, subtitle.unwrap_or_default())
 }
 
-/// Groups a heading/subtitle pair with its body using semantic proximity spacing:
-/// - `t.space.xs` between heading and subtitle
-/// - `t.space.m` breathing room below the heading block
-/// - typography-first separation (`t.space.l` between sibling sections) without `.stroke()` boxes
+/// [`container::section_with`].
+#[deprecated(note = "use `morf_kit::container::section` or `section_with`")]
 #[must_use]
 pub fn section_group(t: &Tokens, title: &str, subtitle: Option<&str>, body: El) -> El {
-    col([heading_pair(t, title, subtitle), body])
-        .gap(t.space.m)
-        .align(Align::Stretch)
+    container::section_with(t, title, subtitle.unwrap_or_default(), [body])
+}
+
+/// A titled part of a list that already spaces its parts, so it adds no room of its own below.
+pub(crate) fn part(t: &Tokens, title: &str, body: El) -> El {
+    col([container::heading(t, title, ""), body]).align(Align::Stretch)
 }
 
 pub(crate) fn shell_row(t: &Tokens, label: &str, control: El) -> El {

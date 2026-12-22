@@ -18,7 +18,8 @@ use morf::{Edit as Capture, Id, Ui};
 
 use super::router::{self, Turn};
 use super::{
-    Behavior, Dismiss, DismissCause, DragValue, Edit, Event, Flow, Geometry, Press, PressOut, Zone,
+    Behavior, Dismiss, DismissCause, DragValue, Edit, Event, Flow, Geometry, InlineEditState,
+    Press, PressOut, Zone,
 };
 use crate::value::Value;
 
@@ -244,6 +245,19 @@ impl<'u> Cx<'u> {
             }
         }
         action
+    }
+
+    /// Opens an [`InlineEdit`] on `id` from elsewhere, a readout's own click or the knob over it,
+    /// and moves the focus there. Run the behaviour on `id` from the next frame on.
+    pub fn open_edit(&mut self, id: impl Into<Id>, value: &str) {
+        let id = id.into();
+        let mut out = Vec::new();
+        let slot = self.ui.local::<Slot<InlineEditState>>(id);
+        slot.state.open(value, &mut out);
+        let key = (id, TypeId::of::<InlineEditState>());
+        router::mark_gesture(self.ui, key, true);
+        self.ui.focus(id);
+        self.ui.request_frame();
     }
 
     /// Closes the open layer `id` on Escape or a press outside it and `keep`, which names the

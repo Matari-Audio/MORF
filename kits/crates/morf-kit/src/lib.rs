@@ -8,6 +8,7 @@
 pub mod behavior;
 #[cfg(feature = "moose")]
 mod bind;
+mod card;
 pub mod container;
 pub mod dial;
 pub mod paint;
@@ -17,6 +18,7 @@ pub mod prim;
 #[cfg(kani)]
 mod proofs;
 pub mod scope;
+mod symbol;
 pub mod testing;
 pub mod tokens;
 pub mod value;
@@ -24,6 +26,7 @@ mod value_core;
 
 #[cfg(feature = "moose")]
 pub use bind::{Bind, Bound};
+pub use card::{CardBuilder, CardResponse, Inverted, card, power_button};
 pub use dial::{Dial, DialStyle, dial};
 pub use plane::{
     AccentFill, Edge, Elevation, Emphasis, Rhythm, Ring, Role, Separation, Skin, State, Style,
@@ -31,18 +34,21 @@ pub use plane::{
     contrast_ratio, surface as resolve_surface, surface_toned, tokens_from_style, treat,
 };
 pub use prim::{
-    Icon, Label, Shape, Side, art, at, dot, glyph, heading_pair, icon, ink_text, label, named,
-    panel, rule, section_group, spectral_seam, surface, swatch, vertical_label,
+    Icon, Label, Shape, Side, art, at, dot, glyph, icon, ink_text, label, named, panel, rule,
+    spectral_seam, surface, swatch, vertical_label,
 };
+#[expect(deprecated, reason = "kept until every caller names `container`")]
+pub use prim::{heading_pair, section_group};
 pub use scope::{PhaseScopeData, phase_scope};
+pub use symbol::{Mark, Symbol, symbol};
 pub use tokens::{
     BorderPolicy, Chrome, ControlStyle, ElevationViolation, Face, Faces, Family, Ink,
     MIN_ELEVATION_STEP, Motion, Palette, Radii, RadiusRole, SERIES, SERIES_GAP, Sizes, Space,
     Strokes, SurfaceStyle, Tokens, Tone, Type, TypeScale, delta_e,
 };
 pub use value::{
-    Axis, Grip, GripEffect, GripEvent, ModReach, ModSpan, Polarity, Ranged, Value, activated,
-    apply_grip_effect, commit, cycle, drive, drive_travel, flip, snap, step_grip,
+    Axis, Grip, GripEffect, GripEvent, ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values,
+    activated, apply_grip_effect, commit, cycle, drive, drive_travel, flip, snap, step_grip,
 };
 pub use value_core::AnimSet;
 

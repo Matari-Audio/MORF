@@ -8,10 +8,11 @@
 //! [`Rhythm`]: crate::Rhythm
 
 use morf::dsl::Radius;
-use morf::prelude::{Align, El, PlaneRole, col, row, spacer};
+use morf::prelude::{Align, El, Justify, PlaneRole, col, row, spacer};
 
 use crate::plane::{Role, Skin, concentric};
-use crate::tokens::{RadiusRole, Tokens};
+use crate::prim::ink_text;
+use crate::tokens::{Face, RadiusRole, Tokens, Tone, Type};
 
 /// Caps the corners of every surface inside `children` so they stay concentric with a parent of
 /// radius `outer` across `pad`, or as round as a control (`floor`) where that would leave them
@@ -49,7 +50,48 @@ fn surface(t: &Tokens, role: Role, el: El, pad: f32) -> El {
 /// A titled region with no fill of its own: whitespace separates it from the next one.
 #[must_use]
 pub fn section(t: &Tokens, title: impl Into<String>, body: impl IntoIterator<Item = El>) -> El {
-    crate::prim::section_group(t, title, "", body)
+    section_with(t, title, "", body)
+}
+
+/// A [`section`] with a line under its title; an empty `subtitle` leaves it out.
+#[must_use]
+pub fn section_with(
+    t: &Tokens,
+    title: impl Into<String>,
+    subtitle: impl Into<String>,
+    body: impl IntoIterator<Item = El>,
+) -> El {
+    col([heading(t, title, subtitle), group(t, body)])
+        .align(Align::Stretch)
+        .pad((0.0, 0.0, t.rhythm().section, 0.0))
+}
+
+/// A title over an optional subtitle, with the room below that sets it apart from its content.
+#[must_use]
+pub fn heading(t: &Tokens, title: impl Into<String>, subtitle: impl Into<String>) -> El {
+    titled(t, Type::Title, title.into(), subtitle.into()).pad((0.0, 0.0, t.rhythm().group, 0.0))
+}
+
+/// A [`heading`] for one row of a list: label sized, nothing below it.
+#[must_use]
+pub fn item_heading(t: &Tokens, title: impl Into<String>, subtitle: impl Into<String>) -> El {
+    titled(t, Type::Label, title.into(), subtitle.into())
+}
+
+fn titled(t: &Tokens, ty: Type, title: String, subtitle: String) -> El {
+    let mut lines = vec![
+        ink_text(t, title, ty, Face::Head, t.tone(Tone::Ink))
+            .lines(1)
+            .min_w(0.0),
+    ];
+    if !subtitle.trim().is_empty() {
+        lines.push(
+            ink_text(t, subtitle, Type::Caption, Face::Body, t.tone(Tone::Dim))
+                .wrap_text()
+                .min_w(0.0),
+        );
+    }
+    col(lines).gap(t.rhythm().pair).align(Align::Stretch)
 }
 
 /// A surface one plane above whatever it is placed on, children in a column.
@@ -83,6 +125,12 @@ pub fn strip(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
         .wrap()
 }
 
+/// Sibling controls on a single non-wrapping line.
+#[must_use]
+pub fn strip_nowrap(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
+    row(children).gap(t.rhythm().peer).align(Align::Center)
+}
+
 /// A header, footer or tool bar: `start` and `end` controls at either side of one surface.
 #[must_use]
 pub fn bar(
@@ -95,6 +143,17 @@ pub fn bar(
         .gap(r.peer)
         .align(Align::Center);
     surface(t, Role::Group, body, r.peer)
+}
+
+/// A [`bar`] whose `middle` stays centred on the bar whatever stands at either side.
+#[must_use]
+pub fn bar_centered(t: &Tokens, start: El, middle: El, end: El) -> El {
+    let r = t.rhythm();
+    let side = |el: El, justify| row([el]).justify(justify).grow(1.0).basis(0.0);
+    let body = row([side(start, Justify::Start), middle, side(end, Justify::End)])
+        .gap(r.peer)
+        .align(Align::Center);
+    surface(t, Role::Group, body, r.pair).pad((r.group, r.pair))
 }
 
 /// A side panel of [`section`]s beside a flexible stage: it keeps its width while the stage flexes.
