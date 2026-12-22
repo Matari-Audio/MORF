@@ -15,8 +15,6 @@ members = [
     "crates/morf-kit-rack",
     "crates/morf-kit-shell",
     "crates/morf-kit-timeline",
-    "crates/morf-kit-classic",
-    "crates/morf-kit-classic-compat",
 ]
 
 [workspace.package]

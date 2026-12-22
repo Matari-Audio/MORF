@@ -23,7 +23,6 @@ A first-principles, zero-external-UI-dependency Rust `1.100+` (Edition 2024) UI 
 - **`morf-kit-controls`** — Rotary knobs (`KnobBody::Solid`, `Outline`, `Floating`, `Donut`), horizontal/vertical sliders, faders, wedges, pan wedges, integrated fader-meters, buttons, toggles, segmented controls, and modulation arcs (`ModReach`).
 - **`morf-kit-data`** — Bilinear spectral heatmaps (`heat_ramp_magma`, `heat_ramp_viridis`, `heat_ramp_obsidian`), waveforms, vector response curves, stereo/dB meters, and drafting canvases.
 - **`morf-kit-entry`** & **`morf-kit-overlay`** — Inline scrub-and-type `param_field`, text entry, anchored `select` dropdowns, popups, and menus.
-- **`morf-kit-classic`** & **`morf-kit-classic-compat`** — Compatibility bridge for migrating MORF 1 (`v1`) editors to MORF 2.
 
 ### Shader Compiler (`shade/`)
 - **`morf-shade`** & **`morf-shade-compiler`** — Build-time WGSL-subset compiler targeting SPIR-V, MSL/HLSL, and native Rust CPU evaluation for custom `shader!` fills and effects.
