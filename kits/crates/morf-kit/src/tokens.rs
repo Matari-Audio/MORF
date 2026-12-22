@@ -11,8 +11,12 @@ use morf::theme::{AccentScope, Color, ColorTokens, Look, Plane, Theme, ThemeSpec
 pub use crate::plane_core::Tone;
 
 /// Minimum perceptual OKLCH lightness step between adjacent elevation rungs
-/// (`Well -> Canvas -> Surface -> Raised -> Overlay`).
-pub const MIN_ELEVATION_STEP: f32 = 0.008;
+/// (`Well -> Canvas -> Surface -> Raised -> Overlay`) on the calibrated Spectrum 2 ladder.
+pub const MIN_ELEVATION_STEP: f32 = 0.025;
+
+/// Maximum perceptual OKLCH lightness step between adjacent elevation rungs
+/// (`Well -> Canvas -> Surface -> Raised -> Overlay`) on the calibrated Spectrum 2 ladder.
+pub const MAX_ELEVATION_STEP: f32 = 0.065;
 
 /// An elevation ladder check failure returned by [`Palette::validate_elevation`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -360,11 +364,27 @@ impl Palette {
         }
     }
 
-    /// The palette of a built-in look: the colours the core runtime paints with.
+    /// The palette of a built-in look, calibrated onto the Spectrum 2 perceptual OKLCH tonal
+    /// ladder so dark wells stay crisp subtle insets rather than near-black holes.
     #[must_use]
     pub fn from_look(look: Look) -> Self {
-        Self::from_spec(&look.spec())
+        Self::from_spec(&calibrated_look_spec(look))
     }
+}
+
+/// Calibrates built-in [`Look`] ground lightness onto the Spectrum 2 tonal ladder while keeping
+/// each look's neutral hue, chroma, accent, and polarity intact.
+fn calibrated_look_spec(look: Look) -> ThemeSpec {
+    let mut spec = look.spec();
+    let min_dark_ground = match look {
+        Look::StudioDark | Look::AnalogWarm | Look::IceLab => 0.24,
+        Look::HighContrast => 0.22,
+        Look::PaperLight => return spec,
+    };
+    if spec.seed.0.l < min_dark_ground {
+        spec.seed.0.l = min_dark_ground;
+    }
+    spec
 }
 
 /// How many [`Ink::Series`] colours there are before they repeat (one per MIDI channel).
