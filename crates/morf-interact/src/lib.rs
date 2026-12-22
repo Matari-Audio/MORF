@@ -46,6 +46,11 @@ pub struct Buttons {
     pub middle: bool,
 }
 impl Buttons {
+    pub const NONE: Self = Self {
+        primary: false,
+        secondary: false,
+        middle: false,
+    };
     pub const PRIMARY: Self = Self {
         primary: true,
         secondary: false,
@@ -61,6 +66,16 @@ impl Buttons {
         secondary: false,
         middle: true,
     };
+    pub const ALL: Self = Self {
+        primary: true,
+        secondary: true,
+        middle: true,
+    };
+    #[inline]
+    #[must_use]
+    pub const fn from_button(b: Button) -> Self {
+        Self::NONE.set(b, true)
+    }
     #[inline]
     pub const fn contains(self, b: Button) -> bool {
         match b {
@@ -70,6 +85,7 @@ impl Buttons {
         }
     }
     #[inline]
+    #[must_use]
     pub const fn set(mut self, b: Button, down: bool) -> Self {
         match b {
             Button::Primary => self.primary = down,
@@ -79,8 +95,66 @@ impl Buttons {
         self
     }
     #[inline]
+    #[must_use]
+    pub const fn with(self, b: Button) -> Self {
+        self.set(b, true)
+    }
+    #[inline]
+    #[must_use]
+    pub const fn without(self, b: Button) -> Self {
+        self.set(b, false)
+    }
+    #[inline]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            primary: self.primary || other.primary,
+            secondary: self.secondary || other.secondary,
+            middle: self.middle || other.middle,
+        }
+    }
+    #[inline]
+    #[must_use]
+    pub const fn to_bits(self) -> u8 {
+        (self.primary as u8) | ((self.secondary as u8) << 1) | ((self.middle as u8) << 2)
+    }
+    #[inline]
     pub const fn is_empty(self) -> bool {
         !self.primary && !self.secondary && !self.middle
+    }
+}
+impl From<Button> for Buttons {
+    #[inline]
+    fn from(b: Button) -> Self {
+        Self::from_button(b)
+    }
+}
+impl std::ops::BitOr for Buttons {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        self.union(rhs)
+    }
+}
+impl std::ops::BitOr<Button> for Buttons {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Button) -> Self {
+        self.with(rhs)
+    }
+}
+impl std::ops::BitOr<Buttons> for Button {
+    type Output = Buttons;
+    #[inline]
+    fn bitor(self, rhs: Buttons) -> Buttons {
+        rhs.with(self)
+    }
+}
+impl std::ops::BitOr for Button {
+    type Output = Buttons;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Buttons {
+        Buttons::from_button(self).with(rhs)
     }
 }
 
@@ -375,12 +449,15 @@ pub enum Axis {
 
 type Payload = Box<dyn Any + Send>;
 
-/// One primary press, from down to the next press: who owns it, how far it
-/// has travelled, and the payload `start_drag` attached. Travel stays readable
-/// on the release frame; the payload moves to the drop on release.
+/// One pointer press, from down to the next press: who owns it, which button
+/// initiated it, the modifiers held on press, how far it has travelled, and
+/// the payload `start_drag` attached. Travel, button, and press modifiers stay
+/// readable on the release frame; the payload moves to the drop on release.
 #[derive(Default)]
 pub struct Gesture {
     owner: Option<Id>,
+    button: Option<Button>,
+    press_mods: Mods,
     held: bool,
     total: Vec2,
     shifted: Vec2,
@@ -392,6 +469,8 @@ impl std::fmt::Debug for Gesture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gesture")
             .field("owner", &self.owner)
+            .field("button", &self.button)
+            .field("press_mods", &self.press_mods)
             .field("held", &self.held)
             .field("total", &self.total)
             .field("dragged", &self.dragged)
@@ -403,9 +482,16 @@ impl Gesture {
     pub fn new_frame(&mut self) {
         self.dropped = None;
     }
+    /// Starts a primary-button gesture owned by `owner`.
     pub fn press(&mut self, owner: impl Into<Id>) {
+        self.press_with(owner, Button::Primary, Mods::default());
+    }
+    /// Starts a gesture owned by `owner`, initiated by `button` with `mods` held.
+    pub fn press_with(&mut self, owner: impl Into<Id>, button: Button, mods: Mods) {
         *self = Self {
             owner: Some(owner.into()),
+            button: Some(button),
+            press_mods: mods,
             held: true,
             ..Self::default()
         };
@@ -430,16 +516,45 @@ impl Gesture {
     }
     /// The gesture was cancelled (Escape, focus loss): nothing lands.
     pub fn cancel(&mut self) {
-        (self.held, self.payload) = (false, None);
+        (self.held, self.payload, self.button) = (false, None, None);
     }
     #[inline]
     fn owns(&self, id: Id) -> bool {
         self.owner == Some(id)
     }
+    /// The button that initiated the active or most recently released gesture; `None` before any press or after [`Self::cancel`].
+    #[inline]
+    #[must_use]
+    pub const fn button(&self) -> Option<Button> {
+        self.button
+    }
+    /// The button currently holding an active gesture, or `None` once released or cancelled.
+    #[inline]
+    #[must_use]
+    pub const fn held_button(&self) -> Option<Button> {
+        if self.held { self.button } else { None }
+    }
+    /// The button that initiated `id`'s active or most recently released gesture.
+    #[inline]
+    #[must_use]
+    pub fn button_of(&self, id: impl Into<Id>) -> Option<Button> {
+        self.owns(id.into()).then_some(self.button).flatten()
+    }
+    /// The keyboard modifiers held when `id`'s active or most recently released gesture began.
+    #[inline]
+    #[must_use]
+    pub fn press_mods(&self, id: impl Into<Id>) -> Option<Mods> {
+        (self.owns(id.into()) && self.button.is_some()).then_some(self.press_mods)
+    }
     /// Whether `id` owns a held press that has moved past [`DRAG_THRESHOLD`].
     #[must_use]
     pub fn dragged(&self, id: impl Into<Id>) -> bool {
         self.held && self.dragged && self.owns(id.into())
+    }
+    /// Whether `id` owns a held press initiated by `button` that has moved past [`DRAG_THRESHOLD`].
+    #[must_use]
+    pub fn dragged_with(&self, id: impl Into<Id>, button: Button) -> bool {
+        self.dragged(id) && self.button == Some(button)
     }
     /// Travel of `id`'s press with `fine` applied only to the stretches moved under Shift.
     #[must_use]
@@ -682,6 +797,79 @@ mod tests {
         assert!(pure_ctrl.text.is_empty(), "pure Ctrl must drop text");
         let meta = st.key(Some(Key::Char('q')), "@".into(), meta_altgr, None);
         assert!(meta.text.is_empty(), "Meta must always drop text");
+    }
+
+    #[test]
+    fn buttons_mask_helpers_compose_and_convert() {
+        assert!(Buttons::NONE.is_empty());
+        assert_eq!(Buttons::NONE.to_bits(), 0);
+        assert_eq!(Buttons::PRIMARY.to_bits(), 0b001);
+        assert_eq!(Buttons::SECONDARY.to_bits(), 0b010);
+        assert_eq!(Buttons::MIDDLE.to_bits(), 0b100);
+        assert_eq!(Buttons::ALL.to_bits(), 0b111);
+
+        let pm = Button::Primary | Button::Middle;
+        assert!(pm.contains(Button::Primary));
+        assert!(!pm.contains(Button::Secondary));
+        assert!(pm.contains(Button::Middle));
+        assert_eq!(pm, Buttons::PRIMARY | Buttons::MIDDLE);
+        assert_eq!(pm, Buttons::PRIMARY.with(Button::Middle));
+        assert_eq!(pm.without(Button::Primary), Buttons::from(Button::Middle));
+        assert_eq!(Button::Secondary | pm, Buttons::ALL);
+    }
+
+    #[test]
+    fn gesture_tracks_any_button_press_mods_release_and_cancel() {
+        for button in [Button::Primary, Button::Secondary, Button::Middle] {
+            let mods = Mods {
+                shift: button == Button::Middle,
+                ctrl: button == Button::Secondary,
+                alt: button == Button::Primary,
+                meta: false,
+            };
+            let mut g = Gesture::default();
+            g.press_with("pad", button, mods);
+            assert_eq!(g.button(), Some(button));
+            assert_eq!(g.held_button(), Some(button));
+            assert_eq!(g.button_of("pad"), Some(button));
+            assert_eq!(g.button_of("other"), None);
+            assert_eq!(g.press_mods("pad"), Some(mods));
+            assert_eq!(g.press_mods("other"), None);
+            assert!(!g.dragged_with("pad", button));
+
+            g.travel(Vec2::new(DRAG_THRESHOLD + 2.0, 0.0), false);
+            assert!(g.dragged("pad"));
+            assert!(g.dragged_with("pad", button));
+            for other in [Button::Primary, Button::Secondary, Button::Middle] {
+                if other != button {
+                    assert!(!g.dragged_with("pad", other));
+                }
+            }
+
+            // Release preserves button_of, press_mods, and travel_of for the release frame,
+            // while clearing held_button and dragged state.
+            g.release(Some(Id::of("dst")));
+            assert_eq!(g.held_button(), None);
+            assert!(!g.dragged("pad"));
+            assert!(!g.dragged_with("pad", button));
+            assert_eq!(g.button(), Some(button));
+            assert_eq!(g.button_of("pad"), Some(button));
+            assert_eq!(g.press_mods("pad"), Some(mods));
+            assert_eq!(
+                g.travel_of("pad", 1.0),
+                Vec2::new(DRAG_THRESHOLD + 2.0, 0.0)
+            );
+
+            // Cancel clears button, held_button, press_mods, and any carried payload.
+            g.press_with("pad", button, mods);
+            assert!(g.carry("pad", Box::new(99_u32)));
+            g.cancel();
+            assert_eq!(g.held_button(), None);
+            assert_eq!(g.button(), None);
+            assert_eq!(g.button_of("pad"), None);
+            assert_eq!(g.press_mods("pad"), None);
+            assert_eq!(g.carried::<u32>(), None);
+        }
     }
 }
 

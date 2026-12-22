@@ -157,6 +157,16 @@ pub(crate) struct HitEntry {
     disabled: bool,
     in_overlay: bool,
     scrollbar: Option<ScrollbarHit>,
+    capture_buttons: Option<Buttons>,
+}
+
+#[inline]
+const fn button_slot(b: Button) -> usize {
+    match b {
+        Button::Primary => 0,
+        Button::Secondary => 1,
+        Button::Middle => 2,
+    }
 }
 
 impl HitEntry {
@@ -197,7 +207,9 @@ pub struct Ui {
     last_dt: f32,
     hovered: Option<Id>,
     active: Option<Id>,
-    held_by: [Option<Id>; 2],
+    active_button: Option<Button>,
+    default_capture_buttons: Buttons,
+    held_by: [Option<Id>; 3],
     press_at: Option<Vec2>,
     focus_visible: bool,
     ancestry: Ancestry,
@@ -688,6 +700,7 @@ impl std::fmt::Debug for Ui {
             .field("viewport", &self.viewport)
             .field("hovered", &self.hovered)
             .field("active", &self.active)
+            .field("active_button", &self.active_button)
             .field("focused", &self.focused)
             .field("node_count", &self.last_scene.node_count)
             .finish()
@@ -728,7 +741,9 @@ impl Ui {
             last_dt: 0.0,
             hovered: None,
             active: None,
-            held_by: [None, None],
+            active_button: None,
+            default_capture_buttons: Buttons::PRIMARY,
+            held_by: [None; 3],
             press_at: None,
             focus_visible: false,
             ancestry: Ancestry::default(),
@@ -1837,6 +1852,21 @@ impl Ui {
     pub fn dragged(&self, id: impl Into<Id>) -> bool {
         self.gesture.dragged(id)
     }
+    /// Whether `id` holds pointer capture initiated by `button` and has moved past [`DRAG_THRESHOLD`].
+    #[inline]
+    pub fn dragged_with(&self, id: impl Into<Id>, button: Button) -> bool {
+        self.gesture.dragged_with(id, button)
+    }
+    /// The pointer button that initiated `id`'s active or just-released gesture; readable on the release frame.
+    #[inline]
+    pub fn drag_button(&self, id: impl Into<Id>) -> Option<Button> {
+        self.gesture.button_of(id)
+    }
+    /// The keyboard modifiers held when `id`'s active or just-released gesture began; readable on the release frame.
+    #[inline]
+    pub fn press_mods(&self, id: impl Into<Id>) -> Option<Mods> {
+        self.gesture.press_mods(id)
+    }
     /// Travel since `id`'s press, `fine` applied only to the stretches moved under Shift; readable on the release frame.
     #[inline]
     pub fn drag_travel(&self, id: impl Into<Id>, fine: f32) -> Vec2 {
@@ -1852,7 +1882,7 @@ impl Ui {
     pub fn group_hovered(&self, id: impl Into<Id>) -> bool {
         self.ancestry.within(self.hovered, id)
     }
-    /// Whether group `id` or a descendant owns the primary press.
+    /// Whether group `id` or a descendant owns the active pointer capture.
     #[inline]
     pub fn group_held(&self, id: impl Into<Id>) -> bool {
         self.ancestry.within(self.active, id)
@@ -1884,6 +1914,36 @@ impl Ui {
     #[inline]
     pub fn active(&self, id: impl Into<Id>) -> bool {
         self.active == Some(id.into())
+    }
+    /// The currently captured surface id, if any (O(1)).
+    #[inline]
+    #[must_use]
+    pub const fn active_id(&self) -> Option<Id> {
+        self.active
+    }
+    /// The pointer button that initiated the current active capture, if any.
+    #[inline]
+    #[must_use]
+    pub const fn active_button(&self) -> Option<Button> {
+        self.active_button
+    }
+    /// Whether `id` holds active pointer capture initiated by `button`.
+    #[inline]
+    pub fn active_with(&self, id: impl Into<Id>, button: Button) -> bool {
+        self.active == Some(id.into()) && self.active_button == Some(button)
+    }
+    /// Fallback pointer capture buttons for elements without an explicit [`El::capture_buttons`] mask.
+    ///
+    /// Defaults to [`Buttons::PRIMARY`].
+    #[inline]
+    #[must_use]
+    pub const fn default_capture_buttons(&self) -> Buttons {
+        self.default_capture_buttons
+    }
+    /// Configures the fallback pointer capture buttons for elements without an explicit [`El::capture_buttons`] mask.
+    #[inline]
+    pub fn set_default_capture_buttons(&mut self, buttons: impl Into<Buttons>) {
+        self.default_capture_buttons = buttons.into();
     }
     #[inline]
     pub fn focused(&self, id: impl Into<Id>) -> bool {
@@ -2105,6 +2165,9 @@ impl Ui {
         } else {
             top_hit.map(|e| e.id)
         };
+        let top_capture_buttons = top_hit
+            .and_then(|e| e.capture_buttons)
+            .unwrap_or(self.default_capture_buttons);
         let prev_hov_sb = self.hovered_scrollbar;
         if let Some(drag) = self.active_scrollbar {
             self.hovered_scrollbar = Some((drag.scroll_id, drag.axis));
@@ -2267,9 +2330,11 @@ impl Ui {
 
         let mut just_pressed_active = false;
         let mut just_pressed_scrollbar = false;
-        if input.pointer.pressed == Some(Button::Primary) {
-            self.press_pos = pos;
-            if let (Some(sb), Some(p)) = (top_scrollbar, pos) {
+        if let Some(pressed_btn) = input.pointer.pressed {
+            if pressed_btn == Button::Primary
+                && let (Some(sb), Some(p)) = (top_scrollbar, pos)
+            {
+                self.press_pos = pos;
                 just_pressed_scrollbar = true;
                 let ptr_coord = match sb.axis {
                     Axis::Y => p.y,
@@ -2322,56 +2387,79 @@ impl Ui {
                 self.hovered = None;
                 self.bump_scroll_id(sb.scroll_id);
             } else {
-                if let Some(old_sb) = self.active_scrollbar.take() {
+                if pressed_btn == Button::Primary
+                    && let Some(old_sb) = self.active_scrollbar.take()
+                {
                     self.bump_scroll_id(old_sb.scroll_id);
                 }
-                if let Some(id) = self.hovered {
-                    (self.active, just_pressed_active, self.focused) = (Some(id), true, Some(id));
-                    self.edits.push((id, Edit::Begin));
-                    self.gesture.press(id);
-                    self.caret_blink_epoch_s = self.clock_s;
-                    if let Some(p) = pos {
-                        let count = self.last_click.as_ref().map_or(1, |lc| {
-                            if lc.id == id
-                                && (self.clock_s - lc.time_s) <= self.double_click_max_secs
-                                && (p.x - lc.pos.x).hypot(p.y - lc.pos.y)
-                                    <= self.double_click_max_px
-                            {
-                                lc.count.saturating_add(1)
-                            } else {
-                                1
-                            }
-                        });
-                        if count == 2 {
-                            self.double_clicked_ids.push(id);
-                        }
-                        if count >= 3 {
-                            self.triple_clicked_ids.push(id);
-                        }
-                        self.last_click = Some(LastClick {
-                            id,
-                            pos: p,
-                            time_s: self.clock_s,
-                            count,
-                        });
-                    }
+                if self.active.is_some() && self.active_button != Some(pressed_btn) {
+                    // Another button already holds pointer capture; ignore additional presses.
                 } else {
-                    self.focused = None;
-                    self.last_click = None;
+                    if let Some(old_id) = self.active.take() {
+                        self.active_button = None;
+                        self.edits.push((old_id, Edit::End));
+                        self.gesture.cancel();
+                        self.press_pos = None;
+                    }
+                    if let Some(id) = self.hovered {
+                        if top_capture_buttons.contains(pressed_btn) {
+                            self.press_pos = pos;
+                            (self.active, self.active_button, just_pressed_active) =
+                                (Some(id), Some(pressed_btn), true);
+                            self.held_by = [None; 3];
+                            self.edits.push((id, Edit::Begin));
+                            self.gesture.press_with(id, pressed_btn, input.pointer.mods);
+                            if pressed_btn == Button::Primary {
+                                self.focused = Some(id);
+                                self.caret_blink_epoch_s = self.clock_s;
+                                if let Some(p) = pos {
+                                    let count = self.last_click.as_ref().map_or(1, |lc| {
+                                        if lc.id == id
+                                            && (self.clock_s - lc.time_s)
+                                                <= self.double_click_max_secs
+                                            && (p.x - lc.pos.x).hypot(p.y - lc.pos.y)
+                                                <= self.double_click_max_px
+                                        {
+                                            lc.count.saturating_add(1)
+                                        } else {
+                                            1
+                                        }
+                                    });
+                                    if count == 2 {
+                                        self.double_clicked_ids.push(id);
+                                    }
+                                    if count >= 3 {
+                                        self.triple_clicked_ids.push(id);
+                                    }
+                                    self.last_click = Some(LastClick {
+                                        id,
+                                        pos: p,
+                                        time_s: self.clock_s,
+                                        count,
+                                    });
+                                }
+                            } else {
+                                self.last_click = None;
+                            }
+                        } else {
+                            self.held_by[button_slot(pressed_btn)] = Some(id);
+                            self.last_click = None;
+                        }
+                    } else {
+                        if pressed_btn == Button::Primary {
+                            self.focused = None;
+                        }
+                        self.last_click = None;
+                    }
                 }
             }
         }
-        for (i, b) in [Button::Secondary, Button::Middle].into_iter().enumerate() {
-            if input.pointer.pressed == Some(b) {
-                self.held_by[i] = self.hovered;
-                self.last_click = None;
-            }
-            if input.pointer.released == Some(b)
-                && let Some(id) = self.held_by[i].take()
-                && self.hovered == Some(id)
-            {
-                self.clicked_ids.push((id, b));
-            }
+        if let Some(released_btn) = input.pointer.released
+            && self.active_button != Some(released_btn)
+            && let Some(id) = self.held_by[button_slot(released_btn)].take()
+            && self.hovered == Some(id)
+        {
+            self.clicked_ids.push((id, released_btn));
         }
 
         if !just_pressed_scrollbar && let Some(drag) = self.active_scrollbar {
@@ -2432,8 +2520,9 @@ impl Ui {
         }
 
         if !just_pressed_active
-            && let (Some(active_id), Some(cur), Some(prev)) = (&self.active, pos, self.last_pointer)
-            && input.pointer.down.primary
+            && let (Some(active_id), Some(active_btn), Some(cur), Some(prev)) =
+                (&self.active, self.active_button, pos, self.last_pointer)
+            && input.pointer.down.contains(active_btn)
         {
             let (dx, dy) = (cur.x - prev.x, cur.y - prev.y);
             if dx.abs() > 0.0 || dy.abs() > 0.0 {
@@ -2445,17 +2534,19 @@ impl Ui {
             }
         }
 
-        if input.pointer.released == Some(Button::Primary)
+        if let Some(active_btn) = self.active_button
+            && input.pointer.released == Some(active_btn)
             && let Some(active_id) = self.active.take()
         {
+            self.active_button = None;
             self.edits.push((active_id, Edit::End));
             self.gesture.release(self.hovered);
             let within = pos
                 .zip(self.press_pos)
                 .is_none_or(|(a, b)| (a.x - b.x).hypot(a.y - b.y) <= DRAG_THRESHOLD);
             if self.hovered == Some(active_id) && within {
-                self.clicked_ids.push((active_id, Button::Primary));
-            } else {
+                self.clicked_ids.push((active_id, active_btn));
+            } else if active_btn == Button::Primary {
                 self.last_click = None;
             }
             self.press_pos = None;
@@ -3345,6 +3436,7 @@ impl Ui {
                     disabled: is_disabled,
                     in_overlay: is_overlay,
                     scrollbar: None,
+                    capture_buttons: el.rare.as_deref().and_then(|r| r.capture_buttons),
                 });
             }
         };
@@ -4223,6 +4315,7 @@ impl Ui {
                                     content_len: laid.content_h,
                                     viewport_len: inner_h,
                                 }),
+                                capture_buttons: None,
                             });
                         }
                     }
@@ -4325,6 +4418,7 @@ impl Ui {
                                     content_len: laid.content_w,
                                     viewport_len: inner_w,
                                 }),
+                                capture_buttons: None,
                             });
                         }
                     }
@@ -4549,9 +4643,12 @@ impl Ui {
         &self.edits
     }
     pub fn close(&mut self) -> Vec<(Id, Edit)> {
+        self.gesture.cancel();
         if let Some(id) = self.active.take() {
             self.edits.push((id, Edit::End));
         }
+        self.active_button = None;
+        self.press_pos = None;
         (
             self.hovered,
             self.focused,
@@ -4559,7 +4656,7 @@ impl Ui {
             self.active_scrollbar,
             self.hovered_scrollbar,
         ) = (None, None, false, None, None);
-        self.held_by = [None; 2];
+        self.held_by = [None; 3];
         self.last_click = None;
         (self.grip_drag, self.pending_host_resize) = (None, None);
         self.edits.clone()
@@ -4568,8 +4665,10 @@ impl Ui {
         self.gesture.cancel();
         self.held_keys.clear();
         (self.focused, self.focus_visible) = (None, false);
-        self.held_by = [None; 2];
+        self.held_by = [None; 3];
         self.last_click = None;
+        self.press_pos = None;
+        self.active_button = None;
         (self.grip_drag, self.pending_host_resize) = (None, None);
         let act_sb = self.active_scrollbar.take();
         let hov_sb = self.hovered_scrollbar.take();

@@ -201,6 +201,7 @@ pub fn window_resize_grip_with_edges(ui: &mut Ui, bounds: HostBounds, edge_zones
     })
     .size(gs, gs)
     .id(corner_id)
+    .capture_buttons(crate::Buttons::PRIMARY)
     .cursor(corner_cursor)
     .overlay_at(cx, cy);
 
@@ -216,10 +217,12 @@ pub fn window_resize_grip_with_edges(ui: &mut Ui, bounds: HostBounds, edge_zones
         (true, true) => {
             let east = block(et, (vis.h - gs).max(0.0))
                 .id(east_id)
+                .capture_buttons(crate::Buttons::PRIMARY)
                 .cursor(Cursor::EwResize)
                 .overlay_at((vis.w - et).max(0.0), 0.0);
             let south = block((vis.w - gs).max(0.0), et)
                 .id(south_id)
+                .capture_buttons(crate::Buttons::PRIMARY)
                 .cursor(Cursor::NsResize)
                 .overlay_at(0.0, (vis.h - et).max(0.0));
             stack([east, south, corner])
@@ -230,6 +233,7 @@ pub fn window_resize_grip_with_edges(ui: &mut Ui, bounds: HostBounds, edge_zones
         (true, false) => {
             let east = block(et, (vis.h - gs).max(0.0))
                 .id(east_id)
+                .capture_buttons(crate::Buttons::PRIMARY)
                 .cursor(Cursor::EwResize)
                 .overlay_at((vis.w - et).max(0.0), 0.0);
             stack([east, corner])
@@ -240,6 +244,7 @@ pub fn window_resize_grip_with_edges(ui: &mut Ui, bounds: HostBounds, edge_zones
         (false, true) => {
             let south = block((vis.w - gs).max(0.0), et)
                 .id(south_id)
+                .capture_buttons(crate::Buttons::PRIMARY)
                 .cursor(Cursor::NsResize)
                 .overlay_at(0.0, (vis.h - et).max(0.0));
             stack([south, corner])
