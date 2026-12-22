@@ -7,6 +7,7 @@
 pub mod drafting;
 mod keyframe_filmstrip;
 mod response_plot;
+pub mod s2_icons;
 pub mod scope_pipeline;
 pub mod signal_plot;
 pub mod studio_fonts;
@@ -15,6 +16,7 @@ pub use keyframe_filmstrip::{
     filmstrip_card_rect, filmstrip_card_rect_warped, keyframe_filmstrip, keyframe_filmstrip_warped,
 };
 pub use response_plot::{ResponsePlotCanvas, response_plot_canvas};
+pub use s2_icons::{S2_ICONS_TTF, S2Icon, s2_icon_font};
 pub use scope_pipeline::{
     ScopeConfig, ScopeFace, ScopeFrame, ScopeGate, ScopePipeline, ScopeReducer, ScopeStyle,
     ScopeTap, ScopeTrigger, SnapshotMeta, TriggerContext, TriggerMatch, scope_phase_lens,

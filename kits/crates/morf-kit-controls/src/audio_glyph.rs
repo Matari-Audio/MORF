@@ -21,6 +21,10 @@ pub enum AudioGlyph {
     AmpEnv,
     /// Asymmetric harmonic waveshaper transfer curve.
     DriveDist,
+    /// IEC 60417 standby power symbol (open arc with centered vertical stem).
+    Power,
+    /// Classic 45°-tilted DAW horseshoe magnet snap glyph.
+    Snap,
 }
 
 /// Renders a crisp `16×16` procedural vector audio icon with zero boxed backplate.
@@ -227,6 +231,69 @@ pub fn audio_glyph(t: &Tokens, kind: AudioGlyph, active: bool) -> El {
                     ),
                     Draw::stroke(Path::polyline(&curve), solid(ink), st),
                 ]
+            }
+            AudioGlyph::Power => {
+                // Open IEC standby arc (~276 deg) centered slightly low so stem sits optically balanced.
+                let cx = 8.0_f32;
+                let cy = 8.7_f32;
+                let rad = 5.0_f32;
+                let gap = 0.68_f32;
+                let start = -std::f32::consts::FRAC_PI_2 + gap;
+                let end = 1.5 * std::f32::consts::PI - gap;
+                let arc: Vec<Point> = (0..=28)
+                    .map(|i| {
+                        let a = start + (end - start) * (i as f32 / 28.0);
+                        pt(cx + rad * a.cos(), cy + rad * a.sin())
+                    })
+                    .collect();
+                let mut stem = Path::new();
+                stem.move_to(pt(cx, 2.3)).line_to(pt(cx, 7.6));
+                vec![
+                    Draw::stroke(Path::polyline(&arc), solid(ink), st.clone()),
+                    Draw::stroke(stem, solid(ink), st),
+                ]
+            }
+            AudioGlyph::Snap => {
+                // Classic 45°-tilted DAW horseshoe magnet: loop apex top-right, parallel arms
+                // with flat pole caps and crisp separator bars pointing bottom-left.
+                let k = std::f32::consts::FRAC_1_SQRT_2;
+                let (ox, oy) = (7.9_f32, 8.1_f32);
+                let to_pt = |l: f32, w: f32| pt(ox + (l + w) * k, oy + (-l + w) * k);
+                let r_out = 4.6_f32;
+                let r_in = 1.9_f32;
+                let arm = 4.2_f32;
+                let sep = -arm + 2.0_f32;
+
+                let mut body = Path::new();
+                body.move_to(to_pt(-arm, -r_out));
+                body.line_to(to_pt(0.0, -r_out));
+                for i in 1..=18 {
+                    let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / 18.0) * std::f32::consts::PI;
+                    body.line_to(to_pt(r_out * a.cos(), r_out * a.sin()));
+                }
+                body.line_to(to_pt(-arm, r_out));
+                body.line_to(to_pt(-arm, r_in));
+                body.line_to(to_pt(0.0, r_in));
+                for i in 1..=16 {
+                    let a = std::f32::consts::FRAC_PI_2 - (i as f32 / 16.0) * std::f32::consts::PI;
+                    body.line_to(to_pt(r_in * a.cos(), r_in * a.sin()));
+                }
+                body.line_to(to_pt(-arm, -r_in));
+                body.close();
+
+                let mut poles = Path::new();
+                poles.move_to(to_pt(sep, -r_out)).line_to(to_pt(sep, -r_in));
+                poles.move_to(to_pt(sep, r_in)).line_to(to_pt(sep, r_out));
+
+                let mut mag_st = stroke((if active { 1.45 } else { 1.25 }) * s, true);
+                mag_st.join = Join::Round;
+                let mut out = Vec::with_capacity(3);
+                if active {
+                    out.push(Draw::fill(body.clone(), solid(fill)));
+                }
+                out.push(Draw::stroke(body, solid(ink), mag_st.clone()));
+                out.push(Draw::stroke(poles, solid(ink), mag_st));
+                out
             }
         }
     })
