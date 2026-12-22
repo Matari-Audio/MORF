@@ -21,7 +21,7 @@ use morf_hal_core::ffi::FfiError;
 use morf_hal_core::{AdapterFilter, AdapterInfo, BlendMode, DeviceType, FallbackReason};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D::Fxc::{
-    D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3,
+    D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL1, D3DCOMPILE_OPTIMIZATION_LEVEL3,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
@@ -812,7 +812,15 @@ impl SharedState {
         } else {
             defines.as_ptr()
         };
-        let flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+        // Custom `morf-shade` shaders (e.g. raymarched PBR surfaces) can stall FXC
+        // (`d3dcompiler_47.dll`) for minutes under `/O3` loop unrolling on Windows.
+        // Builtin shaders stay precompiled or `/O3`; custom shaders compile with `/O1`.
+        let opt = if builtin.is_some() {
+            D3DCOMPILE_OPTIMIZATION_LEVEL3
+        } else {
+            D3DCOMPILE_OPTIMIZATION_LEVEL1
+        };
+        let flags = D3DCOMPILE_ENABLE_STRICTNESS | opt;
         // SAFETY: `src`, `entry`, `target`, and null-terminated `defines` are valid for the call.
         let code = unsafe {
             compile_fn(

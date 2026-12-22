@@ -11,8 +11,8 @@ use crate::{POST_HLSL_SRC, QUAD_HLSL_SRC, STROKE_HLSL_SRC};
 static CACHE_DIR_OVERRIDE: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const CACHE_MAGIC: &[u8; 8] = b"MRFD3D11";
-/// Bumped to 2 when `D3DCompile` standardized on `/Ges /O3` (`ENABLE_STRICTNESS | OPTIMIZATION_LEVEL3`).
-const CACHE_VERSION: u32 = 2;
+/// Bumped to 3 when custom `morf-shade` shaders moved to `/Ges /O1` to avoid FXC `/O3` compile stalls.
+const CACHE_VERSION: u32 = 3;
 pub const DEFAULT_FRAME_SPEC: u32 = 6;
 
 /// Overrides the on-disk DXBC cache directory without mutating process env vars.
