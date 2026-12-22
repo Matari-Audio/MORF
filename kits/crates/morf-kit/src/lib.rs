@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 //! `morf-kit`: the MORF 2 design system. [`Tokens`] hold every colour, size, radius, stroke and
-//! motion by role; [`plane`] provides the Unified Design Plane declarative surface resolver;
-//! [`Value`] binds a control to what it edits and [`drive`] turns pointer and keys into whole
-//! gestures; [`prim`] holds the building blocks the kit crates and design crates compose. Only kit
-//! crates use [`paint`].
+//! motion by role, derived from one [`ThemeSpec`]; [`plane`] holds the surface law and [`container`]
+//! the canonical containers; [`Value`] binds a control to what it edits and [`drive`] turns pointer
+//! and keys into whole gestures; [`prim`] holds the building blocks the kit crates and design crates
+//! compose. Only kit crates use [`paint`].
 
 pub mod behavior;
 #[cfg(feature = "moose")]
 mod bind;
+pub mod container;
 pub mod dial;
 pub mod paint;
 pub mod plane;
@@ -25,9 +26,9 @@ mod value_core;
 pub use bind::{Bind, Bound};
 pub use dial::{Dial, DialStyle, dial};
 pub use plane::{
-    AccentFill, Edge, Elevation, Emphasis, Rhythm, Ring, Role, Separation, State, Style, Surface,
-    Treatment, active_layers, apply as apply_surface, apply_ring, concentric, contrast_ratio,
-    surface as resolve_surface, surface_toned, tokens_from_style, treat,
+    AccentFill, Edge, Elevation, Emphasis, Rhythm, Ring, Role, Separation, Skin, State, Style,
+    Surface, Treatment, active_layers, apply as apply_surface, apply_ring, concentric,
+    contrast_ratio, surface as resolve_surface, surface_toned, tokens_from_style, treat,
 };
 pub use prim::{
     Icon, Label, Shape, Side, art, at, dot, glyph, heading_pair, icon, ink_text, label, named,
@@ -44,6 +45,8 @@ pub use value::{
     apply_grip_effect, commit, cycle, drive, drive_travel, flip, snap, step_grip,
 };
 pub use value_core::AnimSet;
+
+pub use morf::theme::{AccentScope, Plane, PlaneRole, ThemeSpec};
 
 use morf::prelude::{El, IntoEl};
 

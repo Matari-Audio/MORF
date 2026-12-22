@@ -6,7 +6,7 @@ use std::sync::Arc;
 use morf_core::{Rect, Size};
 use morf_geometry::vector::{BorderAlign, Draw, Gradient, Paint, Path};
 pub use morf_layout::{Pin, PinAlign, PinEdge};
-pub use morf_theme::{Color, Corners};
+pub use morf_theme::{AccentScope, Color, Corners, Plane, PlaneContext, PlaneRole};
 
 pub use crate::image::{Fit, Image, ImageFilter, ImageFormat, ImageStyle, ValueToneMap};
 
@@ -468,6 +468,18 @@ pub enum Role {
     Danger,
     Ink,
     Dim,
+    /// The surface of the plane the element sits on.
+    Plane,
+    /// [`Self::Plane`] washed toward the ink by `n / 255`: hover and press feedback.
+    Wash(u8),
+    /// The inherited accent's fill washed away from its label by `n / 255`.
+    AccentWash(u8),
+    /// The inherited accent as text.
+    AccentText,
+    /// Text on the inherited accent's fill.
+    OnAccent,
+    /// A neutral boundary at 3:1 on every plane.
+    Edge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1278,6 +1290,8 @@ pub struct El {
     pub focusable: bool,
     pub pass_through: bool,
     pub overlay: bool,
+    pub plane: PlaneRole,
+    pub accent: Option<AccentScope>,
     pub tip: Option<String>,
     pub a11y: Option<Box<A11y>>,
     pub rare: Option<Box<ElRare>>,
@@ -1312,6 +1326,8 @@ impl El {
             focusable: false,
             pass_through: false,
             overlay: false,
+            plane: PlaneRole::Inherit,
+            accent: None,
             tip: None,
             a11y: None,
             rare: None,
@@ -1349,6 +1365,19 @@ impl El {
     el_rare_px!(min_w, min_h, max_w, max_h, text_size, min_col);
     el_rare_opt!(weld => weld_k: f32, lines => max_lines: usize, aspect => aspect: f32, font => font: Font, cursor => cursor: Cursor);
 
+    /// Moves this subtree to another tonal plane, resolved against the parent's when the frame is
+    /// emitted. Without a fill of its own the element paints that plane's surface.
+    #[inline]
+    pub fn plane(mut self, role: PlaneRole) -> Self {
+        self.plane = role;
+        self
+    }
+    /// Sets the accent every [`Role::Accent`] in this subtree resolves to.
+    #[inline]
+    pub fn accent(mut self, scope: AccentScope) -> Self {
+        self.accent = Some(scope);
+        self
+    }
     #[inline]
     pub fn gap(mut self, v: impl Into<PxVal>) -> Self {
         self.gap = v.into().0;
@@ -1979,6 +2008,8 @@ impl_key_field!(
     Align => |v, k| Some(k.u64(*v as u64 + 1)),
     Justify => |v, k| Some(k.u64(*v as u64 + 1)),
     Cursor => |v, k| Some(k.u64(*v as u64 + 1)),
+    PlaneRole => |v, k| Some(k.u64(*v as u64)),
+    AccentScope => |v, k| Some(k.u64(*v as u64 + 1)),
     String => |v, k| Some(k.str(v)),
     Box<A11y> => |v, k| v.value.hash_key(k.str(&v.name).str(&v.role)),
 );
@@ -2089,8 +2120,8 @@ macro_rules! impl_el_header_ops {
 }
 
 impl_el_header_ops!(
-    opt: [id, basis, align, align_self, justify],
-    val: [(gap, 0.0), (pad, [0.0; 4]), (width, Len::Fit), (height, Len::Fit), (grow, 0.0), (shrink, 1.0)],
+    opt: [id, basis, align, align_self, justify, accent],
+    val: [(gap, 0.0), (pad, [0.0; 4]), (width, Len::Fit), (height, Len::Fit), (grow, 0.0), (shrink, 1.0), (plane, PlaneRole::Inherit)],
     bools: [scroll, clip, disabled, focusable, pass_through, overlay],
     clone: [tip, a11y],
 );
@@ -2238,6 +2269,30 @@ pub fn canvas_keyed(key: u64, f: impl Fn(Rect) -> Vec<Draw> + Send + Sync + 'sta
         cb
     });
     El::new(ElKind::Canvas(CanvasContent::Keyed(key, cb)))
+}
+
+thread_local! {
+    static PLANE_CONTEXT: std::cell::Cell<PlaneContext> = const {
+        std::cell::Cell::new(PlaneContext { plane: Plane::Page, accent: None })
+    };
+}
+/// The plane and accent scope of the canvas being drawn, for painters that shade against their
+/// ground. Canvas caches are kept apart per context; outside a painter this is the page.
+#[must_use]
+pub fn plane_context() -> PlaneContext {
+    PLANE_CONTEXT.with(std::cell::Cell::get)
+}
+/// Sets [`plane_context`] until the guard drops.
+pub(crate) struct PaintingOn(PlaneContext);
+impl PaintingOn {
+    pub(crate) fn enter(ctx: PlaneContext) -> Self {
+        Self(PLANE_CONTEXT.with(|c| c.replace(ctx)))
+    }
+}
+impl Drop for PaintingOn {
+    fn drop(&mut self) {
+        PLANE_CONTEXT.with(|c| c.set(self.0));
+    }
 }
 
 /// [`canvas_keyed`]'s closures by key, each with the epoch (painted frame) it was last built in.

@@ -242,6 +242,16 @@ impl Palette {
             Role::Danger => self.role(self.danger),
             Role::Ink => self.on(under),
             Role::Dim => self.dim(under),
+            // MORF 1 had no planes: `under` is the plane, and the primary is the only accent.
+            Role::Plane => under,
+            Role::Wash(n) => under.mix(self.on(under), f32::from(n) / 255.0),
+            Role::AccentWash(n) => {
+                let fill = self.role(self.primary);
+                fill.mix(self.on(fill), f32::from(n) / 255.0)
+            }
+            Role::AccentText => readable_on(self.role(self.primary), under, Self::AA_TEXT),
+            Role::OnAccent => self.on(self.role(self.primary)),
+            Role::Edge => readable_on(self.on(under).mix(under, 0.6), under, 3.0),
         }
     }
 }

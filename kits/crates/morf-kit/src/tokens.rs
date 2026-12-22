@@ -5,7 +5,8 @@ use std::fmt;
 
 use morf::Font;
 use morf::motion::Ease;
-use morf::theme::{Color, ControlVisualState, Look, SurfaceRole, Theme};
+use morf::theme::contrast::{NON_TEXT, contrast_ratio};
+use morf::theme::{AccentScope, Color, ColorTokens, Look, Plane, Theme, ThemeSpec, derive};
 
 pub use crate::plane_core::Tone;
 
@@ -232,11 +233,12 @@ impl Palette {
     }
 
     /// Checks perceptual OKLCH lightness monotonicity and minimum separation across the 5-rung
-    /// elevation ladder `Well -> Canvas -> Surface -> Raised -> Overlay`.
+    /// elevation ladder `Well -> Canvas -> Surface -> Raised -> Overlay`. The ladder climbs toward the
+    /// ink: lighter on a dark ground, darker on a light one.
     ///
     /// # Errors
-    /// Returns the first adjacent pair whose display OKLCH lightness fails to increase by at least
-    /// [`MIN_ELEVATION_STEP`].
+    /// Returns the first adjacent pair whose display OKLCH lightness fails to move toward the ink by
+    /// at least [`MIN_ELEVATION_STEP`].
     pub fn validate_elevation(&self) -> Result<(), ElevationViolation> {
         self.validate_elevation_with_min(MIN_ELEVATION_STEP)
     }
@@ -262,10 +264,16 @@ impl Palette {
             let rgba = self.get(tone).to_linear_rgba();
             Color::from_linear_rgba(rgba).0.l
         };
+        let toward_ink = if display_l(Tone::Overlay) < display_l(Tone::Well) {
+            -1.0
+        } else {
+            1.0
+        };
         for pair in LADDER.windows(2) {
             let (lower, upper) = (pair[0], pair[1]);
             let (lower_l, upper_l) = (display_l(lower), display_l(upper));
-            if !lower_l.is_finite() || !upper_l.is_finite() || (upper_l - lower_l) < min_step {
+            let step = (upper_l - lower_l) * toward_ink;
+            if !step.is_finite() || step < min_step {
                 return Err(ElevationViolation {
                     lower,
                     upper,
@@ -324,32 +332,38 @@ impl Palette {
         worst.map_or(Ok(()), Err)
     }
 
-    /// The palette `morf_theme` resolves for `look`: the same surfaces the core runtime used.
+    /// The palette `spec` derives.
+    #[must_use]
+    pub fn from_spec(spec: &ThemeSpec) -> Self {
+        Self::from_color_tokens(&derive(spec), AccentScope::Primary)
+    }
+
+    /// The palette of derived colours with `scope` as its accent. A tone may end up as text or as a
+    /// fill, so accents and status colours take their text-grade form: 4.5:1 on every plane.
+    #[must_use]
+    pub fn from_color_tokens(c: &ColorTokens, scope: AccentScope) -> Self {
+        let accent = c.accent(scope).text;
+        Self {
+            canvas: c.plane(Plane::Page),
+            surface: c.plane(Plane::Panel),
+            raised: c.plane(Plane::Raised),
+            field: c.field,
+            well: c.plane(Plane::Well),
+            ink: c.ink,
+            dim: c.dim,
+            accent,
+            on_accent: morf::theme::ink_on(accent),
+            success: c.accent(AccentScope::Positive).text,
+            warning: c.accent(AccentScope::Warn).text,
+            danger: c.accent(AccentScope::Danger).text,
+            hairline: c.hairline,
+        }
+    }
+
+    /// The palette of a built-in look: the colours the core runtime paints with.
     #[must_use]
     pub fn from_look(look: Look) -> Self {
-        let theme = Theme::from_look(look);
-        let s = |role, depth| theme.resolve(depth, role, ControlVisualState::default(), None, 0.0);
-        let c = Color::from_linear_rgba;
-        let (panel, accent, control) = (
-            s(SurfaceRole::Panel, 1),
-            s(SurfaceRole::Accent, 1),
-            s(SurfaceRole::Control, 2),
-        );
-        Self {
-            canvas: c(s(SurfaceRole::Canvas, 0).fill),
-            surface: c(panel.fill),
-            raised: c(s(SurfaceRole::Panel, 2).fill),
-            field: c(s(SurfaceRole::Field, 1).fill),
-            well: c(s(SurfaceRole::Panel, 0).fill).mix(Color::oklch(0.0, 0.0, 0.0), 0.35),
-            ink: c(panel.ink),
-            dim: c(panel.ink_muted),
-            accent: c(accent.accent),
-            on_accent: c(s(SurfaceRole::Canvas, 0).fill),
-            success: Color::oklch(0.72, 0.16, 145.0),
-            warning: Color::oklch(0.78, 0.16, 80.0),
-            danger: Color::oklch(0.65, 0.20, 25.0),
-            hairline: c(control.border),
-        }
+        Self::from_spec(&look.spec())
     }
 }
 
@@ -763,7 +777,13 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    fn from_parts(family: Family, color: &Palette, body_px: f32, unit: f32, radius: Radii) -> Self {
+    pub(crate) fn from_parts(
+        family: Family,
+        color: &Palette,
+        body_px: f32,
+        unit: f32,
+        radius: Radii,
+    ) -> Self {
         let (text, space) = (TypeScale::around(body_px), Space::on(unit));
         let stroke = Strokes {
             hairline: 1.0,
@@ -786,36 +806,6 @@ impl Tokens {
         }
     }
 
-    fn build(family: Family, h: [u32; 13], [control, panel, pill]: [f32; 3]) -> Self {
-        let c = Color::from_hex;
-        let p = Palette {
-            canvas: c(h[0]),
-            surface: c(h[1]),
-            raised: c(h[2]),
-            field: c(h[3]),
-            well: c(h[4]),
-            ink: c(h[5]),
-            dim: c(h[6]),
-            accent: c(h[7]),
-            on_accent: c(h[8]),
-            success: c(h[9]),
-            warning: c(h[10]),
-            danger: c(h[11]),
-            hairline: c(h[12]),
-        };
-        Self::from_parts(
-            family,
-            &p,
-            13.0,
-            8.0,
-            Radii {
-                control,
-                panel,
-                pill,
-            },
-        )
-    }
-
     /// Tokens from a core `morf_theme` look: its palette, body size, spacing unit and corners.
     #[must_use]
     pub fn from_look(look: Look) -> Self {
@@ -834,76 +824,73 @@ impl Tokens {
         )
     }
 
-    /// **Studio** family: neutral graphite palette, soft rounded fields (`5px`), pill buttons &
-    /// `○` dot toggles, thick wedge-ring knobs with floating cap-cast shadow and outward hover
-    /// bloom, and cyan modulation.
+    /// **Studio** family: neutral graphite, soft rounded fields, pill buttons and toggles.
     #[must_use]
     pub fn studio() -> Self {
-        Self::build(
-            Family::Studio,
-            [
-                0x383838, 0x444444, 0x5E5E5E, 0x505050, 0x242424, 0xECECEC, 0xA6A6A6, 0xE8E8E8,
-                0x2C2C2C, 0x4CA78E, 0x5BB2DD, 0xF1768E, 0x5C5C5C,
-            ],
-            [5.0, 12.0, 999.0],
-        )
+        Self::for_family(Family::Studio)
     }
 
-    /// **Graphite** family: strictly achromatic graphite, `0px` square chrome, zero gradients,
-    /// crisp `1px` hairlines, square-cut outline knobs, and emerald modulation (`Tone::Success`).
+    /// **Graphite** family: strictly achromatic with square corners.
     #[must_use]
     pub fn graphite() -> Self {
-        let p = Palette {
-            canvas: Color::oklch(0.22, 0.0, 0.0),
-            surface: Color::oklch(0.26, 0.0, 0.0),
-            raised: Color::oklch(0.31, 0.0, 0.0),
-            field: Color::oklch(0.16, 0.0, 0.0),
-            well: Color::oklch(0.14, 0.0, 0.0),
-            ink: Color::oklch(0.93, 0.0, 0.0),
-            dim: Color::oklch(0.72, 0.0, 0.0),
-            accent: Color::oklch(0.84, 0.0, 0.0),
-            on_accent: Color::oklch(0.14, 0.0, 0.0),
-            success: Color::oklch(0.72, 0.14, 145.0),
-            warning: Color::oklch(0.75, 0.15, 105.0),
-            danger: Color::oklch(0.62, 0.20, 25.0),
-            hairline: Color::from_rgba8(255, 255, 255, 36),
-        };
-        Self::from_parts(
-            Family::Graphite,
-            &p,
-            13.0,
-            8.0,
-            Radii {
-                control: 0.0,
-                panel: 0.0,
-                pill: 0.0,
-            },
-        )
+        Self::for_family(Family::Graphite)
     }
 
-    /// **Obsidian** family: deep nocturnal obsidian, `0px` architectural corners, linear & conical
-    /// cyan gradient accents fading from dim tail to bright head, pointerless hollow-donut knobs
-    /// with tight concentric gap, and yellow modulation.
+    /// **Obsidian** family: nocturnal violet ground, square corners, gradient cyan accents.
     #[must_use]
     pub fn obsidian() -> Self {
-        Self::build(
-            Family::Obsidian,
-            [
-                0x141326, 0x1A1930, 0x3A3A4E, 0x100F21, 0x0C0B1A, 0xEDEFF7, 0x8A8DA8, 0x3EA0EB,
-                0x0D1120, 0x4CD49A, 0xDDD46E, 0xE85D75, 0x2F2E4A,
-            ],
-            [0.0, 0.0, 0.0],
-        )
+        Self::for_family(Family::Obsidian)
     }
 
     /// Returns the built-in studio token preset for `family`.
     #[must_use]
     pub fn for_family(family: Family) -> Self {
-        match family {
-            Family::Studio => Self::studio(),
-            Family::Graphite => Self::graphite(),
-            Family::Obsidian => Self::obsidian(),
+        crate::plane::tokens_from_style(&crate::plane::Style::of(family))
+    }
+
+    /// The colours the emitter needs to paint this theme's planes, for
+    /// [`morf::Ui::set_color_tokens`]. Derive once per theme change, not per frame.
+    #[must_use]
+    pub fn color_tokens(&self) -> ColorTokens {
+        let c = &self.color;
+        derive(&ThemeSpec::from_ground(c.canvas, c.surface, c.accent))
+    }
+
+    /// These tokens with `scope` as the accent, for controls that read colours from tokens. Build one
+    /// per scope when the theme changes and borrow it per frame.
+    #[must_use]
+    pub fn scoped(&self, scope: AccentScope) -> Self {
+        let mut t = self.clone();
+        let accent = self.color_tokens().accent(scope).text;
+        (t.color.accent, t.color.on_accent) = (accent, morf::theme::ink_on(accent));
+        t
+    }
+
+    /// High-contrast mode: hairlines become 3:1 boundaries and every surface draws one.
+    #[must_use]
+    pub fn high_contrast(mut self) -> Self {
+        self.color.hairline = self.color_tokens().edge;
+        let c = &mut self.chrome;
+        for s in [
+            &mut c.button,
+            &mut c.field,
+            &mut c.panel,
+            &mut c.popup,
+            &mut c.toggle,
+        ] {
+            (s.border, s.border_width) = (Some(Tone::Hairline), self.stroke.hairline);
         }
+        self
+    }
+
+    /// Whether surfaces draw boundaries: the theme asks for borders and its line colour is solid and
+    /// at least 3:1. A translucent hairline is decoration however dark the ground under it, and never
+    /// becomes a control's border.
+    #[must_use]
+    pub fn edged(&self) -> bool {
+        self.chrome.border_policy() == BorderPolicy::Hairline
+            && self.color.hairline.0.a >= 1.0
+            && contrast_ratio(self.color.hairline, self.color.surface) >= NON_TEXT
     }
 
     /// The active design-system family.
