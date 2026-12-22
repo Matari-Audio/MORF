@@ -800,7 +800,25 @@ impl Debug for EditorWindows {
 impl EditorWindows {
     #[cfg(test)]
     fn new(caps: WindowCaps) -> Self {
+        Self::headless(caps)
+    }
+    /// Creates a standalone headless [`EditorWindows`] handle with the given [`WindowCaps`].
+    ///
+    /// Intended for headless integration tests and custom window hosts that flush operations into
+    /// a [`PluginWindowManager`] via [`Self::flush_into`].
+    #[must_use]
+    pub fn headless(caps: WindowCaps) -> Self {
         Self::new_with_dock(caps, None)
+    }
+    /// Flushes queued window operations into `mgr` against `owner` and synchronizes lifecycle
+    /// events back into this handle.
+    pub fn flush_into(&self, mgr: &mut PluginWindowManager, owner: &NativeWindow) -> bool {
+        self.flush_ops(mgr, owner)
+    }
+    /// Synchronizes open window IDs and lifecycle events from `mgr` into this handle without
+    /// flushing new queued operations.
+    pub fn sync_from(&self, mgr: &mut PluginWindowManager) -> bool {
+        self.sync_events(mgr)
     }
     pub(crate) fn new_with_dock(caps: WindowCaps, dock: Option<crate::dock::EditorDock>) -> Self {
         Self {
