@@ -1069,3 +1069,150 @@ fn brush_sine_stays_inside_unipolar_range_and_step_wheel_is_noop() {
     assert!(matches!(act, CurveAction::None));
     assert_eq!(model.knots()[0].tension, 0.0);
 }
+
+#[test]
+fn segment_modes_stairs_pulse_sine_triangle_brush_eval_and_roundtrip() {
+    use morf_kit_curve::{AxisScale, wrap_phase};
+
+    let c = CurveConstraints::envelope();
+
+    // Stairs(4): 4 evenly spaced levels 0.0, 1/3, 2/3, 1.0 across [0, 1].
+    let stairs = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.0, SegmentMode::Stairs(4)),
+            Knot::new(1.0, 1.0, SegmentMode::Linear),
+        ],
+        c,
+    );
+    assert!((stairs.eval(0.05) - 0.0).abs() < 1e-5);
+    assert!((stairs.eval(0.30) - (1.0 / 3.0)).abs() < 1e-5);
+    assert!((stairs.eval(0.60) - (2.0 / 3.0)).abs() < 1e-5);
+    assert!((stairs.eval(0.90) - 1.0).abs() < 1e-5);
+
+    // Pulse(3): low then high 3 times within [0, 1].
+    let pulse = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.0, SegmentMode::Pulse(3)),
+            Knot::new(1.0, 1.0, SegmentMode::Linear),
+        ],
+        c,
+    );
+    assert_eq!(pulse.eval(0.05), 0.0);
+    assert_eq!(pulse.eval(0.25), 1.0);
+    assert_eq!(pulse.eval(0.40), 0.0);
+    assert_eq!(pulse.eval(0.55), 1.0);
+    assert_eq!(pulse.eval(1.0), 1.0);
+
+    // Sine(2): starts at 0.0, ends at 1.0, hits intermediate peak at u = 1/3 and trough at u = 2/3.
+    let sine = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.0, SegmentMode::Sine(2)),
+            Knot::new(1.0, 1.0, SegmentMode::Linear),
+        ],
+        c,
+    );
+    assert!((sine.eval(0.0) - 0.0).abs() < 1e-5);
+    assert!((sine.eval(1.0 / 3.0) - 1.0).abs() < 1e-5);
+    assert!((sine.eval(2.0 / 3.0) - 0.0).abs() < 1e-5);
+    assert!((sine.eval(1.0) - 1.0).abs() < 1e-5);
+
+    // Triangle(2): linear peaks at u = 1/3, trough at u = 2/3, end at 1.0.
+    let tri = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.0, SegmentMode::Triangle(2)),
+            Knot::new(1.0, 1.0, SegmentMode::Linear),
+        ],
+        c,
+    );
+    assert!((tri.eval(0.0) - 0.0).abs() < 1e-5);
+    assert!((tri.eval(1.0 / 6.0) - 0.5).abs() < 1e-5);
+    assert!((tri.eval(1.0 / 3.0) - 1.0).abs() < 1e-5);
+    assert!((tri.eval(2.0 / 3.0) - 0.0).abs() < 1e-5);
+    assert!((tri.eval(1.0) - 1.0).abs() < 1e-5);
+
+    // Brush(HalfSine): peaks at midpoint u = 0.5 and stays deterministic across repeated evals.
+    let brush = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.0, SegmentMode::Brush(BrushShape::HalfSine)),
+            Knot::new(1.0, 1.0, SegmentMode::Linear),
+        ],
+        c,
+    );
+    assert!((brush.eval(0.0) - 0.0).abs() < 1e-5);
+    assert!((brush.eval(0.5) - 1.0).abs() < 1e-5);
+    assert_eq!(brush.eval(0.25), brush.eval(0.25));
+
+    // Compact numeric codes and clipboard serialization round-trip every mode + phase offset.
+    let multi = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.1, SegmentMode::Stairs(5)),
+            Knot::new(0.2, 0.8, SegmentMode::Pulse(3)).with_tension(-0.2),
+            Knot::new(0.4, 0.2, SegmentMode::Sine(4)),
+            Knot::new(0.6, 0.9, SegmentMode::Triangle(6)),
+            Knot::new(0.8, 0.0, SegmentMode::Brush(BrushShape::HalfSine)),
+            Knot::new(1.0, 0.5, SegmentMode::Linear),
+        ],
+        c,
+    )
+    .with_phase_offset(0.25);
+    for k in multi.knots() {
+        assert_eq!(SegmentMode::from_code(k.mode.to_code()), k.mode);
+    }
+    let clip = multi.to_clipboard_text();
+    let parsed = CurveModel::from_clipboard_text(&clip, c).expect("round-trip clipboard");
+    assert_eq!(parsed.knots(), multi.knots());
+    assert!((parsed.phase_offset() - 0.25).abs() < 1e-5);
+
+    // Phase offset wraps cleanly into [0, 1) and shifts periodic evaluation.
+    assert_eq!(wrap_phase(0.0), 0.0);
+    assert_eq!(wrap_phase(1.0), 0.0);
+    assert!((wrap_phase(-0.25) - 0.75).abs() < 1e-6);
+    assert!((wrap_phase(2.3) - 0.3).abs() < 1e-5);
+    assert_eq!(wrap_phase(f32::NAN), 0.0);
+
+    let mut ramp = CurveModel::preset(CurveShape::RampUp, CurveConstraints::envelope());
+    assert!(ramp.set_phase_offset(1.25));
+    assert!((ramp.phase_offset() - 0.25).abs() < 1e-6);
+    assert!((ramp.eval(0.0) - 0.25).abs() < 1e-5);
+    assert!((ramp.eval(0.5) - 0.75).abs() < 1e-5);
+    assert!((ramp.eval(0.85) - 0.10).abs() < 1e-5);
+    assert!(!ramp.set_phase_offset(f32::INFINITY));
+
+    // AxisScale::Linear vs AxisScale::LogFrequency bidirectional mapping & ticks.
+    assert_eq!(AxisScale::Linear.x_to_hz(0.5), None);
+    assert_eq!(AxisScale::Linear.hz_to_x(1000.0), None);
+    assert_eq!(AxisScale::Linear.ruler_ticks().len(), 5);
+
+    let log = AxisScale::log_frequency(20.0, 20_000.0);
+    assert!((log.x_to_hz(0.0).unwrap() - 20.0).abs() < 1e-3);
+    assert!((log.x_to_hz(1.0).unwrap() - 20_000.0).abs() < 1e-1);
+    for hz in [20.0_f32, 50.0, 100.0, 440.0, 1000.0, 5000.0, 20_000.0] {
+        let x = log.hz_to_x(hz).expect("hz_to_x");
+        let back = log.x_to_hz(x).expect("x_to_hz");
+        assert!(
+            (back - hz).abs() / hz < 1e-4,
+            "roundtrip mismatch for {hz} Hz -> x={x} -> {back} Hz"
+        );
+    }
+    let ticks = log.ruler_ticks();
+    assert!(ticks.iter().any(|tk| tk.label == "20"));
+    assert!(ticks.iter().any(|tk| tk.label == "100"));
+    assert!(ticks.iter().any(|tk| tk.label == "1k"));
+    assert!(ticks.iter().any(|tk| tk.label == "10k"));
+    assert!(ticks.iter().any(|tk| tk.label == "20k"));
+    let grid = log.grid_positions(8);
+    assert!(grid.windows(2).all(|w| w[0] < w[1]));
+
+    // CurveEditor renders cleanly with LogFrequency axis scale.
+    let t = Tokens::default();
+    let mut bench = Bench::new((480.0, 220.0));
+    let mut state = CurveState::new();
+    let mut model = multi;
+    bench.frame(morf::Input::default(), &mut |ui| {
+        curve_editor(ui, &t, "log-curve", &mut state, &mut model)
+            .axis_scale(log)
+            .build()
+            .0
+    });
+    assert!(bench.ui.rect("log-curve").is_some());
+}

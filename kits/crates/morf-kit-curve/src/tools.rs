@@ -1,7 +1,10 @@
 //! Editing tools (`POINTS | PEN | BRUSH | STEP`), cell brushes, author grid, active snap guides,
 //! and freehand pen stroke simplification.
 
-use crate::model::{CurveModel, Knot, SegmentMode, douglas_peucker};
+use std::fmt;
+use std::str::FromStr;
+
+use crate::model::{CurveModel, CurveParseError, Knot, SegmentMode, douglas_peucker, shape};
 
 /// Preset horizontal grid divisions (`0` disables X grid/snap).
 pub const GRID_X_PRESETS: [u16; 9] = [0, 2, 3, 4, 6, 8, 12, 16, 32];
@@ -156,6 +159,100 @@ impl BrushShape {
         LABELS[self as usize]
     }
 
+    /// Stable lowercase identifier used for serialization and clipboard text.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        const SLUGS: [&str; 10] = [
+            "flat",
+            "ramp_up",
+            "ramp_down",
+            "triangle",
+            "sine",
+            "half_sine",
+            "exp",
+            "log",
+            "random_hold",
+            "smooth_random",
+        ];
+        SLUGS[self as usize]
+    }
+
+    /// Converts a compact numeric index (`0..10`) to a [`BrushShape`], falling back to
+    /// [`Self::Flat`].
+    #[must_use]
+    pub const fn from_index(index: u8) -> Self {
+        match index {
+            1 => Self::RampUp,
+            2 => Self::RampDown,
+            3 => Self::Triangle,
+            4 => Self::Sine,
+            5 => Self::HalfSine,
+            6 => Self::Exp,
+            7 => Self::Log,
+            8 => Self::RandomHold,
+            9 => Self::SmoothRandom,
+            _ => Self::Flat,
+        }
+    }
+
+    /// Compact numeric index matching [`Self::from_index`].
+    #[must_use]
+    pub const fn to_index(self) -> u8 {
+        self as u8
+    }
+
+    /// Evaluates this brush shape deterministically on normalized phase `u` (`0.0..=1.0`),
+    /// returning a normalized progress value in `0.0..=1.0`.
+    ///
+    /// For non-random shapes, `tension` (`-1.0..=1.0`) optionally shapes the curvature; for
+    /// random shapes, quantized `tension` selects a deterministic seed.
+    #[must_use]
+    pub fn eval_unit(self, u: f32, tension: f32) -> f32 {
+        use std::f32::consts::{PI, TAU};
+        let u = if u.is_finite() {
+            u.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let t = if tension.is_finite() {
+            tension.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let seed_base = ((t * 1000.0).round() as i64 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let raw = match self {
+            Self::Flat => 0.0,
+            Self::RampUp => u,
+            Self::RampDown => 1.0 - u,
+            Self::Triangle => 1.0 - (2.0 * u - 1.0).abs(),
+            Self::Sine => 0.5 + 0.5 * (TAU * u).sin(),
+            Self::HalfSine => (PI * u).sin(),
+            Self::Exp => shape(u, 0.55),
+            Self::Log => shape(u, -0.55),
+            Self::RandomHold => {
+                let bucket = ((u * 4.0).floor() as u64).min(3);
+                unit_hash(seed_base ^ bucket)
+            }
+            Self::SmoothRandom => {
+                let scaled = u * 4.0;
+                let idx = (scaled.floor() as u64).min(3);
+                let frac = (scaled - scaled.floor()).clamp(0.0, 1.0);
+                let a = unit_hash(seed_base ^ idx);
+                let b = unit_hash(seed_base ^ (idx + 1));
+                let blend = 0.5 - 0.5 * (PI * frac).cos();
+                a + (b - a) * blend
+            }
+        };
+        let out = if matches!(self, Self::Flat | Self::RandomHold | Self::SmoothRandom)
+            || t.abs() < 1e-6
+        {
+            raw
+        } else {
+            shape(raw, t)
+        };
+        out.clamp(0.0, 1.0)
+    }
+
     /// Generates knots representing this brush shape across cell `[a, b)` between `base` and
     /// `height`. `seed` drives deterministic variation for random brushes.
     #[must_use]
@@ -198,6 +295,32 @@ impl BrushShape {
             ],
             Self::RandomHold => vec![k(a, rand_y(), Hold)],
             Self::SmoothRandom => vec![k(a, rand_y(), SCurve)],
+        }
+    }
+}
+
+impl fmt::Display for BrushShape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+impl FromStr for BrushShape {
+    type Err = CurveParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "flat" => Ok(Self::Flat),
+            "ramp_up" | "rampup" | "ramp-up" => Ok(Self::RampUp),
+            "ramp_down" | "rampdown" | "ramp-down" => Ok(Self::RampDown),
+            "triangle" | "tri" => Ok(Self::Triangle),
+            "sine" => Ok(Self::Sine),
+            "half_sine" | "halfsine" | "half-sine" => Ok(Self::HalfSine),
+            "exp" => Ok(Self::Exp),
+            "log" => Ok(Self::Log),
+            "random_hold" | "randomhold" | "random-hold" => Ok(Self::RandomHold),
+            "smooth_random" | "smoothrandom" | "smooth-random" => Ok(Self::SmoothRandom),
+            _ => Err(CurveParseError::InvalidMode),
         }
     }
 }

@@ -16,8 +16,9 @@ pub use geometry::{
     snap_target_port,
 };
 pub use model::{
-    AllowAllLegality, FnLegality, ModConnectionStatus, ModEdit, ModLegality, ModPolarity,
-    ModPortDesc, ModRoute, ModRouteDelta, ModRouteId, ModSourceId, ModTargetId, RouteInspectorRow,
+    AllowAllLegality, FnLegality, ModConnectionStatus, ModEdit, ModLegality, ModMode, ModPolarity,
+    ModPortDesc, ModRemap, ModRoute, ModRouteDelta, ModRouteId, ModSourceId, ModTargetId,
+    RouteInspectorRow,
 };
 pub use state::{
     AuditionTarget, DepthDragState, DragState, HoverAudition, ModEvent, ModGraphConfig,

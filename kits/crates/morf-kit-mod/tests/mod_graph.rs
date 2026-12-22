@@ -854,3 +854,159 @@ fn visual_primitives_render_in_studio_and_graphite_families() {
         assert!(px.data().iter().any(|&b| b != 0));
     }
 }
+
+#[test]
+fn route_shaping_add_multiply_and_remap_evaluation_and_events() {
+    use morf_kit_mod::{ModInspectorAction, ModMode, ModRemap};
+
+    // ModRemap identity, range mapping, inverted output, exponential curve, and hostile inputs.
+    let id_remap = ModRemap::identity();
+    assert!(id_remap.is_identity());
+    assert!((id_remap.eval(0.0) - 0.0).abs() < 1e-6);
+    assert!((id_remap.eval(0.5) - 0.5).abs() < 1e-6);
+    assert!((id_remap.eval(1.0) - 1.0).abs() < 1e-6);
+
+    let window = ModRemap::new(0.2, 0.8, 0.0, 1.0, 0.0);
+    assert!(!window.is_identity());
+    assert!((window.eval(0.0) - 0.0).abs() < 1e-6);
+    assert!((window.eval(0.2) - 0.0).abs() < 1e-6);
+    assert!((window.eval(0.5) - 0.5).abs() < 1e-5);
+    assert!((window.eval(0.8) - 1.0).abs() < 1e-6);
+    assert!((window.eval(1.0) - 1.0).abs() < 1e-6);
+
+    // Inverted output range + curvature shaping.
+    let inv = ModRemap::new(0.0, 1.0, 1.0, 0.0, 0.0);
+    assert!((inv.eval(0.0) - 1.0).abs() < 1e-6);
+    assert!((inv.eval(0.25) - 0.75).abs() < 1e-5);
+    assert!((inv.eval(1.0) - 0.0).abs() < 1e-6);
+
+    let exp_curve = ModRemap::identity().with_curve(0.75);
+    let log_curve = ModRemap::identity().with_curve(-0.75);
+    assert!(exp_curve.eval(0.5) < 0.5);
+    assert!(log_curve.eval(0.5) > 0.5);
+    assert!((exp_curve.eval(0.0) - 0.0).abs() < 1e-6);
+    assert!((exp_curve.eval(1.0) - 1.0).abs() < 1e-6);
+
+    // Non-finite and degenerate bounds stay finite and safe.
+    assert!(window.eval(f32::NAN).is_finite());
+    let deg = ModRemap::new(0.5, 0.5, 0.25, 0.75, f32::NAN);
+    assert!((deg.eval(0.5) - 0.25).abs() < 1e-6);
+
+    // ModMode::Add vs ModMode::Multiply evaluation on ModRoute.
+    let add_route = ModRoute::new(
+        ModRouteId::new(1),
+        src(1),
+        dst(1),
+        0.5,
+        ModPolarity::Unipolar,
+    );
+    assert!((add_route.apply(0.3, 0.5, 0.0, false) - 0.55).abs() < 1e-5);
+
+    let mul_uni = add_route.clone().with_mode(ModMode::Multiply);
+    // depth = 0.5, source = 0.0 -> factor = 0.5 -> 0.8 * 0.5 = 0.4
+    assert!((mul_uni.apply(0.8, 0.0, 0.0, false) - 0.4).abs() < 1e-5);
+    // depth = 0.5, source = 1.0 -> factor = 1.0 -> 0.8
+    assert!((mul_uni.apply(0.8, 1.0, 0.0, false) - 0.8).abs() < 1e-5);
+    let reach_mul = mul_uni.to_mod_reach(0.8, None, 0.0, false);
+    assert!((reach_mul.lo - 0.4).abs() < 1e-5);
+    assert!((reach_mul.hi - 0.8).abs() < 1e-5);
+
+    // Bipolar Multiply: source = 0 is identity, +1 boosts, -1 attenuates.
+    let mul_bi = ModRoute::new(
+        ModRouteId::new(2),
+        src(1),
+        dst(2),
+        0.5,
+        ModPolarity::Bipolar,
+    )
+    .with_mode(ModMode::Multiply);
+    assert!((mul_bi.apply(0.6, 0.0, 0.0, false) - 0.6).abs() < 1e-5);
+    assert!((mul_bi.apply(0.6, 1.0, 0.0, false) - 0.9).abs() < 1e-5);
+    assert!((mul_bi.apply(0.6, -1.0, 0.0, false) - 0.3).abs() < 1e-5);
+
+    // Remap combined with Add route.
+    let remapped = add_route.with_remap(Some(ModRemap::new(0.0, 1.0, 0.2, 0.8, 0.0)));
+    assert!((remapped.apply(0.1, 0.0, 0.0, false) - 0.2).abs() < 1e-5);
+    assert!((remapped.apply(0.1, 1.0, 0.0, false) - 0.5).abs() < 1e-5);
+
+    // ModGraphState handles ToggleMode, SetMode, SetRemap, ClearRemap and projects to inspector.
+    let mut state = ModGraphState::new();
+    let legality = AllowAllLegality;
+    let r1 = ModRouteId::new(10);
+    state.insert_route(ModRoute::new(
+        r1,
+        src(1),
+        dst(1),
+        0.5,
+        ModPolarity::Unipolar,
+    ));
+
+    let toggle_edit = state.handle_event(ModEvent::ToggleMode { route: r1 }, &legality);
+    assert!(matches!(
+        toggle_edit,
+        Some(ModEdit::Commit(ModRouteDelta::SetMode {
+            route,
+            prev_mode: ModMode::Add,
+            mode: ModMode::Multiply,
+        })) if route == r1
+    ));
+    assert_eq!(state.route(r1).unwrap().mode, ModMode::Multiply);
+
+    let set_remap = state.handle_event(
+        ModEvent::SetRemap {
+            route: r1,
+            remap: Some(window),
+        },
+        &legality,
+    );
+    assert!(matches!(
+        set_remap,
+        Some(ModEdit::Commit(ModRouteDelta::SetRemap {
+            route,
+            prev_remap: None,
+            remap: Some(_),
+        })) if route == r1
+    ));
+
+    let rows = state.inspector_rows(&[], &[]);
+    assert_eq!(rows[0].mode, ModMode::Multiply);
+    assert!(rows[0].has_remap);
+    assert_eq!(rows[0].remap, Some(window));
+
+    // Clicking mode & remap chips in mod_inspector emits ToggleMode and EditRemap.
+    let t = Tokens::default();
+    let mut bench = Bench::new((520.0, 120.0));
+    let mut actions = Vec::new();
+    bench.frame(Input::default(), &mut |ui| {
+        let (el, acts) = mod_inspector(ui, &t, &rows);
+        actions = acts;
+        el
+    });
+    let mode_pos = morf_kit::testing::centre(bench.rect("mod-route-10-mode"));
+    bench.click(mode_pos, &mut |ui| {
+        let (el, acts) = mod_inspector(ui, &t, &rows);
+        actions = acts;
+        el
+    });
+    assert!(actions.contains(&ModInspectorAction::ToggleMode(r1)));
+
+    let remap_pos = morf_kit::testing::centre(bench.rect("mod-route-10-remap"));
+    bench.click(remap_pos, &mut |ui| {
+        let (el, acts) = mod_inspector(ui, &t, &rows);
+        actions = acts;
+        el
+    });
+    assert!(actions.contains(&ModInspectorAction::EditRemap(r1)));
+
+    // ClearRemap clears the remap cleanly.
+    let cleared = state.handle_event(ModEvent::ClearRemap { route: r1 }, &legality);
+    assert!(matches!(
+        cleared,
+        Some(ModEdit::Commit(ModRouteDelta::SetRemap {
+            route,
+            prev_remap: Some(_),
+            remap: None,
+        })) if route == r1
+    ));
+    assert!(state.route(r1).unwrap().remap.is_none());
+}

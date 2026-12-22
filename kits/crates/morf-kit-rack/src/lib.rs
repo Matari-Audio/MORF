@@ -17,6 +17,7 @@
 //!   insertion indicator and wired pointer/keyboard reorder.
 
 mod anatomy;
+mod grouped;
 mod model;
 mod rack;
 
@@ -24,8 +25,12 @@ pub use anatomy::{
     AddSlot, AddSlotResponse, ModuleAction, ModuleAnatomy, ModuleCard, ModuleCardIds,
     ModuleCardResponse, RailSide, add_slot, module_card,
 };
+pub use grouped::{
+    DropTarget, GroupDropGeometry, GroupEntry, GroupedRackEdit, GroupedRackOrder, GroupedRackState,
+    MoveCard, resolve_drop_target,
+};
 pub use model::{ModuleMeta, RackEdit, RackOrder, RackState, ReorderMode, SoloMode};
 pub use rack::{
     GroupAction, GroupState, Rack, RackConfig, RackGroup, RackGroupResponse, RackResponse,
-    insertion_bar, rack, rack_group,
+    insertion_bar, new_group_drop_zone, rack, rack_group,
 };

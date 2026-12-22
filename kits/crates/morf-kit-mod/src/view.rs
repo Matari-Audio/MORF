@@ -12,7 +12,7 @@ use morf_kit::paint::{disc, solid, stroke};
 use morf_kit::{Face, ModReach, Tokens, Tone, Type, activated, hover, ink_text, press};
 
 use crate::geometry::{cable_curve, pie_arc_angles, ring_arc_angles};
-use crate::model::{ModPolarity, ModRoute, ModRouteId, RouteInspectorRow};
+use crate::model::{ModMode, ModPolarity, ModRoute, ModRouteId, RouteInspectorRow};
 use crate::state::PortHighlight;
 
 /// Resolves a route's tokenized accent colour from an optional palette series slot.
@@ -524,6 +524,8 @@ pub fn cable_overlay(t: &Tokens, cables: &[CableVisual], preview: Option<CablePr
 pub enum ModInspectorAction {
     Select(ModRouteId),
     TogglePolarity(ModRouteId),
+    ToggleMode(ModRouteId),
+    EditRemap(ModRouteId),
     ToggleSolo(ModRouteId),
     ToggleBypass(ModRouteId),
     Delete(ModRouteId),
@@ -580,6 +582,8 @@ pub fn mod_inspector_row(
     let mut actions = Vec::new();
     let row_id = format!("mod-route-{}", spec.id.0);
     let pol_id = format!("mod-route-{}-pol", spec.id.0);
+    let mode_id = format!("mod-route-{}-mode", spec.id.0);
+    let remap_id = format!("mod-route-{}-remap", spec.id.0);
     let solo_id = format!("mod-route-{}-solo", spec.id.0);
     let byp_id = format!("mod-route-{}-byp", spec.id.0);
     let del_id = format!("mod-route-{}-del", spec.id.0);
@@ -652,6 +656,32 @@ pub fn mod_inspector_row(
         actions.push(ModInspectorAction::TogglePolarity(spec.id));
     }
 
+    let (mode_el, mode_hit) = inspector_chip(
+        ui,
+        t,
+        &mode_id,
+        spec.mode.short_label(),
+        "Toggle additive or multiplicative mode",
+        spec.mode == ModMode::Multiply,
+        accent,
+    );
+    if mode_hit {
+        actions.push(ModInspectorAction::ToggleMode(spec.id));
+    }
+
+    let (remap_el, remap_hit) = inspector_chip(
+        ui,
+        t,
+        &remap_id,
+        "MAP",
+        "Edit route remap curve",
+        spec.has_remap,
+        accent,
+    );
+    if remap_hit {
+        actions.push(ModInspectorAction::EditRemap(spec.id));
+    }
+
     let (solo_el, solo_hit) = inspector_chip(
         ui,
         t,
@@ -697,6 +727,8 @@ pub fn mod_inspector_row(
         spacer(),
         depth_el,
         pol_el,
+        mode_el,
+        remap_el,
         solo_el,
         byp_el,
         del_el,
