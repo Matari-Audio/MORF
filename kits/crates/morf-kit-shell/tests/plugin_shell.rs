@@ -154,3 +154,80 @@ fn the_frame_stacks_bar_dock_and_overlay() {
     h.go(centre(stage), &mut |ui| build(ui, covered));
     assert!(h.bench.ui.hovered("modal"), "the overlay takes the pointer");
 }
+
+#[test]
+fn shell_squares_top_bar_and_joins_top_and_left_seams() {
+    let t = Tokens::studio();
+    let colors = t.color_tokens();
+    let mut build = |ui: &mut Ui| {
+        ui.set_color_tokens(&colors);
+        let bar = shell_bar("s", "Filter").settings().show(ui, &t);
+        plugin_shell("s", block(10.0, 10.0).full().id("stage"))
+            .top(bar.el)
+            .left(DockPanel::new(block(160.0, 10.0).fixed().id("rail")))
+            .seams()
+            .el(ui, &t)
+    };
+    let mut h = Host::sized(SIZE, &mut build);
+    let bar = h.bench.rect("s");
+    let top_seam = h.bench.rect("s::top-seam");
+    let left_seam = h.bench.rect("s::dock::left::seam");
+    let rail = h.bench.rect("s::dock::left");
+    let stage = h.bench.rect("stage");
+
+    assert_eq!((bar.x, bar.y, bar.w), (0.0, 0.0, SIZE.0));
+    assert_eq!(
+        (top_seam.x, top_seam.y, top_seam.w, top_seam.h),
+        (0.0, bar.y + bar.h, SIZE.0, t.stroke.hairline)
+    );
+    assert_eq!(
+        (
+            left_seam.x,
+            left_seam.y,
+            left_seam.w,
+            left_seam.y + left_seam.h
+        ),
+        (
+            rail.x + rail.w,
+            top_seam.y + top_seam.h,
+            t.stroke.hairline,
+            SIZE.1
+        )
+    );
+    assert_eq!(
+        (stage.x, stage.y, stage.x + stage.w, stage.y + stage.h),
+        (
+            left_seam.x + left_seam.w,
+            top_seam.y + top_seam.h,
+            SIZE.0,
+            SIZE.1
+        )
+    );
+
+    // Neither seam accepts pointer interaction or keyboard focus.
+    h.click(centre(top_seam), &mut build);
+    assert!(!h.bench.ui.hovered("s::top-seam"));
+    assert!(!h.bench.ui.focused("s::top-seam"));
+    h.click(centre(left_seam), &mut build);
+    assert!(!h.bench.ui.hovered("s::dock::left::seam"));
+    assert!(!h.bench.ui.focused("s::dock::left::seam"));
+
+    // Top bar meets the window corner square (top-left pixel is bar fill, not canvas page).
+    let px = h.bench.render(1.0);
+    let data = px.data();
+    let corner = [data[0], data[1], data[2]];
+    let page = t.color.canvas.to_srgb_rgba8();
+    let bar_fill = t.color.surface.to_srgb_rgba8();
+    assert_ne!(
+        corner,
+        [page[0], page[1], page[2]],
+        "top bar corner must not be rounded"
+    );
+    assert!(
+        corner
+            .iter()
+            .zip(&bar_fill[..3])
+            .all(|(a, b)| a.abs_diff(*b) <= 2),
+        "top-left corner {corner:?} should match bar surface {bar_fill:?}"
+    );
+}

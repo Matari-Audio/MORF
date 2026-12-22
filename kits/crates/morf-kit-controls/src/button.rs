@@ -54,6 +54,7 @@ pub struct Button<'t> {
     face: Face,
     text: Option<String>,
     icon: Option<char>,
+    icon_on: bool,
     content: Option<El>,
     inline: bool,
     role: &'static str,
@@ -83,6 +84,7 @@ pub fn button<'t>(
         face: Face::Body,
         text: None,
         icon: None,
+        icon_on: false,
         content: None,
         inline: false,
         role: "button",
@@ -131,6 +133,15 @@ impl Button<'_> {
     #[must_use]
     pub fn icon(mut self, ch: char) -> Self {
         self.icon = Some(ch);
+        self
+    }
+    /// Paired glyphs keep the same hit area and focus treatment in both states.
+    #[must_use]
+    pub fn toggle_icon(mut self, outline: char, filled: char, on: bool) -> Self {
+        self.icon = Some(if on { filled } else { outline });
+        self.icon_on = on;
+        self.variant = Variant::Ghost;
+        self.tone = Tone::Accent;
         self
     }
     /// Arbitrary kit-built content in place of the label.
@@ -227,6 +238,7 @@ fn resolve_button_surface(b: &Button<'_>) -> plane::Surface {
         tone_override,
     );
     match b.variant {
+        Variant::Ghost if b.icon_on => surf.ink = t.tone(b.tone),
         Variant::Ghost => {
             surf.ink = surf.muted.mix(t.tone(b.tone), b.hover);
         }

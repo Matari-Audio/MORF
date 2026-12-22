@@ -263,3 +263,23 @@ fn a_dock_gives_the_stage_what_the_panels_leave() {
     assert_eq!(wide.x + wide.w, 400.0);
     assert_eq!((left, right, low), (80.0, 100.0, 30.0));
 }
+
+#[test]
+fn fixed_dock_panel_emits_quiet_non_interactive_seam() {
+    let t = Tokens::studio();
+    let mut build = |ui: &mut Ui| {
+        dock("d", block(10.0, 10.0).id("stage"))
+            .left(DockPanel::new(block(96.0, 10.0).fixed().id("rail")).seam())
+            .el(ui, &t)
+    };
+    let mut h = Host::new(&mut build);
+    let rail = h.bench.rect("d::left");
+    let seam = h.bench.rect("d::left::seam");
+    let stage = h.bench.rect("stage");
+    assert_eq!(seam.w, t.stroke.hairline);
+    assert_eq!((seam.x, seam.y, seam.h), (rail.x + rail.w, 0.0, 300.0));
+    assert_eq!((stage.x, stage.x + stage.w), (seam.x + seam.w, 400.0));
+    h.click(morf_kit::testing::centre(seam), &mut build);
+    assert!(!h.bench.ui.hovered("d::left::seam"));
+    assert!(!h.bench.ui.focused("d::left::seam"));
+}

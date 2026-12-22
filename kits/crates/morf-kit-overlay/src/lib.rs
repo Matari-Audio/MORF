@@ -159,7 +159,7 @@ fn close_glyph(color: Color) -> El {
 }
 
 fn apply_popup_chrome(t: &Tokens, el: El) -> El {
-    let mut surf = plane::surface(
+    let surf = plane::surface(
         t,
         Role::Floating,
         Role::Canvas,
@@ -168,10 +168,24 @@ fn apply_popup_chrome(t: &Tokens, el: El) -> El {
         0.0,
         0.0,
     );
-    if t.chrome.gradient_accent {
-        surf.edge = Some((t.tone(Tone::Accent).with_alpha(0.55), t.stroke.hairline));
+    // Children resolve against the same overlay ground that the frame paints.
+    plane::apply(el.plane(morf_kit::PlaneRole::Overlay), &surf)
+}
+
+#[test]
+fn popup_edges_depend_on_contrast_and_never_on_accent_gradients() {
+    let mut t = Tokens::studio();
+    for ramp in [false, true] {
+        t.chrome.gradient_accent = ramp;
+        let popup = |t: &Tokens| apply_popup_chrome(t, col(Vec::<El>::new()));
+        assert!(popup(&t).style.stroke_fill().is_none());
+        assert!(
+            popup(&t.clone().high_contrast())
+                .style
+                .stroke_fill()
+                .is_some()
+        );
     }
-    plane::apply(el, &surf)
 }
 
 fn popup_box(t: &Tokens, items: Vec<El>, anchor: &str, id: Id, width: f32) -> El {
@@ -276,9 +290,9 @@ pub fn dismiss_popover(ui: &Ui, anchor: Option<&str>, popover_id: &str) -> bool 
     }
 }
 
-/// Canonical popover container: one border, one radius (`t.chrome.popup.radius`), one floating
+/// Canonical popover container: one tonal surface, one radius (`t.chrome.popup.radius`), one floating
 /// elevation shadow, an optional [`PopoverHeader`] (title, trailing actions, and `×` close button
-/// with id `"{id}.close"`), and `body` below a hairline rule. Does not set `w(Len::Fill)` so
+/// with id `"{id}.close"`), and `body` separated by spacing. Does not set `w(Len::Fill)` so
 /// pinned overlays stay sized to their content or caller-supplied width.
 pub fn popover_frame(
     ui: &mut Ui,
@@ -313,7 +327,6 @@ pub fn popover_frame(
                 .min_h(t.size.control),
         );
         if !body.is_empty() {
-            sections.push(rule(t));
             sections.push(col(body).gap(t.space.s).align(Align::Stretch));
         }
     } else {
