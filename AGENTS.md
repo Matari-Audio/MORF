@@ -12,6 +12,24 @@ Native GPU-first UI framework (`morf`, `morf-core`, `morf-geometry`, `morf-theme
 - **Keyboard passthrough:** Editors consume only keys they handle; unhandled keys propagate to the host window.
 - **Design-system split:** Reusable primitives and kit tokens belong in `morf-kit*`; plugin-specific tokens live in `<plugin>-design/src/tokens.rs`.
 
+## Design Language
+Applications built on MORF share one look. The framework and kits own it; an application supplies a theme seed, accents and domain displays.
+
+1. **No borders at rest.** Five tonal planes carry depth: `Well`, `Page`, `Panel`, `Raised`, `Overlay`. Each resolves from its parent, top-down, when the tree is emitted. Lines are for focus, outline selection, high-contrast mode and data.
+2. **One theme pipeline:** `ThemeSpec -> derive -> Tokens`. Text reaches 4.5:1 on its plane and accents 3:1. Status hues are fixed. Accents are inherited scopes. A plane step alone is below 3:1, so controls also need a label, value or icon.
+3. **Containers own spacing:** `section`, `card`, `group` (spacing only), `strip`, `bar`, `inspector`, `rack`, on a 4/8/16/24 proximity rhythm.
+4. **Radii nest:** `outer = inner + pad`.
+5. **State order is fixed:** hover wash, press wash, selection wash plus weight, focus ring. Disabled and bypassed differ.
+6. **One primary action per region.**
+7. **Two kinds of motion:** springs for position and size, short fades for colour and opacity. A direct drag never lags the pointer.
+8. **No raw pixels in editors:** intrinsic size, then `Compact`, `Regular` or `Hero`. Resizing reflows.
+
+Rules for framework and kit work:
+- These primitives are live at `HEAD`: `morf_theme::{ThemeSpec, derive, ColorTokens, Plane, PlaneRole, AccentScope}`, `morf_kit::{Skin, Rhythm, concentric, container::*, behavior::*}`, `morf_kit_shell::{shell_bar, plugin_shell}`, `morf_kit_data::ScopePipeline`, `morf_kit_curve`, `morf_kit_mod`, `morf_kit_rack`, and `morf_kit_timeline`. Extend them rather than adding a second system beside them.
+- Interaction goes through one `Behavior` engine (`morf_kit::behavior`). Every gesture ends in exactly one commit or cancel. Shared editors (`CurveEditor`, `Timeline`, `ModGraphState`, `ScopePipeline`, `Rack`), `History`, `PresetLibrary`, and `PluginShellOverlay` are generic: they take data, IDs and closures, never an option named after one application.
+- Promote a component to a kit when two applications need it.
+- `morf-kit-classic` and `morf-kit-classic-compat` are deleted. Add no imports or dependencies.
+
 ## Verification
 ```sh
 matari fast morf-next [--check-only]
