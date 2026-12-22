@@ -22,16 +22,8 @@ pub enum SignalGlyph {
     Grit,
 }
 
-const DUST: [(f32, f32); 9] = [
-    (8.0, 8.0),
-    (5.2, 6.2),
-    (10.9, 6.8),
-    (6.4, 10.7),
-    (10.4, 10.9),
-    (3.2, 8.6),
-    (12.8, 9.2),
-    (8.3, 3.6),
-    (12.6, 4.1),
+const NOISE_BURST: [f32; 11] = [
+    0.0, -0.45, 0.78, -0.96, 0.64, -0.82, 1.0, -0.66, 0.48, -0.26, 0.0,
 ];
 
 /// Renders a live `16×16` procedural vector micro-instrument in [`Tone::Accent`], driven by
@@ -74,26 +66,37 @@ pub fn signal_glyph(t: &Tokens, kind: SignalGlyph, level: f32, active: bool) -> 
                 vec![Draw::stroke(Path::polyline(&pts), solid(ink), st)]
             }
             SignalGlyph::Amp => {
-                let stems = [(4.0_f32, 5.5_f32), (8.0, 8.5), (12.0, 11.0)];
-                let mut out = Vec::with_capacity(6);
-                for (x, max_h) in stems {
-                    out.push(Draw::stroke(
-                        Path::polyline(&[pt(x, 13.5), pt(x, 13.5 - max_h)]),
+                // Live fast-attack exponential decay amplitude envelope contour.
+                let y_base = 13.0_f32;
+                let peak_h = 0.6 + (y_base - 2.8 - 0.6) * v;
+                let decay_end = (-3.6_f32).exp();
+                let mut pts = Vec::with_capacity(33);
+                for i in 0..=32 {
+                    let u = i as f32 / 32.0;
+                    let env = if u <= 0.14 {
+                        ((u / 0.14) * FRAC_PI_2).sin()
+                    } else {
+                        let d = (u - 0.14) / 0.86;
+                        (((-3.6 * d).exp() - decay_end) / (1.0 - decay_end)).max(0.0)
+                    };
+                    pts.push(pt(1.6 + 12.8 * u, y_base - peak_h * env));
+                }
+                let mut area = Path::new();
+                area.move_to(pt(1.6, y_base));
+                for &p in &pts {
+                    area.line_to(p);
+                }
+                area.line_to(pt(14.4, y_base));
+                area.close();
+                vec![
+                    Draw::stroke(
+                        Path::polyline(&[pt(1.6, y_base), pt(14.4, y_base)]),
                         solid(ghost),
-                        st.clone(),
-                    ));
-                }
-                for (x, max_h) in stems {
-                    let h = max_h * v;
-                    if h > 0.05 {
-                        out.push(Draw::stroke(
-                            Path::polyline(&[pt(x, 13.5), pt(x, 13.5 - h)]),
-                            solid(ink),
-                            st.clone(),
-                        ));
-                    }
-                }
-                out
+                        stroke(1.0 * s, true),
+                    ),
+                    Draw::fill(area, solid(base.with_alpha(0.16 * base_a))),
+                    Draw::stroke(Path::polyline(&pts), solid(ink), st),
+                ]
             }
             SignalGlyph::Wave => {
                 let pts: Vec<Point> = (0..33)
@@ -123,20 +126,32 @@ pub fn signal_glyph(t: &Tokens, kind: SignalGlyph, level: f32, active: bool) -> 
                 vec![Draw::stroke(Path::polyline(&pts), solid(ink), st)]
             }
             SignalGlyph::Drive => {
-                let k = 0.7 + 6.5 * v;
+                // Saturating tanh transfer curve with 1:1 diagonal ghost and clip-ceiling ticks.
+                let k = 0.6 + 8.4 * v;
                 let denom = k.tanh().max(1e-5);
-                let pts: Vec<Point> = (0..25)
+                let pts: Vec<Point> = (0..=32)
                     .map(|i| {
-                        let u = 2.0 * (i as f32 / 24.0) - 1.0;
+                        let u = 2.0 * (i as f32 / 32.0) - 1.0;
                         let f = (k * u).tanh() / denom;
-                        pt(8.0 + 6.0 * u, 8.0 - 6.0 * f)
+                        pt(8.0 + 6.0 * u, 8.0 - 5.5 * f)
                     })
                     .collect();
+                let ghost_st = stroke(1.0 * s, true);
                 vec![
                     Draw::stroke(
-                        Path::polyline(&[pt(2.0, 14.0), pt(14.0, 2.0)]),
+                        Path::polyline(&[pt(2.0, 13.5), pt(14.0, 2.5)]),
                         solid(ghost),
-                        st.clone(),
+                        ghost_st.clone(),
+                    ),
+                    Draw::stroke(
+                        Path::polyline(&[pt(9.8, 2.5), pt(14.0, 2.5)]),
+                        solid(ghost),
+                        ghost_st.clone(),
+                    ),
+                    Draw::stroke(
+                        Path::polyline(&[pt(2.0, 13.5), pt(6.2, 13.5)]),
+                        solid(ghost),
+                        ghost_st,
                     ),
                     Draw::stroke(Path::polyline(&pts), solid(ink), st),
                 ]
@@ -191,17 +206,26 @@ pub fn signal_glyph(t: &Tokens, kind: SignalGlyph, level: f32, active: bool) -> 
                     Draw::stroke(Path::polyline(&pts), solid(ink), st),
                 ]
             }
-            SignalGlyph::NoiseAmp => DUST
-                .iter()
-                .enumerate()
-                .map(|(idx, &(dx, dy))| {
-                    let th = idx as f32 / 9.0;
-                    let local = ((v * 1.15 - th * 0.85) / 0.30).clamp(0.0, 1.0);
-                    let rad = (0.78 + 0.72 * local) * s;
-                    let a = (0.32 + 0.68 * local) * (if active { 1.0 } else { 0.78 }) * base_a;
-                    Draw::fill(disc(pt(dx, dy), rad), solid(base.with_alpha(a)))
-                })
-                .collect(),
+            SignalGlyph::NoiseAmp => {
+                // Symmetrical bipolar jagged audio noise-burst waveform centered on y = 8.0.
+                let amp = 0.35 + 5.05 * v;
+                let last = (NOISE_BURST.len() - 1) as f32;
+                let pts: Vec<Point> = NOISE_BURST
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &sample)| pt(1.4 + 13.2 * (i as f32 / last), 8.0 - sample * amp))
+                    .collect();
+                let mut burst_st = stroke(1.25 * s, true);
+                burst_st.join = Join::Round;
+                vec![
+                    Draw::stroke(
+                        Path::polyline(&[pt(1.4, 8.0), pt(14.6, 8.0)]),
+                        solid(ghost),
+                        stroke(0.95 * s, true),
+                    ),
+                    Draw::stroke(Path::polyline(&pts), solid(ink), burst_st),
+                ]
+            }
             SignalGlyph::Stereo => {
                 // True mono-to-stereo split: a single crisp centered ring at 0% (with a subtle
                 // mono focus core) that separates smoothly into twin L/R stereo rings as width rises.

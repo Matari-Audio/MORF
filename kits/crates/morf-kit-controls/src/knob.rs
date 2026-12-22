@@ -5,7 +5,7 @@
 use morf::Id;
 use morf::geometry::Point;
 use morf::prelude::{
-    A11y, Align, CanvasKey, Color, Cursor, Draw, El, IntoEl, Join, Len, MemoToken, Path, XS,
+    A11y, Align, CanvasKey, Color, Cursor, Draw, El, IntoEl, Join, Len, MemoToken, Path, Pin, XS,
     canvas_keyed, col, row,
 };
 use morf_kit::paint::{
@@ -16,6 +16,18 @@ use morf_kit::{
     BorderPolicy, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value,
     drive_travel, ink_text,
 };
+
+/// Floating hover/drag value pill placement for a [`Knob`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum KnobValuePill {
+    /// No floating value pill (default; zero change for existing callers).
+    #[default]
+    Off,
+    /// Floating pill pinned centered above the knob (`PinEdge::Top`).
+    Above,
+    /// Floating pill pinned centered below the knob (`PinEdge::Bottom`).
+    Below,
+}
 
 /// Centered procedural vector icon for hollow icon-ring dials ([`KnobStyle::hollow_ring`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -285,6 +297,8 @@ pub struct Knob<'t> {
     norm: f64,
     hover: f32,
     press: f32,
+    hovered: bool,
+    active: bool,
     focus: bool,
     a11y: bool,
     style: KnobStyle,
@@ -292,6 +306,7 @@ pub struct Knob<'t> {
     modulation: Option<ModSpan>,
     mod_reach: Option<ModReach>,
     glyph: Option<DialGlyph>,
+    value_pill: KnobValuePill,
     fill: bool,
 }
 
@@ -304,6 +319,7 @@ impl std::fmt::Debug for Knob<'_> {
             .field("polarity", &self.polarity)
             .field("modulation", &self.modulation)
             .field("glyph", &self.glyph)
+            .field("value_pill", &self.value_pill)
             .finish_non_exhaustive()
     }
 }
@@ -322,6 +338,8 @@ pub fn knob<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -
         memo: ui.memo_token(),
         hover: morf_kit::hover(ui, t, id),
         press: morf_kit::press(ui, t, id),
+        hovered: ui.hovered(id),
+        active: ui.active(id),
         focus: ui.focus_visible(id),
         a11y: ui.accessibility(),
         id,
@@ -331,6 +349,7 @@ pub fn knob<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -
         modulation: None,
         mod_reach: None,
         glyph: None,
+        value_pill: KnobValuePill::Off,
         fill: false,
     }
 }
@@ -378,6 +397,18 @@ impl Knob<'_> {
     pub fn glyph(mut self, g: DialGlyph) -> Self {
         self.glyph = Some(g);
         self
+    }
+    /// Configures an optional floating hover/drag value pill pinned above or below the knob
+    /// without inflating its resting layout bounds.
+    #[must_use]
+    pub fn value_pill(mut self, pill: KnobValuePill) -> Self {
+        self.value_pill = pill;
+        self
+    }
+    /// Convenience builder for [`KnobValuePill::Above`].
+    #[must_use]
+    pub fn hover_value_pill(self) -> Self {
+        self.value_pill(KnobValuePill::Above)
     }
     /// The face fills the box its parent gives it, captions included, instead of the knob size.
     #[must_use]
@@ -1182,6 +1213,36 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
     })
 }
 
+fn build_value_pill(t: &Tokens, id: Id, placement: KnobValuePill, text: String) -> Option<El> {
+    let pin = match placement {
+        KnobValuePill::Off => return None,
+        KnobValuePill::Above => Pin::to(id).above().align_center().gap(t.space.xs),
+        KnobValuePill::Below => Pin::to(id).below().align_center().gap(t.space.xs),
+    };
+    let mut surf = plane::surface(
+        t,
+        Role::Floating,
+        Role::Canvas,
+        Emphasis::Tonal,
+        State::NONE,
+        0.0,
+        0.0,
+    );
+    surf.radius = t.radius.control;
+    surf.edge = Some((t.tone(Tone::Hairline), t.stroke.hairline));
+    let label = ink_text(t, text, Type::Caption, Face::Mono, t.tone(Tone::Ink))
+        .lines(1)
+        .pass_through();
+    let pill = row([label])
+        .center()
+        .pad((t.space.s, t.space.xxs.max(2.0)))
+        .plane(morf_kit::PlaneRole::Overlay)
+        .id(Id::of(&format!("{}::value_pill", id.as_str())))
+        .pass_through()
+        .pin(pin);
+    Some(plane::apply(pill, &surf))
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal memo builder")]
 fn build_knob(
     t: &Tokens,
@@ -1192,6 +1253,7 @@ fn build_knob(
     id: Id,
     captions: Option<(std::borrow::Cow<'static, str>, String)>,
     caption_surf: Option<plane::Surface>,
+    value_pill: Option<(KnobValuePill, String)>,
     a11y: Option<(std::borrow::Cow<'static, str>, String)>,
 ) -> El {
     let face = face(t, args, pal, fkey);
@@ -1224,7 +1286,13 @@ fn build_knob(
         Some((label, text)) => el.a11y(A11y::new(label, "slider").value(text)),
         None => el,
     };
-    el.cursor(Cursor::NsResize).focusable().id(id)
+    let mut el = el.cursor(Cursor::NsResize).focusable().id(id);
+    if let Some((placement, text)) = value_pill
+        && let Some(pill) = build_value_pill(t, id, placement, text)
+    {
+        el.children.push(pill);
+    }
+    el
 }
 
 impl IntoEl for Knob<'_> {
@@ -1246,6 +1314,14 @@ impl IntoEl for Knob<'_> {
         let pal = resolve_face(t, &args);
         let fkey = face_key(t, &args, &pal);
         let captions = self.style.captions.then(|| (self.v.label(), self.v.text()));
+        let show_pill = self.value_pill != KnobValuePill::Off
+            && (self.hover > 0.0 || self.press > 0.0 || self.hovered || self.active);
+        let pill = show_pill.then(|| {
+            let text = captions
+                .as_ref()
+                .map_or_else(|| self.v.text(), |(_, s)| s.clone());
+            (self.value_pill, text)
+        });
         let caption_surf =
             (captions.is_some() && t.chrome.border_policy() != BorderPolicy::Hairline).then(|| {
                 let mut cs = plane::surface(
@@ -1261,8 +1337,18 @@ impl IntoEl for Knob<'_> {
                 cs.radius = t.radius.control;
                 cs
             });
-        if self.a11y {
-            let a11y = Some((self.v.label(), self.v.text()));
+        if self.a11y || show_pill {
+            let a11y = self.a11y.then(|| {
+                let label = captions
+                    .as_ref()
+                    .map_or_else(|| self.v.label(), |(l, _)| l.clone());
+                let text = captions
+                    .as_ref()
+                    .map(|(_, s)| s.clone())
+                    .or_else(|| pill.as_ref().map(|(_, s)| s.clone()))
+                    .unwrap_or_else(|| self.v.text());
+                (label, text)
+            });
             return build_knob(
                 t,
                 &args,
@@ -1272,6 +1358,7 @@ impl IntoEl for Knob<'_> {
                 self.id,
                 captions,
                 caption_surf,
+                pill,
                 a11y,
             );
         }
@@ -1304,7 +1391,18 @@ impl IntoEl for Knob<'_> {
         };
         let (fill, id) = (self.fill, self.id);
         self.memo.memo(slot, k.finish(), move || {
-            build_knob(t, &args, &pal, fill, fkey, id, captions, caption_surf, None)
+            build_knob(
+                t,
+                &args,
+                &pal,
+                fill,
+                fkey,
+                id,
+                captions,
+                caption_surf,
+                None,
+                None,
+            )
         })
     }
 }
