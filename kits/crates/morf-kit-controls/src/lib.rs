@@ -29,7 +29,8 @@ pub use morf_kit::{Dial, DialStyle, dial};
 pub use morf_kit::{ModReach, ModSpan, Polarity, Tokens, Tone, Value};
 pub use signal_glyph::{SignalGlyph, mod_iris, signal_glyph, signal_trace};
 pub use slider::{
-    DragValue, Fader, FaderMeter, FaderStyle, PanWedges, Slider, SliderFace, SliderStyle, Wedge,
-    drag_value, fader, fader_meter, pan_wedges, slider, slider_face, vslider, wedge,
+    DragValue, Fader, FaderMeter, FaderStyle, PanBar, PanWedges, SendBar, Slider, SliderFace,
+    SliderStyle, Wedge, drag_value, fader, fader_meter, pan_bar, pan_wedges, send_bar, slider,
+    slider_face, vslider, wedge,
 };
 pub use value_control::{ControlFace, ControlSize, Modulation, ValueControl, stepper, value};

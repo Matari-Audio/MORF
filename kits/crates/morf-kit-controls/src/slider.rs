@@ -1353,6 +1353,11 @@ pub struct FaderMeter<'t> {
     hover: f32,
     focus: bool,
     peaks: [f32; 2],
+    peak_hold: [f32; 2],
+    clip: [bool; 2],
+    mono: bool,
+    cap_flush: bool,
+    show_border: bool,
     zero_at: f32,
     ticks: Vec<f32>,
 }
@@ -1376,6 +1381,11 @@ pub fn fader_meter<'t>(
         id,
         norm,
         peaks: [peaks[0].clamp(0.0, 1.0), peaks[1].clamp(0.0, 1.0)],
+        peak_hold: [0.0, 0.0],
+        clip: [false, false],
+        mono: false,
+        cap_flush: false,
+        show_border: true,
         // Default -60..+12 dB mapping: 0 dB sits at 60/72 ≈ 0.833, ticks at -48, -24, -12 dB.
         zero_at: 60.0 / 72.0,
         ticks: vec![12.0 / 72.0, 36.0 / 72.0, 48.0 / 72.0],
@@ -1383,6 +1393,36 @@ pub fn fader_meter<'t>(
 }
 
 impl FaderMeter<'_> {
+    /// Renders a single full-width bar for mono channels (reads `peaks[0]`).
+    #[must_use]
+    pub fn mono(mut self, mono: bool) -> Self {
+        self.mono = mono;
+        self
+    }
+    /// Keeps the fader cap and its dark backing strictly inside the meter bars/well width.
+    #[must_use]
+    pub fn cap_flush(mut self, flush: bool) -> Self {
+        self.cap_flush = flush;
+        self
+    }
+    /// Controls whether the outer hairline border around the well is drawn.
+    #[must_use]
+    pub fn border(mut self, show: bool) -> Self {
+        self.show_border = show;
+        self
+    }
+    /// Optional peak-hold marker positions (`0..=1` per channel).
+    #[must_use]
+    pub fn peak_hold(mut self, hold: [f32; 2]) -> Self {
+        self.peak_hold = [hold[0].clamp(0.0, 1.0), hold[1].clamp(0.0, 1.0)];
+        self
+    }
+    /// Optional clip indicator flags per channel.
+    #[must_use]
+    pub fn clip(mut self, clip: [bool; 2]) -> Self {
+        self.clip = clip;
+        self
+    }
     /// Sets the normalised position (`0..=1`, bottom to top) of the `0 dB` unity line & clip knee.
     #[must_use]
     pub fn zero_at(mut self, norm: f32) -> Self {
@@ -1410,6 +1450,11 @@ impl IntoEl for FaderMeter<'_> {
         let t = self.t;
         let norm = (self.norm as f32).clamp(0.0, 1.0);
         let peaks = self.peaks;
+        let peak_hold = self.peak_hold;
+        let clip = self.clip;
+        let mono = self.mono;
+        let cap_flush = self.cap_flush;
+        let show_border = self.show_border;
         let zero_at = self.zero_at;
         let ticks = self.ticks;
         let well_c = t.tone(Tone::Well);
@@ -1424,6 +1469,13 @@ impl IntoEl for FaderMeter<'_> {
             .f32(self.hover)
             .f32(peaks[0])
             .f32(peaks[1])
+            .f32(peak_hold[0])
+            .f32(peak_hold[1])
+            .bool(clip[0])
+            .bool(clip[1])
+            .bool(mono)
+            .bool(cap_flush)
+            .bool(show_border)
             .f32(zero_at)
             .color(well_c)
             .color(ink_c)
@@ -1441,14 +1493,22 @@ impl IntoEl for FaderMeter<'_> {
         let build = move |id: Id, said: Option<(Cow<'static, str>, String)>| {
             let el = canvas_keyed(ckey, move |b| {
                 let (x, y, w, h) = (b.x, b.y, b.w, b.h);
-                let pad = 2.0_f32;
+                let pad = if cap_flush && !show_border {
+                    1.0_f32
+                } else {
+                    2.0_f32
+                };
                 let gap = 1.5_f32;
                 let inner_h = (h - pad * 2.0).max(1.0);
                 let y_at = |u: f32| y + pad + inner_h * (1.0 - u.clamp(0.0, 1.0));
-                let inner_w = (w - pad * 2.0 - gap).max(2.0);
-                let bar_w = inner_w * 0.5;
+                let full_inner_w = (w - pad * 2.0).max(2.0);
+                let (bar_w, rx0) = if mono {
+                    (full_inner_w, x + pad)
+                } else {
+                    let bw = ((full_inner_w - gap) * 0.5).max(1.0);
+                    (bw, x + pad + bw + gap)
+                };
                 let lx0 = x + pad;
-                let rx0 = lx0 + bar_w + gap;
 
                 // Fixed top-to-bottom calibrated dB gradient anchored to full meter height:
                 // +dB clip red -> 0 dB amber -> -12 dB lime -> -24..-60 dB studio green.
@@ -1471,10 +1531,18 @@ impl IntoEl for FaderMeter<'_> {
 
                 let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
 
-                // Dual L/R full-height gradient bars veiled above each channel's live peak so the
+                // Full-height gradient bar(s) veiled above each channel's live peak so the
                 // calibrated dB zones remain legible even when silent.
                 let veil = well_c.with_alpha(0.78);
-                for (bx, pk) in [(lx0, peaks[0]), (rx0, peaks[1])] {
+                let channels: &[(f32, f32, f32, bool)] = if mono {
+                    &[(lx0, peaks[0], peak_hold[0], clip[0])]
+                } else {
+                    &[
+                        (lx0, peaks[0], peak_hold[0], clip[0]),
+                        (rx0, peaks[1], peak_hold[1], clip[1]),
+                    ]
+                };
+                for &(bx, pk, hold, clipped) in channels {
                     out.push(Draw::fill(
                         fill_rect(bx, y + pad, bar_w, inner_h),
                         grad.clone(),
@@ -1487,6 +1555,19 @@ impl IntoEl for FaderMeter<'_> {
                             solid(veil),
                         ));
                     }
+                    if hold > 0.01 {
+                        let hy = y_at(hold);
+                        out.push(Draw::fill(
+                            fill_rect(bx, (hy - 0.5).max(y + pad), bar_w, 1.0),
+                            solid(ink_c.with_alpha(0.82)),
+                        ));
+                    }
+                    if clipped {
+                        out.push(Draw::fill(
+                            fill_rect(bx, y + pad, bar_w, 2.0_f32.min(inner_h)),
+                            solid(Color::oklch(0.66, 0.22, 24.0)),
+                        ));
+                    }
                 }
 
                 // Subtle fader-level sheen below handle so fader level reads on silent channels.
@@ -1494,7 +1575,7 @@ impl IntoEl for FaderMeter<'_> {
                 let sheen_h = ((y + h - pad) - fy).max(0.0);
                 if sheen_h > 0.5 {
                     out.push(Draw::fill(
-                        fill_rect(x + pad, fy, (w - pad * 2.0).max(1.0), sheen_h),
+                        fill_rect(x + pad, fy, full_inner_w, sheen_h),
                         solid(ink_c.with_alpha(0.06)),
                     ));
                 }
@@ -1503,43 +1584,47 @@ impl IntoEl for FaderMeter<'_> {
                 for &tk in &ticks {
                     let ty = y_at(tk);
                     out.push(Draw::fill(
-                        fill_rect(x + pad, ty - 0.5, (w - pad * 2.0).max(1.0), 1.0),
+                        fill_rect(x + pad, ty - 0.5, full_inner_w, 1.0),
                         solid(ink_c.with_alpha(0.16)),
                     ));
                 }
                 let zy = y_at(zero_at);
                 out.push(Draw::fill(
-                    fill_rect(x + pad, zy - 0.5, (w - pad * 2.0).max(1.0), 1.0),
+                    fill_rect(x + pad, zy - 0.5, full_inner_w, 1.0),
                     solid(ink_c.with_alpha(0.36)),
                 ));
 
                 // Outer well hairline border.
-                out.push(Draw::stroke(
-                    fill_rect(x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0)),
-                    solid(border_c),
-                    stroke(hair, false),
-                ));
+                if show_border {
+                    out.push(Draw::stroke(
+                        fill_rect(x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0)),
+                        solid(border_c),
+                        stroke(hair, false),
+                    ));
+                }
 
                 // Crisp white horizontal fader cap riding over the meter.
-                let cap_half = 2.5_f32;
+                let cap_half = if cap_flush { 1.5_f32 } else { 2.5_f32 };
                 let cy = fy.clamp(y + pad + cap_half + 1.0, y + h - pad - cap_half - 1.0);
+                let (halo_x, halo_w, cap_x, cap_w) = if cap_flush {
+                    (x + pad, full_inner_w, x + pad, full_inner_w)
+                } else {
+                    (x + 0.5, (w - 1.0).max(1.0), x + 1.0, (w - 2.0).max(1.0))
+                };
                 out.push(Draw::fill(
-                    fill_rect(
-                        x + 0.5,
-                        cy - cap_half - 1.0,
-                        (w - 1.0).max(1.0),
-                        cap_half * 2.0 + 2.0,
-                    ),
+                    fill_rect(halo_x, cy - cap_half - 1.0, halo_w, cap_half * 2.0 + 2.0),
                     solid(well_c.with_alpha(0.85)),
                 ));
                 out.push(Draw::fill(
-                    fill_rect(x + 1.0, cy - cap_half, (w - 2.0).max(1.0), cap_half * 2.0),
+                    fill_rect(cap_x, cy - cap_half, cap_w, cap_half * 2.0),
                     solid(cap_c),
                 ));
-                out.push(Draw::fill(
-                    fill_rect(x + 2.0, cy - 0.5, (w - 4.0).max(1.0), 1.0),
-                    solid(well_c.with_alpha(0.28)),
-                ));
+                if !cap_flush {
+                    out.push(Draw::fill(
+                        fill_rect(x + 2.0, cy - 0.5, (w - 4.0).max(1.0), 1.0),
+                        solid(well_c.with_alpha(0.28)),
+                    ));
+                }
                 if let Some(fc) = focus_c {
                     let half = fw * 0.5;
                     out.push(Draw::stroke(
@@ -1565,6 +1650,208 @@ impl IntoEl for FaderMeter<'_> {
             .u64(slot)
             .u64(ckey)
             .f32(w_default)
+            .finish();
+        let id = self.id;
+        self.memo.memo(slot, mkey, move || build(id, None))
+    }
+}
+
+// ---------------------------------------------------------------- pan_bar --
+
+/// Compact flat square horizontal bipolar pan bar (`0.5` = centre).
+#[derive(Debug, Clone)]
+pub struct PanBar<'t> {
+    t: &'t Tokens,
+    memo: MemoToken,
+    id: Id,
+    said: Option<(Cow<'static, str>, String)>,
+    norm: f64,
+    hover: f32,
+    focus: bool,
+}
+
+/// Builds a compact square horizontal pan bar bound to `v` (`0.5` = centre).
+pub fn pan_bar<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> PanBar<'t> {
+    let norm = drive(ui, v, Axis::Horizontal, true);
+    let id = v.hit_id();
+    PanBar {
+        t,
+        memo: ui.memo_token(),
+        hover: morf_kit::hover(ui, t, id),
+        focus: ui.focus_visible(id),
+        said: said(ui, v),
+        id,
+        norm,
+    }
+}
+
+impl PanBar<'_> {
+    #[must_use]
+    pub fn norm(&self) -> f64 {
+        self.norm
+    }
+    #[must_use]
+    pub fn el(self) -> El {
+        self.into_el()
+    }
+}
+
+impl IntoEl for PanBar<'_> {
+    fn into_el(self) -> El {
+        let t = self.t;
+        let norm = (self.norm as f32).clamp(0.0, 1.0);
+        let well_c = t.tone(Tone::Well);
+        let fill_c = t.tone(Tone::Ink).with_alpha(0.22 + self.hover * 0.14);
+        let tick_c = t.tone(Tone::Ink).with_alpha(0.88 + self.hover * 0.12);
+        let focus_c = self.focus.then(|| t.tone(t.chrome.focus_ring));
+        let fw = t.chrome.focus_width;
+        let ckey = CanvasKey::new(0x7061_6e62)
+            .f32(norm)
+            .f32(self.hover)
+            .color(well_c)
+            .color(fill_c)
+            .color(tick_c)
+            .opt_color(focus_c)
+            .f32(fw)
+            .finish();
+        let h_default = (t.size.control * 0.34).max(6.0);
+        let build = move |id: Id, said: Option<(Cow<'static, str>, String)>| {
+            let el = canvas_keyed(ckey, move |b| {
+                let (x, y, w, h) = (b.x, b.y, b.w, b.h);
+                let mid = x + w * 0.5;
+                let px = x + w * norm;
+                let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
+                if (norm - 0.5).abs() > 0.005 {
+                    let x0 = mid.min(px);
+                    let sw = (px - mid).abs();
+                    out.push(Draw::fill(
+                        fill_rect(x0, y + 1.0, sw, (h - 2.0).max(1.0)),
+                        solid(fill_c),
+                    ));
+                }
+                let tx = (px - 0.75).clamp(x, (x + w - 1.5).max(x));
+                out.push(Draw::fill(fill_rect(tx, y, 1.5, h), solid(tick_c)));
+                if let Some(fc) = focus_c {
+                    let half = fw * 0.5;
+                    out.push(Draw::stroke(
+                        fill_rect(x + half, y + half, (w - fw).max(0.0), (h - fw).max(0.0)),
+                        solid(fc),
+                        stroke(fw, false),
+                    ));
+                }
+                out
+            })
+            .w(Len::Fill)
+            .h(h_default);
+            said_as(el, said, "slider")
+                .cursor(Cursor::EwResize)
+                .focusable()
+                .id(id)
+        };
+        if self.said.is_some() {
+            return build(self.id, self.said);
+        }
+        let slot = CanvasKey::new(0x4d50_6162).of(&self.id).finish();
+        let mkey = CanvasKey::new(0x4d50_6162)
+            .u64(slot)
+            .u64(ckey)
+            .f32(h_default)
+            .finish();
+        let id = self.id;
+        self.memo.memo(slot, mkey, move || build(id, None))
+    }
+}
+
+// --------------------------------------------------------------- send_bar --
+
+/// Compact flat square horizontal fill bar for inline strip send levels.
+#[derive(Debug, Clone)]
+pub struct SendBar<'t> {
+    t: &'t Tokens,
+    memo: MemoToken,
+    id: Id,
+    said: Option<(Cow<'static, str>, String)>,
+    norm: f64,
+    hover: f32,
+    focus: bool,
+}
+
+/// Builds a compact square horizontal fill bar bound to `v` (`0..=1`).
+pub fn send_bar<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> SendBar<'t> {
+    let norm = drive(ui, v, Axis::Horizontal, true);
+    let id = v.hit_id();
+    SendBar {
+        t,
+        memo: ui.memo_token(),
+        hover: morf_kit::hover(ui, t, id),
+        focus: ui.focus_visible(id),
+        said: said(ui, v),
+        id,
+        norm,
+    }
+}
+
+impl SendBar<'_> {
+    #[must_use]
+    pub fn norm(&self) -> f64 {
+        self.norm
+    }
+    #[must_use]
+    pub fn el(self) -> El {
+        self.into_el()
+    }
+}
+
+impl IntoEl for SendBar<'_> {
+    fn into_el(self) -> El {
+        let t = self.t;
+        let norm = (self.norm as f32).clamp(0.0, 1.0);
+        let well_c = t.tone(Tone::Well);
+        let fill_c = t.tone(Tone::Ink).with_alpha(0.14 + self.hover * 0.12);
+        let focus_c = self.focus.then(|| t.tone(t.chrome.focus_ring));
+        let fw = t.chrome.focus_width;
+        let ckey = CanvasKey::new(0x7365_6e64)
+            .f32(norm)
+            .f32(self.hover)
+            .color(well_c)
+            .color(fill_c)
+            .opt_color(focus_c)
+            .f32(fw)
+            .finish();
+        let h_default = (t.size.control * 0.55).max(11.0);
+        let build = move |id: Id, said: Option<(Cow<'static, str>, String)>| {
+            let el = canvas_keyed(ckey, move |b| {
+                let (x, y, w, h) = (b.x, b.y, b.w, b.h);
+                let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
+                let fw_px = (w * norm).max(0.0);
+                if fw_px > 0.5 {
+                    out.push(Draw::fill(fill_rect(x, y, fw_px, h), solid(fill_c)));
+                }
+                if let Some(fc) = focus_c {
+                    let half = fw * 0.5;
+                    out.push(Draw::stroke(
+                        fill_rect(x + half, y + half, (w - fw).max(0.0), (h - fw).max(0.0)),
+                        solid(fc),
+                        stroke(fw, false),
+                    ));
+                }
+                out
+            })
+            .w(Len::Fill)
+            .h(h_default);
+            said_as(el, said, "slider")
+                .cursor(Cursor::EwResize)
+                .focusable()
+                .id(id)
+        };
+        if self.said.is_some() {
+            return build(self.id, self.said);
+        }
+        let slot = CanvasKey::new(0x4d53_656e).of(&self.id).finish();
+        let mkey = CanvasKey::new(0x4d53_656e)
+            .u64(slot)
+            .u64(ckey)
+            .f32(h_default)
             .finish();
         let id = self.id;
         self.memo.memo(slot, mkey, move || build(id, None))
