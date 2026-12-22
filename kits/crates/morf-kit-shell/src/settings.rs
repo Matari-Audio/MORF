@@ -6,7 +6,9 @@ use std::fmt;
 
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, Id, Key, Len, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, Value, activated, container, ink_text, panel};
+use morf_kit::{
+    Face, RadiusRole, Tokens, Tone, Type, Value, activated, container, ink_text, panel,
+};
 use morf_kit_controls::{Variant, button, toggle};
 
 use crate::{consume_escape, escape_consumed, escape_pressed, shell_row};
@@ -120,6 +122,9 @@ pub struct SettingsSpec<'a> {
     pub version: Option<&'a str>,
     pub width: Option<f32>,
     pub layout: SettingsLayout,
+    /// When `true` in [`SettingsLayout::Sidebar`], welds the active sidebar tab flush onto the
+    /// right content surface (`0 px` right-side radii, matching surface tone, zero seam gap).
+    pub welded_sidebar: bool,
     pub show_common_tab: bool,
     pub common_tab_label: &'a str,
     pub custom_tabs: Vec<SettingsTab>,
@@ -136,11 +141,19 @@ impl<'a> SettingsSpec<'a> {
             version: None,
             width: None,
             layout: SettingsLayout::Sidebar,
+            welded_sidebar: false,
             show_common_tab: true,
             common_tab_label: "General",
             custom_tabs: Vec::new(),
             footer: Vec::new(),
         }
+    }
+
+    /// Welds the active sidebar tab flush onto the right content surface in [`SettingsLayout::Sidebar`].
+    #[must_use]
+    pub fn welded_sidebar(mut self, welded: bool) -> Self {
+        self.welded_sidebar = welded;
+        self
     }
 
     /// Displays a subtle version label in the panel header (prefixed with `v` unless already prefixed).
@@ -183,6 +196,19 @@ fn header_row(t: &Tokens, id: &str, heading: &str, version: Option<&str>, close_
     row(items).gap(t.space.s).align(Align::Center)
 }
 
+fn utility_row(t: &Tokens, id: &str, version: Option<&str>, close_btn: El) -> El {
+    let mut items = vec![spacer()];
+    if let Some(ver) = version.and_then(format_version_tag) {
+        items.push(
+            ink_text(t, ver, Type::Caption, Face::Mono, t.tone(Tone::Dim))
+                .lines(1)
+                .id(format!("{id}.version")),
+        );
+    }
+    items.push(close_btn);
+    row(items).gap(t.space.s).align(Align::Center)
+}
+
 /// Configuration for [`settings_panel_lazy`].
 #[derive(Debug)]
 pub struct LazySettingsSpec<'a> {
@@ -193,6 +219,9 @@ pub struct LazySettingsSpec<'a> {
     /// Optional explicit panel width in logical pixels (defaults to `560 px` for `Sidebar`, `420 px` for `Tabs`).
     pub width: Option<f32>,
     pub layout: SettingsLayout,
+    /// When `true` in [`SettingsLayout::Sidebar`], welds the active sidebar tab flush onto the
+    /// right content surface (`0 px` right-side radii, matching surface tone, zero seam gap).
+    pub welded_sidebar: bool,
     pub show_common_tab: bool,
     pub common_tab_label: &'a str,
     pub custom_tabs: Vec<LazySettingsTab<'a>>,
@@ -209,11 +238,19 @@ impl<'a> LazySettingsSpec<'a> {
             version: None,
             width: None,
             layout: SettingsLayout::Sidebar,
+            welded_sidebar: false,
             show_common_tab: true,
             common_tab_label: "General",
             custom_tabs: Vec::new(),
             footer: Vec::new(),
         }
+    }
+
+    /// Welds the active sidebar tab flush onto the right content surface in [`SettingsLayout::Sidebar`].
+    #[must_use]
+    pub const fn welded_sidebar(mut self, welded: bool) -> Self {
+        self.welded_sidebar = welded;
+        self
     }
 
     /// Displays a subtle muted version tag beside the Settings header title.
@@ -567,6 +604,7 @@ pub fn settings_panel(
             version: spec.version,
             width: spec.width,
             layout: spec.layout,
+            welded_sidebar: spec.welded_sidebar,
             show_common_tab: spec.show_common_tab,
             common_tab_label: spec.common_tab_label,
             custom_tabs,
@@ -642,21 +680,29 @@ pub fn settings_panel_lazy(
         }
     }
 
+    let is_welded_sidebar = matches!(spec.layout, SettingsLayout::Sidebar) && spec.welded_sidebar;
+    let weld_r = t.radius_for(RadiusRole::Control);
     let nav_els: Vec<El> = tab_headers
         .iter()
         .enumerate()
         .map(|(idx, (tid, label))| {
             let active = idx == state.active_tab;
-            button(ui, t, tid, label)
+            let mut el = button(ui, t, tid, label)
                 .label(label)
-                .variant(if active {
+                .variant(if active && !is_welded_sidebar {
                     Variant::Soft
                 } else {
                     Variant::Ghost
                 })
-                .tone(if active { Tone::Accent } else { Tone::Ink })
+                .tone(Tone::Ink)
                 .role("tab")
-                .el()
+                .el();
+            if is_welded_sidebar && active {
+                el = el
+                    .fill(t.tone(Tone::Surface))
+                    .radii(weld_r, 0.0, 0.0, weld_r);
+            }
+            el
         })
         .collect();
 
@@ -700,13 +746,19 @@ pub fn settings_panel_lazy(
     let mut pane_items: Vec<El> = Vec::new();
     match spec.layout {
         SettingsLayout::Sidebar => {
-            pane_items.push(header_row(
-                t,
-                spec.id,
-                &active_label,
-                spec.version,
-                close_btn,
-            ));
+            // Avoid repeating the highlighted sidebar tab title as a duplicate giant header.
+            // Keep the full heading only when a single tab is present.
+            if tab_count > 1 {
+                pane_items.push(utility_row(t, spec.id, spec.version, close_btn));
+            } else {
+                pane_items.push(header_row(
+                    t,
+                    spec.id,
+                    &active_label,
+                    spec.version,
+                    close_btn,
+                ));
+            }
             pane_items.push(scroll_body);
             if !spec.footer.is_empty() {
                 pane_items.push(row(spec.footer).gap(t.space.s).align(Align::Center));
@@ -716,17 +768,26 @@ pub fn settings_panel_lazy(
                 .align(Align::Stretch)
                 .w(t.text.body * 11.0)
                 .fixed();
-            let content = col(pane_items)
+            let mut content = col(pane_items)
                 .gap(t.space.s)
                 .align(Align::Stretch)
                 .min_w(0.0)
                 .min_h(0.0)
-                .grow(1.0);
+                .grow(1.0)
+                .id(format!("{}.content", spec.id));
+            if is_welded_sidebar {
+                let tl = if state.active_tab == 0 { 0.0 } else { weld_r };
+                content = content
+                    .fill(t.tone(Tone::Surface))
+                    .pad(t.space.m)
+                    .radii(tl, weld_r, weld_r, weld_r);
+            }
+            let seam_gap = if is_welded_sidebar { 0.0 } else { t.space.m };
             let el = panel(
                 t,
                 Tone::Overlay,
                 [row([sidebar, content])
-                    .gap(t.space.m)
+                    .gap(seam_gap)
                     .align(Align::Stretch)
                     .min_h(0.0)
                     .grow(1.0)],
@@ -1212,6 +1273,84 @@ mod tests {
         assert!(
             !state.common.diagnostics_opt_in,
             "second rapid click on Anonymous diagnostics must flip back to false"
+        );
+    }
+
+    #[test]
+    fn sidebar_omits_duplicate_title_with_multiple_tabs_and_welds_flush() {
+        let tokens = Tokens::studio();
+
+        // Multi-tab Sidebar: active tab title appears only in sidebar nav (no duplicate header).
+        let mut state = SettingsState::default();
+        let mut ui = Ui::default();
+        ui.set_accessibility(true);
+        let mut spec = SettingsSpec::new("sp").version("2.1.0");
+        spec.custom_tabs
+            .push(SettingsTab::new("audio", "Audio", col([])));
+        let out = settings_panel(&mut ui, &tokens, &mut state, spec);
+        let mut texts = Vec::new();
+        collect_texts(&out.el, &mut texts);
+        assert_eq!(
+            texts.iter().filter(|s| s.as_str() == "General").count(),
+            1,
+            "multi-tab Sidebar must not repeat active tab title as a duplicate header: {texts:?}"
+        );
+        assert!(texts.iter().any(|s| s == "v2.1.0"));
+        assert!(texts.iter().any(|s| s == "Close"));
+
+        // Single-tab Sidebar: keeps the heading title.
+        let mut single_ui = Ui::default();
+        single_ui.set_accessibility(true);
+        let mut single_state = SettingsState::default();
+        let single_out = settings_panel(
+            &mut single_ui,
+            &tokens,
+            &mut single_state,
+            SettingsSpec::new("sp1").version("2.1.0"),
+        );
+        let mut single_texts = Vec::new();
+        collect_texts(&single_out.el, &mut single_texts);
+        assert_eq!(
+            single_texts
+                .iter()
+                .filter(|s| s.as_str() == "General")
+                .count(),
+            2,
+            "single-tab Sidebar must keep both its nav item and heading title: {single_texts:?}"
+        );
+
+        // Welded Sidebar: active tab welds flush to content pane with zero right-side radii.
+        let mut bench = Bench::new((720.0, 480.0));
+        bench.ui.set_accessibility(true);
+        let mut welded_state = SettingsState::default();
+        let mut welded_root: Option<El> = None;
+        bench.frame(Input::default(), &mut |ui| {
+            let mut spec = SettingsSpec::new("ws").welded_sidebar(true);
+            spec.custom_tabs
+                .push(SettingsTab::new("audio", "Audio", col([])));
+            let out = settings_panel(ui, &tokens, &mut welded_state, spec);
+            welded_root = Some(out.el.clone());
+            out.el
+        });
+        let tab_r = bench.rect("ws.tab.common");
+        let content_r = bench.rect("ws.content");
+        assert!(
+            ((tab_r.x + tab_r.w) - content_r.x).abs() < 0.5,
+            "welded active tab must sit flush against content pane: {tab_r:?} vs {content_r:?}"
+        );
+        let root = welded_root.expect("welded root");
+        let active_tab_el = find_row_containing_id(&root, morf::Id::of("ws.tab.common"))
+            .and_then(|parent| {
+                parent
+                    .children
+                    .iter()
+                    .find(|c| c.id == Some(morf::Id::of("ws.tab.common")))
+            })
+            .expect("ws.tab.common element");
+        let r = tokens.radius_for(RadiusRole::Control);
+        assert_eq!(
+            active_tab_el.style.radius,
+            Some(morf::dsl::Radius::Corners([r, 0.0, 0.0, r]))
         );
     }
 }

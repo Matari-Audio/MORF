@@ -9,6 +9,7 @@ mod keyframe_filmstrip;
 mod response_plot;
 pub mod scope_pipeline;
 pub mod signal_plot;
+pub mod studio_fonts;
 pub use keyframe_filmstrip::{
     FilmstripAction, FilmstripOutput, KEYFRAME_FILMSTRIP_H, KeyframeThumb, SINGLE_KEYFRAME_HINT,
     filmstrip_card_rect, filmstrip_card_rect_warped, keyframe_filmstrip, keyframe_filmstrip_warped,

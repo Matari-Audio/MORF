@@ -375,6 +375,17 @@ pub struct ToggleStyle {
 }
 
 impl ToggleStyle {
+    /// Calm neutral high-contrast selected fill, reserving Accent for primary actions and signals.
+    #[must_use]
+    pub const fn neutral() -> Self {
+        Self {
+            on_fill: Some(Tone::Raised),
+            on_ink: Tone::Ink,
+            off_fill: Tone::Field,
+            off_ink: Tone::Dim,
+            outline: Tone::Hairline,
+        }
+    }
     /// Fills with `tone` when on.
     #[must_use]
     pub const fn latch(tone: Tone) -> Self {
@@ -460,6 +471,20 @@ impl Toggle<'_> {
     }
 }
 
+/// Shared calm neutral high-contrast selected surface (Spectrum 2 attention hierarchy).
+/// Steps away from `Tone::Raised` toward `Tone::Ink` so selection reads crisply on both dark and
+/// light themes without competing with `Tone::Accent`.
+fn neutral_selected_surface(t: &Tokens, surf: &mut plane::Surface, hover: f32) -> Color {
+    let base = t.tone(Tone::Raised).mix(t.tone(Tone::Ink), 0.14);
+    let fill = base.mix(t.tone(Tone::Ink), hover * 0.06);
+    surf.fill = Some(fill);
+    surf.ramp = None;
+    surf.edge = None;
+    let ink = plane::readable(t.tone(Tone::Ink), &[fill], plane::AA_TEXT);
+    surf.ink = ink;
+    ink
+}
+
 impl IntoEl for Toggle<'_> {
     fn into_el(self) -> El {
         let (t, s) = (self.t, self.style);
@@ -476,6 +501,9 @@ impl IntoEl for Toggle<'_> {
             0.0,
             filled.then_some(s.on_fill).flatten(),
         );
+        if filled && s.on_fill == Some(Tone::Raised) {
+            neutral_selected_surface(t, &mut surf, self.hover);
+        }
         if !filled && s.off_fill != Tone::Field {
             surf.fill = Some(t.tone(s.off_fill).mix(surf.ink, self.hover * 0.08));
         }
@@ -561,6 +589,7 @@ pub struct Segmented<'t, 'a> {
     changed: bool,
     idle: (Tone, Tone),
     tabs: bool,
+    neutral: bool,
     fill: bool,
     marks: Vec<bool>,
 }
@@ -613,6 +642,7 @@ pub fn segmented<'t, 'a>(
         changed: *selected != before,
         idle: (Tone::Field, Tone::Dim),
         tabs: false,
+        neutral: false,
         fill: false,
         marks: Vec::new(),
     }
@@ -628,6 +658,13 @@ impl Segmented<'_, '_> {
     #[must_use]
     pub fn tabs(mut self) -> Self {
         self.tabs = true;
+        self
+    }
+    /// Uses a calm neutral high-contrast selected surface (or ink underline for tabs) instead of
+    /// `Tone::Accent`, per Spectrum 2 attention hierarchy.
+    #[must_use]
+    pub fn neutral(mut self) -> Self {
+        self.neutral = true;
         self
     }
     /// The strip spans its parent's width and the cells share it equally.
@@ -699,6 +736,8 @@ fn resolve_segmented(seg: &Segmented<'_, '_>) -> SegResolved {
                 } else {
                     t.tone(seg.idle.1).mix(surf.ink, hover)
                 }
+            } else if lit && seg.neutral {
+                neutral_selected_surface(t, &mut surf, hover)
             } else if lit {
                 surf.ink
             } else {
@@ -714,7 +753,7 @@ fn resolve_segmented(seg: &Segmented<'_, '_>) -> SegResolved {
 
 fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
     let t = seg.t;
-    let accent = t.tone(Tone::Accent);
+    let indicator = t.tone(if seg.neutral { Tone::Ink } else { Tone::Accent });
     let cells =
         seg.options
             .iter()
@@ -732,7 +771,11 @@ fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
                     row(parts).gap(t.space.xs)
                 };
                 let mut cell = if seg.tabs {
-                    let line = if lit { accent } else { accent.with_alpha(0.0) };
+                    let line = if lit {
+                        indicator
+                    } else {
+                        indicator.with_alpha(0.0)
+                    };
                     let has_ring = surf.ring.is_some();
                     surf.ring = None;
                     let inner = plane::apply(
@@ -796,6 +839,7 @@ impl IntoEl for Segmented<'_, '_> {
             .u64(slot)
             .u64(self.selected as u64)
             .bool(self.tabs)
+            .bool(self.neutral)
             .bool(self.fill)
             .f32(t.text.caption)
             .font(t.fonts.get(Face::Head))
@@ -804,7 +848,13 @@ impl IntoEl for Segmented<'_, '_> {
             .f32(t.stroke.regular)
             .u64(self.options.len() as u64);
         if self.tabs {
-            k = k.color(t.tone(Tone::Accent)).f32(t.space.xs);
+            k = k
+                .color(t.tone(if self.neutral {
+                    Tone::Ink
+                } else {
+                    Tone::Accent
+                }))
+                .f32(t.space.xs);
         }
         for (&s, (surf, ink)) in self.options.iter().zip(&res.cells) {
             k = plane::key(k.str(s), surf).color(*ink);
