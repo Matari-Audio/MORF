@@ -7,10 +7,10 @@ use std::fmt;
 use morf::Ui;
 use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, El, Id, Key, Len, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, Value, activated, ink_text, panel, rule};
+use morf_kit::{Face, Tokens, Tone, Type, Value, activated, container, ink_text, panel, rule};
 use morf_kit_controls::{Variant, button, toggle};
 
-use crate::{consume_escape, escape_consumed, escape_pressed, section_group, shell_row, vrule};
+use crate::{consume_escape, escape_consumed, escape_pressed, shell_row, vrule};
 
 /// Structural layout for [`settings_panel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -269,6 +269,7 @@ struct BoolValue<'a> {
     id: Id,
     name: &'a str,
     on: &'a mut bool,
+    default_on: bool,
 }
 
 impl Value for BoolValue<'_> {
@@ -285,7 +286,7 @@ impl Value for BoolValue<'_> {
         if *self.on { 1.0 } else { 0.0 }
     }
     fn default_norm(&self) -> f64 {
-        0.0
+        if self.default_on { 1.0 } else { 0.0 }
     }
     fn steps(&self) -> usize {
         1
@@ -300,12 +301,20 @@ impl Value for BoolValue<'_> {
     fn end(&mut self) {}
 }
 
-fn kit_toggle(ui: &mut Ui, t: &Tokens, id: &str, name: &str, on: &mut bool) -> (El, bool) {
+fn kit_toggle(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    name: &str,
+    on: &mut bool,
+    default_on: bool,
+) -> (El, bool) {
     let before = *on;
     let mut v = BoolValue {
         id: Id::of(id),
         name,
         on,
+        default_on,
     };
     let tog = toggle(ui, t, &mut v);
     let now = tog.on();
@@ -329,7 +338,15 @@ pub fn diagnostics_opt_out_row(
     id: &str,
     enabled: &mut bool,
 ) -> (El, Option<bool>) {
-    let (toggle_el, hit) = kit_toggle(ui, t, id, "Share anonymous diagnostics", enabled);
+    let default_on = CommonSettings::default().diagnostics_opt_in;
+    let (toggle_el, hit) = kit_toggle(
+        ui,
+        t,
+        id,
+        "Share anonymous diagnostics",
+        enabled,
+        default_on,
+    );
     let toggled = hit.then_some(*enabled);
     (shell_row(t, "Anonymous diagnostics", toggle_el), toggled)
 }
@@ -469,6 +486,7 @@ fn build_common_tab(
         *changed = true;
     }
 
+    let defaults = CommonSettings::default();
     let motion_id = format!("{id}.common.reduced_motion");
     let (motion_el, motion_hit) = kit_toggle(
         ui,
@@ -476,6 +494,7 @@ fn build_common_tab(
         &motion_id,
         "Reduced motion",
         &mut state.common.reduced_motion,
+        defaults.reduced_motion,
     );
     if motion_hit {
         *changed = true;
@@ -488,6 +507,7 @@ fn build_common_tab(
         &tips_id,
         "Show tooltips",
         &mut state.common.show_tooltips,
+        defaults.show_tooltips,
     );
     if tips_hit {
         *changed = true;
@@ -502,26 +522,23 @@ fn build_common_tab(
     }
 
     col([
-        section_group(
+        container::section_with(
             t,
             "Interface",
-            Some("Scale, motion, and interface hints."),
-            col([
+            "Scale, motion, and interface hints.",
+            [
                 shell_row(t, "UI scale", scale_el),
                 shell_row(t, "Reduced motion", motion_el),
                 shell_row(t, "Show tooltips", tips_el),
-            ])
-            .gap(t.space.s)
-            .align(Align::Stretch),
+            ],
         ),
-        section_group(
+        container::section_with(
             t,
             "Privacy",
-            Some("Diagnostics and telemetry preferences."),
-            diag_row,
+            "Diagnostics and telemetry preferences.",
+            [diag_row],
         ),
     ])
-    .gap(t.space.l)
     .align(Align::Stretch)
 }
 
@@ -1162,5 +1179,50 @@ mod tests {
                 "{layout:?}: version label sits inside header before close: {ver_r:?} vs {close_r:?}"
             );
         }
+    }
+
+    #[test]
+    fn bool_value_defaults_and_rapid_clicks_flip_cleanly() {
+        let mut on = false;
+        let v = BoolValue {
+            id: Id::of("tips"),
+            name: "Show tooltips",
+            on: &mut on,
+            default_on: true,
+        };
+        assert_eq!(v.default_norm(), 1.0);
+        let mut off = true;
+        let v_off = BoolValue {
+            id: Id::of("motion"),
+            name: "Reduced motion",
+            on: &mut off,
+            default_on: false,
+        };
+        assert_eq!(v_off.default_norm(), 0.0);
+
+        let tokens = Tokens::default();
+        let mut state = SettingsState::default();
+        state.common.diagnostics_opt_in = false;
+        let mut flips = Vec::new();
+        let mut build = |ui: &mut Ui| {
+            let out = settings_panel(ui, &tokens, &mut state, SettingsSpec::new("settings"));
+            if let Some(next) = out.diagnostics_toggled {
+                flips.push(next);
+            }
+            out.el
+        };
+        let mut host = morf_kit::testing::Host::sized((720.0, 560.0), &mut build);
+
+        // Two rapid clicks within the double-click window must flip false -> true -> false,
+        // never pinning the switch to default_on.
+        let p = host.centre("settings.common.diagnostics");
+        host.click(p, &mut build);
+        host.click(p, &mut build);
+        drop(build);
+        assert_eq!(flips, vec![true, false]);
+        assert!(
+            !state.common.diagnostics_opt_in,
+            "second rapid click on Anonymous diagnostics must flip back to false"
+        );
     }
 }

@@ -269,3 +269,32 @@ fn sheets() {
         }
     }
 }
+
+#[test]
+fn strip_nowrap_keeps_overflowing_items_on_one_line() {
+    let t = Tokens::studio();
+    let mut b = Bench::new((160.0, 120.0));
+    b.frame(Input::default(), &mut |_| {
+        let items = |prefix: &str| {
+            [
+                block(70.0, 20.0).fixed().id(format!("{prefix}.0")),
+                block(70.0, 20.0).fixed().id(format!("{prefix}.1")),
+                block(70.0, 20.0).fixed().id(format!("{prefix}.2")),
+            ]
+        };
+        col([
+            container::strip(&t, items("wrap")),
+            container::strip_nowrap(&t, items("nowrap")),
+        ])
+        .gap(8.0)
+        .w(160.0)
+    });
+    assert!(
+        b.rect("wrap.2").y > b.rect("wrap.0").y,
+        "container::strip wraps onto a second line"
+    );
+    assert_eq!(b.rect("nowrap.1").y, b.rect("nowrap.0").y);
+    assert_eq!(b.rect("nowrap.2").y, b.rect("nowrap.0").y);
+    assert!(b.rect("nowrap.0").x < b.rect("nowrap.1").x);
+    assert!(b.rect("nowrap.1").x < b.rect("nowrap.2").x);
+}

@@ -453,31 +453,15 @@ pub fn surface(t: &Tokens, style: ControlStyle, el: El) -> El {
     }
 }
 
-/// Tight semantic heading + subtitle pair (`rhythm.pair` gap, `rhythm.group` bottom breathing
-/// room) for typography-first Gestalt hierarchy without box borders.
+/// [`crate::container::heading`].
+#[deprecated(note = "use `container::heading`")]
 #[must_use]
 pub fn heading_pair(t: &Tokens, title: impl Into<String>, subtitle: impl Into<String>) -> El {
-    let r = t.rhythm();
-    let sub = subtitle.into();
-    let mut items = Vec::with_capacity(2);
-    items.push(
-        label(t, title)
-            .ty(Type::Title)
-            .face(Face::Head)
-            .tone(Tone::Ink)
-            .el(),
-    );
-    if !sub.is_empty() {
-        items.push(label(t, sub).ty(Type::Caption).tone(Tone::Dim).el());
-    }
-    col(items)
-        .gap(r.pair)
-        .align(Align::Stretch)
-        .pad((0.0, 0.0, r.group, 0.0))
+    crate::container::heading(t, title, subtitle)
 }
 
-/// Borderless semantic section: a [`heading_pair`] above `body` controls spaced by `rhythm.peer`,
-/// with `rhythm.section` trailing separation replacing structural box borders.
+/// [`crate::container::section_with`].
+#[deprecated(note = "use `container::section` or `container::section_with`")]
 #[must_use]
 pub fn section_group(
     t: &Tokens,
@@ -485,13 +469,7 @@ pub fn section_group(
     subtitle: impl Into<String>,
     body: impl IntoIterator<Item = El>,
 ) -> El {
-    let r = t.rhythm();
-    col([
-        heading_pair(t, title, subtitle),
-        col(body).gap(r.peer).align(Align::Stretch),
-    ])
-    .align(Align::Stretch)
-    .pad((0.0, 0.0, r.section, 0.0))
+    crate::container::section_with(t, title, subtitle, body)
 }
 
 /// A filled, padded panel of `children` in a column, styled by `t.chrome.panel`.

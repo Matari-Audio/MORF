@@ -3,7 +3,9 @@
 //! clipboard, IME, secret and length cap), the field row around it, and the 2D studio colour picker.
 
 mod color_picker;
+mod text_field;
 pub use color_picker::{ColorPickerMode, color_picker, color_picker_oklch, color_picker_with_mode};
+pub use text_field::{Commit, TextField, text_field};
 
 use morf::Ui;
 use morf::geometry::Rect;

@@ -326,6 +326,12 @@ impl SliderFace<'_> {
         self.args.hover = hover.clamp(0.0, 1.0);
         self
     }
+    /// Draws the keyboard focus ring.
+    #[must_use]
+    pub fn focus(mut self, focus: bool) -> Self {
+        self.args.focus = focus;
+        self
+    }
     #[must_use]
     pub fn modulation(mut self, delta: f32) -> Self {
         self.args.modulation = Some(ModSpan::new(delta));
@@ -744,10 +750,23 @@ pub fn fader<'t>(
     jump: bool,
 ) -> Fader<'t> {
     let norm = drive(ui, v, Axis::Vertical, jump);
-    let id = v.hit_id();
+    Fader {
+        said: said(ui, v),
+        ..fader_at(ui, t, v.hit_id(), norm, under)
+    }
+}
+
+/// A [`Fader`] at `norm` whose gesture runs elsewhere.
+pub(crate) fn fader_at<'t>(
+    ui: &morf::Ui,
+    t: &'t Tokens,
+    id: Id,
+    norm: f64,
+    under: El,
+) -> Fader<'t> {
     Fader {
         t,
-        said: said(ui, v),
+        said: None,
         id,
         norm,
         focus: ui.focus_visible(id),

@@ -4,6 +4,7 @@
 use morf::geometry::{ColorStop, Point, Rect};
 use morf::prelude::{CanvasKey, Cap, Color, Draw, El, Gradient, Paint, Path, canvas_keyed};
 use morf_kit::paint::{solid, stroke as stroke_style};
+use morf_kit::{Tokens, Tone};
 
 /// Parameters for [`response_plot_canvas`].
 #[derive(Clone, Debug)]
@@ -32,6 +33,179 @@ pub struct ResponsePlotCanvas {
     pub glow_layers: usize,
     pub glow_step_px: f32,
     pub trace_soften: usize,
+}
+
+impl Default for ResponsePlotCanvas {
+    fn default() -> Self {
+        Self {
+            reduction: Vec::new(),
+            curve: Vec::new(),
+            own: None,
+            levels: Vec::new(),
+            verticals: Vec::new(),
+            zero: 0.0,
+            grid_top_frac: 0.0,
+            graph_top: Color::from_rgba8(20, 22, 26, 255),
+            graph_bottom: Color::from_rgba8(14, 16, 20, 255),
+            fill_top: Color::from_rgba8(90, 180, 255, 72),
+            fill_bottom: Color::from_rgba8(90, 180, 255, 0),
+            plot_ink: Color::from_rgba8(230, 236, 244, 255),
+            grid_color: Color::from_rgba8(255, 255, 255, 22),
+            zero_color: Color::from_rgba8(255, 255, 255, 56),
+            edge_color: Color::from_rgba8(90, 180, 255, 220),
+            glow_color: Color::from_rgba8(90, 180, 255, 20),
+            hair_w: 1.0,
+            rule_w: 1.0,
+            curve_w: 1.75,
+            selected_w: 2.25,
+            glow_soften: 2,
+            glow_layers: 3,
+            glow_step_px: 3.0,
+            trace_soften: 1,
+        }
+    }
+}
+
+impl ResponsePlotCanvas {
+    /// Creates a [`ResponsePlotCanvas`] with neutral default styling.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`ResponsePlotCanvas`] themed from `t`.
+    #[must_use]
+    pub fn from_tokens(t: &Tokens) -> Self {
+        let accent = t.tone(Tone::Accent);
+        Self {
+            graph_top: t.tone(Tone::Well),
+            graph_bottom: t.tone(Tone::Canvas),
+            fill_top: accent.with_alpha(0.28),
+            fill_bottom: accent.with_alpha(0.0),
+            plot_ink: t.tone(Tone::Ink),
+            grid_color: t.tone(Tone::Hairline).with_alpha(0.45),
+            zero_color: t.tone(Tone::Dim).with_alpha(0.6),
+            edge_color: accent,
+            glow_color: accent.with_alpha(0.08),
+            hair_w: t.stroke.hairline,
+            rule_w: t.stroke.regular,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the reduction trace series.
+    #[must_use]
+    pub fn reduction(mut self, reduction: Vec<Vec<(f64, f64)>>) -> Self {
+        self.reduction = reduction;
+        self
+    }
+
+    /// Sets the primary response curve polyline.
+    #[must_use]
+    pub fn curve(mut self, curve: Vec<(f64, f64)>) -> Self {
+        self.curve = curve;
+        self
+    }
+
+    /// Sets the highlighted secondary curve and its ink color.
+    #[must_use]
+    pub fn own(mut self, pts: Vec<(f64, f64)>, color: Color) -> Self {
+        self.own = Some((pts, color));
+        self
+    }
+
+    /// Sets horizontal level grid fractions and vertical frequency grid fractions.
+    #[must_use]
+    pub fn grid(mut self, levels: Vec<f64>, verticals: Vec<f64>) -> Self {
+        self.levels = levels;
+        self.verticals = verticals;
+        self
+    }
+
+    /// Sets the normalized vertical position of the zero line (`0.0` at top).
+    #[must_use]
+    pub fn zero(mut self, zero: f32) -> Self {
+        self.zero = zero;
+        self
+    }
+
+    /// Sets the normalized top offset where grid lines begin.
+    #[must_use]
+    pub fn grid_top_frac(mut self, frac: f32) -> Self {
+        self.grid_top_frac = frac;
+        self
+    }
+
+    /// Sets the top and bottom vertical gradient colors for the backdrop.
+    #[must_use]
+    pub fn backdrop(mut self, top: Color, bottom: Color) -> Self {
+        self.graph_top = top;
+        self.graph_bottom = bottom;
+        self
+    }
+
+    /// Sets the top and bottom vertical gradient colors for the reduction fill area.
+    #[must_use]
+    pub fn fill(mut self, top: Color, bottom: Color) -> Self {
+        self.fill_top = top;
+        self.fill_bottom = bottom;
+        self
+    }
+
+    /// Sets the primary curve color.
+    #[must_use]
+    pub fn plot_ink(mut self, color: Color) -> Self {
+        self.plot_ink = color;
+        self
+    }
+
+    /// Sets grid and zero-reference line colors.
+    #[must_use]
+    pub fn grid_colors(mut self, grid: Color, zero: Color) -> Self {
+        self.grid_color = grid;
+        self.zero_color = zero;
+        self
+    }
+
+    /// Sets the reduction trace edge stroke color.
+    #[must_use]
+    pub fn edge_color(mut self, color: Color) -> Self {
+        self.edge_color = color;
+        self
+    }
+
+    /// Sets the soft glow fill color behind reduction traces.
+    #[must_use]
+    pub fn glow_color(mut self, color: Color) -> Self {
+        self.glow_color = color;
+        self
+    }
+
+    /// Sets stroke widths for grid hairlines, reduction edges, primary curve, and selected curve.
+    #[must_use]
+    pub fn strokes(mut self, hair_w: f32, rule_w: f32, curve_w: f32, selected_w: f32) -> Self {
+        self.hair_w = hair_w;
+        self.rule_w = rule_w;
+        self.curve_w = curve_w;
+        self.selected_w = selected_w;
+        self
+    }
+
+    /// Sets glow smoothing radius, layer count, vertical step (px), and trace smoothing radius.
+    #[must_use]
+    pub fn glow(mut self, soften: usize, layers: usize, step_px: f32, trace_soften: usize) -> Self {
+        self.glow_soften = soften;
+        self.glow_layers = layers;
+        self.glow_step_px = step_px;
+        self.trace_soften = trace_soften;
+        self
+    }
+
+    /// Consumes this spec and builds the canvas element via [`response_plot_canvas`].
+    #[must_use]
+    pub fn el(self) -> El {
+        response_plot_canvas(self)
+    }
 }
 
 fn stop(offset: f32, color: Color) -> ColorStop {
@@ -244,4 +418,27 @@ pub fn response_plot_canvas(spec: ResponsePlotCanvas) -> El {
         }
         draws
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_and_builder_produce_distinct_keys() {
+        let empty = ResponsePlotCanvas::default();
+        assert_eq!(empty.zero, 0.0);
+        assert!(empty.curve.is_empty());
+        assert!(empty.reduction.is_empty());
+        let empty_key = canvas_key(&empty);
+
+        let populated = ResponsePlotCanvas::from_tokens(&Tokens::studio())
+            .curve(vec![(0.0, 0.5), (1.0, 0.2)])
+            .grid(vec![0.25, 0.5], vec![0.5])
+            .zero(0.25);
+        assert_ne!(empty_key, canvas_key(&populated));
+        assert_eq!(populated.levels, vec![0.25, 0.5]);
+        assert_eq!(populated.verticals, vec![0.5]);
+        let _el = populated.el();
+    }
 }

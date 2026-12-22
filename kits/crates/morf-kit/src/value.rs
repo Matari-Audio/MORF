@@ -117,9 +117,101 @@ pub trait Value {
     }
     /// The value as text, unit included.
     fn text(&self) -> String;
+    /// The normalized value typed `text` stands for, `None` when it is not one. A value that reads
+    /// back its own [`Value::text`] can be edited in place.
+    fn parse(&self, _text: &str) -> Option<f64> {
+        None
+    }
     fn begin(&mut self);
     fn set(&mut self, norm: f64);
     fn end(&mut self);
+}
+
+/// So a control takes `params.bind(P::Gain)` and `&mut params.bind(P::Gain)` alike.
+impl<V: Value + ?Sized> Value for &mut V {
+    fn id(&self) -> String {
+        (**self).id()
+    }
+    fn name(&self) -> String {
+        (**self).name()
+    }
+    fn hit_id(&self) -> Id {
+        (**self).hit_id()
+    }
+    fn label(&self) -> Cow<'static, str> {
+        (**self).label()
+    }
+    fn norm(&self) -> f64 {
+        (**self).norm()
+    }
+    fn default_norm(&self) -> f64 {
+        (**self).default_norm()
+    }
+    fn bipolar(&self) -> bool {
+        (**self).bipolar()
+    }
+    fn steps(&self) -> usize {
+        (**self).steps()
+    }
+    fn text(&self) -> String {
+        (**self).text()
+    }
+    fn parse(&self, text: &str) -> Option<f64> {
+        (**self).parse(text)
+    }
+    fn begin(&mut self) {
+        (**self).begin();
+    }
+    fn set(&mut self, norm: f64) {
+        (**self).set(norm);
+    }
+    fn end(&mut self) {
+        (**self).end();
+    }
+}
+
+/// A store of values addressed by key, so a list of keys can declare a whole row of controls.
+/// Plugin params are one (feature `moose`); a slice of values is one, keyed by index.
+pub trait Values<K> {
+    fn value(&mut self, key: K) -> impl Value;
+}
+
+/// # Panics
+/// `value` panics when the index is past the end, as indexing does.
+impl<V: Value> Values<usize> for [V] {
+    fn value(&mut self, key: usize) -> impl Value {
+        &mut self[key]
+    }
+}
+
+impl<V: Value, const N: usize> Values<usize> for [V; N] {
+    fn value(&mut self, key: usize) -> impl Value {
+        &mut self[key]
+    }
+}
+
+/// Something on or off: a `bool`, or any [`Value`] as one whole gesture per flip.
+pub trait Switch {
+    fn is_on(&self) -> bool;
+    fn set_on(&mut self, on: bool);
+}
+
+impl Switch for bool {
+    fn is_on(&self) -> bool {
+        *self
+    }
+    fn set_on(&mut self, on: bool) {
+        *self = on;
+    }
+}
+
+impl<V: Value> Switch for V {
+    fn is_on(&self) -> bool {
+        self.norm() >= 0.5
+    }
+    fn set_on(&mut self, on: bool) {
+        commit(self, if on { 1.0 } else { 0.0 });
+    }
 }
 
 /// A whole gesture that moves `v` to `norm`: begin, set, end.
@@ -250,6 +342,12 @@ impl Value for Ranged<'_> {
     }
     fn text(&self) -> String {
         format!("{:.1}{}", self.value, self.unit)
+    }
+    fn parse(&self, text: &str) -> Option<f64> {
+        let text = text.trim();
+        let number = text.strip_suffix(self.unit.trim()).unwrap_or(text).trim();
+        let plain: f32 = number.replace(',', ".").parse().ok()?;
+        plain.is_finite().then(|| self.to_norm(plain))
     }
     fn begin(&mut self) {}
     fn set(&mut self, norm: f64) {

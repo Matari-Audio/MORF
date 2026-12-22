@@ -10,7 +10,9 @@ use morf::prelude::{A11y, Align, El, col, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, dot, ink_text, rule};
 use morf_kit_controls::{Variant, button};
 
-use crate::{CopyFlash, section_group};
+use crate::{
+    CopyFlash, diagnostics_opt_out_row, escape_consumed, escape_pressed, modal_card, part,
+};
 
 /// Destination for submitting a diagnostics report or bug issue.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,6 +76,22 @@ pub struct ActivityItem {
     pub message: String,
 }
 
+impl ActivityItem {
+    /// Creates a timestamped activity log entry.
+    #[must_use]
+    pub fn new(
+        timestamp: impl Into<String>,
+        severity: ActivitySeverity,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            timestamp: timestamp.into(),
+            severity,
+            message: message.into(),
+        }
+    }
+}
+
 /// Configuration for [`diagnostics_panel`].
 #[derive(Debug, Clone)]
 pub struct DiagnosticsSpec<'a> {
@@ -82,6 +100,173 @@ pub struct DiagnosticsSpec<'a> {
     pub metrics: &'a DiagnosticsMetrics,
     pub activity: &'a [ActivityItem],
     pub report_target: &'a ReportTarget,
+}
+
+/// Builder for a framed Diagnostics modal card combining optional opt-out toggle,
+/// [`diagnostics_panel`], and [`modal_card`].
+#[derive(Debug)]
+#[must_use]
+pub struct DiagnosticsModal<'a> {
+    id: &'a str,
+    card_id: Option<&'a str>,
+    title: &'a str,
+    enabled: Option<&'a mut bool>,
+    sys_info: String,
+    metrics: DiagnosticsMetrics,
+    activity: &'a [ActivityItem],
+    report_target: ReportTarget,
+    close_button: bool,
+    max_w: Option<f32>,
+    max_h: Option<f32>,
+}
+
+impl<'a> DiagnosticsModal<'a> {
+    /// Creates a Diagnostics modal builder with title, optional opt-out toggle, and activity log.
+    pub fn new(
+        title: &'a str,
+        enabled: Option<&'a mut bool>,
+        activity: &'a [ActivityItem],
+    ) -> Self {
+        Self {
+            id: "diag",
+            card_id: None,
+            title,
+            enabled,
+            sys_info: String::new(),
+            metrics: DiagnosticsMetrics::default(),
+            activity,
+            report_target: ReportTarget::None,
+            close_button: false,
+            max_w: None,
+            max_h: None,
+        }
+    }
+
+    /// Overrides the inner [`diagnostics_panel`] element id (defaults to `"diag"`).
+    pub fn id(mut self, id: &'a str) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Overrides the outer [`modal_card`] id (defaults to `"{id}.modal"`).
+    pub fn card_id(mut self, card_id: &'a str) -> Self {
+        self.card_id = Some(card_id);
+        self
+    }
+
+    /// Sets the plain-text system info string included in clipboard and issue reports.
+    pub fn sys_info(mut self, sys_info: impl Into<String>) -> Self {
+        self.sys_info = sys_info.into();
+        self
+    }
+
+    /// Sets the optional performance metrics displayed in the header row.
+    pub fn metrics(mut self, metrics: DiagnosticsMetrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Sets the optional issue/report submission target.
+    pub fn report_target(mut self, target: ReportTarget) -> Self {
+        self.report_target = target;
+        self
+    }
+
+    /// Displays a `"Close"` button in the modal header row.
+    pub fn close_button(mut self) -> Self {
+        self.close_button = true;
+        self
+    }
+
+    /// Overrides the modal card maximum width and height.
+    pub fn size(mut self, max_w: f32, max_h: f32) -> Self {
+        self.max_w = Some(max_w);
+        self.max_h = Some(max_h);
+        self
+    }
+
+    /// Renders this Diagnostics modal by delegating to [`diagnostics_modal`].
+    pub fn show(
+        self,
+        ui: &mut Ui,
+        t: &Tokens,
+        state: &mut DiagnosticsState,
+    ) -> DiagnosticsModalOutput {
+        diagnostics_modal(ui, t, state, self)
+    }
+}
+
+/// Output of [`diagnostics_modal`] for the current frame.
+#[derive(Debug, Clone)]
+pub struct DiagnosticsModalOutput {
+    pub el: El,
+    pub open: bool,
+    pub action: Option<DiagnosticsAction>,
+    pub diagnostics_toggled: Option<bool>,
+}
+
+/// Renders a framed Diagnostics modal card wrapping [`diagnostics_panel`] and an optional
+/// anonymous diagnostics opt-out toggle row.
+pub fn diagnostics_modal(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut DiagnosticsState,
+    modal: DiagnosticsModal<'_>,
+) -> DiagnosticsModalOutput {
+    let card_id = modal
+        .card_id
+        .map_or_else(|| format!("{}.modal", modal.id), str::to_owned);
+    let (close_btn, close_hit) = if modal.close_button {
+        let close_id = format!("{card_id}.close");
+        let btn = button(ui, t, &close_id, "Close")
+            .label("Close")
+            .variant(Variant::Soft);
+        let hit = btn.clicked();
+        (Some(btn.el()), hit)
+    } else {
+        (None, false)
+    };
+    let open = !(close_hit || (escape_pressed(ui) && !escape_consumed(ui)));
+
+    let mut body_parts: Vec<El> = Vec::with_capacity(2);
+    let mut diagnostics_toggled = None;
+    if let Some(enabled) = modal.enabled {
+        let toggle_id = format!("{}.enabled", modal.id);
+        let (toggle_row, toggled) = diagnostics_opt_out_row(ui, t, &toggle_id, enabled);
+        diagnostics_toggled = toggled;
+        body_parts.push(toggle_row);
+    }
+
+    let spec = DiagnosticsSpec {
+        id: modal.id,
+        sys_info: &modal.sys_info,
+        metrics: &modal.metrics,
+        activity: modal.activity,
+        report_target: &modal.report_target,
+    };
+    let panel_out = diagnostics_panel(ui, t, state, &spec);
+    body_parts.push(panel_out.el);
+
+    let body = if body_parts.len() == 1 {
+        body_parts.pop().expect("single body part present")
+    } else {
+        col(body_parts)
+            .gap(t.space.m)
+            .align(Align::Stretch)
+            .min_h(0.0)
+            .grow(1.0)
+    };
+
+    let max_w = modal.max_w.unwrap_or(t.text.body * 44.0);
+    let max_h = modal.max_h.unwrap_or(t.text.body * 34.0);
+    let el = modal_card(t, &card_id, modal.title, close_btn, body, max_w, max_h);
+
+    DiagnosticsModalOutput {
+        el,
+        open,
+        action: panel_out.action,
+        diagnostics_toggled,
+    }
 }
 
 /// Persistent UI state for [`diagnostics_panel`].
@@ -257,10 +442,9 @@ pub fn diagnostics_panel(
         ));
     }
     if !tiles.is_empty() {
-        sections.push(section_group(
+        sections.push(part(
             t,
             "Performance",
-            None,
             row(tiles).gap(t.space.s).align(Align::Stretch),
         ));
     }
@@ -313,11 +497,7 @@ pub fn diagnostics_panel(
         .id(format!("{}.activity", spec.id))
         .min_h(0.0)
         .grow(1.0);
-    sections.push(
-        section_group(t, "Activity", None, activity_scroll)
-            .min_h(0.0)
-            .grow(1.0),
-    );
+    sections.push(part(t, "Activity", activity_scroll).min_h(0.0).grow(1.0));
     sections.push(rule(t));
 
     let mut action: Option<DiagnosticsAction> = None;
@@ -467,5 +647,94 @@ mod tests {
             Some(DiagnosticsAction::OpenIssue { ref url, .. })
                 if url == "https://github.com/example/plugin/issues/new"
         ));
+    }
+
+    #[test]
+    fn diagnostics_modal_wraps_card_toggle_and_close() {
+        let tokens = Tokens::default();
+        let activity = [ActivityItem::new(
+            "12:00:00",
+            ActivitySeverity::Info,
+            "Initialized",
+        )];
+        let mut enabled = true;
+        let mut state = DiagnosticsState::default();
+        let mut toggled = None;
+        let mut still_open = true;
+        let mut last_action = None;
+        let mut bench = Bench::new((760.0, 560.0));
+
+        let step = |ui: &mut Ui,
+                    enabled: &mut bool,
+                    state: &mut DiagnosticsState,
+                    toggled: &mut Option<bool>,
+                    still_open: &mut bool,
+                    last_action: &mut Option<DiagnosticsAction>| {
+            let out = DiagnosticsModal::new("Diagnostics", Some(enabled), &activity)
+                .sys_info("Plugin 1.0")
+                .close_button()
+                .show(ui, &tokens, state);
+            *toggled = out.diagnostics_toggled;
+            *still_open = out.open;
+            *last_action = out.action;
+            out.el
+        };
+
+        bench.frame(Input::default(), &mut |ui| {
+            step(
+                ui,
+                &mut enabled,
+                &mut state,
+                &mut toggled,
+                &mut still_open,
+                &mut last_action,
+            )
+        });
+        assert!(bench.rect("diag.modal").w > 0.0);
+        assert!(still_open);
+        assert_eq!(toggled, None);
+
+        let toggle_pos = centre(bench.rect("diag.enabled"));
+        bench.click(toggle_pos, &mut |ui| {
+            step(
+                ui,
+                &mut enabled,
+                &mut state,
+                &mut toggled,
+                &mut still_open,
+                &mut last_action,
+            )
+        });
+        assert!(!enabled);
+        assert_eq!(toggled, Some(false));
+
+        let copy_pos = centre(bench.rect("diag.copy_sysinfo"));
+        bench.click(copy_pos, &mut |ui| {
+            step(
+                ui,
+                &mut enabled,
+                &mut state,
+                &mut toggled,
+                &mut still_open,
+                &mut last_action,
+            )
+        });
+        assert!(matches!(
+            last_action,
+            Some(DiagnosticsAction::CopySysInfo(_))
+        ));
+
+        let close_pos = centre(bench.rect("diag.modal.close"));
+        bench.click(close_pos, &mut |ui| {
+            step(
+                ui,
+                &mut enabled,
+                &mut state,
+                &mut toggled,
+                &mut still_open,
+                &mut last_action,
+            )
+        });
+        assert!(!still_open);
     }
 }

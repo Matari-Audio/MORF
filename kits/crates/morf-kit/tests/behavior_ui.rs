@@ -2,63 +2,13 @@
 
 use std::collections::BTreeSet;
 
-use morf::prelude::{
-    A11y, Button, Buttons, El, Input, Key, Mods, Rect, Ui, Vec2, block, col, row, stack,
-};
-use morf::{Id, InputState};
+use morf::Id;
+use morf::prelude::{A11y, Button, Buttons, El, Key, Mods, Rect, Ui, Vec2, block, col, row, stack};
 use morf_kit::behavior::{
     Bind, Carry, Cx, Dismiss, DismissCause, DragDrop, DragPoint, DragValue, Edit, InlineEdit,
     Marquee, PanZoom, Point, Press, PressOut, Reorder, Span, Target, View,
 };
-use morf_kit::testing::{Bench, Call, Recorder, centre};
-
-/// A bench driven the way a host drives it: one `Input` per event, buttons and modifiers carried.
-struct Host {
-    bench: Bench,
-    input: InputState,
-}
-
-impl Host {
-    fn new(build: &mut dyn FnMut(&mut Ui) -> El) -> Self {
-        let mut h = Self {
-            bench: Bench::new((400.0, 300.0)),
-            input: InputState::default(),
-        };
-        h.bench.frame(Input::default(), build);
-        h
-    }
-    fn send(
-        &mut self,
-        event: impl FnOnce(&mut InputState) -> Input,
-        build: &mut dyn FnMut(&mut Ui) -> El,
-    ) {
-        let input = event(&mut self.input);
-        self.bench.frame(input, build);
-    }
-    fn go(&mut self, p: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
-        self.send(|i| i.moved(p, i.mods), build);
-    }
-    fn button(&mut self, b: Button, down: bool, p: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
-        self.send(|i| i.button(b, down, p, i.mods), build);
-    }
-    fn press(&mut self, p: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
-        self.go(p, build);
-        self.button(Button::Primary, true, p, build);
-    }
-    fn release(&mut self, p: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
-        self.button(Button::Primary, false, p, build);
-    }
-    fn click(&mut self, p: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
-        self.press(p, build);
-        self.release(p, build);
-    }
-    fn key(&mut self, key: Key, text: &str, build: &mut dyn FnMut(&mut Ui) -> El) {
-        self.send(|i| i.key(Some(key), text.to_owned(), i.mods, None), build);
-    }
-    fn centre(&self, id: &str) -> Vec2 {
-        centre(self.bench.rect(id))
-    }
-}
+use morf_kit::testing::{Call, Host, Recorder};
 
 fn pad(id: &str) -> El {
     block(100.0, 100.0).id(id).focusable()

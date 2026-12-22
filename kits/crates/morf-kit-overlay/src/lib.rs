@@ -3,8 +3,12 @@
 //! trigger with a menu pinned under it), a menu pinned under any anchor, and a drawer — all
 //! token-styled via [`Tokens::chrome`].
 
+mod action_menu;
+mod dock;
 pub mod file_actions;
 
+pub use action_menu::{MenuItem, action_menu, item, separator, submenu};
+pub use dock::{Dock, DockPanel, Edge, Splitter, dock, splitter};
 pub use file_actions::{FilePathAction, FilePathMenuActions, file_path_menu};
 
 use std::cell::RefCell;

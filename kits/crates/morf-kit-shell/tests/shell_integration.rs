@@ -1314,6 +1314,7 @@ fn license_pill_and_all_shell_surfaces_render_cleanly_across_all_three_token_fam
 #[test]
 fn facade_reexports_and_gestalt_helpers_compose_cleanly() {
     use morf::prelude::row;
+    use morf_kit_shell::kit::container;
 
     let tokens = morf_kit_shell::kit::Tokens::default();
     let mut bench = Bench::new((480.0, 240.0));
@@ -1323,12 +1324,12 @@ fn facade_reexports_and_gestalt_helpers_compose_cleanly() {
             .el();
         let chev =
             morf_kit_shell::overlay::chevron(false, tokens.tone(morf_kit_shell::kit::Tone::Dim));
-        let pair = morf_kit_shell::heading_pair(&tokens, "Audio", Some("Driver and latency."));
-        morf_kit_shell::section_group(
+        let pair = container::item_heading(&tokens, "Audio", "Driver and latency.");
+        container::section_with(
             &tokens,
             "Section",
-            Some("Grouped by proximity."),
-            col([pair, row([btn, chev])]),
+            "Grouped by proximity.",
+            [pair, row([btn, chev])],
         )
     });
     assert!(bench.rect("facade.btn").w > 0.0);
