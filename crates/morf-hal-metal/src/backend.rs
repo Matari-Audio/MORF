@@ -1,10 +1,11 @@
-//! Typed `objc2-metal` backend (`MetalFfiExecutor` and macOS `MetalDevice`).
+//! Typed `objc2-metal` backend (single unified `MetalTypedExecutor` and macOS `MetalDevice`).
 
 #[cfg(all(target_os = "macos", feature = "scene3d"))]
 use crate::scene3d;
 use crate::{POST_MSL_SRC, QUAD_MSL_SRC, STROKE_MSL_SRC};
 #[cfg(target_os = "macos")]
 use crate::{compute, effects};
+use morf_hal_core::BlendMode;
 #[cfg(target_os = "macos")]
 use morf_hal_core::atlas::{AtlasFormat, AtlasTextureId};
 use morf_hal_core::atlas::{AtlasTextureDesc, AtlasUploadDesc};
@@ -17,16 +18,12 @@ use morf_hal_core::compute::{
 use morf_hal_core::effects::{GpuFrameEffects, GpuLayer};
 #[cfg(target_os = "macos")]
 use morf_hal_core::ffi::{
-    DispatchStats, GpuShader, NativeSurface, PresentAges, PresentConfig, dispatch_stream,
-    f16_to_f32,
+    DispatchStats, DrawCall, FfiExecutor, GpuShader, LayerOrigin, NativeSurface, PipelineId,
+    PresentAges, PresentConfig, SurfaceId, dispatch_stream, f16_to_f32, grow_stroke_scratch_extent,
+    scan_stroke_requirements, validate_stroke_window,
 };
 use morf_hal_core::ffi::{
-    DrawCall, FfiError, FfiExecutor, PipelineId, RenderPassDesc, ScissorRect, SurfaceId,
-    copy_staging, stage_atlas_rows, validate_pass_dims,
-};
-#[cfg(target_os = "macos")]
-use morf_hal_core::ffi::{
-    LayerOrigin, grow_stroke_scratch_extent, scan_stroke_requirements, validate_stroke_window,
+    FfiError, RenderPassDesc, ScissorRect, copy_staging, stage_atlas_rows, validate_pass_dims,
 };
 use morf_hal_core::resilience::AdapterProbeInfo;
 #[cfg(target_os = "macos")]
@@ -39,12 +36,10 @@ use morf_hal_core::scene3d::{
 };
 #[cfg(target_os = "macos")]
 use morf_hal_core::{
-    AdapterFilter, AdapterInfo, CommandStream, DeviceType, FallbackReason, GpuCommand,
-    HardwareSelection,
+    AdapterFilter, AdapterInfo, BackdropBarrier, CommandStream, DeviceType, FallbackReason,
+    GpuCommand, HardwareSelection, StrokeDraw,
 };
-use morf_hal_core::{BackdropBarrier, BlendMode, StrokeDraw};
 
-use core::ffi::{CStr, c_void};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::path::PathBuf;
 #[cfg(any(target_os = "macos", test))]
@@ -85,8 +80,6 @@ pub const fn resolve_present_mode(
 
 pub use morf_hal_core::SharedDeviceRegistry;
 
-pub type Id = *mut c_void;
-pub type Sel = *mut c_void;
 pub const MTL_PRIMITIVE_TYPE_TRIANGLE: usize = 3;
 /// Number of frames kept in flight simultaneously (1:1 with `TripleRingBuffer`).
 pub const FRAMES_IN_FLIGHT: usize = 3;
@@ -466,31 +459,6 @@ impl DrawableTracker {
     }
 }
 
-#[inline]
-pub fn sel_register(name: &CStr) -> Sel {
-    #[cfg(target_os = "macos")]
-    {
-        let sel = objc2::runtime::Sel::register(name);
-        // SAFETY: `objc2::runtime::Sel` is `#[repr(transparent)]` around `NonNull<c_void>` (an ObjC `SEL`).
-        unsafe { core::mem::transmute::<objc2::runtime::Sel, Sel>(sel) }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = name;
-        core::ptr::null_mut()
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn raw_proto<'a, P: ?Sized>(
-    id: Id,
-) -> Result<&'a objc2::runtime::ProtocolObject<P>, FfiError> {
-    let ptr = core::ptr::NonNull::new(id.cast::<objc2::runtime::ProtocolObject<P>>())
-        .ok_or(FfiError::Backend("null Metal receiver"))?;
-    // SAFETY: caller upholds `id` is a live Objective-C object conforming to protocol `P`.
-    Ok(unsafe { ptr.as_ref() })
-}
-
 #[cfg(target_os = "macos")]
 fn draw_triangles(
     enc: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLRenderCommandEncoder>,
@@ -611,9 +579,10 @@ fn encode_atlas_replace(
 }
 
 /// Shared cross-platform render-pass, scissor, and staging state machine used by both
-/// [`MetalFfiExecutor`] (raw-handle adapter) and the macOS typed `MetalTypedExecutor`.
+/// Pass/scissor/staging validation core for the unified macOS `MetalTypedExecutor`
+/// (and cross-OS parity tests).
 #[derive(Debug)]
-struct MetalPassState {
+pub struct MetalPassState {
     staging_ptr: *mut u8,
     staging_capacity: usize,
     atlas_cursor: usize,
@@ -624,7 +593,17 @@ struct MetalPassState {
 }
 
 impl MetalPassState {
-    const fn new(staging_ptr: *mut u8, staging_capacity: usize, atlas_cursor: usize) -> Self {
+    /// Creates a pass validation state backed by `staging_capacity` writable bytes at `staging_ptr`.
+    ///
+    /// # Safety
+    /// `staging_ptr` must be null or valid for writes of `staging_capacity` bytes for the lifetime
+    /// of this state.
+    #[must_use]
+    pub const unsafe fn new(
+        staging_ptr: *mut u8,
+        staging_capacity: usize,
+        atlas_cursor: usize,
+    ) -> Self {
         Self {
             staging_ptr,
             staging_capacity,
@@ -641,7 +620,7 @@ impl MetalPassState {
         }
     }
 
-    const fn set_full_scissor(&mut self, width: u32, height: u32) {
+    pub const fn set_full_scissor(&mut self, width: u32, height: u32) {
         self.scissor = MTLScissorRect {
             x: 0,
             y: 0,
@@ -650,7 +629,7 @@ impl MetalPassState {
         };
     }
 
-    fn validate_begin_pass(&self, desc: RenderPassDesc) -> Result<(), FfiError> {
+    pub fn validate_begin_pass(&self, desc: RenderPassDesc) -> Result<(), FfiError> {
         validate_pass_dims(desc)?;
         if self.in_pass {
             return Err(FfiError::NestedRenderPass);
@@ -658,19 +637,19 @@ impl MetalPassState {
         Ok(())
     }
 
-    fn enter_pass_unchecked(&mut self, desc: RenderPassDesc) {
+    pub fn enter_pass_unchecked(&mut self, desc: RenderPassDesc) {
         self.pass_extent = [desc.width, desc.height];
         self.set_full_scissor(desc.width, desc.height);
         (self.in_pass, self.bound) = (true, false);
     }
 
-    fn begin_pass(&mut self, desc: RenderPassDesc) -> Result<(), FfiError> {
+    pub fn begin_pass(&mut self, desc: RenderPassDesc) -> Result<(), FfiError> {
         self.validate_begin_pass(desc)?;
         self.enter_pass_unchecked(desc);
         Ok(())
     }
 
-    fn set_scissor(&mut self, rect: ScissorRect) -> Result<MTLScissorRect, FfiError> {
+    pub fn set_scissor(&mut self, rect: ScissorRect) -> Result<MTLScissorRect, FfiError> {
         let [pw, ph] = self.pass_extent;
         if rect.width == 0
             || rect.height == 0
@@ -692,7 +671,7 @@ impl MetalPassState {
         Ok(self.scissor)
     }
 
-    fn upload_slice(
+    pub fn upload_slice(
         &self,
         offset: usize,
         bytes: &[u8],
@@ -715,7 +694,7 @@ impl MetalPassState {
         copy_staging(self.staging_ptr, self.staging_capacity, offset, bytes).map(|()| bytes.len())
     }
 
-    fn prepare_atlas_upload<'a, T>(
+    pub fn prepare_atlas_upload<'a, T>(
         &self,
         atlases: &'a [(T, AtlasTextureDesc)],
         up: &AtlasUploadDesc<'_>,
@@ -730,7 +709,7 @@ impl MetalPassState {
         Ok((tex, *desc, up.validate(desc)?))
     }
 
-    fn stage_atlas_upload(
+    pub fn stage_atlas_upload(
         &mut self,
         staging_end: usize,
         row_bytes: usize,
@@ -743,7 +722,7 @@ impl MetalPassState {
         Ok((offset, staged))
     }
 
-    const fn require_in_pass(&self, cmd: &'static str) -> Result<(), FfiError> {
+    pub const fn require_in_pass(&self, cmd: &'static str) -> Result<(), FfiError> {
         if self.in_pass {
             Ok(())
         } else {
@@ -751,7 +730,7 @@ impl MetalPassState {
         }
     }
 
-    const fn require_bound_in_pass(&self, cmd: &'static str) -> Result<(), FfiError> {
+    pub const fn require_bound_in_pass(&self, cmd: &'static str) -> Result<(), FfiError> {
         if !self.in_pass {
             Err(FfiError::CommandOutsideRenderPass(cmd))
         } else if !self.bound {
@@ -761,7 +740,7 @@ impl MetalPassState {
         }
     }
 
-    fn exit_pass(&mut self) -> Result<(), FfiError> {
+    pub fn exit_pass(&mut self) -> Result<(), FfiError> {
         if !self.in_pass {
             return Err(FfiError::NoActiveRenderPass);
         }
@@ -769,7 +748,7 @@ impl MetalPassState {
         Ok(())
     }
 
-    const fn finish(&self) -> Result<(), FfiError> {
+    pub const fn finish(&self) -> Result<(), FfiError> {
         if self.in_pass {
             Err(FfiError::UnclosedRenderPass)
         } else {
@@ -778,8 +757,8 @@ impl MetalPassState {
     }
 }
 
-/// Shared shader/blend pipeline lookup used by both raw and typed Metal executors.
-fn resolve_shader_binding<P: Clone, E>(
+/// Shared shader/blend pipeline lookup used by the Metal executor and cross-OS parity tests.
+pub fn resolve_shader_binding<P: Clone, E>(
     pipelines: &[P],
     blend_pipes: &[E],
     slot: Option<u32>,
@@ -798,358 +777,6 @@ fn resolve_shader_binding<P: Clone, E>(
         return Ok((p, None));
     }
     Err(FfiError::Backend("shader/blend pipeline missing"))
-}
-
-/// Optional live-device resources for `MetalFfiExecutor` (target, atlas staging slice, glyph/stroke pipelines).
-#[derive(Debug, Clone, Copy)]
-pub struct MetalContext {
-    pub target: Id,
-    pub target_extent: [u32; 2],
-    pub staging_buf: Id,
-    pub records_buf: Id,
-    pub ssbo: [(usize, usize); 2],
-    pub atlas_staging_offset: usize,
-    pub atlas_staging_end: usize,
-    pub sampler: Id,
-    pub dummy_tex: Id,
-    pub tex_slots: [Id; 6],
-    pub blur_scratch: Id,
-    pub stroke_direct: Id,
-    pub stroke_cov: Id,
-}
-
-/// Public raw-handle Metal executor implementing [`FfiExecutor`].
-///
-/// Thin adapter over the shared [`MetalPassState`] validation/staging core and macOS typed
-/// encoding helpers; live macOS rendering via [`MetalDevice`] shares the same core.
-#[derive(Debug)]
-pub struct MetalFfiExecutor<'a> {
-    state: MetalPassState,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    encoder: Id,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    command_buffer: Id,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    drawable: Id,
-    pipelines: &'a [Id],
-    blend_pipes: &'a [(Option<u32>, BlendMode, Id, Id)],
-    atlases: &'a [(Id, AtlasTextureDesc)],
-    ctx: Option<MetalContext>,
-    glyph_bake: Option<(Id, Id, u32, u32, bool)>,
-    active_pipe: Id,
-    multiply_pass2: Id,
-}
-
-impl<'a> MetalFfiExecutor<'a> {
-    /// # Safety
-    /// All `Id`s must be live Metal objects (or null, which errors), and `staging_ptr` must map
-    /// `staging_capacity` writable bytes for the executor's lifetime.
-    #[must_use]
-    pub unsafe fn new(
-        encoder: Id,
-        command_buffer: Id,
-        drawable: Id,
-        pipelines: &'a [Id],
-        staging_ptr: *mut u8,
-        staging_capacity: usize,
-        atlases: &'a [(Id, AtlasTextureDesc)],
-    ) -> Self {
-        Self {
-            state: MetalPassState::new(staging_ptr, staging_capacity, 0),
-            encoder,
-            command_buffer,
-            drawable,
-            pipelines,
-            blend_pipes: &[],
-            atlases,
-            ctx: None,
-            glyph_bake: None,
-            active_pipe: core::ptr::null_mut(),
-            multiply_pass2: core::ptr::null_mut(),
-        }
-    }
-
-    pub fn set_blend_pipes(&mut self, blend_pipes: &'a [(Option<u32>, BlendMode, Id, Id)]) {
-        self.blend_pipes = blend_pipes;
-    }
-
-    /// Queues a pre-pass GPU R16F glyph-atlas bake `(atlas_tex, bake_pipe, first_prim, count, clear)` before the main pass.
-    /// # Safety
-    /// `atlas_tex` and `bake_pipe` must be live Metal objects outliving the command buffer.
-    pub unsafe fn set_glyph_bake(&mut self, bake: (Id, Id, u32, u32, bool)) {
-        self.glyph_bake = Some(bake);
-    }
-
-    /// Attaches live `MetalDevice` resources.
-    /// # Safety
-    /// Every `Id` in `ctx` must outlive the executor.
-    pub unsafe fn set_context(&mut self, ctx: MetalContext) {
-        self.state.atlas_cursor = ctx.atlas_staging_offset;
-        self.ctx = Some(ctx);
-    }
-
-    fn require_device_op(
-        &self,
-        cmd: &'static str,
-        need_bound: bool,
-        ctx_msg: &'static str,
-        dev_msg: &'static str,
-    ) -> Result<(), FfiError> {
-        if need_bound {
-            self.state.require_bound_in_pass(cmd)?;
-        } else {
-            self.state.require_in_pass(cmd)?;
-        }
-        self.ctx.ok_or(FfiError::Backend(ctx_msg))?;
-        Err(FfiError::Backend(dev_msg))
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod raw_metal {
-    use super::*;
-    use objc2_metal::{
-        MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDrawable, MTLRenderCommandEncoder,
-        MTLRenderPipelineState, MTLScissorRect as MetalScissorRect, MTLTexture,
-    };
-
-    pub(super) fn set_pipeline(encoder: Id, pso: Id) -> Result<(), FfiError> {
-        // SAFETY: caller upholds `encoder` and `pso` are live Metal objects.
-        unsafe { raw_proto::<dyn MTLRenderCommandEncoder>(encoder)? }
-            .setRenderPipelineState(unsafe { raw_proto::<dyn MTLRenderPipelineState>(pso)? });
-        Ok(())
-    }
-
-    pub(super) fn set_scissor(encoder: Id, r: MTLScissorRect) -> Result<(), FfiError> {
-        // SAFETY: caller upholds `encoder` is a live `MTLRenderCommandEncoder`.
-        unsafe { raw_proto::<dyn MTLRenderCommandEncoder>(encoder)? }.setScissorRect(
-            MetalScissorRect {
-                x: r.x,
-                y: r.y,
-                width: r.width,
-                height: r.height,
-            },
-        );
-        Ok(())
-    }
-
-    pub(super) fn blit_atlas(
-        cb: Id,
-        staging: Id,
-        tex: Id,
-        offset: usize,
-        row_bytes: usize,
-        staged: usize,
-        rect: morf_hal_core::atlas::AtlasUploadRect,
-    ) -> Result<(), FfiError> {
-        // SAFETY: caller upholds `cb`, `staging`, and `tex` are live Metal objects.
-        encode_atlas_blit(
-            unsafe { raw_proto::<dyn MTLCommandBuffer>(cb)? },
-            unsafe { raw_proto::<dyn MTLBuffer>(staging)? },
-            unsafe { raw_proto::<dyn MTLTexture>(tex)? },
-            offset,
-            row_bytes,
-            staged,
-            rect,
-        )
-    }
-
-    pub(super) fn replace_atlas(tex: Id, up: &AtlasUploadDesc<'_>) -> Result<(), FfiError> {
-        // SAFETY: caller upholds `tex` is a live `MTLTexture`.
-        encode_atlas_replace(unsafe { raw_proto::<dyn MTLTexture>(tex)? }, up);
-        Ok(())
-    }
-
-    pub(super) fn draw_instanced(
-        encoder: Id,
-        active_pipe: Id,
-        multiply_pass2: Id,
-        draw: DrawCall,
-    ) -> Result<(), FfiError> {
-        // SAFETY: caller upholds `encoder` and active PSOs are live Metal objects.
-        let enc = unsafe { raw_proto::<dyn MTLRenderCommandEncoder>(encoder)? };
-        let pass2 = (!multiply_pass2.is_null())
-            .then(|| unsafe { raw_proto::<dyn MTLRenderPipelineState>(multiply_pass2) })
-            .transpose()?;
-        let active = pass2
-            .is_some()
-            .then(|| unsafe { raw_proto::<dyn MTLRenderPipelineState>(active_pipe) })
-            .transpose()?;
-        encode_draw_instanced(enc, active, pass2, draw);
-        Ok(())
-    }
-
-    pub(super) fn end_pass(encoder: Id) -> Result<(), FfiError> {
-        // SAFETY: caller upholds `encoder` is a live `MTLRenderCommandEncoder`.
-        unsafe { raw_proto::<dyn MTLRenderCommandEncoder>(encoder)? }.endEncoding();
-        Ok(())
-    }
-
-    pub(super) fn present(cb: Id, drawable: Id) -> Result<(), FfiError> {
-        // SAFETY: caller upholds `cb` and `drawable` are live Metal objects.
-        let cb = unsafe { raw_proto::<dyn MTLCommandBuffer>(cb)? };
-        cb.presentDrawable(unsafe { raw_proto::<dyn MTLDrawable>(drawable)? });
-        cb.commit();
-        Ok(())
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod raw_metal {
-    use super::*;
-    const ERR: FfiError = FfiError::Backend("Metal requires macOS");
-    pub(super) fn set_pipeline(_: Id, _: Id) -> Result<(), FfiError> {
-        Err(ERR)
-    }
-    pub(super) fn set_scissor(_: Id, _: MTLScissorRect) -> Result<(), FfiError> {
-        Err(ERR)
-    }
-    pub(super) fn blit_atlas(
-        _: Id,
-        _: Id,
-        _: Id,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: morf_hal_core::atlas::AtlasUploadRect,
-    ) -> Result<(), FfiError> {
-        Err(ERR)
-    }
-    pub(super) fn replace_atlas(_: Id, _: &AtlasUploadDesc<'_>) -> Result<(), FfiError> {
-        Err(ERR)
-    }
-    pub(super) fn draw_instanced(_: Id, _: Id, _: Id, _: DrawCall) -> Result<(), FfiError> {
-        Err(ERR)
-    }
-    pub(super) fn end_pass(_: Id) -> Result<(), FfiError> {
-        Err(ERR)
-    }
-    pub(super) fn present(_: Id, _: Id) -> Result<(), FfiError> {
-        Err(ERR)
-    }
-}
-
-impl FfiExecutor for MetalFfiExecutor<'_> {
-    fn begin_render_pass(&mut self, desc: RenderPassDesc) -> Result<(), FfiError> {
-        self.state.begin_pass(desc)?;
-        self.multiply_pass2 = core::ptr::null_mut();
-        Ok(())
-    }
-
-    fn bind_pipeline(&mut self, pipeline: PipelineId) -> Result<(), FfiError> {
-        let pso = *self
-            .pipelines
-            .get(pipeline.0 as usize)
-            .ok_or(FfiError::UnknownPipeline(pipeline))?;
-        (self.active_pipe, self.multiply_pass2, self.state.bound) =
-            (pso, core::ptr::null_mut(), true);
-        raw_metal::set_pipeline(self.encoder, pso)
-    }
-
-    fn set_scissor(&mut self, rect: ScissorRect) -> Result<(), FfiError> {
-        let r = self.state.set_scissor(rect)?;
-        raw_metal::set_scissor(self.encoder, r)
-    }
-
-    fn upload_slice(&mut self, offset: usize, bytes: &[u8]) -> Result<usize, FfiError> {
-        self.state.upload_slice(offset, bytes, self.ctx.is_some())
-    }
-
-    fn upload_atlas_rect(&mut self, up: AtlasUploadDesc<'_>) -> Result<(), FfiError> {
-        let (&tex, desc, row_bytes) = self.state.prepare_atlas_upload(self.atlases, &up)?;
-        if let Some(ctx) = self.ctx
-            && !ctx.staging_buf.is_null()
-            && !self.state.staging_ptr.is_null()
-            && ctx.atlas_staging_end > ctx.atlas_staging_offset
-        {
-            let (offset, staged) =
-                self.state
-                    .stage_atlas_upload(ctx.atlas_staging_end, row_bytes, &up, &desc)?;
-            return raw_metal::blit_atlas(
-                self.command_buffer,
-                ctx.staging_buf,
-                tex,
-                offset,
-                row_bytes,
-                staged,
-                up.rect,
-            );
-        }
-        raw_metal::replace_atlas(tex, &up)
-    }
-
-    fn draw_instanced(&mut self, draw: DrawCall) -> Result<(), FfiError> {
-        self.state.require_in_pass("DrawInstanced")?;
-        raw_metal::draw_instanced(self.encoder, self.active_pipe, self.multiply_pass2, draw)
-    }
-
-    fn draw_stroke(&mut self, _: StrokeDraw) -> Result<(), FfiError> {
-        self.require_device_op(
-            "DrawStroke",
-            true,
-            "Metal draw_stroke requires MetalDevice context",
-            "Metal draw_stroke requires MetalDevice",
-        )
-    }
-
-    fn backdrop_blur(&mut self, _: BackdropBarrier) -> Result<(), FfiError> {
-        self.require_device_op(
-            "BackdropBlur",
-            true,
-            "Metal backdrop blur requires MetalDevice context",
-            "Metal backdrop blur requires MetalDevice",
-        )
-    }
-
-    fn push_layer(&mut self, _: u32) -> Result<(), FfiError> {
-        self.require_device_op(
-            "PushLayer",
-            false,
-            "Metal PushLayer requires MetalDevice context",
-            "Metal PushLayer requires MetalDevice",
-        )
-    }
-
-    fn pop_layer(&mut self, _: u32) -> Result<(), FfiError> {
-        self.state.require_in_pass("PopLayer")?;
-        Err(FfiError::Backend("Metal PopLayer requires MetalDevice"))
-    }
-
-    fn bind_shader(&mut self, slot: Option<u32>, blend: BlendMode) -> Result<(), FfiError> {
-        self.state.require_in_pass("BindShader")?;
-        let (pso, pass2) = resolve_shader_binding(
-            self.pipelines,
-            self.blend_pipes,
-            slot,
-            blend,
-            |&(s, b, p1, p2)| {
-                (s == slot && b == blend).then_some((p1, (!p2.is_null()).then_some(p2)))
-            },
-        )?;
-        self.active_pipe = pso;
-        self.multiply_pass2 = pass2.unwrap_or_else(core::ptr::null_mut);
-        self.state.bound = true;
-        raw_metal::set_pipeline(self.encoder, pso)
-    }
-
-    fn end_render_pass(&mut self) -> Result<(), FfiError> {
-        self.state.exit_pass()?;
-        raw_metal::end_pass(self.encoder)
-    }
-
-    fn present(&mut self, _: SurfaceId) -> Result<(), FfiError> {
-        if self.state.in_pass {
-            return Err(FfiError::PresentInsideRenderPass);
-        }
-        if self.ctx.is_some() {
-            return Ok(());
-        }
-        raw_metal::present(self.command_buffer, self.drawable)
-    }
-
-    fn finish(&mut self) -> Result<(), FfiError> {
-        self.state.finish()
-    }
 }
 
 /// Derives a stable non-zero 32-bit device identifier from a 64-bit Metal `registryID`.
@@ -1722,7 +1349,8 @@ pub(crate) mod device {
         ) -> Self {
             let atlas_cursor = ctx.atlas_staging_offset;
             Self {
-                state: MetalPassState::new(staging_ptr, staging_capacity, atlas_cursor),
+                // SAFETY: `staging_ptr` maps `staging_capacity` writable bytes for the executor's lifetime.
+                state: unsafe { MetalPassState::new(staging_ptr, staging_capacity, atlas_cursor) },
                 encoder: None,
                 pending_pass: None,
                 enc_cache: MetalEncoderCache::new(),
@@ -4818,6 +4446,214 @@ pub(crate) mod device {
                 SHARED_METAL.invalidate(&self.shared);
             }
             res
+        }
+    }
+
+    impl morf_hal_core::GpuDevice for MetalDevice {
+        fn tier_label(&self) -> &'static str {
+            Self::tier_label(self)
+        }
+
+        fn adapter_name(&self) -> &str {
+            Self::adapter_name(self)
+        }
+
+        fn adapter_driver_version(&self) -> &str {
+            Self::adapter_driver_version(self)
+        }
+
+        fn adapter_memory_mb(&self) -> (u64, u64) {
+            Self::adapter_memory_mb(self)
+        }
+
+        fn local_budget_remaining(&self) -> Option<u64> {
+            Self::local_budget_remaining(self)
+        }
+
+        fn adapter_pci_ids(&self) -> (u32, u32) {
+            Self::adapter_pci_ids(self)
+        }
+
+        fn swapchain_mode_name(&self) -> &'static str {
+            Self::swapchain_mode_name(self)
+        }
+
+        fn last_gpu_ns(&self) -> Option<u64> {
+            Self::last_gpu_ns(self)
+        }
+
+        fn direct(&self) -> bool {
+            Self::direct(self)
+        }
+
+        fn is_device_lost(&self) -> bool {
+            Self::is_device_lost(self)
+        }
+
+        fn invalidate_swapchain(&mut self) {
+            Self::invalidate_swapchain(self);
+        }
+
+        fn shrink_caches_for_oom(&mut self) {
+            Self::shrink_caches_for_oom(self);
+        }
+
+        fn set_present_config(&mut self, config: Option<PresentConfig>) {
+            Self::set_present_config(self, config);
+        }
+
+        fn attach_surface_with_alpha(
+            &mut self,
+            surface: NativeSurface,
+            width: u32,
+            height: u32,
+            transparent: bool,
+        ) -> Result<(), FfiError> {
+            Self::attach_surface_with_alpha(self, surface, width, height, transparent)
+        }
+
+        fn set_surface_transparent(&mut self, transparent: bool) {
+            Self::set_surface_transparent(self, transparent);
+        }
+
+        fn detach_surface(&mut self) {
+            Self::detach_surface(self);
+        }
+
+        fn warm_shaders(&mut self, shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {
+            let pairs: Vec<(u64, &str)> = shaders
+                .iter()
+                .filter(|s| !s.msl.is_empty())
+                .map(|s| (s.id, s.msl))
+                .collect();
+            Self::warm_shaders(self, &pairs)
+        }
+
+        fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
+            Self::register_atlas(self, desc)
+        }
+
+        fn keeps_target(&self, viewport: [u32; 2]) -> bool {
+            Self::keeps_target(self, viewport)
+        }
+
+        fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
+            Self::switches_target(self, hdr_peak, effects, damage)
+        }
+
+        fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
+            Self::set_glyph_bake(self, bake);
+        }
+
+        fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool) {
+            Self::set_frame_spec(self, has_clip, has_stroke_grad);
+        }
+
+        fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
+            Self::set_damage_tiles(self, tiles);
+        }
+
+        fn has_pending_compute(&self) -> bool {
+            Self::has_pending_compute(self)
+        }
+
+        fn ring_slot_mut(
+            &mut self,
+            len: usize,
+            slot: usize,
+            _atlas_bytes: usize,
+        ) -> Result<&mut [u8], FfiError> {
+            Self::ring_slot_mut(self, len, slot)
+        }
+
+        fn execute_frame(
+            &mut self,
+            frame: &morf_hal_core::FrameExecDesc<'_, '_>,
+        ) -> Result<DispatchStats, FfiError> {
+            Self::execute(
+                self,
+                frame.stream,
+                frame.ssbo,
+                frame.record_copies,
+                frame.atlas,
+                frame.clear_color,
+                frame.viewport,
+                frame.hdr_peak,
+                frame.damage,
+                frame.shaders,
+                frame.fx,
+            )
+        }
+
+        fn finish(&mut self) -> Result<(), FfiError> {
+            Self::finish(self)
+        }
+
+        fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
+            Self::read_target_linear(self, viewport)
+        }
+
+        fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
+            Self::read_present_rgba8(self)
+        }
+
+        fn compute_capability(&self) -> ComputeCapability {
+            Self::compute_capability(self)
+        }
+
+        fn register_compute_pipeline(&mut self, desc: ComputePipelineDesc) -> Result<(), FfiError> {
+            Self::register_compute_pipeline(self, desc)
+        }
+
+        fn destroy_compute_pipeline(&mut self, id: ComputePipelineId) -> Result<(), FfiError> {
+            Self::destroy_compute_pipeline(self, id)
+        }
+
+        fn create_compute_buffer(&mut self, desc: ComputeBufferDesc) -> Result<(), FfiError> {
+            Self::create_compute_buffer(self, desc)
+        }
+
+        fn destroy_compute_buffer(&mut self, id: ComputeBufferId) -> Result<(), FfiError> {
+            Self::destroy_compute_buffer(self, id)
+        }
+
+        fn queue_compute_op(&mut self, op: ComputeOp) -> Result<(), FfiError> {
+            Self::queue_compute_op(self, op)
+        }
+
+        fn clear_queued_compute(&mut self) {
+            Self::clear_queued_compute(self);
+        }
+
+        fn execute_compute_ops(&mut self, ops: Vec<ComputeOp>) -> Result<Option<u64>, FfiError> {
+            Self::execute_compute_ops(self, ops)
+        }
+
+        fn compute_buffer_bytes(&self) -> (usize, usize) {
+            Self::compute_buffer_bytes(self)
+        }
+
+        fn read_compute_buffer(
+            &mut self,
+            id: ComputeBufferId,
+            offset: u64,
+            size: usize,
+        ) -> Result<Vec<u8>, FfiError> {
+            Self::read_compute_buffer(self, id, offset, size)
+        }
+
+        fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
+            Self::read_atlas_rgba8(self, id)
+        }
+
+        #[cfg(feature = "scene3d")]
+        fn as_scene3d(&self) -> &dyn Scene3dExecutor {
+            self
+        }
+
+        #[cfg(feature = "scene3d")]
+        fn as_scene3d_mut(&mut self) -> &mut dyn Scene3dExecutor {
+            self
         }
     }
 

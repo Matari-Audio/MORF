@@ -215,19 +215,7 @@ const HDR_HOLD: u64 = 30;
 /// dynamically on demand when a frame uploads more bytes, e.g. a 4096×4096 RGBA8 image atlas).
 pub const ATLAS_STAGING_BYTES: usize = 20 << 20;
 
-/// Computes the exact 16-byte-aligned staging byte footprint required by `uploads` in one frame slot.
-#[must_use]
-pub fn atlas_uploads_bytes(uploads: &[AtlasUploadDesc<'_>]) -> usize {
-    let mut cursor = 0usize;
-    for up in uploads {
-        cursor = cursor.next_multiple_of(16);
-        let row_bytes =
-            (up.rect.width as usize).saturating_mul(up.format.bytes_per_texel() as usize);
-        let total = row_bytes.saturating_mul(up.rect.height as usize);
-        cursor = cursor.saturating_add(total);
-    }
-    cursor
-}
+pub use morf_hal_core::atlas_uploads_bytes;
 
 const FENCE_TIMEOUT_NS: u64 = 5_000_000_000;
 /// Software Vulkan rasterizers (e.g. lavapipe) under SyncVal + GPU-AV run orders of magnitude slower than
@@ -5623,6 +5611,244 @@ impl VulkanDevice {
             ));
         }
         self.read_image(self.post.output.image, self.post.extent, 4)
+    }
+}
+
+impl morf_hal_core::GpuDevice for VulkanDevice {
+    fn tier_label(&self) -> &'static str {
+        Self::tier_label(self)
+    }
+
+    fn adapter_name(&self) -> &str {
+        Self::adapter_name(self)
+    }
+
+    fn adapter_driver_version(&self) -> &str {
+        Self::adapter_driver_version(self)
+    }
+
+    fn adapter_memory_mb(&self) -> (u64, u64) {
+        Self::adapter_memory_mb(self)
+    }
+
+    fn local_budget_remaining(&self) -> Option<u64> {
+        Self::local_budget_remaining(self)
+    }
+
+    fn adapter_pci_ids(&self) -> (u32, u32) {
+        Self::adapter_pci_ids(self)
+    }
+
+    fn swapchain_mode_name(&self) -> &'static str {
+        Self::swapchain_mode_name(self)
+    }
+
+    fn last_gpu_ns(&self) -> Option<u64> {
+        Self::last_gpu_ns(self)
+    }
+
+    fn direct(&self) -> bool {
+        Self::direct(self)
+    }
+
+    fn is_device_lost(&self) -> bool {
+        false
+    }
+
+    fn is_fatal_error(&self, err: &FfiError) -> bool {
+        is_fatal_vulkan_error(err)
+    }
+
+    fn invalidate_swapchain(&mut self) {
+        Self::invalidate_swapchain(self);
+    }
+
+    fn shrink_caches_for_oom(&mut self) {
+        Self::shrink_caches_for_oom(self);
+    }
+
+    fn set_present_config(&mut self, config: Option<PresentConfig>) {
+        Self::set_present_config(self, config);
+    }
+
+    fn attach_surface_with_alpha(
+        &mut self,
+        surface: NativeSurface,
+        width: u32,
+        height: u32,
+        transparent: bool,
+    ) -> Result<(), FfiError> {
+        Self::attach_surface_with_alpha(self, surface, width, height, transparent)
+    }
+
+    fn set_surface_transparent(&mut self, transparent: bool) {
+        Self::set_surface_transparent(self, transparent);
+    }
+
+    fn detach_surface(&mut self) {
+        Self::detach_surface(self);
+    }
+
+    fn warm_shaders(&mut self, shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {
+        let pairs: Vec<(u64, &[u32])> = shaders
+            .iter()
+            .filter(|s| !s.spirv.is_empty())
+            .map(|s| (s.id, s.spirv))
+            .collect();
+        Self::warm_shaders(self, &pairs)
+    }
+
+    fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
+        Self::register_atlas(self, desc)
+    }
+
+    fn keeps_target(&self, viewport: [u32; 2]) -> bool {
+        Self::keeps_target(self, viewport)
+    }
+
+    fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
+        Self::switches_target(self, hdr_peak, effects, damage)
+    }
+
+    fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
+        Self::set_glyph_bake(self, bake);
+    }
+
+    fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool) {
+        Self::set_frame_spec(self, has_clip, has_stroke_grad);
+    }
+
+    fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
+        Self::set_damage_tiles(self, tiles);
+    }
+
+    fn ring_slot_mut(
+        &mut self,
+        len: usize,
+        _slot: usize,
+        atlas_bytes: usize,
+    ) -> Result<&mut [u8], FfiError> {
+        Self::ring_mut_with_atlas(self, len, atlas_bytes)
+    }
+
+    fn execute_frame(
+        &mut self,
+        frame: &morf_hal_core::FrameExecDesc<'_, '_>,
+    ) -> Result<DispatchStats, FfiError> {
+        Self::execute_effects(
+            self,
+            frame.stream,
+            frame.ssbo,
+            frame.record_copies,
+            frame.atlas,
+            frame.clear_color,
+            frame.viewport,
+            frame.hdr_peak,
+            frame.damage,
+            frame.shaders,
+            frame.fx,
+        )
+    }
+
+    fn finish(&mut self) -> Result<(), FfiError> {
+        Self::finish(self)
+    }
+
+    fn read_target_linear(&mut self, _viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
+        Self::read_target_linear(self)
+    }
+
+    fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
+        Self::read_present_rgba8(self)
+    }
+
+    fn compute_capability(&self) -> morf_hal_core::ComputeCapability {
+        Self::compute_capability(self)
+    }
+
+    fn register_compute_pipeline(
+        &mut self,
+        desc: morf_hal_core::ComputePipelineDesc,
+    ) -> Result<(), FfiError> {
+        if desc.spirv.is_empty() {
+            return Err(FfiError::Backend("compute pipeline missing SPIR-V payload"));
+        }
+        Self::register_compute_pipeline(self, desc)
+    }
+
+    fn destroy_compute_pipeline(
+        &mut self,
+        id: morf_hal_core::ComputePipelineId,
+    ) -> Result<(), FfiError> {
+        Self::destroy_compute_pipeline(self, id)
+    }
+
+    fn create_compute_buffer(
+        &mut self,
+        desc: morf_hal_core::ComputeBufferDesc,
+    ) -> Result<(), FfiError> {
+        Self::create_compute_buffer(self, desc)
+    }
+
+    fn destroy_compute_buffer(
+        &mut self,
+        id: morf_hal_core::ComputeBufferId,
+    ) -> Result<(), FfiError> {
+        Self::destroy_compute_buffer(self, id)
+    }
+
+    fn queue_compute_op(&mut self, op: morf_hal_core::ComputeOp) -> Result<(), FfiError> {
+        if let morf_hal_core::ComputeOp::RegisterPipeline(ref desc) = op
+            && desc.spirv.is_empty()
+        {
+            return Err(FfiError::Backend("compute pipeline missing SPIR-V payload"));
+        }
+        Self::queue_compute_op(self, op)
+    }
+
+    fn clear_queued_compute(&mut self) {
+        Self::clear_queued_compute(self);
+    }
+
+    fn execute_compute_ops(
+        &mut self,
+        ops: Vec<morf_hal_core::ComputeOp>,
+    ) -> Result<Option<u64>, FfiError> {
+        for op in &ops {
+            if let morf_hal_core::ComputeOp::RegisterPipeline(desc) = op
+                && desc.spirv.is_empty()
+            {
+                return Err(FfiError::Backend("compute pipeline missing SPIR-V payload"));
+            }
+        }
+        Self::execute_compute_ops(self, ops)
+    }
+
+    fn compute_buffer_bytes(&self) -> (usize, usize) {
+        Self::compute_buffer_bytes(self)
+    }
+
+    fn read_compute_buffer(
+        &mut self,
+        id: morf_hal_core::ComputeBufferId,
+        offset: u64,
+        size: usize,
+    ) -> Result<Vec<u8>, FfiError> {
+        Self::read_compute_buffer(self, id, offset, size)
+    }
+
+    fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
+        Self::read_atlas_rgba8(self, id)
+    }
+
+    #[cfg(feature = "scene3d")]
+    fn as_scene3d(&self) -> &dyn morf_hal_core::scene3d::Scene3dExecutor {
+        self
+    }
+
+    #[cfg(feature = "scene3d")]
+    fn as_scene3d_mut(&mut self) -> &mut dyn morf_hal_core::scene3d::Scene3dExecutor {
+        self
     }
 }
 

@@ -7,6 +7,7 @@
 pub mod arena;
 pub mod atlas;
 pub mod compute;
+pub mod device;
 pub mod effects;
 pub mod ffi;
 pub mod resilience;
@@ -26,6 +27,7 @@ pub use compute::{
     ComputePipelineDesc, ComputePipelineId, ComputeReceipt, MAX_COMPUTE_BINDINGS,
     MAX_COMPUTE_PUSH_BYTES,
 };
+pub use device::{FrameExecDesc, GpuDevice, atlas_uploads_bytes};
 pub use effects::{GpuBackdrop, GpuEffectOp, GpuFrameEffects, GpuLayer, intersect_parent_area};
 pub use ffi::{
     CommandStream as FfiCommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError,
