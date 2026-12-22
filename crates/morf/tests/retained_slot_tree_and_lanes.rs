@@ -5,12 +5,12 @@
 use std::sync::Arc;
 
 use morf::geometry::Point;
-use morf::geometry::vector::{Cap, Draw, Join, Paint, Path, StrokeStyle};
+use morf::geometry::vector::{Cap, ColorStop, Draw, Join, Paint, Path, StrokeStyle};
 use morf::host::{Driver, View};
 use morf::prelude::*;
 use morf::{
-    Button, Input, Key, KeyPress, LaneId, LaneValue, Mods, Pixmap, PointerInput, Size,
-    SoftwareRenderer, Ui,
+    Button, Image, ImageFormat, ImageStyle, Input, Key, KeyPress, LaneId, LaneValue, Mods, Pixmap,
+    PointerInput, Size, SoftwareRenderer, Ui, ValueToneMap,
 };
 
 struct Rng(u64);
@@ -1392,4 +1392,91 @@ fn unresolved_dropped_ui_memo_lays_out_paints_and_hit_tests_without_panicking() 
     ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
     ui.end_frame(stale_root);
     ren.render_scene_scaled(ui.scene(), 1.0, &mut px);
+}
+
+fn render_image_frame(
+    ui: &mut Ui,
+    ren: &mut SoftwareRenderer,
+    img: &Image,
+    tone_map: Option<ValueToneMap>,
+) -> Vec<u8> {
+    let mut px = Pixmap::new(32, 32);
+    ui.begin_frame(Input::default(), Size::new(32.0, 32.0), 1.0 / 60.0);
+    let draw = Draw::image_styled(
+        morf::geometry::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 32.0,
+            h: 32.0,
+        },
+        img.clone(),
+        ImageStyle::default().with_tone_map(tone_map),
+    );
+    ui.end_frame(canvas(vec![draw]).w(32.0).h(32.0));
+    ren.render_scene_scaled(ui.scene(), 1.0, &mut px);
+    px.data().to_vec()
+}
+
+fn value_image_with_ramp(end_rgba: [f32; 4]) -> Image {
+    let img = Image::blank(4, 4, ImageFormat::R8);
+    img.write([0, 0, 4, 4], &[128u8; 16]);
+    img.with_ramp(vec![
+        ColorStop {
+            offset: 0.0,
+            rgba: [0.0, 0.0, 0.0, 1.0],
+        },
+        ColorStop {
+            offset: 1.0,
+            rgba: end_rgba,
+        },
+    ])
+}
+
+fn assert_draw_image_repaints(
+    before: (&Image, Option<ValueToneMap>),
+    after: (&Image, Option<ValueToneMap>),
+) {
+    let (mut ui, mut ren) = (Ui::new(Look::StudioDark), SoftwareRenderer::new(32, 32));
+    let frame_before = render_image_frame(&mut ui, &mut ren, before.0, before.1);
+    let frame_retained = render_image_frame(&mut ui, &mut ren, after.0, after.1);
+    let frame_fresh = render_image_frame(
+        &mut Ui::new(Look::StudioDark),
+        &mut SoftwareRenderer::new(32, 32),
+        after.0,
+        after.1,
+    );
+    assert!(frame_before != frame_fresh, "inputs must differ visibly");
+    assert!(frame_retained == frame_fresh, "retained frame is stale");
+}
+
+#[test]
+fn draw_image_tone_map_change_repaints() {
+    let img = value_image_with_ramp([1.0, 1.0, 1.0, 1.0]);
+    assert_draw_image_repaints(
+        (
+            &img,
+            Some(ValueToneMap {
+                cutoff: 0.0,
+                base: 0.0,
+                inv_span: 1.0,
+                gamma: 1.0,
+            }),
+        ),
+        (
+            &img,
+            Some(ValueToneMap {
+                cutoff: 0.9,
+                base: 0.0,
+                inv_span: 1.0,
+                gamma: 1.0,
+            }),
+        ),
+    );
+}
+
+#[test]
+fn draw_image_ramp_change_repaints() {
+    let red = value_image_with_ramp([1.0, 0.0, 0.0, 1.0]);
+    let blue = value_image_with_ramp([0.0, 0.0, 1.0, 1.0]);
+    assert_draw_image_repaints((&red, None), (&blue, None));
 }

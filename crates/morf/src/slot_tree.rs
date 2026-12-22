@@ -1287,8 +1287,9 @@ fn hash_el_paint_own(el: &El, env: &ReconcileEnv<'_>) -> (u64, bool, bool) {
         ElKind::Text(t) => k = k.u64(8).str(t),
         ElKind::Icon(ch) => k = k.u64(9).u64(u64::from(*ch)),
         ElKind::Image(img) => {
-            k = k.u64(10).u64(img.content_hash());
-            for st in img.ramp() {
+            let ramp = img.ramp();
+            k = k.u64(10).u64(img.content_hash()).u64(ramp.len() as u64);
+            for st in ramp {
                 k = k
                     .f32(st.offset)
                     .f32(st.rgba[0])
@@ -1939,6 +1940,7 @@ fn hash_draws_key(mut k: CanvasKey, draws: &[Draw]) -> CanvasKey {
                 k
             }
             Draw::Image { rect, image, style } => {
+                let ramp = image.ramp();
                 let mut k = k
                     .u64(10)
                     .f32(rect.x)
@@ -1946,6 +1948,16 @@ fn hash_draws_key(mut k: CanvasKey, draws: &[Draw]) -> CanvasKey {
                     .f32(rect.w)
                     .f32(rect.h)
                     .u64(image.content_hash())
+                    .u64(ramp.len() as u64);
+                for st in ramp {
+                    k = k
+                        .f32(st.offset)
+                        .f32(st.rgba[0])
+                        .f32(st.rgba[1])
+                        .f32(st.rgba[2])
+                        .f32(st.rgba[3]);
+                }
+                k = k
                     .u64(style.filter as u64)
                     .u64(style.fit as u64)
                     .f32(style.tint[0])
@@ -1957,10 +1969,19 @@ fn hash_draws_key(mut k: CanvasKey, draws: &[Draw]) -> CanvasKey {
                     .f32(style.radii[2])
                     .f32(style.radii[3])
                     .f32(style.texel_scale);
-                if let Some(ins) = style.nine_slice {
-                    k = k.u64(1).f32(ins[0]).f32(ins[1]).f32(ins[2]).f32(ins[3]);
+                k = match style.nine_slice {
+                    None => k.u64(0),
+                    Some(ins) => k.u64(1).f32(ins[0]).f32(ins[1]).f32(ins[2]).f32(ins[3]),
+                };
+                match style.tone_map {
+                    None => k.u64(0),
+                    Some(tm) => k
+                        .u64(1)
+                        .f32(tm.cutoff)
+                        .f32(tm.base)
+                        .f32(tm.inv_span)
+                        .f32(tm.gamma),
                 }
-                k
             }
             Draw::Text(t) => {
                 let mut k = k
