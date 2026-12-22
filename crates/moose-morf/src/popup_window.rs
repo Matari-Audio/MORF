@@ -1,0 +1,684 @@
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![deny(unsafe_code)]
+//! Generic native OS floating popup window host backed by [`EditorWindows`].
+//!
+//! [`PopupWindowHost`] reconciles a caller-owned list of desired modal or utility dialogs (such as
+//! Settings, About, Diagnostics, or License panels) against native OS top-level child windows,
+//! with automatic graceful fallback to embedded overlay rendering whenever top-level windows are
+//! unsupported, refused by the platform, disabled, or running under Wine/yabridge.
+
+use std::cell::{Cell, RefCell};
+use std::fmt::{self, Debug};
+use std::rc::Rc;
+
+use morf::host::View;
+use morf::{El, HostBounds, Key, Mods, ResizePolicy, Size, Ui, ViewportState};
+use morf_os::{
+    Backdrop, OpenedWindow, Placement, PluginWindowEvent, UserIntent, WindowId, WindowRefused,
+    WindowRequest, clamp_size_to_bounds,
+};
+
+use crate::plugin::EditorWindows;
+
+type OpenReply = Rc<RefCell<Option<Result<OpenedWindow, WindowRefused>>>>;
+
+/// Returns `true` when native top-level floating popup windows are supported in this host session.
+///
+/// Checks [`WindowCaps::windows`](morf_os::WindowCaps::windows) and excludes Wine/yabridge
+/// sessions on Windows where plugin-owned top-level child windows can behave unreliably across
+/// bridge layers.
+#[must_use]
+pub fn supports_native_popups(wins: &EditorWindows) -> bool {
+    wins.caps().windows && !under_wine()
+}
+
+/// True when running under Wine/yabridge (`ntdll.dll` exports `wine_get_version`).
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "query ntdll.dll for wine_get_version to detect Wine/yabridge sessions"
+)]
+fn under_wine() -> bool {
+    use std::ffi::{c_char, c_void};
+    unsafe extern "system" {
+        fn GetModuleHandleA(module_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
+    }
+    // SAFETY: `ntdll.dll` is loaded in every Win32 process, both symbol names are static
+    // NUL-terminated C strings, and neither lookup mutates Rust-owned memory.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr());
+        !ntdll.is_null() && !GetProcAddress(ntdll, c"wine_get_version".as_ptr()).is_null()
+    }
+}
+
+#[cfg(not(windows))]
+const fn under_wine() -> bool {
+    false
+}
+
+/// Specification for a native floating popup window managed by [`PopupWindowHost`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PopupWindowSpec {
+    /// Window title displayed in the OS title bar.
+    pub title: String,
+    /// Initial logical `(width, height)` in points.
+    pub size: (u32, u32),
+    /// Minimum logical `(width, height)` in points.
+    pub min_size: (u32, u32),
+    /// Optional maximum logical `(width, height)` in points used to clamp `size`.
+    pub max_size: Option<(u32, u32)>,
+    /// Whether the user may resize the popup window.
+    pub resizable: bool,
+    /// Initial placement relative to the parent plugin editor.
+    pub placement: Placement,
+    /// Requested OS backdrop material (clamped by the platform to `WindowCaps::backdrop`).
+    pub backdrop: Backdrop,
+    /// Whether the window requests input focus when opened.
+    pub focus: bool,
+}
+
+impl Default for PopupWindowSpec {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            size: (420, 320),
+            min_size: (280, 200),
+            max_size: None,
+            resizable: true,
+            placement: Placement::Centered,
+            backdrop: Backdrop::Opaque,
+            focus: true,
+        }
+    }
+}
+
+impl PopupWindowSpec {
+    /// Creates a modal floating dialog spec with `title` and initial logical `size`.
+    ///
+    /// Defaults to `min_size = size`, `max_size = None`, `resizable = true`,
+    /// `placement = Placement::Centered`, `backdrop = Backdrop::Opaque`, and `focus = true`.
+    #[must_use]
+    pub fn new(title: impl Into<String>, size: (u32, u32)) -> Self {
+        let clamped = (size.0.max(1), size.1.max(1));
+        Self {
+            title: title.into(),
+            size: clamped,
+            min_size: clamped,
+            max_size: None,
+            resizable: true,
+            placement: Placement::Centered,
+            backdrop: Backdrop::Opaque,
+            focus: true,
+        }
+    }
+
+    /// Sets the window title displayed in the OS title bar.
+    #[must_use]
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    /// Sets the minimum logical `(width, height)` in points.
+    #[must_use]
+    pub fn min_size(mut self, min_size: (u32, u32)) -> Self {
+        self.min_size = (min_size.0.max(1), min_size.1.max(1));
+        self
+    }
+
+    /// Sets an upper logical `(width, height)` bound in points.
+    #[must_use]
+    pub fn max_size(mut self, max_size: (u32, u32)) -> Self {
+        self.max_size = Some((max_size.0.max(1), max_size.1.max(1)));
+        self
+    }
+
+    /// Sets whether the user can resize the floating popup window.
+    #[must_use]
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+
+    /// Sets the initial placement relative to the parent plugin editor.
+    #[must_use]
+    pub fn placement(mut self, placement: Placement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    /// Sets the requested OS backdrop material.
+    #[must_use]
+    pub fn backdrop(mut self, backdrop: Backdrop) -> Self {
+        self.backdrop = backdrop;
+        self
+    }
+
+    /// Sets whether the popup window requests focus upon opening.
+    #[must_use]
+    pub fn focus(mut self, focus: bool) -> Self {
+        self.focus = focus;
+        self
+    }
+
+    /// Converts this specification into a [`WindowRequest`], clamping `size` to `[min_size, max_size]`.
+    #[must_use]
+    pub fn to_window_request(&self) -> WindowRequest {
+        let min_size = (self.min_size.0.max(1), self.min_size.1.max(1));
+        let size = clamp_size_to_bounds(self.size, min_size, self.max_size, None);
+        WindowRequest {
+            title: self.title.clone(),
+            size,
+            min_size,
+            resizable: self.resizable,
+            backdrop: self.backdrop,
+            placement: self.placement,
+            focus: self.focus,
+        }
+    }
+}
+
+enum EntryState {
+    Opening {
+        reply: OpenReply,
+        opened_title: String,
+        opened_backdrop: Backdrop,
+        focus_on_open: bool,
+    },
+    Open {
+        id: WindowId,
+        granted_backdrop: Backdrop,
+    },
+}
+
+struct Entry<K> {
+    key: K,
+    title: String,
+    backdrop: Backdrop,
+    closed_by_host: Rc<Cell<bool>>,
+    dropped_unexpectedly: Rc<Cell<bool>>,
+    state: EntryState,
+}
+
+/// Reusable editor-thread controller reconciling keyed floating popup dialogs against
+/// [`EditorWindows`], with automatic fallback to embedded overlays when native windows are
+/// unavailable or refused.
+pub struct PopupWindowHost<K> {
+    enabled: bool,
+    refused: bool,
+    entries: Vec<Entry<K>>,
+    orphaned: Vec<OpenReply>,
+    closed: Vec<K>,
+    pending_raise: Vec<K>,
+    revision: Rc<Cell<u64>>,
+}
+
+impl<K: Debug> Debug for PopupWindowHost<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PopupWindowHost")
+            .field("enabled", &self.enabled)
+            .field("refused", &self.refused)
+            .field("open_entries", &self.entries.len())
+            .field("orphaned", &self.orphaned.len())
+            .field("pending_closed", &self.closed)
+            .finish()
+    }
+}
+
+impl<K> Default for PopupWindowHost<K> {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl<K> Drop for PopupWindowHost<K> {
+    fn drop(&mut self) {
+        for entry in &self.entries {
+            entry.closed_by_host.set(true);
+        }
+    }
+}
+
+impl<K> PopupWindowHost<K> {
+    /// Creates a new popup window host. Pass `enabled = supports_native_popups(&wins)` (or a user
+    /// preference combined with it) to start enabled only when native windows are supported.
+    #[must_use]
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            refused: false,
+            entries: Vec::new(),
+            orphaned: Vec::new(),
+            closed: Vec::new(),
+            pending_raise: Vec::new(),
+            revision: Rc::new(Cell::new(1)),
+        }
+    }
+
+    /// Returns `true` while native popup hosting is enabled and has not been refused by the
+    /// platform.
+    #[must_use]
+    pub const fn is_native_active(&self) -> bool {
+        self.enabled && !self.refused
+    }
+
+    /// Enables or disables native floating popups. Disabling closes open native popups on the next
+    /// [`Self::sync`] (or immediately via [`Self::close_all`]). Platform refusal remains sticky.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    /// Bumps the shared revision counter so all open child popup views rebuild on their next tick.
+    pub fn bump_revision(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
+    /// Number of currently tracked popup entries (both opening and open).
+    #[must_use]
+    pub fn open_count(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
+    /// Requests that the open popup window for `key` be raised and focused on the next
+    /// [`Self::sync`] without reopening it.
+    pub fn raise(&mut self, key: K) {
+        if !self.pending_raise.contains(&key) {
+            self.pending_raise.push(key);
+        }
+    }
+
+    /// Drains keys of popup windows closed by the user/OS since the last call.
+    pub fn take_closed(&mut self) -> Vec<K> {
+        std::mem::take(&mut self.closed)
+    }
+
+    /// Returns `true` if `key` currently has an opening or open native popup window.
+    #[must_use]
+    pub fn is_key_open(&self, key: K) -> bool {
+        self.entries.iter().any(|e| e.key == key)
+    }
+
+    /// Returns the granted (or pending requested) [`Backdrop`] for `key`, if currently tracked.
+    #[must_use]
+    pub fn granted_backdrop(&self, key: K) -> Option<Backdrop> {
+        self.entries
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| match e.state {
+                EntryState::Open {
+                    granted_backdrop, ..
+                } => granted_backdrop,
+                EntryState::Opening { .. } => e.backdrop,
+            })
+    }
+
+    /// Polls pending open replies and OS window lifecycle events.
+    ///
+    /// Safe to call from [`View::changed`] so an idle main editor wakes immediately when a popup
+    /// window is closed by the user or refused by the platform. Returns `true` if any popup
+    /// closed, promoted to open, or fell back to embedded mode.
+    pub fn poll(&mut self, wins: &EditorWindows) -> bool {
+        let mut changed = self.reap_orphaned(wins);
+
+        if !self.is_native_active() {
+            return changed;
+        }
+
+        let mut refused = false;
+        let mut promoted = false;
+        let mut focus_after_open = Vec::new();
+        for entry in &mut self.entries {
+            let resolved = match &entry.state {
+                EntryState::Opening {
+                    reply,
+                    opened_title,
+                    opened_backdrop,
+                    focus_on_open,
+                } => reply
+                    .borrow()
+                    .as_ref()
+                    .copied()
+                    .map(|res| (res, opened_title.clone(), *opened_backdrop, *focus_on_open)),
+                EntryState::Open { .. } => None,
+            };
+            if let Some((result, opened_title, opened_backdrop, focus_on_open)) = resolved {
+                match result {
+                    Ok(opened) => {
+                        if entry.title != opened_title {
+                            wins.set_title(opened.id, &entry.title);
+                        }
+                        let granted_backdrop = if entry.backdrop != opened_backdrop {
+                            wins.set_backdrop(opened.id, entry.backdrop);
+                            Backdrop::grant(entry.backdrop, wins.caps())
+                        } else {
+                            opened.backdrop
+                        };
+                        entry.state = EntryState::Open {
+                            id: opened.id,
+                            granted_backdrop,
+                        };
+                        if focus_on_open {
+                            focus_after_open.push(opened.id);
+                        }
+                        promoted = true;
+                    }
+                    Err(_reason) => {
+                        refused = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if promoted {
+            self.bump_revision();
+            changed = true;
+        }
+
+        if refused {
+            self.refused = true;
+            self.close_all(wins);
+            return true;
+        }
+
+        if !focus_after_open.is_empty() {
+            let intent_meta = wins.take_intent().map(|i| (i.serial(), i.time_ms()));
+            for id in focus_after_open {
+                let intent = match intent_meta {
+                    Some((serial, time_ms)) => UserIntent::from_input(serial, time_ms),
+                    None => UserIntent::from_input(0, 0),
+                };
+                wins.focus(id, intent);
+            }
+        }
+
+        // Drain OS lifecycle events (title-bar / WM close).
+        let mut newly_closed = Vec::new();
+        for ev in wins.drain_events() {
+            if let PluginWindowEvent::Closed(id) = ev
+                && let Some(pos) = self
+                    .entries
+                    .iter()
+                    .position(|e| matches!(e.state, EntryState::Open { id: eid, .. } if eid == id))
+            {
+                newly_closed.push(self.entries.remove(pos).key);
+            }
+        }
+
+        // Defensive check: remove any Open entry whose native window is no longer live.
+        self.entries.retain(|entry| match entry.state {
+            EntryState::Open { id, .. }
+                if !wins.is_open(id) || entry.dropped_unexpectedly.get() =>
+            {
+                newly_closed.push(entry.key);
+                false
+            }
+            _ => true,
+        });
+
+        for key in newly_closed {
+            self.push_closed(key);
+            changed = true;
+        }
+
+        changed
+    }
+
+    /// Reconciles native floating popup windows against `desired`.
+    ///
+    /// Returns `true` when native popups are active and the caller should skip embedded overlay
+    /// rendering for these panels. Returns `false` when native popups are disabled, unsupported by
+    /// the host (`!supports_native_popups(wins)`), or refused by the platform, in which case the
+    /// caller should render embedded overlays instead.
+    pub fn sync<F>(
+        &mut self,
+        wins: &EditorWindows,
+        desired: &[(K, PopupWindowSpec)],
+        mut build_view: F,
+    ) -> bool
+    where
+        F: FnMut(K) -> Box<dyn View>,
+    {
+        let _ = self.poll(wins);
+
+        if !self.is_native_active() || !supports_native_popups(wins) {
+            self.close_all(wins);
+            return false;
+        }
+
+        // Close windows no longer present in `desired`.
+        let mut i = 0;
+        while i < self.entries.len() {
+            let key = self.entries[i].key;
+            if !desired.iter().any(|(k, _)| *k == key) {
+                let removed = self.entries.remove(i);
+                self.close_entry(wins, removed);
+            } else {
+                i += 1;
+            }
+        }
+
+        // Lazily consume single-use UserIntent only if we open or focus a window.
+        let mut cached_intent: Option<Option<(u32, u32)>> = None;
+        let mut next_intent = || {
+            let meta = *cached_intent
+                .get_or_insert_with(|| wins.take_intent().map(|i| (i.serial(), i.time_ms())));
+            match meta {
+                Some((serial, time_ms)) => UserIntent::from_input(serial, time_ms),
+                None => UserIntent::from_input(0, 0),
+            }
+        };
+
+        // Reconcile metadata updates and open newly desired popups.
+        for (key, spec) in desired {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.key == *key) {
+                if entry.title != spec.title {
+                    entry.title.clone_from(&spec.title);
+                    if let EntryState::Open { id, .. } = entry.state {
+                        wins.set_title(id, &entry.title);
+                    }
+                }
+                if entry.backdrop != spec.backdrop {
+                    entry.backdrop = spec.backdrop;
+                    if let EntryState::Open {
+                        id,
+                        granted_backdrop,
+                    } = &mut entry.state
+                    {
+                        wins.set_backdrop(*id, entry.backdrop);
+                        *granted_backdrop = Backdrop::grant(entry.backdrop, wins.caps());
+                    }
+                }
+                continue;
+            }
+
+            // Do not immediately reopen a window that the user just closed and the caller has not
+            // yet acknowledged via `take_closed()`.
+            if self.closed.contains(key) {
+                continue;
+            }
+
+            let req = spec.to_window_request();
+            let closed_by_host = Rc::new(Cell::new(false));
+            let dropped_unexpectedly = Rc::new(Cell::new(false));
+            let wrapped = PopupChildView {
+                inner: build_view(*key),
+                revision: Rc::clone(&self.revision),
+                seen_revision: 0,
+                warmup_frames: 2,
+                closed_by_host: Rc::clone(&closed_by_host),
+                dropped_unexpectedly: Rc::clone(&dropped_unexpectedly),
+            };
+            let reply = wins.queue_open(req, next_intent(), wrapped);
+            self.entries.push(Entry {
+                key: *key,
+                title: spec.title.clone(),
+                backdrop: spec.backdrop,
+                closed_by_host,
+                dropped_unexpectedly,
+                state: EntryState::Opening {
+                    reply,
+                    opened_title: spec.title.clone(),
+                    opened_backdrop: spec.backdrop,
+                    focus_on_open: false,
+                },
+            });
+        }
+
+        // Focus/raise requested open windows (or defer focus until an Opening window resolves).
+        for key in std::mem::take(&mut self.pending_raise) {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
+                match &mut entry.state {
+                    EntryState::Open { id, .. } => wins.focus(*id, next_intent()),
+                    EntryState::Opening { focus_on_open, .. } => *focus_on_open = true,
+                }
+            }
+        }
+
+        if !self.entries.is_empty() {
+            self.bump_revision();
+        }
+
+        true
+    }
+
+    /// Closes all tracked popup windows and reaps any resolved orphaned open replies.
+    pub fn close_all(&mut self, wins: &EditorWindows) {
+        self.pending_raise.clear();
+        let entries = std::mem::take(&mut self.entries);
+        for entry in entries {
+            self.close_entry(wins, entry);
+        }
+        let _ = self.reap_orphaned(wins);
+    }
+
+    fn close_entry(&mut self, wins: &EditorWindows, entry: Entry<K>) {
+        entry.closed_by_host.set(true);
+        match entry.state {
+            EntryState::Open { id, .. } => wins.close(id),
+            EntryState::Opening { reply, .. } => {
+                let resolved = reply.borrow().as_ref().copied();
+                match resolved {
+                    Some(Ok(opened)) => wins.close(opened.id),
+                    Some(Err(_)) => {}
+                    None => self.orphaned.push(reply),
+                }
+            }
+        }
+    }
+
+    fn reap_orphaned(&mut self, wins: &EditorWindows) -> bool {
+        let mut reaped = false;
+        self.orphaned.retain(|reply| {
+            let Some(res) = reply.borrow().as_ref().copied() else {
+                return true;
+            };
+            if let Ok(opened) = res {
+                wins.close(opened.id);
+            }
+            reaped = true;
+            false
+        });
+        reaped
+    }
+
+    fn push_closed(&mut self, key: K) {
+        if !self.closed.contains(&key) {
+            self.closed.push(key);
+        }
+    }
+}
+
+/// Thin wrapper around a caller-supplied child [`View`] providing warmup ticks, revision-driven
+/// invalidation, reflow-by-default resizing, and unexpected-drop tracking.
+struct PopupChildView {
+    inner: Box<dyn View>,
+    revision: Rc<Cell<u64>>,
+    seen_revision: u64,
+    warmup_frames: u8,
+    closed_by_host: Rc<Cell<bool>>,
+    dropped_unexpectedly: Rc<Cell<bool>>,
+}
+
+impl Drop for PopupChildView {
+    fn drop(&mut self) {
+        if !self.closed_by_host.get() {
+            self.dropped_unexpectedly.set(true);
+        }
+    }
+}
+
+impl View for PopupChildView {
+    fn build(&mut self, ui: &mut Ui) -> El {
+        self.warmup_frames = self.warmup_frames.saturating_sub(1);
+        self.seen_revision = self.revision.get();
+        self.inner.build(ui)
+    }
+
+    fn changed(&mut self) -> bool {
+        self.warmup_frames > 0 || self.revision.get() != self.seen_revision || self.inner.changed()
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.warmup_frames > 0 || self.inner.wants_frame()
+    }
+
+    fn after_frame(&mut self, ui: &mut Ui) {
+        self.inner.after_frame(ui);
+    }
+
+    fn cancel(&mut self, ui: &mut Ui) {
+        self.inner.cancel(ui);
+    }
+
+    fn zoom(&self, window: Size) -> f64 {
+        self.inner.zoom(window)
+    }
+
+    fn host_bounds(&self) -> Option<HostBounds> {
+        self.inner.host_bounds()
+    }
+
+    fn resize_policy(&self) -> Option<ResizePolicy> {
+        self.inner.resize_policy().or(Some(ResizePolicy::Reflow))
+    }
+
+    fn base_size(&self) -> Option<Size> {
+        self.inner.base_size()
+    }
+
+    fn user_scale_override(&self) -> Option<f32> {
+        self.inner.user_scale_override()
+    }
+
+    fn request_resize(&mut self, width: u32, height: u32) -> bool {
+        self.inner.request_resize(width, height)
+    }
+
+    fn rescaled(&mut self, scale: f64, logical: (u32, u32)) {
+        self.inner.rescaled(scale, logical);
+    }
+
+    fn viewport_changed(&mut self, viewport: &ViewportState) {
+        self.inner.viewport_changed(viewport);
+    }
+
+    fn claims_key(&self, key: &Key, mods: Mods) -> bool {
+        self.inner.claims_key(key, mods)
+    }
+
+    fn still(&self, ui: &Ui) -> bool {
+        self.inner.still(ui)
+    }
+
+    fn hover_only_on_target_change(&self, ui: &Ui) -> bool {
+        self.inner.hover_only_on_target_change(ui)
+    }
+
+    fn min_size(&self) -> Size {
+        self.inner.min_size()
+    }
+}

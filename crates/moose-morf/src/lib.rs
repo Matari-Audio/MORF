@@ -1,4 +1,5 @@
-#![forbid(unsafe_code)]
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![deny(unsafe_code)]
 //! `moose-morf`: moose (VST3, CLAP, AU, AAX) plugin editors on MORF 2. [`PluginEditor`] is the
 //! whole moose `Editor`, [`Params`] binds controls to moose params, [`kit`] holds the shared
 //! widgets, [`testing`] the headless harness, and [`MorfEditor`] the window, renderer and GPU path.
@@ -20,6 +21,7 @@ pub mod guard;
 pub mod images;
 pub mod kit;
 pub mod plugin;
+pub mod popup_window;
 pub mod testing;
 
 pub use diagnostics::{diagnostics_log_dir, gpu_forced_cpu, sentinel_dir};
@@ -53,6 +55,7 @@ pub use morf_os::{
 pub use plugin::{
     EditorBoundsHandle, EditorWindows, Param, Params, PluginEditor, PluginWindowManager, WakeSlot,
 };
+pub use popup_window::{PopupWindowHost, PopupWindowSpec, supports_native_popups};
 
 use std::sync::{
     Arc,
