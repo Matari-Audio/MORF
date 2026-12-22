@@ -187,6 +187,176 @@ impl From<Polarity> for ModPolarity {
     }
 }
 
+/// How a modulation route combines its shaped signal with a target parameter's base value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ModMode {
+    /// Adds `depth * signal` to the target's base value (default).
+    #[default]
+    Add,
+    /// Scales the target's base value multiplicatively.
+    Multiply,
+}
+
+impl ModMode {
+    /// Switches between [`Self::Add`] and [`Self::Multiply`].
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Add => Self::Multiply,
+            Self::Multiply => Self::Add,
+        }
+    }
+
+    /// Short uppercase tag suitable for compact inspector chips.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Add => "ADD",
+            Self::Multiply => "MUL",
+        }
+    }
+
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Add => "Add",
+            Self::Multiply => "Multiply",
+        }
+    }
+}
+
+/// Optional input/output range remapping and exponential curvature applied to a route's source
+/// signal before depth scaling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModRemap {
+    /// Lower bound of the input window.
+    pub in_min: f32,
+    /// Upper bound of the input window.
+    pub in_max: f32,
+    /// Output value mapped from `in_min`.
+    pub out_min: f32,
+    /// Output value mapped from `in_max`.
+    pub out_max: f32,
+    /// Exponential curvature in `-1.0..=1.0` (`0.0` is linear).
+    pub curve: f32,
+}
+
+impl Default for ModRemap {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl ModRemap {
+    /// Steepness factor for exponential curvature (`curve` in `-1.0..=1.0`).
+    const CURVE_STEEP: f64 = 8.0;
+
+    /// Constructs a sanitized [`ModRemap`], clamping `curve` to `-1.0..=1.0` and replacing any
+    /// non-finite endpoints with safe finite defaults.
+    #[must_use]
+    pub fn new(in_min: f32, in_max: f32, out_min: f32, out_max: f32, curve: f32) -> Self {
+        Self {
+            in_min: if in_min.is_finite() { in_min } else { 0.0 },
+            in_max: if in_max.is_finite() { in_max } else { 1.0 },
+            out_min: if out_min.is_finite() { out_min } else { 0.0 },
+            out_max: if out_max.is_finite() { out_max } else { 1.0 },
+            curve: if curve.is_finite() {
+                curve.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// Unipolar identity remap (`0.0..=1.0 -> 0.0..=1.0`, linear).
+    #[must_use]
+    pub const fn identity() -> Self {
+        Self {
+            in_min: 0.0,
+            in_max: 1.0,
+            out_min: 0.0,
+            out_max: 1.0,
+            curve: 0.0,
+        }
+    }
+
+    /// Bipolar identity remap (`-1.0..=1.0 -> -1.0..=1.0`, linear).
+    #[must_use]
+    pub const fn bipolar_identity() -> Self {
+        Self {
+            in_min: -1.0,
+            in_max: 1.0,
+            out_min: -1.0,
+            out_max: 1.0,
+            curve: 0.0,
+        }
+    }
+
+    /// Identity remap matching `polarity`'s natural signal domain.
+    #[must_use]
+    pub const fn for_polarity(polarity: ModPolarity) -> Self {
+        match polarity {
+            ModPolarity::Unipolar => Self::identity(),
+            ModPolarity::Bipolar => Self::bipolar_identity(),
+        }
+    }
+
+    /// Returns a copy of this remap with `curve` clamped to `-1.0..=1.0`.
+    #[must_use]
+    pub fn with_curve(mut self, curve: f32) -> Self {
+        self.curve = if curve.is_finite() {
+            curve.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Returns `true` when this remap is linear and passes `[in_min, in_max]` through unchanged.
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.curve.abs() <= 1e-6
+            && (self.in_min - self.out_min).abs() <= 1e-6
+            && (self.in_max - self.out_max).abs() <= 1e-6
+    }
+
+    /// Evaluates this remap deterministically at `input`, mapping `[in_min, in_max]` through the
+    /// curvature transfer into `[out_min, out_max]` (supports inverted input or output ranges).
+    #[must_use]
+    pub fn eval(&self, input: f32) -> f32 {
+        let out_min = if self.out_min.is_finite() {
+            self.out_min
+        } else {
+            0.0
+        };
+        let out_max = if self.out_max.is_finite() {
+            self.out_max
+        } else {
+            1.0
+        };
+        if !input.is_finite() || !self.in_min.is_finite() || !self.in_max.is_finite() {
+            return out_min;
+        }
+        let span = f64::from(self.in_max) - f64::from(self.in_min);
+        if span.abs() <= 1e-7 {
+            return out_min;
+        }
+        let t = ((f64::from(input) - f64::from(self.in_min)) / span).clamp(0.0, 1.0);
+        let k = if self.curve.is_finite() {
+            f64::from(self.curve.clamp(-1.0, 1.0)) * Self::CURVE_STEEP
+        } else {
+            0.0
+        };
+        let shaped = if k.abs() < 1e-4 {
+            t
+        } else {
+            ((k * t).exp_m1() / k.exp_m1()).clamp(0.0, 1.0)
+        };
+        (f64::from(out_min) + (f64::from(out_max) - f64::from(out_min)) * shaped) as f32
+    }
+}
+
 /// Whether a candidate source-to-target connection is allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModConnectionStatus {
@@ -259,6 +429,10 @@ pub struct ModRoute {
     /// Normalized modulation depth: `[0.0, 1.0]` unipolar, `[-1.0, 1.0]` bipolar.
     pub depth: f32,
     pub polarity: ModPolarity,
+    /// Combination mode: additive (`Add`) or multiplicative (`Multiply`).
+    pub mode: ModMode,
+    /// Optional input/output range remap and curvature applied to the source signal.
+    pub remap: Option<ModRemap>,
     pub bypassed: bool,
     pub solo: bool,
     /// Optional custom label overriding the `source → target` inspector caption.
@@ -266,7 +440,7 @@ pub struct ModRoute {
 }
 
 impl ModRoute {
-    /// Creates a route with `depth` clamped to `polarity`.
+    /// Creates a route with `depth` clamped to `polarity`, additive mode, and no remap.
     #[must_use]
     pub fn new(
         id: ModRouteId,
@@ -281,9 +455,81 @@ impl ModRoute {
             target,
             depth: polarity.clamp_depth(depth),
             polarity,
+            mode: ModMode::Add,
+            remap: None,
             bypassed: false,
             solo: false,
             label: None,
+        }
+    }
+
+    /// Sets the route combination mode ([`ModMode::Add`] or [`ModMode::Multiply`]).
+    #[must_use]
+    pub const fn with_mode(mut self, mode: ModMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Sets an optional signal [`ModRemap`] on this route.
+    #[must_use]
+    pub const fn with_remap(mut self, remap: Option<ModRemap>) -> Self {
+        self.remap = remap;
+        self
+    }
+
+    /// Shapes a raw source value through [`Self::remap`] if configured.
+    #[must_use]
+    pub fn shape_signal(&self, source_value: f32) -> f32 {
+        let clean = if source_value.is_finite() {
+            source_value
+        } else {
+            0.0
+        };
+        match self.remap {
+            Some(remap) => remap.eval(clean),
+            None => clean,
+        }
+    }
+
+    /// Evaluates the modulated target parameter value in `0.0..=1.0` for `base_norm` and
+    /// `source_value` (`0.0..=1.0` unipolar, `-1.0..=1.0` bipolar, or custom input range when
+    /// [`Self::remap`] is present).
+    ///
+    /// - [`ModMode::Add`]: `(base + eff_depth * shaped).clamp(0.0, 1.0)`.
+    /// - [`ModMode::Multiply`]:
+    ///   - unipolar: `base * (1.0 - eff_depth + eff_depth * shaped)` (depth `0` is identity,
+    ///     depth `1` scales directly by `shaped`);
+    ///   - bipolar: `base * (1.0 + eff_depth * shaped).max(0.0)` (depth `0` or signal `0` is
+    ///     identity, `+1` boosts up to `2×`, `-1` attenuates to `0`).
+    #[must_use]
+    pub fn apply(
+        &self,
+        base_norm: f32,
+        source_value: f32,
+        audition_offset: f32,
+        any_solo: bool,
+    ) -> f32 {
+        let base = if base_norm.is_finite() {
+            base_norm.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !self.is_audible(any_solo) {
+            return base;
+        }
+        let eff = self.effective_depth(audition_offset, any_solo);
+        let shaped = self.shape_signal(source_value);
+        let out = match self.mode {
+            ModMode::Add => base + eff * shaped,
+            ModMode::Multiply => match self.polarity {
+                ModPolarity::Unipolar => base * (1.0 - eff + eff * shaped).max(0.0),
+                ModPolarity::Bipolar => base * (1.0 + eff * shaped).max(0.0),
+            },
+        };
+        if out.is_finite() {
+            out.clamp(0.0, 1.0)
+        } else {
+            base
         }
     }
 
@@ -321,18 +567,28 @@ impl ModRoute {
         } else {
             0.0
         };
-        let eff = self.effective_depth(audition_offset, any_solo);
-        let (lo, hi) = match self.polarity {
-            ModPolarity::Unipolar => {
-                let end = (base + eff).clamp(0.0, 1.0);
-                (base.min(end), base.max(end))
+        let (lo, hi) = if self.mode == ModMode::Add && self.remap.is_none() {
+            let eff = self.effective_depth(audition_offset, any_solo);
+            match self.polarity {
+                ModPolarity::Unipolar => {
+                    let end = (base + eff).clamp(0.0, 1.0);
+                    (base.min(end), base.max(end))
+                }
+                ModPolarity::Bipolar => {
+                    let span = eff.abs();
+                    let lo = (base - span).clamp(0.0, 1.0);
+                    let hi = (base + span).clamp(0.0, 1.0);
+                    (lo, hi)
+                }
             }
-            ModPolarity::Bipolar => {
-                let span = eff.abs();
-                let lo = (base - span).clamp(0.0, 1.0);
-                let hi = (base + span).clamp(0.0, 1.0);
-                (lo, hi)
-            }
+        } else {
+            let (sig_lo, sig_hi) = match self.remap {
+                Some(r) => (r.in_min, r.in_max),
+                None => self.polarity.bounds(),
+            };
+            let a = self.apply(base, sig_lo, audition_offset, any_solo);
+            let b = self.apply(base, sig_hi, audition_offset, any_solo);
+            (a.min(b), a.max(b))
         };
         let live = live_value
             .filter(|v| v.is_finite())
@@ -361,6 +617,16 @@ pub enum ModRouteDelta {
         prev_depth: f32,
         polarity: ModPolarity,
         depth: f32,
+    },
+    SetMode {
+        route: ModRouteId,
+        prev_mode: ModMode,
+        mode: ModMode,
+    },
+    SetRemap {
+        route: ModRouteId,
+        prev_remap: Option<ModRemap>,
+        remap: Option<ModRemap>,
     },
     SetBypass {
         route: ModRouteId,
@@ -405,6 +671,9 @@ pub struct RouteInspectorRow {
     pub depth: f32,
     pub depth_text: String,
     pub polarity: ModPolarity,
+    pub mode: ModMode,
+    pub remap: Option<ModRemap>,
+    pub has_remap: bool,
     pub bypassed: bool,
     pub solo: bool,
     pub audible: bool,

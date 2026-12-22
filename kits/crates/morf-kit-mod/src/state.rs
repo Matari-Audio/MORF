@@ -10,8 +10,8 @@ use morf::prelude::FINE_DRAG;
 
 use crate::geometry::{PortAnchor, is_finite_point, snap_target_port};
 use crate::model::{
-    ModEdit, ModLegality, ModPolarity, ModPortDesc, ModRoute, ModRouteDelta, ModRouteId,
-    ModSourceId, ModTargetId, RouteInspectorRow, format_depth_percent,
+    ModEdit, ModLegality, ModMode, ModPolarity, ModPortDesc, ModRemap, ModRoute, ModRouteDelta,
+    ModRouteId, ModSourceId, ModTargetId, RouteInspectorRow, format_depth_percent,
 };
 
 /// Default pixel radius for snapping a dragged cable onto a compatible target port.
@@ -141,6 +141,20 @@ pub enum ModEvent {
         default_depth: f32,
     },
     TogglePolarity {
+        route: ModRouteId,
+    },
+    SetMode {
+        route: ModRouteId,
+        mode: ModMode,
+    },
+    ToggleMode {
+        route: ModRouteId,
+    },
+    SetRemap {
+        route: ModRouteId,
+        remap: Option<ModRemap>,
+    },
+    ClearRemap {
         route: ModRouteId,
     },
     SelectRoute(Option<ModRouteId>),
@@ -626,6 +640,58 @@ impl ModGraphState {
                     Some(ModEdit::Commit(delta))
                 }
             }
+            ModEvent::SetMode { route, mode } => {
+                let target = self.routes.iter_mut().find(|r| r.id == route)?;
+                let prev_mode = target.mode;
+                if prev_mode == mode {
+                    return None;
+                }
+                target.mode = mode;
+                self.selected = Some(route);
+                Some(ModEdit::Commit(ModRouteDelta::SetMode {
+                    route,
+                    prev_mode,
+                    mode,
+                }))
+            }
+            ModEvent::ToggleMode { route } => {
+                let target = self.routes.iter_mut().find(|r| r.id == route)?;
+                let prev_mode = target.mode;
+                let mode = prev_mode.toggle();
+                target.mode = mode;
+                self.selected = Some(route);
+                Some(ModEdit::Commit(ModRouteDelta::SetMode {
+                    route,
+                    prev_mode,
+                    mode,
+                }))
+            }
+            ModEvent::SetRemap { route, remap } => {
+                let target = self.routes.iter_mut().find(|r| r.id == route)?;
+                let sanitized =
+                    remap.map(|r| ModRemap::new(r.in_min, r.in_max, r.out_min, r.out_max, r.curve));
+                let prev_remap = target.remap;
+                if prev_remap == sanitized {
+                    return None;
+                }
+                target.remap = sanitized;
+                self.selected = Some(route);
+                Some(ModEdit::Commit(ModRouteDelta::SetRemap {
+                    route,
+                    prev_remap,
+                    remap: sanitized,
+                }))
+            }
+            ModEvent::ClearRemap { route } => {
+                let target = self.routes.iter_mut().find(|r| r.id == route)?;
+                let prev_remap = target.remap.take()?;
+                self.selected = Some(route);
+                Some(ModEdit::Commit(ModRouteDelta::SetRemap {
+                    route,
+                    prev_remap: Some(prev_remap),
+                    remap: None,
+                }))
+            }
             ModEvent::SelectRoute(route) => {
                 self.selected = route.filter(|id| self.route(*id).is_some());
                 None
@@ -715,6 +781,9 @@ impl ModGraphState {
                     depth: display_depth,
                     depth_text: format_depth_percent(display_depth, r.polarity),
                     polarity: r.polarity,
+                    mode: r.mode,
+                    remap: r.remap,
+                    has_remap: r.remap.is_some(),
                     bypassed: r.bypassed,
                     solo: r.solo,
                     audible: r.is_audible(any_solo),

@@ -557,3 +557,260 @@ fn ui_card_controls_add_slots_vertical_reorder_and_group() {
     g_bench.frame(Input::default(), &mut g_build);
     assert!(g_bench.ui.rect("grp-body").is_none());
 }
+
+#[test]
+fn grouped_rack_cross_group_moves_and_bounds_invariants() {
+    use morf_kit_rack::{GroupedRackEdit, GroupedRackState, MoveCard};
+
+    let mut state =
+        GroupedRackState::from_groups([("g1", vec!["c1", "c2", "c3"]), ("g2", vec!["d1", "d2"])]);
+    let mut edits = Vec::new();
+
+    // Cross-group move into middle of g2.
+    let mv = state
+        .move_card(
+            MoveCard {
+                card: "c2",
+                from_group: "g1",
+                to_group: "g2",
+                to_index: 1,
+            },
+            &mut edits,
+        )
+        .expect("cross-group move succeeds");
+    assert_eq!(mv.to_index, 1);
+    assert_eq!(state.group(&"g1").unwrap().cards.keys(), &["c1", "c3"]);
+    assert_eq!(
+        state.group(&"g2").unwrap().cards.keys(),
+        &["d1", "c2", "d2"]
+    );
+    assert!(edits.iter().any(|e| matches!(
+        e,
+        GroupedRackEdit::MoveCard {
+            card: "c2",
+            from_group: "g1",
+            to_group: "g2",
+            to_index: 1,
+        }
+    )));
+
+    // Out-of-bounds to_index clamps cleanly to end of destination group.
+    let clamped = state
+        .move_card(
+            MoveCard {
+                card: "c1",
+                from_group: "g1",
+                to_group: "g2",
+                to_index: 999,
+            },
+            &mut edits,
+        )
+        .expect("clamped cross-group move");
+    assert_eq!(clamped.to_index, 3);
+    assert_eq!(
+        state.group(&"g2").unwrap().cards.keys(),
+        &["d1", "c2", "d2", "c1"]
+    );
+
+    // Intra-group move clamps and validates no-op.
+    let intra = state
+        .move_card(
+            MoveCard {
+                card: "c1",
+                from_group: "g2",
+                to_group: "g2",
+                to_index: 0,
+            },
+            &mut edits,
+        )
+        .expect("intra-group move");
+    assert_eq!(intra.to_index, 0);
+    assert_eq!(
+        state.group(&"g2").unwrap().cards.keys(),
+        &["c1", "d1", "c2", "d2"]
+    );
+    assert!(
+        state
+            .move_card(
+                MoveCard {
+                    card: "c1",
+                    from_group: "g2",
+                    to_group: "g2",
+                    to_index: 0,
+                },
+                &mut edits,
+            )
+            .is_none()
+    );
+
+    // Wrong source group or unknown destination leaves state untouched.
+    assert!(
+        state
+            .move_card(
+                MoveCard {
+                    card: "c1",
+                    from_group: "g1",
+                    to_group: "g2",
+                    to_index: 1,
+                },
+                &mut edits,
+            )
+            .is_none()
+    );
+    assert!(
+        state
+            .move_card(
+                MoveCard {
+                    card: "c1",
+                    from_group: "g2",
+                    to_group: "missing",
+                    to_index: 0,
+                },
+                &mut edits,
+            )
+            .is_none()
+    );
+    assert_eq!(state.order().total_cards(), 5);
+}
+
+#[test]
+fn grouped_rack_drag_new_group_on_drop_and_cancel_rollback() {
+    use morf::geometry::Point;
+    use morf_kit_rack::{
+        DropTarget, GroupDropGeometry, GroupedRackEdit, GroupedRackState, new_group_drop_zone,
+        resolve_drop_target,
+    };
+
+    let mut state = GroupedRackState::from_groups([(1u32, vec!["a", "b"]), (2u32, vec!["c"])])
+        .with_prune_empty_groups(true);
+    let mut next_group_id = 3u32;
+    let mut edits = Vec::new();
+
+    // Drag "a" to a new group inserted between group 1 and group 2 (index 1).
+    assert!(state.begin_card_drag(&"a", &mut edits));
+    assert!(state.is_dragging());
+    assert!(state.preview_drop(
+        DropTarget::NewGroup {
+            insert_group_index: 1
+        },
+        &mut edits
+    ));
+    assert_eq!(
+        state.active_drop_target(),
+        Some(&DropTarget::NewGroup {
+            insert_group_index: 1
+        })
+    );
+    let committed = state
+        .commit_drop(
+            || {
+                let id = next_group_id;
+                next_group_id += 1;
+                id
+            },
+            &mut edits,
+        )
+        .expect("new group commit");
+    assert_eq!(committed.card, "a");
+    assert_eq!(committed.from_group, 1);
+    assert_eq!(committed.to_group, 3);
+    assert_eq!(committed.to_index, 0);
+    assert!(!state.is_dragging());
+    let gids: Vec<u32> = state.groups().iter().map(|g| g.id).collect();
+    assert_eq!(gids, vec![1, 3, 2]);
+    assert_eq!(state.group(&1).unwrap().cards.keys(), &["b"]);
+    assert_eq!(state.group(&3).unwrap().cards.keys(), &["a"]);
+    assert!(
+        edits
+            .iter()
+            .any(|e| matches!(e, GroupedRackEdit::GroupCreated { group: 3, index: 1 }))
+    );
+
+    // Dragging the sole card "b" of group 1 onto NewGroup at index 2 prunes group 1 and shifts
+    // insert_group_index from 2 -> 1 cleanly!
+    edits.clear();
+    assert!(state.begin_card_drag(&"b", &mut edits));
+    assert!(state.preview_drop(
+        DropTarget::NewGroup {
+            insert_group_index: 2
+        },
+        &mut edits
+    ));
+    let mv2 = state
+        .commit_drop(
+            || {
+                let id = next_group_id;
+                next_group_id += 1;
+                id
+            },
+            &mut edits,
+        )
+        .expect("prune + new group");
+    assert_eq!(mv2.to_group, 4);
+    let gids2: Vec<u32> = state.groups().iter().map(|g| g.id).collect();
+    assert_eq!(gids2, vec![3, 4, 2]);
+    assert!(
+        edits
+            .iter()
+            .any(|e| matches!(e, GroupedRackEdit::GroupRemoved { group: 1, index: 0 }))
+    );
+
+    // Cancel drag restores exact pre-drag snapshot.
+    let before = state.order().clone();
+    assert!(state.begin_card_drag(&"a", &mut edits));
+    assert!(state.preview_drop(DropTarget::GroupSlot { group: 2, index: 0 }, &mut edits,));
+    assert!(state.cancel_drag(&mut edits));
+    assert!(!state.is_dragging());
+    assert_eq!(state.order(), &before);
+
+    // Geometry hit-testing resolves both GroupSlot and NewGroup targets accurately.
+    let geoms = vec![
+        GroupDropGeometry {
+            group: 3u32,
+            group_rect: Rect::new(0.0, 0.0, 200.0, 100.0),
+            card_rects: vec![
+                Rect::new(10.0, 10.0, 80.0, 80.0),
+                Rect::new(100.0, 10.0, 80.0, 80.0),
+            ],
+        },
+        GroupDropGeometry {
+            group: 2u32,
+            group_rect: Rect::new(240.0, 0.0, 200.0, 100.0),
+            card_rects: vec![Rect::new(250.0, 10.0, 80.0, 80.0)],
+        },
+    ];
+    let zones = vec![(1usize, Rect::new(205.0, 0.0, 30.0, 100.0))];
+    assert_eq!(
+        resolve_drop_target(Point::new(220.0, 50.0), Axis::X, &geoms, &zones),
+        Some(DropTarget::NewGroup {
+            insert_group_index: 1
+        })
+    );
+    assert_eq!(
+        resolve_drop_target(Point::new(20.0, 50.0), Axis::X, &geoms, &zones),
+        Some(DropTarget::GroupSlot { group: 3, index: 0 })
+    );
+    assert_eq!(
+        resolve_drop_target(Point::new(120.0, 50.0), Axis::X, &geoms, &zones),
+        Some(DropTarget::GroupSlot { group: 3, index: 1 })
+    );
+    assert_eq!(
+        resolve_drop_target(Point::new(160.0, 50.0), Axis::X, &geoms, &zones),
+        Some(DropTarget::GroupSlot { group: 3, index: 2 })
+    );
+
+    // Visual drop zone builds cleanly.
+    let t = Tokens::default();
+    let mut bench = Bench::new((240.0, 120.0));
+    bench.frame(Input::default(), &mut |_ui| {
+        new_group_drop_zone(
+            &t,
+            "new-grp",
+            "+ New Group",
+            true,
+            Axis::X,
+            Ink::Tone(Tone::Accent),
+        )
+    });
+    assert!(bench.ui.rect("new-grp").is_some());
+}

@@ -665,3 +665,45 @@ impl RackGroup {
         RackGroupResponse { el, action }
     }
 }
+
+/// Renders a quiet borderless tonal drop zone for [`crate::DropTarget::NewGroup`].
+///
+/// Highlights cleanly with the accent tone when `active` (pointer hovering during a card drag).
+#[must_use]
+pub fn new_group_drop_zone(
+    t: &Tokens,
+    id: impl Into<Id>,
+    label: impl Into<String>,
+    active: bool,
+    axis: Axis,
+    accent: Ink,
+) -> El {
+    let accent_color = t.color.ink(accent);
+    let fill = if active {
+        t.tone(Tone::Raised).mix(accent_color, 0.22)
+    } else {
+        t.tone(Tone::Surface).mix(t.tone(Tone::Well), 0.35)
+    };
+    let ink = if active {
+        t.tone(Tone::Ink)
+    } else {
+        t.tone(Tone::Dim)
+    };
+    let label_str = label.into();
+    let mut el = row([ink_text(t, label_str.clone(), Type::Caption, Face::Head, ink).lines(1)])
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .pad(t.space.s)
+        .radius(t.radius.panel)
+        .fill(fill)
+        .a11y(A11y::new(label_str, "region"))
+        .id(id.into());
+    el = match axis {
+        Axis::X => el.min_w(t.size.control * 1.5),
+        Axis::Y => el.min_h(t.size.control * 1.25),
+    };
+    if active {
+        el = el.stroke(accent_color, t.stroke.regular);
+    }
+    el
+}

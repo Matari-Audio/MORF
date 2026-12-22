@@ -5,7 +5,8 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::tools::GridSpec;
+use crate::tools::{BrushShape, GridSpec};
+use crate::view::RulerTick;
 
 /// Steepness constant for exponential segment shaping (`[-1.0, 1.0]` tension).
 const SHAPE_STEEP: f64 = 24.0;
@@ -13,8 +14,227 @@ const SHAPE_STEEP: f64 = 24.0;
 /// Maximum magnitude of segment time skew.
 pub const MAX_SKEW: f32 = 0.65;
 
+/// Minimum repeat count accepted by counted segment modes (`Pulse`, `Sine`, `Triangle`).
+pub const MIN_SEGMENT_STEPS: u8 = 1;
+
+/// Maximum repeat count accepted by counted segment modes (`Stairs`, `Pulse`, `Sine`, `Triangle`).
+pub const MAX_SEGMENT_STEPS: u8 = 32;
+
+/// Default repeat count assigned to counted segment modes.
+pub const DEFAULT_SEGMENT_STEPS: u8 = 4;
+
 /// Header line emitted by [`CurveModel::to_clipboard_text`].
 pub const CLIPBOARD_HEADER: &str = "morf-curve-v1";
+
+/// Wraps a periodic phase coordinate into `[0.0, 1.0)`. Non-finite inputs map to `0.0`.
+#[must_use]
+pub fn wrap_phase(phase: f32) -> f32 {
+    if !phase.is_finite() {
+        return 0.0;
+    }
+    let wrapped = phase.rem_euclid(1.0);
+    if wrapped >= 1.0 || wrapped < 0.0 {
+        0.0
+    } else {
+        wrapped
+    }
+}
+
+/// Optional horizontal axis scaling for curve evaluation, frequency mapping, and ruler ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum AxisScale {
+    /// Linear normalized `[0.0, 1.0]` horizontal axis.
+    #[default]
+    Linear,
+    /// Logarithmic audio frequency axis in Hz (`0.0 < min_hz < max_hz`).
+    LogFrequency { min_hz: f32, max_hz: f32 },
+}
+
+impl AxisScale {
+    /// Standard full-range audio frequency axis (`20 Hz` to `20 kHz`).
+    pub const AUDIO_20_20K: Self = Self::LogFrequency {
+        min_hz: 20.0,
+        max_hz: 20_000.0,
+    };
+
+    /// Constructs a sanitized logarithmic frequency axis, falling back to `20..=20_000 Hz` if
+    /// bounds are non-finite, non-positive, or inverted.
+    #[must_use]
+    pub fn log_frequency(min_hz: f32, max_hz: f32) -> Self {
+        if min_hz.is_finite() && max_hz.is_finite() && min_hz > 0.0 && max_hz > min_hz {
+            Self::LogFrequency { min_hz, max_hz }
+        } else {
+            Self::AUDIO_20_20K
+        }
+    }
+
+    fn sanitized_hz_bounds(min_hz: f32, max_hz: f32) -> (f64, f64) {
+        if min_hz.is_finite() && max_hz.is_finite() && min_hz > 0.0 && max_hz > min_hz {
+            (f64::from(min_hz), f64::from(max_hz))
+        } else {
+            (20.0, 20_000.0)
+        }
+    }
+
+    /// Maps normalized curve position `x` (`0.0..=1.0`) to Hz when using [`Self::LogFrequency`].
+    #[must_use]
+    pub fn x_to_hz(self, x: f32) -> Option<f32> {
+        let Self::LogFrequency { min_hz, max_hz } = self else {
+            return None;
+        };
+        let (lo, hi) = Self::sanitized_hz_bounds(min_hz, max_hz);
+        let nx = if x.is_finite() {
+            f64::from(x.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+        let hz = lo * (hi / lo).powf(nx);
+        Some(hz as f32)
+    }
+
+    /// Maps a frequency in Hz to normalized curve position `0.0..=1.0` when using
+    /// [`Self::LogFrequency`].
+    #[must_use]
+    pub fn hz_to_x(self, hz: f32) -> Option<f32> {
+        let Self::LogFrequency { min_hz, max_hz } = self else {
+            return None;
+        };
+        let (lo, hi) = Self::sanitized_hz_bounds(min_hz, max_hz);
+        let f = if hz.is_finite() {
+            f64::from(hz).clamp(lo, hi)
+        } else {
+            lo
+        };
+        let denom = (hi / lo).ln();
+        if denom <= 0.0 {
+            return Some(0.0);
+        }
+        Some(((f / lo).ln() / denom).clamp(0.0, 1.0) as f32)
+    }
+
+    /// Maps normalized `x` (`0.0..=1.0`) to the axis domain value (`x` for linear, Hz for
+    /// logarithmic frequency).
+    #[must_use]
+    pub fn x_to_value(self, x: f32) -> f32 {
+        match self {
+            Self::Linear => {
+                if x.is_finite() {
+                    x.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            Self::LogFrequency { .. } => self.x_to_hz(x).unwrap_or(20.0),
+        }
+    }
+
+    /// Maps an axis domain value (`0.0..=1.0` for linear, Hz for logarithmic frequency) to
+    /// normalized curve `x` (`0.0..=1.0`).
+    #[must_use]
+    pub fn value_to_x(self, value: f32) -> f32 {
+        match self {
+            Self::Linear => {
+                if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            Self::LogFrequency { .. } => self.hz_to_x(value).unwrap_or(0.0),
+        }
+    }
+
+    /// Formats a frequency value in Hz as a concise ruler label (e.g. `"20"`, `"100"`, `"1k"`,
+    /// `"2.5k"`).
+    #[must_use]
+    pub fn format_hz(hz: f32) -> String {
+        if !hz.is_finite() || hz <= 0.0 {
+            return "0".to_owned();
+        }
+        if hz >= 1000.0 {
+            let khz = hz / 1000.0;
+            if (khz - khz.round()).abs() < 0.05 {
+                format!("{}k", khz.round() as u32)
+            } else {
+                format!("{khz:.1}k")
+            }
+        } else if (hz - hz.round()).abs() < 0.05 {
+            format!("{}", hz.round() as u32)
+        } else {
+            format!("{hz:.1}")
+        }
+    }
+
+    /// Normalized `[0.0, 1.0]` X positions for vertical grid lines matching this axis scale.
+    #[must_use]
+    pub fn grid_positions(self, linear_divs: u16) -> Vec<f32> {
+        match self {
+            Self::Linear => {
+                if linear_divs <= 1 {
+                    return Vec::new();
+                }
+                (1..linear_divs)
+                    .map(|i| f32::from(i) / f32::from(linear_divs))
+                    .collect()
+            }
+            Self::LogFrequency { min_hz, max_hz } => {
+                let (lo, hi) = Self::sanitized_hz_bounds(min_hz, max_hz);
+                let min_dec = lo.log10().floor() as i32;
+                let max_dec = hi.log10().ceil() as i32;
+                let mut out = Vec::new();
+                for dec in min_dec..=max_dec {
+                    let base = 10.0_f64.powi(dec);
+                    for m in 1..10 {
+                        let hz = base * f64::from(m);
+                        if hz > lo * (1.0 + 1e-6)
+                            && hz < hi * (1.0 - 1e-6)
+                            && let Some(x) = self.hz_to_x(hz as f32)
+                        {
+                            out.push(x);
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Generates clean ruler tick labels for this axis scale.
+    #[must_use]
+    pub fn ruler_ticks(self) -> Vec<RulerTick> {
+        match self {
+            Self::Linear => (0..=4)
+                .map(|i| {
+                    let p = i as f32 * 0.25;
+                    RulerTick::new(p, format!("{p:.2}"))
+                })
+                .collect(),
+            Self::LogFrequency { min_hz, max_hz } => {
+                let (lo, hi) = Self::sanitized_hz_bounds(min_hz, max_hz);
+                let min_dec = lo.log10().floor() as i32;
+                let max_dec = hi.log10().ceil() as i32;
+                let mut ticks = Vec::new();
+                for dec in min_dec..=max_dec {
+                    let base = 10.0_f64.powi(dec);
+                    for m in [1.0, 2.0, 5.0] {
+                        let hz = base * m;
+                        if hz >= lo * (1.0 - 1e-6)
+                            && hz <= hi * (1.0 + 1e-6)
+                            && let Some(pos) = self.hz_to_x(hz as f32)
+                        {
+                            ticks.push(RulerTick::new(pos, Self::format_hz(hz as f32)));
+                        }
+                    }
+                }
+                if ticks.is_empty() {
+                    ticks.push(RulerTick::new(0.0, Self::format_hz(lo as f32)));
+                    ticks.push(RulerTick::new(1.0, Self::format_hz(hi as f32)));
+                }
+                ticks
+            }
+        }
+    }
+}
 
 /// Interpolation rule from a knot to the next knot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -30,16 +250,31 @@ pub enum SegmentMode {
     Step,
     /// Holds this knot's Y value flat until the next knot.
     Hold,
+    /// `n` evenly spaced staircase levels from this knot's value to the next (`2..=32`).
+    Stairs(u8),
+    /// `n` square pulses alternating between this knot and the next (`1..=32`).
+    Pulse(u8),
+    /// `n` sine wave peaks transitioning smoothly from this knot to the next (`1..=32`).
+    Sine(u8),
+    /// `n` triangle wave peaks transitioning smoothly from this knot to the next (`1..=32`).
+    Triangle(u8),
+    /// Embedded shaped brush cell evaluated across the segment span.
+    Brush(BrushShape),
 }
 
 impl SegmentMode {
-    /// All supported segment modes in canonical display order.
-    pub const ALL: [Self; 5] = [
+    /// All supported segment modes in canonical display order (using default step counts).
+    pub const ALL: [Self; 10] = [
         Self::Linear,
         Self::Smooth,
         Self::SCurve,
         Self::Step,
         Self::Hold,
+        Self::Stairs(DEFAULT_SEGMENT_STEPS),
+        Self::Pulse(DEFAULT_SEGMENT_STEPS),
+        Self::Sine(DEFAULT_SEGMENT_STEPS),
+        Self::Triangle(DEFAULT_SEGMENT_STEPS),
+        Self::Brush(BrushShape::HalfSine),
     ];
 
     /// Short human-readable label.
@@ -51,20 +286,114 @@ impl SegmentMode {
             Self::SCurve => "S-Curve",
             Self::Step => "Step",
             Self::Hold => "Hold",
+            Self::Stairs(_) => "Stairs",
+            Self::Pulse(_) => "Pulse",
+            Self::Sine(_) => "Sine",
+            Self::Triangle(_) => "Triangle",
+            Self::Brush(_) => "Brush",
         }
+    }
+
+    /// Returns the step/cycle count for counted segment modes (`Stairs`, `Pulse`, `Sine`,
+    /// `Triangle`).
+    #[must_use]
+    pub const fn steps(self) -> Option<u8> {
+        match self {
+            Self::Stairs(n) => Some(clamp_steps(n, 2)),
+            Self::Pulse(n) | Self::Sine(n) | Self::Triangle(n) => {
+                Some(clamp_steps(n, MIN_SEGMENT_STEPS))
+            }
+            Self::Linear
+            | Self::Smooth
+            | Self::SCurve
+            | Self::Step
+            | Self::Hold
+            | Self::Brush(_) => None,
+        }
+    }
+
+    /// Returns a copy of this mode with its repeat count updated (clamped to legal bounds).
+    /// Non-counted modes are returned unchanged.
+    #[must_use]
+    pub const fn with_steps(self, steps: u8) -> Self {
+        match self {
+            Self::Stairs(_) => Self::Stairs(clamp_steps(steps, 2)),
+            Self::Pulse(_) => Self::Pulse(clamp_steps(steps, MIN_SEGMENT_STEPS)),
+            Self::Sine(_) => Self::Sine(clamp_steps(steps, MIN_SEGMENT_STEPS)),
+            Self::Triangle(_) => Self::Triangle(clamp_steps(steps, MIN_SEGMENT_STEPS)),
+            other => other,
+        }
+    }
+
+    /// Compact stable 16-bit encoding suitable for binary state persistence.
+    #[must_use]
+    pub const fn to_code(self) -> u16 {
+        let (tag, param): (u8, u8) = match self {
+            Self::Linear => (0, 0),
+            Self::Smooth => (1, 0),
+            Self::SCurve => (2, 0),
+            Self::Step => (3, 0),
+            Self::Hold => (4, 0),
+            Self::Stairs(n) => (5, clamp_steps(n, 2)),
+            Self::Pulse(n) => (6, clamp_steps(n, MIN_SEGMENT_STEPS)),
+            Self::Sine(n) => (7, clamp_steps(n, MIN_SEGMENT_STEPS)),
+            Self::Triangle(n) => (8, clamp_steps(n, MIN_SEGMENT_STEPS)),
+            Self::Brush(shape) => (9, shape.to_index()),
+        };
+        ((tag as u16) << 8) | (param as u16)
+    }
+
+    /// Decodes a compact 16-bit code produced by [`Self::to_code`].
+    #[must_use]
+    pub const fn from_code(code: u16) -> Self {
+        let tag = (code >> 8) as u8;
+        let param = (code & 0xFF) as u8;
+        match tag {
+            0 => Self::Linear,
+            1 => Self::Smooth,
+            2 => Self::SCurve,
+            3 => Self::Step,
+            4 => Self::Hold,
+            5 => Self::Stairs(clamp_steps(param, 2)),
+            6 => Self::Pulse(clamp_steps(param, MIN_SEGMENT_STEPS)),
+            7 => Self::Sine(clamp_steps(param, MIN_SEGMENT_STEPS)),
+            8 => Self::Triangle(clamp_steps(param, MIN_SEGMENT_STEPS)),
+            9 => Self::Brush(BrushShape::from_index(param)),
+            _ => Self::Smooth,
+        }
+    }
+
+    /// Stable hash key for render caching.
+    #[must_use]
+    pub const fn cache_key(self) -> u64 {
+        self.to_code() as u64
+    }
+}
+
+const fn clamp_steps(n: u8, min_steps: u8) -> u8 {
+    if n < min_steps {
+        min_steps
+    } else if n > MAX_SEGMENT_STEPS {
+        MAX_SEGMENT_STEPS
+    } else {
+        n
     }
 }
 
 impl fmt::Display for SegmentMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Linear => "linear",
-            Self::Smooth => "smooth",
-            Self::SCurve => "scurve",
-            Self::Step => "step",
-            Self::Hold => "hold",
-        };
-        f.write_str(s)
+        match *self {
+            Self::Linear => f.write_str("linear"),
+            Self::Smooth => f.write_str("smooth"),
+            Self::SCurve => f.write_str("scurve"),
+            Self::Step => f.write_str("step"),
+            Self::Hold => f.write_str("hold"),
+            Self::Stairs(n) => write!(f, "stairs:{}", clamp_steps(n, 2)),
+            Self::Pulse(n) => write!(f, "pulse:{}", clamp_steps(n, MIN_SEGMENT_STEPS)),
+            Self::Sine(n) => write!(f, "sine:{}", clamp_steps(n, MIN_SEGMENT_STEPS)),
+            Self::Triangle(n) => write!(f, "triangle:{}", clamp_steps(n, MIN_SEGMENT_STEPS)),
+            Self::Brush(shape) => write!(f, "brush:{shape}"),
+        }
     }
 }
 
@@ -72,12 +401,48 @@ impl FromStr for SegmentMode {
     type Err = CurveParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        let lower = s.trim().to_ascii_lowercase();
+        if let Some((head, tail)) = lower.split_once(':') {
+            return match head {
+                "stairs" => {
+                    let n = tail
+                        .parse::<u8>()
+                        .map_err(|_| CurveParseError::InvalidMode)?;
+                    Ok(Self::Stairs(clamp_steps(n, 2)))
+                }
+                "pulse" => {
+                    let n = tail
+                        .parse::<u8>()
+                        .map_err(|_| CurveParseError::InvalidMode)?;
+                    Ok(Self::Pulse(clamp_steps(n, MIN_SEGMENT_STEPS)))
+                }
+                "sine" => {
+                    let n = tail
+                        .parse::<u8>()
+                        .map_err(|_| CurveParseError::InvalidMode)?;
+                    Ok(Self::Sine(clamp_steps(n, MIN_SEGMENT_STEPS)))
+                }
+                "triangle" | "tri" => {
+                    let n = tail
+                        .parse::<u8>()
+                        .map_err(|_| CurveParseError::InvalidMode)?;
+                    Ok(Self::Triangle(clamp_steps(n, MIN_SEGMENT_STEPS)))
+                }
+                "brush" => Ok(Self::Brush(BrushShape::from_str(tail)?)),
+                _ => Err(CurveParseError::InvalidMode),
+            };
+        }
+        match lower.as_str() {
             "linear" | "lin" => Ok(Self::Linear),
             "smooth" | "exp" => Ok(Self::Smooth),
-            "scurve" | "s-curve" | "sine" => Ok(Self::SCurve),
+            "scurve" | "s-curve" => Ok(Self::SCurve),
             "step" => Ok(Self::Step),
             "hold" => Ok(Self::Hold),
+            "stairs" => Ok(Self::Stairs(DEFAULT_SEGMENT_STEPS)),
+            "pulse" => Ok(Self::Pulse(DEFAULT_SEGMENT_STEPS)),
+            "sine" => Ok(Self::Sine(DEFAULT_SEGMENT_STEPS)),
+            "triangle" | "tri" => Ok(Self::Triangle(DEFAULT_SEGMENT_STEPS)),
+            "brush" => Ok(Self::Brush(BrushShape::HalfSine)),
             _ => Err(CurveParseError::InvalidMode),
         }
     }
@@ -450,18 +815,23 @@ pub struct CurveEdit {
     pub label: &'static str,
 }
 
-/// Generic editable curve owning its knots and [`CurveConstraints`].
+/// Generic editable curve owning its knots, [`CurveConstraints`], and periodic phase offset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CurveModel {
     knots: Vec<Knot>,
     constraints: CurveConstraints,
+    phase_offset: f32,
 }
 
 impl CurveModel {
-    /// Builds a sanitized curve model from `knots` and `constraints`.
+    /// Builds a sanitized curve model from `knots` and `constraints` with zero phase offset.
     #[must_use]
     pub fn new(knots: Vec<Knot>, constraints: CurveConstraints) -> Self {
-        let mut model = Self { knots, constraints };
+        let mut model = Self {
+            knots,
+            constraints,
+            phase_offset: 0.0,
+        };
         model.sanitize();
         model
     }
@@ -529,6 +899,33 @@ impl CurveModel {
     #[must_use]
     pub const fn constraints(&self) -> CurveConstraints {
         self.constraints
+    }
+
+    /// Periodic phase offset wrapped to `[0.0, 1.0)`.
+    #[must_use]
+    pub const fn phase_offset(&self) -> f32 {
+        self.phase_offset
+    }
+
+    /// Sets the periodic phase offset, wrapping cleanly into `[0.0, 1.0)`. Returns `true` if the
+    /// offset changed. Non-finite values are ignored.
+    pub fn set_phase_offset(&mut self, offset: f32) -> bool {
+        if !offset.is_finite() {
+            return false;
+        }
+        let next = wrap_phase(offset);
+        let changed = (self.phase_offset - next).abs() > 1e-6;
+        self.phase_offset = next;
+        changed
+    }
+
+    /// Fluent builder setting the periodic phase offset wrapped to `[0.0, 1.0)`.
+    #[must_use]
+    pub fn with_phase_offset(mut self, offset: f32) -> Self {
+        if offset.is_finite() {
+            self.phase_offset = wrap_phase(offset);
+        }
+        self
     }
 
     /// Updates constraints and re-sanitizes the curve in place.
@@ -629,12 +1026,28 @@ impl CurveModel {
             }
         }
 
+        self.phase_offset = wrap_phase(self.phase_offset);
         self.sync_loop_endpoints(false);
     }
 
-    /// Evaluates the curve at normalized position `x` (`0.0..=1.0`).
+    /// Evaluates the curve at normalized position `x` (`0.0..=1.0`), applying `phase_offset`
+    /// with `[0.0, 1.0)` wrap when non-zero.
     #[must_use]
     pub fn eval(&self, x: f32) -> f32 {
+        if !x.is_finite() {
+            return self.eval_raw(0.0);
+        }
+        if self.phase_offset > 0.0 {
+            self.eval_raw(wrap_phase(x + self.phase_offset))
+        } else {
+            self.eval_raw(x)
+        }
+    }
+
+    /// Evaluates the curve at unshifted normalized position `x` (`0.0..=1.0`), ignoring
+    /// [`Self::phase_offset`].
+    #[must_use]
+    pub fn eval_raw(&self, x: f32) -> f32 {
         let c = self.constraints;
         let Some(first) = self.knots.first() else {
             return c.y_mid();
@@ -660,6 +1073,11 @@ impl CurveModel {
             return c.clamp_y(b.y);
         }
         let u = ((x - a.x) / span).clamp(0.0, 1.0);
+        let u_skew = if a.skew.abs() < 1e-6 {
+            u
+        } else {
+            unshape(u, a.skew)
+        };
         let raw = match a.mode {
             SegmentMode::Linear => a.y + (b.y - a.y) * u,
             SegmentMode::Smooth => a.y + (b.y - a.y) * shape2(u, a.tension, a.skew),
@@ -672,6 +1090,60 @@ impl CurveModel {
                 }
             }
             SegmentMode::Hold => a.y,
+            SegmentMode::Stairs(n) => {
+                let steps = f64::from(clamp_steps(n, 2));
+                let last_step = steps - 1.0;
+                let level = ((f64::from(u_skew) * steps).floor().min(last_step) / last_step) as f32;
+                let shaped = if a.tension.abs() < 1e-6 {
+                    level
+                } else {
+                    shape(level, a.tension)
+                };
+                a.y + (b.y - a.y) * shaped
+            }
+            SegmentMode::Pulse(n) => {
+                let cycles = f64::from(clamp_steps(n, MIN_SEGMENT_STEPS));
+                let duty = (0.5 - 0.45 * f64::from(a.tension)).clamp(0.05, 0.95);
+                let phase = f64::from(u_skew) * cycles;
+                let high = u_skew >= 1.0 || (phase - phase.floor()) >= duty;
+                if high { b.y } else { a.y }
+            }
+            SegmentMode::Sine(n) => {
+                let halves = f64::from(2 * u32::from(clamp_steps(n, MIN_SEGMENT_STEPS)) - 1);
+                let wave =
+                    (0.5 - 0.5 * (std::f64::consts::PI * halves * f64::from(u_skew)).cos()) as f32;
+                let shaped = if a.tension.abs() < 1e-6 {
+                    wave
+                } else {
+                    shape(wave, a.tension)
+                };
+                a.y + (b.y - a.y) * shaped
+            }
+            SegmentMode::Triangle(n) => {
+                let halves = f64::from(u_skew)
+                    * f64::from(2 * u32::from(clamp_steps(n, MIN_SEGMENT_STEPS)) - 1);
+                let wave = if u_skew >= 1.0 {
+                    1.0
+                } else {
+                    let half = halves.floor();
+                    let rise = halves - half;
+                    if half.rem_euclid(2.0) < 1.0 {
+                        rise as f32
+                    } else {
+                        (1.0 - rise) as f32
+                    }
+                };
+                let shaped = if a.tension.abs() < 1e-6 {
+                    wave
+                } else {
+                    shape(wave, a.tension)
+                };
+                a.y + (b.y - a.y) * shaped
+            }
+            SegmentMode::Brush(brush) => {
+                let level = brush.eval_unit(u_skew, a.tension);
+                a.y + (b.y - a.y) * level
+            }
         };
         c.clamp_y(raw)
     }
@@ -1046,9 +1518,12 @@ impl CurveModel {
     /// Serializes the curve into a deterministic plain-text clipboard format.
     #[must_use]
     pub fn to_clipboard_text(&self) -> String {
-        let mut out = String::with_capacity(self.knots.len() * 48 + 32);
+        let mut out = String::with_capacity(self.knots.len() * 48 + 48);
         out.push_str(CLIPBOARD_HEADER);
         out.push('\n');
+        if self.phase_offset > 0.0 {
+            out.push_str(&format!("# phase {:.6}\n", self.phase_offset));
+        }
         for k in &self.knots {
             out.push_str(&format!(
                 "{:.6} {:.6} {:.6} {:.6} {}\n",
@@ -1079,11 +1554,23 @@ impl CurveModel {
         }
         let max_k = constraints.max_knots.max(constraints.min_knots).max(2);
         let mut knots = Vec::new();
+        let mut phase_offset = 0.0_f32;
         for (idx, line) in lines {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("# phase ") {
+                let parsed = rest
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or(CurveParseError::InvalidKnotLine(idx + 1))?;
+                phase_offset = wrap_phase(parsed);
+                continue;
+            }
             if knots.len() >= max_k {
                 return Err(CurveParseError::TooManyKnots);
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
             if parts.len() != 5 {
                 return Err(CurveParseError::InvalidKnotLine(idx + 1));
             }
@@ -1111,7 +1598,7 @@ impl CurveModel {
         if knots.len() < 2 {
             return Err(CurveParseError::TooFewKnots);
         }
-        Ok(Self::new(knots, constraints))
+        Ok(Self::new(knots, constraints).with_phase_offset(phase_offset))
     }
 }
 

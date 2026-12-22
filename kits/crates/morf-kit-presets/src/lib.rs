@@ -6,8 +6,10 @@ pub mod browser;
 pub mod header;
 
 pub use browser::{
-    BrowserMode, PresetBrowserAction, PresetBrowserSpec, PresetBrowserUiState, PresetItem,
-    PresetShelf, collect_folders, filter_presets, preset_browser,
+    BrowserMode, PresetBrowserAction, PresetBrowserSpec, PresetBrowserUiState, PresetDetailModel,
+    PresetFilter, PresetItem, PresetShelf, PresetSort, PresetSortOrder, PreviewState, RenameDraft,
+    RenameError, RowMenuAction, collect_creators, collect_folders, collect_tags, filter_presets,
+    preset_browser, preset_browser_with_detail, preset_detail_pane, query_presets,
 };
 pub use header::{PresetHeaderAction, PresetHeaderSpec, preset_header};
 
