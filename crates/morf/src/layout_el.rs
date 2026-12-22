@@ -118,7 +118,7 @@ pub(crate) fn el_own_layout_key_parts(
             .u64(10)
             .u64(u64::from(i.width()) << 32 | u64::from(i.height())),
         ElKind::Canvas(_) => non_text.u64(11),
-        ElKind::Memo(_, _) => unreachable!(),
+        ElKind::Memo(u, id) => non_text.u64(12).u64(*u).u64(*id),
         ElKind::GeometryLane(_) => non_text.u64(13),
     };
     for v in [*gap, pad[0], pad[1], pad[2], pad[3], *grow, *shrink] {

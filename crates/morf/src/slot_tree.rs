@@ -1319,7 +1319,9 @@ fn hash_el_paint_own(el: &El, env: &ReconcileEnv<'_>) -> (u64, bool, bool) {
                 }
             }
         }
-        ElKind::Memo(_, _) => unreachable!(),
+        ElKind::Memo(u, id) => {
+            k = k.u64(12).u64(*u).u64(*id);
+        }
         ElKind::GeometryLane(lane_id) => {
             k = k.u64(13).u64(lane_id.raw()).u64(env.lanes.rev(*lane_id));
         }
