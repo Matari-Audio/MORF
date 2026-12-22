@@ -1,10 +1,17 @@
 #![forbid(unsafe_code)]
 //! `morf-kit-entry`: one-line text entry (caret, selection, word and line selection, undo,
-//! clipboard, IME, secret and length cap), the field row around it, and the 2D studio colour picker.
+//! clipboard, IME, secret and length cap), the field row around it, the 2D studio colour picker,
+//! and the unified color swatch row with Hex/OKLCH popup picker.
 
+mod color_parse;
 mod color_picker;
+mod color_swatch;
 mod text_field;
+pub use color_parse::{
+    ColorFormat, format_color, format_hex, format_oklch, parse_color, parse_hex, parse_oklch,
+};
 pub use color_picker::{ColorPickerMode, color_picker, color_picker_oklch, color_picker_with_mode};
+pub use color_swatch::{color_picker_popup, color_swatch, color_swatch_row};
 pub use text_field::{Commit, TextField, text_field};
 
 use morf::Ui;

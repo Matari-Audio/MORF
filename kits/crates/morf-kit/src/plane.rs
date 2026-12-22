@@ -74,7 +74,7 @@ impl Style {
     /// **Graphite**: strictly achromatic, square corners.
     pub const GRAPHITE: Self = Self {
         family: Family::Graphite,
-        spec: ThemeSpec::new(Color::oklch(0.22, 0.0, 0.0), Color::oklch(0.84, 0.0, 0.0)),
+        spec: ThemeSpec::new(Color::oklch(0.24, 0.0, 0.0), Color::oklch(0.84, 0.0, 0.0)),
         radii: Self::SQUARE,
         ..Self::STUDIO
     };
@@ -83,7 +83,7 @@ impl Style {
     pub const OBSIDIAN: Self = Self {
         family: Family::Obsidian,
         spec: ThemeSpec::new(
-            Color::oklch(0.19, 0.03, 282.0),
+            Color::oklch(0.22, 0.03, 282.0),
             Color::oklch(0.68, 0.15, 244.0),
         ),
         accent_fill: AccentFill::Ramp { tail: 0.14 },

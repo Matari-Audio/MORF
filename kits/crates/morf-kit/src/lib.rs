@@ -43,8 +43,8 @@ pub use scope::{PhaseScopeData, phase_scope};
 pub use symbol::{Mark, Symbol, symbol};
 pub use tokens::{
     BorderPolicy, Chrome, ControlStyle, ElevationViolation, Face, Faces, Family, Ink,
-    MIN_ELEVATION_STEP, Motion, Palette, Radii, RadiusRole, SERIES, SERIES_GAP, Sizes, Space,
-    Strokes, SurfaceStyle, Tokens, Tone, Type, TypeScale, delta_e,
+    MAX_ELEVATION_STEP, MIN_ELEVATION_STEP, Motion, Palette, Radii, RadiusRole, SERIES, SERIES_GAP,
+    Sizes, Space, Strokes, SurfaceStyle, Tokens, Tone, Type, TypeScale, delta_e,
 };
 pub use value::{
     Axis, Grip, GripEffect, GripEvent, ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values,

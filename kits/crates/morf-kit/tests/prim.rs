@@ -4,10 +4,11 @@ use morf::prelude::{block, col, stack, text};
 use morf::theme::Look;
 use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit::{
-    BorderPolicy, ControlStyle, Edge, Elevation, Emphasis, Family, ModReach, ModSpan, Palette,
-    Plane, Polarity, RadiusRole, Ranged, Rhythm, Ring, Role, Separation, Shape, State, Style,
-    Tokens, Tone, Value, apply_surface, art, at, concentric, container, contrast_ratio, named,
-    resolve_surface, snap, surface, swatch, tokens_from_style, treat,
+    BorderPolicy, ControlStyle, Edge, Elevation, Emphasis, Family, MAX_ELEVATION_STEP,
+    MIN_ELEVATION_STEP, ModReach, ModSpan, Palette, Plane, Polarity, RadiusRole, Ranged, Rhythm,
+    Ring, Role, Separation, Shape, State, Style, Tokens, Tone, Value, apply_surface, art, at,
+    concentric, container, contrast_ratio, named, resolve_surface, snap, surface, swatch,
+    tokens_from_style, treat,
 };
 
 #[test]
@@ -574,5 +575,118 @@ fn unified_design_plane_styles_elevation_contrast_and_focus_ring_apply() {
             .zip(warning)
             .all(|(g, w)| g.abs_diff(w) <= 32),
         "plane::apply must append shadows and preserve caller shadows: got {caller_sh_px:?}, want {warning:?}"
+    );
+}
+
+#[test]
+fn tonal_ladder_invariant_across_all_looks_and_styles() {
+    use morf::prelude::Color;
+    const LADDER: [Tone; 5] = [
+        Tone::Well,
+        Tone::Canvas,
+        Tone::Surface,
+        Tone::Raised,
+        Tone::Overlay,
+    ];
+    const TEXT_GROUNDS: [Tone; 6] = [
+        Tone::Well,
+        Tone::Canvas,
+        Tone::Surface,
+        Tone::Raised,
+        Tone::Overlay,
+        Tone::Field,
+    ];
+
+    let display_l = |c: Color| {
+        let [r, g, b, _] = c.to_srgb_rgba8();
+        Color::from_rgb8(r, g, b).0.l
+    };
+
+    for (name, is_dark, tokens) in [
+        ("Studio", true, Tokens::studio()),
+        ("Graphite", true, Tokens::graphite()),
+        ("Obsidian", true, Tokens::obsidian()),
+        ("StudioDark", true, Tokens::from_look(Look::StudioDark)),
+        ("AnalogWarm", true, Tokens::from_look(Look::AnalogWarm)),
+        ("IceLab", true, Tokens::from_look(Look::IceLab)),
+        ("HighContrast", true, Tokens::from_look(Look::HighContrast)),
+        ("PaperLight", false, Tokens::from_look(Look::PaperLight)),
+    ] {
+        let toward_ink = if is_dark { 1.0 } else { -1.0 };
+        let well = tokens.tone(Tone::Well);
+        let well_rgb = well.to_srgb_rgba8();
+        if is_dark {
+            assert!(
+                well.0.l >= 0.17,
+                "{name}: dark Well L={:.4} plunged into a near-black hole ({well_rgb:?})",
+                well.0.l
+            );
+            assert!(
+                well_rgb[..3].iter().copied().max().unwrap_or(0) >= 18,
+                "{name}: dark Well sRGB {well_rgb:?} is too close to #000000"
+            );
+        } else {
+            assert!(
+                well.0.l <= 0.99,
+                "{name}: light Well L={:.4} clipped to pure white",
+                well.0.l
+            );
+        }
+
+        for pair in LADDER.windows(2) {
+            let (lo, hi) = (pair[0], pair[1]);
+            let (lo_c, hi_c) = (tokens.tone(lo), tokens.tone(hi));
+            let step = (hi_c.0.l - lo_c.0.l) * toward_ink;
+            assert!(
+                (MIN_ELEVATION_STEP..=MAX_ELEVATION_STEP).contains(&step),
+                "{name}: {lo:?} ({:.4}) -> {hi:?} ({:.4}) step ΔL={step:.4} outside [{MIN_ELEVATION_STEP}, {MAX_ELEVATION_STEP}]",
+                lo_c.0.l,
+                hi_c.0.l
+            );
+            let shown_step = (display_l(hi_c) - display_l(lo_c)) * toward_ink;
+            assert!(
+                shown_step >= 0.015,
+                "{name}: sRGB-quantized {lo:?} -> {hi:?} ΔL={shown_step:.4} collapsed (< 0.015)"
+            );
+        }
+
+        assert!(
+            tokens.color.validate_elevation().is_ok(),
+            "{name}: validate_elevation failed: {:?}",
+            tokens.color.validate_elevation()
+        );
+
+        let ink = tokens.tone(Tone::Ink);
+        let muted = tokens.tone(Tone::Dim);
+        for ground_tone in TEXT_GROUNDS {
+            let ground = tokens.tone(ground_tone);
+            let ink_cr = contrast_ratio(ink, ground);
+            let muted_cr = contrast_ratio(muted, ground);
+            assert!(
+                ink_cr >= 4.5,
+                "{name}: Tone::Ink on {ground_tone:?} contrast {ink_cr:.2} < 4.5"
+            );
+            assert!(
+                muted_cr >= 4.5,
+                "{name}: Tone::Dim on {ground_tone:?} contrast {muted_cr:.2} < 4.5"
+            );
+        }
+    }
+
+    // Collapsed mush (< 0.025 step) is rejected.
+    let mut mush: Palette = Tokens::studio().color;
+    let base = mush.canvas.0;
+    mush.surface = Color::oklch(base.l + 0.010, base.c, base.h);
+    let err = mush
+        .validate_elevation()
+        .expect_err("mushy ladder must fail");
+    assert_eq!((err.lower, err.upper), (Tone::Canvas, Tone::Surface));
+
+    // Reversed ordering is rejected.
+    let mut reversed: Palette = Tokens::studio().color;
+    std::mem::swap(&mut reversed.surface, &mut reversed.raised);
+    assert!(
+        reversed.validate_elevation().is_err(),
+        "reversed ladder must fail"
     );
 }
