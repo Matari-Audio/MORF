@@ -1434,3 +1434,531 @@ fn end_frame_preserves_focus_when_scrolled_outside_viewport_clip() {
         "disabled scrolled-out element must still have focus pruned"
     );
 }
+
+#[test]
+fn any_button_capture_supports_primary_secondary_middle_drag_release_and_payloads() {
+    let vp = Size::new(320.0, 200.0);
+    let make_tree = || {
+        col![
+            row![
+                block(80.0, 60.0).id("canvas").capture_buttons(Buttons::ALL),
+                block(80.0, 60.0).id("drop_dst"),
+            ]
+            .gap(20.0)
+            .id("group")
+        ]
+    };
+
+    for button in [Button::Primary, Button::Secondary, Button::Middle] {
+        let mut ui = Ui::new(Look::StudioDark);
+        let _ = ui
+            .frame(make_tree(), Some(vp), Input::default(), 0.016)
+            .unwrap();
+        let start = center(&ui, "canvas");
+        let dst = center(&ui, "drop_dst");
+        let start_mods = Mods {
+            ctrl: button == Button::Secondary,
+            alt: button == Button::Middle,
+            shift: false,
+            meta: false,
+        };
+
+        // 1. Click without dragging past threshold fires clicked_with(button) and Edit Begin/End.
+        let _ = ui
+            .frame(
+                make_tree(),
+                Some(vp),
+                PointerInput {
+                    pos: Some(start),
+                    down: Buttons::from(button),
+                    pressed: Some(button),
+                    mods: start_mods,
+                    ..PointerInput::default()
+                }
+                .into(),
+                0.016,
+            )
+            .unwrap();
+        assert!(ui.active("canvas"), "{button:?}: press activates target");
+        assert_eq!(ui.active_id(), Some(Id::of("canvas")));
+        assert_eq!(ui.active_button(), Some(button));
+        assert!(ui.active_with("canvas", button));
+        assert!(ui.group_held("group"));
+        assert_eq!(ui.drag_button("canvas"), Some(button));
+        assert_eq!(ui.press_mods("canvas"), Some(start_mods));
+        assert_eq!(ui.edits(), &[(Id::of("canvas"), Edit::Begin)]);
+        assert!(!ui.dragged("canvas"));
+
+        let _ = ui
+            .frame(
+                make_tree(),
+                Some(vp),
+                PointerInput {
+                    pos: Some(Vec2::new(start.x + 1.0, start.y)),
+                    released: Some(button),
+                    ..PointerInput::default()
+                }
+                .into(),
+                0.016,
+            )
+            .unwrap();
+        assert!(!ui.active("canvas"), "{button:?}: release clears active");
+        assert_eq!(ui.active_button(), None);
+        assert_eq!(ui.edits(), &[(Id::of("canvas"), Edit::End)]);
+        assert!(
+            ui.clicked_with("canvas", button),
+            "{button:?}: release within threshold registers click"
+        );
+        assert_eq!(
+            ui.clicked("canvas"),
+            button == Button::Primary,
+            "clicked() stays primary-only"
+        );
+
+        // 2. Full drag past threshold: tracks deltas, Shift-scaled travel, axis, payload drop,
+        //    release-frame readability, and suppresses click on release.
+        let _ = ui
+            .frame(
+                make_tree(),
+                Some(vp),
+                PointerInput {
+                    pos: Some(start),
+                    down: Buttons::from(button),
+                    pressed: Some(button),
+                    mods: start_mods,
+                    ..PointerInput::default()
+                }
+                .into(),
+                0.016,
+            )
+            .unwrap();
+        ui.start_drag("canvas", 42_u32);
+        assert_eq!(ui.dragging::<u32>(), Some(&42));
+
+        // Move 10px right without Shift, then 10px right with Shift.
+        let mid = Vec2::new(start.x + 10.0, start.y);
+        let _ = ui
+            .frame(
+                make_tree(),
+                Some(vp),
+                PointerInput {
+                    pos: Some(mid),
+                    down: Buttons::from(button),
+                    ..PointerInput::default()
+                }
+                .into(),
+                0.016,
+            )
+            .unwrap();
+        assert!(ui.dragged("canvas"), "{button:?}: moved past threshold");
+        assert!(ui.dragged_with("canvas", button));
+        for other in [Button::Primary, Button::Secondary, Button::Middle] {
+            if other != button {
+                assert!(!ui.dragged_with("canvas", other));
+                assert!(!ui.active_with("canvas", other));
+            }
+        }
+        assert_eq!(ui.drag_delta_px("canvas"), Vec2::new(10.0, 0.0));
+        assert_eq!(ui.drag_axis("canvas"), Some(Axis::X));
+
+        let shifted_pt = Vec2::new(mid.x + 10.0, mid.y);
+        let _ = ui
+            .frame(
+                make_tree(),
+                Some(vp),
+                PointerInput {
+                    pos: Some(shifted_pt),
+                    down: Buttons::from(button),
+                    mods: Mods {
+                        shift: true,
+                        ..Mods::default()
+                    },
+                    ..PointerInput::default()
+                }
+                .into(),
+                0.016,
+            )
+            .unwrap();
+        assert_eq!(ui.drag_delta_px("canvas"), Vec2::new(10.0, 0.0));
+        let travel_fine = ui.drag_travel("canvas", FINE_DRAG);
+        assert!(
+            (travel_fine.x - (10.0 + 10.0 * FINE_DRAG)).abs() < 1e-4,
+            "{button:?}: expected fine travel 11.0, got {travel_fine:?}"
+        );
+        // press_mods remains the modifiers from press even though Shift changed mid-drag.
+        assert_eq!(ui.press_mods("canvas"), Some(start_mods));
+
+        // Release over drop_dst: payload lands once; travel/button/press_mods remain readable on release frame.
+        let _ = ui
+            .frame(
+                make_tree(),
+                Some(vp),
+                PointerInput {
+                    pos: Some(dst),
+                    released: Some(button),
+                    ..PointerInput::default()
+                }
+                .into(),
+                0.016,
+            )
+            .unwrap();
+        assert!(!ui.active("canvas"));
+        assert_eq!(ui.active_button(), None);
+        assert!(!ui.dragged("canvas"));
+        assert!(!ui.clicked_with("canvas", button));
+        assert_eq!(ui.edits(), &[(Id::of("canvas"), Edit::End)]);
+        assert_eq!(ui.drag_button("canvas"), Some(button));
+        assert_eq!(ui.press_mods("canvas"), Some(start_mods));
+        assert_eq!(ui.dropped_on::<u32>("drop_dst"), Some(42));
+        assert_eq!(ui.dropped_on::<u32>("drop_dst"), None);
+    }
+}
+
+#[test]
+fn non_captured_buttons_pass_through_without_capturing_or_disrupting_active_drag() {
+    let vp = Size::new(320.0, 200.0);
+    let make_tree = || {
+        row![
+            block(70.0, 50.0).id("default_el"),
+            block(70.0, 50.0)
+                .id("middle_only")
+                .capture_buttons(Button::Middle),
+            block(70.0, 50.0)
+                .id("prim_mid")
+                .capture_buttons(Button::Primary | Button::Middle),
+            block(70.0, 50.0)
+                .id("none_el")
+                .capture_buttons(Buttons::NONE),
+        ]
+        .gap(10.0)
+    };
+
+    let mut ui = Ui::new(Look::StudioDark);
+    let _ = ui
+        .frame(make_tree(), Some(vp), Input::default(), 0.016)
+        .unwrap();
+
+    // 1. Default element stays primary-only: Secondary & Middle never capture/drag/emit edits,
+    //    yet still deliver clicked_with on press+release over the target.
+    let def = center(&ui, "default_el");
+    for b in [Button::Secondary, Button::Middle] {
+        let _ = ui
+            .frame(make_tree(), Some(vp), press(def, b), 0.016)
+            .unwrap();
+        assert!(!ui.active("default_el"), "default must not capture {b:?}");
+        assert_eq!(ui.active_button(), None);
+        assert!(ui.edits().is_empty());
+
+        let _ = ui
+            .frame(
+                make_tree(),
+                Some(vp),
+                PointerInput {
+                    pos: Some(Vec2::new(def.x + 15.0, def.y)),
+                    down: Buttons::from(b),
+                    ..PointerInput::default()
+                }
+                .into(),
+                0.016,
+            )
+            .unwrap();
+        assert!(!ui.dragged("default_el"));
+        assert_eq!(ui.drag_delta_px("default_el"), Vec2::ZERO);
+
+        let _ = ui
+            .frame(make_tree(), Some(vp), release(def, b), 0.016)
+            .unwrap();
+        assert!(ui.edits().is_empty());
+        assert!(
+            ui.clicked_with("default_el", b),
+            "non-captured {b:?} still delivers clicked_with on default element"
+        );
+    }
+
+    // 2. Middle-only element ignores Primary & Secondary capture (including no focus steal),
+    //    while capturing Middle drags.
+    ui.focus("default_el");
+    let mid_el = center(&ui, "middle_only");
+    for non_cap in [Button::Primary, Button::Secondary] {
+        let _ = ui
+            .frame(make_tree(), Some(vp), press(mid_el, non_cap), 0.016)
+            .unwrap();
+        assert!(
+            !ui.active("middle_only"),
+            "middle_only must not capture {non_cap:?}"
+        );
+        assert_eq!(ui.active_button(), None);
+        assert!(ui.edits().is_empty());
+        assert!(
+            ui.focused("default_el"),
+            "non-captured {non_cap:?} must not steal focus"
+        );
+
+        let _ = ui
+            .frame(
+                make_tree(),
+                Some(vp),
+                PointerInput {
+                    pos: Some(Vec2::new(mid_el.x + 12.0, mid_el.y)),
+                    down: Buttons::from(non_cap),
+                    ..PointerInput::default()
+                }
+                .into(),
+                0.016,
+            )
+            .unwrap();
+        assert!(!ui.dragged("middle_only"));
+        assert_eq!(ui.drag_delta_px("middle_only"), Vec2::ZERO);
+
+        let _ = ui
+            .frame(make_tree(), Some(vp), release(mid_el, non_cap), 0.016)
+            .unwrap();
+        assert!(ui.edits().is_empty());
+    }
+
+    // 3. Buttons::NONE captures nothing at all.
+    let none_c = center(&ui, "none_el");
+    for b in [Button::Primary, Button::Secondary, Button::Middle] {
+        let _ = ui
+            .frame(make_tree(), Some(vp), press(none_c, b), 0.016)
+            .unwrap();
+        assert!(!ui.active("none_el"));
+        assert_eq!(ui.active_button(), None);
+        assert!(ui.edits().is_empty());
+        let _ = ui
+            .frame(make_tree(), Some(vp), release(none_c, b), 0.016)
+            .unwrap();
+    }
+
+    // 4. Chorded button isolation: while Middle holds capture on "prim_mid", pressing and
+    //    releasing Primary or Secondary does not steal, cancel, or release the Middle drag.
+    let pm = center(&ui, "prim_mid");
+    let _ = ui
+        .frame(make_tree(), Some(vp), press(pm, Button::Middle), 0.016)
+        .unwrap();
+    assert!(ui.active_with("prim_mid", Button::Middle));
+
+    // Press Primary while Middle is held.
+    let _ = ui
+        .frame(
+            make_tree(),
+            Some(vp),
+            PointerInput {
+                pos: Some(pm),
+                down: Button::Middle | Button::Primary,
+                pressed: Some(Button::Primary),
+                ..PointerInput::default()
+            }
+            .into(),
+            0.016,
+        )
+        .unwrap();
+    assert!(ui.active_with("prim_mid", Button::Middle));
+    assert!(ui.edits().is_empty());
+
+    // Drag while both held -> delta accrues to the Middle capture.
+    let p2 = Vec2::new(pm.x + 14.0, pm.y + 6.0);
+    let _ = ui
+        .frame(
+            make_tree(),
+            Some(vp),
+            PointerInput {
+                pos: Some(p2),
+                down: Button::Middle | Button::Primary,
+                ..PointerInput::default()
+            }
+            .into(),
+            0.016,
+        )
+        .unwrap();
+    assert!(ui.dragged_with("prim_mid", Button::Middle));
+    assert_eq!(ui.drag_delta_px("prim_mid"), Vec2::new(14.0, 6.0));
+
+    // Release Primary while Middle stays down -> Middle capture continues uninterrupted.
+    let _ = ui
+        .frame(
+            make_tree(),
+            Some(vp),
+            PointerInput {
+                pos: Some(p2),
+                down: Buttons::MIDDLE,
+                released: Some(Button::Primary),
+                ..PointerInput::default()
+            }
+            .into(),
+            0.016,
+        )
+        .unwrap();
+    assert!(ui.active_with("prim_mid", Button::Middle));
+    assert!(ui.edits().is_empty());
+
+    // Releasing Middle ends the capture cleanly.
+    let _ = ui
+        .frame(make_tree(), Some(vp), release(p2, Button::Middle), 0.016)
+        .unwrap();
+    assert!(!ui.active("prim_mid"));
+    assert_eq!(ui.active_button(), None);
+    assert_eq!(ui.edits(), &[(Id::of("prim_mid"), Edit::End)]);
+}
+
+#[test]
+fn secondary_and_middle_capture_cancel_via_escape_cancel_and_close() {
+    let vp = Size::new(240.0, 120.0);
+    let make_tree = || {
+        row![
+            block(80.0, 50.0).id("pad").capture_buttons(Buttons::ALL),
+            block(80.0, 50.0).id("dst"),
+        ]
+        .gap(10.0)
+    };
+
+    for button in [Button::Secondary, Button::Middle] {
+        // A. Escape key cancels in-flight capture and blocks payload drop.
+        let mut ui = Ui::new(Look::StudioDark);
+        let _ = ui
+            .frame(make_tree(), Some(vp), Input::default(), 0.016)
+            .unwrap();
+        let p = center(&ui, "pad");
+        let dst = center(&ui, "dst");
+        let _ = ui
+            .frame(make_tree(), Some(vp), press(p, button), 0.016)
+            .unwrap();
+        ui.start_drag("pad", 7_u32);
+        let _ = ui
+            .frame(
+                make_tree(),
+                Some(vp),
+                PointerInput {
+                    pos: Some(Vec2::new(p.x + 12.0, p.y)),
+                    down: Buttons::from(button),
+                    ..PointerInput::default()
+                }
+                .into(),
+                0.016,
+            )
+            .unwrap();
+        assert!(ui.dragged_with("pad", button));
+
+        let _ = ui
+            .frame(make_tree(), Some(vp), keys(&[Key::Escape]), 0.016)
+            .unwrap();
+        assert!(!ui.active("pad"));
+        assert_eq!(ui.active_button(), None);
+        assert!(!ui.dragged("pad"));
+        assert_eq!(ui.drag_button("pad"), None);
+        assert_eq!(ui.press_mods("pad"), None);
+        assert_eq!(ui.edits(), &[(Id::of("pad"), Edit::End)]);
+
+        // Releasing after Escape must not drop the cancelled payload or emit a second Edit::End.
+        let _ = ui
+            .frame(make_tree(), Some(vp), release(dst, button), 0.016)
+            .unwrap();
+        assert_eq!(ui.dropped_on::<u32>("dst"), None);
+        assert!(ui.edits().is_empty());
+
+        // B. Programmatic ui.cancel() and ui.close() cleanly end capture.
+        let _ = ui
+            .frame(make_tree(), Some(vp), press(p, button), 0.016)
+            .unwrap();
+        assert!(ui.active_with("pad", button));
+        ui.cancel();
+        assert!(!ui.active("pad"));
+        assert_eq!(ui.active_button(), None);
+        assert!(
+            ui.edits()
+                .iter()
+                .any(|(id, e)| *id == Id::of("pad") && *e == Edit::End)
+        );
+
+        let _ = ui
+            .frame(make_tree(), Some(vp), press(p, button), 0.016)
+            .unwrap();
+        assert!(ui.active_with("pad", button));
+        let close_edits = ui.close();
+        assert!(!ui.active("pad"));
+        assert_eq!(ui.active_button(), None);
+        assert!(
+            close_edits
+                .iter()
+                .any(|(id, e)| *id == Id::of("pad") && *e == Edit::End)
+        );
+    }
+}
+
+#[test]
+fn default_capture_buttons_and_retained_capture_mask_updates_work() {
+    let vp = Size::new(260.0, 120.0);
+    let mut ui = Ui::new(Look::StudioDark);
+    assert_eq!(ui.default_capture_buttons(), Buttons::PRIMARY);
+    ui.set_default_capture_buttons(Buttons::ALL);
+    assert_eq!(ui.default_capture_buttons(), Buttons::ALL);
+
+    let make_tree = |restrict_second: bool| {
+        let mut second = block(80.0, 50.0).id("second");
+        if restrict_second {
+            second = second.capture_buttons(Buttons::PRIMARY);
+        }
+        row![block(80.0, 50.0).id("first"), second].gap(10.0)
+    };
+
+    let _ = ui
+        .frame(make_tree(true), Some(vp), Input::default(), 0.016)
+        .unwrap();
+
+    // "first" inherits Ui::default_capture_buttons (ALL), so Middle captures.
+    let first = center(&ui, "first");
+    let _ = ui
+        .frame(
+            make_tree(true),
+            Some(vp),
+            press(first, Button::Middle),
+            0.016,
+        )
+        .unwrap();
+    assert!(ui.active_with("first", Button::Middle));
+    let _ = ui
+        .frame(
+            make_tree(true),
+            Some(vp),
+            release(first, Button::Middle),
+            0.016,
+        )
+        .unwrap();
+
+    // "second" explicitly overrides with PRIMARY, so Middle does NOT capture.
+    let second = center(&ui, "second");
+    let _ = ui
+        .frame(
+            make_tree(true),
+            Some(vp),
+            press(second, Button::Middle),
+            0.016,
+        )
+        .unwrap();
+    assert!(!ui.active("second"));
+    let _ = ui
+        .frame(
+            make_tree(true),
+            Some(vp),
+            release(second, Button::Middle),
+            0.016,
+        )
+        .unwrap();
+
+    // Removing the restriction on "second" must invalidate the retained hit entry so Middle now captures.
+    let _ = ui
+        .frame(make_tree(false), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    let _ = ui
+        .frame(
+            make_tree(false),
+            Some(vp),
+            press(second, Button::Middle),
+            0.016,
+        )
+        .unwrap();
+    assert!(
+        ui.active_with("second", Button::Middle),
+        "updating capture_buttons across frames must invalidate cached hit entries"
+    );
+}

@@ -1267,6 +1267,7 @@ pub struct ElRare {
     pub concave_radius: Option<f32>,
     pub nudge: (f32, f32),
     pub outline: Option<Outline>,
+    pub capture_buttons: Option<morf_interact::Buttons>,
 }
 
 #[derive(Debug, Clone)]
@@ -1443,6 +1444,16 @@ impl El {
     #[inline]
     pub fn outline(mut self, shape: impl IntoOutline) -> Self {
         self.rare_mut().outline = Some(shape.into_outline());
+        self
+    }
+    /// Pointer buttons that capture this element on press (starting drag and gesture tracking).
+    ///
+    /// Elements without an explicit mask inherit [`crate::Ui::default_capture_buttons`]
+    /// (which defaults to [`morf_interact::Buttons::PRIMARY`]). Non-captured buttons pass
+    /// through without activating or dragging this element.
+    #[inline]
+    pub fn capture_buttons(mut self, buttons: impl Into<morf_interact::Buttons>) -> Self {
+        self.rare_mut().capture_buttons = Some(buttons.into());
         self
     }
     #[inline]
@@ -2004,6 +2015,7 @@ impl_key_field!(
     Align => |v, k| Some(k.u64(*v as u64 + 1)),
     Justify => |v, k| Some(k.u64(*v as u64 + 1)),
     Cursor => |v, k| Some(k.u64(*v as u64 + 1)),
+    morf_interact::Buttons => |v, k| Some(k.u64(u64::from(v.to_bits()) + 1)),
     PlaneRole => |v, k| Some(k.u64(*v as u64)),
     AccentScope => |v, k| Some(k.u64(*v as u64 + 1)),
     String => |v, k| Some(k.str(v)),
@@ -2067,7 +2079,7 @@ macro_rules! impl_el_rare_ops {
 }
 
 impl_el_rare_ops!(
-    hash_opt: [min_w, min_h, max_w, max_h, aspect, cursor],
+    hash_opt: [min_w, min_h, max_w, max_h, aspect, cursor, capture_buttons],
     hash_bool: [centered],
     hash_val: [(nudge, (0.0, 0.0))],
     bypass_opt: [text_size, max_lines, scroll_key, weld_k, overlay_pos, min_col, line_gap, rotation, layout_spring, anchor, concave_radius],

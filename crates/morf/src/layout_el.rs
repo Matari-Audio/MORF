@@ -176,6 +176,7 @@ pub(crate) fn el_own_layout_key_parts(
             concave_radius: _,
             nudge,
             outline: _,
+            capture_buttons: _,
         } = r;
         has_min_w = min_w.is_some();
         has_min_h = min_h.is_some();
