@@ -125,6 +125,7 @@ impl Splitter<'_> {
 pub struct DockPanel<'a> {
     body: El,
     open: bool,
+    seam: bool,
     sized: Option<(&'a mut f32, RangeInclusive<f32>, Option<f32>)>,
 }
 
@@ -134,12 +135,18 @@ impl<'a> DockPanel<'a> {
         Self {
             body,
             open: true,
+            seam: false,
             sized: None,
         }
     }
     /// Slides the panel away while `false`.
     pub const fn open(mut self, open: bool) -> Self {
         self.open = open;
+        self
+    }
+    /// Draws one quiet, non-interactive structural hairline between a fixed panel and the stage.
+    pub const fn seam(mut self) -> Self {
+        self.seam = true;
         self
     }
     /// Gives it a [`splitter`] that keeps `size` px in `range`.
@@ -155,8 +162,8 @@ impl<'a> DockPanel<'a> {
         self
     }
 
-    /// The panel and its handle, in that order.
-    fn show(self, ui: &mut Ui, t: &Tokens, dock: Id, edge: Edge) -> Vec<El> {
+    /// The panel and its handle or structural seam, in that order.
+    fn show(self, ui: &mut Ui, t: &Tokens, dock: Id, edge: Edge, with_seam: bool) -> Vec<El> {
         let id = dock.join(edge.part());
         let amount = ui.tween(id.join("open"), f32::from(u8::from(self.open)));
         let amount = amount.clamp(0.0, 1.0);
@@ -165,11 +172,22 @@ impl<'a> DockPanel<'a> {
         }
         let Some((size, range, default)) = self.sized else {
             // Its size is its own, so there is nothing to slide it by.
-            return if self.open {
-                vec![self.body.id(id)]
-            } else {
-                Vec::new()
-            };
+            if !self.open {
+                return Vec::new();
+            }
+            let body = self.body.id(id);
+            if !(self.seam || with_seam) {
+                return vec![body];
+            }
+            let seam = match edge {
+                Edge::Left | Edge::Right => block(t.stroke.hairline, Len::Fill),
+                Edge::Bottom => block(Len::Fill, t.stroke.hairline),
+            }
+            .fill(t.tone(Tone::Hairline))
+            .fixed()
+            .pass_through()
+            .id(id.join("seam"));
+            return vec![body, seam];
         };
         let mut handle = splitter(id.join("split"), size, edge, range);
         handle.default = default;
@@ -192,6 +210,7 @@ pub struct Dock<'a> {
     left: Option<DockPanel<'a>>,
     right: Option<DockPanel<'a>>,
     bottom: Option<DockPanel<'a>>,
+    seams: bool,
 }
 
 /// `stage` with panels docked to it. The stage takes what the panels leave.
@@ -207,8 +226,8 @@ pub struct Dock<'a> {
 /// # }
 /// ```
 ///
-/// The panels are `"{id}::left"`, `"::right"` and `"::bottom"`, and each handle is its panel's
-/// `"::split"`.
+/// The panels are `"{id}::left"`, `"::right"` and `"::bottom"`; resizable panels own a `"::split"`
+/// handle while fixed panels own a quiet non-interactive `"::seam"` hairline.
 pub fn dock<'a>(id: impl Into<Id>, stage: El) -> Dock<'a> {
     Dock {
         id: id.into(),
@@ -216,6 +235,7 @@ pub fn dock<'a>(id: impl Into<Id>, stage: El) -> Dock<'a> {
         left: None,
         right: None,
         bottom: None,
+        seams: false,
     }
 }
 
@@ -233,11 +253,16 @@ impl<'a> Dock<'a> {
         self.bottom = Some(panel);
         self
     }
+    /// Adds quiet, non-interactive structural hairlines beside fixed docked panels.
+    pub const fn seams(mut self) -> Self {
+        self.seams = true;
+        self
+    }
 
     pub fn el(self, ui: &mut Ui, t: &Tokens) -> El {
-        let id = self.id;
+        let (id, with_seam) = (self.id, self.seams);
         let mut show = |panel: Option<DockPanel<'a>>, edge| {
-            panel.map_or_else(Vec::new, |p| p.show(ui, t, id, edge))
+            panel.map_or_else(Vec::new, |p| p.show(ui, t, id, edge, with_seam))
         };
         let left = show(self.left, Edge::Left);
         let right = show(self.right, Edge::Right);

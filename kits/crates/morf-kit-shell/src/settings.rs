@@ -5,12 +5,11 @@
 use std::fmt;
 
 use morf::Ui;
-use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, El, Id, Key, Len, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, Value, activated, container, ink_text, panel, rule};
+use morf_kit::{Face, Tokens, Tone, Type, Value, activated, container, ink_text, panel};
 use morf_kit_controls::{Variant, button, toggle};
 
-use crate::{consume_escape, escape_consumed, escape_pressed, shell_row, vrule};
+use crate::{consume_escape, escape_consumed, escape_pressed, shell_row};
 
 /// Structural layout for [`settings_panel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -608,9 +607,7 @@ pub fn settings_panel_lazy(
 
     let tab_count = spec.custom_tabs.len() + usize::from(spec.show_common_tab);
     if tab_count == 0 {
-        let empty = panel(t, Tone::Surface, [close_btn])
-            .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
-            .elevation(Elevation::Floating)
+        let empty = panel(t, Tone::Overlay, [close_btn])
             .a11y(A11y::new(spec.title, "dialog"))
             .id(spec.id);
         return SettingsOutput {
@@ -710,10 +707,8 @@ pub fn settings_panel_lazy(
                 spec.version,
                 close_btn,
             ));
-            pane_items.push(rule(t));
             pane_items.push(scroll_body);
             if !spec.footer.is_empty() {
-                pane_items.push(rule(t));
                 pane_items.push(row(spec.footer).gap(t.space.s).align(Align::Center));
             }
             let sidebar = col(nav_els)
@@ -729,8 +724,8 @@ pub fn settings_panel_lazy(
                 .grow(1.0);
             let el = panel(
                 t,
-                Tone::Surface,
-                [row([sidebar, vrule(t), content])
+                Tone::Overlay,
+                [row([sidebar, content])
                     .gap(t.space.m)
                     .align(Align::Stretch)
                     .min_h(0.0)
@@ -746,8 +741,6 @@ pub fn settings_panel_lazy(
             .max_h(t.text.body * 42.0)
             .min_w(0.0)
             .min_h(0.0)
-            .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
-            .elevation(Elevation::Floating)
             .a11y(A11y::new(spec.title, "dialog"))
             .id(spec.id);
             SettingsOutput {
@@ -764,10 +757,8 @@ pub fn settings_panel_lazy(
             if show_strip {
                 pane_items.push(row(nav_els).gap(t.space.xs).align(Align::Center));
             }
-            pane_items.push(rule(t));
             pane_items.push(scroll_body);
             if !spec.footer.is_empty() {
-                pane_items.push(rule(t));
                 pane_items.push(row(spec.footer).gap(t.space.s).align(Align::Center));
             }
             let max_w = if matches!(spec.layout, SettingsLayout::ModalCard) {
@@ -775,7 +766,7 @@ pub fn settings_panel_lazy(
             } else {
                 t.text.body * 50.0
             };
-            let el = panel(t, Tone::Surface, pane_items);
+            let el = panel(t, Tone::Overlay, pane_items);
             let el = match spec.width {
                 Some(w) => el.w(w).max_w(w),
                 None => el.w(Len::Pct(100.0)).h(Len::Pct(100.0)).max_w(max_w),
@@ -783,8 +774,6 @@ pub fn settings_panel_lazy(
             .max_h(t.text.body * 40.0)
             .min_w(0.0)
             .min_h(0.0)
-            .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
-            .elevation(Elevation::Floating)
             .a11y(A11y::new(spec.title, "dialog"))
             .id(spec.id);
             SettingsOutput {

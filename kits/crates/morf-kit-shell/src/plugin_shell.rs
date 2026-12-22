@@ -281,12 +281,15 @@ pub struct PluginShell<'a> {
     id: Id,
     top: Option<El>,
     overlay: Option<El>,
+    seams: bool,
 }
 
 /// `stage` under a bar, between docked panels, below at most one overlay. It fills the window and
 /// paints its background. The example is at [`shell_bar`].
 ///
-/// The dock is `"{id}::dock"`; its panels are named as in [`dock`].
+/// The dock is `"{id}::dock"`; its panels are named as in [`dock`]. Calling [`PluginShell::seams`]
+/// squares the full-bleed top bar and adds quiet structural hairlines (`"{id}::top-seam"` and
+/// fixed panel `"::seam"` boundaries).
 pub fn plugin_shell<'a>(id: impl Into<Id>, stage: El) -> PluginShell<'a> {
     let id = id.into();
     PluginShell {
@@ -294,6 +297,7 @@ pub fn plugin_shell<'a>(id: impl Into<Id>, stage: El) -> PluginShell<'a> {
         id,
         top: None,
         overlay: None,
+        seams: false,
     }
 }
 
@@ -322,13 +326,39 @@ impl<'a> PluginShell<'a> {
         self.overlay = overlay;
         self
     }
+    /// Keeps the full-bleed top bar square and separates fixed workspace regions with quiet
+    /// neutral hairlines (`"{id}::top-seam"` and fixed dock `"::seam"` dividers).
+    pub const fn seams(mut self) -> Self {
+        self.seams = true;
+        self
+    }
 
     pub fn el(self, ui: &mut Ui, t: &Tokens) -> El {
-        let dock = self.dock.el(ui, t).grow(1.0).basis(0.0).min_h(0.0);
-        let body = col(self.top.into_iter().chain([dock]))
-            .align(Align::Stretch)
-            .w(Len::Fill)
-            .h(Len::Fill);
+        let dock = if self.seams {
+            self.dock.seams()
+        } else {
+            self.dock
+        }
+        .el(ui, t)
+        .grow(1.0)
+        .basis(0.0)
+        .min_h(0.0);
+        let mut parts = Vec::with_capacity(3);
+        if let Some(top) = self.top {
+            if self.seams {
+                parts.push(top.radius(0.0));
+                parts.push(
+                    morf_kit::rule(t)
+                        .fixed()
+                        .pass_through()
+                        .id(self.id.join("top-seam")),
+                );
+            } else {
+                parts.push(top);
+            }
+        }
+        parts.push(dock);
+        let body = col(parts).align(Align::Stretch).w(Len::Fill).h(Len::Fill);
         let layers = std::iter::once(body.full()).chain(self.overlay);
         stack(layers)
             .fill(t.tone(Tone::Canvas))

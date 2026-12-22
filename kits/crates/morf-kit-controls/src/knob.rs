@@ -823,7 +823,7 @@ fn draw_dial_glyph(out: &mut Vec<Draw>, c: Point, gr: f32, glyph: DialGlyph, gc:
                 .line_to(pt(-0.52, 0.26))
                 .line_to(pt(-0.82, 0.26))
                 .close();
-            out.push(Draw::stroke(cone, solid(gc), st.clone()));
+            out.push(Draw::fill(cone, solid(gc)));
             let wc = pt(-0.08, 0.0);
             let mut w1 = Path::new();
             w1.arc(wc, 0.46 * gr, -0.58, 1.16);
