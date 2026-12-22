@@ -250,17 +250,27 @@ impl<'a> CardBuilder<'a> {
             None => head.push(title(self.title)),
         }
         head.extend(self.extra);
-        // A narrow card moves the far end to a line of its own instead of squeezing the controls.
+        // A narrow card wraps extra header pills and moves the far end to a line of its own
+        // instead of colliding with or squeezing the controls.
         let zone = |els: Vec<El>| {
-            let mut zone = row(els).gap(t.rhythm().pair).align(Align::Center);
-            zone.shrink = 0.0;
-            zone.min_h(t.size.line)
+            row(els)
+                .gap(t.rhythm().pair)
+                .align(Align::Center)
+                .min_h(t.size.line)
         };
-        let mut zones = vec![zone(head).grow(1.0)];
+        let mut primary = zone(head).min_w(0.0).wrap().grow(1.0);
+        primary.shrink = 1.0;
+        let mut zones = vec![primary];
         if !self.trailing.is_empty() {
-            zones.push(zone(self.trailing));
+            let mut trail = zone(self.trailing);
+            trail.shrink = 0.0;
+            zones.push(trail);
         }
-        let head = row(zones).gap(t.rhythm().pair).align(Align::Center).wrap();
+        let head = row(zones)
+            .gap(t.rhythm().pair)
+            .align(Align::Center)
+            .min_w(0.0)
+            .wrap();
         let mut rows = vec![head];
         if !self.body.is_empty() {
             let body = container::group(t, self.body);

@@ -203,7 +203,7 @@ pub(crate) fn part(t: &Tokens, title: &str, body: El) -> El {
 
 pub(crate) fn shell_row(t: &Tokens, label: &str, control: El) -> El {
     row([
-        ink_text(t, label, Type::Body, Face::Body, t.tone(Tone::Ink))
+        ink_text(t, label, Type::Label, Face::Body, t.tone(Tone::Ink))
             .lines(1)
             .min_w(0.0)
             .grow(1.0),

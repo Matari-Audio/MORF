@@ -423,6 +423,7 @@ pub struct Toggle<'t> {
     focus: bool,
     label: Option<String>,
     style: ToggleStyle,
+    compact: bool,
     w: Len,
 }
 
@@ -440,7 +441,8 @@ pub fn toggle<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> Toggl
         on,
         hover: morf_kit::hover(ui, t, id),
         focus: ui.focus_visible(id),
-        style: ToggleStyle::lamp(Tone::Accent),
+        style: ToggleStyle::neutral(),
+        compact: false,
         w: Len::Fit,
     }
 }
@@ -454,6 +456,18 @@ impl Toggle<'_> {
     #[must_use]
     pub fn style(mut self, s: ToggleStyle) -> Self {
         self.style = s;
+        self
+    }
+    /// Opts into accent lamp styling for live signals or primary states.
+    #[must_use]
+    pub fn accent(mut self) -> Self {
+        self.style = ToggleStyle::lamp(Tone::Accent);
+        self
+    }
+    /// Opts into tighter line-height sizing for dense strips.
+    #[must_use]
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
     #[must_use]
@@ -525,12 +539,17 @@ impl IntoEl for Toggle<'_> {
             surf.ink
         };
         let pip_stroke = if self.on { lamp_ink } else { ink_c };
+        let (h_px, pad_x, ty, dot_px) = if self.compact {
+            (t.size.line, t.space.xs, Type::Micro, t.size.dot)
+        } else {
+            (t.size.control, t.space.s, Type::Label, t.size.dot)
+        };
         let build = move |label: Option<String>, name: std::borrow::Cow<'static, str>| {
             let shown = label.unwrap_or_else(|| name.clone().into_owned());
             let mut items = Vec::with_capacity(2);
             if is_lamp {
-                // Crisp 4px status pip across every theme: hollow hairline ring OFF, filled ON.
-                let pip = block(4.0, 4.0).pill().fixed();
+                // Status pip sized from tokens: hollow hairline ring OFF, filled ON.
+                let pip = block(dot_px, dot_px).pill().fixed();
                 let pip = if self.on {
                     pip.fill(lamp_ink)
                 } else {
@@ -538,14 +557,14 @@ impl IntoEl for Toggle<'_> {
                 };
                 items.push(pip);
             }
-            items.push(ink_text(t, shown, Type::Micro, Face::Body, ink_c));
+            items.push(ink_text(t, shown, ty, Face::Body, ink_c));
             plane::apply(
                 row(items)
                     .gap(t.space.xs)
                     .center()
                     .w(self.w)
-                    .h(t.size.line)
-                    .pad((t.space.xs, 0.0)),
+                    .h(h_px)
+                    .pad((pad_x, 0.0)),
                 &surf,
             )
             .a11y(A11y::new(name, "switch").value(if self.on { "on" } else { "off" }))
@@ -561,14 +580,17 @@ impl IntoEl for Toggle<'_> {
             .u64(slot)
             .bool(self.on)
             .bool(is_lamp)
+            .bool(self.compact)
+            .f32(dot_px)
             .color(pip_stroke)
             .f32(t.stroke.hairline)
             .str(&self.name)
             .str(label_str)
             .color(ink_c)
-            .f32(t.text.micro)
+            .f32(t.text.get(ty))
             .font(t.fonts.get(Face::Body))
-            .f32(t.size.line)
+            .f32(h_px)
+            .f32(pad_x)
             .f32(t.space.xs);
         let (memo, label, name) = (self.memo, self.label, self.name);
         memo.memo(slot, key.finish(), move || build(label, name))
@@ -582,6 +604,7 @@ pub struct Segmented<'t, 'a> {
     memo: MemoToken,
     a11y: bool,
     base_id: Id,
+    cell_ids: Option<Vec<Id>>,
     options: &'a [&'a str],
     selected: usize,
     hovers: Vec<f32>,
@@ -602,13 +625,39 @@ pub fn segmented<'t, 'a>(
     selected: &mut usize,
     options: &'a [&'a str],
 ) -> Segmented<'t, 'a> {
+    segmented_inner(ui, t, id, selected, options, None)
+}
+
+/// Like [`segmented`], using explicit per-cell IDs (falling back to `"{id}:{i}"` when shorter).
+pub fn segmented_with_ids<'t, 'a>(
+    ui: &mut morf::Ui,
+    t: &'t Tokens,
+    id: &str,
+    selected: &mut usize,
+    options: &'a [&'a str],
+    cell_ids: Vec<Id>,
+) -> Segmented<'t, 'a> {
+    segmented_inner(ui, t, id, selected, options, Some(cell_ids))
+}
+
+fn segmented_inner<'t, 'a>(
+    ui: &mut morf::Ui,
+    t: &'t Tokens,
+    id: &str,
+    selected: &mut usize,
+    options: &'a [&'a str],
+    cell_ids: Option<Vec<Id>>,
+) -> Segmented<'t, 'a> {
     let base_id = Id::of(id);
     let before = *selected;
     let mut any_focused = false;
     let mut focused = None;
     let mut hovers = Vec::with_capacity(options.len());
     for i in 0..options.len() {
-        let cid = part_id(base_id, i);
+        let cid = cell_ids
+            .as_ref()
+            .and_then(|ids| ids.get(i).copied())
+            .unwrap_or_else(|| part_id(base_id, i));
         if activated(ui, cid) {
             *selected = i;
         }
@@ -635,6 +684,7 @@ pub fn segmented<'t, 'a>(
         memo: ui.memo_token(),
         a11y: ui.accessibility(),
         base_id,
+        cell_ids,
         options,
         selected: *selected,
         hovers,
@@ -642,7 +692,7 @@ pub fn segmented<'t, 'a>(
         changed: *selected != before,
         idle: (Tone::Field, Tone::Dim),
         tabs: false,
-        neutral: false,
+        neutral: true,
         fill: false,
         marks: Vec::new(),
     }
@@ -665,6 +715,12 @@ impl Segmented<'_, '_> {
     #[must_use]
     pub fn neutral(mut self) -> Self {
         self.neutral = true;
+        self
+    }
+    /// Opts into `Tone::Accent` selection highlight for live signals or primary choices.
+    #[must_use]
+    pub fn accent(mut self) -> Self {
+        self.neutral = false;
         self
     }
     /// The strip spans its parent's width and the cells share it equally.
@@ -764,7 +820,7 @@ fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
                 let lit = i == seg.selected;
                 let marked = seg.marks.get(i) == Some(&true);
                 let face = || {
-                    let mut parts = vec![ink_text(t, s, Type::Caption, Face::Head, ink)];
+                    let mut parts = vec![ink_text(t, s, Type::Label, Face::Head, ink)];
                     if marked {
                         parts.push(block(t.space.xs, t.space.xs).pill().fill(ink).fixed());
                     }
@@ -780,10 +836,11 @@ fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
                     surf.ring = None;
                     let inner = plane::apply(
                         col([
-                            face().center().pad((t.space.s, t.space.xxs)).grow(1.0),
+                            face().center().pad((t.space.s, 0.0)).grow(1.0),
                             block(Len::Fit, t.stroke.regular).fill(line),
                         ])
-                        .align(Align::Stretch),
+                        .align(Align::Stretch)
+                        .h(t.size.control),
                         &surf,
                     );
                     if has_ring {
@@ -793,15 +850,21 @@ fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
                             Ring::Inset,
                         );
                         stack([inner.anchor_xy(Align::Stretch, Align::Stretch), overlay])
+                            .h(t.size.control)
                     } else {
                         inner
                     }
                 } else {
-                    plane::apply(face().center().pad((t.space.s, t.space.xxs)), &surf)
+                    plane::apply(face().center().pad((t.space.s, 0.0)), &surf)
                 };
                 if seg.fill {
                     cell = cell.grow(1.0).basis(0.0);
                 }
+                let cid = seg
+                    .cell_ids
+                    .as_ref()
+                    .and_then(|ids| ids.get(i).copied())
+                    .unwrap_or_else(|| part_id(seg.base_id, i));
                 cell.a11y(
                     A11y::new(s, if seg.tabs { "tab" } else { "radio" }).value(if lit {
                         "selected"
@@ -810,7 +873,7 @@ fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
                     }),
                 )
                 .focusable()
-                .id(part_id(seg.base_id, i))
+                .id(cid)
             });
     let strip = if seg.tabs {
         row(cells).gap(t.space.xs).align(Align::Stretch)
@@ -819,6 +882,7 @@ fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
             row(cells)
                 .gap(t.space.xxs)
                 .pad(t.space.xxs)
+                .h(t.size.control)
                 .align(Align::Stretch),
             &res.strip,
         )
@@ -841,8 +905,9 @@ impl IntoEl for Segmented<'_, '_> {
             .bool(self.tabs)
             .bool(self.neutral)
             .bool(self.fill)
-            .f32(t.text.caption)
+            .f32(t.text.label)
             .font(t.fonts.get(Face::Head))
+            .f32(t.size.control)
             .f32(t.space.s)
             .f32(t.space.xxs)
             .f32(t.stroke.regular)
@@ -861,6 +926,14 @@ impl IntoEl for Segmented<'_, '_> {
         }
         for &marked in &self.marks {
             k = k.bool(marked);
+        }
+        if let Some(ids) = &self.cell_ids {
+            k = k.u64(ids.len() as u64);
+            for cid in ids {
+                k = k.of(cid);
+            }
+        } else {
+            k = k.u64(0);
         }
         self.memo
             .memo(slot, k.finish(), move || build_segmented(self, res))

@@ -155,7 +155,7 @@ pub fn reset_btn(ui: &mut Ui, t: &Tokens, id: impl Into<Id>, tip: impl Into<Stri
     s2_icon_btn(ui, t, id, S2Icon::RotateCcw, tip)
 }
 
-/// Standard studio module/bypass power toggle button (`AudioGlyph::Power`).
+/// Standard studio module/bypass power toggle button (`Symbol::Power`).
 pub fn power_toggle_btn(
     ui: &mut Ui,
     t: &Tokens,
@@ -163,7 +163,11 @@ pub fn power_toggle_btn(
     tip: impl Into<String>,
     active: bool,
 ) -> (El, bool) {
-    audio_toggle_btn(ui, t, id, AudioGlyph::Power, tip, active)
+    let id = id.into();
+    let tip = tip.into();
+    chrome_btn_shell(ui, t, id, tip, active, |ink| {
+        morf_kit::symbol(t, morf_kit::Symbol::Power, ink)
+    })
 }
 
 /// Swiss asymmetric **`X | Title    | O`** module card header: compact left power control,

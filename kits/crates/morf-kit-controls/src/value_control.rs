@@ -1,12 +1,14 @@
 //! One control for one [`Value`]: the face, the size and the extras are chosen, never the gestures.
 
 use morf::Ui;
-use morf::prelude::{A11y, Align, Cursor, El, Id, Justify, Key, Len, block, col, row, spacer};
+use morf::prelude::{
+    A11y, Align, Cursor, El, Id, Justify, Key, Len, block, col, row, spacer, stack,
+};
 use morf_kit::behavior::{Cx, DragValue, InlineEdit, InlineEditState};
 use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{
-    Face, ModReach, ModSpan, Polarity, Response, Symbol, Tokens, Tone, Type, Value, activated,
-    commit, hover, ink_text, press, symbol,
+    Face, ModReach, ModSpan, Polarity, RadiusRole, Response, Symbol, Tokens, Tone, Type, Value,
+    activated, commit, hover, ink_text, press, symbol,
 };
 
 use crate::knob::{KnobStyle, knob_face};
@@ -31,6 +33,9 @@ pub enum ControlFace {
     Fader,
     /// One box: name, readout, and the value as a line along the bottom.
     Pill,
+    /// One fat horizontal fill-bar showing the centered label at rest and the live mono value
+    /// while dragging or inline-editing.
+    Bar,
     /// One box between a `-` and a `+` button.
     Stepper,
 }
@@ -144,10 +149,20 @@ pub fn stepper<'a, V: Value>(v: V) -> ValueControl<'a, V> {
     value(v).face(ControlFace::Stepper).inline_edit()
 }
 
+/// A compact horizontal fill-bar slider showing the centered label at rest and swapping to the
+/// live tabular mono value while dragging or inline-editing.
+pub fn bar_slider<'a, V: Value>(v: V) -> ValueControl<'a, V> {
+    value(v).face(ControlFace::Bar).inline_edit()
+}
+
 impl<'a, V: Value> ValueControl<'a, V> {
     pub fn face(mut self, face: ControlFace) -> Self {
         self.spec.face = face;
         self
+    }
+    /// Selects the fat centered-label horizontal fill-bar face ([`ControlFace::Bar`]).
+    pub fn bar(self) -> Self {
+        self.face(ControlFace::Bar)
     }
     pub fn size(mut self, size: ControlSize) -> Self {
         self.spec.size = size;
@@ -219,9 +234,9 @@ impl<'a, V: Value> ValueControl<'a, V> {
         if edit.is_none() {
             let _ = Cx::new(ui).value(&mut self.v, &self.spec.travel());
         }
-        let norm = Cx::new(ui)
-            .state::<DragValue>(id)
-            .live()
+        let live = Cx::new(ui).state::<DragValue>(id).live();
+        let dragging = edit.is_none() && live.is_some();
+        let norm = live
             .filter(|_| edit.is_none())
             .unwrap_or_else(|| self.v.norm());
         let draw = Draw {
@@ -241,6 +256,7 @@ impl<'a, V: Value> ValueControl<'a, V> {
             hover: hover(ui, t, id),
             press: press(ui, t, id),
             focus: ui.focus_visible(id),
+            dragging,
             clickable: self.spec.editable(&self.v),
             edit,
             spec: &self.spec,
@@ -257,7 +273,7 @@ impl Spec<'_> {
     fn travel(&self) -> DragValue {
         self.drag.unwrap_or(match self.face {
             ControlFace::Knob => DragValue::knob(KNOB_THROW),
-            ControlFace::Slider => DragValue::horizontal().jump(),
+            ControlFace::Slider | ControlFace::Bar => DragValue::horizontal().jump(),
             ControlFace::Fader => DragValue::vertical(),
             ControlFace::Pill | ControlFace::Stepper => DragValue::vertical().throw(BOX_THROW),
         })
@@ -353,6 +369,7 @@ struct Draw<'d, 'a> {
     hover: f32,
     press: f32,
     focus: bool,
+    dragging: bool,
     clickable: bool,
     edit: Option<InlineEditState>,
     spec: &'d Spec<'a>,
@@ -365,6 +382,7 @@ impl Draw<'_, '_> {
             ControlFace::Slider => self.slider(ui),
             ControlFace::Fader => self.fader(ui),
             ControlFace::Pill => self.pill(ui),
+            ControlFace::Bar => self.bar(ui),
             ControlFace::Stepper => self.stepper(ui),
         }
     }
@@ -396,9 +414,12 @@ impl Draw<'_, '_> {
     /// The value as text, or the field that is replacing it. `clicks` gives the resting text its
     /// own id, so a click on it opens the field.
     fn readout(&self, ui: &Ui, clicks: bool) -> El {
+        self.readout_styled(ui, clicks, self.spec.size.text(), self.t.tone(Tone::Ink))
+    }
+
+    fn readout_styled(&self, ui: &Ui, clicks: bool, ty: Type, ink: morf::prelude::Color) -> El {
         let t = self.t;
-        let ink = t.tone(Tone::Ink);
-        let mono = |s: &str| ink_text(t, s, self.spec.size.text(), Face::Mono, ink).lines(1);
+        let mono = |s: &str| ink_text(t, s, ty, Face::Mono, ink).lines(1);
         let field = self.id.join("value");
         let Some((edit, draft)) = self.edit.as_ref().and_then(|e| Some((e, e.draft()?))) else {
             // As wide as its widest choice, so a step moves nothing.
@@ -416,7 +437,7 @@ impl Draw<'_, '_> {
             row([mono(draft)]).fill(t.tone(Tone::Accent).with_alpha(0.35))
         } else {
             let (left, right) = draft.split_at(edit.caret());
-            let caret = block(t.stroke.regular, t.text.get(self.spec.size.text())).fill(ink);
+            let caret = block(t.stroke.regular, t.text.get(ty)).fill(ink);
             row([mono(left), caret.fixed(), mono(right)])
         };
         // As wide as what it replaced, so opening it moves nothing.
@@ -466,7 +487,7 @@ impl Draw<'_, '_> {
             .polarity(self.polarity)
             .hover(self.hover)
             .focus(self.focus)
-            .thickness(self.height());
+            .thickness((t.size.line * self.spec.size.scale()).max(t.size.dot * 2.0));
         face = match self.spec.modulation {
             Some(Modulation::Span(span)) => face.mod_span(span),
             Some(Modulation::Reach(reach)) => face.mod_reach(reach),
@@ -482,7 +503,10 @@ impl Draw<'_, '_> {
         }
         head.extend([spacer(), self.readout(ui, true)]);
         let head = row(head).gap(t.rhythm().pair).align(Align::Center);
-        col([head, rail]).align(Align::Stretch).min_w(0.0)
+        col([head, rail])
+            .gap(t.space.xs)
+            .align(Align::Stretch)
+            .min_w(0.0)
     }
 
     fn fader(&self, ui: &Ui) -> El {
@@ -554,6 +578,121 @@ impl Draw<'_, '_> {
             part(1.0 - hi),
         ])
         .align(Align::Stretch)
+    }
+
+    fn bar_height(&self) -> f32 {
+        match self.spec.size {
+            ControlSize::Compact => (self.t.size.control - 4.0).max(self.t.size.line),
+            ControlSize::Regular => self.t.size.control,
+            ControlSize::Hero => self.t.size.control + 4.0,
+        }
+    }
+
+    fn bar(&self, ui: &Ui) -> El {
+        let t = self.t;
+        let state = State::interactive(self.hover > 0.0, self.press > 0.0, self.focus, false);
+        let mut surf = plane::surface(
+            t,
+            Role::Inset,
+            Role::Group,
+            Emphasis::Tonal,
+            state,
+            self.hover,
+            self.press,
+        );
+        let well = t.tone(Tone::Well);
+        let accent = t.tone(self.spec.accent.unwrap_or(Tone::Accent));
+        let wash_alpha = 0.28 + 0.08 * self.hover;
+        let wash = accent.with_alpha(wash_alpha);
+        let wash_on_well = well.mix(accent, wash_alpha);
+        surf.fill = Some(well.mix(t.tone(Tone::Ink), self.hover * 0.04));
+        surf.radius = t.radius_for(RadiusRole::Control);
+        let ink = plane::readable(t.tone(Tone::Ink), &[well, wash_on_well], plane::AA_TEXT);
+
+        let norm = (self.norm as f32).clamp(0.0, 1.0);
+        let share = |frac: f32| block(0.0, Len::Fill).basis(0.0).grow(frac.max(0.0));
+        let edge_w = t.stroke.bold.max(1.5);
+        let fill_layer = match self.polarity {
+            Polarity::Unipolar => {
+                let mut parts = Vec::with_capacity(3);
+                if norm > 0.0 {
+                    parts.push(share(norm).fill(wash));
+                    parts.push(block(edge_w, Len::Fill).fill(accent).fixed());
+                }
+                parts.push(share(1.0 - norm));
+                row(parts).align(Align::Stretch).full().pass_through()
+            }
+            Polarity::Bipolar => {
+                let tick = block(t.stroke.hairline, Len::Fill)
+                    .fill(t.tone(Tone::Dim).with_alpha(0.45))
+                    .fixed();
+                let edge = block(edge_w, Len::Fill).fill(accent).fixed();
+                let parts = if norm >= 0.5 {
+                    vec![
+                        share(0.5),
+                        tick,
+                        share(norm - 0.5).fill(wash),
+                        edge,
+                        share(1.0 - norm),
+                    ]
+                } else {
+                    vec![
+                        share(norm),
+                        edge,
+                        share(0.5 - norm).fill(wash),
+                        tick,
+                        share(0.5),
+                    ]
+                };
+                row(parts).align(Align::Stretch).full().pass_through()
+            }
+        };
+
+        let mut layers = vec![fill_layer];
+        if let Some(modulation) = self.spec.modulation {
+            let (lo, hi, mod_color) = match modulation {
+                Modulation::Span(span) => {
+                    let target = (norm + span.delta).clamp(0.0, 1.0);
+                    let c = t.tone(span.tone.unwrap_or(t.chrome.mod_tone));
+                    (norm.min(target), norm.max(target), c)
+                }
+                Modulation::Reach(reach) => {
+                    let c = reach
+                        .color
+                        .unwrap_or_else(|| t.tone(reach.tone.unwrap_or(t.chrome.mod_tone)));
+                    (reach.lo.clamp(0.0, 1.0), reach.hi.clamp(0.0, 1.0), c)
+                }
+            };
+            if hi > lo {
+                let mod_h = t.stroke.bold.max(2.0);
+                let mod_bar = row([
+                    block(0.0, mod_h).basis(0.0).grow(lo),
+                    block(0.0, mod_h).basis(0.0).grow(hi - lo).fill(mod_color),
+                    block(0.0, mod_h).basis(0.0).grow(1.0 - hi),
+                ])
+                .align(Align::Stretch)
+                .w(Len::Fill)
+                .pass_through();
+                layers.push(col([spacer(), mod_bar]).full().pass_through());
+            }
+        }
+
+        let center_text = if self.edit.is_some() {
+            self.readout_styled(ui, false, Type::Label, ink)
+        } else if self.dragging || self.name.is_empty() {
+            ink_text(t, self.text.as_str(), Type::Label, Face::Mono, ink).lines(1)
+        } else {
+            ink_text(t, self.name.as_str(), Type::Label, Face::Body, ink).lines(1)
+        };
+        let text_layer = row([center_text])
+            .center()
+            .pad((t.space.s, 0.0))
+            .full()
+            .pass_through();
+        layers.push(text_layer);
+
+        let body = stack(layers).h(self.bar_height()).clip();
+        self.grip(plane::apply(body, &surf), Cursor::EwResize)
     }
 
     fn pill(&self, ui: &Ui) -> El {

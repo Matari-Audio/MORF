@@ -954,15 +954,22 @@ impl IntoEl for DragValue<'_> {
             } else {
                 accent.with_alpha(0.75).into()
             };
-            let meter_line = row([
-                block(0.0, t.stroke.regular)
-                    .basis(0.0)
-                    .grow(self.norm.max(0.02))
-                    .fill(bar_fill),
-                spacer().basis(0.0).grow((1.0 - self.norm).max(0.0)),
-            ])
-            .w(Len::Fill)
-            .align(Align::Stretch);
+            let norm = self.norm.clamp(0.0, 1.0);
+            let meter_line = if norm > 0.0 {
+                row([
+                    block(0.0, t.stroke.regular)
+                        .basis(0.0)
+                        .grow(norm)
+                        .fill(bar_fill),
+                    spacer().basis(0.0).grow(1.0 - norm),
+                ])
+                .w(Len::Fill)
+                .align(Align::Stretch)
+            } else {
+                row([block(0.0, t.stroke.regular).basis(0.0).grow(1.0)])
+                    .w(Len::Fill)
+                    .align(Align::Stretch)
+            };
             let content = row(parts)
                 .gap(t.space.xs)
                 .align(Align::Center)

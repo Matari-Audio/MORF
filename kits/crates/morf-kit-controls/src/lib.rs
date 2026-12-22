@@ -19,8 +19,8 @@ mod value_control;
 pub use audio_glyph::{AudioGlyph, audio_glyph};
 pub use batch::{Cell, cell, control_grid, knob_row, param_strip};
 pub use button::{
-    Button, Segmented, Toggle, ToggleStyle, Variant, button, icon_button, segmented, stepped,
-    toggle,
+    Button, Segmented, Toggle, ToggleStyle, Variant, button, icon_button, segmented,
+    segmented_with_ids, stepped, toggle,
 };
 pub use choice::{Choice, ChoiceOption, choice, choice_value, option};
 #[expect(deprecated, reason = "kept until every caller names `value`")]
@@ -42,4 +42,6 @@ pub use studio_chrome::{
     audio_toggle_btn, close_btn, module_header, power_toggle_btn, refresh_btn, reset_btn, s2_glyph,
     s2_icon_btn, s2_toggle_btn, settings_btn,
 };
-pub use value_control::{ControlFace, ControlSize, Modulation, ValueControl, stepper, value};
+pub use value_control::{
+    ControlFace, ControlSize, Modulation, ValueControl, bar_slider, stepper, value,
+};

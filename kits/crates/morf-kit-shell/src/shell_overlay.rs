@@ -88,9 +88,10 @@ impl ShellOverlayState {
     }
 }
 
-/// Frames a modal card with clean surface separation: elevated `Tone::Surface` card with a crisp
-/// 1px `Tone::Hairline` outer edge, header row, hairline divider, and flexible body (inner
-/// sections separate via typography and spacing rather than nested 1px boxes).
+/// Frames a modal card with clean surface separation: elevated `Tone::Overlay` card (with a
+/// 1px `Tone::Hairline` outer edge only in edged / high-contrast mode), header row, hairline
+/// divider, and flexible body (inner sections separate via typography and spacing rather than
+/// nested 1px boxes).
 #[must_use]
 pub fn modal_card(
     t: &Tokens,
@@ -109,7 +110,7 @@ pub fn modal_card(
         header_items.push(btn);
     }
     let header = row(header_items).gap(t.space.s).align(Align::Center);
-    col([header, rule(t), body])
+    let mut card = col([header, rule(t), body])
         .gap(t.space.s)
         .pad(t.space.m)
         .align(Align::Stretch)
@@ -120,11 +121,14 @@ pub fn modal_card(
         .min_w(0.0)
         .min_h(0.0)
         .radius(t.chrome.panel.radius)
-        .fill(t.tone(Tone::Surface))
-        .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
+        .fill(t.tone(Tone::Overlay))
         .elevation(Elevation::Floating)
         .a11y(A11y::new(title, "dialog"))
-        .id(id)
+        .id(id);
+    if t.edged() {
+        card = card.stroke(t.tone(Tone::Hairline), t.stroke.hairline);
+    }
+    card
 }
 
 fn with_layer_host<R>(ui: &mut Ui, f: impl FnOnce(&mut LayerHost, &mut Ui) -> R) -> R {

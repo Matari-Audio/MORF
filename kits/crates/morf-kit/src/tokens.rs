@@ -618,7 +618,7 @@ impl Sizes {
     #[must_use]
     pub fn derive(text: &TypeScale, space: &Space) -> Self {
         let line = (text.label * 1.25).round();
-        let control = line + 2.0 * space.xs;
+        let control = (((line + 2.0 * space.xs) / 4.0).round() * 4.0).max(line);
         Self {
             line,
             control,

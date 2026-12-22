@@ -461,7 +461,11 @@ fn segmented_selects_the_clicked_cell_and_lights_it() {
         let px = b.render(scale);
         let c = centre(cells[2]);
         let got = pixel(&px, (cells[2].x + t.space.xxs) * scale, c.y * scale);
-        let want = t.color.accent.to_srgb_rgba8();
+        // Default `segmented` uses calm neutral high-contrast selection (not Tone::Accent).
+        let want = t
+            .tone(Tone::Raised)
+            .mix(t.tone(Tone::Ink), 0.14)
+            .to_srgb_rgba8();
         assert!(near(got, want, 4), "{scale}x lit cell {got:?} vs {want:?}");
     }
     drop(build);
@@ -976,7 +980,7 @@ fn graphite_tabs_paint_bottom_accent_underline_on_active_tab_only() {
     let r_idle = b.rect("ktab:0");
     let r_lit = b.rect("ktab:1");
     let px = b.render(2.0);
-    let accent = t.tone(Tone::Accent).to_srgb_rgba8();
+    let ink = t.tone(Tone::Ink).to_srgb_rgba8();
     let bg = t.tone(Tone::Surface).to_srgb_rgba8();
 
     let lit_line = pixel(
@@ -990,8 +994,8 @@ fn graphite_tabs_paint_bottom_accent_underline_on_active_tab_only() {
         (r_idle.y + r_idle.h - 0.75) * 2.0,
     );
     assert!(
-        near(lit_line, accent, 20),
-        "active Graphite tab must paint bottom accent underline {accent:?}, got {lit_line:?}"
+        near(lit_line, ink, 20),
+        "active Graphite tab defaults to neutral ink underline {ink:?}, got {lit_line:?}"
     );
     assert!(
         near(idle_line, bg, 12),

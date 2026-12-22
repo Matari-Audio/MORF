@@ -147,4 +147,36 @@ mod tests {
         use_studio_fonts(&mut ui);
         assert_eq!(ui.default_font(), Some(&other));
     }
+
+    #[test]
+    fn bundled_studio_fonts_cover_required_symbols() {
+        fn has_all_glyphs(font: &Font, symbols: &[char], label: &str) {
+            let face = font.face.as_ref().expect("font face parsed");
+            for &ch in symbols {
+                assert!(
+                    face.glyph_index(ch).is_some(),
+                    "{label} is missing required glyph '{ch}' (U+{:04X})",
+                    u32::from(ch)
+                );
+            }
+        }
+
+        // Studio symbols present in upstream Google Sans Flex variable source.
+        // (`Δ` U+0394, `→` U+2192, and `∞` U+221E are absent in the upstream Google Sans Flex font.)
+        let sans_required = [
+            'µ', '•', '±', '°', '×', '—', '–', 'Ø', '−', '≈', '≠', '≤', '≥', '÷', '√', '…', '·',
+        ];
+        has_all_glyphs(&sans_body(), &sans_required, "GoogleSansFlex-Body");
+        has_all_glyphs(&sans_head(), &sans_required, "GoogleSansFlex-Head");
+        has_all_glyphs(&sans_brand(), &sans_required, "GoogleSansFlex-Brand");
+
+        // Studio symbols present in upstream Geist Mono source.
+        // (`Δ` U+0394 is absent in upstream Geist Mono.)
+        let mono_required = [
+            'µ', '→', '•', '±', '°', '×', '—', '–', 'Ø', '∞', '−', '≈', '≠', '≤', '≥', '÷', '√',
+            '…', '·',
+        ];
+        has_all_glyphs(&mono_regular(), &mono_required, "GeistMono-Regular");
+        has_all_glyphs(&mono_semibold(), &mono_required, "GeistMono-SemiBold");
+    }
 }
