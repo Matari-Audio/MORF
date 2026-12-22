@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Direct 2-pass Flex / Grid / Stack / Fits / Wrap / Scroll layout engine over `El`.
+//! Direct 2-pass Flex / Grid / Stack / Fits / Wrap / Scroll layout engine over the retained [`SlotTree`].
 
 use morf_core::{Rect, Size};
 use morf_interact::Vec2;
@@ -11,6 +11,7 @@ use crate::dsl::{
     measure_text_with_face,
 };
 use crate::runtime::MemoStore;
+use crate::slot_tree::{DirtyFlags, SlotId, SlotLayoutIn, SlotLayoutNode, SlotTree};
 
 #[derive(Clone, Copy)]
 struct LayoutEnv<'a> {
@@ -22,84 +23,9 @@ struct LayoutEnv<'a> {
     scroll_offsets: &'a FastMap<Id, Vec2>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct LayoutNode {
-    pub rect: Rect,
-    pub first_child: u32,
-    pub child_count: u32,
-    pub fits_chosen: Option<usize>,
-    pub content_w: f32,
-    pub content_h: f32,
-}
-
-impl LayoutNode {
-    const EMPTY: Self = Self {
-        rect: Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 0.0,
-            h: 0.0,
-        },
-        first_child: 0,
-        child_count: 0,
-        fits_chosen: None,
-        content_w: 0.0,
-        content_h: 0.0,
-    };
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct MeasureMemoKey {
-    ptr: usize,
-    aw: u32,
-    ah: u32,
-    cw: u32,
-    ch: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct SubMeasureKey {
-    sub_key: u64,
-    aw: u32,
-    ah: u32,
-    cw: u32,
-    ch: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct SubLayoutKey {
-    sub_key: u64,
-    rect: [u32; 4],
-    cw: u32,
-    ch: u32,
-}
-
-#[derive(Clone, Copy)]
-struct SubMeta {
-    key: u64,
-    has_overlay: bool,
-}
-
-#[derive(Clone, Copy)]
-struct SubtreeSpan {
-    src_root: u32,
-    desc_start: u32,
-    desc_len: u32,
-}
-
+/// Reusable scratch buffers for layout passes (zero per-frame heap allocations once warm).
 #[derive(Default)]
-pub(crate) struct LayoutCache {
-    pub nodes: Vec<LayoutNode>,
-    prev_nodes: Vec<LayoutNode>,
-    measure_memo: FastMap<MeasureMemoKey, Size>,
-    sub_meta: FastMap<usize, SubMeta>,
-    prev_floor: FastMap<u64, Size>,
-    curr_floor: FastMap<u64, Size>,
-    prev_measure: FastMap<SubMeasureKey, Size>,
-    curr_measure: FastMap<SubMeasureKey, Size>,
-    prev_subtrees: FastMap<SubLayoutKey, SubtreeSpan>,
-    curr_subtrees: FastMap<SubLayoutKey, SubtreeSpan>,
-    env_text_key: u64,
+pub(crate) struct LayoutScratch {
     flow_indices: Vec<usize>,
     measured: Vec<Size>,
     bases: Vec<f32>,
@@ -111,78 +37,40 @@ pub(crate) struct LayoutCache {
     wrap_lines: Vec<(usize, usize)>,
     grid_cws: Vec<f32>,
     grid_row_h: Vec<f32>,
-    /// The [`LayoutKey`] of the last layout and its `(min, preferred)` sizes: a frame whose key is equal reuses
-    /// `nodes` as they are.
-    last: Option<(u64, (Size, Size))>,
-    /// Whether the last [`layout_root`] reused the previous layout whole.
-    pub reused: bool,
-    /// Whether any `LayoutNode` geometry (`rect`, `content_h`, `fits_chosen`, or structure) changed vs the previous layout.
-    pub geometry_changed: bool,
-    /// Number of `LayoutNode`s copied from `prev_nodes` via subtree reuse during the last [`layout_root`].
-    pub subtree_reused_nodes: usize,
+    child_rects: Vec<Rect>,
+    /// Scratch slot-id stack for recursion without cloning `slot.children`.
+    child_slots: Vec<SlotId>,
 }
 
-impl LayoutCache {
-    #[inline]
-    pub(crate) fn invalidate(&mut self) {
-        self.last = None;
-        self.curr_subtrees.clear();
-        self.prev_subtrees.clear();
-        self.prev_nodes.clear();
-        self.geometry_changed = true;
-    }
+/// Extracted own layout metadata for one [`El`] during [`SlotTree::reconcile`].
+pub(crate) struct OwnLayoutParts {
+    pub full_hash: u64,
+    pub non_text_hash: u64,
+    pub is_plain_text: bool,
+    pub fixed_outer: bool,
+    pub scroll_x: bool,
+    pub scroll_y: bool,
+    pub has_min_w: bool,
+    pub has_min_h: bool,
+    pub own_floor_w: bool,
+    pub own_floor_h: bool,
+    pub own_content_floor_h: bool,
+    pub is_dynamic_self: bool,
+    pub has_overlay_self: bool,
+    pub has_spring_self: bool,
+    pub is_weld_self: bool,
 }
 
-#[inline]
-fn layout_node_eq(a: &LayoutNode, b: &LayoutNode) -> bool {
-    a.first_child == b.first_child
-        && a.child_count == b.child_count
-        && a.fits_chosen == b.fits_chosen
-        && f32_bits(a.content_w) == f32_bits(b.content_w)
-        && f32_bits(a.content_h) == f32_bits(b.content_h)
-        && f32_bits(a.rect.x) == f32_bits(b.rect.x)
-        && f32_bits(a.rect.y) == f32_bits(b.rect.y)
-        && f32_bits(a.rect.w) == f32_bits(b.rect.w)
-        && f32_bits(a.rect.h) == f32_bits(b.rect.h)
-}
-
-/// Computes an exhaustive structural hash of the laid-out [`LayoutNode`] subtree rooted at `idx`.
-/// Used for scoped per-memo layout invalidation so unrelated sibling moves do not invalidate memos
-/// whose own laid-out subtree geometry did not change.
-pub(crate) fn hash_layout_subtree(nodes: &[LayoutNode], idx: usize) -> u64 {
-    fn walk(nodes: &[LayoutNode], idx: usize, mut k: CanvasKey) -> CanvasKey {
-        let Some(&LayoutNode {
-            rect,
-            first_child,
-            child_count,
-            fits_chosen,
-            content_w,
-            content_h,
-        }) = nodes.get(idx)
-        else {
-            return k.u64(0);
-        };
-        k = k
-            .u64(1)
-            .u64(u64::from(f32_bits(rect.x)) | (u64::from(f32_bits(rect.y)) << 32))
-            .u64(u64::from(f32_bits(rect.w)) | (u64::from(f32_bits(rect.h)) << 32))
-            .u64(u64::from(f32_bits(content_w)) | (u64::from(f32_bits(content_h)) << 32))
-            .u64(u64::from(child_count))
-            .u64(fits_chosen.map_or(0, |c| (c as u64).wrapping_add(1)));
-        let first = first_child as usize;
-        let count = child_count as usize;
-        for c in first..first.saturating_add(count).min(nodes.len()) {
-            k = walk(nodes, c, k);
-        }
-        k
-    }
-    walk(nodes, idx, CanvasKey::raw(0)).finish()
-}
-
-/// Computes `el`'s own layout key prefix (excluding children) and whether `el` itself introduces an overlay.
-/// Passing `env = None` computes the exact standalone key for static subtrees without allocating throwaway state.
-fn el_own_layout_key(el: &El, env: Option<LayoutEnv<'_>>) -> (CanvasKey, bool) {
-    // Every field is named: a new one does not compile until it is hashed or marked as not read by layout.
+/// Computes `el`'s own layout key (exhaustive over all layout-affecting fields) plus relayout-boundary
+/// and dynamic-dependency metadata for [`SlotTree::reconcile`].
+pub(crate) fn el_own_layout_key_parts(
+    el: &El,
+    rects: &FastMap<Id, Rect>,
+    scroll_offsets: &FastMap<Id, Vec2>,
+    _default_font: Option<&Font>,
+    _theme: &Theme,
+) -> OwnLayoutParts {
+    // Exhaustive destructuring: adding a field to `El` fails to compile until accounted for here.
     let El {
         kind,
         id,
@@ -210,27 +98,33 @@ fn el_own_layout_key(el: &El, env: Option<LayoutEnv<'_>>) -> (CanvasKey, bool) {
         a11y: _,
         rare,
     } = el;
-    let mut k = CanvasKey::raw(0);
-    k = match kind {
-        ElKind::Col => k.u64(1),
-        ElKind::Row => k.u64(2),
-        ElKind::Stack => k.u64(3),
-        ElKind::Grid(n) => k.u64(4).u64(*n as u64),
-        ElKind::Fits => k.u64(5),
-        ElKind::Block => k.u64(6),
-        ElKind::Spacer => k.u64(7),
-        ElKind::Text(t) => k.u64(8).str(t),
-        ElKind::Icon(c) => k.u64(9).u64(u64::from(*c)),
-        ElKind::Image(i) => k
+
+    let mut non_text = CanvasKey::raw(0);
+    let mut text_str: Option<&str> = None;
+    non_text = match kind {
+        ElKind::Col => non_text.u64(1),
+        ElKind::Row => non_text.u64(2),
+        ElKind::Stack => non_text.u64(3),
+        ElKind::Grid(n) => non_text.u64(4).u64(*n as u64),
+        ElKind::Fits => non_text.u64(5),
+        ElKind::Block => non_text.u64(6),
+        ElKind::Spacer => non_text.u64(7),
+        ElKind::Text(t) => {
+            text_str = Some(t.as_str());
+            non_text.u64(8)
+        }
+        ElKind::Icon(c) => non_text.u64(9).u64(u64::from(*c)),
+        ElKind::Image(i) => non_text
             .u64(10)
             .u64(u64::from(i.width()) << 32 | u64::from(i.height())),
-        ElKind::Canvas(_) => k.u64(11),
+        ElKind::Canvas(_) => non_text.u64(11),
         ElKind::Memo(_, _) => unreachable!(),
+        ElKind::GeometryLane(_) => non_text.u64(13),
     };
     for v in [*gap, pad[0], pad[1], pad[2], pad[3], *grow, *shrink] {
-        k = k.f32_norm(v);
+        non_text = non_text.f32_norm(v);
     }
-    k = k
+    non_text = non_text
         .len(*width)
         .len(*height)
         .opt_f32_norm(*basis)
@@ -238,7 +132,16 @@ fn el_own_layout_key(el: &El, env: Option<LayoutEnv<'_>>) -> (CanvasKey, bool) {
         .u64(align_self.map_or(0, |a| a as u64 + 1))
         .u64(justify.map_or(0, |j| j as u64 + 1))
         .u64(u64::from(*scroll) | u64::from(*overlay) << 1);
-    let mut has_overlay = *overlay;
+
+    let mut has_overlay_self = *overlay;
+    let mut is_dynamic_self =
+        *overlay || matches!(width, Len::Container(_)) || matches!(height, Len::Container(_));
+    let mut has_spring_self = false;
+    let mut is_weld_self = false;
+    let mut has_min_w = false;
+    let mut has_min_h = false;
+    let mut is_wrapped_text = false;
+
     if let Some(r) = rare.as_deref() {
         let ElRare {
             min_w,
@@ -253,7 +156,7 @@ fn el_own_layout_key(el: &El, env: Option<LayoutEnv<'_>>) -> (CanvasKey, bool) {
             scroll_axis,
             wrap,
             aspect,
-            weld_k: _,
+            weld_k,
             cursor: _,
             centered,
             font,
@@ -267,20 +170,30 @@ fn el_own_layout_key(el: &El, env: Option<LayoutEnv<'_>>) -> (CanvasKey, bool) {
             line_gap,
             rotation: _,
             no_scrollbar: _,
-            layout_spring: _,
+            layout_spring,
             anchor,
-            union_weld: _,
+            union_weld,
             concave_radius: _,
             nudge,
             outline: _,
         } = r;
-        k = k.u64(1);
+        has_min_w = min_w.is_some();
+        has_min_h = min_h.is_some();
+        is_wrapped_text = *wrap_text || max_lines.is_some();
+        if layout_spring.is_some() {
+            has_spring_self = true;
+            is_dynamic_self = true;
+        }
+        if weld_k.is_some() || *union_weld {
+            is_weld_self = true;
+        }
+        non_text = non_text.u64(1);
         for v in [
             *min_w, *min_h, *max_w, *max_h, *text_size, *aspect, *min_col,
         ] {
-            k = k.opt_f32_norm(v);
+            non_text = non_text.opt_f32_norm(v);
         }
-        k = k
+        non_text = non_text
             .f32_norm(nudge.0)
             .f32_norm(nudge.1)
             .u64(
@@ -294,11 +207,13 @@ fn el_own_layout_key(el: &El, env: Option<LayoutEnv<'_>>) -> (CanvasKey, bool) {
             .font(font.as_ref())
             .u64(axes.len() as u64);
         for (tag, v) in axes {
-            k = k.u64(u64::from(u32::from_le_bytes(*tag))).f32_norm(*v);
+            non_text = non_text
+                .u64(u64::from(u32::from_le_bytes(*tag)))
+                .f32_norm(*v);
         }
-        k = match overlay_pos {
-            Some((x, y)) => k.u64(1).f32_norm(*x).f32_norm(*y),
-            None => k.u64(0),
+        non_text = match overlay_pos {
+            Some((x, y)) => non_text.u64(1).f32_norm(*x).f32_norm(*y),
+            None => non_text.u64(0),
         };
         if let Some(morf_layout::Pin {
             anchor,
@@ -308,126 +223,182 @@ fn el_own_layout_key(el: &El, env: Option<LayoutEnv<'_>>) -> (CanvasKey, bool) {
             match_width,
         }) = pin_to
         {
-            has_overlay = true;
-            k = k
+            has_overlay_self = true;
+            is_dynamic_self = true;
+            non_text = non_text
                 .str(anchor)
                 .u64(*edge as u64 | (*align as u64) << 8 | u64::from(*match_width) << 16)
                 .f32_norm(*gap);
-            k = match env.and_then(|e| e.rects.get(&Id::of(anchor))) {
-                Some(r) => k.f32_norm(r.x).f32_norm(r.y).f32_norm(r.w).f32_norm(r.h),
-                None => k.u64(0),
+            non_text = match rects.get(&Id::of(anchor)) {
+                Some(r) => non_text
+                    .f32_norm(r.x)
+                    .f32_norm(r.y)
+                    .f32_norm(r.w)
+                    .f32_norm(r.h),
+                None => non_text.u64(0),
             };
         }
-        k = k.u64(grid_tracks.len() as u64);
+        non_text = non_text.u64(grid_tracks.len() as u64);
         for t in grid_tracks {
-            k = match t {
-                GridTrack::Px(v) => k.u64(1).f32_norm(*v),
-                GridTrack::Fr(v) => k.u64(2).f32_norm(*v),
-                GridTrack::Auto => k.u64(3),
+            non_text = match t {
+                GridTrack::Px(v) => non_text.u64(1).f32_norm(*v),
+                GridTrack::Fr(v) => non_text.u64(2).f32_norm(*v),
+                GridTrack::Auto => non_text.u64(3),
             };
         }
-        k = reserve.as_deref().map_or(k.u64(0), |s| k.u64(1).str(s));
-        k = k.opt_f32_norm(*line_gap).u64(reserve_all.len() as u64);
+        non_text = reserve
+            .as_deref()
+            .map_or(non_text.u64(0), |s| non_text.u64(1).str(s));
+        non_text = non_text
+            .opt_f32_norm(*line_gap)
+            .u64(reserve_all.len() as u64);
         for s in reserve_all {
-            k = k.str(s);
+            non_text = non_text.str(s);
         }
-        k = k.u64(anchor.map_or(0, |(ax, ay)| 1 | ((ax as u64) << 4) | ((ay as u64) << 8)));
+        non_text =
+            non_text.u64(anchor.map_or(0, |(ax, ay)| 1 | ((ax as u64) << 4) | ((ay as u64) << 8)));
     } else {
-        k = k.u64(0);
+        non_text = non_text.u64(0);
     }
+
     if *scroll && let Some(id) = id {
-        let off = env.and_then(|e| e.scroll_offsets.get(id).copied());
-        k = k
+        is_dynamic_self = true;
+        let off = scroll_offsets.get(id).copied();
+        non_text = non_text
             .str(id)
             .opt_f32_norm(off.map(|v| v.x))
             .opt_f32_norm(off.map(|v| v.y));
     }
-    (k, has_overlay)
-}
 
-/// Computes `el`'s standalone subtree key with zero throwaway allocations (`!dyn_l` memos only).
-fn standalone_subtree_key_el(el: &El) -> u64 {
-    let (mut k, _) = el_own_layout_key(el, None);
-    k = k.u64(el.children.len() as u64);
-    for c in &el.children {
-        k = k.u64(standalone_subtree_key_el(c));
-    }
-    k.finish()
-}
+    let (scroll_x, scroll_y) = el.resolved_scroll_axes();
+    let fixed_outer = matches!(width, Len::Px(_)) && matches!(height, Len::Px(_));
+    let pad_x = sanitize(pad[1]) + sanitize(pad[3]);
+    let pad_y = sanitize(pad[0]) + sanitize(pad[2]);
+    let gap_pos = sanitize(*gap) > 0.0;
+    let wrap = rare.as_deref().is_some_and(|r| r.wrap);
+    let has_min_col = rare.as_deref().is_some_and(|r| r.min_col.is_some());
+    let grid_cols_gt1 = matches!(kind, ElKind::Grid(cols) if !has_min_col && *cols > 1);
+    let own_floor_w = has_min_w
+        || (*shrink == 0.0 && matches!(width, Len::Px(_)))
+        || pad_x > 0.0
+        || (!scroll_x
+            && gap_pos
+            && ((matches!(kind, ElKind::Row) && !wrap && el.children.len() > 1) || grid_cols_gt1));
+    let own_floor_h = has_min_h
+        || (*shrink == 0.0 && matches!(height, Len::Px(_)))
+        || pad_y > 0.0
+        || (!scroll_y
+            && gap_pos
+            && matches!(kind, ElKind::Col | ElKind::Grid(_))
+            && el.children.len() > 1);
+    let own_content_floor_h = has_min_h
+        || pad_y > 0.0
+        || (!scroll_y && gap_pos && matches!(kind, ElKind::Col) && el.children.len() > 1)
+        || matches!(kind, ElKind::Text(_) | ElKind::Icon(_))
+        || (matches!(
+            kind,
+            ElKind::Canvas(_) | ElKind::Image(_) | ElKind::GeometryLane(_)
+        ) && matches!(height, Len::Px(_)));
 
-/// Computes `el`'s standalone subtree hash and records `SubMeta` for every container / resolved memo root.
-fn subtree_key_el(el: &El, env: LayoutEnv<'_>, sub_meta: &mut FastMap<usize, SubMeta>) -> SubMeta {
-    if let ElKind::Memo(uid, id) = el.kind {
-        if let Some((cached, dynamic, inner)) = env.memos.layout_info(uid, id) {
-            if !dynamic {
-                let meta = SubMeta {
-                    key: cached,
-                    has_overlay: false,
-                };
-                if !inner.children.is_empty() {
-                    sub_meta.insert(std::ptr::from_ref(inner) as usize, meta);
-                }
-                return meta;
-            }
-            return subtree_key_el(inner, env, sub_meta);
-        }
-        return SubMeta {
-            key: CanvasKey::raw(0).u64(12).finish(),
-            has_overlay: false,
-        };
-    }
-    let (mut k, mut has_overlay) = el_own_layout_key(el, Some(env));
-    k = k.u64(el.children.len() as u64);
-    for c in &el.children {
-        let cm = subtree_key_el(c, env, sub_meta);
-        has_overlay |= cm.has_overlay;
-        k = k.u64(cm.key);
-    }
-    let meta = SubMeta {
-        key: k.finish(),
-        has_overlay,
+    let non_text_hash = non_text.finish();
+    let full_hash = match text_str {
+        Some(s) => non_text.str(s).finish(),
+        None => non_text_hash,
     };
-    if !el.children.is_empty() {
-        sub_meta.insert(std::ptr::from_ref(el) as usize, meta);
+
+    OwnLayoutParts {
+        full_hash,
+        non_text_hash,
+        is_plain_text: text_str.is_some() && !is_wrapped_text,
+        fixed_outer,
+        scroll_x,
+        scroll_y,
+        has_min_w,
+        has_min_h,
+        own_floor_w,
+        own_floor_h,
+        own_content_floor_h,
+        is_dynamic_self,
+        has_overlay_self,
+        has_spring_self,
+        is_weld_self,
     }
-    meta
 }
 
-/// Scans a freshly built memo subtree: `(standalone_layout_key, dynamic_layout, has_scroll_key)`.
-/// `dynamic_layout` is true when layout reads external state (`scroll_offsets`, overlays, pin `rects`, or a nested `Memo`).
-pub(crate) fn memo_meta(el: &El) -> (u64, bool, bool) {
-    fn flags(el: &El, dyn_l: &mut bool, sk: &mut bool) {
-        if matches!(el.kind, ElKind::Memo(_, _)) {
-            (*dyn_l, *sk) = (true, true);
-            return;
-        }
-        if el.overlay {
-            *dyn_l = true;
-        }
-        if el.scroll && el.id.is_some() {
-            *dyn_l = true;
-            if el.rare.as_deref().and_then(|r| r.scroll_key).is_some() {
-                *sk = true;
-            }
-        }
-        if matches!(el.width, Len::Container(_))
-            || matches!(el.height, Len::Container(_))
-            || el.rare.as_deref().is_some_and(|r| r.pin_to.is_some())
-        {
-            *dyn_l = true;
-        }
-        for c in &el.children {
-            flags(c, dyn_l, sk);
+/// Computes the layout-relevant intrinsic signature `[eff_w_bits, eff_h_bits, floor_h_bits]` for a
+/// non-wrapping `ElKind::Text` leaf so dynamic label updates inside fixed or `.reserve(...)` boxes
+/// never trigger `DIRTY_LAYOUT` when their measured size is unchanged.
+pub(crate) fn text_intrinsic_key(
+    el: &El,
+    default_font: Option<&Font>,
+    theme: &Theme,
+) -> Option<[u32; 3]> {
+    let ElKind::Text(s) = &el.kind else {
+        return None;
+    };
+    if el_wrap_text(el) || el.rare.as_deref().and_then(|r| r.max_lines).is_some() {
+        return None;
+    }
+    let m = measure_text_el(el, s, f32::INFINITY, default_font, theme);
+    let mut res_w = el
+        .rare
+        .as_deref()
+        .and_then(|r| r.reserve.as_deref())
+        .map_or(0.0, |rs| {
+            measure_text_el(el, rs, f32::INFINITY, default_font, theme).w
+        });
+    if let Some(samples) = el.rare.as_deref().map(|r| r.reserve_all.as_slice()) {
+        for rs in samples {
+            res_w = res_w.max(measure_text_el(el, rs, f32::INFINITY, default_font, theme).w);
         }
     }
-    let (mut dyn_l, mut sk) = (false, false);
-    flags(el, &mut dyn_l, &mut sk);
-    let key = if dyn_l {
-        0
+    let eff_w = if matches!(el.width, Len::Px(_)) {
+        0.0
     } else {
-        standalone_subtree_key_el(el)
+        m.w.max(res_w)
     };
-    (key, dyn_l, sk)
+    let eff_h = if matches!(el.height, Len::Px(_)) {
+        0.0
+    } else {
+        m.h
+    };
+    let pad_y = sanitize(el.pad[0]) + sanitize(el.pad[2]);
+    let floor_h = if let Some(mh) = el.rare.as_deref().and_then(|r| r.min_h) {
+        sanitize(mh)
+    } else if el.resolved_scroll_axes().1 {
+        if let Len::Px(v) = el.height {
+            pad_y.min(sanitize(v))
+        } else {
+            pad_y
+        }
+    } else {
+        let h = m.h + pad_y;
+        if let Len::Px(v) = el.height {
+            h.min(sanitize(v))
+        } else {
+            h
+        }
+    };
+    Some([f32_bits(eff_w), f32_bits(eff_h), f32_bits(floor_h)])
+}
+
+/// Scans a freshly built memo subtree for whether any descendant uses `scroll_key`.
+pub(crate) fn memo_has_scroll_key(el: &El) -> bool {
+    if matches!(el.kind, ElKind::Memo(_, _)) {
+        return true;
+    }
+    if el.scroll && el.id.is_some() && el.rare.as_deref().and_then(|r| r.scroll_key).is_some() {
+        return true;
+    }
+    el.children.iter().any(memo_has_scroll_key)
+}
+
+#[inline]
+pub(crate) fn env_text_key(default_font: Option<&Font>, theme: &Theme) -> u64 {
+    CanvasKey::raw(0)
+        .font(default_font)
+        .f32_norm(theme.body_px)
+        .finish()
 }
 
 #[inline]
@@ -632,9 +603,12 @@ fn eff_grid_cols(el: &El, cols: usize, inner_w: f32) -> usize {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grid_col_widths(
-    cache: &mut LayoutCache,
+    slots: &mut SlotTree,
+    scratch: &mut LayoutScratch,
     el: &El,
+    slot_id: SlotId,
     env: LayoutEnv<'_>,
     cols: usize,
     inner: Size,
@@ -642,7 +616,7 @@ fn grid_col_widths(
     c_avail: Size,
 ) -> usize {
     let (inner_w, avail_h) = (inner.w, inner.h);
-    let base = cache.grid_cws.len();
+    let base = scratch.grid_cws.len();
     let tracks = el_grid_tracks(el);
     if tracks.is_empty()
         || el.rare.as_deref().and_then(|r| r.min_col).is_some()
@@ -653,35 +627,44 @@ fn grid_col_widths(
         } else {
             f32::INFINITY
         };
-        cache.grid_cws.resize(base + cols, cw);
+        scratch.grid_cws.resize(base + cols, cw);
         return base;
     }
-    cache.grid_cws.resize(base + cols, 0.0);
+    scratch.grid_cws.resize(base + cols, 0.0);
     let (mut used, mut fr_sum) = (gap * cols.saturating_sub(1) as f32, 0.0f32);
     for (c, tr) in tracks.iter().take(cols).enumerate() {
         match *tr {
             GridTrack::Px(v) => {
                 let w = sanitize(v);
-                cache.grid_cws[base + c] = w;
+                scratch.grid_cws[base + c] = w;
                 used += w;
             }
             GridTrack::Auto => {
                 let mut mw = 0.0f32;
-                for (i, ch) in el
-                    .children
-                    .iter()
-                    .map(|ch| env.memos.resolve(ch))
-                    .filter(|ch| !ch.overlay)
-                    .enumerate()
-                {
-                    if i % cols == c {
+                let mut flow_i = 0usize;
+                for (raw_i, ch) in el.children.iter().enumerate() {
+                    let ch = env.memos.resolve(ch);
+                    if ch.overlay {
+                        continue;
+                    }
+                    if flow_i % cols == c {
+                        let cid = slots.slot(slot_id).children[raw_i];
                         mw = mw.max(
-                            measure_el(cache, ch, env, Size::new(f32::INFINITY, avail_h), c_avail)
-                                .w,
+                            measure_slot(
+                                slots,
+                                scratch,
+                                ch,
+                                cid,
+                                env,
+                                Size::new(f32::INFINITY, avail_h),
+                                c_avail,
+                            )
+                            .w,
                         );
                     }
+                    flow_i += 1;
                 }
-                cache.grid_cws[base + c] = mw;
+                scratch.grid_cws[base + c] = mw;
                 used += mw;
             }
             GridTrack::Fr(f) => fr_sum += sanitize(f),
@@ -691,16 +674,18 @@ fn grid_col_widths(
     if fr_sum > 0.0 {
         for (c, tr) in tracks.iter().take(cols).enumerate() {
             if let GridTrack::Fr(f) = *tr {
-                cache.grid_cws[base + c] = rem * (sanitize(f) / fr_sum);
+                scratch.grid_cws[base + c] = rem * (sanitize(f) / fr_sum);
             }
         }
     }
     base
 }
 
-fn measure_el(
-    cache: &mut LayoutCache,
+fn measure_slot(
+    slots: &mut SlotTree,
+    scratch: &mut LayoutScratch,
     el: &El,
+    slot_id: SlotId,
     env: LayoutEnv<'_>,
     avail: Size,
     c_avail: Size,
@@ -714,40 +699,14 @@ fn measure_el(
             clamp_h(el, resolve_len(el.height, avail.h, c_avail.h, 0.0)),
         );
     }
-    let ptr = std::ptr::from_ref(el) as usize;
-    let (aw, ah, cw, ch) = (
+    let mkey = [
         f32_bits(avail.w),
         f32_bits(avail.h),
         f32_bits(c_avail.w),
         f32_bits(c_avail.h),
-    );
-    let sub_key = cache.sub_meta.get(&ptr).map(|m| m.key);
-    if let Some(sk) = sub_key {
-        let smk = SubMeasureKey {
-            sub_key: sk,
-            aw,
-            ah,
-            cw,
-            ch,
-        };
-        if let Some(&hit) = cache.curr_measure.get(&smk) {
-            return hit;
-        }
-        if let Some(&hit) = cache.prev_measure.get(&smk) {
-            cache.curr_measure.insert(smk, hit);
-            return hit;
-        }
-    } else {
-        let key = MeasureMemoKey {
-            ptr,
-            aw,
-            ah,
-            cw,
-            ch,
-        };
-        if let Some(&hit) = cache.measure_memo.get(&key) {
-            return hit;
-        }
+    ];
+    if let Some(hit) = slots.slot(slot_id).lookup_measure(mkey) {
+        return hit;
     }
 
     let (pad, gap) = (el.pad.map(sanitize), sanitize(el.gap));
@@ -834,26 +793,33 @@ fn measure_el(
                     .iter()
                     .map(|c| env.memos.resolve(c))
                     .any(|c| !c.overlay && !matches!(c.height, Len::Fill | Len::Pct(_)));
-            el.children
-                .iter()
-                .map(|c| env.memos.resolve(c))
-                .filter(|c| !c.overlay)
-                .fold(Size::new(0.0, 0.0), |acc, c| {
-                    let cs = measure_el(cache, c, env, ca, next_c);
-                    let cw = if has_intrinsic_w && matches!(c.width, Len::Fill | Len::Pct(_)) {
-                        0.0
-                    } else {
-                        cs.w
-                    };
-                    let ch = if has_intrinsic_h && matches!(c.height, Len::Fill | Len::Pct(_)) {
-                        0.0
-                    } else {
-                        cs.h
-                    };
-                    Size::new(acc.w.max(cw), acc.h.max(ch))
-                })
+            let mut acc = Size::new(0.0, 0.0);
+            for (raw_i, c) in el.children.iter().enumerate() {
+                let c = env.memos.resolve(c);
+                if c.overlay {
+                    continue;
+                }
+                let cid = slots.slot(slot_id).children[raw_i];
+                let cs = measure_slot(slots, scratch, c, cid, env, ca, next_c);
+                let cw = if has_intrinsic_w && matches!(c.width, Len::Fill | Len::Pct(_)) {
+                    0.0
+                } else {
+                    cs.w
+                };
+                let ch = if has_intrinsic_h && matches!(c.height, Len::Fill | Len::Pct(_)) {
+                    0.0
+                } else {
+                    cs.h
+                };
+                acc = Size::new(acc.w.max(cw), acc.h.max(ch));
+            }
+            acc
         }
-        ElKind::Block | ElKind::Spacer | ElKind::Canvas(_) | ElKind::Memo(_, _) => {
+        ElKind::Block
+        | ElKind::Spacer
+        | ElKind::Canvas(_)
+        | ElKind::GeometryLane(_)
+        | ElKind::Memo(_, _) => {
             let (scroll_x, scroll_y) = el.resolved_scroll_axes();
             let ca = Size::new(
                 if scroll_x {
@@ -867,14 +833,17 @@ fn measure_el(
                     inner_avail.h
                 },
             );
-            el.children
-                .iter()
-                .map(|c| env.memos.resolve(c))
-                .filter(|c| !c.overlay)
-                .fold(Size::new(0.0, 0.0), |acc, c| {
-                    let cs = measure_el(cache, c, env, ca, next_c);
-                    Size::new(acc.w.max(cs.w), acc.h.max(cs.h))
-                })
+            let mut acc = Size::new(0.0, 0.0);
+            for (raw_i, c) in el.children.iter().enumerate() {
+                let c = env.memos.resolve(c);
+                if c.overlay {
+                    continue;
+                }
+                let cid = slots.slot(slot_id).children[raw_i];
+                let cs = measure_slot(slots, scratch, c, cid, env, ca, next_c);
+                acc = Size::new(acc.w.max(cs.w), acc.h.max(cs.h));
+            }
+            acc
         }
         ElKind::Row if el_wrap(el) && inner_avail.w.is_finite() => {
             let row_gap = el
@@ -884,13 +853,13 @@ fn measure_el(
                 .map_or(gap, sanitize);
             let (mut lw, mut lh, mut mw, mut th, mut cnt) =
                 (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0usize);
-            for c in el
-                .children
-                .iter()
-                .map(|c| env.memos.resolve(c))
-                .filter(|c| !c.overlay)
-            {
-                let cs = measure_el(cache, c, env, inner_avail, next_c);
+            for (raw_i, c) in el.children.iter().enumerate() {
+                let c = env.memos.resolve(c);
+                if c.overlay {
+                    continue;
+                }
+                let cid = slots.slot(slot_id).children[raw_i];
+                let cs = measure_slot(slots, scratch, c, cid, env, inner_avail, next_c);
                 let cw = c.basis.map_or(cs.w, |b| clamp_w(c, sanitize(b)));
                 if cnt > 0 && lw + gap + cw > inner_avail.w + 0.5 {
                     mw = mw.max(lw);
@@ -920,13 +889,13 @@ fn measure_el(
                 },
             );
             let (mut main_sum, mut cross_max, mut n) = (0.0f32, 0.0f32, 0usize);
-            for c in el
-                .children
-                .iter()
-                .map(|c| env.memos.resolve(c))
-                .filter(|c| !c.overlay)
-            {
-                let cs = measure_el(cache, c, env, ca, next_c);
+            for (raw_i, c) in el.children.iter().enumerate() {
+                let c = env.memos.resolve(c);
+                if c.overlay {
+                    continue;
+                }
+                let cid = slots.slot(slot_id).children[raw_i];
+                let cs = measure_slot(slots, scratch, c, cid, env, ca, next_c);
                 main_sum += c.basis.map_or(if is_row { cs.w } else { cs.h }, |b| {
                     if is_row {
                         clamp_w(c, sanitize(b))
@@ -952,31 +921,44 @@ fn measure_el(
                 inner_avail.h
             };
             let cols = eff_grid_cols(el, *cols, inner_avail.w);
-            let cws_base = grid_col_widths(cache, el, env, cols, inner_avail, gap, next_c);
+            let cws_base = grid_col_widths(
+                slots,
+                scratch,
+                el,
+                slot_id,
+                env,
+                cols,
+                inner_avail,
+                gap,
+                next_c,
+            );
             let (mut total_h, mut max_cw, mut rh, mut n) = (0.0f32, 0.0f32, 0.0f32, 0usize);
-            for ch in el
-                .children
-                .iter()
-                .map(|c| env.memos.resolve(c))
-                .filter(|c| !c.overlay)
-            {
+            for (raw_i, ch) in el.children.iter().enumerate() {
+                let ch = env.memos.resolve(ch);
+                if ch.overlay {
+                    continue;
+                }
                 let c = n % cols;
                 if c == 0 && n > 0 {
                     total_h += rh;
                     rh = 0.0;
                 }
-                let cs = measure_el(
-                    cache,
+                let cid = slots.slot(slot_id).children[raw_i];
+                let cw_col = scratch.grid_cws[cws_base + c];
+                let cs = measure_slot(
+                    slots,
+                    scratch,
                     ch,
+                    cid,
                     env,
-                    Size::new(cache.grid_cws[cws_base + c], cell_h),
+                    Size::new(cw_col, cell_h),
                     next_c,
                 );
                 rh = rh.max(cs.h);
                 max_cw = max_cw.max(cs.w);
                 n += 1;
             }
-            cache.grid_cws.truncate(cws_base);
+            scratch.grid_cws.truncate(cws_base);
             if n > 0 {
                 total_h += rh;
             }
@@ -993,9 +975,18 @@ fn measure_el(
             };
             Size::new(w, total_h + row_gap * rows.saturating_sub(1) as f32)
         }
-        ElKind::Fits => pick_fits_child(cache, el, env, inner_avail, next_c)
+        ElKind::Fits => pick_fits_child(slots, scratch, el, slot_id, env, inner_avail, next_c)
             .map_or(Size::new(0.0, 0.0), |i| {
-                measure_el(cache, &el.children[i], env, inner_avail, next_c)
+                let cid = slots.slot(slot_id).children[i];
+                measure_slot(
+                    slots,
+                    scratch,
+                    &el.children[i],
+                    cid,
+                    env,
+                    inner_avail,
+                    next_c,
+                )
             }),
     };
     content.w = content.w.max(res_w);
@@ -1022,29 +1013,7 @@ fn measure_el(
         }
     }
     let out = Size::new(w, h);
-    if let Some(sk) = sub_key {
-        cache.curr_measure.insert(
-            SubMeasureKey {
-                sub_key: sk,
-                aw,
-                ah,
-                cw,
-                ch,
-            },
-            out,
-        );
-    } else {
-        cache.measure_memo.insert(
-            MeasureMemoKey {
-                ptr,
-                aw,
-                ah,
-                cw,
-                ch,
-            },
-            out,
-        );
-    }
+    slots.slot_mut(slot_id).store_measure(mkey, out);
     out
 }
 
@@ -1085,7 +1054,7 @@ fn content_floor_h(el: &El, default_font: Option<&Font>, theme: &Theme, memos: &
             }
             sh + gap * n.saturating_sub(1) as f32
         }
-        ElKind::Canvas(_) | ElKind::Image(_) => {
+        ElKind::Canvas(_) | ElKind::Image(_) | ElKind::GeometryLane(_) => {
             if let Len::Px(v) = el.height {
                 return sanitize(v);
             } else {
@@ -1114,32 +1083,23 @@ fn content_floor_h(el: &El, default_font: Option<&Font>, theme: &Theme, memos: &
     }
 }
 
-fn compute_floor_cached(cache: &mut LayoutCache, el: &El, memos: &MemoStore) -> Size {
-    let el = memos.resolve(el);
-    let sub_key = cache
-        .sub_meta
-        .get(&(std::ptr::from_ref(el) as usize))
-        .map(|m| m.key);
-    if let Some(sk) = sub_key {
-        if let Some(&hit) = cache.curr_floor.get(&sk) {
-            return hit;
-        }
-        if let Some(&hit) = cache.prev_floor.get(&sk) {
-            cache.curr_floor.insert(sk, hit);
-            return hit;
-        }
+fn compute_floor_slot(slots: &mut SlotTree, el: &El, slot_id: SlotId, memos: &MemoStore) -> Size {
+    if let Some(hit) = slots.slot(slot_id).floor_cache {
+        return hit;
     }
+    let el = memos.resolve(el);
     let (pad, gap) = (el.pad.map(sanitize), sanitize(el.gap));
     let (scroll_x, scroll_y) = el.resolved_scroll_axes();
     let raw_content = match &el.kind {
         ElKind::Row | ElKind::Col => {
             let (mut sw, mut sh, mut mw, mut mh, mut n) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0usize);
-            for c in &el.children {
+            for (raw_i, c) in el.children.iter().enumerate() {
                 let c = memos.resolve(c);
                 if c.overlay {
                     continue;
                 }
-                let f = compute_floor_cached(cache, c, memos);
+                let cid = slots.slot(slot_id).children[raw_i];
+                let f = compute_floor_slot(slots, c, cid, memos);
                 sw += f.w;
                 sh += f.h;
                 mw = mw.max(f.w);
@@ -1155,12 +1115,13 @@ fn compute_floor_cached(cache: &mut LayoutCache, el: &El, memos: &MemoStore) -> 
         }
         ElKind::Fits => {
             let mut acc: Option<Size> = None;
-            for c in &el.children {
+            for (raw_i, c) in el.children.iter().enumerate() {
                 let c = memos.resolve(c);
                 if c.overlay {
                     continue;
                 }
-                let f = compute_floor_cached(cache, c, memos);
+                let cid = slots.slot(slot_id).children[raw_i];
+                let f = compute_floor_slot(slots, c, cid, memos);
                 acc = Some(acc.map_or(f, |a| Size::new(a.w.min(f.w), a.h.min(f.h))));
             }
             acc.unwrap_or(Size::new(0.0, 0.0))
@@ -1172,12 +1133,13 @@ fn compute_floor_cached(cache: &mut LayoutCache, el: &El, memos: &MemoStore) -> 
                 (*cols).max(1)
             };
             let (mut mcw, mut th, mut rh, mut n) = (0.0f32, 0.0f32, 0.0f32, 0usize);
-            for c in &el.children {
+            for (raw_i, c) in el.children.iter().enumerate() {
                 let c = memos.resolve(c);
                 if c.overlay {
                     continue;
                 }
-                let f = compute_floor_cached(cache, c, memos);
+                let cid = slots.slot(slot_id).children[raw_i];
+                let f = compute_floor_slot(slots, c, cid, memos);
                 if n % cols == 0 && n > 0 {
                     th += rh;
                     rh = 0.0;
@@ -1194,14 +1156,20 @@ fn compute_floor_cached(cache: &mut LayoutCache, el: &El, memos: &MemoStore) -> 
                 th + gap * n.div_ceil(cols).saturating_sub(1) as f32,
             )
         }
-        ElKind::Stack | ElKind::Block | ElKind::Canvas(_) | ElKind::Spacer | ElKind::Memo(_, _) => {
+        ElKind::Stack
+        | ElKind::Block
+        | ElKind::Canvas(_)
+        | ElKind::GeometryLane(_)
+        | ElKind::Spacer
+        | ElKind::Memo(_, _) => {
             let mut acc = Size::new(0.0, 0.0);
-            for c in &el.children {
+            for (raw_i, c) in el.children.iter().enumerate() {
                 let c = memos.resolve(c);
                 if c.overlay {
                     continue;
                 }
-                let f = compute_floor_cached(cache, c, memos);
+                let cid = slots.slot(slot_id).children[raw_i];
+                let f = compute_floor_slot(slots, c, cid, memos);
                 acc = Size::new(acc.w.max(f.w), acc.h.max(f.h));
             }
             acc
@@ -1231,15 +1199,15 @@ fn compute_floor_cached(cache: &mut LayoutCache, el: &El, memos: &MemoStore) -> 
         }
     }
     let out = Size::new(fw, fh);
-    if let Some(sk) = sub_key {
-        cache.curr_floor.insert(sk, out);
-    }
+    slots.slot_mut(slot_id).floor_cache = Some(out);
     out
 }
 
 fn pick_fits_child(
-    cache: &mut LayoutCache,
+    slots: &mut SlotTree,
+    scratch: &mut LayoutScratch,
     el: &El,
+    slot_id: SlotId,
     env: LayoutEnv<'_>,
     avail: Size,
     c_avail: Size,
@@ -1248,7 +1216,16 @@ fn pick_fits_child(
         return None;
     }
     for (i, c) in el.children.iter().enumerate() {
-        let s = measure_el(cache, c, env, Size::new(f32::INFINITY, avail.h), c_avail);
+        let cid = slots.slot(slot_id).children[i];
+        let s = measure_slot(
+            slots,
+            scratch,
+            c,
+            cid,
+            env,
+            Size::new(f32::INFINITY, avail.h),
+            c_avail,
+        );
         if s.w <= avail.w + 0.5 && s.h <= avail.h + 0.5 {
             return Some(i);
         }
@@ -1256,18 +1233,44 @@ fn pick_fits_child(
     Some(el.children.len() - 1)
 }
 
+/// Runs incremental slot-tree layout over `root_slot`.
+///
+/// Returns `((min_size, preferred_size), any_geometry_changed, ran_layout)`.
+/// - When no slot has `DIRTY_LAYOUT | DIRTY_SUBTREE_LAYOUT` and viewport/text env are unchanged,
+///   returns immediately in O(1) with `ran_layout = false`.
+/// - When only descendants inside relayout boundaries are dirty, descends ONLY along the dirty path
+///   without re-laying out ancestors or unrelated sibling subtrees.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn layout_root(
-    cache: &mut LayoutCache,
+pub(crate) fn layout_slots(
+    slots: &mut SlotTree,
+    scratch: &mut LayoutScratch,
     root: &El,
+    root_slot: SlotId,
     memos: &MemoStore,
     viewport: Size,
     default_font: Option<&Font>,
     theme: &Theme,
     scroll_offsets: &FastMap<Id, Vec2>,
     rects: &FastMap<Id, Rect>,
-) -> (Size, Size) {
+) -> ((Size, Size), bool, bool) {
     let (vw, vh) = (sanitize(viewport.w), sanitize(viewport.h));
+    let vp_bits = [f32_bits(vw), f32_bits(vh)];
+    let et_key = env_text_key(default_font, theme);
+    let vp_changed = slots.last_viewport != Some(vp_bits);
+    let env_changed = slots.last_env_text_key != et_key;
+
+    if vp_changed || env_changed {
+        let rs = slots.slot_mut(root_slot);
+        rs.dirty.insert(DirtyFlags::DIRTY_LAYOUT);
+        rs.clear_layout_caches();
+    }
+
+    let root_dirty = slots.slot(root_slot).dirty;
+    if !root_dirty.intersects(DirtyFlags::ANY_LAYOUT) {
+        slots.stats.layout_reused_slots += 1;
+        return (slots.last_root_sizes, false, false);
+    }
+
     let env = LayoutEnv {
         memos,
         viewport: Size::new(vw, vh),
@@ -1276,60 +1279,54 @@ pub(crate) fn layout_root(
         theme,
         scroll_offsets,
     };
-    let env_text_key = CanvasKey::raw(0)
-        .font(default_font)
-        .f32_norm(theme.body_px)
-        .finish();
-    cache.sub_meta.clear();
-    let root_meta = subtree_key_el(root, env, &mut cache.sub_meta);
-    let key = CanvasKey::raw(0)
-        .f32_norm(vw)
-        .f32_norm(vh)
-        .u64(env_text_key)
-        .u64(root_meta.key)
-        .finish();
-    cache.reused = cache.last.is_some_and(|(k, _)| k == key);
-    if cache.reused
-        && let Some((_, sizes)) = cache.last
+
+    scratch.grid_cws.clear();
+    scratch.child_rects.clear();
+    scratch.child_slots.clear();
+
+    let mut any_geometry_changed = false;
+
+    // Relayout-boundary partial descent: root's own layout is clean (and viewport/text env unchanged),
+    // so only dirty relayout boundaries below need layout.
+    if !root_dirty.contains(DirtyFlags::DIRTY_LAYOUT)
+        && !vp_changed
+        && !env_changed
+        && let Some(root_in) = slots.slot(root_slot).layout_in
     {
-        cache.geometry_changed = false;
-        cache.subtree_reused_nodes = cache.nodes.len();
-        return sizes;
+        let (r, c_avail) = root_in.to_rect_and_c();
+        layout_slot(
+            slots,
+            scratch,
+            root,
+            root_slot,
+            r,
+            c_avail,
+            env,
+            &mut any_geometry_changed,
+        );
+        return (slots.last_root_sizes, any_geometry_changed, true);
     }
-    std::mem::swap(&mut cache.nodes, &mut cache.prev_nodes);
-    std::mem::swap(&mut cache.curr_floor, &mut cache.prev_floor);
-    std::mem::swap(&mut cache.curr_measure, &mut cache.prev_measure);
-    std::mem::swap(&mut cache.curr_subtrees, &mut cache.prev_subtrees);
-    if cache.env_text_key != env_text_key {
-        cache.prev_measure.clear();
-        cache.prev_subtrees.clear();
-        cache.env_text_key = env_text_key;
-    }
-    cache.nodes.clear();
-    cache.measure_memo.clear();
-    cache.grid_cws.clear();
-    cache.curr_floor.clear();
-    cache.curr_measure.clear();
-    cache.curr_subtrees.clear();
-    cache.subtree_reused_nodes = 0;
-    let root = memos.resolve(root);
-    let min_sz = compute_floor_cached(cache, root, memos);
-    let pref_sz = measure_el(
-        cache,
-        root,
+
+    let root_el = memos.resolve(root);
+    let min_sz = compute_floor_slot(slots, root_el, root_slot, memos);
+    let pref_sz = measure_slot(
+        slots,
+        scratch,
+        root_el,
+        root_slot,
         env,
         Size::new(f32::INFINITY, f32::INFINITY),
         env.viewport,
     );
     let (w, h) = (
-        clamp_w(root, resolve_len(root.width, vw, vw, vw)),
-        clamp_h(root, resolve_len(root.height, vh, vh, vh)),
+        clamp_w(root_el, resolve_len(root_el.width, vw, vw, vw)),
+        clamp_h(root_el, resolve_len(root_el.height, vh, vh, vh)),
     );
-    cache.nodes.push(LayoutNode::EMPTY);
-    layout_el(
-        cache,
-        root,
-        0,
+    layout_slot(
+        slots,
+        scratch,
+        root_el,
+        root_slot,
         Rect {
             x: 0.0,
             y: 0.0,
@@ -1338,117 +1335,193 @@ pub(crate) fn layout_root(
         },
         env.viewport,
         env,
+        &mut any_geometry_changed,
     );
-    cache.geometry_changed = cache.nodes.len() != cache.prev_nodes.len()
-        || !cache
-            .nodes
-            .iter()
-            .zip(&cache.prev_nodes)
-            .all(|(a, b)| layout_node_eq(a, b));
-    cache.last = Some((key, (min_sz, pref_sz)));
-    (min_sz, pref_sz)
+    slots.last_viewport = Some(vp_bits);
+    slots.last_env_text_key = et_key;
+    slots.last_root_sizes = (min_sz, pref_sz);
+    ((min_sz, pref_sz), any_geometry_changed, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_children(
-    cache: &mut LayoutCache,
+    slots: &mut SlotTree,
+    scratch: &mut LayoutScratch,
     el: &El,
-    first: usize,
+    slot_id: SlotId,
+    rects_base: usize,
     next_c: Size,
     env: LayoutEnv<'_>,
+    any_geometry_changed: &mut bool,
 ) {
-    for (i, c) in el.children.iter().enumerate() {
-        let c = env.memos.resolve(c);
+    let n = el.children.len();
+    let slots_base = scratch.child_slots.len();
+    scratch
+        .child_slots
+        .extend_from_slice(&slots.slot(slot_id).children);
+    for i in 0..n {
+        let cid = scratch.child_slots[slots_base + i];
+        let c = env.memos.resolve(&el.children[i]);
         if c.overlay {
-            layout_positioned_overlay(cache, c, first + i, env);
+            layout_positioned_overlay(slots, scratch, c, cid, env, any_geometry_changed);
         } else {
-            let r = cache.nodes[first + i].rect;
-            layout_el(cache, c, first + i, r, next_c, env);
+            let r = scratch.child_rects[rects_base + i];
+            layout_slot(slots, scratch, c, cid, r, next_c, env, any_geometry_changed);
         }
     }
+    scratch.child_slots.truncate(slots_base);
 }
 
-fn layout_el(
-    cache: &mut LayoutCache,
+#[allow(clippy::too_many_arguments)]
+fn layout_slot(
+    slots: &mut SlotTree,
+    scratch: &mut LayoutScratch,
     el: &El,
-    node_idx: usize,
+    slot_id: SlotId,
     rect: Rect,
     c_avail: Size,
     env: LayoutEnv<'_>,
+    any_geometry_changed: &mut bool,
 ) {
     let el = env.memos.resolve(el);
-    let cache_key = if !el.children.is_empty()
-        && let Some(&meta) = cache.sub_meta.get(&(std::ptr::from_ref(el) as usize))
-        && !meta.has_overlay
-    {
-        let sk = SubLayoutKey {
-            sub_key: meta.key,
-            rect: [
-                f32_bits(rect.x),
-                f32_bits(rect.y),
-                f32_bits(rect.w),
-                f32_bits(rect.h),
-            ],
-            cw: f32_bits(c_avail.w),
-            ch: f32_bits(c_avail.h),
-        };
-        if let Some(&span) = cache.prev_subtrees.get(&sk) {
-            let mut root_node = cache.prev_nodes[span.src_root as usize];
-            let dst_first = cache.nodes.len() as u32;
-            if span.desc_len > 0 {
-                let delta = i64::from(dst_first) - i64::from(span.desc_start);
-                if root_node.child_count > 0 {
-                    root_node.first_child = (i64::from(root_node.first_child) + delta) as u32;
-                }
-                cache.nodes[node_idx] = root_node;
-                let s0 = span.desc_start as usize;
-                let s1 = s0 + span.desc_len as usize;
-                cache.nodes.reserve(span.desc_len as usize);
-                for i in s0..s1 {
-                    let mut n = cache.prev_nodes[i];
-                    if n.child_count > 0 {
-                        n.first_child = (i64::from(n.first_child) + delta) as u32;
-                    }
-                    cache.nodes.push(n);
-                }
-            } else {
-                cache.nodes[node_idx] = root_node;
-            }
-            cache.curr_subtrees.insert(
-                sk,
-                SubtreeSpan {
-                    src_root: node_idx as u32,
-                    desc_start: dst_first,
-                    desc_len: span.desc_len,
-                },
-            );
-            cache.subtree_reused_nodes += 1 + span.desc_len as usize;
-            return;
-        }
-        Some((sk, cache.nodes.len()))
-    } else {
-        None
+    let in_key = SlotLayoutIn::new(rect, c_avail);
+    let (dirty, same_in, has_overlay_desc) = {
+        let s = slots.slot(slot_id);
+        (
+            s.dirty,
+            s.layout_in == Some(in_key),
+            s.has_overlay_descendant,
+        )
     };
-    layout_el_uncached(cache, el, node_idx, rect, c_avail, env);
-    if let Some((sk, desc_start)) = cache_key {
-        let desc_len = (cache.nodes.len() - desc_start) as u32;
-        cache.curr_subtrees.insert(
-            sk,
-            SubtreeSpan {
-                src_root: node_idx as u32,
-                desc_start: desc_start as u32,
-                desc_len,
-            },
-        );
+
+    // O(1) clean subtree early return: neither this slot nor any descendant needs layout,
+    // incoming constraints are identical, and no viewport-relative overlay hides inside.
+    if !dirty.intersects(DirtyFlags::ANY_LAYOUT) && same_in && !has_overlay_desc {
+        slots.stats.layout_reused_slots += 1;
+        return;
+    }
+
+    // Relayout-boundary descent: this container's own layout is clean and its incoming rect
+    // is unchanged; descend ONLY into children that have `ANY_LAYOUT`, using their retained `layout_in`!
+    if !dirty.contains(DirtyFlags::DIRTY_LAYOUT) && same_in && !has_overlay_desc {
+        slots.stats.layout_reused_slots += 1;
+        let is_fits = matches!(el.kind, ElKind::Fits);
+        let fits_chosen = slots.slot(slot_id).layout.fits_chosen;
+        let slots_base = scratch.child_slots.len();
+        scratch
+            .child_slots
+            .extend_from_slice(&slots.slot(slot_id).children);
+        let n = el.children.len();
+        for i in 0..n {
+            let cid = scratch.child_slots[slots_base + i];
+            if is_fits && fits_chosen != Some(i) {
+                clear_unchosen_layout_dirty(slots, cid);
+                continue;
+            }
+            let child_dirty = slots.slot(cid).dirty;
+            if !child_dirty.intersects(DirtyFlags::ANY_LAYOUT) {
+                continue;
+            }
+            let c = env.memos.resolve(&el.children[i]);
+            if c.overlay {
+                layout_positioned_overlay(slots, scratch, c, cid, env, any_geometry_changed);
+            } else if let Some(cin) = slots.slot(cid).layout_in {
+                let (cr, cc) = cin.to_rect_and_c();
+                layout_slot(slots, scratch, c, cid, cr, cc, env, any_geometry_changed);
+            }
+        }
+        scratch.child_slots.truncate(slots_base);
+        slots.slot_mut(slot_id).dirty.remove(DirtyFlags::ANY_LAYOUT);
+        return;
+    }
+
+    slots.stats.layout_computed_slots += 1;
+    layout_slot_uncached(
+        slots,
+        scratch,
+        el,
+        slot_id,
+        rect,
+        c_avail,
+        in_key,
+        env,
+        any_geometry_changed,
+    );
+}
+
+/// Clears `ANY_LAYOUT` dirty flags, invalidates retained `layout_in`, and resets stale layout
+/// rects on an unchosen `Fits` branch or un-laid-out leaf children so unchanged steady frames
+/// stay O(1) clean and match a fresh layout bit-for-bit.
+fn clear_unchosen_layout_dirty(slots: &mut SlotTree, slot_id: SlotId) {
+    let s = slots.slot_mut(slot_id);
+    if !s.dirty.intersects(DirtyFlags::ANY_LAYOUT)
+        && s.layout_in.is_none()
+        && s.layout.bit_eq(&SlotLayoutNode::default())
+    {
+        return;
+    }
+    s.dirty.remove(DirtyFlags::ANY_LAYOUT);
+    s.layout_in = None;
+    s.layout = SlotLayoutNode::default();
+    let n = s.children.len();
+    for i in 0..n {
+        let cid = slots.slot(slot_id).children[i];
+        clear_unchosen_layout_dirty(slots, cid);
     }
 }
 
-fn layout_el_uncached(
-    cache: &mut LayoutCache,
+fn commit_slot_layout(
+    slots: &mut SlotTree,
+    slot_id: SlotId,
+    new_layout: SlotLayoutNode,
+    in_key: SlotLayoutIn,
+    any_geometry_changed: &mut bool,
+) -> bool {
+    let (changed, parent, fits_changed) = {
+        let s = slots.slot_mut(slot_id);
+        let had_prev = s.layout_in.is_some();
+        let changed = !had_prev || !s.layout.bit_eq(&new_layout);
+        let fits_changed = s.layout.fits_chosen != new_layout.fits_chosen;
+        s.layout = new_layout;
+        s.target_rect = new_layout.rect;
+        s.layout_in = Some(in_key);
+        s.dirty.remove(DirtyFlags::ANY_LAYOUT);
+        if changed {
+            s.dirty
+                .insert(DirtyFlags::DIRTY_PAINT.union(DirtyFlags::DIRTY_HIT));
+        }
+        (changed, s.parent, fits_changed)
+    };
+    if changed {
+        *any_geometry_changed = true;
+        slots.mark_ancestors(
+            parent,
+            DirtyFlags::DIRTY_SUBTREE_PAINT.union(DirtyFlags::DIRTY_SUBTREE_HIT),
+        );
+    }
+    if fits_changed && let Some(chosen) = new_layout.fits_chosen {
+        let cid = slots.slot(slot_id).children.get(chosen).copied();
+        if let Some(cid) = cid {
+            slots
+                .slot_mut(cid)
+                .dirty
+                .insert(DirtyFlags::DIRTY_PAINT.union(DirtyFlags::DIRTY_HIT));
+        }
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_slot_uncached(
+    slots: &mut SlotTree,
+    scratch: &mut LayoutScratch,
     el: &El,
-    node_idx: usize,
+    slot_id: SlotId,
     rect: Rect,
     c_avail: Size,
+    in_key: SlotLayoutIn,
     env: LayoutEnv<'_>,
+    any_geometry_changed: &mut bool,
 ) {
     let nudge = el.rare.as_deref().map_or((0.0, 0.0), |r| r.nudge);
     let rect = Rect {
@@ -1477,33 +1550,38 @@ fn layout_el_uncached(
     );
 
     if matches!(el.kind, ElKind::Row) && el_wrap(el) {
-        let first = cache.nodes.len();
-        cache
-            .nodes
-            .resize(first + el.children.len(), LayoutNode::EMPTY);
-        cache.wrap_items.clear();
-        cache.wrap_lines.clear();
+        let rects_base = scratch.child_rects.len();
+        scratch
+            .child_rects
+            .resize(rects_base + el.children.len(), Rect::default());
+        scratch.wrap_items.clear();
+        scratch.wrap_lines.clear();
         let (mut line_start, mut cur_w) = (0usize, 0.0f32);
         for (idx, c) in el.children.iter().enumerate() {
             let c = env.memos.resolve(c);
             if c.overlay {
                 continue;
             }
-            let m = measure_el(cache, c, env, inner_avail, next_c);
+            let cid = slots.slot(slot_id).children[idx];
+            let m = measure_slot(slots, scratch, c, cid, env, inner_avail, next_c);
             let cw = clamp_w(c, c.basis.map_or(m.w, sanitize));
-            if cache.wrap_items.len() > line_start && cur_w + gap + cw > inner_w + 0.5 {
-                cache.wrap_lines.push((line_start, cache.wrap_items.len()));
-                (line_start, cur_w) = (cache.wrap_items.len(), 0.0);
+            if scratch.wrap_items.len() > line_start && cur_w + gap + cw > inner_w + 0.5 {
+                scratch
+                    .wrap_lines
+                    .push((line_start, scratch.wrap_items.len()));
+                (line_start, cur_w) = (scratch.wrap_items.len(), 0.0);
             }
-            cur_w += if cache.wrap_items.len() == line_start {
+            cur_w += if scratch.wrap_items.len() == line_start {
                 cw
             } else {
                 gap + cw
             };
-            cache.wrap_items.push((idx, Size::new(cw, m.h)));
+            scratch.wrap_items.push((idx, Size::new(cw, m.h)));
         }
-        if cache.wrap_items.len() > line_start {
-            cache.wrap_lines.push((line_start, cache.wrap_items.len()));
+        if scratch.wrap_items.len() > line_start {
+            scratch
+                .wrap_lines
+                .push((line_start, scratch.wrap_items.len()));
         }
         let mut y = inner_y;
         let row_gap = el
@@ -1518,22 +1596,25 @@ fn layout_el_uncached(
         });
         let (scroll_x, scroll_y) = el.resolved_scroll_axes();
         let mut content_w = 0.0f32;
-        for li in 0..cache.wrap_lines.len() {
-            let (s, e) = cache.wrap_lines[li];
+        for li in 0..scratch.wrap_lines.len() {
+            let (s, e) = scratch.wrap_lines[li];
             let count = e - s;
-            let line_h = cache.wrap_items[s..e]
+            let line_h = scratch.wrap_items[s..e]
                 .iter()
                 .fold(0.0f32, |m, it| m.max(it.1.h));
-            let used_w: f32 = cache.wrap_items[s..e].iter().map(|it| it.1.w).sum::<f32>()
+            let used_w: f32 = scratch.wrap_items[s..e]
+                .iter()
+                .map(|it| it.1.w)
+                .sum::<f32>()
                 + gap * count.saturating_sub(1) as f32;
             let extra_w = (inner_w - used_w).max(0.0);
-            let total_grow: f32 = cache.wrap_items[s..e]
+            let total_grow: f32 = scratch.wrap_items[s..e]
                 .iter()
                 .map(|&(idx, _)| sanitize(env.memos.resolve(&el.children[idx]).grow))
                 .sum();
             let mut x = inner_x;
             for k in s..e {
-                let (idx, sz) = cache.wrap_items[k];
+                let (idx, sz) = scratch.wrap_items[k];
                 let c = env.memos.resolve(&el.children[idx]);
                 let g = sanitize(c.grow);
                 let w = if total_grow > 0.0 && g > 0.0 {
@@ -1555,7 +1636,7 @@ fn layout_el_uncached(
                     sz.h
                 };
                 let y_off = align_off(line_h, h, eff_a);
-                cache.nodes[first + idx].rect = Rect {
+                scratch.child_rects[rects_base + idx] = Rect {
                     x,
                     y: y + y_off,
                     w,
@@ -1583,43 +1664,53 @@ fn layout_el_uncached(
                 0.0
             };
             if sx != 0.0 || sy != 0.0 {
-                for &(idx, _) in &cache.wrap_items {
-                    cache.nodes[first + idx].rect.x -= sx;
-                    cache.nodes[first + idx].rect.y -= sy;
+                for &(idx, _) in &scratch.wrap_items {
+                    scratch.child_rects[rects_base + idx].x -= sx;
+                    scratch.child_rects[rects_base + idx].y -= sy;
                 }
             }
         }
-        cache.nodes[node_idx] = LayoutNode {
-            rect,
-            first_child: if el.children.is_empty() {
-                0
-            } else {
-                first as u32
+        commit_slot_layout(
+            slots,
+            slot_id,
+            SlotLayoutNode {
+                rect,
+                fits_chosen: None,
+                content_w: if scroll_x { content_w } else { inner_w },
+                content_h,
             },
-            child_count: el.children.len() as u32,
-            fits_chosen: None,
-            content_w: if scroll_x { content_w } else { inner_w },
-            content_h,
-        };
-        layout_children(cache, el, first, next_c, env);
+            in_key,
+            any_geometry_changed,
+        );
+        layout_children(
+            slots,
+            scratch,
+            el,
+            slot_id,
+            rects_base,
+            next_c,
+            env,
+            any_geometry_changed,
+        );
+        scratch.child_rects.truncate(rects_base);
         return;
     }
 
     let is_row = matches!(el.kind, ElKind::Row);
     if is_row || matches!(el.kind, ElKind::Col) {
-        let first = cache.nodes.len();
-        cache
-            .nodes
-            .resize(first + el.children.len(), LayoutNode::EMPTY);
-        cache.flow_indices.clear();
+        let rects_base = scratch.child_rects.len();
+        scratch
+            .child_rects
+            .resize(rects_base + el.children.len(), Rect::default());
+        scratch.flow_indices.clear();
         for (i, c) in el.children.iter().enumerate() {
             if !env.memos.resolve(c).overlay {
-                cache.flow_indices.push(i);
+                scratch.flow_indices.push(i);
             }
         }
         let (scroll_x, scroll_y) = el.resolved_scroll_axes();
         let (n, is_scroll_main, is_scroll_cross) = (
-            cache.flow_indices.len(),
+            scratch.flow_indices.len(),
             if is_row { scroll_x } else { scroll_y },
             if is_row { scroll_y } else { scroll_x },
         );
@@ -1639,14 +1730,16 @@ fn layout_el_uncached(
         };
         let total_gaps = gap * n.saturating_sub(1) as f32;
 
-        cache.measured.clear();
-        cache.bases.clear();
-        cache.grows.clear();
-        cache.shrinks.clear();
+        scratch.measured.clear();
+        scratch.bases.clear();
+        scratch.grows.clear();
+        scratch.shrinks.clear();
         for fi in 0..n {
-            let c = env.memos.resolve(&el.children[cache.flow_indices[fi]]);
-            let m = measure_el(cache, c, env, child_avail, next_c);
-            cache.measured.push(m);
+            let orig_i = scratch.flow_indices[fi];
+            let c = env.memos.resolve(&el.children[orig_i]);
+            let cid = slots.slot(slot_id).children[orig_i];
+            let m = measure_slot(slots, scratch, c, cid, env, child_avail, next_c);
+            scratch.measured.push(m);
             let (main_len, m_main, g) = (
                 if is_row { c.width } else { c.height },
                 if is_row { m.w } else { m.h },
@@ -1666,8 +1759,8 @@ fn layout_el_uncached(
             } else {
                 clamp_h(c, raw_base)
             };
-            cache.bases.push(base);
-            cache.grows.push(if is_scroll_main {
+            scratch.bases.push(base);
+            scratch.grows.push(if is_scroll_main {
                 0.0
             } else if g > 0.0 {
                 g
@@ -1676,48 +1769,48 @@ fn layout_el_uncached(
             } else {
                 0.0
             });
-            cache.shrinks.push(if is_scroll_main {
+            scratch.shrinks.push(if is_scroll_main {
                 0.0
             } else {
                 sanitize(c.shrink) * base
             });
         }
 
-        let free = main_avail - (cache.bases.iter().sum::<f32>() + total_gaps);
+        let free = main_avail - (scratch.bases.iter().sum::<f32>() + total_gaps);
         if !is_scroll_main && free.abs() > 1e-4 {
             let growing = free > 0.0;
             let floors_h: Option<Vec<f32>> = (!growing && !is_row).then(|| {
                 (0..n)
                     .map(|i| {
                         content_floor_h(
-                            &el.children[cache.flow_indices[i]],
+                            &el.children[scratch.flow_indices[i]],
                             env.default_font,
                             env.theme,
                             env.memos,
                         )
-                        .min(cache.bases[i])
+                        .min(scratch.bases[i])
                     })
                     .collect()
             });
-            cache.frozen.clear();
-            cache.frozen.extend(
+            scratch.frozen.clear();
+            scratch.frozen.extend(
                 (if growing {
-                    &cache.grows
+                    &scratch.grows
                 } else {
-                    &cache.shrinks
+                    &scratch.shrinks
                 })
                 .iter()
                 .map(|&w| w <= 0.0),
             );
             loop {
-                let diff = main_avail - (cache.bases.iter().sum::<f32>() + total_gaps);
+                let diff = main_avail - (scratch.bases.iter().sum::<f32>() + total_gaps);
                 let weights = if growing {
-                    &cache.grows
+                    &scratch.grows
                 } else {
-                    &cache.shrinks
+                    &scratch.shrinks
                 };
                 let total_w: f32 = (0..n)
-                    .filter(|&i| !cache.frozen[i])
+                    .filter(|&i| !scratch.frozen[i])
                     .map(|i| weights[i])
                     .sum();
                 if (growing && diff <= 1e-4) || (!growing && diff >= -1e-4) || total_w <= 0.0 {
@@ -1725,16 +1818,16 @@ fn layout_el_uncached(
                 }
                 let mut any_clamped = false;
                 for i in 0..n {
-                    if cache.frozen[i] {
+                    if scratch.frozen[i] {
                         continue;
                     }
-                    let c = env.memos.resolve(&el.children[cache.flow_indices[i]]);
+                    let c = env.memos.resolve(&el.children[scratch.flow_indices[i]]);
                     let w = if growing {
-                        cache.grows[i]
+                        scratch.grows[i]
                     } else {
-                        cache.shrinks[i]
+                        scratch.shrinks[i]
                     };
-                    let target = cache.bases[i] + diff * (w / total_w);
+                    let target = scratch.bases[i] + diff * (w / total_w);
                     let floor = floors_h.as_ref().map_or(0.0, |f| f[i]);
                     let clamped = if is_row {
                         clamp_w(c, target.max(0.0))
@@ -1742,18 +1835,18 @@ fn layout_el_uncached(
                         clamp_h(c, target.max(floor))
                     };
                     if (clamped - target).abs() > 1e-4 {
-                        (cache.bases[i], cache.frozen[i], any_clamped) = (clamped, true, true);
+                        (scratch.bases[i], scratch.frozen[i], any_clamped) = (clamped, true, true);
                     }
                 }
                 if !any_clamped {
                     for i in 0..n {
-                        if !cache.frozen[i] {
+                        if !scratch.frozen[i] {
                             let w = if growing {
-                                cache.grows[i]
+                                scratch.grows[i]
                             } else {
-                                cache.shrinks[i]
+                                scratch.shrinks[i]
                             };
-                            cache.bases[i] = (cache.bases[i] + diff * (w / total_w))
+                            scratch.bases[i] = (scratch.bases[i] + diff * (w / total_w))
                                 .max(floors_h.as_ref().map_or(0.0, |f| f[i]));
                         }
                     }
@@ -1765,7 +1858,8 @@ fn layout_el_uncached(
         if is_row {
             let row_cross_avail = if scroll_y { f32::INFINITY } else { cross_avail };
             for i in 0..n {
-                let c = env.memos.resolve(&el.children[cache.flow_indices[i]]);
+                let orig_i = scratch.flow_indices[i];
+                let c = env.memos.resolve(&el.children[orig_i]);
                 if c.height == Len::Fit
                     && (el_wrap_text(c)
                         || el_wrap(c)
@@ -1774,14 +1868,22 @@ fn layout_el_uncached(
                             ElKind::Fits | ElKind::Grid(_) | ElKind::Col | ElKind::Row
                         ))
                 {
-                    let b = cache.bases[i];
-                    cache.measured[i] =
-                        measure_el(cache, c, env, Size::new(b, row_cross_avail), next_c);
+                    let b = scratch.bases[i];
+                    let cid = slots.slot(slot_id).children[orig_i];
+                    scratch.measured[i] = measure_slot(
+                        slots,
+                        scratch,
+                        c,
+                        cid,
+                        env,
+                        Size::new(b, row_cross_avail),
+                        next_c,
+                    );
                 }
             }
         }
 
-        let final_used: f32 = cache.bases.iter().sum::<f32>() + total_gaps;
+        let final_used: f32 = scratch.bases.iter().sum::<f32>() + total_gaps;
         let rem = (main_avail - final_used).max(0.0);
         let (mut cursor, step_gap) = match el.justify.unwrap_or(if el_centered(el) {
             Justify::Center
@@ -1814,18 +1916,18 @@ fn layout_el_uncached(
         } else {
             Align::Stretch
         });
-        cache.cross_sizes.clear();
+        scratch.cross_sizes.clear();
         let mut max_ascent = 0.0f32;
         let mut max_cross = 0.0f32;
         for i in 0..n {
             let (c, c_main) = (
-                env.memos.resolve(&el.children[cache.flow_indices[i]]),
-                cache.bases[i],
+                env.memos.resolve(&el.children[scratch.flow_indices[i]]),
+                scratch.bases[i],
             );
             let (cross_len, m_cross) = if is_row {
-                (c.height, cache.measured[i].h)
+                (c.height, scratch.measured[i].h)
             } else {
-                (c.width, cache.measured[i].w)
+                (c.width, scratch.measured[i].w)
             };
             let eff_align = c
                 .align_self
@@ -1869,7 +1971,7 @@ fn layout_el_uncached(
                 max_ascent = max_ascent.max(el_ascent(c, c_cross, env.default_font, env.theme));
             }
             max_cross = max_cross.max(c_cross);
-            cache.cross_sizes.push((c_cross, eff_align));
+            scratch.cross_sizes.push((c_cross, eff_align));
         }
         let (content_w, content_h) = if is_row {
             (final_used, if scroll_y { max_cross } else { inner_h })
@@ -1894,11 +1996,11 @@ fn layout_el_uncached(
             0.0
         };
         for i in 0..n {
-            let idx = cache.flow_indices[i];
+            let idx = scratch.flow_indices[i];
             let (c, c_main, (c_cross, eff_align)) = (
                 env.memos.resolve(&el.children[idx]),
-                cache.bases[i],
-                cache.cross_sizes[i],
+                scratch.bases[i],
+                scratch.cross_sizes[i],
             );
             let cross_off = if is_row && eff_align == Align::Baseline {
                 (max_ascent - el_ascent(c, c_cross, env.default_font, env.theme))
@@ -1906,7 +2008,7 @@ fn layout_el_uncached(
             } else {
                 align_off(cross_avail, c_cross, eff_align)
             };
-            cache.nodes[first + idx].rect = if is_row {
+            scratch.child_rects[rects_base + idx] = if is_row {
                 Rect {
                     x: inner_x + cursor - sx,
                     y: inner_y + cross_off - sy,
@@ -1923,19 +2025,29 @@ fn layout_el_uncached(
             };
             cursor += c_main + step_gap;
         }
-        cache.nodes[node_idx] = LayoutNode {
-            rect,
-            first_child: if el.children.is_empty() {
-                0
-            } else {
-                first as u32
+        commit_slot_layout(
+            slots,
+            slot_id,
+            SlotLayoutNode {
+                rect,
+                fits_chosen: None,
+                content_w,
+                content_h,
             },
-            child_count: el.children.len() as u32,
-            fits_chosen: None,
-            content_w,
-            content_h,
-        };
-        layout_children(cache, el, first, next_c, env);
+            in_key,
+            any_geometry_changed,
+        );
+        layout_children(
+            slots,
+            scratch,
+            el,
+            slot_id,
+            rects_base,
+            next_c,
+            env,
+            any_geometry_changed,
+        );
+        scratch.child_rects.truncate(rects_base);
         return;
     }
 
@@ -1956,17 +2068,18 @@ fn layout_el_uncached(
                 if scroll_x { f32::INFINITY } else { inner_w },
                 if scroll_y { f32::INFINITY } else { inner_h },
             );
-            let first = cache.nodes.len();
-            cache
-                .nodes
-                .resize(first + el.children.len(), LayoutNode::EMPTY);
+            let rects_base = scratch.child_rects.len();
+            scratch
+                .child_rects
+                .resize(rects_base + el.children.len(), Rect::default());
             let (mut content_w, mut content_h) = (0.0f32, 0.0f32);
             for (i, c) in el.children.iter().enumerate() {
                 let c = env.memos.resolve(c);
                 if c.overlay {
                     continue;
                 }
-                let m = measure_el(cache, c, env, child_avail, next_c);
+                let cid = slots.slot(slot_id).children[i];
+                let m = measure_slot(slots, scratch, c, cid, env, child_avail, next_c);
                 let (ax, ay) = if let Some((x, y)) = c.rare.as_deref().and_then(|r| r.anchor) {
                     (Some(x), y)
                 } else {
@@ -2008,7 +2121,7 @@ fn layout_el_uncached(
                 let cnudge = c.rare.as_deref().map_or((0.0, 0.0), |r| r.nudge);
                 content_w = content_w.max((x_off + cnudge.0 + cw).max(0.0));
                 content_h = content_h.max((y_off + cnudge.1 + ch).max(0.0));
-                cache.nodes[first + i].rect = Rect {
+                scratch.child_rects[rects_base + i] = Rect {
                     x: inner_x + x_off,
                     y: inner_y + y_off,
                     w: cw,
@@ -2037,67 +2150,83 @@ fn layout_el_uncached(
                 if sx != 0.0 || sy != 0.0 {
                     for (i, c) in el.children.iter().enumerate() {
                         if !env.memos.resolve(c).overlay {
-                            cache.nodes[first + i].rect.x -= sx;
-                            cache.nodes[first + i].rect.y -= sy;
+                            scratch.child_rects[rects_base + i].x -= sx;
+                            scratch.child_rects[rects_base + i].y -= sy;
                         }
                     }
                 }
             }
-            cache.nodes[node_idx] = LayoutNode {
-                rect,
-                first_child: if el.children.is_empty() {
-                    0
-                } else {
-                    first as u32
+            commit_slot_layout(
+                slots,
+                slot_id,
+                SlotLayoutNode {
+                    rect,
+                    fits_chosen: None,
+                    content_w: out_cw,
+                    content_h: out_ch,
                 },
-                child_count: el.children.len() as u32,
-                fits_chosen: None,
-                content_w: out_cw,
-                content_h: out_ch,
-            };
-            layout_children(cache, el, first, next_c, env);
+                in_key,
+                any_geometry_changed,
+            );
+            layout_children(
+                slots,
+                scratch,
+                el,
+                slot_id,
+                rects_base,
+                next_c,
+                env,
+                any_geometry_changed,
+            );
+            scratch.child_rects.truncate(rects_base);
         }
         ElKind::Grid(cols) => {
             let (scroll_x, scroll_y) = el.resolved_scroll_axes();
             let cell_h = if scroll_y { f32::INFINITY } else { inner_h };
             let cols = eff_grid_cols(el, *cols, inner_w);
-            let first = cache.nodes.len();
-            cache
-                .nodes
-                .resize(first + el.children.len(), LayoutNode::EMPTY);
+            let rects_base = scratch.child_rects.len();
+            scratch
+                .child_rects
+                .resize(rects_base + el.children.len(), Rect::default());
             let cws_base = grid_col_widths(
-                cache,
+                slots,
+                scratch,
                 el,
+                slot_id,
                 env,
                 cols,
                 Size::new(inner_w, inner_h),
                 gap,
                 next_c,
             );
-            cache.flow_indices.clear();
+            scratch.flow_indices.clear();
             for (i, c) in el.children.iter().enumerate() {
                 if !env.memos.resolve(c).overlay {
-                    cache.flow_indices.push(i);
+                    scratch.flow_indices.push(i);
                 }
             }
             let (n, rows) = (
-                cache.flow_indices.len(),
-                cache.flow_indices.len().div_ceil(cols),
+                scratch.flow_indices.len(),
+                scratch.flow_indices.len().div_ceil(cols),
             );
-            cache.grid_row_h.clear();
-            cache.grid_row_h.resize(rows, 0.0);
-            cache.measured.clear();
+            scratch.grid_row_h.clear();
+            scratch.grid_row_h.resize(rows, 0.0);
+            scratch.measured.clear();
             for pos in 0..n {
-                let cw = cache.grid_cws[cws_base + pos % cols];
-                let m = measure_el(
-                    cache,
-                    &el.children[cache.flow_indices[pos]],
+                let cw = scratch.grid_cws[cws_base + pos % cols];
+                let orig_i = scratch.flow_indices[pos];
+                let cid = slots.slot(slot_id).children[orig_i];
+                let m = measure_slot(
+                    slots,
+                    scratch,
+                    &el.children[orig_i],
+                    cid,
                     env,
                     Size::new(cw, cell_h),
                     next_c,
                 );
-                cache.measured.push(m);
-                let rh = &mut cache.grid_row_h[pos / cols];
+                scratch.measured.push(m);
+                let rh = &mut scratch.grid_row_h[pos / cols];
                 *rh = rh.max(m.h);
             }
             let align = el.align.unwrap_or(if el_centered(el) {
@@ -2115,12 +2244,12 @@ fn layout_el_uncached(
                 .as_deref()
                 .and_then(|r| r.line_gap)
                 .map_or(gap, sanitize);
-            let content_w = cache.grid_cws[cws_base..cws_base + cols]
+            let content_w = scratch.grid_cws[cws_base..cws_base + cols]
                 .iter()
                 .sum::<f32>()
                 + gap * cols.saturating_sub(1) as f32;
             let content_h =
-                cache.grid_row_h.iter().sum::<f32>() + row_gap * rows.saturating_sub(1) as f32;
+                scratch.grid_row_h.iter().sum::<f32>() + row_gap * rows.saturating_sub(1) as f32;
             let raw_off = if scroll_x || scroll_y {
                 el.id
                     .and_then(|id| env.scroll_offsets.get(&id).copied())
@@ -2140,22 +2269,22 @@ fn layout_el_uncached(
             };
             let (mut x, mut y) = (inner_x, inner_y);
             for pos in 0..n {
-                let idx = cache.flow_indices[pos];
+                let idx = scratch.flow_indices[pos];
                 let (c, r, col_idx, m) = (
                     env.memos.resolve(&el.children[idx]),
                     pos / cols,
                     pos % cols,
-                    cache.measured[pos],
+                    scratch.measured[pos],
                 );
                 if pos > 0 {
                     if col_idx == 0 {
                         x = inner_x;
-                        y += cache.grid_row_h[r - 1] + row_gap;
+                        y += scratch.grid_row_h[r - 1] + row_gap;
                     } else {
-                        x += cache.grid_cws[cws_base + col_idx - 1] + gap;
+                        x += scratch.grid_cws[cws_base + col_idx - 1] + gap;
                     }
                 }
-                let (col_w, row_h) = (cache.grid_cws[cws_base + col_idx], cache.grid_row_h[r]);
+                let (col_w, row_h) = (scratch.grid_cws[cws_base + col_idx], scratch.grid_row_h[r]);
                 let eff_j = if el_centered(c) {
                     Justify::Center
                 } else {
@@ -2190,82 +2319,117 @@ fn layout_el_uncached(
                     _ => resolve_len(c.height, row_h, next_c.h, m.h),
                 };
                 let (cw, ch) = (clamp_w(c, raw_w), clamp_h(c, raw_h));
-                cache.nodes[first + idx].rect = Rect {
+                scratch.child_rects[rects_base + idx] = Rect {
                     x: x + justify_off(col_w, cw, eff_j) - sx,
                     y: y + align_off(row_h, ch, eff_a) - sy,
                     w: cw,
                     h: ch,
                 };
             }
-            cache.grid_cws.truncate(cws_base);
-            cache.nodes[node_idx] = LayoutNode {
-                rect,
-                first_child: if el.children.is_empty() {
-                    0
-                } else {
-                    first as u32
+            scratch.grid_cws.truncate(cws_base);
+            commit_slot_layout(
+                slots,
+                slot_id,
+                SlotLayoutNode {
+                    rect,
+                    fits_chosen: None,
+                    content_w: if scroll_x { content_w } else { inner_w },
+                    content_h,
                 },
-                child_count: el.children.len() as u32,
-                fits_chosen: None,
-                content_w: if scroll_x { content_w } else { inner_w },
-                content_h,
-            };
-            layout_children(cache, el, first, next_c, env);
+                in_key,
+                any_geometry_changed,
+            );
+            layout_children(
+                slots,
+                scratch,
+                el,
+                slot_id,
+                rects_base,
+                next_c,
+                env,
+                any_geometry_changed,
+            );
+            scratch.child_rects.truncate(rects_base);
         }
         ElKind::Fits => {
-            let chosen = pick_fits_child(cache, el, env, inner_avail, next_c);
-            if let Some(idx) = chosen {
-                let first = cache.nodes.len();
-                cache.nodes.push(LayoutNode::EMPTY);
-                cache.nodes[node_idx] = LayoutNode {
+            let chosen = pick_fits_child(slots, scratch, el, slot_id, env, inner_avail, next_c);
+            commit_slot_layout(
+                slots,
+                slot_id,
+                SlotLayoutNode {
                     rect,
-                    first_child: first as u32,
-                    child_count: 1,
                     fits_chosen: chosen,
                     content_w: inner_w,
                     content_h: inner_h,
-                };
-                let c = env.memos.resolve(&el.children[idx]);
-                let m = measure_el(cache, c, env, inner_avail, next_c);
-                let crect = Rect {
-                    x: inner_x,
-                    y: inner_y,
-                    w: clamp_w(c, resolve_len(c.width, inner_w, next_c.w, m.w)),
-                    h: clamp_h(c, resolve_len(c.height, inner_h, next_c.h, m.h)),
-                };
-                layout_el(cache, c, first, crect, next_c, env);
-            } else {
-                cache.nodes[node_idx] = LayoutNode {
+                },
+                in_key,
+                any_geometry_changed,
+            );
+            let slots_base = scratch.child_slots.len();
+            scratch
+                .child_slots
+                .extend_from_slice(&slots.slot(slot_id).children);
+            for (i, child_el) in el.children.iter().enumerate() {
+                let cid = scratch.child_slots[slots_base + i];
+                if chosen == Some(i) {
+                    let c = env.memos.resolve(child_el);
+                    let m = measure_slot(slots, scratch, c, cid, env, inner_avail, next_c);
+                    let crect = Rect {
+                        x: inner_x,
+                        y: inner_y,
+                        w: clamp_w(c, resolve_len(c.width, inner_w, next_c.w, m.w)),
+                        h: clamp_h(c, resolve_len(c.height, inner_h, next_c.h, m.h)),
+                    };
+                    layout_slot(
+                        slots,
+                        scratch,
+                        c,
+                        cid,
+                        crect,
+                        next_c,
+                        env,
+                        any_geometry_changed,
+                    );
+                } else {
+                    clear_unchosen_layout_dirty(slots, cid);
+                }
+            }
+            scratch.child_slots.truncate(slots_base);
+        }
+        _ => {
+            commit_slot_layout(
+                slots,
+                slot_id,
+                SlotLayoutNode {
                     rect,
-                    first_child: 0,
-                    child_count: 0,
                     fits_chosen: None,
                     content_w: inner_w,
                     content_h: inner_h,
-                };
+                },
+                in_key,
+                any_geometry_changed,
+            );
+            let n = slots.slot(slot_id).children.len();
+            if n > 0 {
+                for i in 0..n {
+                    let cid = slots.slot(slot_id).children[i];
+                    clear_unchosen_layout_dirty(slots, cid);
+                }
             }
-        }
-        _ => {
-            cache.nodes[node_idx] = LayoutNode {
-                rect,
-                first_child: 0,
-                child_count: 0,
-                fits_chosen: None,
-                content_w: inner_w,
-                content_h: inner_h,
-            };
         }
     }
 }
 
 fn layout_positioned_overlay(
-    cache: &mut LayoutCache,
+    slots: &mut SlotTree,
+    scratch: &mut LayoutScratch,
     el: &El,
-    node_idx: usize,
+    slot_id: SlotId,
     env: LayoutEnv<'_>,
+    any_geometry_changed: &mut bool,
 ) {
     let el = env.memos.resolve(el);
-    let m = measure_el(cache, el, env, env.viewport, env.viewport);
+    let m = measure_slot(slots, scratch, el, slot_id, env, env.viewport, env.viewport);
     let (mut w, h) = (
         clamp_w(
             el,
@@ -2303,13 +2467,98 @@ fn layout_positioned_overlay(
             h,
         }
     };
-    layout_el(cache, el, node_idx, r, env.viewport, env);
+    layout_slot(
+        slots,
+        scratch,
+        el,
+        slot_id,
+        r,
+        env.viewport,
+        env,
+        any_geometry_changed,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::{block, grid};
+    use crate::dsl::{block, col, grid, row};
+    use crate::geometry_lane::LaneStore;
+    use crate::slot_tree::ReconcileEnv;
+
+    fn dump_slot_tree(slots: &SlotTree, id: SlotId, out: &mut String) {
+        let s = slots.slot(id);
+        let n = s.layout;
+        use std::fmt::Write;
+        let _ = write!(
+            out,
+            "[{:08x},{:08x},{:08x},{:08x}|{:08x},{:08x}|{:?}]",
+            f32_bits(n.rect.x),
+            f32_bits(n.rect.y),
+            f32_bits(n.rect.w),
+            f32_bits(n.rect.h),
+            f32_bits(n.content_w),
+            f32_bits(n.content_h),
+            n.fits_chosen,
+        );
+        if s.is_fits {
+            if let Some(ch) = n.fits_chosen
+                && let Some(&cid) = s.children.get(ch)
+            {
+                dump_slot_tree(slots, cid, out);
+            }
+        } else {
+            for &cid in &s.children {
+                dump_slot_tree(slots, cid, out);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_layout(
+        slots: &mut SlotTree,
+        scratch: &mut LayoutScratch,
+        root: &El,
+        viewport: Size,
+        default_font: Option<&Font>,
+        theme: &Theme,
+        scroll_offsets: &FastMap<Id, Vec2>,
+        rects: &FastMap<Id, Rect>,
+    ) -> ((Size, Size), String, bool) {
+        let memos = MemoStore::default();
+        let lanes = LaneStore::default();
+        let et = env_text_key(default_font, theme);
+        slots.begin_frame_stats();
+        let env = ReconcileEnv {
+            memos: &memos,
+            lanes: &lanes,
+            rects,
+            scroll_offsets,
+            hovered_scrollbar: None,
+            active_scrollbar: None,
+            default_font,
+            theme,
+            theme_gen: 0,
+            env_text_key: et,
+            cache_sized: false,
+        };
+        let rid = slots.reconcile(root, &env);
+        let (sizes, geom_changed, _) = layout_slots(
+            slots,
+            scratch,
+            root,
+            rid,
+            &memos,
+            viewport,
+            default_font,
+            theme,
+            scroll_offsets,
+            rects,
+        );
+        let mut dump = String::new();
+        dump_slot_tree(slots, rid, &mut dump);
+        (sizes, dump, geom_changed)
+    }
 
     #[test]
     fn internal_measure_and_grid_cols_guard_non_finite() {
@@ -2317,6 +2566,10 @@ mod tests {
             assert_eq!(
                 measure_text_with_face(None, "abc", bad, &[]),
                 Size::new(0.0, 0.0)
+            );
+            assert_eq!(
+                eff_grid_cols(&grid(2, [block(10.0, 10.0)]).min_col(bad), 2, 100.0),
+                2
             );
         }
         assert_eq!(
@@ -2329,6 +2582,29 @@ mod tests {
             ),
             2
         );
+        assert_eq!(
+            eff_grid_cols(
+                &grid(2, [block(10.0, 10.0), block(10.0, 10.0)]).min_col(40.0),
+                2,
+                f32::INFINITY
+            ),
+            2
+        );
+        let mut slots = SlotTree::default();
+        let mut scratch = LayoutScratch::default();
+        let root = block(10.0, 10.0).min_w(f32::NAN).max_w(f32::NEG_INFINITY);
+        let theme = Theme::from_look(morf_theme::Look::StudioDark);
+        let ((min_sz, pref_sz), _, _) = run_layout(
+            &mut slots,
+            &mut scratch,
+            &root,
+            Size::new(100.0, 100.0),
+            None,
+            &theme,
+            &FastMap::default(),
+            &FastMap::default(),
+        );
+        assert!(min_sz.w.is_finite() && pref_sz.w.is_finite());
     }
 
     /// Everything a layout reads, so one can be changed at a time.
@@ -2358,7 +2634,7 @@ mod tests {
         }
     }
 
-    fn tree(r: &mut Rng, depth: u32, ids: &mut u32) -> El {
+    fn rand_tree(r: &mut Rng, depth: u32, ids: &mut u32) -> El {
         let leaf = depth == 0 || r.below(3) == 0;
         let mut el = if leaf {
             match r.below(3) {
@@ -2368,7 +2644,7 @@ mod tests {
             }
         } else {
             let kids: Vec<El> = (0..1 + r.below(4))
-                .map(|_| tree(r, depth - 1, ids))
+                .map(|_| rand_tree(r, depth - 1, ids))
                 .collect();
             match r.below(5) {
                 0 => crate::dsl::row(kids),
@@ -2402,17 +2678,17 @@ mod tests {
         el
     }
 
-    fn count(el: &El) -> u64 {
-        1 + el.children.iter().map(count).sum::<u64>()
+    fn count_els(el: &El) -> u64 {
+        1 + el.children.iter().map(count_els).sum::<u64>()
     }
-    /// The element at pre-order index `n`.
-    fn nth<'a>(el: &'a mut El, n: &mut u64) -> Option<&'a mut El> {
+
+    fn nth_el<'a>(el: &'a mut El, n: &mut u64) -> Option<&'a mut El> {
         if *n == 0 {
             return Some(el);
         }
         *n -= 1;
         for c in &mut el.children {
-            if let Some(found) = nth(c, n) {
+            if let Some(found) = nth_el(c, n) {
                 return Some(found);
             }
         }
@@ -2420,9 +2696,9 @@ mod tests {
     }
 
     /// Changes exactly one layout input of `x`; every arm makes a value differ from what it was.
-    fn mutate(x: &mut Inputs, r: &mut Rng, which: u64) {
-        let mut n = r.below(count(&x.root));
-        let el = nth(&mut x.root, &mut n).expect("index below the count");
+    fn mutate_input(x: &mut Inputs, r: &mut Rng, which: u64) {
+        let mut n = r.below(count_els(&x.root));
+        let el = nth_el(&mut x.root, &mut n).expect("index below the count");
         let bump = |v: f32| v + 1.0;
         let bump_opt = |slot: &mut Option<f32>, def: f32| *slot = Some(slot.map_or(def, bump));
         match which {
@@ -2557,19 +2833,20 @@ mod tests {
     }
     const INPUTS: u64 = 40;
 
-    /// The layout key's contract, against a fresh layout as the oracle: an unchanged frame reuses its layout, a
-    /// reused layout equals a fresh one, and a change to any one input lays out again and equals a fresh layout.
+    /// The retained SlotTree layout contract against a fresh layout oracle:
+    /// an unchanged frame reuses 100% of its layout (`layout_computed_slots == 0`),
+    /// a reused layout equals a fresh one bit-for-bit, and a change to any one of 40
+    /// layout inputs re-lays out and matches a fresh SlotTree bit-for-bit.
     #[test]
     fn reused_layout_equals_a_fresh_layout_and_any_changed_input_lays_out_again() {
         let mut r = Rng(0x9e37_79b9_7f4a_7c15);
         for seed in 0..INPUTS * 12 {
             let mut ids = 0;
-            let body = tree(&mut r, 4, &mut ids);
-            // A pinned overlay (anchor rects are an input) and a scrolled column (scroll offsets are one).
+            let body = rand_tree(&mut r, 4, &mut ids);
             let mut pinned = block(20.0, 10.0);
             pinned.overlay = true;
             pinned.rare_mut().pin_to = Some(morf_layout::Pin::to("n1"));
-            let mut scroller = crate::dsl::col((0..6).map(|_| block(30.0, 12.0)));
+            let mut scroller = col((0..6).map(|_| block(30.0, 12.0)));
             (scroller.scroll, scroller.height, scroller.id) =
                 (true, Len::Px(30.0), Some("sc".into()));
             let mut rects = FastMap::default();
@@ -2590,135 +2867,306 @@ mod tests {
                 scroll: FastMap::default(),
                 rects,
             };
-            let mut kept = LayoutCache::default();
-            let first = layout(&mut kept, &x);
-            assert!(!kept.reused, "seed {seed}: the first frame lays out");
+
+            let mut kept_slots = SlotTree::default();
+            let mut kept_scratch = LayoutScratch::default();
+            let (sz0, dump0, _) = run_layout(
+                &mut kept_slots,
+                &mut kept_scratch,
+                &x.root,
+                x.viewport,
+                x.font.as_ref(),
+                &x.theme,
+                &x.scroll,
+                &x.rects,
+            );
+            assert!(
+                kept_slots.stats().layout_computed_slots > 0,
+                "seed {seed}: the first frame lays out"
+            );
+
+            let (sz_reused, dump_reused, geom_reused) = run_layout(
+                &mut kept_slots,
+                &mut kept_scratch,
+                &x.root,
+                x.viewport,
+                x.font.as_ref(),
+                &x.theme,
+                &x.scroll,
+                &x.rects,
+            );
             assert_eq!(
-                layout(&mut kept, &x.clone()),
-                first,
+                (sz_reused, dump_reused),
+                (sz0, dump0),
                 "seed {seed}: a reused layout differs"
             );
-            assert!(
-                kept.reused,
+            assert_eq!(
+                kept_slots.stats().layout_computed_slots,
+                0,
                 "seed {seed}: an unchanged frame reuses its layout"
             );
-            let (which, mut y) = (seed % INPUTS, x.clone());
-            mutate(&mut y, &mut r, which);
-            let got = layout(&mut kept, &y);
             assert!(
-                !kept.reused,
+                !geom_reused,
+                "seed {seed}: unchanged frame must not bump geom_changed"
+            );
+
+            let (which, mut y) = (seed % INPUTS, x.clone());
+            mutate_input(&mut y, &mut r, which);
+            let (got_sz, got_dump, _) = run_layout(
+                &mut kept_slots,
+                &mut kept_scratch,
+                &y.root,
+                y.viewport,
+                y.font.as_ref(),
+                &y.theme,
+                &y.scroll,
+                &y.rects,
+            );
+            assert!(
+                kept_slots.stats().layout_computed_slots > 0,
                 "seed {seed}: input {which} changed, but the layout was reused"
             );
+            let mut fresh_slots = SlotTree::default();
+            let mut fresh_scratch = LayoutScratch::default();
+            let (fresh_sz, fresh_dump, _) = run_layout(
+                &mut fresh_slots,
+                &mut fresh_scratch,
+                &y.root,
+                y.viewport,
+                y.font.as_ref(),
+                &y.theme,
+                &y.scroll,
+                &y.rects,
+            );
             assert_eq!(
-                got,
-                layout(&mut LayoutCache::default(), &y),
-                "seed {seed}: input {which}"
+                (got_sz, got_dump),
+                (fresh_sz, fresh_dump),
+                "seed {seed}: input {which} diverged from fresh layout"
             );
         }
     }
 
-    fn layout(cache: &mut LayoutCache, x: &Inputs) -> ((Size, Size), String) {
-        let memos = MemoStore::default();
-        let sizes = layout_root(
-            cache,
-            &x.root,
-            &memos,
-            x.viewport,
-            x.font.as_ref(),
-            &x.theme,
-            &x.scroll,
-            &x.rects,
-        );
-        (sizes, format!("{:?}", cache.nodes))
+    /// Regression test: mutating a descendant's `pad`, `gap`, or `Grid` floor inside a fixed-Px
+    /// container must invalidate the relayout boundary so the enclosing column recalculates its
+    /// shrink/content_floor_h accurately (both when growing and shrinking back).
+    #[test]
+    fn relayout_boundary_propagates_when_child_pad_or_gap_changes_floor() {
+        let theme = Theme::from_look(morf_theme::Look::StudioDark);
+        let vp = Size::new(200.0, 100.0);
+
+        let build_pad = |p: f32| {
+            col([
+                col([block(10.0, 10.0).pad(p)]).w(200.0).h(80.0),
+                block(200.0, 80.0),
+            ])
+            .w(200.0)
+            .h(100.0)
+        };
+        let mut inc_slots = SlotTree::default();
+        let mut inc_scratch = LayoutScratch::default();
+        for p in [0.0f32, 35.0, 0.0] {
+            let root = build_pad(p);
+            let (sz, dump, _) = run_layout(
+                &mut inc_slots,
+                &mut inc_scratch,
+                &root,
+                vp,
+                None,
+                &theme,
+                &FastMap::default(),
+                &FastMap::default(),
+            );
+            let mut fresh_slots = SlotTree::default();
+            let mut fresh_scratch = LayoutScratch::default();
+            let (fsz, fdump, _) = run_layout(
+                &mut fresh_slots,
+                &mut fresh_scratch,
+                &root,
+                vp,
+                None,
+                &theme,
+                &FastMap::default(),
+                &FastMap::default(),
+            );
+            assert_eq!(
+                (sz, dump),
+                (fsz, fdump),
+                "pad={p} diverged from fresh layout"
+            );
+        }
+
+        // Also test child `gap` inside a fixed-Px container and `Grid` column gap floor.
+        let build_gap = |g: f32| {
+            col([
+                col([col([block(10.0, 10.0), block(10.0, 10.0)]).gap(g)])
+                    .w(200.0)
+                    .h(80.0),
+                block(200.0, 80.0),
+            ])
+            .w(200.0)
+            .h(100.0)
+        };
+        let mut gap_slots = SlotTree::default();
+        let mut gap_scratch = LayoutScratch::default();
+        for g in [0.0f32, 60.0, 0.0] {
+            let root = build_gap(g);
+            let (sz, dump, _) = run_layout(
+                &mut gap_slots,
+                &mut gap_scratch,
+                &root,
+                vp,
+                None,
+                &theme,
+                &FastMap::default(),
+                &FastMap::default(),
+            );
+            let mut fresh_slots = SlotTree::default();
+            let mut fresh_scratch = LayoutScratch::default();
+            let (fsz, fdump, _) = run_layout(
+                &mut fresh_slots,
+                &mut fresh_scratch,
+                &root,
+                vp,
+                None,
+                &theme,
+                &FastMap::default(),
+                &FastMap::default(),
+            );
+            assert_eq!(
+                (sz, dump),
+                (fsz, fdump),
+                "gap={g} diverged from fresh layout"
+            );
+        }
     }
 
     #[test]
-    fn incremental_subtree_cache_reuses_95pct_on_1000_node_tree_with_0_ulp_parity() {
+    fn incremental_slot_tree_reuses_95pct_on_1000_node_tree_with_0_ulp_parity() {
         let theme = Theme::from_look(morf_theme::Look::StudioDark);
-        let (memos, scroll, rects) = (MemoStore::default(), FastMap::default(), FastMap::default());
         let vp = Size::new(1200.0, 800.0);
-        let build = |meter_h: f32, label: &str| {
-            // 21 unchanged panels × 49 nodes each = 1,029+ nodes, plus a fixed-size meter box & fixed-width label.
-            let panels: Vec<El> = (0..21)
-                .map(|p| {
-                    let rows: Vec<El> = (0..12)
-                        .map(|r| {
-                            crate::dsl::row([
-                                block(24.0, 12.0),
-                                crate::dsl::text(format!("P{p:02}R{r:02}")),
-                                block(30.0, 12.0),
-                            ])
-                            .gap(2.0)
-                        })
-                        .collect();
-                    crate::dsl::col(rows).gap(2.0).pad(4.0)
-                })
-                .collect();
-            let meter_box = crate::dsl::col([block(20.0, meter_h)]).size(24.0, 100.0);
-            let readout = crate::dsl::row([crate::dsl::text(label)]).size(80.0, 20.0);
-            crate::dsl::row([crate::dsl::grid(4, panels), meter_box, readout])
-                .gap(6.0)
-                .pad(6.0)
-                .size(1200.0, 800.0)
+        let build = |mutated_panel: usize, mutated_item: usize, h_override: f32, readout: &str| {
+            let panels = (0..50usize).map(|p| {
+                let items = (0..20usize).map(move |i| {
+                    if p == 0 && i == 0 {
+                        crate::dsl::text(readout)
+                            .w(80.0)
+                            .h(16.0)
+                            .id(format!("p{p}_i{i}"))
+                    } else {
+                        let h = if p == mutated_panel && i == mutated_item {
+                            h_override
+                        } else {
+                            16.0
+                        };
+                        block(80.0, h).id(format!("p{p}_i{i}"))
+                    }
+                });
+                col(items)
+                    .gap(2.0)
+                    .pad(4.0)
+                    .w(100.0)
+                    .h(200.0)
+                    .scroll()
+                    .id(format!("panel_{p}"))
+            });
+            row(panels).gap(4.0).w(1200.0).h(800.0)
         };
 
-        let mut inc = LayoutCache::default();
-        let tree0 = build(20.0, "12.0 dB");
-        let sz0 = layout_root(&mut inc, &tree0, &memos, vp, None, &theme, &scroll, &rects);
-        assert!(
-            inc.nodes.len() >= 1000,
-            "expected >= 1000 nodes, got {}",
-            inc.nodes.len()
-        );
-        assert!(inc.geometry_changed);
-
-        // Mutate ONLY meter_h inside fixed-size meter_box: >= 95% of nodes must copy from prev_nodes & match fresh oracle bit-for-bit.
-        let tree1 = build(65.0, "12.0 dB");
-        let sz1 = layout_root(&mut inc, &tree1, &memos, vp, None, &theme, &scroll, &rects);
-        let mut fresh1 = LayoutCache::default();
-        let fsz1 = layout_root(
-            &mut fresh1,
-            &tree1,
-            &memos,
+        let mut inc_slots = SlotTree::default();
+        let mut inc_scratch = LayoutScratch::default();
+        let root0 = build(0, 0, 16.0, "12.0 dB");
+        let (sz0, dump0, geom0) = run_layout(
+            &mut inc_slots,
+            &mut inc_scratch,
+            &root0,
             vp,
             None,
             &theme,
-            &scroll,
-            &rects,
+            &FastMap::default(),
+            &FastMap::default(),
+        );
+        assert!(geom0, "initial layout must report geometry changed");
+        let mut fresh_slots = SlotTree::default();
+        let mut fresh_scratch = LayoutScratch::default();
+        let (fsz0, fdump0, _) = run_layout(
+            &mut fresh_slots,
+            &mut fresh_scratch,
+            &root0,
+            vp,
+            None,
+            &theme,
+            &FastMap::default(),
+            &FastMap::default(),
+        );
+        assert_eq!(sz0, fsz0);
+        assert_eq!(dump0, fdump0);
+
+        // Mutate ONE item inside fixed-size scroll panel 25 (relayout boundary!).
+        let root1 = build(25, 10, 42.0, "12.0 dB");
+        let (sz1, dump1, _) = run_layout(
+            &mut inc_slots,
+            &mut inc_scratch,
+            &root1,
+            vp,
+            None,
+            &theme,
+            &FastMap::default(),
+            &FastMap::default(),
+        );
+        let stats = inc_slots.stats();
+        assert!(
+            stats.relayout_boundaries_hit >= 1,
+            "panel 25 scroll container must act as relayout boundary, stats={stats:?}"
+        );
+        assert!(
+            stats.layout_computed_slots <= 25,
+            "expected <= 25 laid-out slots on 1051-node tree, got {}",
+            stats.layout_computed_slots
+        );
+
+        let mut fresh1 = SlotTree::default();
+        let mut fresh_s1 = LayoutScratch::default();
+        let (fsz1, fdump1, _) = run_layout(
+            &mut fresh1,
+            &mut fresh_s1,
+            &root1,
+            vp,
+            None,
+            &theme,
+            &FastMap::default(),
+            &FastMap::default(),
         );
         assert_eq!(sz1, fsz1);
-        assert_eq!(
-            format!("{:?}", inc.nodes),
-            format!("{:?}", fresh1.nodes),
-            "incremental layout must match fresh oracle bit-for-bit"
-        );
-        let ratio = inc.subtree_reused_nodes as f32 / inc.nodes.len() as f32;
-        assert!(
-            ratio >= 0.95,
-            "expected >= 95% subtree reuse on 1000-node tree, got {:.1}% ({}/{})",
-            ratio * 100.0,
-            inc.subtree_reused_nodes,
-            inc.nodes.len()
-        );
+        assert_eq!(dump1, fdump1, "0-ULP parity failed on 1000-node tree");
 
-        // Mutate ONLY same-width text inside fixed-width readout (identical rects everywhere) -> geometry_changed == false (no layout_gen bump!).
-        let tree2 = build(65.0, "12.4 dB");
-        let sz2 = layout_root(&mut inc, &tree2, &memos, vp, None, &theme, &scroll, &rects);
-        let mut fresh2 = LayoutCache::default();
-        let fsz2 = layout_root(
-            &mut fresh2,
-            &tree2,
-            &memos,
+        // Mutate ONLY equal-width text inside fixed-width readout -> geom_changed == false (no layout_gen bump!).
+        let root2 = build(25, 10, 42.0, "12.4 dB");
+        let (sz2, dump2, geom2) = run_layout(
+            &mut inc_slots,
+            &mut inc_scratch,
+            &root2,
             vp,
             None,
             &theme,
-            &scroll,
-            &rects,
+            &FastMap::default(),
+            &FastMap::default(),
         );
-        assert_eq!((sz0.0, sz2), (sz0.0, fsz2));
-        assert_eq!(format!("{:?}", inc.nodes), format!("{:?}", fresh2.nodes));
+        let mut fresh2 = SlotTree::default();
+        let mut fresh_s2 = LayoutScratch::default();
+        let (fsz2, fdump2, _) = run_layout(
+            &mut fresh2,
+            &mut fresh_s2,
+            &root2,
+            vp,
+            None,
+            &theme,
+            &FastMap::default(),
+            &FastMap::default(),
+        );
+        assert_eq!(sz2, fsz2);
+        assert_eq!(dump2, fdump2);
         assert!(
-            !inc.geometry_changed,
+            !geom2,
             "equal-width text change must not mark geometry_changed / bump layout_gen"
         );
     }

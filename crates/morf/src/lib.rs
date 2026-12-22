@@ -17,6 +17,7 @@ pub use morf_widgets as widgets;
 pub mod compute;
 pub mod dsl;
 pub mod effect;
+pub mod geometry_lane;
 pub mod grip;
 pub mod host;
 pub mod image;
@@ -24,6 +25,7 @@ pub mod layout_el;
 pub mod renderer;
 pub mod runtime;
 pub mod shader;
+pub mod slot_tree;
 pub mod symbols;
 pub mod ux;
 pub mod viewport;
@@ -31,11 +33,12 @@ pub mod viewport;
 pub use dsl::{
     A11y, BorderRamp, El, Fit, Font, GridTrack, Id, Image, ImageFilter, ImageFormat, ImageStyle,
     IntoOutline, MemoToken, Outline, ScrollAxis, TextAlign, TextStr, ValueToneMap, draw_font,
-    plane_context, presets, text_fmt, text_str,
+    geometry_lane, plane_context, presets, text_fmt, text_str,
 };
 pub use effect::{
     BlendMode, ColorMatrix, Effect, EffectChain, EffectFn, EffectOp, EffectShaderDesc, ShaderEffect,
 };
+pub use geometry_lane::{LaneDrawFn, LaneId, LaneValue};
 pub use grip::{
     WINDOW_RESIZE_EDGE_THICKNESS, WINDOW_RESIZE_GRIP_SIZE, window_resize_grip,
     window_resize_grip_with_edges,
@@ -55,6 +58,7 @@ pub use shader::{
     ParamField, ShaderCpuOverride, ShaderData, ShaderDesc, ShaderFill, ShaderInput, ShaderParams,
     ShaderResources, shader_params_match,
 };
+pub use slot_tree::{DirtyFlags, SlotId, SlotKey, SlotStats};
 pub use viewport::{HostBounds, ResizePolicy, ResolvedViewport, ViewportState};
 
 /// Ergonomic MORF prelude (`use morf::prelude::*;` or `use mui::prelude::*;`).
@@ -66,10 +70,11 @@ pub mod prelude {
         IntoPin, Justify, L, Len, M, MemoToken, Outline, Padding, Pin, PinAlign, PinEdge, PxVal,
         Radius, Role, S, ScrollAxis, SpacingToken, Style, TextAlign, TextStr, XL, XS, Xl, Xs, bar,
         block, body, canvas, canvas_keyed, canvas_sized, canvas_unit, caption, clamp_len, col, cq,
-        divider_hairline, fits, grid, icon, icon_glyph, icon_morph, icon_svg, image, pct, row,
-        spacer, stack, text, text_fmt, text_str, title,
+        divider_hairline, fits, geometry_lane, grid, icon, icon_glyph, icon_morph, icon_svg, image,
+        pct, row, spacer, stack, text, text_fmt, text_str, title,
     };
     pub use crate::effect::{BlendMode, ColorMatrix, Effect, EffectChain, ShaderEffect};
+    pub use crate::geometry_lane::{LaneDrawFn, LaneId, LaneValue};
     pub use crate::grip::{
         WINDOW_RESIZE_EDGE_THICKNESS, WINDOW_RESIZE_GRIP_SIZE, window_resize_grip,
         window_resize_grip_with_edges,
@@ -82,6 +87,7 @@ pub mod prelude {
         PointerInput, TipPolicy, Ui, Vec2, dialog, popover,
     };
     pub use crate::shader::{ShaderData, ShaderResources};
+    pub use crate::slot_tree::{DirtyFlags, SlotId, SlotKey, SlotStats};
     pub use crate::symbols as sym;
     pub use crate::ux::{
         AudioValueParser, DEFAULT_TOOLTIP_DELAY_SECS, TooltipController, WARM_WINDOW_SECS,

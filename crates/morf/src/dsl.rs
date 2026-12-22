@@ -1218,6 +1218,7 @@ pub enum ElKind {
     Image(Image),
     Canvas(CanvasContent),
     Memo(u64, u64),
+    GeometryLane(crate::geometry_lane::LaneId),
 }
 
 /// Which axis (or axes) a scroll container scrolls along.
@@ -1356,6 +1357,7 @@ impl El {
                 | ElKind::Grid(_)
                 | ElKind::Fits
                 | ElKind::Canvas(_)
+                | ElKind::GeometryLane(_)
         )
     }
 
@@ -1932,9 +1934,6 @@ pub(crate) struct MemoSlot {
     pub(crate) rev: u64,
     pub(crate) dirty: bool,
     pub(crate) meta_valid: bool,
-    pub(crate) layout_key: u64,
-    pub(crate) dynamic_layout: bool,
-    pub(crate) emit_dyn_layout: bool,
     pub(crate) has_scroll_key: bool,
     pub(crate) outer_key: Option<u64>,
     pub(crate) outer_base: Option<Box<El>>,
@@ -1949,9 +1948,6 @@ impl MemoSlot {
             rev: next_memo_rev(),
             dirty: true,
             meta_valid,
-            layout_key: 0,
-            dynamic_layout: false,
-            emit_dyn_layout: false,
             has_scroll_key: false,
             outer_key: None,
             outer_base: None,
@@ -2242,6 +2238,15 @@ pub fn canvas(draws: Vec<Draw>) -> El {
 #[inline]
 pub fn canvas_unit(draws: Vec<Draw>) -> El {
     El::new(ElKind::Canvas(CanvasContent::Unit(draws)))
+}
+/// Builds a zero-rebuild typed Geometry Lane placeholder bound to `id`.
+///
+/// Updates pushed via [`crate::Ui::set_lane`] or [`crate::host::Driver::set_lane`] patch this
+/// lane's emitted [`crate::PaintCmd::Draws`] directly in place without rebuilding the `El` tree
+/// or re-running layout.
+#[inline]
+pub fn geometry_lane(id: impl Into<crate::geometry_lane::LaneId>) -> El {
+    El::new(ElKind::GeometryLane(id.into()))
 }
 #[inline]
 pub fn canvas_sized(f: impl Fn(Rect) -> Vec<Draw> + Send + Sync + 'static) -> El {

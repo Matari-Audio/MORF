@@ -14,11 +14,15 @@ use crate::dsl::{
     CanvasContent, CanvasKey, Cursor, El, ElKind, FastMap, Fill, Font, Id, IntoEl, Len, Radius,
     Role, SpacingToken, TextAlign, block, body, col, f32_bits, measure_text_with_face, stack,
 };
+use crate::geometry_lane::{LaneBinding, LaneId, LaneStore, LaneValue};
 use crate::layout_el::{
-    LayoutCache, LayoutNode, hash_layout_subtree, layout_root, memo_meta, text_size_for,
+    LayoutScratch, env_text_key, layout_slots, memo_has_scroll_key, text_size_for,
 };
 use crate::renderer::{
     GroupSpan, PaintCmd, ResolvedScene, hash_group_span, intersect_core, to_core,
+};
+use crate::slot_tree::{
+    DirtyFlags, EmitBuffers, EmitShift, MemoKeyedSpan, ReconcileEnv, SlotId, SlotStats, SlotTree,
 };
 use crate::ux::{DEFAULT_TOOLTIP_DELAY_SECS, TooltipController};
 
@@ -93,7 +97,7 @@ pub struct Frame<'a> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct ScrollBounds {
+pub(crate) struct ScrollBounds {
     content_w: f32,
     content_h: f32,
     inner_w: f32,
@@ -144,7 +148,7 @@ struct ActiveScrollbar {
 }
 
 #[derive(Debug, Clone)]
-struct HitEntry {
+pub(crate) struct HitEntry {
     id: Id,
     rect: Rect,
     path: Option<std::sync::Arc<morf_geometry::vector::Path>>,
@@ -218,7 +222,9 @@ pub struct Ui {
     colors: ColorTokens,
     /// The plane and accent the element being emitted sits on.
     plane_ctx: PlaneContext,
-    layout_cache: LayoutCache,
+    slots: SlotTree,
+    layout_scratch: LayoutScratch,
+    lanes: LaneStore,
     rects: FastMap<Id, Rect>,
     surface_flags: FastMap<Id, u8>,
     disabled_ids: Vec<Id>,
@@ -226,6 +232,8 @@ pub struct Ui {
     overlay_rects: Vec<Rect>,
     scratch_overlay_cmds: Vec<PaintCmd>,
     scratch_overlay_hits: Vec<HitEntry>,
+    scratch_overlay_lanes: Vec<LaneBinding>,
+    scratch_overlay_keyed: Vec<MemoKeyedSpan>,
     scroll_offsets: FastMap<Id, Vec2>,
     scroll_bounds: FastMap<Id, ScrollBounds>,
     scroll_keys: FastMap<Id, u64>,
@@ -253,12 +261,10 @@ pub struct Ui {
     keyed: KeyedCanvases,
     sized: SizedCanvases,
     memos: MemoStore,
-    memo_rec: MemoRecStack,
     layout_gen: u64,
     theme_gen: u64,
     scroll_gen: u64,
     scroll_gens: FastMap<Id, u64>,
-    last_recover_layout_gen: u64,
     layout_passes: u64,
     retained_layout_ready: Option<RetainedLayoutReady>,
     layout_reads: std::cell::RefCell<LayoutReads>,
@@ -286,6 +292,7 @@ struct LayoutSpringState {
 #[derive(Debug, Clone, Copy)]
 struct RetainedLayoutReady {
     root_ptr: usize,
+    root_slot: SlotId,
     memo_frame: u64,
     theme_gen: u64,
     scroll_gen: u64,
@@ -309,9 +316,6 @@ pub struct FrameStages {
 #[derive(Default)]
 struct KeyedCanvases {
     map: FastMap<u64, KeyedDraws>,
-    /// Where this frame's keyed canvases sit in its commands: command index, whether it is still relative to the
-    /// overlay list, and the drawing id ([`crate::KeyedSpan::drawing`]).
-    spans: Vec<(usize, bool, u64)>,
     frame: u64,
 }
 /// `drawing` names `draws` ([`crate::KeyedSpan`]): it changes only when drawn afresh.
@@ -335,35 +339,13 @@ fn draws_ink_bounds(draws: &[Draw]) -> [f32; 4] {
 }
 
 impl KeyedCanvases {
-    /// Starts a new frame's span list and periodically evicts drawings unused for [`KEYED_KEEP_FRAMES`].
+    /// Advances the frame clock and periodically evicts drawings unused for [`KEYED_KEEP_FRAMES`].
     fn begin_frame(&mut self) {
-        self.spans.clear();
         self.frame += 1;
         if self.frame.is_multiple_of(KEYED_KEEP_FRAMES) {
             let f = self.frame;
             self.map.retain(|_, e| f - e.used < KEYED_KEEP_FRAMES);
         }
-    }
-    /// Adds `by` to the spans' command indices (all of them, or only the overlay ones, which then become absolute).
-    fn shift(&mut self, by: usize, overlay_only: bool) {
-        for s in &mut self.spans {
-            if !overlay_only || s.1 {
-                (s.0, s.1) = (s.0 + by, false);
-            }
-        }
-    }
-    /// Writes the spans, as they now sit in the scene's commands, into `out`.
-    fn publish(&self, out: &mut Vec<crate::KeyedSpan>) {
-        out.clear();
-        out.extend(
-            self.spans
-                .iter()
-                .map(|&(start, _, drawing)| crate::KeyedSpan {
-                    drawing,
-                    start,
-                    len: 1,
-                }),
-        );
     }
     fn emit(
         &mut self,
@@ -372,15 +354,13 @@ impl KeyedCanvases {
         plane_ctx: PlaneContext,
         cb: &crate::dsl::SizedCanvas,
         cmds: &mut Vec<PaintCmd>,
-        overlay: bool,
-    ) -> [f32; 4] {
-        let (cache_key, start, frame) = (
+    ) -> ([f32; 4], u64) {
+        let (cache_key, frame) = (
             CanvasKey::new(key)
                 .f32(rect.w)
                 .f32(rect.h)
                 .u64(plane_ctx.key())
                 .finish(),
-            cmds.len(),
             self.frame,
         );
         let e = self.map.entry(cache_key).or_insert_with(|| {
@@ -402,12 +382,7 @@ impl KeyedCanvases {
             draws: Arc::clone(&e.draws),
             offset: [rect.x, rect.y],
         });
-        self.spans.push((start, overlay, e.drawing));
-        e.bounds
-    }
-    #[inline]
-    fn push_span(&mut self, start: usize, overlay: bool, drawing: u64) {
-        self.spans.push((start, overlay, drawing));
+        (e.bounds, e.drawing)
     }
 }
 
@@ -433,10 +408,8 @@ impl SizedCanvases {
         rect: Rect,
         plane_ctx: PlaneContext,
         cmds: &mut Vec<PaintCmd>,
-        keyed: &mut KeyedCanvases,
-        overlay: bool,
-    ) -> [f32; 4] {
-        let (ptr, rb, start) = (
+    ) -> ([f32; 4], u64) {
+        let (ptr, rb) = (
             Arc::as_ptr(&cb.0) as *const () as usize,
             [
                 f32_bits(rect.x),
@@ -444,7 +417,6 @@ impl SizedCanvases {
                 f32_bits(rect.w),
                 f32_bits(rect.h),
             ],
-            cmds.len(),
         );
         let (draws, bounds, drawing) = if let Some(e) = self.map.get(&(ptr, rb, plane_ctx))
             && e.weak.strong_count() > 0
@@ -471,31 +443,21 @@ impl SizedCanvases {
             draws,
             offset: [0.0, 0.0],
         });
-        keyed.push_span(start, overlay, drawing);
-        bounds
+        (bounds, drawing)
     }
 }
 
-/// Retained subtrees for [`Ui::memo`] and [`crate::dsl::MemoToken::memo`]: caches the built `El`, its standalone
-/// layout key, and its emitted scene span plus hit/focus/rect metadata.
+/// Retained `El`-build cache for [`Ui::memo`] and [`crate::dsl::MemoToken::memo`].
+/// Layout and display-list retention are owned uniformly by [`SlotTree`].
 pub(crate) struct MemoStore {
     ui_id: u64,
     entries: FastMap<u64, crate::dsl::MemoSlot>,
     /// Temporarily swapped in from thread-local `MEMO_SHARED` during `finish_layout_and_paint_inner`.
     shared: FastMap<(u64, u64), crate::dsl::MemoSlot>,
-    /// Emitted scene/hit caches keyed by `(uid, id)` (`uid == 0` for `Ui::memo`, `uid == ui_id` for `MemoToken::memo`).
-    emits: FastMap<(u64, u64), MemoEmit>,
-    /// Parent memos that cannot record a single base span (contain overlays or nested memos), so their child memos record/replay directly.
-    passthrough: FastMap<(u64, u64), ()>,
     /// Cold cross-`Ui` cloned elements (when a tree built with one `Ui` is cloned and framed on another `Ui`).
     cross_els: FastMap<(u64, u64), El>,
-    /// Active memo spans sitting in `last_scene.commands` in strict preorder.
-    spans: Vec<MemoSpan>,
-    /// Reusable scratch flags for preorder span claiming in [`Self::recover`].
-    claimed: Vec<bool>,
-    /// Memo `(uid, id) -> LayoutNode index` (or `usize::MAX` if referenced multiple times), populated
-    /// only on frames where `layout_gen` bumped so `recover` can validate per-memo layout hashes.
-    memo_nodes: FastMap<(u64, u64), usize>,
+    /// Memo slots marked dirty during this frame's `sync_tree`, cleared once reconciled into `SlotTree`.
+    dirty_keys: Vec<(u64, u64)>,
     frame: u64,
 }
 impl Default for MemoStore {
@@ -505,130 +467,10 @@ impl Default for MemoStore {
             ui_id: NEXT_UI_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             entries: FastMap::default(),
             shared: FastMap::default(),
-            emits: FastMap::default(),
-            passthrough: FastMap::default(),
             cross_els: FastMap::default(),
-            spans: Vec::new(),
-            claimed: Vec::new(),
-            memo_nodes: FastMap::default(),
+            dirty_keys: Vec::new(),
             frame: 1,
         }
-    }
-}
-#[derive(Clone, Copy)]
-struct MemoSpan {
-    key: (u64, u64),
-    start: usize,
-    len: usize,
-    drawing: u64,
-    parent: usize,
-    top_level: bool,
-}
-#[derive(Clone, Copy)]
-struct RelMemoSpan {
-    key: (u64, u64),
-    rel_start: usize,
-    len: usize,
-    drawing: u64,
-    rel_parent: usize,
-}
-#[derive(Default)]
-struct MemoEmit {
-    drawing: u64,
-    group_hash: u64,
-    layout_gen: u64,
-    layout_hash: u64,
-    theme_gen: u64,
-    plane_ctx: PlaneContext,
-    scroll_gens: Vec<(Id, u64)>,
-    own_rect: [u32; 4],
-    parent: Option<Id>,
-    parent_disabled: bool,
-    clip_rect: Option<[u32; 4]>,
-    node_count: usize,
-    cmds: Vec<PaintCmd>,
-    ready: bool,
-    rects: Vec<(Id, Rect)>,
-    disabled_ids: Vec<Id>,
-    ancestry: Vec<(Id, Id)>,
-    focus_order: Vec<Id>,
-    text_input_ids: Vec<(Id, bool)>,
-    scroll_bounds: Vec<(Id, ScrollBounds)>,
-    hits: Vec<HitEntry>,
-    ink: Ink,
-    child_spans: Vec<RelMemoSpan>,
-    nested_revs: Vec<((u64, u64), u64)>,
-}
-#[derive(Default)]
-struct MemoRecFrame {
-    has_live_time_shader: bool,
-    has_overlay: bool,
-    span_idx: usize,
-    scroll_ids: Vec<Id>,
-    rects: Vec<(Id, Rect)>,
-    disabled_ids: Vec<Id>,
-    ancestry: Vec<(Id, Id)>,
-    scroll_bounds: Vec<(Id, ScrollBounds)>,
-    nested_revs: Vec<((u64, u64), u64)>,
-}
-#[derive(Default)]
-struct MemoRecStack {
-    frames: Vec<MemoRecFrame>,
-    depth: usize,
-}
-impl MemoRecStack {
-    #[inline]
-    fn is_active(&self) -> bool {
-        self.depth > 0
-    }
-    #[inline]
-    fn current_span(&self) -> usize {
-        if self.depth > 0 {
-            self.frames[self.depth - 1].span_idx
-        } else {
-            usize::MAX
-        }
-    }
-    fn push(&mut self, span_idx: usize) {
-        if self.depth == self.frames.len() {
-            self.frames.push(MemoRecFrame::default());
-        }
-        let f = &mut self.frames[self.depth];
-        (f.has_live_time_shader, f.has_overlay, f.span_idx) = (false, false, span_idx);
-        f.scroll_ids.clear();
-        f.rects.clear();
-        f.disabled_ids.clear();
-        f.ancestry.clear();
-        f.scroll_bounds.clear();
-        f.nested_revs.clear();
-        self.depth += 1;
-    }
-    #[inline]
-    fn top_mut(&mut self) -> &mut MemoRecFrame {
-        &mut self.frames[self.depth - 1]
-    }
-    fn pop(&mut self) -> usize {
-        self.depth -= 1;
-        self.depth
-    }
-    fn merge_up(&mut self, popped: usize) {
-        if popped == 0 {
-            return;
-        }
-        let (lo, hi) = self.frames.split_at_mut(popped);
-        let (p, c) = (&mut lo[popped - 1], &hi[0]);
-        p.has_live_time_shader |= c.has_live_time_shader;
-        p.has_overlay |= c.has_overlay;
-        for &sid in &c.scroll_ids {
-            if !p.scroll_ids.contains(&sid) {
-                p.scroll_ids.push(sid);
-            }
-        }
-        p.rects.extend_from_slice(&c.rects);
-        p.disabled_ids.extend_from_slice(&c.disabled_ids);
-        p.ancestry.extend_from_slice(&c.ancestry);
-        p.scroll_bounds.extend_from_slice(&c.scroll_bounds);
-        p.nested_revs.extend_from_slice(&c.nested_revs);
     }
 }
 #[derive(Default)]
@@ -639,17 +481,17 @@ struct LayoutReads {
 }
 
 #[inline]
-fn rect_bits(r: Option<Rect>) -> Option<[u32; 4]> {
+pub(crate) fn rect_bits(r: Option<Rect>) -> Option<[u32; 4]> {
     r.map(|r| [f32_bits(r.x), f32_bits(r.y), f32_bits(r.w), f32_bits(r.h)])
 }
 
 impl MemoStore {
     #[inline]
-    fn owns(&self, uid: u64) -> bool {
+    pub(crate) fn owns(&self, uid: u64) -> bool {
         uid == 0 || uid == self.ui_id
     }
     #[inline]
-    fn slot(&self, uid: u64, id: u64) -> Option<&crate::dsl::MemoSlot> {
+    pub(crate) fn slot(&self, uid: u64, id: u64) -> Option<&crate::dsl::MemoSlot> {
         if uid == 0 {
             self.entries.get(&id)
         } else {
@@ -695,46 +537,33 @@ impl MemoStore {
         }
         el
     }
-    #[inline]
-    pub(crate) fn layout_info(&self, uid: u64, id: u64) -> Option<(u64, bool, &El)> {
-        if self.owns(uid) {
-            self.slot(uid, id)
-                .map(|m| (m.layout_key, m.dynamic_layout, &m.el))
-        } else {
-            self.cross_els
-                .get(&(uid, id))
-                .or_else(|| self.shared.get(&(uid, id)).map(|m| &m.el))
-                .map(|e| (0, true, e))
-        }
-    }
-    /// Prepares shared memos (computing `memo_meta` on misses), synchronizes chained outer modifiers,
-    /// and touches nested memos inside hit passthrough parents so `recover` marks their spans ready.
+
+    /// Synchronizes chained outer modifiers on memo wrappers and records dirty slots for reconciliation.
     fn sync_tree(&mut self, el: &El) {
+        self.dirty_keys.clear();
         self.sync_tree_inner(el, false);
     }
     fn sync_tree_inner(&mut self, el: &El, parent_hit: bool) {
         if let ElKind::Memo(uid, id) = el.kind {
             if self.owns(uid) {
                 let (cur, key) = (self.frame, (uid, id));
-                let is_pass = self.passthrough.contains_key(&key) || !self.emits.contains_key(&key);
-                let (recurse, child_hit, check_dyn) =
-                    self.slot_mut(uid, id).map_or((false, false, false), |m| {
-                        if parent_hit && m.built_frame < cur {
-                            (m.built_frame, m.dirty) = (cur, false);
-                        }
-                        let changed = sync_slot_outer(m, el);
-                        (m.dirty || is_pass, !m.dirty, changed || m.dirty)
-                    });
-                if recurse && let Some(mut m) = self.take_slot(uid, id) {
+                let (is_dirty, child_hit) = self.slot_mut(uid, id).map_or((false, false), |m| {
+                    if parent_hit && m.built_frame < cur {
+                        (m.built_frame, m.dirty) = (cur, false);
+                    }
+                    sync_slot_outer(m, el);
+                    (m.dirty, !m.dirty)
+                });
+                if is_dirty {
+                    self.dirty_keys.push(key);
+                }
+                if is_dirty && let Some(m) = self.take_slot(uid, id) {
                     if matches!(m.el.kind, ElKind::Memo(_, _)) {
                         self.sync_tree_inner(&m.el, child_hit);
                     } else {
                         for c in &m.el.children {
                             self.sync_tree_inner(c, child_hit);
                         }
-                    }
-                    if check_dyn {
-                        m.emit_dyn_layout = subtree_emit_dyn_layout(&m.el, self);
                     }
                     self.put_slot(uid, id, m);
                 }
@@ -754,126 +583,17 @@ impl MemoStore {
             self.sync_tree_inner(c, parent_hit);
         }
     }
-    /// Records every memo's laid-out `LayoutNode` index for scoped per-memo layout validation.
-    fn index_memo_nodes(&mut self, root: &El, nodes: &[LayoutNode]) {
-        fn walk(
-            el: &El,
-            idx: usize,
-            store: &MemoStore,
-            nodes: &[LayoutNode],
-            out: &mut FastMap<(u64, u64), usize>,
-        ) {
-            if let ElKind::Memo(uid, id) = el.kind {
-                if store.owns(uid) {
-                    out.entry((uid, id))
-                        .and_modify(|slot| *slot = usize::MAX)
-                        .or_insert(idx);
-                }
-                let inner = store.resolve(el);
-                if !std::ptr::eq(inner, el) {
-                    walk(inner, idx, store, nodes, out);
-                }
-                return;
-            }
-            let Some(n) = nodes.get(idx) else {
-                return;
-            };
-            let first = n.first_child as usize;
-            for (i, c) in el.children.iter().enumerate() {
-                walk(c, first + i, store, nodes, out);
+
+    /// Clears `dirty` on memos reconciled into [`SlotTree`] this frame.
+    fn clear_dirty_flags(&mut self) {
+        let keys = std::mem::take(&mut self.dirty_keys);
+        for (uid, id) in keys {
+            if let Some(m) = self.slot_mut(uid, id) {
+                m.dirty = false;
             }
         }
-        let mut map = std::mem::take(&mut self.memo_nodes);
-        map.clear();
-        walk(root, 0, self, nodes, &mut map);
-        self.memo_nodes = map;
     }
-    /// Moves last frame's valid memo spans out of `cmds` for zero-copy replay (preorder: outer claims whole slice,
-    /// dirty outer lets clean nested child spans claim their sub-slices independently).
-    fn recover(
-        &mut self,
-        cmds: &mut [PaintCmd],
-        nodes: &[LayoutNode],
-        layout_gen: u64,
-        theme_gen: u64,
-        scroll_gens: &FastMap<Id, u64>,
-    ) {
-        let cur = self.frame;
-        self.claimed.clear();
-        self.claimed.resize(self.spans.len(), false);
-        for i in 0..self.spans.len() {
-            let s = self.spans[i];
-            if s.parent != usize::MAX && self.claimed[s.parent] {
-                self.claimed[i] = true;
-                continue;
-            }
-            if s.key == (0, 0) && s.len == 0 {
-                continue;
-            }
-            let Some(src) = cmds.get_mut(s.start..s.start + s.len) else {
-                continue;
-            };
-            let Some(m) = self.slot(s.key.0, s.key.1) else {
-                continue;
-            };
-            let (bf, dirty, dyn_layout) = (m.built_frame, m.dirty, m.emit_dyn_layout);
-            let revs_ok = self.emits.get(&s.key).is_some_and(|e| {
-                e.nested_revs.iter().all(|&(ck, rev)| {
-                    self.slot(ck.0, ck.1)
-                        .is_some_and(|cm| cm.rev == rev && !cm.dirty)
-                })
-            });
-            let nidx_opt = self.memo_nodes.get(&s.key).copied();
-            let Some(e) = self.emits.get_mut(&s.key) else {
-                continue;
-            };
-            e.cmds.clear();
-            let layout_ok = if !dyn_layout || e.layout_gen == layout_gen {
-                true
-            } else if let Some(nidx) = nidx_opt
-                && nidx != usize::MAX
-            {
-                hash_layout_subtree(nodes, nidx) == e.layout_hash
-            } else {
-                false
-            };
-            let scroll_ok = e
-                .scroll_gens
-                .iter()
-                .all(|&(sid, g)| scroll_gens.get(&sid).copied().unwrap_or(0) == g);
-            e.ready = bf == cur
-                && !dirty
-                && revs_ok
-                && layout_ok
-                && e.theme_gen == theme_gen
-                && scroll_ok;
-            if e.ready {
-                e.cmds.extend(
-                    src.iter_mut()
-                        .map(|c| std::mem::replace(c, PaintCmd::PopClip)),
-                );
-                self.claimed[i] = true;
-            }
-        }
-        self.spans.clear();
-    }
-    fn shift(&mut self, by: usize) {
-        for s in &mut self.spans {
-            s.start += by;
-        }
-    }
-    fn publish(&self, out: &mut Vec<crate::KeyedSpan>) {
-        out.extend(
-            self.spans
-                .iter()
-                .filter(|s| s.top_level && s.len > 0)
-                .map(|s| crate::KeyedSpan {
-                    drawing: s.drawing,
-                    start: s.start,
-                    len: s.len,
-                }),
-        );
-    }
+
     fn touch_all(&mut self) {
         let (cur, uid) = (self.frame, self.ui_id);
         for m in self.entries.values_mut() {
@@ -885,6 +605,7 @@ impl MemoStore {
             }
         }
     }
+
     fn end_frame(&mut self) {
         self.frame += 1;
         self.cross_els.clear();
@@ -915,19 +636,15 @@ impl MemoStore {
                     }
                 }
             }
-            let (emits, passthrough) = (&mut self.emits, &mut self.passthrough);
-            let mut keep = |key: (u64, u64), m: &mut crate::dsl::MemoSlot| {
+            let keep = |m: &mut crate::dsl::MemoSlot| {
                 if f - m.built_frame < KEYED_KEEP_FRAMES {
                     return true;
                 }
-                emits.remove(&key);
-                passthrough.remove(&key);
                 crate::dsl::recycle_el(std::mem::replace(&mut m.el, El::empty()));
                 false
             };
-            self.entries.retain(|&id, m| keep((0, id), m));
-            self.shared
-                .retain(|&(u, id), m| u != uid || keep((u, id), m));
+            self.entries.retain(|_, m| keep(m));
+            self.shared.retain(|&(u, _), m| u != uid || keep(m));
         }
     }
 }
@@ -943,30 +660,7 @@ fn collect_memo_refs(el: &El, uid: u64, out: &mut Vec<(u64, u64)>) {
     }
 }
 
-fn subtree_emit_dyn_layout(el: &El, store: &MemoStore) -> bool {
-    if let ElKind::Memo(uid, id) = el.kind {
-        return if store.owns(uid) {
-            store.slot(uid, id).is_none_or(|m| m.emit_dyn_layout)
-        } else {
-            true
-        };
-    }
-    if (el.scroll && el.id.is_some())
-        || matches!(el.width, Len::Container(_))
-        || matches!(el.height, Len::Container(_))
-        || el
-            .rare
-            .as_deref()
-            .is_some_and(|r| r.pin_to.is_some() || r.layout_spring.is_some())
-    {
-        return true;
-    }
-    el.children
-        .iter()
-        .any(|c| subtree_emit_dyn_layout(c, store))
-}
-
-fn sync_slot_outer(m: &mut crate::dsl::MemoSlot, outer: &El) -> bool {
+fn sync_slot_outer(m: &mut crate::dsl::MemoSlot, outer: &El) {
     let mut changed = !m.meta_valid;
     m.meta_valid = true;
     if outer.has_overrides() {
@@ -984,17 +678,8 @@ fn sync_slot_outer(m: &mut crate::dsl::MemoSlot, outer: &El) -> bool {
         (m.outer_key, m.dirty, m.rev, changed) = (None, true, crate::dsl::next_memo_rev(), true);
     }
     if changed {
-        (m.layout_key, m.dynamic_layout, m.has_scroll_key) = memo_meta(&m.el);
-        m.emit_dyn_layout = m.dynamic_layout || subtree_has_spring(&m.el);
+        m.has_scroll_key = memo_has_scroll_key(&m.el);
     }
-    changed
-}
-
-fn subtree_has_spring(el: &El) -> bool {
-    el.rare
-        .as_deref()
-        .is_some_and(|r| r.layout_spring.is_some())
-        || el.children.iter().any(subtree_has_spring)
 }
 
 impl std::fmt::Debug for Ui {
@@ -1028,7 +713,9 @@ impl Ui {
             theme,
             colors: morf_theme::derive(&look.spec()),
             plane_ctx: PlaneContext::default(),
-            layout_cache: LayoutCache::default(),
+            slots: SlotTree::default(),
+            layout_scratch: LayoutScratch::default(),
+            lanes: LaneStore::default(),
             viewport: Size::new(960.0, 600.0),
             viewport_state: crate::ViewportState::default(),
             min_size: Size::new(0.0, 0.0),
@@ -1070,6 +757,8 @@ impl Ui {
             overlay_rects: Vec::new(),
             scratch_overlay_cmds: Vec::new(),
             scratch_overlay_hits: Vec::new(),
+            scratch_overlay_lanes: Vec::new(),
+            scratch_overlay_keyed: Vec::new(),
             scroll_offsets: FastMap::default(),
             scroll_bounds: FastMap::default(),
             scroll_keys: FastMap::default(),
@@ -1097,12 +786,10 @@ impl Ui {
             keyed: KeyedCanvases::default(),
             sized: SizedCanvases::default(),
             memos: MemoStore::default(),
-            memo_rec: MemoRecStack::default(),
             layout_gen: 0,
             theme_gen: 0,
             scroll_gen: 0,
             scroll_gens: FastMap::default(),
-            last_recover_layout_gen: 0,
             layout_passes: 0,
             retained_layout_ready: None,
             layout_reads: std::cell::RefCell::new(LayoutReads::default()),
@@ -1274,11 +961,30 @@ impl Ui {
         let ui = &mut *guard.0;
         ui.memos.touch_all();
         ui.memos.sync_tree(root);
-        let mut lc = std::mem::take(&mut ui.layout_cache);
-        ui.layout_passes += 1;
-        let (min_sz, pref_sz) = layout_root(
-            &mut lc,
+        let et_key = env_text_key(ui.default_font.as_ref(), &ui.theme);
+        ui.slots.begin_frame_stats();
+        let root_slot = {
+            let rec_env = ReconcileEnv {
+                memos: &ui.memos,
+                lanes: &ui.lanes,
+                rects: &ui.rects,
+                scroll_offsets: &ui.scroll_offsets,
+                hovered_scrollbar: ui.hovered_scrollbar,
+                active_scrollbar: ui.active_scrollbar.map(|s| (s.scroll_id, s.axis)),
+                default_font: ui.default_font.as_ref(),
+                theme: &ui.theme,
+                theme_gen: ui.theme_gen,
+                env_text_key: et_key,
+                cache_sized: true,
+            };
+            ui.slots.reconcile(root, &rec_env)
+        };
+        ui.memos.clear_dirty_flags();
+        let ((min_sz, pref_sz), geom_changed, ran_layout) = layout_slots(
+            &mut ui.slots,
+            &mut ui.layout_scratch,
             root,
+            root_slot,
             &ui.memos,
             viewport,
             ui.default_font.as_ref(),
@@ -1286,22 +992,25 @@ impl Ui {
             &ui.scroll_offsets,
             &ui.rects,
         );
-        if lc.geometry_changed {
+        if ran_layout {
+            ui.layout_passes += 1;
+        }
+        if geom_changed {
             ui.layout_gen += 1;
         }
         let mut lr = ui.layout_reads.borrow_mut();
         let LayoutReads { rects, scratch, .. } = &mut *lr;
         scratch.clear();
         scratch.resize(rects.len(), None);
-        collect_watched_rects(root, 0, &ui.memos, &lc.nodes, rects, scratch);
+        collect_watched_slot_rects(root, root_slot, &ui.memos, &ui.slots, rects, scratch);
         let same = rects
             .iter()
             .zip(scratch.iter())
             .all(|(&(_, prev), &cur)| rect_bits(prev) == rect_bits(cur));
         drop(lr);
-        ui.layout_cache = lc;
         ui.retained_layout_ready = same.then_some(RetainedLayoutReady {
             root_ptr: std::ptr::from_ref(root) as usize,
+            root_slot,
             memo_frame: ui.memos.frame,
             theme_gen: ui.theme_gen,
             scroll_gen: ui.scroll_gen,
@@ -1441,7 +1150,7 @@ impl Ui {
         let unchanged = self.default_font.as_ref().is_some_and(|cur| {
             self.default_font_primary_hash == incoming_hash
                 && cur.family == font.family
-                && cur.size_px.to_bits() == font.size_px.to_bits()
+                && f32_bits(cur.size_px) == f32_bits(font.size_px)
                 && cur.weight == font.weight
         });
         if unchanged {
@@ -1752,13 +1461,199 @@ impl Ui {
     pub(crate) fn clip_scene_to(&mut self, rect: Rect) {
         self.last_scene.commands.insert(0, PaintCmd::PushClip(rect));
         self.last_scene.commands.push(PaintCmd::PopClip);
-        self.keyed.shift(1, false);
-        self.memos.shift(1);
-        self.keyed.publish(&mut self.last_scene.keyed);
-        self.memos.publish(&mut self.last_scene.keyed);
+        self.slots.shift_root_cmds(1);
+        self.lanes.shift_all(1);
+        for k in &mut self.last_scene.keyed {
+            k.start += 1;
+        }
         for g in &mut self.last_scene.groups {
             g.start += 1;
         }
+    }
+
+    /// Returns per-frame retained [`SlotTree`] statistics (live slots, reused layout slots, spliced subtrees, relayout boundaries).
+    #[inline]
+    #[must_use]
+    pub fn slot_stats(&self) -> SlotStats {
+        self.slots.stats()
+    }
+
+    /// Returns the number of currently attached live slots in the retained [`SlotTree`].
+    #[inline]
+    #[must_use]
+    pub fn live_slots(&self) -> usize {
+        self.slots.live_slots()
+    }
+
+    /// Returns the generational [`SlotId`] currently bound to `id`, if present.
+    #[inline]
+    #[must_use]
+    pub fn slot_id_of(&self, id: impl Into<Id>) -> Option<SlotId> {
+        self.slots.slot_id_of(id.into())
+    }
+
+    /// Updates a typed Geometry Lane without marking layout or tree structure dirty.
+    ///
+    /// Call [`Self::flush_geometry_lanes`] (or let [`crate::host::Driver::advance`] run its
+    /// zero-rebuild fast path) to patch the lane's emitted draws directly in place.
+    #[inline]
+    pub fn set_lane(&mut self, id: impl Into<LaneId>, value: LaneValue) {
+        self.lanes.set(id.into(), value);
+    }
+
+    /// Convenience setter for a level-meter geometry lane.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn set_lane_meter(
+        &mut self,
+        id: impl Into<LaneId>,
+        level: f32,
+        peak: f32,
+        vertical: bool,
+        fill: Color,
+        peak_color: Color,
+        track: Color,
+        radius: f32,
+    ) {
+        self.set_lane(
+            id,
+            LaneValue::meter(level, peak, vertical, fill, peak_color, track, radius),
+        );
+    }
+
+    /// Convenience setter for a playhead cursor geometry lane.
+    #[inline]
+    pub fn set_lane_playhead(
+        &mut self,
+        id: impl Into<LaneId>,
+        norm: f32,
+        width: f32,
+        color: Color,
+        vertical: bool,
+    ) {
+        self.set_lane(id, LaneValue::playhead(norm, width, color, vertical));
+    }
+
+    /// Convenience setter for a rotary needle geometry lane.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn set_lane_needle(
+        &mut self,
+        id: impl Into<LaneId>,
+        norm: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+        thickness: f32,
+        color: Color,
+        inner_ratio: f32,
+        outer_ratio: f32,
+    ) {
+        self.set_lane(
+            id,
+            LaneValue::needle(
+                norm,
+                start_angle,
+                sweep_angle,
+                thickness,
+                color,
+                inner_ratio,
+                outer_ratio,
+            ),
+        );
+    }
+
+    /// Convenience setter for an oscilloscope trace geometry lane.
+    #[inline]
+    pub fn set_lane_scope(
+        &mut self,
+        id: impl Into<LaneId>,
+        samples: impl Into<Arc<[f32]>>,
+        thickness: f32,
+        color: Color,
+        baseline: Option<Color>,
+    ) {
+        self.set_lane(id, LaneValue::scope(samples, thickness, color, baseline));
+    }
+
+    /// Convenience setter for a drag-ghost geometry lane.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn set_lane_ghost(
+        &mut self,
+        id: impl Into<LaneId>,
+        offset: [f32; 2],
+        size: [f32; 2],
+        fill: Color,
+        stroke: Option<(Color, f32)>,
+        radius: f32,
+        visible: bool,
+    ) {
+        self.set_lane(
+            id,
+            LaneValue::ghost(offset, size, fill, stroke, radius, visible),
+        );
+    }
+
+    /// Convenience setter for arbitrary local-space vector draws in a geometry lane.
+    #[inline]
+    pub fn set_lane_draws(&mut self, id: impl Into<LaneId>, draws: impl Into<Arc<[Draw]>>) {
+        self.set_lane(id, LaneValue::draws(draws));
+    }
+
+    /// Registers `initial` if `id` is not yet set and returns a [`crate::dsl::geometry_lane`] element.
+    #[inline]
+    pub fn lane(&mut self, id: impl Into<LaneId>, initial: LaneValue) -> El {
+        let lid = id.into();
+        self.lanes.ensure_initial(lid, initial);
+        crate::dsl::geometry_lane(lid)
+    }
+
+    /// Removes a geometry lane's stored value and binding.
+    #[inline]
+    pub fn remove_lane(&mut self, id: impl Into<LaneId>) {
+        self.lanes.remove(id.into());
+    }
+
+    /// Whether any active geometry lane has an unpatched update waiting.
+    #[inline]
+    #[must_use]
+    pub fn has_dirty_lanes(&self) -> bool {
+        self.lanes.has_dirty()
+    }
+
+    /// Patches ONLY dirty active geometry lanes directly into [`Self::scene`] with zero tree rebuilds
+    /// and zero layout passes. Returns the number of patched lane bindings.
+    #[inline]
+    pub fn flush_geometry_lanes(&mut self) -> usize {
+        self.lanes.flush_into_scene(&mut self.last_scene)
+    }
+
+    /// Returns the retained laid-out [`Rect`] for geometry lane `id`, if emitted.
+    #[inline]
+    #[must_use]
+    pub fn lane_rect(&self, id: impl Into<LaneId>) -> Option<Rect> {
+        self.lanes.rect(id.into())
+    }
+
+    /// Total zero-rebuild geometry lane patches applied over this `Ui`'s lifetime.
+    #[inline]
+    #[must_use]
+    pub const fn lane_patches(&self) -> u64 {
+        self.lanes.patches_applied()
+    }
+
+    /// Advances only the UI clock (used by [`crate::host::Driver`] on zero-rebuild geometry-lane frames).
+    #[inline]
+    pub(crate) fn tick_clock_only(&mut self, dt: f64) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.clock_s += dt;
+        self.last_dt = dt as f32;
+        self.edits.clear();
+        self.clicked_ids.clear();
+        self.double_clicked_ids.clear();
+        self.triple_clicked_ids.clear();
+        self.drag_deltas_px.clear();
+        self.dismissed_dialogs.clear();
     }
 
     /// Reuses `build`'s subtree, layout key and emitted commands/hits across frames while `key` is unchanged.
@@ -1788,14 +1683,9 @@ impl Ui {
             crate::dsl::recycle_el(std::mem::replace(&mut m.el, El::empty()));
         }
         let el = build(self);
-        let (lk, dl, sk) = memo_meta(&el);
+        let sk = memo_has_scroll_key(&el);
         let mut slot = crate::dsl::MemoSlot::new(key, cur, true, el);
-        (
-            slot.layout_key,
-            slot.dynamic_layout,
-            slot.emit_dyn_layout,
-            slot.has_scroll_key,
-        ) = (lk, dl, dl, sk);
+        slot.has_scroll_key = sk;
         self.memos.entries.insert(id, slot);
         El::new(ElKind::Memo(0, id))
     }
@@ -2653,6 +2543,7 @@ impl Ui {
     pub(crate) fn finish_layout_and_paint(&mut self, mut root: El) {
         self.retained_layout_ready = None;
         self.finish_layout_and_paint_inner(&mut root, true, false);
+        crate::dsl::recycle_el(root);
     }
 
     pub(crate) fn finish_layout_and_paint_retained(&mut self, root: &mut El, cache_sized: bool) {
@@ -2690,7 +2581,6 @@ impl Ui {
             &mut self.scroll_gens,
         );
         let t1 = std::time::Instant::now();
-        let mut layout_cache = std::mem::take(&mut self.layout_cache);
         let reuse_pre_laid = pre_laid.filter(|p| {
             cache_sized
                 && p.root_ptr == std::ptr::from_ref(root) as usize
@@ -2699,101 +2589,118 @@ impl Ui {
                 && p.scroll_gen == self.scroll_gen
                 && p.viewport_bits == [f32_bits(self.viewport.w), f32_bits(self.viewport.h)]
                 && self.scroll_set_this_frame.is_empty()
-                && !layout_cache.nodes.is_empty()
+                && self.slots.get(p.root_slot).is_some()
         });
-        let (min_sz, pref_sz) = if let Some(p) = reuse_pre_laid {
-            (p.min_sz, p.pref_sz)
+        let (root_slot, min_sz, pref_sz) = if let Some(p) = reuse_pre_laid {
+            (p.root_slot, p.min_sz, p.pref_sz)
         } else {
-            self.layout_passes += 1;
-            layout_root(
-                &mut layout_cache,
+            self.slots.begin_frame_stats();
+            let et_key = env_text_key(self.default_font.as_ref(), &self.theme);
+            let root_slot = {
+                let rec_env = ReconcileEnv {
+                    memos: &self.memos,
+                    lanes: &self.lanes,
+                    rects: &self.rects,
+                    scroll_offsets: &self.scroll_offsets,
+                    hovered_scrollbar: self.hovered_scrollbar,
+                    active_scrollbar: self.active_scrollbar.map(|s| (s.scroll_id, s.axis)),
+                    default_font: self.default_font.as_ref(),
+                    theme: &self.theme,
+                    theme_gen: self.theme_gen,
+                    env_text_key: et_key,
+                    cache_sized,
+                };
+                self.slots.reconcile(root, &rec_env)
+            };
+            self.memos.clear_dirty_flags();
+            let ((min_sz, pref_sz), geom_changed, ran_layout) = layout_slots(
+                &mut self.slots,
+                &mut self.layout_scratch,
                 root,
+                root_slot,
                 &self.memos,
                 self.viewport,
                 self.default_font.as_ref(),
                 &self.theme,
                 &self.scroll_offsets,
                 &self.rects,
-            )
+            );
+            if ran_layout {
+                self.layout_passes += 1;
+            }
+            if geom_changed {
+                self.layout_gen += 1;
+            }
+            (root_slot, min_sz, pref_sz)
         };
-        if self.apply_layout_springs(root, &mut layout_cache.nodes) {
-            layout_cache.invalidate();
+        if self.apply_layout_springs(root, root_slot) {
             self.layout_gen += 1;
             self.animating_requested = true;
-        } else if reuse_pre_laid.is_none() && layout_cache.geometry_changed {
-            self.layout_gen += 1;
         }
         (self.min_size, self.preferred_size) = (min_sz, pref_sz);
         let t2 = std::time::Instant::now();
-        self.rects.clear();
-        self.disabled_ids.clear();
+
         self.overlay_rects.clear();
-        self.scroll_bounds.clear();
-        self.focus_order.clear();
-        self.text_input_ids.clear();
-        self.ancestry.clear();
         self.last_scene.node_count = 0;
 
-        let (mut base_cmds, mut overlay_cmds, mut groups) = (
-            std::mem::take(&mut self.last_scene.commands),
-            std::mem::take(&mut self.scratch_overlay_cmds),
-            std::mem::take(&mut self.last_scene.groups),
-        );
-        let (mut base_hits, mut overlay_hits) = (
-            std::mem::take(&mut self.hit_entries),
-            std::mem::take(&mut self.scratch_overlay_hits),
-        );
-        self.keyed.begin_frame();
-        if self.layout_gen != self.last_recover_layout_gen && !self.memos.spans.is_empty() {
-            self.memos.index_memo_nodes(root, &layout_cache.nodes);
-        }
-        self.last_recover_layout_gen = self.layout_gen;
-        self.memos.recover(
-            &mut base_cmds,
-            &layout_cache.nodes,
-            self.layout_gen,
-            self.theme_gen,
-            &self.scroll_gens,
-        );
-        crate::dsl::keyed_fns_frame();
-        base_cmds.clear();
+        self.slots.emit_frame += 1;
+        let curr_emit_frame = self.slots.emit_frame;
+        let prev_emit_frame = curr_emit_frame - 1;
+
+        let mut prev_emit = std::mem::take(&mut self.slots.prev_emit);
+        prev_emit.cmds = std::mem::take(&mut self.last_scene.commands);
+        prev_emit.hits = std::mem::take(&mut self.hit_entries);
+        prev_emit.groups = std::mem::take(&mut self.last_scene.groups);
+
+        let mut curr_emit = std::mem::take(&mut self.slots.curr_emit);
+        curr_emit.clear();
+        let mut overlay_cmds = std::mem::take(&mut self.scratch_overlay_cmds);
+        let mut overlay_hits = std::mem::take(&mut self.scratch_overlay_hits);
+        let mut overlay_lanes = std::mem::take(&mut self.scratch_overlay_lanes);
+        let mut overlay_keyed = std::mem::take(&mut self.scratch_overlay_keyed);
         overlay_cmds.clear();
-        base_hits.clear();
         overlay_hits.clear();
-        groups.clear();
+        overlay_lanes.clear();
+        overlay_keyed.clear();
+
+        self.keyed.begin_frame();
+        self.lanes.begin_emit();
+        crate::dsl::keyed_fns_frame();
 
         let mut ctx = EmitCtx {
             cache_sized,
-            nodes: &layout_cache.nodes,
-            base_cmds,
+            prev: prev_emit,
+            curr: curr_emit,
             overlay_cmds,
-            base_hits,
             overlay_hits,
-            groups,
+            overlay_lanes,
+            overlay_keyed,
         };
         let mut root_ink = Ink::EMPTY;
         self.plane_ctx = PlaneContext::default();
-        self.emit_tree(
+        self.emit_slot(
             root,
             owned,
-            0,
+            root_slot,
             None,
             false,
             false,
             None,
-            0,
+            false,
+            prev_emit_frame,
+            curr_emit_frame,
             &mut ctx,
             &mut root_ink,
         );
         let EmitCtx {
-            mut base_cmds,
+            mut prev,
+            mut curr,
             mut overlay_cmds,
-            mut base_hits,
             mut overlay_hits,
-            groups,
+            mut overlay_lanes,
+            mut overlay_keyed,
             ..
         } = ctx;
-        self.layout_cache = layout_cache;
 
         if let Some((tip_text, ptr)) = &self.active_tooltip
             && !tip_text.is_empty()
@@ -2848,6 +2755,23 @@ impl Ui {
             });
         }
 
+        // Populate interaction & layout lookup tables from the compact flat `curr` emit buffers.
+        self.rects.clear();
+        self.rects.extend(curr.rects.iter().copied());
+        self.disabled_ids.clear();
+        self.disabled_ids.extend_from_slice(&curr.disabled);
+        self.ancestry.clear();
+        for &(c, p) in &curr.ancestry {
+            self.ancestry.link(c, p);
+        }
+        self.focus_order.clear();
+        self.focus_order.extend_from_slice(&curr.focus);
+        self.text_input_ids.clear();
+        self.text_input_ids.extend_from_slice(&curr.text_inputs);
+        self.scroll_bounds.clear();
+        self.scroll_bounds
+            .extend(curr.scroll_bounds.iter().copied());
+
         let mut clamped_any = false;
         for (&id, &b) in &self.scroll_bounds {
             if let Some(off) = self.scroll_offsets.get_mut(&id) {
@@ -2874,14 +2798,49 @@ impl Ui {
             self.scroll_gen += 1;
         }
 
-        self.keyed.shift(base_cmds.len(), true);
-        base_cmds.append(&mut overlay_cmds);
-        base_hits.append(&mut overlay_hits);
+        let base_cmd_len = curr.cmds.len();
+        for &b in &curr.lanes {
+            self.lanes.record_binding(b);
+        }
+        for mut b in overlay_lanes.drain(..) {
+            b.is_overlay = true;
+            self.lanes.record_binding(b);
+        }
+        self.lanes.shift_overlays(base_cmd_len);
+
+        self.last_scene.keyed.clear();
+        for ms in &curr.memo_spans {
+            self.last_scene.keyed.push(crate::KeyedSpan {
+                drawing: ms.drawing,
+                start: ms.start as usize,
+                len: ms.len as usize,
+            });
+        }
+        for ms in overlay_keyed.drain(..) {
+            self.last_scene.keyed.push(crate::KeyedSpan {
+                drawing: ms.drawing,
+                start: ms.start as usize + base_cmd_len,
+                len: ms.len as usize,
+            });
+        }
+
+        curr.cmds.append(&mut overlay_cmds);
+        curr.hits.append(&mut overlay_hits);
         (
             self.last_scene.commands,
             self.last_scene.groups,
             self.hit_entries,
-        ) = (base_cmds, groups, base_hits);
+        ) = (
+            std::mem::take(&mut curr.cmds),
+            std::mem::take(&mut curr.groups),
+            std::mem::take(&mut curr.hits),
+        );
+        // Double-buffer swap: `curr` (with side-table slices intact) becomes next frame's `prev_emit`,
+        // and cleared `prev` is retained as next frame's scratch `curr_emit` (zero reallocations).
+        prev.clear();
+        self.slots.prev_emit = curr;
+        self.slots.curr_emit = prev;
+
         self.surface_flags.clear();
         for &id in &self.focus_order {
             *self.surface_flags.entry(id).or_insert(0) |= SURFACE_FOCUSABLE;
@@ -2895,8 +2854,6 @@ impl Ui {
             }
         }
         // Prune keyboard focus if the focused element was not emitted in this frame or became disabled.
-        // Uses clip-independent emitted state (`focus_order` + `rects`/`surface_flags`) so scrolling
-        // a focused control outside a scroll viewport clip rect preserves keyboard focus.
         if let Some(focused_id) = self.focused {
             let still_live = self.focus_order.contains(&focused_id)
                 || (self.rects.contains_key(&focused_id)
@@ -2907,8 +2864,8 @@ impl Ui {
                 (self.focused, self.focus_visible) = (None, false);
             }
         }
-        self.keyed.publish(&mut self.last_scene.keyed);
-        self.memos.publish(&mut self.last_scene.keyed);
+        self.lanes.clear_dirty_after_emit();
+        self.slots.evict_budgeted();
         self.memos.end_frame();
         self.stages = FrameStages {
             scroll_keys: t1 - t0,
@@ -2918,11 +2875,15 @@ impl Ui {
         (
             self.scratch_overlay_cmds,
             self.scratch_overlay_hits,
+            self.scratch_overlay_lanes,
+            self.scratch_overlay_keyed,
             self.frame_clipboard_out,
             self.frame_file_drag_out,
         ) = (
             overlay_cmds,
             overlay_hits,
+            overlay_lanes,
+            overlay_keyed,
             self.pending_clipboard.take(),
             self.pending_file_drag.take(),
         );
@@ -3012,14 +2973,11 @@ impl Ui {
         Ok(self.end_frame(root.into_el()))
     }
 
-    fn stamp_effect_time(&mut self, effects: &mut crate::EffectChain, record_memo: bool) {
+    fn stamp_effect_time(&mut self, effects: &mut crate::EffectChain) -> bool {
         if !effects.reads_time() {
-            return;
+            return false;
         }
         self.animating_requested = true;
-        if record_memo && self.memo_rec.is_active() {
-            self.memo_rec.top_mut().has_live_time_shader = true;
-        }
         let t = self.clock_s as f32;
         for ef in &mut effects.effects {
             if let crate::Effect::Custom { effect, time, .. } = ef
@@ -3028,363 +2986,287 @@ impl Ui {
                 *time = t;
             }
         }
+        true
     }
 
+    /// Emits `slot_id`, splicing directly from `ctx.prev` in O(1) when the entire subtree is clean,
+    /// or re-emitting only dirty slots along the dirty path.
+    /// Returns `(has_overlay, has_live_shader)` for upward propagation.
     #[allow(clippy::too_many_arguments)]
-    fn emit_memo(
+    fn emit_slot(
         &mut self,
-        uid: u64,
-        id: u64,
-        node_idx: usize,
+        el: &mut El,
+        owned: bool,
+        slot_id: SlotId,
         parent: Option<Id>,
         in_overlay: bool,
         parent_disabled: bool,
         clip_rect: Option<Rect>,
-        memo_depth: usize,
-        ctx: &mut EmitCtx<'_>,
+        inside_memo: bool,
+        prev_emit_frame: u64,
+        curr_emit_frame: u64,
+        ctx: &mut EmitCtx,
         parent_ink: &mut Ink,
-    ) {
-        if !self.memos.owns(uid) {
-            if let Some(mut cloned) = self.memos.cross_els.remove(&(uid, id)) {
-                self.emit_tree(
-                    &mut cloned,
+    ) -> (bool, bool) {
+        let clip_bits = rect_bits(clip_rect);
+        // Fast path: clean retained subtree splices directly from `ctx.prev` into `ctx.curr` in O(1).
+        let can_splice = {
+            let s = self.slots.slot(slot_id);
+            !s.dirty.intersects(DirtyFlags::ANY_EMIT)
+                && s.emit.valid
+                && s.emit.emit_frame == prev_emit_frame
+                && !s.emit.has_overlay
+                && !s.emit.has_live_shader
+                && !in_overlay
+                && s.emit.parent_id == parent
+                && s.emit.parent_disabled == parent_disabled
+                && s.emit.clip_bits == clip_bits
+                && s.emit.theme_gen == self.theme_gen
+                && s.emit.plane_ctx == self.plane_ctx
+        };
+        if can_splice {
+            let (old_ranges, drawing, node_count, ink, is_memo) = {
+                let s = self.slots.slot(slot_id);
+                (
+                    s.emit.ranges.clone(),
+                    s.emit.drawing,
+                    s.emit.node_count,
+                    s.emit.ink,
+                    s.is_memo,
+                )
+            };
+            let new_starts = ctx.curr.snapshot_starts();
+            let delta = EmitShift {
+                cmds: i64::from(new_starts.cmds.start) - i64::from(old_ranges.cmds.start),
+                hits: i64::from(new_starts.hits.start) - i64::from(old_ranges.hits.start),
+                rects: i64::from(new_starts.rects.start) - i64::from(old_ranges.rects.start),
+                disabled: i64::from(new_starts.disabled.start)
+                    - i64::from(old_ranges.disabled.start),
+                ancestry: i64::from(new_starts.ancestry.start)
+                    - i64::from(old_ranges.ancestry.start),
+                focus: i64::from(new_starts.focus.start) - i64::from(old_ranges.focus.start),
+                text_inputs: i64::from(new_starts.text_inputs.start)
+                    - i64::from(old_ranges.text_inputs.start),
+                scroll_bounds: i64::from(new_starts.scroll_bounds.start)
+                    - i64::from(old_ranges.scroll_bounds.start),
+                groups: i64::from(new_starts.groups.start) - i64::from(old_ranges.groups.start),
+                lanes: i64::from(new_starts.lanes.start) - i64::from(old_ranges.lanes.start),
+                memo_spans: i64::from(new_starts.memo_spans.start)
+                    - i64::from(old_ranges.memo_spans.start),
+            };
+            let cmd_s = old_ranges.cmds.start as usize;
+            let cmd_e = old_ranges.cmds.end as usize;
+            let cmd_len = cmd_e.saturating_sub(cmd_s);
+            ctx.curr.cmds.reserve(cmd_len);
+            for c in &mut ctx.prev.cmds[cmd_s..cmd_e] {
+                ctx.curr.cmds.push(std::mem::replace(c, PaintCmd::PopClip));
+            }
+            ctx.curr.hits.extend_from_slice(
+                &ctx.prev.hits[old_ranges.hits.start as usize..old_ranges.hits.end as usize],
+            );
+            ctx.curr.rects.extend_from_slice(
+                &ctx.prev.rects[old_ranges.rects.start as usize..old_ranges.rects.end as usize],
+            );
+            ctx.curr.disabled.extend_from_slice(
+                &ctx.prev.disabled
+                    [old_ranges.disabled.start as usize..old_ranges.disabled.end as usize],
+            );
+            ctx.curr.ancestry.extend_from_slice(
+                &ctx.prev.ancestry
+                    [old_ranges.ancestry.start as usize..old_ranges.ancestry.end as usize],
+            );
+            ctx.curr.focus.extend_from_slice(
+                &ctx.prev.focus[old_ranges.focus.start as usize..old_ranges.focus.end as usize],
+            );
+            ctx.curr.text_inputs.extend_from_slice(
+                &ctx.prev.text_inputs
+                    [old_ranges.text_inputs.start as usize..old_ranges.text_inputs.end as usize],
+            );
+            ctx.curr.scroll_bounds.extend_from_slice(
+                &ctx.prev.scroll_bounds[old_ranges.scroll_bounds.start as usize
+                    ..old_ranges.scroll_bounds.end as usize],
+            );
+            for g in
+                &ctx.prev.groups[old_ranges.groups.start as usize..old_ranges.groups.end as usize]
+            {
+                let mut g = *g;
+                g.start = (g.start as i64 + delta.cmds).max(0) as usize;
+                ctx.curr.groups.push(g);
+            }
+            for l in &ctx.prev.lanes[old_ranges.lanes.start as usize..old_ranges.lanes.end as usize]
+            {
+                let mut l = *l;
+                l.cmd_idx = (i64::from(l.cmd_idx) + delta.cmds).max(0) as u32;
+                ctx.curr.lanes.push(l);
+            }
+            if !inside_memo {
+                if is_memo {
+                    if cmd_len > 0 {
+                        ctx.curr.memo_spans.push(MemoKeyedSpan {
+                            start: new_starts.cmds.start,
+                            len: cmd_len as u32,
+                            drawing,
+                        });
+                    }
+                } else {
+                    for ms in &ctx.prev.memo_spans
+                        [old_ranges.memo_spans.start as usize..old_ranges.memo_spans.end as usize]
+                    {
+                        ctx.curr.memo_spans.push(MemoKeyedSpan {
+                            start: (i64::from(ms.start) + delta.cmds).max(0) as u32,
+                            len: ms.len,
+                            drawing: ms.drawing,
+                        });
+                    }
+                }
+            }
+            let new_ranges = ctx.curr.finish_ranges(new_starts);
+            {
+                let s = self.slots.slot_mut(slot_id);
+                s.emit.ranges = new_ranges;
+                s.emit.emit_frame = curr_emit_frame;
+                s.child_shift.add_assign(delta);
+                s.propagated_frame = Some(curr_emit_frame);
+            }
+            self.last_scene.node_count += node_count as usize;
+            parent_ink.merge(ink);
+            self.slots.stats.spliced_slots += 1;
+            return (false, false);
+        }
+
+        // Dirty path: lazily push down any accumulated shift from previous spliced frames.
+        self.slots.push_down_shift(slot_id);
+
+        if let ElKind::Memo(uid, id) = el.kind {
+            if self.memos.owns(uid) {
+                let Some(mut entry) = self.memos.take_slot(uid, id) else {
+                    return (false, false);
+                };
+                let res = self.emit_slot_resolved(
+                    &mut entry.el,
                     false,
-                    node_idx,
+                    slot_id,
+                    true,
                     parent,
                     in_overlay,
                     parent_disabled,
                     clip_rect,
-                    memo_depth + 1,
+                    inside_memo,
+                    prev_emit_frame,
+                    curr_emit_frame,
+                    ctx,
+                    parent_ink,
+                );
+                self.memos.put_slot(uid, id, entry);
+                return res;
+            }
+            if let Some(mut cloned) = self.memos.cross_els.remove(&(uid, id)) {
+                let res = self.emit_slot_resolved(
+                    &mut cloned,
+                    false,
+                    slot_id,
+                    false,
+                    parent,
+                    in_overlay,
+                    parent_disabled,
+                    clip_rect,
+                    inside_memo,
+                    prev_emit_frame,
+                    curr_emit_frame,
                     ctx,
                     parent_ink,
                 );
                 self.memos.cross_els.insert((uid, id), cloned);
-            } else if let Some(mut entry) = self.memos.shared.remove(&(uid, id)) {
-                self.emit_tree(
+                return res;
+            }
+            if let Some(mut entry) = self.memos.shared.remove(&(uid, id)) {
+                let res = self.emit_slot_resolved(
                     &mut entry.el,
                     false,
-                    node_idx,
+                    slot_id,
+                    false,
                     parent,
                     in_overlay,
                     parent_disabled,
                     clip_rect,
-                    memo_depth + 1,
+                    inside_memo,
+                    prev_emit_frame,
+                    curr_emit_frame,
                     ctx,
                     parent_ink,
                 );
                 self.memos.shared.insert((uid, id), entry);
+                return res;
             }
-            return;
+            return (false, false);
         }
-        let (key, clip_bits) = ((uid, id), rect_bits(clip_rect));
-        let own_rect = ctx.nodes.get(node_idx).map_or([0; 4], |n| {
-            [
-                f32_bits(n.rect.x),
-                f32_bits(n.rect.y),
-                f32_bits(n.rect.w),
-                f32_bits(n.rect.h),
-            ]
-        });
-        let is_passthrough = self.memos.passthrough.contains_key(&key);
-        let record_here = !in_overlay && !is_passthrough;
-        let (dyn_layout, slot_rev) = self
-            .memos
-            .slot(uid, id)
-            .map_or((true, 0), |m| (m.emit_dyn_layout, m.rev));
-        if record_here
-            && let Some(e) = self.memos.emits.get_mut(&key)
-            && e.ready
-            && e.own_rect == own_rect
-            && e.plane_ctx == self.plane_ctx
-            && (!dyn_layout
-                || e.layout_gen == self.layout_gen
-                || hash_layout_subtree(ctx.nodes, node_idx) == e.layout_hash)
-            && e.parent == parent
-            && e.parent_disabled == parent_disabled
-            && e.clip_rect == clip_bits
-        {
-            e.layout_gen = self.layout_gen;
-            self.last_scene.node_count += e.node_count;
-            let (start, len) = (ctx.base_cmds.len(), e.cmds.len());
-            ctx.base_cmds.append(&mut e.cmds);
-            e.ready = false;
-            self.rects.extend(e.rects.iter().copied());
-            self.disabled_ids.extend_from_slice(&e.disabled_ids);
-            for &(c, p) in &e.ancestry {
-                self.ancestry.link(c, p);
-            }
-            self.focus_order.extend_from_slice(&e.focus_order);
-            self.text_input_ids.extend_from_slice(&e.text_input_ids);
-            self.scroll_bounds.extend(e.scroll_bounds.iter().copied());
-            ctx.base_hits.extend(e.hits.iter().cloned());
-            if len >= 4
-                && let Some(bounds) = e.ink.rect()
-            {
-                ctx.groups.push(GroupSpan {
-                    start,
-                    len,
-                    bounds,
-                    hash: e.group_hash,
-                });
-            }
-            parent_ink.merge(e.ink);
-            let parent_span = self.memo_rec.current_span();
-            let my_span = self.memos.spans.len();
-            self.memos.spans.push(MemoSpan {
-                key,
-                start,
-                len,
-                drawing: e.drawing,
-                parent: parent_span,
-                top_level: parent_span == usize::MAX,
-            });
-            for cs in &e.child_spans {
-                let p = if cs.rel_parent == usize::MAX {
-                    my_span
-                } else {
-                    my_span + 1 + cs.rel_parent
-                };
-                self.memos.spans.push(MemoSpan {
-                    key: cs.key,
-                    start: start + cs.rel_start,
-                    len: cs.len,
-                    drawing: cs.drawing,
-                    parent: p,
-                    top_level: false,
-                });
-            }
-            if self.memo_rec.is_active() {
-                let top = self.memo_rec.top_mut();
-                for &(sid, _) in &e.scroll_gens {
-                    if !top.scroll_ids.contains(&sid) {
-                        top.scroll_ids.push(sid);
-                    }
-                }
-                top.rects.extend_from_slice(&e.rects);
-                top.disabled_ids.extend_from_slice(&e.disabled_ids);
-                top.ancestry.extend_from_slice(&e.ancestry);
-                top.scroll_bounds.extend_from_slice(&e.scroll_bounds);
-                top.nested_revs.push((key, slot_rev));
-                top.nested_revs.extend_from_slice(&e.nested_revs);
-            }
-            return;
-        }
-        let Some(mut entry) = self.memos.take_slot(uid, id) else {
-            return;
-        };
-        if let Some(e) = self.memos.emits.get_mut(&key)
-            && e.ready
-        {
-            e.cmds.clear();
-            e.ready = false;
-        }
-        let (nc0, cmd0, ov_cmd0, ov_rect0, ov_hit0, hit0, focus0, text0, keyed0) = (
-            self.last_scene.node_count,
-            ctx.base_cmds.len(),
-            ctx.overlay_cmds.len(),
-            self.overlay_rects.len(),
-            ctx.overlay_hits.len(),
-            ctx.base_hits.len(),
-            self.focus_order.len(),
-            self.text_input_ids.len(),
-            self.keyed.spans.len(),
-        );
-        let mut memo_ink = Ink::EMPTY;
-        let parent_span = self.memo_rec.current_span();
-        let my_span = if record_here {
-            let idx = self.memos.spans.len();
-            self.memos.spans.push(MemoSpan {
-                key: (0, 0),
-                start: cmd0,
-                len: 0,
-                drawing: 0,
-                parent: parent_span,
-                top_level: false,
-            });
-            self.memo_rec.push(idx);
-            idx
-        } else {
-            usize::MAX
-        };
-        let child_depth = if is_passthrough {
-            memo_depth
-        } else {
-            memo_depth + 1
-        };
-        self.emit_tree(
-            &mut entry.el,
+
+        self.emit_slot_resolved(
+            el,
+            owned,
+            slot_id,
             false,
-            node_idx,
             parent,
             in_overlay,
             parent_disabled,
             clip_rect,
-            child_depth,
+            inside_memo,
+            prev_emit_frame,
+            curr_emit_frame,
             ctx,
-            &mut memo_ink,
-        );
-        parent_ink.merge(memo_ink);
-        if record_here {
-            let popped = self.memo_rec.pop();
-            let has_overlay = self.memo_rec.frames[popped].has_overlay
-                || ctx.overlay_cmds.len() > ov_cmd0
-                || ctx.overlay_hits.len() > ov_hit0
-                || self.overlay_rects.len() > ov_rect0;
-            let has_live = self.memo_rec.frames[popped].has_live_time_shader;
-            self.memo_rec.frames[popped].has_overlay = has_overlay;
-            if !has_overlay && !has_live {
-                let f = &self.memo_rec.frames[popped];
-                let cmd_len = ctx.base_cmds.len() - cmd0;
-                let group_hash = if cmd_len >= 4
-                    && let Some(bounds) = memo_ink.rect()
-                {
-                    let slot0 = ctx.groups.partition_point(|g| g.start < cmd0);
-                    hash_group_span(&ctx.base_cmds, &ctx.groups, slot0, cmd0, cmd_len, bounds)
-                } else {
-                    0
-                };
-                let layout_hash = if dyn_layout {
-                    hash_layout_subtree(ctx.nodes, node_idx)
-                } else {
-                    0
-                };
-                let scroll_gens = &self.scroll_gens;
-                let e = self.memos.emits.entry(key).or_default();
-                (e.ink, e.drawing, e.group_hash) =
-                    (memo_ink, crate::KeyedSpan::fresh_drawing(), group_hash);
-                (e.layout_gen, e.layout_hash, e.theme_gen, e.plane_ctx) =
-                    (self.layout_gen, layout_hash, self.theme_gen, self.plane_ctx);
-                e.scroll_gens.clear();
-                for &sid in &f.scroll_ids {
-                    e.scroll_gens
-                        .push((sid, scroll_gens.get(&sid).copied().unwrap_or(0)));
-                }
-                (e.own_rect, e.parent, e.parent_disabled, e.clip_rect) =
-                    (own_rect, parent, parent_disabled, clip_bits);
-                (e.node_count, e.ready) = (self.last_scene.node_count - nc0, false);
-                e.cmds.clear();
-                e.rects.clone_from(&f.rects);
-                e.disabled_ids.clone_from(&f.disabled_ids);
-                e.ancestry.clone_from(&f.ancestry);
-                e.scroll_bounds.clone_from(&f.scroll_bounds);
-                e.nested_revs.clone_from(&f.nested_revs);
-                e.focus_order.clear();
-                e.focus_order.extend_from_slice(&self.focus_order[focus0..]);
-                e.text_input_ids.clear();
-                e.text_input_ids
-                    .extend_from_slice(&self.text_input_ids[text0..]);
-                e.hits.clear();
-                e.hits.extend(ctx.base_hits[hit0..].iter().cloned());
-                e.child_spans.clear();
-                for cs in &mut self.memos.spans[my_span + 1..] {
-                    cs.top_level = false;
-                    let rel_parent = if cs.parent == my_span {
-                        usize::MAX
-                    } else {
-                        cs.parent - (my_span + 1)
-                    };
-                    e.child_spans.push(RelMemoSpan {
-                        key: cs.key,
-                        rel_start: cs.start - cmd0,
-                        len: cs.len,
-                        drawing: cs.drawing,
-                        rel_parent,
-                    });
-                }
-                self.memos.spans[my_span] = MemoSpan {
-                    key,
-                    start: cmd0,
-                    len: ctx.base_cmds.len() - cmd0,
-                    drawing: e.drawing,
-                    parent: parent_span,
-                    top_level: parent_span == usize::MAX,
-                };
-                self.keyed.spans.truncate(keyed0);
-                self.memo_rec.merge_up(popped);
-                if self.memo_rec.is_active() {
-                    self.memo_rec.top_mut().nested_revs.push((key, entry.rev));
-                }
-            } else {
-                self.memos.emits.remove(&key);
-                if has_overlay {
-                    self.memos.passthrough.insert(key, ());
-                }
-                for cs in &mut self.memos.spans[my_span + 1..] {
-                    if cs.parent == my_span {
-                        cs.parent = parent_span;
-                        cs.top_level = parent_span == usize::MAX;
-                    }
-                }
-                self.memo_rec.merge_up(popped);
-            }
-        }
-        entry.dirty = false;
-        self.memos.put_slot(uid, id, entry);
+            parent_ink,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_tree(
+    fn emit_slot_resolved(
         &mut self,
         el: &mut El,
         owned: bool,
-        node_idx: usize,
+        slot_id: SlotId,
+        slot_is_memo: bool,
         parent: Option<Id>,
         in_overlay: bool,
         parent_disabled: bool,
         clip_rect: Option<Rect>,
-        memo_depth: usize,
-        ctx: &mut EmitCtx<'_>,
+        inside_memo: bool,
+        prev_emit_frame: u64,
+        curr_emit_frame: u64,
+        ctx: &mut EmitCtx,
         parent_ink: &mut Ink,
-    ) {
-        if let ElKind::Memo(uid, id) = el.kind {
-            self.emit_memo(
-                uid,
-                id,
-                node_idx,
+    ) -> (bool, bool) {
+        if let ElKind::Memo(_, _) = el.kind {
+            return self.emit_slot(
+                el,
+                owned,
+                slot_id,
                 parent,
                 in_overlay,
                 parent_disabled,
                 clip_rect,
-                memo_depth,
+                inside_memo,
+                prev_emit_frame,
+                curr_emit_frame,
                 ctx,
                 parent_ink,
             );
-            return;
         }
-        let outer = self.plane_ctx;
-        self.plane_ctx = outer.enter(el.plane, el.accent);
-        self.emit_node(
-            el,
-            owned,
-            node_idx,
-            parent,
-            in_overlay,
-            parent_disabled,
-            clip_rect,
-            memo_depth,
-            ctx,
-            parent_ink,
-        );
-        self.plane_ctx = outer;
-    }
+        let outer_plane_ctx = self.plane_ctx;
+        self.plane_ctx = outer_plane_ctx.enter(el.plane, el.accent);
 
-    /// Emits one resolved element and its children on [`Self::plane_ctx`].
-    #[allow(clippy::too_many_arguments)]
-    fn emit_node(
-        &mut self,
-        el: &mut El,
-        owned: bool,
-        node_idx: usize,
-        parent: Option<Id>,
-        in_overlay: bool,
-        parent_disabled: bool,
-        clip_rect: Option<Rect>,
-        memo_depth: usize,
-        ctx: &mut EmitCtx<'_>,
-        parent_ink: &mut Ink,
-    ) {
+        let starts = ctx.curr.snapshot_starts();
+        let (nc0, ov_cmd0, ov_hit0, ov_rect0) = (
+            self.last_scene.node_count,
+            ctx.overlay_cmds.len(),
+            ctx.overlay_hits.len(),
+            self.overlay_rects.len(),
+        );
+        let slot_has_overlay_desc = self.slots.slot(slot_id).has_overlay_descendant;
+        let publish_memo_here =
+            slot_is_memo && !inside_memo && !in_overlay && !slot_has_overlay_desc;
+        let child_inside_memo = inside_memo || publish_memo_here;
         self.last_scene.node_count += 1;
-        let laid = ctx.nodes[node_idx];
+        let laid = self.slots.slot(slot_id).layout;
         let (is_overlay, is_disabled, is_text, rect) = (
             in_overlay || el.overlay,
             parent_disabled || el.disabled,
@@ -3402,7 +3284,7 @@ impl Ui {
         if !in_overlay && el.overlay && !el.pass_through && rect.w > 0.0 && rect.h > 0.0 {
             self.overlay_rects.push(rect);
         }
-        let rec = self.memo_rec.is_active();
+        let mut has_live_shader = false;
 
         let mut union_rects: Vec<morf_geometry::Rect> = Vec::new();
         let mut is_union_outline = false;
@@ -3421,7 +3303,7 @@ impl Ui {
                 if !r.union_weld || el.children.is_empty() {
                     return None;
                 }
-                collect_union_rects(el, node_idx, &self.memos, ctx.nodes, &mut union_rects);
+                collect_union_slot_rects(el, slot_id, &self.memos, &self.slots, &mut union_rects);
                 if union_rects.is_empty()
                     || morf_geometry::vector::Path::rects_cover_single_rect(&union_rects).is_some()
                 {
@@ -3446,7 +3328,7 @@ impl Ui {
             .as_deref()
             .map_or(rect, |p| to_core(p.bounds()));
         let el_cursor = el.rare.as_ref().and_then(|r| r.cursor);
-        let mut push_hit = |id: Id, cursor: Cursor, el: &mut El| {
+        let push_hit = |ctx: &mut EmitCtx, id: Id, cursor: Cursor, el: &mut El| {
             let hit_rect = eff_clip.map_or(shape_rect, |c| intersect_core(shape_rect, c));
             if hit_rect.w > 0.0 && hit_rect.h > 0.0 {
                 let tip = if owned {
@@ -3468,24 +3350,15 @@ impl Ui {
         };
         let (scroll_x, scroll_y) = el.resolved_scroll_axes();
         if let Some(id) = el.id {
-            self.rects.insert(id, rect);
-            if rec {
-                self.memo_rec.top_mut().rects.push((id, rect));
-            }
+            ctx.curr.rects.push((id, rect));
             if is_disabled {
-                self.disabled_ids.push(id);
-                if rec {
-                    self.memo_rec.top_mut().disabled_ids.push(id);
-                }
+                ctx.curr.disabled.push(id);
             }
             if let Some(p) = parent {
-                self.ancestry.link(id, p);
-                if rec {
-                    self.memo_rec.top_mut().ancestry.push((id, p));
-                }
+                ctx.curr.ancestry.push((id, p));
             }
             if el.focusable && !is_disabled {
-                self.focus_order.push(id);
+                ctx.curr.focus.push(id);
             }
             if el.scroll {
                 let inner_w = (rect.w - el.pad[1].max(0.0) - el.pad[3].max(0.0)).max(0.0);
@@ -3498,14 +3371,7 @@ impl Ui {
                     scroll_x,
                     scroll_y,
                 };
-                self.scroll_bounds.insert(id, bounds);
-                if rec {
-                    let t = self.memo_rec.top_mut();
-                    t.scroll_bounds.push((id, bounds));
-                    if !t.scroll_ids.contains(&id) {
-                        t.scroll_ids.push(id);
-                    }
-                }
+                ctx.curr.scroll_bounds.push((id, bounds));
             }
             let interactive = el.focusable
                 || el.scroll
@@ -3519,9 +3385,11 @@ impl Ui {
                         | ElKind::Col
                         | ElKind::Grid(_)
                         | ElKind::Canvas(_)
+                        | ElKind::GeometryLane(_)
                 );
             if !el.pass_through && interactive {
                 push_hit(
+                    ctx,
                     id,
                     el_cursor.unwrap_or(if el.focusable {
                         Cursor::Pointer
@@ -3534,13 +3402,13 @@ impl Ui {
         } else if !el.pass_through
             && let Some(cursor) = el_cursor
         {
-            push_hit(Id::default(), cursor, el);
+            push_hit(ctx, Id::default(), cursor, el);
         }
         if let (Some(id), Some(a)) = (el.id, &el.a11y)
             && matches!(a.role.as_str(), "textbox" | "spinbutton")
             && !is_disabled
         {
-            self.text_input_ids.push((id, a.role == "spinbutton"));
+            ctx.curr.text_inputs.push((id, a.role == "spinbutton"));
         }
 
         let (clipped_out, rads) = (
@@ -3564,28 +3432,27 @@ impl Ui {
             && direct_blend.is_none()
             && (has_layer_extra
                 || ex_opt.is_some_and(|e| e.blend.is_some_and(|b| b != crate::BlendMode::SrcOver)));
-        let start = ctx.base_cmds.len();
-        let group_slot = (!is_overlay && !clipped_out && !has_layer && el.children.len() >= 4)
-            .then(|| {
-                let idx = ctx.groups.len();
-                ctx.groups.push(GroupSpan {
-                    start,
-                    len: 0,
-                    bounds: Rect::default(),
-                    hash: 0,
+        let start = ctx.curr.cmds.len();
+        let group_slot =
+            (!is_overlay && !clipped_out && !has_layer && (el.children.len() >= 4 || slot_is_memo))
+                .then(|| {
+                    let idx = ctx.curr.groups.len();
+                    ctx.curr.groups.push(GroupSpan {
+                        start,
+                        len: 0,
+                        bounds: Rect::default(),
+                        hash: 0,
+                    });
+                    idx
                 });
-                idx
-            });
-        let mut scoped_ink = Ink::EMPTY;
-        let outer_ink: &mut Ink = if is_overlay || clipped_out || group_slot.is_some() {
-            &mut scoped_ink
-        } else {
-            parent_ink
-        };
+        let mut slot_ink = Ink::EMPTY;
+        let outer_ink: &mut Ink = &mut slot_ink;
         if has_layer && let Some(ex) = ex_opt {
             outer_ink.open = true;
             let mut effects = ex.effects.clone().unwrap_or_default();
-            self.stamp_effect_time(&mut effects, true);
+            if self.stamp_effect_time(&mut effects) {
+                has_live_shader = true;
+            }
             ctx.cmds(is_overlay).push(PaintCmd::PushLayer {
                 bounds: rect,
                 opacity: ex.opacity.unwrap_or(1.0).clamp(0.0, 1.0),
@@ -3644,14 +3511,14 @@ impl Ui {
             && let Some(k) = el.rare.as_ref().and_then(|r| r.weld_k)
             && !el.children.is_empty()
         {
-            let first = laid.first_child as usize;
+            let child_slots = &self.slots.slot(slot_id).children;
             let plates: Vec<(Rect, f32)> = el
                 .children
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| !self.memos.resolve(c).overlay)
                 .map(|(i, c)| {
-                    let cr = ctx.nodes[first + i].rect;
+                    let cr = self.slots.slot(child_slots[i]).layout.rect;
                     (cr, resolve_radii(self.memos.resolve(c).style.radius, cr)[0])
                 })
                 .collect();
@@ -3712,7 +3579,9 @@ impl Ui {
             {
                 outer_ink.open = true;
                 let mut effects = chain.clone();
-                self.stamp_effect_time(&mut effects, false);
+                if self.stamp_effect_time(&mut effects) {
+                    has_live_shader = true;
+                }
                 ctx.cmds(is_overlay).push(PaintCmd::BackdropEffect {
                     rect,
                     radius: rads,
@@ -3731,8 +3600,8 @@ impl Ui {
                 if sp.shader.reads_time {
                     self.animating_requested = true;
                 }
-                if rec && (sp.shader.reads_time || sp.shader.reads_pointer) {
-                    self.memo_rec.top_mut().has_live_time_shader = true;
+                if sp.shader.reads_time || sp.shader.reads_pointer {
+                    has_live_shader = true;
                 }
                 let time = if sp.shader.reads_time {
                     self.clock_s as f32
@@ -4076,129 +3945,172 @@ impl Ui {
                     let _painting = crate::dsl::PaintingOn::enter(plane_ctx);
                     let rot = el.rare.as_deref().and_then(|r| r.rotation);
                     let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
-                    let cmds = ctx.cmds(is_overlay);
-                    let mut push_d = |d: Draw| {
-                        let d = if let Some(a) = rot {
-                            d.rotate_around(cx, cy, a)
-                        } else {
-                            d
-                        };
-                        if let Some(b) = d.fast_bounds() {
-                            inner_ink.add(to_core(b));
-                        }
-                        cmds.push(PaintCmd::Draw(d));
-                    };
+                    let cmd_start = ctx.cmds(is_overlay).len() as u32;
+                    let mut keyed_drawing = None;
                     match content {
                         CanvasContent::Fixed(draws) => {
+                            let cmds = ctx.cmds(is_overlay);
                             for d in draws.iter() {
-                                push_d(d.transform(1.0, 1.0, rect.x, rect.y));
+                                let d = d.transform(1.0, 1.0, rect.x, rect.y);
+                                let d = if let Some(a) = rot {
+                                    d.rotate_around(cx, cy, a)
+                                } else {
+                                    d
+                                };
+                                if let Some(b) = d.fast_bounds() {
+                                    inner_ink.add(to_core(b));
+                                }
+                                cmds.push(PaintCmd::Draw(d));
                             }
                         }
                         CanvasContent::Unit(draws) => {
+                            let cmds = ctx.cmds(is_overlay);
                             for d in draws.iter() {
-                                push_d(d.transform(rect.w, rect.h, rect.x, rect.y));
+                                let d = d.transform(rect.w, rect.h, rect.x, rect.y);
+                                let d = if let Some(a) = rot {
+                                    d.rotate_around(cx, cy, a)
+                                } else {
+                                    d
+                                };
+                                if let Some(b) = d.fast_bounds() {
+                                    inner_ink.add(to_core(b));
+                                }
+                                cmds.push(PaintCmd::Draw(d));
                             }
                         }
                         CanvasContent::Sized(cb) => {
                             if !owned && cache_sized && rot.is_none() {
-                                let b = self.sized.emit(
-                                    cb,
-                                    rect,
-                                    plane_ctx,
-                                    cmds,
-                                    &mut self.keyed,
-                                    is_overlay,
-                                );
+                                let cmds = ctx.cmds(is_overlay);
+                                let (b, drawing) = self.sized.emit(cb, rect, plane_ctx, cmds);
                                 inner_ink.add_shifted(b, 0.0, 0.0);
+                                keyed_drawing = Some(drawing);
                             } else {
+                                let cmds = ctx.cmds(is_overlay);
                                 for d in (cb.0)(rect) {
-                                    push_d(d);
+                                    let d = if let Some(a) = rot {
+                                        d.rotate_around(cx, cy, a)
+                                    } else {
+                                        d
+                                    };
+                                    if let Some(b) = d.fast_bounds() {
+                                        inner_ink.add(to_core(b));
+                                    }
+                                    cmds.push(PaintCmd::Draw(d));
                                 }
                             }
                         }
                         CanvasContent::Keyed(key, cb) => {
                             if let Some(a) = rot {
+                                let cmds = ctx.cmds(is_overlay);
                                 for d in (cb.0)(rect) {
-                                    push_d(
-                                        d.transform(1.0, 1.0, rect.x, rect.y)
-                                            .rotate_around(cx, cy, a),
-                                    );
+                                    let d = d
+                                        .transform(1.0, 1.0, rect.x, rect.y)
+                                        .rotate_around(cx, cy, a);
+                                    if let Some(b) = d.fast_bounds() {
+                                        inner_ink.add(to_core(b));
+                                    }
+                                    cmds.push(PaintCmd::Draw(d));
                                 }
                             } else {
-                                let b =
-                                    self.keyed.emit(*key, rect, plane_ctx, cb, cmds, is_overlay);
+                                let cmds = ctx.cmds(is_overlay);
+                                let (b, drawing) = self.keyed.emit(*key, rect, plane_ctx, cb, cmds);
                                 inner_ink.add_shifted(b, rect.x, rect.y);
+                                keyed_drawing = Some(drawing);
                             }
                         }
+                    }
+                    if let Some(drawing) = keyed_drawing {
+                        let span = MemoKeyedSpan {
+                            start: cmd_start,
+                            len: 1,
+                            drawing,
+                        };
+                        if is_overlay {
+                            ctx.overlay_keyed.push(span);
+                        } else if !child_inside_memo {
+                            ctx.curr.memo_spans.push(span);
+                        }
+                    }
+                }
+                ElKind::GeometryLane(lane_id) => {
+                    let lane_id = *lane_id;
+                    let cmd_idx = ctx.cmds(is_overlay).len() as u32;
+                    let (draws, local_bounds, _drawing) = self.lanes.resolve_draws(lane_id, rect);
+                    inner_ink.add_shifted(local_bounds, rect.x, rect.y);
+                    ctx.cmds(is_overlay).push(PaintCmd::Draws {
+                        draws,
+                        offset: [rect.x, rect.y],
+                    });
+                    let binding = LaneBinding {
+                        lane_id,
+                        cmd_idx,
+                        rect,
+                        is_overlay,
+                    };
+                    if is_overlay {
+                        ctx.overlay_lanes.push(binding);
+                    } else {
+                        ctx.curr.lanes.push(binding);
                     }
                 }
                 _ => {}
             }
         }
 
-        let (child_clip, first, parent) = (
+        let (child_clip, next_parent) = (
             if el.clip {
                 Some(eff_clip.map_or(rect, |c| intersect_core(rect, c)))
             } else {
                 eff_clip
             },
-            laid.first_child as usize,
             el.id.or(parent),
         );
+        let mut child_has_overlay = false;
         if is_fits {
             if let Some(idx) = laid.fits_chosen
-                && laid.child_count > 0
+                && let Some(cid) = self.slots.slot(slot_id).children.get(idx).copied()
             {
-                self.emit_tree(
+                let (ov, ls) = self.emit_slot(
                     &mut el.children[idx],
                     owned,
-                    first,
-                    parent,
+                    cid,
+                    next_parent,
                     is_overlay,
                     is_disabled,
                     child_clip,
-                    memo_depth,
+                    child_inside_memo,
+                    prev_emit_frame,
+                    curr_emit_frame,
                     ctx,
                     inner_ink,
                 );
+                child_has_overlay |= ov;
+                has_live_shader |= ls;
             }
         } else {
-            for (i, c) in el.children.iter_mut().enumerate() {
-                self.emit_tree(
-                    c,
+            for (i, child) in el.children.iter_mut().enumerate() {
+                let cid = self.slots.slot(slot_id).children[i];
+                let (ov, ls) = self.emit_slot(
+                    child,
                     owned,
-                    first + i,
-                    parent,
+                    cid,
+                    next_parent,
                     is_overlay,
                     is_disabled,
                     child_clip,
-                    memo_depth,
+                    child_inside_memo,
+                    prev_emit_frame,
+                    curr_emit_frame,
                     ctx,
                     inner_ink,
                 );
-            }
-        }
-        let no_scrollbar = el.rare.as_deref().is_some_and(|r| r.no_scrollbar);
-        if owned {
-            crate::dsl::recycle_children(std::mem::take(&mut el.children));
-            if let Some(r) = el.rare.take() {
-                crate::dsl::recycle_rare(r);
-            }
-            if let Some(Fill::Paint(p)) = el.style.fill.take() {
-                crate::dsl::recycle_paint(p);
-            }
-            if let Some(e) = el.style.extra.take() {
-                crate::dsl::recycle_style_extra(e);
+                child_has_overlay |= ov;
+                has_live_shader |= ls;
             }
         }
 
+        let no_scrollbar = el.rare.as_deref().is_some_and(|r| r.no_scrollbar);
         if !clipped_out && el.scroll && !no_scrollbar {
-            if rec && let Some(id) = el.id {
-                let t = self.memo_rec.top_mut();
-                if !t.scroll_ids.contains(&id) {
-                    t.scroll_ids.push(id);
-                }
-            }
             let pad_top = el.pad[0].max(0.0);
             let pad_left = el.pad[3].max(0.0);
             let inner_w = (rect.w - el.pad[1].max(0.0) - pad_left).max(0.0);
@@ -4460,22 +4372,77 @@ impl Ui {
         if has_layer {
             ctx.cmds(is_overlay).push(PaintCmd::PopLayer);
         }
-        if let Some(slot) = group_slot {
-            let len = ctx.base_cmds.len() - start;
-            if len >= 4
-                && let Some(bounds) = scoped_ink.rect()
-            {
-                let hash =
-                    hash_group_span(&ctx.base_cmds, &ctx.groups, slot + 1, start, len, bounds);
-                ctx.groups[slot] = GroupSpan {
-                    start,
-                    len,
-                    bounds,
-                    hash,
-                };
-            }
-            parent_ink.merge(scoped_ink);
+
+        let has_overlay = is_overlay
+            || child_has_overlay
+            || ctx.overlay_cmds.len() > ov_cmd0
+            || ctx.overlay_hits.len() > ov_hit0
+            || self.overlay_rects.len() > ov_rect0;
+        let cmd_len = ctx.curr.cmds.len() - start;
+
+        if let Some(gslot) = group_slot
+            && !has_overlay
+            && !has_live_shader
+            && cmd_len >= 4
+            && let Some(bounds) = slot_ink.rect()
+        {
+            let hash = hash_group_span(
+                &ctx.curr.cmds,
+                &ctx.curr.groups,
+                gslot + 1,
+                start,
+                cmd_len,
+                bounds,
+            );
+            ctx.curr.groups[gslot] = GroupSpan {
+                start,
+                len: cmd_len,
+                bounds,
+                hash,
+            };
         }
+
+        let drawing = crate::KeyedSpan::fresh_drawing();
+        if publish_memo_here && !has_overlay && !has_live_shader {
+            ctx.curr
+                .memo_spans
+                .truncate(starts.memo_spans.start as usize);
+            if cmd_len > 0 {
+                ctx.curr.memo_spans.push(MemoKeyedSpan {
+                    start: starts.cmds.start,
+                    len: cmd_len as u32,
+                    drawing,
+                });
+            }
+        }
+
+        self.plane_ctx = outer_plane_ctx;
+        let ranges = ctx.curr.finish_ranges(starts);
+        let node_count = (self.last_scene.node_count - nc0) as u32;
+        {
+            let s = self.slots.slot_mut(slot_id);
+            s.emit.ranges = ranges;
+            s.emit.emit_frame = curr_emit_frame;
+            s.emit.drawing = drawing;
+            s.emit.node_count = node_count;
+            s.emit.ink = slot_ink;
+            s.emit.parent_id = parent;
+            s.emit.parent_disabled = parent_disabled;
+            s.emit.clip_bits = rect_bits(clip_rect);
+            s.emit.theme_gen = self.theme_gen;
+            s.emit.plane_ctx = outer_plane_ctx;
+            s.emit.valid = !in_overlay && !has_overlay && !has_live_shader;
+            s.emit.has_overlay = has_overlay;
+            s.emit.has_live_shader = has_live_shader;
+            s.child_shift = EmitShift::default();
+            s.propagated_frame = None;
+            s.dirty = DirtyFlags::NONE;
+        }
+        self.slots.stats.emitted_slots += 1;
+        if !is_overlay && !clipped_out {
+            parent_ink.merge(slot_ink);
+        }
+        (has_overlay, has_live_shader)
     }
 
     #[inline]
@@ -4725,22 +4692,22 @@ pub fn dialog(
         El::empty().overlay()
     }
 }
-struct EmitCtx<'a> {
+struct EmitCtx {
     cache_sized: bool,
-    nodes: &'a [LayoutNode],
-    base_cmds: Vec<PaintCmd>,
+    prev: EmitBuffers,
+    curr: EmitBuffers,
     overlay_cmds: Vec<PaintCmd>,
-    base_hits: Vec<HitEntry>,
     overlay_hits: Vec<HitEntry>,
-    groups: Vec<GroupSpan>,
+    overlay_lanes: Vec<LaneBinding>,
+    overlay_keyed: Vec<MemoKeyedSpan>,
 }
-impl EmitCtx<'_> {
+impl EmitCtx {
     #[inline]
     fn cmds(&mut self, ov: bool) -> &mut Vec<PaintCmd> {
         if ov {
             &mut self.overlay_cmds
         } else {
-            &mut self.base_cmds
+            &mut self.curr.cmds
         }
     }
     #[inline]
@@ -4748,13 +4715,13 @@ impl EmitCtx<'_> {
         if ov {
             &mut self.overlay_hits
         } else {
-            &mut self.base_hits
+            &mut self.curr.hits
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct Ink {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ink {
     b: [f32; 4],
     open: bool,
 }
@@ -4846,62 +4813,62 @@ fn grow_core_rect(r: Rect, p: f32) -> Rect {
     }
 }
 
-fn collect_watched_rects(
+fn collect_watched_slot_rects(
     el: &El,
-    node_idx: usize,
+    slot_id: SlotId,
     memos: &MemoStore,
-    nodes: &[LayoutNode],
+    slots: &SlotTree,
     watched: &[(Id, Option<Rect>)],
     found: &mut [Option<Rect>],
 ) {
     let el = memos.resolve(el);
-    let Some(&laid) = nodes.get(node_idx) else {
+    let Some(s) = slots.get(slot_id) else {
         return;
     };
     if let Some(id) = el.id {
         for (i, &(wid, _)) in watched.iter().enumerate() {
             if wid == id {
-                found[i] = Some(laid.rect);
+                found[i] = Some(s.layout.rect);
             }
         }
     }
-    let first = laid.first_child as usize;
     if matches!(el.kind, ElKind::Fits) {
-        if let Some(idx) = laid.fits_chosen
-            && laid.child_count > 0
+        if let Some(idx) = s.layout.fits_chosen
+            && let Some(&cid) = s.children.get(idx)
         {
-            collect_watched_rects(&el.children[idx], first, memos, nodes, watched, found);
+            collect_watched_slot_rects(&el.children[idx], cid, memos, slots, watched, found);
         }
     } else {
         for (i, c) in el.children.iter().enumerate() {
-            collect_watched_rects(c, first + i, memos, nodes, watched, found);
+            if let Some(&cid) = s.children.get(i) {
+                collect_watched_slot_rects(c, cid, memos, slots, watched, found);
+            }
         }
     }
 }
 
-fn collect_union_rects(
+fn collect_union_slot_rects(
     el: &El,
-    node_idx: usize,
+    slot_id: SlotId,
     memos: &MemoStore,
-    nodes: &[crate::layout_el::LayoutNode],
+    slots: &SlotTree,
     out: &mut Vec<morf_geometry::Rect>,
 ) {
-    let first = nodes[node_idx].first_child as usize;
+    let children = &slots.slot(slot_id).children;
     for (i, c) in el.children.iter().enumerate() {
         let mc = memos.resolve(c);
         if mc.overlay {
             continue;
         }
-        let idx = first + i;
-        if idx >= nodes.len() {
+        let Some(&cid) = children.get(i) else {
             continue;
-        }
-        let cr = nodes[idx].rect;
+        };
+        let cr = slots.slot(cid).layout.rect;
         if cr.w <= 0.0 || cr.h <= 0.0 {
             continue;
         }
         if mc.rare.as_deref().is_some_and(|r| r.union_weld) && !mc.children.is_empty() {
-            collect_union_rects(mc, idx, memos, nodes, out);
+            collect_union_slot_rects(mc, cid, memos, slots, out);
         } else {
             out.push(morf_geometry::Rect {
                 x: cr.x,
@@ -5001,53 +4968,66 @@ fn rotated_text_draw(
 }
 
 impl Ui {
-    fn apply_layout_springs(
-        &mut self,
-        root: &El,
-        nodes: &mut [crate::layout_el::LayoutNode],
-    ) -> bool {
-        if nodes.is_empty() {
+    fn apply_layout_springs(&mut self, root: &El, root_slot: SlotId) -> bool {
+        if !self.slots.slot(root_slot).has_spring_descendant {
             return false;
         }
         let dt = self.last_dt.clamp(0.0, 0.05);
         let motion_on = self.motion != MotionPolicy::Off;
         let mut any_moving = false;
         let memos = &self.memos;
+        let slots = &mut self.slots;
         let springs = &mut self.layout_springs;
-        fn shift_subtree(nodes: &mut [crate::layout_el::LayoutNode], idx: usize, dx: f32, dy: f32) {
-            let n = nodes[idx];
-            nodes[idx].rect.x += dx;
-            nodes[idx].rect.y += dy;
-            let first = n.first_child as usize;
-            let count = n.child_count as usize;
-            for i in 0..count {
-                if first + i < nodes.len() {
-                    shift_subtree(nodes, first + i, dx, dy);
+
+        fn shift_slot_subtree(slots: &mut SlotTree, slot_id: SlotId, dx: f32, dy: f32) {
+            let (changed, parent, children) = {
+                let s = slots.slot_mut(slot_id);
+                let new_x = s.target_rect.x + dx;
+                let new_y = s.target_rect.y + dy;
+                let changed = f32_bits(s.layout.rect.x) != f32_bits(new_x)
+                    || f32_bits(s.layout.rect.y) != f32_bits(new_y);
+                s.layout.rect.x = new_x;
+                s.layout.rect.y = new_y;
+                if changed {
+                    s.dirty
+                        .insert(DirtyFlags::DIRTY_PAINT.union(DirtyFlags::DIRTY_HIT));
                 }
+                (changed, s.parent, s.children.clone())
+            };
+            if changed {
+                slots.mark_ancestors(
+                    parent,
+                    DirtyFlags::DIRTY_SUBTREE_PAINT.union(DirtyFlags::DIRTY_SUBTREE_HIT),
+                );
+            }
+            for cid in children {
+                shift_slot_subtree(slots, cid, dx, dy);
             }
         }
+
         #[expect(
             clippy::too_many_arguments,
             reason = "internal tree walk borrows disjoint Ui fields"
         )]
         fn walk_springs(
             el: &El,
-            idx: usize,
+            slot_id: SlotId,
             memos: &MemoStore,
-            nodes: &mut [crate::layout_el::LayoutNode],
+            slots: &mut SlotTree,
             springs: &mut FastMap<Id, LayoutSpringState>,
             dt: f32,
             motion_on: bool,
             any_moving: &mut bool,
         ) {
-            let el = memos.resolve(el);
-            if idx >= nodes.len() {
+            if !slots.slot(slot_id).has_spring_descendant {
                 return;
             }
+            let el = memos.resolve(el);
             if let Some(id) = el.id
                 && let Some((period_s, damping)) = el.rare.as_deref().and_then(|r| r.layout_spring)
             {
-                let target = [nodes[idx].rect.x, nodes[idx].rect.y];
+                let tr = slots.slot(slot_id).target_rect;
+                let target = [tr.x, tr.y];
                 if !motion_on {
                     springs.insert(
                         id,
@@ -5057,6 +5037,7 @@ impl Ui {
                             vel: [0.0; 2],
                         },
                     );
+                    shift_slot_subtree(slots, slot_id, 0.0, 0.0);
                 } else {
                     let st = springs.entry(id).or_insert(LayoutSpringState {
                         target,
@@ -5090,34 +5071,26 @@ impl Ui {
                         {
                             st.offset = [0.0; 2];
                             st.vel = [0.0; 2];
+                            shift_slot_subtree(slots, slot_id, 0.0, 0.0);
                         } else {
-                            shift_subtree(nodes, idx, st.offset[0], st.offset[1]);
+                            shift_slot_subtree(slots, slot_id, st.offset[0], st.offset[1]);
                             *any_moving = true;
                         }
+                    } else {
+                        shift_slot_subtree(slots, slot_id, 0.0, 0.0);
                     }
                 }
             }
-            let first = nodes[idx].first_child as usize;
-            for (i, c) in el.children.iter().enumerate() {
-                if first + i < nodes.len() {
-                    walk_springs(
-                        c,
-                        first + i,
-                        memos,
-                        nodes,
-                        springs,
-                        dt,
-                        motion_on,
-                        any_moving,
-                    );
-                }
+            for (i, child) in el.children.iter().enumerate() {
+                let cid = slots.slot(slot_id).children[i];
+                walk_springs(child, cid, memos, slots, springs, dt, motion_on, any_moving);
             }
         }
         walk_springs(
             root,
-            0,
+            root_slot,
             memos,
-            nodes,
+            slots,
             springs,
             dt,
             motion_on,
