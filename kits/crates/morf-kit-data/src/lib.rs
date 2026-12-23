@@ -3,17 +3,19 @@
 //! scales, waveforms, curves, tiles, heatmaps, rulers, virtual lists and splitters so far; spectrum, bins and
 //! curve editors follow (design-system spec, tasks 3, 6).
 
+mod bipolar_meter;
 mod keyframe_filmstrip;
 mod response_plot;
 pub mod s2_icons;
 pub mod scope_pipeline;
 pub mod signal_plot;
 pub mod studio_fonts;
+pub use bipolar_meter::BipolarMeter;
 pub use keyframe_filmstrip::{
     FilmstripAction, FilmstripOutput, KEYFRAME_FILMSTRIP_H, KeyframeThumb, SINGLE_KEYFRAME_HINT,
     filmstrip_card_rect, filmstrip_card_rect_warped, keyframe_filmstrip, keyframe_filmstrip_warped,
 };
-pub use response_plot::{ResponsePlotCanvas, response_plot_canvas};
+pub use response_plot::{ResponsePlotCanvas, marked_ranges, response_plot_canvas};
 pub use s2_icons::{S2_ICONS_TTF, S2Icon, s2_icon_font};
 pub use scope_pipeline::{
     ScopeConfig, ScopeFace, ScopeFrame, ScopeGate, ScopePipeline, ScopeReducer, ScopeStyle,
@@ -734,6 +736,122 @@ pub fn ruler(t: &Tokens, ticks: Vec<(f32, String)>) -> El {
     })
     .w(Len::Pct(100.0))
     .h(t.size.line)
+}
+
+/// The scale beside a plot: `ticks[i].1` centred on `ticks[i].0` (`0..=1`) of the length, in the
+/// caption size and the dim tone. The first and last label stay inside. Along the bottom it is as
+/// wide as its parent and one line high; `upright` it is as high as its parent, as wide as its
+/// longest label, and aligned right, against the plot. Labels that would touch are left out.
+#[must_use]
+pub fn axis(t: &Tokens, ticks: Vec<(f32, String)>, upright: bool) -> El {
+    let (ink, size, gap) = (t.tone(Tone::Dim), t.text.caption, t.space.s);
+    let font = t.fonts.get(Face::Mono).cloned();
+    let labels: Vec<_> = ticks
+        .iter()
+        .filter_map(|(at, s)| Some((*at, outline(font.as_ref()?, s, size)?)))
+        .collect();
+    let widest = labels.iter().fold(0.0_f32, |w, (_, (_, b))| w.max(b.w));
+    let key = ticks
+        .iter()
+        .fold(
+            CanvasKey::new(0x6178_6973)
+                .font(font.as_ref())
+                .color(ink)
+                .f32(size)
+                .f32(gap)
+                .u64(u64::from(upright)),
+            |k, (at, s)| k.f32(*at).str(s),
+        )
+        .finish();
+    let el = canvas_keyed(key, move |r| {
+        let mut out = Vec::with_capacity(labels.len());
+        let mut end = f32::NEG_INFINITY;
+        for (at, (path, b)) in &labels {
+            let (from, room, own) = if upright {
+                (r.y, r.h, b.h)
+            } else {
+                (r.x, r.w, b.w)
+            };
+            let start = (from + at * room - own / 2.0).clamp(from, from + (room - own).max(0.0));
+            if start < end + gap {
+                continue;
+            }
+            end = start + own;
+            let (x, y) = if upright {
+                (r.x + r.w - gap - b.w, start)
+            } else {
+                (start, r.y + (r.h - b.h) / 2.0)
+            };
+            out.push(morf_kit::paint::fill_at(path, x - b.x, y - b.y, ink));
+        }
+        out
+    });
+    if upright {
+        el.w(widest + gap).h(Len::Fill).fixed()
+    } else {
+        el.w(Len::Fill).h(t.size.line)
+    }
+}
+
+/// Handles at `pts`, each in `0..=1` of the width (x) and of the height (y, 0 at the top), for the
+/// points of a [`curve`]. The one at `lit` has a halo.
+#[must_use]
+pub fn nodes(t: &Tokens, pts: Vec<(f32, f32)>, tone: Tone, lit: Option<usize>) -> El {
+    let (ink, ground) = (t.tone(tone), t.tone(Tone::Canvas));
+    let (radius, line) = (t.size.dot * 0.75, t.stroke.regular);
+    let key = pts
+        .iter()
+        .fold(
+            CanvasKey::new(0x6E6F_6465)
+                .color(ink)
+                .color(ground)
+                .f32(radius)
+                .f32(line)
+                .u64(lit.map_or(u64::MAX, |i| i as u64)),
+            |k, &(x, y)| k.f32(x).f32(y),
+        )
+        .finish();
+    canvas_keyed(key, move |r| {
+        let mut out = Vec::with_capacity(3 * pts.len());
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            let at = Point::new(r.x + x * r.w, r.y + y * r.h);
+            let mut disc = |r, ink| out.push(Draw::fill(morf_kit::paint::disc(at, r), solid(ink)));
+            if lit == Some(i) {
+                disc(2.0 * radius + line, ink.with_alpha(0.25));
+            }
+            // A ring of ground keeps it apart from the line it sits on.
+            disc(radius + line, ground);
+            disc(radius, ink);
+        }
+        out
+    })
+    .full()
+    .pass_through()
+}
+
+/// A light wash between the line through `pts` and the height `level`, in the coordinates of a
+/// [`curve`]: the side of a limit that nothing gets to.
+#[must_use]
+pub fn shade(t: &Tokens, pts: Arc<[(f32, f32)]>, level: f32, tone: Tone) -> El {
+    let ink = t.tone(tone).with_alpha(0.02);
+    let key = CanvasKey::new(0x7368_6164).color(ink).f32(level);
+    let key = pts.iter().fold(key, |k, &(x, y)| k.f32(x).f32(y));
+    canvas_keyed(key.finish(), move |r| {
+        let (Some(first), Some(last)) = (pts.first(), pts.last()) else {
+            return vec![];
+        };
+        let at = |x: f32, y: f32| Point::new(r.x + x * r.w, r.y + y * r.h);
+        let mut area = Path::new();
+        area.move_to(at(first.0, level));
+        for &(x, y) in pts.iter() {
+            area.line_to(at(x, y));
+        }
+        area.line_to(at(last.0, level));
+        area.close();
+        vec![Draw::fill(area, solid(ink))]
+    })
+    .full()
+    .pass_through()
 }
 
 /// A scrolling column of `count` rows, each `row_h` high, that builds only the rows in view (and

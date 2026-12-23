@@ -104,6 +104,7 @@ struct Spec<'a> {
     bare: bool,
     wrap: bool,
     vertical: bool,
+    spread: bool,
 }
 
 /// Builds a control; see [`value`].
@@ -175,6 +176,12 @@ impl<'a, V: Value> ValueControl<'a, V> {
     /// Orients a [`ControlFace::Bar`] vertically (bottom-to-top fill, upward drag increases).
     pub fn vertical(mut self) -> Self {
         self.spec.vertical = true;
+        self
+    }
+    /// A horizontal [`ControlFace::Bar`] with its name at the left and its value at the right,
+    /// both always shown.
+    pub fn spread(mut self) -> Self {
+        self.spec.spread = true;
         self
     }
     pub fn size(mut self, size: ControlSize) -> Self {
@@ -735,12 +742,16 @@ impl Draw<'_, '_> {
             layers.push(col([spacer(), mod_bar]).full().pass_through());
         }
 
-        let text_layer = row([self.bar_center_text(ui, ink)])
-            .center()
-            .pad((t.space.s, 0.0))
-            .full()
-            .pass_through();
-        layers.push(text_layer);
+        let text = if self.spec.spread {
+            let name = ink_text(t, self.name.as_str(), Type::Label, Face::Body, ink).lines(1);
+            let value = self.readout_styled(ui, false, Type::Label, ink);
+            row([name.min_w(0.0), spacer(), value.shrink(0.0)])
+                .gap(t.rhythm().pair)
+                .align(Align::Center)
+        } else {
+            row([self.bar_center_text(ui, ink)]).center()
+        };
+        layers.push(text.pad((t.space.s, 0.0)).full().pass_through());
 
         let body = stack(layers).h(self.bar_height()).clip();
         self.grip(plane::apply(body, &surf), Cursor::EwResize)

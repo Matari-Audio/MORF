@@ -131,6 +131,12 @@ pub fn strip_nowrap(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
     row(children).gap(t.rhythm().peer).align(Align::Center)
 }
 
+/// Groups on a single line, set apart by the space between regions rather than between siblings.
+#[must_use]
+pub fn sections_in_line(t: &Tokens, groups: impl IntoIterator<Item = El>) -> El {
+    row(groups).gap(t.rhythm().section).align(Align::Center)
+}
+
 /// A header, footer or tool bar: `start` and `end` controls at either side of one surface.
 #[must_use]
 pub fn bar(
@@ -180,6 +186,18 @@ pub fn popover(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
     let r = t.rhythm();
     let body = col(children).gap(r.pair).align(Align::Stretch);
     surface(t, Role::Floating, body, r.peer)
+}
+
+/// A [`popover`] that stays open over live content. At `live` 0 it is dim, and what is behind it
+/// shows through blurred; at 1 it is solid. Ease `live` with the pointer.
+#[must_use]
+pub fn frosted(t: &Tokens, live: f32, children: impl IntoIterator<Item = El>) -> El {
+    let live = live.clamp(0.0, 1.0);
+    popover(t, children)
+        .fill(t.tone(Tone::Overlay).with_alpha(0.7 + 0.3 * live))
+        // Not `backdrop_blur`, which draws a glass highlight along the top.
+        .backdrop_effect(morf::Effect::Blur { radius: t.space.l })
+        .opacity(0.7 + 0.3 * live)
 }
 
 /// Pairs a module or card `header` with its `body` using `t.space.l` (12 px on an 8 px grid,
