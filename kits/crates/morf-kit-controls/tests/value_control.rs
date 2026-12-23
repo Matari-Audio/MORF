@@ -524,3 +524,63 @@ fn bar_slider_bipolar_centers_at_half() {
         "bipolar bar at 0.5 must be balanced left/right of center"
     );
 }
+
+#[test]
+fn bar_slider_uses_vivid_opaque_flat_fill_and_crisp_corners() {
+    use morf::Color;
+    use morf::dsl::Radius;
+    use morf::prelude::Fill;
+
+    let mut t = Tokens::studio();
+    let accent = Color::oklch(0.68, 0.17, 305.0);
+    t.color.accent = accent;
+    t.radius.control = 6.0;
+
+    let mut raw = 0.6_f32;
+    let mut captured: Option<El> = None;
+    let mut build = |ui: &mut Ui| {
+        let mut v = Ranged::new("cutoff", &mut raw, 0.0..=1.0);
+        let el = bar_slider(&mut v)
+            .label("Cutoff")
+            .modulated(ModSpan::new(0.2))
+            .el(ui, &t);
+        captured = Some(el.clone());
+        page(el)
+    };
+    let _ = Host::new(&mut build);
+    let root = captured.expect("bar_slider element captured");
+
+    // Outer track radius stays crisp (<= 2px), never pill-rounded.
+    match root.style.radius {
+        Some(Radius::Px(r)) => assert!(
+            r <= 2.01,
+            "bar_slider outer radius must stay <= 2px, got {r}"
+        ),
+        other => panic!("expected crisp Radius::Px(<=2.0) on bar_slider, got {other:?}"),
+    }
+
+    // Inner fill blocks must be explicitly square (Radius::Px(0.0)) and full-chroma opaque.
+    let fill_row = &root.children[0];
+    let fill_block = &fill_row.children[0];
+    assert_eq!(
+        fill_block.style.radius,
+        Some(Radius::Px(0.0)),
+        "inner bar fill must have explicit square radius(0.0)"
+    );
+    match &fill_block.style.fill {
+        Some(Fill::Color(c)) => {
+            assert!(
+                c.0.a >= 0.99,
+                "bar fill must be opaque vivid color, not dim alpha wash (got alpha {})",
+                c.0.a
+            );
+            assert!(
+                (c.0.c - accent.0.c).abs() < 0.01,
+                "bar fill must preserve full accent chroma (expected {}, got {})",
+                accent.0.c,
+                c.0.c
+            );
+        }
+        other => panic!("expected solid Fill::Color on bar fill, got {other:?}"),
+    }
+}
