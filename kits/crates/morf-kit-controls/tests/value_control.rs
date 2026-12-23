@@ -5,7 +5,7 @@ use morf_kit::testing::{Call, Host, Recorder};
 use morf_kit::{ModReach, ModSpan, Ranged, Tokens, Tone};
 use morf_kit_controls::{
     ControlFace, ControlSize, bar_slider, cell, choice, choice_value, control_grid, knob_row,
-    option, param_strip, segmented, stepper, value,
+    option, param_strip, segmented, stepper, value, vbar_slider,
 };
 
 const FACES: [ControlFace; 6] = [
@@ -582,5 +582,236 @@ fn bar_slider_uses_vivid_opaque_flat_fill_and_crisp_corners() {
             );
         }
         other => panic!("expected solid Fill::Color on bar fill, got {other:?}"),
+    }
+}
+
+#[test]
+fn vbar_slider_drags_vertically_fills_bottom_to_top_and_swaps_label_on_drag() {
+    use std::cell::RefCell;
+
+    use morf::Color;
+    use morf::dsl::Radius;
+    use morf::prelude::Fill;
+
+    let mut t = Tokens::studio();
+    let accent = Color::oklch(0.68, 0.17, 305.0);
+    t.color.accent = accent;
+    t.radius.control = 6.0;
+
+    let mut raw = 25.0_f32;
+    let last_raw = RefCell::new(raw);
+    let last_texts: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let captured: RefCell<Option<El>> = RefCell::new(None);
+
+    let mut build = |ui: &mut Ui| {
+        let mut v = Ranged::new("mix", &mut raw, 0.0..=100.0);
+        let el = vbar_slider(&mut v)
+            .label("Mix")
+            .modulated(ModSpan::new(0.2))
+            .el(ui, &t)
+            .h(120.0);
+        drop(v);
+        *last_raw.borrow_mut() = raw;
+        let mut texts = Vec::new();
+        collect_texts(&el, &mut texts);
+        *last_texts.borrow_mut() = texts;
+        *captured.borrow_mut() = Some(el.clone());
+        page(el)
+    };
+    let mut h = Host::new(&mut build);
+    let root = captured.borrow().clone().expect("vbar_slider element");
+    let rect = h.bench.rect("mix");
+    assert!(
+        (rect.h - 120.0).abs() < 0.51,
+        "vbar_slider must honor caller height, got {}",
+        rect.h
+    );
+
+    // Outer track radius stays crisp (<= 2px), never pill-rounded.
+    match root.style.radius {
+        Some(Radius::Px(r)) => assert!(
+            r <= 2.01,
+            "vbar_slider outer radius must stay <= 2px, got {r}"
+        ),
+        other => panic!("expected crisp Radius::Px(<=2.0) on vbar_slider, got {other:?}"),
+    }
+
+    // Bottom-to-top fill: child 0 is empty top share, child 1 is vivid full-chroma opaque fill.
+    let fill_col = &root.children[0];
+    assert_eq!(fill_col.children.len(), 2);
+    let top_empty = &fill_col.children[0];
+    let bottom_fill = &fill_col.children[1];
+    assert_eq!(top_empty.style.radius, Some(Radius::Px(0.0)));
+    assert_eq!(bottom_fill.style.radius, Some(Radius::Px(0.0)));
+    assert!(
+        top_empty.style.fill.is_none(),
+        "top share of unipolar vbar_slider must be empty well"
+    );
+    match &bottom_fill.style.fill {
+        Some(Fill::Color(c)) => {
+            assert!(
+                c.0.a >= 0.99,
+                "vbar fill must be opaque vivid color (got alpha {})",
+                c.0.a
+            );
+            assert!(
+                (c.0.c - accent.0.c).abs() < 0.01,
+                "vbar fill must preserve full accent chroma (expected {}, got {})",
+                accent.0.c,
+                c.0.c
+            );
+        }
+        other => panic!("expected solid Fill::Color on vbar fill, got {other:?}"),
+    }
+
+    // Modulation strip along the right edge must also have zero inner rounding.
+    let mod_layer = &root.children[1];
+    let mod_col = &mod_layer.children[1];
+    for child in &mod_col.children {
+        assert_eq!(
+            child.style.radius,
+            Some(Radius::Px(0.0)),
+            "vbar modulation strip segments must have square radius(0.0)"
+        );
+    }
+
+    // At rest, rendered bottom strip carries accent fill while top strip stays well color.
+    let shot = h.bench.render(1.0);
+    let x = (rect.x + rect.w * 0.25) as u32;
+    let top_px = shot.pixel(x, (rect.y + 8.0) as u32);
+    let bottom_px = shot.pixel(x, (rect.y + rect.h - 8.0) as u32);
+    assert_ne!(
+        top_px, bottom_px,
+        "vbar_slider at 0.25 must fill bottom-to-top, leaving top empty"
+    );
+
+    // Idle text is the label.
+    let p = h.centre("mix");
+    h.go(p, &mut build);
+    assert_eq!(*last_texts.borrow(), vec!["Mix".to_owned()]);
+
+    // Drag up increases value and swaps label -> readout; drag down decreases value.
+    h.press(p, &mut build);
+    let at_press = *last_raw.borrow();
+    let up = Vec2::new(p.x, p.y - 30.0);
+    h.go(up, &mut build);
+    let after_up = *last_raw.borrow();
+    {
+        let drag_texts = last_texts.borrow();
+        assert!(
+            !drag_texts.is_empty() && *drag_texts != vec!["Mix".to_owned()],
+            "during drag vbar_slider must show live value instead of label, got {drag_texts:?}"
+        );
+    }
+    let down = Vec2::new(p.x, p.y + 30.0);
+    h.go(down, &mut build);
+    let after_down = *last_raw.borrow();
+    h.release(down, &mut build);
+
+    assert!(
+        after_up > at_press,
+        "upward drag must increase vbar_slider ({at_press} -> {after_up})"
+    );
+    assert!(
+        after_down < at_press,
+        "downward drag must decrease vbar_slider ({at_press} -> {after_down})"
+    );
+}
+
+#[test]
+fn vbar_slider_bipolar_and_modulation_smoke_and_layout() {
+    use morf::dsl::Radius;
+
+    let t = Tokens::studio();
+    let mut widths = Vec::new();
+    for size in [
+        ControlSize::Compact,
+        ControlSize::Regular,
+        ControlSize::Hero,
+    ] {
+        let mut raw = 0.5_f32;
+        let mut build = |ui: &mut Ui| {
+            let mut v = Ranged::new("gain", &mut raw, 0.0..=1.0);
+            page(vbar_slider(&mut v).label("Gain").size(size).el(ui, &t))
+        };
+        let r = Host::new(&mut build).bench.rect("gain");
+        widths.push(r.w);
+    }
+    assert!(widths.is_sorted() && widths[0] < widths[2], "{widths:?}");
+
+    let shot = |norm: f32, bipolar: bool, modulation: Option<ModReach>| {
+        let mut raw = norm;
+        let mut captured: Option<El> = None;
+        let mut build = |ui: &mut Ui| {
+            let mut v = Ranged::new("pan", &mut raw, 0.0..=1.0).bipolar(bipolar);
+            let mut c = vbar_slider(&mut v).label("Pan");
+            if let Some(m) = modulation {
+                c = c.modulated(m);
+            }
+            let el = c.el(ui, &t).h(120.0);
+            captured = Some(el.clone());
+            page(el)
+        };
+        let mut h = Host::new(&mut build);
+        let r = h.bench.rect("pan");
+        (h.bench.render(1.0), r, captured.expect("captured"))
+    };
+
+    // Bipolar at 0.5 is balanced top/bottom and differs from unipolar at 0.5.
+    let (bi_mid, r_mid, el_mid) = shot(0.5, true, None);
+    let (uni_mid, _, _) = shot(0.5, false, None);
+    assert!(
+        bi_mid.data() != uni_mid.data(),
+        "bipolar vbar at 0.5 must differ from unipolar half-filled vbar"
+    );
+    let x = (r_mid.x + r_mid.w * 0.25) as u32;
+    let upper = bi_mid.pixel(x, (r_mid.y + r_mid.h * 0.25) as u32);
+    let lower = bi_mid.pixel(x, (r_mid.y + r_mid.h * 0.75) as u32);
+    assert!(
+        upper
+            .iter()
+            .zip(lower.iter())
+            .all(|(a, b)| a.abs_diff(*b) <= 2),
+        "bipolar vbar at 0.5 must be balanced (got upper {upper:?}, lower {lower:?})"
+    );
+    assert_eq!(el_mid.children[0].children.len(), 3);
+    assert!(el_mid.children[0].children[0].style.fill.is_none());
+    assert!(el_mid.children[0].children[2].style.fill.is_none());
+    for child in &el_mid.children[0].children {
+        assert_eq!(child.style.radius, Some(Radius::Px(0.0)));
+    }
+
+    // Bipolar above/below center fills upward and downward respectively.
+    let (bi_hi, r_hi, el_hi) = shot(0.8, true, None);
+    let (bi_lo, r_lo, el_lo) = shot(0.2, true, None);
+    assert!(el_hi.children[0].children[1].style.fill.is_some());
+    assert!(el_hi.children[0].children[3].style.fill.is_none());
+    assert!(el_lo.children[0].children[0].style.fill.is_none());
+    assert!(el_lo.children[0].children[2].style.fill.is_some());
+    assert_ne!(
+        bi_hi.pixel(x, (r_hi.y + r_hi.h * 0.35) as u32),
+        bi_hi.pixel(x, (r_hi.y + r_hi.h * 0.65) as u32)
+    );
+    assert_ne!(
+        bi_lo.pixel(x, (r_lo.y + r_lo.h * 0.35) as u32),
+        bi_lo.pixel(x, (r_lo.y + r_lo.h * 0.65) as u32)
+    );
+    for child in el_hi.children[0]
+        .children
+        .iter()
+        .chain(&el_lo.children[0].children)
+    {
+        assert_eq!(child.style.radius, Some(Radius::Px(0.0)));
+    }
+
+    // ModReach renders cleanly with distinct pixels and zero inner rounding.
+    let (with_mod, _, el_mod) = shot(0.4, false, Some(ModReach::new(0.2, 0.85)));
+    let (no_mod, _, _) = shot(0.4, false, None);
+    assert!(
+        with_mod.data() != no_mod.data(),
+        "ModReach must change vbar_slider pixels"
+    );
+    for child in &el_mod.children[1].children[1].children {
+        assert_eq!(child.style.radius, Some(Radius::Px(0.0)));
     }
 }

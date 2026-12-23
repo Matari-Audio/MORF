@@ -43,5 +43,5 @@ pub use studio_chrome::{
     s2_icon_btn, s2_toggle_btn, settings_btn,
 };
 pub use value_control::{
-    ControlFace, ControlSize, Modulation, ValueControl, bar_slider, stepper, value,
+    ControlFace, ControlSize, Modulation, ValueControl, bar_slider, stepper, value, vbar_slider,
 };
