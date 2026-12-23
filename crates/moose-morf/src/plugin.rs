@@ -27,6 +27,7 @@ use morf_os::{
 
 use moose_params::ParamIndex;
 
+use crate::update_prompt::UpdatePrompt;
 use crate::{GpuComputeHandle, MorfEditor, ParamEdit, TypedBridge};
 
 /// A plugin's param enum: the moose-derived `<Params>ParamId` plus a dense [`ParamIndex`].
@@ -404,6 +405,7 @@ pub(crate) struct DynView {
     fallback_bounds: Option<morf::HostBounds>,
     suppress_host_bounds: bool,
     host_resize: Option<Box<dyn FnMut(u32, u32)>>,
+    updates: Option<UpdatePrompt>,
 }
 
 impl DynView {
@@ -413,16 +415,23 @@ impl DynView {
             fallback_bounds: None,
             suppress_host_bounds: false,
             host_resize: None,
+            updates: None,
         }
     }
 }
 
 impl View for DynView {
     fn build(&mut self, ui: &mut Ui) -> morf::El {
-        self.inner.build(ui)
+        let root = self.inner.build(ui);
+        match &mut self.updates {
+            Some(updates) => updates.over(ui, root),
+            None => root,
+        }
     }
     fn changed(&mut self) -> bool {
-        self.inner.changed()
+        // Both, always: a view may do its polling in `changed`.
+        let update = self.updates.as_ref().is_some_and(UpdatePrompt::changed);
+        self.inner.changed() || update
     }
     fn wants_frame(&self) -> bool {
         self.inner.wants_frame()
@@ -477,7 +486,7 @@ impl View for DynView {
         self.inner.claims_key(key, mods)
     }
     fn still(&self, ui: &Ui) -> bool {
-        self.inner.still(ui)
+        self.inner.still(ui) && !self.updates.as_ref().is_some_and(UpdatePrompt::changed)
     }
     fn hover_only_on_target_change(&self, ui: &Ui) -> bool {
         self.inner.hover_only_on_target_change(ui)
@@ -1228,6 +1237,13 @@ pub(crate) fn build_editor_state_full(
     let host_for_resize = context.clone();
     let self_resize_cell = win_handle.self_resize_cell();
     let user_scale = bounds_handle.and_then(EditorBoundsHandle::user_scale_override);
+    // A docked strip is too thin for the card; the embedded editor shows it.
+    let updates = (!is_docked)
+        .then(UpdatePrompt::for_current_plugin)
+        .flatten();
+    let update_checker = updates
+        .as_ref()
+        .map(|prompt| (prompt.checker(), prompt.wake_slot()));
     let mut ed = Box::new(MorfEditor::from_window_with_compute_and_host_scale(
         win,
         init_size.0,
@@ -1258,9 +1274,16 @@ pub(crate) fn build_editor_state_full(
                 fallback_bounds: host_bounds,
                 suppress_host_bounds: is_docked,
                 host_resize,
+                updates,
             }
         },
     )?);
+    if let Some((checker, slot)) = update_checker {
+        let wake = ed.wake_handle();
+        let _ = slot.set(Box::new(move || wake.wake()));
+        let wake = ed.wake_handle();
+        checker.check_if_due(move || wake.wake());
+    }
     if let Some(policy) = resize_policy.or_else(|| (!is_docked).then_some(host_bounds?.policy)) {
         ed.set_resize_policy(policy);
     }
@@ -3462,6 +3485,7 @@ impl Editor for PluginEditor {
             fallback_bounds: self.host_bounds,
             suppress_host_bounds: false,
             host_resize: None,
+            updates: None,
         };
         // `cargo moose screenshot --scale` and `*_at_scale` set the override; a headless editor never gets a host scale.
         let scale = moose_core::screenshot::override_scale().unwrap_or(self.scale);

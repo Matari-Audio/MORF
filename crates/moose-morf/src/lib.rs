@@ -23,6 +23,7 @@ pub mod kit;
 pub mod plugin;
 pub mod popup_window;
 pub mod testing;
+pub mod update_prompt;
 
 pub use diagnostics::{diagnostics_log_dir, gpu_forced_cpu, sentinel_dir};
 pub use dock::{
