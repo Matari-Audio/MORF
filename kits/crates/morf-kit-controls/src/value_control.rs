@@ -602,47 +602,56 @@ impl Draw<'_, '_> {
         );
         let well = t.tone(Tone::Well);
         let accent = t.tone(self.spec.accent.unwrap_or(Tone::Accent));
-        let wash_alpha = 0.28 + 0.08 * self.hover;
-        let wash = accent.with_alpha(wash_alpha);
-        let wash_on_well = well.mix(accent, wash_alpha);
+        let dark_well = well.0.l < 0.5;
+        let bar_l = if dark_well {
+            accent.0.l.clamp(0.42, 0.50 + 0.03 * self.hover)
+        } else {
+            accent.0.l.clamp(0.68 - 0.03 * self.hover, 0.78)
+        };
+        let bar_fill = morf::Color::oklch(bar_l, accent.0.c, accent.0.h);
         surf.fill = Some(well.mix(t.tone(Tone::Ink), self.hover * 0.04));
-        surf.radius = t.radius_for(RadiusRole::Control);
-        let ink = plane::readable(t.tone(Tone::Ink), &[well, wash_on_well], plane::AA_TEXT);
+        surf.radius = t.radius_for(RadiusRole::Control).min(2.0);
+        let ink = plane::readable(t.tone(Tone::Ink), &[well, bar_fill], plane::AA_TEXT);
 
         let norm = (self.norm as f32).clamp(0.0, 1.0);
-        let share = |frac: f32| block(0.0, Len::Fill).basis(0.0).grow(frac.max(0.0));
-        let edge_w = t.stroke.bold.max(1.5);
+        let share = |frac: f32| {
+            block(0.0, Len::Fill)
+                .basis(0.0)
+                .grow(frac.max(0.0))
+                .radius(0.0)
+        };
         let fill_layer = match self.polarity {
             Polarity::Unipolar => {
-                let mut parts = Vec::with_capacity(3);
+                let mut parts = Vec::with_capacity(2);
                 if norm > 0.0 {
-                    parts.push(share(norm).fill(wash));
-                    parts.push(block(edge_w, Len::Fill).fill(accent).fixed());
+                    parts.push(share(norm).fill(bar_fill));
                 }
-                parts.push(share(1.0 - norm));
+                if norm < 1.0 {
+                    parts.push(share(1.0 - norm));
+                }
                 row(parts).align(Align::Stretch).full().pass_through()
             }
             Polarity::Bipolar => {
                 let tick = block(t.stroke.hairline, Len::Fill)
                     .fill(t.tone(Tone::Dim).with_alpha(0.45))
+                    .radius(0.0)
                     .fixed();
-                let edge = block(edge_w, Len::Fill).fill(accent).fixed();
-                let parts = if norm >= 0.5 {
+                let parts = if norm > 0.5 {
                     vec![
                         share(0.5),
                         tick,
-                        share(norm - 0.5).fill(wash),
-                        edge,
+                        share(norm - 0.5).fill(bar_fill),
                         share(1.0 - norm),
                     ]
-                } else {
+                } else if norm < 0.5 {
                     vec![
                         share(norm),
-                        edge,
-                        share(0.5 - norm).fill(wash),
+                        share(0.5 - norm).fill(bar_fill),
                         tick,
                         share(0.5),
                     ]
+                } else {
+                    vec![share(0.5), tick, share(0.5)]
                 };
                 row(parts).align(Align::Stretch).full().pass_through()
             }
@@ -666,9 +675,13 @@ impl Draw<'_, '_> {
             if hi > lo {
                 let mod_h = t.stroke.bold.max(2.0);
                 let mod_bar = row([
-                    block(0.0, mod_h).basis(0.0).grow(lo),
-                    block(0.0, mod_h).basis(0.0).grow(hi - lo).fill(mod_color),
-                    block(0.0, mod_h).basis(0.0).grow(1.0 - hi),
+                    block(0.0, mod_h).basis(0.0).grow(lo).radius(0.0),
+                    block(0.0, mod_h)
+                        .basis(0.0)
+                        .grow(hi - lo)
+                        .fill(mod_color)
+                        .radius(0.0),
+                    block(0.0, mod_h).basis(0.0).grow(1.0 - hi).radius(0.0),
                 ])
                 .align(Align::Stretch)
                 .w(Len::Fill)
