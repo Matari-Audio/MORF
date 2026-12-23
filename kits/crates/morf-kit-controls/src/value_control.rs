@@ -33,8 +33,9 @@ pub enum ControlFace {
     Fader,
     /// One box: name, readout, and the value as a line along the bottom.
     Pill,
-    /// One fat horizontal fill-bar showing the centered label at rest and the live mono value
-    /// while dragging or inline-editing.
+    /// One fat fill-bar (horizontal by default, or vertical via [`ValueControl::vertical`] /
+    /// [`vbar_slider`]) showing the centered label at rest and the live mono value while dragging
+    /// or inline-editing.
     Bar,
     /// One box between a `-` and a `+` button.
     Stepper,
@@ -102,6 +103,7 @@ struct Spec<'a> {
     bipolar: Option<bool>,
     bare: bool,
     wrap: bool,
+    vertical: bool,
 }
 
 /// Builds a control; see [`value`].
@@ -155,14 +157,25 @@ pub fn bar_slider<'a, V: Value>(v: V) -> ValueControl<'a, V> {
     value(v).face(ControlFace::Bar).inline_edit()
 }
 
+/// A compact vertical fill-bar slider filling bottom-to-top, showing the centered label at rest
+/// and swapping to the live tabular mono value while dragging or inline-editing.
+pub fn vbar_slider<'a, V: Value>(v: V) -> ValueControl<'a, V> {
+    value(v).face(ControlFace::Bar).vertical().inline_edit()
+}
+
 impl<'a, V: Value> ValueControl<'a, V> {
     pub fn face(mut self, face: ControlFace) -> Self {
         self.spec.face = face;
         self
     }
-    /// Selects the fat centered-label horizontal fill-bar face ([`ControlFace::Bar`]).
+    /// Selects the fat centered-label fill-bar face ([`ControlFace::Bar`]).
     pub fn bar(self) -> Self {
         self.face(ControlFace::Bar)
+    }
+    /// Orients a [`ControlFace::Bar`] vertically (bottom-to-top fill, upward drag increases).
+    pub fn vertical(mut self) -> Self {
+        self.spec.vertical = true;
+        self
     }
     pub fn size(mut self, size: ControlSize) -> Self {
         self.spec.size = size;
@@ -273,7 +286,9 @@ impl Spec<'_> {
     fn travel(&self) -> DragValue {
         self.drag.unwrap_or(match self.face {
             ControlFace::Knob => DragValue::knob(KNOB_THROW),
-            ControlFace::Slider | ControlFace::Bar => DragValue::horizontal().jump(),
+            ControlFace::Slider => DragValue::horizontal().jump(),
+            ControlFace::Bar if self.vertical => DragValue::vertical().jump(),
+            ControlFace::Bar => DragValue::horizontal().jump(),
             ControlFace::Fader => DragValue::vertical(),
             ControlFace::Pill | ControlFace::Stepper => DragValue::vertical().throw(BOX_THROW),
         })
@@ -382,6 +397,7 @@ impl Draw<'_, '_> {
             ControlFace::Slider => self.slider(ui),
             ControlFace::Fader => self.fader(ui),
             ControlFace::Pill => self.pill(ui),
+            ControlFace::Bar if self.spec.vertical => self.vbar(ui),
             ControlFace::Bar => self.bar(ui),
             ControlFace::Stepper => self.stepper(ui),
         }
@@ -588,7 +604,15 @@ impl Draw<'_, '_> {
         }
     }
 
-    fn bar(&self, ui: &Ui) -> El {
+    fn vbar_width(&self) -> f32 {
+        match self.spec.size {
+            ControlSize::Compact => self.t.size.control + 8.0,
+            ControlSize::Regular => self.t.size.control + 14.0,
+            ControlSize::Hero => self.t.size.control + 20.0,
+        }
+    }
+
+    fn bar_surface(&self) -> (plane::Surface, morf::Color, morf::Color) {
         let t = self.t;
         let state = State::interactive(self.hover > 0.0, self.press > 0.0, self.focus, false);
         let mut surf = plane::surface(
@@ -612,6 +636,42 @@ impl Draw<'_, '_> {
         surf.fill = Some(well.mix(t.tone(Tone::Ink), self.hover * 0.04));
         surf.radius = t.radius_for(RadiusRole::Control).min(2.0);
         let ink = plane::readable(t.tone(Tone::Ink), &[well, bar_fill], plane::AA_TEXT);
+        (surf, bar_fill, ink)
+    }
+
+    fn bar_modulation(&self, norm: f32) -> Option<(f32, f32, morf::Color)> {
+        let t = self.t;
+        let modulation = self.spec.modulation?;
+        let (lo, hi, mod_color) = match modulation {
+            Modulation::Span(span) => {
+                let target = (norm + span.delta).clamp(0.0, 1.0);
+                let c = t.tone(span.tone.unwrap_or(t.chrome.mod_tone));
+                (norm.min(target), norm.max(target), c)
+            }
+            Modulation::Reach(reach) => {
+                let c = reach
+                    .color
+                    .unwrap_or_else(|| t.tone(reach.tone.unwrap_or(t.chrome.mod_tone)));
+                (reach.lo.clamp(0.0, 1.0), reach.hi.clamp(0.0, 1.0), c)
+            }
+        };
+        (hi > lo).then_some((lo, hi, mod_color))
+    }
+
+    fn bar_center_text(&self, ui: &Ui, ink: morf::Color) -> El {
+        let t = self.t;
+        if self.edit.is_some() {
+            self.readout_styled(ui, false, Type::Label, ink)
+        } else if self.dragging || self.name.is_empty() {
+            ink_text(t, self.text.as_str(), Type::Label, Face::Mono, ink).lines(1)
+        } else {
+            ink_text(t, self.name.as_str(), Type::Label, Face::Body, ink).lines(1)
+        }
+    }
+
+    fn bar(&self, ui: &Ui) -> El {
+        let t = self.t;
+        let (surf, bar_fill, ink) = self.bar_surface();
 
         let norm = (self.norm as f32).clamp(0.0, 1.0);
         let share = |frac: f32| {
@@ -658,46 +718,24 @@ impl Draw<'_, '_> {
         };
 
         let mut layers = vec![fill_layer];
-        if let Some(modulation) = self.spec.modulation {
-            let (lo, hi, mod_color) = match modulation {
-                Modulation::Span(span) => {
-                    let target = (norm + span.delta).clamp(0.0, 1.0);
-                    let c = t.tone(span.tone.unwrap_or(t.chrome.mod_tone));
-                    (norm.min(target), norm.max(target), c)
-                }
-                Modulation::Reach(reach) => {
-                    let c = reach
-                        .color
-                        .unwrap_or_else(|| t.tone(reach.tone.unwrap_or(t.chrome.mod_tone)));
-                    (reach.lo.clamp(0.0, 1.0), reach.hi.clamp(0.0, 1.0), c)
-                }
-            };
-            if hi > lo {
-                let mod_h = t.stroke.bold.max(2.0);
-                let mod_bar = row([
-                    block(0.0, mod_h).basis(0.0).grow(lo).radius(0.0),
-                    block(0.0, mod_h)
-                        .basis(0.0)
-                        .grow(hi - lo)
-                        .fill(mod_color)
-                        .radius(0.0),
-                    block(0.0, mod_h).basis(0.0).grow(1.0 - hi).radius(0.0),
-                ])
-                .align(Align::Stretch)
-                .w(Len::Fill)
-                .pass_through();
-                layers.push(col([spacer(), mod_bar]).full().pass_through());
-            }
+        if let Some((lo, hi, mod_color)) = self.bar_modulation(norm) {
+            let mod_h = t.stroke.bold.max(2.0);
+            let mod_bar = row([
+                block(0.0, mod_h).basis(0.0).grow(lo).radius(0.0),
+                block(0.0, mod_h)
+                    .basis(0.0)
+                    .grow(hi - lo)
+                    .fill(mod_color)
+                    .radius(0.0),
+                block(0.0, mod_h).basis(0.0).grow(1.0 - hi).radius(0.0),
+            ])
+            .align(Align::Stretch)
+            .w(Len::Fill)
+            .pass_through();
+            layers.push(col([spacer(), mod_bar]).full().pass_through());
         }
 
-        let center_text = if self.edit.is_some() {
-            self.readout_styled(ui, false, Type::Label, ink)
-        } else if self.dragging || self.name.is_empty() {
-            ink_text(t, self.text.as_str(), Type::Label, Face::Mono, ink).lines(1)
-        } else {
-            ink_text(t, self.name.as_str(), Type::Label, Face::Body, ink).lines(1)
-        };
-        let text_layer = row([center_text])
+        let text_layer = row([self.bar_center_text(ui, ink)])
             .center()
             .pad((t.space.s, 0.0))
             .full()
@@ -706,6 +744,86 @@ impl Draw<'_, '_> {
 
         let body = stack(layers).h(self.bar_height()).clip();
         self.grip(plane::apply(body, &surf), Cursor::EwResize)
+    }
+
+    fn vbar(&self, ui: &Ui) -> El {
+        let t = self.t;
+        let (surf, bar_fill, ink) = self.bar_surface();
+
+        let norm = (self.norm as f32).clamp(0.0, 1.0);
+        let share = |frac: f32| {
+            block(Len::Fill, 0.0)
+                .basis(0.0)
+                .grow(frac.max(0.0))
+                .radius(0.0)
+        };
+        let fill_layer = match self.polarity {
+            Polarity::Unipolar => {
+                let mut parts = Vec::with_capacity(2);
+                if norm < 1.0 {
+                    parts.push(share(1.0 - norm));
+                }
+                if norm > 0.0 {
+                    parts.push(share(norm).fill(bar_fill));
+                }
+                col(parts).align(Align::Stretch).full().pass_through()
+            }
+            Polarity::Bipolar => {
+                let tick = block(Len::Fill, t.stroke.hairline)
+                    .fill(t.tone(Tone::Dim).with_alpha(0.45))
+                    .radius(0.0)
+                    .fixed();
+                let parts = if norm > 0.5 {
+                    vec![
+                        share(1.0 - norm),
+                        share(norm - 0.5).fill(bar_fill),
+                        tick,
+                        share(0.5),
+                    ]
+                } else if norm < 0.5 {
+                    vec![
+                        share(0.5),
+                        tick,
+                        share(0.5 - norm).fill(bar_fill),
+                        share(norm),
+                    ]
+                } else {
+                    vec![share(0.5), tick, share(0.5)]
+                };
+                col(parts).align(Align::Stretch).full().pass_through()
+            }
+        };
+
+        let mut layers = vec![fill_layer];
+        if let Some((lo, hi, mod_color)) = self.bar_modulation(norm) {
+            let mod_w = t.stroke.bold.max(2.0);
+            let mod_bar = col([
+                block(mod_w, 0.0).basis(0.0).grow(1.0 - hi).radius(0.0),
+                block(mod_w, 0.0)
+                    .basis(0.0)
+                    .grow(hi - lo)
+                    .fill(mod_color)
+                    .radius(0.0),
+                block(mod_w, 0.0).basis(0.0).grow(lo).radius(0.0),
+            ])
+            .align(Align::Stretch)
+            .h(Len::Fill)
+            .pass_through();
+            layers.push(row([spacer(), mod_bar]).full().pass_through());
+        }
+
+        let text_layer = row([self.bar_center_text(ui, ink)])
+            .center()
+            .pad((t.space.xs, t.space.xs))
+            .full()
+            .pass_through();
+        layers.push(text_layer);
+
+        let body = stack(layers)
+            .w(self.vbar_width())
+            .min_h(self.bar_height() * 2.0)
+            .clip();
+        self.grip(plane::apply(body, &surf), Cursor::NsResize)
     }
 
     fn pill(&self, ui: &Ui) -> El {
