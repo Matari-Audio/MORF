@@ -2,7 +2,9 @@
 //! filled reduction region, frequency/level grid lines, and round-capped response curves.
 
 use morf::geometry::{ColorStop, Point, Rect};
-use morf::prelude::{CanvasKey, Cap, Color, Draw, El, Gradient, Paint, Path, canvas_keyed};
+use morf::prelude::{
+    Align, CanvasKey, Cap, Color, Draw, El, Gradient, Len, Paint, Path, block, canvas_keyed, row,
+};
 use morf_kit::paint::{solid, stroke as stroke_style};
 use morf_kit::{Tokens, Tone};
 
@@ -12,6 +14,8 @@ pub struct ResponsePlotCanvas {
     pub reduction: Vec<Vec<(f64, f64)>>,
     pub curve: Vec<(f64, f64)>,
     pub own: Option<(Vec<(f64, f64)>, Color)>,
+    /// Inks of `curve` above and below `zero`; see [`Self::diverging`].
+    pub diverging: Option<(Color, Color)>,
     pub levels: Vec<f64>,
     pub verticals: Vec<f64>,
     pub zero: f32,
@@ -41,6 +45,7 @@ impl Default for ResponsePlotCanvas {
             reduction: Vec::new(),
             curve: Vec::new(),
             own: None,
+            diverging: None,
             levels: Vec::new(),
             verticals: Vec::new(),
             zero: 0.0,
@@ -201,11 +206,37 @@ impl ResponsePlotCanvas {
         self
     }
 
+    /// Inks the curve `above` over the zero line and `below` under it, blending through the plot
+    /// ink at zero, and fills between the two: correlation, gain change, any signed quantity.
+    #[must_use]
+    pub fn diverging(mut self, above: Color, below: Color) -> Self {
+        self.diverging = Some((above, below));
+        self
+    }
+
     /// Consumes this spec and builds the canvas element via [`response_plot_canvas`].
     #[must_use]
     pub fn el(self) -> El {
         response_plot_canvas(self)
     }
+}
+
+/// Marks the ranges `lo..hi` (`0..=1` of the width) along the edge of a plot: a square bar each, as
+/// high as this strip, in `tone`. They must be sorted and apart. It takes no input.
+#[must_use]
+pub fn marked_ranges(t: &Tokens, ranges: impl IntoIterator<Item = (f32, f32)>, tone: Tone) -> El {
+    let share = |part: f32| block(0.0, Len::Fill).basis(0.0).grow(part.max(0.0));
+    let (mut parts, mut at) = (Vec::new(), 0.0);
+    for (lo, hi) in ranges {
+        parts.extend([share(lo - at), share(hi - lo).fill(t.tone(tone))]);
+        at = hi;
+    }
+    parts.push(share(1.0 - at));
+    row(parts)
+        .align(Align::Stretch)
+        .w(Len::Fill)
+        .h(t.stroke.bold)
+        .pass_through()
 }
 
 fn stop(offset: f32, color: Color) -> ColorStop {
@@ -277,6 +308,22 @@ fn spline_draw(pts: &[(f64, f64)], r: Rect, ink: Color, width: f32) -> Option<Dr
     })
 }
 
+/// The area between `pts` and the horizontal line at `zero` (a fraction of the height).
+fn area_to_zero(pts: &[(f64, f64)], r: Rect, zero: f32) -> Path {
+    let mut p = Path::new();
+    let (Some(first), Some(last)) = (pts.first(), pts.last()) else {
+        return p;
+    };
+    let zy = r.y + zero * r.h;
+    p.move_to(Point::new(r.x + first.0 as f32 * r.w, zy));
+    for &(x, y) in pts {
+        p.line_to(Point::new(r.x + x as f32 * r.w, r.y + y as f32 * r.h));
+    }
+    p.line_to(Point::new(r.x + last.0 as f32 * r.w, zy));
+    p.close();
+    p
+}
+
 fn canvas_key(v: &ResponsePlotCanvas) -> u64 {
     let mut k = CanvasKey::new(0x534D_504C)
         .color(v.graph_top)
@@ -303,6 +350,9 @@ fn canvas_key(v: &ResponsePlotCanvas) -> u64 {
     }
     for &(x, y) in v.curve.iter().step_by(2) {
         k = k.f32(x as f32).f32(y as f32);
+    }
+    if let Some((above, below)) = v.diverging {
+        k = k.u64(2).color(above).color(below);
     }
     if let Some((own, tint)) = &v.own {
         k = k.u64(1).color(*tint).u64(own.len() as u64);
@@ -408,9 +458,33 @@ pub fn response_plot_canvas(spec: ResponsePlotCanvas) -> El {
             stroke_style(spec.hair_w, false),
         ));
 
-        if let Some(d) = spline_draw(&spec.curve, r, spec.plot_ink, spec.curve_w) {
-            draws.push(d);
+        let mut curve = spline_draw(&spec.curve, r, spec.plot_ink, spec.curve_w);
+        if let Some((above, below)) = spec.diverging {
+            let ramp = |stops| {
+                Paint::Gradient(Gradient::linear(
+                    Point::new(r.x, r.y),
+                    Point::new(r.x, r.y + r.h),
+                    stops,
+                ))
+            };
+            draws.push(Draw::fill(
+                area_to_zero(&spec.curve, r, spec.zero),
+                ramp(vec![
+                    stop(0.0, above.with_alpha(0.22)),
+                    stop(spec.zero, above.with_alpha(0.05)),
+                    stop(spec.zero, below.with_alpha(0.05)),
+                    stop(1.0, below.with_alpha(0.22)),
+                ]),
+            ));
+            if let Some(Draw::Polyline { paint, .. }) = &mut curve {
+                *paint = ramp(vec![
+                    stop(0.0, above),
+                    stop(spec.zero, spec.plot_ink),
+                    stop(1.0, below),
+                ]);
+            }
         }
+        draws.extend(curve);
         if let Some((own_pts, tint)) = &spec.own
             && let Some(d) = spline_draw(own_pts, r, *tint, spec.selected_w)
         {
