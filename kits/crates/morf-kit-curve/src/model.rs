@@ -244,7 +244,12 @@ pub enum SegmentMode {
     /// Exponentially bowed segment controlled by `tension` and `skew`.
     #[default]
     Smooth,
-    /// Half-cosine S-curve eased by `tension`.
+    /// Monotone cubic through the neighbouring knots, bowed by `tension`: one flowing line that
+    /// never overshoots a knot and levels off only at a peak or a dip. The mode for hand-drawn
+    /// curves.
+    Spline,
+    /// Half-cosine S-curve eased by `tension`. Level at both knots whatever lies beyond them, so
+    /// a row of these is a staircase; meant for sine shapes, use [`Self::Spline`] to draw.
     SCurve,
     /// Jumps immediately at the next knot's X position (left-continuous step).
     Step,
@@ -264,9 +269,10 @@ pub enum SegmentMode {
 
 impl SegmentMode {
     /// All supported segment modes in canonical display order (using default step counts).
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Linear,
         Self::Smooth,
+        Self::Spline,
         Self::SCurve,
         Self::Step,
         Self::Hold,
@@ -283,6 +289,7 @@ impl SegmentMode {
         match self {
             Self::Linear => "Linear",
             Self::Smooth => "Smooth",
+            Self::Spline => "Spline",
             Self::SCurve => "S-Curve",
             Self::Step => "Step",
             Self::Hold => "Hold",
@@ -305,6 +312,7 @@ impl SegmentMode {
             }
             Self::Linear
             | Self::Smooth
+            | Self::Spline
             | Self::SCurve
             | Self::Step
             | Self::Hold
@@ -339,6 +347,7 @@ impl SegmentMode {
             Self::Sine(n) => (7, clamp_steps(n, MIN_SEGMENT_STEPS)),
             Self::Triangle(n) => (8, clamp_steps(n, MIN_SEGMENT_STEPS)),
             Self::Brush(shape) => (9, shape.to_index()),
+            Self::Spline => (10, 0),
         };
         ((tag as u16) << 8) | (param as u16)
     }
@@ -359,6 +368,7 @@ impl SegmentMode {
             7 => Self::Sine(clamp_steps(param, MIN_SEGMENT_STEPS)),
             8 => Self::Triangle(clamp_steps(param, MIN_SEGMENT_STEPS)),
             9 => Self::Brush(BrushShape::from_index(param)),
+            10 => Self::Spline,
             _ => Self::Smooth,
         }
     }
@@ -385,6 +395,7 @@ impl fmt::Display for SegmentMode {
         match *self {
             Self::Linear => f.write_str("linear"),
             Self::Smooth => f.write_str("smooth"),
+            Self::Spline => f.write_str("spline"),
             Self::SCurve => f.write_str("scurve"),
             Self::Step => f.write_str("step"),
             Self::Hold => f.write_str("hold"),
@@ -435,6 +446,7 @@ impl FromStr for SegmentMode {
         match lower.as_str() {
             "linear" | "lin" => Ok(Self::Linear),
             "smooth" | "exp" => Ok(Self::Smooth),
+            "spline" => Ok(Self::Spline),
             "scurve" | "s-curve" => Ok(Self::SCurve),
             "step" => Ok(Self::Step),
             "hold" => Ok(Self::Hold),
@@ -1081,6 +1093,7 @@ impl CurveModel {
         let raw = match a.mode {
             SegmentMode::Linear => a.y + (b.y - a.y) * u,
             SegmentMode::Smooth => a.y + (b.y - a.y) * shape2(u, a.tension, a.skew),
+            SegmentMode::Spline => self.spline(seg, shape(u, a.tension)),
             SegmentMode::SCurve => a.y + (b.y - a.y) * half_cosine(u, a.tension),
             SegmentMode::Step => {
                 if u >= 1.0 {
@@ -1146,6 +1159,59 @@ impl CurveModel {
             }
         };
         c.clamp_y(raw)
+    }
+
+    /// Point `u` of the way along spline segment `seg`.
+    fn spline(&self, seg: usize, u: f32) -> f32 {
+        let (a, b) = (self.knots[seg], self.knots[seg + 1]);
+        let span = b.x - a.x;
+        let u2 = u * u;
+        let blend = u2 * (3.0 - 2.0 * u);
+        a.y + (b.y - a.y) * blend
+            + span
+                * u
+                * (1.0 - u)
+                * ((1.0 - u) * self.slope(seg, seg) - u * self.slope(seg + 1, seg))
+    }
+
+    /// Slope a spline has at `knot`, seen from segment `seg`: a weighted harmonic mean of the
+    /// slopes either side (Fritsch-Butland), so it cannot overshoot. An end, or a knot shared
+    /// with another kind of segment, takes the slope its own side is heading for.
+    fn slope(&self, knot: usize, seg: usize) -> f32 {
+        let run = |s: usize| -> Option<(f32, f32)> {
+            let (a, b) = (self.knots.get(s)?, self.knots.get(s + 1)?);
+            let span = b.x - a.x;
+            (a.mode == SegmentMode::Spline && span > 1e-7).then_some((span, (b.y - a.y) / span))
+        };
+        let Some((h, d)) = run(seg) else { return 0.0 };
+        let far = if knot == seg {
+            seg.checked_sub(1).and_then(run)
+        } else {
+            run(seg + 1)
+        };
+        if let Some((g, e)) = far {
+            if d * e <= 0.0 {
+                return 0.0;
+            }
+            let (w, v) = (h + 2.0 * g, 2.0 * h + g);
+            // The nearer (shorter) side weighs more.
+            return (w + v) / (w / d + v / e);
+        }
+        // Three-point end slope from this segment and the one after it.
+        let near = if knot == seg {
+            run(seg + 1)
+        } else {
+            seg.checked_sub(1).and_then(run)
+        };
+        let Some((g, e)) = near else { return d };
+        let end = ((2.0 * h + g) * d - h * e) / (h + g);
+        if end * d <= 0.0 {
+            0.0
+        } else if end.abs() > 3.0 * d.abs() {
+            3.0 * d
+        } else {
+            end
+        }
     }
 
     /// Index of the segment spanning `x` (`0..knots.len() - 1`).
@@ -1388,7 +1454,7 @@ impl CurveModel {
         }
         if !matches!(
             a.mode,
-            SegmentMode::Linear | SegmentMode::Smooth | SegmentMode::SCurve
+            SegmentMode::Linear | SegmentMode::Smooth | SegmentMode::Spline | SegmentMode::SCurve
         ) {
             return false;
         }
@@ -1397,6 +1463,18 @@ impl CurveModel {
         let bend = if a.mode == SegmentMode::SCurve {
             let phase = ((1.0 - 2.0 * target_frac).clamp(-1.0, 1.0).acos()) / std::f32::consts::PI;
             bend_at(u, phase)
+        } else if a.mode == SegmentMode::Spline {
+            // The spline only ever moves towards its next knot: halve down to the phase.
+            let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+            for _ in 0..24 {
+                let mid = 0.5 * (lo + hi);
+                if (self.spline(seg_idx, mid) - a.y) / dy < target_frac {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            bend_at(u, 0.5 * (lo + hi))
         } else {
             let eff_u = if a.skew.abs() < 1e-6 {
                 u

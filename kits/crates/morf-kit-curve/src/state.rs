@@ -986,7 +986,7 @@ impl CurveState {
             Hit::Ground => {
                 let before = model.clone();
                 let (pt, _) = self.grid.snap(data_at, model.constraints().y_range, bypass);
-                if let Some(idx) = model.insert(pt[0], Some(pt[1]), SegmentMode::Smooth) {
+                if let Some(idx) = model.insert(pt[0], Some(pt[1]), SegmentMode::Spline) {
                     self.selected = vec![idx];
                     self.grab = Some(Grab::Points {
                         before: before.clone(),
@@ -1035,7 +1035,7 @@ fn norm_in(v: f32, range: [f32; 2]) -> f32 {
 fn is_bendable(mode: SegmentMode) -> bool {
     matches!(
         mode,
-        SegmentMode::Linear | SegmentMode::Smooth | SegmentMode::SCurve
+        SegmentMode::Linear | SegmentMode::Smooth | SegmentMode::Spline | SegmentMode::SCurve
     )
 }
 
