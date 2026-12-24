@@ -41,6 +41,25 @@ pub fn wordmark(t: &Tokens, name: &str) -> El {
     container::strip_nowrap(t, [logo(t, t.size.icon), line, name]).pass_through()
 }
 
+/// The name of the plugin set large, with the small house mark beside it: the head of [`about`].
+pub(crate) fn nameplate(t: &Tokens, name: &str) -> El {
+    let text = ink_text(t, name, Type::Title, Face::Brand, t.tone(Tone::Ink))
+        .text_size(t.text.title * 1.6)
+        .axes(&[("opsz", 144.0)])
+        .lines(1)
+        .min_w(0.0);
+    container::strip_nowrap(t, [text, logo(t, t.size.icon)])
+}
+
+/// Where a link in [`about_with`] leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Product,
+    Support,
+    ReleaseNotes,
+}
+
 /// The [`wordmark`] as a button, for the start of a top bar, and whether it was pressed. It opens
 /// [`about`].
 pub fn title(ui: &mut Ui, t: &Tokens, id: &str, name: &str) -> (El, bool) {
@@ -52,13 +71,40 @@ pub fn title(ui: &mut Ui, t: &Tokens, id: &str, name: &str) -> (El, bool) {
     (b.el().fixed(), hit)
 }
 
-/// The About box of the plugin `name`: what it is, its page, support and the community.
+/// The About box of the plugin `name`: what it is, its page, support and the community. Give it a
+/// changelog, and that fills the other half.
 pub fn about(name: &str, version: &str, summary: &str) -> AboutModal {
     let slug = name.to_ascii_lowercase().replace(' ', "-");
-    let page = |path: &str| {
-        format!("{SITE}/{path}?utm_source={slug}&utm_medium=plugin&utm_campaign=about_modal")
-    };
+    about_with(name, version, summary, |page| {
+        let (path, campaign) = match page {
+            Page::Home => ("", "about_modal"),
+            Page::Product => (slug.as_str(), "about_modal"),
+            Page::Support => ("support", "about_modal"),
+            Page::ReleaseNotes => (slug.as_str(), "release_notes"),
+        };
+        format!("{SITE}/{path}?utm_source={slug}&utm_medium=plugin&utm_campaign={campaign}")
+    })
+}
+
+/// [`about`] for a plugin that has no page of its own yet: its links lead to ours.
+pub fn about_unlisted(name: &str, version: &str, summary: &str) -> AboutModal {
+    let mut about = about_with(name, version, summary, |page| match page {
+        Page::Support => format!("{SITE}/support"),
+        _ => SITE.to_owned(),
+    });
+    about.full_changelog_url = None;
+    about
+}
+
+/// [`about`] for a plugin that writes its own web addresses.
+pub fn about_with(
+    name: &str,
+    version: &str,
+    summary: &str,
+    url: impl Fn(Page) -> String,
+) -> AboutModal {
     AboutModal::new(name, version, summary)
+        .nameplate()
         .target(format!(
             "{} {}",
             std::env::consts::OS,
@@ -67,11 +113,12 @@ pub fn about(name: &str, version: &str, summary: &str) -> AboutModal {
         .brand(
             AboutBrand::new("Matari Audio")
                 .tagline("Made for producers who would rather keep creating.")
-                .url(page("")),
+                .url(url(Page::Home)),
         )
-        .link("Website", page(&slug))
-        .link("Support", page("support"))
+        .link("Website", url(Page::Product))
+        .link("Support", url(Page::Support))
         .link("Discord", DISCORD)
+        .full_changelog_url(url(Page::ReleaseNotes))
 }
 
 #[cfg(test)]
@@ -99,5 +146,25 @@ mod tests {
         bench.click(centre(bench.rect("about.link.1")), &mut build);
         let url = opened.expect("a link opens");
         assert!(url.starts_with("https://matari-audio.com/support?utm_source=test-tone"));
+    }
+
+    /// A fact too long for its line takes two, and what is below moves down.
+    #[test]
+    fn a_long_fact_makes_room_for_itself() {
+        let t = Tokens::default();
+        let copy_y = |formats: &str| {
+            let mut state = AboutState::default();
+            let mut bench = Bench::new((1000.0, 700.0));
+            bench.frame(Input::default(), &mut |ui: &mut Ui| {
+                let about = about("TEST TONE", "1.0.0", "A tone.").formats(formats);
+                let out = about
+                    .changelog("## 1.0.0\n\n- New")
+                    .show(ui, &t, &mut state);
+                col([out.el]).center().full()
+            });
+            bench.rect("about.copy").y - bench.rect("about").y
+        };
+        let long = "CLAP · VST3 · AUv2 · AAX · Standalone";
+        assert!(copy_y(long) > copy_y("CLAP"));
     }
 }

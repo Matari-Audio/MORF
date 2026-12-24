@@ -9,10 +9,16 @@ publish = false
 
 [dependencies]
 morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2", optional = true }
 morf-kit = { path = "../morf-kit" }
 morf-kit-controls = { path = "../morf-kit-controls" }
 morf-kit-entry = { path = "../morf-kit-entry" }
 morf-kit-overlay = { path = "../morf-kit-overlay" }
+
+[features]
+default = []
+# Surfaces in windows of their own (`ShellWindows`).
+moose = ["dep:moose-morf"]
 
 [lints]
 workspace = true

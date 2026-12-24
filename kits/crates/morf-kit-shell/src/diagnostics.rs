@@ -2,6 +2,7 @@
 //! log, Copy SysInfo with unified 1.5s [`CopyFlash`] latch, and configurable report targets
 //! (`None`, `GitHubIssue`, `HttpsEndpoint`).
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::time::Instant;
 
@@ -113,7 +114,7 @@ pub struct DiagnosticsModal<'a> {
     enabled: Option<&'a mut bool>,
     sys_info: String,
     metrics: DiagnosticsMetrics,
-    activity: &'a [ActivityItem],
+    activity: Cow<'a, [ActivityItem]>,
     report_target: ReportTarget,
     close_button: bool,
     max_w: Option<f32>,
@@ -125,7 +126,7 @@ impl<'a> DiagnosticsModal<'a> {
     pub fn new(
         title: &'a str,
         enabled: Option<&'a mut bool>,
-        activity: &'a [ActivityItem],
+        activity: impl Into<Cow<'a, [ActivityItem]>>,
     ) -> Self {
         Self {
             id: "diag",
@@ -134,7 +135,7 @@ impl<'a> DiagnosticsModal<'a> {
             enabled,
             sys_info: String::new(),
             metrics: DiagnosticsMetrics::default(),
-            activity,
+            activity: activity.into(),
             report_target: ReportTarget::None,
             close_button: false,
             max_w: None,
@@ -238,7 +239,7 @@ pub fn diagnostics_modal(
         id: modal.id,
         sys_info: &modal.sys_info,
         metrics: &modal.metrics,
-        activity: modal.activity,
+        activity: &modal.activity,
         report_target: &modal.report_target,
     };
     let panel_out = diagnostics_panel(ui, t, state, &spec);

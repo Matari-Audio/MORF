@@ -13,7 +13,10 @@ mod mark;
 pub mod matari;
 mod plugin_shell;
 pub mod settings;
+pub mod shell;
 mod shell_overlay;
+#[cfg(feature = "moose")]
+pub mod windows;
 
 /// Re-exported design-token & primitive kit.
 pub use morf_kit as kit;
@@ -52,14 +55,16 @@ pub use plugin_shell::{
     AbSlot, PluginShell, ShellAction, ShellBar, ShellBarOutput, plugin_shell, shell_bar,
 };
 pub use settings::{
-    CommonSettings, LazySettingsSpec, LazySettingsTab, SettingsLayout, SettingsOutput,
-    SettingsSpec, SettingsState, SettingsTab, diagnostics_opt_out_row, settings_panel,
-    settings_panel_lazy,
+    CommonSettings, SettingsLayout, SettingsOutput, SettingsSpec, SettingsState, SettingsTab,
+    diagnostics_opt_out_row, settings_panel, settings_row, settings_toggle,
 };
+pub use shell::{Shell, ShellHost, ShellPage};
 pub use shell_overlay::{
     OVERLAY_CARD_ID, OVERLAY_SCRIM_ID, PluginShellOverlay, ShellModal, ShellOverlayState,
     modal_card, shell_overlay_frame,
 };
+#[cfg(feature = "moose")]
+pub use windows::{Pages, ShellWindows};
 
 /// Concise plugin-facing prelude re-exporting the shell facade and sibling kits.
 pub mod prelude {
@@ -85,10 +90,10 @@ pub mod prelude {
         AbSlot, PluginShell, ShellAction, ShellBar, ShellBarOutput, plugin_shell, shell_bar,
     };
     pub use crate::settings::{
-        CommonSettings, LazySettingsSpec, LazySettingsTab, SettingsLayout, SettingsOutput,
-        SettingsSpec, SettingsState, SettingsTab, diagnostics_opt_out_row, settings_panel,
-        settings_panel_lazy,
+        CommonSettings, SettingsLayout, SettingsOutput, SettingsSpec, SettingsState, SettingsTab,
+        diagnostics_opt_out_row, settings_panel, settings_row,
     };
+    pub use crate::shell::{Shell, ShellHost, ShellPage};
     pub use crate::shell_overlay::{
         OVERLAY_CARD_ID, OVERLAY_SCRIM_ID, PluginShellOverlay, ShellModal, ShellOverlayState,
         modal_card, shell_overlay_frame,
@@ -169,7 +174,9 @@ pub(crate) fn escape_pressed(ui: &Ui) -> bool {
     ui.keys().iter().any(|k| k.key == Key::Escape)
 }
 
-pub(crate) fn consume_escape(ui: &mut Ui) {
+/// Tells the open surface that this frame's Escape closed a popup of the plugin's own, so that the
+/// surface stays open.
+pub fn consume_escape(ui: &mut Ui) {
     let tok = ui.memo_token();
     ui.local::<EscapeGuard>(ESCAPE_GUARD_ID).consumed_at = Some(tok);
 }

@@ -1342,6 +1342,11 @@ impl Ui {
         self.system_reduced_motion = on;
         self.set_motion_policy(self.motion);
     }
+    /// How soon tooltips show, or that none do.
+    #[inline]
+    pub fn set_tip_policy(&mut self, policy: TipPolicy) {
+        self.tip_policy = policy;
+    }
     #[inline]
     pub fn is_animating(&self) -> bool {
         self.motion != MotionPolicy::Off && self.animating_requested
