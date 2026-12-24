@@ -5,7 +5,7 @@
 use std::fmt;
 
 use morf::Ui;
-use morf::prelude::{A11y, Align, El, Id, Key, Len, col, row, spacer};
+use morf::prelude::{A11y, Align, El, GridTrack, Id, Key, Len, col, grid, row, spacer};
 use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{Face, RadiusRole, Tokens, Tone, Type, Value, activated, ink_text, panel};
 use morf_kit_controls::{Variant, button, close_btn, toggle};
@@ -715,7 +715,9 @@ pub fn settings_panel(
             let el = panel(
                 t,
                 Tone::Overlay,
-                [row([sidebar, content])
+                // A grid, not a row: what wraps in a tab is measured in the width it gets.
+                [grid(2, [sidebar, content])
+                    .grid_tracks([GridTrack::Px(t.text.body * 11.0), GridTrack::Fr(1.0)])
                     .gap(seam_gap)
                     .align(Align::Stretch)
                     .min_h(0.0)
@@ -782,7 +784,52 @@ pub fn settings_panel(
 mod tests {
     use super::*;
     use morf::prelude::{Input, Key, stack};
+    use morf_kit::container;
     use morf_kit::testing::{Bench, centre};
+
+    /// What wraps in a tab makes the panel taller; it does not push the end under the fold.
+    #[test]
+    fn a_sidebar_panel_makes_room_for_rows_that_wrap() {
+        let tokens = Tokens::default();
+        let mut state = SettingsState::default();
+        let mut bench = Bench::new((900.0, 800.0));
+        for _ in 0..2 {
+            bench.frame(morf::prelude::Input::default(), &mut |ui| {
+                let tab = SettingsTab::lazy("look", "Look", |_, t| {
+                    let chips = (0..12).map(|i| {
+                        ink_text(
+                            t,
+                            format!("A theme with a name {i}"),
+                            Type::Body,
+                            Face::Body,
+                            t.tone(Tone::Ink),
+                        )
+                        .fixed()
+                    });
+                    container::group(
+                        t,
+                        [
+                            container::strip(t, chips),
+                            spacer().h(t.size.control).id("end"),
+                        ],
+                    )
+                });
+                let spec = SettingsSpec {
+                    layout: SettingsLayout::Sidebar,
+                    show_common_tab: false,
+                    custom_tabs: vec![tab],
+                    ..SettingsSpec::new("settings")
+                };
+                let panel = settings_panel(ui, &tokens, &mut state, spec.width(560.0));
+                col([panel.el]).center().full()
+            });
+        }
+        let (end, body) = (bench.rect("end"), bench.rect("settings.body.look"));
+        assert!(
+            end.y + end.h <= body.y + body.h + 0.5,
+            "{end:?} in {body:?}"
+        );
+    }
 
     #[test]
     fn settings_panel_switches_custom_tabs_toggles_and_hoists_popup() {
