@@ -5,6 +5,7 @@
 
 mod bipolar_meter;
 mod keyframe_filmstrip;
+mod plot_frame;
 mod response_plot;
 pub mod s2_icons;
 pub mod scope_pipeline;
@@ -14,6 +15,9 @@ pub use bipolar_meter::BipolarMeter;
 pub use keyframe_filmstrip::{
     FilmstripAction, FilmstripOutput, KEYFRAME_FILMSTRIP_H, KeyframeThumb, SINGLE_KEYFRAME_HINT,
     filmstrip_card_rect, filmstrip_card_rect_warped, keyframe_filmstrip, keyframe_filmstrip_warped,
+};
+pub use plot_frame::{
+    METER_FLOOR_DB, METER_TOP_DB, level_meter, meter_height, on_meter, point_tag, readout_tag,
 };
 pub use response_plot::{ResponsePlotCanvas, marked_ranges, response_plot_canvas};
 pub use s2_icons::{S2_ICONS_TTF, S2Icon, s2_icon_font};

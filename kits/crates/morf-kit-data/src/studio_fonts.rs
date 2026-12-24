@@ -9,8 +9,9 @@
 //!
 //! Bundled alongside the legacy Barlow assets in `assets/` so existing callers remain unaffected.
 
+use morf::prelude::Color;
 use morf::{Font, Ui};
-use morf_kit::{Faces, Tokens};
+use morf_kit::{Faces, Radii, Style, ThemeSpec, Tokens, tokens_from_style};
 
 /// Google Sans Flex body face bytes (SIL OFL 1.1).
 pub const SANS_BODY: &[u8] = include_bytes!("../assets/GoogleSansFlex-Body.ttf");
@@ -95,6 +96,23 @@ pub fn apply_studio_fonts(tokens: &mut Tokens) {
     tokens.fonts.mono = faces.mono;
     tokens.fonts.head = faces.head;
     tokens.fonts.brand = faces.brand;
+}
+
+/// Adobe Spectrum 2 dark in the studio faces: gray-50 ground, blue-900 accent, square corners.
+#[must_use]
+pub fn spectrum2_dark() -> Tokens {
+    let mut t = tokens_from_style(&Style {
+        spec: ThemeSpec::new(Color::from_rgb8(27, 27, 27), Color::from_rgb8(86, 129, 255)),
+        body_px: 12.0,
+        radii: Radii {
+            control: 0.0,
+            panel: 0.0,
+            pill: 0.0,
+        },
+        ..Style::STUDIO
+    });
+    apply_studio_fonts(&mut t);
+    t
 }
 
 /// Convenience helper that installs the unified studio default font on `ui` (if unset) and writes

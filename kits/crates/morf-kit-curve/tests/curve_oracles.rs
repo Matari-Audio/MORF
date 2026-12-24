@@ -1216,3 +1216,94 @@ fn segment_modes_stairs_pulse_sine_triangle_brush_eval_and_roundtrip() {
     });
     assert!(bench.ui.rect("log-curve").is_some());
 }
+
+/// A line of `n` points with uneven steps, from a small seeded generator.
+fn drawn(seed: u32, mode: SegmentMode) -> CurveModel {
+    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state >> 8) as f32 / (1 << 24) as f32
+    };
+    let mut x = 0.0;
+    let mut knots = Vec::new();
+    for _ in 0..3 + seed % 6 {
+        knots.push(Knot::new(x, next(), mode));
+        x += 0.02 + 0.12 * next();
+    }
+    knots.push(Knot::new(1.0, next(), mode));
+    CurveModel::new(knots, CurveConstraints::default())
+}
+
+#[test]
+fn a_spline_flows_through_its_knots_and_never_overshoots() {
+    for seed in 1..200 {
+        let model = drawn(seed, SegmentMode::Spline);
+        for pair in model.knots().windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (lo, hi) = (a.y.min(b.y) - 1e-5, a.y.max(b.y) + 1e-5);
+            let mut last = a.y;
+            for i in 0..=64 {
+                let y = model.eval(a.x + (b.x - a.x) * i as f32 / 64.0);
+                assert!((lo..=hi).contains(&y), "seed {seed}: {y} left {lo}..{hi}");
+                assert!(
+                    (y - last) * (b.y - a.y) >= -1e-5,
+                    "seed {seed}: turned back"
+                );
+                last = y;
+            }
+        }
+        // One slope at every inner knot, whichever side it is read from.
+        for three in model.knots().windows(3) {
+            let [a, k, b] = three else { continue };
+            let e = 0.004 * (k.x - a.x).min(b.x - k.x);
+            let before = (model.eval(k.x) - model.eval(k.x - e)) / e;
+            let after = (model.eval(k.x + e) - model.eval(k.x)) / e;
+            let steepest = ((k.y - a.y) / (k.x - a.x)).abs() + ((b.y - k.y) / (b.x - k.x)).abs();
+            assert!(
+                (before - after).abs() < 0.03 * steepest + 0.01,
+                "seed {seed}: {before} {after}"
+            );
+        }
+    }
+}
+
+/// Points on a slanted line stay a slanted line. Easing every segment makes stairs of it.
+#[test]
+fn a_spline_keeps_its_slope_through_knots_and_at_the_ends() {
+    let line = |mode| {
+        let knots = [0.0, 0.2, 0.5, 0.9, 1.0].map(|x| Knot::new(x, 0.1 + 0.8 * x, mode));
+        CurveModel::new(knots.to_vec(), CurveConstraints::default())
+    };
+    let off = |m: &CurveModel| {
+        (0..=100)
+            .map(|i| i as f32 / 100.0)
+            .map(|x| (m.eval(x) - (0.1 + 0.8 * x)).abs())
+            .fold(0.0, f32::max)
+    };
+    assert!(off(&line(SegmentMode::Spline)) < 1e-5);
+    assert!(off(&line(SegmentMode::SCurve)) > 0.02);
+}
+
+#[test]
+fn a_bent_spline_goes_through_the_pointer() {
+    for seed in 1..60 {
+        let mut model = drawn(seed, SegmentMode::Spline);
+        let (a, b) = (model.knots()[1], model.knots()[2]);
+        if (b.y - a.y).abs() < 0.05 {
+            continue;
+        }
+        let (x, y) = (a.x + 0.4 * (b.x - a.x), a.y + 0.6 * (b.y - a.y));
+        assert!(model.bend_through(1, x, y));
+        assert!((model.eval(x) - y).abs() < 1e-3, "seed {seed}");
+        assert_eq!(
+            SegmentMode::Spline.to_string().parse(),
+            Ok(SegmentMode::Spline)
+        );
+        assert_eq!(
+            SegmentMode::from_code(SegmentMode::Spline.to_code()),
+            SegmentMode::Spline
+        );
+    }
+}
