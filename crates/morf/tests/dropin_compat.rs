@@ -1,6 +1,7 @@
 //! Core MORF / `mui` facade integration tests.
 
 use morf::prelude::*;
+use morf::raw::Focus as _;
 
 #[test]
 fn morf_dsl_frame_works() {
@@ -32,6 +33,7 @@ fn morf_dsl_frame_works() {
 fn dsl_builders_and_mui_prelude_work() {
     mod legacy_plugin {
         use morf::prelude::*;
+        use morf::raw::Focus as _;
 
         pub(super) fn filter_strip(_ui: &mut Ui, _cutoff: &mut f32) -> El {
             col![

@@ -422,9 +422,7 @@ impl ModuleCard {
                     "toggle",
                 ))
                 .id(ids.power);
-            if ui.focus_visible(ids.power) {
-                node = node.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-            }
+            node = morf_kit::focus_line(t, node, ui.focus_visible(ids.power));
             node
         });
 
@@ -449,9 +447,7 @@ impl ModuleCard {
                 .cursor(cursor)
                 .a11y(A11y::new("Reorder module", "handle"))
                 .id(ids.drag_handle);
-            if ui.focus_visible(ids.drag_handle) {
-                node = node.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-            }
+            node = morf_kit::focus_line(t, node, ui.focus_visible(ids.drag_handle));
             node
         });
 
@@ -486,9 +482,7 @@ impl ModuleCard {
                     "button",
                 ))
                 .id(ids.fold);
-            if ui.focus_visible(ids.fold) {
-                node = node.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-            }
+            node = morf_kit::focus_line(t, node, ui.focus_visible(ids.fold));
             node
         });
 
@@ -536,9 +530,7 @@ impl ModuleCard {
                 .cursor(Cursor::Pointer)
                 .a11y(A11y::new("Module menu", "button"))
                 .id(ids.menu);
-            if ui.focus_visible(ids.menu) {
-                node = node.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-            }
+            node = morf_kit::focus_line(t, node, ui.focus_visible(ids.menu));
             node
         });
 
@@ -556,9 +548,7 @@ impl ModuleCard {
                 .cursor(Cursor::Pointer)
                 .a11y(A11y::new("Remove module", "button"))
                 .id(ids.remove);
-            if ui.focus_visible(ids.remove) {
-                node = node.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-            }
+            node = morf_kit::focus_line(t, node, ui.focus_visible(ids.remove));
             node
         });
 
@@ -740,9 +730,7 @@ impl ModuleCard {
         };
 
         let mut card = col([root]).radius(card_radius).fill(card_fill).id(ids.card);
-        if card_focus {
-            card = card.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-        }
+        card = morf_kit::focus_line(t, card, card_focus);
         if self.anatomy.animate_layout && !self.dragged {
             card = card
                 .animate_layout_spring(self.anatomy.spring_period_s, self.anatomy.spring_damping);
@@ -793,9 +781,7 @@ fn mini_chip(
         .cursor(Cursor::Pointer)
         .a11y(A11y::new(name, "toggle"))
         .id(id);
-    if ui.focus_visible(id) {
-        chip = chip.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-    }
+    chip = morf_kit::focus_line(t, chip, ui.focus_visible(id));
     chip
 }
 
@@ -913,9 +899,7 @@ impl AddSlot {
                 "button",
             ))
             .id(self.id);
-        if ui.focus_visible(self.id) {
-            el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-        }
+        el = morf_kit::focus_line(t, el, ui.focus_visible(self.id));
         AddSlotResponse {
             el,
             clicked,

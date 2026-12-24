@@ -531,8 +531,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
         changed,
         submitted,
         el: el
-            .a11y(A11y::new(opts.placeholder.clone(), "textbox"))
-            .focusable()
+            .control(A11y::new(opts.placeholder.clone(), "textbox"))
             .cursor(Cursor::Text)
             .id(id),
     }
@@ -735,8 +734,7 @@ fn param_readout<V: Value>(ui: &mut Ui, t: &Tokens, id: morf::Id, v: &V) -> El {
     {
         el = el.stroke(t.tone(b), fc.border_width);
     }
-    el.a11y(A11y::new(name, "slider").value(text))
-        .focusable()
+    el.control(A11y::new(name, "slider").value(text))
         .cursor(Cursor::NsResize)
         .id(id)
 }
@@ -993,8 +991,7 @@ pub fn param_field<V: Value>(
             px,
             pad,
         )
-        .a11y(A11y::new(v.label(), "textbox"))
-        .focusable()
+        .control(A11y::new(v.label(), "textbox"))
         .cursor(Cursor::Text)
         .id(id);
         return Response {

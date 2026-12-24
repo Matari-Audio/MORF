@@ -2,6 +2,7 @@
 //! produce identical `ResolvedScene` commands, `node_count`, CPU pixels, damage rects, `rect`/`hovered`/
 //! `focused`/`cursor` interaction state, and `KeyedSpan` reuse over random frames.
 
+use morf::raw::Focus as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 

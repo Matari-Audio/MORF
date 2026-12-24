@@ -4,10 +4,11 @@
 
 use std::fmt;
 
+use crate::sheet;
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, GridTrack, Id, Key, Len, col, grid, row, spacer};
 use morf_kit::plane::{self, Emphasis, Role, State};
-use morf_kit::{Face, RadiusRole, Tokens, Tone, Type, Value, activated, ink_text, panel};
+use morf_kit::{Face, RadiusRole, Tokens, Tone, Type, Value, activated, ink_text};
 use morf_kit_controls::{Variant, button, close_btn, toggle};
 
 use crate::{consume_escape, escape_consumed, escape_pressed, part, parts, rows, shell_row};
@@ -486,14 +487,13 @@ fn build_common_tab(
         .pad((t.space.s, 0.0)),
         &trig_surf,
     )
-    .a11y(
+    .control(
         A11y::new(&shown, "combobox").value(if state.scale_menu_open {
             "expanded"
         } else {
             "collapsed"
         }),
     )
-    .focusable()
     .id(&scale_id);
     if selected != before_scale
         && let Some(&pct) = state.common.ui_scale_choices.get(selected)
@@ -579,7 +579,7 @@ pub fn settings_panel(
 
     let tab_count = spec.custom_tabs.len() + usize::from(spec.show_common_tab);
     if tab_count == 0 {
-        let empty = panel(t, Tone::Overlay, [close_btn])
+        let empty = sheet(t, [close_btn])
             .a11y(A11y::new(spec.title, "dialog"))
             .id(spec.id);
         return SettingsOutput {
@@ -712,9 +712,8 @@ pub fn settings_panel(
                     .radii(tl, weld_r, weld_r, weld_r);
             }
             let seam_gap = if is_welded_sidebar { 0.0 } else { t.space.m };
-            let el = panel(
+            let el = sheet(
                 t,
-                Tone::Overlay,
                 // A grid, not a row: what wraps in a tab is measured in the width it gets.
                 [grid(2, [sidebar, content])
                     .grid_tracks([GridTrack::Px(t.text.body * 11.0), GridTrack::Fr(1.0)])
@@ -758,7 +757,7 @@ pub fn settings_panel(
             } else {
                 t.text.body * 50.0
             };
-            let el = panel(t, Tone::Overlay, pane_items);
+            let el = sheet(t, pane_items);
             let el = match spec.width {
                 Some(w) => el.w(w).max_w(w),
                 // As large as what is in it; the host only sets how large it may become.

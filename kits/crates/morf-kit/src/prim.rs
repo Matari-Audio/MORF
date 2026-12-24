@@ -19,7 +19,7 @@ const fn default_weight(ty: Type) -> f32 {
 /// Names a control for assistive tech, makes it focusable and gives it its hit id.
 #[must_use]
 pub fn named(el: El, id: impl Into<Id>, name: impl Into<String>, role: &str) -> El {
-    el.a11y(A11y::new(name, role)).focusable().id(id)
+    el.control(A11y::new(name, role)).id(id)
 }
 
 /// `el` placed `t` of the way down a full-height column.
@@ -451,39 +451,11 @@ pub fn surface(t: &Tokens, style: ControlStyle, el: El) -> El {
     }
 }
 
-/// [`crate::container::heading`].
-#[deprecated(note = "use `container::heading`")]
+/// `children` in a column over `color`, which is data (a part's tint, a warning line), not a role.
+/// Surfaces that are roles come from [`crate::container`].
 #[must_use]
-pub fn heading_pair(t: &Tokens, title: impl Into<String>, subtitle: impl Into<String>) -> El {
-    crate::container::heading(t, title, subtitle)
-}
-
-/// [`crate::container::section_with`].
-#[deprecated(note = "use `container::section` or `container::section_with`")]
-#[must_use]
-pub fn section_group(
-    t: &Tokens,
-    title: impl Into<String>,
-    subtitle: impl Into<String>,
-    body: impl IntoIterator<Item = El>,
-) -> El {
-    crate::container::section_with(t, title, subtitle, body)
-}
-
-/// A filled, padded panel of `children` in a column, styled by `t.chrome.panel`.
-#[must_use]
-pub fn panel(t: &Tokens, tone: Tone, children: impl IntoIterator<Item = El>) -> El {
-    let s = t.chrome.panel;
-    let el = col(children)
-        .gap(t.space.s)
-        .pad(t.space.m)
-        .align(Align::Stretch)
-        .radius(s.radius)
-        .fill(t.tone(tone));
-    match s.border {
-        Some(b) if s.border_width > 0.0 => el.stroke(t.tone(b), s.border_width),
-        _ => el,
-    }
+pub fn plate(color: Color, children: impl IntoIterator<Item = El>) -> El {
+    col(children).align(Align::Stretch).fill(color)
 }
 
 /// `s` read bottom to top in the `face` at the caption size, shrunk to the micro size and then cut

@@ -3,10 +3,11 @@
 
 use std::time::Instant;
 
+use crate::sheet;
 use morf::Ui;
 use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, El, GridTrack, Len, col, grid, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, activated, container, ink_text, panel};
+use morf_kit::{Face, Tokens, Tone, Type, activated, container, ink_text};
 use morf_kit_controls::{Variant, button, close_btn};
 
 use crate::{CopyFlash, escape_consumed, escape_pressed, vrule};
@@ -675,7 +676,7 @@ pub fn about_modal(
     .gap(t.space.s)
     .align(Align::Center);
 
-    let el = panel(t, Tone::Overlay, [header, body])
+    let el = sheet(t, [header, body])
         .max_w(t.text.body * 56.0)
         .max_h(t.text.body * 38.0)
         .min_w(0.0)

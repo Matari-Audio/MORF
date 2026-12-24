@@ -1,3 +1,4 @@
+use morf::raw::Focus as _;
 use std::sync::Arc;
 
 use morf::font::FontFace;

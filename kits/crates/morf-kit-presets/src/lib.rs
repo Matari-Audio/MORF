@@ -80,9 +80,7 @@ pub(crate) fn preset_button(
         .pad((t.space.s, 0.0))
         .radius(bc.radius)
         .fill(fill)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(a11y_name, "button"))
-        .focusable()
+        .control(A11y::new(a11y_name, "button"))
         .id(id);
     if ui.focus_visible(id) {
         el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
@@ -121,9 +119,7 @@ pub(crate) fn preset_chip(
         .pad((t.space.s, 0.0))
         .radius(t.radius.pill)
         .fill(fill)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(label, "tab").value(if active { "selected" } else { "unselected" }))
-        .focusable()
+        .control(A11y::new(label, "tab").value(if active { "selected" } else { "unselected" }))
         .id(id);
     if ui.focus_visible(id) {
         el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
@@ -206,8 +202,7 @@ pub(crate) fn preset_text_input(
     .radius(fc.radius)
     .fill(fill)
     .cursor(Cursor::Text)
-    .a11y(A11y::new(placeholder, "textbox").value(value.as_str()))
-    .focusable()
+    .control(A11y::new(placeholder, "textbox").value(value.as_str()))
     .id(id);
 
     if focused {

@@ -1,6 +1,7 @@
 //! Independent twin & allocation oracle for zero-alloc pure resizes, `ColorStops`, `PAINT_POOL`,
 //! `Font::clone()` (`Arc<str>`), `TextStr` / `text_str` / `text_fmt`, and `ColorRampAtlas::bake_ramp`.
 
+use morf::raw::Focus as _;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 

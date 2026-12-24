@@ -1,6 +1,7 @@
 //! The command menu and the dock, driven through a real `Ui`.
 
 use morf::prelude::{Align, El, Key, Ui, Vec2, block, col};
+use morf::raw::Focus as _;
 use morf_kit::testing::Host;
 use morf_kit::{Tokens, activated};
 use morf_kit_overlay::{

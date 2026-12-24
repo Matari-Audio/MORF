@@ -2,6 +2,7 @@
 //! click variants, focus keys, focus-visible and shortcuts.
 //! Every expected value comes from the input sequence or the laid-out rects.
 
+use morf::raw::Focus as _;
 use morf::host::{Driver, View};
 use morf::prelude::*;
 
@@ -197,8 +198,7 @@ impl View for Pads {
     fn build(&mut self, _ui: &mut Ui) -> El {
         let pad = |id: &str, role: &str| {
             block(64.0, 28.0)
-                .a11y(A11y::new(id, role))
-                .focusable()
+                .control(A11y::new(id, role))
                 .id(id)
         };
         col![pad("x", "button"), pad("y", "button"), pad("t", "textbox")].gap(8.0)
@@ -1244,8 +1244,7 @@ fn end_frame_prunes_focus_when_element_vanishes_or_becomes_disabled() {
     let tree_enabled = || {
         col![
             block(160.0, 28.0)
-                .a11y(A11y::new("Preset", "textbox"))
-                .focusable()
+                .control(A11y::new("Preset", "textbox"))
                 .id("field"),
             block(80.0, 28.0).focusable().id("btn"),
         ]
@@ -1296,8 +1295,7 @@ fn end_frame_prunes_focus_when_element_vanishes_or_becomes_disabled() {
         .frame(
             col![
                 block(160.0, 28.0)
-                    .a11y(A11y::new("Preset", "textbox"))
-                    .focusable()
+                    .control(A11y::new("Preset", "textbox"))
                     .disabled()
                     .id("field"),
                 block(80.0, 28.0).focusable().id("btn"),

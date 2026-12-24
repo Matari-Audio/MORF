@@ -1,6 +1,7 @@
 //! The GPU frame's CPU side (damage diff plus encode, text included) allocates nothing on a steady frame: every buffer it
 //! needs was grown by earlier frames. Counted by a global allocator scoped to this thread.
 
+use morf::raw::Focus as _;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

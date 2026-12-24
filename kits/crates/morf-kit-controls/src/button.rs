@@ -316,7 +316,7 @@ fn build_button(b: Button<'_>, surf: plane::Surface) -> El {
     } else if !b.inline && !icon_only {
         el = el.h(t.size.control).pad((t.space.s, 0.0));
     }
-    el.a11y(A11y::new(b.name, b.role)).focusable().id(b.id)
+    el.control(A11y::new(b.name, b.role)).id(b.id)
 }
 
 impl IntoEl for Button<'_> {
@@ -581,8 +581,7 @@ impl IntoEl for Toggle<'_> {
                     .pad((pad_x, 0.0)),
                 &surf,
             )
-            .a11y(A11y::new(name, "switch").value(if self.on { "on" } else { "off" }))
-            .focusable()
+            .control(A11y::new(name, "switch").value(if self.on { "on" } else { "off" }))
             .id(self.id)
         };
         if self.a11y {
@@ -886,14 +885,13 @@ fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
                     .as_ref()
                     .and_then(|ids| ids.get(i).copied())
                     .unwrap_or_else(|| part_id(seg.base_id, i));
-                cell.a11y(
+                cell.control(
                     A11y::new(s, if seg.tabs { "tab" } else { "radio" }).value(if lit {
                         "selected"
                     } else {
                         ""
                     }),
                 )
-                .focusable()
                 .id(cid)
             });
     let strip = if seg.tabs {

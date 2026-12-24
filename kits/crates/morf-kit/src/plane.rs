@@ -4,7 +4,7 @@
 //! Focus rings render as blur-0 spread [`ShadowSpec`]s so they NEVER overwrite `.stroke()`.
 
 use morf::dsl::Elevation as DslElevation;
-use morf::prelude::{Color, El, Role as Paint};
+use morf::prelude::{Color, El, Fill, Role as Paint};
 use morf::raw::CanvasKey;
 use morf::theme::{Plane, ThemeSpec, wash};
 
@@ -417,6 +417,26 @@ pub fn key(k: CanvasKey, s: &Surface) -> CanvasKey {
         .u64(ring.map_or(0, |(_, _, r)| r as u64))
 }
 
+/// `el` with a line of `width` just inside its edge. Unlike a stroke it moves nothing, is never
+/// clipped by a scroll view and leaves the element's own border alone.
+#[must_use]
+pub fn rim(el: El, width: f32, color: impl Into<Fill>) -> El {
+    if width <= 0.0 {
+        return el;
+    }
+    el.inset_shadow(0.0, 0.0, 0.0, width, color)
+}
+
+/// `el` with the keyboard-focus line as its border while `on`, in place of any border it has.
+#[must_use]
+pub fn focus_line(t: &Tokens, el: El, on: bool) -> El {
+    if on {
+        el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width)
+    } else {
+        el
+    }
+}
+
 /// Appends a blur-0 spread focus ring to `el` using `t`'s focus tokens without touching `.stroke()`.
 ///
 /// **Invariant:** In `morf-gpu`, `El::shadow(0, 0, 0, spread, color)` (`inset: false`) paints a
@@ -432,7 +452,7 @@ pub fn apply_ring(el: El, t: &Tokens, ring: Ring) -> El {
     let rc = t.tone(t.chrome.focus_ring);
     match ring {
         Ring::Outset => el.shadow(0.0, 0.0, 0.0, rw, rc),
-        Ring::Inset => el.inset_shadow(0.0, 0.0, 0.0, rw, rc),
+        Ring::Inset => rim(el, rw, rc),
         Ring::None => el,
     }
 }
@@ -473,7 +493,7 @@ pub fn apply(mut el: El, s: &Surface) -> El {
         };
         match effective {
             Ring::Outset => el = el.shadow(0.0, 0.0, 0.0, rw, rc),
-            Ring::Inset => el = el.inset_shadow(0.0, 0.0, 0.0, rw, rc),
+            Ring::Inset => el = rim(el, rw, rc),
             Ring::None => {}
         }
     }

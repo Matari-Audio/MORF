@@ -75,9 +75,8 @@ fn chrome_btn_shell(
         .size(t.size.control, t.size.control)
         .fixed();
     let el = plane::apply(body, &surf)
-        .a11y(A11y::new(tip.clone(), "button"))
+        .control(A11y::new(tip.clone(), "button"))
         .tip(tip)
-        .focusable()
         .id(id);
     (el, clicked)
 }

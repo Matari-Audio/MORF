@@ -247,7 +247,6 @@ impl IntoEl for Dial<'_> {
             el.size(t.size.knob, t.size.knob)
         };
         el.id(self.id)
-            .focusable()
-            .a11y(A11y::new(self.name, "slider").value(self.value_text))
+            .control(A11y::new(self.name, "slider").value(self.value_text))
     }
 }

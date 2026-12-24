@@ -375,8 +375,7 @@ fn color_picker_hsv(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
     .radius(radius)
     .clip()
     .cursor(Cursor::Crosshair)
-    .a11y(A11y::new("Saturation and brightness", "slider"))
-    .focusable()
+    .control(A11y::new("Saturation and brightness", "slider"))
     .id(sv_id);
 
     let hue_key = CanvasKey::new(0x6370_6875)
@@ -422,8 +421,7 @@ fn color_picker_hsv(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
     .radius(radius)
     .clip()
     .cursor(Cursor::EwResize)
-    .a11y(A11y::new("Hue", "slider"))
-    .focusable()
+    .control(A11y::new("Hue", "slider"))
     .id(hue_id);
 
     let root = col([sv_el, hue_el])
@@ -615,8 +613,7 @@ fn color_picker_oklch_impl(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color)
     .radius(radius)
     .clip()
     .cursor(Cursor::Crosshair)
-    .a11y(A11y::new("OKLCH chroma and lightness", "slider"))
-    .focusable()
+    .control(A11y::new("OKLCH chroma and lightness", "slider"))
     .id(lc_id);
 
     let hue_key = CanvasKey::new(0x6370_6f68)
@@ -664,8 +661,7 @@ fn color_picker_oklch_impl(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color)
     .radius(radius)
     .clip()
     .cursor(Cursor::EwResize)
-    .a11y(A11y::new("OKLCH hue", "slider"))
-    .focusable()
+    .control(A11y::new("OKLCH hue", "slider"))
     .id(hue_id);
 
     let root = col([lc_el, hue_el])

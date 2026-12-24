@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use morf::raw::Focus as _;
 use morf::prelude::*;
 use morf::raw::*;
 

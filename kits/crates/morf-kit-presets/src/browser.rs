@@ -9,7 +9,7 @@ use std::error::Error;
 use std::fmt;
 
 use morf::Ui;
-use morf::prelude::{A11y, Align, Cursor, El, Len, col, row, spacer};
+use morf::prelude::{A11y, Align, El, Len, col, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, hover, ink_text, press};
 
 use crate::{
@@ -1758,9 +1758,7 @@ fn folder_item(ui: &mut Ui, t: &Tokens, id: &str, label: &str, selected: bool) -
     .pad((t.space.s, 0.0))
     .radius(t.radius.control)
     .fill(fill)
-    .cursor(Cursor::Pointer)
-    .a11y(A11y::new(label, "option"))
-    .focusable()
+    .control(A11y::new(label, "option"))
     .id(id);
     (el, clicked)
 }
@@ -1962,9 +1960,7 @@ where
             .pad((t.space.s, t.space.xs))
             .radius(t.radius.control)
             .fill(fill)
-            .cursor(Cursor::Pointer)
-            .a11y(A11y::new(&item.name, "option"))
-            .focusable()
+            .control(A11y::new(&item.name, "option"))
             .id(&select_id);
 
         let mut card_children = vec![select_el];

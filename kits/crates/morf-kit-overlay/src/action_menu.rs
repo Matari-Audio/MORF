@@ -349,8 +349,7 @@ fn draw<M>(ui: &mut Ui, t: &Tokens, base: Id, items: &[MenuItem<M>], state: &mut
             .pad(t.space.xxs)
             .align(Align::Stretch);
         let body = apply_popup_chrome(t, body)
-            .a11y(A11y::new(level.base.as_str(), "menu"))
-            .focusable()
+            .control(A11y::new(level.base.as_str(), "menu"))
             .id(level.popup());
         menus.push(if depth == 0 {
             let width = ui.rect(base).map_or(0.0, |r| r.w);

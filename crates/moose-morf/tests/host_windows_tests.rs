@@ -2,6 +2,7 @@
 //! Integration tests for MORF 2 host sizing (Ask 1), native drop/drag/screenshot fixes (#466),
 //! and plugin floating windows (Decision 1).
 
+use morf::raw::Focus as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 use std::time::{Duration, Instant};
