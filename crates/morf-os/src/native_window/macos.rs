@@ -153,7 +153,6 @@ unsafe extern "C" {
     fn CFRunLoopSourceSignal(source: Ptr);
     fn CFRunLoopSourceInvalidate(source: Ptr);
     fn CFRunLoopAddSource(rl: Ptr, source: Ptr, mode: Ptr);
-    fn CFRunLoopRemoveSource(rl: Ptr, source: Ptr, mode: Ptr);
     fn CFRunLoopTimerCreate(
         allocator: Ptr,
         fire_date: f64,
@@ -166,7 +165,6 @@ unsafe extern "C" {
     fn CFRunLoopTimerSetNextFireDate(timer: Ptr, fire_date: f64);
     fn CFRunLoopTimerInvalidate(timer: Ptr);
     fn CFRunLoopAddTimer(rl: Ptr, timer: Ptr, mode: Ptr);
-    fn CFRunLoopRemoveTimer(rl: Ptr, timer: Ptr, mode: Ptr);
     fn CFAbsoluteTimeGetCurrent() -> f64;
     fn CFRetain(cf: Ptr) -> Ptr;
     fn CFRelease(cf: Ptr);
@@ -187,19 +185,23 @@ unsafe fn common_runloop_mode() -> Ptr {
 
 unsafe extern "C" fn wake_source_perform(_info: Ptr) {}
 
+/// Wakes a run loop. [`Self::wake`] runs on the audio thread, so it takes no lock: `rl` and
+/// `source` never change and stay retained until the last handle drops.
 #[derive(Debug)]
-struct MacWakeInner {
+pub(super) struct MacWake {
     rl: Ptr,
     source: Ptr,
-    pump_waker: Option<super::MainThreadWaker>,
+    detached: AtomicBool,
+    /// Set at most once for each window; an inactive pump ignores wakes.
+    pump_waker: OnceLock<super::MainThreadWaker>,
 }
 
-// SAFETY: `CFRunLoopRef` and `CFRunLoopSourceRef` are documented thread-safe for signaling/wakeup;
-// `MacWake` serializes access and detach/release behind a `Mutex`.
-unsafe impl Send for MacWakeInner {}
+// SAFETY: `CFRunLoopRef` and `CFRunLoopSourceRef` are documented thread-safe for signal, wake-up and
+// invalidation. Both pointers are immutable and released only in `Drop`.
+unsafe impl Send for MacWake {}
+// SAFETY: as above.
+unsafe impl Sync for MacWake {}
 
-#[derive(Debug)]
-pub(super) struct MacWake(Mutex<MacWakeInner>);
 impl MacWake {
     fn current() -> Self {
         // SAFETY: `CFRunLoopGetCurrent` returns the calling thread's runloop (non-owning).
@@ -227,63 +229,57 @@ impl MacWake {
                 unsafe { CFRunLoopAddSource(rl, source, common_runloop_mode()) };
             }
         }
-        Self(Mutex::new(MacWakeInner {
+        Self {
             rl,
             source,
-            pump_waker: None,
-        }))
+            detached: AtomicBool::new(false),
+            pump_waker: OnceLock::new(),
+        }
     }
 
-    pub(super) fn set_pump_waker(&self, waker: Option<super::MainThreadWaker>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).pump_waker = waker;
+    pub(super) fn set_pump_waker(&self, waker: super::MainThreadWaker) {
+        let _ = self.pump_waker.set(waker);
     }
 
     pub(super) fn wake(&self) {
-        let pump_waker = {
-            let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.source.is_null() {
-                // SAFETY: `g.source` is live while held under the mutex before `detach`.
-                unsafe { CFRunLoopSourceSignal(g.source) };
+        if self.detached.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: both refs stay retained while `self` lives, and signalling a source that another
+        // thread has just invalidated does nothing.
+        unsafe {
+            if !self.source.is_null() {
+                CFRunLoopSourceSignal(self.source);
             }
-            if !g.rl.is_null() {
-                // SAFETY: `g.rl` is live while held under the mutex before `detach`.
-                unsafe { CFRunLoopWakeUp(g.rl) };
+            if !self.rl.is_null() {
+                CFRunLoopWakeUp(self.rl);
             }
-            g.pump_waker.clone()
-        };
-        if let Some(w) = pump_waker {
-            w.wake();
+        }
+        if let Some(waker) = self.pump_waker.get() {
+            waker.wake();
         }
     }
 
+    /// Stops wakes when the window closes. The refs live on for handles that are still out there.
     fn detach(&self) {
-        let (rl, source, _stale_waker) = {
-            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let tuple = (g.rl, g.source, g.pump_waker.take());
-            g.rl = null_mut();
-            g.source = null_mut();
-            tuple
-        };
-        if !source.is_null() {
-            if !rl.is_null() {
-                // SAFETY: `rl` and `source` are still retained and valid until `CFRelease` below.
-                unsafe { CFRunLoopRemoveSource(rl, source, common_runloop_mode()) };
-            }
-            // SAFETY: `source` was created in `current()` and is invalidated/released once here.
-            unsafe {
-                CFRunLoopSourceInvalidate(source);
-                CFRelease(source);
-            }
-        }
-        if !rl.is_null() {
-            // SAFETY: `rl` was retained in `current()` and is released once here.
-            unsafe { CFRelease(rl) };
+        if !self.detached.swap(true, Ordering::AcqRel) && !self.source.is_null() {
+            // SAFETY: `source` is live; invalidating also removes it from its run loop.
+            unsafe { CFRunLoopSourceInvalidate(self.source) };
         }
     }
 }
 impl Drop for MacWake {
     fn drop(&mut self) {
         self.detach();
+        // SAFETY: created or retained in `current`, released once here.
+        unsafe {
+            if !self.source.is_null() {
+                CFRelease(self.source);
+            }
+            if !self.rl.is_null() {
+                CFRelease(self.rl);
+            }
+        }
     }
 }
 
@@ -422,22 +418,39 @@ thread_local! {
     static MAIN_PUMPS: RefCell<HashMap<u64, Box<dyn MainPumpTask>>> = RefCell::default();
 }
 
-struct MacPumpCtrl {
+type PumpInit = Box<dyn FnOnce() -> Box<dyn MainPumpTask> + Send>;
+
+/// The run loop parts of a pump, set once in `spawn` and released only when the pump drops. A wake
+/// from the audio thread can then read them without a lock.
+struct MacPumpRefs {
     rl: Ptr,
     source: Ptr,
     timer: Ptr,
-    pending_init: Option<Box<dyn FnOnce() -> Box<dyn MainPumpTask> + Send>>,
 }
 
-// SAFETY: `CFRunLoopRef`, `CFRunLoopSourceRef`, and `CFRunLoopTimerRef` are thread-safe to signal,
-// reschedule, and invalidate under `Mutex` synchronization.
-unsafe impl Send for MacPumpCtrl {}
+// SAFETY: `CFRunLoopRef`, `CFRunLoopSourceRef`, and `CFRunLoopTimerRef` are documented thread-safe
+// to signal, reschedule, and invalidate.
+unsafe impl Send for MacPumpRefs {}
+// SAFETY: as above; the pointers never change.
+unsafe impl Sync for MacPumpRefs {}
+
+impl Drop for MacPumpRefs {
+    fn drop(&mut self) {
+        // SAFETY: created or retained in `spawn`, released once here.
+        unsafe {
+            CFRelease(self.source);
+            CFRelease(self.timer);
+            CFRelease(self.rl);
+        }
+    }
+}
 
 pub(super) struct MacPumpShared {
     id: u64,
     active: AtomicBool,
     closing: AtomicBool,
-    ctrl: Mutex<MacPumpCtrl>,
+    refs: OnceLock<MacPumpRefs>,
+    pending_init: Mutex<Option<PumpInit>>,
 }
 
 impl std::fmt::Debug for MacPumpShared {
@@ -487,33 +500,19 @@ unsafe extern "C" fn pump_timer_callout(_timer: Ptr, info: Ptr) {
 }
 
 fn pump_detach_cf(shared: &MacPumpShared) {
-    let (rl, source, timer, stale_init) = {
-        let mut g = shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-        let tup = (g.rl, g.source, g.timer, g.pending_init.take());
-        g.rl = null_mut();
-        g.source = null_mut();
-        g.timer = null_mut();
-        tup
-    };
+    let stale_init = shared
+        .pending_init
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     drop(stale_init);
-    unsafe {
-        let mode = common_runloop_mode();
-        if !source.is_null() {
-            if !rl.is_null() {
-                CFRunLoopRemoveSource(rl, source, mode);
-            }
-            CFRunLoopSourceInvalidate(source);
-            CFRelease(source);
-        }
-        if !timer.is_null() {
-            if !rl.is_null() {
-                CFRunLoopRemoveTimer(rl, timer, mode);
-            }
-            CFRunLoopTimerInvalidate(timer);
-            CFRelease(timer);
-        }
-        if !rl.is_null() {
-            CFRelease(rl);
+    if let Some(refs) = shared.refs.get() {
+        // Invalidating removes both from the run loop and drops their hold on `shared`; doing it
+        // again does nothing.
+        // SAFETY: `refs` are live until `shared` drops.
+        unsafe {
+            CFRunLoopSourceInvalidate(refs.source);
+            CFRunLoopTimerInvalidate(refs.timer);
         }
     }
 }
@@ -534,10 +533,9 @@ fn pump_drive_on_main(shared: &MacPumpShared) {
             return;
         }
         let init_fn = shared
-            .ctrl
+            .pending_init
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .pending_init
             .take();
         if let Some(init) = init_fn {
             let task = init();
@@ -583,9 +581,8 @@ fn pump_drive_on_main(shared: &MacPumpShared) {
             },
             super::MainThreadStep::Close => FAR_FUTURE_CFA,
         };
-        let g = shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.timer.is_null() {
-            unsafe { CFRunLoopTimerSetNextFireDate(g.timer, next_fire) };
+        if let Some(refs) = shared.refs.get() {
+            unsafe { CFRunLoopTimerSetNextFireDate(refs.timer, next_fire) };
         }
     });
 }
@@ -606,12 +603,8 @@ impl MacPumpShared {
             id,
             active: AtomicBool::new(true),
             closing: AtomicBool::new(false),
-            ctrl: Mutex::new(MacPumpCtrl {
-                rl,
-                source: null_mut(),
-                timer: null_mut(),
-                pending_init: None,
-            }),
+            refs: OnceLock::new(),
+            pending_init: Mutex::new(None),
         });
         let waker = super::MainThreadWaker::from_mac(Arc::clone(&shared));
         let info_ptr = Arc::as_ptr(&shared) as Ptr;
@@ -658,6 +651,7 @@ impl MacPumpShared {
             }
             return Err(super::MainThreadError::RunLoopUnavailable);
         }
+        let _ = shared.refs.set(MacPumpRefs { rl, source, timer });
         if MainThreadMarker::new().is_some() {
             let task: Box<dyn MainPumpTask> = Box::new(TypedPumpTask {
                 state: autoreleasepool(|_| init(waker)),
@@ -666,11 +660,6 @@ impl MacPumpShared {
             MAIN_PUMPS.with_borrow_mut(|m| {
                 m.insert(id, task);
             });
-            {
-                let mut g = shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-                g.source = source;
-                g.timer = timer;
-            }
             unsafe {
                 let mode = common_runloop_mode();
                 CFRunLoopAddSource(rl, source, mode);
@@ -685,12 +674,10 @@ impl MacPumpShared {
                     step,
                 })
             });
-            {
-                let mut g = shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-                g.source = source;
-                g.timer = timer;
-                g.pending_init = Some(init_box);
-            }
+            *shared
+                .pending_init
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(init_box);
             unsafe {
                 let mode = common_runloop_mode();
                 CFRunLoopAddSource(rl, source, mode);
@@ -706,15 +693,21 @@ impl MacPumpShared {
         self.active.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire)
     }
 
+    /// Runs the pump soon. It takes no lock: the audio thread calls it.
     pub(super) fn wake(&self) {
         if self.closing.load(Ordering::Acquire) {
             return;
         }
-        let g = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.source.is_null() && !g.rl.is_null() {
+        self.signal();
+    }
+
+    fn signal(&self) {
+        if let Some(refs) = self.refs.get() {
+            // SAFETY: `refs` are live until `self` drops; signalling an invalidated source does
+            // nothing.
             unsafe {
-                CFRunLoopSourceSignal(g.source);
-                CFRunLoopWakeUp(g.rl);
+                CFRunLoopSourceSignal(refs.source);
+                CFRunLoopWakeUp(refs.rl);
             }
         }
     }
@@ -726,11 +719,10 @@ impl MacPumpShared {
         let fire = after.map_or(FAR_FUTURE_CFA, |d| unsafe {
             CFAbsoluteTimeGetCurrent() + d.as_secs_f64().max(0.0)
         });
-        let g = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.timer.is_null() && !g.rl.is_null() {
+        if let Some(refs) = self.refs.get() {
             unsafe {
-                CFRunLoopTimerSetNextFireDate(g.timer, fire);
-                CFRunLoopWakeUp(g.rl);
+                CFRunLoopTimerSetNextFireDate(refs.timer, fire);
+                CFRunLoopWakeUp(refs.rl);
             }
         }
     }
@@ -741,11 +733,7 @@ impl MacPumpShared {
             pump_drive_on_main(self);
             return;
         }
-        let already_detached = {
-            let g = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-            !self.active.load(Ordering::Acquire) && g.source.is_null() && g.timer.is_null()
-        };
-        if already_detached {
+        if !self.active.load(Ordering::Acquire) {
             return;
         }
         let me = Arc::clone(self);
@@ -754,13 +742,7 @@ impl MacPumpShared {
         })
         .is_err()
         {
-            let g = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.source.is_null() && !g.rl.is_null() {
-                unsafe {
-                    CFRunLoopSourceSignal(g.source);
-                    CFRunLoopWakeUp(g.rl);
-                }
-            }
+            self.signal();
         }
     }
 }
@@ -2670,7 +2652,9 @@ impl AppKitWindow {
     }
 
     pub(super) fn set_event_waker(&mut self, waker: Option<super::MainThreadWaker>) {
-        self.wake.set_pump_waker(waker.clone());
+        if let Some(waker) = &waker {
+            self.wake.set_pump_waker(waker.clone());
+        }
         with_view(&self.view, |q| q.event_waker = waker);
     }
 

@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, TryLockError, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -2218,12 +2218,19 @@ impl PluginEditor {
 /// [`PluginEditor::with_wake_slot`].
 #[derive(Clone, Default)]
 pub struct WakeSlot {
-    inner: Arc<Mutex<Option<WakeHandle>>>,
+    inner: Arc<WakeSlotInner>,
+}
+
+#[derive(Default)]
+struct WakeSlotInner {
+    handle: Mutex<Option<WakeHandle>>,
+    /// A wake that nobody has delivered yet.
+    pending: AtomicBool,
 }
 
 impl std::fmt::Debug for WakeSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let active = lock_unpoison(&self.inner).is_some();
+        let active = lock_unpoison(&self.inner.handle).is_some();
         f.debug_struct("WakeSlot").field("active", &active).finish()
     }
 }
@@ -2237,13 +2244,37 @@ impl WakeSlot {
 
     /// Updates the active wake handle (called on editor open with `Some` and close with `None`).
     pub fn set(&self, handle: Option<WakeHandle>) {
-        *lock_unpoison(&self.inner) = handle;
+        let old = std::mem::replace(&mut *lock_unpoison(&self.inner.handle), handle);
+        drop(old);
+        self.deliver();
     }
 
     /// Signals the open editor to render a frame. No-op when no editor is open.
+    ///
+    /// Safe on the audio thread: it never waits. If another thread holds the slot, that thread
+    /// delivers this wake when it lets go.
     pub fn wake(&self) {
-        if let Some(handle) = lock_unpoison(&self.inner).as_ref() {
-            handle.wake();
+        self.inner.pending.store(true, Ordering::SeqCst);
+        self.deliver();
+    }
+
+    fn deliver(&self) {
+        // Orders this check after the caller's store or unlock: either this thread sees the wake,
+        // or the thread that holds the slot does.
+        fence(Ordering::SeqCst);
+        while self.inner.pending.load(Ordering::SeqCst) {
+            let slot = match self.inner.handle.try_lock() {
+                Ok(slot) => slot,
+                Err(TryLockError::Poisoned(slot)) => slot.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            if self.inner.pending.swap(false, Ordering::SeqCst)
+                && let Some(handle) = slot.as_ref()
+            {
+                handle.wake();
+            }
+            drop(slot);
+            fence(Ordering::SeqCst);
         }
     }
 
