@@ -1757,3 +1757,28 @@ fn head_ymax_overshoot_keeps_typographic_line_and_baseline_while_expanding_ink_b
         20.0 * fm.adv
     );
 }
+
+/// A collection is the usual form of a system font: the same tables behind one more header.
+#[test]
+fn a_collection_reads_as_its_first_font() {
+    let Ok(bytes) = std::fs::read("/usr/share/fonts/TTF/DejaVuSans.ttf") else {
+        return;
+    };
+    const HEADER: u32 = 16;
+    let mut ttc = b"ttcf".to_vec();
+    for word in [0x0001_0000, 1, HEADER] {
+        ttc.extend(u32::to_be_bytes(word));
+    }
+    let tables = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    let mut font = bytes.clone();
+    for record in 0..tables {
+        let at = 12 + record * 16 + 8;
+        let offset = u32::from_be_bytes(font[at..at + 4].try_into().expect("four bytes"));
+        font[at..at + 4].copy_from_slice(&(offset + HEADER).to_be_bytes());
+    }
+    ttc.extend(font);
+    let (one, many) = (FontFace::parse(&bytes).expect("font"), FontFace::parse(&ttc).expect("collection"));
+    let gid = one.glyph_id('A');
+    assert_eq!(gid, many.glyph_id('A'));
+    assert_eq!(one.outline_glyph(gid).expect("glyph"), many.outline_glyph(gid).expect("glyph"));
+}

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! End-to-end drop-in plugin editor (`MorfEditor`) and audio<->UI [`Bridge`] / [`TypedBridge`].
 
+use moose_core::diagnostics::WatchdogStage;
 use moose_params::ParamIndex;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, TryLockError,
@@ -18,9 +19,9 @@ use morf_hal_native::resilience::{
     PresentationPolicy, ProbeError, SentinelStore,
 };
 use morf_hal_native::{
-    AdapterFilter, AtlasTextureDesc, AtlasTextureId, BlendMode, FallbackReason, FfiError,
-    FrameDamage, GpuFrame, GpuPresenter, GpuSubmitError, NativeSurface,
-    pending_glyph_curve_uploads, pending_ramp_atlas_uploads,
+    AdapterFilter, AtlasTextureDesc, AtlasTextureId, BlendMode, FfiError, FrameDamage, GpuFrame,
+    GpuPresenter, GpuSubmitError, NativeSurface, pending_glyph_curve_uploads,
+    pending_ramp_atlas_uploads,
 };
 pub use morf_hal_native::{
     ComputeAccess, ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc,
@@ -297,6 +298,9 @@ pub enum GpuInitStatus {
     /// registration failure).
     InitFailed,
 }
+
+/// Pause between frames while the window is hidden.
+const UNSEEN_RETRY: Duration = Duration::from_millis(100);
 
 /// Frames the GPU did not draw (the CPU pixmap was presented instead), by reason.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -734,6 +738,9 @@ pub struct MorfEditor<V: View> {
     /// `xdg_surface::configure` / `zwlr_layer_surface_v1::configure` on initial open or remap),
     /// deferring GPU swapchain attach/submit and CPU `wl_shm` commits until `surface_ready()`.
     deferred_present_until_ready: bool,
+    /// When to draw again after a frame that no one could see (a hidden window has no image to
+    /// draw into). Until then the editor draws nothing.
+    unseen_retry: Option<Instant>,
     /// Number of consecutive surface re-attach attempts since the last hardware-dispatched GPU frame.
     gpu_reattach_attempts: u8,
     /// When `true` (`MORF_FORCE_CPU=1`, tripped crash sentinel, or unrecoverable atlas failure),
@@ -1068,6 +1075,7 @@ const FORCE_CPU_FILTER: AdapterFilter = AdapterFilter {
     prefer_discrete: false,
     min_vram_bytes: u64::MAX,
     allow_virtual_gpu: false,
+    present_to: None,
 };
 
 #[cfg(test)]
@@ -1338,23 +1346,10 @@ const fn should_degrade_software_gpu_to_cpu(
     is_gpu_software_rasterizer && !allow_software_gpu && !require_gpu
 }
 
-const fn software_render_telemetry_reason(
-    is_warp_adapter: bool,
-    gpu_force_cpu: bool,
-    backend: GpuActiveBackend,
-    fallback_reason: Option<FallbackReason>,
-) -> &'static str {
-    if is_warp_adapter {
-        "probe.warp_rasterizer"
-    } else if matches!(fallback_reason, Some(FallbackReason::OnlySoftwareAdapters)) {
-        "probe.software_adapter_rejected"
-    } else if gpu_force_cpu {
-        "init.gpu_forced_software"
-    } else if matches!(backend, GpuActiveBackend::ParallelCpu) {
-        "probe.parallel_cpu"
-    } else {
-        "init.surface_attach_failed"
-    }
+/// An id as screen readers store it. Ids are interned for the life of the program, so the address of
+/// the name is unique and never 0.
+fn access_id(id: morf::Id) -> u64 {
+    id.as_str().as_ptr() as u64
 }
 
 impl<V: View> MorfEditor<V> {
@@ -1477,6 +1472,11 @@ impl<V: View> MorfEditor<V> {
         build_view: impl FnOnce(&GpuComputeHandle) -> V,
     ) -> Result<Self, WindowError> {
         let force_cpu = diagnostics::gpu_forced_cpu();
+        let filter = AdapterFilter {
+            present_to: window.raw_surface_handle().map(to_native_surface),
+            ..AdapterFilter::default()
+        };
+        let probe = move || GpuPresenter::probe_with_filter(&filter);
         if window.raw_surface_handle().is_some() {
             let mut sentinel =
                 CrashSentinel::new(FileSentinelStore::new(diagnostics::sentinel_dir()));
@@ -1490,7 +1490,7 @@ impl<V: View> MorfEditor<V> {
                 compute,
                 force_cpu,
                 &mut sentinel,
-                GpuPresenter::probe,
+                probe,
                 build_view,
             )
         } else {
@@ -1505,7 +1505,7 @@ impl<V: View> MorfEditor<V> {
                 compute,
                 force_cpu,
                 &mut sentinel,
-                GpuPresenter::probe,
+                probe,
                 build_view,
             )
         }
@@ -1666,6 +1666,12 @@ impl<V: View> MorfEditor<V> {
                 logical_dim(phys_height, scale),
             )
         };
+        // Probe the open itself too: a slow driver or shader compile here freezes the host.
+        let diag_session = moose_core::diagnostics::current_session();
+        let ui_probe = Self::build_ui_probe(diag_session.as_ref());
+        let open_probe = ui_probe.clone();
+        let _opening = open_probe.enter();
+        let _stage = open_probe.enter_static_stage(WatchdogStage::GpuAttach);
         let (mut gpu, mut gpu_force_cpu, mut gpu_init_status) =
             init_gpu_with_probe(sentinel, force_cpu, adapter_probe, probe_fn);
         record_gpu_probe_result(
@@ -1793,33 +1799,29 @@ impl<V: View> MorfEditor<V> {
             };
             moose_core::diagnostics::record_display_info(mode_name, display_hz, display_scale_pct);
             if !force_cpu {
-                let is_warp_adapter = gpu.capabilities().device_name.contains("WARP")
-                    || gpu.adapter_name().contains("WARP")
-                    || gpu.adapter_name().contains("Basic Render");
-                let reason = software_render_telemetry_reason(
-                    is_warp_adapter,
-                    gpu_force_cpu,
-                    gpu.capabilities().backend,
-                    gpu.probe_fallback_reason(),
-                );
-                let fallback_tag = if warp_degraded_to_cpu {
-                    " fallback=cpu_tile_grid"
-                } else {
-                    ""
-                };
                 let detail = format!(
-                    "backend={:?} ({}) adapter={} swapchain={}{} {}x{} @ {}Hz {}%",
+                    "backend={:?} ({}) adapter={} swapchain={} {}x{} @ {}Hz {}%{}",
                     gpu.capabilities().backend,
                     gpu.capabilities().device_name,
                     gpu.adapter_name(),
                     mode_name,
-                    fallback_tag,
                     phys_width,
                     phys_height,
                     display_hz,
                     display_scale_pct,
+                    gpu.probe_error()
+                        .map_or_else(String::new, |e| format!(" error={e}")),
                 );
-                moose_core::diagnostics::record_software_render(reason, &detail);
+                // Without a usable GPU this is how the editor should draw. Anything else that
+                // stopped a real GPU from starting is a fault worth a report.
+                match gpu.probe_error() {
+                    Some(FfiError::NoHardwareAdapter(_)) | None => {
+                        moose_core::diagnostics::record_software_render("init", &detail);
+                    }
+                    Some(_) => {
+                        moose_core::diagnostics::record_gpu_failure("gpu.probe_failed", &detail);
+                    }
+                }
             }
         }
         let mut gpu_encoder = GpuSceneEncoder::new();
@@ -1846,14 +1848,21 @@ impl<V: View> MorfEditor<V> {
             scale
         };
         driver.set_os_dpi(initial_os_dpi);
+        // A window without a screen draws the same on every machine.
+        if window.raw_surface_handle().is_some() {
+            let ui = driver.ui_mut();
+            ui.set_system_reduced_motion(morf_os::prefers_reduced_motion());
+            if morf_os::prefers_high_contrast() {
+                ui.set_system_high_contrast();
+            }
+            morf::font::system::enable();
+        }
         driver.set_host_scale_override(host_override);
         let mut renderer = SoftwareRenderer::new(phys_width, phys_height);
         renderer.set_scale(driver.ui_scale() as f32);
         if backdrop >= Backdrop::Translucent {
             renderer.set_clear_color(Color::oklcha(0.0, 0.0, 0.0, 0.0));
         }
-        let diag_session = moose_core::diagnostics::current_session();
-        let ui_probe = Self::build_ui_probe(diag_session.as_ref());
         Ok(Self {
             window,
             driver,
@@ -1870,6 +1879,7 @@ impl<V: View> MorfEditor<V> {
             gpu_surface_attached,
             gpu_surface_needs_reattach: deferred_gpu_attach,
             deferred_present_until_ready: !surface_ready,
+            unseen_retry: None,
             gpu_reattach_attempts: 0,
             gpu_force_cpu,
             gpu_init_status,
@@ -2027,6 +2037,9 @@ impl<V: View> MorfEditor<V> {
     /// Applies the frame's resolved cursor shape and hands any `Ui::drag_files` request to the OS drag source.
     fn sync_frame_os(&mut self) {
         self.window.set_cursor(self.driver.ui().cursor());
+        // Some platforms run the whole drag inside this call. That is the user, not a hang.
+        let probe = self.ui_probe.clone();
+        let _suspended = probe.suspend();
         if let Some((paths, preview)) = self.driver.ui_mut().take_frame_file_drag()
             && let Err(e) = self.window.start_file_drag(paths, preview)
         {
@@ -2035,6 +2048,30 @@ impl<V: View> MorfEditor<V> {
                     morf::OutboundDragOutcome::Failed(e),
                 )));
         }
+    }
+
+    /// Hands the frame's named controls to a screen reader, once one has asked.
+    fn sync_access(&mut self) {
+        if !self.driver.ui().accessibility() {
+            return;
+        }
+        let ui = self.driver.ui();
+        let nodes = ui
+            .access_nodes()
+            .into_iter()
+            .map(|n| morf_os::AccessNode {
+                id: access_id(n.id),
+                parent: n.parent,
+                rect: [n.rect.x, n.rect.y, n.rect.w, n.rect.h].map(|v| v * self.eff_scale),
+                name: n.a11y.name.clone(),
+                role: n.a11y.role,
+                value: n.a11y.value.clone().filter(|v| !v.is_empty()),
+                focusable: n.focusable,
+                focused: ui.focused(n.id),
+                disabled: n.disabled,
+            })
+            .collect();
+        self.window.set_access_nodes(nodes);
     }
 
     /// Hands keyboard focus back to the host parent window.
@@ -2261,6 +2298,14 @@ impl<V: View> MorfEditor<V> {
                 self.clear_inbound_drag_if_active();
                 self.driver.cancel();
             }
+            NativeEvent::FocusControl(id) => {
+                let ui = self.driver.ui_mut();
+                let target = ui.access_nodes().iter().map(|n| n.id).find(|&n| access_id(n) == id);
+                if let Some(target) = target {
+                    ui.focus(target);
+                    self.driver.mark_dirty();
+                }
+            }
             NativeEvent::Expose => {
                 self.present_expose()?;
                 return Ok(true);
@@ -2360,7 +2405,10 @@ impl<V: View> MorfEditor<V> {
     pub fn tick(&mut self, dt: f64) -> Result<bool, WindowError> {
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
-        let needs_expose = self.pump()?;
+        let needs_expose = {
+            let _stage = probe.enter_static_stage(WatchdogStage::UiEvents);
+            self.pump()?
+        };
         let surface_ready = self.window.surface_ready();
         let newly_ready = surface_ready && self.deferred_present_until_ready;
         if newly_ready {
@@ -2382,9 +2430,19 @@ impl<V: View> MorfEditor<V> {
             return Ok(false);
         }
         self.pace.answered(interval);
+        if !self.driver.ui().accessibility() && self.window.access_requested() {
+            self.driver.ui_mut().set_accessibility(true);
+            self.driver.mark_dirty();
+        }
         let dt = dt + std::mem::take(&mut self.pace.deferred_dt);
-        let needs_expose =
-            needs_expose || newly_ready || std::mem::take(&mut self.pace.deferred_expose);
+        let retry_unseen = self
+            .unseen_retry
+            .take_if(|at| Instant::now() >= *at)
+            .is_some();
+        let needs_expose = needs_expose
+            || newly_ready
+            || retry_unseen
+            || std::mem::take(&mut self.pace.deferred_expose);
         // With a swapchain the GPU draws and the CPU pass only diffs for damage. After a CPU-presented frame the
         // pixmap stays current with incremental renders, so a scene that keeps falling back never repaints in full.
         let gpu_draws = !self.gpu_force_cpu && self.gpu_target() && self.gpu_state.is_active();
@@ -2407,8 +2465,11 @@ impl<V: View> MorfEditor<V> {
         let advanced = self.guard.run_or(
             "driver_advance",
             None,
-            AssertUnwindSafe(move || {
+            AssertUnwindSafe(|| {
+                let layout_stage = probe.enter_static_stage(WatchdogStage::UiLayout);
                 let frame = driver.advance(dt)?;
+                drop(layout_stage);
+                let _stage = probe.enter_static_stage(WatchdogStage::UiRender);
                 if !frame.edits.is_empty() {
                     frame_edits.extend(frame.edits.iter().cloned());
                 }
@@ -2441,13 +2502,14 @@ impl<V: View> MorfEditor<V> {
             self.gpu_force_full = true;
         }
         if let Some((animating, clipboard, eff_scale)) = advanced {
-            if let Some((min_w, min_h)) = self.sync_window_min_size(self.scale)
-                && (self.width < min_w || self.height < min_h)
-            {
-                let (nw, nh) =
+            self.sync_window_min_size(self.scale);
+            // Only one side may size a window. Once the host does, the view asks it to grow instead.
+            let (min_w, min_h) = self.bounded_min_size();
+            if !self.window.host_sized() && (self.width < min_w || self.height < min_h) {
+                let (w, h) =
                     self.clamp_logical_size((self.width.max(min_w), self.height.max(min_h)));
-                if (nw, nh) != (self.width, self.height) {
-                    self.resize(nw, nh, self.scale);
+                if (w, h) != (self.width, self.height) {
+                    self.resize(w, h, self.scale);
                 }
             }
             self.last_animating = animating;
@@ -2458,11 +2520,16 @@ impl<V: View> MorfEditor<V> {
             self.sync_keyboard_focus();
             self.sync_frame_os();
             self.eff_scale = eff_scale;
+            self.sync_access();
             if !surface_ready {
                 // Surface has not completed its compositor configure handshake yet (e.g. Wayland
                 // initial xdg/layer configure or post-unmap remap): never attach a Vulkan
                 // swapchain or commit any CPU/GPU buffer until `surface_ready()` becomes `true`.
                 self.deferred_present_until_ready = true;
+                self.gpu_force_full = true;
+                return Ok(false);
+            }
+            if self.unseen_retry.is_some() {
                 self.gpu_force_full = true;
                 return Ok(false);
             }
@@ -2483,12 +2550,15 @@ impl<V: View> MorfEditor<V> {
                 && (self.gpu_target() || self.gpu_surface_needs_reattach)
             {
                 if self.should_try_gpu() {
+                    let attach_stage = probe.enter_static_stage(WatchdogStage::GpuAttach);
                     if self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
                         self.try_rebuild_gpu_backend();
                     }
                     if !self.gpu_target() && self.gpu_surface_needs_reattach {
                         self.try_reattach_gpu_surface();
                     }
+                    drop(attach_stage);
+                    let _stage = probe.enter_static_stage(WatchdogStage::GpuFrame);
                     self.gpu_target() && self.sync_gpu_frame(eff_scale)
                 } else {
                     false
@@ -2518,6 +2588,7 @@ impl<V: View> MorfEditor<V> {
                     // Never set `gpu_force_full = true` here so `should_try_gpu()` backoff stays intact.
                     return Ok(false);
                 }
+                let _stage = probe.enter_static_stage(WatchdogStage::UiPresent);
                 self.detach_win32_gpu_surface_for_cpu_fallback();
                 self.present_cpu()?;
             }
@@ -2823,27 +2894,19 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn min_size_u32(&self) -> (u32, u32) {
-        let m = self.driver.min_size();
-        let (mut mw, mut mh) = self.driver.viewport().min_host_size_for_floor(m);
+        let vp = self.driver.viewport();
+        let (mut mw, mut mh) = vp.host_size_for_layout(self.driver.min_size());
         if let Some(b) = self.driver.host_bounds() {
-            let scale_ov = self
-                .driver
-                .viewport()
-                .user_scale_override
-                .filter(|s| s.is_finite() && *s > 0.0);
-            let (bw, bh) = if let Some(s) = scale_ov {
-                let sf = f64::from(s);
-                (
-                    (f64::from(b.min.0.max(1)) * sf).ceil().max(1.0) as u32,
-                    (f64::from(b.min.1.max(1)) * sf).ceil().max(1.0) as u32,
-                )
+            let min = Size::new(b.min.0 as f32, b.min.1 as f32);
+            // With a fit scale the bounds already are the scaled window size.
+            let (bw, bh) = if b.max_fit_scale.is_some() {
+                b.min
             } else {
-                (b.min.0.max(1), b.min.1.max(1))
+                vp.host_size_for_layout(min)
             };
-            mw = mw.max(bw);
-            mh = mh.max(bh);
+            (mw, mh) = (mw.max(bw), mh.max(bh));
         }
-        (mw.max(1), mh.max(1))
+        (mw, mh)
     }
 
     /// Logical monitor work area `(w, h)` for this editor's current scale, if known.
@@ -2878,18 +2941,17 @@ impl<V: View> MorfEditor<V> {
         )
     }
 
-    fn sync_window_min_size(&mut self, scale: f64) -> Option<(u32, u32)> {
+    fn sync_window_min_size(&mut self, scale: f64) {
         let m = self.driver.min_size();
         let has_layout = m.w.is_finite() && m.h.is_finite() && m.w > 0.0 && m.h > 0.0;
         if !has_layout && self.declared_min.0 <= 1 && self.declared_min.1 <= 1 {
-            return None;
+            return;
         }
         let (min_w, min_h) = self.bounded_min_size();
         self.window.set_min_size(Some((
             physical_dim(min_w, scale),
             physical_dim(min_h, scale),
         )));
-        Some((min_w, min_h))
     }
 
     fn apply_resize(
@@ -2987,6 +3049,7 @@ impl<V: View> MorfEditor<V> {
             if !(extra_active
                 || self.last_animating
                 || self.pace.owed
+                || self.redraw_owed()
                 || self.driver.ui().is_animating()
                 || self.driver.wants_frame())
             {
@@ -2994,7 +3057,7 @@ impl<V: View> MorfEditor<V> {
                 // 0 ms wake latency on discrete clicks/keys and true 0 Hz OS sleep once input settles.
                 if let Some(frame_at) = last_frame_at {
                     let deadline = frame_at + period;
-                    let mut extra_woke = false;
+                    let mut woke = false;
                     while let Some(left) = deadline
                         .checked_duration_since(Instant::now())
                         .filter(|d| !d.is_zero())
@@ -3006,18 +3069,22 @@ impl<V: View> MorfEditor<V> {
                             &fds,
                             Some(left.as_micros().div_ceil(1000) as u32),
                         );
+                        // The wake-up is used up here, so whatever raised it (a size from the host,
+                        // for example) must be read by another step before the thread sleeps.
+                        woke |= wake.woke() || wake.extra_ready();
                         if self.pump()? {
                             self.present_expose()?;
                         }
                         if wake.extra_ready() {
-                            extra_woke = true;
                             break;
                         }
                         if self.driver.has_discrete_input() || self.pace.owed || !wake.woke() {
                             break;
                         }
                     }
-                    if extra_woke || self.driver.wants_frame() {
+                    if woke || self.driver.wants_frame() {
+                        // One step per wake-up: without a new frame the next pass goes to sleep.
+                        last_frame_at = None;
                         continue;
                     }
                 }
@@ -3063,12 +3130,19 @@ impl<V: View> MorfEditor<V> {
         self.pace.owed
     }
 
+    /// Whether the last frame could not be seen and will be drawn again.
+    #[must_use]
+    pub const fn redraw_owed(&self) -> bool {
+        self.unseen_retry.is_some()
+    }
+
     /// True when the editor wants a VSync-paced frame (active animation, deferred resize, or dirty/input frame).
     #[inline]
     #[must_use]
     pub fn wants_frame(&self) -> bool {
         self.last_animating
             || self.pace.owed
+            || self.redraw_owed()
             || (self.deferred_present_until_ready && self.window.surface_ready())
             || self.driver.ui().is_animating()
             || self.driver.wants_frame()
@@ -3111,11 +3185,7 @@ impl<V: View> MorfEditor<V> {
     pub fn viewport(&self) -> &morf::ViewportState {
         self.driver.viewport()
     }
-    /// Configures the declarative [`morf::ResizePolicy`] on the underlying [`morf::host::Driver`].
-    pub fn set_resize_policy(&mut self, policy: morf::ResizePolicy) {
-        self.driver.set_resize_policy(policy);
-    }
-    /// Sets an explicit Settings UI scale override (`None` = Auto / follow `ResizePolicy`).
+    /// Sets an explicit Settings UI scale override (`None` = `1.0`).
     pub fn set_user_scale_override(&mut self, scale: Option<f32>) {
         self.driver.set_user_scale_override(scale);
     }
@@ -3295,7 +3365,7 @@ impl<V: View> MorfEditor<V> {
                     FallbackCause::NotDispatched => "runtime.not_dispatched",
                     FallbackCause::Encode(_) => "runtime.encode",
                 };
-                self.record_software_render(reason, msg);
+                self.record_gpu_failure(reason, msg);
             }
         }
         self.gpu_state = GpuState::CpuFallback {
@@ -3324,6 +3394,13 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn sync_gpu_frame(&mut self, eff_scale: f32) -> bool {
+        let drawn = self.draw_gpu_frame(eff_scale);
+        self.unseen_retry =
+            (drawn && !self.gpu.frame_was_shown()).then(|| Instant::now() + UNSEEN_RETRY);
+        drawn
+    }
+
+    fn draw_gpu_frame(&mut self, eff_scale: f32) -> bool {
         if !self.window.surface_ready() {
             self.deferred_present_until_ready = true;
             self.gpu_force_full = true;
@@ -4304,6 +4381,55 @@ mod tests {
         }
     }
 
+    /// A named group with a button and a disabled one, as a kit builds them.
+    #[derive(Default)]
+    struct NamedView {
+        clicks: u32,
+    }
+    impl View for NamedView {
+        fn build(&mut self, ui: &mut Ui) -> morf::El {
+            self.clicks += u32::from(ui.clicked("play"));
+            let named = |id: &str, role: &str| {
+                block(60.0, 30.0)
+                    .id(id)
+                    .focusable()
+                    .a11y(morf::A11y::new(id, role))
+            };
+            row([
+                named("play", "button"),
+                named("stop", "button").disabled(),
+            ])
+            .id("transport")
+            .a11y(morf::A11y::new("Transport", "group"))
+        }
+    }
+
+    #[test]
+    fn a_screen_reader_sees_named_controls_and_its_press_and_focus_reach_them() {
+        let mut ed = open_ed(400, 200, 2.0, NamedView::default());
+        assert!(ed.driver.ui().access_nodes().is_empty(), "off until asked");
+        ed.driver.ui_mut().set_accessibility(true);
+        ed.driver.mark_dirty();
+        ed.tick(1.0 / 60.0).expect("tick");
+
+        let nodes = ed.driver.ui().access_nodes();
+        let index = |name: &str| nodes.iter().position(|n| n.a11y.name == name).expect(name);
+        let (group, play, stop) = (index("Transport"), index("play"), index("stop"));
+        assert_eq!(nodes[play].parent, Some(group));
+        assert!(nodes[stop].disabled && !nodes[play].disabled);
+        let (id, r) = (access_id(nodes[play].id), nodes[play].rect);
+
+        ed.handle_event(NativeEvent::FocusControl(id)).expect("focus");
+        ed.tick(1.0 / 60.0).expect("tick");
+        assert!(ed.driver.ui().focused("play"));
+
+        let s = ed.eff_scale;
+        click(&mut ed, (r.x + r.w * 0.5) * s, (r.y + r.h * 0.5) * s);
+        ed.tick(1.0 / 60.0).expect("tick");
+        ed.tick(1.0 / 60.0).expect("tick");
+        assert_eq!(ed.driver.view().clicks, 1);
+    }
+
     struct PanickingView;
     impl View for PanickingView {
         fn build(&mut self, _ui: &mut Ui) -> morf::El {
@@ -4744,7 +4870,6 @@ mod tests {
     #[test]
     fn bounded_min_size_is_zoom_aware_and_host_scale_override_blocks_os_dpi_clobber() {
         let mut ed = open_ed(400, 300, 1.0, MinSizedView);
-        ed.set_resize_policy(morf::ResizePolicy::default());
         ed.set_user_scale_override(Some(1.5));
         assert!(ed.tick(1.0 / 60.0).expect("tick with 1.5x user scale"));
         // MinSizedView has 200x120 layout floor -> at 1.5x zoom, bounded_min_size is 300x180.
@@ -6227,33 +6352,6 @@ mod tests {
         // Real hardware GPU is never degraded.
         assert!(!should_degrade_software_gpu_to_cpu(false, false, false));
         assert!(!should_degrade_software_gpu_to_cpu(false, true, true));
-
-        // Telemetry preserves exact WARP & software-rejection attribution even when degraded to CPU TileGrid.
-        assert_eq!(
-            software_render_telemetry_reason(true, true, GpuActiveBackend::D3d11, None),
-            "probe.warp_rasterizer"
-        );
-        assert_eq!(
-            software_render_telemetry_reason(
-                false,
-                true,
-                GpuActiveBackend::ParallelCpu,
-                Some(FallbackReason::OnlySoftwareAdapters),
-            ),
-            "probe.software_adapter_rejected"
-        );
-        assert_eq!(
-            software_render_telemetry_reason(false, true, GpuActiveBackend::ParallelCpu, None),
-            "init.gpu_forced_software"
-        );
-        assert_eq!(
-            software_render_telemetry_reason(false, false, GpuActiveBackend::ParallelCpu, None),
-            "probe.parallel_cpu"
-        );
-        assert_eq!(
-            software_render_telemetry_reason(false, false, GpuActiveBackend::D3d11, None),
-            "init.surface_attach_failed"
-        );
 
         // WARP-only D3D11 probe (no hardware adapter) skips device creation and routes directly to ParallelCpu.
         let mut sentinel = CrashSentinel::new(MemSentinelStore::new());

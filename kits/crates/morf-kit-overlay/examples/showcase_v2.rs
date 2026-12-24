@@ -744,7 +744,7 @@ fn data_strip(t: &Tokens, heat: &Heat, spans: &Arc<[Span]>, pts: &Arc<[(f32, f32
     .basis(0.0)
 }
 
-fn write_raw(path: &str, px: &morf::prelude::Pixmap) {
+fn write_raw(path: &str, px: &morf::raw::Pixmap) {
     let (pw, ph) = (px.width(), px.height());
     let mut bytes = Vec::with_capacity(8 + px.data().len());
     bytes.extend_from_slice(&pw.to_le_bytes());

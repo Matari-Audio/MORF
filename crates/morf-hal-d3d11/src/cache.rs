@@ -48,23 +48,8 @@ pub const fn builtin_shader_fingerprint() -> u64 {
     )
 }
 
-/// Collision-resistant cache key mixing PCI IDs, adapter LUID, and UMD driver version.
 #[must_use]
-pub fn adapter_cache_key(
-    vendor: u32,
-    device: u32,
-    rev: u32,
-    luid_lo: u32,
-    luid_hi: i32,
-    umd_ver: i64,
-) -> u64 {
-    let pci = (u64::from(vendor) << 32) | (u64::from(device) << 16) | u64::from(rev & 0xffff);
-    let luid = (u64::from(luid_hi as u32) << 32) | u64::from(luid_lo);
-    hash_u64(&[pci, luid, umd_ver as u64])
-}
-
-#[must_use]
-pub fn pipeline_cache_path(adapter_key: u64, shader_fp: u64) -> Option<PathBuf> {
+pub fn pipeline_cache_path() -> Option<PathBuf> {
     let dir = if let Ok(slot) = CACHE_DIR_OVERRIDE.lock()
         && let Some(over) = slot.as_ref()
     {
@@ -91,9 +76,8 @@ pub fn pipeline_cache_path(adapter_key: u64, shader_fp: u64) -> Option<PathBuf> 
             }
         }
     };
-    Some(dir.join(format!(
-        "d3d11-dxbc-{adapter_key:016x}-{shader_fp:016x}.bin"
-    )))
+    // Bytecode does not depend on the adapter or driver, and every key hashes its own source.
+    Some(dir.join("d3d11-dxbc.bin"))
 }
 
 #[must_use]
@@ -552,15 +536,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adapter_cache_key_changes_with_luid_and_umd_version() {
-        let a = adapter_cache_key(0x8086, 0x9bc5, 5, 0x1234, 0, 0x001f_0000_0065_2125);
-        assert_ne!(
-            a,
-            adapter_cache_key(0x8086, 0x9bc5, 5, 0x1234, 0, 0x001f_0000_0065_2126)
-        );
-        assert_ne!(
-            a,
-            adapter_cache_key(0x8086, 0x9bc5, 5, 0x1235, 0, 0x001f_0000_0065_2125)
+    fn baked_shaders_match_their_source() {
+        assert_eq!(
+            include_str!("../shaders/dxbc/FINGERPRINT"),
+            format!("{:016x}", builtin_shader_fingerprint()),
+            "a built-in shader changed: rebake with tools/bake_dxbc.c"
         );
     }
 
@@ -572,7 +552,6 @@ mod tests {
 
     #[test]
     fn cache_roundtrip_and_corruption_rejection() {
-        assert_ne!(builtin_shader_fingerprint(), 0);
         let entries = vec![
             (1u8, 0xdead_beef, vec![0x44, 0x58, 0x42, 0x43, 1, 2]),
             (1u8, 7, vec![9, 8]),

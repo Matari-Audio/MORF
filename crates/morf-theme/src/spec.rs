@@ -162,6 +162,16 @@ impl ColorTokens {
         &self.accents[scope as usize]
     }
 
+    /// These colours for a person who asked the system for more contrast: secondary text is as strong
+    /// as the main text, and every line is a real boundary.
+    #[must_use]
+    pub const fn high_contrast(mut self) -> Self {
+        self.edge = self.dim;
+        self.hairline = self.edge;
+        self.dim = self.ink;
+        self
+    }
+
     /// `ctx`'s plane washed by `amount` toward the ink.
     #[must_use]
     pub fn washed_plane(&self, ctx: PlaneContext, amount: f32) -> Color {

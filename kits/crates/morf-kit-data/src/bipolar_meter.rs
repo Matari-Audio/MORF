@@ -1,7 +1,8 @@
 //! A horizontal meter for a signed value: stereo correlation, balance, gain change.
 
 use morf::geometry::{ColorStop, Point, Rect};
-use morf::prelude::{CanvasKey, Color, Draw, El, Gradient, Paint, Path, canvas_keyed};
+use morf::prelude::{Color, El};
+use morf::raw::{CanvasKey, Draw, Gradient, Paint, Path, canvas_keyed};
 use morf_kit::paint::solid;
 use morf_kit::{Tokens, Tone};
 

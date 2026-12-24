@@ -160,6 +160,10 @@ impl<'u> Cx<'u> {
     ) -> Action<B::Out> {
         let target = target.into();
         let (ui, id) = (&mut *self.ui, target.id);
+        for &handle in target.handles {
+            ui.listen(handle);
+        }
+        ui.listen(id);
         let key = (id, TypeId::of::<B::State>());
         let turn = router::turn(ui);
         let mut action = Action {

@@ -7,7 +7,8 @@
 
 use morf::geometry::Point;
 use morf::geometry::vector::{Cap, Draw, Paint, Path, StrokeStyle};
-use morf::prelude::{CanvasKey, El, IntoEl, Pixmap, Rect, SoftwareRenderer, Ui, block, canvas_keyed, col, row};
+use morf::prelude::{El, IntoEl, Rect, Ui, block, col, row};
+use morf::raw::{CanvasKey, Pixmap, SoftwareRenderer, canvas_keyed};
 use morf::{Input, ResolvedScene, Size};
 use moose_morf::GpuSceneEncoder;
 
@@ -167,7 +168,8 @@ fn encode_draw_culls_before_detect_circular_arc() {
 /// never falsely culls outer shadows, unclipped overflowing text, or overlay children of empty clips.
 #[test]
 fn container_group_skip_matches_unskipped_and_preserves_overflow_and_overlays() {
-    use morf::prelude::{canvas_sized, text};
+    use morf::prelude::{text};
+    use morf::raw::{canvas_sized};
     let mut ui = Ui::default();
     let racks = (0..12).map(|r| {
         row((0..8).map(move |c| {

@@ -2,9 +2,9 @@
 //! segmented choices (and their tab form).
 
 use morf::prelude::{
-    A11y, Align, CanvasKey, Color, El, Id, IntoEl, Justify, Key, Len, MemoToken, block, col, row,
-    stack,
+    A11y, Align, Color, El, Id, IntoEl, Justify, Key, Len, block, col, row, stack,
 };
+use morf::raw::{CanvasKey, MemoToken};
 use morf_kit::paint::box_fade;
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{Face, Tokens, Tone, Type, Value, activated, cycle, flip, glyph, ink_text, part_id};

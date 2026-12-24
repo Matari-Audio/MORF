@@ -21,28 +21,11 @@ pub trait View {
     }
     fn after_frame(&mut self, _ui: &mut crate::Ui) {}
     fn cancel(&mut self, _ui: &mut crate::Ui) {}
-    fn zoom(&self, _window: crate::Size) -> f64 {
-        1.0
-    }
-    /// Declarative root-only window bounds, [`crate::ResizePolicy`], and built-in resize grip contract.
-    ///
-    /// When `Some(bounds)` is returned, [`Self::base_size`], [`Self::min_size`], [`Self::resize_policy`],
-    /// and the built-in window corner resize grip derive automatically from `bounds` unless overridden.
+    /// Declarative root-only window bounds and built-in resize grip.
     fn host_bounds(&self) -> Option<crate::HostBounds> {
         None
     }
-    /// Declarative resize policy for centralized [`crate::ViewportState`] zoom calculation.
-    /// Defaults to `self.host_bounds().map(|b| b.policy)`.
-    fn resize_policy(&self) -> Option<crate::ResizePolicy> {
-        self.host_bounds().map(|b| b.policy)
-    }
-    /// Base (1x) logical design size used by [`crate::ViewportState`] when [`Self::resize_policy`] is active.
-    /// Defaults to `self.host_bounds().map(|b| Size::new(b.default.0 as f32, b.default.1 as f32))`.
-    fn base_size(&self) -> Option<crate::Size> {
-        self.host_bounds()
-            .map(|b| crate::Size::new(b.default.0 as f32, b.default.1 as f32))
-    }
-    /// Explicit Settings UI scale override (`None` = Auto / follow `resize_policy`, `Some(s)` = fixed zoom).
+    /// The user's UI scale setting (`None` = `1.0`). Nothing else zooms the UI.
     fn user_scale_override(&self) -> Option<f32> {
         None
     }
@@ -78,7 +61,6 @@ pub struct Driver<V: View> {
     scale: f64,
     zoom: f64,
     viewport: crate::ViewportState,
-    policy_override: Option<crate::ResizePolicy>,
     driver_user_scale_override: Option<f32>,
     pending: VecDeque<crate::Input>,
     dirty_build: bool,
@@ -101,18 +83,14 @@ impl<V: View> std::fmt::Debug for Driver<V> {
 
 impl<V: View> Driver<V> {
     pub fn new(view: V, mut ui: crate::Ui, size: crate::Size, scale: f64) -> Self {
-        let base = view.base_size().unwrap_or(size);
-        let mut viewport = crate::ViewportState::new((base.w, base.h));
+        let mut viewport = crate::ViewportState::new((size.w, size.h));
         viewport.os_dpi = if scale.is_finite() && scale > 0.0 {
             scale.clamp(0.25, 8.0)
         } else {
             1.0
         };
-        viewport.host_logical = (size.w, size.h);
-        if let Some(p) = view.resize_policy() {
-            viewport.policy = p;
-        }
         viewport.user_scale_override = view.user_scale_override();
+        viewport.bounds = view.host_bounds();
         ui.set_viewport_state(viewport);
         Self {
             last_root: None,
@@ -122,7 +100,6 @@ impl<V: View> Driver<V> {
             scale,
             zoom: 1.0,
             viewport,
-            policy_override: None,
             driver_user_scale_override: None,
             pending: VecDeque::new(),
             dirty_build: true,
@@ -199,23 +176,7 @@ impl<V: View> Driver<V> {
         self.view.host_bounds()
     }
 
-    /// Configures a declarative [`crate::ResizePolicy`] on this driver (used unless the `View`
-    /// itself returns `Some(_)` from [`View::resize_policy`]).
-    pub fn set_resize_policy(&mut self, policy: crate::ResizePolicy) {
-        self.policy_override = Some(policy);
-        self.viewport.policy = policy;
-        self.dirty_build = true;
-    }
-
-    /// Sets the base (1x) logical design size used by [`crate::ViewportState`].
-    pub fn set_base_size(&mut self, base: crate::Size) {
-        if base.w.is_finite() && base.h.is_finite() && base.w > 0.0 && base.h > 0.0 {
-            self.viewport.base_size = (base.w, base.h);
-            self.dirty_build = true;
-        }
-    }
-
-    /// Sets an explicit Settings UI scale override (`None` = Auto / follow `ResizePolicy`).
+    /// Sets the user's UI scale (`None` = `1.0`).
     pub fn set_user_scale_override(&mut self, scale: Option<f32>) {
         self.driver_user_scale_override = scale.filter(|s| s.is_finite() && *s > 0.0);
         self.viewport.user_scale_override = self
@@ -242,37 +203,15 @@ impl<V: View> Driver<V> {
     }
 
     fn sync_viewport(&mut self) -> f64 {
-        if let Some(b) = self.view.base_size()
-            && b.w.is_finite()
-            && b.h.is_finite()
-            && b.w > 0.0
-            && b.h > 0.0
-        {
-            self.viewport.base_size = (b.w, b.h);
-        }
         self.viewport.host_logical = (self.size.w, self.size.h);
+        self.viewport.bounds = self.view.host_bounds();
         self.viewport.user_scale_override = self
             .view
             .user_scale_override()
             .or(self.driver_user_scale_override);
 
-        let active_policy = self.view.resize_policy().or(self.policy_override);
-        let z = if let Some(policy) = active_policy {
-            self.viewport.policy = policy;
-            self.viewport.set_legacy_zoom(None);
-            f64::from(self.viewport.effective_zoom())
-        } else {
-            let raw = self.view.zoom(self.size);
-            let z = if raw.is_finite() && raw > 0.0 {
-                raw
-            } else {
-                1.0
-            };
-            self.viewport.set_legacy_zoom(Some(z as f32));
-            z
-        };
         self.ui.set_viewport_state(self.viewport);
-        z
+        f64::from(self.viewport.effective_zoom())
     }
     #[inline]
     pub fn min_size(&self) -> crate::Size {
@@ -657,17 +596,11 @@ impl<V: View> Driver<V> {
                 self.size.w.round().max(1.0) as u32,
                 self.size.h.round().max(1.0) as u32,
             );
-            let already_settled_at_request = self.last_floor_request.is_some_and(|(rw, rh, rf)| {
-                (rw, rh) == cur_u32
-                    && rf == floor_bits
-                    && self.viewport.user_scale_override.is_none()
-                    && self.viewport.policy.exponent() >= 1.0 - 1e-5
-            });
-            if !already_settled_at_request
-                && (f64::from(self.size.w) + 0.5 < fw || f64::from(self.size.h) + 0.5 < fh)
+            if (f64::from(self.size.w) + 0.5 < fw || f64::from(self.size.h) + 0.5 < fh)
                 && bounds.is_none_or(|b| b.can_resize())
             {
-                let (mut tw, mut th) = self.viewport.solve_host_size_for_floor(floor);
+                let need = self.viewport.host_size_for_layout(floor);
+                let (mut tw, mut th) = (need.0.max(cur_u32.0), need.1.max(cur_u32.1));
                 if let Some(b) = bounds {
                     let min_w = b.min.0.max(1);
                     let min_h = b.min.1.max(1);
@@ -731,9 +664,7 @@ impl<V: View> Driver<V> {
         if let Some((mut rw, mut rh)) = self.ui.take_pending_host_resize() {
             let floor = self.min_size();
             if floor.w > 0.0 || floor.h > 0.0 {
-                let mut cand_vp = self.viewport;
-                cand_vp.host_logical = (rw as f32, rh as f32);
-                let (fw, fh) = cand_vp.solve_host_size_for_floor(floor);
+                let (fw, fh) = self.viewport.host_size_for_layout(floor);
                 rw = rw.max(fw);
                 rh = rh.max(fh);
             }
@@ -865,11 +796,9 @@ const fn native_mods(m: crate::Mods) -> morf_os::NativeMods {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{El, Input, Look, PointerInput, ResizePolicy, Size, Ui, Vec2, ViewportState};
+    use crate::{El, Input, Look, PointerInput, Size, Ui, Vec2, ViewportState};
 
-    struct PolicyView {
-        policy: ResizePolicy,
-        base: Size,
+    struct ScaleView {
         user_scale: Option<f32>,
         rescaled_calls: Vec<(f64, (u32, u32))>,
         viewport_calls: Vec<ViewportState>,
@@ -877,16 +806,10 @@ mod tests {
         seen_zoom_in_build: f32,
     }
 
-    impl View for PolicyView {
+    impl View for ScaleView {
         fn build(&mut self, ui: &mut Ui) -> El {
             self.seen_zoom_in_build = ui.viewport().effective_zoom();
             crate::dsl::block(200.0, 100.0).min_w(400.0).min_h(250.0)
-        }
-        fn resize_policy(&self) -> Option<ResizePolicy> {
-            Some(self.policy)
-        }
-        fn base_size(&self) -> Option<Size> {
-            Some(self.base)
         }
         fn user_scale_override(&self) -> Option<f32> {
             self.user_scale
@@ -905,9 +828,7 @@ mod tests {
 
     #[test]
     fn driver_notifies_on_size_and_zoom_changes_rescales_pointer_and_refires_request_resize() {
-        let view = PolicyView {
-            policy: ResizePolicy::default(),
-            base: Size::new(800.0, 500.0),
+        let view = ScaleView {
             user_scale: None,
             rescaled_calls: Vec::new(),
             viewport_calls: Vec::new(),
@@ -930,15 +851,12 @@ mod tests {
         assert_eq!(drv.ui().last_pointer(), Some(Vec2::new(400.0, 250.0)));
         assert!(drv.view().resize_requests.is_empty());
 
-        // Size-only resize (2x diagonal, same DPI 1.0) -> zoom becomes sqrt(2), view notified, pointer rescaled
+        // A plain resize never zooms: the pointer keeps its layout position.
         drv.resize(1600.0, 1000.0, 1.0);
         assert_eq!(drv.view().rescaled_calls.last(), Some(&(1.0, (1600, 1000))));
         assert_eq!(drv.view().viewport_calls.len(), 1);
-        let expected_z = std::f32::consts::SQRT_2;
-        assert!((drv.zoom() - f64::from(expected_z)).abs() < 1e-5);
-        let ptr = drv.ui().last_pointer().expect("pointer preserved");
-        assert!((ptr.x - 400.0 / expected_z).abs() < 1e-2);
-        assert!((ptr.y - 250.0 / expected_z).abs() < 1e-2);
+        assert_eq!(drv.zoom(), 1.0);
+        assert_eq!(drv.ui().last_pointer(), Some(Vec2::new(400.0, 250.0)));
 
         // Shrink back to 500x300 and set Settings user_scale_override = Some(1.5) -> floor 400x250 * 1.5 = 600x375 -> request_resize must re-fire!
         drv.resize(500.0, 300.0, 1.0);
@@ -981,76 +899,11 @@ mod tests {
     }
 
     #[test]
-    fn driver_solves_floor_greater_than_base_size_in_one_shot_without_ratchet() {
-        let view = BoundsView {
-            bounds: crate::HostBounds::new((800, 500), (400, 250)),
-            content_floor: (1000.0, 625.0),
-            explicit_edges: false,
-            resize_requests: Vec::new(),
-        };
-        let mut drv = Driver::new(
-            view,
-            Ui::new(Look::StudioDark),
-            Size::new(800.0, 500.0),
-            1.0,
-        );
-        assert_eq!(
-            drv.viewport().policy,
-            ResizePolicy::Weighted { exponent: 0.5 }
-        );
-        assert_eq!(drv.viewport().base_size, (800.0, 500.0));
-
-        // Frame 1: floor (1000, 625) > base (800, 500) under Weighted { 0.5 } must solve (1250, 782) in ONE shot!
-        assert!(drv.advance(0.016).is_some());
-        assert_eq!(drv.view().resize_requests, vec![(1250, 782)]);
-
-        // Host grants the single requested size; subsequent frames must NOT ratchet!
-        drv.resize(1250.0, 782.0, 1.0);
-        assert!((drv.zoom() - 1.25).abs() < 1e-4);
-        let _ = drv.advance(0.016);
-        let _ = drv.advance(0.016);
-        assert_eq!(
-            drv.view().resize_requests,
-            vec![(1250, 782)],
-            "Driver::advance must never ratchet frame-by-frame"
-        );
-    }
-
-    #[test]
-    fn driver_holonomic_path_independence_under_host_bounds() {
-        let mk = || {
-            let v = BoundsView {
-                bounds: crate::HostBounds::new((800, 500), (400, 250)),
-                content_floor: (300.0, 200.0),
-                explicit_edges: false,
-                resize_requests: Vec::new(),
-            };
-            Driver::new(v, Ui::new(Look::StudioDark), Size::new(800.0, 500.0), 1.5)
-        };
-
-        // Path A: horizontal 2x (0% zoom) -> vertical 2x (sqrt(2) zoom)
-        let mut a = mk();
-        a.resize(1600.0, 500.0, 1.5);
-        assert!((a.zoom() - 1.0).abs() < 1e-6);
-        assert!((a.viewport().layout_size().w - 1600.0).abs() < 1e-4);
-        a.resize(1600.0, 1000.0, 1.5);
-
-        // Path B: vertical 2x (0% zoom) -> horizontal 2x (sqrt(2) zoom)
-        let mut b = mk();
-        b.resize(800.0, 1000.0, 1.5);
-        assert!((b.zoom() - 1.0).abs() < 1e-6);
-        assert!((b.viewport().layout_size().h - 1000.0).abs() < 1e-4);
-        b.resize(1600.0, 1000.0, 1.5);
-
-        assert_eq!(a.viewport().resolve(), b.viewport().resolve());
-    }
-
-    #[test]
     fn built_in_window_resize_grip_tracks_live_zoom_drag_clamps_bounds_and_suppresses_when_fixed() {
         use crate::dsl::Cursor;
         use crate::{Button, Buttons};
 
-        // 1. Automatic corner grip from View::host_bounds under Weighted { exponent: 0.5 }
+        // 1. Automatic corner grip from View::host_bounds
         let view = BoundsView {
             bounds: crate::HostBounds::new((800, 500), (400, 250)).with_max((1400, 900)),
             content_floor: (300.0, 200.0),
@@ -1093,9 +946,8 @@ mod tests {
         assert_eq!(f_d1.cursor, Cursor::NwseResize);
         assert_eq!(drv.view().resize_requests.last(), Some(&(1000, 625)));
 
-        // Host applies (1000, 625) mid-drag (zoom jumps to sqrt(1.25) = 1.118034)
+        // Host applies (1000, 625) mid-drag
         drv.resize(1000.0, 625.0, 1.0);
-        assert!((drv.zoom() - 1.25_f64.sqrt()).abs() < 1e-5);
 
         // Drag #2: another +200w, +125h in host logical coordinates -> must accumulate to exact (1200, 750)!
         drv.push_input(Input::from(PointerInput {
@@ -1123,10 +975,10 @@ mod tests {
         }));
         assert!(drv.advance(0.016).is_some());
 
-        // 2. Explicit edge zones + Proportional auto-aspect ratio locking
+        // 2. Explicit edge zones + aspect ratio locking
         let prop_view = BoundsView {
             bounds: crate::HostBounds::new((800, 500), (400, 250))
-                .with_policy(ResizePolicy::Proportional)
+                .with_aspect_ratio(8, 5)
                 .with_max((1600, 1000)),
             content_floor: (200.0, 100.0),
             explicit_edges: true,

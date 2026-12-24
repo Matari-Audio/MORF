@@ -4,9 +4,8 @@
 
 use morf::Ui;
 use morf::geometry::Point;
-use morf::prelude::{
-    A11y, Align, CanvasKey, Cursor, Draw, El, Justify, Len, Path, Rect, canvas_keyed, row, stack,
-};
+use morf::prelude::{A11y, Align, Cursor, El, Justify, Len, Rect, row, stack};
+use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 use morf_kit::paint::{fill_at, outline, solid, stroke};
 use morf_kit::{Face, Tokens, Tone, Type, ink_text};
 

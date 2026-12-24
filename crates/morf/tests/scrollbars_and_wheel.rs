@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use morf::InputState;
 use morf::prelude::*;
+use morf::raw::*;
 
 fn ptr_move(x: f32, y: f32) -> Input {
     Input::from(PointerInput {
@@ -733,8 +734,8 @@ fn zoomed_driver_wakes_on_scrollbar_hover_when_still() {
         fn still(&self, _ui: &Ui) -> bool {
             true
         }
-        fn zoom(&self, _size: Size) -> f64 {
-            2.0
+        fn user_scale_override(&self) -> Option<f32> {
+            Some(2.0)
         }
     }
 

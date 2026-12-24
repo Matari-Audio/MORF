@@ -8,6 +8,7 @@ use morf::geometry::Point;
 use morf::geometry::vector::{Cap, ColorStop, Draw, Gradient, Paint, Path, StrokeStyle};
 use morf::gpu::{ColorRampAtlas, ColorStop as GpuStop};
 use morf::prelude::*;
+use morf::raw::*;
 use morf::theme::LinearRgba;
 
 struct Counter;
@@ -59,8 +60,8 @@ impl View for BenchView {
     fn changed(&mut self) -> bool {
         std::mem::replace(&mut self.changed, false)
     }
-    fn zoom(&self, _window: Size) -> f64 {
-        self.zoom
+    fn user_scale_override(&self) -> Option<f32> {
+        Some(self.zoom as f32)
     }
     fn build(&mut self, ui: &mut Ui) -> El {
         self.builds += 1;

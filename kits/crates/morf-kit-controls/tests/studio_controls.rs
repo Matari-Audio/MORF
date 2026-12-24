@@ -6,7 +6,8 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 use morf::Rect;
-use morf::prelude::{Align, CanvasContent, Color, El, ElKind, IntoEl, Vec2, block, col, row};
+use morf::prelude::{Align, Color, El, ElKind, IntoEl, Vec2, block, col, row};
+use morf::raw::CanvasContent;
 use morf_kit::testing::{Bench, Host, Recorder, centre};
 use morf_kit::{Face, Tokens, Tone, Type, Value, ink_text};
 use morf_kit_controls::{
@@ -522,7 +523,7 @@ fn render_contact_sheet_ppm() {
     write_ppm(&dir.join("sheet-below.ppm"), &px_below);
 }
 
-fn write_ppm(path: &std::path::Path, px: &morf::prelude::Pixmap) {
+fn write_ppm(path: &std::path::Path, px: &morf::raw::Pixmap) {
     let w = px.width();
     let h = px.height();
     let mut bytes = Vec::with_capacity((w * h * 3) as usize + 32);

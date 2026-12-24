@@ -371,6 +371,13 @@ struct Win32DropTarget {
 /// pump Win32 messages and trigger reentrant `WM_DESTROY` / `RevokeDragDrop` / `Release`.
 struct DropTargetRefGuard(*mut Win32DropTarget);
 
+const WS_CHILD: u32 = 0x4000_0000;
+
+thread_local! {
+    /// Embedded windows alive on this thread. Above zero, the host owns the message loop.
+    static EMBEDDED_WINDOWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl DropTargetRefGuard {
     unsafe fn acquire(this: *mut Win32DropTarget) -> Self {
         unsafe { dt_add_ref(this) };
@@ -872,6 +879,60 @@ impl Drop for Win32Wake {
     }
 }
 
+/// Whether `ntdll.dll` exports `wine_get_version`.
+pub(crate) fn under_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: `ntdll.dll` is loaded in every process, and both names are static C strings.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
+/// Whether a Windows contrast theme is on.
+pub(crate) fn high_contrast() -> bool {
+    const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+    const HCF_HIGHCONTRASTON: u32 = 1;
+    #[repr(C)]
+    struct HighContrastW {
+        size: u32,
+        flags: u32,
+        scheme: *mut u16,
+    }
+    let mut info = HighContrastW {
+        size: size_of::<HighContrastW>() as u32,
+        flags: 0,
+        scheme: null_mut(),
+    };
+    // SAFETY: this action fills one `HIGHCONTRASTW` whose size field is set; the system keeps the
+    // scheme string, which is not read here.
+    let ok = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            info.size,
+            (&raw mut info).cast(),
+            0,
+        )
+    };
+    ok != 0 && info.flags & HCF_HIGHCONTRASTON != 0
+}
+
+/// Whether "Animation effects" is off in the Windows settings.
+pub(crate) fn reduced_motion() -> bool {
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    let mut animations = 1_i32;
+    // SAFETY: this action writes one `BOOL` to the pointer.
+    let ok = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&raw mut animations).cast(),
+            0,
+        )
+    };
+    ok != 0 && animations == 0
+}
+
 const APPBAR_CALLBACK_MSG: u32 = 0x042A;
 const WM_MORF_WAKE: u32 = 0x042B;
 const WM_TIMER_MSG: u32 = 0x0113;
@@ -918,6 +979,7 @@ struct Win32State {
     embedded_wake: Option<super::EmbeddedWakeCallback>,
     wake_posted: bool,
     wake_timer_armed: bool,
+    access: super::win32_access::WindowAccess,
 }
 
 fn post_win32_embedded_wake(hwnd: Ptr, st: &mut Win32State) {
@@ -1577,6 +1639,24 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
     }
     let (x, y) = ((lp as i16) as f32, ((lp >> 16) as i16) as f32);
     let result = match msg {
+        // WM_GETOBJECT: a screen reader asks what is in the window.
+        0x003D => {
+            let answer = {
+                // SAFETY: `ptr` is this window's live state. The borrow ends before the answer is
+                // converted, which can send this window more messages.
+                let st = unsafe { &mut *ptr };
+                let focused = unsafe { GetFocus() } == hwnd;
+                st.access
+                    .get_object(hwnd, focused, (wp, lp), &st.wake_signal)
+            };
+            match answer {
+                Some(answer) => {
+                    let answer: accesskit_windows::LRESULT = answer.into();
+                    answer.0
+                }
+                None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            }
+        }
         0x0002 => unsafe {
             remove_appbar(hwnd, ptr);
             let st = &mut *ptr;
@@ -2339,9 +2419,14 @@ impl Win32Window {
             embedded_wake: None,
             wake_posted: false,
             wake_timer_armed: false,
+            access: super::win32_access::WindowAccess::default(),
         }));
         unsafe {
             SetWindowLongPtrW(hwnd, -21, state as isize);
+        }
+
+        if style & WS_CHILD != 0 {
+            EMBEDDED_WINDOWS.set(EMBEDDED_WINDOWS.get() + 1);
         }
 
         // Prefer OLE IDropTarget (creating-thread-pinned) for Enter/Hover/Leave/Drop semantics;
@@ -2740,13 +2825,14 @@ impl Win32Window {
         super::WaitWake::Primary
     }
     pub(super) fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
-        // Only pump the Win32 message queue on top-level/owned popup windows (non-`WS_CHILD`).
-        // Embedded `WS_CHILD` HWNDs live on the DAW host's UI thread where the host already pumps messages.
+        // With an embedded window on this thread the host's own loop dispatches every message here,
+        // popups included. Dispatching from inside a frame would run the modal move/size loop there
+        // and block the host until the button is released.
         let (alive, is_top_level) = unsafe {
             let st = &*self.state;
-            (st.alive, (st.style & 0x4000_0000) == 0)
+            (st.alive, (st.style & WS_CHILD) == 0)
         };
-        if is_top_level && alive {
+        if is_top_level && alive && EMBEDDED_WINDOWS.get() == 0 {
             let mut m = MSG::default();
             while unsafe { PeekMessageW(&mut m, self.hwnd, 0, 0, 1) } != 0 {
                 unsafe {
@@ -2755,7 +2841,28 @@ impl Win32Window {
                 }
             }
         }
-        unsafe { &mut *self.state }.events.drain_into(out);
+        // SAFETY: `self.state` lives as long as this window, on this thread.
+        let st = unsafe { &mut *self.state };
+        st.access.drain_into(&mut st.events);
+        st.events.drain_into(out);
+    }
+    pub(super) fn access_requested(&self) -> bool {
+        // SAFETY: as above.
+        unsafe { &*self.state }.access.requested()
+    }
+    pub(super) fn set_access_nodes(&mut self, nodes: Vec<crate::AccessNode>) {
+        let events = {
+            // SAFETY: as above. The borrow ends before the events are raised, because raising them
+            // can send this window more messages.
+            let st = unsafe { &mut *self.state };
+            let focused = unsafe { GetFocus() } == self.hwnd;
+            st.access.update(nodes, focused)
+        };
+        for event in events.into_iter().flatten() {
+            // AccessKit unwraps the system's answer. A system without a working UI Automation must
+            // not take the plugin down.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event.raise()));
+        }
     }
     pub(super) fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
         unsafe { &mut *self.state }.events.drain_ime_into(out);
@@ -2876,6 +2983,9 @@ impl Win32Window {
         self.drop_target_pin.revoke_and_detach(self.state);
         unsafe {
             if !self.state.is_null() {
+                if (*self.state).style & WS_CHILD != 0 {
+                    EMBEDDED_WINDOWS.set(EMBEDDED_WINDOWS.get().saturating_sub(1));
+                }
                 (*self.state).wake_signal.set_wake_hwnd(null_mut());
                 (*self.state).embedded_wake = None;
                 if (*self.state).alive {
@@ -2921,7 +3031,6 @@ mod tests {
 
     #[test]
     fn win32_is_embedded_child_requires_non_null_parent_and_ws_child() {
-        const WS_CHILD: u32 = 0x4000_0000;
         const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
         let owner = 0x1234usize as Ptr;
         assert!(!win32_is_embedded_child(null_mut(), WS_CHILD));

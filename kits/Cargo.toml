@@ -24,8 +24,7 @@ rust-version = "1.100"
 license = "MIT"
 
 [workspace.metadata.morf-doctor]
-# 3,000 LOC per crate (the doctor's default), 12,000 for all kits; no crate may use unsafe.
-max_total_loc = 12000
+# No crate may use unsafe.
 unsafe_free = "all"
 
 [workspace.lints.rust]

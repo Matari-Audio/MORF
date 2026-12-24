@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use morf::geometry::Point;
-use morf::prelude::{CanvasKey, Cap, Color, Draw, El, Len, Path, canvas_keyed, stack};
+use morf::prelude::{Color, El, Len, stack};
+use morf::raw::{CanvasKey, Cap, Draw, Path, canvas_keyed};
 use morf_kit::paint::{solid, stroke};
 use morf_kit::{PhaseScopeData, Tokens, Tone, phase_scope};
 

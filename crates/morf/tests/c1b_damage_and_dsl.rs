@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use morf::prelude::*;
+use morf::raw::*;
 use morf::{PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer};
 
 fn rects_overlap(a: Rect, b: Rect) -> bool {

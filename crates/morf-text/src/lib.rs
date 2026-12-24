@@ -567,6 +567,90 @@ fn reorder_bidi_line(line: &str, out: &mut String) {
     }
 }
 
+/// Whether `text` has a right-to-left character. Cheap for Latin text.
+#[inline]
+pub fn has_rtl(text: &str) -> bool {
+    // Every such character starts with a UTF-8 byte of 0xD6 or more.
+    text.bytes().any(|b| b >= 0xD6) && text.chars().any(is_rtl_char)
+}
+
+/// `text` as its glyphs go on screen from left to right: Arabic letters joined, right-to-left runs reversed.
+pub fn visual_order(text: &str) -> String {
+    reorder_bidi_visual(&join_arabic(text))
+}
+
+/// The first presentation form of an Arabic letter, and whether it also joins the letter after it.
+/// The forms follow in the order isolated, final, initial, medial.
+const fn arabic_forms(ch: char) -> Option<(u32, bool)> {
+    let c = ch as u32;
+    Some(match c {
+        0x0622..=0x0625 => (0xFE81 + (c - 0x0622) * 2, false),
+        0x0626 => (0xFE89, true),
+        0x0627 => (0xFE8D, false),
+        0x0628 => (0xFE8F, true),
+        0x0629 => (0xFE93, false),
+        0x062A..=0x062E => (0xFE95 + (c - 0x062A) * 4, true),
+        0x062F..=0x0632 => (0xFEA9 + (c - 0x062F) * 2, false),
+        0x0633..=0x063A => (0xFEB1 + (c - 0x0633) * 4, true),
+        0x0641..=0x0647 => (0xFED1 + (c - 0x0641) * 4, true),
+        0x0648..=0x0649 => (0xFEED + (c - 0x0648) * 2, false),
+        0x064A => (0xFEF1, true),
+        // Persian and Urdu.
+        0x067E => (0xFB56, true),
+        0x0686 => (0xFB7A, true),
+        0x0698 => (0xFB8A, false),
+        0x06A9 => (0xFB8E, true),
+        0x06AF => (0xFB92, true),
+        0x06CC => (0xFBFC, true),
+        _ => return None,
+    })
+}
+
+const TATWEEL: char = '\u{0640}';
+
+/// Replaces Arabic letters by the form that joins their neighbours, and lam-alef by its ligature.
+fn join_arabic(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let joins_next = |c: char| c == TATWEEL || arabic_forms(c).is_some_and(|(_, dual)| dual);
+    let joins_prev = |c: char| c == TATWEEL || arabic_forms(c).is_some();
+    let is_mark = |c: char| matches!(c as u32, 0x064B..=0x065F | 0x0670);
+    let mut out = String::with_capacity(text.len());
+    // The last letter that was not a mark.
+    let mut prev = None::<char>;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        i += 1;
+        if is_mark(ch) {
+            out.push(ch);
+            continue;
+        }
+        let after_joined = prev.is_some_and(joins_next);
+        prev = Some(ch);
+        let Some((first, _)) = arabic_forms(ch) else {
+            out.push(ch);
+            continue;
+        };
+        let ligature = match (ch, chars.get(i)) {
+            ('\u{0644}', Some('\u{0622}')) => Some(0xFEF5),
+            ('\u{0644}', Some('\u{0623}')) => Some(0xFEF7),
+            ('\u{0644}', Some('\u{0625}')) => Some(0xFEF9),
+            ('\u{0644}', Some('\u{0627}')) => Some(0xFEFB),
+            _ => None,
+        };
+        let form = if let Some(lam_alef) = ligature {
+            prev = Some(chars[i]);
+            i += 1;
+            lam_alef + u32::from(after_joined)
+        } else {
+            let before_joined = joins_next(ch) && chars[i..].iter().find(|&&c| !is_mark(c)).is_some_and(|&c| joins_prev(c));
+            first + u32::from(after_joined) + 2 * u32::from(before_joined)
+        };
+        out.push(char::from_u32(form).unwrap_or(ch));
+    }
+    out
+}
+
 /// Zero-dependency UAX #9-inspired visual BiDi reorderer preserving combining marks and LTR/digit runs.
 pub fn reorder_bidi_visual(text: &str) -> String {
     if !text.chars().any(is_rtl_char) { return text.to_owned(); }

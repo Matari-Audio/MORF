@@ -643,7 +643,7 @@ fn all_three_families_thicken_knob_arc_on_hover() {
         let c = Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
         let rad = r.w.min(r.h) / 2.0;
         let canvas = t.tone(Tone::Canvas).to_srgb_rgba8();
-        let count_arc = |px: &morf::prelude::Pixmap| {
+        let count_arc = |px: &morf::raw::Pixmap| {
             let mut n = 0usize;
             for step in 0..80 {
                 let frac = 0.68 + 0.34 * (step as f32 / 79.0);
@@ -1057,7 +1057,7 @@ fn obsidian_knob_face_hollow_hover_and_mod_reach_oracles() {
 
     // 3. ModReach paints a warm yellow band on the rim, outside the value arc, over the live
     //    span (0.80 on the 270° sweep lies between the value 0.65 and the live 0.88).
-    let at = |px: &morf::prelude::Pixmap, t_: f32, r: f32| {
+    let at = |px: &morf::raw::Pixmap, t_: f32, r: f32| {
         let a = std::f32::consts::PI * (0.75 + 1.5 * t_);
         let x = (r_idle.x + r_idle.w * 0.5 + rad * r * a.cos()) * 2.0;
         let y = (r_idle.y + r_idle.h * 0.5 + rad * r * a.sin()) * 2.0;

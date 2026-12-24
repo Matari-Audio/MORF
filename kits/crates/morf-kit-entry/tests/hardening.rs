@@ -10,9 +10,9 @@ mod common;
 use common::{NOTEHEAD, music_face};
 use morf::Ui;
 use morf::prelude::{
-    Align, Button, Buttons, Draw, El, Ime, Input, Key, KeyPress, Len, Mods, Paint, PaintCmd,
-    PointerInput, Size, Vec2, col,
+    Align, Button, Buttons, El, Ime, Input, Key, KeyPress, Len, Mods, PointerInput, Size, Vec2, col,
 };
+use morf::raw::{Draw, Paint, PaintCmd};
 use morf_kit::testing::{Bench, Call, Recorder, centre};
 use morf_kit::{Faces, Tokens, Tone};
 use morf_kit_entry::{EntryOpts, entry, param_field};
@@ -97,19 +97,19 @@ fn param_field_scrub_never_steals_text_focus_and_unblocks_daw_shortcuts() {
             .ok()
             .map(|x| x / 100.0)
     };
-    let last_role = std::cell::RefCell::new(String::new());
+    let last_role = std::cell::Cell::new(None);
     let mut b = Bench::new((240.0, 80.0));
     let mut build = |ui: &mut Ui| {
         let r = param_field(ui, &t, &mut v, parse);
-        *last_role.borrow_mut() = r.el.a11y.as_ref().map_or(String::new(), |a| a.role.clone());
+        last_role.set(r.el.a11y.as_ref().map(|a| a.role.as_str()));
         col([r.el.w(120.0)]).pad(t.space.m)
     };
 
     b.frame(Default::default(), &mut build);
     let p = centre(b.rect("pf"));
     assert_eq!(
-        last_role.borrow().as_str(),
-        "slider",
+        last_role.get(),
+        Some("slider"),
         "non-editing param_field uses slider role"
     );
     assert!(!b.ui.focus_is_text());

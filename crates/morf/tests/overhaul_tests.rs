@@ -4,6 +4,7 @@
 //! `canvas_unit`/`canvas_sized`, zero-lag `begin_frame`, and `morf::host::Driver`.
 
 use morf::prelude::*;
+use morf::raw::*;
 
 fn click_at(pos: Vec2) -> (Input, Input) {
     let down = Input::from(PointerInput {

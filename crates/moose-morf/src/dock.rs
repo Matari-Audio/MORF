@@ -1264,28 +1264,8 @@ impl View for EmbeddedDockStubView {
         self.inner.cancel(ui);
     }
 
-    fn zoom(&self, window: morf::Size) -> f64 {
-        if self.dock.mode() == EditorMode::Embedded {
-            self.inner.zoom(window)
-        } else {
-            1.0
-        }
-    }
-
     fn host_bounds(&self) -> Option<morf::HostBounds> {
         self.inner.host_bounds()
-    }
-
-    fn resize_policy(&self) -> Option<morf::ResizePolicy> {
-        if self.dock.mode() == EditorMode::Embedded {
-            self.inner.resize_policy()
-        } else {
-            Some(morf::ResizePolicy::Reflow)
-        }
-    }
-
-    fn base_size(&self) -> Option<morf::Size> {
-        self.inner.base_size()
     }
 
     fn user_scale_override(&self) -> Option<f32> {
@@ -1719,7 +1699,6 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
                     if target.is_docked() { None } else { spec.max },
                     1.0,
                     None,
-                    spec.resize_policy,
                     if target.is_docked() {
                         None
                     } else {
@@ -2057,15 +2036,14 @@ pub fn dock_resize_handle(
 mod tests {
     use super::*;
     use morf::host::Driver;
-    use morf::{Button, Buttons, Input, Look, PointerInput, ResizePolicy, Size, Vec2};
+    use morf::{Button, Buttons, Input, Look, PointerInput, Size, Vec2};
 
     struct DockEdgeHarnessView {
         edge: DockEdge,
         thickness_pt: u32,
         bounds: (u32, u32),
         drag: DockResizeDrag,
-        zoom_policy: ResizePolicy,
-        base: Size,
+        user_scale: Option<f32>,
         updates: Vec<(u32, bool)>,
     }
 
@@ -2086,12 +2064,8 @@ mod tests {
             col([strip]).full()
         }
 
-        fn resize_policy(&self) -> Option<ResizePolicy> {
-            Some(self.zoom_policy)
-        }
-
-        fn base_size(&self) -> Option<Size> {
-            Some(self.base)
+        fn user_scale_override(&self) -> Option<f32> {
+            self.user_scale
         }
     }
 
@@ -2123,8 +2097,7 @@ mod tests {
                 thickness_pt: 200,
                 bounds: (120, 600),
                 drag: DockResizeDrag::new(),
-                zoom_policy: ResizePolicy::Proportional,
-                base: Size::new(800.0, 200.0),
+                user_scale: Some(2.0),
                 updates: Vec::new(),
             },
             Ui::new(Look::StudioDark),
@@ -2173,8 +2146,7 @@ mod tests {
                 thickness_pt: 180,
                 bounds: (100, 300),
                 drag: DockResizeDrag::new(),
-                zoom_policy: ResizePolicy::Reflow,
-                base: Size::new(180.0, 800.0),
+                user_scale: None,
                 updates: Vec::new(),
             },
             Ui::new(Look::StudioDark),
@@ -2216,8 +2188,7 @@ mod tests {
                 thickness_pt: 200,
                 bounds: (100, 500),
                 drag: DockResizeDrag::new(),
-                zoom_policy: ResizePolicy::Reflow,
-                base: Size::new(200.0, 800.0),
+                user_scale: None,
                 updates: Vec::new(),
             },
             Ui::new(Look::StudioDark),
@@ -2266,8 +2237,7 @@ mod tests {
                 thickness_pt: 220,
                 bounds: (100, 500),
                 drag: DockResizeDrag::new(),
-                zoom_policy: ResizePolicy::Reflow,
-                base: Size::new(1200.0, 220.0),
+                user_scale: None,
                 updates: Vec::new(),
             },
             Ui::new(Look::StudioDark),

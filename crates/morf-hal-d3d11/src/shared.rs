@@ -21,7 +21,7 @@ use morf_hal_core::ffi::FfiError;
 use morf_hal_core::{AdapterFilter, AdapterInfo, BlendMode, DeviceType, FallbackReason};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D::Fxc::{
-    D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL1, D3DCOMPILE_OPTIMIZATION_LEVEL3,
+    D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL1,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
@@ -72,7 +72,7 @@ use windows_core::{BOOL, GUID, HRESULT, Interface, PCSTR, PCWSTR};
 use crate::abi::{CB_RING_LEN, PUSH_CB_BYTES};
 use crate::cache::*;
 use crate::executor::{D3d11CbRing, D3d11Pipe};
-use crate::{BuiltinShader, POST_HLSL_SRC, QUAD_HLSL_SRC, STROKE_HLSL_SRC, precompiled_dxbc};
+use crate::{BuiltinShader, builtin_dxbc};
 
 const CACHE_TAG_DXBC: u8 = 1;
 
@@ -609,53 +609,17 @@ const fn rt_blend_desc(key: BlendKey) -> D3D11_RENDER_TARGET_BLEND_DESC {
     }
 }
 
-fn builtin_meta(
-    b: BuiltinShader,
-) -> (
-    usize,
-    bool,
-    &'static str,
-    &'static CStr,
-    [D3D_SHADER_MACRO; 3],
-) {
-    let nil = D3D_SHADER_MACRO {
-        Name: PCSTR::null(),
-        Definition: PCSTR::null(),
-    };
-    let mac = |n: &'static CStr, on: bool| D3D_SHADER_MACRO {
-        Name: PCSTR(n.as_ptr().cast()),
-        Definition: PCSTR((if on { c"1" } else { c"0" }).as_ptr().cast()),
-    };
+const fn builtin_slot(b: BuiltinShader) -> usize {
     match b {
-        BuiltinShader::QuadVs => (0, true, QUAD_HLSL_SRC, c"VSMain", [nil; 3]),
-        BuiltinShader::QuadPsNoClip => (
-            1,
-            false,
-            QUAD_HLSL_SRC,
-            c"PSMain",
-            [mac(c"HAS_CLIP", false), nil, nil],
-        ),
-        BuiltinShader::QuadPsClip => (
-            2,
-            false,
-            QUAD_HLSL_SRC,
-            c"PSMain",
-            [mac(c"HAS_CLIP", true), nil, nil],
-        ),
-        BuiltinShader::StrokeVs => (3, true, STROKE_HLSL_SRC, c"StrokeVS", [nil; 3]),
-        BuiltinShader::StrokePs { has_clip, has_grad } => (
-            4 + usize::from(has_clip) + (usize::from(has_grad) << 1),
-            false,
-            STROKE_HLSL_SRC,
-            c"StrokePS",
-            [
-                mac(c"HAS_CLIP", has_clip),
-                mac(c"STROKE_GRAD", has_grad),
-                nil,
-            ],
-        ),
-        BuiltinShader::PostVs => (8, true, POST_HLSL_SRC, c"PostVS", [nil; 3]),
-        BuiltinShader::PostPs => (9, false, POST_HLSL_SRC, c"PostPS", [nil; 3]),
+        BuiltinShader::QuadVs => 0,
+        BuiltinShader::QuadPsNoClip => 1,
+        BuiltinShader::QuadPsClip => 2,
+        BuiltinShader::StrokeVs => 3,
+        BuiltinShader::StrokePs { has_clip, has_grad } => {
+            4 + has_clip as usize + ((has_grad as usize) << 1)
+        }
+        BuiltinShader::PostVs => 8,
+        BuiltinShader::PostPs => 9,
     }
 }
 
@@ -781,6 +745,20 @@ impl SharedState {
         let Some(path) = self.cache_path.as_ref() else {
             return;
         };
+        // Every plugin shares this file: keep what the others added since it was read.
+        let on_disk = std::fs::read(path)
+            .ok()
+            .and_then(|raw| decode_pipeline_cache(&raw))
+            .unwrap_or_default();
+        for entry in on_disk {
+            if !self
+                .cache_entries
+                .iter()
+                .any(|e| (e.0, e.1) == (entry.0, entry.1))
+            {
+                self.cache_entries.push(entry);
+            }
+        }
         if write_cache_atomic(path, &encode_pipeline_cache(&self.cache_entries)).is_ok() {
             self.cache_dirty = false;
         }
@@ -788,16 +766,11 @@ impl SharedState {
 
     fn compile_dxbc(
         &mut self,
-        builtin: Option<BuiltinShader>,
         key: u64,
         src: &str,
         entry: &CStr,
         target: &CStr,
-        defines: &[D3D_SHADER_MACRO],
     ) -> Result<Vec<u8>, FfiError> {
-        if let Some(b) = builtin.and_then(precompiled_dxbc) {
-            return Ok(b.to_vec());
-        }
         if let Some((_, _, hit)) = self
             .cache_entries
             .iter()
@@ -807,27 +780,15 @@ impl SharedState {
         }
         let compile_fn = self.load_d3dcompiler()?;
         let (mut blob_raw, mut err_raw) = (null_mut(), null_mut());
-        let defs = if defines.first().is_none_or(|m| m.Name.is_null()) {
-            null()
-        } else {
-            defines.as_ptr()
-        };
-        // Custom `morf-shade` shaders (e.g. raymarched PBR surfaces) can stall FXC
-        // (`d3dcompiler_47.dll`) for minutes under `/O3` loop unrolling on Windows.
-        // Builtin shaders stay precompiled or `/O3`; custom shaders compile with `/O1`.
-        let opt = if builtin.is_some() {
-            D3DCOMPILE_OPTIMIZATION_LEVEL3
-        } else {
-            D3DCOMPILE_OPTIMIZATION_LEVEL1
-        };
-        let flags = D3DCOMPILE_ENABLE_STRICTNESS | opt;
-        // SAFETY: `src`, `entry`, `target`, and null-terminated `defines` are valid for the call.
+        // Raymarched `morf-shade` shaders can stall the compiler for minutes unrolling loops at `/O3`.
+        let flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1;
+        // SAFETY: `src`, `entry` and `target` are valid for the call.
         let code = unsafe {
             compile_fn(
                 src.as_ptr().cast(),
                 src.len(),
                 PCSTR(c"morf_d3d11.hlsl".as_ptr().cast()),
-                defs,
+                null(),
                 null_mut(),
                 PCSTR(entry.as_ptr().cast()),
                 PCSTR(target.as_ptr().cast()),
@@ -896,14 +857,11 @@ impl SharedState {
         device: &ID3D11Device,
         b: BuiltinShader,
     ) -> Result<ID3D11VertexShader, FfiError> {
-        let (idx, is_vs, src, entry, defs) = builtin_meta(b);
-        debug_assert!(is_vs);
+        let idx = builtin_slot(b);
         if let Some(BuiltinSlot::Vs(vs)) = self.builtins[idx].as_ref() {
             return Ok(vs.clone());
         }
-        let key = hash_u64(&[idx as u64 + 1, builtin_shader_fingerprint()]);
-        let dxbc = self.compile_dxbc(Some(b), key, src, entry, c"vs_5_0", &defs)?;
-        let vs = Self::create_vs(device, &dxbc)?;
+        let vs = Self::create_vs(device, builtin_dxbc(b))?;
         self.builtins[idx] = Some(BuiltinSlot::Vs(vs.clone()));
         Ok(vs)
     }
@@ -913,14 +871,11 @@ impl SharedState {
         device: &ID3D11Device,
         b: BuiltinShader,
     ) -> Result<ID3D11PixelShader, FfiError> {
-        let (idx, is_vs, src, entry, defs) = builtin_meta(b);
-        debug_assert!(!is_vs);
+        let idx = builtin_slot(b);
         if let Some(BuiltinSlot::Ps(ps)) = self.builtins[idx].as_ref() {
             return Ok(ps.clone());
         }
-        let key = hash_u64(&[idx as u64 + 1, builtin_shader_fingerprint()]);
-        let dxbc = self.compile_dxbc(Some(b), key, src, entry, c"ps_5_0", &defs)?;
-        let ps = Self::create_ps(device, &dxbc)?;
+        let ps = Self::create_ps(device, builtin_dxbc(b))?;
         self.builtins[idx] = Some(BuiltinSlot::Ps(ps.clone()));
         Ok(ps)
     }
@@ -942,7 +897,7 @@ impl SharedState {
                 fnv1a_mix(0xcbf2_9ce4_8422_2325, desc.entry_point.as_bytes()),
                 fnv1a_mix(0xcbf2_9ce4_8422_2325, hlsl.as_bytes()),
             ]);
-            owned_dxbc = self.compile_dxbc(None, key, hlsl, &entry, c"cs_5_0", &[])?;
+            owned_dxbc = self.compile_dxbc(key, hlsl, &entry, c"cs_5_0")?;
             &owned_dxbc
         } else {
             return Err(FfiError::Backend(
@@ -979,7 +934,7 @@ impl SharedState {
             (10u64, c"PSMain")
         };
         let key = hash_u64(&[tag, id, fnv1a_mix(0xcbf2_9ce4_8422_2325, hlsl.as_bytes())]);
-        let dxbc = self.compile_dxbc(None, key, hlsl, entry, c"ps_5_0", &[])?;
+        let dxbc = self.compile_dxbc(key, hlsl, entry, c"ps_5_0")?;
         let ps = Self::create_ps(device, &dxbc)?;
         (if is_effect {
             &mut self.custom_effect_ps
@@ -1232,7 +1187,7 @@ impl SharedD3d11 {
         }
         let force_warp = env_truthy("MORF_FORCE_WARP");
         let allow_warp = env_truthy("MORF_ALLOW_WARP") || env_truthy("MORF_ALLOW_SOFTWARE_GPU");
-        let cache_probe = pipeline_cache_path(0, 0);
+        let cache_probe = pipeline_cache_path();
         SHARED_SINGLETON.acquire_or_create(
             (force_warp, allow_warp, cache_probe),
             |arc| !arc.is_device_lost(),
@@ -1490,7 +1445,7 @@ impl SharedD3d11 {
             }
         };
 
-        let (device, dc, adapter_key, tier_label, adapter_name, adapter_telemetry) =
+        let (device, dc, tier_label, adapter_name, adapter_telemetry) =
             Self::select_and_create(&factory1, filter, force_warp, allow_warp, &try_create)?;
         // Enable D3D11 immediate-context multithread protection so `IDXGISwapChain::Present`
         // (invoked after unlocking `SharedState` to prevent Win32 re-entrant lock deadlocks)
@@ -1506,7 +1461,7 @@ impl SharedD3d11 {
         }
         let debug: Option<ID3D11Debug> = want_debug.then(|| device.cast().ok()).flatten();
         let info_queue: Option<ID3D11InfoQueue> = want_debug.then(|| device.cast().ok()).flatten();
-        let state = Self::init_shared_state(&device, dc, adapter_key)?;
+        let state = Self::init_shared_state(&device, dc)?;
         Ok(Self {
             state: Mutex::new(state),
             info_queue: Mutex::new(info_queue),
@@ -1539,7 +1494,6 @@ impl SharedD3d11 {
         (
             ID3D11Device,
             ID3D11DeviceContext,
-            u64,
             &'static str,
             String,
             D3d11AdapterTelemetry,
@@ -1548,8 +1502,7 @@ impl SharedD3d11 {
     > {
         let mut try_warp = force_warp;
         if !force_warp {
-            let (mut adapters, mut infos, mut keys, mut telems) =
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut adapters, mut infos, mut telems) = (Vec::new(), Vec::new(), Vec::new());
             for idx in 0..16u32 {
                 // SAFETY: `factory1` is a live `IDXGIFactory1`.
                 let Ok(ad) = (unsafe { factory1.EnumAdapters1(idx) }) else {
@@ -1559,7 +1512,7 @@ impl SharedD3d11 {
                 let Ok(d) = (unsafe { ad.GetDesc1() }) else {
                     continue;
                 };
-                // SAFETY: queries UMD driver version for shader cache invalidation.
+                // SAFETY: queries the UMD driver version for diagnostics.
                 let umd_ver = unsafe { ad.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
                 let dev_type = if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
                     DeviceType::Cpu
@@ -1577,14 +1530,6 @@ impl SharedD3d11 {
                     device_id: d.DeviceId,
                     vram_bytes: (d.DedicatedVideoMemory as u64).max(d.SharedSystemMemory as u64),
                 });
-                keys.push(adapter_cache_key(
-                    d.VendorId,
-                    d.DeviceId,
-                    d.Revision,
-                    d.AdapterLuid.LowPart,
-                    d.AdapterLuid.HighPart,
-                    umd_ver,
-                ));
                 telems.push(D3d11AdapterTelemetry {
                     driver_version: format_umd_driver_version(umd_ver),
                     dedicated_vram_mb: (d.DedicatedVideoMemory as u64) / (1024 * 1024),
@@ -1605,13 +1550,12 @@ impl SharedD3d11 {
                         } else {
                             "Direct3D 11 (Integrated GPU)"
                         };
-                        let key = keys[i];
                         let name = infos[i].name.clone();
                         let telem = telems[i].clone();
                         if let Ok((dev, dc)) =
                             try_create(Some(&adapters[i]), D3D_DRIVER_TYPE_UNKNOWN)
                         {
-                            return Ok((dev, dc, key, label, name, telem));
+                            return Ok((dev, dc, label, name, telem));
                         }
                     }
                     if !allow_warp_fallback {
@@ -1638,7 +1582,6 @@ impl SharedD3d11 {
             Ok((dev, dc)) => Ok((
                 dev,
                 dc,
-                adapter_cache_key(0x1414, 0x008c, 0, 0, 0, 1),
                 "Direct3D 11 (WARP)",
                 String::from("Microsoft Basic Render Driver (WARP)"),
                 D3d11AdapterTelemetry {
@@ -1659,7 +1602,6 @@ impl SharedD3d11 {
     fn init_shared_state(
         device: &ID3D11Device,
         dc: ID3D11DeviceContext,
-        adapter_key: u64,
     ) -> Result<SharedState, FfiError> {
         let mut cbs_vec = Vec::with_capacity(CB_RING_LEN);
         for _ in 0..CB_RING_LEN {
@@ -1717,7 +1659,7 @@ impl SharedD3d11 {
         )?;
         let dummy_srv = create_tex_srv(device, &dummy_tex, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
 
-        let cache_path = pipeline_cache_path(adapter_key, builtin_shader_fingerprint());
+        let cache_path = pipeline_cache_path();
         let (cache_entries, cache_loaded_bytes) = cache_path
             .as_ref()
             .and_then(|p| std::fs::read(p).ok())

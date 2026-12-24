@@ -10,7 +10,8 @@ use moose_morf::{MorfEditor, ParentWindow, PresentConfig};
 use morf::geometry::Point;
 use morf::geometry::vector::{Cap, Draw, Paint, Path, StrokeStyle};
 use morf::host::View;
-use morf::prelude::{block, canvas_sized, col, grid, row, stack};
+use morf::prelude::{block, col, grid, row, stack};
+use morf::raw::{canvas_sized};
 use morf::{Color, Ui};
 
 #[derive(Default)]
@@ -217,7 +218,7 @@ fn compute_target_image_repaints_left_of_moving_playhead_under_partial_damage() 
         ComputePipelineDesc, ComputePipelineId, GpuComputeHandle,
     };
     use morf::geometry::{Image, ImageFilter, ImageFormat, ImageStyle, Rect};
-    use morf::prelude::canvas;
+    use morf::raw::canvas;
 
     const W: u32 = 320;
     const H: u32 = 160;

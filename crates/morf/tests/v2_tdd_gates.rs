@@ -1,6 +1,7 @@
 //! Wave-9B v2 Red-Green TDD Gate Tests for `crates/morf`.
 
 use morf::prelude::*;
+use morf::raw::*;
 
 fn click_at(pos: Vec2) -> (Input, Input) {
     let down = Input::from(PointerInput {
@@ -341,8 +342,8 @@ fn host_view_zoom_request_resize_claims_key_and_drain_all_inputs() {
                 .min_w(300.0)
                 .min_h(120.0)
         }
-        fn zoom(&self, _: Size) -> f64 {
-            2.0
+        fn user_scale_override(&self) -> Option<f32> {
+            Some(2.0)
         }
         fn request_resize(&mut self, w: u32, h: u32) -> bool {
             self.resized = Some((w, h));
@@ -473,8 +474,8 @@ fn wave10_view_still_suppresses_hover_and_drained_click_preserves_edits_and_zoom
             }
             col![block(100.0, 40.0).fixed().focusable().id("go")]
         }
-        fn zoom(&self, _: Size) -> f64 {
-            2.0
+        fn user_scale_override(&self) -> Option<f32> {
+            Some(2.0)
         }
         fn still(&self, _: &Ui) -> bool {
             true

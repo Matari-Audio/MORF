@@ -5,10 +5,8 @@ use std::borrow::Cow;
 
 use morf::Id;
 use morf::geometry::{Point, Rect};
-use morf::prelude::{
-    A11y, Align, CanvasKey, Color, Cursor, Draw, El, IntoEl, Len, MemoToken, Path, block,
-    canvas_keyed, col, row, spacer, stack,
-};
+use morf::prelude::{A11y, Align, Color, Cursor, El, IntoEl, Len, block, col, row, spacer, stack};
+use morf::raw::{CanvasKey, Draw, MemoToken, Path, canvas_keyed};
 use morf_kit::paint::{box_fade, disc, linear_fade, linear_stops, solid, stroke};
 use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{

@@ -116,6 +116,12 @@ pub trait GpuDevice {
     /// Whether a `viewport` frame can reuse the existing render target for partial damage.
     fn keeps_target(&self, viewport: [u32; 2]) -> bool;
 
+    /// Whether the last frame reached the window. `false` when the window system had no image to
+    /// draw into, as for a hidden window; draw it again later.
+    fn frame_was_shown(&self) -> bool {
+        true
+    }
+
     /// Whether a partial-damage frame would switch between the 8-bit and HDR render targets.
     fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool;
 

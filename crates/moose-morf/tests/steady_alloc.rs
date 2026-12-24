@@ -172,7 +172,8 @@ fn steady_text_frames_do_not_allocate_in_the_encoder() {
 /// tree of plain blocks, which build no closure, allocates the same, and that is nothing.
 #[test]
 fn steady_ui_frames_of_keyed_canvases_allocate_nothing() {
-    use morf::prelude::{CanvasKey, IntoEl, block, canvas_keyed, col, row};
+    use morf::prelude::{IntoEl, block, col, row};
+    use morf::raw::{CanvasKey, canvas_keyed};
     use morf::{Id, Input, Size, Ui};
     let ids: Vec<Id> = (0..64).map(|i| Id::from(format!("c{i}"))).collect();
     let ids = &ids;

@@ -19,7 +19,7 @@ fn studio_tokens(ui: &mut Ui) -> Tokens {
     t
 }
 
-fn non_bg_pixels(px: &morf::prelude::Pixmap, bg: [u8; 4]) -> usize {
+fn non_bg_pixels(px: &morf::raw::Pixmap, bg: [u8; 4]) -> usize {
     let mut count = 0;
     for y in 0..px.height() {
         for x in 0..px.width() {

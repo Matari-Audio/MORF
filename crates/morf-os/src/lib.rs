@@ -3,11 +3,15 @@
 //! (`RawParentHandle` for VST3/CLAP/AU/AAX), escaping OS popovers, 0 Hz push-driven
 //! `IdleScheduler`, DAW-safe `KeyboardPolicy`, and `DragSession`.
 
+mod access;
 pub mod dnd;
 pub mod floating;
 pub mod keys;
 #[allow(unsafe_code)]
 pub mod native_window;
+mod prefs;
+pub use access::AccessNode;
+pub use prefs::{prefers_high_contrast, prefers_reduced_motion, under_wine};
 pub use keys::{FieldClaim, KeyClaims};
 
 /// Desktop edge-docking configuration types shared across all OS window backends.

@@ -41,7 +41,8 @@ use moose_morf::{MorfEditor, ParentWindow, PresentConfig};
 use morf::geometry::Point;
 use morf::geometry::vector::{Cap, Draw, Paint, Path, StrokeStyle};
 use morf::host::View;
-use morf::prelude::{CanvasKey, Font, block, canvas_keyed, canvas_sized, col, grid, row, stack, text};
+use morf::prelude::{Font, block, col, grid, row, stack, text};
+use morf::raw::{CanvasKey, canvas_keyed, canvas_sized};
 use morf::{Color, Ui};
 
 struct Counting;

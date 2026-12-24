@@ -2,9 +2,8 @@
 //! filled reduction region, frequency/level grid lines, and round-capped response curves.
 
 use morf::geometry::{ColorStop, Point, Rect};
-use morf::prelude::{
-    Align, CanvasKey, Cap, Color, Draw, El, Gradient, Len, Paint, Path, block, canvas_keyed, row,
-};
+use morf::prelude::{Align, Color, El, Len, block, row};
+use morf::raw::{CanvasKey, Cap, Draw, Gradient, Paint, Path, canvas_keyed};
 use morf_kit::paint::{solid, stroke as stroke_style};
 use morf_kit::{Tokens, Tone};
 

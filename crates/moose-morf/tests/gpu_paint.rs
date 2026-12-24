@@ -156,6 +156,7 @@ fn vulkan_and_cpu_hit_only_paths_leave_pixels_unchanged() {
 fn vulkan_and_cpu_box_gradients_and_concave_weld_match_oracle() {
     use morf::SoftwareRenderer;
     use morf::prelude::*;
+    use morf::raw::*;
     let (w, h) = (140u32, 96u32);
     let stops = [
         ColorStop {

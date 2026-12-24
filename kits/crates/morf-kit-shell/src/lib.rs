@@ -101,7 +101,8 @@ pub mod prelude {
 use std::time::{Duration, Instant};
 
 use morf::Ui;
-use morf::prelude::{Align, El, Key, Len, MemoToken, block, col, row};
+use morf::prelude::{Align, El, Key, Len, block, col, row};
+use morf::raw::MemoToken;
 use morf_kit::{Face, Tokens, Tone, Type, container, ink_text};
 
 /// Shared 1.5-second clipboard confirmation latch stored directly on surface state.

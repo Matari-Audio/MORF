@@ -16,10 +16,8 @@ pub use text_field::{Commit, TextField, text_field};
 
 use morf::Ui;
 use morf::geometry::Rect;
-use morf::prelude::{
-    A11y, Align, CanvasKey, Color, Cursor, Draw, El, FINE_DRAG, Font, Ime, Key, Len, Mods, Path,
-    canvas_keyed, row,
-};
+use morf::prelude::{A11y, Align, Color, Cursor, El, FINE_DRAG, Font, Ime, Key, Len, Mods, row};
+use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 use morf_kit::paint::{fill_at, outline, solid};
 use morf_kit::{Face, Response, Side, Tokens, Tone, Type, Value, commit, icon, ink_text, snap};
 

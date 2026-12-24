@@ -3,7 +3,7 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use morf::geometry::{Point, Rect};
-use morf::prelude::Path;
+use morf::raw::Path;
 
 use crate::model::{ModPolarity, ModTargetId};
 

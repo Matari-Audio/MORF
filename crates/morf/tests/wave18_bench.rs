@@ -6,6 +6,7 @@ use std::time::Instant;
 use morf::font::FontFace;
 use morf::geometry::Point;
 use morf::prelude::*;
+use morf::raw::*;
 use morf::{PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer};
 
 fn load_dejavu() -> Option<Arc<FontFace>> {

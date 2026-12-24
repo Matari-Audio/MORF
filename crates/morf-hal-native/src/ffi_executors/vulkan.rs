@@ -218,6 +218,13 @@ pub const ATLAS_STAGING_BYTES: usize = 20 << 20;
 pub use morf_hal_core::atlas_uploads_bytes;
 
 const FENCE_TIMEOUT_NS: u64 = 5_000_000_000;
+/// Longest wait for the window system to hand over an image: one frame at 10 Hz.
+///
+/// A compositor keeps every image of a window nobody can see. The caller is the
+/// host's UI thread, so waiting as long as for the GPU would freeze the host.
+const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000;
+/// After this many frames in a row without an image, the swapchain is rebuilt in case it is stuck.
+const MISSES_BEFORE_REBUILD: u32 = 20;
 /// Software Vulkan rasterizers (e.g. lavapipe) under SyncVal + GPU-AV run orders of magnitude slower than
 /// hardware GPUs; give `DeviceType::Cpu` adapters a generous wait budget while keeping the 5s hardware guard.
 const SOFTWARE_FENCE_TIMEOUT_NS: u64 = 60_000_000_000;
@@ -510,6 +517,8 @@ struct Swapchain {
     dirty: bool,
     surface_lost: bool,
     recheck: bool,
+    /// Frames in a row that got no image from the window system.
+    missed: u32,
     presents: u64,
     rebuilds: u32,
 }
@@ -1116,7 +1125,7 @@ impl VulkanDevice {
         // SAFETY: dynamically loads `libvulkan.so.1` via `libloading`; zero link-time `DT_NEEDED`.
         // `_entry` is dropped last in `VulkanDevice` after `destroy_instance`.
         let entry = unsafe { ash::Entry::load() }
-            .map_err(|_| FfiError::Backend("Vulkan loader unavailable"))?;
+            .map_err(|_| FfiError::NoHardwareAdapter(crate::FallbackReason::NoAdaptersFound))?;
         // SAFETY: global-level loader query with no layer filter.
         let offered =
             unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
@@ -1316,6 +1325,48 @@ impl VulkanDevice {
                 shared_bytes,
             ));
         }
+        // A headless compute GPU can outrank the GPU that drives the display, so only adapters with a
+        // graphics queue that can present to the window stay in the running.
+        let target = match (filter.present_to, dev.wsi.as_ref()) {
+            (Some(surface), Some(wsi)) => Some((
+                wsi,
+                dev.create_vk_surface(VulkanSurfaceSource::Native(surface))?,
+            )),
+            _ => None,
+        };
+        let family_of = |pd: vk::PhysicalDevice| {
+            // SAFETY: `pd` is a valid physical device on `dev.instance`.
+            let props = unsafe { dev.instance.get_physical_device_queue_family_properties(pd) };
+            (0u32..).zip(&props).find_map(|(i, f)| {
+                let presents = target.as_ref().is_none_or(|(wsi, surface)| {
+                    // SAFETY: live physical device, in-range family index and live surface.
+                    unsafe { wsi.get_physical_device_surface_support(pd, i, *surface) }
+                        .unwrap_or(false)
+                });
+                (f.queue_flags.contains(vk::QueueFlags::GRAPHICS) && presents).then_some((
+                    i,
+                    f.queue_flags,
+                    f.timestamp_valid_bits,
+                ))
+            })
+        };
+        let families: Vec<_> = metas.iter().map(|(pd, ..)| family_of(*pd)).collect();
+        if let Some((wsi, surface)) = target {
+            // SAFETY: `surface` was created above and has no swapchain.
+            unsafe { wsi.destroy_surface(surface, None) };
+        }
+        let mut usable = families.iter().map(Option::is_some);
+        infos.retain(|_| usable.next().unwrap_or(false));
+        let mut metas: Vec<_> = metas
+            .into_iter()
+            .zip(families)
+            .filter_map(|(meta, family)| Some((meta, family?)))
+            .collect();
+        if infos.is_empty() {
+            return Err(FfiError::NoHardwareAdapter(
+                crate::FallbackReason::NoAdaptersFound,
+            ));
+        }
         let allow_sw =
             std::env::var_os("MORF_ALLOW_SOFTWARE_GPU").is_some_and(|v| !v.is_empty() && v != "0");
         let chosen = match filter.select_hardware(&infos) {
@@ -1338,8 +1389,10 @@ impl VulkanDevice {
                 return Err(FfiError::NoHardwareAdapter(reason));
             }
         };
-        let Some(((pd, mem, period, cache_path, chosen_props, shared_bytes), adapter)) =
-            chosen.map(|i| (metas.swap_remove(i), infos.swap_remove(i)))
+        let Some((
+            ((pd, mem, period, cache_path, chosen_props, shared_bytes), (family, qflags, bits)),
+            adapter,
+        )) = chosen.map(|i| (metas.swap_remove(i), infos.swap_remove(i)))
         else {
             return Err(FfiError::Backend("adapter selection"));
         };
@@ -1351,15 +1404,7 @@ impl VulkanDevice {
             dev.shared_mem_bytes,
         ) = (mem, adapter, pd, cache_path, shared_bytes);
 
-        // SAFETY: valid physical device on `dev.instance`.
-        let fams = unsafe { dev.instance.get_physical_device_queue_family_properties(pd) };
-        dev.family = fams
-            .iter()
-            .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-            .ok_or(FfiError::Backend("no graphics queue family"))? as u32;
-        let qflags = fams
-            .get(dev.family as usize)
-            .map_or(vk::QueueFlags::empty(), |q| q.queue_flags);
+        dev.family = family;
         // SAFETY: `pd` is a valid physical device handle.
         let rgba8_fmt = unsafe {
             dev.instance
@@ -1440,9 +1485,6 @@ impl VulkanDevice {
             *fence = vk_res("vkCreateFence", unsafe { device.create_fence(&fci, None) })?;
         }
         dev.create_pipelines(&device)?;
-        let bits = fams
-            .get(dev.family as usize)
-            .map_or(0, |q| q.timestamp_valid_bits);
         if bits > 0 && period > 0.0 {
             let qci = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
@@ -1635,6 +1677,15 @@ impl VulkanDevice {
             SOFTWARE_FENCE_TIMEOUT_NS
         } else {
             FENCE_TIMEOUT_NS
+        }
+    }
+
+    /// How long the next acquire may wait. Once an image was missed, later frames only ask.
+    fn acquire_timeout_ns(&self) -> u64 {
+        match &self.swapchain {
+            Some(s) if s.missed > 0 => 0,
+            _ if self.adapter.device_type == DeviceType::Cpu => SOFTWARE_FENCE_TIMEOUT_NS,
+            _ => ACQUIRE_TIMEOUT_NS,
         }
     }
 
@@ -4587,7 +4638,7 @@ impl VulkanDevice {
             }
         }
         for attempt in 0..2 {
-            let timeout = self.fence_timeout_ns();
+            let timeout = self.acquire_timeout_ns();
             let sc_format = match self.swapchain.as_ref() {
                 Some(s) if !s.handle.is_null() && self.sc.is_some() => s.format,
                 _ => break,
@@ -4615,6 +4666,7 @@ impl VulkanDevice {
                     // `vkQueueSubmit` cleanly dirties the swapchain and invalidates ages.
                     let guard = AcquiredImageGuard::arm(index, Arc::clone(&self.acquire_aborted));
                     s.recheck |= suboptimal;
+                    s.missed = 0;
                     let &(image, view, done) = s
                         .images
                         .get(index as usize)
@@ -4668,10 +4720,14 @@ impl VulkanDevice {
                     s.dirty = true;
                     break;
                 }
-                Err(
-                    vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::NOT_READY | vk::Result::TIMEOUT,
-                ) => {
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     s.dirty = true;
+                    break;
+                }
+                // The swapchain is fine, only nobody looks at it: draw offscreen and ask again later.
+                Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) => {
+                    s.missed += 1;
+                    s.dirty |= s.missed.is_multiple_of(MISSES_BEFORE_REBUILD);
                     break;
                 }
                 Err(r) => return Err(vk_err("vkAcquireNextImageKHR", r)),
@@ -5151,6 +5207,35 @@ impl VulkanDevice {
     #[must_use]
     pub const fn post_generation(&self) -> u64 {
         self.post.generation
+    }
+
+    /// Takes every free swapchain image and keeps it, as a compositor does for a hidden window.
+    /// The images come back with the next swapchain rebuild. For tests only.
+    #[doc(hidden)]
+    pub fn hold_swapchain_images(&mut self) -> Result<u32, FfiError> {
+        self.finish()?;
+        let d = self.dev()?.clone();
+        let (Some(sc), Some(s)) = (self.sc.clone(), self.swapchain.as_ref()) else {
+            return Ok(0);
+        };
+        // SAFETY: stack create-info on the live device.
+        let fence = vk_res("vkCreateFence", unsafe {
+            d.create_fence(&vk::FenceCreateInfo::default(), None)
+        })?;
+        let mut held = 0;
+        // SAFETY: live swapchain; `fence` is unsignalled before each acquire and waited on after it.
+        unsafe {
+            while sc
+                .acquire_next_image(s.handle, 50_000_000, vk::Semaphore::null(), fence)
+                .is_ok()
+            {
+                held += 1;
+                let _ = d.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS);
+                let _ = d.reset_fences(&[fence]);
+            }
+            d.destroy_fence(fence, None);
+        }
+        Ok(held)
     }
 
     #[must_use]
@@ -5704,6 +5789,10 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
 
     fn keeps_target(&self, viewport: [u32; 2]) -> bool {
         Self::keeps_target(self, viewport)
+    }
+
+    fn frame_was_shown(&self) -> bool {
+        self.swapchain.as_ref().is_none_or(|s| s.missed == 0)
     }
 
     fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {

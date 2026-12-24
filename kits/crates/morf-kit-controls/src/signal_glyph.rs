@@ -4,7 +4,8 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use morf::geometry::Point;
-use morf::prelude::{A11y, CanvasKey, Cursor, Draw, El, Join, Path, canvas_keyed};
+use morf::prelude::{A11y, Cursor, El};
+use morf::raw::{CanvasKey, Draw, Join, Path, canvas_keyed};
 use morf_kit::paint::{disc, solid, stroke};
 use morf_kit::{Tokens, Tone, activated};
 

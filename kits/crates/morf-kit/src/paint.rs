@@ -4,7 +4,8 @@
 use morf::font::Segment;
 use morf::geometry::vector::{ColorStop, Gradient, SpreadMode};
 use morf::geometry::{Point, Rect};
-use morf::prelude::{Cap, Color, Draw, Fill, Font, Paint, Path, StrokeStyle};
+use morf::prelude::{Color, Fill, Font};
+use morf::raw::{Cap, Draw, Paint, Path, StrokeStyle};
 
 #[must_use]
 pub fn solid(c: Color) -> Paint {

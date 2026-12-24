@@ -310,14 +310,16 @@ pub fn text_ink_bounds(
     let (mut max_ink_asc, mut min_ink_desc, mut left_overhang, mut right_overhang) =
         (m.ink_ascent_px, m.ink_descent_px, 0.0f32, 0.0f32);
     if let Some(f) = face {
-        for idx in 0..=f.fallbacks().len() {
-            let sub = f.face_at(idx);
+        for sub in f.faces() {
             if sub.units_per_em == 0 {
                 continue;
             }
             let sc = m.ssz / f32::from(sub.units_per_em);
             max_ink_asc = max_ink_asc.max(f32::from(sub.ink_ascent().max(0)) * sc);
             min_ink_desc = min_ink_desc.min(f32::from(sub.ink_descent().min(0)) * sc);
+            if sub.is_system() {
+                continue;
+            }
             left_overhang = left_overhang.max((-f32::from(sub.x_min.min(0))) * sc);
             // Right overhang above 1 em (italics/swashes).
             let excess_r = (f32::from(sub.x_max) - f32::from(sub.units_per_em)).max(0.0) * sc;

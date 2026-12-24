@@ -7,10 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use morf::geometry::Point;
 use morf::geometry::vector::{Cap, Draw, Paint, Path, StrokeStyle};
-use morf::prelude::{
-    A11y, CanvasKey, Color, Cursor, El, Id, IntoEl, Pixmap, PointerInput, Rect, SoftwareRenderer,
-    Ui, Vec2, block, canvas_keyed, col, row, stack, text,
-};
+use morf::prelude::{A11y, Color, Cursor, El, Id, IntoEl, PointerInput, Rect, Ui, Vec2, block, col, row, stack, text};
+use morf::raw::{CanvasKey, Pixmap, SoftwareRenderer, canvas_keyed};
 use morf::{Button, Input, Key, KeyPress, Mods, Size};
 
 const RACKS: usize = 6;

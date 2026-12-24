@@ -6,7 +6,8 @@
 
 use std::any::TypeId;
 
-use morf::prelude::{Buttons, MemoToken};
+use morf::prelude::Buttons;
+use morf::raw::MemoToken;
 use morf::{Id, Ui};
 
 /// One behaviour on one element.

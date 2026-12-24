@@ -109,6 +109,17 @@ struct WlPointerListener {
     axis_discrete: unsafe extern "C" fn(Ptr, Ptr, u32, i32),
     axis_value120: unsafe extern "C" fn(Ptr, Ptr, u32, i32),
 }
+/// `wl_touch` listener up to version 6 (`orientation`).
+#[repr(C)]
+struct WlTouchListener {
+    down: unsafe extern "C" fn(Ptr, Ptr, u32, u32, Ptr, i32, i32, i32),
+    up: unsafe extern "C" fn(Ptr, Ptr, u32, u32, i32),
+    motion: unsafe extern "C" fn(Ptr, Ptr, u32, i32, i32, i32),
+    frame: unsafe extern "C" fn(Ptr, Ptr),
+    cancel: unsafe extern "C" fn(Ptr, Ptr),
+    shape: unsafe extern "C" fn(Ptr, Ptr, i32, i32, i32),
+    orientation: unsafe extern "C" fn(Ptr, Ptr, i32, i32),
+}
 #[repr(C)]
 struct WlKeyboardListener {
     keymap: unsafe extern "C" fn(Ptr, Ptr, u32, c_int, u32),
@@ -195,8 +206,12 @@ pub(super) struct WlInputState {
     pub(super) proxy_add_listener: unsafe extern "C" fn(Ptr, *const *const c_void, Ptr) -> c_int,
     pointer_iface: *const c_void,
     keyboard_iface: *const c_void,
+    touch_iface: *const c_void,
     pointer: Ptr,
     keyboard: Ptr,
+    touch: Ptr,
+    /// The finger that acts as the pointer: the first one down. Others are ignored.
+    finger: Option<i32>,
     text_input: Ptr,
     ime: TextInputState,
     repeat: KeyRepeatState,
@@ -239,6 +254,9 @@ impl WlInputState {
             proxy_add_listener,
             pointer_iface: null(),
             keyboard_iface: null(),
+            touch_iface: null(),
+            touch: null_mut(),
+            finger: None,
             pointer: null_mut(),
             keyboard: null_mut(),
             text_input: null_mut(),
@@ -657,6 +675,8 @@ unsafe extern "C" fn wl_seat_caps(d: Ptr, seat: Ptr, caps: u32) {
         return;
     }
     let st = unsafe { &mut *d.cast::<WlInputState>() };
+    // SAFETY: `seat` is live for the length of its own event.
+    unsafe { st.sync_touch(d, seat, (caps & 4) != 0) };
     if (caps & 1) != 0 && st.pointer.is_null() {
         let p = unsafe {
             (st.marshal_flags)(seat, 0, st.pointer_iface, st.seat_ver, 0, null::<c_void>())
@@ -710,6 +730,122 @@ unsafe extern "C" fn wl_seat_caps(d: Ptr, seat: Ptr, caps: u32) {
         }
     }
 }
+impl WlInputState {
+    /// Follows the seat gaining or losing a touch screen. `data` is the listener's own pointer to `self`.
+    unsafe fn sync_touch(&mut self, data: Ptr, seat: Ptr, present: bool) {
+        if present && self.touch.is_null() {
+            // SAFETY: `seat` is the live proxy whose event is being handled.
+            let t = unsafe {
+                (self.marshal_flags)(seat, 2, self.touch_iface, self.seat_ver, 0, null::<c_void>())
+            };
+            if !t.is_null() {
+                self.touch = t;
+                let lt = (&WL_TOUCH_LISTENER as *const WlTouchListener).cast::<*const c_void>();
+                // SAFETY: the listener is static and `data` outlives the proxy, which is destroyed first.
+                unsafe { (self.proxy_add_listener)(t, lt, data) };
+            }
+        } else if !present && !self.touch.is_null() {
+            self.cancel_finger();
+            // SAFETY: `touch` is live and forgotten right after.
+            unsafe {
+                if self.seat_ver >= 3 {
+                    (self.marshal_flags)(self.touch, 0, null(), self.seat_ver, WL_MARSHAL_FLAG_DESTROY);
+                } else {
+                    (self.proxy_destroy)(self.touch);
+                }
+            }
+            self.touch = null_mut();
+        }
+    }
+
+    fn finger_at(&mut self, x: i32, y: i32) -> (f32, f32) {
+        (self.px, self.py) = (x as f32 / 256.0, y as f32 / 256.0);
+        (self.px * self.scale, self.py * self.scale)
+    }
+
+    /// The compositor took the touch over, for a gesture of its own.
+    fn cancel_finger(&mut self) {
+        if self.finger.take().is_some() {
+            self.events
+                .extend([NativeEvent::PointerCancel, NativeEvent::PointerLeave]);
+        }
+    }
+
+    /// Ends the finger's press. Nothing hovers after a finger is gone.
+    fn lift_finger(&mut self) {
+        if self.finger.take().is_some() {
+            let (x, y) = (self.px * self.scale, self.py * self.scale);
+            self.events.extend([
+                NativeEvent::PointerUp(1, x, y, self.mods),
+                NativeEvent::PointerLeave,
+            ]);
+        }
+    }
+}
+
+unsafe extern "C" fn wl_touch_down(
+    d: Ptr,
+    _: Ptr,
+    serial: u32,
+    time: u32,
+    surf: Ptr,
+    id: i32,
+    x: i32,
+    y: i32,
+) {
+    // SAFETY: `d` is the window's input state, which outlives this proxy.
+    let Some(st) = (unsafe { d.cast::<WlInputState>().as_mut() }) else {
+        return;
+    };
+    if surf != st.surface || st.finger.is_some() {
+        return;
+    }
+    st.finger = Some(id);
+    st.record_pointer_button(serial, time, 1);
+    let (x, y) = st.finger_at(x, y);
+    st.events.extend([
+        NativeEvent::PointerEnter,
+        NativeEvent::PointerMove(x, y, st.mods),
+        NativeEvent::PointerDown(1, x, y, st.mods),
+    ]);
+}
+unsafe extern "C" fn wl_touch_up(d: Ptr, _: Ptr, serial: u32, time: u32, id: i32) {
+    // SAFETY: as in `wl_touch_down`.
+    if let Some(st) = unsafe { d.cast::<WlInputState>().as_mut() }
+        && st.finger == Some(id)
+    {
+        st.record_pointer_button(serial, time, 0);
+        st.lift_finger();
+    }
+}
+unsafe extern "C" fn wl_touch_motion(d: Ptr, _: Ptr, _: u32, id: i32, x: i32, y: i32) {
+    // SAFETY: as in `wl_touch_down`.
+    if let Some(st) = unsafe { d.cast::<WlInputState>().as_mut() }
+        && st.finger == Some(id)
+    {
+        let (x, y) = st.finger_at(x, y);
+        st.events.push(NativeEvent::PointerMove(x, y, st.mods));
+    }
+}
+unsafe extern "C" fn wl_touch_cancel(d: Ptr, _: Ptr) {
+    // SAFETY: as in `wl_touch_down`.
+    if let Some(st) = unsafe { d.cast::<WlInputState>().as_mut() } {
+        st.cancel_finger();
+    }
+}
+unsafe extern "C" fn wl_touch_frame(_: Ptr, _: Ptr) {}
+unsafe extern "C" fn wl_touch_shape(_: Ptr, _: Ptr, _: i32, _: i32, _: i32) {}
+unsafe extern "C" fn wl_touch_orientation(_: Ptr, _: Ptr, _: i32, _: i32) {}
+static WL_TOUCH_LISTENER: WlTouchListener = WlTouchListener {
+    down: wl_touch_down,
+    up: wl_touch_up,
+    motion: wl_touch_motion,
+    frame: wl_touch_frame,
+    cancel: wl_touch_cancel,
+    shape: wl_touch_shape,
+    orientation: wl_touch_orientation,
+};
+
 unsafe extern "C" fn wl_seat_name(_: Ptr, _: Ptr, _: *const c_char) {}
 static WL_SEAT_LISTENER: WlSeatListener = WlSeatListener {
     capabilities: wl_seat_caps,
@@ -2186,6 +2322,7 @@ impl WaylandWindow {
         let seat_iface = iface_sym!(lib, "wl_seat_interface");
         let pointer_iface = iface_sym!(lib, "wl_pointer_interface");
         let keyboard_iface = iface_sym!(lib, "wl_keyboard_interface");
+        let touch_iface = iface_sym!(lib, "wl_touch_interface");
         let output_iface = unsafe { dlsym(lib, c"wl_output_interface".as_ptr()).cast_const() };
         let region_iface = unsafe { dlsym(lib, c"wl_region_interface".as_ptr()).cast_const() };
 
@@ -2607,6 +2744,9 @@ impl WaylandWindow {
                 proxy_add_listener,
                 pointer_iface,
                 keyboard_iface,
+                touch_iface,
+                touch: null_mut(),
+                finger: None,
                 pointer: null_mut(),
                 keyboard: null_mut(),
                 text_input,
@@ -4280,7 +4420,7 @@ impl WaylandWindow {
                 }
                 st.drops.destroy(mf, self.proxy_destroy);
                 st.cursor.destroy(mf);
-                for proxy in [st.pointer, st.keyboard] {
+                for proxy in [st.pointer, st.keyboard, st.touch] {
                     if !proxy.is_null() {
                         if st.seat_ver >= 3 {
                             mf(
@@ -5401,6 +5541,51 @@ mod tests {
         assert_eq!(
             fired_after_clear, 0,
             "after clear_held with empty claims, repeats must stop immediately"
+        );
+    }
+
+    #[test]
+    fn the_first_finger_is_the_pointer_and_a_second_one_is_ignored() {
+        unsafe extern "C" fn noop_destroy(_: Ptr) {}
+        unsafe extern "C" fn noop_mf(
+            _: Ptr,
+            _: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn noop_add(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+        let mut st = WlInputState::new_for_test(noop_destroy, noop_mf, noop_add);
+        st.scale = 2.0;
+        let (d, none) = ((&raw mut st).cast::<c_void>(), std::ptr::null_mut());
+        let px = |v: i32| v * 256;
+        // SAFETY: `d` is the live state above, which the callbacks only use during the call.
+        unsafe {
+            wl_touch_down(d, none, 1, 0, none, 7, px(10), px(20));
+            wl_touch_down(d, none, 2, 0, none, 8, px(90), px(90));
+            wl_touch_motion(d, none, 0, 8, px(91), px(91));
+            wl_touch_motion(d, none, 0, 7, px(12), px(20));
+            wl_touch_up(d, none, 3, 0, 8);
+            wl_touch_up(d, none, 4, 0, 7);
+        }
+        let mods = NativeMods::default();
+        let mut events = Vec::new();
+        st.events.drain_into(&mut events);
+        assert_eq!(
+            events,
+            [
+                NativeEvent::PointerEnter,
+                NativeEvent::PointerMove(20.0, 40.0, mods),
+                NativeEvent::PointerDown(1, 20.0, 40.0, mods),
+                NativeEvent::PointerMove(24.0, 40.0, mods),
+                NativeEvent::PointerUp(1, 24.0, 40.0, mods),
+                NativeEvent::PointerLeave,
+            ]
         );
     }
 }

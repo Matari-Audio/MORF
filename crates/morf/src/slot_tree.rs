@@ -1440,7 +1440,7 @@ fn hash_el_hit_own(el: &El, cache_sized: bool) -> (u64, bool) {
         k = k.u64(0);
     }
     if let Some(a11y) = el.a11y.as_deref() {
-        k = k.u64(1).str(&a11y.name).str(&a11y.role);
+        k = k.u64(1).str(&a11y.name).str(a11y.role.as_str());
         if let Some(v) = a11y.value.as_deref() {
             k = k.u64(1).str(v);
         } else {

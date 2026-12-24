@@ -4,10 +4,8 @@
 
 use morf::Id;
 use morf::geometry::Point;
-use morf::prelude::{
-    A11y, Align, CanvasKey, Color, Cursor, Draw, El, IntoEl, Join, Len, MemoToken, Path, Pin, XS,
-    canvas_keyed, col, row,
-};
+use morf::prelude::{A11y, Align, Color, Cursor, El, IntoEl, Len, Pin, XS, col, row};
+use morf::raw::{CanvasKey, Draw, Join, MemoToken, Path, canvas_keyed};
 use morf_kit::paint::{
     conic_sweep, conic_sweep_padded, disc, on_sweep, radial_stops, solid, stroke, sweep,
 };

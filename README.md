@@ -14,8 +14,8 @@ A first-principles, zero-external-UI-dependency Rust `1.100+` (Edition 2024) UI 
 - **`morf-text`** & **`morf-font`** — GPU outline & R16F glyph rendering, HarfBuzz-compatible shaping, SMuFL music glyph origins, and 4096×4096 LRU atlas packing.
 - **`morf-gpu`** — Linear-light/OKLab primitive, clip, shadow, gradient, arc, path, and custom shader-fill encoding plus bit-exact CPU software compositor oracle.
 - **`morf-hal-core`**, **`morf-hal-native`** (Vulkan 1.3), **`morf-hal-metal`** (Metal), **`morf-hal-d3d11`** (Direct3D 11) — Native 3-slot pipelined GPU backends with L-shape damage tracking, dynamic staging, pipeline caching, generic GPU compute hooks, and fallback breaker.
-- **`morf-os`** — Native Wayland (fractional scaling + `wp_viewport` + layer-shell), X11, macOS AppKit, and Windows Win32 windowing, 4-OS desktop edge docking (`DockOptions`), translucent/frosted backdrops, HiDPI scaling algebra, and cross-platform outbound file drag-and-drop.
-- **`morf-widgets`**, **`morf-access`**, **`morf-native-dialog`** — Core input/scroll primitives, incremental accessibility tree diffs, and native OS file dialogs.
+- **`morf-os`** — Native Wayland (fractional scaling + `wp_viewport` + layer-shell), X11, macOS AppKit, and Windows Win32 windowing, 4-OS desktop edge docking (`DockOptions`), translucent/frosted backdrops, HiDPI scaling algebra, cross-platform outbound file drag-and-drop, and screen reader support on Windows (UI Automation) and macOS (VoiceOver).
+- **`morf-native-dialog`** — Native file and message dialogs.
 - **`moose-morf`** — Audio plugin editor host bridge with event-driven 0 Hz idle wakeups and display-refresh pointer coalescing.
 
 ### Component Kits (`kits/`)

@@ -12,7 +12,7 @@ use std::fmt::{self, Debug};
 use std::rc::Rc;
 
 use morf::host::View;
-use morf::{El, HostBounds, Key, Mods, ResizePolicy, Size, Ui, ViewportState};
+use morf::{El, HostBounds, Key, Mods, Size, Ui, ViewportState};
 use morf_os::{
     Backdrop, OpenedWindow, Placement, PluginWindowEvent, UserIntent, WindowId, WindowRefused,
     WindowRequest, clamp_size_to_bounds,
@@ -29,32 +29,7 @@ type OpenReply = Rc<RefCell<Option<Result<OpenedWindow, WindowRefused>>>>;
 /// bridge layers.
 #[must_use]
 pub fn supports_native_popups(wins: &EditorWindows) -> bool {
-    wins.caps().windows && !under_wine()
-}
-
-/// True when running under Wine/yabridge (`ntdll.dll` exports `wine_get_version`).
-#[cfg(windows)]
-#[expect(
-    unsafe_code,
-    reason = "query ntdll.dll for wine_get_version to detect Wine/yabridge sessions"
-)]
-fn under_wine() -> bool {
-    use std::ffi::{c_char, c_void};
-    unsafe extern "system" {
-        fn GetModuleHandleA(module_name: *const c_char) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
-    }
-    // SAFETY: `ntdll.dll` is loaded in every Win32 process, both symbol names are static
-    // NUL-terminated C strings, and neither lookup mutates Rust-owned memory.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr());
-        !ntdll.is_null() && !GetProcAddress(ntdll, c"wine_get_version".as_ptr()).is_null()
-    }
-}
-
-#[cfg(not(windows))]
-const fn under_wine() -> bool {
-    false
+    wins.caps().windows && !morf_os::under_wine()
 }
 
 /// Specification for a native floating popup window managed by [`PopupWindowHost`].
@@ -634,20 +609,8 @@ impl View for PopupChildView {
         self.inner.cancel(ui);
     }
 
-    fn zoom(&self, window: Size) -> f64 {
-        self.inner.zoom(window)
-    }
-
     fn host_bounds(&self) -> Option<HostBounds> {
         self.inner.host_bounds()
-    }
-
-    fn resize_policy(&self) -> Option<ResizePolicy> {
-        self.inner.resize_policy().or(Some(ResizePolicy::Reflow))
-    }
-
-    fn base_size(&self) -> Option<Size> {
-        self.inner.base_size()
     }
 
     fn user_scale_override(&self) -> Option<f32> {

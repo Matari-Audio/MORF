@@ -1,22 +1,21 @@
 #![cfg_attr(kani, feature(never_type))]
-//! `morf-core`: Pure hexagonal UI kernel for MORF Next.
+//! `morf-core`: The UI kernel for MORF Next.
 //!
 //! Zero GPU dependencies, zero OS dependencies, zero `unsafe` code.
 //! Provides:
 //! - Scale-free 2D geometry (`Rect`, `Size`)
 //! - Compile-time widget identity hashing (`WidgetId`, `fnv1a_64`)
 //! - Wait-free audio-to-UI telemetry (`AtomicParam`, `TripleBuffer`, `WakeFlag`)
-//! - Hexagonal port traits (`RenderPort`, `SurfacePort`, `TextPort`, `AccessPort`)
+//! - The damage and surface types a GPU backend receives (`FrameDamage`, `SurfaceId`)
 
 pub mod geom;
 pub mod id;
+pub mod a11y;
 pub mod ports;
 pub mod telemetry;
 
 pub use geom::{Rect, Size};
 pub use id::{WidgetId, fnv1a_64};
-pub use ports::{
-    A11yRole, AccessNodeDiff, AccessPort, FrameDamage, NativeSurfaceKind, NodeId, PopoverPlacement,
-    PopoverSpec, RenderPort, SurfaceConfig, SurfaceId, SurfacePort, TextMeasure, TextPort,
-};
+pub use a11y::A11yRole;
+pub use ports::{FrameDamage, SurfaceId};
 pub use telemetry::{AtomicParam, EditBracket, TripleBuffer, WakeFlag};

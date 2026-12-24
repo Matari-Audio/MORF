@@ -32,11 +32,9 @@ use std::time::Instant;
 
 use morf::dsl::image;
 use morf::geometry::{Point, Rect};
-use morf::prelude::{
-    Align, CanvasKey, Cap, Color, ColorStop, Draw, El, Gradient, IntoEl, Len, Paint, Path, block,
-    canvas_keyed, col, row, stack,
-};
+use morf::prelude::{Align, Color, El, IntoEl, Len, block, col, row, stack};
 use morf::prelude::{Ui, spacer};
+use morf::raw::{CanvasKey, Cap, ColorStop, Draw, Gradient, Paint, Path, canvas_keyed};
 use morf::{Image, ImageFilter, ImageFormat};
 use morf_kit::paint::{box_fade, outline, solid};
 use morf_kit::{Face, Shape, Tokens, Tone, Type, art, at, ink_text};

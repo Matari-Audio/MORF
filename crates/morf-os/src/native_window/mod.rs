@@ -14,12 +14,20 @@ mod dnd_outbound;
 mod headless;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_access;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{high_contrast as macos_high_contrast, reduced_motion as macos_reduced_motion};
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
 mod wayland_input;
 #[cfg(target_os = "windows")]
 mod win32;
+#[cfg(target_os = "windows")]
+mod win32_access;
+#[cfg(target_os = "windows")]
+pub(crate) use win32::{high_contrast as win32_high_contrast, reduced_motion as win32_reduced_motion, under_wine as win32_under_wine};
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -183,6 +191,8 @@ pub enum NativeEvent {
     /// Inbound OS file-drag event in causal arrival order.
     FileDrop(crate::dnd::InboundDropEvent),
     FocusChanged(bool),
+    /// A screen reader moved to the control with this [`crate::AccessNode::id`].
+    FocusControl(u64),
     CloseRequested,
     Expose,
     OutboundDrag(crate::dnd::OutboundDragEvent),
@@ -1603,6 +1613,7 @@ enum Backend {
 pub struct NativeWindow {
     width: u32,
     height: u32,
+    host_sized: bool,
     min_size: Option<(u32, u32)>,
     host_scale_override: Option<f64>,
     cursor: NativeCursor,
@@ -1627,6 +1638,7 @@ impl NativeWindow {
         Self {
             width,
             height,
+            host_sized: false,
             min_size: None,
             host_scale_override: None,
             cursor: NativeCursor::Default,
@@ -2525,6 +2537,36 @@ impl NativeWindow {
         }
     }
 
+    /// Whether something, such as a screen reader, has asked what is in this window. Then the
+    /// editor hands over its controls with [`Self::set_access_nodes`] after each frame.
+    ///
+    /// Linux windows are not connected to AT-SPI and always answer `false`.
+    #[must_use]
+    pub fn access_requested(&self) -> bool {
+        match &self.backend {
+            Backend::Headless(_) => false,
+            #[cfg(target_os = "linux")]
+            Backend::X11(_) | Backend::Wayland(_) => false,
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.access_requested(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.access_requested(),
+        }
+    }
+
+    /// The controls of the last frame, parents before children.
+    pub fn set_access_nodes(&mut self, nodes: Vec<crate::AccessNode>) {
+        match &mut self.backend {
+            Backend::Headless(_) => drop(nodes),
+            #[cfg(target_os = "linux")]
+            Backend::X11(_) | Backend::Wayland(_) => drop(nodes),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_access_nodes(nodes),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.set_access_nodes(nodes),
+        }
+    }
+
     /// Requests or releases OS keyboard focus for this window.
     ///
     /// Returns `true` when keyboard focus is active on this window after the request.
@@ -2759,6 +2801,22 @@ impl NativeWindow {
             Backend::Win32(w) => w.resize(width, height),
             #[cfg(target_os = "macos")]
             Backend::AppKit(w) => w.resize(width, height),
+        }
+    }
+
+    /// Whether a plugin host decides this window's size. See [`Self::set_host_sized`].
+    #[must_use]
+    pub const fn host_sized(&self) -> bool {
+        self.host_sized
+    }
+
+    /// Tells the window that a plugin host sizes it through [`Self::resize`]. It then stops
+    /// following its parent window, whose late notifications would pull it back to an old size.
+    pub fn set_host_sized(&mut self) {
+        self.host_sized = true;
+        #[cfg(target_os = "linux")]
+        if let Backend::X11(w) = &mut self.backend {
+            w.set_host_sized();
         }
     }
 

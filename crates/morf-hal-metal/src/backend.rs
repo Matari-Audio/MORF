@@ -68,10 +68,9 @@ pub enum MetalPresentMode {
 #[must_use]
 pub const fn resolve_present_mode(
     extent_changed: bool,
-    live_resize: bool,
     view_in_live_resize: bool,
 ) -> MetalPresentMode {
-    if extent_changed || live_resize || view_in_live_resize {
+    if extent_changed || view_in_live_resize {
         MetalPresentMode::Transaction
     } else {
         MetalPresentMode::Async
@@ -924,6 +923,7 @@ pub(crate) mod device {
     }
 
     impl MetalBlendAtt {
+        #[expect(clippy::too_many_arguments, reason = "mirrors the Metal descriptor fields")]
         const fn new(
             enabled: bool,
             src_rgb: MTLBlendFactor,
@@ -1236,6 +1236,19 @@ pub(crate) mod device {
             let responds: bool = msg_send![view, respondsToSelector: sel!(inLiveResize)];
             responds && msg_send![view, inLiveResize]
         }
+    }
+
+    /// Whether the window system reports that no part of the view's window can be seen.
+    fn window_is_covered(view: &AnyObject) -> bool {
+        /// `NSWindowOcclusionStateVisible`.
+        const VISIBLE: usize = 1 << 1;
+        // SAFETY: `view` is a live `NSView`; `window` returns an optional `NSWindow`.
+        let win: Option<Retained<AnyObject>> = unsafe { msg_send![view, window] };
+        win.is_some_and(|win| {
+            // SAFETY: `win` is a live `NSWindow`; `occlusionState` returns an `NSUInteger` option set.
+            let state: usize = unsafe { msg_send![&*win, occlusionState] };
+            state & VISIBLE == 0
+        })
     }
 
     fn sync_layer_scale(view: &AnyObject, layer: &CALayer) {
@@ -2018,6 +2031,9 @@ pub(crate) mod device {
         });
     }
 
+    /// A covered window is asked for a drawable once in this many frames.
+    const MISSES_BEFORE_ASKING: u32 = 20;
+
     #[derive(Debug)]
     struct MetalSurface {
         ns_view: NonNull<AnyObject>,
@@ -2027,6 +2043,8 @@ pub(crate) mod device {
         transparent: bool,
         last_present_mode: MetalPresentMode,
         tracker: DrawableTracker,
+        /// Frames in a row that got no drawable.
+        missed: u32,
     }
 
     #[derive(Debug, Default)]
@@ -2225,7 +2243,6 @@ pub(crate) mod device {
         blur: ([u32; 2], Option<MtlTex>),
         post: MetalPost,
         surface: Option<MetalSurface>,
-        live_resize: bool,
         config: Option<PresentConfig>,
         ages: PresentAges,
         opaque: bool,
@@ -2333,7 +2350,6 @@ pub(crate) mod device {
                 blur: ([0; 2], None),
                 post: MetalPost::default(),
                 surface: None,
-                live_resize: false,
                 config: None,
                 ages: PresentAges::default(),
                 opaque: false,
@@ -2349,11 +2365,6 @@ pub(crate) mod device {
                 device_lost: false,
                 tier_label,
             })
-        }
-
-        /// Marks whether the host view is in a live interactive resize (`presentsWithTransaction = YES`).
-        pub fn set_live_resize(&mut self, resizing: bool) {
-            self.live_resize = resizing;
         }
 
         #[must_use]
@@ -2952,6 +2963,10 @@ pub(crate) mod device {
                 // SAFETY: caller passed a live `NSView` in `NativeSurface::Metal`.
                 let view = unsafe { view_ptr.as_ref() };
                 sync_layer_scale(view, &layer);
+                // Until the next frame lands, keep the last one at 1:1 in the corner. The default
+                // gravity stretches it to the new bounds.
+                // SAFETY: a `CALayer` property set to a framework constant.
+                unsafe { layer.setContentsGravity(objc2_quartz_core::kCAGravityTopLeft) };
                 // Apple AppKit layer-hosting contract: call `[view setLayer:metalLayer]` BEFORE `[view setWantsLayer:YES]`.
                 // SAFETY: `view` is a live `NSView` and `layer` is a live `CAMetalLayer` subclass of `CALayer`.
                 unsafe {
@@ -2966,6 +2981,7 @@ pub(crate) mod device {
                     transparent,
                     last_present_mode: MetalPresentMode::Async,
                     tracker: DrawableTracker::default(),
+                    missed: 0,
                 });
                 self.ages.reset(4, [width, height]);
                 Ok(())
@@ -3719,15 +3735,18 @@ pub(crate) mod device {
                         surf.tracker.reset();
                         self.ages.reset(4, viewport);
                     }
-                    let mode = resolve_present_mode(
-                        extent_changed,
-                        self.live_resize,
-                        view_in_live_resize(view),
-                    );
+                    let mode = resolve_present_mode(extent_changed, view_in_live_resize(view));
                     if mode == MetalPresentMode::Transaction {
                         transaction = ResizeTransaction::begin(&surf.layer);
                     }
-                    if let Some(d) = surf.layer.nextDrawable() {
+                    // `nextDrawable` can block for a second. Once it failed, a covered window is asked
+                    // only now and then, in case the reported state is wrong.
+                    let skip = surf.missed > 0
+                        && !surf.missed.is_multiple_of(MISSES_BEFORE_ASKING)
+                        && window_is_covered(view);
+                    let next = if skip { None } else { surf.layer.nextDrawable() };
+                    surf.missed = if next.is_some() { 0 } else { surf.missed + 1 };
+                    if let Some(d) = next {
                         let tex = d.texture();
                         let tex_addr = Retained::as_ptr(&tex) as usize;
                         let (idx, evicted) = surf.tracker.slot_for(tex_addr);
@@ -4537,6 +4556,10 @@ pub(crate) mod device {
             Self::keeps_target(self, viewport)
         }
 
+        fn frame_was_shown(&self) -> bool {
+            self.surface.as_ref().is_none_or(|s| s.missed == 0)
+        }
+
         fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
             Self::switches_target(self, hdr_peak, effects, damage)
         }
@@ -4715,26 +4738,16 @@ mod tests {
 
     #[test]
     fn resolve_present_mode_uses_transaction_during_live_resize_only() {
-        assert_eq!(
-            resolve_present_mode(false, false, false),
-            MetalPresentMode::Async
-        );
-        assert_eq!(
-            resolve_present_mode(true, false, false),
-            MetalPresentMode::Transaction
-        );
-        assert_eq!(
-            resolve_present_mode(false, true, false),
-            MetalPresentMode::Transaction
-        );
-        assert_eq!(
-            resolve_present_mode(false, false, true),
-            MetalPresentMode::Transaction
-        );
-        assert_eq!(
-            resolve_present_mode(true, true, true),
-            MetalPresentMode::Transaction
-        );
+        for (extent_changed, in_live_resize) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let want = if extent_changed || in_live_resize {
+                MetalPresentMode::Transaction
+            } else {
+                MetalPresentMode::Async
+            };
+            assert_eq!(resolve_present_mode(extent_changed, in_live_resize), want);
+        }
     }
 
     #[test]

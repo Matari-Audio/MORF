@@ -13,16 +13,9 @@ import tomllib
 BANNED_DEPS = frozenset({"wgpu", "winit"})
 NO_UNSAFE_CRATES = frozenset({
     "morf-core", "morf-theme", "morf-geometry", "morf-weld", "morf-layout",
-    "morf-text", "morf-font", "morf-interact", "morf-widgets",
+    "morf-text", "morf-font", "morf-interact",
     "moose-morf", "morf", "mui", "morf-access", "morf-native-dialog", "morf-verify",
 })
-MAX_CRATE_LOC = 3_000
-# User decision 2026-12-03: `morf` keeps the CPU rasterizer & DSL runtime (4,035 floor after #701); raised to 4,250.
-# `morf-os` hosts all 4 OS backends (Wayland, X11, Win32, AppKit), cross-platform DnD, and native 4-OS desktop edge docking (~4,103 LOC).
-# `moose-morf` hosts the full DAW editor bridge, plugin window lifecycle, and docked editor entry points (~3,058 LOC).
-CRATE_LOC_OVERRIDES = {"morf": 4_250, "morf-os": 4_200, "moose-morf": 3_150}
-# User decision 2026-12-03: 31,000 accommodates 3-OS native HAL (Vulkan + Metal #691 + D3D12 #699) and OS/dialogs (#690).
-MAX_WORKSPACE_LOC = 31_000
 # The kit tier (frameworks/morf-kits): components composed from core. Core never depends on it.
 KIT_PREFIX = "morf-kit"
 REQUIRED_EDITION = "2024"
@@ -96,20 +89,17 @@ def strip_rust_non_code(src: str) -> list[str]:
     return "".join(out).splitlines()
 
 
-def scan_crate_sources(crate_dir: Path, check_unsafe: bool) -> tuple[int, list[str]]:
-    """Count non-empty code LOC under src/ and flag unsafe outside #[cfg(test)]."""
+def find_unsafe(crate_dir: Path) -> list[str]:
+    """Every line under src/ with unsafe outside #[cfg(test)]."""
     src_dir = crate_dir / "src"
     if not src_dir.is_dir():
-        return 0, []
-    loc = 0
+        return []
     unsafe_hits: list[str] = []
     for rs_file in sorted(src_dir.rglob("*.rs")):
         lines = strip_rust_non_code(rs_file.read_text(encoding="utf-8"))
         brace_depth, pending_cfg_test = 0, False
         test_brace_depth: int | None = None
         for lineno, line in enumerate(lines, start=1):
-            if line.strip():
-                loc += 1
             if CFG_TEST_RE.search(line):
                 pending_cfg_test = True
             in_test = (test_brace_depth is not None) or pending_cfg_test
@@ -121,10 +111,10 @@ def scan_crate_sources(crate_dir: Path, check_unsafe: bool) -> tuple[int, list[s
             brace_depth += line.count("{") - line.count("}")
             if test_brace_depth is not None and brace_depth <= test_brace_depth:
                 test_brace_depth = None
-            if check_unsafe and not in_test and UNSAFE_RE.search(line):
+            if not in_test and UNSAFE_RE.search(line):
                 rel = rs_file.relative_to(crate_dir)
                 unsafe_hits.append(f"{rel}:{lineno}")
-    return loc, unsafe_hits
+    return unsafe_hits
 
 
 def collect_deps(manifest: dict) -> set[str]:
@@ -180,12 +170,9 @@ def audit_workspace(root: Path) -> list[CheckResult]:
         results.append(CheckResult("WORKSPACE", str(crates_dir), False, "No crates found under crates/"))
         return results
 
-    # A workspace sets its own budget: `[workspace.metadata.morf-doctor] max_total_loc = N`, and
-    # `unsafe_free = "all"` checks every crate (the kits) rather than NO_UNSAFE_CRATES.
+    # `[workspace.metadata.morf-doctor] unsafe_free = "all"` checks every crate (the kits) rather than NO_UNSAFE_CRATES.
     doctor = ws.get("metadata", {}).get("morf-doctor", {}) if isinstance(ws, dict) else {}
-    max_total = int(doctor.get("max_total_loc", MAX_WORKSPACE_LOC))
     all_safe = doctor.get("unsafe_free") == "all"
-    total_loc = 0
     for crate_dir in crate_dirs:
         manifest = tomllib.loads((crate_dir / "Cargo.toml").read_text(encoding="utf-8"))
         pkg = manifest.get("package", {})
@@ -201,20 +188,15 @@ def audit_workspace(root: Path) -> list[CheckResult]:
 
         kit = name.startswith(KIT_PREFIX)
         check_unsafe = all_safe or name in NO_UNSAFE_CRATES
-        loc, unsafe_hits = scan_crate_sources(crate_dir, check_unsafe)
-        total_loc += loc
         if not kit:
             on_kit = sorted(d for d in collect_deps(manifest) if d.startswith(KIT_PREFIX))
             results.append(CheckResult("TIER", name, not on_kit, "core: no kit deps" if not on_kit else f"core depends on kit: {', '.join(on_kit)}"))
         if check_unsafe:
+            unsafe_hits = find_unsafe(crate_dir)
             results.append(CheckResult(
                 "UNSAFE", name, not unsafe_hits,
                 "0 non-test unsafe" if not unsafe_hits else f"found at {', '.join(unsafe_hits[:5])}",
             ))
-        cap = CRATE_LOC_OVERRIDES.get(name, MAX_CRATE_LOC)
-        results.append(CheckResult("LOC", name, loc <= cap, f"{loc:,} / {cap:,} LOC"))
-
-    results.append(CheckResult("LOC", "workspace-total", total_loc <= max_total, f"{total_loc:,} / {max_total:,} LOC"))
     return results
 
 

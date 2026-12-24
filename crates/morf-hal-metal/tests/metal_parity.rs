@@ -456,10 +456,9 @@ fn darwin_hardening_invariants_rtld_present_mode_tmp_paths_and_shared_registry()
 
     assert_eq!(DARWIN_DLOPEN_FLAGS, DARWIN_RTLD_NOW | DARWIN_RTLD_LOCAL);
     assert_eq!(DARWIN_DLOPEN_FLAGS, 0x2 | 0x4);
-    assert_eq!(resolve_present_mode(false, false, false), MetalPresentMode::Async);
-    assert_eq!(resolve_present_mode(true, false, false), MetalPresentMode::Transaction);
-    assert_eq!(resolve_present_mode(false, true, false), MetalPresentMode::Transaction);
-    assert_eq!(resolve_present_mode(false, false, true), MetalPresentMode::Transaction);
+    assert_eq!(resolve_present_mode(false, false), MetalPresentMode::Async);
+    assert_eq!(resolve_present_mode(true, false), MetalPresentMode::Transaction);
+    assert_eq!(resolve_present_mode(false, true), MetalPresentMode::Transaction);
 
     let p = PathBuf::from("/tmp/morf-metal-parity/cache.mtlarc");
     let t1 = unique_cache_tmp_path(&p);

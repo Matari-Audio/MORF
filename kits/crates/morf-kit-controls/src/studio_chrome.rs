@@ -3,9 +3,8 @@
 //! Every button renders flat and borderless at rest, steps to a subtle tonal wash on hover/press,
 //! and communicates active state through ink (`Tone::Accent`) rather than muddy box backplates.
 
-use morf::prelude::{
-    A11y, Align, CanvasKey, Color, El, Id, Justify, Ui, canvas_keyed, row, spacer,
-};
+use morf::prelude::{A11y, Align, Color, El, Id, Justify, Ui, row, spacer};
+use morf::raw::{CanvasKey, canvas_keyed};
 use morf_kit::paint::{fill_at, outline};
 use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{Tokens, Tone, activated};

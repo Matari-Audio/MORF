@@ -5,9 +5,8 @@ use std::f32::consts::FRAC_PI_2;
 
 use morf::Ui;
 use morf::geometry::Point;
-use morf::prelude::{
-    A11y, Align, CanvasKey, Color, Cursor, Draw, El, Len, Path, canvas_keyed, col, row, spacer,
-};
+use morf::prelude::{A11y, Align, Color, Cursor, El, Len, col, row, spacer};
+use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 use morf_kit::paint::{disc, solid, stroke};
 use morf_kit::{Face, ModReach, Tokens, Tone, Type, activated, hover, ink_text, press};
 

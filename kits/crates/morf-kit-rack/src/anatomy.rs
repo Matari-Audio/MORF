@@ -2,9 +2,9 @@
 
 use morf::geometry::Point;
 use morf::prelude::{
-    A11y, Align, CanvasKey, Color, Cursor, Draw, El, Id, IntoEl, Justify, Len, Path, Ui, block,
-    canvas_keyed, col, row, spacer,
+    A11y, Align, Color, Cursor, El, Id, IntoEl, Justify, Len, Ui, block, col, row, spacer,
 };
+use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 use morf_kit::behavior::{Cx, Press, PressOut};
 use morf_kit::paint::{disc, solid, stroke};
 use morf_kit::{

@@ -8,6 +8,7 @@
 pub mod cff;
 pub mod opentype;
 pub mod placement;
+pub mod system;
 pub mod variable;
 
 pub use opentype::{GposTable, GsubTable, ShapedGlyph};
@@ -204,7 +205,15 @@ impl CmapTable {
 }
 
 #[derive(Debug, Clone)]
-enum GlyphOutlines { Truetype { loca: Vec<usize>, glyf: Vec<u8> }, Cff(CffTable) }
+enum GlyphOutlines {
+    Truetype { loca: Vec<usize>, glyf: Vec<u8> },
+    Cff(CffTable),
+    /// Drawn by `skrifa` from the file's own bytes: a system font may be CID-keyed, and is too big to hold twice.
+    System,
+}
+
+/// Glyph faces from here up are [`system`] fonts; below are the face itself and its fallbacks.
+const SYSTEM_FACES: usize = 1 << 16;
 
 type HintCacheEntry = (u16, u64, Option<Arc<HintingInstance>>);
 
@@ -234,9 +243,21 @@ pub struct FontFace {
 impl FontFace {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FontError> { Self::parse(bytes) }
 
-    pub fn parse(bytes: &[u8]) -> Result<Self, FontError> {
+    pub fn parse(bytes: &[u8]) -> Result<Self, FontError> { Self::parse_with(bytes, false) }
+
+    /// Parses a font file of this computer. Its outlines stay in the file's bytes.
+    pub(crate) fn parse_system(bytes: &[u8]) -> Result<Self, FontError> { Self::parse_with(bytes, true) }
+
+    fn parse_with(bytes: &[u8], system: bool) -> Result<Self, FontError> {
         let mut r = Reader::new(bytes);
-        let ver = r.u32()?;
+        let mut ver = r.u32()?;
+        // A collection (`.ttc`) lists its fonts; take the first.
+        if ver == 0x7474_6366 {
+            r.seek(12)?;
+            let first = r.u32()? as usize;
+            r.seek(first)?;
+            ver = r.u32()?;
+        }
         if ver != 0x0001_0000 && ver != 0x7472_7565 && ver != 0x4F54_544F { return Err(FontError::InvalidSfntVersion(ver)); }
         let num_tables = usize::from(r.u16()?);
         r.skip(6)?;
@@ -287,7 +308,9 @@ impl FontFace {
         for (i, slot) in ascii_glyphs.iter_mut().enumerate() {
             if let Some(gid) = cmap.lookup(char::from(i as u8)) && gid < num_glyphs { *slot = gid; }
         }
-        let outlines = if let Some(cff_bytes) = opt_table(*b"CFF ") {
+        let outlines = if system {
+            GlyphOutlines::System
+        } else if let Some(cff_bytes) = opt_table(*b"CFF ") {
             GlyphOutlines::Cff(CffTable::parse(cff_bytes)?)
         } else {
             let (glyf_bytes, mut lr, loca_len) = (table(*b"glyf")?, Reader::new(table(*b"loca")?), usize::from(num_glyphs) + 1);
@@ -337,7 +360,13 @@ impl FontFace {
         }
         next
     }
-    #[inline] #[must_use] pub fn face_at(&self, idx: usize) -> &Self { if idx == 0 { self } else { self.fallbacks.get(idx - 1).map_or(self, std::sync::Arc::as_ref) } }
+    /// This face, its fallbacks, and the system fonts in use so far.
+    pub fn faces(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.fallbacks.iter().map(Arc::as_ref)).chain(system::loaded())
+    }
+    /// Whether this is a font of the computer, whose widest ornament says nothing about its text.
+    #[inline] #[must_use] pub const fn is_system(&self) -> bool { matches!(self.outlines, GlyphOutlines::System) }
+    #[inline] #[must_use] pub fn face_at(&self, idx: usize) -> &Self { if idx == 0 { self } else if idx >= SYSTEM_FACES { system::face(idx - SYSTEM_FACES).unwrap_or(self) } else { self.fallbacks.get(idx - 1).map_or(self, std::sync::Arc::as_ref) } }
 
     #[inline]
     pub fn glyph_index(&self, ch: char) -> Option<u16> {
@@ -389,7 +418,7 @@ impl FontFace {
     #[must_use]
     pub fn measure_text_width(&self, text: &str, px_size: f32, axes: &[(&str, f32)]) -> f32 {
         if !px_size.is_finite() || px_size <= 0.0 || text.is_empty() || self.units_per_em == 0 { return 0.0; }
-        if !self.fallbacks.is_empty() && text.chars().any(|c| self.glyph_index(c).is_none()) {
+        if morf_text::has_rtl(text) || (self.can_fall_back() && text.chars().any(|c| self.glyph_index(c).is_none())) {
             return self.shape_text_with_fallbacks(text, px_size, axes).last().map_or(0.0, |(_, g)| g.x_offset + g.x_advance).max(0.0);
         }
         let scale = px_size / f32::from(self.units_per_em);
@@ -436,18 +465,24 @@ impl FontFace {
         out
     }
 
-    /// Shapes `text` across `self` (face index 0) and `self.fallbacks` (`1..=fallbacks.len()`),
-    /// switching runs to the first fallback face that defines a missing glyph.
+    #[inline]
+    fn can_fall_back(&self) -> bool { !self.fallbacks.is_empty() || system::enabled() }
+
+    /// Shapes one line of `text` across `self` (face index 0), `self.fallbacks` (`1..=fallbacks.len()`) and
+    /// the [`system`] fonts, switching runs to the first face that has a missing glyph. Hebrew and Arabic
+    /// come out joined and in visual order.
     #[must_use]
     pub fn shape_text_with_fallbacks(&self, text: &str, px_size: f32, axes: &[(&str, f32)]) -> Vec<(usize, ShapedGlyph)> {
         if !px_size.is_finite() || px_size <= 0.0 || text.is_empty() { return Vec::new(); }
-        if self.fallbacks.is_empty() || text.chars().all(|c| self.glyph_index(c).is_some()) {
+        let visual = morf_text::has_rtl(text).then(|| morf_text::visual_order(text));
+        let text = visual.as_deref().unwrap_or(text);
+        if !self.can_fall_back() || text.chars().all(|c| self.glyph_index(c).is_some()) {
             return self.shape_text(text, px_size, axes).into_iter().map(|g| (0, g)).collect();
         }
         let pick = |ch: char| -> usize {
             if self.glyph_index(ch).is_some() { return 0; }
             for (i, fb) in self.fallbacks.iter().enumerate() { if fb.glyph_index(ch).is_some() { return i + 1; } }
-            0
+            system::slot_with(ch).map_or(0, |s| SYSTEM_FACES + s)
         };
         let (mut out, mut pen_x, mut run_start, mut cur_face) = (Vec::with_capacity(text.len()), 0.0f32, 0usize, None::<usize>);
         let flush = |fi: usize, run: &str, pen: &mut f32, out: &mut Vec<(usize, ShapedGlyph)>| {
@@ -475,9 +510,23 @@ impl FontFace {
     pub fn outline_glyph_with_axes(&self, glyph_id: u16, axes: &[(&str, f32)]) -> Result<GlyphOutline, FontError> {
         let norm = if !axes.is_empty() { self.fvar.as_ref().map(|f| f.normalize_axes(axes)) } else { None };
         let coords = norm.as_deref().unwrap_or(&[]);
-        let mut outline = self.outline_glyph_with_coords(glyph_id, 0, coords)?;
+        let mut outline = if self.is_system() { self.outline_from_file(glyph_id, axes)? } else { self.outline_glyph_with_coords(glyph_id, 0, coords)? };
         outline.advance_width = self.advance_with_coords(glyph_id, norm.as_deref()).round().clamp(0.0, f32::from(u16::MAX)) as u16;
         Ok(outline)
+    }
+
+    /// The unhinted outline `skrifa` reads from this face's own bytes.
+    fn outline_from_file(&self, gid: u16, axes: &[(&str, f32)]) -> Result<GlyphOutline, FontError> {
+        let &(advance_width, left_side_bearing) = self.hmtx.get(usize::from(gid)).ok_or(FontError::InvalidGlyphId(gid))?;
+        let font = FontRef::from_index(&self.raw_bytes, self.face_index).map_err(|_| FontError::MalformedTable("sfnt"))?;
+        let glyph = font.outline_glyphs().get(GlyphId::from(gid)).ok_or(FontError::InvalidGlyphId(gid))?;
+        let location = font.axes().location(axes.iter().copied().filter(|&(_, v)| v.is_finite()));
+        let mut pen = HintOutlinePen::new(1.0);
+        let drawn = glyph.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::from(&location)), &mut pen);
+        if drawn.is_err() || pen.non_finite { return Err(FontError::MalformedTable("glyph")); }
+        pen.finish_contour();
+        let bbox = compute_bbox(&pen.contours);
+        Ok(GlyphOutline { glyph_id: gid, units_per_em: self.units_per_em, contours: pen.contours, bbox, advance_width, left_side_bearing })
     }
 
     /// Returns a pixel-grid-hinted outline for `gid` at `px_size`, scaled back into font-unit space
@@ -551,7 +600,7 @@ impl FontFace {
         // so modern variable/Google Fonts TTFs that ship a stub `prep` table without glyph bytecode still get
         // crisp horizontal stem snapping; keep `Engine::AutoFallback` for CFF/OTF native stem hinting.
         let engine = match self.outlines {
-            GlyphOutlines::Truetype { .. } => Engine::Auto(None),
+            GlyphOutlines::Truetype { .. } | GlyphOutlines::System => Engine::Auto(None),
             GlyphOutlines::Cff(_) => Engine::AutoFallback,
         };
         let opts = HintingOptions {
@@ -587,6 +636,7 @@ impl FontFace {
         let (advance_width, left_side_bearing) = self.hmtx[idx];
 
         match &self.outlines {
+            GlyphOutlines::System => self.outline_from_file(glyph_id, &[]),
             GlyphOutlines::Cff(cff) => {
                 let (contours, bbox) = cff.outline_glyph(glyph_id)?;
                 Ok(GlyphOutline { glyph_id, units_per_em: self.units_per_em, contours, bbox, advance_width, left_side_bearing })

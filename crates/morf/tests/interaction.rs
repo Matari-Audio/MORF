@@ -1962,3 +1962,48 @@ fn default_capture_buttons_and_retained_capture_mask_updates_work() {
         "updating capture_buttons across frames must invalidate cached hit entries"
     );
 }
+
+#[test]
+fn a_press_on_a_named_child_reaches_the_control_that_asked_for_it() {
+    let build = || {
+        stack![
+            stack![block(30.0, 10.0).id("caption")]
+                .id("button")
+                .size(100.0, 40.0)
+        ]
+    };
+    let mut ui = Ui::default();
+    let mut clicked = false;
+    let mut frame = |ui: &mut Ui, input: Input| {
+        clicked |= ui.clicked("button");
+        ui.frame(build(), Some(VP), input, 0.016).expect("frame");
+    };
+    frame(&mut ui, Input::default());
+    frame(&mut ui, Input::default());
+    let at = center(&ui, "caption");
+    frame(&mut ui, press(at, Button::Primary));
+    assert_eq!(ui.active_id(), Some(Id::from("button")));
+    frame(&mut ui, release(at, Button::Primary));
+    frame(&mut ui, Input::default());
+    assert!(clicked);
+}
+
+#[test]
+fn a_named_surface_that_nobody_asked_about_still_blocks_what_is_behind_it() {
+    let build = || {
+        stack![
+            block(100.0, 100.0).id("behind"),
+            block(100.0, 100.0).id("cover")
+        ]
+    };
+    let mut ui = Ui::default();
+    for _ in 0..2 {
+        let _ = ui.hovered("behind");
+        ui.frame(build(), Some(VP), Input::default(), 0.016)
+            .expect("frame");
+    }
+    let at = center(&ui, "cover");
+    ui.frame(build(), Some(VP), press(at, Button::Primary), 0.016)
+        .expect("frame");
+    assert!(!ui.active("behind"));
+}

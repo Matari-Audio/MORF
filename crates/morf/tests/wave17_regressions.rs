@@ -1,5 +1,6 @@
 use morf::host::{Driver, View};
 use morf::prelude::*;
+use morf::raw::*;
 use morf::{PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer};
 
 struct MinView;
