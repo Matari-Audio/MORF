@@ -660,6 +660,13 @@ pub fn about_modal(
         .elevation(Elevation::Floating)
         .a11y(A11y::new("About", "dialog"))
         .id(spec.id);
+    // Short facts hug their text. A changelog takes the width there is, up to the maximum:
+    // without this the card keeps its full width and leaves a small window.
+    let el = if changelog.is_some() {
+        el.w(Len::Pct(100.0))
+    } else {
+        el
+    };
 
     AboutOutput {
         el,
