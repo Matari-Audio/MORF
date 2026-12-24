@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use morf::Ui;
 use morf::dsl::Elevation;
-use morf::prelude::{A11y, Align, El, Len, col, row, spacer};
+use morf::prelude::{A11y, Align, El, GridTrack, Len, col, grid, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, container, ink_text, panel};
 use morf_kit_controls::{Variant, button, close_btn};
 
@@ -289,10 +289,11 @@ pub struct AboutModal {
     build: BuildInfo,
     summary: Option<String>,
     changelog_md: Option<String>,
-    full_changelog_url: Option<String>,
+    pub(crate) full_changelog_url: Option<String>,
     brand: Option<AboutBrand>,
     links: Vec<AboutLink>,
     logo: Option<Box<El>>,
+    nameplate: bool,
 }
 
 impl AboutModal {
@@ -312,6 +313,7 @@ impl AboutModal {
             brand: None,
             links: Vec::new(),
             logo: None,
+            nameplate: false,
         }
     }
 
@@ -400,8 +402,17 @@ impl AboutModal {
         self
     }
 
+    /// Heads the card with the name set large beside the house mark, unless there is a [`Self::logo`].
+    pub(crate) const fn nameplate(mut self) -> Self {
+        self.nameplate = true;
+        self
+    }
+
     /// Renders this About modal by delegating to [`about_modal`].
     pub fn show(self, ui: &mut Ui, t: &Tokens, state: &mut AboutState) -> AboutOutput {
+        let nameplate = self.nameplate && self.logo.is_none();
+        let nameplate =
+            nameplate.then(|| Box::new(crate::matari::nameplate(t, &self.build.app_name)));
         let spec = AboutSpec {
             id: &self.id,
             build: &self.build,
@@ -410,7 +421,7 @@ impl AboutModal {
             full_changelog_url: self.full_changelog_url.as_deref(),
             brand: self.brand.as_ref(),
             links: &self.links,
-            logo: self.logo,
+            logo: self.logo.or(nameplate),
         };
         about_modal(ui, t, state, spec)
     }
@@ -547,22 +558,22 @@ pub fn about_modal(
         let Some(val) = value.filter(|s| !s.trim().is_empty()) else {
             continue;
         };
+        fact_rows.push(ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1));
         fact_rows.push(
-            row([
-                ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim))
-                    .w(t.text.body * 5.0)
-                    .fixed(),
-                ink_text(t, val, Type::Caption, Face::Mono, t.tone(Tone::Ink))
-                    .lines(2)
-                    .min_w(0.0)
-                    .grow(1.0),
-            ])
-            .gap(t.space.s)
-            .align(Align::Start),
+            ink_text(t, val, Type::Caption, Face::Mono, t.tone(Tone::Ink))
+                .wrap_text()
+                .min_w(0.0),
         );
     }
 
-    left_items.push(col(fact_rows).gap(t.space.xxs).align(Align::Stretch));
+    // A grid, not rows: a value that wraps is measured in the width it gets.
+    left_items.push(
+        grid(2, fact_rows)
+            .grid_tracks([GridTrack::Px(t.text.body * 5.0), GridTrack::Fr(1.0)])
+            .gap(t.space.s)
+            .line_gap(t.space.xxs)
+            .align(Align::Start),
+    );
 
     if let Some(brand) = spec.brand {
         let mut brand_col: Vec<El> = Vec::new();
@@ -608,12 +619,8 @@ pub fn about_modal(
         .variant(Variant::Soft)
         .tone(if copied { Tone::Success } else { Tone::Accent });
 
-    let mut footer_row: Vec<El> = Vec::new();
+    let mut links: Vec<El> = Vec::new();
     for (idx, link) in spec.links.iter().enumerate() {
-        if idx > 0 {
-            footer_row
-                .push(ink_text(t, "·", Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1));
-        }
         let lid = format!("{}.link.{idx}", spec.id);
         let b = button(ui, t, &lid, &link.label)
             .label(&link.label)
@@ -624,14 +631,30 @@ pub fn about_modal(
         if b.clicked() {
             open_url = Some(link.url.clone());
         }
-        footer_row.push(b.el());
+        // The dot stays with the link before it when the links wrap.
+        let dot = (idx + 1 < spec.links.len())
+            .then(|| ink_text(t, "·", Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1));
+        links.push(
+            row(std::iter::once(b.el()).chain(dot))
+                .gap(t.space.xs)
+                .align(Align::Center)
+                .fixed(),
+        );
     }
-    footer_row.push(spacer());
-    footer_row.push(copy_b.el());
-    left_items.push(row(footer_row).gap(t.space.xs).align(Align::Center));
+    let links = row(links).gap(t.space.xs).wrap().min_w(0.0).grow(1.0);
+    left_items.push(
+        row([links, copy_b.el().fixed()])
+            .gap(t.space.s)
+            .align(Align::Center),
+    );
 
     let changelog = spec.changelog_md.filter(|md| !md.is_empty());
-    let mut left = col(left_items).gap(t.rhythm().group).align(Align::Stretch);
+    // A small window scrolls to the links instead of cutting them off.
+    let mut left = col([col(left_items).gap(t.rhythm().group).align(Align::Stretch)])
+        .align(Align::Stretch)
+        .scroll()
+        .id(format!("{}.facts", spec.id))
+        .min_h(0.0);
     let body = if let Some(md) = changelog {
         left = left.w(t.text.body * 20.0).fixed();
         let log = changelog_column(ui, t, spec.id, md, spec.full_changelog_url, &mut open_url);

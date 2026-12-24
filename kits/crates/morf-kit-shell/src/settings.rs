@@ -56,51 +56,34 @@ impl Default for CommonSettings {
     }
 }
 
-/// A caller-supplied tab injected into [`settings_panel`] (e.g. Audio, MIDI, or a private
-/// plugin-specific license tab).
-#[derive(Debug, Clone)]
-pub struct SettingsTab {
-    pub id: String,
-    pub label: String,
-    pub body: El,
-}
-
-impl SettingsTab {
-    /// Creates a new custom settings tab.
-    #[must_use]
-    pub fn new(id: impl Into<String>, label: impl Into<String>, body: El) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            body,
-        }
-    }
-}
-
 type TabBuilder<'a> = Box<dyn FnOnce(&mut Ui, &Tokens) -> El + 'a>;
 
-/// A lazily constructed tab injected into [`settings_panel_lazy`] whose closure executes ONLY
-/// while that tab is active (inactive tabs build zero elements and receive zero input).
-pub struct LazySettingsTab<'a> {
+/// A tab of the caller's own in [`settings_panel`]. Only the open tab is built.
+pub struct SettingsTab<'a> {
     pub id: String,
     pub label: String,
     build: TabBuilder<'a>,
 }
 
-impl fmt::Debug for LazySettingsTab<'_> {
+impl fmt::Debug for SettingsTab<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LazySettingsTab")
+        f.debug_struct("SettingsTab")
             .field("id", &self.id)
             .field("label", &self.label)
-            .field("build", &"<closure>")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
-impl<'a> LazySettingsTab<'a> {
-    /// Creates a new lazily constructed settings tab.
+impl<'a> SettingsTab<'a> {
+    /// A tab whose `body` is there already.
     #[must_use]
-    pub fn new(
+    pub fn new(id: impl Into<String>, label: impl Into<String>, body: El) -> Self {
+        Self::lazy(id, label, move |_, _| body)
+    }
+
+    /// A tab whose body is built only while it is open.
+    #[must_use]
+    pub fn lazy(
         id: impl Into<String>,
         label: impl Into<String>,
         build: impl FnOnce(&mut Ui, &Tokens) -> El + 'a,
@@ -110,63 +93,6 @@ impl<'a> LazySettingsTab<'a> {
             label: label.into(),
             build: Box::new(build),
         }
-    }
-}
-
-/// Configuration for [`settings_panel`].
-#[derive(Debug)]
-pub struct SettingsSpec<'a> {
-    pub id: &'a str,
-    pub title: &'a str,
-    pub version: Option<&'a str>,
-    pub width: Option<f32>,
-    pub layout: SettingsLayout,
-    /// When `true` in [`SettingsLayout::Sidebar`], welds the active sidebar tab flush onto the
-    /// right content surface (`0 px` right-side radii, matching surface tone, zero seam gap).
-    pub welded_sidebar: bool,
-    pub show_common_tab: bool,
-    pub common_tab_label: &'a str,
-    pub custom_tabs: Vec<SettingsTab>,
-    pub footer: Vec<El>,
-}
-
-impl<'a> SettingsSpec<'a> {
-    /// Default sidebar settings panel with the built-in General tab enabled.
-    #[must_use]
-    pub fn new(id: &'a str) -> Self {
-        Self {
-            id,
-            title: "Settings",
-            version: None,
-            width: None,
-            layout: SettingsLayout::Sidebar,
-            welded_sidebar: false,
-            show_common_tab: true,
-            common_tab_label: "General",
-            custom_tabs: Vec::new(),
-            footer: Vec::new(),
-        }
-    }
-
-    /// Welds the active sidebar tab flush onto the right content surface in [`SettingsLayout::Sidebar`].
-    #[must_use]
-    pub fn welded_sidebar(mut self, welded: bool) -> Self {
-        self.welded_sidebar = welded;
-        self
-    }
-
-    /// Displays a subtle version label in the panel header (prefixed with `v` unless already prefixed).
-    #[must_use]
-    pub fn version(mut self, version: &'a str) -> Self {
-        self.version = Some(version);
-        self
-    }
-
-    /// Sets an explicit panel width (useful when embedding the settings panel inside a popover).
-    #[must_use]
-    pub fn width(mut self, width: f32) -> Self {
-        self.width = Some(width);
-        self
     }
 }
 
@@ -208,9 +134,9 @@ fn utility_row(t: &Tokens, id: &str, version: Option<&str>, close_btn: El) -> El
     row(items).gap(t.space.s).align(Align::Center)
 }
 
-/// Configuration for [`settings_panel_lazy`].
+/// Configuration for [`settings_panel`].
 #[derive(Debug)]
-pub struct LazySettingsSpec<'a> {
+pub struct SettingsSpec<'a> {
     pub id: &'a str,
     pub title: &'a str,
     /// Optional compact version label displayed beside the header title (e.g. `"1.3.3"` -> `"v1.3.3"`).
@@ -223,11 +149,17 @@ pub struct LazySettingsSpec<'a> {
     pub welded_sidebar: bool,
     pub show_common_tab: bool,
     pub common_tab_label: &'a str,
-    pub custom_tabs: Vec<LazySettingsTab<'a>>,
+    /// Titled rows of the plugin's own in the General tab; see [`Self::section`].
+    pub sections: Vec<(&'a str, Vec<El>)>,
+    pub custom_tabs: Vec<SettingsTab<'a>>,
     pub footer: Vec<El>,
+    /// An open popup of the plugin's own, to show over the panel. A press outside closes only that.
+    pub popup: Option<El>,
+    /// Whether a [`crate::Shell`] ends the footer with the way to Diagnostics and About.
+    pub links: bool,
 }
 
-impl<'a> LazySettingsSpec<'a> {
+impl<'a> SettingsSpec<'a> {
     /// Default sidebar lazy settings panel with the built-in General tab enabled.
     #[must_use]
     pub fn new(id: &'a str) -> Self {
@@ -240,9 +172,35 @@ impl<'a> LazySettingsSpec<'a> {
             welded_sidebar: false,
             show_common_tab: true,
             common_tab_label: "General",
+            sections: Vec::new(),
             custom_tabs: Vec::new(),
             footer: Vec::new(),
+            popup: None,
+            links: false,
         }
+    }
+
+    /// The compact card: as large as what is in it.
+    #[must_use]
+    pub fn compact(id: &'a str) -> Self {
+        Self {
+            layout: SettingsLayout::ModalCard,
+            ..Self::new(id)
+        }
+    }
+
+    /// Ends the footer with the way to Diagnostics and About, inside a [`crate::Shell`].
+    #[must_use]
+    pub const fn links(mut self) -> Self {
+        self.links = true;
+        self
+    }
+
+    /// Adds `rows` of the plugin's own under `title` in the General tab; [`settings_row`] makes one.
+    #[must_use]
+    pub fn section(mut self, title: &'a str, rows: impl IntoIterator<Item = El>) -> Self {
+        self.sections.push((title, rows.into_iter().collect()));
+        self
     }
 
     /// Welds the active sidebar tab flush onto the right content surface in [`SettingsLayout::Sidebar`].
@@ -365,7 +323,7 @@ fn kit_toggle(
 /// name `"Share anonymous diagnostics"`), mutates `*enabled` in place when activated, and returns
 /// `(row_el, Some(new_enabled))` on the frame it is toggled (or `(row_el, None)` otherwise).
 ///
-/// Shared by [`settings_panel`] and [`settings_panel_lazy`]'s built-in Privacy section so custom
+/// Shared by [`settings_panel`]'s built-in Privacy section so custom
 /// Settings popovers inherit the exact same row layout, copy, and accessibility semantics.
 pub fn diagnostics_opt_out_row(
     ui: &mut Ui,
@@ -420,15 +378,41 @@ fn highlight_scale_popup(t: &Tokens, pop: &mut El, selected: usize) {
     }
 }
 
+/// A setting: its name, and its control at the far end.
+#[must_use]
+pub fn settings_row(t: &Tokens, label: &str, control: El) -> El {
+    shell_row(t, label, control)
+}
+
+/// A setting that is on or off, and whether the user just changed it.
+pub fn settings_toggle(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    label: &str,
+    on: &mut bool,
+    default_on: bool,
+) -> (El, bool) {
+    let (control, hit) = kit_toggle(ui, t, id, label, on, default_on);
+    (shell_row(t, label, control), hit)
+}
+
+/// The General tab, and what the user did on it.
+struct CommonTab {
+    el: El,
+    floating: Option<El>,
+    changed: bool,
+    diagnostics_toggled: Option<bool>,
+}
+
 fn build_common_tab(
     ui: &mut Ui,
     t: &Tokens,
     id: &str,
     state: &mut SettingsState,
-    floating: &mut Option<El>,
-    changed: &mut bool,
-    diagnostics_toggled: &mut Option<bool>,
-) -> El {
+    sections: Vec<(&str, Vec<El>)>,
+) -> CommonTab {
+    let mut changed = false;
     let choices = &state.common.ui_scale_choices;
     let mut selected = choices
         .iter()
@@ -438,40 +422,23 @@ fn build_common_tab(
     let trigger_hit = activated(ui, &scale_id);
     let before_scale = selected;
 
-    let scale_pop = if state.scale_menu_open {
-        if trigger_hit {
-            state.scale_menu_open = false;
-            None
-        } else {
-            let scale_labels: Vec<String> = choices.iter().map(|s| format!("{s}%")).collect();
-            let scale_refs: Vec<&str> = scale_labels.iter().map(String::as_str).collect();
-            let (mut pop_el, picked) =
-                morf_kit_overlay::menu(ui, t, &scale_id, &mut state.scale_menu_open, &scale_refs);
-            if let Some(i) = picked {
-                selected = i;
-            }
-            if state.scale_menu_open {
-                highlight_scale_popup(t, &mut pop_el, selected);
-                Some(pop_el)
-            } else {
-                None
-            }
+    if trigger_hit {
+        state.scale_menu_open = !state.scale_menu_open && !choices.is_empty();
+    }
+    let mut floating = None;
+    if state.scale_menu_open {
+        let labels: Vec<String> = choices.iter().map(|s| format!("{s}%")).collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let (mut pop, picked) =
+            morf_kit_overlay::menu(ui, t, &scale_id, &mut state.scale_menu_open, &labels);
+        if !trigger_hit && let Some(i) = picked {
+            selected = i;
         }
-    } else if trigger_hit && !choices.is_empty() {
-        state.scale_menu_open = true;
-        let scale_labels: Vec<String> = choices.iter().map(|s| format!("{s}%")).collect();
-        let scale_refs: Vec<&str> = scale_labels.iter().map(String::as_str).collect();
-        let (mut pop_el, _) =
-            morf_kit_overlay::menu(ui, t, &scale_id, &mut state.scale_menu_open, &scale_refs);
         if state.scale_menu_open {
-            highlight_scale_popup(t, &mut pop_el, selected);
-            Some(pop_el)
-        } else {
-            None
+            highlight_scale_popup(t, &mut pop, selected);
+            floating = Some(pop);
         }
-    } else {
-        None
-    };
+    }
 
     if state.scale_menu_open && ui.focused(&scale_id) {
         for k in ui.keys() {
@@ -528,20 +495,17 @@ fn build_common_tab(
     )
     .focusable()
     .id(&scale_id);
-    if scale_pop.is_some() {
-        *floating = scale_pop;
-    }
     if selected != before_scale
         && let Some(&pct) = state.common.ui_scale_choices.get(selected)
         && pct != state.common.ui_scale_pct
     {
         state.common.ui_scale_pct = pct;
-        *changed = true;
+        changed = true;
     }
 
     let defaults = CommonSettings::default();
     let motion_id = format!("{id}.common.reduced_motion");
-    let (motion_el, motion_hit) = kit_toggle(
+    let (motion, motion_hit) = settings_toggle(
         ui,
         t,
         &motion_id,
@@ -549,12 +513,9 @@ fn build_common_tab(
         &mut state.common.reduced_motion,
         defaults.reduced_motion,
     );
-    if motion_hit {
-        *changed = true;
-    }
 
     let tips_id = format!("{id}.common.tooltips");
-    let (tips_el, tips_hit) = kit_toggle(
+    let (tips, tips_hit) = settings_toggle(
         ui,
         t,
         &tips_id,
@@ -562,74 +523,41 @@ fn build_common_tab(
         &mut state.common.show_tooltips,
         defaults.show_tooltips,
     );
-    if tips_hit {
-        *changed = true;
-    }
 
     let diag_id = format!("{id}.common.diagnostics");
     let (diag_row, diag_toggled) =
         diagnostics_opt_out_row(ui, t, &diag_id, &mut state.common.diagnostics_opt_in);
-    if let Some(enabled) = diag_toggled {
-        *changed = true;
-        *diagnostics_toggled = Some(enabled);
-    }
+    changed |= motion_hit || tips_hit || diag_toggled.is_some();
 
-    let interface = [
-        shell_row(t, "UI scale", scale_el),
-        shell_row(t, "Reduced motion", motion_el),
-        shell_row(t, "Show tooltips", tips_el),
-    ];
-    parts(
+    // A plugin whose size is set elsewhere offers no scales.
+    let scale =
+        (!state.common.ui_scale_choices.is_empty()).then(|| shell_row(t, "UI scale", scale_el));
+    let interface = scale.into_iter().chain([motion, tips]);
+    let own = sections
+        .into_iter()
+        .map(|(title, own)| part(t, title, rows(t, own)));
+    let el = parts(
         t,
-        [
-            part(t, "Interface", rows(t, interface)),
-            part(t, "Privacy", diag_row),
-        ],
-    )
+        std::iter::once(part(t, "Interface", rows(t, interface)))
+            .chain(own)
+            .chain([part(t, "Privacy", diag_row)]),
+    );
+    CommonTab {
+        el,
+        floating,
+        changed,
+        diagnostics_toggled: diag_toggled,
+    }
 }
 
-/// Renders a composable Settings panel with the chosen [`SettingsLayout`], built-in common
-/// controls, pluggable `custom_tabs`, and a hoisted `floating` popup slot.
-///
-/// Routes directly through [`settings_panel_lazy`]; prefer [`settings_panel_lazy`] when inactive
-/// tab bodies are expensive to build.
+/// The settings of a plugin in the chosen [`SettingsLayout`]: the common ones, the plugin's own
+/// sections and tabs, and a hoisted `floating` popup. Only the open tab builds elements or reads
+/// input.
 pub fn settings_panel(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut SettingsState,
     spec: SettingsSpec<'_>,
-) -> SettingsOutput {
-    let custom_tabs = spec
-        .custom_tabs
-        .into_iter()
-        .map(|tab| LazySettingsTab::new(tab.id, tab.label, move |_, _| tab.body))
-        .collect();
-    settings_panel_lazy(
-        ui,
-        t,
-        state,
-        LazySettingsSpec {
-            id: spec.id,
-            title: spec.title,
-            version: spec.version,
-            width: spec.width,
-            layout: spec.layout,
-            welded_sidebar: spec.welded_sidebar,
-            show_common_tab: spec.show_common_tab,
-            common_tab_label: spec.common_tab_label,
-            custom_tabs,
-            footer: spec.footer,
-        },
-    )
-}
-
-/// Lazily renders a composable Settings panel so only the active tab builds elements or reads
-/// input on any frame.
-pub fn settings_panel_lazy(
-    ui: &mut Ui,
-    t: &Tokens,
-    state: &mut SettingsState,
-    spec: LazySettingsSpec<'_>,
 ) -> SettingsOutput {
     let had_popup = state.scale_menu_open;
     let esc = escape_pressed(ui);
@@ -645,7 +573,7 @@ pub fn settings_panel_lazy(
         state.scale_menu_open = false;
     }
 
-    let mut floating: Option<El> = None;
+    let mut floating = spec.popup;
     let mut changed = false;
     let mut diagnostics_toggled: Option<bool> = None;
 
@@ -718,19 +646,14 @@ pub fn settings_panel_lazy(
     }
 
     let (active_id, active_label, active_body) = if common_active {
-        let common_body = build_common_tab(
-            ui,
-            t,
-            spec.id,
-            state,
-            &mut floating,
-            &mut changed,
-            &mut diagnostics_toggled,
-        );
+        let common = build_common_tab(ui, t, spec.id, state, spec.sections);
+        floating = common.floating.or(floating);
+        changed = common.changed;
+        diagnostics_toggled = common.diagnostics_toggled;
         (
             "common".to_owned(),
             spec.common_tab_label.to_owned(),
-            common_body,
+            common.el,
         )
     } else {
         let custom_idx = state.active_tab - usize::from(spec.show_common_tab);

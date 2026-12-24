@@ -1338,7 +1338,7 @@ fn facade_reexports_and_gestalt_helpers_compose_cleanly() {
 }
 
 #[test]
-fn settings_panel_lazy_builds_only_active_tab() {
+fn settings_panel_builds_only_active_tab() {
     use morf_kit_shell::kit::{Face, Tone, Type, ink_text};
     use std::cell::Cell;
 
@@ -1349,8 +1349,8 @@ fn settings_panel_lazy_builds_only_active_tab() {
     let mut bench = Bench::new((720.0, 520.0));
 
     let step = |ui: &mut Ui, state: &mut SettingsState| {
-        let mut spec = morf_kit_shell::LazySettingsSpec::new("lazy");
-        spec.custom_tabs.push(morf_kit_shell::LazySettingsTab::new(
+        let mut spec = morf_kit_shell::SettingsSpec::new("lazy");
+        spec.custom_tabs.push(morf_kit_shell::SettingsTab::lazy(
             "audio",
             "Audio",
             |_, t| {
@@ -1358,15 +1358,12 @@ fn settings_panel_lazy_builds_only_active_tab() {
                 ink_text(t, "Audio body", Type::Body, Face::Body, t.tone(Tone::Ink))
             },
         ));
-        spec.custom_tabs.push(morf_kit_shell::LazySettingsTab::new(
-            "midi",
-            "MIDI",
-            |_, t| {
+        spec.custom_tabs
+            .push(morf_kit_shell::SettingsTab::lazy("midi", "MIDI", |_, t| {
                 midi_builds.set(midi_builds.get() + 1);
                 ink_text(t, "MIDI body", Type::Body, Face::Body, t.tone(Tone::Ink))
-            },
-        ));
-        morf_kit_shell::settings_panel_lazy(ui, &tokens, state, spec).el
+            }));
+        morf_kit_shell::settings_panel(ui, &tokens, state, spec).el
     };
 
     // Frame 1: General tab active -> neither custom tab closure runs.

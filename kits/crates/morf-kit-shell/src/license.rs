@@ -3,7 +3,7 @@
 //! [`crate::PluginShellOverlay`], and standalone [`license_modal`].
 
 use morf::Ui;
-use morf::prelude::{A11y, Align, El, block, col, row, spacer};
+use morf::prelude::{A11y, Align, El, Len, block, col, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, container, dot, ink_text, rule};
 use morf_kit_controls::{Variant, button};
 use morf_kit_entry::{EntryOpts, EntryState, entry};
@@ -686,7 +686,9 @@ pub fn license_card(
         scroll_body,
         t.text.body * 40.0,
         t.text.body * 38.0,
-    );
+    )
+    // As high as what is in it.
+    .h(Len::Fit);
     LicenseModalOutput {
         el: card,
         action,
