@@ -137,6 +137,10 @@ pub struct Skin {
     wash: (f32, f32),
 }
 
+/// How much ink a neutral control lays over its ground: about one plane. Paint blends in linear
+/// light, so on a dark ground a little goes a long way.
+const NEUTRAL_STEP: f32 = 0.025;
+
 impl Skin {
     pub const fn new(role: Role) -> Self {
         Self {
@@ -314,8 +318,12 @@ pub fn surface_toned(
     };
 
     let body = t.tone(Tone::Ink);
+    // A neutral control is a step above whatever it stands on, not a colour of its own.
+    let step = tint == Some(Tone::Ink) && role == Role::Control && e == Emphasis::Tonal;
     let fill = if role == Role::Scrim {
         Some(SCRIM)
+    } else if step {
+        Some(body.with_alpha(NEUTRAL_STEP + amount))
     } else if accented {
         Some(wash_away(rest, rest_ink, amount))
     } else if tr.opaque {
@@ -331,7 +339,7 @@ pub fn surface_toned(
     });
     // What the label is really read against: the washed fill, or the parent showing through.
     let ground = match fill {
-        Some(c) if tr.opaque => c,
+        Some(c) if tr.opaque && !step => c,
         Some(c) if role != Role::Scrim => under.mix(c.with_alpha(1.0), c.0.a),
         _ => under,
     };

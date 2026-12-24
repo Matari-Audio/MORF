@@ -6,7 +6,7 @@ use std::time::Instant;
 use morf::Ui;
 use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, El, Len, col, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, activated, container, ink_text, panel, rule};
+use morf_kit::{Face, Tokens, Tone, Type, activated, container, ink_text, panel};
 use morf_kit_controls::{Variant, button, close_btn};
 
 use crate::{CopyFlash, escape_consumed, escape_pressed, vrule};
@@ -533,8 +533,8 @@ pub fn about_modal(
                 .min_w(0.0),
         );
     }
-    left_items.push(rule(t));
 
+    let mut fact_rows: Vec<El> = Vec::new();
     let facts = [
         ("Version", Some(spec.build.version.as_str())),
         ("Commit", spec.build.revision.as_deref()),
@@ -547,7 +547,7 @@ pub fn about_modal(
         let Some(val) = value.filter(|s| !s.trim().is_empty()) else {
             continue;
         };
-        left_items.push(
+        fact_rows.push(
             row([
                 ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim))
                     .w(t.text.body * 5.0)
@@ -562,8 +562,9 @@ pub fn about_modal(
         );
     }
 
+    left_items.push(col(fact_rows).gap(t.space.xxs).align(Align::Stretch));
+
     if let Some(brand) = spec.brand {
-        left_items.push(rule(t));
         let mut brand_col: Vec<El> = Vec::new();
         if let Some(url) = brand.url.as_deref().filter(|s| !s.is_empty()) {
             let brand_id = format!("{}.brand", spec.id);
@@ -590,10 +591,8 @@ pub fn about_modal(
                     .min_w(0.0),
             );
         }
-        left_items.push(col(brand_col).gap(t.space.xs).align(Align::Start));
+        left_items.push(col(brand_col).gap(t.space.xxs).align(Align::Start));
     }
-
-    left_items.push(spacer());
 
     let mut copy_text: Option<String> = None;
     if activated(ui, &copy_id) {
@@ -631,88 +630,19 @@ pub fn about_modal(
     footer_row.push(copy_b.el());
     left_items.push(row(footer_row).gap(t.space.xs).align(Align::Center));
 
-    let left = col(left_items)
-        .gap(t.space.s)
-        .align(Align::Stretch)
-        .w(t.text.body * 20.0)
-        .fixed();
-
-    // Right column: cached changelog with O(releases) text nodes parsed only when markdown changes.
-    let mut right_head = vec![
-        ink_text(t, "Changelog", Type::Label, Face::Head, t.tone(Tone::Ink)).lines(1),
-        spacer(),
-    ];
-    if let Some(url) = spec.full_changelog_url.filter(|s| !s.is_empty()) {
-        let full_id = format!("{}.changelog.full", spec.id);
-        let b = button(ui, t, &full_id, "Full changelog")
-            .label("Full changelog")
-            .variant(Variant::Ghost)
-            .tone(Tone::Accent)
-            .inline()
-            .role("link");
-        if b.clicked() {
-            open_url = Some(url.to_owned());
-        }
-        right_head.push(b.el());
-    }
-
-    let changelog_id = format!("{}.changelog", spec.id);
-    let log_el = match spec.changelog_md {
-        Some(md) if !md.is_empty() => {
-            let entries = ui.local::<ChangelogCache>(&changelog_id).get_or_parse(md);
-            if entries.is_empty() {
-                ink_text(
-                    t,
-                    "No changelog entries available.",
-                    Type::Caption,
-                    Face::Body,
-                    t.tone(Tone::Dim),
-                )
-            } else {
-                let mut nodes: Vec<El> = Vec::with_capacity(entries.len() * 2);
-                for (heading, body) in entries {
-                    nodes.push(
-                        ink_text(t, heading, Type::Label, Face::Head, t.tone(Tone::Ink))
-                            .lines(1)
-                            .min_w(0.0),
-                    );
-                    if !body.is_empty() {
-                        nodes.push(
-                            ink_text(t, body, Type::Caption, Face::Body, t.tone(Tone::Ink))
-                                .wrap_text()
-                                .w(Len::Pct(100.0))
-                                .min_w(0.0),
-                        );
-                    }
-                }
-                col(nodes).gap(t.space.xs).align(Align::Stretch)
-            }
-        }
-        _ => ink_text(
-            t,
-            "No changelog entries available.",
-            Type::Caption,
-            Face::Body,
-            t.tone(Tone::Dim),
-        ),
+    let changelog = spec.changelog_md.filter(|md| !md.is_empty());
+    let mut left = col(left_items).gap(t.rhythm().group).align(Align::Stretch);
+    let body = if let Some(md) = changelog {
+        left = left.w(t.text.body * 20.0).fixed();
+        let log = changelog_column(ui, t, spec.id, md, spec.full_changelog_url, &mut open_url);
+        row([left, vrule(t), log])
+            .gap(t.space.l)
+            .align(Align::Stretch)
+            .min_h(0.0)
+            .grow(1.0)
+    } else {
+        left.max_w(t.text.body * 28.0)
     };
-
-    let right = col([
-        row(right_head).gap(t.space.s).align(Align::Center),
-        col([col([log_el])
-            .pad((0.0, 0.0, t.space.m, 0.0))
-            .align(Align::Stretch)])
-        .align(Align::Stretch)
-        .scroll()
-        .id(changelog_id)
-        .min_h(0.0)
-        .grow(1.0),
-    ])
-    .gap(t.space.m)
-    .align(Align::Stretch)
-    .min_w(0.0)
-    .min_h(0.0)
-    .grow(1.0);
 
     let header = row([
         ink_text(t, "About", Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
@@ -722,20 +652,11 @@ pub fn about_modal(
     .gap(t.space.s)
     .align(Align::Center);
 
-    let body = row([left, vrule(t), right])
-        .gap(t.space.l)
-        .align(Align::Stretch)
-        .min_h(0.0)
-        .grow(1.0);
-
-    let el = panel(t, Tone::Surface, [header, rule(t), body])
-        .w(Len::Pct(100.0))
-        .h(Len::Pct(100.0))
+    let el = panel(t, Tone::Overlay, [header, body])
         .max_w(t.text.body * 56.0)
         .max_h(t.text.body * 38.0)
         .min_w(0.0)
         .min_h(0.0)
-        .stroke(t.tone(Tone::Hairline), t.stroke.hairline)
         .elevation(Elevation::Floating)
         .a11y(A11y::new("About", "dialog"))
         .id(spec.id);
@@ -746,6 +667,65 @@ pub fn about_modal(
         copy_text,
         open_url,
     }
+}
+
+/// The scrolling changelog, parsed only when its source changes.
+fn changelog_column(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    md: &str,
+    full_url: Option<&str>,
+    open_url: &mut Option<String>,
+) -> El {
+    let mut head = vec![
+        ink_text(t, "Changelog", Type::Label, Face::Head, t.tone(Tone::Ink)).lines(1),
+        spacer(),
+    ];
+    if let Some(url) = full_url.filter(|s| !s.is_empty()) {
+        let full_id = format!("{id}.changelog.full");
+        let b = button(ui, t, &full_id, "Full changelog")
+            .label("Full changelog")
+            .variant(Variant::Ghost)
+            .tone(Tone::Accent)
+            .inline()
+            .role("link");
+        if b.clicked() {
+            *open_url = Some(url.to_owned());
+        }
+        head.push(b.el());
+    }
+    let log_id = format!("{id}.changelog");
+    let entries = ui.local::<ChangelogCache>(&log_id).get_or_parse(md);
+    let releases = entries.iter().map(|(heading, body)| {
+        let mut nodes = vec![
+            ink_text(t, heading, Type::Label, Face::Head, t.tone(Tone::Ink))
+                .lines(1)
+                .min_w(0.0),
+        ];
+        if !body.is_empty() {
+            nodes.push(
+                ink_text(t, body, Type::Caption, Face::Body, t.tone(Tone::Ink))
+                    .wrap_text()
+                    .w(Len::Pct(100.0))
+                    .min_w(0.0),
+            );
+        }
+        col(nodes).gap(t.space.xxs).align(Align::Stretch)
+    });
+    let releases = col(releases).gap(t.space.l).align(Align::Stretch);
+    let log = col([releases])
+        .align(Align::Stretch)
+        .scroll()
+        .id(log_id)
+        .min_h(0.0)
+        .grow(1.0);
+    col([row(head).gap(t.space.s).align(Align::Center), log])
+        .gap(t.space.m)
+        .align(Align::Stretch)
+        .min_w(0.0)
+        .min_h(0.0)
+        .grow(1.0)
 }
 
 #[cfg(test)]

@@ -614,6 +614,17 @@ pub struct Sizes {
     pub icon: f32,
 }
 
+impl Tokens {
+    /// The tokens for what is in a box `side` high: an icon there is as large as the box less its
+    /// padding, so it follows the box and nobody has to pick a size for it.
+    #[must_use]
+    pub fn in_box(&self, side: f32) -> Self {
+        let mut t = self.clone();
+        t.size.icon = (side - 2.0 * t.space.xs).max(0.0);
+        t
+    }
+}
+
 impl Sizes {
     #[must_use]
     pub fn derive(text: &TypeScale, space: &Space) -> Self {

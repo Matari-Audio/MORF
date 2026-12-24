@@ -47,7 +47,7 @@ fn chrome_btn_shell(
     id: Id,
     tip: String,
     active: bool,
-    content: impl FnOnce(Color) -> El,
+    content: impl FnOnce(&Tokens, Color) -> El,
 ) -> (El, bool) {
     let clicked = activated(ui, id);
     let hover = morf_kit::hover(ui, t, id);
@@ -70,7 +70,7 @@ fn chrome_btn_shell(
             .mix(t.tone(Tone::Ink), 0.20 + 0.80 * hover)
     };
     surf.ink = ink;
-    let body = row([content(ink)])
+    let body = row([content(&t.in_box(t.size.control), ink)])
         .align(Align::Center)
         .justify(Justify::Center)
         .size(t.size.control, t.size.control)
@@ -93,7 +93,7 @@ pub fn s2_icon_btn(
 ) -> (El, bool) {
     let id = id.into();
     let tip = tip.into();
-    chrome_btn_shell(ui, t, id, tip, false, |ink| {
+    chrome_btn_shell(ui, t, id, tip, false, |t, ink| {
         s2_glyph(t, icon, ink, t.size.icon)
     })
 }
@@ -110,7 +110,7 @@ pub fn s2_toggle_btn(
 ) -> (El, bool) {
     let id = id.into();
     let tip = tip.into();
-    chrome_btn_shell(ui, t, id, tip, active, |ink| {
+    chrome_btn_shell(ui, t, id, tip, active, |t, ink| {
         s2_glyph(t, icon, ink, t.size.icon)
     })
 }
@@ -127,7 +127,7 @@ pub fn audio_toggle_btn(
 ) -> (El, bool) {
     let id = id.into();
     let tip = tip.into();
-    chrome_btn_shell(ui, t, id, tip, active, |_| audio_glyph(t, glyph, active))
+    chrome_btn_shell(ui, t, id, tip, active, |t, _| audio_glyph(t, glyph, active))
 }
 
 /// Standard studio Settings icon toggle button (`S2Icon::Settings`).
@@ -165,7 +165,7 @@ pub fn power_toggle_btn(
 ) -> (El, bool) {
     let id = id.into();
     let tip = tip.into();
-    chrome_btn_shell(ui, t, id, tip, active, |ink| {
+    chrome_btn_shell(ui, t, id, tip, active, |t, ink| {
         morf_kit::symbol(t, morf_kit::Symbol::Power, ink)
     })
 }

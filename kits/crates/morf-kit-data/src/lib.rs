@@ -832,8 +832,8 @@ pub fn nodes(t: &Tokens, pts: Vec<(f32, f32)>, tone: Tone, lit: Option<usize>) -
 /// A light wash between the line through `pts` and the height `level`, in the coordinates of a
 /// [`curve`]: the side of a limit that nothing gets to.
 #[must_use]
-pub fn shade(t: &Tokens, pts: Arc<[(f32, f32)]>, level: f32, tone: Tone) -> El {
-    let ink = t.tone(tone).with_alpha(0.02);
+pub fn shade(t: &Tokens, pts: Arc<[(f32, f32)]>, level: f32, tone: Tone, alpha: f32) -> El {
+    let ink = t.tone(tone).with_alpha(alpha);
     let key = CanvasKey::new(0x7368_6164).color(ink).f32(level);
     let key = pts.iter().fold(key, |k, &(x, y)| k.f32(x).f32(y));
     canvas_keyed(key.finish(), move |r| {

@@ -66,10 +66,10 @@ pub fn section_with(
         .pad((0.0, 0.0, t.rhythm().section, 0.0))
 }
 
-/// A title over an optional subtitle, with the room below that sets it apart from its content.
+/// A title over an optional subtitle, with the room of a sibling below: it belongs to its content.
 #[must_use]
 pub fn heading(t: &Tokens, title: impl Into<String>, subtitle: impl Into<String>) -> El {
-    titled(t, Type::Title, title.into(), subtitle.into()).pad((0.0, 0.0, t.rhythm().group, 0.0))
+    titled(t, Type::Title, title.into(), subtitle.into()).pad((0.0, 0.0, t.rhythm().peer, 0.0))
 }
 
 /// A [`heading`] for one row of a list: label sized, nothing below it.
@@ -129,6 +129,18 @@ pub fn strip(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
 #[must_use]
 pub fn strip_nowrap(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
     row(children).gap(t.rhythm().peer).align(Align::Center)
+}
+
+/// Controls of one group in a line, closer to each other than to anything else.
+#[must_use]
+pub fn cells(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
+    row(children).gap(t.rhythm().pair).align(Align::Stretch)
+}
+
+/// Lines of [`cells`] that make one block, as far apart as the cells in them.
+#[must_use]
+pub fn block_of(t: &Tokens, lines: impl IntoIterator<Item = El>) -> El {
+    col(lines).gap(t.rhythm().pair).align(Align::Start)
 }
 
 /// Groups on a single line, set apart by the space between regions rather than between siblings.

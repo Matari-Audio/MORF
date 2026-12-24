@@ -470,10 +470,10 @@ pub fn response_plot_canvas(spec: ResponsePlotCanvas) -> El {
             draws.push(Draw::fill(
                 area_to_zero(&spec.curve, r, spec.zero),
                 ramp(vec![
-                    stop(0.0, above.with_alpha(0.22)),
-                    stop(spec.zero, above.with_alpha(0.05)),
-                    stop(spec.zero, below.with_alpha(0.05)),
-                    stop(1.0, below.with_alpha(0.22)),
+                    stop(0.0, above.with_alpha(0.42)),
+                    stop(spec.zero, above.with_alpha(0.08)),
+                    stop(spec.zero, below.with_alpha(0.08)),
+                    stop(1.0, below.with_alpha(0.42)),
                 ]),
             ));
             if let Some(Draw::Polyline { paint, .. }) = &mut curve {

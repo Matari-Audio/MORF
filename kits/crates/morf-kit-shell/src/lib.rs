@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `morf-kit-shell`: unified MORF 2 plugin shell facade and zero-branding shell surfaces built
+//! `morf-kit-shell`: unified MORF 2 plugin shell facade and shell surfaces built
 //! on [`morf_kit::Tokens`] — About modals with cached changelog rendering, lazy multi-layout
 //! Settings panels with hoisted popups, Diagnostics / issue-reporting panels, generic License &
 //! Account surfaces, and a fixed-capacity `[Layer; 8]` active-modal overlay coordinator.
@@ -9,6 +9,8 @@ pub mod diagnostics;
 pub mod layer;
 pub mod layer_core;
 pub mod license;
+mod mark;
+pub mod matari;
 mod plugin_shell;
 pub mod settings;
 mod shell_overlay;
@@ -196,9 +198,21 @@ pub fn section_group(t: &Tokens, title: &str, subtitle: Option<&str>, body: El) 
     container::section_with(t, title, subtitle.unwrap_or_default(), [body])
 }
 
-/// A titled part of a list that already spaces its parts, so it adds no room of its own below.
+/// A titled part of a surface that has a title of its own: a small heading right over its body.
 pub(crate) fn part(t: &Tokens, title: &str, body: El) -> El {
-    col([container::heading(t, title, ""), body]).align(Align::Stretch)
+    col([container::item_heading(t, title, ""), body])
+        .gap(t.rhythm().pair)
+        .align(Align::Stretch)
+}
+
+/// Rows of one [`part`].
+pub(crate) fn rows(t: &Tokens, rows: impl IntoIterator<Item = El>) -> El {
+    col(rows).gap(t.rhythm().pair).align(Align::Stretch)
+}
+
+/// The [`part`]s of a surface, set apart by more than what is in them.
+pub(crate) fn parts(t: &Tokens, parts: impl IntoIterator<Item = El>) -> El {
+    col(parts).gap(t.rhythm().group).align(Align::Stretch)
 }
 
 pub(crate) fn shell_row(t: &Tokens, label: &str, control: El) -> El {
@@ -209,7 +223,7 @@ pub(crate) fn shell_row(t: &Tokens, label: &str, control: El) -> El {
             .grow(1.0),
         control,
     ])
-    .gap(t.space.s)
+    .gap(t.rhythm().group)
     .align(Align::Center)
     .min_h(t.size.control)
 }
