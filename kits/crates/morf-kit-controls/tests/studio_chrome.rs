@@ -91,7 +91,7 @@ fn every_s2_icon_renders_ink_pixels_in_morf() {
 
 #[test]
 fn new_audio_glyphs_render_distinct_idle_and_active_pixels() {
-    for kind in [AudioGlyph::Power, AudioGlyph::Snap] {
+    for kind in [AudioGlyph::Power, AudioGlyph::Snap, AudioGlyph::Delta] {
         let render = |active: bool| {
             let mut b = Bench::new((24.0, 24.0));
             b.frame(Input::default(), &mut |ui| {
