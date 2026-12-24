@@ -434,6 +434,20 @@ pub use morf_interact::Id;
 
 pub use morf_core::A11yRole;
 
+/// Keyboard focus without a name, for a component that builds names only while a screen reader is
+/// attached ([`crate::Ui::accessibility`]). Everything else uses [`El::control`].
+pub trait Focus {
+    #[must_use]
+    fn focusable(self) -> Self;
+}
+impl Focus for El {
+    #[inline]
+    fn focusable(mut self) -> Self {
+        self.focusable = true;
+        self
+    }
+}
+
 /// How a screen reader announces an element: its name, what it is and its value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct A11y {
@@ -1370,7 +1384,7 @@ impl El {
     }
 
     impl_style_builders!(self => self.style);
-    el_bools!(clip, disabled, focusable, pass_through, overlay);
+    el_bools!(clip, disabled, pass_through, overlay);
     el_rare_bools!(centered, wrap_text, wrap);
     el_rare_px!(min_w, min_h, max_w, max_h, text_size, min_col);
     el_rare_opt!(weld => weld_k: f32, lines => max_lines: usize, aspect => aspect: f32, font => font: Font, cursor => cursor: Cursor);
@@ -1693,6 +1707,15 @@ impl El {
     pub fn a11y(mut self, a11y: A11y) -> Self {
         self.a11y = Some(Box::new(a11y));
         self
+    }
+    /// Makes this something to operate: it takes the keyboard, shows a hand under the pointer
+    /// unless it has a [`Self::cursor`], and a screen reader says what it is.
+    ///
+    /// There is no way to take the keyboard without a name, short of [`crate::raw::Focus`].
+    #[inline]
+    pub fn control(mut self, a11y: A11y) -> Self {
+        self.focusable = true;
+        self.a11y(a11y)
     }
     #[inline]
     pub fn overlay_at(mut self, x: f32, y: f32) -> Self {

@@ -1,5 +1,6 @@
 //! Behaviours on a real `Ui`: hit testing, capture, focus and who owns Escape.
 
+use morf::raw::Focus as _;
 use std::collections::BTreeSet;
 
 use morf::Id;

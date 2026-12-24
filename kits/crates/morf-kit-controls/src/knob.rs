@@ -5,7 +5,7 @@
 use morf::Id;
 use morf::geometry::Point;
 use morf::prelude::{A11y, Align, Color, Cursor, El, IntoEl, Len, Pin, XS, col, row};
-use morf::raw::{CanvasKey, Draw, Join, MemoToken, Path, canvas_keyed};
+use morf::raw::{CanvasKey, Draw, Focus as _, Join, MemoToken, Path, canvas_keyed};
 use morf_kit::paint::{
     conic_sweep, conic_sweep_padded, disc, on_sweep, radial_stops, solid, stroke, sweep,
 };
@@ -474,29 +474,12 @@ impl Knob<'_> {
             // Capsule has no opaque fill; Ring::Inset avoids a solid focus-color rectangle behind it.
             el = plane::apply_ring(el, t, Ring::Inset);
         }
-        el.a11y(a11y).focusable().id(self.id)
+        el.control(a11y).id(self.id)
     }
     #[must_use]
     pub fn el(self) -> El {
         self.into_el()
     }
-}
-
-/// Builds a unified interactive hollow-ring capsule dial (`[ring, readout]`) bound to `v`,
-/// returning `(capsule_el, hover_progress)` with [`morf_kit::hover`] and [`morf_kit::press`]
-/// sampled once per frame.
-#[deprecated(note = "use `knob(..).style(KnobStyle::hollow_ring()).glyph(..).capsule(..)`")]
-pub fn dial_capsule<'t, V: Value + 't>(
-    ui: &mut morf::Ui,
-    t: &'t Tokens,
-    v: &'t mut V,
-    glyph: DialGlyph,
-    face_px: f32,
-    readout: El,
-) -> (El, f32) {
-    let d = knob(ui, t, v).style(KnobStyle::hollow_ring()).glyph(glyph);
-    let hov = d.hover();
-    (d.capsule(face_px, readout), hov)
 }
 
 /// Standalone painted knob face (no captions or internal gesture driver), for design crates
@@ -1281,10 +1264,11 @@ fn build_knob(
         el
     };
     let el = match a11y {
-        Some((label, text)) => el.a11y(A11y::new(label, "slider").value(text)),
-        None => el,
+        Some((label, text)) => el.control(A11y::new(label, "slider").value(text)),
+        // No screen reader is attached, so there is no name to build.
+        None => el.focusable(),
     };
-    let mut el = el.cursor(Cursor::NsResize).focusable().id(id);
+    let mut el = el.cursor(Cursor::NsResize).id(id);
     if let Some((placement, text)) = value_pill
         && let Some(pill) = build_value_pill(t, id, placement, text)
     {

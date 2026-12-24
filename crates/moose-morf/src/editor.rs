@@ -4307,6 +4307,7 @@ fn union_compute_target_damage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use morf::raw::Focus as _;
     use crate::testing::probe;
     use morf::prelude::{block, col, row, spacer, text};
 
@@ -4392,8 +4393,7 @@ mod tests {
             let named = |id: &str, role: &str| {
                 block(60.0, 30.0)
                     .id(id)
-                    .focusable()
-                    .a11y(morf::A11y::new(id, role))
+                    .control(morf::A11y::new(id, role))
             };
             row([
                 named("play", "button"),

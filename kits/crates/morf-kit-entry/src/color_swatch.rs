@@ -2,7 +2,7 @@
 //! and floating Spectrum 2 `Tone::Overlay` popup picker with live bidirectional Hex/OKLCH input.
 
 use morf::Ui;
-use morf::prelude::{A11y, Align, Color, Cursor, El, Key, Pin, block, col, row, spacer};
+use morf::prelude::{A11y, Align, Color, El, Key, Pin, block, col, row, spacer};
 use morf_kit::plane::{self, Ring};
 use morf_kit::{Face, RadiusRole, Tokens, Tone, Type, activated, container, ink_text};
 use morf_kit_controls::{choice, option};
@@ -56,13 +56,11 @@ pub fn color_swatch(ui: &mut Ui, t: &Tokens, id: &str, color: Color, open: bool)
         .radius(t.radius_for(RadiusRole::Control))
         .fill(color)
         .stroke(edge_color, t.stroke.hairline)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new("Color swatch", "button").value(if open {
+        .control(A11y::new("Color swatch", "button").value(if open {
             "expanded"
         } else {
             "collapsed"
         }))
-        .focusable()
         .id(id);
     if focused {
         el = plane::apply_ring(el, t, Ring::Inset);

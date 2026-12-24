@@ -5,6 +5,7 @@
 use morf::prelude::{
     Button, Buttons, El, Input, Key, KeyPress, Mods, PointerInput, Ui, Vec2, block, col,
 };
+use morf::raw::Focus as _;
 use morf_kit::testing::{Bench, Call, Recorder, centre};
 use morf_kit::{Axis, Tokens, activated, dial, drive, drive_travel};
 

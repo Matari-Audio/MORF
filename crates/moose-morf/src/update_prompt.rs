@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use moose_core::updates::{Prompt, PromptStage, UpdateChecker};
 use morf::dsl::Elevation;
 use morf::prelude::{
-    A11y, Align, Cursor, El, Justify, Len, M, Role, S, Ui, Xs, body, caption, col, row, stack,
+    A11y, Align, El, Justify, Len, M, Role, S, Ui, Xs, body, caption, col, row, stack,
 };
 
 /// The card and its answers. Tests and host automation find them by these ids.
@@ -195,9 +195,7 @@ fn button(ui: &Ui, id: &'static str, label: &'static str, primary: bool) -> El {
         .pad((S, Xs))
         .radius(RADIUS)
         .fill(fill)
-        .cursor(Cursor::Pointer)
-        .focusable()
-        .a11y(A11y::new(label, "button"))
+        .control(A11y::new(label, "button"))
         .id(id)
 }
 
@@ -212,6 +210,7 @@ mod tests {
     use morf::prelude::block;
 
     use super::*;
+    use morf::raw::Focus as _;
     use crate::testing::Harness;
 
     thread_local! {

@@ -1,6 +1,6 @@
 //! A titled [`container::card`] with the header every module wants: power, solo and extra controls.
 
-use morf::prelude::{A11y, Align, Cursor, El, Id, Ui, row};
+use morf::prelude::{A11y, Align, El, Id, Ui, row};
 
 use crate::plane::{Emphasis, Skin, State};
 use crate::prim::{dot, ink_text};
@@ -27,18 +27,18 @@ pub fn power_button(
     }
     let (lit, name) = (on.is_on(), name.into());
     let ink = t.tone(if lit { Tone::Accent } else { Tone::Dim });
-    let el = header_button(ui, t, id, State::NONE, symbol(t, Symbol::Power, ink))
-        .a11y(A11y::new(name, "switch").value(if lit { "on" } else { "off" }));
+    let said = A11y::new(name, "switch").value(if lit { "on" } else { "off" });
+    let el = header_button(ui, t, id, said, symbol(t, Symbol::Power, ink));
     (el, flipped)
 }
 
 /// A quiet button in a card header: no chrome at rest, a wash under the pointer.
-fn header_button(ui: &mut Ui, t: &Tokens, id: Id, state: State, body: El) -> El {
+fn header_button(ui: &mut Ui, t: &Tokens, id: Id, said: A11y, body: El) -> El {
     let (h, p) = (hover(ui, t, id), press(ui, t, id));
     let state = if ui.focus_visible(id) {
-        state.with(State::FOCUS_VISIBLE)
+        State::NONE.with(State::FOCUS_VISIBLE)
     } else {
-        state
+        State::NONE
     };
     Skin::control(Emphasis::Quiet)
         .state(state)
@@ -51,8 +51,7 @@ fn header_button(ui: &mut Ui, t: &Tokens, id: Id, state: State, body: El) -> El 
                 .min_h(t.size.line)
                 .pad((t.space.xs, 0.0)),
         )
-        .cursor(Cursor::Pointer)
-        .focusable()
+        .control(said)
         .id(id)
 }
 
@@ -242,10 +241,8 @@ impl<'a> CardBuilder<'a> {
                 }
                 let name = format!("Solo {}", self.title);
                 let face = row(parts).gap(t.rhythm().pair).align(Align::Center);
-                head.push(
-                    header_button(ui, t, id, State::NONE, face)
-                        .a11y(A11y::new(name, "switch").value(if lit { "on" } else { "off" })),
-                );
+                let said = A11y::new(name, "switch").value(if lit { "on" } else { "off" });
+                head.push(header_button(ui, t, id, said, face));
             }
             None => head.push(title(self.title)),
         }

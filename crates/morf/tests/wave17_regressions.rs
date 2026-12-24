@@ -1,3 +1,4 @@
+use morf::raw::Focus as _;
 use morf::host::{Driver, View};
 use morf::prelude::*;
 use morf::raw::*;
@@ -40,8 +41,7 @@ impl View for AuditView {
         col([
             block(200.0, 40.0).id("drag"),
             block(200.0, 28.0)
-                .a11y(A11y::new("Name", "textbox"))
-                .focusable()
+                .control(A11y::new("Name", "textbox"))
                 .id("ti"),
         ])
         .full()
@@ -184,8 +184,7 @@ fn caret_blinks_only_while_a_textbox_has_focus() {
     let tree = || {
         col![
             block(200.0, 28.0)
-                .a11y(A11y::new("Name", "textbox"))
-                .focusable()
+                .control(A11y::new("Name", "textbox"))
                 .id("ti"),
             block(40.0, 28.0).focusable().id("b")
         ]

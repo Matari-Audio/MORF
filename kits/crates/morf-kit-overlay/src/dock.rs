@@ -112,9 +112,8 @@ impl Splitter<'_> {
         };
         el.justify(morf::prelude::Justify::Center)
             .fixed()
-            .a11y(A11y::new("Resize panel", "separator"))
+            .control(A11y::new("Resize panel", "separator"))
             .cursor(cursor)
-            .focusable()
             .id(id)
     }
 }

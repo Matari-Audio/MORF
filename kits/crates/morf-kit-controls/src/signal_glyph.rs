@@ -4,7 +4,7 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use morf::geometry::Point;
-use morf::prelude::{A11y, Cursor, El};
+use morf::prelude::{A11y, El};
 use morf::raw::{CanvasKey, Draw, Join, Path, canvas_keyed};
 use morf_kit::paint::{disc, solid, stroke};
 use morf_kit::{Tokens, Tone, activated};
@@ -456,9 +456,7 @@ pub fn mod_iris(
     })
     .size(22.0, 22.0)
     .fixed()
-    .cursor(Cursor::Pointer)
-    .a11y(A11y::new(name, "switch").value(if active { "on" } else { "off" }))
-    .focusable()
+    .control(A11y::new(name, "switch").value(if active { "on" } else { "off" }))
     .id(id);
     (el, clicked)
 }

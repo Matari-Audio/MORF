@@ -2,6 +2,7 @@
 //! Retained `Slot` Tree (`SlotId`, `DirtyFlags`, relayout boundaries, flat emit splicing,
 //! budgeted eviction) and Typed Geometry Lanes (zero-rebuild 60–144 Hz live overlays).
 
+use morf::raw::Focus as _;
 use std::sync::Arc;
 
 use morf::geometry::Point;

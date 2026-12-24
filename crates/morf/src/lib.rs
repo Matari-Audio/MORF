@@ -101,7 +101,7 @@ pub mod prelude {
 /// Component crates import this. An editor that needs it is missing a component.
 pub mod raw {
     pub use crate::dsl::{
-        CanvasContent, CanvasKey, MemoToken, canvas, canvas_keyed, canvas_sized, canvas_unit,
+        CanvasContent, CanvasKey, Focus, MemoToken, canvas, canvas_keyed, canvas_sized, canvas_unit,
         geometry_lane, icon_morph, icon_svg,
     };
     pub use crate::geometry_lane::{LaneDrawFn, LaneId, LaneValue};

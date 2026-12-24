@@ -315,12 +315,9 @@ impl<'a, 't> CurveEditor<'a, 't> {
             .fill(t.tone(Tone::Well))
             .clip()
             .cursor(cursor)
-            .focusable()
-            .a11y(A11y::new("Curve editor", "slider"))
+            .control(A11y::new("Curve editor", "slider"))
             .id(id);
-        if focus_visible {
-            well = well.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-        }
+        well = morf_kit::focus_line(t, well, focus_visible);
 
         (well, action)
     }
@@ -781,12 +778,8 @@ fn tool_chip(ui: &mut Ui, t: &Tokens, id: Id, label: &str, active: bool) -> (El,
         .pad((t.space.s, 0.0))
         .radius(t.radius.control)
         .fill(fill)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(label, "button"))
-        .focusable()
+        .control(A11y::new(label, "button"))
         .id(id);
-    if ui.focus_visible(id) {
-        el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-    }
+    el = morf_kit::focus_line(t, el, ui.focus_visible(id));
     (el, clicked)
 }

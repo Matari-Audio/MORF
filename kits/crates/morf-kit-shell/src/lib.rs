@@ -102,8 +102,6 @@ pub mod prelude {
         modal_card, shell_overlay_frame,
     };
     pub use crate::{CopyFlash, DockPanel, controls, entry, kit, overlay};
-    #[expect(deprecated, reason = "kept until every caller names `container`")]
-    pub use crate::{heading_pair, section_group};
 }
 
 use std::time::{Duration, Instant};
@@ -195,18 +193,17 @@ pub(crate) fn vrule(t: &Tokens) -> El {
         .fixed()
 }
 
-/// [`container::item_heading`].
-#[deprecated(note = "use `morf_kit::container::item_heading`, or `heading` over a section")]
-#[must_use]
-pub fn heading_pair(t: &Tokens, title: &str, subtitle: Option<&str>) -> El {
-    container::item_heading(t, title, subtitle.unwrap_or_default())
-}
-
-/// [`container::section_with`].
-#[deprecated(note = "use `morf_kit::container::section` or `section_with`")]
-#[must_use]
-pub fn section_group(t: &Tokens, title: &str, subtitle: Option<&str>, body: El) -> El {
-    container::section_with(t, title, subtitle.unwrap_or_default(), [body])
+/// The opaque sheet under Settings and About.
+pub(crate) fn sheet(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
+    let s = t.chrome.panel;
+    let el = morf_kit::plate(t.tone(Tone::Overlay), children)
+        .gap(t.space.s)
+        .pad(t.space.m)
+        .radius(s.radius);
+    match s.border {
+        Some(b) if s.border_width > 0.0 => el.stroke(t.tone(b), s.border_width),
+        _ => el,
+    }
 }
 
 /// A titled part of a surface that has a title of its own: a small heading right over its body.

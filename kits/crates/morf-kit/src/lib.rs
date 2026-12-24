@@ -31,14 +31,13 @@ pub use dial::{Dial, DialStyle, dial};
 pub use plane::{
     AccentFill, Edge, Elevation, Emphasis, Rhythm, Ring, Role, Separation, Skin, State, Style,
     Surface, Treatment, active_layers, apply as apply_surface, apply_ring, concentric,
-    contrast_ratio, surface as resolve_surface, surface_toned, tokens_from_style, treat,
+    contrast_ratio, focus_line, rim, surface as resolve_surface, surface_toned, tokens_from_style,
+    treat,
 };
 pub use prim::{
-    Icon, Label, Shape, Side, art, at, dot, glyph, icon, ink_text, label, named, panel, rule,
+    Icon, Label, Shape, Side, art, at, dot, glyph, icon, ink_text, label, named, plate, rule,
     spectral_seam, surface, swatch, vertical_label, vertical_label_centered,
 };
-#[expect(deprecated, reason = "kept until every caller names `container`")]
-pub use prim::{heading_pair, section_group};
 pub use scope::{PhaseScopeData, phase_scope};
 pub use symbol::{Mark, Symbol, symbol};
 pub use tokens::{

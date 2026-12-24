@@ -3,6 +3,7 @@
 //! and path-accurate hit-testing (`hovered`, `clicked`, `cursor`, `wheel_over`).
 #![cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
 
+use morf::raw::Focus as _;
 use moose_morf::GpuSceneEncoder;
 use moose_morf::editor::GpuActiveBackend;
 use morf::geometry::Point;

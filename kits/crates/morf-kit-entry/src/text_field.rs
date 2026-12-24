@@ -1,7 +1,7 @@
 //! One line of text with its box, picture and button, and a rule for when it counts as entered.
 
 use morf::Ui;
-use morf::prelude::{A11y, Align, Cursor, El, Id, row};
+use morf::prelude::{A11y, Align, El, Id, row};
 use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{Face, Mark, Response, Tokens, Tone, Type, activated, hover};
 
@@ -254,9 +254,7 @@ fn icon_button(ui: &mut Ui, t: &Tokens, id: Id, mark: Mark, tip: String) -> El {
         row([mark.el(t, ink)]).center().pad(t.space.hair).fixed(),
         &surf,
     )
-    .a11y(A11y::new(tip.as_str(), "button"))
+    .control(A11y::new(tip.as_str(), "button"))
     .tip(tip)
-    .cursor(Cursor::Pointer)
-    .focusable()
     .id(id)
 }

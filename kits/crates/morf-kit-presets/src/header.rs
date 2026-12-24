@@ -2,7 +2,7 @@
 //! toggle, Save, Init, and optional A/B comparison toggle.
 
 use morf::Ui;
-use morf::prelude::{A11y, Align, Cursor, El, row, spacer};
+use morf::prelude::{A11y, Align, El, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, hover, ink_text, press};
 
 use crate::{ButtonStyle, preset_button, vrule};
@@ -219,13 +219,11 @@ fn title_trigger(ui: &mut Ui, t: &Tokens, id: &str, spec: &PresetHeaderSpec<'_>)
         .pad((t.space.s, 0.0))
         .radius(fc.radius)
         .fill(fill)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(spec.title, "button").value(if spec.browser_open {
+        .control(A11y::new(spec.title, "button").value(if spec.browser_open {
             "expanded"
         } else {
             "collapsed"
         }))
-        .focusable()
         .id(id);
 
     if spec.browser_open || ui.focus_visible(id) {

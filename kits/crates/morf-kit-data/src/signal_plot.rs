@@ -6,7 +6,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use morf::geometry::{Point, Rect as GeoRect};
-use morf::prelude::{Color, Cursor, El, Font, Image, ImageFilter, ImageStyle, Len, Rect, stack};
+use morf::prelude::{
+    A11y, Color, Cursor, El, Font, Image, ImageFilter, ImageStyle, Len, Rect, stack,
+};
 use morf::raw::{
     CanvasKey, ColorStop, Draw, Gradient, Paint, Path, StrokeStyle, canvas_keyed, canvas_sized,
 };
@@ -1807,7 +1809,7 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
     })
     .id(id)
     .cursor(cursor)
-    .focusable()
+    .control(A11y::new("Signal plot", "group"))
     .full();
     if let Some(tip) = trace_tip {
         trace = trace.tip(tip);

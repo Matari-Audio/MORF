@@ -23,8 +23,6 @@ pub use button::{
     segmented_with_ids, stepped, toggle,
 };
 pub use choice::{Choice, ChoiceOption, choice, choice_value, option};
-#[expect(deprecated, reason = "kept until every caller names `value`")]
-pub use knob::dial_capsule;
 pub use knob::{
     DialGlyph, Knob, KnobBody, KnobFace, KnobStyle, KnobValuePill, MAX_TICKS, Pointer, knob,
     knob_face,

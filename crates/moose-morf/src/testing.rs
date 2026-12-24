@@ -364,8 +364,7 @@ pub mod probe {
         }
         (
             block(size.0, size.1)
-                .a11y(A11y::new(id, "slider"))
-                .focusable()
+                .control(A11y::new(id, "slider"))
                 .id(id),
             *value != before,
         )
@@ -399,8 +398,7 @@ pub mod probe {
             }
         }
         block(size.0, size.1)
-            .a11y(A11y::new(id, "textbox"))
-            .focusable()
+            .control(A11y::new(id, "textbox"))
             .id(id)
     }
 }

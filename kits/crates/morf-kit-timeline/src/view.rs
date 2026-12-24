@@ -2,7 +2,7 @@
 //! trim handles, markers, and playheads. Zero raw hex literals.
 
 use morf::geometry::Point;
-use morf::prelude::{Align, El, Key, Len, Rect, Ui, col, row, stack};
+use morf::prelude::{A11y, Align, El, Key, Len, Rect, Ui, col, row, stack};
 use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 use morf_kit::paint::{fill_at, outline, solid, stroke};
 use morf_kit::{Face, Tokens, Tone};
@@ -49,7 +49,7 @@ fn build_ruler_el(ui: &Ui, t: &Tokens, id: &str, state: &TimelineState) -> El {
     let el = draw_ruler_canvas(t, state, &ticks)
         .clip()
         .id(id)
-        .focusable();
+        .control(A11y::new("Timeline ruler", "group"));
     if orientation.is_vertical() {
         el.w(t.size.control * 1.5).h(Len::Pct(100.0))
     } else {
@@ -369,7 +369,7 @@ pub fn timeline_view(
         .h(Len::Pct(100.0))
         .clip()
         .id(body_id)
-        .focusable();
+        .control(A11y::new("Timeline", "group"));
 
     let el = if state.viewport.orientation.is_vertical() {
         row![ruler_el, body]

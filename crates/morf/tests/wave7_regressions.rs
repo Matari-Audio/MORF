@@ -1,5 +1,6 @@
 //! Wave-7 regression tests for `crates/morf`.
 
+use morf::raw::Focus as _;
 use morf::prelude::*;
 use morf::raw::*;
 

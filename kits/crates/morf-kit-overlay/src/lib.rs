@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use morf::Ui;
 use morf::geometry::{Point, Rect as GeomRect};
-use morf::prelude::{A11y, Align, Color, Cursor, El, Id, Key, Len, block, col, row, spacer};
+use morf::prelude::{A11y, Align, Color, El, Id, Key, Len, block, col, row, spacer};
 use morf::raw::{CanvasKey, Cap, Draw, Path, StrokeStyle, canvas_keyed};
 use morf_kit::paint::{solid, stroke};
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
@@ -134,8 +134,7 @@ fn popup_item(ui: &mut Ui, t: &Tokens, id: Id, text: &str, lit: bool, role: &'st
             .pad((pad_l, 0.0)),
         &surf,
     )
-    .a11y(A11y::new(text, role))
-    .focusable()
+    .control(A11y::new(text, role))
     .id(id)
 }
 
@@ -265,9 +264,7 @@ fn popover_close_button(ui: &mut Ui, t: &Tokens, id: &str) -> El {
             .center()
             .size(side, side)
             .fixed()
-            .cursor(Cursor::Pointer)
-            .a11y(A11y::new("Close", "button"))
-            .focusable()
+            .control(A11y::new("Close", "button"))
             .id(id),
         &surf,
     )
@@ -479,8 +476,7 @@ pub fn select(
         .pad((t.space.s, 0.0)),
         &surf,
     )
-    .a11y(A11y::new(shown, "combobox").value(if open { "expanded" } else { "collapsed" }))
-    .focusable()
+    .control(A11y::new(shown, "combobox").value(if open { "expanded" } else { "collapsed" }))
     .id(base_id);
     if open {
         let items: Vec<El> = options

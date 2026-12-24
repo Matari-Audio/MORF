@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use morf::Id;
 use morf::geometry::{Point, Rect};
 use morf::prelude::{A11y, Align, Color, Cursor, El, IntoEl, Len, block, col, row, spacer, stack};
-use morf::raw::{CanvasKey, Draw, MemoToken, Path, canvas_keyed};
+use morf::raw::{CanvasKey, Draw, Focus as _, MemoToken, Path, canvas_keyed};
 use morf_kit::paint::{box_fade, disc, linear_fade, linear_stops, solid, stroke};
 use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{
@@ -205,8 +205,9 @@ fn said(ui: &morf::Ui, v: &impl Value) -> Option<(Cow<'static, str>, String)> {
 
 fn said_as(el: El, said: Option<(Cow<'static, str>, String)>, role: &'static str) -> El {
     match said {
-        Some((name, text)) => el.a11y(A11y::new(name, role).value(text)),
-        None => el,
+        Some((name, text)) => el.control(A11y::new(name, role).value(text)),
+        // No screen reader is attached, so there is no name to build.
+        None => el.focusable(),
     }
 }
 
@@ -686,7 +687,6 @@ impl IntoEl for Slider<'_> {
         if self.said.is_some() {
             return said_as(rail(t, args, pal, rkey), self.said, "slider")
                 .cursor(cursor)
-                .focusable()
                 .id(self.id);
         }
         let slot = CanvasKey::new(0x4d53_6c64).of(&self.id).finish();
@@ -697,7 +697,9 @@ impl IntoEl for Slider<'_> {
             .finish();
         let id = self.id;
         self.memo.memo(slot, key, move || {
-            rail(t, args, pal, rkey).cursor(cursor).focusable().id(id)
+            said_as(rail(t, args, pal, rkey), None, "slider")
+                .cursor(cursor)
+                .id(id)
         })
     }
 }
@@ -862,7 +864,6 @@ impl IntoEl for Fader<'_> {
         let el = stack(layers).w(self.w).h(Len::Pct(100.0));
         said_as(el, self.said, "slider")
             .cursor(Cursor::NsResize)
-            .focusable()
             .id(self.id)
     }
 }
@@ -982,7 +983,6 @@ impl IntoEl for DragValue<'_> {
             );
             said_as(el, said, "slider")
                 .cursor(Cursor::NsResize)
-                .focusable()
                 .id(self.id)
         };
         if self.a11y {
@@ -1163,10 +1163,7 @@ impl IntoEl for Wedge<'_> {
             })
             .w(Len::Fill)
             .h(h_default);
-            said_as(el, said, "slider")
-                .cursor(Cursor::EwResize)
-                .focusable()
-                .id(id)
+            said_as(el, said, "slider").cursor(Cursor::EwResize).id(id)
         };
         if self.said.is_some() {
             return build(self.id, self.said);
@@ -1324,10 +1321,7 @@ impl IntoEl for PanWedges<'_> {
             })
             .w(Len::Fill)
             .h(h_default);
-            said_as(el, said, "slider")
-                .cursor(Cursor::EwResize)
-                .focusable()
-                .id(id)
+            said_as(el, said, "slider").cursor(Cursor::EwResize).id(id)
         };
         if self.said.is_some() {
             return build(self.id, self.said);
@@ -1642,10 +1636,7 @@ impl IntoEl for FaderMeter<'_> {
             })
             .w(w_default)
             .h(Len::Fill);
-            said_as(el, said, "slider")
-                .cursor(Cursor::NsResize)
-                .focusable()
-                .id(id)
+            said_as(el, said, "slider").cursor(Cursor::NsResize).id(id)
         };
         if self.said.is_some() {
             return build(self.id, self.said);
@@ -1748,10 +1739,7 @@ impl IntoEl for PanBar<'_> {
             })
             .w(Len::Fill)
             .h(h_default);
-            said_as(el, said, "slider")
-                .cursor(Cursor::EwResize)
-                .focusable()
-                .id(id)
+            said_as(el, said, "slider").cursor(Cursor::EwResize).id(id)
         };
         if self.said.is_some() {
             return build(self.id, self.said);
@@ -1844,10 +1832,7 @@ impl IntoEl for SendBar<'_> {
             })
             .w(Len::Fill)
             .h(h_default);
-            said_as(el, said, "slider")
-                .cursor(Cursor::EwResize)
-                .focusable()
-                .id(id)
+            said_as(el, said, "slider").cursor(Cursor::EwResize).id(id)
         };
         if self.said.is_some() {
             return build(self.id, self.said);

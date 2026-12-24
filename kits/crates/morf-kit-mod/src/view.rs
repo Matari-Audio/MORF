@@ -5,7 +5,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use morf::Ui;
 use morf::geometry::Point;
-use morf::prelude::{A11y, Align, Color, Cursor, El, Len, col, row, spacer};
+use morf::prelude::{A11y, Align, Color, El, Len, col, row, spacer};
 use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 use morf_kit::paint::{disc, solid, stroke};
 use morf_kit::{Face, ModReach, Tokens, Tone, Type, activated, hover, ink_text, press};
@@ -174,13 +174,9 @@ pub fn mod_port_badge(
         .pad((t.space.s, t.space.xxs))
         .radius(t.radius.pill)
         .fill(fill)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(format!("{label} {role}"), "button"))
-        .focusable()
+        .control(A11y::new(format!("{label} {role}"), "button"))
         .id(id);
-    if focus {
-        el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-    }
+    el = morf_kit::focus_line(t, el, focus);
     (el, clicked)
 }
 
@@ -561,13 +557,9 @@ fn inspector_chip(
         .pad((t.space.xs, t.space.xxs))
         .radius(t.radius.control)
         .fill(fill)
-        .cursor(Cursor::Pointer)
-        .a11y(A11y::new(a11y_name, "button"))
-        .focusable()
+        .control(A11y::new(a11y_name, "button"))
         .id(id);
-    if focus {
-        el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-    }
+    el = morf_kit::focus_line(t, el, focus);
     (el, clicked)
 }
 
@@ -737,13 +729,9 @@ pub fn mod_inspector_row(
     .pad((t.space.s, t.space.xs))
     .radius(t.radius.control)
     .fill(fill)
-    .cursor(Cursor::Pointer)
-    .a11y(A11y::new("Modulation route", "listitem"))
-    .focusable()
+    .control(A11y::new("Modulation route", "listitem"))
     .id(&row_id);
-    if ui.focus_visible(&row_id) {
-        el = el.stroke(t.tone(t.chrome.focus_ring), t.chrome.focus_width);
-    }
+    el = morf_kit::focus_line(t, el, ui.focus_visible(&row_id));
     (el, actions)
 }
 

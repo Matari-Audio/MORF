@@ -412,9 +412,8 @@ impl Draw<'_, '_> {
 
     /// `el` as the thing dragged.
     fn grip(&self, el: El, cursor: Cursor) -> El {
-        el.a11y(A11y::new(self.name.as_str(), "slider").value(self.text.as_str()))
+        el.control(A11y::new(self.name.as_str(), "slider").value(self.text.as_str()))
             .cursor(cursor)
-            .focusable()
             .id(self.id)
     }
 
@@ -468,9 +467,8 @@ impl Draw<'_, '_> {
         row([body.align(Align::Center)])
             .center()
             .min_w(width)
-            .a11y(A11y::new(self.name.as_str(), "textbox").value(draft))
+            .control(A11y::new(self.name.as_str(), "textbox").value(draft))
             .cursor(Cursor::Text)
-            .focusable()
             .id(field)
     }
 
@@ -903,9 +901,7 @@ impl Draw<'_, '_> {
             row([symbol(t, mark, ink)]).center().pad((t.space.xs, 0.0)),
             &surf,
         )
-        .a11y(A11y::new(format!("{verb} {}", self.name), "button"))
-        .cursor(Cursor::Pointer)
-        .focusable()
+        .control(A11y::new(format!("{verb} {}", self.name), "button"))
         .id(id)
     }
 }

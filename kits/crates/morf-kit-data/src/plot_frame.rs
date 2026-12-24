@@ -1,7 +1,7 @@
 //! What stands beside a plot and floats over it: the output meter with its handle, and the tags
 //! that name what is pointed at.
 
-use morf::prelude::{Align, Cursor, El, Len, Vec2, col, row, stack};
+use morf::prelude::{A11y, Align, Cursor, El, Len, Vec2, col, row, stack};
 use morf_kit::{Face, Tokens, Tone, Type, container, ink_text};
 
 use crate::{Ballistics, curve, stereo};
@@ -51,7 +51,7 @@ pub fn level_meter(
     ];
     stack(layers)
         .cursor(Cursor::NsResize)
-        .focusable()
+        .control(A11y::new("Output level", "slider"))
         .h(Len::Fill)
 }
 

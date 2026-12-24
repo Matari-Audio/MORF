@@ -851,8 +851,7 @@ impl MetapluginView {
         .radius(28.0)
         .fill(Role::Raised)
         .stroke(Role::Dim, 1.0)
-        .focusable()
-        .a11y(A11y::new(label, "slider"))
+        .control(A11y::new(label, "slider"))
         .id(id_str);
 
         col![
@@ -934,8 +933,7 @@ impl MetapluginView {
         .radius(6.0)
         .fill(Role::Field)
         .stroke(Role::Dim, 1.0)
-        .focusable()
-        .a11y(A11y::new("Fine Drive Slider", "slider"))
+        .control(A11y::new("Fine Drive Slider", "slider"))
         .id(id_str);
 
         col![
@@ -976,8 +974,7 @@ impl MetapluginView {
                 })
                 .radius(6.0)
                 .stroke(Role::Dim, 1.0)
-                .focusable()
-                .a11y(A11y::new(label, "radio"))
+                .control(A11y::new(label, "radio"))
                 .id(id_str);
             if selected {
                 container = container.stroke(Role::Accent, 1.5);
@@ -1214,8 +1211,7 @@ impl MetapluginView {
                     if num_focused { 1.5 } else { 1.0 },
                 )
                 .clip()
-                .focusable()
-                .a11y(A11y::new("Drive Numeric Input", "spinbutton"))
+                .control(A11y::new("Drive Numeric Input", "spinbutton"))
                 .id("num_drive"),
         ]
         .gap(Xs);
@@ -1583,8 +1579,7 @@ impl MetapluginView {
                 if focused { 1.5 } else { 1.0 },
             )
             .clip()
-            .focusable()
-            .a11y(A11y::new("Persisted Note Input", "textbox"))
+            .control(A11y::new("Persisted Note Input", "textbox"))
             .id("note_input");
 
         row![text("Note / IME").text_size(11.5).fill(Role::Dim), field,]
@@ -1623,8 +1618,7 @@ impl MetapluginView {
                 })
                 .radius(8.0)
                 .stroke(if selected { Role::Accent } else { Role::Dim }, 1.0)
-                .focusable()
-                .a11y(A11y::new(preset.name, "button"))
+                .control(A11y::new(preset.name, "button"))
                 .id(id_str),
             );
         }
@@ -1650,8 +1644,7 @@ impl MetapluginView {
                     .fill(if active { Role::Primary } else { Role::Raised })
                     .radius(6.0)
                     .stroke(if active { Role::Accent } else { Role::Dim }, 1.0)
-                    .focusable()
-                    .a11y(A11y::new(*label, "tab"))
+                    .control(A11y::new(*label, "tab"))
                     .id(id_str),
             );
         }
@@ -1674,8 +1667,7 @@ impl MetapluginView {
             })
             .radius(6.0)
             .stroke(Role::Dim, 1.0)
-            .focusable()
-            .a11y(A11y::new("Inspector Overlay", "button"))
+            .control(A11y::new("Inspector Overlay", "button"))
             .id("toggle_overlay");
 
         let bypass_btn = row![
@@ -1691,8 +1683,7 @@ impl MetapluginView {
         })
         .radius(6.0)
         .stroke(Role::Dim, 1.0)
-        .focusable()
-        .a11y(A11y::new("Bypass", "switch"))
+        .control(A11y::new("Bypass", "switch"))
         .id("toggle_bypass");
 
         row![
@@ -1730,8 +1721,7 @@ impl MetapluginView {
                     .fill(Role::Raised)
                     .radius(4.0)
                     .stroke(Role::Dim, 1.0)
-                    .focusable()
-                    .a11y(A11y::new("Close Inspector", "button"))
+                    .control(A11y::new("Close Inspector", "button"))
                     .id("overlay_close"),
             ]
             .align(Align::Center),

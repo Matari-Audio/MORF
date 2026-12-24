@@ -8,7 +8,7 @@ use std::sync::Arc;
 use morf::prelude::{Align, Color, El, Font, Justify, Len, Ui, block, col, row, spacer};
 use morf_kit::testing::{Bench, centre};
 use morf_kit::{
-    Face, Faces, Family, Polarity, Ranged, Tokens, Tone, Type, ink_text, panel, rule, swatch,
+    Face, Faces, Family, Polarity, Ranged, Tokens, Tone, Type, container, ink_text, rule, swatch,
 };
 use morf_kit_controls::{
     FaderStyle, ToggleStyle, Variant, button, drag_value, fader, fader_meter, knob, pan_wedges,
@@ -228,9 +228,8 @@ fn build_sliders_card(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
         let mut fm_mst = Ranged::new(id("fm_mst"), &mut st.cutoff, 0.0..=100.0)
             .name("MST")
             .default(83.3);
-        panel(
+        container::card(
             t,
-            Tone::Surface,
             [
                 section_head(t, "WEDGES · PAN · SLIDER · FADER-METER COMBO"),
                 row([
@@ -288,9 +287,8 @@ fn build_sliders_card(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
             ],
         )
     } else {
-        panel(
+        container::card(
             t,
-            Tone::Surface,
             [
                 section_head(t, "SLIDERS · UNI / BIPOLAR / VERTICAL / FADER"),
                 row([
@@ -397,9 +395,8 @@ fn build_shared_card(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
     .gap(4.0)
     .align(Align::Center);
 
-    panel(
+    container::card(
         t,
-        Tone::Surface,
         [
             section_head(t, "TOKEN CHROME · BUTTONS / TOGGLES / SELECT / ENTRY"),
             if t.family() == Family::Graphite {
@@ -531,9 +528,8 @@ fn family_column(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
         .name("FREQ")
         .unit(" Hz");
 
-    let knobs_card = panel(
+    let knobs_card = container::card(
         t,
-        Tone::Surface,
         [
             section_head(t, "KNOBS · UNIPOLAR / BIPOLAR / MODULATED"),
             row([
@@ -731,9 +727,8 @@ fn data_strip(t: &Tokens, heat: &Heat, spans: &Arc<[Span]>, pts: &Arc<[(f32, f32
     .align(Align::Stretch)
     .w(170.0);
 
-    panel(
+    container::card(
         t,
-        Tone::Surface,
         [row([spectro_box, wave_box, curve_box, meter_box])
             .gap(12.0)
             .align(Align::Stretch)
