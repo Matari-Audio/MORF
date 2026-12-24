@@ -26,6 +26,8 @@ pub enum AudioGlyph {
     Power,
     /// Classic 45°-tilted DAW horseshoe magnet snap glyph.
     Snap,
+    /// Greek capital delta: hear only the difference.
+    Delta,
 }
 
 /// Renders a crisp `16×16` procedural vector audio icon with zero boxed backplate.
@@ -255,6 +257,21 @@ pub fn audio_glyph(t: &Tokens, kind: AudioGlyph, active: bool) -> El {
                     Draw::stroke(Path::polyline(&arc), solid(ink), p_st.clone()),
                     Draw::stroke(stem, solid(ink), p_st),
                 ]
+            }
+            AudioGlyph::Delta => {
+                let mut body = Path::new();
+                body.move_to(pt(8.0, 2.8));
+                body.line_to(pt(13.6, 13.0));
+                body.line_to(pt(2.4, 13.0));
+                body.close();
+                let mut line = stroke((if active { 1.6 } else { 1.35 }) * s, true);
+                line.join = Join::Round;
+                let mut out = Vec::with_capacity(2);
+                if active {
+                    out.push(Draw::fill(body.clone(), solid(fill)));
+                }
+                out.push(Draw::stroke(body, solid(ink), line));
+                out
             }
             AudioGlyph::Snap => {
                 // Classic 45°-tilted DAW horseshoe magnet: loop apex top-right, parallel arms
