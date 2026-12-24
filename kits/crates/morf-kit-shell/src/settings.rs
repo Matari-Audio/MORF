@@ -7,12 +7,10 @@ use std::fmt;
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, Id, Key, Len, col, row, spacer};
 use morf_kit::plane::{self, Emphasis, Role, State};
-use morf_kit::{
-    Face, RadiusRole, Tokens, Tone, Type, Value, activated, container, ink_text, panel,
-};
+use morf_kit::{Face, RadiusRole, Tokens, Tone, Type, Value, activated, ink_text, panel};
 use morf_kit_controls::{Variant, button, close_btn, toggle};
 
-use crate::{consume_escape, escape_consumed, escape_pressed, shell_row};
+use crate::{consume_escape, escape_consumed, escape_pressed, part, parts, rows, shell_row};
 
 /// Structural layout for [`settings_panel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -576,25 +574,18 @@ fn build_common_tab(
         *diagnostics_toggled = Some(enabled);
     }
 
-    col([
-        container::section_with(
-            t,
-            "Interface",
-            "Scale, motion, and interface hints.",
-            [
-                shell_row(t, "UI scale", scale_el),
-                shell_row(t, "Reduced motion", motion_el),
-                shell_row(t, "Show tooltips", tips_el),
-            ],
-        ),
-        container::section_with(
-            t,
-            "Privacy",
-            "Diagnostics and telemetry preferences.",
-            [diag_row],
-        ),
-    ])
-    .align(Align::Stretch)
+    let interface = [
+        shell_row(t, "UI scale", scale_el),
+        shell_row(t, "Reduced motion", motion_el),
+        shell_row(t, "Show tooltips", tips_el),
+    ];
+    parts(
+        t,
+        [
+            part(t, "Interface", rows(t, interface)),
+            part(t, "Privacy", diag_row),
+        ],
+    )
 }
 
 /// Renders a composable Settings panel with the chosen [`SettingsLayout`], built-in common
@@ -845,7 +836,8 @@ pub fn settings_panel_lazy(
             let el = panel(t, Tone::Overlay, pane_items);
             let el = match spec.width {
                 Some(w) => el.w(w).max_w(w),
-                None => el.w(Len::Pct(100.0)).h(Len::Pct(100.0)).max_w(max_w),
+                // As large as what is in it; the host only sets how large it may become.
+                None => el.max_w(max_w),
             }
             .max_h(t.text.body * 40.0)
             .min_w(0.0)

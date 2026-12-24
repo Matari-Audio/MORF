@@ -56,6 +56,8 @@ pub struct Button<'t> {
     icon: Option<char>,
     icon_on: bool,
     content: Option<El>,
+    /// The height of a box around a picture.
+    side: Option<f32>,
     inline: bool,
     role: &'static str,
 }
@@ -86,6 +88,7 @@ pub fn button<'t>(
         icon: None,
         icon_on: false,
         content: None,
+        side: None,
         inline: false,
         role: "button",
     }
@@ -148,6 +151,15 @@ impl Button<'_> {
     #[must_use]
     pub fn content(mut self, el: El) -> Self {
         self.content = Some(el);
+        self
+    }
+    /// A picture in place of the label, in a box at least as wide as it is high (`side`). `draw`
+    /// gets the ink, and tokens whose `size.icon` is what the box leaves for the picture.
+    #[must_use]
+    pub fn picture(mut self, side: f32, draw: impl FnOnce(&Tokens, Color) -> El) -> Self {
+        let ink = self.ink();
+        self.content = Some(draw(&self.t.in_box(side), ink));
+        self.side = Some(side);
         self
     }
     #[must_use]
@@ -299,7 +311,9 @@ fn build_button(b: Button<'_>, surf: plane::Surface) -> El {
             .fill(box_fade(90.0, c_start.with_alpha(a), c_end.with_alpha(a)))
             .stroke(rim.with_alpha(rim_a), 1.0);
     }
-    if !b.inline && !icon_only {
+    if let Some(side) = b.side {
+        el = el.h(side).min_w(side).pad((t.space.xs, 0.0));
+    } else if !b.inline && !icon_only {
         el = el.h(t.size.control).pad((t.space.s, 0.0));
     }
     el.a11y(A11y::new(b.name, b.role)).focusable().id(b.id)
@@ -855,7 +869,14 @@ fn build_segmented(seg: Segmented<'_, '_>, res: SegResolved) -> El {
                         inner
                     }
                 } else {
-                    plane::apply(face().center().pad((t.space.s, 0.0)), &surf)
+                    plane::apply(
+                        face()
+                            .align(Align::Center)
+                            .justify(Justify::Center)
+                            .pad((t.space.s, 0.0))
+                            .align_self(Align::Stretch),
+                        &surf,
+                    )
                 };
                 if seg.fill {
                     cell = cell.grow(1.0).basis(0.0);

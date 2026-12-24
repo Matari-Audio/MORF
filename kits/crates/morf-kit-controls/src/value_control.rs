@@ -634,7 +634,14 @@ impl Draw<'_, '_> {
         let well = t.tone(Tone::Well);
         let accent = t.tone(self.spec.accent.unwrap_or(Tone::Accent));
         let dark_well = well.0.l < 0.5;
-        let bar_l = if dark_well {
+        // A neutral fill is a step over the highest plane, so it shows on any, and does not shout
+        // like one lifted to the lightness of an accent.
+        let neutral = accent.0.c < 0.02;
+        let bar_l = if neutral {
+            let top = t.tone(Tone::Overlay).0.l;
+            let step = 0.035 + 0.03 * self.hover;
+            if dark_well { top + step } else { top - step }
+        } else if dark_well {
             accent.0.l.clamp(0.42, 0.50 + 0.03 * self.hover)
         } else {
             accent.0.l.clamp(0.68 - 0.03 * self.hover, 0.78)

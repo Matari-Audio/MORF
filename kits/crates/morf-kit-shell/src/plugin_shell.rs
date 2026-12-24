@@ -164,9 +164,9 @@ impl<'a> ShellBar<'a> {
         let mut action = None;
         let gap = t.rhythm().pair;
 
-        let brand = self.brand.unwrap_or_else(|| {
-            ink_text(t, &self.title, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1)
-        });
+        let brand = self
+            .brand
+            .unwrap_or_else(|| crate::matari::wordmark(t, &self.title));
         let brand = button(ui, t, id.join("brand"), self.title)
             .content(brand)
             .variant(Variant::Ghost)
