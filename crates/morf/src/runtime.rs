@@ -3539,6 +3539,39 @@ impl Ui {
                 });
         let mut slot_ink = Ink::EMPTY;
         let outer_ink: &mut Ink = &mut slot_ink;
+        if !clipped_out
+            && !is_text
+            && ex_opt.is_none_or(|e| e.opacity.unwrap_or(1.0) > 0.0)
+            && rect.w > 0.0
+            && rect.h > 0.0
+        {
+            if let Some(blur_px) = ex_opt.and_then(|e| e.backdrop_blur)
+                && blur_px > 0.0
+            {
+                outer_ink.open = true;
+                ctx.cmds(is_overlay).push(PaintCmd::BackdropBlur {
+                    rect,
+                    radius: rads,
+                    blur_px,
+                    tint: Color::from_rgba8(0, 0, 0, 0),
+                });
+            }
+            if let Some(chain) = ex_opt.and_then(|e| e.backdrop_effects.as_ref())
+                && !chain.is_empty()
+            {
+                outer_ink.open = true;
+                let mut effects = chain.clone();
+                if self.stamp_effect_time(&mut effects) {
+                    has_live_shader = true;
+                }
+                ctx.cmds(is_overlay).push(PaintCmd::BackdropEffect {
+                    rect,
+                    radius: rads,
+                    effects,
+                    tint: Color::from_rgba8(0, 0, 0, 0),
+                });
+            }
+        }
         if has_layer && let Some(ex) = ex_opt {
             outer_ink.open = true;
             let mut effects = ex.effects.clone().unwrap_or_default();
@@ -3651,36 +3684,6 @@ impl Ui {
                 None => None,
             };
             let stroke = self.resolve_border(&el.style, rect);
-            if let Some(blur_px) = ex_opt.and_then(|e| e.backdrop_blur)
-                && blur_px > 0.0
-                && rect.w > 0.0
-                && rect.h > 0.0
-            {
-                outer_ink.open = true;
-                ctx.cmds(is_overlay).push(PaintCmd::BackdropBlur {
-                    rect,
-                    radius: rads,
-                    blur_px,
-                    tint: Color::from_rgba8(0, 0, 0, 0),
-                });
-            }
-            if let Some(chain) = ex_opt.and_then(|e| e.backdrop_effects.as_ref())
-                && !chain.is_empty()
-                && rect.w > 0.0
-                && rect.h > 0.0
-            {
-                outer_ink.open = true;
-                let mut effects = chain.clone();
-                if self.stamp_effect_time(&mut effects) {
-                    has_live_shader = true;
-                }
-                ctx.cmds(is_overlay).push(PaintCmd::BackdropEffect {
-                    rect,
-                    radius: rads,
-                    effects,
-                    tint: Color::from_rgba8(0, 0, 0, 0),
-                });
-            }
             if let Some(b) = direct_blend {
                 ctx.cmds(is_overlay).push(PaintCmd::SetBlend(b));
             }

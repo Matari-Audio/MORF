@@ -400,3 +400,40 @@ fn custom_cpu_effect_and_backdrop_mirror() {
         "outside backdrop untouched: {outside:?}"
     );
 }
+
+#[test]
+fn element_with_opacity_and_backdrop_effect_blurs_parent_not_empty_layer() {
+    use morf::prelude::*;
+    let mut ui = Ui::new(Look::default());
+    let el = stack([
+        row([
+            block(60.0, 100.0).fill(Color::from_rgba8(240, 20, 20, 255)),
+            block(60.0, 100.0).fill(Color::from_rgba8(20, 20, 240, 255)),
+        ]),
+        block(80.0, 60.0)
+            .anchor_xy(Align::Center, Align::Center)
+            .fill(Color::from_rgba8(20, 20, 20, 120))
+            .backdrop_effect(Effect::Blur { radius: 10.0 })
+            .opacity(0.7),
+    ])
+    .w(120.0)
+    .h(100.0);
+    let frame = ui
+        .frame(el, Some(Size::new(120.0, 100.0)), Input::default(), 1.0)
+        .expect("frame");
+    let scene = frame.scene;
+    let bd_idx = scene
+        .commands
+        .iter()
+        .position(|c| matches!(c, PaintCmd::BackdropEffect { .. }))
+        .expect("BackdropEffect emitted");
+    let layer_idx = scene
+        .commands
+        .iter()
+        .position(|c| matches!(c, PaintCmd::PushLayer { .. }))
+        .expect("PushLayer emitted");
+    assert!(
+        bd_idx < layer_idx,
+        "BackdropEffect ({bd_idx}) must run before PushLayer ({layer_idx}) so it blurs the parent background"
+    );
+}
