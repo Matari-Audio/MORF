@@ -1,6 +1,6 @@
 //! Generic, zero-branding License & Account shell surfaces: compact header status pill,
-//! embeddable [`license_panel`] for Settings tabs, card-level [`license_card`] for
-//! [`crate::PluginShellOverlay`], and standalone [`license_modal`].
+//! embeddable [`license_panel`] for Settings tabs, and card-level [`license_card`]
+//! for [`crate::PluginShellOverlay`].
 
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, Len, block, col, row, spacer};
@@ -8,14 +8,14 @@ use morf_kit::{Face, Tokens, Tone, Type, activated, container, dot, ink_text, ru
 use morf_kit_controls::{Variant, button};
 use morf_kit_entry::{EntryOpts, EntryState, entry};
 
-use crate::shell_overlay::{ShellModal, modal_card, shell_overlay_frame};
+use crate::shell_overlay::modal_card;
 use crate::{consume_escape, escape_pressed, part};
 
 const KEY_ENTRY_ID: &str = "license.key";
 const DEVICES_SCROLL_ID: &str = "license.devices";
 
-/// Current activation state displayed by [`license_pill`], [`license_panel`], [`license_card`],
-/// and [`license_modal`].
+/// Current activation state displayed by [`license_pill`], [`license_panel`] and
+/// [`license_card`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LicenseStatusKind {
     Active { label: String },
@@ -89,7 +89,7 @@ pub struct LicenseLinkCta {
     pub url: String,
 }
 
-/// Pure view model driving [`license_panel`], [`license_card`], and [`license_modal`] with zero
+/// Pure view model driving [`license_panel`] and [`license_card`] with zero
 /// built-in branding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LicenseViewModel {
@@ -133,7 +133,7 @@ pub enum LicenseConfirm {
     DeactivateDevice(String),
 }
 
-/// Persistent UI state for [`license_panel`], [`license_card`], and [`license_modal`].
+/// Persistent UI state for [`license_panel`] and [`license_card`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LicenseState {
     pub key_buffer: String,
@@ -170,7 +170,7 @@ impl LicenseState {
     }
 }
 
-/// User intent emitted by [`license_panel`], [`license_card`], and [`license_modal`].
+/// User intent emitted by [`license_panel`] and [`license_card`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LicenseAction {
     ActivateKey(String),
@@ -184,7 +184,7 @@ pub enum LicenseAction {
     Retry,
 }
 
-/// Output of [`license_card`] and [`license_modal`] for the current frame.
+/// Output of [`license_card`] for the current frame.
 #[derive(Debug, Clone)]
 pub struct LicenseModalOutput {
     pub el: El,
@@ -347,8 +347,7 @@ fn resolve_device_confirm_inputs(
     }
 }
 
-/// Embeddable License & Account panel suitable for a `SettingsTab`, [`license_card`], or
-/// [`license_modal`].
+/// Embeddable License & Account panel suitable for a `SettingsTab` or [`license_card`].
 ///
 /// Uses `morf_kit_entry::entry` for license-key editing and `morf_kit_controls::button` for all
 /// actions, with two-step inline confirmation for device deactivation and zero built-in branding.
@@ -693,32 +692,5 @@ pub fn license_card(
         el: card,
         action,
         dismissed: dismissible && close_hit,
-    }
-}
-
-/// Full-overlay License modal wrapping [`license_card`] over a dimmed backdrop scrim.
-///
-/// When `dismissible == false`, renders as a blocking activation gate (no Close button, Escape
-/// and backdrop scrim clicks do not dismiss). When `dismissible == true`, Escape (unless consumed
-/// by an active key-entry edit), backdrop scrim clicks, and the Close button dismiss the modal.
-pub fn license_modal(
-    ui: &mut Ui,
-    t: &Tokens,
-    state: &mut LicenseState,
-    vm: &LicenseViewModel,
-    dismissible: bool,
-) -> LicenseModalOutput {
-    let card_out = license_card(ui, t, state, vm, dismissible);
-    let (overlay_el, overlay_dismissed) =
-        shell_overlay_frame(ui, t, ShellModal::License, dismissible, card_out.el, None);
-    let dismissed = dismissible && (card_out.dismissed || overlay_dismissed);
-    LicenseModalOutput {
-        el: if dismissed {
-            El::empty()
-        } else {
-            overlay_el.unwrap_or_else(El::empty)
-        },
-        action: card_out.action,
-        dismissed,
     }
 }

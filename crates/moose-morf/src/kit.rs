@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+pub use moose_core::prefs::user_config_dir;
+
 const COOLDOWN_MS: u64 = 1_000;
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_OPEN_MS: AtomicU64 = AtomicU64::new(0);

@@ -17,7 +17,7 @@ morf-kit-overlay = { path = "../morf-kit-overlay" }
 
 [features]
 default = []
-# Surfaces in windows of their own (`ShellWindows`).
+# Surfaces in windows of their own (`ShellWindows`), and colours kept for the user.
 moose = ["dep:moose-morf"]
 
 [lints]

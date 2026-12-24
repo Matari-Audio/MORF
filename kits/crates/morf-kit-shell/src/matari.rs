@@ -51,6 +51,17 @@ pub(crate) fn nameplate(t: &Tokens, name: &str) -> El {
     container::strip_nowrap(t, [text, logo(t, t.size.icon)])
 }
 
+/// The colours of `theme` in `plugin` as its user left them, in the user's own folder.
+#[cfg(feature = "moose")]
+#[must_use]
+pub fn colors(plugin: &str, theme: &str, shipped: morf_kit::ThemeSpec) -> crate::Colors {
+    let Some(dir) = moose_morf::kit::user_config_dir() else {
+        return crate::Colors::new(shipped);
+    };
+    let dir = dir.join("Matari Audio").join(plugin);
+    crate::Colors::at(dir.join(format!("colors-{theme}.txt")), shipped)
+}
+
 /// Where a link in [`about_with`] leads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {

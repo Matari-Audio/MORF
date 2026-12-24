@@ -1,6 +1,6 @@
 //! End-to-end `morf::Ui` composition and interaction tests for `morf-kit-shell`:
-//! `PluginShellOverlay`, `settings_panel`, `about_modal`, `diagnostics_panel`, `license_pill`,
-//! `license_panel`, and `license_modal` across `Tokens::{studio, graphite, obsidian}()`.
+//! `PluginShellOverlay`, `settings_panel`, `about_modal`, `diagnostics_panel`, `license_pill`
+//! and `license_panel` across `Tokens::{studio, graphite, obsidian}()`.
 
 use morf::prelude::{El, Input, Key, KeyPress, Mods, col, stack};
 use morf::{Ui, Vec2};
@@ -13,8 +13,7 @@ use morf_kit_shell::{
     LicenseConfirm, LicenseDeviceRow, LicenseLinkCta, LicenseState, LicenseStatusKind,
     LicenseViewModel, OVERLAY_SCRIM_ID, PluginShellOverlay, ReportTarget, SettingsLayout,
     SettingsSpec, SettingsState, SettingsTab, ShellModal, about_modal, diagnostics_panel,
-    license_card, license_modal, license_panel, license_pill, modal_card, settings_panel,
-    shell_overlay_frame,
+    license_card, license_panel, license_pill, modal_card, settings_panel, shell_overlay_frame,
 };
 
 fn press_key(b: &mut Bench, key: Key, build: &mut dyn FnMut(&mut Ui) -> El) {
@@ -929,7 +928,7 @@ fn shell_modal_license_composes_cleanly_through_plugin_shell_overlay() {
 }
 
 #[test]
-fn license_modal_blocking_gate_ignores_escape_and_scrim_while_dismissible_closes() {
+fn the_license_card_takes_a_key_and_escape_undoes_only_the_edit() {
     let tokens = Tokens::studio();
     let mut state = LicenseState::new();
     let vm = LicenseViewModel {
@@ -944,198 +943,33 @@ fn license_modal_blocking_gate_ignores_escape_and_scrim_while_dismissible_closes
         },
         ..LicenseViewModel::default()
     };
-    let mut dismissible = false;
-    let mut last_action = None;
-    let mut last_dismissed = false;
-
+    let (mut action, mut dismissed) = (None, false);
     let mut bench = Bench::new((860.0, 620.0));
-    let step = |ui: &mut Ui,
-                state: &mut LicenseState,
-                dismissible: bool,
-                last_action: &mut Option<LicenseAction>,
-                last_dismissed: &mut bool| {
-        let out = license_modal(ui, &tokens, state, &vm, dismissible);
-        *last_action = out.action;
-        *last_dismissed = out.dismissed;
-        out.el
+    let mut build = |ui: &mut Ui| {
+        let out = license_card(ui, &tokens, &mut state, &vm, true);
+        action = out.action.or(action.take());
+        dismissed |= out.dismissed;
+        col([out.el]).center().full()
     };
-
-    // Blocking gate (`dismissible == false`): Escape & scrim clicks do NOT dismiss.
-    bench.frame(Input::default(), &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    assert!(bench.rect("license.modal").w > 100.0);
-    press_key(&mut bench, Key::Escape, &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    assert!(!last_dismissed);
-    bench.click(Vec2::new(6.0, 6.0), &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    assert!(!last_dismissed);
-
-    // Activation still works inside the blocking gate.
-    let key_pos = centre(bench.rect("license.key"));
-    bench.click(key_pos, &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    bench.frame(
-        Input {
-            text: "KEY-9999".into(),
-            ..Input::default()
-        },
-        &mut |ui| {
-            step(
-                ui,
-                &mut state,
-                dismissible,
-                &mut last_action,
-                &mut last_dismissed,
-            )
-        },
-    );
-    let act_pos = centre(bench.rect("license.activate"));
-    bench.click(act_pos, &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    assert_eq!(
-        last_action,
-        Some(LicenseAction::ActivateKey("KEY-9999".into()))
-    );
-    assert!(!last_dismissed);
-
-    // Dismissible mode (`dismissible == true`): Escape inside focused entry blurs first.
-    dismissible = true;
-    bench.frame(Input::default(), &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    let key_pos = centre(bench.rect("license.key"));
-    bench.click(key_pos, &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    bench.frame(
-        Input {
-            text: "-EDIT".into(),
-            ..Input::default()
-        },
-        &mut |ui| {
-            step(
-                ui,
-                &mut state,
-                dismissible,
-                &mut last_action,
-                &mut last_dismissed,
-            )
-        },
-    );
-    press_key(&mut bench, Key::Escape, &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    assert!(!last_dismissed);
+    bench.frame(Input::default(), &mut build);
+    let key = centre(bench.rect("license.key"));
+    bench.click(key, &mut build);
+    let typed = |text: &str| Input {
+        text: text.into(),
+        ..Input::default()
+    };
+    bench.frame(typed("KEY-9999"), &mut build);
+    let activate = centre(bench.rect("license.activate"));
+    bench.click(activate, &mut build);
+    bench.click(key, &mut build);
+    bench.frame(typed("-EDIT"), &mut build);
+    press_key(&mut bench, Key::Escape, &mut build);
+    let close = centre(bench.rect("license.modal.close"));
+    bench.click(close, &mut build);
+    assert!(dismissed);
+    let typed = LicenseAction::ActivateKey("KEY-9999".into());
+    assert_eq!(action, Some(typed));
     assert_eq!(state.key_buffer, "KEY-9999");
-
-    // Next Escape dismisses the modal.
-    press_key(&mut bench, Key::Escape, &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    assert!(last_dismissed);
-
-    // Scrim click dismisses when dismissible.
-    bench.frame(Input::default(), &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    bench.click(Vec2::new(6.0, 6.0), &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    assert!(last_dismissed);
-
-    // Close button dismisses when dismissible.
-    bench.frame(Input::default(), &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    let close_pos = centre(bench.rect("license.modal.close"));
-    bench.click(close_pos, &mut |ui| {
-        step(
-            ui,
-            &mut state,
-            dismissible,
-            &mut last_action,
-            &mut last_dismissed,
-        )
-    });
-    assert!(last_dismissed);
 }
 
 #[test]
@@ -1268,7 +1102,7 @@ fn license_pill_and_all_shell_surfaces_render_cleanly_across_all_three_token_fam
         assert_eq!(last_diag_action, None);
 
         bench.frame(Input::default(), &mut |ui| {
-            license_modal(ui, tokens, &mut lic_st, &vm, true).el
+            license_card(ui, tokens, &mut lic_st, &vm, true).el
         });
         assert!(bench.rect("license.modal").w > 100.0);
     }

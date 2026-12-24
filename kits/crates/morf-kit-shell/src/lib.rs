@@ -5,6 +5,7 @@
 //! Account surfaces, and a fixed-capacity `[Layer; 8]` active-modal overlay coordinator.
 
 pub mod about;
+pub mod colors;
 pub mod diagnostics;
 pub mod layer;
 pub mod layer_core;
@@ -36,6 +37,7 @@ pub use about::{
     AboutBrand, AboutLink, AboutModal, AboutOutput, AboutSpec, AboutState, BuildInfo,
     ChangelogRelease, about_modal, format_version_info, parse_changelog,
 };
+pub use colors::Colors;
 pub use diagnostics::{
     ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsModal,
     DiagnosticsModalOutput, DiagnosticsOutput, DiagnosticsSpec, DiagnosticsState, ReportTarget,
@@ -48,7 +50,7 @@ pub use layer::{
 pub use license::{
     LicenseAction, LicenseCapabilities, LicenseConfirm, LicenseDeviceRow, LicenseLinkCta,
     LicenseModalOutput, LicenseState, LicenseStatusKind, LicenseViewModel, license_card,
-    license_modal, license_panel, license_pill,
+    license_panel, license_pill,
 };
 pub use morf_kit_overlay::DockPanel;
 pub use plugin_shell::{
@@ -72,6 +74,7 @@ pub mod prelude {
         AboutBrand, AboutLink, AboutModal, AboutOutput, AboutSpec, AboutState, BuildInfo,
         ChangelogRelease, about_modal, format_version_info, parse_changelog,
     };
+    pub use crate::colors::Colors;
     pub use crate::diagnostics::{
         ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsModal,
         DiagnosticsModalOutput, DiagnosticsOutput, DiagnosticsSpec, DiagnosticsState, ReportTarget,
@@ -84,7 +87,7 @@ pub mod prelude {
     pub use crate::license::{
         LicenseAction, LicenseCapabilities, LicenseConfirm, LicenseDeviceRow, LicenseLinkCta,
         LicenseModalOutput, LicenseState, LicenseStatusKind, LicenseViewModel, license_card,
-        license_modal, license_panel, license_pill,
+        license_panel, license_pill,
     };
     pub use crate::plugin_shell::{
         AbSlot, PluginShell, ShellAction, ShellBar, ShellBarOutput, plugin_shell, shell_bar,
