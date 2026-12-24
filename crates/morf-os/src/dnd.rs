@@ -260,17 +260,17 @@ pub fn parse_uri_list(bytes: &[u8]) -> Vec<String> {
 }
 
 fn is_local_file_host(host: &str) -> bool {
-    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(local) = std::fs::read_to_string("/proc/sys/kernel/hostname")
-            && host.eq_ignore_ascii_case(local.trim())
-        {
-            return true;
-        }
-    }
+    host.is_empty() || host.eq_ignore_ascii_case("localhost") || is_this_machine(host)
+}
+
+#[cfg(target_os = "linux")]
+fn is_this_machine(host: &str) -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .is_ok_and(|local| host.eq_ignore_ascii_case(local.trim()))
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn is_this_machine(_host: &str) -> bool {
     false
 }
 

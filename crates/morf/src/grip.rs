@@ -148,7 +148,7 @@ pub fn window_resize_grip_with_edges(ui: &mut Ui, bounds: HostBounds, edge_zones
 
     let can_x = bounds.can_resize_x();
     let can_y = bounds.can_resize_y();
-    let aspect_locked = bounds.effective_aspect_ratio().is_some();
+    let aspect_locked = bounds.aspect_ratio.is_some();
     let corner_cursor = match (can_x || aspect_locked, can_y || aspect_locked) {
         (true, false) => Cursor::EwResize,
         (false, true) => Cursor::NsResize,

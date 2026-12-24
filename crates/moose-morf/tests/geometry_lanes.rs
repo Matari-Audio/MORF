@@ -154,6 +154,7 @@ fn static_unkeyed_promotes_on_frame_3_and_keyed_promotes_immediately() {
 #[test]
 fn real_ui_geometry_lane_stays_inline_while_animating_and_promotes_when_static() {
     use morf::prelude::*;
+    use morf::raw::*;
 
     let mut ui = Ui::new(Look::StudioDark);
     let vp = Size::new(240.0, 160.0);

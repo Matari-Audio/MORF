@@ -6,6 +6,7 @@
 pub mod dsp;
 pub mod params;
 pub mod presets;
+mod text_input;
 pub mod ui;
 
 use std::sync::Arc;

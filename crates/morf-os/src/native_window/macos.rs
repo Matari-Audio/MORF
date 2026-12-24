@@ -790,8 +790,39 @@ pub(super) fn dock_outputs() -> Vec<String> {
     .unwrap_or_default()
 }
 
-struct AppKitEventQueue {
-    events: NativeInputQueue,
+/// Whether "Reduce motion" is on in the macOS settings.
+pub(crate) fn reduced_motion() -> bool {
+    let Some(class) = AnyClass::get(c"NSWorkspace") else {
+        return false;
+    };
+    // SAFETY: both are documented `NSWorkspace` methods without arguments.
+    unsafe {
+        let workspace: Option<Retained<AnyObject>> = msg_send![class, sharedWorkspace];
+        workspace.is_some_and(|w| {
+            let on: Bool = msg_send![&*w, accessibilityDisplayShouldReduceMotion];
+            on.as_bool()
+        })
+    }
+}
+
+/// Whether "Increase contrast" is on.
+pub(crate) fn high_contrast() -> bool {
+    let Some(class) = AnyClass::get(c"NSWorkspace") else {
+        return false;
+    };
+    // SAFETY: both are documented `NSWorkspace` methods without arguments.
+    unsafe {
+        let workspace: Option<Retained<AnyObject>> = msg_send![class, sharedWorkspace];
+        workspace.is_some_and(|w| {
+            let on: Bool = msg_send![&*w, accessibilityDisplayShouldIncreaseContrast];
+            on.as_bool()
+        })
+    }
+}
+
+pub(super) struct AppKitEventQueue {
+    access: super::macos_access::ViewAccess,
+    pub(super) events: NativeInputQueue,
     event_waker: Option<super::MainThreadWaker>,
     scale: f64,
     last_phys_size: (u32, u32),
@@ -820,7 +851,7 @@ fn view_key(view: &NSView) -> usize {
     std::ptr::from_ref(view) as usize
 }
 
-fn with_view<T>(view: &NSView, f: impl FnOnce(&mut AppKitEventQueue) -> T) -> Option<T> {
+pub(super) fn with_view<T>(view: &NSView, f: impl FnOnce(&mut AppKitEventQueue) -> T) -> Option<T> {
     let (out, waker) = VIEWS
         .try_with(|views| {
             let mut map = views.borrow_mut();
@@ -837,6 +868,64 @@ fn with_view<T>(view: &NSView, f: impl FnOnce(&mut AppKitEventQueue) -> T) -> Op
         w.wake();
     }
     Some(out)
+}
+
+/// The screen reader state of `view`, for as short as possible: AppKit calls back into it.
+pub(super) fn with_view_access<T>(
+    view: &NSView,
+    f: impl FnOnce(&mut super::macos_access::ViewAccess) -> T,
+) -> Option<T> {
+    with_view(view, |q| f(&mut q.access))
+}
+
+/// The live view that an accessibility element belongs to.
+pub(super) fn view_of_access_element(element: &AnyObject) -> Option<Retained<NSView>> {
+    // SAFETY: `accessibilityParent` is a weak property: the view, or nil after it is gone.
+    let parent: Option<Retained<AnyObject>> = unsafe { msg_send![element, accessibilityParent] };
+    parent?.downcast::<NSView>().ok()
+}
+
+/// A rect in physical pixels from the view's top-left corner, as AppKit screen coordinates.
+pub(super) fn screen_rect(view: &NSView, [x, y, w, h]: [f32; 4]) -> NSRect {
+    let scale = view_scale(view).max(f64::EPSILON);
+    let px = |v: f32| f64::from(v) / scale;
+    let local = NSRect::new(NSPoint::new(px(x), px(y)), NSSize::new(px(w), px(h)));
+    let in_window = view.convertRect_toView(local, None);
+    view.window()
+        .map_or(in_window, |win| win.convertRectToScreen(in_window))
+}
+
+extern "C-unwind" fn access_children_imp(view: *const NSView, _cmd: Sel) -> *mut AnyObject {
+    // SAFETY: AppKit invokes the method with a live `NSView` receiver.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return null_mut();
+    };
+    let children = super::macos_access::children(view);
+    wake_view(view);
+    Retained::autorelease_ptr(children).cast()
+}
+
+extern "C-unwind" fn access_hit_test_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    at: NSPoint,
+) -> *mut AnyObject {
+    // SAFETY: AppKit invokes the method with a live `NSView` receiver.
+    let hit = unsafe { view.as_ref() }.and_then(|v| super::macos_access::hit(v, at));
+    hit.map_or_else(|| view.cast_mut().cast(), Retained::autorelease_ptr)
+}
+
+extern "C-unwind" fn access_focused_imp(view: *const NSView, _cmd: Sel) -> *mut AnyObject {
+    // SAFETY: AppKit invokes the method with a live `NSView` receiver.
+    let focused = unsafe { view.as_ref() }.and_then(super::macos_access::focused);
+    focused.map_or_else(|| view.cast_mut().cast(), Retained::autorelease_ptr)
+}
+
+/// Asks for a frame without an input event.
+fn wake_view(view: &NSView) {
+    if let Some(waker) = with_view(view, |q| q.event_waker.clone()).flatten() {
+        waker.wake();
+    }
 }
 
 fn push_view_event(view: &NSView, ev: NativeEvent) {
@@ -1041,6 +1130,22 @@ extern "C-unwind" fn scroll_wheel_imp(view: *const NSView, _cmd: Sel, ev: *const
     let x = -ev.scrollingDeltaX() as f32 / unit;
     let y = ev.scrollingDeltaY() as f32 / unit;
     push_view_event(view, NativeEvent::Wheel(x, y, ns_mods(ev)));
+}
+
+/// A trackpad pinch zooms like Ctrl with the wheel, as Windows sends it by itself.
+extern "C-unwind" fn magnify_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    /// Wheel steps in a pinch that doubles the size.
+    const STEPS_PER_DOUBLING: f32 = 10.0;
+    // SAFETY: AppKit invokes `magnifyWithEvent:` with a live `NSView` receiver and `NSEvent`.
+    let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
+        return;
+    };
+    let mods = NativeMods {
+        ctrl: true,
+        ..ns_mods(ev)
+    };
+    let steps = ev.magnification() as f32 * STEPS_PER_DOUBLING;
+    push_view_event(view, NativeEvent::Wheel(0.0, steps, mods));
 }
 
 extern "C-unwind" fn resize_with_old_superview_size_imp(
@@ -1749,6 +1854,30 @@ unsafe extern "C" fn release_rgba_box(_: Ptr, data: *const c_void, size: usize) 
 
 /// Registers a per-dylib-unique `NSView` subclass via `objc2::runtime::ClassBuilder` so multiple
 /// plugin binaries loaded into one DAW host never collide on Objective-C class registration.
+/// Registers a class whose name is unique to this plugin image, or returns it when it exists. Two
+/// plugins in one host then never share a class. Also keeps the image loaded, because Objective-C
+/// cannot forget a class.
+pub(super) fn ensure_unique_class(
+    base: &str,
+    superclass: &'static AnyClass,
+    image_address: usize,
+    methods: impl FnOnce(&mut ClassBuilder),
+) -> Option<&'static AnyClass> {
+    pin_current_dylib_once();
+    let name = CString::new(macos_unique_objc_class_name(
+        base,
+        env!("CARGO_PKG_VERSION"),
+        image_address,
+    ))
+    .ok()?;
+    if let Some(existing) = AnyClass::get(&name) {
+        return Some(existing);
+    }
+    let mut builder = ClassBuilder::new(&name, superclass)?;
+    methods(&mut builder);
+    Some(builder.register())
+}
+
 fn ensure_view_class() -> Option<&'static AnyClass> {
     static VIEW_CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
     *VIEW_CLASS.get_or_init(|| {
@@ -1771,6 +1900,19 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
             builder.add_method(
                 sel!(acceptsFirstResponder),
                 yes_imp as extern "C-unwind" fn(*const NSView, Sel) -> Bool,
+            );
+            builder.add_method(
+                sel!(accessibilityChildren),
+                access_children_imp as extern "C-unwind" fn(*const NSView, Sel) -> *mut AnyObject,
+            );
+            builder.add_method(
+                sel!(accessibilityHitTest:),
+                access_hit_test_imp
+                    as extern "C-unwind" fn(*const NSView, Sel, NSPoint) -> *mut AnyObject,
+            );
+            builder.add_method(
+                sel!(accessibilityFocusedUIElement),
+                access_focused_imp as extern "C-unwind" fn(*const NSView, Sel) -> *mut AnyObject,
             );
             builder.add_method(
                 sel!(isFlipped),
@@ -1819,6 +1961,10 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
             builder.add_method(
                 sel!(scrollWheel:),
                 scroll_wheel_imp as extern "C-unwind" fn(*const NSView, Sel, *const NSEvent),
+            );
+            builder.add_method(
+                sel!(magnifyWithEvent:),
+                magnify_imp as extern "C-unwind" fn(*const NSView, Sel, *const NSEvent),
             );
             builder.add_method(
                 sel!(performKeyEquivalent:),
@@ -2013,32 +2159,24 @@ extern "C-unwind" fn no_panel_imp(_panel: *const NSPanel, _cmd: Sel) -> Bool {
 /// `canBecomeKeyWindow -> YES` and `canBecomeMainWindow -> NO` so docked panels accept keyboard
 /// input on click without stealing active-app or main-window status from the host DAW.
 fn ensure_dock_panel_class() -> Option<&'static AnyClass> {
-    static PANEL_CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
-    *PANEL_CLASS.get_or_init(|| {
-        pin_current_dylib_once();
-        let name = CString::new(macos_unique_objc_class_name(
-            "MorfDockPanel",
-            env!("CARGO_PKG_VERSION"),
-            yes_panel_imp as *const () as usize,
-        ))
-        .ok()?;
-        if let Some(existing) = AnyClass::get(&name) {
-            return Some(existing);
-        }
-        let mut builder = ClassBuilder::new(&name, NSPanel::class())?;
-        // SAFETY: `canBecomeKeyWindow` and `canBecomeMainWindow` take no extra arguments and return `BOOL`.
-        unsafe {
-            builder.add_method(
-                sel!(canBecomeKeyWindow),
-                yes_panel_imp as extern "C-unwind" fn(*const NSPanel, Sel) -> Bool,
-            );
-            builder.add_method(
-                sel!(canBecomeMainWindow),
-                no_panel_imp as extern "C-unwind" fn(*const NSPanel, Sel) -> Bool,
-            );
-        }
-        Some(builder.register())
-    })
+    ensure_unique_class(
+        "MorfDockPanel",
+        NSPanel::class(),
+        yes_panel_imp as *const () as usize,
+        |builder| {
+            // SAFETY: `canBecomeKeyWindow` and `canBecomeMainWindow` take no extra arguments and return `BOOL`.
+            unsafe {
+                builder.add_method(
+                    sel!(canBecomeKeyWindow),
+                    yes_panel_imp as extern "C-unwind" fn(*const NSPanel, Sel) -> Bool,
+                );
+                builder.add_method(
+                    sel!(canBecomeMainWindow),
+                    no_panel_imp as extern "C-unwind" fn(*const NSPanel, Sel) -> Bool,
+                );
+            }
+        },
+    )
 }
 
 fn alloc_dock_panel(
@@ -2186,6 +2324,7 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
         views.insert(
             view_key(view),
             AppKitEventQueue {
+                access: super::macos_access::ViewAccess::default(),
                 events: NativeInputQueue::new(),
                 event_waker: None,
                 scale,
@@ -2893,6 +3032,14 @@ impl AppKitWindow {
             return;
         }
         with_view(&self.view, |q| q.events.drain_into(out));
+    }
+
+    pub(super) fn access_requested(&self) -> bool {
+        with_view_access(&self.view, |a| a.requested).unwrap_or(false)
+    }
+
+    pub(super) fn set_access_nodes(&mut self, nodes: Vec<crate::AccessNode>) {
+        super::macos_access::set_nodes(&self.view, nodes);
     }
 
     pub(super) fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {

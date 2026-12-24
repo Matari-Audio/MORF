@@ -2,6 +2,7 @@
 //! frame animating and gets the frame clock; one that does not stays idle with time 0.
 
 use morf::prelude::*;
+use morf::raw::*;
 use morf::{Look, ShaderDesc, ShaderFill, ShaderInput, ShaderParams};
 
 fn red(_: &ShaderInput<'_>, p: &[f32]) -> [f32; 4] {

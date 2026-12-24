@@ -2,7 +2,8 @@
 //! Designed for DSP controls where generic UI icon fonts lose precision or legibility.
 
 use morf::geometry::Point;
-use morf::prelude::{CanvasKey, Draw, El, Join, Path, canvas_keyed};
+use morf::prelude::El;
+use morf::raw::{CanvasKey, Draw, Join, Path, canvas_keyed};
 use morf_kit::paint::{solid, stroke};
 use morf_kit::{Tokens, Tone};
 

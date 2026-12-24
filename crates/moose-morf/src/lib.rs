@@ -1,5 +1,4 @@
-#![cfg_attr(not(windows), forbid(unsafe_code))]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 //! `moose-morf`: moose (VST3, CLAP, AU, AAX) plugin editors on MORF 2. [`PluginEditor`] is the
 //! whole moose `Editor`, [`Params`] binds controls to moose params, [`kit`] holds the shared
 //! widgets, [`testing`] the headless harness, and [`MorfEditor`] the window, renderer and GPU path.

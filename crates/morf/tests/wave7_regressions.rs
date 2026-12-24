@@ -1,6 +1,7 @@
 //! Wave-7 regression tests for `crates/morf`.
 
 use morf::prelude::*;
+use morf::raw::*;
 
 fn click_at(pos: Vec2) -> (Input, Input) {
     let down = Input::from(PointerInput {

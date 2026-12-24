@@ -16,10 +16,8 @@ use std::collections::HashMap;
 
 use morf::Ui;
 use morf::geometry::{Point, Rect as GeomRect};
-use morf::prelude::{
-    A11y, Align, CanvasKey, Cap, Color, Cursor, Draw, El, Id, Key, Len, Path, StrokeStyle, block,
-    canvas_keyed, col, row, spacer,
-};
+use morf::prelude::{A11y, Align, Color, Cursor, El, Id, Key, Len, block, col, row, spacer};
+use morf::raw::{CanvasKey, Cap, Draw, Path, StrokeStyle, canvas_keyed};
 use morf_kit::paint::{solid, stroke};
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{Face, Response, Tokens, Tone, Type, activated, ink_text, part_id, rule};

@@ -614,6 +614,11 @@ impl Ancestry {
     pub fn link(&mut self, child: impl Into<Id>, parent: impl Into<Id>) {
         self.parent.insert(child.into(), parent.into());
     }
+    /// The nearest named element around `child`.
+    #[must_use]
+    pub fn parent(&self, child: Id) -> Option<Id> {
+        self.parent.get(&child).copied()
+    }
     /// Whether `key` is `group` or nested under it. Bounded walk: a cycle from duplicated ids ends it.
     #[must_use]
     pub fn within(&self, key: Option<Id>, group: impl Into<Id>) -> bool {

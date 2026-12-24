@@ -111,7 +111,7 @@ pub fn draw_font(face: &Arc<morf_font::FontFace>) -> morf_geometry::DrawFont {
     let mut x_min = face.x_min;
     let mut x_max = face.x_max;
     if face.units_per_em > 0 {
-        for sub in face.fallbacks() {
+        for sub in face.faces().skip(1) {
             if sub.units_per_em == 0 {
                 continue;
             }
@@ -120,6 +120,9 @@ pub fn draw_font(face: &Arc<morf_font::FontFace>) -> morf_geometry::DrawFont {
             ink_ascent = ink_ascent.max(clamp_i16((f32::from(sub.ink_ascent()) * ratio).ceil()));
             ink_descent =
                 ink_descent.min(clamp_i16((f32::from(sub.ink_descent()) * ratio).floor()));
+            if sub.is_system() {
+                continue;
+            }
             x_min = x_min.min(clamp_i16((f32::from(sub.x_min) * ratio).floor()));
             x_max = x_max.max(clamp_i16((f32::from(sub.x_max) * ratio).ceil()));
         }
@@ -429,15 +432,18 @@ pub(crate) fn measure_text_with_face(
 
 pub use morf_interact::Id;
 
+pub use morf_core::A11yRole;
+
+/// How a screen reader announces an element: its name, what it is and its value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct A11y {
     pub name: String,
-    pub role: String,
+    pub role: A11yRole,
     pub value: Option<String>,
 }
 impl A11y {
     #[inline]
-    pub fn new(name: impl Into<String>, role: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<String>, role: impl Into<A11yRole>) -> Self {
         Self {
             name: name.into(),
             role: role.into(),
@@ -445,6 +451,7 @@ impl A11y {
         }
     }
     #[inline]
+    #[must_use]
     pub fn value(mut self, value: impl Into<String>) -> Self {
         self.value = Some(value.into());
         self
@@ -2019,7 +2026,7 @@ impl_key_field!(
     PlaneRole => |v, k| Some(k.u64(*v as u64)),
     AccentScope => |v, k| Some(k.u64(*v as u64 + 1)),
     String => |v, k| Some(k.str(v)),
-    Box<A11y> => |v, k| v.value.hash_key(k.str(&v.name).str(&v.role)),
+    Box<A11y> => |v, k| v.value.hash_key(k.str(&v.name).str(v.role.as_str())),
 );
 impl<T: KeyField> KeyField for Option<T> {
     #[inline]
@@ -2372,35 +2379,6 @@ pub const fn cq(v: f32) -> Len {
 #[inline]
 pub const fn clamp_len(min: f32, pct: f32, max: f32) -> Len {
     Len::Clamp { min, pct, max }
-}
-
-pub mod presets {
-    use super::{Color, El, IntoEl, M, Role, S, Style, Xs, caption, col, row};
-
-    #[inline]
-    pub fn panel() -> Style {
-        Style::new().fill(Role::Surface).radius(16.0)
-    }
-    #[inline]
-    pub fn card() -> Style {
-        Style::new().fill(Role::Raised).radius(12.0)
-    }
-    #[inline]
-    pub fn glass() -> Style {
-        Style::new()
-            .fill(Color::from_rgba8(24, 28, 36, 175))
-            .backdrop_blur(14.0)
-            .stroke(Color::from_rgba8(255, 255, 255, 36), 1.0)
-            .radius(14.0)
-    }
-    #[inline]
-    pub fn chip(s: &str) -> El {
-        row([caption(s)]).pad((S, Xs)).pill().fill(Role::Field)
-    }
-    #[inline]
-    pub fn tile(el: impl IntoEl) -> El {
-        col([el.into_el()]).pad(M).preset(card())
-    }
 }
 
 #[macro_export]

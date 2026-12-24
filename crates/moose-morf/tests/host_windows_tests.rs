@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use moose_core::editor::{Editor, RawWindowHandle, for_test_params};
 use moose_params::DynamicParams;
-use morf::prelude::{Cursor, Size, col, row, spacer, text};
+use morf::prelude::{Cursor, col, row, spacer, text};
 use morf::{Ui, host::View};
 use moose_morf::plugin::{PluginEditor, PluginWindowManager};
 use moose_morf::{MorfEditor, NativeCursor, NativeEvent, NativeMods, ParentWindow};
@@ -26,7 +26,7 @@ struct ZoomButtonView {
     clicks: usize,
 }
 impl View for ZoomButtonView {
-    fn zoom(&self, window: Size) -> f64 { (f64::from(window.w) / 400.0).clamp(0.5, 4.0) }
+    fn user_scale_override(&self) -> Option<f32> { Some(2.0) }
     fn build(&mut self, ui: &mut Ui) -> morf::El {
         if ui.clicked("target") { self.clicks += 1; }
         let b = row([text("HIT")]).focusable().id("target");

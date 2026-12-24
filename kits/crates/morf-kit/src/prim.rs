@@ -2,10 +2,8 @@
 //! icons centred on their ink, vector art in token tones, lamps, panels and placement.
 
 use morf::geometry::{Point, Rect};
-use morf::prelude::{
-    A11y, Align, CanvasKey, Color, Draw, El, Id, IntoEl, Len, Path, block, canvas_keyed, col,
-    spacer, stack, text,
-};
+use morf::prelude::{A11y, Align, Color, El, Id, IntoEl, Len, block, col, spacer, stack, text};
+use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 
 use crate::paint::{fill_at, linear_stops, outline, solid, stroke};
 use crate::tokens::{ControlStyle, Face, Ink, Tokens, Tone, Type};

@@ -16,6 +16,7 @@ use moose_morf::{
 };
 use morf::gpu::linear_to_srgb;
 use morf::prelude::*;
+use morf::raw::*;
 use morf_hal_native::{FrameDamage, Split};
 
 /// Synthesizes a minimal valid TrueType font with `units_per_em = 1000` and realistic proportional

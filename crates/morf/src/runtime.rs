@@ -11,7 +11,7 @@ use morf_geometry::vector::{Draw, Paint};
 use morf_theme::{AccentScope, Color, ColorTokens, Look, Plane, PlaneContext, PlaneRole, Theme};
 
 use crate::dsl::{
-    CanvasContent, CanvasKey, Cursor, El, ElKind, FastMap, Fill, Font, Id, IntoEl, Len, Radius,
+    A11y, A11yRole, CanvasContent, CanvasKey, Cursor, El, ElKind, FastMap, Fill, Font, Id, IntoEl, Len, Radius,
     Role, SpacingToken, TextAlign, block, body, col, f32_bits, measure_text_with_face, stack,
 };
 use crate::geometry_lane::{LaneBinding, LaneId, LaneStore, LaneValue};
@@ -147,6 +147,18 @@ struct ActiveScrollbar {
     max_scroll: f32,
 }
 
+/// One control as a screen reader sees it. See [`Ui::access_nodes`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AccessNode<'a> {
+    pub id: Id,
+    /// Index of the enclosing control in the same list.
+    pub parent: Option<usize>,
+    pub rect: Rect,
+    pub a11y: &'a A11y,
+    pub focusable: bool,
+    pub disabled: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HitEntry {
     id: Id,
@@ -158,6 +170,8 @@ pub(crate) struct HitEntry {
     in_overlay: bool,
     scrollbar: Option<ScrollbarHit>,
     capture_buttons: Option<Buttons>,
+    /// Focusable, or has its own cursor or button mask: keeps the pointer from its parents.
+    takes_input: bool,
 }
 
 #[inline]
@@ -205,7 +219,13 @@ pub struct Ui {
     pointer_pos_read: std::cell::Cell<bool>,
     clock_s: f64,
     last_dt: f32,
+    /// Ids whose pointer state the view has asked for. A press on any other id goes to the
+    /// nearest listening parent.
+    listening: std::cell::RefCell<std::collections::HashSet<Id, crate::dsl::FastBuildHasher>>,
     hovered: Option<Id>,
+    /// The exact element under the pointer. Drops start here and walk up, so a target that is
+    /// first asked about on the drop frame still gets it.
+    pointed: Option<Id>,
     active: Option<Id>,
     active_button: Option<Button>,
     default_capture_buttons: Buttons,
@@ -266,9 +286,14 @@ pub struct Ui {
     tooltip_ctrl: TooltipController,
     active_tooltip: Option<(String, Vec2)>,
     motion: MotionPolicy,
+    system_reduced_motion: bool,
+    system_high_contrast: bool,
     tip_policy: TipPolicy,
     animating_requested: bool,
     accessibility: bool,
+    /// What each named element last said it is. Retained subtrees keep their entry; only ids in
+    /// the current frame are read.
+    access: FastMap<Id, A11y>,
     last_scene: ResolvedScene,
     keyed: KeyedCanvases,
     sized: SizedCanvases,
@@ -740,6 +765,7 @@ impl Ui {
             clock_s: 0.0,
             last_dt: 0.0,
             hovered: None,
+            pointed: None,
             active: None,
             active_button: None,
             default_capture_buttons: Buttons::PRIMARY,
@@ -768,6 +794,7 @@ impl Ui {
             rects: FastMap::default(),
             surface_flags: FastMap::default(),
             disabled_ids: Vec::new(),
+            listening: std::cell::RefCell::default(),
             hit_entries: Vec::new(),
             overlay_rects: Vec::new(),
             scratch_overlay_cmds: Vec::new(),
@@ -794,9 +821,12 @@ impl Ui {
             tooltip_ctrl: TooltipController::new(),
             active_tooltip: None,
             motion: MotionPolicy::Full,
+            system_reduced_motion: false,
+            system_high_contrast: false,
             tip_policy: TipPolicy::Default,
             animating_requested: false,
             accessibility: false,
+            access: FastMap::default(),
             last_scene: ResolvedScene::default(),
             keyed: KeyedCanvases::default(),
             sized: SizedCanvases::default(),
@@ -836,10 +866,34 @@ impl Ui {
     /// Repaints with `colors` (from [`morf_theme::derive`]). Cheap to call every frame: only a change
     /// drops retained drawings.
     pub fn set_color_tokens(&mut self, colors: &ColorTokens) {
-        if self.colors != *colors {
-            self.colors = *colors;
+        let colors = if self.system_high_contrast {
+            colors.high_contrast()
+        } else {
+            *colors
+        };
+        if self.colors != colors {
+            self.colors = colors;
             self.theme_gen += 1;
         }
+    }
+    /// The system asks for more contrast. Secondary text then reads as strongly as the main text,
+    /// and every plane and faint line gets a solid edge. Set it before the first frame.
+    pub fn set_system_high_contrast(&mut self) {
+        if !self.system_high_contrast {
+            self.system_high_contrast = true;
+            self.colors = self.colors.high_contrast();
+            self.theme_gen += 1;
+        }
+    }
+    /// The edge that high contrast gives `el` when it has none of its own. The page is the window
+    /// itself, so it needs none.
+    fn high_contrast_edge(&self, el: &El) -> Option<morf_geometry::Border> {
+        (self.system_high_contrast && !matches!(el.plane, PlaneRole::Inherit | PlaneRole::Page))
+            .then(|| morf_geometry::Border {
+                paint: Paint::Solid(self.colors.edge.to_linear_rgba().to_array()),
+                width: 1.0,
+                align: morf_geometry::BorderAlign::default(),
+            })
     }
     /// Read-only view of the current centralized [`crate::ViewportState`] (DPI, resize policy, zoom, layout canvas).
     #[inline]
@@ -900,6 +954,47 @@ impl Ui {
             self.colors.accent(AccentScope::Primary).fill,
         )
     }
+    /// The topmost entry under `p` that overlays, disabled state and naming let through.
+    fn hit_at(&self, p: Vec2) -> Option<&HitEntry> {
+        let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
+        self.hit_entries.iter().rev().find(|e| {
+            !e.disabled
+                && (e.id.is_named() || e.scrollbar.is_some())
+                && (e.in_overlay || !over_overlay)
+                && e.contains(p)
+        })
+    }
+    /// The entry that gets the pointer when `hit` is on top: `hit` itself, or its nearest
+    /// listening parent. A name alone never takes a press from the control around it.
+    fn receiver<'a>(&'a self, hit: &'a HitEntry) -> &'a HitEntry {
+        let listening = self.listening.borrow();
+        if hit.takes_input || hit.scrollbar.is_some() || listening.contains(&hit.id) {
+            return hit;
+        }
+        let mut at = hit.id;
+        // Duplicate ids can make the parent links a cycle; no real tree is this deep.
+        for _ in 0..64 {
+            let Some(parent) = self.ancestry.parent(at) else {
+                break;
+            };
+            if let Some(e) = self.hit_entries.iter().rev().find(|e| e.id == parent)
+                && (e.takes_input || listening.contains(&parent))
+            {
+                return e;
+            }
+            at = parent;
+        }
+        hit
+    }
+    /// Marks `id` as one that wants the pointer. Every question about its hover, press or drag
+    /// does this already; call it when the view compares [`Ui::hovered_id`] or [`Ui::active_id`]
+    /// itself.
+    #[inline]
+    pub fn listen(&self, id: impl Into<Id>) -> Id {
+        let id = id.into();
+        self.listening.borrow_mut().insert(id);
+        id
+    }
     #[inline]
     pub(crate) fn resize_grip_hover_would_change(&self, pos: Option<Vec2>) -> bool {
         if !self.grip_ever_built {
@@ -907,19 +1002,8 @@ impl Ui {
         }
         let prev_grip = self.hovered.is_some_and(crate::grip::is_grip_id);
         let next_grip = pos
-            .and_then(|p| {
-                let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
-                self.hit_entries
-                    .iter()
-                    .rev()
-                    .find(|e| {
-                        !e.disabled
-                            && e.id.is_named()
-                            && (e.in_overlay || !over_overlay)
-                            && e.contains(p)
-                    })
-                    .map(|e| e.id)
-            })
+            .and_then(|p| self.hit_at(p))
+            .map(|e| self.receiver(e).id)
             .is_some_and(crate::grip::is_grip_id);
         prev_grip != next_grip
     }
@@ -1049,19 +1133,8 @@ impl Ui {
         let next = if let Some(s) = self.active_scrollbar {
             Some((s.scroll_id, s.axis))
         } else {
-            pos.and_then(|p| {
-                let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
-                self.hit_entries
-                    .iter()
-                    .rev()
-                    .find(|e| {
-                        !e.disabled
-                            && (e.id.is_named() || e.scrollbar.is_some())
-                            && (e.in_overlay || !over_overlay)
-                            && e.contains(p)
-                    })
+            pos.and_then(|p| self.hit_at(p))
                     .and_then(|e| e.scrollbar.map(|sb| (sb.scroll_id, sb.axis)))
-            })
         };
         next != self.hovered_scrollbar
     }
@@ -1070,21 +1143,13 @@ impl Ui {
         if self.active_tooltip.is_some() || self.tooltip_ctrl.is_pending() {
             return true;
         }
-        let top_hit = pos.and_then(|p| {
-            let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
-            self.hit_entries.iter().rev().find(|e| {
-                !e.disabled
-                    && (e.id.is_named() || e.scrollbar.is_some())
-                    && (e.in_overlay || !over_overlay)
-                    && e.contains(p)
-            })
-        });
+        let top_hit = pos.and_then(|p| self.hit_at(p));
         let (now_sb, now_id) = if let Some(s) = self.active_scrollbar {
             (Some((s.scroll_id, s.axis)), None)
         } else if let Some(sb) = top_hit.and_then(|e| e.scrollbar) {
             (Some((sb.scroll_id, sb.axis)), None)
         } else {
-            (None, top_hit.map(|e| e.id))
+            (None, top_hit.map(|e| self.receiver(e).id))
         };
         if now_sb != self.hovered_scrollbar || now_id != self.hovered {
             return true;
@@ -1110,7 +1175,7 @@ impl Ui {
                     .iter()
                     .rev()
                     .find(|e| !e.disabled && (e.in_overlay || !over_overlay) && e.contains(p))
-                    .map(|e| e.cursor)
+                    .map(|e| self.receiver(e).cursor)
             })
             .unwrap_or(Cursor::Default)
         };
@@ -1121,18 +1186,12 @@ impl Ui {
         let Some(p) = self.last_pointer else {
             return false;
         };
-        let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
-        let top = self.hit_entries.iter().rev().find(|e| {
-            !e.disabled
-                && (e.id.is_named() || e.scrollbar.is_some())
-                && (e.in_overlay || !over_overlay)
-                && e.contains(p)
-        });
+        let top = self.hit_at(p);
         let now_sb = top.and_then(|e| e.scrollbar.map(|sb| (sb.scroll_id, sb.axis)));
         let now_id = if now_sb.is_some() {
             None
         } else {
-            top.map(|e| e.id)
+            top.map(|e| self.receiver(e).id)
         };
         now_id != self.hovered || now_sb != self.hovered_scrollbar
     }
@@ -1226,7 +1285,44 @@ impl Ui {
     /// values every frame. Off, they may skip text only assistive tech reads.
     #[inline]
     pub fn set_accessibility(&mut self, on: bool) {
-        self.accessibility = on;
+        if self.accessibility != on {
+            self.accessibility = on;
+            self.access.clear();
+            // Retained elements were emitted without their names.
+            self.theme_gen += 1;
+        }
+    }
+    /// The named controls of the last frame, parents before children, for a screen reader.
+    #[must_use]
+    pub fn access_nodes(&self) -> Vec<AccessNode<'_>> {
+        let mut nodes: Vec<AccessNode<'_>> = Vec::with_capacity(self.access.len());
+        let mut at: FastMap<Id, usize> = FastMap::default();
+        for &(id, _) in &self.slots.prev_emit.rects {
+            let (Some(a11y), Some(&rect)) = (self.access.get(&id), self.rects.get(&id)) else {
+                continue;
+            };
+            if at.contains_key(&id) {
+                continue;
+            }
+            let mut parent = self.ancestry.parent(id);
+            let mut hops = 0;
+            while let Some(p) = parent
+                && !at.contains_key(&p)
+                && hops < 64
+            {
+                (parent, hops) = (self.ancestry.parent(p), hops + 1);
+            }
+            at.insert(id, nodes.len());
+            nodes.push(AccessNode {
+                id,
+                parent: parent.and_then(|p| at.get(&p).copied()),
+                rect,
+                a11y,
+                focusable: self.focus_order.contains(&id),
+                disabled: self.disabled_ids.contains(&id),
+            });
+        }
+        nodes
     }
     #[inline]
     #[must_use]
@@ -1235,7 +1331,16 @@ impl Ui {
     }
     #[inline]
     pub fn set_motion_policy(&mut self, policy: MotionPolicy) {
-        self.motion = policy;
+        self.motion = if self.system_reduced_motion && policy == MotionPolicy::Full {
+            MotionPolicy::Reduced
+        } else {
+            policy
+        };
+    }
+    /// The system asks for less motion. [`MotionPolicy::Full`] then means [`MotionPolicy::Reduced`].
+    pub fn set_system_reduced_motion(&mut self, on: bool) {
+        self.system_reduced_motion = on;
+        self.set_motion_policy(self.motion);
     }
     #[inline]
     pub fn is_animating(&self) -> bool {
@@ -1421,18 +1526,18 @@ impl Ui {
     #[inline]
     pub fn drag_delta_px(&self, id: impl Into<Id>) -> Vec2 {
         self.drag_deltas_px
-            .get(&id.into())
+            .get(&self.listen(id))
             .copied()
             .unwrap_or(Vec2::ZERO)
     }
     /// Whether this frame's primary press on `id` was the second of a double click.
     #[inline]
     pub fn double_click(&self, id: impl Into<Id>) -> bool {
-        self.double_clicked_ids.contains(&id.into())
+        self.double_clicked_ids.contains(&self.listen(id))
     }
     #[inline]
     pub fn triple_clicked(&self, id: impl Into<Id>) -> bool {
-        self.triple_clicked_ids.contains(&id.into())
+        self.triple_clicked_ids.contains(&self.listen(id))
     }
     /// Maximum interval (seconds) between consecutive primary presses to register a
     /// [`Ui::double_click`] or [`Ui::triple_clicked`].
@@ -1737,7 +1842,7 @@ impl Ui {
 
     #[inline]
     pub fn wheel_over(&self, id: impl Into<Id>) -> Vec2 {
-        let id = id.into();
+        let id = self.listen(id);
         let Some(p) = self.last_pointer else {
             return Vec2::ZERO;
         };
@@ -1758,7 +1863,7 @@ impl Ui {
     #[inline]
     #[must_use]
     pub fn hovered_within(&self, id: impl Into<Id>) -> bool {
-        let id = id.into();
+        let id = self.listen(id);
         self.ancestry.within(self.hovered, id)
             || self
                 .hovered_scrollbar
@@ -1787,7 +1892,7 @@ impl Ui {
     /// Clicked (pressed and released over `id` without dragging) by one particular button.
     #[inline]
     pub fn clicked_with(&self, id: impl Into<Id>, button: Button) -> bool {
-        let id = id.into();
+        let id = self.listen(id);
         self.clicked_ids.contains(&(id, button))
     }
     /// A button went down this frame outside every one of `ids` and not on anything nested under them: what closes a popup.
@@ -1812,6 +1917,7 @@ impl Ui {
     /// Attach `payload` to the press `id` holds; the drop target gets it. A later call replaces it. A ghost is the caller's: an overlay at the pointer.
     #[inline]
     pub fn start_drag(&mut self, id: impl Into<Id>, payload: impl Any + Send) {
+        let id = self.listen(id);
         self.gesture.carry(id, Box::new(payload));
     }
     /// The payload in flight while the press is held, if it is a `T`: for targets that light up only for what they accept.
@@ -1822,7 +1928,7 @@ impl Ui {
     /// Take the payload released this frame over `id` or anything nested under it. Exactly once; ask inner targets first.
     #[inline]
     pub fn dropped_on<T: Any>(&mut self, id: impl Into<Id>) -> Option<T> {
-        let id = id.into();
+        let id = self.listen(id);
         let a = &self.ancestry;
         self.gesture.take_drop(|t| a.within(Some(t), id))
     }
@@ -1834,13 +1940,15 @@ impl Ui {
     /// The OS file drag over `id` or anything nested under it: hovering, or `dropped` on the frame the files are let go.
     #[inline]
     pub fn files_over(&self, id: impl Into<Id>) -> Option<&FileDrag> {
+        let id = self.listen(id);
         self.files
             .as_ref()
-            .filter(|_| self.ancestry.within(self.hovered, id))
+            .filter(|_| self.ancestry.within(self.pointed, id))
     }
     /// Take the OS file paths dropped this frame over `id` or anything nested under it. Exactly once; ask inner targets first.
     pub fn dropped_files(&mut self, id: impl Into<Id>) -> Option<Vec<std::path::PathBuf>> {
-        if self.files.as_ref().is_some_and(|f| f.dropped) && self.ancestry.within(self.hovered, id)
+        let id = self.listen(id);
+        if self.files.as_ref().is_some_and(|f| f.dropped) && self.ancestry.within(self.pointed, id)
         {
             self.files.take().map(|f| f.paths)
         } else {
@@ -1850,41 +1958,49 @@ impl Ui {
     /// Whether `id` holds the pointer and has moved it past [`DRAG_THRESHOLD`].
     #[inline]
     pub fn dragged(&self, id: impl Into<Id>) -> bool {
+        let id = self.listen(id);
         self.gesture.dragged(id)
     }
     /// Whether `id` holds pointer capture initiated by `button` and has moved past [`DRAG_THRESHOLD`].
     #[inline]
     pub fn dragged_with(&self, id: impl Into<Id>, button: Button) -> bool {
+        let id = self.listen(id);
         self.gesture.dragged_with(id, button)
     }
     /// The pointer button that initiated `id`'s active or just-released gesture; readable on the release frame.
     #[inline]
     pub fn drag_button(&self, id: impl Into<Id>) -> Option<Button> {
+        let id = self.listen(id);
         self.gesture.button_of(id)
     }
     /// The keyboard modifiers held when `id`'s active or just-released gesture began; readable on the release frame.
     #[inline]
     pub fn press_mods(&self, id: impl Into<Id>) -> Option<Mods> {
+        let id = self.listen(id);
         self.gesture.press_mods(id)
     }
     /// Travel since `id`'s press, `fine` applied only to the stretches moved under Shift; readable on the release frame.
     #[inline]
     pub fn drag_travel(&self, id: impl Into<Id>, fine: f32) -> Vec2 {
+        let id = self.listen(id);
         self.gesture.travel_of(id, fine)
     }
     /// The axis `id`'s drag has travelled furthest along; `None` until it moves past the threshold.
     #[inline]
     pub fn drag_axis(&self, id: impl Into<Id>) -> Option<Axis> {
+        let id = self.listen(id);
         self.gesture.axis(id)
     }
     /// Whether the pointer is over group `id` or anything nested under it (from the last paint).
     #[inline]
     pub fn group_hovered(&self, id: impl Into<Id>) -> bool {
+        let id = self.listen(id);
         self.ancestry.within(self.hovered, id)
     }
     /// Whether group `id` or a descendant owns the active pointer capture.
     #[inline]
     pub fn group_held(&self, id: impl Into<Id>) -> bool {
+        let id = self.listen(id);
         self.ancestry.within(self.active, id)
     }
     /// Whether group `id` contains the focused element.
@@ -1904,7 +2020,7 @@ impl Ui {
     }
     #[inline]
     pub fn hovered(&self, id: impl Into<Id>) -> bool {
-        self.hovered == Some(id.into())
+        self.hovered == Some(self.listen(id))
     }
     /// The currently hovered surface id, if any (O(1)).
     #[inline]
@@ -1913,7 +2029,7 @@ impl Ui {
     }
     #[inline]
     pub fn active(&self, id: impl Into<Id>) -> bool {
-        self.active == Some(id.into())
+        self.active == Some(self.listen(id))
     }
     /// The currently captured surface id, if any (O(1)).
     #[inline]
@@ -1930,7 +2046,7 @@ impl Ui {
     /// Whether `id` holds active pointer capture initiated by `button`.
     #[inline]
     pub fn active_with(&self, id: impl Into<Id>, button: Button) -> bool {
-        self.active == Some(id.into()) && self.active_button == Some(button)
+        self.active == Some(self.listen(id)) && self.active_button == Some(button)
     }
     /// Fallback pointer capture buttons for elements without an explicit [`El::capture_buttons`] mask.
     ///
@@ -2112,7 +2228,6 @@ impl Ui {
             && viewport.w > 0.0
             && viewport.h > 0.0
         {
-            self.viewport_state.base_size = (viewport.w, viewport.h);
             self.viewport_state.host_logical = (viewport.w, viewport.h);
         }
         self.edits.clear();
@@ -2150,16 +2265,11 @@ impl Ui {
         }
 
         let pos = input.pointer.pos;
-        let top_hit = pos.and_then(|p| {
-            let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
-            self.hit_entries.iter().rev().find(|e| {
-                !e.disabled
-                    && (e.id.is_named() || e.scrollbar.is_some())
-                    && (e.in_overlay || !over_overlay)
-                    && e.contains(p)
-            })
-        });
+        let top_hit = pos.and_then(|p| self.hit_at(p));
         let top_scrollbar = top_hit.and_then(|e| e.scrollbar);
+        let pointed = top_hit.filter(|_| top_scrollbar.is_none()).map(|e| e.id);
+        let raw_tip = top_hit.and_then(|e| Some((e.id, e.tip.clone()?)));
+        let top_hit = top_hit.map(|e| self.receiver(e));
         let top_named = if top_scrollbar.is_some() {
             None
         } else {
@@ -2168,6 +2278,7 @@ impl Ui {
         let top_capture_buttons = top_hit
             .and_then(|e| e.capture_buttons)
             .unwrap_or(self.default_capture_buttons);
+        self.pointed = pointed;
         let prev_hov_sb = self.hovered_scrollbar;
         if let Some(drag) = self.active_scrollbar {
             self.hovered_scrollbar = Some((drag.scroll_id, drag.axis));
@@ -2186,6 +2297,11 @@ impl Ui {
                 .find(|e| e.id == id)
                 .and_then(|e| e.tip.as_deref().map(|t| (id.as_str(), t)))
         });
+        let hov_tip = raw_tip
+            .as_ref()
+            .filter(|_| self.hovered.is_some())
+            .map(|(id, t)| (id.as_str(), t.as_ref()))
+            .or(hov_tip);
         let eff_dt = match self.tip_policy {
             TipPolicy::Off => 0.0,
             TipPolicy::Immediate => DEFAULT_TOOLTIP_DELAY_SECS,
@@ -2540,7 +2656,7 @@ impl Ui {
         {
             self.active_button = None;
             self.edits.push((active_id, Edit::End));
-            self.gesture.release(self.hovered);
+            self.gesture.release(self.pointed);
             let within = pos
                 .zip(self.press_pos)
                 .is_none_or(|(a, b)| (a.x - b.x).hypot(a.y - b.y) <= DRAG_THRESHOLD);
@@ -3018,9 +3134,10 @@ impl Ui {
                 .or_else(|| {
                     self.last_pointer.and_then(|p| {
                         let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
-                        self.hit_entries.iter().rev().find(|e| {
+                        let e = self.hit_entries.iter().rev().find(|e| {
                             !e.disabled && (e.in_overlay || !over_overlay) && e.contains(p)
-                        })
+                        })?;
+                        Some(self.receiver(e))
                     })
                 })
                 .map_or(Cursor::Default, |e| e.cursor)
@@ -3420,6 +3537,7 @@ impl Ui {
             .map_or(rect, |p| to_core(p.bounds()));
         let el_cursor = el.rare.as_ref().and_then(|r| r.cursor);
         let push_hit = |ctx: &mut EmitCtx, id: Id, cursor: Cursor, el: &mut El| {
+            let capture_buttons = el.rare.as_deref().and_then(|r| r.capture_buttons);
             let hit_rect = eff_clip.map_or(shape_rect, |c| intersect_core(shape_rect, c));
             if hit_rect.w > 0.0 && hit_rect.h > 0.0 {
                 let tip = if owned {
@@ -3436,7 +3554,8 @@ impl Ui {
                     disabled: is_disabled,
                     in_overlay: is_overlay,
                     scrollbar: None,
-                    capture_buttons: el.rare.as_deref().and_then(|r| r.capture_buttons),
+                    capture_buttons,
+                    takes_input: el.focusable || el_cursor.is_some() || capture_buttons.is_some(),
                 });
             }
         };
@@ -3496,11 +3615,16 @@ impl Ui {
         {
             push_hit(ctx, Id::default(), cursor, el);
         }
+        if self.accessibility
+            && let (Some(id), Some(a)) = (el.id, &el.a11y)
+        {
+            self.access.insert(id, (**a).clone());
+        }
         if let (Some(id), Some(a)) = (el.id, &el.a11y)
-            && matches!(a.role.as_str(), "textbox" | "spinbutton")
+            && matches!(a.role, A11yRole::TextBox | A11yRole::SpinButton)
             && !is_disabled
         {
-            ctx.curr.text_inputs.push((id, a.role == "spinbutton"));
+            ctx.curr.text_inputs.push((id, a.role == A11yRole::SpinButton));
         }
 
         let (clipped_out, rads) = (
@@ -3650,7 +3774,9 @@ impl Ui {
                 }
                 None => None,
             };
-            let stroke = self.resolve_border(&el.style, rect);
+            let stroke = self
+                .resolve_border(&el.style, rect)
+                .or_else(|| self.high_contrast_edge(el));
             if let Some(blur_px) = ex_opt.and_then(|e| e.backdrop_blur)
                 && blur_px > 0.0
                 && rect.w > 0.0
@@ -4316,6 +4442,7 @@ impl Ui {
                                     viewport_len: inner_h,
                                 }),
                                 capture_buttons: None,
+                                takes_input: true,
                             });
                         }
                     }
@@ -4419,6 +4546,7 @@ impl Ui {
                                     viewport_len: inner_w,
                                 }),
                                 capture_buttons: None,
+                                takes_input: true,
                             });
                         }
                     }
@@ -4625,14 +4753,20 @@ impl Ui {
             });
         }
         ex.stroke.as_ref().map(|s| morf_geometry::Border {
-            paint: self.resolve_fill(s, rect),
+            paint: match s {
+                // A see-through line is decoration; under high contrast it becomes an edge.
+                Fill::Color(c) if self.system_high_contrast && c.0.a > 0.0 && c.0.a < 1.0 => {
+                    Paint::Solid(self.colors.edge.to_linear_rgba().to_array())
+                }
+                _ => self.resolve_fill(s, rect),
+            },
             width: ex.stroke_width.unwrap_or(1.0),
             align: ex.border_align.unwrap_or_default(),
         })
     }
 
     pub fn edit(&self, id: impl Into<Id>) -> Option<Edit> {
-        let t = id.into();
+        let t = self.listen(id);
         self.edits
             .iter()
             .rev()

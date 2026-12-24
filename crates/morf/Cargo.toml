@@ -18,7 +18,6 @@ morf-weld.workspace = true
 morf-gpu.workspace = true
 morf-hal-core.workspace = true
 morf-os.workspace = true
-morf-widgets.workspace = true
 
 [lints]
 workspace = true

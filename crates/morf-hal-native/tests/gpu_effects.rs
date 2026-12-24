@@ -249,6 +249,18 @@ fn xlib_swapchain_presents_resizes_and_detaches() {
     let s1 = p.vulkan_device_mut().and_then(|d| d.swapchain_status()).expect("swapchain");
     eprintln!("X11 swapchain: {s1:?}");
     assert!(s1.presents >= 5 && s1.image_count >= 2 && s1.extent[0] > 0, "frames reach the presentation engine");
+    // A hidden window gets no image. Frames must stay short, say that they were not seen, and recover by themselves.
+    let held = p.vulkan_device_mut().expect("device").hold_swapchain_images().expect("hold images");
+    let started = std::time::Instant::now();
+    let mut unseen = 0;
+    while { assert!(p.submit_quads(&prims, &styles, 180, 120).hardware_dispatched); !p.frame_was_shown() } {
+        unseen += 1;
+        assert!(unseen < 100, "never recovers");
+    }
+    eprintln!("hidden window: {held} images held, {unseen} unseen frames in {:?}", started.elapsed());
+    assert!(held > 0 && unseen > 0, "the swapchain ran dry");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "a hidden window must not block the caller");
+    let s1 = p.vulkan_device_mut().and_then(|d| d.swapchain_status()).expect("swapchain");
     // A new viewport on an unchanged window is a scaled present: the surface extent is the same, so no rebuild.
     let scaled = [s1.extent[0] + s1.extent[0] / 4, s1.extent[1] + s1.extent[1] / 4];
     for _ in 0..6 { assert!(p.submit_quads(&prims, &styles, scaled[0], scaled[1]).hardware_dispatched); }

@@ -1596,6 +1596,8 @@ pub(super) struct X11Window {
     os_dpi: f64,
     host_override: Option<f64>,
     refresh_hz: f64,
+    /// The host sizes this window itself; parent and echoed geometry events are stale by then.
+    host_sized: bool,
     cur_w: u32,
     cur_h: u32,
     wake: Arc<WakeFd>,
@@ -2736,6 +2738,7 @@ impl X11Window {
             os_dpi,
             host_override: None,
             refresh_hz,
+            host_sized: false,
             cur_w: w,
             cur_h: h,
             wake: Arc::new(WakeFd::new()),
@@ -4763,6 +4766,7 @@ impl X11Window {
             self.queued.push(NativeEvent::Resize(w, h));
         }
         if let Some((w, h, from_parent)) = pending_resize
+            && !self.host_sized
             && (w, h) != (self.cur_w, self.cur_h)
         {
             (self.cur_w, self.cur_h) = (w, h);
@@ -4957,6 +4961,10 @@ impl X11Window {
             }
         }
         Ok(())
+    }
+
+    pub(super) const fn set_host_sized(&mut self) {
+        self.host_sized = self.parent != 0;
     }
 
     pub(super) fn resize(&mut self, w: u32, h: u32) {

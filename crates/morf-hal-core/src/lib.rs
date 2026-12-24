@@ -161,10 +161,16 @@ pub enum FallbackReason { NoAdaptersFound, OnlySoftwareAdapters, InsufficientVra
 pub enum HardwareSelection<'a> { Hardware(&'a AdapterInfo), FallbackToCpu { reason: FallbackReason, rejected_count: usize } }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AdapterFilter { pub prefer_discrete: bool, pub min_vram_bytes: u64, pub allow_virtual_gpu: bool }
+pub struct AdapterFilter {
+    pub prefer_discrete: bool,
+    pub min_vram_bytes: u64,
+    pub allow_virtual_gpu: bool,
+    /// The window this device must be able to present to. Adapters that cannot are never chosen.
+    pub present_to: Option<NativeSurface>,
+}
 
 impl Default for AdapterFilter {
-    fn default() -> Self { Self { prefer_discrete: true, min_vram_bytes: 128 * 1024 * 1024, allow_virtual_gpu: false } }
+    fn default() -> Self { Self { prefer_discrete: true, min_vram_bytes: 128 * 1024 * 1024, allow_virtual_gpu: false, present_to: None } }
 }
 
 impl AdapterFilter {

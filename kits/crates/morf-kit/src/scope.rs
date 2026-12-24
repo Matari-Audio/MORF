@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use morf::geometry::{Point, Rect};
-use morf::prelude::{Color, Draw, El, Path, canvas_keyed};
+use morf::prelude::{Color, El};
+use morf::raw::{Draw, Path, canvas_keyed};
 
 use crate::paint::{solid, stroke};
 

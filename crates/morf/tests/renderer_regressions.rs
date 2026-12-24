@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use morf::font::FontFace;
 use morf::prelude::*;
+use morf::raw::*;
 use morf::symbols;
 use morf::{PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer};
 

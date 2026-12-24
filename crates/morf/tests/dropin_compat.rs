@@ -47,10 +47,10 @@ fn dsl_builders_and_mui_prelude_work() {
     let mut ui = Ui::default();
     let mut cutoff: f32 = 0.4;
     let strip = legacy_plugin::filter_strip(&mut ui, &mut cutoff);
-    let editor = col!["STUDIO", strip, divider_hairline(), chip("LPF 24"),]
+    let editor = col!["STUDIO", strip, divider_hairline(), row!["LPF 24"].pill().fill(Role::Field),]
         .pad(M)
         .full()
-        .preset(panel())
+        .fill(Role::Surface).radius(16.0)
         .clip()
         .id("editor");
 
@@ -66,7 +66,7 @@ fn dsl_builders_and_mui_prelude_work() {
     assert!(frame.scene.commands.len() >= 5);
     assert!(frame.scene.node_count >= 6);
 
-    let mut dlg = col!["Save?"].pad(M).preset(card());
+    let mut dlg = col!["Save?"].pad(M).fill(Role::Raised).radius(12.0);
     assert_eq!(dlg.style_mut().radius, Some(Radius::Px(12.0)));
 }
 

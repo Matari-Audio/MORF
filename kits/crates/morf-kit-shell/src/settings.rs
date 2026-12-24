@@ -406,7 +406,7 @@ fn highlight_scale_popup(t: &Tokens, pop: &mut El, selected: usize) {
     for (i, item) in pop.children.iter_mut().enumerate() {
         let is_selected = i == selected;
         if let Some(a11y) = item.a11y.as_deref_mut() {
-            a11y.role = "option".to_owned();
+            a11y.role = "option".into();
             a11y.value = is_selected.then(|| "selected".to_owned());
         }
         if is_selected {

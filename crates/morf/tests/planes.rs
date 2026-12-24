@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use morf::geometry::vector::{Draw, Paint, Path};
 use morf::prelude::*;
+use morf::raw::*;
 use morf::{Plane, PlaneContext, PlaneRole::*, plane_context};
 
 const VIEW: Size = Size { w: 200.0, h: 200.0 };
@@ -213,4 +214,24 @@ fn new_color_tokens_repaint_memos_and_equal_ones_do_not() {
     }
     assert_ne!(fills[0].0, fills[1].0, "the new theme shows at once");
     assert_eq!(fills[1], fills[2], "setting equal tokens keeps the replay");
+}
+
+#[test]
+fn system_high_contrast_edges_every_plane_and_lifts_secondary_text() {
+    let mut ui = Ui::default();
+    ui.set_system_high_contrast();
+    let spec = Look::StudioDark.spec();
+    ui.set_color_tokens(&morf::theme::derive(&spec));
+    assert_eq!(ui.color_tokens().dim, ui.color_tokens().ink);
+    let edges = |ui: &mut Ui, plane| {
+        let root = memoized(ui, 1, plane, None);
+        frame(ui, root);
+        ui.scene()
+            .commands
+            .iter()
+            .filter(|c| format!("{c:?}").contains("Border"))
+            .count()
+    };
+    assert!(edges(&mut ui, Card) > 0, "a card has an edge");
+    assert_eq!(edges(&mut Ui::default(), Card), 0, "only when asked");
 }

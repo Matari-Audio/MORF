@@ -670,7 +670,8 @@ fn gpu_frame_matches_cpu_reference_for_every_primitive_class() {
     use moose_morf::editor::GpuActiveBackend;
     use morf::geometry::Point;
     use morf::geometry::vector::{Cap, ColorStop, Draw, Gradient, Join, Paint, Path, StrokeStyle};
-    use morf::prelude::{block, canvas_sized, col};
+    use morf::prelude::{block, col};
+    use morf::raw::{canvas_sized};
 
     struct Scene { font: Font }
     impl View for Scene {
@@ -950,7 +951,7 @@ fn fallback_counts_name_why_a_frame_was_not_drawn_by_the_gpu() {
         fn build(&mut self, _ui: &mut Ui) -> morf::El {
             // A knob's dial (widgets live in morf-kits now): a round-cap value arc over a track arc.
             let v = self.bridge.get_param(0);
-            let dial = morf::prelude::canvas_sized(move |r| {
+            let dial = morf::raw::canvas_sized(move |r| {
                 use morf::geometry::vector::{Cap, Draw, Paint, Path, StrokeStyle};
                 let centre = morf::geometry::Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 };
                 let arc = |sweep: f32, paint: [f32; 4]| {
@@ -1170,7 +1171,8 @@ fn keyed_canvases_draw_the_same_pixels_as_sized_ones_on_both_renderers() {
     use moose_morf::editor::GpuActiveBackend;
     use morf::geometry::Point;
     use morf::geometry::vector::{Cap, Draw, Paint, Path, StrokeStyle};
-    use morf::prelude::{CanvasKey, canvas_keyed, canvas_sized, stack};
+    use morf::prelude::{stack};
+    use morf::raw::{CanvasKey, canvas_keyed, canvas_sized};
 
     struct Dials { v: f32, bar: f32, calls: Option<Arc<AtomicUsize>> }
     impl View for Dials {

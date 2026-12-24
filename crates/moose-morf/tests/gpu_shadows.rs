@@ -8,6 +8,7 @@ use morf::dsl::{Elevation, ShadowList, ShadowSpec, Style};
 use morf::gpu::compositor::LinearFramebuffer;
 use morf::gpu::PrimitiveKind;
 use morf::prelude::*;
+use morf::raw::*;
 use morf_hal_native::{FrameDamage, GpuActiveBackend, GpuFrame, GpuPresenter};
 
 struct Rng(u64);

@@ -6,9 +6,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use morf::geometry::{Point, Rect as GeoRect};
-use morf::prelude::{
-    CanvasKey, Color, ColorStop, Cursor, Draw, El, Font, Gradient, Image, ImageFilter, ImageStyle,
-    Len, Paint, Path, Rect, StrokeStyle, canvas_keyed, canvas_sized, stack,
+use morf::prelude::{Color, Cursor, El, Font, Image, ImageFilter, ImageStyle, Len, Rect, stack};
+use morf::raw::{
+    CanvasKey, ColorStop, Draw, Gradient, Paint, Path, StrokeStyle, canvas_keyed, canvas_sized,
 };
 use morf::{DrawFont, DrawText, DrawTextAlign};
 use morf_kit::paint::{solid, stroke};
@@ -2304,7 +2304,8 @@ pub fn keyframe_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use morf::prelude::{Input, PaintCmd, Size, Ui};
+    use morf::prelude::{Input, Size, Ui};
+    use morf::raw::PaintCmd;
 
     fn test_style() -> SignalPlotStyle {
         SignalPlotStyle {

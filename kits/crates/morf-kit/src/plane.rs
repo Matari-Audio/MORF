@@ -4,7 +4,8 @@
 //! Focus rings render as blur-0 spread [`ShadowSpec`]s so they NEVER overwrite `.stroke()`.
 
 use morf::dsl::Elevation as DslElevation;
-use morf::prelude::{CanvasKey, Color, El, Role as Paint};
+use morf::prelude::{Color, El, Role as Paint};
+use morf::raw::CanvasKey;
 use morf::theme::{Plane, ThemeSpec, wash};
 
 use crate::paint::box_fade;

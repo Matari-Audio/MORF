@@ -4,7 +4,8 @@
 use crate::paint::{disc, on_sweep, scalloped, solid, stroke, sweep, wavy_sweep};
 use crate::{Face, Tokens, Tone, Type, Value, drive_travel, label};
 use morf::geometry::Point;
-use morf::prelude::{A11y, CanvasKey, Draw, El, IntoEl, Len, Path, canvas_keyed, col, stack};
+use morf::prelude::{A11y, El, IntoEl, Len, col, stack};
+use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 
 /// Visual recipe for [`dial`]. All lengths are shares of the dial radius.
 #[derive(Debug, Clone, Copy, PartialEq)]

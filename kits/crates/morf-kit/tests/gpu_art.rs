@@ -10,7 +10,8 @@ mod common;
 
 use common::{music_tokens, staff};
 use moose_morf::GpuSceneEncoder;
-use morf::prelude::{Color, El, Input, Pixmap, Size, SoftwareRenderer, Ui};
+use morf::prelude::{Color, El, Input, Size, Ui};
+use morf::raw::{Pixmap, SoftwareRenderer};
 use morf_hal_native::{
     AtlasTextureDesc, AtlasTextureId, FrameDamage, GpuActiveBackend, GpuFrame, GpuPresenter,
     glyph_curve_uploads, ramp_atlas_uploads,

@@ -15,7 +15,6 @@ morf-geometry = { path = "../morf-geometry" }
 morf-layout = { path = "../morf-layout" }
 morf-hal-native = { path = "../morf-hal-native" }
 morf-os = { path = "../morf-os" }
-morf-widgets = { path = "../morf-widgets" }
 moose-morf = { path = "../moose-morf" }
 morf = { path = "../morf" }
 shuttle = "0.9"

@@ -7,9 +7,9 @@
 
 use morf::geometry::{Point, Rect, Vec2};
 use morf::prelude::{
-    A11y, Align, Button, CanvasKey, Cursor, Draw, El, Id, IntoEl, Key, Len, Path, Ui, canvas_keyed,
-    col, row, spacer, stack,
+    A11y, Align, Button, Cursor, El, Id, IntoEl, Key, Len, Ui, col, row, spacer, stack,
 };
+use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 use morf_kit::paint::{disc, linear_fade, solid, stroke};
 use morf_kit::{Face, Tokens, Tone, Type, activated, hover, ink_text, press};
 

@@ -22,6 +22,16 @@ fn line_breaker_readout_and_bounded_lru_atlas() {
 }
 
 #[test]
+fn arabic_letters_join_and_then_turn_around() {
+    use morf_text::visual_order;
+    // Meem initial, reh final, hah initial, beh medial, alef final.
+    assert_eq!(visual_order("مرحبا"), "\u{FE8E}\u{FE92}\u{FEA3}\u{FEAE}\u{FEE3}");
+    // Lam and alef are one shape, joined to the seen before them; the meem after stands alone.
+    assert_eq!(visual_order("سلام"), "\u{FEE1}\u{FEFC}\u{FEB3}");
+    assert_eq!(visual_order("Bass 808"), "Bass 808");
+}
+
+#[test]
 fn bidi_visual_and_unicode_cluster_widths() {
     assert_eq!(reorder_bidi_visual("שלום"), "םולש");
     assert_eq!(reorder_bidi_visual("שָׁלוֹם"), "םוֹלשָׁ");

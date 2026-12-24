@@ -3,6 +3,39 @@
 version = 4
 
 [[package]]
+name = "accesskit"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
+name = "accesskit_consumer"
+version = "0.39.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3c24cf7f7bebc256ccf27aa3a1e41a3bac8c3ceb8f6a6a61ec987f9f0fca43d"
+dependencies = [
+ "accesskit",
+ "hashbrown",
+]
+
+[[package]]
+name = "accesskit_windows"
+version = "0.35.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cf48dbd04039df6029473f97881c7302010896ff48fa1d967422f312f44a12c"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "hashbrown",
+ "static_assertions",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -514,6 +547,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "font-types"
 version = "0.12.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -618,6 +657,9 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+dependencies = [
+ "foldhash",
+]
 
 [[package]]
 name = "hermit-abi"
@@ -885,7 +927,7 @@ dependencies = [
 [[package]]
 name = "moose"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "moose-au",
  "moose-clap",
@@ -901,7 +943,7 @@ dependencies = [
 [[package]]
 name = "moose-au"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "cc",
  "crossbeam-queue",
@@ -913,7 +955,7 @@ dependencies = [
 [[package]]
 name = "moose-build"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "base64",
  "moose-utils",
@@ -924,7 +966,7 @@ dependencies = [
 [[package]]
 name = "moose-clap"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "clap-sys",
  "crossbeam-queue",
@@ -937,7 +979,7 @@ dependencies = [
 [[package]]
 name = "moose-core"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "backtrace",
  "bitflags",
@@ -954,7 +996,7 @@ dependencies = [
 [[package]]
 name = "moose-derive"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "moose-build",
  "moose-params",
@@ -967,7 +1009,7 @@ dependencies = [
 [[package]]
 name = "moose-driver"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -976,7 +1018,7 @@ dependencies = [
 [[package]]
 name = "moose-install"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "ed25519-dalek",
  "moose-core",
@@ -988,7 +1030,7 @@ dependencies = [
 [[package]]
 name = "moose-loader"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -1011,7 +1053,7 @@ dependencies = [
 [[package]]
 name = "moose-params"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "bitflags",
 ]
@@ -1019,7 +1061,7 @@ dependencies = [
 [[package]]
 name = "moose-plugin"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -1028,17 +1070,17 @@ dependencies = [
 [[package]]
 name = "moose-shim-types"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 
 [[package]]
 name = "moose-simd"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 
 [[package]]
 name = "moose-test"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "moose-build",
  "moose-core",
@@ -1051,12 +1093,12 @@ dependencies = [
 [[package]]
 name = "moose-utils"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 
 [[package]]
 name = "moose-vst3"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#566025b0335ed6bf6b3bf40e84de05e2eb07c8dd"
 dependencies = [
  "crossbeam-queue",
  "libc",
@@ -1080,7 +1122,6 @@ dependencies = [
  "morf-text",
  "morf-theme",
  "morf-weld",
- "morf-widgets",
 ]
 
 [[package]]
@@ -1091,6 +1132,7 @@ version = "2.0.0"
 name = "morf-font"
 version = "2.0.0"
 dependencies = [
+ "morf-text",
  "skrifa",
 ]
 
@@ -1204,7 +1246,10 @@ dependencies = [
 name = "morf-os"
 version = "2.0.0"
 dependencies = [
+ "accesskit",
+ "accesskit_windows",
  "matari-audio-drag-and-drop",
+ "morf-core",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -1237,10 +1282,6 @@ version = "2.0.0"
 dependencies = [
  "morf-geometry",
 ]
-
-[[package]]
-name = "morf-widgets"
-version = "2.0.0"
 
 [[package]]
 name = "nix"
@@ -1712,6 +1753,12 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "static_assertions"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "subtle"

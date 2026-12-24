@@ -442,26 +442,12 @@ impl View for DynView {
     fn cancel(&mut self, ui: &mut Ui) {
         self.inner.cancel(ui);
     }
-    fn zoom(&self, window: morf::Size) -> f64 {
-        self.inner.zoom(window)
-    }
     fn host_bounds(&self) -> Option<morf::HostBounds> {
         if self.suppress_host_bounds {
             None
         } else {
             self.inner.host_bounds().or(self.fallback_bounds)
         }
-    }
-    fn resize_policy(&self) -> Option<morf::ResizePolicy> {
-        self.inner
-            .resize_policy()
-            .or_else(|| self.host_bounds().map(|b| b.policy))
-    }
-    fn base_size(&self) -> Option<morf::Size> {
-        self.inner.base_size().or_else(|| {
-            self.host_bounds()
-                .map(|b| morf::Size::new(b.default.0 as f32, b.default.1 as f32))
-        })
     }
     fn user_scale_override(&self) -> Option<f32> {
         self.inner.user_scale_override()
@@ -1093,6 +1079,10 @@ impl EditorMailbox {
         let new_scale = (raw_scale != 0)
             .then(|| f64::from_bits(raw_scale))
             .filter(|s| s.is_finite() && *s > 0.0);
+        if raw_size != 0 {
+            // From here on the host's size calls are the only source of truth for this window.
+            ed.window_mut().set_host_sized();
+        }
         match (unpack_size(raw_size), new_scale) {
             (Some((w, h)), Some(s)) => {
                 ed.set_host_scale_override(Some(s));
@@ -1204,7 +1194,6 @@ pub(crate) fn build_editor_state_full(
     max: Option<(u32, u32)>,
     scale: f64,
     host_scale_override: Option<f64>,
-    resize_policy: Option<morf::ResizePolicy>,
     host_bounds: Option<morf::HostBounds>,
     bounds_handle: Option<&EditorBoundsHandle>,
     dock: Option<crate::dock::EditorDock>,
@@ -1283,9 +1272,6 @@ pub(crate) fn build_editor_state_full(
         let _ = slot.set(Box::new(move || wake.wake()));
         let wake = ed.wake_handle();
         checker.check_if_due(move || wake.wake());
-    }
-    if let Some(policy) = resize_policy.or_else(|| (!is_docked).then_some(host_bounds?.policy)) {
-        ed.set_resize_policy(policy);
     }
     if let Some(us) = user_scale {
         ed.set_user_scale_override(Some(us));
@@ -1369,6 +1355,7 @@ impl EmbeddedEditor {
         }
         let active = child_active
             || self.ed.resize_owed()
+            || self.ed.redraw_owed()
             || self.ed.driver().ui().is_animating()
             || self.ed.driver().wants_frame();
         self.sync_child_wake(mailbox, active);
@@ -1581,7 +1568,6 @@ struct OpenOpts {
     max: Option<(u32, u32)>,
     scale: f64,
     host_scale_override: Option<f64>,
-    resize_policy: Option<morf::ResizePolicy>,
     host_bounds: Option<morf::HostBounds>,
     bounds_handle: EditorBoundsHandle,
     dock_ctrl: Option<crate::dock::EditorDock>,
@@ -1609,7 +1595,6 @@ pub(crate) struct DetachedSpec {
     pub(crate) min: (u32, u32),
     pub(crate) max: Option<(u32, u32)>,
     pub(crate) aspect_ratio: Option<(u32, u32)>,
-    pub(crate) resize_policy: Option<morf::ResizePolicy>,
     pub(crate) host_bounds: Option<morf::HostBounds>,
     pub(crate) bounds_handle: EditorBoundsHandle,
     pub(crate) backdrop: Backdrop,
@@ -1860,7 +1845,6 @@ impl PersistedEditorSize {
 /// Linux X11, floating Wayland, and headless tests.
 pub struct PluginEditor {
     title: &'static str,
-    base_size: (u32, u32),
     size: (u32, u32),
     explicit_initial_size: bool,
     persisted_size: Option<PersistedEditorSize>,
@@ -1869,7 +1853,6 @@ pub struct PluginEditor {
     aspect_ratio: Option<(u32, u32)>,
     scale: f64,
     host_scale_override: Option<f64>,
-    resize_policy: Option<morf::ResizePolicy>,
     host_bounds: Option<morf::HostBounds>,
     bounds_handle: EditorBoundsHandle,
     docking: Option<crate::dock::DockAttachment>,
@@ -1929,7 +1912,6 @@ impl PluginEditor {
         };
         Self {
             title,
-            base_size: size,
             size,
             explicit_initial_size: false,
             persisted_size: None,
@@ -1938,7 +1920,6 @@ impl PluginEditor {
             aspect_ratio: None,
             scale: 1.0,
             host_scale_override: None,
-            resize_policy: None,
             host_bounds: None,
             bounds_handle: EditorBoundsHandle::with_min_size(min),
             docking: None,
@@ -1982,8 +1963,8 @@ impl PluginEditor {
         Self::new_with_windows(title, bounds.default, bounds.min, view).with_bounds(bounds)
     }
 
-    /// Applies a declarative [`morf::HostBounds`] contract (`min`, `default`, `max`, `policy`,
-    /// `effective_aspect_ratio()`, and built-in resize grip) to this [`PluginEditor`].
+    /// Applies a declarative [`morf::HostBounds`] contract (`min`, `default`, `max`,
+    /// `aspect_ratio`, fit scale, and built-in resize grip) to this [`PluginEditor`].
     #[must_use]
     pub fn with_bounds(mut self, bounds: morf::HostBounds) -> Self {
         let min = (bounds.min.0.max(1), bounds.min.1.max(1));
@@ -1993,11 +1974,9 @@ impl PluginEditor {
             .map(|(w, h)| (w.max(min.0), h.max(min.1)));
         let default_clamped = bounds.clamp_size(bounds.default.0 as f32, bounds.default.1 as f32);
         self.min = min;
-        self.base_size = (bounds.default.0.max(1), bounds.default.1.max(1));
         self.size = default_clamped;
         self.max = max;
         self.aspect_ratio = bounds.aspect_ratio.filter(|(w, h)| *w > 0 && *h > 0);
-        self.resize_policy = Some(bounds.policy);
         self.host_bounds = Some(bounds);
         self.bounds_handle.set_base_min_size(min);
         if !self.explicit_initial_size
@@ -2138,7 +2117,6 @@ impl PluginEditor {
         let is_docked = mode.is_docked();
         Self {
             title: spec.title,
-            base_size: spec.size,
             size: init_sz,
             explicit_initial_size: false,
             persisted_size: None,
@@ -2147,11 +2125,6 @@ impl PluginEditor {
             aspect_ratio: if is_docked { None } else { spec.aspect_ratio },
             scale: 1.0,
             host_scale_override: None,
-            resize_policy: if is_docked {
-                Some(morf::ResizePolicy::Reflow)
-            } else {
-                spec.resize_policy
-            },
             host_bounds: if is_docked { None } else { spec.host_bounds },
             bounds_handle: spec.bounds_handle.clone(),
             docking: None,
@@ -2182,7 +2155,6 @@ impl PluginEditor {
             min: self.min,
             max: self.max,
             aspect_ratio: self.aspect_ratio,
-            resize_policy: self.resize_policy,
             host_bounds: self.host_bounds,
             bounds_handle: self.bounds_handle.clone(),
             backdrop: self.backdrop,
@@ -2405,17 +2377,6 @@ impl PluginEditor {
         self
     }
 
-    /// Configures a declarative [`morf::ResizePolicy`] (e.g. `ResizePolicy::default()` for
-    /// 50/50 weighted hybrid diagonal resizing, `Reflow`, or `Proportional`) on the editor.
-    #[must_use]
-    pub fn with_resize_policy(mut self, policy: morf::ResizePolicy) -> Self {
-        self.resize_policy = Some(policy);
-        if let Some(b) = &mut self.host_bounds {
-            *b = b.with_policy(policy);
-        }
-        self
-    }
-
     /// Sets the requested OS window backdrop (applied when opening detached or docked windows).
     #[must_use]
     pub fn with_backdrop(mut self, backdrop: Backdrop) -> Self {
@@ -2479,7 +2440,6 @@ impl PluginEditor {
             max: self.max,
             scale: self.scale,
             host_scale_override: self.host_scale_override,
-            resize_policy: self.resize_policy,
             host_bounds: self.host_bounds,
             bounds_handle: self.bounds_handle.clone(),
             dock_ctrl: self.active_dock_controller(),
@@ -2609,7 +2569,6 @@ impl PluginEditor {
                                     opts.max,
                                     opts.scale,
                                     opts.host_scale_override,
-                                    opts.resize_policy,
                                     opts.host_bounds,
                                     Some(&opts.bounds_handle),
                                     opts.dock_ctrl.clone(),
@@ -2744,7 +2703,6 @@ impl PluginEditor {
                 self.max,
                 eff_scale,
                 eff_host_override,
-                self.resize_policy,
                 self.host_bounds,
                 Some(&self.bounds_handle),
                 dock_ctrl,
@@ -3144,17 +3102,7 @@ impl Editor for PluginEditor {
         {
             return Some((aw, ah));
         }
-        if let Some(b) = &self.host_bounds {
-            return b.effective_aspect_ratio();
-        }
-        if matches!(self.resize_policy, Some(morf::ResizePolicy::Proportional))
-            && self.base_size.0 > 0
-            && self.base_size.1 > 0
-        {
-            Some(self.base_size)
-        } else {
-            None
-        }
+        self.host_bounds.and_then(|b| b.aspect_ratio)
     }
 
     fn set_size(&mut self, width: u32, height: u32) -> bool {
@@ -3498,12 +3446,6 @@ impl Editor for PluginEditor {
             view,
         )
         .ok()?;
-        if let Some(policy) = self
-            .resize_policy
-            .or_else(|| self.host_bounds.map(|b| b.policy))
-        {
-            ed.set_resize_policy(policy);
-        }
         if let Some(us) = self.bounds_handle.user_scale_override() {
             ed.set_user_scale_override(Some(us));
         }
@@ -4159,24 +4101,14 @@ mod child_window_tests {
         assert_eq!(fixed.max_size(), (720, 440));
         assert_eq!(fixed.aspect_ratio(), None);
 
-        // Proportional HostBounds -> can_resize() == true, aspect_ratio() auto-derived from default.
+        // Aspect-locked HostBounds stay resizable and publish the ratio.
         let prop = PluginEditor::from_bounds(
             "PropEditor",
-            morf::HostBounds::new((960, 600), (480, 300))
-                .with_policy(morf::ResizePolicy::Proportional),
+            morf::HostBounds::new((960, 600), (480, 300)).with_aspect_ratio(8, 5),
             |_| PlainView,
         );
         assert!(prop.can_resize());
-        assert_eq!(prop.aspect_ratio(), Some((960, 600)));
-
-        // Explicit aspect_ratio overrides Proportional default aspect ratio.
-        let prop_override =
-            PluginEditor::new("OverrideEditor", (960, 600), (480, 300), |_| PlainView).with_bounds(
-                morf::HostBounds::new((960, 600), (480, 300))
-                    .with_policy(morf::ResizePolicy::Proportional)
-                    .with_aspect_ratio(16, 9),
-            );
-        assert_eq!(prop_override.aspect_ratio(), Some((16, 9)));
+        assert_eq!(prop.aspect_ratio(), Some((8, 5)));
 
         // Lock-free EditorBoundsHandle keeps Editor::min_size() synced across 1.0x -> 1.5x -> 1.0x.
         let bounds_handle = EditorBoundsHandle::new();
@@ -4420,7 +4352,7 @@ mod child_window_tests {
     }
 
     #[test]
-    fn proportional_and_weighted_editors_resized_to_2x_shrink_straight_back_to_host_bounds_min() {
+    fn an_editor_resized_to_2x_shrinks_straight_back_to_host_bounds_min() {
         struct FloorView;
         impl View for FloorView {
             fn build(&mut self, _ui: &mut Ui) -> morf::El {
@@ -4428,59 +4360,54 @@ mod child_window_tests {
             }
         }
 
-        for policy in [
-            morf::ResizePolicy::Proportional,
-            morf::ResizePolicy::Weighted { exponent: 0.5 },
-        ] {
-            let bounds = morf::HostBounds::new((800, 500), (480, 300)).with_policy(policy);
-            let mut editor = PluginEditor::from_bounds("Shrink2xTest", bounds, |_| FloorView);
-            let (_, ctx) = recording_context();
-            let win =
-                NativeWindow::open(ParentWindow::Headless, 800, 500, "Shrink2xTest").expect("open");
-            editor.open_embedded_window(Ok(win), ctx);
+        let bounds = morf::HostBounds::new((800, 500), (480, 300));
+        let mut editor = PluginEditor::from_bounds("Shrink2xTest", bounds, |_| FloorView);
+        let (_, ctx) = recording_context();
+        let win =
+            NativeWindow::open(ParentWindow::Headless, 800, 500, "Shrink2xTest").expect("open");
+        editor.open_embedded_window(Ok(win), ctx);
 
-            // Resize up to 2x (1600x1000) and pump frame so live_min_size is published at 2x zoom.
-            assert!(editor.set_size(1600, 1000));
-            if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
-                slot.with(|h| {
-                    h.last = h
-                        .last
-                        .checked_sub(Duration::from_millis(30))
-                        .unwrap_or(h.last);
-                    h.pump(&slot.mailbox);
-                    assert_eq!(
-                        h.ed.bounded_min_size(),
-                        (480, 300),
-                        "2x resize under {policy:?} must never raise bounded_min_size above HostBounds.min"
-                    );
-                });
-            }
-            assert_eq!(
-                editor.min_size(),
-                (480, 300),
-                "Editor::min_size() at 2x under {policy:?} must stay at HostBounds.min (480, 300)"
-            );
-
-            // Shrink straight back to HostBounds.min (480, 300) in a single set_size!
-            assert!(editor.set_size(480, 300));
-            assert_eq!(editor.size(), (480, 300));
-            if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
-                slot.with(|h| {
-                    h.last = h
-                        .last
-                        .checked_sub(Duration::from_millis(30))
-                        .unwrap_or(h.last);
-                    h.pump(&slot.mailbox);
-                    assert_eq!(
-                        h.ed.logical_size(),
-                        (480, 300),
-                        "subsequent tick under {policy:?} must not grow window back up from HostBounds.min"
-                    );
-                });
-            }
-            assert_eq!(editor.size(), (480, 300));
-            editor.close();
+        // Resize up to 2x (1600x1000) and pump frame so live_min_size is published at 2x zoom.
+        assert!(editor.set_size(1600, 1000));
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            slot.with(|h| {
+                h.last = h
+                    .last
+                    .checked_sub(Duration::from_millis(30))
+                    .unwrap_or(h.last);
+                h.pump(&slot.mailbox);
+                assert_eq!(
+                    h.ed.bounded_min_size(),
+                    (480, 300),
+                    "2x resize must never raise bounded_min_size above HostBounds.min"
+                );
+            });
         }
+        assert_eq!(
+            editor.min_size(),
+            (480, 300),
+            "Editor::min_size() at 2x must stay at HostBounds.min (480, 300)"
+        );
+
+        // Shrink straight back to HostBounds.min (480, 300) in a single set_size!
+        assert!(editor.set_size(480, 300));
+        assert_eq!(editor.size(), (480, 300));
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            slot.with(|h| {
+                h.last = h
+                    .last
+                    .checked_sub(Duration::from_millis(30))
+                    .unwrap_or(h.last);
+                h.pump(&slot.mailbox);
+                assert_eq!(
+                    h.ed.logical_size(),
+                    (480, 300),
+                    "subsequent tick must not grow window back up from HostBounds.min"
+                );
+            });
+        }
+        assert_eq!(editor.size(), (480, 300));
+        editor.close();
     }
 
     fn empty_test_ctx() -> PluginContext {

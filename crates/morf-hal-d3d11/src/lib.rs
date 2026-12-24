@@ -13,7 +13,7 @@ pub const POST_HLSL_SRC: &str = include_str!("../shaders/post.hlsl");
 /// Built-in SM 5.0 HLSL oriented stroke shader (`StrokeVS` / `StrokePS`).
 pub const STROKE_HLSL_SRC: &str = include_str!("../shaders/stroke.hlsl");
 
-/// Built-in shader identifier for offline precompiled SM 5.0 DXBC lookup.
+/// One built-in shader permutation. See [`builtin_dxbc`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinShader {
     QuadVs,
@@ -25,15 +25,30 @@ pub enum BuiltinShader {
     PostPs,
 }
 
-/// Optional offline-precompiled SM 5.0 DXBC bytecode hook.
+/// SM 5.0 bytecode for `shader`, baked by `tools/bake_dxbc.c` with Microsoft's compiler.
 ///
-/// Populated once Layer 4 CI runs official Microsoft FXC (`vs_5_0`/`ps_5_0`) and checks in
-/// verified DXBC blobs; returns `None` until populated, triggering runtime `d3dcompiler_47.dll`
-/// compilation (loaded strictly from `System32`) with on-disk DXBC caching.
+/// Compiling these at runtime froze the first editor open for seconds.
 #[must_use]
-pub const fn precompiled_dxbc(shader: BuiltinShader) -> Option<&'static [u8]> {
-    let _ = shader;
-    None
+pub const fn builtin_dxbc(shader: BuiltinShader) -> &'static [u8] {
+    macro_rules! dxbc {
+        ($name:literal) => {
+            include_bytes!(concat!("../shaders/dxbc/", $name, ".dxbc"))
+        };
+    }
+    match shader {
+        BuiltinShader::QuadVs => dxbc!("quad_vs"),
+        BuiltinShader::QuadPsNoClip => dxbc!("quad_ps_clip0"),
+        BuiltinShader::QuadPsClip => dxbc!("quad_ps_clip1"),
+        BuiltinShader::StrokeVs => dxbc!("stroke_vs"),
+        BuiltinShader::StrokePs { has_clip, has_grad } => match (has_clip, has_grad) {
+            (false, false) => dxbc!("stroke_ps_clip0_grad0"),
+            (true, false) => dxbc!("stroke_ps_clip1_grad0"),
+            (false, true) => dxbc!("stroke_ps_clip0_grad1"),
+            (true, true) => dxbc!("stroke_ps_clip1_grad1"),
+        },
+        BuiltinShader::PostVs => dxbc!("post_vs"),
+        BuiltinShader::PostPs => dxbc!("post_ps"),
+    }
 }
 
 pub mod abi;

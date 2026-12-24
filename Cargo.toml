@@ -16,7 +16,6 @@ members = [
     "crates/morf-hal-d3d11",
     "crates/morf-hal-native",
     "crates/morf-os",
-    "crates/morf-widgets",
     "crates/moose-morf",
     "crates/morf",
     "crates/morf-native-dialog",
@@ -42,7 +41,6 @@ morf-hal-core = { path = "crates/morf-hal-core" }
 morf-hal-metal = { path = "crates/morf-hal-metal" }
 morf-hal-d3d11 = { path = "crates/morf-hal-d3d11" }
 morf-os = { path = "crates/morf-os" }
-morf-widgets = { path = "crates/morf-widgets" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

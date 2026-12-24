@@ -11,10 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use morf::geometry::Point;
 use morf::geometry::vector::{Cap, Draw, Paint, Path, StrokeStyle};
 use morf::host::{Driver, View};
-use morf::prelude::{
-    CanvasKey, El, IntoEl, Pixmap, Rect, SoftwareRenderer, Ui, block, canvas_keyed, canvas_sized,
-    col, row, stack,
-};
+use morf::prelude::{El, IntoEl, Rect, Ui, block, col, row, stack};
+use morf::raw::{CanvasKey, Pixmap, SoftwareRenderer, canvas_keyed, canvas_sized};
 use morf::{Input, Size};
 
 const N: usize = 9;

@@ -602,7 +602,7 @@ fn probe_active_device(
 ) -> (
     Option<Box<ActiveGpuDevice>>,
     GpuCapabilities,
-    Option<crate::FallbackReason>,
+    Option<FfiError>,
 ) {
     match ActiveGpuDevice::new(filter) {
         Ok(dev) => {
@@ -613,8 +613,7 @@ fn probe_active_device(
             };
             (Some(Box::new(dev)), caps, None)
         }
-        Err(FfiError::NoHardwareAdapter(reason)) => (None, CPU_CAPS, Some(reason)),
-        Err(_) => (None, CPU_CAPS, None),
+        Err(e) => (None, CPU_CAPS, Some(e)),
     }
 }
 
@@ -648,7 +647,7 @@ pub struct GpuPresenter {
     record_copies: Vec<(usize, usize, usize)>,
     glyph_cache: morf_gpu::glyph::GlyphAtlasCache,
     require_gpu: bool,
-    probe_fallback_reason: Option<crate::FallbackReason>,
+    probe_error: Option<FfiError>,
     retry_gate: GpuRetryGate,
     last_failure_at: Option<std::time::Instant>,
     last_driver_reprobe_at: Option<std::time::Instant>,
@@ -671,7 +670,7 @@ fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiEr
     presenter.glyph_cache = morf_gpu::glyph::GlyphAtlasCache::default();
     presenter.record_copies.clear();
     presenter.splits.clear();
-    presenter.probe_fallback_reason = None;
+    presenter.probe_error = None;
     let filter = presenter.adapter_filter;
     #[cfg(any(
         all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
@@ -699,7 +698,7 @@ fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiEr
                 Ok(true)
             }
             Err(FfiError::NoHardwareAdapter(reason)) => {
-                presenter.probe_fallback_reason = Some(reason);
+                presenter.probe_error = Some(FfiError::NoHardwareAdapter(reason));
                 Ok(false)
             }
             Err(e) => Err(e),
@@ -732,13 +731,13 @@ impl GpuPresenter {
             all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
             all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
         ))]
-        let (device, caps, probe_fallback_reason) = probe_active_device(filter);
+        let (device, caps, probe_error) = probe_active_device(filter);
         #[cfg(not(any(
             all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
             all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
             all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
         )))]
-        let (caps, probe_fallback_reason) = (CPU_CAPS, None);
+        let (caps, probe_error) = (CPU_CAPS, None);
         let _ = filter;
         let ring = match TripleRingBuffer::new(INITIAL_RING_SLOT_BYTES) {
             Ok(r) => r,
@@ -756,7 +755,7 @@ impl GpuPresenter {
             record_copies: Vec::new(),
             glyph_cache: morf_gpu::glyph::GlyphAtlasCache::default(),
             require_gpu: false,
-            probe_fallback_reason,
+            probe_error,
             retry_gate: GpuRetryGate::new(
                 AdapterProbeInfo::no_hardware("cpu").fingerprint,
                 3,
@@ -1088,10 +1087,10 @@ impl GpuPresenter {
     pub fn is_gpu_software_rasterizer(&self) -> bool {
         self.caps.backend != GpuActiveBackend::ParallelCpu && self.is_software_rasterizer()
     }
-    /// Hardware adapter rejection reason recorded when [`Self::probe_with_filter`] fell back to `ParallelCpu`.
+    /// Why [`Self::probe_with_filter`] found no GPU device and fell back to `ParallelCpu`.
     #[must_use]
-    pub const fn probe_fallback_reason(&self) -> Option<crate::FallbackReason> {
-        self.probe_fallback_reason
+    pub const fn probe_error(&self) -> Option<&FfiError> {
+        self.probe_error.as_ref()
     }
     #[must_use]
     pub const fn frame_count(&self) -> u64 {
@@ -1180,6 +1179,11 @@ impl GpuPresenter {
     pub fn keeps_target(&self, viewport: [u32; 2]) -> bool {
         self.gpu_device()
             .is_none_or(|dev| dev.keeps_target(viewport))
+    }
+    /// Whether the last frame reached the window (see `NativeDevice::frame_was_shown`).
+    #[must_use]
+    pub fn frame_was_shown(&self) -> bool {
+        self.gpu_device().is_none_or(|dev| dev.frame_was_shown())
     }
     /// Sets (or with `None` disables) the offscreen HDR present pass; an attached surface always presents.
     pub fn set_present_config(&mut self, config: Option<PresentConfig>) {

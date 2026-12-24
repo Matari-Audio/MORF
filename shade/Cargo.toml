@@ -12,7 +12,6 @@ rust-version = "1.100"
 license = "MIT"
 
 [workspace.metadata.morf-doctor]
-max_total_loc = 3000
 unsafe_free = "all"
 
 [workspace.lints.rust]

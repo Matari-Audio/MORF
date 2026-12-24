@@ -1,7 +1,8 @@
 //! The few marks kit chrome needs everywhere, drawn as strokes so they never depend on an icon font.
 
 use morf::geometry::Point;
-use morf::prelude::{CanvasKey, Color, Draw, El, Path, canvas_keyed};
+use morf::prelude::{Color, El};
+use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 
 use crate::paint::{solid, stroke};
 use crate::tokens::Tokens;

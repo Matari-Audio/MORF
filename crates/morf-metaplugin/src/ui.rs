@@ -9,7 +9,7 @@
 //!   font sizes (`10.5`, `11.5`, `13.5`, `16.0` px) and dynamic live readouts.
 //! - Rotary knobs, horizontal slider, toggles, stepped mode selector, tab bar, popover/modal
 //!   overlay, focus + IME text input, and an animated stereo meter + waveform canvas.
-//! - `ResizePolicy::Proportional` supporting rapid host size & DPI transitions (`1.0x..=2.0x`).
+//! - reflow layout supporting rapid host size & DPI transitions (`1.0x..=2.0x`).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -25,7 +25,8 @@ use moose_morf::{
 };
 use moose_params::FloatParamReadF32;
 use morf::prelude::*;
-use morf::widgets::{
+use morf::raw::*;
+use crate::text_input::{
     Clipboard as WidgetClipboard, EditKind, Key as WidgetKey, Modifiers as WidgetModifiers,
     TextInput,
 };
@@ -352,7 +353,7 @@ impl MetapluginView {
         }
     }
 
-    /// Build the Moose [`PluginEditor`] wired with `ResizePolicy::Proportional`.
+    /// Build the Moose [`PluginEditor`].
     #[must_use]
     pub fn plugin_editor(shared: Arc<MetapluginParams>) -> PluginEditor {
         PluginEditor::new_with_windows(
@@ -362,7 +363,6 @@ impl MetapluginView {
             move |ctx, wins| Self::from_context_with_windows(ctx, shared.clone(), Some(wins), None),
         )
         .with_bounds(Self::bounds())
-        .with_resize_policy(ResizePolicy::Proportional)
     }
 
     /// Build the Moose [`PluginEditor`] instrumented with a [`ContractProbe`] for OS integration tests.
@@ -385,20 +385,12 @@ impl MetapluginView {
             },
         )
         .with_bounds(Self::bounds())
-        .with_resize_policy(ResizePolicy::Proportional)
     }
 
-    /// Declarative host bounds (`ResizePolicy::Proportional`).
+    /// Declarative host bounds.
     #[must_use]
     pub const fn bounds() -> HostBounds {
-        HostBounds {
-            min: MIN_EDITOR_SIZE,
-            default: DEFAULT_EDITOR_SIZE,
-            max: Some(MAX_EDITOR_SIZE),
-            aspect_ratio: None,
-            policy: ResizePolicy::Proportional,
-            resize_grip: true,
-        }
+        HostBounds::new(DEFAULT_EDITOR_SIZE, MIN_EDITOR_SIZE).with_max(MAX_EDITOR_SIZE)
     }
 
     /// Current IME preedit text (exposed for stress assertions).
