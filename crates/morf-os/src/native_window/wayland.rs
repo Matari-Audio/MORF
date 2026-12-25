@@ -2,7 +2,8 @@
 
 use super::linux_sys::{
     POLLERR, POLLHUP, POLLIN, PollFd, Ptr, WakeFd, close, dlclose, dlopen, dlsym, ftruncate,
-    getpid, mmap, munmap, open, poll, poll_two_fds, syscall, unlink, x11_mods,
+    getpid, mmap, munmap, open, poll, poll_many_fds_detailed, poll_two_fds, syscall, unlink,
+    x11_mods,
 };
 use super::wayland_input::{
     self, CLIPBOARD_MIMES, FileDrops, KeyRepeatState, Keyboard, PointerCursor, TextInputState,
@@ -4228,6 +4229,71 @@ impl WaylandWindow {
                 ready || wake_ready || rep_due
             }
         }
+    }
+
+    pub(super) fn has_pending_events(&mut self) -> bool {
+        if self.close_pending {
+            return true;
+        }
+        if !self.xdg_state.is_null() {
+            // SAFETY: `self.xdg_state` is a valid Box-owned pointer alive for `self`.
+            let st = unsafe { &*self.xdg_state };
+            if st.close_pending || st.pending_resize.is_some() {
+                return true;
+            }
+        }
+        // SAFETY: `self.frame_cb` is a valid Box-owned pointer alive for `self` when non-null.
+        if !self.frame_cb.is_null() && unsafe { (*self.frame_cb).frame_ready } {
+            return true;
+        }
+        if !self.input.is_null() {
+            // SAFETY: `self.input` is a valid Box-owned pointer alive for `self`.
+            let st = unsafe { &*self.input };
+            if !st.events.is_empty()
+                || !st.drops.events.is_empty()
+                || !st.ime.events.is_empty()
+                || st.repeat.time_until_next_ms(Instant::now()) == Some(0)
+            {
+                return true;
+            }
+        }
+        if self.disconnected {
+            return false;
+        }
+        self.flush_track();
+        // Dispatch any events already buffered in libwayland's userspace queue without blocking.
+        // SAFETY: `self.dpy` (and `self.queue`, if non-null) are live while `!self.disconnected`.
+        let dispatched = unsafe {
+            if !self.queue.is_null()
+                && let Some(dqp) = self.dispatch_queue_pending
+            {
+                dqp(self.dpy, self.queue)
+            } else {
+                (self.dispatch_pending)(self.dpy)
+            }
+        };
+        dispatched > 0
+    }
+
+    pub(super) fn wait_many_timeout_detailed(
+        &mut self,
+        extra_fds: &[c_int],
+        timeout_ms: Option<u32>,
+    ) -> super::WaitWake {
+        if self.has_pending_events() {
+            return super::WaitWake::Primary;
+        }
+        let primary_fd = (!self.disconnected).then(|| self.event_fd()).flatten();
+        let eff_timeout = self.clamp_repeat_timeout(timeout_ms);
+        let wake = poll_many_fds_detailed(primary_fd, extra_fds, &self.wake, eff_timeout);
+        if !wake.woke()
+            && !self.input.is_null()
+            // SAFETY: `self.input` is a valid Box-owned pointer alive for `self`.
+            && unsafe { (*self.input).repeat.time_until_next_ms(Instant::now()) == Some(0) }
+        {
+            return super::WaitWake::Primary;
+        }
+        wake
     }
 
     pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {

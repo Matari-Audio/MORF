@@ -4,8 +4,8 @@
 compile_error!("morf-os X11 FFI requires a 64-bit LP64 target");
 
 use super::linux_sys::{
-    POLLERR, POLLHUP, POLLIN, PollFd, Ptr, WakeFd, dlclose, dlopen, dlsym, poll, poll_two_fds,
-    x11_keysym, x11_mods,
+    POLLERR, POLLHUP, POLLIN, PollFd, Ptr, WakeFd, dlclose, dlopen, dlsym, poll,
+    poll_many_fds_detailed_with_disc, poll_two_fds, x11_keysym, x11_mods,
 };
 use super::{
     NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey, NativeMods,
@@ -4117,7 +4117,7 @@ impl X11Window {
             self.wake.wake();
         }
     }
-    pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
+    pub(super) fn has_pending_events(&mut self) -> bool {
         if self.close_pending
             || !self.queued.is_empty()
             || self.pending_dock_resize.is_some()
@@ -4125,13 +4125,55 @@ impl X11Window {
         {
             return true;
         }
-        if self.disconnected {
+        if self.destroyed || self.disconnected {
             return false;
         }
-        if unsafe { (self.pending)(self.dpy) } > 0 {
+        // Flush outbound requests first so `XPending` cannot miss replies or leave requests
+        // stalled in Xlib's output buffer before `poll()`, then check Xlib's userspace queue.
+        // SAFETY: `self.dpy` is live while `!self.destroyed && !self.disconnected`.
+        unsafe {
+            (self.flush)(self.dpy);
+            (self.pending)(self.dpy) > 0
+        }
+    }
+
+    pub(super) fn wait_many_timeout_detailed(
+        &mut self,
+        extra_fds: &[c_int],
+        timeout_ms: Option<u32>,
+    ) -> super::WaitWake {
+        if self.has_pending_events() {
+            return super::WaitWake::Primary;
+        }
+        let primary_fd = (!self.destroyed && !self.disconnected)
+            .then(|| self.event_fd())
+            .flatten();
+        let (wake, primary_disc) = if self.outbound_drag.is_some()
+            && let Some(conn) = &self.x11rb_conn
+        {
+            let cap_ms = Some(timeout_ms.map_or(16, |ms| ms.min(16)));
+            let mut combined = Vec::with_capacity(extra_fds.len() + 1);
+            combined.extend_from_slice(extra_fds);
+            combined.push(conn.stream().as_raw_fd());
+            poll_many_fds_detailed_with_disc(primary_fd, &combined, &self.wake, cap_ms)
+        } else {
+            poll_many_fds_detailed_with_disc(primary_fd, extra_fds, &self.wake, timeout_ms)
+        };
+        if primary_disc {
+            self.disconnected = true;
+            self.close_pending = true;
+            return super::WaitWake::Primary;
+        }
+        wake
+    }
+
+    pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
+        if self.has_pending_events() {
             return true;
         }
-        unsafe { (self.flush)(self.dpy) };
+        if self.destroyed || self.disconnected {
+            return false;
+        }
         let dpy_fd = unsafe { (self.connection_number)(self.dpy) };
         if self.outbound_drag.is_some()
             && let Some(conn) = &self.x11rb_conn
