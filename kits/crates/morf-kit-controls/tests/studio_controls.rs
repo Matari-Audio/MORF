@@ -2,7 +2,6 @@
 //! procedural [`AudioGlyph`] studio vector icons, plus an opt-in contact sheet renderer.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::path::PathBuf;
 
 use morf::Rect;
@@ -71,27 +70,6 @@ impl Value for LabelledValue {
     }
 }
 
-fn find_by_id(el: &El, target: morf::Id) -> Option<&El> {
-    if el.id == Some(target) {
-        return Some(el);
-    }
-    for ch in &el.children {
-        if let Some(found) = find_by_id(ch, target) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn collect_text(el: &El, out: &mut Vec<String>) {
-    if let ElKind::Text(t) = &el.kind {
-        out.push(t.as_str().to_owned());
-    }
-    for ch in &el.children {
-        collect_text(ch, out);
-    }
-}
-
 fn canvas_key_and_draws(el: &El, rect: Rect) -> (u64, usize) {
     match &el.kind {
         ElKind::Canvas(CanvasContent::Keyed(key, build)) => (*key, (build.0)(rect).len()),
@@ -145,6 +123,16 @@ fn value_pill_off_vs_above_have_identical_resting_bounds() {
     assert!(b.ui.rect("k_below::value_pill").is_none());
 }
 
+fn scene_texts(ui: &morf::Ui) -> Vec<String> {
+    let mut out = Vec::new();
+    for cmd in &ui.scene().commands {
+        if let morf::PaintCmd::Text { text, .. } = cmd {
+            out.push(text.as_str().to_owned());
+        }
+    }
+    out
+}
+
 #[test]
 fn value_pill_mounts_above_and_below_updates_live_and_unmounts_on_leave() {
     let t = Tokens::studio();
@@ -153,18 +141,11 @@ fn value_pill_mounts_above_and_below_updates_live_and_unmounts_on_leave() {
     for (placement, expected_above) in [(KnobValuePill::Above, true), (KnobValuePill::Below, false)]
     {
         let mut v = LabelledValue::new("pill_knob", 0.45, "s", 1.0, 0.0, 3);
-        let seen_texts = RefCell::new(Vec::<String>::new());
-        let pill_id = morf::Id::of("pill_knob::value_pill");
         let mut build = |ui: &mut morf::Ui| {
             let k = knob(ui, &t, &mut v)
                 .style(style)
                 .value_pill(placement)
                 .into_el();
-            let mut texts = seen_texts.borrow_mut();
-            texts.clear();
-            if let Some(pill) = find_by_id(&k, pill_id) {
-                collect_text(pill, &mut texts);
-            }
             col([k]).pad(64.0).align(Align::Center)
         };
 
@@ -193,12 +174,13 @@ fn value_pill_mounts_above_and_below_updates_live_and_unmounts_on_leave() {
                 "expected pill below knob: pill={pr:?}, knob={kr:?}"
             );
         }
-        assert_eq!(&*seen_texts.borrow(), &["0.450 s".to_owned()]);
+        assert_eq!(scene_texts(&h.bench.ui), vec!["0.450 s".to_owned()]);
 
         // Dragging updates the pill text live on the same frame.
         h.press(kc, &mut build);
         h.go(Vec2::new(kc.x, kc.y - 40.0), &mut build);
-        let dragged_text = seen_texts.borrow().first().cloned().unwrap_or_default();
+        let texts = scene_texts(&h.bench.ui);
+        let dragged_text = texts.first().cloned().unwrap_or_default();
         assert_ne!(
             dragged_text, "0.450 s",
             "dragging must update pill text live"
@@ -216,7 +198,7 @@ fn value_pill_mounts_above_and_below_updates_live_and_unmounts_on_leave() {
             h.bench.ui.rect("pill_knob::value_pill").is_none(),
             "pill must unmount after cursor leaves and hover settles"
         );
-        assert!(seen_texts.borrow().is_empty());
+        assert!(scene_texts(&h.bench.ui).is_empty());
     }
 }
 

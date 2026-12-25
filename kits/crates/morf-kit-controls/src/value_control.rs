@@ -1,6 +1,7 @@
 //! One control for one [`Value`]: the face, the size and the extras are chosen, never the gestures.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use morf::Ui;
 use morf::geometry::Rect;
@@ -17,6 +18,7 @@ use morf_kit::{
     Value, activated, commit, hover, ink_text, press, symbol,
 };
 
+use crate::info_strip::{ParamHintFlags, report_hover_str};
 use crate::knob::{KnobStyle, MAX_TICKS, knob_face};
 use crate::slider::{FaderStyle, SliderStyle, fader_at, slider_face};
 
@@ -127,6 +129,10 @@ type Parse<'a> = Box<dyn Fn(&str) -> Option<f64> + 'a>;
 #[derive(Default)]
 struct Spec<'a> {
     label: Option<String>,
+    description: Option<Cow<'a, str>>,
+    hover_hints: Option<ParamHintFlags>,
+    no_hover_info: bool,
+    auto_reserve: bool,
     face: ControlFace,
     size: ControlSize,
     accent: Option<Tone>,
@@ -146,6 +152,7 @@ struct Spec<'a> {
     readout_mode: ReadoutMode,
     floating_readout: bool,
     bare: bool,
+    disabled: bool,
     wrap: bool,
     vertical: bool,
     spread: bool,
@@ -324,9 +331,37 @@ impl<'a, V: Value> ValueControl<'a, V> {
         self.spec.label = Some(label.into());
         self
     }
+    /// Overrides [`Value::description`] when reporting hover/drag status to [`crate::info_strip`].
+    pub fn description(mut self, desc: impl Into<Cow<'a, str>>) -> Self {
+        self.spec.description = Some(desc.into());
+        self
+    }
+    /// Overrides the interaction hints reported to [`crate::info_strip`] (defaults to
+    /// [`ParamHintFlags::STANDARD`]).
+    pub fn hover_hints(mut self, hints: ParamHintFlags) -> Self {
+        self.spec.hover_hints = Some(hints);
+        self
+    }
+    /// Disables automatic [`crate::report_hover`] updates for this control.
+    pub fn no_hover_info(mut self) -> Self {
+        self.spec.no_hover_info = true;
+        self
+    }
+    /// Automatically reserves readout width from [`Value::widest_text`] when no explicit
+    /// [`Self::reserve`] sample or [`Self::choices`] list is set.
+    pub fn auto_reserve(mut self) -> Self {
+        self.spec.auto_reserve = true;
+        self
+    }
     /// Shows neither name nor readout, only the face.
     pub fn bare(mut self) -> Self {
         self.spec.bare = true;
+        self
+    }
+    /// Disables all pointer, wheel, keyboard, and inline-edit interaction (cancelling any open
+    /// drag or inline edit immediately) and visually dims the control.
+    pub fn disabled(mut self, on: bool) -> Self {
+        self.spec.disabled = on;
         self
     }
     /// Drags with `drag` in place of the face's own travel.
@@ -446,40 +481,87 @@ impl<'a, V: Value> ValueControl<'a, V> {
     pub fn show(mut self, ui: &mut Ui, t: &Tokens) -> Response {
         let id = self.v.hit_id();
         let before = clean_norm(self.v.norm());
-        let nudged = self.spec.face == ControlFace::Stepper && self.spec.nudge(ui, &mut self.v);
+        let disabled = self.spec.disabled;
+        let nudged =
+            !disabled && self.spec.face == ControlFace::Stepper && self.spec.nudge(ui, &mut self.v);
         let field = id.join("value");
         let already_editing = Cx::new(ui).state::<InlineEdit>(field).is_editing();
         let drag_open = Cx::new(ui).state::<DragValue<'_>>(id).live().is_some();
-        let run_drag_first = !already_editing
-            && (drag_open
-                || (self.spec.edit && self.spec.edit_trigger == EditTrigger::SingleClick));
-        let (edit, submitted) = if run_drag_first {
-            // Always let an open DragValue close its Begin/End bracket (and let SingleClick finish
-            // press/release cleanly) before checking whether inline edit should open.
-            let _ = Cx::new(ui).value(&mut self.v, &self.spec.travel());
-            self.spec.typed(ui, &mut self.v)
-        } else {
-            let result = self.spec.typed(ui, &mut self.v);
-            if result.0.is_none() {
-                let _ = Cx::new(ui).value(&mut self.v, &self.spec.travel());
+        let (edit, submitted) = if disabled {
+            if already_editing {
+                if ui.focused(field) {
+                    ui.blur();
+                }
+                let mut discard = String::new();
+                let _ = Cx::new(ui).run(field, &InlineEdit::new().valid(|_| false), &mut discard);
             }
-            result
+            // Still pump DragValue with `enabled(false)` so an open drag cancels and restores.
+            let _ = Cx::new(ui).value(&mut self.v, &self.spec.travel());
+            (None, false)
+        } else {
+            let run_drag_first = !already_editing
+                && (drag_open
+                    || (self.spec.edit && self.spec.edit_trigger == EditTrigger::SingleClick));
+            if run_drag_first {
+                // Always let an open DragValue close its Begin/End bracket (and let SingleClick finish
+                // press/release cleanly) before checking whether inline edit should open.
+                let _ = Cx::new(ui).value(&mut self.v, &self.spec.travel());
+                self.spec.typed(ui, &mut self.v)
+            } else {
+                let result = self.spec.typed(ui, &mut self.v);
+                if result.0.is_none() {
+                    let _ = Cx::new(ui).value(&mut self.v, &self.spec.travel());
+                }
+                result
+            }
         };
-        let live = Cx::new(ui).state::<DragValue<'_>>(id).live();
-        let dragging = edit.is_none() && live.is_some();
+        let live = if disabled {
+            None
+        } else {
+            Cx::new(ui).state::<DragValue<'_>>(id).live()
+        };
+        let dragging = !disabled && edit.is_none() && live.is_some();
         let after = clean_norm(self.v.norm());
         let norm = clean_norm(live.filter(|_| edit.is_none()).unwrap_or(after));
         let a11y = ui.accessibility();
         let memo = ui.memo_token();
         let mods = ui.mods();
+        let hovered = !disabled && ui.hovered(id);
+        let active = !disabled && ui.active(id);
         let is_spread = self.spec.spread || self.spec.readout_mode == ReadoutMode::Spread;
         let show_floating = dragging
             && (self.spec.floating_readout
                 || self.spec.readout_mode == ReadoutMode::FloatingOnDrag);
+
+        let wants_ticks = matches!(self.spec.face, ControlFace::Knob | ControlFace::Bar);
+        let auto_ticks: Option<(Cow<'_, [f32]>, bool)> =
+            if self.spec.ticks.is_some() || !wants_ticks {
+                None
+            } else if (dragging || hovered) && mods.command() {
+                self.v
+                    .snap_ticks()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| (s, true))
+                    .or_else(|| {
+                        self.v
+                            .detents()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (s, false))
+                    })
+            } else {
+                self.v
+                    .detents()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| (s, false))
+            };
+        let ticks: Option<(&[f32], bool)> = match (self.spec.ticks, auto_ticks.as_ref()) {
+            (Some(explicit), _) => Some(explicit),
+            (None, Some((cow, active_ticks))) => Some((cow.as_ref(), *active_ticks)),
+            (None, None) => None,
+        };
         let snap_active = show_floating
-            && (self.spec.ticks.is_some_and(|(_, active)| active)
-                || (mods.command()
-                    && (self.spec.ticks.is_some() || self.v.snapped(norm, mods).is_some())));
+            && (ticks.is_some_and(|(_, active_ticks)| active_ticks)
+                || (mods.command() && (ticks.is_some() || self.v.snapped(norm, mods).is_some())));
 
         let needs_name = a11y
             || show_floating
@@ -510,6 +592,76 @@ impl<'a, V: Value> ValueControl<'a, V> {
             String::new()
         };
 
+        let live_mod_norm: Option<f64> = match self.spec.modulation {
+            Some(Modulation::Reach(reach)) => reach.live.and_then(|live_v| {
+                if live_v.is_finite() {
+                    let clamped = f64::from(live_v.clamp(0.0, 1.0));
+                    ((clamped - norm).abs() > 1e-4).then_some(clamped)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        let wants_hover_report = !disabled && !self.spec.no_hover_info && (hovered || active);
+        let mod_live: Option<String> = if show_floating || wants_hover_report {
+            live_mod_norm
+                .and_then(|n| self.v.format_at(n))
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if wants_hover_report {
+            let hover_name: Cow<'_, str> = if !name.is_empty() {
+                Cow::Borrowed(name.as_str())
+            } else {
+                self.v.label()
+            };
+            let hover_desc: Cow<'_, str> = match self.spec.description.as_deref() {
+                Some(desc) => Cow::Borrowed(desc),
+                None => self.v.description(),
+            };
+            let hints = self.spec.hover_hints.unwrap_or(ParamHintFlags::STANDARD);
+            report_hover_str(
+                ui,
+                id,
+                hover_name.as_ref(),
+                hover_desc.as_ref(),
+                hints,
+                |buf| {
+                    if !text.is_empty() {
+                        buf.push_str(&text);
+                    } else {
+                        buf.push_str(&self.spec.shown(&self.v));
+                    }
+                },
+                mod_live.as_deref(),
+            );
+        }
+
+        let auto_reserve_text: Option<Arc<str>> =
+            if self.spec.auto_reserve && self.spec.reserve.is_none() && self.spec.choices.is_none()
+            {
+                let cache = ui.local::<AutoReserveCache>(id.join("auto_reserve"));
+                if !cache.populated {
+                    cache.text = self
+                        .v
+                        .widest_text()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Arc::<str>::from(s.as_ref()));
+                    cache.populated = true;
+                }
+                cache.text.clone()
+            } else {
+                None
+            };
+        let reserve: Option<&str> = self
+            .spec
+            .reserve
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(auto_reserve_text.as_deref());
+
         let bipolar = self.spec.bipolar.unwrap_or_else(|| self.v.bipolar());
         let polarity = if bipolar {
             Polarity::Bipolar
@@ -527,19 +679,22 @@ impl<'a, V: Value> ValueControl<'a, V> {
             id,
             name,
             text,
+            mod_live,
+            reserve,
+            ticks,
             norm,
             polarity,
             origin,
-            hover: hover(ui, t, id),
-            press: press(ui, t, id),
-            focus: ui.focus_visible(id),
+            hover: if disabled { 0.0 } else { hover(ui, t, id) },
+            press: if disabled { 0.0 } else { press(ui, t, id) },
+            focus: !disabled && ui.focus_visible(id),
             dragging,
             a11y,
             mods,
             is_spread,
             show_floating,
             snap_active,
-            clickable: self.spec.edit && self.spec.choices.is_none(),
+            clickable: !disabled && self.spec.edit && self.spec.choices.is_none(),
             edit,
             spec: &self.spec,
         };
@@ -549,6 +704,12 @@ impl<'a, V: Value> ValueControl<'a, V> {
             el: draw.el(ui),
         }
     }
+}
+
+#[derive(Default)]
+struct AutoReserveCache {
+    populated: bool,
+    text: Option<Arc<str>>,
 }
 
 #[inline]
@@ -587,6 +748,9 @@ impl Spec<'_> {
             )
         {
             dv = dv.alt_click(AltClick::Type);
+        }
+        if self.disabled {
+            dv = dv.enabled(false);
         }
         dv
     }
@@ -897,6 +1061,9 @@ struct Draw<'d, 'a> {
     id: Id,
     name: String,
     text: String,
+    mod_live: Option<String>,
+    reserve: Option<&'d str>,
+    ticks: Option<(&'d [f32], bool)>,
     norm: f64,
     polarity: Polarity,
     origin: f32,
@@ -932,15 +1099,23 @@ impl Draw<'_, '_> {
             } else {
                 self.id
             };
+            let readout_text: Cow<'_, str> = match self.mod_live.as_deref() {
+                Some(live) if self.text.is_empty() => Cow::Borrowed(live),
+                Some(live) => Cow::Owned(format!("{} → {live}", self.text)),
+                None => Cow::Borrowed(self.text.as_str()),
+            };
             let pill = drag_readout(
                 self.t,
                 anchor,
                 self.name.as_str(),
-                self.text.as_str(),
+                readout_text.as_ref(),
                 self.mods.shift,
                 self.snap_active,
             );
             el.children.push(pill);
+        }
+        if self.spec.disabled {
+            el = el.disabled().opacity(0.42);
         }
         el
     }
@@ -949,10 +1124,17 @@ impl Draw<'_, '_> {
     fn grip(&self, el: El, cursor: Cursor) -> El {
         let el = if self.a11y {
             el.control(A11y::new(self.name.as_str(), "slider").value(self.text.as_str()))
+        } else if self.spec.disabled {
+            el
         } else {
             el.focusable()
         };
-        el.cursor(cursor).id(self.id)
+        let el = if self.spec.disabled {
+            el.disabled()
+        } else {
+            el.cursor(cursor)
+        };
+        el.id(self.id)
     }
 
     fn height(&self) -> f32 {
@@ -986,8 +1168,8 @@ impl Draw<'_, '_> {
             let mut el = mono(&self.text);
             if let Some(choices) = self.spec.choices {
                 el = el.reserve_all(choices.iter().map(|s| (*s).to_owned()).collect());
-            } else if let Some(ref sample) = self.spec.reserve {
-                el = el.reserve(sample.as_ref());
+            } else if let Some(sample) = self.reserve {
+                el = el.reserve(sample);
             }
             return if clicks && self.clickable {
                 row([el]).center().cursor(Cursor::Text).id(field)
@@ -1035,7 +1217,7 @@ impl Draw<'_, '_> {
             .press(self.press)
             .focus(self.focus)
             .size(t.size.knob * self.spec.size.scale());
-        if let Some((ticks, active)) = self.spec.ticks {
+        if let Some((ticks, active)) = self.ticks {
             face = face.ticks(ticks, active);
         }
         face = match self.spec.modulation {
@@ -1251,8 +1433,8 @@ impl Draw<'_, '_> {
             let mut el = ink_text(t, self.text.as_str(), Type::Label, Face::Mono, ink).lines(1);
             if let Some(choices) = self.spec.choices {
                 el = el.reserve_all(choices.iter().map(|s| (*s).to_owned()).collect());
-            } else if let Some(ref sample) = self.spec.reserve {
-                el = el.reserve(sample.as_ref());
+            } else if let Some(sample) = self.reserve {
+                el = el.reserve(sample);
             }
             el
         } else {
@@ -1263,7 +1445,7 @@ impl Draw<'_, '_> {
     fn bar_paint(&self, vertical: bool, bar_fill: Color, ink: Color) -> (BarPaint, u64) {
         let t = self.t;
         let norm = (self.norm as f32).clamp(0.0, 1.0);
-        let ticks = self.spec.ticks.map_or(BarTicks::NONE, |(at, active)| {
+        let ticks = self.ticks.map_or(BarTicks::NONE, |(at, active)| {
             BarTicks::from_slice(at, active)
         });
         let detent_color = if ticks.active {
@@ -1344,6 +1526,7 @@ impl Draw<'_, '_> {
                 .bool(vertical)
                 .bool(spread)
                 .bool(self.dragging)
+                .bool(self.spec.disabled)
                 .f32(bar_h)
                 .color(ink)
                 .f32(t.text.label)
@@ -1366,8 +1549,8 @@ impl Draw<'_, '_> {
                 for c in choices {
                     mk = mk.str(c);
                 }
-            } else if let Some(ref sample) = self.spec.reserve {
-                mk = mk.u64(u64::MAX).str(sample.as_ref());
+            } else if let Some(sample) = self.reserve {
+                mk = mk.u64(u64::MAX).str(sample);
             } else {
                 mk = mk.u64(0);
             }
@@ -1411,8 +1594,18 @@ impl Draw<'_, '_> {
             .grow(1.0);
         let middle = self.grip(middle, Cursor::NsResize);
         let ends = !self.spec.wrap;
-        let dec = self.button(ui, "dec", Symbol::Minus, ends && self.norm <= 0.0);
-        let inc = self.button(ui, "inc", Symbol::Plus, ends && self.norm >= 1.0);
+        let dec = self.button(
+            ui,
+            "dec",
+            Symbol::Minus,
+            self.spec.disabled || (ends && self.norm <= 0.0),
+        );
+        let inc = self.button(
+            ui,
+            "inc",
+            Symbol::Plus,
+            self.spec.disabled || (ends && self.norm >= 1.0),
+        );
         let el = row([dec, middle, inc])
             .align(Align::Stretch)
             .h(self.height())
@@ -1423,8 +1616,17 @@ impl Draw<'_, '_> {
     fn button(&self, ui: &mut Ui, part: &'static str, mark: Symbol, spent: bool) -> El {
         let t = self.t;
         let id = self.id.join(part);
-        let (h, p) = (hover(ui, t, id), press(ui, t, id));
-        let state = State::interactive(h > 0.0, p > 0.0, ui.focus_visible(id), false);
+        let (h, p) = if self.spec.disabled {
+            (0.0, 0.0)
+        } else {
+            (hover(ui, t, id), press(ui, t, id))
+        };
+        let state = State::interactive(
+            h > 0.0,
+            p > 0.0,
+            !self.spec.disabled && ui.focus_visible(id),
+            self.spec.disabled,
+        );
         let surf = plane::surface(t, Role::Control, Role::Field, Emphasis::Quiet, state, h, p);
         let ink = t.tone(Tone::Dim).mix(surf.ink, h);
         let ink = if spent { ink.with_alpha(0.35) } else { ink };
@@ -1438,8 +1640,15 @@ impl Draw<'_, '_> {
                 _ => "Increase",
             };
             el.control(A11y::new(format!("{verb} {}", self.name), "button"))
+        } else if self.spec.disabled {
+            el
         } else {
             el.focusable()
+        };
+        let el = if self.spec.disabled {
+            el.disabled()
+        } else {
+            el
         };
         el.id(id)
     }

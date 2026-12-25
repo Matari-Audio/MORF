@@ -27,8 +27,8 @@ pub use button::{
 pub use choice::{Choice, ChoiceOption, choice, choice_value, option};
 pub use info_strip::{ParamHintFlags, ParamMeta, hover_tip_line, info_strip, report_hover};
 pub use knob::{
-    DialGlyph, Knob, KnobBody, KnobFace, KnobStyle, KnobValuePill, MAX_TICKS, Pointer, knob,
-    knob_face, knob_with,
+    DialGlyph, Knob, KnobBody, KnobCaptions, KnobFace, KnobStyle, KnobValuePill, MAX_TICKS,
+    Pointer, knob, knob_disabled, knob_face, knob_with,
 };
 pub use morf_kit::{Dial, DialStyle, dial};
 pub use morf_kit::{ModReach, ModSpan, Polarity, Tokens, Tone, Value};

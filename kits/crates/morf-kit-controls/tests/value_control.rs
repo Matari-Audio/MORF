@@ -1622,3 +1622,357 @@ fn nan_norm_does_not_report_spurious_changed_on_idle() {
         "NaN Value::norm() must sanitize to 0.0 and not report changed == true on idle"
     );
 }
+
+#[test]
+fn auto_ticks_and_hover_info_do_zero_idle_work_and_wire_mod_live_to_info_strip_and_drag_readout() {
+    use std::borrow::Cow;
+    use std::cell::Cell;
+
+    use morf_kit::ScalarValue;
+    use morf_kit::snap::{SnapMode, SnapSpec};
+    use morf_kit_controls::{ParamHintFlags, info_strip};
+
+    struct Instrumented<'a> {
+        inner: ScalarValue<'a>,
+        snap_ticks_calls: &'a Cell<usize>,
+        desc_calls: &'a Cell<usize>,
+        format_at_calls: &'a Cell<usize>,
+    }
+
+    impl Value for Instrumented<'_> {
+        fn id(&self) -> String {
+            Value::id(&self.inner)
+        }
+        fn name(&self) -> String {
+            Value::name(&self.inner)
+        }
+        fn hit_id(&self) -> morf::Id {
+            Value::hit_id(&self.inner)
+        }
+        fn label(&self) -> Cow<'static, str> {
+            Value::label(&self.inner)
+        }
+        fn description(&self) -> Cow<'static, str> {
+            self.desc_calls.set(self.desc_calls.get() + 1);
+            Value::description(&self.inner)
+        }
+        fn norm(&self) -> f64 {
+            Value::norm(&self.inner)
+        }
+        fn default_norm(&self) -> f64 {
+            Value::default_norm(&self.inner)
+        }
+        fn bipolar(&self) -> bool {
+            Value::bipolar(&self.inner)
+        }
+        fn steps(&self) -> usize {
+            Value::steps(&self.inner)
+        }
+        fn text(&self) -> String {
+            Value::text(&self.inner)
+        }
+        fn format_at(&self, norm: f64) -> Option<String> {
+            self.format_at_calls.set(self.format_at_calls.get() + 1);
+            Value::format_at(&self.inner, norm)
+        }
+        fn widest_text(&self) -> Option<Cow<'static, str>> {
+            Value::widest_text(&self.inner)
+        }
+        fn snap_ticks(&self) -> Option<Cow<'_, [f32]>> {
+            self.snap_ticks_calls.set(self.snap_ticks_calls.get() + 1);
+            Value::snap_ticks(&self.inner)
+        }
+        fn detents(&self) -> Option<Cow<'_, [f32]>> {
+            Value::detents(&self.inner)
+        }
+        fn parse(&self, text: &str) -> Option<f64> {
+            Value::parse(&self.inner, text)
+        }
+        fn snapped(&self, norm: f64, mods: Mods) -> Option<f64> {
+            Value::snapped(&self.inner, norm, mods)
+        }
+        fn snapped_detail(&self, norm: f64, mods: Mods) -> Option<(f64, SnapMode)> {
+            Value::snapped_detail(&self.inner, norm, mods)
+        }
+        fn begin(&mut self) {
+            Value::begin(&mut self.inner);
+        }
+        fn set(&mut self, norm: f64) {
+            Value::set(&mut self.inner, norm);
+        }
+        fn end(&mut self) {
+            Value::end(&mut self.inner);
+        }
+    }
+
+    let t = Tokens::studio();
+    let mut gain = 0.0_f64;
+    let snap_ticks_calls = Cell::new(0usize);
+    let desc_calls = Cell::new(0usize);
+    let format_at_calls = Cell::new(0usize);
+
+    let mut build = |ui: &mut Ui| {
+        let v = Instrumented {
+            inner: ScalarValue::new("gain", &mut gain, -24.0..=24.0)
+                .label("Gain")
+                .description("Master trim")
+                .default(0.0)
+                .unit(" dB")
+                .widest_text("-24.00 dB")
+                .snap(SnapSpec::db(-24.0, 24.0)),
+            snap_ticks_calls: &snap_ticks_calls,
+            desc_calls: &desc_calls,
+            format_at_calls: &format_at_calls,
+        };
+        let ctl = bar_slider(v)
+            .modulated(ModReach::new(0.25, 0.75).with_live(Some(0.75)))
+            .floating_readout(true)
+            .hover_hints(ParamHintFlags::FINE | ParamHintFlags::SNAP)
+            .el(ui, &t);
+        let strip = info_strip(ui, &t, "Idle");
+        col([ctl, strip]).gap(12.0).pad(48.0).w(480.0).h(200.0)
+    };
+
+    let mut h = Host::new(&mut build);
+    // Idle frames far from the control: ZERO snap_ticks, ZERO description, ZERO format_at.
+    for _ in 0..3 {
+        h.go(Vec2::new(4.0, 4.0), &mut build);
+    }
+    assert_eq!(
+        snap_ticks_calls.get(),
+        0,
+        "idle frames must never call snap_ticks"
+    );
+    assert_eq!(
+        desc_calls.get(),
+        0,
+        "unhovered frames must never call description"
+    );
+    assert_eq!(
+        format_at_calls.get(),
+        0,
+        "unhovered frames must never call format_at"
+    );
+    assert!(scene_texts(&h.bench.ui).iter().any(|s| s == "Idle"));
+
+    // Hovering without Ctrl: populates info_strip (name, value, -> mod live, description, custom hints),
+    // still ZERO snap_ticks calls.
+    let c = h.centre("gain");
+    h.go(c, &mut build);
+    assert_eq!(
+        snap_ticks_calls.get(),
+        0,
+        "hover without Ctrl must not call snap_ticks"
+    );
+    assert!(desc_calls.get() >= 1);
+    assert!(format_at_calls.get() >= 1);
+    let hover_texts = scene_texts(&h.bench.ui);
+    assert!(
+        hover_texts.iter().any(|s| s == "Master trim"),
+        "{hover_texts:?}"
+    );
+    assert!(
+        hover_texts.iter().any(|s| s == "→ 12.00 dB"),
+        "{hover_texts:?}"
+    );
+    assert!(
+        hover_texts.iter().any(|s| s == "Shift Fine · Ctrl Snap"),
+        "{hover_texts:?}"
+    );
+
+    // Holding Ctrl while hovering invokes snap_ticks for coarse tick painting.
+    h.bench.frame(
+        Input {
+            pointer: PointerInput {
+                pos: Some(c),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        },
+        &mut build,
+    );
+    assert!(
+        snap_ticks_calls.get() >= 1,
+        "hover + Ctrl must request snap_ticks"
+    );
+
+    // Dragging with modulation displays compact `base → live` inside drag_readout pill!
+    h.press(c, &mut build);
+    h.go(Vec2::new(c.x + 12.0, c.y), &mut build);
+    let drag_texts = scene_texts(&h.bench.ui);
+    assert!(
+        drag_texts.iter().any(|s| s.contains(" → 12.00 dB")),
+        "drag_readout must show `base → live` for modulated control: {drag_texts:?}"
+    );
+    h.release(Vec2::new(c.x + 12.0, c.y), &mut build);
+
+    // `.no_hover_info()` suppresses automatic info_strip reporting, and `.description(...)` overrides it.
+    let mut gain2 = 0.0_f64;
+    let mut build_no_info = |ui: &mut Ui| {
+        let v = ScalarValue::new("quiet", &mut gain2, -12.0..=12.0)
+            .label("Quiet")
+            .description("Hidden");
+        let ctl = bar_slider(v).no_hover_info().el(ui, &t);
+        let strip = info_strip(ui, &t, "Idle");
+        col([ctl, strip]).gap(12.0).pad(20.0).w(400.0).h(140.0)
+    };
+    let mut hq = Host::new(&mut build_no_info);
+    let cq = hq.centre("quiet");
+    hq.go(cq, &mut build_no_info);
+    assert!(
+        scene_texts(&hq.bench.ui).iter().any(|s| s == "Idle"),
+        "no_hover_info must keep info_strip idle: {:?}",
+        scene_texts(&hq.bench.ui)
+    );
+
+    let mut gain3 = 0.0_f64;
+    let mut build_override = |ui: &mut Ui| {
+        let v = ScalarValue::new("ov", &mut gain3, -12.0..=12.0)
+            .label("Base")
+            .description("Original");
+        let ctl = bar_slider(v)
+            .label("CustomName")
+            .description("Overridden description")
+            .el(ui, &t);
+        let strip = info_strip(ui, &t, "Idle");
+        col([ctl, strip]).gap(12.0).pad(20.0).w(400.0).h(140.0)
+    };
+    let mut ho = Host::new(&mut build_override);
+    let co = ho.centre("ov");
+    ho.go(co, &mut build_override);
+    let ov_texts = scene_texts(&ho.bench.ui);
+    assert!(ov_texts.iter().any(|s| s == "CustomName"), "{ov_texts:?}");
+    assert!(
+        ov_texts.iter().any(|s| s == "Overridden description"),
+        "{ov_texts:?}"
+    );
+}
+
+#[test]
+fn auto_reserve_locks_width_from_value_widest_text() {
+    use morf_kit::ScalarValue;
+
+    let t = Tokens::studio();
+    let measure = |val: f64| {
+        let mut raw = val;
+        let mut build = |ui: &mut Ui| {
+            let v = ScalarValue::new("gain", &mut raw, -96.0..=12.0)
+                .label("Gain")
+                .unit(" dB")
+                .widest_text("-96.00 dB");
+            col([bar_slider(v).spread().auto_reserve().el(ui, &t).id("wrap")])
+                .pad(12.0)
+                .align(morf::prelude::Align::Start)
+        };
+        Host::new(&mut build).bench.rect("wrap").w
+    };
+    let w_short = measure(0.0);
+    let w_long = measure(-96.0);
+    assert!(
+        (w_short - w_long).abs() < 0.5,
+        ".auto_reserve() must lock width from widest_text ({w_short} vs {w_long})"
+    );
+}
+
+#[test]
+fn value_control_disabled_cancels_mid_drag_and_blocks_transition_frame_edits() {
+    let t = Tokens::studio();
+    let mut v = Recorder::new("vc_dis", 0.35);
+    let disabled = std::cell::Cell::new(false);
+
+    let mut build = |ui: &mut Ui| {
+        page(
+            value(&mut v)
+                .face(ControlFace::Knob)
+                .disabled(disabled.get())
+                .el(ui, &t),
+        )
+    };
+    let mut h = Host::new(&mut build);
+    let c = h.centre("vc_dis");
+
+    // 1. Begin dragging while enabled.
+    h.press(c, &mut build);
+    let moved = Vec2::new(c.x, c.y - 28.0);
+    h.go(moved, &mut build);
+    assert!(h.bench.ui.active("vc_dis"));
+
+    // 2. Flip `.disabled(true)` mid-drag -> cancels and restores anchor 0.35 on the transition frame!
+    disabled.set(true);
+    h.go(Vec2::new(c.x, c.y - 56.0), &mut build);
+    h.release(Vec2::new(c.x, c.y - 56.0), &mut build);
+
+    // 3. Subsequent press/drag while disabled does nothing.
+    h.press(c, &mut build);
+    h.go(Vec2::new(c.x, c.y - 40.0), &mut build);
+    h.release(Vec2::new(c.x, c.y - 40.0), &mut build);
+    drop(build);
+
+    assert!(
+        v.bracketed(),
+        "mid-drag disable must keep brackets balanced: {:?}",
+        v.calls
+    );
+    assert!(
+        (v.norm - 0.35).abs() < 1e-9,
+        "mid-drag disable must restore 0.35, got {}",
+        v.norm
+    );
+}
+
+#[test]
+fn drag_readout_with_empty_base_text_and_mod_live_omits_leading_arrow() {
+    struct EmptyTextModVal(f64);
+    impl Value for EmptyTextModVal {
+        fn id(&self) -> String {
+            "empty_mod".to_owned()
+        }
+        fn name(&self) -> String {
+            "EmptyMod".to_owned()
+        }
+        fn norm(&self) -> f64 {
+            self.0
+        }
+        fn text(&self) -> String {
+            String::new()
+        }
+        fn format_at(&self, _norm: f64) -> Option<String> {
+            Some("440 Hz".to_owned())
+        }
+        fn begin(&mut self) {}
+        fn set(&mut self, n: f64) {
+            self.0 = n;
+        }
+        fn end(&mut self) {}
+    }
+
+    let t = Tokens::studio();
+    let mut v = EmptyTextModVal(0.25);
+    let mut build = |ui: &mut Ui| {
+        col([bar_slider(&mut v)
+            .modulated(ModReach::new(0.2, 0.8).with_live(Some(0.75)))
+            .floating_readout(true)
+            .el(ui, &t)])
+        .pad(48.0)
+        .w(320.0)
+        .h(200.0)
+    };
+    let mut h = Host::new(&mut build);
+    let c = h.centre("empty_mod");
+    h.press(c, &mut build);
+    h.go(Vec2::new(c.x + 12.0, c.y), &mut build);
+    let texts = scene_texts(&h.bench.ui);
+    assert!(
+        texts.iter().any(|s| s == "440 Hz"),
+        "expected bare live value without leading arrow: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|s| s.starts_with(" → ")),
+        "must not emit leading arrow when base text is empty: {texts:?}"
+    );
+    h.release(Vec2::new(c.x + 12.0, c.y), &mut build);
+}

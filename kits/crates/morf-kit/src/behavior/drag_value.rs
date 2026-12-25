@@ -205,6 +205,11 @@ impl<'a> DragValue<'a> {
         self.enabled = on;
         self
     }
+    /// Whether pointer, wheel, and keyboard input are enabled on this drag configuration.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
     /// A press first moves the value to the pointer, as on a slider track.
     #[must_use]
     pub const fn jump(mut self) -> Self {

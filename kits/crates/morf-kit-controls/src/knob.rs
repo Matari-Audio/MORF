@@ -2,6 +2,8 @@
 //! or hollow donut body, and optional pointer. Every length is a share of the
 //! face radius, so one style fits every knob size.
 
+use std::borrow::Cow;
+
 use morf::Id;
 use morf::geometry::Point;
 use morf::prelude::{A11y, Align, Color, Cursor, El, IntoEl, Len, Pin, XS, col, row};
@@ -24,6 +26,24 @@ pub enum KnobValuePill {
     Above,
     /// Floating pill pinned centered below the knob (`PinEdge::Bottom`).
     Below,
+}
+
+/// Where a [`Knob`] places its label and live value readout relative to the dial face.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KnobCaptions {
+    /// Label below the dial, value readout beneath the label (classic default).
+    #[default]
+    Below,
+    /// Value readout immediately below the dial, label beneath the readout (machined default).
+    BelowReadoutTop,
+    /// Label left and value readout right in a single row below the dial.
+    Split,
+    /// Label stacked over value readout to the right of the dial.
+    InlineRight,
+    /// Value readout only, placed inline to the right of the dial.
+    InlineValueOnly,
+    /// Dial face only; hides both label and value readout.
+    None,
 }
 
 /// Centered procedural vector icon for hollow icon-ring dials ([`KnobStyle::hollow_ring`]).
@@ -341,6 +361,12 @@ pub struct Knob<'t> {
     mod_reach: Option<ModReach>,
     glyph: Option<DialGlyph>,
     value_pill: KnobValuePill,
+    size: Option<f32>,
+    ticks: Ticks,
+    ring_color: Option<Color>,
+    disabled: bool,
+    reserve_readout: Option<Cow<'t, str>>,
+    captions: Option<KnobCaptions>,
     fill: bool,
 }
 
@@ -354,6 +380,9 @@ impl std::fmt::Debug for Knob<'_> {
             .field("modulation", &self.modulation)
             .field("glyph", &self.glyph)
             .field("value_pill", &self.value_pill)
+            .field("size", &self.size)
+            .field("disabled", &self.disabled)
+            .field("captions", &self.captions)
             .finish_non_exhaustive()
     }
 }
@@ -363,7 +392,17 @@ pub fn knob<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -
     knob_with(ui, t, v, &DragValue::knob().no_wheel())
 }
 
-/// A [`knob`] dragged with `drag`.
+/// A disabled [`knob`] that cancels any open drag, rejects pointer/wheel/keyboard input on the
+/// transition frame, and renders dimmed.
+pub fn knob_disabled<'t, V: Value + 't>(
+    ui: &mut morf::Ui,
+    t: &'t Tokens,
+    v: &'t mut V,
+) -> Knob<'t> {
+    knob_with(ui, t, v, &DragValue::knob().no_wheel().enabled(false))
+}
+
+/// A [`knob`] dragged with `drag`. Mirrors `!drag.is_enabled()` into the knob's disabled state.
 pub fn knob_with<'t, V: Value + 't>(
     ui: &mut morf::Ui,
     t: &'t Tokens,
@@ -395,11 +434,17 @@ pub fn knob_with<'t, V: Value + 't>(
         mod_reach: None,
         glyph: None,
         value_pill: KnobValuePill::Off,
+        size: None,
+        ticks: Ticks::NONE,
+        ring_color: None,
+        disabled: !drag.is_enabled(),
+        reserve_readout: None,
+        captions: None,
         fill: false,
     }
 }
 
-impl Knob<'_> {
+impl<'t> Knob<'t> {
     #[must_use]
     pub fn style(mut self, style: KnobStyle) -> Self {
         self.style = style;
@@ -455,6 +500,72 @@ impl Knob<'_> {
     pub fn hover_value_pill(self) -> Self {
         self.value_pill(KnobValuePill::Above)
     }
+    /// Overrides the dial face diameter in logical pixels (defaults to `Tokens::size.knob`).
+    #[must_use]
+    pub fn size(mut self, px: f32) -> Self {
+        if px.is_finite() && px > 0.0 {
+            self.size = Some(px);
+        }
+        self
+    }
+    /// Draws snap/detent tick marks at normalized positions `at` (`0.0..=1.0`) on supported
+    /// faces (`Donut`, `Machined`, `Floating`). Brighter while `active`.
+    #[must_use]
+    pub fn ticks(mut self, at: &[f32], active: bool) -> Self {
+        self.ticks = Ticks::new(at, active);
+        self
+    }
+    /// Overrides the body (cap / donut ring) colour in place of `KnobStyle::face`.
+    #[must_use]
+    pub fn ring_color(mut self, c: Color) -> Self {
+        self.ring_color = Some(c);
+        self
+    }
+    /// Visually dims the knob and disables hit-testing/focus on the emitted element.
+    ///
+    /// Note: [`knob`] and [`knob_with`] drive [`DragValue`] before returning [`Knob`], so calling
+    /// `.disabled(true)` after [`knob`] cannot cancel an already-open drag or block input on the
+    /// transition frame. For immediate mid-drag cancellation and transition-frame gating, pass
+    /// `DragValue::knob().enabled(!disabled)` to [`knob_with`], call [`knob_disabled`], or use
+    /// [`crate::ValueControl::disabled`].
+    #[must_use]
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+    /// Reserves minimum readout width using `sample` (e.g. `"-24.0 dB"`) so live value updates
+    /// never shift neighbouring controls. Empty strings are ignored.
+    #[must_use]
+    pub fn reserve_readout(mut self, sample: impl Into<Cow<'t, str>>) -> Self {
+        let sample = sample.into();
+        self.reserve_readout = (!sample.is_empty()).then_some(sample);
+        self
+    }
+    /// Chooses caption placement relative to the dial face, overriding `KnobStyle::{captions,
+    /// readout_above}`.
+    #[must_use]
+    pub fn captions(mut self, mode: KnobCaptions) -> Self {
+        self.captions = Some(mode);
+        self
+    }
+    /// Places the value readout above the label beneath the face (`KnobStyle::readout_above`).
+    /// Also updates [`Self::captions`] when it is already set to [`KnobCaptions::Below`] or
+    /// [`KnobCaptions::BelowReadoutTop`].
+    #[must_use]
+    pub fn readout_above(mut self, above: bool) -> Self {
+        self.style.readout_above = above;
+        if matches!(
+            self.captions,
+            Some(KnobCaptions::Below | KnobCaptions::BelowReadoutTop)
+        ) {
+            self.captions = Some(if above {
+                KnobCaptions::BelowReadoutTop
+            } else {
+                KnobCaptions::Below
+            });
+        }
+        self
+    }
     /// The face fills the box its parent gives it, captions included, instead of the knob size.
     #[must_use]
     pub fn fill(mut self) -> Self {
@@ -495,11 +606,11 @@ impl Knob<'_> {
             mod_reach: self.mod_reach,
             glyph: self.glyph,
             norm,
-            hover: self.hover,
-            press: self.press,
+            hover: if self.disabled { 0.0 } else { self.hover },
+            press: if self.disabled { 0.0 } else { self.press },
             focus: false,
-            ticks: Ticks::NONE,
-            ring: None,
+            ticks: self.ticks,
+            ring: self.ring_color,
         };
         let pal = resolve_face(t, &args);
         let fkey = face_key(t, &args, &pal);
@@ -515,11 +626,15 @@ impl Knob<'_> {
         let mut el = row([ring, readout.pass_through()])
             .gap(XS)
             .align(Align::Center)
-            .radius(t.radius.pill)
-            .cursor(Cursor::NsResize);
-        if self.focus {
-            // Capsule has no opaque fill; Ring::Inset avoids a solid focus-color rectangle behind it.
-            el = plane::apply_ring(el, t, Ring::Inset);
+            .radius(t.radius.pill);
+        if self.disabled {
+            el = el.disabled().opacity(0.42);
+        } else {
+            el = el.cursor(Cursor::NsResize);
+            if self.focus {
+                // Capsule has no opaque fill; Ring::Inset avoids a solid focus-color rectangle behind it.
+                el = plane::apply_ring(el, t, Ring::Inset);
+            }
         }
         el.control(a11y).id(self.id)
     }
@@ -698,19 +813,24 @@ impl Ticks {
     };
 
     fn new(at: &[f32], active: bool) -> Self {
-        if at.len() > MAX_TICKS {
-            return Self::NONE;
+        let mut buf = [0.0_f32; MAX_TICKS];
+        let mut len = 0usize;
+        for &raw in at {
+            if !raw.is_finite() {
+                continue;
+            }
+            if len >= MAX_TICKS {
+                return Self::NONE;
+            }
+            buf[len] = raw.clamp(0.0, 1.0);
+            len += 1;
         }
-        let Ok(len) = u8::try_from(at.len()) else {
-            return Self::NONE;
-        };
-        let mut t = Self {
-            len,
+        buf[..len].sort_by(f32::total_cmp);
+        Self {
+            at: buf,
+            len: len as u8,
             active,
-            ..Self::NONE
-        };
-        t.at[..at.len()].copy_from_slice(at);
-        t
+        }
     }
 
     fn as_slice(&self) -> &[f32] {
@@ -898,11 +1018,10 @@ fn face_key(t: &Tokens, a: &FaceArgs, p: &FacePalette) -> u64 {
             .opt_color(mp.pointer_backing),
         None => k.u64(0),
     };
-    let k = a
-        .ticks
-        .as_slice()
-        .iter()
-        .fold(k.u64(u64::from(a.ticks.len)), |k, &at| k.f32(at));
+    let k = a.ticks.as_slice().iter().fold(
+        k.u64(u64::from(a.ticks.len)).bool(a.ticks.active),
+        |k, &at| k.f32(at),
+    );
     let k = a
         .modulation
         .map_or_else(|| k.u64(0), |m| k.u64(1).f32(m.delta));
@@ -1459,12 +1578,7 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
     })
 }
 
-fn build_value_pill(t: &Tokens, id: Id, placement: KnobValuePill, text: String) -> Option<El> {
-    let pin = match placement {
-        KnobValuePill::Off => return None,
-        KnobValuePill::Above => Pin::to(id).above().align_center().gap(t.space.xs),
-        KnobValuePill::Below => Pin::to(id).below().align_center().gap(t.space.xs),
-    };
+fn value_pill_surface(t: &Tokens) -> plane::Surface {
     let mut surf = plane::surface(
         t,
         Role::Floating,
@@ -1476,6 +1590,21 @@ fn build_value_pill(t: &Tokens, id: Id, placement: KnobValuePill, text: String) 
     );
     surf.radius = t.radius.control;
     surf.edge = Some((t.tone(Tone::Hairline), t.stroke.hairline));
+    surf
+}
+
+fn build_value_pill(
+    t: &Tokens,
+    id: Id,
+    placement: KnobValuePill,
+    text: String,
+    surf: &plane::Surface,
+) -> Option<El> {
+    let pin = match placement {
+        KnobValuePill::Off => return None,
+        KnobValuePill::Above => Pin::to(id).above().align_center().gap(t.space.xs),
+        KnobValuePill::Below => Pin::to(id).below().align_center().gap(t.space.xs),
+    };
     let label = ink_text(t, text, Type::Caption, Face::Mono, t.tone(Tone::Ink))
         .lines(1)
         .pass_through();
@@ -1483,10 +1612,10 @@ fn build_value_pill(t: &Tokens, id: Id, placement: KnobValuePill, text: String) 
         .center()
         .pad((t.space.s, t.space.xxs.max(2.0)))
         .plane(morf_kit::PlaneRole::Overlay)
-        .id(Id::of(&format!("{}::value_pill", id.as_str())))
+        .id(id.join("value_pill"))
         .pass_through()
         .pin(pin);
-    Some(plane::apply(pill, &surf))
+    Some(plane::apply(pill, surf))
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal memo builder")]
@@ -1495,28 +1624,45 @@ fn build_knob(
     args: &FaceArgs,
     pal: &FacePalette,
     fill: bool,
+    size: Option<f32>,
+    disabled: bool,
     fkey: u64,
     id: Id,
-    captions: Option<(std::borrow::Cow<'static, str>, String)>,
+    caption_mode: KnobCaptions,
+    label: Option<Cow<'static, str>>,
+    text: Option<String>,
+    reserve_readout: Option<Cow<'_, str>>,
     caption_surf: Option<plane::Surface>,
-    value_pill: Option<(KnobValuePill, String)>,
-    a11y: Option<(std::borrow::Cow<'static, str>, String)>,
+    value_pill: Option<(KnobValuePill, String, plane::Surface)>,
+    a11y: Option<(Cow<'static, str>, String)>,
 ) -> El {
     let face = face(t, args, pal, fkey);
+    let side = size.unwrap_or(t.size.knob);
+    let horizontal_captions = matches!(
+        caption_mode,
+        KnobCaptions::InlineRight | KnobCaptions::InlineValueOnly
+    );
     let face = if fill {
-        face.w(Len::Pct(100.0)).grow(1.0).basis(0.0)
-    } else {
-        face.size(t.size.knob, t.size.knob)
-    };
-    let el = if let Some((label, text)) = captions {
-        if args.style.readout_above {
-            col([
-                face,
-                ink_text(t, text, Type::Caption, Face::Mono, t.tone(Tone::Dim)),
-                ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Ink)),
-            ])
+        if horizontal_captions {
+            face.h(Len::Pct(100.0)).aspect(1.0)
         } else {
-            let val = ink_text(t, text, Type::Caption, Face::Mono, t.tone(Tone::Ink));
+            face.w(Len::Pct(100.0)).grow(1.0).basis(0.0)
+        }
+    } else {
+        face.size(side, side)
+    };
+    let make_val = |s: String, tone: Tone| {
+        let mut val = ink_text(t, s, Type::Caption, Face::Mono, t.tone(tone));
+        if let Some(ref sample) = reserve_readout {
+            val = val.reserve(sample.as_ref());
+        }
+        val
+    };
+    let el = match caption_mode {
+        KnobCaptions::Below => {
+            let label = label.unwrap_or_default();
+            let text = text.unwrap_or_default();
+            let val = make_val(text, Tone::Ink);
             let val = match caption_surf {
                 Some(ref cs) => {
                     plane::apply(row([val]).center().pad((t.space.xs, t.space.hair)), cs)
@@ -1528,11 +1674,50 @@ fn build_knob(
                 ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim)),
                 val,
             ])
+            .gap(t.space.xxs)
+            .align(Align::Center)
         }
-    } else {
-        col([face])
+        KnobCaptions::BelowReadoutTop => {
+            let label = label.unwrap_or_default();
+            let text = text.unwrap_or_default();
+            col([
+                face,
+                make_val(text, Tone::Dim),
+                ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Ink)),
+            ])
+            .gap(t.space.xxs)
+            .align(Align::Center)
+        }
+        KnobCaptions::Split => {
+            let label = label.unwrap_or_default();
+            let text = text.unwrap_or_default();
+            let footer = row([
+                ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1),
+                make_val(text, Tone::Ink).lines(1),
+            ])
+            .gap(t.space.s)
+            .align(Align::Center);
+            col([face, footer]).gap(t.space.xxs).align(Align::Center)
+        }
+        KnobCaptions::InlineRight => {
+            let label = label.unwrap_or_default();
+            let text = text.unwrap_or_default();
+            let meta = col([
+                ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1),
+                make_val(text, Tone::Ink).lines(1),
+            ])
+            .gap(t.space.hair)
+            .align(Align::Start);
+            row([face, meta]).gap(t.space.xs).align(Align::Center)
+        }
+        KnobCaptions::InlineValueOnly => {
+            let text = text.unwrap_or_default();
+            row([face, make_val(text, Tone::Ink).lines(1)])
+                .gap(t.space.xs)
+                .align(Align::Center)
+        }
+        KnobCaptions::None => col([face]).gap(t.space.xxs).align(Align::Center),
     };
-    let el = el.gap(t.space.xxs).align(Align::Center);
     let el = if fill {
         el.w(Len::Pct(100.0)).h(Len::Pct(100.0))
     } else {
@@ -1541,11 +1726,17 @@ fn build_knob(
     let el = match a11y {
         Some((label, text)) => el.control(A11y::new(label, "slider").value(text)),
         // No screen reader is attached, so there is no name to build.
+        None if disabled => el,
         None => el.focusable(),
     };
-    let mut el = el.cursor(Cursor::NsResize).id(id);
-    if let Some((placement, text)) = value_pill
-        && let Some(pill) = build_value_pill(t, id, placement, text)
+    let el = if disabled {
+        el.disabled().opacity(0.42)
+    } else {
+        el.cursor(Cursor::NsResize)
+    };
+    let mut el = el.id(id);
+    if let Some((placement, pill_text, ref pill_surf)) = value_pill
+        && let Some(pill) = build_value_pill(t, id, placement, pill_text, pill_surf)
     {
         el.children.push(pill);
     }
@@ -1562,25 +1753,40 @@ impl IntoEl for Knob<'_> {
             mod_reach: self.mod_reach,
             glyph: self.glyph,
             norm,
-            hover: self.hover,
-            press: self.press,
-            focus: self.focus,
-            ticks: Ticks::NONE,
-            ring: None,
+            hover: if self.disabled { 0.0 } else { self.hover },
+            press: if self.disabled { 0.0 } else { self.press },
+            focus: !self.disabled && self.focus,
+            ticks: self.ticks,
+            ring: self.ring_color,
         };
         let pal = resolve_face(t, &args);
         let fkey = face_key(t, &args, &pal);
-        let captions = self.style.captions.then(|| (self.v.label(), self.v.text()));
-        let show_pill = self.value_pill != KnobValuePill::Off
+        let caption_mode = self.captions.unwrap_or(if !self.style.captions {
+            KnobCaptions::None
+        } else if self.style.readout_above {
+            KnobCaptions::BelowReadoutTop
+        } else {
+            KnobCaptions::Below
+        });
+        let needs_label = matches!(
+            caption_mode,
+            KnobCaptions::Below
+                | KnobCaptions::BelowReadoutTop
+                | KnobCaptions::Split
+                | KnobCaptions::InlineRight
+        );
+        let needs_text = caption_mode != KnobCaptions::None;
+        let show_pill = !self.disabled
+            && self.value_pill != KnobValuePill::Off
             && (self.hover > 0.0 || self.press > 0.0 || self.hovered || self.active);
+        let label = needs_label.then(|| self.v.label());
+        let text = needs_text.then(|| self.v.text());
         let pill = show_pill.then(|| {
-            let text = captions
-                .as_ref()
-                .map_or_else(|| self.v.text(), |(_, s)| s.clone());
-            (self.value_pill, text)
+            let pill_text = text.as_ref().map_or_else(|| self.v.text(), Clone::clone);
+            (self.value_pill, pill_text, value_pill_surface(t))
         });
         let caption_surf =
-            (captions.is_some() && !self.style.readout_above && !t.chrome.hairline()).then(|| {
+            (caption_mode == KnobCaptions::Below && !t.chrome.hairline()).then(|| {
                 let mut cs = plane::surface(
                     t,
                     Role::Group,
@@ -1594,29 +1800,28 @@ impl IntoEl for Knob<'_> {
                 cs.radius = t.radius.control;
                 cs
             });
-        if self.a11y || show_pill {
-            let a11y = self.a11y.then(|| {
-                let label = captions
-                    .as_ref()
-                    .map_or_else(|| self.v.label(), |(l, _)| l.clone());
-                let text = captions
-                    .as_ref()
-                    .map(|(_, s)| s.clone())
-                    .or_else(|| pill.as_ref().map(|(_, s)| s.clone()))
-                    .unwrap_or_else(|| self.v.text());
-                (label, text)
-            });
+        if self.a11y {
+            let a11y_label = label.clone().unwrap_or_else(|| self.v.label());
+            let a11y_text = text
+                .clone()
+                .or_else(|| pill.as_ref().map(|(_, s, _)| s.clone()))
+                .unwrap_or_else(|| self.v.text());
             return build_knob(
                 t,
                 &args,
                 &pal,
                 self.fill,
+                self.size,
+                self.disabled,
                 fkey,
                 self.id,
-                captions,
+                caption_mode,
+                label,
+                text,
+                self.reserve_readout,
                 caption_surf,
                 pill,
-                a11y,
+                Some((a11y_label, a11y_text)),
             );
         }
         let slot = CanvasKey::new(0x4d4b_6e6f).of(&self.id).finish();
@@ -1624,41 +1829,80 @@ impl IntoEl for Knob<'_> {
             .u64(fkey)
             .u64(slot)
             .bool(self.fill)
-            .bool(self.style.readout_above)
-            .f32(t.space.xxs);
+            .bool(self.disabled)
+            .u64(caption_mode as u64)
+            .f32(t.space.xxs)
+            .f32(t.space.xs)
+            .f32(t.space.s)
+            .f32(t.space.hair);
         if !self.fill {
-            k = k.f32(t.size.knob);
+            k = k.f32(self.size.unwrap_or(t.size.knob));
         }
-        k = match &captions {
-            Some((label, text)) => {
-                let k = k
-                    .u64(1)
-                    .str(label)
-                    .str(text)
-                    .f32(t.text.caption)
-                    .color(t.tone(Tone::Dim))
-                    .color(t.tone(Tone::Ink))
-                    .font(t.fonts.get(Face::Body))
-                    .font(t.fonts.get(Face::Mono));
-                match &caption_surf {
-                    Some(cs) => plane::key(k.u64(1), cs).f32(t.space.xs).f32(t.space.hair),
-                    None => k.u64(0),
-                }
+        if needs_label || needs_text {
+            k = k
+                .u64(1)
+                .f32(t.text.caption)
+                .color(t.tone(Tone::Dim))
+                .color(t.tone(Tone::Ink))
+                .font(t.fonts.get(Face::Body))
+                .font(t.fonts.get(Face::Mono));
+            if let Some(ref l) = label {
+                k = k.u64(1).str(l);
+            } else {
+                k = k.u64(0);
             }
+            if let Some(ref txt) = text {
+                k = k.u64(1).str(txt);
+            } else {
+                k = k.u64(0);
+            }
+            if let Some(ref sample) = self.reserve_readout {
+                k = k.u64(1).str(sample.as_ref());
+            } else {
+                k = k.u64(0);
+            }
+            k = match &caption_surf {
+                Some(cs) => plane::key(k.u64(1), cs),
+                None => k.u64(0),
+            };
+        } else {
+            k = k.u64(0);
+        }
+        k = match &pill {
+            Some((placement, pill_text, pill_surf)) => plane::key(
+                k.u64(1)
+                    .u64(*placement as u64)
+                    .str(pill_text)
+                    .f32(t.text.caption)
+                    .color(t.tone(Tone::Ink))
+                    .font(t.fonts.get(Face::Mono)),
+                pill_surf,
+            ),
             None => k.u64(0),
         };
-        let (fill, id) = (self.fill, self.id);
+        let (fill, size, disabled, id, reserve_readout) = (
+            self.fill,
+            self.size,
+            self.disabled,
+            self.id,
+            self.reserve_readout,
+        );
         self.memo.memo(slot, k.finish(), move || {
             build_knob(
                 t,
                 &args,
                 &pal,
                 fill,
+                size,
+                disabled,
                 fkey,
                 id,
-                captions,
+                caption_mode,
+                label,
+                text,
+                reserve_readout,
                 caption_surf,
-                None,
+                pill,
                 None,
             )
         })
@@ -1983,5 +2227,395 @@ mod tests {
                 "{name}: more than MAX_TICKS ({MAX_TICKS}) ticks must draw none"
             );
         }
+    }
+
+    #[test]
+    fn knob_captions_all_six_variants_lay_out_and_render_distinctly() {
+        let mut t = Tokens::graphite();
+        morf_kit_data::studio_fonts::apply_studio_fonts(&mut t);
+
+        let measure = |mode: KnobCaptions| {
+            let mut v = Recorder::new("Cutoff", 0.5);
+            let mut b = Bench::new((220.0, 140.0));
+            let mut build = |ui: &mut morf::Ui| {
+                row([knob(ui, &t, &mut v).captions(mode).el()])
+                    .pad(12.0)
+                    .align(Align::Start)
+                    .w(Len::Fill)
+                    .h(Len::Fill)
+                    .fill(t.tone(Tone::Canvas))
+            };
+            b.frame(Default::default(), &mut build);
+            (b.rect("Cutoff"), b.render(1.0).data().to_vec())
+        };
+
+        let (r_below, px_below) = measure(KnobCaptions::Below);
+        let (r_top, px_top) = measure(KnobCaptions::BelowReadoutTop);
+        let (r_split, px_split) = measure(KnobCaptions::Split);
+        let (r_inline, px_inline) = measure(KnobCaptions::InlineRight);
+        let (r_inline_val, px_inline_val) = measure(KnobCaptions::InlineValueOnly);
+        let (r_none, px_none) = measure(KnobCaptions::None);
+
+        // None is a bare square dial of size t.size.knob.
+        assert!((r_none.w - t.size.knob).abs() < 0.5 && (r_none.h - t.size.knob).abs() < 0.5);
+        // Below and BelowReadoutTop stack vertically -> taller than bare dial.
+        assert!(r_below.h > r_none.h + 10.0, "{r_below:?} vs {r_none:?}");
+        assert!(r_top.h > r_none.h + 10.0, "{r_top:?} vs {r_none:?}");
+        // Split puts label and readout side-by-side below the dial -> one caption row tall (shorter than stacked Below).
+        assert!(r_split.w >= r_none.w, "{r_split:?} vs {r_none:?}");
+        assert!(
+            r_split.h > r_none.h && r_split.h < r_below.h,
+            "{r_split:?} vs {r_below:?}"
+        );
+        // InlineRight and InlineValueOnly sit beside the dial -> wider than bare, dial-height.
+        assert!(r_inline.w > r_none.w + 10.0, "{r_inline:?} vs {r_none:?}");
+        assert!(
+            r_inline_val.w > r_none.w + 5.0,
+            "{r_inline_val:?} vs {r_none:?}"
+        );
+        assert!(r_inline.h < r_below.h, "{r_inline:?} vs {r_below:?}");
+        assert!(
+            r_inline_val.h <= r_none.h + 1.0,
+            "{r_inline_val:?} vs {r_none:?}"
+        );
+
+        // Every variant must produce visually distinct pixels (and invalidate memo cache).
+        let all_px = [
+            ("Below", px_below),
+            ("BelowReadoutTop", px_top),
+            ("Split", px_split),
+            ("InlineRight", px_inline),
+            ("InlineValueOnly", px_inline_val),
+            ("None", px_none),
+        ];
+        for i in 0..all_px.len() {
+            for j in (i + 1)..all_px.len() {
+                assert_ne!(
+                    all_px[i].1, all_px[j].1,
+                    "{} and {} rendered identical pixels",
+                    all_px[i].0, all_px[j].0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn knob_size_ticks_ring_color_disabled_and_reserve_readout() {
+        let mut t = Tokens::graphite();
+        morf_kit_data::studio_fonts::apply_studio_fonts(&mut t);
+
+        // 1. Explicit `.size(px)` overrides default knob diameter.
+        let mut v = Recorder::new("sz", 0.4);
+        let mut b = Bench::new((160.0, 160.0));
+        let mut build = |ui: &mut morf::Ui| {
+            row([knob(ui, &t, &mut v)
+                .captions(KnobCaptions::None)
+                .size(64.0)
+                .el()])
+            .pad(12.0)
+            .align(Align::Start)
+        };
+        b.frame(Default::default(), &mut build);
+        let r = b.rect("sz");
+        assert!(
+            (r.w - 64.0).abs() < 0.5 && (r.h - 64.0).abs() < 0.5,
+            "{r:?}"
+        );
+
+        // 2. `.ticks(...)` and `.ring_color(...)` change pixels and invalidate MemoToken.
+        let render_cfg = |ticks: bool, ring: Option<Color>, disabled: bool| {
+            let mut v = Recorder::new("cfg", 0.35);
+            let mut b = Bench::new((120.0, 120.0));
+            let marks = [0.0_f32, 0.25, 0.5, 0.75, 1.0];
+            let mut build = |ui: &mut morf::Ui| {
+                let mut k = knob(ui, &t, &mut v)
+                    .style(KnobStyle::machined())
+                    .captions(KnobCaptions::None)
+                    .size(72.0)
+                    .disabled(disabled);
+                if ticks {
+                    k = k.ticks(&marks, true);
+                }
+                if let Some(c) = ring {
+                    k = k.ring_color(c);
+                }
+                row([k.el()])
+                    .pad(12.0)
+                    .w(Len::Fill)
+                    .h(Len::Fill)
+                    .fill(t.tone(Tone::Canvas))
+            };
+            b.frame(Default::default(), &mut build);
+            b.render(1.0).data().to_vec()
+        };
+        let px_plain = render_cfg(false, None, false);
+        let px_ticks = render_cfg(true, None, false);
+        let px_ring = render_cfg(false, Some(Color::from_hex(0xD84830)), false);
+        let px_disabled = render_cfg(false, None, true);
+        assert_ne!(px_plain, px_ticks, "Knob::ticks must render visibly");
+        assert_ne!(
+            px_plain, px_ring,
+            "Knob::ring_color must override body colour"
+        );
+        assert_ne!(
+            px_plain, px_disabled,
+            "Knob::disabled must visually dim the knob"
+        );
+
+        // 3. `.disabled(true)` rejects pointer drags (value stays unchanged).
+        let mut vd = Recorder::new("dis", 0.4);
+        let mut h = morf_kit::testing::Host::new(&mut |ui: &mut morf::Ui| {
+            row([knob(ui, &t, &mut vd).disabled(true).el()])
+                .pad(20.0)
+                .align(Align::Start)
+        });
+        let center = h.centre("dis");
+        let mut build_dis = |ui: &mut morf::Ui| {
+            row([knob(ui, &t, &mut vd).disabled(true).el()])
+                .pad(20.0)
+                .align(Align::Start)
+        };
+        h.press(center, &mut build_dis);
+        h.go(
+            morf::prelude::Vec2::new(center.x, center.y - 40.0),
+            &mut build_dis,
+        );
+        h.release(
+            morf::prelude::Vec2::new(center.x, center.y - 40.0),
+            &mut build_dis,
+        );
+        drop(build_dis);
+        assert!(
+            (vd.norm - 0.4).abs() < 1e-9 && vd.calls.is_empty(),
+            "disabled knob must ignore drags: norm={} calls={:?}",
+            vd.norm,
+            vd.calls
+        );
+
+        // 4. `.reserve_readout(...)` locks width across short and long values.
+        let measure_readout = |val: f64| {
+            let mut raw = val;
+            let mut b = Bench::new((200.0, 120.0));
+            let mut build = |ui: &mut morf::Ui| {
+                let mut sv = morf_kit::ScalarValue::new("rv", &mut raw, -96.0..=12.0)
+                    .label("Vol")
+                    .unit(" dB");
+                row([knob(ui, &t, &mut sv)
+                    .captions(KnobCaptions::InlineValueOnly)
+                    .reserve_readout("-96.00 dB")
+                    .el()])
+                .pad(12.0)
+                .align(Align::Start)
+            };
+            b.frame(Default::default(), &mut build);
+            b.rect("rv").w
+        };
+        let w0 = measure_readout(0.0);
+        let w1 = measure_readout(-96.0);
+        assert!(
+            (w0 - w1).abs() < 0.5,
+            "reserve_readout must lock knob width ({w0} vs {w1})"
+        );
+    }
+
+    #[test]
+    fn knob_memoizes_with_active_value_pill_preserves_tip_and_stretch_layout_and_matches_oracle() {
+        let mut t = Tokens::studio();
+        morf_kit_data::studio_fonts::apply_studio_fonts(&mut t);
+        let mut v1 = Recorder::new("k1", 0.45);
+        let mut v2 = Recorder::new("k2", 0.75);
+        let root_is_memo = std::cell::Cell::new(false);
+
+        let mut build = |ui: &mut morf::Ui| {
+            let e1 = knob(ui, &t, &mut v1)
+                .captions(KnobCaptions::None)
+                .value_pill(KnobValuePill::Above)
+                .el()
+                .tip("Gain tip");
+            root_is_memo.set(matches!(e1.kind, morf::dsl::ElKind::Memo(_, _)));
+            let e2 = knob(ui, &t, &mut v2)
+                .captions(KnobCaptions::None)
+                .value_pill(KnobValuePill::Above)
+                .el();
+            // Align::Stretch parent proves hover pill causes zero layout jump!
+            col([row([e1, e2]).gap(24.0).align(Align::Stretch)])
+                .align(Align::Stretch)
+                .pad(48.0)
+                .w(Len::Fill)
+                .h(Len::Fill)
+                .fill(t.tone(Tone::Canvas))
+        };
+
+        let mut h = morf_kit::testing::Host::sized((260.0, 180.0), &mut build);
+        let rect_idle = h.bench.rect("k1");
+        let c1 = h.centre("k1");
+        // Hover k1 and let hover settle to steady state (1.0) so MemoToken hits cleanly.
+        h.go(c1, &mut build);
+        h.wait(f64::from(t.motion.hover_s) + 0.25, &mut build);
+        h.go(c1, &mut build);
+
+        let rect_hover = h.bench.rect("k1");
+        assert_eq!(
+            rect_idle, rect_hover,
+            "active value pill must not jump layout inside Align::Stretch parent"
+        );
+        assert!(
+            h.bench.ui.rect("k1::value_pill").is_some(),
+            "k1 pill must be mounted"
+        );
+        assert!(
+            h.bench.ui.rect("k2::value_pill").is_none(),
+            "k2 pill must not collide with k1 pill"
+        );
+        assert!(
+            root_is_memo.get(),
+            "knob root must stay memoized via MemoToken::memo even when show_pill is active"
+        );
+        // Chained `.tip("Gain tip")` stays attached on `k1` while hovered with active value pill.
+        h.wait(1.0, &mut build);
+        assert!(
+            h.bench.ui.scene().commands.iter().any(
+                |c| matches!(c, morf::PaintCmd::Text { text, .. } if text.as_str() == "Gain tip")
+            ),
+            "chained .tip() must remain attached when show_pill is active"
+        );
+        let warm_px = h.bench.render(1.0);
+
+        // Fresh un-memoized oracle at the exact same settled hover state must render identical pixels.
+        let mut vf1 = Recorder::new("k1", 0.45);
+        let mut vf2 = Recorder::new("k2", 0.75);
+        let mut build_fresh = |ui: &mut morf::Ui| {
+            let e1 = knob(ui, &t, &mut vf1)
+                .captions(KnobCaptions::None)
+                .value_pill(KnobValuePill::Above)
+                .el()
+                .tip("Gain tip");
+            let e2 = knob(ui, &t, &mut vf2)
+                .captions(KnobCaptions::None)
+                .value_pill(KnobValuePill::Above)
+                .el();
+            col([row([e1, e2]).gap(24.0).align(Align::Stretch)])
+                .align(Align::Stretch)
+                .pad(48.0)
+                .w(Len::Fill)
+                .h(Len::Fill)
+                .fill(t.tone(Tone::Canvas))
+        };
+        let mut hf = morf_kit::testing::Host::sized((260.0, 180.0), &mut build_fresh);
+        let cf1 = hf.centre("k1");
+        hf.go(cf1, &mut build_fresh);
+        hf.wait(f64::from(t.motion.hover_s) + 0.25, &mut build_fresh);
+        hf.wait(1.0, &mut build_fresh);
+        let fresh_px = hf.bench.render(1.0);
+
+        assert_eq!(
+            warm_px.data(),
+            fresh_px.data(),
+            "warm memoized knob with active value pill must match fresh oracle pixel-for-pixel"
+        );
+    }
+
+    #[test]
+    fn knob_with_disabled_cancels_open_drag_and_blocks_transition_frame() {
+        let t = Tokens::graphite();
+        let mut v = Recorder::new("kd", 0.4);
+        let enabled = std::cell::Cell::new(true);
+        let mut build = |ui: &mut morf::Ui| {
+            let k = if enabled.get() {
+                knob_with(ui, &t, &mut v, &DragValue::knob().no_wheel().enabled(true))
+            } else {
+                knob_disabled(ui, &t, &mut v)
+            };
+            row([k.el()]).pad(20.0).align(Align::Start)
+        };
+        let mut h = morf_kit::testing::Host::new(&mut build);
+        let c = h.centre("kd");
+        // Start an active drag and move the value up.
+        h.press(c, &mut build);
+        let moved = morf::prelude::Vec2::new(c.x, c.y - 30.0);
+        h.go(moved, &mut build);
+        assert!(h.bench.ui.active("kd"));
+
+        // Disable mid-drag -> DragValue cancels and restores original 0.4 immediately on the
+        // transition frame, and subsequent drags have no effect.
+        enabled.set(false);
+        h.go(morf::prelude::Vec2::new(c.x, c.y - 60.0), &mut build);
+        h.release(morf::prelude::Vec2::new(c.x, c.y - 60.0), &mut build);
+        drop(build);
+        assert!(
+            v.bracketed(),
+            "mid-drag disable must close gesture bracket cleanly: {:?}",
+            v.calls
+        );
+        assert!(
+            (v.norm - 0.4).abs() < 1e-9,
+            "mid-drag disable must cancel and restore anchor 0.4, got {}",
+            v.norm
+        );
+    }
+
+    #[test]
+    fn knob_fill_works_across_all_six_caption_modes_and_ticks_sanitize_unsorted_nan() {
+        let mut t = Tokens::graphite();
+        morf_kit_data::studio_fonts::apply_studio_fonts(&mut t);
+
+        // 1. `.fill()` across all 6 KnobCaptions variants produces non-zero face & renders pixels.
+        for mode in [
+            KnobCaptions::Below,
+            KnobCaptions::BelowReadoutTop,
+            KnobCaptions::Split,
+            KnobCaptions::InlineRight,
+            KnobCaptions::InlineValueOnly,
+            KnobCaptions::None,
+        ] {
+            let mut v = Recorder::new("f", 0.6);
+            let mut b = Bench::new((160.0, 96.0));
+            let mut build = |ui: &mut morf::Ui| {
+                row([knob(ui, &t, &mut v).captions(mode).fill().el()])
+                    .w(140.0)
+                    .h(80.0)
+                    .fill(t.tone(Tone::Canvas))
+            };
+            b.frame(Default::default(), &mut build);
+            let r = b.rect("f");
+            assert!(
+                r.w >= 100.0 && r.h >= 60.0,
+                "{mode:?}: fill must occupy container ({r:?})"
+            );
+            // InlineRight & InlineValueOnly must draw a non-zero square dial canvas (pixels differ from solid Canvas).
+            let px = b.render(1.0);
+            let bg = pixel(&px, 155.0, 90.0);
+            let has_dial_px =
+                (4..76).any(|y| (4..76).any(|x| pixel(&px, x as f32, y as f32) != bg));
+            assert!(
+                has_dial_px,
+                "{mode:?}: .fill() dial canvas must render non-zero geometry (not 0px height)"
+            );
+        }
+
+        // 2. Ticks::new filters NaN/Inf, clamps out-of-range, and sorts unsorted input ascending.
+        let sanitized = Ticks::new(&[0.75, f32::NAN, 1.5, -0.25, f32::INFINITY, 0.25], true);
+        assert_eq!(sanitized.as_slice(), &[0.0, 0.25, 0.75, 1.0]);
+        assert!(sanitized.active);
+
+        // 3. `.captions(Below).readout_above(true)` flips to BelowReadoutTop; `.reserve_readout("")` is ignored.
+        let mut v = Recorder::new("ord", 0.5);
+        let mut ui = morf::Ui::new(Look::StudioDark);
+        ui.set_accessibility(true);
+        let el = knob(&mut ui, &t, &mut v)
+            .style(KnobStyle::machined())
+            .captions(KnobCaptions::Below)
+            .readout_above(true)
+            .reserve_readout("")
+            .el();
+        let text_of = |child: &El| match &child.kind {
+            morf::dsl::ElKind::Text(s) => s.as_str().to_owned(),
+            other => panic!("expected caption text node, got {other:?}"),
+        };
+        assert_eq!(
+            (text_of(&el.children[1]), text_of(&el.children[2])),
+            ("0.50".to_owned(), "ord".to_owned()),
+            ".captions(Below).readout_above(true) must update caption order"
+        );
     }
 }
