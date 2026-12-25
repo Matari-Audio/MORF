@@ -8,7 +8,6 @@ publish = false
 
 [dependencies]
 morf-core.workspace = true
-morf-text.workspace = true
 
 [lints]
 workspace = true

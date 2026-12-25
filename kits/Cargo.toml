@@ -13,7 +13,6 @@ members = [
     "crates/morf-kit-overlay",
     "crates/morf-kit-presets",
     "crates/morf-kit-shell",
-    "crates/morf-kit-timeline",
 ]
 
 [workspace.package]

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! `morf-kit-data`: components that show data. Peak meters with ballistics, peak readouts, dB
-//! scales, waveforms, curves, tiles, heatmaps, rulers, virtual lists and splitters so far; spectrum, bins and
-//! curve editors follow (design-system spec, tasks 3, 6).
+//! `morf-kit-data`: components that show data — peak meters with ballistics, peak readouts, dB
+//! scales, waveforms, curves, tiles, rulers, splitters, response plots, signal plots, spectrums,
+//! and heatmaps.
 
 mod bipolar_meter;
 mod keyframe_filmstrip;
@@ -30,8 +30,7 @@ use std::time::Instant;
 
 use morf::dsl::image;
 use morf::geometry::{Point, Rect};
-use morf::prelude::{Align, Color, El, IntoEl, Len, block, col, row, stack};
-use morf::prelude::{Ui, spacer};
+use morf::prelude::{Align, Color, El, IntoEl, Len, Ui, block, col, row, spacer, stack};
 use morf::raw::{CanvasKey, Cap, ColorStop, Draw, Gradient, Paint, Path, canvas_keyed};
 use morf::{Image, ImageFilter, ImageFormat};
 use morf_kit::paint::{box_fade, outline, solid};
@@ -937,31 +936,6 @@ pub fn shade(t: &Tokens, pts: Arc<[(f32, f32)]>, level: f32, tone: Tone, alpha: 
     })
     .full()
     .pass_through()
-}
-
-/// A scrolling column of `count` rows, each `row_h` high, that builds only the rows in view (and
-/// one either side) with `row(i)`: an activity log, a long take list. The column scrolls under
-/// `id`; before its first layout it builds a screenful.
-pub fn list(ui: &Ui, id: &str, count: usize, row_h: f32, mut row: impl FnMut(usize) -> El) -> El {
-    let row_h = row_h.max(1.0);
-    let top = ui.scroll_y(id).max(0.0);
-    let view = ui.rect(id).map_or(row_h * 64.0, |r| r.h);
-    let first = ((top / row_h).floor() as usize)
-        .saturating_sub(1)
-        .min(count);
-    let last = (((top + view) / row_h).ceil() as usize + 1)
-        .min(count)
-        .max(first);
-    let mut rows = Vec::with_capacity(last - first + 2);
-    rows.push(block(0.0, first as f32 * row_h));
-    rows.extend((first..last).map(|i| row(i).h(row_h)));
-    rows.push(block(0.0, (count - last) as f32 * row_h));
-    col(rows)
-        .align(Align::Stretch)
-        .grow(1.0)
-        .basis(0.0)
-        .scroll()
-        .id(id)
 }
 
 /// A drag handle between two neighbours that share `extent` points along the parent's axis

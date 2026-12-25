@@ -1,11 +1,12 @@
 //! The command menu and the dock, driven through a real `Ui`.
 
+use morf::geometry::Point;
 use morf::prelude::{Align, El, Key, Ui, Vec2, block, col};
 use morf::raw::Focus as _;
 use morf_kit::testing::Host;
 use morf_kit::{Tokens, activated};
 use morf_kit_overlay::{
-    DockPanel, Edge, MenuItem, action_menu, dock, item, separator, splitter, submenu,
+    DockPanel, Edge, MenuItem, action_menu, context_menu, dock, item, separator, splitter, submenu,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -283,4 +284,121 @@ fn fixed_dock_panel_emits_quiet_non_interactive_seam() {
     h.click(morf_kit::testing::centre(seam), &mut build);
     assert!(!h.bench.ui.hovered("d::left::seam"));
     assert!(!h.bench.ui.focused("d::left::seam"));
+}
+
+#[test]
+fn context_menu_anchors_at_cursor_flips_at_viewport_edge_and_dismisses() {
+    let t = Tokens::studio();
+    // 1. Anchored at mid-viewport cursor Point: opens flush at (80, 60), picks item, closes.
+    let (mut open, mut picks) = (true, Vec::new());
+    let mut pos = Point::new(80.0, 60.0);
+    let mut build = |ui: &mut Ui| {
+        let (menu, pick) = context_menu(ui, &t, "ctx", pos, &mut open, items());
+        picks.extend(pick);
+        col([block(400.0, 300.0).id("canvas"), menu])
+    };
+    let mut h = Host::new(&mut build);
+    let popup = h.bench.rect("ctx:menu");
+    assert!(
+        (popup.x - 80.0).abs() <= 1.0 && (popup.y - 60.0).abs() <= 1.0,
+        "context_menu must open flush at cursor: {popup:?}"
+    );
+    let copy_center = h.centre("ctx:0");
+    h.click(copy_center, &mut build);
+    h.go(copy_center, &mut build);
+    assert!(h.bench.ui.rect("ctx:menu").is_none());
+    drop(build);
+    assert_eq!((picks, open), (vec![Do::Copy], false));
+
+    // 2. Anchored near bottom-right corner via (f32, f32): Pin::at flips cleanly inside 400x300.
+    let (mut open, mut picks) = (true, Vec::new());
+    pos = Point::new(390.0, 290.0);
+    let mut build = |ui: &mut Ui| {
+        let (menu, pick) = context_menu(ui, &t, "ctx_edge", (pos.x, pos.y), &mut open, items());
+        picks.extend(pick);
+        col([block(400.0, 300.0).id("canvas"), menu])
+    };
+    let mut h = Host::new(&mut build);
+    let popup = h.bench.rect("ctx_edge:menu");
+    assert!(
+        popup.x >= 0.0
+            && popup.y >= 0.0
+            && popup.x + popup.w <= 400.5
+            && popup.y + popup.h <= 300.5,
+        "edge context_menu must stay inside viewport: {popup:?}"
+    );
+    assert!(
+        popup.x + popup.w <= 391.0 && popup.y + popup.h <= 291.0,
+        "edge context_menu must flip left/above cursor instead of sitting under it: {popup:?}"
+    );
+    // Outside click dismisses without picking.
+    h.click(Vec2::new(10.0, 10.0), &mut build);
+    assert!(h.bench.ui.rect("ctx_edge:menu").is_none());
+    drop(build);
+    assert_eq!((picks, open), (vec![], false));
+
+    // 3. Escape dismisses cursor-anchored context_menu cleanly without picking.
+    let (mut open, mut picks) = (true, Vec::new());
+    let mut build = |ui: &mut Ui| {
+        let (menu, pick) = context_menu(ui, &t, "ctx_esc", (100.0, 80.0), &mut open, items());
+        picks.extend(pick);
+        col([block(400.0, 300.0).id("canvas"), menu])
+    };
+    let mut h = Host::new(&mut build);
+    assert!(h.bench.ui.rect("ctx_esc:menu").is_some());
+    h.key(Key::Escape, "", &mut build);
+    assert!(h.bench.ui.rect("ctx_esc:menu").is_none());
+    drop(build);
+    assert_eq!((picks, open), (vec![], false));
+}
+
+#[test]
+fn context_menu_handles_empty_items_nan_pos_and_zero_viewport() {
+    let t = Tokens::studio();
+    // 1. Empty items closes immediately without emitting a popup.
+    let mut open = true;
+    let mut build = |ui: &mut Ui| {
+        let (menu, pick) = context_menu::<Do>(ui, &t, "ctx_empty", (50.0, 50.0), &mut open, []);
+        assert_eq!(pick, None);
+        col([block(400.0, 300.0), menu])
+    };
+    let h = Host::new(&mut build);
+    assert!(h.bench.ui.rect("ctx_empty:menu").is_none());
+    drop(build);
+    assert!(!open, "empty context_menu must close itself");
+
+    // 2. NaN position sanitizes cleanly to finite viewport coordinates without panicking.
+    let mut open = true;
+    let mut build = |ui: &mut Ui| {
+        let (menu, _) = context_menu(
+            ui,
+            &t,
+            "ctx_nan",
+            Point::new(f32::NAN, f32::INFINITY),
+            &mut open,
+            items(),
+        );
+        col([block(400.0, 300.0), menu])
+    };
+    let h = Host::new(&mut build);
+    let r = h.bench.rect("ctx_nan:menu");
+    assert!(
+        r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite(),
+        "NaN pos must produce finite popup rect: {r:?}"
+    );
+    drop(build);
+
+    // 3. Zero-size viewport does not panic and produces finite popup bounds.
+    let mut open = true;
+    let mut bench = morf_kit::testing::Bench::new((0.0, 0.0));
+    let mut build = |ui: &mut Ui| {
+        let (menu, _) = context_menu(ui, &t, "ctx_zero", (12.0, 12.0), &mut open, items());
+        col([menu])
+    };
+    bench.frame(Default::default(), &mut build);
+    let r = bench.rect("ctx_zero:menu");
+    assert!(
+        r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite(),
+        "zero-size viewport must produce finite popup rect: {r:?}"
+    );
 }

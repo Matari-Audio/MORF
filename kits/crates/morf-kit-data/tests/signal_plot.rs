@@ -11,9 +11,8 @@ use morf_kit::Tokens;
 use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit_data::scope::column;
 use morf_kit_data::signal_plot::{
-    DEFAULT_PLAYHEAD_TRAIL_ALPHA, DEFAULT_WAVE_OPACITY, KeyframePin, Plot, PlotFrame, PlotMarks,
-    PlotSignal, PlotView, RULER, SignalPlotStyle, keyframe_hit_x, keyframe_segment_at,
-    round_box_at, signal_plot, wave_stops_25,
+    DEFAULT_PLAYHEAD_TRAIL_ALPHA, DEFAULT_WAVE_OPACITY, Plot, PlotFrame, PlotMarks, PlotSignal,
+    PlotView, RULER, SignalPlotStyle, round_box_at, signal_plot, wave_stops_25,
 };
 use morf_kit_data::{
     FilmstripAction, KEYFRAME_FILMSTRIP_H, KeyframeThumb, filmstrip_card_rect,
@@ -62,62 +61,6 @@ fn round_box_at_preserves_outer_bounds() {
     assert!((b.y - 20.0).abs() < 1e-3);
     assert!((b.w - 80.0).abs() < 1e-3);
     assert!((b.h - 20.0).abs() < 1e-3);
-}
-
-#[test]
-fn keyframe_hit_and_segment_align_pixel_for_pixel_with_warped_plot_frame() {
-    let rect = Rect::new(0.0, 0.0, 620.0, 28.0);
-    let view = PlotView {
-        bend: 0.35,
-        time: [0.1, 0.85],
-        value: [0.0, 1.0],
-        ..PlotView::default()
-    };
-    let pins = [
-        KeyframePin {
-            at: 0.0,
-            active: false,
-            energy: 1.0,
-            bend: 0.0,
-        },
-        KeyframePin {
-            at: 0.24,
-            active: true,
-            energy: 0.65,
-            bend: 0.4,
-        },
-        KeyframePin {
-            at: 0.72,
-            active: false,
-            energy: 0.25,
-            bend: -0.25,
-        },
-    ];
-    let frame = PlotFrame::new(rect, view);
-    let px0 = frame.point([pins[0].at, 0.0]).x;
-    let px1 = frame.point([pins[1].at, 0.0]).x;
-    let px2 = frame.point([pins[2].at, 0.0]).x;
-    let (t, hit) = keyframe_hit_x(rect, view, px1 + 3.0, &pins, 8.0);
-    assert_eq!(hit, Some(1));
-    let (exact_t, exact_hit) = keyframe_hit_x(rect, view, px1, &pins, 8.0);
-    assert_eq!(exact_hit, Some(1));
-    assert!((exact_t - pins[1].at).abs() < 1e-4);
-    assert!(t > pins[1].at);
-
-    assert_eq!(keyframe_segment_at(rect, view, &pins, px1, 8.0), None);
-    assert_eq!(keyframe_segment_at(rect, view, &pins, px1 + 7.5, 8.0), None);
-    assert_eq!(
-        keyframe_segment_at(rect, view, &pins, 0.5 * (px0 + px1), 8.0),
-        Some(0)
-    );
-    assert_eq!(
-        keyframe_segment_at(rect, view, &pins, 0.5 * (px1 + px2), 8.0),
-        Some(1)
-    );
-    assert_eq!(
-        keyframe_segment_at(rect, view, &pins, px2 + 12.0, 8.0),
-        None
-    );
 }
 
 #[test]

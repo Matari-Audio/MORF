@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! `morf-kit-overlay`: components that float above the editor or dock beside it. A select (a
-//! trigger with a menu pinned under it), a menu pinned under any anchor, and a drawer — all
+//! trigger with a menu pinned under it), action/context menus, and dock panels — all
 //! token-styled via [`Tokens::chrome`].
 
 mod action_menu;
@@ -8,8 +8,8 @@ mod dock;
 pub mod file_actions;
 
 pub use action_menu::{
-    MenuItem, MenuPlace, action_menu, action_menu_at, content, heading, item, row_id, separator,
-    submenu,
+    MenuItem, MenuPlace, action_menu, action_menu_at, content, context_menu, heading, item, row_id,
+    separator, submenu,
 };
 pub use dock::{Dock, DockPanel, Edge, Splitter, dock, splitter};
 pub use file_actions::{FilePathAction, FilePathMenuActions, file_path_menu};
@@ -23,7 +23,7 @@ use morf::prelude::{A11y, Align, Color, El, Id, Key, Len, block, col, row, space
 use morf::raw::{CanvasKey, Cap, Draw, Path, StrokeStyle, canvas_keyed};
 use morf_kit::paint::{solid, stroke};
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
-use morf_kit::{Face, Response, Tokens, Tone, Type, activated, ink_text, part_id, rule};
+use morf_kit::{Face, Response, Tokens, Tone, Type, activated, ink_text, part_id};
 
 #[derive(Debug, Default)]
 struct ActivePopup {
@@ -630,49 +630,6 @@ pub fn menu(
     let width = ui.rect(base_id).map_or(t.size.knob * 2.0, |r| r.w);
     let el = popup_box(t, rows, anchor, popup_id, width).a11y(A11y::new(anchor, "menu"));
     (el, None)
-}
-
-/// A drawer docked under the content it belongs to: `title` and `actions` over a rule, then
-/// `body` in a column that scrolls under `"{id}.body"`. The panel is `id`.
-#[must_use]
-pub fn drawer(t: &Tokens, id: &str, title: &str, actions: Vec<El>, body: Vec<El>) -> El {
-    let mut head = vec![
-        ink_text(t, title, Type::Label, Face::Head, t.tone(Tone::Ink)),
-        spacer(),
-    ];
-    head.extend(actions);
-    let mut surf = plane::surface(
-        t,
-        Role::Group,
-        Role::Canvas,
-        Emphasis::Tonal,
-        State::NONE,
-        0.0,
-        0.0,
-    );
-    surf.fill = Some(t.tone(Tone::Raised));
-    plane::apply(
-        col([
-            row(head)
-                .gap(t.space.s)
-                .align(Align::Center)
-                .h(t.size.control),
-            rule(t),
-            col(body)
-                .gap(t.space.s)
-                .align(Align::Stretch)
-                .grow(1.0)
-                .basis(0.0)
-                .scroll()
-                .id(format!("{id}.body")),
-        ])
-        .gap(t.space.s)
-        .pad(t.space.m)
-        .align(Align::Stretch)
-        .w(Len::Fill),
-        &surf,
-    )
-    .id(id)
 }
 
 fn clamp_modal_axis(viewport: f32, preferred: f32, min: f32, margin: f32) -> f32 {

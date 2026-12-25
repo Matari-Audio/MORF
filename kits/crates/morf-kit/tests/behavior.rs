@@ -415,14 +415,21 @@ fn pan_zoom_keeps_the_data_under_the_pointer_and_stays_in_its_limits() {
         let ok = (a.0 - b.0).abs() < 1e-6 * limits.x.len() && (a.1 - b.1).abs() < 1e-5;
         assert!(ok, "{a:?} is not {b:?}");
     };
+    let meta = Mods { meta: true, ..NONE };
     for p in [at(15.0, 25.0), at(110.0, 70.0), at(200.0, 111.0)] {
-        for dy in [-90.0, -10.0, 10.0, 40.0] {
-            let (mut s, mut v) = (BehaviorState::default(), start);
-            let before = v.data_at(p, &G).expect("area");
-            let out = trace(&mut s, &b, &mut v, &[wheel(p, dy, NONE)]);
-            assert!(!balanced(&out) && out.len() == 3);
-            assert_eq!(v.x.len() < start.x.len(), dy < 0.0, "wheel up zooms in");
-            close(v.data_at(p, &G).expect("area"), before);
+        for mods in [CTRL, meta] {
+            for dy in [-90.0, -10.0, 10.0, 40.0] {
+                let (mut s, mut v) = (BehaviorState::default(), start);
+                let before = v.data_at(p, &G).expect("area");
+                let out = trace(&mut s, &b, &mut v, &[wheel(p, dy, mods)]);
+                assert!(!balanced(&out) && out.len() == 3);
+                assert_eq!(
+                    v.x.len() < start.x.len(),
+                    dy < 0.0,
+                    "Ctrl/Cmd+wheel up zooms in"
+                );
+                close(v.data_at(p, &G).expect("area"), before);
+            }
         }
         // A pan carries the grabbed data with the hand.
         let (mut s, mut v) = (BehaviorState::default(), start);
@@ -433,6 +440,37 @@ fn pan_zoom_keeps_the_data_under_the_pointer_and_stays_in_its_limits() {
         assert!(s.is_panning());
         close(v.data_at(end, &G).expect("area"), grabbed);
     }
+
+    // Plain 2D trackpad wheel pans smoothly on both axes simultaneously without zooming.
+    {
+        let (mut s, mut v) = (BehaviorState::default(), start);
+        let diag = Event::Wheel {
+            pos: at(60.0, 40.0),
+            delta: Vec2::new(20.0, 30.0),
+            mods: NONE,
+        };
+        trace(&mut s, &b, &mut v, &[diag]);
+        assert!(
+            (v.x.len() - start.x.len()).abs() < 1e-9,
+            "plain wheel must not zoom X"
+        );
+        assert!(
+            (v.y.len() - start.y.len()).abs() < 1e-9,
+            "plain wheel must not zoom Y"
+        );
+        assert!(v.x.lo > start.x.lo, "positive dx pans X right: {v:?}");
+        assert!(v.y.lo < start.y.lo, "positive dy pans Y down: {v:?}");
+    }
+
+    // Shift+vertical wheel (dx == 0) pans horizontally without changing Y or zoom.
+    {
+        let (mut s, mut v) = (BehaviorState::default(), start);
+        trace(&mut s, &b, &mut v, &[wheel(at(60.0, 40.0), 40.0, SHIFT)]);
+        assert!((v.x.len() - start.x.len()).abs() < 1e-9);
+        assert!(v.x.lo > start.x.lo, "Shift+wheel down pans right: {v:?}");
+        assert_eq!(v.y, start.y, "Shift+wheel leaves Y untouched");
+    }
+
     let inside = |v: View| {
         [(v.x, limits.x), (v.y, limits.y)]
             .iter()
@@ -445,23 +483,44 @@ fn pan_zoom_keeps_the_data_under_the_pointer_and_stays_in_its_limits() {
             &mut s,
             &b,
             &mut v,
-            &[wheel(p, dy, NONE), wheel(p, dy, SHIFT)],
+            &[wheel(p, dy, CTRL), wheel(p, dy, NONE), wheel(p, dy, SHIFT)],
         );
         assert!(inside(v), "{v:?}");
     }
     // Zooming on against the stop holds still instead of sliding.
-    trace(&mut s, &b, &mut v, &[wheel(p, -1e5, NONE)]);
+    trace(&mut s, &b, &mut v, &[wheel(p, -1e5, CTRL)]);
     let stopped = v;
-    trace(&mut s, &b, &mut v, &[wheel(at(190.0, 100.0), -50.0, NONE)]);
+    trace(&mut s, &b, &mut v, &[wheel(at(190.0, 100.0), -50.0, CTRL)]);
     assert!((v.x.lo - stopped.x.lo).abs() < 1e-6);
     let out = trace(&mut s, &b, &mut v, &[double(p)]);
     assert!(!balanced(&out));
     assert!((v.x.lo, v.x.hi) == (0.0, 600.0) && (v.y.lo, v.y.hi) == (-1.0, 1.0));
 
-    // One axis leaves the other alone.
+    // One axis (timeline): Ctrl+wheel zooms X only; plain vertical wheel & diagonal trackpad
+    // swipes (dominant axis) pan X without stalling or zooming.
     let b = PanZoom::timeline(limits.x);
     let mut v = start;
-    trace(&mut s, &b, &mut v, &[wheel(p, -60.0, NONE)]);
+    trace(&mut s, &b, &mut v, &[wheel(p, 40.0, NONE)]);
+    assert!(
+        v.y == start.y && (v.x.len() - start.x.len()).abs() < 1e-9 && v.x.lo > start.x.lo,
+        "timeline plain wheel pans X without zooming: {v:?}"
+    );
+    let mut v_diag = start;
+    let jitter_swipe = Event::Wheel {
+        pos: p,
+        delta: Vec2::new(0.5, 30.0),
+        mods: NONE,
+    };
+    trace(&mut s, &b, &mut v_diag, &[jitter_swipe]);
+    let expected_dx = start.x.len() * (30.0 / f64::from(G.rect.w));
+    assert!(
+        v_diag.y == start.y
+            && (v_diag.x.len() - start.x.len()).abs() < 1e-9
+            && ((v_diag.x.lo - start.x.lo) - expected_dx).abs() < 1e-6,
+        "timeline dominant-axis diagonal swipe must use dy (30.0) instead of stalling on dx (0.5): {v_diag:?}"
+    );
+    let mut v = start;
+    trace(&mut s, &b, &mut v, &[wheel(p, -60.0, CTRL)]);
     assert!(v.y == start.y && v.x.len() < start.x.len());
 }
 

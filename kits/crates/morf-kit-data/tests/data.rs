@@ -1,17 +1,12 @@
-//! Integration tests for `morf-kit-data` meters, waveforms, curves, tiles, rulers, lists and splitters.
+//! Integration tests for `morf-kit-data` meters, waveforms, curves, tiles, rulers, splitters, bars and scales.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use morf::prelude::{Len, block, col};
+use morf::prelude::{Align, Len, Vec2, block, col, row};
+use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit::{Tokens, Tone};
 use morf_kit_data::*;
-use std::time::Duration;
-
-use morf::prelude::Vec2;
-use morf::prelude::{Align, row};
-use morf_kit::label;
-use morf_kit::testing::{Bench, centre, pixel};
 
 /// Axiom: the meter ballistics follow their documented rates: the bar falls 24 dB/s from the
 /// peak, the hold line sits 1.5 s then falls 20 dB/s, and both stop at the floor, where the
@@ -289,43 +284,6 @@ fn ruler_ticks_sit_at_their_fraction() {
     for f in [0.125_f32, 0.375, 0.625, 0.875] {
         let got = pixel(&px, r.x + f * r.w, y);
         assert!(near(got, empty), "no tick at {f}");
-    }
-}
-
-/// Axiom: a virtual list builds only the rows in view (and one either side), and row `i` sits
-/// `i` rows below the list's top less the scroll, before and after a scroll.
-#[test]
-fn list_builds_the_rows_in_view_at_their_place() {
-    let t = Tokens::default();
-    let (count, row_h) = (10_000_usize, t.size.control);
-    let height = row_h * 10.0;
-    let mut b = Bench::new((t.size.knob * 4.0, height * 2.0));
-    let built = std::cell::RefCell::new(Vec::new());
-    let mut build = |ui: &mut morf::Ui| {
-        built.borrow_mut().clear();
-        let l = list(ui, "log", count, row_h, |i| {
-            built.borrow_mut().push(i);
-            label(&t, format!("{i}")).el().id(format!("row{i}"))
-        });
-        col([col([l]).h(height)]).pad(t.space.m)
-    };
-    b.frame(Default::default(), &mut build);
-    b.frame(Default::default(), &mut build);
-    for scroll in [0.0, row_h * 4321.5] {
-        b.ui.set_scroll_y("log", scroll);
-        b.frame(Default::default(), &mut build);
-        b.frame(Default::default(), &mut build);
-        let top = b.rect("log").y;
-        let rows = built.borrow().clone();
-        assert!(rows.len() <= 13, "{} rows built at {scroll}", rows.len());
-        let first_seen = (scroll / row_h).floor() as usize;
-        assert!(rows.contains(&first_seen) && rows.contains(&(first_seen + 9)));
-        let at = b.rect(&format!("row{first_seen}")).y;
-        let want = top + first_seen as f32 * row_h - b.ui.scroll_y("log");
-        assert!(
-            (at - want).abs() < 0.5,
-            "row {first_seen} at {at}, want {want}"
-        );
     }
 }
 
