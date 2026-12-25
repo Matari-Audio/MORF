@@ -456,7 +456,7 @@ fn bug4_key_claiming_view_acquires_focus_on_click_tracks_held_keys_and_forwards_
     assert_eq!(ed.window().headless_focused(), Some(true), "key-claiming view must acquire & retain OS keyboard focus on click");
 
     // Hold Space across frames -> KeyDown sets key_down & key_held; subsequent frame keeps key_held.
-    ed.window_mut().push_event(NativeEvent::KeyDown { key: NativeKey::Space, text: " ".into(), mods: m });
+    ed.window_mut().push_event(NativeEvent::KeyDown { key: NativeKey::Space, code: None, text: " ".into(), mods: m, repeat: false });
     assert!(ed.tick(1.0 / 60.0).expect("space down"));
     assert_eq!(ed.driver().view().space_down_frames, 1);
     assert!(ed.driver().view().last_held);
@@ -469,14 +469,14 @@ fn bug4_key_claiming_view_acquires_focus_on_click_tracks_held_keys_and_forwards_
     assert!(ed.driver().view().last_held);
 
     // Release Space -> KeyUp surfaces in ui.keys_up() and clears key_held.
-    ed.window_mut().push_event(NativeEvent::KeyUp { key: NativeKey::Space, mods: m });
+    ed.window_mut().push_event(NativeEvent::KeyUp { key: NativeKey::Space, code: None, mods: m });
     assert!(ed.tick(1.0 / 60.0).expect("space up"));
     assert_eq!(ed.driver().view().space_up_frames, 1, "KeyUp must reach ui.keys_up()");
     assert!(!ed.driver().view().last_held, "key_held must clear on KeyUp");
     assert_eq!(ed.window().headless_focused(), Some(true));
 
     // Hold Space then lose window focus -> FocusChanged(false) clears held keys (zero stuck keys).
-    ed.window_mut().push_event(NativeEvent::KeyDown { key: NativeKey::Space, text: " ".into(), mods: m });
+    ed.window_mut().push_event(NativeEvent::KeyDown { key: NativeKey::Space, code: None, text: " ".into(), mods: m, repeat: false });
     assert!(ed.tick(1.0 / 60.0).expect("space down 2"));
     assert!(ed.driver().view().last_held);
     ed.window_mut().push_event(NativeEvent::FocusChanged(false));
@@ -490,7 +490,7 @@ fn bug4_key_claiming_view_acquires_focus_on_click_tracks_held_keys_and_forwards_
     assert_eq!(ed.window().headless_focused(), Some(true));
     assert!(ed.driver().view_claims_any_key());
     assert!(!ed.driver().claims_key(&Key::Char('r'), Mods::default()));
-    ed.window_mut().push_event(NativeEvent::KeyDown { key: NativeKey::Char('r'), text: "r".into(), mods: m });
+    ed.window_mut().push_event(NativeEvent::KeyDown { key: NativeKey::Char('r'), code: None, text: "r".into(), mods: m, repeat: false });
     // An unclaimed key never reaches the UI, so it draws no frame.
     assert!(!ed.tick(1.0 / 60.0).expect("unclaimed r"), "the host gets the key; the editor does not act on it");
     assert_eq!(ed.window().headless_focused(), Some(false), "unclaimed key must release OS keyboard focus back to DAW parent");
