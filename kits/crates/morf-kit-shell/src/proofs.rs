@@ -6,8 +6,12 @@
 //! Zero `kani::assume` calls: every precondition is checked as a boolean implication inside
 //! `assert!`.
 
+#[cfg(kani_standalone)]
 #[path = "layer_core.rs"]
 mod layer_core;
+
+#[cfg(not(kani_standalone))]
+use crate::layer_core;
 
 use layer_core::{
     Layer, LayerEvent, LayerKind, LayerStack, MAX_INK_PER_LAYER, MAX_LAYERS, focus_restore_target,
@@ -215,33 +219,40 @@ fn p4_layer_stack_all_6_event_sequences() {
     assert!(is_valid_state(&stack, probe_id));
 }
 
-/// Proves every P4 transition postcondition inductively for ANY valid state (depth `0..=8`) and
-/// ANY full 64-bit `LayerEvent` — establishing safety for sequences of arbitrary length N >= 0
-/// with zero `kani::assume` (precondition encoded as boolean implication in `assert!`).
+fn any_layer() -> Layer {
+    Layer {
+        id: kani::any(),
+        anchor: kani::any(),
+        kind: any_kind(),
+        opener_focus: kani::any(),
+        dismissible: kani::any(),
+        ink_count: kani::any(),
+    }
+}
+
+/// Proves the P4 base case and every transition postcondition inductively for ANY valid state
+/// (depth `0..=8`) and ANY full 64-bit `LayerEvent` — establishing safety for sequences of
+/// arbitrary length N >= 0 with zero `kani::assume` (precondition encoded as boolean implication
+/// in `assert!`).
 #[kani::proof]
 #[kani::unwind(10)]
 fn p4_inductive_step_full_u64() {
-    let mut stack = LayerStack::new();
-    let depth: usize = kani::any();
-    let mut i = 0;
-    while i < MAX_LAYERS {
-        if i < depth {
-            let _ = stack.apply(LayerEvent::Open {
-                id: kani::any(),
-                anchor: kani::any(),
-                kind: any_kind(),
-                opener_focus: kani::any(),
-                dismissible: kani::any(),
-            });
-            if kani::any() {
-                let id = stack.top().map_or(0, |l| l.id);
-                let _ = stack.apply(LayerEvent::RegisterInk { layer_id: id });
-            }
-        }
-        i += 1;
-    }
-
     let probe_id: u64 = kani::any();
+    assert!(is_valid_state(&LayerStack::new(), probe_id));
+
+    let slots = [
+        any_layer(),
+        any_layer(),
+        any_layer(),
+        any_layer(),
+        any_layer(),
+        any_layer(),
+        any_layer(),
+        any_layer(),
+    ];
+    let len: usize = kani::any();
+    let mut stack = LayerStack::from_raw_parts(slots, len);
+
     let prev = stack;
     let ev = any_event_with(kani::any);
     let eff = stack.apply(ev);

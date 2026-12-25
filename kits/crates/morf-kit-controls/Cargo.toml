@@ -25,3 +25,7 @@ moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", vers
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "knobs_bench"
+harness = false

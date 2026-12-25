@@ -13,6 +13,8 @@ pub mod license;
 mod mark;
 pub mod matari;
 mod plugin_shell;
+#[cfg(kani)]
+mod proofs;
 pub mod settings;
 pub mod shell;
 mod shell_overlay;
