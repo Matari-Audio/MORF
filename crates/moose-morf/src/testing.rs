@@ -1,7 +1,15 @@
 #![forbid(unsafe_code)]
-//! Headless test scaffolding for plugin editors: a frame-by-frame [`Harness`] over a [`View`], and
-//! the editor contract every plugin's [`MorfEditor`] must keep (renders, submits GPU work only to a
-//! target, idles at 0 Hz, wakes once per change).
+//! Headless test scaffolding for plugin editors: a frame-by-frame [`Harness`] over a [`View`],
+//! the automatic headless UI crawler ([`crawl`]), and the editor contract every plugin's
+//! [`MorfEditor`] must keep (renders, submits GPU work only to a target, idles at 0 Hz, wakes
+//! once per change).
+
+pub mod crawl;
+
+pub use crawl::{
+    Act, CrawlConfig, CrawlFailure, CrawlReport, FailureKind, Step, crawl_editor,
+    run_ui_contract_test,
+};
 
 use morf::{
     Button, Buttons, Input, Key, KeyPress, Mods, PointerInput, Rect, Size, Ui, Vec2,

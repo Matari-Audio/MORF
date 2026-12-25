@@ -59,6 +59,31 @@ pub use plugin::{
 };
 pub use popup_window::{PopupWindowHost, PopupWindowSpec, supports_native_popups};
 pub use standalone::{MorfStandaloneWindowHost, standalone_window_host};
+pub use testing::crawl_editor;
+
+/// Emits a sandboxed `#[test]` running the headless UI contract crawler against a plugin editor.
+///
+/// The closure must return `(PluginEditor, Arc<P>)` where `P: moose_params::Params`.
+///
+/// # Examples
+/// ```ignore
+/// moose_morf::ui_contract!(|| {
+///     let params = std::sync::Arc::new(MyParams::default());
+///     (build_plugin_editor(std::sync::Arc::clone(&params)), params)
+/// });
+/// ```
+#[macro_export]
+macro_rules! ui_contract {
+    ($build:expr $(,)?) => {
+        $crate::ui_contract!(ui_contract, $build);
+    };
+    ($name:ident, $build:expr $(,)?) => {
+        #[test]
+        fn $name() {
+            $crate::testing::run_ui_contract_test(module_path!(), stringify!($name), $build);
+        }
+    };
+}
 
 use std::sync::{
     Arc,
