@@ -10,6 +10,10 @@ use morf_kit::{Face, Tokens, Tone, Type, ink_text, rule};
 use crate::escape_pressed;
 use crate::layer::{LayerEvent, LayerHost, LayerId, LayerKind, SHELL_MODAL_ANCHOR};
 
+/// Ancestry root ID of the full-viewport overlay stack hosting scrim, modal stage, and any
+/// hoisted floating popups so keyboard focus remains trapped inside the entire overlay.
+const OVERLAY_ROOT_ID: &str = "shell.overlay.root";
+
 /// Hit-test ID of the full-viewport dimmed backdrop scrim rendered behind active modals.
 pub const OVERLAY_SCRIM_ID: &str = "shell.overlay.scrim";
 
@@ -259,7 +263,11 @@ pub fn shell_overlay_frame(
         layers.push(pop);
     }
 
-    (Some(stack(layers).full()), false)
+    ui.trap_focus(OVERLAY_ROOT_ID);
+    (
+        Some(stack(layers).full().id(OVERLAY_ROOT_ID).pass_through()),
+        false,
+    )
 }
 
 /// High-level coordinator pairing [`ShellOverlayState`] with [`shell_overlay_frame`].
@@ -343,5 +351,451 @@ impl PluginShellOverlay {
             return None;
         }
         self.frame(ui, t, dismissible, content, floating)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::prelude::{Button, Input, Key, KeyPress, Mods, PointerInput, Size, Vec2};
+
+    fn tab_input(shift: bool) -> Input {
+        Input {
+            keys: vec![KeyPress {
+                key: Key::Tab,
+                mods: Mods {
+                    shift,
+                    ..Mods::default()
+                },
+            }],
+            ..Input::default()
+        }
+    }
+
+    fn esc_input() -> Input {
+        Input {
+            keys: vec![KeyPress {
+                key: Key::Escape,
+                mods: Mods::default(),
+            }],
+            ..Input::default()
+        }
+    }
+
+    fn enter_input() -> Input {
+        Input {
+            keys: vec![KeyPress {
+                key: Key::Enter,
+                mods: Mods::default(),
+            }],
+            ..Input::default()
+        }
+    }
+
+    fn ctrl(id: &str) -> El {
+        block(80.0, 24.0).control(A11y::new(id, "button")).id(id)
+    }
+
+    #[test]
+    fn shell_overlay_traps_tab_and_shift_tab_and_reaches_hoisted_floating_popup() {
+        let t = Tokens::studio();
+        let mut ui = Ui::default();
+        let vp = Size::new(480.0, 320.0);
+        let mut overlay = PluginShellOverlay::new();
+
+        let step =
+            |ui: &mut Ui, overlay: &mut PluginShellOverlay, input: Input, popup_open: bool| {
+                ui.begin_frame(input, vp, 0.016);
+                let base = col([ctrl("bg.first"), ctrl("bg.opener"), ctrl("bg.last")]).full();
+                let modal_el = overlay.render_with(ui, &t, true, |_ui, _modal| {
+                    let card = modal_card(
+                        &t,
+                        "modal.card",
+                        "Settings",
+                        Some(ctrl("modal.close")),
+                        col([ctrl("modal.action")]),
+                        320.0,
+                        220.0,
+                    );
+                    let floating = popup_open.then(|| {
+                        col([ctrl("popup.opt1"), ctrl("popup.opt2")])
+                            .id("popup.menu")
+                            .overlay()
+                    });
+                    (card, floating, true)
+                });
+                let mut layers = vec![base];
+                if let Some(m) = modal_el {
+                    layers.push(m);
+                }
+                let _ = ui.end_frame(stack(layers).full());
+            };
+
+        // Initial closed state with focus on opener.
+        step(&mut ui, &mut overlay, Input::default(), false);
+        ui.focus("bg.opener");
+        step(&mut ui, &mut overlay, Input::default(), false);
+        assert_eq!(ui.focus_key(), Some("bg.opener"));
+
+        // Open modal -> overlay root traps focus and immediately moves focus inside the modal.
+        overlay.open(ShellModal::Settings);
+        step(&mut ui, &mut overlay, Input::default(), false);
+        assert_eq!(ui.focus_key(), Some("modal.close"));
+        assert!(ui.focus_visible("modal.close"));
+
+        // Tab & Shift+Tab cycle strictly within the modal controls and never escape to bg.*.
+        for (shift, want) in [
+            (false, "modal.action"),
+            (false, "modal.close"),
+            (true, "modal.action"),
+            (true, "modal.close"),
+        ] {
+            step(&mut ui, &mut overlay, tab_input(shift), false);
+            assert_eq!(
+                ui.focus_key(),
+                Some(want),
+                "modal focus trap must stay inside modal controls"
+            );
+            assert!(ui.focus_visible(want));
+        }
+
+        // Hoisted floating popup controls inside shell_overlay_frame remain reachable by Tab /
+        // Shift+Tab while still trapping focus away from underlying background controls.
+        step(&mut ui, &mut overlay, Input::default(), true);
+        for (shift, want) in [
+            (false, "modal.action"),
+            (false, "popup.opt1"),
+            (false, "popup.opt2"),
+            (false, "modal.close"),
+            (true, "popup.opt2"),
+        ] {
+            step(&mut ui, &mut overlay, tab_input(shift), true);
+            assert_eq!(
+                ui.focus_key(),
+                Some(want),
+                "overlay-root focus trap must include hoisted floating popup controls"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_overlay_dismiss_via_esc_and_scrim_restores_opener_focus_and_releases_trap() {
+        let t = Tokens::studio();
+        let mut ui = Ui::default();
+        let vp = Size::new(480.0, 320.0);
+        let mut overlay = PluginShellOverlay::new();
+
+        let step = |ui: &mut Ui, overlay: &mut PluginShellOverlay, input: Input| {
+            ui.begin_frame(input, vp, 0.016);
+            let base = col([ctrl("bg.first"), ctrl("bg.opener"), ctrl("bg.last")]).full();
+            let modal_el = overlay.render_with(ui, &t, true, |_ui, _modal| {
+                let card = modal_card(
+                    &t,
+                    "modal.card",
+                    "About",
+                    Some(ctrl("modal.close")),
+                    col([ctrl("modal.link")]),
+                    260.0,
+                    160.0,
+                );
+                (card, None, true)
+            });
+            let mut layers = vec![base];
+            if let Some(m) = modal_el {
+                layers.push(m);
+            }
+            let _ = ui.end_frame(stack(layers).full());
+        };
+
+        // 1. Open from bg.opener, Tab into modal, dismiss with Escape -> restores bg.opener.
+        step(&mut ui, &mut overlay, Input::default());
+        ui.focus("bg.opener");
+        step(&mut ui, &mut overlay, Input::default());
+        overlay.open(ShellModal::About);
+        step(&mut ui, &mut overlay, Input::default());
+        assert_eq!(ui.focus_key(), Some("modal.close"));
+        step(&mut ui, &mut overlay, tab_input(false));
+        assert_eq!(ui.focus_key(), Some("modal.link"));
+
+        step(&mut ui, &mut overlay, esc_input());
+        assert!(!overlay.is_open(), "Escape must dismiss modal");
+        assert!(
+            ui.focused("bg.opener") && ui.focus_visible("bg.opener"),
+            "Escape dismiss must restore opener focus, got {:?}",
+            ui.focus_key()
+        );
+
+        // Next Tab traverses base controls normally again.
+        step(&mut ui, &mut overlay, tab_input(false));
+        assert_eq!(ui.focus_key(), Some("bg.last"));
+
+        // 2. Re-open from bg.opener, Tab inside modal, dismiss via scrim click -> restores bg.opener.
+        ui.focus("bg.opener");
+        step(&mut ui, &mut overlay, Input::default());
+        overlay.open(ShellModal::About);
+        step(&mut ui, &mut overlay, Input::default());
+        assert_eq!(ui.focus_key(), Some("modal.close"));
+        step(&mut ui, &mut overlay, tab_input(false));
+        assert_eq!(ui.focus_key(), Some("modal.link"));
+
+        let scrim_pt = Vec2::new(6.0, 6.0);
+        step(
+            &mut ui,
+            &mut overlay,
+            Input::from(PointerInput {
+                pos: Some(scrim_pt),
+                down: morf::Buttons::PRIMARY,
+                pressed: Some(Button::Primary),
+                ..PointerInput::default()
+            }),
+        );
+        step(
+            &mut ui,
+            &mut overlay,
+            Input::from(PointerInput {
+                pos: Some(scrim_pt),
+                released: Some(Button::Primary),
+                ..PointerInput::default()
+            }),
+        );
+        assert!(!overlay.is_open(), "scrim click must dismiss modal");
+        assert!(
+            ui.focused("bg.opener") && ui.focus_visible("bg.opener"),
+            "scrim dismiss must restore opener focus, got {:?}",
+            ui.focus_key()
+        );
+    }
+
+    #[test]
+    fn empty_non_dismissible_modal_evicts_background_focus_so_tab_and_enter_cannot_leak() {
+        let t = Tokens::studio();
+        let mut ui = Ui::default();
+        let vp = Size::new(480.0, 320.0);
+        let mut overlay = PluginShellOverlay::new();
+        let mut opener_activations = 0usize;
+
+        let step = |ui: &mut Ui,
+                    overlay: &mut PluginShellOverlay,
+                    input: Input,
+                    opener_activations: &mut usize| {
+            ui.begin_frame(input, vp, 0.016);
+            let bg_opener = morf_kit_controls::button(ui, &t, "bg.opener", "Open");
+            if bg_opener.clicked() {
+                *opener_activations += 1;
+            }
+            let base = col([ctrl("bg.a"), bg_opener.el()]).full();
+            let modal_el = overlay.render_with(ui, &t, false, |_ui, _modal| {
+                let card = modal_card(
+                    &t,
+                    "modal.busy",
+                    "Working",
+                    None,
+                    block(100.0, 24.0),
+                    240.0,
+                    120.0,
+                );
+                (card, None, true)
+            });
+            let mut layers = vec![base];
+            if let Some(m) = modal_el {
+                layers.push(m);
+            }
+            let _ = ui.end_frame(stack(layers).full());
+        };
+
+        // Background opener is focused before the empty blocking modal opens.
+        step(
+            &mut ui,
+            &mut overlay,
+            Input::default(),
+            &mut opener_activations,
+        );
+        ui.focus("bg.opener");
+        step(
+            &mut ui,
+            &mut overlay,
+            Input::default(),
+            &mut opener_activations,
+        );
+        assert_eq!(ui.focus_key(), Some("bg.opener"));
+
+        // Opening an empty blocking modal immediately evicts focus from bg.opener.
+        overlay.open(ShellModal::Diagnostics);
+        step(
+            &mut ui,
+            &mut overlay,
+            Input::default(),
+            &mut opener_activations,
+        );
+        assert_eq!(ui.focus_key(), None);
+
+        // Tab, Shift+Tab, and Enter must NOT re-focus or activate bg.opener behind the modal.
+        step(
+            &mut ui,
+            &mut overlay,
+            tab_input(false),
+            &mut opener_activations,
+        );
+        assert_eq!(ui.focus_key(), None);
+        step(
+            &mut ui,
+            &mut overlay,
+            enter_input(),
+            &mut opener_activations,
+        );
+        assert_eq!(opener_activations, 0);
+        step(
+            &mut ui,
+            &mut overlay,
+            tab_input(true),
+            &mut opener_activations,
+        );
+        assert_eq!(ui.focus_key(), None);
+    }
+
+    #[test]
+    fn modal_open_evicts_background_opener_and_entry_so_enter_and_typing_cannot_leak() {
+        let t = Tokens::studio();
+        let mut ui = Ui::default();
+        let vp = Size::new(480.0, 320.0);
+        let mut overlay = PluginShellOverlay::new();
+        let mut bg_activations = 0usize;
+        let mut modal_activations = 0usize;
+        let mut bg_text = "keep".to_owned();
+
+        let step = |ui: &mut Ui,
+                    overlay: &mut PluginShellOverlay,
+                    input: Input,
+                    bg_activations: &mut usize,
+                    modal_activations: &mut usize,
+                    bg_text: &mut String| {
+            ui.begin_frame(input, vp, 0.016);
+            let bg_opener = morf_kit_controls::button(ui, &t, "bg.opener", "Open");
+            if bg_opener.clicked() {
+                *bg_activations += 1;
+            }
+            let bg_entry = morf_kit_entry::entry(
+                ui,
+                &t,
+                "bg.entry",
+                bg_text,
+                &morf_kit_entry::EntryOpts::default(),
+            );
+            let base = col([bg_opener.el(), bg_entry.el]).full();
+            let modal_el = overlay.render_with(ui, &t, true, |ui, _modal| {
+                let ok = morf_kit_controls::button(ui, &t, "modal.ok", "OK");
+                if ok.clicked() {
+                    *modal_activations += 1;
+                }
+                let card = modal_card(&t, "modal.card", "Confirm", None, ok.el(), 260.0, 160.0);
+                (card, None, true)
+            });
+            let mut layers = vec![base];
+            if let Some(m) = modal_el {
+                layers.push(m);
+            }
+            let _ = ui.end_frame(stack(layers).full());
+        };
+
+        // 1. Background opener focused -> open modal -> Enter must activate modal.ok, NEVER bg.opener.
+        step(
+            &mut ui,
+            &mut overlay,
+            Input::default(),
+            &mut bg_activations,
+            &mut modal_activations,
+            &mut bg_text,
+        );
+        ui.focus("bg.opener");
+        step(
+            &mut ui,
+            &mut overlay,
+            Input::default(),
+            &mut bg_activations,
+            &mut modal_activations,
+            &mut bg_text,
+        );
+        overlay.open(ShellModal::Settings);
+        step(
+            &mut ui,
+            &mut overlay,
+            Input::default(),
+            &mut bg_activations,
+            &mut modal_activations,
+            &mut bg_text,
+        );
+        assert_eq!(ui.focus_key(), Some("modal.ok"));
+        step(
+            &mut ui,
+            &mut overlay,
+            enter_input(),
+            &mut bg_activations,
+            &mut modal_activations,
+            &mut bg_text,
+        );
+        assert_eq!(
+            bg_activations, 0,
+            "Enter must not activate background opener behind open modal"
+        );
+        assert_eq!(modal_activations, 1);
+
+        // Escape restores bg.opener cleanly.
+        step(
+            &mut ui,
+            &mut overlay,
+            esc_input(),
+            &mut bg_activations,
+            &mut modal_activations,
+            &mut bg_text,
+        );
+        assert!(!overlay.is_open());
+        assert_eq!(ui.focus_key(), Some("bg.opener"));
+
+        // 2. Background text field focused -> open modal -> typing "leak" must NOT reach bg.entry.
+        ui.focus("bg.entry");
+        step(
+            &mut ui,
+            &mut overlay,
+            Input::default(),
+            &mut bg_activations,
+            &mut modal_activations,
+            &mut bg_text,
+        );
+        overlay.open(ShellModal::About);
+        step(
+            &mut ui,
+            &mut overlay,
+            Input::default(),
+            &mut bg_activations,
+            &mut modal_activations,
+            &mut bg_text,
+        );
+        assert_eq!(ui.focus_key(), Some("modal.ok"));
+        step(
+            &mut ui,
+            &mut overlay,
+            Input {
+                text: "leak".into(),
+                ..Input::default()
+            },
+            &mut bg_activations,
+            &mut modal_activations,
+            &mut bg_text,
+        );
+        assert_eq!(
+            bg_text, "keep",
+            "typed text must not leak into background entry while modal is open"
+        );
+
+        // Escape restores focus to bg.entry.
+        step(
+            &mut ui,
+            &mut overlay,
+            esc_input(),
+            &mut bg_activations,
+            &mut modal_activations,
+            &mut bg_text,
+        );
+        assert_eq!(ui.focus_key(), Some("bg.entry"));
     }
 }

@@ -68,6 +68,27 @@ fn clamp_scale(scale: f64, fallback: f64) -> f64 {
     }
 }
 
+/// Converts a UI-layout IME caret rectangle into OS logical window coordinates (`LogicalRect`).
+///
+/// UI layout units equal `host_logical / zoom`, so multiplying by `zoom` maps back to host logical
+/// window points. Every `morf-os` backend expects logical window points: X11 (`x11.rs`) and Win32
+/// (`win32.rs`) multiply by OS DPI `scale` internally, while Wayland (`wayland.rs`) and AppKit
+/// (`macos.rs`) consume logical surface/view points directly.
+fn ime_to_logical_rect(ime: Option<(Vec2, Size)>, zoom: f32) -> Option<morf_os::LogicalRect> {
+    let (pos, size) = ime?;
+    let z = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let (x, y) = (pos.x * z, pos.y * z);
+    let (w, h) = ((size.w * z).max(1.0), (size.h * z).max(1.0));
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    Some(morf_os::LogicalRect::new(x, y, w, h))
+}
+
 #[derive(Debug)]
 struct BridgeInner {
     params: Box<[AtomicU32]>,
@@ -768,6 +789,10 @@ pub struct MorfEditor<V: View> {
     keyboard_focused: bool,
     self_releasing_focus: bool,
     ime_composing: bool,
+    last_ime_rect: Option<morf_os::LogicalRect>,
+    last_ime_scale_bits: u64,
+    #[cfg(test)]
+    ime_rect_updates: usize,
     /// The keys the editor keeps, as last published to the window.
     key_claims: morf_os::KeyClaims,
     /// Hands a Wayland key the editor passed to the host's XKB key forwarding: `[keycode, keysym, mods]`, pressed.
@@ -1900,6 +1925,10 @@ impl<V: View> MorfEditor<V> {
             keyboard_focused: false,
             self_releasing_focus: false,
             ime_composing: false,
+            last_ime_rect: None,
+            last_ime_scale_bits: scale.to_bits(),
+            #[cfg(test)]
+            ime_rect_updates: 0,
             key_claims: morf_os::KeyClaims::default(),
             xkb_forward: None,
             host_scale_changed: None,
@@ -2038,9 +2067,22 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
-    /// Applies the frame's resolved cursor shape and hands any `Ui::drag_files` request to the OS drag source.
-    fn sync_frame_os(&mut self) {
+    /// Applies the frame's resolved cursor shape, IME cursor rectangle, and any `Ui::drag_files`
+    /// request to the OS window.
+    fn sync_frame_os(&mut self, ime: Option<(Vec2, Size)>) {
         self.window.set_cursor(self.driver.ui().cursor());
+        let next_ime = ime_to_logical_rect(ime, self.driver.zoom() as f32);
+        let scale_bits = self.scale.to_bits();
+        let scale_changed = next_ime.is_some() && scale_bits != self.last_ime_scale_bits;
+        if next_ime != self.last_ime_rect || scale_changed {
+            self.window.set_ime_cursor_rect(next_ime);
+            self.last_ime_rect = next_ime;
+            self.last_ime_scale_bits = scale_bits;
+            #[cfg(test)]
+            {
+                self.ime_rect_updates += 1;
+            }
+        }
         // Some platforms run the whole drag inside this call. That is the user, not a hang.
         let probe = self.ui_probe.clone();
         let _suspended = probe.suspend();
@@ -2501,8 +2543,12 @@ impl<V: View> MorfEditor<V> {
                     frame_edits.extend(frame.edits.iter().cloned());
                 }
                 #[allow(unused_mut)]
-                let (mut animating, clipboard, request_clipboard) =
-                    (frame.animating, frame.clipboard, frame.request_clipboard);
+                let (mut animating, clipboard, request_clipboard, ime) = (
+                    frame.animating,
+                    frame.clipboard,
+                    frame.request_clipboard,
+                    frame.ime,
+                );
                 #[cfg(feature = "hot-reload")]
                 {
                     if hot_reload.poll_scene(driver.ui().scene(), renderer) {
@@ -2521,7 +2567,7 @@ impl<V: View> MorfEditor<V> {
                 } else {
                     renderer.render_scene_scaled(driver.ui().scene(), eff_f32, pixmap);
                 }
-                Some((animating, clipboard, request_clipboard, eff_f32))
+                Some((animating, clipboard, request_clipboard, ime, eff_f32))
             }),
         );
         #[cfg(feature = "hot-reload")]
@@ -2529,7 +2575,7 @@ impl<V: View> MorfEditor<V> {
             self.gpu_state = GpuState::NeedsFull;
             self.gpu_force_full = true;
         }
-        if let Some((animating, clipboard, request_clipboard, eff_scale)) = advanced {
+        if let Some((animating, clipboard, request_clipboard, ime, eff_scale)) = advanced {
             self.sync_window_min_size(self.scale);
             // Only one side may size a window. Once the host does, the view asks it to grow instead.
             let (min_w, min_h) = self.bounded_min_size();
@@ -2550,7 +2596,7 @@ impl<V: View> MorfEditor<V> {
             }
             self.sync_key_claims();
             self.sync_keyboard_focus();
-            self.sync_frame_os();
+            self.sync_frame_os(ime);
             self.eff_scale = eff_scale;
             self.sync_access();
             if !surface_ready {
@@ -6969,5 +7015,174 @@ mod tests {
         assert_eq!(repeat_seen[1], FrameDamage::Full);
         assert_eq!(ed.fallback_counts().submit_failed, submit_fails_before + 1);
         ed.close();
+    }
+
+    #[test]
+    fn ime_to_logical_rect_scales_by_zoom_and_guards_non_finite() {
+        let base = Some((Vec2::new(40.0, 20.0), Size::new(2.0, 16.0)));
+        assert_eq!(
+            ime_to_logical_rect(base, 1.0),
+            Some(morf_os::LogicalRect::new(40.0, 20.0, 2.0, 16.0))
+        );
+        assert_eq!(
+            ime_to_logical_rect(base, 2.0),
+            Some(morf_os::LogicalRect::new(80.0, 40.0, 4.0, 32.0))
+        );
+        assert_eq!(
+            ime_to_logical_rect(base, 1.5),
+            Some(morf_os::LogicalRect::new(60.0, 30.0, 3.0, 24.0))
+        );
+        assert_eq!(ime_to_logical_rect(None, 2.0), None);
+        assert_eq!(
+            ime_to_logical_rect(Some((Vec2::new(f32::NAN, 10.0), Size::new(2.0, 16.0))), 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn editor_sync_frame_os_dedups_scales_and_clears_ime_cursor_rect() {
+        use morf::prelude::{A11y, block, col};
+
+        struct ImeView {
+            caret: Rc<RefCell<Option<Rect>>>,
+        }
+        impl View for ImeView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if ui.focused("field")
+                    && let Some(r) = *self.caret.borrow()
+                {
+                    ui.set_ime_local_rect("field", r);
+                }
+                col([
+                    block(160.0, 28.0)
+                        .control(A11y::new("Field", "textbox"))
+                        .id("field"),
+                    block(80.0, 28.0)
+                        .control(A11y::new("Button", "button"))
+                        .id("btn"),
+                ])
+            }
+        }
+
+        // 1. 100% OS DPI (scale = 1.0), 100% -> 200% user UI zoom.
+        let caret = Rc::new(RefCell::new(Some(Rect {
+            x: 40.0,
+            y: 4.0,
+            w: 2.0,
+            h: 16.0,
+        })));
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            160,
+            1.0,
+            "ime-sync-1x",
+            ImeView {
+                caret: Rc::clone(&caret),
+            },
+        )
+        .expect("open 1x");
+        ed.tick(0.016).expect("initial tick");
+        assert_eq!(ed.last_ime_rect, None);
+        assert_eq!(ed.ime_rect_updates, 0);
+
+        // Focus textbox -> publishes 1x logical caret rect once.
+        ed.driver.ui_mut().focus("field");
+        ed.driver.mark_dirty();
+        ed.tick(0.016).expect("focus tick");
+        assert_eq!(
+            ed.last_ime_rect,
+            Some(morf_os::LogicalRect::new(40.0, 4.0, 2.0, 16.0))
+        );
+        assert_eq!(ed.ime_rect_updates, 1);
+
+        // Identical caret on subsequent frames is deduplicated (zero OS FFI spam).
+        ed.driver.mark_dirty();
+        ed.tick(0.016).expect("unchanged tick");
+        assert_eq!(ed.ime_rect_updates, 1);
+
+        // Moving caret updates the OS rect once.
+        *caret.borrow_mut() = Some(Rect {
+            x: 72.0,
+            y: 4.0,
+            w: 2.0,
+            h: 16.0,
+        });
+        ed.driver.mark_dirty();
+        ed.tick(0.016).expect("moved caret tick");
+        assert_eq!(
+            ed.last_ime_rect,
+            Some(morf_os::LogicalRect::new(72.0, 4.0, 2.0, 16.0))
+        );
+        assert_eq!(ed.ime_rect_updates, 2);
+
+        // 200% user UI zoom (`eff_scale = 2.0`, `zoom = 2.0`) scales UI layout rect into OS logical
+        // window points (`2x`).
+        ed.set_user_scale_override(Some(2.0));
+        ed.tick(0.016).expect("200% zoom tick");
+        assert!((ed.eff_scale - 2.0).abs() < 1e-4);
+        assert_eq!(
+            ed.last_ime_rect,
+            Some(morf_os::LogicalRect::new(144.0, 8.0, 4.0, 32.0))
+        );
+        assert_eq!(ed.ime_rect_updates, 3);
+
+        // OS DPI monitor change (`1.0 -> 2.0`) keeps the logical rect identical, yet MUST re-emit
+        // `set_ime_cursor_rect` so DPI-multiplying backends (X11/Win32) update physical coordinates.
+        ed.window_mut().push_event(NativeEvent::ScaleChanged(2.0));
+        ed.tick(0.016).expect("dpi scale change tick");
+        assert!((ed.scale - 2.0).abs() < 1e-6);
+        assert_eq!(
+            ed.last_ime_rect,
+            Some(morf_os::LogicalRect::new(144.0, 8.0, 4.0, 32.0))
+        );
+        assert_eq!(ed.ime_rect_updates, 4);
+        // Subsequent tick at the same DPI is deduplicated again.
+        ed.driver.mark_dirty();
+        ed.tick(0.016).expect("post-dpi unchanged tick");
+        assert_eq!(ed.ime_rect_updates, 4);
+
+        // Blur clears IME cursor rect once and deduplicates subsequent frames.
+        ed.driver.ui_mut().blur();
+        ed.driver.mark_dirty();
+        ed.tick(0.016).expect("blur tick");
+        assert_eq!(ed.last_ime_rect, None);
+        assert_eq!(ed.ime_rect_updates, 5);
+        ed.driver.mark_dirty();
+        ed.tick(0.016).expect("still blurred tick");
+        assert_eq!(ed.ime_rect_updates, 5);
+        ed.close();
+
+        // 2. 200% OS DPI (scale = 2.0, zoom = 1.0, eff_scale = 2.0): LogicalRect stays in logical
+        //    window points (`1x` UI coords) because X11/Win32 multiply by OS DPI internally while
+        //    Wayland/AppKit consume logical surface/view points directly.
+        let caret_hidpi = Rc::new(RefCell::new(Some(Rect {
+            x: 40.0,
+            y: 4.0,
+            w: 2.0,
+            h: 16.0,
+        })));
+        let mut ed_hidpi = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            160,
+            2.0,
+            "ime-sync-hidpi",
+            ImeView {
+                caret: Rc::clone(&caret_hidpi),
+            },
+        )
+        .expect("open 2x dpi");
+        ed_hidpi.tick(0.016).expect("hidpi initial tick");
+        ed_hidpi.driver.ui_mut().focus("field");
+        ed_hidpi.driver.mark_dirty();
+        ed_hidpi.tick(0.016).expect("hidpi focus tick");
+        assert!((ed_hidpi.eff_scale - 2.0).abs() < 1e-4);
+        assert_eq!(
+            ed_hidpi.last_ime_rect,
+            Some(morf_os::LogicalRect::new(40.0, 4.0, 2.0, 16.0))
+        );
+        assert_eq!(ed_hidpi.ime_rect_updates, 1);
+        ed_hidpi.close();
     }
 }
