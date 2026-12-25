@@ -9,6 +9,8 @@
 //!
 //! Bundled alongside the legacy Barlow assets in `assets/` so existing callers remain unaffected.
 
+use std::sync::LazyLock;
+
 use morf::prelude::Color;
 use morf::{Font, Ui};
 use morf_kit::{Faces, Radii, Style, ThemeSpec, Tokens, tokens_from_style};
@@ -26,45 +28,64 @@ pub const MONO_SEMIBOLD: &[u8] = include_bytes!("../assets/GeistMono-SemiBold.tt
 /// Geist Pixel Square face bytes (SIL OFL 1.1).
 pub const PIXEL_SQUARE: &[u8] = include_bytes!("../assets/GeistPixel-Square.ttf");
 
-/// Parses the bundled Google Sans Flex body face.
+/// Returns the bundled Google Sans Flex body face (parsed once and cached).
 #[must_use]
 pub fn sans_body() -> Font {
-    Font::from_bytes("Google Sans Flex Body", SANS_BODY)
-        .expect("bundled Google Sans Flex Body face parses")
+    static FONT: LazyLock<Font> = LazyLock::new(|| {
+        Font::from_bytes("Google Sans Flex Body", SANS_BODY)
+            .expect("bundled Google Sans Flex Body face parses")
+    });
+    FONT.clone()
 }
 
-/// Parses the bundled Google Sans Flex heading face.
+/// Returns the bundled Google Sans Flex heading face (parsed once and cached).
 #[must_use]
 pub fn sans_head() -> Font {
-    Font::from_bytes("Google Sans Flex Head", SANS_HEAD)
-        .expect("bundled Google Sans Flex Head face parses")
+    static FONT: LazyLock<Font> = LazyLock::new(|| {
+        Font::from_bytes("Google Sans Flex Head", SANS_HEAD)
+            .expect("bundled Google Sans Flex Head face parses")
+    });
+    FONT.clone()
 }
 
-/// Parses the bundled Google Sans Flex brand face.
+/// Returns the bundled Google Sans Flex brand face (parsed once and cached).
 #[must_use]
 pub fn sans_brand() -> Font {
-    Font::from_bytes("Google Sans Flex Brand", SANS_BRAND)
-        .expect("bundled Google Sans Flex Brand face parses")
+    static FONT: LazyLock<Font> = LazyLock::new(|| {
+        Font::from_bytes("Google Sans Flex Brand", SANS_BRAND)
+            .expect("bundled Google Sans Flex Brand face parses")
+    });
+    FONT.clone()
 }
 
-/// Parses the bundled Geist Mono Regular face.
+/// Returns the bundled Geist Mono Regular face (parsed once and cached).
 #[must_use]
 pub fn mono_regular() -> Font {
-    Font::from_bytes("Geist Mono", MONO_REGULAR).expect("bundled Geist Mono Regular face parses")
+    static FONT: LazyLock<Font> = LazyLock::new(|| {
+        Font::from_bytes("Geist Mono", MONO_REGULAR)
+            .expect("bundled Geist Mono Regular face parses")
+    });
+    FONT.clone()
 }
 
-/// Parses the bundled Geist Mono SemiBold face.
+/// Returns the bundled Geist Mono SemiBold face (parsed once and cached).
 #[must_use]
 pub fn mono_semibold() -> Font {
-    Font::from_bytes("Geist Mono SemiBold", MONO_SEMIBOLD)
-        .expect("bundled Geist Mono SemiBold face parses")
+    static FONT: LazyLock<Font> = LazyLock::new(|| {
+        Font::from_bytes("Geist Mono SemiBold", MONO_SEMIBOLD)
+            .expect("bundled Geist Mono SemiBold face parses")
+    });
+    FONT.clone()
 }
 
-/// Parses the bundled Geist Pixel Square face.
+/// Returns the bundled Geist Pixel Square face (parsed once and cached).
 #[must_use]
 pub fn pixel_square() -> Font {
-    Font::from_bytes("Geist Pixel Square", PIXEL_SQUARE)
-        .expect("bundled Geist Pixel Square face parses")
+    static FONT: LazyLock<Font> = LazyLock::new(|| {
+        Font::from_bytes("Geist Pixel Square", PIXEL_SQUARE)
+            .expect("bundled Geist Pixel Square face parses")
+    });
+    FONT.clone()
 }
 
 /// Builds a [`Faces`] table populated with the unified studio faces (`Body`, `Head`, `Brand`,
@@ -147,7 +168,62 @@ pub fn register_studio_fonts(ui: &mut Ui, tokens: &mut Tokens) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+
+    #[test]
+    fn repeated_studio_font_calls_share_cached_face_and_metrics() {
+        type FontGetter = fn() -> Font;
+        let getters: [(&str, FontGetter); 6] = [
+            ("sans_body", sans_body),
+            ("sans_head", sans_head),
+            ("sans_brand", sans_brand),
+            ("mono_regular", mono_regular),
+            ("mono_semibold", mono_semibold),
+            ("pixel_square", pixel_square),
+        ];
+
+        for (label, get_font) in getters {
+            let first = get_font();
+            let second = get_font();
+            assert_eq!(first, second, "{label} calls must produce equal Fonts");
+
+            let face_a = first.face.as_ref().expect("first face parsed");
+            let face_b = second.face.as_ref().expect("second face parsed");
+            assert!(
+                Arc::ptr_eq(face_a, face_b),
+                "{label} must reuse the cached FontFace Arc"
+            );
+            assert!(
+                Arc::ptr_eq(&first.family, &second.family),
+                "{label} must reuse the cached family Arc"
+            );
+
+            let metrics_a = first.measure("Studio -6.0 dB", 12.0, &[]);
+            let metrics_b = second.measure("Studio -6.0 dB", 12.0, &[]);
+            assert_eq!(
+                metrics_a, metrics_b,
+                "{label} must report identical text metrics across calls"
+            );
+            assert!(
+                metrics_a.w > 0.0 && metrics_a.h > 0.0,
+                "{label} must measure non-empty glyph bounds"
+            );
+        }
+
+        let faces = studio_faces();
+        for (slot, expected) in [
+            (&faces.body, sans_body()),
+            (&faces.mono, mono_regular()),
+            (&faces.head, sans_head()),
+            (&faces.brand, sans_brand()),
+        ] {
+            let slot_face = slot.as_ref().expect("slot").face.as_ref().expect("face");
+            let expected_face = expected.face.as_ref().expect("expected face");
+            assert!(Arc::ptr_eq(slot_face, expected_face));
+        }
+    }
 
     #[test]
     fn all_bundled_studio_fonts_parse_and_populate_faces() {
