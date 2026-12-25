@@ -50,6 +50,9 @@ impl UpdatePrompt {
 
     /// The prompt for the plugin whose editor is opening on this thread.
     pub(crate) fn for_current_plugin() -> Option<Self> {
+        if morf_os::external::denied() {
+            return None;
+        }
         moose_install::enable();
         let (product, version) = moose_core::diagnostics::current_session()?.plugin_identity();
         let checker = moose_core::updates::checker(&product, &version);

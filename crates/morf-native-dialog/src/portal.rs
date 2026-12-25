@@ -86,6 +86,27 @@ impl DialogService {
         request: DialogRequest,
         address: Option<String>,
     ) -> Result<DialogJob, String> {
+        if morf_os::external::denied() {
+            let registry = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if registry.closed {
+                return Err("File dialog service has shut down".into());
+            }
+            let (send, _receive) = async_channel::bounded(1);
+            let cancel = CancelHandle {
+                cancelled: Arc::default(),
+                send,
+            };
+            let (result, answer) = mpsc::channel();
+            let _ = result.send(Ok(None));
+            return Ok(DialogJob {
+                cancel,
+                result: answer,
+                finished: Arc::new(AtomicBool::new(true)),
+            });
+        }
         let mut registry = self
             .registry
             .lock()

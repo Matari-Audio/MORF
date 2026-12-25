@@ -141,6 +141,9 @@ impl DialogCancel {
 /// [`DialogRuntime`]) so the host UI thread stays responsive.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub fn run_blocking(request: &DialogRequest) -> DialogResult {
+    if morf_os::external::denied() {
+        return Ok(None);
+    }
     let mut dialog = rfd::FileDialog::new();
     if !request.title.is_empty() {
         dialog = dialog.set_title(&request.title);
@@ -175,6 +178,9 @@ pub fn run_blocking(request: &DialogRequest) -> DialogResult {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn run_blocking(_request: &DialogRequest) -> DialogResult {
+    if morf_os::external::denied() {
+        return Ok(None);
+    }
     Err("Native file dialogs are not supported on this platform".into())
 }
 
@@ -260,6 +266,9 @@ fn spawn_linux_subprocess(request: &DialogRequest) -> Result<std::process::Child
 fn run_linux_subprocess(request: &DialogRequest, cancel: &DialogCancel) -> Option<DialogResult> {
     use std::io::Read as _;
 
+    if morf_os::external::denied() {
+        return Some(Ok(None));
+    }
     if cancel.is_cancelled() {
         return None;
     }

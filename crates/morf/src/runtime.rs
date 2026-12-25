@@ -163,6 +163,18 @@ pub struct AccessNode<'a> {
     pub disabled: bool,
 }
 
+/// One enabled, pointer-reachable interactive control in the current frame.
+///
+/// Returned topmost-first by [`Ui::hit_targets`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitTarget {
+    pub id: Id,
+    pub at: Vec2,
+    pub rect: Rect,
+    pub in_overlay: bool,
+    pub scrolls: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HitEntry {
     id: Id,
@@ -1557,6 +1569,113 @@ impl Ui {
                 (flags & SURFACE_DISABLED) != 0,
             )
         })
+    }
+    /// Returns enabled interactive controls the pointer can reach right now, topmost first.
+    ///
+    /// Probes the center and four inset points of each hit entry through [`Self::hit_at`] and
+    /// [`Self::receiver`] so occlusion, clip paths, and overlays follow exact pointer-dispatch
+    /// rules. Does not record layout reads or mutate runtime state.
+    #[must_use]
+    pub fn hit_targets(&self) -> Vec<HitTarget> {
+        const INSET_FRAC: f32 = 0.2;
+        #[inline]
+        fn probe_points(r: Rect) -> [Vec2; 5] {
+            let ix = r.w * INSET_FRAC;
+            let iy = r.h * INSET_FRAC;
+            [
+                Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.5),
+                Vec2::new(r.x + ix, r.y + iy),
+                Vec2::new(r.x + r.w - ix, r.y + iy),
+                Vec2::new(r.x + ix, r.y + r.h - iy),
+                Vec2::new(r.x + r.w - ix, r.y + r.h - iy),
+            ]
+        }
+
+        let mut out = Vec::new();
+        let mut seen: std::collections::HashSet<Id, crate::dsl::FastBuildHasher> =
+            std::collections::HashSet::default();
+        // Verified reachable points discovered on topmost child or scrollbar entries, keyed by
+        // receiver or scroll container `Id`, so parent containers keep their true z-order.
+        let mut fallback_at: FastMap<Id, Vec2> = FastMap::default();
+        let mut scrollbar_at: FastMap<Id, Vec2> = FastMap::default();
+
+        for e in self.hit_entries.iter().rev() {
+            if e.disabled || e.rect.w <= 0.0 || e.rect.h <= 0.0 {
+                continue;
+            }
+            if let Some(sb) = e.scrollbar {
+                if sb.scroll_id.is_named() && !scrollbar_at.contains_key(&sb.scroll_id) {
+                    for p in probe_points(e.rect) {
+                        if let Some(hit) = self.hit_at(p)
+                            && hit.scrollbar.is_some_and(|h| h.scroll_id == sb.scroll_id)
+                        {
+                            scrollbar_at.insert(sb.scroll_id, p);
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if !e.id.is_named() || seen.contains(&e.id) {
+                continue;
+            }
+
+            let scrolls = self
+                .scroll_bounds
+                .get(&e.id)
+                .is_some_and(|b| b.max_x() > 1e-4 || b.max_y() > 1e-4);
+            let is_interactive =
+                e.takes_input || scrolls || self.listening.borrow().contains(&e.id);
+
+            let mut direct_at = None;
+            let mut scroll_descendant_at = None;
+            for p in probe_points(e.rect) {
+                let Some(hit) = self.hit_at(p) else {
+                    continue;
+                };
+                let recv = self.receiver(hit);
+                if recv.disabled {
+                    continue;
+                }
+                if recv.id == e.id {
+                    direct_at = Some(p);
+                    break;
+                }
+                if hit.id == e.id && recv.id.is_named() {
+                    fallback_at.entry(recv.id).or_insert(p);
+                }
+                if scrolls
+                    && scroll_descendant_at.is_none()
+                    && e.contains(p)
+                    && (e.in_overlay || !self.over_overlay(p, None))
+                    && hit.id.is_named()
+                    && self.ancestry.within(Some(hit.id), e.id)
+                {
+                    scroll_descendant_at = Some(p);
+                }
+            }
+
+            if !is_interactive {
+                continue;
+            }
+
+            let at = direct_at
+                .or_else(|| fallback_at.get(&e.id).copied())
+                .or_else(|| scrolls.then(|| scrollbar_at.get(&e.id).copied()).flatten())
+                .or(scroll_descendant_at);
+
+            if let Some(at) = at {
+                seen.insert(e.id);
+                out.push(HitTarget {
+                    id: e.id,
+                    at,
+                    rect: e.rect,
+                    in_overlay: e.in_overlay,
+                    scrolls,
+                });
+            }
+        }
+        out
     }
     #[inline]
     pub fn local_pos(&self, id: impl Into<Id>) -> Option<Vec2> {
@@ -5687,5 +5806,243 @@ mod focus_trap_and_ime_tests {
         ui.begin_frame(Input::default(), vp, 0.016);
         let el = build(&mut ui, 110.0, Some(caret));
         assert_eq!(ui.end_frame(el).ime, None);
+    }
+}
+
+#[cfg(test)]
+mod hit_targets_tests {
+    use super::*;
+    use crate::dsl::{A11y, Len, block, col, stack};
+
+    fn btn(w: f32, h: f32, id: &str) -> El {
+        block(w, h).control(A11y::new(id, "button")).id(id)
+    }
+
+    fn click_at(ui: &mut Ui, vp: Size, pos: Vec2, mut build: impl FnMut(&mut Ui) -> El) {
+        let press = Input {
+            pointer: PointerInput {
+                pos: Some(pos),
+                pressed: Some(Button::Primary),
+                down: Buttons::PRIMARY,
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        };
+        ui.begin_frame(press, vp, 0.016);
+        let el = build(ui);
+        let _ = ui.end_frame(el);
+
+        let release = Input {
+            pointer: PointerInput {
+                pos: Some(pos),
+                released: Some(Button::Primary),
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        };
+        ui.begin_frame(release, vp, 0.016);
+        let el = build(ui);
+        let _ = ui.end_frame(el);
+    }
+
+    #[test]
+    fn hit_targets_orders_topmost_first_and_respects_occlusion_insets_and_disabled() {
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 300.0);
+
+        let build = |_ui: &mut Ui| {
+            stack([
+                // Bottom control: fully occluded by `opaque.cover` below.
+                btn(80.0, 40.0, "btn.occluded").pad((0.0, 0.0, 0.0, 0.0)),
+                // Non-interactive opaque block completely covering `btn.occluded` (0..80, 0..40)
+                // and partially covering `btn.partial` (60..160, 0..40) across its center (110, 20)
+                // and left insets (80, 8), (80, 32), leaving right insets (140, 8) / (140, 32) open.
+                btn(100.0, 40.0, "btn.partial").nudge(60.0, 0.0),
+                block(125.0, 40.0).id("opaque.cover"),
+                // Disabled button must never be returned.
+                btn(80.0, 40.0, "btn.disabled").nudge(0.0, 60.0).disabled(),
+                // Lower enabled button.
+                btn(80.0, 40.0, "btn.lower").nudge(0.0, 120.0),
+                // Upper enabled button painted later in the same layer.
+                btn(80.0, 40.0, "btn.upper").nudge(120.0, 120.0),
+                // Overlay control sits above everything and must report `in_overlay: true`.
+                btn(90.0, 36.0, "btn.overlay").overlay_at(220.0, 20.0),
+            ])
+            .full()
+        };
+
+        let el = build(&mut ui);
+        let _ = ui.frame(el, Some(vp), Input::default(), 0.016).unwrap();
+
+        let targets = ui.hit_targets();
+        let ids: Vec<Id> = targets.iter().map(|t| t.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                Id::of("btn.overlay"),
+                Id::of("btn.upper"),
+                Id::of("btn.lower"),
+                Id::of("btn.partial"),
+            ],
+            "expected overlay first, then topmost-first enabled unoccluded controls; got {targets:?}"
+        );
+
+        let overlay = &targets[0];
+        assert!(overlay.in_overlay, "overlay control must set in_overlay");
+        assert!(!overlay.scrolls);
+
+        let upper = &targets[1];
+        assert!(!upper.in_overlay);
+
+        let partial = targets
+            .iter()
+            .find(|t| t.id == Id::of("btn.partial"))
+            .expect("partially occluded control must remain reachable via inset probe");
+        assert!(
+            partial.at.x > 125.0,
+            "inset probe point {:?} must lie outside opaque.cover (0..125)",
+            partial.at
+        );
+
+        // Verify clicking at the reported inset probe point actually dispatches to `btn.partial`.
+        let mut clicked_partial = false;
+        click_at(&mut ui, vp, partial.at, |ui| {
+            if ui.clicked("btn.partial") {
+                clicked_partial = true;
+            }
+            build(ui)
+        });
+        assert!(
+            clicked_partial,
+            "clicking HitTarget::at for partially occluded control must deliver click"
+        );
+    }
+
+    #[test]
+    fn hit_targets_marks_scrollable_containers_and_handles_child_covered_scrollers() {
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 300.0);
+
+        let build = |_ui: &mut Ui| {
+            stack([
+                // Overflowing vertical scroll container with exposed body.
+                col([block(100.0, 240.0)])
+                    .w(Len::Px(120.0))
+                    .h(Len::Px(80.0))
+                    .scroll_y()
+                    .id("scroll.exposed"),
+                // Overflowing scroll container completely filled with interactive rows.
+                col([
+                    btn(120.0, 60.0, "row.0"),
+                    btn(120.0, 60.0, "row.1"),
+                    btn(120.0, 60.0, "row.2"),
+                ])
+                .w(Len::Px(120.0))
+                .h(Len::Px(80.0))
+                .scroll_y()
+                .nudge(150.0, 0.0)
+                .id("scroll.filled"),
+                // Scroll container whose content fits without overflow (`scrolls: false`).
+                col([block(80.0, 30.0)])
+                    .w(Len::Px(100.0))
+                    .h(Len::Px(80.0))
+                    .scroll_y()
+                    .control(A11y::new("fit", "region"))
+                    .nudge(0.0, 120.0)
+                    .id("scroll.fits"),
+            ])
+            .full()
+        };
+
+        let el = build(&mut ui);
+        let _ = ui.frame(el, Some(vp), Input::default(), 0.016).unwrap();
+
+        let targets = ui.hit_targets();
+        let exposed = targets
+            .iter()
+            .find(|t| t.id == Id::of("scroll.exposed"))
+            .expect("overflowing scroll container must be returned");
+        assert!(exposed.scrolls);
+        assert!(!exposed.in_overlay);
+
+        let filled = targets
+            .iter()
+            .find(|t| t.id == Id::of("scroll.filled"))
+            .expect("child-covered overflowing scroll container must remain reachable");
+        assert!(filled.scrolls);
+
+        let fits = targets
+            .iter()
+            .find(|t| t.id == Id::of("scroll.fits"))
+            .expect("focusable non-overflowing container is still a target");
+        assert!(
+            !fits.scrolls,
+            "non-overflowing scroll container must report scrolls: false"
+        );
+    }
+
+    #[test]
+    fn hit_targets_deduplicates_receiver_and_does_not_mutate_layout_reads() {
+        let mut ui = Ui::default();
+        let vp = Size::new(320.0, 200.0);
+
+        let build = |ui: &mut Ui| {
+            let _ = ui.clicked("parent.card");
+            stack([
+                // Listening parent containing a non-listening named child:
+                // receiver() must map child hits to `parent.card` and deduplicate by Id.
+                col([block(100.0, 40.0).id("child.label")])
+                    .w(Len::Px(100.0))
+                    .h(Len::Px(40.0))
+                    .id("parent.card"),
+                // Clipped container hiding an off-viewport child button.
+                stack([
+                    btn(80.0, 30.0, "clip.visible"),
+                    btn(80.0, 30.0, "clip.hidden").nudge(0.0, 40.0),
+                ])
+                .w(Len::Px(80.0))
+                .h(Len::Px(30.0))
+                .clip()
+                .nudge(140.0, 0.0),
+            ])
+            .full()
+        };
+
+        let el = build(&mut ui);
+        let _ = ui.frame(el, Some(vp), Input::default(), 0.016).unwrap();
+
+        // Reset layout read tracking and verify hit_targets() leaves it untouched.
+        ui.reset_layout_read();
+        assert!(!ui.layout_read_global());
+
+        let targets = ui.hit_targets();
+        assert!(
+            !ui.layout_read_global(),
+            "hit_targets() must NOT set layout_reads.any_global"
+        );
+        assert!(
+            ui.layout_reads.borrow().rects.is_empty(),
+            "hit_targets() must NOT record per-id layout reads"
+        );
+
+        let ids: Vec<Id> = targets.iter().map(|t| t.id).collect();
+        assert!(ids.contains(&Id::of("parent.card")));
+        assert!(!ids.contains(&Id::of("child.label")));
+        assert!(ids.contains(&Id::of("clip.visible")));
+        assert!(
+            !ids.contains(&Id::of("clip.hidden")),
+            "clipped-out button must be excluded"
+        );
+        assert_eq!(
+            ids.iter()
+                .filter(|&&id| id == Id::of("parent.card"))
+                .count(),
+            1,
+            "targets must be deduplicated by Id"
+        );
+
+        // Contrast: surfaces() DOES set layout_reads.any_global = true.
+        let _ = ui.surfaces().count();
+        assert!(ui.layout_read_global());
     }
 }

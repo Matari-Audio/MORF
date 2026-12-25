@@ -93,10 +93,16 @@ fn launch_os_deep_link(url: &str) {
 /// Opens `url` in the default browser (or an allowlisted OS deep link) on a detached worker
 /// thread with a 1-second monotonic debounce so it never blocks the DAW UI thread.
 ///
+/// Short-circuits cleanly without spawning a thread or OS process when external OS side effects
+/// are denied via [`morf_os::external::deny`].
+///
 /// Uses direct OS protocol handlers (`open`, `rundll32 url.dll,FileProtocolHandler`, `xdg-open`)
 /// with a strict scheme/character allowlist, avoiding shell injection and Windows `cmd /C start`
 /// `&` query truncation without adding external crate dependencies to `moose-morf`.
 pub fn open_url(url: &str) {
+    if morf_os::external::denied() {
+        return;
+    }
     let Some(_kind) = classify_url(url) else {
         return;
     };
@@ -296,10 +302,14 @@ fn launch_reveal_path(path: &Path) {
 /// Opens an existing directory `path` in the OS file manager on a detached worker thread with the
 /// shared 1-second monotonic debounce so it never blocks the DAW UI thread.
 ///
-/// Returns `false` if `path` does not exist, is not a directory, fails validation, or is blocked
-/// by the active debounce cooldown.
+/// Returns `false` if `path` does not exist, is not a directory, fails validation, is blocked
+/// by the active debounce cooldown, or external OS side effects are denied via
+/// [`morf_os::external::deny`].
 #[must_use]
 pub fn open_folder(path: &Path) -> bool {
+    if morf_os::external::denied() {
+        return false;
+    }
     let Some(canonical) = validate_folder_path(path) else {
         return false;
     };
@@ -317,10 +327,13 @@ pub fn open_folder(path: &Path) -> bool {
 /// via `dbus-send` with `xdg-open` parent fallback on Linux) on a detached worker thread with the
 /// shared 1-second monotonic debounce.
 ///
-/// Returns `false` if `path` does not exist, fails validation, or is blocked by the active
-/// debounce cooldown.
+/// Returns `false` if `path` does not exist, fails validation, is blocked by the active
+/// debounce cooldown, or external OS side effects are denied via [`morf_os::external::deny`].
 #[must_use]
 pub fn reveal_in_file_manager(path: &Path) -> bool {
+    if morf_os::external::denied() {
+        return false;
+    }
     let Some(canonical) = validate_reveal_path(path) else {
         return false;
     };
@@ -555,5 +568,49 @@ mod tests {
         assert!(!sync_diagnostics_setting(None));
         assert!(sync_diagnostics_setting(Some(true)));
         assert!(sync_diagnostics_setting(None));
+    }
+
+    #[test]
+    fn external_deny_short_circuits_open_url_folder_and_reveal() {
+        let dir =
+            std::env::temp_dir().join(format!("moose-morf-kit-deny-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("sample.wav");
+        std::fs::write(&file, b"ok").expect("write temp file");
+
+        // Confirm paths are genuinely valid so rejection comes strictly from `external::deny()`.
+        assert!(validate_folder_path(&dir).is_some());
+        assert!(validate_reveal_path(&file).is_some());
+
+        morf_os::external::deny();
+        assert!(morf_os::external::denied());
+
+        let before_ms = LAST_OPEN_MS.load(Ordering::Acquire);
+        open_url("https://example.com/docs");
+        assert_eq!(
+            LAST_OPEN_MS.load(Ordering::Acquire),
+            before_ms,
+            "denied open_url must return before claiming cooldown or spawning a launcher"
+        );
+        assert!(
+            !open_folder(&dir),
+            "denied open_folder must return false without launching file manager"
+        );
+        assert!(
+            !reveal_in_file_manager(&file),
+            "denied reveal_in_file_manager must return false without launching file manager"
+        );
+        assert_eq!(
+            LAST_OPEN_MS.load(Ordering::Acquire),
+            before_ms,
+            "denied folder/reveal calls must not claim cooldown"
+        );
+        assert!(
+            crate::update_prompt::UpdatePrompt::for_current_plugin().is_none(),
+            "denied update prompt must not initialize update checker or installer"
+        );
+
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
