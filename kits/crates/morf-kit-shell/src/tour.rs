@@ -1,0 +1,801 @@
+//! A guided tour over the live editor. All but one region is blurred and dimmed, and a coach card
+//! docks beside that region. From step to step the bright window glides across the workspace.
+//!
+//! A step names its region by the id of a live element, so the tour follows whatever the layout
+//! does. [`TourState::open_for_hover`] opens it on the region under the pointer.
+//!
+//! ```
+//! use morf::prelude::{El, Ui};
+//! use morf_kit::Tokens;
+//! use morf_kit_shell::tour::{TourConfig, TourState, TourStep, tour_overlay};
+//!
+//! const STEPS: &[TourStep] = &[
+//!     TourStep::new("Cutoff", "Where the filter starts to work.").target("cutoff").interactive(),
+//!     TourStep::new("That is all", "Press ? over any control to come back to it."),
+//! ];
+//!
+//! fn overlay(ui: &mut Ui, t: &Tokens, state: &mut TourState) -> Option<El> {
+//!     let tour = TourConfig::new("tour", STEPS);
+//!     tour_overlay(ui, t, state, &tour, |_, _| None).el
+//! }
+//! ```
+
+use morf::Ui;
+use morf::prelude::{
+    A11y, Align, El, GridTrack, Id, Justify, Key, Mods, Rect, block, col, grid, row, spacer, stack,
+};
+use morf::raw::MemoToken;
+use morf_kit::{Face, RadiusRole, Shape, Tokens, Tone, Type, activated, art, container, ink_text};
+use morf_kit_controls::{Variant, button, close_btn};
+
+/// Preferred size of the coach card. It is as high as its text, and scrolls where it has to.
+const CARD: (f32, f32) = (392.0, 248.0);
+/// The least room worth docking the card in.
+const CARD_MIN: (f32, f32) = (280.0, 168.0);
+/// The least width of a region that had to make room for the card.
+const SPOT_MIN: f32 = 48.0;
+/// Room between the region and the card, for the caret.
+const GAP: f32 = 16.0;
+const CARET: f32 = 8.0;
+/// Width of the headings of a card's points.
+const HEADING: f32 = 76.0;
+/// How dark everything but the region is.
+const VEIL: f32 = 0.72;
+/// How much wider than its rest the frame starts on a new region.
+const LOCK: f32 = 10.0;
+/// The glow around the frame, inside out: distance, width and opacity of each ring.
+const GLOW: [(f32, f32, f32); 3] = [(2.0, 2.0, 0.34), (4.0, 2.0, 0.16), (6.5, 3.0, 0.07)];
+const STEP_TAGS: [&str; MAX_STEPS] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"];
+
+/// The most steps that a tour shows; later ones are left out.
+pub const MAX_STEPS: usize = 12;
+
+/// One line of a coach card: what it is about, and what to know of that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TourPoint {
+    pub heading: &'static str,
+    pub detail: &'static str,
+}
+
+impl TourPoint {
+    #[must_use]
+    pub const fn new(heading: &'static str, detail: &'static str) -> Self {
+        Self { heading, detail }
+    }
+}
+
+/// One stop of a tour.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TourStep {
+    /// The id of the live element to light up. Without one, the card stands in the middle.
+    pub target: Option<&'static str>,
+    /// The part of the target to light, as fractions `(x, y, w, h)` of it.
+    pub part: (f32, f32, f32, f32),
+    pub title: &'static str,
+    pub summary: &'static str,
+    pub points: &'static [TourPoint],
+    /// Whether the region can be used while it is lit.
+    pub interactive: bool,
+}
+
+impl TourStep {
+    #[must_use]
+    pub const fn new(title: &'static str, summary: &'static str) -> Self {
+        Self {
+            target: None,
+            part: (0.0, 0.0, 1.0, 1.0),
+            title,
+            summary,
+            points: &[],
+            interactive: false,
+        }
+    }
+    #[must_use]
+    pub const fn target(mut self, id: &'static str) -> Self {
+        self.target = Some(id);
+        self
+    }
+    /// Lights only this part of a large target, as fractions of it.
+    #[must_use]
+    pub const fn part(mut self, x: f32, y: f32, w: f32, h: f32) -> Self {
+        self.part = (x, y, w, h);
+        self
+    }
+    #[must_use]
+    pub const fn points(mut self, points: &'static [TourPoint]) -> Self {
+        self.points = points;
+        self
+    }
+    #[must_use]
+    pub const fn interactive(mut self) -> Self {
+        self.interactive = true;
+        self
+    }
+
+    fn rect(&self, ui: &Ui) -> Option<Rect> {
+        let r = ui.rect(self.target?).filter(|r| r.w > 0.0 && r.h > 0.0)?;
+        let (x, y, w, h) = self.part;
+        Some(Rect {
+            x: r.x + x * r.w,
+            y: r.y + y * r.h,
+            w: w * r.w,
+            h: h * r.h,
+        })
+    }
+}
+
+/// What a tour shows.
+///
+/// Its parts are named after `id`: `"{id}::card"`, `"::close"`, `"::skip"`, `"::back"`, `"::next"`,
+/// `"::step::0"` and on, and around the region `"::veil::top"`, `"::bottom"`, `"::left"` and
+/// `"::right"`.
+#[derive(Debug, Clone, Copy)]
+pub struct TourConfig {
+    pub id: &'static str,
+    pub steps: &'static [TourStep],
+}
+
+impl TourConfig {
+    #[must_use]
+    pub const fn new(id: &'static str, steps: &'static [TourStep]) -> Self {
+        Self { id, steps }
+    }
+
+    fn len(&self) -> usize {
+        self.steps.len().min(MAX_STEPS)
+    }
+}
+
+/// Whether a key asks what the control under the pointer does: `?`, on any layout that types it
+/// with Shift and `/` too.
+#[must_use]
+pub const fn is_inspect_key(key: Key, mods: Mods) -> bool {
+    match key {
+        Key::Char('?') => !mods.ctrl && !mods.meta,
+        Key::Char('/') => mods.shift && !mods.ctrl && !mods.meta,
+        _ => false,
+    }
+}
+
+/// Whether [`is_inspect_key`] was pressed on this frame, other than into a text field.
+#[must_use]
+pub fn inspect_pressed(ui: &Ui) -> bool {
+    !ui.focus_is_text() && ui.keys().iter().any(|k| is_inspect_key(k.key, k.mods))
+}
+
+/// Where a tour is.
+#[derive(Debug, Clone, Default)]
+pub struct TourState {
+    open: bool,
+    step: usize,
+    /// The frame whose keys are dealt with.
+    keys_of: Option<MemoToken>,
+    /// The step on the last frame. None on the first frame of a tour.
+    drawn: Option<usize>,
+    /// Frames spent waiting for a target that is not laid out.
+    waited: u8,
+}
+
+impl TourState {
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open
+    }
+    #[must_use]
+    pub const fn step(&self) -> usize {
+        self.step
+    }
+    /// Opens the tour at `step`. Prefer [`Self::open_on`] where there is a frame.
+    pub const fn open_at(&mut self, step: usize) {
+        self.open = true;
+        self.step = step;
+        self.drawn = None;
+        self.waited = 0;
+    }
+    /// Opens the tour at `step`. The key that did it does not also step on.
+    pub fn open_on(&mut self, ui: &Ui, step: usize) {
+        self.open_at(step);
+        self.hold_keys(ui);
+    }
+    /// Opens the tour on the smallest region under the pointer, or at its start.
+    ///
+    /// Matches a step's highlighted sub-region first; if the pointer is on another part of a
+    /// target that uses [`TourStep::part`], falls back to the full target element.
+    pub fn open_for_hover(&mut self, ui: &Ui, steps: &[TourStep]) {
+        let at = ui.last_pointer();
+        let hit = |r: Rect| {
+            let inside = at.is_some_and(|p| {
+                (r.x..=r.x + r.w).contains(&p.x) && (r.y..=r.y + r.h).contains(&p.y)
+            });
+            inside.then_some(r.w * r.h)
+        };
+        let pick = |rect_of: fn(&TourStep, &Ui) -> Option<Rect>| {
+            steps
+                .iter()
+                .take(MAX_STEPS)
+                .enumerate()
+                .filter_map(|(i, s)| Some((i, hit(rect_of(s, ui)?)?)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|u| u.0)
+        };
+        let step = pick(TourStep::rect)
+            .or_else(|| pick(|s, ui| ui.rect(s.target?).filter(|r| r.w > 0.0 && r.h > 0.0)))
+            .unwrap_or(0);
+        self.open_on(ui, step);
+    }
+    pub const fn close(&mut self) {
+        self.open = false;
+    }
+    /// Leaves the keys of this frame to someone else, such as a menu that is open over the tour.
+    pub fn hold_keys(&mut self, ui: &Ui) {
+        self.keys_of = Some(ui.memo_token());
+    }
+    /// Whether the open tour wants `key`, for the `claims_key` of a view.
+    #[must_use]
+    pub const fn claims_key(&self, key: Key) -> bool {
+        self.open
+            && matches!(
+                key,
+                Key::Escape | Key::Left | Key::Right | Key::Enter | Key::Space
+            )
+    }
+
+    /// Escape closes, the arrows step, Enter and Space step on. A control that has the keyboard
+    /// keeps all of them but Escape.
+    fn take_keys(&mut self, ui: &Ui, tour: &TourConfig) {
+        let frame = ui.memo_token();
+        if self.keys_of.replace(frame) == Some(frame) {
+            return;
+        }
+        let card = Id::from(tour.id).join("card");
+        let step = &tour.steps[self.step];
+        let used = step.interactive && step.target.is_some_and(|id| ui.group_focused(id));
+        let on_card = ui.group_focus_visible(card);
+        for press in ui.keys() {
+            match press.key {
+                Key::Escape => return self.close(),
+                Key::Left if !used => self.step = self.step.saturating_sub(1),
+                Key::Right if !used => self.step = (self.step + 1).min(tour.len() - 1),
+                Key::Enter | Key::Space if !used && !on_card => {
+                    if !self.advance(tour) {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The next step, or the end. Whether the tour is still open.
+    fn advance(&mut self, tour: &TourConfig) -> bool {
+        if self.step + 1 < tour.len() {
+            self.step += 1;
+        } else {
+            self.close();
+        }
+        self.open
+    }
+}
+
+/// What a frame of [`tour_overlay`] came to.
+#[derive(Debug)]
+pub struct TourOutput {
+    /// Lies over the whole window.
+    pub el: Option<El>,
+    /// Whether the user ended the tour on this frame.
+    pub closed: bool,
+}
+
+/// The side of the region that the card is at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TourSide {
+    Below,
+    Above,
+    Right,
+    Left,
+    /// No region is lit, and the card is in the middle of the window.
+    Center,
+}
+
+/// Where the lit region and the card are. They never meet, and neither leaves the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TourPlacement {
+    pub spot: Option<Rect>,
+    pub side: TourSide,
+    /// The room that the card has. It is as wide as that, and at the end towards the region.
+    pub room: Rect,
+}
+
+fn right(r: Rect) -> f32 {
+    r.x + r.w
+}
+fn bottom(r: Rect) -> f32 {
+    r.y + r.h
+}
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+/// `r` grown by `by`, on whole px, and inside a window of `size` with a px left for the frame.
+fn grown(r: Rect, by: f32, size: (f32, f32)) -> Rect {
+    let end = |v: f32, most: f32| (v + by).round().clamp(1.0, (most - 1.0).max(1.0));
+    let start = |v: f32, most: f32| (v - by).round().clamp(1.0, (most - 1.0).max(1.0));
+    let (x, y) = (start(r.x, size.0), start(r.y, size.1));
+    let (w, h) = (end(right(r), size.0) - x, end(bottom(r), size.1) - y);
+    rect(x, y, w.max(0.0), h.max(0.0))
+}
+
+/// Docks a card beside `spot`, in a window of `size`, `margin` from its edges. A region that leaves
+/// no room on any side gives some up.
+#[must_use]
+pub fn place(spot: Option<Rect>, size: (f32, f32), margin: f32) -> TourPlacement {
+    let (vw, vh) = size;
+    let safe = rect(
+        margin,
+        margin,
+        (vw - 2.0 * margin).max(0.0),
+        (vh - 2.0 * margin).max(0.0),
+    );
+    let wide = CARD.0.min(safe.w);
+    let middle = TourPlacement {
+        spot: None,
+        side: TourSide::Center,
+        room: rect((vw - wide) / 2.0, safe.y, wide, safe.h),
+    };
+    let Some(mut spot) = spot.filter(|s| s.w > 0.0 && s.h > 0.0) else {
+        return middle;
+    };
+    let x = (spot.x + spot.w / 2.0 - wide / 2.0).clamp(safe.x, right(safe) - wide);
+    let below = bottom(spot) + GAP;
+    let after = right(spot) + GAP;
+    let before = (spot.x - GAP - safe.x).clamp(0.0, CARD.0);
+    let rooms = [
+        (TourSide::Below, rect(x, below, wide, bottom(safe) - below)),
+        (
+            TourSide::Above,
+            rect(x, safe.y, wide, spot.y - GAP - safe.y),
+        ),
+        (
+            TourSide::Right,
+            rect(after, safe.y, (right(safe) - after).min(CARD.0), safe.h),
+        ),
+        (
+            TourSide::Left,
+            rect(spot.x - GAP - before, safe.y, before, safe.h),
+        ),
+    ];
+    let fit = |r: &Rect| {
+        let enough = r.w >= CARD_MIN.0.min(safe.w) && r.h >= CARD_MIN.1;
+        enough.then(|| (r.w / CARD.0).min(1.0) * (r.h / CARD.1).min(1.0))
+    };
+    let mut best: Option<(f32, TourSide, Rect)> = None;
+    for (side, room) in rooms {
+        if let Some(fit) = fit(&room)
+            && best.is_none_or(|b| fit > b.0)
+        {
+            best = Some((fit, side, room));
+        }
+    }
+    if let Some((_, side, room)) = best {
+        let spot = Some(spot);
+        return TourPlacement { spot, side, room };
+    }
+    // Too large to stand beside: the card takes the side with more room, and the region the rest.
+    let wide = CARD.0.min(safe.w / 2.0).max(CARD_MIN.0.min(safe.w));
+    let side = if vw - right(spot) >= spot.x {
+        let room = rect(right(safe) - wide, safe.y, wide, safe.h);
+        spot.w = room.x - GAP - spot.x;
+        (TourSide::Right, room)
+    } else {
+        let room = rect(safe.x, safe.y, wide, safe.h);
+        let end = right(spot);
+        spot.x = right(room) + GAP;
+        spot.w = end - spot.x;
+        (TourSide::Left, room)
+    };
+    if spot.w < SPOT_MIN {
+        return middle;
+    }
+    TourPlacement {
+        spot: Some(spot),
+        side: side.0,
+        room: side.1,
+    }
+}
+
+/// The outline of `r` grown by `by`, clockwise.
+fn outline(r: Rect, by: f32, radius: f32) -> Vec<(f32, f32)> {
+    const ARC: usize = 6;
+    let (l, t, r, b) = (r.x - by, r.y - by, right(r) + by, bottom(r) + by);
+    if radius <= 0.0 {
+        return vec![(l, t), (r, t), (r, b), (l, b)];
+    }
+    let c = (radius + by).clamp(0.0, ((r - l) / 2.0).min((b - t) / 2.0));
+    let corners = [
+        (l + c, t + c),
+        (r - c, t + c),
+        (r - c, b - c),
+        (l + c, b - c),
+    ];
+    let arc = |(k, (x, y)): (usize, (f32, f32))| {
+        (0..=ARC).map(move |i| {
+            let turn = 2.0 + k as f32 + i as f32 / ARC as f32;
+            let (sin, cos) = (turn * std::f32::consts::FRAC_PI_2).sin_cos();
+            (x + c * cos, y + c * sin)
+        })
+    };
+    corners.into_iter().enumerate().flat_map(arc).collect()
+}
+
+fn at(el: El, r: Rect) -> El {
+    el.w(r.w)
+        .h(r.h)
+        .anchor_xy(Align::Start, Align::Start)
+        .nudge(r.x, r.y)
+}
+
+/// The parts of the window around `spot`: above, below, and at its sides.
+fn around(spot: Option<Rect>, (w, h): (f32, f32)) -> [(&'static str, Rect); 4] {
+    let s = spot.unwrap_or(rect(0.0, h, w, 0.0));
+    [
+        ("top", rect(0.0, 0.0, w, s.y)),
+        ("bottom", rect(0.0, bottom(s), w, h - bottom(s))),
+        ("left", rect(0.0, s.y, s.x, s.h)),
+        ("right", rect(right(s), s.y, w - right(s), s.h)),
+    ]
+}
+
+/// A value that runs from `from` to `to` each time `restart` says so.
+fn run(ui: &mut Ui, t: &Tokens, id: Id, restart: bool, (from, to): (f32, f32), over: f32) -> f32 {
+    if restart {
+        ui.tween_ease(id, from, 0.0, t.motion.ease);
+    }
+    ui.tween_ease(id, to, over, t.motion.ease)
+}
+
+/// Shows the tour while `state` is open. `action` may give a step a control of its own under its
+/// text; it gets the number of the step.
+///
+/// Clicking what is dimmed, Escape, Skip and the last button all end the tour.
+pub fn tour_overlay(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut TourState,
+    tour: &TourConfig,
+    action: impl FnOnce(&mut Ui, usize) -> Option<El>,
+) -> TourOutput {
+    let gone = |closed| TourOutput { el: None, closed };
+    if !state.open {
+        return gone(false);
+    }
+    if tour.steps.is_empty() {
+        state.close();
+        return gone(true);
+    }
+    let base = Id::from(tour.id);
+    state.step = state.step.min(tour.len() - 1);
+    state.take_keys(ui, tour);
+    let veil = base.join("veil");
+    let veils = ["top", "bottom", "left", "right"].map(|side| veil.join(side));
+    if !state.open || veils.into_iter().any(|id| ui.clicked(id)) {
+        state.close();
+        return gone(true);
+    }
+    let first = state.drawn.is_none();
+    if first {
+        // What opened the tour would take its keys.
+        ui.blur();
+    } else {
+        // Resolve card button activations before snapshotting `now`, so clicks update on the same
+        // frame without depending on `ui.request_frame()` (which `MotionPolicy::Off` suppresses).
+        if activated(ui, base.join("close")) || activated(ui, base.join("skip")) {
+            state.close();
+            return gone(true);
+        }
+        if activated(ui, base.join("back")) {
+            state.step = state.step.saturating_sub(1);
+        } else if activated(ui, base.join("next")) {
+            if !state.advance(tour) {
+                return gone(true);
+            }
+        } else {
+            for (i, tag) in STEP_TAGS.iter().take(tour.len()).enumerate() {
+                if activated(ui, base.join("step").join(tag)) {
+                    state.step = i;
+                    break;
+                }
+            }
+        }
+    }
+    let now = state.step;
+    let entered = state.drawn != Some(now);
+    state.drawn = Some(now);
+    let step = &tour.steps[now];
+
+    let size = ui.viewport().layout_size();
+    let size = (size.w, size.h);
+    let target = step.rect(ui);
+    if entered || target.is_some() {
+        state.waited = 0;
+    }
+    if target.is_none() && step.target.is_some() && state.waited < 2 {
+        // On the very first frame of an editor nothing has a place yet.
+        state.waited += 1;
+        ui.request_frame();
+    }
+    let place = place(target.map(|r| grown(r, t.space.s, size)), size, t.space.l);
+
+    let glide = 2.0 * t.motion.hover_s;
+    let shown = run(ui, t, base.join("shown"), first, (0.0, 1.0), glide);
+    let enter = run(ui, t, base.join("enter"), entered, (0.0, 1.0), glide);
+    let lock = run(ui, t, base.join("lock"), entered, (1.0, 0.0), 2.0 * glide);
+    // The bright window starts out as the whole one.
+    let to = place.spot.unwrap_or(rect(0.0, 0.0, size.0, size.1));
+    let edges = [
+        ("x0", 0.0, to.x),
+        ("y0", 0.0, to.y),
+        ("x1", size.0, right(to)),
+        ("y1", size.1, bottom(to)),
+    ];
+    let [x0, y0, x1, y1] = edges.map(|(tag, from, to)| {
+        run(ui, t, base.join("spot").join(tag), first, (from, to), glide).round()
+    });
+    let spot = place.spot.map(|_| rect(x0, y0, x1 - x0, y1 - y0));
+
+    let card = card(ui, t, now, tour, action);
+
+    let mut layers = Vec::with_capacity(9);
+    // The veils only blur: one that also dimmed would darken what the next one blurs.
+    let blur = morf::Effect::Blur {
+        radius: t.space.s * shown.max(0.1),
+    };
+    for (side, r) in around(spot, size) {
+        if r.w > 0.0 && r.h > 0.0 {
+            let strip = block(r.w, r.h).backdrop_effect(blur.clone());
+            layers.push(at(strip.id(veil.join(side)), r));
+        }
+    }
+    let corner = t.radius_for(RadiusRole::Control);
+    layers.push(shade(t, spot, corner, VEIL * shown, size));
+    if let Some(spot) = spot {
+        if !step.interactive {
+            layers.push(at(block(spot.w, spot.h).id(base.join("cover")), spot));
+        }
+        layers.push(frame(t, spot, corner, lock, size));
+    }
+    layers.extend(caret(ui, t, base, entered, &place, size).map(|el| el.opacity(enter)));
+    let end = towards(&place);
+    let card = card.max_h(place.room.h).opacity(enter);
+    let dock = col([card]).justify(end).align(Align::Stretch);
+    layers.push(at(dock, around_spot(&place)));
+    TourOutput {
+        el: Some(stack(layers).full()),
+        closed: false,
+    }
+}
+
+/// All but `spot`, darkened in one piece, so that no seam shows.
+fn shade(t: &Tokens, spot: Option<Rect>, corner: f32, alpha: f32, size: (f32, f32)) -> El {
+    let mut contours = vec![outline(rect(0.0, 0.0, size.0, size.1), 0.0, 0.0)];
+    contours.extend(spot.map(|s| outline(s, 0.0, corner).into_iter().rev().collect()));
+    let dark = Shape::Fill {
+        contours,
+        ink: Tone::Well.into(),
+        alpha,
+    };
+    art(t, vec![dark], size, size, false).pass_through()
+}
+
+/// The frame of the lit region, with its glow. `lock` (1 to 0) closes a second one in on it.
+fn frame(t: &Tokens, spot: Rect, corner: f32, lock: f32, size: (f32, f32)) -> El {
+    let ring = |by: f32, width: f32, alpha: f32| Shape::Line {
+        pts: outline(spot, by, corner),
+        width,
+        closed: true,
+        ink: Tone::Accent.into(),
+        alpha,
+    };
+    let mut rings: Vec<_> = GLOW.map(|(by, w, a)| ring(by, w, a * (1.0 + lock))).into();
+    rings.push(ring(0.0, t.stroke.bold, 1.0));
+    if lock > 0.0 {
+        rings.push(ring(LOCK * lock, t.stroke.regular, lock));
+    }
+    art(t, rings, size, size, false).pass_through()
+}
+
+/// Which end of its room the card is at.
+fn towards(place: &TourPlacement) -> Justify {
+    match (place.side, place.spot) {
+        (TourSide::Below, _) => Justify::Start,
+        (TourSide::Above, _) => Justify::End,
+        (TourSide::Center, _) | (_, None) => Justify::Center,
+        (_, Some(spot)) => {
+            let (up, down) = beside(spot, place.room);
+            if up.min(down) >= CARD.1 / 2.0 {
+                Justify::Center
+            } else if up < down {
+                Justify::Start
+            } else {
+                Justify::End
+            }
+        }
+    }
+}
+
+/// How far the room beside `spot` reaches above and below the middle of it.
+fn beside(spot: Rect, room: Rect) -> (f32, f32) {
+    let y = spot.y + spot.h / 2.0;
+    (y - room.y, bottom(room) - y)
+}
+
+/// The room of the card. Beside a region it is cut to be as far above the middle as below.
+fn around_spot(place: &TourPlacement) -> Rect {
+    let room = place.room;
+    match (towards(place), place.side, place.spot) {
+        (Justify::Center, TourSide::Left | TourSide::Right, Some(spot)) => {
+            let (up, down) = beside(spot, room);
+            let half = up.min(down);
+            rect(room.x, room.y + up - half, room.w, 2.0 * half)
+        }
+        _ => room,
+    }
+}
+
+/// The tip of the card, which points at the middle of the region.
+fn caret(
+    ui: &Ui,
+    t: &Tokens,
+    base: Id,
+    entered: bool,
+    place: &TourPlacement,
+    size: (f32, f32),
+) -> Option<El> {
+    let (spot, room) = (place.spot?, place.room);
+    // Use the laid-out card rect once settled on this step so short cards never detach their caret.
+    let card = (!entered)
+        .then(|| ui.rect(base.join("card")))
+        .flatten()
+        .filter(|r| {
+            r.w > 0.0 && r.h > 0.0 && r.y >= room.y - 1.0 && bottom(*r) <= bottom(room) + 1.0
+        })
+        .unwrap_or_else(|| around_spot(place));
+    // Clear of the corners of the card.
+    let clear = CARET + t.radius_for(RadiusRole::Floating) + t.space.xs;
+    let clamp_span = |v: f32, lo: f32, hi: f32| (lo <= hi).then(|| v.clamp(lo, hi));
+    // Where it leaves the card, and the way to the region.
+    let ((x, y), (dx, dy)) = match place.side {
+        TourSide::Below => {
+            let x = clamp_span(spot.x + spot.w / 2.0, room.x + clear, right(room) - clear)?;
+            ((x, room.y), (0.0, -1.0))
+        }
+        TourSide::Above => {
+            let x = clamp_span(spot.x + spot.w / 2.0, room.x + clear, right(room) - clear)?;
+            ((x, bottom(room)), (0.0, 1.0))
+        }
+        TourSide::Right => {
+            let y = clamp_span(spot.y + spot.h / 2.0, card.y + clear, bottom(card) - clear)?;
+            ((room.x, y), (-1.0, 0.0))
+        }
+        TourSide::Left => {
+            let y = clamp_span(spot.y + spot.h / 2.0, card.y + clear, bottom(card) - clear)?;
+            ((right(room), y), (1.0, 0.0))
+        }
+        TourSide::Center => return None,
+    };
+    // `along` towards the region, `across` to its side.
+    let p = |along: f32, across: f32| (x + along * dx + across * dy, y + along * dy + across * dx);
+    let tip = Shape::Fill {
+        contours: vec![vec![p(-1.0, -CARET), p(CARET, 0.0), p(-1.0, CARET)]],
+        ink: Tone::Overlay.into(),
+        alpha: 1.0,
+    };
+    let lead = Shape::Line {
+        pts: vec![p(CARET, 0.0), p(GAP, 0.0)],
+        width: t.stroke.bold,
+        closed: false,
+        ink: Tone::Accent.into(),
+        alpha: 1.0,
+    };
+    Some(art(t, vec![lead, tip], size, size, false).pass_through())
+}
+
+/// The coach card of the current step.
+fn card(
+    ui: &mut Ui,
+    t: &Tokens,
+    now: usize,
+    tour: &TourConfig,
+    action: impl FnOnce(&mut Ui, usize) -> Option<El>,
+) -> El {
+    let base = Id::from(tour.id);
+    let step = &tour.steps[now];
+    let (close, _) = close_btn(ui, t, base.join("close"));
+    let count = format!("{} / {}", now + 1, tour.len());
+    let header = container::strip_nowrap(
+        t,
+        [
+            ink_text(t, count, Type::Caption, Face::Mono, t.tone(Tone::Dim))
+                .lines(1)
+                .fixed(),
+            ink_text(t, step.title, Type::Title, Face::Head, t.tone(Tone::Ink))
+                .lines(1)
+                .min_w(0.0),
+            spacer(),
+            close.fixed(),
+        ],
+    );
+
+    let ink = |s: &str, tone| ink_text(t, s, Type::Caption, Face::Body, t.tone(tone));
+    let mut body = vec![ink(step.summary, Tone::Ink).wrap_text().min_w(0.0)];
+    if !step.points.is_empty() {
+        let mut cells = Vec::with_capacity(step.points.len() * 2);
+        for p in step.points {
+            cells.push(ink(p.heading, Tone::Accent).wrap_text().min_w(0.0));
+            cells.push(ink(p.detail, Tone::Dim).wrap_text().min_w(0.0));
+        }
+        // A grid, not rows: wrapped detail lines are measured at the column width they get.
+        body.push(
+            grid(2, cells)
+                .grid_tracks([GridTrack::Px(HEADING), GridTrack::Fr(1.0)])
+                .gap(t.rhythm().peer)
+                .line_gap(t.space.xs)
+                .align(Align::Start),
+        );
+    }
+    body.extend(action(ui, now).map(|el| row([el, spacer()])));
+    let body = container::group(t, body)
+        .min_h(0.0)
+        .scroll_y()
+        .scroll_key(now)
+        .id(base.join("body"));
+
+    let footer = footer(ui, t, now, tour);
+    let parts = [header.fixed(), body, footer.fixed()];
+    let inside = col(parts).gap(t.space.l).align(Align::Stretch);
+    let inside = inside.pad(t.space.xs).min_h(0.0);
+    container::popover(t, [inside])
+        .min_h(0.0)
+        .a11y(A11y::new(step.title, "dialog"))
+        .id(base.join("card"))
+}
+
+/// The steps, and the ways on, back and out.
+fn footer(ui: &mut Ui, t: &Tokens, now: usize, tour: &TourConfig) -> El {
+    let base = Id::from(tour.id);
+    let last = now + 1 == tour.len();
+    let mut steps = Vec::with_capacity(tour.len());
+    for (i, (step, tag)) in tour.steps.iter().zip(STEP_TAGS).enumerate() {
+        let id = base.join("step").join(tag);
+        let dot = t.size.dot;
+        let (wide, tone) = if i == now {
+            (2.0 * dot, Tone::Accent)
+        } else {
+            (dot, Tone::Dim)
+        };
+        let mark = block(wide, dot).pill().fill(t.tone(tone));
+        let b = button(ui, t, id, format!("Step {}: {}", i + 1, step.title));
+        let b = b.variant(Variant::Ghost).tone(Tone::Ink);
+        let b = b.content(mark).inline();
+        let el = b.el().min_h(t.size.control).pad((t.space.xs, 0.0));
+        steps.push(el.tip(step.title));
+    }
+
+    let mut ways = Vec::with_capacity(3);
+    if !last {
+        let skip = button(ui, t, base.join("skip"), "Skip the tour").label("Skip");
+        let skip = skip.variant(Variant::Ghost).tone(Tone::Ink);
+        ways.push(skip.el());
+    }
+    if now > 0 {
+        let back = button(ui, t, base.join("back"), "Previous step").label("Back");
+        let back = back.variant(Variant::Soft).tone(Tone::Ink);
+        ways.push(back.el());
+    }
+    let name = if last { "Done" } else { "Next" };
+    let next = button(ui, t, base.join("next"), name).label(name);
+    let next = next.variant(Variant::Solid).tone(Tone::Accent);
+    ways.push(next.el());
+    let steps = row(steps).align(Align::Center);
+    let ways = container::cells(t, ways);
+    container::strip_nowrap(t, [steps, spacer(), ways])
+}
