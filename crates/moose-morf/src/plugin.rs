@@ -3805,16 +3805,7 @@ impl Editor for PluginEditor {
     /// Renders one frame of the view at the current logical size and scale in a headless window
     /// (what `cargo moose screenshot` and `moose_test::assert_screenshot` capture): RGBA8 at physical size.
     fn screenshot(&mut self, params: Arc<dyn moose_params::Params>) -> Option<(Vec<u8>, u32, u32)> {
-        self.sync_user_scale();
-        let wins =
-            EditorWindows::new_with_dock(WindowCaps::default(), self.active_dock_controller());
-        let view = DynView {
-            inner: (self.build)(for_test_params(params), wins),
-            fallback_bounds: self.host_bounds,
-            suppress_host_bounds: false,
-            host_resize: None,
-            updates: None,
-        };
+        let view = self.build_headless_view(for_test_params(params));
         // `cargo moose screenshot --scale` and `*_at_scale` set the override; a headless editor never gets a host scale.
         let scale = moose_core::screenshot::override_scale().unwrap_or(self.scale);
         let mut ed = MorfEditor::open(
@@ -3838,6 +3829,41 @@ impl Editor for PluginEditor {
 
     fn standalone_window_host(&self) -> Option<Box<dyn moose_core::editor::StandaloneWindowHost>> {
         Some(crate::standalone::standalone_window_host())
+    }
+}
+
+impl PluginEditor {
+    fn build_headless_view(&mut self, ctx: PluginContext) -> DynView {
+        self.sync_user_scale();
+        let wins =
+            EditorWindows::new_with_dock(WindowCaps::default(), self.active_dock_controller());
+        DynView {
+            inner: (self.build)(ctx, wins),
+            fallback_bounds: self.host_bounds,
+            suppress_host_bounds: false,
+            host_resize: None,
+            updates: None,
+        }
+    }
+
+    /// Builds a headless [`morf::host::Driver`] over this editor's view without opening a window,
+    /// allocating a framebuffer, or attaching the update-check overlay.
+    pub(crate) fn headless_driver(&mut self, ctx: PluginContext) -> morf::host::Driver<DynView> {
+        let view = self.build_headless_view(ctx);
+        let mut driver = morf::host::Driver::new(
+            view,
+            Ui::new(morf::Look::StudioDark),
+            morf::Size::new(self.size.0 as f32, self.size.1 as f32),
+            self.scale,
+        );
+        driver.set_os_dpi(self.scale);
+        if let Some(us) = self.bounds_handle.user_scale_override() {
+            driver.set_user_scale_override(Some(us));
+        }
+        if let Some(hs) = self.host_scale_override {
+            driver.set_host_scale_override(Some(hs));
+        }
+        driver
     }
 }
 
