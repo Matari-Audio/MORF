@@ -134,7 +134,9 @@ float4 PostPS(PostVsOut input) : SV_TARGET {
         if (a.w > 0.5f) c = c * out_a;
         return float4(c, out_a);
     } else if (mode == 4) {
-        return src.Load(int3(q + (int2)b.xy, 0));
+        int2 p = q + (int2)b.xy;
+        int2 sz = (int2)a.xy;
+        return (sz.x > 0 && sz.y > 0) ? fetch_zero(src, sz, p.x, p.y) : src.Load(int3(p, 0));
     } else if (mode == 5) {
         int2 sz = (int2)a.xy;
         bool mirror = a.w > 0.5f;

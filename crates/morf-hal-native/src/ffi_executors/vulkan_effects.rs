@@ -363,6 +363,13 @@ impl VulkanFx<'_> {
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             ],
         );
+        let clear_area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: fb_extent[0],
+                height: fb_extent[1],
+            },
+        };
         let area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D {
@@ -383,7 +390,7 @@ impl VulkanFx<'_> {
             img.view,
             TARGET_FORMAT,
             fb_extent,
-            area,
+            clear_area,
             vk::AttachmentLoadOp::CLEAR,
             [0.0; 4],
         )?;
