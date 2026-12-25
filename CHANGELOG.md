@@ -5,6 +5,10 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 ## Unreleased
 
 - perf: **Path clips on the CPU renderer** — a path clip is drawn once into a coverage mask. Before, every pixel went through every edge, so a clip with thousands of points took seconds. `ClipMask::path` now takes the edges, the framebuffer size and the clip rectangle.
+- feat: **`Params::transaction(label)`** — sets values and swaps saved state as one host gesture group and one undo step. `commit` keeps it; `cancel` or a drop puts the start values back.
+- breaking: **`Params::cancel` restores** — it puts back the values from before the gesture. `Params::finish` ends the gesture and keeps them.
+- feat: **`Mods::command()`** — Ctrl or Cmd without Alt. AltGr arrives as Ctrl+Alt and types text, so AltGr+V no longer pastes.
+- feat: **`morf_kit_shell::Shortcuts`** — one table of keyboard commands for the handler and `claims_key`.
 - feat(kits): `AxisScale`, `SpectrumView`, one waveform reducer and scope trigger, and fall and hold times in seconds for `Ballistics`.
 - breaking(kits): `ScopePipeline`, `waveform_buckets` and the axis type of `morf-kit-curve` are gone; use `Trigger`, `reduce` and `morf_kit::AxisScale`.
 - `WakeSlot::wake` and, on macOS, `WakeHandle::wake` take no blocking lock, so the audio thread can call them.

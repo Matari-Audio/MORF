@@ -16,6 +16,7 @@ mod plugin_shell;
 pub mod settings;
 pub mod shell;
 mod shell_overlay;
+mod shortcuts;
 #[cfg(feature = "moose")]
 pub mod windows;
 
@@ -54,7 +55,7 @@ pub use license::{
 };
 pub use morf_kit_overlay::DockPanel;
 pub use plugin_shell::{
-    AbSlot, PluginShell, ShellAction, ShellBar, ShellBarOutput, plugin_shell, shell_bar,
+    PluginShell, ShellAction, ShellBar, ShellBarOutput, plugin_shell, shell_bar,
 };
 pub use settings::{
     CommonSettings, SettingsLayout, SettingsOutput, SettingsSpec, SettingsState, SettingsTab,
@@ -65,6 +66,7 @@ pub use shell_overlay::{
     OVERLAY_CARD_ID, OVERLAY_SCRIM_ID, PluginShellOverlay, ShellModal, ShellOverlayState,
     modal_card, shell_overlay_frame,
 };
+pub use shortcuts::{Chord, Shortcuts};
 #[cfg(feature = "moose")]
 pub use windows::{Pages, ShellWindows};
 
@@ -90,7 +92,7 @@ pub mod prelude {
         license_panel, license_pill,
     };
     pub use crate::plugin_shell::{
-        AbSlot, PluginShell, ShellAction, ShellBar, ShellBarOutput, plugin_shell, shell_bar,
+        PluginShell, ShellAction, ShellBar, ShellBarOutput, plugin_shell, shell_bar,
     };
     pub use crate::settings::{
         CommonSettings, SettingsLayout, SettingsOutput, SettingsSpec, SettingsState, SettingsTab,

@@ -165,6 +165,14 @@ pub struct Mods {
     pub alt: bool,
     pub meta: bool,
 }
+impl Mods {
+    /// Ctrl or Cmd is held for a command. Ctrl+Alt is not: `AltGr` arrives as that and types text.
+    #[inline]
+    #[must_use]
+    pub const fn command(self) -> bool {
+        (self.ctrl || self.meta) && !self.alt
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Key {

@@ -53,7 +53,8 @@ pub use morf_os::{
     WindowCaps, WindowId, WindowOpenOptions, WindowRefused, WindowRequest,
 };
 pub use plugin::{
-    EditorBoundsHandle, EditorWindows, Param, Params, PluginEditor, PluginWindowManager, WakeSlot,
+    EditorBoundsHandle, EditorWindows, Param, Params, PluginEditor, PluginWindowManager,
+    Transaction, WakeSlot,
 };
 pub use popup_window::{PopupWindowHost, PopupWindowSpec, supports_native_popups};
 

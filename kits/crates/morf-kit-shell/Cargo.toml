@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+moose-core = { git = "https://github.com/Matari-Audio/moose", default-features = false }
 moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2", optional = true }
 morf-kit = { path = "../morf-kit" }
 morf-kit-controls = { path = "../morf-kit-controls" }

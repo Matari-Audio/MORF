@@ -2206,8 +2206,7 @@ impl<V: View> MorfEditor<V> {
             NativeEvent::KeyDown { key, text, mods } => {
                 self.record_intent();
                 let m = map_mods(mods);
-                let paste_clip = if (m.ctrl || m.meta) && matches!(key, NativeKey::Char('v' | 'V'))
-                {
+                let paste_clip = if m.command() && matches!(key, NativeKey::Char('v' | 'V')) {
                     self.window.clipboard_get()
                 } else {
                     None
@@ -2300,7 +2299,11 @@ impl<V: View> MorfEditor<V> {
             }
             NativeEvent::FocusControl(id) => {
                 let ui = self.driver.ui_mut();
-                let target = ui.access_nodes().iter().map(|n| n.id).find(|&n| access_id(n) == id);
+                let target = ui
+                    .access_nodes()
+                    .iter()
+                    .map(|n| n.id)
+                    .find(|&n| access_id(n) == id);
                 if let Some(target) = target {
                     ui.focus(target);
                     self.driver.mark_dirty();
@@ -2365,12 +2368,11 @@ impl<V: View> MorfEditor<V> {
                 return false;
             }
             self.record_intent();
-            let paste_clip =
-                if (mods.ctrl || mods.meta) && matches!(mapped_key, Some(Key::Char('v' | 'V'))) {
-                    self.window.clipboard_get()
-                } else {
-                    None
-                };
+            let paste_clip = if mods.command() && matches!(mapped_key, Some(Key::Char('v' | 'V'))) {
+                self.window.clipboard_get()
+            } else {
+                None
+            };
             self.driver
                 .push_input(self.input.key(mapped_key, text, mods, paste_clip));
             true
@@ -4307,9 +4309,9 @@ fn union_compute_target_damage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use morf::raw::Focus as _;
     use crate::testing::probe;
     use morf::prelude::{block, col, row, spacer, text};
+    use morf::raw::Focus as _;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum TestParam {
@@ -4390,17 +4392,11 @@ mod tests {
     impl View for NamedView {
         fn build(&mut self, ui: &mut Ui) -> morf::El {
             self.clicks += u32::from(ui.clicked("play"));
-            let named = |id: &str, role: &str| {
-                block(60.0, 30.0)
-                    .id(id)
-                    .control(morf::A11y::new(id, role))
-            };
-            row([
-                named("play", "button"),
-                named("stop", "button").disabled(),
-            ])
-            .id("transport")
-            .a11y(morf::A11y::new("Transport", "group"))
+            let named =
+                |id: &str, role: &str| block(60.0, 30.0).id(id).control(morf::A11y::new(id, role));
+            row([named("play", "button"), named("stop", "button").disabled()])
+                .id("transport")
+                .a11y(morf::A11y::new("Transport", "group"))
         }
     }
 
@@ -4419,7 +4415,8 @@ mod tests {
         assert!(nodes[stop].disabled && !nodes[play].disabled);
         let (id, r) = (access_id(nodes[play].id), nodes[play].rect);
 
-        ed.handle_event(NativeEvent::FocusControl(id)).expect("focus");
+        ed.handle_event(NativeEvent::FocusControl(id))
+            .expect("focus");
         ed.tick(1.0 / 60.0).expect("tick");
         assert!(ed.driver.ui().focused("play"));
 
