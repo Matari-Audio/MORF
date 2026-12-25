@@ -10,7 +10,8 @@ use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{Face, Symbol, Tokens, Tone, Type, focus_line, hover, ink_text, part_id, symbol};
 
 use crate::{
-    apply_popup_chrome, claim_active_popup, is_active_popup, menu_part_id, release_active_popup,
+    apply_popup_chrome, claim_active_popup, is_active_popup, menu_part_id, popup_scrim,
+    popup_scrim_id, popup_scrim_pressed, release_active_popup,
 };
 
 /// Seconds the pointer rests on a row before submenus follow it, so the way to an open submenu
@@ -282,8 +283,8 @@ fn levels<'m, M>(base: Id, items: &'m [MenuItem<M>], path: &mut Vec<usize>) -> V
 /// ```
 ///
 /// The arrow keys move, Right and Left enter and leave a submenu, Enter or Space picks. Escape
-/// closes one menu at a time, a press outside all of them. The ids are those of [`crate::menu`]:
-/// rows `"{anchor}:{i}"` and the menu `"{anchor}:menu"`; a submenu's hang off its own row.
+/// closes one menu at a time, a press outside all of them. Row ids are `"{anchor}:{i}"` and the
+/// menu id is `"{anchor}:menu"`; a submenu's hang off its own row.
 pub fn action_menu<M>(
     ui: &mut Ui,
     t: &Tokens,
@@ -344,8 +345,12 @@ pub fn action_menu_at<M>(
     }
     *open &= !items.is_empty();
 
+    let scrim_id = popup_scrim_id(popup);
+    let scrim_pressed = *open && !opening && popup_scrim_pressed(ui, popup);
     let mut picked = None;
-    if *open && !opening {
+    if scrim_pressed {
+        *open = false;
+    } else if *open && !opening {
         let shown = levels(base, &items, &mut state.path);
         picked = steer(ui, &shown, &mut state, place.columns.max(1));
         *open = picked.as_deref().is_none_or(|path| stays(&items, path));
@@ -356,14 +361,7 @@ pub fn action_menu_at<M>(
         .iter()
         .map(Level::popup)
         .collect();
-    let keep: Vec<&str> = place
-        .at
-        .is_none()
-        .then_some(base)
-        .into_iter()
-        .chain(popups.iter().copied())
-        .map(|id| id.as_str())
-        .collect();
+    let keep: Vec<&str> = popups.iter().map(|id| id.as_str()).collect();
     for (i, &layer) in popups.iter().enumerate() {
         let mut shown = *open;
         match Cx::new(ui).dismiss(layer, &keep, &Dismiss::new(), &mut shown) {
@@ -381,17 +379,17 @@ pub fn action_menu_at<M>(
     if !*open {
         if state.open {
             release_active_popup(ui, popup);
-            let ours = |id: Id| popups.contains(&id);
+            let ours = |id: Id| popups.contains(&id) || id == scrim_id;
             let focus = ui.focus_key().map(Id::of);
             match state.opener {
-                Some(opener) if focus.is_none_or(ours) => ui.focus(opener),
+                Some(opener) if !scrim_pressed && focus.is_none_or(ours) => ui.focus(opener),
                 _ if focus.is_some_and(ours) => ui.blur(),
                 _ => {}
             }
         }
         return (El::empty(), picked.and_then(|path| take(&mut items, &path)));
     }
-    let el = draw(ui, t, base, place, &items, &mut state);
+    let el = popup_scrim(popup, draw(ui, t, base, place, &items, &mut state));
     *ui.local::<MenuState>(popup) = state;
     (el, picked.and_then(|path| take(&mut items, &path)))
 }

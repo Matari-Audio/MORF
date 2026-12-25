@@ -177,6 +177,7 @@ pub(crate) fn el_own_layout_key_parts(
             nudge,
             outline: _,
             capture_buttons: _,
+            pass_through_buttons: _,
         } = r;
         has_min_w = min_w.is_some();
         has_min_h = min_h.is_some();

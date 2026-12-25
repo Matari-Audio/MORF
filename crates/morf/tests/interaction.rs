@@ -2001,3 +2001,70 @@ fn a_named_surface_that_nobody_asked_about_still_blocks_what_is_behind_it() {
         .expect("frame");
     assert!(!ui.active("behind"));
 }
+
+#[test]
+fn updating_pass_through_buttons_invalidates_cached_hit_entries() {
+    let build = |pass_secondary: bool| {
+        let mut cover = block(100.0, 100.0)
+            .capture_buttons(Buttons::PRIMARY)
+            .id("cover");
+        if pass_secondary {
+            cover = cover.pass_through_buttons(Buttons::SECONDARY);
+        }
+        let mut overlay = stack![cover].full().overlay();
+        if pass_secondary {
+            overlay = overlay.pass_through_buttons(Buttons::SECONDARY);
+        }
+        stack![
+            block(100.0, 100.0)
+                .capture_buttons(Buttons::ALL)
+                .id("behind"),
+            overlay
+        ]
+        .size(100.0, 100.0)
+    };
+    let mut ui = Ui::default();
+    let vp = Size::new(100.0, 100.0);
+    // Prime with secondary blocked on the overlay/cover.
+    for _ in 0..2 {
+        let _ = ui.clicked_with("behind", Button::Secondary);
+        ui.frame(build(false), Some(vp), Input::default(), 0.016)
+            .unwrap();
+    }
+    let at = center(&ui, "behind");
+    ui.frame(build(false), Some(vp), press(at, Button::Secondary), 0.016)
+        .unwrap();
+    assert!(
+        !ui.active_with("behind", Button::Secondary),
+        "secondary press must be blocked while pass_through_buttons is unset"
+    );
+    ui.frame(
+        build(false),
+        Some(vp),
+        release(at, Button::Secondary),
+        0.016,
+    )
+    .unwrap();
+
+    // Flip ONLY pass_through_buttons on the otherwise identical tree: retained hit cache must update.
+    ui.frame(build(true), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    ui.frame(build(true), Some(vp), press(at, Button::Secondary), 0.016)
+        .unwrap();
+    assert!(
+        ui.active_with("behind", Button::Secondary),
+        "enabling pass_through_buttons alone must invalidate cached hit entries"
+    );
+    ui.frame(build(true), Some(vp), release(at, Button::Secondary), 0.016)
+        .unwrap();
+
+    // Flip back to unset: retained hit cache must invalidate again.
+    ui.frame(build(false), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    ui.frame(build(false), Some(vp), press(at, Button::Secondary), 0.016)
+        .unwrap();
+    assert!(
+        !ui.active_with("behind", Button::Secondary),
+        "clearing pass_through_buttons alone must invalidate cached hit entries"
+    );
+}

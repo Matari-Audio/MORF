@@ -17,10 +17,13 @@ pub use file_actions::{FilePathAction, FilePathMenuActions, file_path_menu};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use morf::Ui;
 use morf::geometry::{Point, Rect as GeomRect};
-use morf::prelude::{A11y, Align, Color, El, Id, Key, Len, block, col, row, spacer};
+use morf::prelude::{
+    A11y, Align, Buttons, Color, El, Id, Key, Len, Pin, block, col, row, spacer, stack,
+};
 use morf::raw::{CanvasKey, Cap, Draw, Path, StrokeStyle, canvas_keyed};
+use morf::{Edit, Ui};
+use morf_kit::behavior::consume_escape;
 use morf_kit::paint::{solid, stroke};
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{Face, Response, Tokens, Tone, Type, activated, ink_text, part_id};
@@ -34,7 +37,6 @@ struct ActivePopup {
 struct PopupState {
     open: bool,
     highlight: usize,
-    kb_nav: bool,
 }
 
 thread_local! {
@@ -72,6 +74,37 @@ fn release_active_popup(ui: &mut Ui, popup_id: Id) {
 
 fn is_active_popup(ui: &mut Ui, popup_id: Id) -> bool {
     ui.local::<ActivePopup>(Id::default()).owner == Some(popup_id)
+}
+
+/// Returns the hit-test id of the transparent scrim barrier paired with `popup_id`.
+#[must_use]
+pub fn popup_scrim_id(popup_id: impl Into<Id>) -> Id {
+    popup_id.into().join("scrim")
+}
+
+/// Returns `true` when any pointer button pressed the scrim barrier of `popup_id` this frame.
+#[must_use]
+pub fn popup_scrim_pressed(ui: &Ui, popup_id: impl Into<Id>) -> bool {
+    ui.edit(popup_scrim_id(popup_id)) == Some(Edit::Begin)
+}
+
+/// Wraps a positioned or pinned overlay `content` (such as a [`popover_frame`] with `.pin(...)`)
+/// with a full-viewport transparent pointer barrier keyed by `popup_id`.
+///
+/// The barrier intercepts primary and middle presses outside `content` so dismissing clicks
+/// never leak to underlying controls or re-trigger the popup's own anchor on release, while
+/// letting secondary (right) clicks pass through so right-clicking elsewhere dismisses the open
+/// popup and opens a new context menu in one click.
+#[must_use]
+pub fn popup_scrim(popup_id: impl Into<Id>, content: El) -> El {
+    let scrim = block(Len::Fill, Len::Fill)
+        .capture_buttons(Buttons::PRIMARY | Buttons::MIDDLE)
+        .pass_through_buttons(Buttons::SECONDARY)
+        .id(popup_scrim_id(popup_id));
+    stack([scrim, content])
+        .full()
+        .overlay()
+        .pass_through_buttons(Buttons::SECONDARY)
 }
 
 /// Crisp vector chevron triangle (never falls back to font tofu boxes).
@@ -169,7 +202,8 @@ fn apply_popup_chrome(t: &Tokens, el: El) -> El {
         0.0,
     );
     // Children resolve against the same overlay ground that the frame paints.
-    plane::apply(el.plane(morf_kit::PlaneRole::Overlay), &surf)
+    // Capturing all buttons prevents clicks on popup padding from bubbling up ancestry.
+    plane::apply(el.plane(morf_kit::PlaneRole::Overlay), &surf).capture_buttons(Buttons::ALL)
 }
 
 #[test]
@@ -188,13 +222,33 @@ fn popup_edges_depend_on_contrast_and_never_on_accent_gradients() {
     }
 }
 
-fn popup_box(t: &Tokens, items: Vec<El>, anchor: &str, id: Id, width: f32) -> El {
+/// Vertical cap for `select` popups (~9 rows, clamped to the largest room above or below the
+/// trigger) so long option lists scroll cleanly inside the viewport without overlapping their
+/// trigger.
+fn select_max_height(ui: &Ui, t: &Tokens, base_id: Id) -> f32 {
+    let default_cap = (t.size.control * 9.0).max(200.0);
+    let vh = ui.viewport().layout_size().h;
+    if !vh.is_finite() || vh <= 0.0 {
+        return default_cap;
+    }
+    let avail = ui.rect(base_id).map_or(vh, |r| {
+        let below = (vh - (r.y + r.h)).max(0.0);
+        let above = r.y.max(0.0);
+        below.max(above)
+    });
+    let room = (avail - t.space.s).max(t.size.control * 3.0);
+    default_cap.min(room)
+}
+
+fn popup_box(t: &Tokens, items: Vec<El>, pin: Pin, id: Id, width: f32, max_h: f32) -> El {
     let el = col(items)
         .gap(t.space.hair)
         .pad(t.space.xxs)
         .align(Align::Stretch)
-        .min_w(width);
-    apply_popup_chrome(t, el).id(id).pin(anchor)
+        .min_w(width)
+        .max_h(max_h)
+        .scroll_y();
+    apply_popup_chrome(t, el).id(id).pin(pin)
 }
 
 /// Header specification for [`popover_frame`]: optional title, optional inline center slot
@@ -274,12 +328,12 @@ fn popover_close_button(ui: &mut Ui, t: &Tokens, id: &str) -> El {
 }
 
 /// Returns `true` when a popover using [`popover_frame`] should dismiss this frame: its close
-/// button (`"{popover_id}.close"`) was activated, `Escape` was pressed, or a press landed outside
-/// `anchor` (if provided) and `popover_id`.
+/// button (`"{popover_id}.close"`) was activated, its [`popup_scrim`] barrier was pressed,
+/// `Escape` was pressed, or a press landed outside `anchor` (if provided) and `popover_id`.
 #[must_use]
 pub fn dismiss_popover(ui: &Ui, anchor: Option<&str>, popover_id: &str) -> bool {
     let close_id = format!("{popover_id}.close");
-    if activated(ui, &close_id) {
+    if activated(ui, &close_id) || popup_scrim_pressed(ui, popover_id) {
         return true;
     }
     match anchor {
@@ -339,9 +393,10 @@ pub fn popover_frame(
 
 /// A trigger showing `options[selected]`; a press opens the options in a menu pinned under it
 /// (flipping above near the bottom edge). Picking one, Escape or a press outside closes it.
-/// Opening any `select` or `menu` closes any other open popup via the shared active-popup
-/// coordinator. While open, `ArrowUp`/`ArrowDown`/`Home`/`End` move only the highlight cursor
-/// without mutating `*selected`; `Enter`/`Space` commits and closes; `Escape` reverts and closes.
+/// Opening any `select` or `action_menu` closes any other open popup via the shared active-popup
+/// coordinator. While open, `ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`/`Home`/`End` move only the
+/// highlight cursor (and scroll the menu so the highlighted row stays visible) without mutating
+/// `*selected`; `Enter`/`Space` commits and closes; `Escape` reverts and closes.
 /// Option `i` has the id `"{id}:{i}"` and the menu `"{id}:menu"`.
 pub fn select(
     ui: &mut Ui,
@@ -350,6 +405,19 @@ pub fn select(
     selected: &mut usize,
     options: &[&str],
 ) -> Response {
+    select_pinned(ui, t, id, selected, options, Pin::to(id))
+}
+
+/// Same as [`select`], with an explicit [`Pin`] placement (for example `Pin::to(id).above()`)
+/// applied directly to the floating option list inside the shared [`popup_scrim`] barrier.
+pub fn select_pinned(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    selected: &mut usize,
+    options: &[&str],
+    pin: Pin,
+) -> Response {
     let base_id = Id::of(id);
     let popup_id = menu_part_id(base_id);
     let before = *selected;
@@ -357,6 +425,11 @@ pub fn select(
     let mut open = st.open && is_active_popup(ui, popup_id);
     let mut highlight = st.highlight;
     let mut submitted = false;
+    let mut opened_now = false;
+    let mut key_moved = false;
+    let max_h = select_max_height(ui, t, base_id);
+    let row_step = (t.size.control + t.space.hair).max(1.0);
+    let page_rows = ((max_h / row_step).floor() as usize).max(1);
 
     if open && options.is_empty() {
         open = false;
@@ -364,13 +437,20 @@ pub fn select(
     } else if open {
         let clicked_opt = (0..options.len()).find(|&i| ui.clicked(part_id(base_id, i)));
         let escape = ui.keys().iter().any(|k| k.key == Key::Escape);
-        let outside = ui.clicked_outside(&[base_id.as_str(), popup_id.as_str()]);
+        let scrim_pressed = popup_scrim_pressed(ui, popup_id);
+        let outside = scrim_pressed || ui.clicked_outside(&[popup_id.as_str()]);
         let trigger_click = ui.clicked(base_id);
         if let Some(i) = clicked_opt {
             *selected = i;
             open = false;
             submitted = true;
         } else if escape || outside || trigger_click {
+            if escape {
+                consume_escape(ui);
+            }
+            if scrim_pressed && ui.focused(popup_scrim_id(popup_id)) {
+                ui.blur();
+            }
             open = false;
         } else {
             let focus_k = ui.focus_key();
@@ -382,7 +462,6 @@ pub fn select(
                 || focused_opt.is_some();
             if focus_here {
                 highlight = highlight.min(options.len() - 1);
-                let mut arrow_moved = false;
                 let key_len = ui.keys().len();
                 for ki in 0..key_len {
                     let k = ui.keys()[ki];
@@ -392,22 +471,30 @@ pub fn select(
                     match k.key {
                         Key::Up => {
                             highlight = highlight.saturating_sub(1);
-                            arrow_moved = true;
+                            key_moved = true;
                         }
                         Key::Down => {
                             highlight = (highlight + 1).min(options.len() - 1);
-                            arrow_moved = true;
+                            key_moved = true;
+                        }
+                        Key::PageUp => {
+                            highlight = highlight.saturating_sub(page_rows);
+                            key_moved = true;
+                        }
+                        Key::PageDown => {
+                            highlight = (highlight + page_rows).min(options.len() - 1);
+                            key_moved = true;
                         }
                         Key::Home => {
                             highlight = 0;
-                            arrow_moved = true;
+                            key_moved = true;
                         }
                         Key::End => {
                             highlight = options.len() - 1;
-                            arrow_moved = true;
+                            key_moved = true;
                         }
                         Key::Enter | Key::Space => {
-                            *selected = focused_opt.filter(|_| !arrow_moved).unwrap_or(highlight);
+                            *selected = focused_opt.filter(|_| !key_moved).unwrap_or(highlight);
                             open = false;
                             submitted = true;
                             break;
@@ -434,8 +521,31 @@ pub fn select(
         }
         if activated(ui, base_id) && !options.is_empty() {
             open = true;
+            opened_now = true;
             highlight = (*selected).min(options.len() - 1);
             claim_active_popup(ui, popup_id);
+        }
+    }
+
+    if open && (opened_now || key_moved) {
+        let pad = t.space.xxs;
+        let row_top = pad + highlight as f32 * row_step;
+        let row_bot = row_top + t.size.control;
+        let view_h = ui
+            .rect(popup_id)
+            .map(|r| r.h)
+            .filter(|&h| h > 0.0)
+            .unwrap_or(max_h);
+        let cur = ui.scroll_y(popup_id);
+        let next = if row_top - pad < cur {
+            (row_top - pad).max(0.0)
+        } else if row_bot + pad > cur + view_h {
+            (row_bot + pad - view_h).max(0.0)
+        } else {
+            cur
+        };
+        if (next - cur).abs() > 1e-4 {
+            ui.set_scroll_y(popup_id, next);
         }
     }
 
@@ -488,148 +598,16 @@ pub fn select(
             .map(|(i, s)| popup_item(ui, t, part_id(base_id, i), s, i == highlight, "option"))
             .collect();
         let width = ui.rect(base_id).map_or(t.size.knob * 2.0, |r| r.w);
-        el.children.push(popup_box(t, items, id, popup_id, width));
+        el.children.push(popup_scrim(
+            popup_id,
+            popup_box(t, items, pin, popup_id, width, max_h),
+        ));
     }
     Response {
         changed: *selected != before,
         submitted,
         el,
     }
-}
-
-/// A menu of `items` pinned under the element `anchor` while `*open`. Picking item `i` returns
-/// `Some(i)` and closes it; Escape or a press outside the anchor and the menu closes it.
-/// Opening any `menu` or `select` closes any other open popup via the shared active-popup
-/// coordinator. While open, `ArrowUp`/`ArrowDown`/`Home`/`End` move the highlight, `Enter`/`Space`
-/// commits the highlighted item, and `Escape` closes without picking. Item `i` has the id
-/// `"{anchor}:{i}"` and the menu `"{anchor}:menu"`.
-pub fn menu(
-    ui: &mut Ui,
-    t: &Tokens,
-    anchor: &str,
-    open: &mut bool,
-    items: &[&str],
-) -> (El, Option<usize>) {
-    let base_id = Id::of(anchor);
-    let popup_id = menu_part_id(base_id);
-    if !*open || items.is_empty() {
-        *open = false;
-        let st = ui.local::<PopupState>(base_id);
-        st.open = false;
-        st.kb_nav = false;
-        release_active_popup(ui, popup_id);
-        return (El::empty(), None);
-    }
-    let st = *ui.local::<PopupState>(base_id);
-    if !st.open {
-        claim_active_popup(ui, popup_id);
-        *ui.local::<PopupState>(base_id) = PopupState {
-            open: true,
-            highlight: 0,
-            kb_nav: false,
-        };
-        let rows: Vec<El> = items
-            .iter()
-            .enumerate()
-            .map(|(i, s)| popup_item(ui, t, part_id(base_id, i), s, false, "menuitem"))
-            .collect();
-        let width = ui.rect(base_id).map_or(t.size.knob * 2.0, |r| r.w);
-        let el = popup_box(t, rows, anchor, popup_id, width).a11y(A11y::new(anchor, "menu"));
-        return (el, None);
-    }
-    if !is_active_popup(ui, popup_id) {
-        *open = false;
-        let st_mut = ui.local::<PopupState>(base_id);
-        st_mut.open = false;
-        st_mut.kb_nav = false;
-        return (El::empty(), None);
-    }
-    let clicked = (0..items.len()).find(|&i| ui.clicked(part_id(base_id, i)));
-    if clicked.is_some() || ui.dismissed(&[base_id.as_str(), popup_id.as_str()]) {
-        *open = false;
-        let st_mut = ui.local::<PopupState>(base_id);
-        st_mut.open = false;
-        st_mut.kb_nav = false;
-        release_active_popup(ui, popup_id);
-        return (El::empty(), clicked);
-    }
-    let mut highlight = st.highlight.min(items.len() - 1);
-    let mut kb_nav = st.kb_nav;
-    let focus_k = ui.focus_key();
-    let focused_opt = (0..items.len()).find(|&i| focus_k == Some(part_id(base_id, i).as_str()));
-    let focus_here = focus_k == Some(base_id.as_str())
-        || focus_k == Some(popup_id.as_str())
-        || focused_opt.is_some();
-    let mut arrow_moved = false;
-    let key_len = ui.keys().len();
-    for ki in 0..key_len {
-        let k = ui.keys()[ki];
-        if k.mods.ctrl || k.mods.alt || k.mods.meta {
-            continue;
-        }
-        match k.key {
-            Key::Up => {
-                highlight = highlight.saturating_sub(1);
-                kb_nav = true;
-                arrow_moved = true;
-            }
-            Key::Down => {
-                highlight = (highlight + 1).min(items.len() - 1);
-                kb_nav = true;
-                arrow_moved = true;
-            }
-            Key::Home => {
-                highlight = 0;
-                kb_nav = true;
-                arrow_moved = true;
-            }
-            Key::End => {
-                highlight = items.len() - 1;
-                kb_nav = true;
-                arrow_moved = true;
-            }
-            Key::Enter | Key::Space if kb_nav || focus_here => {
-                let picked = focused_opt.filter(|_| !arrow_moved).unwrap_or(highlight);
-                *open = false;
-                let st_mut = ui.local::<PopupState>(base_id);
-                st_mut.open = false;
-                st_mut.kb_nav = false;
-                release_active_popup(ui, popup_id);
-                return (El::empty(), Some(picked));
-            }
-            _ => {}
-        }
-    }
-    let wy = ui.wheel_in(popup_id).y;
-    if wy > 1e-4 {
-        highlight = (highlight + 1).min(items.len() - 1);
-        kb_nav = true;
-    } else if wy < -1e-4 {
-        highlight = highlight.saturating_sub(1);
-        kb_nav = true;
-    }
-    {
-        let st_mut = ui.local::<PopupState>(base_id);
-        st_mut.highlight = highlight;
-        st_mut.kb_nav = kb_nav;
-    }
-    let rows: Vec<El> = items
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            popup_item(
-                ui,
-                t,
-                part_id(base_id, i),
-                s,
-                kb_nav && i == highlight,
-                "menuitem",
-            )
-        })
-        .collect();
-    let width = ui.rect(base_id).map_or(t.size.knob * 2.0, |r| r.w);
-    let el = popup_box(t, rows, anchor, popup_id, width).a11y(A11y::new(anchor, "menu"));
-    (el, None)
 }
 
 fn clamp_modal_axis(viewport: f32, preferred: f32, min: f32, margin: f32) -> f32 {

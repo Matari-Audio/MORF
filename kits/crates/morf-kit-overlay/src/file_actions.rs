@@ -7,7 +7,7 @@ use morf::Ui;
 use morf::prelude::El;
 use morf_kit::Tokens;
 
-use crate::menu;
+use crate::{action_menu, item};
 
 /// Standard file-system context menu actions for file-backed preset or library rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -162,8 +162,8 @@ impl FilePathMenuActions {
     }
 }
 
-/// Renders a pinned context menu for `actions` under `anchor` using [`menu`], returning the menu
-/// element and the picked [`FilePathAction`] (if any) on the frame an entry is activated.
+/// Renders a pinned context menu for `actions` under `anchor` using [`action_menu`], returning the
+/// menu element and the picked [`FilePathAction`] (if any) on the frame an entry is activated.
 pub fn file_path_menu(
     ui: &mut Ui,
     t: &Tokens,
@@ -171,12 +171,11 @@ pub fn file_path_menu(
     open: &mut bool,
     actions: FilePathMenuActions,
 ) -> (El, Option<FilePathAction>) {
-    if !*open || actions.is_empty() {
-        *open = false;
-        return (El::empty(), None);
+    let mut items = Vec::with_capacity(actions.len());
+    let mut idx = 0;
+    while let Some(action) = actions.action_at(idx) {
+        items.push(item(action.label(), action));
+        idx += 1;
     }
-    let mut buf = [""; 2];
-    let labels = actions.labels_into(&mut buf);
-    let (el, picked) = menu(ui, t, anchor, open, labels);
-    (el, picked.and_then(|idx| actions.action_at(idx)))
+    action_menu(ui, t, anchor, open, items)
 }

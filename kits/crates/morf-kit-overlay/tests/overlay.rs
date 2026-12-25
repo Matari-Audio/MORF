@@ -1,15 +1,16 @@
-//! Integration and regression tests for `morf-kit-overlay`: `select`, `menu`, and the
-//! pinned-popup width regression oracle across all 3 studio families.
+//! Integration and regression tests for `morf-kit-overlay`: `select`, `action_menu`,
+//! `file_path_menu`, `popover_frame`, `popup_scrim`, and the pinned-popup width regression oracle
+//! across all 3 studio families.
 
 use std::path::Path;
 
 use morf::Ui;
-use morf::prelude::{Input, Key, Vec2, col, row};
+use morf::prelude::{Input, Key, Pin, Vec2, col, row, spacer};
 use morf_kit::testing::{Bench, centre, pixel};
-use morf_kit::{Face, Family, Tokens, Tone, Type, ink_text};
+use morf_kit::{Face, Family, Tokens, Tone, Type, activated, ink_text};
 use morf_kit_overlay::{
-    FilePathAction, FilePathMenuActions, PopoverHeader, clamped_modal_bounds, dismiss_popover,
-    file_path_menu, menu, popover_frame, select,
+    FilePathAction, FilePathMenuActions, PopoverHeader, action_menu, clamped_modal_bounds,
+    dismiss_popover, file_path_menu, item, popover_frame, popup_scrim, select, select_pinned,
 };
 
 #[test]
@@ -47,13 +48,14 @@ fn opens_picks_and_closes() {
 }
 
 #[test]
-fn menu_picks_once_and_closes_outside() {
+fn action_menu_picks_once_and_closes_outside() {
     let t = Tokens::default();
-    let items = ["Cut", "Copy", "Paste"];
+    let labels = ["Cut", "Copy", "Paste"];
     let (mut open, mut picks) = (true, Vec::new());
     let mut b = Bench::new((t.size.knob * 6.0, t.size.knob * 6.0));
     let mut build = |ui: &mut Ui| {
-        let (m, pick) = menu(ui, &t, "edit", &mut open, &items);
+        let rows = labels.iter().enumerate().map(|(i, s)| item(*s, i));
+        let (m, pick) = action_menu(ui, &t, "edit", &mut open, rows);
         picks.extend(pick);
         col([
             row([ink_text(
@@ -73,7 +75,7 @@ fn menu_picks_once_and_closes_outside() {
     b.frame(Default::default(), &mut build);
     b.frame(Default::default(), &mut build);
     let anchor = b.rect("edit");
-    let rows: Vec<_> = (0..items.len())
+    let rows: Vec<_> = (0..labels.len())
         .map(|i| b.rect(&format!("edit:{i}")))
         .collect();
     assert!(
@@ -89,7 +91,8 @@ fn menu_picks_once_and_closes_outside() {
 
     let (mut open, mut picked) = (true, false);
     let mut build = |ui: &mut Ui| {
-        let (m, pick) = menu(ui, &t, "edit", &mut open, &items);
+        let rows = labels.iter().enumerate().map(|(i, s)| item(*s, i));
+        let (m, pick) = action_menu(ui, &t, "edit", &mut open, rows);
         picked |= pick.is_some();
         col([row([]).w(t.size.knob).h(t.size.control).id("edit"), m]).pad(t.space.m)
     };
@@ -101,10 +104,10 @@ fn menu_picks_once_and_closes_outside() {
     assert!(!open && !picked, "a press outside closes without a pick");
 }
 
-/// Regression oracle: pinned `select` and `menu` popups must size to `max(anchor_w, content_w)`
+/// Regression oracle: pinned `select` and `action_menu` popups must size to `max(anchor_w, content_w)`
 /// and NEVER stretch across the root viewport width (`menu_rect.w < viewport_w * 0.5`).
 #[test]
-fn select_and_menu_popups_never_stretch_to_viewport_width() {
+fn select_and_action_menu_popups_never_stretch_to_viewport_width() {
     let viewport_w = 1000.0_f32;
     let trigger_w = 140.0_f32;
     let options = ["LP 12dB", "LP 24dB", "BP 12dB", "Notch"];
@@ -133,7 +136,8 @@ fn select_and_menu_popups_never_stretch_to_viewport_width() {
         let mut open = true;
         let mut bm = Bench::new((viewport_w, 400.0));
         let mut build_m = |ui: &mut Ui| {
-            let (m, _) = menu(ui, &t, "act", &mut open, &options);
+            let rows = options.iter().enumerate().map(|(i, s)| item(*s, i));
+            let (m, _) = action_menu(ui, &t, "act", &mut open, rows);
             col([row([]).w(trigger_w).h(t.size.control).id("act"), m]).pad(20.0)
         };
         bm.frame(Default::default(), &mut build_m);
@@ -142,7 +146,7 @@ fn select_and_menu_popups_never_stretch_to_viewport_width() {
         let mrect = bm.rect("act:menu");
         assert!(
             mrect.w >= anchor.w - 0.5 && mrect.w < viewport_w * 0.5,
-            "{family:?}: menu popup width {} out of bounds (anchor {}, viewport {viewport_w})",
+            "{family:?}: action_menu popup width {} out of bounds (anchor {}, viewport {viewport_w})",
             mrect.w,
             anchor.w
         );
@@ -450,6 +454,51 @@ fn file_path_menu_picks_actions_and_handles_subsets() {
     drop(build);
     assert!(!open);
     assert_eq!(picked, None);
+
+    // Scrim barrier: outside click closes without clicking through, and anchor click closes
+    // without reopening on the same click.
+    let (mut open, mut under_clicks) = (false, 0usize);
+    let mut build = |ui: &mut Ui| {
+        if ui.clicked("under") {
+            under_clicks += 1;
+        }
+        if activated(ui, "row5") {
+            open = !open;
+        }
+        let (m, _) = file_path_menu(ui, &t, "row5", &mut open, FilePathMenuActions::all());
+        col([
+            row([
+                row([]).w(t.size.knob * 2.0).h(t.size.control).id("row5"),
+                row([]).w(t.size.knob * 2.0).h(t.size.control).id("under"),
+            ])
+            .gap(t.space.l),
+            m,
+        ])
+        .pad(t.space.m)
+    };
+    b.frame(Default::default(), &mut build);
+    b.click(centre(b.rect("row5")), &mut build);
+    assert!(b.ui.rect("row5:menu").is_some(), "anchor click opens menu");
+    b.click(centre(b.rect("under")), &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(
+        b.ui.rect("row5:menu").is_none(),
+        "outside click dismisses file_path_menu"
+    );
+    b.click(centre(b.rect("row5")), &mut build);
+    assert!(b.ui.rect("row5:menu").is_some(), "reopens on next click");
+    b.click(centre(b.rect("row5")), &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(
+        b.ui.rect("row5:menu").is_none(),
+        "clicking anchor while open closes file_path_menu without reopening"
+    );
+    drop(build);
+    assert!(!open);
+    assert_eq!(
+        under_clicks, 0,
+        "dismissing file_path_menu must not click through"
+    );
 }
 
 #[test]
@@ -483,22 +532,35 @@ fn active_popup_coordinator_closes_previous_popup_when_another_opens() {
         "opening popup B must automatically close popup A"
     );
 
-    // Clicking popup A's trigger while B is open closes B and opens A.
+    // Clicking popup A's trigger while B is open is intercepted by B's scrim barrier:
+    // it dismisses B without clicking through to open A.
     b.click(centre(b.rect("sa")), &mut build);
     b.frame(Default::default(), &mut build);
-    assert!(b.ui.rect("sa:menu").is_some(), "popup A should reopen");
     assert!(
         b.ui.rect("sb:menu").is_none(),
-        "opening popup A must automatically close popup B"
+        "outside click on A's trigger dismisses popup B"
+    );
+    assert!(
+        b.ui.rect("sa:menu").is_none(),
+        "scrim barrier prevents click-through to popup A on the dismissing click"
+    );
+    // A subsequent click on A opens A cleanly.
+    b.click(centre(b.rect("sa")), &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(
+        b.ui.rect("sa:menu").is_some(),
+        "subsequent click opens popup A"
     );
     drop(build);
 
-    // Also verify coordinator across two `menu` instances (programmatic open B closes A).
+    // Also verify coordinator across two `action_menu` instances (programmatic open B closes A).
     let (mut open_a, mut open_b) = (true, false);
     let mut bm = Bench::new((400.0, 300.0));
     let mut build_m = |ui: &mut Ui| {
-        let (ma, _) = menu(ui, &t, "ma", &mut open_a, &opts_a);
-        let (mb, _) = menu(ui, &t, "mb", &mut open_b, &opts_b);
+        let rows_a = opts_a.iter().enumerate().map(|(i, s)| item(*s, i));
+        let rows_b = opts_b.iter().enumerate().map(|(i, s)| item(*s, i));
+        let (ma, _) = action_menu(ui, &t, "ma", &mut open_a, rows_a);
+        let (mb, _) = action_menu(ui, &t, "mb", &mut open_b, rows_b);
         row([
             col([row([]).w(100.0).h(t.size.control).id("ma"), ma]),
             col([row([]).w(100.0).h(t.size.control).id("mb"), mb]),
@@ -513,8 +575,10 @@ fn active_popup_coordinator_closes_previous_popup_when_another_opens() {
 
     open_b = true;
     let mut build_m = |ui: &mut Ui| {
-        let (ma, _) = menu(ui, &t, "ma", &mut open_a, &opts_a);
-        let (mb, _) = menu(ui, &t, "mb", &mut open_b, &opts_b);
+        let rows_a = opts_a.iter().enumerate().map(|(i, s)| item(*s, i));
+        let rows_b = opts_b.iter().enumerate().map(|(i, s)| item(*s, i));
+        let (ma, _) = action_menu(ui, &t, "ma", &mut open_a, rows_a);
+        let (mb, _) = action_menu(ui, &t, "mb", &mut open_b, rows_b);
         row([
             col([row([]).w(100.0).h(t.size.control).id("ma"), ma]),
             col([row([]).w(100.0).h(t.size.control).id("mb"), mb]),
@@ -617,15 +681,17 @@ fn select_and_menu_keyboard_navigation_commits_and_escape_reverts() {
         "Escape after arrow movement must revert without mutating selection"
     );
 
-    // Menu keyboard navigation: Down, Down, Up, Enter picks index 1; Escape picks None.
+    // Action menu keyboard navigation: Down (0), Down (1), Down (2), Up (1), Enter picks index 1.
     let (mut open, mut picked) = (true, Vec::new());
     let mut bm = Bench::new((320.0, 320.0));
     let mut build_m = |ui: &mut Ui| {
-        let (m, p) = menu(ui, &t, "km", &mut open, &options);
+        let rows = options.iter().enumerate().map(|(i, s)| item(*s, i));
+        let (m, p) = action_menu(ui, &t, "km", &mut open, rows);
         picked.extend(p);
         col([row([]).w(140.0).h(t.size.control).id("km"), m]).pad(t.space.m)
     };
     bm.frame(Default::default(), &mut build_m);
+    bm.key(Key::Down, &mut build_m);
     bm.key(Key::Down, &mut build_m);
     bm.key(Key::Down, &mut build_m);
     bm.key(Key::Up, &mut build_m);
@@ -695,12 +761,13 @@ fn select_and_menu_keyboard_navigation_commits_and_escape_reverts() {
     );
     drop(build_r);
 
-    // Menu opened programmatically without kb_nav and without focus on the menu must NOT blindly
-    // commit item 0 on Enter; Tab-focusing option 2 and pressing Enter commits 2.
+    // Action menu opened programmatically with no selected item must NOT blindly commit item 0
+    // on Enter; Tab-focusing option 2 and pressing Enter commits 2.
     let (mut open_g, mut picked_g) = (true, Vec::new());
     let mut bg = Bench::new((320.0, 260.0));
     let mut build_g = |ui: &mut Ui| {
-        let (m, p) = menu(ui, &t, "mg", &mut open_g, &options);
+        let rows = options.iter().enumerate().map(|(i, s)| item(*s, i));
+        let (m, p) = action_menu(ui, &t, "mg", &mut open_g, rows);
         picked_g.extend(p);
         col([row([]).w(140.0).h(t.size.control).id("mg"), m]).pad(t.space.m)
     };
@@ -710,11 +777,12 @@ fn select_and_menu_keyboard_navigation_commits_and_escape_reverts() {
     drop(build_g);
     assert!(
         picked_g.is_empty() && open_g,
-        "unfocused menu without kb_nav must NOT blindly execute item 0 on Enter"
+        "action_menu with no cursor must NOT blindly execute item 0 on Enter"
     );
 
     let mut build_g = |ui: &mut Ui| {
-        let (m, p) = menu(ui, &t, "mg", &mut open_g, &options);
+        let rows = options.iter().enumerate().map(|(i, s)| item(*s, i));
+        let (m, p) = action_menu(ui, &t, "mg", &mut open_g, rows);
         picked_g.extend(p);
         col([row([]).w(140.0).h(t.size.control).id("mg"), m]).pad(t.space.m)
     };
@@ -761,16 +829,14 @@ fn popup_item_paints_inset_focus_ring_when_tab_focused() {
     let danger = t.tone(Tone::Danger).to_srgb_rgba8();
     let near = |a: [u8; 4], w: [u8; 4], tol: u8| a.iter().zip(w).all(|(g, w)| g.abs_diff(w) <= tol);
     let items = ["Cut", "Copy", "Paste"];
-    let mut open = true;
+    let mut sel = 0usize;
     let mut b = Bench::new((260.0, 220.0));
     let mut build = |ui: &mut Ui| {
-        let (m, _) = menu(ui, &t, "pf", &mut open, &items);
-        col([row([]).w(140.0).h(t.size.control).id("pf"), m])
-            .pad(20.0)
-            .fill(t.tone(Tone::Canvas))
+        let r = select(ui, &t, "pf", &mut sel, &items);
+        col([r.el.w(140.0)]).pad(20.0).fill(t.tone(Tone::Canvas))
     };
     b.frame(Default::default(), &mut build);
-    b.frame(Default::default(), &mut build);
+    b.click(centre(b.rect("pf")), &mut build);
     let r = b.rect("pf:1");
     let idle_px = b.render(2.0);
     b.ui.focus("pf:1");
@@ -871,4 +937,161 @@ fn popover_frame_renders_header_close_and_dismisses_consistently() {
     b.key(Key::Escape, &mut build);
     drop(build);
     assert!(!open, "Escape must fire dismiss_popover");
+
+    // Paired with `popup_scrim`, outside clicks dismiss without click-through and clicking the
+    // anchor closes without reopening on the same click.
+    let (mut open, mut under_clicks) = (false, 0usize);
+    let mut build = |ui: &mut Ui| {
+        if ui.clicked("under") {
+            under_clicks += 1;
+        }
+        if activated(ui, "anchor") {
+            open = !open;
+        }
+        if open && dismiss_popover(ui, Some("anchor"), "pop") {
+            open = false;
+        }
+        let header = row([
+            row([]).w(80.0).h(t.size.control).id("anchor"),
+            row([]).w(80.0).h(t.size.control).id("under"),
+        ])
+        .gap(t.space.l);
+        if open {
+            let pop = popup_scrim(
+                "pop",
+                popover_frame(ui, &t, "pop", Some(PopoverHeader::titled("Opts")), vec![])
+                    .w(200.0)
+                    .pin("anchor"),
+            );
+            col([header, pop]).pad(t.space.m)
+        } else {
+            col([header]).pad(t.space.m)
+        }
+    };
+    b.frame(Default::default(), &mut build);
+    b.click(centre(b.rect("anchor")), &mut build);
+    assert!(b.ui.rect("pop").is_some(), "anchor click opens popover");
+    b.click(centre(b.rect("under")), &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(b.ui.rect("pop").is_none(), "outside click closes popover");
+    b.click(centre(b.rect("anchor")), &mut build);
+    assert!(b.ui.rect("pop").is_some(), "reopens on next click");
+    b.click(centre(b.rect("anchor")), &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(
+        b.ui.rect("pop").is_none(),
+        "anchor click while open closes popover without reopening"
+    );
+    drop(build);
+    assert!(!open);
+    assert_eq!(under_clicks, 0, "popup_scrim must block click-through");
+}
+
+#[test]
+fn select_keyboard_navigation_and_reopen_scroll_highlighted_row_into_view() {
+    let t = Tokens::default();
+    let mut b = Bench::new((420.0, 420.0));
+    let labels: Vec<String> = (0..20).map(|i| format!("Option {i}")).collect();
+    let opts: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let mut selected = 0usize;
+
+    let mut build = |ui: &mut Ui| {
+        let r = select(ui, &t, "long", &mut selected, &opts);
+        col([r.el.w(180.0)]).pad(t.space.m)
+    };
+    b.frame(Default::default(), &mut build);
+    b.click(centre(b.rect("long")), &mut build);
+    let menu = b.rect("long:menu");
+    let row19_before = b.rect("long:19");
+    assert!(
+        row19_before.y + row19_before.h > menu.y + menu.h + 1.0,
+        "precondition: row 19 must start below the scrolled menu viewport ({row19_before:?} vs {menu:?})"
+    );
+
+    // Pressing End jumps highlight to row 19 and scrolls it into the visible menu viewport.
+    b.key(Key::End, &mut build);
+    let menu = b.rect("long:menu");
+    let row19 = b.rect("long:19");
+    assert!(
+        b.ui.scroll_y("long:menu") > 0.0,
+        "End must advance scroll_y on a long select menu"
+    );
+    assert!(
+        row19.y >= menu.y - 0.5 && row19.y + row19.h <= menu.y + menu.h + 0.5,
+        "row 19 must be scrolled into view after End: row={row19:?} menu={menu:?}"
+    );
+    b.key(Key::Enter, &mut build);
+    assert!(
+        b.ui.rect("long:menu").is_none(),
+        "Enter must close the menu"
+    );
+
+    // Reopening with row 19 already selected must start with row 19 visible immediately.
+    b.ui.set_scroll_y("long:menu", 0.0);
+    b.click(centre(b.rect("long")), &mut build);
+    let menu = b.rect("long:menu");
+    let row19 = b.rect("long:19");
+    assert!(
+        row19.y >= menu.y - 0.5 && row19.y + row19.h <= menu.y + menu.h + 0.5,
+        "reopening with row 19 selected must scroll row 19 into view: row={row19:?} menu={menu:?}"
+    );
+
+    // Pressing Home scrolls back to row 0.
+    b.key(Key::Home, &mut build);
+    let menu = b.rect("long:menu");
+    let row0 = b.rect("long:0");
+    assert!(
+        row0.y >= menu.y - 0.5 && row0.y + row0.h <= menu.y + menu.h + 0.5,
+        "Home must scroll row 0 back into view: row={row0:?} menu={menu:?}"
+    );
+    drop(build);
+    assert_eq!(selected, 19);
+}
+
+#[test]
+fn select_pinned_above_places_menu_above_trigger_inside_scrim() {
+    let t = Tokens::default();
+    let mut b = Bench::new((420.0, 420.0));
+    let opts = ["Low", "Medium", "High"];
+    let mut selected = 1usize;
+    let mut under_clicks = 0usize;
+
+    let mut build = |ui: &mut Ui| {
+        if ui.clicked("under") {
+            under_clicks += 1;
+        }
+        let r = select_pinned(
+            ui,
+            &t,
+            "qual",
+            &mut selected,
+            &opts,
+            Pin::to("qual").above(),
+        );
+        col([
+            row([]).w(100.0).h(t.size.control).id("under"),
+            spacer().h(200.0),
+            r.el.w(160.0),
+        ])
+        .pad(t.space.m)
+    };
+    b.frame(Default::default(), &mut build);
+    b.click(centre(b.rect("qual")), &mut build);
+    let trigger = b.rect("qual");
+    let menu = b.rect("qual:menu");
+    assert!(
+        menu.y + menu.h <= trigger.y + 1.0,
+        "select_pinned(Pin::to(id).above()) must open above its trigger: menu={menu:?} trigger={trigger:?}"
+    );
+    b.click(centre(b.rect("under")), &mut build);
+    b.frame(Default::default(), &mut build);
+    assert!(
+        b.ui.rect("qual:menu").is_none(),
+        "outside click must dismiss select_pinned"
+    );
+    drop(build);
+    assert_eq!(
+        under_clicks, 0,
+        "select_pinned must keep popup_scrim blocking outside clicks"
+    );
 }

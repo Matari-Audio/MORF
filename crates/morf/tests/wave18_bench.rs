@@ -188,7 +188,7 @@ fn bench_relay(
 }
 
 #[test]
-#[ignore]
+#[ignore = "benchmark: run manually with --ignored"]
 fn bench_wave18_suite() {
     let font = load_dejavu();
     println!(

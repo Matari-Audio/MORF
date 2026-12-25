@@ -174,8 +174,15 @@ pub(crate) struct HitEntry {
     in_overlay: bool,
     scrollbar: Option<ScrollbarHit>,
     capture_buttons: Option<Buttons>,
+    pass_through_buttons: Buttons,
     /// Focusable, or has its own cursor or button mask: keeps the pointer from its parents.
     takes_input: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OverlayRect {
+    rect: Rect,
+    pass_through_buttons: Buttons,
 }
 
 #[inline]
@@ -272,7 +279,7 @@ pub struct Ui {
     surface_flags: FastMap<Id, u8>,
     disabled_ids: Vec<Id>,
     hit_entries: Vec<HitEntry>,
-    overlay_rects: Vec<Rect>,
+    overlay_rects: Vec<OverlayRect>,
     scratch_overlay_cmds: Vec<PaintCmd>,
     scratch_overlay_hits: Vec<HitEntry>,
     scratch_overlay_lanes: Vec<LaneBinding>,
@@ -972,15 +979,27 @@ impl Ui {
             self.colors.accent(AccentScope::Primary).fill,
         )
     }
-    /// The topmost entry under `p` that overlays, disabled state and naming let through.
-    fn hit_at(&self, p: Vec2) -> Option<&HitEntry> {
-        let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
+    #[inline]
+    fn over_overlay(&self, p: Vec2, btn: Option<Button>) -> bool {
+        self.overlay_rects.iter().any(|or| {
+            btn.is_none_or(|b| !or.pass_through_buttons.contains(b)) && rect_contains(or.rect, p)
+        })
+    }
+    /// The topmost entry under `p` that overlays, disabled state, naming, and per-button
+    /// pass-through masks let through.
+    fn hit_at_for(&self, p: Vec2, btn: Option<Button>) -> Option<&HitEntry> {
+        let over_overlay = self.over_overlay(p, btn);
         self.hit_entries.iter().rev().find(|e| {
             !e.disabled
                 && (e.id.is_named() || e.scrollbar.is_some())
                 && (e.in_overlay || !over_overlay)
+                && btn.is_none_or(|b| !e.pass_through_buttons.contains(b))
                 && e.contains(p)
         })
+    }
+    /// The topmost entry under `p` that overlays, disabled state and naming let through.
+    fn hit_at(&self, p: Vec2) -> Option<&HitEntry> {
+        self.hit_at_for(p, None)
     }
     /// The entry that gets the pointer when `hit` is on top: `hit` itself, or its nearest
     /// listening parent. A name alone never takes a press from the control around it.
@@ -1188,7 +1207,7 @@ impl Ui {
                     .map_or(Cursor::Default, |e| e.cursor);
             }
             pt.and_then(|p| {
-                let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
+                let over_overlay = self.over_overlay(p, None);
                 self.hit_entries
                     .iter()
                     .rev()
@@ -1876,7 +1895,7 @@ impl Ui {
         if !hit.contains(p) {
             return Vec2::ZERO;
         }
-        if !hit.in_overlay && self.overlay_rects.iter().any(|&or| rect_contains(or, p)) {
+        if !hit.in_overlay && self.over_overlay(p, None) {
             return Vec2::ZERO;
         }
         self.last_wheel
@@ -2322,7 +2341,8 @@ impl Ui {
         }
 
         let pos = input.pointer.pos;
-        let top_hit = pos.and_then(|p| self.hit_at(p));
+        let hit_btn = input.pointer.pressed.or(input.pointer.released);
+        let top_hit = pos.and_then(|p| self.hit_at_for(p, hit_btn));
         let top_scrollbar = top_hit.and_then(|e| e.scrollbar);
         let pointed = top_hit.filter(|_| top_scrollbar.is_none()).map(|e| e.id);
         let raw_tip = top_hit.and_then(|e| Some((e.id, e.tip.clone()?)));
@@ -2383,7 +2403,7 @@ impl Ui {
         if (rem_x.abs() > 0.0 || rem_y.abs() > 0.0)
             && let Some(p) = pos
         {
-            let over_overlay = self.overlay_rects.iter().any(|&or| rect_contains(or, p));
+            let over_overlay = self.over_overlay(p, None);
             let mut any_scrolled = false;
             let mut has_vertical_scrollable = false;
             for e in self.hit_entries.iter().rev() {
@@ -3224,7 +3244,7 @@ impl Ui {
                 .and_then(find_hit)
                 .or_else(|| {
                     self.last_pointer.and_then(|p| {
-                        let over_overlay = self.overlay_rects.iter().any(|&r| rect_contains(r, p));
+                        let over_overlay = self.over_overlay(p, None);
                         let e = self.hit_entries.iter().rev().find(|e| {
                             !e.disabled && (e.in_overlay || !over_overlay) && e.contains(p)
                         })?;
@@ -3604,8 +3624,16 @@ impl Ui {
         } else {
             clip_rect
         };
+        let pass_through_buttons = el
+            .rare
+            .as_deref()
+            .and_then(|r| r.pass_through_buttons)
+            .unwrap_or_default();
         if !in_overlay && el.overlay && !el.pass_through && rect.w > 0.0 && rect.h > 0.0 {
-            self.overlay_rects.push(rect);
+            self.overlay_rects.push(OverlayRect {
+                rect,
+                pass_through_buttons,
+            });
         }
         let mut has_live_shader = false;
 
@@ -3670,6 +3698,7 @@ impl Ui {
                     in_overlay: is_overlay,
                     scrollbar: None,
                     capture_buttons,
+                    pass_through_buttons,
                     takes_input: el.focusable || el_cursor.is_some() || capture_buttons.is_some(),
                 });
             }
@@ -4562,6 +4591,7 @@ impl Ui {
                                     viewport_len: inner_h,
                                 }),
                                 capture_buttons: None,
+                                pass_through_buttons: Buttons::default(),
                                 takes_input: true,
                             });
                         }
@@ -4666,6 +4696,7 @@ impl Ui {
                                     viewport_len: inner_w,
                                 }),
                                 capture_buttons: None,
+                                pass_through_buttons: Buttons::default(),
                                 takes_input: true,
                             });
                         }

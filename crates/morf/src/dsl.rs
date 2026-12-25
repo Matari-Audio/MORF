@@ -1289,6 +1289,7 @@ pub struct ElRare {
     pub nudge: (f32, f32),
     pub outline: Option<Outline>,
     pub capture_buttons: Option<morf_interact::Buttons>,
+    pub pass_through_buttons: Option<morf_interact::Buttons>,
 }
 
 #[derive(Debug, Clone)]
@@ -1475,6 +1476,13 @@ impl El {
     #[inline]
     pub fn capture_buttons(mut self, buttons: impl Into<morf_interact::Buttons>) -> Self {
         self.rare_mut().capture_buttons = Some(buttons.into());
+        self
+    }
+    /// Pointer buttons that pass through this element (and its overlay barrier) during press
+    /// and release hit-testing, while other buttons and hover remain intercepted.
+    #[inline]
+    pub fn pass_through_buttons(mut self, buttons: impl Into<morf_interact::Buttons>) -> Self {
+        self.rare_mut().pass_through_buttons = Some(buttons.into());
         self
     }
     #[inline]
@@ -2125,7 +2133,7 @@ macro_rules! impl_el_rare_ops {
 }
 
 impl_el_rare_ops!(
-    hash_opt: [min_w, min_h, max_w, max_h, aspect, cursor, capture_buttons],
+    hash_opt: [min_w, min_h, max_w, max_h, aspect, cursor, capture_buttons, pass_through_buttons],
     hash_bool: [centered],
     hash_val: [(nudge, (0.0, 0.0))],
     bypass_opt: [text_size, max_lines, scroll_key, weld_k, overlay_pos, min_col, line_gap, rotation, layout_spring, anchor, concave_radius],
