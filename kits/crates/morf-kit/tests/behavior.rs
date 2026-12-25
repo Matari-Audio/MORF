@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 
 use morf::prelude::{Button, DRAG_THRESHOLD, FINE_DRAG, Key, KeyPress, Mods, Rect, Vec2};
 use morf_kit::behavior::{
-    Behavior, BehaviorState, Dismiss, DismissCause, DragPoint, DragValue, Edit, Event, Geometry,
-    InlineEdit, Marquee, PanZoom, Point, Press, PressOut, Reorder, Span, View, move_item,
+    Behavior, BehaviorState, Dismiss, DismissCause, DragInfo, DragMode, DragPoint, DragValue, Edit,
+    Event, Geometry, InlineEdit, Marquee, PanZoom, Point, Press, PressOut, Reorder, Span, View,
+    move_item,
 };
 
 const NONE: Mods = Mods {
@@ -261,6 +262,153 @@ fn drag_value_jump_puts_the_track_under_the_pointer() {
         ]
     );
     assert_eq!(v, 0.9);
+}
+
+#[test]
+fn drag_value_stationary_modifier_immediately_snaps_unsnaps_and_reports_drag_info() {
+    use morf_kit::snap::{SnapGrid, SnapMode, SnapSpec, snap_norm};
+
+    let spec = SnapSpec::new(SnapGrid::LinearDivisions(4)).detents(&[0.5][..]);
+    let snap_fn = |norm: f64, mods: Mods| {
+        let out = snap_norm(norm, |n| n, |p| p, &spec, mods.command(), mods.alt);
+        (out.mode != SnapMode::Free).then_some(out.norm)
+    };
+    let b = DragValue::vertical().throw(100.0).snap(&snap_fn);
+    let (mut s, mut v) = (BehaviorState::<DragValue>::default(), 0.20);
+    let p = at(50.0, 70.0);
+
+    assert_eq!(s.drag_info(), None);
+
+    // Drag up 11 px -> raw grip = 0.31 (free, between 0.25 and 0.50).
+    let moved_pos = at(p.x, p.y - 11.0);
+    trace(&mut s, &b, &mut v, &[down(p), to(moved_pos)]);
+    assert!((v - 0.31).abs() < 1e-6, "free drag expected 0.31, got {v}");
+    assert_eq!(
+        s.drag_info(),
+        Some(DragInfo {
+            live: v,
+            anchor: 0.20,
+            mode: DragMode::Normal,
+            at_detent: false,
+        })
+    );
+
+    // Hold Ctrl WITHOUT moving the pointer -> immediately snaps to nearest 1/4 grid (0.25).
+    let out_ctrl = trace(
+        &mut s,
+        &b,
+        &mut v,
+        &[Event::Move {
+            pos: moved_pos,
+            mods: CTRL,
+        }],
+    );
+    assert_eq!(out_ctrl, [Edit::Preview { value: 0.25 }]);
+    assert_eq!(v, 0.25);
+    assert_eq!(
+        s.drag_info(),
+        Some(DragInfo {
+            live: 0.25,
+            anchor: 0.20,
+            mode: DragMode::CoarseSnap,
+            at_detent: false,
+        })
+    );
+
+    // Release Ctrl WITHOUT moving -> immediately returns to unrounded 0.31.
+    let out_free = trace(&mut s, &b, &mut v, &[to(moved_pos)]);
+    assert_eq!(out_free.len(), 1);
+    assert!(
+        (v - 0.31).abs() < 1e-6,
+        "release Ctrl expected 0.31, got {v}"
+    );
+
+    // Drag into the 0.50 detent capture zone (raw = 0.48 -> captured to 0.50).
+    let detent_pos = at(p.x, p.y - 28.0);
+    trace(&mut s, &b, &mut v, &[to(detent_pos)]);
+    assert_eq!(v, 0.50);
+    assert_eq!(
+        s.drag_info(),
+        Some(DragInfo {
+            live: 0.50,
+            anchor: 0.20,
+            mode: DragMode::Normal,
+            at_detent: true,
+        })
+    );
+
+    // Hold Alt WITHOUT moving -> immediately bypasses detent back to 0.48.
+    let out_alt = trace(
+        &mut s,
+        &b,
+        &mut v,
+        &[Event::Move {
+            pos: detent_pos,
+            mods: ALT,
+        }],
+    );
+    assert_eq!(out_alt.len(), 1);
+    assert!((v - 0.48).abs() < 1e-6, "Alt bypass expected 0.48, got {v}");
+    assert_eq!(
+        s.drag_info(),
+        Some(DragInfo {
+            live: v,
+            anchor: 0.20,
+            mode: DragMode::FreeBypass,
+            at_detent: false,
+        })
+    );
+
+    // Shift reports DragMode::Fine.
+    trace(
+        &mut s,
+        &b,
+        &mut v,
+        &[Event::Move {
+            pos: detent_pos,
+            mods: SHIFT,
+        }],
+    );
+    assert_eq!(s.drag_info().map(|i| i.mode), Some(DragMode::Fine));
+
+    trace(&mut s, &b, &mut v, &[up(detent_pos)]);
+    assert_eq!(s.drag_info(), None);
+}
+
+#[test]
+fn drag_value_page_up_and_page_down_coarse_step() {
+    let b = DragValue::vertical();
+    let (mut s, mut v) = (BehaviorState::default(), 0.5);
+
+    // Default page_step = 4 * 0.05 = 0.20.
+    let out = trace(&mut s, &b, &mut v, &[Event::key(Key::PageUp)]);
+    assert!(!balanced(&out));
+    assert!((v - 0.7).abs() < 1e-9, "PageUp expected 0.7, got {v}");
+
+    trace(&mut s, &b, &mut v, &[Event::key(Key::PageDown)]);
+    assert!((v - 0.5).abs() < 1e-9, "PageDown expected 0.5, got {v}");
+
+    // Custom page_step overrides default.
+    let custom = DragValue::vertical().page_step(0.25);
+    trace(&mut s, &custom, &mut v, &[Event::key(Key::PageUp)]);
+    assert!(
+        (v - 0.75).abs() < 1e-9,
+        "custom PageUp expected 0.75, got {v}"
+    );
+
+    // Stepped control moves 4 discrete steps per PageUp/PageDown.
+    let stepped = DragValue::vertical().steps(16);
+    let mut sv = 0.25;
+    trace(&mut s, &stepped, &mut sv, &[Event::key(Key::PageUp)]);
+    assert!(
+        (sv - 0.5).abs() < 1e-9,
+        "stepped PageUp expected 0.5, got {sv}"
+    );
+    trace(&mut s, &stepped, &mut sv, &[Event::key(Key::PageDown)]);
+    assert!(
+        (sv - 0.25).abs() < 1e-9,
+        "stepped PageDown expected 0.25, got {sv}"
+    );
 }
 
 #[test]

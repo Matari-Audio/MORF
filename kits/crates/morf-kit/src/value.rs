@@ -7,6 +7,7 @@ use morf::prelude::{FINE_DRAG, Mods};
 use morf::{Id, Key, Ui};
 
 use crate::behavior::{Cx, DragValue};
+use crate::snap::SnapMode;
 use crate::tokens::Tone;
 use crate::value_core::{
     FINE_DRAG_SCALE, mod_reach_bounds, mod_reach_live_span, mod_span, ranged_to_norm,
@@ -104,6 +105,10 @@ pub trait Value {
     fn label(&self) -> Cow<'static, str> {
         Cow::Owned(self.name())
     }
+    /// Optional human-readable description shown in tooltips or status strips.
+    fn description(&self) -> Cow<'static, str> {
+        Cow::Borrowed("")
+    }
     fn norm(&self) -> f64;
     fn default_norm(&self) -> f64 {
         0.0
@@ -118,6 +123,28 @@ pub trait Value {
     }
     /// The value as text, unit included.
     fn text(&self) -> String;
+    /// Formats an arbitrary normalized `0..=1` position without mutating the value, or `None`
+    /// when only the live value can be formatted.
+    fn format_at(&self, _norm: f64) -> Option<String> {
+        None
+    }
+    /// Optional widest representative text sample for dynamic readout width reservation.
+    fn widest_text(&self) -> Option<Cow<'static, str>> {
+        None
+    }
+    /// Normalized `0..=1` coarse snap tick marks to paint along the control track/arc.
+    fn snap_ticks(&self) -> Option<Cow<'_, [f32]>> {
+        None
+    }
+    /// Normalized `0..=1` resting detent positions to mark along the control track/arc.
+    fn detents(&self) -> Option<Cow<'_, [f32]>> {
+        None
+    }
+    /// Whether [`Value::parse`] accepts typed input (allows controls to skip probing `parse`
+    /// every idle frame).
+    fn can_parse(&self) -> bool {
+        true
+    }
     /// The normalized value typed `text` stands for, `None` when it is not one. A value that reads
     /// back its own [`Value::text`] can be edited in place.
     fn parse(&self, _text: &str) -> Option<f64> {
@@ -127,6 +154,11 @@ pub trait Value {
     /// is just there. The drag keeps its own unrounded place, so a snap never traps it.
     fn snapped(&self, _norm: f64, _mods: Mods) -> Option<f64> {
         None
+    }
+    /// Like [`Value::snapped`], also reporting whether a resting detent or coarse grid produced
+    /// the snap.
+    fn snapped_detail(&self, norm: f64, mods: Mods) -> Option<(f64, SnapMode)> {
+        self.snapped(norm, mods).map(|n| (n, SnapMode::Grid))
     }
     fn begin(&mut self);
     fn set(&mut self, norm: f64);
@@ -147,6 +179,9 @@ impl<V: Value + ?Sized> Value for &mut V {
     fn label(&self) -> Cow<'static, str> {
         (**self).label()
     }
+    fn description(&self) -> Cow<'static, str> {
+        (**self).description()
+    }
     fn norm(&self) -> f64 {
         (**self).norm()
     }
@@ -162,11 +197,29 @@ impl<V: Value + ?Sized> Value for &mut V {
     fn text(&self) -> String {
         (**self).text()
     }
+    fn format_at(&self, norm: f64) -> Option<String> {
+        (**self).format_at(norm)
+    }
+    fn widest_text(&self) -> Option<Cow<'static, str>> {
+        (**self).widest_text()
+    }
+    fn snap_ticks(&self) -> Option<Cow<'_, [f32]>> {
+        (**self).snap_ticks()
+    }
+    fn detents(&self) -> Option<Cow<'_, [f32]>> {
+        (**self).detents()
+    }
+    fn can_parse(&self) -> bool {
+        (**self).can_parse()
+    }
     fn parse(&self, text: &str) -> Option<f64> {
         (**self).parse(text)
     }
     fn snapped(&self, norm: f64, mods: Mods) -> Option<f64> {
         (**self).snapped(norm, mods)
+    }
+    fn snapped_detail(&self, norm: f64, mods: Mods) -> Option<(f64, SnapMode)> {
+        (**self).snapped_detail(norm, mods)
     }
     fn begin(&mut self) {
         (**self).begin();
@@ -324,6 +377,14 @@ impl Value for Ranged<'_> {
     }
     fn text(&self) -> String {
         format!("{:.1}{}", self.value, self.unit)
+    }
+    fn format_at(&self, norm: f64) -> Option<String> {
+        if !self.lo.is_finite() || !self.hi.is_finite() || self.hi <= self.lo {
+            return None;
+        }
+        let n = snap(norm, 0);
+        let plain = f64::from(self.lo) + n * (f64::from(self.hi) - f64::from(self.lo));
+        Some(format!("{plain:.1}{}", self.unit))
     }
     fn parse(&self, text: &str) -> Option<f64> {
         let text = text.trim();

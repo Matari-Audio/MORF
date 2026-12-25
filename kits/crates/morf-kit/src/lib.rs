@@ -19,7 +19,9 @@ mod plane_core;
 pub mod prim;
 #[cfg(kani)]
 mod proofs;
+pub mod scalar;
 pub mod scope;
+pub mod snap;
 mod symbol;
 pub mod testing;
 pub mod tokens;
@@ -42,7 +44,12 @@ pub use prim::{
     Icon, Label, Shape, Side, art, at, dot, glyph, icon, ink_text, label, named, plate, rule,
     spectral_seam, swatch, vertical_label, vertical_label_centered,
 };
+pub use scalar::{ScalarValue, Taper};
 pub use scope::{PhaseScopeData, phase_scope};
+pub use snap::{
+    DEFAULT_CAPTURE_RADIUS, MAX_COARSE_TICKS, SnapGrid, SnapMode, SnapOutcome, SnapSpec,
+    coarse_ticks, snap_norm,
+};
 pub use symbol::{Mark, Symbol, symbol};
 pub use tokens::{
     Chrome, ElevationViolation, Face, Faces, Family, Ink, MAX_ELEVATION_STEP, MIN_ELEVATION_STEP,
