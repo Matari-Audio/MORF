@@ -54,14 +54,17 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-            GetAncestor, GetClientRect, GetMessageTime, GetWindowLongPtrW, GetWindowRect,
-            HWND_BOTTOM, HWND_TOPMOST, IsWindow, KillTimer, LoadCursorW, MINMAXINFO, MSG,
-            MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-            QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOOWNERZORDER, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer,
-            SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-            UnregisterClassW, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_POPUP, WS_VISIBLE,
+            GetAncestor, GetClientRect, GetMenu, GetMessageTime, GetSystemMetrics,
+            GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+            IMAGE_ICON, IsWindow, KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW,
+            MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PeekMessageW,
+            PostMessageW, QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+            SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SendMessageW,
+            SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+            SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, WINDOWPOS, WM_SETICON,
+            WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            WS_VISIBLE,
         },
     },
 };
@@ -964,8 +967,11 @@ struct Win32State {
     alive: bool,
     style: u32,
     ex_style: u32,
+    standalone: bool,
+    resizable: bool,
     configured_size: (u32, u32),
     min_logical: Option<(u32, u32)>,
+    resize_limits: super::WindowResizeLimits,
     parent: Ptr,
     keys: crate::keys::KeyGate,
     skip_char: bool,
@@ -1363,14 +1369,102 @@ fn adjust_window_rect_for_dpi(
 }
 
 fn outer_bounds(style: u32, ex_style: u32, dpi: u32, width: u32, height: u32) -> RECT {
+    outer_bounds_with_menu(style, ex_style, false, dpi, width, height)
+}
+
+fn outer_bounds_with_menu(
+    style: u32,
+    ex_style: u32,
+    has_menu: bool,
+    dpi: u32,
+    width: u32,
+    height: u32,
+) -> RECT {
     let mut rect = RECT {
         left: 0,
         top: 0,
         right: width.min(i32::MAX as u32) as i32,
         bottom: height.min(i32::MAX as u32) as i32,
     };
-    let _ = adjust_window_rect_for_dpi(&mut rect, style, 0, ex_style, dpi.max(96));
+    let _ =
+        adjust_window_rect_for_dpi(&mut rect, style, i32::from(has_menu), ex_style, dpi.max(96));
     rect
+}
+
+fn chrome_extents_for_hwnd(hwnd: Ptr, style: u32, ex_style: u32, dpi: u32) -> (i32, i32) {
+    let has_menu = !unsafe { GetMenu(hwnd) }.is_null();
+    let r = outer_bounds_with_menu(style, ex_style, has_menu, dpi, 0, 0);
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// Opts a standalone Windows process into Per-Monitor V2 DPI awareness once.
+fn set_process_dpi_awareness_once() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        if let Some(f) = user32_proc(c"SetProcessDpiAwarenessContext") {
+            let f: unsafe extern "system" fn(isize) -> i32 = unsafe { std::mem::transmute(f) };
+            if unsafe { f(-4) } != 0 {
+                return;
+            }
+        }
+        let shcore = unsafe {
+            LoadLibraryExW(
+                windows_sys::w!("shcore.dll"),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if !shcore.is_null() {
+            if let Some(f) =
+                unsafe { GetProcAddress(shcore, c"SetProcessDpiAwareness".as_ptr().cast()) }
+            {
+                let f: unsafe extern "system" fn(i32) -> i32 = unsafe { std::mem::transmute(f) };
+                // PROCESS_PER_MONITOR_DPI_AWARE = 2
+                let hr = unsafe { f(2) };
+                unsafe { FreeLibrary(shcore) };
+                if hr >= 0 {
+                    return;
+                }
+            } else {
+                unsafe { FreeLibrary(shcore) };
+            }
+        }
+        if let Some(f) = user32_proc(c"SetProcessDPIAware") {
+            let f: unsafe extern "system" fn() -> i32 = unsafe { std::mem::transmute(f) };
+            let _ = unsafe { f() };
+        }
+    });
+}
+
+/// Loads the embedded `.exe` icon (`IDI_ICON1 = 1`) onto a standalone top-level window.
+fn apply_exe_icon(hwnd: Ptr) {
+    const APP_ICON_ID: usize = 1;
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let big = LoadImageW(
+            hinst,
+            APP_ICON_ID as *const u16,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        );
+        if !big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+        }
+        let small = LoadImageW(
+            hinst,
+            APP_ICON_ID as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        );
+        if !small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+        }
+    }
 }
 fn physical(size: (u32, u32), scale: f64) -> (u32, u32) {
     (
@@ -1792,20 +1886,108 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         }
         0x0024 => {
             let st = unsafe { &*ptr };
-            if let Some(min) = st.min_logical {
-                let (w, h) = physical(min, st.scale);
-                let bounds = outer_bounds(
-                    st.style,
-                    st.ex_style,
-                    (st.scale * 96.0).round() as u32,
-                    w,
-                    h,
-                );
-                let info = unsafe { &mut *(lp as *mut MINMAXINFO) };
-                info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(bounds.right - bounds.left);
-                info.ptMinTrackSize.y = info.ptMinTrackSize.y.max(bounds.bottom - bounds.top);
+            let dpi = dpi_for_window(hwnd);
+            let scale = scale_for_dpi(dpi);
+            let (chrome_w, chrome_h) = chrome_extents_for_hwnd(hwnd, st.style, st.ex_style, dpi);
+            let info = unsafe { &mut *(lp as *mut MINMAXINFO) };
+            if !st.resizable && st.standalone {
+                let (pw, ph) = st.configured_size;
+                let ow = (pw.min(i32::MAX as u32) as i32).saturating_add(chrome_w);
+                let oh = (ph.min(i32::MAX as u32) as i32).saturating_add(chrome_h);
+                info.ptMinTrackSize.x = ow;
+                info.ptMinTrackSize.y = oh;
+                info.ptMaxTrackSize.x = ow;
+                info.ptMaxTrackSize.y = oh;
+            } else {
+                let min_logical = st.resize_limits.min_size.or(st.min_logical);
+                if let Some((mw, mh)) = min_logical {
+                    let (w, h) = physical((mw, mh), scale);
+                    info.ptMinTrackSize.x = info
+                        .ptMinTrackSize
+                        .x
+                        .max((w as i32).saturating_add(chrome_w));
+                    info.ptMinTrackSize.y = info
+                        .ptMinTrackSize
+                        .y
+                        .max((h as i32).saturating_add(chrome_h));
+                }
+                if let Some((mw, mh)) = st.resize_limits.max_size {
+                    if mw > 0 && mw != u32::MAX {
+                        let w = (f64::from(mw) * scale).round() as i32;
+                        info.ptMaxTrackSize.x = w.saturating_add(chrome_w);
+                    }
+                    if mh > 0 && mh != u32::MAX {
+                        let h = (f64::from(mh) * scale).round() as i32;
+                        info.ptMaxTrackSize.y = h.saturating_add(chrome_h);
+                    }
+                }
             }
             0
+        }
+        0x0046 if lp != 0 => {
+            // WM_WINDOWPOSCHANGING: enforce standalone min/max bounds on programmatic resizes too.
+            let st = unsafe { &*ptr };
+            let wp_struct = unsafe { &mut *(lp as *mut WINDOWPOS) };
+            if st.standalone
+                && (wp_struct.flags & SWP_NOSIZE) == 0
+                && (st.resize_limits.min_size.is_some() || st.resize_limits.max_size.is_some())
+            {
+                let dpi = dpi_for_window(hwnd);
+                let scale = scale_for_dpi(dpi);
+                let (chrome_w, chrome_h) =
+                    chrome_extents_for_hwnd(hwnd, st.style, st.ex_style, dpi);
+                if let Some((mw, mh)) = st.resize_limits.min_size {
+                    let (w, h) = physical((mw, mh), scale);
+                    wp_struct.cx = wp_struct.cx.max((w as i32).saturating_add(chrome_w));
+                    wp_struct.cy = wp_struct.cy.max((h as i32).saturating_add(chrome_h));
+                }
+                if let Some((mw, mh)) = st.resize_limits.max_size {
+                    if mw > 0 && mw != u32::MAX {
+                        let w = (f64::from(mw) * scale).round() as i32;
+                        wp_struct.cx = wp_struct.cx.min(w.saturating_add(chrome_w));
+                    }
+                    if mh > 0 && mh != u32::MAX {
+                        let h = (f64::from(mh) * scale).round() as i32;
+                        wp_struct.cy = wp_struct.cy.min(h.saturating_add(chrome_h));
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        0x0214 if lp != 0 => {
+            // WM_SIZING: keep client area on aspect ratio during interactive edge drags.
+            let st = unsafe { &*ptr };
+            if let Some((aw, ah)) = st.resize_limits.aspect_ratio
+                && aw > 0
+                && ah > 0
+            {
+                let dpi = dpi_for_window(hwnd);
+                let (chrome_w, chrome_h) =
+                    chrome_extents_for_hwnd(hwnd, st.style, st.ex_style, dpi);
+                let r = unsafe { &mut *(lp as *mut RECT) };
+                let cw = (r.right - r.left - chrome_w).max(1) as f64;
+                let ch = (r.bottom - r.top - chrome_h).max(1) as f64;
+                let ratio = f64::from(aw) / f64::from(ah);
+                match wp as u32 {
+                    // WMSZ_TOP (3) | WMSZ_BOTTOM (6) -> drive width from height
+                    3 | 6 => {
+                        let new_w = (ch * ratio).round().max(1.0) as i32 + chrome_w;
+                        r.right = r.left + new_w;
+                    }
+                    // WMSZ_TOPLEFT (4) | WMSZ_TOPRIGHT (5) -> adjust top from width
+                    4 | 5 => {
+                        let new_h = (cw / ratio).round().max(1.0) as i32 + chrome_h;
+                        r.top = r.bottom - new_h;
+                    }
+                    // Left/Right/BottomLeft/BottomRight -> adjust bottom from width
+                    _ => {
+                        let new_h = (cw / ratio).round().max(1.0) as i32 + chrome_h;
+                        r.bottom = r.top + new_h;
+                    }
+                }
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         0x0082 => unsafe {
             (*ptr).alive = false;
@@ -2006,11 +2188,15 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let st = unsafe { &mut *ptr };
             st.last_input_time = unsafe { GetMessageTime() as u32 };
             let vk = wp as u32;
+            let code = crate::keys::physical_key_from_win32_lparam(lp);
+            let repeat = win32_lparam_is_repeat(true, lp);
             if is_win_modifier_vk(vk) {
                 st.events.push(NativeEvent::KeyDown {
                     key: NativeKey::Unknown(vk),
+                    code,
                     text: String::new(),
                     mods: win_mods(),
+                    repeat,
                 });
                 return if msg == 0x0104 {
                     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -2024,8 +2210,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             st.last_keydown_vk = Some(vk);
             st.events.push(NativeEvent::KeyDown {
                 key: win_vk(vk),
+                code,
                 text: String::new(),
                 mods: win_mods(),
+                repeat,
             });
             if msg == 0x0104 {
                 unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -2070,9 +2258,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let st = unsafe { &mut *ptr };
             st.last_input_time = unsafe { GetMessageTime() as u32 };
             let vk = wp as u32;
+            let code = crate::keys::physical_key_from_win32_lparam(lp);
             if is_win_modifier_vk(vk) {
                 st.events.push(NativeEvent::KeyUp {
                     key: NativeKey::Unknown(vk),
+                    code,
                     mods: win_mods(),
                 });
                 return if msg == 0x0105 {
@@ -2089,6 +2279,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             }
             st.events.push(NativeEvent::KeyUp {
                 key: win_vk(vk),
+                code,
                 mods: win_mods(),
             });
             if msg == 0x0105 {
@@ -2270,10 +2461,24 @@ impl Win32Window {
         register_window_class(inst, &cls)?;
         let ttl: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
         let is_dock = parent == 0 && options.dock.is_some();
+        let is_standalone =
+            parent == 0 && !is_dock && options.kind == super::TopLevelKind::Standalone;
+        if is_standalone {
+            set_process_dpi_awareness_once();
+        }
         let (style, ex_style) = if is_dock {
             (WS_POPUP | WS_CLIPCHILDREN, WS_EX_TOOLWINDOW | WS_EX_TOPMOST)
         } else if parent != 0 {
             win32_embedded_window_styles()
+        } else if is_standalone {
+            let mut s = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+            if options.resizable {
+                s |= WS_THICKFRAME;
+                if options.maximizable {
+                    s |= WS_MAXIMIZEBOX;
+                }
+            }
+            (s, 0)
         } else {
             (0x00CF_0000, 0)
         };
@@ -2325,6 +2530,20 @@ impl Win32Window {
                 });
             }
             let _ = apply_appbar(hwnd, window.state);
+        } else if is_standalone {
+            unsafe {
+                (*window.state).standalone = true;
+                (*window.state).resizable = options.resizable;
+                (*window.state).resize_limits = options.limits;
+            }
+            let scale = window.scale_factor().clamp(0.25, 8.0);
+            let pw = (f64::from(w) * scale).round().max(1.0) as u32;
+            let ph = (f64::from(h) * scale).round().max(1.0) as u32;
+            unsafe {
+                (*window.state).configured_size = (pw, ph);
+            }
+            window.resize(pw, ph);
+            apply_exe_icon(hwnd);
         } else if parent == 0 {
             window.resize(w, h);
         }
@@ -2400,8 +2619,11 @@ impl Win32Window {
             alive: true,
             style,
             ex_style,
+            standalone: false,
+            resizable: true,
             configured_size: initial,
             min_logical,
+            resize_limits: super::WindowResizeLimits::default(),
             parent,
             keys: if win32_is_embedded_child(parent, style) {
                 crate::keys::KeyGate::new_hosted()
@@ -2828,13 +3050,14 @@ impl Win32Window {
         // With an embedded window on this thread the host's own loop dispatches every message here,
         // popups included. Dispatching from inside a frame would run the modal move/size loop there
         // and block the host until the button is released.
-        let (alive, is_top_level) = unsafe {
+        let (alive, is_top_level, standalone) = unsafe {
             let st = &*self.state;
-            (st.alive, (st.style & WS_CHILD) == 0)
+            (st.alive, (st.style & WS_CHILD) == 0, st.standalone)
         };
-        if is_top_level && alive && EMBEDDED_WINDOWS.get() == 0 {
+        if is_top_level && alive && (standalone || EMBEDDED_WINDOWS.get() == 0) {
+            let filter_hwnd = if standalone { null_mut() } else { self.hwnd };
             let mut m = MSG::default();
-            while unsafe { PeekMessageW(&mut m, self.hwnd, 0, 0, 1) } != 0 {
+            while unsafe { PeekMessageW(&mut m, filter_hwnd, 0, 0, 1) } != 0 {
                 unsafe {
                     TranslateMessage(&m);
                     DispatchMessageW(&m);
@@ -2935,12 +3158,37 @@ impl Win32Window {
             )
         });
     }
+    pub(super) fn set_resize_limits(&mut self, limits: super::WindowResizeLimits) {
+        let state = unsafe { &mut *self.state };
+        state.resize_limits = limits;
+        state.min_logical = limits.min_size;
+    }
+
+    pub(super) fn content_logical_size(&self) -> (u32, u32) {
+        let st = unsafe { &*self.state };
+        let (pw, ph) = client_size(self.hwnd, st.configured_size);
+        let s = st.scale.clamp(0.25, 8.0);
+        (
+            (f64::from(pw.max(1)) / s).round().max(1.0) as u32,
+            (f64::from(ph.max(1)) / s).round().max(1.0) as u32,
+        )
+    }
+
     pub(super) fn resize(&mut self, w: u32, h: u32) {
-        let state = unsafe { &*self.state };
+        let state = unsafe { &mut *self.state };
         if !state.alive {
             return;
         }
-        let bounds = outer_bounds(state.style, state.ex_style, dpi_for_window(self.hwnd), w, h);
+        state.configured_size = (w.max(1), h.max(1));
+        let has_menu = !unsafe { GetMenu(self.hwnd) }.is_null();
+        let bounds = outer_bounds_with_menu(
+            state.style,
+            state.ex_style,
+            has_menu,
+            dpi_for_window(self.hwnd),
+            w,
+            h,
+        );
         unsafe {
             SetWindowPos(
                 self.hwnd,

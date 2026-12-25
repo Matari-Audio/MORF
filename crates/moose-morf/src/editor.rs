@@ -2203,7 +2203,9 @@ impl<V: View> MorfEditor<V> {
                 self.input
                     .wheel(Vec2::new(dx * 40.0, -dy * 40.0), map_mods(mods)),
             ),
-            NativeEvent::KeyDown { key, text, mods } => {
+            NativeEvent::KeyDown {
+                key, text, mods, ..
+            } => {
                 self.record_intent();
                 let m = map_mods(mods);
                 let paste_clip = if (m.ctrl || m.meta) && matches!(key, NativeKey::Char('v' | 'V'))
@@ -2226,7 +2228,7 @@ impl<V: View> MorfEditor<V> {
                         .push_input(self.input.key(mapped_key, text, m, paste_clip));
                 }
             }
-            NativeEvent::KeyUp { key, mods } => {
+            NativeEvent::KeyUp { key, mods, .. } => {
                 let (m, mapped) = (map_mods(mods), map_key(key));
                 if let Some(k) = mapped
                     && !self.driver.claims_key(&k, m)
@@ -2300,7 +2302,11 @@ impl<V: View> MorfEditor<V> {
             }
             NativeEvent::FocusControl(id) => {
                 let ui = self.driver.ui_mut();
-                let target = ui.access_nodes().iter().map(|n| n.id).find(|&n| access_id(n) == id);
+                let target = ui
+                    .access_nodes()
+                    .iter()
+                    .map(|n| n.id)
+                    .find(|&n| access_id(n) == id);
                 if let Some(target) = target {
                     ui.focus(target);
                     self.driver.mark_dirty();
@@ -4307,9 +4313,9 @@ fn union_compute_target_damage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use morf::raw::Focus as _;
     use crate::testing::probe;
     use morf::prelude::{block, col, row, spacer, text};
+    use morf::raw::Focus as _;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum TestParam {
@@ -4390,17 +4396,11 @@ mod tests {
     impl View for NamedView {
         fn build(&mut self, ui: &mut Ui) -> morf::El {
             self.clicks += u32::from(ui.clicked("play"));
-            let named = |id: &str, role: &str| {
-                block(60.0, 30.0)
-                    .id(id)
-                    .control(morf::A11y::new(id, role))
-            };
-            row([
-                named("play", "button"),
-                named("stop", "button").disabled(),
-            ])
-            .id("transport")
-            .a11y(morf::A11y::new("Transport", "group"))
+            let named =
+                |id: &str, role: &str| block(60.0, 30.0).id(id).control(morf::A11y::new(id, role));
+            row([named("play", "button"), named("stop", "button").disabled()])
+                .id("transport")
+                .a11y(morf::A11y::new("Transport", "group"))
         }
     }
 
@@ -4419,7 +4419,8 @@ mod tests {
         assert!(nodes[stop].disabled && !nodes[play].disabled);
         let (id, r) = (access_id(nodes[play].id), nodes[play].rect);
 
-        ed.handle_event(NativeEvent::FocusControl(id)).expect("focus");
+        ed.handle_event(NativeEvent::FocusControl(id))
+            .expect("focus");
         ed.tick(1.0 / 60.0).expect("tick");
         assert!(ed.driver.ui().focused("play"));
 
@@ -4466,8 +4467,10 @@ mod tests {
     fn key_down<V: View>(ed: &mut MorfEditor<V>, key: NativeKey, text: &str, mods: NativeMods) {
         ed.handle_event(NativeEvent::KeyDown {
             key,
+            code: None,
             text: text.into(),
             mods,
+            repeat: false,
         })
         .expect("key");
     }
@@ -4522,8 +4525,12 @@ mod tests {
                 NativeKey::Char(ch)
             };
             key_down(&mut ed, key, &ch.to_string(), no_mods);
-            ed.handle_event(NativeEvent::KeyUp { key, mods: no_mods })
-                .expect("key up");
+            ed.handle_event(NativeEvent::KeyUp {
+                key,
+                code: None,
+                mods: no_mods,
+            })
+            .expect("key up");
         }
         assert!(ed.tick(1.0 / 60.0).expect("type tick") && ed.driver().view().value == "Hi ");
         ed.window_mut().clipboard_set("MORF");

@@ -278,7 +278,15 @@ struct XSizeHints {
     min_h: c_int,
     max_w: c_int,
     max_h: c_int,
-    pad2: [c_int; 9],
+    width_inc: c_int,
+    height_inc: c_int,
+    min_aspect_x: c_int,
+    min_aspect_y: c_int,
+    max_aspect_x: c_int,
+    max_aspect_y: c_int,
+    base_width: c_int,
+    base_height: c_int,
+    win_gravity: c_int,
 }
 #[repr(C)]
 struct XPoint {
@@ -1622,6 +1630,10 @@ pub(super) struct X11Window {
     dock_options: Option<crate::shell::DockOptions>,
     dock_reserved: bool,
     granted_backdrop: crate::Backdrop,
+    standalone: bool,
+    resizable: bool,
+    maximizable: bool,
+    resize_limits: super::WindowResizeLimits,
     dock_monitor_rect: (i32, i32, u32, u32),
     dock_root_size: (u32, u32),
     pending_dock_resize: Option<(u32, u32)>,
@@ -1773,6 +1785,9 @@ impl X11Window {
         h: u32,
         options: &super::WindowOpenOptions,
     ) -> Result<Self, WindowError> {
+        let is_standalone = parent_xid == 0
+            && options.dock.is_none()
+            && options.kind == super::TopLevelKind::Standalone;
         let mut win = Self::open_inner(
             parent_xid,
             (0, 0),
@@ -1780,9 +1795,21 @@ impl X11Window {
             h,
             parent_xid == 0 && options.backdrop >= crate::Backdrop::Translucent,
             options.dock.as_ref(),
+            is_standalone,
         )?;
+        win.standalone = is_standalone;
+        win.resizable = options.resizable;
+        win.maximizable = options.maximizable;
+        win.resize_limits = options.limits;
         if parent_xid == 0 && options.backdrop != crate::Backdrop::Opaque {
             let _ = win.set_backdrop(options.backdrop);
+        }
+        if is_standalone {
+            win.set_background_black();
+            if options.resizable && !options.maximizable {
+                win.disable_maximize();
+            }
+            win.apply_standalone_size_hints();
         }
         Ok(win)
     }
@@ -1966,6 +1993,7 @@ impl X11Window {
         mut h: u32,
         argb32: bool,
         dock: Option<&crate::shell::DockOptions>,
+        logical_size: bool,
     ) -> Result<Self, WindowError> {
         let lib = unsafe { dlopen(c"libX11.so.6".as_ptr(), 1) };
         if lib.is_null() {
@@ -2291,6 +2319,10 @@ impl X11Window {
             rm_string.map_or(1.0, |f| parse_xft_dpi(unsafe { f(dpy) }))
         };
         let scale = os_dpi;
+        if parent == 0 && logical_size {
+            w = (f64::from(w) * scale).round().max(1.0) as u32;
+            h = (f64::from(h) * scale).round().max(1.0) as u32;
+        }
         let root_win = unsafe { default_root(dpy) };
         let refresh_hz = query_xrandr_refresh_hz(dpy, root_win);
         let intern =
@@ -2763,6 +2795,10 @@ impl X11Window {
             dock_options,
             dock_reserved,
             granted_backdrop: crate::Backdrop::Opaque,
+            standalone: false,
+            resizable: true,
+            maximizable: true,
+            resize_limits: super::WindowResizeLimits::default(),
             dock_monitor_rect,
             dock_root_size,
             pending_dock_resize: None,
@@ -3075,6 +3111,7 @@ impl X11Window {
             ph,
             granted >= crate::Backdrop::Translucent,
             None,
+            false,
         )?;
         child.set_scale(s);
         child.set_title(&req.title);
@@ -3130,6 +3167,210 @@ impl X11Window {
         }
         unsafe { (child.flush)(child.dpy) };
         Ok((child, granted))
+    }
+
+    pub(super) fn set_resize_limits(&mut self, limits: super::WindowResizeLimits) {
+        self.resize_limits = limits;
+        self.apply_standalone_size_hints();
+    }
+
+    pub(super) fn content_logical_size(&self) -> (u32, u32) {
+        let s = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale.clamp(0.25, 8.0)
+        } else {
+            1.0
+        };
+        (
+            (f64::from(self.cur_w.max(1)) / s).round().max(1.0) as u32,
+            (f64::from(self.cur_h.max(1)) / s).round().max(1.0) as u32,
+        )
+    }
+
+    fn set_background_black(&self) {
+        let set_bg = opt_sym!(
+            self.lib,
+            "XSetWindowBackground",
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int
+        );
+        if let Some(f) = set_bg {
+            // Opaque black on 32-bit ARGB (0xFF00_0000); on 24-bit TrueColor the high byte is ignored.
+            unsafe {
+                f(self.dpy, self.win, 0xFF00_0000 as c_ulong);
+                (self.flush)(self.dpy);
+            }
+        }
+    }
+
+    fn disable_maximize(&self) {
+        let Some(cp) = self.change_prop else {
+            return;
+        };
+        let motif = self.intern(b"_MOTIF_WM_HINTS\0");
+        if motif == 0 {
+            return;
+        }
+        // MWM_HINTS_FUNCTIONS (1 << 0): resize | move | minimize | close (omit maximize).
+        const MWM_HINTS_FUNCTIONS: c_ulong = 1 << 0;
+        const FUNCS: c_ulong = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5);
+        let hints: [c_ulong; 5] = [MWM_HINTS_FUNCTIONS, 0, FUNCS, 0, 0];
+        unsafe {
+            cp(
+                self.dpy,
+                self.win,
+                motif,
+                motif,
+                32,
+                0,
+                hints.as_ptr().cast(),
+                5,
+            );
+            (self.flush)(self.dpy);
+        }
+    }
+
+    fn apply_standalone_size_hints(&self) {
+        let Some(snh) = self.set_wm_normal_hints else {
+            return;
+        };
+        let mut hints: XSizeHints = unsafe { std::mem::zeroed() };
+        if !self.resizable {
+            let w = self.cur_w.max(1).min(i32::MAX as u32) as c_int;
+            let h = self.cur_h.max(1).min(i32::MAX as u32) as c_int;
+            hints.flags = (1 << 4) | (1 << 5); // PMinSize | PMaxSize
+            hints.min_w = w;
+            hints.min_h = h;
+            hints.max_w = w;
+            hints.max_h = h;
+        } else {
+            let scale = if self.scale.is_finite() && self.scale > 0.0 {
+                self.scale.clamp(0.25, 8.0)
+            } else {
+                1.0
+            };
+            let to_phys = |v: u32| -> c_int {
+                if v == 0 || v == u32::MAX {
+                    0
+                } else {
+                    ((f64::from(v) * scale).round() as u32)
+                        .max(1)
+                        .min(i32::MAX as u32) as c_int
+                }
+            };
+            let mut flags: c_long = 0;
+            if let Some((min_w, min_h)) = self.resize_limits.min_size {
+                let (pw, ph) = (to_phys(min_w), to_phys(min_h));
+                if pw > 0 || ph > 0 {
+                    flags |= 1 << 4; // PMinSize
+                    hints.min_w = pw;
+                    hints.min_h = ph;
+                }
+            }
+            if let Some((max_w, max_h)) = self.resize_limits.max_size {
+                let (pw, ph) = (to_phys(max_w), to_phys(max_h));
+                if pw > 0 || ph > 0 {
+                    flags |= 1 << 5; // PMaxSize
+                    hints.max_w = if pw > 0 { pw } else { i32::MAX };
+                    hints.max_h = if ph > 0 { ph } else { i32::MAX };
+                }
+            }
+            if let Some((inc_w, inc_h)) = self.resize_limits.size_increment {
+                let (iw, ih) = (to_phys(inc_w), to_phys(inc_h));
+                if iw > 0 || ih > 0 {
+                    flags |= (1 << 6) | (1 << 8); // PResizeInc | PBaseSize
+                    hints.width_inc = iw.max(1);
+                    hints.height_inc = ih.max(1);
+                    hints.base_width = hints.min_w;
+                    hints.base_height = hints.min_h;
+                }
+            }
+            if let Some((aw, ah)) = self.resize_limits.aspect_ratio
+                && aw > 0
+                && ah > 0
+            {
+                let (ax, ay) = (
+                    aw.min(i32::MAX as u32) as c_int,
+                    ah.min(i32::MAX as u32) as c_int,
+                );
+                flags |= 1 << 7; // PAspect
+                hints.min_aspect_x = ax;
+                hints.min_aspect_y = ay;
+                hints.max_aspect_x = ax;
+                hints.max_aspect_y = ay;
+            }
+            hints.flags = flags;
+        }
+        unsafe {
+            snh(self.dpy, self.win, &mut hints);
+            if let Some(xsync) = self.sync {
+                xsync(self.dpy, 0);
+            } else {
+                (self.flush)(self.dpy);
+            }
+        }
+    }
+
+    pub(super) fn center_child(&self) {
+        let query_tree = opt_sym!(
+            self.lib,
+            "XQueryTree",
+            unsafe extern "C" fn(
+                Ptr,
+                c_ulong,
+                *mut c_ulong,
+                *mut c_ulong,
+                *mut *mut c_ulong,
+                *mut c_uint,
+            ) -> c_int
+        );
+        let move_win = opt_sym!(
+            self.lib,
+            "XMoveWindow",
+            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int) -> c_int
+        );
+        let (Some(qt), Some(mw), Some(ga), Some(xf)) =
+            (query_tree, move_win, self.get_attrs, self.xfree)
+        else {
+            return;
+        };
+        unsafe {
+            let mut root: c_ulong = 0;
+            let mut parent: c_ulong = 0;
+            let mut children: *mut c_ulong = null_mut();
+            let mut count: c_uint = 0;
+            if qt(
+                self.dpy,
+                self.win,
+                &mut root,
+                &mut parent,
+                &mut children,
+                &mut count,
+            ) == 0
+            {
+                return;
+            }
+            let child = if count > 0 && !children.is_null() {
+                *children
+            } else {
+                0
+            };
+            if !children.is_null() {
+                xf(children.cast());
+            }
+            if child == 0 {
+                return;
+            }
+            let mut outer_a: XWindowAttributes = std::mem::zeroed();
+            let mut child_a: XWindowAttributes = std::mem::zeroed();
+            if ga(self.dpy, self.win, &mut outer_a) == 0 || ga(self.dpy, child, &mut child_a) == 0 {
+                return;
+            }
+            let x = (outer_a.width - child_a.width).max(0) / 2;
+            let y = (outer_a.height - child_a.height).max(0) / 2;
+            if child_a.x != x || child_a.y != y {
+                mw(self.dpy, child, x, y);
+                (self.flush)(self.dpy);
+            }
+        }
     }
 
     pub(super) fn set_min_size(&mut self, min: Option<(u32, u32)>) {
@@ -4514,6 +4755,9 @@ impl X11Window {
                     )
                 {
                     self.queued.push(NativeEvent::ScaleChanged(changed));
+                    if self.standalone {
+                        self.apply_standalone_size_hints();
+                    }
                 }
                 continue;
             }
@@ -4567,6 +4811,8 @@ impl X11Window {
                         continue;
                     }
                     let key = x11_keysym(ks, &text);
+                    let code =
+                        crate::keys::physical_key_from_evdev(key_ev.keycode.saturating_sub(8));
                     if !self.keys.admit_key(key, &text, mods, is_press, is_repeat) {
                         self.forward_raw_key(&ev);
                         self.queued.push(NativeEvent::KeyPassed {
@@ -4576,9 +4822,15 @@ impl X11Window {
                             xkb: None,
                         });
                     } else if is_press {
-                        self.queued.push(NativeEvent::KeyDown { key, text, mods });
+                        self.queued.push(NativeEvent::KeyDown {
+                            key,
+                            code,
+                            text,
+                            mods,
+                            repeat: is_repeat,
+                        });
                     } else {
-                        self.queued.push(NativeEvent::KeyUp { key, mods });
+                        self.queued.push(NativeEvent::KeyUp { key, code, mods });
                     }
                 }
                 4 => {

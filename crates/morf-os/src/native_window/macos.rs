@@ -12,16 +12,16 @@ use objc2::runtime::{
 };
 use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, Message, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSCursor,
-    NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSDragOperation, NSDraggingInfo,
-    NSEvent, NSEventModifierFlags, NSEventType, NSPanel, NSPasteboard, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType,
+    NSColor, NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSDragOperation,
+    NSDraggingInfo, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSPanel, NSPasteboard,
+    NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
+    NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSNumber, NSPoint, NSRange,
-    NSRangePointer, NSRect, NSSize, NSString, NSURL,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDate, NSDefaultRunLoopMode, NSNotFound,
+    NSNumber, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSURL,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -1561,8 +1561,10 @@ extern "C-unwind" fn perform_key_equivalent_imp(
                 view,
                 NativeEvent::KeyDown {
                     key,
+                    code: crate::keys::physical_key_from_macos_keycode(code),
                     text: typed,
                     mods,
+                    repeat: is_repeat,
                 },
             );
             return Bool::YES;
@@ -1579,7 +1581,13 @@ fn admit_key(
     view: &NSView,
     ev: &NSEvent,
     pressed: bool,
-) -> Option<(NativeKey, String, NativeMods)> {
+) -> Option<(
+    NativeKey,
+    Option<crate::PhysicalKey>,
+    String,
+    NativeMods,
+    bool,
+)> {
     let code = ev.keyCode();
     let unmodified = ns_event_chars_ignoring_mods(ev);
     let text = ns_event_chars(ev);
@@ -1592,7 +1600,13 @@ fn admit_key(
     .unwrap_or(true)
     {
         record_event_time(view, ev);
-        return Some((key, text, mods));
+        return Some((
+            key,
+            crate::keys::physical_key_from_macos_keycode(code),
+            text,
+            mods,
+            is_repeat,
+        ));
     }
     push_view_event(
         view,
@@ -1618,7 +1632,7 @@ extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return;
     };
-    let Some((key, text, mods)) = admit_key(view, ev, true) else {
+    let Some((key, code, text, mods, repeat)) = admit_key(view, ev, true) else {
         return;
     };
     let route_to_ime = with_view(view, |q| {
@@ -1635,7 +1649,16 @@ extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
             return;
         }
     }
-    push_view_event(view, NativeEvent::KeyDown { key, text, mods });
+    push_view_event(
+        view,
+        NativeEvent::KeyDown {
+            key,
+            code,
+            text,
+            mods,
+            repeat,
+        },
+    );
 }
 
 extern "C-unwind" fn key_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
@@ -1643,8 +1666,8 @@ extern "C-unwind" fn key_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEve
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return;
     };
-    if let Some((key, _, mods)) = admit_key(view, ev, false) {
-        push_view_event(view, NativeEvent::KeyUp { key, mods });
+    if let Some((key, code, _, mods, _)) = admit_key(view, ev, false) {
+        push_view_event(view, NativeEvent::KeyUp { key, code, mods });
     }
 }
 
@@ -2383,6 +2406,9 @@ pub(super) struct AppKitWindow {
     dock_reserved: bool,
     granted_backdrop: crate::Backdrop,
     effect_view: Option<Retained<NSVisualEffectView>>,
+    standalone: bool,
+    resizable: bool,
+    launched_app: bool,
     destroyed: bool,
 }
 
@@ -2470,12 +2496,86 @@ impl AppKitWindow {
                     dock_reserved: false,
                     granted_backdrop: crate::Backdrop::Opaque,
                     effect_view: None,
+                    standalone: false,
+                    resizable: true,
+                    launched_app: false,
                     destroyed: false,
                 };
                 let _ = docked.set_backdrop(options.backdrop);
                 docked.set_title(title);
                 docked.set_visible(true);
                 return Ok(docked);
+            }
+            if parent == 0 && options.kind == super::TopLevelKind::Standalone {
+                let app = NSApplication::sharedApplication(mtm);
+                let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+                let view_cls =
+                    ensure_view_class().ok_or(WindowError::LibraryUnavailable("AppKit"))?;
+                let scr = NSScreen::mainScreen(mtm);
+                let scale = scr
+                    .as_deref()
+                    .map_or(1.0, |s| s.backingScaleFactor().clamp(0.25, 8.0));
+                let lw = f64::from(w.max(1));
+                let lh = f64::from(h.max(1));
+                let (fx, fy) = scr.as_deref().map_or((100.0, 100.0), |s| {
+                    let vf = s.visibleFrame();
+                    (
+                        vf.origin.x + ((vf.size.width - lw) * 0.5).max(0.0),
+                        vf.origin.y + ((vf.size.height - lh) * 0.5).max(0.0),
+                    )
+                });
+                let mut mask = NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::Miniaturizable;
+                if options.resizable {
+                    mask |= NSWindowStyleMask::Resizable;
+                }
+                let win_rect = NSRect::new(NSPoint::new(fx, fy), NSSize::new(lw, lh));
+                // SAFETY: `NSWindow::initWithContentRect_styleMask_backing_defer` is safe on main thread.
+                let win = unsafe {
+                    NSWindow::initWithContentRect_styleMask_backing_defer(
+                        NSWindow::alloc(mtm),
+                        win_rect,
+                        mask,
+                        NSBackingStoreType::Buffered,
+                        false,
+                    )
+                };
+                if !options.resizable || !options.maximizable {
+                    if let Some(zoom) = win.standardWindowButton(NSWindowButton::ZoomButton) {
+                        zoom.setEnabled(false);
+                    }
+                    win.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenNone);
+                }
+                let view_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(lw, lh));
+                let view = alloc_custom_view(view_cls, view_rect, mtm)
+                    .ok_or(WindowError::WindowCreateFailed)?;
+                let family = view_key(&view);
+                setup_view(&view, scale, family, false);
+                // SAFETY: `Retained<NSWindow>` owns the window lifetime; disable AppKit release-on-close.
+                unsafe { win.setReleasedWhenClosed(false) };
+                win.setDelegate(Some(view_as_window_delegate(&view)));
+                win.setContentView(Some(&view));
+                let mut standalone_win = Self {
+                    view,
+                    parent: None,
+                    panel: Some(win),
+                    family,
+                    wake: Arc::new(MacWake::current()),
+                    dock_options: None,
+                    dock_reserved: false,
+                    granted_backdrop: crate::Backdrop::Opaque,
+                    effect_view: None,
+                    standalone: true,
+                    resizable: options.resizable,
+                    launched_app: false,
+                    destroyed: false,
+                };
+                let _ = standalone_win.set_backdrop(options.backdrop);
+                standalone_win.set_title(title);
+                standalone_win.set_resize_limits(options.limits);
+                let _ = standalone_win.focus();
+                return Ok(standalone_win);
             }
             if parent == 0 {
                 let view_cls =
@@ -2527,6 +2627,9 @@ impl AppKitWindow {
                     dock_reserved: false,
                     granted_backdrop: crate::Backdrop::Opaque,
                     effect_view: None,
+                    standalone: false,
+                    resizable: true,
+                    launched_app: false,
                     destroyed: false,
                 };
                 let _ = floating.set_backdrop(options.backdrop);
@@ -2558,6 +2661,9 @@ impl AppKitWindow {
                 dock_reserved: false,
                 granted_backdrop: crate::Backdrop::Opaque,
                 effect_view: None,
+                standalone: false,
+                resizable: true,
+                launched_app: false,
                 destroyed: false,
             })
         })
@@ -2903,6 +3009,9 @@ impl AppKitWindow {
                 dock_reserved: false,
                 granted_backdrop: crate::Backdrop::Opaque,
                 effect_view: None,
+                standalone: false,
+                resizable: true,
+                launched_app: false,
                 destroyed: false,
             };
             let granted = child.set_backdrop(granted);
@@ -2991,8 +3100,55 @@ impl AppKitWindow {
     }
 
     pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
-        if require_main_thread("wait_events_timeout").is_none() {
+        let Some(mtm) = require_main_thread("wait_events_timeout") else {
             return false;
+        };
+        if self.standalone {
+            return autoreleasepool(|_| {
+                let app = NSApplication::sharedApplication(mtm);
+                if !self.launched_app {
+                    self.launched_app = true;
+                    app.finishLaunching();
+                    #[allow(deprecated)]
+                    app.activateIgnoringOtherApps(true);
+                }
+                let has_queued = VIEWS.with_borrow(|views| {
+                    views
+                        .values()
+                        .any(|q| q.family == self.family && !q.events.is_empty())
+                });
+                let until = if has_queued {
+                    NSDate::distantPast()
+                } else if let Some(ms) = timeout_ms {
+                    NSDate::dateWithTimeIntervalSinceNow(f64::from(ms) / 1000.0)
+                } else {
+                    NSDate::distantFuture()
+                };
+                let mut got_event = has_queued;
+                // SAFETY: `NSDefaultRunLoopMode` is an immutable system Foundation constant.
+                let mode = unsafe { NSDefaultRunLoopMode };
+                if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&until),
+                    mode,
+                    true,
+                ) {
+                    app.sendEvent(&ev);
+                    got_event = true;
+                }
+                let past = NSDate::distantPast();
+                while let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&past),
+                    mode,
+                    true,
+                ) {
+                    app.sendEvent(&ev);
+                    got_event = true;
+                }
+                app.updateWindows();
+                got_event
+            });
         }
         if VIEWS.with_borrow(|views| {
             views
@@ -3132,6 +3288,98 @@ impl AppKitWindow {
             }
             res
         })
+    }
+
+    pub(super) fn set_resize_limits(&mut self, limits: super::WindowResizeLimits) {
+        if require_main_thread("set_resize_limits").is_none() {
+            return;
+        }
+        let Some(panel) = self.panel.as_deref() else {
+            return;
+        };
+        if !self.resizable {
+            let (lw, lh) = self.content_logical_size();
+            let sz = NSSize::new(f64::from(lw.max(1)), f64::from(lh.max(1)));
+            panel.setContentMinSize(sz);
+            panel.setContentMaxSize(sz);
+            return;
+        }
+        if let Some((min_w, min_h)) = limits.min_size {
+            panel.setContentMinSize(NSSize::new(
+                f64::from(min_w.max(1)),
+                f64::from(min_h.max(1)),
+            ));
+        } else {
+            panel.setContentMinSize(NSSize::new(1.0, 1.0));
+        }
+        if let Some((max_w, max_h)) = limits.max_size {
+            let mw = if max_w == 0 || max_w == u32::MAX {
+                f64::from(f32::MAX)
+            } else {
+                f64::from(max_w)
+            };
+            let mh = if max_h == 0 || max_h == u32::MAX {
+                f64::from(f32::MAX)
+            } else {
+                f64::from(max_h)
+            };
+            panel.setContentMaxSize(NSSize::new(mw, mh));
+        } else {
+            panel.setContentMaxSize(NSSize::new(f64::from(f32::MAX), f64::from(f32::MAX)));
+        }
+        if let Some((aw, ah)) = limits.aspect_ratio
+            && aw > 0
+            && ah > 0
+        {
+            panel.setContentAspectRatio(NSSize::new(f64::from(aw), f64::from(ah)));
+        }
+        if let Some((iw, ih)) = limits.size_increment
+            && (iw > 0 || ih > 0)
+        {
+            panel.setContentResizeIncrements(NSSize::new(
+                f64::from(iw.max(1)),
+                f64::from(ih.max(1)),
+            ));
+        }
+    }
+
+    pub(super) fn content_logical_size(&self) -> (u32, u32) {
+        if require_main_thread("content_logical_size").is_none() {
+            return (1, 1);
+        }
+        let sz = self.view.bounds().size;
+        (
+            sz.width.round().max(1.0) as u32,
+            sz.height.round().max(1.0) as u32,
+        )
+    }
+
+    pub(super) fn center_child(&mut self, child_logical_size: (u32, u32)) {
+        if require_main_thread("center_child").is_none() {
+            return;
+        }
+        let subviews = self.view.subviews();
+        let Some(child) = subviews.iter().next() else {
+            return;
+        };
+        let mask = NSAutoresizingMaskOptions::ViewMinXMargin
+            | NSAutoresizingMaskOptions::ViewMaxXMargin
+            | NSAutoresizingMaskOptions::ViewMinYMargin
+            | NSAutoresizingMaskOptions::ViewMaxYMargin;
+        child.setAutoresizingMask(mask);
+        let bounds = self.view.bounds();
+        let cw = f64::from(child_logical_size.0.max(1));
+        let ch = f64::from(child_logical_size.1.max(1));
+        let x = ((bounds.size.width - cw) * 0.5).max(0.0).floor();
+        let y = ((bounds.size.height - ch) * 0.5).max(0.0).floor();
+        let cur = child.frame();
+        if (cur.origin.x - x).abs() > 0.5
+            || (cur.origin.y - y).abs() > 0.5
+            || (cur.size.width - cw).abs() > 0.5
+            || (cur.size.height - ch).abs() > 0.5
+        {
+            child.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(cw, ch)));
+        }
     }
 
     pub(super) fn set_min_size(&mut self, min: Option<(u32, u32)>) {

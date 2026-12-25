@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod dock;
-pub use dock::WindowOpenOptions;
+pub use dock::{TopLevelKind, WindowOpenOptions, WindowResizeLimits};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod dnd_outbound;
@@ -17,7 +17,9 @@ mod macos;
 #[cfg(target_os = "macos")]
 mod macos_access;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{high_contrast as macos_high_contrast, reduced_motion as macos_reduced_motion};
+pub(crate) use macos::{
+    high_contrast as macos_high_contrast, reduced_motion as macos_reduced_motion,
+};
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
@@ -27,7 +29,10 @@ mod win32;
 #[cfg(target_os = "windows")]
 mod win32_access;
 #[cfg(target_os = "windows")]
-pub(crate) use win32::{high_contrast as win32_high_contrast, reduced_motion as win32_reduced_motion, under_wine as win32_under_wine};
+pub(crate) use win32::{
+    high_contrast as win32_high_contrast, reduced_motion as win32_reduced_motion,
+    under_wine as win32_under_wine,
+};
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -171,11 +176,14 @@ pub enum NativeEvent {
     Wheel(f32, f32, NativeMods),
     KeyDown {
         key: NativeKey,
+        code: Option<crate::PhysicalKey>,
         text: String,
         mods: NativeMods,
+        repeat: bool,
     },
     KeyUp {
         key: NativeKey,
+        code: Option<crate::PhysicalKey>,
         mods: NativeMods,
     },
     /// A key the editor's [`crate::KeyClaims`] do not keep; the window already gave it to the host.
@@ -802,8 +810,10 @@ pub(super) fn win32_apply_char_queue(
     };
     events.push(NativeEvent::KeyDown {
         key,
+        code: None,
         text: ch.to_string(),
         mods,
+        repeat: false,
     });
 }
 
@@ -2776,6 +2786,82 @@ impl NativeWindow {
         }
     }
 
+    /// Sets interactive resize constraints (min/max/increment/aspect ratio in logical points)
+    /// for a top-level window.
+    #[allow(unused_variables)]
+    pub fn set_resize_limits(&mut self, limits: WindowResizeLimits) {
+        self.min_size = limits
+            .min_size
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| {
+                let s = self.scale_factor().clamp(0.25, 8.0);
+                (
+                    (f64::from(w) * s).round().max(1.0) as u32,
+                    (f64::from(h) * s).round().max(1.0) as u32,
+                )
+            });
+        match &mut self.backend {
+            Backend::Headless(_) => {}
+            #[cfg(target_os = "linux")]
+            Backend::X11(window) => window.set_resize_limits(limits),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(window) => window.set_resize_limits(limits),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(window) => window.set_resize_limits(limits),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(window) => window.set_resize_limits(limits),
+        }
+    }
+
+    /// Resizes this window's client area to `(width, height)` in logical points,
+    /// converting to physical pixels using the current backing scale factor.
+    pub fn resize_logical(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let s = self.scale_factor().clamp(0.25, 8.0);
+        let pw = (f64::from(width) * s).round().max(1.0) as u32;
+        let ph = (f64::from(height) * s).round().max(1.0) as u32;
+        self.resize(pw, ph);
+    }
+
+    /// Returns the window's current client area size in logical points.
+    #[must_use]
+    pub fn content_logical_size(&self) -> (u32, u32) {
+        let s = self.scale_factor().clamp(0.25, 8.0);
+        match &self.backend {
+            Backend::Headless(_) => (
+                (f64::from(self.width) / s).round().max(1.0) as u32,
+                (f64::from(self.height) / s).round().max(1.0) as u32,
+            ),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.content_logical_size(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.content_logical_size(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.content_logical_size(),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.content_logical_size(),
+        }
+    }
+
+    /// Centers an embedded child window/subview inside this top-level outer window when
+    /// the outer frame is larger than the child's logical size (e.g. maximized past bounds).
+    #[allow(unused_variables)]
+    pub fn center_child(&mut self, child_logical_size: (u32, u32)) {
+        match &mut self.backend {
+            Backend::Headless(_) => {}
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.center_child(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(_) => {}
+            #[cfg(target_os = "windows")]
+            Backend::Win32(_) => {}
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.center_child(child_logical_size),
+        }
+    }
+
     pub const fn min_size(&self) -> Option<(u32, u32)> {
         self.min_size
     }
@@ -3156,8 +3242,10 @@ mod tests {
         // Normal batch: WM_KEYDOWN(VK_SPACE) + WM_CHAR(' ') merges into one Space event.
         let mut events = vec![NativeEvent::KeyDown {
             key: NativeKey::Space,
+            code: None,
             text: String::new(),
             mods,
+            repeat: false,
         }];
         let mut last_vk = Some(0x20);
         win32_apply_char(&mut events, &mut last_vk, ' ', mods);
@@ -3165,8 +3253,10 @@ mod tests {
             events,
             vec![NativeEvent::KeyDown {
                 key: NativeKey::Space,
+                code: None,
                 text: " ".to_owned(),
-                mods
+                mods,
+                repeat: false,
             }]
         );
         assert_eq!(last_vk, None);
@@ -3188,8 +3278,10 @@ mod tests {
             events,
             vec![NativeEvent::KeyDown {
                 key: NativeKey::Space,
+                code: None,
                 text: " ".to_owned(),
-                mods
+                mods,
+                repeat: false,
             }]
         );
     }
@@ -3228,6 +3320,7 @@ mod tests {
                 None,
             )),
             backdrop: crate::Backdrop::Frosted,
+            ..WindowOpenOptions::default()
         };
         let mut win =
             NativeWindow::open_with_options(ParentWindow::Headless, 400, 300, "MORF — Dock", opts)
@@ -3352,8 +3445,10 @@ mod tests {
         q.push(NativeEvent::FocusChanged(true));
         q.push(NativeEvent::KeyDown {
             key: NativeKey::Char('a'),
+            code: None,
             text: "a".into(),
             mods: m0,
+            repeat: false,
         });
         q.push_ime(NativeImeEvent::Preedit("ni".into()));
         q.push_ime(NativeImeEvent::Commit("日".into()));
@@ -3377,8 +3472,10 @@ mod tests {
                 NativeEvent::FocusChanged(true),
                 NativeEvent::KeyDown {
                     key: NativeKey::Char('a'),
+                    code: None,
                     text: "a".into(),
                     mods: m0,
+                    repeat: false,
                 },
                 NativeEvent::Ime(NativeImeEvent::Preedit("ni".into())),
                 NativeEvent::Ime(NativeImeEvent::Commit("日".into())),

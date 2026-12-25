@@ -11,8 +11,8 @@ pub mod keys;
 pub mod native_window;
 mod prefs;
 pub use access::AccessNode;
+pub use keys::{FieldClaim, KeyClaims, PhysicalKey};
 pub use prefs::{prefers_high_contrast, prefers_reduced_motion, under_wine};
-pub use keys::{FieldClaim, KeyClaims};
 
 /// Desktop edge-docking configuration types shared across all OS window backends.
 pub mod shell {
@@ -65,9 +65,9 @@ pub use floating::{
 pub use native_window::{
     EmbeddedWakeOutcome, MainThreadError, MainThreadPump, MainThreadStep, MainThreadWaker,
     NamedMutexGuard, NativeEvent, NativeImeEvent, NativeInputEvent, NativeInputQueue, NativeKey,
-    NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle, WaitWake, WakeHandle, WindowError,
-    WindowOpenOptions, acquire_named_mutex, dispatch_on_main_thread, dock_outputs,
-    is_macos_main_thread, run_on_main_thread,
+    NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle, TopLevelKind, WaitWake, WakeHandle,
+    WindowError, WindowOpenOptions, WindowResizeLimits, acquire_named_mutex,
+    dispatch_on_main_thread, dock_outputs, is_macos_main_thread, run_on_main_thread,
 };
 #[cfg(target_os = "linux")]
 pub use native_window::{EventFdMux, probe_linux_display_libs};
