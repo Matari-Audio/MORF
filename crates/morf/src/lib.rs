@@ -30,9 +30,9 @@ pub mod ux;
 pub mod viewport;
 
 pub use dsl::{
-    A11y, A11yRole, BorderRamp, El, Fit, Font, GridTrack, Id, Image, ImageFilter, ImageFormat, ImageStyle,
-    IntoOutline, MemoToken, Outline, ScrollAxis, TextAlign, TextStr, ValueToneMap, draw_font,
-    geometry_lane, plane_context, text_fmt, text_str,
+    A11y, A11yRole, BorderRamp, El, Fit, Font, GridTrack, Id, Image, ImageFilter, ImageFormat,
+    ImageStyle, IntoOutline, MemoToken, Outline, ScrollAxis, TextAlign, TextStr, ValueToneMap,
+    draw_font, geometry_lane, plane_context, text_fmt, text_str,
 };
 pub use effect::{
     BlendMode, ColorMatrix, Effect, EffectChain, EffectFn, EffectOp, EffectShaderDesc, ShaderEffect,
@@ -49,9 +49,10 @@ pub use renderer::{
     GroupSpan, KeyedSpan, PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer, fallback_glyph_bits,
 };
 pub use runtime::{
-    AccessNode, Axis, Button, Buttons, Clipboard, DEFAULT_DOUBLE_CLICK_MAX_PX, DEFAULT_DOUBLE_CLICK_MAX_SECS,
-    DRAG_THRESHOLD, Edit, FileDrag, Frame, FrameStages, Ime, Input, InputState, Key, KeyPress,
-    Mods, MotionPolicy, OutboundDragEvent, OutboundDragOutcome, PointerInput, TipPolicy, Ui, Vec2,
+    AccessNode, Axis, Button, Buttons, Clipboard, DEFAULT_DOUBLE_CLICK_MAX_PX,
+    DEFAULT_DOUBLE_CLICK_MAX_SECS, DRAG_THRESHOLD, Edit, FileDrag, Frame, FrameStages, Ime, Input,
+    InputState, Key, KeyPress, Mods, MotionPolicy, OutboundDragEvent, OutboundDragOutcome,
+    PointerInput, TipPolicy, Ui, Vec2,
 };
 pub use shader::{
     ParamField, ShaderCpuOverride, ShaderData, ShaderDesc, ShaderFill, ShaderInput, ShaderParams,
@@ -65,12 +66,12 @@ pub use viewport::{HostBounds, ResolvedViewport, ViewportState};
 /// Drawing by hand, vector paths and renderer internals live in [`raw`].
 pub mod prelude {
     pub use crate::dsl::{
-        A11y, A11yRole, Align, BorderRamp, Color, Corners, Cursor, El, ElKind, Fill, Fit, Font, GridTrack,
-        Id, Image, ImageFilter, ImageStyle, IntoEl, IntoOutline, IntoPin, Justify, L, Len, M,
-        Outline, Padding, Pin, PinAlign, PinEdge, PxVal, Radius, Role, S, ScrollAxis, SpacingToken,
-        Style, TextAlign, TextStr, XL, XS, Xl, Xs, bar, block, body, caption, clamp_len, col, cq,
-        divider_hairline, fits, grid, icon, icon_glyph, image, pct, row, spacer, stack, text,
-        text_fmt, text_str, title,
+        A11y, A11yRole, Align, BorderRamp, Color, Corners, Cursor, El, ElKind, Fill, Fit, Font,
+        GridTrack, Id, Image, ImageFilter, ImageStyle, IntoEl, IntoOutline, IntoPin, Justify, L,
+        Len, M, Outline, Padding, Pin, PinAlign, PinAnchor, PinEdge, PxVal, Radius, Role, S,
+        ScrollAxis, SpacingToken, Style, TextAlign, TextStr, XL, XS, Xl, Xs, bar, block, body,
+        caption, clamp_len, col, cq, divider_hairline, fits, grid, icon, icon_glyph, image, pct,
+        row, spacer, stack, text, text_fmt, text_str, title,
     };
     pub use crate::effect::{BlendMode, ColorMatrix, Effect, EffectChain, ShaderEffect};
     pub use crate::grip::{
@@ -101,8 +102,8 @@ pub mod prelude {
 /// Component crates import this. An editor that needs it is missing a component.
 pub mod raw {
     pub use crate::dsl::{
-        CanvasContent, CanvasKey, Focus, MemoToken, canvas, canvas_keyed, canvas_sized, canvas_unit,
-        geometry_lane, icon_morph, icon_svg,
+        CanvasContent, CanvasKey, Focus, MemoToken, canvas, canvas_keyed, canvas_sized,
+        canvas_unit, geometry_lane, icon_morph, icon_svg,
     };
     pub use crate::geometry_lane::{LaneDrawFn, LaneId, LaneValue};
     pub use crate::renderer::{PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer};

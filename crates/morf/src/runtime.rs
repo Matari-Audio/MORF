@@ -11,8 +11,9 @@ use morf_geometry::vector::{Draw, Paint};
 use morf_theme::{AccentScope, Color, ColorTokens, Look, Plane, PlaneContext, PlaneRole, Theme};
 
 use crate::dsl::{
-    A11y, A11yRole, CanvasContent, CanvasKey, Cursor, El, ElKind, FastMap, Fill, Font, Id, IntoEl, Len, Radius,
-    Role, SpacingToken, TextAlign, block, body, col, f32_bits, measure_text_with_face, stack,
+    A11y, A11yRole, CanvasContent, CanvasKey, Cursor, El, ElKind, FastMap, Fill, Font, Id, IntoEl,
+    Len, Radius, Role, SpacingToken, TextAlign, block, body, col, f32_bits, measure_text_with_face,
+    stack,
 };
 use crate::geometry_lane::{LaneBinding, LaneId, LaneStore, LaneValue};
 use crate::layout_el::{
@@ -92,6 +93,9 @@ pub struct Frame<'a> {
     pub cursor: Cursor,
     pub edits: &'a [(Id, Edit)],
     pub clipboard: Option<String>,
+    /// `true` iff the view called [`Ui::request_clipboard`] during this frame and expects
+    /// the host to read the OS clipboard and deliver it on the next frame.
+    pub request_clipboard: bool,
     pub ime: Option<(Vec2, Size)>,
     pub file_drag: Option<(Vec<std::path::PathBuf>, Option<morf_os::dnd::DragPreview>)>,
 }
@@ -249,8 +253,11 @@ pub struct Ui {
     last_ime: Vec<Ime>,
     pending_clipboard: Option<String>,
     frame_clipboard_out: Option<String>,
+    pending_clipboard_request: bool,
+    frame_clipboard_request: bool,
     paste_text: Option<String>,
     input_clipboard: Option<String>,
+    input_clipboard_ready: bool,
     colors: ColorTokens,
     /// The plane and accent the element being emitted sits on.
     plane_ctx: PlaneContext,
@@ -789,8 +796,11 @@ impl Ui {
             last_ime: Vec::new(),
             pending_clipboard: None,
             frame_clipboard_out: None,
+            pending_clipboard_request: false,
+            frame_clipboard_request: false,
             paste_text: None,
             input_clipboard: None,
+            input_clipboard_ready: false,
             rects: FastMap::default(),
             surface_flags: FastMap::default(),
             disabled_ids: Vec::new(),
@@ -1134,7 +1144,7 @@ impl Ui {
             Some((s.scroll_id, s.axis))
         } else {
             pos.and_then(|p| self.hit_at(p))
-                    .and_then(|e| e.scrollbar.map(|sb| (sb.scroll_id, sb.axis)))
+                .and_then(|e| e.scrollbar.map(|sb| (sb.scroll_id, sb.axis)))
         };
         next != self.hovered_scrollbar
     }
@@ -1791,16 +1801,17 @@ impl Ui {
     #[inline]
     #[must_use]
     pub fn memo_token(&self) -> crate::dsl::MemoToken {
-        crate::dsl::MemoToken::new(self.memos.ui_id, self.memos.frame)
+        crate::dsl::MemoToken::new(self.memos.ui_id, self.memos.frame, self.theme_gen)
     }
 
     pub fn memo(&mut self, id: u64, key: u64, build: impl FnOnce(&mut Self) -> El) -> El {
         let cur = self.memos.frame;
+        let theme_gen = self.theme_gen;
         if let Some(m) = self.memos.entries.get_mut(&id) {
             if m.built_frame == cur {
                 return build(self);
             }
-            if m.key == key {
+            if m.key == key && m.theme_gen == theme_gen {
                 (m.built_frame, m.dirty) = (cur, false);
                 return El::new(ElKind::Memo(0, id));
             }
@@ -1809,7 +1820,7 @@ impl Ui {
         }
         let el = build(self);
         let sk = memo_has_scroll_key(&el);
-        let mut slot = crate::dsl::MemoSlot::new(key, cur, true, el);
+        let mut slot = crate::dsl::MemoSlot::new(key, cur, theme_gen, true, el);
         slot.has_scroll_key = sk;
         self.memos.entries.insert(id, slot);
         El::new(ElKind::Memo(0, id))
@@ -2135,6 +2146,12 @@ impl Ui {
     pub fn set_clipboard(&mut self, text: impl Into<String>) {
         self.pending_clipboard = Some(text.into());
     }
+    /// Request an on-demand OS clipboard read from the host (delivered on the next frame via
+    /// [`Self::clipboard_in`], [`Self::take_clipboard`], or [`Self::take_clipboard_response`]).
+    #[inline]
+    pub fn request_clipboard(&mut self) {
+        self.pending_clipboard_request = true;
+    }
     /// Queue a native OS outbound file drag to the host DAW or desktop (delivered on frame end).
     #[inline]
     pub fn drag_files(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) {
@@ -2261,7 +2278,11 @@ impl Ui {
         for k in &self.last_keys_up {
             self.held_keys.retain(|h| h != k);
         }
-        (self.paste_text, self.input_clipboard) = (input.paste, input.clipboard);
+        (
+            self.paste_text,
+            self.input_clipboard,
+            self.input_clipboard_ready,
+        ) = (input.paste, input.clipboard, input.clipboard_ready);
         (self.last_ime, self.last_outbound_drags) = (input.ime, input.outbound_drags);
         match input.files {
             Some(f) => self.files = f.is_active().then_some(f),
@@ -3090,6 +3111,7 @@ impl Ui {
             self.scratch_overlay_lanes,
             self.scratch_overlay_keyed,
             self.frame_clipboard_out,
+            self.frame_clipboard_request,
             self.frame_file_drag_out,
         ) = (
             overlay_cmds,
@@ -3097,6 +3119,7 @@ impl Ui {
             overlay_lanes,
             overlay_keyed,
             self.pending_clipboard.take(),
+            std::mem::take(&mut self.pending_clipboard_request),
             self.pending_file_drag.take(),
         );
     }
@@ -3104,6 +3127,10 @@ impl Ui {
     #[inline]
     pub(crate) fn take_frame_clipboard(&mut self) -> Option<String> {
         self.frame_clipboard_out.take()
+    }
+    #[inline]
+    pub(crate) fn take_frame_clipboard_request(&mut self) -> bool {
+        std::mem::take(&mut self.frame_clipboard_request)
     }
     #[inline]
     pub fn take_frame_file_drag(
@@ -3120,13 +3147,15 @@ impl Ui {
         &mut self,
         edits: Vec<(Id, Edit)>,
         clipboard: Option<String>,
+        request_clipboard: bool,
         file_drag: Option<(Vec<std::path::PathBuf>, Option<morf_os::dnd::DragPreview>)>,
     ) {
         (
             self.edits,
             self.frame_clipboard_out,
+            self.frame_clipboard_request,
             self.frame_file_drag_out,
-        ) = (edits, clipboard, file_drag);
+        ) = (edits, clipboard, request_clipboard, file_drag);
     }
 
     pub(crate) fn current_frame(&self) -> Frame<'_> {
@@ -3166,6 +3195,7 @@ impl Ui {
             cursor,
             edits: &self.edits,
             clipboard: self.frame_clipboard_out.clone(),
+            request_clipboard: self.frame_clipboard_request,
             ime,
             file_drag: self.frame_file_drag_out.clone(),
         }
@@ -3629,7 +3659,9 @@ impl Ui {
             && matches!(a.role, A11yRole::TextBox | A11yRole::SpinButton)
             && !is_disabled
         {
-            ctx.curr.text_inputs.push((id, a.role == A11yRole::SpinButton));
+            ctx.curr
+                .text_inputs
+                .push((id, a.role == A11yRole::SpinButton));
         }
 
         let (clipped_out, rads) = (
@@ -4846,10 +4878,30 @@ impl Ui {
     pub fn take_paste(&mut self) -> Option<String> {
         self.paste_text.take()
     }
-    /// The clipboard text the host offered with this frame's input, for Ctrl/Cmd+V.
+    /// The clipboard text the host offered with this frame's input (from Ctrl/Cmd+V or an
+    /// on-demand [`Self::request_clipboard`] response).
     #[inline]
     pub fn clipboard_in(&self) -> Option<String> {
         self.input_clipboard.clone()
+    }
+    /// Take this frame's incoming clipboard text (from Ctrl/Cmd+V or an on-demand
+    /// [`Self::request_clipboard`] response). Exactly once.
+    #[inline]
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.input_clipboard_ready = false;
+        self.input_clipboard.take()
+    }
+    /// Take the completed response to an on-demand [`Self::request_clipboard`], returning
+    /// `Some(Some(text))` when text was available, `Some(None)` when the OS clipboard was
+    /// empty or non-text, or `None` if no clipboard response arrived this frame.
+    #[inline]
+    pub fn take_clipboard_response(&mut self) -> Option<Option<String>> {
+        if self.input_clipboard_ready {
+            self.input_clipboard_ready = false;
+            Some(self.input_clipboard.take())
+        } else {
+            None
+        }
     }
     /// This frame's IME events.
     #[inline]

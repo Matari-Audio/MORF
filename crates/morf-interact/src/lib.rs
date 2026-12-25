@@ -31,6 +31,12 @@ impl Vec2 {
         self.x.hypot(self.y)
     }
 }
+impl From<Vec2> for (f32, f32) {
+    #[inline]
+    fn from(v: Vec2) -> Self {
+        (v.x, v.y)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Button {
@@ -181,13 +187,18 @@ pub enum Key {
     Escape,
     Backspace,
     Delete,
+    Insert,
     Tab,
     Home,
     End,
+    PageUp,
+    PageDown,
     Left,
     Right,
     Up,
     Down,
+    /// Function key (`1..=12` for `F1..=F12`).
+    F(u8),
     Char(char),
 }
 impl Key {
@@ -195,7 +206,16 @@ impl Key {
     #[inline]
     #[must_use]
     pub const fn is_focus_key(self) -> bool {
-        !matches!(self, Self::Char(_) | Self::Backspace | Self::Delete)
+        !matches!(
+            self,
+            Self::Char(_)
+                | Self::Backspace
+                | Self::Delete
+                | Self::Insert
+                | Self::PageUp
+                | Self::PageDown
+                | Self::F(_)
+        )
     }
 }
 
@@ -230,6 +250,9 @@ pub struct Input {
     pub text: String,
     pub paste: Option<String>,
     pub clipboard: Option<String>,
+    /// `true` when this frame delivers the response to an on-demand `Ui::request_clipboard`
+    /// (even if `clipboard` is `None` because the OS clipboard is empty or non-text).
+    pub clipboard_ready: bool,
     pub ime: Vec<Ime>,
     pub trail: Vec<Vec2>,
     /// An OS file drag over the window this frame; `None` leaves the last one standing.
@@ -402,6 +425,17 @@ impl InputState {
         Input {
             pointer: self.pointer(),
             outbound_drags: vec![event],
+            ..Input::default()
+        }
+    }
+    /// Delivers the OS clipboard response for an on-demand `Ui::request_clipboard` request,
+    /// preserving current pointer position, held buttons, and modifiers.
+    #[must_use]
+    pub fn clipboard(&self, text: Option<String>) -> Input {
+        Input {
+            pointer: self.pointer(),
+            clipboard: text,
+            clipboard_ready: true,
             ..Input::default()
         }
     }

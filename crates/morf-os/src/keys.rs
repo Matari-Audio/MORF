@@ -1053,22 +1053,24 @@ mod kani_proofs {
     }
 
     fn any_native_key() -> NativeKey {
-        match kani::any::<u8>() % 16 {
+        match kani::any::<u8>() % 18 {
             0 => NativeKey::Char(kani::any::<char>()),
             1 => NativeKey::Enter,
             2 => NativeKey::Escape,
             3 => NativeKey::Backspace,
             4 => NativeKey::Delete,
-            5 => NativeKey::Tab,
-            6 => NativeKey::Left,
-            7 => NativeKey::Right,
-            8 => NativeKey::Up,
-            9 => NativeKey::Down,
-            10 => NativeKey::Home,
-            11 => NativeKey::End,
-            12 => NativeKey::PageUp,
-            13 => NativeKey::PageDown,
-            14 => NativeKey::Space,
+            5 => NativeKey::Insert,
+            6 => NativeKey::Tab,
+            7 => NativeKey::Left,
+            8 => NativeKey::Right,
+            9 => NativeKey::Up,
+            10 => NativeKey::Down,
+            11 => NativeKey::Home,
+            12 => NativeKey::End,
+            13 => NativeKey::PageUp,
+            14 => NativeKey::PageDown,
+            15 => NativeKey::Space,
+            16 => NativeKey::F((kani::any::<u8>() % 12) + 1),
             _ => NativeKey::Unknown(kani::any::<u32>()),
         }
     }

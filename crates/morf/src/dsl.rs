@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use morf_core::{Rect, Size};
 use morf_geometry::vector::{BorderAlign, Draw, Gradient, Paint, Path};
-pub use morf_layout::{Pin, PinAlign, PinEdge};
+pub use morf_layout::{Pin, PinAlign, PinAnchor, PinEdge};
 pub use morf_theme::{AccentScope, Color, Corners, Plane, PlaneContext, PlaneRole};
 
 pub use crate::image::{Fit, Image, ImageFilter, ImageFormat, ImageStyle, ValueToneMap};
@@ -1909,15 +1909,21 @@ pub(crate) fn recycle_paint(mut b: Box<Paint>) {
 pub struct MemoToken {
     pub(crate) ui_id: u64,
     pub(crate) frame: u64,
+    pub(crate) theme_gen: u64,
 }
 
 impl MemoToken {
     #[inline]
-    pub(crate) const fn new(ui_id: u64, frame: u64) -> Self {
-        Self { ui_id, frame }
+    pub(crate) const fn new(ui_id: u64, frame: u64, theme_gen: u64) -> Self {
+        Self {
+            ui_id,
+            frame,
+            theme_gen,
+        }
     }
 
-    /// Reuses `build`'s subtree, layout key, and emitted commands/hits across frames while `key` is unchanged.
+    /// Reuses `build`'s subtree, layout key, and emitted commands/hits across frames while `key`
+    /// and the owning `Ui`'s `theme_gen` are unchanged.
     pub fn memo(self, id: u64, key: u64, build: impl FnOnce() -> El) -> El {
         if self.ui_id == 0 {
             return build();
@@ -1932,7 +1938,7 @@ impl MemoToken {
             let mut m = m.borrow_mut();
             match m.get_mut(&(self.ui_id, id)) {
                 Some(entry) if entry.built_frame == self.frame => Action::Dup,
-                Some(entry) if entry.key == key => {
+                Some(entry) if entry.key == key && entry.theme_gen == self.theme_gen => {
                     (entry.built_frame, entry.dirty) = (self.frame, false);
                     Action::Hit
                 }
@@ -1955,8 +1961,10 @@ impl MemoToken {
                 }
                 let el = build();
                 let _ = MEMO_SHARED.try_with(|m| {
-                    m.borrow_mut()
-                        .insert((self.ui_id, id), MemoSlot::new(key, self.frame, false, el));
+                    m.borrow_mut().insert(
+                        (self.ui_id, id),
+                        MemoSlot::new(key, self.frame, self.theme_gen, false, el),
+                    );
                 });
                 El::new(ElKind::Memo(self.ui_id, id))
             }
@@ -1972,6 +1980,7 @@ pub(crate) fn next_memo_rev() -> u64 {
 pub(crate) struct MemoSlot {
     pub(crate) key: u64,
     pub(crate) built_frame: u64,
+    pub(crate) theme_gen: u64,
     pub(crate) rev: u64,
     pub(crate) dirty: bool,
     pub(crate) meta_valid: bool,
@@ -1982,10 +1991,17 @@ pub(crate) struct MemoSlot {
 }
 
 impl MemoSlot {
-    pub(crate) fn new(key: u64, built_frame: u64, meta_valid: bool, el: El) -> Self {
+    pub(crate) fn new(
+        key: u64,
+        built_frame: u64,
+        theme_gen: u64,
+        meta_valid: bool,
+        el: El,
+    ) -> Self {
         Self {
             key,
             built_frame,
+            theme_gen,
             rev: next_memo_rev(),
             dirty: true,
             meta_valid,

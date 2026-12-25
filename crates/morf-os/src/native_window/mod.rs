@@ -120,6 +120,7 @@ pub enum NativeKey {
     Escape,
     Backspace,
     Delete,
+    Insert,
     Tab,
     Left,
     Right,
@@ -130,6 +131,8 @@ pub enum NativeKey {
     PageUp,
     PageDown,
     Space,
+    /// Function key (`1..=12` for `F1..=F12`).
+    F(u8),
     Unknown(u32),
 }
 
@@ -1279,6 +1282,7 @@ pub(super) fn macos_key_from_parts(code: u16, unmodified: &str, typed: &str) -> 
         53 => NativeKey::Escape,
         51 => NativeKey::Backspace,
         117 => NativeKey::Delete,
+        114 => NativeKey::Insert,
         48 => NativeKey::Tab,
         123 => NativeKey::Left,
         124 => NativeKey::Right,
@@ -1289,6 +1293,18 @@ pub(super) fn macos_key_from_parts(code: u16, unmodified: &str, typed: &str) -> 
         116 => NativeKey::PageUp,
         121 => NativeKey::PageDown,
         49 => NativeKey::Space,
+        122 => NativeKey::F(1),
+        120 => NativeKey::F(2),
+        99 => NativeKey::F(3),
+        118 => NativeKey::F(4),
+        96 => NativeKey::F(5),
+        97 => NativeKey::F(6),
+        98 => NativeKey::F(7),
+        100 => NativeKey::F(8),
+        101 => NativeKey::F(9),
+        109 => NativeKey::F(10),
+        103 => NativeKey::F(11),
+        111 => NativeKey::F(12),
         _ => unmodified
             .chars()
             .next()
@@ -1580,6 +1596,7 @@ pub(super) mod linux_sys {
             0xFF1B => NativeKey::Escape,
             0xFF08 => NativeKey::Backspace,
             0xFFFF | 0xFF9F => NativeKey::Delete,
+            0xFF63 | 0xFF9E => NativeKey::Insert,
             0xFF09 | 0xFE20 => NativeKey::Tab,
             0xFF51 | 0xFF96 => NativeKey::Left,
             0xFF53 | 0xFF98 => NativeKey::Right,
@@ -1589,6 +1606,7 @@ pub(super) mod linux_sys {
             0xFF57 | 0xFF9C => NativeKey::End,
             0xFF55 | 0xFF9A => NativeKey::PageUp,
             0xFF56 | 0xFF9B => NativeKey::PageDown,
+            0xFFBE..=0xFFC9 => NativeKey::F((ks - 0xFFBE + 1) as u8),
             0x0020 => NativeKey::Space,
             0x0021..=0x007E | 0x00A0..=0x00FF => {
                 char::from_u32(ks as u32).map_or(NativeKey::Unknown(ks as u32), NativeKey::Char)
@@ -3309,6 +3327,38 @@ mod tests {
         assert_eq!(macos_key_from_parts(8, "c", ""), NativeKey::Char('c'));
         assert_eq!(macos_key_from_parts(8, "c", "ç"), NativeKey::Char('c'));
         assert_eq!(macos_key_from_parts(36, "\r", "\r"), NativeKey::Enter);
+        assert_eq!(macos_key_from_parts(114, "", ""), NativeKey::Insert);
+        assert_eq!(macos_key_from_parts(116, "", ""), NativeKey::PageUp);
+        assert_eq!(macos_key_from_parts(121, "", ""), NativeKey::PageDown);
+        for (code, n) in [
+            (122, 1),
+            (120, 2),
+            (99, 3),
+            (118, 4),
+            (96, 5),
+            (97, 6),
+            (98, 7),
+            (100, 8),
+            (101, 9),
+            (109, 10),
+            (103, 11),
+            (111, 12),
+        ] {
+            assert_eq!(macos_key_from_parts(code, "", ""), NativeKey::F(n));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keysym_and_evdev_map_function_paging_and_insert_keys() {
+        assert_eq!(linux_sys::x11_keysym(0xFF55, ""), NativeKey::PageUp);
+        assert_eq!(linux_sys::x11_keysym(0xFF56, ""), NativeKey::PageDown);
+        assert_eq!(linux_sys::x11_keysym(0xFF63, ""), NativeKey::Insert);
+        assert_eq!(linux_sys::x11_keysym(0xFF9E, ""), NativeKey::Insert);
+        for n in 1u8..=12 {
+            let ks = 0xFFBE + std::ffi::c_ulong::from(n - 1);
+            assert_eq!(linux_sys::x11_keysym(ks, ""), NativeKey::F(n));
+        }
     }
 
     #[test]

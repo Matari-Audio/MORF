@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use morf::geometry::Point;
 use morf::geometry::vector::{Cap, Draw, Paint, Path, StrokeStyle};
-use morf::prelude::{A11y, Color, Cursor, El, Id, IntoEl, PointerInput, Rect, Ui, Vec2, block, col, row, stack, text};
+use morf::prelude::{
+    A11y, Color, Cursor, El, Id, IntoEl, PointerInput, Rect, Ui, Vec2, block, col, row, stack, text,
+};
 use morf::raw::{CanvasKey, Pixmap, SoftwareRenderer, canvas_keyed};
 use morf::{Button, Input, Key, KeyPress, Mods, Size};
 
@@ -855,4 +857,62 @@ fn nested_outer_memo_replays_as_single_span_and_clean_children_replay_on_outer_m
             "inner control {i} built {b} times (expected {want})"
         );
     }
+}
+
+#[test]
+fn memo_and_memo_token_invalidate_when_theme_gen_changes_and_cache_otherwise() {
+    let mut ui = Ui::new(morf::Look::StudioDark);
+    let light_colors = *Ui::new(morf::Look::PaperLight).color_tokens();
+    let mut direct_builds = 0usize;
+    let mut token_builds = 0usize;
+
+    let step = |ui: &mut Ui, direct_builds: &mut usize, token_builds: &mut usize| {
+        ui.begin_frame(Input::default(), Size::new(240.0, 120.0), 0.016);
+        let tok = ui.memo_token();
+        let a = ui.memo(4101, 0xCAFE, |ui| {
+            *direct_builds += 1;
+            let fill = ui.color_tokens().field;
+            block(60.0, 40.0).fill(fill)
+        });
+        let bg = ui.color_tokens().field;
+        let b = tok.memo(4102, 0xBEEF, || {
+            *token_builds += 1;
+            block(60.0, 40.0).fill(bg)
+        });
+        let _ = ui.end_frame(row([a, b]));
+    };
+
+    // Frame 0: initial build populates both memo slots.
+    step(&mut ui, &mut direct_builds, &mut token_builds);
+    assert_eq!((direct_builds, token_builds), (1, 1));
+
+    // Frame 1: unchanged theme_gen & key -> both stay cached.
+    step(&mut ui, &mut direct_builds, &mut token_builds);
+    assert_eq!(
+        (direct_builds, token_builds),
+        (1, 1),
+        "memos must remain cached when theme_gen and key are unchanged"
+    );
+
+    // Frame 2: theme change increments theme_gen -> both must rebuild with new theme colors.
+    let before_gen = ui.theme_gen();
+    ui.set_color_tokens(&light_colors);
+    assert!(
+        ui.theme_gen() > before_gen,
+        "set_color_tokens must increment theme_gen"
+    );
+    step(&mut ui, &mut direct_builds, &mut token_builds);
+    assert_eq!(
+        (direct_builds, token_builds),
+        (2, 2),
+        "ui.memo and MemoToken::memo must rebuild when theme_gen increments"
+    );
+
+    // Frame 3: unchanged again after theme switch -> both stay cached.
+    step(&mut ui, &mut direct_builds, &mut token_builds);
+    assert_eq!(
+        (direct_builds, token_builds),
+        (2, 2),
+        "memos must stay cached once rebuilt under the new theme_gen"
+    );
 }

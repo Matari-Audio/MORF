@@ -50,6 +50,12 @@ pub trait View {
     fn min_size(&self) -> crate::Size {
         crate::Size::new(0.0, 0.0)
     }
+    /// Called when the host window receives a close request (e.g. clicking the titlebar close button).
+    /// Return `true` (default) to allow closing, or `false` to veto the close (for example, to show
+    /// a confirmation prompt for unsaved changes).
+    fn on_close_requested(&mut self) -> bool {
+        true
+    }
 }
 
 pub struct Driver<V: View> {
@@ -275,27 +281,22 @@ impl<V: View> Driver<V> {
             shortcuts: Vec::new(),
         }
     }
+    /// Forwards a window close request to [`View::on_close_requested`].
+    /// Marks the driver dirty when the view vetoes the close so any confirmation UI renders.
+    pub fn request_close(&mut self) -> bool {
+        let allow = self.view.on_close_requested();
+        if !allow {
+            self.dirty_build = true;
+        }
+        allow
+    }
     /// The keys the editor keeps, for the native window to apply as each key arrives. The view's
     /// [`View::claims_key`] is asked for every named key and printable ASCII character under every modifier set.
     #[must_use]
     pub fn key_claims(&self) -> morf_os::KeyClaims {
         use crate::Key;
-        const NAMED: [Key; 12] = [
-            Key::Space,
-            Key::Enter,
-            Key::Escape,
-            Key::Backspace,
-            Key::Delete,
-            Key::Tab,
-            Key::Home,
-            Key::End,
-            Key::Left,
-            Key::Right,
-            Key::Up,
-            Key::Down,
-        ];
         let mut claims = self.focus_claims();
-        let keys = NAMED.into_iter().chain(('!'..='~').map(Key::Char));
+        let keys = NAMED_KEYS.into_iter().chain(('!'..='~').map(Key::Char));
         for key in keys {
             for bits in 0u8..16 {
                 let mods = crate::Mods {
@@ -317,23 +318,15 @@ impl<V: View> Driver<V> {
     #[must_use]
     pub fn view_claims_any_key(&self) -> bool {
         use crate::{Key, Mods};
-        const NAMED: [Key; 12] = [
-            Key::Space,
-            Key::Enter,
-            Key::Escape,
-            Key::Backspace,
-            Key::Delete,
-            Key::Tab,
-            Key::Home,
-            Key::End,
-            Key::Left,
-            Key::Right,
-            Key::Up,
-            Key::Down,
-        ];
-        const MODS: [Mods; 3] = [
+        const MODS: [Mods; 4] = [
             Mods {
                 shift: false,
+                ctrl: false,
+                alt: false,
+                meta: false,
+            },
+            Mods {
+                shift: true,
                 ctrl: false,
                 alt: false,
                 meta: false,
@@ -352,7 +345,7 @@ impl<V: View> Driver<V> {
             },
         ];
         MODS.iter().any(|&m| {
-            NAMED.iter().any(|k| self.view.claims_key(k, m))
+            NAMED_KEYS.iter().any(|k| self.view.claims_key(k, m))
                 || ('a'..='z').any(|c| self.view.claims_key(&Key::Char(c), m))
         })
     }
@@ -540,8 +533,8 @@ impl<V: View> Driver<V> {
                 });
                 self.run_one(input, layout_size, logical, dt, true);
             } else {
-                let (mut all_edits, mut last_clip, mut last_drag, z) =
-                    (Vec::new(), None, None, self.zoom as f32);
+                let (mut all_edits, mut last_clip, mut any_clip_req, mut last_drag, z) =
+                    (Vec::new(), None, false, None, self.zoom as f32);
                 while let Some(mut input) = self.pending.pop_front() {
                     if is_pure_drag(&input) {
                         while let Some(next) = self.pending.front()
@@ -571,12 +564,13 @@ impl<V: View> Driver<V> {
                     if let Some(c) = self.ui.take_frame_clipboard() {
                         last_clip = Some(c);
                     }
+                    any_clip_req |= self.ui.take_frame_clipboard_request();
                     if let Some(d) = self.ui.take_frame_file_drag() {
                         last_drag = Some(d);
                     }
                 }
                 self.ui
-                    .restore_batch_outputs(all_edits, last_clip, last_drag);
+                    .restore_batch_outputs(all_edits, last_clip, any_clip_req, last_drag);
             }
         }
 
@@ -729,6 +723,8 @@ fn is_pure_hover(i: &crate::Input) -> bool {
         && i.keys_up.is_empty()
         && i.text.is_empty()
         && i.paste.is_none()
+        && i.clipboard.is_none()
+        && !i.clipboard_ready
         && i.ime.is_empty()
         && i.files.is_none()
         && i.outbound_drags.is_empty()
@@ -744,6 +740,8 @@ fn is_pure_drag(i: &crate::Input) -> bool {
         && i.keys_up.is_empty()
         && i.text.is_empty()
         && i.paste.is_none()
+        && i.clipboard.is_none()
+        && !i.clipboard_ready
         && i.ime.is_empty()
         && i.files.is_none()
         && i.outbound_drags.is_empty()
@@ -758,10 +756,42 @@ fn is_pure_wheel(i: &crate::Input) -> bool {
         && i.keys_up.is_empty()
         && i.text.is_empty()
         && i.paste.is_none()
+        && i.clipboard.is_none()
+        && !i.clipboard_ready
         && i.ime.is_empty()
         && i.files.is_none()
         && i.outbound_drags.is_empty()
 }
+
+const NAMED_KEYS: [crate::Key; 27] = [
+    crate::Key::Space,
+    crate::Key::Enter,
+    crate::Key::Escape,
+    crate::Key::Backspace,
+    crate::Key::Delete,
+    crate::Key::Insert,
+    crate::Key::Tab,
+    crate::Key::Home,
+    crate::Key::End,
+    crate::Key::PageUp,
+    crate::Key::PageDown,
+    crate::Key::Left,
+    crate::Key::Right,
+    crate::Key::Up,
+    crate::Key::Down,
+    crate::Key::F(1),
+    crate::Key::F(2),
+    crate::Key::F(3),
+    crate::Key::F(4),
+    crate::Key::F(5),
+    crate::Key::F(6),
+    crate::Key::F(7),
+    crate::Key::F(8),
+    crate::Key::F(9),
+    crate::Key::F(10),
+    crate::Key::F(11),
+    crate::Key::F(12),
+];
 
 /// A MORF key as the native window reports it, with the text it types.
 fn native_key(key: crate::Key) -> (morf_os::NativeKey, String) {
@@ -773,13 +803,17 @@ fn native_key(key: crate::Key) -> (morf_os::NativeKey, String) {
         K::Escape => (N::Escape, String::new()),
         K::Backspace => (N::Backspace, String::new()),
         K::Delete => (N::Delete, String::new()),
+        K::Insert => (N::Insert, String::new()),
         K::Tab => (N::Tab, String::new()),
         K::Home => (N::Home, String::new()),
         K::End => (N::End, String::new()),
+        K::PageUp => (N::PageUp, String::new()),
+        K::PageDown => (N::PageDown, String::new()),
         K::Left => (N::Left, String::new()),
         K::Right => (N::Right, String::new()),
         K::Up => (N::Up, String::new()),
         K::Down => (N::Down, String::new()),
+        K::F(n) => (N::F(n), String::new()),
         K::Char(c) => (N::Char(c), c.to_string()),
     }
 }

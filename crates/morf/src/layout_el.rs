@@ -227,16 +227,27 @@ pub(crate) fn el_own_layout_key_parts(
             has_overlay_self = true;
             is_dynamic_self = true;
             non_text = non_text
-                .str(anchor)
                 .u64(*edge as u64 | (*align as u64) << 8 | u64::from(*match_width) << 16)
                 .f32_norm(*gap);
-            non_text = match rects.get(&Id::of(anchor)) {
-                Some(r) => non_text
+            non_text = match anchor {
+                morf_layout::PinAnchor::Id(id) => {
+                    let k = non_text.u64(1).str(id);
+                    match rects.get(&Id::of(id)) {
+                        Some(r) => k
+                            .u64(1)
+                            .f32_norm(r.x)
+                            .f32_norm(r.y)
+                            .f32_norm(r.w)
+                            .f32_norm(r.h),
+                        None => k.u64(0),
+                    }
+                }
+                morf_layout::PinAnchor::Rect(r) => non_text
+                    .u64(2)
                     .f32_norm(r.x)
                     .f32_norm(r.y)
                     .f32_norm(r.w)
                     .f32_norm(r.h),
-                None => non_text.u64(0),
             };
         }
         non_text = non_text.u64(grid_tracks.len() as u64);
@@ -2442,8 +2453,10 @@ fn layout_positioned_overlay(
         ),
     );
     let r = if let Some(pin) = el.rare.as_deref().and_then(|r| r.pin_to.as_ref())
-        && let Some(&anchor) = env.rects.get(&Id::of(&pin.anchor))
-    {
+        && let Some(anchor) = match &pin.anchor {
+            morf_layout::PinAnchor::Id(id) => env.rects.get(&Id::of(id)).copied(),
+            morf_layout::PinAnchor::Rect(rect) => Some(*rect),
+        } {
         if pin.match_width {
             w = clamp_w(el, anchor.w);
         }
@@ -3169,6 +3182,46 @@ mod tests {
         assert!(
             !geom2,
             "equal-width text change must not mark geometry_changed / bump layout_gen"
+        );
+    }
+
+    #[test]
+    fn pin_at_point_and_rect_resolve_flip_and_clamp_in_slot_tree() {
+        let mut ui = crate::Ui::default();
+        let vp = Size::new(320.0, 200.0);
+
+        // Near bottom-right cursor point: menu (100x60) flips above and left of (290, 180).
+        ui.begin_frame(crate::Input::default(), vp, 0.016);
+        let root = crate::dsl::stack([
+            block(320.0, 200.0),
+            block(100.0, 60.0)
+                .id("ctx_menu")
+                .pin(morf_layout::Pin::at(Vec2::new(290.0, 180.0))),
+            block(80.0, 40.0)
+                .id("rect_pop")
+                .pin(morf_layout::Pin::at_rect(Rect::new(20.0, 30.0, 50.0, 20.0))),
+        ]);
+        let _ = ui.end_frame(root);
+
+        assert_eq!(
+            ui.rect("ctx_menu"),
+            Some(Rect::new(190.0, 120.0, 100.0, 60.0))
+        );
+        // Below rect (y = 30 + 20 + 2 = 52), start-aligned (x = 20).
+        assert_eq!(ui.rect("rect_pop"), Some(Rect::new(20.0, 52.0, 80.0, 40.0)));
+
+        // Moving the cursor point updates the pinned layout rect on the next frame.
+        ui.begin_frame(crate::Input::default(), vp, 0.016);
+        let root2 = crate::dsl::stack([
+            block(320.0, 200.0),
+            block(100.0, 60.0)
+                .id("ctx_menu")
+                .pin(morf_layout::Pin::at(Vec2::new(40.0, 50.0))),
+        ]);
+        let _ = ui.end_frame(root2);
+        assert_eq!(
+            ui.rect("ctx_menu"),
+            Some(Rect::new(40.0, 50.0, 100.0, 60.0))
         );
     }
 }
