@@ -4,11 +4,10 @@ use morf::prelude::{block, col, stack, text};
 use morf::theme::Look;
 use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit::{
-    BorderPolicy, ControlStyle, Edge, Elevation, Emphasis, Family, MAX_ELEVATION_STEP,
-    MIN_ELEVATION_STEP, ModReach, ModSpan, Palette, Plane, Polarity, RadiusRole, Ranged, Rhythm,
-    Ring, Role, Separation, Shape, State, Style, Tokens, Tone, Value, apply_surface, art, at,
-    concentric, container, contrast_ratio, named, resolve_surface, snap, surface, swatch,
-    tokens_from_style, treat,
+    Edge, Elevation, Emphasis, Family, MAX_ELEVATION_STEP, MIN_ELEVATION_STEP, ModReach, ModSpan,
+    Palette, Plane, Polarity, Ranged, Rhythm, Ring, Role, Separation, Shape, State, Style, Tokens,
+    Tone, Value, apply_surface, art, at, concentric, container, contrast_ratio, named,
+    resolve_surface, snap, swatch, tokens_from_style, treat,
 };
 
 #[test]
@@ -214,75 +213,71 @@ fn tone_overlay_elevation_validation_and_spectrum_policies() {
         .expect_err("flat ladder must fail");
     assert_eq!((err.lower, err.upper), (Tone::Canvas, Tone::Surface));
 
-    // BorderPolicy + RadiusRole + ControlStyle default to Spectrum tonal separation.
-    assert_eq!(BorderPolicy::default(), BorderPolicy::Layer);
-    assert_eq!(BorderPolicy::Layer.border_tone(RadiusRole::Control), None);
-    assert_eq!(BorderPolicy::Layer.border_tone(RadiusRole::Container), None);
-    assert_eq!(BorderPolicy::Layer.border_tone(RadiusRole::Floating), None);
-    assert_eq!(BorderPolicy::Minimal.border_tone(RadiusRole::Control), None);
-    assert_eq!(
-        BorderPolicy::Minimal.border_tone(RadiusRole::Container),
-        None
-    );
-    assert_eq!(
-        BorderPolicy::Minimal.border_tone(RadiusRole::Floating),
-        Some(Tone::Hairline)
-    );
-    assert_eq!(
-        BorderPolicy::Hairline.border_tone(RadiusRole::Control),
-        Some(Tone::Hairline)
-    );
+    // Chrome::hairline() and Tokens::edged() contract across all 3 families + high contrast.
+    let ctrl = |tok: &Tokens| {
+        resolve_surface(
+            tok,
+            Role::Control,
+            Role::Group,
+            Emphasis::Tonal,
+            State::NONE,
+            0.0,
+            0.0,
+        )
+    };
+    for (name, tok, want_hairline) in [
+        ("studio", Tokens::studio(), false),
+        ("graphite", Tokens::graphite(), true),
+        ("obsidian", Tokens::obsidian(), true),
+    ] {
+        assert_eq!(tok.chrome.hairline(), want_hairline, "{name}: hairline()");
+        assert!(!tok.edged(), "{name}: default theme stays tonal");
+        assert_eq!(tok.chrome.popup.fill, Tone::Overlay, "{name}: popup fill");
+        assert_eq!(
+            tok.chrome.popup.border,
+            Some(Tone::Hairline),
+            "{name}: popup border"
+        );
+        assert!(
+            ctrl(&tok).edge.is_none(),
+            "{name}: tonal control is borderless"
+        );
 
-    let st = Tokens::studio();
-    assert_eq!(st.chrome.border_policy(), BorderPolicy::Minimal);
-    assert_eq!(
-        Tokens::graphite().chrome.border_policy(),
-        BorderPolicy::Hairline
-    );
-    assert_eq!(st.chrome.popup.fill, Tone::Overlay);
+        let hc = tok.high_contrast();
+        assert!(hc.chrome.hairline() && hc.edged(), "{name} high_contrast");
+        assert!(ctrl(&hc).edge.is_some(), "{name} high_contrast draws edge");
+    }
 
-    let layer_style = ControlStyle::surface(Tone::Surface);
-    assert_eq!(layer_style.border, BorderPolicy::Layer);
-    assert_eq!(layer_style.to_surface_style(&st).border, None);
-    assert_eq!(layer_style.to_surface_style(&st).border_width, 0.0);
-
-    let float_style = ControlStyle::floating();
-    assert_eq!(float_style.fill, Tone::Overlay);
-    assert_eq!(float_style.radius, RadiusRole::Floating);
-    assert_eq!(float_style.border, BorderPolicy::Minimal);
-    assert_eq!(
-        float_style.to_surface_style(&st).border,
-        Some(Tone::Hairline)
-    );
-
-    // `prim::surface` applies tonal fill without stroke for Layer, and hairline stroke for Minimal Floating.
+    // Rendered surface separation: tonal Studio draws no stroke, while high-contrast draws one.
+    let mut hc_tok = Tokens::studio().high_contrast();
+    hc_tok.color.hairline = hc_tok.color.danger;
+    let (tonal_surf, hc_surf) = (ctrl(&Tokens::studio()), ctrl(&hc_tok));
     let mut b = Bench::new((160.0, 80.0));
-    let mut st_hi = Tokens::graphite();
-    st_hi.color.hairline = st_hi.color.danger;
     let mut build = |_: &mut morf::Ui| {
         col([
-            surface(&st_hi, layer_style, block(60.0, 20.0).id("lay")),
-            surface(&st_hi, float_style, block(60.0, 20.0).id("flt")),
+            apply_surface(block(60.0, 20.0).id("tonal"), &tonal_surf),
+            apply_surface(block(60.0, 20.0).id("hc"), &hc_surf),
         ])
         .gap(8.0)
         .pad(8.0)
-        .fill(st_hi.tone(Tone::Canvas))
+        .fill(hc_tok.tone(Tone::Canvas))
     };
     b.frame(Default::default(), &mut build);
     let px = b.render(2.0);
-    let lay = b.rect("lay");
-    let flt = b.rect("flt");
-    let lay_edge = pixel(&px, (lay.x + lay.w * 0.5) * 2.0, (lay.y + 0.5) * 2.0);
-    let flt_edge = pixel(&px, (flt.x + flt.w * 0.5) * 2.0, (flt.y + 0.5) * 2.0);
-    let danger = st_hi.color.danger.to_srgb_rgba8();
+    let edge = |id| {
+        let r = b.rect(id);
+        pixel(&px, (r.x + r.w * 0.5) * 2.0, (r.y + 0.5) * 2.0)
+    };
+    let (tonal_edge, hc_edge) = (edge("tonal"), edge("hc"));
+    let danger = hc_tok.color.danger.to_srgb_rgba8();
     let near = |a: [u8; 4], w: [u8; 4], tol: u8| a.iter().zip(w).all(|(g, w)| g.abs_diff(w) <= tol);
     assert!(
-        !near(lay_edge, danger, 24),
-        "Layer surface must not draw hairline border: edge={lay_edge:?}, danger={danger:?}"
+        !near(tonal_edge, danger, 24),
+        "tonal surface must not draw hairline border: edge={tonal_edge:?}"
     );
     assert!(
-        near(flt_edge, danger, 24),
-        "Minimal Floating surface must draw hairline border: edge={flt_edge:?}, danger={danger:?}"
+        near(hc_edge, danger, 24),
+        "high-contrast surface must draw hairline border: edge={hc_edge:?}, danger={danger:?}"
     );
 }
 

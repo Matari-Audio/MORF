@@ -6,7 +6,7 @@ use morf::prelude::{A11y, Align, Color, El, Id, IntoEl, Len, block, col, spacer,
 use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 
 use crate::paint::{fill_at, linear_stops, outline, solid, stroke};
-use crate::tokens::{ControlStyle, Face, Ink, Tokens, Tone, Type};
+use crate::tokens::{Face, Ink, Tokens, Tone, Type};
 
 const fn default_weight(ty: Type) -> f32 {
     match ty {
@@ -436,19 +436,6 @@ pub fn spectral_seam(t: &Tokens, tones: [Tone; 3], alpha: f32) -> El {
     })
     .w(Len::Fill)
     .h(1.0)
-}
-
-/// Applies a [`ControlStyle`] (tonal fill, semantic radius, and policy-gated border) to `el`.
-/// Surfaces default to tonal separation without redundant nested hairline `.stroke()` borders.
-#[must_use]
-pub fn surface(t: &Tokens, style: ControlStyle, el: El) -> El {
-    let el = el
-        .radius(t.radius_for(style.radius))
-        .fill(t.tone(style.fill));
-    match style.border.border_tone(style.radius) {
-        Some(b) if t.stroke.hairline > 0.0 => el.stroke(t.tone(b), t.stroke.hairline),
-        _ => el,
-    }
 }
 
 /// `children` in a column over `color`, which is data (a part's tint, a warning line), not a role.

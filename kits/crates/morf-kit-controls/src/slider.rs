@@ -11,8 +11,7 @@ use morf_kit::behavior::{Cx, DragValue};
 use morf_kit::paint::{box_fade, disc, linear_fade, linear_stops, solid, stroke};
 use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{
-    Axis, BorderPolicy, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, at,
-    drive, ink_text,
+    Axis, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, at, drive, ink_text,
 };
 
 /// Fixed vertical pointer travel (px) for a full 0..=1 sweep of [`drag_value`],
@@ -95,11 +94,11 @@ impl SliderStyle {
     }
 
     /// Derives a slider style directly from orthogonal token properties (corner radius, gradient
-    /// accent, and border policy) rather than matching a family enum.
+    /// accent, and hairline chrome) rather than matching a family enum.
     #[must_use]
     pub const fn from_tokens(t: &Tokens) -> Self {
         let round = t.radius.control > 0.0;
-        let hairline = matches!(t.chrome.border_policy(), BorderPolicy::Hairline);
+        let hairline = t.chrome.hairline();
         Self {
             axis: Axis::Horizontal,
             rail: if round { 0.28 } else { 1.0 },
@@ -403,9 +402,8 @@ fn resolve_rail(t: &Tokens, a: &RailArgs) -> RailPalette {
     } else {
         t.tone(s.fill).mix(t.tone(Tone::Ink), a.hover * 0.2)
     };
-    let border =
-        (!s.round && t.chrome.border_policy() == BorderPolicy::Hairline && t.stroke.hairline > 0.0)
-            .then(|| (t.tone(Tone::Hairline), t.stroke.hairline));
+    let border = (!s.round && t.chrome.hairline() && t.stroke.hairline > 0.0)
+        .then(|| (t.tone(Tone::Hairline), t.stroke.hairline));
     RailPalette {
         track: t.tone(s.track),
         fill,
