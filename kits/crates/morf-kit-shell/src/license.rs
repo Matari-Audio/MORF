@@ -655,7 +655,7 @@ pub fn license_panel(
 }
 
 /// Modal card wrapping [`license_panel`] without a backdrop scrim, for clean composition inside
-/// [`crate::PluginShellOverlay`] / [`crate::shell_overlay_frame`] with [`ShellModal::License`].
+/// [`crate::PluginShellOverlay`] / [`crate::shell_overlay_frame`] with [`crate::ShellModal::License`].
 pub fn license_card(
     ui: &mut Ui,
     t: &Tokens,
