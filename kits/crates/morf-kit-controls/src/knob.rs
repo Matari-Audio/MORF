@@ -8,7 +8,8 @@ use morf::prelude::{A11y, Align, Color, Cursor, El, IntoEl, Len, Pin, XS, col, r
 use morf::raw::{CanvasKey, Draw, Focus as _, Join, MemoToken, Path, canvas_keyed};
 use morf_kit::behavior::{Cx, DragValue};
 use morf_kit::paint::{
-    conic_sweep, conic_sweep_padded, disc, on_sweep, radial_stops, solid, stroke, sweep,
+    conic_sweep, conic_sweep_padded, disc, linear_stops, on_sweep, radial_stops, solid, stroke,
+    sweep,
 };
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, ink_text};
@@ -60,6 +61,10 @@ pub enum KnobBody {
     /// Hollow architectural donut ring (`Obsidian`): stroked at `ring` with stroke
     /// `width` (shares of the radius), leaving the center hole unobstructed so the background shows.
     Donut { ring: f32, width: f32 },
+    /// Solid matte machined cylinder cap with tight moat contact shadow, subtle vertical
+    /// depth sheen, inner top-rim chamfer bevel, dark outer perimeter rim, and a bold
+    /// rim-inset rounded pointer groove.
+    Machined,
     /// Translucent floating hollow icon-ring dial with soft touch halo, inner well, and arc bloom.
     Hollow,
 }
@@ -77,7 +82,7 @@ pub struct KnobStyle {
     pub inset: f32,
     /// Round stroke caps (`true`) vs crisp radial square butt cuts (`false`).
     pub round: bool,
-    /// Central cap geometry (flat disc, shadowed floating cap, or hollow donut ring).
+    /// Central cap geometry (flat disc, shadowed floating cap, machined cylinder, or hollow donut ring).
     pub body: KnobBody,
     /// Paint the active arc with a conical gradient fading from dim tail to bright head.
     pub gradient: bool,
@@ -87,6 +92,9 @@ pub struct KnobStyle {
     pub pointer: Option<Pointer>,
     /// Name and value text under the face.
     pub captions: bool,
+    /// Places the muted monospace value readout above the crisp label beneath the face
+    /// (`false` = label above readout; `true` = readout above label).
+    pub readout_above: bool,
     /// Soft drop shadow (down, slightly right) cast by a [`KnobBody::Donut`] cap, as its reach in
     /// shares of the radius. `0.0` casts none.
     pub cap_shadow: f32,
@@ -114,6 +122,33 @@ impl KnobStyle {
             face: Some(Tone::Raised),
             pointer: None,
             captions: true,
+            readout_above: false,
+            cap_shadow: 0.0,
+            mod_lane: 0.0,
+        }
+    }
+
+    /// **Machined** knob: thick flat-butt 270° outer value ring (`0.76..0.97 R`, expanding
+    /// outward to `1.00 R` on hover), tight recessed moat (`0.09 R`), fuller 5-layer matte
+    /// machined cap (`0.67 R`) with radial contact shadow, vertical depth sheen, inner chamfer
+    /// bevel, dark outer perimeter rim, bold rim-inset rounded pointer groove, and monospace
+    /// readout stacked above the bright label.
+    #[must_use]
+    pub const fn machined() -> Self {
+        Self {
+            ring: 0.865,
+            width: 0.21,
+            hover_width: 0.24,
+            inset: 0.09,
+            round: false,
+            body: KnobBody::Machined,
+            gradient: false,
+            track: Tone::Well,
+            arc: Tone::Accent,
+            face: Some(Tone::Raised),
+            pointer: None,
+            captions: true,
+            readout_above: true,
             cap_shadow: 0.0,
             mod_lane: 0.0,
         }
@@ -224,6 +259,7 @@ impl KnobStyle {
             face: None,
             pointer: None,
             captions: false,
+            readout_above: false,
             cap_shadow: 0.0,
             mod_lane: 0.0,
         }
@@ -245,6 +281,7 @@ impl KnobStyle {
             face: _,
             pointer,
             captions: _,
+            readout_above: _,
             cap_shadow,
             mod_lane,
         } = self;
@@ -263,6 +300,7 @@ impl KnobStyle {
             KnobBody::Floating { shadow } => k.u64(2).f32(shadow),
             KnobBody::Outline { rim } => k.u64(3).f32(rim),
             KnobBody::Hollow => k.u64(4),
+            KnobBody::Machined => k.u64(5),
         };
         match pointer {
             Some(Pointer {
@@ -574,8 +612,9 @@ impl KnobFace<'_> {
         self.args.mod_reach = Some(reach);
         self
     }
-    /// Tick marks at the normalized snap positions `at` on a [`KnobBody::Donut`] ring: faint at
-    /// rest, brighter while `active` (snapping live). More than [`MAX_TICKS`] draws none.
+    /// Tick marks at the normalized snap positions `at` on [`KnobBody::Donut`],
+    /// [`KnobBody::Machined`], and [`KnobBody::Floating`] faces: faint at rest, brighter while
+    /// `active` (snapping live). More than [`MAX_TICKS`] draws none.
     #[must_use]
     pub fn ticks(mut self, at: &[f32], active: bool) -> Self {
         self.args.ticks = Ticks::new(at, active);
@@ -691,20 +730,38 @@ struct FacePalette {
     mark: Option<Color>,
     detent: Option<Color>,
     mod_c: Option<Color>,
-    /// Resolved radial tick appearance on a [`KnobBody::Donut`] ring.
+    /// Resolved radial tick appearance on [`KnobBody::Donut`], [`KnobBody::Machined`], and
+    /// [`KnobBody::Floating`] faces.
     notch: Option<Notch>,
+    /// Resolved 5-layer machined cap, bevel, rim, and pointer groove colors for
+    /// [`KnobBody::Machined`].
+    machined: Option<MachinedPalette>,
 }
 
-/// Resolved snap-increment notch colour for a [`KnobBody::Donut`] ring.
+/// Resolved snap-increment notch colour.
 #[derive(Debug, Clone, Copy)]
 struct Notch {
     color: Color,
 }
 
+/// Resolved colors for [`KnobBody::Machined`] cap layers and rim-inset pointer groove.
+#[derive(Debug, Clone, Copy)]
+struct MachinedPalette {
+    cap: Color,
+    bevel_hi: Color,
+    bevel_lo: Color,
+    rim: Color,
+    pointer: Color,
+    pointer_backing: Option<Color>,
+}
+
 fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
     let s = a.style;
     let hollow = matches!(s.body, KnobBody::Hollow);
+    let machined = matches!(s.body, KnobBody::Machined);
     let ink = t.tone(Tone::Ink);
+    let well = t.tone(Tone::Well);
+    let dark_theme = well.0.l < ink.0.l;
     let arc = if a.hover == 0.0 {
         t.tone(s.arc)
     } else {
@@ -712,6 +769,13 @@ fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
     };
     let track = if hollow {
         ink.with_alpha(0.038 + 0.024 * a.hover)
+    } else if machined {
+        let base = t.tone(s.track);
+        if dark_theme {
+            base.mix(ink, 0.44)
+        } else {
+            base.mix(ink, 0.26)
+        }
     } else {
         t.tone(s.track)
     };
@@ -722,16 +786,54 @@ fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
     });
     let rim = matches!(s.body, KnobBody::Outline { .. })
         .then(|| t.tone(Tone::Dim).mix(ink, a.hover * 0.3).with_alpha(0.55));
+    let face_base = a.ring.or_else(|| s.face.map(|f| t.tone(f)));
+    let machined_pal = machined.then_some(face_base).flatten().map(|base| {
+        let lifted = if a.ring.is_some() {
+            base
+        } else if dark_theme {
+            base.mix(ink, 0.50)
+        } else {
+            base.mix(Color::from_hex(0xFFFFFF), 0.12)
+        };
+        let cap = if a.hover > 0.0 {
+            lifted.mix(Color::from_hex(0xFFFFFF), a.hover * 0.04)
+        } else {
+            lifted
+        };
+        let dark_anchor = if dark_theme {
+            well.mix(Color::from_hex(0x000000), 0.45)
+        } else {
+            ink.mix(Color::from_hex(0x000000), 0.25)
+        };
+        let cap_rim = if dark_theme {
+            well.mix(Color::from_hex(0x000000), 0.25)
+        } else {
+            ink.with_alpha(0.55)
+        };
+        let (pointer, pointer_backing) = if cap.0.l > 0.44 {
+            (dark_anchor, None)
+        } else {
+            (ink, Some(Color::from_hex(0x000000).with_alpha(0.28)))
+        };
+        MachinedPalette {
+            cap,
+            bevel_hi: Color::from_hex(0xFFFFFF).with_alpha(if dark_theme { 0.34 } else { 0.55 }),
+            bevel_lo: Color::from_hex(0x000000).with_alpha(if dark_theme { 0.26 } else { 0.18 }),
+            rim: cap_rim,
+            pointer,
+            pointer_backing,
+        }
+    });
     FacePalette {
         track,
-        face: a.ring.or_else(|| s.face.map(|f| t.tone(f))),
+        face: face_base,
         rim,
         arc,
         ink,
         glyph_c,
         focus: a.focus.then(|| t.tone(t.chrome.focus_ring)),
         mark: s.pointer.map(|p| p.tone.map_or(arc, |c| t.tone(c))),
-        detent: (a.polarity == Polarity::Bipolar).then(|| t.tone(Tone::Dim)),
+        detent: (a.polarity == Polarity::Bipolar && !machined).then(|| t.tone(Tone::Dim)),
         mod_c: a
             .mod_reach
             .map(|m| {
@@ -745,13 +847,20 @@ fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
         notch: (a.ticks.len > 0).then(|| {
             let color = if a.ticks.active {
                 arc.mix(Color::from_hex(0xFFFFFF), 0.15)
+            } else if matches!(s.body, KnobBody::Floating { .. }) {
+                ink.with_alpha(0.32)
+            } else if machined {
+                if dark_theme {
+                    Color::from_hex(0x000000).with_alpha(0.42)
+                } else {
+                    ink.with_alpha(0.34)
+                }
             } else {
-                t.tone(Tone::Well)
-                    .mix(Color::from_hex(0x000000), 0.45)
-                    .with_alpha(0.32)
+                well.mix(Color::from_hex(0x000000), 0.45).with_alpha(0.32)
             };
             Notch { color }
         }),
+        machined: machined_pal,
     }
 }
 
@@ -778,6 +887,17 @@ fn face_key(t: &Tokens, a: &FaceArgs, p: &FacePalette) -> u64 {
         .opt_color(p.detent)
         .opt_color(p.mod_c)
         .opt_color(p.notch.map(|n| n.color));
+    let k = match p.machined {
+        Some(mp) => k
+            .u64(1)
+            .color(mp.cap)
+            .color(mp.bevel_hi)
+            .color(mp.bevel_lo)
+            .color(mp.rim)
+            .color(mp.pointer)
+            .opt_color(mp.pointer_backing),
+        None => k.u64(0),
+    };
     let k = a
         .ticks
         .as_slice()
@@ -869,6 +989,35 @@ fn draw_dial_glyph(out: &mut Vec<Draw>, c: Point, gr: f32, glyph: DialGlyph, gc:
     }
 }
 
+fn draw_ticks(
+    out: &mut Vec<Draw>,
+    c: Point,
+    r0: f32,
+    r1: f32,
+    hair: f32,
+    ticks: Ticks,
+    color: Color,
+) {
+    if r1 <= r0 || r1 <= 0.5 {
+        return;
+    }
+    let pitch = (hair * 3.0) / (r1 * 1.5 * std::f32::consts::PI).max(1.0);
+    let mut last = f32::NEG_INFINITY;
+    for &at in ticks.as_slice() {
+        if at - last < pitch {
+            continue;
+        }
+        last = at;
+        let p0 = on_sweep(c, r0, at);
+        let p1 = on_sweep(c, r1, at);
+        out.push(Draw::stroke(
+            Path::polyline(&[p0, p1]),
+            solid(color),
+            stroke(hair, false),
+        ));
+    }
+}
+
 fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
     let s = a.style;
     let p = *p;
@@ -905,8 +1054,9 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
         }
         let active_ring = ring_r + (active_w - w) * 0.5;
         let floating = matches!(s.body, KnobBody::Floating { .. });
+        let machined = matches!(s.body, KnobBody::Machined);
         let hollow = matches!(s.body, KnobBody::Hollow);
-        let (track_ring, track_w) = if floating {
+        let (track_ring, track_w) = if floating || machined {
             (active_ring, active_w)
         } else {
             (ring_r, w)
@@ -963,6 +1113,17 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                 sweep(c, active_ring, lo, hi),
                 paint,
                 stroke(active_w, s.round),
+            ));
+        } else if machined && polarity == Polarity::Bipolar && active_ring > 0.5 {
+            // Crisp flush 12-o'clock center tick on bipolar machined dials at zero.
+            let half_tick = (((active_w * 0.34).max(1.5))
+                / (active_ring * 1.5 * std::f32::consts::PI).max(1.0)
+                * 0.5)
+                .clamp(0.004, 0.025);
+            out.push(Draw::stroke(
+                sweep(c, active_ring, 0.5 - half_tick, 0.5 + half_tick),
+                solid(p.arc),
+                stroke(active_w, false),
             ));
         }
         // Modulation either rides the arc (`mod_lane == 0`) or runs as a hairline band on the
@@ -1124,6 +1285,11 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                         fill
                     };
                     out.push(Draw::fill(disc(c, cap_r), solid(cap_fill)));
+                    if let Some(n) = p.notch {
+                        let r0 = (active_ring - active_w * 0.32).max(cap_r + hair * 0.5);
+                        let r1 = (active_ring + active_w * 0.48).min(rad);
+                        draw_ticks(&mut out, c, r0, r1, hair, ticks, n.color);
+                    }
                 }
                 KnobBody::Donut {
                     ring: dr,
@@ -1152,22 +1318,112 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                     ));
                     // Flat radial hairline snap ticks across the donut ring.
                     if let Some(n) = p.notch {
-                        let (r0, r1) = (rad * (dr - dw * 0.10), rad * (dr + dw * 0.28));
-                        let pitch = (hair * 3.0) / (r1 * 1.5 * std::f32::consts::PI).max(1.0);
-                        let mut last = f32::NEG_INFINITY;
-                        for &at in ticks.as_slice() {
-                            if at - last < pitch {
-                                continue;
-                            }
-                            last = at;
-                            let p0 = on_sweep(c, r0, at);
-                            let p1 = on_sweep(c, r1, at);
-                            out.push(Draw::stroke(
-                                Path::polyline(&[p0, p1]),
-                                solid(n.color),
-                                stroke(hair, false),
+                        draw_ticks(
+                            &mut out,
+                            c,
+                            rad * (dr - dw * 0.10),
+                            rad * (dr + dw * 0.28),
+                            hair,
+                            ticks,
+                            n.color,
+                        );
+                    }
+                }
+                KnobBody::Machined => {
+                    let cap_r = (ring_r - w / 2.0 - rad * s.inset).max(0.0);
+                    if cap_r > 0.0
+                        && let Some(mp) = p.machined
+                    {
+                        let blk = Color::from_hex(0x000000);
+                        let wht = Color::from_hex(0xFFFFFF);
+                        // Layer 1: tight radial contact shadow lifting the cap cleanly off the
+                        // recessed moat and inner arc edge.
+                        let shadow_outer = (cap_r + w * 0.48 + 1.55).min(rad);
+                        if shadow_outer > cap_r + 0.25 {
+                            let s0 = (cap_r / shadow_outer).clamp(0.0, 0.96);
+                            let at = |frac: f32| (s0 + (1.0 - s0) * frac).min(0.995);
+                            out.push(Draw::fill(
+                                disc(c, shadow_outer),
+                                radial_stops(
+                                    c,
+                                    shadow_outer,
+                                    &[
+                                        (0.0, blk.with_alpha(0.36)),
+                                        (s0, blk.with_alpha(0.36)),
+                                        (at(0.35), blk.with_alpha(0.18)),
+                                        (at(0.72), blk.with_alpha(0.05)),
+                                        (1.0, blk.with_alpha(0.0)),
+                                    ],
+                                ),
                             ));
                         }
+                        // Layer 2: solid matte machined cap fill + vertical machined depth sheen.
+                        out.push(Draw::fill(disc(c, cap_r), solid(mp.cap)));
+                        out.push(Draw::fill(
+                            disc(c, cap_r),
+                            linear_stops(
+                                Point::new(c.x, c.y - cap_r),
+                                Point::new(c.x, c.y + cap_r),
+                                &[
+                                    (0.0, wht.with_alpha(0.07)),
+                                    (0.48, wht.with_alpha(0.0)),
+                                    (1.0, blk.with_alpha(0.10)),
+                                ],
+                            ),
+                        ));
+                        // Layer 3: fine inner top-rim chamfer highlight fading to subtle bottom recess.
+                        let bevel_inset = 0.85_f32.min(cap_r * 0.14);
+                        if cap_r > bevel_inset + 1.5 {
+                            out.push(Draw::stroke(
+                                disc(c, cap_r - bevel_inset),
+                                linear_stops(
+                                    Point::new(c.x, c.y - cap_r),
+                                    Point::new(c.x, c.y + cap_r),
+                                    &[
+                                        (0.0, mp.bevel_hi),
+                                        (0.52, mp.bevel_hi.with_alpha(0.0)),
+                                        (1.0, mp.bevel_lo),
+                                    ],
+                                ),
+                                stroke(bevel_inset, false),
+                            ));
+                        }
+                        // Layer 4: razor-sharp dark outer perimeter edge stroke.
+                        let rim_w = 1.15_f32.min(cap_r * 0.16).max(hair);
+                        out.push(Draw::stroke(
+                            disc(c, cap_r),
+                            solid(mp.rim),
+                            stroke(rim_w, false),
+                        ));
+                        // Layer 5: bolder rim-inset recessed machined pointer groove (always
+                        // Cap::Round, decoupled from outer arc `s.round`).
+                        if s.pointer.is_none() {
+                            let line_w =
+                                (cap_r * 0.22).clamp(1.65, 2.75).min(cap_r * 0.34).max(hair);
+                            let r_outer =
+                                (cap_r - 1.65_f32.min(cap_r * 0.24) - line_w * 0.30).max(0.5);
+                            let r_inner = (cap_r * 0.24).min(r_outer * 0.65);
+                            let p0 = on_sweep(c, r_inner, norm);
+                            let p1 = on_sweep(c, r_outer, norm);
+                            if let Some(backing) = mp.pointer_backing {
+                                out.push(Draw::stroke(
+                                    Path::polyline(&[p0, p1]),
+                                    solid(backing),
+                                    stroke(line_w + 1.15_f32.min(cap_r * 0.14), true),
+                                ));
+                            }
+                            out.push(Draw::stroke(
+                                Path::polyline(&[p0, p1]),
+                                solid(mp.pointer),
+                                stroke(line_w, true),
+                            ));
+                        }
+                    }
+                    // Crisp radial snap ticks around the outer value arc when provided.
+                    if let Some(n) = p.notch {
+                        let r0 = (active_ring - active_w * 0.34).max(cap_r + hair * 0.5);
+                        let r1 = (active_ring + active_w * 0.46).min(rad);
+                        draw_ticks(&mut out, c, r0, r1, hair, ticks, n.color);
                     }
                 }
                 KnobBody::Hollow => {}
@@ -1253,16 +1509,26 @@ fn build_knob(
         face.size(t.size.knob, t.size.knob)
     };
     let el = if let Some((label, text)) = captions {
-        let val = ink_text(t, text, Type::Caption, Face::Mono, t.tone(Tone::Ink));
-        let val = match caption_surf {
-            Some(ref cs) => plane::apply(row([val]).center().pad((t.space.xs, t.space.hair)), cs),
-            None => val,
-        };
-        col([
-            face,
-            ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim)),
-            val,
-        ])
+        if args.style.readout_above {
+            col([
+                face,
+                ink_text(t, text, Type::Caption, Face::Mono, t.tone(Tone::Dim)),
+                ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Ink)),
+            ])
+        } else {
+            let val = ink_text(t, text, Type::Caption, Face::Mono, t.tone(Tone::Ink));
+            let val = match caption_surf {
+                Some(ref cs) => {
+                    plane::apply(row([val]).center().pad((t.space.xs, t.space.hair)), cs)
+                }
+                None => val,
+            };
+            col([
+                face,
+                ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim)),
+                val,
+            ])
+        }
     } else {
         col([face])
     };
@@ -1313,20 +1579,21 @@ impl IntoEl for Knob<'_> {
                 .map_or_else(|| self.v.text(), |(_, s)| s.clone());
             (self.value_pill, text)
         });
-        let caption_surf = (captions.is_some() && !t.chrome.hairline()).then(|| {
-            let mut cs = plane::surface(
-                t,
-                Role::Group,
-                Role::Canvas,
-                Emphasis::Tonal,
-                State::NONE,
-                0.0,
-                0.0,
-            );
-            cs.fill = Some(t.tone(Tone::Field));
-            cs.radius = t.radius.control;
-            cs
-        });
+        let caption_surf =
+            (captions.is_some() && !self.style.readout_above && !t.chrome.hairline()).then(|| {
+                let mut cs = plane::surface(
+                    t,
+                    Role::Group,
+                    Role::Canvas,
+                    Emphasis::Tonal,
+                    State::NONE,
+                    0.0,
+                    0.0,
+                );
+                cs.fill = Some(t.tone(Tone::Field));
+                cs.radius = t.radius.control;
+                cs
+            });
         if self.a11y || show_pill {
             let a11y = self.a11y.then(|| {
                 let label = captions
@@ -1357,6 +1624,7 @@ impl IntoEl for Knob<'_> {
             .u64(fkey)
             .u64(slot)
             .bool(self.fill)
+            .bool(self.style.readout_above)
             .f32(t.space.xxs);
         if !self.fill {
             k = k.f32(t.size.knob);
@@ -1394,5 +1662,326 @@ impl IntoEl for Knob<'_> {
                 None,
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::Rect;
+    use morf::theme::Look;
+    use morf_kit::testing::{Bench, Recorder, pixel};
+
+    fn near(a: [u8; 4], b: [u8; 4], tol: u8) -> bool {
+        a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= tol)
+    }
+
+    fn luma(px: [u8; 4]) -> f32 {
+        0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2])
+    }
+
+    #[test]
+    fn machined_style_anatomy_draws_cleanly_across_sizes_and_themes() {
+        let mut light = Tokens::studio();
+        light.color = morf_kit::Palette::from_look(Look::PaperLight);
+        let themes = [
+            ("graphite", Tokens::graphite()),
+            ("studio", Tokens::studio()),
+            ("light", light),
+        ];
+        for (name, t) in themes {
+            for side in [8.0_f32, 28.0, 44.0, 120.0] {
+                for (polarity, norm) in [
+                    (Polarity::Unipolar, 0.5),
+                    (Polarity::Bipolar, 0.5),
+                    (Polarity::Bipolar, 0.72),
+                    (Polarity::Bipolar, 0.0),
+                ] {
+                    let args = FaceArgs {
+                        style: KnobStyle::machined(),
+                        polarity,
+                        modulation: None,
+                        mod_reach: None,
+                        glyph: None,
+                        norm,
+                        hover: 0.0,
+                        press: 0.0,
+                        focus: false,
+                        ticks: Ticks::NONE,
+                        ring: None,
+                    };
+                    let pal = resolve_face(&t, &args);
+                    assert!(
+                        pal.machined.is_some(),
+                        "{name}: machined palette must resolve"
+                    );
+                    let key = face_key(&t, &args, &pal);
+                    let el = face(&t, &args, &pal, key);
+                    let morf::dsl::ElKind::Canvas(morf::dsl::CanvasContent::Keyed(_, cb)) = el.kind
+                    else {
+                        panic!("knob face must carry a keyed vector canvas");
+                    };
+                    let cmds = (cb.0)(Rect::new(0.0, 0.0, side, side));
+                    assert!(
+                        cmds.len() >= 6,
+                        "{name}@{side}px ({polarity:?} {norm}): expected >= 6 vector draw commands (track, arc/tick, shadow, cap, sheen, rim, pointer), got {}",
+                        cmds.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn machined_face_key_hashes_style_theme_hover_and_custom_cap() {
+        let dark = Tokens::graphite();
+        let mut light = Tokens::studio();
+        light.color = morf_kit::Palette::from_look(Look::PaperLight);
+
+        let base = FaceArgs {
+            style: KnobStyle::machined(),
+            polarity: Polarity::Unipolar,
+            modulation: None,
+            mod_reach: None,
+            glyph: None,
+            norm: 0.5,
+            hover: 0.0,
+            press: 0.0,
+            focus: false,
+            ticks: Ticks::NONE,
+            ring: None,
+        };
+        let k_base = face_key(&dark, &base, &resolve_face(&dark, &base));
+        let k_studio = face_key(
+            &dark,
+            &FaceArgs {
+                style: KnobStyle::studio(),
+                ..base
+            },
+            &resolve_face(
+                &dark,
+                &FaceArgs {
+                    style: KnobStyle::studio(),
+                    ..base
+                },
+            ),
+        );
+        let k_hover = face_key(
+            &dark,
+            &FaceArgs { hover: 1.0, ..base },
+            &resolve_face(&dark, &FaceArgs { hover: 1.0, ..base }),
+        );
+        let k_light = face_key(&light, &base, &resolve_face(&light, &base));
+        let dark_cap_args = FaceArgs {
+            ring: Some(Color::from_hex(0x181A1E)),
+            ..base
+        };
+        let dark_cap_pal = resolve_face(&dark, &dark_cap_args);
+        assert!(
+            dark_cap_pal
+                .machined
+                .and_then(|m| m.pointer_backing)
+                .is_some(),
+            "dark custom cap must enable etched pointer backing for luminance-aware contrast"
+        );
+        let k_custom = face_key(&dark, &dark_cap_args, &dark_cap_pal);
+
+        assert_ne!(
+            k_base, k_studio,
+            "Machined body tag must differ from Studio"
+        );
+        assert_ne!(k_base, k_hover, "hover change must invalidate face key");
+        assert_ne!(k_base, k_light, "theme change must invalidate face key");
+        assert_ne!(
+            k_base, k_custom,
+            "custom cap color must invalidate face key"
+        );
+    }
+
+    #[test]
+    fn machined_pixels_show_distinct_ring_moat_cap_pointer_and_bipolar_center_tick() {
+        let t = Tokens::graphite();
+        let mut b = Bench::new((160.0, 160.0));
+        let mut build = |_: &mut morf::Ui| {
+            let k = knob_face(&t, 0.5)
+                .style(KnobStyle::machined())
+                .polarity(Polarity::Bipolar)
+                .size(120.0);
+            row([k.el().id("mk")])
+                .pad(20.0)
+                .w(Len::Fill)
+                .h(Len::Fill)
+                .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Default::default(), &mut build);
+        let r = b.rect("mk");
+        let px = b.render(2.0);
+        let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let rad = r.w.min(r.h) * 0.5;
+
+        // 12 o'clock on the outer ring: crisp bipolar zero center tick in accent tone.
+        let p_tick = on_sweep(c, rad * 0.865, 0.5);
+        // 3 o'clock on the outer ring: unfilled track.
+        let p_track = on_sweep(c, rad * 0.865, 0.833);
+        // 3 o'clock inside the recessed moat (r = 0.715 R).
+        let p_moat = on_sweep(c, rad * 0.715, 0.833);
+        // 3 o'clock on the matte machined cap (r = 0.35 R).
+        let p_cap = on_sweep(c, rad * 0.35, 0.833);
+        // 12 o'clock along the dark recessed pointer groove (r = 0.42 R).
+        let p_ptr = on_sweep(c, rad * 0.42, 0.5);
+
+        let c_tick = pixel(&px, p_tick.x * 2.0, p_tick.y * 2.0);
+        let c_track = pixel(&px, p_track.x * 2.0, p_track.y * 2.0);
+        let c_moat = pixel(&px, p_moat.x * 2.0, p_moat.y * 2.0);
+        let c_cap = pixel(&px, p_cap.x * 2.0, p_cap.y * 2.0);
+        let c_ptr = pixel(&px, p_ptr.x * 2.0, p_ptr.y * 2.0);
+
+        assert!(
+            luma(c_tick) > luma(c_track) + 35.0,
+            "bipolar center tick must stand out brightly over track: tick={c_tick:?} track={c_track:?}"
+        );
+        assert!(
+            luma(c_cap) > luma(c_moat) + 50.0,
+            "matte machined cap must lift cleanly above dark moat: cap={c_cap:?} moat={c_moat:?}"
+        );
+        assert!(
+            luma(c_track) > luma(c_moat) + 25.0,
+            "outer ring track must stay distinct from recessed moat: track={c_track:?} moat={c_moat:?}"
+        );
+        assert!(
+            luma(c_cap) > luma(c_ptr) + 55.0,
+            "dark recessed pointer groove must contrast sharply against matte cap: cap={c_cap:?} ptr={c_ptr:?}"
+        );
+    }
+
+    #[test]
+    fn readout_above_orders_readout_before_label_and_preserves_default_order() {
+        let t = Tokens::graphite();
+        let build_order = |readout_above: bool| {
+            let mut v = Recorder::new("vol", 0.5);
+            let mut ui = morf::Ui::new(Look::StudioDark);
+            ui.set_accessibility(true);
+            let el = knob(&mut ui, &t, &mut v)
+                .style(KnobStyle {
+                    readout_above,
+                    ..KnobStyle::machined()
+                })
+                .el();
+            assert_eq!(
+                el.children.len(),
+                3,
+                "captions must emit [face, first, second]"
+            );
+            let text_of = |child: &El| match &child.kind {
+                morf::dsl::ElKind::Text(s) => s.as_str().to_owned(),
+                other => panic!("expected caption text node, got {other:?}"),
+            };
+            (text_of(&el.children[1]), text_of(&el.children[2]))
+        };
+
+        let (above_1, above_2) = build_order(true);
+        assert_eq!(
+            above_1, "0.50",
+            "readout_above=true must put value readout first"
+        );
+        assert_eq!(above_2, "vol", "readout_above=true must put label second");
+
+        let (def_1, def_2) = build_order(false);
+        assert_eq!(def_1, "vol", "readout_above=false must keep label first");
+        assert_eq!(
+            def_2, "0.50",
+            "readout_above=false must keep value readout second"
+        );
+
+        // Memoized knob elements must invalidate their cache and re-render when `readout_above` flips.
+        let mut t_fonts = t;
+        morf_kit_data::studio_fonts::apply_studio_fonts(&mut t_fonts);
+        let mut v = Recorder::new("vol", 0.5);
+        let mut b = Bench::new((120.0, 120.0));
+        let mut render_mode = |readout_above: bool| {
+            let mut build = |ui: &mut morf::Ui| {
+                row([knob(ui, &t_fonts, &mut v)
+                    .style(KnobStyle {
+                        readout_above,
+                        ..KnobStyle::machined()
+                    })
+                    .el()])
+                .pad(12.0)
+                .w(Len::Fill)
+                .h(Len::Fill)
+                .fill(t_fonts.tone(Tone::Canvas))
+            };
+            b.frame(Default::default(), &mut build);
+            b.render(1.0)
+        };
+        let px_above = render_mode(true);
+        let px_below = render_mode(false);
+        assert_ne!(
+            px_above.data(),
+            px_below.data(),
+            "flipping readout_above on a memoized knob must invalidate cache and change pixels"
+        );
+    }
+
+    #[test]
+    fn knob_face_ticks_render_on_machined_and_floating_bodies() {
+        let marks = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let too_many: Vec<f32> = (0..=MAX_TICKS)
+            .map(|i| i as f32 / MAX_TICKS as f32)
+            .collect();
+
+        for (name, t, style, probe_r) in [
+            (
+                "machined",
+                Tokens::graphite(),
+                KnobStyle::machined(),
+                0.865_f32,
+            ),
+            ("floating", Tokens::studio(), KnobStyle::studio(), 0.85_f32),
+        ] {
+            let render = |ticks: Option<(&[f32], bool)>| {
+                let mut b = Bench::new((140.0, 140.0));
+                let mut build = |_: &mut morf::Ui| {
+                    let mut k = knob_face(&t, 0.20).style(style).size(100.0);
+                    if let Some((at, active)) = ticks {
+                        k = k.ticks(at, active);
+                    }
+                    row([k.el().id("tk")])
+                        .pad(20.0)
+                        .w(Len::Fill)
+                        .h(Len::Fill)
+                        .fill(t.tone(Tone::Canvas))
+                };
+                b.frame(Default::default(), &mut build);
+                (b.rect("tk"), b.render(2.0))
+            };
+
+            let (r, px_plain) = render(None);
+            let (_, px_rest) = render(Some((&marks, false)));
+            let (_, px_active) = render(Some((&marks, true)));
+            let (_, px_dense) = render(Some((&too_many, true)));
+
+            let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+            let rad = r.w.min(r.h) * 0.5;
+            // Tick at 0.5 (12 o'clock) sits cleanly on the unfilled outer ring track.
+            let p = on_sweep(c, rad * probe_r, 0.5);
+            let plain = pixel(&px_plain, p.x * 2.0, p.y * 2.0);
+            let rest = pixel(&px_rest, p.x * 2.0, p.y * 2.0);
+            let active = pixel(&px_active, p.x * 2.0, p.y * 2.0);
+            let dense = pixel(&px_dense, p.x * 2.0, p.y * 2.0);
+
+            assert!(
+                !near(rest, plain, 8),
+                "{name}: resting snap tick must contrast against outer arc: rest={rest:?} plain={plain:?}"
+            );
+            assert!(
+                luma(active) > luma(rest) + 15.0 && !near(active, plain, 15),
+                "{name}: active snap tick must draw brighter than resting tick: active={active:?} rest={rest:?} plain={plain:?}"
+            );
+            assert_eq!(
+                dense, plain,
+                "{name}: more than MAX_TICKS ({MAX_TICKS}) ticks must draw none"
+            );
+        }
     }
 }
