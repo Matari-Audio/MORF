@@ -146,12 +146,35 @@ trait HostBackend {
     fn run_platform_specific_checks(&mut self);
 }
 
+/// Cold software-GPU (lavapipe LLVM JIT / WARP) first-frame pipeline compilation on CI runners can
+/// exceed 5 s in debug test builds; `wait_until` still returns as soon as Frame 2 publishes rects.
+const INITIAL_LAYOUT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Opening a child popup allocates a new native window + swapchain and renders its initial frame.
+const POPUP_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Post-reopen window + swapchain creation and initial layout frame under software-GPU CI.
+const REOPEN_LAYOUT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Layout, resize, and DPI scale propagation waits under loaded software-GPU CI runners.
+const LAYOUT_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Interactive focus, key, click, context-menu, and child-teardown assertion waits.
+const INTERACTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+const REQUIRED_INITIAL_WIDGETS: [&str; 8] = [
+    "knob_gain",
+    "note_input",
+    "num_drive",
+    "ctx_target",
+    "ctx_bg_btn",
+    "scroll_contract_v",
+    "scroll_contract_h",
+    "toggle_popup",
+];
+
 fn snap<H: HostBackend>(h: &H) -> ContractSnapshot {
     h.probe().snapshot()
 }
 
 fn widget_center<H: HostBackend>(h: &mut H, id: &str) -> (f32, f32) {
-    let ok = h.wait_until(Duration::from_secs(3), |host| {
+    let ok = h.wait_until(LAYOUT_UPDATE_TIMEOUT, |host| {
         host.probe().snapshot().center_of(id).is_some()
     });
     assert!(ok, "timed out waiting for layout rect of widget `{id}`");
@@ -203,7 +226,7 @@ fn assert_os_focus<H: HostBackend>(h: &mut H, expected: FocusOwner, context: &st
     if !h.session_supports_os_focus() {
         return;
     }
-    let ok = h.wait_until(Duration::from_secs(2), |host| {
+    let ok = h.wait_until(INTERACTION_TIMEOUT, |host| {
         host.os_focus_owner() == expected
     });
     let actual = h.os_focus_owner();
@@ -219,21 +242,35 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     println!("[os_host_interaction] Starting real-OS contract suite on {plat}");
 
     // Ensure initial layout rects are ready.
-    let ready = h.wait_until(Duration::from_secs(5), |host| {
+    let layout_start = Instant::now();
+    let ready = h.wait_until(INITIAL_LAYOUT_TIMEOUT, |host| {
         let s = host.probe().snapshot();
         s.frames_built >= 1
-            && s.center_of("knob_gain").is_some()
-            && s.center_of("note_input").is_some()
-            && s.center_of("num_drive").is_some()
-            && s.center_of("ctx_target").is_some()
-            && s.center_of("ctx_bg_btn").is_some()
-            && s.center_of("scroll_contract_v").is_some()
-            && s.center_of("scroll_contract_h").is_some()
-            && s.center_of("toggle_popup").is_some()
+            && REQUIRED_INITIAL_WIDGETS
+                .iter()
+                .all(|id| s.center_of(id).is_some())
     });
-    assert!(
-        ready,
-        "[{plat}] editor failed to build initial layout rects"
+    let layout_elapsed = layout_start.elapsed();
+    if !ready {
+        let s = snap(h);
+        let missing: Vec<&str> = REQUIRED_INITIAL_WIDGETS
+            .iter()
+            .copied()
+            .filter(|id| s.center_of(id).is_none())
+            .collect();
+        panic!(
+            "[{plat}] editor failed to build initial layout rects after {:.3}s (timeout={}s, frames_built={}, rects_present={}, viewport={:?}, missing={missing:?})",
+            layout_elapsed.as_secs_f64(),
+            INITIAL_LAYOUT_TIMEOUT.as_secs(),
+            s.frames_built,
+            s.rects.len(),
+            s.viewport_logical,
+        );
+    }
+    println!(
+        "[os_host_interaction] Initial layout ready on {plat} in {:.3}s (frames_built={})",
+        layout_elapsed.as_secs_f64(),
+        snap(h).frames_built,
     );
 
     // -------------------------------------------------------------------------
@@ -259,7 +296,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // -------------------------------------------------------------------------
     click_widget(h, "note_input", 1, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             let s = host.probe().snapshot();
             s.focus_is_text && s.focused_id.as_deref() == Some("note_input")
         }),
@@ -295,7 +332,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     let commits_before = snap(h).note_commits;
     h.send_key_to_plugin(TestKey::Enter, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             let s = host.probe().snapshot();
             s.note_commits > commits_before && !s.focus_is_text
         }),
@@ -316,7 +353,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // Escape revert + focus release.
     click_widget(h, "note_input", 1, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             host.probe().snapshot().focus_is_text
         }),
         "[{plat}] re-focusing note_input failed"
@@ -325,7 +362,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     let cancels_before = snap(h).note_cancels;
     h.send_key_to_plugin(TestKey::Escape, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             let s = host.probe().snapshot();
             s.note_cancels > cancels_before && !s.focus_is_text
         }),
@@ -348,13 +385,13 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     h.shared().set_note_text("Café");
     h.pump_and_wait_frames(2);
     click_widget(h, "note_input", 1, TestMods::default());
-    assert!(h.wait_until(Duration::from_secs(2), |host| {
+    assert!(h.wait_until(INTERACTION_TIMEOUT, |host| {
         host.probe().snapshot().focus_is_text
     }));
     h.send_key_to_plugin(TestKey::Backspace, TestMods::default());
     h.pump_and_wait_frames(1);
     h.send_key_to_plugin(TestKey::Enter, TestMods::default());
-    assert!(h.wait_until(Duration::from_secs(2), |host| {
+    assert!(h.wait_until(INTERACTION_TIMEOUT, |host| {
         !host.probe().snapshot().focus_is_text
     }));
     assert_eq!(
@@ -379,7 +416,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     );
     click_widget(h, "num_drive", 1, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             let s = host.probe().snapshot();
             s.focus_is_text && s.focused_id.as_deref() == Some("num_drive")
         }),
@@ -391,7 +428,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     let num_commits_before = snap(h).num_commits;
     h.send_key_to_plugin(TestKey::Enter, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             let s = host.probe().snapshot();
             s.num_commits > num_commits_before && !s.focus_is_text
         }),
@@ -410,14 +447,14 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
 
     // Esc revert in numeric box must NOT mutate Drive.
     click_widget(h, "num_drive", 1, TestMods::default());
-    assert!(h.wait_until(Duration::from_secs(2), |host| {
+    assert!(h.wait_until(INTERACTION_TIMEOUT, |host| {
         host.probe().snapshot().focus_is_text
     }));
     type_ascii(h, "0.10");
     let num_cancels_before = snap(h).num_cancels;
     h.send_key_to_plugin(TestKey::Escape, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             let s = host.probe().snapshot();
             s.num_cancels > num_cancels_before && !s.focus_is_text
         }),
@@ -512,7 +549,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     );
     let (dcx, dcy) = (gx - 10.0, gy - 10.0);
     double_click_at(h, dcx, dcy);
-    let reset_ok = h.wait_until(Duration::from_secs(2), |host| {
+    let reset_ok = h.wait_until(INTERACTION_TIMEOUT, |host| {
         host.shared().gain_db.value().abs() < 0.05
     });
     assert!(
@@ -607,7 +644,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // Right-click opens context menu, pick "Boost Gain".
     click_widget(h, "ctx_target", 3, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             let s = host.probe().snapshot();
             s.ctx_menu_open && s.center_of("ctx_item_boost").is_some()
         }),
@@ -615,7 +652,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     );
     click_widget(h, "ctx_item_boost", 1, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             let s = host.probe().snapshot();
             !s.ctx_menu_open && s.ctx_last_action.as_deref() == Some("boost")
         }),
@@ -625,12 +662,12 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
 
     // Open context menu again, dismiss with Escape.
     click_widget(h, "ctx_target", 3, TestMods::default());
-    assert!(h.wait_until(Duration::from_secs(2), |host| {
+    assert!(h.wait_until(INTERACTION_TIMEOUT, |host| {
         host.probe().snapshot().ctx_menu_open
     }));
     h.send_key_to_plugin(TestKey::Escape, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             !host.probe().snapshot().ctx_menu_open
         }),
         "[{plat}] Escape must dismiss open context menu"
@@ -640,7 +677,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // menu MUST dismiss AND ctx_bg_clicks MUST stay 1 (zero click-through!).
     let (bgx, bgy) = widget_center(h, "ctx_bg_btn");
     click_widget(h, "ctx_target", 3, TestMods::default());
-    assert!(h.wait_until(Duration::from_secs(2), |host| {
+    assert!(h.wait_until(INTERACTION_TIMEOUT, |host| {
         let s = host.probe().snapshot();
         s.ctx_menu_open && s.rects.contains_key("ctx_menu")
     }));
@@ -658,7 +695,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     );
     click_at(h, 1, bgx, bgy, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             !host.probe().snapshot().ctx_menu_open
         }),
         "[{plat}] outside click must dismiss context menu"
@@ -676,7 +713,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // Scenario 7: Child/popup window open, real UserIntent, OS click & teardown
     // -------------------------------------------------------------------------
     click_widget(h, "toggle_popup", 1, TestMods::default());
-    let popup_opened = h.wait_until(Duration::from_secs(3), |host| {
+    let popup_opened = h.wait_until(POPUP_OPEN_TIMEOUT, |host| {
         let s = host.probe().snapshot();
         host.editor().plugin_window_count() == 1
             && s.popup_frames >= 1
@@ -703,7 +740,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     let clicks_before = snap(h).popup_clicks;
     h.click_popup_action(px, py);
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             host.probe().snapshot().popup_clicks > clicks_before
         }),
         "[{plat}] clicking popup_action inside child popup must deliver OS input (clicks={})",
@@ -711,7 +748,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     );
     click_widget(h, "toggle_popup", 1, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(2), |host| {
+        h.wait_until(INTERACTION_TIMEOUT, |host| {
             host.editor().plugin_window_count() == 0
         }),
         "[{plat}] second click on toggle_popup must close child popup"
@@ -719,7 +756,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // Reopen popup so Scenario 8 also verifies parent close tears down open popups cleanly.
     click_widget(h, "toggle_popup", 1, TestMods::default());
     assert!(
-        h.wait_until(Duration::from_secs(3), |host| {
+        h.wait_until(POPUP_OPEN_TIMEOUT, |host| {
             host.editor().plugin_window_count() == 1
         }),
         "[{plat}] reopening child popup before parent close failed"
@@ -733,7 +770,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // -------------------------------------------------------------------------
     h.resize_host_and_editor(920, 620);
     assert!(
-        h.wait_until(Duration::from_secs(3), |host| {
+        h.wait_until(LAYOUT_UPDATE_TIMEOUT, |host| {
             let (w, h_px) = host.editor().size();
             let (vw, vh) = host.probe().snapshot().viewport_logical;
             w == 920 && h_px == 620 && (vw - 920.0).abs() <= 2.0 && (vh - 620.0).abs() <= 2.0
@@ -745,7 +782,7 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
 
     h.set_scale_factor(1.5);
     assert!(
-        h.wait_until(Duration::from_secs(3), |host| {
+        h.wait_until(LAYOUT_UPDATE_TIMEOUT, |host| {
             (host.probe().snapshot().viewport_effective_dpi - 1.5).abs() < 0.05
         }),
         "[{plat}] set_scale_factor(1.5) did not propagate (effective_dpi={}, os_dpi={}, window_scale={:?})",
@@ -1112,7 +1149,9 @@ mod x11_host {
         }
 
         fn wait_for_child_window(dpy: DisplayPtr, parent: Window, exclude: Window) -> Window {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            const CHILD_WINDOW_TIMEOUT: Duration = Duration::from_secs(15);
+            let started = Instant::now();
+            let deadline = started + CHILD_WINDOW_TIMEOUT;
             while Instant::now() < deadline {
                 // SAFETY: `XQueryTree` writes a freshly allocated child window array freed via `XFree`.
                 let found = unsafe {
@@ -1143,7 +1182,10 @@ mod x11_host {
                 }
                 thread::sleep(Duration::from_millis(10));
             }
-            panic!("timed out waiting for embedded X11 child window under parent {parent:#x}");
+            panic!(
+                "timed out after {:.3}s waiting for embedded X11 child window under parent {parent:#x}",
+                started.elapsed().as_secs_f64()
+            );
         }
 
         fn next_time(&mut self) -> c_ulong {
@@ -1446,7 +1488,7 @@ mod x11_host {
             // 1. Direct Space sent to host parent window arrives cleanly.
             let parent = self.parent;
             self.send_key_to_window(parent, TestKey::Space, TestMods::default());
-            let direct_ok = self.wait_until(Duration::from_secs(1), |host| {
+            let direct_ok = self.wait_until(INTERACTION_TIMEOUT, |host| {
                 host.drain_parent_events().contains(&XK_SPACE)
             });
             assert!(direct_ok, "X11 host parent must receive direct XK_space");
@@ -1456,7 +1498,7 @@ mod x11_host {
             if test_child_forwarding {
                 let child = self.child;
                 self.send_key_to_window(child, TestKey::Space, TestMods::default());
-                let forwarded_ok = self.wait_until(Duration::from_secs(2), |host| {
+                let forwarded_ok = self.wait_until(INTERACTION_TIMEOUT, |host| {
                     host.drain_parent_events().contains(&XK_SPACE)
                 });
                 assert!(
@@ -1511,7 +1553,7 @@ mod x11_host {
             assert_eq!(self.editor.plugin_window_count(), 0);
             // Verify the X server actually destroyed the closed embedded child window (zero leak)
             // before reopening (the X server may recycle the same XID for the next client).
-            let destroyed = self.wait_until(Duration::from_secs(2), |host| {
+            let destroyed = self.wait_until(INTERACTION_TIMEOUT, |host| {
                 // SAFETY: `XQueryTree` writes a child array freed via `XFree`.
                 unsafe {
                     let mut root_ret: Window = 0;
@@ -1559,15 +1601,21 @@ mod x11_host {
             );
             assert!(self.editor.is_open());
             self.child = Self::wait_for_child_window(self.dpy, self.parent, 0);
-            assert!(self.wait_until(Duration::from_secs(3), |host| {
-                host.probe.snapshot().frames_built > frames_before
-                    && host.probe.snapshot().center_of("ctx_bg_btn").is_some()
-            }));
+            let reopened = self.wait_until(REOPEN_LAYOUT_TIMEOUT, |host| {
+                let s = host.probe.snapshot();
+                s.frames_built > frames_before && s.center_of("ctx_bg_btn").is_some()
+            });
+            assert!(
+                reopened,
+                "reopened X11 editor did not rebuild layout rects (frames_before={frames_before}, frames_now={}, has_ctx_bg_btn={})",
+                self.probe.snapshot().frames_built,
+                self.probe.snapshot().center_of("ctx_bg_btn").is_some(),
+            );
         }
 
         fn click_popup_action(&mut self, lx: f32, ly: f32) {
             let mut popup_win = 0;
-            let found = self.wait_until(Duration::from_secs(2), |host| {
+            let found = self.wait_until(POPUP_OPEN_TIMEOUT, |host| {
                 if let Some(w) = host.find_popup_window() {
                     popup_win = w;
                     true
@@ -2303,16 +2351,22 @@ mod win32_host {
                 !self.child.is_null(),
                 "expected new Win32 child HWND after reopen"
             );
-            assert!(self.wait_until(Duration::from_secs(3), |host| {
-                host.probe.snapshot().frames_built > frames_before
-                    && host.probe.snapshot().center_of("ctx_bg_btn").is_some()
-            }));
+            let reopened = self.wait_until(REOPEN_LAYOUT_TIMEOUT, |host| {
+                let s = host.probe.snapshot();
+                s.frames_built > frames_before && s.center_of("ctx_bg_btn").is_some()
+            });
+            assert!(
+                reopened,
+                "reopened Win32 editor did not rebuild layout rects (frames_before={frames_before}, frames_now={}, has_ctx_bg_btn={})",
+                self.probe.snapshot().frames_built,
+                self.probe.snapshot().center_of("ctx_bg_btn").is_some(),
+            );
         }
 
         fn click_popup_action(&mut self, lx: f32, ly: f32) {
             let popup_title = wide("MORF Metaplugin Popup");
             let mut popup_hwnd: Hwnd = null_mut();
-            let found = self.wait_until(Duration::from_secs(2), |_host| {
+            let found = self.wait_until(POPUP_OPEN_TIMEOUT, |_host| {
                 // SAFETY: Lookup top-level Win32 popup HWND by exact window title.
                 popup_hwnd = unsafe { FindWindowW(null(), popup_title.as_ptr()) };
                 !popup_hwnd.is_null()
@@ -3106,16 +3160,22 @@ mod appkit_host {
             assert!(self.editor.is_open());
             self.pump_once();
             self.child_view = Self::find_child_view(self.parent_view);
-            assert!(self.wait_until(Duration::from_secs(3), |host| {
-                host.probe.snapshot().frames_built > frames_before
-                    && host.probe.snapshot().center_of("ctx_bg_btn").is_some()
-            }));
+            let reopened = self.wait_until(REOPEN_LAYOUT_TIMEOUT, |host| {
+                let s = host.probe.snapshot();
+                s.frames_built > frames_before && s.center_of("ctx_bg_btn").is_some()
+            });
+            assert!(
+                reopened,
+                "reopened AppKit editor did not rebuild layout rects (frames_before={frames_before}, frames_now={}, has_ctx_bg_btn={})",
+                self.probe.snapshot().frames_built,
+                self.probe.snapshot().center_of("ctx_bg_btn").is_some(),
+            );
         }
 
         fn click_popup_action(&mut self, lx: f32, ly: f32) {
             let mut popup_win: Id = null_mut();
             let mut popup_view: Id = null_mut();
-            let found = self.wait_until(Duration::from_secs(2), |_host| {
+            let found = self.wait_until(POPUP_OPEN_TIMEOUT, |_host| {
                 // SAFETY: Inspect `[NSApp windows]` on the macOS main thread to locate the live
                 // popup NSWindow titled `"MORF Metaplugin Popup"`.
                 unsafe {
