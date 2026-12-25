@@ -1,7 +1,7 @@
 //! Integration tests for `ResponsePlotCanvas`, `BipolarMeter`, axis helpers, `PlotCrosshair`,
 //! `AxisReadout`, `BandFocusOverlay`, and `ReferenceGuide`.
 
-use morf::prelude::{Color, Id, Input, Len, Size, Ui, Vec2, block, stack};
+use morf::prelude::{Color, Id, Input, Len, Size, Ui, Vec2, block, col, row, stack};
 use morf::raw::{Draw, PaintCmd};
 use morf_kit::testing::{Bench, pixel};
 use morf_kit::{Tokens, Tone};
@@ -29,6 +29,98 @@ fn response_plot_canvas_fills_stack_without_zero_width_collapse() {
     assert!(
         (r.w - 480.0).abs() < 0.5 && (r.h - 240.0).abs() < 0.5,
         "ResponsePlotCanvas::el() inside stack! must fill parent instead of collapsing to 0 width: {r:?}"
+    );
+}
+
+#[test]
+fn response_plot_canvas_default_fills_stack_and_flex_and_honors_compact_overrides() {
+    let t = Tokens::studio();
+
+    // 1. Default (empty dynamic layer) fills a stack without 0-width / 0-height collapse.
+    let mut b_empty = Bench::new((480.0, 240.0));
+    b_empty.frame(Input::default(), &mut |_| {
+        stack([ResponsePlotCanvas::default().el().id("empty-plot")])
+            .w(Len::Fill)
+            .h(Len::Fill)
+    });
+    let r_empty = b_empty.rect("empty-plot");
+    assert!(
+        (r_empty.w - 480.0).abs() < 0.5 && (r_empty.h - 240.0).abs() < 0.5,
+        "ResponsePlotCanvas::default().el() inside stack! must fill parent: {r_empty:?}"
+    );
+
+    // 2. Bounded flex column and row fill remaining space without collapsing.
+    let mut b_col = Bench::new((400.0, 240.0));
+    b_col.frame(Input::default(), &mut |_| {
+        col([
+            block(Len::Fill, 40.0).fixed(),
+            ResponsePlotCanvas::default().el().id("col-plot"),
+            block(Len::Fill, 40.0).fixed(),
+        ])
+        .full()
+    });
+    let r_col = b_col.rect("col-plot");
+    assert!(
+        (r_col.w - 400.0).abs() < 0.5 && (r_col.h - 160.0).abs() < 0.5,
+        "ResponsePlotCanvas in bounded flex col must fill remaining height: {r_col:?}"
+    );
+
+    let mut b_row = Bench::new((400.0, 120.0));
+    b_row.frame(Input::default(), &mut |_| {
+        row([
+            block(80.0, Len::Fill).fixed(),
+            ResponsePlotCanvas::from_tokens(&t)
+                .curve(vec![(0.0, 0.5), (1.0, 0.5)])
+                .el()
+                .id("row-plot"),
+        ])
+        .full()
+    });
+    let r_row = b_row.rect("row-plot");
+    assert!(
+        (r_row.w - 320.0).abs() < 0.5 && (r_row.h - 120.0).abs() < 0.5,
+        "ResponsePlotCanvas in bounded flex row must fill remaining width: {r_row:?}"
+    );
+
+    // 3. Explicit compact sparkline overrides (.w / .h) are honored on empty and populated plots.
+    let mut b_compact = Bench::new((400.0, 200.0));
+    b_compact.frame(Input::default(), &mut |_| {
+        col([
+            ResponsePlotCanvas::default()
+                .el()
+                .w(160.0)
+                .h(24.0)
+                .id("compact-empty"),
+            ResponsePlotCanvas::from_tokens(&t)
+                .curve(vec![(0.0, 0.8), (0.5, 0.4), (1.0, 0.2)])
+                .el()
+                .w(180.0)
+                .h(24.0)
+                .id("compact-populated"),
+            stack([ResponsePlotCanvas::from_tokens(&t)
+                .curve(vec![(0.0, 0.7), (1.0, 0.3)])
+                .el()
+                .full()])
+            .w(Len::Fill)
+            .h(24.0)
+            .id("compact-sparkline-wrapper"),
+        ])
+        .full()
+    });
+    let r_ce = b_compact.rect("compact-empty");
+    let r_cp = b_compact.rect("compact-populated");
+    let r_sw = b_compact.rect("compact-sparkline-wrapper");
+    assert!(
+        (r_ce.w - 160.0).abs() < 0.5 && (r_ce.h - 24.0).abs() < 0.5,
+        "compact empty ResponsePlotCanvas must honor .w(160.0).h(24.0): {r_ce:?}"
+    );
+    assert!(
+        (r_cp.w - 180.0).abs() < 0.5 && (r_cp.h - 24.0).abs() < 0.5,
+        "compact populated ResponsePlotCanvas must honor .w(180.0).h(24.0): {r_cp:?}"
+    );
+    assert!(
+        (r_sw.w - 400.0).abs() < 0.5 && (r_sw.h - 24.0).abs() < 0.5,
+        "compact sparkline stack wrapper must honor .h(24.0): {r_sw:?}"
     );
 }
 

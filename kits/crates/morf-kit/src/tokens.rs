@@ -178,19 +178,44 @@ impl Palette {
 
     /// The `k`-th categorical colour: four hues 90° apart (from the accent's) on each of four
     /// lightness levels stepped from the ink toward the canvas, the levels' hues interleaved.
-    /// Same-level colours differ by hue, neighbouring levels by lightness; once gamut-mapped every
-    /// pair stays ≥ [`SERIES_GAP`] ΔEok apart in every look.
+    /// Same-level colours differ by hue and neighbouring levels by lightness. On dark grounds
+    /// (`canvas.l <= ink.l`) the levels stay inside the saturated sRGB corridor at least
+    /// `0.25` L above `canvas` (proportionally capped on narrow/mid-tone spans so low-glare dark
+    /// themes never lose the dimmest level into the background); light grounds keep the symmetric
+    /// `ink.l + 0.15 + 0.14 * level` ladder. Once gamut-mapped every pair stays ≥ [`SERIES_GAP`]
+    /// ΔEok apart in every look.
     #[must_use]
     pub fn series(&self, k: u8) -> Color {
+        const CANVAS_FLOOR: f32 = 0.25;
+        const DARK_MIN_L: f32 = 0.42;
+        const DARK_MAX_L: f32 = 0.80;
+
         let k = k % SERIES;
         let level = f32::from(k % 4);
-        let toward = if self.canvas.0.l > self.ink.0.l {
-            1.0
-        } else {
-            -1.0
+        let finite_l = |v: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                fallback
+            }
         };
-        let l = self.ink.0.l + toward * (0.15 + 0.14 * level);
-        let h = self.accent.0.h + f32::from(k / 4) * 90.0 + level * 22.5;
+        let canvas_l = finite_l(self.canvas.0.l, 0.2);
+        let ink_l = finite_l(self.ink.0.l, 0.9);
+        let l = if canvas_l > ink_l {
+            ink_l + (0.15 + 0.14 * level)
+        } else {
+            let span = ink_l - canvas_l;
+            let floor = CANVAS_FLOOR.min(span * 0.46);
+            let far = (canvas_l + floor).max(DARK_MIN_L).min(ink_l);
+            let near = ink_l.min(DARK_MAX_L).max(far);
+            near + (far - near) * (level / 3.0)
+        };
+        let base_h = if self.accent.0.h.is_finite() {
+            self.accent.0.h
+        } else {
+            0.0
+        };
+        let h = base_h + f32::from(k / 4) * 90.0 + level * 22.5;
         Color::oklch(l.clamp(0.0, 1.0), 0.18, h.rem_euclid(360.0))
     }
 

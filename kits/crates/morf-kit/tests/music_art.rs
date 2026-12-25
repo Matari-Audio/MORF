@@ -5,9 +5,10 @@
 mod common;
 
 use common::{HEAD, NOTEHEAD, UPM, music_tokens, staff};
-use morf::prelude::{Look, col};
+use morf::prelude::{Color, Look, col};
+use morf::theme::ThemeSpec;
 use morf_kit::testing::{Bench, pixel};
-use morf_kit::{Face, Ink, SERIES, SERIES_GAP, Shape, Tokens, Tone, art, delta_e};
+use morf_kit::{Face, Ink, Palette, SERIES, SERIES_GAP, Shape, Tokens, Tone, art, delta_e};
 
 fn near(a: [u8; 4], b: [u8; 4], tol: u8) -> bool {
     a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= tol)
@@ -266,6 +267,139 @@ fn series_inks_stay_apart_and_paint_what_they_name() {
             assert!(
                 near(got, t.ink(Ink::Series(k)).to_srgb_rgba8(), 2),
                 "{scale}x series {k}: {got:?}"
+            );
+        }
+    }
+}
+
+fn display_lightness(c: Color) -> f32 {
+    Color::from_linear_rgba(c.to_linear_rgba()).0.l
+}
+
+/// Every categorical series ink stays clearly readable against the canvas (`ΔEok >= 0.25` and
+/// `|ΔL| >= 0.22` on dark grounds, `ΔEok >= 0.20` on light grounds) while keeping all 16 series
+/// colours `>= SERIES_GAP` apart across every built-in look, family preset, and low-glare
+/// dark-graphite theme.
+#[test]
+fn series_inks_keep_canvas_contrast_floor_across_looks_and_dark_graphite() {
+    let low_glare_spec = ThemeSpec {
+        contrast: 0.9,
+        ..ThemeSpec::new(
+            Color::oklch(0.175, 0.0, 0.0),
+            Color::oklch(0.68, 0.014, 150.0),
+        )
+    };
+    let low_glare = Palette::from_spec(&low_glare_spec);
+    let mut low_glare_dim_ink = low_glare;
+    low_glare_dim_ink.ink = Color::oklch(0.72, 0.0, 0.0);
+
+    let dark_palettes: Vec<(&str, Palette)> = vec![
+        ("StudioDark", Palette::from_look(Look::StudioDark)),
+        ("AnalogWarm", Palette::from_look(Look::AnalogWarm)),
+        ("IceLab", Palette::from_look(Look::IceLab)),
+        ("HighContrast", Palette::from_look(Look::HighContrast)),
+        ("Studio", Tokens::studio().color),
+        ("Graphite", Tokens::graphite().color),
+        ("Obsidian", Tokens::obsidian().color),
+        ("LowGlareGraphite", low_glare),
+        ("LowGlareGraphiteDimInk", low_glare_dim_ink),
+    ];
+
+    let light_palettes: Vec<(&str, Palette)> = vec![
+        ("PaperLight", Palette::from_look(Look::PaperLight)),
+        (
+            "LightWarm",
+            Palette::from_spec(&ThemeSpec::new(
+                Color::oklch(0.94, 0.01, 70.0),
+                Color::oklch(0.45, 0.14, 45.0),
+            )),
+        ),
+    ];
+
+    let all_series: Vec<Ink> = (0..SERIES).map(Ink::Series).collect();
+    for (name, palette) in &dark_palettes {
+        assert_eq!(
+            palette.apart(&all_series, SERIES_GAP),
+            Ok(()),
+            "{name}: all 16 series colours must stay >= {SERIES_GAP} ΔEok apart"
+        );
+        let canvas_l = display_lightness(palette.canvas);
+        for k in 0..SERIES {
+            let c = palette.series(k);
+            let de = delta_e(c, palette.canvas);
+            let dl = (display_lightness(c) - canvas_l).abs();
+            assert!(
+                de >= 0.25,
+                "{name} series({k}): ΔEok vs canvas {de:.4} < 0.25 (series L={:.3}, canvas L={canvas_l:.3})",
+                display_lightness(c)
+            );
+            assert!(
+                dl >= 0.22,
+                "{name} series({k}): |ΔL| vs canvas {dl:.4} < 0.22 (series L={:.3}, canvas L={canvas_l:.3})",
+                display_lightness(c)
+            );
+        }
+    }
+
+    for (name, palette) in &light_palettes {
+        assert_eq!(
+            palette.apart(&all_series, SERIES_GAP),
+            Ok(()),
+            "{name}: all 16 series colours must stay >= {SERIES_GAP} ΔEok apart"
+        );
+        for k in 0..SERIES {
+            let c = palette.series(k);
+            let de = delta_e(c, palette.canvas);
+            assert!(
+                de >= 0.20,
+                "{name} series({k}): ΔEok vs canvas {de:.4} < 0.20 (series L={:.3}, canvas L={:.3})",
+                display_lightness(c),
+                display_lightness(palette.canvas)
+            );
+        }
+    }
+
+    // Sweep accent hues around the colour wheel on dark-graphite grounds so no hue rotation can
+    // violate SERIES_GAP or drop below the dark-ground canvas contrast floor.
+    for (name, base) in [
+        ("LowGlareGraphite", low_glare),
+        ("LowGlareGraphiteDimInk", low_glare_dim_ink),
+    ] {
+        let canvas_l = display_lightness(base.canvas);
+        for deg in (0..360).step_by(15) {
+            let mut p = base;
+            p.accent = Color::oklch(p.accent.0.l, p.accent.0.c, deg as f32);
+            assert_eq!(
+                p.apart(&all_series, SERIES_GAP),
+                Ok(()),
+                "{name}@{deg}deg: series pair fell below {SERIES_GAP}"
+            );
+            for k in 0..SERIES {
+                let c = p.series(k);
+                assert!(
+                    delta_e(c, p.canvas) >= 0.25 && (display_lightness(c) - canvas_l).abs() >= 0.22,
+                    "{name}@{deg}deg series({k}): canvas contrast floor violated"
+                );
+            }
+        }
+    }
+
+    // Degenerate zero-span and non-finite inputs must remain finite and panic-free.
+    let mut flat = Palette::from_look(Look::StudioDark);
+    flat.ink = flat.canvas;
+    let mut non_finite = Palette::from_look(Look::StudioDark);
+    non_finite.canvas = Color::oklch(f32::NAN, 0.0, 0.0);
+    non_finite.ink = Color::oklch(f32::INFINITY, 0.0, 0.0);
+    non_finite.accent = Color::oklch(0.7, 0.15, f32::NEG_INFINITY);
+    for palette in [flat, non_finite] {
+        for k in 0..SERIES {
+            let c = palette.series(k);
+            assert!(
+                c.0.l.is_finite()
+                    && (0.0..=1.0).contains(&c.0.l)
+                    && c.0.c.is_finite()
+                    && c.0.h.is_finite(),
+                "degenerate series({k}) produced non-finite colour: {c:?}"
             );
         }
     }
