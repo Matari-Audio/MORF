@@ -127,11 +127,11 @@ impl<const N: usize> Default for TripleBuffer<N> {
 mod kani_proofs {
     use super::*;
 
-    /// Proves wait-free slot handoff invariants on `TripleBuffer<2>` across all
-    /// publish/read interleavings and arbitrary `f32` bit patterns:
+    /// Proves slot handoff invariants on `TripleBuffer<2>` across all 3-step sequential
+    /// publish/read schedules and arbitrary `f32` bit patterns:
     /// - slot indices always remain in `0..3` and pairwise distinct (no OOB, no aliasing),
     /// - `read_latest` returns `false` when clean (0 Hz idle),
-    /// - `read_latest` returns exact bit-for-bit latest published values (never torn/stale).
+    /// - `read_latest` returns exact bit-for-bit latest published values (never stale).
     #[kani::proof]
     #[kani::unwind(9)]
     fn proof_triple_buffer_never_reads_torn_or_panics() {
