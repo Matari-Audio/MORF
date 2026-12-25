@@ -76,6 +76,13 @@ use crate::{BuiltinShader, builtin_dxbc};
 
 const CACHE_TAG_DXBC: u8 = 1;
 
+/// Controls whether a DXBC cache insertion flushes to disk immediately or defers to a batch flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheFlush {
+    Immediate,
+    Defer,
+}
+
 type RawProc = unsafe extern "system" fn() -> isize;
 type PfnCreateFactory1 = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
 type PfnD3d11CreateDevice = unsafe extern "system" fn(
@@ -650,14 +657,15 @@ pub(crate) struct SharedState {
     cache_path: Option<PathBuf>,
     cache_entries: Vec<(u8, u64, Vec<u8>)>,
     pub cache_loaded_bytes: usize,
-    cache_dirty: bool,
+    cache_tracker: CacheSaveTracker,
     // Backing System32 DLLs MUST stay LAST so all COM objects above release before `FreeLibrary`.
     _dll_dcomp: Option<OwnedHModule>,
     _dll_comp: Option<OwnedHModule>,
 }
 
-// SAFETY: `SharedState` is exclusively accessed while holding `SharedD3d11::state: Mutex<SharedState>`;
-// `IDCompositionDevice` methods are thread-safe per MSDN and never shared concurrently across threads.
+// SAFETY: `SharedState` is exclusively mutated while holding `SharedD3d11::state: Mutex<SharedState>`;
+// `IDCompositionDevice` is cloned out under the lock for off-lock composition swapchain setup and
+// its COM methods are thread-safe per MSDN.
 unsafe impl Send for SharedState {}
 
 impl SharedState {
@@ -738,115 +746,6 @@ impl SharedState {
         Ok(dcomp)
     }
 
-    pub(crate) fn save_cache(&mut self) {
-        if !self.cache_dirty {
-            return;
-        }
-        let Some(path) = self.cache_path.as_ref() else {
-            return;
-        };
-        // Every plugin shares this file: keep what the others added since it was read.
-        let on_disk = std::fs::read(path)
-            .ok()
-            .and_then(|raw| decode_pipeline_cache(&raw))
-            .unwrap_or_default();
-        for entry in on_disk {
-            if !self
-                .cache_entries
-                .iter()
-                .any(|e| (e.0, e.1) == (entry.0, entry.1))
-            {
-                self.cache_entries.push(entry);
-            }
-        }
-        if write_cache_atomic(path, &encode_pipeline_cache(&self.cache_entries)).is_ok() {
-            self.cache_dirty = false;
-        }
-    }
-
-    fn compile_dxbc(
-        &mut self,
-        key: u64,
-        src: &str,
-        entry: &CStr,
-        target: &CStr,
-    ) -> Result<Vec<u8>, FfiError> {
-        if let Some((_, _, hit)) = self
-            .cache_entries
-            .iter()
-            .find(|&&(t, k, _)| t == CACHE_TAG_DXBC && k == key)
-        {
-            return Ok(hit.clone());
-        }
-        let compile_fn = self.load_d3dcompiler()?;
-        let (mut blob_raw, mut err_raw) = (null_mut(), null_mut());
-        // Raymarched `morf-shade` shaders can stall the compiler for minutes unrolling loops at `/O3`.
-        let flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1;
-        // SAFETY: `src`, `entry` and `target` are valid for the call.
-        let code = unsafe {
-            compile_fn(
-                src.as_ptr().cast(),
-                src.len(),
-                PCSTR(c"morf_d3d11.hlsl".as_ptr().cast()),
-                null(),
-                null_mut(),
-                PCSTR(entry.as_ptr().cast()),
-                PCSTR(target.as_ptr().cast()),
-                flags,
-                0,
-                &mut blob_raw,
-                &mut err_raw,
-            )
-        };
-        // SAFETY: non-null `blob_raw` from `D3DCompile` is an owning `ID3DBlob` (+1 refcount).
-        let blob = (!blob_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(blob_raw) });
-        // SAFETY: non-null `err_raw` from `D3DCompile` is an owning `ID3DBlob` (+1 refcount).
-        let err = (!err_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(err_raw) });
-        let err_bytes = blob_bytes(err.as_ref());
-        if code.is_err() {
-            eprintln!(
-                "{}",
-                crate::compile_diag::format_d3dcompile_error(
-                    &entry.to_string_lossy(),
-                    &target.to_string_lossy(),
-                    code.0,
-                    &err_bytes,
-                )
-            );
-            return Err(FfiError::D3d11 {
-                call: "D3DCompile",
-                hresult: code.0,
-            });
-        }
-        if !err_bytes.is_empty() && env_truthy("MORF_D3D_VALIDATE") {
-            let warn = crate::compile_diag::sanitize_d3dcompile_error_blob(&err_bytes);
-            if !warn.is_empty() {
-                eprintln!(
-                    "[morf-hal-d3d11] D3DCompile({}, {}) warnings: {warn}",
-                    entry.to_string_lossy(),
-                    target.to_string_lossy(),
-                );
-            }
-        }
-        let bytes = blob_bytes(blob.as_ref());
-        if bytes.is_empty() {
-            return Err(FfiError::Backend("D3DCompile returned empty DXBC"));
-        }
-        if let Some(e) = self
-            .cache_entries
-            .iter_mut()
-            .find(|e| e.0 == CACHE_TAG_DXBC && e.1 == key)
-        {
-            e.2 = bytes.clone();
-        } else {
-            self.cache_entries
-                .push((CACHE_TAG_DXBC, key, bytes.clone()));
-        }
-        self.cache_dirty = true;
-        self.save_cache();
-        Ok(bytes)
-    }
-
     fn create_vs(device: &ID3D11Device, dxbc: &[u8]) -> Result<ID3D11VertexShader, FfiError> {
         let mut vs = None;
         // SAFETY: `device` is a live `ID3D11Device` and `dxbc` is valid SM 5.0 bytecode.
@@ -888,71 +787,6 @@ impl SharedState {
         }
         let ps = Self::create_ps(device, builtin_dxbc(b))?;
         self.builtins[idx] = Some(BuiltinSlot::Ps(ps.clone()));
-        Ok(ps)
-    }
-
-    pub(crate) fn create_compute_shader(
-        &mut self,
-        device: &ID3D11Device,
-        desc: &ComputePipelineDesc,
-    ) -> Result<ID3D11ComputeShader, FfiError> {
-        let owned_dxbc;
-        let dxbc: &[u8] = if let Some(bytes) = desc.dxbc_cs50.as_deref() {
-            bytes
-        } else if let Some(hlsl) = desc.hlsl_cs50.as_deref() {
-            let entry = CString::new(desc.entry_point.as_str())
-                .map_err(|_| FfiError::Backend("invalid compute shader entry point"))?;
-            let key = hash_u64(&[
-                20u64,
-                u64::from(desc.id.0),
-                fnv1a_mix(0xcbf2_9ce4_8422_2325, desc.entry_point.as_bytes()),
-                fnv1a_mix(0xcbf2_9ce4_8422_2325, hlsl.as_bytes()),
-            ]);
-            owned_dxbc = self.compile_dxbc(key, hlsl, &entry, c"cs_5_0")?;
-            &owned_dxbc
-        } else {
-            return Err(FfiError::Backend(
-                "compute pipeline missing D3D11 cs_5_0 DXBC or HLSL payload",
-            ));
-        };
-        let mut cs = None;
-        // SAFETY: `device` is a live `ID3D11Device` and `dxbc` is valid SM 5.0 compute bytecode.
-        unsafe { device.CreateComputeShader(dxbc, None, Some(&mut cs)) }
-            .map_err(|e| hr_err("ID3D11Device::CreateComputeShader", e))?;
-        cs.ok_or(FfiError::Backend(
-            "ID3D11Device::CreateComputeShader returned null",
-        ))
-    }
-
-    pub(crate) fn custom_ps(
-        &mut self,
-        device: &ID3D11Device,
-        is_effect: bool,
-        id: u64,
-        hlsl: &str,
-    ) -> Result<ID3D11PixelShader, FfiError> {
-        let list = if is_effect {
-            &self.custom_effect_ps
-        } else {
-            &self.custom_fill_ps
-        };
-        if let Some((_, ps)) = list.iter().find(|(i, _)| *i == id) {
-            return Ok(ps.clone());
-        }
-        let (tag, entry) = if is_effect {
-            (11u64, c"EffectPS")
-        } else {
-            (10u64, c"PSMain")
-        };
-        let key = hash_u64(&[tag, id, fnv1a_mix(0xcbf2_9ce4_8422_2325, hlsl.as_bytes())]);
-        let dxbc = self.compile_dxbc(key, hlsl, entry, c"ps_5_0")?;
-        let ps = Self::create_ps(device, &dxbc)?;
-        (if is_effect {
-            &mut self.custom_effect_ps
-        } else {
-            &mut self.custom_fill_ps
-        })
-        .push((id, ps.clone()));
         Ok(ps)
     }
 
@@ -998,23 +832,6 @@ impl SharedState {
                 BuiltinShader::QuadPsNoClip
             },
         )?;
-        Ok(D3d11Pipe {
-            vs,
-            ps,
-            blend: self.blend_state(dev, BlendKey::Mode(blend, uncovered))?,
-        })
-    }
-
-    pub(crate) fn custom_pipe(
-        &mut self,
-        dev: &ID3D11Device,
-        id: u64,
-        hlsl: &str,
-        blend: BlendMode,
-        uncovered: bool,
-    ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
-        let vs = self.builtin_vs(dev, BuiltinShader::QuadVs)?;
-        let ps = self.custom_ps(dev, false, id, hlsl)?;
         Ok(D3d11Pipe {
             vs,
             ps,
@@ -1075,23 +892,6 @@ impl SharedState {
         ])
     }
 
-    pub(crate) fn effect_pipe(
-        &mut self,
-        dev: &ID3D11Device,
-        id: u64,
-        hlsl: &str,
-    ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
-        let (vs, ps) = (
-            self.builtin_vs(dev, BuiltinShader::PostVs)?,
-            self.custom_ps(dev, true, id, hlsl)?,
-        );
-        Ok(D3d11Pipe {
-            vs,
-            ps,
-            blend: self.blend_state(dev, BlendKey::Mode(BlendMode::Opaque, false))?,
-        })
-    }
-
     pub(crate) fn compiled_shader_count(&self) -> usize {
         self.builtins.iter().filter(|s| s.is_some()).count()
             + self.custom_fill_ps.len()
@@ -1101,7 +901,6 @@ impl SharedState {
     /// Flushes the immediate context and drops every COM object held by `SharedState` before
     /// `ID3D11Debug::ReportLiveDeviceObjects` runs. Backing DLL handles drop afterward.
     fn shutdown_com(&mut self) {
-        self.save_cache();
         if let Some(dc) = self.dc.as_ref() {
             // SAFETY: clear pipeline bindings and flush before releasing all child objects.
             unsafe {
@@ -1140,10 +939,15 @@ pub(crate) struct D3d11AdapterTelemetry {
 
 /// Process-local shared `ID3D11Device` + serialized `ID3D11DeviceContext` across open editor instances.
 ///
+/// Lock order: `cache_io_lock` -> `state` (never reversed).
+///
 /// Field declaration order guarantees every COM smart pointer releases *before* `_dll_dxgi` and
 /// `_dll_d3d11` call `FreeLibrary`.
 #[derive(Debug)]
 pub(crate) struct SharedD3d11 {
+    /// Serializes DXBC disk cache read/merge/atomic-write outside `state` so concurrent threads
+    /// cannot overwrite newer cache entries or collide on Windows rename (`ERROR_SHARING_VIOLATION`).
+    cache_io_lock: Mutex<()>,
     pub state: Mutex<SharedState>,
     info_queue: Mutex<Option<ID3D11InfoQueue>>,
     debug: Option<ID3D11Debug>,
@@ -1170,7 +974,33 @@ static SHARED_SINGLETON: SharedSingletonSlot<SharedD3d11, (bool, bool, Option<Pa
 /// retired device-lost `Arc`s until after releasing `SHARED_SINGLETON`.
 static DXGI_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 
+/// RAII guard that flushes newly compiled DXBC cache entries on scope exit (including early `?`
+/// error returns) so already-compiled shaders in a batch are persisted to disk.
+pub(crate) struct CacheFlushGuard<'a>(&'a SharedD3d11);
+
+impl Drop for CacheFlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.save_cache();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveCacheMode {
+    /// Non-blocking per-frame/compile flush: skips if `cache_io_lock` is contended and honors
+    /// `CacheSaveTracker::pending_generation()`.
+    NonBlocking,
+    /// Blocking teardown flush: waits for `cache_io_lock` and retries any unsaved generation via
+    /// `CacheSaveTracker::pending_generation_force()`.
+    BlockingForce,
+}
+
 impl SharedD3d11 {
+    /// Returns a scope guard that flushes any newly compiled DXBC cache entries when dropped.
+    #[inline]
+    pub(crate) fn defer_cache_flush(&self) -> CacheFlushGuard<'_> {
+        CacheFlushGuard(self)
+    }
+
     #[inline]
     pub(crate) fn device(&self) -> &ID3D11Device {
         self.device
@@ -1188,6 +1018,260 @@ impl SharedD3d11 {
     #[inline]
     pub(crate) fn factory2(&self) -> Option<&IDXGIFactory2> {
         self.factory2.as_ref()
+    }
+
+    /// Snapshots dirty DXBC cache entries under `self.state` and performs all filesystem I/O
+    /// (`fs::read`, merge, atomic write/rename) strictly outside `self.state`, serialized by
+    /// `self.cache_io_lock` (strict lock order: `cache_io_lock` -> `state`).
+    ///
+    /// Non-blocking on `self.cache_io_lock`: if another thread is already writing the cache file,
+    /// returns immediately so sibling editors never stall on disk I/O during frame prep; pending
+    /// entries remain dirty and flush on a later frame or teardown.
+    pub(crate) fn save_cache(&self) {
+        self.save_cache_with(SaveCacheMode::NonBlocking);
+    }
+
+    /// Blocking final cache flush used during [`SharedD3d11`] teardown, forcing one last attempt
+    /// for any unsaved generation even if an earlier transient I/O error failed.
+    pub(crate) fn save_cache_blocking(&self) {
+        self.save_cache_with(SaveCacheMode::BlockingForce);
+    }
+
+    fn save_cache_with(&self, mode: SaveCacheMode) {
+        let pending_of = |st: &SharedState| match mode {
+            SaveCacheMode::NonBlocking => st.cache_tracker.pending_generation(),
+            SaveCacheMode::BlockingForce => st.cache_tracker.pending_generation_force(),
+        };
+        // Fast-path check without contending on `cache_io_lock` when no new generation is pending.
+        {
+            let Ok(st) = self.state.lock() else {
+                return;
+            };
+            if pending_of(&st).is_none() || st.cache_path.is_none() {
+                return;
+            }
+        }
+        let _io_guard = match mode {
+            SaveCacheMode::NonBlocking => match self.cache_io_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            },
+            SaveCacheMode::BlockingForce => {
+                self.cache_io_lock.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        let (path, mut merged, generation) = {
+            let Ok(st) = self.state.lock() else {
+                return;
+            };
+            let Some(pending_gen) = pending_of(&st) else {
+                return;
+            };
+            let Some(path) = st.cache_path.clone() else {
+                return;
+            };
+            (path, st.cache_entries.clone(), pending_gen)
+        };
+        // Every plugin shares this file: keep what sibling instances wrote since it was read.
+        let on_disk = std::fs::read(&path)
+            .ok()
+            .and_then(|raw| decode_pipeline_cache(&raw))
+            .unwrap_or_default();
+        let mut added_from_disk = Vec::new();
+        for entry in on_disk {
+            if !merged.iter().any(|e| (e.0, e.1) == (entry.0, entry.1)) {
+                added_from_disk.push(entry.clone());
+                merged.push(entry);
+            }
+        }
+        let wrote_ok = write_cache_atomic(&path, &encode_pipeline_cache(&merged)).is_ok();
+        if let Ok(mut st) = self.state.lock() {
+            for entry in added_from_disk {
+                if !st
+                    .cache_entries
+                    .iter()
+                    .any(|e| (e.0, e.1) == (entry.0, entry.1))
+                {
+                    st.cache_entries.push(entry);
+                }
+            }
+            st.cache_tracker.finish_attempt(generation, wrote_ok);
+        }
+    }
+
+    fn compile_dxbc(
+        &self,
+        key: u64,
+        src: &str,
+        entry: &CStr,
+        target: &CStr,
+        flush: CacheFlush,
+    ) -> Result<Vec<u8>, FfiError> {
+        let compile_fn = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+            if let Some((_, _, hit)) = st
+                .cache_entries
+                .iter()
+                .find(|&&(t, k, _)| t == CACHE_TAG_DXBC && k == key)
+            {
+                return Ok(hit.clone());
+            }
+            st.load_d3dcompiler()?
+        };
+        // Run CPU-only FXC compilation outside `SharedD3d11::state` so sibling instances are never
+        // blocked from drawing while a custom shader compiles.
+        let bytes = run_d3dcompile(compile_fn, src, entry, target)?;
+        {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+            if let Some(e) = st
+                .cache_entries
+                .iter_mut()
+                .find(|e| e.0 == CACHE_TAG_DXBC && e.1 == key)
+            {
+                e.2 = bytes.clone();
+            } else {
+                st.cache_entries.push((CACHE_TAG_DXBC, key, bytes.clone()));
+            }
+            st.cache_tracker.mark_dirty();
+        }
+        if flush == CacheFlush::Immediate {
+            self.save_cache();
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn create_compute_shader(
+        &self,
+        desc: &ComputePipelineDesc,
+        flush: CacheFlush,
+    ) -> Result<ID3D11ComputeShader, FfiError> {
+        let owned_dxbc;
+        let dxbc: &[u8] = if let Some(bytes) = desc.dxbc_cs50.as_deref() {
+            bytes
+        } else if let Some(hlsl) = desc.hlsl_cs50.as_deref() {
+            let entry = CString::new(desc.entry_point.as_str())
+                .map_err(|_| FfiError::Backend("invalid compute shader entry point"))?;
+            let key = hash_u64(&[
+                20u64,
+                u64::from(desc.id.0),
+                fnv1a_mix(0xcbf2_9ce4_8422_2325, desc.entry_point.as_bytes()),
+                fnv1a_mix(0xcbf2_9ce4_8422_2325, hlsl.as_bytes()),
+            ]);
+            owned_dxbc = self.compile_dxbc(key, hlsl, &entry, c"cs_5_0", flush)?;
+            &owned_dxbc
+        } else {
+            return Err(FfiError::Backend(
+                "compute pipeline missing D3D11 cs_5_0 DXBC or HLSL payload",
+            ));
+        };
+        let mut cs = None;
+        // SAFETY: `ID3D11Device::CreateComputeShader` is thread-safe and `dxbc` is valid SM 5.0 bytecode.
+        unsafe { self.device().CreateComputeShader(dxbc, None, Some(&mut cs)) }
+            .map_err(|e| hr_err("ID3D11Device::CreateComputeShader", e))?;
+        cs.ok_or(FfiError::Backend(
+            "ID3D11Device::CreateComputeShader returned null",
+        ))
+    }
+
+    pub(crate) fn custom_ps(
+        &self,
+        is_effect: bool,
+        id: u64,
+        hlsl: &str,
+        flush: CacheFlush,
+    ) -> Result<ID3D11PixelShader, FfiError> {
+        {
+            let st = self
+                .state
+                .lock()
+                .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+            let list = if is_effect {
+                &st.custom_effect_ps
+            } else {
+                &st.custom_fill_ps
+            };
+            if let Some((_, ps)) = list.iter().find(|(i, _)| *i == id) {
+                return Ok(ps.clone());
+            }
+        }
+        let (tag, entry) = if is_effect {
+            (11u64, c"EffectPS")
+        } else {
+            (10u64, c"PSMain")
+        };
+        let key = hash_u64(&[tag, id, fnv1a_mix(0xcbf2_9ce4_8422_2325, hlsl.as_bytes())]);
+        let dxbc = self.compile_dxbc(key, hlsl, entry, c"ps_5_0", flush)?;
+        let ps = SharedState::create_ps(self.device(), &dxbc)?;
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let list = if is_effect {
+            &mut st.custom_effect_ps
+        } else {
+            &mut st.custom_fill_ps
+        };
+        if let Some((_, existing)) = list.iter().find(|(i, _)| *i == id) {
+            return Ok(existing.clone());
+        }
+        list.push((id, ps.clone()));
+        Ok(ps)
+    }
+
+    pub(crate) fn quad_pipe(
+        &self,
+        has_clip: bool,
+        blend: BlendMode,
+        uncovered: bool,
+    ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        st.quad_pipe(self.device(), has_clip, blend, uncovered)
+    }
+
+    pub(crate) fn custom_pipe(
+        &self,
+        id: u64,
+        hlsl: &str,
+        blend: BlendMode,
+        uncovered: bool,
+        flush: CacheFlush,
+    ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
+        let ps = self.custom_ps(false, id, hlsl, flush)?;
+        let dev = self.device();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let vs = st.builtin_vs(dev, BuiltinShader::QuadVs)?;
+        let blend = st.blend_state(dev, BlendKey::Mode(blend, uncovered))?;
+        Ok(D3d11Pipe { vs, ps, blend })
+    }
+
+    pub(crate) fn effect_pipe(
+        &self,
+        id: u64,
+        hlsl: &str,
+        flush: CacheFlush,
+    ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
+        let ps = self.custom_ps(true, id, hlsl, flush)?;
+        let dev = self.device();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let vs = st.builtin_vs(dev, BuiltinShader::PostVs)?;
+        let blend = st.blend_state(dev, BlendKey::Mode(BlendMode::Opaque, false))?;
+        Ok(D3d11Pipe { vs, ps, blend })
     }
 
     pub(crate) fn acquire(filter: &AdapterFilter) -> Result<Arc<Self>, FfiError> {
@@ -1474,6 +1558,7 @@ impl SharedD3d11 {
         let info_queue: Option<ID3D11InfoQueue> = want_debug.then(|| device.cast().ok()).flatten();
         let state = Self::init_shared_state(&device, dc)?;
         Ok(Self {
+            cache_io_lock: Mutex::new(()),
             state: Mutex::new(state),
             info_queue: Mutex::new(info_queue),
             debug,
@@ -1696,15 +1781,79 @@ impl SharedD3d11 {
             cache_path,
             cache_entries,
             cache_loaded_bytes,
-            cache_dirty: false,
+            cache_tracker: CacheSaveTracker::new(),
             _dll_dcomp: None,
             _dll_comp: None,
         })
     }
 }
 
+fn run_d3dcompile(
+    compile_fn: PfnD3dCompile,
+    src: &str,
+    entry: &CStr,
+    target: &CStr,
+) -> Result<Vec<u8>, FfiError> {
+    let (mut blob_raw, mut err_raw) = (null_mut(), null_mut());
+    // Raymarched `morf-shade` shaders can stall the compiler for minutes unrolling loops at `/O3`.
+    let flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1;
+    // SAFETY: `compile_fn` comes from `d3dcompiler_47.dll` kept alive by `SharedD3d11`, and
+    // `src`, `entry`, and `target` are valid for the duration of the call.
+    let code = unsafe {
+        compile_fn(
+            src.as_ptr().cast(),
+            src.len(),
+            PCSTR(c"morf_d3d11.hlsl".as_ptr().cast()),
+            null(),
+            null_mut(),
+            PCSTR(entry.as_ptr().cast()),
+            PCSTR(target.as_ptr().cast()),
+            flags,
+            0,
+            &mut blob_raw,
+            &mut err_raw,
+        )
+    };
+    // SAFETY: non-null `blob_raw` from `D3DCompile` is an owning `ID3DBlob` (+1 refcount).
+    let blob = (!blob_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(blob_raw) });
+    // SAFETY: non-null `err_raw` from `D3DCompile` is an owning `ID3DBlob` (+1 refcount).
+    let err = (!err_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(err_raw) });
+    let err_bytes = blob_bytes(err.as_ref());
+    if code.is_err() {
+        eprintln!(
+            "{}",
+            crate::compile_diag::format_d3dcompile_error(
+                &entry.to_string_lossy(),
+                &target.to_string_lossy(),
+                code.0,
+                &err_bytes,
+            )
+        );
+        return Err(FfiError::D3d11 {
+            call: "D3DCompile",
+            hresult: code.0,
+        });
+    }
+    if !err_bytes.is_empty() && env_truthy("MORF_D3D_VALIDATE") {
+        let warn = crate::compile_diag::sanitize_d3dcompile_error_blob(&err_bytes);
+        if !warn.is_empty() {
+            eprintln!(
+                "[morf-hal-d3d11] D3DCompile({}, {}) warnings: {warn}",
+                entry.to_string_lossy(),
+                target.to_string_lossy(),
+            );
+        }
+    }
+    let bytes = blob_bytes(blob.as_ref());
+    if bytes.is_empty() {
+        return Err(FfiError::Backend("D3DCompile returned empty DXBC"));
+    }
+    Ok(bytes)
+}
+
 impl Drop for SharedD3d11 {
     fn drop(&mut self) {
+        self.save_cache_blocking();
         self.state
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())

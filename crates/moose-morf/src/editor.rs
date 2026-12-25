@@ -323,6 +323,57 @@ pub enum GpuInitStatus {
 /// Pause between frames while the window is hidden.
 const UNSEEN_RETRY: Duration = Duration::from_millis(100);
 
+/// Retry scheduling after a GPU frame submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentRetryKind {
+    /// Frame was displayed (or not drawn via GPU); no retry needed.
+    None,
+    /// GPU queue was busy (`DXGI_ERROR_WAS_STILL_DRAWING`); retry on the next normal refresh
+    /// interval without pausing animations for `UNSEEN_RETRY`.
+    BusyNextRefresh,
+    /// Window was occluded/minimized/hidden; back off for `UNSEEN_RETRY` (`100ms`).
+    UnseenBackoff,
+}
+
+#[inline]
+const fn classify_present_retry(
+    drawn: bool,
+    frame_was_shown: bool,
+    present_was_busy: bool,
+) -> PresentRetryKind {
+    if !drawn {
+        PresentRetryKind::None
+    } else if present_was_busy {
+        PresentRetryKind::BusyNextRefresh
+    } else if !frame_was_shown {
+        PresentRetryKind::UnseenBackoff
+    } else {
+        PresentRetryKind::None
+    }
+}
+
+const MAX_BUSY_STREAK: u8 = 6;
+
+/// Backoff delay for consecutive `DXGI_ERROR_WAS_STILL_DRAWING` busy frames.
+///
+/// `streak == 0` returns `None` (retry immediately on the next refresh interval with zero
+/// animation stutter for isolated busy frames); `streak >= 1` returns exponential backoff
+/// `(refresh_interval * 2^streak).min(UNSEEN_RETRY)` so slow GPUs are not saturated.
+#[inline]
+fn busy_retry_delay(streak: u8, refresh_interval_secs: f64) -> Option<Duration> {
+    if streak == 0 {
+        return None;
+    }
+    let base = if refresh_interval_secs.is_finite() && refresh_interval_secs > 0.0 {
+        refresh_interval_secs
+    } else {
+        1.0 / 60.0
+    };
+    let shift = u32::from(streak.min(MAX_BUSY_STREAK));
+    let secs = (base * f64::from(1u32 << shift)).min(UNSEEN_RETRY.as_secs_f64());
+    Some(Duration::from_secs_f64(secs))
+}
+
 /// Frames the GPU did not draw (the CPU pixmap was presented instead), by reason.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FallbackCounts {
@@ -762,6 +813,8 @@ pub struct MorfEditor<V: View> {
     /// When to draw again after a frame that no one could see (a hidden window has no image to
     /// draw into). Until then the editor draws nothing.
     unseen_retry: Option<Instant>,
+    busy_retry: bool,
+    busy_streak: u8,
     /// Number of consecutive surface re-attach attempts since the last hardware-dispatched GPU frame.
     gpu_reattach_attempts: u8,
     /// When `true` (`MORF_FORCE_CPU=1`, tripped crash sentinel, or unrecoverable atlas failure),
@@ -1907,6 +1960,8 @@ impl<V: View> MorfEditor<V> {
             gpu_surface_needs_reattach: deferred_gpu_attach,
             deferred_present_until_ready: !surface_ready,
             unseen_retry: None,
+            busy_retry: false,
+            busy_streak: 0,
             gpu_reattach_attempts: 0,
             gpu_force_cpu,
             gpu_init_status,
@@ -2508,9 +2563,11 @@ impl<V: View> MorfEditor<V> {
             .unseen_retry
             .take_if(|at| Instant::now() >= *at)
             .is_some();
+        let retry_busy = std::mem::take(&mut self.busy_retry);
         let needs_expose = needs_expose
             || newly_ready
             || retry_unseen
+            || retry_busy
             || std::mem::take(&mut self.pace.deferred_expose);
         // With a swapchain the GPU draws and the CPU pass only diffs for damage. After a CPU-presented frame the
         // pixmap stays current with incremental renders, so a scene that keeps falling back never repaints in full.
@@ -2784,6 +2841,8 @@ impl<V: View> MorfEditor<V> {
         if self.gpu_surface_attached {
             self.gpu.detach_surface();
             self.gpu_surface_attached = false;
+            self.busy_retry = false;
+            self.busy_streak = 0;
             diagnostics::log_event("warn", "gpu.surface_detached", reason);
             if record_failure {
                 self.record_gpu_failure("gpu.surface_detached", reason);
@@ -2915,6 +2974,8 @@ impl<V: View> MorfEditor<V> {
                 self.gpu_surface_needs_reattach = false;
                 self.gpu_state = GpuState::NeedsFull;
                 self.gpu_force_full = true;
+                self.busy_retry = false;
+                self.busy_streak = 0;
                 let hz = self
                     .window
                     .refresh_hz()
@@ -2957,17 +3018,20 @@ impl<V: View> MorfEditor<V> {
             self.deferred_present_until_ready = true;
             return Ok(());
         }
+        let probe = self.ui_probe.clone();
         if !self.gpu_force_cpu
             && !self.gpu_target()
             && self.gpu_surface_needs_reattach
             && matches!(self.gpu_state, GpuState::Active | GpuState::NeedsFull)
         {
+            let _stage = probe.enter_static_stage(WatchdogStage::GpuAttach);
             self.try_reattach_gpu_surface();
         }
         if !self.gpu_force_cpu
             && self.gpu_target()
             && matches!(self.gpu_state, GpuState::Active | GpuState::NeedsFull)
         {
+            let _stage = probe.enter_static_stage(WatchdogStage::GpuFrame);
             self.gpu_force_full = true;
             if self.sync_gpu_frame(self.eff_scale) {
                 return Ok(());
@@ -2978,6 +3042,7 @@ impl<V: View> MorfEditor<V> {
             // Vulkan swapchain (including while in `CpuFallback`), or the compositor disconnects us.
             return Ok(());
         }
+        let _stage = probe.enter_static_stage(WatchdogStage::UiPresent);
         self.detach_win32_gpu_surface_for_cpu_fallback(None);
         self.present_cpu()
     }
@@ -3229,7 +3294,7 @@ impl<V: View> MorfEditor<V> {
     /// Whether the last frame could not be seen and will be drawn again.
     #[must_use]
     pub const fn redraw_owed(&self) -> bool {
-        self.unseen_retry.is_some()
+        self.unseen_retry.is_some() || self.busy_retry
     }
 
     /// True when the editor wants a VSync-paced frame (active animation, deferred resize, or dirty/input frame).
@@ -3489,10 +3554,48 @@ impl<V: View> MorfEditor<V> {
         true
     }
 
+    fn apply_gpu_present_retry(
+        &mut self,
+        drawn: bool,
+        frame_was_shown: bool,
+        present_was_busy: bool,
+    ) {
+        match classify_present_retry(drawn, frame_was_shown, present_was_busy) {
+            PresentRetryKind::None => {
+                self.unseen_retry = None;
+                self.busy_retry = false;
+                self.busy_streak = 0;
+            }
+            PresentRetryKind::BusyNextRefresh => {
+                let delay = busy_retry_delay(self.busy_streak, self.refresh_interval());
+                self.busy_streak = self.busy_streak.saturating_add(1).min(MAX_BUSY_STREAK);
+                self.gpu_force_full = true;
+                match delay {
+                    None => {
+                        self.unseen_retry = None;
+                        self.busy_retry = true;
+                    }
+                    Some(backoff) => {
+                        self.unseen_retry = Some(Instant::now() + backoff);
+                        self.busy_retry = false;
+                    }
+                }
+            }
+            PresentRetryKind::UnseenBackoff => {
+                self.unseen_retry = Some(Instant::now() + UNSEEN_RETRY);
+                self.busy_retry = false;
+                self.busy_streak = 0;
+            }
+        }
+    }
+
     fn sync_gpu_frame(&mut self, eff_scale: f32) -> bool {
         let drawn = self.draw_gpu_frame(eff_scale);
-        self.unseen_retry =
-            (drawn && !self.gpu.frame_was_shown()).then(|| Instant::now() + UNSEEN_RETRY);
+        self.apply_gpu_present_retry(
+            drawn,
+            self.gpu.frame_was_shown(),
+            self.gpu.present_was_busy(),
+        );
         drawn
     }
 
@@ -5320,6 +5423,123 @@ mod tests {
             ed.pixmap().data().iter().any(|&b| b != 0),
             "present_expose during CpuFallback on non-Wayland must render non-blank CPU pixels"
         );
+        ed.close();
+    }
+
+    #[test]
+    fn present_retry_distinguishes_busy_queue_from_occluded_backoff() {
+        assert_eq!(
+            classify_present_retry(false, false, false),
+            PresentRetryKind::None
+        );
+        assert_eq!(
+            classify_present_retry(true, true, false),
+            PresentRetryKind::None
+        );
+        assert_eq!(
+            classify_present_retry(true, false, true),
+            PresentRetryKind::BusyNextRefresh
+        );
+        assert_eq!(
+            classify_present_retry(true, false, false),
+            PresentRetryKind::UnseenBackoff
+        );
+
+        struct CounterView {
+            value: u32,
+        }
+        impl View for CounterView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(80.0 + (self.value % 4) as f32, 40.0).fill(Color::oklch(0.65, 0.14, 210.0))
+            }
+        }
+
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            120,
+            60,
+            1.0,
+            "RetryPolicy",
+            CounterView { value: 0 },
+        )
+        .expect("open");
+        ed.allow_cpu_fallback = true;
+        ed.set_present_config(Some(PresentConfig::default()));
+        assert!(ed.tick(1.0 / 60.0).expect("initial tick"));
+
+        // 1. Busy queue (`WAS_STILL_DRAWING`): static settled frame repaints on the very next
+        //    refresh interval without pausing for 100ms `UNSEEN_RETRY`.
+        ed.busy_retry = true;
+        ed.gpu_force_full = true;
+        assert!(ed.redraw_owed());
+        assert!(ed.wants_frame());
+        assert!(
+            ed.tick(1.0 / 60.0).expect("busy static retry tick"),
+            "busy_retry must repaint a settled static frame on the next refresh interval"
+        );
+        assert!(!ed.busy_retry);
+        assert!(ed.unseen_retry.is_none());
+
+        // 2. Busy queue during active animation: dirty tick renders immediately on the next
+        //    refresh interval (never blocked for 100ms).
+        ed.busy_retry = true;
+        ed.gpu_force_full = true;
+        ed.driver.view_mut().value += 1;
+        ed.driver.mark_dirty();
+        assert!(
+            ed.tick(1.0 / 60.0).expect("busy animated retry tick"),
+            "busy_retry must not stall animated frames behind 100ms UNSEEN_RETRY"
+        );
+        assert!(!ed.busy_retry);
+
+        // 3. Genuine occlusion/minimization (`unseen_retry`): dirty ticks before 100ms deadline
+        //    skip presentation and latch `gpu_force_full = true`.
+        ed.unseen_retry = Some(Instant::now() + UNSEEN_RETRY);
+        ed.gpu_force_full = false;
+        ed.driver.view_mut().value += 1;
+        ed.driver.mark_dirty();
+        assert!(ed.redraw_owed());
+        assert!(
+            !ed.tick(1.0 / 60.0).expect("occluded backoff tick"),
+            "unseen_retry must skip presentation while occluded within 100ms backoff window"
+        );
+        assert!(
+            ed.gpu_force_full,
+            "unseen_retry skip must latch gpu_force_full for recovery"
+        );
+
+        // 4. Exponential backoff on consecutive busy frames:
+        //    streak 0 -> immediate next refresh (`None`), 1 -> 2x, 2 -> 4x, 3+ -> capped at 100ms,
+        //    and shown frame resets streak back to 0.
+        let hz60 = 1.0 / 60.0;
+        assert_eq!(busy_retry_delay(0, hz60), None);
+        let d1 = busy_retry_delay(1, hz60).expect("streak 1 delay");
+        let d2 = busy_retry_delay(2, hz60).expect("streak 2 delay");
+        let d3 = busy_retry_delay(3, hz60).expect("streak 3 delay");
+        let d9 = busy_retry_delay(9, hz60).expect("capped delay");
+        assert!((d1.as_secs_f64() - 2.0 * hz60).abs() < 1e-6);
+        assert!((d2.as_secs_f64() - 4.0 * hz60).abs() < 1e-6);
+        assert_eq!(d3, UNSEEN_RETRY);
+        assert_eq!(d9, UNSEEN_RETRY);
+
+        ed.unseen_retry = None;
+        ed.busy_retry = false;
+        ed.busy_streak = 0;
+        // First busy frame: immediate next refresh, streak advances to 1.
+        ed.apply_gpu_present_retry(true, false, true);
+        assert!(ed.busy_retry);
+        assert!(ed.unseen_retry.is_none());
+        assert_eq!(ed.busy_streak, 1);
+        // Second consecutive busy frame: switches to exponential `unseen_retry`, streak -> 2.
+        ed.apply_gpu_present_retry(true, false, true);
+        assert!(!ed.busy_retry);
+        assert!(ed.unseen_retry.is_some());
+        assert_eq!(ed.busy_streak, 2);
+        // Shown frame resets streak and clears all retry state.
+        ed.apply_gpu_present_retry(true, true, false);
+        assert!(!ed.busy_retry);
+        assert!(ed.unseen_retry.is_none());
+        assert_eq!(ed.busy_streak, 0);
         ed.close();
     }
 

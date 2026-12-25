@@ -27,8 +27,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 use crate::abi::COMPUTE_PUSH_CB_BYTES;
 use crate::shared::{
-    SharedState, bind_flags, create_dynamic_cb_sized, create_raw_buf, create_raw_buf_srv,
-    create_raw_buf_uav, create_tex_uav, create_tex2d, hr_err,
+    CacheFlush, SharedD3d11, SharedState, bind_flags, create_dynamic_cb_sized, create_raw_buf,
+    create_raw_buf_srv, create_raw_buf_uav, create_tex_uav, create_tex2d, hr_err,
 };
 
 const SSBO_OFFSET_ALIGN: u64 = 256;
@@ -209,12 +209,7 @@ impl D3d11ComputeState {
         Ok(uav)
     }
 
-    pub(crate) fn register_pipeline(
-        &mut self,
-        st: &mut SharedState,
-        device: &ID3D11Device,
-        desc: ComputePipelineDesc,
-    ) -> Result<(), FfiError> {
+    fn validate_pipeline_desc(desc: &ComputePipelineDesc) -> Result<(), FfiError> {
         desc.validate()?;
         for b in &desc.bindings {
             if (b.binding as usize) >= MAX_COMPUTE_BINDINGS {
@@ -230,8 +225,17 @@ impl D3d11ComputeState {
                 ));
             }
         }
-        let cs = st.create_compute_shader(device, &desc)?;
-        st.save_cache();
+        Ok(())
+    }
+
+    pub(crate) fn register_pipeline(
+        &mut self,
+        shared: &SharedD3d11,
+        desc: ComputePipelineDesc,
+        flush: CacheFlush,
+    ) -> Result<(), FfiError> {
+        Self::validate_pipeline_desc(&desc)?;
+        let cs = shared.create_compute_shader(&desc, flush)?;
         let pipe = D3d11ComputePipeline {
             cs,
             push_constant_size: desc.push_constant_size,
@@ -274,19 +278,16 @@ impl D3d11ComputeState {
         self.buffers.remove(&id);
     }
 
-    pub(crate) fn queue_op(
-        &mut self,
-        st: &mut SharedState,
-        device: &ID3D11Device,
-        op: ComputeOp,
-    ) -> Result<(), FfiError> {
+    pub(crate) fn queue_op(&mut self, shared: &SharedD3d11, op: ComputeOp) -> Result<(), FfiError> {
         match op {
-            ComputeOp::RegisterPipeline(desc) => self.register_pipeline(st, device, desc),
+            ComputeOp::RegisterPipeline(desc) => {
+                self.register_pipeline(shared, desc, CacheFlush::Immediate)
+            }
             ComputeOp::DestroyPipeline(id) => {
                 self.destroy_pipeline(id);
                 Ok(())
             }
-            ComputeOp::CreateBuffer(desc) => self.create_buffer(device, desc),
+            ComputeOp::CreateBuffer(desc) => self.create_buffer(shared.device(), desc),
             ComputeOp::DestroyBuffer(id) => {
                 self.destroy_buffer(id);
                 Ok(())
@@ -321,16 +322,36 @@ impl D3d11ComputeState {
             return Ok(());
         }
         let ops = core::mem::take(&mut self.pending);
-        self.execute_ops(st, device, atlases, atlas_uavs, ops)
+        let mut no_shaders = std::collections::VecDeque::new();
+        self.execute_ops_locked(st, device, atlases, atlas_uavs, ops, &mut no_shaders)
     }
 
-    pub(crate) fn execute_ops(
+    /// Pre-compiles any compute shaders in `ops` outside `SharedD3d11::state` and returns them in
+    /// op order for [`Self::execute_ops_locked`].
+    pub(crate) fn precompile_ops(
+        shared: &SharedD3d11,
+        ops: &[ComputeOp],
+    ) -> Result<std::collections::VecDeque<ID3D11ComputeShader>, FfiError> {
+        let _flush = shared.defer_cache_flush();
+        let mut compiled = std::collections::VecDeque::new();
+        for op in ops {
+            if let ComputeOp::RegisterPipeline(desc) = op {
+                Self::validate_pipeline_desc(desc)?;
+                let cs = shared.create_compute_shader(desc, CacheFlush::Defer)?;
+                compiled.push_back(cs);
+            }
+        }
+        Ok(compiled)
+    }
+
+    pub(crate) fn execute_ops_locked(
         &mut self,
         st: &mut SharedState,
         device: &ID3D11Device,
         atlases: &[(ID3D11Texture2D, ID3D11ShaderResourceView, AtlasTextureDesc)],
         atlas_uavs: &[(AtlasTextureId, ID3D11UnorderedAccessView)],
         ops: Vec<ComputeOp>,
+        precompiled: &mut std::collections::VecDeque<ID3D11ComputeShader>,
     ) -> Result<(), FfiError> {
         if ops.is_empty() {
             return Ok(());
@@ -344,7 +365,19 @@ impl D3d11ComputeState {
         }
         for op in ops {
             match op {
-                ComputeOp::RegisterPipeline(desc) => self.register_pipeline(st, device, desc)?,
+                ComputeOp::RegisterPipeline(desc) => {
+                    let cs = precompiled.pop_front().ok_or(FfiError::Backend(
+                        "missing precompiled D3D11 compute shader",
+                    ))?;
+                    self.pipelines.insert(
+                        desc.id,
+                        D3d11ComputePipeline {
+                            cs,
+                            push_constant_size: desc.push_constant_size,
+                            bindings: desc.bindings,
+                        },
+                    );
+                }
                 ComputeOp::DestroyPipeline(id) => self.destroy_pipeline(id),
                 ComputeOp::CreateBuffer(desc) => self.create_buffer(device, desc)?,
                 ComputeOp::DestroyBuffer(id) => self.destroy_buffer(id),

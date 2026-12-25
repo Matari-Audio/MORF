@@ -17,7 +17,7 @@ use morf_hal_core::ffi::{
     dispatch_stream, f16_to_f32, grow_stroke_scratch_extent, scan_stroke_requirements,
 };
 use morf_hal_core::{AdapterFilter, BlendMode, CommandStream, GpuCommand};
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_CPU_ACCESS_READ,
@@ -36,12 +36,15 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_NONE,
+    DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+    DXGI_PRESENT_DO_NOT_WAIT, DXGI_PRESENT_PARAMETERS, DXGI_PRESENT_TEST, DXGI_SCALING_NONE,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     IDXGISwapChain, IDXGISwapChain1,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, WS_CHILD};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GWL_STYLE, GetAncestor, GetWindowLongW, IsIconic, WS_CHILD,
+};
 use windows_core::{BOOL, HRESULT, Interface};
 
 use crate::abi::D3d11Rect;
@@ -52,7 +55,7 @@ use crate::executor::{D3d11BlendPipe, D3d11Context, D3d11FfiExecutor, D3d11Glyph
 #[cfg(feature = "scene3d")]
 use crate::scene3d::D3d11Scene3dState;
 use crate::shared::{
-    SharedD3d11, SharedState, TexRtvSrv, atlas_dxgi, bind_flags, create_structured_buf,
+    CacheFlush, SharedD3d11, SharedState, TexRtvSrv, atlas_dxgi, bind_flags, create_structured_buf,
     create_tex_rtv, create_tex_rtv_srv, create_tex_srv, create_tex_uav, create_tex2d, hr, hr_err,
 };
 
@@ -132,6 +135,7 @@ pub struct D3d11Device {
     frame_effect_pipes: Vec<D3d11Pipe<ID3D11DeviceContext>>,
     post: D3d11Post,
     swapchain: Option<D3d11Swapchain>,
+    present: PresentState,
     vsync: bool,
     device_lost: bool,
     config: Option<PresentConfig>,
@@ -177,6 +181,7 @@ impl D3d11Device {
             frame_effect_pipes: Vec::new(),
             post: D3d11Post::default(),
             swapchain: None,
+            present: PresentState::new(),
             vsync: false,
             device_lost: false,
             config: None,
@@ -273,6 +278,14 @@ impl D3d11Device {
     #[must_use]
     pub const fn direct(&self) -> bool {
         self.direct
+    }
+    #[must_use]
+    pub const fn frame_was_shown(&self) -> bool {
+        self.present.last_frame_shown
+    }
+    #[must_use]
+    pub const fn present_was_busy(&self) -> bool {
+        self.present.last_present_busy
     }
     #[must_use]
     pub fn is_device_lost(&self) -> bool {
@@ -419,12 +432,8 @@ impl D3d11Device {
 
     pub fn register_compute_pipeline(&mut self, desc: ComputePipelineDesc) -> Result<(), FfiError> {
         let shared = Arc::clone(&self.shared);
-        let mut st = shared
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
         self.compute
-            .register_pipeline(&mut st, shared.device(), desc)
+            .register_pipeline(&shared, desc, CacheFlush::Immediate)
     }
 
     pub fn destroy_compute_pipeline(&mut self, id: ComputePipelineId) -> Result<(), FfiError> {
@@ -443,11 +452,7 @@ impl D3d11Device {
 
     pub fn queue_compute_op(&mut self, op: ComputeOp) -> Result<(), FfiError> {
         let shared = Arc::clone(&self.shared);
-        let mut st = shared
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-        self.compute.queue_op(&mut st, shared.device(), op)
+        self.compute.queue_op(&shared, op)
     }
 
     pub fn clear_queued_compute(&mut self) {
@@ -459,16 +464,18 @@ impl D3d11Device {
             return Ok(None);
         }
         let shared = Arc::clone(&self.shared);
+        let mut precompiled = D3d11ComputeState::precompile_ops(&shared, &ops)?;
         let mut st = shared
             .state
             .lock()
             .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-        let res = self.compute.execute_ops(
+        let res = self.compute.execute_ops_locked(
             &mut st,
             shared.device(),
             &self.atlases,
             &self.atlas_uavs,
             ops,
+            &mut precompiled,
         );
         if let Ok(dc) = st.dc() {
             // SAFETY: `dc` is live under `SharedState` lock.
@@ -519,18 +526,12 @@ impl D3d11Device {
     }
 
     pub fn warm_shaders(&mut self, shaders: &[(u64, &str)]) -> Result<(), FfiError> {
-        let mut st = self
-            .shared
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-        let dev = self.shared.device();
+        let _flush = self.shared.defer_cache_flush();
         for &(id, hlsl) in shaders {
             if !hlsl.is_empty() {
-                let _ = st.custom_ps(dev, false, id, hlsl)?;
+                let _ = self.shared.custom_ps(false, id, hlsl, CacheFlush::Defer)?;
             }
         }
-        st.save_cache();
         Ok(())
     }
 
@@ -550,6 +551,31 @@ impl D3d11Device {
         (unsafe { GetWindowLongW(HWND(hwnd as *mut c_void), GWL_STYLE) } as u32 & WS_CHILD.0) != 0
     }
 
+    fn is_root_window_iconic(hwnd: usize) -> bool {
+        let hwnd = HWND(hwnd as *mut c_void);
+        // SAFETY: `GetAncestor` and `IsIconic` are read-only Win32 queries safe for any HWND.
+        unsafe {
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let target = if root.0.is_null() { hwnd } else { root };
+            IsIconic(target).0 != 0
+        }
+    }
+
+    #[inline]
+    fn classify_hr(code: HRESULT) -> PresentHr {
+        if code == S_OK {
+            PresentHr::Ok
+        } else if code == DXGI_STATUS_OCCLUDED {
+            PresentHr::Occluded
+        } else if code == DXGI_ERROR_WAS_STILL_DRAWING {
+            PresentHr::WasStillDrawing
+        } else if code == DXGI_ERROR_INVALID_CALL {
+            PresentHr::InvalidCall
+        } else {
+            PresentHr::Other(code.0)
+        }
+    }
+
     pub fn attach_surface_with_alpha(
         &mut self,
         surface: NativeSurface,
@@ -567,16 +593,9 @@ impl D3d11Device {
             return Err(FfiError::InvalidDimensions { width, height });
         }
         self.detach_surface();
-        let (created, dcomp) = {
-            let mut st = self
-                .shared
-                .state
-                .lock()
-                .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-            let created =
-                self.create_swapchain_locked(&mut st, hwnd, width, height, transparent)?;
-            (created, st.dcomp_dev.clone())
-        };
+        // Create swapchain strictly outside `SharedD3d11::state` so DXGI window/HWND calls
+        // (`CreateSwapChainForHwnd` / `MakeWindowAssociation`) never deadlock sibling instances.
+        let (created, dcomp) = self.create_swapchain(hwnd, width, height, transparent)?;
         let (mode, swapchain, swapchain1, buffer_count, dcomp_target, dcomp_visual) = created;
         let (backbuf, rtv) = match self.acquire_swapchain_rtv(&swapchain) {
             Ok(pair) => pair,
@@ -600,6 +619,7 @@ impl D3d11Device {
             first_present: true,
             present_idx: 0,
         });
+        self.present.on_surface_changed();
         self.ages.reset(
             if mode.supports_partial_present() {
                 buffer_count as usize
@@ -638,42 +658,50 @@ impl D3d11Device {
                 .and_then(|s| s.dcomp_dev.clone());
             Self::drop_swapchain(dcomp.as_ref(), sc);
         }
+        self.present.on_surface_changed();
     }
 
-    fn create_swapchain_locked(
+    fn create_swapchain(
         &self,
-        st: &mut SharedState,
         hwnd: usize,
         width: u32,
         height: u32,
         transparent: bool,
-    ) -> Result<CreatedSwapchain, FfiError> {
+    ) -> Result<(CreatedSwapchain, Option<IDCompositionDevice>), FfiError> {
         match select_swapchain_mode(Self::is_child_hwnd(hwnd), transparent) {
             SwapchainMode::Composition => {
-                self.create_composition_swapchain_locked(st, hwnd, width, height, transparent)
+                self.create_composition_swapchain(hwnd, width, height, transparent)
             }
             SwapchainMode::BitBltDiscard => {
-                // Opaque embedded `WS_CHILD` inside DAW hosts (including cross-process hosts like
-                // Bitwig/REAPER/FL `ilbridge` and `WS_EX_LAYERED` Delphi VCL wrappers): use hardware
-                // BitBlt swapchain directly so DirectComposition invisible-clip bugs cannot hide it.
-                self.create_bitblt_swapchain(hwnd, width, height)
+                // Opaque embedded `WS_CHILD` inside DAW hosts (including cross-process hosts and
+                // `WS_EX_LAYERED` wrappers): use hardware BitBlt swapchain directly so
+                // DirectComposition invisible-clip bugs cannot hide it.
+                Ok((self.create_bitblt_swapchain(hwnd, width, height)?, None))
             }
-            SwapchainMode::FlipSequential => self.create_hwnd_swapchain(hwnd, width, height),
+            SwapchainMode::FlipSequential => {
+                Ok((self.create_hwnd_swapchain(hwnd, width, height)?, None))
+            }
         }
     }
 
-    fn create_composition_swapchain_locked(
+    fn create_composition_swapchain(
         &self,
-        st: &mut SharedState,
         hwnd: usize,
         width: u32,
         height: u32,
         transparent: bool,
-    ) -> Result<CreatedSwapchain, FfiError> {
+    ) -> Result<(CreatedSwapchain, Option<IDCompositionDevice>), FfiError> {
         let factory2 = self.shared.factory2().ok_or(FfiError::Backend(
             "DirectComposition requires IDXGIFactory2",
         ))?;
-        let dcomp_dev = st.ensure_dcomp_device(self.shared.device())?;
+        let dcomp_dev = {
+            let mut st = self
+                .shared
+                .state
+                .lock()
+                .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+            st.ensure_dcomp_device(self.shared.device())?
+        };
         let alpha_mode = if transparent {
             DXGI_ALPHA_MODE_PREMULTIPLIED
         } else {
@@ -724,7 +752,10 @@ impl D3d11Device {
             return Err(e);
         }
         let sc: IDXGISwapChain = sc1.clone().into();
-        Ok((SwapchainMode::Composition, sc, Some(sc1), 2, target, visual))
+        Ok((
+            (SwapchainMode::Composition, sc, Some(sc1), 2, target, visual),
+            Some(dcomp_dev),
+        ))
     }
 
     fn create_bitblt_swapchain(
@@ -1157,16 +1188,16 @@ impl D3d11Device {
 
     fn prepare_frame_pipes(
         &mut self,
-        st: &mut SharedState,
-        dev: &ID3D11Device,
         stream: &CommandStream<'_>,
         shaders: &[GpuShader<'_>],
         fx: &GpuFrameEffects<'_>,
         has_clip: bool,
     ) -> Result<(), FfiError> {
+        let shared = Arc::clone(&self.shared);
+        let _flush = shared.defer_cache_flush();
         self.frame_pipes.clear();
         self.frame_pipes
-            .push(st.quad_pipe(dev, has_clip, BlendMode::SrcOver, false)?);
+            .push(shared.quad_pipe(has_clip, BlendMode::SrcOver, false)?);
         self.frame_blend_pipes.clear();
         for &cmd in stream.commands() {
             let GpuCommand::BindShader(slot, blend) = cmd else {
@@ -1181,9 +1212,9 @@ impl D3d11Device {
             }
             let (p1, p2) = match slot {
                 None => (
-                    st.quad_pipe(dev, has_clip, blend, false)?,
+                    shared.quad_pipe(has_clip, blend, false)?,
                     if blend == BlendMode::Multiply {
-                        Some(st.quad_pipe(dev, has_clip, blend, true)?)
+                        Some(shared.quad_pipe(has_clip, blend, true)?)
                     } else {
                         None
                     },
@@ -1193,9 +1224,15 @@ impl D3d11Device {
                         .get(s as usize)
                         .ok_or(FfiError::Backend("shader slot outside frame shaders"))?;
                     (
-                        st.custom_pipe(dev, sh.id, sh.hlsl, blend, false)?,
+                        shared.custom_pipe(sh.id, sh.hlsl, blend, false, CacheFlush::Defer)?,
                         if blend == BlendMode::Multiply {
-                            Some(st.custom_pipe(dev, sh.id, sh.hlsl, blend, true)?)
+                            Some(shared.custom_pipe(
+                                sh.id,
+                                sh.hlsl,
+                                blend,
+                                true,
+                                CacheFlush::Defer,
+                            )?)
                         } else {
                             None
                         },
@@ -1212,15 +1249,16 @@ impl D3d11Device {
                 ));
             }
             self.frame_effect_pipes
-                .push(st.effect_pipe(dev, sh.id, sh.hlsl)?);
+                .push(shared.effect_pipe(sh.id, sh.hlsl, CacheFlush::Defer)?);
         }
         Ok(())
     }
 
-    /// Safely resizes an attached swapchain (never retains null backbuffer pointers or leaks COM handles).
+    /// Safely resizes an attached swapchain outside `SharedD3d11::state` (never retains null
+    /// backbuffer pointers, never leaks COM handles, and never holds `SharedState` across DXGI
+    /// `ResizeBuffers` or fallback swapchain recreation).
     fn prepare_present_target(
         &mut self,
-        st: &mut SharedState,
         viewport: [u32; 2],
         bloom: bool,
     ) -> Result<
@@ -1233,17 +1271,26 @@ impl D3d11Device {
         ),
         FfiError,
     > {
-        let dc = st.dc()?.clone();
         if let Some(mut sc) = self.swapchain.take() {
             if sc.extent != viewport {
-                // SAFETY: unbind all RTVs, drop swapchain backbuffer/RTV refs, then flush deferred
-                // destruction queue before `ResizeBuffers`.
-                unsafe { dc.OMSetRenderTargets(None, None) };
-                sc.rtv = None;
-                sc.backbuf = None;
-                // SAFETY: `dc` is live under `SharedState` lock.
-                unsafe { dc.Flush() };
-                // SAFETY: all backbuffer refs were released and flushed above.
+                // Acquire `SharedState` only long enough to unbind RTVs, drop backbuffer/RTV refs,
+                // and flush deferred destruction before releasing the lock for `ResizeBuffers`.
+                let dcomp = {
+                    let st = self
+                        .shared
+                        .state
+                        .lock()
+                        .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+                    let dc = st.dc()?;
+                    // SAFETY: unbind all RTVs, drop backbuffer/RTV refs, then flush before `ResizeBuffers`.
+                    unsafe { dc.OMSetRenderTargets(None, None) };
+                    sc.rtv = None;
+                    sc.backbuf = None;
+                    // SAFETY: `dc` is live under `SharedState` lock.
+                    unsafe { dc.Flush() };
+                    st.dcomp_dev.clone()
+                };
+                // SAFETY: all backbuffer refs were released and flushed above; `SharedState` is unlocked.
                 let resize_res = unsafe {
                     sc.swapchain.ResizeBuffers(
                         sc.buffer_count,
@@ -1256,26 +1303,31 @@ impl D3d11Device {
                 if let Err(err) = resize_res {
                     let code = err.code();
                     let (hwnd, transparent) = (sc.hwnd, sc.transparent);
-                    Self::drop_swapchain(st.dcomp_dev.as_ref(), sc);
+                    Self::drop_swapchain(dcomp.as_ref(), sc);
+                    self.present.on_surface_changed();
                     if is_device_lost_hr(code.0) {
                         self.check_hr("IDXGISwapChain::ResizeBuffers", code)?;
                     }
-                    // Non-device-lost resize failure: flush released swapchain and recreate on the same HWND.
-                    // SAFETY: `dc` is live under `SharedState` lock.
-                    unsafe { dc.Flush() };
+                    // Non-device-lost resize failure: flush released swapchain briefly under lock,
+                    // then recreate on the same HWND strictly outside `SharedState`.
+                    {
+                        let st = self
+                            .shared
+                            .state
+                            .lock()
+                            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+                        // SAFETY: `dc` is live under `SharedState` lock.
+                        unsafe { st.dc()?.Flush() };
+                    }
+                    let (created, new_dcomp) =
+                        self.create_swapchain(hwnd, viewport[0], viewport[1], transparent)?;
                     let (mode, swapchain, swapchain1, buffer_count, dcomp_target, dcomp_visual) =
-                        self.create_swapchain_locked(
-                            st,
-                            hwnd,
-                            viewport[0],
-                            viewport[1],
-                            transparent,
-                        )?;
+                        created;
                     let (backbuf, rtv) = match self.acquire_swapchain_rtv(&swapchain) {
                         Ok(pair) => pair,
                         Err(e) => {
                             Self::release_dcomp_objects(
-                                st.dcomp_dev.as_ref(),
+                                new_dcomp.as_ref().or(dcomp.as_ref()),
                                 dcomp_target,
                                 dcomp_visual,
                             );
@@ -1297,6 +1349,7 @@ impl D3d11Device {
                         first_present: true,
                         present_idx: 0,
                     };
+                    self.present.on_surface_changed();
                     self.ages.reset(
                         if mode.supports_partial_present() {
                             buffer_count as usize
@@ -1314,11 +1367,12 @@ impl D3d11Device {
                             sc.first_present = true;
                             sc.present_idx = 0;
                             if sc.mode == SwapchainMode::Composition
-                                && let Some(dcomp) = st.dcomp_dev.as_ref()
+                                && let Some(dcomp) = dcomp.as_ref()
                             {
                                 // SAFETY: updates the DirectComposition tree after swapchain buffer resize.
                                 let _ = unsafe { dcomp.Commit() };
                             }
+                            self.present.on_surface_changed();
                             self.ages.reset(
                                 if sc.mode.supports_partial_present() {
                                     sc.buffer_count as usize
@@ -1329,7 +1383,8 @@ impl D3d11Device {
                             );
                         }
                         Err(e) => {
-                            Self::drop_swapchain(st.dcomp_dev.as_ref(), sc);
+                            Self::drop_swapchain(dcomp.as_ref(), sc);
+                            self.present.on_surface_changed();
                             return Err(e);
                         }
                     }
@@ -1375,54 +1430,85 @@ impl D3d11Device {
     fn present_swapchain(&mut self, dirty_rects: &[D3d11Rect]) -> Result<(), FfiError> {
         let Some(sc) = self.swapchain.as_mut() else {
             self.post.presented = true;
+            self.present.on_headless_present();
             return Ok(());
         };
         let sync = u32::from(self.vsync);
-        let code = if let Some(sc1) = sc.swapchain1.as_ref()
-            && sc.mode.supports_partial_present()
-        {
-            // Never pass `DirtyRects` when `SyncInterval == 0` (`!self.vsync`): DWM frame discard
-            // under unsynchronized presents can desync `PresentAges` across flip-model buffers.
-            let mut win_rects = [RECT::default(); 16];
-            let effective_len = if sync == 0 {
-                0
-            } else {
-                let n = dirty_rects.len().min(win_rects.len());
-                for (dst, src) in win_rects[..n].iter_mut().zip(&dirty_rects[..n]) {
-                    *dst = RECT {
-                        left: src.left,
-                        top: src.top,
-                        right: src.right,
-                        bottom: src.bottom,
-                    };
-                }
-                n
-            };
-            let params = DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: effective_len as u32,
-                pDirtyRects: if effective_len == 0 {
-                    null_mut()
+        let has_sc1 = sc.swapchain1.is_some();
+        let call_present = |sc: &D3d11Swapchain, flags: DXGI_PRESENT| -> HRESULT {
+            if let Some(sc1) = sc.swapchain1.as_ref()
+                && sc.mode.supports_partial_present()
+            {
+                // Never pass `DirtyRects` when `SyncInterval == 0` (`!self.vsync`): DWM frame discard
+                // under unsynchronized presents can desync `PresentAges` across flip-model buffers.
+                let mut win_rects = [RECT::default(); 16];
+                let effective_len = if sync == 0 {
+                    0
                 } else {
-                    win_rects.as_mut_ptr()
-                },
-                pScrollRect: null_mut(),
-                pScrollOffset: null_mut(),
-            };
-            // SAFETY: `IDXGISwapChain1::Present1` (zero `ALLOW_TEARING`) on live `sc1`.
-            unsafe { sc1.Present1(sync, DXGI_PRESENT(0), &params) }
-        } else {
-            // SAFETY: `IDXGISwapChain::Present` for `BitBltDiscard` fallback.
-            unsafe { sc.swapchain.Present(sync, DXGI_PRESENT(0)) }
+                    let n = dirty_rects.len().min(win_rects.len());
+                    for (dst, src) in win_rects[..n].iter_mut().zip(&dirty_rects[..n]) {
+                        *dst = RECT {
+                            left: src.left,
+                            top: src.top,
+                            right: src.right,
+                            bottom: src.bottom,
+                        };
+                    }
+                    n
+                };
+                let params = DXGI_PRESENT_PARAMETERS {
+                    DirtyRectsCount: effective_len as u32,
+                    pDirtyRects: if effective_len == 0 {
+                        null_mut()
+                    } else {
+                        win_rects.as_mut_ptr()
+                    },
+                    pScrollRect: null_mut(),
+                    pScrollOffset: null_mut(),
+                };
+                // SAFETY: `IDXGISwapChain1::Present1` (zero `ALLOW_TEARING`) on live `sc1`.
+                unsafe { sc1.Present1(sync, flags, &params) }
+            } else {
+                // SAFETY: `IDXGISwapChain::Present` for `BitBltDiscard` fallback.
+                unsafe { sc.swapchain.Present(sync, flags) }
+            }
         };
-        if code == DXGI_STATUS_OCCLUDED {
-            self.ages.invalidate();
-            return Ok(());
+
+        let policy = self.present.present_flags(has_sc1);
+        let used_do_not_wait = policy == PresentFlagPolicy::DoNotWait;
+        let flags = match policy {
+            PresentFlagPolicy::DoNotWait => DXGI_PRESENT_DO_NOT_WAIT,
+            PresentFlagPolicy::Normal => DXGI_PRESENT(0),
+        };
+        let mut code = call_present(sc, flags);
+        let mut outcome = self.present.on_present_result(
+            Self::classify_hr(code),
+            used_do_not_wait,
+            &mut sc.first_present,
+            &mut sc.present_idx,
+        );
+        if outcome == PresentOutcome::RetryWithoutDoNotWait {
+            code = call_present(sc, DXGI_PRESENT(0));
+            outcome = self.present.on_present_result(
+                Self::classify_hr(code),
+                false,
+                &mut sc.first_present,
+                &mut sc.present_idx,
+            );
         }
-        if code.0 == 0 {
-            sc.first_present = false;
-            sc.present_idx = sc.present_idx.wrapping_add(1);
+        match outcome {
+            PresentOutcome::Shown => Ok(()),
+            PresentOutcome::Skipped { invalidate_ages } => {
+                if invalidate_ages {
+                    self.ages.invalidate();
+                }
+                Ok(())
+            }
+            PresentOutcome::RetryWithoutDoNotWait | PresentOutcome::Error => {
+                self.ages.invalidate();
+                self.check_hr("IDXGISwapChain::Present", code)
+            }
         }
-        self.check_hr("IDXGISwapChain::Present", code)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1439,6 +1525,30 @@ impl D3d11Device {
         shaders: &[GpuShader<'_>],
         fx: &GpuFrameEffects<'_>,
     ) -> Result<DispatchStats, FfiError> {
+        // Decide up front whether to skip swapchain target/present while still executing compute,
+        // atlas/record uploads, glyph bakes, and offscreen target draws so persistent GPU state
+        // stays consistent with `GpuPresenter` / `MorfEditor` across minimize/occlusion restore.
+        let mut skip_swapchain_present = false;
+        if let Some(sc) = self.swapchain.as_ref() {
+            if should_skip_minimized(sc.first_present, Self::is_root_window_iconic(sc.hwnd)) {
+                self.present.on_minimized_skip();
+                skip_swapchain_present = true;
+            } else if self.present.occlusion_probe_action() == OcclusionProbeAction::ProbeTest {
+                // SAFETY: `DXGI_PRESENT_TEST` probes occlusion before locking `SharedState` or rendering.
+                let code = unsafe { sc.swapchain.Present(0, DXGI_PRESENT_TEST) };
+                match self.present.on_occlusion_probe(Self::classify_hr(code)) {
+                    OcclusionProbeOutcome::Recovered => {}
+                    OcclusionProbeOutcome::StillOccluded => {
+                        skip_swapchain_present = true;
+                    }
+                    OcclusionProbeOutcome::Error => {
+                        self.ages.invalidate();
+                        self.check_hr("IDXGISwapChain::Present(TEST)", code)?;
+                        skip_swapchain_present = true;
+                    }
+                }
+            }
+        }
         let config = self
             .config
             .or_else(|| self.swapchain.is_some().then(PresentConfig::default));
@@ -1496,6 +1606,16 @@ impl D3d11Device {
             .max()
             .unwrap_or(0);
 
+        // Compile custom shaders and resize/recreate swapchains BEFORE acquiring the draw-recording
+        // `SharedState` lock so `cb_ring` and immediate-context draw state remain 100% atomic.
+        self.prepare_frame_pipes(stream, shaders, fx, has_clip)?;
+        let will_present = config.is_some() && changed && !skip_swapchain_present;
+        let present_target = if will_present {
+            Some(self.prepare_present_target(viewport, bloom)?)
+        } else {
+            None
+        };
+
         let shared = Arc::clone(&self.shared);
         let dev = shared.device();
         let mut st = shared
@@ -1506,7 +1626,6 @@ impl D3d11Device {
         self.compute
             .flush_pending(&mut st, dev, &self.atlases, &self.atlas_uavs)?;
         self.upload_frame_buffers(&dc, ssbo, record_copies, max_records)?;
-        self.prepare_frame_pipes(&mut st, dev, stream, shaders, fx, has_clip)?;
         let stroke_direct = if has_stroke {
             Some(st.stroke_pipe(dev, has_clip, has_stroke_grad, false)?)
         } else {
@@ -1522,14 +1641,8 @@ impl D3d11Device {
         } else {
             None
         };
-        let post_pipes = if bloom || has_fx || (config.is_some() && changed && !ldr) {
+        let post_pipes = if has_fx || (will_present && (bloom || !ldr)) {
             Some(st.post_pipes(dev)?)
-        } else {
-            None
-        };
-
-        let present_target = if config.is_some() && changed {
-            Some(self.prepare_present_target(&mut st, viewport, bloom)?)
         } else {
             None
         };
@@ -1825,9 +1938,13 @@ impl D3d11Device {
 
         // Release `SharedState` mutex BEFORE `Present` to prevent Win32 re-entrant lock deadlocks.
         drop(st);
-        let present_res = if config.is_some() && changed {
+        let present_res = if skip_swapchain_present {
+            self.ages.invalidate();
+            Ok(())
+        } else if will_present {
             self.present_swapchain(&dirty_rects_buf[..dirty_rects_len])
         } else {
+            self.present.on_no_present_needed();
             Ok(())
         };
         self.records_used = self.records_used.max(max_records);
@@ -2212,6 +2329,14 @@ impl morf_hal_core::GpuDevice for D3d11Device {
         Self::keeps_target(self, viewport)
     }
 
+    fn frame_was_shown(&self) -> bool {
+        Self::frame_was_shown(self)
+    }
+
+    fn present_was_busy(&self) -> bool {
+        Self::present_was_busy(self)
+    }
+
     fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
         Self::switches_target(self, hdr_peak, effects, damage)
     }
@@ -2353,16 +2478,16 @@ impl Drop for D3d11Device {
         self.frame_pipes.clear();
         self.frame_blend_pipes.clear();
         self.frame_effect_pipes.clear();
-        if let Ok(mut st) = self.shared.state.lock() {
-            if let Ok(dc) = st.dc() {
-                // SAFETY: `dc` is live under `SharedState` lock; clear bindings and flush so
-                // released per-instance textures/buffers reclaim VRAM immediately.
-                unsafe {
-                    dc.ClearState();
-                    dc.Flush();
-                }
+        if let Ok(st) = self.shared.state.lock()
+            && let Ok(dc) = st.dc()
+        {
+            // SAFETY: `dc` is live under `SharedState` lock; clear bindings and flush so
+            // released per-instance textures/buffers reclaim VRAM immediately.
+            unsafe {
+                dc.ClearState();
+                dc.Flush();
             }
-            st.save_cache();
         }
+        self.shared.save_cache();
     }
 }

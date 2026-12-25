@@ -39,7 +39,7 @@ use morf_hal_core::scene3d::{
     Scene3dReceipt, Scene3dTargetDesc, Scene3dTargetId, VertexFormat,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::{
-    D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3,
+    D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL1,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO, ID3DBlob,
@@ -209,7 +209,7 @@ impl D3d11Scene3dState {
     ) -> Result<Vec<u8>, FfiError> {
         let compile_fn = self.load_d3dcompiler()?;
         let (mut blob_raw, mut err_raw) = (null_mut(), null_mut());
-        let flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+        let flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1;
         // SAFETY: `src`, `entry`, and `target` are valid readable buffers/NUL-terminated C strings.
         let code = unsafe {
             compile_fn(
