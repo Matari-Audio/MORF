@@ -825,13 +825,13 @@ impl SoftwareRenderer {
                         },
                         morf_gpu::mask_clip_rect,
                     );
-                    push_clip(
-                        &mut self.fb,
-                        &mut clip_stack,
-                        clip,
-                        sr,
-                        Some(morf_gpu::ClipMask::Path { edges, rule: *rule }),
+                    let mask = ClipMask::path(
+                        &edges,
+                        *rule,
+                        [self.fb.width, self.fb.height],
+                        Some(clip.map_or(sr, |cur| intersect_rect(cur, sr))),
                     );
+                    push_clip(&mut self.fb, &mut clip_stack, clip, sr, Some(mask));
                 }
                 PaintCmd::PopClip => {
                     if let Some((_, had_mask)) = clip_stack.pop()
@@ -1203,8 +1203,9 @@ impl SoftwareRenderer {
                 if let Some(eb) = morf_gpu::fill::edges_bounds(&edges)
                     && let Some(c) = sub_clip(morf_gpu::mask_clip_rect(eb))
                 {
+                    let size = [self.fb.width, self.fb.height];
                     self.fb
-                        .push_clip_mask(ClipMask::Path { edges, rule: *rule });
+                        .push_clip_mask(ClipMask::path(&edges, *rule, size, Some(c)));
                     for op in ops {
                         self.render_draw(op, Some(c));
                     }

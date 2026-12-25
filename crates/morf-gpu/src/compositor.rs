@@ -164,11 +164,18 @@ fn clamp_radii(radii: [f32; 4], max_r: f32) -> [f32; 4] {
 pub enum ClipMask {
     /// Rounded or squircle box `[rx, ry, rw, rh]` with clamped per-corner `radii` and superellipse `squircle_n`.
     Rounded { rect: [f32; 4], radii: [f32; 4], squircle_n: f32 },
-    /// Flattened closed path (`[ax, ay, bx, by]` non-horizontal edges) evaluated via exact-area `edge_area`.
-    Path { edges: Vec<[f32; 4]>, rule: morf_geometry::vector::FillRule },
+    /// Exact-area coverage of a closed path; see [`ClipMask::path`].
+    Path(crate::fill::PathMask),
 }
 
 impl ClipMask {
+    /// Draws the mask of a flattened path (`[ax, ay, bx, by]` edges, see [`crate::fill::path_edges`]) for a
+    /// framebuffer of `size` pixels. It holds only what lies in `clip`, so nothing outside `clip` may use it.
+    #[must_use]
+    pub fn path(edges: &[[f32; 4]], rule: morf_geometry::vector::FillRule, size: [u32; 2], clip: Option<Rect>) -> Self {
+        Self::Path(crate::fill::PathMask::new(edges, rule, size, clip))
+    }
+
     /// Creates a rounded/squircle clip mask with clamped corner radii and exponent matching `quad.frag`.
     #[must_use]
     pub fn rounded(rect: [f32; 4], radii: [f32; 4], squircle_n: f32) -> Self {
@@ -176,12 +183,6 @@ impl ClipMask {
         let rads = clamp_radii(radii, max_r);
         let n = if squircle_n.is_finite() { squircle_n.clamp(2.0, 8.0) } else { 2.0 };
         Self::Rounded { rect, radii: rads, squircle_n: n }
-    }
-
-    /// Creates an exact-area path clip mask from a device-px `path`.
-    #[must_use]
-    pub fn path(path: &morf_geometry::vector::Path, rule: morf_geometry::vector::FillRule) -> Self {
-        Self::Path { edges: crate::fill::path_edges(path), rule }
     }
 }
 
@@ -213,11 +214,7 @@ pub fn eval_clip_masks(masks: &[ClipMask], px: usize, py: usize) -> f32 {
                 let (hx, hy) = (*rw * 0.5, *rh * 0.5);
                 aa_coverage(sd_rounded_box_ex(px_c - (*rx + hx), py_c - (*ry + hy), hx, hy, *radii, *squircle_n))
             }
-            ClipMask::Path { edges, rule } => {
-                let mut a = 0.0f32;
-                for &e in edges { a += crate::fill::edge_area(e, lx, ly); }
-                crate::fill::fill_coverage(a, *rule)
-            }
+            ClipMask::Path(mask) => mask.at(px, py),
         };
         cov *= c;
         if cov <= 0.0 { return 0.0; }
@@ -877,7 +874,7 @@ impl LinearFramebuffer {
                 Draw::ClipPath { path, rule, ops: children } => {
                     let edges = crate::fill::path_edges(path);
                     if let Some(eb) = crate::fill::edges_bounds(&edges) && let Some(c) = sub_clip(mask_clip_rect(eb)) {
-                        self.push_clip_mask(ClipMask::Path { edges, rule: *rule });
+                        self.push_clip_mask(ClipMask::path(&edges, *rule, [self.width, self.height], Some(c)));
                         self.composite_draw_list(children, Some(c));
                         self.pop_clip_mask();
                     }

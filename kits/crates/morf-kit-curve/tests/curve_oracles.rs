@@ -1072,7 +1072,8 @@ fn brush_sine_stays_inside_unipolar_range_and_step_wheel_is_noop() {
 
 #[test]
 fn segment_modes_stairs_pulse_sine_triangle_brush_eval_and_roundtrip() {
-    use morf_kit_curve::{AxisScale, wrap_phase};
+    use morf_kit::AxisScale;
+    use morf_kit_curve::wrap_phase;
 
     let c = CurveConstraints::envelope();
 
@@ -1178,32 +1179,19 @@ fn segment_modes_stairs_pulse_sine_triangle_brush_eval_and_roundtrip() {
     assert!((ramp.eval(0.85) - 0.10).abs() < 1e-5);
     assert!(!ramp.set_phase_offset(f32::INFINITY));
 
-    // AxisScale::Linear vs AxisScale::LogFrequency bidirectional mapping & ticks.
-    assert_eq!(AxisScale::Linear.x_to_hz(0.5), None);
-    assert_eq!(AxisScale::Linear.hz_to_x(1000.0), None);
-    assert_eq!(AxisScale::Linear.ruler_ticks().len(), 5);
-
-    let log = AxisScale::log_frequency(20.0, 20_000.0);
-    assert!((log.x_to_hz(0.0).unwrap() - 20.0).abs() < 1e-3);
-    assert!((log.x_to_hz(1.0).unwrap() - 20_000.0).abs() < 1e-1);
-    for hz in [20.0_f32, 50.0, 100.0, 440.0, 1000.0, 5000.0, 20_000.0] {
-        let x = log.hz_to_x(hz).expect("hz_to_x");
-        let back = log.x_to_hz(x).expect("x_to_hz");
-        assert!(
-            (back - hz).abs() / hz < 1e-4,
-            "roundtrip mismatch for {hz} Hz -> x={x} -> {back} Hz"
-        );
+    // The axis goes both ways and names its ticks.
+    assert_eq!(AxisScale::UNIT.ticks().len(), 5);
+    let log = AxisScale::AUDIO;
+    for hz in [20.0_f64, 50.0, 440.0, 5000.0, 20_000.0] {
+        assert!((log.value(log.place(hz)) - hz).abs() / hz < 1e-9);
     }
-    let ticks = log.ruler_ticks();
-    assert!(ticks.iter().any(|tk| tk.label == "20"));
-    assert!(ticks.iter().any(|tk| tk.label == "100"));
-    assert!(ticks.iter().any(|tk| tk.label == "1k"));
-    assert!(ticks.iter().any(|tk| tk.label == "10k"));
-    assert!(ticks.iter().any(|tk| tk.label == "20k"));
-    let grid = log.grid_positions(8);
-    assert!(grid.windows(2).all(|w| w[0] < w[1]));
+    let ticks = log.ticks();
+    for label in ["20", "100", "1k", "10k", "20k"] {
+        assert!(ticks.iter().any(|(_, text)| text == label));
+    }
+    assert!(log.grid(8).windows(2).all(|w| w[0] < w[1]));
 
-    // CurveEditor renders cleanly with LogFrequency axis scale.
+    // CurveEditor renders cleanly with a frequency axis.
     let t = Tokens::default();
     let mut bench = Bench::new((480.0, 220.0));
     let mut state = CurveState::new();

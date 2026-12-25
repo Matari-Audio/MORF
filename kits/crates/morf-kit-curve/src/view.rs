@@ -11,9 +11,9 @@ use morf::prelude::{
 };
 use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 use morf_kit::paint::{disc, linear_fade, solid, stroke};
-use morf_kit::{Face, Tokens, Tone, Type, activated, hover, ink_text, press};
+use morf_kit::{AxisScale, Face, Tokens, Tone, Type, activated, hover, ink_text, press};
 
-use crate::model::{AxisScale, CurveModel, CurveShape};
+use crate::model::{CurveModel, CurveShape};
 use crate::state::{CurveAction, CurveState, GestureInput};
 use crate::tools::{BrushShape, CurveTool, GRID_X_PRESETS, GridSpec, Tools};
 
@@ -85,7 +85,7 @@ pub fn curve_editor<'a, 't>(
         accent: Tone::Accent,
         fill_curve: true,
         show_ruler: true,
-        axis_scale: AxisScale::Linear,
+        axis_scale: AxisScale::UNIT,
         ruler_ticks: None,
         value_ticks: None,
         behind: None,
@@ -398,8 +398,8 @@ fn build_canvas(
     .bool(marquee.is_some());
 
     key = match axis_scale {
-        AxisScale::Linear => key.u64(0),
-        AxisScale::LogFrequency { min_hz, max_hz } => key.u64(1).f32(min_hz).f32(max_hz),
+        AxisScale::Linear { from, to } => key.u64(0).u64(from.to_bits()).u64(to.to_bits()),
+        AxisScale::Log { from, to } => key.u64(1).u64(from.to_bits()).u64(to.to_bits()),
     };
 
     for k in model_snap.knots() {
@@ -457,7 +457,7 @@ fn build_canvas(
 
         // 2. Grid lines (subtle tonal hairlines).
         let mut grid_path = Path::new();
-        for x in axis_scale.grid_positions(grid.x_divs) {
+        for x in axis_scale.grid(grid.x_divs) {
             if x > view.x[0] && x < view.x[1] {
                 let px = view.to_px(x, baseline_y, rect, y_range, plot_y).x;
                 grid_path.move_to(Point::new(px, plot_y));
@@ -609,9 +609,10 @@ fn build_canvas(
         // 8. Ruler tick labels.
         if show_ruler && plot_y > 0.0 {
             let rgba = dim_ink.to_linear_rgba().to_array();
-            let ticks: Vec<RulerTick> = ruler_ticks
-                .clone()
-                .unwrap_or_else(|| axis_scale.ruler_ticks());
+            let ticks: Vec<RulerTick> = ruler_ticks.clone().unwrap_or_else(|| {
+                let ticks = axis_scale.ticks().into_iter();
+                ticks.map(|(x, text)| RulerTick::new(x, text)).collect()
+            });
             for tk in ticks {
                 if tk.pos < view.x[0] - 1e-4 || tk.pos > view.x[1] + 1e-4 {
                     continue;

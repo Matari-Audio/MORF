@@ -113,17 +113,30 @@ pub fn composite_path_fill_masked(pixels: &mut [[f32; 4]], width: u32, height: u
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composite_path_fill_with_scratch(pixels: &mut [[f32; 4]], width: u32, height: u32, path: &Path, paint: &Paint, rule: FillRule, clip: Option<Rect>, clip_masks: &[ClipMask], scratch: &mut PathFillScratch) {
-    scratch.edges.clear();
+    let mut edges = std::mem::take(&mut scratch.edges);
+    edges.clear();
     for (pts, _) in path.flatten(FLATTEN_TOLERANCE) {
-        if pts.len() >= 3 { push_ring(&mut scratch.edges, &pts); }
+        if pts.len() >= 3 { push_ring(&mut edges, &pts); }
     }
-    let Some([bx, by, bw, bh]) = edges_bounds(&scratch.edges) else { return; };
-    let Some([x0, y0, x1, y1]) = clipped_span([bx, by, bx + bw, by + bh], width, height, clip) else { return; };
+    if let Some([bx, by, bw, bh]) = edges_bounds(&edges) && let Some(span) = clipped_span([bx, by, bx + bw, by + bh], width, height, clip) {
+        let solid_pm = match paint { Paint::Solid(c) => Some(premultiply(*c)), Paint::Gradient(_) => None };
+        let w = width as usize;
+        scan_edges(&edges, span, rule, scratch, |px, py, cov| {
+            let cov = cov * eval_clip_masks(clip_masks, px, py);
+            if cov > 0.0 { blend_cov_over(&mut pixels[py * w + px], paint, solid_pm, px as f32 + 0.5, py as f32 + 0.5, cov); }
+        });
+    }
+    scratch.edges = edges;
+}
+
+/// Calls `emit(px, py, coverage)` for every pixel of `[x0, y0, x1, y1]` that `edges` cover, row by row.
+/// The cost follows the edges that cross a row and the pixels of the span, not their product.
+fn scan_edges(edges: &[[f32; 4]], [x0, y0, x1, y1]: [usize; 4], rule: FillRule, scratch: &mut PathFillScratch, mut emit: impl FnMut(usize, usize, f32)) {
     let (span_w, row_count) = (x1 - x0, y1 - y0);
     let (y0_f, y1_f, x0_f, x1_f) = (y0 as f32, y1 as f32, x0 as f32, x1 as f32);
     scratch.row_offsets.clear();
     scratch.row_offsets.resize(row_count + 1, 0);
-    for &e in &scratch.edges {
+    for &e in edges {
         let (ey_min, ey_max) = (e[1].min(e[3]), e[1].max(e[3]));
         if ey_max <= y0_f || ey_min >= y1_f { continue; }
         let row = ((ey_min.floor() as i64 - y0 as i64).max(0) as usize).min(row_count - 1);
@@ -134,7 +147,7 @@ pub(crate) fn composite_path_fill_with_scratch(pixels: &mut [[f32; 4]], width: u
     scratch.sorted_edges.resize(total, [0.0; 4]);
     scratch.row_cursors.clear();
     scratch.row_cursors.extend_from_slice(&scratch.row_offsets[..row_count]);
-    for &e in &scratch.edges {
+    for &e in edges {
         let (ey_min, ey_max) = (e[1].min(e[3]), e[1].max(e[3]));
         if ey_max <= y0_f || ey_min >= y1_f { continue; }
         let row = ((ey_min.floor() as i64 - y0 as i64).max(0) as usize).min(row_count - 1);
@@ -142,11 +155,9 @@ pub(crate) fn composite_path_fill_with_scratch(pixels: &mut [[f32; 4]], width: u
         scratch.sorted_edges[dst] = e;
         scratch.row_cursors[row] = dst + 1;
     }
-    let solid_pm = match paint { Paint::Solid(c) => Some(premultiply(*c)), Paint::Gradient(_) => None };
     scratch.active.clear();
     scratch.area.resize(span_w, 0.0);
     scratch.delta.resize(span_w, 0.0);
-    let w = width as usize;
     for row_idx in 0..row_count {
         let (py, py_f) = (y0 + row_idx, (y0 + row_idx) as f32);
         let bucket = &scratch.sorted_edges[scratch.row_offsets[row_idx]..scratch.row_offsets[row_idx + 1]];
@@ -173,15 +184,37 @@ pub(crate) fn composite_path_fill_with_scratch(pixels: &mut [[f32; 4]], width: u
             }
         }
         let mut winding = winding_left;
-        let row = &mut pixels[py * w..py * w + w];
         for dx in 0..span_w {
             winding += scratch.delta[dx];
             let cov = fill_coverage(winding + scratch.area[dx], rule);
-            if cov <= 0.0 { continue; }
-            let px = x0 + dx;
-            let cov = cov * eval_clip_masks(clip_masks, px, py);
-            if cov > 0.0 { blend_cov_over(&mut row[px], paint, solid_pm, px as f32 + 0.5, py_f + 0.5, cov); }
+            if cov > 0.0 { emit(x0 + dx, py, cov); }
         }
+    }
+}
+
+/// The coverage of a path clip, drawn once so that a lookup costs the same for any number of edges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathMask {
+    /// Device pixels `[x0, y0, x1, y1]` that `coverage` holds; there is none outside.
+    span: [usize; 4],
+    coverage: Vec<f32>,
+}
+
+impl PathMask {
+    pub(crate) fn new(edges: &[[f32; 4]], rule: FillRule, [width, height]: [u32; 2], clip: Option<Rect>) -> Self {
+        let span = edges_bounds(edges).and_then(|[x, y, w, h]| clipped_span([x, y, x + w, y + h], width, height, clip)).unwrap_or_default();
+        let [x0, y0, x1, y1] = span;
+        let mut coverage = vec![0.0; (x1 - x0) * (y1 - y0)];
+        if !coverage.is_empty() {
+            scan_edges(edges, span, rule, &mut PathFillScratch::default(), |px, py, cov| coverage[(py - y0) * (x1 - x0) + px - x0] = cov);
+        }
+        Self { span, coverage }
+    }
+
+    #[inline]
+    pub(crate) fn at(&self, px: usize, py: usize) -> f32 {
+        let [x0, y0, x1, y1] = self.span;
+        if (x0..x1).contains(&px) && (y0..y1).contains(&py) { self.coverage[(py - y0) * (x1 - x0) + px - x0] } else { 0.0 }
     }
 }
 

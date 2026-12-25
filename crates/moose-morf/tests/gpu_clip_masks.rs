@@ -68,7 +68,7 @@ fn render_cpu(cmds: &[PaintCmd], s: f32, vp: [u32; 2]) -> LinearFramebuffer {
                 let next = cur.map_or(sr, |c| intersect_geo(c, sr));
                 stack.push((next, true));
                 fb.set_clip_rect(Some(next));
-                fb.push_clip_mask(ClipMask::Path { edges, rule: *rule });
+                fb.push_clip_mask(ClipMask::path(&edges, *rule, [fb.width, fb.height], Some(next)));
             }
             PaintCmd::PopClip => {
                 if let Some((_, had_mask)) = stack.pop() && had_mask { fb.pop_clip_mask(); }
