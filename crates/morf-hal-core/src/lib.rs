@@ -964,3 +964,104 @@ impl ShaderBinaryDesc {
         Ok(())
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `TripleRingBuffer` epoch fencing, monotonic epoch validation, stale-handle rejection,
+    /// and slot byte-range bounds across all symbolic slot capacities (`1..=4`), strictly-increasing
+    /// epochs, reservation lengths, and GPU completion epochs (zero `kani::assume` traps).
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn proof_triple_ring_buffer_epoch_fencing_never_overwrites_in_flight() {
+        assert_eq!(
+            TripleRingBuffer::<u32>::new(0).unwrap_err(),
+            HalError::ZeroCapacity
+        );
+
+        let slot_cap = (kani::any::<u8>() % 4) as usize + 1;
+        let mut ring = TripleRingBuffer::<u32>::new(slot_cap).unwrap();
+
+        let e1 = u64::from(kani::any::<u32>()) + 1;
+        let e2 = e1 + u64::from(kani::any::<u32>()) + 1;
+        let e3 = e2 + u64::from(kani::any::<u32>()) + 1;
+        let e4 = e3 + u64::from(kani::any::<u32>()) + 1;
+
+        let h1 = ring.begin_frame(e1).unwrap();
+        let h2 = ring.begin_frame(e2).unwrap();
+        let h3 = ring.begin_frame(e3).unwrap();
+        assert_eq!((h1.slot_index, h2.slot_index, h3.slot_index), (0, 1, 2));
+
+        // Non-monotonic epoch must be rejected.
+        assert_eq!(
+            ring.begin_frame(e3).unwrap_err(),
+            HalError::InvalidEpoch {
+                requested: e3,
+                current: e3,
+            }
+        );
+
+        // Stale handle from an earlier epoch must be rejected.
+        assert_eq!(
+            ring.reserve(&h1, 1).unwrap_err(),
+            HalError::StaleRingHandle {
+                expected_epoch: e3,
+                handle_epoch: e1,
+            }
+        );
+
+        // Symbolic reservation on the active handle must enforce capacity and stay in-slot.
+        let req_len = (kani::any::<u8>() % 6) as usize;
+        match ring.reserve(&h3, req_len) {
+            Ok(slice) => {
+                assert!(req_len <= slot_cap);
+                assert_eq!(slice.slot_index, h3.slot_index);
+                assert_eq!(slice.epoch, e3);
+                assert_eq!(slice.element_count, req_len);
+                let slot_end = h3.base_offset_bytes + slot_cap * size_of::<u32>();
+                let backing_bytes = ring.as_slice().len() * size_of::<u32>();
+                assert!(slice.offset_bytes >= h3.base_offset_bytes);
+                assert!(slice.offset_bytes + slice.len_bytes <= slot_end);
+                assert!(slice.offset_bytes + slice.len_bytes <= backing_bytes);
+            }
+            Err(HalError::RingCapacityExceeded {
+                requested,
+                available,
+            }) => {
+                assert!(req_len > slot_cap);
+                assert_eq!(requested, req_len);
+                assert_eq!(available, slot_cap);
+            }
+            Err(_) => panic!("unexpected error variant from reserve"),
+        }
+
+        // Frame 4 must be rejected while slot 0 (epoch e1) is still in flight on the GPU.
+        assert_eq!(
+            ring.begin_frame(e4).unwrap_err(),
+            HalError::RingSlotBusy {
+                slot: 0,
+                required_epoch: e1,
+                completed_epoch: 0,
+            }
+        );
+
+        // Signal an arbitrary GPU completion epoch: frame 4 succeeds iff `comp >= e1`.
+        let comp: u64 = kani::any();
+        ring.signal_gpu_completed(comp);
+        if comp < e1 {
+            assert_eq!(
+                ring.begin_frame(e4).unwrap_err(),
+                HalError::RingSlotBusy {
+                    slot: 0,
+                    required_epoch: e1,
+                    completed_epoch: comp,
+                }
+            );
+        } else {
+            let h4 = ring.begin_frame(e4).unwrap();
+            assert_eq!(h4.slot_index, 0);
+            assert_eq!(h4.epoch, e4);
+        }
+    }
+}

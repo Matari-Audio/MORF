@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["crates/morf-verify", "kits", "shade"]
+exclude = ["kits", "shade"]
 members = [
     "crates/morf-core",
     "crates/morf-theme",
@@ -41,6 +41,7 @@ morf-hal-core = { path = "crates/morf-hal-core" }
 morf-hal-metal = { path = "crates/morf-hal-metal" }
 morf-hal-d3d11 = { path = "crates/morf-hal-d3d11" }
 morf-os = { path = "crates/morf-os" }
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

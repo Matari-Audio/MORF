@@ -14,7 +14,7 @@ BANNED_DEPS = frozenset({"wgpu", "winit"})
 NO_UNSAFE_CRATES = frozenset({
     "morf-core", "morf-theme", "morf-geometry", "morf-weld", "morf-layout",
     "morf-text", "morf-font", "morf-interact",
-    "moose-morf", "morf", "mui", "morf-access", "morf-native-dialog", "morf-verify",
+    "moose-morf", "morf", "mui", "morf-access", "morf-native-dialog",
 })
 # The kit tier (frameworks/morf-kits): components composed from core. Core never depends on it.
 KIT_PREFIX = "morf-kit"

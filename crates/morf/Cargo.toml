@@ -19,5 +19,12 @@ morf-gpu.workspace = true
 morf-hal-core.workspace = true
 morf-os.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "c1b_bench"
+harness = false
