@@ -609,6 +609,10 @@ impl View for PopupChildView {
         self.inner.cancel(ui);
     }
 
+    fn on_close_requested(&mut self) -> bool {
+        self.inner.on_close_requested()
+    }
+
     fn host_bounds(&self) -> Option<HostBounds> {
         self.inner.host_bounds()
     }

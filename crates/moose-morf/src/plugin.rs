@@ -683,6 +683,9 @@ impl View for DynView {
     fn cancel(&mut self, ui: &mut Ui) {
         self.inner.cancel(ui);
     }
+    fn on_close_requested(&mut self) -> bool {
+        self.inner.on_close_requested()
+    }
     fn host_bounds(&self) -> Option<morf::HostBounds> {
         if self.suppress_host_bounds {
             None
@@ -5281,5 +5284,50 @@ mod child_window_tests {
         assert_eq!(gen2, 1);
         assert!(mb.publish_size_if_current((1024, 640), gen2));
         assert_eq!(mb.live_size(), Some((1024, 640)));
+    }
+
+    #[test]
+    fn dyn_view_forwards_on_close_requested_veto() {
+        struct VetoView {
+            allow_close: bool,
+            calls: usize,
+        }
+        impl View for VetoView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                morf::El::empty()
+            }
+            fn on_close_requested(&mut self) -> bool {
+                self.calls += 1;
+                self.allow_close
+            }
+        }
+        let mut wrapped = DynView {
+            inner: Box::new(VetoView {
+                allow_close: false,
+                calls: 0,
+            }),
+            host_resize: None,
+            fallback_bounds: None,
+            suppress_host_bounds: false,
+            updates: None,
+        };
+        assert!(
+            !wrapped.on_close_requested(),
+            "DynView must forward false close veto from inner View"
+        );
+        let mut allowing = DynView {
+            inner: Box::new(VetoView {
+                allow_close: true,
+                calls: 0,
+            }),
+            host_resize: None,
+            fallback_bounds: None,
+            suppress_host_bounds: false,
+            updates: None,
+        };
+        assert!(
+            allowing.on_close_requested(),
+            "DynView must forward true close approval from inner View"
+        );
     }
 }

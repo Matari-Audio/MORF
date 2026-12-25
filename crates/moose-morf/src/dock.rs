@@ -1323,6 +1323,14 @@ impl View for EmbeddedDockStubView {
             morf::Size::new(0.0, 0.0)
         }
     }
+
+    fn on_close_requested(&mut self) -> bool {
+        if self.dock.mode() == EditorMode::Embedded {
+            self.inner.on_close_requested()
+        } else {
+            true
+        }
+    }
 }
 
 pub(crate) fn wrap_embedded_view(inner: Box<dyn View>, dock: EditorDock) -> Box<dyn View> {

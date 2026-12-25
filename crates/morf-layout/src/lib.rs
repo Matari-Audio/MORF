@@ -6,7 +6,7 @@
 
 pub mod advanced;
 pub mod motion;
-pub use advanced::{Pin, PinAlign, PinEdge, resolve_pin_rect};
+pub use advanced::{Pin, PinAlign, PinAnchor, PinEdge, resolve_pin_rect};
 
 /// Snap a logical coordinate onto the nearest physical device pixel.
 #[inline]

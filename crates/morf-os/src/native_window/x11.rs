@@ -444,6 +444,7 @@ fn x11_key_to_keysym(key: NativeKey) -> c_ulong {
         NativeKey::Escape => 0xFF1B,
         NativeKey::Backspace => 0xFF08,
         NativeKey::Delete => 0xFFFF,
+        NativeKey::Insert => 0xFF63,
         NativeKey::Tab => 0xFF09,
         NativeKey::Left => 0xFF51,
         NativeKey::Up => 0xFF52,
@@ -454,6 +455,8 @@ fn x11_key_to_keysym(key: NativeKey) -> c_ulong {
         NativeKey::PageUp => 0xFF55,
         NativeKey::PageDown => 0xFF56,
         NativeKey::Space => 0x0020,
+        NativeKey::F(n @ 1..=12) => 0xFFBE + c_ulong::from(n - 1),
+        NativeKey::F(_) => 0,
         NativeKey::Unknown(raw) => c_ulong::from(raw),
         NativeKey::Char(c) => {
             let u = c as u32;
@@ -6142,6 +6145,32 @@ mod tests {
         {
             assert_eq!(std::mem::offset_of!(XFocusChangeEvent, mode), 40);
             assert_eq!(std::mem::offset_of!(XFocusChangeEvent, detail), 44);
+        }
+    }
+
+    #[test]
+    fn x11_key_roundtrips_function_paging_and_insert_keys() {
+        let keys = [
+            NativeKey::PageUp,
+            NativeKey::PageDown,
+            NativeKey::Insert,
+            NativeKey::F(1),
+            NativeKey::F(2),
+            NativeKey::F(3),
+            NativeKey::F(4),
+            NativeKey::F(5),
+            NativeKey::F(6),
+            NativeKey::F(7),
+            NativeKey::F(8),
+            NativeKey::F(9),
+            NativeKey::F(10),
+            NativeKey::F(11),
+            NativeKey::F(12),
+        ];
+        for k in keys {
+            let ks = x11_key_to_keysym(k);
+            assert_ne!(ks, 0, "keysym for {k:?}");
+            assert_eq!(x11_keysym(ks, ""), k, "roundtrip for {k:?}");
         }
     }
 }

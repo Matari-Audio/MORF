@@ -469,6 +469,40 @@ unsafe fn query_hdrop_paths(hdrop: Ptr) -> Vec<String> {
     paths
 }
 
+/// Reads `CF_HDROP` file paths from an OLE `IDataObject` and releases its `STGMEDIUM`.
+///
+/// # Safety
+/// `data_obj` must be either null or a valid `IDataObject` COM pointer for the duration of the call.
+unsafe fn extract_hdrop_paths(data_obj: Ptr) -> Vec<String> {
+    if data_obj.is_null() {
+        return Vec::new();
+    }
+    let fmt = hdrop_format_etc();
+    let mut medium = StgMedium {
+        tymed: 0,
+        data: null_mut(),
+        p_unk_for_release: null_mut(),
+    };
+    let hr = {
+        let obj = unsafe { &*data_obj.cast::<IDataObjectRaw>() };
+        if obj.vtbl.is_null() {
+            E_UNEXPECTED
+        } else {
+            unsafe { ((*obj.vtbl).get_data)(data_obj, &fmt, &mut medium) }
+        }
+    };
+    let mut paths = Vec::new();
+    if hr == S_OK {
+        if medium.tymed == TYMED_HGLOBAL && !medium.data.is_null() {
+            paths = unsafe { query_hdrop_paths(medium.data) };
+        }
+        if let Some(ole) = ole32() {
+            unsafe { (ole.release_stg_medium)(&mut medium) };
+        }
+    }
+    paths
+}
+
 unsafe fn screen_to_client_pt(hwnd: Ptr, pt: PointL) -> (f32, f32) {
     let mut cpt = POINT { x: pt.x, y: pt.y };
     unsafe { ScreenToClient(hwnd, &mut cpt) };
@@ -533,18 +567,23 @@ unsafe extern "system" fn dt_drag_enter(
             &raw const (*this).slot,
             || {
                 let fmt = hdrop_format_etc();
-                !data_obj.is_null() && {
+                let has_hdrop = !data_obj.is_null() && {
                     let obj = &*data_obj.cast::<IDataObjectRaw>();
                     !obj.vtbl.is_null() && ((*obj.vtbl).query_get_data)(data_obj, &fmt) == S_OK
-                }
+                };
+                // Eagerly peek CF_HDROP paths on DragEnter so hover drop targets can inspect
+                // dragged filenames/extensions before Drop (matching macOS and X11). Delayed-render
+                // sources that reject GetData until Drop gracefully fall back to `Vec::new()`.
+                has_hdrop.then(|| extract_hdrop_paths(data_obj))
             },
-            |slot, st_ptr, ok| {
+            |slot, st_ptr, maybe_paths| {
+                let ok = maybe_paths.is_some();
                 slot.has_files.set(ok);
-                if ok {
+                if let Some(paths) = maybe_paths {
                     let (x, y) = screen_to_client_pt(hwnd, pt);
                     let st = &mut *st_ptr;
                     st.events
-                        .push_file_drop(InboundDropEvent::Enter(DropData::Files(Vec::new())));
+                        .push_file_drop(InboundDropEvent::Enter(DropData::Files(paths)));
                     st.events.push_file_drop(InboundDropEvent::Hover { x, y });
                     post_win32_embedded_wake(hwnd, st);
                     *effect &= DROPEFFECT_COPY;
@@ -618,34 +657,7 @@ unsafe extern "system" fn dt_drop(
         (*this).slot.has_files.set(false);
         super::OleDropSlot::run_after_foreign_call(
             &raw const (*this).slot,
-            || {
-                let fmt = hdrop_format_etc();
-                let mut medium = StgMedium {
-                    tymed: 0,
-                    data: null_mut(),
-                    p_unk_for_release: null_mut(),
-                };
-                let mut paths = Vec::new();
-                if !data_obj.is_null() {
-                    let hr = {
-                        let obj = &*data_obj.cast::<IDataObjectRaw>();
-                        if obj.vtbl.is_null() {
-                            E_UNEXPECTED
-                        } else {
-                            ((*obj.vtbl).get_data)(data_obj, &fmt, &mut medium)
-                        }
-                    };
-                    if hr == S_OK {
-                        if medium.tymed == TYMED_HGLOBAL && !medium.data.is_null() {
-                            paths = query_hdrop_paths(medium.data);
-                        }
-                        if let Some(ole) = ole32() {
-                            (ole.release_stg_medium)(&mut medium);
-                        }
-                    }
-                }
-                paths
-            },
+            || extract_hdrop_paths(data_obj),
             |_slot, st_ptr, paths| {
                 let st = &mut *st_ptr;
                 if !paths.is_empty() {
@@ -1694,8 +1706,10 @@ fn win_vk(vk: u32) -> NativeKey {
         0x26 => NativeKey::Up,
         0x27 => NativeKey::Right,
         0x28 => NativeKey::Down,
+        0x2D => NativeKey::Insert,
         0x2E => NativeKey::Delete,
         0x30..=0x39 | 0x41..=0x5A => NativeKey::Char((vk as u8 as char).to_ascii_lowercase()),
+        0x70..=0x7B => NativeKey::F((vk - 0x70 + 1) as u8),
         _ => NativeKey::Unknown(vk),
     }
 }

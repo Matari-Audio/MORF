@@ -2315,7 +2315,11 @@ impl<V: View> MorfEditor<V> {
                 self.present_expose()?;
                 return Ok(true);
             }
-            NativeEvent::CloseRequested => self.close_requested = true,
+            NativeEvent::CloseRequested => {
+                if self.driver.request_close() {
+                    self.close_requested = true;
+                }
+            }
         }
         Ok(false)
     }
@@ -2343,7 +2347,22 @@ impl<V: View> MorfEditor<V> {
             Some(V::Up) => Some(Key::Up),
             Some(V::Right) => Some(Key::Right),
             Some(V::Down) => Some(Key::Down),
+            Some(V::PageUp) => Some(Key::PageUp),
+            Some(V::PageDown) => Some(Key::PageDown),
+            Some(V::Insert) => Some(Key::Insert),
             Some(V::Delete) => Some(Key::Delete),
+            Some(V::F1) => Some(Key::F(1)),
+            Some(V::F2) => Some(Key::F(2)),
+            Some(V::F3) => Some(Key::F(3)),
+            Some(V::F4) => Some(Key::F(4)),
+            Some(V::F5) => Some(Key::F(5)),
+            Some(V::F6) => Some(Key::F(6)),
+            Some(V::F7) => Some(Key::F(7)),
+            Some(V::F8) => Some(Key::F(8)),
+            Some(V::F9) => Some(Key::F(9)),
+            Some(V::F10) => Some(Key::F(10)),
+            Some(V::F11) => Some(Key::F(11)),
+            Some(V::F12) => Some(Key::F(12)),
             Some(_) => None,
             None => match event.character {
                 Some(' ') => Some(Key::Space),
@@ -2478,7 +2497,8 @@ impl<V: View> MorfEditor<V> {
                     frame_edits.extend(frame.edits.iter().cloned());
                 }
                 #[allow(unused_mut)]
-                let (mut animating, clipboard) = (frame.animating, frame.clipboard);
+                let (mut animating, clipboard, request_clipboard) =
+                    (frame.animating, frame.clipboard, frame.request_clipboard);
                 #[cfg(feature = "hot-reload")]
                 {
                     if hot_reload.poll_scene(driver.ui().scene(), renderer) {
@@ -2497,7 +2517,7 @@ impl<V: View> MorfEditor<V> {
                 } else {
                     renderer.render_scene_scaled(driver.ui().scene(), eff_f32, pixmap);
                 }
-                Some((animating, clipboard, eff_f32))
+                Some((animating, clipboard, request_clipboard, eff_f32))
             }),
         );
         #[cfg(feature = "hot-reload")]
@@ -2505,7 +2525,7 @@ impl<V: View> MorfEditor<V> {
             self.gpu_state = GpuState::NeedsFull;
             self.gpu_force_full = true;
         }
-        if let Some((animating, clipboard, eff_scale)) = advanced {
+        if let Some((animating, clipboard, request_clipboard, eff_scale)) = advanced {
             self.sync_window_min_size(self.scale);
             // Only one side may size a window. Once the host does, the view asks it to grow instead.
             let (min_w, min_h) = self.bounded_min_size();
@@ -2519,6 +2539,10 @@ impl<V: View> MorfEditor<V> {
             self.last_animating = animating;
             if let Some(clip) = &clipboard {
                 let _ = self.window.clipboard_set(clip);
+            }
+            if request_clipboard {
+                let clip = self.window.clipboard_get();
+                self.driver.push_input(self.input.clipboard(clip));
             }
             self.sync_key_claims();
             self.sync_keyboard_focus();
@@ -4104,6 +4128,7 @@ const fn map_key(key: NativeKey) -> Option<Key> {
         NativeKey::Escape => Key::Escape,
         NativeKey::Backspace => Key::Backspace,
         NativeKey::Delete => Key::Delete,
+        NativeKey::Insert => Key::Insert,
         NativeKey::Tab => Key::Tab,
         NativeKey::Left => Key::Left,
         NativeKey::Right => Key::Right,
@@ -4111,8 +4136,11 @@ const fn map_key(key: NativeKey) -> Option<Key> {
         NativeKey::Down => Key::Down,
         NativeKey::Home => Key::Home,
         NativeKey::End => Key::End,
+        NativeKey::PageUp => Key::PageUp,
+        NativeKey::PageDown => Key::PageDown,
         NativeKey::Space => Key::Space,
-        NativeKey::PageUp | NativeKey::PageDown | NativeKey::Unknown(_) => return None,
+        NativeKey::F(n) => Key::F(n),
+        NativeKey::Unknown(_) => return None,
     })
 }
 
@@ -6447,5 +6475,215 @@ mod tests {
             "coalescing loop must break immediately on child fd wake (latency {latency:?}, expected < 12ms vs 16.7ms frame period)"
         );
         let _ = writer.join();
+    }
+
+    #[test]
+    fn function_paging_and_insert_keys_roundtrip_native_and_host() {
+        #[derive(Default)]
+        struct KeySinkView {
+            seen: Vec<(Key, Mods)>,
+        }
+        impl View for KeySinkView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                for kp in ui.keys() {
+                    self.seen.push((kp.key, kp.mods));
+                }
+                block(100.0, 40.0)
+            }
+            fn claims_key(&self, key: &Key, _mods: Mods) -> bool {
+                matches!(
+                    key,
+                    Key::PageUp | Key::PageDown | Key::Insert | Key::F(1..=12)
+                )
+            }
+        }
+
+        let mut ed = open_ed(200, 100, 1.0, KeySinkView::default());
+        assert!(ed.driver().view_claims_any_key());
+        let claims = ed.driver().key_claims();
+        let shift_native = NativeMods {
+            shift: true,
+            ..NativeMods::default()
+        };
+        for expected in [
+            NativeKey::PageUp,
+            NativeKey::PageDown,
+            NativeKey::Insert,
+            NativeKey::F(1),
+            NativeKey::F(10),
+            NativeKey::F(12),
+        ] {
+            assert!(
+                claims.shortcuts.contains(&(expected, shift_native)),
+                "key_claims must include {expected:?} with Shift"
+            );
+        }
+
+        // Round-trip via NativeEvent::KeyDown.
+        let mut expected_native = vec![
+            (NativeKey::PageUp, Key::PageUp),
+            (NativeKey::PageDown, Key::PageDown),
+            (NativeKey::Insert, Key::Insert),
+        ];
+        for n in 1u8..=12 {
+            expected_native.push((NativeKey::F(n), Key::F(n)));
+        }
+        for &(nk, k) in &expected_native {
+            ed.driver_mut().view_mut().seen.clear();
+            key_down(&mut ed, nk, "", shift_native);
+            assert!(ed.tick(1.0 / 60.0).expect("native key tick"));
+            assert_eq!(
+                ed.driver().view().seen,
+                vec![(
+                    k,
+                    Mods {
+                        shift: true,
+                        ..Mods::default()
+                    }
+                )],
+                "NativeKey {nk:?} must arrive as {k:?}"
+            );
+        }
+
+        // Round-trip via host-dispatched VST3-style HostKeyEvent.
+        use moose_core::{HostKeyEvent, HostKeyModifiers, HostVirtualKey as V};
+        let host_pairs = [
+            (V::PageUp, Key::PageUp),
+            (V::PageDown, Key::PageDown),
+            (V::Insert, Key::Insert),
+            (V::F1, Key::F(1)),
+            (V::F2, Key::F(2)),
+            (V::F3, Key::F(3)),
+            (V::F4, Key::F(4)),
+            (V::F5, Key::F(5)),
+            (V::F6, Key::F(6)),
+            (V::F7, Key::F(7)),
+            (V::F8, Key::F(8)),
+            (V::F9, Key::F(9)),
+            (V::F10, Key::F(10)),
+            (V::F11, Key::F(11)),
+            (V::F12, Key::F(12)),
+        ];
+        for (vk, k) in host_pairs {
+            ed.driver_mut().view_mut().seen.clear();
+            let consumed = ed.handle_host_key(HostKeyEvent {
+                character: None,
+                virtual_key: Some(vk),
+                modifiers: HostKeyModifiers::default(),
+                pressed: true,
+            });
+            assert!(consumed, "host key {vk:?} must be claimed");
+            assert!(ed.tick(1.0 / 60.0).expect("host key tick"));
+            assert_eq!(ed.driver().view().seen, vec![(k, Mods::default())]);
+        }
+        ed.close();
+    }
+
+    #[test]
+    fn on_demand_clipboard_request_delivers_non_empty_and_empty_responses() {
+        #[derive(Default)]
+        struct ClipMenuView {
+            ask_now: bool,
+            responses: Vec<Option<String>>,
+        }
+        impl View for ClipMenuView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if let Some(resp) = ui.take_clipboard_response() {
+                    self.responses.push(resp);
+                }
+                if std::mem::take(&mut self.ask_now) {
+                    ui.request_clipboard();
+                }
+                block(120.0, 60.0)
+            }
+        }
+
+        let mut ed = open_ed(160, 80, 1.0, ClipMenuView::default());
+
+        // 1. Fresh headless window has an empty (`None`) clipboard: request still delivers
+        // `Some(None)` on the next tick so callers do not wait indefinitely.
+        ed.driver_mut().view_mut().ask_now = true;
+        ed.driver_mut().mark_dirty();
+        assert!(ed.tick(1.0 / 60.0).expect("empty request frame"));
+        assert!(
+            ed.driver().wants_frame(),
+            "empty clipboard response must still wake the next frame"
+        );
+        assert!(ed.tick(1.0 / 60.0).expect("empty delivery frame"));
+        assert_eq!(ed.driver().view().responses, vec![None]);
+
+        // 2. Populated clipboard delivers text without any Ctrl/Cmd+V key press.
+        ed.window_mut().clipboard_set("patch-json-payload");
+        ed.driver_mut().view_mut().ask_now = true;
+        ed.driver_mut().mark_dirty();
+        assert!(ed.tick(1.0 / 60.0).expect("request frame"));
+        assert!(
+            ed.driver().wants_frame(),
+            "clipboard response must wake the next frame immediately"
+        );
+        assert!(ed.tick(1.0 / 60.0).expect("delivery frame"));
+        assert_eq!(
+            ed.driver().view().responses,
+            vec![None, Some("patch-json-payload".to_owned())]
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn view_on_close_requested_can_veto_and_allow_close() {
+        #[derive(Default)]
+        struct DirtyCloseView {
+            dirty: bool,
+            prompt_open: bool,
+            close_attempts: usize,
+            builds: usize,
+        }
+        impl View for DirtyCloseView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                self.builds += 1;
+                block(120.0, 60.0)
+            }
+            fn on_close_requested(&mut self) -> bool {
+                self.close_attempts += 1;
+                if self.dirty {
+                    self.prompt_open = true;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+
+        let mut ed = open_ed(
+            160,
+            80,
+            1.0,
+            DirtyCloseView {
+                dirty: true,
+                ..DirtyCloseView::default()
+            },
+        );
+        let builds_before = ed.driver().view().builds;
+        ed.handle_event(NativeEvent::CloseRequested)
+            .expect("vetoed close");
+        assert!(
+            !ed.close_requested(),
+            "returning false from on_close_requested must veto close"
+        );
+        assert!(ed.driver().view().prompt_open);
+        assert_eq!(ed.driver().view().close_attempts, 1);
+        assert!(
+            ed.tick(1.0 / 60.0).expect("render confirm prompt"),
+            "vetoed close must mark driver dirty so confirmation prompt renders"
+        );
+        assert!(ed.driver().view().builds > builds_before);
+
+        // Once document is clean (or user confirmed), CloseRequested succeeds.
+        ed.driver_mut().view_mut().dirty = false;
+        ed.handle_event(NativeEvent::CloseRequested)
+            .expect("allowed close");
+        assert!(ed.close_requested());
+        assert_eq!(ed.driver().view().close_attempts, 2);
+        ed.close();
     }
 }

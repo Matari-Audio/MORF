@@ -151,6 +151,9 @@ fn evdev_key(code: u32, shift: bool) -> (NativeKey, String) {
         15 => (NativeKey::Tab, String::new()),
         28 | 96 => (NativeKey::Enter, String::new()),
         57 => (NativeKey::Space, " ".into()),
+        59..=68 => (NativeKey::F((code - 59 + 1) as u8), String::new()),
+        87 => (NativeKey::F(11), String::new()),
+        88 => (NativeKey::F(12), String::new()),
         102 => (NativeKey::Home, String::new()),
         103 => (NativeKey::Up, String::new()),
         104 => (NativeKey::PageUp, String::new()),
@@ -159,6 +162,7 @@ fn evdev_key(code: u32, shift: bool) -> (NativeKey, String) {
         107 => (NativeKey::End, String::new()),
         108 => (NativeKey::Down, String::new()),
         109 => (NativeKey::PageDown, String::new()),
+        110 => (NativeKey::Insert, String::new()),
         111 => (NativeKey::Delete, String::new()),
         2..=11 => {
             let lo = b"1234567890"[(code - 2) as usize] as char;
@@ -5650,5 +5654,15 @@ mod tests {
                 NativeEvent::PointerLeave,
             ]
         );
+    }
+
+    #[test]
+    fn evdev_key_maps_function_paging_and_insert_keys() {
+        assert_eq!(evdev_key(104, false).0, NativeKey::PageUp);
+        assert_eq!(evdev_key(109, false).0, NativeKey::PageDown);
+        assert_eq!(evdev_key(110, false).0, NativeKey::Insert);
+        for (code, n) in (59..=68).zip(1..=10).chain([(87, 11), (88, 12)]) {
+            assert_eq!(evdev_key(code, false).0, NativeKey::F(n));
+        }
     }
 }
