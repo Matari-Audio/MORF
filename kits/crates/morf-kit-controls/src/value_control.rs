@@ -17,6 +17,7 @@ use morf_kit::{
     Value, activated, commit, hover, ink_text, press, symbol,
 };
 
+use crate::info_strip::{ParamHintFlags, report_hover_str};
 use crate::knob::{KnobStyle, MAX_TICKS, knob_face};
 use crate::slider::{FaderStyle, SliderStyle, fader_at, slider_face};
 
@@ -127,6 +128,10 @@ type Parse<'a> = Box<dyn Fn(&str) -> Option<f64> + 'a>;
 #[derive(Default)]
 struct Spec<'a> {
     label: Option<String>,
+    description: Option<Cow<'a, str>>,
+    hover_hints: Option<ParamHintFlags>,
+    no_hover_info: bool,
+    auto_reserve: bool,
     face: ControlFace,
     size: ControlSize,
     accent: Option<Tone>,
@@ -324,6 +329,28 @@ impl<'a, V: Value> ValueControl<'a, V> {
         self.spec.label = Some(label.into());
         self
     }
+    /// Overrides [`Value::description`] when reporting hover/drag status to [`crate::info_strip`].
+    pub fn description(mut self, desc: impl Into<Cow<'a, str>>) -> Self {
+        self.spec.description = Some(desc.into());
+        self
+    }
+    /// Overrides the interaction hints reported to [`crate::info_strip`] (defaults to
+    /// [`ParamHintFlags::STANDARD`]).
+    pub fn hover_hints(mut self, hints: ParamHintFlags) -> Self {
+        self.spec.hover_hints = Some(hints);
+        self
+    }
+    /// Disables automatic [`crate::report_hover`] updates for this control.
+    pub fn no_hover_info(mut self) -> Self {
+        self.spec.no_hover_info = true;
+        self
+    }
+    /// Automatically reserves readout width from [`Value::widest_text`] when no explicit
+    /// [`Self::reserve`] sample or [`Self::choices`] list is set.
+    pub fn auto_reserve(mut self) -> Self {
+        self.spec.auto_reserve = true;
+        self
+    }
     /// Shows neither name nor readout, only the face.
     pub fn bare(mut self) -> Self {
         self.spec.bare = true;
@@ -472,14 +499,42 @@ impl<'a, V: Value> ValueControl<'a, V> {
         let a11y = ui.accessibility();
         let memo = ui.memo_token();
         let mods = ui.mods();
+        let hovered = ui.hovered(id);
+        let active = ui.active(id);
         let is_spread = self.spec.spread || self.spec.readout_mode == ReadoutMode::Spread;
         let show_floating = dragging
             && (self.spec.floating_readout
                 || self.spec.readout_mode == ReadoutMode::FloatingOnDrag);
+
+        let wants_ticks = matches!(self.spec.face, ControlFace::Knob | ControlFace::Bar);
+        let auto_ticks: Option<(Cow<'_, [f32]>, bool)> =
+            if self.spec.ticks.is_some() || !wants_ticks {
+                None
+            } else if (dragging || hovered) && mods.command() {
+                self.v
+                    .snap_ticks()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| (s, true))
+                    .or_else(|| {
+                        self.v
+                            .detents()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (s, false))
+                    })
+            } else {
+                self.v
+                    .detents()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| (s, false))
+            };
+        let ticks: Option<(&[f32], bool)> = match (self.spec.ticks, auto_ticks.as_ref()) {
+            (Some(explicit), _) => Some(explicit),
+            (None, Some((cow, active_ticks))) => Some((cow.as_ref(), *active_ticks)),
+            (None, None) => None,
+        };
         let snap_active = show_floating
-            && (self.spec.ticks.is_some_and(|(_, active)| active)
-                || (mods.command()
-                    && (self.spec.ticks.is_some() || self.v.snapped(norm, mods).is_some())));
+            && (ticks.is_some_and(|(_, active_ticks)| active_ticks)
+                || (mods.command() && (ticks.is_some() || self.v.snapped(norm, mods).is_some())));
 
         let needs_name = a11y
             || show_floating
@@ -510,6 +565,66 @@ impl<'a, V: Value> ValueControl<'a, V> {
             String::new()
         };
 
+        let live_mod_norm: Option<f64> = match self.spec.modulation {
+            Some(Modulation::Reach(reach)) => reach.live.and_then(|live_v| {
+                if live_v.is_finite() {
+                    let clamped = f64::from(live_v.clamp(0.0, 1.0));
+                    ((clamped - norm).abs() > 1e-4).then_some(clamped)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        let wants_hover_report = !self.spec.no_hover_info && (hovered || active);
+        let mod_live: Option<String> = if show_floating || wants_hover_report {
+            live_mod_norm
+                .and_then(|n| self.v.format_at(n))
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if wants_hover_report {
+            let hover_name: Cow<'_, str> = if !name.is_empty() {
+                Cow::Borrowed(name.as_str())
+            } else {
+                self.v.label()
+            };
+            let hover_desc: Cow<'_, str> = match self.spec.description.as_deref() {
+                Some(desc) => Cow::Borrowed(desc),
+                None => self.v.description(),
+            };
+            let hints = self.spec.hover_hints.unwrap_or(ParamHintFlags::STANDARD);
+            report_hover_str(
+                ui,
+                id,
+                hover_name.as_ref(),
+                hover_desc.as_ref(),
+                hints,
+                |buf| {
+                    if !text.is_empty() {
+                        buf.push_str(&text);
+                    } else {
+                        buf.push_str(&self.spec.shown(&self.v));
+                    }
+                },
+                mod_live.as_deref(),
+            );
+        }
+
+        let auto_reserve_text: Option<Cow<'static, str>> =
+            if self.spec.auto_reserve && self.spec.reserve.is_none() && self.spec.choices.is_none()
+            {
+                self.v.widest_text().filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+        let reserve: Option<&str> = self
+            .spec
+            .reserve
+            .as_deref()
+            .or(auto_reserve_text.as_deref());
+
         let bipolar = self.spec.bipolar.unwrap_or_else(|| self.v.bipolar());
         let polarity = if bipolar {
             Polarity::Bipolar
@@ -527,6 +642,9 @@ impl<'a, V: Value> ValueControl<'a, V> {
             id,
             name,
             text,
+            mod_live,
+            reserve,
+            ticks,
             norm,
             polarity,
             origin,
@@ -897,6 +1015,9 @@ struct Draw<'d, 'a> {
     id: Id,
     name: String,
     text: String,
+    mod_live: Option<String>,
+    reserve: Option<&'d str>,
+    ticks: Option<(&'d [f32], bool)>,
     norm: f64,
     polarity: Polarity,
     origin: f32,
@@ -932,11 +1053,15 @@ impl Draw<'_, '_> {
             } else {
                 self.id
             };
+            let readout_text: Cow<'_, str> = match self.mod_live.as_deref() {
+                Some(live) => Cow::Owned(format!("{} → {live}", self.text)),
+                None => Cow::Borrowed(self.text.as_str()),
+            };
             let pill = drag_readout(
                 self.t,
                 anchor,
                 self.name.as_str(),
-                self.text.as_str(),
+                readout_text.as_ref(),
                 self.mods.shift,
                 self.snap_active,
             );
@@ -986,8 +1111,8 @@ impl Draw<'_, '_> {
             let mut el = mono(&self.text);
             if let Some(choices) = self.spec.choices {
                 el = el.reserve_all(choices.iter().map(|s| (*s).to_owned()).collect());
-            } else if let Some(ref sample) = self.spec.reserve {
-                el = el.reserve(sample.as_ref());
+            } else if let Some(sample) = self.reserve {
+                el = el.reserve(sample);
             }
             return if clicks && self.clickable {
                 row([el]).center().cursor(Cursor::Text).id(field)
@@ -1035,7 +1160,7 @@ impl Draw<'_, '_> {
             .press(self.press)
             .focus(self.focus)
             .size(t.size.knob * self.spec.size.scale());
-        if let Some((ticks, active)) = self.spec.ticks {
+        if let Some((ticks, active)) = self.ticks {
             face = face.ticks(ticks, active);
         }
         face = match self.spec.modulation {
@@ -1251,8 +1376,8 @@ impl Draw<'_, '_> {
             let mut el = ink_text(t, self.text.as_str(), Type::Label, Face::Mono, ink).lines(1);
             if let Some(choices) = self.spec.choices {
                 el = el.reserve_all(choices.iter().map(|s| (*s).to_owned()).collect());
-            } else if let Some(ref sample) = self.spec.reserve {
-                el = el.reserve(sample.as_ref());
+            } else if let Some(sample) = self.reserve {
+                el = el.reserve(sample);
             }
             el
         } else {
@@ -1263,7 +1388,7 @@ impl Draw<'_, '_> {
     fn bar_paint(&self, vertical: bool, bar_fill: Color, ink: Color) -> (BarPaint, u64) {
         let t = self.t;
         let norm = (self.norm as f32).clamp(0.0, 1.0);
-        let ticks = self.spec.ticks.map_or(BarTicks::NONE, |(at, active)| {
+        let ticks = self.ticks.map_or(BarTicks::NONE, |(at, active)| {
             BarTicks::from_slice(at, active)
         });
         let detent_color = if ticks.active {
@@ -1366,8 +1491,8 @@ impl Draw<'_, '_> {
                 for c in choices {
                     mk = mk.str(c);
                 }
-            } else if let Some(ref sample) = self.spec.reserve {
-                mk = mk.u64(u64::MAX).str(sample.as_ref());
+            } else if let Some(sample) = self.reserve {
+                mk = mk.u64(u64::MAX).str(sample);
             } else {
                 mk = mk.u64(0);
             }

@@ -140,7 +140,8 @@ impl ParamMeta {
 #[derive(Debug, Default)]
 struct HoveredParamState {
     id: Option<Id>,
-    meta: ParamMeta,
+    name: String,
+    desc: String,
     value: String,
     scratch_value: String,
     mod_live: String,
@@ -166,6 +167,29 @@ pub fn report_hover(
     write_value: impl FnOnce(&mut String),
     mod_live: Option<&str>,
 ) {
+    report_hover_str(
+        ui,
+        id,
+        meta.name,
+        meta.desc,
+        meta.hints,
+        write_value,
+        mod_live,
+    );
+}
+
+/// Crate-internal borrowed-string variant of [`report_hover`] used by [`crate::ValueControl`] so
+/// dynamic `.label(...)` and `.description(...)` overrides populate [`info_strip`] while keeping
+/// the exact same zero-allocation unhovered fast path.
+pub(crate) fn report_hover_str(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    name: &str,
+    desc: &str,
+    hints: ParamHintFlags,
+    write_value: impl FnOnce(&mut String),
+    mod_live: Option<&str>,
+) {
     let id = id.into();
     if !ui.hovered(id) && !ui.active(id) {
         return;
@@ -182,9 +206,18 @@ pub fn report_hover(
     let current_token = ui.memo_token();
     let state = ui.local::<HoveredParamState>(INFO_STRIP_STATE_ID);
     let id_changed = state.id != Some(id);
-    let meta_changed = state.meta != meta;
     state.id = Some(id);
-    state.meta = meta;
+
+    let name_changed = state.name != name;
+    if name_changed {
+        state.name.clear();
+        state.name.push_str(name);
+    }
+    let desc_changed = state.desc != desc;
+    if desc_changed {
+        state.desc.clear();
+        state.desc.push_str(desc);
+    }
 
     std::mem::swap(&mut state.value, &mut state.scratch_value);
     state.value.clear();
@@ -211,14 +244,15 @@ pub fn report_hover(
     }
 
     let hints_changed =
-        state.hints_flags != meta.hints || (state.hints_text.is_empty() && !meta.hints.is_empty());
+        state.hints_flags != hints || (state.hints_text.is_empty() && !hints.is_empty());
     if hints_changed {
         state.hints_text.clear();
-        meta.hints.write_into(&mut state.hints_text);
-        state.hints_flags = meta.hints;
+        hints.write_into(&mut state.hints_text);
+        state.hints_flags = hints;
     }
 
-    let changed = id_changed || meta_changed || value_changed || mod_changed || hints_changed;
+    let changed =
+        id_changed || name_changed || desc_changed || value_changed || mod_changed || hints_changed;
     if changed && state.rendered_token == Some(current_token) {
         ui.request_frame();
     }
@@ -243,11 +277,11 @@ pub fn info_strip(ui: &mut Ui, t: &Tokens, idle_text: &str) -> El {
 
     let content = if live {
         let mut parts: Vec<El> = Vec::with_capacity(6);
-        if !state.meta.name.is_empty() {
+        if !state.name.is_empty() {
             parts.push(
                 ink_text(
                     t,
-                    state.meta.name,
+                    state.name.as_str(),
                     Type::Caption,
                     Face::Body,
                     t.tone(Tone::Ink),
@@ -283,11 +317,11 @@ pub fn info_strip(ui: &mut Ui, t: &Tokens, idle_text: &str) -> El {
                 .shrink(0.0),
             );
         }
-        if !state.meta.desc.is_empty() {
+        if !state.desc.is_empty() {
             parts.push(
                 ink_text(
                     t,
-                    state.meta.desc,
+                    state.desc.as_str(),
                     Type::Caption,
                     Face::Body,
                     t.tone(Tone::Dim),

@@ -17,9 +17,8 @@ use moose_core::editor::{Editor, PluginContext, RawWindowHandle, for_test_params
 use moose_core::local_params::LocalParams;
 use moose_core::prefs::Prefs;
 use moose_core::undo::{History, StatePart, Step};
-use moose_params::{
-    ParamFlags, ParamInfo, ParamRange, ParamUnit, ParamValueKind, Params as MooseParams,
-};
+use moose_params::{ParamFlags, ParamValueKind, Params as MooseParams};
+pub use moose_params::{ParamHints, ParamInfo, ParamRange, ParamSnap, ParamUnit};
 use morf::{Ui, host::View};
 use morf_os::{
     Backdrop, DockOptions, MAX_PLUGIN_WINDOWS, NativeWindow, OpenedWindow, ParentWindow,
@@ -166,9 +165,36 @@ impl<P: Param> Params<P> {
     pub const fn bridge(&self) -> &TypedBridge<P> {
         &self.bridge
     }
-    fn info(&self, p: P) -> Option<&ParamInfo> {
+    /// Static descriptor for `p`, if present in the parameter store.
+    #[must_use]
+    pub fn info(&self, p: P) -> Option<&ParamInfo> {
         let id = p.into();
         self.infos.iter().find(|i| i.id == id)
+    }
+    /// Optional UI and interaction hints (description, resting detents, coarse snap grid) for `p`.
+    #[must_use]
+    pub fn hints(&self, p: P) -> ParamHints {
+        self.store.param_hints(p.into())
+    }
+    /// Whether `p`'s plain range crosses zero (`min < 0 && max > 0`).
+    #[must_use]
+    pub fn bipolar(&self, p: P) -> bool {
+        self.info(p)
+            .is_some_and(|i| i.range.min() < 0.0 && i.range.max() > 0.0)
+    }
+    /// Formats an arbitrary normalized `0..=1` position for `p` without mutating the store.
+    #[must_use]
+    pub fn format_at(&self, p: P, norm: f64) -> String {
+        let Some(info) = self.info(p) else {
+            return String::new();
+        };
+        let n = if norm.is_finite() {
+            norm.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let plain = info.range.denormalize(n);
+        self.store.format_value(p.into(), plain).unwrap_or_default()
     }
     /// The host's normalized value.
     #[must_use]
@@ -5337,5 +5363,179 @@ mod child_window_tests {
             allowing.on_close_requested(),
             "DynView must forward true close approval from inner View"
         );
+    }
+
+    #[test]
+    fn params_exposes_info_hints_bipolar_and_format_at() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum TestParam {
+            Gain = 0,
+            Mix = 1,
+            Pan = 2,
+        }
+        impl From<TestParam> for u32 {
+            fn from(p: TestParam) -> u32 {
+                p as u32
+            }
+        }
+        impl ParamIndex for TestParam {
+            const COUNT: usize = 3;
+            fn index(self) -> usize {
+                self as usize
+            }
+        }
+
+        struct MockStore {
+            vals: [AtomicU64; 3],
+        }
+        impl moose_params::__private::Sealed for MockStore {}
+        impl MooseParams for MockStore {
+            fn param_infos(&self) -> Vec<ParamInfo> {
+                vec![
+                    ParamInfo {
+                        id: 0,
+                        name: "Gain",
+                        short_name: "Gain",
+                        group: "",
+                        range: ParamRange::Linear {
+                            min: -24.0,
+                            max: 24.0,
+                        },
+                        default_plain: 0.0,
+                        flags: ParamFlags::empty(),
+                        unit: ParamUnit::Db,
+                        kind: ParamValueKind::Float,
+                        midi_map: None,
+                        midi_channel: None,
+                    },
+                    ParamInfo {
+                        id: 1,
+                        name: "Mix",
+                        short_name: "Mix",
+                        group: "",
+                        range: ParamRange::Linear {
+                            min: 0.0,
+                            max: 100.0,
+                        },
+                        default_plain: 50.0,
+                        flags: ParamFlags::empty(),
+                        unit: ParamUnit::Percent,
+                        kind: ParamValueKind::Float,
+                        midi_map: None,
+                        midi_channel: None,
+                    },
+                    ParamInfo {
+                        id: 2,
+                        name: "Pan",
+                        short_name: "Pan",
+                        group: "",
+                        range: ParamRange::Linear {
+                            min: -1.0,
+                            max: 1.0,
+                        },
+                        default_plain: 0.0,
+                        flags: ParamFlags::empty(),
+                        unit: ParamUnit::Pan,
+                        kind: ParamValueKind::Float,
+                        midi_map: None,
+                        midi_channel: None,
+                    },
+                ]
+            }
+            fn param_hints(&self, id: u32) -> ParamHints {
+                match id {
+                    0 => ParamHints {
+                        description: "Output trim in dB",
+                        detents: &[0.0, -6.0],
+                        snap: ParamSnap::Db,
+                    },
+                    2 => ParamHints {
+                        description: "Stereo balance",
+                        detents: &[],
+                        snap: ParamSnap::Pan,
+                    },
+                    _ => ParamHints::DEFAULT,
+                }
+            }
+            fn param_string_ids(&self) -> Vec<(u32, String)> {
+                vec![(0, "gain".into()), (1, "mix".into()), (2, "pan".into())]
+            }
+            fn count(&self) -> usize {
+                3
+            }
+            fn get_normalized(&self, id: u32) -> Option<f64> {
+                self.vals
+                    .get(id as usize)
+                    .map(|v| f64::from_bits(v.load(Ordering::Acquire)))
+            }
+            fn set_normalized(&self, id: u32, value: f64) {
+                if let Some(slot) = self.vals.get(id as usize) {
+                    slot.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+                }
+            }
+            fn get_plain(&self, id: u32) -> Option<f64> {
+                let info = self.param_infos().into_iter().find(|i| i.id == id)?;
+                Some(info.range.denormalize(self.get_normalized(id)?))
+            }
+            fn set_plain(&self, id: u32, value: f64) {
+                if let Some(info) = self.param_infos().into_iter().find(|i| i.id == id) {
+                    self.set_normalized(id, info.range.normalize(value));
+                }
+            }
+            fn format_value(&self, id: u32, value: f64) -> Option<String> {
+                match id {
+                    0 => Some(format!("{value:+.1} dB")),
+                    1 => Some(format!("{value:.0}%")),
+                    2 => Some(format!("{value:+.2}")),
+                    _ => None,
+                }
+            }
+            fn parse_value(&self, _id: u32, _text: &str) -> Option<f64> {
+                None
+            }
+            fn snap_smoothers(&self) {}
+            fn set_sample_rate(&self, _sample_rate: f64) {}
+            fn collect_values(&self) -> (Vec<u32>, Vec<f64>) {
+                (Vec::new(), Vec::new())
+            }
+            fn restore_values(&self, _entries: &[(u32, f64)]) {}
+        }
+
+        let store: Arc<dyn MooseParams> = Arc::new(MockStore {
+            vals: [
+                AtomicU64::new(0.5_f64.to_bits()),
+                AtomicU64::new(0.5_f64.to_bits()),
+                AtomicU64::new(0.5_f64.to_bits()),
+            ],
+        });
+        let params = Params::new(store, TypedBridge::new(0), None);
+
+        assert_eq!(params.info(TestParam::Gain).map(|i| i.name), Some("Gain"));
+        assert_eq!(
+            params.info(TestParam::Gain).map(|i| i.unit),
+            Some(ParamUnit::Db)
+        );
+        assert_eq!(
+            params.hints(TestParam::Gain),
+            ParamHints {
+                description: "Output trim in dB",
+                detents: &[0.0, -6.0],
+                snap: ParamSnap::Db,
+            }
+        );
+        assert_eq!(params.hints(TestParam::Mix), ParamHints::DEFAULT);
+
+        assert!(params.bipolar(TestParam::Gain));
+        assert!(params.bipolar(TestParam::Pan));
+        assert!(!params.bipolar(TestParam::Mix));
+
+        // format_at formats arbitrary normalized values without mutating stored values.
+        assert_eq!(params.format_at(TestParam::Gain, 0.0), "-24.0 dB");
+        assert_eq!(params.format_at(TestParam::Gain, 0.5), "+0.0 dB");
+        assert_eq!(params.format_at(TestParam::Gain, 1.0), "+24.0 dB");
+        assert_eq!(params.format_at(TestParam::Gain, f64::NAN), "-24.0 dB");
+        assert_eq!(params.format_at(TestParam::Gain, 2.5), "+24.0 dB");
+        assert_eq!(params.format_at(TestParam::Mix, 0.25), "25%");
+        assert!((params.norm(TestParam::Gain) - 0.5).abs() < 1e-12);
     }
 }
