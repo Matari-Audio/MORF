@@ -15,7 +15,7 @@ use morf_kit_data::scope::column;
 use morf_kit_data::signal_plot::{
     DEFAULT_MIN_HEIGHT, DEFAULT_PLAYHEAD_TRAIL_ALPHA, DEFAULT_WAVE_OPACITY, Plot, PlotFrame,
     PlotMarks, PlotSignal, PlotView, RULER, SignalPlotStyle, round_box_at, signal_plot,
-    wave_stops_25,
+    signal_plot_comet_key, signal_plot_trace_key, wave_stops_25,
 };
 use morf_kit_data::{
     FilmstripAction, KEYFRAME_FILMSTRIP_H, KeyframeThumb, filmstrip_card_rect,
@@ -124,15 +124,24 @@ fn test_plot_style() -> SignalPlotStyle {
     }
 }
 
-fn collect_draws(commands: &[PaintCmd]) -> (Vec<&DrawText>, usize) {
-    fn walk<'a>(draws: &'a [Draw], texts: &mut Vec<&'a DrawText>, fills: &mut usize) {
+fn collect_draws(commands: &[PaintCmd]) -> (Vec<DrawText>, usize) {
+    fn walk(draws: &[Draw], offset: [f32; 2], texts: &mut Vec<DrawText>, fills: &mut usize) {
         for draw in draws {
             match draw {
-                Draw::Text(t) => texts.push(t),
+                Draw::Text(t) => {
+                    let mut shifted = (**t).clone();
+                    shifted.rect.x += offset[0];
+                    shifted.rect.y += offset[1];
+                    if let Some(clip) = &mut shifted.clip {
+                        clip.x += offset[0];
+                        clip.y += offset[1];
+                    }
+                    texts.push(shifted);
+                }
                 Draw::Fill { .. } => *fills += 1,
                 Draw::Clip { ops, .. }
                 | Draw::ClipRounded { ops, .. }
-                | Draw::ClipPath { ops, .. } => walk(ops, texts, fills),
+                | Draw::ClipPath { ops, .. } => walk(ops, offset, texts, fills),
                 _ => {}
             }
         }
@@ -141,8 +150,8 @@ fn collect_draws(commands: &[PaintCmd]) -> (Vec<&DrawText>, usize) {
     let mut fills = 0usize;
     for cmd in commands {
         match cmd {
-            PaintCmd::Draw(d) => walk(std::slice::from_ref(d), &mut texts, &mut fills),
-            PaintCmd::Draws { draws, .. } => walk(draws, &mut texts, &mut fills),
+            PaintCmd::Draw(d) => walk(std::slice::from_ref(d), [0.0, 0.0], &mut texts, &mut fills),
+            PaintCmd::Draws { draws, offset } => walk(draws, *offset, &mut texts, &mut fills),
             _ => {}
         }
     }
@@ -214,7 +223,6 @@ fn signal_plot_emits_draw_text_without_vector_outline_fallback() {
     let find = |needle: &str| -> &DrawText {
         texts
             .iter()
-            .copied()
             .find(|t| t.text == needle)
             .unwrap_or_else(|| panic!("missing Draw::Text for {needle:?}; got {texts:?}"))
     };
@@ -334,7 +342,7 @@ fn signal_plot_knot_label_readout_flips_below_top_and_clamps_edges() {
     let plot_rect = bench.rect("plot");
     let (texts, _) = collect_draws(&bench.ui.scene().commands);
     assert_eq!(texts.len(), 1);
-    let dt = texts[0];
+    let dt = &texts[0];
     assert_eq!(dt.text, "100.0 ms · 0.0 dB");
     assert!(
         dt.rect.x >= plot_rect.x + 2.0 && dt.rect.x + dt.rect.w <= plot_rect.x + plot_rect.w - 2.0,
@@ -375,7 +383,7 @@ fn signal_plot_defaults_layer_order_and_opacity_scaling() {
         .with_playhead_trail_alpha(playhead_trail_alpha)
     };
 
-    // Layer ordering: [waveform, comet, trace].
+    // Layer ordering: [waveform, trace, comet] so playhead line & dot render above curve stroke.
     let built = signal_plot(
         "sig",
         test_plot_style(),
@@ -383,8 +391,8 @@ fn signal_plot_defaults_layer_order_and_opacity_scaling() {
     );
     assert_eq!(built.children.len(), 3);
     assert_eq!(built.children[0].id, Some(morf::Id::of("sig::waveform")));
-    assert_eq!(built.children[1].id, Some(morf::Id::of("sig::comet")));
-    assert_eq!(built.children[2].id, Some(morf::Id::of("sig")));
+    assert_eq!(built.children[1].id, Some(morf::Id::of("sig")));
+    assert_eq!(built.children[2].id, Some(morf::Id::of("sig::comet")));
 
     // Default wave_opacity (0.34) renders noticeably dimmer than wave_opacity (1.0).
     let mut b_dim = Bench::new((240.0, 140.0));
@@ -759,5 +767,151 @@ fn signal_plot_fills_bounded_flex_and_preserves_height_in_scroll_containers() {
     assert!(
         (r_fixed_col.h - 160.0).abs() < 0.5,
         "explicit .h(160.0) in bounded col must be respected: got {r_fixed_col:?}"
+    );
+}
+
+#[test]
+fn signal_plot_keys_stay_stable_when_idle_and_playhead_only_updates_comet() {
+    let style = test_plot_style();
+    let mk = |head: Option<f32>, bend: f32, slope: f32| Plot {
+        view: PlotView {
+            bend,
+            ..PlotView::default()
+        },
+        points: vec![[0.0, 0.2], [0.5, 0.7], [1.0, 0.4]],
+        evaluate: Box::new(move |t| (0.2 + slope * t).clamp(0.0, 1.0)),
+        x_ticks: vec![(0.0, "0".into()), (1.0, "1s".into())],
+        y_ticks: vec![(0.5, "0 dB".into())],
+        head,
+        ..Plot::default()
+    };
+
+    let p1 = mk(Some(0.25), 0.0, 0.5);
+    let p2 = mk(Some(0.25), 0.0, 0.5);
+    let p_moved_head = mk(Some(0.75), 0.0, 0.5);
+    let p_changed_curve = mk(Some(0.25), 0.0, 0.8);
+    let p_changed_view = mk(Some(0.25), 0.3, 0.5);
+
+    let k1 = signal_plot_trace_key(&style, &p1, false);
+    let k2 = signal_plot_trace_key(&style, &p2, false);
+    assert_eq!(k1, k2, "identical plots must yield identical trace keys");
+
+    // Moving the playhead MUST NOT invalidate the trace canvas key.
+    assert_eq!(
+        k1,
+        signal_plot_trace_key(&style, &p_moved_head, false),
+        "playhead movement must not invalidate trace canvas key"
+    );
+
+    // Changing the evaluate curve shape or view MUST invalidate the trace key.
+    assert_ne!(
+        k1,
+        signal_plot_trace_key(&style, &p_changed_curve, false),
+        "changing evaluate curve must invalidate trace key"
+    );
+    assert_ne!(
+        k1,
+        signal_plot_trace_key(&style, &p_changed_view, false),
+        "changing PlotView must invalidate trace key"
+    );
+
+    // Comet key quantizes at 1/4096 of viewport span and changes when playhead or accent moves.
+    let c1 = signal_plot_comet_key(&style, p1.view, 0.25, 0.4, DEFAULT_PLAYHEAD_TRAIL_ALPHA);
+    let c1_tiny = signal_plot_comet_key(
+        &style,
+        p1.view,
+        0.25 + 1e-5,
+        0.4,
+        DEFAULT_PLAYHEAD_TRAIL_ALPHA,
+    );
+    let c2 = signal_plot_comet_key(&style, p1.view, 0.75, 0.4, DEFAULT_PLAYHEAD_TRAIL_ALPHA);
+    assert_eq!(c1, c1_tiny, "sub-quantum jitter must share comet cache key");
+    assert_ne!(c1, c2, "moving playhead must update comet cache key");
+
+    let mut alt_style = style.clone();
+    alt_style.accent = Color::from_rgba8(240, 120, 40, 255);
+    assert_ne!(
+        c1,
+        signal_plot_comet_key(&alt_style, p1.view, 0.25, 0.4, DEFAULT_PLAYHEAD_TRAIL_ALPHA),
+        "changing accent color must update comet cache key"
+    );
+
+    // Warm vs fresh Ui oracle: cached draws match fresh draws across playhead & state edits.
+    let size = morf::prelude::Size::new(360.0, 180.0);
+    let mut warm = Ui::default();
+    for (step, (head, slope)) in [
+        (Some(0.2), 0.5),
+        (Some(0.6), 0.5),
+        (Some(0.6), 0.8),
+        (None, 0.5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let el = signal_plot("sig", style.clone(), mk(head, 0.0, slope));
+        warm.frame(el.clone(), Some(size), Default::default(), 1.0 / 60.0)
+            .expect("warm frame");
+        let mut fresh = Ui::default();
+        fresh
+            .frame(el, Some(size), Default::default(), 1.0 / 60.0)
+            .expect("fresh frame");
+        assert_eq!(
+            format!("{:?}", warm.scene().commands),
+            format!("{:?}", fresh.scene().commands),
+            "step {step}: warm keyed signal_plot diverged from fresh Ui"
+        );
+    }
+}
+
+#[test]
+fn signal_plot_comet_and_trace_keys_handle_warped_and_zoomed_views() {
+    let style = test_plot_style();
+
+    // P0 regression: under strong log-time bend (0.75) and 20x viewport zoom ([0.4, 0.45]),
+    // small playhead advances that are visible in screen px must NOT freeze to the same comet key.
+    let view = PlotView {
+        bend: 0.75,
+        value_bend: 0.0,
+        time: [0.4, 0.45],
+        value: [0.0, 1.0],
+    };
+    let t_a = view.unwarp(0.41);
+    let t_b = view.unwarp(0.412); // ~4% of visible viewport width (~25 px on a 640 px plot), tiny in linear t
+    assert!(
+        (t_b - t_a).abs() < 1.0 / 512.0,
+        "regression precondition: step is smaller than 1/512 in unwarped linear t ({t_a} -> {t_b})"
+    );
+    let ka = signal_plot_comet_key(&style, view, t_a, 0.5, DEFAULT_PLAYHEAD_TRAIL_ALPHA);
+    let kb = signal_plot_comet_key(&style, view, t_b, 0.5, DEFAULT_PLAYHEAD_TRAIL_ALPHA);
+    assert_ne!(
+        ka, kb,
+        "warped + 20x zoomed playhead movement must produce distinct comet keys"
+    );
+
+    // P1 regression: warped probing in signal_plot_trace_key catches early-attack curvature edits
+    // under bend = 0.75 even when knot coordinates are identical.
+    let bend_view = PlotView {
+        bend: 0.75,
+        ..PlotView::default()
+    };
+    let mk_bend = |attack_bump: f32| Plot {
+        view: bend_view,
+        points: vec![[0.0, 1.0], [1.0, 0.0]],
+        evaluate: Box::new(move |t| {
+            let base = 1.0 - t;
+            // Localized bump strictly inside early attack (t < 0.05) where linear 0.25 probing misses.
+            if t > 0.0005 && t < 0.05 {
+                (base - attack_bump).clamp(0.0, 1.0)
+            } else {
+                base
+            }
+        }),
+        ..Plot::default()
+    };
+    let kt_a = signal_plot_trace_key(&style, &mk_bend(0.0), false);
+    let kt_b = signal_plot_trace_key(&style, &mk_bend(0.35), false);
+    assert_ne!(
+        kt_a, kt_b,
+        "warped trace probing must detect early-attack curve changes under bend=0.75"
     );
 }

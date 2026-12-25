@@ -1,13 +1,14 @@
 //! A horizontal meter for a signed value: stereo correlation, balance, gain change.
 
 use morf::geometry::{ColorStop, Point, Rect};
-use morf::prelude::{Color, El};
+use morf::prelude::{Align, Color, El, Font, IntoEl, Len, row, spacer, stack, text};
 use morf::raw::{CanvasKey, Draw, Gradient, Paint, Path, canvas_keyed};
 use morf_kit::paint::solid;
-use morf_kit::{Tokens, Tone};
+use morf_kit::{Face, Tokens, Tone};
 
-/// A bar that fills from its centre to `value` (`-1..=1`, +1 on the right).
-#[derive(Clone, Copy, Debug)]
+/// A bar that fills from its centre to `value` (`-1..=1`, +1 on the right), with optional
+/// left/right scale end labels and a centred formatted readout.
+#[derive(Clone, Debug)]
 pub struct BipolarMeter {
     value: f32,
     held: Option<f32>,
@@ -17,6 +18,11 @@ pub struct BipolarMeter {
     above: Color,
     below: Color,
     line: f32,
+    labels: Option<(String, String)>,
+    readout: Option<String>,
+    label_size: f32,
+    label_pad: f32,
+    label_font: Option<Font>,
 }
 
 impl BipolarMeter {
@@ -32,6 +38,11 @@ impl BipolarMeter {
             above: t.tone(Tone::Accent),
             below: t.tone(Tone::Danger),
             line: t.stroke.regular,
+            labels: None,
+            readout: None,
+            label_size: t.text.micro,
+            label_pad: t.space.xs,
+            label_font: t.fonts.get(Face::Mono).cloned(),
         }
     }
 
@@ -49,6 +60,21 @@ impl BipolarMeter {
         self
     }
 
+    /// Optional left and right end labels overlaid inside the bar (for example `"-1"` and `"+1"`,
+    /// or `"L"` and `"R"`).
+    #[must_use]
+    pub fn labels(mut self, left: impl Into<String>, right: impl Into<String>) -> Self {
+        self.labels = Some((left.into(), right.into()));
+        self
+    }
+
+    /// Optional formatted numeric readout overlaid in the centre of the bar (for example `"+0.84"`).
+    #[must_use]
+    pub fn readout(mut self, text: impl Into<String>) -> Self {
+        self.readout = Some(text.into());
+        self
+    }
+
     fn key(&self) -> u64 {
         CanvasKey::new(0x4249_504D)
             .f32(self.value)
@@ -62,20 +88,73 @@ impl BipolarMeter {
             .finish()
     }
 
-    /// The meter, as large as its slot.
+    /// The meter, filling its slot by default.
     #[must_use]
     pub fn el(self) -> El {
-        canvas_keyed(self.key(), move |b| {
+        let labels = self.labels.clone();
+        let readout = self.readout.clone();
+        let label_size = self.label_size;
+        let label_pad = self.label_pad;
+        let label_font = self.label_font.clone();
+        let ink = self.ink;
+
+        let bar = canvas_keyed(self.key(), move |b| {
             self.draw(Rect {
                 x: b.x,
                 y: b.y,
                 w: b.w,
                 h: b.h,
             })
-        })
+        });
+
+        if labels.is_none() && readout.is_none() {
+            return bar.w(Len::Fill).h(Len::Fill);
+        }
+
+        let make_text = |s: String| {
+            let mut el = text(s).text_size(label_size).fill(ink).lines(1).fixed();
+            if let Some(f) = &label_font {
+                el = el.font(f.clone());
+            }
+            el
+        };
+
+        let mut items = Vec::with_capacity(5);
+        match (labels, readout) {
+            (Some((left, right)), Some(mid)) => {
+                items.push(make_text(left));
+                items.push(spacer());
+                items.push(make_text(mid));
+                items.push(spacer());
+                items.push(make_text(right));
+            }
+            (Some((left, right)), None) => {
+                items.push(make_text(left));
+                items.push(spacer());
+                items.push(make_text(right));
+            }
+            (None, Some(mid)) => {
+                items.push(spacer());
+                items.push(make_text(mid));
+                items.push(spacer());
+            }
+            (None, None) => {}
+        }
+
+        let overlay = row(items)
+            .align(Align::Center)
+            .pad((label_pad, 0.0))
+            .full()
+            .clip()
+            .pass_through();
+
+        stack([bar.full().pass_through(), overlay])
+            .clip()
+            .w(Len::Fill)
+            .h(Len::Fill)
     }
 
-    fn draw(self, r: Rect) -> Vec<Draw> {
+    fn draw(&self, r: Rect) -> Vec<Draw> {
         let x = |v: f32| r.x + 0.5 * r.w * (1.0 + v.clamp(-1.0, 1.0));
         let square = |slot: Rect| {
             let mut path = Path::new();
@@ -126,6 +205,12 @@ impl BipolarMeter {
     }
 }
 
+impl IntoEl for BipolarMeter {
+    fn into_el(self) -> El {
+        self.el()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,15 +234,32 @@ mod tests {
                 assert!(b.x >= slot.x && b.x + b.w <= slot.x + slot.w + 1e-3);
                 assert!(b.y >= slot.y && b.y + b.h <= slot.y + slot.h + 1e-3);
             }
-            assert_ne!(m.key(), m.held(None).key());
+            assert_ne!(m.key(), m.clone().held(None).key());
             assert_ne!(
                 m.key(),
                 BipolarMeter {
                     value: value + 0.1,
-                    ..m
+                    ..m.clone()
                 }
                 .key()
             );
         }
+    }
+
+    #[test]
+    fn labels_and_readout_compose_overlay_without_changing_bare_mode() {
+        let t = Tokens::studio();
+        let bare = BipolarMeter::from_tokens(&t, 0.5).el();
+        assert!(bare.children.is_empty(), "bare meter returns single canvas");
+
+        let labeled = BipolarMeter::from_tokens(&t, 0.5)
+            .labels("-1", "+1")
+            .readout("+0.50")
+            .el();
+        assert_eq!(
+            labeled.children.len(),
+            2,
+            "labeled meter wraps bar + overlay"
+        );
     }
 }
