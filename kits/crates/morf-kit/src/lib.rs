@@ -40,14 +40,14 @@ pub use plane::{
 };
 pub use prim::{
     Icon, Label, Shape, Side, art, at, dot, glyph, icon, ink_text, label, named, plate, rule,
-    spectral_seam, surface, swatch, vertical_label, vertical_label_centered,
+    spectral_seam, swatch, vertical_label, vertical_label_centered,
 };
 pub use scope::{PhaseScopeData, phase_scope};
 pub use symbol::{Mark, Symbol, symbol};
 pub use tokens::{
-    BorderPolicy, Chrome, ControlStyle, ElevationViolation, Face, Faces, Family, Ink,
-    MAX_ELEVATION_STEP, MIN_ELEVATION_STEP, Motion, Palette, Radii, RadiusRole, SERIES, SERIES_GAP,
-    Sizes, Space, Strokes, SurfaceStyle, Tokens, Tone, Type, TypeScale, delta_e,
+    Chrome, ElevationViolation, Face, Faces, Family, Ink, MAX_ELEVATION_STEP, MIN_ELEVATION_STEP,
+    Motion, Palette, Radii, RadiusRole, SERIES, SERIES_GAP, Sizes, Space, Strokes, SurfaceStyle,
+    Tokens, Tone, Type, TypeScale, delta_e,
 };
 pub use value::{
     Axis, ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values, activated, commit, cycle,

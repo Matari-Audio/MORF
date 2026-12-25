@@ -40,126 +40,12 @@ impl fmt::Display for ElevationViolation {
 
 impl std::error::Error for ElevationViolation {}
 
-/// Tonal separation vs. structural border policy (Adobe Spectrum-inspired).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum BorderPolicy {
-    /// Tonal-elevation separation only; no unnecessary hairline borders.
-    #[default]
-    Layer,
-    /// Quiet 1px structural hairline on controls, containers, and floating overlays.
-    Hairline,
-    /// Floating overlay edge only (`RadiusRole::Floating`); nested surfaces stay borderless.
-    Minimal,
-}
-
-impl BorderPolicy {
-    /// Whether this policy draws a structural border for `role`.
-    #[must_use]
-    pub const fn applies_to(self, role: RadiusRole) -> bool {
-        match self {
-            Self::Layer => false,
-            Self::Hairline => true,
-            Self::Minimal => matches!(role, RadiusRole::Floating),
-        }
-    }
-    /// The border colour role for `role`, or `None` when tonal separation suffices.
-    #[must_use]
-    pub const fn border_tone(self, role: RadiusRole) -> Option<Tone> {
-        if self.applies_to(role) {
-            Some(Tone::Hairline)
-        } else {
-            None
-        }
-    }
-}
-
 /// Semantic corner-radius role mapped through [`Radii`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RadiusRole {
     Control,
     Container,
     Floating,
-}
-
-/// Spectrum-style surface/control recipe combining tonal elevation, [`RadiusRole`], and
-/// [`BorderPolicy`]. Defaults to tonal separation without redundant `.stroke()` borders.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ControlStyle {
-    pub fill: Tone,
-    pub hover_fill: Tone,
-    pub active_fill: Tone,
-    pub ink: Tone,
-    pub radius: RadiusRole,
-    pub border: BorderPolicy,
-}
-
-impl ControlStyle {
-    /// Container surface defaulting to tonal-layer separation (`BorderPolicy::Layer`).
-    #[must_use]
-    pub const fn surface(fill: Tone) -> Self {
-        Self {
-            fill,
-            hover_fill: Tone::Raised,
-            active_fill: Tone::Accent,
-            ink: Tone::Ink,
-            radius: RadiusRole::Container,
-            border: BorderPolicy::Layer,
-        }
-    }
-    /// Interactive control defaulting to tonal-layer separation (`BorderPolicy::Layer`).
-    #[must_use]
-    pub const fn control() -> Self {
-        Self {
-            fill: Tone::Field,
-            hover_fill: Tone::Raised,
-            active_fill: Tone::Accent,
-            ink: Tone::Ink,
-            radius: RadiusRole::Control,
-            border: BorderPolicy::Layer,
-        }
-    }
-    /// Floating menu/popover/modal on [`Tone::Overlay`] with [`BorderPolicy::Minimal`].
-    #[must_use]
-    pub const fn floating() -> Self {
-        Self {
-            fill: Tone::Overlay,
-            hover_fill: Tone::Raised,
-            active_fill: Tone::Accent,
-            ink: Tone::Ink,
-            radius: RadiusRole::Floating,
-            border: BorderPolicy::Minimal,
-        }
-    }
-    #[must_use]
-    pub const fn with_border(mut self, border: BorderPolicy) -> Self {
-        self.border = border;
-        self
-    }
-    #[must_use]
-    pub const fn with_radius(mut self, radius: RadiusRole) -> Self {
-        self.radius = radius;
-        self
-    }
-    /// Resolves this recipe against `t` into a concrete [`SurfaceStyle`].
-    #[must_use]
-    pub const fn to_surface_style(self, t: &Tokens) -> SurfaceStyle {
-        let border = self.border.border_tone(self.radius);
-        SurfaceStyle {
-            fill: self.fill,
-            hover_fill: self.hover_fill,
-            active_fill: self.active_fill,
-            ink: self.ink,
-            active_ink: Tone::OnAccent,
-            border,
-            border_width: if border.is_some() {
-                t.stroke.hairline
-            } else {
-                0.0
-            },
-            radius: t.radius.role(self.radius),
-            gradient: 0.0,
-        }
-    }
 }
 
 /// One colour per [`Tone`].
@@ -796,16 +682,10 @@ impl Chrome {
         }
     }
 
-    /// The effective [`BorderPolicy`] inferred from this chrome's panel and popup border usage.
+    /// Whether this chrome draws structural hairlines on panels.
     #[must_use]
-    pub const fn border_policy(&self) -> BorderPolicy {
-        if self.panel.border.is_some() && self.panel.border_width > 0.0 {
-            BorderPolicy::Hairline
-        } else if self.popup.border.is_some() && self.popup.border_width > 0.0 {
-            BorderPolicy::Minimal
-        } else {
-            BorderPolicy::Layer
-        }
+    pub const fn hairline(&self) -> bool {
+        self.panel.border.is_some() && self.panel.border_width > 0.0
     }
 }
 
@@ -935,7 +815,7 @@ impl Tokens {
     /// becomes a control's border.
     #[must_use]
     pub fn edged(&self) -> bool {
-        self.chrome.border_policy() == BorderPolicy::Hairline
+        self.chrome.hairline()
             && self.color.hairline.0.a >= 1.0
             && contrast_ratio(self.color.hairline, self.color.surface) >= NON_TEXT
     }

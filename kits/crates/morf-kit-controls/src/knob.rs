@@ -11,9 +11,7 @@ use morf_kit::paint::{
     conic_sweep, conic_sweep_padded, disc, on_sweep, radial_stops, solid, stroke, sweep,
 };
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
-use morf_kit::{
-    BorderPolicy, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, ink_text,
-};
+use morf_kit::{Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, ink_text};
 
 /// Floating hover/drag value pill placement for a [`Knob`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -1315,21 +1313,20 @@ impl IntoEl for Knob<'_> {
                 .map_or_else(|| self.v.text(), |(_, s)| s.clone());
             (self.value_pill, text)
         });
-        let caption_surf =
-            (captions.is_some() && t.chrome.border_policy() != BorderPolicy::Hairline).then(|| {
-                let mut cs = plane::surface(
-                    t,
-                    Role::Group,
-                    Role::Canvas,
-                    Emphasis::Tonal,
-                    State::NONE,
-                    0.0,
-                    0.0,
-                );
-                cs.fill = Some(t.tone(Tone::Field));
-                cs.radius = t.radius.control;
-                cs
-            });
+        let caption_surf = (captions.is_some() && !t.chrome.hairline()).then(|| {
+            let mut cs = plane::surface(
+                t,
+                Role::Group,
+                Role::Canvas,
+                Emphasis::Tonal,
+                State::NONE,
+                0.0,
+                0.0,
+            );
+            cs.fill = Some(t.tone(Tone::Field));
+            cs.radius = t.radius.control;
+            cs
+        });
         if self.a11y || show_pill {
             let a11y = self.a11y.then(|| {
                 let label = captions

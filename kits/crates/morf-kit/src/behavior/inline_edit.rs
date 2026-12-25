@@ -149,7 +149,7 @@ impl Behavior for InlineEdit {
             Event::Key { press, .. } => match press.key {
                 Key::Backspace => s.splice(value, left..at, "", &mut out),
                 Key::Delete => s.splice(value, at..right, "", &mut out),
-                Key::Char('a' | 'A') if press.mods.ctrl || press.mods.meta => s.all = true,
+                Key::Char('a' | 'A') if press.mods.command() => s.all = true,
                 Key::Home => (s.caret, s.all) = (0, false),
                 Key::End => (s.caret, s.all) = (len, false),
                 Key::Left => (s.caret, s.all) = (if s.all { 0 } else { left }, false),
@@ -171,5 +171,54 @@ impl Behavior for InlineEdit {
 
     fn wants_text(s: &InlineEditState) -> bool {
         s.is_editing()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use morf::prelude::{Key, KeyPress, Mods};
+
+    use super::*;
+
+    #[test]
+    fn altgr_a_types_text_without_selecting_all_while_command_a_selects_all() {
+        let (b, g) = (InlineEdit::new(), Geometry::default());
+        let (mut s, mut v) = (InlineEditState::default(), "abc".to_owned());
+        let key = |k, mods, ring| Event::Key {
+            press: KeyPress { key: k, mods },
+            ring,
+        };
+        let _ = b.event(&mut s, &mut v, &key(Key::Enter, Mods::default(), true), &g);
+        let _ = b.event(&mut s, &mut v, &Event::key(Key::Right), &g);
+        assert!(!s.selects_all() && s.caret() == 3);
+
+        // AltGr+A arrives as ctrl+alt + Key::Char('a') + typed text "ą" — must not select all.
+        let altgr = Mods {
+            ctrl: true,
+            alt: true,
+            ..Mods::default()
+        };
+        let _ = b.event(&mut s, &mut v, &key(Key::Char('a'), altgr, false), &g);
+        assert!(!s.selects_all(), "AltGr+A must not trigger Select All");
+        let _ = b.event(&mut s, &mut v, &Event::Text("ą"), &g);
+        assert_eq!(s.draft(), Some("abcą"));
+
+        // Ctrl+A and Cmd+A still trigger Select All.
+        for mods in [
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            Mods {
+                meta: true,
+                ..Mods::default()
+            },
+        ] {
+            let _ = b.event(&mut s, &mut v, &Event::key(Key::Right), &g);
+            let _ = b.event(&mut s, &mut v, &key(Key::Char('a'), mods, false), &g);
+            assert!(s.selects_all(), "mods {mods:?} + A must select all");
+        }
+        let _ = b.event(&mut s, &mut v, &Event::Text("z"), &g);
+        assert_eq!(s.draft(), Some("z"));
     }
 }

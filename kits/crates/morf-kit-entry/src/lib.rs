@@ -342,7 +342,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
         }
         let mut pasted = false;
         for k in &keys {
-            let accel = (k.mods.ctrl || k.mods.meta) && !k.mods.alt;
+            let accel = k.mods.command();
             let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
             let cut = |st: &mut EntryState, v: &mut String| {
                 v.drain(lo..hi);
@@ -1072,5 +1072,45 @@ mod tests {
         assert_eq!(clamp_scrub_travel(f32::INFINITY, 0.0), 0.0);
         assert_eq!(clamp_scrub_travel(f32::NEG_INFINITY, 1.0), 0.0);
         assert!((clamp_scrub_travel(200.0, 0.8) - 24.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn altgr_a_types_text_instead_of_select_all_while_command_a_selects_all() {
+        use morf::prelude::{Input, KeyPress, Size};
+
+        let (t, opts) = (Tokens::studio(), EntryOpts::default());
+        let (mut ui, mut value) = (Ui::default(), "abc".to_owned());
+        let step = |ui: &mut Ui, input: Input, value: &mut String| {
+            ui.begin_frame(input, Size::new(200.0, 40.0), 1.0 / 60.0);
+            let el = entry(ui, &t, "e", value, &opts).el;
+            let _ = ui.end_frame(el);
+        };
+        let key_text = |ctrl, alt, meta, text: &str| Input {
+            keys: vec![KeyPress {
+                key: Key::Char('a'),
+                mods: Mods {
+                    ctrl,
+                    alt,
+                    meta,
+                    shift: false,
+                },
+            }],
+            text: text.into(),
+            ..Input::default()
+        };
+
+        step(&mut ui, Input::default(), &mut value);
+        ui.focus("e");
+        step(&mut ui, Input::default(), &mut value);
+
+        // AltGr+A arrives as ctrl+alt + 'a' + "ą" — must append, not select all.
+        step(&mut ui, key_text(true, true, false, "ą"), &mut value);
+        assert_eq!(value, "abcą");
+
+        // Ctrl+A and Cmd+A select all so subsequent text replaces the entire value.
+        step(&mut ui, key_text(true, false, false, "x"), &mut value);
+        assert_eq!(value, "x");
+        step(&mut ui, key_text(false, false, true, "y"), &mut value);
+        assert_eq!(value, "y");
     }
 }
