@@ -1036,3 +1036,70 @@ fn edits_replay_onto_another_copy() {
     .map(|n: f64| n * 60.0 - 60.0);
     assert_eq!(db.committed(), Some((&-60.0, &0.0)));
 }
+
+#[test]
+fn secondary_and_middle_clicks_never_begin_primary_drag_value_under_all_button_capture() {
+    use morf::prelude::{Buttons, Ui, block, col, row};
+    use morf::raw::Focus as _;
+    use morf_kit::behavior::Cx;
+    use morf_kit::testing::{Host, Recorder};
+
+    let mut v = Recorder::new("gain", 0.4);
+    let mut presses = Vec::new();
+    let mut build = |ui: &mut Ui| {
+        ui.set_default_capture_buttons(Buttons::ALL);
+        let mut cx = Cx::new(ui);
+        let _ = cx.value(&mut v, &DragValue::knob());
+        let p = cx.press("menu_btn", &Press::new());
+        presses.extend(p.out);
+        col([row([
+            block(60.0, 60.0)
+                .id("gain")
+                .focusable()
+                .capture_buttons(Buttons::ALL),
+            block(60.0, 60.0)
+                .id("menu_btn")
+                .focusable()
+                .capture_buttons(Buttons::ALL),
+        ])])
+        .pad(20.0)
+    };
+    let mut h = Host::new(&mut build);
+    let gain = h.centre("gain");
+    let menu_btn = h.centre("menu_btn");
+
+    // 1. Right-click (press, hold/drag, release) on a DragValue control with Buttons::ALL
+    // must emit ZERO begin()/set()/end() calls (regression: ui.edits() emits Capture::Begin
+    // for non-primary buttons too).
+    h.go(gain, &mut build);
+    h.button(Button::Secondary, true, gain, &mut build);
+    h.go(Vec2::new(gain.x, gain.y - 30.0), &mut build);
+    h.button(Button::Secondary, false, gain, &mut build);
+
+    // 2. Middle-click drag must also emit ZERO begin()/set()/end() calls.
+    h.button(Button::Middle, true, gain, &mut build);
+    h.go(Vec2::new(gain.x, gain.y - 30.0), &mut build);
+    h.button(Button::Middle, false, gain, &mut build);
+
+    // 3. Secondary click on a Press control with Buttons::ALL still fires SecondaryClick.
+    h.go(menu_btn, &mut build);
+    h.button(Button::Secondary, true, menu_btn, &mut build);
+    h.button(Button::Secondary, false, menu_btn, &mut build);
+
+    // 4. Primary held on background, then Secondary pressed on control: still ZERO drag calls.
+    let bg = Vec2::new(4.0, 4.0);
+    h.press(bg, &mut build);
+    h.go(gain, &mut build);
+    h.button(Button::Secondary, true, gain, &mut build);
+    h.button(Button::Secondary, false, gain, &mut build);
+    h.release(gain, &mut build);
+
+    drop(build);
+    assert!(
+        v.calls.is_empty(),
+        "secondary/middle clicks must emit zero DragValue calls, got {:?}",
+        v.calls
+    );
+    assert_eq!(v.norm, 0.4);
+    assert_eq!(presses, [PressOut::SecondaryClick]);
+}

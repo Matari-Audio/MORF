@@ -1976,3 +1976,138 @@ fn drag_readout_with_empty_base_text_and_mod_live_omits_leading_arrow() {
     );
     h.release(Vec2::new(c.x + 12.0, c.y), &mut build);
 }
+
+#[test]
+fn blank_label_preserves_value_label_in_a11y_with_zero_idle_overhead() {
+    use std::borrow::Cow;
+    use std::cell::Cell;
+
+    struct CountedLabelVal<'a> {
+        id: &'static str,
+        label: &'static str,
+        norm: f64,
+        label_calls: &'a Cell<usize>,
+    }
+
+    impl Value for CountedLabelVal<'_> {
+        fn id(&self) -> String {
+            self.id.to_owned()
+        }
+        fn name(&self) -> String {
+            self.label.to_owned()
+        }
+        fn label(&self) -> Cow<'static, str> {
+            self.label_calls.set(self.label_calls.get() + 1);
+            Cow::Borrowed(self.label)
+        }
+        fn norm(&self) -> f64 {
+            self.norm
+        }
+        fn text(&self) -> String {
+            format!("{:.0}%", self.norm * 100.0)
+        }
+        fn parse(&self, s: &str) -> Option<f64> {
+            percent(s)
+        }
+        fn begin(&mut self) {}
+        fn set(&mut self, norm: f64) {
+            self.norm = norm;
+        }
+        fn end(&mut self) {}
+    }
+
+    let t = Tokens::studio();
+    let label_calls = Cell::new(0usize);
+
+    // 1. With accessibility OFF and idle `.label("")`, `v.label()` must NEVER be called.
+    {
+        let mut v = CountedLabelVal {
+            id: "idle_bar",
+            label: "Master Gain",
+            norm: 0.5,
+            label_calls: &label_calls,
+        };
+        let mut build = |ui: &mut Ui| {
+            ui.set_accessibility(false);
+            page(bar_slider(&mut v).label("").inline_edit().el(ui, &t))
+        };
+        let mut h = Host::new(&mut build);
+        h.go(Vec2::new(4.0, 4.0), &mut build);
+        drop(build);
+        assert_eq!(
+            label_calls.get(),
+            0,
+            "a11y=false idle bar_slider with .label(\"\") must not call v.label()"
+        );
+    }
+
+    // 2. With accessibility ON, `.label("")` exposes `v.label()` in both the slider grip
+    //    and the inline-edit textbox, while visually remaining value-only.
+    {
+        let mut v = CountedLabelVal {
+            id: "gain_bar",
+            label: "Master Gain",
+            norm: 0.5,
+            label_calls: &label_calls,
+        };
+        let mut build = |ui: &mut Ui| {
+            ui.set_accessibility(true);
+            page(bar_slider(&mut v).label("").inline_edit().el(ui, &t))
+        };
+        let mut h = Host::new(&mut build);
+        let texts = scene_texts(&h.bench.ui);
+        assert_eq!(
+            texts,
+            vec!["50%".to_owned()],
+            "visual bar_slider with .label(\"\") must remain value-only"
+        );
+        let slider_node = h
+            .bench
+            .ui
+            .access_nodes()
+            .into_iter()
+            .find(|n| n.id == morf::Id::of("gain_bar"))
+            .expect("slider a11y node");
+        assert_eq!(slider_node.a11y.role.as_str(), "slider");
+        assert_eq!(slider_node.a11y.name.as_str(), "Master Gain");
+        assert_eq!(slider_node.a11y.value.as_deref(), Some("50%"));
+
+        // Open inline edit via double click and verify the textbox A11y name falls back too.
+        h.double_click("gain_bar", &mut build);
+        let textbox_node = h
+            .bench
+            .ui
+            .access_nodes()
+            .into_iter()
+            .find(|n| n.id == morf::Id::of("gain_bar::value"))
+            .expect("inline-edit textbox a11y node");
+        assert_eq!(textbox_node.a11y.role.as_str(), "textbox");
+        assert_eq!(textbox_node.a11y.name.as_str(), "Master Gain");
+    }
+
+    // 3. Stepper +/- buttons with `.label("")` and a11y=true also preserve `v.label()`.
+    {
+        let mut v = CountedLabelVal {
+            id: "mode_step",
+            label: "Filter Mode",
+            norm: 0.5,
+            label_calls: &label_calls,
+        };
+        let mut build = |ui: &mut Ui| {
+            ui.set_accessibility(true);
+            page(stepper(&mut v).label("").el(ui, &t))
+        };
+        let h = Host::new(&mut build);
+        let nodes = h.bench.ui.access_nodes();
+        let dec = nodes
+            .iter()
+            .find(|n| n.id == morf::Id::of("mode_step::dec"))
+            .expect("dec button a11y node");
+        let inc = nodes
+            .iter()
+            .find(|n| n.id == morf::Id::of("mode_step::inc"))
+            .expect("inc button a11y node");
+        assert_eq!(dec.a11y.name.as_str(), "Decrease Filter Mode");
+        assert_eq!(inc.a11y.name.as_str(), "Increase Filter Mode");
+    }
+}

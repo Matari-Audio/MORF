@@ -11,7 +11,6 @@ pub mod behavior;
 mod bind;
 mod card;
 pub mod container;
-pub mod dial;
 mod drop_marks;
 pub mod paint;
 pub mod plane;
@@ -32,7 +31,6 @@ pub use axis::{AxisScale, format_beats, format_samples, format_seconds};
 #[cfg(feature = "moose")]
 pub use bind::{Bind, Bound};
 pub use card::{CardBuilder, CardResponse, Inverted, card, power_button};
-pub use dial::{Dial, DialStyle, dial};
 pub use drop_marks::{drop_zone, insertion_bar};
 pub use plane::{
     AccentFill, Edge, Elevation, Emphasis, Rhythm, Ring, Role, Separation, Skin, State, Style,

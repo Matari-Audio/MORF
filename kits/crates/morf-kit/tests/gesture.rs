@@ -1,5 +1,5 @@
-//! Integration tests for unified gesture driver (`drive`, `DragValue`, `activated`) and `dial`:
-//! `Alt`-click reset with paired automation brackets, zero overshoot dead-zone, 160px dial throw,
+//! Integration tests for unified gesture driver (`drive`, `DragValue`, `activated`):
+//! `Alt`-click reset with paired automation brackets, zero overshoot dead-zone, 160px knob throw,
 //! and `focus_visible`-gated keyboard activation.
 
 use morf::prelude::{
@@ -8,7 +8,7 @@ use morf::prelude::{
 use morf::raw::Focus as _;
 use morf_kit::behavior::{Cx, DragValue};
 use morf_kit::testing::{Bench, Call, Recorder, centre};
-use morf_kit::{Axis, Tokens, activated, dial, drive};
+use morf_kit::{Axis, activated, drive};
 
 fn pointer_with_mods(
     b: &mut Bench,
@@ -46,7 +46,7 @@ fn alt_click(b: &mut Bench, at: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
 }
 
 #[test]
-fn alt_click_resets_drive_knob_drag_and_dial_with_paired_brackets() {
+fn alt_click_resets_drive_and_knob_drag_with_paired_brackets() {
     // 1) Relative vertical `drive(..., jump = false)`
     {
         let mut v = Recorder::new("rel", 0.85);
@@ -98,21 +98,6 @@ fn alt_click_resets_drive_knob_drag_and_dial_with_paired_brackets() {
         alt_click(&mut b, p, &mut build);
         drop(build);
         assert_eq!(v.calls, vec![Call::Begin, Call::Set(0.50), Call::End]);
-    }
-
-    // 4) `dial` inherits Alt-click reset via `DragValue::knob`
-    {
-        let t = Tokens::default();
-        let mut v = Recorder::new("d", 0.95);
-        v.default = 0.30;
-        let mut b = Bench::new((200.0, 200.0));
-        let mut build = |ui: &mut Ui| col([dial(ui, &t, &mut v).el()]).pad(20.0);
-        b.frame(Default::default(), &mut build);
-        let p = centre(b.rect("d"));
-        alt_click(&mut b, p, &mut build);
-        drop(build);
-        assert!((v.norm - 0.30).abs() < 1e-9, "got {}", v.norm);
-        assert_eq!(v.calls, vec![Call::Begin, Call::Set(0.30), Call::End]);
     }
 }
 
@@ -196,16 +181,18 @@ fn knob_drag_and_relative_drive_have_zero_overshoot_dead_zone() {
 }
 
 #[test]
-fn dial_uses_160px_throw_matching_knob() {
-    let t = Tokens::default();
-    let mut v = Recorder::new("dial", 0.5);
+fn knob_drag_uses_160px_throw_vertically_and_horizontally() {
+    let mut v = Recorder::new("k", 0.5);
     let mut b = Bench::new((200.0, 200.0));
-    let mut build = |ui: &mut Ui| col([dial(ui, &t, &mut v).el()]).pad(40.0);
+    let mut build = |ui: &mut Ui| {
+        let _ = Cx::new(ui).drag(&mut v, &DragValue::knob());
+        col([block(36.0, 36.0).id("k").focusable()]).pad(40.0)
+    };
     b.frame(Default::default(), &mut build);
-    let p = centre(b.rect("dial"));
+    let p = centre(b.rect("k"));
     b.hover(p, &mut build);
     b.press(p, &mut build);
-    // 40px upward on a 160px throw = +0.25 (would have saturated to 1.0 on the old 36px rect).
+    // 40px upward on a 160px throw = +0.25 (independent of the 36px control rect).
     b.move_held(Vec2::new(p.x, p.y - 40.0), false, &mut build);
     b.release(Vec2::new(p.x, p.y - 40.0), &mut build);
     drop(build);
@@ -216,12 +203,15 @@ fn dial_uses_160px_throw_matching_knob() {
     );
     assert!(v.bracketed());
 
-    // Diagonal rightward drag (+40px) also moves +0.25, matching `knob`.
-    let mut v = Recorder::new("dial2", 0.25);
+    // Diagonal rightward drag (+40px) also moves +0.25.
+    let mut v = Recorder::new("k2", 0.25);
     let mut b = Bench::new((200.0, 200.0));
-    let mut build = |ui: &mut Ui| col([dial(ui, &t, &mut v).el()]).pad(40.0);
+    let mut build = |ui: &mut Ui| {
+        let _ = Cx::new(ui).drag(&mut v, &DragValue::knob());
+        col([block(36.0, 36.0).id("k2").focusable()]).pad(40.0)
+    };
     b.frame(Default::default(), &mut build);
-    let p = centre(b.rect("dial2"));
+    let p = centre(b.rect("k2"));
     b.hover(p, &mut build);
     b.press(p, &mut build);
     b.move_held(Vec2::new(p.x + 40.0, p.y), false, &mut build);
