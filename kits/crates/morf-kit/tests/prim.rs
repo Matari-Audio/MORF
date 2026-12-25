@@ -685,3 +685,75 @@ fn tonal_ladder_invariant_across_all_looks_and_styles() {
         "reversed ladder must fail"
     );
 }
+
+#[test]
+fn plane_field_matches_surface_across_themes_states_and_non_well_parents() {
+    let themes = [
+        ("studio", Tokens::studio()),
+        ("graphite", Tokens::graphite()),
+        ("obsidian", Tokens::obsidian()),
+        ("dark", Tokens::from_look(Look::StudioDark)),
+        ("light", Tokens::from_look(Look::PaperLight)),
+        ("high_contrast_look", Tokens::from_look(Look::HighContrast)),
+        ("studio_hc", Tokens::studio().high_contrast()),
+        (
+            "light_hc",
+            Tokens::from_look(Look::PaperLight).high_contrast(),
+        ),
+    ];
+    let states = [
+        State::NONE,
+        State::HOVER,
+        State::FOCUS_VISIBLE,
+        State::OPEN,
+        State::OPEN.with(State::FOCUS_VISIBLE),
+        State::SELECTED,
+        State::DISABLED,
+        State::HOVER.with(State::DISABLED),
+    ];
+    for (name, t) in &themes {
+        for state in states {
+            for hover in [0.0_f32, 0.5, 1.0] {
+                let got = morf_kit::plane::field(t, state, hover);
+                let want = resolve_surface(
+                    t,
+                    Role::Field,
+                    Role::Canvas,
+                    Emphasis::Tonal,
+                    state,
+                    hover,
+                    0.0,
+                );
+                assert_eq!(got, want, "{name} {state:?} hover={hover}");
+
+                // Non-well raised parents resolve identical fill, ink, muted, radius, lift, and ring
+                // because `Plane::enter(PlaneRole::Well) == Plane::Well` for every non-well parent.
+                for parent in [Role::Group, Role::Control, Role::Floating] {
+                    let on_parent =
+                        resolve_surface(t, Role::Field, parent, Emphasis::Tonal, state, hover, 0.0);
+                    assert_eq!(
+                        (
+                            got.fill, got.ramp, got.lift, got.radius, got.ink, got.muted, got.ring
+                        ),
+                        (
+                            on_parent.fill,
+                            on_parent.ramp,
+                            on_parent.lift,
+                            on_parent.radius,
+                            on_parent.ink,
+                            on_parent.muted,
+                            on_parent.ring
+                        ),
+                        "{name} {state:?} hover={hover} parent={parent:?}"
+                    );
+                    if !t.edged() {
+                        assert_eq!(
+                            got.edge, on_parent.edge,
+                            "{name} tonal edge must match on {parent:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

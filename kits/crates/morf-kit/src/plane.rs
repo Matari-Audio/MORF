@@ -276,6 +276,25 @@ pub fn surface(
     surface_toned(t, role, parent, e, s, hover, press, None)
 }
 
+/// Resolves a recessed tonal input field [`Surface`] (`Role::Field` over `Role::Canvas`,
+/// `Emphasis::Tonal`, zero press wash).
+///
+/// Every non-well parent (`Canvas`, `Group`, `Control`, `Floating`, `Modal`) enters `Plane::Well`
+/// for `Role::Field`, so fill, ink, muted ink, radius, lift, and focus ring are invariant across
+/// resting and raised parent planes.
+#[must_use]
+pub fn field(t: &Tokens, state: State, hover: f32) -> Surface {
+    surface(
+        t,
+        Role::Field,
+        Role::Canvas,
+        Emphasis::Tonal,
+        state,
+        hover,
+        0.0,
+    )
+}
+
 /// Like [`surface`], with an optional semantic `tone_override` (e.g. `Tone::Danger` on a
 /// destructive button or latched toggle) that flows through the exact same hover/press/ramp/ink
 /// contrast math so fill, edge, and ink never diverge.

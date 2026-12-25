@@ -1135,15 +1135,7 @@ impl Draw<'_, '_> {
 
     fn field(&self) -> plane::Surface {
         let state = State::interactive(self.hover > 0.0, false, self.focus, false);
-        plane::surface(
-            self.t,
-            Role::Field,
-            Role::Canvas,
-            Emphasis::Tonal,
-            state,
-            self.hover,
-            0.0,
-        )
+        plane::field(self.t, state, self.hover)
     }
 
     /// The value as a line, from the origin (`0.0`, `0.5`, or custom `.origin()`).

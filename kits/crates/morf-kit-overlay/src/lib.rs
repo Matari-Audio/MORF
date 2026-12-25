@@ -563,15 +563,7 @@ pub fn select_pinned(
     }
     // Focus ring renders ONLY on `focus_visible` (never on `open` alone), via `plane::apply`'s
     // blur-0 spread shadow so pre-existing shadows and `.stroke()` borders survive intact.
-    let surf = plane::surface(
-        t,
-        Role::Field,
-        Role::Canvas,
-        Emphasis::Tonal,
-        state,
-        hovered,
-        0.0,
-    );
+    let surf = plane::field(t, state, hovered);
     let chev_ink = if open {
         t.tone(Tone::Accent)
     } else {

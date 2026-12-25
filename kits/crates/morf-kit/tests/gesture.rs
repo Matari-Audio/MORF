@@ -53,7 +53,7 @@ fn alt_click_resets_drive_knob_drag_and_dial_with_paired_brackets() {
         v.default = 0.25;
         let mut b = Bench::new((200.0, 200.0));
         let mut build = |ui: &mut Ui| {
-            let _ = drive(ui, &mut v, Axis::Vertical, false);
+            let _ = drive(ui, &mut v, Axis::Y, false);
             col([block(40.0, 100.0).id("rel").focusable()]).pad(20.0)
         };
         b.frame(Default::default(), &mut build);
@@ -71,7 +71,7 @@ fn alt_click_resets_drive_knob_drag_and_dial_with_paired_brackets() {
         v.default = 0.50;
         let mut b = Bench::new((240.0, 100.0));
         let mut build = |ui: &mut Ui| {
-            let _ = drive(ui, &mut v, Axis::Horizontal, true);
+            let _ = drive(ui, &mut v, Axis::X, true);
             col([block(160.0, 24.0).id("abs").focusable()]).pad(20.0)
         };
         b.frame(Default::default(), &mut build);
@@ -170,12 +170,12 @@ fn knob_drag_and_relative_drive_have_zero_overshoot_dead_zone() {
         assert!(v.bracketed());
     }
 
-    // 3) Relative `drive(..., Axis::Vertical, false)` zero overshoot dead-zone
+    // 3) Relative `drive(..., Axis::Y, false)` zero overshoot dead-zone
     {
         let mut v = Recorder::new("r", 0.8);
         let mut b = Bench::new((200.0, 400.0));
         let mut build = |ui: &mut Ui| {
-            let _ = drive(ui, &mut v, Axis::Vertical, false);
+            let _ = drive(ui, &mut v, Axis::Y, false);
             col([block(40.0, 100.0).id("r").focusable()]).pad(20.0)
         };
         b.frame(Default::default(), &mut build);
@@ -369,7 +369,7 @@ fn alt_press_drag_release_stays_at_default_with_single_atomic_bracket() {
         v.default = 0.40;
         let mut b = Bench::new((200.0, 200.0));
         let mut build = |ui: &mut Ui| {
-            let _ = drive(ui, &mut v, Axis::Vertical, false);
+            let _ = drive(ui, &mut v, Axis::Y, false);
             col([block(40.0, 100.0).id("rel").focusable()]).pad(20.0)
         };
         b.frame(Default::default(), &mut build);

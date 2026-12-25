@@ -291,11 +291,9 @@ fn audio_glyph_all_variants_render_and_key_differentiates_variant_active_color()
     let r = Rect::new(0.0, 0.0, 16.0, 16.0);
     let variants = [
         AudioGlyph::HardClip,
-        AudioGlyph::SoftClip,
-        AudioGlyph::Normalize,
-        AudioGlyph::VelLength,
-        AudioGlyph::AmpEnv,
-        AudioGlyph::DriveDist,
+        AudioGlyph::Power,
+        AudioGlyph::Snap,
+        AudioGlyph::Delta,
     ];
     let mut active_keys = Vec::new();
     for kind in variants {
@@ -348,11 +346,9 @@ fn render_contact_sheet_ppm() {
     ];
     let auds = [
         ("HardClip", AudioGlyph::HardClip),
-        ("SoftClip", AudioGlyph::SoftClip),
-        ("Normalize", AudioGlyph::Normalize),
-        ("VelLength", AudioGlyph::VelLength),
-        ("AmpEnv", AudioGlyph::AmpEnv),
-        ("DriveDist", AudioGlyph::DriveDist),
+        ("Power", AudioGlyph::Power),
+        ("Snap", AudioGlyph::Snap),
+        ("Delta", AudioGlyph::Delta),
     ];
 
     let mut k_hr_rest = LabelledValue::new("k_hr_rest", 0.45, "s", 1.0, 0.0, 3);
