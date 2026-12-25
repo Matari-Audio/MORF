@@ -7,16 +7,16 @@ use core::mem::{align_of, offset_of, size_of};
 use std::path::PathBuf;
 use std::process::Command;
 
-use morf_hal_metal::{
-    ATLAS_STAGING_BYTES, CGSize, DEFAULT_FRAME_SPEC, DrawableTracker, FRAMES_IN_FLIGHT,
-    MTLClearColor, MTLOrigin, MTLRegion, MTLScissorRect, MTLSize, MTLViewport, MetalEncoderCache,
-    MetalPassState,
-    POST_MSL_SRC, QUAD_MSL_SRC, STROKE_MSL_SRC, atlas_staging_range, builtin_shader_fingerprint,
-    clamp_damage_tiles, consume_frame_spec, pipeline_cache_path, present_uv_scale, quad_spec_flags,
-    resolve_shader_binding, set_pipeline_cache_dir, staging_layout, stroke_spec_flags,
-    stroke_window_extent,
-};
 use morf_hal_core::ffi::{FfiError, RenderPassDesc, ScissorRect};
+use morf_hal_metal::{
+    ATLAS_STAGING_BYTES, ATLAS_STAGING_GROW_STEP, CGSize, DEFAULT_FRAME_SPEC, DrawableTracker,
+    FRAMES_IN_FLIGHT, MTLClearColor, MTLOrigin, MTLRegion, MTLScissorRect, MTLSize, MTLViewport,
+    MetalEncoderCache, MetalPassState, MetalStagingPool, POST_MSL_SRC, QUAD_MSL_SRC,
+    STROKE_MSL_SRC, atlas_staging_range, atlas_staging_range_for, builtin_shader_fingerprint,
+    clamp_damage_tiles, consume_frame_spec, pipeline_cache_path, present_uv_scale, quad_spec_flags,
+    resolve_atlas_slot_bytes, resolve_shader_binding, set_pipeline_cache_dir, staging_layout,
+    staging_layout_with_atlas, stroke_spec_flags, stroke_window_extent,
+};
 
 /// Strict C++14 stub of `<metal_stdlib>` covering every MSL 2.1+ type, qualifier, texture op, and
 /// math builtin used by `quad.metal`, `stroke.metal`, and `post.metal`.
@@ -184,9 +184,17 @@ fn check_msl_permutation(dir: &std::path::Path, name: &str, src: &str, consts: &
     let mut patched = src.to_string();
     for &(cname, val) in consts {
         let needle_prefix = format!("constant bool {cname} [[function_constant(");
-        let start = patched.find(&needle_prefix).unwrap_or_else(|| panic!("{name} missing `{needle_prefix}`"));
-        let end = patched[start..].find(';').expect("function_constant declaration ends with ';'") + start;
-        let replacement = format!("constant bool {cname} = {}", if val { "true" } else { "false" });
+        let start = patched
+            .find(&needle_prefix)
+            .unwrap_or_else(|| panic!("{name} missing `{needle_prefix}`"));
+        let end = patched[start..]
+            .find(';')
+            .expect("function_constant declaration ends with ';'")
+            + start;
+        let replacement = format!(
+            "constant bool {cname} = {}",
+            if val { "true" } else { "false" }
+        );
         patched.replace_range(start..end, &replacement);
     }
     // Strip remaining Metal [[...]] attributes so standard clang++ C++14 parses every declaration strictly.
@@ -196,18 +204,30 @@ fn check_msl_permutation(dir: &std::path::Path, name: &str, src: &str, consts: &
     while i < bytes.len() {
         if i + 1 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' {
             let mut j = i + 2;
-            while j + 1 < bytes.len() && !(bytes[j] == b']' && bytes[j + 1] == b']') { j += 1; }
+            while j + 1 < bytes.len() && !(bytes[j] == b']' && bytes[j + 1] == b']') {
+                j += 1;
+            }
             i = (j + 2).min(bytes.len());
         } else {
             cleaned.push(bytes[i] as char);
             i += 1;
         }
     }
-    let tag: String = consts.iter().map(|&(k, v)| format!("_{k}{}", u8::from(v))).collect();
+    let tag: String = consts
+        .iter()
+        .map(|&(k, v)| format!("_{k}{}", u8::from(v)))
+        .collect();
     let cpp = dir.join(format!("{name}{tag}.cpp"));
     std::fs::write(&cpp, cleaned).expect("write msl cpp");
     let out = Command::new("clang++")
-        .args(["-std=c++14", "-fsyntax-only", "-Wall", "-Wextra", "-Wno-unused-parameter", "-I"])
+        .args([
+            "-std=c++14",
+            "-fsyntax-only",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-parameter",
+            "-I",
+        ])
         .arg(dir)
         .arg(&cpp)
         .output()
@@ -225,7 +245,8 @@ fn strict_clang_msl_validates_all_shaders_and_specialization_permutations() {
     let dir = std::env::temp_dir().join(format!("morf_metal_msl_check_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("tmp dir");
-    std::fs::write(dir.join("metal_stdlib"), STRICT_METAL_STDLIB_HEADER).expect("write metal_stdlib");
+    std::fs::write(dir.join("metal_stdlib"), STRICT_METAL_STDLIB_HEADER)
+        .expect("write metal_stdlib");
 
     // Verify exact function_constant indices and glyph_atlas binding slot.
     assert!(QUAD_MSL_SRC.contains("constant bool LDR [[function_constant(0)]];"));
@@ -237,7 +258,11 @@ fn strict_clang_msl_validates_all_shaders_and_specialization_permutations() {
 
     // MSL strictly forbids declaring `constant` address-space variables at function scope (brace depth > 0);
     // verify before running the C++14 `#define constant const` check so Linux catches it immediately.
-    for (name, src) in [("quad.metal", QUAD_MSL_SRC), ("post.metal", POST_MSL_SRC), ("stroke.metal", STROKE_MSL_SRC)] {
+    for (name, src) in [
+        ("quad.metal", QUAD_MSL_SRC),
+        ("post.metal", POST_MSL_SRC),
+        ("stroke.metal", STROKE_MSL_SRC),
+    ] {
         let mut depth = 0usize;
         for (line_idx, raw_line) in src.lines().enumerate() {
             let line = raw_line.split("//").next().unwrap_or("");
@@ -264,13 +289,22 @@ fn strict_clang_msl_validates_all_shaders_and_specialization_permutations() {
 
     for ldr in [false, true] {
         for has_clip in [false, true] {
-            check_msl_permutation(&dir, "quad", QUAD_MSL_SRC, &[("LDR", ldr), ("HAS_CLIP", has_clip)]);
+            check_msl_permutation(
+                &dir,
+                "quad",
+                QUAD_MSL_SRC,
+                &[("LDR", ldr), ("HAS_CLIP", has_clip)],
+            );
             for stroke_grad in [false, true] {
                 check_msl_permutation(
                     &dir,
                     "stroke",
                     STROKE_MSL_SRC,
-                    &[("LDR", ldr), ("HAS_CLIP", has_clip), ("STROKE_GRAD", stroke_grad)],
+                    &[
+                        ("LDR", ldr),
+                        ("HAS_CLIP", has_clip),
+                        ("STROKE_GRAD", stroke_grad),
+                    ],
                 );
             }
         }
@@ -283,18 +317,46 @@ fn strict_clang_msl_validates_all_shaders_and_specialization_permutations() {
 #[test]
 fn darwin_64bit_metal_struct_abi_layouts_are_exact() {
     // Verified against Apple SDK 64-bit LP64 headers (aarch64-apple-darwin & x86_64-apple-darwin).
-    assert_eq!((size_of::<MTLScissorRect>(), align_of::<MTLScissorRect>()), (32, 8));
     assert_eq!(
-        (offset_of!(MTLScissorRect, x), offset_of!(MTLScissorRect, y), offset_of!(MTLScissorRect, width), offset_of!(MTLScissorRect, height)),
+        (size_of::<MTLScissorRect>(), align_of::<MTLScissorRect>()),
+        (32, 8)
+    );
+    assert_eq!(
+        (
+            offset_of!(MTLScissorRect, x),
+            offset_of!(MTLScissorRect, y),
+            offset_of!(MTLScissorRect, width),
+            offset_of!(MTLScissorRect, height)
+        ),
         (0, 8, 16, 24)
     );
     assert_eq!((size_of::<MTLOrigin>(), align_of::<MTLOrigin>()), (24, 8));
-    assert_eq!((offset_of!(MTLOrigin, x), offset_of!(MTLOrigin, y), offset_of!(MTLOrigin, z)), (0, 8, 16));
+    assert_eq!(
+        (
+            offset_of!(MTLOrigin, x),
+            offset_of!(MTLOrigin, y),
+            offset_of!(MTLOrigin, z)
+        ),
+        (0, 8, 16)
+    );
     assert_eq!((size_of::<MTLSize>(), align_of::<MTLSize>()), (24, 8));
-    assert_eq!((offset_of!(MTLSize, width), offset_of!(MTLSize, height), offset_of!(MTLSize, depth)), (0, 8, 16));
+    assert_eq!(
+        (
+            offset_of!(MTLSize, width),
+            offset_of!(MTLSize, height),
+            offset_of!(MTLSize, depth)
+        ),
+        (0, 8, 16)
+    );
     assert_eq!((size_of::<MTLRegion>(), align_of::<MTLRegion>()), (48, 8));
-    assert_eq!((offset_of!(MTLRegion, origin), offset_of!(MTLRegion, size)), (0, 24));
-    assert_eq!((size_of::<MTLViewport>(), align_of::<MTLViewport>()), (48, 8));
+    assert_eq!(
+        (offset_of!(MTLRegion, origin), offset_of!(MTLRegion, size)),
+        (0, 24)
+    );
+    assert_eq!(
+        (size_of::<MTLViewport>(), align_of::<MTLViewport>()),
+        (48, 8)
+    );
     assert_eq!(
         (
             offset_of!(MTLViewport, origin_x),
@@ -306,13 +368,24 @@ fn darwin_64bit_metal_struct_abi_layouts_are_exact() {
         ),
         (0, 8, 16, 24, 32, 40)
     );
-    assert_eq!((size_of::<MTLClearColor>(), align_of::<MTLClearColor>()), (32, 8));
     assert_eq!(
-        (offset_of!(MTLClearColor, r), offset_of!(MTLClearColor, g), offset_of!(MTLClearColor, b), offset_of!(MTLClearColor, a)),
+        (size_of::<MTLClearColor>(), align_of::<MTLClearColor>()),
+        (32, 8)
+    );
+    assert_eq!(
+        (
+            offset_of!(MTLClearColor, r),
+            offset_of!(MTLClearColor, g),
+            offset_of!(MTLClearColor, b),
+            offset_of!(MTLClearColor, a)
+        ),
         (0, 8, 16, 24)
     );
     assert_eq!((size_of::<CGSize>(), align_of::<CGSize>()), (16, 8));
-    assert_eq!((offset_of!(CGSize, width), offset_of!(CGSize, height)), (0, 8));
+    assert_eq!(
+        (offset_of!(CGSize, width), offset_of!(CGSize, height)),
+        (0, 8)
+    );
 }
 
 #[test]
@@ -326,33 +399,278 @@ fn three_slot_staging_layout_is_disjoint_and_aligned() {
     let mut prev_end = ring_cap;
     for slot in 0..FRAMES_IN_FLIGHT {
         let (start, end) = atlas_staging_range(ring_cap, slot);
-        assert_eq!(start, prev_end, "slot {slot} must be contiguous and non-overlapping");
+        assert_eq!(
+            start, prev_end,
+            "slot {slot} must be contiguous and non-overlapping"
+        );
         assert_eq!(end - start, ATLAS_STAGING_BYTES);
         assert!(end <= total_cap);
         prev_end = end;
     }
     assert_eq!(prev_end, total_cap);
-    assert_eq!(atlas_staging_range(ring_cap, FRAMES_IN_FLIGHT), atlas_staging_range(ring_cap, 0));
+    assert_eq!(
+        atlas_staging_range(ring_cap, FRAMES_IN_FLIGHT),
+        atlas_staging_range(ring_cap, 0)
+    );
     assert_eq!(staging_layout(usize::MAX), None);
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn dynamic_atlas_staging_grows_for_40mib_upload_and_preserves_disjoint_slots() {
+    use morf_hal_core::atlas::{
+        AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect,
+    };
+    use morf_hal_core::atlas_uploads_bytes;
+
+    // 40 MiB single-frame RGBA8 atlas upload (4096 x 2560 x 4 = 41,943,040 bytes).
+    const WIDTH: u32 = 4096;
+    const HEIGHT: u32 = 2560;
+    const UPLOAD_BYTES: usize = (WIDTH as usize) * (HEIGHT as usize) * 4;
+    assert_eq!(UPLOAD_BYTES, 40 << 20);
+    const { assert!(UPLOAD_BYTES > ATLAS_STAGING_BYTES) };
+
+    let atlas_desc = AtlasTextureDesc {
+        id: AtlasTextureId(1),
+        width: WIDTH,
+        height: HEIGHT,
+        format: AtlasFormat::Rgba8Unorm,
+        storage: false,
+    };
+    let mut payload = vec![0u8; UPLOAD_BYTES];
+    payload[0..8].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+    payload[UPLOAD_BYTES - 8..].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe]);
+    let upload = AtlasUploadDesc {
+        texture: AtlasTextureId(1),
+        rect: AtlasUploadRect {
+            x: 0,
+            y: 0,
+            width: WIDTH,
+            height: HEIGHT,
+        },
+        format: AtlasFormat::Rgba8Unorm,
+        bytes: &payload,
+        bytes_per_row: WIDTH * 4,
+    };
+    let needed_atlas = atlas_uploads_bytes(&[upload]);
+    assert_eq!(needed_atlas, UPLOAD_BYTES);
+
+    // 1) Fixed 20 MiB slot rejects the 40 MiB upload with AtlasStagingFull.
+    let mut pool: MetalStagingPool<Vec<u8>> = MetalStagingPool::new();
+    pool.ensure(100_000, 0, 0, 0, 0, usize::MAX, |n| Ok(vec![0u8; n]))
+        .expect("initial 20 MiB staging allocation");
+    assert_eq!(pool.atlas_slot_bytes(), ATLAS_STAGING_BYTES);
+    let (fixed_start, fixed_end) = pool.atlas_staging_slice(1);
+    assert_eq!(fixed_end - fixed_start, ATLAS_STAGING_BYTES);
+    {
+        // SAFETY: `pool.ptr()` maps `pool.staging_capacity() >= fixed_end` writable bytes.
+        let mut state =
+            unsafe { MetalPassState::new(pool.ptr(), pool.ring_capacity(), fixed_start) };
+        assert_eq!(
+            state.stage_atlas_upload(fixed_end, (WIDTH * 4) as usize, &upload, &atlas_desc),
+            Err(FfiError::AtlasStagingFull {
+                required: fixed_start + UPLOAD_BYTES,
+                capacity: fixed_end,
+            })
+        );
+    }
+
+    // 2) Dynamic growth expands each slot to 40 MiB and stages the full 40 MiB upload cleanly.
+    pool.ensure(100_000, needed_atlas, 0, 0, 0, usize::MAX, |n| {
+        Ok(vec![0u8; n])
+    })
+    .expect("40 MiB dynamic staging growth");
+    assert_eq!(pool.atlas_slot_bytes(), UPLOAD_BYTES);
+    assert_eq!(
+        pool.staging_capacity(),
+        pool.ring_capacity() + FRAMES_IN_FLIGHT * UPLOAD_BYTES
+    );
+
+    // 3) All FRAMES_IN_FLIGHT slots remain strictly non-overlapping, contiguous, and 256-byte aligned.
+    let ring_cap = pool.ring_capacity();
+    let slot_bytes = pool.atlas_slot_bytes();
+    let mut prev_end = ring_cap;
+    for slot in 0..FRAMES_IN_FLIGHT {
+        let (start, end) = pool.atlas_staging_slice(slot);
+        assert_eq!(
+            (start, end),
+            atlas_staging_range_for(ring_cap, slot_bytes, slot)
+        );
+        assert_eq!(
+            start % 256,
+            0,
+            "slot {slot} start must stay 256-byte aligned"
+        );
+        assert_eq!(
+            start, prev_end,
+            "slot {slot} must be contiguous and non-overlapping"
+        );
+        assert_eq!(end - start, UPLOAD_BYTES);
+        assert!(end <= pool.staging_capacity());
+        prev_end = end;
+    }
+    assert_eq!(prev_end, pool.staging_capacity());
+    assert_eq!(
+        pool.atlas_staging_slice(FRAMES_IN_FLIGHT),
+        pool.atlas_staging_slice(0)
+    );
+
+    let (grown_start, grown_end) = pool.atlas_staging_slice(1);
+    {
+        // SAFETY: `pool.ptr()` maps `pool.staging_capacity() >= grown_end` writable bytes.
+        let mut state =
+            unsafe { MetalPassState::new(pool.ptr(), pool.ring_capacity(), grown_start) };
+        let (offset, staged) = state
+            .stage_atlas_upload(grown_end, (WIDTH * 4) as usize, &upload, &atlas_desc)
+            .expect("40 MiB upload must succeed after dynamic growth");
+        assert_eq!(offset, grown_start);
+        assert_eq!(staged, UPLOAD_BYTES);
+    }
+    let backing = pool.buffer().expect("backing buffer");
+    assert_eq!(&backing[grown_start..grown_start + 8], &payload[0..8]);
+    assert_eq!(
+        &backing[grown_start + UPLOAD_BYTES - 8..grown_start + UPLOAD_BYTES],
+        &payload[UPLOAD_BYTES - 8..]
+    );
+
+    // 4) Non-aligned requests above 20 MiB round up cleanly in 4 MiB steps and reject overflow.
+    assert_eq!(
+        resolve_atlas_slot_bytes(ATLAS_STAGING_BYTES, UPLOAD_BYTES + 1),
+        Some(UPLOAD_BYTES + ATLAS_STAGING_GROW_STEP)
+    );
+    assert_eq!(resolve_atlas_slot_bytes(0, 1), Some(ATLAS_STAGING_BYTES));
+    assert_eq!(
+        resolve_atlas_slot_bytes(ATLAS_STAGING_BYTES, usize::MAX),
+        None
+    );
+    assert_eq!(
+        staging_layout_with_atlas(1024, ATLAS_STAGING_BYTES, usize::MAX / 2),
+        None
+    );
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn dynamic_atlas_staging_preserves_ring_bytes_retires_old_buffer_and_never_shrinks() {
+    let mut pool: MetalStagingPool<Vec<u8>> = MetalStagingPool::new();
+    let mut alloc_count = 0usize;
+    pool.ensure(8192, 0, 0, 0, 0, usize::MAX, |n| {
+        alloc_count += 1;
+        Ok(vec![0u8; n])
+    })
+    .expect("initial staging");
+    assert_eq!(alloc_count, 1);
+    assert_eq!(pool.atlas_slot_bytes(), ATLAS_STAGING_BYTES);
+
+    // Write a deterministic SSBO/record payload into the active ring region before dynamic growth.
+    let ring_used = 4096usize;
+    let pattern: Vec<u8> = (0..ring_used)
+        .map(|i| ((i.wrapping_mul(131).wrapping_add(17)) & 0xff) as u8)
+        .collect();
+    // SAFETY: `pool.ptr()` maps `pool.ring_capacity() >= ring_used` writable bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(pattern.as_ptr(), pool.ptr(), ring_used);
+    }
+
+    // Grow to 40 MiB while frame 2 is still in flight (`done_frame = 1`), preserving written ring bytes.
+    let want_40mib = 40 << 20;
+    pool.ensure(ring_used, want_40mib, ring_used, 2, 1, usize::MAX, |n| {
+        alloc_count += 1;
+        Ok(vec![0u8; n])
+    })
+    .expect("growth with ring preservation");
+    assert_eq!(alloc_count, 2);
+    assert_eq!(pool.atlas_slot_bytes(), want_40mib);
+    assert_eq!(
+        pool.retired_count(),
+        1,
+        "old staging buffer must stay alive in retirement while frame 2 is in flight"
+    );
+
+    // Every previously written ring byte must survive growth exact byte-for-byte.
+    // SAFETY: `pool.ptr()` maps `pool.ring_capacity() >= ring_used` readable bytes.
+    let preserved = unsafe { core::slice::from_raw_parts(pool.ptr(), ring_used) };
+    assert_eq!(preserved, pattern.as_slice());
+
+    // Retirement drains only once frame 2 completes (`done_frame >= 2`).
+    pool.drain_retired(1);
+    assert_eq!(pool.retired_count(), 1);
+    pool.drain_retired(2);
+    assert_eq!(pool.retired_count(), 0);
+
+    // Subsequent smaller atlas requests never shrink below the 20 MiB floor or high-water mark,
+    // and never trigger redundant reallocations.
+    for small in [0usize, 4096, 1 << 20, ATLAS_STAGING_BYTES, want_40mib] {
+        pool.ensure(ring_used, small, 0, 2, 2, usize::MAX, |_| {
+            alloc_count += 1;
+            unreachable!("smaller atlas request must not reallocate or shrink");
+        })
+        .expect("reuse grown staging");
+        assert_eq!(pool.atlas_slot_bytes(), want_40mib);
+    }
+    assert_eq!(alloc_count, 2);
+
+    // Requests exceeding `max_buffer_len` fail cleanly with AtlasStagingFull without mutating state.
+    let err = pool.ensure(ring_used, 64 << 20, ring_used, 3, 2, 160 << 20, |_| {
+        alloc_count += 1;
+        unreachable!("ceiling failure must happen before allocator invocation");
+    });
+    assert_eq!(
+        err,
+        Err(FfiError::AtlasStagingFull {
+            required: 64 << 20,
+            capacity: want_40mib,
+        })
+    );
+    assert_eq!(pool.atlas_slot_bytes(), want_40mib);
+    assert_eq!(alloc_count, 2);
+    // SAFETY: existing ring bytes remain intact after failed growth attempt.
+    assert_eq!(
+        unsafe { core::slice::from_raw_parts(pool.ptr(), ring_used) },
+        pattern.as_slice()
+    );
+
+    // Undersized allocator responses fail cleanly before copying or mutating pool state.
+    let short_err = pool.ensure(ring_used, 64 << 20, ring_used, 3, 2, usize::MAX, |_| {
+        Ok(vec![0u8; 16])
+    });
+    assert_eq!(
+        short_err,
+        Err(FfiError::Backend(
+            "Metal staging buffer shorter than requested capacity"
+        ))
+    );
+    assert_eq!(pool.atlas_slot_bytes(), want_40mib);
+    // SAFETY: existing ring bytes remain intact after undersized allocation failure.
+    assert_eq!(
+        unsafe { core::slice::from_raw_parts(pool.ptr(), ring_used) },
+        pattern.as_slice()
+    );
 }
 
 #[test]
 fn l_shape_damage_clamping_and_present_uv_scale() {
     // L-shaped resize damage (right strip + bottom strip) on 1200x800 viewport.
     let tiles = [
-        [1000, 0, 250, 800],   // clamped to [1000, 0, 200, 800]
-        [0, 650, 1000, 200],   // clamped to [0, 650, 1000, 150]
-        [1200, 0, 50, 50],     // wholly outside -> dropped
-        [10, 10, 0, 40],       // zero width -> dropped
+        [1000, 0, 250, 800], // clamped to [1000, 0, 200, 800]
+        [0, 650, 1000, 200], // clamped to [0, 650, 1000, 150]
+        [1200, 0, 50, 50],   // wholly outside -> dropped
+        [10, 10, 0, 40],     // zero width -> dropped
     ];
     let mut out = [[0u32; 4]; 16];
     let n = clamp_damage_tiles(&tiles, [1200, 800], &mut out);
     assert_eq!(n, 2);
     assert_eq!(out[0], [1000, 0, 200, 800]);
     assert_eq!(out[1], [0, 650, 1000, 150]);
-    let strip_px: u64 = out[..n].iter().map(|r| u64::from(r[2]) * u64::from(r[3])).sum();
+    let strip_px: u64 = out[..n]
+        .iter()
+        .map(|r| u64::from(r[2]) * u64::from(r[3]))
+        .sum();
     let merged_bbox_px: u64 = 1200 * 800;
-    assert!(strip_px < merged_bbox_px / 2, "L-shape strips ({strip_px}) must be far smaller than merged bbox ({merged_bbox_px})");
+    assert!(
+        strip_px < merged_bbox_px / 2,
+        "L-shape strips ({strip_px}) must be far smaller than merged bbox ({merged_bbox_px})"
+    );
 
     // Regression test: non-256-aligned viewport 300x200 on 512x256 pooled target must map output [0..300, 0..200]
     // onto [0..300/512, 0..200/256] of the target texture, never [0..1, 0..1].
@@ -407,11 +725,50 @@ fn executor_validates_pass_and_scissor_bounds() {
     let mut staging = [0u8; 64];
     // SAFETY: `staging` is live and writable for the duration of the test.
     let mut state = unsafe { MetalPassState::new(staging.as_mut_ptr(), staging.len(), 0) };
-    assert_eq!(state.begin_pass(RenderPassDesc { width: 0, height: 10, clear_color: None }), Err(FfiError::InvalidDimensions { width: 0, height: 10 }));
-    state.begin_pass(RenderPassDesc { width: 100, height: 80, clear_color: None }).expect("begin");
-    assert_eq!(state.begin_pass(RenderPassDesc { width: 100, height: 80, clear_color: None }), Err(FfiError::NestedRenderPass));
-    assert!(matches!(state.set_scissor(ScissorRect { x: 90, y: 0, width: 20, height: 10 }), Err(FfiError::ScissorOutOfBounds { .. })));
-    assert!(matches!(state.set_scissor(ScissorRect { x: 0, y: 0, width: 0, height: 10 }), Err(FfiError::ScissorOutOfBounds { .. })));
+    assert_eq!(
+        state.begin_pass(RenderPassDesc {
+            width: 0,
+            height: 10,
+            clear_color: None
+        }),
+        Err(FfiError::InvalidDimensions {
+            width: 0,
+            height: 10
+        })
+    );
+    state
+        .begin_pass(RenderPassDesc {
+            width: 100,
+            height: 80,
+            clear_color: None,
+        })
+        .expect("begin");
+    assert_eq!(
+        state.begin_pass(RenderPassDesc {
+            width: 100,
+            height: 80,
+            clear_color: None
+        }),
+        Err(FfiError::NestedRenderPass)
+    );
+    assert!(matches!(
+        state.set_scissor(ScissorRect {
+            x: 90,
+            y: 0,
+            width: 20,
+            height: 10
+        }),
+        Err(FfiError::ScissorOutOfBounds { .. })
+    ));
+    assert!(matches!(
+        state.set_scissor(ScissorRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 10
+        }),
+        Err(FfiError::ScissorOutOfBounds { .. })
+    ));
     assert_eq!(state.finish(), Err(FfiError::UnclosedRenderPass));
 }
 
@@ -424,8 +781,16 @@ fn frame_spec_defaults_conservatively_and_consumes_override_once() {
     let mut slot: Option<u32> = None;
     let default_bits = consume_frame_spec(&mut slot);
     assert_eq!(default_bits, 6);
-    assert_ne!(default_bits & 2, 0, "default frame_spec must keep HAS_CLIP enabled");
-    assert_ne!(default_bits & 4, 0, "default frame_spec must keep STROKE_GRAD enabled");
+    assert_ne!(
+        default_bits & 2,
+        0,
+        "default frame_spec must keep HAS_CLIP enabled"
+    );
+    assert_ne!(
+        default_bits & 4,
+        0,
+        "default frame_spec must keep STROKE_GRAD enabled"
+    );
     assert_eq!(slot, None);
 
     // Explicit per-frame override is consumed exactly once, then subsequent frames revert to conservative 6.
@@ -457,8 +822,14 @@ fn darwin_hardening_invariants_rtld_present_mode_tmp_paths_and_shared_registry()
     assert_eq!(DARWIN_DLOPEN_FLAGS, DARWIN_RTLD_NOW | DARWIN_RTLD_LOCAL);
     assert_eq!(DARWIN_DLOPEN_FLAGS, 0x2 | 0x4);
     assert_eq!(resolve_present_mode(false, false), MetalPresentMode::Async);
-    assert_eq!(resolve_present_mode(true, false), MetalPresentMode::Transaction);
-    assert_eq!(resolve_present_mode(false, true), MetalPresentMode::Transaction);
+    assert_eq!(
+        resolve_present_mode(true, false),
+        MetalPresentMode::Transaction
+    );
+    assert_eq!(
+        resolve_present_mode(false, true),
+        MetalPresentMode::Transaction
+    );
 
     let p = PathBuf::from("/tmp/morf-metal-parity/cache.mtlarc");
     let t1 = unique_cache_tmp_path(&p);
@@ -520,7 +891,9 @@ fn encoder_cache_suppresses_redundant_state_and_tracks_push_lengths() {
 
 #[test]
 fn stroke_window_validator_rejects_inverted_root_oob_and_scratch_overflow() {
-    use morf_hal_core::ffi::{LayerOrigin, PassPx, RootPx, ValidatedStrokeWindow, validate_stroke_window};
+    use morf_hal_core::ffi::{
+        LayerOrigin, PassPx, RootPx, ValidatedStrokeWindow, validate_stroke_window,
+    };
 
     assert_eq!(
         validate_stroke_window([10, 20, 15, 27], [80, 64], [5, 7]),
@@ -532,15 +905,24 @@ fn stroke_window_validator_rejects_inverted_root_oob_and_scratch_overflow() {
     );
     assert_eq!(
         validate_stroke_window([15, 20, 10, 27], [80, 64], [64, 64]),
-        Err(FfiError::InvalidDimensions { width: 0, height: 7 })
+        Err(FfiError::InvalidDimensions {
+            width: 0,
+            height: 7
+        })
     );
     assert_eq!(
         validate_stroke_window([10, 20, 81, 27], [80, 64], [128, 64]),
-        Err(FfiError::InvalidDimensions { width: 71, height: 7 })
+        Err(FfiError::InvalidDimensions {
+            width: 71,
+            height: 7
+        })
     );
     assert_eq!(
         validate_stroke_window([10, 20, 16, 27], [80, 64], [5, 7]),
-        Err(FfiError::InvalidDimensions { width: 6, height: 7 })
+        Err(FfiError::InvalidDimensions {
+            width: 6,
+            height: 7
+        })
     );
     assert_eq!(
         LayerOrigin::new(12, 8).to_root(PassPx { x: 3, y: 4 }),
@@ -551,8 +933,10 @@ fn stroke_window_validator_rejects_inverted_root_oob_and_scratch_overflow() {
 #[test]
 #[allow(unsafe_code)]
 fn consolidated_metal_executor_validates_uploads_draws_and_shader_bindings() {
-    use morf_hal_core::atlas::{AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect};
     use morf_hal_core::BlendMode;
+    use morf_hal_core::atlas::{
+        AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect,
+    };
     use morf_hal_metal::metal_device_id;
 
     let mut staging = [0u8; 64];
@@ -569,7 +953,10 @@ fn consolidated_metal_executor_validates_uploads_draws_and_shader_bindings() {
     // Upload slice copies bytes into staging and rejects out-of-bounds.
     assert_eq!(state.upload_slice(8, &[1, 2, 3, 4], false), Ok(4));
     assert_eq!(&staging[8..12], &[1, 2, 3, 4]);
-    assert!(matches!(state.upload_slice(60, &[0u8; 8], false), Err(FfiError::UploadOutOfBounds { .. })));
+    assert!(matches!(
+        state.upload_slice(60, &[0u8; 8], false),
+        Err(FfiError::UploadOutOfBounds { .. })
+    ));
 
     // Commands outside a render pass fail with exact FfiError variants.
     assert_eq!(
@@ -584,7 +971,11 @@ fn consolidated_metal_executor_validates_uploads_draws_and_shader_bindings() {
 
     // Inside a pass, atlas upload rejects; unknown shaders/blends reject via shared resolver.
     state
-        .begin_pass(RenderPassDesc { width: 64, height: 64, clear_color: None })
+        .begin_pass(RenderPassDesc {
+            width: 64,
+            height: 64,
+            clear_color: None,
+        })
         .expect("begin pass");
     assert_eq!(
         state
@@ -592,7 +983,12 @@ fn consolidated_metal_executor_validates_uploads_draws_and_shader_bindings() {
                 &atlases,
                 &AtlasUploadDesc {
                     texture: AtlasTextureId(1),
-                    rect: AtlasUploadRect { x: 0, y: 0, width: 1, height: 1 },
+                    rect: AtlasUploadRect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1
+                    },
                     format: AtlasFormat::Rgba8Unorm,
                     bytes: &[0u8; 4],
                     bytes_per_row: 4,
@@ -608,15 +1004,23 @@ fn consolidated_metal_executor_validates_uploads_draws_and_shader_bindings() {
     let pipelines: &[u32] = &[];
     let blend_pipes: &[(Option<u32>, BlendMode, u32, Option<u32>)] = &[];
     assert_eq!(
-        resolve_shader_binding(pipelines, blend_pipes, Some(9), BlendMode::SrcOver, |&(s, b, p1, p2)| {
-            (s == Some(9) && b == BlendMode::SrcOver).then_some((p1, p2))
-        }),
+        resolve_shader_binding(
+            pipelines,
+            blend_pipes,
+            Some(9),
+            BlendMode::SrcOver,
+            |&(s, b, p1, p2)| { (s == Some(9) && b == BlendMode::SrcOver).then_some((p1, p2)) }
+        ),
         Err(FfiError::Backend("shader slot outside the frame's shaders"))
     );
     assert_eq!(
-        resolve_shader_binding(pipelines, blend_pipes, None, BlendMode::Multiply, |&(s, b, p1, p2)| {
-            (s.is_none() && b == BlendMode::Multiply).then_some((p1, p2))
-        }),
+        resolve_shader_binding(
+            pipelines,
+            blend_pipes,
+            None,
+            BlendMode::Multiply,
+            |&(s, b, p1, p2)| { (s.is_none() && b == BlendMode::Multiply).then_some((p1, p2)) }
+        ),
         Err(FfiError::Backend("shader/blend pipeline missing"))
     );
     assert_eq!(state.exit_pass(), Ok(()));

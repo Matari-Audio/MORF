@@ -53,6 +53,8 @@ pub const fn builtin_dxbc(shader: BuiltinShader) -> &'static [u8] {
 
 pub mod abi;
 pub mod cache;
+#[cfg(any(all(target_os = "windows", feature = "d3d11-ffi"), test))]
+mod compile_diag;
 #[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
 mod compute;
 #[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
