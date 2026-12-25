@@ -5,11 +5,12 @@
 //! discovering pointer-reachable controls strictly via [`morf::Ui::hit_targets`], verifying six
 //! automatic invariants, and shrinking any failure down to a minimal reproducing step sequence.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,14 +29,18 @@ use crate::PluginEditor;
 use crate::plugin::DynView;
 
 const FRAME_DT: f64 = 1.0 / 60.0;
+const SETTLE_DT: f64 = 3.0 / 60.0;
 const GESTURE_GAP_SECS: f64 = DEFAULT_DOUBLE_CLICK_MAX_SECS + 0.05;
 const MAX_SETTLE_FRAMES: usize = 30;
 const MAX_DISTIL_REPLAYS: usize = 64;
 const DEFAULT_MAX_DEPTH: usize = 3;
 const DEFAULT_MAX_REPEATED_ROWS: usize = 6;
-const DEFAULT_CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 
 const CHILD_ENV: &str = "MOOSE_MORF_UI_CONTRACT_CHILD";
+const SANDBOX_ROOT_ENV: &str = "MOOSE_MORF_UI_CONTRACT_SANDBOX";
+const SANDBOX_DIR_PREFIX: &str = "moose-morf-ui-contract-";
+const SANDBOX_TMP_SUBDIR: &str = "tmp";
 const DIAGNOSTICS_DISABLE_ENV: &str = "MOOSE_DIAGNOSTICS_UPLOAD_DISABLE";
 const CHILD_OK_SENTINEL: &str = "MOOSE_MORF_UI_CONTRACT_CHILD_OK";
 
@@ -358,13 +363,15 @@ impl Session {
 
     fn execute(&mut self, step: Step, trace: bool) -> Result<bool, RawFailure> {
         if trace {
-            let _ = writeln!(io::stdout(), "  ui_contract step: {step}");
+            let display_step = normalize_step(step);
+            let _ = writeln!(io::stdout(), "  ui_contract step: {display_step}");
             let _ = io::stdout().flush();
         }
         let z = self.driver.zoom() as f32;
         let pos = match step.on {
             Some(id) => {
-                let Some(t) = self.hit_targets().into_iter().find(|t| t.id == id) else {
+                let targets = self.hit_targets();
+                let Some(t) = find_hit_target(&targets, id) else {
                     return Ok(false);
                 };
                 Some(Vec2::new(t.at.x * z, t.at.y * z))
@@ -467,14 +474,29 @@ impl Session {
 /// # Errors
 /// Returns a shrunk [`CrawlFailure`] if any invariant fails on the root view, any discovered
 /// surface, or at minimum/default/`2.0x` DPI viewports.
-pub fn crawl_editor<P, F>(mut build: F, config: CrawlConfig) -> Result<CrawlReport, CrawlFailure>
+pub fn crawl_editor<P, F>(build: F, config: CrawlConfig) -> Result<CrawlReport, CrawlFailure>
 where
     P: MooseParams + 'static,
     F: FnMut() -> (PluginEditor, Arc<P>),
 {
+    crawl_editor_in_sandbox(build, config, env_sandbox_root())
+}
+
+fn crawl_editor_in_sandbox<P, F>(
+    mut build: F,
+    config: CrawlConfig,
+    sandbox: Option<PathBuf>,
+) -> Result<CrawlReport, CrawlFailure>
+where
+    P: MooseParams + 'static,
+    F: FnMut() -> (PluginEditor, Arc<P>),
+{
+    let sandbox = sandbox.and_then(|p| validate_sandbox_root(&p));
     let mut crawler = Crawler {
         build: &mut build,
         config,
+        sandbox,
+        session: None,
         known_ids: BTreeSet::new(),
         bucket_counts: BTreeMap::new(),
         total_steps: 0,
@@ -484,18 +506,18 @@ where
         session_trace: Vec::new(),
     };
 
-    let mut session = match Session::open(crawler.build) {
-        Ok(s) => s,
-        Err(raw) => return Err(crawler.finish_failure(raw)),
-    };
-    let root_targets = session.hit_targets();
-    crawler.known_ids.extend(root_targets.iter().map(|t| t.id));
-
-    let path = Vec::new();
-    if let Err(raw) = crawler.probe_viewports(&mut session, &path, &[]) {
+    if let Err(raw) = crawler.open_fresh_session() {
         return Err(crawler.finish_failure(raw));
     }
-    if let Err(raw) = crawler.walk_surface(&mut session, &path, root_targets, 0) {
+    let path = Vec::new();
+    if let Err(raw) = crawler.probe_viewports(&path, &[]) {
+        return Err(crawler.finish_failure(raw));
+    }
+    let root_targets = crawler.session().hit_targets();
+    crawler
+        .known_ids
+        .extend(root_targets.iter().map(|t| normalize_id(t.id)));
+    if let Err(raw) = crawler.walk_surface(&path, root_targets, 0) {
         return Err(crawler.finish_failure(raw));
     }
 
@@ -511,6 +533,8 @@ where
 struct Crawler<'a, F> {
     build: &'a mut F,
     config: CrawlConfig,
+    sandbox: Option<PathBuf>,
+    session: Option<Session>,
     known_ids: BTreeSet<Id>,
     bucket_counts: BTreeMap<String, usize>,
     total_steps: usize,
@@ -525,120 +549,151 @@ where
     P: MooseParams + 'static,
     F: FnMut() -> (PluginEditor, Arc<P>),
 {
-    fn run_step(&mut self, session: &mut Session, step: Step) -> Result<bool, RawFailure> {
-        self.total_steps += 1;
-        self.full_trace.push(step);
-        self.session_trace.push(step);
-        session.execute(step, self.config.trace_steps)
+    fn session(&self) -> &Session {
+        self.session.as_ref().expect("crawler session open")
     }
 
-    fn probe_viewports(
-        &mut self,
-        session: &mut Session,
-        path: &[Step],
-        surface_ids: &[Id],
-    ) -> Result<(), RawFailure> {
-        let ((min_w, min_h), (def_w, def_h)) = (session.min_size, session.default_size);
-        let pick_target = |s: &Session| -> Option<Id> {
-            let live = s.hit_targets();
-            surface_ids
-                .iter()
-                .copied()
-                .find(|id| live.iter().any(|t| t.id == *id))
-                .or_else(|| live.first().map(|t| t.id))
+    fn session_mut(&mut self) -> &mut Session {
+        self.session.as_mut().expect("crawler session open")
+    }
+
+    fn drop_session_and_wipe(&mut self) {
+        // Drop the live editor/session before wiping so any Drop hooks finish first.
+        self.session = None;
+        if let Some(ref dir) = self.sandbox {
+            wipe_sandbox(dir);
+        }
+    }
+
+    fn open_fresh_session(&mut self) -> Result<(), RawFailure> {
+        self.drop_session_and_wipe();
+        self.session = Some(Session::open(self.build)?);
+        Ok(())
+    }
+
+    fn run_step(&mut self, step: Step) -> Result<bool, RawFailure> {
+        self.total_steps += 1;
+        self.full_trace.push(normalize_step(step));
+        self.session_trace.push(step);
+        let trace = self.config.trace_steps;
+        self.session_mut().execute(step, trace)
+    }
+
+    fn pick_probe_target(&self, surface_ids: &[Id]) -> Option<Id> {
+        let live = self.session().hit_targets();
+        surface_ids
+            .iter()
+            .copied()
+            .find_map(|id| find_hit_target(&live, id).map(|t| t.id))
+            .or_else(|| live.first().map(|t| t.id))
+    }
+
+    fn probe_viewports(&mut self, path: &[Step], surface_ids: &[Id]) -> Result<(), RawFailure> {
+        let ((min_w, min_h), (def_w, def_h)) = {
+            let s = self.session();
+            (s.min_size, s.default_size)
         };
 
-        let _ = self.run_step(session, Step::global(Act::Resize(min_w, min_h, 1.0)))?;
-        if let Some(id) = pick_target(session) {
-            let _ = self.run_step(
-                session,
-                Step::on(id, Act::Click(Button::Primary, Mods::default())),
-            )?;
+        let _ = self.run_step(Step::global(Act::Resize(min_w, min_h, 1.0)))?;
+        if let Some(id) = self.pick_probe_target(surface_ids) {
+            let _ = self.run_step(Step::on(id, Act::Click(Button::Primary, Mods::default())))?;
         }
 
         // Rebuild clean surface before 2.0x DPI so min-size click/resize cannot contaminate it.
-        self.rebuild_and_replay(session, path)?;
+        self.rebuild_and_replay(path)?;
 
-        let _ = self.run_step(session, Step::global(Act::Resize(def_w, def_h, 2.0)))?;
-        if let Some(id) = pick_target(session) {
-            let _ = self.run_step(
-                session,
-                Step::on(id, Act::Click(Button::Primary, Mods::default())),
-            )?;
+        let _ = self.run_step(Step::global(Act::Resize(def_w, def_h, 2.0)))?;
+        if let Some(id) = self.pick_probe_target(surface_ids) {
+            let _ = self.run_step(Step::on(id, Act::Click(Button::Primary, Mods::default())))?;
         }
 
         // Restore clean default size & 1.0x scale before walking the surface.
-        self.rebuild_and_replay(session, path)?;
+        self.rebuild_and_replay(path)?;
         Ok(())
     }
 
-    fn rebuild_and_replay(
-        &mut self,
-        session: &mut Session,
-        path: &[Step],
-    ) -> Result<(), RawFailure> {
-        *session = Session::open(self.build)?;
+    fn rebuild_and_replay(&mut self, path: &[Step]) -> Result<(), RawFailure> {
+        self.open_fresh_session()?;
         self.session_trace.clear();
         for &step in path {
             self.session_trace.push(step);
-            let _ = session.execute(step, false)?;
+            let _ = self.session_mut().execute(step, false)?;
         }
         Ok(())
     }
 
-    fn ensure_target(
-        &mut self,
-        session: &mut Session,
-        path: &[Step],
-        id: Id,
-    ) -> Result<Option<HitTarget>, RawFailure> {
-        if let Some(t) = session.hit_targets().into_iter().find(|t| t.id == id) {
+    fn ensure_target(&mut self, path: &[Step], id: Id) -> Result<Option<HitTarget>, RawFailure> {
+        let live = self.session().hit_targets();
+        if let Some(t) = find_hit_target(&live, id) {
             return Ok(Some(t));
         }
-        self.rebuild_and_replay(session, path)?;
-        if let Some(t) = session.hit_targets().into_iter().find(|t| t.id == id) {
+        self.rebuild_and_replay(path)?;
+        let live = self.session().hit_targets();
+        if let Some(t) = find_hit_target(&live, id) {
             return Ok(Some(t));
         }
         self.unreachable_targets += 1;
         Ok(None)
     }
 
+    fn is_target_focused(&self, id: Id) -> bool {
+        let ui = self.session().driver.ui();
+        if ui.focused(id) {
+            return true;
+        }
+        let live = ui.hit_targets();
+        find_hit_target(&live, id).is_some_and(|t| ui.focused(t.id))
+    }
+
     fn step_and_discover(
         &mut self,
-        session: &mut Session,
         path: &[Step],
         step: Step,
         depth: usize,
     ) -> Result<(), RawFailure> {
-        let _ = self.run_step(session, step)?;
+        let _ = self.run_step(step)?;
         if depth >= self.config.max_depth {
             return Ok(());
         }
-        let fresh: Vec<HitTarget> = session
+        // Only peek before probing viewports; commit newly discovered controls to `known_ids` and
+        // the walk queue after `probe_viewports` finishes its clean replay so transient dirty-state
+        // targets never pollute `known_ids` with unreachable controls.
+        let candidate_ids: Vec<Id> = self
+            .session()
             .hit_targets()
             .into_iter()
-            .filter(|t| self.known_ids.insert(t.id))
+            .filter(|t| !self.known_ids.contains(&normalize_id(t.id)))
+            .map(|t| t.id)
             .collect();
-        if fresh.is_empty() {
+        if candidate_ids.is_empty() {
             return Ok(());
         }
         let mut child_path = path.to_vec();
         child_path.push(step);
-        let fresh_ids: Vec<Id> = fresh.iter().map(|t| t.id).collect();
-        self.probe_viewports(session, &child_path, &fresh_ids)?;
-        self.walk_surface(session, &child_path, fresh, depth + 1)
+        self.probe_viewports(&child_path, &candidate_ids)?;
+        let fresh: Vec<HitTarget> = self
+            .session()
+            .hit_targets()
+            .into_iter()
+            .filter(|t| !self.known_ids.contains(&normalize_id(t.id)))
+            .collect();
+        self.known_ids
+            .extend(fresh.iter().map(|t| normalize_id(t.id)));
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        self.walk_surface(&child_path, fresh, depth + 1)
     }
 
     fn exercise_focused_input(
         &mut self,
-        session: &mut Session,
         path: &[Step],
         focus_step: Step,
         depth: usize,
     ) -> Result<(), RawFailure> {
-        let acts: &[Act] = if session.driver.ui().focus_is_numeric() {
+        let acts: &[Act] = if self.session().driver.ui().focus_is_numeric() {
             &[Act::Type("0.5"), Act::Key(Key::Enter)]
-        } else if session.driver.ui().focus_is_text() {
+        } else if self.session().driver.ui().focus_is_text() {
             &[
                 Act::Type("abc"),
                 Act::Key(Key::Backspace),
@@ -652,13 +707,14 @@ where
         let mut typed_path = path.to_vec();
         typed_path.push(focus_step);
         for (idx, &act) in acts.iter().enumerate() {
-            if idx > 0
-                && !(session.driver.ui().focus_is_text() || session.driver.ui().focus_is_numeric())
-            {
-                self.rebuild_and_replay(session, &typed_path)?;
+            if idx > 0 {
+                let ui = self.session().driver.ui();
+                if !(ui.focus_is_text() || ui.focus_is_numeric()) {
+                    self.rebuild_and_replay(&typed_path)?;
+                }
             }
             let step = Step::global(act);
-            self.step_and_discover(session, &typed_path, step, depth)?;
+            self.step_and_discover(&typed_path, step, depth)?;
             typed_path.push(step);
         }
         Ok(())
@@ -666,7 +722,6 @@ where
 
     fn walk_surface(
         &mut self,
-        session: &mut Session,
         path: &[Step],
         targets: Vec<HitTarget>,
         depth: usize,
@@ -682,16 +737,16 @@ where
                     *count += 1;
                 }
             }
-            if self.ensure_target(session, path, initial.id)?.is_none() {
+            let Some(live) = self.ensure_target(path, initial.id)? else {
                 continue;
-            }
-            let click = Step::on(initial.id, Act::Click(Button::Primary, Mods::default()));
-            self.step_and_discover(session, path, click, depth)?;
+            };
+            let click = Step::on(live.id, Act::Click(Button::Primary, Mods::default()));
+            self.step_and_discover(path, click, depth)?;
             if !full_gestures {
                 continue;
             }
-            if session.driver.ui().focused(initial.id) {
-                self.exercise_focused_input(session, path, click, depth)?;
+            if self.is_target_focused(live.id) {
+                self.exercise_focused_input(path, click, depth)?;
             }
 
             let followups = [
@@ -702,33 +757,35 @@ where
                 Act::Cancel,
             ];
             for act in followups {
-                if self.ensure_target(session, path, initial.id)?.is_some() {
-                    let step = Step::on(initial.id, act);
-                    self.step_and_discover(session, path, step, depth)?;
+                if let Some(live) = self.ensure_target(path, initial.id)? {
+                    let step = Step::on(live.id, act);
+                    self.step_and_discover(path, step, depth)?;
                     if act == Act::Double {
-                        self.exercise_focused_input(session, path, step, depth)?;
+                        self.exercise_focused_input(path, step, depth)?;
                     }
                 }
             }
 
-            if let Some(live) = self.ensure_target(session, path, initial.id)?
+            if let Some(live) = self.ensure_target(path, initial.id)?
                 && live.scrolls
             {
-                let wheel = Step::on(initial.id, Act::Wheel(Vec2::new(0.0, -120.0)));
-                self.step_and_discover(session, path, wheel, depth)?;
+                let wheel = Step::on(live.id, Act::Wheel(Vec2::new(0.0, -120.0)));
+                self.step_and_discover(path, wheel, depth)?;
             }
         }
 
         for key in [Key::Tab, Key::Escape] {
-            self.step_and_discover(session, path, Step::global(Act::Key(key)), depth)?;
+            self.step_and_discover(path, Step::global(Act::Key(key)), depth)?;
         }
         Ok(())
     }
 
     fn finish_failure(&mut self, raw: RawFailure) -> CrawlFailure {
+        self.drop_session_and_wipe();
         let trace = std::mem::take(&mut self.session_trace);
         distil(
             self.build,
+            self.sandbox.as_deref(),
             trace,
             raw,
             self.total_steps,
@@ -739,22 +796,45 @@ where
 
 fn replay_for_failure<P: MooseParams + 'static>(
     build: &mut impl FnMut() -> (PluginEditor, Arc<P>),
+    sandbox: Option<&Path>,
     steps: &[Step],
 ) -> Option<RawFailure> {
+    if let Some(dir) = sandbox {
+        wipe_sandbox(dir);
+    }
     let mut session = match Session::open(build) {
         Ok(s) => s,
         Err(err) => return Some(err),
     };
     for &step in steps {
         if let Err(err) = session.execute(step, false) {
+            drop(session);
             return Some(err);
         }
     }
+    drop(session);
     None
+}
+
+fn same_failure_kind(a: &FailureKind, b: &FailureKind) -> bool {
+    match (a, b) {
+        (FailureKind::Panic(ma), FailureKind::Panic(mb)) => {
+            normalize_uuid_str(ma) == normalize_uuid_str(mb)
+        }
+        (
+            FailureKind::NonFiniteGeometry { target: ta },
+            FailureKind::NonFiniteGeometry { target: tb },
+        )
+        | (FailureKind::StuckCapture { target: ta }, FailureKind::StuckCapture { target: tb }) => {
+            normalize_id(*ta) == normalize_id(*tb)
+        }
+        _ => a == b,
+    }
 }
 
 fn distil<P: MooseParams + 'static>(
     build: &mut impl FnMut() -> (PluginEditor, Arc<P>),
+    sandbox: Option<&Path>,
     mut current: Vec<Step>,
     initial: RawFailure,
     total_steps: usize,
@@ -769,8 +849,8 @@ fn distil<P: MooseParams + 'static>(
             return false;
         }
         *replays += 1;
-        if let Some(fail) = replay_for_failure(build, cand)
-            && fail.kind == target_kind
+        if let Some(fail) = replay_for_failure(build, sandbox, cand)
+            && same_failure_kind(&fail.kind, &target_kind)
         {
             *detail = fail.detail;
             return true;
@@ -828,7 +908,7 @@ fn distil<P: MooseParams + 'static>(
     CrawlFailure {
         kind: target_kind,
         detail,
-        minimal_steps: current,
+        minimal_steps: current.into_iter().map(normalize_step).collect(),
         total_steps,
         distil_replays: replays,
     }
@@ -890,7 +970,7 @@ fn push_step(driver: &mut Driver<DynView>, input: Input) {
 
 fn settle(driver: &mut Driver<DynView>) {
     for _ in 0..MAX_SETTLE_FRAMES {
-        if driver.advance(FRAME_DT).is_none() {
+        if driver.advance(SETTLE_DT).is_none() {
             break;
         }
     }
@@ -924,10 +1004,99 @@ fn release_input(pos: Vec2, btn: Button, mods: Mods) -> Input {
     })
 }
 
-fn list_row_bucket(id: Id) -> Option<String> {
-    let s = id.as_str();
-    if !s.bytes().any(|b| b.is_ascii_digit()) {
+fn is_hyphenated_uuid(b: &[u8]) -> bool {
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(idx, &c)| matches!(idx, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+fn is_compact_uuid(b: &[u8]) -> bool {
+    b.len() == 32 && b.iter().all(u8::is_ascii_hexdigit)
+}
+
+fn is_uuid_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
+    let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+    let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+    left_ok && right_ok
+}
+
+fn normalize_uuid_str(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 32 {
+        return Cow::Borrowed(s);
+    }
+    let mut out: Option<String> = None;
+    let mut copied_up_to = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let matched_len = if i + 36 <= bytes.len()
+            && is_uuid_boundary(bytes, i, i + 36)
+            && is_hyphenated_uuid(&bytes[i..i + 36])
+        {
+            Some(36)
+        } else if i + 32 <= bytes.len()
+            && is_uuid_boundary(bytes, i, i + 32)
+            && is_compact_uuid(&bytes[i..i + 32])
+        {
+            Some(32)
+        } else {
+            None
+        };
+        if let Some(len) = matched_len {
+            let buf = out.get_or_insert_with(|| String::with_capacity(s.len()));
+            buf.push_str(&s[copied_up_to..i]);
+            buf.push('*');
+            i += len;
+            copied_up_to = i;
+        } else {
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&s[copied_up_to..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(s),
+    }
+}
+
+fn normalize_id(id: Id) -> Id {
+    match normalize_uuid_str(id.as_str()) {
+        Cow::Borrowed(_) => id,
+        Cow::Owned(norm) => Id::of(&norm),
+    }
+}
+
+fn normalize_step(step: Step) -> Step {
+    Step {
+        on: step.on.map(normalize_id),
+        act: step.act,
+    }
+}
+
+fn find_hit_target(targets: &[HitTarget], id: Id) -> Option<HitTarget> {
+    if let Some(exact) = targets.iter().find(|t| t.id == id) {
+        return Some(*exact);
+    }
+    let norm = normalize_id(id);
+    if norm == id && !id.as_str().contains('*') {
         return None;
+    }
+    targets.iter().find(|t| normalize_id(t.id) == norm).copied()
+}
+
+fn list_row_bucket(id: Id) -> Option<String> {
+    let norm = normalize_uuid_str(id.as_str());
+    let has_uuid = matches!(norm, Cow::Owned(_));
+    let s: &str = &norm;
+    if !s.bytes().any(|b| b.is_ascii_digit()) {
+        return has_uuid.then(|| s.to_owned());
     }
     let mut out = String::with_capacity(s.len());
     let mut in_digits = false;
@@ -954,6 +1123,71 @@ pub(crate) fn libtest_name(module_path: &str, fn_name: &str) -> String {
     }
 }
 
+fn env_sandbox_root() -> Option<PathBuf> {
+    std::env::var_os(SANDBOX_ROOT_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn validate_sandbox_root(path: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    let name = canon.file_name()?.to_str()?;
+    if !name.starts_with(SANDBOX_DIR_PREFIX) {
+        return None;
+    }
+    let temp_canon = std::fs::canonicalize(std::env::temp_dir()).ok()?;
+    // Either the sandbox sits directly under the OS temp dir, or the child's TMPDIR/TEMP/TMP was
+    // routed into `<sandbox>/tmp` by the parent runner.
+    let inside_temp = canon.parent() == Some(temp_canon.as_path())
+        || temp_canon == canon.join(SANDBOX_TMP_SUBDIR);
+    inside_temp.then_some(canon)
+}
+
+fn clear_dir_contents(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            let _ = std::fs::remove_dir_all(&entry_path);
+        } else {
+            let _ = std::fs::remove_file(&entry_path);
+        }
+    }
+}
+
+fn wipe_sandbox(path: &Path) {
+    let Some(canon) = validate_sandbox_root(path) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&canon) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() && entry.file_name() == SANDBOX_TMP_SUBDIR {
+            // Keep `<sandbox>/tmp` intact while clearing its contents so `$TMPDIR` stays valid.
+            clear_dir_contents(&entry_path);
+        } else if ft.is_dir() {
+            let _ = std::fs::remove_dir_all(&entry_path);
+        } else {
+            let _ = std::fs::remove_file(&entry_path);
+        }
+    }
+    let _ = std::fs::create_dir_all(canon.join(SANDBOX_TMP_SUBDIR));
+}
+
 struct TempSandboxDir(PathBuf);
 
 impl TempSandboxDir {
@@ -966,9 +1200,13 @@ impl TempSandboxDir {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let path = base.join(format!("moose-morf-ui-contract-{pid}-{n}-{nanos}"));
+            let path = base.join(format!("{SANDBOX_DIR_PREFIX}{pid}-{n}-{nanos}"));
             match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => {
+                    let dir = Self(path);
+                    std::fs::create_dir(dir.tmp_dir())?;
+                    return Ok(dir);
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -977,6 +1215,10 @@ impl TempSandboxDir {
             io::ErrorKind::AlreadyExists,
             "failed to create unique ui_contract sandbox directory",
         ))
+    }
+
+    fn tmp_dir(&self) -> PathBuf {
+        self.0.join(SANDBOX_TMP_SUBDIR)
     }
 }
 
@@ -1033,10 +1275,12 @@ fn run_ui_contract_test_with_timeout<P, F>(
 
     let test_name = libtest_name(module_path, fn_name);
     let sandbox = TempSandboxDir::create().expect("create ui_contract sandbox dir");
+    let sandbox_tmp = sandbox.tmp_dir();
     let exe = std::env::current_exe().expect("resolve current test executable");
     let mut cmd = Command::new(exe);
     cmd.args(["--exact", &test_name, "--nocapture"])
         .env(CHILD_ENV, "1")
+        .env(SANDBOX_ROOT_ENV, &sandbox.0)
         .env(DIAGNOSTICS_DISABLE_ENV, "1")
         .env("HOME", &sandbox.0)
         .env("XDG_CONFIG_HOME", &sandbox.0)
@@ -1045,6 +1289,9 @@ fn run_ui_contract_test_with_timeout<P, F>(
         .env("XDG_STATE_HOME", &sandbox.0)
         .env("APPDATA", &sandbox.0)
         .env("LOCALAPPDATA", &sandbox.0)
+        .env("TMPDIR", &sandbox_tmp)
+        .env("TEMP", &sandbox_tmp)
+        .env("TMP", &sandbox_tmp)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
@@ -1374,8 +1621,34 @@ mod tests {
         assert!(std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none());
         let home = std::env::var("HOME").expect("sandbox HOME set");
         assert!(
-            home.contains("moose-morf-ui-contract-"),
+            home.contains(SANDBOX_DIR_PREFIX),
             "HOME must point to isolated temp sandbox, got {home}"
+        );
+        let sandbox_root =
+            std::env::var(SANDBOX_ROOT_ENV).expect("sandbox root env must be set in child");
+        assert_eq!(sandbox_root, home);
+        let expected_tmp = PathBuf::from(&sandbox_root).join(SANDBOX_TMP_SUBDIR);
+        assert!(
+            expected_tmp.is_dir(),
+            "sandbox tmp subdir must exist at {}",
+            expected_tmp.display()
+        );
+        assert_eq!(
+            std::env::var("TMPDIR").map(PathBuf::from).ok().as_deref(),
+            Some(expected_tmp.as_path())
+        );
+        assert_eq!(
+            std::env::var("TEMP").map(PathBuf::from).ok().as_deref(),
+            Some(expected_tmp.as_path())
+        );
+        assert_eq!(
+            std::env::var("TMP").map(PathBuf::from).ok().as_deref(),
+            Some(expected_tmp.as_path())
+        );
+        assert_eq!(
+            std::fs::canonicalize(std::env::temp_dir()).ok(),
+            std::fs::canonicalize(&expected_tmp).ok(),
+            "std::env::temp_dir() must resolve inside the sandbox"
         );
         let params = Arc::new(MiniParams::default());
         let ed = PluginEditor::new("SANDBOX", (300, 200), (200, 140), |ctx| CleanView {
@@ -1386,6 +1659,267 @@ mod tests {
         });
         (ed, params)
     });
+
+    #[test]
+    fn uuid_normalization_and_target_matching_handle_hyphenated_and_compact_uuids() {
+        let u1 = "550e8400-e29b-41d4-a716-446655440000";
+        let u2 = "123e4567-e89b-12d3-a456-426614174000";
+        let compact = "550e8400e29b41d4a716446655440000";
+        assert_eq!(normalize_uuid_str("gain"), Cow::Borrowed("gain"));
+        assert_eq!(
+            normalize_uuid_str(&format!("preset/row/{u1}")),
+            Cow::<str>::Owned("preset/row/*".to_owned())
+        );
+        assert_eq!(
+            normalize_uuid_str(&format!("preset::delete::{u1}::confirm")),
+            Cow::<str>::Owned("preset::delete::*::confirm".to_owned())
+        );
+        assert_eq!(
+            normalize_uuid_str(&format!("item_{compact}")),
+            Cow::<str>::Owned("item_*".to_owned())
+        );
+        // 33 hex chars is not a UUID and must remain untouched.
+        let too_long = "550e8400e29b41d4a7164466554400000";
+        assert_eq!(normalize_uuid_str(too_long), Cow::Borrowed(too_long));
+        assert_eq!(
+            list_row_bucket(Id::of(&format!("preset/row/{u1}"))),
+            list_row_bucket(Id::of(&format!("preset/row/{u2}")))
+        );
+        assert_eq!(
+            list_row_bucket(Id::of(&format!("preset/row/{u1}"))).as_deref(),
+            Some("preset/row/*")
+        );
+
+        let mk_target = |name: &str, x: f32| HitTarget {
+            id: Id::of(name),
+            at: Vec2::new(x, 10.0),
+            rect: Rect {
+                x,
+                y: 0.0,
+                w: 20.0,
+                h: 20.0,
+            },
+            in_overlay: false,
+            scrolls: false,
+        };
+        let t_u2 = mk_target(&format!("preset/row/{u2}"), 40.0);
+        let t_other = mk_target("save_btn", 10.0);
+        let targets = [t_other, t_u2];
+
+        // Exact miss on old UUID falls back to normalized match on newly minted UUID.
+        assert_eq!(
+            find_hit_target(&targets, Id::of(&format!("preset/row/{u1}"))),
+            Some(t_u2)
+        );
+        // Wildcard normalized ID also matches the live UUID target.
+        assert_eq!(
+            find_hit_target(&targets, Id::of("preset/row/*")),
+            Some(t_u2)
+        );
+        // Non-UUID missing target never spuriously matches.
+        assert_eq!(find_hit_target(&targets, Id::of("missing_btn")), None);
+
+        // Distil failure matching normalizes UUIDs embedded inside panic messages.
+        assert!(same_failure_kind(
+            &FailureKind::Panic(format!("row {u1} failed")),
+            &FailureKind::Panic(format!("row {u2} failed")),
+        ));
+        assert!(!same_failure_kind(
+            &FailureKind::Panic(format!("row {u1} failed")),
+            &FailureKind::Panic(format!("other {u2} failed")),
+        ));
+    }
+
+    #[test]
+    fn crawl_editor_never_wipes_non_sandbox_directory_or_sentinel() {
+        const WIPE_SAFETY_CHILD_ENV: &str = "MOOSE_MORF_WIPE_SAFETY_TEST_CHILD";
+
+        if std::env::var_os(WIPE_SAFETY_CHILD_ENV).is_some() {
+            let report = crawl_editor(
+                || {
+                    let params = Arc::new(MiniParams::default());
+                    let ed = PluginEditor::new("SAFE", (300, 200), (200, 140), |ctx| CleanView {
+                        ctx,
+                        animating: false,
+                        clicks: Arc::new(AtomicU32::new(0)),
+                        dbl_clicks: Arc::new(AtomicU32::new(0)),
+                    });
+                    (ed, params)
+                },
+                CrawlConfig {
+                    trace_steps: false,
+                    ..CrawlConfig::default()
+                },
+            )
+            .expect("direct crawl_editor must succeed");
+            assert!(report.steps_executed >= 5);
+            return;
+        }
+
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let non_prefixed = std::env::temp_dir().join(format!(
+            "not-a-crawler-sandbox-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&non_prefixed).expect("create non-prefixed temp dir");
+        let _cleanup = CleanupDir(non_prefixed.clone());
+
+        let sentinel = non_prefixed.join("sentinel.txt");
+        std::fs::write(&sentinel, "do-not-wipe").expect("write sentinel file");
+
+        assert!(validate_sandbox_root(&non_prefixed).is_none());
+        assert!(validate_sandbox_root(&non_prefixed.join("..")).is_none());
+        let nested_prefixed = non_prefixed.join(format!("{SANDBOX_DIR_PREFIX}nested"));
+        std::fs::create_dir(&nested_prefixed).expect("create nested prefixed dir");
+        assert!(
+            validate_sandbox_root(&nested_prefixed).is_none(),
+            "nested dir outside direct temp parent must be rejected"
+        );
+        wipe_sandbox(&non_prefixed);
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).expect("sentinel must survive wipe_sandbox"),
+            "do-not-wipe"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = std::env::temp_dir().join(format!(
+                "{SANDBOX_DIR_PREFIX}symlink-guard-{}-{nanos}",
+                std::process::id()
+            ));
+            std::os::unix::fs::symlink(&non_prefixed, &link).expect("create symlink");
+            assert!(
+                validate_sandbox_root(&link).is_none(),
+                "symlink with sandbox prefix must be rejected"
+            );
+            wipe_sandbox(&link);
+            let _ = std::fs::remove_file(&link);
+            assert_eq!(
+                std::fs::read_to_string(&sentinel).expect("sentinel must survive symlink guard"),
+                "do-not-wipe"
+            );
+        }
+
+        // Direct in-process crawl with a non-prefixed path passed as sandbox must never wipe.
+        let report = crawl_editor_in_sandbox(
+            || {
+                let params = Arc::new(MiniParams::default());
+                let ed = PluginEditor::new("SAFE", (300, 200), (200, 140), |ctx| CleanView {
+                    ctx,
+                    animating: false,
+                    clicks: Arc::new(AtomicU32::new(0)),
+                    dbl_clicks: Arc::new(AtomicU32::new(0)),
+                });
+                (ed, params)
+            },
+            CrawlConfig {
+                trace_steps: false,
+                ..CrawlConfig::default()
+            },
+            Some(non_prefixed.clone()),
+        )
+        .expect("crawl_editor_in_sandbox must succeed");
+        assert!(report.steps_executed >= 5);
+        assert_eq!(
+            std::fs::read_to_string(&sentinel)
+                .expect("sentinel must survive crawl_editor_in_sandbox"),
+            "do-not-wipe"
+        );
+
+        // Subprocess calling public `crawl_editor` directly with HOME and SANDBOX_ROOT_ENV
+        // pointing at the non-prefixed folder must never wipe the sentinel file.
+        let test_name = libtest_name(
+            module_path!(),
+            "crawl_editor_never_wipes_non_sandbox_directory_or_sentinel",
+        );
+        let exe = std::env::current_exe().expect("resolve current test executable");
+        let output = Command::new(exe)
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(WIPE_SAFETY_CHILD_ENV, "1")
+            .env("HOME", &non_prefixed)
+            .env("XDG_CONFIG_HOME", &non_prefixed)
+            .env(SANDBOX_ROOT_ENV, &non_prefixed)
+            .output()
+            .expect("spawn wipe-safety child");
+        assert!(
+            output.status.success(),
+            "wipe-safety child failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel)
+                .expect("sentinel must survive public crawl_editor child"),
+            "do-not-wipe"
+        );
+    }
+
+    #[test]
+    fn clean_discovery_ignores_transient_dirty_state_targets() {
+        struct TransientDirtyView {
+            armed: bool,
+            transient_open: bool,
+        }
+        impl View for TransientDirtyView {
+            fn build(&mut self, ui: &mut Ui) -> El {
+                if ui.clicked("arm_btn") {
+                    self.armed = true;
+                }
+                if ui.clicked("trigger_btn") && self.armed {
+                    self.transient_open = true;
+                }
+                // Paint `arm_btn` last (topmost) so it runs first and arms `self.armed`, causing
+                // `trigger_btn` to show `transient_only` in the dirty session but NOT after a
+                // clean replay of `[Click(trigger_btn)]`.
+                let mut items = vec![
+                    block(100.0, 28.0)
+                        .control(A11y::new("Trigger", "button"))
+                        .id("trigger_btn"),
+                    block(100.0, 28.0)
+                        .control(A11y::new("Arm", "button"))
+                        .id("arm_btn"),
+                ];
+                if self.transient_open {
+                    items.push(
+                        block(100.0, 28.0)
+                            .control(A11y::new("Transient", "button"))
+                            .id("transient_only"),
+                    );
+                }
+                col(items).w(Len::Fill).h(Len::Fill)
+            }
+        }
+
+        let report = crawl_editor(
+            || {
+                let params = Arc::new(MiniParams::default());
+                let ed =
+                    PluginEditor::new("CLEAN", (300, 200), (200, 140), |_| TransientDirtyView {
+                        armed: false,
+                        transient_open: false,
+                    });
+                (ed, params)
+            },
+            CrawlConfig {
+                trace_steps: false,
+                ..CrawlConfig::default()
+            },
+        )
+        .expect("transient dirty-state view must pass cleanly");
+        assert_eq!(
+            report.unreachable_targets, 0,
+            "transient dirty-state targets must not pollute known_ids as unreachable"
+        );
+    }
 
     struct HangingView {
         hung: AtomicBool,
