@@ -2579,8 +2579,21 @@ impl<V: View> MorfEditor<V> {
     /// Handles every queued window event in exact causal arrival order without rendering;
     /// returns whether an `Expose` arrived.
     fn pump(&mut self) -> Result<bool, WindowError> {
+        self.pump_with(|window, events| window.poll_events(events))
+    }
+
+    fn pump_with(
+        &mut self,
+        poll: impl FnOnce(&mut NativeWindow, &mut Vec<NativeEvent>),
+    ) -> Result<bool, WindowError> {
         self.events.clear();
-        self.window.poll_events(&mut self.events);
+        {
+            // On Windows top-level / floating windows, `poll_events` can enter Win32's internal
+            // modal move/size/menu loop inside `DispatchMessageW` until pointer release. Suspend
+            // hang counting strictly around OS polling so `handle_event` stays watched.
+            let _suspended = self.ui_probe.suspend();
+            poll(&mut self.window, &mut self.events);
+        }
         let mut needs_expose = false;
         let drained = std::mem::take(&mut self.events);
         for ev in drained {
@@ -2594,11 +2607,19 @@ impl<V: View> MorfEditor<V> {
     }
 
     pub fn tick(&mut self, dt: f64) -> Result<bool, WindowError> {
+        self.tick_with_poll(dt, |window, events| window.poll_events(events))
+    }
+
+    fn tick_with_poll(
+        &mut self,
+        dt: f64,
+        poll: impl FnOnce(&mut NativeWindow, &mut Vec<NativeEvent>),
+    ) -> Result<bool, WindowError> {
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
         let needs_expose = {
             let _stage = probe.enter_static_stage(WatchdogStage::UiEvents);
-            self.pump()?
+            self.pump_with(poll)?
         };
         let surface_ready = self.window.surface_ready();
         let newly_ready = surface_ready && self.deferred_present_until_ready;
@@ -2775,6 +2796,10 @@ impl<V: View> MorfEditor<V> {
                 false
             };
             if !gpu_presented {
+                if self.phys_width == 0 || self.phys_height == 0 {
+                    self.gpu_force_full = true;
+                    return Ok(false);
+                }
                 #[cfg(test)]
                 let require_gpu = morf_hal_native::gpu_required()
                     && !self.gpu_force_cpu
@@ -2914,7 +2939,7 @@ impl<V: View> MorfEditor<V> {
             if record_failure {
                 self.record_gpu_failure("gpu.surface_detached", reason);
             }
-            if self.raw_surface_handle().is_some() {
+            if (record_failure || self.gpu_force_cpu) && self.raw_surface_handle().is_some() {
                 let hz = self
                     .window
                     .refresh_hz()
@@ -2938,7 +2963,9 @@ impl<V: View> MorfEditor<V> {
 
     /// On Windows, GDI `StretchDIBits` is occluded behind a live DXGI Flip/DirectComposition surface.
     /// Detach the swapchain before CPU presentation and mark it for clean re-attachment if GPU resumes.
-    /// Pass `Some(reason)` on GPU failure, or `None` for benign CPU fallback (skips `gpu_failure`).
+    /// Pass `Some(reason)` on GPU failure, or `None` for benign recoverable CPU fallback (skips
+    /// `gpu_failure`, and when `!self.gpu_force_cpu` also skips `software_render` and the
+    /// `"Software"` display-info overwrite).
     fn detach_win32_gpu_surface_for_cpu_fallback(&mut self, failure_reason: Option<&str>) {
         if self.gpu_surface_attached
             && matches!(
@@ -3085,6 +3112,10 @@ impl<V: View> MorfEditor<V> {
     fn present_expose(&mut self) -> Result<(), WindowError> {
         if !self.window.surface_ready() {
             self.deferred_present_until_ready = true;
+            return Ok(());
+        }
+        if self.phys_width == 0 || self.phys_height == 0 {
+            self.gpu_force_full = true;
             return Ok(());
         }
         let probe = self.ui_probe.clone();
@@ -7191,6 +7222,7 @@ mod tests {
         let mut benign_ed = open_ed(120, 80, 1.0, EmptyView);
         benign_ed.bind_diagnostics_session(benign_handle.clone());
         benign_ed.allow_cpu_fallback = true;
+        benign_ed.gpu_force_cpu = false;
         benign_ed.test_surface_handle = win32_handle;
         benign_ed.gpu_surface_attached = true;
         benign_ed.enter_cpu_fallback(FallbackCause::Encode(Fallback::Images), 1, "encode: Images");
@@ -7213,8 +7245,9 @@ mod tests {
             benign_snap
                 .breadcrumbs
                 .iter()
-                .any(|b| b.milestone == "software_render:runtime.surface_detached"),
-            "benign Win32 CPU fallback detach must still record software_render breadcrumb"
+                .all(|b| b.milestone != "software_render:runtime.surface_detached"),
+            "benign Win32 CPU fallback detach must not record software_render breadcrumb: {:?}",
+            benign_snap.breadcrumbs
         );
         let premature: Vec<_> = take_pending_crash_reports_in(&dir, benign_id)
             .into_iter()
@@ -7528,5 +7561,326 @@ mod tests {
         );
         assert_eq!(ed_hidpi.ime_rect_updates, 1);
         ed_hidpi.close();
+    }
+
+    #[test]
+    fn poll_events_suspends_ui_probe_while_handle_event_stays_watched() {
+        use moose_core::diagnostics::{
+            HangProbe, ReportKind, SessionGuard, SessionInfo, take_pending_crash_reports_in,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 80.0)
+            }
+        }
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-poll-probe-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let sample_info = |id: &str| SessionInfo {
+            plugin_id: id.to_owned(),
+            plugin_name: id.to_owned(),
+            plugin_version: "0.1.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "TestHost".to_owned(),
+        };
+
+        // 1. A modal block inside `poll_events` past the probe threshold must report zero
+        //    `ui.frame` hangs because `ui_probe` is suspended across OS event polling.
+        let poll_id = "com.matari.test.poll_events_probe.modal_poll";
+        let poll_guard = SessionGuard::begin_in(&dir, sample_info(poll_id));
+        let poll_handle = poll_guard.handle();
+        let mut poll_ed = open_ed(120, 80, 1.0, EmptyView);
+        poll_ed.bind_diagnostics_session(poll_handle.clone());
+        poll_ed.ui_probe = HangProbe::new_for_session("ui.frame", 400, &poll_handle);
+
+        poll_ed
+            .tick_with_poll(0.016, |_window, _events| {
+                std::thread::sleep(Duration::from_millis(2000));
+            })
+            .expect("modal poll tick must succeed");
+        drop(poll_ed);
+        drop(poll_guard);
+
+        let poll_hangs: Vec<_> = take_pending_crash_reports_in(&dir, poll_id)
+            .into_iter()
+            .filter(|p| p.report.kind == ReportKind::Hang)
+            .collect();
+        assert!(
+            poll_hangs.is_empty(),
+            "blocked poll_events must not emit a ui.frame hang report, got {poll_hangs:?}"
+        );
+
+        // 2. A block inside `handle_event` after `poll_events` returns MUST still report a
+        //    `ui.frame` hang because suspension ends strictly before event dispatch.
+        let handle_id = "com.matari.test.poll_events_probe.blocked_handle";
+        let handle_guard = SessionGuard::begin_in(&dir, sample_info(handle_id));
+        let handle_session = handle_guard.handle();
+        let mut handle_ed = open_ed(120, 80, 1.0, EmptyView);
+        handle_ed.bind_diagnostics_session(handle_session.clone());
+        handle_ed.ui_probe = HangProbe::new_for_session("ui.frame", 400, &handle_session);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        handle_ed.on_unsolicited_scale_changed(move |_scale, _size| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(6));
+        });
+
+        let watch_dir = dir.clone();
+        let watcher = std::thread::spawn(move || {
+            let _ = entered_rx.recv_timeout(Duration::from_secs(2));
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut hangs = Vec::new();
+            while Instant::now() < deadline {
+                hangs.extend(
+                    take_pending_crash_reports_in(&watch_dir, handle_id)
+                        .into_iter()
+                        .filter(|p| p.report.kind == ReportKind::Hang),
+                );
+                if !hangs.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = release_tx.send(());
+            hangs
+        });
+
+        handle_ed
+            .tick_with_poll(0.016, |_window, events| {
+                events.push(NativeEvent::ScaleChanged(2.0));
+            })
+            .expect("blocked handle_event tick must finish once released");
+        let handle_hangs = watcher.join().expect("watcher thread panicked");
+        drop(handle_ed);
+        drop(handle_guard);
+
+        assert!(
+            !handle_hangs.is_empty(),
+            "blocked handle_event must still emit a ui.frame hang report"
+        );
+        assert_eq!(handle_hangs[0].report.last_milestone, "hang:ui.frame");
+    }
+
+    #[test]
+    fn benign_win32_detach_skips_software_render_and_display_info_overwrite() {
+        use moose_core::diagnostics::{SessionGuard, SessionInfo};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 80.0)
+            }
+        }
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-benign-detach-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let sample_info = |id: &str| SessionInfo {
+            plugin_id: id.to_owned(),
+            plugin_name: id.to_owned(),
+            plugin_version: "0.1.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "TestHost".to_owned(),
+        };
+        let win32_handle = Some(RawSurfaceHandle::Win32 {
+            hinstance: 1,
+            hwnd: 2,
+        });
+
+        // 1. Benign recoverable per-frame fallback (`failure_reason == None`, `!gpu_force_cpu`):
+        //    detaches the Win32 swapchain for GDI visibility and schedules reattach, WITHOUT
+        //    overwriting display info to `"Software"` or recording `software_render`.
+        let benign_id = "com.matari.test.benign_detach.transient";
+        let benign_guard = SessionGuard::begin_in(&dir, sample_info(benign_id));
+        let benign_handle = benign_guard.handle();
+        benign_handle.record_display_info("BitBltDiscard", 60, 100);
+        let mut benign_ed = open_ed(120, 80, 1.0, EmptyView);
+        benign_ed.bind_diagnostics_session(benign_handle.clone());
+        benign_ed.test_surface_handle = win32_handle;
+        benign_ed.gpu_surface_attached = true;
+        benign_ed.gpu_force_cpu = false;
+        benign_ed.enter_cpu_fallback(FallbackCause::Encode(Fallback::Images), 1, "encode: Images");
+        benign_ed
+            .present_expose()
+            .expect("benign expose fallback must succeed");
+
+        assert!(!benign_ed.gpu_surface_attached());
+        assert!(benign_ed.gpu_surface_needs_reattach);
+        let benign_snap = benign_handle.snapshot();
+        assert_eq!(
+            benign_snap.swapchain_mode, "BitBltDiscard",
+            "benign None detach must not overwrite display info to Software"
+        );
+        assert!(
+            benign_snap
+                .breadcrumbs
+                .iter()
+                .all(|b| b.milestone != "software_render:runtime.surface_detached"),
+            "benign None detach must not record software_render breadcrumb: {:?}",
+            benign_snap.breadcrumbs
+        );
+        assert!(
+            benign_snap
+                .breadcrumbs
+                .iter()
+                .all(|b| !b.milestone.starts_with("gpu_failure:")),
+            "benign None detach must not record gpu_failure breadcrumb: {:?}",
+            benign_snap.breadcrumbs
+        );
+        drop(benign_ed);
+        drop(benign_guard);
+
+        // 2. Permanent CPU-forced detach (`failure_reason == None`, `gpu_force_cpu == true`):
+        //    MUST still overwrite display info to `"Software"` and record `software_render`.
+        let forced_id = "com.matari.test.benign_detach.force_cpu";
+        let forced_guard = SessionGuard::begin_in(&dir, sample_info(forced_id));
+        let forced_handle = forced_guard.handle();
+        forced_handle.record_display_info("BitBltDiscard", 60, 100);
+        let mut forced_ed = open_ed(120, 80, 1.0, EmptyView);
+        forced_ed.bind_diagnostics_session(forced_handle.clone());
+        forced_ed.test_surface_handle = win32_handle;
+        forced_ed.gpu_surface_attached = true;
+        forced_ed.gpu_force_cpu = true;
+        forced_ed.detach_win32_gpu_surface_for_cpu_fallback(None);
+
+        assert!(!forced_ed.gpu_surface_attached());
+        let forced_snap = forced_handle.snapshot();
+        assert_eq!(
+            forced_snap.swapchain_mode, "Software",
+            "gpu_force_cpu detach must record Software display info"
+        );
+        assert!(
+            forced_snap
+                .breadcrumbs
+                .iter()
+                .any(|b| b.milestone == "software_render:runtime.surface_detached"),
+            "gpu_force_cpu detach must record software_render breadcrumb: {:?}",
+            forced_snap.breadcrumbs
+        );
+        drop(forced_ed);
+        drop(forced_guard);
+
+        // 3. Real GPU failure detach (`failure_reason == Some(reason)`):
+        //    MUST record `gpu_failure`, overwrite display info to `"Software"`, and record
+        //    `software_render` with the failure detail.
+        let fail_id = "com.matari.test.benign_detach.failure";
+        let fail_guard = SessionGuard::begin_in(&dir, sample_info(fail_id));
+        let fail_handle = fail_guard.handle();
+        fail_handle.record_display_info("FlipDiscard", 120, 100);
+        let mut fail_ed = open_ed(120, 80, 1.0, EmptyView);
+        fail_ed.bind_diagnostics_session(fail_handle.clone());
+        fail_ed.test_surface_handle = win32_handle;
+        fail_ed.gpu_surface_attached = true;
+        fail_ed.gpu_force_cpu = false;
+        fail_ed.detach_win32_gpu_surface_for_cpu_fallback(Some("swapchain present failed"));
+
+        assert!(!fail_ed.gpu_surface_attached());
+        let fail_snap = fail_handle.snapshot();
+        assert_eq!(
+            fail_snap.swapchain_mode, "Software",
+            "failure detach must record Software display info"
+        );
+        assert!(
+            fail_snap
+                .breadcrumbs
+                .iter()
+                .any(|b| b.milestone == "gpu_failure:gpu.surface_detached"
+                    && b.detail.contains("swapchain present failed")),
+            "failure detach must record gpu_failure breadcrumb: {:?}",
+            fail_snap.breadcrumbs
+        );
+        assert!(
+            fail_snap.breadcrumbs.iter().any(|b| b.milestone
+                == "software_render:runtime.surface_detached"
+                && b.detail.contains("swapchain present failed")),
+            "failure detach must record software_render breadcrumb: {:?}",
+            fail_snap.breadcrumbs
+        );
+        drop(fail_ed);
+        drop(fail_guard);
+    }
+
+    #[test]
+    fn zero_size_viewport_returns_early_without_detaching_gpu_surface() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 80.0)
+            }
+        }
+
+        let mut ed = open_ed(120, 80, 1.0, EmptyView);
+        ed.test_surface_handle = Some(RawSurfaceHandle::Win32 {
+            hinstance: 1,
+            hwnd: 2,
+        });
+        ed.gpu_surface_attached = true;
+        ed.gpu_force_cpu = false;
+        ed.gpu_force_full = false;
+        ed.phys_width = 0;
+        ed.phys_height = 0;
+
+        ed.present_expose()
+            .expect("zero-size present_expose must return Ok(())");
+        assert!(
+            ed.gpu_surface_attached(),
+            "zero-size present_expose must not detach a healthy swapchain"
+        );
+        assert!(
+            ed.gpu_force_full,
+            "zero-size present_expose must schedule a full frame once non-zero"
+        );
+
+        ed.gpu_force_full = false;
+        ed.driver.mark_dirty();
+        let presented = ed
+            .tick(0.016)
+            .expect("zero-size tick must return Ok(false) without PresentFailed");
+        assert!(!presented);
+        assert!(
+            ed.gpu_surface_attached(),
+            "zero-size tick must not detach a healthy swapchain"
+        );
+        assert!(
+            ed.gpu_force_full,
+            "zero-size tick must schedule a full frame once non-zero"
+        );
+        ed.close();
     }
 }
