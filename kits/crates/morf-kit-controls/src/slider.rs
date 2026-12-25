@@ -1334,8 +1334,9 @@ impl IntoEl for PanWedges<'_> {
 // ------------------------------------------------------------ fader_meter --
 
 /// Integrated vertical channel fader riding directly over a recessed dual L/R stereo dB gradient
-/// meter (mixer channel strip): dark-red clip zone → amber 0 dB → lime → studio green, masked
-/// above each channel's live peak with a translucent veil, dB scale ticks, and crisp white cap.
+/// meter (mixer channel strip): active signal below each channel's live peak renders a calibrated
+/// studio gradient (crimson above 0 dB → warm amber −12..0 dB → studio green/teal below −12 dB)
+/// while unlit headroom stays clean recessed `Well` with dB scale ticks and a crisp fader cap.
 #[derive(Debug, Clone)]
 pub struct FaderMeter<'t> {
     t: &'t Tokens,
@@ -1493,6 +1494,7 @@ impl IntoEl for FaderMeter<'_> {
                 };
                 let gap = 1.5_f32;
                 let inner_h = (h - pad * 2.0).max(1.0);
+                let bottom_y = y + pad + inner_h;
                 let y_at = |u: f32| y + pad + inner_h * (1.0 - u.clamp(0.0, 1.0));
                 let full_inner_w = (w - pad * 2.0).max(2.0);
                 let (bar_w, rx0) = if mono {
@@ -1503,30 +1505,9 @@ impl IntoEl for FaderMeter<'_> {
                 };
                 let lx0 = x + pad;
 
-                // Fixed top-to-bottom calibrated dB gradient anchored to full meter height:
-                // +dB clip red -> 0 dB amber -> -12 dB lime -> -24..-60 dB studio green.
+                // Fixed top-to-bottom calibrated studio dB gradient anchored to full meter height:
+                // crisp crimson strictly above 0 dB -> warm amber (-12..0 dB) -> studio green/teal.
                 let clip_stop = (1.0 - zero_at).clamp(0.05, 0.45);
-                let grad = linear_stops(
-                    Point::new(x, y + pad),
-                    Point::new(x, y + h - pad),
-                    &[
-                        (0.0, Color::oklch(0.60, 0.22, 24.0)),
-                        ((clip_stop - 0.02).max(0.02), Color::oklch(0.64, 0.21, 28.0)),
-                        (clip_stop, Color::oklch(0.78, 0.17, 78.0)),
-                        (
-                            (clip_stop + 0.14).min(0.65),
-                            Color::oklch(0.76, 0.16, 120.0),
-                        ),
-                        (0.62, Color::oklch(0.68, 0.16, 146.0)),
-                        (1.0, Color::oklch(0.54, 0.13, 154.0)),
-                    ],
-                );
-
-                let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
-
-                // Full-height gradient bar(s) veiled above each channel's live peak so the
-                // calibrated dB zones remain legible even when silent.
-                let veil = well_c.with_alpha(0.78);
                 let channels: &[(f32, f32, f32, bool)] = if mono {
                     &[(lx0, peaks[0], peak_hold[0], clip[0])]
                 } else {
@@ -1535,18 +1516,41 @@ impl IntoEl for FaderMeter<'_> {
                         (rx0, peaks[1], peak_hold[1], clip[1]),
                     ]
                 };
+                let grad = channels.iter().any(|&(_, pk, _, _)| pk > 0.001).then(|| {
+                    let amber_mid = (clip_stop + 0.11).min(0.60);
+                    let green_knee = (clip_stop + 0.17).min(0.66);
+                    let green_mid = 0.66_f32.max(clip_stop + 0.24).min(0.86);
+                    linear_stops(
+                        Point::new(x, y + pad),
+                        Point::new(x, bottom_y),
+                        &[
+                            (0.0, Color::oklch(0.56, 0.15, 22.0)),
+                            (
+                                (clip_stop - 0.008).max(0.01),
+                                Color::oklch(0.59, 0.15, 24.0),
+                            ),
+                            (clip_stop, Color::oklch(0.71, 0.12, 74.0)),
+                            (amber_mid, Color::oklch(0.69, 0.105, 108.0)),
+                            (green_knee, Color::oklch(0.65, 0.10, 152.0)),
+                            (green_mid, Color::oklch(0.60, 0.095, 160.0)),
+                            (1.0, Color::oklch(0.49, 0.08, 168.0)),
+                        ],
+                    )
+                });
+
+                let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
+
+                // Active lit segment(s) strictly below each channel's live peak; unlit headroom
+                // stays clean recessed `Well` with zero translucent gradient veil.
                 for &(bx, pk, hold, clipped) in channels {
-                    out.push(Draw::fill(
-                        fill_rect(bx, y + pad, bar_w, inner_h),
-                        grad.clone(),
-                    ));
-                    let py = y_at(pk);
-                    let veil_h = (py - (y + pad)).max(0.0);
-                    if veil_h > 0.25 {
-                        out.push(Draw::fill(
-                            fill_rect(bx, y + pad, bar_w, veil_h),
-                            solid(veil),
-                        ));
+                    if pk > 0.001
+                        && let Some(ref g) = grad
+                    {
+                        let py = y_at(pk);
+                        let lit_h = (bottom_y - py).max(0.0);
+                        if lit_h > 0.0 {
+                            out.push(Draw::fill(fill_rect(bx, py, bar_w, lit_h), g.clone()));
+                        }
                     }
                     if hold > 0.01 {
                         let hy = y_at(hold);
@@ -1558,14 +1562,14 @@ impl IntoEl for FaderMeter<'_> {
                     if clipped {
                         out.push(Draw::fill(
                             fill_rect(bx, y + pad, bar_w, 2.0_f32.min(inner_h)),
-                            solid(Color::oklch(0.66, 0.22, 24.0)),
+                            solid(Color::oklch(0.62, 0.16, 22.0)),
                         ));
                     }
                 }
 
                 // Subtle fader-level sheen below handle so fader level reads on silent channels.
                 let fy = y_at(norm);
-                let sheen_h = ((y + h - pad) - fy).max(0.0);
+                let sheen_h = (bottom_y - fy).max(0.0);
                 if sheen_h > 0.5 {
                     out.push(Draw::fill(
                         fill_rect(x + pad, fy, full_inner_w, sheen_h),

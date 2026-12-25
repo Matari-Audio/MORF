@@ -5,6 +5,7 @@
 
 use morf::geometry::Point;
 use morf::prelude::{Align, Color, Cursor, Key, KeyPress, Len, Mods, Vec2, block, col, row, text};
+use morf::raw::{Draw, Paint, PaintCmd};
 use morf_kit::paint::on_sweep;
 use morf_kit::testing::{Bench, Call, Recorder, centre, pixel};
 use morf_kit::{Family, ModReach, Polarity, Tokens, Tone};
@@ -910,6 +911,214 @@ fn fader_meter_mono_flush_renders_single_solid_bar() {
     assert!(
         mid[1] > mid[0].saturating_add(20),
         "mono fader_meter must draw a single solid bar across the center: {mid:?}"
+    );
+}
+
+fn scene_fill_draws(b: &Bench) -> Vec<(morf::geometry::Rect, &Paint)> {
+    let mut out = Vec::new();
+    for cmd in &b.ui.scene().commands {
+        match cmd {
+            PaintCmd::Draw(Draw::Fill { path, paint, .. }) => {
+                out.push((path.bounds(), paint));
+            }
+            PaintCmd::Draws { draws, offset } => {
+                for draw in draws.iter() {
+                    if let Draw::Fill { path, paint, .. } = draw {
+                        let mut rect = path.bounds();
+                        rect.x += offset[0];
+                        rect.y += offset[1];
+                        out.push((rect, paint));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn fader_meter_silent_emits_no_gradient_and_renders_clean_well() {
+    let t = Tokens::graphite();
+    let mut v = Recorder::new("fm_silent", 0.50);
+    let mut b = Bench::new((80.0, 200.0));
+    let mut build = |ui: &mut morf::Ui| {
+        row([fader_meter(ui, &t, &mut v, [0.0, 0.0])
+            .clip([false, false])
+            .el()
+            .size(36.0, 160.0)])
+        .pad(16.0)
+        .w(Len::Fill)
+        .h(Len::Fill)
+        .fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    let r = b.rect("fm_silent");
+
+    let fills = scene_fill_draws(&b);
+    let gradients: Vec<_> = fills
+        .iter()
+        .filter(|(_, p)| matches!(p, Paint::Gradient(_)))
+        .collect();
+    assert!(
+        gradients.is_empty(),
+        "silent fader_meter must emit zero gradient fill rects, got {}",
+        gradients.len()
+    );
+    // Calibrated dB ticks (-48, -24, -12 dB) + 0 dB reference line remain present across the well.
+    let pad = 2.0_f32;
+    let inner_h = (r.h - pad * 2.0).max(1.0);
+    let y_at = |u: f32| r.y + pad + inner_h * (1.0 - u);
+    for expected_u in [12.0 / 72.0, 36.0 / 72.0, 48.0 / 72.0, 60.0 / 72.0] {
+        let want_y = y_at(expected_u) - 0.5;
+        assert!(
+            fills.iter().any(|&(rect, p)| {
+                matches!(p, Paint::Solid(_))
+                    && (rect.h - 1.0).abs() < 0.05
+                    && (rect.w - (r.w - pad * 2.0)).abs() < 0.05
+                    && (rect.y - want_y).abs() < 0.05
+            }),
+            "silent fader_meter missing calibrated dB tick at u={expected_u:.3} (y={want_y:.2})"
+        );
+    }
+
+    // Unlit headroom above the fader cap must be pure Well (zero red/green rainbow veil).
+    let px = b.render(2.0);
+    let well_rgba = t.tone(Tone::Well).to_srgb_rgba8();
+    for x_frac in [0.28_f32, 0.72_f32] {
+        for y_frac in [0.06_f32, 0.25_f32] {
+            let got = pixel(&px, (r.x + r.w * x_frac) * 2.0, (r.y + r.h * y_frac) * 2.0);
+            assert!(
+                near(got, well_rgba, 2),
+                "silent fader_meter headroom at ({x_frac}, {y_frac}) must be pure Well {well_rgba:?}, got {got:?}"
+            );
+        }
+    }
+    // Fader cap at norm = 0.50 remains crisp white.
+    let cap = pixel(&px, (r.x + r.w * 0.50) * 2.0, (r.y + r.h * 0.50) * 2.0);
+    assert!(
+        cap[0] > 180 && cap[1] > 180 && cap[2] > 180,
+        "silent fader_meter handle cap at 0.50 must be bright white: {cap:?}"
+    );
+}
+
+#[test]
+fn fader_meter_active_emits_lit_segments_strictly_below_peak() {
+    let t = Tokens::graphite();
+    let mut v = Recorder::new("fm_active", 0.15);
+    let mut b = Bench::new((80.0, 200.0));
+    let mut build = |ui: &mut morf::Ui| {
+        row([fader_meter(ui, &t, &mut v, [0.6, 0.4])
+            .clip([false, false])
+            .el()
+            .size(36.0, 160.0)])
+        .pad(16.0)
+        .w(Len::Fill)
+        .h(Len::Fill)
+        .fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    let r = b.rect("fm_active");
+
+    let pad = 2.0_f32;
+    let inner_h = (r.h - pad * 2.0).max(1.0);
+    let bottom_y = r.y + pad + inner_h;
+    let py_l = r.y + pad + inner_h * (1.0 - 0.6);
+    let py_r = r.y + pad + inner_h * (1.0 - 0.4);
+
+    let fills = scene_fill_draws(&b);
+    let mut grads: Vec<morf::geometry::Rect> = fills
+        .iter()
+        .filter_map(|&(rect, p)| matches!(p, Paint::Gradient(_)).then_some(rect))
+        .collect();
+    assert_eq!(
+        grads.len(),
+        2,
+        "stereo active fader_meter must emit exactly 2 gradient bar rects, got {grads:?}"
+    );
+    grads.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let (l_rect, r_rect) = (grads[0], grads[1]);
+    assert!(
+        (l_rect.y - py_l).abs() < 0.05 && (l_rect.h - (bottom_y - py_l)).abs() < 0.05,
+        "left lit bar must span py_l={py_l}..{bottom_y} (h={}), got {l_rect:?}",
+        bottom_y - py_l
+    );
+    assert!(
+        (r_rect.y - py_r).abs() < 0.05 && (r_rect.h - (bottom_y - py_r)).abs() < 0.05,
+        "right lit bar must span py_r={py_r}..{bottom_y} (h={}), got {r_rect:?}",
+        bottom_y - py_r
+    );
+
+    // Pixel check: above peak is pure Well; at 45% from top L is lit green while R is pure Well.
+    let px = b.render(2.0);
+    let well_rgba = t.tone(Tone::Well).to_srgb_rgba8();
+    let l_headroom = pixel(&px, (r.x + r.w * 0.28) * 2.0, (r.y + r.h * 0.10) * 2.0);
+    assert!(
+        near(l_headroom, well_rgba, 2),
+        "active fader_meter headroom above peak must be pure Well {well_rgba:?}, got {l_headroom:?}"
+    );
+    let l_mid = pixel(&px, (r.x + r.w * 0.28) * 2.0, (r.y + r.h * 0.45) * 2.0);
+    let r_mid = pixel(&px, (r.x + r.w * 0.72) * 2.0, (r.y + r.h * 0.45) * 2.0);
+    assert!(
+        l_mid[1] > l_mid[0].saturating_add(20),
+        "left bar below pk=0.6 must be lit studio green: {l_mid:?}"
+    );
+    assert!(
+        near(r_mid, well_rgba, 2),
+        "right bar above pk=0.4 must remain pure Well {well_rgba:?}, got {r_mid:?}"
+    );
+}
+
+#[test]
+fn fader_meter_clipped_emits_top_crimson_clip_cap() {
+    let t = Tokens::graphite();
+    let mut v = Recorder::new("fm_clip", 0.50);
+    let mut b = Bench::new((80.0, 200.0));
+    let mut build = |ui: &mut morf::Ui| {
+        row([fader_meter(ui, &t, &mut v, [0.0, 0.0])
+            .clip([true, false])
+            .el()
+            .size(36.0, 160.0)])
+        .pad(16.0)
+        .w(Len::Fill)
+        .h(Len::Fill)
+        .fill(t.tone(Tone::Canvas))
+    };
+    b.frame(Default::default(), &mut build);
+    let r = b.rect("fm_clip");
+    let pad = 2.0_f32;
+
+    let fills = scene_fill_draws(&b);
+    let clip_caps: Vec<_> = fills
+        .iter()
+        .filter(|&&(rect, p)| {
+            matches!(p, Paint::Solid(rgba) if rgba[0] > rgba[1] + 0.10 && rgba[0] > rgba[2] + 0.10)
+                && (rect.y - (r.y + pad)).abs() < 0.05
+                && (rect.h - 2.0).abs() < 0.05
+        })
+        .collect();
+    assert_eq!(
+        clip_caps.len(),
+        1,
+        "clip=[true, false] must emit exactly 1 top 2px crimson clip cap, got {clip_caps:?}"
+    );
+    assert!(
+        clip_caps[0].0.x < r.x + r.w * 0.5,
+        "clip cap must sit on the left channel bar, got {:?}",
+        clip_caps[0].0
+    );
+
+    let px = b.render(2.0);
+    let well_rgba = t.tone(Tone::Well).to_srgb_rgba8();
+    let l_top = pixel(&px, (r.x + r.w * 0.28) * 2.0, (r.y + pad + 1.0) * 2.0);
+    let r_top = pixel(&px, (r.x + r.w * 0.72) * 2.0, (r.y + pad + 1.0) * 2.0);
+    assert!(
+        l_top[0] > l_top[1].saturating_add(40),
+        "left clipped bar top cap must render crimson: {l_top:?}"
+    );
+    assert!(
+        near(r_top, well_rgba, 2),
+        "unclipped right bar top must remain pure Well {well_rgba:?}, got {r_top:?}"
     );
 }
 
