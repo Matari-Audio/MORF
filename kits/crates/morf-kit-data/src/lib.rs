@@ -827,7 +827,8 @@ pub fn ruler(t: &Tokens, ticks: Vec<(f32, String)>) -> El {
 /// wide as its parent and one line high; `upright` it is as high as its parent, as wide as its
 /// longest label, and aligned right, against the plot. Labels that would touch are left out.
 #[must_use]
-pub fn axis(t: &Tokens, ticks: Vec<(f32, String)>, upright: bool) -> El {
+pub fn axis(t: &Tokens, mut ticks: Vec<(f32, String)>, upright: bool) -> El {
+    ticks.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (ink, size, gap) = (t.tone(Tone::Dim), t.text.caption, t.space.s);
     let font = t.fonts.get(Face::Mono).cloned();
     let labels: Vec<_> = ticks

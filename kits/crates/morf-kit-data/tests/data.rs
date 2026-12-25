@@ -454,3 +454,49 @@ fn stereo_horizontal_lights_left_and_leaves_right_in_well() {
         "silent right channel should be well: {r_dark:?}"
     );
 }
+
+#[test]
+fn axis_renders_unsorted_ticks_identically_to_sorted() {
+    let t = morf_kit_data::studio_fonts::spectrum2_dark();
+    let sorted = vec![
+        (0.15_f32, "-6".to_owned()),
+        (0.35, "-12".to_owned()),
+        (0.65, "-12".to_owned()),
+        (0.85, "-6".to_owned()),
+    ];
+    let unsorted = vec![
+        (0.15_f32, "-6".to_owned()),
+        (0.85, "-6".to_owned()),
+        (0.35, "-12".to_owned()),
+        (0.65, "-12".to_owned()),
+    ];
+    let render_ticks = |ticks: Vec<(f32, String)>| {
+        let mut b = Bench::new((60.0, 240.0));
+        let mut build = |_: &mut morf::Ui| {
+            row([morf_kit_data::axis(&t, ticks.clone(), true)])
+                .w(60.0)
+                .h(240.0)
+                .id("ax")
+        };
+        b.frame(Default::default(), &mut build);
+        b.render(1.0)
+    };
+    let a = render_ticks(sorted);
+    let b = render_ticks(unsorted);
+    let lit_pixels = a
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] > 0 && (p[0] > 0 || p[1] > 0 || p[2] > 0))
+        .count();
+    assert!(
+        lit_pixels > 40,
+        "axis drew too few label pixels: {lit_pixels}"
+    );
+    assert_eq!(
+        a.data(),
+        b.data(),
+        "unsorted ticks should render identically to sorted ticks"
+    );
+}
