@@ -1,6 +1,6 @@
 [package]
 name = "morf-kit-presets"
-description = "MORF 2 kit: composable, zero-branding preset header bar and preset browser"
+description = "MORF 2 kit: headless preset browser controller, query engine, and composable slot primitives"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,9 @@ publish = false
 [dependencies]
 morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit = { path = "../morf-kit" }
+morf-kit-controls = { path = "../morf-kit-controls" }
+morf-kit-entry = { path = "../morf-kit-entry" }
+morf-kit-overlay = { path = "../morf-kit-overlay" }
 
 [lints]
 workspace = true
