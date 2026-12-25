@@ -283,7 +283,7 @@ impl<'u> Cx<'u> {
             || ui.focused(id) && ui.keys().iter().any(|k| k.key == Key::Enter)
     }
 
-    /// Opens an [`InlineEdit`] on `id` from elsewhere, a readout's own click or the knob over it,
+    /// Opens an [`super::InlineEdit`] on `id` from elsewhere, a readout's own click or the knob over it,
     /// and moves the focus there. Run the behaviour on `id` from the next frame on.
     pub fn open_edit(&mut self, id: impl Into<Id>, value: &str) {
         let id = id.into();
@@ -296,7 +296,7 @@ impl<'u> Cx<'u> {
         self.ui.request_frame();
     }
 
-    /// Queues an [`InlineEdit`] open on `id` for the next frame (or later in the current frame)
+    /// Queues an [`super::InlineEdit`] open on `id` for the next frame (or later in the current frame)
     /// and wakes the UI with [`Ui::request_frame`].
     ///
     /// Use this instead of [`Self::open_edit`] when triggering inline editing *after* the target

@@ -1,7 +1,7 @@
 //! Unified Design Plane: pure declarative surface resolution (`treat` -> `surface` -> `apply`)
 //! and studio `Style` recipes (`Style::STUDIO`, `Style::GRAPHITE`, `Style::OBSIDIAN`).
 //!
-//! Focus rings render as blur-0 spread [`ShadowSpec`]s so they NEVER overwrite `.stroke()`.
+//! Focus rings render as blur-0 spread [`morf::dsl::ShadowSpec`]s so they NEVER overwrite `.stroke()`.
 
 use morf::dsl::Elevation as DslElevation;
 use morf::prelude::{Color, El, Fill, Role as Paint};
