@@ -10,7 +10,9 @@ mod audio_glyph;
 mod batch;
 mod button;
 mod choice;
+mod info_strip;
 mod knob;
+mod param_menu;
 mod signal_glyph;
 mod slider;
 mod studio_chrome;
@@ -23,6 +25,7 @@ pub use button::{
     segmented_with_ids, stepped, toggle,
 };
 pub use choice::{Choice, ChoiceOption, choice, choice_value, option};
+pub use info_strip::{ParamHintFlags, ParamMeta, hover_tip_line, info_strip, report_hover};
 pub use knob::{
     DialGlyph, Knob, KnobBody, KnobFace, KnobStyle, KnobValuePill, MAX_TICKS, Pointer, knob,
     knob_face, knob_with,
@@ -30,6 +33,10 @@ pub use knob::{
 pub use morf_kit::{Dial, DialStyle, dial};
 pub use morf_kit::{ModReach, ModSpan, Polarity, Tokens, Tone, Value};
 pub use morf_kit_data::{S2_ICONS_TTF, S2Icon, s2_icon_font};
+pub use param_menu::{
+    MidiLearnMenuState, ParamMenuAction, ParamMenuCaps, ParamModRoute, clear_param_clipboard,
+    copied_param, copy_param, param_menu, param_menu_custom, param_menu_trigger,
+};
 pub use signal_glyph::{SignalGlyph, mod_iris, signal_glyph, signal_trace};
 pub use slider::{
     Fader, FaderMeter, FaderStyle, PanBar, PanWedges, Readout, SendBar, Slider, SliderFace,
@@ -41,5 +48,6 @@ pub use studio_chrome::{
     s2_icon_btn, s2_toggle_btn, settings_btn,
 };
 pub use value_control::{
-    ControlFace, ControlSize, Modulation, ValueControl, bar_slider, stepper, value, vbar_slider,
+    ControlFace, ControlSize, EditTrigger, Modulation, ReadoutMode, ValueControl, bar_slider,
+    drag_readout, stepper, value, vbar_slider,
 };

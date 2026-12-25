@@ -11,6 +11,7 @@ publish = false
 morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit = { path = "../morf-kit" }
 morf-kit-data = { path = "../morf-kit-data" }
+morf-kit-overlay = { path = "../morf-kit-overlay" }
 
 [dev-dependencies]
 # tests/local_params.rs: a kit control bound to a moose `LocalParams` store.
