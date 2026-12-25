@@ -2189,29 +2189,20 @@ impl Scene3dExecutor for VulkanDevice {
             let cmds = [cmd];
             let si = vk::SubmitInfo::default().command_buffers(&cmds);
             // SAFETY: executable command buffer and unsignaled `s3d.fence` submitted on graphics queue.
-            vk_res("vkQueueSubmit(scene3d)", unsafe {
-                d.queue_submit(self.queue, &[si], s3d.fence)
-            })?;
+            let submitted = unsafe { d.queue_submit(self.queue, &[si], s3d.fence) };
+            self.device_loss
+                .check_vk_result("vkQueueSubmit(scene3d)", submitted)?;
             // SAFETY: `s3d.fence` was just submitted above.
-            let wait_res = vk_res("vkWaitForFences(scene3d)", unsafe {
-                d.wait_for_fences(&[s3d.fence], true, timeout)
-            });
-            let reset_res = if wait_res.is_ok() {
-                // SAFETY: `s3d.fence` is signaled and no longer in use after `wait_for_fences` succeeded.
-                vk_res("vkResetFences(scene3d)", unsafe {
-                    d.reset_fences(&[s3d.fence])
-                })
-            } else {
-                // Mark `fence_timed_out` so no subsequent pass can reset the still-in-flight
-                // command buffer / descriptor pool or reuse the active fence.
-                s3d.fence_timed_out = true;
-                Ok(())
-            };
-            if reset_res.is_err() {
-                s3d.fence_timed_out = true;
-            }
-            wait_res?;
-            reset_res?;
+            let waited = unsafe { d.wait_for_fences(&[s3d.fence], true, timeout) };
+            finalize_scene3d_fence_wait(
+                &self.device_loss,
+                &mut s3d.fence_timed_out,
+                waited,
+                || {
+                    // SAFETY: `s3d.fence` is signaled and no longer in use after `wait_for_fences` succeeded.
+                    unsafe { d.reset_fences(&[s3d.fence]) }
+                },
+            )?;
 
             Ok(Scene3dReceipt {
                 draw_calls: prepared.len() as u32,
@@ -2222,5 +2213,106 @@ impl Scene3dExecutor for VulkanDevice {
 
         self.scene3d = Some(s3d);
         result
+    }
+}
+
+/// Applies the shared [`super::DeviceLossGate`] to a `scene3d` fence wait/reset while preserving
+/// the local `fence_timed_out` guard so timed-out command buffers and fences are never reused.
+fn finalize_scene3d_fence_wait(
+    device_loss: &super::DeviceLossGate,
+    fence_timed_out: &mut bool,
+    wait_result: ash::prelude::VkResult<()>,
+    reset_fence: impl FnOnce() -> ash::prelude::VkResult<()>,
+) -> Result<(), FfiError> {
+    let wait_res = device_loss.check_fence_wait_call("vkWaitForFences(scene3d)", wait_result);
+    let reset_res = if wait_res.is_ok() {
+        device_loss.check_vk_result("vkResetFences(scene3d)", reset_fence())
+    } else {
+        // Mark `fence_timed_out` so no subsequent pass can reset the still-in-flight
+        // command buffer / descriptor pool or reuse the active fence.
+        *fence_timed_out = true;
+        Ok(())
+    };
+    if reset_res.is_err() {
+        *fence_timed_out = true;
+    }
+    wait_res?;
+    reset_res?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene3d_fence_timeout_trips_device_loss_gate_and_skips_device_wait_idle() {
+        let gate = super::super::DeviceLossGate::default();
+        let mut fence_timed_out = false;
+        let mut reset_calls = 0usize;
+
+        let err = finalize_scene3d_fence_wait(
+            &gate,
+            &mut fence_timed_out,
+            Err(vk::Result::TIMEOUT),
+            || {
+                reset_calls += 1;
+                Ok(())
+            },
+        )
+        .expect_err("scene3d fence timeout must fail with DeviceLost");
+
+        assert_eq!(
+            err,
+            FfiError::Vulkan {
+                call: "vkWaitForFences(scene3d)",
+                result: super::super::VK_ERROR_DEVICE_LOST,
+            }
+        );
+        assert!(super::super::is_fatal_vulkan_error(&err));
+        assert_eq!(
+            super::super::classify_vulkan_error(&err),
+            crate::resilience::GpuErrorClass::DeviceLost
+        );
+        assert!(
+            fence_timed_out,
+            "local fence_timed_out guard must remain set"
+        );
+        assert_eq!(
+            reset_calls, 0,
+            "timed-out scene3d fence must never be reset"
+        );
+        assert!(
+            gate.is_lost(),
+            "scene3d fence timeout must latch shared DeviceLossGate"
+        );
+
+        let mut wait_idle_calls = 0usize;
+        gate.wait_idle_for_teardown(
+            || Ok(()),
+            || {
+                wait_idle_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            wait_idle_calls, 0,
+            "teardown must skip unbounded device_wait_idle after scene3d fence timeout"
+        );
+    }
+
+    #[test]
+    fn scene3d_reset_device_lost_marks_fence_timed_out_and_latches_device_loss() {
+        let gate = super::super::DeviceLossGate::default();
+        let mut fence_timed_out = false;
+
+        let err = finalize_scene3d_fence_wait(&gate, &mut fence_timed_out, Ok(()), || {
+            Err(vk::Result::ERROR_DEVICE_LOST)
+        })
+        .expect_err("scene3d reset ERROR_DEVICE_LOST must fail");
+
+        assert!(super::super::is_fatal_vulkan_error(&err));
+        assert!(fence_timed_out);
+        assert!(gate.is_lost());
     }
 }
