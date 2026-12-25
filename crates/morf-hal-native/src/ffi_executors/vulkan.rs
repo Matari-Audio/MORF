@@ -157,6 +157,230 @@ impl Drop for AcquiredImageGuard {
     }
 }
 
+/// Sticky device-loss latch that promotes GPU fence timeouts (`VK_TIMEOUT`) and
+/// `VK_ERROR_DEVICE_LOST` into fatal device loss and skips unbounded `vkDeviceWaitIdle`
+/// calls once the device is known to be lost or timed out.
+#[derive(Debug, Clone, Default)]
+struct DeviceLossGate(Arc<AtomicBool>);
+
+impl DeviceLossGate {
+    #[inline]
+    #[must_use]
+    fn is_lost(&self) -> bool {
+        self.0.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    fn mark_lost(&self) {
+        self.0.store(true, AtomicOrdering::Release);
+    }
+
+    /// Records `VK_ERROR_DEVICE_LOST` when returned by a Vulkan call.
+    #[inline]
+    fn record_vk_err(&self, call: &'static str, result: vk::Result) -> FfiError {
+        if result == vk::Result::ERROR_DEVICE_LOST {
+            self.mark_lost();
+        }
+        vk_err(call, result)
+    }
+
+    /// Maps a Vulkan result to [`FfiError`], latching device loss on `VK_ERROR_DEVICE_LOST`.
+    #[inline]
+    fn check_vk_result<T>(
+        &self,
+        call: &'static str,
+        res: ash::prelude::VkResult<T>,
+    ) -> Result<T, FfiError> {
+        res.map_err(|e| self.record_vk_err(call, e))
+    }
+
+    /// Interprets a `vkWaitForFences` result under `call`: both `VK_TIMEOUT` and
+    /// `VK_ERROR_DEVICE_LOST` permanently mark the device lost and surface `VK_ERROR_DEVICE_LOST`
+    /// so callers retire the hung device cleanly instead of wedging on subsequent waits.
+    #[inline]
+    fn check_fence_wait_call(
+        &self,
+        call: &'static str,
+        res: ash::prelude::VkResult<()>,
+    ) -> Result<(), FfiError> {
+        if self.is_lost() {
+            return Err(vk_err(call, vk::Result::ERROR_DEVICE_LOST));
+        }
+        match res {
+            Ok(()) => Ok(()),
+            Err(vk::Result::TIMEOUT | vk::Result::ERROR_DEVICE_LOST) => {
+                self.mark_lost();
+                Err(vk_err(call, vk::Result::ERROR_DEVICE_LOST))
+            }
+            Err(e) => Err(vk_err(call, e)),
+        }
+    }
+
+    /// Interprets a `vkWaitForFences` result: both `VK_TIMEOUT` and `VK_ERROR_DEVICE_LOST`
+    /// permanently mark the device lost and surface `VK_ERROR_DEVICE_LOST` so callers retire
+    /// the hung device cleanly instead of wedging on subsequent waits.
+    #[inline]
+    fn check_fence_wait(&self, res: ash::prelude::VkResult<()>) -> Result<(), FfiError> {
+        self.check_fence_wait_call("vkWaitForFences", res)
+    }
+
+    /// Drains submitted GPU work with a bounded fence wait (`drain_fences`) before invoking
+    /// `wait_idle` (`vkDeviceWaitIdle`). When the device is already lost—or `drain_fences`
+    /// observes a fence timeout / device loss—returns `VK_ERROR_DEVICE_LOST` immediately and
+    /// never calls `wait_idle`.
+    fn wait_idle_bounded(
+        &self,
+        drain_fences: impl FnOnce() -> Result<(), FfiError>,
+        wait_idle: impl FnOnce() -> ash::prelude::VkResult<()>,
+    ) -> Result<(), FfiError> {
+        if self.is_lost() {
+            return Err(vk_err("vkDeviceWaitIdle", vk::Result::ERROR_DEVICE_LOST));
+        }
+        drain_fences()?;
+        if self.is_lost() {
+            return Err(vk_err("vkDeviceWaitIdle", vk::Result::ERROR_DEVICE_LOST));
+        }
+        self.check_vk_result("vkDeviceWaitIdle", wait_idle())
+    }
+
+    /// Best-effort bounded idle drain for teardown paths (`detach_surface`, `Drop`).
+    /// Skips both `drain_fences` and `wait_idle` once the device is lost or timed out, while
+    /// still invoking `wait_idle` if `drain_fences` fails with a non-loss error (such as host OOM)
+    /// so healthy teardown drains GPU/presentation work before destroying handles.
+    fn wait_idle_for_teardown(
+        &self,
+        drain_fences: impl FnOnce() -> Result<(), FfiError>,
+        wait_idle: impl FnOnce() -> ash::prelude::VkResult<()>,
+    ) {
+        if self.is_lost() {
+            return;
+        }
+        let _ = drain_fences();
+        if self.is_lost() {
+            return;
+        }
+        let _ = self.check_vk_result("vkDeviceWaitIdle", wait_idle());
+    }
+}
+
+/// Why a physical Vulkan device was skipped during [`VulkanDevice::new`] adapter selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdapterRejectReason {
+    /// Physical device advertises a Vulkan API version below 1.1.
+    ApiVersionTooOld(u32),
+    /// Physical device exposes no queue family with `VK_QUEUE_GRAPHICS_BIT`.
+    NoGraphicsQueue,
+    /// Physical device exposes graphics queue(s) but none can present to the target surface.
+    NoSurfaceSupport,
+    /// Adapter is a CPU / software rasterizer rejected by [`AdapterFilter`].
+    SoftwareAdapter,
+    /// Adapter is a virtual GPU and `AdapterFilter::allow_virtual_gpu` is `false`.
+    VirtualGpuDisallowed,
+    /// Adapter VRAM is below `AdapterFilter::min_vram_bytes`.
+    InsufficientVram {
+        vram_bytes: u64,
+        min_vram_bytes: u64,
+    },
+}
+
+/// One physical Vulkan adapter skipped during [`VulkanDevice::new`] enumeration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RejectedAdapter {
+    name: String,
+    vendor_id: u32,
+    device_id: u32,
+    device_type: DeviceType,
+    reason: AdapterRejectReason,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueFamilyProbe {
+    Found(u32, vk::QueueFlags, u32),
+    NoGraphicsQueue,
+    NoSurfaceSupport,
+}
+
+/// Returns `false` when the caller intentionally forces CPU fallback via `min_vram_bytes == u64::MAX`,
+/// suppressing misleading `InsufficientVram` rejection logs on expected software-only requests.
+#[inline]
+#[must_use]
+const fn should_log_rejected_adapters(filter: &AdapterFilter) -> bool {
+    filter.min_vram_bytes < u64::MAX
+}
+
+fn classify_filter_rejection(adapter: &AdapterInfo, filter: &AdapterFilter) -> AdapterRejectReason {
+    if AdapterFilter::is_software_adapter(adapter) {
+        AdapterRejectReason::SoftwareAdapter
+    } else if adapter.device_type == DeviceType::VirtualGpu && !filter.allow_virtual_gpu {
+        AdapterRejectReason::VirtualGpuDisallowed
+    } else {
+        AdapterRejectReason::InsufficientVram {
+            vram_bytes: adapter.vram_bytes,
+            min_vram_bytes: filter.min_vram_bytes,
+        }
+    }
+}
+
+fn format_rejected_adapters_summary(
+    reason: crate::FallbackReason,
+    rejected: &[RejectedAdapter],
+) -> String {
+    use core::fmt::Write as _;
+
+    if rejected.is_empty() {
+        return format!(
+            "no suitable Vulkan hardware adapter ({reason:?}): 0 physical devices enumerated"
+        );
+    }
+    let mut out = format!(
+        "no suitable Vulkan hardware adapter ({reason:?}); rejected {} adapter(s): ",
+        rejected.len()
+    );
+    for (idx, item) in rejected.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("; ");
+        }
+        let name = if item.name.is_empty() {
+            "<unnamed>"
+        } else {
+            item.name.as_str()
+        };
+        let _ = write!(
+            out,
+            "\"{name}\" (0x{:04x}:0x{:04x}, {:?}: ",
+            item.vendor_id, item.device_id, item.device_type
+        );
+        match item.reason {
+            AdapterRejectReason::ApiVersionTooOld(v) => {
+                let _ = write!(
+                    out,
+                    "api {}.{}.{} < 1.1",
+                    vk::api_version_major(v),
+                    vk::api_version_minor(v),
+                    vk::api_version_patch(v)
+                );
+            }
+            AdapterRejectReason::NoGraphicsQueue => out.push_str("no_graphics_queue"),
+            AdapterRejectReason::NoSurfaceSupport => out.push_str("!surface_support"),
+            AdapterRejectReason::SoftwareAdapter => out.push_str("software"),
+            AdapterRejectReason::VirtualGpuDisallowed => out.push_str("virtual_gpu"),
+            AdapterRejectReason::InsufficientVram {
+                vram_bytes,
+                min_vram_bytes,
+            } => {
+                let _ = write!(
+                    out,
+                    "vram {} MiB < {} MiB",
+                    vram_bytes / (1024 * 1024),
+                    min_vram_bytes / (1024 * 1024)
+                );
+            }
+        }
+        out.push(')');
+    }
+    out
+}
+
 /// Executes `body` under an armed [`AcquiredImageGuard`], returning `body`'s result.
 /// Any early `Err` or unwind before `body` calls `guard.disarm()` leaves `aborted` latched `true`.
 pub fn run_acquired_frame_boundary<T>(
@@ -217,7 +441,9 @@ pub const ATLAS_STAGING_BYTES: usize = 20 << 20;
 
 pub use morf_hal_core::atlas_uploads_bytes;
 
-const FENCE_TIMEOUT_NS: u64 = 5_000_000_000;
+/// Hardware GPU fence wait ceiling (2 s), strictly below 5 s UI hang watchdogs so a stalled
+/// GPU fence transitions cleanly to device-loss fallback before tripping host UI hang guards.
+const FENCE_TIMEOUT_NS: u64 = 2_000_000_000;
 /// Longest wait for the window system to hand over an image: one frame at 10 Hz.
 ///
 /// A compositor keeps every image of a window nobody can see. The caller is the
@@ -226,8 +452,19 @@ const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000;
 /// After this many frames in a row without an image, the swapchain is rebuilt in case it is stuck.
 const MISSES_BEFORE_REBUILD: u32 = 20;
 /// Software Vulkan rasterizers (e.g. lavapipe) under SyncVal + GPU-AV run orders of magnitude slower than
-/// hardware GPUs; give `DeviceType::Cpu` adapters a generous wait budget while keeping the 5s hardware guard.
+/// hardware GPUs; give `DeviceType::Cpu` adapters a generous wait budget while keeping the 2 s hardware guard.
 const SOFTWARE_FENCE_TIMEOUT_NS: u64 = 60_000_000_000;
+
+/// Returns the `vkWaitForFences` timeout in nanoseconds for `device_type`.
+#[inline]
+#[must_use]
+const fn fence_timeout_for_device_type(device_type: DeviceType) -> u64 {
+    if matches!(device_type, DeviceType::Cpu) {
+        SOFTWARE_FENCE_TIMEOUT_NS
+    } else {
+        FENCE_TIMEOUT_NS
+    }
+}
 /// Frames the CPU may record while the GPU still runs earlier ones (each owns a command buffer, fence,
 /// quad descriptor set, acquire semaphore and two timestamp queries).
 pub const FRAMES_IN_FLIGHT: usize = 2;
@@ -1041,6 +1278,8 @@ pub struct VulkanDevice {
     /// Atomic abort latch set by [`AcquiredImageGuard::drop`] whenever a post-acquire step errors
     /// or unwinds before `vkQueueSubmit` takes ownership of the acquire semaphore.
     acquire_aborted: Arc<AtomicBool>,
+    /// Sticky device-loss latch set on fence timeout (`VK_TIMEOUT`) or `VK_ERROR_DEVICE_LOST`.
+    device_loss: DeviceLossGate,
     /// Timestamp query pool, two per slot (null when the queue cannot time); ns per tick; valid-bit mask;
     /// `(frame, GPU ns)` of the newest finished frame.
     timer: (vk::QueryPool, f64, u64, Option<(u64, u64)>),
@@ -1409,6 +1648,7 @@ impl VulkanDevice {
             sc: None,
             swapchain: None,
             acquire_aborted: Arc::new(AtomicBool::new(false)),
+            device_loss: DeviceLossGate::default(),
             timer: (vk::QueryPool::null(), 0.0, 0, None),
             compute_cap: crate::ComputeCapability::unsupported(),
             compute: None,
@@ -1426,7 +1666,7 @@ impl VulkanDevice {
         let phys = vk_res("vkEnumeratePhysicalDevices", unsafe {
             dev.instance.enumerate_physical_devices()
         })?;
-        let (mut infos, mut metas) = (Vec::new(), Vec::new());
+        let (mut infos, mut metas, mut rejected) = (Vec::new(), Vec::new(), Vec::new());
         for pd in phys {
             // SAFETY: `pd` came from `enumerate_physical_devices` on `dev.instance`.
             let (props, mem) = unsafe {
@@ -1435,16 +1675,9 @@ impl VulkanDevice {
                     dev.instance.get_physical_device_memory_properties(pd),
                 )
             };
-            if props.api_version < vk::API_VERSION_1_1 {
-                continue;
-            }
             let name = props
                 .device_name_as_c_str()
                 .map_or_else(|_| String::new(), |c| c.to_string_lossy().into_owned());
-            let heaps = mem
-                .memory_heaps
-                .get(..mem.memory_heap_count as usize)
-                .unwrap_or(&[]);
             let device_type = match props.device_type {
                 vk::PhysicalDeviceType::INTEGRATED_GPU => DeviceType::IntegratedGpu,
                 vk::PhysicalDeviceType::DISCRETE_GPU => DeviceType::DiscreteGpu,
@@ -1452,6 +1685,20 @@ impl VulkanDevice {
                 vk::PhysicalDeviceType::CPU => DeviceType::Cpu,
                 _ => DeviceType::Other,
             };
+            if props.api_version < vk::API_VERSION_1_1 {
+                rejected.push(RejectedAdapter {
+                    name,
+                    vendor_id: props.vendor_id,
+                    device_id: props.device_id,
+                    device_type,
+                    reason: AdapterRejectReason::ApiVersionTooOld(props.api_version),
+                });
+                continue;
+            }
+            let heaps = mem
+                .memory_heaps
+                .get(..mem.memory_heap_count as usize)
+                .unwrap_or(&[]);
             let vram_bytes = heaps
                 .iter()
                 .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
@@ -1493,35 +1740,67 @@ impl VulkanDevice {
         let family_of = |pd: vk::PhysicalDevice| {
             // SAFETY: `pd` is a valid physical device on `dev.instance`.
             let props = unsafe { dev.instance.get_physical_device_queue_family_properties(pd) };
-            (0u32..).zip(&props).find_map(|(i, f)| {
+            let mut saw_graphics = false;
+            for (i, f) in (0u32..).zip(&props) {
+                if !f.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+                    continue;
+                }
+                saw_graphics = true;
                 let presents = target.as_ref().is_none_or(|(wsi, surface)| {
                     // SAFETY: live physical device, in-range family index and live surface.
                     unsafe { wsi.get_physical_device_surface_support(pd, i, *surface) }
                         .unwrap_or(false)
                 });
-                (f.queue_flags.contains(vk::QueueFlags::GRAPHICS) && presents).then_some((
-                    i,
-                    f.queue_flags,
-                    f.timestamp_valid_bits,
-                ))
-            })
+                if presents {
+                    return QueueFamilyProbe::Found(i, f.queue_flags, f.timestamp_valid_bits);
+                }
+            }
+            if saw_graphics {
+                QueueFamilyProbe::NoSurfaceSupport
+            } else {
+                QueueFamilyProbe::NoGraphicsQueue
+            }
         };
         let families: Vec<_> = metas.iter().map(|(pd, ..)| family_of(*pd)).collect();
         if let Some((wsi, surface)) = target {
             // SAFETY: `surface` was created above and has no swapchain.
             unsafe { wsi.destroy_surface(surface, None) };
         }
-        let mut usable = families.iter().map(Option::is_some);
-        infos.retain(|_| usable.next().unwrap_or(false));
-        let mut metas: Vec<_> = metas
-            .into_iter()
-            .zip(families)
-            .filter_map(|(meta, family)| Some((meta, family?)))
-            .collect();
+        let mut usable_infos = Vec::with_capacity(infos.len());
+        let mut usable_metas = Vec::with_capacity(metas.len());
+        for ((info, meta), probe) in infos.into_iter().zip(metas).zip(families) {
+            match probe {
+                QueueFamilyProbe::Found(family, qflags, bits) => {
+                    usable_infos.push(info);
+                    usable_metas.push((meta, (family, qflags, bits)));
+                }
+                QueueFamilyProbe::NoGraphicsQueue => rejected.push(RejectedAdapter {
+                    name: info.name,
+                    vendor_id: info.vendor_id,
+                    device_id: info.device_id,
+                    device_type: info.device_type,
+                    reason: AdapterRejectReason::NoGraphicsQueue,
+                }),
+                QueueFamilyProbe::NoSurfaceSupport => rejected.push(RejectedAdapter {
+                    name: info.name,
+                    vendor_id: info.vendor_id,
+                    device_id: info.device_id,
+                    device_type: info.device_type,
+                    reason: AdapterRejectReason::NoSurfaceSupport,
+                }),
+            }
+        }
+        let mut infos = usable_infos;
+        let mut metas = usable_metas;
         if infos.is_empty() {
-            return Err(FfiError::NoHardwareAdapter(
-                crate::FallbackReason::NoAdaptersFound,
-            ));
+            let reason = crate::FallbackReason::NoAdaptersFound;
+            if should_log_rejected_adapters(filter) {
+                eprintln!(
+                    "[morf-hal-vulkan] {}",
+                    format_rejected_adapters_summary(reason, &rejected)
+                );
+            }
+            return Err(FfiError::NoHardwareAdapter(reason));
         }
         let allow_sw =
             std::env::var_os("MORF_ALLOW_SOFTWARE_GPU").is_some_and(|v| !v.is_empty() && v != "0");
@@ -1542,6 +1821,21 @@ impl VulkanDevice {
                 })
                 .map(|(i, _)| i),
             HardwareSelection::FallbackToCpu { reason, .. } => {
+                if should_log_rejected_adapters(filter) {
+                    for info in &infos {
+                        rejected.push(RejectedAdapter {
+                            name: info.name.clone(),
+                            vendor_id: info.vendor_id,
+                            device_id: info.device_id,
+                            device_type: info.device_type,
+                            reason: classify_filter_rejection(info, filter),
+                        });
+                    }
+                    eprintln!(
+                        "[morf-hal-vulkan] {}",
+                        format_rejected_adapters_summary(reason, &rejected)
+                    );
+                }
                 return Err(FfiError::NoHardwareAdapter(reason));
             }
         };
@@ -1823,17 +2117,19 @@ impl VulkanDevice {
     pub fn last_gpu_ns(&self) -> Option<u64> {
         self.timer.3.map(|(_, ns)| ns)
     }
+    /// Returns `true` once this logical device has observed a fence timeout or `VK_ERROR_DEVICE_LOST`.
+    #[must_use]
+    pub fn is_device_lost(&self) -> bool {
+        self.device_loss.is_lost()
+    }
+
     /// Waits until every frame in flight has finished.
     pub fn finish(&mut self) -> Result<(), FfiError> {
         (0..FRAMES_IN_FLIGHT).try_for_each(|k| self.wait_slot(k))
     }
 
     fn fence_timeout_ns(&self) -> u64 {
-        if self.adapter.device_type == DeviceType::Cpu {
-            SOFTWARE_FENCE_TIMEOUT_NS
-        } else {
-            FENCE_TIMEOUT_NS
-        }
+        fence_timeout_for_device_type(self.adapter.device_type)
     }
 
     /// How long the next acquire may wait. Once an image was missed, later frames only ask.
@@ -1845,8 +2141,33 @@ impl VulkanDevice {
         }
     }
 
+    fn wait_device_idle_bounded(&mut self, d: &ash::Device) -> Result<(), FfiError> {
+        let gate = self.device_loss.clone();
+        gate.wait_idle_bounded(
+            || self.finish(),
+            || {
+                // SAFETY: live device; `finish()` already drained every submitted frame fence.
+                unsafe { d.device_wait_idle() }
+            },
+        )
+    }
+
+    fn wait_device_idle_for_teardown(&mut self, d: &ash::Device) {
+        let gate = self.device_loss.clone();
+        gate.wait_idle_for_teardown(
+            || self.finish(),
+            || {
+                // SAFETY: live device; `finish()` already drained every submitted frame fence.
+                unsafe { d.device_wait_idle() }
+            },
+        );
+    }
+
     /// Waits for frame slot `k` (if it was submitted), resets its fence, and reads its timestamps.
     fn wait_slot(&mut self, k: usize) -> Result<(), FfiError> {
+        if self.device_loss.is_lost() {
+            return Err(vk_err("vkWaitForFences", vk::Result::ERROR_DEVICE_LOST));
+        }
         let d = self.dev()?.clone();
         let Some(&Slot { fence, frame, .. }) = self.slots.get(k) else {
             return Ok(());
@@ -1856,11 +2177,11 @@ impl VulkanDevice {
         }
         let timeout = self.fence_timeout_ns();
         // SAFETY: the slot's fence was submitted with its frame.
-        vk_res("vkWaitForFences", unsafe {
-            d.wait_for_fences(&[fence], true, timeout)
-        })?;
+        let waited = unsafe { d.wait_for_fences(&[fence], true, timeout) };
+        self.device_loss.check_fence_wait(waited)?;
         // SAFETY: the fence is signalled and no longer in use.
-        vk_res("vkResetFences", unsafe { d.reset_fences(&[fence]) })?;
+        let reset = unsafe { d.reset_fences(&[fence]) };
+        self.device_loss.check_vk_result("vkResetFences", reset)?;
         self.slots[k].frame = 0;
         // One queue: frames finish in submission order, so every frame up to `frame` is done.
         self.done = self.done.max(frame);
@@ -3157,11 +3478,11 @@ impl VulkanDevice {
         )?;
         let timeout = self.fence_timeout_ns();
         // SAFETY: the fence was just submitted.
-        vk_res("vkWaitForFences", unsafe {
-            d.wait_for_fences(&[self.fence], true, timeout)
-        })?;
+        let waited = unsafe { d.wait_for_fences(&[self.fence], true, timeout) };
+        self.device_loss.check_fence_wait(waited)?;
         // SAFETY: the fence is signalled and no longer in use.
-        vk_res("vkResetFences", unsafe { d.reset_fences(&[self.fence]) })?;
+        let reset = unsafe { d.reset_fences(&[self.fence]) };
+        self.device_loss.check_vk_result("vkResetFences", reset)?;
         Ok(out)
     }
 
@@ -3175,6 +3496,9 @@ impl VulkanDevice {
         wait_stage: vk::PipelineStageFlags,
         record: impl FnOnce(&Self, &ash::Device, vk::CommandBuffer) -> Result<R, FfiError>,
     ) -> Result<R, FfiError> {
+        if self.device_loss.is_lost() {
+            return Err(vk_err("vkQueueSubmit", vk::Result::ERROR_DEVICE_LOST));
+        }
         let d = self.dev()?;
         // SAFETY: the buffer is not pending (its fence was waited on).
         vk_res("vkResetCommandBuffer", unsafe {
@@ -3212,7 +3536,7 @@ impl VulkanDevice {
             .command_buffers(&cmds)
             .signal_semaphores(sig_sems);
         // SAFETY: executable command buffer, unsignalled fence, stack submit-info; semaphores are live.
-        vk_res("vkQueueSubmit", unsafe {
+        self.device_loss.check_vk_result("vkQueueSubmit", unsafe {
             d.queue_submit(self.queue, &[si], fence)
         })?;
         Ok(out)
@@ -4975,7 +5299,7 @@ impl VulkanDevice {
                     s.dirty |= s.missed.is_multiple_of(MISSES_BEFORE_REBUILD);
                     break;
                 }
-                Err(r) => return Err(vk_err("vkAcquireNextImageKHR", r)),
+                Err(r) => return Err(self.device_loss.record_vk_err("vkAcquireNextImageKHR", r)),
             }
         }
         if !swapchain_compatible_with_ldr(ldr, self.target_format, true, OUTPUT_FORMAT) {
@@ -5421,10 +5745,7 @@ impl VulkanDevice {
         ) else {
             return;
         };
-        // SAFETY: drains all queue work, including presentation, before destroying WSI objects.
-        unsafe {
-            let _ = d.device_wait_idle();
-        }
+        self.wait_device_idle_for_teardown(&d);
         self.release_swapchain_images(&d, &mut s);
         self.ages.reset(1, self.post.extent);
         // SAFETY: both handles belong to this device / instance, are idle, and are destroyed once (swapchain first).
@@ -5470,6 +5791,7 @@ impl VulkanDevice {
         let fence = vk_res("vkCreateFence", unsafe {
             d.create_fence(&vk::FenceCreateInfo::default(), None)
         })?;
+        let timeout = self.fence_timeout_ns();
         let mut held = 0;
         // SAFETY: live swapchain; `fence` is unsignalled before each acquire and waited on after it.
         unsafe {
@@ -5478,7 +5800,13 @@ impl VulkanDevice {
                 .is_ok()
             {
                 held += 1;
-                let _ = d.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS);
+                if self
+                    .device_loss
+                    .check_fence_wait(d.wait_for_fences(&[fence], true, timeout))
+                    .is_err()
+                {
+                    break;
+                }
                 let _ = d.reset_fences(&[fence]);
             }
             d.destroy_fence(fence, None);
@@ -5528,14 +5856,13 @@ impl VulkanDevice {
     /// Destroys the lost swapchain and `VkSurfaceKHR` (in Vulkan spec order) and recreates a fresh
     /// `VkSurfaceKHR` from the retained native window handle without tearing down [`VulkanDevice`].
     fn recreate_surface(
-        &self,
+        &mut self,
         d: &ash::Device,
         wsi: &ash::khr::surface::Instance,
         sc: &ash::khr::swapchain::Device,
         s: &mut Swapchain,
     ) -> Result<(), FfiError> {
-        // SAFETY: live device; drains presentation before destroying swapchain and surface.
-        vk_res("vkDeviceWaitIdle", unsafe { d.device_wait_idle() })?;
+        self.wait_device_idle_bounded(d)?;
         self.release_swapchain_images(d, s);
         let old_sc = core::mem::take(&mut s.handle);
         let old_surf = core::mem::take(&mut s.surface);
@@ -5571,7 +5898,9 @@ impl VulkanDevice {
             Err(res) => {
                 // SAFETY: fresh surface has no child swapchain; destroy on validation failure.
                 unsafe { wsi.destroy_surface(new_surface, None) };
-                Err(vk_err("vkGetPhysicalDeviceSurfaceSupportKHR", res))
+                Err(self
+                    .device_loss
+                    .record_vk_err("vkGetPhysicalDeviceSurfaceSupportKHR", res))
             }
         }
     }
@@ -5596,9 +5925,11 @@ impl VulkanDevice {
         s: &Swapchain,
     ) -> Result<(vk::SurfaceCapabilitiesKHR, [u32; 2]), FfiError> {
         // SAFETY: live physical device and surface.
-        let caps = vk_res("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", unsafe {
-            wsi.get_physical_device_surface_capabilities(self.phys, s.surface)
-        })?;
+        let caps = self
+            .device_loss
+            .check_vk_result("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", unsafe {
+                wsi.get_physical_device_surface_capabilities(self.phys, s.surface)
+            })?;
         let (cur, lo, hi) = (
             caps.current_extent,
             caps.min_image_extent,
@@ -5620,19 +5951,18 @@ impl VulkanDevice {
     /// not clipped: a partial present keeps every pixel it does not redraw, covered or not.
     /// Automatically recovers once from `VK_ERROR_SURFACE_LOST_KHR` by recreating `VkSurfaceKHR`.
     fn build_swapchain(
-        &self,
+        &mut self,
         wsi: &ash::khr::surface::Instance,
         sc: &ash::khr::swapchain::Device,
         s: &mut Swapchain,
     ) -> Result<(), FfiError> {
-        let d = self.dev()?;
+        let d = self.dev()?.clone();
         for attempt in 0..2 {
             if s.surface_lost || s.surface.is_null() {
-                self.recreate_surface(d, wsi, sc, s)?;
+                self.recreate_surface(&d, wsi, sc, s)?;
             } else {
-                // SAFETY: live device; drains presentation before the views and semaphores are destroyed.
-                vk_res("vkDeviceWaitIdle", unsafe { d.device_wait_idle() })?;
-                self.release_swapchain_images(d, s);
+                self.wait_device_idle_bounded(&d)?;
+                self.release_swapchain_images(&d, s);
             }
             let (caps, extent) = match self.surface_extent(wsi, s) {
                 Ok(v) => v,
@@ -5721,7 +6051,7 @@ impl VulkanDevice {
                 }
                 Err(r) => {
                     s.dirty = true;
-                    return Err(vk_err("vkCreateSwapchainKHR", r));
+                    return Err(self.device_loss.record_vk_err("vkCreateSwapchainKHR", r));
                 }
             };
             s.dirty = false;
@@ -5749,14 +6079,14 @@ impl VulkanDevice {
                 s.rebuilds + 1,
             );
             for a in &mut s.acquire {
-                *a = self.semaphore(d)?;
+                *a = self.semaphore(&d)?;
             }
             // SAFETY: live swapchain on `d`.
             let images = unsafe { sc.get_swapchain_images(handle) }.unwrap_or_default();
             for image in images {
-                let view = self.image_view(d, image, fmt.format)?;
+                let view = self.image_view(&d, image, fmt.format)?;
                 s.images.push((image, view, vk::Semaphore::null()));
-                let done = self.semaphore(d)?;
+                let done = self.semaphore(&d)?;
                 if let Some(last) = s.images.last_mut() {
                     last.2 = done;
                 }
@@ -5796,7 +6126,7 @@ impl VulkanDevice {
                 s.dirty = true;
                 Ok(())
             }
-            Err(r) => Err(vk_err("vkQueuePresentKHR", r)),
+            Err(r) => Err(self.device_loss.record_vk_err("vkQueuePresentKHR", r)),
         }
     }
 
@@ -5989,7 +6319,7 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
     }
 
     fn is_device_lost(&self) -> bool {
-        false
+        Self::is_device_lost(self)
     }
 
     fn is_fatal_error(&self, err: &FfiError) -> bool {
@@ -6196,6 +6526,12 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         self.detach_surface();
+        // Drain any remaining offscreen in-flight fences with a bounded timeout before taking
+        // `self.device`. If the device is already lost or times out here, skip unbounded
+        // `vkDeviceWaitIdle` below so teardown never wedges on a hung GPU.
+        if !self.device_loss.is_lost() {
+            let _ = self.finish();
+        }
         if let Some(d) = self.device.take() {
             let pipes = [
                 self.glyph_bake_pipe,
@@ -6214,10 +6550,14 @@ impl Drop for VulkanDevice {
             )
             .chain(self.blended_pipes.iter().map(|s| s.5))
             .chain(self.effect_shaders.iter().map(|s| s.2));
-            self.save_pipeline_cache(&d);
-            // SAFETY: every handle below was created on `d`, is destroyed exactly once, and the device is idle.
-            unsafe {
-                let _ = d.device_wait_idle();
+            if !self.device_loss.is_lost() {
+                self.save_pipeline_cache(&d);
+                // SAFETY: every handle below was created on `d`, is destroyed exactly once, and the device is idle.
+                unsafe {
+                    let _ = self
+                        .device_loss
+                        .check_vk_result("vkDeviceWaitIdle", d.device_wait_idle());
+                }
             }
             if let Some(mut comp) = self.compute.take() {
                 comp.destroy(self, &d);
@@ -8669,6 +9009,321 @@ mod composite_alpha_tests {
         assert!(
             dev.retired_buffers.is_empty(),
             "all retired buffers must be destroyed once their frame fences signal"
+        );
+    }
+
+    #[test]
+    fn fence_timeout_below_ui_hang_limit() {
+        const UI_HANG_NS: u64 = 5_000_000_000;
+        const {
+            assert!(FENCE_TIMEOUT_NS < UI_HANG_NS);
+            assert!(FENCE_TIMEOUT_NS == 2_000_000_000);
+        }
+        for hw_type in [
+            DeviceType::DiscreteGpu,
+            DeviceType::IntegratedGpu,
+            DeviceType::VirtualGpu,
+            DeviceType::Other,
+        ] {
+            let timeout = fence_timeout_for_device_type(hw_type);
+            assert!(
+                timeout < UI_HANG_NS,
+                "adapter type {hw_type:?} timeout ({timeout} ns) must stay below UI hang watchdog"
+            );
+            assert_eq!(timeout, 2_000_000_000);
+        }
+        assert_eq!(
+            fence_timeout_for_device_type(DeviceType::Cpu),
+            SOFTWARE_FENCE_TIMEOUT_NS,
+            "software rasterizer timeout must retain its extended 60 s budget"
+        );
+    }
+
+    #[test]
+    fn fence_timeout_marks_device_lost_and_skips_device_wait_idle_on_recreate_rebuild_and_teardown()
+    {
+        let gate = DeviceLossGate::default();
+        assert!(!gate.is_lost());
+
+        // 1. Healthy device drains fences first and then invokes device_wait_idle.
+        let mut drain_calls = 0usize;
+        let mut wait_idle_calls = 0usize;
+        gate.wait_idle_bounded(
+            || {
+                drain_calls += 1;
+                Ok(())
+            },
+            || {
+                wait_idle_calls += 1;
+                Ok(())
+            },
+        )
+        .expect("healthy bounded idle wait succeeds");
+        assert_eq!(drain_calls, 1);
+        assert_eq!(wait_idle_calls, 1);
+
+        // 2. Simulated fence timeout marks the device permanently lost and returns DeviceLost.
+        let timeout_err = gate
+            .check_fence_wait(Err(vk::Result::TIMEOUT))
+            .expect_err("fence timeout must fail");
+        assert_eq!(
+            timeout_err,
+            FfiError::Vulkan {
+                call: "vkWaitForFences",
+                result: VK_ERROR_DEVICE_LOST,
+            }
+        );
+        assert!(is_fatal_vulkan_error(&timeout_err));
+        assert_eq!(
+            classify_vulkan_error(&timeout_err),
+            GpuErrorClass::DeviceLost
+        );
+        assert!(gate.is_lost(), "fence timeout must latch device_lost");
+
+        // 3. Subsequent surface recreate, swapchain rebuild, and teardown MUST skip device_wait_idle.
+        for stage in ["recreate_surface", "build_swapchain"] {
+            let err = gate
+                .wait_idle_bounded(
+                    || {
+                        drain_calls += 1;
+                        Ok(())
+                    },
+                    || {
+                        wait_idle_calls += 1;
+                        Ok(())
+                    },
+                )
+                .expect_err("lost device must reject rebuild/recreate idle wait");
+            assert_eq!(
+                err,
+                FfiError::Vulkan {
+                    call: "vkDeviceWaitIdle",
+                    result: VK_ERROR_DEVICE_LOST,
+                },
+                "{stage} must return DeviceLost when already timed out"
+            );
+            assert!(is_fatal_vulkan_error(&err));
+        }
+        // Teardown paths (detach_surface + Drop) must also skip drain & device_wait_idle.
+        gate.wait_idle_for_teardown(
+            || {
+                drain_calls += 1;
+                Ok(())
+            },
+            || {
+                wait_idle_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            drain_calls, 1,
+            "lost device must not re-run fence drain on recreate/rebuild/teardown"
+        );
+        assert_eq!(
+            wait_idle_calls, 1,
+            "lost device must never invoke unbounded device_wait_idle on recreate/rebuild/teardown"
+        );
+
+        // 4. First timeout discovered during bounded rebuild drain must abort BEFORE device_wait_idle.
+        let fresh_gate = DeviceLossGate::default();
+        let mut fresh_wait_idle_calls = 0usize;
+        let err = fresh_gate
+            .wait_idle_bounded(
+                || fresh_gate.check_fence_wait(Err(vk::Result::TIMEOUT)),
+                || {
+                    fresh_wait_idle_calls += 1;
+                    Ok(())
+                },
+            )
+            .expect_err("bounded drain timeout must abort rebuild before device_wait_idle");
+        assert!(is_fatal_vulkan_error(&err));
+        assert!(fresh_gate.is_lost());
+        assert_eq!(
+            fresh_wait_idle_calls, 0,
+            "device_wait_idle must never run after bounded fence drain times out"
+        );
+
+        // 5. Direct VK_ERROR_DEVICE_LOST from any Vulkan call also latches loss and blocks wait_idle.
+        let lost_gate = DeviceLossGate::default();
+        let lost_err = lost_gate.record_vk_err("vkQueueSubmit", vk::Result::ERROR_DEVICE_LOST);
+        assert!(is_fatal_vulkan_error(&lost_err));
+        assert!(lost_gate.is_lost());
+        let mut lost_wait_idle_calls = 0usize;
+        lost_gate.wait_idle_for_teardown(
+            || Ok(()),
+            || {
+                lost_wait_idle_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(lost_wait_idle_calls, 0);
+
+        // 6. Non-loss drain failure (e.g. host OOM) during teardown still invokes device_wait_idle
+        // so healthy detach/drop drains pending GPU/presentation work before destroying handles.
+        let oom_gate = DeviceLossGate::default();
+        let mut oom_wait_idle_calls = 0usize;
+        oom_gate.wait_idle_for_teardown(
+            || {
+                Err(vk_err(
+                    "vkResetFences",
+                    vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                ))
+            },
+            || {
+                oom_wait_idle_calls += 1;
+                Ok(())
+            },
+        );
+        assert!(!oom_gate.is_lost());
+        assert_eq!(
+            oom_wait_idle_calls, 1,
+            "non-loss drain failure during teardown must still drain device_wait_idle"
+        );
+    }
+
+    #[test]
+    fn gpu_device_trait_reports_sticky_device_loss_latch() {
+        let Ok(mut dev) = VulkanDevice::new(&AdapterFilter::default()) else {
+            assert!(
+                std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+                "MORF_REQUIRE_GPU=1 set but no Vulkan 1.1+ adapter"
+            );
+            return;
+        };
+        assert!(!morf_hal_core::GpuDevice::is_device_lost(&dev));
+        let err = dev
+            .device_loss
+            .check_fence_wait(Err(vk::Result::TIMEOUT))
+            .expect_err("simulated timeout must fail with DeviceLost");
+        assert!(is_fatal_vulkan_error(&err));
+        assert!(
+            morf_hal_core::GpuDevice::is_device_lost(&dev),
+            "GpuDevice::is_device_lost must delegate to VulkanDevice::is_device_lost"
+        );
+        let finish_err = dev
+            .finish()
+            .expect_err("finish on lost device must fail fast");
+        assert!(is_fatal_vulkan_error(&finish_err));
+    }
+
+    #[test]
+    fn rejected_adapter_diagnostic_summary_formats_api_surface_and_software_reasons() {
+        let filter = AdapterFilter::default();
+        let sw_info = AdapterInfo {
+            name: String::from("llvmpipe (LLVM 19.1)"),
+            vendor_id: 0x10005,
+            device_id: 0x0000,
+            device_type: DeviceType::Cpu,
+            driver_name: String::from("0.0.1"),
+            vram_bytes: 0,
+        };
+        assert_eq!(
+            classify_filter_rejection(&sw_info, &filter),
+            AdapterRejectReason::SoftwareAdapter
+        );
+
+        let virt_info = AdapterInfo {
+            name: String::from("VirtIO-GPU Venus"),
+            vendor_id: 0x1af4,
+            device_id: 0x1050,
+            device_type: DeviceType::VirtualGpu,
+            driver_name: String::from("24.0.0"),
+            vram_bytes: 512 * 1024 * 1024,
+        };
+        assert_eq!(
+            classify_filter_rejection(&virt_info, &filter),
+            AdapterRejectReason::VirtualGpuDisallowed
+        );
+
+        let low_vram_info = AdapterInfo {
+            name: String::from("Low-VRAM GPU"),
+            vendor_id: 0x8086,
+            device_id: 0x5912,
+            device_type: DeviceType::IntegratedGpu,
+            driver_name: String::from("24.0.0"),
+            vram_bytes: 64 * 1024 * 1024,
+        };
+        let strict_filter = AdapterFilter {
+            min_vram_bytes: 256 * 1024 * 1024,
+            ..AdapterFilter::default()
+        };
+        assert_eq!(
+            classify_filter_rejection(&low_vram_info, &strict_filter),
+            AdapterRejectReason::InsufficientVram {
+                vram_bytes: 64 * 1024 * 1024,
+                min_vram_bytes: 256 * 1024 * 1024,
+            }
+        );
+
+        let rejected = vec![
+            RejectedAdapter {
+                name: String::from("Legacy GPU"),
+                vendor_id: 0x10de,
+                device_id: 0x1180,
+                device_type: DeviceType::DiscreteGpu,
+                reason: AdapterRejectReason::ApiVersionTooOld(vk::make_api_version(0, 1, 0, 250)),
+            },
+            RejectedAdapter {
+                name: String::from("Headless Compute GPU"),
+                vendor_id: 0x1002,
+                device_id: 0x73bf,
+                device_type: DeviceType::DiscreteGpu,
+                reason: AdapterRejectReason::NoSurfaceSupport,
+            },
+            RejectedAdapter {
+                name: String::from("Compute-Only Node"),
+                vendor_id: 0x1002,
+                device_id: 0x740c,
+                device_type: DeviceType::DiscreteGpu,
+                reason: AdapterRejectReason::NoGraphicsQueue,
+            },
+            RejectedAdapter {
+                name: sw_info.name.clone(),
+                vendor_id: sw_info.vendor_id,
+                device_id: sw_info.device_id,
+                device_type: sw_info.device_type,
+                reason: classify_filter_rejection(&sw_info, &filter),
+            },
+            RejectedAdapter {
+                name: low_vram_info.name.clone(),
+                vendor_id: low_vram_info.vendor_id,
+                device_id: low_vram_info.device_id,
+                device_type: low_vram_info.device_type,
+                reason: classify_filter_rejection(&low_vram_info, &strict_filter),
+            },
+        ];
+
+        let summary = format_rejected_adapters_summary(
+            crate::FallbackReason::OnlySoftwareAdapters,
+            &rejected,
+        );
+        assert!(summary.contains("OnlySoftwareAdapters"), "{summary}");
+        assert!(summary.contains("rejected 5 adapter(s)"), "{summary}");
+        assert!(summary.contains("\"Legacy GPU\""), "{summary}");
+        assert!(summary.contains("api 1.0.250 < 1.1"), "{summary}");
+        assert!(summary.contains("\"Headless Compute GPU\""), "{summary}");
+        assert!(summary.contains("!surface_support"), "{summary}");
+        assert!(summary.contains("no_graphics_queue"), "{summary}");
+        assert!(summary.contains("\"llvmpipe (LLVM 19.1)\""), "{summary}");
+        assert!(summary.contains("software"), "{summary}");
+        assert!(summary.contains("vram 64 MiB < 256 MiB"), "{summary}");
+
+        let empty_summary =
+            format_rejected_adapters_summary(crate::FallbackReason::NoAdaptersFound, &[]);
+        assert!(empty_summary.contains("NoAdaptersFound"), "{empty_summary}");
+        assert!(
+            empty_summary.contains("0 physical devices enumerated"),
+            "{empty_summary}"
+        );
+
+        assert!(should_log_rejected_adapters(&AdapterFilter::default()));
+        let force_cpu_filter = AdapterFilter {
+            min_vram_bytes: u64::MAX,
+            ..AdapterFilter::default()
+        };
+        assert!(
+            !should_log_rejected_adapters(&force_cpu_filter),
+            "min_vram_bytes == u64::MAX forces CPU intentionally and must suppress rejection log"
         );
     }
 }
