@@ -183,7 +183,7 @@ pub(crate) struct HitEntry {
     cursor: Cursor,
     tip: Option<std::sync::Arc<str>>,
     disabled: bool,
-    in_overlay: bool,
+    overlay_order: u32,
     scrollbar: Option<ScrollbarHit>,
     capture_buttons: Option<Buttons>,
     pass_through_buttons: Buttons,
@@ -195,6 +195,7 @@ pub(crate) struct HitEntry {
 struct OverlayRect {
     rect: Rect,
     pass_through_buttons: Buttons,
+    order: u32,
 }
 
 #[inline]
@@ -292,10 +293,8 @@ pub struct Ui {
     disabled_ids: Vec<Id>,
     hit_entries: Vec<HitEntry>,
     overlay_rects: Vec<OverlayRect>,
-    scratch_overlay_cmds: Vec<PaintCmd>,
-    scratch_overlay_hits: Vec<HitEntry>,
-    scratch_overlay_lanes: Vec<LaneBinding>,
-    scratch_overlay_keyed: Vec<MemoKeyedSpan>,
+    scratch_overlay: OverlayLayer,
+    scratch_overlay_pool: Vec<OverlayLayer>,
     scroll_offsets: FastMap<Id, Vec2>,
     scroll_bounds: FastMap<Id, ScrollBounds>,
     scroll_keys: FastMap<Id, u64>,
@@ -834,10 +833,8 @@ impl Ui {
             listening: std::cell::RefCell::default(),
             hit_entries: Vec::new(),
             overlay_rects: Vec::new(),
-            scratch_overlay_cmds: Vec::new(),
-            scratch_overlay_hits: Vec::new(),
-            scratch_overlay_lanes: Vec::new(),
-            scratch_overlay_keyed: Vec::new(),
+            scratch_overlay: OverlayLayer::default(),
+            scratch_overlay_pool: Vec::new(),
             scroll_offsets: FastMap::default(),
             scroll_bounds: FastMap::default(),
             scroll_keys: FastMap::default(),
@@ -992,19 +989,26 @@ impl Ui {
         )
     }
     #[inline]
-    fn over_overlay(&self, p: Vec2, btn: Option<Button>) -> bool {
-        self.overlay_rects.iter().any(|or| {
-            btn.is_none_or(|b| !or.pass_through_buttons.contains(b)) && rect_contains(or.rect, p)
+    fn top_overlay_order(&self, p: Vec2, btn: Option<Button>) -> u32 {
+        self.overlay_rects.iter().fold(0u32, |max_o, or| {
+            if or.order > max_o
+                && btn.is_none_or(|b| !or.pass_through_buttons.contains(b))
+                && rect_contains(or.rect, p)
+            {
+                or.order
+            } else {
+                max_o
+            }
         })
     }
     /// The topmost entry under `p` that overlays, disabled state, naming, and per-button
     /// pass-through masks let through.
     fn hit_at_for(&self, p: Vec2, btn: Option<Button>) -> Option<&HitEntry> {
-        let over_overlay = self.over_overlay(p, btn);
+        let min_order = self.top_overlay_order(p, btn);
         self.hit_entries.iter().rev().find(|e| {
             !e.disabled
                 && (e.id.is_named() || e.scrollbar.is_some())
-                && (e.in_overlay || !over_overlay)
+                && e.overlay_order >= min_order
                 && btn.is_none_or(|b| !e.pass_through_buttons.contains(b))
                 && e.contains(p)
         })
@@ -1219,11 +1223,11 @@ impl Ui {
                     .map_or(Cursor::Default, |e| e.cursor);
             }
             pt.and_then(|p| {
-                let over_overlay = self.over_overlay(p, None);
+                let min_order = self.top_overlay_order(p, None);
                 self.hit_entries
                     .iter()
                     .rev()
-                    .find(|e| !e.disabled && (e.in_overlay || !over_overlay) && e.contains(p))
+                    .find(|e| !e.disabled && e.overlay_order >= min_order && e.contains(p))
                     .map(|e| self.receiver(e).cursor)
             })
             .unwrap_or(Cursor::Default)
@@ -1647,7 +1651,7 @@ impl Ui {
                 if scrolls
                     && scroll_descendant_at.is_none()
                     && e.contains(p)
-                    && (e.in_overlay || !self.over_overlay(p, None))
+                    && e.overlay_order >= self.top_overlay_order(p, None)
                     && hit.id.is_named()
                     && self.ancestry.within(Some(hit.id), e.id)
                 {
@@ -1670,7 +1674,7 @@ impl Ui {
                     id: e.id,
                     at,
                     rect: e.rect,
-                    in_overlay: e.in_overlay,
+                    in_overlay: e.overlay_order > 0,
                     scrolls,
                 });
             }
@@ -2014,7 +2018,7 @@ impl Ui {
         if !hit.contains(p) {
             return Vec2::ZERO;
         }
-        if !hit.in_overlay && self.over_overlay(p, None) {
+        if hit.overlay_order < self.top_overlay_order(p, None) {
             return Vec2::ZERO;
         }
         self.last_wheel
@@ -2522,7 +2526,7 @@ impl Ui {
         if (rem_x.abs() > 0.0 || rem_y.abs() > 0.0)
             && let Some(p) = pos
         {
-            let over_overlay = self.over_overlay(p, None);
+            let min_order = self.top_overlay_order(p, None);
             let mut any_scrolled = false;
             let mut has_vertical_scrollable = false;
             for e in self.hit_entries.iter().rev() {
@@ -2532,7 +2536,7 @@ impl Ui {
                 if e.disabled || !e.id.is_named() || !e.contains(p) {
                     continue;
                 }
-                if !e.in_overlay && over_overlay {
+                if e.overlay_order < min_order {
                     continue;
                 }
                 let Some(&bounds) = self.scroll_bounds.get(&e.id) else {
@@ -2589,7 +2593,7 @@ impl Ui {
                     if e.disabled || !e.id.is_named() || !e.contains(p) {
                         continue;
                     }
-                    if !e.in_overlay && over_overlay {
+                    if e.overlay_order < min_order {
                         continue;
                     }
                     let Some(&bounds) = self.scroll_bounds.get(&e.id) else {
@@ -3061,14 +3065,9 @@ impl Ui {
 
         let mut curr_emit = std::mem::take(&mut self.slots.curr_emit);
         curr_emit.clear();
-        let mut overlay_cmds = std::mem::take(&mut self.scratch_overlay_cmds);
-        let mut overlay_hits = std::mem::take(&mut self.scratch_overlay_hits);
-        let mut overlay_lanes = std::mem::take(&mut self.scratch_overlay_lanes);
-        let mut overlay_keyed = std::mem::take(&mut self.scratch_overlay_keyed);
-        overlay_cmds.clear();
-        overlay_hits.clear();
-        overlay_lanes.clear();
-        overlay_keyed.clear();
+        let mut overlay = std::mem::take(&mut self.scratch_overlay);
+        overlay.clear();
+        let layer_pool = std::mem::take(&mut self.scratch_overlay_pool);
 
         self.keyed.begin_frame();
         self.lanes.begin_emit();
@@ -3078,10 +3077,11 @@ impl Ui {
             cache_sized,
             prev: prev_emit,
             curr: curr_emit,
-            overlay_cmds,
-            overlay_hits,
-            overlay_lanes,
-            overlay_keyed,
+            overlay,
+            nested_stack: Vec::new(),
+            deferred_overlays: Vec::new(),
+            layer_pool,
+            next_overlay_order: 1,
         };
         let mut root_ink = Ink::EMPTY;
         self.plane_ctx = PlaneContext::default();
@@ -3090,7 +3090,7 @@ impl Ui {
             owned,
             root_slot,
             None,
-            false,
+            0,
             false,
             None,
             false,
@@ -3102,65 +3102,14 @@ impl Ui {
         let EmitCtx {
             mut prev,
             mut curr,
-            mut overlay_cmds,
-            mut overlay_hits,
-            mut overlay_lanes,
-            mut overlay_keyed,
+            mut overlay,
+            nested_stack,
+            deferred_overlays,
+            layer_pool,
             ..
         } = ctx;
-
-        if let Some((tip_text, ptr)) = &self.active_tooltip
-            && !tip_text.is_empty()
-        {
-            let (sz, face) = (
-                12.0,
-                self.default_font.as_ref().and_then(|f| f.face.as_deref()),
-            );
-            let m = measure_text_with_face(face, tip_text, sz, &[]);
-            let (tw, th) = (m.w + 14.0, m.h + 8.0);
-            let (tx, ty) = (
-                (ptr.x + 12.0).clamp(0.0, (self.viewport.w - tw).max(0.0)),
-                (ptr.y + 18.0).clamp(0.0, (self.viewport.h - th).max(0.0)),
-            );
-            overlay_cmds.push(PaintCmd::Quad {
-                rect: Rect {
-                    x: tx,
-                    y: ty,
-                    w: tw,
-                    h: th,
-                },
-                radius: [6.0; 4],
-                squircle_n: 2.0,
-                fill: Some(Paint::Solid(
-                    self.resolve_color(&Fill::Role(Role::Raised))
-                        .to_linear_rgba()
-                        .to_array(),
-                )),
-                stroke: Some(morf_geometry::Border::solid(
-                    self.resolve_color(&Fill::Role(Role::Dim))
-                        .to_linear_rgba()
-                        .to_array(),
-                    1.0,
-                )),
-            });
-            overlay_cmds.push(PaintCmd::Text {
-                rect: Rect {
-                    x: tx + 7.0,
-                    y: ty + 4.0,
-                    w: m.w,
-                    h: m.h,
-                },
-                text: crate::dsl::TextStr::from(tip_text.as_str()),
-                size_px: sz,
-                color: self.ink_color(),
-                font: self.default_font.as_ref().and_then(|f| f.face.clone()),
-                weight: 400,
-                axes: Vec::new(),
-                align: TextAlign::Start,
-                max_lines: None,
-                wrap: false,
-            });
-        }
+        debug_assert!(nested_stack.is_empty());
+        debug_assert!(deferred_overlays.is_empty());
 
         // Populate interaction & layout lookup tables from the compact flat `curr` emit buffers.
         self.rects.clear();
@@ -3209,12 +3158,13 @@ impl Ui {
         for &b in &curr.lanes {
             self.lanes.record_binding(b);
         }
-        for mut b in overlay_lanes.drain(..) {
-            b.is_overlay = true;
-            self.lanes.record_binding(b);
+        if !overlay.lanes.is_empty() {
+            for mut b in overlay.lanes.drain(..) {
+                b.is_overlay = true;
+                self.lanes.record_binding(b);
+            }
+            self.lanes.shift_overlays(base_cmd_len);
         }
-        self.lanes.shift_overlays(base_cmd_len);
-
         self.last_scene.keyed.clear();
         for ms in &curr.memo_spans {
             self.last_scene.keyed.push(crate::KeyedSpan {
@@ -3223,16 +3173,69 @@ impl Ui {
                 len: ms.len as usize,
             });
         }
-        for ms in overlay_keyed.drain(..) {
+        for ms in overlay.keyed.drain(..) {
             self.last_scene.keyed.push(crate::KeyedSpan {
                 drawing: ms.drawing,
                 start: ms.start as usize + base_cmd_len,
                 len: ms.len as usize,
             });
         }
+        curr.cmds.append(&mut overlay.cmds);
+        curr.hits.append(&mut overlay.hits);
 
-        curr.cmds.append(&mut overlay_cmds);
-        curr.hits.append(&mut overlay_hits);
+        // Paint active tooltip above all overlay depths.
+        if let Some((tip_text, ptr)) = &self.active_tooltip
+            && !tip_text.is_empty()
+        {
+            let (sz, face) = (
+                12.0,
+                self.default_font.as_ref().and_then(|f| f.face.as_deref()),
+            );
+            let m = measure_text_with_face(face, tip_text, sz, &[]);
+            let (tw, th) = (m.w + 14.0, m.h + 8.0);
+            let (tx, ty) = (
+                (ptr.x + 12.0).clamp(0.0, (self.viewport.w - tw).max(0.0)),
+                (ptr.y + 18.0).clamp(0.0, (self.viewport.h - th).max(0.0)),
+            );
+            curr.cmds.push(PaintCmd::Quad {
+                rect: Rect {
+                    x: tx,
+                    y: ty,
+                    w: tw,
+                    h: th,
+                },
+                radius: [6.0; 4],
+                squircle_n: 2.0,
+                fill: Some(Paint::Solid(
+                    self.resolve_color(&Fill::Role(Role::Raised))
+                        .to_linear_rgba()
+                        .to_array(),
+                )),
+                stroke: Some(morf_geometry::Border::solid(
+                    self.resolve_color(&Fill::Role(Role::Dim))
+                        .to_linear_rgba()
+                        .to_array(),
+                    1.0,
+                )),
+            });
+            curr.cmds.push(PaintCmd::Text {
+                rect: Rect {
+                    x: tx + 7.0,
+                    y: ty + 4.0,
+                    w: m.w,
+                    h: m.h,
+                },
+                text: crate::dsl::TextStr::from(tip_text.as_str()),
+                size_px: sz,
+                color: self.ink_color(),
+                font: self.default_font.as_ref().and_then(|f| f.face.clone()),
+                weight: 400,
+                axes: Vec::new(),
+                align: TextAlign::Start,
+                max_lines: None,
+                wrap: false,
+            });
+        }
         (
             self.last_scene.commands,
             self.last_scene.groups,
@@ -3302,18 +3305,14 @@ impl Ui {
             emit: t2.elapsed(),
         };
         (
-            self.scratch_overlay_cmds,
-            self.scratch_overlay_hits,
-            self.scratch_overlay_lanes,
-            self.scratch_overlay_keyed,
+            self.scratch_overlay,
+            self.scratch_overlay_pool,
             self.frame_clipboard_out,
             self.frame_clipboard_request,
             self.frame_file_drag_out,
         ) = (
-            overlay_cmds,
-            overlay_hits,
-            overlay_lanes,
-            overlay_keyed,
+            overlay,
+            layer_pool,
             self.pending_clipboard.take(),
             std::mem::take(&mut self.pending_clipboard_request),
             self.pending_file_drag.take(),
@@ -3363,9 +3362,9 @@ impl Ui {
                 .and_then(find_hit)
                 .or_else(|| {
                     self.last_pointer.and_then(|p| {
-                        let over_overlay = self.over_overlay(p, None);
+                        let min_order = self.top_overlay_order(p, None);
                         let e = self.hit_entries.iter().rev().find(|e| {
-                            !e.disabled && (e.in_overlay || !over_overlay) && e.contains(p)
+                            !e.disabled && e.overlay_order >= min_order && e.contains(p)
                         })?;
                         Some(self.receiver(e))
                     })
@@ -3461,7 +3460,7 @@ impl Ui {
         owned: bool,
         slot_id: SlotId,
         parent: Option<Id>,
-        in_overlay: bool,
+        overlay_order: u32,
         parent_disabled: bool,
         clip_rect: Option<Rect>,
         inside_memo: bool,
@@ -3479,7 +3478,7 @@ impl Ui {
                 && s.emit.emit_frame == prev_emit_frame
                 && !s.emit.has_overlay
                 && !s.emit.has_live_shader
-                && !in_overlay
+                && overlay_order == 0
                 && s.emit.parent_id == parent
                 && s.emit.parent_disabled == parent_disabled
                 && s.emit.clip_bits == clip_bits
@@ -3610,7 +3609,7 @@ impl Ui {
                     slot_id,
                     true,
                     parent,
-                    in_overlay,
+                    overlay_order,
                     parent_disabled,
                     clip_rect,
                     inside_memo,
@@ -3629,7 +3628,7 @@ impl Ui {
                     slot_id,
                     false,
                     parent,
-                    in_overlay,
+                    overlay_order,
                     parent_disabled,
                     clip_rect,
                     inside_memo,
@@ -3648,7 +3647,7 @@ impl Ui {
                     slot_id,
                     false,
                     parent,
-                    in_overlay,
+                    overlay_order,
                     parent_disabled,
                     clip_rect,
                     inside_memo,
@@ -3669,7 +3668,7 @@ impl Ui {
             slot_id,
             false,
             parent,
-            in_overlay,
+            overlay_order,
             parent_disabled,
             clip_rect,
             inside_memo,
@@ -3688,7 +3687,7 @@ impl Ui {
         slot_id: SlotId,
         slot_is_memo: bool,
         parent: Option<Id>,
-        in_overlay: bool,
+        overlay_order: u32,
         parent_disabled: bool,
         clip_rect: Option<Rect>,
         inside_memo: bool,
@@ -3703,7 +3702,7 @@ impl Ui {
                 owned,
                 slot_id,
                 parent,
-                in_overlay,
+                overlay_order,
                 parent_disabled,
                 clip_rect,
                 inside_memo,
@@ -3719,18 +3718,28 @@ impl Ui {
         let starts = ctx.curr.snapshot_starts();
         let (nc0, ov_cmd0, ov_hit0, ov_rect0) = (
             self.last_scene.node_count,
-            ctx.overlay_cmds.len(),
-            ctx.overlay_hits.len(),
+            ctx.overlay.cmds.len(),
+            ctx.overlay.hits.len(),
             self.overlay_rects.len(),
         );
         let slot_has_overlay_desc = self.slots.slot(slot_id).has_overlay_descendant;
         let publish_memo_here =
-            slot_is_memo && !inside_memo && !in_overlay && !slot_has_overlay_desc;
+            slot_is_memo && !inside_memo && overlay_order == 0 && !slot_has_overlay_desc;
         let child_inside_memo = inside_memo || publish_memo_here;
         self.last_scene.node_count += 1;
         let laid = self.slots.slot(slot_id).layout;
+        let is_nested_overlay = overlay_order > 0 && el.overlay;
+        let order = if el.overlay {
+            if is_nested_overlay {
+                ctx.push_nested_layer();
+            }
+            ctx.alloc_overlay_order()
+        } else {
+            overlay_order
+        };
+        let deferred_mark = ctx.deferred_overlays.len();
         let (is_overlay, is_disabled, is_text, rect) = (
-            in_overlay || el.overlay,
+            order > 0,
             parent_disabled || el.disabled,
             matches!(
                 el.kind,
@@ -3738,20 +3747,17 @@ impl Ui {
             ),
             laid.rect,
         );
-        let eff_clip = if !in_overlay && el.overlay {
-            None
-        } else {
-            clip_rect
-        };
+        let eff_clip = if el.overlay { None } else { clip_rect };
         let pass_through_buttons = el
             .rare
             .as_deref()
             .and_then(|r| r.pass_through_buttons)
             .unwrap_or_default();
-        if !in_overlay && el.overlay && !el.pass_through && rect.w > 0.0 && rect.h > 0.0 {
+        if el.overlay && !el.pass_through && rect.w > 0.0 && rect.h > 0.0 {
             self.overlay_rects.push(OverlayRect {
                 rect,
                 pass_through_buttons,
+                order,
             });
         }
         let mut has_live_shader = false;
@@ -3814,7 +3820,7 @@ impl Ui {
                     cursor,
                     tip,
                     disabled: is_disabled,
-                    in_overlay: is_overlay,
+                    overlay_order: order,
                     scrollbar: None,
                     capture_buttons,
                     pass_through_buttons,
@@ -4512,7 +4518,7 @@ impl Ui {
                             drawing,
                         };
                         if is_overlay {
-                            ctx.overlay_keyed.push(span);
+                            ctx.push_overlay_keyed(span);
                         } else if !child_inside_memo {
                             ctx.curr.memo_spans.push(span);
                         }
@@ -4534,7 +4540,7 @@ impl Ui {
                         is_overlay,
                     };
                     if is_overlay {
-                        ctx.overlay_lanes.push(binding);
+                        ctx.push_overlay_lane(binding);
                     } else {
                         ctx.curr.lanes.push(binding);
                     }
@@ -4561,7 +4567,7 @@ impl Ui {
                     owned,
                     cid,
                     next_parent,
-                    is_overlay,
+                    order,
                     is_disabled,
                     child_clip,
                     child_inside_memo,
@@ -4581,7 +4587,7 @@ impl Ui {
                     owned,
                     cid,
                     next_parent,
-                    is_overlay,
+                    order,
                     is_disabled,
                     child_clip,
                     child_inside_memo,
@@ -4698,7 +4704,7 @@ impl Ui {
                                 cursor: Cursor::Pointer,
                                 tip: None,
                                 disabled: is_disabled,
-                                in_overlay: is_overlay,
+                                overlay_order: order,
                                 scrollbar: Some(ScrollbarHit {
                                     scroll_id: id,
                                     axis: Axis::Y,
@@ -4803,7 +4809,7 @@ impl Ui {
                                 cursor: Cursor::Pointer,
                                 tip: None,
                                 disabled: is_disabled,
-                                in_overlay: is_overlay,
+                                overlay_order: order,
                                 scrollbar: Some(ScrollbarHit {
                                     scroll_id: id,
                                     axis: Axis::X,
@@ -4865,10 +4871,14 @@ impl Ui {
             ctx.cmds(is_overlay).push(PaintCmd::PopLayer);
         }
 
+        if el.overlay {
+            ctx.finish_overlay_context(is_nested_overlay, deferred_mark);
+        }
+
         let has_overlay = is_overlay
             || child_has_overlay
-            || ctx.overlay_cmds.len() > ov_cmd0
-            || ctx.overlay_hits.len() > ov_hit0
+            || ctx.overlay.cmds.len() > ov_cmd0
+            || ctx.overlay.hits.len() > ov_hit0
             || self.overlay_rects.len() > ov_rect0;
         let cmd_len = ctx.curr.cmds.len() - start;
 
@@ -4923,7 +4933,7 @@ impl Ui {
             s.emit.clip_bits = rect_bits(clip_rect);
             s.emit.theme_gen = self.theme_gen;
             s.emit.plane_ctx = outer_plane_ctx;
-            s.emit.valid = !in_overlay && !has_overlay && !has_live_shader;
+            s.emit.valid = overlay_order == 0 && !has_overlay && !has_live_shader;
             s.emit.has_overlay = has_overlay;
             s.emit.has_live_shader = has_live_shader;
             s.child_shift = EmitShift::default();
@@ -5233,31 +5243,118 @@ fn step_focus_order(order: &[Id], focused: Option<Id>, reverse: bool) -> Option<
     };
     Some(order[idx])
 }
+#[derive(Default)]
+struct OverlayLayer {
+    cmds: Vec<PaintCmd>,
+    hits: Vec<HitEntry>,
+    lanes: Vec<LaneBinding>,
+    keyed: Vec<MemoKeyedSpan>,
+}
+impl OverlayLayer {
+    #[inline]
+    fn clear(&mut self) {
+        self.cmds.clear();
+        self.hits.clear();
+        self.lanes.clear();
+        self.keyed.clear();
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.cmds.is_empty()
+            && self.hits.is_empty()
+            && self.lanes.is_empty()
+            && self.keyed.is_empty()
+    }
+    fn append_from(&mut self, child: &mut Self) {
+        if child.is_empty() {
+            return;
+        }
+        let base = self.cmds.len() as u32;
+        for mut b in child.lanes.drain(..) {
+            b.cmd_idx = b.cmd_idx.saturating_add(base);
+            self.lanes.push(b);
+        }
+        for mut ms in child.keyed.drain(..) {
+            ms.start = ms.start.saturating_add(base);
+            self.keyed.push(ms);
+        }
+        self.cmds.append(&mut child.cmds);
+        self.hits.append(&mut child.hits);
+    }
+}
 struct EmitCtx {
     cache_sized: bool,
     prev: EmitBuffers,
     curr: EmitBuffers,
-    overlay_cmds: Vec<PaintCmd>,
-    overlay_hits: Vec<HitEntry>,
-    overlay_lanes: Vec<LaneBinding>,
-    overlay_keyed: Vec<MemoKeyedSpan>,
+    overlay: OverlayLayer,
+    nested_stack: Vec<OverlayLayer>,
+    deferred_overlays: Vec<OverlayLayer>,
+    layer_pool: Vec<OverlayLayer>,
+    next_overlay_order: u32,
 }
 impl EmitCtx {
     #[inline]
-    fn cmds(&mut self, ov: bool) -> &mut Vec<PaintCmd> {
-        if ov {
-            &mut self.overlay_cmds
+    fn alloc_overlay_order(&mut self) -> u32 {
+        let order = self.next_overlay_order;
+        self.next_overlay_order = self.next_overlay_order.saturating_add(1);
+        order
+    }
+    #[inline]
+    fn push_nested_layer(&mut self) {
+        let mut layer = self.layer_pool.pop().unwrap_or_default();
+        layer.clear();
+        self.nested_stack.push(layer);
+    }
+    #[inline]
+    fn finish_overlay_context(&mut self, is_nested: bool, deferred_mark: usize) {
+        if is_nested {
+            let mut my_layer = self
+                .nested_stack
+                .pop()
+                .expect("nested overlay stack balanced");
+            for mut child in self.deferred_overlays.drain(deferred_mark..) {
+                my_layer.append_from(&mut child);
+                self.layer_pool.push(child);
+            }
+            if my_layer.is_empty() {
+                self.layer_pool.push(my_layer);
+            } else {
+                self.deferred_overlays.push(my_layer);
+            }
+        } else if self.deferred_overlays.len() > deferred_mark {
+            for mut child in self.deferred_overlays.drain(deferred_mark..) {
+                self.overlay.append_from(&mut child);
+                self.layer_pool.push(child);
+            }
+        }
+    }
+    #[inline]
+    fn active_overlay_mut(&mut self) -> &mut OverlayLayer {
+        self.nested_stack.last_mut().unwrap_or(&mut self.overlay)
+    }
+    #[inline]
+    fn cmds(&mut self, is_overlay: bool) -> &mut Vec<PaintCmd> {
+        if is_overlay {
+            &mut self.active_overlay_mut().cmds
         } else {
             &mut self.curr.cmds
         }
     }
     #[inline]
-    fn hits(&mut self, ov: bool) -> &mut Vec<HitEntry> {
-        if ov {
-            &mut self.overlay_hits
+    fn hits(&mut self, is_overlay: bool) -> &mut Vec<HitEntry> {
+        if is_overlay {
+            &mut self.active_overlay_mut().hits
         } else {
             &mut self.curr.hits
         }
+    }
+    #[inline]
+    fn push_overlay_lane(&mut self, binding: LaneBinding) {
+        self.active_overlay_mut().lanes.push(binding);
+    }
+    #[inline]
+    fn push_overlay_keyed(&mut self, span: MemoKeyedSpan) {
+        self.active_overlay_mut().keyed.push(span);
     }
 }
 
@@ -6044,5 +6141,621 @@ mod hit_targets_tests {
         // Contrast: surfaces() DOES set layout_reads.any_global = true.
         let _ = ui.surfaces().count();
         assert!(ui.layout_read_global());
+    }
+}
+
+#[cfg(test)]
+mod nested_overlay_tests {
+    use super::*;
+    use crate::dsl::{A11y, CanvasKey, Len, Pin, block, canvas_keyed, col, geometry_lane, stack};
+    use crate::geometry_lane::{LaneId, LaneValue};
+
+    fn btn(w: f32, h: f32, id: &str) -> El {
+        block(w, h).control(A11y::new(id, "button")).id(id)
+    }
+
+    fn pointer_click(
+        ui: &mut Ui,
+        vp: Size,
+        pos: Vec2,
+        button: Button,
+        mut build: impl FnMut(&mut Ui) -> El,
+    ) {
+        let mask = match button {
+            Button::Primary => Buttons::PRIMARY,
+            Button::Secondary => Buttons::SECONDARY,
+            Button::Middle => Buttons::MIDDLE,
+        };
+        let press = Input {
+            pointer: PointerInput {
+                pos: Some(pos),
+                pressed: Some(button),
+                down: mask,
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        };
+        ui.begin_frame(press, vp, 0.016);
+        let el = build(ui);
+        let _ = ui.end_frame(el);
+
+        let release = Input {
+            pointer: PointerInput {
+                pos: Some(pos),
+                released: Some(button),
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        };
+        ui.begin_frame(release, vp, 0.016);
+        let el = build(ui);
+        let _ = ui.end_frame(el);
+    }
+
+    fn quad_index_with_color(cmds: &[PaintCmd], color: Color) -> Option<usize> {
+        let want = color.to_linear_rgba().to_array();
+        cmds.iter().position(|cmd| match cmd {
+            PaintCmd::Quad {
+                fill: Some(Paint::Solid(got)),
+                ..
+            } => (0..4).all(|i| (got[i] - want[i]).abs() < 1e-4),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn nested_overlay_scrim_blocks_later_outer_overlay_sibling_and_paints_above() {
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 300.0);
+        let outer_btn_color = Color::from_rgba8(210, 30, 40, 255);
+        let nested_card_color = Color::from_rgba8(20, 190, 60, 255);
+
+        let build = |_ui: &mut Ui| {
+            let scrim = block(Len::Fill, Len::Fill)
+                .capture_buttons(Buttons::PRIMARY | Buttons::MIDDLE)
+                .pass_through_buttons(Buttons::SECONDARY)
+                .id("nested.scrim");
+            let popup_card = col([btn(110.0, 32.0, "nested.item")])
+                .fill(nested_card_color)
+                .id("nested.card")
+                .overlay_at(240.0, 40.0);
+            let nested_overlay = stack([scrim, popup_card])
+                .full()
+                .overlay()
+                .pass_through_buttons(Buttons::SECONDARY);
+
+            let mut trigger = btn(120.0, 30.0, "outer.trigger");
+            trigger.children.push(nested_overlay);
+
+            let later_outer_btn = btn(160.0, 40.0, "outer.later_btn").fill(outer_btn_color);
+
+            let outer_modal = col([trigger, later_outer_btn])
+                .gap(16.0)
+                .pad(12.0)
+                .overlay_at(20.0, 20.0);
+
+            stack([btn(400.0, 300.0, "base.bg"), outer_modal]).full()
+        };
+
+        // Prime layout & emit scene.
+        let el = build(&mut ui);
+        let _ = ui.frame(el, Some(vp), Input::default(), 0.016).unwrap();
+
+        // 1. Paint z-order: nested overlay card must appear AFTER later_outer_btn.
+        let cmds = &ui.last_scene.commands;
+        let outer_idx = quad_index_with_color(cmds, outer_btn_color)
+            .expect("outer.later_btn quad must be emitted");
+        let nested_idx = quad_index_with_color(cmds, nested_card_color)
+            .expect("nested.card quad must be emitted");
+        assert!(
+            nested_idx > outer_idx,
+            "nested overlay paint command (idx {nested_idx}) must appear after later outer overlay sibling (idx {outer_idx})"
+        );
+
+        // 2. Hit-testing: primary click over later_outer_btn must hit nested.scrim, NOT later_outer_btn.
+        let later_rect = ui.rect("outer.later_btn").expect("outer.later_btn rect");
+        let later_center = Vec2::new(
+            later_rect.x + later_rect.w * 0.5,
+            later_rect.y + later_rect.h * 0.5,
+        );
+        let mut scrim_began = false;
+        let mut later_clicked = false;
+        let mut later_active = false;
+        pointer_click(&mut ui, vp, later_center, Button::Primary, |ui| {
+            if ui.edit("nested.scrim") == Some(Edit::Begin) {
+                scrim_began = true;
+            }
+            if ui.clicked("outer.later_btn") {
+                later_clicked = true;
+            }
+            if ui.active("outer.later_btn") {
+                later_active = true;
+            }
+            build(ui)
+        });
+        assert!(
+            scrim_began,
+            "clicking later_outer_btn while nested scrim is open must press nested.scrim"
+        );
+        assert!(
+            !later_clicked && !later_active,
+            "dismissing click on nested scrim must NOT activate or click later_outer_btn"
+        );
+
+        // 3. Secondary click passes through nested.scrim (pass_through_buttons(SECONDARY))
+        //    to depth-1 outer.later_btn, while still blocking depth-0 base.bg.
+        let mut later_right_clicked = false;
+        let mut base_right_clicked = false;
+        pointer_click(&mut ui, vp, later_center, Button::Secondary, |ui| {
+            if ui.clicked_with("outer.later_btn", Button::Secondary) {
+                later_right_clicked = true;
+            }
+            if ui.clicked_with("base.bg", Button::Secondary) {
+                base_right_clicked = true;
+            }
+            build(ui)
+        });
+        assert!(
+            later_right_clicked,
+            "secondary click must pass through nested.scrim to depth-1 outer.later_btn"
+        );
+        assert!(
+            !base_right_clicked,
+            "secondary click on outer overlay must not leak to depth-0 base.bg"
+        );
+
+        // 4. Clicking nested.item (depth 3 inside nested.card) succeeds.
+        let item_rect = ui.rect("nested.item").expect("nested.item rect");
+        let item_center = Vec2::new(
+            item_rect.x + item_rect.w * 0.5,
+            item_rect.y + item_rect.h * 0.5,
+        );
+        let mut item_clicked = false;
+        pointer_click(&mut ui, vp, item_center, Button::Primary, |ui| {
+            if ui.clicked("nested.item") {
+                item_clicked = true;
+            }
+            build(ui)
+        });
+        assert!(
+            item_clicked,
+            "nested.item inside nested.card must be clickable"
+        );
+    }
+
+    #[test]
+    fn nested_overlay_escapes_scrollable_outer_overlay_clip() {
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 300.0);
+        let popup_color = Color::from_rgba8(30, 120, 230, 255);
+
+        let build = |_ui: &mut Ui| {
+            // Positioned at (20, 140), completely outside the outer scroll viewport (20..140, 20..80).
+            let nested_popup = col([btn(120.0, 36.0, "nested.outside_btn")])
+                .fill(popup_color)
+                .pad(4.0)
+                .id("nested.popup")
+                .overlay_at(20.0, 140.0);
+
+            let mut trigger = btn(100.0, 30.0, "scroll.trigger");
+            trigger.children.push(nested_popup);
+
+            let scrollable_outer = col([trigger, block(100.0, 80.0), block(100.0, 80.0)])
+                .w(120.0)
+                .h(60.0)
+                .scroll_y()
+                .id("outer.scroll")
+                .overlay_at(20.0, 20.0);
+
+            stack([block(400.0, 300.0), scrollable_outer]).full()
+        };
+
+        let el = build(&mut ui);
+        let _ = ui.frame(el, Some(vp), Input::default(), 0.016).unwrap();
+
+        // Verify clip stack depth at nested.popup's PaintCmd is 0 (escaped outer scroll PushClip).
+        let mut clip_depth = 0i32;
+        let mut popup_clip_depth = None;
+        let want = popup_color.to_linear_rgba().to_array();
+        for cmd in &ui.last_scene.commands {
+            match cmd {
+                PaintCmd::PushClip(_)
+                | PaintCmd::PushRoundedClip { .. }
+                | PaintCmd::PushPathClip { .. } => clip_depth += 1,
+                PaintCmd::PopClip => clip_depth -= 1,
+                PaintCmd::Quad {
+                    fill: Some(Paint::Solid(got)),
+                    ..
+                } if (0..4).all(|i| (got[i] - want[i]).abs() < 1e-4) => {
+                    popup_clip_depth = Some(clip_depth);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(clip_depth, 0, "clip stack must be balanced at end of scene");
+        assert_eq!(
+            popup_clip_depth,
+            Some(0),
+            "nested overlay inside scrollable outer overlay must paint outside outer clip"
+        );
+
+        // Verify hit-testing is NOT clipped to the outer scroll viewport (20..140, 20..80).
+        let outside_rect = ui
+            .rect("nested.outside_btn")
+            .expect("nested.outside_btn rect");
+        assert!(
+            outside_rect.y >= 140.0,
+            "nested button must lay out outside outer scroll rect, got {outside_rect:?}"
+        );
+        let center = Vec2::new(
+            outside_rect.x + outside_rect.w * 0.5,
+            outside_rect.y + outside_rect.h * 0.5,
+        );
+        let mut clicked = false;
+        pointer_click(&mut ui, vp, center, Button::Primary, |ui| {
+            if ui.clicked("nested.outside_btn") {
+                clicked = true;
+            }
+            build(ui)
+        });
+        assert!(
+            clicked,
+            "nested overlay button outside outer scroll clip must remain clickable"
+        );
+    }
+
+    #[test]
+    fn unnamed_nested_overlay_blocks_outer_and_base_and_supports_pin_layout() {
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 300.0);
+
+        let build = |_ui: &mut Ui| {
+            // Unnamed depth-2 overlay panel pinned directly below `outer.anchor`, overlapping
+            // both `outer.later_btn` (depth 1) and protruding past the outer modal over `base.bg` (depth 0).
+            let pinned_panel = col([btn(80.0, 24.0, "nested.pinned_btn")])
+                .w(260.0)
+                .h(80.0)
+                .pad(12.0)
+                .pin(Pin::to("outer.anchor").below().gap(4.0));
+
+            let mut anchor = btn(100.0, 28.0, "outer.anchor");
+            anchor.children.push(pinned_panel);
+
+            let outer_modal = col([anchor, btn(100.0, 40.0, "outer.later_btn")])
+                .w(140.0)
+                .h(120.0)
+                .gap(8.0)
+                .pad(8.0)
+                .overlay_at(20.0, 20.0);
+
+            stack([btn(400.0, 300.0, "base.bg"), outer_modal]).full()
+        };
+
+        // Frame 1 establishes `outer.anchor` rect; Frame 2 pins against it.
+        for _ in 0..2 {
+            let el = build(&mut ui);
+            let _ = ui.frame(el, Some(vp), Input::default(), 0.016).unwrap();
+        }
+
+        // Verify pinned button laid out cleanly below `outer.anchor` (anchor y=28..56, gap=4 -> panel y=60, pad=12 -> btn y=72).
+        let anchor_rect = ui.rect("outer.anchor").expect("outer.anchor rect");
+        let pinned_btn_rect = ui
+            .rect("nested.pinned_btn")
+            .expect("nested.pinned_btn rect");
+        assert!(
+            pinned_btn_rect.y >= anchor_rect.y + anchor_rect.h,
+            "pinned nested overlay must lay out below anchor: anchor={anchor_rect:?}, btn={pinned_btn_rect:?}"
+        );
+
+        // 1. Clicking empty padding inside the unnamed depth-2 panel directly over `outer.later_btn`
+        //    must NOT leak through to depth-1 `outer.later_btn`.
+        let later_rect = ui.rect("outer.later_btn").expect("outer.later_btn rect");
+        let pad_over_later = Vec2::new(
+            later_rect.x + later_rect.w - 4.0,
+            later_rect.y + later_rect.h - 4.0,
+        );
+        let mut later_clicked = false;
+        pointer_click(&mut ui, vp, pad_over_later, Button::Primary, |ui| {
+            if ui.clicked("outer.later_btn") {
+                later_clicked = true;
+            }
+            build(ui)
+        });
+        assert!(
+            !later_clicked,
+            "unnamed depth-2 overlay rect must block clicks to depth-1 outer.later_btn underneath"
+        );
+
+        // 2. Clicking the protruding part of the depth-2 panel outside the outer modal (x=240, y=100)
+        //    must NOT leak through to depth-0 `base.bg`.
+        let protruding = Vec2::new(240.0, 100.0);
+        let mut base_clicked = false;
+        pointer_click(&mut ui, vp, protruding, Button::Primary, |ui| {
+            if ui.clicked("base.bg") {
+                base_clicked = true;
+            }
+            build(ui)
+        });
+        assert!(
+            !base_clicked,
+            "protruding depth-2 overlay rect must block clicks to depth-0 base.bg underneath"
+        );
+
+        // 3. Clicking the pinned button itself succeeds.
+        let btn_center = Vec2::new(
+            pinned_btn_rect.x + pinned_btn_rect.w * 0.5,
+            pinned_btn_rect.y + pinned_btn_rect.h * 0.5,
+        );
+        let mut pinned_clicked = false;
+        pointer_click(&mut ui, vp, btn_center, Button::Primary, |ui| {
+            if ui.clicked("nested.pinned_btn") {
+                pinned_clicked = true;
+            }
+            build(ui)
+        });
+        assert!(pinned_clicked, "pinned nested button must be clickable");
+    }
+
+    #[test]
+    fn nested_overlay_geometry_lane_and_keyed_canvas_indices_align_after_flush() {
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 300.0);
+        let outer_lane_id = LaneId::of("outer.lane");
+        let nested_lane_id = LaneId::of("nested.lane");
+        ui.set_lane(
+            outer_lane_id,
+            LaneValue::playhead(0.15, 2.0, Color::from_rgba8(120, 255, 40, 255), true),
+        );
+        ui.set_lane(
+            nested_lane_id,
+            LaneValue::playhead(0.25, 2.0, Color::from_rgba8(255, 80, 0, 255), true),
+        );
+
+        let build = || {
+            let nested = col([
+                geometry_lane(nested_lane_id).size(80.0, 20.0),
+                canvas_keyed(CanvasKey::new(42).finish(), |_r| Vec::new()).size(60.0, 20.0),
+            ])
+            .overlay_at(100.0, 100.0);
+
+            let outer = col([
+                block(60.0, 20.0).fill(Color::from_rgba8(50, 50, 50, 255)),
+                geometry_lane(outer_lane_id).size(80.0, 20.0),
+                canvas_keyed(CanvasKey::new(41).finish(), |_r| Vec::new()).size(60.0, 20.0),
+                nested,
+                block(60.0, 20.0).fill(Color::from_rgba8(90, 90, 90, 255)),
+            ])
+            .overlay_at(10.0, 10.0);
+
+            stack([
+                block(400.0, 300.0).fill(Color::from_rgba8(15, 15, 15, 255)),
+                outer,
+            ])
+            .full()
+        };
+
+        let _ = ui
+            .frame(build(), Some(vp), Input::default(), 0.016)
+            .unwrap();
+
+        // Update BOTH depth-1 and depth-2 lanes in-place without rebuilding tree:
+        // flush_geometry_lanes must patch both PaintCmd::Draws slots without double-shifting.
+        ui.set_lane(
+            outer_lane_id,
+            LaneValue::playhead(0.65, 2.0, Color::from_rgba8(255, 220, 0, 255), true),
+        );
+        ui.set_lane(
+            nested_lane_id,
+            LaneValue::playhead(0.75, 2.0, Color::from_rgba8(0, 200, 255, 255), true),
+        );
+        assert_eq!(
+            ui.flush_geometry_lanes(),
+            2,
+            "both depth-1 and depth-2 overlay lanes must patch in place at their exact flushed command indices"
+        );
+
+        // Verify both depth-1 and depth-2 keyed canvas spans point to in-bounds PaintCmd::Draws
+        // in exact stacking order: outer_keyed < later_outer_sibling < nested_keyed.
+        let later_outer_idx =
+            quad_index_with_color(&ui.last_scene.commands, Color::from_rgba8(90, 90, 90, 255))
+                .expect("later depth-1 sibling quad must be emitted");
+        assert_eq!(
+            ui.last_scene.keyed.len(),
+            2,
+            "expected both depth-1 and depth-2 keyed canvas spans, got {:?}",
+            ui.last_scene.keyed
+        );
+        let outer_keyed = ui.last_scene.keyed[0];
+        let nested_keyed = ui.last_scene.keyed[1];
+        assert!(
+            outer_keyed.start < later_outer_idx,
+            "depth-1 keyed span (start {}) must appear before later depth-1 sibling (idx {later_outer_idx})",
+            outer_keyed.start
+        );
+        assert!(
+            nested_keyed.start > later_outer_idx,
+            "depth-2 keyed span (start {}) must appear after later depth-1 sibling (idx {later_outer_idx})",
+            nested_keyed.start
+        );
+        for (label, span) in [("depth-1", outer_keyed), ("depth-2", nested_keyed)] {
+            assert!(
+                span.start + span.len <= ui.last_scene.commands.len(),
+                "{label} keyed span {span:?} out of bounds for {} cmds",
+                ui.last_scene.commands.len()
+            );
+            assert!(
+                matches!(ui.last_scene.commands[span.start], PaintCmd::Draws { .. }),
+                "{label} keyed span must point to its PaintCmd::Draws, got {:?}",
+                ui.last_scene.commands[span.start]
+            );
+        }
+    }
+
+    #[test]
+    fn sibling_modal_overlay_paints_above_and_blocks_earlier_nested_popup_scrim() {
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 300.0);
+        let popup_card_color = Color::from_rgba8(20, 190, 60, 255);
+        let submenu_color = Color::from_rgba8(230, 170, 20, 255);
+        let modal_scrim_color = Color::from_rgba8(180, 40, 200, 255);
+
+        let build = |_ui: &mut Ui| {
+            // Earlier overlay A (`popup_scrim`-shaped): depth-1 scrim wrapper containing a
+            // nested depth-2 `popup.card` which itself contains a nested depth-3 `popup.submenu`.
+            let submenu = col([btn(80.0, 28.0, "popup.sub_item")])
+                .fill(submenu_color)
+                .id("popup.submenu")
+                .overlay_at(160.0, 40.0);
+
+            let mut popup_item = btn(110.0, 36.0, "popup.item");
+            popup_item.children.push(submenu);
+
+            let popup_card = col([popup_item])
+                .fill(popup_card_color)
+                .id("popup.card")
+                .overlay_at(40.0, 40.0);
+
+            let popup_scrim = block(Len::Fill, Len::Fill)
+                .capture_buttons(Buttons::PRIMARY | Buttons::MIDDLE)
+                .pass_through_buttons(Buttons::SECONDARY)
+                .id("popup.scrim");
+
+            let earlier_popup = stack([popup_scrim, popup_card])
+                .full()
+                .overlay()
+                .pass_through_buttons(Buttons::SECONDARY);
+
+            // Later sibling depth-1 overlay B: full-viewport modal scrim + card away from popup rects.
+            let modal_scrim = block(Len::Fill, Len::Fill)
+                .fill(modal_scrim_color)
+                .capture_buttons(Buttons::PRIMARY)
+                .id("modal.scrim");
+            let modal_card = block(140.0, 80.0).nudge(220.0, 180.0).id("modal.card");
+            let later_modal = stack([modal_scrim, modal_card]).full().overlay();
+
+            stack([btn(400.0, 300.0, "base.bg"), earlier_popup, later_modal]).full()
+        };
+
+        let el = build(&mut ui);
+        let _ = ui.frame(el, Some(vp), Input::default(), 0.016).unwrap();
+
+        // 1. Paint z-order: later sibling modal.scrim MUST paint AFTER earlier popup's
+        //    depth-2 popup.card AND depth-3 popup.submenu.
+        let cmds = &ui.last_scene.commands;
+        let popup_card_idx =
+            quad_index_with_color(cmds, popup_card_color).expect("popup.card quad");
+        let submenu_idx = quad_index_with_color(cmds, submenu_color).expect("popup.submenu quad");
+        let modal_scrim_idx =
+            quad_index_with_color(cmds, modal_scrim_color).expect("modal.scrim quad");
+        assert!(
+            submenu_idx > popup_card_idx,
+            "depth-3 submenu (idx {submenu_idx}) must paint after its depth-2 parent popup.card (idx {popup_card_idx})"
+        );
+        assert!(
+            modal_scrim_idx > popup_card_idx && modal_scrim_idx > submenu_idx,
+            "later sibling modal.scrim (idx {modal_scrim_idx}) must paint after earlier popup.card (idx {popup_card_idx}) and popup.submenu (idx {submenu_idx})"
+        );
+
+        // 2. Hit-testing: clicking over earlier popup.item (depth 2) must hit modal.scrim,
+        //    NOT leak through the modal to activate popup.item.
+        let item_rect = ui.rect("popup.item").expect("popup.item rect");
+        let item_center = Vec2::new(
+            item_rect.x + item_rect.w * 0.5,
+            item_rect.y + item_rect.h * 0.5,
+        );
+        let mut modal_clicked = false;
+        let mut popup_item_clicked = false;
+        pointer_click(&mut ui, vp, item_center, Button::Primary, |ui| {
+            if ui.clicked("modal.scrim") {
+                modal_clicked = true;
+            }
+            if ui.clicked("popup.item") {
+                popup_item_clicked = true;
+            }
+            build(ui)
+        });
+        assert!(
+            modal_clicked,
+            "clicking over earlier popup.item under later sibling modal must hit modal.scrim"
+        );
+        assert!(
+            !popup_item_clicked,
+            "click must NOT leak through later sibling modal to earlier depth-2 popup.item"
+        );
+
+        // 3. Hit-testing: clicking over earlier popup.sub_item (depth 3) must ALSO hit modal.scrim.
+        let sub_rect = ui.rect("popup.sub_item").expect("popup.sub_item rect");
+        let sub_center = Vec2::new(sub_rect.x + sub_rect.w * 0.5, sub_rect.y + sub_rect.h * 0.5);
+        let mut modal_clicked_sub = false;
+        let mut sub_item_clicked = false;
+        pointer_click(&mut ui, vp, sub_center, Button::Primary, |ui| {
+            if ui.clicked("modal.scrim") {
+                modal_clicked_sub = true;
+            }
+            if ui.clicked("popup.sub_item") {
+                sub_item_clicked = true;
+            }
+            build(ui)
+        });
+        assert!(
+            modal_clicked_sub,
+            "clicking over earlier depth-3 popup.sub_item under later sibling modal must hit modal.scrim"
+        );
+        assert!(
+            !sub_item_clicked,
+            "click must NOT leak through later sibling modal to earlier depth-3 popup.sub_item"
+        );
+    }
+
+    #[test]
+    fn later_decorative_sibling_overlay_blocks_unless_pass_through() {
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 300.0);
+
+        let build = |decorative_pass_through: bool| {
+            let earlier_btn = btn(120.0, 40.0, "earlier.overlay_btn").overlay_at(40.0, 40.0);
+            let mut decorative = block(400.0, 300.0).overlay_at(0.0, 0.0);
+            if decorative_pass_through {
+                decorative = decorative.pass_through();
+            }
+            stack([block(400.0, 300.0), earlier_btn, decorative]).full()
+        };
+
+        // (a) Without `.pass_through()`, the later unnamed decorative overlay blocks clicks
+        //     to the earlier sibling `.overlay()` button underneath it.
+        let _ = ui
+            .frame(build(false), Some(vp), Input::default(), 0.016)
+            .unwrap();
+        let btn_rect = ui
+            .rect("earlier.overlay_btn")
+            .expect("earlier.overlay_btn rect");
+        let center = Vec2::new(btn_rect.x + btn_rect.w * 0.5, btn_rect.y + btn_rect.h * 0.5);
+        let mut clicked_blocked = false;
+        pointer_click(&mut ui, vp, center, Button::Primary, |ui| {
+            if ui.clicked("earlier.overlay_btn") {
+                clicked_blocked = true;
+            }
+            build(false)
+        });
+        assert!(
+            !clicked_blocked,
+            "later decorative sibling overlay without pass_through must block clicks to earlier sibling overlay"
+        );
+
+        // (b) With `.pass_through()`, clicks reach the earlier sibling `.overlay()` button.
+        let _ = ui
+            .frame(build(true), Some(vp), Input::default(), 0.016)
+            .unwrap();
+        let mut clicked_through = false;
+        pointer_click(&mut ui, vp, center, Button::Primary, |ui| {
+            if ui.clicked("earlier.overlay_btn") {
+                clicked_through = true;
+            }
+            build(true)
+        });
+        assert!(
+            clicked_through,
+            "later decorative sibling overlay with pass_through must allow clicks to reach earlier sibling overlay"
+        );
     }
 }
