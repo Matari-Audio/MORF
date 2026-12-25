@@ -35,16 +35,20 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
 "#;
 
 fn shaders() -> Vec<(String, String)> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/shaders");
-    let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
-        .expect("tests/shaders")
-        .filter_map(|e| {
-            let p = e.expect("entry").path();
-            let name = p.file_name().expect("name").to_string_lossy().into_owned();
-            if name == "chromatic.wgsl" {
-                return None;
-            }
-            Some((name, std::fs::read_to_string(&p).expect("read")))
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out: Vec<(String, String)> = ["tests/shaders", "benches/shaders"]
+        .into_iter()
+        .flat_map(|rel| {
+            std::fs::read_dir(root.join(rel))
+                .expect(rel)
+                .filter_map(|e| {
+                    let p = e.expect("entry").path();
+                    let name = p.file_name().expect("name").to_string_lossy().into_owned();
+                    if name == "chromatic.wgsl" {
+                        return None;
+                    }
+                    Some((name, std::fs::read_to_string(&p).expect("read")))
+                })
         })
         .collect();
     out.sort();
@@ -87,11 +91,14 @@ using uint = uint32_t;
 namespace metal {
 struct uint2 { uint x, y; uint2(uint a=0, uint b=0):x(a),y(b){} };
 struct uint4 { uint x, y, z, w; };
+struct _Swiz2 { float x, y; };
 struct float2 {
     float x, y;
-    float2() : x(0), y(0) {}
-    explicit float2(float s) : x(s), y(s) {}
-    float2(float a, float b) : x(a), y(b) {}
+    _Swiz2 xy, yx, xx, yy;
+    float2() : x(0), y(0), xy{0, 0}, yx{0, 0}, xx{0, 0}, yy{0, 0} {}
+    explicit float2(float s) : x(s), y(s), xy{s, s}, yx{s, s}, xx{s, s}, yy{s, s} {}
+    float2(float a, float b) : x(a), y(b), xy{a, b}, yx{b, a}, xx{a, a}, yy{b, b} {}
+    float2(_Swiz2 s) : float2(s.x, s.y) {}
     float2 operator-() const { return {-x, -y}; }
     float2 operator+(float2 o) const { return {x+o.x, y+o.y}; }
     float2 operator-(float2 o) const { return {x-o.x, y-o.y}; }
