@@ -220,15 +220,7 @@ impl<'a> TextField<'a> {
 
 fn boxed(ui: &Ui, t: &Tokens, id: Id, parts: Vec<El>) -> El {
     let state = State::interactive(ui.hovered(id), false, ui.focused(id), false);
-    let surf = plane::surface(
-        t,
-        Role::Field,
-        Role::Canvas,
-        Emphasis::Tonal,
-        state,
-        0.0,
-        0.0,
-    );
+    let surf = plane::field(t, state, 0.0);
     let row = row(parts)
         .gap(t.space.xxs)
         .align(Align::Center)

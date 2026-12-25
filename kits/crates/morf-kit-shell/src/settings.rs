@@ -7,7 +7,7 @@ use std::fmt;
 use crate::sheet;
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, GridTrack, Id, Len, col, grid, row, spacer};
-use morf_kit::plane::{self, Emphasis, Role, State};
+use morf_kit::plane::{self, State};
 use morf_kit::{Face, RadiusRole, Tokens, Tone, Type, Value, activated, ink_text};
 use morf_kit_controls::{Variant, button, close_btn, toggle};
 
@@ -427,15 +427,7 @@ fn build_common_tab(
     if state.scale_menu_open {
         trig_state = trig_state.with(State::OPEN);
     }
-    let trig_surf = plane::surface(
-        t,
-        Role::Field,
-        Role::Canvas,
-        Emphasis::Tonal,
-        trig_state,
-        hovered,
-        0.0,
-    );
+    let trig_surf = plane::field(t, trig_state, hovered);
     let chev_ink = if state.scale_menu_open {
         t.tone(Tone::Accent)
     } else {

@@ -57,11 +57,12 @@ pub use tokens::{
     Tokens, Tone, Type, TypeScale, delta_e,
 };
 pub use value::{
-    Axis, ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values, activated, commit, cycle,
-    drive, flip, snap,
+    ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values, activated, commit, cycle, drive,
+    flip, snap,
 };
 pub use value_core::AnimSet;
 
+pub use morf::Axis;
 pub use morf::theme::{AccentScope, Plane, PlaneRole, ThemeSpec};
 
 use morf::prelude::{El, IntoEl};

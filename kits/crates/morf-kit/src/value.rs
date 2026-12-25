@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use morf::prelude::{FINE_DRAG, Mods};
-use morf::{Id, Key, Ui};
+use morf::{Axis, Id, Key, Ui};
 
 use crate::behavior::{Cx, DragValue};
 use crate::snap::SnapMode;
@@ -412,19 +412,12 @@ impl Value for Ranged<'_> {
     fn end(&mut self) {}
 }
 
-/// Which pointer travel moves a control.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Axis {
-    Vertical,
-    Horizontal,
-}
-
 /// Drags `v` over the control's own extent along `axis`, or from the pressed point with `jump`.
 /// Returns the value to draw. The wheel stays with the list the control sits in.
 pub fn drive(ui: &mut Ui, v: &mut impl Value, axis: Axis, jump: bool) -> f64 {
     let drag = match axis {
-        Axis::Vertical => DragValue::vertical(),
-        Axis::Horizontal => DragValue::horizontal(),
+        Axis::Y => DragValue::vertical(),
+        Axis::X => DragValue::horizontal(),
     };
     let drag = if jump { drag.jump() } else { drag };
     Cx::new(ui).drag(v, &drag.no_wheel())

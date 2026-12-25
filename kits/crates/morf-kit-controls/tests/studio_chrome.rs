@@ -262,10 +262,6 @@ fn render_s2_icons_contact_sheet() {
         let (lock_off, _) = s2_icon_btn(ui, &t, "cs_lock", S2Icon::Lock, "Lock");
         let (hc_off, _) = audio_toggle_btn(ui, &t, "cs_hc0", AudioGlyph::HardClip, "HC", false);
         let (hc_on, _) = audio_toggle_btn(ui, &t, "cs_hc1", AudioGlyph::HardClip, "HC", true);
-        let (nm_off, _) = audio_toggle_btn(ui, &t, "cs_nm0", AudioGlyph::Normalize, "Norm", false);
-        let (nm_on, _) = audio_toggle_btn(ui, &t, "cs_nm1", AudioGlyph::Normalize, "Norm", true);
-        let (vl_off, _) = audio_toggle_btn(ui, &t, "cs_vl0", AudioGlyph::VelLength, "VL", false);
-        let (vl_on, _) = audio_toggle_btn(ui, &t, "cs_vl1", AudioGlyph::VelLength, "VL", true);
         let (sn_off, _) = audio_toggle_btn(ui, &t, "cs_sn0", AudioGlyph::Snap, "Snap", false);
         let (sn_on, _) = audio_toggle_btn(ui, &t, "cs_sn1", AudioGlyph::Snap, "Snap", true);
         let (rst_b, _) = reset_btn(ui, &t, "cs_rst", "Reset");
@@ -276,7 +272,7 @@ fn render_s2_icons_contact_sheet() {
             &t,
             row([
                 set_off, set_on, cls, ref_b, rst_b, pwr_off, pwr_on, star_off, star_on, lock_off,
-                fh_b, fw_b, hc_off, hc_on, nm_off, nm_on, vl_off, vl_on, sn_off, sn_on,
+                fh_b, fw_b, hc_off, hc_on, sn_off, sn_on,
             ])
             .gap(8.0)
             .align(Align::Center)

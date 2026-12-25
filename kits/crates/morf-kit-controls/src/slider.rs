@@ -3,15 +3,15 @@
 
 use std::borrow::Cow;
 
-use morf::Id;
 use morf::geometry::{Point, Rect};
 use morf::prelude::{A11y, Align, Color, Cursor, El, IntoEl, Len, block, col, row, spacer, stack};
 use morf::raw::{CanvasKey, Draw, Focus as _, MemoToken, Path, canvas_keyed};
+use morf::{Axis, Id};
 use morf_kit::behavior::{Cx, DragValue};
 use morf_kit::paint::{box_fade, disc, linear_fade, linear_stops, solid, stroke};
-use morf_kit::plane::{self, Emphasis, Role, State};
+use morf_kit::plane::{self, State};
 use morf_kit::{
-    Axis, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, at, drive, ink_text,
+    Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, at, drive, ink_text,
 };
 
 /// Fixed vertical pointer travel (px) for a full 0..=1 sweep of [`drag_value`],
@@ -58,7 +58,7 @@ impl SliderStyle {
     #[must_use]
     pub const fn studio() -> Self {
         Self {
-            axis: Axis::Horizontal,
+            axis: Axis::X,
             rail: 0.28,
             round: true,
             gradient: false,
@@ -100,7 +100,7 @@ impl SliderStyle {
         let round = t.radius.control > 0.0;
         let hairline = t.chrome.hairline();
         Self {
-            axis: Axis::Horizontal,
+            axis: Axis::X,
             rail: if round { 0.28 } else { 1.0 },
             round,
             gradient: t.chrome.gradient_accent,
@@ -135,7 +135,7 @@ impl SliderStyle {
 
     #[must_use]
     pub const fn vertical(mut self) -> Self {
-        self.axis = Axis::Vertical;
+        self.axis = Axis::Y;
         self
     }
 }
@@ -359,7 +359,7 @@ impl SliderFace<'_> {
 
 impl IntoEl for SliderFace<'_> {
     fn into_el(self) -> El {
-        let vertical = self.args.style.axis == Axis::Vertical;
+        let vertical = self.args.style.axis == Axis::Y;
         let pal = resolve_rail(self.t, &self.args);
         let key = rail_key(self.t, &self.args, &pal);
         let el = rail_canvas(self.t, self.args, pal, key);
@@ -527,7 +527,7 @@ fn rail_canvas(t: &Tokens, a: RailArgs, p: RailPalette, key: u64) -> El {
         t.radius.control,
         t.chrome.gradient_tail.clamp(0.08, 0.9),
     );
-    let vertical = s.axis == Axis::Vertical;
+    let vertical = s.axis == Axis::Y;
     let (norm, polarity, origin) = (a.norm, a.polarity, a.origin);
     canvas_keyed(key, move |r| {
         let cross = if vertical { r.w } else { r.h };
@@ -654,7 +654,7 @@ fn rail_canvas(t: &Tokens, a: RailArgs, p: RailPalette, key: u64) -> El {
 }
 
 fn rail(t: &Tokens, a: RailArgs, p: RailPalette, key: u64) -> El {
-    let vertical = a.style.axis == Axis::Vertical;
+    let vertical = a.style.axis == Axis::Y;
     let el = rail_canvas(t, a, p, key);
     if vertical {
         el.w(t.size.control).h(Len::Fill)
@@ -678,7 +678,7 @@ impl IntoEl for Slider<'_> {
         };
         let pal = resolve_rail(t, &args);
         let rkey = rail_key(t, &args, &pal);
-        let cursor = if self.style.axis == Axis::Vertical {
+        let cursor = if self.style.axis == Axis::Y {
             Cursor::NsResize
         } else {
             Cursor::EwResize
@@ -748,7 +748,7 @@ pub fn fader<'t>(
     under: El,
     jump: bool,
 ) -> Fader<'t> {
-    let norm = drive(ui, v, Axis::Vertical, jump);
+    let norm = drive(ui, v, Axis::Y, jump);
     Fader {
         said: said(ui, v),
         ..fader_at(ui, t, v.hit_id(), norm, under)
@@ -919,15 +919,7 @@ impl IntoEl for Readout<'_> {
     fn into_el(self) -> El {
         let t = self.t;
         let state = State::interactive(self.hover > 0.0, false, self.focus, false);
-        let surf = plane::surface(
-            t,
-            Role::Field,
-            Role::Canvas,
-            Emphasis::Tonal,
-            state,
-            self.hover,
-            0.0,
-        );
+        let surf = plane::field(t, state, self.hover);
         let build = move |name: Cow<'static, str>, text: String, a11y: bool| {
             let mut parts = Vec::new();
             let said = if a11y {
@@ -1053,7 +1045,7 @@ pub struct Wedge<'t> {
 
 /// Builds a horizontal right-triangle gain ramp slider bound to `v`.
 pub fn wedge<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> Wedge<'t> {
-    let norm = drive(ui, v, Axis::Horizontal, true);
+    let norm = drive(ui, v, Axis::X, true);
     let id = v.hit_id();
     Wedge {
         t,
@@ -1200,7 +1192,7 @@ pub struct PanWedges<'t> {
 
 /// Builds a dual-triangle center-out stereo panner bound to `v` (`0.5` = center).
 pub fn pan_wedges<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> PanWedges<'t> {
-    let norm = drive(ui, v, Axis::Horizontal, true);
+    let norm = drive(ui, v, Axis::X, true);
     let id = v.hit_id();
     PanWedges {
         t,
@@ -1371,7 +1363,7 @@ pub fn fader_meter<'t>(
     v: &mut impl Value,
     peaks: [f32; 2],
 ) -> FaderMeter<'t> {
-    let norm = drive(ui, v, Axis::Vertical, false);
+    let norm = drive(ui, v, Axis::Y, false);
     let id = v.hit_id();
     FaderMeter {
         t,
@@ -1670,7 +1662,7 @@ pub struct PanBar<'t> {
 
 /// Builds a compact square horizontal pan bar bound to `v` (`0.5` = centre).
 pub fn pan_bar<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> PanBar<'t> {
-    let norm = drive(ui, v, Axis::Horizontal, true);
+    let norm = drive(ui, v, Axis::X, true);
     let id = v.hit_id();
     PanBar {
         t,
@@ -1773,7 +1765,7 @@ pub struct SendBar<'t> {
 
 /// Builds a compact square horizontal fill bar bound to `v` (`0..=1`).
 pub fn send_bar<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> SendBar<'t> {
-    let norm = drive(ui, v, Axis::Horizontal, true);
+    let norm = drive(ui, v, Axis::X, true);
     let id = v.hit_id();
     SendBar {
         t,
