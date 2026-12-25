@@ -106,10 +106,6 @@ trait HostBackend {
     fn shared(&self) -> &Arc<MetapluginParams>;
     fn select_all_mods(&self) -> TestMods;
 
-    /// Pump host loop (when embedded on the host thread) and wait until `frames_built` advances by
-    /// at least `min_delta` frames.
-    fn pump_and_wait_frames(&mut self, min_delta: u64);
-
     /// Pump host loop / sleep briefly until `pred` returns `true` or `timeout` expires.
     fn wait_until(&mut self, timeout: Duration, pred: impl FnMut(&mut Self) -> bool) -> bool;
 
@@ -173,6 +169,10 @@ fn snap<H: HostBackend>(h: &H) -> ContractSnapshot {
     h.probe().snapshot()
 }
 
+fn wait_for<H: HostBackend>(h: &mut H, pred: impl FnMut(&mut H) -> bool) -> bool {
+    h.wait_until(INTERACTION_TIMEOUT, pred)
+}
+
 fn widget_center<H: HostBackend>(h: &mut H, id: &str) -> (f32, f32) {
     let ok = h.wait_until(LAYOUT_UPDATE_TIMEOUT, |host| {
         host.probe().snapshot().center_of(id).is_some()
@@ -184,24 +184,25 @@ fn widget_center<H: HostBackend>(h: &mut H, id: &str) -> (f32, f32) {
         .expect("widget center available")
 }
 
+/// Sleep slightly past MORF's double-click window (`morf::DEFAULT_DOUBLE_CLICK_MAX_SECS`, 0.50 s)
+/// so consecutive primary presses at the same coordinates never coalesce into a double-click.
+fn past_double_click() {
+    thread::sleep(Duration::from_secs_f64(
+        morf::DEFAULT_DOUBLE_CLICK_MAX_SECS + 0.05,
+    ));
+}
+
 fn click_at<H: HostBackend>(h: &mut H, button: u8, lx: f32, ly: f32, mods: TestMods) {
     h.move_pointer(lx, ly, mods);
-    h.pump_and_wait_frames(1);
     h.pointer_down(button, lx, ly, mods);
-    h.pump_and_wait_frames(1);
     h.pointer_up(button, lx, ly, mods);
-    h.pump_and_wait_frames(1);
 }
 
 fn double_click_at<H: HostBackend>(h: &mut H, lx: f32, ly: f32) {
     let none = TestMods::default();
     h.move_pointer(lx, ly, none);
-    h.pump_and_wait_frames(1);
-    // Keep both presses tight (at most one pump between clicks) so slow software-GPU CI runners
-    // stay well within MORF's `DOUBLE_CLICK_MAX_SECS` (0.35 s) window.
     h.pointer_down(1, lx, ly, none);
     h.pointer_up(1, lx, ly, none);
-    h.pump_and_wait_frames(1);
     h.pointer_down(1, lx, ly, none);
     h.pointer_up(1, lx, ly, none);
 }
@@ -218,7 +219,6 @@ fn type_ascii<H: HostBackend>(h: &mut H, text: &str) {
             ..TestMods::default()
         };
         h.send_key_to_plugin(TestKey::Char(ch), mods);
-        h.pump_and_wait_frames(1);
     }
 }
 
@@ -276,8 +276,17 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // -------------------------------------------------------------------------
     // Scenario 1: Focus non-stealing (REAPER/Bitwig contract) + platform protocol
     // -------------------------------------------------------------------------
+    let none = TestMods::default();
     assert_os_focus(h, FocusOwner::HostParent, "initial host focus");
-    click_widget(h, "knob_gain", 1, TestMods::default());
+    let frames_before_knob_click = snap(h).frames_built;
+    click_widget(h, "knob_gain", 1, none);
+    assert!(
+        wait_for(h, |h| {
+            let s = snap(h);
+            s.frames_built >= frames_before_knob_click + 2 && !s.knob_gain_active
+        }),
+        "[{plat}] clicking knob_gain did not finish processing press+release"
+    );
     assert!(
         !snap(h).focus_is_text,
         "[{plat}] clicking knob_gain must not enter text focus"
@@ -311,22 +320,16 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // Select-all + Backspace clears default text.
     let select_all = h.select_all_mods();
     h.send_key_to_plugin(TestKey::Char('a'), select_all);
-    h.pump_and_wait_frames(1);
     h.send_key_to_plugin(TestKey::Backspace, TestMods::default());
-    h.pump_and_wait_frames(1);
 
     // Type "Abc", Backspace -> "Ab", Left + 'X' -> "AXb", Home + '1' -> "1AXb", End + '9' -> "1AXb9".
     type_ascii(h, "Abc");
     h.send_key_to_plugin(TestKey::Backspace, TestMods::default());
-    h.pump_and_wait_frames(1);
     h.send_key_to_plugin(TestKey::Left, TestMods::default());
-    h.pump_and_wait_frames(1);
     type_ascii(h, "X");
     h.send_key_to_plugin(TestKey::Home, TestMods::default());
-    h.pump_and_wait_frames(1);
     type_ascii(h, "1");
     h.send_key_to_plugin(TestKey::End, TestMods::default());
-    h.pump_and_wait_frames(1);
     type_ascii(h, "9");
 
     let commits_before = snap(h).note_commits;
@@ -383,16 +386,14 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
 
     // Multi-byte UTF-8 char-boundary Backspace + commit.
     h.shared().set_note_text("Café");
-    h.pump_and_wait_frames(2);
-    click_widget(h, "note_input", 1, TestMods::default());
-    assert!(h.wait_until(INTERACTION_TIMEOUT, |host| {
-        host.probe().snapshot().focus_is_text
-    }));
-    h.send_key_to_plugin(TestKey::Backspace, TestMods::default());
-    h.pump_and_wait_frames(1);
-    h.send_key_to_plugin(TestKey::Enter, TestMods::default());
-    assert!(h.wait_until(INTERACTION_TIMEOUT, |host| {
-        !host.probe().snapshot().focus_is_text
+    click_widget(h, "note_input", 1, none);
+    assert!(wait_for(h, |h| snap(h).focus_is_text));
+    let utf8_commits_before = snap(h).note_commits;
+    h.send_key_to_plugin(TestKey::Backspace, none);
+    h.send_key_to_plugin(TestKey::Enter, none);
+    assert!(wait_for(h, |h| {
+        let s = snap(h);
+        s.note_commits > utf8_commits_before && !s.focus_is_text
     }));
     assert_eq!(
         h.shared().note_text_string(),
@@ -401,7 +402,6 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     );
     // Restore canonical test note for lifecycle reopen check.
     h.shared().set_note_text("1AXb9");
-    h.pump_and_wait_frames(1);
     println!(
         "[os_host_interaction] PASS [{plat}] 2/8 Text input typing, navigation, UTF-8 & focus release"
     );
@@ -476,40 +476,40 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     let gain_start = h.shared().gain_db.value();
 
     // Normal downward drag by 40px (0.0 dB -> ~-17.14 dB, well inside [-48, +12] dB without clamping).
-    h.move_pointer(gx, gy, TestMods::default());
-    h.pump_and_wait_frames(1);
-    h.pointer_down(1, gx, gy, TestMods::default());
-    h.pump_and_wait_frames(1);
+    h.move_pointer(gx, gy, none);
+    h.pointer_down(1, gx, gy, none);
     for step in 1..=5 {
-        h.move_pointer(gx, gy + (step as f32) * 8.0, TestMods::default());
-        h.pump_and_wait_frames(1);
+        h.move_pointer(gx, gy + (step as f32) * 8.0, none);
     }
-    h.pointer_up(1, gx, gy + 40.0, TestMods::default());
-    h.pump_and_wait_frames(1);
+    h.pointer_up(1, gx, gy + 40.0, none);
+    assert!(
+        wait_for(h, |h| !snap(h).knob_gain_active
+            && (h.shared().gain_db.value() - gain_start).abs() > 10.0),
+        "[{plat}] normal downward drag on knob_gain must lower gain >10 dB ({gain_start} -> {})",
+        h.shared().gain_db.value()
+    );
     let gain_after_normal = h.shared().gain_db.value();
     let delta_normal = (gain_after_normal - gain_start).abs();
-    assert!(
-        delta_normal > 10.0,
-        "[{plat}] normal downward drag on knob_gain must lower gain >10 dB ({gain_start} -> {gain_after_normal})"
-    );
 
     // Shift fine-drag upward by 40px, starting offset inside the 56x56 dial so it is not coalesced
     // as a double-click with the previous press at `(gx, gy)`.
     let shift = TestMods {
         shift: true,
-        ..TestMods::default()
+        ..none
     };
     let (fx, fy) = (gx + 10.0, gy + 10.0);
     h.move_pointer(fx, fy, shift);
-    h.pump_and_wait_frames(1);
     h.pointer_down(1, fx, fy, shift);
-    h.pump_and_wait_frames(1);
     for step in 1..=5 {
         h.move_pointer(fx, fy - (step as f32) * 8.0, shift);
-        h.pump_and_wait_frames(1);
     }
     h.pointer_up(1, fx, fy - 40.0, shift);
-    h.pump_and_wait_frames(1);
+    assert!(
+        wait_for(h, |h| !snap(h).knob_gain_active
+            && (h.shared().gain_db.value() - gain_after_normal).abs() > 0.5),
+        "[{plat}] Shift fine-drag on knob_gain did not move gain >0.5 dB ({gain_after_normal} -> {})",
+        h.shared().gain_db.value()
+    );
     let gain_after_fine = h.shared().gain_db.value();
     let delta_fine = (gain_after_fine - gain_after_normal).abs();
     let s_fine = snap(h);
@@ -523,76 +523,80 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     );
 
     // Alt-click reset to default (0.0 dB).
-    let alt = TestMods {
-        alt: true,
-        ..TestMods::default()
-    };
+    let alt = TestMods { alt: true, ..none };
     click_at(h, 1, gx, gy, alt);
     assert!(
-        h.shared().gain_db.value().abs() < 0.05,
+        wait_for(h, |h| !snap(h).knob_gain_active
+            && h.shared().gain_db.value().abs() < 0.05),
         "[{plat}] Alt-click on knob_gain must reset to 0.0 dB (got {})",
         h.shared().gain_db.value()
     );
 
-    // Drag away, then double-click reset to default (0.0 dB).
-    h.move_pointer(gx, gy, TestMods::default());
-    h.pump_and_wait_frames(1);
-    h.pointer_down(1, gx, gy, TestMods::default());
-    h.pump_and_wait_frames(1);
-    h.move_pointer(gx, gy - 36.0, TestMods::default());
-    h.pump_and_wait_frames(1);
-    h.pointer_up(1, gx, gy - 36.0, TestMods::default());
-    h.pump_and_wait_frames(1);
+    // Drag away, then double-click reset to default (0.0 dB). Separate this primary press at
+    // `(gx, gy)` from the Alt-click above so `Ui::clock_s` advances past the double-click window.
+    past_double_click();
+    h.pointer_down(1, gx, gy, none);
     assert!(
-        h.shared().gain_db.value() > 4.0,
-        "[{plat}] pre-double-click drag must move gain away from 0.0 dB"
+        wait_for(h, |h| snap(h).knob_gain_active),
+        "[{plat}] pre-double-click press must activate knob_gain"
+    );
+    h.move_pointer(gx, gy - 36.0, none);
+    h.pointer_up(1, gx, gy - 36.0, none);
+    assert!(
+        wait_for(h, |h| !snap(h).knob_gain_active
+            && h.shared().gain_db.value() > 4.0),
+        "[{plat}] pre-double-click drag must move gain away from 0.0 dB (got {})",
+        h.shared().gain_db.value()
     );
     let (dcx, dcy) = (gx - 10.0, gy - 10.0);
     double_click_at(h, dcx, dcy);
-    let reset_ok = h.wait_until(INTERACTION_TIMEOUT, |host| {
-        host.shared().gain_db.value().abs() < 0.05
-    });
     assert!(
-        reset_ok,
+        wait_for(h, |h| !snap(h).knob_gain_active
+            && h.shared().gain_db.value().abs() < 0.05),
         "[{plat}] double-click on knob_gain must reset to 0.0 dB (got {})",
         h.shared().gain_db.value()
     );
 
     // Drag capture outside window bounds (-60, -40) and clean release outside.
-    h.move_pointer(gx, gy, TestMods::default());
-    h.pump_and_wait_frames(1);
-    h.pointer_down(1, gx, gy, TestMods::default());
-    h.pump_and_wait_frames(1);
+    h.move_pointer(gx, gy, none);
+    h.pointer_down(1, gx, gy, none);
     assert!(
-        snap(h).knob_gain_active,
+        wait_for(h, |h| snap(h).knob_gain_active),
         "[{plat}] knob_gain must be active while held"
     );
-    h.move_pointer(-60.0, -40.0, TestMods::default());
-    h.pump_and_wait_frames(1);
+    h.move_pointer(-60.0, -40.0, none);
     assert!(
+        wait_for(h, |h| snap(h).knob_gain_active
+            && h.shared().gain_db.value() > 2.0),
+        "[{plat}] dragging past top edge must keep drag capture and update gain (active={}, gain={})",
         snap(h).knob_gain_active,
-        "[{plat}] knob_gain must keep drag capture outside window bounds"
+        h.shared().gain_db.value()
     );
+    h.pointer_up(1, -60.0, -40.0, none);
     assert!(
-        h.shared().gain_db.value() > 2.0,
-        "[{plat}] dragging past top edge must continue updating gain"
-    );
-    h.pointer_up(1, -60.0, -40.0, TestMods::default());
-    h.pump_and_wait_frames(1);
-    assert!(
-        !snap(h).knob_gain_active,
+        wait_for(h, |h| !snap(h).knob_gain_active),
         "[{plat}] releasing outside window bounds must cleanly terminate drag capture"
     );
 
-    // Reset via Alt-click, then verify wheel up increments gain.
-    click_at(h, 1, gx, gy, alt);
-    let gain_before_wheel = h.shared().gain_db.value();
-    h.move_pointer(gx, gy, TestMods::default());
-    h.pump_and_wait_frames(1);
-    h.wheel(0.0, 1.0, gx, gy, TestMods::default());
-    h.pump_and_wait_frames(1);
+    // Reset via Alt-click (separated from the press at `(gx, gy)` above), then verify wheel up.
+    past_double_click();
+    h.pointer_down(1, gx, gy, alt);
     assert!(
-        h.shared().gain_db.value() > gain_before_wheel + 0.5,
+        wait_for(h, |h| snap(h).knob_gain_active),
+        "[{plat}] Alt-click press before wheel check must activate knob_gain"
+    );
+    h.pointer_up(1, gx, gy, alt);
+    assert!(
+        wait_for(h, |h| !snap(h).knob_gain_active
+            && h.shared().gain_db.value().abs() < 0.05),
+        "[{plat}] Alt-click before wheel check must reset knob_gain to 0.0 dB (got {})",
+        h.shared().gain_db.value()
+    );
+    let gain_before_wheel = h.shared().gain_db.value();
+    h.move_pointer(gx, gy, none);
+    h.wheel(0.0, 1.0, gx, gy, none);
+    assert!(
+        wait_for(h, |h| h.shared().gain_db.value() > gain_before_wheel + 0.5),
         "[{plat}] wheel up over knob_gain must increment gain ({gain_before_wheel} -> {})",
         h.shared().gain_db.value()
     );
@@ -604,27 +608,23 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // Scenario 5: Vertical & horizontal OS wheel scroll containers
     // -------------------------------------------------------------------------
     let (svx, svy) = widget_center(h, "scroll_contract_v");
-    h.move_pointer(svx, svy, TestMods::default());
-    h.pump_and_wait_frames(1);
+    h.move_pointer(svx, svy, none);
     for _ in 0..3 {
-        h.wheel(0.0, -1.0, svx, svy, TestMods::default());
-        h.pump_and_wait_frames(1);
+        h.wheel(0.0, -1.0, svx, svy, none);
     }
     assert!(
-        snap(h).scroll_v_y > 0.0,
+        wait_for(h, |h| snap(h).scroll_v_y > 0.0),
         "[{plat}] vertical wheel over scroll_contract_v must advance scroll_v_y (got {})",
         snap(h).scroll_v_y
     );
 
     let (shx, shy) = widget_center(h, "scroll_contract_h");
-    h.move_pointer(shx, shy, TestMods::default());
-    h.pump_and_wait_frames(1);
+    h.move_pointer(shx, shy, none);
     for _ in 0..3 {
-        h.wheel(1.0, 0.0, shx, shy, TestMods::default());
-        h.pump_and_wait_frames(1);
+        h.wheel(1.0, 0.0, shx, shy, none);
     }
     assert!(
-        snap(h).scroll_h_x > 0.0,
+        wait_for(h, |h| snap(h).scroll_h_x > 0.0),
         "[{plat}] horizontal wheel over scroll_contract_h must advance scroll_h_x (got {})",
         snap(h).scroll_h_x
     );
@@ -634,11 +634,11 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // Scenario 6: Context menu open + pick + Esc dismiss + outside-click
     //             dismiss without click-through to ctx_bg_btn
     // -------------------------------------------------------------------------
-    click_widget(h, "ctx_bg_btn", 1, TestMods::default());
-    assert_eq!(
-        snap(h).ctx_bg_clicks,
-        1,
-        "[{plat}] baseline click on ctx_bg_btn must register"
+    click_widget(h, "ctx_bg_btn", 1, none);
+    assert!(
+        wait_for(h, |h| snap(h).ctx_bg_clicks == 1),
+        "[{plat}] baseline click on ctx_bg_btn must register (got {})",
+        snap(h).ctx_bg_clicks
     );
 
     // Right-click opens context menu, pick "Boost Gain".
@@ -813,11 +813,11 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     );
     // Verify reopened window still processes real OS pointer clicks cleanly.
     let bg_before = snap(h).ctx_bg_clicks;
-    click_widget(h, "ctx_bg_btn", 1, TestMods::default());
-    assert_eq!(
-        snap(h).ctx_bg_clicks,
-        bg_before + 1,
-        "[{plat}] reopened editor must remain interactive to OS clicks"
+    click_widget(h, "ctx_bg_btn", 1, none);
+    assert!(
+        wait_for(h, |h| snap(h).ctx_bg_clicks == bg_before + 1),
+        "[{plat}] reopened editor must remain interactive to OS clicks (before={bg_before}, now={})",
+        snap(h).ctx_bg_clicks
     );
     println!("[os_host_interaction] PASS [{plat}] 8/8 Resize, DPI 1.5x, close & reopen lifecycle");
 }
@@ -1348,13 +1348,6 @@ mod x11_host {
             }
         }
 
-        fn pump_and_wait_frames(&mut self, min_delta: u64) {
-            let target = self.probe.snapshot().frames_built + min_delta.max(1);
-            let _ = self.wait_until(Duration::from_secs(2), |host| {
-                host.probe.snapshot().frames_built >= target
-            });
-        }
-
         fn wait_until(
             &mut self,
             timeout: Duration,
@@ -1538,13 +1531,11 @@ mod x11_host {
                 XResizeWindow(self.dpy, self.parent, pw, ph);
                 XSync(self.dpy, 0);
             }
-            self.pump_and_wait_frames(1);
         }
 
         fn set_scale_factor(&mut self, scale: f64) {
             self.scale = scale;
             self.editor.set_scale_factor(scale);
-            self.pump_and_wait_frames(1);
         }
 
         fn reopen_embedded(&mut self) {
@@ -1626,6 +1617,18 @@ mod x11_host {
             assert!(
                 found && popup_win != 0,
                 "failed to locate live X11 popup window titled \"MORF Metaplugin Popup\""
+            );
+            // Synchronize one editor-loop iteration on `self.child` (hover `toggle_popup` ->
+            // `ctx_bg_btn`) so the popup's initial layout frame finishes presenting before sending
+            // events to `popup_win`.
+            let frames_before = self.probe.snapshot().frames_built;
+            let (bx, by) = widget_center(self, "ctx_bg_btn");
+            self.move_pointer(bx, by, TestMods::default());
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    host.probe.snapshot().frames_built > frames_before
+                }),
+                "main X11 editor loop did not advance after popup opened"
             );
             let (px, py) = self.to_phys(lx, ly);
             let t_mov = self.next_time();
@@ -1722,10 +1725,17 @@ mod x11_host {
                 }
                 XSync(self.dpy, 0);
             }
-            // Trigger a pointer move to confirm the embedded loop remains responsive after _XEMBED.
-            let (gx, gy) = widget_center(self, "knob_gain");
-            self.move_pointer(gx + 1.0, gy, TestMods::default());
-            self.pump_and_wait_frames(1);
+            // Move pointer off `knob_gain` onto a different widget so a hover-target change
+            // triggers a real frame and proves the embedded loop stays responsive after `_XEMBED`.
+            let frames_before = self.probe.snapshot().frames_built;
+            let (bx, by) = widget_center(self, "ctx_bg_btn");
+            self.move_pointer(bx, by, TestMods::default());
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    host.probe.snapshot().frames_built > frames_before
+                }),
+                "embedded X11 loop became unresponsive after _XEMBED ClientMessages"
+            );
         }
     }
 }
@@ -2136,13 +2146,6 @@ mod win32_host {
             }
         }
 
-        fn pump_and_wait_frames(&mut self, min_delta: u64) {
-            let target = self.probe.snapshot().frames_built + min_delta.max(1);
-            let _ = self.wait_until(Duration::from_secs(2), |host| {
-                host.probe.snapshot().frames_built >= target
-            });
-        }
-
         fn wait_until(
             &mut self,
             timeout: Duration,
@@ -2309,13 +2312,11 @@ mod win32_host {
             unsafe {
                 MoveWindow(self.parent, 40, 40, pw + 32, ph + 56, 1);
             }
-            self.pump_and_wait_frames(1);
         }
 
         fn set_scale_factor(&mut self, scale: f64) {
             self.scale = scale;
             self.editor.set_scale_factor(scale);
-            self.pump_and_wait_frames(1);
         }
 
         fn reopen_embedded(&mut self) {
@@ -2879,13 +2880,6 @@ mod appkit_host {
             }
         }
 
-        fn pump_and_wait_frames(&mut self, min_delta: u64) {
-            let target = self.probe.snapshot().frames_built + min_delta.max(1);
-            let _ = self.wait_until(Duration::from_secs(2), |host| {
-                host.probe.snapshot().frames_built >= target
-            });
-        }
-
         fn wait_until(
             &mut self,
             timeout: Duration,
@@ -3127,12 +3121,10 @@ mod appkit_host {
                 let f: unsafe extern "C" fn(Id, Sel, NsSize) = transmute(objc_msgSend as *const ());
                 f(self.window, sel("setContentSize:"), size);
             }
-            self.pump_and_wait_frames(1);
         }
 
         fn set_scale_factor(&mut self, scale: f64) {
             self.editor.set_scale_factor(scale);
-            self.pump_and_wait_frames(1);
         }
 
         fn reopen_embedded(&mut self) {
