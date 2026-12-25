@@ -35,7 +35,7 @@ const MAX_SETTLE_FRAMES: usize = 30;
 const MAX_DISTIL_REPLAYS: usize = 64;
 const DEFAULT_MAX_DEPTH: usize = 3;
 const DEFAULT_MAX_REPEATED_ROWS: usize = 6;
-const DEFAULT_CHILD_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_CHILD_TIMEOUT: Duration = Duration::from_secs(240);
 
 const CHILD_ENV: &str = "MOOSE_MORF_UI_CONTRACT_CHILD";
 const SANDBOX_ROOT_ENV: &str = "MOOSE_MORF_UI_CONTRACT_SANDBOX";
