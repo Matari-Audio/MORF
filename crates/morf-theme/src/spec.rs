@@ -4,6 +4,8 @@
 //! colour follows from those. The solvers run against all five planes, so an illegible theme cannot
 //! be built: a ground too close to mid grey, black or white slides until the law holds.
 
+use std::cell::RefCell;
+
 use crate::contrast::{
     AA_TEXT, NON_TEXT, QUANTUM, fit, ink_on, readable, wash_away, worst_contrast,
 };
@@ -206,9 +208,96 @@ pub fn wash(hover: f32, press: f32) -> f32 {
     unit(hover) * HOVER_WASH + unit(press) * PRESS_WASH
 }
 
+const DERIVE_CACHE_CAP: usize = 8;
+
+/// Bit-exact cache key for [`ThemeSpec`], keeping `-0.0`, `+0.0`, `NaN`, and 1-ULP shifts distinct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeriveKey {
+    seed: [u32; 5],
+    contrast: u32,
+    primary: [u32; 5],
+    secondary: Option<[u32; 5]>,
+    tertiary: Option<[u32; 5]>,
+}
+
+impl DeriveKey {
+    #[inline]
+    fn from_spec(spec: &ThemeSpec) -> Self {
+        let color = |c: Color| {
+            [
+                c.0.l.to_bits(),
+                c.0.c.to_bits(),
+                c.0.h.to_bits(),
+                c.0.a.to_bits(),
+                c.hdr_gain().to_bits(),
+            ]
+        };
+        Self {
+            seed: color(spec.seed),
+            contrast: spec.contrast.to_bits(),
+            primary: color(spec.primary),
+            secondary: spec.secondary.map(color),
+            tertiary: spec.tertiary.map(color),
+        }
+    }
+}
+
+/// Fixed-size LRU cache with no heap allocation or drop glue (safe across dynamic library unload).
+struct DeriveCache {
+    entries: [Option<(DeriveKey, ColorTokens)>; DERIVE_CACHE_CAP],
+    order: [u8; DERIVE_CACHE_CAP],
+}
+
+impl DeriveCache {
+    const fn new() -> Self {
+        Self {
+            entries: [None; DERIVE_CACHE_CAP],
+            order: [0, 1, 2, 3, 4, 5, 6, 7],
+        }
+    }
+
+    fn get(&mut self, key: &DeriveKey) -> Option<ColorTokens> {
+        for pos in 0..DERIVE_CACHE_CAP {
+            let slot = usize::from(self.order[pos]);
+            let Some((cached_key, tokens)) = &self.entries[slot] else {
+                break;
+            };
+            if cached_key == key {
+                if pos > 0 {
+                    self.order[..=pos].rotate_right(1);
+                }
+                return Some(*tokens);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: DeriveKey, tokens: &ColorTokens) {
+        self.order.rotate_right(1);
+        let slot = usize::from(self.order[0]);
+        self.entries[slot] = Some((key, *tokens));
+    }
+}
+
+const _: () = assert!(!std::mem::needs_drop::<RefCell<DeriveCache>>());
+
+thread_local! {
+    static DERIVE_CACHE: RefCell<DeriveCache> = const { RefCell::new(DeriveCache::new()) };
+}
+
 /// Derives every colour from `spec`. Pure and total: any input gives a theme that meets the law.
 #[must_use]
 pub fn derive(spec: &ThemeSpec) -> ColorTokens {
+    let key = DeriveKey::from_spec(spec);
+    if let Some(tokens) = DERIVE_CACHE.with_borrow_mut(|cache| cache.get(&key)) {
+        return tokens;
+    }
+    let tokens = derive_uncached(spec);
+    DERIVE_CACHE.with_borrow_mut(|cache| cache.insert(key, &tokens));
+    tokens
+}
+
+fn derive_uncached(spec: &ThemeSpec) -> ColorTokens {
     let spec = spec.sanitized();
     let seed = spec.seed.0;
     let light = seed.l > LIGHT_GROUND;
@@ -485,5 +574,230 @@ mod tests {
                 );
             }
         });
+    }
+
+    fn color_bit_eq(a: Color, b: Color) -> bool {
+        a.0.l.to_bits() == b.0.l.to_bits()
+            && a.0.c.to_bits() == b.0.c.to_bits()
+            && a.0.h.to_bits() == b.0.h.to_bits()
+            && a.0.a.to_bits() == b.0.a.to_bits()
+            && a.hdr_gain().to_bits() == b.hdr_gain().to_bits()
+    }
+
+    fn tokens_bit_eq(a: &ColorTokens, b: &ColorTokens) -> bool {
+        a.light == b.light
+            && a.planes()
+                .iter()
+                .zip(b.planes().iter())
+                .all(|(&x, &y)| color_bit_eq(x, y))
+            && color_bit_eq(a.field, b.field)
+            && color_bit_eq(a.ink, b.ink)
+            && color_bit_eq(a.dim, b.dim)
+            && color_bit_eq(a.hairline, b.hairline)
+            && color_bit_eq(a.edge, b.edge)
+            && AccentScope::ALL.iter().all(|&scope| {
+                let (xa, xb) = (a.accent(scope), b.accent(scope));
+                color_bit_eq(xa.fill, xb.fill)
+                    && color_bit_eq(xa.text, xb.text)
+                    && color_bit_eq(xa.on, xb.on)
+            })
+    }
+
+    #[test]
+    fn cached_derive_is_bit_identical_to_uncached() {
+        let specs = [
+            ThemeSpec::new(
+                Color::oklch(0.18, 0.01, 240.0),
+                Color::oklch(0.68, 0.14, 235.0),
+            ),
+            ThemeSpec::new(
+                Color::oklch(0.94, 0.01, 90.0),
+                Color::oklch(0.52, 0.16, 25.0),
+            ),
+            ThemeSpec {
+                contrast: 1.25,
+                secondary: Some(Color::oklch(0.72, 0.15, 145.0)),
+                tertiary: Some(Color::oklch(0.64, 0.18, 310.0)),
+                ..ThemeSpec::new(
+                    Color::oklch(0.22, 0.02, 260.0),
+                    Color::oklch(0.70, 0.16, 40.0),
+                )
+            },
+            ThemeSpec {
+                contrast: 0.85,
+                secondary: Some(Color::oklch(0.45, 0.14, 200.0)),
+                ..ThemeSpec::new(
+                    Color::oklch(0.88, 0.02, 30.0),
+                    Color::oklch(0.48, 0.17, 340.0),
+                )
+            },
+        ];
+        for spec in &specs {
+            let expected = derive_uncached(spec);
+            let miss = derive(spec);
+            let hit = derive(spec);
+            assert!(
+                tokens_bit_eq(&miss, &expected),
+                "miss mismatch for {spec:?}"
+            );
+            assert!(tokens_bit_eq(&hit, &expected), "hit mismatch for {spec:?}");
+        }
+        // Re-query all specs after filling multiple slots to verify multi-entry cache hits.
+        for spec in &specs {
+            let expected = derive_uncached(spec);
+            let cached = derive(spec);
+            assert!(
+                tokens_bit_eq(&cached, &expected),
+                "re-query mismatch for {spec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_evicts_cleanly_past_capacity_without_stale_hits() {
+        let specs: Vec<ThemeSpec> = (0..16)
+            .map(|i| {
+                let light = i % 2 == 1;
+                let seed_l = if light {
+                    0.82 + (i as f32) * 0.008
+                } else {
+                    0.14 + (i as f32) * 0.012
+                };
+                ThemeSpec {
+                    contrast: 0.80 + (i as f32) * 0.04,
+                    secondary: (i % 3 == 0)
+                        .then(|| Color::oklch(0.66, 0.13, (i as f32 * 37.0) % 360.0)),
+                    ..ThemeSpec::new(
+                        Color::oklch(seed_l, 0.015, (i as f32) * 22.5),
+                        Color::oklch(0.65, 0.15, (i as f32 * 53.0) % 360.0),
+                    )
+                }
+            })
+            .collect();
+        let expected: Vec<ColorTokens> = specs.iter().map(derive_uncached).collect();
+
+        // Populate 16 distinct entries (> 8 capacity), forcing evictions.
+        for (spec, want) in specs.iter().zip(&expected) {
+            let got = derive(spec);
+            assert!(
+                tokens_bit_eq(&got, want),
+                "initial pass mismatch for {spec:?}"
+            );
+        }
+        // Verify the 8 most-recently-used entries are resident and the oldest 8 were evicted.
+        DERIVE_CACHE.with_borrow_mut(|cache| {
+            for spec in &specs[8..] {
+                assert!(
+                    cache.get(&DeriveKey::from_spec(spec)).is_some(),
+                    "expected recent entry to remain cached: {spec:?}"
+                );
+            }
+            for spec in &specs[..8] {
+                assert!(
+                    cache.get(&DeriveKey::from_spec(spec)).is_none(),
+                    "expected evicted entry to be absent: {spec:?}"
+                );
+            }
+        });
+        // Re-derive every spec in reverse order; evicted keys must recompute accurately.
+        for (spec, want) in specs.iter().zip(&expected).rev() {
+            let got = derive(spec);
+            assert!(
+                tokens_bit_eq(&got, want),
+                "reverse pass mismatch for {spec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_distinguishes_signed_zero_ulps_and_nans() {
+        // -0.0 vs +0.0 hue produces distinct sign bits in uncached derivation and must not alias.
+        let pos_zero = ThemeSpec::new(
+            Color::oklch(0.20, 0.0, 0.0),
+            Color::oklch(0.68, 0.14, 235.0),
+        );
+        let neg_zero = ThemeSpec::new(
+            Color::oklch(0.20, 0.0, -0.0),
+            Color::oklch(0.68, 0.14, 235.0),
+        );
+        assert_ne!(
+            DeriveKey::from_spec(&pos_zero),
+            DeriveKey::from_spec(&neg_zero)
+        );
+        let want_pos = derive_uncached(&pos_zero);
+        let want_neg = derive_uncached(&neg_zero);
+        assert!(
+            !tokens_bit_eq(&want_pos, &want_neg),
+            "expected -0.0 and +0.0 hue to differ in output sign bit"
+        );
+        assert!(tokens_bit_eq(&derive(&pos_zero), &want_pos));
+        assert!(tokens_bit_eq(&derive(&neg_zero), &want_neg));
+        assert!(tokens_bit_eq(&derive(&pos_zero), &want_pos));
+
+        // 1-ULP shifts on seed lightness, contrast, and primary hue must not collide.
+        let base = ThemeSpec::new(
+            Color::oklch(0.20, 0.015, 220.0),
+            Color::oklch(0.68, 0.14, 235.0),
+        );
+        let next_ulp = |v: f32| f32::from_bits(v.to_bits() + 1);
+        let shifted_specs = [
+            ThemeSpec {
+                seed: Color::oklch(next_ulp(0.20), 0.015, 220.0),
+                ..base
+            },
+            ThemeSpec {
+                contrast: next_ulp(1.0),
+                ..base
+            },
+            ThemeSpec {
+                primary: Color::oklch(0.68, 0.14, next_ulp(235.0)),
+                ..base
+            },
+        ];
+        let want_base = derive_uncached(&base);
+        assert!(tokens_bit_eq(&derive(&base), &want_base));
+        for shifted in &shifted_specs {
+            let want_shifted = derive_uncached(shifted);
+            assert!(
+                !tokens_bit_eq(&want_base, &want_shifted),
+                "expected 1-ULP shift to change output for {shifted:?}"
+            );
+            assert!(tokens_bit_eq(&derive(shifted), &want_shifted));
+            assert!(tokens_bit_eq(&derive(&base), &want_base));
+        }
+
+        // Distinct NaN payloads must stay well-defined and match uncached output.
+        let nan_a = f32::from_bits(0x7fc0_0001);
+        let nan_b = f32::from_bits(0x7fc0_0002);
+        let spec_nan_a = ThemeSpec {
+            contrast: nan_a,
+            ..ThemeSpec::new(
+                Color::oklch(nan_a, 0.01, 200.0),
+                Color::oklch(0.68, 0.14, 235.0),
+            )
+        };
+        let spec_nan_b = ThemeSpec {
+            contrast: nan_b,
+            ..ThemeSpec::new(
+                Color::oklch(nan_b, 0.01, 200.0),
+                Color::oklch(0.68, 0.14, 235.0),
+            )
+        };
+        assert_ne!(
+            DeriveKey::from_spec(&spec_nan_a),
+            DeriveKey::from_spec(&spec_nan_b)
+        );
+        assert!(tokens_bit_eq(
+            &derive(&spec_nan_a),
+            &derive_uncached(&spec_nan_a)
+        ));
+        assert!(tokens_bit_eq(
+            &derive(&spec_nan_a),
+            &derive_uncached(&spec_nan_a)
+        ));
+        assert!(tokens_bit_eq(
+            &derive(&spec_nan_b),
+            &derive_uncached(&spec_nan_b)
+        ));
     }
 }
