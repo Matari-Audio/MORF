@@ -13,11 +13,10 @@ use std::sync::{
 };
 
 use moose_morf::{
-    Backdrop, EditorWindows, GpuActiveBackend, GpuSceneEncoder, MorfEditor, NativeEvent, NativeKey,
-    NativeMods, ParentWindow, Placement, PluginEditor, PluginWindowManager, PresentConfig,
-    UserIntent, WindowCaps, WindowRequest,
+    Backdrop, EditorWindows, GpuSceneEncoder, MorfEditor, NativeEvent, NativeKey, NativeMods,
+    ParentWindow, Placement, PluginEditor, PluginWindowManager, UserIntent, WindowCaps,
+    WindowRequest,
 };
-use morf::gpu::linear_to_srgb;
 use morf::prelude::*;
 use morf::raw::*;
 use morf_hal_native::{FrameDamage, Split};
@@ -360,98 +359,104 @@ fn bug1b_multi_tile_damage_with_layer_preserves_gap_content_on_gpu() {
     );
 
     // End-to-end live Vulkan differential check against CPU SoftwareRenderer when available.
-    struct TwoCornerView {
-        phase: Arc<AtomicUsize>,
-    }
-    impl View for TwoCornerView {
-        fn changed(&mut self) -> bool {
-            true
+    #[cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
+    {
+        use moose_morf::{GpuActiveBackend, PresentConfig};
+        use morf::gpu::linear_to_srgb;
+
+        struct TwoCornerView {
+            phase: Arc<AtomicUsize>,
         }
-        fn build(&mut self, _ui: &mut Ui) -> El {
-            let p = self.phase.load(Ordering::Acquire);
-            let c1 = if p % 2 == 0 {
-                Color::oklch(0.6, 0.2, 25.0)
-            } else {
-                Color::oklch(0.75, 0.2, 145.0)
-            };
-            let c2 = if p % 2 == 0 {
-                Color::oklch(0.55, 0.18, 250.0)
-            } else {
-                Color::oklch(0.8, 0.16, 85.0)
-            };
-            stack([
-                block(320.0, 200.0).fill(Color::oklch(0.15, 0.01, 260.0)),
-                col([
-                    block(1.0, 8.0),
-                    row([block(8.0, 1.0), block(32.0, 32.0).fill(c1)]),
-                    block(1.0, 36.0),
-                    row([
-                        block(120.0, 1.0),
-                        block(80.0, 48.0).fill(Color::oklch(0.78, 0.18, 160.0)),
-                    ]),
-                    block(1.0, 32.0),
-                    row([block(272.0, 1.0), block(32.0, 32.0).fill(c2).opacity(0.6)]),
+        impl View for TwoCornerView {
+            fn changed(&mut self) -> bool {
+                true
+            }
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                let p = self.phase.load(Ordering::Acquire);
+                let c1 = if p % 2 == 0 {
+                    Color::oklch(0.6, 0.2, 25.0)
+                } else {
+                    Color::oklch(0.75, 0.2, 145.0)
+                };
+                let c2 = if p % 2 == 0 {
+                    Color::oklch(0.55, 0.18, 250.0)
+                } else {
+                    Color::oklch(0.8, 0.16, 85.0)
+                };
+                stack([
+                    block(320.0, 200.0).fill(Color::oklch(0.15, 0.01, 260.0)),
+                    col([
+                        block(1.0, 8.0),
+                        row([block(8.0, 1.0), block(32.0, 32.0).fill(c1)]),
+                        block(1.0, 36.0),
+                        row([
+                            block(120.0, 1.0),
+                            block(80.0, 48.0).fill(Color::oklch(0.78, 0.18, 160.0)),
+                        ]),
+                        block(1.0, 32.0),
+                        row([block(272.0, 1.0), block(32.0, 32.0).fill(c2).opacity(0.6)]),
+                    ])
+                    .w(320.0)
+                    .h(200.0),
                 ])
                 .w(320.0)
-                .h(200.0),
-            ])
-            .w(320.0)
-            .h(200.0)
-        }
-    }
-    let phase = Arc::new(AtomicUsize::new(0));
-    let mut ed = MorfEditor::open(
-        ParentWindow::Headless,
-        320,
-        200,
-        1.0,
-        "Bug1b",
-        TwoCornerView {
-            phase: Arc::clone(&phase),
-        },
-    )
-    .expect("open");
-    if ed.gpu_backend() == GpuActiveBackend::Vulkan {
-        ed.set_present_config(Some(PresentConfig::default()));
-        assert!(ed.tick(1.0 / 60.0).expect("frame 0"));
-        phase.store(1, Ordering::Release);
-        assert!(ed.tick(1.0 / 60.0).expect("frame 1 partial multi-tile"));
-        let mut cpu_pm = Pixmap::new(320, 200);
-        SoftwareRenderer::new(320, 200).render_scene_scaled(
-            ed.driver().ui().scene(),
-            1.0,
-            &mut cpu_pm,
-        );
-        let dev = ed
-            .gpu_presenter_mut()
-            .vulkan_device_mut()
-            .expect("vulkan device");
-        let gpu = dev.read_target_linear().expect("gpu readback");
-        let px_i = 100 * 320 + 160;
-        let g = gpu[px_i];
-        let a = g[3].clamp(0.0, 1.0);
-        let unpre = |c: f32| {
-            if a > 1e-6 {
-                (c / a).clamp(0.0, 1.0)
-            } else {
-                0.0
+                .h(200.0)
             }
-        };
-        let gpu_srgb = [
-            (linear_to_srgb(unpre(g[0])) * 255.0).round() as u8,
-            (linear_to_srgb(unpre(g[1])) * 255.0).round() as u8,
-            (linear_to_srgb(unpre(g[2])) * 255.0).round() as u8,
-        ];
-        let cpu_srgb = &cpu_pm.data()[px_i * 4..px_i * 4 + 3];
-        for c in 0..3 {
-            let diff = (i16::from(gpu_srgb[c]) - i16::from(cpu_srgb[c])).abs();
-            assert!(
-                diff <= 3,
-                "gap pixel channel {c} corrupted on multi-tile GPU frame: gpu={gpu_srgb:?} cpu={cpu_srgb:?}"
-            );
         }
+        let phase = Arc::new(AtomicUsize::new(0));
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            200,
+            1.0,
+            "Bug1b",
+            TwoCornerView {
+                phase: Arc::clone(&phase),
+            },
+        )
+        .expect("open");
+        if ed.gpu_backend() == GpuActiveBackend::Vulkan {
+            ed.set_present_config(Some(PresentConfig::default()));
+            assert!(ed.tick(1.0 / 60.0).expect("frame 0"));
+            phase.store(1, Ordering::Release);
+            assert!(ed.tick(1.0 / 60.0).expect("frame 1 partial multi-tile"));
+            let mut cpu_pm = Pixmap::new(320, 200);
+            SoftwareRenderer::new(320, 200).render_scene_scaled(
+                ed.driver().ui().scene(),
+                1.0,
+                &mut cpu_pm,
+            );
+            let dev = ed
+                .gpu_presenter_mut()
+                .vulkan_device_mut()
+                .expect("vulkan device");
+            let gpu = dev.read_target_linear().expect("gpu readback");
+            let px_i = 100 * 320 + 160;
+            let g = gpu[px_i];
+            let a = g[3].clamp(0.0, 1.0);
+            let unpre = |c: f32| {
+                if a > 1e-6 {
+                    (c / a).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            };
+            let gpu_srgb = [
+                (linear_to_srgb(unpre(g[0])) * 255.0).round() as u8,
+                (linear_to_srgb(unpre(g[1])) * 255.0).round() as u8,
+                (linear_to_srgb(unpre(g[2])) * 255.0).round() as u8,
+            ];
+            let cpu_srgb = &cpu_pm.data()[px_i * 4..px_i * 4 + 3];
+            for c in 0..3 {
+                let diff = (i16::from(gpu_srgb[c]) - i16::from(cpu_srgb[c])).abs();
+                assert!(
+                    diff <= 3,
+                    "gap pixel channel {c} corrupted on multi-tile GPU frame: gpu={gpu_srgb:?} cpu={cpu_srgb:?}"
+                );
+            }
+        }
+        ed.close();
     }
-    ed.close();
 }
 
 // ============================================================================
