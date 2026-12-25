@@ -278,14 +278,17 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
     // -------------------------------------------------------------------------
     let none = TestMods::default();
     assert_os_focus(h, FocusOwner::HostParent, "initial host focus");
-    let frames_before_knob_click = snap(h).frames_built;
-    click_widget(h, "knob_gain", 1, none);
+    let (kx, ky) = widget_center(h, "knob_gain");
+    h.move_pointer(kx, ky, none);
+    h.pointer_down(1, kx, ky, none);
     assert!(
-        wait_for(h, |h| {
-            let s = snap(h);
-            s.frames_built >= frames_before_knob_click + 2 && !s.knob_gain_active
-        }),
-        "[{plat}] clicking knob_gain did not finish processing press+release"
+        wait_for(h, |h| snap(h).knob_gain_active),
+        "[{plat}] pressing knob_gain did not activate pointer capture"
+    );
+    h.pointer_up(1, kx, ky, none);
+    assert!(
+        wait_for(h, |h| !snap(h).knob_gain_active),
+        "[{plat}] releasing knob_gain did not clear pointer capture"
     );
     assert!(
         !snap(h).focus_is_text,
@@ -1326,6 +1329,48 @@ mod x11_host {
                 found
             }
         }
+
+        /// Prove the embedded X11 loop processes a fresh pointer event sent *after* prior async
+        /// X11 traffic rather than being satisfied by any stale in-flight frame.
+        ///
+        /// Moves onto a distinct hover target (`target_id`) with Shift held so `Driver::advance`
+        /// must rebuild (`hover_target_would_change`) and publish `last_mods = (true, false, false, false)`,
+        /// then moves onto `restore_id` with cleared modifiers so subsequent checks see clean state.
+        fn sync_event_loop_roundtrip(&mut self, target_id: &str, restore_id: &str, context: &str) {
+            debug_assert_ne!(target_id, restore_id);
+            let before = self.probe.snapshot();
+            assert_eq!(
+                before.last_mods,
+                (false, false, false, false),
+                "{context}: expected cleared modifiers before X11 roundtrip probe"
+            );
+            let probe_mods = TestMods {
+                shift: true,
+                ..TestMods::default()
+            };
+            let (tx, ty) = widget_center(self, target_id);
+            self.move_pointer(tx, ty, probe_mods);
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    let s = host.probe.snapshot();
+                    s.frames_built > before.frames_built
+                        && s.last_mods == (true, false, false, false)
+                }),
+                "{context} (did not observe probe Shift modifier on `{target_id}`; last_mods={:?})",
+                self.probe.snapshot().last_mods
+            );
+            let after_probe = self.probe.snapshot().frames_built;
+            let (rx, ry) = widget_center(self, restore_id);
+            self.move_pointer(rx, ry, TestMods::default());
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    let s = host.probe.snapshot();
+                    s.frames_built > after_probe && s.last_mods == (false, false, false, false)
+                }),
+                "{context} (did not restore cleared modifiers on `{restore_id}`; last_mods={:?})",
+                self.probe.snapshot().last_mods
+            );
+        }
     }
 
     impl HostBackend for X11Host {
@@ -1618,17 +1663,13 @@ mod x11_host {
                 found && popup_win != 0,
                 "failed to locate live X11 popup window titled \"MORF Metaplugin Popup\""
             );
-            // Synchronize one editor-loop iteration on `self.child` (hover `toggle_popup` ->
-            // `ctx_bg_btn`) so the popup's initial layout frame finishes presenting before sending
-            // events to `popup_win`.
-            let frames_before = self.probe.snapshot().frames_built;
-            let (bx, by) = widget_center(self, "ctx_bg_btn");
-            self.move_pointer(bx, by, TestMods::default());
-            assert!(
-                self.wait_until(INTERACTION_TIMEOUT, |host| {
-                    host.probe.snapshot().frames_built > frames_before
-                }),
-                "main X11 editor loop did not advance after popup opened"
+            // Synchronize a causal editor-loop round-trip on `self.child` (hover `toggle_popup` ->
+            // `ctx_bg_btn` -> `ctx_target`) so the popup's initial layout frame finishes presenting
+            // before sending events to `popup_win`, without being fooled by an in-flight frame.
+            self.sync_event_loop_roundtrip(
+                "ctx_bg_btn",
+                "ctx_target",
+                "main X11 editor loop did not advance after popup opened",
             );
             let (px, py) = self.to_phys(lx, ly);
             let t_mov = self.next_time();
@@ -1725,16 +1766,12 @@ mod x11_host {
                 }
                 XSync(self.dpy, 0);
             }
-            // Move pointer off `knob_gain` onto a different widget so a hover-target change
-            // triggers a real frame and proves the embedded loop stays responsive after `_XEMBED`.
-            let frames_before = self.probe.snapshot().frames_built;
-            let (bx, by) = widget_center(self, "ctx_bg_btn");
-            self.move_pointer(bx, by, TestMods::default());
-            assert!(
-                self.wait_until(INTERACTION_TIMEOUT, |host| {
-                    host.probe.snapshot().frames_built > frames_before
-                }),
-                "embedded X11 loop became unresponsive after _XEMBED ClientMessages"
+            // Move pointer off `knob_gain` onto distinct hover targets with a causal modifier
+            // round-trip so a stale in-flight frame cannot mask a hung loop after `_XEMBED`.
+            self.sync_event_loop_roundtrip(
+                "ctx_bg_btn",
+                "ctx_target",
+                "embedded X11 loop became unresponsive after _XEMBED ClientMessages",
             );
         }
     }
