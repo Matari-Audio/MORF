@@ -834,6 +834,7 @@ mod x11_host {
     use super::*;
     use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     use moose_core::editor::RawWindowHandle;
 
@@ -841,6 +842,7 @@ mod x11_host {
     type Window = c_ulong;
     type Atom = c_ulong;
     type KeySym = c_ulong;
+    type XErrorHandler = Option<unsafe extern "C" fn(DisplayPtr, *mut XErrorEvent) -> c_int>;
 
     const KEY_PRESS: c_int = 2;
     const KEY_RELEASE: c_int = 3;
@@ -867,6 +869,8 @@ mod x11_host {
 
     const REVERT_TO_PARENT: c_int = 2;
     const CURRENT_TIME: c_ulong = 0;
+    const IS_VIEWABLE: c_int = 2;
+    const BAD_MATCH: u8 = 8;
 
     const XK_SPACE: KeySym = 0x0020;
     const XK_BACKSPACE: KeySym = 0xff08;
@@ -974,6 +978,98 @@ mod x11_host {
         pad: [c_long; 24],
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct XWindowAttributes {
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        border_width: c_int,
+        depth: c_int,
+        visual: *mut c_void,
+        root: Window,
+        class: c_int,
+        bit_gravity: c_int,
+        win_gravity: c_int,
+        backing_store: c_int,
+        backing_planes: c_ulong,
+        backing_pixel: c_ulong,
+        save_under: c_int,
+        colormap: c_ulong,
+        map_installed: c_int,
+        map_state: c_int,
+        all_event_masks: c_long,
+        your_event_mask: c_long,
+        do_not_propagate_mask: c_long,
+        override_redirect: c_int,
+        screen: *mut c_void,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(
+        std::mem::size_of::<XWindowAttributes>() == 136
+            && std::mem::align_of::<XWindowAttributes>() == 8
+            && std::mem::offset_of!(XWindowAttributes, map_state) == 92
+    );
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct XErrorEvent {
+        ev_type: c_int,
+        display: DisplayPtr,
+        resourceid: c_ulong,
+        serial: c_ulong,
+        error_code: u8,
+        request_code: u8,
+        minor_code: u8,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(
+        std::mem::size_of::<XErrorEvent>() == 40
+            && std::mem::align_of::<XErrorEvent>() == 8
+            && std::mem::offset_of!(XErrorEvent, error_code) == 32
+    );
+
+    static LAST_X_ERROR_CODE: AtomicU8 = AtomicU8::new(0);
+
+    unsafe extern "C" fn capture_x_error(_display: DisplayPtr, event: *mut XErrorEvent) -> c_int {
+        if !event.is_null() {
+            // SAFETY: Xlib passes a valid pointer to `XErrorEvent` for the duration of the callback.
+            let code = unsafe { (*event).error_code };
+            LAST_X_ERROR_CODE.store(code, Ordering::Release);
+        }
+        0
+    }
+
+    struct ScopedXErrorHandler {
+        prev: XErrorHandler,
+    }
+
+    impl ScopedXErrorHandler {
+        /// Installs a temporary Xlib error handler on the single-threaded setup path before
+        /// opening the editor so transient `BadMatch` errors during `XSetInputFocus` cannot
+        /// trigger Xlib's fatal default handler.
+        unsafe fn install() -> Self {
+            LAST_X_ERROR_CODE.store(0, Ordering::Release);
+            // SAFETY: Called on the main thread before any background X11 threads exist.
+            let prev = unsafe { XSetErrorHandler(Some(capture_x_error)) };
+            Self { prev }
+        }
+    }
+
+    impl Drop for ScopedXErrorHandler {
+        fn drop(&mut self) {
+            // SAFETY: Restores the prior process error handler unconditionally.
+            unsafe {
+                XSetErrorHandler(self.prev);
+            }
+        }
+    }
+
     #[link(name = "X11")]
     unsafe extern "C" {
         fn XOpenDisplay(display_name: *const c_char) -> DisplayPtr;
@@ -994,6 +1090,12 @@ mod x11_host {
         fn XDestroyWindow(display: DisplayPtr, w: Window) -> c_int;
         fn XSelectInput(display: DisplayPtr, w: Window, event_mask: c_long) -> c_int;
         fn XMapWindow(display: DisplayPtr, w: Window) -> c_int;
+        fn XGetWindowAttributes(
+            display: DisplayPtr,
+            w: Window,
+            window_attributes_return: *mut XWindowAttributes,
+        ) -> c_int;
+        fn XSetErrorHandler(handler: XErrorHandler) -> XErrorHandler;
         fn XResizeWindow(display: DisplayPtr, w: Window, width: c_uint, height: c_uint) -> c_int;
         fn XFlush(display: DisplayPtr) -> c_int;
         fn XSync(display: DisplayPtr, discard: c_int) -> c_int;
@@ -1114,13 +1216,9 @@ mod x11_host {
                         | FOCUS_CHANGE_MASK,
                 );
                 XMapWindow(dpy, parent);
-                XSync(dpy, 0);
-                XSetInputFocus(dpy, parent, REVERT_TO_PARENT, CURRENT_TIME);
-                XSync(dpy, 0);
-                let mut cur_focus: Window = 0;
-                let mut revert: c_int = 0;
-                XGetInputFocus(dpy, &mut cur_focus, &mut revert);
-                (dpy, root, parent, cur_focus == parent)
+                let focus_ready =
+                    Self::focus_parent_when_viewable(dpy, parent, Duration::from_secs(2));
+                (dpy, root, parent, focus_ready)
             };
 
             let shared = Arc::new(MetapluginParams::new());
@@ -1149,6 +1247,49 @@ mod x11_host {
             };
             host.drain_parent_events();
             Some(host)
+        }
+
+        /// Waits until `parent` reaches `IsViewable` before calling `XSetInputFocus`, guarding
+        /// against transient `BadMatch` protocol errors on slower Xvfb/compositor setups.
+        fn focus_parent_when_viewable(dpy: DisplayPtr, parent: Window, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            loop {
+                // SAFETY: `dpy` and `parent` are live X11 handles; `XWindowAttributes` matches
+                // Xlib's C layout (compile-time asserted on LP64).
+                let viewable = unsafe {
+                    XSync(dpy, 0);
+                    let mut attrs: XWindowAttributes = std::mem::zeroed();
+                    XGetWindowAttributes(dpy, parent, &mut attrs) != 0
+                        && attrs.map_state == IS_VIEWABLE
+                };
+                if viewable {
+                    // SAFETY: Installed only around `XSetInputFocus` + `XSync` on the main setup
+                    // thread before any background X11 threads start, and restored on drop.
+                    let err_code = unsafe {
+                        let _guard = ScopedXErrorHandler::install();
+                        XSetInputFocus(dpy, parent, REVERT_TO_PARENT, CURRENT_TIME);
+                        XSync(dpy, 0);
+                        LAST_X_ERROR_CODE.load(Ordering::Acquire)
+                    };
+                    if err_code == 0 {
+                        let mut cur_focus: Window = 0;
+                        let mut revert: c_int = 0;
+                        // SAFETY: `dpy` is live; query current input focus window.
+                        unsafe {
+                            XGetInputFocus(dpy, &mut cur_focus, &mut revert);
+                        }
+                        return cur_focus == parent;
+                    }
+                    assert_eq!(
+                        err_code, BAD_MATCH,
+                        "unexpected X11 protocol error {err_code} from XSetInputFocus"
+                    );
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
         }
 
         fn wait_for_child_window(dpy: DisplayPtr, parent: Window, exclude: Window) -> Window {
