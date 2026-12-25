@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use morf::geometry::{Point, Rect as GeoRect};
-use morf::prelude::{A11y, Buttons, Color, Cursor, El, Font, Len, Rect, stack};
+use morf::prelude::{A11y, Buttons, Color, Cursor, El, Font, Rect, stack};
 use morf::raw::{
     CanvasKey, ColorStop, Draw, FillRule, Gradient, Paint, Path, StrokeStyle, canvas_keyed,
     canvas_sized,
@@ -32,6 +32,9 @@ pub struct SignalPlotStyle {
 }
 
 pub const RULER: f32 = 24.0;
+/// Minimum fallback height for [`signal_plot`] when placed inside an unbounded vertical scroll
+/// container without an explicit `.h(...)` or `.min_h(...)`.
+pub const DEFAULT_MIN_HEIGHT: f32 = 120.0;
 /// Default waveform opacity scaling body fill, sink gradient, and crest/rim strokes.
 pub const DEFAULT_WAVE_OPACITY: f32 = 0.34;
 /// Default peak opacity of the playhead comet trail behind the current playhead line.
@@ -1505,8 +1508,8 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
         .fill(panel.1)
         .stroke(panel.2, panel.3)
         .clip()
-        .w(Len::Fill)
-        .flex(1.0)
+        .full()
+        .min_h(DEFAULT_MIN_HEIGHT)
 }
 
 /// The outline of `spans` with a left-to-right gradient and an optional playhead.

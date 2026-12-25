@@ -51,7 +51,14 @@ impl<V: View> Harness<V> {
             .unwrap_or_else(|| panic!("{id} is laid out at {:?}", self.size))
     }
 
-    fn pointer(&mut self, at: Vec2, down: bool, pressed: Option<Button>, released: Option<Button>) {
+    fn pointer(
+        &mut self,
+        at: Vec2,
+        down: bool,
+        pressed: Option<Button>,
+        released: Option<Button>,
+        mods: Mods,
+    ) {
         self.frame(
             PointerInput {
                 pos: Some(at),
@@ -59,28 +66,48 @@ impl<V: View> Harness<V> {
                     primary: down,
                     ..Buttons::default()
                 },
+                mods,
                 pressed,
                 released,
-                ..PointerInput::default()
             }
             .into(),
         );
     }
+    /// Moves the pointer to `at` (window coordinates) with no buttons held.
+    pub fn move_to(&mut self, at: Vec2) {
+        self.pointer(at, false, None, None, Mods::default());
+    }
+    /// Moves the pointer to `at` while holding the primary button.
+    pub fn drag_to(&mut self, at: Vec2) {
+        self.pointer(at, true, None, None, Mods::default());
+    }
     /// A primary press at `at` (window coordinates).
     pub fn press_at(&mut self, at: Vec2) {
-        self.pointer(at, true, Some(Button::Primary), None);
+        self.pointer(at, true, Some(Button::Primary), None, Mods::default());
     }
     /// A primary release at `at`.
     pub fn release_at(&mut self, at: Vec2) {
-        self.pointer(at, false, None, Some(Button::Primary));
+        self.pointer(at, false, None, Some(Button::Primary), Mods::default());
+    }
+    /// Hover, press and release at `at` with `mods` held.
+    pub fn click_with_mods(&mut self, at: Vec2, mods: Mods) {
+        self.pointer(at, false, None, None, mods);
+        self.pointer(at, true, Some(Button::Primary), None, mods);
+        self.pointer(at, false, None, Some(Button::Primary), mods);
+    }
+    /// Hover and double-click (two rapid primary press/release pairs) at `at`.
+    pub fn double_click(&mut self, at: Vec2) {
+        self.move_to(at);
+        self.press_at(at);
+        self.release_at(at);
+        self.press_at(at);
+        self.release_at(at);
     }
     /// Hover, press and release at the centre of `id`.
     pub fn click(&mut self, id: &str) {
         let r = self.rect(id);
         let at = Vec2::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
-        self.pointer(at, false, None, None);
-        self.press_at(at);
-        self.release_at(at);
+        self.click_with_mods(at, Mods::default());
     }
 
     /// One frame of typed `text`.
@@ -523,6 +550,106 @@ mod tests {
             1.0,
             BG_U8,
             EditorContractMode::SoftwareOrHardwareGpu,
+        );
+    }
+
+    #[derive(Default)]
+    struct PointerProbeView {
+        hovered_frames: usize,
+        clicks: Vec<Mods>,
+        double_clicks: usize,
+        drag_value: f32,
+    }
+
+    impl View for PointerProbeView {
+        fn build(&mut self, ui: &mut Ui) -> El {
+            if ui.hovered("btn") {
+                self.hovered_frames += 1;
+            }
+            if ui.clicked("btn") {
+                self.clicks.push(ui.mods());
+            }
+            if ui.double_click("btn") {
+                self.double_clicks += 1;
+            }
+            let (drag_el, _) = probe::drag(ui, "slider", &mut self.drag_value, (80.0, 100.0));
+            row![
+                block(80.0, 40.0)
+                    .control(morf::prelude::A11y::new("btn", "button"))
+                    .id("btn"),
+                drag_el,
+            ]
+        }
+    }
+
+    #[test]
+    fn harness_pointer_helpers_dispatch_hover_drag_double_click_and_mod_click() {
+        let mut h = Harness::new(
+            PointerProbeView {
+                drag_value: 0.5,
+                ..PointerProbeView::default()
+            },
+            (240, 140),
+        );
+        let btn = h.rect("btn");
+        let btn_center = Vec2::new(btn.x + btn.w * 0.5, btn.y + btn.h * 0.5);
+
+        // 1. `move_to` hovers the control without clicking or pressing.
+        h.move_to(btn_center);
+        assert!(h.ui.hovered("btn"), "move_to must hover target");
+        assert!(
+            h.view.hovered_frames >= 1 && h.view.clicks.is_empty() && h.view.double_clicks == 0,
+            "move_to must only hover, not click: hovered={} clicks={:?} dclicks={}",
+            h.view.hovered_frames,
+            h.view.clicks,
+            h.view.double_clicks
+        );
+
+        // 2. `click_with_mods` dispatches primary press+release carrying exact modifiers.
+        let alt_shift = Mods {
+            alt: true,
+            shift: true,
+            ..Mods::default()
+        };
+        h.click_with_mods(btn_center, alt_shift);
+        assert_eq!(
+            h.view.clicks,
+            vec![alt_shift],
+            "click_with_mods must deliver modifier state on click"
+        );
+        assert_eq!(h.view.double_clicks, 0);
+
+        // 3. `double_click` triggers `ui.double_click(id)` on a fresh target position.
+        // Move off and wait past the double-click window before double-clicking cleanly.
+        h.move_to(Vec2::new(220.0, 120.0));
+        for _ in 0..35 {
+            h.frame(Input::default());
+        }
+        h.view.clicks.clear();
+        h.double_click(btn_center);
+        assert_eq!(
+            h.view.double_clicks, 1,
+            "double_click must fire exactly one ui.double_click event"
+        );
+        assert_eq!(
+            h.view.clicks.len(),
+            2,
+            "double_click performs two primary click pairs"
+        );
+
+        // 4. `press_at` + `drag_to` + `release_at` drags a vertical slider cleanly.
+        let slider = h.rect("slider");
+        let start = Vec2::new(slider.x + slider.w * 0.5, slider.y + slider.h * 0.5);
+        let up = Vec2::new(start.x, start.y - 25.0);
+        let before = h.view.drag_value;
+        h.move_to(start);
+        h.press_at(start);
+        h.drag_to(up);
+        h.release_at(up);
+        assert!(
+            (h.view.drag_value - (before + 0.25)).abs() < 0.02,
+            "drag_to must move active drag target: before={before} after={}",
+            h.view.drag_value
         );
     }
 }

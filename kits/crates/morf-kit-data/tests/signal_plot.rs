@@ -4,15 +4,18 @@ use std::sync::Arc;
 
 use morf::Ui;
 use morf::geometry::Point;
-use morf::prelude::{Button, Buttons, Color, Font, Mods, PointerInput, Rect, Vec2, col, row};
+use morf::prelude::{
+    Button, Buttons, Color, Font, Mods, PointerInput, Rect, Vec2, block, col, row,
+};
 use morf::raw::{Draw, PaintCmd};
 use morf::{DrawText, DrawTextAlign};
 use morf_kit::Tokens;
 use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit_data::scope::column;
 use morf_kit_data::signal_plot::{
-    DEFAULT_PLAYHEAD_TRAIL_ALPHA, DEFAULT_WAVE_OPACITY, Plot, PlotFrame, PlotMarks, PlotSignal,
-    PlotView, RULER, SignalPlotStyle, round_box_at, signal_plot, wave_stops_25,
+    DEFAULT_MIN_HEIGHT, DEFAULT_PLAYHEAD_TRAIL_ALPHA, DEFAULT_WAVE_OPACITY, Plot, PlotFrame,
+    PlotMarks, PlotSignal, PlotView, RULER, SignalPlotStyle, round_box_at, signal_plot,
+    wave_stops_25,
 };
 use morf_kit_data::{
     FilmstripAction, KEYFRAME_FILMSTRIP_H, KeyframeThumb, filmstrip_card_rect,
@@ -656,5 +659,105 @@ fn signal_plot_captures_middle_drag_without_firing_click() {
     assert!(
         !b.ui.active_with("plot", Button::Middle) && !b.ui.clicked_with("plot", Button::Middle),
         "releasing after a middle-drag must release capture without firing a middle-click reset"
+    );
+}
+
+#[test]
+fn signal_plot_fills_bounded_flex_and_preserves_height_in_scroll_containers() {
+    let style = test_plot_style();
+
+    // 1. Bounded vertical flex container: fills remaining vertical space between fixed header/footer.
+    let mut b_col = Bench::new((640.0, 400.0));
+    b_col.frame(Default::default(), &mut |_| {
+        col([
+            block(morf::prelude::Len::Fill, 40.0).fixed(),
+            signal_plot("col-plot", style.clone(), Plot::default()),
+            block(morf::prelude::Len::Fill, 40.0).fixed(),
+        ])
+        .full()
+    });
+    let r_col = b_col.rect("col-plot");
+    assert!(
+        (r_col.w - 640.0).abs() < 0.5 && (r_col.h - 320.0).abs() < 0.5,
+        "signal_plot must fill remaining space in a bounded flex col: got {r_col:?}"
+    );
+
+    // 2. Bounded horizontal flex container: fills remaining width and full height.
+    let mut b_row = Bench::new((640.0, 320.0));
+    b_row.frame(Default::default(), &mut |_| {
+        row([
+            signal_plot("row-plot", style.clone(), Plot::default()),
+            block(100.0, 200.0).fixed(),
+        ])
+        .full()
+    });
+    let r_row = b_row.rect("row-plot");
+    assert!(
+        (r_row.w - 540.0).abs() < 0.5 && (r_row.h - 320.0).abs() < 0.5,
+        "signal_plot must fill remaining width in a bounded flex row: got {r_row:?}"
+    );
+
+    // 3. Vertical scroll container (unbounded height): bare signal_plot must NOT collapse to 0.0.
+    let mut b_scroll = Bench::new((640.0, 320.0));
+    b_scroll.frame(Default::default(), &mut |_| {
+        col([
+            block(morf::prelude::Len::Fill, 40.0).fixed(),
+            signal_plot("scroll-plot", style.clone(), Plot::default()),
+        ])
+        .full()
+        .scroll_y()
+    });
+    let r_scroll = b_scroll.rect("scroll-plot");
+    assert!(
+        r_scroll.w > 600.0 && (r_scroll.h - DEFAULT_MIN_HEIGHT).abs() < 0.5,
+        "bare signal_plot inside vertical scroll container must keep default non-zero height ({DEFAULT_MIN_HEIGHT}): got {r_scroll:?}"
+    );
+
+    // 4. Vertical scroll container with explicit `.h(...)` must honor the requested height.
+    let mut b_scroll_h = Bench::new((640.0, 320.0));
+    b_scroll_h.frame(Default::default(), &mut |_| {
+        col([
+            block(morf::prelude::Len::Fill, 40.0).fixed(),
+            signal_plot("scroll-h-plot", style.clone(), Plot::default()).h(180.0),
+        ])
+        .full()
+        .scroll_y()
+    });
+    let r_scroll_h = b_scroll_h.rect("scroll-h-plot");
+    assert!(
+        (r_scroll_h.h - 180.0).abs() < 0.5,
+        "explicit .h(180.0) on signal_plot inside scroll container must be respected: got {r_scroll_h:?}"
+    );
+
+    // 5. Vertical scroll container with explicit `.min_h(...)` must honor the requested min-height.
+    let mut b_scroll_min = Bench::new((640.0, 320.0));
+    b_scroll_min.frame(Default::default(), &mut |_| {
+        col([
+            block(morf::prelude::Len::Fill, 40.0).fixed(),
+            signal_plot("scroll-min-plot", style.clone(), Plot::default()).min_h(160.0),
+        ])
+        .full()
+        .scroll_y()
+    });
+    let r_scroll_min = b_scroll_min.rect("scroll-min-plot");
+    assert!(
+        (r_scroll_min.h - 160.0).abs() < 0.5,
+        "explicit .min_h(160.0) on signal_plot inside scroll container must be respected: got {r_scroll_min:?}"
+    );
+
+    // 6. Explicit `.h(...)` inside a bounded flex col is respected rather than stretched by flex.
+    let mut b_fixed_col = Bench::new((640.0, 400.0));
+    b_fixed_col.frame(Default::default(), &mut |_| {
+        col([
+            block(morf::prelude::Len::Fill, 40.0).fixed(),
+            signal_plot("fixed-col-plot", style.clone(), Plot::default()).h(160.0),
+            block(morf::prelude::Len::Fill, 40.0).fixed(),
+        ])
+        .full()
+    });
+    let r_fixed_col = b_fixed_col.rect("fixed-col-plot");
+    assert!(
+        (r_fixed_col.h - 160.0).abs() < 0.5,
+        "explicit .h(160.0) in bounded col must be respected: got {r_fixed_col:?}"
     );
 }
