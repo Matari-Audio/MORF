@@ -146,7 +146,8 @@ fragment float4 post_fs(PostVsOut in [[stage_in]],
         return float4(c, out_a);
     } else if (mode == 4) {
         int2 p = q + int2(pc.b.xy);
-        return src.read(uint2(uint(p.x), uint(p.y)), 0);
+        int2 sz = int2(pc.a.xy);
+        return (sz.x > 0 && sz.y > 0) ? fetch_zero(src, sz, p.x, p.y) : src.read(uint2(uint(p.x), uint(p.y)), 0);
     } else if (mode == 5) {
         int2 sz = int2(pc.a.xy);
         bool mirror = pc.a.w > 0.5f;

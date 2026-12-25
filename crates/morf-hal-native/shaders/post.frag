@@ -128,7 +128,9 @@ void main() {
         if (pc.a.w > 0.5) c *= out_a;
         o = vec4(c, out_a);
     } else if (mode == 4) {
-        o = texelFetch(src, q + ivec2(pc.b.xy), 0);
+        ivec2 p = q + ivec2(pc.b.xy);
+        ivec2 sz = ivec2(pc.a.xy);
+        o = (sz.x > 0 && sz.y > 0) ? fetch_zero(src, sz, p.x, p.y) : texelFetch(src, p, 0);
     } else if (mode == 5) {
         ivec2 sz = ivec2(pc.a.xy);
         bool mirror = pc.a.w > 0.5;
