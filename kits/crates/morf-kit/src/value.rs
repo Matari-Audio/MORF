@@ -3,14 +3,15 @@
 
 use std::borrow::Cow;
 
-use morf::prelude::FINE_DRAG;
-use morf::{Edit, Id, Key, Ui};
+use morf::prelude::{FINE_DRAG, Mods};
+use morf::{Id, Key, Ui};
 
+use crate::behavior::{Cx, DragValue};
 use crate::tokens::Tone;
 use crate::value_core::{
-    AnimSet, FINE_DRAG_SCALE, mod_reach_bounds, mod_reach_live_span, mod_span, ranged_to_norm,
+    FINE_DRAG_SCALE, mod_reach_bounds, mod_reach_live_span, mod_span, ranged_to_norm,
 };
-pub use crate::value_core::{Grip, GripEffect, GripEvent, Polarity, snap, step_grip};
+pub use crate::value_core::{Polarity, snap};
 
 const _: () = assert!(FINE_DRAG_SCALE == FINE_DRAG);
 
@@ -122,6 +123,11 @@ pub trait Value {
     fn parse(&self, _text: &str) -> Option<f64> {
         None
     }
+    /// Where a hand at `norm` puts the value: detents, or a grid while a modifier is held. `None`
+    /// is just there. The drag keeps its own unrounded place, so a snap never traps it.
+    fn snapped(&self, _norm: f64, _mods: Mods) -> Option<f64> {
+        None
+    }
     fn begin(&mut self);
     fn set(&mut self, norm: f64);
     fn end(&mut self);
@@ -158,6 +164,9 @@ impl<V: Value + ?Sized> Value for &mut V {
     }
     fn parse(&self, text: &str) -> Option<f64> {
         (**self).parse(text)
+    }
+    fn snapped(&self, norm: f64, mods: Mods) -> Option<f64> {
+        (**self).snapped(norm, mods)
     }
     fn begin(&mut self) {
         (**self).begin();
@@ -219,33 +228,6 @@ pub fn commit(v: &mut impl Value, norm: f64) {
     v.begin();
     v.set(norm);
     v.end();
-}
-
-/// Executes a [`GripEffect`] against a [`Value`].
-pub fn apply_grip_effect(effect: GripEffect, v: &mut impl Value) {
-    match effect {
-        GripEffect::None => {}
-        GripEffect::Commit(n) => commit(v, n),
-        GripEffect::Begin { set } => {
-            v.begin();
-            if let Some(n) = set {
-                v.set(n);
-            }
-        }
-        GripEffect::Restart { set } => {
-            v.end();
-            v.begin();
-            if let Some(n) = set {
-                v.set(n);
-            }
-        }
-        GripEffect::EndThenCommit(n) => {
-            v.end();
-            commit(v, n);
-        }
-        GripEffect::Set(n) => v.set(n),
-        GripEffect::End => v.end(),
-    }
 }
 
 /// A plain `f32` over `lo..=hi`, for a control bound to editor state rather than a host param.
@@ -369,152 +351,15 @@ pub enum Axis {
     Horizontal,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Throw {
-    Rect { axis: Axis, jump: bool },
-    Px { px: f32, diagonal: bool },
-}
-
-#[derive(Default)]
-struct ActiveGrips(AnimSet<Id, Grip, 16>);
-
-fn drive_throw(ui: &mut Ui, v: &mut impl Value, throw: Throw) -> f64 {
-    let key = v.hit_id();
-    let edit = ui.edit(key);
-    let held = ui
-        .local::<ActiveGrips>(Id::default())
-        .0
-        .get(key)
-        .unwrap_or(Grip::Idle);
-    if edit.is_none() && !held.is_dragging() && !ui.focused(key) {
-        return v.norm();
-    }
-    let (extent, delta_px, jump_norm, clamp_overshoot) = match throw {
-        Throw::Rect { axis, jump } => {
-            let ext = ui
-                .rect(key)
-                .map_or(1.0, |r| if axis == Axis::Vertical { r.h } else { r.w })
-                .max(1.0);
-            let jump_n = ui.local_pos(key).filter(|_| jump).map(|p| {
-                f64::from(if axis == Axis::Vertical {
-                    1.0 - p.y / ext
-                } else {
-                    p.x / ext
-                })
-            });
-            let d = ui.drag_delta_px(key);
-            let px = if axis == Axis::Vertical { -d.y } else { d.x };
-            (ext, px, jump_n, !jump)
-        }
-        Throw::Px { px, diagonal } => {
-            let d = ui.drag_delta_px(key);
-            let delta = if diagonal { d.x - d.y } else { -d.y };
-            (px.max(1.0), delta, None, true)
-        }
-    };
-    let steps = v.steps();
-    let mut grip = held;
-    if edit == Some(Edit::Begin) {
-        let ev = if ui.double_click(key) {
-            GripEvent::DoubleClick {
-                default: v.default_norm(),
-            }
-        } else if ui.mods().alt {
-            GripEvent::Reset {
-                default: v.default_norm(),
-            }
-        } else {
-            GripEvent::Begin {
-                current: v.norm(),
-                jump: jump_norm,
-                steps,
-            }
-        };
-        let (next, eff) = step_grip(grip, ev);
-        grip = next;
-        apply_grip_effect(eff, v);
-    }
-    if grip.is_dragging() {
-        let (next, eff) = step_grip(
-            grip,
-            GripEvent::Drag {
-                delta_px,
-                extent,
-                fine: ui.mods().shift,
-                clamp: clamp_overshoot,
-                steps,
-            },
-        );
-        grip = next;
-        apply_grip_effect(eff, v);
-    } else if ui.focused(key) {
-        let step = if steps > 0 { 1.0 / steps as f64 } else { 0.05 };
-        let key_len = ui.keys().len();
-        for i in 0..key_len {
-            let k = ui.keys()[i];
-            let fine = if k.mods.shift && steps == 0 { 0.1 } else { 1.0 };
-            let target = match k.key {
-                Key::Up | Key::Right => v.norm() + step * fine,
-                Key::Down | Key::Left => v.norm() - step * fine,
-                Key::Home => 0.0,
-                Key::End => 1.0,
-                _ => continue,
-            };
-            let (next, eff) = step_grip(grip, GripEvent::Key { target, steps });
-            grip = next;
-            apply_grip_effect(eff, v);
-        }
-    }
-    let shown = grip.shown(v.norm());
-    // A held grip whose control is no longer active lost its `Edit::End`: `Ui::cancel` (window
-    // close, `View::cancel`) pushes it between frames and the next frame clears it unread.
-    let orphaned = grip.is_dragging() && edit != Some(Edit::Begin) && !ui.active(key);
-    if edit == Some(Edit::End) || orphaned {
-        let ev = if orphaned {
-            GripEvent::Orphan
-        } else {
-            GripEvent::End
-        };
-        let (next, eff) = step_grip(grip, ev);
-        grip = next;
-        apply_grip_effect(eff, v);
-    }
-    if grip != held {
-        let set = &mut ui.local::<ActiveGrips>(Id::default()).0;
-        if grip.is_dragging() {
-            set.insert(key, grip);
-        } else {
-            let _ = set.remove(key);
-        }
-    }
-    shown
-}
-
-/// Drives `v` from the pointer and keys on its control: a press opens one gesture, travel along
-/// `axis` moves it by travel over the control's extent (Shift: [`FINE_DRAG`]), a double-click or
-/// `Alt`-click restores the default, the release ends it, and each arrow, Home or End key is one
-/// gesture. `jump` moves the value to the pressed point first; when `jump` is `false`, travel is
-/// clamped to `[0.0, 1.0]` so reversing after an overshoot responds immediately without dead-zone.
-/// Returns the value to draw: the hand's while held, the value's own otherwise.
+/// Drags `v` over the control's own extent along `axis`, or from the pressed point with `jump`.
+/// Returns the value to draw. The wheel stays with the list the control sits in.
 pub fn drive(ui: &mut Ui, v: &mut impl Value, axis: Axis, jump: bool) -> f64 {
-    drive_throw(ui, v, Throw::Rect { axis, jump })
-}
-
-/// Drives a rotary or fixed-throw control `v` over `throw_px` pixels of pointer travel rather than
-/// the widget's bounding rect height: when `diagonal` is `true`, both rightward (`+d.x`) and upward
-/// (`-d.y`) pointer motion increase the value (`px = d.x - d.y`), Shift scales travel by
-/// [`FINE_DRAG`], double-click or `Alt`-click restores [`Value::default_norm`], travel is clamped
-/// to `[0.0, 1.0]` so reversing after an overshoot has zero dead-zone, and focused arrow/Home/End
-/// keys step in whole gestures.
-pub fn drive_travel(ui: &mut Ui, v: &mut impl Value, throw_px: f32, diagonal: bool) -> f64 {
-    drive_throw(
-        ui,
-        v,
-        Throw::Px {
-            px: throw_px,
-            diagonal,
-        },
-    )
+    let drag = match axis {
+        Axis::Vertical => DragValue::vertical(),
+        Axis::Horizontal => DragValue::horizontal(),
+    };
+    let drag = if jump { drag.jump() } else { drag };
+    Cx::new(ui).drag(v, &drag.no_wheel())
 }
 
 /// Whether the control `id` was activated this frame: clicked, or unmodified Enter/Space while

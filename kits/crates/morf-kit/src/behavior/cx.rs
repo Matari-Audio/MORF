@@ -19,7 +19,7 @@ use morf::{Edit as Capture, Id, Ui};
 use super::router::{self, Turn};
 use super::{
     Behavior, Dismiss, DismissCause, DragValue, Edit, Event, Flow, Geometry, InlineEditState,
-    Press, PressOut, Zone,
+    Press, PressOut,
 };
 use crate::value::Value;
 
@@ -234,9 +234,12 @@ impl<'u> Cx<'u> {
 
     /// Drags a control's [`Value`], such as a bound plugin param, with whole host gestures. The
     /// value supplies the id, the default and the steps; Escape puts its old value back.
-    pub fn value(&mut self, v: &mut impl Value, drag: &DragValue) -> Action<Edit<f64>> {
-        let drag = drag.default(v.default_norm()).steps(v.steps());
-        let action = self.run(v.hit_id(), &drag, &mut v.norm());
+    pub fn value(&mut self, v: &mut impl Value, drag: &DragValue<'_>) -> Action<Edit<f64>> {
+        let action = {
+            let snap = |norm, mods| v.snapped(norm, mods);
+            let drag = drag.default(v.default_norm()).steps(v.steps()).snap(&snap);
+            self.run(v.hit_id(), &drag, &mut v.norm())
+        };
         for edit in &action.out {
             match *edit {
                 Edit::Begin { .. } => v.begin(),
@@ -249,6 +252,23 @@ impl<'u> Cx<'u> {
             }
         }
         action
+    }
+
+    /// [`Self::value`], returning what to draw: the hand's value while held, else the value's own.
+    pub fn drag(&mut self, v: &mut impl Value, drag: &DragValue<'_>) -> f64 {
+        let _ = self.value(v, drag);
+        self.state::<DragValue<'_>>(v.hit_id())
+            .live()
+            .unwrap_or_else(|| v.norm())
+    }
+
+    /// Whether the user asked to type the value of `id`: Enter on it, or an Alt-click under
+    /// [`super::AltClick::Type`].
+    #[must_use]
+    pub fn asks_to_type(&self, id: impl Into<Id>) -> bool {
+        let (ui, id) = (&*self.ui, id.into());
+        ui.edit(id) == Some(Capture::Begin) && ui.mods().alt
+            || ui.focused(id) && ui.keys().iter().any(|k| k.key == Key::Enter)
     }
 
     /// Opens an [`InlineEdit`] on `id` from elsewhere, a readout's own click or the knob over it,
@@ -291,6 +311,9 @@ impl<'u> Cx<'u> {
             if let Some(event) = event {
                 let flow = layer.event(&mut (), open, &event, &Geometry::default());
                 cause = flow.out.first().copied();
+                if cause == Some(DismissCause::Escape) {
+                    router::consume_escape(ui);
+                }
             }
         }
         router::mark_layer(ui, key, *open);
@@ -303,16 +326,6 @@ impl<'u> Cx<'u> {
     pub fn rects(&self, ids: &[Id]) -> Vec<Rect> {
         ids.iter()
             .map(|id| self.ui.rect(*id).unwrap_or_default())
-            .collect()
-    }
-
-    /// Those of `ids` really under the pointer, past clipping and overlays: the zones for
-    /// [`super::DragDrop`]. Give a drag ghost no id, or it covers them.
-    #[must_use]
-    pub fn zones(&self, ids: &[Id]) -> Vec<Zone> {
-        ids.iter()
-            .filter(|id| self.ui.hovered_within(**id))
-            .filter_map(|&id| self.ui.rect(id).map(|rect| Zone { id, rect }))
             .collect()
     }
 }

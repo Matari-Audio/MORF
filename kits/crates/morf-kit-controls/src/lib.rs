@@ -25,14 +25,14 @@ pub use button::{
 pub use choice::{Choice, ChoiceOption, choice, choice_value, option};
 pub use knob::{
     DialGlyph, Knob, KnobBody, KnobFace, KnobStyle, KnobValuePill, MAX_TICKS, Pointer, knob,
-    knob_face,
+    knob_face, knob_with,
 };
 pub use morf_kit::{Dial, DialStyle, dial};
 pub use morf_kit::{ModReach, ModSpan, Polarity, Tokens, Tone, Value};
 pub use morf_kit_data::{S2_ICONS_TTF, S2Icon, s2_icon_font};
 pub use signal_glyph::{SignalGlyph, mod_iris, signal_glyph, signal_trace};
 pub use slider::{
-    DragValue, Fader, FaderMeter, FaderStyle, PanBar, PanWedges, SendBar, Slider, SliderFace,
+    Fader, FaderMeter, FaderStyle, PanBar, PanWedges, Readout, SendBar, Slider, SliderFace,
     SliderStyle, Wedge, drag_value, fader, fader_meter, pan_bar, pan_wedges, send_bar, slider,
     slider_face, vslider, wedge,
 };

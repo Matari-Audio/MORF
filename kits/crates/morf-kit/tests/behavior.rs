@@ -3,12 +3,10 @@
 
 use std::collections::BTreeSet;
 
-use morf::Id;
 use morf::prelude::{Button, DRAG_THRESHOLD, FINE_DRAG, Key, KeyPress, Mods, Rect, Vec2};
 use morf_kit::behavior::{
-    Behavior, BehaviorState, Dismiss, DismissCause, DragDrop, DragPoint, DragValue, Edit, Event,
-    Geometry, InlineEdit, Marquee, PanZoom, Point, Press, PressOut, Reorder, Span, View, Zone,
-    move_item,
+    Behavior, BehaviorState, Dismiss, DismissCause, DragPoint, DragValue, Edit, Event, Geometry,
+    InlineEdit, Marquee, PanZoom, Point, Press, PressOut, Reorder, Span, View, move_item,
 };
 
 const NONE: Mods = Mods {
@@ -131,11 +129,6 @@ fn escape_and_lost_capture_restore_the_exact_value_in_every_editing_behaviour() 
         Point::new(0.3, 1.0 / 3.0),
         &drag,
     );
-    let zones = [Zone {
-        id: Id::of("z"),
-        rect: G.rect,
-    }];
-    check(&DragDrop::new(&7_u8, &zones), (), &drag);
     let items = [
         (1_u8, Rect::new(60.0, 60.0, 10.0, 10.0)),
         (2, Rect::default()),
@@ -313,38 +306,6 @@ fn drag_point_maps_the_plot_holds_bounds_locks_an_axis_and_snaps() {
     let mut v = start;
     trace(&mut s, &b, &mut v, &[down(p), to(at(p.x + dx, p.y))]);
     assert!((v.x - want.x).abs() < 1e-6);
-}
-
-#[test]
-fn drag_drop_opens_past_the_threshold_negotiates_and_lands_only_on_a_taker() {
-    let zone = |id: &str, x: f32| Zone {
-        id: Id::of(id),
-        rect: Rect::new(x, 0.0, 50.0, 200.0),
-    };
-    let zones = [zone("under", 100.0), zone("over", 100.0), zone("no", 160.0)];
-    let accepts = |_: &String, id: Id| id != "no";
-    let payload = "lfo".to_owned();
-    let b = DragDrop::new(&payload, &zones).accepts(&accepts);
-    let mut s = BehaviorState::default();
-    let p = at(20.0, 50.0);
-    let small = at(p.x + DRAG_THRESHOLD, p.y);
-    assert!(trace(&mut s, &b, &mut (), &[down(p), to(small), up(small)]).is_empty());
-
-    let hit = at(120.0, 50.0);
-    let out = trace(&mut s, &b, &mut (), &[down(p), to(hit)]);
-    let (carry, ghost) = s.ghost().expect("in flight");
-    assert_eq!((carry.payload.as_str(), ghost), ("lfo", hit));
-    assert_eq!(carry.over, Some(Id::of("over")), "the topmost taker");
-    assert!(balanced(&out));
-    let out = trace(&mut s, &b, &mut (), &[up(hit)]);
-    assert!(matches!(&out[..], [Edit::Commit { after, .. }] if after.over == Some(Id::of("over"))));
-    assert!(s.ghost().is_none());
-
-    // Over a refusing zone, or over nothing after a taker, the release cancels.
-    for away in [at(170.0, 50.0), at(500.0, 500.0)] {
-        let out = trace(&mut s, &b, &mut (), &[down(p), to(hit), to(away), up(away)]);
-        assert!(!balanced(&out) && matches!(out.last(), Some(Edit::Cancel { .. })));
-    }
 }
 
 #[test]
@@ -744,7 +705,7 @@ fn hostile_streams_never_panic_unbalance_or_poison_the_value() {
         DragValue::vertical(),
         DragValue::horizontal().jump(),
         DragValue::circular().steps(3),
-        DragValue::knob(0.0),
+        DragValue::knob().throw(0.0),
         DragValue::vertical().throw(f32::NAN).default(f64::NAN),
     ] {
         torture(&travel, 0.4, unit);
@@ -763,11 +724,6 @@ fn hostile_streams_never_panic_unbalance_or_poison_the_value() {
         Rect::new(f32::NAN, 0.0, f32::INFINITY, -4.0),
         Rect::new(40.0, 40.0, 60.0, 60.0),
     ];
-    let zones = rects.map(|rect| Zone {
-        id: Id::of("zone"),
-        rect,
-    });
-    torture(&DragDrop::new(&1_u8, &zones), (), |()| true);
     torture(&Reorder::vertical(&rects), (), |()| true);
     torture(&Reorder::horizontal(&[]), (), |()| true);
     let items = [(1_u8, rects[0]), (2, rects[1]), (3, rects[2])];

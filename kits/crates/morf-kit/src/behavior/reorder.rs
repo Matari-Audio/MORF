@@ -6,7 +6,7 @@ use super::{Behavior, Edit, Event, Flow, Geometry, Tx};
 
 /// Reorders the items laid out at `slots`, in order along the axis. The edits carry the held
 /// item's index: `before` where it was, `after` where it goes. Apply a commit with [`move_item`].
-/// It opens once the press travels past [`DRAG_THRESHOLD`] along the axis, so items stay clickable.
+/// The list may scroll under the hand. It opens once the press travels past [`DRAG_THRESHOLD`] along the axis, so items stay clickable.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reorder<'a> {
     axis: Axis,
@@ -34,6 +34,11 @@ impl<'a> Reorder<'a> {
         }
     }
 
+    fn start(&self) -> f32 {
+        let first = self.slots.first().copied().unwrap_or_default();
+        self.along(Vec2::new(first.x, first.y))
+    }
+
     fn centre(&self, r: &Rect) -> f32 {
         self.along(Vec2::new(r.x + r.w / 2.0, r.y + r.h / 2.0))
     }
@@ -44,6 +49,8 @@ struct Held {
     index: usize,
     from: f32,
     travel: f32,
+    /// Where the list began at the press: what it moved since is scrolling.
+    start: f32,
     /// Slot centres at the press, so a list that moves its items live does not chase the pointer.
     centres: Vec<f32>,
 }
@@ -106,6 +113,7 @@ impl Behavior for Reorder<'_> {
                         index,
                         from: self.along(pos),
                         travel: 0.0,
+                        start: self.start(),
                         centres: self.slots.iter().map(|r| self.centre(r)).collect(),
                     });
                 if s.held.is_none() {
@@ -119,21 +127,15 @@ impl Behavior for Reorder<'_> {
                 let Some(h) = &mut s.held else {
                     return Flow::default();
                 };
-                h.travel = self.along(pos) - h.from;
+                h.travel = self.along(pos) - h.from - (self.start() - h.start);
                 if !s.tx.is_open() && h.travel.abs() > DRAG_THRESHOLD {
                     s.tx.begin(h.index, &mut out);
                 }
                 let centre = h.centres[h.index] + h.travel;
                 // Passing a neighbour's centre takes its place, whichever way the item came.
-                let slot = h
-                    .centres
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, c)| match i.cmp(&h.index) {
-                        std::cmp::Ordering::Less => *c < centre,
-                        std::cmp::Ordering::Equal => false,
-                        std::cmp::Ordering::Greater => *c <= centre,
-                    })
+                let others = h.centres.iter().enumerate().filter(|(i, _)| *i != h.index);
+                let slot = others
+                    .filter(|&(i, c)| *c < centre || i > h.index && *c == centre)
                     .count();
                 s.tx.preview(&mut 0, slot, &mut out);
             }
@@ -148,6 +150,27 @@ impl Behavior for Reorder<'_> {
 
     fn is_open(s: &ReorderState) -> bool {
         s.held.is_some()
+    }
+}
+
+/// The index `from` lands at when dropped before or after `target`, counted without it.
+#[must_use]
+pub const fn landing(from: usize, target: usize, after: bool) -> usize {
+    let slot = target + after as usize;
+    slot - (from < slot) as usize
+}
+
+/// Where the item at `index` is after [`move_item`]: how a selection follows its row.
+#[must_use]
+pub const fn moved_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
     }
 }
 

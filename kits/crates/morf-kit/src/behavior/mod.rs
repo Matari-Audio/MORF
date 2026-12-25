@@ -1,4 +1,4 @@
-//! One behaviour engine for every interactive surface: nine gestures, one contract.
+//! One behaviour engine for every interactive surface: eight gestures, one contract.
 //!
 //! A [`Behavior`] is a pure reducer from [`Event`]s to outputs. It never reads the `Ui`, so a
 //! gesture trace tests it exactly; [`Cx`] is the only code that turns a frame into events.
@@ -41,16 +41,17 @@ mod router;
 
 pub use cx::{Action, Bind, Cx, Target};
 pub use dismiss::{Dismiss, DismissCause};
-pub use drag_drop::{Carry, DragDrop, DragDropState, Zone};
+pub use drag_drop::{Carry, Landing, carried, edge_scroll, landed, lift};
 pub use drag_point::{DragPoint, DragPointState, Point};
-pub use drag_value::{DragValue, DragValueState, Travel};
+pub use drag_value::{AltClick, DragValue, DragValueState, Travel};
 pub use edit::{Edit, Tx};
 pub use event::{Event, Flow, Geometry};
 pub use inline_edit::{InlineEdit, InlineEditState};
 pub use marquee::{Marquee, MarqueeState, SelectMode};
 pub use pan_zoom::{PanAxes, PanZoom, PanZoomState, Span, View};
 pub use press::{Press, PressOut, PressState};
-pub use reorder::{Reorder, ReorderState, move_item};
+pub use reorder::{Reorder, ReorderState, landing, move_item, moved_index};
+pub use router::{consume_escape, escape_consumed};
 
 /// One interaction, as a pure reducer. The implementing type is this frame's configuration;
 /// what lasts between frames lives in [`Behavior::State`].

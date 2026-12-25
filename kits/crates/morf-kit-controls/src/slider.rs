@@ -7,11 +7,12 @@ use morf::Id;
 use morf::geometry::{Point, Rect};
 use morf::prelude::{A11y, Align, Color, Cursor, El, IntoEl, Len, block, col, row, spacer, stack};
 use morf::raw::{CanvasKey, Draw, Focus as _, MemoToken, Path, canvas_keyed};
+use morf_kit::behavior::{Cx, DragValue};
 use morf_kit::paint::{box_fade, disc, linear_fade, linear_stops, solid, stroke};
 use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{
     Axis, BorderPolicy, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, at,
-    drive, drive_travel, ink_text,
+    drive, ink_text,
 };
 
 /// Fixed vertical pointer travel (px) for a full 0..=1 sweep of [`drag_value`],
@@ -870,7 +871,7 @@ impl IntoEl for Fader<'_> {
 
 /// A readout dragged up or down to change it.
 #[derive(Debug, Clone)]
-pub struct DragValue<'t> {
+pub struct Readout<'t> {
     t: &'t Tokens,
     memo: MemoToken,
     id: Id,
@@ -883,10 +884,13 @@ pub struct DragValue<'t> {
     a11y: bool,
 }
 
-pub fn drag_value<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> DragValue<'t> {
-    let norm = drive_travel(ui, v, DRAG_VALUE_THROW_PX, false) as f32;
+pub fn drag_value<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> Readout<'t> {
+    let norm = Cx::new(ui).drag(
+        v,
+        &DragValue::vertical().throw(DRAG_VALUE_THROW_PX).no_wheel(),
+    ) as f32;
     let id = v.hit_id();
-    DragValue {
+    Readout {
         t,
         memo: ui.memo_token(),
         hover: morf_kit::hover(ui, t, id),
@@ -900,7 +904,7 @@ pub fn drag_value<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> D
     }
 }
 
-impl DragValue<'_> {
+impl Readout<'_> {
     /// Show the value's name before it.
     #[must_use]
     pub fn labelled(mut self) -> Self {
@@ -913,7 +917,7 @@ impl DragValue<'_> {
     }
 }
 
-impl IntoEl for DragValue<'_> {
+impl IntoEl for Readout<'_> {
     fn into_el(self) -> El {
         let t = self.t;
         let state = State::interactive(self.hover > 0.0, false, self.focus, false);

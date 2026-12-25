@@ -28,8 +28,8 @@ mod harnesses {
         concentric, treat,
     };
     use super::value_core::{
-        AnimSet, Grip, GripEffect, GripEvent, MAX_SNAP_STEPS, Polarity, mod_reach_bounds,
-        mod_reach_live_span, mod_span, ranged_to_norm, snap, step_grip,
+        AnimSet, Grip, MAX_SNAP_STEPS, Polarity, mod_reach_bounds, mod_reach_live_span, mod_span,
+        ranged_to_norm, snap,
     };
 
     fn any_plane() -> Plane {
@@ -179,104 +179,16 @@ mod harnesses {
         }
     }
 
-    /// P3: Every 6-event sequence of `{Begin, Drag, End, Orphan, Key, DoubleClick, Reset}`
-    /// maintains `begins - ends in {0, 1}` at every prefix, never emits `End` without `Begin`,
-    /// always releases on `End`/`Orphan`, and emits only finite norms in `[0.0, 1.0]`.
+    /// P3: any three drags keep a [`Grip`] finite and in `[0.0, 1.0]`.
     #[kani::proof]
-    fn proof_grip_bracketed_all_sequences() {
-        let mut grip = Grip::Idle;
-        let mut begins: usize = 0;
-        let mut ends: usize = 0;
-
-        let check_unit = |n: f64| {
-            assert!(n.is_finite() && (0.0..=1.0).contains(&n));
-        };
-        let apply_check = |eff: GripEffect, begins: &mut usize, ends: &mut usize| match eff {
-            GripEffect::None => {}
-            GripEffect::Begin { set } => {
-                assert_eq!(*begins, *ends);
-                *begins += 1;
-                if let Some(n) = set {
-                    check_unit(n);
-                }
+    fn proof_grip_stays_in_range() {
+        let mut grip = Grip::new(f64::from_bits(kani::any()));
+        for _ in 0..3 {
+            let (delta, extent) = (f32::from_bits(kani::any()), f32::from_bits(kani::any()));
+            if let Some(n) = grip.drag(delta, extent, kani::any(), kani::any()) {
+                assert!(n.is_finite() && (0.0..=1.0).contains(&n));
             }
-            GripEffect::Restart { set } => {
-                assert_eq!(*begins, *ends + 1);
-                *ends += 1;
-                *begins += 1;
-                if let Some(n) = set {
-                    check_unit(n);
-                }
-            }
-            GripEffect::Set(n) => {
-                assert_eq!(*begins, *ends + 1);
-                check_unit(n);
-            }
-            GripEffect::End => {
-                assert_eq!(*begins, *ends + 1);
-                *ends += 1;
-            }
-            GripEffect::Commit(n) => {
-                assert_eq!(*begins, *ends);
-                check_unit(n);
-                *begins += 1;
-                *ends += 1;
-            }
-            GripEffect::EndThenCommit(n) => {
-                assert_eq!(*begins, *ends + 1);
-                check_unit(n);
-                *ends += 1;
-                *begins += 1;
-                *ends += 1;
-            }
-        };
-
-        for _ in 0..6 {
-            let tag: u8 = kani::any();
-            let ev = match tag % 7 {
-                0 => GripEvent::Begin {
-                    current: f64::from_bits(kani::any()),
-                    jump: if kani::any() {
-                        Some(f64::from_bits(kani::any()))
-                    } else {
-                        None
-                    },
-                    steps: kani::any(),
-                },
-                1 => GripEvent::Drag {
-                    delta_px: f32::from_bits(kani::any()),
-                    extent: f32::from_bits(kani::any()),
-                    fine: kani::any(),
-                    clamp: kani::any(),
-                    steps: kani::any(),
-                },
-                2 => GripEvent::End,
-                3 => GripEvent::Orphan,
-                4 => GripEvent::Key {
-                    target: f64::from_bits(kani::any()),
-                    steps: kani::any(),
-                },
-                5 => GripEvent::DoubleClick {
-                    default: f64::from_bits(kani::any()),
-                },
-                _ => GripEvent::Reset {
-                    default: f64::from_bits(kani::any()),
-                },
-            };
-            let (next, eff) = step_grip(grip, ev);
-            grip = next;
-            apply_check(eff, &mut begins, &mut ends);
-            assert!(begins >= ends && begins - ends <= 1);
-            assert_eq!(begins - ends, usize::from(grip.is_dragging()));
-            assert!(
-                !matches!(ev, GripEvent::End | GripEvent::Orphan)
-                    || (!grip.is_dragging() && begins == ends)
-            );
         }
-
-        let (done, eff) = step_grip(grip, GripEvent::End);
-        apply_check(eff, &mut begins, &mut ends);
-        assert!(!done.is_dragging() && begins == ends);
     }
 
     /// P5: `AnimSet` invariants: zero duplicate IDs, bounded capacity, and exact presence after

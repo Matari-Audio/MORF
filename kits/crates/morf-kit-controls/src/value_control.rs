@@ -14,8 +14,6 @@ use morf_kit::{
 use crate::knob::{KnobStyle, knob_face};
 use crate::slider::{FaderStyle, SliderStyle, fader_at, slider_face};
 
-/// Diagonal px a knob travels over its range.
-const KNOB_THROW: f32 = 160.0;
 /// Vertical px a number box travels over its range; its own height would be far too touchy.
 const BOX_THROW: f32 = 120.0;
 /// Part of the range one [`stepper`] button moves a continuous value.
@@ -95,7 +93,7 @@ struct Spec<'a> {
     face: ControlFace,
     size: ControlSize,
     accent: Option<Tone>,
-    drag: Option<DragValue>,
+    drag: Option<DragValue<'a>>,
     edit: bool,
     parse: Option<Parse<'a>>,
     modulation: Option<Modulation>,
@@ -204,7 +202,7 @@ impl<'a, V: Value> ValueControl<'a, V> {
         self
     }
     /// Drags with `drag` in place of the face's own travel.
-    pub fn drag(mut self, drag: DragValue) -> Self {
+    pub fn drag(mut self, drag: DragValue<'a>) -> Self {
         self.spec.drag = Some(drag);
         self
     }
@@ -254,7 +252,7 @@ impl<'a, V: Value> ValueControl<'a, V> {
         if edit.is_none() {
             let _ = Cx::new(ui).value(&mut self.v, &self.spec.travel());
         }
-        let live = Cx::new(ui).state::<DragValue>(id).live();
+        let live = Cx::new(ui).state::<DragValue<'_>>(id).live();
         let dragging = edit.is_none() && live.is_some();
         let norm = live
             .filter(|_| edit.is_none())
@@ -290,9 +288,9 @@ impl<'a, V: Value> ValueControl<'a, V> {
 }
 
 impl Spec<'_> {
-    fn travel(&self) -> DragValue {
+    fn travel(&self) -> DragValue<'_> {
         self.drag.unwrap_or(match self.face {
-            ControlFace::Knob => DragValue::knob(KNOB_THROW),
+            ControlFace::Knob => DragValue::knob(),
             ControlFace::Slider => DragValue::horizontal().jump(),
             ControlFace::Bar if self.vertical => DragValue::vertical().jump(),
             ControlFace::Bar => DragValue::horizontal().jump(),

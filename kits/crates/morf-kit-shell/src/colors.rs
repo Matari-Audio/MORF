@@ -9,8 +9,8 @@ use morf_kit::{Face, Palette, ThemeSpec, Tokens, Tone, Type, activated, containe
 use morf_kit_controls::{Variant, button};
 use morf_kit_entry::{ColorFormat, color_picker_popup, color_swatch, format_color, parse_color};
 
-use crate::consume_escape;
 use crate::settings::SettingsSpec;
+use morf_kit::behavior::consume_escape;
 
 const RESET: &str = "colors.reset";
 

@@ -1,17 +1,14 @@
-//! Interactive gesture engine for [`crate::curve_editor`] and headless trace tests.
-//!
-//! Owns hit-testing, selection/marquee, multi-knot group drag, segment tension bend & skew,
-//! pointer-following bends, freehand pen strokes, cell brush & step painting, cursor-anchored
-//! wheel zoom/pan, copy/paste, and exact pre-drag rollback on Escape cancel.
+//! The gesture engine: hit-testing, selection and marquee, group drags, bends and skews, pen
+//! strokes, zoom and pan at the pointer, and an exact way back on Escape.
+//! [`crate::CurveSurface`] feeds it from a real element.
 
 use morf::geometry::{Point, Rect, Vec2};
 use morf::prelude::Mods;
 
 use crate::model::{
-    CurveEdit, CurveModel, CurveParseError, Knot, MAX_SKEW, SegmentMode, bend_to_tension,
-    tension_to_bend,
+    CurveEdit, CurveModel, Knot, MAX_SKEW, SegmentMode, Tag, bend_to_tension, tension_to_bend,
 };
-use crate::tools::{BrushShape, CurveTool, GridSpec, SnapGuides, fit_pen_stroke, paint_cells};
+use crate::tools::{CurveTool, GridSpec, fit_pen_stroke};
 
 const KNOT_HIT_PX: f32 = 10.5;
 const SEGMENT_HIT_PX: f32 = 11.5;
@@ -20,18 +17,18 @@ const MIN_VIEW_SPAN: f32 = 0.02;
 const PEN_SIMPLIFY_TOL: f32 = 0.015;
 const PEN_MIN_STEP_PX: f32 = 2.0;
 
-/// Output event emitted by [`CurveState::process_input`] and [`crate::curve_editor`].
+/// Output event emitted by [`CurveState::process_input`] and [`crate::CurveSurface`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum CurveAction {
+pub enum CurveAction<T = ()> {
     /// No mutation occurred this frame.
     None,
     /// Active drag mutated the model live; undo history should wait for [`Self::Commit`] or
     /// [`Self::Cancel`].
-    Preview(CurveEdit),
+    Preview(CurveEdit<T>),
     /// A gesture or discrete transform completed; push onto undo history.
-    Commit(CurveEdit),
+    Commit(CurveEdit<T>),
     /// An active gesture was cancelled (e.g. Escape) and `restored` was written back to the model.
-    Cancel { restored: CurveModel },
+    Cancel { restored: CurveModel<T> },
 }
 
 /// Normalized viewport window inside the curve editor (`x` in `0..=1`, `y` normalized `0..=1`).
@@ -163,8 +160,7 @@ pub enum Hit {
 
 /// Normalized input snapshot consumed by [`CurveState::process_input`].
 ///
-/// Decoupling input from [`morf::Ui`] allows both the view builder and deterministic recorded
-/// gesture-trace tests to run the exact same state machine.
+/// Apart from [`morf::Ui`], so a recorded trace runs the same state machine.
 #[derive(Debug, Clone, Default)]
 pub struct GestureInput {
     /// Local pointer position inside the editor rect, when present.
@@ -191,21 +187,13 @@ pub struct GestureInput {
     pub mods: Mods,
     /// Escape pressed this frame.
     pub escape: bool,
-    /// Delete or Backspace pressed this frame.
-    pub delete: bool,
-    /// Select-all shortcut (`Ctrl/Cmd+A`) pressed this frame.
-    pub select_all: bool,
-    /// Copy shortcut (`Ctrl/Cmd+C`) pressed this frame.
-    pub copy: bool,
-    /// Paste text supplied by `Ctrl/Cmd+V` this frame.
-    pub paste: Option<String>,
 }
 
-enum Grab {
+enum Grab<T> {
     Ignore,
     Points {
-        before: CurveModel,
-        base_knots: Vec<Knot>,
+        before: CurveModel<T>,
+        base_knots: Vec<Knot<T>>,
         anchor_idx: usize,
         anchor_data: [f32; 2],
         picked: Vec<usize>,
@@ -213,10 +201,10 @@ enum Grab {
         label: &'static str,
     },
     Segment {
-        before: CurveModel,
+        before: CurveModel<T>,
         index: usize,
         anchor_px: Point,
-        start_knots: Vec<Knot>,
+        start_knots: Vec<Knot<T>>,
         start_tension: f32,
         start_skew: f32,
         slope_sign: f32,
@@ -228,28 +216,19 @@ enum Grab {
         prev_selected: Vec<usize>,
     },
     Pen {
-        before: CurveModel,
+        before: CurveModel<T>,
         samples: Vec<[f32; 2]>,
         last_px: Point,
         changed: bool,
     },
-    Paint {
-        before: CurveModel,
-        shape: BrushShape,
-        cells: Vec<Option<(BrushShape, f32, u64)>>,
-        seed_base: u64,
-        changed: bool,
-    },
 }
 
-/// Persistent UI interaction state for a single [`crate::curve_editor`] instance.
-pub struct CurveState {
+/// Persistent UI interaction state for a single [`crate::CurveSurface`] instance.
+pub struct CurveState<T = ()> {
     /// Active zoom/pan window.
     pub view: PlotView,
     /// Active editing tool.
     pub tool: CurveTool,
-    /// Selected cell brush shape (used when `tool == CurveTool::Brush`).
-    pub brush: BrushShape,
     /// Grid division and snap settings.
     pub grid: GridSpec,
     /// Sorted indices of currently selected knots.
@@ -260,29 +239,18 @@ pub struct CurveState {
     pub hot_segment: Option<(usize, Point)>,
     /// Active marquee drag rectangle in local px (`(start, current)`).
     pub marquee: Option<(Point, Point)>,
-    /// Snap guide lines active ONLY during an active snapping drag.
-    pub snap_guides: SnapGuides,
     /// Context menu target knot, if opened via secondary click.
     pub menu_knot: Option<usize>,
-    /// Context menu target segment, if opened via secondary click.
-    pub menu_segment: Option<usize>,
     /// Context menu anchor in local px when right-clicking empty ground.
     pub menu_ground: Option<Point>,
-    /// Most recent serialized curve copied via [`Self::copy`].
-    pub clipboard: Option<String>,
     /// Height of the top ruler strip in logical px (`0.0` hides the ruler).
     pub ruler_height: f32,
-    /// Pointer-following bend mode (drag vertically so segment passes directly through pointer).
-    pub pointer_follow_bend: bool,
-    /// Douglas-Peucker simplification tolerance for the freehand `Pen` tool.
-    pub pen_tolerance: f32,
-    grab: Option<Grab>,
+    grab: Option<Grab<T>>,
     middle: Option<(Point, PlotView, bool)>,
     middle_ignore: bool,
-    stroke_counter: u64,
 }
 
-impl std::fmt::Debug for CurveState {
+impl<T: Tag> std::fmt::Debug for CurveState<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CurveState")
             .field("tool", &self.tool)
@@ -292,37 +260,30 @@ impl std::fmt::Debug for CurveState {
     }
 }
 
-impl Default for CurveState {
+impl<T: Tag> Default for CurveState<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl CurveState {
+impl<T: Tag> CurveState<T> {
     /// Creates a new curve editor state with default grid, `Points` tool, and full view.
     #[must_use]
     pub fn new() -> Self {
         Self {
             view: PlotView::default(),
             tool: CurveTool::Points,
-            brush: BrushShape::Flat,
             grid: GridSpec::default(),
             selected: Vec::new(),
             hot_knot: None,
             hot_segment: None,
             marquee: None,
-            snap_guides: SnapGuides::default(),
             menu_knot: None,
-            menu_segment: None,
             menu_ground: None,
-            clipboard: None,
             ruler_height: 20.0,
-            pointer_follow_bend: false,
-            pen_tolerance: PEN_SIMPLIFY_TOL,
             grab: None,
             middle: None,
             middle_ignore: false,
-            stroke_counter: 1,
         }
     }
 
@@ -332,15 +293,17 @@ impl CurveState {
         self.grab.is_some()
     }
 
-    /// Whether a middle-button pan/zoom gesture is currently active.
-    #[must_use]
-    pub const fn is_panning(&self) -> bool {
-        self.middle.is_some()
+    /// Drops the gesture and what it marked, and leaves the model as it is.
+    pub(crate) fn let_go(&mut self) {
+        (self.grab, self.middle, self.middle_ignore) = (None, None, false);
+        (self.marquee, self.hot_knot, self.hot_segment) = (None, None, None);
+        self.selected.clear();
+        self.clear_menus();
     }
 
     /// Hit-tests local pixel `pos` against the ruler, knots, curve segments, or ground.
     #[must_use]
-    pub fn hit_test(&self, model: &CurveModel, rect: Rect, pos: Point) -> Hit {
+    pub fn hit_test(&self, model: &CurveModel<T>, rect: Rect, pos: Point) -> Hit {
         if self.ruler_height > 0.0 && pos.y < self.ruler_height {
             return Hit::Ruler;
         }
@@ -390,10 +353,9 @@ impl CurveState {
         }
     }
 
-    /// Cancels any active drag or pan/zoom and restores the exact pre-drag [`CurveModel`].
-    pub fn cancel_active(&mut self, model: &mut CurveModel) -> CurveAction {
+    /// Cancels any active drag or pan/zoom and restores the exact pre-drag [`CurveModel<T>`].
+    pub fn cancel_active(&mut self, model: &mut CurveModel<T>) -> CurveAction<T> {
         self.marquee = None;
-        self.snap_guides.clear();
         if let Some((_, base_view, _)) = self.middle.take() {
             self.view = base_view;
             self.middle_ignore = true;
@@ -404,8 +366,7 @@ impl CurveState {
         let restored = match grab {
             Grab::Points { before, .. }
             | Grab::Segment { before, .. }
-            | Grab::Pen { before, .. }
-            | Grab::Paint { before, .. } => {
+            | Grab::Pen { before, .. } => {
                 *model = before.clone();
                 Some(before)
             }
@@ -421,65 +382,13 @@ impl CurveState {
         })
     }
 
-    /// Serializes `model` to clipboard text and caches it in [`Self::clipboard`].
-    pub fn copy(&mut self, model: &CurveModel) -> String {
-        let text = model.to_clipboard_text();
-        self.clipboard = Some(text.clone());
-        text
-    }
-
-    /// Parses and applies serialized clipboard text as a single committed [`CurveEdit`].
-    ///
-    /// # Errors
-    /// Returns [`CurveParseError`] if `text` is invalid.
-    pub fn paste(
-        &mut self,
-        model: &mut CurveModel,
-        text: &str,
-    ) -> Result<CurveAction, CurveParseError> {
-        let next = CurveModel::from_clipboard_text(text, model.constraints())?;
-        if next == *model {
-            return Ok(CurveAction::None);
-        }
-        let before = model.clone();
-        *model = next.clone();
-        self.selected.retain(|&i| i < model.len());
-        Ok(CurveAction::Commit(CurveEdit {
-            before,
-            after: next,
-            label: "Paste curve",
-        }))
-    }
-
-    /// Applies a discrete curve transform and emits a committed [`CurveEdit`] if anything changed.
-    pub fn apply_transform(
-        &mut self,
-        model: &mut CurveModel,
-        label: &'static str,
-        f: impl FnOnce(&mut CurveModel),
-    ) -> CurveAction {
-        let before = model.clone();
-        f(model);
-        self.selected.retain(|&i| i < model.len());
-        if *model == before {
-            CurveAction::None
-        } else {
-            CurveAction::Commit(CurveEdit {
-                before,
-                after: model.clone(),
-                label,
-            })
-        }
-    }
-
     /// Processes one frame of pointer/key input and updates `model` and `self`.
     pub fn process_input(
         &mut self,
-        model: &mut CurveModel,
+        model: &mut CurveModel<T>,
         rect: Rect,
         input: &GestureInput,
-    ) -> CurveAction {
-        self.snap_guides.clear();
+    ) -> CurveAction<T> {
         let y_range = model.constraints().y_range;
 
         if input.escape {
@@ -496,34 +405,6 @@ impl CurveState {
             self.clear_menus();
             self.selected.clear();
             return CurveAction::None;
-        }
-
-        if input.select_all {
-            self.selected = (0..model.len()).collect();
-        }
-        if input.copy {
-            let _ = self.copy(model);
-        }
-        if let Some(ref text) = input.paste
-            && let Ok(action) = self.paste(model, text)
-            && !matches!(action, CurveAction::None)
-        {
-            return action;
-        }
-        if input.delete && !self.selected.is_empty() && self.grab.is_none() {
-            let before = model.clone();
-            let mut removed = false;
-            for &i in self.selected.iter().rev() {
-                removed |= model.remove(i);
-            }
-            self.selected.clear();
-            if removed {
-                return CurveAction::Commit(CurveEdit {
-                    before,
-                    after: model.clone(),
-                    label: "Delete knots",
-                });
-            }
         }
 
         let pos = input.pos.unwrap_or(Point::new(-1000.0, -1000.0));
@@ -584,7 +465,7 @@ impl CurveState {
             } else {
                 input.wheel.y
             };
-            let lean = input.mods.ctrl || input.mods.meta || input.mods.alt;
+            let lean = input.mods.command() || input.mods.alt;
             let delta = (-along * 0.004).clamp(-0.25, 0.25);
             match hit {
                 Hit::Segment { index, .. } if !input.mods.shift => {
@@ -643,17 +524,14 @@ impl CurveState {
                 Hit::Knot(i) => {
                     toggle_select(&mut self.selected, i, input.mods.shift);
                     self.menu_knot = Some(i);
-                    self.menu_segment = None;
                     self.menu_ground = None;
                 }
-                Hit::Segment { index, .. } => {
+                Hit::Segment { .. } => {
                     self.menu_knot = None;
-                    self.menu_segment = Some(index);
                     self.menu_ground = None;
                 }
                 Hit::Ground | Hit::Ruler => {
                     self.menu_knot = None;
-                    self.menu_segment = None;
                     self.menu_ground = Some(pos);
                 }
             }
@@ -725,38 +603,13 @@ impl CurveState {
                         }
                     }
                 },
-                CurveTool::Brush | CurveTool::Step => match hit {
-                    Hit::Ruler => Grab::Ignore,
-                    _ => {
-                        let shape = if self.tool == CurveTool::Step {
-                            BrushShape::Flat
-                        } else {
-                            self.brush
-                        };
-                        let seed_base = self.stroke_counter;
-                        self.stroke_counter = self.stroke_counter.wrapping_add(1);
-                        let cells = vec![None; self.grid.paint_cells()];
-                        Grab::Paint {
-                            before: model.clone(),
-                            shape,
-                            cells,
-                            seed_base,
-                            changed: false,
-                        }
-                    }
-                },
             });
         }
 
         // Active drag update.
-        let mut preview_edit: Option<CurveEdit> = None;
+        let mut preview_edit: Option<CurveEdit<T>> = None;
         if input.primary_down || input.primary_pressed {
-            let bypass_snap = input.mods.alt || input.mods.ctrl || input.mods.meta;
-            let base_y = if model.constraints().is_bipolar() {
-                model.constraints().y_mid()
-            } else {
-                model.constraints().y_bounds().0
-            };
+            let bypass_snap = input.mods.command() || input.mods.alt;
             match &mut self.grab {
                 Some(Grab::Points {
                     before,
@@ -772,12 +625,11 @@ impl CurveState {
                     };
                     let dx = data_at[0] - anchor_data[0];
                     let dy = data_at[1] - anchor_data[1];
-                    let (target, guides) = self.grid.snap(
+                    let target = self.grid.snap(
                         [base_anchor.x + dx, base_anchor.y + dy],
                         y_range,
                         bypass_snap,
                     );
-                    self.snap_guides = guides;
                     let snapped_dx = target[0] - base_anchor.x;
                     let snapped_dy = target[1] - base_anchor.y;
                     let moved = model.move_group(base_knots, picked, snapped_dx, snapped_dy);
@@ -798,7 +650,7 @@ impl CurveState {
                 }) => {
                     let j = *index;
                     let travel = Point::new(pos.x - anchor_px.x, pos.y - anchor_px.y);
-                    let lean = input.mods.ctrl || input.mods.meta || input.mods.alt;
+                    let lean = input.mods.command() || input.mods.alt;
                     let updated = if input.mods.shift && j + 1 < start_knots.len() {
                         let base_y0 =
                             self.view
@@ -807,8 +659,6 @@ impl CurveState {
                         model.move_group(start_knots, &[j, j + 1], 0.0, dy)
                     } else if !is_bendable(model.knots()[j].mode) {
                         false
-                    } else if self.pointer_follow_bend && !lean {
-                        model.bend_through(j, data_at[0], data_at[1])
                     } else {
                         let tau0 = bend_to_tension(*start_tension);
                         let sgn = if *slope_sign == 0.0 { 1.0 } else { *slope_sign };
@@ -857,44 +707,9 @@ impl CurveState {
                     if (pos.x - last_px.x).hypot(pos.y - last_px.y) >= PEN_MIN_STEP_PX {
                         samples.push(data_at);
                         *last_px = pos;
-                        *model = fit_pen_stroke(before, samples, self.pen_tolerance);
+                        *model = fit_pen_stroke(before, samples, PEN_SIMPLIFY_TOL);
                         *changed = true;
                         preview_edit = Some(make_edit(before, model, "Draw curve"));
-                    }
-                }
-                Some(Grab::Paint {
-                    before,
-                    shape,
-                    cells,
-                    seed_base,
-                    changed,
-                }) => {
-                    let n = self.grid.paint_cells();
-                    let cell_idx = ((data_at[0] * n as f32).floor() as isize)
-                        .clamp(0, n.saturating_sub(1) as isize)
-                        as usize;
-                    let bypass_y = input.mods.alt;
-                    let (_, guides) = self.grid.snap(data_at, y_range, bypass_y);
-                    let cell_y = if !bypass_y && self.grid.snap_y && self.grid.y_divs > 0 {
-                        guides.y.unwrap_or(data_at[1])
-                    } else {
-                        data_at[1]
-                    };
-                    self.snap_guides = SnapGuides {
-                        x: Some(self.grid.cell_bounds(cell_idx)[0]),
-                        y: if bypass_y { None } else { guides.y },
-                    };
-                    let seed = seed_base.wrapping_mul(131).wrapping_add(cell_idx as u64);
-                    cells[cell_idx] = Some((*shape, cell_y, seed));
-                    if let Some(next) = paint_cells(before, cells, self.grid, base_y) {
-                        *model = next;
-                        *changed = true;
-                        let lbl = if self.tool == CurveTool::Step {
-                            "Paint step"
-                        } else {
-                            "Paint brush"
-                        };
-                        preview_edit = Some(make_edit(before, model, lbl));
                     }
                 }
                 Some(Grab::Ignore) | None => {}
@@ -906,11 +721,6 @@ impl CurveState {
             && let Some(grab) = self.grab.take()
         {
             self.marquee = None;
-            let lbl = if self.tool == CurveTool::Step {
-                "Paint step"
-            } else {
-                "Paint brush"
-            };
             let mut out = (None, "");
             match grab {
                 Grab::Points {
@@ -925,9 +735,6 @@ impl CurveState {
                 Grab::Pen {
                     before, changed, ..
                 } => out = (changed.then_some(before), "Draw curve"),
-                Grab::Paint {
-                    before, changed, ..
-                } => out = (changed.then_some(before), lbl),
                 Grab::Marquee { .. } | Grab::Ignore => {}
             }
             let (commit_info, label) = out;
@@ -948,12 +755,12 @@ impl CurveState {
 
     fn handle_double_click(
         &mut self,
-        model: &mut CurveModel,
+        model: &mut CurveModel<T>,
         hit: Hit,
         data_at: [f32; 2],
         mods: Mods,
-    ) -> CurveAction {
-        let bypass = mods.alt || mods.ctrl || mods.meta;
+    ) -> CurveAction<T> {
+        let bypass = mods.command() || mods.alt;
         match hit {
             Hit::Knot(i) => {
                 let before = model.clone();
@@ -985,7 +792,7 @@ impl CurveState {
             }
             Hit::Ground => {
                 let before = model.clone();
-                let (pt, _) = self.grid.snap(data_at, model.constraints().y_range, bypass);
+                let pt = self.grid.snap(data_at, model.constraints().y_range, bypass);
                 if let Some(idx) = model.insert(pt[0], Some(pt[1]), SegmentMode::Spline) {
                     self.selected = vec![idx];
                     self.grab = Some(Grab::Points {
@@ -1039,12 +846,12 @@ fn is_bendable(mode: SegmentMode) -> bool {
     )
 }
 
-fn seg_sign(knots: &[Knot], j: usize) -> f32 {
+fn seg_sign<T: Tag>(knots: &[Knot<T>], j: usize) -> f32 {
     let dy = knots.get(j + 1).map_or(0.0, |k| k.y - knots[j].y);
     if dy.abs() < 1e-5 { 1.0 } else { dy.signum() }
 }
 
-fn bend_seg(model: &mut CurveModel, j: usize, next_t: f32) -> bool {
+fn bend_seg<T: Tag>(model: &mut CurveModel<T>, j: usize, next_t: f32) -> bool {
     let promoted = model.knots()[j].mode == SegmentMode::Linear
         && next_t.is_finite()
         && next_t.abs() > 1e-5
@@ -1052,7 +859,11 @@ fn bend_seg(model: &mut CurveModel, j: usize, next_t: f32) -> bool {
     model.set_tension(j, next_t) || promoted
 }
 
-fn make_edit(before: &CurveModel, model: &CurveModel, label: &'static str) -> CurveEdit {
+fn make_edit<T: Tag>(
+    before: &CurveModel<T>,
+    model: &CurveModel<T>,
+    label: &'static str,
+) -> CurveEdit<T> {
     CurveEdit {
         before: before.clone(),
         after: model.clone(),
@@ -1060,14 +871,17 @@ fn make_edit(before: &CurveModel, model: &CurveModel, label: &'static str) -> Cu
     }
 }
 
-fn commit_edit(before: CurveModel, model: &CurveModel, label: &'static str) -> CurveAction {
+fn commit_edit<T: Tag>(
+    before: CurveModel<T>,
+    model: &CurveModel<T>,
+    label: &'static str,
+) -> CurveAction<T> {
     CurveAction::Commit(make_edit(&before, model, label))
 }
 
-impl CurveState {
+impl<T: Tag> CurveState<T> {
     fn clear_menus(&mut self) {
         self.menu_knot = None;
-        self.menu_segment = None;
         self.menu_ground = None;
     }
 }

@@ -1,173 +1,97 @@
-//! A typed payload carried from one element to another.
+//! Something carried from one element to another, on the runtime's own drag.
+//!
+//! Each source calls [`lift`] every frame. What draws or reacts to the flight reads [`carried`].
+//! One owner calls [`landed`] every frame and applies the result: that is the one undo step.
 
-use morf::Id;
-use morf::prelude::{Button, DRAG_THRESHOLD, Rect, Vec2};
+use morf::prelude::Vec2;
+use morf::{Edit, Id, Ui};
 
-use super::event::distance;
-use super::{Behavior, Edit, Event, Flow, Geometry, Tx};
-
-/// Somewhere a payload may land. Later zones lie on top of earlier ones.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Zone {
-    pub id: Id,
-    pub rect: Rect,
-}
-
-/// A payload in flight, and the zone under it that accepts it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// What the hand carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Carry<T> {
-    pub payload: T,
-    pub over: Option<Id>,
+    pub item: T,
+    /// Ctrl or Cmd was down at the press: the drop leaves the original where it is.
+    pub copy: bool,
 }
 
-/// Whether a zone takes a payload.
-type Accepts<'a, T> = dyn Fn(&T, Id) -> bool + 'a;
-
-/// The source of a drag. It opens once the press travels past
-/// [`DRAG_THRESHOLD`], so the source can still be clicked. The commit's `after.over` is always the
-/// target; a release anywhere else cancels.
-#[derive(Clone, Copy)]
-pub struct DragDrop<'a, T> {
-    payload: &'a T,
-    zones: &'a [Zone],
-    accepts: Option<&'a Accepts<'a, T>>,
+/// How a flight ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Landing<T> {
+    /// The hand let go.
+    Dropped(Carry<T>),
+    /// Escape or a lost pointer: put back whatever the flight already moved.
+    Cancelled(Carry<T>),
 }
 
-impl<T: std::fmt::Debug> std::fmt::Debug for DragDrop<'_, T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DragDrop")
-            .field("payload", &self.payload)
-            .field("zones", &self.zones)
-            .finish_non_exhaustive()
-    }
-}
+#[derive(Default)]
+struct PressedToCopy(bool);
 
-impl<'a, T> DragDrop<'a, T> {
-    /// Carries `payload` to one of `zones`; see [`super::Cx::zones`].
-    #[must_use]
-    pub const fn new(payload: &'a T, zones: &'a [Zone]) -> Self {
-        Self {
-            payload,
-            zones,
-            accepts: None,
-        }
-    }
+struct InFlight<T>(Option<Carry<T>>);
 
-    /// Lets each zone refuse. A refusing zone does not hide an accepting one beneath it.
-    #[must_use]
-    pub const fn accepts(mut self, accepts: &'a Accepts<'a, T>) -> Self {
-        self.accepts = Some(accepts);
-        self
-    }
-
-    fn target(&self, payload: &T, pos: Vec2) -> Option<Id> {
-        self.zones
-            .iter()
-            .rev()
-            .find(|z| {
-                z.rect.contains(pos.x, pos.y) && self.accepts.is_none_or(|f| f(payload, z.id))
-            })
-            .map(|z| z.id)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct DragDropState<T> {
-    pressed: Option<Vec2>,
-    at: Vec2,
-    tx: Tx<Carry<T>>,
-}
-
-impl<T> Default for DragDropState<T> {
+impl<T> Default for InFlight<T> {
     fn default() -> Self {
-        Self {
-            pressed: None,
-            at: Vec2::ZERO,
-            tx: Tx::default(),
-        }
+        Self(None)
     }
 }
 
-impl<T: Clone + PartialEq> DragDropState<T> {
-    /// What is in flight and where the pointer is: what a drag ghost draws.
-    #[must_use]
-    pub fn ghost(&self) -> Option<(&Carry<T>, Vec2)> {
-        self.tx.live().map(|c| (c, self.at))
+/// Lets the press on `id` carry `item` once it moves past the drag threshold, so `id` stays
+/// clickable. True on the frame it lifts.
+pub fn lift<T: Clone + Send + 'static>(ui: &mut Ui, id: impl Into<Id>, item: T) -> bool {
+    let id = id.into();
+    if ui.edit(id) == Some(Edit::Begin) {
+        let mods = ui.mods();
+        ui.local::<PressedToCopy>(Id::default()).0 = mods.command();
     }
+    if !ui.dragged(id) || carried::<T>(ui).is_some() {
+        return false;
+    }
+    let copy = ui.local::<PressedToCopy>(Id::default()).0;
+    let carry = Carry { item, copy };
+    ui.local::<InFlight<T>>(Id::default()).0 = Some(carry.clone());
+    ui.start_drag(id, carry);
+    true
 }
 
-impl<T: Clone + PartialEq + 'static> Behavior for DragDrop<'_, T> {
-    type Value = ();
-    type State = DragDropState<T>;
-    type Out = Edit<Carry<T>>;
-
-    fn event(
-        &self,
-        s: &mut DragDropState<T>,
-        (): &mut (),
-        event: &Event<'_>,
-        _g: &Geometry,
-    ) -> Flow<Edit<Carry<T>>> {
-        if !event.is_finite() {
-            return Flow::default();
-        }
-        let mut out = Vec::new();
-        match *event {
-            _ if event.cancels() && s.pressed.is_some() => {
-                s.pressed = None;
-                self.drop_it(s, &mut out);
-            }
-            Event::Press {
-                pos,
-                button: Button::Primary,
-                ..
-            } => {
-                self.drop_it(s, &mut out);
-                (s.pressed, s.at) = (Some(pos), pos);
-            }
-            Event::Move { pos, .. } => {
-                let Some(from) = s.pressed else {
-                    return Flow::default();
-                };
-                s.at = pos;
-                if !s.tx.is_open() && distance(pos, from) > DRAG_THRESHOLD {
-                    let before = Carry {
-                        payload: self.payload.clone(),
-                        over: None,
-                    };
-                    s.tx.begin(before, &mut out);
-                }
-                if let Some(live) = s.tx.live().cloned() {
-                    let over = self.target(&live.payload, pos);
-                    let next = Carry { over, ..live };
-                    s.tx.preview(&mut next.clone(), next, &mut out);
-                }
-            }
-            Event::Release {
-                button: Button::Primary,
-                ..
-            } if s.pressed.take().is_some() => {
-                if s.tx.live().is_some_and(|c| c.over.is_some()) {
-                    s.tx.commit(&mut out);
-                } else {
-                    self.drop_it(s, &mut out);
-                }
-            }
-            _ => return Flow::default(),
-        }
-        Flow::used(out)
-    }
-
-    fn is_open(s: &DragDropState<T>) -> bool {
-        s.pressed.is_some()
-    }
+/// What is in flight, if it is a `T`.
+#[must_use]
+pub fn carried<T: 'static>(ui: &Ui) -> Option<&Carry<T>> {
+    ui.dragging::<Carry<T>>()
 }
 
-impl<T: Clone + PartialEq> DragDrop<'_, T> {
-    /// Ends the flight without landing.
-    fn drop_it(&self, s: &mut DragDropState<T>, out: &mut Vec<Edit<Carry<T>>>) {
-        if let Some(mut live) = s.tx.live().cloned() {
-            s.tx.cancel(&mut live, out);
-        }
+/// The flight that ended since the last call.
+pub fn landed<T: Clone + Send + 'static>(ui: &mut Ui) -> Option<Landing<T>> {
+    if carried::<T>(ui).is_some() {
+        return None;
     }
+    let carry = ui.local::<InFlight<T>>(Id::default()).0.take()?;
+    // The runtime drops the payload on Escape, with the button still down.
+    Some(if ui.last_buttons().primary {
+        Landing::Cancelled(carry)
+    } else {
+        Landing::Dropped(carry)
+    })
+}
+
+/// Scrolls `list` while a drag at `at` is within `reach` px of its top or bottom edge, up to
+/// `step` px a frame. `None` away from the edges, else whether it moved: ask for a frame then.
+pub fn edge_scroll(
+    ui: &mut Ui,
+    list: impl Into<Id>,
+    at: Vec2,
+    reach: f32,
+    step: f32,
+) -> Option<bool> {
+    let list = list.into();
+    let r = ui.rect(list)?;
+    let bottom = r.y + r.h;
+    let beside = at.x >= r.x && at.x <= r.x + r.w;
+    let near = at.y >= r.y - reach && at.y <= bottom + reach;
+    let into = |gap: f32| (1.0 - gap / reach).clamp(0.0, 1.0);
+    let by = step * (into(bottom - at.y) - into(at.y - r.y));
+    if !beside || !near || by == 0.0 {
+        return None;
+    }
+    let before = ui.scroll_y(list);
+    ui.set_scroll_y(list, before + by);
+    Some((ui.scroll_y(list) - before).abs() > 1e-4)
 }

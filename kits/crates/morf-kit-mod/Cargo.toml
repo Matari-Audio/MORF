@@ -1,6 +1,6 @@
 [package]
 name = "morf-kit-mod"
-description = "MORF 2 kit: generic drag-to-route modulation graph state, cable geometry, port badges, depth rings, and borderless route inspector"
+description = "MORF 2 kit: modulation cables, ring arcs and the route inspector row"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "morf-kit-curve"
-description = "MORF 2 kit: generic interactive curve editor with points, freehand pen, cell brushes, step painting, grid snapping, zoom/pan, and undo transactions"
+description = "MORF 2 kit: curve data, curve editing and the table an audio thread reads"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

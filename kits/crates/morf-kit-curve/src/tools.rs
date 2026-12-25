@@ -1,10 +1,9 @@
-//! Editing tools (`POINTS | PEN | BRUSH | STEP`), cell brushes, author grid, active snap guides,
-//! and freehand pen stroke simplification.
+//! Editing tools, brush shapes, the author grid and freehand strokes.
 
 use std::fmt;
 use std::str::FromStr;
 
-use crate::model::{CurveModel, CurveParseError, Knot, SegmentMode, douglas_peucker, shape};
+use crate::model::{CurveModel, CurveParseError, Knot, SegmentMode, Tag, douglas_peucker, shape};
 
 /// Preset horizontal grid divisions (`0` disables X grid/snap).
 pub const GRID_X_PRESETS: [u16; 9] = [0, 2, 3, 4, 6, 8, 12, 16, 32];
@@ -20,84 +19,6 @@ pub enum CurveTool {
     Points,
     /// Freehand drawing with Douglas-Peucker simplification on release.
     Pen,
-    /// Paint a [`BrushShape`] into crossed horizontal grid cells.
-    Brush,
-    /// Paint flat step plateaus into crossed horizontal grid cells.
-    Step,
-}
-
-impl CurveTool {
-    /// Short display label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Points => "Points",
-            Self::Pen => "Pen",
-            Self::Brush => "Brush",
-            Self::Step => "Step",
-        }
-    }
-
-    const fn flag(self) -> u8 {
-        1 << (self as u8)
-    }
-}
-
-/// Bitflag set declaring which tools an editor instance enables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Tools(u8);
-
-impl Tools {
-    /// Point and segment manipulation tool.
-    pub const POINTS: Self = Self(1 << 0);
-    /// Freehand pen drawing tool.
-    pub const PEN: Self = Self(1 << 1);
-    /// Grid cell brush painting tool.
-    pub const BRUSH: Self = Self(1 << 2);
-    /// Grid step painting tool.
-    pub const STEP: Self = Self(1 << 3);
-
-    /// All four tools enabled.
-    #[must_use]
-    pub const fn all() -> Self {
-        Self(Self::POINTS.0 | Self::PEN.0 | Self::BRUSH.0 | Self::STEP.0)
-    }
-
-    /// Combines two tool sets.
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Whether `tool` is enabled in this set.
-    #[must_use]
-    pub const fn contains(self, tool: CurveTool) -> bool {
-        (self.0 & tool.flag()) != 0
-    }
-
-    /// Returns the enabled tools in canonical order.
-    #[must_use]
-    pub fn iter(self) -> Vec<CurveTool> {
-        use CurveTool::*;
-        [Points, Pen, Brush, Step]
-            .into_iter()
-            .filter(|&t| self.contains(t))
-            .collect()
-    }
-}
-
-impl Default for Tools {
-    fn default() -> Self {
-        Self::all()
-    }
-}
-
-impl std::ops::BitOr for Tools {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self {
-        self.union(rhs)
-    }
 }
 
 /// Cell-level brush shape painted across one horizontal grid span `[a, b)`.
@@ -127,20 +48,6 @@ pub enum BrushShape {
 }
 
 impl BrushShape {
-    /// All brush shapes in display order.
-    pub const ALL: [Self; 10] = [
-        Self::Flat,
-        Self::RampUp,
-        Self::RampDown,
-        Self::Triangle,
-        Self::Sine,
-        Self::HalfSine,
-        Self::Exp,
-        Self::Log,
-        Self::RandomHold,
-        Self::SmoothRandom,
-    ];
-
     /// Short display label.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -252,51 +159,6 @@ impl BrushShape {
         };
         out.clamp(0.0, 1.0)
     }
-
-    /// Generates knots representing this brush shape across cell `[a, b)` between `base` and
-    /// `height`. `seed` drives deterministic variation for random brushes.
-    #[must_use]
-    pub fn cell_knots(self, [a, b]: [f32; 2], base: f32, height: f32, seed: u64) -> Vec<Knot> {
-        let span = (b - a).max(1e-4);
-        let at = |frac: f32| a + span * frac;
-        let rand_y = || base + (height - base) * unit_hash(seed);
-        use SegmentMode::{Hold, Linear, SCurve, Smooth};
-        let k = Knot::new;
-        match self {
-            Self::Flat => vec![k(a, height, Hold)],
-            Self::RampUp => vec![k(a, base, Linear), k(at(0.99), height, Hold)],
-            Self::RampDown => vec![k(a, height, Linear), k(at(0.99), base, Hold)],
-            Self::Triangle => vec![
-                k(a, base, Linear),
-                k(at(0.5), height, Linear),
-                k(at(0.99), base, Hold),
-            ],
-            Self::Sine => {
-                let mid = 0.5 * (base + height);
-                vec![
-                    k(a, mid, SCurve),
-                    k(at(0.25), height, SCurve),
-                    k(at(0.75), base, SCurve),
-                    k(at(0.99), mid, Hold),
-                ]
-            }
-            Self::HalfSine => vec![
-                k(a, base, SCurve),
-                k(at(0.5), height, SCurve),
-                k(at(0.99), base, Hold),
-            ],
-            Self::Exp => vec![
-                k(a, base, Smooth).with_tension(0.55),
-                k(at(0.99), height, Hold),
-            ],
-            Self::Log => vec![
-                k(a, base, Smooth).with_tension(-0.55),
-                k(at(0.99), height, Hold),
-            ],
-            Self::RandomHold => vec![k(a, rand_y(), Hold)],
-            Self::SmoothRandom => vec![k(a, rand_y(), SCurve)],
-        }
-    }
 }
 
 impl fmt::Display for BrushShape {
@@ -335,29 +197,6 @@ const fn unit_hash(mut x: u64) -> f32 {
     ((x >> 40) as f64 / ((1u64 << 24) as f64)) as f32
 }
 
-/// Active snap guide coordinates emitted while a gesture snaps to the grid.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SnapGuides {
-    /// Snapped normalized X line, if active.
-    pub x: Option<f32>,
-    /// Snapped Y line in `y_range`, if active.
-    pub y: Option<f32>,
-}
-
-impl SnapGuides {
-    /// Whether either axis guide is visible.
-    #[must_use]
-    pub const fn is_active(self) -> bool {
-        self.x.is_some() || self.y.is_some()
-    }
-
-    /// Clears both active guides.
-    pub const fn clear(&mut self) {
-        self.x = None;
-        self.y = None;
-    }
-}
-
 /// Authoring grid divisions and snap toggles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GridSpec {
@@ -394,29 +233,25 @@ impl GridSpec {
         }
     }
 
-    /// Snaps point `[x, y]` against this grid, returning the snapped coordinate and any active
-    /// [`SnapGuides`]. Passing `bypass = true` disables snapping for this call.
+    /// Snaps point `[x, y]` to this grid. Passing `bypass = true` leaves it where it is.
     #[must_use]
-    pub fn snap(self, [x, y]: [f32; 2], y_range: [f32; 2], bypass: bool) -> ([f32; 2], SnapGuides) {
+    pub fn snap(self, [x, y]: [f32; 2], y_range: [f32; 2], bypass: bool) -> [f32; 2] {
         let lo = y_range[0].min(y_range[1]);
         let hi = y_range[0].max(y_range[1]).max(lo + 1e-6);
-        let mut out_x = x.clamp(0.0, 1.0);
-        let mut out_y = y.clamp(lo, hi);
-        let mut guides = SnapGuides::default();
-
-        if !bypass && self.snap_x && self.x_divs > 0 {
-            let divs = f32::from(self.x_divs);
-            out_x = ((out_x * divs).round() / divs).clamp(0.0, 1.0);
-            guides.x = Some(out_x);
-        }
-        if !bypass && self.snap_y && self.y_divs > 0 {
-            let divs = f32::from(self.y_divs);
-            let norm = ((out_y - lo) / (hi - lo)).clamp(0.0, 1.0);
-            let snapped_norm = ((norm * divs).round() / divs).clamp(0.0, 1.0);
-            out_y = lo + (hi - lo) * snapped_norm;
-            guides.y = Some(out_y);
-        }
-        ([out_x, out_y], guides)
+        let to = |at: f32, on: bool, divs: u16| {
+            if bypass || !on || divs == 0 {
+                return at;
+            }
+            let divs = f32::from(divs);
+            ((at * divs).round() / divs).clamp(0.0, 1.0)
+        };
+        let y = y.clamp(lo, hi);
+        let snapped = to((y - lo) / (hi - lo), self.snap_y, self.y_divs);
+        let free = bypass || !self.snap_y || self.y_divs == 0;
+        [
+            to(x.clamp(0.0, 1.0), self.snap_x, self.x_divs),
+            if free { y } else { lo + (hi - lo) * snapped },
+        ]
     }
 
     /// Number of horizontal painting cells (falls back to `8` when `x_divs == 0`).
@@ -428,112 +263,16 @@ impl GridSpec {
             self.x_divs as usize
         }
     }
-
-    /// Span `[start_x, end_x]` of horizontal cell `cell_idx`.
-    #[must_use]
-    pub fn cell_bounds(self, cell_idx: usize) -> [f32; 2] {
-        let n = self.paint_cells() as f32;
-        let i = (cell_idx.min(self.paint_cells().saturating_sub(1))) as f32;
-        [i / n, (i + 1.0) / n]
-    }
-}
-
-/// Paints each occupied cell in `cells` onto `initial`, preserving knots outside the painted
-/// cells and adding edge anchors so untouched preceding segments never slide across the boundary.
-/// Returns `None` if the resulting knot count exceeds `initial.constraints().max_knots`.
-#[must_use]
-pub fn paint_cells(
-    initial: &CurveModel,
-    cells: &[Option<(BrushShape, f32, u64)>],
-    grid: GridSpec,
-    base_y: f32,
-) -> Option<CurveModel> {
-    let c = initial.constraints();
-    let n_cells = grid.paint_cells();
-    let mut painted = vec![false; n_cells];
-    for (i, slot) in cells.iter().enumerate().take(n_cells) {
-        painted[i] = slot.is_some();
-    }
-    if !painted.iter().any(|&p| p) {
-        return Some(initial.clone());
-    }
-
-    let is_painted_x = |x: f32| {
-        for (i, &p) in painted.iter().enumerate() {
-            if p {
-                let [a, b] = grid.cell_bounds(i);
-                if x >= a && (x < b || (i + 1 == n_cells && x <= 1.0)) {
-                    return true;
-                }
-            }
-        }
-        false
-    };
-
-    let mut knots: Vec<Knot> = initial
-        .knots()
-        .iter()
-        .copied()
-        .filter(|k| !is_painted_x(k.x))
-        .collect();
-
-    let last_cell_painted = painted.last().copied().unwrap_or(false);
-    let mut last_value = base_y;
-
-    for (i, &cell) in cells.iter().enumerate().take(n_cells) {
-        let Some((shape, height, seed)) = cell else {
-            continue;
-        };
-        let [a, b] = grid.cell_bounds(i);
-        let prev_painted = i > 0 && painted[i - 1];
-        if a > 0.0 && !prev_painted {
-            let edge_x = (a - c.effective_min_dx() * 2.0).max(0.0);
-            knots.push(Knot::new(edge_x, initial.eval(edge_x), SegmentMode::Hold));
-        }
-        let cell_knots = shape.cell_knots([a, b], base_y, c.clamp_y(height), seed);
-        if let Some(last) = cell_knots.last() {
-            last_value = last.y;
-        }
-        knots.extend(cell_knots);
-        let next_painted = i + 1 < n_cells && painted[i + 1];
-        if b < 1.0 && !next_painted {
-            knots.push(Knot::new(b, initial.eval(b), SegmentMode::Linear));
-        }
-    }
-
-    if c.pinned_endpoints {
-        if !knots.iter().any(|k| k.x <= 1e-6) {
-            let y0 = if painted[0] {
-                knots
-                    .iter()
-                    .min_by(|a, b| a.x.total_cmp(&b.x))
-                    .map_or(base_y, |k| k.y)
-            } else {
-                initial.eval(0.0)
-            };
-            knots.push(Knot::new(0.0, y0, SegmentMode::Linear));
-        }
-        if !knots.iter().any(|k| k.x >= 1.0 - 1e-6) {
-            let y1 = if last_cell_painted {
-                last_value
-            } else {
-                initial.eval(1.0)
-            };
-            knots.push(Knot::new(1.0, y1, SegmentMode::Linear));
-        }
-    }
-
-    knots.sort_by(|a, b| a.x.total_cmp(&b.x));
-    if knots.len() > c.max_knots.max(2) {
-        return None;
-    }
-    Some(CurveModel::new(knots, c))
 }
 
 /// Simplifies a recorded freehand pen stroke with Douglas-Peucker and splices it into `initial`
 /// over the stroke's X span while respecting `initial.constraints()`.
 #[must_use]
-pub fn fit_pen_stroke(initial: &CurveModel, raw_points: &[[f32; 2]], tolerance: f32) -> CurveModel {
+pub(crate) fn fit_pen_stroke<T: Tag>(
+    initial: &CurveModel<T>,
+    raw_points: &[[f32; 2]],
+    tolerance: f32,
+) -> CurveModel<T> {
     let c = initial.constraints();
     let mut pts: Vec<[f32; 2]> = raw_points
         .iter()
@@ -564,7 +303,7 @@ pub fn fit_pen_stroke(initial: &CurveModel, raw_points: &[[f32; 2]], tolerance: 
     };
     let last = simplified.last().copied().unwrap_or(first);
 
-    let outside: Vec<Knot> = initial
+    let outside: Vec<Knot<T>> = initial
         .knots()
         .iter()
         .copied()
@@ -588,7 +327,7 @@ pub fn fit_pen_stroke(initial: &CurveModel, raw_points: &[[f32; 2]], tolerance: 
 
     let mut next_knots = outside;
     for [x, y] in sampled {
-        next_knots.push(Knot::new(x, y, SegmentMode::Linear));
+        next_knots.push(Knot::new(x, y, SegmentMode::Linear).tagged(T::default()));
     }
     next_knots.sort_by(|a, b| a.x.total_cmp(&b.x));
     CurveModel::new(next_knots, c)

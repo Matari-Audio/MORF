@@ -6,13 +6,13 @@ use morf::Id;
 use morf::geometry::Point;
 use morf::prelude::{A11y, Align, Color, Cursor, El, IntoEl, Len, Pin, XS, col, row};
 use morf::raw::{CanvasKey, Draw, Focus as _, Join, MemoToken, Path, canvas_keyed};
+use morf_kit::behavior::{Cx, DragValue};
 use morf_kit::paint::{
     conic_sweep, conic_sweep_padded, disc, on_sweep, radial_stops, solid, stroke, sweep,
 };
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{
-    BorderPolicy, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value,
-    drive_travel, ink_text,
+    BorderPolicy, Face, Family, ModReach, ModSpan, Polarity, Tokens, Tone, Type, Value, ink_text,
 };
 
 /// Floating hover/drag value pill placement for a [`Knob`].
@@ -322,8 +322,19 @@ impl std::fmt::Debug for Knob<'_> {
     }
 }
 
+/// A knob that leaves the wheel to the list it sits in.
 pub fn knob<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -> Knob<'t> {
-    let norm = drive_travel(ui, v, 160.0, true);
+    knob_with(ui, t, v, &DragValue::knob().no_wheel())
+}
+
+/// A [`knob`] dragged with `drag`.
+pub fn knob_with<'t, V: Value + 't>(
+    ui: &mut morf::Ui,
+    t: &'t Tokens,
+    v: &'t mut V,
+    drag: &DragValue<'_>,
+) -> Knob<'t> {
+    let norm = Cx::new(ui).drag(v, drag);
     let id = v.hit_id();
     let polarity = if v.bipolar() {
         Polarity::Bipolar

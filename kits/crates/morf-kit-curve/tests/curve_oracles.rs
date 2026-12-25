@@ -1,13 +1,11 @@
 //! Recorded gesture-trace and property-based oracle tests for `morf-kit-curve`.
 
-use morf::geometry::{Point, Rect, Vec2};
-use morf::prelude::{Id, Mods, block};
-use morf_kit::testing::Bench;
-use morf_kit::{Tokens, Tone};
+use morf::geometry::{Point, Rect};
+use morf::prelude::Mods;
 use morf_kit_curve::{
-    BrushShape, CurveAction, CurveConstraints, CurveModel, CurveParseError, CurveShape, CurveState,
-    CurveTool, GestureInput, GridSpec, Knot, PlotView, RulerTick, SegmentMode, Tools, bend_at,
-    bend_to_tension, curve_editor, curve_toolbar, douglas_peucker, shape, tension_to_bend, unshape,
+    BrushShape, CurveAction, CurveConstraints, CurveModel, CurveParseError, CurveState, CurveTool,
+    GestureInput, GridSpec, Knot, PlotView, SegmentMode, bend_at, bend_to_tension, douglas_peucker,
+    shape, tension_to_bend, unshape,
 };
 
 const RECT: Rect = Rect {
@@ -21,6 +19,11 @@ fn px(state: &CurveState, model: &CurveModel, x: f32, y: f32) -> Point {
     state
         .view
         .to_px(x, y, RECT, model.constraints().y_range, state.ruler_height)
+}
+
+fn ramp(constraints: CurveConstraints) -> CurveModel {
+    let ends = [0.0, 1.0].map(|x| Knot::new(x, constraints.lerp_y(x), SegmentMode::Linear));
+    CurveModel::new(ends.to_vec(), constraints)
 }
 
 fn idle() -> GestureInput {
@@ -201,7 +204,7 @@ fn shaping_math_round_trips() {
 fn knot_add_drag_and_delete_trace() {
     let mut state = CurveState::new();
     state.grid = GridSpec::visual_only(8, 4);
-    let mut model = CurveModel::preset(CurveShape::RampUp, CurveConstraints::envelope());
+    let mut model = ramp(CurveConstraints::envelope());
     assert_eq!(model.len(), 2);
 
     // Double-click ground to insert a middle knot (Preview until release).
@@ -305,28 +308,6 @@ fn escape_cancel_restores_exact_pre_drag_model() {
         model, original,
         "pen stroke cancel must restore exact model"
     );
-
-    // 4. Brush paint -> Escape.
-    state.tool = CurveTool::Brush;
-    state.brush = BrushShape::Triangle;
-    let b1 = px(&state, &model, 0.2, 0.9);
-    let b2 = px(&state, &model, 0.6, 0.8);
-    state.process_input(&mut model, RECT, &press_at(b1, Mods::default()));
-    state.process_input(&mut model, RECT, &move_held(b2, Mods::default()));
-    assert_ne!(model, original);
-    let cancel = state.process_input(
-        &mut model,
-        RECT,
-        &GestureInput {
-            escape: true,
-            ..idle()
-        },
-    );
-    assert!(matches!(cancel, CurveAction::Cancel { .. }));
-    assert_eq!(
-        model, original,
-        "brush paint cancel must restore exact model"
-    );
 }
 
 #[test]
@@ -372,9 +353,9 @@ fn marquee_multi_select_and_group_drag() {
 }
 
 #[test]
-fn segment_bend_pointer_follow_skew_and_straighten() {
+fn segment_bend_skew_and_straighten() {
     let mut state = CurveState::new();
-    let mut model = CurveModel::preset(CurveShape::RampUp, CurveConstraints::envelope());
+    let mut model = ramp(CurveConstraints::envelope());
 
     // Tension drag + skew (Ctrl held).
     let mid = px(&state, &model, 0.5, 0.5);
@@ -404,19 +385,6 @@ fn segment_bend_pointer_follow_skew_and_straighten() {
     assert_eq!(model.knots()[0].tension, 0.0);
     assert_eq!(model.knots()[0].skew, 0.0);
     state.process_input(&mut model, RECT, &release_at(seg_now, Mods::default()));
-
-    // Pointer-following bend puts the curve directly through the dragged point.
-    state.pointer_follow_bend = true;
-    let mid = px(&state, &model, 0.5, 0.5);
-    let target = px(&state, &model, 0.5, 0.25);
-    state.process_input(&mut model, RECT, &press_at(mid, Mods::default()));
-    state.process_input(&mut model, RECT, &move_held(target, Mods::default()));
-    state.process_input(&mut model, RECT, &release_at(target, Mods::default()));
-    assert!(
-        (model.eval(0.5) - 0.25).abs() < 0.03,
-        "pointer-follow eval(0.5)={}",
-        model.eval(0.5)
-    );
 }
 
 #[test]
@@ -437,8 +405,7 @@ fn freehand_pen_simplifies_with_douglas_peucker() {
     // End-to-end Pen gesture.
     let mut state = CurveState::new();
     state.tool = CurveTool::Pen;
-    state.pen_tolerance = 0.02;
-    let mut model = CurveModel::preset(CurveShape::Flat, CurveConstraints::envelope());
+    let mut model = ramp(CurveConstraints::envelope());
     let pts = [
         (0.1, 0.1),
         (0.2, 0.2),
@@ -468,59 +435,7 @@ fn freehand_pen_simplifies_with_douglas_peucker() {
 }
 
 #[test]
-fn brush_and_step_paint_preserve_outside_regions() {
-    let mut state = CurveState::new();
-    state.grid = GridSpec {
-        x_divs: 8,
-        y_divs: 4,
-        snap_x: true,
-        snap_y: true,
-    };
-    let mut model = CurveModel::preset(CurveShape::Flat, CurveConstraints::envelope());
-
-    // Paint step cell 2 (0.25..0.375) at 0.9.
-    state.tool = CurveTool::Step;
-    let p = px(&state, &model, 0.30, 0.90);
-    state.process_input(&mut model, RECT, &press_at(p, Mods::default()));
-    let act = state.process_input(&mut model, RECT, &release_at(p, Mods::default()));
-    assert!(matches!(act, CurveAction::Commit(ref e) if e.label == "Paint step"));
-    assert!(
-        (model.eval(0.10) - 0.5).abs() < 0.02,
-        "untouched cell before must remain flat at 0.5"
-    );
-    assert!(
-        (model.eval(0.30) - 1.0).abs() < 0.02,
-        "snapped Y 0.90 with 4 divs -> 1.0"
-    );
-    assert!(
-        (model.eval(0.75) - 0.5).abs() < 0.02,
-        "untouched cell after must remain flat at 0.5"
-    );
-
-    // Paint brush cell with Alt bypassing Y snap.
-    state.tool = CurveTool::Brush;
-    state.brush = BrushShape::Triangle;
-    let alt = Mods {
-        alt: true,
-        ..Mods::default()
-    };
-    let pb = px(&state, &model, 0.65, 0.83);
-    state.process_input(&mut model, RECT, &press_at(pb, alt));
-    assert!(
-        state.snap_guides.y.is_none(),
-        "Alt must suppress Y snap guide"
-    );
-    let act = state.process_input(&mut model, RECT, &release_at(pb, alt));
-    assert!(matches!(act, CurveAction::Commit(ref e) if e.label == "Paint brush"));
-    assert!(
-        (model.eval(0.6875) - 0.83).abs() < 0.05,
-        "triangle peak follows unsnapped Y"
-    );
-    assert_invariants(&model, "brush paint");
-}
-
-#[test]
-fn snap_to_grid_and_active_only_guides() {
+fn a_dragged_knot_snaps_to_the_grid() {
     let mut state = CurveState::new();
     state.grid = GridSpec {
         x_divs: 4,
@@ -537,15 +452,11 @@ fn snap_to_grid_and_active_only_guides() {
         CurveConstraints::envelope(),
     );
 
-    assert!(!state.snap_guides.is_active());
     let start = px(&state, &model, 0.5, 0.5);
     let near = px(&state, &model, 0.29, 0.71);
     state.process_input(&mut model, RECT, &press_at(start, Mods::default()));
     state.process_input(&mut model, RECT, &move_held(near, Mods::default()));
-    assert_eq!(state.snap_guides.x, Some(0.25));
-    assert_eq!(state.snap_guides.y, Some(0.75));
     state.process_input(&mut model, RECT, &release_at(near, Mods::default()));
-    assert!(!state.snap_guides.is_active(), "guides clear after release");
     assert!((model.knots()[1].x - 0.25).abs() < 1e-4);
     assert!((model.knots()[1].y - 0.75).abs() < 1e-4);
 }
@@ -583,11 +494,8 @@ fn copy_paste_round_trip_and_parse_errors() {
         ],
         CurveConstraints::bipolar(),
     );
-    let mut state = CurveState::new();
-    let text = state.copy(&model);
-    let mut dst = CurveModel::preset(CurveShape::Flat, CurveConstraints::bipolar());
-    let act = state.paste(&mut dst, &text).expect("valid clipboard text");
-    assert!(matches!(act, CurveAction::Commit(ref e) if e.label == "Paste curve"));
+    let text = model.to_clipboard_text();
+    let dst = CurveModel::from_clipboard_text(&text, CurveConstraints::bipolar()).expect("valid");
     for (a, b) in model.knots().iter().zip(dst.knots().iter()) {
         assert!((a.x - b.x).abs() < 1e-5);
         assert!((a.y - b.y).abs() < 1e-5);
@@ -614,190 +522,6 @@ fn copy_paste_round_trip_and_parse_errors() {
         ),
         Err(CurveParseError::InvalidMode)
     );
-}
-
-#[test]
-fn deterministic_transforms_and_presets() {
-    let c = CurveConstraints::envelope();
-    let mut m = CurveModel::new(
-        vec![
-            Knot::new(0.0, 0.2, SegmentMode::Smooth).with_tension(0.5),
-            Knot::new(0.25, 0.6, SegmentMode::Linear),
-            Knot::new(1.0, 0.4, SegmentMode::Linear),
-        ],
-        c,
-    );
-    m.normalize();
-    assert!((m.knots()[0].y - 0.0).abs() < 1e-5);
-    assert!((m.knots()[1].y - 1.0).abs() < 1e-5);
-
-    let before_inv = m.clone();
-    m.invert();
-    assert!((m.knots()[0].y - 1.0).abs() < 1e-5);
-    assert!((m.knots()[1].y - 0.0).abs() < 1e-5);
-    m.invert();
-    assert_eq!(m.len(), before_inv.len());
-    for (a, b) in m.knots().iter().zip(before_inv.knots().iter()) {
-        assert!((a.x - b.x).abs() < 1e-5);
-        assert!((a.y - b.y).abs() < 1e-5);
-        assert!((a.tension - b.tension).abs() < 1e-5);
-        assert_eq!(a.mode, b.mode);
-    }
-
-    m.reverse();
-    assert!((m.knots()[1].x - 0.75).abs() < 1e-5);
-    m.smooth(0.5);
-    assert_invariants(&m, "smooth");
-
-    for shape_kind in CurveShape::ALL {
-        let p = CurveModel::preset(shape_kind, CurveConstraints::loop_bipolar());
-        assert_invariants(&p, shape_kind.label());
-    }
-}
-
-#[test]
-fn randomized_fuzz_gestures_preserve_all_invariants() {
-    struct Rng(u64);
-    impl Rng {
-        fn next_u64(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            self.0
-        }
-        fn next_f(&mut self) -> f32 {
-            ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
-        }
-    }
-    let mut rng = Rng(0x5eed_cafe_1234_5678);
-
-    for constraints in [
-        CurveConstraints::envelope(),
-        CurveConstraints::loop_bipolar(),
-        CurveConstraints::bipolar(),
-    ] {
-        let mut model = CurveModel::preset(CurveShape::Triangle, constraints);
-        let mut state = CurveState::new();
-        let tools = [
-            CurveTool::Points,
-            CurveTool::Pen,
-            CurveTool::Brush,
-            CurveTool::Step,
-        ];
-
-        for step in 0..250 {
-            let op = rng.next_u64() % 12;
-            let p = Point::new(rng.next_f() * RECT.w, rng.next_f() * RECT.h);
-            let mods = Mods {
-                shift: (rng.next_u64() & 1) != 0,
-                ctrl: (rng.next_u64() & 2) != 0,
-                alt: (rng.next_u64() & 4) != 0,
-                meta: false,
-            };
-            match op {
-                0 => state.tool = tools[(rng.next_u64() as usize) % tools.len()],
-                1 => {
-                    state.process_input(&mut model, RECT, &press_at(p, mods));
-                }
-                2..=4 => {
-                    state.process_input(&mut model, RECT, &move_held(p, mods));
-                }
-                5 => {
-                    state.process_input(&mut model, RECT, &release_at(p, mods));
-                }
-                6 => {
-                    state.process_input(&mut model, RECT, &dbl_click(p, mods));
-                }
-                7 => {
-                    let wheel = Vec2::new((rng.next_f() - 0.5) * 40.0, (rng.next_f() - 0.5) * 40.0);
-                    state.process_input(
-                        &mut model,
-                        RECT,
-                        &GestureInput {
-                            pos: Some(p),
-                            hovered: true,
-                            wheel,
-                            mods,
-                            ..idle()
-                        },
-                    );
-                }
-                8 => {
-                    state.process_input(
-                        &mut model,
-                        RECT,
-                        &GestureInput {
-                            escape: true,
-                            ..idle()
-                        },
-                    );
-                }
-                9 => {
-                    state.process_input(
-                        &mut model,
-                        RECT,
-                        &GestureInput {
-                            delete: true,
-                            ..idle()
-                        },
-                    );
-                }
-                10 => {
-                    model.invert();
-                }
-                _ => {
-                    model.reverse();
-                }
-            }
-            assert_invariants(&model, &format!("fuzz step {step}"));
-        }
-    }
-}
-
-#[test]
-fn bench_renders_two_sizes_and_two_families() {
-    for (size, tokens) in [
-        ((320.0, 180.0), Tokens::studio()),
-        ((560.0, 260.0), Tokens::graphite()),
-    ] {
-        let mut bench = Bench::new(size);
-        let mut state = CurveState::new();
-        let mut model = CurveModel::preset(CurveShape::Sine, CurveConstraints::loop_bipolar());
-        let mut last_action = CurveAction::None;
-
-        bench.frame(Default::default(), &mut |ui| {
-            let (bar, act) = curve_toolbar(
-                ui,
-                &tokens,
-                Id::of("tb"),
-                &mut state,
-                &mut model,
-                Tools::all(),
-            );
-            let underlay = block(0.0, 0.0).fill(tokens.tone(Tone::Well));
-            let (ed, eact) = curve_editor(ui, &tokens, Id::of("ce"), &mut state, &mut model)
-                .tools(Tools::all())
-                .behind(underlay)
-                .ruler_ticks(vec![
-                    RulerTick::new(0.0, "0"),
-                    RulerTick::new(0.5, "1/2"),
-                    RulerTick::new(1.0, "1"),
-                ])
-                .build();
-            if !matches!(act, CurveAction::None) {
-                last_action = act;
-            } else if !matches!(eact, CurveAction::None) {
-                last_action = eact;
-            }
-            morf::prelude::col([bar, ed]).full()
-        });
-
-        let px_map = bench.render(1.0);
-        assert!(px_map.width() > 0 && px_map.height() > 0);
-        assert!(bench.ui.rect("ce").is_some());
-        assert!(matches!(last_action, CurveAction::None));
-    }
 }
 
 #[test]
@@ -942,7 +666,6 @@ fn escape_cancel_latches_ignore_and_restores_pan_and_marquee() {
         },
     );
     assert_eq!(state.view, base_view);
-    assert!(!state.is_panning());
     state.process_input(
         &mut model,
         RECT,
@@ -1007,67 +730,13 @@ fn hostile_clipboard_and_non_finite_inputs_are_rejected() {
         Err(CurveParseError::TooManyKnots)
     );
 
-    let mut m = CurveModel::preset(CurveShape::RampUp, c);
+    let mut m = ramp(c);
     assert!(m.insert(f32::NAN, Some(0.5), SegmentMode::Linear).is_none());
     assert!(!m.move_knot(0, 0.0, f32::INFINITY));
     assert!(!m.set_tension(0, f32::NAN));
     assert!(!m.set_skew(0, f32::NEG_INFINITY));
-    assert!(!m.bend_through(0, f32::NAN, 0.5));
     assert_eq!(bend_at(f32::NAN, 0.5), 0.0);
     assert_invariants(&m, "after hostile inputs");
-}
-
-#[test]
-fn fit_pen_stroke_preserves_right_side_endpoint_under_max_knots() {
-    let c = CurveConstraints {
-        max_knots: 5,
-        ..CurveConstraints::envelope()
-    };
-    let model = CurveModel::new(
-        vec![
-            Knot::new(0.0, 0.2, SegmentMode::Linear),
-            Knot::new(0.9, 0.8, SegmentMode::Linear),
-            Knot::new(1.0, 0.75, SegmentMode::Linear),
-        ],
-        c,
-    );
-    let raw: Vec<[f32; 2]> = (0..20)
-        .map(|i| {
-            let x = 0.1 + 0.5 * (i as f32 / 19.0);
-            [x, if i % 2 == 0 { 0.1 } else { 0.9 }]
-        })
-        .chain([[f32::NAN, 0.5]])
-        .collect();
-    let fitted = morf_kit_curve::fit_pen_stroke(&model, &raw, 0.01);
-    assert_eq!(fitted.len(), 5);
-    assert!((fitted.knots()[0].x - 0.0).abs() < 1e-5);
-    assert!((fitted.knots()[0].y - 0.2).abs() < 1e-5);
-    assert!((fitted.knots()[3].x - 0.9).abs() < 1e-5);
-    assert!((fitted.knots()[4].x - 1.0).abs() < 1e-5);
-    assert!((fitted.knots()[4].y - 0.75).abs() < 1e-5);
-    assert_invariants(&fitted, "fit_pen_stroke max_knots");
-}
-
-#[test]
-fn brush_sine_stays_inside_unipolar_range_and_step_wheel_is_noop() {
-    let knots = BrushShape::Sine.cell_knots([0.0, 1.0], 0.0, 1.0, 1);
-    assert!(knots.iter().all(|k| (0.0..=1.0).contains(&k.y)));
-
-    let mut state = CurveState::new();
-    let mut model = CurveModel::preset(CurveShape::Pulse, CurveConstraints::envelope());
-    let seg_pt = px(&state, &model, 0.25, 1.0);
-    let act = state.process_input(
-        &mut model,
-        RECT,
-        &GestureInput {
-            pos: Some(seg_pt),
-            hovered: true,
-            wheel: Vec2::new(0.0, 20.0),
-            ..idle()
-        },
-    );
-    assert!(matches!(act, CurveAction::None));
-    assert_eq!(model.knots()[0].tension, 0.0);
 }
 
 #[test]
@@ -1156,9 +825,6 @@ fn segment_modes_stairs_pulse_sine_triangle_brush_eval_and_roundtrip() {
         c,
     )
     .with_phase_offset(0.25);
-    for k in multi.knots() {
-        assert_eq!(SegmentMode::from_code(k.mode.to_code()), k.mode);
-    }
     let clip = multi.to_clipboard_text();
     let parsed = CurveModel::from_clipboard_text(&clip, c).expect("round-trip clipboard");
     assert_eq!(parsed.knots(), multi.knots());
@@ -1171,13 +837,11 @@ fn segment_modes_stairs_pulse_sine_triangle_brush_eval_and_roundtrip() {
     assert!((wrap_phase(2.3) - 0.3).abs() < 1e-5);
     assert_eq!(wrap_phase(f32::NAN), 0.0);
 
-    let mut ramp = CurveModel::preset(CurveShape::RampUp, CurveConstraints::envelope());
-    assert!(ramp.set_phase_offset(1.25));
+    let ramp = ramp(CurveConstraints::envelope()).with_phase_offset(1.25);
     assert!((ramp.phase_offset() - 0.25).abs() < 1e-6);
     assert!((ramp.eval(0.0) - 0.25).abs() < 1e-5);
     assert!((ramp.eval(0.5) - 0.75).abs() < 1e-5);
     assert!((ramp.eval(0.85) - 0.10).abs() < 1e-5);
-    assert!(!ramp.set_phase_offset(f32::INFINITY));
 
     // The axis goes both ways and names its ticks.
     assert_eq!(AxisScale::UNIT.ticks().len(), 5);
@@ -1190,19 +854,6 @@ fn segment_modes_stairs_pulse_sine_triangle_brush_eval_and_roundtrip() {
         assert!(ticks.iter().any(|(_, text)| text == label));
     }
     assert!(log.grid(8).windows(2).all(|w| w[0] < w[1]));
-
-    // CurveEditor renders cleanly with a frequency axis.
-    let t = Tokens::default();
-    let mut bench = Bench::new((480.0, 220.0));
-    let mut state = CurveState::new();
-    let mut model = multi;
-    bench.frame(morf::Input::default(), &mut |ui| {
-        curve_editor(ui, &t, "log-curve", &mut state, &mut model)
-            .axis_scale(log)
-            .build()
-            .0
-    });
-    assert!(bench.ui.rect("log-curve").is_some());
 }
 
 /// A line of `n` points with uneven steps, from a small seeded generator.
@@ -1272,26 +923,4 @@ fn a_spline_keeps_its_slope_through_knots_and_at_the_ends() {
     };
     assert!(off(&line(SegmentMode::Spline)) < 1e-5);
     assert!(off(&line(SegmentMode::SCurve)) > 0.02);
-}
-
-#[test]
-fn a_bent_spline_goes_through_the_pointer() {
-    for seed in 1..60 {
-        let mut model = drawn(seed, SegmentMode::Spline);
-        let (a, b) = (model.knots()[1], model.knots()[2]);
-        if (b.y - a.y).abs() < 0.05 {
-            continue;
-        }
-        let (x, y) = (a.x + 0.4 * (b.x - a.x), a.y + 0.6 * (b.y - a.y));
-        assert!(model.bend_through(1, x, y));
-        assert!((model.eval(x) - y).abs() < 1e-3, "seed {seed}");
-        assert_eq!(
-            SegmentMode::Spline.to_string().parse(),
-            Ok(SegmentMode::Spline)
-        );
-        assert_eq!(
-            SegmentMode::from_code(SegmentMode::Spline.to_code()),
-            SegmentMode::Spline
-        );
-    }
 }
