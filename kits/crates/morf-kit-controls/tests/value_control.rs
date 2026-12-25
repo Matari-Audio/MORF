@@ -2111,3 +2111,157 @@ fn blank_label_preserves_value_label_in_a11y_with_zero_idle_overhead() {
         assert_eq!(inc.a11y.name.as_str(), "Increase Filter Mode");
     }
 }
+
+#[test]
+fn reserved_readout_aligns_end_on_spread_bar_and_center_on_knob_with_override() {
+    use morf::prelude::TextAlign;
+
+    struct ShortTextVal {
+        id: &'static str,
+        norm: f64,
+    }
+    impl Value for ShortTextVal {
+        fn id(&self) -> String {
+            self.id.to_owned()
+        }
+        fn name(&self) -> String {
+            "Mix".to_owned()
+        }
+        fn norm(&self) -> f64 {
+            self.norm
+        }
+        fn text(&self) -> String {
+            "0".to_owned()
+        }
+        fn set(&mut self, n: f64) {
+            self.norm = n;
+        }
+        fn begin(&mut self) {}
+        fn end(&mut self) {}
+    }
+
+    let t = Tokens::studio();
+    let sample = "-100.0 dB";
+
+    // Helper: inspect both the PaintCmd::Text alignment and the rasterized ink centroid inside rect.
+    let readout_ink_cx =
+        |build: &mut dyn FnMut(&mut Ui) -> El, target_text: &str| -> (TextAlign, f32, f32) {
+            let mut h = Host::new(build);
+            let (rect, align) = h
+                .bench
+                .ui
+                .scene()
+                .commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    morf::raw::PaintCmd::Text {
+                        rect, text, align, ..
+                    } if text.as_str() == target_text => Some((*rect, *align)),
+                    _ => None,
+                })
+                .expect("readout PaintCmd::Text");
+            let img = h.bench.render(1.0);
+            let (x0, y0) = (
+                rect.x.floor().max(0.0) as u32,
+                rect.y.floor().max(0.0) as u32,
+            );
+            let x1 = (rect.x + rect.w).ceil().min(img.width() as f32) as u32;
+            let y1 = (rect.y + rect.h).ceil().min(img.height() as f32) as u32;
+            // Sample background at the top-left corner of the text box and weight pixels that differ.
+            let bg = img.pixel(x0, y0);
+            let mut sum_x = 0.0_f64;
+            let mut sum_w = 0.0_f64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = img.pixel(x, y);
+                    let diff = (i32::from(p[0]) - i32::from(bg[0])).abs()
+                        + (i32::from(p[1]) - i32::from(bg[1])).abs()
+                        + (i32::from(p[2]) - i32::from(bg[2])).abs();
+                    if diff > 40 {
+                        sum_x += f64::from(x) * f64::from(diff);
+                        sum_w += f64::from(diff);
+                    }
+                }
+            }
+            assert!(
+                sum_w > 0.0,
+                "expected visible ink pixels for '{target_text}' inside {rect:?}"
+            );
+            let rel = ((sum_x / sum_w) as f32 - rect.x) / rect.w;
+            (align, rel, rect.w)
+        };
+
+    // 1. Default spread bar right-aligns "0" inside reserved "-100.0 dB" width (rel > 0.7).
+    let mut v1 = ShortTextVal {
+        id: "bar_end",
+        norm: 0.0,
+    };
+    let (end_align, end_rel, end_w) = readout_ink_cx(
+        &mut |ui| {
+            page(
+                bar_slider(&mut v1)
+                    .spread()
+                    .reserve(sample)
+                    .el(ui, &t)
+                    .w(220.0),
+            )
+        },
+        "0",
+    );
+    assert_eq!(end_align, TextAlign::End);
+    assert!(
+        end_w > 30.0,
+        "reserved width should exceed '0' width: {end_w}"
+    );
+    assert!(
+        end_rel > 0.70,
+        "spread bar readout should right-align inside reserved box, got rel={end_rel:.3}"
+    );
+
+    // 2. Explicit `.readout_align(TextAlign::Start)` moves the same "0" to the left edge (rel < 0.3).
+    let mut v2 = ShortTextVal {
+        id: "bar_start",
+        norm: 0.0,
+    };
+    let (start_align, start_rel, _) = readout_ink_cx(
+        &mut |ui| {
+            page(
+                bar_slider(&mut v2)
+                    .spread()
+                    .reserve(sample)
+                    .readout_align(TextAlign::Start)
+                    .el(ui, &t)
+                    .w(220.0),
+            )
+        },
+        "0",
+    );
+    assert_eq!(start_align, TextAlign::Start);
+    assert!(
+        start_rel < 0.30,
+        "explicit TextAlign::Start should left-align inside reserved box, got rel={start_rel:.3}"
+    );
+
+    // 3. Centered bar (`.label("")`) centers "0" inside reserved box (0.35..0.65).
+    let mut v3 = ShortTextVal {
+        id: "bar_center",
+        norm: 0.0,
+    };
+    let (center_align, center_rel, _) = readout_ink_cx(
+        &mut |ui| {
+            page(
+                bar_slider(&mut v3)
+                    .label("")
+                    .reserve(sample)
+                    .el(ui, &t)
+                    .w(220.0),
+            )
+        },
+        "0",
+    );
+    assert_eq!(center_align, TextAlign::Center);
+    assert!(
+        (0.35..=0.65).contains(&center_rel),
+        "centered bar readout should center inside reserved box, got rel={center_rel:.3}"
+    );
+}

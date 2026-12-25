@@ -6,8 +6,8 @@ use std::sync::Arc;
 use morf::Ui;
 use morf::geometry::Rect;
 use morf::prelude::{
-    A11y, Align, Button, Color, Cursor, El, Id, Justify, Key, Len, Mods, Pin, block, col, row,
-    spacer, stack,
+    A11y, Align, Button, Color, Cursor, El, Id, Justify, Key, Len, Mods, Pin, TextAlign, block,
+    col, row, spacer, stack,
 };
 use morf::raw::{CanvasKey, Draw as DrawCmd, Focus as _, MemoToken, Path, canvas_keyed};
 use morf_kit::behavior::{AltClick, Cx, DragValue, InlineEdit, InlineEditState};
@@ -148,6 +148,7 @@ struct Spec<'a> {
     bipolar: Option<bool>,
     origin: Option<f32>,
     reserve: Option<Cow<'a, str>>,
+    readout_align: Option<TextAlign>,
     ticks: Option<(&'a [f32], bool)>,
     readout_mode: ReadoutMode,
     floating_readout: bool,
@@ -388,6 +389,17 @@ impl<'a, V: Value> ValueControl<'a, V> {
     /// [`ControlFace::Stepper`].
     pub fn reserve(mut self, widest: impl Into<Cow<'a, str>>) -> Self {
         self.spec.reserve = Some(widest.into());
+        self
+    }
+    /// Sets horizontal alignment of the value text inside its reserved readout width
+    /// ([`Self::reserve`], [`Self::auto_reserve`], or [`Self::choices`]).
+    ///
+    /// When unset, trailing readouts ([`ControlFace::Bar`] with `.spread()`, [`ControlFace::Slider`],
+    /// labeled [`ControlFace::Pill`]) right-align (`TextAlign::End`) for crisp tabular columns, and
+    /// centered readouts ([`ControlFace::Knob`], [`ControlFace::Fader`], [`ControlFace::Stepper`],
+    /// bare [`ControlFace::Pill`], centered `Bar`/`VBar`) center (`TextAlign::Center`).
+    pub fn readout_align(mut self, align: TextAlign) -> Self {
+        self.spec.readout_align = Some(align);
         self
     }
     /// Sets an explicit normalized fill anchor in `0.0..=1.0` (e.g. an asymmetric signed range's
@@ -1170,17 +1182,31 @@ impl Draw<'_, '_> {
 
     /// The value as text, or the field that is replacing it. `clicks` gives the resting text its
     /// own id, so a click on it opens the field.
-    fn readout(&self, ui: &Ui, clicks: bool) -> El {
-        self.readout_styled(ui, clicks, self.spec.size.text(), self.t.tone(Tone::Ink))
+    fn readout(&self, ui: &Ui, clicks: bool, default_align: TextAlign) -> El {
+        self.readout_styled(
+            ui,
+            clicks,
+            self.spec.size.text(),
+            self.t.tone(Tone::Ink),
+            default_align,
+        )
     }
 
-    fn readout_styled(&self, ui: &Ui, clicks: bool, ty: Type, ink: Color) -> El {
+    fn readout_styled(
+        &self,
+        ui: &Ui,
+        clicks: bool,
+        ty: Type,
+        ink: Color,
+        default_align: TextAlign,
+    ) -> El {
         let t = self.t;
+        let align = self.spec.readout_align.unwrap_or(default_align);
         let mono = |s: &str| ink_text(t, s, ty, Face::Mono, ink).lines(1);
         let field = self.id.join("value");
         let Some((edit, draft)) = self.edit.as_ref().and_then(|e| Some((e, e.draft()?))) else {
             // As wide as its widest choice or reserved sample, so a step moves nothing.
-            let mut el = mono(&self.text);
+            let mut el = mono(&self.text).text_align(align);
             if let Some(choices) = self.spec.choices {
                 el = el.reserve_all(choices.iter().map(|s| (*s).to_owned()).collect());
             } else if let Some(sample) = self.reserve {
@@ -1199,10 +1225,16 @@ impl Draw<'_, '_> {
             let caret = block(t.stroke.regular, t.text.get(ty)).fill(ink);
             row([mono(left), caret.fixed(), mono(right)])
         };
+        let justify = match align {
+            TextAlign::Start => Justify::Start,
+            TextAlign::Center => Justify::Center,
+            TextAlign::End => Justify::End,
+        };
         // As wide as what it replaced, so opening it moves nothing.
         let width = ui.rect(field).map_or(0.0, |r| r.w);
         row([body.align(Align::Center)])
-            .center()
+            .align(Align::Center)
+            .justify(justify)
             .min_w(width)
             .control(A11y::new(self.a11y_name(), "textbox").value(draft))
             .cursor(Cursor::Text)
@@ -1245,7 +1277,7 @@ impl Draw<'_, '_> {
             parts.push(self.label());
         }
         if !self.spec.bare || self.edit.is_some() {
-            parts.push(self.readout(ui, true));
+            parts.push(self.readout(ui, true, TextAlign::Center));
         }
         let el = col(parts).gap(t.space.xxs).align(Align::Center);
         self.grip(el, Cursor::NsResize)
@@ -1277,7 +1309,7 @@ impl Draw<'_, '_> {
         if !self.spec.bare {
             head.push(self.label());
         }
-        head.extend([spacer(), self.readout(ui, true)]);
+        head.extend([spacer(), self.readout(ui, true, TextAlign::End)]);
         let head = row(head).gap(t.rhythm().pair).align(Align::Center);
         let el = col([head, rail])
             .gap(t.space.xs)
@@ -1319,7 +1351,7 @@ impl Draw<'_, '_> {
             .min_h(t.size.knob * self.spec.size.scale());
         let mut parts = vec![fader];
         if !self.spec.bare || self.edit.is_some() {
-            parts.push(self.readout(ui, true));
+            parts.push(self.readout(ui, true, TextAlign::Center));
         }
         if !self.spec.bare {
             parts.push(self.label());
@@ -1435,9 +1467,12 @@ impl Draw<'_, '_> {
     fn bar_center_text(&self, ui: &Ui, ink: Color) -> El {
         let t = self.t;
         if self.edit.is_some() {
-            self.readout_styled(ui, false, Type::Label, ink)
+            self.readout_styled(ui, false, Type::Label, ink, TextAlign::Center)
         } else if self.dragging || self.name.is_empty() {
-            let mut el = ink_text(t, self.text.as_str(), Type::Label, Face::Mono, ink).lines(1);
+            let align = self.spec.readout_align.unwrap_or(TextAlign::Center);
+            let mut el = ink_text(t, self.text.as_str(), Type::Label, Face::Mono, ink)
+                .lines(1)
+                .text_align(align);
             if let Some(choices) = self.spec.choices {
                 el = el.reserve_all(choices.iter().map(|s| (*s).to_owned()).collect());
             } else if let Some(sample) = self.reserve {
@@ -1493,7 +1528,7 @@ impl Draw<'_, '_> {
             let fill_layer = paint.canvas(canvas_key);
             let text_layer = if spread {
                 let name = ink_text(t, self.name.as_str(), Type::Label, Face::Body, ink).lines(1);
-                let value = self.readout_styled(ui, false, Type::Label, ink);
+                let value = self.readout_styled(ui, false, Type::Label, ink, TextAlign::End);
                 row([name.min_w(0.0), spacer(), value.shrink(0.0)])
                     .gap(t.rhythm().pair)
                     .align(Align::Center)
@@ -1561,6 +1596,13 @@ impl Draw<'_, '_> {
             } else {
                 mk = mk.u64(0);
             }
+            let align_key: u64 = match self.spec.readout_align {
+                None => 0,
+                Some(TextAlign::Start) => 1,
+                Some(TextAlign::Center) => 2,
+                Some(TextAlign::End) => 3,
+            };
+            mk = mk.u64(align_key);
             return self.memo.memo(slot, mk.finish(), build);
         }
 
@@ -1573,7 +1615,12 @@ impl Draw<'_, '_> {
         if !self.spec.bare {
             parts.extend([self.label(), spacer()]);
         }
-        parts.push(self.readout(ui, false));
+        let default_align = if self.spec.bare {
+            TextAlign::Center
+        } else {
+            TextAlign::End
+        };
+        parts.push(self.readout(ui, false, default_align));
         let content = row(parts)
             .gap(t.rhythm().pair)
             .align(Align::Center)
@@ -1593,7 +1640,7 @@ impl Draw<'_, '_> {
         if !self.spec.bare && !self.name.is_empty() && self.spec.label.is_some() {
             parts.push(self.label());
         }
-        parts.push(self.readout(ui, false));
+        parts.push(self.readout(ui, false, TextAlign::Center));
         let middle = row(parts)
             .gap(t.rhythm().pair)
             .center()
