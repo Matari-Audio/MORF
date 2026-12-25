@@ -1385,10 +1385,22 @@ impl El {
     }
 
     impl_style_builders!(self => self.style);
-    el_bools!(clip, disabled, pass_through, overlay);
+    el_bools!(clip, disabled, pass_through);
     el_rare_bools!(centered, wrap_text, wrap);
     el_rare_px!(min_w, min_h, max_w, max_h, text_size, min_col);
     el_rare_opt!(weld => weld_k: f32, lines => max_lines: usize, aspect => aspect: f32, font => font: Font, cursor => cursor: Cursor);
+
+    /// Promotes this subtree into its own overlay stacking context painted above base content
+    /// and earlier overlays, escaping any enclosing clip.
+    ///
+    /// By default an overlay blocks pointer events to base content and earlier overlays across its
+    /// laid-out rect. Mark purely decorative overlays with [`El::pass_through`] (or selective
+    /// [`El::pass_through_buttons`]) so pointer input reaches underlying layers.
+    #[inline]
+    pub fn overlay(mut self) -> Self {
+        self.overlay = true;
+        self
+    }
 
     /// Moves this subtree to another tonal plane, resolved against the parent's when the frame is
     /// emitted. Without a fill of its own the element paints that plane's surface.
@@ -1725,6 +1737,8 @@ impl El {
         self.focusable = true;
         self.a11y(a11y)
     }
+    /// Promotes this subtree into an overlay stacking context positioned at `(x, y)` in viewport
+    /// coordinates. See [`El::overlay`] for pointer blocking and [`El::pass_through`] semantics.
     #[inline]
     pub fn overlay_at(mut self, x: f32, y: f32) -> Self {
         self.overlay = true;

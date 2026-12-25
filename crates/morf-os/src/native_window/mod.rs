@@ -3070,6 +3070,9 @@ impl NativeWindow {
             h.wake.store(true, Ordering::Release);
             return Ok(());
         }
+        if crate::external::denied() {
+            return Err("external file drag denied".into());
+        }
         let Some(raw) = self.raw_surface_handle() else {
             return Err("window has no native surface handle".into());
         };
