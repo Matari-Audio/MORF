@@ -193,3 +193,31 @@ fn heatmap_defaults_to_bilinear_and_perceptual_ramps_are_valid() {
         "bilinear ramp must be monotonically non-decreasing left-to-right"
     );
 }
+
+#[test]
+fn push_into_reuses_scratch_buffer_without_reallocation_and_matches_push() {
+    let (w, h) = (8u32, 6u32);
+    for scroll in [Scroll::Columns, Scroll::Rows] {
+        let a = Heat::new(w, h, scroll);
+        let b = Heat::new(w, h, scroll);
+        let mut scratch = Vec::with_capacity(a.line_len() * 2);
+        let ptr_before = scratch.as_ptr();
+        let cap_before = scratch.capacity();
+        for k in 0..50 {
+            let l = line(a.line_len(), k);
+            a.push(&l);
+            b.push_into(&l, &mut scratch);
+            assert_eq!(
+                scratch.as_ptr(),
+                ptr_before,
+                "push_into must not reallocate pre-sized scratch buffer on push {k}"
+            );
+            assert_eq!(scratch.capacity(), cap_before);
+        }
+        assert_eq!(
+            displayed(&a),
+            displayed(&b),
+            "push and push_into must produce identical ring state for {scroll:?}"
+        );
+    }
+}

@@ -245,6 +245,9 @@ pub struct CurveState<T = ()> {
     pub menu_ground: Option<Point>,
     /// Height of the top ruler strip in logical px (`0.0` hides the ruler).
     pub ruler_height: f32,
+    /// Optional neutral Y value used when double-clicking a pinned endpoint. When `None`,
+    /// defaults to `0.0` clamped to `model.constraints().y_range`.
+    pub endpoint_default_y: Option<f32>,
     grab: Option<Grab<T>>,
     middle: Option<(Point, PlotView, bool)>,
     middle_ignore: bool,
@@ -281,6 +284,7 @@ impl<T: Tag> CurveState<T> {
             menu_knot: None,
             menu_ground: None,
             ruler_height: 20.0,
+            endpoint_default_y: None,
             grab: None,
             middle: None,
             middle_ignore: false,
@@ -764,16 +768,32 @@ impl<T: Tag> CurveState<T> {
         match hit {
             Hit::Knot(i) => {
                 let before = model.clone();
+                self.grab = Some(Grab::Ignore);
                 if model.remove(i) {
                     self.selected.clear();
-                    self.grab = Some(Grab::Ignore);
                     CurveAction::Commit(CurveEdit {
                         before,
                         after: model.clone(),
                         label: "Delete knot",
                     })
+                } else if model.constraints().pinned_endpoints
+                    && (i == 0 || i + 1 == model.len())
+                    && let Some(knot) = model.knots().get(i).copied()
+                {
+                    let target_y = model
+                        .constraints()
+                        .clamp_y(self.endpoint_default_y.unwrap_or(0.0));
+                    if model.move_knot(i, knot.x, target_y) {
+                        self.selected = vec![i];
+                        CurveAction::Commit(CurveEdit {
+                            before,
+                            after: model.clone(),
+                            label: "Reset endpoint",
+                        })
+                    } else {
+                        CurveAction::None
+                    }
                 } else {
-                    self.grab = Some(Grab::Ignore);
                     CurveAction::None
                 }
             }

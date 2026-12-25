@@ -6,6 +6,7 @@
 mod bipolar_meter;
 mod keyframe_filmstrip;
 mod plot_frame;
+mod plot_overlays;
 mod response_plot;
 pub mod s2_icons;
 pub mod scope;
@@ -20,12 +21,16 @@ pub use keyframe_filmstrip::{
 pub use plot_frame::{
     METER_FLOOR_DB, METER_TOP_DB, level_meter, meter_height, on_meter, point_tag, readout_tag,
 };
+pub use plot_overlays::{
+    AxisReadout, BandFocusOverlay, BandRailEdge, GuideOrientation, PlotCrosshair, ReadoutAnchor,
+    ReferenceGuide, db_axis, db_axis_grid, format_hz, freq_axis, freq_axis_grid,
+};
 pub use response_plot::{ResponsePlotCanvas, marked_ranges, response_plot_canvas};
 pub use s2_icons::{S2_ICONS_TTF, S2Icon, s2_icon_font};
 pub use scope::{GAP, Span, reduce};
 pub use spectrum::SpectrumView;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use morf::dsl::image;
@@ -995,20 +1000,39 @@ pub enum Scroll {
 /// The value grid behind a [`heatmap`]: `cols` x `rows` cells in `0..=1`, stored as 16-bit
 /// values in a core [`Image`] ring. The caller keeps it and feeds it; clones share the cells.
 /// A pushed line changes only its own cells, so the GPU uploads one line, and the image keeps its
-/// identity (no new `Image` each frame).
-#[derive(Debug, Clone)]
+/// identity (no new `Image` each frame). An internal byte scratch buffer is reused across calls so
+/// steady-state [`Self::push`] does zero heap allocations.
+#[derive(Debug)]
 pub struct Heat {
     image: Image,
     scroll: Scroll,
+    scratch: Mutex<Vec<u8>>,
+}
+
+impl Clone for Heat {
+    fn clone(&self) -> Self {
+        Self {
+            image: self.image.clone(),
+            scroll: self.scroll,
+            scratch: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl Heat {
     /// An all-zero grid that scrolls along `scroll`.
     #[must_use]
     pub fn new(cols: u32, rows: u32, scroll: Scroll) -> Self {
+        let line_cap = if scroll == Scroll::Columns {
+            rows
+        } else {
+            cols
+        } as usize
+            * 2;
         Self {
             image: Image::blank(cols, rows, ImageFormat::R16),
             scroll,
+            scratch: Mutex::new(Vec::with_capacity(line_cap)),
         }
     }
     /// Cells per line: rows for [`Scroll::Columns`], columns for [`Scroll::Rows`].
@@ -1018,16 +1042,30 @@ impl Heat {
         let [c, r] = t.size();
         (if self.scroll == Scroll::Columns { r } else { c }) as usize
     }
-    /// Scrolls in one line of [`Self::line_len`] values, top (left) first.
+    /// Scrolls in one line of [`Self::line_len`] values, top (left) first, quantizing into the
+    /// caller-supplied `scratch` buffer with zero heap allocation once `scratch` has capacity for
+    /// `values.len() * 2` bytes.
+    ///
+    /// # Panics
+    /// When `values` is not one line long.
+    pub fn push_into(&self, values: &[f32], scratch: &mut Vec<u8>) {
+        quantize_into(values, scratch);
+        match self.scroll {
+            Scroll::Columns => self.image.push_column(scratch),
+            Scroll::Rows => self.image.push_row(scratch),
+        }
+    }
+    /// Scrolls in one line of [`Self::line_len`] values, top (left) first, reusing an internal
+    /// scratch buffer so steady-state calls perform zero heap allocations.
     ///
     /// # Panics
     /// When `values` is not one line long.
     pub fn push(&self, values: &[f32]) {
-        let bytes = quantize(values);
-        match self.scroll {
-            Scroll::Columns => self.image.push_column(&bytes),
-            Scroll::Rows => self.image.push_row(&bytes),
-        }
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.push_into(values, &mut scratch);
     }
     /// Replaces the stored cells, row-major in storage order (`cols * rows` values).
     ///
@@ -1035,7 +1073,12 @@ impl Heat {
     /// When `values` is not the whole grid.
     pub fn fill(&self, values: &[f32]) {
         let [c, r] = self.image.texels().size();
-        self.image.write([0, 0, c, r], &quantize(values));
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        quantize_into(values, &mut scratch);
+        self.image.write([0, 0, c, r], &scratch);
     }
     /// The core image the heatmap draws.
     #[must_use]
@@ -1044,12 +1087,15 @@ impl Heat {
     }
 }
 
-/// `0..=1` values as little-endian 16-bit cells (out of range clamps, NaN is 0).
-fn quantize(values: &[f32]) -> Vec<u8> {
-    values
-        .iter()
-        .flat_map(|v| ((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes())
-        .collect()
+/// Quantizes `0..=1` values into `scratch` as little-endian 16-bit cells (out of range clamps,
+/// NaN maps to 0). Reuses `scratch`'s existing allocation when already large enough.
+fn quantize_into(values: &[f32], scratch: &mut Vec<u8>) {
+    scratch.clear();
+    scratch.reserve(values.len() * 2);
+    for &v in values {
+        let q = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        scratch.extend_from_slice(&q.to_le_bytes());
+    }
 }
 
 /// `tones` spread evenly from 0 to 1: a heat ramp made of design tokens.

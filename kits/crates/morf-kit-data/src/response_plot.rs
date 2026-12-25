@@ -1,8 +1,9 @@
-//! Antialiased vector response-plot canvas: gradient backdrop, softened multi-layer glow &
-//! filled reduction region, frequency/level grid lines, and round-capped response curves.
+//! Antialiased vector response-plot canvas: static cached backdrop & frequency/level grid layer,
+//! dynamic cached softened multi-layer glow, filled reduction/curve regions, and round-capped
+//! response curves.
 
 use morf::geometry::{ColorStop, Point, Rect};
-use morf::prelude::{Align, Color, El, Len, block, row};
+use morf::prelude::{Align, Color, El, IntoEl, Len, block, row, stack};
 use morf::raw::{CanvasKey, Cap, Draw, Gradient, Paint, Path, canvas_keyed};
 use morf_kit::paint::{solid, stroke as stroke_style};
 use morf_kit::{Tokens, Tone};
@@ -15,6 +16,9 @@ pub struct ResponsePlotCanvas {
     pub own: Option<(Vec<(f64, f64)>, Color)>,
     /// Inks of `curve` above and below `zero`; see [`Self::diverging`].
     pub diverging: Option<(Color, Color)>,
+    /// Single-pass vertical gradient `(top, bottom)` filling the area between `curve` and `zero`;
+    /// see [`Self::fill_gradient`]. Ignored when [`Self::diverging`] is set.
+    pub curve_fill: Option<(Color, Color)>,
     pub levels: Vec<f64>,
     pub verticals: Vec<f64>,
     pub zero: f32,
@@ -45,6 +49,7 @@ impl Default for ResponsePlotCanvas {
             curve: Vec::new(),
             own: None,
             diverging: None,
+            curve_fill: None,
             levels: Vec::new(),
             verticals: Vec::new(),
             zero: 0.0,
@@ -156,6 +161,14 @@ impl ResponsePlotCanvas {
         self
     }
 
+    /// Fills the area between the primary `curve` and `zero` with a single-pass vertical gradient
+    /// from `top` (at the top of the plot) to `bottom` (at the bottom of the plot).
+    #[must_use]
+    pub fn fill_gradient(mut self, top: Color, bottom: Color) -> Self {
+        self.curve_fill = Some((top, bottom));
+        self
+    }
+
     /// Sets the primary curve color.
     #[must_use]
     pub fn plot_ink(mut self, color: Color) -> Self {
@@ -213,10 +226,35 @@ impl ResponsePlotCanvas {
         self
     }
 
+    /// Cache key for the static backdrop and grid layer. Unchanged across frames when only dynamic
+    /// traces (`reduction`, `curve`, `own`) update.
+    #[must_use]
+    pub fn backdrop_key(&self) -> u64 {
+        backdrop_key(self)
+    }
+
+    /// Cache key for the dynamic trace layer (`reduction`, `curve`, `own`, fills, and glow).
+    #[must_use]
+    pub fn dynamic_key(&self) -> u64 {
+        dynamic_key(self)
+    }
+
+    /// Combined cache key covering every visual field of this response plot.
+    #[must_use]
+    pub fn cache_key(&self) -> u64 {
+        canvas_key(self)
+    }
+
     /// Consumes this spec and builds the canvas element via [`response_plot_canvas`].
     #[must_use]
     pub fn el(self) -> El {
         response_plot_canvas(self)
+    }
+}
+
+impl IntoEl for ResponsePlotCanvas {
+    fn into_el(self) -> El {
+        self.el()
     }
 }
 
@@ -245,16 +283,40 @@ fn stop(offset: f32, color: Color) -> ColorStop {
     }
 }
 
-fn smooth_y(pts: &[(f64, f64)], radius_bins: usize) -> Vec<(f32, f32)> {
+/// Box-car vertical smoothing into a caller-reused buffer in `O(n)` time and zero extra allocations.
+/// Non-finite Y samples are sanitized to `0.0` so a single `NaN`/`Inf` never poisons subsequent bins.
+fn smooth_y_into(pts: &[(f64, f64)], radius_bins: usize, out: &mut Vec<(f32, f32)>) {
+    out.clear();
     let n = pts.len();
-    (0..n)
-        .map(|i| {
-            let lo = i.saturating_sub(radius_bins);
-            let hi = (i + radius_bins).min(n - 1);
-            let avg = pts[lo..=hi].iter().map(|p| p.1).sum::<f64>() / (hi - lo + 1) as f64;
-            (pts[i].0 as f32, avg as f32)
-        })
-        .collect()
+    if n == 0 {
+        return;
+    }
+    let clean_y = |i: usize| {
+        let y = pts[i].1;
+        if y.is_finite() { y } else { 0.0 }
+    };
+    out.reserve(n);
+    if radius_bins == 0 {
+        out.extend((0..n).map(|i| (pts[i].0 as f32, clean_y(i) as f32)));
+        return;
+    }
+    let mut lo = 0usize;
+    let mut hi = radius_bins.min(n - 1);
+    let mut sum: f64 = (0..=hi).map(clean_y).sum();
+    for (i, &(x, _)) in pts.iter().enumerate() {
+        let target_lo = i.saturating_sub(radius_bins);
+        let target_hi = (i + radius_bins).min(n - 1);
+        while lo < target_lo {
+            sum -= clean_y(lo);
+            lo += 1;
+        }
+        while hi < target_hi {
+            hi += 1;
+            sum += clean_y(hi);
+        }
+        let avg = sum / (hi - lo + 1) as f64;
+        out.push((x as f32, avg as f32));
+    }
 }
 
 fn closed_area(pts: &[(f32, f32)], r: Rect, lift_px: f32, grid_top_y: f32) -> Path {
@@ -280,11 +342,15 @@ fn closed_area(pts: &[(f32, f32)], r: Rect, lift_px: f32, grid_top_y: f32) -> Pa
 }
 
 fn open_polyline(pts: &[(f32, f32)], r: Rect) -> Path {
-    let mapped: Vec<Point> = pts
-        .iter()
-        .map(|&(x, y)| Point::new(r.x + x * r.w, r.y + y * r.h))
-        .collect();
-    Path::polyline(&mapped)
+    let mut p = Path::new();
+    let Some(&(fx, fy)) = pts.first() else {
+        return p;
+    };
+    p.move_to(Point::new(r.x + fx * r.w, r.y + fy * r.h));
+    for &(x, y) in pts.iter().skip(1) {
+        p.line_to(Point::new(r.x + x * r.w, r.y + y * r.h));
+    }
+    p
 }
 
 fn spline_draw(pts: &[(f64, f64)], r: Rect, ink: Color, width: f32) -> Option<Draw> {
@@ -323,39 +389,66 @@ fn area_to_zero(pts: &[(f64, f64)], r: Rect, zero: f32) -> Path {
     p
 }
 
-fn canvas_key(v: &ResponsePlotCanvas) -> u64 {
-    let mut k = CanvasKey::new(0x534D_504C)
+fn backdrop_key(v: &ResponsePlotCanvas) -> u64 {
+    let mut k = CanvasKey::new(0x534D_5042)
         .color(v.graph_top)
         .color(v.graph_bottom)
+        .color(v.grid_color)
+        .color(v.zero_color)
+        .f32(v.zero)
+        .f32(v.grid_top_frac)
+        .f32(v.hair_w)
+        .u64(v.levels.len() as u64)
+        .u64(v.verticals.len() as u64);
+    for &y in &v.levels {
+        k = k.u64(y.to_bits());
+    }
+    for &x in &v.verticals {
+        k = k.u64(x.to_bits());
+    }
+    k.finish()
+}
+
+fn dynamic_key(v: &ResponsePlotCanvas) -> u64 {
+    let mut k = CanvasKey::new(0x534D_5044)
         .color(v.fill_top)
         .color(v.fill_bottom)
         .color(v.plot_ink)
+        .color(v.edge_color)
+        .color(v.glow_color)
         .f32(v.zero)
-        .u64(v.levels.len() as u64)
-        .u64(v.verticals.len() as u64)
+        .f32(v.grid_top_frac)
+        .f32(v.rule_w)
+        .f32(v.curve_w)
+        .f32(v.selected_w)
+        .u64(v.glow_soften as u64)
+        .u64(v.glow_layers as u64)
+        .f32(v.glow_step_px)
+        .u64(v.trace_soften as u64)
         .u64(v.reduction.len() as u64)
         .u64(v.curve.len() as u64);
-    for &y in &v.levels {
-        k = k.f32(y as f32);
-    }
-    for &x in &v.verticals {
-        k = k.f32(x as f32);
-    }
     for ch in &v.reduction {
         k = k.u64(ch.len() as u64);
-        for &(x, y) in ch.iter().step_by(2) {
+        for &(x, y) in ch {
             k = k.f32(x as f32).f32(y as f32);
         }
     }
-    for &(x, y) in v.curve.iter().step_by(2) {
+    for &(x, y) in &v.curve {
         k = k.f32(x as f32).f32(y as f32);
     }
     if let Some((above, below)) = v.diverging {
         k = k.u64(2).color(above).color(below);
+    } else {
+        k = k.u64(0);
+    }
+    if let Some((top, bottom)) = v.curve_fill {
+        k = k.u64(1).color(top).color(bottom);
+    } else {
+        k = k.u64(0);
     }
     if let Some((own, tint)) = &v.own {
         k = k.u64(1).color(*tint).u64(own.len() as u64);
-        for &(x, y) in own.iter().step_by(2) {
+        for &(x, y) in own {
             k = k.f32(x as f32).f32(y as f32);
         }
     } else {
@@ -364,18 +457,28 @@ fn canvas_key(v: &ResponsePlotCanvas) -> u64 {
     k.finish()
 }
 
-/// Renders a cached vector response plot canvas element.
-#[must_use]
-pub fn response_plot_canvas(spec: ResponsePlotCanvas) -> El {
-    let key = canvas_key(&spec);
-    canvas_keyed(key, move |bounds| {
-        let r = Rect {
-            x: bounds.x,
-            y: bounds.y,
-            w: bounds.w,
-            h: bounds.h,
-        };
-        let mut draws = Vec::with_capacity(32);
+fn canvas_key(v: &ResponsePlotCanvas) -> u64 {
+    CanvasKey::new(0x534D_504C)
+        .u64(backdrop_key(v))
+        .u64(dynamic_key(v))
+        .finish()
+}
+
+struct StaticBackdrop {
+    levels: Vec<f64>,
+    verticals: Vec<f64>,
+    zero: f32,
+    grid_top_frac: f32,
+    graph_top: Color,
+    graph_bottom: Color,
+    grid_color: Color,
+    zero_color: Color,
+    hair_w: f32,
+}
+
+impl StaticBackdrop {
+    fn draw(&self, r: Rect) -> Vec<Draw> {
+        let mut draws = Vec::with_capacity(self.levels.len() + self.verticals.len() + 2);
         let mut bg = Path::new();
         bg.rect(r);
         draws.push(Draw::fill(
@@ -383,114 +486,240 @@ pub fn response_plot_canvas(spec: ResponsePlotCanvas) -> El {
             Paint::Gradient(Gradient::linear(
                 Point::new(r.x, r.y),
                 Point::new(r.x, r.y + r.h),
-                vec![stop(0.0, spec.graph_top), stop(1.0, spec.graph_bottom)],
+                vec![stop(0.0, self.graph_top), stop(1.0, self.graph_bottom)],
             )),
         ));
 
-        let grid_top_y = r.y + spec.grid_top_frac * r.h;
-        let glow_floor_y = grid_top_y.max(r.y + spec.zero * r.h);
-        if let Some(ch0) = spec.reduction.first()
-            && ch0.len() >= 2
-        {
-            let has_reduction = ch0.iter().any(|&(_, y)| (y as f32) > spec.zero + 1e-4);
-            if has_reduction {
-                let glow_edge = smooth_y(ch0, spec.glow_soften);
-                for layer in (1..=spec.glow_layers).rev() {
-                    let lift = (layer as f32) * spec.glow_step_px;
-                    draws.push(Draw::fill(
-                        closed_area(&glow_edge, r, lift, glow_floor_y),
-                        solid(spec.glow_color),
-                    ));
-                }
-            }
-            let trace = smooth_y(ch0, spec.trace_soften);
-            draws.push(Draw::fill(
-                closed_area(&trace, r, 0.0, r.y),
-                Paint::Gradient(Gradient::linear(
-                    Point::new(r.x, r.y + spec.zero * r.h),
-                    Point::new(r.x, r.y + r.h),
-                    vec![stop(0.0, spec.fill_top), stop(1.0, spec.fill_bottom)],
-                )),
-            ));
-            draws.push(Draw::stroke(
-                open_polyline(&trace, r),
-                solid(spec.edge_color),
-                stroke_style(spec.rule_w, true),
-            ));
-        }
-
-        if let Some(ch1) = spec.reduction.get(1)
-            && ch1.len() >= 2
-        {
-            let trace1: Vec<(f32, f32)> = ch1.iter().map(|&(x, y)| (x as f32, y as f32)).collect();
-            draws.push(Draw::fill(
-                closed_area(&trace1, r, 0.0, r.y),
-                solid(spec.glow_color),
-            ));
-            draws.push(Draw::stroke(
-                open_polyline(&trace1, r),
-                solid(spec.edge_color),
-                stroke_style(spec.rule_w, true),
-            ));
-        }
-
-        for &yf in &spec.levels {
+        let grid_top_y = r.y + self.grid_top_frac * r.h;
+        for &yf in &self.levels {
             let y = r.y + yf as f32 * r.h;
             draws.push(Draw::stroke(
                 Path::polyline(&[Point::new(r.x, y), Point::new(r.x + r.w, y)]),
-                solid(spec.grid_color),
-                stroke_style(spec.hair_w, false),
+                solid(self.grid_color),
+                stroke_style(self.hair_w, false),
             ));
         }
-        for &xf in &spec.verticals {
+        for &xf in &self.verticals {
             let x = r.x + xf as f32 * r.w;
             draws.push(Draw::stroke(
                 Path::polyline(&[Point::new(x, grid_top_y), Point::new(x, r.y + r.h)]),
-                solid(spec.grid_color),
-                stroke_style(spec.hair_w, false),
+                solid(self.grid_color),
+                stroke_style(self.hair_w, false),
             ));
         }
-        let zy = r.y + spec.zero * r.h;
+        let zy = r.y + self.zero * r.h;
         draws.push(Draw::stroke(
             Path::polyline(&[Point::new(r.x, zy), Point::new(r.x + r.w, zy)]),
-            solid(spec.zero_color),
-            stroke_style(spec.hair_w, false),
+            solid(self.zero_color),
+            stroke_style(self.hair_w, false),
         ));
+        draws
+    }
+}
 
-        let mut curve = spline_draw(&spec.curve, r, spec.plot_ink, spec.curve_w);
-        if let Some((above, below)) = spec.diverging {
-            let ramp = |stops| {
+struct DynamicTraces {
+    reduction: Vec<Vec<(f64, f64)>>,
+    curve: Vec<(f64, f64)>,
+    own: Option<(Vec<(f64, f64)>, Color)>,
+    diverging: Option<(Color, Color)>,
+    curve_fill: Option<(Color, Color)>,
+    zero: f32,
+    grid_top_frac: f32,
+    fill_top: Color,
+    fill_bottom: Color,
+    plot_ink: Color,
+    edge_color: Color,
+    glow_color: Color,
+    rule_w: f32,
+    curve_w: f32,
+    selected_w: f32,
+    glow_soften: usize,
+    glow_layers: usize,
+    glow_step_px: f32,
+    trace_soften: usize,
+}
+
+impl DynamicTraces {
+    fn is_empty(&self) -> bool {
+        let has_red = self.reduction.iter().any(|ch| ch.len() >= 2);
+        let has_curve = self.curve.len() >= 2;
+        let has_own = self.own.as_ref().is_some_and(|(pts, _)| pts.len() >= 2);
+        !(has_red || has_curve || has_own)
+    }
+
+    fn draw(&self, r: Rect) -> Vec<Draw> {
+        let mut draws = Vec::with_capacity(16);
+        let grid_top_y = r.y + self.grid_top_frac * r.h;
+        let glow_floor_y = grid_top_y.max(r.y + self.zero * r.h);
+
+        // Reuse one scratch buffer across glow smoothing, primary trace, and secondary trace.
+        let cap = self.reduction.iter().map(Vec::len).max().unwrap_or(0);
+        let mut smooth_buf: Vec<(f32, f32)> = Vec::with_capacity(cap);
+
+        if let Some(ch0) = self.reduction.first()
+            && ch0.len() >= 2
+        {
+            let has_reduction = ch0.iter().any(|&(_, y)| (y as f32) > self.zero + 1e-4);
+            if has_reduction && self.glow_layers > 0 {
+                smooth_y_into(ch0, self.glow_soften, &mut smooth_buf);
+                for layer in (1..=self.glow_layers).rev() {
+                    let lift = (layer as f32) * self.glow_step_px;
+                    draws.push(Draw::fill(
+                        closed_area(&smooth_buf, r, lift, glow_floor_y),
+                        solid(self.glow_color),
+                    ));
+                }
+            }
+            smooth_y_into(ch0, self.trace_soften, &mut smooth_buf);
+            draws.push(Draw::fill(
+                closed_area(&smooth_buf, r, 0.0, r.y),
+                Paint::Gradient(Gradient::linear(
+                    Point::new(r.x, r.y + self.zero * r.h),
+                    Point::new(r.x, r.y + r.h),
+                    vec![stop(0.0, self.fill_top), stop(1.0, self.fill_bottom)],
+                )),
+            ));
+            draws.push(Draw::stroke(
+                open_polyline(&smooth_buf, r),
+                solid(self.edge_color),
+                stroke_style(self.rule_w, true),
+            ));
+        }
+
+        if let Some(ch1) = self.reduction.get(1)
+            && ch1.len() >= 2
+        {
+            smooth_y_into(ch1, 0, &mut smooth_buf);
+            draws.push(Draw::fill(
+                closed_area(&smooth_buf, r, 0.0, r.y),
+                solid(self.glow_color),
+            ));
+            draws.push(Draw::stroke(
+                open_polyline(&smooth_buf, r),
+                solid(self.edge_color),
+                stroke_style(self.rule_w, true),
+            ));
+        }
+
+        let mut curve = spline_draw(&self.curve, r, self.plot_ink, self.curve_w);
+        if let Some((above, below)) = self.diverging {
+            if self.curve.len() >= 2 {
+                let ramp = |stops| {
+                    Paint::Gradient(Gradient::linear(
+                        Point::new(r.x, r.y),
+                        Point::new(r.x, r.y + r.h),
+                        stops,
+                    ))
+                };
+                draws.push(Draw::fill(
+                    area_to_zero(&self.curve, r, self.zero),
+                    ramp(vec![
+                        stop(0.0, above.with_alpha(0.42)),
+                        stop(self.zero, above.with_alpha(0.08)),
+                        stop(self.zero, below.with_alpha(0.08)),
+                        stop(1.0, below.with_alpha(0.42)),
+                    ]),
+                ));
+                if let Some(Draw::Polyline { paint, .. }) = &mut curve {
+                    *paint = ramp(vec![
+                        stop(0.0, above),
+                        stop(self.zero, self.plot_ink),
+                        stop(1.0, below),
+                    ]);
+                }
+            }
+        } else if let Some((top, bottom)) = self.curve_fill
+            && self.curve.len() >= 2
+        {
+            draws.push(Draw::fill(
+                area_to_zero(&self.curve, r, self.zero),
                 Paint::Gradient(Gradient::linear(
                     Point::new(r.x, r.y),
                     Point::new(r.x, r.y + r.h),
-                    stops,
-                ))
-            };
-            draws.push(Draw::fill(
-                area_to_zero(&spec.curve, r, spec.zero),
-                ramp(vec![
-                    stop(0.0, above.with_alpha(0.42)),
-                    stop(spec.zero, above.with_alpha(0.08)),
-                    stop(spec.zero, below.with_alpha(0.08)),
-                    stop(1.0, below.with_alpha(0.42)),
-                ]),
+                    vec![stop(0.0, top), stop(1.0, bottom)],
+                )),
             ));
-            if let Some(Draw::Polyline { paint, .. }) = &mut curve {
-                *paint = ramp(vec![
-                    stop(0.0, above),
-                    stop(spec.zero, spec.plot_ink),
-                    stop(1.0, below),
-                ]);
-            }
         }
         draws.extend(curve);
-        if let Some((own_pts, tint)) = &spec.own
-            && let Some(d) = spline_draw(own_pts, r, *tint, spec.selected_w)
+        if let Some((own_pts, tint)) = &self.own
+            && let Some(d) = spline_draw(own_pts, r, *tint, self.selected_w)
         {
             draws.push(d);
         }
         draws
-    })
+    }
+}
+
+/// Renders a cached vector response plot canvas element that fills its parent by default.
+///
+/// Static backdrop and grid hairlines are keyed separately from dynamic curves and reduction
+/// traces so 60 Hz signal updates never re-tessellate the static grid.
+#[must_use]
+pub fn response_plot_canvas(spec: ResponsePlotCanvas) -> El {
+    let b_key = backdrop_key(&spec);
+    let d_key = dynamic_key(&spec);
+
+    let backdrop = StaticBackdrop {
+        levels: spec.levels,
+        verticals: spec.verticals,
+        zero: spec.zero,
+        grid_top_frac: spec.grid_top_frac,
+        graph_top: spec.graph_top,
+        graph_bottom: spec.graph_bottom,
+        grid_color: spec.grid_color,
+        zero_color: spec.zero_color,
+        hair_w: spec.hair_w,
+    };
+    let dynamic = DynamicTraces {
+        reduction: spec.reduction,
+        curve: spec.curve,
+        own: spec.own,
+        diverging: spec.diverging,
+        curve_fill: spec.curve_fill,
+        zero: spec.zero,
+        grid_top_frac: spec.grid_top_frac,
+        fill_top: spec.fill_top,
+        fill_bottom: spec.fill_bottom,
+        plot_ink: spec.plot_ink,
+        edge_color: spec.edge_color,
+        glow_color: spec.glow_color,
+        rule_w: spec.rule_w,
+        curve_w: spec.curve_w,
+        selected_w: spec.selected_w,
+        glow_soften: spec.glow_soften,
+        glow_layers: spec.glow_layers,
+        glow_step_px: spec.glow_step_px,
+        trace_soften: spec.trace_soften,
+    };
+
+    let backdrop_el = canvas_keyed(b_key, move |bounds| {
+        backdrop.draw(Rect {
+            x: bounds.x,
+            y: bounds.y,
+            w: bounds.w,
+            h: bounds.h,
+        })
+    });
+
+    if dynamic.is_empty() {
+        return backdrop_el.w(Len::Fill).h(Len::Fill);
+    }
+
+    let dynamic_el = canvas_keyed(d_key, move |bounds| {
+        dynamic.draw(Rect {
+            x: bounds.x,
+            y: bounds.y,
+            w: bounds.w,
+            h: bounds.h,
+        })
+    });
+
+    stack([
+        backdrop_el.full().pass_through(),
+        dynamic_el.full().pass_through(),
+    ])
+    .w(Len::Fill)
+    .h(Len::Fill)
 }
 
 #[cfg(test)]
@@ -513,5 +742,145 @@ mod tests {
         assert_eq!(populated.levels, vec![0.25, 0.5]);
         assert_eq!(populated.verticals, vec![0.5]);
         let _el = populated.el();
+    }
+
+    #[test]
+    fn every_visual_field_invalidates_canvas_key_and_static_layer_stays_cached() {
+        let base = ResponsePlotCanvas::from_tokens(&Tokens::studio())
+            .curve(vec![(0.0, 0.4), (0.5, 0.6), (1.0, 0.3)])
+            .reduction(vec![vec![(0.0, 0.1), (0.5, 0.3), (1.0, 0.2)]])
+            .grid(vec![0.25, 0.5, 0.75], vec![0.2, 0.5, 0.8])
+            .zero(0.5);
+        let base_k = base.cache_key();
+        let base_bk = base.backdrop_key();
+        let base_dk = base.dynamic_key();
+
+        let alt = Color::from_rgba8(220, 80, 140, 255);
+        let mutations: Vec<(&str, ResponsePlotCanvas)> = vec![
+            ("grid_color", {
+                let mut c = base.clone();
+                c.grid_color = alt;
+                c
+            }),
+            ("zero_color", {
+                let mut c = base.clone();
+                c.zero_color = alt;
+                c
+            }),
+            ("edge_color", {
+                let mut c = base.clone();
+                c.edge_color = alt;
+                c
+            }),
+            ("glow_color", {
+                let mut c = base.clone();
+                c.glow_color = alt;
+                c
+            }),
+            ("hair_w", {
+                let mut c = base.clone();
+                c.hair_w = 2.5;
+                c
+            }),
+            ("rule_w", {
+                let mut c = base.clone();
+                c.rule_w = 3.0;
+                c
+            }),
+            ("curve_w", {
+                let mut c = base.clone();
+                c.curve_w = 4.0;
+                c
+            }),
+            ("selected_w", {
+                let mut c = base.clone();
+                c.selected_w = 5.0;
+                c
+            }),
+            ("glow_soften", {
+                let mut c = base.clone();
+                c.glow_soften = 5;
+                c
+            }),
+            ("glow_layers", {
+                let mut c = base.clone();
+                c.glow_layers = 6;
+                c
+            }),
+            ("glow_step_px", {
+                let mut c = base.clone();
+                c.glow_step_px = 5.5;
+                c
+            }),
+            ("trace_soften", {
+                let mut c = base.clone();
+                c.trace_soften = 4;
+                c
+            }),
+            ("grid_top_frac", {
+                let mut c = base.clone();
+                c.grid_top_frac = 0.15;
+                c
+            }),
+            (
+                "curve_fill",
+                base.clone().fill_gradient(alt, alt.with_alpha(0.0)),
+            ),
+            ("odd_curve_point", {
+                let mut c = base.clone();
+                c.curve[1].1 = 0.9;
+                c
+            }),
+        ];
+        for (name, mutated) in &mutations {
+            assert_ne!(
+                base_k,
+                mutated.cache_key(),
+                "mutating `{name}` must change ResponsePlotCanvas cache_key"
+            );
+        }
+
+        // Changing dynamic curve must NOT invalidate static backdrop_key!
+        let next_frame = base.clone().curve(vec![(0.0, 0.2), (0.5, 0.8), (1.0, 0.1)]);
+        assert_eq!(base_bk, next_frame.backdrop_key());
+        assert_ne!(base_dk, next_frame.dynamic_key());
+    }
+
+    #[test]
+    fn smooth_y_into_matches_direct_window_average_and_reuses_buffer() {
+        let pts = vec![(0.0, 0.1), (0.25, 0.5), (0.5, 0.9), (0.75, 0.3), (1.0, 0.2)];
+        let mut buf = Vec::with_capacity(16);
+        let ptr_before = buf.as_ptr();
+        for radius in [0usize, 1, 2, 4] {
+            smooth_y_into(&pts, radius, &mut buf);
+            assert_eq!(buf.len(), pts.len());
+            assert_eq!(
+                buf.as_ptr(),
+                ptr_before,
+                "must reuse buffer without realloc"
+            );
+            for (i, &(x, y)) in buf.iter().enumerate() {
+                let lo = i.saturating_sub(radius);
+                let hi = (i + radius).min(pts.len() - 1);
+                let expected = pts[lo..=hi].iter().map(|p| p.1).sum::<f64>() / (hi - lo + 1) as f64;
+                assert!((x - pts[i].0 as f32).abs() < 1e-6);
+                assert!((y - expected as f32).abs() < 1e-6);
+            }
+        }
+
+        // Non-finite samples must not poison subsequent bins in the running sum.
+        let poisoned = vec![
+            (0.0, 0.2),
+            (0.25, f64::NAN),
+            (0.5, 0.4),
+            (0.75, 0.6),
+            (1.0, 0.8),
+        ];
+        smooth_y_into(&poisoned, 1, &mut buf);
+        assert!(
+            buf.iter().all(|&(_, y)| y.is_finite()),
+            "smooth_y_into must sanitize NaN without poisoning subsequent bins: {buf:?}"
+        );
+        assert!((buf[3].1 - 0.6).abs() < 1e-6);
     }
 }

@@ -233,6 +233,116 @@ fn knot_add_drag_and_delete_trace() {
 }
 
 #[test]
+fn double_click_pinned_endpoint_resets_y_to_neutral_and_emits_commit() {
+    // 1. Bipolar [-1, 1] with pinned endpoints: double-click resets left and right endpoints to 0.0.
+    let mut state = CurveState::new();
+    state.grid = GridSpec::visual_only(8, 4);
+    let mut model = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.8, SegmentMode::Linear),
+            Knot::new(0.5, 0.3, SegmentMode::Linear),
+            Knot::new(1.0, -0.6, SegmentMode::Linear),
+        ],
+        CurveConstraints::bipolar(),
+    );
+
+    let left_pos = px(&state, &model, 0.0, 0.8);
+    let act = state.process_input(&mut model, RECT, &dbl_click(left_pos, Mods::default()));
+    assert!(
+        matches!(act, CurveAction::Commit(ref e) if e.label == "Reset endpoint" && (e.before.knots()[0].y - 0.8).abs() < 1e-5 && e.after.knots()[0].y.abs() < 1e-5),
+        "double-clicking pinned start knot must reset y to 0.0 and commit: got {act:?}"
+    );
+    assert_eq!(model.len(), 3, "pinned endpoint must not be deleted");
+    assert_eq!(model.knots()[0].x, 0.0);
+    assert!(model.knots()[0].y.abs() < 1e-6);
+    assert_invariants(&model, "after left endpoint reset");
+    let _ = state.process_input(&mut model, RECT, &release_at(left_pos, Mods::default()));
+
+    // Double-clicking an already-neutral endpoint is a clean no-op (no duplicate undo entry).
+    let left_neutral = px(&state, &model, 0.0, 0.0);
+    let act = state.process_input(&mut model, RECT, &dbl_click(left_neutral, Mods::default()));
+    assert!(
+        matches!(act, CurveAction::None),
+        "double-clicking already-neutral endpoint must not emit spurious commit: got {act:?}"
+    );
+    let _ = state.process_input(&mut model, RECT, &release_at(left_neutral, Mods::default()));
+
+    // Right endpoint resets to 0.0 too.
+    let right_pos = px(&state, &model, 1.0, -0.6);
+    let act = state.process_input(&mut model, RECT, &dbl_click(right_pos, Mods::default()));
+    assert!(matches!(act, CurveAction::Commit(ref e) if e.label == "Reset endpoint"));
+    assert_eq!(model.knots()[2].x, 1.0);
+    assert!(model.knots()[2].y.abs() < 1e-6);
+    assert_invariants(&model, "after right endpoint reset");
+    let _ = state.process_input(&mut model, RECT, &release_at(right_pos, Mods::default()));
+
+    // 2. Custom y_range [0.25, 1.0]: clamps default 0.0 to 0.25.
+    let mut custom_c = CurveConstraints::envelope();
+    custom_c.y_range = [0.25, 1.0];
+    let mut clamped_model = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.9, SegmentMode::Linear),
+            Knot::new(1.0, 0.7, SegmentMode::Linear),
+        ],
+        custom_c,
+    );
+    let pos = px(&state, &clamped_model, 0.0, 0.9);
+    let act = state.process_input(&mut clamped_model, RECT, &dbl_click(pos, Mods::default()));
+    assert!(matches!(act, CurveAction::Commit(ref e) if e.label == "Reset endpoint"));
+    assert!((clamped_model.knots()[0].y - 0.25).abs() < 1e-6);
+    assert_invariants(&clamped_model, "after clamped custom range reset");
+    let _ = state.process_input(&mut clamped_model, RECT, &release_at(pos, Mods::default()));
+
+    // 3. Custom endpoint_default_y override + linked_loop_endpoints synchronization.
+    state.endpoint_default_y = Some(0.5);
+    let mut loop_model = CurveModel::new(
+        vec![
+            Knot::new(0.0, -0.7, SegmentMode::Linear),
+            Knot::new(0.5, 0.2, SegmentMode::Linear),
+            Knot::new(1.0, -0.7, SegmentMode::Linear),
+        ],
+        CurveConstraints::loop_bipolar(),
+    );
+    let pos = px(&state, &loop_model, 0.0, -0.7);
+    let act = state.process_input(&mut loop_model, RECT, &dbl_click(pos, Mods::default()));
+    assert!(matches!(act, CurveAction::Commit(ref e) if e.label == "Reset endpoint"));
+    assert!((loop_model.knots()[0].y - 0.5).abs() < 1e-6);
+    assert!((loop_model.knots()[2].y - 0.5).abs() < 1e-6);
+    assert_invariants(&loop_model, "after linked loop endpoint reset");
+    let _ = state.process_input(&mut loop_model, RECT, &release_at(pos, Mods::default()));
+
+    // 4. Unpinned 2-knot curve (pinned_endpoints = false, min_knots = 2): double-click must NOT
+    // silently reset unpinned endpoints when remove() declines due to min_knots.
+    state.endpoint_default_y = None;
+    let mut unpinned_c = CurveConstraints::bipolar();
+    unpinned_c.pinned_endpoints = false;
+    unpinned_c.min_knots = 2;
+    let mut unpinned = CurveModel::new(
+        vec![
+            Knot::new(0.2, 0.75, SegmentMode::Linear),
+            Knot::new(0.8, -0.5, SegmentMode::Linear),
+        ],
+        unpinned_c,
+    );
+    let p0 = px(&state, &unpinned, 0.2, 0.75);
+    let act0 = state.process_input(&mut unpinned, RECT, &dbl_click(p0, Mods::default()));
+    assert!(
+        matches!(act0, CurveAction::None),
+        "unpinned curve at min_knots must not reset knot 0 on double-click: got {act0:?}"
+    );
+    assert!((unpinned.knots()[0].y - 0.75).abs() < 1e-6);
+    let _ = state.process_input(&mut unpinned, RECT, &release_at(p0, Mods::default()));
+
+    let p1 = px(&state, &unpinned, 0.8, -0.5);
+    let act1 = state.process_input(&mut unpinned, RECT, &dbl_click(p1, Mods::default()));
+    assert!(
+        matches!(act1, CurveAction::None),
+        "unpinned curve at min_knots must not reset knot 1 on double-click: got {act1:?}"
+    );
+    assert!((unpinned.knots()[1].y - (-0.5)).abs() < 1e-6);
+}
+
+#[test]
 fn escape_cancel_restores_exact_pre_drag_model() {
     let mut model = CurveModel::new(
         vec![

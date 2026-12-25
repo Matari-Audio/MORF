@@ -8,7 +8,6 @@ use morf::geometry::{Point, Rect as GeoRect};
 use morf::prelude::{A11y, Buttons, Color, Cursor, El, Font, Rect, stack};
 use morf::raw::{
     CanvasKey, ColorStop, Draw, FillRule, Gradient, Paint, Path, StrokeStyle, canvas_keyed,
-    canvas_sized,
 };
 use morf::{DrawFont, DrawText, DrawTextAlign};
 use morf_kit::paint::{solid, stroke};
@@ -981,6 +980,179 @@ fn axes(
     }
 }
 
+/// Cache key covering every visual input of [`signal_plot`]'s trace layer (axes, curve, knots,
+/// ghosts, spectrum/tones, marks, and readouts), independent of the moving playhead.
+#[must_use]
+pub fn signal_plot_trace_key(style: &SignalPlotStyle, p: &Plot, has_waveform: bool) -> u64 {
+    let mut k = CanvasKey::new(0x5349_4754)
+        .color(style.plot)
+        .color(style.panel)
+        .color(style.ink1)
+        .color(style.ink2)
+        .color(style.accent)
+        .font(Some(&style.font))
+        .font(Some(&style.symbols))
+        .bool(has_waveform)
+        .f32(p.view.bend)
+        .f32(p.view.value_bend)
+        .f32(p.view.time[0])
+        .f32(p.view.time[1])
+        .f32(p.view.value[0])
+        .f32(p.view.value[1])
+        .opt_f32(p.baseline);
+
+    match &p.signal {
+        Some(PlotSignal::Spectrum(values)) => {
+            k = k.u64(1).u64(values.len() as u64);
+            for &v in values {
+                k = k.f32(v);
+            }
+        }
+        Some(PlotSignal::Tones(tones)) => {
+            k = k.u64(2).u64(tones.len() as u64);
+            for &[t, v] in tones {
+                k = k.f32(t).f32(v);
+            }
+        }
+        _ => {
+            k = k.u64(0);
+        }
+    }
+
+    k = k.u64(p.x_ticks.len() as u64);
+    for (at, text) in &p.x_ticks {
+        k = k.f32(*at).str(text);
+    }
+    k = k.u64(p.y_ticks.len() as u64);
+    for (at, text) in &p.y_ticks {
+        k = k.f32(*at).str(text);
+    }
+
+    k = k.u64(p.ghost_curves.len() as u64);
+    for ghost in &p.ghost_curves {
+        k = k.u64(ghost.len() as u64);
+        for &[x, y] in ghost {
+            k = k.f32(x).f32(y);
+        }
+    }
+
+    k = k.u64(p.points.len() as u64);
+    for &[x, y] in &p.points {
+        k = k.f32(x).f32(y);
+    }
+
+    // Probe `p.evaluate` in warped screen-X space across each visible extended segment (without
+    // allocating a temporary extended-points Vec) so steep attack bends and curvature/tension
+    // edits invalidate the trace key even when knot coordinates stay identical.
+    let visible_time = p.view.time.map(|x| p.view.unwarp(x));
+    let probe_seg = |mut key: CanvasKey, seg_a: f32, seg_b: f32| -> CanvasKey {
+        let a = seg_a.max(visible_time[0]);
+        let b = seg_b.min(visible_time[1]);
+        if a >= b {
+            return key;
+        }
+        let xa = p.view.warp(a);
+        let xb = p.view.warp(b);
+        for frac in [0.0_f32, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let t = p.view.unwarp(xa + (xb - xa) * frac).clamp(a, b);
+            key = key.f32((p.evaluate)(t));
+        }
+        key
+    };
+    if let Some(&first) = p.points.first()
+        && first[0] > 1e-5
+    {
+        k = probe_seg(k, 0.0, first[0]);
+    }
+    for ends in p.points.windows(2) {
+        k = probe_seg(k, ends[0][0], ends[1][0]);
+    }
+    if let Some(&last) = p.points.last()
+        && last[0] < 1.0 - 1e-5
+    {
+        k = probe_seg(k, last[0], 1.0);
+    }
+
+    k = k.u64(p.marks.selected.len() as u64);
+    for &idx in &p.marks.selected {
+        k = k.u64(idx as u64);
+    }
+    k = k.u64(p.marks.locked.len() as u64);
+    for &(idx, ch) in &p.marks.locked {
+        k = k.u64(idx as u64).u64(u64::from(ch));
+    }
+    k = match p.marks.hot_knot {
+        Some(idx) => k.u64(1).u64(idx as u64),
+        None => k.u64(0),
+    };
+    k = match p.marks.hot_segment {
+        Some(pt) => k.u64(1).f32(pt.x).f32(pt.y),
+        None => k.u64(0),
+    };
+    k = match p.marks.marquee {
+        Some((a, b)) => k.u64(1).f32(a.x).f32(a.y).f32(b.x).f32(b.y),
+        None => k.u64(0),
+    };
+    k = match &p.marks.label {
+        Some((idx, text)) => k.u64(1).u64(*idx as u64).str(text),
+        None => k.u64(0),
+    };
+    k = match &p.marks.readout_at {
+        Some((pt, text)) => k.u64(1).f32(pt.x).f32(pt.y).str(text),
+        None => k.u64(0),
+    };
+    k.finish()
+}
+
+/// Cache key for [`signal_plot`]'s playhead/comet overlay, quantized at `1/4096` of warped
+/// viewport-normalized coordinates so warped log-time bends and deeply zoomed viewports stay
+/// sub-pixel smooth while never invalidating the trace canvas.
+#[must_use]
+pub fn signal_plot_comet_key(
+    style: &SignalPlotStyle,
+    view: PlotView,
+    head: f32,
+    head_y: f32,
+    trail_alpha: f32,
+) -> u64 {
+    let dt = (view.time[1] - view.time[0]).max(1e-6);
+    let lo_w = view.warp_value(view.value[0]);
+    let hi_w = view.warp_value(view.value[1]);
+    let dv = (hi_w - lo_w).max(1e-6);
+    let quant_view = |v: f32| -> u64 {
+        if v.is_finite() {
+            // Clamp outside-viewport values to prevent i32 overflow under extreme zoom.
+            let clamped = v.clamp(-2.0, 3.0);
+            i64::from((clamped * 4096.0).round() as i32) as u64
+        } else {
+            u64::MAX
+        }
+    };
+    let vx = if head.is_finite() {
+        (view.warp(head) - view.time[0]) / dt
+    } else {
+        f32::NAN
+    };
+    let vy = if head_y.is_finite() {
+        (hi_w - view.warp_value(head_y)) / dv
+    } else {
+        f32::NAN
+    };
+    CanvasKey::new(0x5349_4743)
+        .u64(quant_view(vx))
+        .u64(quant_view(vy))
+        .color(style.accent)
+        .color(style.ink1)
+        .f32(trail_alpha)
+        .f32(view.bend)
+        .f32(view.value_bend)
+        .f32(view.time[0])
+        .f32(view.time[1])
+        .f32(view.value[0])
+        .f32(view.value[1])
+        .finish()
+}
+
 /// Use pixel sampling within each segment and always include the knots.
 /// The stroke itself is the tagged segment hit area.
 pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
@@ -997,6 +1169,7 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
     };
     let has_waveform = waveform.is_some();
     let head_pos = p.head;
+    let head_y = head_pos.map(|h| (p.evaluate)(h));
     let view = p.view;
     let wave_opacity = if p.wave_opacity.is_finite() {
         p.wave_opacity.clamp(0.0, 1.0)
@@ -1010,8 +1183,9 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
         DEFAULT_PLAYHEAD_TRAIL_ALPHA
     };
     let trace_tip = p.tip.take();
+    let trace_key = signal_plot_trace_key(&style, &p, has_waveform);
     let trace_style = style.clone();
-    let mut trace = canvas_sized(move |size| {
+    let mut trace = canvas_keyed(trace_key, move |size| {
         let t = &trace_style;
         let f = PlotFrame::new(size, p.view);
         let mut draws = Vec::new();
@@ -1049,23 +1223,6 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
         let font_handle = t.font.draw_font();
         let symbols_handle = t.symbols.draw_font();
         axes(&mut draws, &p, f, t, font_handle.as_ref());
-        if !has_waveform && let Some(head) = p.head {
-            let hx = f.point([head, 0.5]).x;
-            let start = (hx - 48.0).max(INSET);
-            if hx > start && (INSET - 1.0..=INSET + f.width() + 1.0).contains(&hx) {
-                draws.push(Draw::fill(
-                    box_at(Point::new(start, RULER), Point::new(hx, RULER + f.height())),
-                    linear(
-                        Point::new(start, RULER),
-                        Point::new(hx, RULER),
-                        [
-                            (0.0, ink.with_alpha(0.0)),
-                            (1.0, ink.with_alpha(trail_alpha)),
-                        ],
-                    ),
-                ));
-            }
-        }
         if let Some(base_v) = p.baseline {
             let base_y = f.point([0.0, base_v]).y;
             if (RULER..=RULER + f.height()).contains(&base_y) {
@@ -1247,22 +1404,6 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
                 stroke(1.55, true),
             ));
         }
-        if let Some(head) = p.head {
-            let at = f.point([head, (p.evaluate)(head)]);
-            if (INSET - 1.0..=INSET + f.width() + 1.0).contains(&at.x) {
-                draws.push(line(
-                    Point::new(at.x, RULER),
-                    Point::new(at.x, RULER + f.height()),
-                    ink.with_alpha(0.72),
-                    1.1,
-                ));
-            }
-            if f.visible(at) {
-                draws.push(Draw::fill(circle(at, 7.5), solid(ink.with_alpha(0.22))));
-                draws.push(Draw::fill(circle(at, 3.6), solid(ink)));
-                draws.push(Draw::fill(circle(at, 1.4), solid(t.ink1)));
-            }
-        }
         if let Some(at) = p.marks.hot_segment
             && f.visible(at)
         {
@@ -1393,9 +1534,6 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             }
         }
         draws
-            .iter()
-            .map(|d| d.transform(1.0, 1.0, size.x, size.y))
-            .collect()
     })
     .id(id)
     .cursor(cursor)
@@ -1406,6 +1544,52 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
         trace = trace.tip(tip);
     }
     let panel = (style.corner, style.plot, style.border, style.border_width);
+    let comet = if let (Some(head), Some(hy)) = (head_pos, head_y) {
+        let c_key = signal_plot_comet_key(&style, view, head, hy, trail_alpha);
+        let ink1 = style.ink1;
+        Some(
+            canvas_keyed(c_key, move |size| {
+                let f = PlotFrame::new(size, view);
+                let mut draws = Vec::with_capacity(5);
+                let hx = f.point([head, 0.5]).x;
+                let start = (hx - 48.0).max(INSET);
+                if hx > start && (INSET - 1.0..=INSET + f.width() + 1.0).contains(&hx) {
+                    draws.push(Draw::fill(
+                        box_at(Point::new(start, RULER), Point::new(hx, RULER + f.height())),
+                        linear(
+                            Point::new(start, RULER),
+                            Point::new(hx, RULER),
+                            [
+                                (0.0, ink.with_alpha(0.0)),
+                                (1.0, ink.with_alpha(trail_alpha)),
+                            ],
+                        ),
+                    ));
+                }
+                let at = f.point([head, hy]);
+                if (INSET - 1.0..=INSET + f.width() + 1.0).contains(&at.x) {
+                    draws.push(line(
+                        Point::new(at.x, RULER),
+                        Point::new(at.x, RULER + f.height()),
+                        ink.with_alpha(0.72),
+                        1.1,
+                    ));
+                }
+                if f.visible(at) {
+                    draws.push(Draw::fill(circle(at, 7.5), solid(ink.with_alpha(0.22))));
+                    draws.push(Draw::fill(circle(at, 3.6), solid(ink)));
+                    draws.push(Draw::fill(circle(at, 1.4), solid(ink1)));
+                }
+                draws
+            })
+            .id(format!("{id}::comet"))
+            .full()
+            .pass_through(),
+        )
+    } else {
+        None
+    };
+
     let children = match waveform {
         Some(PlotSignal::Wave {
             samples,
@@ -1466,42 +1650,19 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             .id(format!("{id}::waveform"))
             .full()
             .pass_through();
-            if let Some(head) = head_pos {
-                let comet = canvas_sized(move |size| {
-                    let f = PlotFrame::new(size, view);
-                    let hx = f.point([head, 0.5]).x;
-                    let start = (hx - 48.0).max(INSET);
-                    if hx > start && (INSET - 1.0..=INSET + f.width() + 1.0).contains(&hx) {
-                        vec![
-                            Draw::fill(
-                                box_at(
-                                    Point::new(start, RULER),
-                                    Point::new(hx, RULER + f.height()),
-                                ),
-                                linear(
-                                    Point::new(start, RULER),
-                                    Point::new(hx, RULER),
-                                    [
-                                        (0.0, ink.with_alpha(0.0)),
-                                        (1.0, ink.with_alpha(trail_alpha)),
-                                    ],
-                                ),
-                            )
-                            .transform(1.0, 1.0, size.x, size.y),
-                        ]
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .id(format!("{id}::comet"))
-                .full()
-                .pass_through();
-                vec![waveform, comet, trace]
+            if let Some(comet) = comet {
+                vec![waveform, trace, comet]
             } else {
                 vec![waveform, trace]
             }
         }
-        _ => vec![trace],
+        _ => {
+            if let Some(comet) = comet {
+                vec![trace, comet]
+            } else {
+                vec![trace]
+            }
+        }
     };
     stack(children)
         .radius(panel.0)
