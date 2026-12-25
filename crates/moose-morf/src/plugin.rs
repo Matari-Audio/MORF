@@ -994,6 +994,21 @@ impl PluginWindowManager {
         }
     }
 
+    /// Flushes every open child window's OS display output buffer and reports whether any child
+    /// already has buffered or queued events waiting to be pumped (e.g. Xlib userspace
+    /// `XPending > 0` where polling the raw socket fd would sleep until timeout).
+    pub fn has_pending_events(&mut self) -> bool {
+        let mut pending = false;
+        for w in &mut self.windows {
+            // Visit every child window without short-circuiting so all display output buffers
+            // flush before the host sleeps in `poll()`.
+            if w.editor.window_mut().has_pending_events() {
+                pending = true;
+            }
+        }
+        pending
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn collect_fd_entries(&self, out: &mut Vec<(u64, i32)>) {
         for w in &self.windows {
@@ -1070,7 +1085,11 @@ impl PluginWindowManager {
                 self.events
                     .push(PluginWindowEvent::Resized(w.id, sz.0, sz.1));
             }
-            if w.editor.driver().ui().is_animating() || w.editor.driver().wants_frame() {
+            let has_pending = w.editor.window_mut().has_pending_events();
+            if w.editor.driver().ui().is_animating()
+                || w.editor.driver().wants_frame()
+                || has_pending
+            {
                 active = true;
             }
         }
@@ -1514,6 +1533,9 @@ pub(crate) fn step_windows<V: View>(
     }
     if let Some(fds) = fds {
         mgr.collect_fds(fds);
+    }
+    if mgr.has_pending_events() {
+        active = true;
     }
     mailbox.publish_live(ed, mgr.count());
     active

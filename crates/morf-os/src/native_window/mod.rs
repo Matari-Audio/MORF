@@ -1461,12 +1461,21 @@ pub(super) mod linux_sys {
         wake: &WakeFd,
         timeout_ms: Option<u32>,
     ) -> super::WaitWake {
+        poll_many_fds_detailed_with_disc(primary, extra_fds, wake, timeout_ms).0
+    }
+
+    pub(super) fn poll_many_fds_detailed_with_disc(
+        primary: Option<c_int>,
+        extra_fds: &[c_int],
+        wake: &WakeFd,
+        timeout_ms: Option<u32>,
+    ) -> (super::WaitWake, bool) {
         let wfd = wake.raw();
         let mut pfds = Vec::with_capacity(
             extra_fds.len() + usize::from(primary.is_some()) + usize::from(wfd >= 0),
         );
         let mut is_extra = Vec::with_capacity(pfds.capacity());
-        if let Some(fd) = primary.filter(|&f| f >= 0) {
+        let primary_idx = if let Some(fd) = primary.filter(|&f| f >= 0) {
             pfds.push(PollFd {
                 fd,
                 events: POLLIN,
@@ -1475,7 +1484,10 @@ pub(super) mod linux_sys {
             // If an extra fd aliases the primary fd (e.g. fallback raw Wayland socket), treat
             // readiness as waking extra windows too so the coalescing loop pumps them promptly.
             is_extra.push(extra_fds.contains(&fd));
-        }
+            Some(0usize)
+        } else {
+            None
+        };
         for &fd in extra_fds {
             if fd >= 0 && !pfds.iter().any(|p: &PollFd| p.fd == fd) {
                 pfds.push(PollFd {
@@ -1498,7 +1510,7 @@ pub(super) mod linux_sys {
             None
         };
         if pfds.is_empty() {
-            return super::WaitWake::Timeout;
+            return (super::WaitWake::Timeout, false);
         }
         let deadline = timeout_ms
             .map(|m| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(m)));
@@ -1515,25 +1527,28 @@ pub(super) mod linux_sys {
                 {
                     continue;
                 }
-                return super::WaitWake::Timeout;
+                return (super::WaitWake::Timeout, false);
             }
             if rc == 0 {
-                return super::WaitWake::Timeout;
+                return (super::WaitWake::Timeout, false);
             }
             if let Some(i) = wake_idx
                 && (pfds[i].revents & POLLIN) != 0
             {
                 wake.drain();
             }
+            let primary_disc =
+                primary_idx.is_some_and(|i| (pfds[i].revents & (POLLHUP | POLLERR)) != 0);
             let extra_ready = pfds
                 .iter()
                 .zip(&is_extra)
                 .any(|(p, &extra)| extra && p.revents != 0);
-            return if extra_ready {
+            let wake_kind = if extra_ready {
                 super::WaitWake::Extra
             } else {
                 super::WaitWake::Primary
             };
+            return (wake_kind, primary_disc);
         }
     }
 
@@ -2222,6 +2237,30 @@ impl NativeWindow {
         }
     }
 
+    /// Flushes pending outbound OS display requests (e.g. X11 `XFlush` / Wayland
+    /// `wl_display_flush`) and reports whether this window already has buffered or queued events
+    /// waiting for [`Self::poll_events`].
+    ///
+    /// Callers waiting on multiple windows' raw `event_fd()`s should check this before sleeping
+    /// in `poll()` so events already drained into a userspace display queue (such as Xlib's
+    /// `XPending(dpy) > 0` after a round-trip) do not sleep until timeout.
+    pub fn has_pending_events(&mut self) -> bool {
+        if !self.dnd_pending.is_empty() {
+            return true;
+        }
+        match &mut self.backend {
+            Backend::Headless(h) => !h.queue.is_empty(),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.has_pending_events(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.has_pending_events(),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(_) => false,
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(_) => false,
+        }
+    }
+
     /// Waits on `self`'s event source plus any additional plugin windows' fds under one OS sleep.
     pub fn wait_many_timeout(&mut self, extra_fds: &[i32], timeout_ms: Option<u32>) -> bool {
         self.wait_many_timeout_detailed(extra_fds, timeout_ms)
@@ -2236,6 +2275,9 @@ impl NativeWindow {
         extra_fds: &[i32],
         timeout_ms: Option<u32>,
     ) -> WaitWake {
+        if !self.dnd_pending.is_empty() {
+            return WaitWake::Primary;
+        }
         #[cfg(target_os = "windows")]
         if let Backend::Win32(w) = &mut self.backend {
             return w.wait_many_timeout_detailed(timeout_ms);
@@ -2249,7 +2291,7 @@ impl NativeWindow {
         }
         match &mut self.backend {
             Backend::Headless(h) => {
-                if h.wake.swap(false, Ordering::AcqRel) {
+                if !h.queue.is_empty() || h.wake.swap(false, Ordering::AcqRel) {
                     return WaitWake::Primary;
                 }
                 #[cfg(target_os = "linux")]
@@ -2258,7 +2300,7 @@ impl NativeWindow {
                     if linux_sys::poll_extra_fds(extra_fds, slice) {
                         return WaitWake::Extra;
                     }
-                    if h.wake.swap(false, Ordering::AcqRel) {
+                    if !h.queue.is_empty() || h.wake.swap(false, Ordering::AcqRel) {
                         WaitWake::Primary
                     } else {
                         WaitWake::Timeout
@@ -2274,19 +2316,9 @@ impl NativeWindow {
                 }
             }
             #[cfg(target_os = "linux")]
-            Backend::X11(w) => {
-                linux_sys::poll_many_fds_detailed(w.event_fd(), extra_fds, &w.wake_fd(), timeout_ms)
-            }
+            Backend::X11(w) => w.wait_many_timeout_detailed(extra_fds, timeout_ms),
             #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => {
-                let eff_timeout = w.clamp_repeat_timeout(timeout_ms);
-                linux_sys::poll_many_fds_detailed(
-                    w.event_fd(),
-                    extra_fds,
-                    &w.wake_fd(),
-                    eff_timeout,
-                )
-            }
+            Backend::Wayland(w) => w.wait_many_timeout_detailed(extra_fds, timeout_ms),
             #[cfg(target_os = "windows")]
             Backend::Win32(w) => w.wait_many_timeout_detailed(timeout_ms),
             #[cfg(target_os = "macos")]
@@ -2624,6 +2656,9 @@ impl NativeWindow {
 
     #[allow(unused_variables)]
     pub fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
+        if !self.dnd_pending.is_empty() {
+            return true;
+        }
         match &mut self.backend {
             Backend::Headless(h) => {
                 let woke = h.wake.swap(false, Ordering::AcqRel);
