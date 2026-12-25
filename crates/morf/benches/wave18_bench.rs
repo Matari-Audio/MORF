@@ -1,4 +1,4 @@
-//! Wave 18 empirical benchmark suite (`--profile perf -- --ignored --nocapture`).
+//! Wave 18 empirical benchmark suite (`cargo bench --profile perf -p morf --bench wave18_bench`).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -156,13 +156,16 @@ fn bench_relay(
     static_mode: bool,
     tall_meters: bool,
     font: Option<&Arc<FontFace>>,
+    bench_mode: bool,
 ) {
     let pw = (w as f32 * scale).round() as u32;
     let ph = (h as f32 * scale).round() as u32;
     let (mut r, mut pix) = (SoftwareRenderer::new(pw, ph), Pixmap::new(pw, ph));
     let s0 = relay_scene(w as f32, h as f32, 0.0, grad, tall_meters, font);
     r.render_scene_scaled(&s0, scale, &mut pix); // warm up + static prefix
-    let iters = if pw * ph >= 1920 * 1080 && !static_mode {
+    let iters = if !bench_mode {
+        1
+    } else if pw * ph >= 1920 * 1080 && !static_mode {
         25
     } else {
         80
@@ -187,13 +190,13 @@ fn bench_relay(
     println!("BENCH | {label:38} | {ms:7.3} ms/frame | dmg={dmg_count}");
 }
 
-#[test]
-#[ignore = "benchmark: run manually with --ignored"]
-fn bench_wave18_suite() {
+fn main() {
+    let bench_mode = std::env::args().skip(1).any(|a| a == "--bench") && !cfg!(debug_assertions);
     let font = load_dejavu();
     println!(
-        "\n=== WAVE 18 BENCHMARK SUITE (cpus={}) ===",
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+        "\n=== WAVE 18 BENCHMARK SUITE (cpus={}, mode={}) ===",
+        std::thread::available_parallelism().map_or(1, |n| n.get()),
+        if bench_mode { "bench" } else { "smoke" }
     );
     bench_relay(
         "440x156 @ 1x solid (active)",
@@ -204,6 +207,7 @@ fn bench_wave18_suite() {
         false,
         false,
         font.as_ref(),
+        bench_mode,
     );
     bench_relay(
         "440x156 @ 1x grad  (active)",
@@ -214,71 +218,85 @@ fn bench_wave18_suite() {
         false,
         false,
         font.as_ref(),
+        bench_mode,
     );
-    bench_relay(
-        "880x312 @ 2x solid (active)",
-        440,
-        156,
-        2.0,
-        false,
-        false,
-        false,
-        font.as_ref(),
-    );
-    bench_relay(
-        "880x312 @ 2x grad  (active)",
-        440,
-        156,
-        2.0,
-        true,
-        false,
-        false,
-        font.as_ref(),
-    );
-    bench_relay(
-        "1920x1080 @ 1x solid (static)",
-        1920,
-        1080,
-        1.0,
-        false,
-        true,
-        true,
-        font.as_ref(),
-    );
-    bench_relay(
-        "1920x1080 @ 1x solid (active 900px)",
-        1920,
-        1080,
-        1.0,
-        false,
-        false,
-        true,
-        font.as_ref(),
-    );
-    bench_relay(
-        "1920x1080 @ 1x grad  (active 900px)",
-        1920,
-        1080,
-        1.0,
-        true,
-        false,
-        true,
-        font.as_ref(),
-    );
+    if bench_mode {
+        bench_relay(
+            "880x312 @ 2x solid (active)",
+            440,
+            156,
+            2.0,
+            false,
+            false,
+            false,
+            font.as_ref(),
+            bench_mode,
+        );
+        bench_relay(
+            "880x312 @ 2x grad  (active)",
+            440,
+            156,
+            2.0,
+            true,
+            false,
+            false,
+            font.as_ref(),
+            bench_mode,
+        );
+        bench_relay(
+            "1920x1080 @ 1x solid (static)",
+            1920,
+            1080,
+            1.0,
+            false,
+            true,
+            true,
+            font.as_ref(),
+            bench_mode,
+        );
+        bench_relay(
+            "1920x1080 @ 1x solid (active 900px)",
+            1920,
+            1080,
+            1.0,
+            false,
+            false,
+            true,
+            font.as_ref(),
+            bench_mode,
+        );
+        bench_relay(
+            "1920x1080 @ 1x grad  (active 900px)",
+            1920,
+            1080,
+            1.0,
+            true,
+            false,
+            true,
+            font.as_ref(),
+            bench_mode,
+        );
+    }
 
     if let Some(face) = font {
-        // 1,080 glyphs on 1280x720 (30 lines x 36 chars = 1,080 glyphs)
-        let lines: Vec<String> = (0..30)
+        // 1,080 glyphs on 1280x720 (30 lines x 36 chars = 1,080 glyphs) in bench mode;
+        // compact 320x120 / 4-line slice in smoke mode so `cargo test --benches` finishes in <1s.
+        let (gw, gh, row_count) = if bench_mode {
+            (1280u32, 720u32, 30usize)
+        } else {
+            (320u32, 120u32, 4usize)
+        };
+        let lines: Vec<String> = (0..row_count)
             .map(|row| format!("Track {row:02}: Cutoff 4.28kHz Res 62% -12.4dB"))
             .collect();
         let make_glyph_scene = |tint_shift: f32| {
-            let mut cmds = Vec::with_capacity(31);
+            let mut cmds = Vec::with_capacity(row_count + 1);
             cmds.push(PaintCmd::Quad {
                 rect: Rect {
                     x: 0.0,
                     y: 0.0,
-                    w: 1280.0,
-                    h: 720.0,
+                    w: gw as f32,
+                    h: gh as f32,
                 },
                 radius: [0.0; 4],
                 squircle_n: 2.0,
@@ -290,7 +308,7 @@ fn bench_wave18_suite() {
                     rect: Rect {
                         x: 16.0,
                         y: 12.0 + row as f32 * 23.0,
-                        w: 1240.0,
+                        w: (gw - 32) as f32,
                         h: 20.0,
                     },
                     text: line.as_str().into(),
@@ -311,30 +329,28 @@ fn bench_wave18_suite() {
                 groups: Vec::new(),
             }
         };
-        let (mut r, mut pix) = (SoftwareRenderer::new(1280, 720), Pixmap::new(1280, 720));
+        let (mut r, mut pix) = (SoftwareRenderer::new(gw, gh), Pixmap::new(gw, gh));
         let sc0 = make_glyph_scene(0.0);
         let t_cold = Instant::now();
         r.render_scene_scaled(&sc0, 1.0, &mut pix);
         let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
 
-        let iters = 40;
+        let iters = if bench_mode { 40 } else { 1 };
         let t_warm = Instant::now();
         for i in 0..iters {
-            // Tiny background tint shift forces full clear + all 1,080 glyphs + full 1280x720 sRGB convert
+            // Tiny background tint shift forces full clear + glyphs + sRGB convert
             let sc = make_glyph_scene((i % 2) as f32 * 0.0001);
             r.render_scene_scaled(&sc, 1.0, &mut pix);
         }
         let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-        println!(
-            "BENCH | {:38} | {:7.3} ms cold | {:7.3} ms warm",
-            "1,080 glyphs (1280x720, DejaVuSans)", cold_ms, warm_ms
-        );
+        let glyph_label = format!("{} rows ({gw}x{gh}, DejaVuSans)", row_count);
+        println!("BENCH | {glyph_label:38} | {cold_ms:7.3} ms cold | {warm_ms:7.3} ms warm",);
 
-        // Micro-breakdown of 1280x720 LinearFramebuffer phases
-        let mut fb = morf::gpu::LinearFramebuffer::new(1280, 720);
-        let mut out = vec![0u8; 1280 * 720 * 4];
+        // Micro-breakdown of LinearFramebuffer phases
+        let mut fb = morf::gpu::LinearFramebuffer::new(gw, gh);
+        let mut out = vec![0u8; (gw * gh * 4) as usize];
         let clear_c = morf::theme::LinearRgba::new(0.04, 0.042, 0.048, 1.0);
-        let n = 50;
+        let n = if bench_mode { 50 } else { 1 };
         let t1 = Instant::now();
         for _ in 0..n {
             fb.clear_parallel(clear_c);
@@ -350,10 +366,16 @@ fn bench_wave18_suite() {
             fb.write_srgb_rgba8(false, &mut out);
         }
         let srgb_nodither_ms = t3.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        // Also time a large solid quad (like the 1280x720 background quad!)
+        // Also time a large solid quad (like the background quad)
         let t4 = Instant::now();
         for _ in 0..n {
-            fb.composite_sdf_quad_ex([0.0, 0.0, 1280.0, 720.0], [0.0; 4], 2.0, clear_c, None);
+            fb.composite_sdf_quad_ex(
+                [0.0, 0.0, gw as f32, gh as f32],
+                [0.0; 4],
+                2.0,
+                clear_c,
+                None,
+            );
         }
         let bg_quad_ms = t4.elapsed().as_secs_f64() * 1000.0 / n as f64;
         println!(

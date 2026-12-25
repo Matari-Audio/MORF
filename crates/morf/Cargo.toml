@@ -28,3 +28,7 @@ workspace = true
 [[bench]]
 name = "c1b_bench"
 harness = false
+
+[[bench]]
+name = "wave18_bench"
+harness = false

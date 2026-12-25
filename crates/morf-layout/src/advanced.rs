@@ -290,6 +290,48 @@ pub fn resolve_pin_rect(
     )
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_scale_factor_handles_non_finite_edges() {
+        let inf_inf = InsufficientSpace::new(
+            Size::new(f32::INFINITY, f32::INFINITY),
+            Size::new(f32::INFINITY, f32::INFINITY),
+        );
+        assert_eq!(inf_inf.host_scale_factor(), 1.0);
+
+        let inf_width_vs_finite =
+            InsufficientSpace::new(Size::new(f32::INFINITY, 200.0), Size::new(800.0, 600.0));
+        assert_eq!(inf_width_vs_finite.host_scale_factor(), 0.0);
+
+        let inf_height_vs_finite =
+            InsufficientSpace::new(Size::new(200.0, f32::INFINITY), Size::new(800.0, 600.0));
+        assert_eq!(inf_height_vs_finite.host_scale_factor(), 0.0);
+
+        let finite_vs_inf = InsufficientSpace::new(
+            Size::new(800.0, 600.0),
+            Size::new(f32::INFINITY, f32::INFINITY),
+        );
+        assert_eq!(finite_vs_inf.host_scale_factor(), 1.0);
+
+        let mixed_inf_and_scaled = InsufficientSpace::new(
+            Size::new(f32::INFINITY, 400.0),
+            Size::new(f32::INFINITY, 200.0),
+        );
+        assert_eq!(mixed_inf_and_scaled.host_scale_factor(), 0.5);
+
+        let nan_offered =
+            InsufficientSpace::new(Size::new(400.0, 300.0), Size::new(f32::NAN, 300.0));
+        assert_eq!(nan_offered.host_scale_factor(), 0.0);
+
+        let neg_inf_offered =
+            InsufficientSpace::new(Size::new(400.0, 300.0), Size::new(f32::NEG_INFINITY, 300.0));
+        assert_eq!(neg_inf_offered.host_scale_factor(), 0.0);
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;

@@ -311,10 +311,12 @@ fn cubic_coalesce_reference(
 }
 
 fn main() {
+    let bench_mode = std::env::args().skip(1).any(|a| a == "--bench") && !cfg!(debug_assertions);
     println!(
-        "\n=== PR-C1b BENCHMARK SUITE (cpus={}, tile_size={}) ===",
+        "\n=== PR-C1b BENCHMARK SUITE (cpus={}, tile_size={}, mode={}) ===",
         std::thread::available_parallelism().map_or(1, |n| n.get()),
         morf_gpu::compositor::TileGrid::TILE_SIZE,
+        if bench_mode { "bench" } else { "smoke" },
     );
 
     // 1. 64-rect damage extraction: cubic reference vs SoftwareRenderer::prepare_scaled
@@ -326,7 +328,7 @@ fn main() {
             h: 12.0,
         })
         .collect();
-    let iters_dmg = 500;
+    let iters_dmg = if bench_mode { 500 } else { 2 };
     let t0 = Instant::now();
     let mut cubic_len = 0;
     for _ in 0..iters_dmg {
@@ -368,7 +370,7 @@ fn main() {
     // 2. sd_arc + sd_wedge rasterization micro-benchmark (16 knobs @ 2x DPI = 112px diameter)
     let mut fb_arc = LinearFramebuffer::new(1024, 512);
     let paint_arc = Paint::Solid([0.25, 0.78, 0.98, 1.0]);
-    let iters_arc = 60;
+    let iters_arc = if bench_mode { 60 } else { 1 };
     let t0 = Instant::now();
     for _ in 0..iters_arc {
         for i in 0..16 {
@@ -417,34 +419,38 @@ fn main() {
     println!("ARC | 16x 2x-DPI pie wedges              | {wedge_us:8.1} us/frame");
 
     // 3. 2x DPI resize & full-frame CPU fallback frame time + heap allocations
-    let sizes = [(960u32, 600u32), (1024, 640), (896, 560)];
+    let (sizes, cpu_scale) = if bench_mode {
+        ([(960u32, 600u32), (1024, 640), (896, 560)], 2u32)
+    } else {
+        ([(320u32, 200u32), (352, 220), (288, 180)], 1u32)
+    };
     let scenes_resize: Vec<(ResolvedScene, u32, u32)> = sizes
         .iter()
         .enumerate()
         .map(|(i, &(lw, lh))| {
             (
                 build_plugin_scene(lw as f32, lh as f32, i as f32 * 0.4, 0.0),
-                lw * 2,
-                lh * 2,
+                lw * cpu_scale,
+                lh * cpu_scale,
             )
         })
         .collect();
-    let mut ren = SoftwareRenderer::new(2048, 1280);
+    let mut ren = SoftwareRenderer::new(sizes[1].0 * cpu_scale, sizes[1].1 * cpu_scale);
     let mut pixmaps: Vec<Pixmap> = scenes_resize
         .iter()
         .map(|&(_, pw, ph)| Pixmap::new(pw, ph))
         .collect();
     // Warmup all 3 sizes
     for i in 0..3 {
-        ren.render_scene_scaled(&scenes_resize[i].0, 2.0, &mut pixmaps[i]);
+        ren.render_scene_scaled(&scenes_resize[i].0, cpu_scale as f32, &mut pixmaps[i]);
     }
-    let iters_resize = 18;
+    let iters_resize = if bench_mode { 18 } else { 1 };
     let (resize_allocs, resize_ms) = {
         let t0 = Instant::now();
         let (allocs, _) = measure_allocs(|| {
             for k in 0..iters_resize {
                 let idx = k % 3;
-                ren.render_scene_scaled(&scenes_resize[idx].0, 2.0, &mut pixmaps[idx]);
+                ren.render_scene_scaled(&scenes_resize[idx].0, cpu_scale as f32, &mut pixmaps[idx]);
             }
         });
         (
@@ -452,23 +458,26 @@ fn main() {
             t0.elapsed().as_secs_f64() * 1000.0 / iters_resize as f64,
         )
     };
+    let (min_w, min_h) = (sizes[0].0 * cpu_scale, sizes[0].1 * cpu_scale);
+    let (max_w, max_h) = (sizes[1].0 * cpu_scale, sizes[1].1 * cpu_scale);
     println!(
-        "CPU | 2x DPI resize (1920x1200..2048x1280) | {resize_ms:7.3} ms/frame | allocs={}/frame",
+        "CPU | {cpu_scale}x DPI resize ({min_w}x{min_h}..{max_w}x{max_h}) | {resize_ms:7.3} ms/frame | allocs={}/frame",
         resize_allocs / iters_resize
     );
 
-    // Fixed 1920x1200 full-frame repaint (background changes slightly each frame -> full repaint)
-    let full_a = build_plugin_scene(960.0, 600.0, 0.2, 0.0);
-    let full_b = build_plugin_scene(960.0, 600.0, 0.9, 0.005);
-    let mut pix_full = Pixmap::new(1920, 1200);
-    ren.render_scene_scaled(&full_a, 2.0, &mut pix_full);
-    let iters_full = 20;
+    // Fixed full-frame repaint (background changes slightly each frame -> full repaint)
+    let (fw, fh) = sizes[0];
+    let full_a = build_plugin_scene(fw as f32, fh as f32, 0.2, 0.0);
+    let full_b = build_plugin_scene(fw as f32, fh as f32, 0.9, 0.005);
+    let mut pix_full = Pixmap::new(fw * cpu_scale, fh * cpu_scale);
+    ren.render_scene_scaled(&full_a, cpu_scale as f32, &mut pix_full);
+    let iters_full = if bench_mode { 20 } else { 1 };
     let (full_allocs, full_ms) = {
         let t0 = Instant::now();
         let (allocs, _) = measure_allocs(|| {
             for k in 0..iters_full {
                 let sc = if k % 2 == 0 { &full_b } else { &full_a };
-                ren.render_scene_scaled(sc, 2.0, &mut pix_full);
+                ren.render_scene_scaled(sc, cpu_scale as f32, &mut pix_full);
             }
         });
         (
@@ -477,21 +486,21 @@ fn main() {
         )
     };
     println!(
-        "CPU | 2x DPI full-frame (1920x1200)        | {full_ms:7.3} ms/frame | allocs={}/frame",
+        "CPU | {cpu_scale}x DPI full-frame ({min_w}x{min_h})        | {full_ms:7.3} ms/frame | allocs={}/frame",
         full_allocs / iters_full
     );
 
-    // Fixed 1920x1200 partial repaint (same background, animated knobs + polyline + meters)
-    let part_a = build_plugin_scene(960.0, 600.0, 0.2, 0.0);
-    let part_b = build_plugin_scene(960.0, 600.0, 0.9, 0.0);
-    ren.render_scene_scaled(&part_a, 2.0, &mut pix_full);
-    let iters_part = 20;
+    // Fixed partial repaint (same background, animated knobs + polyline + meters)
+    let part_a = build_plugin_scene(fw as f32, fh as f32, 0.2, 0.0);
+    let part_b = build_plugin_scene(fw as f32, fh as f32, 0.9, 0.0);
+    ren.render_scene_scaled(&part_a, cpu_scale as f32, &mut pix_full);
+    let iters_part = if bench_mode { 20 } else { 1 };
     let (part_allocs, part_ms) = {
         let t0 = Instant::now();
         let (allocs, _) = measure_allocs(|| {
             for k in 0..iters_part {
                 let sc = if k % 2 == 0 { &part_b } else { &part_a };
-                ren.render_scene_scaled(sc, 2.0, &mut pix_full);
+                ren.render_scene_scaled(sc, cpu_scale as f32, &mut pix_full);
             }
         });
         (
@@ -500,21 +509,25 @@ fn main() {
         )
     };
     println!(
-        "CPU | 2x DPI partial (1920x1200)           | {part_ms:7.3} ms/frame | allocs={}/frame",
+        "CPU | {cpu_scale}x DPI partial ({min_w}x{min_h})           | {part_ms:7.3} ms/frame | allocs={}/frame",
         part_allocs / iters_part
     );
 
     // 4. Tile-size cache-footprint empirical comparison (32x32=16KiB vs 64x64=64KiB vs 128x128=256KiB)
     //    for tiled clear + SDF quad + sRGB present at 2x DPI (1920x1200).
-    let (tw, th) = (1920u32, 1200u32);
+    let (tw, th) = if bench_mode {
+        (1920u32, 1200u32)
+    } else {
+        (256u32, 128u32)
+    };
     let mut fb_tile = LinearFramebuffer::new(tw, th);
     let mut srgb_out = vec![0u8; (tw * th * 4) as usize];
+    let iters_t = if bench_mode { 12 } else { 1 };
     for &ts in &[32u32, 64, 128] {
         let cols = tw.div_ceil(ts);
         let rows = th.div_ceil(ts);
         let tile_kib = (ts * ts * 16) / 1024;
         let t0 = Instant::now();
-        let iters_t = 12;
         for _ in 0..iters_t {
             for ty in 0..rows {
                 let y = ty * ts;
@@ -538,7 +551,6 @@ fn main() {
         );
     }
     let t0 = Instant::now();
-    let iters_t = 12;
     for _ in 0..iters_t {
         fb_tile.clear_parallel(morf::theme::LinearRgba::new(0.04, 0.042, 0.048, 1.0));
         fb_tile.write_srgb_rgba8(true, &mut srgb_out);

@@ -93,6 +93,14 @@ mod linux_bench {
     const WARM: usize = 10;
     const N: usize = 60;
 
+    pub(super) fn bench_mode() -> bool {
+        std::env::args().skip(1).any(|a| a == "--bench") && !cfg!(debug_assertions)
+    }
+
+    fn sample_counts() -> (usize, usize) {
+        if bench_mode() { (WARM, N) } else { (1, 1) }
+    }
+
     /// What the harness changes between frames: one meter, or every card's meter and curve phase.
     #[derive(Default)]
     struct Knobs {
@@ -458,8 +466,9 @@ mod linux_bench {
         name: &str,
         mut step: impl FnMut(&mut MorfEditor<BenchScene>, usize),
     ) -> [f64; 5] {
+        let (warm, n) = sample_counts();
         let mut s = Samples::default();
-        for i in 0..WARM + N {
+        for i in 0..warm + n {
             let before = ed.last_gpu_receipt().map(|r| r.frame_index);
             let (a0, b0, c0) = (
                 ALLOCS.load(Relaxed),
@@ -476,7 +485,7 @@ mod linux_bench {
             let r = ed
                 .last_gpu_receipt()
                 .filter(|r| Some(r.frame_index) != before);
-            if i < WARM {
+            if i < warm {
                 continue;
             }
             s.wall.push(wall);
@@ -607,6 +616,9 @@ mod linux_bench {
             all[4]
         );
         let _ = resize;
+        if !bench_mode() {
+            return;
+        }
         stages(&mut ed, &knobs);
         let Some(font) = system_font() else {
             // silent-skip-ok: the text scenes need Liberation Sans; the 72-card rows above still ran.
@@ -663,15 +675,16 @@ mod linux_bench {
             );
             scenes.push(ed.driver().ui().scene().clone());
         }
+        let (warm, n) = sample_counts();
         let mut t: [Vec<f64>; 5] = Default::default();
-        for i in 0..WARM + N {
+        for i in 0..warm + n {
             knobs.set([0.2, 0.8][i % 2], 0.0);
             let (t0, b0) = (Instant::now(), BUILD_NS.load(Relaxed));
             ed.tick(1.0 / 60.0).expect("tick");
             let whole = t0.elapsed().as_secs_f64() * 1e3;
             let st = ed.driver().ui().stages();
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-            if i >= WARM {
+            if i >= warm {
                 for (v, x) in t.iter_mut().zip([
                     whole,
                     (BUILD_NS.load(Relaxed) - b0) as f64 * 1e-6,
@@ -707,7 +720,7 @@ mod linux_bench {
             (ms, (ALLOCS.load(Relaxed) - a) as f64)
         };
         let mut rows: [Vec<(f64, f64)>; 4] = Default::default();
-        for i in 0..WARM + N {
+        for i in 0..warm + n {
             let scene = &scenes[i % 2];
             let p = measure(&mut || renderer.prepare_scaled(scene, s, w, h));
             encoder.set_cull(None);
@@ -758,7 +771,7 @@ mod linux_bench {
                     encoder.records_sent();
                 }
             });
-            if i >= WARM {
+            if i >= warm {
                 for (r, v) in rows.iter_mut().zip([p, e, c, sub]) {
                     r.push(v);
                 }
@@ -854,13 +867,15 @@ mod linux_bench {
 
 #[cfg(target_os = "linux")]
 fn main() {
-    let filter = std::env::args().nth(1);
+    let filter = std::env::args().skip(1).find(|a| a != "--bench");
     match filter.as_deref() {
         Some("grid72") => linux_bench::grid72_frame_costs(),
         Some("zgui") => linux_bench::zgui_comparison_frame_costs(),
         _ => {
             linux_bench::grid72_frame_costs();
-            linux_bench::zgui_comparison_frame_costs();
+            if linux_bench::bench_mode() {
+                linux_bench::zgui_comparison_frame_costs();
+            }
         }
     }
 }
