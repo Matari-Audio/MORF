@@ -53,6 +53,71 @@ pub const DARWIN_RTLD_LOCAL: core::ffi::c_int = 0x4;
 /// Combined `dlopen` flags for macOS framework loads (`RTLD_NOW | RTLD_LOCAL`).
 pub const DARWIN_DLOPEN_FLAGS: core::ffi::c_int = DARWIN_RTLD_NOW | DARWIN_RTLD_LOCAL;
 
+/// Minimum macOS major version supported by the Metal GPU backend (Big Sur, macOS 11.0).
+///
+/// Older macOS versions (10.15 Catalina and earlier) fall back cleanly to the CPU renderer
+/// before any Metal device creation or probe call runs.
+pub const MIN_METAL_MACOS_MAJOR: u32 = 11;
+
+/// Returns whether a macOS major version meets the minimum floor for Metal GPU presentation.
+#[inline]
+#[must_use]
+pub const fn macos_supports_metal_gpu(major: u32) -> bool {
+    major >= MIN_METAL_MACOS_MAJOR
+}
+
+/// Parses a `kern.osproductversion` string (e.g. `"10.15.8"` -> `Some(10)`, `"11.0"` -> `Some(11)`)
+/// into a macOS major version.
+///
+/// Returns `None` for the macOS 11+ `SYSTEM_VERSION_COMPAT=1` compatibility shim (`"10.16"`),
+/// signaling the caller to resolve the true version from `kern.osrelease`.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+#[must_use]
+fn parse_macos_product_major(version: &str) -> Option<u32> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    if major == 10
+        && parts
+            .next()
+            .and_then(|minor| minor.parse::<u32>().ok())
+            .is_some_and(|minor| minor >= 16)
+    {
+        return None;
+    }
+    Some(major)
+}
+
+/// Maps a Darwin `kern.osrelease` string (e.g. `"19.6.0"` -> `Some(10)`, `"20.0.0"` -> `Some(11)`,
+/// `"22.6.0"` -> `Some(13)`) to the corresponding macOS major version floor.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+#[must_use]
+fn parse_darwin_release_macos_major(release: &str) -> Option<u32> {
+    let darwin_major = release.trim().split('.').next()?.parse::<u32>().ok()?;
+    if darwin_major < 20 {
+        Some(10)
+    } else {
+        Some(darwin_major - 9)
+    }
+}
+
+/// Formats the human-readable Metal adapter tier label.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+#[must_use]
+const fn metal_tier_label(unified: bool, low_power: bool, is_aarch64: bool) -> &'static str {
+    if unified && is_aarch64 {
+        "Metal (Apple Silicon Unified)"
+    } else if unified {
+        "Metal (Unified)"
+    } else if low_power {
+        "Metal (Integrated GPU)"
+    } else {
+        "Metal (Discrete GPU)"
+    }
+}
+
 /// Presentation mode for `CAMetalLayer`: asynchronous 3-frame pipelining at steady state, or
 /// synchronous `CoreAnimation` transaction presentation (`presentsWithTransaction = YES`) during live resize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -824,38 +889,6 @@ fn encode_atlas_blit(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn encode_atlas_replace(
-    dst: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>,
-    up: &AtlasUploadDesc<'_>,
-) {
-    use objc2_metal::{
-        MTLOrigin as MetalOrigin, MTLRegion as MetalRegion, MTLSize as MetalSize, MTLTexture,
-    };
-    let r = up.rect;
-    let region = MetalRegion {
-        origin: MetalOrigin {
-            x: r.x as usize,
-            y: r.y as usize,
-            z: 0,
-        },
-        size: MetalSize {
-            width: r.width as usize,
-            height: r.height as usize,
-            depth: 1,
-        },
-    };
-    // SAFETY: `up.bytes` has at least `r.height * up.bytes_per_row` readable bytes (validated by `up.validate`).
-    unsafe {
-        dst.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-            region,
-            0,
-            core::ptr::NonNull::from(up.bytes).cast(),
-            up.bytes_per_row as usize,
-        );
-    }
-}
-
 /// Shared cross-platform render-pass, scissor, and staging state machine used by both
 /// Pass/scissor/staging validation core for the unified macOS `MetalTypedExecutor`
 /// (and cross-OS parity tests).
@@ -1534,17 +1567,28 @@ pub(crate) mod device {
         }
     }
 
-    /// Whether the window system reports that no part of the view's window can be seen.
+    /// Whether the view is hidden, detached from any window, or belongs to an occluded window.
     fn window_is_covered(view: &AnyObject) -> bool {
         /// `NSWindowOcclusionStateVisible`.
         const VISIBLE: usize = 1 << 1;
+        // SAFETY: `view` is a live `NSView`; `respondsToSelector:` and `isHiddenOrHasHiddenAncestor`
+        // are standard AppKit methods returning `BOOL`.
+        let hidden = unsafe {
+            let responds: bool =
+                msg_send![view, respondsToSelector: sel!(isHiddenOrHasHiddenAncestor)];
+            responds && msg_send![view, isHiddenOrHasHiddenAncestor]
+        };
+        if hidden {
+            return true;
+        }
         // SAFETY: `view` is a live `NSView`; `window` returns an optional `NSWindow`.
         let win: Option<Retained<AnyObject>> = unsafe { msg_send![view, window] };
-        win.is_some_and(|win| {
-            // SAFETY: `win` is a live `NSWindow`; `occlusionState` returns an `NSUInteger` option set.
-            let state: usize = unsafe { msg_send![&*win, occlusionState] };
-            state & VISIBLE == 0
-        })
+        let Some(win) = win else {
+            return true;
+        };
+        // SAFETY: `win` is a live `NSWindow`; `occlusionState` returns an `NSUInteger` option set.
+        let state: usize = unsafe { msg_send![&*win, occlusionState] };
+        state & VISIBLE == 0
     }
 
     fn sync_layer_scale(view: &AnyObject, layer: &CALayer) {
@@ -2048,8 +2092,15 @@ pub(crate) mod device {
                     up.rect,
                 );
             }
-            encode_atlas_replace(tex, &up);
-            Ok(())
+            let required = row_bytes.saturating_mul(up.rect.height as usize);
+            let capacity = if self.state.staging_ptr.is_null() {
+                0
+            } else {
+                self.ctx
+                    .atlas_staging_end
+                    .saturating_sub(self.ctx.atlas_staging_offset)
+            };
+            Err(FfiError::AtlasStagingFull { required, capacity })
         }
 
         fn draw_instanced(&mut self, draw: DrawCall) -> Result<(), FfiError> {
@@ -2421,7 +2472,59 @@ pub(crate) mod device {
         )
     }
 
+    fn read_sysctl_str(name: &core::ffi::CStr) -> Option<String> {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const core::ffi::c_char,
+                oldp: *mut core::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *const core::ffi::c_void,
+                newlen: usize,
+            ) -> core::ffi::c_int;
+        }
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        // SAFETY: `name` is a NUL-terminated C string, `buf` is a writable 64-byte buffer,
+        // `newp` is null with `newlen == 0` (read-only query), and `sysctlbyname` is a
+        // standard `libSystem` C function on macOS.
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                core::ptr::null(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 {
+            return None;
+        }
+        let slice = &buf[..len.min(buf.len())];
+        let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        core::str::from_utf8(&slice[..nul_pos])
+            .ok()
+            .map(str::to_owned)
+    }
+
+    fn macos_major_version() -> Option<u32> {
+        if let Some(prod) = read_sysctl_str(c"kern.osproductversion")
+            && let Some(major) = parse_macos_product_major(&prod)
+        {
+            return Some(major);
+        }
+        read_sysctl_str(c"kern.osrelease")
+            .as_deref()
+            .and_then(parse_darwin_release_macos_major)
+    }
+
+    fn macos_gpu_supported() -> bool {
+        macos_major_version().is_some_and(macos_supports_metal_gpu)
+    }
+
     pub(super) fn probe_metal_driver_fingerprint() -> AdapterProbeInfo {
+        if !macos_gpu_supported() {
+            return AdapterProbeInfo::no_hardware("metal");
+        }
         autoreleasepool(|_| {
             let Some(device) = MTLCreateSystemDefaultDevice() else {
                 return AdapterProbeInfo::no_hardware("metal");
@@ -2443,6 +2546,9 @@ pub(crate) mod device {
 
     impl SharedMetalContext {
         fn create() -> Result<Self, FfiError> {
+            if !macos_gpu_supported() {
+                return Err(FfiError::NoHardwareAdapter(FallbackReason::NoAdaptersFound));
+            }
             autoreleasepool(|_| {
                 let device = MTLCreateSystemDefaultDevice()
                     .ok_or(FfiError::NoHardwareAdapter(FallbackReason::NoAdaptersFound))?;
@@ -2554,6 +2660,9 @@ pub(crate) mod device {
 
     impl MetalDevice {
         pub fn new(filter: &AdapterFilter) -> Result<Self, FfiError> {
+            if !macos_gpu_supported() {
+                return Err(FfiError::NoHardwareAdapter(FallbackReason::NoAdaptersFound));
+            }
             autoreleasepool(|_| Self::init_inner(filter))
         }
 
@@ -2579,13 +2688,11 @@ pub(crate) mod device {
             let cache_path = pipeline_cache_path(shared.registry_id, builtin_shader_fingerprint());
             let (binary_archive, pipeline_cache_loaded_bytes) =
                 open_binary_archive(device, cache_path.as_deref());
-            let tier_label = if shared.unified {
-                "Metal (Apple Silicon Unified)"
-            } else if shared.low_power {
-                "Metal (Integrated GPU)"
-            } else {
-                "Metal (Discrete GPU)"
-            };
+            let tier_label = metal_tier_label(
+                shared.unified,
+                shared.low_power,
+                cfg!(target_arch = "aarch64"),
+            );
             let compute = compute::MetalComputeState::new(device);
             #[cfg(feature = "scene3d")]
             let scene3d = scene3d::MetalScene3dState::new(device)?;
@@ -5198,5 +5305,54 @@ mod tests {
         assert!(stroke_grad.is_stroke());
         assert_eq!(stroke_grad.fragment_texture_slots(), &[1, 2]);
         assert!(stroke_grad.uses_fragment_sampler());
+    }
+
+    #[test]
+    fn macos_metal_gpu_floor_and_version_parsers() {
+        assert_eq!(MIN_METAL_MACOS_MAJOR, 11);
+        assert!(!macos_supports_metal_gpu(0));
+        assert!(!macos_supports_metal_gpu(10));
+        assert!(macos_supports_metal_gpu(11));
+        assert!(macos_supports_metal_gpu(12));
+        assert!(macos_supports_metal_gpu(13));
+        assert!(macos_supports_metal_gpu(15));
+        assert!(macos_supports_metal_gpu(26));
+
+        assert_eq!(parse_macos_product_major("10.15.8"), Some(10));
+        assert_eq!(parse_macos_product_major("10.16"), None);
+        assert_eq!(parse_macos_product_major("11.0"), Some(11));
+        assert_eq!(parse_macos_product_major("13.6.1"), Some(13));
+        assert_eq!(parse_macos_product_major("15.2"), Some(15));
+        assert_eq!(parse_macos_product_major(""), None);
+        assert_eq!(parse_macos_product_major("invalid"), None);
+
+        assert_eq!(parse_darwin_release_macos_major("19.6.0"), Some(10));
+        assert_eq!(parse_darwin_release_macos_major("20.0.0"), Some(11));
+        assert_eq!(parse_darwin_release_macos_major("21.6.0"), Some(12));
+        assert_eq!(parse_darwin_release_macos_major("22.6.0"), Some(13));
+        assert_eq!(parse_darwin_release_macos_major("24.2.0"), Some(15));
+        assert_eq!(parse_darwin_release_macos_major(""), None);
+    }
+
+    #[test]
+    fn metal_tier_label_distinguishes_apple_silicon_from_intel_unified() {
+        assert_eq!(
+            metal_tier_label(true, false, true),
+            "Metal (Apple Silicon Unified)"
+        );
+        assert_eq!(
+            metal_tier_label(true, true, true),
+            "Metal (Apple Silicon Unified)"
+        );
+        assert_eq!(metal_tier_label(true, true, false), "Metal (Unified)");
+        assert_eq!(metal_tier_label(true, false, false), "Metal (Unified)");
+        assert_eq!(
+            metal_tier_label(false, true, false),
+            "Metal (Integrated GPU)"
+        );
+        assert_eq!(
+            metal_tier_label(false, false, false),
+            "Metal (Discrete GPU)"
+        );
     }
 }

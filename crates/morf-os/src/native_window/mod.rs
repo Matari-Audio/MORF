@@ -834,28 +834,112 @@ pub(super) fn win32_apply_char(
     *events = q.events;
 }
 
-/// RAII guard for an OS-level named mutex (Windows `CreateMutexW`, no-op on other platforms).
+/// Builds a sanitized per-user lock file path under [`std::env::temp_dir`].
+#[cfg(unix)]
+fn unix_mutex_lock_path(name: &str) -> std::path::PathBuf {
+    // SAFETY: `geteuid` is an infallible POSIX syscall returning the caller's effective UID.
+    let uid = unsafe {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        geteuid()
+    };
+    let mut sanitized = String::with_capacity(name.len().min(96));
+    for ch in name.chars().take(96) {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    if sanitized.is_empty() {
+        sanitized.push_str("default");
+    }
+    // Append a 64-bit FNV-1a hash of the full raw name so distinct names that collide after
+    // sanitization or truncation still map to distinct lock files.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    std::env::temp_dir().join(format!("morf-mutex-{uid}-{sanitized}-{hash:016x}.lock"))
+}
+
+/// Exclusive `flock`-backed cross-process and cross-DLL mutex handle on Unix (macOS and Linux).
 ///
-/// Serializes cross-DLL critical sections (such as GPU crash-sentinel probing across multiple
-/// plugin binaries loaded inside the same DAW host process).
+/// The lock file is intentionally never unlinked on drop so concurrent openers always synchronize
+/// on the same inode. Dropping `_file` closes the file descriptor and releases the kernel lock;
+/// process termination (including `SIGKILL`) releases it automatically as well.
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnixNamedMutex {
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl UnixNamedMutex {
+    fn acquire(name: &str, timeout_ms: u32) -> Option<Self> {
+        use std::fs::{OpenOptions, TryLockError};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        let path = unix_mutex_lock_path(name);
+        // `std::fs::OpenOptions` sets `O_CLOEXEC` on Unix; combine with `O_CREAT | O_RDWR` and `0o600`.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .ok()?;
+
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let poll_step = Duration::from_millis(5);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(Self { _file: file }),
+                Err(TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(poll_step.min(deadline - now));
+                }
+                Err(TryLockError::Error(_)) => return None,
+            }
+        }
+    }
+}
+
+/// RAII guard for an OS-level named mutex (Windows `CreateMutexW`, Unix `flock` lock file).
+///
+/// Serializes cross-DLL and cross-process critical sections (such as GPU crash-sentinel probing
+/// across multiple plugin binaries loaded inside the same DAW host process).
 ///
 /// Intentionally `!Send` and `!Sync`: on Windows, `ReleaseMutex` MUST run on the acquiring thread.
 #[derive(Debug)]
 pub struct NamedMutexGuard {
     #[cfg(target_os = "windows")]
     _inner: win32::Win32NamedMutex,
+    #[cfg(unix)]
+    _inner: Option<UnixNamedMutex>,
     _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 /// Acquires an OS-level named mutex with a bounded wait timeout in milliseconds.
 ///
-/// On non-Windows platforms this returns an immediate no-op guard.
+/// Uses `CreateMutexW` on Windows and an exclusive `flock(LOCK_EX | LOCK_NB)` lock file under
+/// [`std::env::temp_dir`] on Unix (macOS and Linux). On other platforms this returns an immediate
+/// no-op guard.
 #[must_use]
-#[allow(unused_variables)]
+#[cfg_attr(not(any(target_os = "windows", unix)), allow(unused_variables))]
 pub fn acquire_named_mutex(name: &str, timeout_ms: u32) -> NamedMutexGuard {
     NamedMutexGuard {
         #[cfg(target_os = "windows")]
         _inner: win32::Win32NamedMutex::acquire(name, timeout_ms),
+        #[cfg(unix)]
+        _inner: UnixNamedMutex::acquire(name, timeout_ms),
         _not_send: std::marker::PhantomData,
     }
 }
@@ -4158,5 +4242,145 @@ mod tests {
             (105.0, 151.0),
             (250.0, 370.0)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_named_mutex_serializes_across_processes_and_releases_on_exit_or_sigkill() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const CHILD_ENV: &str = "MORF_OS_FLOCK_TEST_CHILD_LOCK";
+        const READY_MARKER: &str = "MORF_OS_FLOCK_HELD";
+
+        if let Ok(lock_name) = std::env::var(CHILD_ENV) {
+            let guard = acquire_named_mutex(&lock_name, 5_000);
+            assert!(
+                guard._inner.is_some(),
+                "child holder failed to acquire Unix named mutex {lock_name}"
+            );
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{READY_MARKER}").expect("write ready marker");
+            stdout.flush().expect("flush ready marker");
+            drop(stdout);
+            let mut buf = [0u8; 1];
+            let _ = std::io::stdin().read(&mut buf);
+        } else {
+            let lock_name = format!("test-probe-lock-{}", std::process::id());
+            let exe = std::env::current_exe().expect("current test binary");
+            let spawn_holder = || {
+                let mut child = Command::new(&exe)
+                    .arg("--exact")
+                    .arg("native_window::tests::unix_named_mutex_serializes_across_processes_and_releases_on_exit_or_sigkill")
+                    .arg("--nocapture")
+                    .env(CHILD_ENV, &lock_name)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn child holder");
+                let stdout = child.stdout.take().expect("child stdout");
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).expect("read child stdout");
+                    assert!(n > 0, "child exited before signaling lock acquisition");
+                    if line.trim() == READY_MARKER {
+                        break;
+                    }
+                }
+                (child, reader)
+            };
+
+            // Phase 1: child holds lock -> parent times out cleanly with `None`, then acquires after clean exit.
+            let (mut child, _stdout_keepalive) = spawn_holder();
+            let started = Instant::now();
+            let contended = acquire_named_mutex(&lock_name, 150);
+            let waited = started.elapsed();
+            assert!(
+                contended._inner.is_none(),
+                "expected contended acquire_named_mutex to time out with None while child holds lock"
+            );
+            assert!(
+                waited >= Duration::from_millis(120),
+                "expected contended acquire_named_mutex to wait out timeout while child holds lock, returned in {waited:?}"
+            );
+            drop(child.stdin.take());
+            let status = child.wait().expect("wait for clean child exit");
+            assert!(status.success(), "child holder exited with {status}");
+            drop(_stdout_keepalive);
+
+            let acquired = acquire_named_mutex(&lock_name, 1_000);
+            assert!(
+                acquired._inner.is_some(),
+                "parent failed to acquire Unix named mutex after child exited cleanly"
+            );
+            drop(acquired);
+
+            // Phase 2: child holds lock and is terminated via SIGKILL -> kernel releases flock immediately.
+            let (mut doomed, _doomed_stdout) = spawn_holder();
+            let contended_before_kill = acquire_named_mutex(&lock_name, 100);
+            assert!(
+                contended_before_kill._inner.is_none(),
+                "expected timeout while second child holds lock"
+            );
+            doomed.kill().expect("SIGKILL child holder");
+            let _ = doomed.wait().expect("reap SIGKILLed child holder");
+            drop(_doomed_stdout);
+
+            let acquired_after_kill = acquire_named_mutex(&lock_name, 1_000);
+            assert!(
+                acquired_after_kill._inner.is_some(),
+                "parent failed to acquire Unix named mutex immediately after child SIGKILL"
+            );
+            drop(acquired_after_kill);
+
+            // Phase 3: same-process cross-thread mutual exclusion (distinct open file descriptions).
+            let held_in_parent = acquire_named_mutex(&lock_name, 1_000);
+            assert!(held_in_parent._inner.is_some());
+            let lock_name_thread = lock_name.clone();
+            let sibling_timed_out = std::thread::spawn(move || {
+                let g = acquire_named_mutex(&lock_name_thread, 80);
+                g._inner.is_none()
+            })
+            .join()
+            .expect("join sibling thread");
+            assert!(
+                sibling_timed_out,
+                "flock must serialize distinct open file descriptions within the same host process"
+            );
+            drop(held_in_parent);
+
+            let _ = std::fs::remove_file(unix_mutex_lock_path(&lock_name));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_mutex_lock_path_sanitizes_and_disambiguates_names() {
+        let temp_dir = std::env::temp_dir();
+        let p_win = unix_mutex_lock_path("Local\\MatariMorfGpuProbeMutex");
+        let p_slash = unix_mutex_lock_path("Local/MatariMorfGpuProbeMutex");
+        let p_traversal = unix_mutex_lock_path("../../etc/passwd");
+        let p_empty = unix_mutex_lock_path("");
+
+        for p in [&p_win, &p_slash, &p_traversal, &p_empty] {
+            assert_eq!(p.parent(), Some(temp_dir.as_path()));
+            let name = p
+                .file_name()
+                .expect("lock filename")
+                .to_str()
+                .expect("utf-8 lock filename");
+            assert!(name.starts_with("morf-mutex-"));
+            assert!(name.ends_with(".lock"));
+            assert!(!name.contains(".."));
+            assert!(!name.contains('/'));
+            assert!(!name.contains('\\'));
+        }
+        assert_ne!(
+            p_win, p_slash,
+            "distinct raw names that sanitize identically must still hash to distinct lock paths"
+        );
     }
 }
