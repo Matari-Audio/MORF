@@ -8,8 +8,9 @@ mod keyframe_filmstrip;
 mod plot_frame;
 mod response_plot;
 pub mod s2_icons;
-pub mod scope_pipeline;
+pub mod scope;
 pub mod signal_plot;
+mod spectrum;
 pub mod studio_fonts;
 pub use bipolar_meter::BipolarMeter;
 pub use keyframe_filmstrip::{
@@ -21,11 +22,8 @@ pub use plot_frame::{
 };
 pub use response_plot::{ResponsePlotCanvas, marked_ranges, response_plot_canvas};
 pub use s2_icons::{S2_ICONS_TTF, S2Icon, s2_icon_font};
-pub use scope_pipeline::{
-    ScopeConfig, ScopeFace, ScopeFrame, ScopeGate, ScopePipeline, ScopeReducer, ScopeStyle,
-    ScopeTap, ScopeTrigger, SnapshotMeta, TriggerContext, TriggerMatch, scope_phase_lens,
-    scope_view,
-};
+pub use scope::{GAP, Span, reduce};
+pub use spectrum::SpectrumView;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -50,14 +48,19 @@ pub fn db(linear: f32) -> f32 {
     20.0 * linear.max(1e-6).log10()
 }
 
-/// Peak-meter ballistics in dB: the bar jumps up and falls at 24 dB/s; the hold line sits for
-/// 1.5 s, then falls at 20 dB/s. Both rest at `floor`.
+/// Peak-meter ballistics in dB: the bar jumps up and falls evenly; the hold line sits for a while,
+/// then falls too. Both rest at `floor`.
 #[derive(Debug, Clone, Copy)]
 pub struct Ballistics {
     pub floor: f32,
     pub shown: f32,
     pub hold: f32,
     pub held: Instant,
+    /// Seconds in which the bar falls by 20 dB.
+    pub fall: f32,
+    /// Seconds that the hold line sits, and in which it then falls by 20 dB.
+    pub sit: f32,
+    pub drop: f32,
 }
 
 impl Ballistics {
@@ -68,7 +71,23 @@ impl Ballistics {
             shown: floor,
             hold: floor,
             held: Instant::now(),
+            fall: 20.0 / 24.0,
+            sit: 1.5,
+            drop: 1.0,
         }
+    }
+    /// How many seconds the bar takes to fall by 20 dB. It is 0.83 at first.
+    #[must_use]
+    pub const fn fall(mut self, seconds: f32) -> Self {
+        self.fall = seconds;
+        self
+    }
+    /// How many seconds the hold line sits, and takes to fall by 20 dB. They are 1.5 and 1 at
+    /// first.
+    #[must_use]
+    pub const fn hold(mut self, sit: f32, fall: f32) -> Self {
+        (self.sit, self.drop) = (sit, fall);
+        self
     }
     /// Whether the next frame still moves: anything above the floor falls.
     #[must_use]
@@ -83,11 +102,11 @@ impl Ballistics {
     /// Takes a linear `peak` seen over the last `dt` seconds.
     pub fn feed(&mut self, peak: f32, now: Instant, dt: f32) {
         let db = db(peak);
-        self.shown = db.max(self.shown - 24.0 * dt).max(self.floor);
+        self.shown = db.max(self.shown - 20.0 * dt / self.fall).max(self.floor);
         if db >= self.hold {
             (self.hold, self.held) = (db, now);
-        } else if now.duration_since(self.held).as_secs_f32() > 1.5 {
-            self.hold = (self.hold - 20.0 * dt).max(self.floor);
+        } else if now.duration_since(self.held).as_secs_f32() > self.sit {
+            self.hold = (self.hold - 20.0 * dt / self.drop).max(self.floor);
         }
     }
 }
@@ -434,14 +453,10 @@ pub fn db_scale(t: &Tokens, marks: &[i32], floor: f32) -> El {
     col(rows).align(Align::Stretch)
 }
 
-/// One column of a [`waveform`]: the amplitudes it covers, each in `-1..=1`, as
-/// `[min, max, rms_min, rms_max]`.
-pub type Span = [f32; 4];
-
 /// A waveform that fills its parent: one column per span, the spans split evenly across the
 /// width, +1 at the top and -1 at the bottom. The peak range is drawn in the `peak` tone and the
-/// RMS range over it in the `rms` tone. The caller picks the spans from its own mips (about one
-/// per device pixel column), so the component does no reduction.
+/// RMS range over it in the `rms` tone, and a [`GAP`] stays open. The caller brings the spans, from
+/// [`reduce`] or its own mips, about one per device pixel column.
 #[derive(Debug, Clone)]
 pub struct Waveform<'t> {
     t: &'t Tokens,
@@ -519,7 +534,13 @@ impl IntoEl for Waveform<'_> {
             let y = |a: f32| r.y + (1.0 - a.clamp(-1.0, 1.0)) * r.h / 2.0;
             let spans = spans
                 .iter()
-                .map(|&[lo, hi, rlo, rhi]| [y(hi), y(lo), y(rhi), y(rlo)])
+                .map(|&[lo, hi, rlo, rhi]| {
+                    if lo.is_nan() {
+                        [mid; 4]
+                    } else {
+                        [y(hi), y(lo), y(rhi), y(rlo)]
+                    }
+                })
                 .collect();
             vec![
                 Draw::stroke(

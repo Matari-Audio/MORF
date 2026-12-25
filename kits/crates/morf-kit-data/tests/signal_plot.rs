@@ -9,9 +9,10 @@ use morf::raw::{Draw, PaintCmd};
 use morf::{DrawText, DrawTextAlign};
 use morf_kit::Tokens;
 use morf_kit::testing::{Bench, centre, pixel};
+use morf_kit_data::scope::column;
 use morf_kit_data::signal_plot::{
     DEFAULT_PLAYHEAD_TRAIL_ALPHA, DEFAULT_WAVE_OPACITY, KeyframePin, Plot, PlotFrame, PlotMarks,
-    PlotSignal, PlotView, RULER, SignalPlotStyle, bounds, keyframe_hit_x, keyframe_segment_at,
+    PlotSignal, PlotView, RULER, SignalPlotStyle, keyframe_hit_x, keyframe_segment_at,
     round_box_at, signal_plot, wave_stops_25,
 };
 use morf_kit_data::{
@@ -22,20 +23,20 @@ use morf_kit_data::{
 #[test]
 fn waveform_column_at_edit_end_keeps_the_interpolated_value_with_a_tail() {
     let samples = [0.0, 0.2, -0.7, 0.4, 0.0];
-    assert_eq!(bounds(&samples, 2.0, 2.0), (-0.7, -0.7));
-    assert_eq!(bounds(&samples, 1.0, 3.0), (-0.7, 0.4));
+    assert_eq!(column(&samples, 2.0, 2.0)[..2], [-0.7, -0.7]);
+    assert_eq!(column(&samples, 1.0, 3.0)[..2], [-0.7, 0.4]);
 }
 
 #[test]
 fn catmull_rom_deep_zoom_reconstructs_smooth_crest_and_clamps_boundaries() {
     let samples = [0.0, 1.0, 0.0, -1.0, 0.0];
-    let (lo, hi) = bounds(&samples, 1.5, 1.5);
+    let [lo, hi, ..] = column(&samples, 1.5, 1.5);
     assert!((lo - 0.625).abs() < 1e-5);
     assert!((hi - 0.625).abs() < 1e-5);
-    let (head_lo, head_hi) = bounds(&samples, 0.0, 0.5);
+    let [head_lo, head_hi, ..] = column(&samples, 0.0, 0.5);
     assert!((head_lo - 0.0).abs() < 1e-5);
     assert!(head_hi > 0.5);
-    let (tail_lo, tail_hi) = bounds(&samples, 4.0, 4.5);
+    let [tail_lo, tail_hi, ..] = column(&samples, 4.0, 4.5);
     assert_eq!((tail_lo, tail_hi), (0.0, 0.0));
 }
 

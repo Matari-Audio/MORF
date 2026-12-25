@@ -4,6 +4,8 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 
 ## Unreleased
 
+- feat(kits): `AxisScale`, `SpectrumView`, one waveform reducer and scope trigger, and fall and hold times in seconds for `Ballistics`.
+- breaking(kits): `ScopePipeline`, `waveform_buckets` and the axis type of `morf-kit-curve` are gone; use `Trigger`, `reduce` and `morf_kit::AxisScale`.
 - `WakeSlot::wake` and, on macOS, `WakeHandle::wake` take no blocking lock, so the audio thread can call them.
 - feat: **Updates in every plugin editor (`moose_morf::update_prompt`)** — A signed release installs itself in the background; the card then says to restart the DAW. Where that needs permission or can't work, it offers Update or Download, with Later and Skip this version. The bridge draws it over the bottom-right corner from the plugin's own theme roles. Plugins need no code; without a configured `moose_core::updates` feed, or with nothing to announce, it adds no element and no frame.
 - refactor!: **One window size rule** — a resize reflows the layout. `ResizePolicy`, `View::{zoom, resize_policy, base_size}` and the weighted and proportional zoom are gone. `HostBounds` holds `default`, `min`, `max` and `aspect_ratio`; `with_fit_scale(max)` opts into whole-editor scaling in 5 % steps for fixed designs.

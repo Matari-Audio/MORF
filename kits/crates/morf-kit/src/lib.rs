@@ -5,6 +5,7 @@
 //! and keys into whole gestures; [`prim`] holds the building blocks the kit crates and design crates
 //! compose. Only kit crates use [`paint`].
 
+mod axis;
 pub mod behavior;
 #[cfg(feature = "moose")]
 mod bind;
@@ -24,6 +25,7 @@ pub mod tokens;
 pub mod value;
 mod value_core;
 
+pub use axis::AxisScale;
 #[cfg(feature = "moose")]
 pub use bind::{Bind, Bound};
 pub use card::{CardBuilder, CardResponse, Inverted, card, power_button};

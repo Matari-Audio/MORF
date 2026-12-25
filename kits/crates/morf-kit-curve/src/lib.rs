@@ -13,10 +13,10 @@ mod tools;
 mod view;
 
 pub use model::{
-    AxisScale, CLIPBOARD_HEADER, CurveConstraints, CurveEdit, CurveModel, CurveParseError,
-    CurveShape, DEFAULT_SEGMENT_STEPS, Knot, MAX_SEGMENT_STEPS, MAX_SKEW, MIN_SEGMENT_STEPS,
-    SegmentMode, bend_at, bend_to_tension, douglas_peucker, half_cosine, shape, shape2,
-    tension_to_bend, unshape, wrap_phase,
+    CLIPBOARD_HEADER, CurveConstraints, CurveEdit, CurveModel, CurveParseError, CurveShape,
+    DEFAULT_SEGMENT_STEPS, Knot, MAX_SEGMENT_STEPS, MAX_SKEW, MIN_SEGMENT_STEPS, SegmentMode,
+    bend_at, bend_to_tension, douglas_peucker, half_cosine, shape, shape2, tension_to_bend,
+    unshape, wrap_phase,
 };
 pub use state::{CurveAction, CurveState, GestureInput, Hit, PlotView};
 pub use tools::{

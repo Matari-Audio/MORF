@@ -204,10 +204,9 @@ fn build_sliders_card(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
     let mut s_fader = Ranged::new(id("s_fader"), &mut st.fader_v, 0.0..=100.0).name("OUT");
 
     let ball = Ballistics {
-        floor: -60.0,
         shown: -11.0,
         hold: -4.5,
-        held: std::time::Instant::now(),
+        ..Ballistics::new(-60.0)
     };
     let under_meter = meter(t, ball).el();
     let fader_style = FaderStyle {
@@ -683,18 +682,15 @@ fn data_strip(t: &Tokens, heat: &Heat, spans: &Arc<[Span]>, pts: &Arc<[(f32, f32
     .grow(1.1)
     .basis(0.0);
 
-    let now = std::time::Instant::now();
     let l = Ballistics {
-        floor: -60.0,
         shown: -8.5,
         hold: -2.8,
-        held: now,
+        ..Ballistics::new(-60.0)
     };
     let r = Ballistics {
-        floor: -60.0,
         shown: -11.2,
         hold: -4.2,
-        held: now,
+        ..Ballistics::new(-60.0)
     };
     let eq_bars = [
         (0.84, t.tone(Tone::Accent)),
