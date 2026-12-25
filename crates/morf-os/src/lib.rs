@@ -5,6 +5,7 @@
 
 mod access;
 pub mod dnd;
+pub mod external;
 pub mod floating;
 pub mod keys;
 #[allow(unsafe_code)]
