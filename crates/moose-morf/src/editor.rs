@@ -1151,6 +1151,67 @@ const GPU_PROBE_OS_MUTEX_TIMEOUT_MS: u32 = 10_000;
 /// before permanently staying on CPU presentation.
 const MAX_GPU_REATTACH_ATTEMPTS: u8 = 3;
 
+/// Returns `true` when an initial swapchain attachment failure on a ready surface is a transient
+/// Vulkan initialization/surface error (`VK_ERROR_INITIALIZATION_FAILED` or
+/// `VK_ERROR_SURFACE_LOST_KHR`) that should arm bounded re-attach retries on subsequent passes.
+fn is_transient_initial_surface_attach_error(err: &FfiError) -> bool {
+    matches!(
+        err,
+        FfiError::Vulkan {
+            result: -3 | -1_000_000_000,
+            ..
+        }
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_surface_attach_failed_detail_linux(
+    backend: GpuActiveBackend,
+    err: &FfiError,
+    phys_width: u32,
+    phys_height: u32,
+    attempt: Option<u8>,
+    wayland_display: bool,
+) -> String {
+    let wd = u8::from(wayland_display);
+    match attempt {
+        Some(n) => format!(
+            "{backend:?}: {err} (attempt {n}/{MAX_GPU_REATTACH_ATTEMPTS}, wayland_display={wd}, size={phys_width}x{phys_height})"
+        ),
+        None => {
+            format!("{backend:?}: {err} (wayland_display={wd}, size={phys_width}x{phys_height})")
+        }
+    }
+}
+
+fn format_surface_attach_failed_detail(
+    backend: GpuActiveBackend,
+    err: &FfiError,
+    phys_width: u32,
+    phys_height: u32,
+    attempt: Option<u8>,
+) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        format_surface_attach_failed_detail_linux(
+            backend,
+            err,
+            phys_width,
+            phys_height,
+            attempt,
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (phys_width, phys_height);
+        match attempt {
+            Some(n) => format!("{backend:?}: {err} (attempt {n}/{MAX_GPU_REATTACH_ATTEMPTS})"),
+            None => format!("{backend:?}: {err}"),
+        }
+    }
+}
+
 const FORCE_CPU_FILTER: AdapterFilter = AdapterFilter {
     prefer_discrete: false,
     min_vram_bytes: u64::MAX,
@@ -1815,11 +1876,11 @@ impl<V: View> MorfEditor<V> {
             && !surface_ready;
         let display_hz = window.refresh_hz().round().clamp(0.0, f64::from(u32::MAX)) as u32;
         let display_scale_pct = (scale * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
-        let gpu_surface_attached = if gpu_force_cpu
+        let (gpu_surface_attached, initial_attach_retry) = if gpu_force_cpu
             || gpu.capabilities().backend == GpuActiveBackend::ParallelCpu
             || deferred_gpu_attach
         {
-            false
+            (false, false)
         } else {
             match window.raw_surface_handle() {
                 Some(raw) => {
@@ -1847,11 +1908,17 @@ impl<V: View> MorfEditor<V> {
                                     gpu.capabilities().backend
                                 ),
                             );
-                            true
+                            (true, false)
                         }
                         Err(e) => {
                             fallbacks.surface_attach_failed += 1;
-                            let detail = format!("{:?}: {e}", gpu.capabilities().backend);
+                            let detail = format_surface_attach_failed_detail(
+                                gpu.capabilities().backend,
+                                &e,
+                                phys_width,
+                                phys_height,
+                                None,
+                            );
                             diagnostics::log_event("error", "gpu.surface_attach_failed", &detail);
                             moose_core::diagnostics::record_gpu_failure(
                                 "gpu.surface_attach_failed",
@@ -1861,11 +1928,11 @@ impl<V: View> MorfEditor<V> {
                             if morf_hal_native::gpu_required() {
                                 return Err(WindowError::PresentFailed);
                             }
-                            false
+                            (false, is_transient_initial_surface_attach_error(&e))
                         }
                     }
                 }
-                None => false,
+                None => (false, false),
             }
         };
         if has_native_surface
@@ -1957,7 +2024,7 @@ impl<V: View> MorfEditor<V> {
             last_gpu_receipt: None,
             fallbacks,
             gpu_surface_attached,
-            gpu_surface_needs_reattach: deferred_gpu_attach,
+            gpu_surface_needs_reattach: deferred_gpu_attach || initial_attach_retry,
             deferred_present_until_ready: !surface_ready,
             unseen_retry: None,
             busy_retry: false,
@@ -2995,10 +3062,12 @@ impl<V: View> MorfEditor<V> {
                     self.gpu_surface_needs_reattach = false;
                 }
                 self.fallbacks.surface_attach_failed += 1;
-                let detail = format!(
-                    "{:?}: {e} (attempt {}/{MAX_GPU_REATTACH_ATTEMPTS})",
+                let detail = format_surface_attach_failed_detail(
                     self.gpu.capabilities().backend,
-                    self.gpu_reattach_attempts
+                    &e,
+                    self.phys_width,
+                    self.phys_height,
+                    Some(self.gpu_reattach_attempts),
                 );
                 diagnostics::log_event("error", "gpu.surface_attach_failed", &detail);
                 self.record_gpu_failure("gpu.surface_attach_failed", &detail);
@@ -5756,6 +5825,61 @@ mod tests {
         ed.try_reattach_gpu_surface();
         assert!(!ed.gpu_surface_needs_reattach);
         ed.close();
+    }
+
+    #[test]
+    fn transient_initial_surface_attach_errors_arm_retry_and_linux_detail_logs_display_and_size() {
+        let init_failed = FfiError::Vulkan {
+            call: "vkCreateSwapchainKHR",
+            result: -3,
+        };
+        let surface_lost = FfiError::Vulkan {
+            call: "vkCreateSwapchainKHR",
+            result: -1_000_000_000,
+        };
+        let device_lost = FfiError::Vulkan {
+            call: "vkCreateSwapchainKHR",
+            result: -4,
+        };
+        assert!(is_transient_initial_surface_attach_error(&init_failed));
+        assert!(is_transient_initial_surface_attach_error(&surface_lost));
+        assert!(!is_transient_initial_surface_attach_error(&device_lost));
+        assert!(!is_transient_initial_surface_attach_error(
+            &FfiError::Backend("no native presentation backend")
+        ));
+
+        let xwayland = format_surface_attach_failed_detail_linux(
+            GpuActiveBackend::Vulkan,
+            &init_failed,
+            960,
+            640,
+            None,
+            true,
+        );
+        assert!(xwayland.contains("wayland_display=1"), "{xwayland}");
+        assert!(xwayland.contains("size=960x640"), "{xwayland}");
+        assert!(xwayland.contains("vkCreateSwapchainKHR"), "{xwayland}");
+
+        let native_xorg_retry = format_surface_attach_failed_detail_linux(
+            GpuActiveBackend::Vulkan,
+            &surface_lost,
+            1280,
+            720,
+            Some(2),
+            false,
+        );
+        assert!(
+            native_xorg_retry.contains("wayland_display=0"),
+            "{native_xorg_retry}"
+        );
+        assert!(
+            native_xorg_retry.contains("size=1280x720"),
+            "{native_xorg_retry}"
+        );
+        assert!(
+            native_xorg_retry.contains("attempt 2/3"),
+            "{native_xorg_retry}"
+        );
     }
 
     #[test]

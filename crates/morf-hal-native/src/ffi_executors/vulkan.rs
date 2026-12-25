@@ -550,6 +550,162 @@ pub fn pick_composite_alpha(
         .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE)
 }
 
+/// Pure swapchain creation parameters derived from surface capabilities and present modes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SwapchainCreateConfig {
+    present_mode: vk::PresentModeKHR,
+    min_image_count: u32,
+    image_usage: vk::ImageUsageFlags,
+    clipped: bool,
+}
+
+impl SwapchainCreateConfig {
+    #[inline]
+    const fn copy_dst(self) -> bool {
+        self.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+    }
+}
+
+/// Chooses swapchain parameters from surface capabilities and present modes.
+///
+/// Primary (`conservative == false`) prefers `MAILBOX` over `FIFO`, requests one extra image when
+/// `max_image_count` allows, and includes `TRANSFER_DST` when supported.
+///
+/// Conservative (`conservative == true`) is used once as a fallback when `vkCreateSwapchainKHR`
+/// returns `VK_ERROR_INITIALIZATION_FAILED`: it drops to `FIFO`, `caps.min_image_count`, and
+/// `COLOR_ATTACHMENT`-only usage (clearing `copy_dst`) while keeping `clipped = false` so partial
+/// presents still preserve untouched pixels.
+fn choose_swapchain_config(
+    caps: &vk::SurfaceCapabilitiesKHR,
+    modes: &[vk::PresentModeKHR],
+    conservative: bool,
+) -> SwapchainCreateConfig {
+    if conservative {
+        SwapchainCreateConfig {
+            present_mode: vk::PresentModeKHR::FIFO,
+            min_image_count: caps.min_image_count,
+            image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            clipped: false,
+        }
+    } else {
+        let present_mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+            vk::PresentModeKHR::MAILBOX
+        } else {
+            vk::PresentModeKHR::FIFO
+        };
+        let max_images = if caps.max_image_count == 0 {
+            u32::MAX
+        } else {
+            caps.max_image_count
+        };
+        let min_image_count = caps.min_image_count.saturating_add(1).min(max_images);
+        let image_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | (caps.supported_usage_flags & vk::ImageUsageFlags::TRANSFER_DST);
+        SwapchainCreateConfig {
+            present_mode,
+            min_image_count,
+            image_usage,
+            clipped: false,
+        }
+    }
+}
+
+/// Swapchain properties that govern whether direct 8-bit LDR `vkCmdCopyImage` presentation is valid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SwapchainLdrState {
+    has_handle: bool,
+    pending_rebuild: bool,
+    copy_dst: bool,
+    format: vk::Format,
+}
+
+impl SwapchainLdrState {
+    /// Builds LDR eligibility state from live swapchain flags.
+    ///
+    /// `recheck` (`VK_SUBOPTIMAL_KHR` at an unchanged extent) intentionally does not set
+    /// `pending_rebuild`: otherwise `switches_target()` before `execute_effects` would force a
+    /// full redraw on every partial frame whenever the WSI reports persistent `VK_SUBOPTIMAL_KHR`.
+    /// `execute_effects` reconciles `recheck` via `prepare_swapchain_for_viewport` before
+    /// choosing `format`, and `swapchain_compatible_with_ldr` still guards acquire if a rebuild
+    /// clears `copy_dst` or changes channel order.
+    const fn from_swapchain_flags(
+        has_handle: bool,
+        dirty: bool,
+        surface_lost: bool,
+        _recheck: bool,
+        copy_dst: bool,
+        format: vk::Format,
+    ) -> Self {
+        Self {
+            has_handle,
+            pending_rebuild: dirty || surface_lost,
+            copy_dst,
+            format,
+        }
+    }
+}
+
+/// Resolves the 8-bit sRGB direct-copy target format for a frame, or `None` when the frame must
+/// render to `TARGET_FORMAT` and present via `record_post` (`COLOR_ATTACHMENT`).
+///
+/// An attached swapchain with a null handle, pending rebuild (`dirty`/`surface_lost`),
+/// or `copy_dst == false` never speculatively assumes `TRANSFER_DST`, preventing invalid
+/// `vkCmdCopyImage` onto a conservative fallback swapchain.
+fn resolve_ldr_format(swapchain: Option<SwapchainLdrState>) -> Option<vk::Format> {
+    match swapchain {
+        None => Some(vk::Format::R8G8B8A8_SRGB),
+        Some(s) if s.has_handle && !s.pending_rebuild && s.copy_dst => Some(
+            if matches!(
+                s.format,
+                vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+            ) {
+                vk::Format::B8G8R8A8_SRGB
+            } else {
+                vk::Format::R8G8B8A8_SRGB
+            },
+        ),
+        Some(_) => None,
+    }
+}
+
+/// Returns `true` when an acquired present target `(dst_copy_dst, dst_format)` can receive a frame
+/// prepared for `(ldr, target_format)`.
+///
+/// Non-LDR frames (`ldr == false`) present through `record_post` (`COLOR_ATTACHMENT`), so any
+/// destination format and `copy_dst` capability is valid. Direct LDR frames (`ldr == true`) copy
+/// raw bytes with `vkCmdCopyImage`, which requires `dst_copy_dst == true` and matching channel
+/// order (`B8G8R8A8` vs `R8G8B8A8`).
+fn swapchain_compatible_with_ldr(
+    ldr: bool,
+    target_format: vk::Format,
+    dst_copy_dst: bool,
+    dst_format: vk::Format,
+) -> bool {
+    if !ldr {
+        return true;
+    }
+    if !dst_copy_dst {
+        return false;
+    }
+    let expected = if matches!(
+        dst_format,
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+    ) {
+        vk::Format::B8G8R8A8_SRGB
+    } else {
+        vk::Format::R8G8B8A8_SRGB
+    };
+    target_format == expected
+}
+
+enum BeginPresentOutcome {
+    Ready(PresentOut, Option<AcquiredImageGuard>),
+    /// A reactive swapchain rebuild or offscreen fallback invalidated the frame's direct-LDR
+    /// target/pipeline assumptions (e.g. conservative fallback cleared `copy_dst` or channel order
+    /// changed); caller must re-prepare with `TARGET_FORMAT` or request a full frame.
+    LdrIncompatible,
+}
+
 /// Bloom levels (1/2, 1/4, 1/8 res) and the RGBA8 offscreen output. Each slot's seven post descriptor sets:
 /// threshold-down(target), down(b0), down(b1), up(b2), up(b1), present(target, b0), present(target, none).
 /// `generation` changes whenever a view the post sets name is replaced; each slot rewrites its sets to match.
@@ -3492,20 +3648,24 @@ impl VulkanDevice {
         if damage.is_none() || clear_color.is_some() {
             self.opaque = clear_color.is_some_and(|c| c[3] >= 1.0);
         }
+        // Reconcile any pending proactive swapchain rebuild BEFORE choosing `frame_format` so a
+        // conservative fallback (`copy_dst = false`) is already reflected before locking in `ldr`.
+        let mut swapchain_prepared = false;
+        if config.is_some() && changed {
+            self.prepare_swapchain_for_viewport(viewport)?;
+            swapchain_prepared = true;
+        }
         let hdr = self.needs_hdr(hdr_peak, effects);
         if hdr && changed {
             self.hdr_until = self.frames + HDR_HOLD;
         }
-        let format = self.frame_format(hdr, changed);
+        let initial_format = self.frame_format(hdr, changed);
         let bloom = config.is_some_and(|c| c.bloom_intensity > 0.0 && hdr_peak > c.bloom_threshold);
         if self.switches_target(hdr_peak, effects, damage) {
             return Err(FfiError::NeedsFullFrame);
         }
-        self.ensure_target(viewport, format, bloom)?;
-        let ldr = format != TARGET_FORMAT;
         let k = (self.frames % FRAMES_IN_FLIGHT as u64) as usize;
         self.wait_slot(k)?;
-        let queued_compute = self.prepare_slot_compute(k)?;
         let Slot {
             cmd,
             fence,
@@ -3529,49 +3689,133 @@ impl VulkanDevice {
         }
         let frame_spec = core::mem::take(&mut self.frame_spec);
         let has_clip = (frame_spec & 2) != 0;
-        let quad_spec = u32::from(ldr) | (frame_spec & 2);
-        let stroke_spec = u32::from(ldr) | (frame_spec & 6);
-        let (first, stroke_direct, stroke_cov) = self.ensure_frame_pipes(
-            format,
-            quad_spec,
-            stroke_spec,
-            has_stroke,
-            blur_need.is_some(),
-            self.glyph_bake.is_some(),
-            bloom,
-            has_fx,
-        )?;
-        let mut pipelines = core::mem::take(&mut self.frame_pipes);
-        let mut blend_pipes = core::mem::take(&mut self.frame_blend_pipes);
-        let mut eff_pipes = core::mem::take(&mut self.frame_effect_pipes);
-        let prep_res = (|| -> Result<VulkanBindings, FfiError> {
-            self.prepare_frame_pipes(
-                first,
-                (format, ldr, has_clip),
-                stream,
-                shaders,
-                &mut pipelines,
-                &mut blend_pipes,
+        let mut ldr_retry = false;
+        let (
+            ldr,
+            stroke_direct,
+            stroke_cov,
+            pipelines,
+            blend_pipes,
+            eff_pipes,
+            bindings,
+            mut out,
+            mut acquire_guard,
+        ) = loop {
+            let format = if ldr_retry {
+                TARGET_FORMAT
+            } else {
+                initial_format
+            };
+            self.ensure_target(viewport, format, bloom)?;
+            let ldr = format != TARGET_FORMAT;
+            let quad_spec = u32::from(ldr) | (frame_spec & 2);
+            let stroke_spec = u32::from(ldr) | (frame_spec & 6);
+            let (first, stroke_direct, stroke_cov) = self.ensure_frame_pipes(
+                format,
+                quad_spec,
+                stroke_spec,
+                has_stroke,
+                blur_need.is_some(),
+                self.glyph_bake.is_some(),
+                bloom,
+                has_fx,
             )?;
-            self.effect_pipes(fx_desc.effect_shaders, &mut eff_pipes)?;
-            let bindings = self.update_descriptors(set, ssbo, false)?;
-            if blur_need.is_some() || self.glyph_bake.is_some() {
-                self.update_descriptors(coverage_set, ssbo, true)?;
+            let mut pipelines = core::mem::take(&mut self.frame_pipes);
+            let mut blend_pipes = core::mem::take(&mut self.frame_blend_pipes);
+            let mut eff_pipes = core::mem::take(&mut self.frame_effect_pipes);
+            let prep_res = (|| -> Result<VulkanBindings, FfiError> {
+                self.prepare_frame_pipes(
+                    first,
+                    (format, ldr, has_clip),
+                    stream,
+                    shaders,
+                    &mut pipelines,
+                    &mut blend_pipes,
+                )?;
+                self.effect_pipes(fx_desc.effect_shaders, &mut eff_pipes)?;
+                let bindings = self.update_descriptors(set, ssbo, false)?;
+                if blur_need.is_some() || self.glyph_bake.is_some() {
+                    self.update_descriptors(coverage_set, ssbo, true)?;
+                }
+                if config.is_some() && changed {
+                    // Prepare offscreen post targets and descriptor sets BEFORE acquiring a swapchain
+                    // image so fallible post-chain allocations or descriptor writes never leak an acquire.
+                    self.ensure_post(viewport, bloom)?;
+                    if self.slots[k].post_generation != self.post.generation {
+                        self.write_post_sets(&post)?;
+                        self.slots[k].post_generation = self.post.generation;
+                    }
+                }
+                Ok(bindings)
+            })();
+            let bindings = match prep_res {
+                Ok(b) => b,
+                Err(e) => {
+                    self.frame_pipes = pipelines;
+                    self.frame_blend_pipes = blend_pipes;
+                    self.frame_effect_pipes = eff_pipes;
+                    return Err(e);
+                }
+            };
+            if !(config.is_some() && changed) {
+                break (
+                    ldr,
+                    stroke_direct,
+                    stroke_cov,
+                    pipelines,
+                    blend_pipes,
+                    eff_pipes,
+                    bindings,
+                    None,
+                    None,
+                );
             }
-            if config.is_some() && changed {
-                // Prepare offscreen post targets and descriptor sets BEFORE acquiring a swapchain
-                // image so fallible post-chain allocations or descriptor writes never leak an acquire.
-                self.ensure_post(viewport, bloom)?;
-                if self.slots[k].post_generation != self.post.generation {
-                    self.write_post_sets(&post)?;
-                    self.slots[k].post_generation = self.post.generation;
+            match self.begin_present(viewport, k, bloom, ldr, !swapchain_prepared) {
+                Ok(BeginPresentOutcome::Ready(o, g)) => {
+                    break (
+                        ldr,
+                        stroke_direct,
+                        stroke_cov,
+                        pipelines,
+                        blend_pipes,
+                        eff_pipes,
+                        bindings,
+                        Some(o),
+                        g,
+                    );
+                }
+                Ok(BeginPresentOutcome::LdrIncompatible) => {
+                    self.frame_pipes = pipelines;
+                    self.frame_blend_pipes = blend_pipes;
+                    self.frame_effect_pipes = eff_pipes;
+                    if damage.is_some() {
+                        // Partial damage cannot switch target formats mid-frame; let caller re-submit full.
+                        return Err(FfiError::NeedsFullFrame);
+                    }
+                    if ldr_retry {
+                        return Err(FfiError::Backend(
+                            "swapchain incompatible with present path",
+                        ));
+                    }
+                    // Full frame: re-prepare cleanly on `TARGET_FORMAT` and present via `record_post`.
+                    ldr_retry = true;
+                }
+                Err(e) => {
+                    self.reconcile_aborted_acquire();
+                    self.frame_pipes = pipelines;
+                    self.frame_blend_pipes = blend_pipes;
+                    self.frame_effect_pipes = eff_pipes;
+                    return Err(e);
                 }
             }
-            Ok(bindings)
-        })();
-        let bindings = match prep_res {
-            Ok(b) => b,
+        };
+        // Drain and stage queued compute ops only after `begin_present` succeeds so a partial-frame
+        // `NeedsFullFrame` early return on `LdrIncompatible` never drops `self.pending_compute`.
+        let queued_compute = match self.prepare_slot_compute(k) {
+            Ok(batch) => batch,
             Err(e) => {
+                drop(acquire_guard);
+                self.reconcile_aborted_acquire();
                 self.frame_pipes = pipelines;
                 self.frame_blend_pipes = blend_pipes;
                 self.frame_effect_pipes = eff_pipes;
@@ -3587,22 +3831,6 @@ impl VulkanDevice {
             .iter()
             .find(|(a, _)| a.id == AtlasTextureId::COLOR_RAMP)
             .map_or(self.dummies[1].view, |(_, img)| img.view);
-        let present_res = match config {
-            Some(_) if changed => self
-                .begin_present(viewport, k, bloom, ldr)
-                .map(|(o, g)| (Some(o), g)),
-            _ => Ok((None, None)),
-        };
-        let (mut out, mut acquire_guard) = match present_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.reconcile_aborted_acquire();
-                self.frame_pipes = pipelines;
-                self.frame_blend_pipes = blend_pipes;
-                self.frame_effect_pipes = eff_pipes;
-                return Err(e);
-            }
-        };
         let mut copy_tiles: &[[u32; 4]] = &[];
         let mut copy_tiles_buf = [[0u32; 4]; 16];
         let damage_tiles_len = core::mem::take(&mut self.damage_tiles_len);
@@ -4337,21 +4565,19 @@ impl VulkanDevice {
     }
 
     /// The 8-bit sRGB target format whose bytes copy unchanged into this frame's image (the swapchain's channel
-    /// order, else the offscreen output's), or `None` when the swapchain images cannot be copy destinations.
+    /// order, else the offscreen output's), or `None` when the swapchain is pending rebuild (`dirty`/`surface_lost`)
+    /// or cannot be a copy destination.
     fn ldr_format(&self) -> Option<vk::Format> {
-        match &self.swapchain {
-            Some(s) if !s.handle.is_null() => s.copy_dst.then_some(
-                if matches!(
-                    s.format,
-                    vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-                ) {
-                    vk::Format::B8G8R8A8_SRGB
-                } else {
-                    vk::Format::R8G8B8A8_SRGB
-                },
-            ),
-            _ => Some(vk::Format::R8G8B8A8_SRGB),
-        }
+        resolve_ldr_format(self.swapchain.as_ref().map(|s| {
+            SwapchainLdrState::from_swapchain_flags(
+                !s.handle.is_null(),
+                s.dirty,
+                s.surface_lost,
+                s.recheck,
+                s.copy_dst,
+                s.format,
+            )
+        }))
     }
 
     /// Whether a frame needs the HDR target and the present pass: colours above 1, `effects` (a backdrop blur or a
@@ -4577,22 +4803,12 @@ impl VulkanDevice {
         );
     }
 
-    /// Picks this frame's present destination: an acquired swapchain image (paired with an armed
-    /// [`AcquiredImageGuard`]), else the offscreen output.
-    /// Direct LDR frames present via `vkCmdCopyImage` (`record_copy`) and never compile a present pipeline.
-    /// Fallible present pipelines are prepared BEFORE `vkAcquireNextImageKHR` so pipeline compilation
-    /// errors never leak an acquired swapchain image.
-    /// Recoverable WSI errors (`VK_ERROR_SURFACE_LOST_KHR`, `VK_ERROR_OUT_OF_DATE_KHR`) recreate `VkSurfaceKHR`
-    /// and the swapchain (or render offscreen for this frame) without killing [`VulkanDevice`].
-    fn begin_present(
-        &mut self,
-        viewport: [u32; 2],
-        slot: usize,
-        bloom: bool,
-        ldr: bool,
-    ) -> Result<(PresentOut, Option<AcquiredImageGuard>), FfiError> {
+    /// Reconciles any aborted acquire or pending proactive swapchain rebuild for `viewport`.
+    ///
+    /// Called before `frame_format` in `execute_effects` (and optionally at the start of
+    /// `begin_present`) so `s.copy_dst` and `s.format` are up to date before selecting `ldr`.
+    fn prepare_swapchain_for_viewport(&mut self, viewport: [u32; 2]) -> Result<(), FfiError> {
         self.reconcile_aborted_acquire();
-        self.ensure_post(viewport, bloom)?;
         // A new viewport or a suboptimal present asks the surface first: while the window system has not applied a
         // resize yet, the surface keeps its old extent and a rebuild would recreate the same swapchain.
         if let (Some(wsi), Some(s)) = (self.wsi.clone(), self.swapchain.as_mut())
@@ -4637,12 +4853,41 @@ impl VulkanDevice {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Picks this frame's present destination: an acquired swapchain image (paired with an armed
+    /// [`AcquiredImageGuard`]), else the offscreen output.
+    /// Direct LDR frames present via `vkCmdCopyImage` (`record_copy`) and never compile a present pipeline.
+    /// Fallible present pipelines are prepared BEFORE `vkAcquireNextImageKHR` so pipeline compilation
+    /// errors never leak an acquired swapchain image.
+    /// Recoverable WSI errors (`VK_ERROR_SURFACE_LOST_KHR`, `VK_ERROR_OUT_OF_DATE_KHR`) recreate `VkSurfaceKHR`
+    /// and the swapchain (or render offscreen for this frame) without killing [`VulkanDevice`].
+    fn begin_present(
+        &mut self,
+        viewport: [u32; 2],
+        slot: usize,
+        bloom: bool,
+        ldr: bool,
+        prepare_swapchain: bool,
+    ) -> Result<BeginPresentOutcome, FfiError> {
+        if prepare_swapchain {
+            self.prepare_swapchain_for_viewport(viewport)?;
+        } else {
+            self.reconcile_aborted_acquire();
+        }
+        self.ensure_post(viewport, bloom)?;
         for attempt in 0..2 {
             let timeout = self.acquire_timeout_ns();
-            let sc_format = match self.swapchain.as_ref() {
-                Some(s) if !s.handle.is_null() && self.sc.is_some() => s.format,
+            let (sc_format, sc_copy_dst) = match self.swapchain.as_ref() {
+                Some(s) if !s.handle.is_null() && self.sc.is_some() => (s.format, s.copy_dst),
                 _ => break,
             };
+            // Never acquire or `vkCmdCopyImage` onto a swapchain that lost `TRANSFER_DST` or
+            // changed channel order during a proactive/reactive rebuild.
+            if !swapchain_compatible_with_ldr(ldr, self.target_format, sc_copy_dst, sc_format) {
+                return Ok(BeginPresentOutcome::LdrIncompatible);
+            }
             // Resolve the present pipeline BEFORE `vkAcquireNextImageKHR` so any pipeline
             // compilation / OOM error returns cleanly without leaking an acquired image.
             let pipe = if ldr {
@@ -4679,7 +4924,7 @@ impl VulkanDevice {
                             vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
                                 | vk::CompositeAlphaFlagsKHR::INHERIT
                         );
-                    return Ok((
+                    return Ok(BeginPresentOutcome::Ready(
                         PresentOut {
                             image,
                             view,
@@ -4733,13 +4978,16 @@ impl VulkanDevice {
                 Err(r) => return Err(vk_err("vkAcquireNextImageKHR", r)),
             }
         }
+        if !swapchain_compatible_with_ldr(ldr, self.target_format, true, OUTPUT_FORMAT) {
+            return Ok(BeginPresentOutcome::LdrIncompatible);
+        }
         let o = self.post.output;
         let pipe = if ldr {
             vk::Pipeline::null()
         } else {
             self.present_pipe(OUTPUT_FORMAT)?
         };
-        Ok((
+        Ok(BeginPresentOutcome::Ready(
             PresentOut {
                 image: o.image,
                 view: o.view,
@@ -5415,45 +5663,50 @@ impl VulkanDevice {
                 .or(formats.first())
                 .copied()
                 .ok_or(FfiError::Backend("surface reports no formats"))?;
-            let old = core::mem::take(&mut s.handle);
+            let mut old = core::mem::take(&mut s.handle);
             s.extent = extent;
             let composite_alpha =
                 pick_composite_alpha(caps.supported_composite_alpha, s.transparent);
-            let present_mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) {
-                vk::PresentModeKHR::MAILBOX
-            } else {
-                vk::PresentModeKHR::FIFO
-            };
+            let mut cfg = choose_swapchain_config(&caps, &modes, false);
             let created = if extent.contains(&0) {
                 Ok(vk::SwapchainKHR::null())
             } else {
-                let min_images = (caps.min_image_count + 1).min(if caps.max_image_count == 0 {
-                    u32::MAX
-                } else {
-                    caps.max_image_count
-                });
-                let ci = vk::SwapchainCreateInfoKHR::default()
-                    .surface(s.surface)
-                    .min_image_count(min_images)
-                    .image_format(fmt.format)
-                    .image_color_space(fmt.color_space)
-                    .image_extent(vk::Extent2D {
-                        width: extent[0],
-                        height: extent[1],
-                    })
-                    .image_array_layers(1)
-                    .image_usage(
-                        vk::ImageUsageFlags::COLOR_ATTACHMENT
-                            | (caps.supported_usage_flags & vk::ImageUsageFlags::TRANSFER_DST),
-                    )
-                    .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-                    .pre_transform(caps.current_transform)
-                    .composite_alpha(composite_alpha)
-                    .present_mode(present_mode)
-                    .clipped(false)
-                    .old_swapchain(old);
+                let make_ci = |c: SwapchainCreateConfig, old_sc: vk::SwapchainKHR| {
+                    vk::SwapchainCreateInfoKHR::default()
+                        .surface(s.surface)
+                        .min_image_count(c.min_image_count)
+                        .image_format(fmt.format)
+                        .image_color_space(fmt.color_space)
+                        .image_extent(vk::Extent2D {
+                            width: extent[0],
+                            height: extent[1],
+                        })
+                        .image_array_layers(1)
+                        .image_usage(c.image_usage)
+                        .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                        .pre_transform(caps.current_transform)
+                        .composite_alpha(composite_alpha)
+                        .present_mode(c.present_mode)
+                        .clipped(c.clipped)
+                        .old_swapchain(old_sc)
+                };
+                let ci = make_ci(cfg, old);
                 // SAFETY: stack create-info naming the live surface and the retired swapchain.
-                unsafe { sc.create_swapchain(&ci, None) }
+                let first = unsafe { sc.create_swapchain(&ci, None) };
+                if !old.is_null() {
+                    // SAFETY: `vkCreateSwapchainKHR` retires `old` even on failure; device is idle.
+                    unsafe { sc.destroy_swapchain(old, None) };
+                    old = vk::SwapchainKHR::null();
+                }
+                match first {
+                    Err(vk::Result::ERROR_INITIALIZATION_FAILED) => {
+                        cfg = choose_swapchain_config(&caps, &modes, true);
+                        let retry_ci = make_ci(cfg, vk::SwapchainKHR::null());
+                        // SAFETY: stack create-info naming the live surface; retired `old` was already destroyed.
+                        unsafe { sc.create_swapchain(&retry_ci, None) }
+                    }
+                    other => other,
+                }
             };
             if !old.is_null() {
                 // SAFETY: the retired swapchain is idle (device waited) and destroyed once.
@@ -5490,10 +5743,9 @@ impl VulkanDevice {
                     fmt.format,
                     vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB
                 ),
-                caps.supported_usage_flags
-                    .contains(vk::ImageUsageFlags::TRANSFER_DST),
+                cfg.copy_dst(),
                 composite_alpha,
-                present_mode,
+                cfg.present_mode,
                 s.rebuilds + 1,
             );
             for a in &mut s.acquire {
@@ -7326,6 +7578,220 @@ mod composite_alpha_tests {
             pick_composite_alpha(CA::empty(), false).as_raw(),
             CA::OPAQUE.as_raw()
         );
+    }
+
+    #[test]
+    fn choose_swapchain_config_primary_and_conservative_preserve_invariants() {
+        let caps = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 2,
+            max_image_count: 8,
+            supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+            ..Default::default()
+        };
+        let modes = [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX];
+
+        let primary = choose_swapchain_config(&caps, &modes, false);
+        assert_eq!(
+            primary.present_mode.as_raw(),
+            vk::PresentModeKHR::MAILBOX.as_raw()
+        );
+        assert_eq!(primary.min_image_count, 3);
+        assert_eq!(
+            primary.image_usage.as_raw(),
+            (vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST).as_raw()
+        );
+        assert!(primary.copy_dst());
+        assert!(!primary.clipped);
+
+        let conservative = choose_swapchain_config(&caps, &modes, true);
+        assert_eq!(
+            conservative.present_mode.as_raw(),
+            vk::PresentModeKHR::FIFO.as_raw()
+        );
+        assert_eq!(conservative.min_image_count, 2);
+        assert_eq!(
+            conservative.image_usage.as_raw(),
+            vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
+        );
+        assert!(
+            !conservative.copy_dst(),
+            "conservative fallback drops TRANSFER_DST so s.copy_dst must be false"
+        );
+        assert!(
+            !conservative.clipped,
+            "conservative fallback must keep clipped=false for partial-present pixel preservation"
+        );
+
+        // Primary falls back to FIFO when MAILBOX is unavailable, clamps max_image_count,
+        // and clears copy_dst when TRANSFER_DST is unsupported.
+        let bounded_caps = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 3,
+            max_image_count: 3,
+            supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ..Default::default()
+        };
+        let fifo_only = choose_swapchain_config(&bounded_caps, &[vk::PresentModeKHR::FIFO], false);
+        assert_eq!(
+            fifo_only.present_mode.as_raw(),
+            vk::PresentModeKHR::FIFO.as_raw()
+        );
+        assert_eq!(fifo_only.min_image_count, 3);
+        assert_eq!(
+            fifo_only.image_usage.as_raw(),
+            vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
+        );
+        assert!(!fifo_only.copy_dst());
+        assert!(!fifo_only.clipped);
+
+        // Unbounded max_image_count (0) allows min_image_count + 1 in primary mode.
+        let unbounded_caps = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 3,
+            max_image_count: 0,
+            supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            ..Default::default()
+        };
+        let unbounded_primary = choose_swapchain_config(&unbounded_caps, &modes, false);
+        assert_eq!(unbounded_primary.min_image_count, 4);
+        assert!(unbounded_primary.copy_dst());
+        assert!(!unbounded_primary.clipped);
+    }
+
+    #[test]
+    fn ldr_format_and_compatibility_guard_block_copy_dst_downgrade_and_pending_rebuilds() {
+        let caps = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 2,
+            max_image_count: 4,
+            supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            ..Default::default()
+        };
+        let modes = [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX];
+
+        // Pure offscreen presentation (no swapchain attached) uses R8G8B8A8_SRGB direct copy.
+        assert_eq!(
+            resolve_ldr_format(None).map(vk::Format::as_raw),
+            Some(vk::Format::R8G8B8A8_SRGB.as_raw())
+        );
+
+        // Live primary swapchain (copy_dst == true, clean) selects matching channel order.
+        let primary_cfg = choose_swapchain_config(&caps, &modes, false);
+        let live_bgra = SwapchainLdrState::from_swapchain_flags(
+            true,
+            false,
+            false,
+            false,
+            primary_cfg.copy_dst(),
+            vk::Format::B8G8R8A8_UNORM,
+        );
+        let primary_ldr_fmt = resolve_ldr_format(Some(live_bgra)).expect("primary allows LDR");
+        assert_eq!(primary_ldr_fmt.as_raw(), vk::Format::B8G8R8A8_SRGB.as_raw());
+        assert!(swapchain_compatible_with_ldr(
+            true,
+            primary_ldr_fmt,
+            primary_cfg.copy_dst(),
+            vk::Format::B8G8R8A8_UNORM
+        ));
+
+        // Persistent VK_SUBOPTIMAL_KHR (`recheck = true` alone) must NOT disable LDR / force full redraws.
+        let suboptimal_recheck = SwapchainLdrState::from_swapchain_flags(
+            true,
+            false,
+            false,
+            true,
+            primary_cfg.copy_dst(),
+            vk::Format::B8G8R8A8_UNORM,
+        );
+        assert_eq!(
+            resolve_ldr_format(Some(suboptimal_recheck)).map(vk::Format::as_raw),
+            Some(vk::Format::B8G8R8A8_SRGB.as_raw()),
+            "recheck alone must preserve direct LDR format so partial frames are not forced full"
+        );
+
+        // Null handle or pending rebuild (dirty/surface_lost) must NOT speculatively enable LDR.
+        assert!(
+            resolve_ldr_format(Some(SwapchainLdrState::from_swapchain_flags(
+                false,
+                false,
+                false,
+                false,
+                primary_cfg.copy_dst(),
+                vk::Format::B8G8R8A8_UNORM,
+            )))
+            .is_none(),
+            "null swapchain handle must return None instead of falling through to offscreen LDR"
+        );
+        assert!(
+            resolve_ldr_format(Some(SwapchainLdrState::from_swapchain_flags(
+                true,
+                true,
+                false,
+                false,
+                primary_cfg.copy_dst(),
+                vk::Format::B8G8R8A8_UNORM,
+            )))
+            .is_none(),
+            "dirty swapchain must return None until rebuild resolves actual copy_dst"
+        );
+        assert!(
+            resolve_ldr_format(Some(SwapchainLdrState::from_swapchain_flags(
+                true,
+                false,
+                true,
+                false,
+                primary_cfg.copy_dst(),
+                vk::Format::B8G8R8A8_UNORM,
+            )))
+            .is_none(),
+            "surface_lost swapchain must return None until rebuild resolves actual copy_dst"
+        );
+
+        // Reactive conservative downgrade (copy_dst: true -> false) disables both resolve_ldr_format
+        // and swapchain_compatible_with_ldr(ldr=true), while keeping non-LDR (record_post) valid.
+        let conservative_cfg = choose_swapchain_config(&caps, &modes, true);
+        let downgraded = SwapchainLdrState {
+            copy_dst: conservative_cfg.copy_dst(),
+            ..live_bgra
+        };
+        assert!(
+            resolve_ldr_format(Some(downgraded)).is_none(),
+            "conservative swapchain without TRANSFER_DST must not select direct LDR format"
+        );
+        assert!(
+            !swapchain_compatible_with_ldr(
+                true,
+                primary_ldr_fmt,
+                conservative_cfg.copy_dst(),
+                vk::Format::B8G8R8A8_UNORM
+            ),
+            "direct LDR frame must be rejected when reactive rebuild drops TRANSFER_DST"
+        );
+        assert!(
+            swapchain_compatible_with_ldr(
+                false,
+                TARGET_FORMAT,
+                conservative_cfg.copy_dst(),
+                vk::Format::B8G8R8A8_UNORM
+            ),
+            "non-LDR record_post path must stay compatible with COLOR_ATTACHMENT-only swapchain"
+        );
+
+        // Channel-order mismatch (e.g. BGRA target falling back to RGBA offscreen OUTPUT_FORMAT)
+        // must also be rejected for direct LDR copy so R/B channels are never silently swapped.
+        assert!(!swapchain_compatible_with_ldr(
+            true,
+            vk::Format::B8G8R8A8_SRGB,
+            true,
+            OUTPUT_FORMAT
+        ));
+        assert!(swapchain_compatible_with_ldr(
+            true,
+            vk::Format::R8G8B8A8_SRGB,
+            true,
+            OUTPUT_FORMAT
+        ));
     }
 
     #[test]
