@@ -4,6 +4,10 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 
 ## Unreleased
 
+- feat: **`Params::transaction(label)`** — sets values and swaps saved state as one host gesture group and one undo step. `commit` keeps it; `cancel` or a drop puts the start values back.
+- breaking: **`Params::cancel` restores** — it puts back the values from before the gesture. `Params::finish` ends the gesture and keeps them.
+- feat: **`Mods::command()`** — Ctrl or Cmd without Alt. AltGr arrives as Ctrl+Alt and types text, so AltGr+V no longer pastes.
+- feat: **`morf_kit_shell::Shortcuts`** — one table of keyboard commands for the handler and `claims_key`.
 - `WakeSlot::wake` and, on macOS, `WakeHandle::wake` take no blocking lock, so the audio thread can call them.
 - feat: **Updates in every plugin editor (`moose_morf::update_prompt`)** — A signed release installs itself in the background; the card then says to restart the DAW. Where that needs permission or can't work, it offers Update or Download, with Later and Skip this version. The bridge draws it over the bottom-right corner from the plugin's own theme roles. Plugins need no code; without a configured `moose_core::updates` feed, or with nothing to announce, it adds no element and no frame.
 - refactor!: **One window size rule** — a resize reflows the layout. `ResizePolicy`, `View::{zoom, resize_policy, base_size}` and the weighted and proportional zoom are gone. `HostBounds` holds `default`, `min`, `max` and `aspect_ratio`; `with_fit_scale(max)` opts into whole-editor scaling in 5 % steps for fixed designs.

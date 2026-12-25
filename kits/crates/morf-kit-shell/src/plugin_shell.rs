@@ -8,14 +8,6 @@ use morf_kit::{
 use morf_kit_controls::{Variant, button, choice};
 use morf_kit_overlay::{Dock, DockPanel, dock};
 
-/// Which of two compared states is live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum AbSlot {
-    #[default]
-    A,
-    B,
-}
-
 /// What was pressed in a [`ShellBar`]. A bypass needs no action: its switch has already moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShellAction {
@@ -25,8 +17,8 @@ pub enum ShellAction {
     Presets,
     PrevPreset,
     NextPreset,
-    /// Make this slot the live one.
-    Compare(AbSlot),
+    /// Switch to the other A/B set.
+    Compare,
     Undo,
     Redo,
     Settings,
@@ -56,7 +48,7 @@ pub struct ShellBar<'a> {
     title: String,
     brand: Option<El>,
     preset: Option<Preset>,
-    compare: Option<AbSlot>,
+    compare: Option<bool>,
     history: Option<History>,
     bypass: Option<&'a mut dyn Switch>,
     settings: bool,
@@ -78,19 +70,19 @@ impl std::fmt::Debug for ShellBar<'_> {
 /// ```
 /// # use morf::prelude::{El, Ui};
 /// # use morf_kit::Tokens;
-/// use morf_kit_shell::{AbSlot, DockPanel, ShellAction, plugin_shell, shell_bar};
-/// # struct App { preset: String, dirty: bool, slot: AbSlot, bypassed: bool, width: f32, open: bool }
+/// use morf_kit_shell::{DockPanel, ShellAction, plugin_shell, shell_bar};
+/// # struct App { preset: String, dirty: bool, second: bool, bypassed: bool, width: f32, open: bool }
 /// # impl App { fn undo(&mut self) {} fn redo(&mut self) {} }
 /// # fn view(ui: &mut Ui, t: &Tokens, app: &mut App, stage: El, inspector: El, modal: Option<El>) -> El {
 /// let bar = shell_bar("shell", "Filter")
 ///     .preset(app.preset.as_str(), app.dirty)
-///     .compare(app.slot)
+///     .compare(app.second)
 ///     .history(true, false)
 ///     .bypass(&mut app.bypassed)
 ///     .settings()
 ///     .show(ui, t);
 /// match bar.action {
-///     Some(ShellAction::Compare(slot)) => app.slot = slot,
+///     Some(ShellAction::Compare) => app.second = !app.second,
 ///     Some(ShellAction::Undo) => app.undo(),
 ///     Some(ShellAction::Settings) => app.open = !app.open,
 ///     _ => {}
@@ -134,9 +126,9 @@ impl<'a> ShellBar<'a> {
         });
         self
     }
-    /// The A/B switch, showing `live`.
-    pub fn compare(mut self, live: AbSlot) -> Self {
-        self.compare = Some(live);
+    /// The A/B switch, showing B when `second`.
+    pub fn compare(mut self, second: bool) -> Self {
+        self.compare = Some(second);
         self
     }
     /// Undo and redo, each dead while there is nothing to do.
@@ -207,10 +199,10 @@ impl<'a> ShellBar<'a> {
         if let Some(live) = self.compare {
             let mut slot = live;
             let ab = choice(id.join("ab"), &mut slot)
-                .options([(AbSlot::A, "A"), (AbSlot::B, "B")])
+                .options([(false, "A"), (true, "B")])
                 .show(ui, t);
             if ab.changed {
-                action = Some(ShellAction::Compare(slot));
+                action = Some(ShellAction::Compare);
             }
             end.push(ab.el);
         }

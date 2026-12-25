@@ -2,6 +2,7 @@
 //! moose glue for MORF 2 plugin editors: [`Params`] binds controls to moose params (name, range,
 //! default and value text come from the param), and [`PluginEditor`] is the whole moose `Editor`.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 use moose_core::editor::{Editor, PluginContext, RawWindowHandle, for_test_params};
 use moose_core::local_params::LocalParams;
 use moose_core::prefs::Prefs;
+use moose_core::undo::{History, StatePart, Step};
 use moose_params::{
     ParamFlags, ParamInfo, ParamRange, ParamUnit, ParamValueKind, Params as MooseParams,
 };
@@ -52,18 +54,32 @@ enum Sink<P> {
     Local {
         set: Box<dyn Fn(u32, f64) + Send>,
         commit: Box<dyn Fn() + Send>,
-        open: bool,
     },
+}
+
+/// A param that the open action moves.
+struct Touched<P> {
+    p: P,
+    before: f64,
+    after: f64,
+    /// Its host gesture is open.
+    held: bool,
 }
 
 /// Param-bound control state. Reads the store's values and sends each UI change either to the
 /// host as a complete `begin → set → end` gesture through the [`TypedBridge`] ([`Params::new`]),
 /// or straight into a host-invisible store ([`Params::local`]). Kit bindings work on both.
+///
+/// Gestures that overlap are one action, and so is a [`Transaction`]. With a [`History`]
+/// ([`Params::with_history`]) each finished action is one undo step.
 pub struct Params<P: Param> {
     store: Arc<dyn moose_params::Params>,
     infos: Vec<ParamInfo>,
     bridge: TypedBridge<P>,
     sink: Sink<P>,
+    /// The open action, in the order its params were first touched.
+    touched: Vec<Touched<P>>,
+    history: Option<Arc<Mutex<History>>>,
     /// Each param's interned [`Param::id`], made on first use.
     ids: Box<[std::sync::OnceLock<morf::Id>]>,
 }
@@ -93,6 +109,8 @@ impl<P: Param> Params<P> {
                 ctx,
                 buf: Vec::new(),
             },
+            touched: Vec::new(),
+            history: None,
             ids: Self::no_ids(),
         }
     }
@@ -111,15 +129,24 @@ impl<P: Param> Params<P> {
         let sink = Sink::Local {
             set: Box::new(move |id, norm| writer.set_normalized(id, norm)),
             commit: Box::new(commit),
-            open: false,
         };
         Self {
             infos: params.param_infos(),
             store: params,
             bridge: TypedBridge::new(0),
             sink,
+            touched: Vec::new(),
+            history: None,
             ids: Self::no_ids(),
         }
+    }
+
+    /// Records each finished action in `history`. Keep the history with the plugin's params to
+    /// have it outlive the editor window.
+    #[must_use]
+    pub fn with_history(mut self, history: Arc<Mutex<History>>) -> Self {
+        self.history = Some(history);
+        self
     }
 
     fn no_ids() -> Box<[std::sync::OnceLock<morf::Id>]> {
@@ -201,44 +228,89 @@ impl<P: Param> Params<P> {
 
     /// Opens a gesture on `p` (a host `begin_edit`; nothing for local params).
     pub fn begin(&mut self, p: P) {
-        match &mut self.sink {
-            Sink::Local { open, .. } => *open = true,
-            Sink::Host { .. } => {
-                self.bridge.begin_edit(p);
-                self.flush();
-            }
+        let before = self.norm(p);
+        match self.touched.iter_mut().find(|t| t.p == p) {
+            Some(t) if t.held => return,
+            Some(t) => t.held = true,
+            None => self.touched.push(Touched {
+                p,
+                before,
+                after: before,
+                held: true,
+            }),
         }
-    }
-
-    /// Moves `p` to `norm` inside an open gesture. For host params the bridge first takes the
-    /// host's current value, so a move back to the last value sent still reaches the host after
-    /// automation moved the param away (the bridge only sends values that differ from its slot).
-    pub fn update(&mut self, p: P, norm: f64) {
+        self.flush();
         match &self.sink {
-            Sink::Local { set, .. } => set(p.into(), norm.clamp(0.0, 1.0)),
+            Sink::Host { ctx: Some(ctx), .. } => ctx.begin_edit(p),
+            Sink::Host { .. } => self.bridge.begin_edit(p),
+            Sink::Local { .. } => {}
+        }
+    }
+
+    /// Moves `p` to `norm` inside an open gesture. Compared with the host's current value, so a
+    /// move back to the last value sent still reaches the host after automation moved the param.
+    pub fn update(&mut self, p: P, norm: f64) {
+        if !norm.is_finite() {
+            return;
+        }
+        let norm = norm.clamp(0.0, 1.0);
+        if let Some(t) = self.touched.iter_mut().find(|t| t.p == p) {
+            t.after = norm;
+        }
+        self.write(p, norm);
+    }
+
+    fn write(&mut self, p: P, norm: f64) {
+        self.flush();
+        let now = self.norm(p);
+        match &self.sink {
+            Sink::Local { set, .. } => set(p.into(), norm),
+            Sink::Host { ctx: Some(ctx), .. } => {
+                self.bridge.set_from_host(p, norm as f32);
+                if now.to_bits() != norm.to_bits() {
+                    ctx.set_param(p, norm);
+                }
+            }
             Sink::Host { .. } => {
-                self.bridge.set_from_host(p, self.norm(p) as f32);
+                self.bridge.set_from_host(p, now as f32);
                 self.bridge.set_param(p, norm as f32);
-                self.flush();
             }
         }
     }
 
-    fn commit_local(&mut self) -> bool {
-        let Sink::Local { commit, open, .. } = &mut self.sink else {
-            return false;
+    fn release(&mut self, p: P) {
+        self.flush();
+        match &self.sink {
+            Sink::Host { ctx: Some(ctx), .. } => ctx.end_edit(p),
+            Sink::Host { .. } => self.bridge.end_edit(p),
+            Sink::Local { .. } => {}
+        }
+    }
+
+    /// Closes the gesture on `p` (a host `end_edit`). The last open gesture ends the action: the
+    /// commit for local params, and an undo step.
+    pub fn end(&mut self, p: P) {
+        let Some(t) = self.touched.iter_mut().find(|t| t.p == p && t.held) else {
+            return;
         };
-        if std::mem::take(open) {
+        t.held = false;
+        self.release(p);
+        if !self.touched.iter().any(|t| t.held) {
+            let label = self.touched.first().map_or("", |t| self.name(t.p));
+            self.record(Step::new(label));
+        }
+    }
+
+    /// Ends the action: adds the moved params to `step` and records it.
+    fn record(&mut self, mut step: Step) {
+        for t in self.touched.drain(..) {
+            step.param(t.p.into(), t.before, t.after);
+        }
+        if let Sink::Local { commit, .. } = &self.sink {
             commit();
         }
-        true
-    }
-
-    /// Closes the gesture on `p` (a host `end_edit`; the commit for local params).
-    pub fn end(&mut self, p: P) {
-        if !self.commit_local() {
-            self.bridge.end_edit(p);
-            self.flush();
+        if let Some(history) = &self.history {
+            lock_unpoison(history).push(step);
         }
     }
 
@@ -249,12 +321,181 @@ impl<P: Param> Params<P> {
         self.end(p);
     }
 
-    /// Closes every open gesture, e.g. from [`View::cancel`]: host gestures end on the bridge; an
-    /// open local gesture commits what it wrote.
+    /// Closes every open gesture and keeps the values.
+    pub fn finish(&mut self) {
+        while let Some(p) = self.touched.iter().find(|t| t.held).map(|t| t.p) {
+            self.end(p);
+        }
+    }
+
+    /// Takes the open action back, e.g. from [`View::cancel`]: its params return to their start
+    /// values, its gestures end, and no undo step is left.
     pub fn cancel(&mut self) {
-        if !self.commit_local() {
-            self.bridge.cancel_active_edits();
-            self.flush();
+        while let Some(t) = self.touched.pop() {
+            self.write(t.p, t.before);
+            if t.held {
+                self.release(t.p);
+            }
+        }
+        self.bridge.cancel_active_edits();
+        self.flush();
+    }
+
+    /// Starts one action that changes several things at once. Gestures that are still open finish
+    /// first.
+    pub fn transaction(&mut self, label: impl Into<Cow<'static, str>>) -> Transaction<'_, P> {
+        self.finish();
+        let label = label.into();
+        if let Sink::Host { ctx: Some(ctx), .. } = &self.sink {
+            ctx.begin_group_named(&label);
+        }
+        Transaction {
+            params: self,
+            step: Some(Step::new(label)),
+        }
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|history| lock_unpoison(history).can_undo())
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|history| lock_unpoison(history).can_redo())
+    }
+
+    /// Takes the last action back; the host sees one group of edits. An action that is still
+    /// open is what gets taken back.
+    pub fn undo(&mut self) -> bool {
+        if self.touched.is_empty() {
+            self.replay("Undo", History::undo)
+        } else {
+            self.cancel();
+            true
+        }
+    }
+
+    /// Does the action again that was undone last.
+    pub fn redo(&mut self) -> bool {
+        self.cancel();
+        self.replay("Redo", History::redo)
+    }
+
+    fn replay(
+        &self,
+        label: &str,
+        step: impl FnOnce(&mut History) -> Option<Vec<(u32, f64)>>,
+    ) -> bool {
+        let Some(values) = self
+            .history
+            .as_ref()
+            .and_then(|history| step(&mut lock_unpoison(history)))
+        else {
+            return false;
+        };
+        match &self.sink {
+            Sink::Host { ctx: Some(ctx), .. } => {
+                ctx.begin_group_named(label);
+                for (id, norm) in values {
+                    self.store.set_normalized(id, norm);
+                    ctx.automate(id, norm);
+                }
+                ctx.end_group_named(label);
+                ctx.mark_dirty();
+            }
+            Sink::Host { .. } => {
+                for (id, norm) in values {
+                    self.store.set_normalized(id, norm);
+                }
+            }
+            Sink::Local { set, commit } => {
+                for (id, norm) in values {
+                    set(id, norm);
+                }
+                commit();
+            }
+        }
+        true
+    }
+}
+
+/// One action over several params and other state: one group of host edits and one undo step.
+/// Nothing is kept unless [`Self::commit`] runs: a drop is a cancel.
+#[must_use = "dropping a transaction takes its changes back"]
+pub struct Transaction<'a, P: Param> {
+    params: &'a mut Params<P>,
+    /// The state parts; `None` once it is over.
+    step: Option<Step>,
+}
+
+impl<P: Param> Debug for Transaction<'_, P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transaction")
+            .field("step", &self.step)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: Param> Transaction<'_, P> {
+    /// Sets `p` to a plain value.
+    pub fn set(&mut self, p: P, plain: f64) {
+        let norm = self.params.info(p).map(|i| i.range.normalize(plain));
+        if let Some(norm) = norm {
+            self.set_norm(p, norm);
+        }
+    }
+
+    /// Sets `p` to a normalized value.
+    pub fn set_norm(&mut self, p: P, norm: f64) {
+        self.params.begin(p);
+        self.params.update(p, norm);
+    }
+
+    /// Swaps the state that `part` holds in. `false`: the state refused, and nothing changed.
+    pub fn state(&mut self, mut part: Box<dyn StatePart>) -> bool {
+        let swapped = part.swap();
+        if swapped && let Some(step) = &mut self.step {
+            step.part(part);
+        }
+        swapped
+    }
+
+    /// Keeps the changes as one undo step.
+    pub fn commit(mut self) {
+        let Some(step) = self.step.take() else { return };
+        for i in 0..self.params.touched.len() {
+            let p = self.params.touched[i].p;
+            self.params.release(p);
+        }
+        if let Sink::Host { ctx: Some(ctx), .. } = &self.params.sink {
+            ctx.end_group_named(step.label());
+            if !step.is_empty() {
+                ctx.mark_dirty();
+            }
+        }
+        self.params.record(step);
+    }
+
+    /// Puts the start values back.
+    pub fn cancel(self) {
+        drop(self);
+    }
+}
+
+impl<P: Param> Drop for Transaction<'_, P> {
+    fn drop(&mut self) {
+        let Some(mut step) = self.step.take() else {
+            return;
+        };
+        self.params.cancel();
+        let _ = step.swap_parts(true);
+        if let Sink::Host { ctx: Some(ctx), .. } = &self.params.sink {
+            ctx.end_group_named(step.label());
         }
     }
 }

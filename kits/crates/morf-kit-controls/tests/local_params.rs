@@ -56,8 +56,8 @@ fn drive(t: &Tokens, p: &mut Bound<S>) {
 use moose_morf::Param as _;
 
 /// Axiom: bound to a local store, a drag moves the store's value the way the hand moved and a
-/// click flips the switch; each finished gesture commits exactly once (a cancel commits a gesture
-/// left open); the bridge carries no host edit. Control: the same gestures on host params put whole brackets on the bridge.
+/// click flips the switch; each finished gesture commits exactly once (a cancel takes a gesture
+/// left open back); the bridge carries no host edit. Control: the same gestures on host params put whole brackets on the bridge.
 #[test]
 fn kit_controls_drive_local_params_without_host_edits() {
     let t = Tokens::default();
@@ -101,14 +101,10 @@ fn kit_controls_drive_local_params_without_host_edits() {
     local.begin(S::Zoom);
     local.update(S::Zoom, 1.0);
     local.cancel();
-    assert_eq!(
-        commits.load(Ordering::SeqCst),
-        3,
-        "cancel commits a gesture left open"
-    );
+    assert_eq!(commits.load(Ordering::SeqCst), 2, "cancel commits nothing");
     assert!(
-        (norm(&**store.params(), S::Zoom) - 1.0).abs() < 1e-9,
-        "the open gesture's write stays"
+        (norm(&**store.params(), S::Zoom) - after).abs() < 1e-9,
+        "the open gesture's write goes back"
     );
 
     // Control: host params turn the same gestures into begin/set/end brackets.
@@ -129,11 +125,11 @@ fn kit_controls_drive_local_params_without_host_edits() {
     assert!(count(|e| matches!(e, ParamEdit::Set(..))) >= 2);
 }
 
-/// Axiom: a view cancel mid-drag (`Ui::cancel`, then `View::cancel` closing the params) commits
-/// the held local gesture once; the next frame, where the control finds its grip orphaned and
-/// ends it, commits nothing more.
+/// Axiom: a view cancel mid-drag (`Ui::cancel`, then `View::cancel` closing the params) puts the
+/// start value back and commits nothing, nor does the next frame, where the control finds its
+/// grip orphaned and ends it.
 #[test]
-fn view_cancel_mid_drag_commits_a_local_gesture_once() {
+fn view_cancel_mid_drag_takes_a_local_gesture_back() {
     let t = Tokens::default();
     let store = LocalParams::<Settings>::default();
     let commits = Arc::new(AtomicUsize::new(0));
@@ -148,6 +144,7 @@ fn view_cancel_mid_drag_commits_a_local_gesture_once() {
             .pad(t.space.m)
     };
     b.frame(Default::default(), &mut build);
+    let before = norm(&**store.params(), S::Zoom);
     let rail = b.rect(&S::Zoom.id());
     let at = centre(rail);
     b.press(at, &mut build);
@@ -157,16 +154,17 @@ fn view_cancel_mid_drag_commits_a_local_gesture_once() {
     p.borrow_mut().cancel();
     assert_eq!(
         commits.load(Ordering::SeqCst),
-        1,
-        "the cancel commits the held drag"
+        0,
+        "the cancel commits nothing"
     );
+    assert!((norm(&**store.params(), S::Zoom) - before).abs() < 1e-9);
     b.frame(Default::default(), &mut build);
     b.frame(Default::default(), &mut build);
     let _ = build;
     assert_eq!(
         commits.load(Ordering::SeqCst),
-        1,
-        "the orphaned grip's end after a cancel commits nothing more"
+        0,
+        "the orphaned grip's end after a cancel commits nothing"
     );
 }
 

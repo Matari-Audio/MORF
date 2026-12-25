@@ -3,13 +3,13 @@
 use morf::prelude::{El, Key, Rect, Ui, block};
 use morf_kit::testing::{Call, Host, Recorder, centre};
 use morf_kit::{Tokens, container};
-use morf_kit_shell::{AbSlot, DockPanel, ShellAction, plugin_shell, shell_bar};
+use morf_kit_shell::{DockPanel, ShellAction, plugin_shell, shell_bar};
 
 const SIZE: (f32, f32) = (900.0, 500.0);
 
 fn full<'a>(
     bypass: &'a mut Recorder,
-    slot: AbSlot,
+    slot: bool,
     can: (bool, bool),
 ) -> morf_kit_shell::ShellBar<'a> {
     shell_bar("s", "Filter")
@@ -29,14 +29,14 @@ fn every_button_says_what_it_is_for() {
         ("presets", ShellAction::Presets),
         ("prev", ShellAction::PrevPreset),
         ("next", ShellAction::NextPreset),
-        ("ab:1", ShellAction::Compare(AbSlot::B)),
+        ("ab:1", ShellAction::Compare),
         ("undo", ShellAction::Undo),
         ("settings", ShellAction::Settings),
     ] {
         let mut bypass = Recorder::new("bypass", 0.0);
         let mut said = Vec::new();
         let mut build = |ui: &mut Ui| {
-            let bar = full(&mut bypass, AbSlot::A, (true, false)).show(ui, &t);
+            let bar = full(&mut bypass, false, (true, false)).show(ui, &t);
             said.extend(bar.action);
             plugin_shell("s", El::empty()).top(bar.el).el(ui, &t)
         };
@@ -57,7 +57,7 @@ fn the_power_button_moves_the_bypass_in_one_gesture() {
     let t = Tokens::studio();
     let mut bypass = Recorder::new("bypass", 0.0);
     let mut build = |ui: &mut Ui| {
-        let bar = full(&mut bypass, AbSlot::A, (true, true)).show(ui, &t);
+        let bar = full(&mut bypass, false, (true, true)).show(ui, &t);
         assert_eq!(bar.action, None);
         bar.el
     };
@@ -88,7 +88,7 @@ fn the_preset_stays_centred_and_nothing_overlaps_down_to_a_small_window() {
     for width in [560.0, SIZE.0, 1600.0] {
         let mut bypass = Recorder::new("bypass", 0.0);
         let mut build = |ui: &mut Ui| {
-            let bar = full(&mut bypass, AbSlot::B, (true, true)).show(ui, &t);
+            let bar = full(&mut bypass, true, (true, true)).show(ui, &t);
             plugin_shell("s", El::empty()).top(bar.el).el(ui, &t)
         };
         let h = Host::sized((width, 400.0), &mut build);

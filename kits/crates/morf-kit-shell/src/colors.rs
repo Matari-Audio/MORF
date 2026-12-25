@@ -173,7 +173,7 @@ impl Colors {
     }
 }
 
-/// Replaces `file` in one step, so that no other window reads half of it.
+/// Replaces `file`; the shipped colors, with no text, need no file.
 fn write(file: &Path, text: &str) -> std::io::Result<()> {
     if text.is_empty() {
         return match std::fs::remove_file(file) {
@@ -181,12 +181,7 @@ fn write(file: &Path, text: &str) -> std::io::Result<()> {
             _ => Ok(()),
         };
     }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let new = file.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, file)
+    moose_core::file::write(file, text)
 }
 
 impl SettingsSpec<'_> {
