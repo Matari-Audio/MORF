@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Retained [`SlotTree`] arena with generational [`SlotId`]s, per-slot [`DirtyFlags`],
+//! Retained `SlotTree` arena with generational [`SlotId`]s, per-slot [`DirtyFlags`],
 //! relayout boundaries, double-buffered flat emit splicing, and budgeted end-of-frame eviction.
 
 use std::collections::VecDeque;
@@ -22,7 +22,7 @@ use crate::runtime::{Axis, HitEntry, Ink, MemoStore, ScrollBounds};
 /// Maximum number of detached slots reclaimed per frame (eliminates 600-frame burst sweeps).
 const MAX_EVICT_PER_FRAME: usize = 64;
 
-/// Generational handle identifying a retained node inside [`SlotTree`].
+/// Generational handle identifying a retained node inside `SlotTree`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotId {
     index: u32,
@@ -45,7 +45,7 @@ impl SlotId {
     }
 }
 
-/// Stable reconciliation key matching an `El` to a retained [`Slot`] within its parent.
+/// Stable reconciliation key matching an `El` to a retained `Slot` within its parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotKey {
     /// Key kind (`0` = explicit `Id`, `1` = `Memo(uid, id)`, `2` = positional `(index, kind)`).
@@ -171,7 +171,7 @@ impl DirtyFlags {
     }
 }
 
-/// Per-frame telemetry counters reported by [`SlotTree`] for verification and profiling.
+/// Per-frame telemetry counters reported by `SlotTree` for verification and profiling.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SlotStats {
     /// Currently attached live slots in the retained tree.

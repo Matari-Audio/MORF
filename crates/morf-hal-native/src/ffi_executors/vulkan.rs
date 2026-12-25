@@ -3185,7 +3185,7 @@ impl VulkanDevice {
     }
 
     /// Whether a `viewport` frame draws over the last frame's pixels: once a target exists it keeps them
-    /// across any resize ([`Self::ensure_target`]), so only the first frame owes every pixel.
+    /// across any resize (`Self::ensure_target`), so only the first frame owes every pixel.
     #[must_use]
     pub const fn keeps_target(&self, _viewport: [u32; 2]) -> bool {
         self.target.is_some()

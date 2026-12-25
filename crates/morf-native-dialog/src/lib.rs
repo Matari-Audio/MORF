@@ -8,8 +8,8 @@
 //!   lifecycle runtime ([`DialogRuntime`], [`DialogSession`], [`PendingDialog`],
 //!   [`DialogCancel`], [`run_blocking`]).
 //! - On Linux with feature `xdg-portal`, direct XDG Desktop Portal D-Bus integration
-//!   ([`DialogService`], [`DialogJob`], [`CancelHandle`], [`DialogWindow`],
-//!   [`DialogWindows`]).
+//!   (`DialogService`, `DialogJob`, `CancelHandle`, `DialogWindow`,
+//!   `DialogWindows`).
 
 use std::path::PathBuf;
 

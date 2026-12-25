@@ -1,4 +1,4 @@
-//! The one token pipeline: [`ThemeSpec`] -> [`derive`] -> [`ColorTokens`].
+//! The one token pipeline: [`ThemeSpec`] -> [`derive()`] -> [`ColorTokens`].
 //!
 //! A theme names a ground, a primary accent and a contrast; every plane, ink, accent and status
 //! colour follows from those. The solvers run against all five planes, so an illegible theme cannot
@@ -127,7 +127,7 @@ pub struct Accent {
     pub on: Color,
 }
 
-/// Every colour a theme paints with, derived by [`derive`].
+/// Every colour a theme paints with, derived by [`derive()`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorTokens {
     /// Whether the ground is light, so the ladder climbs toward a dark ink.

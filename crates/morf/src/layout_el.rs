@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Direct 2-pass Flex / Grid / Stack / Fits / Wrap / Scroll layout engine over the retained [`SlotTree`].
+//! Direct 2-pass Flex / Grid / Stack / Fits / Wrap / Scroll layout engine over the retained `SlotTree`.
 
 use morf_core::{Rect, Size};
 use morf_interact::Vec2;

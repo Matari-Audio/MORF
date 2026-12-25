@@ -2,7 +2,7 @@
 //! and window/instance teardown ownership.
 //!
 //! - On Linux with feature `xdg-portal`, [`DialogRuntime`] routes requests through
-//!   [`crate::portal::DialogService`] (per-worker Tokio runtime, instant D-Bus
+//!   `crate::portal::DialogService` (per-worker Tokio runtime, instant D-Bus
 //!   `Request.Close` cancellation, zero global reactor thread leak on plugin unload)
 //!   and falls back to cancelable `zenity`/`kdialog` subprocesses when no portal is
 //!   available on minimal window managers.
