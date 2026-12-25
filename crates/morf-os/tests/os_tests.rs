@@ -164,13 +164,17 @@ fn headless_open_present_resize_wake_clipboard_and_poll() {
     assert_eq!(
         NativeEvent::KeyDown {
             key: NativeKey::Enter,
+            code: None,
             text: String::new(),
-            mods: m
+            mods: m,
+            repeat: false,
         },
         NativeEvent::KeyDown {
             key: NativeKey::Enter,
+            code: None,
             text: String::new(),
-            mods: m
+            mods: m,
+            repeat: false,
         }
     );
     let mut win = NativeWindow::open(ParentWindow::Headless, 64, 64, "test").expect("open");

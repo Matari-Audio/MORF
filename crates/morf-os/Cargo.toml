@@ -40,7 +40,9 @@ windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Secur
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication",
+    "NSButton",
     "NSColor",
+    "NSControl",
     "NSCursor",
     "NSDragging",
     "NSEvent",
@@ -48,6 +50,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSPanel",
     "NSPasteboard",
     "NSResponder",
+    "NSRunningApplication",
     "NSScreen",
     "NSTextInputClient",
     "NSTextInputContext",
@@ -63,12 +66,14 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSArray",
     "NSAttributedString",
+    "NSDate",
     "NSDictionary",
     "NSEnumerator",
     "NSGeometry",
     "NSObjCRuntime",
     "NSObject",
     "NSRange",
+    "NSRunLoop",
     "NSString",
     "NSURL",
     "NSValue",

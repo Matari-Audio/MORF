@@ -707,8 +707,10 @@ impl KeyRepeatState {
             }
             out.push(NativeEvent::KeyDown {
                 key: held.key,
+                code: crate::keys::physical_key_from_evdev(held.evdev),
                 text: held.text.clone(),
                 mods: held.mods,
+                repeat: true,
             });
             held.next_fire += interval;
             fired += 1;

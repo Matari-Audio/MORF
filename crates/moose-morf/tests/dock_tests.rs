@@ -110,6 +110,7 @@ fn morf_editor_resize_event_syncs_window_size_and_backdrop_toggles_clear_color()
     let opts = WindowOpenOptions {
         dock: Some(DockOptions::new(DockEdge::Left, 180, None).with_namespace("panel-dock")),
         backdrop: Backdrop::Frosted,
+        ..WindowOpenOptions::default()
     };
     let mut ed = MorfEditor::open_with_options(
         ParentWindow::Headless,

@@ -2203,7 +2203,9 @@ impl<V: View> MorfEditor<V> {
                 self.input
                     .wheel(Vec2::new(dx * 40.0, -dy * 40.0), map_mods(mods)),
             ),
-            NativeEvent::KeyDown { key, text, mods } => {
+            NativeEvent::KeyDown {
+                key, text, mods, ..
+            } => {
                 self.record_intent();
                 let m = map_mods(mods);
                 let paste_clip = if m.command() && matches!(key, NativeKey::Char('v' | 'V')) {
@@ -2225,7 +2227,7 @@ impl<V: View> MorfEditor<V> {
                         .push_input(self.input.key(mapped_key, text, m, paste_clip));
                 }
             }
-            NativeEvent::KeyUp { key, mods } => {
+            NativeEvent::KeyUp { key, mods, .. } => {
                 let (m, mapped) = (map_mods(mods), map_key(key));
                 if let Some(k) = mapped
                     && !self.driver.claims_key(&k, m)
@@ -4463,8 +4465,10 @@ mod tests {
     fn key_down<V: View>(ed: &mut MorfEditor<V>, key: NativeKey, text: &str, mods: NativeMods) {
         ed.handle_event(NativeEvent::KeyDown {
             key,
+            code: None,
             text: text.into(),
             mods,
+            repeat: false,
         })
         .expect("key");
     }
@@ -4519,8 +4523,12 @@ mod tests {
                 NativeKey::Char(ch)
             };
             key_down(&mut ed, key, &ch.to_string(), no_mods);
-            ed.handle_event(NativeEvent::KeyUp { key, mods: no_mods })
-                .expect("key up");
+            ed.handle_event(NativeEvent::KeyUp {
+                key,
+                code: None,
+                mods: no_mods,
+            })
+            .expect("key up");
         }
         assert!(ed.tick(1.0 / 60.0).expect("type tick") && ed.driver().view().value == "Hi ");
         ed.window_mut().clipboard_set("MORF");

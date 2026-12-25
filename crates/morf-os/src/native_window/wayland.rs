@@ -561,13 +561,16 @@ unsafe extern "C" fn wl_kb_key(d: Ptr, _: Ptr, serial: u32, time: u32, key: u32,
         }
         st.events.push(NativeEvent::KeyDown {
             key: k,
+            code: crate::keys::physical_key_from_evdev(key),
             text,
             mods: st.mods,
+            repeat: is_repeat,
         });
     } else {
         st.repeat.disarm(key);
         st.events.push(NativeEvent::KeyUp {
             key: k,
+            code: crate::keys::physical_key_from_evdev(key),
             mods: st.mods,
         });
     }
@@ -736,7 +739,14 @@ impl WlInputState {
         if present && self.touch.is_null() {
             // SAFETY: `seat` is the live proxy whose event is being handled.
             let t = unsafe {
-                (self.marshal_flags)(seat, 2, self.touch_iface, self.seat_ver, 0, null::<c_void>())
+                (self.marshal_flags)(
+                    seat,
+                    2,
+                    self.touch_iface,
+                    self.seat_ver,
+                    0,
+                    null::<c_void>(),
+                )
             };
             if !t.is_null() {
                 self.touch = t;
@@ -749,7 +759,13 @@ impl WlInputState {
             // SAFETY: `touch` is live and forgotten right after.
             unsafe {
                 if self.seat_ver >= 3 {
-                    (self.marshal_flags)(self.touch, 0, null(), self.seat_ver, WL_MARSHAL_FLAG_DESTROY);
+                    (self.marshal_flags)(
+                        self.touch,
+                        0,
+                        null(),
+                        self.seat_ver,
+                        WL_MARSHAL_FLAG_DESTROY,
+                    );
                 } else {
                     (self.proxy_destroy)(self.touch);
                 }
@@ -2147,6 +2163,7 @@ pub(super) struct WaylandWindow {
     backdrop_region: Option<(i32, i32)>,
     buf_w: u32,
     buf_h: u32,
+    resizable: bool,
     pub(super) scale: f64,
     pub(super) wake: Arc<WakeFd>,
     bgra: Vec<u8>,
@@ -2425,6 +2442,7 @@ impl WaylandWindow {
             next_slot: 0,
             buf_w: w,
             buf_h: h,
+            resizable: options.resizable,
             scale: 1.0,
             wake: Arc::new(WakeFd::new()),
             fallback_epoll: None,
@@ -3097,6 +3115,9 @@ impl WaylandWindow {
         win.alloc_slot(1, w, h)?;
         if parent_surf == 0 && nested.is_none() {
             let _ = win.set_backdrop(options.backdrop);
+            if !options.resizable || options.limits != super::WindowResizeLimits::default() {
+                win.set_resize_limits(options.limits);
+            }
         }
         win.flush_track();
         Ok(win)
@@ -3341,6 +3362,47 @@ impl WaylandWindow {
         // xdg_toplevel::set_min_size (opcode 8) takes logical surface coordinates; (0, 0) clears.
         unsafe { (self.marshal_flags)(self.xdg_toplevel, 8, null(), 1, 0, lw, lh) };
         self.flush_track();
+    }
+
+    pub(super) fn set_resize_limits(&mut self, limits: super::WindowResizeLimits) {
+        if self.xdg_toplevel.is_null() || self.disconnected {
+            return;
+        }
+        let (min_lw, min_lh, max_lw, max_lh) = if !self.resizable {
+            let (lw, lh) = self.content_logical_size();
+            let lw = i32::try_from(lw.max(1)).unwrap_or(i32::MAX);
+            let lh = i32::try_from(lh.max(1)).unwrap_or(i32::MAX);
+            (lw, lh, lw, lh)
+        } else {
+            let (min_w, min_h) = limits.min_size.unwrap_or((0, 0));
+            let (max_w, max_h) = limits.max_size.unwrap_or((0, 0));
+            let to_i32 = |v: u32| {
+                if v == u32::MAX {
+                    0
+                } else {
+                    i32::try_from(v).unwrap_or(i32::MAX)
+                }
+            };
+            (to_i32(min_w), to_i32(min_h), to_i32(max_w), to_i32(max_h))
+        };
+        // xdg_toplevel::set_max_size (opcode 7) and set_min_size (opcode 8) take logical coordinates.
+        unsafe {
+            (self.marshal_flags)(self.xdg_toplevel, 7, null(), 1, 0, max_lw, max_lh);
+            (self.marshal_flags)(self.xdg_toplevel, 8, null(), 1, 0, min_lw, min_lh);
+        }
+        self.flush_track();
+    }
+
+    pub(super) fn content_logical_size(&self) -> (u32, u32) {
+        let s = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale.clamp(0.25, 8.0)
+        } else {
+            1.0
+        };
+        (
+            (f64::from(self.buf_w.max(1)) / s).round().max(1.0) as u32,
+            (f64::from(self.buf_h.max(1)) / s).round().max(1.0) as u32,
+        )
     }
     pub(super) fn set_transient(&mut self, handle: &str) -> bool {
         self.last_transient = Some(handle.to_owned());
@@ -3781,6 +3843,7 @@ impl WaylandWindow {
             &super::WindowOpenOptions {
                 dock: None,
                 backdrop: granted,
+                ..super::WindowOpenOptions::default()
             },
         )?;
         if (child.scale - 1.0).abs() <= f64::EPSILON && (s - 1.0).abs() > f64::EPSILON {
