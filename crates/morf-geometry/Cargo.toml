@@ -12,5 +12,8 @@ png = { version = "0.18", optional = true }
 [features]
 png = ["dep:png"]
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

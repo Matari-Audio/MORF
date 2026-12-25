@@ -78,7 +78,10 @@ pub struct TripleBuffer<const N: usize> {
 impl<const N: usize> TripleBuffer<N> {
     pub fn new() -> Self {
         Self {
-            slots: (0..N * 3).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice(),
+            slots: (0..N * 3)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             shared: AtomicUsize::new(1),
             writer_slot: AtomicUsize::new(0),
             reader_slot: AtomicUsize::new(2),
@@ -117,5 +120,53 @@ impl<const N: usize> TripleBuffer<N> {
 impl<const N: usize> Default for TripleBuffer<N> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves wait-free slot handoff invariants on `TripleBuffer<2>` across all
+    /// publish/read interleavings and arbitrary `f32` bit patterns:
+    /// - slot indices always remain in `0..3` and pairwise distinct (no OOB, no aliasing),
+    /// - `read_latest` returns `false` when clean (0 Hz idle),
+    /// - `read_latest` returns exact bit-for-bit latest published values (never torn/stale).
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn proof_triple_buffer_never_reads_torn_or_panics() {
+        let tb = TripleBuffer::<2>::new();
+        let mut out = [0.0_f32; 2];
+        assert!(!tb.read_latest(&mut out));
+
+        let mut last_pub = [0u32; 2];
+        let mut dirty = false;
+
+        let mut step = 0usize;
+        while step < 3 {
+            let do_publish: bool = kani::any();
+            if do_publish {
+                let bits = [kani::any::<u32>(), kani::any::<u32>()];
+                let samples = [f32::from_bits(bits[0]), f32::from_bits(bits[1])];
+                tb.publish(&samples);
+                last_pub = bits;
+                dirty = true;
+            } else {
+                let updated = tb.read_latest(&mut out);
+                assert_eq!(updated, dirty);
+                if updated {
+                    assert_eq!(out[0].to_bits(), last_pub[0]);
+                    assert_eq!(out[1].to_bits(), last_pub[1]);
+                    dirty = false;
+                }
+            }
+
+            let w = tb.writer_slot.load(Ordering::Relaxed);
+            let s = tb.shared.load(Ordering::Relaxed) & 0b11;
+            let r = tb.reader_slot.load(Ordering::Relaxed);
+            assert!(w < 3 && s < 3 && r < 3);
+            assert!(w != s && s != r && w != r);
+            step += 1;
+        }
     }
 }

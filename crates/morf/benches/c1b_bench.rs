@@ -1,6 +1,6 @@
 //! Release-mode micro-benchmarks for PR-C1b (TileGrid damage extraction, CPU fallback perf,
 //! scratch reuse, arc trig hoisting). Run with:
-//! `cargo test -p morf --test c1b_bench --release -- --ignored --nocapture`
+//! `cargo bench -p morf --bench c1b_bench`
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
@@ -310,9 +310,7 @@ fn cubic_coalesce_reference(
     Some(tiles)
 }
 
-#[test]
-#[ignore]
-fn bench_c1b_suite() {
+fn main() {
     println!(
         "\n=== PR-C1b BENCHMARK SUITE (cpus={}, tile_size={}) ===",
         std::thread::available_parallelism().map_or(1, |n| n.get()),

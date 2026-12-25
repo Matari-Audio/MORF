@@ -27,3 +27,8 @@ metal-ffi = ["morf-hal-native/metal-ffi"]
 d3d11-ffi = ["morf-hal-native/d3d11-ffi"]
 scene3d = ["morf-hal-native/scene3d"]
 hot-reload = ["dep:morf-shade-compiler"]
+
+[[bench]]
+name = "frame_bench"
+harness = false
+required-features = ["vulkan-ffi"]

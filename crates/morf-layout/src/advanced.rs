@@ -29,17 +29,22 @@ impl InsufficientSpace {
 
     #[must_use]
     pub fn host_scale_factor(self) -> f32 {
-        let sx = if self.needs.0 > 1e-6 {
-            (self.offered.0.max(0.0) / self.needs.0).min(1.0)
-        } else {
-            1.0
+        let axis = |needs: f32, offered: f32| -> f32 {
+            if needs.is_nan() || needs <= 1e-6 {
+                1.0
+            } else if offered.is_nan() || offered <= 0.0 {
+                0.0
+            } else if !needs.is_finite() {
+                if offered.is_infinite() { 1.0 } else { 0.0 }
+            } else if !offered.is_finite() || offered >= needs {
+                1.0
+            } else {
+                (offered / needs).clamp(0.0, 1.0)
+            }
         };
-        let sy = if self.needs.1 > 1e-6 {
-            (self.offered.1.max(0.0) / self.needs.1).min(1.0)
-        } else {
-            1.0
-        };
-        sx.min(sy).clamp(0.0, 1.0)
+        axis(self.needs.0, self.offered.0)
+            .min(axis(self.needs.1, self.offered.1))
+            .clamp(0.0, 1.0)
     }
 }
 
@@ -283,4 +288,42 @@ pub fn resolve_pin_rect(
         w,
         h,
     )
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `InsufficientSpace::host_scale_factor` is always finite and clamped to `[0.0, 1.0]`
+    /// for EVERY possible `f32` bit pattern (zero `kani::assume` traps), strictly positive on
+    /// non-degenerate positive dimensions, and `1.0` whenever offered space meets or exceeds needs.
+    #[kani::proof]
+    fn proof_insufficient_space_scale_is_bounded_and_finite() {
+        let nw: f32 = kani::any();
+        let nh: f32 = kani::any();
+        let ow: f32 = kani::any();
+        let oh: f32 = kani::any();
+        let short = InsufficientSpace::new(Size::new(nw, nh), Size::new(ow, oh));
+        let s = short.host_scale_factor();
+        assert!(s.is_finite() && s >= 0.0 && s <= 1.0);
+
+        if nw.is_finite()
+            && nh.is_finite()
+            && ow.is_finite()
+            && oh.is_finite()
+            && nw > 1.0
+            && nw < 10_000.0
+            && nh > 1.0
+            && nh < 10_000.0
+            && ow >= 1e-3
+            && ow < 10_000.0
+            && oh >= 1e-3
+            && oh < 10_000.0
+        {
+            assert!(s > 0.0 && s <= 1.0);
+            if ow >= nw && oh >= nh {
+                assert_eq!(s, 1.0);
+            }
+        }
+    }
 }
