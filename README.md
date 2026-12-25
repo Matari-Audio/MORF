@@ -22,7 +22,7 @@ A first-principles, zero-external-UI-dependency Rust `1.100+` (Edition 2024) UI 
 - **`morf-kit`** — Token architecture (`Tokens`, `Palette`, `Chrome`, `Radii`, `Strokes`) and three built-in studio families: `Family::Studio`, `Family::Graphite`, and `Family::Obsidian`.
 - **`morf-kit-controls`** — Rotary knobs (`KnobBody::Solid`, `Outline`, `Floating`, `Donut`), horizontal/vertical sliders, faders, wedges, pan wedges, integrated fader-meters, buttons, toggles, segmented controls, and modulation arcs (`ModReach`).
 - **`morf-kit-data`** — Bilinear spectral heatmaps (`heat_ramp_magma`, `heat_ramp_viridis`, `heat_ramp_obsidian`), waveforms, vector response curves, and stereo/dB meters.
-- **`morf-kit-entry`** & **`morf-kit-overlay`** — Inline scrub-and-type `param_field`, text entry, anchored `select` dropdowns, popups, and menus.
+- **`morf-kit-entry`** & **`morf-kit-overlay`** — Text entry, color pickers, anchored `select` dropdowns, popups, and menus.
 
 ### Shader Compiler (`shade/`)
 - **`morf-shade`** & **`morf-shade-compiler`** — Build-time WGSL-subset compiler targeting SPIR-V, MSL/HLSL, and native Rust CPU evaluation for custom `shader!` fills and effects.

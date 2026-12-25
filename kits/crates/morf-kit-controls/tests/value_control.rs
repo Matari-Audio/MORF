@@ -2265,3 +2265,253 @@ fn reserved_readout_aligns_end_on_spread_bar_and_center_on_knob_with_override() 
         "centered bar readout should center inside reserved box, got rel={center_rel:.3}"
     );
 }
+
+#[test]
+fn queue_edit_opens_next_frame_and_expires_when_unmounted() {
+    use morf::prelude::spacer;
+    use morf_kit::behavior::Cx;
+
+    let t = Tokens::studio();
+    let field = morf::Id::of("gain").join("value");
+
+    // (a) Calling `Cx::new(ui).queue_edit(field, seed)` AFTER `bar_slider(...).inline_edit().el(ui, &t)`
+    // opens and focuses the inline-edit textbox on the very next frame, seeds it, and accepts typed
+    // input + Enter commit.
+    let mut gain = 25.0_f32;
+    let mut trigger_after = false;
+    let mut build = |ui: &mut Ui| {
+        let mut v = Ranged::new("gain", &mut gain, 0.0..=100.0).unit("%");
+        let el = bar_slider(&mut v).label("Gain").inline_edit().el(ui, &t);
+        if std::mem::take(&mut trigger_after) {
+            Cx::new(ui).queue_edit(field, "42");
+        }
+        page(el)
+    };
+    let mut h = Host::new(&mut build);
+    assert_eq!(h.bench.ui.focus_key(), None);
+    assert!(!h.bench.ui.focus_is_text());
+
+    // Frame N: queue edit AFTER the bar_slider has already been built.
+    drop(build);
+    trigger_after = true;
+    let mut build = |ui: &mut Ui| {
+        let mut v = Ranged::new("gain", &mut gain, 0.0..=100.0).unit("%");
+        let el = bar_slider(&mut v).label("Gain").inline_edit().el(ui, &t);
+        if std::mem::take(&mut trigger_after) {
+            Cx::new(ui).queue_edit(field, "42");
+        }
+        page(el)
+    };
+    h.bench.frame(Input::default(), &mut build);
+    // Not focused yet on Frame N (field surface wasn't built yet), and `request_frame()` woke UI.
+    assert_eq!(h.bench.ui.focus_key(), None);
+    assert!(h.bench.ui.is_animating(), "queue_edit must request a frame");
+
+    // Frame N+1: bar_slider consumes the queued edit, mounts the textbox, and focuses it.
+    h.bench.frame(Input::default(), &mut build);
+    assert_eq!(h.bench.ui.focus_key(), Some("gain::value"));
+    assert!(h.bench.ui.focus_is_text());
+    assert!(
+        scene_texts(&h.bench.ui).iter().any(|s| s == "42"),
+        "queued seed must populate initial draft: {:?}",
+        scene_texts(&h.bench.ui)
+    );
+
+    // Typing replaces the selected seed and Enter commits cleanly, returning focus to host.
+    h.type_text("78.5", &mut build);
+    h.key(Key::Enter, "", &mut build);
+    assert_eq!(h.bench.ui.focus_key(), None);
+    assert!(!h.bench.ui.focus_is_text());
+    drop(build);
+    assert!(
+        (gain - 78.5).abs() < 1e-3,
+        "queued inline edit must commit typed value, got {gain}"
+    );
+
+    // (b) If the slider is unmounted on Frame N+1 and remounted 2 frames later (both when the
+    // intervening frames are completely empty and when another `Cx` widget is mounted), the queued
+    // edit expires cleanly and does NOT unexpectedly open.
+    for with_sibling_cx in [false, true] {
+        let mut raw = 30.0_f32;
+        let mut other = 50.0_f32;
+        let mounted = std::cell::Cell::new(true);
+        let queue_now = std::cell::Cell::new(false);
+        let mut build_exp = |ui: &mut Ui| {
+            let body = if mounted.get() {
+                let mut v = Ranged::new("gain", &mut raw, 0.0..=100.0).unit("%");
+                let el = bar_slider(&mut v).label("Gain").inline_edit().el(ui, &t);
+                if queue_now.replace(false) {
+                    Cx::new(ui).queue_edit(field, "99");
+                }
+                el
+            } else if with_sibling_cx {
+                let mut ov = Ranged::new("other", &mut other, 0.0..=100.0).unit("%");
+                bar_slider(&mut ov).label("Other").el(ui, &t)
+            } else {
+                spacer()
+            };
+            page(body)
+        };
+
+        let mut h = Host::new(&mut build_exp);
+        // Frame N: slider mounted, queue edit after it.
+        queue_now.set(true);
+        h.bench.frame(Input::default(), &mut build_exp);
+        assert_eq!(h.bench.ui.focus_key(), None);
+
+        // Frames N+1 & N+2: slider is unmounted (simulating a tab/mode switch).
+        mounted.set(false);
+        h.bench.frame(Input::default(), &mut build_exp);
+        h.bench.frame(Input::default(), &mut build_exp);
+
+        // Frame N+3 (2 frames later): remount slider; stale queued edit must NOT open!
+        mounted.set(true);
+        h.bench.frame(Input::default(), &mut build_exp);
+        assert_eq!(
+            h.bench.ui.focus_key(),
+            None,
+            "stale queued edit must expire after unmount (with_sibling_cx={with_sibling_cx})"
+        );
+        assert!(
+            !h.bench.ui.focus_is_text(),
+            "stale queued edit must not steal text focus on remount (with_sibling_cx={with_sibling_cx})"
+        );
+        drop(build_exp);
+        assert!((raw - 30.0).abs() < 1e-3);
+    }
+
+    // (c) Control painted on Frame N-1, hidden on Frame N while `queue_edit` fires, and remounted
+    // on Frame N+1 MUST succeed (does NOT falsely expire).
+    {
+        let mut raw = 20.0_f32;
+        let mounted = std::cell::Cell::new(true);
+        let queue_now = std::cell::Cell::new(false);
+        let mut build_reappear = |ui: &mut Ui| {
+            let body = if mounted.get() {
+                let mut v = Ranged::new("gain", &mut raw, 0.0..=100.0).unit("%");
+                bar_slider(&mut v).label("Gain").inline_edit().el(ui, &t)
+            } else {
+                spacer()
+            };
+            if queue_now.replace(false) {
+                Cx::new(ui).queue_edit(field, "64");
+            }
+            page(body)
+        };
+        // Frame N-1: slider painted.
+        let mut h = Host::new(&mut build_reappear);
+        // Frame N: slider hidden while `queue_edit` fires.
+        mounted.set(false);
+        queue_now.set(true);
+        h.bench.frame(Input::default(), &mut build_reappear);
+        assert_eq!(h.bench.ui.focus_key(), None);
+        // Frame N+1: slider remounts on the immediate next frame -> MUST open inline edit.
+        mounted.set(true);
+        h.bench.frame(Input::default(), &mut build_reappear);
+        assert_eq!(
+            h.bench.ui.focus_key(),
+            Some("gain::value"),
+            "hidden on Frame N then remounted on Frame N+1 must open queued edit"
+        );
+        assert!(h.bench.ui.focus_is_text());
+        h.type_text("81", &mut build_reappear);
+        h.key(Key::Enter, "", &mut build_reappear);
+        drop(build_reappear);
+        assert!((raw - 81.0).abs() < 1e-3, "got {raw}");
+    }
+
+    // (d) Control NOT mounted on Frame N when `queue_edit` fires, skipped on Frame N+1 with a
+    // zero-`Cx` frame (`spacer()`), and mounted on Frame N+2 MUST expire cleanly (no focus steal).
+    {
+        let mut raw = 40.0_f32;
+        let mounted = std::cell::Cell::new(false);
+        let queue_now = std::cell::Cell::new(false);
+        let mut build_unseen = |ui: &mut Ui| {
+            let body = if mounted.get() {
+                let mut v = Ranged::new("gain", &mut raw, 0.0..=100.0).unit("%");
+                bar_slider(&mut v).label("Gain").inline_edit().el(ui, &t)
+            } else {
+                spacer()
+            };
+            if queue_now.replace(false) {
+                Cx::new(ui).queue_edit(field, "90");
+            }
+            page(body)
+        };
+        // Frame N-1: control never mounted yet.
+        let mut h = Host::new(&mut build_unseen);
+        // Frame N: control still unmounted, `queue_edit` fires.
+        queue_now.set(true);
+        h.bench.frame(Input::default(), &mut build_unseen);
+        // Frame N+1: zero-`Cx` empty frame (`spacer()`).
+        h.bench.frame(Input::default(), &mut build_unseen);
+        // Frame N+2: control mounts 2 frames later -> queued edit MUST have expired.
+        mounted.set(true);
+        h.bench.frame(Input::default(), &mut build_unseen);
+        assert_eq!(
+            h.bench.ui.focus_key(),
+            None,
+            "unmounted target skipped across zero-Cx frame must expire on Frame N+2"
+        );
+        assert!(!h.bench.ui.focus_is_text());
+        drop(build_unseen);
+        assert!((raw - 40.0).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn single_click_held_within_threshold_blocks_inline_edit_and_never_orphans_armed() {
+    use morf_kit::behavior::Cx;
+
+    let t = Tokens::studio();
+    let field = morf::Id::of("v").join("value");
+    let mut v = Recorder::new("v", 0.40);
+    let queue_next = std::cell::Cell::new(false);
+    let mut build = |ui: &mut Ui| {
+        if queue_next.replace(false) {
+            Cx::new(ui).queue_edit(field, "88");
+        }
+        page(
+            value(&mut v)
+                .face(ControlFace::Pill)
+                .parse_with(percent)
+                .edit_trigger(EditTrigger::SingleClick)
+                .el(ui, &t),
+        )
+    };
+    let mut h = Host::new(&mut build);
+    let p = h.centre("v");
+
+    // Press and hold within DRAG_THRESHOLD (`armed` state: 0 Begin emitted, drag.open == true).
+    h.press(p, &mut build);
+    h.go(Vec2::new(p.x, p.y - 2.0), &mut build);
+    assert!(!h.bench.ui.focus_is_text());
+
+    // Queue an edit and press Enter while still held within threshold: neither may open InlineEdit
+    // or orphan `armed`.
+    queue_next.set(true);
+    h.key(Key::Enter, "", &mut build);
+    assert!(
+        !h.bench.ui.focus_is_text(),
+        "holding within DRAG_THRESHOLD must block inline edit"
+    );
+    assert_ne!(h.bench.ui.focus_key(), Some("v::value"));
+
+    // Continuing to drag past DRAG_THRESHOLD opens the real drag cleanly and commits on release.
+    let end = Vec2::new(p.x, p.y - 24.0);
+    h.go(end, &mut build);
+    h.release(end, &mut build);
+    assert!(!h.bench.ui.focus_is_text());
+    drop(build);
+    assert!(
+        v.bracketed(),
+        "calls must be strictly bracketed: {:?}",
+        v.calls
+    );
+    assert_eq!(v.count(|c| matches!(c, Call::Begin)), 1);
+    assert!(
+        v.norm > 0.50,
+        "drag after hold must move value, got {}",
+        v.norm
+    );
+}

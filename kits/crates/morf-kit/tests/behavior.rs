@@ -451,6 +451,93 @@ fn drag_value_page_up_and_page_down_coarse_step() {
 }
 
 #[test]
+fn drag_value_threshold_defers_begin_sanitizes_bounds_and_clears_on_cancel() {
+    let p = at(50.0, 50.0);
+
+    // 1. Default `threshold(0.0)` and non-finite/negative thresholds sanitize to 0.0 and emit
+    // `Begin` immediately on press.
+    for px in [0.0_f32, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let b = DragValue::vertical().threshold(px);
+        let (mut s, mut v) = (BehaviorState::default(), 0.5);
+        let out = trace(&mut s, &b, &mut v, &[down(p)]);
+        assert_eq!(
+            out,
+            vec![Edit::Begin { before: 0.5 }],
+            "threshold({px:?}) must emit Begin on press"
+        );
+        assert!(DragValue::is_open(&s));
+    }
+
+    // 2. `threshold(4.0)` stationary click (and sub-threshold jitter <= 4px) emits zero edits and
+    // disarms cleanly on release.
+    {
+        let b = DragValue::vertical().threshold(4.0);
+        let (mut s, mut v) = (BehaviorState::default(), 0.5);
+        let out = trace(
+            &mut s,
+            &b,
+            &mut v,
+            &[down(p), to(at(p.x, p.y - 3.5)), up(at(p.x, p.y - 3.5))],
+        );
+        assert!(
+            out.is_empty(),
+            "stationary/sub-threshold click must emit zero edits, got {out:?}"
+        );
+        assert!(!DragValue::is_open(&s));
+        assert!(s.live().is_none());
+        assert_eq!(v, 0.5);
+    }
+
+    // 3. Armed state clears cleanly with zero Cancel/Commit on Escape, Lost, and `enabled(false)`.
+    for cancel_case in [0_u8, 1, 2] {
+        let b = DragValue::vertical().threshold(4.0);
+        let (mut s, mut v) = (BehaviorState::default(), 0.5);
+        let press_out = trace(&mut s, &b, &mut v, &[down(p)]);
+        assert!(press_out.is_empty());
+        assert!(DragValue::is_open(&s), "armed must report open to router");
+        assert!(s.live().is_none(), "armed must not report live drag yet");
+        let cancel_out = match cancel_case {
+            0 => trace(&mut s, &b, &mut v, &[Event::key(Key::Escape)]),
+            1 => trace(&mut s, &b, &mut v, &[Event::Lost]),
+            _ => trace(&mut s, &b.enabled(false), &mut v, &[to(at(p.x, p.y - 1.0))]),
+        };
+        assert!(
+            cancel_out.is_empty(),
+            "armed cancel case {cancel_case} must emit zero Cancel/Commit, got {cancel_out:?}"
+        );
+        assert!(
+            !DragValue::is_open(&s),
+            "armed cancel case {cancel_case} must disarm"
+        );
+    }
+
+    // 4. Crossing `threshold(4.0)` opens the transaction, resets stale `at_detent`, and commits on release.
+    {
+        let detent = |n: f64, _m: Mods| ((n - 0.5).abs() < 0.03).then_some(0.5);
+        let b = DragValue::vertical()
+            .throw(100.0)
+            .threshold(4.0)
+            .snap(&detent);
+        let (mut s, mut v) = (BehaviorState::default(), 0.5);
+        // First drag onto detent so `at_detent` becomes true.
+        trace(
+            &mut s,
+            &b,
+            &mut v,
+            &[down(p), to(at(p.x, p.y - 5.0)), up(p)],
+        );
+        // Now start away from detent and cross threshold without moving onto a detent.
+        v = 0.2;
+        let out = trace(&mut s, &b, &mut v, &[down(p), to(at(p.x, p.y - 10.0))]);
+        assert!(matches!(out.first(), Some(Edit::Begin { .. })));
+        assert_eq!(s.drag_info().map(|i| i.at_detent), Some(false));
+        let end_out = trace(&mut s, &b, &mut v, &[up(at(p.x, p.y - 10.0))]);
+        assert!(matches!(end_out.as_slice(), [Edit::Commit { .. }]));
+        assert!(!DragValue::is_open(&s));
+    }
+}
+
+#[test]
 fn drag_point_maps_the_plot_holds_bounds_locks_an_axis_and_snaps() {
     let (x, y) = (Span::new(-10.0, 10.0), Span::new(0.0, 4.0));
     let b = DragPoint::new(x, y);

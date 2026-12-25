@@ -110,6 +110,7 @@ pub struct DragValue<'a> {
     wheel: bool,
     alt: AltClick,
     enabled: bool,
+    threshold: f32,
 }
 
 impl std::fmt::Debug for DragValue<'_> {
@@ -137,6 +138,7 @@ impl<'a> DragValue<'a> {
             wheel: true,
             alt: AltClick::Reset,
             enabled: true,
+            threshold: 0.0,
         }
     }
     #[must_use]
@@ -220,6 +222,13 @@ impl<'a> DragValue<'a> {
     #[must_use]
     pub const fn no_wheel(mut self) -> Self {
         self.wheel = false;
+        self
+    }
+    /// Defers `Edit::Begin` until pointer travel exceeds `px` (when not [`Self::jump`]), so a
+    /// stationary click-to-type never emits a spurious empty `Begin`/`End` host gesture.
+    #[must_use]
+    pub const fn threshold(mut self, px: f32) -> Self {
+        self.threshold = if px.is_finite() && px > 0.0 { px } else { 0.0 };
         self
     }
 
@@ -339,6 +348,7 @@ impl<'a> DragValue<'a> {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DragValueState {
     tx: Tx<f64>,
+    armed: Option<Vec2>,
     grip: Grip,
     grip_norm: f64,
     last: Vec2,
@@ -386,9 +396,15 @@ impl Behavior for DragValue<'_> {
             return Flow::default();
         }
         let open = s.tx.is_open();
+        let held = open || s.armed.is_some();
         let mut out = Vec::new();
         match *event {
-            _ if open && (event.cancels() || !self.enabled) => s.tx.cancel(value, &mut out),
+            _ if held && (event.cancels() || !self.enabled) => {
+                s.armed = None;
+                if open {
+                    s.tx.cancel(value, &mut out);
+                }
+            }
             _ if !self.enabled => return Flow::default(),
             Event::Press {
                 pos,
@@ -397,17 +413,27 @@ impl Behavior for DragValue<'_> {
                 mods,
             } => {
                 if clicks == 2 || mods.alt && self.alt == AltClick::Reset {
+                    s.armed = None;
                     s.tx.step(value, snap(self.default, 0), &mut out);
                     return Flow::used(out);
                 }
                 if mods.alt && self.alt == AltClick::Type {
+                    s.armed = None;
                     return Flow::used(out);
                 }
+                let track = self.track(pos, g);
+                if self.threshold > 0.0 && track.is_none() {
+                    s.armed = Some(pos);
+                    s.last = pos;
+                    s.last_mods = mods;
+                    s.mode = DragMode::from_mods(mods);
+                    return Flow::used(out);
+                }
+                s.armed = None;
                 s.tx.begin(*value, &mut out);
                 s.last = pos;
                 s.last_mods = mods;
                 s.mode = DragMode::from_mods(mods);
-                let track = self.track(pos, g);
                 let start = snap(track.unwrap_or(*value), 0);
                 s.grip = Grip::new(start);
                 s.grip_norm = start;
@@ -420,7 +446,22 @@ impl Behavior for DragValue<'_> {
                     s.at_detent = at_detent && (landed - start).abs() <= 1e-6;
                 }
             }
-            Event::Move { pos, mods } if open => {
+            Event::Move { pos, mods } if held => {
+                if let Some(origin) = s.armed {
+                    if distance(origin, pos) <= self.threshold {
+                        return Flow::used(out);
+                    }
+                    s.armed = None;
+                    s.tx.begin(*value, &mut out);
+                    s.last = origin;
+                    s.last_mods = mods;
+                    s.mode = DragMode::from_mods(mods);
+                    let start = snap(*value, 0);
+                    s.grip = Grip::new(start);
+                    s.grip_norm = start;
+                    let (landed, at_detent) = self.land_with_detent(start, mods);
+                    s.at_detent = at_detent && (landed - start).abs() <= 1e-6;
+                }
                 let mods_changed = mods != s.last_mods;
                 let moved = if let Some(delta) = self.delta(s.last, pos, g) {
                     s.last = pos;
@@ -454,8 +495,13 @@ impl Behavior for DragValue<'_> {
             Event::Release {
                 button: Button::Primary,
                 ..
-            } if open => s.tx.commit(&mut out),
-            Event::Wheel { delta, mods, .. } if self.wheel && !open => {
+            } if held => {
+                s.armed = None;
+                if open {
+                    s.tx.commit(&mut out);
+                }
+            }
+            Event::Wheel { delta, mods, .. } if self.wheel && !held => {
                 // Shift turns some hosts' vertical wheel sideways, so the larger axis counts.
                 let px = if delta.x.abs() > delta.y.abs() {
                     delta.x
@@ -476,7 +522,7 @@ impl Behavior for DragValue<'_> {
                     s.tx.step(value, next, &mut out);
                 }
             }
-            Event::Key { press, .. } if !open && !self.is_shortcut(*value, press.mods) => {
+            Event::Key { press, .. } if !held && !self.is_shortcut(*value, press.mods) => {
                 let next = match press.key {
                     Key::Up | Key::Right => self.stepped(*value, 1.0, press.mods),
                     Key::Down | Key::Left => self.stepped(*value, -1.0, press.mods),
@@ -496,6 +542,6 @@ impl Behavior for DragValue<'_> {
     }
 
     fn is_open(s: &DragValueState) -> bool {
-        s.tx.is_open()
+        s.tx.is_open() || s.armed.is_some()
     }
 }

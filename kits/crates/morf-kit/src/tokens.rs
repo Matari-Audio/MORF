@@ -582,7 +582,7 @@ pub struct SurfaceStyle {
 
 /// Declarative component chrome carried by [`Tokens`]: switching families or overriding fields
 /// restyles every shared component (`button`, `toggle`, `segmented`, `select`, `menu`, `entry`,
-/// `field`, `param_field`, `drawer`, `panel`, `knob`, `slider`, `fader`).
+/// `field`, `drawer`, `panel`, `knob`, `slider`, `fader`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Chrome {
     pub family: Family,

@@ -11,14 +11,14 @@ use morf_kit::{
     Face, Faces, Family, Polarity, Ranged, Tokens, Tone, Type, container, ink_text, rule, swatch,
 };
 use morf_kit_controls::{
-    FaderStyle, ToggleStyle, Variant, button, drag_value, fader, fader_meter, knob, pan_wedges,
-    segmented, slider, stepped, toggle, vslider, wedge,
+    ControlFace, EditTrigger, FaderStyle, ToggleStyle, Variant, button, drag_value, fader,
+    fader_meter, knob, pan_wedges, segmented, slider, stepped, toggle, value, vslider, wedge,
 };
 use morf_kit_data::{
     Ballistics, Heat, Scroll, Span, bars, curve_filled, db_scale, heat_ramp_obsidian, heatmap,
     meter, stereo, waveform,
 };
-use morf_kit_entry::{EntryOpts, entry, param_field};
+use morf_kit_entry::{EntryOpts, entry};
 use morf_kit_overlay::select;
 
 fn kit_assets_dir() -> PathBuf {
@@ -352,7 +352,7 @@ fn build_sliders_card(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
 fn build_shared_card(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
     let pfx = st.tag;
     let id = |s: &str| format!("{pfx}_{s}");
-    // 3. Token-styled shared components: buttons, toggles, segmented, select, param_field, entry
+    // 3. Token-styled shared components: buttons, toggles, segmented, select, pill value, entry
     let mut sw_latch = Ranged::new(id("sw_latch"), &mut st.toggle_latch, 0.0..=1.0).steps(1);
     let mut sw_lamp = Ranged::new(id("sw_lamp"), &mut st.toggle_lamp, 0.0..=1.0).steps(1);
     let mut pf_val = Ranged::new(id("pf"), &mut st.param_hz, 20.0..=20000.0)
@@ -369,7 +369,11 @@ fn build_shared_card(ui: &mut Ui, t: &Tokens, st: &mut FamilyState) -> El {
 
     let sel_opts = ["LP 12dB", "LP 24dB Ladder", "BP 12dB", "Notch 24dB"];
     let sel_resp = select(ui, t, &id("sel"), &mut st.sel, &sel_opts);
-    let pf_resp = param_field(ui, t, &mut pf_val, |s| s.parse::<f64>().ok());
+    let pf_resp = value(&mut pf_val)
+        .face(ControlFace::Pill)
+        .inline_edit()
+        .edit_trigger(EditTrigger::SingleClick)
+        .show(ui, t);
     let entry_resp = entry(
         ui,
         t,
