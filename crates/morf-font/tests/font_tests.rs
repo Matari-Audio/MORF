@@ -1777,8 +1777,14 @@ fn a_collection_reads_as_its_first_font() {
         font[at..at + 4].copy_from_slice(&(offset + HEADER).to_be_bytes());
     }
     ttc.extend(font);
-    let (one, many) = (FontFace::parse(&bytes).expect("font"), FontFace::parse(&ttc).expect("collection"));
+    let (one, many) = (
+        FontFace::parse(&bytes).expect("font"),
+        FontFace::parse(&ttc).expect("collection"),
+    );
     let gid = one.glyph_id('A');
     assert_eq!(gid, many.glyph_id('A'));
-    assert_eq!(one.outline_glyph(gid).expect("glyph"), many.outline_glyph(gid).expect("glyph"));
+    assert_eq!(
+        one.outline_glyph(gid).expect("glyph"),
+        many.outline_glyph(gid).expect("glyph")
+    );
 }

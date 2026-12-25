@@ -65,7 +65,13 @@ impl UndoStack {
     pub(crate) fn break_coalesce(&mut self) {
         self.coalesce_open = false;
     }
-    pub(crate) fn record_before_edit(&mut self, text: &str, caret: usize, anchor: usize, kind: EditKind) {
+    pub(crate) fn record_before_edit(
+        &mut self,
+        text: &str,
+        caret: usize,
+        anchor: usize,
+        kind: EditKind,
+    ) {
         if kind == EditKind::Typing
             && self.coalesce_open
             && self.undo.back().is_some_and(|e| e.kind == EditKind::Typing)
@@ -388,4 +394,3 @@ impl TextInput {
         }
     }
 }
-

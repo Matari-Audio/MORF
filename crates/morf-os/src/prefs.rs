@@ -71,7 +71,10 @@ fn high_contrast_on(settings: &str) -> bool {
         .filter_map(|line| line.split_once('='))
         .any(|(key, value)| {
             matches!(key.trim(), "gtk-theme-name" | "ColorScheme")
-                && value.to_ascii_lowercase().replace([' ', '-'], "").contains("highcontrast")
+                && value
+                    .to_ascii_lowercase()
+                    .replace([' ', '-'], "")
+                    .contains("highcontrast")
         })
 }
 
@@ -90,7 +93,11 @@ mod tests {
     fn a_high_contrast_theme_counts_whatever_its_exact_name() {
         use super::high_contrast_on;
         assert!(high_contrast_on("gtk-theme-name=HighContrastInverse"));
-        assert!(high_contrast_on("[General]\nColorScheme=Breeze High Contrast"));
-        assert!(!high_contrast_on("gtk-theme-name=Adwaita\nNote=HighContrast"));
+        assert!(high_contrast_on(
+            "[General]\nColorScheme=Breeze High Contrast"
+        ));
+        assert!(!high_contrast_on(
+            "gtk-theme-name=Adwaita\nNote=HighContrast"
+        ));
     }
 }

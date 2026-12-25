@@ -283,7 +283,10 @@ impl ComputePipelineDesc {
             return Err(FfiError::Backend("too many compute descriptor bindings"));
         }
         for (i, a) in self.bindings.iter().enumerate() {
-            if self.bindings[i + 1..].iter().any(|b| b.binding == a.binding) {
+            if self.bindings[i + 1..]
+                .iter()
+                .any(|b| b.binding == a.binding)
+            {
                 return Err(FfiError::Backend("duplicate compute descriptor binding"));
             }
         }
@@ -304,10 +307,14 @@ impl ComputeBufferDesc {
     /// Validates non-zero 4-byte-aligned buffer size against `max_storage_buffer_range`.
     pub fn validate(&self, max_storage_buffer_range: u32) -> Result<(), FfiError> {
         if self.size == 0 || !self.size.is_multiple_of(4) {
-            return Err(FfiError::Backend("compute buffer size must be non-zero and 4-byte aligned"));
+            return Err(FfiError::Backend(
+                "compute buffer size must be non-zero and 4-byte aligned",
+            ));
         }
         if max_storage_buffer_range > 0 && self.size > u64::from(max_storage_buffer_range) {
-            return Err(FfiError::Backend("compute buffer exceeds maxStorageBufferRange"));
+            return Err(FfiError::Backend(
+                "compute buffer exceeds maxStorageBufferRange",
+            ));
         }
         Ok(())
     }
@@ -347,10 +354,7 @@ pub enum ComputeBinding {
     /// Binds a registered storage-designated atlas texture as a `STORAGE_IMAGE` write target.
     /// The backend transitions it `SHADER_READ_ONLY_OPTIMAL -> GENERAL` before dispatch and
     /// `GENERAL -> SHADER_READ_ONLY_OPTIMAL` (`SHADER_WRITE -> SHADER_READ`) after the batch.
-    StorageImage {
-        binding: u32,
-        atlas: AtlasTextureId,
-    },
+    StorageImage { binding: u32, atlas: AtlasTextureId },
 }
 
 /// One compute shader dispatch submitted through the generic compute hook.
@@ -420,14 +424,23 @@ mod tests {
             "main",
             64,
             vec![
-                ComputeBindingDesc { binding: 0, kind: ComputeBindingKind::StorageBuffer },
-                ComputeBindingDesc { binding: 1, kind: ComputeBindingKind::StorageImage },
+                ComputeBindingDesc {
+                    binding: 0,
+                    kind: ComputeBindingKind::StorageBuffer,
+                },
+                ComputeBindingDesc {
+                    binding: 1,
+                    kind: ComputeBindingKind::StorageImage,
+                },
             ],
         );
         assert!(desc.validate().is_ok());
 
         // Duplicate binding rejected.
-        desc.bindings.push(ComputeBindingDesc { binding: 1, kind: ComputeBindingKind::StorageBuffer });
+        desc.bindings.push(ComputeBindingDesc {
+            binding: 1,
+            kind: ComputeBindingKind::StorageBuffer,
+        });
         assert!(desc.validate().is_err());
         desc.bindings.pop();
 
@@ -471,7 +484,8 @@ mod tests {
         assert!(desc.validate().is_ok());
 
         // Empty payload rejected.
-        let empty = ComputePipelineDesc::new(ComputePipelineId(3), "main", [256, 1, 1], 0, Vec::new());
+        let empty =
+            ComputePipelineDesc::new(ComputePipelineId(3), "main", [256, 1, 1], 0, Vec::new());
         assert!(empty.validate().is_err());
 
         // HLSL-only pipeline with valid DXBC accepted; bad DXBC magic rejected.
@@ -479,18 +493,54 @@ mod tests {
         dxbc[..4].copy_from_slice(b"DXBC");
         let dxbc_ok = empty.clone().with_dxbc_cs50(dxbc);
         assert!(dxbc_ok.validate().is_ok());
-        assert!(empty.clone().with_dxbc_cs50(&b"NOPE"[..]).validate().is_err());
+        assert!(
+            empty
+                .clone()
+                .with_dxbc_cs50(&b"NOPE"[..])
+                .validate()
+                .is_err()
+        );
 
         // Partial zero workgroup_size rejected.
-        let bad_wg = empty.with_msl("kernel void k() {}", "k").with_workgroup_size([256, 0, 1]);
+        let bad_wg = empty
+            .with_msl("kernel void k() {}", "k")
+            .with_workgroup_size([256, 0, 1]);
         assert!(bad_wg.validate().is_err());
     }
 
     #[test]
     fn buffer_desc_validation_enforces_alignment_and_range() {
-        assert!(ComputeBufferDesc { id: ComputeBufferId(0), size: 0 }.validate(1024).is_err());
-        assert!(ComputeBufferDesc { id: ComputeBufferId(0), size: 6 }.validate(1024).is_err());
-        assert!(ComputeBufferDesc { id: ComputeBufferId(0), size: 2048 }.validate(1024).is_err());
-        assert!(ComputeBufferDesc { id: ComputeBufferId(0), size: 1024 }.validate(1024).is_ok());
+        assert!(
+            ComputeBufferDesc {
+                id: ComputeBufferId(0),
+                size: 0
+            }
+            .validate(1024)
+            .is_err()
+        );
+        assert!(
+            ComputeBufferDesc {
+                id: ComputeBufferId(0),
+                size: 6
+            }
+            .validate(1024)
+            .is_err()
+        );
+        assert!(
+            ComputeBufferDesc {
+                id: ComputeBufferId(0),
+                size: 2048
+            }
+            .validate(1024)
+            .is_err()
+        );
+        assert!(
+            ComputeBufferDesc {
+                id: ComputeBufferId(0),
+                size: 1024
+            }
+            .validate(1024)
+            .is_ok()
+        );
     }
 }

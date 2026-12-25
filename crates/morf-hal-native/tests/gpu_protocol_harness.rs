@@ -591,7 +591,10 @@ fn dry_run_verifier_validates_union_stroke_against_root_bounds() {
             batch: false,
             window: [78, 32, 81, 39],
         }),
-        Err(FfiError::InvalidDimensions { width: 3, height: 7 })
+        Err(FfiError::InvalidDimensions {
+            width: 3,
+            height: 7
+        })
     );
     exec.pop_layer(0).expect("pop");
     exec.end_render_pass().expect("end");

@@ -12,11 +12,13 @@ enum SlotState {
 }
 
 fn make_records(id: u32, len: usize) -> Vec<GpuStyle> {
-    (0..len).map(|k| GpuStyle {
-        fill_linear: [id as f32, k as f32, (id ^ (k as u32)) as f32, 1.0],
-        border_linear: [len as f32, 0.0, 0.0, 0.0],
-        specular_linear: [2.0, 1.0, 0.0, 0.0],
-    }).collect()
+    (0..len)
+        .map(|k| GpuStyle {
+            fill_linear: [id as f32, k as f32, (id ^ (k as u32)) as f32, 1.0],
+            border_linear: [len as f32, 0.0, 0.0, 0.0],
+            specular_linear: [2.0, 1.0, 0.0, 0.0],
+        })
+        .collect()
 }
 
 #[test]
@@ -28,7 +30,12 @@ fn record_arena_matches_dense_slot_oracle_across_random_lifecycle() {
     let mut live: Vec<(u32, Range<u32>, Vec<GpuStyle>)> = Vec::new();
 
     let mut seed = 0x517c_c1b7_2722_0a95u64;
-    let mut next = || -> u64 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    let mut next = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
     let mut next_id = 1u32;
     let mut frame = 0u64;
 
@@ -37,7 +44,9 @@ fn record_arena_matches_dense_slot_oracle_across_random_lifecycle() {
             // End-of-frame: apply staged uploads to simulated DEVICE_LOCAL buffer, then advance frame & reclaim.
             for up in arena.pending_uploads() {
                 let end = up.dst_slot as usize + up.records.len();
-                if device_buf.len() < end { device_buf.resize(end, GpuStyle::default()); }
+                if device_buf.len() < end {
+                    device_buf.resize(end, GpuStyle::default());
+                }
                 device_buf[up.dst_slot as usize..end].copy_from_slice(up.records);
             }
             arena.mark_sent();
@@ -46,13 +55,21 @@ fn record_arena_matches_dense_slot_oracle_across_random_lifecycle() {
             // Verify every live allocation's bytes in the simulated DEVICE_LOCAL buffer remain intact.
             for (id, range, expected) in &live {
                 let got = &device_buf[range.start as usize..range.end as usize];
-                assert_eq!(got, expected.as_slice(), "step {step}: live allocation {id} corrupted in device buffer");
+                assert_eq!(
+                    got,
+                    expected.as_slice(),
+                    "step {step}: live allocation {id} corrupted in device buffer"
+                );
             }
 
             frame += 1;
             arena.reclaim(frame);
             for slot in &mut oracle {
-                if let SlotState::Retired(until) = *slot && frame >= until { *slot = SlotState::Free; }
+                if let SlotState::Retired(until) = *slot
+                    && frame >= until
+                {
+                    *slot = SlotState::Free;
+                }
             }
         }
 
@@ -64,12 +81,25 @@ fn record_arena_matches_dense_slot_oracle_across_random_lifecycle() {
             let recs = make_records(id, len);
             let range = arena.alloc_and_stage(&recs);
             assert_eq!((range.end - range.start) as usize, len);
-            assert!(range.end <= arena.tail(), "step {step}: range {range:?} past tail {}", arena.tail());
+            assert!(
+                range.end <= arena.tail(),
+                "step {step}: range {range:?} past tail {}",
+                arena.tail()
+            );
 
-            if oracle.len() < range.end as usize { oracle.resize(range.end as usize, SlotState::Free); }
-            for (off, slot) in oracle[range.start as usize..range.end as usize].iter_mut().enumerate() {
+            if oracle.len() < range.end as usize {
+                oracle.resize(range.end as usize, SlotState::Free);
+            }
+            for (off, slot) in oracle[range.start as usize..range.end as usize]
+                .iter_mut()
+                .enumerate()
+            {
                 let idx = range.start as usize + off;
-                assert_eq!(*slot, SlotState::Free, "step {step} frame {frame}: slot {idx} reused while {slot:?}");
+                assert_eq!(
+                    *slot,
+                    SlotState::Free,
+                    "step {step} frame {frame}: slot {idx} reused while {slot:?}"
+                );
                 *slot = SlotState::Live(id);
             }
             live.push((id, range, recs));
@@ -85,13 +115,23 @@ fn record_arena_matches_dense_slot_oracle_across_random_lifecycle() {
     }
 
     // Drain every remaining live allocation and advance past LAG: tail must retract to 0 with 0 fragments.
-    for (_, range, _) in live.drain(..) { arena.retire(range, frame); }
+    for (_, range, _) in live.drain(..) {
+        arena.retire(range, frame);
+    }
     for _ in 0..LAG {
         frame += 1;
         arena.reclaim(frame);
     }
-    assert_eq!(arena.tail(), 0, "tail failed to retract to 0 after full drain");
-    assert_eq!(arena.free_fragment_count(), 0, "free list retained fragments after full drain");
+    assert_eq!(
+        arena.tail(),
+        0,
+        "tail failed to retract to 0 after full drain"
+    );
+    assert_eq!(
+        arena.free_fragment_count(),
+        0,
+        "free list retained fragments after full drain"
+    );
 }
 
 #[test]
@@ -101,14 +141,21 @@ fn record_arena_coalesces_left_right_and_both_neighbours() {
     let b = arena.alloc(4);
     let c = arena.alloc(4);
     let d = arena.alloc(4); // pinned tail sentinel
-    assert_eq!((a.clone(), b.clone(), c.clone(), d.clone()), (0..4, 4..8, 8..12, 12..16));
+    assert_eq!(
+        (a.clone(), b.clone(), c.clone(), d.clone()),
+        (0..4, 4..8, 8..12, 12..16)
+    );
 
     // Free a and c first (two disjoint fragments), then b (bridges both -> one 12-slot fragment).
     arena.retire(a, 0);
     arena.retire(c, 0);
     assert_eq!(arena.free_fragment_count(), 2);
     arena.retire(b, 0);
-    assert_eq!(arena.free_fragment_count(), 1, "middle free must coalesce both left and right neighbours");
+    assert_eq!(
+        arena.free_fragment_count(),
+        1,
+        "middle free must coalesce both left and right neighbours"
+    );
     assert_eq!(arena.tail(), 16);
 
     // A 12-slot allocation must fit inside the coalesced 0..12 hole without growing tail.

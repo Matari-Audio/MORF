@@ -418,7 +418,11 @@ fn oversized_glyph_backdrop_blur_and_scale_edge_cases() {
     };
     r2.render_scene(&scene_b, &mut pix2);
     let dmg = r2.last_damage_rects();
-    assert_eq!(dmg.len(), 1, "expected single localized blur damage rect, got {dmg:?}");
+    assert_eq!(
+        dmg.len(),
+        1,
+        "expected single localized blur damage rect, got {dmg:?}"
+    );
     assert!(
         dmg[0].x <= 40.0
             && dmg[0].y <= 40.0
@@ -432,7 +436,11 @@ fn oversized_glyph_backdrop_blur_and_scale_edge_cases() {
     );
     let (mut r2_fresh, mut pix2_fresh) = (SoftwareRenderer::new(300, 200), Pixmap::new(300, 200));
     r2_fresh.render_scene(&scene_b, &mut pix2_fresh);
-    assert_eq!(pix2.data(), pix2_fresh.data(), "localized backdrop blur render must match fresh render bit-for-bit");
+    assert_eq!(
+        pix2.data(),
+        pix2_fresh.data(),
+        "localized backdrop blur render must match fresh render bit-for-bit"
+    );
 
     let (mut r3, mut pix3) = (SoftwareRenderer::new(200, 100), Pixmap::new(200, 100));
     r3.render_scene_scaled(

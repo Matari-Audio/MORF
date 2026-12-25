@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use morf::raw::Focus as _;
 use morf::prelude::*;
+use morf::raw::Focus as _;
 use morf::raw::*;
 
 fn ptr_move(p: Vec2) -> Input {
@@ -50,7 +50,11 @@ fn backdrop_blur_and_glass_render_blurred_backdrop() {
         block(50.0, 60.0).fill(Color::from_rgba8(240, 40, 40, 255)),
         block(50.0, 60.0).fill(Color::from_rgba8(20, 40, 240, 255)),
     ];
-    let glass_card = block(60.0, 40.0).fill(Color::from_rgba8(24, 28, 36, 175)).backdrop_blur(14.0).radius(14.0).overlay_at(20.0, 10.0);
+    let glass_card = block(60.0, 40.0)
+        .fill(Color::from_rgba8(24, 28, 36, 175))
+        .backdrop_blur(14.0)
+        .radius(14.0)
+        .overlay_at(20.0, 10.0);
     let tree = stack![seam_bg, glass_card];
     let frame = ui.frame(tree, Some(vp), Input::default(), 0.016).unwrap();
 
