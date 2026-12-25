@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["crates/morf-verify", "kits", "shade", "tools/morf-shader-xtask"]
+exclude = ["crates/morf-verify", "kits", "shade"]
 members = [
     "crates/morf-core",
     "crates/morf-theme",

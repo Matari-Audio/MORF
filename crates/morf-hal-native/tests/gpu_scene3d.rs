@@ -19,9 +19,8 @@ use morf_hal_native::{
     VertexAttribute, VertexBufferLayout, VertexFormat, assemble_spirv,
 };
 
-/// Naga-baked SPIR-V 1.3 shader module (`vs_main` + `fs_main`) from `tools/morf-shader-xtask`.
-const UNLIT_TRIANGLE_SPV: &[u8] =
-    include_bytes!("../../../tools/morf-shader-xtask/generated/unlit_triangle.spv");
+/// Pre-baked SPIR-V 1.3 shader module (`vs_main` + `fs_main`) for Scene3D smoke tests.
+const UNLIT_TRIANGLE_SPV: &[u8] = include_bytes!("unlit_triangle.spv");
 
 /// Minimal SPIR-V 1.3 vertex shader:
 /// - `@location(0)` `vec4` clip-space position
