@@ -325,7 +325,8 @@ pub fn action_menu_at<M>(
     let mut items: Vec<MenuItem<M>> = items.into_iter().collect();
     let mut state = std::mem::take(ui.local::<MenuState>(popup));
     // A caller may also close a menu by no longer calling for it.
-    if *open && (!state.open || ui.rect(popup).is_none()) {
+    let opening = *open && (!state.open || ui.rect(popup).is_none());
+    if opening {
         claim_active_popup(ui, popup);
         state = MenuState {
             open: true,
@@ -344,7 +345,7 @@ pub fn action_menu_at<M>(
     *open &= !items.is_empty();
 
     let mut picked = None;
-    if *open {
+    if *open && !opening {
         let shown = levels(base, &items, &mut state.path);
         picked = steer(ui, &shown, &mut state, place.columns.max(1));
         *open = picked.as_deref().is_none_or(|path| stays(&items, path));

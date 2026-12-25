@@ -182,6 +182,38 @@ fn the_keyboard_goes_back_to_what_opened_the_menu() {
     assert_eq!(h.bench.ui.focus_key(), Some("edit"));
 }
 
+#[test]
+fn opening_with_enter_keeps_selected_menu_open() {
+    let t = Tokens::studio();
+    let mut open = false;
+    let picked = std::cell::Cell::new(None);
+    let mut build = |ui: &mut Ui| {
+        if activated(ui, "mode") {
+            open = !open;
+        }
+        let choices = [item("LFO", "lfo").selected(true), item("Envelope", "env")];
+        let (menu, chosen) = action_menu(ui, &t, "mode", &mut open, choices);
+        if chosen.is_some() {
+            picked.set(chosen);
+        }
+        let mut anchor = block(60.0, 20.0).focusable().id("mode");
+        anchor.children.push(menu);
+        col([anchor]).pad(10.0)
+    };
+    let mut h = Host::new(&mut build);
+    h.key(Key::Tab, "", &mut build);
+    h.key(Key::Enter, "", &mut build);
+    assert!(
+        h.bench.ui.rect("mode:menu").is_some(),
+        "Enter that opens a menu with a selected item must not immediately pick and close it"
+    );
+    assert_eq!(picked.get(), None);
+    h.key(Key::Down, "", &mut build);
+    h.key(Key::Enter, "", &mut build);
+    assert_eq!(picked.get(), Some("env"));
+    assert!(h.bench.ui.rect("mode:menu").is_none());
+}
+
 /// Drags `id` by `by` and lets go.
 fn drag(h: &mut Host, id: &str, by: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
     let p = h.centre(id);
