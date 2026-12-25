@@ -98,17 +98,33 @@ pub fn apply_studio_fonts(tokens: &mut Tokens) {
     tokens.fonts.brand = faces.brand;
 }
 
-/// The two colours that [`spectrum2_dark`] is derived from, for a user to change.
+/// The colours of the default look: Adobe Spectrum 2 dark, gray-50 ground and blue-900 accent.
 #[must_use]
 pub fn spectrum2_dark_spec() -> ThemeSpec {
     ThemeSpec::new(Color::from_rgb8(27, 27, 27), Color::from_rgb8(86, 129, 255))
 }
 
-/// Adobe Spectrum 2 dark in the studio faces: gray-50 ground, blue-900 accent, square corners.
+/// [`spectrum2_dark_spec`] on a light ground.
+#[must_use]
+pub fn spectrum2_light_spec() -> ThemeSpec {
+    ThemeSpec::new(
+        Color::from_rgb8(233, 233, 233),
+        Color::from_rgb8(59, 99, 251),
+    )
+}
+
+/// The default look, [`spectrum2`] in [`spectrum2_dark_spec`].
 #[must_use]
 pub fn spectrum2_dark() -> Tokens {
+    spectrum2(spectrum2_dark_spec())
+}
+
+/// The default look in the colours of `spec`: the studio faces, one for names and numbers, and
+/// square corners.
+#[must_use]
+pub fn spectrum2(spec: ThemeSpec) -> Tokens {
     let mut t = tokens_from_style(&Style {
-        spec: spectrum2_dark_spec(),
+        spec,
         body_px: 12.0,
         radii: Radii {
             control: 0.0,
@@ -118,6 +134,7 @@ pub fn spectrum2_dark() -> Tokens {
         ..Style::STUDIO
     });
     apply_studio_fonts(&mut t);
+    t.fonts.mono.clone_from(&t.fonts.body);
     t
 }
 
