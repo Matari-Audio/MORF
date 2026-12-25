@@ -26,8 +26,6 @@
 //! MORF_REQUIRE_GPU=1 build-slot cargo test --release -p moose-morf --features vulkan-ffi \
 //!     --test frame_bench -- --ignored --nocapture
 //! ```
-//!
-//! The old-MORF side of the comparison is `docs/specs/render-perf/old_morf_frame_bench.rs`.
 #![cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
 
 use std::alloc::{GlobalAlloc, Layout, System};

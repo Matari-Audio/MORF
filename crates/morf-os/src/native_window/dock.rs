@@ -3,13 +3,59 @@
 
 use crate::shell::{DockEdge, DockOptions, MAX_DOCK_THICKNESS_PX, MIN_DOCK_THICKNESS_PX};
 
+/// Style of a parentless top-level window opened via [`super::NativeWindow::open_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TopLevelKind {
+    /// Floating utility / plugin tool window (default for DAW popups and floating plugin editors).
+    #[default]
+    Utility,
+    /// Standalone desktop application window: normal WM frame, app activation on macOS,
+    /// Per-Monitor V2 DPI awareness and thread-wide message pumping on Windows, opaque-black
+    /// background on X11, and logical-point initial dimensions on all backends.
+    Standalone,
+}
+
+/// Interactive resize constraints for a top-level window, in logical points.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowResizeLimits {
+    /// Minimum client size in logical points (`None` = unconstrained).
+    pub min_size: Option<(u32, u32)>,
+    /// Maximum client size in logical points (`None` = unconstrained).
+    pub max_size: Option<(u32, u32)>,
+    /// Resize step increment in logical points (`None` = 1 pt).
+    pub size_increment: Option<(u32, u32)>,
+    /// Locked client aspect ratio `(width, height)` (`None` = unconstrained).
+    pub aspect_ratio: Option<(u32, u32)>,
+}
+
 /// Options passed to [`super::NativeWindow::open_with_options`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowOpenOptions {
     /// When `Some`, opens a top-level window docked to the requested desktop edge.
     pub dock: Option<DockOptions>,
     /// Requested window backdrop (clamped to platform capabilities via [`crate::Backdrop::grant`]).
     pub backdrop: crate::Backdrop,
+    /// Top-level window kind when opened without a parent.
+    pub kind: TopLevelKind,
+    /// Whether a top-level window allows interactive user resizing (ignored for docks/embedded).
+    pub resizable: bool,
+    /// Whether a resizable top-level window exposes maximize / zoom controls.
+    pub maximizable: bool,
+    /// Initial resize limits in logical points for a top-level window.
+    pub limits: WindowResizeLimits,
+}
+
+impl Default for WindowOpenOptions {
+    fn default() -> Self {
+        Self {
+            dock: None,
+            backdrop: crate::Backdrop::default(),
+            kind: TopLevelKind::Utility,
+            resizable: true,
+            maximizable: true,
+            limits: WindowResizeLimits::default(),
+        }
+    }
 }
 
 /// Builds a clean lowercase ASCII slug for `zwlr_layer_shell_v1::get_layer_surface`

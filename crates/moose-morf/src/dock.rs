@@ -1683,6 +1683,7 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
                 WindowOpenOptions {
                     dock: dock_opts,
                     backdrop: spec.backdrop,
+                    ..WindowOpenOptions::default()
                 },
             );
             let built = win_res.and_then(|mut win| {

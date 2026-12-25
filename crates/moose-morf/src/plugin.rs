@@ -2146,6 +2146,9 @@ impl PluginEditor {
         min: (u32, u32),
         view: impl Fn(PluginContext, EditorWindows) -> V + Send + Sync + 'static,
     ) -> Self {
+        moose_core::editor::register_standalone_window_host(
+            crate::standalone::standalone_window_host,
+        );
         let min = (min.0.max(1), min.1.max(1));
         let size = (size.0.max(min.0), size.1.max(min.1));
         let build = move |ctx: PluginContext, wins: EditorWindows| -> Box<dyn View> {
@@ -2822,6 +2825,7 @@ impl PluginEditor {
                     let win_opts = WindowOpenOptions {
                         dock: opts.dock.clone(),
                         backdrop: opts.backdrop,
+                        ..WindowOpenOptions::default()
                     };
                     let open_res =
                         NativeWindow::open_with_options(parent, pw, ph, &opts.title, win_opts)
@@ -3129,6 +3133,7 @@ impl PluginEditor {
             WindowOpenOptions {
                 dock: None,
                 backdrop: self.backdrop,
+                ..WindowOpenOptions::default()
             },
         );
         self.open_embedded_window_full(
@@ -3225,6 +3230,7 @@ impl PluginEditor {
                 WindowOpenOptions {
                     dock: Some(dock),
                     backdrop: self.backdrop,
+                    ..WindowOpenOptions::default()
                 },
             );
             self.open_embedded_window_full(
@@ -3726,6 +3732,10 @@ impl Editor for PluginEditor {
         ed.tick(1.0 / 60.0).ok()?;
         let px = ed.pixmap();
         Some((px.data().to_vec(), px.width(), px.height()))
+    }
+
+    fn standalone_window_host(&self) -> Option<Box<dyn moose_core::editor::StandaloneWindowHost>> {
+        Some(crate::standalone::standalone_window_host())
     }
 }
 
