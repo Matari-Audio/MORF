@@ -20,8 +20,8 @@ use morf_hal_native::resilience::{
 };
 use morf_hal_native::{
     AdapterFilter, AtlasTextureDesc, AtlasTextureId, BlendMode, FfiError, FrameDamage, GpuFrame,
-    GpuPresenter, GpuSubmitError, NativeSurface, pending_glyph_curve_uploads,
-    pending_ramp_atlas_uploads,
+    GpuFrameEffects, GpuPresenter, GpuSubmitError, NativeSurface, RecordUpload,
+    pending_glyph_curve_uploads, pending_ramp_atlas_uploads,
 };
 pub use morf_hal_native::{
     ComputeAccess, ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc,
@@ -754,6 +754,8 @@ pub struct MorfEditor<V: View> {
     gpu_state: GpuState,
     #[cfg(test)]
     allow_cpu_fallback: bool,
+    #[cfg(test)]
+    test_surface_handle: Option<RawSurfaceHandle>,
     /// Re-present the whole frame on the GPU (an `Expose` while the swapchain owns the window).
     gpu_force_full: bool,
     /// Whether the last hardware-dispatched GPU frame used effects (layers, backdrops, shaders, or non-SrcOver blend).
@@ -1887,6 +1889,8 @@ impl<V: View> MorfEditor<V> {
             gpu_state: GpuState::NeedsFull,
             #[cfg(test)]
             allow_cpu_fallback: false,
+            #[cfg(test)]
+            test_surface_handle: None,
             gpu_force_full: false,
             last_gpu_had_effects: false,
             eff_scale: scale as f32,
@@ -2617,7 +2621,7 @@ impl<V: View> MorfEditor<V> {
                     return Ok(false);
                 }
                 let _stage = probe.enter_static_stage(WatchdogStage::UiPresent);
-                self.detach_win32_gpu_surface_for_cpu_fallback();
+                self.detach_win32_gpu_surface_for_cpu_fallback(None);
                 self.present_cpu()?;
             }
             if !self.first_frame_reported {
@@ -2694,13 +2698,21 @@ impl<V: View> MorfEditor<V> {
             .present_rgba8(self.phys_width, self.phys_height, self.pixmap.data())
     }
 
+    fn raw_surface_handle(&self) -> Option<RawSurfaceHandle> {
+        #[cfg(test)]
+        if let Some(handle) = self.test_surface_handle {
+            return Some(handle);
+        }
+        self.window.raw_surface_handle()
+    }
+
     /// True ONLY when a live Wayland `wl_surface` is still attached to a hardware GPU swapchain.
     /// Windows, macOS, X11, and detached/lost surfaces can always present via `present_cpu()`.
     fn has_live_wayland_gpu_surface(&self) -> bool {
         should_skip_cpu_present_for_wayland(
             self.gpu_surface_attached,
             self.gpu.capabilities().backend,
-            self.window.raw_surface_handle(),
+            self.raw_surface_handle(),
         )
     }
 
@@ -2720,15 +2732,17 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
-    /// Detaches any attached GPU swapchain surface on fatal GPU failure / device-lost so CPU
-    /// presentation can take over cleanly without leaving `gpu_surface_attached` latched.
-    fn detach_gpu_surface(&mut self, reason: &str) {
+    /// Detaches any attached GPU swapchain surface so CPU presentation can take over cleanly
+    /// without leaving `gpu_surface_attached` latched.
+    fn detach_surface_inner(&mut self, reason: &str, record_failure: bool) {
         if self.gpu_surface_attached {
             self.gpu.detach_surface();
             self.gpu_surface_attached = false;
             diagnostics::log_event("warn", "gpu.surface_detached", reason);
-            self.record_gpu_failure("gpu.surface_detached", reason);
-            if self.window.raw_surface_handle().is_some() {
+            if record_failure {
+                self.record_gpu_failure("gpu.surface_detached", reason);
+            }
+            if self.raw_surface_handle().is_some() {
                 let hz = self
                     .window
                     .refresh_hz()
@@ -2746,16 +2760,24 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
+    fn detach_gpu_surface(&mut self, reason: &str) {
+        self.detach_surface_inner(reason, true);
+    }
+
     /// On Windows, GDI `StretchDIBits` is occluded behind a live DXGI Flip/DirectComposition surface.
     /// Detach the swapchain before CPU presentation and mark it for clean re-attachment if GPU resumes.
-    fn detach_win32_gpu_surface_for_cpu_fallback(&mut self) {
+    /// Pass `Some(reason)` on GPU failure, or `None` for benign CPU fallback (skips `gpu_failure`).
+    fn detach_win32_gpu_surface_for_cpu_fallback(&mut self, failure_reason: Option<&str>) {
         if self.gpu_surface_attached
             && matches!(
-                self.window.raw_surface_handle(),
+                self.raw_surface_handle(),
                 Some(RawSurfaceHandle::Win32 { .. })
             )
         {
-            self.detach_gpu_surface("win32_cpu_fallback");
+            self.detach_surface_inner(
+                failure_reason.unwrap_or("win32_cpu_fallback"),
+                failure_reason.is_some(),
+            );
             self.gpu_surface_needs_reattach = true;
         }
     }
@@ -2776,7 +2798,7 @@ impl<V: View> MorfEditor<V> {
                     self.last_gpu_receipt = None;
                     self.gpu_reattach_attempts = 0;
                     self.gpu_surface_attached = false;
-                    if self.window.raw_surface_handle().is_some() {
+                    if self.raw_surface_handle().is_some() {
                         self.gpu_surface_needs_reattach = true;
                     }
                     self.driver.mark_dirty();
@@ -2910,7 +2932,7 @@ impl<V: View> MorfEditor<V> {
             // Vulkan swapchain (including while in `CpuFallback`), or the compositor disconnects us.
             return Ok(());
         }
-        self.detach_win32_gpu_surface_for_cpu_fallback();
+        self.detach_win32_gpu_surface_for_cpu_fallback(None);
         self.present_cpu()
     }
 
@@ -3386,7 +3408,7 @@ impl<V: View> MorfEditor<V> {
             if matches!(
                 cause,
                 FallbackCause::SubmitFailed | FallbackCause::NotDispatched
-            ) && self.window.raw_surface_handle().is_some()
+            ) && self.raw_surface_handle().is_some()
             {
                 let reason = match cause {
                     FallbackCause::SubmitFailed => "runtime.submit_failed",
@@ -3429,6 +3451,20 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn draw_gpu_frame(&mut self, eff_scale: f32) -> bool {
+        self.draw_gpu_frame_with(eff_scale, |gpu, frame, rec_uploads, fx| {
+            gpu.submit_frame_full(frame, rec_uploads, fx)
+        })
+    }
+
+    fn draw_gpu_frame_with<F>(&mut self, eff_scale: f32, mut submit: F) -> bool
+    where
+        F: FnMut(
+            &mut GpuPresenter,
+            &GpuFrame<'_>,
+            &[RecordUpload<'_>],
+            &GpuFrameEffects<'_>,
+        ) -> Result<GpuSubmitReceipt, GpuSubmitError>,
+    {
         if !self.window.surface_ready() {
             self.deferred_present_until_ready = true;
             self.gpu_force_full = true;
@@ -3673,143 +3709,92 @@ impl<V: View> MorfEditor<V> {
         let has_queued_compute = !pending_receipts.is_empty() || !pending_uploads.is_empty();
         self.sync_compute_handle();
         let mut damage = damage;
-        let mut curve_uploads = self.gpu_encoder.glyph_curves().dirty_rows().is_some();
-        let mut ramp_uploads = !self.gpu_encoder.ramp_atlas().dirty_rows().is_empty();
-        let mut image_uploads = self.gpu_encoder.images().pending_bytes() > 0;
-        let mut data_uploads = self.gpu_encoder.data().pending_bytes() > 0;
-        let mut has_records = self.gpu_encoder.record_arena().has_pending();
-        let submit_res = {
-            let mut uploads: Vec<_> = pending_glyph_curve_uploads(
-                self.gpu_encoder.glyph_curves(),
-                AtlasTextureId::GLYPH_CURVES,
-                &mut self.curve_staging,
-            )
-            .into_iter()
-            .collect();
-            uploads.extend(pending_ramp_atlas_uploads(
-                self.gpu_encoder.ramp_atlas(),
-                AtlasTextureId::COLOR_RAMP,
-                &mut self.ramp_staging,
-            ));
-            uploads.extend(self.gpu_encoder.images().uploads(AtlasTextureId::IMAGES));
-            uploads.extend(self.gpu_encoder.data().uploads(AtlasTextureId::SHADER_DATA));
-            // Nothing changed: an attached swapchain already shows the last frame, so the CPU blit must not draw over it.
-            if matches!(damage, FrameDamage::None)
-                && uploads.is_empty()
-                && !has_records
-                && !has_queued_compute
-            {
-                return self.gpu_target();
-            }
-            let (prims, styles) = if matches!(damage, FrameDamage::None) {
-                (&[][..], &[][..])
-            } else {
-                (self.gpu_encoder.prims(), self.gpu_encoder.styles())
-            };
-            let clear_color = matches!(damage, FrameDamage::Full).then(|| {
-                self.gpu_encoder
-                    .cover()
-                    .unwrap_or(self.renderer.clear_color())
-            });
-            #[cfg(feature = "hot-reload")]
-            let resolved_shaders = self.hot_reload.resolve_gpu_list(self.gpu_encoder.shaders());
-            #[cfg(feature = "hot-reload")]
-            let shaders = resolved_shaders.as_slice();
-            #[cfg(not(feature = "hot-reload"))]
-            let shaders = self.gpu_encoder.shaders();
-            let rec_uploads: Vec<_> = if has_records {
-                self.gpu_encoder.record_arena().pending_uploads().collect()
-            } else {
-                Vec::new()
-            };
-            let fx = self.gpu_encoder.effects();
-            self.gpu
-                .set_glyph_curve_generation(self.gpu_encoder.glyph_curves().generation());
-            match self.gpu.submit_frame_full(
-                &GpuFrame {
-                    damage,
-                    prims,
-                    styles,
-                    atlas_uploads: &uploads,
-                    viewport: [pw, ph],
-                    clear_color,
-                    shaders,
-                },
-                &rec_uploads,
-                &fx,
-            ) {
-                Err(GpuSubmitError::Ffi(FfiError::NeedsFullFrame))
-                    if !matches!(damage, FrameDamage::Full) =>
+        let (submit_res, curves, ramps, images, data, records) = loop {
+            let curves = self.gpu_encoder.glyph_curves().dirty_rows().is_some();
+            let ramps = !self.gpu_encoder.ramp_atlas().dirty_rows().is_empty();
+            let images = self.gpu_encoder.images().pending_bytes() > 0;
+            let data = self.gpu_encoder.data().pending_bytes() > 0;
+            let records = self.gpu_encoder.record_arena().has_pending();
+            let res = {
+                let mut uploads: Vec<_> = pending_glyph_curve_uploads(
+                    self.gpu_encoder.glyph_curves(),
+                    AtlasTextureId::GLYPH_CURVES,
+                    &mut self.curve_staging,
+                )
+                .into_iter()
+                .collect();
+                uploads.extend(pending_ramp_atlas_uploads(
+                    self.gpu_encoder.ramp_atlas(),
+                    AtlasTextureId::COLOR_RAMP,
+                    &mut self.ramp_staging,
+                ));
+                uploads.extend(self.gpu_encoder.images().uploads(AtlasTextureId::IMAGES));
+                uploads.extend(self.gpu_encoder.data().uploads(AtlasTextureId::SHADER_DATA));
+                // Nothing changed: an attached swapchain already shows the last frame, so the CPU blit must not draw over it.
+                if matches!(damage, FrameDamage::None)
+                    && uploads.is_empty()
+                    && !records
+                    && !has_queued_compute
                 {
-                    drop((rec_uploads, uploads));
-                    self.gpu_encoder.set_cull(None);
-                    if !self.encode_gpu(eff_scale, [pw, ph], None) {
-                        self.gpu.clear_queued_compute();
-                        if has_queued_compute {
-                            self.fallbacks.compute_failed += 1;
-                            self.compute.record_failure(
-                                "full-frame retry encode failed with queued compute".to_owned(),
-                            );
-                        }
-                        return false;
-                    }
-                    damage = FrameDamage::Full;
-                    curve_uploads = self.gpu_encoder.glyph_curves().dirty_rows().is_some();
-                    ramp_uploads = !self.gpu_encoder.ramp_atlas().dirty_rows().is_empty();
-                    image_uploads = self.gpu_encoder.images().pending_bytes() > 0;
-                    data_uploads = self.gpu_encoder.data().pending_bytes() > 0;
-                    has_records = self.gpu_encoder.record_arena().has_pending();
-                    let mut retry_uploads: Vec<_> = pending_glyph_curve_uploads(
-                        self.gpu_encoder.glyph_curves(),
-                        AtlasTextureId::GLYPH_CURVES,
-                        &mut self.curve_staging,
-                    )
-                    .into_iter()
-                    .collect();
-                    retry_uploads.extend(pending_ramp_atlas_uploads(
-                        self.gpu_encoder.ramp_atlas(),
-                        AtlasTextureId::COLOR_RAMP,
-                        &mut self.ramp_staging,
-                    ));
-                    retry_uploads.extend(self.gpu_encoder.images().uploads(AtlasTextureId::IMAGES));
-                    retry_uploads
-                        .extend(self.gpu_encoder.data().uploads(AtlasTextureId::SHADER_DATA));
-                    let clear_color = Some(
-                        self.gpu_encoder
-                            .cover()
-                            .unwrap_or(self.renderer.clear_color()),
-                    );
-                    #[cfg(feature = "hot-reload")]
-                    let resolved_shaders =
-                        self.hot_reload.resolve_gpu_list(self.gpu_encoder.shaders());
-                    #[cfg(feature = "hot-reload")]
-                    let shaders = resolved_shaders.as_slice();
-                    #[cfg(not(feature = "hot-reload"))]
-                    let shaders = self.gpu_encoder.shaders();
-                    let rec_uploads: Vec<_> = if has_records {
-                        self.gpu_encoder.record_arena().pending_uploads().collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let fx = self.gpu_encoder.effects();
-                    self.gpu
-                        .set_glyph_curve_generation(self.gpu_encoder.glyph_curves().generation());
-                    self.gpu.submit_frame_full(
-                        &GpuFrame {
-                            damage,
-                            prims: self.gpu_encoder.prims(),
-                            styles: self.gpu_encoder.styles(),
-                            atlas_uploads: &retry_uploads,
-                            viewport: [pw, ph],
-                            clear_color,
-                            shaders,
-                        },
-                        &rec_uploads,
-                        &fx,
-                    )
+                    return self.gpu_target();
                 }
-                res => res,
+                let (prims, styles) = if matches!(damage, FrameDamage::None) {
+                    (&[][..], &[][..])
+                } else {
+                    (self.gpu_encoder.prims(), self.gpu_encoder.styles())
+                };
+                let clear_color = matches!(damage, FrameDamage::Full).then(|| {
+                    self.gpu_encoder
+                        .cover()
+                        .unwrap_or(self.renderer.clear_color())
+                });
+                #[cfg(feature = "hot-reload")]
+                let resolved_shaders = self.hot_reload.resolve_gpu_list(self.gpu_encoder.shaders());
+                #[cfg(feature = "hot-reload")]
+                let shaders = resolved_shaders.as_slice();
+                #[cfg(not(feature = "hot-reload"))]
+                let shaders = self.gpu_encoder.shaders();
+                let rec_uploads: Vec<_> = if records {
+                    self.gpu_encoder.record_arena().pending_uploads().collect()
+                } else {
+                    Vec::new()
+                };
+                let fx = self.gpu_encoder.effects();
+                self.gpu
+                    .set_glyph_curve_generation(self.gpu_encoder.glyph_curves().generation());
+                submit(
+                    &mut self.gpu,
+                    &GpuFrame {
+                        damage,
+                        prims,
+                        styles,
+                        atlas_uploads: &uploads,
+                        viewport: [pw, ph],
+                        clear_color,
+                        shaders,
+                    },
+                    &rec_uploads,
+                    &fx,
+                )
+            };
+            if matches!(res, Err(GpuSubmitError::Ffi(FfiError::NeedsFullFrame)))
+                && !matches!(damage, FrameDamage::Full)
+            {
+                self.gpu_encoder.set_cull(None);
+                if !self.encode_gpu(eff_scale, [pw, ph], None) {
+                    self.gpu.clear_queued_compute();
+                    if has_queued_compute {
+                        self.fallbacks.compute_failed += 1;
+                        self.compute.record_failure(
+                            "full-frame retry encode failed with queued compute".to_owned(),
+                        );
+                    }
+                    return false;
+                }
+                damage = FrameDamage::Full;
+                continue;
             }
+            break (res, curves, ramps, images, data, records);
         };
         match submit_res {
             Ok(receipt) => {
@@ -3825,19 +3810,19 @@ impl<V: View> MorfEditor<V> {
                     for r in pending_receipts {
                         self.compute.record_receipt(r);
                     }
-                    if curve_uploads {
+                    if curves {
                         self.gpu_encoder.glyph_curves_mut().clear_dirty();
                     }
-                    if ramp_uploads {
+                    if ramps {
                         self.gpu_encoder.ramp_atlas_mut().clear_dirty();
                     }
-                    if image_uploads {
+                    if images {
                         self.gpu_encoder.images_mut().sent();
                     }
-                    if data_uploads {
+                    if data {
                         self.gpu_encoder.data_mut().sent();
                     }
-                    if has_records {
+                    if records {
                         self.gpu_encoder.records_sent();
                     }
                 } else {
@@ -3848,9 +3833,6 @@ impl<V: View> MorfEditor<V> {
                             "frame fell back from hardware GPU before compute ran".to_owned(),
                         );
                     }
-                    if self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
-                        self.detach_gpu_surface("backend degraded to ParallelCpu");
-                    }
                     self.fallbacks.not_dispatched += 1;
                     self.record_gpu_failure(
                         "gpu.submit_not_dispatched",
@@ -3859,6 +3841,9 @@ impl<V: View> MorfEditor<V> {
                             self.gpu.capabilities().backend
                         ),
                     );
+                    if self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
+                        self.detach_gpu_surface("backend degraded to ParallelCpu");
+                    }
                     self.enter_cpu_fallback(
                         FallbackCause::NotDispatched,
                         0,
@@ -3893,47 +3878,46 @@ impl<V: View> MorfEditor<V> {
         let action = self.gpu.record_submit_failure(error_class, now);
         // Any fallback to CPU invalidates incremental GPU target history so recovery rebuilds cleanly.
         self.gpu_force_full = true;
+        self.fallbacks.submit_failed += 1;
+        let detail = format!(
+            "{:?}: submit_frame failed ({error_class:?} -> {action:?}): {e}",
+            self.gpu.capabilities().backend
+        );
+        // Record the primary submit error BEFORE any surface detach so the single per-process
+        // GPU failure incident preserves the underlying backend error rather than a detach marker.
+        self.record_gpu_failure("gpu.submit_failed", &detail);
         match action {
             GpuRecoveryAction::RebuildSwapchain => {
                 self.gpu.invalidate_swapchain();
-                self.detach_win32_gpu_surface_for_cpu_fallback();
-            }
-            GpuRecoveryAction::RecreateSurface => {
-                if self.gpu_reattach_attempts < MAX_GPU_REATTACH_ATTEMPTS {
-                    if matches!(
-                        self.window.raw_surface_handle(),
-                        Some(RawSurfaceHandle::Win32 { .. })
-                    ) {
-                        self.detach_win32_gpu_surface_for_cpu_fallback();
-                    } else {
-                        self.detach_gpu_surface(&format!("surface lost: {e}"));
-                        self.gpu_surface_needs_reattach = true;
-                    }
-                } else {
-                    self.gpu_surface_needs_reattach = false;
-                    self.gpu_force_cpu = true;
-                    self.detach_gpu_surface(&format!("surface recovery retries exhausted: {e}"));
-                }
+                self.detach_win32_gpu_surface_for_cpu_fallback(Some(&format!(
+                    "swapchain rebuild: {e}"
+                )));
             }
             GpuRecoveryAction::ShrinkCachesAndRetry => {
                 self.gpu.reclaim_memory_for_oom();
-                self.detach_win32_gpu_surface_for_cpu_fallback();
+                self.detach_win32_gpu_surface_for_cpu_fallback(Some(&format!(
+                    "oom cache shrink: {e}"
+                )));
             }
-            GpuRecoveryAction::RetryAfterBackoff => {
+            GpuRecoveryAction::RecreateSurface | GpuRecoveryAction::RetryAfterBackoff => {
+                let is_surface = matches!(action, GpuRecoveryAction::RecreateSurface);
                 if self.gpu_reattach_attempts < MAX_GPU_REATTACH_ATTEMPTS {
-                    if matches!(
-                        self.window.raw_surface_handle(),
-                        Some(RawSurfaceHandle::Win32 { .. })
-                    ) {
-                        self.detach_win32_gpu_surface_for_cpu_fallback();
+                    let msg = if is_surface {
+                        "surface lost"
                     } else {
-                        self.detach_gpu_surface(&format!("transient backend submit error: {e}"));
-                        self.gpu_surface_needs_reattach = true;
-                    }
+                        "transient backend submit error"
+                    };
+                    self.detach_gpu_surface(&format!("{msg}: {e}"));
+                    self.gpu_surface_needs_reattach = true;
                 } else {
+                    let msg = if is_surface {
+                        "surface recovery retries exhausted"
+                    } else {
+                        "backend submit retries exhausted"
+                    };
                     self.gpu_surface_needs_reattach = false;
                     self.gpu_force_cpu = true;
-                    self.detach_gpu_surface(&format!("backend submit retries exhausted: {e}"));
+                    self.detach_gpu_surface(&format!("{msg}: {e}"));
                 }
             }
             GpuRecoveryAction::RetireToCpuFallback => {
@@ -3955,12 +3939,6 @@ impl<V: View> MorfEditor<V> {
             self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
             diagnostics::log_event("warn", "gpu.cpu_fallback_pixmap_rebuilt", reason);
         }
-        self.fallbacks.submit_failed += 1;
-        let detail = format!(
-            "{:?}: submit_frame failed ({error_class:?} -> {action:?}): {e}",
-            self.gpu.capabilities().backend
-        );
-        self.record_gpu_failure("gpu.submit_failed", &detail);
         self.enter_cpu_fallback(
             FallbackCause::SubmitFailed,
             0,
@@ -6684,6 +6662,312 @@ mod tests {
             .expect("allowed close");
         assert!(ed.close_requested());
         assert_eq!(ed.driver().view().close_attempts, 2);
+        ed.close();
+    }
+
+    #[test]
+    fn win32_gpu_submit_error_records_submit_failed_before_detach_and_benign_fallback_skips_failure()
+     {
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, take_pending_crash_reports_in,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 80.0)
+            }
+        }
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-win32-gpu-err-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let sample_info = |id: &str| SessionInfo {
+            plugin_id: id.to_owned(),
+            plugin_name: id.to_owned(),
+            plugin_version: "0.1.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "TestHost".to_owned(),
+        };
+        let win32_handle = Some(RawSurfaceHandle::Win32 {
+            hinstance: 1,
+            hwnd: 2,
+        });
+        let submit_err = GpuSubmitError::Ffi(FfiError::D3d11 {
+            call: "IDXGISwapChain::Present",
+            hresult: 0x887A_0001u32.cast_signed(),
+        });
+
+        // 1. GPU submit failure on Win32 must record `gpu.submit_failed` with the real error
+        //    BEFORE detaching the surface, and the detach reason must also carry the error.
+        let submit_id = "com.matari.test.win32_gpu_error_order.submit";
+        let guard = SessionGuard::begin_in(&dir, sample_info(submit_id));
+        let handle = guard.handle();
+        let mut ed = open_ed(120, 80, 1.0, EmptyView);
+        ed.bind_diagnostics_session(handle.clone());
+        ed.test_surface_handle = win32_handle;
+        ed.gpu_surface_attached = true;
+
+        let _ = ed.handle_gpu_submit_error(&submit_err, Instant::now());
+        assert!(!ed.gpu_surface_attached());
+
+        let snap = handle.snapshot();
+        let gpu_crumbs: Vec<_> = snap
+            .breadcrumbs
+            .iter()
+            .filter(|b| b.milestone.starts_with("gpu_failure:"))
+            .collect();
+        assert!(
+            gpu_crumbs.len() >= 2,
+            "expected submit_failed + surface_detached breadcrumbs, got {gpu_crumbs:?}"
+        );
+        assert_eq!(
+            gpu_crumbs[0].milestone, "gpu_failure:gpu.submit_failed",
+            "first GPU failure breadcrumb must be gpu.submit_failed, not surface_detached"
+        );
+        assert!(
+            gpu_crumbs[0].detail.contains("IDXGISwapChain::Present"),
+            "gpu.submit_failed detail must retain original error: {}",
+            gpu_crumbs[0].detail
+        );
+        let detach_crumb = gpu_crumbs
+            .iter()
+            .find(|b| b.milestone == "gpu_failure:gpu.surface_detached")
+            .expect("surface_detached breadcrumb");
+        assert!(
+            detach_crumb.detail.contains("IDXGISwapChain::Present")
+                && detach_crumb.detail != "win32_cpu_fallback",
+            "surface_detached detail must retain underlying error: {}",
+            detach_crumb.detail
+        );
+        let sw_crumb = snap
+            .breadcrumbs
+            .iter()
+            .find(|b| b.milestone == "software_render:runtime.surface_detached")
+            .expect("software_render breadcrumb");
+        assert!(
+            sw_crumb.detail.contains("IDXGISwapChain::Present"),
+            "software_render detach detail must retain underlying error: {}",
+            sw_crumb.detail
+        );
+
+        drop(ed);
+        drop(guard);
+        let pending: Vec<_> = take_pending_crash_reports_in(&dir, submit_id)
+            .into_iter()
+            .filter(|p| p.report.kind == ReportKind::GpuFailure)
+            .collect();
+        assert_eq!(
+            pending.len(),
+            1,
+            "expected 1 deduplicated GPU failure incident"
+        );
+        assert_eq!(
+            pending[0].report.last_milestone, "gpu_failure:gpu.submit_failed",
+            "emitted GPU incident must carry gpu.submit_failed, not surface_detached"
+        );
+        assert!(
+            pending[0]
+                .report
+                .breadcrumbs
+                .iter()
+                .any(|b| b.milestone == "gpu_failure:gpu.submit_failed"
+                    && b.detail.contains("IDXGISwapChain::Present")),
+            "emitted GPU incident must preserve original submit error: {:?}",
+            pending[0].report.breadcrumbs
+        );
+
+        // 2. Benign non-failure Win32 CPU fallback detach (e.g. scene encode fallback on Expose)
+        //    must detach for GDI visibility WITHOUT emitting a GpuFailure incident or consuming
+        //    the per-process GPU incident slot needed by a later real failure.
+        let benign_id = "com.matari.test.win32_gpu_error_order.benign";
+        let benign_guard = SessionGuard::begin_in(&dir, sample_info(benign_id));
+        let benign_handle = benign_guard.handle();
+        let mut benign_ed = open_ed(120, 80, 1.0, EmptyView);
+        benign_ed.bind_diagnostics_session(benign_handle.clone());
+        benign_ed.allow_cpu_fallback = true;
+        benign_ed.test_surface_handle = win32_handle;
+        benign_ed.gpu_surface_attached = true;
+        benign_ed.enter_cpu_fallback(FallbackCause::Encode(Fallback::Images), 1, "encode: Images");
+        benign_ed
+            .present_expose()
+            .expect("benign Win32 expose fallback must succeed");
+        assert!(!benign_ed.gpu_surface_attached());
+        assert!(benign_ed.gpu_surface_needs_reattach);
+
+        let benign_snap = benign_handle.snapshot();
+        assert!(
+            benign_snap
+                .breadcrumbs
+                .iter()
+                .all(|b| !b.milestone.starts_with("gpu_failure:")),
+            "benign Win32 CPU fallback detach must not record gpu_failure breadcrumbs: {:?}",
+            benign_snap.breadcrumbs
+        );
+        assert!(
+            benign_snap
+                .breadcrumbs
+                .iter()
+                .any(|b| b.milestone == "software_render:runtime.surface_detached"),
+            "benign Win32 CPU fallback detach must still record software_render breadcrumb"
+        );
+        let premature: Vec<_> = take_pending_crash_reports_in(&dir, benign_id)
+            .into_iter()
+            .filter(|p| p.report.kind == ReportKind::GpuFailure)
+            .collect();
+        assert!(
+            premature.is_empty(),
+            "benign Win32 CPU fallback detach must not emit a GpuFailure incident"
+        );
+
+        // A later real GPU submit error in the same session still emits its GpuFailure incident.
+        benign_ed.gpu_surface_attached = true;
+        let _ = benign_ed.handle_gpu_submit_error(&submit_err, Instant::now());
+        drop(benign_ed);
+        drop(benign_guard);
+        let after_real: Vec<_> = take_pending_crash_reports_in(&dir, benign_id)
+            .into_iter()
+            .filter(|p| p.report.kind == ReportKind::GpuFailure)
+            .collect();
+        assert_eq!(after_real.len(), 1);
+        assert_eq!(
+            after_real[0].report.last_milestone,
+            "gpu_failure:gpu.submit_failed"
+        );
+    }
+
+    #[test]
+    fn draw_gpu_frame_needs_full_frame_retries_once_and_bounds_repeat() {
+        struct PartialDamageView {
+            bridge: Bridge,
+        }
+        impl View for PartialDamageView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                let v = self.bridge.get_param(0);
+                let fill = if v > 0.5 {
+                    Color::from_rgb8(210, 90, 48)
+                } else {
+                    Color::from_rgb8(48, 120, 210)
+                };
+                col([block(24.0, 24.0).fill(fill), spacer().h(96.0)]).pad(8.0)
+            }
+            fn changed(&mut self) -> bool {
+                self.bridge.take_dirty()
+            }
+        }
+
+        let ok_receipt = |viewport| GpuSubmitReceipt {
+            backend: GpuActiveBackend::Vulkan,
+            hardware_dispatched: true,
+            frame_index: 1,
+            primitive_count: 1,
+            style_count: 1,
+            uploaded_bytes: 0,
+            viewport,
+            command_count: 1,
+            draw_calls: 1,
+            atlas_uploads: 0,
+            atlas_bytes: 0,
+            copied_bytes: 0,
+            damage_px: u64::from(viewport[0]) * u64::from(viewport[1]),
+            direct: true,
+            gpu_ns: None,
+        };
+
+        let bridge = Bridge::new(1, 0);
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            200,
+            120,
+            1.0,
+            "NeedsFullFrameRetry",
+            PartialDamageView {
+                bridge: bridge.clone(),
+            },
+        )
+        .expect("open");
+        ed.allow_cpu_fallback = true;
+        ed.set_present_config(Some(PresentConfig::default()));
+        assert!(ed.tick(1.0 / 60.0).expect("initial tick"));
+
+        // Prepare a small partial-damage update without forcing a full frame.
+        let prepare_partial_damage = |ed: &mut MorfEditor<PartialDamageView>, v: f32| {
+            bridge.set_param(0, v);
+            assert!(ed.driver.advance(1.0 / 60.0).is_some());
+            ed.renderer.prepare_scaled(
+                ed.driver.ui().scene(),
+                ed.eff_scale,
+                ed.phys_width,
+                ed.phys_height,
+            );
+            ed.gpu_state = GpuState::Active;
+            ed.gpu_force_full = false;
+        };
+
+        // 1. NeedsFullFrame on an incremental tile frame runs assemble-and-submit exactly twice:
+        //    attempt 0 submits Tiles (clear_color = None), attempt 1 re-encodes and submits Full.
+        prepare_partial_damage(&mut ed, 1.0);
+        let passes_before = ed.gpu_encoder().encode_passes();
+        let mut seen = Vec::new();
+        let drew = ed.draw_gpu_frame_with(ed.eff_scale, |_gpu, frame, _recs, _fx| {
+            seen.push((
+                frame.damage,
+                frame.clear_color.is_some(),
+                !frame.prims.is_empty(),
+            ));
+            if seen.len() == 1 {
+                Err(GpuSubmitError::Ffi(FfiError::NeedsFullFrame))
+            } else {
+                Ok(ok_receipt(frame.viewport))
+            }
+        });
+        assert!(drew, "retry with FrameDamage::Full must succeed");
+        assert_eq!(
+            seen.len(),
+            2,
+            "NeedsFullFrame must trigger exactly two submit attempts"
+        );
+        assert!(
+            matches!(seen[0].0, FrameDamage::Tiles { .. }) && !seen[0].1,
+            "attempt 0 must be incremental tile damage without clear_color: {:?}",
+            seen[0]
+        );
+        assert_eq!(seen[1], (FrameDamage::Full, true, true));
+        assert_eq!(ed.gpu_encoder().encode_passes(), passes_before + 2);
+        assert!(ed.last_gpu_receipt.is_some_and(|r| r.hardware_dispatched));
+
+        // 2. Repeated NeedsFullFrame must NOT infinite-loop: stops after the single full retry.
+        prepare_partial_damage(&mut ed, 0.0);
+        let submit_fails_before = ed.fallback_counts().submit_failed;
+        let mut repeat_seen = Vec::new();
+        let drew_repeat = ed.draw_gpu_frame_with(ed.eff_scale, |_gpu, frame, _recs, _fx| {
+            repeat_seen.push(frame.damage);
+            Err(GpuSubmitError::Ffi(FfiError::NeedsFullFrame))
+        });
+        assert!(!drew_repeat, "repeated NeedsFullFrame must report failure");
+        assert_eq!(
+            repeat_seen.len(),
+            2,
+            "repeated NeedsFullFrame must terminate after 2 attempts"
+        );
+        assert!(matches!(repeat_seen[0], FrameDamage::Tiles { .. }));
+        assert_eq!(repeat_seen[1], FrameDamage::Full);
+        assert_eq!(ed.fallback_counts().submit_failed, submit_fails_before + 1);
         ed.close();
     }
 }
