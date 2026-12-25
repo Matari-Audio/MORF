@@ -122,6 +122,14 @@ pub trait GpuDevice {
         true
     }
 
+    /// Whether the last present was skipped solely because the GPU queue was busy (e.g. D3D11
+    /// `DXGI_ERROR_WAS_STILL_DRAWING` under `DXGI_PRESENT_DO_NOT_WAIT`) rather than the window
+    /// being occluded or minimized. Callers should retry on the next refresh interval instead of
+    /// pausing for the hidden-window backoff cadence.
+    fn present_was_busy(&self) -> bool {
+        false
+    }
+
     /// Whether a partial-damage frame would switch between the 8-bit and HDR render targets.
     fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool;
 

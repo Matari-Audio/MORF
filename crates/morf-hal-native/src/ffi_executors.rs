@@ -1185,6 +1185,12 @@ impl GpuPresenter {
     pub fn frame_was_shown(&self) -> bool {
         self.gpu_device().is_none_or(|dev| dev.frame_was_shown())
     }
+    /// Whether the last frame skipped swapchain presentation because the GPU queue was busy
+    /// (see [`morf_hal_core::GpuDevice::present_was_busy`]).
+    #[must_use]
+    pub fn present_was_busy(&self) -> bool {
+        self.gpu_device().is_some_and(|dev| dev.present_was_busy())
+    }
     /// Sets (or with `None` disables) the offscreen HDR present pass; an attached surface always presents.
     pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
         self.present_config = config;
