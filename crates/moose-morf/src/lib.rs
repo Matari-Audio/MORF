@@ -21,6 +21,7 @@ pub mod images;
 pub mod kit;
 pub mod plugin;
 pub mod popup_window;
+pub mod standalone;
 pub mod testing;
 pub mod update_prompt;
 
@@ -57,6 +58,7 @@ pub use plugin::{
     Transaction, WakeSlot,
 };
 pub use popup_window::{PopupWindowHost, PopupWindowSpec, supports_native_popups};
+pub use standalone::{MorfStandaloneWindowHost, standalone_window_host};
 
 use std::sync::{
     Arc,

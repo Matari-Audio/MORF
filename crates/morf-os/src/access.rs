@@ -85,10 +85,16 @@ impl AccessAction {
                 out.push(NativeEvent::FocusControl(node.id));
                 out.push(NativeEvent::KeyDown {
                     key,
+                    code: None,
                     text: String::new(),
                     mods,
+                    repeat: false,
                 });
-                out.push(NativeEvent::KeyUp { key, mods });
+                out.push(NativeEvent::KeyUp {
+                    key,
+                    code: None,
+                    mods,
+                });
             }
         }
     }

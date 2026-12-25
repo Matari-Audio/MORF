@@ -255,8 +255,10 @@ fn lifecycle_resize_dpi_pointer_scroll_ime_and_active_drag_close_stress() {
 
     ed.window_mut().push_event(NativeEvent::KeyDown {
         key: NativeKey::Char('!'),
+        code: None,
         text: "!".to_string(),
         mods: NativeMods::default(),
+        repeat: false,
     });
     let _ = ed.tick(1.0 / 60.0).expect("type char");
     assert!(shared.note_text_string().ends_with('!'));
