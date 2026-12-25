@@ -8,7 +8,7 @@ use morf_kit::{Face, Tokens, Tone, Type, activated, container, dot, ink_text, ru
 use morf_kit_controls::{Variant, button};
 use morf_kit_entry::{EntryOpts, EntryState, entry};
 
-use crate::shell_overlay::modal_card;
+use crate::shell_overlay::{headed_card, modal_title};
 use morf_kit::behavior::consume_escape;
 
 use crate::{escape_pressed, part};
@@ -233,29 +233,20 @@ fn banner_strip(t: &Tokens, tone: Tone, message: &str) -> El {
     .fill(t.tone(Tone::Raised))
 }
 
-fn status_strip(t: &Tokens, status: &LicenseStatusKind, busy: bool) -> El {
-    let tone = status.tone();
-    let (headline, detail): (&str, Option<&str>) = match status {
-        LicenseStatusKind::Active { label } | LicenseStatusKind::Checking { label } => {
-            (label.as_str(), None)
-        }
-        LicenseStatusKind::Trial {
-            headline,
-            remaining,
-        } => (
-            headline.as_str(),
-            (!remaining.trim().is_empty()).then_some(remaining.as_str()),
-        ),
-        LicenseStatusKind::Locked { headline, detail } => (
-            headline.as_str(),
-            (!detail.trim().is_empty()).then_some(detail.as_str()),
-        ),
-    };
+/// The status in one line: a lamp and the words, and whether work is going on.
+fn status_line(t: &Tokens, status: &LicenseStatusKind, busy: bool) -> El {
     let mut items = vec![
-        dot(t, tone),
-        container::item_heading(t, headline, detail.unwrap_or_default())
-            .min_w(0.0)
-            .grow(1.0),
+        dot(t, status.tone()),
+        ink_text(
+            t,
+            status.pill_label(),
+            Type::Label,
+            Face::Body,
+            t.tone(Tone::Ink),
+        )
+        .lines(1)
+        .min_w(0.0)
+        .id("license.status"),
     ];
     if busy {
         items.push(
@@ -264,12 +255,35 @@ fn status_strip(t: &Tokens, status: &LicenseStatusKind, busy: bool) -> El {
                 .fixed(),
         );
     }
-    row(items)
-        .gap(t.space.s)
-        .align(Align::Center)
-        .pad((t.space.s, t.space.s))
-        .radius(t.chrome.field.radius)
-        .fill(t.tone(Tone::Raised))
+    container::strip_nowrap(t, items).min_w(0.0)
+}
+
+/// What the user can do about a license that is locked.
+fn status_detail(t: &Tokens, status: &LicenseStatusKind) -> Option<El> {
+    match status {
+        LicenseStatusKind::Locked { detail, .. } if !detail.trim().is_empty() => Some(
+            ink_text(t, detail, Type::Label, Face::Body, t.tone(Tone::Ink))
+                .wrap_text()
+                .min_w(0.0),
+        ),
+        _ => None,
+    }
+}
+
+/// A web link: words with a line under them, so that it reads as one before it is touched.
+fn link(ui: &mut Ui, t: &Tokens, id: &str, cta: &LicenseLinkCta) -> (El, bool) {
+    let b = button(ui, t, id, &cta.label)
+        .variant(Variant::Ghost)
+        .tone(Tone::Accent)
+        .inline()
+        .role("link");
+    let (ink, hit) = (b.ink(), b.clicked());
+    let words = col([
+        ink_text(t, &cta.label, Type::Label, Face::Body, ink).lines(1),
+        block(Len::Fit, t.stroke.hairline).fill(ink),
+    ])
+    .align(Align::Stretch);
+    (b.content(words).el().fixed(), hit)
 }
 
 fn sanitize_confirm(state: &mut LicenseState, vm: &LicenseViewModel) {
@@ -359,6 +373,18 @@ pub fn license_panel(
     state: &mut LicenseState,
     vm: &LicenseViewModel,
 ) -> (El, Option<LicenseAction>) {
+    let status = status_line(t, &vm.status, vm.busy);
+    panel(ui, t, state, vm, Some(status))
+}
+
+/// [`license_panel`], with the status line on top unless it shows elsewhere.
+fn panel(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut LicenseState,
+    vm: &LicenseViewModel,
+    status: Option<El>,
+) -> (El, Option<LicenseAction>) {
     sanitize_confirm(state, vm);
     let mut action: Option<LicenseAction> = None;
     let mut sections: Vec<El> = Vec::new();
@@ -371,7 +397,8 @@ pub fn license_panel(
         consume_escape(ui);
     }
 
-    sections.push(status_strip(t, &vm.status, vm.busy));
+    sections.extend(status);
+    sections.extend(status_detail(t, &vm.status));
 
     if let Some(err) = vm.error_banner.as_deref().filter(|s| !s.trim().is_empty()) {
         sections.push(banner_strip(t, Tone::Danger, err));
@@ -469,31 +496,21 @@ pub fn license_panel(
     // pending inline confirmation on the same frame.
     let mut link_els: Vec<El> = Vec::new();
     if let Some(cta) = &vm.primary_cta {
-        let btn = button(ui, t, "license.cta.primary", &cta.label)
-            .label(&cta.label)
-            .variant(Variant::Ghost)
-            .tone(Tone::Accent)
-            .inline()
-            .role("link");
-        if btn.clicked() && action.is_none() {
+        let (el, hit) = link(ui, t, "license.cta.primary", cta);
+        if hit && action.is_none() {
             action = Some(LicenseAction::OpenUrl(cta.url.clone()));
         }
-        link_els.push(btn.el());
+        link_els.push(el);
     }
     if let Some(cta) = &vm.secondary_cta {
         if !link_els.is_empty() {
             link_els.push(ink_text(t, "·", Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1));
         }
-        let btn = button(ui, t, "license.cta.secondary", &cta.label)
-            .label(&cta.label)
-            .variant(Variant::Ghost)
-            .tone(Tone::Accent)
-            .inline()
-            .role("link");
-        if btn.clicked() && action.is_none() {
+        let (el, hit) = link(ui, t, "license.cta.secondary", cta);
+        if hit && action.is_none() {
             action = Some(LicenseAction::OpenUrl(cta.url.clone()));
         }
-        link_els.push(btn.el());
+        link_els.push(el);
     }
 
     if action.is_some() {
@@ -656,12 +673,14 @@ pub fn license_panel(
 
 /// Modal card wrapping [`license_panel`] without a backdrop scrim, for clean composition inside
 /// [`crate::PluginShellOverlay`] / [`crate::shell_overlay_frame`] with [`crate::ShellModal::License`].
+/// The status stands beside the title, and `logo`, if there is one, before it.
 pub fn license_card(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut LicenseState,
     vm: &LicenseViewModel,
     dismissible: bool,
+    logo: Option<El>,
 ) -> LicenseModalOutput {
     let (close_btn, close_hit) = if dismissible {
         let btn = button(ui, t, "license.modal.close", "Close")
@@ -672,17 +691,21 @@ pub fn license_card(
     } else {
         (None, false)
     };
-    let (panel_el, action) = license_panel(ui, t, state, vm);
+    let (panel_el, action) = panel(ui, t, state, vm, None);
     let scroll_body = col([panel_el])
         .align(Align::Stretch)
         .scroll()
         .id("license.modal.body")
         .min_h(0.0)
         .grow(1.0);
-    let card = modal_card(
+    let mut heading: Vec<El> = logo.into_iter().collect();
+    heading.push(modal_title(t, "License").fixed());
+    heading.push(status_line(t, &vm.status, vm.busy));
+    let card = headed_card(
         t,
         "license.modal",
         "License",
+        container::strip_nowrap(t, heading).min_w(0.0),
         close_btn,
         scroll_body,
         t.text.body * 40.0,

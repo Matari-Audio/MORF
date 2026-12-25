@@ -825,7 +825,7 @@ fn shell_modal_license_composes_cleanly_through_plugin_shell_overlay() {
                 last_action: &mut Option<LicenseAction>| {
         let ov = overlay.render_with(ui, &tokens, dismissible, |ui, modal| {
             assert_eq!(modal, ShellModal::License);
-            let out = license_card(ui, &tokens, license_state, &vm, dismissible);
+            let out = license_card(ui, &tokens, license_state, &vm, dismissible, None);
             *last_action = out.action;
             (out.el, None, !out.dismissed)
         });
@@ -946,7 +946,7 @@ fn the_license_card_takes_a_key_and_escape_undoes_only_the_edit() {
     let (mut action, mut dismissed) = (None, false);
     let mut bench = Bench::new((860.0, 620.0));
     let mut build = |ui: &mut Ui| {
-        let out = license_card(ui, &tokens, &mut state, &vm, true);
+        let out = license_card(ui, &tokens, &mut state, &vm, true, None);
         action = out.action.or(action.take());
         dismissed |= out.dismissed;
         col([out.el]).center().full()
@@ -1102,7 +1102,7 @@ fn license_pill_and_all_shell_surfaces_render_cleanly_across_all_three_token_fam
         assert_eq!(last_diag_action, None);
 
         bench.frame(Input::default(), &mut |ui| {
-            license_card(ui, tokens, &mut lic_st, &vm, true).el
+            license_card(ui, tokens, &mut lic_st, &vm, true, None).el
         });
         assert!(bench.rect("license.modal").w > 100.0);
     }
