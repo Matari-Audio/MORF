@@ -805,17 +805,28 @@ impl SharedState {
         let err_bytes = blob_bytes(err.as_ref());
         if code.is_err() {
             eprintln!(
-                "[morf-hal-d3d11] D3DCompile({entry:?}, {target:?}) failed: HRESULT=0x{:08X}\n{}",
-                code.0 as u32,
-                String::from_utf8_lossy(&err_bytes).trim()
+                "{}",
+                crate::compile_diag::format_d3dcompile_error(
+                    &entry.to_string_lossy(),
+                    &target.to_string_lossy(),
+                    code.0,
+                    &err_bytes,
+                )
             );
-            return Err(FfiError::Backend("D3DCompile(SM 5.0) failed"));
+            return Err(FfiError::D3d11 {
+                call: "D3DCompile",
+                hresult: code.0,
+            });
         }
         if !err_bytes.is_empty() && env_truthy("MORF_D3D_VALIDATE") {
-            eprintln!(
-                "[morf-hal-d3d11] D3DCompile({entry:?}) warnings:\n{}",
-                String::from_utf8_lossy(&err_bytes).trim()
-            );
+            let warn = crate::compile_diag::sanitize_d3dcompile_error_blob(&err_bytes);
+            if !warn.is_empty() {
+                eprintln!(
+                    "[morf-hal-d3d11] D3DCompile({}, {}) warnings: {warn}",
+                    entry.to_string_lossy(),
+                    target.to_string_lossy(),
+                );
+            }
         }
         let bytes = blob_bytes(blob.as_ref());
         if bytes.is_empty() {

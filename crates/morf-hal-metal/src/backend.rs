@@ -37,7 +37,7 @@ use morf_hal_core::scene3d::{
 #[cfg(target_os = "macos")]
 use morf_hal_core::{
     AdapterFilter, AdapterInfo, BackdropBarrier, CommandStream, DeviceType, FallbackReason,
-    GpuCommand, HardwareSelection, StrokeDraw,
+    GpuCommand, HardwareSelection, StrokeDraw, atlas_uploads_bytes,
 };
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -82,8 +82,10 @@ pub use morf_hal_core::SharedDeviceRegistry;
 pub const MTL_PRIMITIVE_TYPE_TRIANGLE: usize = 3;
 /// Number of frames kept in flight simultaneously (1:1 with `TripleRingBuffer`).
 pub const FRAMES_IN_FLIGHT: usize = 3;
-/// Per-slot atlas staging capacity in bytes (disjoint slice per [`FRAMES_IN_FLIGHT`] slot).
+/// Floor per-slot atlas staging capacity in bytes (disjoint slice per [`FRAMES_IN_FLIGHT`] slot).
 pub const ATLAS_STAGING_BYTES: usize = 20 << 20;
+/// Growth step in bytes (4 MiB) when a frame's atlas upload footprint exceeds the current per-slot capacity.
+pub const ATLAS_STAGING_GROW_STEP: usize = 4 << 20;
 const RING_ALIGN: usize = 256;
 
 #[repr(C)]
@@ -222,10 +224,32 @@ pub fn pipeline_cache_path(registry_id: u64, shader_fingerprint: u64) -> Option<
     )))
 }
 
-/// Computes `(ring_capacity, total_staging_capacity)` reserving `FRAMES_IN_FLIGHT` disjoint atlas slices.
+/// Resolves the per-slot atlas staging capacity in bytes: never shrinks below
+/// `current.max(ATLAS_STAGING_BYTES)` and rounds larger requests up in [`ATLAS_STAGING_GROW_STEP`] steps.
 #[inline]
 #[must_use]
-pub const fn staging_layout(ring_len: usize) -> Option<(usize, usize)> {
+pub const fn resolve_atlas_slot_bytes(current: usize, requested: usize) -> Option<usize> {
+    let floor = if current > ATLAS_STAGING_BYTES {
+        current
+    } else {
+        ATLAS_STAGING_BYTES
+    };
+    if requested <= floor {
+        Some(floor)
+    } else {
+        requested.checked_next_multiple_of(ATLAS_STAGING_GROW_STEP)
+    }
+}
+
+/// Computes `(ring_capacity, atlas_slot_bytes, total_staging_capacity)` reserving `FRAMES_IN_FLIGHT`
+/// disjoint atlas slices of at least `current_atlas_slot_bytes.max(ATLAS_STAGING_BYTES)` bytes each.
+#[inline]
+#[must_use]
+pub const fn staging_layout_with_atlas(
+    ring_len: usize,
+    current_atlas_slot_bytes: usize,
+    requested_atlas_bytes: usize,
+) -> Option<(usize, usize, usize)> {
     let ring = if ring_len < 64 * 1024 {
         64 * 1024
     } else {
@@ -234,21 +258,276 @@ pub const fn staging_layout(ring_len: usize) -> Option<(usize, usize)> {
     let Some(ring_cap) = ring.checked_next_multiple_of(RING_ALIGN) else {
         return None;
     };
-    let Some(atlas_total) = ATLAS_STAGING_BYTES.checked_mul(FRAMES_IN_FLIGHT) else {
+    let Some(atlas_slot_bytes) =
+        resolve_atlas_slot_bytes(current_atlas_slot_bytes, requested_atlas_bytes)
+    else {
+        return None;
+    };
+    let Some(atlas_total) = atlas_slot_bytes.checked_mul(FRAMES_IN_FLIGHT) else {
         return None;
     };
     let Some(total) = ring_cap.checked_add(atlas_total) else {
         return None;
     };
-    Some((ring_cap, total))
+    Some((ring_cap, atlas_slot_bytes, total))
 }
 
-/// Byte range `[start, end)` of `slot`'s disjoint atlas staging slice inside the shared staging buffer.
+/// Computes `(ring_capacity, total_staging_capacity)` reserving `FRAMES_IN_FLIGHT` disjoint atlas slices
+/// at the default [`ATLAS_STAGING_BYTES`] floor.
+#[inline]
+#[must_use]
+pub const fn staging_layout(ring_len: usize) -> Option<(usize, usize)> {
+    match staging_layout_with_atlas(ring_len, ATLAS_STAGING_BYTES, 0) {
+        Some((ring_cap, _, total)) => Some((ring_cap, total)),
+        None => None,
+    }
+}
+
+/// Byte range `[start, end)` of `slot`'s disjoint atlas staging slice inside the shared staging buffer
+/// for a dynamic per-slot capacity of `atlas_slot_bytes`.
+#[inline]
+#[must_use]
+pub const fn atlas_staging_range_for(
+    ring_capacity: usize,
+    atlas_slot_bytes: usize,
+    slot: usize,
+) -> (usize, usize) {
+    let start = ring_capacity + (slot % FRAMES_IN_FLIGHT) * atlas_slot_bytes;
+    (start, start + atlas_slot_bytes)
+}
+
+/// Byte range `[start, end)` of `slot`'s disjoint atlas staging slice inside the shared staging buffer
+/// at the default [`ATLAS_STAGING_BYTES`] floor.
 #[inline]
 #[must_use]
 pub const fn atlas_staging_range(ring_capacity: usize, slot: usize) -> (usize, usize) {
-    let start = ring_capacity + (slot % FRAMES_IN_FLIGHT) * ATLAS_STAGING_BYTES;
-    (start, start + ATLAS_STAGING_BYTES)
+    atlas_staging_range_for(ring_capacity, ATLAS_STAGING_BYTES, slot)
+}
+
+/// Backing storage handle for [`MetalStagingPool`], implemented for `MTLBuffer` on macOS
+/// and host memory buffers in cross-platform parity tests.
+///
+/// # Safety
+/// Implementors must guarantee that:
+/// - [`Self::staging_ptr`] returns a pointer valid for contiguous reads and writes of at least
+///   [`Self::staging_len`] bytes for the entire lifetime of `self` (and disjoint from any other
+///   live backing allocation).
+/// - Moving `self` into [`MetalStagingPool`] does not invalidate pointers obtained from
+///   [`Self::staging_ptr`] after the move.
+pub unsafe trait StagingBufferBacking {
+    /// Returns a writable pointer to the start of the mapped staging buffer.
+    fn staging_ptr(&mut self) -> *mut u8;
+
+    /// Returns the mapped byte length available starting at [`Self::staging_ptr`].
+    fn staging_len(&self) -> usize;
+}
+
+// SAFETY: `Vec<u8>` owns a unique, heap-allocated buffer of `self.len()` contiguous readable and
+// writable bytes whose heap address remains valid across moves of the `Vec` header.
+unsafe impl StagingBufferBacking for Vec<u8> {
+    #[inline]
+    fn staging_ptr(&mut self) -> *mut u8 {
+        self.as_mut_ptr()
+    }
+
+    #[inline]
+    fn staging_len(&self) -> usize {
+        self.len()
+    }
+}
+
+/// Dynamic shared staging buffer manager (`[0..ring_capacity)` + `FRAMES_IN_FLIGHT` disjoint
+/// `atlas_slot_bytes` slices) with ring-preserving non-blocking growth and deferred buffer retirement.
+#[derive(Debug)]
+pub struct MetalStagingPool<B> {
+    buf: Option<B>,
+    ptr: *mut u8,
+    ring_capacity: usize,
+    atlas_slot_bytes: usize,
+    staging_capacity: usize,
+    retired: Vec<(u64, B)>,
+}
+
+impl<B> Default for MetalStagingPool<B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B> MetalStagingPool<B> {
+    /// Creates an empty staging pool with the [`ATLAS_STAGING_BYTES`] per-slot floor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: None,
+            ptr: core::ptr::null_mut(),
+            ring_capacity: 0,
+            atlas_slot_bytes: ATLAS_STAGING_BYTES,
+            staging_capacity: 0,
+            retired: Vec::new(),
+        }
+    }
+
+    /// Returns a reference to the active staging buffer, if allocated.
+    #[inline]
+    #[must_use]
+    pub const fn buffer(&self) -> Option<&B> {
+        self.buf.as_ref()
+    }
+
+    /// Returns the mapped base pointer of the active staging buffer, or null before allocation.
+    #[inline]
+    #[must_use]
+    pub const fn ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    /// Current ring region capacity in bytes (`[0..ring_capacity)`).
+    #[inline]
+    #[must_use]
+    pub const fn ring_capacity(&self) -> usize {
+        self.ring_capacity
+    }
+
+    /// Current per-slot atlas staging capacity in bytes (never below [`ATLAS_STAGING_BYTES`]).
+    #[inline]
+    #[must_use]
+    pub const fn atlas_slot_bytes(&self) -> usize {
+        self.atlas_slot_bytes
+    }
+
+    /// Total allocated staging buffer capacity in bytes (`ring_capacity + FRAMES_IN_FLIGHT * atlas_slot_bytes`).
+    #[inline]
+    #[must_use]
+    pub const fn staging_capacity(&self) -> usize {
+        self.staging_capacity
+    }
+
+    /// Number of superseded staging buffers awaiting GPU completion before release.
+    #[inline]
+    #[must_use]
+    pub fn retired_count(&self) -> usize {
+        self.retired.len()
+    }
+
+    /// Byte range `[start, end)` of `slot`'s disjoint atlas staging slice inside the active staging buffer.
+    #[inline]
+    #[must_use]
+    pub const fn atlas_staging_slice(&self, slot: usize) -> (usize, usize) {
+        atlas_staging_range_for(self.ring_capacity, self.atlas_slot_bytes, slot)
+    }
+
+    /// Drops superseded staging buffers whose last referencing GPU frame has completed (`<= done_frame`).
+    pub fn drain_retired(&mut self, done_frame: u64) {
+        while let Some(i) = self
+            .retired
+            .iter()
+            .position(|(last, _)| *last <= done_frame)
+        {
+            let _ = self.retired.swap_remove(i);
+        }
+    }
+
+    /// Releases the active and retired staging buffers and resets capacities to the initial floor.
+    pub fn clear(&mut self) {
+        self.retired.clear();
+        self.buf = None;
+        self.ptr = core::ptr::null_mut();
+        self.ring_capacity = 0;
+        self.atlas_slot_bytes = ATLAS_STAGING_BYTES;
+        self.staging_capacity = 0;
+    }
+
+    /// Ensures the staging buffer holds at least `ring_len` ring bytes plus `FRAMES_IN_FLIGHT` disjoint
+    /// atlas slices of at least `atlas_slot_len` bytes (rounded up in [`ATLAS_STAGING_GROW_STEP`] steps
+    /// and never shrinking below [`ATLAS_STAGING_BYTES`] or the prior high-water mark).
+    ///
+    /// When growth occurs while `preserve_ring_bytes > 0`, the existing ring prefix is copied verbatim
+    /// into the replacement buffer before the old buffer is retired for deferred release after
+    /// `in_flight_frame` drains. On overflow, ceiling violation, or allocation failure, existing state
+    /// remains untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure<F>(
+        &mut self,
+        ring_len: usize,
+        atlas_slot_len: usize,
+        preserve_ring_bytes: usize,
+        in_flight_frame: u64,
+        done_frame: u64,
+        max_buffer_len: usize,
+        alloc: F,
+    ) -> Result<(), FfiError>
+    where
+        B: StagingBufferBacking,
+        F: FnOnce(usize) -> Result<B, FfiError>,
+    {
+        let want_atlas = resolve_atlas_slot_bytes(self.atlas_slot_bytes, atlas_slot_len).ok_or(
+            FfiError::AtlasStagingFull {
+                required: atlas_slot_len,
+                capacity: self.atlas_slot_bytes,
+            },
+        )?;
+        if self.buf.is_some()
+            && ring_len <= self.ring_capacity
+            && self.atlas_slot_bytes >= want_atlas
+        {
+            return Ok(());
+        }
+        let ring_req = ring_len.max(self.ring_capacity);
+        let Some((ring_cap, atlas_slot_bytes, total_cap)) =
+            staging_layout_with_atlas(ring_req, self.atlas_slot_bytes, atlas_slot_len)
+        else {
+            return Err(FfiError::AtlasStagingFull {
+                required: atlas_slot_len.max(ring_req),
+                capacity: self.atlas_slot_bytes,
+            });
+        };
+        if total_cap > max_buffer_len {
+            return Err(FfiError::AtlasStagingFull {
+                required: atlas_slot_len.max(ring_req),
+                capacity: self.atlas_slot_bytes,
+            });
+        }
+        let mut new_buf = alloc(total_cap)?;
+        if new_buf.staging_len() < total_cap {
+            return Err(FfiError::Backend(
+                "Metal staging buffer shorter than requested capacity",
+            ));
+        }
+        let new_ptr = new_buf.staging_ptr();
+        if new_ptr.is_null() {
+            return Err(FfiError::Backend(
+                "Metal staging buffer allocation returned null",
+            ));
+        }
+        let copy_len = preserve_ring_bytes.min(self.ring_capacity).min(ring_cap);
+        if copy_len > 0
+            && let Some(old_buf) = self.buf.as_mut()
+            && old_buf.staging_len() >= copy_len
+        {
+            let old_ptr = old_buf.staging_ptr();
+            if !old_ptr.is_null() {
+                // SAFETY: `StagingBufferBacking` guarantees `old_ptr` is valid for reads of at
+                // least `old_buf.staging_len() >= copy_len` bytes and `new_ptr` is valid for
+                // disjoint writes of at least `new_buf.staging_len() >= total_cap >= ring_cap >= copy_len`
+                // bytes.
+                unsafe { core::ptr::copy_nonoverlapping(old_ptr, new_ptr, copy_len) };
+            }
+        }
+        if let Some(old_buf) = self.buf.replace(new_buf)
+            && in_flight_frame > done_frame
+        {
+            self.retired.push((in_flight_frame, old_buf));
+        }
+        self.ptr = self
+            .buf
+            .as_mut()
+            .map_or(core::ptr::null_mut(), StagingBufferBacking::staging_ptr);
+        self.ring_capacity = ring_cap;
+        self.atlas_slot_bytes = atlas_slot_bytes;
+        self.staging_capacity = total_cap;
+        Ok(())
+    }
 }
 
 /// Packs Metal `quad.metal` specialization flags: bit 0 = `LDR`, bit 1 = `HAS_CLIP`.
@@ -813,7 +1092,7 @@ pub fn probe_driver_fingerprint() -> AdapterProbeInfo {
 #[cfg(feature = "metal-ffi")]
 pub(crate) mod device {
     use super::*;
-    use core::ptr::{NonNull, null_mut};
+    use core::ptr::NonNull;
 
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
@@ -839,6 +1118,20 @@ pub(crate) mod device {
 
     type MtlTex = Retained<ProtocolObject<dyn MTLTexture>>;
     type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+    // SAFETY: `MtlBuf` (`StorageModeShared` `MTLBuffer`) maps `self.length()` contiguous readable
+    // and writable host-visible bytes at `self.contents()` for its retained lifetime across moves.
+    unsafe impl StagingBufferBacking for MtlBuf {
+        #[inline]
+        fn staging_ptr(&mut self) -> *mut u8 {
+            self.contents().as_ptr().cast::<u8>()
+        }
+
+        #[inline]
+        fn staging_len(&self) -> usize {
+            self.length()
+        }
+    }
     type MtlLib = Retained<ProtocolObject<dyn MTLLibrary>>;
     type MtlFn = Retained<ProtocolObject<dyn MTLFunction>>;
     type MtlPso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
@@ -923,7 +1216,10 @@ pub(crate) mod device {
     }
 
     impl MetalBlendAtt {
-        #[expect(clippy::too_many_arguments, reason = "mirrors the Metal descriptor fields")]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "mirrors the Metal descriptor fields"
+        )]
         const fn new(
             enabled: bool,
             src_rgb: MTLBlendFactor,
@@ -2224,10 +2520,7 @@ pub(crate) mod device {
         graveyard: Vec<(u64, MtlTex)>,
         retired_buffers: Vec<(u64, MtlBuf)>,
         pending_record_grows: Vec<(MtlBuf, MtlBuf, usize)>,
-        staging_buf: Option<MtlBuf>,
-        staging_ptr: *mut u8,
-        ring_capacity: usize,
-        staging_capacity: usize,
+        staging: MetalStagingPool<MtlBuf>,
         records_buf: Option<MtlBuf>,
         records_capacity: usize,
         records_used: usize,
@@ -2331,10 +2624,7 @@ pub(crate) mod device {
                 graveyard: Vec::new(),
                 retired_buffers: Vec::new(),
                 pending_record_grows: Vec::new(),
-                staging_buf: None,
-                staging_ptr: null_mut(),
-                ring_capacity: 0,
-                staging_capacity: 0,
+                staging: MetalStagingPool::new(),
                 records_buf: None,
                 records_capacity: 0,
                 records_used: 0,
@@ -2466,7 +2756,11 @@ pub(crate) mod device {
         }
         #[must_use]
         pub fn atlas_staging_slice(&self, slot: usize) -> (usize, usize) {
-            atlas_staging_range(self.ring_capacity, slot)
+            self.staging.atlas_staging_slice(slot)
+        }
+        #[must_use]
+        pub const fn atlas_slot_bytes(&self) -> usize {
+            self.staging.atlas_slot_bytes()
         }
         #[must_use]
         pub fn compiled_pipeline_count(&self) -> usize {
@@ -2568,6 +2862,7 @@ pub(crate) mod device {
             {
                 let _ = self.retired_buffers.swap_remove(i);
             }
+            self.staging.drain_retired(self.done);
         }
 
         fn wait_slot(&mut self, k: usize) -> Result<(), FfiError> {
@@ -2626,27 +2921,30 @@ pub(crate) mod device {
             }
         }
 
-        fn ensure_staging(&mut self, len: usize) -> Result<(), FfiError> {
-            if len <= self.ring_capacity && self.staging_buf.is_some() {
-                return Ok(());
-            }
-            let (ring_cap, total_cap) = staging_layout(len).ok_or(FfiError::AtlasStagingFull {
-                required: usize::MAX,
-                capacity: 0,
-            })?;
-            let buf = self
-                .shared
-                .device
-                .newBufferWithLength_options(total_cap, MTLResourceOptions::StorageModeShared)
-                .ok_or(FfiError::Backend("Metal staging buffer allocation failed"))?;
-            let ptr = buf.contents().as_ptr().cast::<u8>();
-            if let Some(old_buf) = self.staging_buf.replace(buf) {
-                self.retire_buf(old_buf);
-            }
-            self.staging_ptr = ptr;
-            self.ring_capacity = ring_cap;
-            self.staging_capacity = total_cap;
-            Ok(())
+        fn ensure_staging(
+            &mut self,
+            ring_len: usize,
+            atlas_slot_len: usize,
+            preserve_ring_bytes: usize,
+        ) -> Result<(), FfiError> {
+            let max_buffer_len = self.shared.device.maxBufferLength();
+            let device = &self.shared.device;
+            self.staging.ensure(
+                ring_len,
+                atlas_slot_len,
+                preserve_ring_bytes,
+                self.frames,
+                self.done,
+                max_buffer_len,
+                |total_cap| {
+                    device
+                        .newBufferWithLength_options(
+                            total_cap,
+                            MTLResourceOptions::StorageModeShared,
+                        )
+                        .ok_or(FfiError::Backend("Metal staging buffer allocation failed"))
+                },
+            )
         }
 
         fn ensure_records(&mut self, needed: usize) -> Result<(), FfiError> {
@@ -2674,23 +2972,45 @@ pub(crate) mod device {
             Ok(())
         }
 
-        /// Waits for `slot`'s previous GPU frame so the CPU can safely write into `TripleRingBuffer` slot `slot`.
+        /// Waits for `slot`'s previous GPU frame so the CPU can safely write into `TripleRingBuffer` slot `slot`,
+        /// keeping the current per-slot atlas staging capacity.
         pub fn ring_slot_mut(&mut self, len: usize, slot: usize) -> Result<&mut [u8], FfiError> {
-            self.ensure_staging(len)?;
+            self.ring_slot_mut_with_atlas(len, slot, self.staging.atlas_slot_bytes())
+        }
+
+        /// Waits for `slot`'s previous GPU frame and ensures each in-flight slot's atlas staging slice
+        /// holds at least `atlas_bytes` before the CPU writes SSBO data into `TripleRingBuffer` slot `slot`.
+        pub fn ring_slot_mut_with_atlas(
+            &mut self,
+            len: usize,
+            slot: usize,
+            atlas_bytes: usize,
+        ) -> Result<&mut [u8], FfiError> {
+            self.ensure_staging(len, atlas_bytes, 0)?;
             let k = slot % FRAMES_IN_FLIGHT;
             self.active_slot = k;
             self.wait_slot(k)?;
-            // SAFETY: `staging_ptr` maps `ring_capacity >= len` writable bytes in shared storage; slot `k` is idle.
-            Ok(unsafe { core::slice::from_raw_parts_mut(self.staging_ptr, len) })
+            // SAFETY: `staging.ptr()` maps `ring_capacity >= len` writable bytes in shared storage; slot `k` is idle.
+            Ok(unsafe { core::slice::from_raw_parts_mut(self.staging.ptr(), len) })
         }
 
         /// Conservative staging access when the caller does not supply a `TripleRingBuffer` slot index:
         /// waits for all in-flight GPU slots so caller slot counters cannot race with `self.frames % 3`.
         pub fn ring_mut(&mut self, len: usize) -> Result<&mut [u8], FfiError> {
-            self.ensure_staging(len)?;
+            self.ring_mut_with_atlas(len, self.staging.atlas_slot_bytes())
+        }
+
+        /// Like [`Self::ring_mut`], also ensuring each in-flight slot's atlas staging slice holds at least
+        /// `atlas_bytes`.
+        pub fn ring_mut_with_atlas(
+            &mut self,
+            len: usize,
+            atlas_bytes: usize,
+        ) -> Result<&mut [u8], FfiError> {
+            self.ensure_staging(len, atlas_bytes, 0)?;
             self.finish()?;
-            // SAFETY: `staging_ptr` maps `ring_capacity >= len` writable bytes in shared storage; all GPU slots are idle.
-            Ok(unsafe { core::slice::from_raw_parts_mut(self.staging_ptr, len) })
+            // SAFETY: `staging.ptr()` maps `ring_capacity >= len` writable bytes in shared storage; all GPU slots are idle.
+            Ok(unsafe { core::slice::from_raw_parts_mut(self.staging.ptr(), len) })
         }
 
         pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
@@ -3614,7 +3934,11 @@ pub(crate) mod device {
                 .chain(record_copies.iter().map(|&(s, _, l)| s + l))
                 .max()
                 .unwrap_or(0);
-            self.ensure_staging(max_ring)?;
+            let atlas_bytes = atlas_uploads_bytes(atlas);
+            // Preserve SSBO/record bytes already written via `ring_mut`/`ring_slot_mut` when a direct
+            // caller did not pre-size atlas staging before invoking `execute`.
+            let preserve_ring = max_ring.min(self.staging.ring_capacity());
+            self.ensure_staging(max_ring, atlas_bytes, preserve_ring)?;
             let max_records = record_copies
                 .iter()
                 .map(|&(_, d, l)| d + l)
@@ -3744,7 +4068,11 @@ pub(crate) mod device {
                     let skip = surf.missed > 0
                         && !surf.missed.is_multiple_of(MISSES_BEFORE_ASKING)
                         && window_is_covered(view);
-                    let next = if skip { None } else { surf.layer.nextDrawable() };
+                    let next = if skip {
+                        None
+                    } else {
+                        surf.layer.nextDrawable()
+                    };
                     surf.missed = if next.is_some() { 0 } else { surf.missed + 1 };
                     if let Some(d) = next {
                         let tex = d.texture();
@@ -3816,8 +4144,9 @@ pub(crate) mod device {
             }
             // GPU-timeline copy for persistent record uploads (no CPU/GPU race across 3 in-flight frames).
             let staging_buf = self
-                .staging_buf
-                .as_deref()
+                .staging
+                .buffer()
+                .map(|b| &**b)
                 .ok_or(FfiError::Backend("Metal staging buffer missing"))?;
             let pending_grows = core::mem::take(&mut self.pending_record_grows);
             let has_record_copies = record_copies.iter().any(|&(_, _, l)| l > 0);
@@ -3876,7 +4205,7 @@ pub(crate) mod device {
                 self.atlas_tex(AtlasTextureId::SHADER_DATA),
                 glyph_slot,
             ];
-            let (atlas_off, atlas_end) = atlas_staging_range(self.ring_capacity, k);
+            let (atlas_off, atlas_end) = self.staging.atlas_staging_slice(k);
             let ctx = MetalTypedContext {
                 target: tgt_tex.clone(),
                 target_extent: viewport,
@@ -3897,8 +4226,8 @@ pub(crate) mod device {
                 &cb,
                 &pipelines,
                 &blend_pipes,
-                self.staging_ptr,
-                self.ring_capacity,
+                self.staging.ptr(),
+                self.staging.ring_capacity(),
                 &self.atlases,
                 ctx,
             );
@@ -3918,7 +4247,7 @@ pub(crate) mod device {
                         self.post_pipes[2].as_deref(),
                     ],
                     effect_pipes: &eff_pipes,
-                    staging_buf: self.staging_buf.as_deref(),
+                    staging_buf: self.staging.buffer().map(|b| &**b),
                     styles_off: ssbo[1].0,
                     sampler: &self.sampler,
                     ramp_tex,
@@ -3926,8 +4255,10 @@ pub(crate) mod device {
                     fx: *fx,
                 });
             }
-            // SAFETY: `staging_ptr` maps `ring_capacity` bytes in shared storage.
-            let ring = unsafe { core::slice::from_raw_parts(self.staging_ptr, self.ring_capacity) };
+            // SAFETY: `staging.ptr()` maps `ring_capacity` bytes in shared storage.
+            let ring = unsafe {
+                core::slice::from_raw_parts(self.staging.ptr(), self.staging.ring_capacity())
+            };
             let stats = dispatch_stream(&mut exec, stream, ring, atlas, clear_color, SurfaceId(0));
             drop(exec);
             self.fx_pools[k] = fx_pool;
@@ -4211,7 +4542,7 @@ pub(crate) mod device {
                     0,
                 );
             }
-            if let Some(staging_buf) = self.staging_buf.as_deref() {
+            if let Some(staging_buf) = self.staging.buffer().map(|b| &**b) {
                 // SAFETY: `staging_buf` outlives the command buffer.
                 unsafe {
                     enc.setFragmentBuffer_offset_atIndex(Some(staging_buf), 0, 1);
@@ -4584,9 +4915,9 @@ pub(crate) mod device {
             &mut self,
             len: usize,
             slot: usize,
-            _atlas_bytes: usize,
+            atlas_bytes: usize,
         ) -> Result<&mut [u8], FfiError> {
-            Self::ring_slot_mut(self, len, slot)
+            Self::ring_slot_mut_with_atlas(self, len, slot, atlas_bytes)
         }
 
         fn execute_frame(
@@ -4694,6 +5025,7 @@ pub(crate) mod device {
                 }
                 self.graveyard.clear();
                 self.retired_buffers.clear();
+                self.staging.clear();
                 self.pending_record_grows.clear();
                 self.blended_pipes.clear();
                 self.effect_shaders.clear();
