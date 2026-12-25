@@ -4,7 +4,10 @@ use morf_text::*;
 fn line_breaker_readout_and_bounded_lru_atlas() {
     let lines = break_lines("Hello\u{00A0}World 東京", 80.0, |_| 10.0);
     assert_eq!(lines.len(), 2);
-    assert_eq!(break_lines("   ", 80.0, |_| 10.0), break_lines("", 80.0, |_| 10.0));
+    assert_eq!(
+        break_lines("   ", 80.0, |_| 10.0),
+        break_lines("", 80.0, |_| 10.0)
+    );
     assert_eq!(caret_at_x("abcd", 16.0, |_| 10.0), 2);
 
     let mut r = LiveReadout::new(ReadoutAlign::End);
@@ -15,7 +18,20 @@ fn line_breaker_readout_and_bounded_lru_atlas() {
 
     let mut atlas = GlyphAtlas::new(16, 16, 1, 512);
     for g in 0..8u32 {
-        assert!(atlas.insert(GlyphKey { font_id: 1, glyph_id: g, size_q6: 16 }, 12, 12, &[1u8; 144]).is_some());
+        assert!(
+            atlas
+                .insert(
+                    GlyphKey {
+                        font_id: 1,
+                        glyph_id: g,
+                        size_q6: 16
+                    },
+                    12,
+                    12,
+                    &[1u8; 144]
+                )
+                .is_some()
+        );
     }
     assert!(atlas.bytes_used() <= 512);
     assert!(atlas.evictions >= 1);
@@ -25,7 +41,10 @@ fn line_breaker_readout_and_bounded_lru_atlas() {
 fn arabic_letters_join_and_then_turn_around() {
     use morf_text::visual_order;
     // Meem initial, reh final, hah initial, beh medial, alef final.
-    assert_eq!(visual_order("مرحبا"), "\u{FE8E}\u{FE92}\u{FEA3}\u{FEAE}\u{FEE3}");
+    assert_eq!(
+        visual_order("مرحبا"),
+        "\u{FE8E}\u{FE92}\u{FEA3}\u{FEAE}\u{FEE3}"
+    );
     // Lam and alef are one shape, joined to the seen before them; the meem after stands alone.
     assert_eq!(visual_order("سلام"), "\u{FEE1}\u{FEFC}\u{FEB3}");
     assert_eq!(visual_order("Bass 808"), "Bass 808");
@@ -65,30 +84,81 @@ fn truncate_ellipsis_fits_and_truncates_on_char_boundary() {
 #[test]
 fn wrap_lines_handles_hard_breaks_word_wrap_and_max_lines_ellipsis() {
     let meas = |s: &str| s.chars().count() as f32 * 10.0;
-    assert_eq!(wrap_lines("one two three", 70.0, None, meas), vec!["one two", "three"]);
-    assert_eq!(wrap_lines("alpha\nbeta\n\ngamma", 100.0, None, meas), vec!["alpha", "beta", "", "gamma"]);
-    assert_eq!(wrap_lines("first line\nsecond line\nthird line", 200.0, Some(2), meas), vec!["first line", "second line\u{2026}"]);
-    assert_eq!(wrap_lines("hello world extra", 50.0, Some(2), meas), vec!["hello", "worl\u{2026}"]);
-    assert_eq!(wrap_lines("anything", 50.0, Some(0), meas), Vec::<String>::new());
-    assert_eq!(wrap_lines("ab cd", f32::NAN, None, meas), vec!["a", "b", "c", "d"]);
-    assert_eq!(wrap_lines("ab cd", f32::INFINITY, None, meas), vec!["ab cd"]);
+    assert_eq!(
+        wrap_lines("one two three", 70.0, None, meas),
+        vec!["one two", "three"]
+    );
+    assert_eq!(
+        wrap_lines("alpha\nbeta\n\ngamma", 100.0, None, meas),
+        vec!["alpha", "beta", "", "gamma"]
+    );
+    assert_eq!(
+        wrap_lines("first line\nsecond line\nthird line", 200.0, Some(2), meas),
+        vec!["first line", "second line\u{2026}"]
+    );
+    assert_eq!(
+        wrap_lines("hello world extra", 50.0, Some(2), meas),
+        vec!["hello", "worl\u{2026}"]
+    );
+    assert_eq!(
+        wrap_lines("anything", 50.0, Some(0), meas),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        wrap_lines("ab cd", f32::NAN, None, meas),
+        vec!["a", "b", "c", "d"]
+    );
+    assert_eq!(
+        wrap_lines("ab cd", f32::INFINITY, None, meas),
+        vec!["ab cd"]
+    );
 }
 
 #[test]
 fn raster_glyph_cache_hits_and_lru_evicts() {
     let mut cache = RasterGlyphCache::new(2);
     let mk = |gid: u16| RasterGlyphKey::new(0xDEAD_BEEF, gid, 16.0, 0, 0);
-    let glyph = |w: usize| CachedGlyph { width: w, height: 8, bearing_x: 1, bearing_y: 7, alpha: vec![255; w * 8] };
+    let glyph = |w: usize| CachedGlyph {
+        width: w,
+        height: 8,
+        bearing_x: 1,
+        bearing_y: 7,
+        alpha: vec![255; w * 8],
+    };
 
     let mut calls = 0usize;
-    let g1 = cache.get_or_rasterize(mk(1), || { calls += 1; Some(glyph(4)) }).expect("g1");
+    let g1 = cache
+        .get_or_rasterize(mk(1), || {
+            calls += 1;
+            Some(glyph(4))
+        })
+        .expect("g1");
     assert_eq!((g1.width, calls), (4, 1));
-    let g1_hit = cache.get_or_rasterize(mk(1), || { calls += 1; Some(glyph(99)) }).expect("g1 hit");
+    let g1_hit = cache
+        .get_or_rasterize(mk(1), || {
+            calls += 1;
+            Some(glyph(99))
+        })
+        .expect("g1 hit");
     assert_eq!((g1_hit.width, calls, cache.hits), (4, 1, 1));
 
-    assert!(cache.get_or_rasterize(mk(2), || { calls += 1; Some(glyph(5)) }).is_some());
+    assert!(
+        cache
+            .get_or_rasterize(mk(2), || {
+                calls += 1;
+                Some(glyph(5))
+            })
+            .is_some()
+    );
     assert!(cache.get(mk(1)).is_some());
-    assert!(cache.get_or_rasterize(mk(3), || { calls += 1; Some(glyph(6)) }).is_some());
+    assert!(
+        cache
+            .get_or_rasterize(mk(3), || {
+                calls += 1;
+                Some(glyph(6))
+            })
+            .is_some()
+    );
     assert_eq!((cache.len(), cache.evictions), (2, 1));
     assert!(cache.get(mk(2)).is_none() && cache.get(mk(1)).is_some() && cache.get(mk(3)).is_some());
 }

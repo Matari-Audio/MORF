@@ -2,9 +2,9 @@
 //! click variants, focus keys, focus-visible and shortcuts.
 //! Every expected value comes from the input sequence or the laid-out rects.
 
-use morf::raw::Focus as _;
 use morf::host::{Driver, View};
 use morf::prelude::*;
+use morf::raw::Focus as _;
 
 const VP: Size = Size { w: 320.0, h: 200.0 };
 
@@ -196,11 +196,7 @@ fn mods_report_the_modifiers_of_this_frames_pointer_input() {
 struct Pads;
 impl View for Pads {
     fn build(&mut self, _ui: &mut Ui) -> El {
-        let pad = |id: &str, role: &str| {
-            block(64.0, 28.0)
-                .control(A11y::new(id, role))
-                .id(id)
-        };
+        let pad = |id: &str, role: &str| block(64.0, 28.0).control(A11y::new(id, role)).id(id);
         col![pad("x", "button"), pad("y", "button"), pad("t", "textbox")].gap(8.0)
     }
 }

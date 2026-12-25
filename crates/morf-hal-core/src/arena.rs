@@ -32,27 +32,58 @@ pub struct RecordArena {
 }
 
 impl Default for RecordArena {
-    fn default() -> Self { Self::new(crate::FRAMES_IN_FLIGHT as u64) }
+    fn default() -> Self {
+        Self::new(crate::FRAMES_IN_FLIGHT as u64)
+    }
 }
 
 impl RecordArena {
     /// Creates an empty arena whose retired ranges wait `lag` frames before reuse.
-    #[must_use] pub const fn new(lag: u64) -> Self {
-        Self { free: Vec::new(), retired: Vec::new(), tail: 0, lag, pending_data: Vec::new(), pending_spans: Vec::new() }
+    #[must_use]
+    pub const fn new(lag: u64) -> Self {
+        Self {
+            free: Vec::new(),
+            retired: Vec::new(),
+            tail: 0,
+            lag,
+            pending_data: Vec::new(),
+            pending_spans: Vec::new(),
+        }
     }
 
     /// High-water mark in `GpuStyle` slots; the device buffer must hold at least `tail * 48` bytes.
-    #[inline] #[must_use] pub const fn tail(&self) -> u32 { self.tail }
+    #[inline]
+    #[must_use]
+    pub const fn tail(&self) -> u32 {
+        self.tail
+    }
     /// Bytes currently staged for upload into the persistent device buffer.
-    #[inline] #[must_use] pub const fn pending_bytes(&self) -> usize { self.pending_data.len() * core::mem::size_of::<GpuStyle>() }
+    #[inline]
+    #[must_use]
+    pub const fn pending_bytes(&self) -> usize {
+        self.pending_data.len() * core::mem::size_of::<GpuStyle>()
+    }
     /// Whether any new ranges are waiting to be copied to the device buffer.
-    #[inline] #[must_use] pub const fn has_pending(&self) -> bool { !self.pending_spans.is_empty() }
+    #[inline]
+    #[must_use]
+    pub const fn has_pending(&self) -> bool {
+        !self.pending_spans.is_empty()
+    }
     /// Number of disjoint free fragments currently held below `tail`.
-    #[inline] #[must_use] pub const fn free_fragment_count(&self) -> usize { self.free.len() }
+    #[inline]
+    #[must_use]
+    pub const fn free_fragment_count(&self) -> usize {
+        self.free.len()
+    }
 
     /// Iterates the changed `(dst_slot, records)` slices staged since the last [`Self::mark_sent`].
     pub fn pending_uploads(&self) -> impl Iterator<Item = RecordUpload<'_>> {
-        self.pending_spans.iter().map(|&(dst_slot, start, len)| RecordUpload { dst_slot, records: &self.pending_data[start..start + len] })
+        self.pending_spans
+            .iter()
+            .map(|&(dst_slot, start, len)| RecordUpload {
+                dst_slot,
+                records: &self.pending_data[start..start + len],
+            })
     }
 
     /// Clears staged uploads after a GPU submit carried them, retaining backing capacities.
@@ -84,12 +115,18 @@ impl RecordArena {
 
     /// Allocates `count` contiguous `GpuStyle` slots (first-fit from `free`, else bumping `tail`).
     pub fn alloc(&mut self, count: u32) -> Range<u32> {
-        if count == 0 { return 0..0; }
+        if count == 0 {
+            return 0..0;
+        }
         for i in 0..self.free.len() {
             let held = self.free[i].clone();
             if held.end - held.start >= count {
                 let taken = held.start..held.start + count;
-                if taken.end == held.end { self.free.remove(i); } else { self.free[i].start = taken.end; }
+                if taken.end == held.end {
+                    self.free.remove(i);
+                } else {
+                    self.free[i].start = taken.end;
+                }
                 return taken;
             }
         }
@@ -113,25 +150,38 @@ impl RecordArena {
 
     /// Retires `range` at `frame`; it becomes eligible for reuse once `reclaim(frame + lag)` runs.
     pub fn retire(&mut self, range: Range<u32>, frame: u64) {
-        if range.is_empty() { return; }
-        if self.lag == 0 { self.free_now(range); } else { self.retired.push((frame, range)); }
+        if range.is_empty() {
+            return;
+        }
+        if self.lag == 0 {
+            self.free_now(range);
+        } else {
+            self.retired.push((frame, range));
+        }
     }
 
     /// Returns `range` immediately, merging left and right neighbours and retracting `tail`.
     fn free_now(&mut self, range: Range<u32>) {
         let range = range.start.min(self.tail)..range.end.min(self.tail);
-        if range.is_empty() { return; }
+        if range.is_empty() {
+            return;
+        }
         let at = self.free.partition_point(|held| held.start < range.start);
         let left = at > 0 && self.free[at - 1].end == range.start;
         let right = at < self.free.len() && range.end == self.free[at].start;
         match (left, right) {
-            (true, true) => { self.free[at - 1].end = self.free[at].end; self.free.remove(at); }
+            (true, true) => {
+                self.free[at - 1].end = self.free[at].end;
+                self.free.remove(at);
+            }
             (true, false) => self.free[at - 1].end = range.end,
             (false, true) => self.free[at].start = range.start,
             (false, false) => self.free.insert(at, range),
         }
         while let Some(last) = self.free.last() {
-            if last.end != self.tail { break; }
+            if last.end != self.tail {
+                break;
+            }
             self.tail = last.start;
             self.free.pop();
         }

@@ -49,12 +49,18 @@ fn dsl_builders_and_mui_prelude_work() {
     let mut ui = Ui::default();
     let mut cutoff: f32 = 0.4;
     let strip = legacy_plugin::filter_strip(&mut ui, &mut cutoff);
-    let editor = col!["STUDIO", strip, divider_hairline(), row!["LPF 24"].pill().fill(Role::Field),]
-        .pad(M)
-        .full()
-        .fill(Role::Surface).radius(16.0)
-        .clip()
-        .id("editor");
+    let editor = col![
+        "STUDIO",
+        strip,
+        divider_hairline(),
+        row!["LPF 24"].pill().fill(Role::Field),
+    ]
+    .pad(M)
+    .full()
+    .fill(Role::Surface)
+    .radius(16.0)
+    .clip()
+    .id("editor");
 
     assert_eq!(editor.children().len(), 4);
     let frame = ui

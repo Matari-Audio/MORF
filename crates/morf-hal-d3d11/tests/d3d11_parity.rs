@@ -581,7 +581,10 @@ fn offset_nested_and_negative_origin_strokes_validate_against_root_and_scratch()
             batch: false,
             window: [75, 32, 81, 39],
         }),
-        Err(FfiError::InvalidDimensions { width: 6, height: 7 })
+        Err(FfiError::InvalidDimensions {
+            width: 6,
+            height: 7
+        })
     );
     exec.pop_layer(1).expect("pop inner");
     exec.pop_layer(0).expect("pop outer");
@@ -614,9 +617,24 @@ fn offset_nested_and_negative_origin_strokes_validate_against_root_and_scratch()
         16.0f32.to_bits(),
         16.0f32.to_bits()
     );
-    assert!(log.contains(&expected_root_cov), "missing root cov: {log:?}");
-    assert!(log.contains(&expected_root_comp), "missing root comp (with LDR bit): {log:?}");
-    assert!(log.contains(&expected_nested_direct), "missing nested direct: {log:?}");
-    assert!(log.contains(&expected_nested_cov), "missing nested cov: {log:?}");
-    assert!(log.contains(&expected_nested_comp), "missing nested comp (LDR cleared): {log:?}");
+    assert!(
+        log.contains(&expected_root_cov),
+        "missing root cov: {log:?}"
+    );
+    assert!(
+        log.contains(&expected_root_comp),
+        "missing root comp (with LDR bit): {log:?}"
+    );
+    assert!(
+        log.contains(&expected_nested_direct),
+        "missing nested direct: {log:?}"
+    );
+    assert!(
+        log.contains(&expected_nested_cov),
+        "missing nested cov: {log:?}"
+    );
+    assert!(
+        log.contains(&expected_nested_comp),
+        "missing nested comp (LDR cleared): {log:?}"
+    );
 }

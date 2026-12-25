@@ -78,7 +78,10 @@ pub struct TripleBuffer<const N: usize> {
 impl<const N: usize> TripleBuffer<N> {
     pub fn new() -> Self {
         Self {
-            slots: (0..N * 3).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice(),
+            slots: (0..N * 3)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             shared: AtomicUsize::new(1),
             writer_slot: AtomicUsize::new(0),
             reader_slot: AtomicUsize::new(2),

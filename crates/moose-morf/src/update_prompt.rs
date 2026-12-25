@@ -210,8 +210,8 @@ mod tests {
     use morf::prelude::block;
 
     use super::*;
-    use morf::raw::Focus as _;
     use crate::testing::Harness;
+    use morf::raw::Focus as _;
 
     thread_local! {
         static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };

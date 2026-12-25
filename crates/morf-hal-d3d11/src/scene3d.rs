@@ -78,7 +78,7 @@ use windows_core::{BOOL, HRESULT, Interface, PCSTR};
 use crate::device::D3d11Device;
 use crate::shared::{
     OwnedHModule, create_dynamic_cb_sized, create_raw_buf, create_raw_buf_srv, create_tex_rtv_srv,
-    hr_err,
+    env_truthy, hr_err,
 };
 
 type RawProc = unsafe extern "system" fn() -> isize;
@@ -233,11 +233,28 @@ impl D3d11Scene3dState {
         let err_bytes = blob_bytes(err.as_ref());
         if code.is_err() {
             eprintln!(
-                "[morf-hal-d3d11][scene3d] D3DCompile({entry:?}, {target:?}) failed: HRESULT=0x{:08X}\n{}",
-                code.0 as u32,
-                String::from_utf8_lossy(&err_bytes).trim()
+                "{}",
+                crate::compile_diag::format_d3dcompile_error(
+                    &entry.to_string_lossy(),
+                    &target.to_string_lossy(),
+                    code.0,
+                    &err_bytes,
+                )
             );
-            return Err(FfiError::Backend("D3DCompile(scene3d SM 5.0) failed"));
+            return Err(FfiError::D3d11 {
+                call: "D3DCompile",
+                hresult: code.0,
+            });
+        }
+        if !err_bytes.is_empty() && env_truthy("MORF_D3D_VALIDATE") {
+            let warn = crate::compile_diag::sanitize_d3dcompile_error_blob(&err_bytes);
+            if !warn.is_empty() {
+                eprintln!(
+                    "[morf-hal-d3d11][scene3d] D3DCompile({}, {}) warnings: {warn}",
+                    entry.to_string_lossy(),
+                    target.to_string_lossy(),
+                );
+            }
         }
         let bytes = blob_bytes(blob.as_ref());
         if bytes.is_empty() {

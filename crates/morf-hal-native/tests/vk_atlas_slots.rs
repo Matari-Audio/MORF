@@ -5,16 +5,22 @@
 #![cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
 
 use morf_gpu::{ColorRampAtlas, ColorStop};
-use morf_hal_native::ffi_executors::vulkan::{ATLAS_STAGING_BYTES, FRAMES_IN_FLIGHT};
 use morf_hal_native::ffi_executors::PresentConfig;
-use morf_hal_native::{AtlasTextureDesc, AtlasTextureId, FrameDamage, GpuActiveBackend, GpuFrame, GpuPresenter, GpuPrimitive, GpuStyle, ramp_atlas_uploads};
+use morf_hal_native::ffi_executors::vulkan::{ATLAS_STAGING_BYTES, FRAMES_IN_FLIGHT};
+use morf_hal_native::{
+    AtlasTextureDesc, AtlasTextureId, FrameDamage, GpuActiveBackend, GpuFrame, GpuPresenter,
+    GpuPrimitive, GpuStyle, ramp_atlas_uploads,
+};
 use morf_theme::LinearRgba;
 
 #[test]
 fn per_slot_atlas_staging_preserves_contents_across_pipelined_overwrites() {
     let mut p = GpuPresenter::probe();
     if p.capabilities().backend != GpuActiveBackend::Vulkan {
-        assert!(std::env::var_os("MORF_REQUIRE_GPU").is_none(), "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter");
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter"
+        );
         // silent-skip-ok: no Vulkan 1.3 adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
         return;
     }
@@ -66,15 +72,17 @@ fn per_slot_atlas_staging_preserves_contents_across_pipelined_overwrites() {
         } else {
             FrameDamage::from_tiles(&[[x0, 0, tile_w, tile_h]]).expect("tile damage")
         };
-        let r = p.submit_frame(&GpuFrame {
-            damage,
-            prims: &prims,
-            styles: &style,
-            atlas_uploads: &ups,
-            viewport,
-            clear_color: (i == 0).then_some([0.0, 0.0, 0.0, 1.0]),
-            shaders: &[],
-        }).expect("pipelined atlas frame");
+        let r = p
+            .submit_frame(&GpuFrame {
+                damage,
+                prims: &prims,
+                styles: &style,
+                atlas_uploads: &ups,
+                viewport,
+                clear_color: (i == 0).then_some([0.0, 0.0, 0.0, 1.0]),
+                shaders: &[],
+            })
+            .expect("pipelined atlas frame");
         assert!(r.hardware_dispatched);
         let in_flight = p.vulkan_device_mut().expect("vk").in_flight_slots();
         max_in_flight = max_in_flight.max(in_flight);
@@ -86,8 +94,15 @@ fn per_slot_atlas_staging_preserves_contents_across_pipelined_overwrites() {
         let mut prev_end = 0usize;
         for slot in 0..FRAMES_IN_FLIGHT {
             let (start, end) = dev.atlas_staging_slice(slot);
-            assert_eq!(end - start, ATLAS_STAGING_BYTES, "slot {slot} slice must hold ATLAS_STAGING_BYTES");
-            assert!(start >= prev_end, "slot {slot} slice [{start}, {end}) overlaps previous end {prev_end}");
+            assert_eq!(
+                end - start,
+                ATLAS_STAGING_BYTES,
+                "slot {slot} slice must hold ATLAS_STAGING_BYTES"
+            );
+            assert!(
+                start >= prev_end,
+                "slot {slot} slice [{start}, {end}) overlaps previous end {prev_end}"
+            );
             prev_end = end;
         }
     }
@@ -99,13 +114,21 @@ fn per_slot_atlas_staging_preserves_contents_across_pipelined_overwrites() {
     );
 
     // 3. Pixel oracle: every tile rendered across all 6 pipelined frames must match its own uploaded color.
-    let linear = p.vulkan_device_mut().expect("vk").read_target_linear().expect("read_target_linear");
+    let linear = p
+        .vulkan_device_mut()
+        .expect("vk")
+        .read_target_linear()
+        .expect("read_target_linear");
     let w = viewport[0] as usize;
     for (i, &want) in COLORS.iter().enumerate() {
         let cx = i * tile_w as usize + (tile_w as usize / 2);
         let cy = tile_h as usize / 2;
         let got = linear[cy * w + cx];
-        let max_err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_err = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         assert!(
             max_err < 0.02,
             "tile {i} corrupted by pipelined atlas overwrite: want={want:?} got={got:?} max_err={max_err:.4}"

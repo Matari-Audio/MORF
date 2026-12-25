@@ -101,12 +101,8 @@ impl WindowAccess {
 
     /// Turns what screen readers asked for into input.
     pub(super) fn drain_into(&self, out: &mut NativeInputQueue) {
-        let asked = std::mem::take(
-            &mut *self
-                .requests
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let asked =
+            std::mem::take(&mut *self.requests.lock().unwrap_or_else(PoisonError::into_inner));
         for (id, action) in asked {
             if let Some(node) = self.nodes.iter().find(|n| n.id == id) {
                 action.push_events(node, out);

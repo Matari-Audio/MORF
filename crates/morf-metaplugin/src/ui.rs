@@ -17,6 +17,10 @@ use std::f32::consts::PI;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use crate::text_input::{
+    Clipboard as WidgetClipboard, EditKind, Key as WidgetKey, Modifiers as WidgetModifiers,
+    TextInput,
+};
 use moose_core::editor::PluginContext;
 use moose_core::local_params::LocalParams;
 use moose_morf::{
@@ -26,10 +30,6 @@ use moose_morf::{
 use moose_params::FloatParamReadF32;
 use morf::prelude::*;
 use morf::raw::*;
-use crate::text_input::{
-    Clipboard as WidgetClipboard, EditKind, Key as WidgetKey, Modifiers as WidgetModifiers,
-    TextInput,
-};
 use morf_geometry::Point;
 
 use crate::params::{FilterMode, MetapluginParams, MetapluginParamsParamId as P};

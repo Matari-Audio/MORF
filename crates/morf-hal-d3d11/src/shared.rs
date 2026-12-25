@@ -168,7 +168,7 @@ pub(crate) fn hr_err(call: &'static str, err: windows_core::Error) -> FfiError {
     FfiError::D3d11 { call, hresult }
 }
 
-fn env_truthy(name: &str) -> bool {
+pub(crate) fn env_truthy(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
 }
 

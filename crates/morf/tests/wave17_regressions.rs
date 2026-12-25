@@ -1,6 +1,6 @@
-use morf::raw::Focus as _;
 use morf::host::{Driver, View};
 use morf::prelude::*;
+use morf::raw::Focus as _;
 use morf::raw::*;
 use morf::{PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer};
 

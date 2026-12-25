@@ -5,7 +5,10 @@ use crate::oklch::{Color, LinearRgba, Oklch};
 use crate::spec::ThemeSpec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Polarity { Dark, Light }
+pub enum Polarity {
+    Dark,
+    Light,
+}
 
 /// Theme seed: neutral hue/chroma, accent hue/chroma, and polarity.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,7 +28,13 @@ impl ThemeSeed {
         accent_chroma: f32,
         polarity: Polarity,
     ) -> Self {
-        Self { neutral_hue, neutral_chroma, accent_hue, accent_chroma, polarity }
+        Self {
+            neutral_hue,
+            neutral_chroma,
+            accent_hue,
+            accent_chroma,
+            polarity,
+        }
     }
 
     /// The [`ThemeSpec`] this seed stands for: the one input of the token pipeline.
@@ -44,7 +53,14 @@ impl ThemeSeed {
 
 /// Built-in curated studio presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Look { #[default] StudioDark, AnalogWarm, IceLab, HighContrast, PaperLight }
+pub enum Look {
+    #[default]
+    StudioDark,
+    AnalogWarm,
+    IceLab,
+    HighContrast,
+    PaperLight,
+}
 
 impl Look {
     pub const fn seed(self) -> ThemeSeed {
@@ -59,11 +75,19 @@ impl Look {
 
     /// The look as a [`ThemeSpec`].
     #[must_use]
-    pub const fn spec(self) -> ThemeSpec { self.seed().spec() }
+    pub const fn spec(self) -> ThemeSpec {
+        self.seed().spec()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SurfaceRole { Canvas, Panel, Control, Field, Accent }
+pub enum SurfaceRole {
+    Canvas,
+    Panel,
+    Control,
+    Field,
+    Accent,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ControlVisualState {
@@ -118,7 +142,13 @@ pub struct Corners {
 }
 
 impl Corners {
-    pub const DEFAULT: Self = Self { xs: 4.0, sm: 6.0, md: 10.0, lg: 14.0, pill: 9999.0 };
+    pub const DEFAULT: Self = Self {
+        xs: 4.0,
+        sm: 6.0,
+        md: 10.0,
+        lg: 14.0,
+        pill: 9999.0,
+    };
 }
 
 /// Contrast-verified surface token bundle derived for one node.
@@ -139,9 +169,21 @@ fn solve_foregrounds(
     ink_lc: f32,
     muted_lc: f32,
 ) -> (LinearRgba, LinearRgba, LinearRgba) {
-    let raw_ink = Oklch::new(if is_dark { 0.92 } else { 0.16 }, seed.neutral_chroma * 0.5, seed.neutral_hue);
-    let raw_muted = Oklch::new(if is_dark { 0.70 } else { 0.40 }, seed.neutral_chroma, seed.neutral_hue);
-    let raw_accent = Oklch::new(if is_dark { 0.72 } else { 0.48 }, seed.accent_chroma, seed.accent_hue);
+    let raw_ink = Oklch::new(
+        if is_dark { 0.92 } else { 0.16 },
+        seed.neutral_chroma * 0.5,
+        seed.neutral_hue,
+    );
+    let raw_muted = Oklch::new(
+        if is_dark { 0.70 } else { 0.40 },
+        seed.neutral_chroma,
+        seed.neutral_hue,
+    );
+    let raw_accent = Oklch::new(
+        if is_dark { 0.72 } else { 0.48 },
+        seed.accent_chroma,
+        seed.accent_hue,
+    );
     (
         enforce_apca_on(raw_ink, bg_lin, ink_lc).to_linear_srgb(),
         enforce_apca_on(raw_muted, bg_lin, muted_lc).to_linear_srgb(),
@@ -167,11 +209,18 @@ pub struct Theme {
 
 impl Theme {
     #[inline]
-    pub const fn from_look(look: Look) -> Self { Self::from_seed(look.seed()) }
+    pub const fn from_look(look: Look) -> Self {
+        Self::from_seed(look.seed())
+    }
 
     #[inline]
     pub const fn from_seed(seed: ThemeSeed) -> Self {
-        Self { seed, spacing_unit: 8.0, corners: Corners::DEFAULT, body_px: 13.0 }
+        Self {
+            seed,
+            spacing_unit: 8.0,
+            corners: Corners::DEFAULT,
+            body_px: 13.0,
+        }
     }
 
     /// Resolve surface and contrast-verified ink tokens at nesting depth `depth` (`0..=4`).
@@ -226,7 +275,13 @@ impl Theme {
             neutral_border(surface, is_dark)
         };
 
-        ResolvedSurface { fill, ink, ink_muted, accent, border }
+        ResolvedSurface {
+            fill,
+            ink,
+            ink_muted,
+            accent,
+            border,
+        }
     }
 }
 
@@ -268,7 +323,10 @@ mod tests {
                 for role in ALL_ROLES {
                     let s = theme.resolve(d, role, ControlVisualState::default(), None, 0.0);
                     let lc = apca_lc(s.ink, s.fill).abs();
-                    assert!(lc >= 74.0, "Look {look:?} depth {d} role {role:?} had Lc={lc}");
+                    assert!(
+                        lc >= 74.0,
+                        "Look {look:?} depth {d} role {role:?} had Lc={lc}"
+                    );
                 }
             }
         }
@@ -290,11 +348,20 @@ mod tests {
                             disabled: true,
                             ..Default::default()
                         });
-                        assert_eq!(got, base_dis, "{look:?}/{role:?}/{st:?} leaked interaction while disabled");
+                        assert_eq!(
+                            got, base_dis,
+                            "{look:?}/{role:?}/{st:?} leaked interaction while disabled"
+                        );
                     } else {
                         if st.pressed && st.hovered {
-                            let just_pressed = res(ControlVisualState { hovered: false, ..st });
-                            assert_eq!(got, just_pressed, "{look:?}/{role:?}/{st:?} hover overrode pressed");
+                            let just_pressed = res(ControlVisualState {
+                                hovered: false,
+                                ..st
+                            });
+                            assert_eq!(
+                                got, just_pressed,
+                                "{look:?}/{role:?}/{st:?} hover overrode pressed"
+                            );
                         }
                         if st.focused {
                             assert_eq!(
@@ -310,8 +377,14 @@ mod tests {
                             );
                         }
                         if st.selected {
-                            let unsel = res(ControlVisualState { selected: false, ..st });
-                            assert_ne!(got.fill, unsel.fill, "{look:?}/{role:?}/{st:?} erased selected fill");
+                            let unsel = res(ControlVisualState {
+                                selected: false,
+                                ..st
+                            });
+                            assert_ne!(
+                                got.fill, unsel.fill,
+                                "{look:?}/{role:?}/{st:?} erased selected fill"
+                            );
                         }
                     }
                 }

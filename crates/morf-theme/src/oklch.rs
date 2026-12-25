@@ -18,7 +18,11 @@ const fn sanitize_alpha(a: f32) -> f32 {
 
 #[inline]
 const fn sanitize_hdr(gain: f32) -> f32 {
-    if gain > 0.0 && gain < f32::INFINITY { gain } else { 0.0 }
+    if gain > 0.0 && gain < f32::INFINITY {
+        gain
+    } else {
+        0.0
+    }
 }
 
 /// Premultiplied or straight linear-light RGBA in `[0.0, 1.0]` for GPU linear blending.
@@ -31,14 +35,26 @@ pub struct LinearRgba {
 }
 
 impl LinearRgba {
-    pub const TRANSPARENT: Self = Self { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+    pub const TRANSPARENT: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
 
     #[inline]
-    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self { Self { r, g, b, a } }
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
 
     #[inline]
     pub fn premultiplied(self) -> Self {
-        Self { r: self.r * self.a, g: self.g * self.a, b: self.b * self.a, a: self.a }
+        Self {
+            r: self.r * self.a,
+            g: self.g * self.a,
+            b: self.b * self.a,
+            a: self.a,
+        }
     }
 
     /// Scales linear RGB channels by an HDR emissive `gain` multiplier (`>= 0`), leaving alpha unchanged.
@@ -46,11 +62,18 @@ impl LinearRgba {
     #[must_use]
     pub const fn with_hdr(self, gain: f32) -> Self {
         let g = sanitize_hdr(gain);
-        Self { r: self.r * g, g: self.g * g, b: self.b * g, a: self.a }
+        Self {
+            r: self.r * g,
+            g: self.g * g,
+            b: self.b * g,
+            a: self.a,
+        }
     }
 
     #[inline]
-    pub fn to_array(self) -> [f32; 4] { [self.r, self.g, self.b, self.a] }
+    pub fn to_array(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a]
+    }
 }
 
 /// Perceptually uniform OKLCH color (`l` in 0..=1, `c` >= 0, `h` in degrees, `a` in 0..=1).
@@ -65,7 +88,12 @@ pub struct Oklch {
 impl Oklch {
     #[inline]
     pub const fn new(l: f32, c: f32, h: f32) -> Self {
-        Self { l, c: sanitize_chroma(c), h, a: 1.0 }
+        Self {
+            l,
+            c: sanitize_chroma(c),
+            h,
+            a: 1.0,
+        }
     }
 
     #[inline]
@@ -78,18 +106,28 @@ impl Oklch {
     pub fn shift_l(self, delta: f32) -> Self {
         let l = if self.l.is_finite() { self.l } else { 0.0 };
         let d = if delta.is_finite() { delta } else { 0.0 };
-        Self { l: (l + d).clamp(0.0, 1.0), ..self }
+        Self {
+            l: (l + d).clamp(0.0, 1.0),
+            ..self
+        }
     }
 
     #[inline]
     pub fn scale_c(self, factor: f32) -> Self {
-        Self { c: sanitize_chroma(self.c * factor), ..self }
+        Self {
+            c: sanitize_chroma(self.c * factor),
+            ..self
+        }
     }
 
     /// Convert OKLCH to linear sRGB with gamut-preserving chroma binary search.
     #[inline]
     pub fn to_linear_srgb(self) -> LinearRgba {
-        let l = if self.l.is_finite() { self.l.clamp(0.0, 1.0) } else { 0.0 };
+        let l = if self.l.is_finite() {
+            self.l.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let c = sanitize_chroma(self.c);
         let h = if self.h.is_finite() { self.h } else { 0.0 };
         let a = sanitize_alpha(self.a);
@@ -106,10 +144,19 @@ impl Oklch {
         let (mut lo, mut hi) = (0.0f32, c.min(0.5));
         for _ in 0..14 {
             let mid = 0.5 * (lo + hi);
-            if in_gamut(oklab_ray_to_linear_srgb(l, mid, dl, dm, ds)) { lo = mid; } else { hi = mid; }
+            if in_gamut(oklab_ray_to_linear_srgb(l, mid, dl, dm, ds)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
         let rgb = oklab_ray_to_linear_srgb(l, lo, dl, dm, ds);
-        LinearRgba::new(rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0), a)
+        LinearRgba::new(
+            rgb[0].clamp(0.0, 1.0),
+            rgb[1].clamp(0.0, 1.0),
+            rgb[2].clamp(0.0, 1.0),
+            a,
+        )
     }
 }
 
@@ -128,7 +175,15 @@ impl Color {
 
     #[inline]
     pub const fn oklcha(l: f32, c: f32, h: f32, a: f32) -> Self {
-        Self(Oklch { l, c: sanitize_chroma(c), h, a: sanitize_alpha(a) }, 1.0)
+        Self(
+            Oklch {
+                l,
+                c: sanitize_chroma(c),
+                h,
+                a: sanitize_alpha(a),
+            },
+            1.0,
+        )
     }
 
     #[inline]
@@ -147,19 +202,33 @@ impl Color {
     /// Current linear HDR emissive gain multiplier (`1.0` for standard SDR colors).
     #[inline]
     #[must_use]
-    pub const fn hdr_gain(self) -> f32 { self.1 }
+    pub const fn hdr_gain(self) -> f32 {
+        self.1
+    }
 
     /// Perceptually uniform interpolation in OKLab `(L, a, b, alpha)` space,
     /// interpolating HDR emissive gain linearly and returning the resulting OKLCH color.
     #[inline]
     pub fn mix(self, other: Self, t: f32) -> Self {
-        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let l0 = if self.0.l.is_finite() { self.0.l } else { 0.0 };
-        let l1 = if other.0.l.is_finite() { other.0.l } else { 0.0 };
+        let l1 = if other.0.l.is_finite() {
+            other.0.l
+        } else {
+            0.0
+        };
         let c0_mag = sanitize_chroma(self.0.c);
         let c1_mag = sanitize_chroma(other.0.c);
         let h0 = if self.0.h.is_finite() { self.0.h } else { 0.0 };
-        let h1 = if other.0.h.is_finite() { other.0.h } else { 0.0 };
+        let h1 = if other.0.h.is_finite() {
+            other.0.h
+        } else {
+            0.0
+        };
         let alpha0 = sanitize_alpha(self.0.a);
         let alpha1 = sanitize_alpha(other.0.a);
 
@@ -182,11 +251,27 @@ impl Color {
     /// Preserves emissive linear HDR values (`max(r, g, b) > 1.0`) as `hdr_gain`.
     #[inline]
     pub fn from_linear_rgba(rgba: LinearRgba) -> Self {
-        let r = if rgba.r.is_finite() { rgba.r.max(0.0) } else { 0.0 };
-        let g = if rgba.g.is_finite() { rgba.g.max(0.0) } else { 0.0 };
-        let b = if rgba.b.is_finite() { rgba.b.max(0.0) } else { 0.0 };
+        let r = if rgba.r.is_finite() {
+            rgba.r.max(0.0)
+        } else {
+            0.0
+        };
+        let g = if rgba.g.is_finite() {
+            rgba.g.max(0.0)
+        } else {
+            0.0
+        };
+        let b = if rgba.b.is_finite() {
+            rgba.b.max(0.0)
+        } else {
+            0.0
+        };
         let peak = r.max(g).max(b);
-        let (nr, ng, nb, hdr) = if peak > 1.0 { (r / peak, g / peak, b / peak, peak) } else { (r, g, b, 1.0) };
+        let (nr, ng, nb, hdr) = if peak > 1.0 {
+            (r / peak, g / peak, b / peak, peak)
+        } else {
+            (r, g, b, 1.0)
+        };
         let l = 0.412_221_46 * nr + 0.536_332_55 * ng + 0.051_445_995 * nb;
         let m = 0.211_903_5 * nr + 0.680_699_5 * ng + 0.107_396_96 * nb;
         let s = 0.088_302_46 * nr + 0.281_718_85 * ng + 0.629_978_7 * nb;
@@ -228,7 +313,11 @@ impl Color {
     #[inline]
     pub fn to_linear_rgba(self) -> LinearRgba {
         let base = self.0.to_linear_srgb();
-        if self.1 == 1.0 { base } else { base.with_hdr(self.1) }
+        if self.1 == 1.0 {
+            base
+        } else {
+            base.with_hdr(self.1)
+        }
     }
 
     #[inline]
@@ -252,7 +341,11 @@ fn oklab_to_color(l: f32, lab_a: f32, lab_b: f32, alpha: f32) -> Color {
     let h = if c > 1e-7 {
         let deg = lab_b.atan2(lab_a).to_degrees();
         let h = if deg < 0.0 { deg + 360.0 } else { deg };
-        if h >= 360.0 || h < 0.0 || !h.is_finite() { 0.0 } else { h }
+        if h >= 360.0 || h < 0.0 || !h.is_finite() {
+            0.0
+        } else {
+            h
+        }
     } else {
         0.0
     };
@@ -261,7 +354,12 @@ fn oklab_to_color(l: f32, lab_a: f32, lab_b: f32, alpha: f32) -> Color {
 
 #[inline]
 fn in_gamut(rgb: [f32; 3]) -> bool {
-    rgb[0] >= 0.0 && rgb[0] <= 1.0 && rgb[1] >= 0.0 && rgb[1] <= 1.0 && rgb[2] >= 0.0 && rgb[2] <= 1.0
+    rgb[0] >= 0.0
+        && rgb[0] <= 1.0
+        && rgb[1] >= 0.0
+        && rgb[1] <= 1.0
+        && rgb[2] >= 0.0
+        && rgb[2] <= 1.0
 }
 
 #[inline]
@@ -278,7 +376,11 @@ fn oklab_ray_to_linear_srgb(l: f32, c: f32, dl: f32, dm: f32, ds: f32) -> [f32; 
 #[inline]
 pub fn srgb_to_linear_f32(x: f32) -> f32 {
     let c = x.clamp(0.0, 1.0);
-    if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 #[inline]
@@ -289,7 +391,11 @@ pub fn srgb_u8_to_linear(v: u8) -> f32 {
 #[inline]
 pub fn linear_to_srgb_f32(x: f32) -> f32 {
     let c = x.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 #[inline]
@@ -335,7 +441,11 @@ mod tests {
         let mid = a.mix(b, 0.5);
 
         // Equal lightness inputs must preserve lightness at midpoint.
-        assert!((mid.0.l - 0.7).abs() < 1e-5, "expected L=0.7, got {}", mid.0.l);
+        assert!(
+            (mid.0.l - 0.7).abs() < 1e-5,
+            "expected L=0.7, got {}",
+            mid.0.l
+        );
         // OKLab chord between 250° and 30° (140° apart): expected C = 0.16 * cos(70°), H = 320°.
         let expected_c = 0.16 * 70.0_f32.to_radians().cos();
         assert!(
@@ -343,7 +453,11 @@ mod tests {
             "expected C={expected_c}, got {}",
             mid.0.c
         );
-        assert!((mid.0.h - 320.0).abs() < 1e-3, "expected H=320°, got {}", mid.0.h);
+        assert!(
+            (mid.0.h - 320.0).abs() < 1e-3,
+            "expected H=320°, got {}",
+            mid.0.h
+        );
         assert!((mid.0.a - 1.0).abs() < 1e-6);
 
         // Endpoint clamping.
@@ -368,7 +482,13 @@ mod tests {
         let neg_rgb = neg.to_linear_rgba();
         assert!((neg_rgb.r - neg_rgb.g).abs() < 1e-5 && (neg_rgb.g - neg_rgb.b).abs() < 1e-5);
         // Also guard direct struct mutation into to_linear_srgb.
-        let raw_neg = Oklch { l: 0.7, c: -0.2, h: 120.0, a: 2.5 }.to_linear_srgb();
+        let raw_neg = Oklch {
+            l: 0.7,
+            c: -0.2,
+            h: 120.0,
+            a: 2.5,
+        }
+        .to_linear_srgb();
         assert!((raw_neg.r - raw_neg.g).abs() < 1e-5 && (raw_neg.g - raw_neg.b).abs() < 1e-5);
         assert_eq!(raw_neg.a, 1.0);
 
@@ -377,13 +497,21 @@ mod tests {
         assert!(huge.r.is_finite() && (0.0..=1.0).contains(&huge.r));
         assert!(huge.g.is_finite() && (0.0..=1.0).contains(&huge.g));
         assert!(huge.b.is_finite() && (0.0..=1.0).contains(&huge.b));
-        assert!(huge.g > huge.r && huge.g > huge.b, "hue 120° should stay saturated green, got {huge:?}");
+        assert!(
+            huge.g > huge.r && huge.g > huge.b,
+            "hue 120° should stay saturated green, got {huge:?}"
+        );
 
         // NaN mix & shift_l must produce finite RGB.
         let a = Color::oklch(0.7, 0.16, 250.0);
         let b = Color::oklch(0.5, 0.12, 30.0);
         let mixed = a.mix(b, f32::NAN).to_linear_rgba();
-        assert!(mixed.r.is_finite() && mixed.g.is_finite() && mixed.b.is_finite() && mixed.a.is_finite());
+        assert!(
+            mixed.r.is_finite()
+                && mixed.g.is_finite()
+                && mixed.b.is_finite()
+                && mixed.a.is_finite()
+        );
 
         let shifted = Oklch::new(0.5, 0.1, 180.0).shift_l(f32::NAN);
         assert!(shifted.l.is_finite());

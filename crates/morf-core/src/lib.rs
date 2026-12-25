@@ -8,14 +8,14 @@
 //! - Wait-free audio-to-UI telemetry (`AtomicParam`, `TripleBuffer`, `WakeFlag`)
 //! - The damage and surface types a GPU backend receives (`FrameDamage`, `SurfaceId`)
 
+pub mod a11y;
 pub mod geom;
 pub mod id;
-pub mod a11y;
 pub mod ports;
 pub mod telemetry;
 
+pub use a11y::A11yRole;
 pub use geom::{Rect, Size};
 pub use id::{WidgetId, fnv1a_64};
-pub use a11y::A11yRole;
 pub use ports::{FrameDamage, SurfaceId};
 pub use telemetry::{AtomicParam, EditBracket, TripleBuffer, WakeFlag};

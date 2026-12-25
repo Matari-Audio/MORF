@@ -7,53 +7,140 @@ use moose_morf::GpuSceneEncoder;
 use morf::geometry::vector::{ColorStop, Draw, Gradient, Paint, Path};
 use morf::geometry::{Point, Rect};
 use morf::{PaintCmd, ResolvedScene};
-use morf_hal_native::{AtlasTextureDesc, AtlasTextureId, FrameDamage, GpuActiveBackend, GpuFrame, GpuPresenter, ramp_atlas_uploads};
-
+use morf_hal_native::{
+    AtlasTextureDesc, AtlasTextureId, FrameDamage, GpuActiveBackend, GpuFrame, GpuPresenter,
+    ramp_atlas_uploads,
+};
 
 #[test]
 fn vulkan_path_gradients_match_the_cpu_gradient_sample() {
     let mut p = GpuPresenter::probe();
     if p.capabilities().backend != GpuActiveBackend::Vulkan {
-        assert!(std::env::var_os("MORF_REQUIRE_GPU").is_none(), "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter");
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter"
+        );
         // silent-skip-ok: no Vulkan 1.3 adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
         eprintln!("no Vulkan 1.3 hardware adapter: path gradient check skipped");
         return;
     }
-    p.register_atlas(AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP)).expect("ramp");
+    p.register_atlas(AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP))
+        .expect("ramp");
     let (w, h) = (96u32, 72u32);
     // Whole-pixel edges: every pixel inside is wholly covered, so it shows the paint itself.
-    let area = Rect { x: 6.0, y: 5.0, w: 84.0, h: 62.0 };
-    let stops = vec![ColorStop { offset: 0.0, rgba: [0.95, 0.9, 0.3, 1.0] }, ColorStop { offset: 0.45, rgba: [0.9, 0.15, 0.5, 1.0] }, ColorStop { offset: 1.0, rgba: [0.1, 0.4, 0.95, 1.0] }];
+    let area = Rect {
+        x: 6.0,
+        y: 5.0,
+        w: 84.0,
+        h: 62.0,
+    };
+    let stops = vec![
+        ColorStop {
+            offset: 0.0,
+            rgba: [0.95, 0.9, 0.3, 1.0],
+        },
+        ColorStop {
+            offset: 0.45,
+            rgba: [0.9, 0.15, 0.5, 1.0],
+        },
+        ColorStop {
+            offset: 1.0,
+            rgba: [0.1, 0.4, 0.95, 1.0],
+        },
+    ];
     // The ramp's resolution: the largest colour step between adjacent texels (a linear ramp over 255 px samples t = k / 255).
-    let axis = Gradient::Linear { start: Point::new(0.0, 0.0), end: Point::new(255.0, 0.0), stops: stops.clone().into() };
-    let texel = (0..255).map(|k| { let (a, b) = (axis.sample(Point::new(k as f32, 0.0)), axis.sample(Point::new(k as f32 + 1.0, 0.0))); (0..4).map(|i| (a[i] - b[i]).abs()).fold(0.0f32, f32::max) }).fold(0.0f32, f32::max);
+    let axis = Gradient::Linear {
+        start: Point::new(0.0, 0.0),
+        end: Point::new(255.0, 0.0),
+        stops: stops.clone().into(),
+    };
+    let texel = (0..255)
+        .map(|k| {
+            let (a, b) = (
+                axis.sample(Point::new(k as f32, 0.0)),
+                axis.sample(Point::new(k as f32 + 1.0, 0.0)),
+            );
+            (0..4).map(|i| (a[i] - b[i]).abs()).fold(0.0f32, f32::max)
+        })
+        .fold(0.0f32, f32::max);
     // Half-float storage, once in the ramp and once in the target.
     let bound = texel + 2.0 / 1024.0;
     let grads = [
-        ("linear", Gradient::Linear { start: Point::new(10.0, 60.0), end: Point::new(85.0, 12.0), stops: stops.clone().into() }),
-        ("radial", Gradient::Radial { center: Point::new(40.0, 30.0), radius: 38.0, stops: stops.clone().into() }),
-        ("conic", Gradient::Conic { center: Point::new(50.0, 38.0), start_angle: 0.7, stops: stops.into() }),
+        (
+            "linear",
+            Gradient::Linear {
+                start: Point::new(10.0, 60.0),
+                end: Point::new(85.0, 12.0),
+                stops: stops.clone().into(),
+            },
+        ),
+        (
+            "radial",
+            Gradient::Radial {
+                center: Point::new(40.0, 30.0),
+                radius: 38.0,
+                stops: stops.clone().into(),
+            },
+        ),
+        (
+            "conic",
+            Gradient::Conic {
+                center: Point::new(50.0, 38.0),
+                start_angle: 0.7,
+                stops: stops.into(),
+            },
+        ),
     ];
     for (name, g) in grads {
         let mut path = Path::new();
         path.rect(area);
-        let scene = ResolvedScene { keyed: Vec::new(), node_count: 1, commands: vec![PaintCmd::Draw(Draw::fill(path, Paint::Gradient(g.clone())))], groups: Vec::new() };
+        let scene = ResolvedScene {
+            keyed: Vec::new(),
+            node_count: 1,
+            commands: vec![PaintCmd::Draw(Draw::fill(path, Paint::Gradient(g.clone())))],
+            groups: Vec::new(),
+        };
         let mut enc = GpuSceneEncoder::new();
         enc.encode(&scene, 1.0, [w, h], None);
         assert!(enc.is_complete());
         let mut scratch = Vec::new();
-        let ups = ramp_atlas_uploads(enc.ramp_atlas_mut(), AtlasTextureId::COLOR_RAMP, &mut scratch);
-        let frame = GpuFrame { damage: FrameDamage::Full, prims: enc.prims(), styles: enc.styles(), atlas_uploads: &ups, viewport: [w, h], clear_color: Some(enc.cover().unwrap_or([0.0; 4])), shaders: &[] };
+        let ups = ramp_atlas_uploads(
+            enc.ramp_atlas_mut(),
+            AtlasTextureId::COLOR_RAMP,
+            &mut scratch,
+        );
+        let frame = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: enc.prims(),
+            styles: enc.styles(),
+            atlas_uploads: &ups,
+            viewport: [w, h],
+            clear_color: Some(enc.cover().unwrap_or([0.0; 4])),
+            shaders: &[],
+        };
         assert!(p.submit_frame(&frame).expect("frame").hardware_dispatched);
-        let got: Vec<[f32; 4]> = p.vulkan_device_mut().expect("vk").read_target_linear().expect("readback");
+        let got: Vec<[f32; 4]> = p
+            .vulkan_device_mut()
+            .expect("vk")
+            .read_target_linear()
+            .expect("readback");
         let (mut worst, mut at) = (0.0f32, (0, 0));
-        for y in area.y as u32..(area.y + area.h) as u32 { for x in area.x as u32..(area.x + area.w) as u32 {
-            let want = g.sample(Point::new(x as f32 + 0.5, y as f32 + 0.5));
-            let e = (0..4).map(|i| (got[(y * w + x) as usize][i] - want[i]).abs()).fold(0.0f32, f32::max);
-            if e > worst { (worst, at) = (e, (x, y)); }
-        } }
+        for y in area.y as u32..(area.y + area.h) as u32 {
+            for x in area.x as u32..(area.x + area.w) as u32 {
+                let want = g.sample(Point::new(x as f32 + 0.5, y as f32 + 0.5));
+                let e = (0..4)
+                    .map(|i| (got[(y * w + x) as usize][i] - want[i]).abs())
+                    .fold(0.0f32, f32::max);
+                if e > worst {
+                    (worst, at) = (e, (x, y));
+                }
+            }
+        }
         eprintln!("{name}: worst |err| {worst:.5} at {at:?} (bound {bound:.5})");
-        assert!(worst <= bound, "{name}: pixel {at:?} is off the sampled gradient by {worst} (bound {bound})");
+        assert!(
+            worst <= bound,
+            "{name}: pixel {at:?} is off the sampled gradient by {worst} (bound {bound})"
+        );
     }
 }
 #[test]

@@ -1,7 +1,7 @@
 //! Wave-9B v2 Red-Green TDD Gate Tests for `crates/morf`.
 
-use morf::raw::Focus as _;
 use morf::prelude::*;
+use morf::raw::Focus as _;
 use morf::raw::*;
 
 fn click_at(pos: Vec2) -> (Input, Input) {

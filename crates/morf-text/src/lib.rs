@@ -40,7 +40,11 @@ fn measure_str<F: FnMut(char) -> f32>(s: &str, advance_fn: &mut F) -> f32 {
 }
 
 /// Unicode-aware line breaker handling ASCII words, hard newlines, NBSP, CJK, and over-wide fallback.
-pub fn break_lines<F: FnMut(char) -> f32>(text: &str, max_width: f32, mut advance_fn: F) -> Vec<LineSpan> {
+pub fn break_lines<F: FnMut(char) -> f32>(
+    text: &str,
+    max_width: f32,
+    mut advance_fn: F,
+) -> Vec<LineSpan> {
     let limit = max_width.max(0.0);
     let mut out = Vec::new();
     let mut offset = 0usize;
@@ -284,7 +288,9 @@ impl LiveReadout {
     }
 
     pub fn reserve<F: FnMut(char) -> f32>(&mut self, widest: &str, mut advance_fn: F) -> &mut Self {
-        self.reserved_width = self.reserved_width.max(measure_str(widest, &mut advance_fn));
+        self.reserved_width = self
+            .reserved_width
+            .max(measure_str(widest, &mut advance_fn));
         self
     }
 
@@ -382,10 +388,9 @@ impl AtlasPage {
             s.cursor_x = s.cursor_x.saturating_add(w).saturating_add(GLYPH_PAD);
             return Some(pos);
         }
-        let next_y = self
-            .shelves
-            .last()
-            .map_or(0, |s| s.y.saturating_add(s.height).saturating_add(GLYPH_PAD));
+        let next_y = self.shelves.last().map_or(0, |s| {
+            s.y.saturating_add(s.height).saturating_add(GLYPH_PAD)
+        });
         if (next_y as usize + h as usize) <= self.height as usize {
             self.shelves.push(Shelf {
                 y: next_y,
@@ -461,7 +466,8 @@ impl GlyphAtlas {
             let pi = if self.pages.len() < self.max_pages {
                 let id = self.next_id;
                 self.next_id += 1;
-                self.pages.push(AtlasPage::new(id, self.page_w, self.page_h, self.bpp, now));
+                self.pages
+                    .push(AtlasPage::new(id, self.page_w, self.page_h, self.bpp, now));
                 self.pages.len() - 1
             } else {
                 let lru = self
@@ -493,15 +499,21 @@ impl GlyphAtlas {
         for row in 0..h as usize {
             let dst_off = (y as usize + row) * stride + x as usize * bpp;
             let src_off = row * row_bytes;
-            page.pixels[dst_off..dst_off + row_bytes].copy_from_slice(&bitmap[src_off..src_off + row_bytes]);
+            page.pixels[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&bitmap[src_off..src_off + row_bytes]);
         }
         page.keys.push(key);
-        let reg = AtlasRegion { page_id: page.id, x, y, width: w, height: h };
+        let reg = AtlasRegion {
+            page_id: page.id,
+            x,
+            y,
+            width: w,
+            height: h,
+        };
         self.entries.insert(key, (pi, reg));
         Some(reg)
     }
 }
-
 
 /// Returns `true` for strong RTL script code points (Hebrew & Arabic blocks).
 #[inline]
@@ -517,40 +529,86 @@ pub fn is_zero_width_mark(ch: char) -> bool {
 
 #[inline]
 fn is_wide_or_emoji(ch: char) -> bool {
-    is_cjk(ch) || matches!(ch as u32, 0x3000..=0x303F | 0x2600..=0x27BF | 0x1F300..=0x1FAFF | 0x20000..=0x2FA1F)
+    is_cjk(ch)
+        || matches!(ch as u32, 0x3000..=0x303F | 0x2600..=0x27BF | 0x1F300..=0x1FAFF | 0x20000..=0x2FA1F)
 }
 
 /// Character-cluster advance width in logical pixels (never UTF-8 byte length).
 pub fn measure_text_advance_px(text: &str, font_px: f32) -> f32 {
     let px = font_px.max(0.0);
-    text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).chars().map(|ch| if is_zero_width_mark(ch) { 0.0 } else if is_wide_or_emoji(ch) { px } else { px * 0.56 }).sum::<f32>()).fold(0.0_f32, f32::max)
+    text.split('\n')
+        .map(|l| {
+            l.strip_suffix('\r')
+                .unwrap_or(l)
+                .chars()
+                .map(|ch| {
+                    if is_zero_width_mark(ch) {
+                        0.0
+                    } else if is_wide_or_emoji(ch) {
+                        px
+                    } else {
+                        px * 0.56
+                    }
+                })
+                .sum::<f32>()
+        })
+        .fold(0.0_f32, f32::max)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BidiDir { Ltr, Rtl, Neutral }
+enum BidiDir {
+    Ltr,
+    Rtl,
+    Neutral,
+}
 
 fn reorder_bidi_line(line: &str, out: &mut String) {
     let mut clusters: Vec<&str> = Vec::new();
     let (mut start, mut started) = (0usize, false);
     for (idx, ch) in line.char_indices() {
-        if started && !is_zero_width_mark(ch) { clusters.push(&line[start..idx]); start = idx; }
+        if started && !is_zero_width_mark(ch) {
+            clusters.push(&line[start..idx]);
+            start = idx;
+        }
         started = true;
     }
-    if started { clusters.push(&line[start..]); }
-    if clusters.is_empty() { return; }
-    let mut dirs: Vec<BidiDir> = (0..clusters.len()).map(|i| match clusters[i].chars().next() {
-        Some(ch) if is_rtl_char(ch) => BidiDir::Rtl,
-        Some(ch) if ch.is_alphabetic() || ch.is_numeric() => BidiDir::Ltr,
-        Some('-' | '+' | '\u{2212}') if clusters.get(i + 1).and_then(|n| n.chars().next()).is_some_and(|n| n.is_numeric()) => BidiDir::Ltr,
-        _ => BidiDir::Neutral,
-    }).collect();
-    let base = dirs.iter().copied().find(|&d| d != BidiDir::Neutral).unwrap_or(BidiDir::Ltr);
+    if started {
+        clusters.push(&line[start..]);
+    }
+    if clusters.is_empty() {
+        return;
+    }
+    let mut dirs: Vec<BidiDir> = (0..clusters.len())
+        .map(|i| match clusters[i].chars().next() {
+            Some(ch) if is_rtl_char(ch) => BidiDir::Rtl,
+            Some(ch) if ch.is_alphabetic() || ch.is_numeric() => BidiDir::Ltr,
+            Some('-' | '+' | '\u{2212}')
+                if clusters
+                    .get(i + 1)
+                    .and_then(|n| n.chars().next())
+                    .is_some_and(|n| n.is_numeric()) =>
+            {
+                BidiDir::Ltr
+            }
+            _ => BidiDir::Neutral,
+        })
+        .collect();
+    let base = dirs
+        .iter()
+        .copied()
+        .find(|&d| d != BidiDir::Neutral)
+        .unwrap_or(BidiDir::Ltr);
     let mut i = 0;
     while i < dirs.len() {
-        if dirs[i] != BidiDir::Neutral { i += 1; continue; }
+        if dirs[i] != BidiDir::Neutral {
+            i += 1;
+            continue;
+        }
         let prev = if i > 0 { dirs[i - 1] } else { base };
         let mut j = i + 1;
-        while j < dirs.len() && dirs[j] == BidiDir::Neutral { j += 1; }
+        while j < dirs.len() && dirs[j] == BidiDir::Neutral {
+            j += 1;
+        }
         let next = if j < dirs.len() { dirs[j] } else { base };
         dirs[i..j].fill(if prev == next { prev } else { base });
         i = j;
@@ -558,12 +616,34 @@ fn reorder_bidi_line(line: &str, out: &mut String) {
     let mut runs: Vec<(BidiDir, usize, usize)> = Vec::new();
     let mut rstart = 0;
     for k in 1..=dirs.len() {
-        if k == dirs.len() || dirs[k] != dirs[rstart] { runs.push((dirs[rstart], rstart, k)); rstart = k; }
+        if k == dirs.len() || dirs[k] != dirs[rstart] {
+            runs.push((dirs[rstart], rstart, k));
+            rstart = k;
+        }
     }
-    if base == BidiDir::Rtl { runs.reverse(); }
+    if base == BidiDir::Rtl {
+        runs.reverse();
+    }
     for (dir, s, e) in runs {
-        if dir == BidiDir::Rtl { for c in clusters[s..e].iter().rev() { out.push_str(match *c { "(" => ")", ")" => "(", "[" => "]", "]" => "[", "{" => "}", "}" => "{", "<" => ">", ">" => "<", _ => c }); } }
-        else { for c in &clusters[s..e] { out.push_str(c); } }
+        if dir == BidiDir::Rtl {
+            for c in clusters[s..e].iter().rev() {
+                out.push_str(match *c {
+                    "(" => ")",
+                    ")" => "(",
+                    "[" => "]",
+                    "]" => "[",
+                    "{" => "}",
+                    "}" => "{",
+                    "<" => ">",
+                    ">" => "<",
+                    _ => c,
+                });
+            }
+        } else {
+            for c in &clusters[s..e] {
+                out.push_str(c);
+            }
+        }
     }
 }
 
@@ -643,7 +723,11 @@ fn join_arabic(text: &str) -> String {
             i += 1;
             lam_alef + u32::from(after_joined)
         } else {
-            let before_joined = joins_next(ch) && chars[i..].iter().find(|&&c| !is_mark(c)).is_some_and(|&c| joins_prev(c));
+            let before_joined = joins_next(ch)
+                && chars[i..]
+                    .iter()
+                    .find(|&&c| !is_mark(c))
+                    .is_some_and(|&c| joins_prev(c));
             first + u32::from(after_joined) + 2 * u32::from(before_joined)
         };
         out.push(char::from_u32(form).unwrap_or(ch));
@@ -653,17 +737,25 @@ fn join_arabic(text: &str) -> String {
 
 /// Zero-dependency UAX #9-inspired visual BiDi reorderer preserving combining marks and LTR/digit runs.
 pub fn reorder_bidi_visual(text: &str) -> String {
-    if !text.chars().any(is_rtl_char) { return text.to_owned(); }
+    if !text.chars().any(is_rtl_char) {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
     for (idx, raw) in text.split('\n').enumerate() {
-        if idx > 0 { out.push('\n'); }
-        let (line, has_cr) = match raw.strip_suffix('\r') { Some(s) => (s, true), None => (raw, false) };
+        if idx > 0 {
+            out.push('\n');
+        }
+        let (line, has_cr) = match raw.strip_suffix('\r') {
+            Some(s) => (s, true),
+            None => (raw, false),
+        };
         reorder_bidi_line(line, &mut out);
-        if has_cr { out.push('\r'); }
+        if has_cr {
+            out.push('\r');
+        }
     }
     out
 }
-
 
 /// Truncates `text` on a char boundary and appends `'…'` (`\u{2026}`) so the result fits
 /// within `max_width`, or returns `text` unchanged if it already fits.
@@ -722,7 +814,10 @@ fn truncate_line_with_ellipsis(
     }
     let mut end = trimmed.len();
     while end > 0 {
-        end = trimmed[..end].char_indices().next_back().map_or(0, |(i, _)| i);
+        end = trimmed[..end]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
         buf.clear();
         buf.push_str(trimmed[..end].trim_end());
         buf.push_str(ell);
@@ -803,7 +898,9 @@ pub fn wrap_lines(
         }
     }
 
-    if let Some(max) = max_lines && lines.len() > max {
+    if let Some(max) = max_lines
+        && lines.len() > max
+    {
         lines.truncate(max);
         if let Some(last) = lines.last_mut() {
             *last = truncate_line_with_ellipsis(last, limit, &measure);
@@ -829,7 +926,11 @@ impl RasterGlyphKey {
     #[inline]
     #[must_use]
     pub fn new(face_hash: u64, gid: u16, px_size: f32, axes_hash: u64, subpx_x: u8) -> Self {
-        let clamped = if px_size.is_finite() { px_size.clamp(0.0, 4095.0) } else { 0.0 };
+        let clamped = if px_size.is_finite() {
+            px_size.clamp(0.0, 4095.0)
+        } else {
+            0.0
+        };
         Self {
             face_hash,
             gid,
@@ -930,10 +1031,10 @@ impl RasterGlyphCache {
                 .iter()
                 .min_by_key(|(_, (last_used, _))| *last_used)
                 .map(|(k, _)| k)
-            {
-                self.entries.remove(&lru_key);
-                self.evictions += 1;
-            }
+        {
+            self.entries.remove(&lru_key);
+            self.evictions += 1;
+        }
         self.tick += 1;
         self.entries.insert(key, (self.tick, glyph));
         self.entries.get(&key).map(|(_, g)| g)
@@ -961,7 +1062,9 @@ pub fn quantize_subpixel_x(x: f32, px_size: f32) -> (i32, u8) {
         return (px, 0);
     }
     let q = (f64::from(x) * 4.0).round() as i64;
-    let px = q.div_euclid(4).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let px = q
+        .div_euclid(4)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     let phase = q.rem_euclid(4) as u8;
     (px, phase)
 }

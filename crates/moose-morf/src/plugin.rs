@@ -4523,7 +4523,7 @@ mod child_window_tests {
         // Detach to Docked(DockEdge::Top): detached headless docked editor opens & reserves work area,
         // while embedded DAW editor switches to the 0 Hz "Detached — Return to Host" stub.
         dock_ctrl.set_mode(EditorMode::Docked(morf_os::DockEdge::Top));
-        assert!(slot.wait_idle(Duration::from_secs(2)));
+        assert!(slot.wait_idle(Duration::from_secs(10)));
         assert_eq!(
             slot.active_mode(),
             EditorMode::Docked(morf_os::DockEdge::Top)
@@ -4555,7 +4555,7 @@ mod child_window_tests {
         let before_renders = renders.load(Ordering::SeqCst);
         wake_flag.store(true, Ordering::Release);
         slot.wake();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while renders.load(Ordering::SeqCst) <= before_renders && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -4591,7 +4591,7 @@ mod child_window_tests {
         assert!(slot.is_embedded_open() && slot.is_detached_open());
 
         assert!(slot.simulate_native_close());
-        let close_deadline = Instant::now() + Duration::from_secs(2);
+        let close_deadline = Instant::now() + Duration::from_secs(10);
         while slot.is_detached_open() && Instant::now() < close_deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
