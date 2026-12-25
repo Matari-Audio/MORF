@@ -664,6 +664,67 @@ pub fn curve_filled(
     .h(Len::Pct(100.0))
 }
 
+/// A solid or dashed reference line through `pts`, each in `0..=1` of width and height (y 0 at
+/// top), drawn in `color` at `width` px: threshold rails, target level guides, gate boundaries.
+#[must_use]
+pub fn guide_line(pts: Arc<[(f32, f32)]>, color: Color, width: f32, dashed: bool) -> El {
+    let key = pts
+        .iter()
+        .fold(
+            CanvasKey::new(0x6775_6964)
+                .color(color)
+                .f32(width)
+                .bool(dashed)
+                .u64(pts.len() as u64),
+            |k, &(x, y)| k.f32(x).f32(y),
+        )
+        .finish();
+    canvas_keyed(key, move |r| {
+        if pts.len() < 2 {
+            return vec![];
+        }
+        let mapped: Vec<Point> = pts
+            .iter()
+            .map(|&(x, y)| Point::new(r.x + x * r.w, r.y + y * r.h))
+            .collect();
+        let mut st = morf_kit::paint::stroke(width, true);
+        if dashed {
+            st.dash = vec![5.0, 4.0];
+        }
+        vec![Draw::stroke(Path::polyline(&mapped), solid(color), st)]
+    })
+    .full()
+    .pass_through()
+}
+
+/// A horizontal translucent band between normalized heights `y0` and `y1` (`0..=1`, 0 at top)
+/// across the full width of the parent: quiet gate zones, headroom bands, tolerance windows.
+#[must_use]
+pub fn band_fill(y0: f32, y1: f32, color: Color) -> El {
+    let (lo, hi) = (y0.min(y1).clamp(0.0, 1.0), y0.max(y1).clamp(0.0, 1.0));
+    let key = CanvasKey::new(0x6261_6e64)
+        .f32(lo)
+        .f32(hi)
+        .color(color)
+        .finish();
+    canvas_keyed(key, move |r| {
+        if hi <= lo {
+            return vec![];
+        }
+        let rect = Rect {
+            x: r.x,
+            y: r.y + lo * r.h,
+            w: r.w,
+            h: (hi - lo) * r.h,
+        };
+        let mut path = Path::new();
+        path.rect(rect);
+        vec![Draw::fill(path, solid(color))]
+    })
+    .full()
+    .pass_through()
+}
+
 /// Filled rectangles over the parent: `tiles[i] = [x0, x1, y0, y1]`, each in `0..=1` of the width
 /// and the height (y 0 at the top), in `tone`, at least a hairline wide and corners rounded by
 /// the smallest step: note tiles in a piano roll, detected regions, markers with length.
