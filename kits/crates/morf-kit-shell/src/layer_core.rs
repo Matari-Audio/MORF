@@ -120,6 +120,13 @@ impl LayerStack {
         }
     }
 
+    /// Direct constructor for Kani inductive verification over arbitrary valid states.
+    #[cfg(kani)]
+    #[must_use]
+    pub(crate) const fn from_raw_parts(slots: [Layer; MAX_LAYERS], len: usize) -> Self {
+        Self { slots, len }
+    }
+
     /// Number of active layers.
     #[must_use]
     pub const fn len(&self) -> usize {
