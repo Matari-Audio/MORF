@@ -278,7 +278,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
         ui.triple_clicked(id),
     );
     let dragging = ui.active(id) && ui.last_buttons().primary && !pressed;
-    let (mut changed, mut submitted, mut copy) = (false, false, None);
+    let (mut changed, mut submitted, mut copy, mut ime_rect) = (false, false, None, None);
     let st = ui.local::<EntryState>(id);
     st.submitted = false;
     if st.was_focused && escape {
@@ -508,6 +508,22 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
             st.scroll_x = cx;
         }
         st.scroll_x = st.scroll_x.max(0.0);
+        if !submitted {
+            let caret_w = t.stroke.regular.max(1.0);
+            let box_h = rect.map_or(t.size.control, |r| r.h);
+            let pad_x = rect.map_or(pad, |r| pad.min(r.w * 0.5));
+            let pad_y = pad.min(box_h * 0.5);
+            let inner_max_x = rect.map_or(f32::MAX, |r| (r.w - pad_x - caret_w).max(pad_x));
+            let x = (pad_x + cx - st.scroll_x).clamp(pad_x, inner_max_x);
+            let y = pad_y;
+            let h = (box_h - 2.0 * pad_y).max(1.0);
+            ime_rect = Some(morf::Rect {
+                x,
+                y,
+                w: caret_w,
+                h,
+            });
+        }
     }
     let view = EntryView {
         caret: st.caret,
@@ -524,6 +540,8 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
     }
     if submitted {
         ui.blur();
+    } else if let Some(r) = ime_rect {
+        ui.set_ime_local_rect(id, r);
     }
     let caret = (focused && ui.caret_visible()).then_some(view.caret);
     let el = draw(t, value, &view, caret, focused, opts, font, px, pad);
@@ -1112,5 +1130,119 @@ mod tests {
         assert_eq!(value, "x");
         step(&mut ui, key_text(false, false, true, "y"), &mut value);
         assert_eq!(value, "y");
+    }
+
+    #[test]
+    fn focused_entry_publishes_clamped_caret_ime_rect_across_typing_scroll_and_blur() {
+        use morf::prelude::{Input, KeyPress, Size, col};
+
+        let (t, opts) = (Tokens::studio(), EntryOpts::default());
+        let (mut ui, mut value) = (Ui::default(), String::new());
+        let step = |ui: &mut Ui, input: Input, value: &mut String| {
+            ui.begin_frame(input, Size::new(240.0, 80.0), 1.0 / 60.0);
+            let field = entry(ui, &t, "ime_entry", value, &opts).el.w(100.0);
+            let root = col([field]).pad(16.0);
+            ui.end_frame(root).ime
+        };
+
+        // Unfocused entry emits no IME cursor rect.
+        let ime_unfocused = step(&mut ui, Input::default(), &mut value);
+        assert_eq!(ime_unfocused, None);
+        let box_rect = ui.rect("ime_entry").expect("entry laid out");
+        let pad = t.space.xs;
+
+        // Focus with empty text -> caret sits at inner left edge.
+        ui.focus("ime_entry");
+        let (pos0, sz0) = step(&mut ui, Input::default(), &mut value).expect("focused IME rect");
+        assert!((pos0.x - (box_rect.x + pad)).abs() < 1e-3);
+        assert!((pos0.y - (box_rect.y + pad)).abs() < 1e-3);
+        assert!((sz0.h - (box_rect.h - 2.0 * pad)).abs() < 1e-3);
+
+        // Typing advances caret X by exact glyph advance.
+        let (pos_abc, _) = step(
+            &mut ui,
+            Input {
+                text: "abc".into(),
+                ..Input::default()
+            },
+            &mut value,
+        )
+        .expect("IME rect after typing");
+        assert_eq!(value, "abc");
+        let expected_dx = width(None, "abc", t.text.get(opts.ty));
+        assert!(
+            ((pos_abc.x - pos0.x) - expected_dx).abs() < 1e-3,
+            "caret x should advance by {expected_dx}, got {}",
+            pos_abc.x - pos0.x
+        );
+
+        // Long text forces horizontal scroll (`scroll_x > 0`), keeping caret rect clamped inside
+        // the visible entry box rather than reporting off-box coordinates.
+        let (pos_scrolled, sz_scrolled) = step(
+            &mut ui,
+            Input {
+                text: "defghijklmnopqrstuvwxyz0123456789".into(),
+                ..Input::default()
+            },
+            &mut value,
+        )
+        .expect("IME rect after horizontal scroll");
+        assert!(ui.local::<EntryState>("ime_entry").scroll_x > 0.0);
+        assert!(
+            pos_scrolled.x >= box_rect.x + pad - 1e-3
+                && pos_scrolled.x + sz_scrolled.w <= box_rect.x + box_rect.w - pad + 1e-3,
+            "scrolled caret ({pos_scrolled:?}, {sz_scrolled:?}) must stay clamped inside {box_rect:?}"
+        );
+
+        // Home scrolls back to x0.
+        let (pos_home, _) = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Home,
+                    mods: Mods::default(),
+                }],
+                ..Input::default()
+            },
+            &mut value,
+        )
+        .expect("IME rect after Home");
+        assert!((pos_home.x - (box_rect.x + pad)).abs() < 1e-3);
+
+        // Blur clears IME cursor rect.
+        ui.blur();
+        assert_eq!(step(&mut ui, Input::default(), &mut value), None);
+    }
+
+    #[test]
+    fn focused_entry_ime_rect_tracks_same_frame_layout_move_with_motion_off() {
+        use morf::prelude::{Input, MotionPolicy, Size, col};
+
+        let (t, opts) = (Tokens::studio(), EntryOpts::default());
+        let (mut ui, mut value) = (Ui::default(), "hi".to_owned());
+        ui.set_motion_policy(MotionPolicy::Off);
+        let pad = t.space.xs;
+
+        let step = |ui: &mut Ui, top_pad: f32, value: &mut String| {
+            ui.begin_frame(Input::default(), Size::new(240.0, 200.0), 1.0 / 60.0);
+            let field = entry(ui, &t, "moving_entry", value, &opts).el.w(120.0);
+            let root = col([field]).pad((top_pad, 0.0, 0.0, 0.0));
+            ui.end_frame(root).ime
+        };
+
+        let _ = step(&mut ui, 14.0, &mut value);
+        ui.focus("moving_entry");
+        let (pos1, _) = step(&mut ui, 14.0, &mut value).expect("IME rect at y=14");
+        assert!((pos1.y - (14.0 + pad)).abs() < 1e-3);
+
+        // Move the entry to y=110 on this exact frame (no blink under MotionPolicy::Off):
+        // frame.ime must immediately report y=110 + pad with zero 1-frame lag.
+        let (pos2, _) = step(&mut ui, 110.0, &mut value).expect("IME rect at y=110");
+        assert!(
+            (pos2.y - (110.0 + pad)).abs() < 1e-3,
+            "expected same-frame y={}, got {}",
+            110.0 + pad,
+            pos2.y
+        );
     }
 }

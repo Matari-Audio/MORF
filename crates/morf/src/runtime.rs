@@ -241,7 +241,11 @@ pub struct Ui {
     press_pos: Option<Vec2>,
     focused: Option<Id>,
     focus_order: Vec<Id>,
+    focus_traps: Vec<Id>,
+    pending_focus_traps: Vec<Id>,
     text_input_ids: Vec<(Id, bool)>,
+    pending_ime_rect: Option<(Id, Rect)>,
+    frame_ime_rect: Option<(Id, Rect)>,
     last_pointer: Option<Vec2>,
     last_buttons: Buttons,
     last_click: Option<LastClick>,
@@ -784,7 +788,11 @@ impl Ui {
             press_pos: None,
             focused: None,
             focus_order: Vec::new(),
+            focus_traps: Vec::new(),
+            pending_focus_traps: Vec::new(),
             text_input_ids: Vec::new(),
+            pending_ime_rect: None,
+            frame_ime_rect: None,
             last_pointer: None,
             last_buttons: Buttons::default(),
             last_click: None,
@@ -2105,6 +2113,29 @@ impl Ui {
     pub fn has_visible_focus(&self) -> bool {
         self.focus_visible && self.focused.is_some()
     }
+    /// Traps `Tab` / `Shift+Tab` keyboard traversal inside the element subtree rooted at `scope`
+    /// for this frame. When multiple live scopes are registered, the last (topmost) one wins.
+    #[inline]
+    pub fn trap_focus(&mut self, scope: impl Into<Id>) {
+        self.pending_focus_traps.push(scope.into());
+    }
+    /// Returns the topmost live focus-trap scope root from the last emitted frame, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn active_focus_trap(&self) -> Option<Id> {
+        self.focus_traps
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.rects.contains_key(id))
+    }
+    /// Publishes an explicit IME caret/composition rectangle relative to `id`'s top-left corner
+    /// (in UI layout coordinates) for the focused text control `id` on this frame. Resolved
+    /// against `id`'s newly laid-out rect during `end_frame` so position changes never lag a frame.
+    #[inline]
+    pub fn set_ime_local_rect(&mut self, id: impl Into<Id>, local_rect: Rect) {
+        self.pending_ime_rect = Some((id.into(), local_rect));
+    }
     #[inline]
     pub fn keys(&self) -> &[KeyPress] {
         &self.last_keys
@@ -2454,19 +2485,23 @@ impl Ui {
         if input.pointer.pressed.is_some() {
             self.focus_visible = false;
         }
+        let active_trap = self.active_focus_trap();
         for kp in &self.last_keys {
             if kp.key == Key::Tab && !self.focus_order.is_empty() {
-                let len = self.focus_order.len();
-                let next_idx = match self
-                    .focused
-                    .and_then(|f| self.focus_order.iter().position(|&id| id == f))
-                {
-                    Some(i) if kp.mods.shift => (i + len - 1) % len,
-                    Some(i) => (i + 1) % len,
-                    None if kp.mods.shift => len - 1,
-                    None => 0,
+                let next = if let Some(scope) = active_trap {
+                    let scoped: Vec<Id> = self
+                        .focus_order
+                        .iter()
+                        .copied()
+                        .filter(|&id| self.ancestry.within(Some(id), scope))
+                        .collect();
+                    step_focus_order(&scoped, self.focused, kp.mods.shift)
+                } else {
+                    step_focus_order(&self.focus_order, self.focused, kp.mods.shift)
                 };
-                (self.focused, self.focus_visible) = (Some(self.focus_order[next_idx]), true);
+                if let Some(id) = next {
+                    (self.focused, self.focus_visible) = (Some(id), true);
+                }
             }
         }
 
@@ -3086,6 +3121,11 @@ impl Ui {
                 *self.surface_flags.entry(h.id).or_insert(0) |= SURFACE_DISABLED;
             }
         }
+        if !cache_sized {
+            self.focus_traps.clear();
+            self.focus_traps.append(&mut self.pending_focus_traps);
+            self.frame_ime_rect = self.pending_ime_rect.take();
+        }
         // Prune keyboard focus if the focused element was not emitted in this frame or became disabled.
         if let Some(focused_id) = self.focused {
             let still_live = self.focus_order.contains(&focused_id)
@@ -3095,6 +3135,23 @@ impl Ui {
                         == 0);
             if !still_live {
                 (self.focused, self.focus_visible) = (None, false);
+            }
+        }
+        // Evict focus held outside a live modal focus trap so Enter/text cannot leak behind it:
+        // redirect to the first focusable control inside the trap (preserving `focus_visible`),
+        // or clear focus if the trap contains zero focusable controls.
+        if let Some(scope) = self.active_focus_trap()
+            && let Some(focused_id) = self.focused
+            && !self.ancestry.within(Some(focused_id), scope)
+        {
+            match self
+                .focus_order
+                .iter()
+                .copied()
+                .find(|&id| self.ancestry.within(Some(id), scope))
+            {
+                Some(id) => self.focused = Some(id),
+                None => (self.focused, self.focus_visible) = (None, false),
             }
         }
         self.lanes.clear_dirty_after_emit();
@@ -3176,10 +3233,33 @@ impl Ui {
                 })
                 .map_or(Cursor::Default, |e| e.cursor)
         };
-        let ime = self
-            .focused
-            .and_then(find_hit)
-            .map(|e| (Vec2::new(e.rect.x, e.rect.y), Size::new(e.rect.w, e.rect.h)));
+        let ime = self.focused.and_then(|focused_id| {
+            if let Some((ime_id, local)) = self.frame_ime_rect
+                && ime_id == focused_id
+                && local.x.is_finite()
+                && local.y.is_finite()
+                && local.w.is_finite()
+                && local.h.is_finite()
+                && let Some(host) = self
+                    .rects
+                    .get(&focused_id)
+                    .copied()
+                    .or_else(|| find_hit(focused_id).map(|e| e.rect))
+            {
+                let w = local.w.max(1.0).min(host.w.max(1.0));
+                let h = local.h.max(1.0).min(host.h.max(1.0));
+                let max_x = (host.x + host.w - w).max(host.x);
+                let max_y = (host.y + host.h - h).max(host.y);
+                let x = (host.x + local.x).clamp(host.x, max_x);
+                let y = (host.y + local.y).clamp(host.y, max_y);
+                return Some((Vec2::new(x, y), Size::new(w, h)));
+            }
+            if !self.focus_is_text() {
+                return None;
+            }
+            find_hit(focused_id)
+                .map(|e| (Vec2::new(e.rect.x, e.rect.y), Size::new(e.rect.w, e.rect.h)))
+        });
         let animating = self.is_animating();
         let repaint_after = if animating {
             Some(Duration::from_millis(16))
@@ -4965,6 +5045,8 @@ pub fn dialog(
         ui.dismissed_dialogs.push(key);
     }
     if open && !dismissed {
+        let root_id = key.join("overlay");
+        ui.trap_focus(root_id);
         let card = col([body(title), content.into_el()])
             .id(id)
             .fill(Role::Raised)
@@ -4978,12 +5060,28 @@ pub fn dialog(
                 .fill(Color::from_rgba8(0, 0, 0, 150)),
             card,
         ])
+        .id(root_id)
         .full()
         .center()
         .overlay()
     } else {
         El::empty().overlay()
     }
+}
+
+#[inline]
+fn step_focus_order(order: &[Id], focused: Option<Id>, reverse: bool) -> Option<Id> {
+    if order.is_empty() {
+        return None;
+    }
+    let len = order.len();
+    let idx = match focused.and_then(|f| order.iter().position(|&id| id == f)) {
+        Some(i) if reverse => (i + len - 1) % len,
+        Some(i) => (i + 1) % len,
+        None if reverse => len - 1,
+        None => 0,
+    };
+    Some(order[idx])
 }
 struct EmitCtx {
     cache_sized: bool,
@@ -5390,5 +5488,173 @@ impl Ui {
             &mut any_moving,
         );
         any_moving
+    }
+}
+
+#[cfg(test)]
+mod focus_trap_and_ime_tests {
+    use super::*;
+    use crate::dsl::{A11y, block, col, stack};
+
+    fn tab_input(shift: bool) -> Input {
+        Input {
+            keys: vec![KeyPress {
+                key: Key::Tab,
+                mods: Mods {
+                    shift,
+                    ..Mods::default()
+                },
+            }],
+            ..Input::default()
+        }
+    }
+
+    #[test]
+    fn nested_focus_traps_prioritize_topmost_and_release_in_order() {
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 300.0);
+        let build = |ui: &mut Ui, outer_open: bool, inner_open: bool| {
+            let mut layers = vec![col([
+                block(80.0, 24.0)
+                    .control(A11y::new("Bg A", "button"))
+                    .id("bg.a"),
+                block(80.0, 24.0)
+                    .control(A11y::new("Bg B", "button"))
+                    .id("bg.b"),
+            ])];
+            if outer_open {
+                ui.trap_focus("trap.outer");
+                layers.push(
+                    col([
+                        block(80.0, 24.0)
+                            .control(A11y::new("Outer 1", "button"))
+                            .id("outer.1"),
+                        block(80.0, 24.0)
+                            .control(A11y::new("Outer 2", "button"))
+                            .id("outer.2"),
+                    ])
+                    .id("trap.outer"),
+                );
+            }
+            if inner_open {
+                ui.trap_focus("trap.inner");
+                layers.push(
+                    col([
+                        block(80.0, 24.0)
+                            .control(A11y::new("Inner 1", "button"))
+                            .id("inner.1"),
+                        block(80.0, 24.0)
+                            .control(A11y::new("Inner 2", "button"))
+                            .id("inner.2"),
+                    ])
+                    .id("trap.inner"),
+                );
+            }
+            stack(layers).full()
+        };
+
+        // Prime both outer and inner traps.
+        let el = build(&mut ui, true, true);
+        let _ = ui.frame(el, Some(vp), Input::default(), 0.016).unwrap();
+        assert_eq!(ui.active_focus_trap(), Some(Id::of("trap.inner")));
+
+        // Tab & Shift+Tab stay inside the topmost (inner) trap.
+        for (shift, want) in [
+            (false, "inner.1"),
+            (false, "inner.2"),
+            (false, "inner.1"),
+            (true, "inner.2"),
+        ] {
+            ui.begin_frame(tab_input(shift), vp, 0.016);
+            let el = build(&mut ui, true, true);
+            let _ = ui.end_frame(el);
+            assert_eq!(ui.focus_key(), Some(want));
+        }
+
+        // Closing inner trap falls back to outer trap.
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let el = build(&mut ui, true, false);
+        let _ = ui.end_frame(el);
+        assert_eq!(ui.active_focus_trap(), Some(Id::of("trap.outer")));
+
+        for (shift, want) in [(false, "outer.1"), (false, "outer.2"), (false, "outer.1")] {
+            ui.begin_frame(tab_input(shift), vp, 0.016);
+            let el = build(&mut ui, true, false);
+            let _ = ui.end_frame(el);
+            assert_eq!(ui.focus_key(), Some(want));
+        }
+
+        // Closing outer trap restores full focus traversal to background controls.
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let el = build(&mut ui, false, false);
+        let _ = ui.end_frame(el);
+        assert_eq!(ui.active_focus_trap(), None);
+
+        ui.begin_frame(tab_input(false), vp, 0.016);
+        let el = build(&mut ui, false, false);
+        let _ = ui.end_frame(el);
+        assert_eq!(ui.focus_key(), Some("bg.a"));
+    }
+
+    #[test]
+    fn ime_rect_suppresses_non_text_controls_and_resolves_local_caret_without_frame_lag() {
+        let mut ui = Ui::default();
+        let vp = Size::new(320.0, 240.0);
+        let build = |ui: &mut Ui, top_pad: f32, explicit_local: Option<Rect>| {
+            if let Some(r) = explicit_local {
+                ui.set_ime_local_rect("field", r);
+            }
+            col([
+                block(160.0, 28.0)
+                    .control(A11y::new("Name", "textbox"))
+                    .id("field"),
+                block(80.0, 28.0)
+                    .control(A11y::new("OK", "button"))
+                    .id("btn"),
+            ])
+            .pad((top_pad, 0.0, 0.0, 0.0))
+        };
+
+        // Focused button must NOT emit an IME cursor rect.
+        ui.focus("btn");
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let el = build(&mut ui, 14.0, None);
+        assert_eq!(ui.end_frame(el).ime, None);
+
+        // Focused textbox without explicit caret falls back to textbox bounds.
+        ui.focus("field");
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let el = build(&mut ui, 14.0, None);
+        let fallback = ui.end_frame(el).ime.expect("textbox fallback IME rect");
+        assert!((fallback.0.y - 14.0).abs() < 1e-3);
+        assert!((fallback.1.w - 160.0).abs() < 1e-3);
+
+        // Explicit local caret rect resolves against THIS frame's laid-out origin.
+        let caret = Rect {
+            x: 42.0,
+            y: 4.0,
+            w: 1.5,
+            h: 20.0,
+        };
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let el = build(&mut ui, 14.0, Some(caret));
+        assert_eq!(
+            ui.end_frame(el).ime,
+            Some((Vec2::new(42.0, 18.0), Size::new(1.5, 20.0)))
+        );
+
+        // Moving the field from y=14 -> y=110 updates frame.ime on the SAME frame (zero lag).
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let el = build(&mut ui, 110.0, Some(caret));
+        assert_eq!(
+            ui.end_frame(el).ime,
+            Some((Vec2::new(42.0, 114.0), Size::new(1.5, 20.0)))
+        );
+
+        // Explicit caret for "field" is ignored once focus moves to "btn".
+        ui.focus("btn");
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let el = build(&mut ui, 110.0, Some(caret));
+        assert_eq!(ui.end_frame(el).ime, None);
     }
 }
