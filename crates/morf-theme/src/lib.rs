@@ -1,6 +1,6 @@
 //! `morf-theme`: Perceptual colour science and hierarchical theme resolution.
 //!
-//! A [`ThemeSpec`] derives one set of [`ColorTokens`] with [`derive`]: five tonal [`Plane`]s, inks at
+//! A [`ThemeSpec`] derives one set of [`ColorTokens`] with [`derive()`]: five tonal [`Plane`]s, inks at
 //! WCAG AA and accents at 3:1 on every plane. [`Theme::resolve`] is the older depth-based resolver.
 
 #![forbid(unsafe_code)]

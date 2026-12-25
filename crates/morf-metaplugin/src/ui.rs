@@ -119,7 +119,7 @@ pub struct ContractSnapshot {
     pub status_scroll_y: f32,
     /// Whether the child/popup plugin window is currently open.
     pub popup_open: bool,
-    /// Whether opening the child/popup window consumed a genuine OS [`UserIntent`].
+    /// Whether opening the child/popup window consumed a genuine OS [`UserIntent`](moose_morf::UserIntent).
     pub popup_used_real_intent: bool,
     /// Total frames built by the child/popup plugin window.
     pub popup_frames: u64,

@@ -1201,7 +1201,7 @@ impl EditorWindows {
     pub fn caps(&self) -> WindowCaps {
         self.inner.borrow().caps
     }
-    /// Editor-thread zero-readback GPU compute handle bound to the host [`MorfEditor`]'s [`GpuPresenter`].
+    /// Editor-thread zero-readback GPU compute handle bound to the host [`MorfEditor`]'s [`GpuPresenter`](morf_hal_native::GpuPresenter).
     #[must_use]
     pub fn compute(&self) -> GpuComputeHandle {
         self.inner.borrow().compute.clone()

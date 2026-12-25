@@ -1,6 +1,6 @@
 //! Native GPU command-stream executors (Vulkan, Metal, Direct3D 12), the
 //! `dispatch_stream` bridge from [`crate::CommandEncoder`] streams, a
-//! zero-dependency recording verifier, and the [`GpuPresenter`] frame path.
+//! zero-dependency recording verifier, and the `GpuPresenter` frame path.
 
 #[cfg(feature = "ffi-staging")]
 use crate::atlas::AtlasTextureDesc;
@@ -663,7 +663,7 @@ pub struct GpuShader<'a> {
     pub hlsl: &'a str,
 }
 
-/// One frame for [`GpuPresenter::submit_frame`].
+/// One frame for `GpuPresenter::submit_frame`.
 #[derive(Debug, Clone, Copy)]
 pub struct GpuFrame<'a> {
     pub damage: FrameDamage,
@@ -1145,7 +1145,7 @@ impl Default for PresentConfig {
 }
 
 /// Native window handles as plain integers, so safe-code callers can pass them through.
-/// The caller keeps every handle alive until [`GpuPresenter::detach_surface`].
+/// The caller keeps every handle alive until `GpuPresenter::detach_surface`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeSurface {
     Xlib { display: usize, window: u64 },

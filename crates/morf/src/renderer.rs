@@ -360,7 +360,7 @@ impl SoftwareRenderer {
     pub const fn copied_records(&self) -> usize {
         self.diff.copied
     }
-    /// How many [`GroupSpan`] subtrees matched verbatim in [`DiffScratch::record`] on the last frame.
+    /// How many [`GroupSpan`] subtrees matched verbatim in `DiffScratch::record` on the last frame.
     #[inline]
     #[must_use]
     pub const fn skipped_group_spans(&self) -> usize {

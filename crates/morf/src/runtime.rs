@@ -1576,8 +1576,8 @@ impl Ui {
     }
     /// Returns enabled interactive controls the pointer can reach right now, topmost first.
     ///
-    /// Probes the center and four inset points of each hit entry through [`Self::hit_at`] and
-    /// [`Self::receiver`] so occlusion, clip paths, and overlays follow exact pointer-dispatch
+    /// Probes the center and four inset points of each hit entry through `Self::hit_at` and
+    /// `Self::receiver` so occlusion, clip paths, and overlays follow exact pointer-dispatch
     /// rules. Does not record layout reads or mutate runtime state.
     #[must_use]
     pub fn hit_targets(&self) -> Vec<HitTarget> {
@@ -1756,14 +1756,14 @@ impl Ui {
         }
     }
 
-    /// Returns per-frame retained [`SlotTree`] statistics (live slots, reused layout slots, spliced subtrees, relayout boundaries).
+    /// Returns per-frame retained `SlotTree` statistics (live slots, reused layout slots, spliced subtrees, relayout boundaries).
     #[inline]
     #[must_use]
     pub fn slot_stats(&self) -> SlotStats {
         self.slots.stats()
     }
 
-    /// Returns the number of currently attached live slots in the retained [`SlotTree`].
+    /// Returns the number of currently attached live slots in the retained `SlotTree`.
     #[inline]
     #[must_use]
     pub fn live_slots(&self) -> usize {
