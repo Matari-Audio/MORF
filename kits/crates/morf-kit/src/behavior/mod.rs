@@ -43,7 +43,7 @@ pub use cx::{Action, Bind, Cx, Target};
 pub use dismiss::{Dismiss, DismissCause};
 pub use drag_drop::{Carry, Landing, carried, edge_scroll, landed, lift};
 pub use drag_point::{DragPoint, DragPointState, Point};
-pub use drag_value::{AltClick, DragValue, DragValueState, Travel};
+pub use drag_value::{AltClick, DragInfo, DragMode, DragValue, DragValueState, Travel};
 pub use edit::{Edit, Tx};
 pub use event::{Event, Flow, Geometry};
 pub use inline_edit::{InlineEdit, InlineEditState};
