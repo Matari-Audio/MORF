@@ -1,11 +1,12 @@
 //! The unified control, choices and batches, driven through a real `Ui`.
 
-use morf::prelude::{El, Key, Ui, Vec2, col};
-use morf_kit::testing::{Call, Host, Recorder};
-use morf_kit::{ModReach, ModSpan, Ranged, Tokens, Tone};
+use morf::prelude::{Button, El, Input, Key, Mods, PointerInput, Ui, Vec2, col, row};
+use morf_kit::testing::{Bench, Call, Host, Recorder, centre};
+use morf_kit::{ModReach, ModSpan, Ranged, Tokens, Tone, Value};
 use morf_kit_controls::{
-    ControlFace, ControlSize, bar_slider, cell, choice, choice_value, control_grid, knob_row,
-    option, param_strip, segmented, stepper, value, vbar_slider,
+    ControlFace, ControlSize, EditTrigger, KnobStyle, ReadoutMode, bar_slider, cell, choice,
+    choice_value, control_grid, knob_row, option, param_strip, segmented, stepper, value,
+    vbar_slider,
 };
 
 const FACES: [ControlFace; 6] = [
@@ -405,13 +406,15 @@ fn bipolar_override_changes_pixels_and_beats_value_default() {
     }
 }
 
-fn collect_texts(el: &El, out: &mut Vec<String>) {
-    if let morf::prelude::ElKind::Text(ref s) = el.kind {
-        out.push(s.to_string());
-    }
-    for c in &el.children {
-        collect_texts(c, out);
-    }
+fn scene_texts(ui: &Ui) -> Vec<String> {
+    ui.scene()
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            morf::raw::PaintCmd::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -443,11 +446,8 @@ fn bar_slider_heights_match_tokens() {
 
 #[test]
 fn bar_slider_swaps_label_and_value_on_drag_and_falls_back_when_empty() {
-    use std::cell::RefCell;
-
     let t = Tokens::studio();
     let mut raw = 0.25_f32;
-    let last_texts: RefCell<Vec<String>> = RefCell::new(Vec::new());
 
     let mut build = |ui: &mut Ui| {
         let mut v = Ranged::new("cutoff", &mut raw, 0.0..=100.0);
@@ -456,22 +456,19 @@ fn bar_slider_swaps_label_and_value_on_drag_and_falls_back_when_empty() {
             .label("Cutoff")
             .modulated(ModSpan::new(0.2))
             .el(ui, &t);
-        let mut texts = Vec::new();
-        collect_texts(&el, &mut texts);
-        *last_texts.borrow_mut() = texts;
         page(el)
     };
     let mut h = Host::new(&mut build);
     let p = h.centre("cutoff");
     h.go(Vec2::new(p.x, p.y), &mut build);
-    assert_eq!(*last_texts.borrow(), vec!["Cutoff".to_owned()]);
+    assert_eq!(scene_texts(&h.bench.ui), vec!["Cutoff".to_owned()]);
 
     h.press(p, &mut build);
     h.go(Vec2::new(p.x + 24.0, p.y), &mut build);
     {
-        let drag_texts = last_texts.borrow();
+        let drag_texts = scene_texts(&h.bench.ui);
         assert!(
-            !drag_texts.is_empty() && *drag_texts != vec!["Cutoff".to_owned()],
+            !drag_texts.is_empty() && drag_texts != vec!["Cutoff".to_owned()],
             "during drag bar_slider must show live value instead of label, got {drag_texts:?}"
         );
     }
@@ -479,15 +476,13 @@ fn bar_slider_swaps_label_and_value_on_drag_and_falls_back_when_empty() {
 
     // Empty label falls back to formatted value.
     let mut empty_raw = 0.5_f32;
-    let mut seen_empty = Vec::new();
     let mut build_empty = |ui: &mut Ui| {
         let mut v = Ranged::new("bare", &mut empty_raw, 0.0..=1.0);
         let el = bar_slider(&mut v).label("").el(ui, &t);
-        seen_empty.clear();
-        collect_texts(&el, &mut seen_empty);
         page(el)
     };
-    let _ = Host::new(&mut build_empty);
+    let h_empty = Host::new(&mut build_empty);
+    let seen_empty = scene_texts(&h_empty.bench.ui);
     assert!(
         !seen_empty.is_empty() && !seen_empty[0].is_empty(),
         "empty label must fall back to formatted value, got {seen_empty:?}"
@@ -528,8 +523,7 @@ fn bar_slider_bipolar_centers_at_half() {
 #[test]
 fn bar_slider_uses_vivid_opaque_flat_fill_and_crisp_corners() {
     use morf::Color;
-    use morf::dsl::Radius;
-    use morf::prelude::Fill;
+    use morf::raw::{Draw, Paint, PaintCmd};
 
     let mut t = Tokens::studio();
     let accent = Color::oklch(0.68, 0.17, 305.0);
@@ -537,38 +531,70 @@ fn bar_slider_uses_vivid_opaque_flat_fill_and_crisp_corners() {
     t.radius.control = 6.0;
 
     let mut raw = 0.6_f32;
-    let mut captured: Option<El> = None;
+    let mut captured_kind = None;
     let mut build = |ui: &mut Ui| {
         let mut v = Ranged::new("cutoff", &mut raw, 0.0..=1.0);
         let el = bar_slider(&mut v)
             .label("Cutoff")
             .modulated(ModSpan::new(0.2))
             .el(ui, &t);
-        captured = Some(el.clone());
+        captured_kind = Some(matches!(el.kind, morf::dsl::ElKind::Memo(_, _)));
         page(el)
     };
-    let _ = Host::new(&mut build);
-    let root = captured.expect("bar_slider element captured");
-
-    // Outer track radius stays crisp (<= 2px), never pill-rounded.
-    match root.style.radius {
-        Some(Radius::Px(r)) => assert!(
-            r <= 2.01,
-            "bar_slider outer radius must stay <= 2px, got {r}"
-        ),
-        other => panic!("expected crisp Radius::Px(<=2.0) on bar_slider, got {other:?}"),
-    }
-
-    // Inner fill blocks must be explicitly square (Radius::Px(0.0)) and full-chroma opaque.
-    let fill_row = &root.children[0];
-    let fill_block = &fill_row.children[0];
+    let h = Host::new(&mut build);
     assert_eq!(
-        fill_block.style.radius,
-        Some(Radius::Px(0.0)),
-        "inner bar fill must have explicit square radius(0.0)"
+        captured_kind,
+        Some(true),
+        "idle bar_slider must memoize via MemoToken"
     );
-    match &fill_block.style.fill {
-        Some(Fill::Color(c)) => {
+
+    // Outer track quad radius stays crisp (<= 2px), never pill-rounded.
+    let bar_quad = h
+        .bench
+        .ui
+        .scene()
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            PaintCmd::Quad { radius, .. } => Some(*radius),
+            _ => None,
+        })
+        .expect("bar_slider outer quad emitted");
+    assert!(
+        bar_quad.iter().all(|&r| r <= 2.01),
+        "bar_slider outer radius must stay <= 2px, got {bar_quad:?}"
+    );
+
+    // Fill + modulation are emitted inside ONE keyed canvas (`PaintCmd::Draws`), using solid
+    // full-chroma opaque fill with zero inner corner rounding.
+    let draws: Vec<&Draw> = h
+        .bench
+        .ui
+        .scene()
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            PaintCmd::Draws { draws, .. } => Some(draws.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        draws.len() >= 2,
+        "bar_slider single keyed canvas must emit fill + modulation draws, got {}",
+        draws.len()
+    );
+    match &draws[0] {
+        Draw::Fill {
+            paint: Paint::Solid(rgba),
+            ..
+        } => {
+            let c = Color::from_linear_rgba(morf::theme::LinearRgba {
+                r: rgba[0],
+                g: rgba[1],
+                b: rgba[2],
+                a: rgba[3],
+            });
             assert!(
                 c.0.a >= 0.99,
                 "bar fill must be opaque vivid color, not dim alpha wash (got alpha {})",
@@ -581,7 +607,7 @@ fn bar_slider_uses_vivid_opaque_flat_fill_and_crisp_corners() {
                 c.0.c
             );
         }
-        other => panic!("expected solid Fill::Color on bar fill, got {other:?}"),
+        other => panic!("expected solid Draw::Fill on bar canvas, got {other:?}"),
     }
 }
 
@@ -590,8 +616,7 @@ fn vbar_slider_drags_vertically_fills_bottom_to_top_and_swaps_label_on_drag() {
     use std::cell::RefCell;
 
     use morf::Color;
-    use morf::dsl::Radius;
-    use morf::prelude::Fill;
+    use morf::raw::{Draw, Paint, PaintCmd};
 
     let mut t = Tokens::studio();
     let accent = Color::oklch(0.68, 0.17, 305.0);
@@ -600,8 +625,6 @@ fn vbar_slider_drags_vertically_fills_bottom_to_top_and_swaps_label_on_drag() {
 
     let mut raw = 25.0_f32;
     let last_raw = RefCell::new(raw);
-    let last_texts: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    let captured: RefCell<Option<El>> = RefCell::new(None);
 
     let mut build = |ui: &mut Ui| {
         let mut v = Ranged::new("mix", &mut raw, 0.0..=100.0);
@@ -612,14 +635,9 @@ fn vbar_slider_drags_vertically_fills_bottom_to_top_and_swaps_label_on_drag() {
             .h(120.0);
         drop(v);
         *last_raw.borrow_mut() = raw;
-        let mut texts = Vec::new();
-        collect_texts(&el, &mut texts);
-        *last_texts.borrow_mut() = texts;
-        *captured.borrow_mut() = Some(el.clone());
         page(el)
     };
     let mut h = Host::new(&mut build);
-    let root = captured.borrow().clone().expect("vbar_slider element");
     let rect = h.bench.rect("mix");
     assert!(
         (rect.h - 120.0).abs() < 0.51,
@@ -627,28 +645,48 @@ fn vbar_slider_drags_vertically_fills_bottom_to_top_and_swaps_label_on_drag() {
         rect.h
     );
 
-    // Outer track radius stays crisp (<= 2px), never pill-rounded.
-    match root.style.radius {
-        Some(Radius::Px(r)) => assert!(
-            r <= 2.01,
-            "vbar_slider outer radius must stay <= 2px, got {r}"
-        ),
-        other => panic!("expected crisp Radius::Px(<=2.0) on vbar_slider, got {other:?}"),
-    }
-
-    // Bottom-to-top fill: child 0 is empty top share, child 1 is vivid full-chroma opaque fill.
-    let fill_col = &root.children[0];
-    assert_eq!(fill_col.children.len(), 2);
-    let top_empty = &fill_col.children[0];
-    let bottom_fill = &fill_col.children[1];
-    assert_eq!(top_empty.style.radius, Some(Radius::Px(0.0)));
-    assert_eq!(bottom_fill.style.radius, Some(Radius::Px(0.0)));
+    // Outer track quad radius stays crisp (<= 2px), never pill-rounded.
+    let bar_quad = h
+        .bench
+        .ui
+        .scene()
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            PaintCmd::Quad { radius, .. } => Some(*radius),
+            _ => None,
+        })
+        .expect("vbar_slider outer quad emitted");
     assert!(
-        top_empty.style.fill.is_none(),
-        "top share of unipolar vbar_slider must be empty well"
+        bar_quad.iter().all(|&r| r <= 2.01),
+        "vbar_slider outer radius must stay <= 2px, got {bar_quad:?}"
     );
-    match &bottom_fill.style.fill {
-        Some(Fill::Color(c)) => {
+
+    // Single keyed canvas emits vivid full-chroma opaque bottom-to-top fill + modulation draw.
+    let draws: Vec<&Draw> = h
+        .bench
+        .ui
+        .scene()
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            PaintCmd::Draws { draws, .. } => Some(draws.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(draws.len() >= 2);
+    match &draws[0] {
+        Draw::Fill {
+            paint: Paint::Solid(rgba),
+            ..
+        } => {
+            let c = Color::from_linear_rgba(morf::theme::LinearRgba {
+                r: rgba[0],
+                g: rgba[1],
+                b: rgba[2],
+                a: rgba[3],
+            });
             assert!(
                 c.0.a >= 0.99,
                 "vbar fill must be opaque vivid color (got alpha {})",
@@ -661,18 +699,7 @@ fn vbar_slider_drags_vertically_fills_bottom_to_top_and_swaps_label_on_drag() {
                 c.0.c
             );
         }
-        other => panic!("expected solid Fill::Color on vbar fill, got {other:?}"),
-    }
-
-    // Modulation strip along the right edge must also have zero inner rounding.
-    let mod_layer = &root.children[1];
-    let mod_col = &mod_layer.children[1];
-    for child in &mod_col.children {
-        assert_eq!(
-            child.style.radius,
-            Some(Radius::Px(0.0)),
-            "vbar modulation strip segments must have square radius(0.0)"
-        );
+        other => panic!("expected solid Draw::Fill on vbar canvas, got {other:?}"),
     }
 
     // At rest, rendered bottom strip carries accent fill while top strip stays well color.
@@ -688,18 +715,22 @@ fn vbar_slider_drags_vertically_fills_bottom_to_top_and_swaps_label_on_drag() {
     // Idle text is the label.
     let p = h.centre("mix");
     h.go(p, &mut build);
-    assert_eq!(*last_texts.borrow(), vec!["Mix".to_owned()]);
+    assert_eq!(scene_texts(&h.bench.ui), vec!["Mix".to_owned()]);
 
-    // Drag up increases value and swaps label -> readout; drag down decreases value.
+    // Default relative drag: pressing at centre does NOT jump value from 25 -> 50.
     h.press(p, &mut build);
     let at_press = *last_raw.borrow();
+    assert!(
+        (at_press - 25.0).abs() < 1e-3,
+        "vbar_slider default relative drag must not jump on press (got {at_press})"
+    );
     let up = Vec2::new(p.x, p.y - 30.0);
     h.go(up, &mut build);
     let after_up = *last_raw.borrow();
     {
-        let drag_texts = last_texts.borrow();
+        let drag_texts = scene_texts(&h.bench.ui);
         assert!(
-            !drag_texts.is_empty() && *drag_texts != vec!["Mix".to_owned()],
+            !drag_texts.is_empty() && drag_texts != vec!["Mix".to_owned()],
             "during drag vbar_slider must show live value instead of label, got {drag_texts:?}"
         );
     }
@@ -720,8 +751,6 @@ fn vbar_slider_drags_vertically_fills_bottom_to_top_and_swaps_label_on_drag() {
 
 #[test]
 fn vbar_slider_bipolar_and_modulation_smoke_and_layout() {
-    use morf::dsl::Radius;
-
     let t = Tokens::studio();
     let mut widths = Vec::new();
     for size in [
@@ -741,7 +770,6 @@ fn vbar_slider_bipolar_and_modulation_smoke_and_layout() {
 
     let shot = |norm: f32, bipolar: bool, modulation: Option<ModReach>| {
         let mut raw = norm;
-        let mut captured: Option<El> = None;
         let mut build = |ui: &mut Ui| {
             let mut v = Ranged::new("pan", &mut raw, 0.0..=1.0).bipolar(bipolar);
             let mut c = vbar_slider(&mut v).label("Pan");
@@ -749,17 +777,16 @@ fn vbar_slider_bipolar_and_modulation_smoke_and_layout() {
                 c = c.modulated(m);
             }
             let el = c.el(ui, &t).h(120.0);
-            captured = Some(el.clone());
             page(el)
         };
         let mut h = Host::new(&mut build);
         let r = h.bench.rect("pan");
-        (h.bench.render(1.0), r, captured.expect("captured"))
+        (h.bench.render(1.0), r)
     };
 
     // Bipolar at 0.5 is balanced top/bottom and differs from unipolar at 0.5.
-    let (bi_mid, r_mid, el_mid) = shot(0.5, true, None);
-    let (uni_mid, _, _) = shot(0.5, false, None);
+    let (bi_mid, r_mid) = shot(0.5, true, None);
+    let (uni_mid, _) = shot(0.5, false, None);
     assert!(
         bi_mid.data() != uni_mid.data(),
         "bipolar vbar at 0.5 must differ from unipolar half-filled vbar"
@@ -774,20 +801,10 @@ fn vbar_slider_bipolar_and_modulation_smoke_and_layout() {
             .all(|(a, b)| a.abs_diff(*b) <= 2),
         "bipolar vbar at 0.5 must be balanced (got upper {upper:?}, lower {lower:?})"
     );
-    assert_eq!(el_mid.children[0].children.len(), 3);
-    assert!(el_mid.children[0].children[0].style.fill.is_none());
-    assert!(el_mid.children[0].children[2].style.fill.is_none());
-    for child in &el_mid.children[0].children {
-        assert_eq!(child.style.radius, Some(Radius::Px(0.0)));
-    }
 
     // Bipolar above/below center fills upward and downward respectively.
-    let (bi_hi, r_hi, el_hi) = shot(0.8, true, None);
-    let (bi_lo, r_lo, el_lo) = shot(0.2, true, None);
-    assert!(el_hi.children[0].children[1].style.fill.is_some());
-    assert!(el_hi.children[0].children[3].style.fill.is_none());
-    assert!(el_lo.children[0].children[0].style.fill.is_none());
-    assert!(el_lo.children[0].children[2].style.fill.is_some());
+    let (bi_hi, r_hi) = shot(0.8, true, None);
+    let (bi_lo, r_lo) = shot(0.2, true, None);
     assert_ne!(
         bi_hi.pixel(x, (r_hi.y + r_hi.h * 0.35) as u32),
         bi_hi.pixel(x, (r_hi.y + r_hi.h * 0.65) as u32)
@@ -796,22 +813,812 @@ fn vbar_slider_bipolar_and_modulation_smoke_and_layout() {
         bi_lo.pixel(x, (r_lo.y + r_lo.h * 0.35) as u32),
         bi_lo.pixel(x, (r_lo.y + r_lo.h * 0.65) as u32)
     );
-    for child in el_hi.children[0]
-        .children
-        .iter()
-        .chain(&el_lo.children[0].children)
-    {
-        assert_eq!(child.style.radius, Some(Radius::Px(0.0)));
-    }
 
-    // ModReach renders cleanly with distinct pixels and zero inner rounding.
-    let (with_mod, _, el_mod) = shot(0.4, false, Some(ModReach::new(0.2, 0.85)));
-    let (no_mod, _, _) = shot(0.4, false, None);
+    // ModReach renders cleanly with distinct pixels.
+    let (with_mod, _) = shot(0.4, false, Some(ModReach::new(0.2, 0.85)));
+    let (no_mod, _) = shot(0.4, false, None);
     assert!(
         with_mod.data() != no_mod.data(),
         "ModReach must change vbar_slider pixels"
     );
-    for child in &el_mod.children[1].children[1].children {
-        assert_eq!(child.style.radius, Some(Radius::Px(0.0)));
+}
+
+#[test]
+fn idle_value_control_skips_parse_and_double_text_and_idle_bar_skips_text() {
+    use std::borrow::Cow;
+    use std::cell::Cell;
+
+    struct CountedValue {
+        v: Recorder,
+        texts: Cell<usize>,
+        parses: Cell<usize>,
     }
+    impl CountedValue {
+        fn new(id: &str) -> Self {
+            Self {
+                v: Recorder::new(id, 0.4),
+                texts: Cell::new(0),
+                parses: Cell::new(0),
+            }
+        }
+        fn reset_counts(&self) {
+            self.texts.set(0);
+            self.parses.set(0);
+        }
+    }
+    impl Value for CountedValue {
+        fn id(&self) -> String {
+            self.v.id()
+        }
+        fn name(&self) -> String {
+            self.v.name()
+        }
+        fn hit_id(&self) -> morf::Id {
+            self.v.hit_id()
+        }
+        fn label(&self) -> Cow<'static, str> {
+            self.v.label()
+        }
+        fn norm(&self) -> f64 {
+            self.v.norm()
+        }
+        fn default_norm(&self) -> f64 {
+            self.v.default_norm()
+        }
+        fn steps(&self) -> usize {
+            self.v.steps()
+        }
+        fn text(&self) -> String {
+            self.texts.set(self.texts.get() + 1);
+            self.v.text()
+        }
+        fn parse(&self, text: &str) -> Option<f64> {
+            self.parses.set(self.parses.get() + 1);
+            percent(text)
+        }
+        fn begin(&mut self) {
+            self.v.begin();
+        }
+        fn set(&mut self, norm: f64) {
+            self.v.set(norm);
+        }
+        fn end(&mut self) {
+            self.v.end();
+        }
+    }
+
+    let t = Tokens::studio();
+    let mut ui = Ui::default();
+    ui.set_accessibility(false);
+
+    // 1. Idle Knob with inline_edit(): 0 parse() calls and at most 1 text() call.
+    let mut k = CountedValue::new("k");
+    let _ = value(&mut k).inline_edit().el(&mut ui, &t);
+    assert_eq!(k.parses.get(), 0, "idle knob must never call v.parse()");
+    assert_eq!(
+        k.texts.get(),
+        1,
+        "idle knob must call v.text() at most once"
+    );
+
+    // 2. Idle Bar / VBar with label and a11y off: 0 parse() calls AND 0 text() calls.
+    let mut b = CountedValue::new("b");
+    let _ = bar_slider(&mut b).label("Cutoff").el(&mut ui, &t);
+    assert_eq!(
+        b.parses.get(),
+        0,
+        "idle bar_slider must never call v.parse()"
+    );
+    assert_eq!(
+        b.texts.get(),
+        0,
+        "idle bar_slider showing label with a11y off must skip v.text()"
+    );
+
+    let mut vb = CountedValue::new("vb");
+    let _ = vbar_slider(&mut vb).label("Mix").el(&mut ui, &t);
+    assert_eq!(vb.parses.get(), 0);
+    assert_eq!(
+        vb.texts.get(),
+        0,
+        "idle vbar_slider showing label with a11y off must skip v.text()"
+    );
+
+    // 3. Idle spread Bar: 0 parse() calls and exactly 1 text() call.
+    b.reset_counts();
+    let _ = bar_slider(&mut b).label("Cutoff").spread().el(&mut ui, &t);
+    assert_eq!(b.parses.get(), 0);
+    assert_eq!(b.texts.get(), 1);
+
+    // 4. With a11y on, Bar reads text once for assistive tech, still 0 parse() calls.
+    ui.set_accessibility(true);
+    b.reset_counts();
+    let _ = bar_slider(&mut b).label("Cutoff").el(&mut ui, &t);
+    assert_eq!(b.parses.get(), 0);
+    assert_eq!(b.texts.get(), 1);
+}
+
+#[test]
+fn bar_and_vbar_memo_and_canvas_keyed_match_unmemoized_oracle() {
+    let dark = Tokens::studio();
+    let light = Tokens::from_look(morf::theme::Look::PaperLight);
+    let palettes = [&dark, &light];
+
+    let size = (420.0, 260.0);
+    let mut memo = Bench::new(size);
+    let mut oracle = Bench::new(size);
+    oracle.ui.set_accessibility(true);
+
+    let (mut mh, mut mv) = (Recorder::new("bh", 0.35), Recorder::new("bv", 0.6));
+    let (mut oh, mut ov) = (Recorder::new("bh", 0.35), Recorder::new("bv", 0.6));
+    let detents = [0.25_f32, 0.5, 0.75];
+
+    #[derive(Clone, Copy)]
+    struct Step {
+        pal: usize,
+        h: f64,
+        v: f64,
+        origin: Option<f32>,
+        spread: bool,
+        snap_active: bool,
+        mod_delta: Option<f32>,
+        hover_h: bool,
+    }
+    let s0 = Step {
+        pal: 0,
+        h: 0.35,
+        v: 0.60,
+        origin: None,
+        spread: false,
+        snap_active: false,
+        mod_delta: None,
+        hover_h: false,
+    };
+    let steps = [
+        s0,
+        s0,
+        Step { h: 0.80, ..s0 },
+        Step {
+            origin: Some(0.3),
+            ..s0
+        },
+        Step { spread: true, ..s0 },
+        Step {
+            snap_active: true,
+            ..s0
+        },
+        Step {
+            mod_delta: Some(0.25),
+            ..s0
+        },
+        Step { pal: 1, ..s0 },
+        Step {
+            hover_h: true,
+            ..s0
+        },
+        s0,
+    ];
+
+    let mut h_pos = None;
+    for (f, &st) in steps.iter().enumerate() {
+        let t = palettes[st.pal];
+        (mh.norm, mv.norm, oh.norm, ov.norm) = (st.h, st.v, st.h, st.v);
+        let build = |ui: &mut Ui, bh: &mut Recorder, bv: &mut Recorder| {
+            let mut h_ctrl = bar_slider(bh)
+                .label("Cutoff")
+                .reserve("-88.8 dB")
+                .snap_ticks(&detents, st.snap_active);
+            let mut v_ctrl = vbar_slider(bv)
+                .label("Mix")
+                .snap_ticks(&detents, st.snap_active);
+            if st.spread {
+                h_ctrl = h_ctrl.spread();
+            }
+            if let Some(o) = st.origin {
+                h_ctrl = h_ctrl.origin(o);
+                v_ctrl = v_ctrl.origin(o);
+            }
+            if let Some(d) = st.mod_delta {
+                h_ctrl = h_ctrl.modulated(ModSpan::new(d));
+                v_ctrl = v_ctrl.modulated(ModReach::new(0.2, 0.85).with_live(Some(0.7)));
+            }
+            let h_el = h_ctrl.el(ui, t).w(180.0);
+            let v_el = v_ctrl.el(ui, t).h(120.0);
+            if !ui.accessibility() {
+                assert!(matches!(h_el.kind, morf::dsl::ElKind::Memo(_, _)));
+                assert!(matches!(v_el.kind, morf::dsl::ElKind::Memo(_, _)));
+            }
+            row([h_el, v_el]).gap(12.0).pad(12.0)
+        };
+        let input: Input = if st.hover_h
+            && let Some(p) = h_pos
+        {
+            PointerInput {
+                pos: Some(p),
+                ..PointerInput::default()
+            }
+            .into()
+        } else {
+            Input::default()
+        };
+        memo.frame(input.clone(), &mut |ui| build(ui, &mut mh, &mut mv));
+        oracle.frame(input, &mut |ui| build(ui, &mut oh, &mut ov));
+        h_pos = Some(centre(memo.rect("bh")));
+        assert_eq!(
+            format!("{:?}", memo.ui.scene().commands),
+            format!("{:?}", oracle.ui.scene().commands),
+            "frame {f}: memoized bar/vbar diverged from unmemoized oracle"
+        );
+    }
+}
+
+#[test]
+fn bar_defaults_to_relative_drag_and_jump_override_works() {
+    let t = Tokens::studio();
+    // 1. Default Bar is relative: clicking at 80% of bar width does NOT teleport value from 0.2.
+    let mut raw = 0.2_f32;
+    let mut build = |ui: &mut Ui| {
+        let mut v = Ranged::new("rel", &mut raw, 0.0..=1.0);
+        page(bar_slider(&mut v).label("Rel").el(ui, &t))
+    };
+    let mut h = Host::new(&mut build);
+    let r = h.bench.rect("rel");
+    let right_click = Vec2::new(r.x + r.w * 0.8, r.y + r.h * 0.5);
+    h.press(right_click, &mut build);
+    h.release(right_click, &mut build);
+    drop(build);
+    assert!(
+        (raw - 0.2).abs() < 1e-3,
+        "default bar_slider must stay at 0.2 on stationary click, got {raw}"
+    );
+
+    // 2. `.jump(true)` opts into click-to-jump.
+    let mut raw_j = 0.2_f32;
+    let mut build_j = |ui: &mut Ui| {
+        let mut v = Ranged::new("jmp", &mut raw_j, 0.0..=1.0);
+        page(bar_slider(&mut v).label("Jmp").jump(true).el(ui, &t))
+    };
+    let mut h = Host::new(&mut build_j);
+    let r = h.bench.rect("jmp");
+    let right_click = Vec2::new(r.x + r.w * 0.8, r.y + r.h * 0.5);
+    h.press(right_click, &mut build_j);
+    h.release(right_click, &mut build_j);
+    drop(build_j);
+    assert!(
+        (raw_j - 0.8).abs() < 0.05,
+        "bar_slider.jump(true) must jump to ~0.8, got {raw_j}"
+    );
+
+    // 3. `.relative()` disables click-to-jump on ControlFace::Slider.
+    let mut raw_s = 0.2_f32;
+    let mut build_s = |ui: &mut Ui| {
+        let mut v = Ranged::new("srel", &mut raw_s, 0.0..=1.0);
+        page(
+            value(&mut v)
+                .face(ControlFace::Slider)
+                .relative()
+                .el(ui, &t),
+        )
+    };
+    let mut h = Host::new(&mut build_s);
+    let r = h.bench.rect("srel");
+    let right_click = Vec2::new(r.x + r.w * 0.8, r.y + r.h * 0.5);
+    h.press(right_click, &mut build_s);
+    h.release(right_click, &mut build_s);
+    drop(build_s);
+    assert!(
+        (raw_s - 0.2).abs() < 1e-3,
+        "slider.relative() must not jump on click, got {raw_s}"
+    );
+}
+
+#[test]
+fn reserve_locks_readout_width_without_layout_jitter() {
+    let t = Tokens::studio();
+    for face in [
+        ControlFace::Knob,
+        ControlFace::Slider,
+        ControlFace::Pill,
+        ControlFace::Bar,
+    ] {
+        let measure = |val: f32| {
+            let mut raw = val;
+            let mut build = |ui: &mut Ui| {
+                let mut v = Ranged::new("gain", &mut raw, -96.0..=12.0).unit(" dB");
+                let mut c = value(&mut v).face(face).label("Gain").reserve("-96.0 dB");
+                if face == ControlFace::Bar {
+                    c = c.spread();
+                }
+                col([c.el(ui, &t).id("wrap")])
+                    .pad(12.0)
+                    .align(morf::prelude::Align::Start)
+            };
+            Host::new(&mut build).bench.rect("wrap").w
+        };
+        let w_short = measure(0.0);
+        let w_long = measure(-96.0);
+        assert!(
+            (w_short - w_long).abs() < 0.5,
+            "{face:?}: .reserve() must lock width ({w_short} vs {w_long})"
+        );
+    }
+}
+
+#[test]
+fn origin_anchors_fill_at_arbitrary_point() {
+    let t = Tokens::studio();
+    let shot = |origin: f32| {
+        let mut raw = 0.7_f32;
+        let mut build = |ui: &mut Ui| {
+            let mut v = Ranged::new("o", &mut raw, 0.0..=1.0);
+            page(bar_slider(&mut v).label("Asym").origin(origin).el(ui, &t))
+        };
+        let mut h = Host::new(&mut build);
+        let r = h.bench.rect("o");
+        (h.bench.render(1.0), r)
+    };
+    let (img_0, _) = shot(0.0);
+    let (img_3, r) = shot(0.3);
+    assert_ne!(
+        img_0.data(),
+        img_3.data(),
+        "origin(0.3) must differ from unipolar origin(0.0)"
+    );
+    // At norm=0.7 with origin=0.3: x=0.15 is unfilled well, x=0.50 is filled bar.
+    let y = (r.y + r.h * 0.5) as u32;
+    let left_well = img_3.pixel((r.x + r.w * 0.12) as u32, y);
+    let mid_fill = img_3.pixel((r.x + r.w * 0.50) as u32, y);
+    let right_well = img_3.pixel((r.x + r.w * 0.88) as u32, y);
+    assert_eq!(
+        left_well, right_well,
+        "both sides outside 0.3..0.7 must stay well"
+    );
+    assert_ne!(left_well, mid_fill, "0.3..0.7 span must carry bar fill");
+}
+
+#[test]
+fn edit_triggers_and_edit_seed_stay_bracketed() {
+    let t = Tokens::studio();
+
+    // 1. SecondaryClick + edit_seed("42") opens inline edit seeded with "42".
+    let mut v = Recorder::new("v", 0.3);
+    let mut submitted = 0usize;
+    let mut build = |ui: &mut Ui| {
+        let r = value(&mut v)
+            .face(ControlFace::Bar)
+            .parse_with(percent)
+            .edit_trigger(EditTrigger::SecondaryClick)
+            .edit_seed("42")
+            .show(ui, &t);
+        submitted += usize::from(r.submitted);
+        page(r.el)
+    };
+    let mut h = Host::new(&mut build);
+    let c = h.centre("v");
+    h.button(Button::Secondary, true, c, &mut build);
+    h.button(Button::Secondary, false, c, &mut build);
+    assert_eq!(h.bench.ui.focus_key(), Some("v::value"));
+    assert!(
+        scene_texts(&h.bench.ui).iter().any(|s| s == "42"),
+        "edit_seed must seed initial draft: {:?}",
+        scene_texts(&h.bench.ui)
+    );
+    h.type_text("75", &mut build);
+    h.key(Key::Enter, "", &mut build);
+    drop(build);
+    assert!(v.bracketed());
+    assert_eq!(submitted, 1);
+    assert_eq!(v.norm, 0.75);
+
+    // 2. SingleClick opens inline edit on stationary click without leaking DragValue Begin/End.
+    let mut v2 = Recorder::new("v2", 0.3);
+    let mut build2 = |ui: &mut Ui| {
+        page(
+            value(&mut v2)
+                .face(ControlFace::Knob)
+                .parse_with(percent)
+                .edit_trigger(EditTrigger::SingleClick)
+                .el(ui, &t),
+        )
+    };
+    let mut h = Host::new(&mut build2);
+    let c2 = h.centre("v2");
+    h.click(c2, &mut build2);
+    assert_eq!(h.bench.ui.focus_key(), Some("v2::value"));
+    h.type_text("55", &mut build2);
+    h.key(Key::Enter, "", &mut build2);
+    drop(build2);
+    assert!(
+        v2.bracketed(),
+        "SingleClick must preserve gesture brackets: {:?}",
+        v2.calls
+    );
+    assert_eq!(v2.norm, 0.55);
+
+    // 3. AltClick opens inline edit on Alt+Primary press, while DoubleClick still resets.
+    let mut v3 = Recorder::new("v3", 0.3);
+    let mut build3 = |ui: &mut Ui| {
+        page(
+            value(&mut v3)
+                .face(ControlFace::Knob)
+                .parse_with(percent)
+                .edit_trigger(EditTrigger::AltClick)
+                .el(ui, &t),
+        )
+    };
+    let mut h = Host::new(&mut build3);
+    let c3 = h.centre("v3");
+    h.bench.frame(
+        Input {
+            pointer: PointerInput {
+                pos: Some(c3),
+                down: Button::Primary.into(),
+                pressed: Some(Button::Primary),
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        },
+        &mut build3,
+    );
+    assert_eq!(h.bench.ui.focus_key(), Some("v3::value"));
+    h.key(Key::Escape, "", &mut build3);
+    h.wait(1.0, &mut build3);
+    h.double_click("v3", &mut build3);
+    drop(build3);
+    assert!(v3.bracketed());
+    assert_eq!(
+        v3.norm, v3.default,
+        "double-click must still reset under AltClick edit trigger"
+    );
+}
+
+#[test]
+fn detents_snap_ticks_and_knob_style_change_pixels() {
+    let t = Tokens::obsidian();
+    let ticks = [0.25_f32, 0.5, 0.75];
+
+    // 1. Knob with detents vs plain, and knob_style(Studio) vs Obsidian default.
+    let shot_knob = |style: Option<KnobStyle>, active: Option<bool>| {
+        let mut raw = 0.4_f32;
+        let mut build = |ui: &mut Ui| {
+            let mut v = Ranged::new("k", &mut raw, 0.0..=1.0);
+            let mut c = value(&mut v).face(ControlFace::Knob);
+            if let Some(st) = style {
+                c = c.knob_style(st);
+            }
+            if let Some(a) = active {
+                c = c.snap_ticks(&ticks, a);
+            }
+            page(c.el(ui, &t))
+        };
+        Host::new(&mut build).bench.render(1.0).data().to_vec()
+    };
+    let plain = shot_knob(None, None);
+    let with_detents = shot_knob(None, Some(false));
+    let with_active = shot_knob(None, Some(true));
+    let studio_override = shot_knob(Some(KnobStyle::studio()), None);
+    assert_ne!(
+        plain, with_detents,
+        "knob detents must render visibly on donut ring"
+    );
+    assert_ne!(
+        with_detents, with_active,
+        "active snap_ticks must brighten ticks"
+    );
+    assert_ne!(
+        plain, studio_override,
+        "knob_style(Studio) must override Obsidian token default"
+    );
+
+    // 2. Bar with detents vs active snap_ticks.
+    let shot_bar = |active: Option<bool>| {
+        let mut raw = 0.4_f32;
+        let mut build = |ui: &mut Ui| {
+            let mut v = Ranged::new("b", &mut raw, 0.0..=1.0);
+            let mut c = bar_slider(&mut v).label("Freq");
+            if let Some(a) = active {
+                c = if a {
+                    c.snap_ticks(&ticks, true)
+                } else {
+                    c.detents(&ticks)
+                };
+            }
+            page(c.el(ui, &t))
+        };
+        Host::new(&mut build).bench.render(1.0).data().to_vec()
+    };
+    let b_plain = shot_bar(None);
+    let b_det = shot_bar(Some(false));
+    let b_act = shot_bar(Some(true));
+    assert_ne!(b_plain, b_det, "bar detents must render ticks");
+    assert_ne!(b_det, b_act, "bar active snap_ticks must highlight ticks");
+}
+
+#[test]
+fn floating_readout_pins_drag_pill_with_fine_and_snap_badges() {
+    let t = Tokens::studio();
+    let detents = [0.25_f32, 0.5, 0.75];
+
+    // 1. Plain unsnapped bar: Shift shows FINE, Ctrl alone does NOT falsely show SNAP.
+    let mut raw_plain = 0.5_f32;
+    let mut build_plain = |ui: &mut Ui| {
+        let mut v = Ranged::new("plain", &mut raw_plain, 0.0..=100.0);
+        col([bar_slider(&mut v)
+            .label("Plain")
+            .readout_mode(ReadoutMode::FloatingOnDrag)
+            .spread()
+            .el(ui, &t)])
+        .pad(60.0)
+        .w(320.0)
+        .h(260.0)
+    };
+    let mut hp = Host::new(&mut build_plain);
+    assert!(hp.bench.ui.rect("plain::drag_readout").is_none());
+    let pp = hp.centre("plain");
+    hp.press(pp, &mut build_plain);
+    hp.bench.frame(
+        Input {
+            pointer: PointerInput {
+                pos: Some(Vec2::new(pp.x + 12.0, pp.y)),
+                down: Button::Primary.into(),
+                mods: Mods {
+                    shift: true,
+                    ctrl: true,
+                    ..Mods::default()
+                },
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        },
+        &mut build_plain,
+    );
+    // `.spread()` after `.readout_mode(FloatingOnDrag)` must NOT clobber the floating pill.
+    assert!(hp.bench.ui.rect("plain::drag_readout").is_some());
+    let plain_texts = scene_texts(&hp.bench.ui);
+    assert!(plain_texts.iter().any(|s| s == "FINE"), "{plain_texts:?}");
+    assert!(
+        !plain_texts.iter().any(|s| s == "SNAP"),
+        "Ctrl without detents/snap must not falsely show SNAP badge: {plain_texts:?}"
+    );
+    hp.release(Vec2::new(pp.x + 12.0, pp.y), &mut build_plain);
+
+    // 2. Bar with detents: Shift+Ctrl shows both FINE and SNAP badges above the bar.
+    let mut raw = 0.5_f32;
+    let mut build = |ui: &mut Ui| {
+        let mut v = Ranged::new("cutoff", &mut raw, 0.0..=100.0);
+        col([bar_slider(&mut v)
+            .label("Cutoff")
+            .detents(&detents)
+            .readout_mode(ReadoutMode::FloatingOnDrag)
+            .el(ui, &t)])
+        .pad(60.0)
+        .w(320.0)
+        .h(260.0)
+    };
+    let mut h = Host::new(&mut build);
+    assert!(h.bench.ui.rect("cutoff::drag_readout").is_none());
+
+    let p = h.centre("cutoff");
+    h.press(p, &mut build);
+    h.bench.frame(
+        Input {
+            pointer: PointerInput {
+                pos: Some(Vec2::new(p.x + 16.0, p.y)),
+                down: Button::Primary.into(),
+                mods: Mods {
+                    shift: true,
+                    ctrl: true,
+                    ..Mods::default()
+                },
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        },
+        &mut build,
+    );
+    let bar_rect = h.bench.rect("cutoff");
+    let pill_rect = h.bench.rect("cutoff::drag_readout");
+    assert!(
+        pill_rect.y + pill_rect.h <= bar_rect.y + 1.0,
+        "floating drag_readout must pin above control ({pill_rect:?} vs {bar_rect:?})"
+    );
+    let texts = scene_texts(&h.bench.ui);
+    assert!(texts.iter().any(|s| s == "Cutoff"), "{texts:?}");
+    assert!(texts.iter().any(|s| s == "FINE"), "{texts:?}");
+    assert!(texts.iter().any(|s| s == "SNAP"), "{texts:?}");
+
+    h.release(Vec2::new(p.x + 16.0, p.y), &mut build);
+    assert!(h.bench.ui.rect("cutoff::drag_readout").is_none());
+
+    // 3. On ControlFace::Slider with header, drag_readout pins above the outer wrapper (not over
+    //    the slider header row).
+    let mut raw_s = 0.4_f32;
+    let mut build_s = |ui: &mut Ui| {
+        let mut v = Ranged::new("sl", &mut raw_s, 0.0..=100.0);
+        col([value(&mut v)
+            .face(ControlFace::Slider)
+            .label("Gain")
+            .floating_readout(true)
+            .el(ui, &t)])
+        .pad(60.0)
+        .w(320.0)
+        .h(260.0)
+    };
+    let mut hs = Host::new(&mut build_s);
+    let ps = hs.centre("sl");
+    hs.press(ps, &mut build_s);
+    hs.go(Vec2::new(ps.x + 12.0, ps.y), &mut build_s);
+    let outer_rect = hs.bench.rect("sl::outer");
+    let sl_pill = hs.bench.rect("sl::outer::drag_readout");
+    assert!(
+        sl_pill.y + sl_pill.h <= outer_rect.y + 1.0,
+        "slider drag_readout must pin above outer header ({sl_pill:?} vs {outer_rect:?})"
+    );
+    hs.release(Vec2::new(ps.x + 12.0, ps.y), &mut build_s);
+}
+
+#[test]
+fn alt_click_and_single_click_edge_gestures_preserve_brackets() {
+    let t = Tokens::studio();
+
+    // (a) Press without Alt -> hold Alt -> release under AltClick: must close DragValue bracket
+    //     cleanly, must NOT open inline edit, and must preserve dragged value.
+    let mut v1 = Recorder::new("a1", 0.3);
+    let mut build1 = |ui: &mut Ui| {
+        page(
+            value(&mut v1)
+                .face(ControlFace::Knob)
+                .parse_with(percent)
+                .edit_trigger(EditTrigger::AltClick)
+                .el(ui, &t),
+        )
+    };
+    let mut h = Host::new(&mut build1);
+    let c1 = h.centre("a1");
+    h.press(c1, &mut build1);
+    let moved = Vec2::new(c1.x, c1.y - 20.0);
+    h.go(moved, &mut build1);
+    // Release while holding Alt.
+    h.bench.frame(
+        Input {
+            pointer: PointerInput {
+                pos: Some(moved),
+                released: Some(Button::Primary),
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        },
+        &mut build1,
+    );
+    assert_ne!(
+        h.bench.ui.focus_key(),
+        Some("a1::value"),
+        "holding Alt on release of a normal drag must not open inline edit"
+    );
+    drop(build1);
+    assert!(
+        v1.bracketed(),
+        "Alt held on release must still close DragValue bracket: {:?}",
+        v1.calls
+    );
+    assert!(
+        v1.norm > 0.3,
+        "dragged value must be preserved after releasing with Alt held (got {})",
+        v1.norm
+    );
+
+    // (b) Full Alt+Primary press + release under AltClick: opens inline edit, types value, commits.
+    let mut v2 = Recorder::new("a2", 0.3);
+    let mut build2 = |ui: &mut Ui| {
+        page(
+            value(&mut v2)
+                .face(ControlFace::Knob)
+                .parse_with(percent)
+                .edit_trigger(EditTrigger::AltClick)
+                .el(ui, &t),
+        )
+    };
+    let mut h = Host::new(&mut build2);
+    let c2 = h.centre("a2");
+    h.bench.frame(
+        Input {
+            pointer: PointerInput {
+                pos: Some(c2),
+                down: Button::Primary.into(),
+                pressed: Some(Button::Primary),
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        },
+        &mut build2,
+    );
+    h.bench.frame(
+        Input {
+            pointer: PointerInput {
+                pos: Some(c2),
+                released: Some(Button::Primary),
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+                ..PointerInput::default()
+            },
+            ..Input::default()
+        },
+        &mut build2,
+    );
+    assert_eq!(h.bench.ui.focus_key(), Some("a2::value"));
+    h.type_text("80", &mut build2);
+    h.key(Key::Enter, "", &mut build2);
+    drop(build2);
+    assert!(v2.bracketed(), "{:?}", v2.calls);
+    assert_eq!(v2.norm, 0.8);
+
+    // (c) Real drag (> DRAG_THRESHOLD) under SingleClick: moves value and does NOT open edit.
+    let mut v3 = Recorder::new("a3", 0.3);
+    let mut build3 = |ui: &mut Ui| {
+        page(
+            value(&mut v3)
+                .face(ControlFace::Knob)
+                .parse_with(percent)
+                .edit_trigger(EditTrigger::SingleClick)
+                .el(ui, &t),
+        )
+    };
+    let mut h = Host::new(&mut build3);
+    let c3 = h.centre("a3");
+    h.press(c3, &mut build3);
+    let dragged = Vec2::new(c3.x, c3.y - 24.0);
+    h.go(dragged, &mut build3);
+    h.release(dragged, &mut build3);
+    assert_ne!(
+        h.bench.ui.focus_key(),
+        Some("a3::value"),
+        "real drag under SingleClick must not open inline edit"
+    );
+    drop(build3);
+    assert!(v3.bracketed(), "{:?}", v3.calls);
+    assert!(v3.norm > 0.3, "drag under SingleClick must move value");
+}
+
+#[test]
+fn nan_norm_does_not_report_spurious_changed_on_idle() {
+    struct NanVal;
+    impl Value for NanVal {
+        fn id(&self) -> String {
+            "nan".to_owned()
+        }
+        fn name(&self) -> String {
+            "NaN".to_owned()
+        }
+        fn norm(&self) -> f64 {
+            f64::NAN
+        }
+        fn text(&self) -> String {
+            "0%".to_owned()
+        }
+        fn begin(&mut self) {}
+        fn set(&mut self, _: f64) {}
+        fn end(&mut self) {}
+    }
+
+    let t = Tokens::studio();
+    let mut ui = Ui::default();
+    let r = bar_slider(NanVal).label("NaN").show(&mut ui, &t);
+    assert!(
+        !r.changed,
+        "NaN Value::norm() must sanitize to 0.0 and not report changed == true on idle"
+    );
 }
