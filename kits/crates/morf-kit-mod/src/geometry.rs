@@ -4,6 +4,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use morf::geometry::{Point, Rect};
 use morf::raw::Path;
+use morf::{Id, Ui};
 
 use crate::model::ModPolarity;
 
@@ -153,4 +154,79 @@ pub fn ring_arc_angles(depth: f32, polarity: ModPolarity) -> Option<(f32, f32)> 
         return None;
     }
     Some((-FRAC_PI_2, d * TAU))
+}
+
+/// Anchor point on a port element's layout rectangle used by [`cable_endpoints_anchored`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PortAnchor {
+    /// Geometric centre of the port rect.
+    #[default]
+    Center,
+    /// Horizontal centre of the top edge.
+    Top,
+    /// Horizontal centre of the bottom edge.
+    Bottom,
+    /// Vertical centre of the left edge.
+    Left,
+    /// Vertical centre of the right edge.
+    Right,
+}
+
+impl PortAnchor {
+    /// Resolves this anchor to a window-space [`Point`] on `rect`.
+    #[must_use]
+    pub fn point_on(self, rect: morf::Rect) -> Point {
+        match self {
+            Self::Center => Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+            Self::Top => Point::new(rect.x + rect.w * 0.5, rect.y),
+            Self::Bottom => Point::new(rect.x + rect.w * 0.5, rect.y + rect.h),
+            Self::Left => Point::new(rect.x, rect.y + rect.h * 0.5),
+            Self::Right => Point::new(rect.x + rect.w, rect.y + rect.h * 0.5),
+        }
+    }
+}
+
+/// Computes container-relative cable endpoints `(from, to)` from `ui.rect(...)` using explicit
+/// [`PortAnchor`] edges on the source and target elements.
+///
+/// Returns `None` if any of `container_id`, `from_id`, or `to_id` has not been laid out yet or
+/// resolves to non-finite coordinates.
+#[must_use]
+pub fn cable_endpoints_anchored(
+    ui: &Ui,
+    container_id: impl Into<Id>,
+    from_id: impl Into<Id>,
+    from_anchor: PortAnchor,
+    to_id: impl Into<Id>,
+    to_anchor: PortAnchor,
+) -> Option<(Point, Point)> {
+    let container = ui.rect(container_id)?;
+    let from = ui.rect(from_id)?;
+    let to = ui.rect(to_id)?;
+    let p0_abs = from_anchor.point_on(from);
+    let p1_abs = to_anchor.point_on(to);
+    let p0 = Point::new(p0_abs.x - container.x, p0_abs.y - container.y);
+    let p1 = Point::new(p1_abs.x - container.x, p1_abs.y - container.y);
+    (is_finite_point(p0) && is_finite_point(p1)).then_some((p0, p1))
+}
+
+/// Computes container-relative centre-to-centre cable endpoints `(from, to)` from `ui.rect(...)`.
+///
+/// Returns `None` if any of `container_id`, `from_id`, or `to_id` has not been laid out yet or
+/// resolves to non-finite coordinates.
+#[must_use]
+pub fn cable_endpoints_in(
+    ui: &Ui,
+    container_id: impl Into<Id>,
+    from_id: impl Into<Id>,
+    to_id: impl Into<Id>,
+) -> Option<(Point, Point)> {
+    cable_endpoints_anchored(
+        ui,
+        container_id,
+        from_id,
+        PortAnchor::Center,
+        to_id,
+        PortAnchor::Center,
+    )
 }
