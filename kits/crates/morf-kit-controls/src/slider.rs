@@ -15,7 +15,7 @@ use morf_kit::{
 };
 
 /// Fixed vertical pointer travel (px) for a full 0..=1 sweep of [`drag_value`],
-/// matching `param_field` so compact numeric boxes never sweep end-to-end in 24 px.
+/// matching [`crate::ControlFace::Pill`] so compact numeric boxes never sweep end-to-end in 24 px.
 const DRAG_VALUE_THROW_PX: f32 = 120.0;
 
 /// How a [`slider`] is painted.

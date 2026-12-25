@@ -133,6 +133,18 @@ impl<P, S> Default for Saved<P, S> {
     }
 }
 
+#[derive(Debug, Default)]
+struct QueuedEditSlot {
+    pending: Option<QueuedEdit>,
+}
+
+#[derive(Debug)]
+struct QueuedEdit {
+    id: Id,
+    seed: String,
+    frame: u64,
+}
+
 /// Runs behaviours on this frame's `Ui`. It holds nothing itself, so make one wherever it helps.
 #[derive(Debug)]
 pub struct Cx<'u> {
@@ -282,6 +294,43 @@ impl<'u> Cx<'u> {
         router::mark_gesture(self.ui, key, true);
         self.ui.focus(id);
         self.ui.request_frame();
+    }
+
+    /// Queues an [`InlineEdit`] open on `id` for the next frame (or later in the current frame)
+    /// and wakes the UI with [`Ui::request_frame`].
+    ///
+    /// Use this instead of [`Self::open_edit`] when triggering inline editing *after* the target
+    /// control has already been built in the current frame (for example from a root context menu
+    /// mounted after its controls). For `ValueControl` widgets, pass the inline-edit field id
+    /// (`hit_id.join("value")`), matching [`Self::open_edit`].
+    ///
+    /// The queued entry strictly expires after 1 frame if the target control is not mounted on the
+    /// next frame, so stale triggers never leak across tab or mode switches.
+    pub fn queue_edit(&mut self, id: impl Into<Id>, seed: impl Into<String>) {
+        let frame = self.ui.memo_token().frame();
+        self.ui.local::<QueuedEditSlot>(Id::default()).pending = Some(QueuedEdit {
+            id: id.into(),
+            seed: seed.into(),
+            frame,
+        });
+        self.ui.request_frame();
+    }
+
+    /// Consumes a queued inline-edit seed for `id` stored by [`Self::queue_edit`] if it was queued
+    /// in the current frame or the immediately preceding frame. Stale entries are cleared
+    /// automatically.
+    pub fn take_queued_edit(&mut self, id: impl Into<Id>) -> Option<String> {
+        let frame = self.ui.memo_token().frame();
+        let slot = self.ui.local::<QueuedEditSlot>(Id::default());
+        let pending = slot.pending.as_ref()?;
+        if frame.saturating_sub(pending.frame) > 1 {
+            slot.pending = None;
+            return None;
+        }
+        if pending.id == id.into() {
+            return slot.pending.take().map(|p| p.seed);
+        }
+        None
     }
 
     /// Closes the open layer `id` on Escape or a press outside it and `keep`, which names the

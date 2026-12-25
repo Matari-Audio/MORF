@@ -1,13 +1,11 @@
-//! Integration tests for `morf-kit-entry`: `entry` text editing & `param_field` unified scrub,
-//! click-to-type, and double-click-to-reset state oracle.
+//! Integration tests for `morf-kit-entry`: `entry` text editing and studio color pickers.
 
 use morf::Ui;
 use morf::prelude::{Align, Color, Cursor, El, Ime, Input, Key, KeyPress, Len, Mods, Vec2, col};
-use morf_kit::testing::{Bench, Call, Recorder, centre, pixel};
-use morf_kit::{Ranged, Tokens, Tone};
+use morf_kit::testing::{Bench, centre, pixel};
+use morf_kit::{Tokens, Tone};
 use morf_kit_entry::{
     ColorPickerMode, EntryOpts, color_picker, color_picker_oklch, color_picker_with_mode, entry,
-    param_field,
 };
 
 fn press_key(b: &mut Bench, key: Key, ctrl: bool, build: &mut dyn FnMut(&mut Ui) -> El) {
@@ -116,111 +114,6 @@ fn secret_never_copies_and_escape_restores() {
         Some("jam"),
         "the same keys copy a plain value"
     );
-}
-
-/// Independent state oracle for `param_field`:
-/// 1) Vertical drag scrubs the value in one bracketed host gesture (no text entry opened).
-/// 2) Single click opens inline text edit; typing + Enter parses and commits in one bracketed gesture.
-/// 3) Single click + typing + Escape cancels without altering the value or emitting host gestures.
-/// 4) Double click resets to `default_norm()` in one bracketed gesture.
-#[test]
-fn param_field_drag_type_escape_and_double_click_reset() {
-    let t = Tokens::obsidian();
-    let mut v = Recorder::new("pf", 0.25);
-    v.default = 0.5;
-    let parse = |s: &str| {
-        s.trim_end_matches('%')
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .map(|x| x / 100.0)
-    };
-    let mut b = Bench::new((240.0, 80.0));
-    let mut build =
-        |ui: &mut Ui| col([param_field(ui, &t, &mut v, parse).el.w(120.0)]).pad(t.space.m);
-    b.frame(Default::default(), &mut build);
-    let p = centre(b.rect("pf"));
-
-    // Advance past DOUBLE_CLICK_MAX_SECS (0.35s) between separate gestures.
-    let wait_idle = |b: &mut Bench, build: &mut dyn FnMut(&mut Ui) -> El| {
-        for _ in 0..25 {
-            b.frame(Default::default(), build);
-        }
-    };
-
-    // 1) Drag vertically up by 30px (30 / 120 = +0.25 -> 0.50).
-    b.hover(p, &mut build);
-    b.press(p, &mut build);
-    b.move_held(Vec2::new(p.x, p.y - 30.0), false, &mut build);
-    b.release(Vec2::new(p.x, p.y - 30.0), &mut build);
-    wait_idle(&mut b, &mut build);
-    drop(build);
-    assert!((v.norm - 0.50).abs() < 1e-4, "dragged to {}", v.norm);
-    assert!(v.bracketed(), "drag bracketed: {:?}", v.calls);
-    assert_eq!(v.count(|c| matches!(c, Call::Begin)), 1);
-
-    // 2) Single click -> type "75" -> Enter commits 0.75 in one bracket.
-    v.calls.clear();
-    let mut build =
-        |ui: &mut Ui| col([param_field(ui, &t, &mut v, parse).el.w(120.0)]).pad(t.space.m);
-    b.click(p, &mut build);
-    b.frame(Default::default(), &mut build);
-    b.frame(
-        Input {
-            text: "75".into(),
-            ..Input::default()
-        },
-        &mut build,
-    );
-    press_key(&mut b, Key::Enter, false, &mut build);
-    wait_idle(&mut b, &mut build);
-    drop(build);
-    assert!((v.norm - 0.75).abs() < 1e-6, "typed 75 -> {}", v.norm);
-    assert!(v.bracketed());
-    assert_eq!(v.count(|c| matches!(c, Call::Begin)), 1);
-
-    // 3) Single click -> type "10" -> Escape cancels with zero gesture calls.
-    v.calls.clear();
-    let mut build =
-        |ui: &mut Ui| col([param_field(ui, &t, &mut v, parse).el.w(120.0)]).pad(t.space.m);
-    b.click(p, &mut build);
-    b.frame(Default::default(), &mut build);
-    b.frame(
-        Input {
-            text: "10".into(),
-            ..Input::default()
-        },
-        &mut build,
-    );
-    press_key(&mut b, Key::Escape, false, &mut build);
-    wait_idle(&mut b, &mut build);
-    drop(build);
-    assert!((v.norm - 0.75).abs() < 1e-6, "escape kept {}", v.norm);
-    assert!(
-        v.calls.is_empty(),
-        "escape emits no host gesture: {:?}",
-        v.calls
-    );
-
-    // 4) Double-click resets to default (0.5) in one bracket and does not reopen text edit.
-    let mut build =
-        |ui: &mut Ui| col([param_field(ui, &t, &mut v, parse).el.w(120.0)]).pad(t.space.m);
-    b.click(p, &mut build);
-    b.press(p, &mut build);
-    b.release(p, &mut build);
-    let focused_after = b.ui.focused("pf");
-    drop(build);
-    assert!(
-        (v.norm - 0.5).abs() < 1e-6,
-        "double-click reset -> {}",
-        v.norm
-    );
-    assert!(
-        !focused_after,
-        "double-click reset must not stay in edit mode"
-    );
-    assert!(v.bracketed());
-    assert_eq!(v.count(|c| matches!(c, Call::Begin)), 1);
 }
 
 #[test]
@@ -520,36 +413,6 @@ fn oklch_color_picker_round_trips_drags_and_handles_wheel() {
     assert!(
         wheel_h_ch && color.0.h > h_before,
         "wheel up increases OKLCH hue"
-    );
-}
-
-#[test]
-fn param_field_wheel_steps_ranged_value_and_fine_shift() {
-    let t = Tokens::studio();
-    let mut val = 50.0_f32;
-    let mut b = Bench::new((240.0, 80.0));
-    let mut build = |ui: &mut Ui| {
-        let mut r = Ranged::new("pfw", &mut val, 0.0..=100.0);
-        col([param_field(ui, &t, &mut r, |_| None).el.w(120.0)]).pad(t.space.m)
-    };
-    b.frame(Default::default(), &mut build);
-    let p = centre(b.rect("pfw"));
-
-    // Scroll up (-y) increases by +5.0 (+0.05 normalized).
-    let mut up_inp = Input::default();
-    up_inp.pointer.pos = Some(p);
-    up_inp.wheel = Vec2::new(0.0, -1.0);
-    b.frame(up_inp, &mut build);
-    // Scroll down (+y) with Shift decreases finely by -0.5 (-0.005 normalized).
-    let mut down_inp = Input::default();
-    down_inp.pointer.pos = Some(p);
-    down_inp.pointer.mods.shift = true;
-    down_inp.wheel = Vec2::new(0.0, 1.0);
-    b.frame(down_inp, &mut build);
-    drop(build);
-    assert!(
-        (val - 54.5).abs() < 1e-3,
-        "expected 50.0 + 5.0 - 0.5 = 54.5, got {val}"
     );
 }
 

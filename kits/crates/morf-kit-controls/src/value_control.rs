@@ -517,8 +517,12 @@ impl<'a, V: Value> ValueControl<'a, V> {
             if run_drag_first {
                 // Always let an open DragValue close its Begin/End bracket (and let SingleClick finish
                 // press/release cleanly) before checking whether inline edit should open.
-                let _ = Cx::new(ui).value(&mut self.v, &self.spec.travel());
-                self.spec.typed(ui, &mut self.v)
+                let drag = Cx::new(ui).value(&mut self.v, &self.spec.travel());
+                if drag_open || drag.open || !drag.out.is_empty() {
+                    (None, false)
+                } else {
+                    self.spec.typed(ui, &mut self.v)
+                }
             } else {
                 let result = self.spec.typed(ui, &mut self.v);
                 if result.0.is_none() {
@@ -767,6 +771,13 @@ impl Spec<'_> {
         {
             dv = dv.alt_click(AltClick::Type);
         }
+        if self.edit
+            && self.choices.is_none()
+            && self.drag.is_none()
+            && self.edit_trigger == EditTrigger::SingleClick
+        {
+            dv = dv.threshold(morf::DRAG_THRESHOLD);
+        }
         if self.disabled {
             dv = dv.enabled(false);
         }
@@ -815,11 +826,15 @@ impl Spec<'_> {
         let field = id.join("value");
         let mut cx = Cx::new(ui);
         if !cx.state::<InlineEdit>(field).is_editing() {
-            if !self.trigger_asked(cx.ui(), id, field) {
+            let queued = cx.take_queued_edit(field);
+            if queued.is_none() && !self.trigger_asked(cx.ui(), id, field) {
                 return (None, false);
             }
             let current = v.text();
-            let can_parse = self.read(v, &current).is_some()
+            let can_parse = queued
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && self.read(v, s).is_some())
+                || self.read(v, &current).is_some()
                 || self
                     .edit_seed
                     .as_deref()
@@ -827,7 +842,11 @@ impl Spec<'_> {
             if !can_parse {
                 return (None, false);
             }
-            let seed = self.edit_seed.as_deref().unwrap_or(&current);
+            let seed = queued
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(self.edit_seed.as_deref())
+                .unwrap_or(&current);
             cx.open_edit(field, seed);
             return (Some(cx.state::<InlineEdit>(field).clone()), false);
         }

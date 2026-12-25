@@ -1944,6 +1944,14 @@ impl MemoToken {
         }
     }
 
+    /// Monotonic frame sequence number of the owning [`crate::Ui`], incremented once per completed
+    /// frame.
+    #[inline]
+    #[must_use]
+    pub const fn frame(self) -> u64 {
+        self.frame
+    }
+
     /// Reuses `build`'s subtree, layout key, and emitted commands/hits across frames while `key`
     /// and the owning `Ui`'s `theme_gen` are unchanged.
     pub fn memo(self, id: u64, key: u64, build: impl FnOnce() -> El) -> El {
