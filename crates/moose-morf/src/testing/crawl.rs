@@ -43,6 +43,19 @@ const SANDBOX_DIR_PREFIX: &str = "moose-morf-ui-contract-";
 const SANDBOX_TMP_SUBDIR: &str = "tmp";
 const DIAGNOSTICS_DISABLE_ENV: &str = "MOOSE_DIAGNOSTICS_UPLOAD_DISABLE";
 const CHILD_OK_SENTINEL: &str = "MOOSE_MORF_UI_CONTRACT_CHILD_OK";
+const STRIPPED_SANDBOX_ENV_VARS: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_MUSIC_DIR",
+    "XDG_DOCUMENTS_DIR",
+    "XDG_DESKTOP_DIR",
+    "XDG_DOWNLOAD_DIR",
+    "XDG_PICTURES_DIR",
+    "XDG_VIDEOS_DIR",
+    "XDG_PUBLICSHARE_DIR",
+    "XDG_TEMPLATES_DIR",
+];
 
 /// One synthetic user action executed by the UI crawler.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -281,6 +294,11 @@ fn recording_context(
 
 struct Session {
     driver: Driver<DynView>,
+    // Field declaration order is load-bearing: Rust drops struct fields in declaration order, so
+    // `driver` (and its `DynView`) must drop before `_editor`. Keeping `_editor` alive here
+    // ensures `PluginEditor::drop -> close -> on_close` fires at real session teardown after the
+    // view drops rather than prematurely at the end of `Session::open`.
+    _editor: PluginEditor,
     params: Arc<dyn MooseParams>,
     param_ids: Vec<u32>,
     record: Arc<Mutex<ParamRecord>>,
@@ -302,6 +320,7 @@ impl Session {
             settle(&mut driver);
             let s = Self {
                 driver,
+                _editor: editor,
                 params: dyn_params,
                 param_ids,
                 record,
@@ -520,6 +539,9 @@ where
     if let Err(raw) = crawler.walk_surface(&path, root_targets, 0) {
         return Err(crawler.finish_failure(raw));
     }
+    if let Err(raw) = crawler.drop_session_and_wipe() {
+        return Err(crawler.finish_failure(raw));
+    }
 
     Ok(CrawlReport {
         discovered_targets: crawler.known_ids.len(),
@@ -557,16 +579,26 @@ where
         self.session.as_mut().expect("crawler session open")
     }
 
-    fn drop_session_and_wipe(&mut self) {
-        // Drop the live editor/session before wiping so any Drop hooks finish first.
-        self.session = None;
+    fn drop_session_and_wipe(&mut self) -> Result<(), RawFailure> {
+        // Drop the live editor/session inside `run_guarded` before wiping so teardown hooks
+        // (`View::drop` and `PluginEditor::on_close`) finish first and any panic is captured
+        // instead of escaping as an uncaught unwind. Always wipe afterward so a panicking
+        // teardown never leaves stale sandbox files behind.
+        let res = match self.session.take() {
+            Some(session) => run_guarded(|| {
+                drop(session);
+                Ok(())
+            }),
+            None => Ok(()),
+        };
         if let Some(ref dir) = self.sandbox {
             wipe_sandbox(dir);
         }
+        res
     }
 
     fn open_fresh_session(&mut self) -> Result<(), RawFailure> {
-        self.drop_session_and_wipe();
+        self.drop_session_and_wipe()?;
         self.session = Some(Session::open(self.build)?);
         Ok(())
     }
@@ -781,7 +813,9 @@ where
     }
 
     fn finish_failure(&mut self, raw: RawFailure) -> CrawlFailure {
-        self.drop_session_and_wipe();
+        // Ignore secondary teardown panics (e.g. a poisoned shared mutex locked by `on_close`
+        // after `View::build` panicked) so they never clobber the original failure and trace.
+        let _ = self.drop_session_and_wipe();
         let trace = std::mem::take(&mut self.session_trace);
         distil(
             self.build,
@@ -808,12 +842,18 @@ fn replay_for_failure<P: MooseParams + 'static>(
     };
     for &step in steps {
         if let Err(err) = session.execute(step, false) {
-            drop(session);
+            let _ = run_guarded(|| {
+                drop(session);
+                Ok(())
+            });
             return Some(err);
         }
     }
-    drop(session);
-    None
+    run_guarded(|| {
+        drop(session);
+        Ok(())
+    })
+    .err()
 }
 
 fn same_failure_kind(a: &FailureKind, b: &FailureKind) -> bool {
@@ -1275,10 +1315,16 @@ fn run_ui_contract_test_with_timeout<P, F>(
 
     let test_name = libtest_name(module_path, fn_name);
     let sandbox = TempSandboxDir::create().expect("create ui_contract sandbox dir");
-    let sandbox_tmp = sandbox.tmp_dir();
     let exe = std::env::current_exe().expect("resolve current test executable");
+    let cmd = sandbox_child_command(&exe, &test_name, &sandbox);
+
+    run_sandboxed_child(cmd, &test_name, timeout);
+}
+
+fn sandbox_child_command(exe: &Path, test_name: &str, sandbox: &TempSandboxDir) -> Command {
+    let sandbox_tmp = sandbox.tmp_dir();
     let mut cmd = Command::new(exe);
-    cmd.args(["--exact", &test_name, "--nocapture"])
+    cmd.args(["--exact", test_name, "--nocapture"])
         .env(CHILD_ENV, "1")
         .env(SANDBOX_ROOT_ENV, &sandbox.0)
         .env(DIAGNOSTICS_DISABLE_ENV, "1")
@@ -1292,13 +1338,12 @@ fn run_ui_contract_test_with_timeout<P, F>(
         .env("TMPDIR", &sandbox_tmp)
         .env("TEMP", &sandbox_tmp)
         .env("TMP", &sandbox_tmp)
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    run_sandboxed_child(cmd, &test_name, timeout);
+    for var in STRIPPED_SANDBOX_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
 }
 
 fn run_sandboxed_child(mut cmd: Command, test_name: &str, timeout: Duration) {
@@ -1616,9 +1661,12 @@ mod tests {
             Ok("1"),
             "child must disable diagnostics uploads"
         );
-        assert!(std::env::var_os("DISPLAY").is_none());
-        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
-        assert!(std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none());
+        for var in STRIPPED_SANDBOX_ENV_VARS {
+            assert!(
+                std::env::var_os(var).is_none(),
+                "sandboxed child must strip {var}"
+            );
+        }
         let home = std::env::var("HOME").expect("sandbox HOME set");
         assert!(
             home.contains(SANDBOX_DIR_PREFIX),
@@ -1936,6 +1984,130 @@ mod tests {
             .w(Len::Fill)
             .h(Len::Fill)
         }
+    }
+
+    #[test]
+    fn sandbox_child_command_strips_display_dbus_and_xdg_user_dirs() {
+        let sandbox = TempSandboxDir::create().expect("create temp sandbox");
+        let cmd = sandbox_child_command(Path::new("/bin/true"), "dummy_test", &sandbox);
+        let removed: BTreeSet<String> = cmd
+            .get_envs()
+            .filter(|&(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for &var in STRIPPED_SANDBOX_ENV_VARS {
+            assert!(
+                removed.contains(var),
+                "sandbox_child_command must call env_remove({var:?}); removed={removed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_keeps_plugin_editor_alive_until_driver_drops() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Event {
+            ViewBuild,
+            ViewDropped,
+            EditorClosed,
+        }
+
+        struct LifecycleView {
+            events: Arc<Mutex<Vec<Event>>>,
+            closed: Arc<AtomicBool>,
+        }
+
+        impl View for LifecycleView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                assert!(
+                    !self.closed.load(Ordering::Acquire),
+                    "PluginEditor::on_close must not fire while the headless View is live"
+                );
+                self.events
+                    .lock()
+                    .expect("events lock")
+                    .push(Event::ViewBuild);
+                col([block(120.0, 40.0)
+                    .control(A11y::new("Ping", "button"))
+                    .id("ping_btn")])
+                .w(Len::Fill)
+                .h(Len::Fill)
+            }
+        }
+
+        impl Drop for LifecycleView {
+            fn drop(&mut self) {
+                self.events
+                    .lock()
+                    .expect("events lock")
+                    .push(Event::ViewDropped);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (ev_for_build, closed_for_build) = (Arc::clone(&events), Arc::clone(&closed));
+        let mut build = move || {
+            let params = Arc::new(MiniParams::default());
+            let ev_view = Arc::clone(&ev_for_build);
+            let closed_view = Arc::clone(&closed_for_build);
+            let ev_close = Arc::clone(&ev_for_build);
+            let closed_hook = Arc::clone(&closed_for_build);
+            let ed = PluginEditor::new("LIFECYCLE", (300, 200), (200, 140), move |_| {
+                LifecycleView {
+                    events: Arc::clone(&ev_view),
+                    closed: Arc::clone(&closed_view),
+                }
+            })
+            .on_close(move || {
+                closed_hook.store(true, Ordering::Release);
+                ev_close
+                    .lock()
+                    .expect("events lock")
+                    .push(Event::EditorClosed);
+            });
+            (ed, params)
+        };
+
+        let mut session = Session::open(&mut build).expect("open session");
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "PluginEditor::on_close must not fire during Session::open while Driver is live"
+        );
+        assert!(
+            session
+                .execute(
+                    Step::on(
+                        Id::of("ping_btn"),
+                        Act::Click(Button::Primary, Mods::default())
+                    ),
+                    false
+                )
+                .expect("click while session is live")
+        );
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "PluginEditor::on_close must remain unfired across live interactions"
+        );
+
+        drop(session);
+
+        assert!(
+            closed.load(Ordering::Acquire),
+            "PluginEditor::on_close must fire once Session drops"
+        );
+        let log = events.lock().expect("events lock");
+        let n = log.len();
+        assert!(n >= 3, "expected builds followed by teardown, got {log:?}");
+        assert!(
+            log[..n - 2].iter().all(|&e| e == Event::ViewBuild),
+            "only ViewBuild events may occur before teardown, got {log:?}"
+        );
+        assert_eq!(
+            &log[n - 2..],
+            &[Event::ViewDropped, Event::EditorClosed],
+            "Driver/View must drop before PluginEditor::on_close fires, got {log:?}"
+        );
     }
 
     #[test]
