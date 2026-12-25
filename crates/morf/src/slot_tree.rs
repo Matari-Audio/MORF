@@ -1365,6 +1365,7 @@ fn hash_el_paint_own(el: &El, env: &ReconcileEnv<'_>) -> (u64, bool, bool) {
             nudge: _,
             outline,
             capture_buttons: _,
+            pass_through_buttons: _,
         } = r;
         k = k
             .u64(1)
@@ -1454,7 +1455,11 @@ fn hash_el_hit_own(el: &El, cache_sized: bool) -> (u64, bool) {
             .u64(r.cursor.map_or(0, |c| c as u64 + 1))
             .bool(r.no_scrollbar)
             .u64(r.scroll_axis as u64)
-            .u64(r.capture_buttons.map_or(0, |b| u64::from(b.to_bits()) + 1));
+            .u64(r.capture_buttons.map_or(0, |b| u64::from(b.to_bits()) + 1))
+            .u64(
+                r.pass_through_buttons
+                    .map_or(0, |b| u64::from(b.to_bits()) + 1),
+            );
         match &r.outline {
             None => k = k.u64(0),
             Some(Outline::Path(p)) => k = hash_path_key(k.u64(1), p),

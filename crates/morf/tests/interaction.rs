@@ -2,9 +2,9 @@
 //! click variants, focus keys, focus-visible and shortcuts.
 //! Every expected value comes from the input sequence or the laid-out rects.
 
-use morf::raw::Focus as _;
 use morf::host::{Driver, View};
 use morf::prelude::*;
+use morf::raw::Focus as _;
 
 const VP: Size = Size { w: 320.0, h: 200.0 };
 
@@ -196,11 +196,7 @@ fn mods_report_the_modifiers_of_this_frames_pointer_input() {
 struct Pads;
 impl View for Pads {
     fn build(&mut self, _ui: &mut Ui) -> El {
-        let pad = |id: &str, role: &str| {
-            block(64.0, 28.0)
-                .control(A11y::new(id, role))
-                .id(id)
-        };
+        let pad = |id: &str, role: &str| block(64.0, 28.0).control(A11y::new(id, role)).id(id);
         col![pad("x", "button"), pad("y", "button"), pad("t", "textbox")].gap(8.0)
     }
 }
@@ -2004,4 +2000,71 @@ fn a_named_surface_that_nobody_asked_about_still_blocks_what_is_behind_it() {
     ui.frame(build(), Some(VP), press(at, Button::Primary), 0.016)
         .expect("frame");
     assert!(!ui.active("behind"));
+}
+
+#[test]
+fn updating_pass_through_buttons_invalidates_cached_hit_entries() {
+    let build = |pass_secondary: bool| {
+        let mut cover = block(100.0, 100.0)
+            .capture_buttons(Buttons::PRIMARY)
+            .id("cover");
+        if pass_secondary {
+            cover = cover.pass_through_buttons(Buttons::SECONDARY);
+        }
+        let mut overlay = stack![cover].full().overlay();
+        if pass_secondary {
+            overlay = overlay.pass_through_buttons(Buttons::SECONDARY);
+        }
+        stack![
+            block(100.0, 100.0)
+                .capture_buttons(Buttons::ALL)
+                .id("behind"),
+            overlay
+        ]
+        .size(100.0, 100.0)
+    };
+    let mut ui = Ui::default();
+    let vp = Size::new(100.0, 100.0);
+    // Prime with secondary blocked on the overlay/cover.
+    for _ in 0..2 {
+        let _ = ui.clicked_with("behind", Button::Secondary);
+        ui.frame(build(false), Some(vp), Input::default(), 0.016)
+            .unwrap();
+    }
+    let at = center(&ui, "behind");
+    ui.frame(build(false), Some(vp), press(at, Button::Secondary), 0.016)
+        .unwrap();
+    assert!(
+        !ui.active_with("behind", Button::Secondary),
+        "secondary press must be blocked while pass_through_buttons is unset"
+    );
+    ui.frame(
+        build(false),
+        Some(vp),
+        release(at, Button::Secondary),
+        0.016,
+    )
+    .unwrap();
+
+    // Flip ONLY pass_through_buttons on the otherwise identical tree: retained hit cache must update.
+    ui.frame(build(true), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    ui.frame(build(true), Some(vp), press(at, Button::Secondary), 0.016)
+        .unwrap();
+    assert!(
+        ui.active_with("behind", Button::Secondary),
+        "enabling pass_through_buttons alone must invalidate cached hit entries"
+    );
+    ui.frame(build(true), Some(vp), release(at, Button::Secondary), 0.016)
+        .unwrap();
+
+    // Flip back to unset: retained hit cache must invalidate again.
+    ui.frame(build(false), Some(vp), Input::default(), 0.016)
+        .unwrap();
+    ui.frame(build(false), Some(vp), press(at, Button::Secondary), 0.016)
+        .unwrap();
+    assert!(
+        !ui.active_with("behind", Button::Secondary),
+        "clearing pass_through_buttons alone must invalidate cached hit entries"
+    );
 }

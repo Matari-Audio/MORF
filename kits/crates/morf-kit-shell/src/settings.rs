@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::sheet;
 use morf::Ui;
-use morf::prelude::{A11y, Align, El, GridTrack, Id, Key, Len, col, grid, row, spacer};
+use morf::prelude::{A11y, Align, El, GridTrack, Id, Len, col, grid, row, spacer};
 use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{Face, RadiusRole, Tokens, Tone, Type, Value, activated, ink_text};
 use morf_kit_controls::{Variant, button, close_btn, toggle};
@@ -360,27 +360,6 @@ fn footer_row(t: &Tokens, items: Vec<El>) -> El {
     row(items).gap(t.space.s).align(Align::Center)
 }
 
-fn highlight_scale_popup(t: &Tokens, pop: &mut El, selected: usize) {
-    let pc = t.chrome.popup;
-    let active_fill = t.tone(pc.active_fill);
-    let active_ink = t.tone(pc.active_ink);
-    for (i, item) in pop.children.iter_mut().enumerate() {
-        let is_selected = i == selected;
-        if let Some(a11y) = item.a11y.as_deref_mut() {
-            a11y.role = "option".into();
-            a11y.value = is_selected.then(|| "selected".to_owned());
-        }
-        if is_selected {
-            item.style.fill = Some(active_fill.into());
-            for child in &mut item.children {
-                if matches!(child.kind, morf::prelude::ElKind::Text(_)) {
-                    child.style.fill = Some(active_ink.into());
-                }
-            }
-        }
-    }
-}
-
 /// A setting: its name, and its control at the far end.
 #[must_use]
 pub fn settings_row(t: &Tokens, label: &str, control: El) -> El {
@@ -428,30 +407,16 @@ fn build_common_tab(
     if trigger_hit {
         state.scale_menu_open = !state.scale_menu_open && !choices.is_empty();
     }
-    let mut floating = None;
-    if state.scale_menu_open {
-        let labels: Vec<String> = choices.iter().map(|s| format!("{s}%")).collect();
-        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let (mut pop, picked) =
-            morf_kit_overlay::menu(ui, t, &scale_id, &mut state.scale_menu_open, &labels);
-        if !trigger_hit && let Some(i) = picked {
-            selected = i;
-        }
-        if state.scale_menu_open {
-            highlight_scale_popup(t, &mut pop, selected);
-            floating = Some(pop);
-        }
+    let items = choices
+        .iter()
+        .enumerate()
+        .map(|(i, s)| morf_kit_overlay::item(format!("{s}%"), i).selected(i == selected));
+    let (pop, picked) =
+        morf_kit_overlay::action_menu(ui, t, &scale_id, &mut state.scale_menu_open, items);
+    if !trigger_hit && let Some(i) = picked {
+        selected = i;
     }
-
-    if state.scale_menu_open && ui.focused(&scale_id) {
-        for k in ui.keys() {
-            match k.key {
-                Key::Up => selected = selected.saturating_sub(1),
-                Key::Down => selected = (selected + 1).min(choices.len().saturating_sub(1)),
-                _ => {}
-            }
-        }
-    }
+    let floating = state.scale_menu_open.then_some(pop);
 
     let shown = choices
         .get(selected)
