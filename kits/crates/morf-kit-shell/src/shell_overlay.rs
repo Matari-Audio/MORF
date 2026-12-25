@@ -106,10 +106,28 @@ pub fn modal_card(
     max_w: f32,
     max_h: f32,
 ) -> El {
-    let mut header_items = vec![
-        ink_text(t, title, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
-        spacer(),
-    ];
+    let heading = modal_title(t, title);
+    headed_card(t, id, title, heading, close_btn, body, max_w, max_h)
+}
+
+/// The title of a [`modal_card`].
+pub(crate) fn modal_title(t: &Tokens, title: &str) -> El {
+    ink_text(t, title, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1)
+}
+
+/// [`modal_card`] with more than its title in the header row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn headed_card(
+    t: &Tokens,
+    id: &str,
+    title: &str,
+    heading: El,
+    close_btn: Option<El>,
+    body: El,
+    max_w: f32,
+    max_h: f32,
+) -> El {
+    let mut header_items = vec![heading, spacer()];
     if let Some(btn) = close_btn {
         header_items.push(btn);
     }
