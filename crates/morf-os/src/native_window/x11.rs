@@ -74,8 +74,22 @@ struct XWindowAttributes {
     y: c_int,
     width: c_int,
     height: c_int,
-    _pad: [u64; 18],
+    border_width: c_int,
+    depth: c_int,
+    visual: Ptr,
+    _pad: [u64; 13],
 }
+const _: () = assert!(
+    std::mem::offset_of!(XWindowAttributes, x) == 0
+        && std::mem::offset_of!(XWindowAttributes, y) == 4
+        && std::mem::offset_of!(XWindowAttributes, width) == 8
+        && std::mem::offset_of!(XWindowAttributes, height) == 12
+        && std::mem::offset_of!(XWindowAttributes, border_width) == 16
+        && std::mem::offset_of!(XWindowAttributes, depth) == 20
+        && std::mem::offset_of!(XWindowAttributes, visual) == 24
+        && std::mem::size_of::<XWindowAttributes>() == 136
+        && std::mem::align_of::<XWindowAttributes>() == 8
+);
 #[repr(C)]
 struct XSetWindowAttributes {
     bg_pixmap: c_ulong,
@@ -507,6 +521,41 @@ pub(super) fn x11_backdrop_cap(has_argb: bool, has_kde_blur: bool) -> crate::Bac
 #[inline]
 const fn x11_want_argb32(parent: c_ulong, argb32: bool, has_cm: bool) -> bool {
     parent == 0 && argb32 && has_cm
+}
+
+const X11_CW_BACK_PIXEL: c_ulong = 1 << 1;
+const X11_CW_BORDER_PIXEL: c_ulong = 1 << 3;
+const X11_CW_BIT_GRAVITY: c_ulong = 1 << 4;
+const X11_CW_COLORMAP: c_ulong = 1 << 13;
+/// Mandatory `XCreateWindow` attribute mask (`0x201A`) when specifying an explicit visual/depth
+/// that may differ from the parent, avoiding `BadMatch` from inherited border or colormap.
+const X11_CREATE_WINDOW_ATTR_MASK: c_ulong =
+    X11_CW_BACK_PIXEL | X11_CW_BORDER_PIXEL | X11_CW_BIT_GRAVITY | X11_CW_COLORMAP;
+const _: () = assert!(X11_CREATE_WINDOW_ATTR_MASK == 0x201A);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbeddedVisualPolicy {
+    /// Host parent has a standard 24-bit or 32-bit visual; inherit via `XCreateSimpleWindow`
+    /// (`CopyFromParent`) and synchronize stored `(depth, visual)` to match the parent.
+    InheritParent { depth: c_uint, visual: Ptr },
+    /// Host parent uses a non-24/32 depth or reported a null visual; create the embedded child
+    /// with an explicit 24-bit TrueColor visual + dedicated colormap.
+    Explicit24BitTrueColor,
+    /// Parent attributes could not be queried; keep the default `XCreateSimpleWindow` path.
+    DefaultSimple,
+}
+
+fn select_embedded_visual_policy(parent_attrs: Option<(c_int, Ptr)>) -> EmbeddedVisualPolicy {
+    match parent_attrs {
+        Some((depth @ (24 | 32), visual)) if !visual.is_null() => {
+            EmbeddedVisualPolicy::InheritParent {
+                depth: depth as c_uint,
+                visual,
+            }
+        }
+        Some(_) => EmbeddedVisualPolicy::Explicit24BitTrueColor,
+        None => EmbeddedVisualPolicy::DefaultSimple,
+    }
 }
 
 const XEMBED_WINDOW_ACTIVATE: c_long = 1;
@@ -2455,14 +2504,15 @@ impl X11Window {
             }
             dock_options = Some(clamped);
         }
+        let mut parent_depth_visual: Option<(c_int, Ptr)> = None;
         let root = if parent != 0 {
             if let Some(ga) = get_attrs {
                 let mut attrs: XWindowAttributes = unsafe { std::mem::zeroed() };
-                if unsafe { ga(dpy, parent, &mut attrs) } != 0
-                    && attrs.width > 0
-                    && attrs.height > 0
-                {
-                    (w, h) = (attrs.width as u32, attrs.height as u32);
+                if unsafe { ga(dpy, parent, &mut attrs) } != 0 {
+                    if attrs.width > 0 && attrs.height > 0 {
+                        (w, h) = (attrs.width as u32, attrs.height as u32);
+                    }
+                    parent_depth_visual = Some((attrs.depth, attrs.visual));
                 }
             }
             parent
@@ -2474,7 +2524,78 @@ impl X11Window {
         let has_cm =
             cm_atom != 0 && get_sel_owner.is_some_and(|gso| unsafe { gso(dpy, cm_atom) } != 0);
         let want_argb32 = x11_want_argb32(parent, argb32, has_cm);
-        let win = if want_argb32
+        let win = if parent != 0 {
+            match select_embedded_visual_policy(parent_depth_visual) {
+                EmbeddedVisualPolicy::InheritParent {
+                    depth: parent_depth,
+                    visual: parent_visual,
+                } => {
+                    depth = parent_depth;
+                    visual = parent_visual;
+                    unsafe { create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
+                }
+                EmbeddedVisualPolicy::Explicit24BitTrueColor => {
+                    let target_visual = match_visual
+                        .and_then(|mv| {
+                            let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
+                            (unsafe { mv(dpy, screen, 24, 4, &mut vi) } != 0
+                                && !vi.visual.is_null())
+                            .then_some(vi.visual)
+                        })
+                        .or_else(|| (depth == 24 && !visual.is_null()).then_some(visual));
+                    let fallback_simple = |depth: &mut c_uint, visual: &mut Ptr| -> c_ulong {
+                        if let Some((p_depth, p_visual)) = parent_depth_visual {
+                            if p_depth > 0 {
+                                *depth = p_depth as c_uint;
+                            }
+                            if !p_visual.is_null() {
+                                *visual = p_visual;
+                            }
+                        }
+                        unsafe { create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
+                    };
+                    if let (Some(cw), Some(cc), Some(tv)) =
+                        (create_window, create_cmap, target_visual)
+                    {
+                        let cmap = unsafe { cc(dpy, root_win, tv, 0) };
+                        if cmap != 0 {
+                            colormap = cmap;
+                            (depth, visual) = (24, tv);
+                            let mut swa: XSetWindowAttributes = unsafe { std::mem::zeroed() };
+                            (
+                                swa.colormap,
+                                swa.border_pixel,
+                                swa.bg_pixel,
+                                swa.bit_gravity,
+                            ) = (colormap, 0, 0, 1);
+                            unsafe {
+                                cw(
+                                    dpy,
+                                    root,
+                                    pos.0,
+                                    pos.1,
+                                    w,
+                                    h,
+                                    0,
+                                    24,
+                                    1,
+                                    visual,
+                                    X11_CREATE_WINDOW_ATTR_MASK,
+                                    &mut swa,
+                                )
+                            }
+                        } else {
+                            fallback_simple(&mut depth, &mut visual)
+                        }
+                    } else {
+                        fallback_simple(&mut depth, &mut visual)
+                    }
+                }
+                EmbeddedVisualPolicy::DefaultSimple => unsafe {
+                    create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
+                },
+            }
+        } else if want_argb32
             && let (Some(cw), Some(mv), Some(cc)) = (create_window, match_visual, create_cmap)
         {
             let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
@@ -2490,7 +2611,18 @@ impl X11Window {
                 ) = (colormap, 0, 0, 1);
                 unsafe {
                     cw(
-                        dpy, root, pos.0, pos.1, w, h, 0, 32, 1, visual, 0x201A, &mut swa,
+                        dpy,
+                        root,
+                        pos.0,
+                        pos.1,
+                        w,
+                        h,
+                        0,
+                        32,
+                        1,
+                        visual,
+                        X11_CREATE_WINDOW_ATTR_MASK,
+                        &mut swa,
                     )
                 }
             } else {
@@ -2752,7 +2884,11 @@ impl X11Window {
                 select_input(dpy, root_win, 0x0040_0000);
             }
             map_win(dpy, win);
-            flush(dpy);
+            if let Some(xsync) = sync {
+                xsync(dpy, 0);
+            } else {
+                flush(dpy);
+            }
         }
         let xcb = XcbChecked::load(dpy);
         let shm_fns = XShmFns::load(dpy);
@@ -5945,6 +6081,53 @@ mod tests {
         // Translucent top-level window requests ARGB32 only when a compositor is active.
         assert!(!x11_want_argb32(0, true, false));
         assert!(x11_want_argb32(0, true, true));
+    }
+
+    #[test]
+    fn x11_window_attributes_layout_matches_lp64_xlib_abi() {
+        assert_eq!(std::mem::offset_of!(XWindowAttributes, x), 0);
+        assert_eq!(std::mem::offset_of!(XWindowAttributes, y), 4);
+        assert_eq!(std::mem::offset_of!(XWindowAttributes, width), 8);
+        assert_eq!(std::mem::offset_of!(XWindowAttributes, height), 12);
+        assert_eq!(std::mem::offset_of!(XWindowAttributes, border_width), 16);
+        assert_eq!(std::mem::offset_of!(XWindowAttributes, depth), 20);
+        assert_eq!(std::mem::offset_of!(XWindowAttributes, visual), 24);
+        assert!(std::mem::size_of::<XWindowAttributes>() >= 136);
+        assert_eq!(std::mem::align_of::<XWindowAttributes>(), 8);
+        assert_eq!(X11_CREATE_WINDOW_ATTR_MASK, 0x201A);
+    }
+
+    #[test]
+    fn x11_embedded_visual_policy_inherits_24_or_32_and_overrides_other_depths() {
+        let mut fake_visual_slot: u64 = 0;
+        let fake_visual: Ptr = (&mut fake_visual_slot as *mut u64).cast();
+
+        assert_eq!(
+            select_embedded_visual_policy(Some((24, fake_visual))),
+            EmbeddedVisualPolicy::InheritParent {
+                depth: 24,
+                visual: fake_visual,
+            }
+        );
+        assert_eq!(
+            select_embedded_visual_policy(Some((32, fake_visual))),
+            EmbeddedVisualPolicy::InheritParent {
+                depth: 32,
+                visual: fake_visual,
+            }
+        );
+        assert_eq!(
+            select_embedded_visual_policy(Some((16, fake_visual))),
+            EmbeddedVisualPolicy::Explicit24BitTrueColor
+        );
+        assert_eq!(
+            select_embedded_visual_policy(Some((24, null_mut()))),
+            EmbeddedVisualPolicy::Explicit24BitTrueColor
+        );
+        assert_eq!(
+            select_embedded_visual_policy(None),
+            EmbeddedVisualPolicy::DefaultSimple
+        );
     }
 
     #[test]
