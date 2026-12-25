@@ -38,7 +38,7 @@ pub use about::{
     AboutBrand, AboutLink, AboutModal, AboutOutput, AboutSpec, AboutState, BuildInfo,
     ChangelogRelease, about_modal, format_version_info, parse_changelog,
 };
-pub use colors::Colors;
+pub use colors::{ColorPreset, ColorSlotLabels, Colors, same_spec};
 pub use diagnostics::{
     ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsModal,
     DiagnosticsModalOutput, DiagnosticsOutput, DiagnosticsSpec, DiagnosticsState, ReportTarget,
@@ -76,7 +76,7 @@ pub mod prelude {
         AboutBrand, AboutLink, AboutModal, AboutOutput, AboutSpec, AboutState, BuildInfo,
         ChangelogRelease, about_modal, format_version_info, parse_changelog,
     };
-    pub use crate::colors::Colors;
+    pub use crate::colors::{ColorPreset, ColorSlotLabels, Colors, same_spec};
     pub use crate::diagnostics::{
         ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsModal,
         DiagnosticsModalOutput, DiagnosticsOutput, DiagnosticsSpec, DiagnosticsState, ReportTarget,
