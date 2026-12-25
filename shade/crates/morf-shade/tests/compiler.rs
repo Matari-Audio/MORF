@@ -5,13 +5,17 @@
 use morf_shade_compiler::ir::{Stmt, Ty};
 use morf_shade_compiler::{compile, spirv};
 
-/// Every fill shader under `tests/shaders`, by file name. `chromatic.wgsl` is an effect shader (`sample(uv)`); fills
-/// reject it by design, and `effect_codegen.rs` covers it.
+/// Every fill shader under `tests/shaders` and `benches/shaders`, by file name. `chromatic.wgsl` is an effect shader
+/// (`sample(uv)`); fills reject it by design, and `effect_codegen.rs` covers it.
 fn shaders() -> Vec<(String, String)> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/shaders");
-    let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
-        .expect("tests/shaders")
-        .map(|e| e.expect("entry").path())
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out: Vec<(String, String)> = ["tests/shaders", "benches/shaders"]
+        .into_iter()
+        .flat_map(|rel| {
+            std::fs::read_dir(root.join(rel))
+                .expect(rel)
+                .map(|e| e.expect("entry").path())
+        })
         .filter(|p| p.file_name().is_some_and(|n| n != "chromatic.wgsl"))
         .map(|p| {
             (
