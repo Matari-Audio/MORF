@@ -364,7 +364,7 @@ fn events<'t, S>(
         slot.primary = None;
         slot.other = None;
     } else {
-        let held = |k| ui.active(k) && turn.now.primary;
+        let held = |k| ui.active_with(k, Button::Primary) && turn.now.primary;
         if slot.primary.is_some_and(|k| ended != Some(k) && !held(k)) {
             out.push(Event::Lost);
             slot.primary = None;
@@ -390,7 +390,10 @@ fn events<'t, S>(
     let was = slot.at;
     slot.at = ui.last_pointer().unwrap_or(was);
     let pos = slot.at;
-    if let Some(k) = began {
+    if let Some(k) = began.filter(|&k| {
+        (turn.now.primary && ui.active_with(k, Button::Primary))
+            || (ended == Some(k) && ui.clicked_with(k, Button::Primary))
+    }) {
         slot.primary = Some(k);
         let clicks = if ui.double_click(k) {
             2

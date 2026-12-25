@@ -572,6 +572,11 @@ impl<'a, V: Value> ValueControl<'a, V> {
             None if needs_name => self.v.label().into_owned(),
             None => String::new(),
         };
+        let a11y_fallback: Cow<'static, str> = if (a11y || edit.is_some()) && name.is_empty() {
+            self.v.label()
+        } else {
+            Cow::Borrowed("")
+        };
 
         let bar_at_rest_showing_label = self.spec.face == ControlFace::Bar
             && !is_spread
@@ -678,6 +683,7 @@ impl<'a, V: Value> ValueControl<'a, V> {
             memo,
             id,
             name,
+            a11y_fallback,
             text,
             mod_live,
             reserve,
@@ -1060,6 +1066,7 @@ struct Draw<'d, 'a> {
     memo: MemoToken,
     id: Id,
     name: String,
+    a11y_fallback: Cow<'static, str>,
     text: String,
     mod_live: Option<String>,
     reserve: Option<&'d str>,
@@ -1120,10 +1127,18 @@ impl Draw<'_, '_> {
         el
     }
 
+    fn a11y_name(&self) -> &str {
+        if self.name.is_empty() {
+            self.a11y_fallback.as_ref()
+        } else {
+            self.name.as_str()
+        }
+    }
+
     /// `el` as the thing dragged.
     fn grip(&self, el: El, cursor: Cursor) -> El {
         let el = if self.a11y {
-            el.control(A11y::new(self.name.as_str(), "slider").value(self.text.as_str()))
+            el.control(A11y::new(self.a11y_name(), "slider").value(self.text.as_str()))
         } else if self.spec.disabled {
             el
         } else {
@@ -1189,7 +1204,7 @@ impl Draw<'_, '_> {
         row([body.align(Align::Center)])
             .center()
             .min_w(width)
-            .control(A11y::new(self.name.as_str(), "textbox").value(draft))
+            .control(A11y::new(self.a11y_name(), "textbox").value(draft))
             .cursor(Cursor::Text)
             .id(field)
     }
@@ -1631,7 +1646,7 @@ impl Draw<'_, '_> {
                 Symbol::Minus => "Decrease",
                 _ => "Increase",
             };
-            el.control(A11y::new(format!("{verb} {}", self.name), "button"))
+            el.control(A11y::new(format!("{verb} {}", self.a11y_name()), "button"))
         } else if self.spec.disabled {
             el
         } else {

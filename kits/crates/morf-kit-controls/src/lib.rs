@@ -30,7 +30,6 @@ pub use knob::{
     DialGlyph, Knob, KnobBody, KnobCaptions, KnobFace, KnobStyle, KnobValuePill, MAX_TICKS,
     Pointer, knob, knob_disabled, knob_face, knob_with,
 };
-pub use morf_kit::{Dial, DialStyle, dial};
 pub use morf_kit::{ModReach, ModSpan, Polarity, Tokens, Tone, Value};
 pub use morf_kit_data::{S2_ICONS_TTF, S2Icon, s2_icon_font};
 pub use param_menu::{
