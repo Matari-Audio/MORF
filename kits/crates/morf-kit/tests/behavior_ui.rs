@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use morf::Id;
 use morf::prelude::{A11y, Button, Buttons, El, Key, Mods, Rect, Ui, Vec2, block, col, row, stack};
 use morf_kit::behavior::{
-    Bind, Carry, Cx, Dismiss, DismissCause, DragDrop, DragPoint, DragValue, Edit, InlineEdit,
-    Marquee, PanZoom, Point, Press, PressOut, Reorder, Span, Target, View,
+    Bind, Carry, Cx, Dismiss, DismissCause, DragPoint, DragValue, Edit, InlineEdit, Landing,
+    Marquee, PanZoom, Point, Press, PressOut, Reorder, Span, Target, View, lift,
 };
 use morf_kit::testing::{Call, Host, Recorder};
 
@@ -276,12 +276,8 @@ fn lists_payloads_boxes_and_views_work_through_element_ids() {
                 morf_kit::behavior::move_item(&mut order, before, after);
             }
         }
-        let zones = cx.zones(&[Id::of("sink")]);
-        for e in cx.run("source", &DragDrop::new(&7_u8, &zones), &mut ()).out {
-            if let Edit::Commit { after, .. } = e {
-                landed = Some(after);
-            }
-        }
+        let _ = lift(cx.ui(), "source", 7_u8);
+        landed = landed.or(morf_kit::behavior::landed(cx.ui()));
         let items: Vec<(usize, Rect)> = slots.iter().copied().enumerate().collect();
         let _ = cx.run("floor", &Marquee::new(&items), &mut picked);
         let node = Target::new("knot").area("plot");
@@ -322,11 +318,11 @@ fn lists_payloads_boxes_and_views_work_through_element_ids() {
     assert!(h.input.buttons == Buttons::default());
     drop(build);
     assert_eq!(order, ['b', 'c', 'a']);
-    let want = Carry {
-        payload: 7,
-        over: Some(Id::of("sink")),
+    let carry = Carry {
+        item: 7_u8,
+        copy: false,
     };
-    assert_eq!(landed, Some(want));
+    assert_eq!(landed, Some(Landing::Dropped(carry)));
     assert_eq!(picked, BTreeSet::from([2]));
     let want = (0.5 + 50.0 / plot.w, 0.5 + 10.0 / plot.h);
     let off = (knot.x - f64::from(want.0), knot.y - f64::from(want.1));

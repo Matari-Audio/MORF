@@ -11,7 +11,9 @@ use morf_kit::plane::{self, Emphasis, Role, State};
 use morf_kit::{Face, RadiusRole, Tokens, Tone, Type, Value, activated, ink_text};
 use morf_kit_controls::{Variant, button, close_btn, toggle};
 
-use crate::{consume_escape, escape_consumed, escape_pressed, part, parts, rows, shell_row};
+use morf_kit::behavior::{consume_escape, escape_consumed};
+
+use crate::{escape_pressed, part, parts, rows, shell_row};
 
 /// Structural layout for [`settings_panel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -143,180 +143,48 @@ pub(crate) fn clamp_travel(travel: f32, base: f64, extent: f32) -> f32 {
     travel.clamp(-b * extent, (1.0 - b) * extent)
 }
 
-/// Pure drag/edit gesture state (`Idle` or `Dragging`).
+/// How far a hand has moved a value from where it took hold. It never rounds, so a value held on
+/// a snap point still leaves it, however slow the drag.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub enum Grip {
-    #[default]
-    Idle,
-    Dragging {
-        anchor: f64,
-        travel: f32,
-        last: f64,
-    },
+pub(crate) struct Grip {
+    anchor: f64,
+    travel: f32,
 }
 
 impl Grip {
-    #[inline]
-    #[must_use]
-    pub const fn is_dragging(self) -> bool {
-        matches!(self, Self::Dragging { .. })
-    }
-
-    /// Value to display: live drag value while held, otherwise `fallback`.
-    #[inline]
-    #[must_use]
-    pub const fn shown(self, fallback: f64) -> f64 {
-        match self {
-            Self::Dragging { last, .. } => last,
-            Self::Idle => fallback,
+    pub(crate) fn new(at: f64) -> Self {
+        Self {
+            anchor: snap(at, 0),
+            travel: 0.0,
         }
     }
-}
 
-/// Input event fed to [`step_grip`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GripEvent {
-    Begin {
-        current: f64,
-        jump: Option<f64>,
-        steps: usize,
-    },
-    Drag {
+    /// Moves by `delta_px` out of `extent` and returns the unrounded value, or `None` when
+    /// nothing moved. `clamp` drops travel past the ends, so turning back acts at once.
+    pub(crate) fn drag(
+        &mut self,
         delta_px: f32,
         extent: f32,
         fine: bool,
         clamp: bool,
-        steps: usize,
-    },
-    End,
-    Orphan,
-    Key {
-        target: f64,
-        steps: usize,
-    },
-    DoubleClick {
-        default: f64,
-    },
-    Reset {
-        default: f64,
-    },
-}
-
-/// Host gesture effect emitted by [`step_grip`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GripEffect {
-    None,
-    Begin { set: Option<f64> },
-    Restart { set: Option<f64> },
-    Set(f64),
-    End,
-    Commit(f64),
-    EndThenCommit(f64),
-}
-
-/// Pure gesture state reducer unifying `drive`, `drive_travel`, `dial`, `knob`, and `slider`.
-/// Guarantees balanced `begin`/`end` host pairing on every possible event sequence.
-#[must_use]
-pub fn step_grip(grip: Grip, event: GripEvent) -> (Grip, GripEffect) {
-    match event {
-        GripEvent::Begin {
-            current,
-            jump,
-            steps,
-        } => {
-            let cur = snap(current, 0);
-            let start = jump.map_or(cur, |n| snap(n, steps));
-            let set = ((start - cur).abs() > f64::EPSILON).then_some(start);
-            let next = Grip::Dragging {
-                anchor: start,
-                travel: 0.0,
-                last: start,
-            };
-            let eff = if grip.is_dragging() {
-                GripEffect::Restart { set }
-            } else {
-                GripEffect::Begin { set }
-            };
-            (next, eff)
+    ) -> Option<f64> {
+        if !delta_px.is_finite() || delta_px == 0.0 || !extent.is_finite() || extent <= 0.0 {
+            return None;
         }
-        GripEvent::Drag {
-            delta_px,
-            extent,
-            fine,
-            clamp,
-            steps,
-        } => {
-            let Grip::Dragging {
-                anchor,
-                mut travel,
-                mut last,
-            } = grip
-            else {
-                return (grip, GripEffect::None);
-            };
-            if !delta_px.is_finite() || delta_px == 0.0 || !extent.is_finite() || extent <= 0.0 {
-                return (grip, GripEffect::None);
-            }
-            let next_travel = travel + delta_px * if fine { FINE_DRAG_SCALE } else { 1.0 };
-            if !next_travel.is_finite() {
-                return (grip, GripEffect::None);
-            }
-            travel = if clamp {
-                clamp_travel(next_travel, anchor, extent)
-            } else {
-                next_travel
-            };
-            let next = snap(anchor + f64::from(travel / extent), steps);
-            if (next - last).abs() > f64::EPSILON {
-                last = next;
-                (
-                    Grip::Dragging {
-                        anchor,
-                        travel,
-                        last,
-                    },
-                    GripEffect::Set(next),
-                )
-            } else {
-                (
-                    Grip::Dragging {
-                        anchor,
-                        travel,
-                        last,
-                    },
-                    GripEffect::None,
-                )
-            }
+        let travel = self.travel + delta_px * if fine { FINE_DRAG_SCALE } else { 1.0 };
+        if !travel.is_finite() {
+            return None;
         }
-        GripEvent::End | GripEvent::Orphan => {
-            if grip.is_dragging() {
-                (Grip::Idle, GripEffect::End)
-            } else {
-                (Grip::Idle, GripEffect::None)
-            }
-        }
-        GripEvent::Key { target, steps } => {
-            let v = snap(target, steps);
-            let eff = if grip.is_dragging() {
-                GripEffect::EndThenCommit(v)
-            } else {
-                GripEffect::Commit(v)
-            };
-            (Grip::Idle, eff)
-        }
-        GripEvent::DoubleClick { default } | GripEvent::Reset { default } => {
-            let v = snap(default, 0);
-            let eff = if grip.is_dragging() {
-                GripEffect::EndThenCommit(v)
-            } else {
-                GripEffect::Commit(v)
-            };
-            (Grip::Idle, eff)
-        }
+        self.travel = if clamp {
+            clamp_travel(travel, self.anchor, extent)
+        } else {
+            travel
+        };
+        Some(snap(self.anchor + f64::from(self.travel / extent), 0))
     }
 }
 
-/// Compact bounded unique-ID map/set shared by `hover`, `press`, and `ActiveGrips`.
+/// Compact bounded unique-ID map/set shared by `hover` and `press`.
 /// Zero heap allocation when idle, strict capacity cap `CAP`, and zero duplicate keys.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimSet<K: Copy + Eq, V: Copy, const CAP: usize = 64> {

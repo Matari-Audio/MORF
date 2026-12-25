@@ -7,8 +7,8 @@ use morf::prelude::{A11y, Align, El, Len, block, col, row, spacer, stack};
 use morf::{Edit, Ui};
 use morf_kit::{Face, Tokens, Tone, Type, ink_text, rule};
 
+use crate::escape_pressed;
 use crate::layer::{LayerEvent, LayerHost, LayerId, LayerKind, SHELL_MODAL_ANCHOR};
-use crate::{escape_consumed, escape_pressed};
 
 /// Hit-test ID of the full-viewport dimmed backdrop scrim rendered behind active modals.
 pub const OVERLAY_SCRIM_ID: &str = "shell.overlay.scrim";
@@ -167,7 +167,7 @@ pub fn shell_overlay_frame(
     let scrim_active = ui.active(OVERLAY_SCRIM_ID);
     let scrim_clicked = ui.clicked(OVERLAY_SCRIM_ID);
     let esc_pressed = escape_pressed(ui);
-    let esc_consumed = escape_consumed(ui);
+    let esc_consumed = morf_kit::behavior::escape_consumed(ui);
 
     let dismissed = with_layer_host(ui, |host, ui| {
         let mut opener_focus = None;

@@ -12,6 +12,7 @@ mod bind;
 mod card;
 pub mod container;
 pub mod dial;
+mod drop_marks;
 pub mod paint;
 pub mod plane;
 mod plane_core;
@@ -30,6 +31,7 @@ pub use axis::AxisScale;
 pub use bind::{Bind, Bound};
 pub use card::{CardBuilder, CardResponse, Inverted, card, power_button};
 pub use dial::{Dial, DialStyle, dial};
+pub use drop_marks::{drop_zone, insertion_bar};
 pub use plane::{
     AccentFill, Edge, Elevation, Emphasis, Rhythm, Ring, Role, Separation, Skin, State, Style,
     Surface, Treatment, active_layers, apply as apply_surface, apply_ring, concentric,
@@ -48,8 +50,8 @@ pub use tokens::{
     Sizes, Space, Strokes, SurfaceStyle, Tokens, Tone, Type, TypeScale, delta_e,
 };
 pub use value::{
-    Axis, Grip, GripEffect, GripEvent, ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values,
-    activated, apply_grip_effect, commit, cycle, drive, drive_travel, flip, snap, step_grip,
+    Axis, ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values, activated, commit, cycle,
+    drive, flip, snap,
 };
 pub use value_core::AnimSet;
 

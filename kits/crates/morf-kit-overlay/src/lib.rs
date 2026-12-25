@@ -7,7 +7,10 @@ mod action_menu;
 mod dock;
 pub mod file_actions;
 
-pub use action_menu::{MenuItem, action_menu, item, separator, submenu};
+pub use action_menu::{
+    MenuItem, MenuPlace, action_menu, action_menu_at, content, heading, item, row_id, separator,
+    submenu,
+};
 pub use dock::{Dock, DockPanel, Edge, Splitter, dock, splitter};
 pub use file_actions::{FilePathAction, FilePathMenuActions, file_path_menu};
 

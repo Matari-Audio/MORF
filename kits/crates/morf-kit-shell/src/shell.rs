@@ -8,10 +8,10 @@ use morf_kit_controls::{Variant, button};
 
 use crate::about::{AboutModal, AboutState};
 use crate::diagnostics::{DiagnosticsAction, DiagnosticsModal, DiagnosticsState};
+#[cfg(feature = "moose")]
+use crate::escape_pressed;
 use crate::settings::{SettingsSpec, SettingsState, settings_panel};
 use crate::shell_overlay::{PluginShellOverlay, ShellModal};
-#[cfg(feature = "moose")]
-use crate::{escape_consumed, escape_pressed};
 #[cfg(feature = "moose")]
 use morf::prelude::stack;
 
@@ -182,7 +182,7 @@ impl Shell {
         self.follow_links(ui);
         let page = page(ui, self.active());
         let (el, floating, open) = self.card(ui, t, page);
-        if !open || (escape_pressed(ui) && !escape_consumed(ui)) {
+        if !open || (escape_pressed(ui) && !morf_kit::behavior::escape_consumed(ui)) {
             self.close();
         }
         let size = ui.viewport().layout_size();

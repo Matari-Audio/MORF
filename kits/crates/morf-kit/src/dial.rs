@@ -1,8 +1,9 @@
 //! Material 3 Expressive rotary dials: rotating harmonic scalloped cap (`cookie-9`),
 //! tapered wavy 270° progress arc, radial indicator, and crisp tabular numeral readout.
 
+use crate::behavior::{Cx, DragValue};
 use crate::paint::{disc, on_sweep, scalloped, solid, stroke, sweep, wavy_sweep};
-use crate::{Face, Tokens, Tone, Type, Value, drive_travel, label};
+use crate::{Face, Tokens, Tone, Type, Value, label};
 use morf::geometry::Point;
 use morf::prelude::{A11y, El, IntoEl, Len, col, stack};
 use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
@@ -88,7 +89,7 @@ pub struct Dial<'t> {
 /// Builds a [`Dial`] bound to `v`.
 pub fn dial<'t, V: Value + 't>(ui: &mut morf::Ui, t: &'t Tokens, v: &'t mut V) -> Dial<'t> {
     let id = v.hit_id();
-    let norm = drive_travel(ui, v, 160.0, true);
+    let norm = Cx::new(ui).drag(v, &DragValue::knob().no_wheel());
     Dial {
         t,
         id,

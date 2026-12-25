@@ -10,7 +10,9 @@ use morf::prelude::{A11y, Align, El, GridTrack, Len, col, grid, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, container, ink_text};
 use morf_kit_controls::{Variant, button, close_btn};
 
-use crate::{CopyFlash, escape_consumed, escape_pressed, vrule};
+use morf_kit::behavior::escape_consumed;
+
+use crate::{CopyFlash, escape_pressed, vrule};
 
 /// Build metadata displayed in the About modal and formatted for clipboard copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

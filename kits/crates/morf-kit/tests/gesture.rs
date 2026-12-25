@@ -1,4 +1,4 @@
-//! Integration tests for unified gesture driver (`drive`, `drive_travel`, `activated`) and `dial`:
+//! Integration tests for unified gesture driver (`drive`, `DragValue`, `activated`) and `dial`:
 //! `Alt`-click reset with paired automation brackets, zero overshoot dead-zone, 160px dial throw,
 //! and `focus_visible`-gated keyboard activation.
 
@@ -6,8 +6,9 @@ use morf::prelude::{
     Button, Buttons, El, Input, Key, KeyPress, Mods, PointerInput, Ui, Vec2, block, col,
 };
 use morf::raw::Focus as _;
+use morf_kit::behavior::{Cx, DragValue};
 use morf_kit::testing::{Bench, Call, Recorder, centre};
-use morf_kit::{Axis, Tokens, activated, dial, drive, drive_travel};
+use morf_kit::{Axis, Tokens, activated, dial, drive};
 
 fn pointer_with_mods(
     b: &mut Bench,
@@ -45,7 +46,7 @@ fn alt_click(b: &mut Bench, at: Vec2, build: &mut dyn FnMut(&mut Ui) -> El) {
 }
 
 #[test]
-fn alt_click_resets_drive_drive_travel_and_dial_with_paired_brackets() {
+fn alt_click_resets_drive_knob_drag_and_dial_with_paired_brackets() {
     // 1) Relative vertical `drive(..., jump = false)`
     {
         let mut v = Recorder::new("rel", 0.85);
@@ -83,13 +84,13 @@ fn alt_click_resets_drive_drive_travel_and_dial_with_paired_brackets() {
         assert_eq!(v.calls, vec![Call::Begin, Call::Set(0.50), Call::End]);
     }
 
-    // 3) `drive_travel` (also when already at default: still emits Begin/Set/End)
+    // 3) `DragValue::knob` (also when already at default: still emits Begin/Set/End)
     {
         let mut v = Recorder::new("rot", 0.50);
         v.default = 0.50;
         let mut b = Bench::new((200.0, 200.0));
         let mut build = |ui: &mut Ui| {
-            let _ = drive_travel(ui, &mut v, 160.0, true);
+            let _ = Cx::new(ui).drag(&mut v, &DragValue::knob());
             col([block(40.0, 40.0).id("rot").focusable()]).pad(20.0)
         };
         b.frame(Default::default(), &mut build);
@@ -99,7 +100,7 @@ fn alt_click_resets_drive_drive_travel_and_dial_with_paired_brackets() {
         assert_eq!(v.calls, vec![Call::Begin, Call::Set(0.50), Call::End]);
     }
 
-    // 4) `dial` inherits Alt-click reset via `drive_travel`
+    // 4) `dial` inherits Alt-click reset via `DragValue::knob`
     {
         let t = Tokens::default();
         let mut v = Recorder::new("d", 0.95);
@@ -116,13 +117,13 @@ fn alt_click_resets_drive_drive_travel_and_dial_with_paired_brackets() {
 }
 
 #[test]
-fn drive_travel_and_relative_drive_have_zero_overshoot_dead_zone() {
-    // 1) `drive_travel` overshoot above 1.0 then immediate reversal
+fn knob_drag_and_relative_drive_have_zero_overshoot_dead_zone() {
+    // 1) `DragValue::knob` overshoot above 1.0 then immediate reversal
     {
         let mut v = Recorder::new("k", 0.8);
         let mut b = Bench::new((200.0, 400.0));
         let mut build = |ui: &mut Ui| {
-            let _ = drive_travel(ui, &mut v, 160.0, true);
+            let _ = Cx::new(ui).drag(&mut v, &DragValue::knob());
             col([block(40.0, 40.0).id("k").focusable()]).pad(20.0)
         };
         b.frame(Default::default(), &mut build);
@@ -143,12 +144,12 @@ fn drive_travel_and_relative_drive_have_zero_overshoot_dead_zone() {
         assert!(v.bracketed());
     }
 
-    // 2) `drive_travel` undershoot below 0.0 then immediate reversal
+    // 2) `DragValue::knob` undershoot below 0.0 then immediate reversal
     {
         let mut v = Recorder::new("k2", 0.2);
         let mut b = Bench::new((200.0, 400.0));
         let mut build = |ui: &mut Ui| {
-            let _ = drive_travel(ui, &mut v, 160.0, true);
+            let _ = Cx::new(ui).drag(&mut v, &DragValue::knob());
             col([block(40.0, 40.0).id("k2").focusable()]).pad(20.0)
         };
         b.frame(Default::default(), &mut build);
@@ -316,13 +317,13 @@ fn alt_press_drag_release_stays_at_default_with_single_atomic_bracket() {
         ..Mods::default()
     };
 
-    // 1) `drive_travel` Alt+press -> drag -> release stays at default with exact [Begin, Set, End]
+    // 1) `DragValue::knob` Alt+press -> drag -> release stays at default with exact [Begin, Set, End]
     {
         let mut v = Recorder::new("rot", 0.90);
         v.default = 0.25;
         let mut b = Bench::new((200.0, 200.0));
         let mut build = |ui: &mut Ui| {
-            let _ = drive_travel(ui, &mut v, 160.0, true);
+            let _ = Cx::new(ui).drag(&mut v, &DragValue::knob());
             col([block(40.0, 40.0).id("rot").focusable()]).pad(40.0)
         };
         b.frame(Default::default(), &mut build);

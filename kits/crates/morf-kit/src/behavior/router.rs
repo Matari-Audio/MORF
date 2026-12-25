@@ -23,6 +23,7 @@ pub(super) struct Router {
     tracked: Vec<Key>,
     buttons: Buttons,
     frame: Turn,
+    escape_used: Option<MemoToken>,
 }
 
 /// What the router settled for one frame.
@@ -92,4 +93,17 @@ pub(super) fn has_slot_state(ui: &mut Ui, key: Key) -> bool {
 
 pub(super) fn mark_slot_state(ui: &mut Ui, key: Key, active: bool) {
     mark(&mut router(ui).tracked, key, active);
+}
+
+/// Tells the surfaces under a popup that this frame's Escape closed it, so that they stay open.
+/// [`super::Cx::dismiss`] does this itself.
+pub fn consume_escape(ui: &mut Ui) {
+    let token = ui.memo_token();
+    router(ui).escape_used = Some(token);
+}
+
+/// Whether a popup has used this frame's Escape.
+pub fn escape_consumed(ui: &mut Ui) -> bool {
+    let token = ui.memo_token();
+    router(ui).escape_used == Some(token)
 }

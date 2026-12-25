@@ -11,9 +11,9 @@ use morf::prelude::{A11y, Align, El, col, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, dot, ink_text, rule};
 use morf_kit_controls::{Variant, button, close_btn};
 
-use crate::{
-    CopyFlash, diagnostics_opt_out_row, escape_consumed, escape_pressed, modal_card, part,
-};
+use morf_kit::behavior::escape_consumed;
+
+use crate::{CopyFlash, diagnostics_opt_out_row, escape_pressed, modal_card, part};
 
 /// Destination for submitting a diagnostics report or bug issue.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

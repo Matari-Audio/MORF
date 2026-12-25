@@ -110,7 +110,6 @@ use std::time::{Duration, Instant};
 
 use morf::Ui;
 use morf::prelude::{Align, El, Key, Len, block, col, row};
-use morf::raw::MemoToken;
 use morf_kit::{Face, Tokens, Tone, Type, container, ink_text};
 
 /// Shared 1.5-second clipboard confirmation latch stored directly on surface state.
@@ -166,27 +165,8 @@ impl CopyFlash {
     }
 }
 
-const ESCAPE_GUARD_ID: &str = "morf_kit_shell.__escape_guard";
-
-#[derive(Debug, Default)]
-struct EscapeGuard {
-    consumed_at: Option<MemoToken>,
-}
-
 pub(crate) fn escape_pressed(ui: &Ui) -> bool {
     ui.keys().iter().any(|k| k.key == Key::Escape)
-}
-
-/// Tells the open surface that this frame's Escape closed a popup of the plugin's own, so that the
-/// surface stays open.
-pub fn consume_escape(ui: &mut Ui) {
-    let tok = ui.memo_token();
-    ui.local::<EscapeGuard>(ESCAPE_GUARD_ID).consumed_at = Some(tok);
-}
-
-pub(crate) fn escape_consumed(ui: &mut Ui) -> bool {
-    let tok = ui.memo_token();
-    ui.local::<EscapeGuard>(ESCAPE_GUARD_ID).consumed_at == Some(tok)
 }
 
 pub(crate) fn vrule(t: &Tokens) -> El {

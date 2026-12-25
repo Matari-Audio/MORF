@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use morf::Ui;
 use morf::geometry::Point;
-use morf::prelude::{Color, Font, Rect, Vec2, col, row};
+use morf::prelude::{Button, Buttons, Color, Font, Mods, PointerInput, Rect, Vec2, col, row};
 use morf::raw::{Draw, PaintCmd};
 use morf::{DrawText, DrawTextAlign};
 use morf_kit::Tokens;
@@ -670,4 +670,48 @@ fn keyframe_filmstrip_warped_matches_plot_view_warp_and_unwarp() {
         other => panic!("expected Move for warped card 0, got {other:?}"),
     }
     b.release(end, &mut build);
+}
+
+#[test]
+fn signal_plot_captures_middle_drag_without_firing_click() {
+    let mut b = Bench::new((240.0, 140.0));
+    let mut build = |_: &mut Ui| row([signal_plot("plot", test_plot_style(), Plot::default())]);
+    b.frame(Default::default(), &mut build);
+    let r = b.rect("plot");
+    let start = Vec2::new(r.x + r.w * 0.6, r.y + r.h * 0.5);
+    let end = Vec2::new(start.x - 40.0, start.y);
+    let ptr = |pos, down, pressed, released| {
+        PointerInput {
+            pos: Some(pos),
+            down,
+            mods: Mods::default(),
+            pressed,
+            released,
+        }
+        .into()
+    };
+
+    b.frame(
+        ptr(start, Buttons::MIDDLE, Some(Button::Middle), None),
+        &mut build,
+    );
+    assert!(
+        b.ui.active_with("plot", Button::Middle),
+        "middle-press on signal_plot must capture Button::Middle on its interactive target"
+    );
+
+    b.frame(ptr(end, Buttons::MIDDLE, None, None), &mut build);
+    assert!(
+        b.ui.active_with("plot", Button::Middle),
+        "middle-drag must keep Button::Middle capture"
+    );
+
+    b.frame(
+        ptr(end, Buttons::default(), None, Some(Button::Middle)),
+        &mut build,
+    );
+    assert!(
+        !b.ui.active_with("plot", Button::Middle) && !b.ui.clicked_with("plot", Button::Middle),
+        "releasing after a middle-drag must release capture without firing a middle-click reset"
+    );
 }

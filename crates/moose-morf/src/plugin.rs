@@ -207,6 +207,14 @@ impl<P: Param> Params<P> {
             .unwrap_or_default()
     }
 
+    /// The normalized value typed `text` stands for, read as the param shows it.
+    #[must_use]
+    pub fn parse(&self, p: P, text: &str) -> Option<f64> {
+        let id = p.into();
+        let plain = self.store.parse_value(id, text)?;
+        self.info(p).map(|i| i.range.normalize(plain))
+    }
+
     /// Forwards queued gesture edits to the host, if one is attached.
     pub fn flush(&mut self) {
         let Sink::Host {

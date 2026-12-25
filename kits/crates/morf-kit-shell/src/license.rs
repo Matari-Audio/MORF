@@ -9,7 +9,9 @@ use morf_kit_controls::{Variant, button};
 use morf_kit_entry::{EntryOpts, EntryState, entry};
 
 use crate::shell_overlay::modal_card;
-use crate::{consume_escape, escape_pressed, part};
+use morf_kit::behavior::consume_escape;
+
+use crate::{escape_pressed, part};
 
 const KEY_ENTRY_ID: &str = "license.key";
 const DEVICES_SCROLL_ID: &str = "license.devices";

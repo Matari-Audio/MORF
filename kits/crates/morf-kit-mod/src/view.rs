@@ -1,372 +1,21 @@
-//! MORF 2 visual primitives for modulation routing: port badges, radial/pie depth rings, smooth
-//! cubic Bézier cable overlays, and borderless tonal route-inspector rows.
-
-use std::f32::consts::FRAC_PI_2;
+//! Modulation cables and the route inspector row.
 
 use morf::Ui;
 use morf::geometry::Point;
-use morf::prelude::{A11y, Align, Color, El, Len, col, row, spacer};
-use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
+use morf::prelude::{A11y, Align, Color, El, Len, row, spacer};
+use morf::raw::{CanvasKey, Draw, canvas_keyed};
 use morf_kit::paint::{disc, solid, stroke};
-use morf_kit::{Face, ModReach, Tokens, Tone, Type, activated, hover, ink_text, press};
+use morf_kit::{Face, Tokens, Tone, Type, activated, hover, ink_text, press};
 
-use crate::geometry::{cable_curve, pie_arc_angles, ring_arc_angles};
-use crate::model::{ModMode, ModPolarity, ModRoute, ModRouteId, RouteInspectorRow};
-use crate::state::PortHighlight;
+use crate::geometry::cable_curve;
+use crate::model::{ModMode, ModPolarity, ModRouteId, RouteInspectorRow};
 
 /// Resolves a route's tokenized accent colour from an optional palette series slot.
-#[must_use]
-pub fn route_accent(t: &Tokens, accent_slot: Option<u8>) -> Color {
+fn route_accent(t: &Tokens, accent_slot: Option<u8>) -> Color {
     match accent_slot {
         Some(slot) => t.color.series(slot),
         None => t.tone(Tone::Accent),
     }
-}
-
-/// Converts a [`ModRoute`] into a tokenized [`ModReach`] overlay for a knob control.
-#[must_use]
-pub fn mod_reach_for_route(
-    t: &Tokens,
-    route: &ModRoute,
-    accent_slot: Option<u8>,
-    base_norm: f32,
-    live_value: Option<f32>,
-    audition_offset: f32,
-    any_solo: bool,
-) -> ModReach {
-    route
-        .to_mod_reach(base_norm, live_value, audition_offset, any_solo)
-        .with_color(route_accent(t, accent_slot))
-}
-
-/// Whether a port badge represents a modulation source or target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PortKind {
-    Source,
-    Target,
-}
-
-/// Visual specification for [`mod_port_badge`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PortBadgeSpec {
-    pub kind: PortKind,
-    pub highlight: PortHighlight,
-    pub accent_slot: Option<u8>,
-    pub connected_count: usize,
-}
-
-impl PortBadgeSpec {
-    /// Creates a neutral port badge specification.
-    #[must_use]
-    pub const fn new(kind: PortKind, accent_slot: Option<u8>) -> Self {
-        Self {
-            kind,
-            highlight: PortHighlight::Neutral,
-            accent_slot,
-            connected_count: 0,
-        }
-    }
-}
-
-/// Renders a borderless tonal modulation port badge with live compatibility highlighting.
-#[must_use]
-pub fn mod_port_badge(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: &str,
-    label: &str,
-    spec: PortBadgeSpec,
-) -> (El, bool) {
-    let clicked = activated(ui, id);
-    let h = hover(ui, t, id);
-    let p = press(ui, t, id);
-    let focus = ui.focus_visible(id);
-    let accent = route_accent(t, spec.accent_slot);
-    let ink = t.tone(Tone::Ink);
-    let dim = t.tone(Tone::Dim);
-    let danger = t.tone(Tone::Danger);
-    let base_fill = match spec.highlight {
-        PortHighlight::SourceActive | PortHighlight::CompatibleSnapped => {
-            t.tone(Tone::Raised).mix(accent, 0.22)
-        }
-        PortHighlight::Compatible => t.tone(Tone::Surface).mix(accent, 0.12),
-        PortHighlight::Incompatible => t.tone(Tone::Surface).mix(danger, 0.08),
-        PortHighlight::Neutral => t.tone(Tone::Surface),
-    };
-    let fill = base_fill
-        .mix(t.tone(Tone::Raised), h * 0.45)
-        .mix(t.tone(Tone::Well), p * 0.2);
-    let text_color = match spec.highlight {
-        PortHighlight::Incompatible => dim,
-        PortHighlight::SourceActive | PortHighlight::CompatibleSnapped => ink,
-        _ => dim.mix(ink, (0.45 + 0.55 * h).clamp(0.0, 1.0)),
-    };
-    let socket_color = match spec.highlight {
-        PortHighlight::Incompatible => danger.with_alpha(0.45),
-        PortHighlight::SourceActive | PortHighlight::CompatibleSnapped => accent,
-        PortHighlight::Compatible => accent.with_alpha(0.72),
-        PortHighlight::Neutral if spec.connected_count > 0 => accent,
-        PortHighlight::Neutral => dim.with_alpha(0.55 + 0.35 * h),
-    };
-    let socket_side = t.size.dot * 1.9;
-    let ring_active = matches!(
-        spec.highlight,
-        PortHighlight::SourceActive | PortHighlight::CompatibleSnapped
-    );
-    let key = CanvasKey::new(0x6d70_7274)
-        .color(socket_color)
-        .color(accent)
-        .bool(ring_active)
-        .bool(spec.connected_count > 0)
-        .f32(h)
-        .finish();
-    let socket = canvas_keyed(key, move |r| {
-        if r.w <= 0.0 || r.h <= 0.0 {
-            return vec![];
-        }
-        let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
-        let rad = r.w.min(r.h) * 0.5;
-        let mut out = Vec::with_capacity(3);
-        if ring_active {
-            out.push(Draw::fill(disc(c, rad), solid(accent.with_alpha(0.22))));
-            out.push(Draw::stroke(
-                disc(c, (rad - 1.0).max(1.0)),
-                solid(accent),
-                stroke(1.5, true),
-            ));
-        } else {
-            out.push(Draw::stroke(
-                disc(c, (rad - 1.0).max(1.0)),
-                solid(socket_color.with_alpha(0.65)),
-                stroke(1.25, true),
-            ));
-        }
-        let dot_r = if spec.connected_count > 0 || ring_active {
-            rad * 0.42
-        } else {
-            rad * 0.28
-        };
-        out.push(Draw::fill(disc(c, dot_r), solid(socket_color)));
-        out
-    })
-    .size(socket_side, socket_side)
-    .fixed();
-
-    let text_el = ink_text(t, label, Type::Label, Face::Body, text_color).lines(1);
-    let mut children = Vec::with_capacity(2);
-    match spec.kind {
-        PortKind::Source => {
-            children.push(text_el);
-            children.push(socket);
-        }
-        PortKind::Target => {
-            children.push(socket);
-            children.push(text_el);
-        }
-    }
-    let role = match spec.kind {
-        PortKind::Source => "modulation source",
-        PortKind::Target => "modulation target",
-    };
-    let mut el = row(children)
-        .align(Align::Center)
-        .gap(t.space.xs)
-        .pad((t.space.s, t.space.xxs))
-        .radius(t.radius.pill)
-        .fill(fill)
-        .control(A11y::new(format!("{label} {role}"), "button"))
-        .id(id);
-    el = morf_kit::focus_line(t, el, focus);
-    (el, clicked)
-}
-
-/// Visual style for [`mod_depth_ring`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DepthRingSpec {
-    /// Base normalized parameter position (`0.0..=1.0`).
-    pub base_norm: f32,
-    /// Modulation depth (`0.0..=1.0` unipolar, `-1.0..=1.0` bipolar).
-    pub depth: f32,
-    pub polarity: ModPolarity,
-    /// Optional live instantaneous modulation value (`0.0..=1.0`).
-    pub live_value: Option<f32>,
-    pub bypassed: bool,
-    pub auditioning: bool,
-    pub accent_slot: Option<u8>,
-    /// Diameter of the ring in logical pixels.
-    pub diameter: f32,
-    /// If `true`, draws a 270° knob-aligned sweep; otherwise a compact 360° badge ring.
-    pub knob_aligned: bool,
-}
-
-impl DepthRingSpec {
-    /// Creates a standard knob-aligned depth ring using `t.size.knob`.
-    #[must_use]
-    pub fn knob(t: &Tokens, base_norm: f32, depth: f32, polarity: ModPolarity) -> Self {
-        Self {
-            base_norm,
-            depth,
-            polarity,
-            live_value: None,
-            bypassed: false,
-            auditioning: false,
-            accent_slot: None,
-            diameter: t.size.knob,
-            knob_aligned: true,
-        }
-    }
-
-    /// Creates a compact 360° badge ring sized to `diameter`.
-    #[must_use]
-    pub const fn badge(diameter: f32, depth: f32, polarity: ModPolarity) -> Self {
-        Self {
-            base_norm: 0.0,
-            depth,
-            polarity,
-            live_value: None,
-            bypassed: false,
-            auditioning: false,
-            accent_slot: None,
-            diameter,
-            knob_aligned: false,
-        }
-    }
-}
-
-/// Renders a radial/pie modulation depth indicator ring around a knob or target port.
-#[must_use]
-pub fn mod_depth_ring(ui: &Ui, t: &Tokens, id: &str, spec: DepthRingSpec) -> El {
-    let accent = route_accent(t, spec.accent_slot);
-    let track = t.tone(Tone::Hairline).with_alpha(0.55);
-    let well = t.tone(Tone::Well);
-    let focus = ui.focus_visible(id);
-    let focus_c = focus.then(|| t.tone(t.chrome.focus_ring));
-    let fw = t.chrome.focus_width;
-    let dia = if spec.diameter.is_finite() {
-        spec.diameter.max(8.0)
-    } else {
-        t.size.knob
-    };
-    let key = CanvasKey::new(0x6d64_7267)
-        .f32(spec.base_norm)
-        .f32(spec.depth)
-        .bool(spec.polarity == ModPolarity::Bipolar)
-        .opt_f32(spec.live_value)
-        .bool(spec.bypassed)
-        .bool(spec.auditioning)
-        .bool(spec.knob_aligned)
-        .f32(dia)
-        .color(accent)
-        .color(track)
-        .color(well)
-        .opt_color(focus_c)
-        .f32(fw)
-        .finish();
-    canvas_keyed(key, move |r| {
-        if r.w <= 0.0 || r.h <= 0.0 {
-            return vec![];
-        }
-        let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
-        let outer = r.w.min(r.h) * 0.5;
-        let stroke_w = (outer * 0.16).clamp(1.75, 3.25);
-        let ring_r = (outer - stroke_w * 0.5 - 1.0).max(2.0);
-        let mut out = Vec::with_capacity(6);
-
-        // Background track ring.
-        let track_path = if spec.knob_aligned {
-            let mut p = Path::new();
-            p.arc(
-                c,
-                ring_r,
-                0.75 * std::f32::consts::PI,
-                1.5 * std::f32::consts::PI,
-            );
-            p
-        } else {
-            disc(c, ring_r)
-        };
-        out.push(Draw::stroke(
-            track_path,
-            solid(track),
-            stroke(stroke_w, true),
-        ));
-
-        let arc_opt = if spec.knob_aligned {
-            pie_arc_angles(spec.base_norm, spec.depth, spec.polarity)
-        } else {
-            ring_arc_angles(spec.depth, spec.polarity)
-        };
-        if let Some((start, sweep)) = arc_opt {
-            let mut p = Path::new();
-            p.arc(c, ring_r, start, sweep);
-            let alpha = if spec.bypassed {
-                0.35
-            } else if spec.auditioning {
-                1.0
-            } else {
-                0.85
-            };
-            let mut style = stroke(
-                if spec.auditioning {
-                    stroke_w * 1.2
-                } else {
-                    stroke_w
-                },
-                true,
-            );
-            if spec.bypassed {
-                style.dash = vec![stroke_w * 1.5, stroke_w * 1.5];
-            }
-            out.push(Draw::stroke(p, solid(accent.with_alpha(alpha)), style));
-        }
-
-        if let Some(live) = spec.live_value
-            && live.is_finite()
-        {
-            let live_norm = live.clamp(0.0, 1.0);
-            let angle = if spec.knob_aligned {
-                0.75 * std::f32::consts::PI + 1.5 * std::f32::consts::PI * live_norm
-            } else {
-                -FRAC_PI_2 + std::f32::consts::TAU * live_norm
-            };
-            let dot_pt = Point::new(c.x + ring_r * angle.cos(), c.y + ring_r * angle.sin());
-            out.push(Draw::fill(disc(dot_pt, stroke_w * 0.85), solid(well)));
-            out.push(Draw::fill(disc(dot_pt, stroke_w * 0.58), solid(accent)));
-        }
-
-        if spec.polarity == ModPolarity::Bipolar {
-            // Neutral 12 o'clock origin tick on both 270° knob sweeps and 360° badge rings.
-            let tick_angle = -FRAC_PI_2;
-            let inner = (ring_r - stroke_w * 0.9).max(0.0);
-            let outer_pt = ring_r + stroke_w * 0.7;
-            let mut tick = Path::new();
-            tick.move_to(Point::new(
-                c.x + inner * tick_angle.cos(),
-                c.y + inner * tick_angle.sin(),
-            ));
-            tick.line_to(Point::new(
-                c.x + outer_pt * tick_angle.cos(),
-                c.y + outer_pt * tick_angle.sin(),
-            ));
-            out.push(Draw::stroke(
-                tick,
-                solid(well),
-                stroke(stroke_w * 0.9, false),
-            ));
-        }
-
-        if let Some(fc) = focus_c {
-            out.push(Draw::stroke(
-                disc(c, (outer - fw * 0.5).max(0.0)),
-                solid(fc),
-                stroke(fw, false),
-            ));
-        }
-        out
-    })
-    .size(dia, dia)
-    .fixed()
-    .id(id)
 }
 
 /// Visual specification for one rendered modulation cable.
@@ -513,7 +162,7 @@ pub fn cable_overlay(t: &Tokens, cables: &[CableVisual], preview: Option<CablePr
     .pass_through()
 }
 
-/// User actions emitted by [`mod_inspector_row`] and [`mod_inspector`].
+/// User actions emitted by [`mod_inspector_row`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ModInspectorAction {
@@ -616,10 +265,7 @@ pub fn mod_inspector_row(
     .size(dot_side, dot_side)
     .fixed();
 
-    let title = spec
-        .caption
-        .clone()
-        .unwrap_or_else(|| format!("{} → {}", spec.source_label, spec.target_label));
+    let title = format!("{} → {}", spec.source_label, spec.target_label);
     let label_el = ink_text(t, title, Type::Label, Face::Body, ink).lines(1);
     let depth_el = ink_text(
         t,
@@ -733,22 +379,4 @@ pub fn mod_inspector_row(
     .id(&row_id);
     el = morf_kit::focus_line(t, el, ui.focus_visible(&row_id));
     (el, actions)
-}
-
-/// Renders a vertical stack of borderless tonal route-inspector rows.
-#[must_use]
-pub fn mod_inspector(
-    ui: &mut Ui,
-    t: &Tokens,
-    rows: &[RouteInspectorRow],
-) -> (El, Vec<ModInspectorAction>) {
-    let mut actions = Vec::new();
-    let mut children = Vec::with_capacity(rows.len());
-    for item in rows {
-        let (el, row_actions) = mod_inspector_row(ui, t, item);
-        children.push(el);
-        actions.extend(row_actions);
-    }
-    let container = col(children).gap(t.space.xxs);
-    (container, actions)
 }

@@ -5,7 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::tools::{BrushShape, GridSpec};
+use crate::tools::BrushShape;
 
 /// Steepness constant for exponential segment shaping (`[-1.0, 1.0]` tension).
 const SHAPE_STEEP: f64 = 24.0;
@@ -68,119 +68,6 @@ pub enum SegmentMode {
     Triangle(u8),
     /// Embedded shaped brush cell evaluated across the segment span.
     Brush(BrushShape),
-}
-
-impl SegmentMode {
-    /// All supported segment modes in canonical display order (using default step counts).
-    pub const ALL: [Self; 11] = [
-        Self::Linear,
-        Self::Smooth,
-        Self::Spline,
-        Self::SCurve,
-        Self::Step,
-        Self::Hold,
-        Self::Stairs(DEFAULT_SEGMENT_STEPS),
-        Self::Pulse(DEFAULT_SEGMENT_STEPS),
-        Self::Sine(DEFAULT_SEGMENT_STEPS),
-        Self::Triangle(DEFAULT_SEGMENT_STEPS),
-        Self::Brush(BrushShape::HalfSine),
-    ];
-
-    /// Short human-readable label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Linear => "Linear",
-            Self::Smooth => "Smooth",
-            Self::Spline => "Spline",
-            Self::SCurve => "S-Curve",
-            Self::Step => "Step",
-            Self::Hold => "Hold",
-            Self::Stairs(_) => "Stairs",
-            Self::Pulse(_) => "Pulse",
-            Self::Sine(_) => "Sine",
-            Self::Triangle(_) => "Triangle",
-            Self::Brush(_) => "Brush",
-        }
-    }
-
-    /// Returns the step/cycle count for counted segment modes (`Stairs`, `Pulse`, `Sine`,
-    /// `Triangle`).
-    #[must_use]
-    pub const fn steps(self) -> Option<u8> {
-        match self {
-            Self::Stairs(n) => Some(clamp_steps(n, 2)),
-            Self::Pulse(n) | Self::Sine(n) | Self::Triangle(n) => {
-                Some(clamp_steps(n, MIN_SEGMENT_STEPS))
-            }
-            Self::Linear
-            | Self::Smooth
-            | Self::Spline
-            | Self::SCurve
-            | Self::Step
-            | Self::Hold
-            | Self::Brush(_) => None,
-        }
-    }
-
-    /// Returns a copy of this mode with its repeat count updated (clamped to legal bounds).
-    /// Non-counted modes are returned unchanged.
-    #[must_use]
-    pub const fn with_steps(self, steps: u8) -> Self {
-        match self {
-            Self::Stairs(_) => Self::Stairs(clamp_steps(steps, 2)),
-            Self::Pulse(_) => Self::Pulse(clamp_steps(steps, MIN_SEGMENT_STEPS)),
-            Self::Sine(_) => Self::Sine(clamp_steps(steps, MIN_SEGMENT_STEPS)),
-            Self::Triangle(_) => Self::Triangle(clamp_steps(steps, MIN_SEGMENT_STEPS)),
-            other => other,
-        }
-    }
-
-    /// Compact stable 16-bit encoding suitable for binary state persistence.
-    #[must_use]
-    pub const fn to_code(self) -> u16 {
-        let (tag, param): (u8, u8) = match self {
-            Self::Linear => (0, 0),
-            Self::Smooth => (1, 0),
-            Self::SCurve => (2, 0),
-            Self::Step => (3, 0),
-            Self::Hold => (4, 0),
-            Self::Stairs(n) => (5, clamp_steps(n, 2)),
-            Self::Pulse(n) => (6, clamp_steps(n, MIN_SEGMENT_STEPS)),
-            Self::Sine(n) => (7, clamp_steps(n, MIN_SEGMENT_STEPS)),
-            Self::Triangle(n) => (8, clamp_steps(n, MIN_SEGMENT_STEPS)),
-            Self::Brush(shape) => (9, shape.to_index()),
-            Self::Spline => (10, 0),
-        };
-        ((tag as u16) << 8) | (param as u16)
-    }
-
-    /// Decodes a compact 16-bit code produced by [`Self::to_code`].
-    #[must_use]
-    pub const fn from_code(code: u16) -> Self {
-        let tag = (code >> 8) as u8;
-        let param = (code & 0xFF) as u8;
-        match tag {
-            0 => Self::Linear,
-            1 => Self::Smooth,
-            2 => Self::SCurve,
-            3 => Self::Step,
-            4 => Self::Hold,
-            5 => Self::Stairs(clamp_steps(param, 2)),
-            6 => Self::Pulse(clamp_steps(param, MIN_SEGMENT_STEPS)),
-            7 => Self::Sine(clamp_steps(param, MIN_SEGMENT_STEPS)),
-            8 => Self::Triangle(clamp_steps(param, MIN_SEGMENT_STEPS)),
-            9 => Self::Brush(BrushShape::from_index(param)),
-            10 => Self::Spline,
-            _ => Self::Smooth,
-        }
-    }
-
-    /// Stable hash key for render caching.
-    #[must_use]
-    pub const fn cache_key(self) -> u64 {
-        self.to_code() as u64
-    }
 }
 
 const fn clamp_steps(n: u8, min_steps: u8) -> u8 {
@@ -263,9 +150,13 @@ impl FromStr for SegmentMode {
     }
 }
 
+/// What a plugin hangs on a knot. It stays with the knot through every edit.
+pub trait Tag: Copy + Default + PartialEq + fmt::Debug {}
+impl<T: Copy + Default + PartialEq + fmt::Debug> Tag for T {}
+
 /// One normalized control point on a [`CurveModel`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Knot {
+pub struct Knot<T = ()> {
     /// Normalized horizontal position in `0.0..=1.0`.
     pub x: f32,
     /// Vertical value inside [`CurveConstraints::y_range`].
@@ -276,6 +167,8 @@ pub struct Knot {
     pub skew: f32,
     /// Interpolation mode for the segment leaving this knot.
     pub mode: SegmentMode,
+    /// The plugin's own mark on this knot.
+    pub tag: T,
 }
 
 impl Knot {
@@ -288,6 +181,20 @@ impl Knot {
             tension: 0.0,
             skew: 0.0,
             mode,
+            tag: (),
+        }
+    }
+
+    /// The same knot with the plugin's mark on it.
+    #[must_use]
+    pub const fn tagged<T: Tag>(self, tag: T) -> Knot<T> {
+        Knot {
+            x: self.x,
+            y: self.y,
+            tension: self.tension,
+            skew: self.skew,
+            mode: self.mode,
+            tag,
         }
     }
 
@@ -303,12 +210,6 @@ impl Knot {
     pub const fn with_skew(mut self, skew: f32) -> Self {
         self.skew = clamp_f32(skew, -MAX_SKEW, MAX_SKEW);
         self
-    }
-}
-
-impl Default for Knot {
-    fn default() -> Self {
-        Self::new(0.0, 0.0, SegmentMode::Smooth)
     }
 }
 
@@ -444,25 +345,28 @@ impl CurveConstraints {
         let (lo, hi) = self.y_bounds();
         lo + (hi - lo) * norm.clamp(0.0, 1.0)
     }
-
-    /// Maps a Y value in `y_range` to normalized fraction `0.0..=1.0`.
-    #[must_use]
-    pub fn norm_y(self, y: f32) -> f32 {
-        let (lo, hi) = self.y_bounds();
-        ((y - lo) / (hi - lo)).clamp(0.0, 1.0)
-    }
 }
 
 /// Exponential shaping function mapping segment phase `u` (`0.0..=1.0`) under tension `b`
 /// (`-1.0..=1.0`). Evaluated in `f64` so `exp_m1` stays finite across the full range.
 #[must_use]
 pub fn shape(u: f32, b: f32) -> f32 {
-    let u = f64::from(u.clamp(0.0, 1.0));
+    segment_shape(b)(u)
+}
+
+/// [`shape`] for many phases of one segment: works its divisor out once.
+#[inline]
+pub fn segment_shape(b: f32) -> impl Fn(f32) -> f32 {
     let k = f64::from(b.clamp(-1.0, 1.0)) * SHAPE_STEEP;
-    if k.abs() < 1e-3 {
-        u as f32
-    } else {
-        ((k * u).exp_m1() / k.exp_m1()).clamp(0.0, 1.0) as f32
+    let straight = k.abs() < 1e-3;
+    let whole = if straight { 1.0 } else { k.exp_m1() };
+    move |u| {
+        let u = u.clamp(0.0, 1.0);
+        if straight {
+            u
+        } else {
+            ((k * f64::from(u)).exp_m1() / whole).clamp(0.0, 1.0) as f32
+        }
     }
 }
 
@@ -549,55 +453,6 @@ pub fn bend_to_tension(bend: f32) -> f32 {
     b.signum() * x
 }
 
-/// Built-in deterministic curve preset shapes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CurveShape {
-    Flat,
-    RampUp,
-    RampDown,
-    Triangle,
-    Sine,
-    SCurve,
-    ExpDecay,
-    LogAttack,
-    Pulse,
-    Steps4,
-}
-
-impl CurveShape {
-    /// All built-in curve presets in display order.
-    pub const ALL: [Self; 10] = [
-        Self::Flat,
-        Self::RampUp,
-        Self::RampDown,
-        Self::Triangle,
-        Self::Sine,
-        Self::SCurve,
-        Self::ExpDecay,
-        Self::LogAttack,
-        Self::Pulse,
-        Self::Steps4,
-    ];
-
-    /// Short display label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        const L: [&str; 10] = [
-            "Flat",
-            "Ramp Up",
-            "Ramp Down",
-            "Triangle",
-            "Sine",
-            "S-Curve",
-            "Exp Decay",
-            "Log Attack",
-            "Pulse",
-            "Steps 4",
-        ];
-        L[self as usize]
-    }
-}
-
 /// Error returned when parsing serialized clipboard curve text fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CurveParseError {
@@ -624,24 +479,24 @@ impl Error for CurveParseError {}
 
 /// One atomic curve mutation suitable for binding directly to an external undo history.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CurveEdit {
-    pub before: CurveModel,
-    pub after: CurveModel,
+pub struct CurveEdit<T = ()> {
+    pub before: CurveModel<T>,
+    pub after: CurveModel<T>,
     pub label: &'static str,
 }
 
 /// Generic editable curve owning its knots, [`CurveConstraints`], and periodic phase offset.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CurveModel {
-    knots: Vec<Knot>,
+pub struct CurveModel<T = ()> {
+    knots: Vec<Knot<T>>,
     constraints: CurveConstraints,
     phase_offset: f32,
 }
 
-impl CurveModel {
+impl<T: Tag> CurveModel<T> {
     /// Builds a sanitized curve model from `knots` and `constraints` with zero phase offset.
     #[must_use]
-    pub fn new(knots: Vec<Knot>, constraints: CurveConstraints) -> Self {
+    pub fn new(knots: Vec<Knot<T>>, constraints: CurveConstraints) -> Self {
         let mut model = Self {
             knots,
             constraints,
@@ -651,50 +506,9 @@ impl CurveModel {
         model
     }
 
-    /// Builds one of the built-in [`CurveShape`] presets within `constraints`.
-    #[must_use]
-    pub fn preset(shape_kind: CurveShape, constraints: CurveConstraints) -> Self {
-        use SegmentMode::{Hold, Linear, SCurve, Smooth, Step};
-        let k = |x, n, m| Knot::new(x, constraints.lerp_y(n), m);
-        let knots = match shape_kind {
-            CurveShape::Flat => vec![k(0.0, 0.5, Linear), k(1.0, 0.5, Linear)],
-            CurveShape::RampUp => vec![k(0.0, 0.0, Linear), k(1.0, 1.0, Linear)],
-            CurveShape::RampDown => vec![k(0.0, 1.0, Linear), k(1.0, 0.0, Linear)],
-            CurveShape::Triangle => {
-                vec![
-                    k(0.0, 0.0, Linear),
-                    k(0.5, 1.0, Linear),
-                    k(1.0, 0.0, Linear),
-                ]
-            }
-            CurveShape::Sine => vec![
-                k(0.0, 0.5, SCurve),
-                k(0.25, 1.0, SCurve),
-                k(0.75, 0.0, SCurve),
-                k(1.0, 0.5, SCurve),
-            ],
-            CurveShape::SCurve => vec![k(0.0, 0.0, SCurve), k(1.0, 1.0, SCurve)],
-            CurveShape::ExpDecay => {
-                vec![k(0.0, 1.0, Smooth).with_tension(-0.55), k(1.0, 0.0, Linear)]
-            }
-            CurveShape::LogAttack => {
-                vec![k(0.0, 0.0, Smooth).with_tension(-0.55), k(1.0, 1.0, Linear)]
-            }
-            CurveShape::Pulse => vec![k(0.0, 1.0, Hold), k(0.5, 0.0, Hold), k(1.0, 0.0, Hold)],
-            CurveShape::Steps4 => vec![
-                k(0.0, 1.0, Step),
-                k(0.25, 0.7, Step),
-                k(0.5, 0.4, Step),
-                k(0.75, 0.15, Step),
-                k(1.0, 0.15, Step),
-            ],
-        };
-        Self::new(knots, constraints)
-    }
-
     /// The curve's knots.
     #[must_use]
-    pub fn knots(&self) -> &[Knot] {
+    pub fn knots(&self) -> &[Knot<T>] {
         &self.knots
     }
 
@@ -722,18 +536,6 @@ impl CurveModel {
         self.phase_offset
     }
 
-    /// Sets the periodic phase offset, wrapping cleanly into `[0.0, 1.0)`. Returns `true` if the
-    /// offset changed. Non-finite values are ignored.
-    pub fn set_phase_offset(&mut self, offset: f32) -> bool {
-        if !offset.is_finite() {
-            return false;
-        }
-        let next = wrap_phase(offset);
-        let changed = (self.phase_offset - next).abs() > 1e-6;
-        self.phase_offset = next;
-        changed
-    }
-
     /// Fluent builder setting the periodic phase offset wrapped to `[0.0, 1.0)`.
     #[must_use]
     pub fn with_phase_offset(mut self, offset: f32) -> Self {
@@ -741,12 +543,6 @@ impl CurveModel {
             self.phase_offset = wrap_phase(offset);
         }
         self
-    }
-
-    /// Updates constraints and re-sanitizes the curve in place.
-    pub fn set_constraints(&mut self, constraints: CurveConstraints) {
-        self.constraints = constraints;
-        self.sanitize();
     }
 
     fn sync_loop_endpoints(&mut self, prefer_last: bool) {
@@ -790,19 +586,24 @@ impl CurveModel {
 
         if self.knots.is_empty() {
             let mid = c.y_mid();
-            self.knots.push(Knot::new(0.0, mid, SegmentMode::Linear));
-            self.knots.push(Knot::new(1.0, mid, SegmentMode::Linear));
+            self.knots
+                .push(Knot::new(0.0, mid, SegmentMode::Linear).tagged(T::default()));
+            self.knots
+                .push(Knot::new(1.0, mid, SegmentMode::Linear).tagged(T::default()));
         } else if self.knots.len() < min_k {
             let last_y = self.knots.last().map_or_else(|| c.y_mid(), |k| k.y);
             if self.knots.len() == 1 {
                 self.knots[0].x = 0.0;
-                self.knots.push(Knot::new(1.0, last_y, SegmentMode::Linear));
+                self.knots
+                    .push(Knot::new(1.0, last_y, SegmentMode::Linear).tagged(T::default()));
             }
             while self.knots.len() < min_k {
                 let x = (self.knots.len() - 1) as f32 / (min_k - 1) as f32;
                 let idx = self.knots.len() - 1;
-                self.knots
-                    .insert(idx, Knot::new(x, last_y, SegmentMode::Linear));
+                self.knots.insert(
+                    idx,
+                    Knot::new(x, last_y, SegmentMode::Linear).tagged(T::default()),
+                );
             }
         }
 
@@ -1028,22 +829,6 @@ impl CurveModel {
         idx.saturating_sub(1).min(last_seg)
     }
 
-    /// Evaluates the curve evenly across `out`.
-    pub fn sample_into(&self, out: &mut [f32]) {
-        let n = out.len();
-        if n == 0 {
-            return;
-        }
-        if n == 1 {
-            out[0] = self.eval(0.0);
-            return;
-        }
-        let denom = (n - 1) as f32;
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = self.eval(i as f32 / denom);
-        }
-    }
-
     /// Inserts a new knot at `(x, y)` (or evaluates the curve at `x` when `y` is `None`).
     /// Returns the inserted index, or `None` when the knot budget is full or spacing cannot fit.
     pub fn insert(&mut self, x: f32, y: Option<f32>, mode: SegmentMode) -> Option<usize> {
@@ -1078,12 +863,13 @@ impl CurveModel {
                 return None;
             }
             let clamped_x = x.clamp(lo, hi);
-            self.knots.insert(pos, Knot::new(clamped_x, y, mode));
+            self.knots
+                .insert(pos, Knot::new(clamped_x, y, mode).tagged(T::default()));
             self.sync_loop_endpoints(pos + 1 == self.knots.len());
             Some(pos)
         } else {
             let pos = self.knots.len();
-            self.knots.push(Knot::new(x, y, mode));
+            self.knots.push(Knot::new(x, y, mode).tagged(T::default()));
             Some(pos)
         }
     }
@@ -1142,7 +928,7 @@ impl CurveModel {
 
     /// Moves a set of knot indices together by `(dx, dy)`, clamping the whole group so relative
     /// spacing stays intact under `monotonic_x` and `pinned_endpoints`.
-    pub fn move_group(&mut self, base: &[Knot], indices: &[usize], dx: f32, dy: f32) -> bool {
+    pub fn move_group(&mut self, base: &[Knot<T>], indices: &[usize], dx: f32, dy: f32) -> bool {
         if !dx.is_finite() || !dy.is_finite() || base.len() != self.knots.len() {
             return false;
         }
@@ -1243,56 +1029,6 @@ impl CurveModel {
         })
     }
 
-    /// Adjusts segment `seg_idx`'s tension so it passes through `(x, y)` (pointer-following bend).
-    pub fn bend_through(&mut self, seg_idx: usize, x: f32, y: f32) -> bool {
-        if !x.is_finite() || !y.is_finite() || seg_idx + 1 >= self.knots.len() {
-            return false;
-        }
-        let a = self.knots[seg_idx];
-        let b = self.knots[seg_idx + 1];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        if dx.abs() < 1e-5 || dy.abs() < 1e-5 {
-            return false;
-        }
-        if !matches!(
-            a.mode,
-            SegmentMode::Linear | SegmentMode::Smooth | SegmentMode::Spline | SegmentMode::SCurve
-        ) {
-            return false;
-        }
-        let u = ((x - a.x) / dx).clamp(0.02, 0.98);
-        let target_frac = ((y - a.y) / dy).clamp(0.002, 0.998);
-        let bend = if a.mode == SegmentMode::SCurve {
-            let phase = ((1.0 - 2.0 * target_frac).clamp(-1.0, 1.0).acos()) / std::f32::consts::PI;
-            bend_at(u, phase)
-        } else if a.mode == SegmentMode::Spline {
-            // The spline only ever moves towards its next knot: halve down to the phase.
-            let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-            for _ in 0..24 {
-                let mid = 0.5 * (lo + hi);
-                if (self.spline(seg_idx, mid) - a.y) / dy < target_frac {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            bend_at(u, 0.5 * (lo + hi))
-        } else {
-            let eff_u = if a.skew.abs() < 1e-6 {
-                u
-            } else {
-                unshape(u, a.skew)
-            };
-            bend_at(eff_u, target_frac)
-        };
-        let promoted = a.mode == SegmentMode::Linear && bend.abs() > 1e-5;
-        if promoted {
-            self.knots[seg_idx].mode = SegmentMode::Smooth;
-        }
-        self.set_tension(seg_idx, bend) || promoted
-    }
-
     /// Reflects all knot Y values around the vertical midpoint of `y_range`.
     /// Tension stays unchanged because reflecting Y already negates `b.y - a.y`.
     pub fn invert(&mut self) {
@@ -1321,81 +1057,14 @@ impl CurveModel {
                 tension: -seg.tension,
                 skew: -seg.skew,
                 mode: seg.mode,
+                tag: src.tag,
             });
         }
         self.sanitize();
     }
+}
 
-    /// Stretches vertical range to span `y_range`. Leaves flat curves untouched.
-    pub fn normalize(&mut self) {
-        if self.knots.is_empty() {
-            return;
-        }
-        let (lo, hi) = self.constraints.y_bounds();
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for k in &self.knots {
-            min_y = min_y.min(k.y);
-            max_y = max_y.max(k.y);
-        }
-        let span = max_y - min_y;
-        if span <= 1e-6 {
-            return;
-        }
-        let scale = (hi - lo) / span;
-        for k in &mut self.knots {
-            k.y = self.constraints.clamp_y(lo + (k.y - min_y) * scale);
-        }
-        self.sanitize();
-    }
-
-    /// Snaps all knots to `grid` while preserving constraints.
-    pub fn quantize(&mut self, grid: GridSpec) {
-        for k in &mut self.knots {
-            let (snapped, _) = grid.snap([k.x, k.y], self.constraints.y_range, false);
-            k.x = snapped[0];
-            k.y = snapped[1];
-        }
-        self.sanitize();
-    }
-
-    /// Smooths interior knot Y values using a Laplacian neighbor blend (`amount` in `0.0..=1.0`).
-    pub fn smooth(&mut self, amount: f32) {
-        let a = amount.clamp(0.0, 1.0);
-        if self.knots.len() < 3 || a <= 0.0 {
-            return;
-        }
-        let prev = self.knots.clone();
-        for i in 1..(self.knots.len() - 1) {
-            let target = 0.25 * prev[i - 1].y + 0.5 * prev[i].y + 0.25 * prev[i + 1].y;
-            self.knots[i].y = self
-                .constraints
-                .clamp_y(prev[i].y + (target - prev[i].y) * a);
-        }
-        self.sanitize();
-    }
-
-    /// Replaces the knots strictly inside `[lo_x, hi_x]` with `replacement`, preserving outside
-    /// knots and enforcing constraints. Returns `false` if the result would exceed `max_knots`.
-    pub fn splice_range(&mut self, lo_x: f32, hi_x: f32, replacement: Vec<Knot>) -> bool {
-        let c = self.constraints;
-        let lo = lo_x.min(hi_x).clamp(0.0, 1.0);
-        let hi = lo_x.max(hi_x).clamp(0.0, 1.0);
-        let mut next: Vec<Knot> = self
-            .knots
-            .iter()
-            .copied()
-            .filter(|k| k.x < lo || k.x > hi)
-            .collect();
-        next.extend(replacement);
-        if next.len() > c.max_knots.max(2) {
-            return false;
-        }
-        self.knots = next;
-        self.sanitize();
-        true
-    }
-
+impl CurveModel {
     /// Serializes the curve into a deterministic plain-text clipboard format.
     #[must_use]
     pub fn to_clipboard_text(&self) -> String {
@@ -1474,18 +1143,13 @@ impl CurveModel {
                 tension,
                 skew,
                 mode,
+                tag: (),
             });
         }
         if knots.len() < 2 {
             return Err(CurveParseError::TooFewKnots);
         }
         Ok(Self::new(knots, constraints).with_phase_offset(phase_offset))
-    }
-}
-
-impl Default for CurveModel {
-    fn default() -> Self {
-        Self::preset(CurveShape::RampUp, CurveConstraints::default())
     }
 }
 

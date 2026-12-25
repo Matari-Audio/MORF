@@ -55,6 +55,9 @@ impl<P: Param + Copy> Value for Bound<'_, P> {
     fn text(&self) -> String {
         self.params.text(self.p)
     }
+    fn parse(&self, text: &str) -> Option<f64> {
+        self.params.parse(self.p, text)
+    }
     fn begin(&mut self) {
         self.params.begin(self.p);
     }

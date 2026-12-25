@@ -138,8 +138,17 @@ impl<T: Clone + PartialEq> Tx<T> {
     /// A whole transaction at once: a key step, a wheel notch, a reset.
     pub fn step(&mut self, model: &mut T, next: T, out: &mut Vec<Edit<T>>) {
         self.commit(out);
-        self.begin(model.clone(), out);
-        self.preview(model, next, out);
-        self.commit(out);
+        let before = model.clone();
+        model.clone_from(&next);
+        out.push(Edit::Begin {
+            before: before.clone(),
+        });
+        out.push(Edit::Preview {
+            value: next.clone(),
+        });
+        out.push(Edit::Commit {
+            before,
+            after: next,
+        });
     }
 }
