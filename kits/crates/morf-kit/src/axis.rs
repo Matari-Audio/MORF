@@ -159,3 +159,148 @@ impl AxisScale {
         (low..=high).map(move |decade| f64::from(digit) * 10_f64.powi(decade))
     }
 }
+
+/// Formats `t_sec` at the precision dictated by `step_sec`.
+///
+/// Rounds to the displayed decimal resolution before splitting hours, minutes, seconds, and
+/// fractional digits so values like `60.96` roll over cleanly to `"01:01.0"`.
+#[must_use]
+pub fn format_seconds(t_sec: f64, step_sec: f64) -> String {
+    let t = if t_sec.is_finite() {
+        t_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let step = if step_sec.is_finite() && step_sec > 0.0 {
+        step_sec
+    } else {
+        1.0
+    };
+    if step < 0.001 {
+        let decimals = decimal_places(step).clamp(3, 6);
+        return format!("{t:.decimals$}s");
+    }
+    let decimals = if step < 1.0 {
+        decimal_places(step).clamp(1, 3)
+    } else {
+        0
+    };
+    let scale = 10_u64.pow(decimals as u32);
+    let scaled = (t * scale as f64).round().max(0.0) as u64;
+    let total = scaled / scale;
+    let frac = scaled % scale;
+
+    if total >= 3600 || step >= 3600.0 {
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let s = total % 60;
+        if decimals > 0 {
+            format!("{h:02}:{m:02}:{s:02}.{frac:0decimals$}")
+        } else {
+            format!("{h:02}:{m:02}:{s:02}")
+        }
+    } else if total >= 60 || step >= 60.0 {
+        let m = total / 60;
+        let s = total % 60;
+        if decimals > 0 {
+            format!("{m:02}:{s:02}.{frac:0decimals$}")
+        } else {
+            format!("{m:02}:{s:02}")
+        }
+    } else if decimals > 0 {
+        format!("{total}.{frac:0decimals$}s")
+    } else {
+        format!("{total}s")
+    }
+}
+
+/// Formats an exact sample index.
+#[must_use]
+pub fn format_samples(samples: f64) -> String {
+    let n = if samples.is_finite() {
+        samples.round().max(0.0) as u64
+    } else {
+        0
+    };
+    format!("{n} smp")
+}
+
+/// Formats a beat offset as `bar`, `bar.beat`, or `bar.beat.sub`.
+#[must_use]
+pub fn format_beats(beats: f64, beats_per_bar: u32, major_beats: f64) -> String {
+    let bpb = f64::from(beats_per_bar.max(1));
+    let safe_beats = if beats.is_finite() {
+        beats.max(0.0) + 1e-9
+    } else {
+        1e-9
+    };
+    let bar = ((safe_beats / bpb).floor() as u64).saturating_add(1);
+    if major_beats >= bpb - 1e-9 {
+        return format!("{bar}");
+    }
+    let beat_in_bar = ((safe_beats % bpb).floor() as u64).saturating_add(1);
+    if major_beats >= 1.0 - 1e-9 {
+        return format!("{bar}.{beat_in_bar}");
+    }
+    let frac = safe_beats - safe_beats.floor();
+    if major_beats >= 0.25 - 1e-9 {
+        let sixteenth = ((frac * 4.0).floor() as u64).saturating_add(1);
+        format!("{bar}.{beat_in_bar}.{sixteenth}")
+    } else if major_beats >= 0.0625 - 1e-9 {
+        let sub = ((frac * 16.0).floor() as u64).saturating_add(1);
+        format!("{bar}.{beat_in_bar}.{sub}")
+    } else {
+        let sub = ((frac * 64.0).floor() as u64).saturating_add(1);
+        format!("{bar}.{beat_in_bar}.{sub}")
+    }
+}
+
+fn decimal_places(step: f64) -> usize {
+    let s = step.abs().max(1e-6);
+    (-s.log10()).ceil().max(0.0) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_seconds_rolls_over_cleanly_at_boundaries() {
+        assert_eq!(format_seconds(60.96, 0.1), "01:01.0");
+        assert_eq!(format_seconds(59.96, 0.1), "01:00.0");
+        assert_eq!(format_seconds(3599.96, 0.1), "01:00:00.0");
+        assert_eq!(format_seconds(0.9999, 0.001), "1.000s");
+        assert_eq!(format_seconds(12.0, 1.0), "12s");
+        assert_eq!(format_seconds(125.0, 1.0), "02:05");
+        assert_eq!(format_seconds(3661.0, 1.0), "01:01:01");
+        assert_eq!(format_seconds(0.0005, 0.0001), "0.0005s");
+        assert_eq!(format_seconds(f64::NAN, 0.1), "0.0s");
+        assert_eq!(format_seconds(-5.0, 0.0), "0s");
+    }
+
+    #[test]
+    fn format_samples_handles_normal_and_non_finite_values() {
+        assert_eq!(format_samples(0.0), "0 smp");
+        assert_eq!(format_samples(44_100.4), "44100 smp");
+        assert_eq!(format_samples(44_100.6), "44101 smp");
+        assert_eq!(format_samples(-10.0), "0 smp");
+        assert_eq!(format_samples(f64::NAN), "0 smp");
+        assert_eq!(format_samples(f64::INFINITY), "0 smp");
+    }
+
+    #[test]
+    fn format_beats_covers_bars_beats_subdivisions_and_odd_meters() {
+        assert_eq!(format_beats(0.0, 4, 4.0), "1");
+        assert_eq!(format_beats(4.0, 4, 4.0), "2");
+        assert_eq!(format_beats(5.0, 4, 1.0), "2.2");
+        assert_eq!(format_beats(1.5, 4, 0.25), "1.2.3");
+        assert_eq!(format_beats(0.125, 4, 0.0625), "1.1.3");
+        assert_eq!(format_beats(0.03125, 4, 0.015625), "1.1.3");
+        // Odd meters: 3/4, 5/4, 7/4
+        assert_eq!(format_beats(3.0, 3, 1.0), "2.1");
+        assert_eq!(format_beats(5.0, 5, 1.0), "2.1");
+        assert_eq!(format_beats(6.0, 7, 1.0), "1.7");
+        assert_eq!(format_beats(f64::NAN, 0, 1.0), "1");
+        assert_eq!(format_beats(f64::NAN, 4, 1.0), "1.1");
+    }
+}

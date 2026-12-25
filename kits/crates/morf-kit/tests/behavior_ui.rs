@@ -308,10 +308,18 @@ fn lists_payloads_boxes_and_views_work_through_element_ids() {
     let (k, plot) = (h.centre("knot"), h.bench.rect("plot"));
     let moved = Vec2::new(k.x + 50.0, k.y - 10.0);
     drag(&mut h, primary, k, moved, &mut build);
-    // The wheel over the knot is the plot's too, and a middle drag starting on it pans.
+    // The Ctrl+wheel over the knot is the plot's too, and a middle drag starting on it pans.
     h.go(k, &mut build);
     h.send(
-        |i| i.wheel(Vec2::new(0.0, -80.0), Mods::default()),
+        |i| {
+            i.wheel(
+                Vec2::new(0.0, -80.0),
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            )
+        },
         &mut build,
     );
     drag(&mut h, Button::Middle, moved, k, &mut build);
@@ -397,7 +405,15 @@ fn non_primary_escape_cancels_pan_zoom_and_inline_edit_on_real_ui() {
     let pc = h.centre("plot");
     h.go(pc, &mut build);
     h.send(
-        |i| i.wheel(Vec2::new(0.0, -80.0), Mods::default()),
+        |i| {
+            i.wheel(
+                Vec2::new(0.0, -80.0),
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            )
+        },
         &mut build,
     );
     h.button(Button::Middle, true, pc, &mut build);

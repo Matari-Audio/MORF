@@ -9,7 +9,7 @@ use std::sync::Arc;
 use common::{NOTEHEAD, music_face};
 use morf::prelude::{El, Input, IntoEl, Size, Ui, col, row};
 use morf_kit::{Face, Ink, Shape, Tokens, Tone, art, glyph, vertical_label};
-use morf_kit_data::{Ballistics, MeterStyle, curve, meter, ruler, tiles, waveform};
+use morf_kit_data::{Ballistics, MeterStyle, curve, meter, waveform};
 
 /// Every input the drawings read. Each step of the test changes one field.
 #[derive(Clone, PartialEq)]
@@ -25,11 +25,6 @@ struct State {
     point: f32,
     curve_tone: Tone,
     width: f32,
-    tile: f32,
-    tile_tone: Tone,
-    sliver: f32,
-    tick_at: f32,
-    tick_text: usize,
     dot_r: f32,
     line_y: f32,
     closed: bool,
@@ -52,7 +47,6 @@ fn s0() -> State {
         muted: false,
         ramp: 0.35,
         ramp_top: 1.0,
-        sliver: 0.0005,
         art_side: 48.0,
         art_view: 24.0,
         glyph_ch: NOTEHEAD,
@@ -61,10 +55,6 @@ fn s0() -> State {
         point: 0.5,
         curve_tone: Tone::Ink,
         width: 2.0,
-        tile: 0.4,
-        tile_tone: Tone::Accent,
-        tick_at: 0.25,
-        tick_text: 1,
         dot_r: 3.0,
         line_y: 4.0,
         closed: false,
@@ -125,11 +115,6 @@ fn tree(t: &Tokens, s: &State) -> El {
         [-0.3, 0.9, -0.3, 0.3],
     ]);
     let pts: Arc<[(f32, f32)]> = Arc::from([(0.0, 0.2), (0.5, s.point), (1.0, 0.8)]);
-    let boxes: Arc<[[f32; 4]]> = Arc::from([
-        [0.1, 0.3, 0.2, 0.5],
-        [0.5, 0.5 + s.tile, 0.4, 0.9],
-        [0.95, 0.95 + s.sliver, 0.1, 0.9],
-    ]);
     let shapes = vec![
         Shape::Dot {
             at: (6.0, 6.0),
@@ -156,10 +141,8 @@ fn tree(t: &Tokens, s: &State) -> El {
             meter(t, b).style(style).muted(s.muted).el().h(60.0),
             cell(waveform(t, spans).peak(s.peak).el()),
             cell(curve(t, pts, s.curve_tone, s.width)),
-            cell(tiles(t, boxes, s.tile_tone)),
         ])
         .gap(4.0),
-        ruler(t, vec![(s.tick_at, notes(s.tick_text)), (0.7, notes(1))]).w(200.0),
         row([
             art(
                 t,
@@ -195,11 +178,6 @@ fn keyed_data_components_paint_what_a_fresh_ui_paints() {
         |s| s.point = 0.1,
         |s| s.curve_tone = Tone::Accent,
         |s| s.width = 3.0,
-        |s| s.tile = 0.2,
-        |s| s.tile_tone = Tone::Warning,
-        |s| s.sliver = 0.001,
-        |s| s.tick_at = 0.4,
-        |s| s.tick_text = 2,
         |s| s.dot_r = 4.0,
         |s| s.line_y = 1.0,
         |s| s.closed = true,

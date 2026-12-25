@@ -1,15 +1,15 @@
-//! Integration and regression tests for `morf-kit-overlay`: `select`, `menu`, `drawer`, and the
+//! Integration and regression tests for `morf-kit-overlay`: `select`, `menu`, and the
 //! pinned-popup width regression oracle across all 3 studio families.
 
 use std::path::Path;
 
 use morf::Ui;
-use morf::prelude::{Input, Key, Len, Vec2, col, row};
+use morf::prelude::{Input, Key, Vec2, col, row};
 use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit::{Face, Family, Tokens, Tone, Type, ink_text};
 use morf_kit_overlay::{
     FilePathAction, FilePathMenuActions, PopoverHeader, clamped_modal_bounds, dismiss_popover,
-    drawer, file_path_menu, menu, popover_frame, select,
+    file_path_menu, menu, popover_frame, select,
 };
 
 #[test]
@@ -147,36 +147,6 @@ fn select_and_menu_popups_never_stretch_to_viewport_width() {
             anchor.w
         );
     }
-}
-
-#[test]
-fn drawer_stacks_its_title_over_a_scrolling_body() {
-    let t = Tokens::default();
-    let mut b = Bench::new((t.size.knob * 6.0, t.size.knob * 4.0));
-    let mut build = |_: &mut Ui| {
-        let rows = (0..40)
-            .map(|i| {
-                ink_text(
-                    &t,
-                    format!("row {i}"),
-                    Type::Label,
-                    Face::Body,
-                    t.tone(Tone::Ink),
-                )
-                .id(format!("r{i}"))
-            })
-            .collect();
-        col([drawer(&t, "fx", "Effects", vec![], rows)])
-            .h(Len::Fill)
-            .pad(t.space.m)
-    };
-    b.frame(Default::default(), &mut build);
-    let (panel, body) = (b.rect("fx"), b.rect("fx.body"));
-    assert!(body.y > panel.y && body.y + body.h <= panel.y + panel.h + 0.5);
-    assert!(
-        b.rect("r39").y > body.y + body.h,
-        "the rows run past the body, which scrolls"
-    );
 }
 
 #[test]

@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
-//! `morf-kit-data`: components that show data. Peak meters with ballistics, peak readouts, dB
-//! scales, waveforms, curves, tiles, heatmaps, rulers, virtual lists and splitters so far; spectrum, bins and
-//! curve editors follow (design-system spec, tasks 3, 6).
+//! `morf-kit-data`: components that show data — peak meters with ballistics, peak readouts, dB
+//! scales, waveforms, curves, response plots, signal plots, spectrums, and heatmaps.
 
 mod bipolar_meter;
 mod keyframe_filmstrip;
@@ -30,8 +29,7 @@ use std::time::Instant;
 
 use morf::dsl::image;
 use morf::geometry::{Point, Rect};
-use morf::prelude::{Align, Color, El, IntoEl, Len, block, col, row, stack};
-use morf::prelude::{Ui, spacer};
+use morf::prelude::{Align, Color, El, IntoEl, Len, block, col, row, spacer, stack};
 use morf::raw::{CanvasKey, Cap, ColorStop, Draw, Gradient, Paint, Path, canvas_keyed};
 use morf::{Image, ImageFilter, ImageFormat};
 use morf_kit::paint::{box_fade, outline, solid};
@@ -725,103 +723,6 @@ pub fn band_fill(y0: f32, y1: f32, color: Color) -> El {
     .pass_through()
 }
 
-/// Filled rectangles over the parent: `tiles[i] = [x0, x1, y0, y1]`, each in `0..=1` of the width
-/// and the height (y 0 at the top), in `tone`, at least a hairline wide and corners rounded by
-/// the smallest step: note tiles in a piano roll, detected regions, markers with length.
-#[must_use]
-pub fn tiles(t: &Tokens, tiles: Arc<[[f32; 4]]>, tone: Tone) -> El {
-    let (ink, hair, corner) = (t.tone(tone), t.stroke.hairline, t.space.hair);
-    let key = tiles
-        .iter()
-        .fold(
-            CanvasKey::new(0x7469_6c65)
-                .color(ink)
-                .f32(hair)
-                .f32(corner)
-                .u64(tiles.len() as u64),
-            |k, &t| rgba_key(k, t),
-        )
-        .finish();
-    canvas_keyed(key, move |r| {
-        tiles
-            .iter()
-            .filter(|[x0, x1, y0, y1]| x1 >= &0.0 && x0 <= &1.0 && y1 >= &0.0 && y0 <= &1.0)
-            .map(|&[x0, x1, y0, y1]| {
-                let (x0, x1) = (x0.clamp(0.0, 1.0), x1.clamp(0.0, 1.0));
-                let (y0, y1) = (y0.clamp(0.0, 1.0), y1.clamp(0.0, 1.0));
-                let rect = Rect {
-                    x: r.x + x0 * r.w,
-                    y: r.y + y0 * r.h,
-                    w: ((x1 - x0) * r.w).max(hair),
-                    h: ((y1 - y0) * r.h).max(hair),
-                };
-                let mut path = Path::new();
-                path.rounded_rect(rect, corner.min(rect.w / 2.0).min(rect.h / 2.0));
-                Draw::fill(path, solid(ink))
-            })
-            .collect()
-    })
-    .w(Len::Pct(100.0))
-    .h(Len::Pct(100.0))
-}
-
-/// Ticks down the full height of the parent at `ticks[i].0` of its width (`0..=1`), each labelled
-/// with `ticks[i].1` in the caption size just right of its tick, all in the dim tone: a time ruler,
-/// a key strip turned on its side. One line high.
-#[must_use]
-pub fn ruler(t: &Tokens, ticks: Vec<(f32, String)>) -> El {
-    let (font, ink, size, gap, hair) = (
-        t.fonts.get(Face::Body).cloned(),
-        t.tone(Tone::Dim),
-        t.text.caption,
-        t.space.xxs,
-        t.stroke.hairline,
-    );
-    let key = ticks
-        .iter()
-        .fold(
-            CanvasKey::new(0x7275_6c65)
-                .font(font.as_ref())
-                .color(ink)
-                .f32(size)
-                .f32(gap)
-                .f32(hair)
-                .u64(ticks.len() as u64),
-            |k, (at, s)| k.f32(*at).str(s),
-        )
-        .finish();
-    canvas_keyed(key, move |r| {
-        let mut out = Vec::with_capacity(ticks.len() * 2);
-        for (at, text) in &ticks {
-            if !(0.0..=1.0).contains(at) {
-                continue;
-            }
-            let x = (r.x + at * r.w).round() + hair / 2.0;
-            let mut p = Path::new();
-            p.move_to(Point::new(x, r.y));
-            p.line_to(Point::new(x, r.y + r.h));
-            out.push(Draw::stroke(
-                p,
-                solid(ink),
-                morf_kit::paint::stroke(hair, false),
-            ));
-            if let Some((path, b)) = font.as_ref().and_then(|f| outline(f, text, size))
-                && x + gap + b.w <= r.x + r.w
-            {
-                out.push(morf_kit::paint::fill_at(
-                    &path,
-                    x + gap - b.x,
-                    r.y + gap - b.y,
-                    ink,
-                ));
-            }
-        }
-        out
-    })
-    .w(Len::Pct(100.0))
-    .h(t.size.line)
-}
-
 /// The scale beside a plot: `ticks[i].1` centred on `ticks[i].0` (`0..=1`) of the length, in the
 /// caption size and the dim tone. The first and last label stay inside. Along the bottom it is as
 /// wide as its parent and one line high; `upright` it is as high as its parent, as wide as its
@@ -937,77 +838,6 @@ pub fn shade(t: &Tokens, pts: Arc<[(f32, f32)]>, level: f32, tone: Tone, alpha: 
     })
     .full()
     .pass_through()
-}
-
-/// A scrolling column of `count` rows, each `row_h` high, that builds only the rows in view (and
-/// one either side) with `row(i)`: an activity log, a long take list. The column scrolls under
-/// `id`; before its first layout it builds a screenful.
-pub fn list(ui: &Ui, id: &str, count: usize, row_h: f32, mut row: impl FnMut(usize) -> El) -> El {
-    let row_h = row_h.max(1.0);
-    let top = ui.scroll_y(id).max(0.0);
-    let view = ui.rect(id).map_or(row_h * 64.0, |r| r.h);
-    let first = ((top / row_h).floor() as usize)
-        .saturating_sub(1)
-        .min(count);
-    let last = (((top + view) / row_h).ceil() as usize + 1)
-        .min(count)
-        .max(first);
-    let mut rows = Vec::with_capacity(last - first + 2);
-    rows.push(block(0.0, first as f32 * row_h));
-    rows.extend((first..last).map(|i| row(i).h(row_h)));
-    rows.push(block(0.0, (count - last) as f32 * row_h));
-    col(rows)
-        .align(Align::Stretch)
-        .grow(1.0)
-        .basis(0.0)
-        .scroll()
-        .id(id)
-}
-
-/// A drag handle between two neighbours that share `extent` points along the parent's axis
-/// (`across` for side-by-side neighbours, else stacked): a drag moves `*frac`, the first
-/// neighbour's share, by its travel over `extent`, kept in `min..=1 - min`. Returns whether it
-/// moved and the handle.
-pub fn splitter(
-    ui: &Ui,
-    t: &Tokens,
-    id: &str,
-    frac: &mut f32,
-    extent: f32,
-    min: f32,
-    across: bool,
-) -> (bool, El) {
-    let d = ui.drag_delta_px(id);
-    let travel = if across { d.x } else { d.y };
-    let before = *frac;
-    if travel != 0.0 && extent > 0.0 {
-        let min = min.clamp(0.0, 0.5);
-        *frac = (*frac + travel / extent).clamp(min, 1.0 - min);
-    }
-    let hot = ui.hovered(id) || ui.active(id);
-    let grip = t.tone(if hot { Tone::Accent } else { Tone::Hairline });
-    let el = if across {
-        col([
-            spacer(),
-            block(t.stroke.regular, Len::Pct(100.0)).fill(grip),
-            spacer(),
-        ])
-        .align(Align::Center)
-        .w(t.space.s)
-        .h(Len::Pct(100.0))
-        .cursor(morf::prelude::Cursor::EwResize)
-    } else {
-        row([
-            spacer(),
-            block(Len::Pct(100.0), t.stroke.regular).fill(grip),
-            spacer(),
-        ])
-        .align(Align::Center)
-        .h(t.space.s)
-        .w(Len::Pct(100.0))
-        .cursor(morf::prelude::Cursor::NsResize)
-    };
-    (*frac != before, el.id(id))
 }
 
 /// The axis new lines scroll in along: [`Scroll::Columns`] puts time across (newest at the right),

@@ -91,8 +91,9 @@ pub enum PanAxes {
 /// Wheel px that zoom by a factor of e.
 const ZOOM_PX: f64 = 240.0;
 
-/// Moves a [`View`] inside `limits`. The wheel zooms and keeps the data under the pointer there;
-/// Shift+wheel or a sideways wheel pans; a middle or Alt drag pans; a double click fits.
+/// Moves a [`View`] inside `limits`. Plain wheel pans in 2D (Shift+vertical wheel pans
+/// horizontally); Ctrl/Cmd+wheel zooms and keeps the data under the pointer there; a middle or Alt
+/// drag pans; a double click fits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PanZoom {
     limits: View,
@@ -269,17 +270,21 @@ impl Behavior for PanZoom {
                 s.tx.commit(&mut out);
             }
             Event::Wheel { pos, delta, mods } if s.held.is_none() => {
-                let sideways = delta.x.abs() > delta.y.abs();
-                let next = if mods.shift || sideways {
-                    let px = if sideways { -delta.x } else { -delta.y };
-                    let d = match self.axes {
-                        PanAxes::Y => Vec2::new(0.0, px),
-                        PanAxes::Both | PanAxes::X => Vec2::new(px, 0.0),
-                    };
-                    self.panned(*value, d, g)
-                } else {
+                let next = if mods.command() {
                     let scale = (f64::from(delta.y) / ZOOM_PX).exp();
                     self.zoomed(*value, scale, pos, g)
+                } else {
+                    let (dx, dy) = if mods.shift && delta.x.abs() <= 1e-4 {
+                        (delta.y, 0.0)
+                    } else {
+                        (delta.x, delta.y)
+                    };
+                    let d = match self.axes {
+                        PanAxes::Both => Vec2::new(-dx, -dy),
+                        PanAxes::X => Vec2::new(if dx.abs() > 1e-4 { -dx } else { -dy }, 0.0),
+                        PanAxes::Y => Vec2::new(0.0, -dy),
+                    };
+                    self.panned(*value, d, g)
                 };
                 if next != *value {
                     s.tx.step(value, next, &mut out);

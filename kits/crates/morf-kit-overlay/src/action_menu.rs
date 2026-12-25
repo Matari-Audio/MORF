@@ -2,7 +2,9 @@
 
 use morf::Ui;
 use morf::geometry::Point;
-use morf::prelude::{A11y, Align, Cursor, El, Id, Justify, Key, Len, Pin, block, col, row, spacer};
+use morf::prelude::{
+    A11y, Align, Cursor, El, Id, Justify, Key, Len, Pin, Vec2, block, col, row, spacer,
+};
 use morf_kit::behavior::{Cx, Dismiss, DismissCause};
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{Face, Symbol, Tokens, Tone, Type, focus_line, hover, ink_text, part_id, symbol};
@@ -175,6 +177,24 @@ impl MenuPlace {
     }
 }
 
+impl From<Point> for MenuPlace {
+    fn from(at: Point) -> Self {
+        Self::at(at)
+    }
+}
+
+impl From<Vec2> for MenuPlace {
+    fn from(at: Vec2) -> Self {
+        Self::at(Point::new(at.x, at.y))
+    }
+}
+
+impl From<(f32, f32)> for MenuPlace {
+    fn from((x, y): (f32, f32)) -> Self {
+        Self::at(Point::new(x, y))
+    }
+}
+
 #[derive(Debug, Default)]
 struct MenuState {
     open: bool,
@@ -271,6 +291,23 @@ pub fn action_menu<M>(
     items: impl IntoIterator<Item = MenuItem<M>>,
 ) -> (El, Option<M>) {
     action_menu_at(ui, t, anchor, MenuPlace::default(), open, items)
+}
+
+/// A cursor-anchored context menu pinned at layout-space `pos` (via [`Pin::at`], flipping and
+/// clamping cleanly inside the viewport) while `*open`. Returns the floating menu element and the
+/// message of the picked item.
+///
+/// Reuses [`action_menu_at`]'s rendering, submenu hover-intent, keyboard navigation, and
+/// Escape / outside-click dismissal.
+pub fn context_menu<M>(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    pos: impl Into<MenuPlace>,
+    open: &mut bool,
+    items: impl IntoIterator<Item = MenuItem<M>>,
+) -> (El, Option<M>) {
+    action_menu_at(ui, t, id, pos.into(), open, items)
 }
 
 /// An [`action_menu`] with a [`MenuPlace`].
@@ -537,7 +574,7 @@ fn draw<M>(
         let menu = if depth > 0 {
             body.pin(Pin::to(level.base.as_str()).right())
         } else if let Some(at) = place.at {
-            body.overlay_at(at.x, at.y)
+            body.pin(Pin::at((at.x, at.y)))
         } else {
             let width = ui.rect(base).map_or(0.0, |r| r.w);
             let pin = Pin::to(base.as_str()).below();

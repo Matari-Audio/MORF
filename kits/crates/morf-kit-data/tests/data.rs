@@ -1,17 +1,12 @@
-//! Integration tests for `morf-kit-data` meters, waveforms, curves, tiles, rulers, lists and splitters.
+//! Integration tests for `morf-kit-data` meters, waveforms, curves, bars and scales.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use morf::prelude::{Len, block, col};
+use morf::prelude::{Align, Len, row};
+use morf_kit::testing::{Bench, pixel};
 use morf_kit::{Tokens, Tone};
 use morf_kit_data::*;
-use std::time::Duration;
-
-use morf::prelude::Vec2;
-use morf::prelude::{Align, row};
-use morf_kit::label;
-use morf_kit::testing::{Bench, centre, pixel};
 
 /// Axiom: the meter ballistics follow their documented rates: the bar falls 24 dB/s from the
 /// peak, the hold line sits 1.5 s then falls 20 dB/s, and both stop at the floor, where the
@@ -219,154 +214,6 @@ fn curve_runs_through_its_points() {
             );
         }
     }
-}
-
-/// Axiom: each tile covers its fractions of the rect in its tone and leaves the rest, at 1x
-/// and 2x; a tile past the edge is cut there.
-#[test]
-fn tiles_cover_their_fractions() {
-    let t = Tokens::default();
-    let rects: Arc<[[f32; 4]]> = Arc::from(vec![
-        [0.1, 0.4, 0.1, 0.3],
-        [0.5, 0.9, 0.6, 0.9],
-        [0.8, 1.5, 0.0, 0.2],
-    ]);
-    let side = t.size.knob * 4.0;
-    let mut b = Bench::new((side * 2.0, side * 2.0));
-    let mut build = |_: &mut morf::Ui| {
-        row([row([tiles(&t, rects.clone(), Tone::Danger)])
-            .w(side)
-            .h(side)
-            .id("tiles")])
-        .pad(t.space.m)
-    };
-    b.frame(Default::default(), &mut build);
-    let r = b.rect("tiles");
-    let near = |a: [u8; 4], w: [u8; 4]| a.iter().zip(w).take(3).all(|(g, w)| g.abs_diff(w) <= 2);
-    let danger = t.color.danger.to_srgb_rgba8();
-    for scale in [1.0, 2.0] {
-        let px = b.render(scale);
-        let at = |fx: f32, fy: f32| pixel(&px, (r.x + r.w * fx) * scale, (r.y + r.h * fy) * scale);
-        let empty = pixel(&px, (r.x + r.w * 1.5) * scale, (r.y + r.h * 0.5) * scale);
-        for (fx, fy) in [(0.25, 0.2), (0.7, 0.75), (0.95, 0.1)] {
-            assert!(near(at(fx, fy), danger), "{scale}x inside at ({fx}, {fy})");
-        }
-        for (fx, fy) in [
-            (0.05, 0.2),
-            (0.45, 0.2),
-            (0.25, 0.5),
-            (0.7, 0.5),
-            (0.95, 0.3),
-        ] {
-            assert!(near(at(fx, fy), empty), "{scale}x outside at ({fx}, {fy})");
-        }
-    }
-}
-
-/// Axiom: a ruler draws each tick at its fraction of the width and nothing between ticks
-/// below the labels.
-#[test]
-fn ruler_ticks_sit_at_their_fraction() {
-    let t = Tokens::default();
-    let ticks = [0.0_f32, 0.25, 0.5, 0.75];
-    let w = t.size.knob * 8.0;
-    let mut b = Bench::new((w * 1.5, t.size.knob * 2.0));
-    let mut build = |_: &mut morf::Ui| {
-        let labels = ticks.iter().map(|&f| (f, format!("{f}"))).collect();
-        row([row([ruler(&t, labels).id("ruler")]).w(w)]).pad(t.space.m)
-    };
-    b.frame(Default::default(), &mut build);
-    let r = b.rect("ruler");
-    let px = b.render(1.0);
-    let y = r.y + r.h - 1.0;
-    let empty = pixel(&px, r.x + r.w * 0.125, y);
-    let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).take(3).all(|(x, y)| x.abs_diff(y) <= 24);
-    for f in ticks {
-        let x = (r.x + f * r.w).round() + 0.5;
-        let got = pixel(&px, x, y);
-        assert!(!near(got, empty), "a tick at {f}: {got:?} vs {empty:?}");
-    }
-    for f in [0.125_f32, 0.375, 0.625, 0.875] {
-        let got = pixel(&px, r.x + f * r.w, y);
-        assert!(near(got, empty), "no tick at {f}");
-    }
-}
-
-/// Axiom: a virtual list builds only the rows in view (and one either side), and row `i` sits
-/// `i` rows below the list's top less the scroll, before and after a scroll.
-#[test]
-fn list_builds_the_rows_in_view_at_their_place() {
-    let t = Tokens::default();
-    let (count, row_h) = (10_000_usize, t.size.control);
-    let height = row_h * 10.0;
-    let mut b = Bench::new((t.size.knob * 4.0, height * 2.0));
-    let built = std::cell::RefCell::new(Vec::new());
-    let mut build = |ui: &mut morf::Ui| {
-        built.borrow_mut().clear();
-        let l = list(ui, "log", count, row_h, |i| {
-            built.borrow_mut().push(i);
-            label(&t, format!("{i}")).el().id(format!("row{i}"))
-        });
-        col([col([l]).h(height)]).pad(t.space.m)
-    };
-    b.frame(Default::default(), &mut build);
-    b.frame(Default::default(), &mut build);
-    for scroll in [0.0, row_h * 4321.5] {
-        b.ui.set_scroll_y("log", scroll);
-        b.frame(Default::default(), &mut build);
-        b.frame(Default::default(), &mut build);
-        let top = b.rect("log").y;
-        let rows = built.borrow().clone();
-        assert!(rows.len() <= 13, "{} rows built at {scroll}", rows.len());
-        let first_seen = (scroll / row_h).floor() as usize;
-        assert!(rows.contains(&first_seen) && rows.contains(&(first_seen + 9)));
-        let at = b.rect(&format!("row{first_seen}")).y;
-        let want = top + first_seen as f32 * row_h - b.ui.scroll_y("log");
-        assert!(
-            (at - want).abs() < 0.5,
-            "row {first_seen} at {at}, want {want}"
-        );
-    }
-}
-
-/// Axiom: a splitter moves its fraction by its drag travel over the shared extent, and stops
-/// at `min` from either end.
-#[test]
-fn splitter_moves_by_its_travel_and_stops_at_min() {
-    let t = Tokens::default();
-    let extent = t.size.knob * 8.0;
-    let frac = std::cell::Cell::new(0.5_f32);
-    let mut b = Bench::new((t.size.knob * 4.0, extent * 1.5));
-    let mut build = |ui: &mut morf::Ui| {
-        let mut f = frac.get();
-        let (_, handle) = splitter(ui, &t, "split", &mut f, extent, 0.2, false);
-        frac.set(f);
-        col([
-            block(Len::Pct(100.0), 0.0).basis(0.0).grow(f),
-            handle,
-            block(Len::Pct(100.0), 0.0).basis(0.0).grow(1.0 - f),
-        ])
-        .h(extent)
-        .w(t.size.knob * 2.0)
-    };
-    b.frame(Default::default(), &mut build);
-    let start = centre(b.rect("split"));
-    let step = extent / 10.0;
-    b.press(start, &mut build);
-    b.move_held(Vec2::new(start.x, start.y + step), false, &mut build);
-    b.move_held(Vec2::new(start.x, start.y + 2.0 * step), false, &mut build);
-    assert!(
-        (frac.get() - 0.7).abs() < 0.02,
-        "moved by its travel: {}",
-        frac.get()
-    );
-    b.move_held(Vec2::new(start.x, start.y + 9.0 * step), false, &mut build);
-    b.release(Vec2::new(start.x, start.y + 9.0 * step), &mut build);
-    assert!(
-        (frac.get() - 0.8).abs() < 1e-6,
-        "stops at 1 - min: {}",
-        frac.get()
-    );
 }
 
 /// Axiom: bar `i` is lit from the bottom up to `level` of its height in its own colour and

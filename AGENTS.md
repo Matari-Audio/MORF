@@ -25,7 +25,7 @@ Applications built on MORF share one look. The framework and kits own it; an app
 8. **No raw pixels in editors:** intrinsic size, then `Compact`, `Regular` or `Hero`. Resizing reflows.
 
 Rules for framework and kit work:
-- These primitives are live at `HEAD`: `morf_theme::{ThemeSpec, derive, ColorTokens, Plane, PlaneRole, AccentScope}`, `morf_kit::{Skin, Rhythm, concentric, container::*, behavior::*}`, `morf_kit_shell::{shell_bar, plugin_shell}`, `morf_kit_data::{SpectrumView, Ballistics, Trigger}`, `morf_kit::AxisScale`, `morf_kit_curve`, `morf_kit_mod`, `morf_kit_rack`, and `morf_kit_timeline`. Extend them rather than adding a second system beside them.
+- These primitives are live at `HEAD`: `morf_theme::{ThemeSpec, derive, ColorTokens, Plane, PlaneRole, AccentScope}`, `morf_kit::{Skin, Rhythm, concentric, container::*, behavior::*}`, `morf_kit_shell::{shell_bar, plugin_shell}`, `morf_kit_data::{SpectrumView, Ballistics, Trigger}`, `morf_kit::{AxisScale, format_seconds, format_samples, format_beats}`, `morf_kit_curve`, and `morf_kit_mod`. Extend them rather than adding a second system beside them.
 - Interaction goes through one `Behavior` engine (`morf_kit::behavior`). Every gesture ends in exactly one commit or cancel. Shared editors (`CurveEditor`, `Timeline`, `ModGraphState`, `Rack`), `History`, `PresetLibrary`, and `PluginShellOverlay` are generic: they take data, IDs and closures, never an option named after one application.
 - Promote a component to a kit when two applications need it.
 - `morf-kit-classic` and `morf-kit-classic-compat` are deleted. Add no imports or dependencies.
