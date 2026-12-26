@@ -18,11 +18,9 @@ use morf::prelude::{
     Align, Color, Cursor, Edit, El, Id, Justify, M, Role, S, Ui, block, body, caption, col, row,
 };
 use morf_os::shell::{MAX_DOCK_THICKNESS_PX, MIN_DOCK_THICKNESS_PX};
-use morf_os::{Backdrop, DockEdge, DockOptions, WakeHandle};
+use morf_os::{Backdrop, DockEdge, DockOptions, ParentWindow, WakeHandle};
 #[cfg(target_os = "macos")]
-use morf_os::{
-    MainThreadPump, MainThreadStep, MainThreadWaker, NativeWindow, ParentWindow, WindowOpenOptions,
-};
+use morf_os::{MainThreadPump, MainThreadStep, MainThreadWaker, NativeWindow, WindowOpenOptions};
 
 use crate::plugin::{DetachedSpec, PluginEditor, lock_unpoison};
 
@@ -259,8 +257,8 @@ pub(crate) struct DockShared {
     any_open: AtomicBool,
     shut_down: AtomicBool,
     wake_deferred: AtomicBool,
-    /// Last known native display backing scale factor (bitcast `f64`), used when opening
-    /// macOS `TopLevelKind::Utility` panels so physical open dimensions match backing scale.
+    /// Last known native display backing scale factor (bitcast `f64`), supplied as `open_scale`
+    /// to [`crate::plugin::build_editor_state`] when opening detached macOS utility panels.
     display_scale_bits: AtomicU64,
     #[cfg(target_os = "macos")]
     mac_epoch: AtomicU64,
@@ -1412,39 +1410,43 @@ fn open_detached_on_worker(
     context: PluginContext,
     on_closed: Arc<dyn Fn() + Send + Sync>,
 ) -> bool {
-    match (p.policy, p.mode) {
-        (_, EditorMode::Embedded) => false,
-        (BackendPolicy::Headless { work_area }, EditorMode::Floating) => {
-            ed.open_floating_headless_with(context, p.title, work_area, on_closed)
+    let dock = match p.mode {
+        EditorMode::Embedded => return false,
+        EditorMode::Floating => None,
+        EditorMode::Docked(edge) => {
+            Some(DockOptions::new(edge, p.thickness_pt, p.output).with_namespace(p.namespace))
         }
-        (BackendPolicy::Headless { work_area }, EditorMode::Docked(edge)) => {
-            let dock = DockOptions::new(edge, p.thickness_pt, p.output).with_namespace(p.namespace);
-            ed.open_docked_headless(context, p.title, dock, work_area, on_closed)
+    };
+    let open = |ed: &mut PluginEditor, parent, dock, wa| {
+        ed.open_top_level_parent(
+            parent,
+            context.clone(),
+            p.title,
+            dock,
+            wa,
+            Arc::clone(&on_closed),
+        )
+    };
+    match (p.policy, p.host_backend) {
+        (BackendPolicy::Headless { work_area }, _) => {
+            open(ed, ParentWindow::Headless, dock, work_area)
         }
-        (BackendPolicy::OsNative, EditorMode::Docked(edge)) => {
-            let dock = DockOptions::new(edge, p.thickness_pt, p.output).with_namespace(p.namespace);
-            if p.host_backend == HostDisplayBackend::Headless {
-                ed.open_docked_headless(context, p.title, dock, None, on_closed)
-            } else {
-                ed.open_docked(context, p.title, dock, on_closed)
-            }
+        (BackendPolicy::OsNative, HostDisplayBackend::Headless) => {
+            open(ed, ParentWindow::Headless, dock, None)
         }
-        (BackendPolicy::OsNative, EditorMode::Floating) => match p.host_backend {
-            HostDisplayBackend::Headless => {
-                ed.open_floating_headless_with(context, p.title, None, on_closed)
-            }
-            HostDisplayBackend::Wayland => {
-                (ed.supports_floating_wayland()
-                    && ed.open_floating_wayland(context.clone(), p.title, Arc::clone(&on_closed)))
-                    || ed.open_floating(context, p.title, on_closed)
-            }
-            HostDisplayBackend::X11 => {
-                (ed.supports_floating_x11()
-                    && ed.open_floating_x11(context.clone(), p.title, Arc::clone(&on_closed)))
-                    || ed.open_floating(context, p.title, on_closed)
-            }
-            HostDisplayBackend::DefaultOs => ed.open_floating(context, p.title, on_closed),
-        },
+        (BackendPolicy::OsNative, HostDisplayBackend::Wayland)
+            if dock.is_none() && cfg!(target_os = "linux") =>
+        {
+            open(ed, ParentWindow::Wayland(0), None, None)
+                || ed.open_top_level(context, p.title, None, on_closed)
+        }
+        (BackendPolicy::OsNative, HostDisplayBackend::X11)
+            if dock.is_none() && cfg!(target_os = "linux") =>
+        {
+            open(ed, ParentWindow::X11(0), None, None)
+                || ed.open_top_level(context, p.title, None, on_closed)
+        }
+        _ => ed.open_top_level(context, p.title, dock, on_closed),
     }
 }
 
@@ -1728,25 +1730,19 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
                 let dock_ctrl = EditorDock {
                     shared: Arc::clone(&shared_init),
                 };
-                crate::plugin::build_editor_state_full(
-                    win,
-                    init_sz,
-                    init_min,
-                    if target.is_docked() { None } else { spec.max },
-                    open_scale,
-                    None,
-                    if target.is_docked() {
-                        None
-                    } else {
-                        spec.host_bounds
-                    },
-                    Some(&spec.bounds_handle),
-                    Some(dock_ctrl),
-                    true,
-                    false,
-                    ctx,
-                    &*spec.build,
-                )
+                let cfg = crate::plugin::EditorOpenConfig {
+                    size: init_sz,
+                    min: init_min,
+                    max: (!target.is_docked()).then_some(spec.max).flatten(),
+                    scale: open_scale,
+                    host_scale_override: None,
+                    host_bounds: (!target.is_docked()).then_some(spec.host_bounds).flatten(),
+                    bounds_handle: spec.bounds_handle.clone(),
+                    dock: Some(dock_ctrl),
+                    is_top_level: true,
+                    embedded_dock_stub: false,
+                };
+                crate::plugin::build_editor_state(win, &cfg, ctx, &*spec.build)
             });
             match built {
                 Ok((ed, mgr, win_handle, actual_sz)) => {
