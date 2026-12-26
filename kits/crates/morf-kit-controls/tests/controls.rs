@@ -1336,7 +1336,7 @@ fn knob_face_cap_shadow_darkens_below_donut_and_disables_at_zero() {
 }
 
 #[test]
-fn knob_face_ticks_render_rest_active_and_suppress_above_max_ticks() {
+fn knob_face_ticks_render_rest_active_and_decimate_above_max_ticks() {
     let t = Tokens::obsidian();
     let ring = Color::from_hex(0x9096A4);
     let style = KnobStyle {
@@ -1344,12 +1344,13 @@ fn knob_face_ticks_render_rest_active_and_suppress_above_max_ticks() {
         pointer: None,
         ..KnobStyle::obsidian()
     };
-    let render = |ticks: Option<(&[f32], bool)>| {
+    let render = |ticks: Option<(&[f32], bool)>, hover: f32| {
         let mut b = Bench::new((140.0, 140.0));
         let mut build = |_: &mut morf::Ui| {
             let mut k = knob_face(&t, 0.20)
                 .style(style)
                 .ring_color(ring)
+                .hover(hover)
                 .size(100.0);
             if let Some((at, active)) = ticks {
                 k = k.ticks(at, active);
@@ -1364,21 +1365,26 @@ fn knob_face_ticks_render_rest_active_and_suppress_above_max_ticks() {
         (b.rect("kf"), b.render(2.0))
     };
 
+    let landmarks = [0.25, 0.5];
     let marks = [0.0, 0.25, 0.5, 0.75, 1.0];
-    let too_many: Vec<f32> = (0..=MAX_TICKS)
+    let over_max: Vec<f32> = (0..=MAX_TICKS)
         .map(|i| i as f32 / MAX_TICKS as f32)
         .collect();
-    let (r, px_plain) = render(None);
-    let (_, px_rest) = render(Some((&marks, false)));
-    let (_, px_active) = render(Some((&marks, true)));
-    let (_, px_dense) = render(Some((&too_many, true)));
+    let (r, px_plain) = render(None, 0.0);
+    let (_, px_rest_landmark) = render(Some((&landmarks, false)), 0.0);
+    let (_, px_rest_many) = render(Some((&marks, false)), 0.0);
+    let (_, px_hover_many) = render(Some((&marks, false)), 1.0);
+    let (_, px_active) = render(Some((&marks, true)), 0.0);
+    let (_, px_dense) = render(Some((&over_max, true)), 0.0);
 
     let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
     let rad = r.w.min(r.h) * 0.5;
-    // Tick at 0.5 (12 o'clock) crosses r = 0.52 * rad on the donut ring.
-    let p = on_sweep(c, rad * 0.52, 0.5);
+    // Inlaid dot at 0.5 (12 o'clock) sits on the donut ring at r = (dr + dw * 0.22) * rad = 0.5572 * rad.
+    let p = on_sweep(c, rad * (0.50 + 0.26 * 0.22), 0.5);
     let plain = pixel(&px_plain, p.x * 2.0, p.y * 2.0);
-    let rest = pixel(&px_rest, p.x * 2.0, p.y * 2.0);
+    let rest = pixel(&px_rest_landmark, p.x * 2.0, p.y * 2.0);
+    let rest_many = pixel(&px_rest_many, p.x * 2.0, p.y * 2.0);
+    let hover_many = pixel(&px_hover_many, p.x * 2.0, p.y * 2.0);
     let active = pixel(&px_active, p.x * 2.0, p.y * 2.0);
     let dense = pixel(&px_dense, p.x * 2.0, p.y * 2.0);
 
@@ -1389,15 +1395,23 @@ fn knob_face_ticks_render_rest_active_and_suppress_above_max_ticks() {
     );
     assert!(
         !near(rest, plain, 10),
-        "resting tick notch must visibly contrast against ring {plain:?}, got {rest:?}"
+        "resting landmark tick must visibly contrast against ring {plain:?}, got {rest:?}"
+    );
+    assert_eq!(
+        rest_many, plain,
+        ">2 resting detents must stay hidden at rest until hover/drag/snap"
+    );
+    assert!(
+        !near(hover_many, plain, 10),
+        ">2 detents must reveal cleanly on hover: hover_many={hover_many:?}, plain={plain:?}"
     );
     assert!(
         !near(active, rest, 20) && !near(active, plain, 20),
-        "active tick notch must draw brighter accent core than rest: active={active:?}, rest={rest:?}, plain={plain:?}"
+        "active tick notch must draw brighter than rest: active={active:?}, rest={rest:?}, plain={plain:?}"
     );
-    assert_eq!(
-        dense, plain,
-        "more than MAX_TICKS ({MAX_TICKS}) ticks must draw none"
+    assert!(
+        !near(dense, plain, 20),
+        "more than MAX_TICKS ({MAX_TICKS}) ticks must decimate cleanly and remain visible: dense={dense:?}, plain={plain:?}"
     );
 }
 

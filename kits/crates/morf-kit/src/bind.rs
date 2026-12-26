@@ -238,7 +238,7 @@ impl<P: Param + Copy> Value for Bound<'_, P> {
             |p| info.range.normalize(p),
             &spec,
             mods.command(),
-            mods.alt,
+            mods.alt || (mods.shift && !mods.command()),
         );
         match outcome.mode {
             SnapMode::Free => None,

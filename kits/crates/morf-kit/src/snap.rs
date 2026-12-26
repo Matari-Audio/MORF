@@ -1,16 +1,16 @@
 //! Semantic snapping and soft detents for normalized `0..=1` controls.
 //!
 //! A [`SnapSpec`] separates soft resting detents (sticky landmarks while dragging normally) from
-//! coarse snap grids (quantized musical/engineering stops while holding Ctrl/Cmd). Holding Alt
-//! bypasses both so fine values right beside a detent remain reachable.
+//! coarse snap grids (quantized musical/engineering stops while holding Ctrl/Cmd). Holding Alt or
+//! Shift bypasses detents so fine values right beside a detent remain smoothly reachable.
 
 use std::borrow::Cow;
 
 use crate::value_core;
 
-/// Default capture radius for resting detents in normalized `0..=1` travel (~5 px on a 160 px
+/// Default capture radius for resting detents in normalized `0..=1` travel (~2.4 px on a 160 px
 /// knob throw: noticeable without trapping adjacent values).
-pub const DEFAULT_CAPTURE_RADIUS: f64 = 0.04;
+pub const DEFAULT_CAPTURE_RADIUS: f64 = 0.015;
 
 /// Maximum number of ticks [`coarse_ticks`] emits before treating a grid as too dense to paint
 /// (accommodates `±24` semitones = 49 stops).
@@ -235,12 +235,14 @@ pub struct SnapOutcome {
 
 /// Resolves snapping for normalized `norm` given plain/norm conversions and `spec`.
 ///
-/// - `bypass_detents` (Alt): returns `Free` with no detent or grid applied.
+/// - `bypass_detents` (Alt or Shift): returns `Free` with no detent or grid applied.
 /// - `coarse` (Ctrl/Cmd): evaluates bracketing grid candidates and all detents in the same
 ///   normalized-space distance metric (`|to_norm(cand) - norm|`), ensuring monotonic, idempotent
 ///   snapping even on logarithmic scales with custom detents.
-/// - Otherwise: sticks to the nearest detent within `spec.capture_radius`, returning `Detent`,
-///   or passes through as `Free`.
+/// - Otherwise: sticks to the nearest detent within its effective capture radius
+///   (`spec.capture_radius`, capped at `0.25 * nearest_neighbor_dist` when two or more distinct
+///   detents exist so adjacent detents never overlap), returning `Detent`, or passes through as
+///   `Free`.
 #[must_use]
 pub fn snap_norm(
     norm: f64,
@@ -332,8 +334,8 @@ pub fn snap_norm(
                 continue;
             }
             let n = to_norm(detent);
-            if (0.0..=1.0).contains(&n) {
-                consider_norm(n, &mut best);
+            if n.is_finite() && (valid_bounds || (0.0..=1.0).contains(&n)) {
+                consider_norm(n.clamp(0.0, 1.0), &mut best);
             }
         }
 
@@ -350,25 +352,65 @@ pub fn snap_norm(
     }
 
     if !spec.detents.is_empty() && spec.capture_radius.is_finite() && spec.capture_radius > 0.0 {
-        let mut nearest_detent: Option<(f64, f64)> = None;
-        for &detent in spec.detents.iter() {
+        let lo = to_plain(0.0);
+        let hi = to_plain(1.0);
+        let (min, max) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let valid_bounds = min.is_finite() && max.is_finite() && max > min;
+        let slack = if valid_bounds {
+            (max - min) * 1e-9
+        } else {
+            0.0
+        };
+        let norm_of = |detent: f64| -> Option<f64> {
             if !detent.is_finite() {
-                continue;
+                return None;
+            }
+            if valid_bounds && (detent < min - slack || detent > max + slack) {
+                return None;
             }
             let n = to_norm(detent);
-            if !(0.0..=1.0).contains(&n) {
-                continue;
+            if n.is_finite() && (valid_bounds || (0.0..=1.0).contains(&n)) {
+                Some(n.clamp(0.0, 1.0))
+            } else {
+                None
             }
+        };
+
+        // Pass 1: any capturing detent (effective radius <= 0.25 * nearest neighbor gap) is
+        // mathematically guaranteed to be the strictly nearest detent to `norm`.
+        let mut nearest: Option<(f64, f64)> = None;
+        for &detent in spec.detents.iter() {
+            let Some(n) = norm_of(detent) else {
+                continue;
+            };
             let dist = (n - norm).abs();
-            if dist <= spec.capture_radius && nearest_detent.is_none_or(|(_, d)| dist < d) {
-                nearest_detent = Some((n, dist));
+            if nearest.is_none_or(|(_, d)| dist < d) {
+                nearest = Some((n, dist));
             }
         }
-        if let Some((landed, _)) = nearest_detent {
-            return SnapOutcome {
-                norm: landed,
-                mode: SnapMode::Detent,
+
+        // Pass 2: find the nearest distinct neighbor to cap effective capture radius.
+        if let Some((landed, dist)) = nearest {
+            let mut nearest_neighbor: Option<f64> = None;
+            for &detent in spec.detents.iter() {
+                let Some(other) = norm_of(detent) else {
+                    continue;
+                };
+                let gap = (other - landed).abs();
+                if gap > 1e-9 && nearest_neighbor.is_none_or(|best_gap| gap < best_gap) {
+                    nearest_neighbor = Some(gap);
+                }
+            }
+            let effective_radius = match nearest_neighbor {
+                Some(gap) => spec.capture_radius.min(0.25 * gap),
+                None => spec.capture_radius,
             };
+            if dist <= effective_radius + 1e-12 {
+                return SnapOutcome {
+                    norm: landed,
+                    mode: SnapMode::Detent,
+                };
+            }
         }
     }
 
@@ -556,17 +598,100 @@ mod tests {
         let (to_plain, to_norm) = lin(-1.0, 1.0);
         let spec = SnapSpec::bipolar_unit();
 
-        let near = snap_norm(0.52, &to_plain, &to_norm, &spec, false, false);
+        let near = snap_norm(0.51, &to_plain, &to_norm, &spec, false, false);
         assert_eq!(near.mode, SnapMode::Detent);
         assert!((near.norm - 0.5).abs() < 1e-9);
 
-        let bypassed = snap_norm(0.52, &to_plain, &to_norm, &spec, false, true);
+        let bypassed = snap_norm(0.51, &to_plain, &to_norm, &spec, false, true);
         assert_eq!(bypassed.mode, SnapMode::Free);
-        assert!((bypassed.norm - 0.52).abs() < 1e-9);
+        assert!((bypassed.norm - 0.51).abs() < 1e-9);
+
+        // Outside the tightened 0.015 default capture radius is free travel.
+        let just_outside = snap_norm(0.52, &to_plain, &to_norm, &spec, false, false);
+        assert_eq!(just_outside.mode, SnapMode::Free);
+        assert!((just_outside.norm - 0.52).abs() < 1e-9);
 
         let outside = snap_norm(0.60, &to_plain, &to_norm, &spec, false, false);
         assert_eq!(outside.mode, SnapMode::Free);
         assert!((outside.norm - 0.60).abs() < 1e-9);
+    }
+
+    #[test]
+    fn adjacent_detents_cap_capture_radius_to_quarter_gap_with_half_free_travel() {
+        let (to_plain, to_norm) = lin(0.0, 1.0);
+        // Gap = 0.048 -> effective radius <= 0.25 * 0.048 = 0.012 (< DEFAULT_CAPTURE_RADIUS 0.015).
+        let spec = SnapSpec::default().detents(&[0.349, 0.301][..]);
+
+        // Inside 0.012 of each detent captures cleanly.
+        let cap_lo = snap_norm(0.301 + 0.011, &to_plain, &to_norm, &spec, false, false);
+        assert_eq!(cap_lo.mode, SnapMode::Detent);
+        assert!((cap_lo.norm - 0.301).abs() < 1e-9);
+
+        let cap_hi = snap_norm(0.349 - 0.011, &to_plain, &to_norm, &spec, false, false);
+        assert_eq!(cap_hi.mode, SnapMode::Detent);
+        assert!((cap_hi.norm - 0.349).abs() < 1e-9);
+
+        // Beyond 0.012 from either detent: >= 50% of the gap (0.313..0.337) is smooth free travel.
+        let mut free_samples = 0usize;
+        let total = 48usize;
+        for i in 1..total {
+            let n = 0.301 + (0.349 - 0.301) * (i as f64 / total as f64);
+            let out = snap_norm(n, &to_plain, &to_norm, &spec, false, false);
+            if out.mode == SnapMode::Free {
+                free_samples += 1;
+            }
+            if n > 0.3135 && n < 0.3365 {
+                assert_eq!(
+                    out.mode,
+                    SnapMode::Free,
+                    "center half of gap must remain smooth free travel at {n}"
+                );
+            }
+        }
+        assert!(
+            free_samples * 2 >= total - 2,
+            "expected at least ~50% free travel in gap, got {free_samples}/{total}"
+        );
+
+        // Duplicate detents must not collapse the capture radius to zero.
+        let dup_spec = SnapSpec::default().detents(&[0.5, 0.5][..]);
+        let dup_cap = snap_norm(0.51, &to_plain, &to_norm, &dup_spec, false, false);
+        assert_eq!(dup_cap.mode, SnapMode::Detent);
+        assert!((dup_cap.norm - 0.5).abs() < 1e-9);
+
+        // Mixed gaps: isolated detent keeps full DEFAULT_CAPTURE_RADIUS while close pair shrinks.
+        let mixed = SnapSpec::default().detents(&[0.10, 0.50, 0.52][..]);
+        assert_eq!(
+            snap_norm(0.114, &to_plain, &to_norm, &mixed, false, false).mode,
+            SnapMode::Detent
+        );
+        assert_eq!(
+            snap_norm(0.504, &to_plain, &to_norm, &mixed, false, false).mode,
+            SnapMode::Detent
+        );
+        assert_eq!(
+            snap_norm(0.506, &to_plain, &to_norm, &mixed, false, false).mode,
+            SnapMode::Free
+        );
+
+        // Endpoint rounding overshoot (1.0 + 1e-12) must clamp to 1.0 rather than dropping the detent.
+        let overshoot_spec = SnapSpec::default().detents(&[1.0][..]);
+        let overshoot = snap_norm(
+            0.995,
+            |n| n,
+            |p| {
+                if (p - 1.0).abs() < 1e-12 {
+                    1.0 + 1e-12
+                } else {
+                    p
+                }
+            },
+            &overshoot_spec,
+            false,
+            false,
+        );
+        assert_eq!(overshoot.mode, SnapMode::Detent);
+        assert_eq!(overshoot.norm, 1.0);
     }
 
     /// Law: every tick emitted by `coarse_ticks` is a fixed point of `snap_norm(..., coarse=true)`,
