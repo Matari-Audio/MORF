@@ -408,6 +408,116 @@ pub const fn swapchain_wait_stage_mask(direct_copy: bool) -> vk::PipelineStageFl
     }
 }
 
+/// Bounded number of frames to keep probing a fixed-extent WSI surface (`current_extent != u32::MAX`)
+/// after a viewport change before concluding the window manager permanently clamped the extent.
+const FIXED_EXTENT_RECHECK_BUDGET: u8 = 30;
+
+/// Unified 1:1 present geometry shared by `record_copy` and `record_post`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PresentGeometry {
+    /// Clamped destination/copy/scissor rect `[0, 0, min(vp.w, out.w), min(vp.h, out.h)]`.
+    scissor: [u32; 4],
+    /// True when the present surface extends beyond the rendered viewport on X or Y.
+    uncovered: bool,
+    /// 1:1 reciprocal target capacity `[1.0 / target_cap[0].max(1), 1.0 / target_cap[1].max(1)]`.
+    inv_target_cap: [f32; 2],
+}
+
+#[inline]
+#[must_use]
+fn compute_present_geometry(
+    viewport: [u32; 2],
+    out_extent: [u32; 2],
+    target_cap: [u32; 2],
+) -> PresentGeometry {
+    PresentGeometry {
+        scissor: [
+            0,
+            0,
+            viewport[0].min(out_extent[0]),
+            viewport[1].min(out_extent[1]),
+        ],
+        uncovered: out_extent[0] > viewport[0] || out_extent[1] > viewport[1],
+        inv_target_cap: [
+            1.0 / target_cap[0].max(1) as f32,
+            1.0 / target_cap[1].max(1) as f32,
+        ],
+    }
+}
+
+#[inline]
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Encodes a premultiplied linear target clear color into the exact RGBA clear value expected by
+/// `out` (`record_post` when `cfg.is_some()`, direct opaque LDR `record_copy` when `cfg.is_none()`).
+///
+/// Vulkan clear values are always in RGBA channel order: Vulkan automatically swizzles BGRA
+/// formats and applies hardware linear->sRGB conversion only when `srgb_hw == true`.
+#[must_use]
+fn encode_clear_for_output(
+    linear: [f32; 4],
+    cfg: Option<PresentConfig>,
+    srgb_hw: bool,
+    premul: bool,
+) -> [f32; 4] {
+    if let Some(post_cfg) = cfg {
+        let alpha = linear[3].clamp(0.0, 1.0);
+        let mut rgb = [0.0f32; 3];
+        for (dst, &ch) in rgb.iter_mut().zip(&linear[..3]) {
+            let straight = if alpha > 1e-6 {
+                ch.max(0.0) / alpha
+            } else {
+                0.0
+            };
+            let hdr = (straight * post_cfg.exposure).max(0.0);
+            let mapped = if hdr > 0.95 {
+                let over = hdr - 0.95;
+                (0.95 + 0.05 * (over / (0.05 + over))).clamp(0.0, 1.0)
+            } else {
+                hdr.clamp(0.0, 1.0)
+            };
+            let encoded = if srgb_hw {
+                mapped
+            } else {
+                linear_to_srgb_channel(mapped)
+            };
+            *dst = if premul { encoded * alpha } else { encoded };
+        }
+        [rgb[0], rgb[1], rgb[2], alpha]
+    } else {
+        let mut rgb = [0.0f32; 3];
+        for (dst, &ch) in rgb.iter_mut().zip(&linear[..3]) {
+            let c = ch.clamp(0.0, 1.0);
+            *dst = if srgb_hw {
+                c
+            } else {
+                linear_to_srgb_channel(c)
+            };
+        }
+        [rgb[0], rgb[1], rgb[2], 1.0]
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PostPassMode {
+    /// Discard full attachment (`LOAD_OP_DONT_CARE`), render and scissor over `[0, 0, w, h]`.
+    DiscardFull,
+    /// Clear full attachment (`LOAD_OP_CLEAR`) over `[0, 0, w, h]` with `clear`, then scissor draw to `scissor`.
+    ClearFull { clear: [f32; 4], scissor: [u32; 4] },
+    /// Load attachment (`LOAD_OP_LOAD`), render over `render_area`, scissor to `scissor`.
+    Load {
+        render_area: [u32; 4],
+        scissor: [u32; 4],
+    },
+}
+
 /// Whether `record_copy` overwrites every pixel of the swapchain image and may safely transition
 /// from `VK_IMAGE_LAYOUT_UNDEFINED` (discarding prior pixels and DCC metadata).
 ///
@@ -828,6 +938,12 @@ struct Swapchain {
     dirty: bool,
     surface_lost: bool,
     recheck: bool,
+    /// Bounded remaining frames to re-query a fixed-extent WSI surface after a viewport change
+    /// whose surface extent has not yet caught up.
+    recheck_frames: u8,
+    /// True when the last fixed-extent surface query (`caps.current_extent.width != u32::MAX`)
+    /// still differed from the requested viewport.
+    fixed_extent_mismatch: bool,
     /// Frames in a row that got no image from the window system.
     missed: u32,
     presents: u64,
@@ -1052,6 +1168,51 @@ fn apply_acquire_result(
     }
 }
 
+fn swapchain_needs_prepare(s: &Swapchain, viewport: [u32; 2]) -> bool {
+    s.surface_lost
+        || s.dirty
+        || s.recheck
+        || s.recheck_frames > 0
+        || s.requested != viewport
+        || (s.handle.is_null() && !s.surface.is_null())
+}
+
+fn seed_swapchain_prepare(s: &mut Swapchain, viewport: [u32; 2]) {
+    let viewport_changed = s.requested != viewport;
+    let was_null_handle = s.handle.is_null();
+    (s.requested, s.recheck) = (viewport, false);
+    if viewport_changed || was_null_handle {
+        s.recheck_frames = FIXED_EXTENT_RECHECK_BUDGET;
+        s.fixed_extent_mismatch = false;
+    }
+}
+
+fn apply_built_swapchain_extent(s: &mut Swapchain, cur_width: u32, extent: [u32; 2]) {
+    if cur_width == u32::MAX || extent == s.requested || extent.contains(&0) {
+        s.recheck_frames = 0;
+        s.fixed_extent_mismatch = false;
+    } else {
+        s.fixed_extent_mismatch = true;
+    }
+}
+
+fn reconcile_swapchain_extent(
+    s: &mut Swapchain,
+    cur_width: u32,
+    ext: [u32; 2],
+    viewport: [u32; 2],
+) -> bool {
+    let need_rebuild = ext != s.extent || (s.handle.is_null() && !ext.contains(&0));
+    if cur_width == u32::MAX || ext == viewport || ext.contains(&0) {
+        s.recheck_frames = 0;
+        s.fixed_extent_mismatch = false;
+    } else {
+        s.recheck_frames = s.recheck_frames.saturating_sub(1);
+        s.fixed_extent_mismatch = true;
+    }
+    need_rebuild
+}
+
 fn apply_queue_present_result(
     s: &mut Swapchain,
     device_loss: &DeviceLossGate,
@@ -1061,7 +1222,11 @@ fn apply_queue_present_result(
         Ok(suboptimal) => {
             s.presents += 1;
             s.recheck |= suboptimal;
-            Ok(morf_hal_core::PresentOutcome::Shown)
+            if !s.handle.is_null() && s.fixed_extent_mismatch && s.recheck_frames > 0 {
+                Ok(morf_hal_core::PresentOutcome::Retry)
+            } else {
+                Ok(morf_hal_core::PresentOutcome::Shown)
+            }
         }
         Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
             s.surface_lost = true;
@@ -1382,6 +1547,7 @@ pub struct VulkanDevice {
     target_format: vk::Format,
     quad_pipes: Vec<(vk::Format, u32, vk::Pipeline)>,
     opaque: bool,
+    last_clear_color: [f32; 4],
     hdr_until: u64,
     direct: bool,
     modules: [vk::ShaderModule; 6],
@@ -1751,6 +1917,7 @@ impl VulkanDevice {
             target_format: TARGET_FORMAT,
             quad_pipes: Vec::new(),
             opaque: false,
+            last_clear_color: [0.0, 0.0, 0.0, 1.0],
             hdr_until: 0,
             direct: false,
             modules: [vk::ShaderModule::null(); 6],
@@ -4220,6 +4387,9 @@ impl VulkanDevice {
                 .commands()
                 .iter()
                 .any(|c| matches!(c, crate::GpuCommand::BindShader(_, _)));
+        if let Some(c) = clear_color {
+            self.last_clear_color = c;
+        }
         if damage.is_none() || clear_color.is_some() {
             self.opaque = clear_color.is_some_and(|c| c[3] >= 1.0);
         }
@@ -5239,6 +5409,7 @@ impl VulkanDevice {
             return;
         };
         let full = record_copy_discards_swapchain(out.area, out.extent, tiles);
+        let geom = compute_present_geometry(viewport, out.extent, self.target_cap);
         let rest = if out.swap.is_some() {
             vk::ImageLayout::PRESENT_SRC_KHR
         } else {
@@ -5253,8 +5424,8 @@ impl VulkanDevice {
         };
         for &[x, y, rw, rh] in rects {
             let (w, h) = (
-                rw.min(viewport[0].saturating_sub(x)),
-                rh.min(viewport[1].saturating_sub(y)),
+                rw.min(geom.scissor[2].saturating_sub(x)),
+                rh.min(geom.scissor[3].saturating_sub(y)),
             );
             if w == 0 || h == 0 {
                 continue;
@@ -5280,8 +5451,62 @@ impl VulkanDevice {
                 break;
             }
         }
+        let old = record_copy_old_layout(
+            out.swap.is_some(),
+            self.post.presented,
+            out.area,
+            out.extent,
+            tiles,
+        );
+        let dst_src_access = if old == vk::ImageLayout::UNDEFINED || out.swap.is_some() {
+            vk::AccessFlags::empty()
+        } else {
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_WRITE
+        };
         if n == 0 {
-            if out.swap.is_some() {
+            if full && geom.uncovered {
+                image_barrier(
+                    d,
+                    cmd,
+                    out.image,
+                    [old, vk::ImageLayout::TRANSFER_DST_OPTIMAL],
+                    [dst_src_access, vk::AccessFlags::TRANSFER_WRITE],
+                    [
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                            | vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                    ],
+                );
+                let clear_val = vk::ClearColorValue {
+                    float32: encode_clear_for_output(
+                        self.last_clear_color,
+                        None,
+                        out.srgb_hw,
+                        false,
+                    ),
+                };
+                // SAFETY: recording buffer; `out.image` is live with `TRANSFER_DST` usage and in `TRANSFER_DST_OPTIMAL`.
+                unsafe {
+                    d.cmd_clear_color_image(
+                        cmd,
+                        out.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &clear_val,
+                        &[COLOR_RANGE],
+                    );
+                }
+                image_barrier(
+                    d,
+                    cmd,
+                    out.image,
+                    [vk::ImageLayout::TRANSFER_DST_OPTIMAL, rest],
+                    [vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty()],
+                    [
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    ],
+                );
+            } else if out.swap.is_some() {
                 if full {
                     image_barrier(
                         d,
@@ -5315,18 +5540,6 @@ impl VulkanDevice {
             }
             return;
         }
-        let old = record_copy_old_layout(
-            out.swap.is_some(),
-            self.post.presented,
-            out.area,
-            out.extent,
-            tiles,
-        );
-        let dst_src_access = if old == vk::ImageLayout::UNDEFINED || out.swap.is_some() {
-            vk::AccessFlags::empty()
-        } else {
-            vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_WRITE
-        };
         image_barrier(
             d,
             cmd,
@@ -5355,8 +5568,40 @@ impl VulkanDevice {
                 vk::PipelineStageFlags::TRANSFER,
             ],
         );
+        if full && geom.uncovered {
+            let clear_val = vk::ClearColorValue {
+                float32: encode_clear_for_output(self.last_clear_color, None, out.srgb_hw, false),
+            };
+            // SAFETY: recording buffer; `out.image` is live with `TRANSFER_DST` usage and in `TRANSFER_DST_OPTIMAL`.
+            unsafe {
+                d.cmd_clear_color_image(
+                    cmd,
+                    out.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear_val,
+                    &[COLOR_RANGE],
+                );
+            }
+            image_barrier(
+                d,
+                cmd,
+                out.image,
+                [
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                ],
+                [
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                ],
+                [
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                ],
+            );
+        }
         // SAFETY: recording buffer; the target (TRANSFER_SRC) and `out` (TRANSFER_DST) are live, same-size-class
-        // formats, and every region lies inside both (both allocations are at least the viewport).
+        // formats, and every region is clamped to `min(viewport, out.extent)` so it lies inside both images.
         unsafe {
             d.cmd_copy_image(
                 cmd,
@@ -5403,12 +5648,13 @@ impl VulkanDevice {
     /// `begin_present`) so `s.copy_dst` and `s.format` are up to date before selecting `ldr`.
     fn prepare_swapchain_for_viewport(&mut self, viewport: [u32; 2]) -> Result<(), FfiError> {
         self.reconcile_aborted_acquire();
-        // A new viewport or a suboptimal present asks the surface first: while the window system has not applied a
-        // resize yet, the surface keeps its old extent and a rebuild would recreate the same swapchain.
+        // A new viewport, suboptimal present, null minimized handle, or active fixed-extent recheck asks the
+        // surface first: while a fixed-extent WSI surface has not applied a resize yet, keep a bounded recheck
+        // budget so subsequent frames converge without rebuilding the same swapchain or spinning forever.
         if let (Some(wsi), Some(s)) = (self.wsi.clone(), self.swapchain.as_mut())
-            && (s.surface_lost || s.dirty || s.recheck || s.requested != viewport)
+            && swapchain_needs_prepare(s, viewport)
         {
-            (s.requested, s.recheck) = (viewport, false);
+            seed_swapchain_prepare(s, viewport);
             let immediate = s.surface_lost || s.dirty || s.surface.is_null();
             let need_rebuild = if immediate {
                 true
@@ -5418,7 +5664,13 @@ impl VulkanDevice {
                     .as_ref()
                     .ok_or(FfiError::Backend("swapchain"))?;
                 match self.surface_extent(&wsi, s_ref) {
-                    Ok((_, ext)) => ext != s_ref.extent,
+                    Ok((caps, ext)) => {
+                        let s_mut = self
+                            .swapchain
+                            .as_mut()
+                            .ok_or(FfiError::Backend("swapchain"))?;
+                        reconcile_swapchain_extent(s_mut, caps.current_extent.width, ext, viewport)
+                    }
                     Err(FfiError::Vulkan {
                         result: VK_ERROR_SURFACE_LOST_KHR,
                         ..
@@ -5438,12 +5690,19 @@ impl VulkanDevice {
                     Err(e) => return Err(e),
                 }
             };
-            if need_rebuild && let Err(e) = self.rebuild_swapchain() {
-                if is_fatal_vulkan_error(&e) {
-                    return Err(e);
-                }
-                if let Some(s) = self.swapchain.as_mut() {
-                    s.dirty = true;
+            if need_rebuild {
+                if let Err(e) = self.rebuild_swapchain() {
+                    if is_fatal_vulkan_error(&e) {
+                        return Err(e);
+                    }
+                    if let Some(s) = self.swapchain.as_mut() {
+                        s.dirty = true;
+                    }
+                } else if immediate
+                    && let Some(s) = self.swapchain.as_mut()
+                    && s.fixed_extent_mismatch
+                {
+                    s.recheck_frames = s.recheck_frames.saturating_sub(1);
                 }
             }
         }
@@ -5667,7 +5926,7 @@ impl VulkanDevice {
                     self.post_pipes[0],
                     sets[level],
                     push(e, if level == 0 { 0.0 } else { 1.0 }),
-                    None,
+                    PostPassMode::DiscardFull,
                 )?;
                 to_read(img.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
             }
@@ -5680,6 +5939,7 @@ impl VulkanDevice {
                     vk::PipelineStageFlags::FRAGMENT_SHADER
                         | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                 );
+                let full_rect = [0, 0, e[0], e[1]];
                 self.post_pass(
                     d,
                     cmd,
@@ -5687,7 +5947,10 @@ impl VulkanDevice {
                     self.post_pipes[1],
                     sets[set],
                     push(e, 2.0),
-                    Some([0, 0, e[0], e[1]]),
+                    PostPassMode::Load {
+                        render_area: full_rect,
+                        scissor: full_rect,
+                    },
                 )?;
                 to_read(img.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
             }
@@ -5713,12 +5976,39 @@ impl VulkanDevice {
                 | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                 | vk::PipelineStageFlags::TRANSFER,
         );
-        // The present samples the target at `frag * a.xy`: map the output onto the target's viewport, not its whole capacity.
-        let mut present = push(out.extent, 3.0);
-        for i in 0..2 {
-            present[i] *= extent[i] as f32 / self.target_cap[i].max(1) as f32;
-        }
+        // Sample the target 1:1 via `1.0 / target_cap` so live-resize extent mismatches never stretch.
+        let geom = compute_present_geometry(extent, out.extent, self.target_cap);
+        let mut present = push(self.target_cap.map(max1), 3.0);
+        present[0] = geom.inv_target_cap[0];
+        present[1] = geom.inv_target_cap[1];
         present[3] = if out.premul { 1.0 } else { 0.0 };
+        let pass_mode = if full && geom.uncovered {
+            PostPassMode::ClearFull {
+                clear: encode_clear_for_output(
+                    self.last_clear_color,
+                    Some(cfg),
+                    out.srgb_hw,
+                    out.premul,
+                ),
+                scissor: geom.scissor,
+            }
+        } else if full {
+            PostPassMode::DiscardFull
+        } else {
+            let sc_x0 = out.area[0].min(geom.scissor[2]);
+            let sc_y0 = out.area[1].min(geom.scissor[3]);
+            let sc_x1 = out.area[0].saturating_add(out.area[2]).min(geom.scissor[2]);
+            let sc_y1 = out.area[1].saturating_add(out.area[3]).min(geom.scissor[3]);
+            PostPassMode::Load {
+                render_area: out.area,
+                scissor: [
+                    sc_x0,
+                    sc_y0,
+                    sc_x1.saturating_sub(sc_x0),
+                    sc_y1.saturating_sub(sc_y0),
+                ],
+            }
+        };
         self.post_pass(
             d,
             cmd,
@@ -5726,7 +6016,7 @@ impl VulkanDevice {
             out.pipe,
             sets[if bloom { 5 } else { 6 }],
             present,
-            (!full).then_some(out.area),
+            pass_mode,
         )?;
         if out.swap.is_some() {
             image_barrier(
@@ -5768,7 +6058,7 @@ impl VulkanDevice {
     }
 
     /// One fullscreen-triangle Vulkan 1.1 render pass into `view` (resting in `COLOR_ATTACHMENT_OPTIMAL`):
-    /// `None` discards and redraws all of it; `Some([x, y, w, h])` loads it and redraws only that rect.
+    /// supports full discard, full clear + clamped scissor (for uncovered live-resize strips), and partial load.
     #[allow(clippy::too_many_arguments)]
     fn post_pass(
         &self,
@@ -5778,21 +6068,47 @@ impl VulkanDevice {
         pipe: vk::Pipeline,
         set: vk::DescriptorSet,
         push: [f32; 8],
-        load: Option<[u32; 4]>,
+        mode: PostPassMode,
     ) -> Result<(), FfiError> {
-        let [x, y, aw, ah] = load.unwrap_or([0, 0, w, h]);
-        if aw == 0 || ah == 0 {
+        let (render_area_arr, scissor_arr, load_op, clear_val) = match mode {
+            PostPassMode::DiscardFull => (
+                [0, 0, w, h],
+                [0, 0, w, h],
+                vk::AttachmentLoadOp::DONT_CARE,
+                [0.0; 4],
+            ),
+            PostPassMode::ClearFull { clear, scissor } => {
+                ([0, 0, w, h], scissor, vk::AttachmentLoadOp::CLEAR, clear)
+            }
+            PostPassMode::Load {
+                render_area,
+                scissor,
+            } => (render_area, scissor, vk::AttachmentLoadOp::LOAD, [0.0; 4]),
+        };
+        let [rx, ry, rw, rh] = render_area_arr;
+        if rw == 0 || rh == 0 {
             return Ok(());
         }
         // The rect lies inside the image (`PresentAges` clamps it), far below i32::MAX.
-        let area = vk::Rect2D {
+        let render_area = vk::Rect2D {
             offset: vk::Offset2D {
-                x: x as i32,
-                y: y as i32,
+                x: rx as i32,
+                y: ry as i32,
             },
             extent: vk::Extent2D {
-                width: aw,
-                height: ah,
+                width: rw,
+                height: rh,
+            },
+        };
+        let [sx, sy, sw, sh] = scissor_arr;
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D {
+                x: sx as i32,
+                y: sy as i32,
+            },
+            extent: vk::Extent2D {
+                width: sw,
+                height: sh,
             },
         };
         let vp = vk::Viewport {
@@ -5807,35 +6123,40 @@ impl VulkanDevice {
             device: d,
             cache: &self.rp_cache,
         };
-        let load_op = if load.is_some() {
-            vk::AttachmentLoadOp::LOAD
-        } else {
-            vk::AttachmentLoadOp::DONT_CARE
-        };
         let push_bytes = f32x8_to_bytes(push);
-        rp.begin(cmd, view, format, fb_extent, area, load_op, [0.0; 4])?;
-        // SAFETY: recording buffer of this device inside the live render pass; pipeline, post layout and set are live;
-        // the 32-byte push matches the post layout's fragment range; stack structs outlive the calls.
-        unsafe {
-            d.cmd_set_viewport(cmd, 0, &[vp]);
-            d.cmd_set_scissor(cmd, 0, &[area]);
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
-            d.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.post_pipe_layout,
-                0,
-                &[set],
-                &[],
-            );
-            d.cmd_push_constants(
-                cmd,
-                self.post_pipe_layout,
-                vk::ShaderStageFlags::FRAGMENT,
-                0,
-                &push_bytes,
-            );
-            d.cmd_draw(cmd, 3, 1, 0, 0);
+        rp.begin(
+            cmd,
+            view,
+            format,
+            fb_extent,
+            render_area,
+            load_op,
+            clear_val,
+        )?;
+        if sw > 0 && sh > 0 {
+            // SAFETY: recording buffer of this device inside the live render pass; pipeline, post layout and set are live;
+            // the 32-byte push matches the post layout's fragment range; stack structs outlive the calls.
+            unsafe {
+                d.cmd_set_viewport(cmd, 0, &[vp]);
+                d.cmd_set_scissor(cmd, 0, &[scissor]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.post_pipe_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    cmd,
+                    self.post_pipe_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &push_bytes,
+                );
+                d.cmd_draw(cmd, 3, 1, 0, 0);
+            }
         }
         rp.end(cmd);
         Ok(())
@@ -5911,6 +6232,7 @@ impl VulkanDevice {
             surface: handle,
             requested: [width, height],
             transparent,
+            recheck_frames: FIXED_EXTENT_RECHECK_BUDGET,
             ..Swapchain::default()
         });
         // SAFETY: live physical device, queue family index and surface.
@@ -6323,6 +6645,7 @@ impl VulkanDevice {
                 },
             };
             s.dirty = false;
+            apply_built_swapchain_extent(s, caps.current_extent.width, extent);
             if handle.is_null() {
                 return Ok(());
             }
@@ -9987,6 +10310,310 @@ mod composite_alpha_tests {
         assert!(
             GpuDevice::is_fatal_error(&dev, &non_vk_err),
             "latched is_device_lost() must force GpuDevice::is_fatal_error() == true even on non-FfiError::Vulkan errors"
+        );
+    }
+
+    #[test]
+    fn present_geometry_handles_exact_wider_taller_and_smaller_out_extents() {
+        let exact = compute_present_geometry([300, 200], [300, 200], [512, 256]);
+        assert_eq!(exact.scissor, [0, 0, 300, 200]);
+        assert!(!exact.uncovered);
+        assert!((exact.inv_target_cap[0] - 1.0 / 512.0).abs() < 1e-7);
+        assert!((exact.inv_target_cap[1] - 1.0 / 256.0).abs() < 1e-7);
+
+        let wider = compute_present_geometry([300, 200], [420, 200], [512, 256]);
+        assert_eq!(wider.scissor, [0, 0, 300, 200]);
+        assert!(wider.uncovered);
+        assert_eq!(wider.inv_target_cap, exact.inv_target_cap);
+
+        let taller = compute_present_geometry([300, 200], [300, 260], [512, 256]);
+        assert_eq!(taller.scissor, [0, 0, 300, 200]);
+        assert!(taller.uncovered);
+        assert_eq!(taller.inv_target_cap, exact.inv_target_cap);
+
+        let smaller = compute_present_geometry([400, 300], [300, 200], [512, 512]);
+        assert_eq!(smaller.scissor, [0, 0, 300, 200]);
+        assert!(!smaller.uncovered);
+        assert!((smaller.inv_target_cap[0] - 1.0 / 512.0).abs() < 1e-7);
+        assert!((smaller.inv_target_cap[1] - 1.0 / 512.0).abs() < 1e-7);
+
+        let zero_cap = compute_present_geometry([64, 64], [64, 64], [0, 0]);
+        assert_eq!(zero_cap.inv_target_cap, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn encode_clear_for_output_matches_post_and_direct_ldr_contracts() {
+        // Direct opaque LDR copy (`cfg = None`): sRGB OETF for UNORM, passthrough linear for sRGB HW.
+        let canvas = [0.02, 0.002, 0.5, 0.25];
+        let ldr_unorm = encode_clear_for_output(canvas, None, false, false);
+        assert!((ldr_unorm[0] - (1.055 * 0.02f32.powf(1.0 / 2.4) - 0.055)).abs() < 1e-6);
+        assert!((ldr_unorm[1] - 0.002 * 12.92).abs() < 1e-6);
+        assert!((ldr_unorm[2] - (1.055 * 0.5f32.powf(1.0 / 2.4) - 0.055)).abs() < 1e-6);
+        assert_eq!(ldr_unorm[3], 1.0);
+
+        let ldr_srgb_hw = encode_clear_for_output(canvas, None, true, false);
+        assert_eq!(ldr_srgb_hw, [0.02, 0.002, 0.5, 1.0]);
+
+        // Post path (`cfg = Some`): exposure, 0.95 soft shoulder, sRGB OETF vs sRGB HW, and premul.
+        let cfg = PresentConfig {
+            exposure: 2.0,
+            ..PresentConfig::default()
+        };
+        // Premultiplied input with alpha = 0.5: straight = [0.975, 0.2, 0.0], hdr = [1.95, 0.4, 0.0].
+        // Channel 0 crosses 0.95 shoulder: over = 1.0 => 0.95 + 0.05 * (1.0 / 1.05).
+        let expected_shoulder = 0.95 + 0.05 * (1.0 / 1.05);
+        let post_hw_straight =
+            encode_clear_for_output([0.4875, 0.1, 0.0, 0.5], Some(cfg), true, false);
+        assert!((post_hw_straight[0] - expected_shoulder).abs() < 1e-6);
+        assert!((post_hw_straight[1] - 0.4).abs() < 1e-6);
+        assert_eq!(post_hw_straight[2], 0.0);
+        assert_eq!(post_hw_straight[3], 0.5);
+
+        let post_unorm_premul =
+            encode_clear_for_output([0.4875, 0.1, 0.0, 0.5], Some(cfg), false, true);
+        let srgb_r = 1.055 * expected_shoulder.powf(1.0 / 2.4) - 0.055;
+        let srgb_g = 1.055 * 0.4f32.powf(1.0 / 2.4) - 0.055;
+        assert!((post_unorm_premul[0] - srgb_r * 0.5).abs() < 1e-6);
+        assert!((post_unorm_premul[1] - srgb_g * 0.5).abs() < 1e-6);
+        assert_eq!(post_unorm_premul[2], 0.0);
+        assert_eq!(post_unorm_premul[3], 0.5);
+
+        let transparent_zero =
+            encode_clear_for_output([0.5, 0.5, 0.5, 0.0], Some(cfg), false, true);
+        assert_eq!(transparent_zero, [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn fixed_extent_recheck_converges_without_wayland_spin_and_restores_zero_extent() {
+        use morf_hal_core::PresentOutcome;
+
+        let gate = DeviceLossGate(Arc::new(AtomicBool::new(false)));
+
+        // 1. Fixed-extent WSI lag: viewport grows 800x600 -> 900x600 while X11/Win32 still reports 800x600.
+        let mut sc = Swapchain {
+            surface: vk::SurfaceKHR::from_raw(1),
+            handle: vk::SwapchainKHR::from_raw(1),
+            extent: [800, 600],
+            requested: [800, 600],
+            ..Swapchain::default()
+        };
+        let new_vp = [900, 600];
+        assert!(swapchain_needs_prepare(&sc, new_vp));
+        sc.requested = new_vp;
+        sc.recheck_frames = FIXED_EXTENT_RECHECK_BUDGET;
+        sc.fixed_extent_mismatch = false;
+
+        // Frame 1: WSI still reports 800x600 -> no rebuild yet, retry scheduled, recheck budget decrements.
+        assert!(!reconcile_swapchain_extent(
+            &mut sc,
+            800,
+            [800, 600],
+            new_vp
+        ));
+        assert!(sc.fixed_extent_mismatch);
+        assert_eq!(sc.recheck_frames, FIXED_EXTENT_RECHECK_BUDGET - 1);
+        assert!(swapchain_needs_prepare(&sc, new_vp));
+        assert_eq!(
+            apply_queue_present_result(&mut sc, &gate, Ok(false)).expect("present"),
+            PresentOutcome::Retry
+        );
+        // Active recheck must never flip SwapchainLdrState::pending_rebuild.
+        let ldr = SwapchainLdrState::from_swapchain_flags(
+            !sc.handle.is_null(),
+            sc.dirty,
+            sc.surface_lost,
+            sc.recheck,
+            true,
+            vk::Format::B8G8R8A8_UNORM,
+        );
+        assert!(!ldr.pending_rebuild);
+
+        // Frame 2: WSI catches up to 900x600 -> rebuild triggered, mismatch/budget cleared, Shown returned.
+        assert!(reconcile_swapchain_extent(&mut sc, 900, new_vp, new_vp));
+        assert!(!sc.fixed_extent_mismatch);
+        assert_eq!(sc.recheck_frames, 0);
+        assert_eq!(
+            apply_queue_present_result(&mut sc, &gate, Ok(false)).expect("present"),
+            PresentOutcome::Shown
+        );
+
+        // 2. Wayland (`current_extent.width == u32::MAX`): immediately clears recheck budget, never spins.
+        let mut wl = Swapchain {
+            surface: vk::SurfaceKHR::from_raw(1),
+            handle: vk::SwapchainKHR::from_raw(1),
+            extent: [800, 600],
+            requested: [1200, 900],
+            recheck_frames: FIXED_EXTENT_RECHECK_BUDGET,
+            ..Swapchain::default()
+        };
+        assert!(reconcile_swapchain_extent(
+            &mut wl,
+            u32::MAX,
+            [1024, 768],
+            [1200, 900]
+        ));
+        assert_eq!(wl.recheck_frames, 0);
+        assert!(!wl.fixed_extent_mismatch);
+        assert_eq!(
+            apply_queue_present_result(&mut wl, &gate, Ok(false)).expect("present"),
+            PresentOutcome::Shown
+        );
+
+        // 3. Permanently clamped fixed-extent WM: retries stop once bounded budget hits 0 (no spin).
+        let mut clamped = Swapchain {
+            surface: vk::SurfaceKHR::from_raw(1),
+            handle: vk::SwapchainKHR::from_raw(1),
+            extent: [800, 600],
+            requested: [900, 600],
+            recheck_frames: FIXED_EXTENT_RECHECK_BUDGET,
+            ..Swapchain::default()
+        };
+        for step in 0..FIXED_EXTENT_RECHECK_BUDGET {
+            assert!(!reconcile_swapchain_extent(
+                &mut clamped,
+                800,
+                [800, 600],
+                [900, 600]
+            ));
+            let outcome =
+                apply_queue_present_result(&mut clamped, &gate, Ok(false)).expect("present");
+            if step + 1 < FIXED_EXTENT_RECHECK_BUDGET {
+                assert_eq!(outcome, PresentOutcome::Retry);
+            } else {
+                assert_eq!(outcome, PresentOutcome::Shown);
+            }
+        }
+        assert_eq!(clamped.recheck_frames, 0);
+        assert!(!swapchain_needs_prepare(&clamped, [900, 600]));
+
+        // Persistent SUBOPTIMAL at unchanged viewport does not reset `recheck_frames`.
+        assert_eq!(
+            apply_queue_present_result(&mut clamped, &gate, Ok(true)).expect("suboptimal"),
+            PresentOutcome::Shown
+        );
+        assert!(clamped.recheck);
+        assert_eq!(clamped.recheck_frames, 0);
+
+        // 4. Stale initial attach on fixed-extent surface converges instead of sticking at `recheck_frames == 0`.
+        let mut init_stale = Swapchain {
+            surface: vk::SurfaceKHR::from_raw(1),
+            handle: vk::SwapchainKHR::from_raw(1),
+            requested: [800, 600],
+            extent: [640, 480],
+            recheck_frames: FIXED_EXTENT_RECHECK_BUDGET,
+            ..Swapchain::default()
+        };
+        apply_built_swapchain_extent(&mut init_stale, 640, [640, 480]);
+        assert!(init_stale.fixed_extent_mismatch);
+        assert_eq!(init_stale.recheck_frames, FIXED_EXTENT_RECHECK_BUDGET);
+        assert!(swapchain_needs_prepare(&init_stale, [800, 600]));
+        seed_swapchain_prepare(&mut init_stale, [800, 600]);
+        assert!(!reconcile_swapchain_extent(
+            &mut init_stale,
+            640,
+            [640, 480],
+            [800, 600]
+        ));
+        assert_eq!(init_stale.recheck_frames, FIXED_EXTENT_RECHECK_BUDGET - 1);
+        assert_eq!(
+            apply_queue_present_result(&mut init_stale, &gate, Ok(false)).expect("stale init"),
+            PresentOutcome::Retry
+        );
+        assert!(reconcile_swapchain_extent(
+            &mut init_stale,
+            800,
+            [800, 600],
+            [800, 600]
+        ));
+        assert!(!init_stale.fixed_extent_mismatch);
+        assert_eq!(init_stale.recheck_frames, 0);
+        assert_eq!(
+            apply_queue_present_result(&mut init_stale, &gate, Ok(false)).expect("init converged"),
+            PresentOutcome::Shown
+        );
+
+        // Exact-match or Wayland initial attach clears the seeded budget immediately.
+        let mut init_exact = Swapchain {
+            requested: [800, 600],
+            recheck_frames: FIXED_EXTENT_RECHECK_BUDGET,
+            ..Swapchain::default()
+        };
+        apply_built_swapchain_extent(&mut init_exact, 800, [800, 600]);
+        assert!(!init_exact.fixed_extent_mismatch);
+        assert_eq!(init_exact.recheck_frames, 0);
+
+        let mut init_wl = Swapchain {
+            requested: [800, 600],
+            recheck_frames: FIXED_EXTENT_RECHECK_BUDGET,
+            ..Swapchain::default()
+        };
+        apply_built_swapchain_extent(&mut init_wl, u32::MAX, [640, 480]);
+        assert!(!init_wl.fixed_extent_mismatch);
+        assert_eq!(init_wl.recheck_frames, 0);
+
+        // 5. Minimize -> viewport change while minimized -> intermediate stale restore -> final convergence.
+        let mut min_sc = Swapchain {
+            surface: vk::SurfaceKHR::from_raw(1),
+            handle: vk::SwapchainKHR::null(),
+            extent: [0, 0],
+            requested: [800, 600],
+            ..Swapchain::default()
+        };
+        // Viewport changes while still minimized (0x0): no rebuild, no Retry while null handle.
+        let restored_vp = [1000, 700];
+        assert!(swapchain_needs_prepare(&min_sc, restored_vp));
+        seed_swapchain_prepare(&mut min_sc, restored_vp);
+        assert!(!reconcile_swapchain_extent(
+            &mut min_sc,
+            0,
+            [0, 0],
+            restored_vp
+        ));
+        assert_eq!(min_sc.recheck_frames, 0);
+        assert!(!min_sc.fixed_extent_mismatch);
+        assert_eq!(
+            apply_queue_present_result(&mut min_sc, &gate, Ok(false)).expect("hidden null handle"),
+            PresentOutcome::Shown
+        );
+
+        // Un-minimize at unchanged `restored_vp`, but WSI first reports stale intermediate 800x600:
+        // `seed_swapchain_prepare` must re-seed because `handle.is_null()` so it rebuilds AND retries.
+        assert!(swapchain_needs_prepare(&min_sc, restored_vp));
+        seed_swapchain_prepare(&mut min_sc, restored_vp);
+        assert_eq!(min_sc.recheck_frames, FIXED_EXTENT_RECHECK_BUDGET);
+        assert!(reconcile_swapchain_extent(
+            &mut min_sc,
+            800,
+            [800, 600],
+            restored_vp
+        ));
+        min_sc.handle = vk::SwapchainKHR::from_raw(2);
+        min_sc.extent = [800, 600];
+        apply_built_swapchain_extent(&mut min_sc, 800, [800, 600]);
+        assert!(min_sc.fixed_extent_mismatch);
+        assert_eq!(min_sc.recheck_frames, FIXED_EXTENT_RECHECK_BUDGET - 1);
+        assert_eq!(
+            apply_queue_present_result(&mut min_sc, &gate, Ok(false))
+                .expect("stale restore retries"),
+            PresentOutcome::Retry
+        );
+
+        // Next frame: WSI finishes settling to `restored_vp` (1000x700) -> rebuilds and converges.
+        assert!(swapchain_needs_prepare(&min_sc, restored_vp));
+        seed_swapchain_prepare(&mut min_sc, restored_vp);
+        assert!(reconcile_swapchain_extent(
+            &mut min_sc,
+            1000,
+            restored_vp,
+            restored_vp
+        ));
+        min_sc.extent = restored_vp;
+        apply_built_swapchain_extent(&mut min_sc, 1000, restored_vp);
+        assert!(!min_sc.fixed_extent_mismatch);
+        assert_eq!(min_sc.recheck_frames, 0);
+        assert_eq!(
+            apply_queue_present_result(&mut min_sc, &gate, Ok(false)).expect("restore converged"),
+            PresentOutcome::Shown
         );
     }
 }

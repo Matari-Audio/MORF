@@ -1165,14 +1165,77 @@ pub fn clamp_damage_tiles(
     n
 }
 
-/// Computes `post.metal` mode-3 UV scale `a.xy` mapping `out_ext` onto `viewport` inside a `target_cap` texture.
+/// Computes 1:1 `post.metal` mode-3 UV scale `a.xy` mapping output pixel coordinates onto the
+/// rendered `viewport` region inside a `target_cap` texture without stretching when `out_ext != viewport`.
 #[inline]
 #[must_use]
-pub fn present_uv_scale(viewport: [u32; 2], target_cap: [u32; 2], out_ext: [u32; 2]) -> [f32; 2] {
+pub fn present_uv_scale(_viewport: [u32; 2], target_cap: [u32; 2], _out_ext: [u32; 2]) -> [f32; 2] {
     [
-        (viewport[0] as f32 / target_cap[0].max(1) as f32) / out_ext[0].max(1) as f32,
-        (viewport[1] as f32 / target_cap[1].max(1) as f32) / out_ext[1].max(1) as f32,
+        1.0 / target_cap[0].max(1) as f32,
+        1.0 / target_cap[1].max(1) as f32,
     ]
+}
+
+/// Computes the 3 Dual-Kawase bloom mip dimensions strictly from `viewport` (matching
+/// `ensure_post(viewport, true)`), never from a mismatched drawable `present_ext`.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+#[must_use]
+fn bloom_pyramid_dims(viewport: [u32; 2]) -> [[u32; 2]; 3] {
+    let mut dims = [[0u32; 2]; 3];
+    let (mut w, mut h) = (viewport[0], viewport[1]);
+    for d in &mut dims {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        *d = [w, h];
+    }
+    dims
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Encodes a premultiplied linear target clear color into the exact RGBA `MTLClearColor` expected
+/// by `post.metal` mode 3 when clearing uncovered live-resize drawable strips.
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+fn encode_clear_for_metal_output(
+    linear: [f32; 4],
+    cfg: morf_hal_core::PresentConfig,
+    srgb_hw: bool,
+    premul: bool,
+) -> [f32; 4] {
+    let alpha = linear[3].clamp(0.0, 1.0);
+    let mut rgb = [0.0f32; 3];
+    for (dst, &ch) in rgb.iter_mut().zip(&linear[..3]) {
+        let straight = if alpha > 1e-6 {
+            ch.max(0.0) / alpha
+        } else {
+            0.0
+        };
+        let hdr = (straight * cfg.exposure).max(0.0);
+        let mapped = if hdr > 0.95 {
+            let over = hdr - 0.95;
+            (0.95 + 0.05 * (over / (0.05 + over))).clamp(0.0, 1.0)
+        } else {
+            hdr.clamp(0.0, 1.0)
+        };
+        let encoded = if srgb_hw {
+            mapped
+        } else {
+            linear_to_srgb_channel(mapped)
+        };
+        *dst = if premul { encoded * alpha } else { encoded };
+    }
+    [rgb[0], rgb[1], rgb[2], alpha]
 }
 
 /// Maps rotating `CAMetalDrawable.texture` pointer identities to stable `PresentAges` image indices (`0..4`).
@@ -3195,6 +3258,7 @@ pub(crate) mod device {
         config: Option<PresentConfig>,
         ages: PresentAges,
         opaque: bool,
+        last_clear_color: [f32; 4],
         hdr_until: u64,
         frames: u64,
         direct: bool,
@@ -3301,6 +3365,7 @@ pub(crate) mod device {
                 config: None,
                 ages: PresentAges::default(),
                 opaque: false,
+                last_clear_color: [0.0, 0.0, 0.0, 1.0],
                 hdr_until: 0,
                 frames: 0,
                 direct: false,
@@ -4125,10 +4190,12 @@ pub(crate) mod device {
                 }
             }
             if bloom && self.post.bloom[0].is_none() {
-                let (mut w, mut h) = (extent[0], extent[1]);
-                for slot in &mut self.post.bloom {
-                    w = (w / 2).max(1);
-                    h = (h / 2).max(1);
+                for (slot, [w, h]) in self
+                    .post
+                    .bloom
+                    .iter_mut()
+                    .zip(super::bloom_pyramid_dims(extent))
+                {
                     *slot = Some(make_tex(
                         &self.shared.device,
                         w,
@@ -4601,6 +4668,9 @@ pub(crate) mod device {
                     .commands()
                     .iter()
                     .any(|c| matches!(c, GpuCommand::BindShader(_, _)));
+            if let Some(c) = clear_color {
+                self.last_clear_color = c;
+            }
             if damage.is_none() {
                 self.opaque = clear_color.is_some_and(|c| c[3] >= 1.0);
             }
@@ -4716,6 +4786,7 @@ pub(crate) mod device {
                     present_outcome = classify_metal_present_outcome(true, covered, next.is_some());
                     if let Some(d) = next {
                         let tex = d.texture();
+                        let tex_ext = [tex.width() as u32, tex.height() as u32];
                         let tex_addr = Retained::as_ptr(&tex) as usize;
                         let (idx, evicted) = surf.tracker.slot_for(tex_addr);
                         present_img_idx = idx;
@@ -4724,7 +4795,11 @@ pub(crate) mod device {
                         }
                         present_tex = Some(tex);
                         present_fmt = surf.format;
-                        present_ext = surf.extent;
+                        present_ext = if tex_ext[0] > 0 && tex_ext[1] > 0 {
+                            tex_ext
+                        } else {
+                            surf.extent
+                        };
                         drawable = Some(d);
                     } else {
                         // Window occluded/minimized or drawable unavailable: mark swapchain stale
@@ -5068,13 +5143,9 @@ pub(crate) mod device {
         ) -> Result<(), FfiError> {
             let mut bloom_src: Retained<ProtocolObject<dyn MTLTexture>> = self.dummy_tex.clone();
             if bloom {
-                let mut dims = [[0u32; 2]; 3];
-                let (mut w, mut h) = (ext[0], ext[1]);
-                for d in &mut dims {
-                    w = (w / 2).max(1);
-                    h = (h / 2).max(1);
-                    *d = [w, h];
-                }
+                // Bloom attachments are allocated from `viewport` (`ensure_post(viewport, true)`),
+                // so bloom passes must always use `viewport` dims (reserving `ext` for present only).
+                let dims = super::bloom_pyramid_dims(viewport);
                 let p0 = self.post_pipes[0]
                     .clone()
                     .ok_or(FfiError::Backend("Metal post pipeline 0 missing"))?;
@@ -5114,6 +5185,7 @@ pub(crate) mod device {
                         &self.dummy_tex,
                         push,
                         false,
+                        None,
                     )?;
                     src = &bloom_tex[i];
                 }
@@ -5139,6 +5211,7 @@ pub(crate) mod device {
                         &self.dummy_tex,
                         push,
                         true,
+                        None,
                     )?;
                 }
                 bloom_src = bloom_tex[0].clone();
@@ -5163,19 +5236,42 @@ pub(crate) mod device {
                 if cfg.dither { 1.0 / 255.0 } else { 0.0 },
                 if srgb_hw { 0.0 } else { 1.0 },
             ];
+            let uncovered = ext[0] > viewport[0] || ext[1] > viewport[1];
+            let scissor_bound = [viewport[0].min(ext[0]), viewport[1].min(ext[1])];
             let fallback = [if area[2] > 0 && area[3] > 0 {
                 area
             } else {
                 [0, 0, ext[0], ext[1]]
             }];
+            let full = copy_tiles.is_empty() && fallback[0] == [0, 0, ext[0], ext[1]];
+            let clear = if full && uncovered {
+                Some(super::encode_clear_for_metal_output(
+                    self.last_clear_color,
+                    cfg,
+                    srgb_hw,
+                    premul,
+                ))
+            } else {
+                None
+            };
+            let clamped_rect = if full && uncovered {
+                [0, 0, scissor_bound[0], scissor_bound[1]]
+            } else {
+                [
+                    fallback[0][0].min(scissor_bound[0]),
+                    fallback[0][1].min(scissor_bound[1]),
+                    fallback[0][2].min(scissor_bound[0].saturating_sub(fallback[0][0])),
+                    fallback[0][3].min(scissor_bound[1].saturating_sub(fallback[0][1])),
+                ]
+            };
             let rects: &[[u32; 4]] = if !copy_tiles.is_empty() {
                 copy_tiles
             } else {
-                &fallback
+                core::slice::from_ref(&clamped_rect)
             };
-            let load = !copy_tiles.is_empty() || fallback[0] != [0, 0, ext[0], ext[1]];
+            let load = !full;
             self.post_pass_rects(
-                cb, out_tex, ext, rects, &pipe, tgt_tex, &bloom_src, push, load,
+                cb, out_tex, ext, rects, &pipe, tgt_tex, &bloom_src, push, load, clear,
             )
         }
 
@@ -5191,21 +5287,26 @@ pub(crate) mod device {
             bloom: &ProtocolObject<dyn MTLTexture>,
             push: [f32; 8],
             load: bool,
+            clear: Option<[f32; 4]>,
         ) -> Result<(), FfiError> {
             let has_rect = rects.iter().any(|&[sx, sy, sw, sh]| {
                 sw.min(w.saturating_sub(sx)) > 0 && sh.min(h.saturating_sub(sy)) > 0
             });
-            if !has_rect {
+            if !has_rect && clear.is_none() {
                 return Ok(());
             }
             let enc = open_color_encoder(
                 cb,
                 dst,
                 Some([w, h]),
-                None,
+                clear,
                 load,
                 "Metal post render encoder failed",
             )?;
+            if !has_rect {
+                enc.end();
+                return Ok(());
+            }
             enc.setRenderPipelineState(pipe);
             // SAFETY: `push` is a 32-byte `[f32; 8]` copied immediately into the command encoder.
             unsafe {
@@ -6185,5 +6286,55 @@ mod tests {
         assert!(!should_sync_layer_scale(2.0, 2.0));
         assert!(!should_sync_layer_scale(2.0, 0.0));
         assert!(!should_sync_layer_scale(2.0, f64::NAN));
+    }
+
+    #[test]
+    fn present_uv_scale_is_one_to_one_and_clear_encoding_matches_post_shader() {
+        let exact = present_uv_scale([300, 200], [512, 256], [300, 200]);
+        let wider = present_uv_scale([300, 200], [512, 256], [420, 200]);
+        let smaller = present_uv_scale([300, 200], [512, 256], [240, 160]);
+        assert!((exact[0] - 1.0 / 512.0).abs() < 1e-7);
+        assert!((exact[1] - 1.0 / 256.0).abs() < 1e-7);
+        assert_eq!(
+            wider, exact,
+            "wider drawable must sample 1:1 without stretch"
+        );
+        assert_eq!(
+            smaller, exact,
+            "smaller drawable must crop 1:1 without stretch"
+        );
+        assert_eq!(present_uv_scale([64, 64], [0, 0], [64, 64]), [1.0, 1.0]);
+
+        let cfg = morf_hal_core::PresentConfig {
+            exposure: 2.0,
+            ..morf_hal_core::PresentConfig::default()
+        };
+        let shoulder: f32 = 0.95 + 0.05 * (1.0 / 1.05);
+        let unorm_premul = encode_clear_for_metal_output([0.4875, 0.1, 0.0, 0.5], cfg, false, true);
+        let srgb_r = 1.055 * shoulder.powf(1.0 / 2.4) - 0.055;
+        let srgb_g = 1.055 * 0.4f32.powf(1.0 / 2.4) - 0.055;
+        assert!((unorm_premul[0] - srgb_r * 0.5).abs() < 1e-6);
+        assert!((unorm_premul[1] - srgb_g * 0.5).abs() < 1e-6);
+        assert_eq!(unorm_premul[2], 0.0);
+        assert_eq!(unorm_premul[3], 0.5);
+
+        let srgb_hw = encode_clear_for_metal_output([0.4875, 0.1, 0.0, 0.5], cfg, true, false);
+        assert!((srgb_hw[0] - shoulder).abs() < 1e-6);
+        assert!((srgb_hw[1] - 0.4).abs() < 1e-6);
+        assert_eq!(srgb_hw[3], 0.5);
+
+        // Bloom pyramid dimensions follow `viewport` strictly in BOTH drawable mismatch directions
+        // (`present_ext > viewport` and `present_ext < viewport`), staying within allocated bounds.
+        let vp = [300, 200];
+        let allocated_bloom = bloom_pyramid_dims(vp);
+        assert_eq!(allocated_bloom, [[150, 100], [75, 50], [37, 25]]);
+        let larger_present_ext = [480, 320];
+        let smaller_present_ext = [180, 120];
+        assert_ne!(bloom_pyramid_dims(larger_present_ext), allocated_bloom);
+        assert_ne!(bloom_pyramid_dims(smaller_present_ext), allocated_bloom);
+        for (&pass_dim, &alloc_dim) in bloom_pyramid_dims(vp).iter().zip(&allocated_bloom) {
+            assert_eq!(pass_dim, alloc_dim);
+            assert!(pass_dim[0] <= alloc_dim[0] && pass_dim[1] <= alloc_dim[1]);
+        }
     }
 }
