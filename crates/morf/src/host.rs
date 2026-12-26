@@ -294,17 +294,10 @@ impl<V: View> Driver<V> {
     /// [`View::claims_key`] is asked for every named key and printable ASCII character under every modifier set.
     #[must_use]
     pub fn key_claims(&self) -> morf_os::KeyClaims {
-        use crate::Key;
         let mut claims = self.focus_claims();
-        let keys = NAMED_KEYS.into_iter().chain(('!'..='~').map(Key::Char));
-        for key in keys {
+        for key in all_claimable_keys() {
             for bits in 0u8..16 {
-                let mods = crate::Mods {
-                    shift: bits & 1 != 0,
-                    ctrl: bits & 2 != 0,
-                    alt: bits & 4 != 0,
-                    meta: bits & 8 != 0,
-                };
+                let mods = mods_from_bits(bits);
                 if self.view.claims_key(&key, mods) {
                     claims
                         .shortcuts
@@ -315,39 +308,14 @@ impl<V: View> Driver<V> {
         claims
     }
     /// Whether the view itself claims any shortcut/navigation key (used by hosts to retain OS keyboard focus on click).
+    ///
+    /// Probes the exact same key and modifier domain as [`Self::key_claims`] (`NAMED_KEYS` and
+    /// printable ASCII `'!'..='~'` across all 16 modifier combinations) without conflating
+    /// view shortcuts with text/numeric field focus or widget navigation focus.
     #[must_use]
     pub fn view_claims_any_key(&self) -> bool {
-        use crate::{Key, Mods};
-        const MODS: [Mods; 4] = [
-            Mods {
-                shift: false,
-                ctrl: false,
-                alt: false,
-                meta: false,
-            },
-            Mods {
-                shift: true,
-                ctrl: false,
-                alt: false,
-                meta: false,
-            },
-            Mods {
-                shift: false,
-                ctrl: true,
-                alt: false,
-                meta: false,
-            },
-            Mods {
-                shift: false,
-                ctrl: false,
-                alt: false,
-                meta: true,
-            },
-        ];
-        MODS.iter().any(|&m| {
-            NAMED_KEYS.iter().any(|k| self.view.claims_key(k, m))
-                || ('a'..='z').any(|c| self.view.claims_key(&Key::Char(c), m))
-        })
+        all_claimable_keys()
+            .any(|key| (0u8..16).any(|bits| self.view.claims_key(&key, mods_from_bits(bits))))
     }
     pub fn cancel(&mut self) {
         if let Some(old) = self.last_root.take() {
@@ -802,6 +770,21 @@ const NAMED_KEYS: [crate::Key; 27] = [
     crate::Key::F(12),
 ];
 
+fn all_claimable_keys() -> impl Iterator<Item = crate::Key> {
+    NAMED_KEYS
+        .into_iter()
+        .chain(('!'..='~').map(crate::Key::Char))
+}
+
+const fn mods_from_bits(bits: u8) -> crate::Mods {
+    crate::Mods {
+        shift: bits & 1 != 0,
+        ctrl: bits & 2 != 0,
+        alt: bits & 4 != 0,
+        meta: bits & 8 != 0,
+    }
+}
+
 /// A MORF key as the native window reports it, with the text it types.
 fn native_key(key: crate::Key) -> (morf_os::NativeKey, String) {
     use crate::Key as K;
@@ -1241,5 +1224,108 @@ mod tests {
                 "still_mode={still_mode}: unchanged hover should still be skipped"
             );
         }
+    }
+
+    #[test]
+    fn view_claims_any_key_detects_alt_compound_mods_digits_and_punctuation() {
+        use crate::{Key, Mods};
+
+        type ClaimFn = fn(&Key, Mods) -> bool;
+
+        struct ClaimView(ClaimFn);
+        impl View for ClaimView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                crate::dsl::block(100.0, 40.0)
+            }
+            fn claims_key(&self, key: &Key, mods: Mods) -> bool {
+                (self.0)(key, mods)
+            }
+        }
+
+        let cases: &[(&str, ClaimFn, bool)] = &[
+            (
+                "Alt+Left",
+                |k, m| *k == Key::Left && m.alt && !m.ctrl && !m.meta && !m.shift,
+                true,
+            ),
+            (
+                "Cmd+Shift+Z",
+                |k, m| matches!(k, Key::Char('z' | 'Z')) && m.meta && m.shift && !m.ctrl && !m.alt,
+                true,
+            ),
+            (
+                "Ctrl+Shift+Z",
+                |k, m| matches!(k, Key::Char('z' | 'Z')) && m.ctrl && m.shift && !m.meta && !m.alt,
+                true,
+            ),
+            (
+                "digit Char('1')",
+                |k, m| *k == Key::Char('1') && m == Mods::default(),
+                true,
+            ),
+            (
+                "punctuation Char('.')",
+                |k, m| *k == Key::Char('.') && m == Mods::default(),
+                true,
+            ),
+            (
+                "Shift+Char('A')",
+                |k, m| *k == Key::Char('A') && m.shift && !m.ctrl && !m.alt && !m.meta,
+                true,
+            ),
+            ("none", |_, _| false, false),
+        ];
+
+        for &(label, claim, expected) in cases {
+            let drv = Driver::new(
+                ClaimView(claim),
+                Ui::new(Look::StudioDark),
+                Size::new(200.0, 100.0),
+                1.0,
+            );
+            assert_eq!(
+                drv.view_claims_any_key(),
+                expected,
+                "{label}: view_claims_any_key mismatch"
+            );
+            assert_eq!(
+                !drv.key_claims().shortcuts.is_empty(),
+                expected,
+                "{label}: view_claims_any_key must agree with key_claims().shortcuts"
+            );
+        }
+    }
+
+    #[test]
+    fn view_claims_any_key_does_not_conflate_text_field_focus_with_view_shortcuts() {
+        struct TextFieldOnlyView;
+        impl View for TextFieldOnlyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                crate::dsl::block(120.0, 28.0)
+                    .control(crate::A11y::new("name_field", "textbox"))
+                    .id("name_field")
+            }
+        }
+
+        let mut drv = Driver::new(
+            TextFieldOnlyView,
+            Ui::new(Look::StudioDark),
+            Size::new(200.0, 100.0),
+            1.0,
+        );
+        assert!(drv.advance(0.016).is_some());
+        drv.ui_mut().focus("name_field");
+        assert!(
+            drv.ui().focus_is_text(),
+            "text field must hold focus before checking claims"
+        );
+        assert!(
+            drv.key_claims().wants_any_key(),
+            "focused text field must make key_claims().wants_any_key() true"
+        );
+        assert!(
+            !drv.view_claims_any_key(),
+            "view_claims_any_key() must reflect only View::claims_key shortcuts, not text field focus"
+        );
     }
 }

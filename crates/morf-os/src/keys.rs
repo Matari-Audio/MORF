@@ -50,6 +50,7 @@ pub enum PhysicalKey {
     Escape,
     Backspace,
     Tab,
+    Insert,
     Delete,
     Minus,
     Equal,
@@ -82,6 +83,22 @@ pub enum PhysicalKey {
     F10,
     F11,
     F12,
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    NumpadDecimal,
+    NumpadAdd,
+    NumpadSubtract,
+    NumpadMultiply,
+    NumpadDivide,
+    NumpadEnter,
 }
 
 /// Maps a Linux evdev keycode (Wayland `wl_keyboard::key`, or X11 `keycode - 8`) to a [`PhysicalKey`].
@@ -140,6 +157,7 @@ pub const fn physical_key_from_evdev(evdev: u32) -> Option<PhysicalKey> {
         51 => Some(P::Comma),
         52 => Some(P::Period),
         53 => Some(P::Slash),
+        55 => Some(P::NumpadMultiply),
         57 => Some(P::Space),
         59 => Some(P::F1),
         60 => Some(P::F2),
@@ -151,8 +169,23 @@ pub const fn physical_key_from_evdev(evdev: u32) -> Option<PhysicalKey> {
         66 => Some(P::F8),
         67 => Some(P::F9),
         68 => Some(P::F10),
+        71 => Some(P::Numpad7),
+        72 => Some(P::Numpad8),
+        73 => Some(P::Numpad9),
+        74 => Some(P::NumpadSubtract),
+        75 => Some(P::Numpad4),
+        76 => Some(P::Numpad5),
+        77 => Some(P::Numpad6),
+        78 => Some(P::NumpadAdd),
+        79 => Some(P::Numpad1),
+        80 => Some(P::Numpad2),
+        81 => Some(P::Numpad3),
+        82 => Some(P::Numpad0),
+        83 => Some(P::NumpadDecimal),
         87 => Some(P::F11),
         88 => Some(P::F12),
+        96 => Some(P::NumpadEnter),
+        98 => Some(P::NumpadDivide),
         102 => Some(P::Home),
         103 => Some(P::ArrowUp),
         104 => Some(P::PageUp),
@@ -161,6 +194,7 @@ pub const fn physical_key_from_evdev(evdev: u32) -> Option<PhysicalKey> {
         107 => Some(P::End),
         108 => Some(P::ArrowDown),
         109 => Some(P::PageDown),
+        110 => Some(P::Insert),
         111 => Some(P::Delete),
         _ => None,
     }
@@ -174,6 +208,8 @@ pub const fn physical_key_from_win32_lparam(lparam: isize) -> Option<PhysicalKey
     let extended = ((lparam >> 24) & 1) != 0;
     if extended {
         return match scancode {
+            0x1C => Some(P::NumpadEnter),
+            0x35 => Some(P::NumpadDivide),
             0x47 => Some(P::Home),
             0x48 => Some(P::ArrowUp),
             0x49 => Some(P::PageUp),
@@ -182,6 +218,7 @@ pub const fn physical_key_from_win32_lparam(lparam: isize) -> Option<PhysicalKey
             0x4F => Some(P::End),
             0x50 => Some(P::ArrowDown),
             0x51 => Some(P::PageDown),
+            0x52 => Some(P::Insert),
             0x53 => Some(P::Delete),
             _ => None,
         };
@@ -238,6 +275,7 @@ pub const fn physical_key_from_win32_lparam(lparam: isize) -> Option<PhysicalKey
         0x33 => Some(P::Comma),
         0x34 => Some(P::Period),
         0x35 => Some(P::Slash),
+        0x37 => Some(P::NumpadMultiply),
         0x39 => Some(P::Space),
         0x3B => Some(P::F1),
         0x3C => Some(P::F2),
@@ -249,6 +287,19 @@ pub const fn physical_key_from_win32_lparam(lparam: isize) -> Option<PhysicalKey
         0x42 => Some(P::F8),
         0x43 => Some(P::F9),
         0x44 => Some(P::F10),
+        0x47 => Some(P::Numpad7),
+        0x48 => Some(P::Numpad8),
+        0x49 => Some(P::Numpad9),
+        0x4A => Some(P::NumpadSubtract),
+        0x4B => Some(P::Numpad4),
+        0x4C => Some(P::Numpad5),
+        0x4D => Some(P::Numpad6),
+        0x4E => Some(P::NumpadAdd),
+        0x4F => Some(P::Numpad1),
+        0x50 => Some(P::Numpad2),
+        0x51 => Some(P::Numpad3),
+        0x52 => Some(P::Numpad0),
+        0x53 => Some(P::NumpadDecimal),
         0x57 => Some(P::F11),
         0x58 => Some(P::F12),
         _ => None,
@@ -312,6 +363,22 @@ pub const fn physical_key_from_macos_keycode(keycode: u16) -> Option<PhysicalKey
         0x32 => Some(P::Backquote),
         0x33 => Some(P::Backspace),
         0x35 => Some(P::Escape),
+        0x41 => Some(P::NumpadDecimal),
+        0x43 => Some(P::NumpadMultiply),
+        0x45 => Some(P::NumpadAdd),
+        0x4B => Some(P::NumpadDivide),
+        0x4C => Some(P::NumpadEnter),
+        0x4E => Some(P::NumpadSubtract),
+        0x52 => Some(P::Numpad0),
+        0x53 => Some(P::Numpad1),
+        0x54 => Some(P::Numpad2),
+        0x55 => Some(P::Numpad3),
+        0x56 => Some(P::Numpad4),
+        0x57 => Some(P::Numpad5),
+        0x58 => Some(P::Numpad6),
+        0x59 => Some(P::Numpad7),
+        0x5B => Some(P::Numpad8),
+        0x5C => Some(P::Numpad9),
         0x60 => Some(P::F5),
         0x61 => Some(P::F6),
         0x62 => Some(P::F7),
@@ -321,6 +388,7 @@ pub const fn physical_key_from_macos_keycode(keycode: u16) -> Option<PhysicalKey
         0x67 => Some(P::F11),
         0x6D => Some(P::F10),
         0x6F => Some(P::F12),
+        0x72 => Some(P::Insert),
         0x73 => Some(P::Home),
         0x74 => Some(P::PageUp),
         0x75 => Some(P::Delete),
@@ -449,9 +517,14 @@ pub const fn is_navigation(key: NativeKey) -> bool {
     )
 }
 
-/// Maximum simultaneous held physical keys tracked inline without heap allocation.
-/// Exceeds USB HID 6KRO and 10-finger physical limits while keeping [`KeyGate`] compact.
+/// Maximum simultaneous held keys tracked per [`KeyGate`].
+/// Exceeds USB HID 6KRO and 10-finger physical limits while keeping the heap table tiny.
+/// Under Kani, bounded to 4 (matching the 4-step proof horizon) so CBMC explores both
+/// live tracking and FIFO eviction without 32-slot symbolic array shift blowup.
+#[cfg(not(kani))]
 const MAX_HELD_KEYS: usize = 32;
+#[cfg(kani)]
+const MAX_HELD_KEYS: usize = 4;
 
 /// Identifier for a held key in [`KeyGate`]: prefers the OS physical keycode
 /// when the backend supplies one, falling back to a case-folded [`NativeKey`].
@@ -461,40 +534,54 @@ enum HeldKeyId {
     Logical(NativeKey),
 }
 
-/// Zero-allocation inline set of currently held key identifiers.
-struct HeldKeys {
-    keys: [HeldKeyId; MAX_HELD_KEYS],
+/// Press-time owner of a tracked held key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldOwner {
+    Admitted,
+    Passed,
+}
+
+/// Single held-key record unifying press-time ownership and logical key identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldEntry {
+    id: HeldKeyId,
+    /// Press-time logical key when tracked by physical scan code (`None` for
+    /// logical-only tracking or composing dead-key presses).
+    key: Option<NativeKey>,
+    owner: HeldOwner,
+}
+
+/// Fixed-capacity FIFO-ordered table of currently held keys, heap-allocated lazily
+/// behind `Option<Box<HeldTable>>` so [`KeyGate`] stays 48 bytes inline (8 bytes for
+/// the table pointer) while avoiding `Vec` reallocation branches in Kani/CBMC proofs.
+#[derive(Clone)]
+struct HeldTable {
+    entries: [HeldEntry; MAX_HELD_KEYS],
     len: usize,
 }
 
-impl Default for HeldKeys {
+impl Default for HeldTable {
     fn default() -> Self {
         Self {
-            keys: [HeldKeyId::Logical(NativeKey::Unknown(0)); MAX_HELD_KEYS],
+            entries: [HeldEntry {
+                id: HeldKeyId::Logical(NativeKey::Unknown(0)),
+                key: None,
+                owner: HeldOwner::Admitted,
+            }; MAX_HELD_KEYS],
             len: 0,
         }
     }
 }
 
-impl std::fmt::Debug for HeldKeys {
+impl std::fmt::Debug for HeldTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.as_slice()).finish()
     }
 }
 
-impl HeldKeys {
-    fn as_slice(&self) -> &[HeldKeyId] {
-        &self.keys[..self.len]
-    }
-
-    #[cfg(any(test, kani))]
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    #[cfg(any(test, kani))]
-    fn is_empty(&self) -> bool {
-        self.len == 0
+impl HeldTable {
+    fn as_slice(&self) -> &[HeldEntry] {
+        &self.entries[..self.len]
     }
 
     fn clear(&mut self) {
@@ -504,7 +591,7 @@ impl HeldKeys {
     fn position(&self, id: HeldKeyId) -> Option<usize> {
         let mut i = 0;
         while i < self.len {
-            if self.keys[i] == id {
+            if self.entries[i].id == id {
                 return Some(i);
             }
             i += 1;
@@ -512,47 +599,103 @@ impl HeldKeys {
         None
     }
 
-    fn contains(&self, id: HeldKeyId) -> bool {
-        self.position(id).is_some()
+    fn find(&self, id: HeldKeyId) -> Option<HeldEntry> {
+        self.position(id).map(|i| self.entries[i])
     }
 
-    fn insert(&mut self, id: HeldKeyId) {
-        if self.contains(id) {
-            return;
+    fn remove_at(&mut self, pos: usize) -> HeldEntry {
+        let entry = self.entries[pos];
+        self.len -= 1;
+        // Concrete loop index avoids symbolic-index array updates in Kani/CBMC
+        // while remaining a tiny fixed shift at runtime.
+        let mut i = 0;
+        while i < MAX_HELD_KEYS - 1 {
+            if i >= pos && i < self.len {
+                self.entries[i] = self.entries[i + 1];
+            }
+            i += 1;
         }
-        if self.len == MAX_HELD_KEYS {
+        entry
+    }
+
+    fn upsert(&mut self, entry: HeldEntry) {
+        if let Some(pos) = self.position(entry.id) {
+            let _ = self.remove_at(pos);
+        } else if self.len == MAX_HELD_KEYS {
             // FIFO eviction: drop the oldest stale entry so the newest live key stays tracked.
-            self.keys.copy_within(1.., 0);
-            self.keys[MAX_HELD_KEYS - 1] = id;
-        } else {
-            self.keys[self.len] = id;
-            self.len += 1;
+            let _ = self.remove_at(0);
         }
-    }
-
-    fn remove(&mut self, id: HeldKeyId) -> bool {
-        if let Some(i) = self.position(id) {
-            self.len -= 1;
-            self.keys[i] = self.keys[self.len];
-            true
-        } else {
-            false
-        }
+        self.entries[self.len] = entry;
+        self.len += 1;
     }
 }
 
+/// Storage wrapper for [`HeldTable`]: lazily heap-allocated (`Option<Box<HeldTable>>`,
+/// 8 bytes inline) at runtime so [`KeyGate`] stays 48 bytes on the stack, and stored
+/// inline under `#[cfg(kani)]` (where `MAX_HELD_KEYS == 4`, 104 bytes) to avoid symbolic
+/// heap-object aliasing inside CBMC loops.
+#[cfg(not(kani))]
+#[derive(Debug, Default)]
+struct HeldSlot(Option<Box<HeldTable>>);
+
+#[cfg(not(kani))]
+impl HeldSlot {
+    fn as_deref(&self) -> Option<&HeldTable> {
+        self.0.as_deref()
+    }
+
+    fn as_deref_mut(&mut self) -> Option<&mut HeldTable> {
+        self.0.as_deref_mut()
+    }
+
+    fn get_or_init(&mut self) -> &mut HeldTable {
+        self.0.get_or_insert_with(|| Box::new(HeldTable::default()))
+    }
+}
+
+#[cfg(kani)]
+#[derive(Debug, Default)]
+struct HeldSlot(HeldTable);
+
+#[cfg(kani)]
+impl HeldSlot {
+    fn as_deref(&self) -> Option<&HeldTable> {
+        Some(&self.0)
+    }
+
+    fn as_deref_mut(&mut self) -> Option<&mut HeldTable> {
+        Some(&mut self.0)
+    }
+
+    fn get_or_init(&mut self) -> &mut HeldTable {
+        &mut self.0
+    }
+}
+
+/// Win32 virtual-key code (`VK_PROCESSKEY`) delivered on `WM_KEYDOWN` when an
+/// active IME intercepts a keystroke before translation.
+#[allow(dead_code)] // Cross-OS Win32 IME constant; wired in Wave 2B.
+pub(crate) const WIN32_VK_PROCESSKEY: u32 = 0xE5;
+
+/// Whether a Win32 virtual-key code is `VK_PROCESSKEY` (`0xE5`), indicating
+/// an IME-intercepted keystroke that must never be forwarded to a host DAW.
+#[allow(dead_code)] // Cross-OS Win32 IME helper; wired in Wave 2B.
+#[must_use]
+pub(crate) const fn is_ime_process_key(vk: u32) -> bool {
+    vk == WIN32_VK_PROCESSKEY
+}
+
 /// Applies [`KeyClaims`] in a backend's key callback. A held key keeps the
-/// press-time owner (editor or host) across auto-repeats and mid-hold claim
-/// changes so its release always goes where its press went.
+/// press-time owner (editor or host) and press-time logical key across
+/// auto-repeats and mid-hold claim or modifier changes so its release always
+/// matches its press.
 #[derive(Debug, Default)]
 pub(crate) struct KeyGate {
     claims: KeyClaims,
-    /// Normalized keys whose live press went to the host (`admit` returned `false`).
-    /// Always empty when `!self.hosted` and disjoint from `admitted`.
-    passed: HeldKeys,
-    /// Normalized keys whose live press went to the editor (`admit` returned `true`).
-    /// Always disjoint from `passed`.
-    admitted: HeldKeys,
+    /// Fixed-capacity FIFO-ordered held-key table (cap [`MAX_HELD_KEYS`], lazily boxed at runtime).
+    /// Each `id` appears at most once, so admitted and passed keys are disjoint by construction.
+    /// When `!self.hosted`, stores only physical-code identity entries (`HeldOwner::Admitted`).
+    held: HeldSlot,
     /// A host window sits behind this one. Until the editor publishes its
     /// claims, and in a window with no host, every key is kept.
     hosted: bool,
@@ -568,18 +711,22 @@ impl KeyGate {
         }
     }
 
-    /// Clears all tracked held-key ownership (e.g. on window focus loss or leaving hosted mode).
+    /// Clears all tracked held-key ownership, composing codes, and press-time
+    /// logical key identity (e.g. on window focus loss or leaving hosted mode).
     pub(crate) fn clear_held(&mut self) {
-        self.passed.clear();
-        self.admitted.clear();
+        if let Some(table) = self.held.as_deref_mut() {
+            table.clear();
+        }
     }
 
     /// Updates whether a host window sits behind this one.
     ///
-    /// Leaving hosted mode (`hosted == false`) clears both `passed` and `admitted`
-    /// so stale ownership entries cannot survive a `hosted: true -> false -> true` cycle.
+    /// Leaving hosted mode (`true -> false`) clears tracked entries so stale
+    /// hosted ownership cannot survive a `hosted: true -> false -> true` cycle,
+    /// while repeated standalone updates (`false -> false`) keep mid-hold
+    /// press-time key identities intact.
     pub(crate) fn set_hosted(&mut self, hosted: bool) {
-        if !hosted {
+        if self.hosted && !hosted {
             self.clear_held();
         }
         self.hosted = hosted;
@@ -596,30 +743,80 @@ impl KeyGate {
         }
     }
 
-    /// Whether the editor currently accepts composed text input (standalone or focused text field).
-    #[cfg(target_os = "linux")]
+    /// Whether the editor currently accepts composed text/IME input (standalone,
+    /// or a focused text field in hosted mode).
+    ///
+    /// Returns `false` for [`FieldClaim::Numeric`] in hosted mode so dead-key
+    /// composition cannot swallow digits or leak composed superscripts to the DAW.
+    #[allow(dead_code)] // Cross-OS KeyGate API; wired across all 4 OS backends in Wave 2B.
     #[must_use]
     pub(crate) fn accepts_text(&self) -> bool {
         !self.hosted || self.claims.field == FieldClaim::Text
     }
 
-    /// Marks `physical_code` as editor-owned while a dead-key compose sequence is active
-    /// so neither the dead-key press nor its release leaks to the host DAW.
-    #[cfg(target_os = "linux")]
+    /// Marks `physical_code` as editor-owned for a fresh dead-key or IME compose
+    /// press so neither the press nor its release leaks `KeyPassed` to the host DAW.
+    ///
+    /// Backends with OS auto-repeat info should call [`Self::admit_composing_code_repeat`]
+    /// so auto-repeats of a host-held key never steal ownership from the host.
+    #[allow(dead_code)] // Cross-OS KeyGate API; wired across all 4 OS backends in Wave 2B.
     pub(crate) fn admit_composing_code(&mut self, physical_code: u32) {
-        if !self.hosted {
-            return;
-        }
+        let _ = self.admit_composing_code_repeat(physical_code, false);
+    }
+
+    /// Marks `physical_code` as editor-owned for a dead-key or IME compose press,
+    /// returning `true` if the editor owns the key or `false` if an existing
+    /// host-held press retains ownership across an auto-repeat (`is_repeat == true`).
+    #[allow(dead_code)] // Cross-OS KeyGate API; wired across all 4 OS backends in Wave 2B.
+    #[must_use]
+    pub(crate) fn admit_composing_code_repeat(
+        &mut self,
+        physical_code: u32,
+        is_repeat: bool,
+    ) -> bool {
         let id = HeldKeyId::Physical(physical_code);
-        let _ = self.passed.remove(id);
-        self.admitted.insert(id);
+        if !self.hosted {
+            if !is_repeat
+                && let Some(table) = self.held.as_deref_mut()
+                && let Some(pos) = table.position(id)
+            {
+                let _ = table.remove_at(pos);
+            }
+            return true;
+        }
+        if is_repeat && let Some(entry) = self.held.as_deref().and_then(|t| t.find(id)) {
+            return entry.owner == HeldOwner::Admitted;
+        }
+        self.upsert_held(HeldEntry {
+            id,
+            key: None,
+            owner: HeldOwner::Admitted,
+        });
+        true
     }
 
     /// Whether the editor currently claims any keyboard input (field focus, navigation, or shortcuts).
-    #[cfg(any(target_os = "windows", test))]
+    #[allow(dead_code)] // Cross-OS KeyGate API; wired across all 4 OS backends in Wave 2B.
     #[must_use]
     pub(crate) fn wants_any_key(&self) -> bool {
         self.claims.wants_any_key()
+    }
+
+    fn upsert_held(&mut self, entry: HeldEntry) {
+        self.held.get_or_init().upsert(entry);
+    }
+
+    #[cfg(any(test, kani))]
+    fn held_slice(&self) -> &[HeldEntry] {
+        self.held.as_deref().map_or(&[], HeldTable::as_slice)
+    }
+
+    #[cfg(test)]
+    fn held_count(&self, owner: HeldOwner) -> usize {
+        self.held_slice()
+            .iter()
+            .filter(|e| e.owner == owner)
+            .count()
     }
 
     fn key_id(key: NativeKey) -> NativeKey {
@@ -655,11 +852,12 @@ impl KeyGate {
     /// `true`: the editor keeps the key. `false`: the host gets it.
     ///
     /// Matches held/passed keys by case-folded logical [`NativeKey`]. Backends
-    /// that receive a stable OS physical keycode (X11 keycode, Wayland evdev)
-    /// should call [`Self::admit_key_with_code`] so modifier releases mid-hold
+    /// that receive a stable OS physical keycode (macOS keyCode, Win32 scancode,
+    /// X11 keycode, Wayland evdev) should call [`Self::admit_key_with_code`] or
+    /// [`Self::admit_and_resolve_key`] so modifier releases mid-hold
     /// (`Shift+1` -> `'!'` released as `'1'`) and non-Latin-1 key releases stay
-    /// matched to their press-time owner.
-    #[cfg(any(not(target_os = "linux"), test, kani))]
+    /// matched to their press-time owner and logical key.
+    #[allow(dead_code)] // Cross-OS KeyGate API; called on macOS/Win32 and tests.
     pub(crate) fn admit_key(
         &mut self,
         key: NativeKey,
@@ -671,16 +869,72 @@ impl KeyGate {
         self.admit_key_with_code(None, key, text, mods, pressed, is_repeat)
     }
 
+    /// Evaluates press/repeat/release ownership and resolves the press-time logical
+    /// [`NativeKey`] atomically.
+    ///
+    /// - On a fresh press (`pressed && !is_repeat`), evaluates [`KeyClaims`] (when
+    ///   hosted) and records both ownership and press-time logical key (for
+    ///   `physical_code == Some(code)`), overwriting any stale entry left by a missed `KeyUp`.
+    /// - On auto-repeat (`pressed && is_repeat`), preserves both the press-time owner
+    ///   and the press-time logical key even if focus, modifiers, or [`KeyClaims`] changed.
+    /// - On release (`!pressed`), routes to the press-time owner (or current [`KeyClaims`]
+    ///   if untracked), resolves the press-time logical key (falling back to `key`), and
+    ///   removes the entry in FIFO-preserving order.
+    #[allow(dead_code)] // Cross-OS KeyGate API; wired across all 4 OS backends in Wave 2B.
+    pub(crate) fn admit_and_resolve_key(
+        &mut self,
+        physical_code: Option<u32>,
+        key: NativeKey,
+        text: &str,
+        mods: NativeMods,
+        pressed: bool,
+        is_repeat: bool,
+    ) -> (bool, NativeKey) {
+        let id = match physical_code {
+            Some(code) => HeldKeyId::Physical(code),
+            None => HeldKeyId::Logical(Self::key_id(key)),
+        };
+        if !pressed {
+            if let Some(table) = self.held.as_deref_mut()
+                && let Some(pos) = table.position(id)
+            {
+                let entry = table.remove_at(pos);
+                let kept = !self.hosted || entry.owner == HeldOwner::Admitted;
+                return (kept, entry.key.unwrap_or(key));
+            }
+            let kept = !self.hosted || self.claims.claims(key, text, mods);
+            return (kept, key);
+        }
+        if is_repeat && let Some(entry) = self.held.as_deref().and_then(|t| t.find(id)) {
+            let kept = !self.hosted || entry.owner == HeldOwner::Admitted;
+            return (kept, entry.key.unwrap_or(key));
+        }
+        if !self.hosted {
+            if physical_code.is_some() {
+                self.upsert_held(HeldEntry {
+                    id,
+                    key: Some(key),
+                    owner: HeldOwner::Admitted,
+                });
+            }
+            return (true, key);
+        }
+        let keep = self.claims.claims(key, text, mods);
+        self.upsert_held(HeldEntry {
+            id,
+            key: physical_code.map(|_| key),
+            owner: if keep {
+                HeldOwner::Admitted
+            } else {
+                HeldOwner::Passed
+            },
+        });
+        (keep, key)
+    }
+
     /// `true`: the editor keeps the key. `false`: the host gets it.
     ///
-    /// Tracks held/passed ownership by `physical_code` when `Some`, falling back
-    /// to case-folded `key` when `None`.
-    /// - On auto-repeat (`pressed && is_repeat`), preserves the press-time owner
-    ///   even if focus, modifiers, or [`KeyClaims`] changed mid-hold.
-    /// - On a fresh press (`pressed && !is_repeat`), always re-evaluates
-    ///   [`KeyClaims`] and overwrites any stale entry left by a missed `KeyUp`.
-    /// - On release (`!pressed`), routes to the press-time owner if tracked, or
-    ///   falls back to current [`KeyClaims`].
+    /// Ownership-only convenience wrapper over [`Self::admit_and_resolve_key`].
     pub(crate) fn admit_key_with_code(
         &mut self,
         physical_code: Option<u32>,
@@ -690,39 +944,8 @@ impl KeyGate {
         pressed: bool,
         is_repeat: bool,
     ) -> bool {
-        if !self.hosted {
-            return true;
-        }
-        let id = match physical_code {
-            Some(code) => HeldKeyId::Physical(code),
-            None => HeldKeyId::Logical(Self::key_id(key)),
-        };
-        if !pressed {
-            if self.passed.remove(id) {
-                return false;
-            }
-            if self.admitted.remove(id) {
-                return true;
-            }
-            return self.claims.claims(key, text, mods);
-        }
-        if is_repeat {
-            if self.passed.contains(id) {
-                return false;
-            }
-            if self.admitted.contains(id) {
-                return true;
-            }
-        }
-        let keep = self.claims.claims(key, text, mods);
-        if keep {
-            let _ = self.passed.remove(id);
-            self.admitted.insert(id);
-        } else {
-            let _ = self.admitted.remove(id);
-            self.passed.insert(id);
-        }
-        keep
+        self.admit_and_resolve_key(physical_code, key, text, mods, pressed, is_repeat)
+            .0
     }
 }
 
@@ -736,6 +959,19 @@ mod tests {
             shift,
             ..NativeMods::default()
         }
+    }
+
+    fn field_claims(field: FieldClaim) -> KeyClaims {
+        KeyClaims {
+            field,
+            ..KeyClaims::default()
+        }
+    }
+
+    fn hosted_with(field: FieldClaim) -> KeyGate {
+        let mut gate = KeyGate::new_hosted();
+        gate.set(&field_claims(field), true);
+        gate
     }
 
     #[test]
@@ -893,17 +1129,17 @@ mod tests {
             "shifted auto-repeat must stay with the host"
         );
         assert_eq!(
-            gate.passed.len(),
+            gate.held_count(HeldOwner::Passed),
             1,
             "auto-repeat must not duplicate held keys"
         );
-        assert!(gate.admitted.is_empty());
+        assert_eq!(gate.held_count(HeldOwner::Admitted), 0);
         // Release MUST still go to the host so no DAW key/note gets stuck.
         assert!(
             !gate.admit_key(NativeKey::Char('A'), "", none, false, false),
             "release must match press owner (host)"
         );
-        assert!(gate.passed.is_empty());
+        assert!(gate.held_slice().is_empty());
         // Fresh press now goes to the editor, and stays with editor across focus loss.
         assert!(gate.admit_key(NativeKey::Char('a'), "a", none, true, false));
         gate.set(&KeyClaims::default(), true);
@@ -911,13 +1147,13 @@ mod tests {
             gate.admit_key(NativeKey::Char('a'), "a", none, true, true),
             "auto-repeat must not split an editor-owned key to the host"
         );
-        assert_eq!(gate.admitted.len(), 1);
-        assert!(gate.passed.is_empty());
+        assert_eq!(gate.held_count(HeldOwner::Admitted), 1);
+        assert_eq!(gate.held_count(HeldOwner::Passed), 0);
         assert!(
             gate.admit_key(NativeKey::Char('A'), "", none, false, false),
             "release must match press owner (editor)"
         );
-        assert!(gate.admitted.is_empty());
+        assert!(gate.held_slice().is_empty());
     }
 
     #[test]
@@ -927,15 +1163,12 @@ mod tests {
             meta: true,
             ..NativeMods::default()
         };
-        let text = KeyClaims {
-            field: FieldClaim::Text,
-            ..KeyClaims::default()
-        };
+        let text = field_claims(FieldClaim::Text);
         let mut gate = KeyGate::new_hosted();
 
         // Simulate macOS Cmd+S where performKeyEquivalent suppresses KeyUp('s').
         assert!(!gate.admit(NativeKey::Char('s'), "s", meta, true));
-        assert_eq!(gate.passed.len(), 1);
+        assert_eq!(gate.held_count(HeldOwner::Passed), 1);
 
         // User focuses a text field and types a fresh 's': MUST be admitted, not dropped!
         gate.set(&text, true);
@@ -943,8 +1176,8 @@ mod tests {
             gate.admit(NativeKey::Char('s'), "s", none, true),
             "fresh press must overwrite stale passed entry from missed KeyUp"
         );
-        assert!(gate.passed.is_empty());
-        assert_eq!(gate.admitted.len(), 1);
+        assert_eq!(gate.held_count(HeldOwner::Passed), 0);
+        assert_eq!(gate.held_count(HeldOwner::Admitted), 1);
 
         // Simulate Cmd+C where KeyUp('c') is suppressed while in a text field.
         assert!(gate.admit(NativeKey::Char('c'), "c", meta, true));
@@ -954,29 +1187,25 @@ mod tests {
             !gate.admit(NativeKey::Char('c'), "c", none, true),
             "fresh press must overwrite stale admitted entry after blur"
         );
-        assert_eq!(gate.passed.len(), 1);
+        assert_eq!(gate.held_count(HeldOwner::Passed), 1);
 
         // Focus loss clears all tracked held keys.
         gate.clear_held();
-        assert!(gate.passed.is_empty() && gate.admitted.is_empty());
+        assert!(gate.held_slice().is_empty());
     }
 
     #[test]
     fn hosted_transition_clears_stale_passed_keys() {
         let none = NativeMods::default();
-        let text = KeyClaims {
-            field: FieldClaim::Text,
-            ..KeyClaims::default()
-        };
-        let mut gate = KeyGate::default();
-        gate.set(&KeyClaims::default(), true);
+        let text = field_claims(FieldClaim::Text);
+        let mut gate = KeyGate::new_hosted();
 
         // Press goes to the host.
         assert!(!gate.admit(NativeKey::Char('z'), "z", none, true));
         // Transition to unhosted (no host behind window): passed state clears.
         gate.set(&KeyClaims::default(), false);
         assert!(
-            gate.passed.is_empty(),
+            gate.held_slice().is_empty(),
             "detaching host must clear stale passed keys"
         );
         // Release while unhosted goes to editor.
@@ -987,44 +1216,37 @@ mod tests {
             gate.admit(NativeKey::Char('z'), "", none, false),
             "stale passed entry must not survive hosted true -> false -> true"
         );
-        assert!(gate.passed.is_empty() && gate.admitted.is_empty());
+        assert!(gate.held_slice().is_empty());
     }
 
     #[test]
     fn new_hosted_and_set_hosted_manage_ownership_lifecycle() {
         let none = NativeMods::default();
-        let text = KeyClaims {
-            field: FieldClaim::Text,
-            ..KeyClaims::default()
-        };
+        let text = field_claims(FieldClaim::Text);
         let mut gate = KeyGate::new_hosted();
         // Hosted from creation: unclaimed key immediately goes to the host.
         assert!(!gate.admit(NativeKey::Char('k'), "k", none, true));
         gate.set(&text, true);
         assert!(gate.admit(NativeKey::Char('x'), "x", none, true));
-        assert_eq!(gate.passed.len(), 1);
-        assert_eq!(gate.admitted.len(), 1);
+        assert_eq!(gate.held_count(HeldOwner::Passed), 1);
+        assert_eq!(gate.held_count(HeldOwner::Admitted), 1);
 
-        // Detaching from host clears both passed and admitted sets.
+        // Detaching from host clears all held entries.
         gate.set_hosted(false);
-        assert!(gate.passed.is_empty());
-        assert!(gate.admitted.is_empty());
+        assert!(gate.held_slice().is_empty());
         assert!(gate.admit(NativeKey::Char('k'), "k", none, true));
-        assert!(gate.passed.is_empty() && gate.admitted.is_empty());
+        assert!(gate.held_slice().is_empty());
 
         // Re-entering hosted mode (with text field still active) starts clean.
         gate.set_hosted(true);
         assert!(gate.admit(NativeKey::Char('k'), "", none, false));
-        assert!(gate.passed.is_empty() && gate.admitted.is_empty());
+        assert!(gate.held_slice().is_empty());
     }
 
     #[test]
     fn unicode_single_scalar_case_folding_matches_press_and_release() {
         let none = NativeMods::default();
-        let text = KeyClaims {
-            field: FieldClaim::Text,
-            ..KeyClaims::default()
-        };
+        let text = field_claims(FieldClaim::Text);
         let mut gate = KeyGate::new_hosted();
 
         for (upper, lower) in [('Ä', 'ä'), ('É', 'é')] {
@@ -1039,99 +1261,545 @@ mod tests {
                 !gate.admit_key(NativeKey::Char(upper), "", none, false, false),
                 "release of {upper} must match held {lower}"
             );
-            assert!(gate.passed.is_empty());
+            assert!(gate.held_slice().is_empty());
         }
         // Multi-scalar lowercase ('İ' -> "i\u{0307}") falls back cleanly without panicking.
         gate.set(&KeyClaims::default(), true);
         assert!(!gate.admit_key(NativeKey::Char('İ'), "İ", none, true, false));
         assert!(!gate.admit_key(NativeKey::Char('İ'), "", none, false, false));
-        assert!(gate.passed.is_empty());
+        assert!(gate.held_slice().is_empty());
     }
 
     #[test]
-    fn held_keys_fifo_evicts_oldest_on_overflow() {
+    fn held_keys_fifo_evicts_oldest_on_overflow_even_after_middle_release() {
         let none = NativeMods::default();
-        let text = KeyClaims {
-            field: FieldClaim::Text,
-            ..KeyClaims::default()
-        };
+        let shift = mods(false, true);
+        let text = field_claims(FieldClaim::Text);
         let mut gate = KeyGate::new_hosted();
-        // Press MAX_HELD_KEYS + 3 distinct unclaimed keys without releasing.
-        for code in 0..(MAX_HELD_KEYS as u32 + 3) {
-            assert!(!gate.admit_key(NativeKey::Unknown(code), "", none, true, false));
+
+        // Fill table to capacity with physical keys 0..MAX_HELD_KEYS (all host-owned).
+        for code in 0..MAX_HELD_KEYS as u32 {
+            assert_eq!(
+                gate.admit_and_resolve_key(
+                    Some(code),
+                    NativeKey::Char('!'),
+                    "!",
+                    shift,
+                    true,
+                    false
+                ),
+                (false, NativeKey::Char('!'))
+            );
         }
-        assert_eq!(gate.passed.len(), MAX_HELD_KEYS);
-        // Oldest 3 keys (0, 1, 2) were evicted; newest live keys remain tracked.
+        // Release a middle key (code 1), then push 4 more keys (MAX..MAX+4).
+        // True FIFO (non-swap remove) must evict 0, 2, 3 (oldest live), keeping 4..MAX+4.
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(1), NativeKey::Char('x'), "", none, false, false),
+            (false, NativeKey::Char('!'))
+        );
+        for code in (MAX_HELD_KEYS as u32)..(MAX_HELD_KEYS as u32 + 4) {
+            assert_eq!(
+                gate.admit_and_resolve_key(
+                    Some(code),
+                    NativeKey::Char('!'),
+                    "!",
+                    shift,
+                    true,
+                    false
+                ),
+                (false, NativeKey::Char('!'))
+            );
+        }
+        assert_eq!(gate.held_slice().len(), MAX_HELD_KEYS);
         gate.set(&text, true);
-        for evicted in 0..3u32 {
-            assert!(
-                !gate
-                    .passed
-                    .contains(HeldKeyId::Logical(NativeKey::Unknown(evicted)))
+        for evicted in [0u32, 2, 3] {
+            assert_eq!(
+                gate.admit_and_resolve_key(
+                    Some(evicted),
+                    NativeKey::Char('x'),
+                    "",
+                    none,
+                    false,
+                    false
+                ),
+                (true, NativeKey::Char('x')),
+                "oldest live code {evicted} must be evicted on FIFO overflow"
             );
         }
-        for live in 3..(MAX_HELD_KEYS as u32 + 3) {
-            assert!(
-                !gate.admit_key(NativeKey::Unknown(live), "", none, true, true),
-                "live key {live} must remain host-owned across repeat"
+        for live in 4..(MAX_HELD_KEYS as u32 + 4) {
+            assert_eq!(
+                gate.admit_and_resolve_key(Some(live), NativeKey::Char('x'), "", none, true, true),
+                (false, NativeKey::Char('!')),
+                "live key {live} must remain host-owned with press identity across repeat"
             );
-            assert!(
-                !gate.admit_key(NativeKey::Unknown(live), "", none, false, false),
-                "live key {live} must release to host"
+            assert_eq!(
+                gate.admit_and_resolve_key(
+                    Some(live),
+                    NativeKey::Char('x'),
+                    "",
+                    none,
+                    false,
+                    false
+                ),
+                (false, NativeKey::Char('!')),
+                "live key {live} must release to host with press identity"
             );
         }
-        assert!(gate.passed.is_empty());
+        assert!(gate.held_slice().is_empty());
+
+        // Also verify upsert preserves true FIFO order (not swap_remove) on fresh re-press:
+        // fill [0..MAX], fresh re-press 1 -> [0, 2..MAX-1, 1], then push MAX and MAX+1 ->
+        // evicts 0 and 2, while MAX-1 (newest pre-repress key) MUST remain live.
+        gate.set(&KeyClaims::default(), true);
+        for code in 0..MAX_HELD_KEYS as u32 {
+            assert!(!gate.admit_key_with_code(
+                Some(code),
+                NativeKey::Char('!'),
+                "!",
+                shift,
+                true,
+                false
+            ));
+        }
+        assert!(!gate.admit_key_with_code(Some(1), NativeKey::Char('@'), "@", shift, true, false));
+        for code in (MAX_HELD_KEYS as u32)..(MAX_HELD_KEYS as u32 + 2) {
+            assert!(!gate.admit_key_with_code(
+                Some(code),
+                NativeKey::Char('!'),
+                "!",
+                shift,
+                true,
+                false
+            ));
+        }
+        gate.set(&text, true);
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(2), NativeKey::Char('x'), "", none, false, false),
+            (true, NativeKey::Char('x')),
+            "upsert re-press must keep key 2 ahead of newest key in FIFO order"
+        );
+        let newest_pre_repress = MAX_HELD_KEYS as u32 - 1;
+        assert_eq!(
+            gate.admit_and_resolve_key(
+                Some(newest_pre_repress),
+                NativeKey::Char('x'),
+                "",
+                none,
+                false,
+                false
+            ),
+            (false, NativeKey::Char('!')),
+            "upsert re-press must not swap newest key into evicted front slot"
+        );
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(1), NativeKey::Char('x'), "", none, false, false),
+            (false, NativeKey::Char('@')),
+            "re-pressed key 1 must remain live with its updated press identity"
+        );
     }
 
     #[test]
     fn physical_keycode_matches_shift_released_before_key_and_non_latin_release() {
         let none = NativeMods::default();
         let shift = mods(false, true);
-        let text = KeyClaims {
-            field: FieldClaim::Text,
-            ..KeyClaims::default()
-        };
-        let mut gate = KeyGate::new_hosted();
+        let text = field_claims(FieldClaim::Text);
+        let mut gate = hosted_with(FieldClaim::Text);
 
-        // Case 1: Shift+1 ('!') admitted in text field, then Shift released + field blurred,
-        // then physical key 10 released as '1'. Must stay editor-owned and drain cleanly.
-        gate.set(&text, true);
+        // Case 1: Shift+1 ('!') admitted in text field, then Shift released + field blurred.
         assert!(gate.admit_key_with_code(Some(10), NativeKey::Char('!'), "!", shift, true, false));
         gate.set(&KeyClaims::default(), true);
         assert!(
             gate.admit_key_with_code(Some(10), NativeKey::Char('1'), "", none, false, false),
-            "release of shifted key after Shift-up must match physical keycode and not forward stray release to host"
+            "release of shifted key after Shift-up must match physical keycode"
         );
-        assert!(gate.admitted.is_empty());
-        assert!(gate.passed.is_empty());
+        assert!(gate.held_slice().is_empty());
 
-        // Case 2: Shift+1 passed to host when idle, then text field gains focus mid-hold,
-        // then Shift released and key released as '1'. Release must still go to host.
-        gate.set(&KeyClaims::default(), true);
+        // Case 2: Shift+1 passed to host when idle, text field gains focus mid-hold.
         assert!(!gate.admit_key_with_code(Some(10), NativeKey::Char('!'), "!", shift, true, false));
         gate.set(&text, true);
-        assert!(
-            !gate.admit_key_with_code(Some(10), NativeKey::Char('1'), "", none, true, true),
-            "auto-repeat after Shift-up must stay host-owned by physical keycode"
-        );
-        assert!(
-            !gate.admit_key_with_code(Some(10), NativeKey::Char('1'), "", none, false, false),
-            "release after Shift-up must stay host-owned and drain passed set"
-        );
-        assert!(gate.admitted.is_empty());
-        assert!(gate.passed.is_empty());
+        assert!(!gate.admit_key_with_code(Some(10), NativeKey::Char('1'), "", none, true, true));
+        assert!(!gate.admit_key_with_code(Some(10), NativeKey::Char('1'), "", none, false, false));
+        assert!(gate.held_slice().is_empty());
 
-        // Case 3: Cyrillic/Greek/Euro press resolved to Char('а'), release falls back to Unknown(0x06C1).
-        // Physical keycode 38 must match press and release without leaking.
-        gate.set(&text, true);
+        // Case 3: Cyrillic press resolved to Char('а'), release falls back to Unknown(0x06C1).
         assert!(gate.admit_key_with_code(Some(38), NativeKey::Char('а'), "а", none, true, false));
         gate.set(&KeyClaims::default(), true);
+        assert!(gate.admit_key_with_code(
+            Some(38),
+            NativeKey::Unknown(0x06C1),
+            "",
+            none,
+            false,
+            false
+        ));
+        assert!(gate.held_slice().is_empty());
+    }
+
+    #[test]
+    fn accepts_text_is_true_only_for_text_field_when_hosted() {
+        let mut gate = KeyGate::new_hosted();
         assert!(
-            gate.admit_key_with_code(Some(38), NativeKey::Unknown(0x06C1), "", none, false, false),
-            "Cyrillic KeyRelease with raw keysym must match admitted press by physical keycode"
+            !gate.accepts_text(),
+            "FieldClaim::None must not accept text"
         );
-        assert!(gate.admitted.is_empty());
-        assert!(gate.passed.is_empty());
+
+        gate.set(&field_claims(FieldClaim::Text), true);
+        assert!(gate.accepts_text(), "FieldClaim::Text must accept text");
+
+        gate.set(&field_claims(FieldClaim::Numeric), true);
+        assert!(
+            !gate.accepts_text(),
+            "FieldClaim::Numeric must disable dead-key compose in hosted mode"
+        );
+
+        gate.set(
+            &KeyClaims {
+                navigation: true,
+                shortcuts: vec![(NativeKey::Space, NativeMods::default())],
+                ..KeyClaims::default()
+            },
+            true,
+        );
+        assert!(!gate.accepts_text(), "nav/shortcuts without text field");
+
+        gate.set(&KeyClaims::default(), false);
+        assert!(gate.accepts_text(), "standalone always accepts text");
+    }
+
+    #[test]
+    fn mid_hold_shift_release_preserves_ownership_and_resolves_press_identity() {
+        let none = NativeMods::default();
+        let shift = mods(false, true);
+        let text = field_claims(FieldClaim::Text);
+
+        // 1. Hosted editor-owned: Shift+1 ('!') pressed, blur + Shift-up -> repeat and release
+        // both stay editor-owned AND resolve press-time Char('!').
+        let mut gate = hosted_with(FieldClaim::Text);
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(10), NativeKey::Char('!'), "!", shift, true, false),
+            (true, NativeKey::Char('!'))
+        );
+        gate.set(&KeyClaims::default(), true);
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(10), NativeKey::Char('1'), "1", none, true, true),
+            (true, NativeKey::Char('!')),
+            "repeat after Shift-up must resolve press-time Char('!') to avoid stuck held_keys"
+        );
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(10), NativeKey::Char('1'), "", none, false, false),
+            (true, NativeKey::Char('!'))
+        );
+        assert!(gate.held_slice().is_empty());
+
+        // 2. Hosted host-owned: Shift+1 passed to DAW, focus text + Shift-up -> repeat and
+        // release both stay host-owned AND resolve press-time Char('!').
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(10), NativeKey::Char('!'), "!", shift, true, false),
+            (false, NativeKey::Char('!'))
+        );
+        gate.set(&text, true);
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(10), NativeKey::Char('1'), "1", none, true, true),
+            (false, NativeKey::Char('!'))
+        );
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(10), NativeKey::Char('1'), "", none, false, false),
+            (false, NativeKey::Char('!'))
+        );
+        assert!(gate.held_slice().is_empty());
+
+        // 3. Standalone (unhosted): mid-hold gate.set(&claims, false) must NOT wipe press identity!
+        let mut standalone = KeyGate::default();
+        assert_eq!(
+            standalone.admit_and_resolve_key(
+                Some(10),
+                NativeKey::Char('!'),
+                "!",
+                shift,
+                true,
+                false
+            ),
+            (true, NativeKey::Char('!'))
+        );
+        standalone.set(&text, false);
+        assert_eq!(
+            standalone.admit_and_resolve_key(Some(10), NativeKey::Char('1'), "1", none, true, true),
+            (true, NativeKey::Char('!')),
+            "standalone set(..., false) mid-hold must preserve press-time identity"
+        );
+        assert_eq!(
+            standalone.admit_and_resolve_key(
+                Some(10),
+                NativeKey::Char('1'),
+                "",
+                none,
+                false,
+                false
+            ),
+            (true, NativeKey::Char('!'))
+        );
+        assert!(standalone.held_slice().is_empty());
+
+        // 4. Fresh re-press after missed KeyUp overwrites prior press-time identity.
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(10), NativeKey::Char('!'), "!", shift, true, false),
+            (true, NativeKey::Char('!'))
+        );
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(10), NativeKey::Char('1'), "1", none, true, false),
+            (true, NativeKey::Char('1'))
+        );
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(10), NativeKey::Char('x'), "", none, false, false),
+            (true, NativeKey::Char('1')),
+            "fresh re-press must overwrite stale press-time identity"
+        );
+        assert!(gate.held_slice().is_empty());
+    }
+
+    #[test]
+    fn dead_key_and_ime_composing_press_never_leaks_release_to_host() {
+        let none = NativeMods::default();
+        let shift = mods(false, true);
+        let text = field_claims(FieldClaim::Text);
+        let mut gate = hosted_with(FieldClaim::Text);
+
+        // 1. macOS dead-key (`interpretKeyEvents:` consumes press on keyCode 0x1E).
+        gate.admit_composing_code(0x1E);
+        gate.set(&KeyClaims::default(), true);
+        assert_eq!(
+            gate.admit_and_resolve_key(
+                Some(0x1E),
+                NativeKey::Unknown(0x1E),
+                "",
+                none,
+                false,
+                false
+            ),
+            (true, NativeKey::Unknown(0x1E)),
+            "macOS dead-key release must remain editor-owned"
+        );
+        assert!(gate.held_slice().is_empty());
+
+        // 2. X11 XFilterEvent dead-key press on keycode 48 stays editor-owned across repeat & release.
+        gate.set(&text, true);
+        gate.admit_composing_code(48);
+        gate.set(&KeyClaims::default(), true);
+        assert!(gate.admit_composing_code_repeat(48, true));
+        assert!(gate.admit_key_with_code(
+            Some(48),
+            NativeKey::Unknown(0xFE51),
+            "",
+            none,
+            false,
+            false
+        ));
+        assert!(gate.held_slice().is_empty());
+
+        // 3. Win32 VK_PROCESSKEY (0xE5): predicate + stale identity cleared before IME takeover.
+        assert!(is_ime_process_key(WIN32_VK_PROCESSKEY) && is_ime_process_key(0xE5));
+        assert!(
+            !is_ime_process_key(0x41) && !is_ime_process_key(0x20) && !is_ime_process_key(0x0D)
+        );
+        gate.set(&text, true);
+        assert!(gate.admit_key_with_code(
+            Some(0x1E),
+            NativeKey::Char('!'),
+            "!",
+            shift,
+            true,
+            false
+        ));
+        gate.admit_composing_code(0x1E);
+        gate.set(&KeyClaims::default(), true);
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(0x1E), NativeKey::Char('a'), "", none, false, false),
+            (true, NativeKey::Char('a')),
+            "Win32 VK_PROCESSKEY release must stay editor-owned without inheriting stale identity"
+        );
+        assert!(gate.held_slice().is_empty());
+
+        // 4. Fresh composing press promotes a stale host-owned Passed entry to Admitted.
+        assert!(!gate.admit_key_with_code(
+            Some(0x20),
+            NativeKey::Char('a'),
+            "a",
+            none,
+            true,
+            false
+        ));
+        gate.set(&text, true);
+        gate.admit_composing_code(0x20);
+        gate.set(&KeyClaims::default(), true);
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(0x20), NativeKey::Char('a'), "", none, false, false),
+            (true, NativeKey::Char('a')),
+            "fresh composing press must move key from Passed to Admitted"
+        );
+        assert!(gate.held_slice().is_empty());
+
+        // 5. Composing auto-repeat must NOT steal a host-held key.
+        assert!(!gate.admit_key_with_code(
+            Some(0x21),
+            NativeKey::Char('b'),
+            "b",
+            none,
+            true,
+            false
+        ));
+        gate.set(&text, true);
+        assert!(
+            !gate.admit_composing_code_repeat(0x21, true),
+            "composing auto-repeat must not steal a host-held Passed key"
+        );
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(0x21), NativeKey::Char('b'), "", none, false, false),
+            (false, NativeKey::Char('b')),
+            "release of host-held key after composing repeat must still go to host"
+        );
+        assert!(gate.held_slice().is_empty());
+
+        // 6. Standalone composing branch: fresh composing clears stale identity, while
+        // composing repeat preserves an existing held key's press-time identity.
+        let mut standalone = KeyGate::default();
+        assert_eq!(
+            standalone.admit_and_resolve_key(
+                Some(0x22),
+                NativeKey::Char('!'),
+                "!",
+                shift,
+                true,
+                false
+            ),
+            (true, NativeKey::Char('!'))
+        );
+        assert!(standalone.admit_composing_code_repeat(0x22, true));
+        assert_eq!(
+            standalone.admit_and_resolve_key(
+                Some(0x22),
+                NativeKey::Char('a'),
+                "",
+                none,
+                false,
+                false
+            ),
+            (true, NativeKey::Char('!')),
+            "standalone composing repeat must preserve existing press-time identity"
+        );
+        assert_eq!(
+            standalone.admit_and_resolve_key(
+                Some(0x22),
+                NativeKey::Char('!'),
+                "!",
+                shift,
+                true,
+                false
+            ),
+            (true, NativeKey::Char('!'))
+        );
+        assert!(standalone.admit_composing_code_repeat(0x22, false));
+        assert_eq!(
+            standalone.admit_and_resolve_key(
+                Some(0x22),
+                NativeKey::Char('a'),
+                "",
+                none,
+                false,
+                false
+            ),
+            (true, NativeKey::Char('a')),
+            "standalone fresh composing press must clear stale press-time identity"
+        );
+        assert!(standalone.held_slice().is_empty());
+    }
+
+    #[test]
+    fn clear_held_atomically_resets_held_composing_and_press_identity() {
+        let none = NativeMods::default();
+        let shift = mods(false, true);
+        let text = field_claims(FieldClaim::Text);
+        let mut gate = hosted_with(FieldClaim::Text);
+
+        assert!(gate.admit_key_with_code(Some(10), NativeKey::Char('!'), "!", shift, true, false));
+        gate.admit_composing_code(48);
+        gate.set(&KeyClaims::default(), true);
+        assert!(!gate.admit_key_with_code(Some(11), NativeKey::Char('@'), "@", shift, true, false));
+        assert_eq!(gate.held_count(HeldOwner::Admitted), 2);
+        assert_eq!(gate.held_count(HeldOwner::Passed), 1);
+
+        gate.clear_held();
+        assert!(gate.held_slice().is_empty());
+
+        // Releases after clear_held follow current KeyClaims and release fallbacks.
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(10), NativeKey::Char('1'), "", none, false, false),
+            (false, NativeKey::Char('1'))
+        );
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(48), NativeKey::Unknown(48), "", none, false, false),
+            (false, NativeKey::Unknown(48))
+        );
+        gate.set(&text, true);
+        assert_eq!(
+            gate.admit_and_resolve_key(Some(11), NativeKey::Char('2'), "", none, false, false),
+            (true, NativeKey::Char('2'))
+        );
+    }
+
+    #[test]
+    fn physical_key_insert_and_numpad_scancodes_match_across_all_three_oses() {
+        let win32_lparam = |scancode: u16, extended: bool| -> isize {
+            ((scancode as isize) << 16) | (isize::from(extended) << 24)
+        };
+        let table: &[(PhysicalKey, u32, (u16, bool), u16)] = &[
+            (PhysicalKey::Insert, 110, (0x52, true), 0x72),
+            (PhysicalKey::Numpad0, 82, (0x52, false), 0x52),
+            (PhysicalKey::Numpad1, 79, (0x4F, false), 0x53),
+            (PhysicalKey::Numpad2, 80, (0x50, false), 0x54),
+            (PhysicalKey::Numpad3, 81, (0x51, false), 0x55),
+            (PhysicalKey::Numpad4, 75, (0x4B, false), 0x56),
+            (PhysicalKey::Numpad5, 76, (0x4C, false), 0x57),
+            (PhysicalKey::Numpad6, 77, (0x4D, false), 0x58),
+            (PhysicalKey::Numpad7, 71, (0x47, false), 0x59),
+            (PhysicalKey::Numpad8, 72, (0x48, false), 0x5B),
+            (PhysicalKey::Numpad9, 73, (0x49, false), 0x5C),
+            (PhysicalKey::NumpadDecimal, 83, (0x53, false), 0x41),
+            (PhysicalKey::NumpadAdd, 78, (0x4E, false), 0x45),
+            (PhysicalKey::NumpadSubtract, 74, (0x4A, false), 0x4E),
+            (PhysicalKey::NumpadMultiply, 55, (0x37, false), 0x43),
+            (PhysicalKey::NumpadDivide, 98, (0x35, true), 0x4B),
+            (PhysicalKey::NumpadEnter, 96, (0x1C, true), 0x4C),
+        ];
+        for &(expected, evdev, (win_sc, win_ext), mac_kc) in table {
+            assert_eq!(
+                physical_key_from_evdev(evdev),
+                Some(expected),
+                "evdev {evdev} -> {expected:?}"
+            );
+            assert_eq!(
+                physical_key_from_win32_lparam(win32_lparam(win_sc, win_ext)),
+                Some(expected),
+                "win32 scancode 0x{win_sc:02X} extended={win_ext} -> {expected:?}"
+            );
+            assert_eq!(
+                physical_key_from_macos_keycode(mac_kc),
+                Some(expected),
+                "macos keycode 0x{mac_kc:02X} -> {expected:?}"
+            );
+        }
+        // Verify extended-bit disambiguation on Win32 does not regress existing main/nav keys.
+        assert_eq!(
+            physical_key_from_win32_lparam(win32_lparam(0x1C, false)),
+            Some(PhysicalKey::Enter)
+        );
+        assert_eq!(
+            physical_key_from_win32_lparam(win32_lparam(0x35, false)),
+            Some(PhysicalKey::Slash)
+        );
+        assert_eq!(
+            physical_key_from_win32_lparam(win32_lparam(0x53, true)),
+            Some(PhysicalKey::Delete)
+        );
     }
 }
 
@@ -1202,39 +1870,51 @@ mod kani_proofs {
         Host,
     }
 
-    fn count_slots(vec: &[HeldKeyId]) -> [usize; 3] {
+    fn count_slots(held: &[HeldEntry], owner: HeldOwner) -> [usize; 3] {
         let mut counts = [0usize; 3];
-        for &k in vec {
-            if k == HeldKeyId::Logical(NativeKey::Char('a')) {
-                counts[0] += 1;
-            } else if k == HeldKeyId::Logical(NativeKey::Char('7')) {
-                counts[1] += 1;
-            } else if k == HeldKeyId::Logical(NativeKey::Space) {
-                counts[2] += 1;
-            } else {
-                assert!(false);
+        let mut i = 0;
+        while i < held.len() {
+            let entry = held[i];
+            if entry.owner == owner {
+                if entry.id == HeldKeyId::Logical(NativeKey::Char('a')) {
+                    counts[0] += 1;
+                } else if entry.id == HeldKeyId::Logical(NativeKey::Char('7')) {
+                    counts[1] += 1;
+                } else if entry.id == HeldKeyId::Logical(NativeKey::Space) {
+                    counts[2] += 1;
+                } else {
+                    assert!(false);
+                }
             }
+            i += 1;
         }
         counts
     }
 
     fn assert_gate_matches_oracle(gate: &KeyGate, owners: &[Owner; 3]) {
+        let held = gate.held_slice();
         if !gate.hosted {
-            assert!(gate.passed.is_empty());
-            assert!(gate.admitted.is_empty());
+            assert!(held.is_empty());
         }
-        let passed_counts = count_slots(gate.passed.as_slice());
-        let admitted_counts = count_slots(gate.admitted.as_slice());
+        let passed_counts = count_slots(held, HeldOwner::Passed);
+        let admitted_counts = count_slots(held, HeldOwner::Admitted);
         for slot in 0..3 {
             assert!(passed_counts[slot] == usize::from(owners[slot] == Owner::Host));
             assert!(admitted_counts[slot] == usize::from(owners[slot] == Owner::Editor));
         }
-        assert!(gate.passed.len() == passed_counts[0] + passed_counts[1] + passed_counts[2]);
         assert!(
-            gate.admitted.len() == admitted_counts[0] + admitted_counts[1] + admitted_counts[2]
+            held.len()
+                == passed_counts[0]
+                    + passed_counts[1]
+                    + passed_counts[2]
+                    + admitted_counts[0]
+                    + admitted_counts[1]
+                    + admitted_counts[2]
         );
     }
 
+    // Proof uses `#[cfg(kani)] const MAX_HELD_KEYS = 4` (matching the 4-step proof horizon)
+    // with lazily boxed fixed-capacity `HeldTable` so CBMC verifies without `Vec` realloc blowup.
     #[kani::proof]
     #[kani::unwind(6)]
     fn prove_keygate_every_keyup_matches_keydown_owner() {
@@ -1257,16 +1937,14 @@ mod kani_proofs {
                 gate.set(&current_claims, new_hosted);
                 hosted_state = new_hosted;
                 if !new_hosted {
-                    assert!(gate.passed.is_empty());
-                    assert!(gate.admitted.is_empty());
+                    assert!(gate.held_slice().is_empty());
                     owners = [Owner::None; 3];
                 }
             } else if op == 1 {
                 // Focus loss / explicit held-key reset.
                 gate.clear_held();
                 owners = [Owner::None; 3];
-                assert!(gate.passed.is_empty());
-                assert!(gate.admitted.is_empty());
+                assert!(gate.held_slice().is_empty());
             } else {
                 let slot = if kani::any() {
                     0
@@ -1338,8 +2016,7 @@ mod kani_proofs {
         }
 
         assert_gate_matches_oracle(&gate, &owners);
-        assert!(gate.passed.is_empty());
-        assert!(gate.admitted.is_empty());
+        assert!(gate.held_slice().is_empty());
     }
 
     #[kani::proof]
@@ -1384,8 +2061,7 @@ mod kani_proofs {
         assert!(kept_repeat == kept_down);
         let kept_up = gate.admit_key(key, "", mods, false, false);
         assert!(kept_up == kept_down);
-        assert!(gate.passed.is_empty());
-        assert!(gate.admitted.is_empty());
+        assert!(gate.held_slice().is_empty());
     }
 
     #[kani::proof]
