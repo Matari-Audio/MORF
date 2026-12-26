@@ -1641,6 +1641,105 @@ type XCreateIcFn = unsafe extern "C" fn(Ptr, ...) -> Ptr;
 type XSetIcValuesFn = unsafe extern "C" fn(Ptr, ...) -> *mut c_char;
 type XVaCreateNestedListFn = unsafe extern "C" fn(c_int, ...) -> Ptr;
 
+/// Tracks held left/right X11 modifier keysyms so `XKeyEvent` (whose `state` reports the
+/// pre-event modifier mask) emits post-event [`NativeMods`], keeping a modifier active while
+/// either its left or right key remains held and reconciling against X11's authoritative mask.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct X11ModTracker {
+    held: u8,
+}
+
+impl X11ModTracker {
+    const L_SHIFT: u8 = 1 << 0;
+    const R_SHIFT: u8 = 1 << 1;
+    const L_CTRL: u8 = 1 << 2;
+    const R_CTRL: u8 = 1 << 3;
+    const L_ALT: u8 = 1 << 4;
+    const R_ALT: u8 = 1 << 5;
+    const L_META: u8 = 1 << 6;
+    const R_META: u8 = 1 << 7;
+
+    const SHIFT_MASK: u8 = Self::L_SHIFT | Self::R_SHIFT;
+    const CTRL_MASK: u8 = Self::L_CTRL | Self::R_CTRL;
+    const ALT_MASK: u8 = Self::L_ALT | Self::R_ALT;
+    const META_MASK: u8 = Self::L_META | Self::R_META;
+
+    fn clear(&mut self) {
+        self.held = 0;
+    }
+
+    fn reconcile(&mut self, state_mods: NativeMods) {
+        if !state_mods.shift {
+            self.held &= !Self::SHIFT_MASK;
+        }
+        if !state_mods.ctrl {
+            self.held &= !Self::CTRL_MASK;
+        }
+        if !state_mods.alt {
+            self.held &= !Self::ALT_MASK;
+        }
+        if !state_mods.meta {
+            self.held &= !Self::META_MASK;
+        }
+    }
+
+    fn bit_for_keysym(ks: c_ulong, state_mods: NativeMods, held: u8) -> Option<u8> {
+        match ks {
+            0xFFE1 => Some(Self::L_SHIFT),
+            0xFFE2 => Some(Self::R_SHIFT),
+            0xFFE3 => Some(Self::L_CTRL),
+            0xFFE4 => Some(Self::R_CTRL),
+            0xFFE9 => Some(Self::L_ALT),
+            0xFFEA => Some(Self::R_ALT),
+            0xFFEB | 0xFFED => Some(Self::L_META),
+            0xFFEC | 0xFFEE => Some(Self::R_META),
+            // On standard pc105 XKB layouts, Shift+Alt looks up `XK_Meta_L`/`XK_Meta_R`
+            // (`0xFFE7`/`0xFFE8`) on the physical Alt key (`Mod1Mask`).
+            0xFFE7 => Some(
+                if (held & Self::L_ALT) != 0
+                    || ((state_mods.alt || state_mods.shift) && !state_mods.meta)
+                {
+                    Self::L_ALT
+                } else {
+                    Self::L_META
+                },
+            ),
+            0xFFE8 => Some(
+                if (held & Self::R_ALT) != 0
+                    || ((state_mods.alt || state_mods.shift) && !state_mods.meta)
+                {
+                    Self::R_ALT
+                } else {
+                    Self::R_META
+                },
+            ),
+            _ => None,
+        }
+    }
+
+    fn on_key(&mut self, state_mods: NativeMods, ks: c_ulong, is_press: bool) -> NativeMods {
+        self.reconcile(state_mods);
+        let mut out = state_mods;
+        if let Some(bit) = Self::bit_for_keysym(ks, state_mods, self.held) {
+            if is_press {
+                self.held |= bit;
+            } else {
+                self.held &= !bit;
+            }
+            if (bit & Self::SHIFT_MASK) != 0 {
+                out.shift = (self.held & Self::SHIFT_MASK) != 0;
+            } else if (bit & Self::CTRL_MASK) != 0 {
+                out.ctrl = (self.held & Self::CTRL_MASK) != 0;
+            } else if (bit & Self::ALT_MASK) != 0 {
+                out.alt = (self.held & Self::ALT_MASK) != 0;
+            } else if (bit & Self::META_MASK) != 0 {
+                out.meta = (self.held & Self::META_MASK) != 0;
+            }
+        }
+        out
+    }
+}
+
 pub(super) struct X11Window {
     lib: Ptr,
     dpy: Ptr,
@@ -1712,6 +1811,7 @@ pub(super) struct X11Window {
     close_pending: bool,
     destroyed: bool,
     keys: crate::keys::KeyGate,
+    mod_tracker: X11ModTracker,
     pending_repeat_key: Option<(c_uint, c_ulong)>,
     // Checked XCB dispatcher over `dpy` (keeps Xlib owning events; zero `XSetErrorHandler`)
     xcb: Option<XcbChecked>,
@@ -2968,6 +3068,7 @@ impl X11Window {
             } else {
                 crate::keys::KeyGate::default()
             },
+            mod_tracker: X11ModTracker::default(),
             pending_repeat_key: None,
             xcb,
             shm_fns,
@@ -4148,6 +4249,7 @@ impl X11Window {
         if !focused {
             self.pending_repeat_key = None;
             self.keys.clear_held();
+            self.mod_tracker.clear();
         }
         let target = if focused {
             self.win
@@ -4980,7 +5082,7 @@ impl X11Window {
                     }
                     let is_repeat = is_press
                         && self.pending_repeat_key.take() == Some((key_ev.keycode, key_ev.time));
-                    let mods = x11_mods(key_ev.state as i32);
+                    let pre_mods = x11_mods(key_ev.state as i32);
                     let (ks, text, is_ime_commit) = self.lookup_key_event(&mut ev, is_press);
                     if is_ime_commit && !self.ime_state.is_null() {
                         unsafe {
@@ -4991,6 +5093,7 @@ impl X11Window {
                         self.flush_ime_state_into_queued();
                         continue;
                     }
+                    let mods = self.mod_tracker.on_key(pre_mods, ks, is_press);
                     let key = x11_keysym(ks, &text);
                     let code =
                         crate::keys::physical_key_from_evdev(key_ev.keycode.saturating_sub(8));
@@ -5038,6 +5141,7 @@ impl X11Window {
                         }
                     }
                     let mods = x11_mods(btn_ev.state as i32);
+                    self.mod_tracker.reconcile(mods);
                     match btn_ev.button {
                         4 => self.queued.push(NativeEvent::Wheel(0.0, 1.0, mods)),
                         5 => self.queued.push(NativeEvent::Wheel(0.0, -1.0, mods)),
@@ -5071,23 +5175,24 @@ impl X11Window {
                             self.wake.wake();
                         }
                     }
+                    let mods = x11_mods(btn_ev.state as i32);
+                    self.mod_tracker.reconcile(mods);
                     match btn_ev.button {
                         4..=7 => {}
                         btn => self.queued.push(NativeEvent::PointerUp(
                             btn as u8,
                             btn_ev.x as f32,
                             btn_ev.y as f32,
-                            x11_mods(btn_ev.state as i32),
+                            mods,
                         )),
                     }
                 }
                 6 => {
                     let mot = unsafe { &*(&ev as *const XEventBuf).cast::<XMotionEvent>() };
-                    self.queued.push(NativeEvent::PointerMove(
-                        mot.x as f32,
-                        mot.y as f32,
-                        x11_mods(mot.state as i32),
-                    ));
+                    let mods = x11_mods(mot.state as i32);
+                    self.mod_tracker.reconcile(mods);
+                    self.queued
+                        .push(NativeEvent::PointerMove(mot.x as f32, mot.y as f32, mods));
                 }
                 7 => self.queued.push(NativeEvent::PointerEnter),
                 8 => self.queued.push(NativeEvent::PointerLeave),
@@ -5110,6 +5215,7 @@ impl X11Window {
                     }
                     self.pending_repeat_key = None;
                     self.keys.clear_held();
+                    self.mod_tracker.clear();
                     if !self.xic.is_null()
                         && let Some(f) = self.unset_ic_focus
                     {
@@ -5174,6 +5280,7 @@ impl X11Window {
                                 } else {
                                     self.pending_repeat_key = None;
                                     self.keys.clear_held();
+                                    self.mod_tracker.clear();
                                     if !self.xic.is_null()
                                         && let Some(f) = self.unset_ic_focus
                                     {
@@ -5858,6 +5965,55 @@ mod tests {
         assert_eq!(x11_backdrop_cap(false, true), crate::Backdrop::Opaque);
         assert_eq!(x11_backdrop_cap(true, false), crate::Backdrop::Translucent);
         assert_eq!(x11_backdrop_cap(true, true), crate::Backdrop::Frosted);
+    }
+
+    #[test]
+    fn x11_mod_tracker_computes_post_event_mods_and_tracks_left_right_chords() {
+        let mut tracker = X11ModTracker::default();
+        let none = NativeMods::default();
+        let ctrl = NativeMods { ctrl: true, ..none };
+        let shift = NativeMods {
+            shift: true,
+            ..none
+        };
+        let shift_alt = NativeMods {
+            shift: true,
+            alt: true,
+            ..none
+        };
+        let alt = NativeMods { alt: true, ..none };
+        let meta = NativeMods { meta: true, ..none };
+
+        // Simple Control_L press/release (XKeyEvent.state is pre-event).
+        assert_eq!(tracker.on_key(none, 0xFFE3, true), ctrl);
+        assert_eq!(tracker.on_key(ctrl, 0xFFE3, false), none);
+
+        // Left + Right Control held simultaneously: releasing Control_L keeps ctrl=true until Control_R releases.
+        assert_eq!(tracker.on_key(none, 0xFFE3, true), ctrl);
+        assert_eq!(tracker.on_key(ctrl, 0xFFE4, true), ctrl);
+        assert_eq!(tracker.on_key(ctrl, 0xFFE3, false), ctrl);
+        assert_eq!(tracker.on_key(ctrl, 0xFFE4, false), none);
+
+        // Shift_L press -> Alt_L press (arrives as XK_Meta_L 0xFFE7 under Shift) -> Shift_L up -> Alt_L up (0xFFE9).
+        assert_eq!(tracker.on_key(none, 0xFFE1, true), shift);
+        assert_eq!(tracker.on_key(shift, 0xFFE7, true), shift_alt);
+        assert_eq!(tracker.on_key(shift_alt, 0xFFE1, false), alt);
+        assert_eq!(tracker.on_key(alt, 0xFFE9, false), none);
+
+        // Dedicated Super_L press/release maps to meta.
+        assert_eq!(tracker.on_key(none, 0xFFEB, true), meta);
+        assert_eq!(tracker.on_key(meta, 0xFFEB, false), none);
+
+        // Focus loss clears held bits; releasing a pre-focus modifier clears cleanly instead of sticking.
+        assert_eq!(tracker.on_key(none, 0xFFE3, true), ctrl);
+        tracker.clear();
+        assert_eq!(tracker.on_key(ctrl, 0xFFE3, false), none);
+
+        // Pointer reconcile clears stale bits if X11 reports the group is no longer active.
+        assert_eq!(tracker.on_key(none, 0xFFE3, true), ctrl);
+        assert_eq!(tracker.on_key(ctrl, 0xFFE4, true), ctrl);
+        tracker.reconcile(none);
+        assert_eq!(tracker.on_key(ctrl, 0xFFE3, false), none);
     }
 
     #[test]

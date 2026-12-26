@@ -444,7 +444,14 @@ impl<V: View> Driver<V> {
             }
             return None;
         }
-        if !any_dirty && !changed && !wants && !timer_due && self.pending.iter().all(is_pure_hover)
+        if !any_dirty
+            && !changed
+            && !wants
+            && !timer_due
+            && self
+                .pending
+                .iter()
+                .all(|i| is_pure_hover(i) && i.pointer.mods == self.ui.mods())
         {
             let scaled_pos = self.pending.back().and_then(|i| {
                 i.pointer.pos.map(|p| {
@@ -504,6 +511,7 @@ impl<V: View> Driver<V> {
             let input = crate::Input::from(crate::PointerInput {
                 pos: self.ui.last_pointer_silent(),
                 down: self.ui.last_buttons(),
+                mods: self.ui.mods(),
                 ..crate::PointerInput::default()
             });
             let root = self.last_root.as_mut().expect("checked is_some");
@@ -529,6 +537,7 @@ impl<V: View> Driver<V> {
                 let input = crate::Input::from(crate::PointerInput {
                     pos: self.ui.last_pointer_silent(),
                     down: self.ui.last_buttons(),
+                    mods: self.ui.mods(),
                     ..crate::PointerInput::default()
                 });
                 self.run_one(input, layout_size, logical, dt, true);
@@ -1072,5 +1081,165 @@ mod tests {
             fixed_drv.advance(0.016).expect("hover fixed corner").cursor,
             Cursor::Default
         );
+    }
+
+    #[test]
+    fn animation_and_retained_idle_frames_preserve_keyboard_modifiers() {
+        use crate::{Button, Buttons, Mods};
+
+        struct AnimatingModsView {
+            animate: bool,
+            seen_mods: Vec<Mods>,
+        }
+        impl View for AnimatingModsView {
+            fn build(&mut self, ui: &mut Ui) -> El {
+                self.seen_mods.push(ui.mods());
+                crate::dsl::block(200.0, 120.0).id("pad")
+            }
+            fn wants_frame(&self) -> bool {
+                self.animate
+            }
+        }
+
+        let ctrl_shift = Mods {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            meta: false,
+        };
+        let mut drv = Driver::new(
+            AnimatingModsView {
+                animate: true,
+                seen_mods: Vec::new(),
+            },
+            Ui::new(Look::StudioDark),
+            Size::new(200.0, 120.0),
+            1.0,
+        );
+        // Initial frame, then pointer down + move with Ctrl+Shift held.
+        assert!(drv.advance(0.016).is_some());
+        drv.push_input(Input::from(PointerInput {
+            pos: Some(Vec2::new(60.0, 60.0)),
+            down: Buttons::PRIMARY,
+            pressed: Some(Button::Primary),
+            mods: ctrl_shift,
+            ..PointerInput::default()
+        }));
+        assert!(drv.advance(0.016).is_some());
+        assert_eq!(drv.ui().mods(), ctrl_shift);
+
+        // 5 consecutive non-input animation frames (`pending.is_empty()`) must keep Ctrl+Shift.
+        drv.view_mut().seen_mods.clear();
+        for frame_idx in 0..5 {
+            assert!(
+                drv.advance(0.016).is_some(),
+                "animation frame {frame_idx} must render"
+            );
+            assert_eq!(
+                drv.ui().mods(),
+                ctrl_shift,
+                "ui.mods() wiped on animation frame {frame_idx}"
+            );
+        }
+        assert_eq!(drv.view().seen_mods, vec![ctrl_shift; 5]);
+
+        // Retained-layout `reuse_root` path (`pending.is_empty()`, `dirty_layout == true`,
+        // `wants_frame() == false`) must also preserve modifiers.
+        drv.view_mut().animate = false;
+        assert!(drv.advance(0.016).is_some()); // settle last_root with dirty_build = false
+        drv.resize(200.0, 120.0, 1.0); // marks dirty_layout = true without dirty_build
+        assert!(drv.advance(0.016).is_some());
+        assert_eq!(
+            drv.ui().mods(),
+            ctrl_shift,
+            "ui.mods() wiped on retained-root reuse frame"
+        );
+    }
+
+    #[test]
+    fn hover_skip_never_drops_modifier_changes_at_same_pointer_position() {
+        use crate::Mods;
+
+        struct HoverSkipView {
+            still_mode: bool,
+            seen_mods: Vec<Mods>,
+        }
+        impl View for HoverSkipView {
+            fn build(&mut self, ui: &mut Ui) -> El {
+                self.seen_mods.push(ui.mods());
+                let _ = ui.hovered("knob");
+                crate::dsl::block(200.0, 120.0).id("knob")
+            }
+            fn still(&self, _ui: &Ui) -> bool {
+                self.still_mode
+            }
+            fn hover_only_on_target_change(&self, _ui: &Ui) -> bool {
+                !self.still_mode
+            }
+        }
+
+        for still_mode in [false, true] {
+            let mut drv = Driver::new(
+                HoverSkipView {
+                    still_mode,
+                    seen_mods: Vec::new(),
+                },
+                Ui::new(Look::StudioDark),
+                Size::new(200.0, 120.0),
+                1.0,
+            );
+            assert!(drv.advance(0.016).is_some());
+
+            // Hover control at (50, 50) with no modifiers.
+            drv.push_input(Input::from(PointerInput {
+                pos: Some(Vec2::new(50.0, 50.0)),
+                ..PointerInput::default()
+            }));
+            let _ = drv.advance(0.016);
+            assert_eq!(drv.ui().mods(), Mods::default());
+
+            // Same position with Ctrl pressed MUST NOT be skipped.
+            let ctrl = Mods {
+                ctrl: true,
+                ..Mods::default()
+            };
+            drv.view_mut().seen_mods.clear();
+            drv.push_input(Input::from(PointerInput {
+                pos: Some(Vec2::new(50.0, 50.0)),
+                mods: ctrl,
+                ..PointerInput::default()
+            }));
+            assert!(
+                drv.advance(0.016).is_some(),
+                "still_mode={still_mode}: Ctrl press at identical hover position must not be skipped"
+            );
+            assert_eq!(drv.ui().mods(), ctrl);
+            assert_eq!(drv.view().seen_mods.last(), Some(&ctrl));
+
+            // Same position with Ctrl released MUST NOT be skipped.
+            drv.view_mut().seen_mods.clear();
+            drv.push_input(Input::from(PointerInput {
+                pos: Some(Vec2::new(50.0, 50.0)),
+                mods: Mods::default(),
+                ..PointerInput::default()
+            }));
+            assert!(
+                drv.advance(0.016).is_some(),
+                "still_mode={still_mode}: Ctrl release at identical hover position must not be skipped"
+            );
+            assert_eq!(drv.ui().mods(), Mods::default());
+            assert_eq!(drv.view().seen_mods.last(), Some(&Mods::default()));
+
+            // Unchanged hover at same position with same mods still skips cleanly.
+            drv.push_input(Input::from(PointerInput {
+                pos: Some(Vec2::new(50.0, 50.0)),
+                mods: Mods::default(),
+                ..PointerInput::default()
+            }));
+            assert!(
+                drv.advance(0.016).is_none(),
+                "still_mode={still_mode}: unchanged hover should still be skipped"
+            );
+        }
     }
 }

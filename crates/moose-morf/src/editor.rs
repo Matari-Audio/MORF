@@ -2390,6 +2390,23 @@ impl<V: View> MorfEditor<V> {
         *self.pending_intent.borrow_mut() = Some(UserIntent::from_input(serial, time_ms));
     }
 
+    /// Updates cached modifier state and pushes a pointer-state refresh into the driver whenever
+    /// live modifiers change, keeping pointer position and held buttons intact without fabricating
+    /// button transitions or scroll deltas.
+    fn sync_mods(&mut self, mods: Mods) {
+        let changed = self.input.mods != mods || self.driver.ui().mods() != mods;
+        self.input.mods = mods;
+        if changed {
+            self.driver
+                .push_input(morf::Input::from(morf::PointerInput {
+                    pos: self.input.pos,
+                    down: self.input.buttons,
+                    mods: self.input.mods,
+                    ..morf::PointerInput::default()
+                }));
+        }
+    }
+
     pub(crate) fn handle_event(&mut self, ev: NativeEvent) -> Result<bool, WindowError> {
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
@@ -2448,7 +2465,12 @@ impl<V: View> MorfEditor<V> {
                 ));
             }
             NativeEvent::PointerEnter => self.driver.push_input(self.input.entered()),
-            NativeEvent::PointerLeave => self.driver.push_input(self.input.left()),
+            NativeEvent::PointerLeave => {
+                if self.input.buttons.is_empty() && !self.keyboard_focused {
+                    self.input.mods = Mods::default();
+                }
+                self.driver.push_input(self.input.left());
+            }
             NativeEvent::PointerCancel => {
                 self.driver.push_input(self.input.cancel_pointer());
                 self.clear_inbound_drag_if_active();
@@ -2473,11 +2495,13 @@ impl<V: View> MorfEditor<V> {
                 // The window already gave unclaimed keys to the host; one arrives here only from a backend
                 // without a gate, or when the claims changed after the window kept it. It never reaches the UI.
                 if mapped_key.is_some_and(|k| !self.driver.claims_key(&k, m)) {
-                    self.input.mods = m;
+                    self.sync_mods(m);
                     if self.keyboard_focused {
                         self.window.forward_key_to_parent(key, mods, true);
                     }
                     self.key_passed();
+                } else if mapped_key.is_none() && text.is_empty() && paste_clip.is_none() {
+                    self.sync_mods(m);
                 } else {
                     self.driver
                         .push_input(self.input.key(mapped_key, text, m, paste_clip));
@@ -2494,7 +2518,7 @@ impl<V: View> MorfEditor<V> {
                 if mapped.is_some() {
                     self.driver.push_input(self.input.key_up(mapped, m));
                 } else {
-                    self.input.mods = m;
+                    self.sync_mods(m);
                 }
             }
             NativeEvent::KeyPassed {
@@ -2503,7 +2527,7 @@ impl<V: View> MorfEditor<V> {
                 pressed,
                 xkb,
             } => {
-                self.input.mods = map_mods(mods);
+                self.sync_mods(map_mods(mods));
                 if let (Some(raw), Some(forward)) = (xkb, self.xkb_forward.as_mut()) {
                     (forward.0)(raw, pressed);
                 }
@@ -2539,21 +2563,25 @@ impl<V: View> MorfEditor<V> {
             NativeEvent::FocusChanged(false) if std::mem::take(&mut self.self_releasing_focus) => {
                 self.keyboard_focused = false;
                 self.clear_ime_if_active();
+                if self.input.buttons.is_empty() {
+                    self.sync_mods(Mods::default());
+                }
             }
             // GNOME/mutter (and other X11 WMs) hand focus back to their toplevel right after an embedded
             // editor takes it on a click, so a FocusOut lands between press and release. Keyboard focus
             // is gone, but the press is not: the pointer grab still delivers the release here. Cancelling
             // it ate every click (and every double-click). Only a focus loss with no button held cancels.
             NativeEvent::FocusChanged(false) if !self.input.buttons.is_empty() => {
-                (self.keyboard_focused, self.input.mods) = (false, Mods::default());
+                self.keyboard_focused = false;
                 self.clear_ime_if_active();
+                self.sync_mods(Mods::default());
             }
             NativeEvent::FocusChanged(false) => {
-                (self.keyboard_focused, self.input.buttons, self.input.mods) =
-                    (false, Buttons::default(), Mods::default());
+                (self.keyboard_focused, self.input.buttons) = (false, Buttons::default());
                 self.clear_ime_if_active();
                 self.clear_inbound_drag_if_active();
                 self.driver.cancel();
+                self.sync_mods(Mods::default());
             }
             NativeEvent::FocusControl(id) => {
                 let ui = self.driver.ui_mut();
@@ -2642,6 +2670,7 @@ impl<V: View> MorfEditor<V> {
             let claimed = mapped_key.is_some_and(|k| self.driver.claims_key(&k, mods))
                 || (mapped_key.is_none() && self.driver.ui().focus_is_text() && !text.is_empty());
             if !claimed {
+                self.sync_mods(mods);
                 return false;
             }
             self.record_intent();
@@ -2657,6 +2686,7 @@ impl<V: View> MorfEditor<V> {
             let claimed = mapped_key
                 .is_some_and(|k| self.driver.ui().key_held(k) || self.driver.claims_key(&k, mods));
             if !claimed {
+                self.sync_mods(mods);
                 return false;
             }
             self.driver.push_input(self.input.key_up(mapped_key, mods));
@@ -8022,5 +8052,185 @@ mod tests {
             fallback_fingerprint(&scene_b, crate::gpu_encode::Fallback::ColorRamps),
             "PushLayer gradient mask stop changes must invalidate Fallback::ColorRamps fingerprint"
         );
+    }
+
+    #[test]
+    fn stationary_modifier_keys_and_focus_loss_sync_driver_mods() {
+        struct StationaryModsView {
+            animate: bool,
+            seen_mods: Vec<Mods>,
+            clicks: u32,
+        }
+        impl View for StationaryModsView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                self.seen_mods.push(ui.mods());
+                let _ = ui.hovered("knob");
+                if ui.clicked("knob") {
+                    self.clicks += 1;
+                }
+                block(200.0, 120.0).id("knob")
+            }
+            fn wants_frame(&self) -> bool {
+                self.animate
+            }
+            fn hover_only_on_target_change(&self, _ui: &Ui) -> bool {
+                true
+            }
+        }
+
+        let mut ed = open_ed(
+            200,
+            120,
+            1.0,
+            StationaryModsView {
+                animate: false,
+                seen_mods: Vec::new(),
+                clicks: 0,
+            },
+        );
+        let _ = ed.tick(1.0 / 60.0).expect("init tick");
+
+        // Hover at (60, 60) with no modifiers.
+        ed.handle_event(NativeEvent::PointerMove(60.0, 60.0, NativeMods::default()))
+            .expect("hover");
+        let _ = ed.tick(1.0 / 60.0).expect("hover tick");
+        assert_eq!(ed.driver().ui().mods(), Mods::default());
+
+        let ctrl_native = NativeMods {
+            ctrl: true,
+            ..NativeMods::default()
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+
+        // 1. Pure modifier KeyDown (`NativeKey::Unknown(VK_CONTROL)`) without moving the mouse.
+        ed.driver_mut().view_mut().seen_mods.clear();
+        ed.handle_event(NativeEvent::KeyDown {
+            key: NativeKey::Unknown(0x11),
+            code: None,
+            text: String::new(),
+            mods: ctrl_native,
+            repeat: false,
+        })
+        .expect("ctrl down");
+        let _ = ed.tick(1.0 / 60.0).expect("ctrl down tick");
+        assert_eq!(ed.driver().ui().mods(), ctrl);
+        assert_eq!(
+            ed.driver().view().seen_mods.last(),
+            Some(&ctrl),
+            "stationary pure-modifier KeyDown must reach the view without mouse motion"
+        );
+        assert_eq!(ed.driver().view().clicks, 0, "no spurious click");
+
+        // 2. Pure modifier KeyUp without moving the mouse must clear Ctrl immediately.
+        ed.driver_mut().view_mut().seen_mods.clear();
+        ed.handle_event(NativeEvent::KeyUp {
+            key: NativeKey::Unknown(0x11),
+            code: None,
+            mods: NativeMods::default(),
+        })
+        .expect("ctrl up");
+        let _ = ed.tick(1.0 / 60.0).expect("ctrl up tick");
+        assert_eq!(ed.driver().ui().mods(), Mods::default());
+        assert_eq!(
+            ed.driver().view().seen_mods.last(),
+            Some(&Mods::default()),
+            "stationary pure-modifier KeyUp must clear mods in the view without mouse motion"
+        );
+
+        // 3. Pure modifier KeyPassed (unclaimed modifier key path on X11/Win32/Wayland/macOS).
+        ed.driver_mut().view_mut().seen_mods.clear();
+        ed.handle_event(NativeEvent::KeyPassed {
+            key: NativeKey::Unknown(0xFFE3),
+            mods: ctrl_native,
+            pressed: true,
+            xkb: None,
+        })
+        .expect("ctrl passed down");
+        let _ = ed.tick(1.0 / 60.0).expect("ctrl passed down tick");
+        assert_eq!(ed.driver().ui().mods(), ctrl);
+        assert_eq!(
+            ed.driver().view().seen_mods.last(),
+            Some(&ctrl),
+            "stationary modifier KeyPassed(pressed=true) must deliver mods to view"
+        );
+
+        // 4. Focus loss while Ctrl is held must clear mods cleanly (never leave Ctrl stuck).
+        ed.driver_mut().view_mut().seen_mods.clear();
+        ed.handle_event(NativeEvent::FocusChanged(false))
+            .expect("focus lost");
+        let _ = ed.tick(1.0 / 60.0).expect("focus lost tick");
+        assert_eq!(
+            ed.driver().ui().mods(),
+            Mods::default(),
+            "FocusChanged(false) must clear driver ui.mods()"
+        );
+        assert_eq!(ed.input.mods, Mods::default());
+        assert_eq!(
+            ed.driver().view().seen_mods.last(),
+            Some(&Mods::default()),
+            "view must observe cleared mods after FocusChanged(false)"
+        );
+
+        // 5. Mid-drag stationary modifier toggle + external FocusChanged(false) preserves buttons
+        //    and clears stuck modifiers cleanly.
+        ed.handle_event(NativeEvent::PointerDown(
+            1,
+            60.0,
+            60.0,
+            NativeMods::default(),
+        ))
+        .expect("drag down");
+        let _ = ed.tick(1.0 / 60.0).expect("drag down tick");
+        ed.handle_event(NativeEvent::KeyPassed {
+            key: NativeKey::Unknown(0x11),
+            mods: ctrl_native,
+            pressed: true,
+            xkb: None,
+        })
+        .expect("drag ctrl down");
+        let _ = ed.tick(1.0 / 60.0).expect("drag ctrl tick");
+        assert_eq!(ed.driver().ui().mods(), ctrl);
+        assert!(!ed.input.buttons.is_empty());
+
+        ed.handle_event(NativeEvent::FocusChanged(false))
+            .expect("mid-drag focus lost");
+        let _ = ed.tick(1.0 / 60.0).expect("mid-drag focus lost tick");
+        assert!(
+            !ed.input.buttons.is_empty(),
+            "mid-drag FocusChanged(false) must still keep held pointer buttons"
+        );
+        assert_eq!(
+            ed.driver().ui().mods(),
+            Mods::default(),
+            "mid-drag FocusChanged(false) must clear stuck modifiers in driver"
+        );
+
+        // Release drag, hold Ctrl again, then PointerLeave without focus/buttons must clear Ctrl.
+        ed.handle_event(NativeEvent::PointerUp(1, 60.0, 60.0, NativeMods::default()))
+            .expect("drag up");
+        let _ = ed.tick(1.0 / 60.0).expect("drag up tick");
+        ed.handle_event(NativeEvent::KeyPassed {
+            key: NativeKey::Unknown(0x11),
+            mods: ctrl_native,
+            pressed: true,
+            xkb: None,
+        })
+        .expect("ctrl before leave");
+        let _ = ed.tick(1.0 / 60.0).expect("ctrl before leave tick");
+        assert_eq!(ed.driver().ui().mods(), ctrl);
+        ed.handle_event(NativeEvent::PointerLeave)
+            .expect("pointer leave");
+        let _ = ed.tick(1.0 / 60.0).expect("pointer leave tick");
+        assert_eq!(
+            ed.driver().ui().mods(),
+            Mods::default(),
+            "PointerLeave without held buttons or keyboard focus must clear modifiers"
+        );
+        assert_eq!(ed.input.mods, Mods::default());
+
+        ed.close();
     }
 }
