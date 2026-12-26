@@ -6,13 +6,14 @@ use morf::geometry::{Point, Rect, Vec2};
 use morf::prelude::Mods;
 
 use crate::model::{
-    CurveEdit, CurveModel, Knot, MAX_SKEW, SegmentMode, Tag, bend_to_tension, tension_to_bend,
+    CurveEdit, CurveModel, Knot, MAX_SKEW, SegmentMode, Tag, bend_at, half_cosine, shape, unshape,
 };
 use crate::tools::{CurveTool, GridSpec, fit_pen_stroke};
 
 const KNOT_HIT_PX: f32 = 10.5;
 const SEGMENT_HIT_PX: f32 = 11.5;
-const SEGMENT_THROW_PX: f32 = 160.0;
+const MIN_SEG_WIDTH_PX: f32 = 40.0;
+const MIN_SEG_HEIGHT_PX: f32 = 60.0;
 /// Horizontal pixel deadzone before direct 2D segment drag begins skewing, so casual vertical bends
 /// stay centered at their initial skew.
 const SEGMENT_SKEW_DEADZONE_PX: f32 = 10.0;
@@ -676,26 +677,85 @@ impl<T: Tag> CurveState<T> {
                         } else {
                             1.0
                         };
+                        let k0 = &start_knots[j];
+                        let k1 = &start_knots[(j + 1).min(start_knots.len() - 1)];
+                        let p0 = self
+                            .view
+                            .to_px(k0.x, k0.y, rect, y_range, self.ruler_height);
+                        let p1 = self
+                            .view
+                            .to_px(k1.x, k1.y, rect, y_range, self.ruler_height);
+                        let seg_w = (p1.x - p0.x).abs().max(MIN_SEG_WIDTH_PX);
+                        let seg_h = (p1.y - p0.y).abs().max(MIN_SEG_HEIGHT_PX);
+                        let u_half0 = shape(0.5, *start_skew);
                         let mut ok = false;
                         if skew_lock {
-                            // Pure-skew lock: preserve vertical bend and skew freely without deadzone.
+                            // Pure-skew lock: preserve vertical bend and track the curve's visual
+                            // horizontal midpoint 1:1 with the cursor across the segment width.
                             ok |= bend_seg(model, j, *start_tension);
-                            let next_s = (*start_skew + (travel.x * scale) / SEGMENT_THROW_PX)
-                                .clamp(-MAX_SKEW, MAX_SKEW);
+                            let next_s = if travel.x.abs() < 1e-6 {
+                                *start_skew
+                            } else {
+                                let u_half =
+                                    (u_half0 + (travel.x * scale) / seg_w).clamp(0.02, 0.98);
+                                bend_at(0.5, u_half).clamp(-MAX_SKEW, MAX_SKEW)
+                            };
                             ok |= skew_seg(model, j, next_s);
                         } else {
-                            let tau0 = bend_to_tension(*start_tension);
-                            let sgn = if *slope_sign == 0.0 { 1.0 } else { *slope_sign };
-                            let next_t =
-                                tension_to_bend(tau0 + (travel.y * scale / SEGMENT_THROW_PX) * sgn);
+                            // 1:1 cursor-following vertical bend at the grabbed phase along the
+                            // segment, independent of horizontal skew so neither axis fights the
+                            // other.
+                            let next_t = if travel.y.abs() < 1e-6 {
+                                *start_tension
+                            } else {
+                                let u_grab = if (p1.x - p0.x).abs() > 1.0 {
+                                    ((anchor_px.x - p0.x) / (p1.x - p0.x)).clamp(0.15, 0.85)
+                                } else {
+                                    0.5
+                                };
+                                let u_s0 = if start_skew.abs() < 1e-6 {
+                                    u_grab
+                                } else {
+                                    unshape(u_grab, *start_skew)
+                                };
+                                let mode = k0.mode;
+                                let v0 = match mode {
+                                    SegmentMode::SCurve => half_cosine(u_s0, *start_tension),
+                                    _ => shape(u_s0, *start_tension),
+                                };
+                                let dy_sign = if (p1.y - p0.y).abs() > 1e-3 {
+                                    (p1.y - p0.y).signum()
+                                } else if *slope_sign == 0.0 {
+                                    -1.0
+                                } else {
+                                    -*slope_sign
+                                };
+                                let v_target = (v0 + (travel.y * scale) / (seg_h * dy_sign))
+                                    .clamp(0.005, 0.995);
+                                match mode {
+                                    SegmentMode::SCurve => {
+                                        let phase =
+                                            ((1.0 - 2.0 * v_target).clamp(-1.0, 1.0).acos()
+                                                / std::f32::consts::PI)
+                                                .clamp(0.002, 0.998);
+                                        bend_at(u_s0, phase)
+                                    }
+                                    _ => bend_at(u_s0, v_target),
+                                }
+                            };
                             ok |= bend_seg(model, j, next_t);
+
                             let eff_dx = if travel.x.abs() <= SEGMENT_SKEW_DEADZONE_PX {
                                 0.0
                             } else {
                                 travel.x - travel.x.signum() * SEGMENT_SKEW_DEADZONE_PX
                             };
-                            let next_s = (*start_skew + (eff_dx * scale) / SEGMENT_THROW_PX)
-                                .clamp(-MAX_SKEW, MAX_SKEW);
+                            let next_s = if eff_dx.abs() < 1e-6 {
+                                *start_skew
+                            } else {
+                                let u_half = (u_half0 + (eff_dx * scale) / seg_w).clamp(0.02, 0.98);
+                                bend_at(0.5, u_half).clamp(-MAX_SKEW, MAX_SKEW)
+                            };
                             ok |= skew_seg(model, j, next_s);
                         }
                         ok

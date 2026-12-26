@@ -520,7 +520,7 @@ fn segment_bend_skew_and_straighten() {
         model.knots()[0].tension
     );
     assert!(
-        model.knots()[0].skew.abs() > 0.15,
+        model.knots()[0].skew.abs() > 0.03,
         "direct 2D drag must skew without modifier: got {}",
         model.knots()[0].skew
     );
@@ -551,7 +551,7 @@ fn segment_bend_skew_and_straighten() {
         model.knots()[0].tension
     );
     assert!(
-        (model.knots()[0].skew - skew_after_2d).abs() > 0.15,
+        (model.knots()[0].skew - skew_after_2d).abs() > 0.04,
         "Ctrl skew-lock must skew cleanly: before={skew_after_2d}, after={}",
         model.knots()[0].skew
     );
@@ -584,9 +584,194 @@ fn segment_bend_skew_and_straighten() {
     assert!(matches!(act, CurveAction::Commit(_)));
     let fine_skew = model.knots()[0].skew;
     assert!(
-        fine_skew > 0.04 && fine_skew < 0.08,
-        "Shift fine-precision skew expected ~0.0625, got {fine_skew}"
+        fine_skew < -0.004 && fine_skew > -0.02,
+        "Shift fine-precision skew (dragging right 50px on 400px seg) expected ~-0.0083, got {fine_skew}"
     );
+    // 6. 1:1 cursor tracking across a wide viewport (1000x500): dragging UP 60 px moves the curve
+    //    at the grabbed x UP by ~60 px (never racing 3-4x ahead of the cursor).
+    let wide = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1000.0,
+        h: 500.0,
+    };
+    let mut wide_model = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.0, SegmentMode::Smooth),
+            Knot::new(1.0, 1.0, SegmentMode::Smooth),
+        ],
+        CurveConstraints::envelope(),
+    );
+    let mut wide_state = CurveState::new();
+    let p_mid = wide_state
+        .view
+        .to_px(0.5, 0.5, wide, [0.0, 1.0], wide_state.ruler_height);
+    wide_state.process_input(&mut wide_model, wide, &press_at(p_mid, Mods::default()));
+    wide_state.process_input(
+        &mut wide_model,
+        wide,
+        &move_held(Point::new(p_mid.x, p_mid.y - 60.0), Mods::default()),
+    );
+    let after_y_px = wide_state.view.to_px(
+        0.5,
+        wide_model.eval(0.5),
+        wide,
+        [0.0, 1.0],
+        wide_state.ruler_height,
+    );
+    assert!(
+        (after_y_px.y - (p_mid.y - 60.0)).abs() < 2.0,
+        "vertical drag must track cursor 1:1: want y={}, got y={}",
+        p_mid.y - 60.0,
+        after_y_px.y
+    );
+    wide_state.process_input(
+        &mut wide_model,
+        wide,
+        &release_at(Point::new(p_mid.x, p_mid.y - 60.0), Mods::default()),
+    );
+    // Horizontal skew drag +80 px right (70 px after 10 px deadzone) on 1000 px segment moves
+    // visual midpoint u_half = shape(0.5, skew) by +0.07 (70 px), NOT 3x further.
+    let mut skew_model = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.0, SegmentMode::Smooth),
+            Knot::new(1.0, 1.0, SegmentMode::Smooth),
+        ],
+        CurveConstraints::envelope(),
+    );
+    let mut skew_state = CurveState::new();
+    skew_state.process_input(&mut skew_model, wide, &press_at(p_mid, Mods::default()));
+    skew_state.process_input(
+        &mut skew_model,
+        wide,
+        &move_held(Point::new(p_mid.x + 80.0, p_mid.y), Mods::default()),
+    );
+    skew_state.process_input(
+        &mut skew_model,
+        wide,
+        &release_at(Point::new(p_mid.x + 80.0, p_mid.y), Mods::default()),
+    );
+    let u_half = shape(0.5, skew_model.knots()[0].skew);
+    assert!(
+        (u_half - 0.57).abs() < 0.01,
+        "horizontal skew drag must track cursor 1:1 across wide segment: want u_half~0.57, got {u_half}"
+    );
+}
+
+#[test]
+fn segment_drag_horizontal_and_vertical_visual_directions_match_pointer() {
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+
+    for (label, y0, y1) in [("rising", 0.0_f32, 1.0_f32), ("falling", 1.0_f32, 0.0_f32)] {
+        let rising = y1 > y0;
+
+        // 1. Direct 2D drag RIGHT (dx > 0, dy = 0) shifts the curve midpoint RIGHT:
+        //    eval(0.5) moves toward a.y (rising: < 0.5, falling: > 0.5).
+        for (mode_name, mods, dx) in [
+            ("2D right", Mods::default(), 60.0_f32),
+            ("2D left", Mods::default(), -60.0_f32),
+            ("Ctrl skew-lock right", ctrl, 60.0_f32),
+            ("Ctrl skew-lock left", ctrl, -60.0_f32),
+        ] {
+            let mut model = CurveModel::new(
+                vec![
+                    Knot::new(0.0, y0, SegmentMode::Smooth),
+                    Knot::new(1.0, y1, SegmentMode::Smooth),
+                ],
+                CurveConstraints::envelope(),
+            );
+            let mut state = CurveState::new();
+            let mid = px(&state, &model, 0.5, 0.5);
+            state.process_input(&mut model, RECT, &press_at(mid, mods));
+            state.process_input(
+                &mut model,
+                RECT,
+                &move_held(Point::new(mid.x + dx, mid.y), mods),
+            );
+            state.process_input(
+                &mut model,
+                RECT,
+                &release_at(Point::new(mid.x + dx, mid.y), mods),
+            );
+            let y_mid = model.eval(0.5);
+            let drag_right = dx > 0.0;
+            if drag_right {
+                assert!(
+                    model.knots()[0].skew < -0.03,
+                    "{label} {mode_name}: dragging right must produce negative skew, got {}",
+                    model.knots()[0].skew
+                );
+                if rising {
+                    assert!(
+                        y_mid < 0.45,
+                        "{label} {mode_name}: rising curve shifted right must have eval(0.5) < 0.45, got {y_mid}"
+                    );
+                } else {
+                    assert!(
+                        y_mid > 0.55,
+                        "{label} {mode_name}: falling curve shifted right must have eval(0.5) > 0.55, got {y_mid}"
+                    );
+                }
+            } else {
+                assert!(
+                    model.knots()[0].skew > 0.03,
+                    "{label} {mode_name}: dragging left must produce positive skew, got {}",
+                    model.knots()[0].skew
+                );
+                if rising {
+                    assert!(
+                        y_mid > 0.55,
+                        "{label} {mode_name}: rising curve shifted left must have eval(0.5) > 0.55, got {y_mid}"
+                    );
+                } else {
+                    assert!(
+                        y_mid < 0.45,
+                        "{label} {mode_name}: falling curve shifted left must have eval(0.5) < 0.45, got {y_mid}"
+                    );
+                }
+            }
+        }
+
+        // 2. Vertical drag UP (dy < 0 in screen coords) bows curve UP (eval(0.5) > 0.5);
+        //    vertical drag DOWN (dy > 0) bows curve DOWN (eval(0.5) < 0.5), for BOTH rising and falling.
+        for (dir_name, dy, expect_above) in [("up", -50.0_f32, true), ("down", 50.0_f32, false)] {
+            let mut model = CurveModel::new(
+                vec![
+                    Knot::new(0.0, y0, SegmentMode::Smooth),
+                    Knot::new(1.0, y1, SegmentMode::Smooth),
+                ],
+                CurveConstraints::envelope(),
+            );
+            let mut state = CurveState::new();
+            let mid = px(&state, &model, 0.5, 0.5);
+            state.process_input(&mut model, RECT, &press_at(mid, Mods::default()));
+            state.process_input(
+                &mut model,
+                RECT,
+                &move_held(Point::new(mid.x, mid.y + dy), Mods::default()),
+            );
+            state.process_input(
+                &mut model,
+                RECT,
+                &release_at(Point::new(mid.x, mid.y + dy), Mods::default()),
+            );
+            let y_mid = model.eval(0.5);
+            if expect_above {
+                assert!(
+                    y_mid > 0.55,
+                    "{label} drag {dir_name}: curve must bow UP (eval(0.5) > 0.55), got {y_mid}"
+                );
+            } else {
+                assert!(
+                    y_mid < 0.45,
+                    "{label} drag {dir_name}: curve must bow DOWN (eval(0.5) < 0.45), got {y_mid}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
