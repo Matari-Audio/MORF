@@ -701,7 +701,14 @@ impl KeyRepeatState {
         let mut revoked = false;
         const MAX_REPEATS_PER_POLL: usize = 8;
         while now >= held.next_fire && fired < MAX_REPEATS_PER_POLL {
-            if !keys.admit_key(held.key, &held.text, held.mods, true, true) {
+            if !keys.admit_key_with_code(
+                Some(held.evdev),
+                held.key,
+                &held.text,
+                held.mods,
+                true,
+                true,
+            ) {
                 revoked = true;
                 break;
             }
@@ -996,17 +1003,145 @@ fn read_keymap_bytes(file: &std::fs::File, size: u32) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+struct XkbCompose {
+    api: &'static xkbcommon_dl::XkbCommonCompose,
+    state: *mut xkbcommon_dl::xkb_compose_state,
+}
+
+impl XkbCompose {
+    fn resolve_locales() -> Vec<std::ffi::CString> {
+        let mut out = Vec::new();
+        for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            if let Ok(val) = std::env::var(var)
+                && !val.is_empty()
+                && let Ok(c) = std::ffi::CString::new(val)
+                && !out.contains(&c)
+            {
+                out.push(c);
+            }
+        }
+        for fallback in [c"C", c"en_US.UTF-8"] {
+            let owned = fallback.to_owned();
+            if !out.contains(&owned) {
+                out.push(owned);
+            }
+        }
+        out
+    }
+
+    unsafe fn new(ctx: *mut xkbcommon_dl::xkb_context) -> Option<Self> {
+        use xkbcommon_dl::{xkb_compose_compile_flags, xkb_compose_state_flags};
+        let api = xkbcommon_dl::xkbcommon_compose_option()?;
+        let mut table = null_mut();
+        for locale in Self::resolve_locales() {
+            // SAFETY: `ctx` is a live xkb_context and `locale` is NUL-terminated.
+            table = unsafe {
+                (api.xkb_compose_table_new_from_locale)(
+                    ctx,
+                    locale.as_ptr(),
+                    xkb_compose_compile_flags::XKB_COMPOSE_COMPILE_NO_FLAGS,
+                )
+            };
+            if !table.is_null() {
+                break;
+            }
+        }
+        if table.is_null() {
+            return None;
+        }
+        // SAFETY: `table` is non-null; `xkb_compose_state_new` retains its own reference to `table`.
+        let state = unsafe {
+            (api.xkb_compose_state_new)(table, xkb_compose_state_flags::XKB_COMPOSE_STATE_NO_FLAGS)
+        };
+        // SAFETY: release our local reference to `table`; `state` owns a reference if non-null.
+        unsafe { (api.xkb_compose_table_unref)(table) };
+        if state.is_null() {
+            return None;
+        }
+        Some(Self { api, state })
+    }
+
+    fn reset(&mut self) {
+        // SAFETY: `self.state` is a live `xkb_compose_state` owned by `self`.
+        unsafe { (self.api.xkb_compose_state_reset)(self.state) };
+    }
+
+    fn feed(&mut self, sym: u32) -> ComposeOutcome {
+        use xkbcommon_dl::{xkb_compose_feed_result, xkb_compose_status};
+        // SAFETY: `self.state` is a live `xkb_compose_state` owned by `self`.
+        let res = unsafe { (self.api.xkb_compose_state_feed)(self.state, sym) };
+        if res == xkb_compose_feed_result::XKB_COMPOSE_FEED_IGNORED {
+            return ComposeOutcome::Nothing;
+        }
+        // SAFETY: `self.state` is live.
+        match unsafe { (self.api.xkb_compose_state_get_status)(self.state) } {
+            xkb_compose_status::XKB_COMPOSE_COMPOSING => ComposeOutcome::Composing,
+            xkb_compose_status::XKB_COMPOSE_COMPOSED => {
+                // SAFETY: `self.state` is in `XKB_COMPOSE_COMPOSED`; `buf` is stack-allocated.
+                let composed_sym = unsafe { (self.api.xkb_compose_state_get_one_sym)(self.state) };
+                let mut buf = [0u8; 64];
+                let n = unsafe {
+                    (self.api.xkb_compose_state_get_utf8)(
+                        self.state,
+                        buf.as_mut_ptr().cast::<c_char>(),
+                        buf.len(),
+                    )
+                };
+                unsafe { (self.api.xkb_compose_state_reset)(self.state) };
+                let text = if n > 0 {
+                    let len = (n as usize).min(buf.len().saturating_sub(1));
+                    std::str::from_utf8(&buf[..len])
+                        .ok()
+                        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                ComposeOutcome::Composed {
+                    sym: composed_sym,
+                    text,
+                }
+            }
+            xkb_compose_status::XKB_COMPOSE_CANCELLED => {
+                // SAFETY: `self.state` is live; reset after cancelled sequence.
+                unsafe { (self.api.xkb_compose_state_reset)(self.state) };
+                ComposeOutcome::Cancelled
+            }
+            xkb_compose_status::XKB_COMPOSE_NOTHING => ComposeOutcome::Nothing,
+        }
+    }
+}
+
+impl Drop for XkbCompose {
+    fn drop(&mut self) {
+        // SAFETY: `self.state` is owned exclusively by `self`.
+        unsafe { (self.api.xkb_compose_state_unref)(self.state) };
+    }
+}
+
+enum ComposeOutcome {
+    Nothing,
+    Composing,
+    Composed { sym: u32, text: String },
+    Cancelled,
+}
+
 pub(super) struct Keyboard {
     api: &'static xkbcommon_dl::XkbCommon,
     state: *mut xkbcommon_dl::xkb_state,
     keymap: *mut xkbcommon_dl::xkb_keymap,
+    compose: Option<XkbCompose>,
 }
 
 impl Keyboard {
     pub(super) fn read(file: std::fs::File, size: u32) -> Option<Self> {
-        use xkbcommon_dl::{xkb_context_flags, xkb_keymap_compile_flags, xkb_keymap_format};
         let bytes = read_keymap_bytes(&file, size)?;
         let text = CStr::from_bytes_until_nul(&bytes).ok()?;
+        Self::from_keymap_cstr(text)
+    }
+
+    pub(super) fn from_keymap_cstr(text: &CStr) -> Option<Self> {
+        use xkbcommon_dl::{xkb_context_flags, xkb_keymap_compile_flags, xkb_keymap_format};
         let api = xkbcommon_dl::xkbcommon_option()?;
         // SAFETY: each constructor is checked, and child objects retain their parent.
         unsafe {
@@ -1020,6 +1155,7 @@ impl Keyboard {
                 xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1,
                 xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
             );
+            let compose = (!map.is_null()).then(|| XkbCompose::new(ctx)).flatten();
             (api.xkb_context_unref)(ctx);
             if map.is_null() {
                 return None;
@@ -1033,7 +1169,14 @@ impl Keyboard {
                 api,
                 state,
                 keymap: map,
+                compose,
             })
+        }
+    }
+
+    pub(super) fn reset_compose(&mut self) {
+        if let Some(compose) = self.compose.as_mut() {
+            compose.reset();
         }
     }
 
@@ -1077,18 +1220,46 @@ impl Keyboard {
         unsafe { (self.api.xkb_state_key_get_one_sym)(self.state, evdev.saturating_add(8)) }
     }
 
-    pub(super) fn key(&self, evdev: u32) -> (NativeKey, String) {
+    /// Translates `evdev` into `(NativeKey, text, is_composing)`, feeding dead-key
+    /// composition on key press (`pressed && allow_compose`) when `libxkbcommon` compose is available.
+    pub(super) fn key_event(
+        &mut self,
+        evdev: u32,
+        pressed: bool,
+        allow_compose: bool,
+    ) -> (NativeKey, String, bool) {
         let keycode = evdev.saturating_add(8);
-        let (sym, text) = unsafe {
-            (
-                (self.api.xkb_state_key_get_one_sym)(self.state, keycode),
-                (self.api.xkb_state_key_get_utf32)(self.state, keycode),
-            )
-        };
-        let text = char::from_u32(text)
+        // SAFETY: `state` is the live state this keyboard owns.
+        let sym = unsafe { (self.api.xkb_state_key_get_one_sym)(self.state, keycode) };
+        if !pressed {
+            return (x11_keysym(sym.into(), ""), String::new(), false);
+        }
+        if !allow_compose {
+            self.reset_compose();
+        } else if let Some(compose) = self.compose.as_mut() {
+            match compose.feed(sym) {
+                ComposeOutcome::Composing => {
+                    return (x11_keysym(sym.into(), ""), String::new(), true);
+                }
+                ComposeOutcome::Composed {
+                    sym: composed_sym,
+                    text,
+                } => {
+                    let effective_sym = if composed_sym != 0 { composed_sym } else { sym };
+                    return (x11_keysym(effective_sym.into(), &text), text, false);
+                }
+                ComposeOutcome::Cancelled => {
+                    return (x11_keysym(sym.into(), ""), String::new(), false);
+                }
+                ComposeOutcome::Nothing => {}
+            }
+        }
+        // SAFETY: `state` is the live state this keyboard owns.
+        let utf32 = unsafe { (self.api.xkb_state_key_get_utf32)(self.state, keycode) };
+        let text = char::from_u32(utf32)
             .filter(|c| !c.is_control())
             .map_or_else(String::new, |c| c.to_string());
-        (x11_keysym(sym.into(), &text), text)
+        (x11_keysym(sym.into(), &text), text, false)
     }
 }
 
@@ -1427,5 +1598,85 @@ mod tests {
             queue.as_slice(),
             &[NativeEvent::Ime(NativeImeEvent::Preedit("ka".into()))]
         );
+    }
+
+    #[test]
+    fn wayland_xkb_compose_dead_keys_compose_accented_chars_and_ignore_releases() {
+        // Minimal self-contained XKB v1 keymap with dead_acute (evdev 10), dead_grave (11),
+        // dead_circumflex (12), e (18), a (30), o (24). XKB keycode = evdev + 8.
+        let keymap = c"xkb_keymap {
+            xkb_keycodes \"test\" {
+                minimum = 8;
+                maximum = 255;
+                <K10> = 18;
+                <K11> = 19;
+                <K12> = 20;
+                <AD03> = 26;
+                <AC01> = 38;
+                <AD09> = 32;
+            };
+            xkb_types \"test\" {
+                type \"ONE_LEVEL\" {
+                    modifiers = none;
+                    map[none] = Level1;
+                };
+            };
+            xkb_compatibility \"test\" {};
+            xkb_symbols \"test\" {
+                key <K10>  { [ dead_acute ] };
+                key <K11>  { [ dead_grave ] };
+                key <K12>  { [ dead_circumflex ] };
+                key <AD03> { [ e ] };
+                key <AC01> { [ a ] };
+                key <AD09> { [ o ] };
+            };
+        };";
+        let mut kb = Keyboard::from_keymap_cstr(keymap)
+            .expect("libxkbcommon.so.0 must compile minimal XKB v1 keymap");
+        assert!(
+            kb.compose.is_some(),
+            "libxkbcommon compose table must load on Linux"
+        );
+
+        // 1. dead_acute + e => "é", with KeyRelease events ignored by compose state.
+        let (_, t0, c0) = kb.key_event(10, true, true);
+        assert!(
+            c0 && t0.is_empty(),
+            "dead_acute press must enter composing state"
+        );
+        let (_, t0_up, c0_up) = kb.key_event(10, false, true);
+        assert!(
+            !c0_up && t0_up.is_empty(),
+            "dead_acute release must not disturb compose"
+        );
+        let (k1, t1, c1) = kb.key_event(18, true, true);
+        assert_eq!(
+            (k1, t1.as_str(), c1),
+            (NativeKey::Char('é'), "é", false),
+            "dead_acute + e must compose to é"
+        );
+        let (_, t1_up, _) = kb.key_event(18, false, true);
+        assert!(t1_up.is_empty());
+
+        // 2. dead_grave + a => "à"
+        assert!(kb.key_event(11, true, true).2);
+        let (k2, t2, c2) = kb.key_event(30, true, true);
+        assert_eq!((k2, t2.as_str(), c2), (NativeKey::Char('à'), "à", false));
+
+        // 3. dead_circumflex + o => "ô"
+        assert!(kb.key_event(12, true, true).2);
+        let (k3, t3, c3) = kb.key_event(24, true, true);
+        assert_eq!((k3, t3.as_str(), c3), (NativeKey::Char('ô'), "ô", false));
+
+        // 4. Focus loss / reset_compose clears in-progress dead key so next 'e' is plain.
+        assert!(kb.key_event(10, true, true).2);
+        kb.reset_compose();
+        let (k4, t4, c4) = kb.key_event(18, true, true);
+        assert_eq!((k4, t4.as_str(), c4), (NativeKey::Char('e'), "e", false));
+
+        // 5. Disabling compose (idle hosted plugin) resets and emits plain characters.
+        assert!(!kb.key_event(10, true, false).2);
+        let (k5, t5, c5) = kb.key_event(18, true, false);
+        assert_eq!((k5, t5.as_str(), c5), (NativeKey::Char('e'), "e", false));
     }
 }

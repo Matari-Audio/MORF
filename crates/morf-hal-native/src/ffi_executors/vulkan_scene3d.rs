@@ -1009,6 +1009,7 @@ fn create_attachment_image(
     usage: vk::ImageUsageFlags,
     subresource_range: vk::ImageSubresourceRange,
 ) -> Result<VulkanImage, FfiError> {
+    dev.validate_image_extent_2d(extent[0], extent[1])?;
     let mut img = VulkanImage::default();
     let mut build = || -> Result<(), FfiError> {
         let ci = vk::ImageCreateInfo::default()
