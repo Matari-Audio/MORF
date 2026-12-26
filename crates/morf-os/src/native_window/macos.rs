@@ -110,6 +110,8 @@ struct CfRunLoopTimerContext {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    static kCGColorSpaceSRGB: Ptr;
+    fn CGColorSpaceCreateWithName(name: Ptr) -> Ptr;
     fn CGColorSpaceCreateDeviceRGB() -> Ptr;
     fn CGColorSpaceRelease(space: Ptr);
     fn CGDataProviderCreateWithData(
@@ -802,6 +804,218 @@ pub(crate) fn high_contrast() -> bool {
     }
 }
 
+/// macOS device-dependent modifier masks from `<IOKit/hidsystem/IOLLEvent.h>`.
+const NX_DEVICELCTLKEYMASK: usize = 0x0001;
+const NX_DEVICELSHIFTKEYMASK: usize = 0x0002;
+const NX_DEVICERSHIFTKEYMASK: usize = 0x0004;
+const NX_DEVICELCMDKEYMASK: usize = 0x0008;
+const NX_DEVICERCMDKEYMASK: usize = 0x0010;
+const NX_DEVICELALTKEYMASK: usize = 0x0020;
+const NX_DEVICERALTKEYMASK: usize = 0x0040;
+const NX_DEVICERCTLKEYMASK: usize = 0x2000;
+
+/// Device-independent `NSEventModifierFlags` bit masks.
+const NS_MOD_SHIFT_MASK: usize = 1 << 17;
+const NS_MOD_CONTROL_MASK: usize = 1 << 18;
+const NS_MOD_OPTION_MASK: usize = 1 << 19;
+const NS_MOD_COMMAND_MASK: usize = 1 << 20;
+
+/// XKB keysyms emitted for stationary macOS modifier transitions (`0xFFE1..=0xFFEE`).
+const XKB_SHIFT_L: u32 = 0xFFE1;
+const XKB_SHIFT_R: u32 = 0xFFE2;
+const XKB_CONTROL_L: u32 = 0xFFE3;
+const XKB_CONTROL_R: u32 = 0xFFE4;
+const XKB_ALT_L: u32 = 0xFFE9;
+const XKB_ALT_R: u32 = 0xFFEA;
+const XKB_SUPER_L: u32 = 0xFFEB;
+const XKB_SUPER_R: u32 = 0xFFEC;
+
+/// Stack-allocated list of `(xkb_keysym, pressed)` modifier transitions from one `flagsChanged:`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ModTransitions {
+    items: [(u32, bool); 8],
+    len: usize,
+}
+
+impl ModTransitions {
+    #[inline]
+    fn push(&mut self, keysym: u32, pressed: bool) {
+        if self.len < self.items.len() {
+            self.items[self.len] = (keysym, pressed);
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u32, bool)] {
+        &self.items[..self.len]
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Pure-Rust tracker for macOS `flagsChanged:` stationary modifier press/release transitions.
+///
+/// Tracks left/right Shift, Control, Option, and Command independently using macOS
+/// device-dependent modifier bits, falling back to the left key when synthetic events supply
+/// only generic device-independent flags, and ignoring CapsLock/Fn/NumPad-only toggles.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MacModTracker {
+    /// Bitmask of currently pressed L/R modifiers (`0..8`: LShift, RShift, LCtrl, RCtrl, LAlt, RAlt, LCmd, RCmd).
+    pressed: u8,
+}
+
+impl MacModTracker {
+    #[inline]
+    const fn new() -> Self {
+        Self { pressed: 0 }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.pressed = 0;
+    }
+
+    /// Computes `(xkb_keysym, pressed)` transitions from `NSEvent::modifierFlags().0`.
+    fn update(&mut self, raw_flags: usize) -> ModTransitions {
+        const PAIRS: [(usize, usize, usize, u32, u32); 4] = [
+            (
+                NS_MOD_SHIFT_MASK,
+                NX_DEVICELSHIFTKEYMASK,
+                NX_DEVICERSHIFTKEYMASK,
+                XKB_SHIFT_L,
+                XKB_SHIFT_R,
+            ),
+            (
+                NS_MOD_CONTROL_MASK,
+                NX_DEVICELCTLKEYMASK,
+                NX_DEVICERCTLKEYMASK,
+                XKB_CONTROL_L,
+                XKB_CONTROL_R,
+            ),
+            (
+                NS_MOD_OPTION_MASK,
+                NX_DEVICELALTKEYMASK,
+                NX_DEVICERALTKEYMASK,
+                XKB_ALT_L,
+                XKB_ALT_R,
+            ),
+            (
+                NS_MOD_COMMAND_MASK,
+                NX_DEVICELCMDKEYMASK,
+                NX_DEVICERCMDKEYMASK,
+                XKB_SUPER_L,
+                XKB_SUPER_R,
+            ),
+        ];
+
+        let mut next: u8 = 0;
+        for (i, &(generic_mask, left_mask, right_mask, _, _)) in PAIRS.iter().enumerate() {
+            let generic_on = (raw_flags & generic_mask) != 0;
+            let dev_left = (raw_flags & left_mask) != 0;
+            let dev_right = (raw_flags & right_mask) != 0;
+            let (left, right) = if dev_left || dev_right {
+                (dev_left, dev_right)
+            } else if generic_on {
+                (true, false)
+            } else {
+                (false, false)
+            };
+            if left {
+                next |= 1u8 << (i * 2);
+            }
+            if right {
+                next |= 1u8 << (i * 2 + 1);
+            }
+        }
+
+        let mut out = ModTransitions::default();
+        let diff = self.pressed ^ next;
+        if diff == 0 {
+            return out;
+        }
+        self.pressed = next;
+        for (i, &(_, _, _, left_sym, right_sym)) in PAIRS.iter().enumerate() {
+            let l_bit = 1u8 << (i * 2);
+            if (diff & l_bit) != 0 {
+                out.push(left_sym, (next & l_bit) != 0);
+            }
+            let r_bit = 1u8 << (i * 2 + 1);
+            if (diff & r_bit) != 0 {
+                out.push(right_sym, (next & r_bit) != 0);
+            }
+        }
+        out
+    }
+}
+
+/// Returns `true` when `layer.contentsScale()` diverges from the target backing `scale`.
+#[inline]
+fn should_sync_layer_scale(layer_scale: f64, target_scale: f64) -> bool {
+    target_scale.is_finite()
+        && target_scale > 0.0
+        && (!layer_scale.is_finite() || (layer_scale - target_scale).abs() > 1e-4)
+}
+
+/// Returns `true` iff an AppKit `otherMouseDown:`/`otherMouseUp:` `buttonNumber` is the middle button.
+#[inline]
+const fn is_middle_mouse_button(button_number: isize) -> bool {
+    button_number == 2
+}
+
+/// Whether `keyDown:` should be routed through AppKit's `interpretKeyEvents:` for dead keys and IME.
+#[inline]
+const fn should_route_keydown_to_ime(
+    field_claim: crate::FieldClaim,
+    has_ime_rect: bool,
+    has_marked_text: bool,
+    mods: NativeMods,
+) -> bool {
+    if has_marked_text {
+        return true;
+    }
+    (matches!(field_claim, crate::FieldClaim::Text) || has_ime_rect) && !mods.ctrl && !mods.meta
+}
+
+/// Whether a key pressed while IME preedit was active belongs to the candidate window and must not
+/// leak as a raw `NativeEvent::KeyDown`.
+#[inline]
+const fn is_ime_candidate_control_key(key: NativeKey) -> bool {
+    matches!(
+        key,
+        NativeKey::Left
+            | NativeKey::Right
+            | NativeKey::Up
+            | NativeKey::Down
+            | NativeKey::Space
+            | NativeKey::Tab
+            | NativeKey::Escape
+            | NativeKey::Enter
+    )
+}
+
+/// Whether `keyDown:` should be treated as consumed by IME after `interpretKeyEvents:`.
+#[inline]
+const fn ime_consumed_keydown(
+    was_marked: bool,
+    ime_handled: bool,
+    has_marked_now: bool,
+    key: NativeKey,
+) -> bool {
+    ime_handled || (was_marked && (is_ime_candidate_control_key(key) || has_marked_now))
+}
+
+/// Whether `set_cursor` should invoke `NSCursor::set()` immediately rather than relying solely on
+/// `invalidateCursorRectsForView:` (only when the pointer is inside this view or a mouse drag
+/// originating in this view is active, so an unfocused/outside view never clobbers the host cursor).
+#[inline]
+const fn should_apply_cursor_immediately(pointer_inside: bool, active_drag: bool) -> bool {
+    pointer_inside || active_drag
+}
+
 pub(super) struct AppKitEventQueue {
     access: super::macos_access::ViewAccess,
     pub(super) events: NativeInputQueue,
@@ -811,10 +1025,14 @@ pub(super) struct AppKitEventQueue {
     dragging: bool,
     family: usize,
     cursor: NativeCursor,
+    pointer_inside: bool,
+    pointer_buttons_down: u8,
     drag_event: Option<Retained<NSEvent>>,
     last_pos: (f32, f32),
     last_input_ms: u32,
     keys: crate::keys::KeyGate,
+    field_claim: crate::FieldClaim,
+    mod_tracker: MacModTracker,
     ime_rect: Option<crate::LogicalRect>,
     marked_text: String,
     ime_handled_keydown: bool,
@@ -979,6 +1197,9 @@ fn handle_mouse_moved(view: &NSView, ev: &NSEvent) {
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
     let mods = ns_mods(ev);
     with_view(view, |q| {
+        if q.pointer_buttons_down == 0 {
+            q.pointer_inside = true;
+        }
         q.last_pos = (x, y);
         q.events.push(NativeEvent::PointerMove(x, y, mods));
     });
@@ -1007,6 +1228,54 @@ extern "C-unwind" fn yes_imp(_view: *const NSView, _cmd: Sel) -> Bool {
     Bool::YES
 }
 
+extern "C-unwind" fn accepts_first_mouse_imp(
+    _view: *const NSView,
+    _cmd: Sel,
+    _ev: *const NSEvent,
+) -> Bool {
+    Bool::YES
+}
+
+extern "C-unwind" fn flags_changed_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: AppKit invokes `flagsChanged:` with a live `NSView` receiver and `NSEvent`.
+    let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
+        return;
+    };
+    let raw_flags = ev.modifierFlags().0;
+    let mods = ns_mods(ev);
+    let emitted = with_view(view, |q| {
+        let transitions = q.mod_tracker.update(raw_flags);
+        if transitions.is_empty() {
+            return false;
+        }
+        for &(keysym, pressed) in transitions.as_slice() {
+            let key = NativeKey::Unknown(keysym);
+            if pressed {
+                q.events.push(NativeEvent::KeyDown {
+                    key,
+                    code: None,
+                    text: String::new(),
+                    mods,
+                    repeat: false,
+                });
+            } else {
+                q.events.push(NativeEvent::KeyUp {
+                    key,
+                    code: None,
+                    mods,
+                });
+            }
+        }
+        true
+    })
+    .unwrap_or(false);
+    if emitted {
+        record_event_time(view, ev);
+    }
+    // SAFETY: `view` is a subclass of `NSView`; forwarding `flagsChanged:` lets host DAWs observe modifier state.
+    let _: () = unsafe { msg_send![super(view, NSView::class()), flagsChanged: ev] };
+}
+
 extern "C-unwind" fn mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
     // SAFETY: AppKit invokes `mouseDown:` with a live `NSView` receiver and `NSEvent`.
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
@@ -1016,6 +1285,8 @@ extern "C-unwind" fn mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *const N
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
     let mods = ns_mods(ev);
     with_view(view, |q| {
+        q.pointer_inside = true;
+        q.pointer_buttons_down |= 1 << 0;
         q.drag_event = Some(ev.retain());
         q.last_pos = (x, y);
         q.events.push(NativeEvent::PointerDown(1, x, y, mods));
@@ -1045,6 +1316,7 @@ extern "C-unwind" fn mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
     let mods = ns_mods(ev);
     with_view(view, |q| {
+        q.pointer_buttons_down &= !(1 << 0);
         q.drag_event = None;
         q.last_pos = (x, y);
         q.events.push(NativeEvent::PointerUp(1, x, y, mods));
@@ -1058,7 +1330,12 @@ extern "C-unwind" fn right_mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *c
     };
     record_event_time(view, ev);
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
-    push_view_event(view, NativeEvent::PointerDown(3, x, y, ns_mods(ev)));
+    let mods = ns_mods(ev);
+    with_view(view, |q| {
+        q.pointer_inside = true;
+        q.pointer_buttons_down |= 1 << 2;
+        q.events.push(NativeEvent::PointerDown(3, x, y, mods));
+    });
 }
 
 extern "C-unwind" fn right_mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
@@ -1068,7 +1345,11 @@ extern "C-unwind" fn right_mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *con
     };
     record_event_time(view, ev);
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
-    push_view_event(view, NativeEvent::PointerUp(3, x, y, ns_mods(ev)));
+    let mods = ns_mods(ev);
+    with_view(view, |q| {
+        q.pointer_buttons_down &= !(1 << 2);
+        q.events.push(NativeEvent::PointerUp(3, x, y, mods));
+    });
 }
 
 extern "C-unwind" fn other_mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
@@ -1076,9 +1357,17 @@ extern "C-unwind" fn other_mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *c
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return;
     };
+    if !is_middle_mouse_button(ev.buttonNumber()) {
+        return;
+    }
     record_event_time(view, ev);
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
-    push_view_event(view, NativeEvent::PointerDown(2, x, y, ns_mods(ev)));
+    let mods = ns_mods(ev);
+    with_view(view, |q| {
+        q.pointer_inside = true;
+        q.pointer_buttons_down |= 1 << 1;
+        q.events.push(NativeEvent::PointerDown(2, x, y, mods));
+    });
 }
 
 extern "C-unwind" fn other_mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
@@ -1086,9 +1375,16 @@ extern "C-unwind" fn other_mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *con
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return;
     };
+    if !is_middle_mouse_button(ev.buttonNumber()) {
+        return;
+    }
     record_event_time(view, ev);
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
-    push_view_event(view, NativeEvent::PointerUp(2, x, y, ns_mods(ev)));
+    let mods = ns_mods(ev);
+    with_view(view, |q| {
+        q.pointer_buttons_down &= !(1 << 1);
+        q.events.push(NativeEvent::PointerUp(2, x, y, mods));
+    });
 }
 
 extern "C-unwind" fn mouse_moved_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
@@ -1187,18 +1483,18 @@ extern "C-unwind" fn backing_changed_imp(view: *const NSView, _cmd: Sel) {
         (r.size.width * scale).round().max(1.0) as u32,
         (r.size.height * scale).round().max(1.0) as u32,
     );
-    let changed = with_view(view, |q| {
+    let _ = with_view(view, |q| {
         if (q.scale - scale).abs() <= 1e-4 {
-            return false;
+            return;
         }
         q.scale = scale;
         q.last_phys_size = (pw, ph);
         q.events.push(NativeEvent::ScaleChanged(scale));
         q.events.push(NativeEvent::Resize(pw, ph));
-        true
-    })
-    .unwrap_or(false);
-    if changed && let Some(layer) = view.layer() {
+    });
+    if let Some(layer) = view.layer()
+        && should_sync_layer_scale(layer.contentsScale(), scale)
+    {
         layer.setContentsScale(scale);
     }
 }
@@ -1215,6 +1511,7 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
         with_view(view, |q| {
             q.observing_window_resign_key = false;
             q.keys.clear_held();
+            q.mod_tracker.reset();
         });
         return;
     };
@@ -1225,7 +1522,7 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
         (r.size.width * scale).round().max(1.0) as u32,
         (r.size.height * scale).round().max(1.0) as u32,
     );
-    let scale_changed = with_view(view, |q| {
+    let _ = with_view(view, |q| {
         q.observing_window_resign_key = observing_resign;
         let sc = (q.scale - scale).abs() > 1e-4;
         if sc {
@@ -1236,10 +1533,10 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
             q.last_phys_size = (pw, ph);
             q.events.push(NativeEvent::Resize(pw, ph));
         }
-        sc
-    })
-    .unwrap_or(false);
-    if scale_changed && let Some(layer) = view.layer() {
+    });
+    if let Some(layer) = view.layer()
+        && should_sync_layer_scale(layer.contentsScale(), scale)
+    {
         layer.setContentsScale(scale);
     }
     win.invalidateCursorRectsForView(view);
@@ -1365,7 +1662,10 @@ extern "C-unwind" fn mouse_entered_imp(view: *const NSView, _cmd: Sel, ev: *cons
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return;
     };
-    push_view_event(view, NativeEvent::PointerEnter);
+    with_view(view, |q| {
+        q.pointer_inside = true;
+        q.events.push(NativeEvent::PointerEnter);
+    });
     handle_mouse_moved(view, ev);
 }
 
@@ -1374,7 +1674,10 @@ extern "C-unwind" fn mouse_exited_imp(view: *const NSView, _cmd: Sel, _ev: *cons
     let Some(view) = (unsafe { view.as_ref() }) else {
         return;
     };
-    push_view_event(view, NativeEvent::PointerLeave);
+    with_view(view, |q| {
+        q.pointer_inside = false;
+        q.events.push(NativeEvent::PointerLeave);
+    });
 }
 
 extern "C-unwind" fn gain_focus_imp(view: *const NSView, _cmd: Sel) -> Bool {
@@ -1390,6 +1693,7 @@ extern "C-unwind" fn lose_focus_imp(view: *const NSView, _cmd: Sel) -> Bool {
     if let Some(view) = unsafe { view.as_ref() } {
         with_view(view, |q| {
             q.keys.clear_held();
+            q.mod_tracker.reset();
             if !q.marked_text.is_empty() {
                 q.marked_text.clear();
                 q.events.push_ime(NativeImeEvent::Clear);
@@ -1409,7 +1713,24 @@ extern "C-unwind" fn window_did_resign_key_imp(
     if let Some(view) = unsafe { view.as_ref() } {
         with_view(view, |q| {
             q.keys.clear_held();
+            q.mod_tracker.reset();
+            q.pointer_inside = false;
+            q.pointer_buttons_down = 0;
+            q.drag_event = None;
+            if !q.marked_text.is_empty() {
+                q.marked_text.clear();
+                q.events.push_ime(NativeImeEvent::Clear);
+            }
+            if std::mem::take(&mut q.dragging) {
+                q.events.push_file_drop(InboundDropEvent::Leave);
+            }
+            q.events.push(NativeEvent::PointerCancel);
+            q.events.push(NativeEvent::FocusChanged(false));
         });
+        // Invoke AppKit after releasing the `VIEWS` borrow so re-entrant `unmarkText` is safe.
+        if let Some(ic) = view.inputContext() {
+            ic.discardMarkedText();
+        }
     }
 }
 
@@ -1632,20 +1953,55 @@ extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return;
     };
+    let raw_code = ev.keyCode();
+    let unmodified = ns_event_chars_ignoring_mods(ev);
+    let raw_text = ns_event_chars(ev);
+    let raw_key = macos_key_from_parts(raw_code, &unmodified, &raw_text);
+    let raw_mods = ns_mods(ev);
+    let (route_to_ime, was_marked) = with_view(view, |q| {
+        let marked = !q.marked_text.is_empty();
+        let route =
+            should_route_keydown_to_ime(q.field_claim, q.ime_rect.is_some(), marked, raw_mods);
+        q.ime_handled_keydown = false;
+        (route, marked)
+    })
+    .unwrap_or((false, false));
+
+    let mut already_interpreted = false;
+    // Route dead keys (`Unknown`) and active IME composition through `interpretKeyEvents:` BEFORE
+    // `KeyGate` can reject `Unknown` or leak candidate-navigation keys (Arrow/Space/Tab/Esc/Enter).
+    if route_to_ime && (was_marked || matches!(raw_key, NativeKey::Unknown(_))) {
+        let arr = NSArray::from_slice(&[ev]);
+        view.interpretKeyEvents(&arr);
+        already_interpreted = true;
+        let (handled, has_marked_now) = with_view(view, |q| {
+            (
+                std::mem::take(&mut q.ime_handled_keydown),
+                !q.marked_text.is_empty(),
+            )
+        })
+        .unwrap_or((false, false));
+        if ime_consumed_keydown(was_marked, handled, has_marked_now, raw_key) {
+            record_event_time(view, ev);
+            return;
+        }
+    }
+
     let Some((key, code, text, mods, repeat)) = admit_key(view, ev, true) else {
         return;
     };
-    let route_to_ime = with_view(view, |q| {
-        let active =
-            (q.ime_rect.is_some() || !q.marked_text.is_empty()) && !mods.ctrl && !mods.meta;
-        q.ime_handled_keydown = false;
-        active
-    })
-    .unwrap_or(false);
-    if route_to_ime {
+    if route_to_ime && !already_interpreted {
+        with_view(view, |q| q.ime_handled_keydown = false);
         let arr = NSArray::from_slice(&[ev]);
         view.interpretKeyEvents(&arr);
-        if with_view(view, |q| std::mem::take(&mut q.ime_handled_keydown)).unwrap_or(false) {
+        let (handled, has_marked_now) = with_view(view, |q| {
+            (
+                std::mem::take(&mut q.ime_handled_keydown),
+                !q.marked_text.is_empty(),
+            )
+        })
+        .unwrap_or((false, false));
+        if ime_consumed_keydown(was_marked, handled, has_marked_now, key) {
             return;
         }
     }
@@ -1835,12 +2191,12 @@ extern "C-unwind" fn cancel_operation_imp(
         with_view(view, |q| {
             if !q.marked_text.is_empty() {
                 q.marked_text.clear();
+                q.ime_handled_keydown = true;
                 q.events.push_ime(NativeImeEvent::Clear);
             }
             if std::mem::take(&mut q.dragging) {
                 q.events.push_file_drop(InboundDropEvent::Leave);
             }
-            q.events.push(NativeEvent::PointerCancel);
         });
     }
 }
@@ -1905,6 +2261,11 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
             builder.add_method(
                 sel!(acceptsFirstResponder),
                 yes_imp as extern "C-unwind" fn(*const NSView, Sel) -> Bool,
+            );
+            builder.add_method(
+                sel!(acceptsFirstMouse:),
+                accepts_first_mouse_imp
+                    as extern "C-unwind" fn(*const NSView, Sel, *const NSEvent) -> Bool,
             );
             builder.add_method(
                 sel!(accessibilityChildren),
@@ -1983,6 +2344,10 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
             builder.add_method(
                 sel!(keyUp:),
                 key_up_imp as extern "C-unwind" fn(*const NSView, Sel, *const NSEvent),
+            );
+            builder.add_method(
+                sel!(flagsChanged:),
+                flags_changed_imp as extern "C-unwind" fn(*const NSView, Sel, *const NSEvent),
             );
             builder.add_method(
                 sel!(resizeWithOldSuperviewSize:),
@@ -2337,6 +2702,8 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
                 dragging: false,
                 family,
                 cursor: NativeCursor::Default,
+                pointer_inside: false,
+                pointer_buttons_down: 0,
                 drag_event: None,
                 last_pos: (0.0, 0.0),
                 last_input_ms: 0,
@@ -2345,6 +2712,8 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
                 } else {
                     crate::keys::KeyGate::default()
                 },
+                field_claim: crate::FieldClaim::None,
+                mod_tracker: MacModTracker::new(),
                 ime_rect: None,
                 marked_text: String::new(),
                 ime_handled_keydown: false,
@@ -2978,7 +3347,9 @@ impl AppKitWindow {
                 NSBackingStoreType::Buffered,
                 false,
             );
+            panel.setHidesOnDeactivate(false);
             let panel: Retained<NSWindow> = Retained::into_super(panel);
+            panel.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenAuxiliary);
             let scale = query_scale(&self.view);
             let view_rect = NSRect::new(
                 NSPoint::new(0.0, 0.0),
@@ -3033,7 +3404,10 @@ impl AppKitWindow {
 
     pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
         let hosted = self.parent.is_some();
-        with_view(&self.view, |q| q.keys.set(claims, hosted));
+        with_view(&self.view, |q| {
+            q.field_claim = claims.field;
+            q.keys.set(claims, hosted);
+        });
     }
 
     pub(super) fn set_keyboard_focus(&mut self, focused: bool) -> bool {
@@ -3057,10 +3431,10 @@ impl AppKitWindow {
         if focused {
             win.makeFirstResponder(Some(&self.view)) && view_is_first_responder(&win, &self.view)
         } else {
-            let resigned = if let Some(parent_ptr) = self.parent {
-                // SAFETY: `parent_ptr` is the live host `NSView` passed to `open_with_options`.
-                let parent_view = unsafe { parent_ptr.as_ref() };
-                win.makeFirstResponder(Some(parent_view)) || win.makeFirstResponder(None)
+            // SAFETY: `self.view` is a live main-thread `NSView`; `superview()` returns a retained
+            // reference to its current live superview (avoiding stale raw host view pointers).
+            let resigned = if let Some(superview) = unsafe { self.view.superview() } {
+                win.makeFirstResponder(Some(&superview)) || win.makeFirstResponder(None)
             } else {
                 win.makeFirstResponder(None)
             };
@@ -3225,8 +3599,17 @@ impl AppKitWindow {
             return Err(WindowError::PresentFailed);
         }
         autoreleasepool(|_| {
-            // SAFETY: `CGColorSpaceCreateDeviceRGB` creates an owned RGB colorspace released below.
-            let cs = unsafe { CGColorSpaceCreateDeviceRGB() };
+            // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics CFStringRef;
+            // `CGColorSpaceCreateWithName` (and fallback `CGColorSpaceCreateDeviceRGB`) returns an
+            // owned `CGColorSpaceRef` released below.
+            let cs = unsafe {
+                let srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                if !srgb.is_null() {
+                    srgb
+                } else {
+                    CGColorSpaceCreateDeviceRGB()
+                }
+            };
             if cs.is_null() {
                 return Err(WindowError::PresentFailed);
             }
@@ -3270,12 +3653,12 @@ impl AppKitWindow {
             }
             let res = if let Some(layer) = self.view.layer() {
                 // SAFETY: `CGImageRef` is toll-free bridged to `id` (`AnyObject`) for `CALayer.contents`;
-                // `CALayer` retains the image on assignment.
+                // `CALayer` retains the image on assignment. Do NOT call `setNeedsDisplay` afterward,
+                // which tells Core Animation to discard directly assigned `.contents`.
                 unsafe {
                     let img_obj = &*cg_image.cast::<AnyObject>();
                     layer.setContents(Some(img_obj));
                 }
-                layer.setNeedsDisplay();
                 Ok(())
             } else {
                 Err(WindowError::PresentFailed)
@@ -3419,7 +3802,19 @@ impl AppKitWindow {
         if require_main_thread("set_cursor").is_none() {
             return;
         }
-        with_view(&self.view, |q| q.cursor = cursor);
+        let apply_now = with_view(&self.view, |q| {
+            q.cursor = cursor;
+            should_apply_cursor_immediately(
+                q.pointer_inside,
+                q.drag_event.is_some() || q.pointer_buttons_down != 0,
+            )
+        })
+        .unwrap_or(false);
+        if apply_now {
+            // Apply immediately while hovered or actively dragging (when AppKit suppresses
+            // cursor-rect updates), without clobbering the host DAW's cursor when outside.
+            appkit_cursor(cursor).set();
+        }
         if let Some(window) = self.view.window() {
             window.invalidateCursorRectsForView(&self.view);
         }
@@ -3438,9 +3833,12 @@ impl AppKitWindow {
         }
         let mtm = self.view.mtm();
         autoreleasepool(|_| {
-            let ev = with_view(&self.view, |q| q.drag_event.take())
-                .flatten()
-                .or_else(|| NSApplication::sharedApplication(mtm).currentEvent());
+            let ev = with_view(&self.view, |q| {
+                q.pointer_buttons_down = 0;
+                q.drag_event.take()
+            })
+            .flatten()
+            .or_else(|| NSApplication::sharedApplication(mtm).currentEvent());
             let Some(ev) = ev else {
                 return Err(OutboundStartErr::Rejected(ticket.reject(
                     std::io::Error::other("AppKit outbound drag missing initiating NSEvent"),
@@ -3536,5 +3934,155 @@ impl AppKitWindow {
 impl Drop for AppKitWindow {
     fn drop(&mut self) {
         self.destroy();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_mod_tracker_tracks_independent_left_right_and_generic_fallback() {
+        let mut t = MacModTracker::new();
+
+        // Press Left Shift (device + generic bits).
+        let ev = t.update(NS_MOD_SHIFT_MASK | NX_DEVICELSHIFTKEYMASK);
+        assert_eq!(ev.as_slice(), &[(XKB_SHIFT_L, true)]);
+
+        // Also press Right Shift while holding Left Shift.
+        let ev = t.update(NS_MOD_SHIFT_MASK | NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK);
+        assert_eq!(ev.as_slice(), &[(XKB_SHIFT_R, true)]);
+
+        // Release Left Shift while Right Shift stays held.
+        let ev = t.update(NS_MOD_SHIFT_MASK | NX_DEVICERSHIFTKEYMASK);
+        assert_eq!(ev.as_slice(), &[(XKB_SHIFT_L, false)]);
+
+        // CapsLock toggle while Right Shift held emits no transitions.
+        let ev = t.update((1 << 16) | NS_MOD_SHIFT_MASK | NX_DEVICERSHIFTKEYMASK);
+        assert!(ev.is_empty());
+
+        // Release Right Shift (CapsLock still active) emits only Shift_R up.
+        let ev = t.update(1 << 16);
+        assert_eq!(ev.as_slice(), &[(XKB_SHIFT_R, false)]);
+
+        // Synthetic generic-only Command + Option fall back to Left keysyms.
+        let ev = t.update(NS_MOD_OPTION_MASK | NS_MOD_COMMAND_MASK);
+        assert_eq!(ev.as_slice(), &[(XKB_ALT_L, true), (XKB_SUPER_L, true)]);
+
+        // Release both.
+        let ev = t.update(0);
+        assert_eq!(ev.as_slice(), &[(XKB_ALT_L, false), (XKB_SUPER_L, false)]);
+
+        // Control L/R and Command R device bits.
+        let ev = t.update(
+            NS_MOD_CONTROL_MASK | NX_DEVICERCTLKEYMASK | NS_MOD_COMMAND_MASK | NX_DEVICERCMDKEYMASK,
+        );
+        assert_eq!(ev.as_slice(), &[(XKB_CONTROL_R, true), (XKB_SUPER_R, true)]);
+
+        t.reset();
+        // After focus-loss reset, releasing to 0 emits nothing.
+        assert!(t.update(0).is_empty());
+    }
+
+    #[test]
+    fn dead_key_and_ime_gating_rules() {
+        let none = NativeMods::default();
+        let opt = NativeMods {
+            alt: true,
+            ..NativeMods::default()
+        };
+        let cmd = NativeMods {
+            meta: true,
+            ..NativeMods::default()
+        };
+        let ctrl = NativeMods {
+            ctrl: true,
+            ..NativeMods::default()
+        };
+
+        assert!(should_route_keydown_to_ime(
+            crate::FieldClaim::Text,
+            false,
+            false,
+            none
+        ));
+        assert!(should_route_keydown_to_ime(
+            crate::FieldClaim::Text,
+            false,
+            false,
+            opt
+        ));
+        assert!(!should_route_keydown_to_ime(
+            crate::FieldClaim::Text,
+            false,
+            false,
+            cmd
+        ));
+        assert!(!should_route_keydown_to_ime(
+            crate::FieldClaim::Text,
+            false,
+            false,
+            ctrl
+        ));
+        assert!(should_route_keydown_to_ime(
+            crate::FieldClaim::None,
+            false,
+            true,
+            cmd
+        ));
+        assert!(!should_route_keydown_to_ime(
+            crate::FieldClaim::None,
+            false,
+            false,
+            none
+        ));
+
+        // When marked text was active, Arrow/Space/Tab/Esc/Enter are consumed even if callbacks didn't mutate.
+        for k in [
+            NativeKey::Left,
+            NativeKey::Right,
+            NativeKey::Up,
+            NativeKey::Down,
+            NativeKey::Space,
+            NativeKey::Tab,
+            NativeKey::Escape,
+            NativeKey::Enter,
+        ] {
+            assert!(ime_consumed_keydown(true, false, false, k));
+            assert!(!ime_consumed_keydown(false, false, false, k));
+        }
+        assert!(ime_consumed_keydown(
+            false,
+            true,
+            false,
+            NativeKey::Unknown(0)
+        ));
+        assert!(ime_consumed_keydown(
+            true,
+            false,
+            true,
+            NativeKey::Char('a')
+        ));
+    }
+
+    #[test]
+    fn layer_scale_sync_and_middle_button_helpers() {
+        assert!(should_sync_layer_scale(1.0, 2.0));
+        assert!(should_sync_layer_scale(2.0, 1.0));
+        assert!(!should_sync_layer_scale(2.0, 2.0));
+        assert!(!should_sync_layer_scale(1.0, 0.0));
+        assert!(!should_sync_layer_scale(1.0, f64::NAN));
+        assert!(should_sync_layer_scale(f64::NAN, 2.0));
+
+        assert!(!is_middle_mouse_button(0));
+        assert!(!is_middle_mouse_button(1));
+        assert!(is_middle_mouse_button(2));
+        assert!(!is_middle_mouse_button(3));
+        assert!(!is_middle_mouse_button(4));
+
+        assert!(!should_apply_cursor_immediately(false, false));
+        assert!(should_apply_cursor_immediately(true, false));
+        assert!(should_apply_cursor_immediately(false, true));
+        assert!(should_apply_cursor_immediately(true, true));
     }
 }

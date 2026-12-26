@@ -23,13 +23,16 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLLibrary,
-    MTLPixelFormat, MTLResourceOptions, MTLSize as MetalSize, MTLTexture, MTLTextureUsage,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLLibrary, MTLPixelFormat,
+    MTLResourceOptions, MTLSize as MetalSize, MTLTexture, MTLTextureUsage,
 };
 
-use crate::FRAMES_IN_FLIGHT;
-use crate::device::{compile_lib, log_ns_error, make_tex_with_usage};
+use crate::device::{
+    ActiveBlitEnc, ActiveComputeEnc, compile_lib, handle_cb_error, log_ns_error,
+    make_tex_with_usage,
+};
+use crate::{FRAMES_IN_FLIGHT, MetalCbErrorClass, compute_workgroup_limits};
 
 const SSBO_OFFSET_ALIGN: u64 = 256;
 const MAX_SLOT_DISPATCHES: usize = 128;
@@ -38,7 +41,7 @@ const DUMMY_BUF_BYTES: usize = 16;
 /// Metal buffer index reserved for compute push constants (`setBytes:length:atIndex:`).
 const METAL_PUSH_BUFFER_INDEX: usize = 30;
 
-/// Queries Metal compute capability using scalar-return selectors only (x86_64/aarch64 ABI safe).
+/// Queries Metal compute capability including real `maxThreadsPerThreadgroup`.
 pub(crate) fn query_compute_capability(
     device: &ProtocolObject<dyn MTLDevice>,
 ) -> ComputeCapability {
@@ -52,13 +55,20 @@ pub(crate) fn query_compute_capability(
     } else {
         256 << 20
     };
+    let (max_workgroup_size, max_workgroup_invocations) =
+        if device.respondsToSelector(sel!(maxThreadsPerThreadgroup)) {
+            let sz = device.maxThreadsPerThreadgroup();
+            compute_workgroup_limits(sz.width, sz.height, sz.depth)
+        } else {
+            ([512, 512, 512], 512)
+        };
     let max_shared = u32::try_from(max_tg_mem).unwrap_or(u32::MAX);
     let max_storage = u32::try_from(max_buf).unwrap_or(u32::MAX);
     ComputeCapability {
         supported: max_shared >= 16_384,
         max_shared_memory_bytes: max_shared,
-        max_workgroup_invocations: 1024,
-        max_workgroup_size: [1024, 1024, 1024],
+        max_workgroup_invocations,
+        max_workgroup_size,
         max_workgroup_count: [65_535, 65_535, 65_535],
         max_storage_buffer_range: max_storage,
     }
@@ -108,7 +118,9 @@ impl MetalComputeStagingSlot {
         let cap = target.next_power_of_two().max(DEFAULT_STAGING_SLOT_BYTES);
         let buf = device
             .newBufferWithLength_options(cap, MTLResourceOptions::StorageModeShared)
-            .ok_or(FfiError::Backend("Metal compute staging allocation failed"))?;
+            .ok_or(FfiError::Backend(
+                "Metal compute staging allocation failed (out of memory)",
+            ))?;
         let ptr = buf.contents().as_ptr().cast::<u8>();
         self.buf = Some(buf);
         self.ptr = ptr;
@@ -194,7 +206,7 @@ impl MetalComputeState {
                     MTLResourceOptions::StorageModePrivate,
                 )
                 .ok_or(FfiError::Backend(
-                    "Metal compute dummy buffer allocation failed",
+                    "Metal compute dummy buffer allocation failed (out of memory)",
                 ))?;
             self.dummy_buf = Some(buf);
         }
@@ -288,7 +300,9 @@ impl MetalComputeState {
                 .map_err(|_| FfiError::Backend("compute buffer size overflow"))?;
             let buf = device
                 .newBufferWithLength_options(cap, MTLResourceOptions::StorageModePrivate)
-                .ok_or(FfiError::Backend("Metal compute buffer allocation failed"))?;
+                .ok_or(FfiError::Backend(
+                    "Metal compute buffer allocation failed (out of memory)",
+                ))?;
             self.buffers
                 .insert(desc.id, MetalComputeBuffer { buf, capacity: cap });
             Ok(())
@@ -401,8 +415,7 @@ impl MetalComputeState {
             let mut idx = 0usize;
             while idx < ops.len() {
                 if matches!(ops[idx], ComputeOp::UploadBuffer(_)) {
-                    let mut blit: Option<Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>> =
-                        None;
+                    let mut blit: Option<ActiveBlitEnc> = None;
                     while idx < ops.len() {
                         let ComputeOp::UploadBuffer(up) = &ops[idx] else {
                             break;
@@ -414,9 +427,9 @@ impl MetalComputeState {
                         let blit_enc = match blit.as_deref() {
                             Some(enc) => enc,
                             None => {
-                                let created = cb.blitCommandEncoder().ok_or(FfiError::Backend(
-                                    "Metal compute blitCommandEncoder failed",
-                                ))?;
+                                let created = ActiveBlitEnc::new(cb.blitCommandEncoder().ok_or(
+                                    FfiError::Backend("Metal compute blitCommandEncoder failed"),
+                                )?);
                                 blit = Some(created);
                                 blit.as_deref().ok_or(FfiError::Backend(
                                     "Metal compute blitCommandEncoder failed",
@@ -452,23 +465,21 @@ impl MetalComputeState {
                         }
                     }
                     if let Some(blit_enc) = blit {
-                        blit_enc.endEncoding();
+                        blit_enc.end();
                     }
                 } else {
-                    let enc = cb
-                        .computeCommandEncoder()
-                        .ok_or(FfiError::Backend("Metal computeCommandEncoder failed"))?;
+                    let enc = ActiveComputeEnc::new(
+                        cb.computeCommandEncoder()
+                            .ok_or(FfiError::Backend("Metal computeCommandEncoder failed"))?,
+                    );
                     while idx < ops.len() {
                         let ComputeOp::Dispatch(d) = &ops[idx] else {
                             break;
                         };
                         idx += 1;
-                        if let Err(e) = self.encode_dispatch(&enc, atlases, d) {
-                            enc.endEncoding();
-                            return Err(e);
-                        }
+                        self.encode_dispatch(&enc, atlases, d)?;
                     }
-                    enc.endEncoding();
+                    enc.end();
                 }
             }
             Ok(())
@@ -682,29 +693,31 @@ impl MetalComputeState {
             let dst = device
                 .newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared)
                 .ok_or(FfiError::Backend(
-                    "Metal compute readback buffer allocation failed",
+                    "Metal compute readback buffer allocation failed (out of memory)",
                 ))?;
             let Some(cb) = queue.commandBuffer() else {
                 *device_lost = true;
                 return Err(FfiError::Backend("Metal commandBuffer failed"));
             };
-            let blit = cb
-                .blitCommandEncoder()
-                .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))?;
+            let blit = ActiveBlitEnc::new(
+                cb.blitCommandEncoder()
+                    .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))?,
+            );
             // SAFETY: `[off_u..off_u + size]` is within `src.capacity` and `dst` has length `size`.
             unsafe {
                 blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                     &src.buf, off_u, &dst, 0, size,
                 );
             }
-            blit.endEncoding();
+            blit.end();
             cb.commit();
             cb.waitUntilCompleted();
             if cb.status() == MTLCommandBufferStatus::Error {
-                *device_lost = true;
-                return Err(FfiError::Backend(
-                    "Metal compute buffer readback blit failed",
-                ));
+                let (class, err) = handle_cb_error("compute buffer readback blit failed", &cb);
+                if class == MetalCbErrorClass::DeviceLost {
+                    *device_lost = true;
+                }
+                return Err(err);
             }
             let ptr = dst.contents().as_ptr().cast::<u8>();
             // SAFETY: GPU completed the blit above; `ptr` holds `size` readable bytes.

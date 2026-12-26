@@ -8,7 +8,7 @@ use crate::{compute, effects};
 use morf_hal_core::BlendMode;
 #[cfg(target_os = "macos")]
 use morf_hal_core::atlas::{AtlasFormat, AtlasTextureId};
-use morf_hal_core::atlas::{AtlasTextureDesc, AtlasUploadDesc};
+use morf_hal_core::atlas::{AtlasTextureDesc, AtlasUploadDesc, AtlasUploadRect};
 #[cfg(target_os = "macos")]
 use morf_hal_core::compute::{
     ComputeBufferDesc, ComputeBufferId, ComputeCapability, ComputeOp, ComputePipelineDesc,
@@ -148,10 +148,464 @@ pub const MTL_PRIMITIVE_TYPE_TRIANGLE: usize = 3;
 /// Number of frames kept in flight simultaneously (1:1 with `TripleRingBuffer`).
 pub const FRAMES_IN_FLIGHT: usize = 3;
 /// Floor per-slot atlas staging capacity in bytes (disjoint slice per [`FRAMES_IN_FLIGHT`] slot).
-pub const ATLAS_STAGING_BYTES: usize = 20 << 20;
+/// Starts at 2 MiB (6 MiB total across 3 slots) and grows on demand up to `maxBufferLength / 4`.
+pub const ATLAS_STAGING_BYTES: usize = 2 << 20;
 /// Growth step in bytes (4 MiB) when a frame's atlas upload footprint exceeds the current per-slot capacity.
 pub const ATLAS_STAGING_GROW_STEP: usize = 4 << 20;
 const RING_ALIGN: usize = 256;
+
+/// Raw `MTLCommandBufferError` integer codes from Apple's Metal SDK (`MTLCommandBuffer.h`).
+pub const MTL_CB_ERROR_NONE: isize = 0;
+pub const MTL_CB_ERROR_INTERNAL: isize = 1;
+pub const MTL_CB_ERROR_TIMEOUT: isize = 2;
+pub const MTL_CB_ERROR_PAGE_FAULT: isize = 3;
+pub const MTL_CB_ERROR_ACCESS_REVOKED: isize = 4;
+pub const MTL_CB_ERROR_NOT_PERMITTED: isize = 7;
+pub const MTL_CB_ERROR_OUT_OF_MEMORY: isize = 8;
+pub const MTL_CB_ERROR_INVALID_RESOURCE: isize = 9;
+pub const MTL_CB_ERROR_MEMORYLESS: isize = 10;
+pub const MTL_CB_ERROR_DEVICE_REMOVED: isize = 11;
+pub const MTL_CB_ERROR_STACK_OVERFLOW: isize = 12;
+
+/// Recovery classification for a failed `MTLCommandBuffer` (`MTLCommandBufferStatus::Error`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetalCbErrorClass {
+    /// Recoverable per-frame or lifecycle error (e.g. `NotPermitted` during screen lock /
+    /// fast user switch, `Timeout`, `Internal`). Does NOT mark the device lost or invalidate
+    /// the shared `MTLDevice`.
+    Transient,
+    /// GPU memory exhaustion (`MTLCommandBufferErrorOutOfMemory`, code 8). Routes to
+    /// `GpuErrorClass::OutOfMemory` -> `shrink_caches_for_oom()` without retiring the device.
+    OutOfMemory,
+    /// Unrecoverable GPU loss (`MTLCommandBufferErrorDeviceRemoved` (11) or
+    /// `MTLCommandBufferErrorAccessRevoked` (4)). Sets `device_lost = true` and invalidates
+    /// the shared `MTLDevice`.
+    DeviceLost,
+}
+
+impl MetalCbErrorClass {
+    /// Converts this classification into a static [`FfiError::Backend`] whose message routes
+    /// cleanly through [`FfiError::classify`].
+    #[inline]
+    #[must_use]
+    pub const fn to_ffi_error(self) -> FfiError {
+        match self {
+            Self::Transient => FfiError::Backend("Metal command buffer transient error"),
+            Self::OutOfMemory => FfiError::Backend("Metal command buffer out of memory"),
+            Self::DeviceLost => FfiError::Backend("Metal device lost: command buffer fatal error"),
+        }
+    }
+}
+
+/// Classifies an `NSError.code` from `MTLCommandBuffer.error` into a [`MetalCbErrorClass`].
+#[inline]
+#[must_use]
+pub const fn classify_metal_cb_error(code: isize) -> MetalCbErrorClass {
+    match code {
+        MTL_CB_ERROR_OUT_OF_MEMORY => MetalCbErrorClass::OutOfMemory,
+        MTL_CB_ERROR_ACCESS_REVOKED | MTL_CB_ERROR_DEVICE_REMOVED => MetalCbErrorClass::DeviceLost,
+        MTL_CB_ERROR_NONE
+        | MTL_CB_ERROR_INTERNAL
+        | MTL_CB_ERROR_TIMEOUT
+        | MTL_CB_ERROR_PAGE_FAULT
+        | MTL_CB_ERROR_NOT_PERMITTED
+        | MTL_CB_ERROR_INVALID_RESOURCE
+        | MTL_CB_ERROR_MEMORYLESS
+        | MTL_CB_ERROR_STACK_OVERFLOW => MetalCbErrorClass::Transient,
+        _ => MetalCbErrorClass::Transient,
+    }
+}
+
+/// Lightweight properties of an enumerated `MTLDevice` used for deterministic GPU selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalDeviceCandidate {
+    pub low_power: bool,
+    pub headless: bool,
+    pub removable: bool,
+}
+
+impl MetalDeviceCandidate {
+    /// Priority rank (lower is preferred):
+    /// 0 = attached built-in low-power/integrated GPU (avoids waking dGPU on dual-GPU Intel Macs),
+    /// 1 = attached built-in discrete GPU,
+    /// 2..3 = attached removable (eGPU) low-power / discrete,
+    /// 4..7 = headless devices.
+    #[inline]
+    #[must_use]
+    pub const fn preference_rank(self) -> u8 {
+        ((self.headless as u8) << 2) | ((self.removable as u8) << 1) | ((!self.low_power) as u8)
+    }
+}
+
+/// Selects the preferred `MTLDevice` index from an `MTLCopyAllDevices()` list, preferring
+/// non-headless, non-removable low-power integrated GPUs so dual-GPU Intel Macs do not wake
+/// the discrete GPU on plugin open.
+#[must_use]
+pub fn select_preferred_metal_device_index(candidates: &[MetalDeviceCandidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .min_by_key(|&(idx, cand)| (cand.preference_rank(), idx))
+        .map(|(idx, _)| idx)
+}
+
+/// Returns `true` when `nextDrawable()` may be requested without stalling an occluded window.
+#[inline]
+#[must_use]
+pub const fn should_request_drawable(window_covered: bool) -> bool {
+    !window_covered
+}
+
+/// Returns `true` when an occluded or nil-drawable frame has no persistent GPU uploads and can
+/// safely skip command-buffer encoding and submission entirely.
+///
+/// When any persistent upload (`atlas`, `record_copies`, `glyph_bake`, or pending compute work)
+/// is present, callers mark those uploads sent upon `Ok(..)`, so the frame must still encode and
+/// commit to GPU memory with `drawable = None` and `present_tex = None` rather than returning early.
+#[inline]
+#[must_use]
+pub const fn should_skip_covered_encode(
+    has_atlas: bool,
+    has_record_copies: bool,
+    has_glyph_bake: bool,
+    has_pending_compute: bool,
+) -> bool {
+    !(has_atlas || has_record_copies || has_glyph_bake || has_pending_compute)
+}
+
+/// Tracks whether an earlier covered/nil-drawable frame skipped drawing into the persistent
+/// Metal target, forcing the next drawn frame to be a full-frame repaint so skipped damage
+/// never stays stale after an occlusion backoff.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CoveredSkipLatch {
+    stale: bool,
+}
+
+impl CoveredSkipLatch {
+    /// Creates an unarmed latch.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { stale: false }
+    }
+
+    /// Arms the latch when a covered/nil-drawable frame returns early without drawing.
+    #[inline]
+    pub const fn mark_skipped(&mut self) {
+        self.stale = true;
+    }
+
+    /// Returns `true` when the persistent target is known to be missing skipped damage.
+    #[inline]
+    #[must_use]
+    pub const fn is_stale(self) -> bool {
+        self.stale
+    }
+
+    /// Whether the persistent target's previous pixels can safely be reused for partial damage.
+    #[inline]
+    #[must_use]
+    pub const fn keeps_target(self, has_target: bool) -> bool {
+        has_target && !self.stale
+    }
+
+    /// Whether a partial-damage frame must be rejected with `FfiError::NeedsFullFrame`.
+    #[inline]
+    #[must_use]
+    pub const fn requires_full_frame(self, has_partial_damage: bool) -> bool {
+        self.stale && has_partial_damage
+    }
+
+    /// Clears the latch once a full frame has actually been encoded and committed into the target.
+    #[inline]
+    pub const fn on_committed_draw(&mut self, full_frame: bool) {
+        if full_frame {
+            self.stale = false;
+        }
+    }
+}
+
+/// Returns `true` when `layer.contentsScale()` diverges from the target backing `scale`.
+#[inline]
+#[must_use]
+pub fn should_sync_layer_scale(layer_scale: f64, target_scale: f64) -> bool {
+    target_scale.is_finite()
+        && target_scale > 0.0
+        && (!layer_scale.is_finite() || (layer_scale - target_scale).abs() > 1e-4)
+}
+
+/// Maximum per-slot atlas staging slice allowed for a Metal device's `maxBufferLength`,
+/// keeping 3 in-flight slots plus the ring buffer within `maxBufferLength` (e.g. 64 MiB on
+/// 256 MiB Intel Macs), aligned down to [`ATLAS_STAGING_GROW_STEP`] when above the floor so
+/// [`resolve_atlas_slot_bytes`] never rounds past `maxBufferLength / 4`.
+#[inline]
+#[must_use]
+pub const fn max_atlas_slot_bytes_for_device(max_buffer_len: usize) -> usize {
+    let quarter = max_buffer_len / 4;
+    if quarter >= ATLAS_STAGING_GROW_STEP {
+        (quarter / ATLAS_STAGING_GROW_STEP) * ATLAS_STAGING_GROW_STEP
+    } else {
+        quarter
+    }
+}
+
+/// One row-band chunk of an oversized atlas upload sized to fit within a Metal staging ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtlasRowChunk {
+    /// Zero-based starting row inside the source upload rect.
+    pub row_offset: u32,
+    /// Destination sub-rect inside the target atlas texture.
+    pub rect: AtlasUploadRect,
+    /// Tightly packed byte count (`rect.height * row_bytes`) required for this chunk's staging buffer.
+    pub staged_bytes: usize,
+}
+
+/// Zero-allocation iterator partitioning an [`AtlasUploadRect`] into row bands that each fit
+/// within `max_chunk_bytes` (so uploads exceeding `maxBufferLength / 4` never fail with
+/// `AtlasStagingFull`).
+#[derive(Debug, Clone, Copy)]
+pub struct AtlasRowChunks {
+    base_x: u32,
+    base_y: u32,
+    width: u32,
+    total_rows: u32,
+    next_row: u32,
+    rows_per_chunk: u32,
+    row_bytes: usize,
+}
+
+impl AtlasRowChunks {
+    /// Plans row-band chunks for `rect` where each chunk's packed byte size is `<= max_chunk_bytes`.
+    pub fn try_new(
+        rect: AtlasUploadRect,
+        row_bytes: usize,
+        max_chunk_bytes: usize,
+    ) -> Result<Self, FfiError> {
+        if rect.height == 0 || row_bytes == 0 {
+            return Ok(Self {
+                base_x: rect.x,
+                base_y: rect.y,
+                width: rect.width,
+                total_rows: 0,
+                next_row: 0,
+                rows_per_chunk: 1,
+                row_bytes,
+            });
+        }
+        if max_chunk_bytes < row_bytes {
+            return Err(FfiError::AtlasStagingFull {
+                required: row_bytes,
+                capacity: max_chunk_bytes,
+            });
+        }
+        let rows_per_chunk = u32::try_from(max_chunk_bytes / row_bytes)
+            .unwrap_or(u32::MAX)
+            .max(1);
+        Ok(Self {
+            base_x: rect.x,
+            base_y: rect.y,
+            width: rect.width,
+            total_rows: rect.height,
+            next_row: 0,
+            rows_per_chunk,
+            row_bytes,
+        })
+    }
+}
+
+impl Iterator for AtlasRowChunks {
+    type Item = AtlasRowChunk;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next_row >= self.total_rows {
+            return None;
+        }
+        let remaining = self.total_rows - self.next_row;
+        let band_rows = remaining.min(self.rows_per_chunk);
+        let row_offset = self.next_row;
+        self.next_row += band_rows;
+        Some(AtlasRowChunk {
+            row_offset,
+            rect: AtlasUploadRect {
+                x: self.base_x,
+                y: self.base_y + row_offset,
+                width: self.width,
+                height: band_rows,
+            },
+            staged_bytes: (band_rows as usize) * self.row_bytes,
+        })
+    }
+}
+
+/// Copies a single planned [`AtlasRowChunk`] of `up` into `dst_ptr[0..chunk.staged_bytes]`.
+///
+/// # Safety
+/// `dst_ptr` must be valid for writes of at least `chunk.staged_bytes` contiguous bytes.
+pub unsafe fn stage_atlas_chunk_rows(
+    dst_ptr: *mut u8,
+    row_bytes: usize,
+    up: &AtlasUploadDesc<'_>,
+    desc: &AtlasTextureDesc,
+    chunk: AtlasRowChunk,
+) -> Result<usize, FfiError> {
+    let mut staged = 0usize;
+    for (local_row, row) in up
+        .rows(desc)?
+        .skip(chunk.row_offset as usize)
+        .take(chunk.rect.height as usize)
+        .enumerate()
+    {
+        copy_staging(dst_ptr, chunk.staged_bytes, local_row * row_bytes, row)?;
+        staged += row_bytes;
+    }
+    Ok(staged)
+}
+
+/// Derives `(max_workgroup_size, max_workgroup_invocations)` from `MTLDevice.maxThreadsPerThreadgroup`.
+#[inline]
+#[must_use]
+pub fn compute_workgroup_limits(width: usize, height: usize, depth: usize) -> ([u32; 3], u32) {
+    let w = u32::try_from(width).unwrap_or(u32::MAX).max(1);
+    let h = u32::try_from(height).unwrap_or(u32::MAX).max(1);
+    let d = u32::try_from(depth).unwrap_or(u32::MAX).max(1);
+    let inv = w.max(h).max(d);
+    ([w, h, d], inv)
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash from stable hardware/OS metadata (never reboot-volatile `registryID`).
+#[must_use]
+pub fn stable_metal_adapter_hash(
+    adapter_name: &str,
+    driver_family: &str,
+    low_power: bool,
+    unified: bool,
+    os_version: Option<&str>,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+    };
+    mix(adapter_name.as_bytes());
+    mix(driver_family.as_bytes());
+    mix(&[u8::from(low_power), u8::from(unified)]);
+    if let Some(os) = os_version.map(str::trim).filter(|s| !s.is_empty()) {
+        mix(os.as_bytes());
+    }
+    h
+}
+
+/// Derives a reboot-stable non-zero 32-bit device ID for `DriverFingerprint` and `AdapterInfo`.
+#[must_use]
+pub fn stable_metal_device_id(
+    adapter_name: &str,
+    driver_family: &str,
+    low_power: bool,
+    unified: bool,
+) -> u32 {
+    let h = stable_metal_adapter_hash(adapter_name, driver_family, low_power, unified, None);
+    let id = (h as u32) ^ ((h >> 32) as u32);
+    if id != 0 { id } else { 1 }
+}
+
+/// Formats the macOS Metal driver version string including `kern.osversion` so macOS updates
+/// that ship fixed GPU drivers automatically invalidate stale crash-sentinel `.tripped` markers.
+///
+/// The adapter name is intentionally omitted here because `GpuPresenter::driver_fingerprint()`
+/// appends `({adapter_name})` to `adapter_driver_version()`; use [`format_metal_probe_driver_version`]
+/// when constructing a standalone probed `DriverFingerprint`.
+#[must_use]
+pub fn format_metal_driver_version(driver_version: &str, os_version: Option<&str>) -> String {
+    match os_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(os) => format!("{driver_version} [macOS {os}]"),
+        None => driver_version.to_owned(),
+    }
+}
+
+/// Formats a standalone probed `DriverFingerprint::driver_version` to match
+/// `GpuPresenter::driver_fingerprint()` (`"{driver_version} ({adapter_name})"`).
+#[must_use]
+pub fn format_metal_probe_driver_version(driver_version: &str, adapter_name: &str) -> String {
+    if !driver_version.is_empty() && !adapter_name.is_empty() && driver_version != adapter_name {
+        format!("{driver_version} ({adapter_name})")
+    } else if !driver_version.is_empty() {
+        driver_version.to_owned()
+    } else {
+        adapter_name.to_owned()
+    }
+}
+
+/// Computes a reboot-stable `MTLBinaryArchive` cache key incorporating adapter identity and `kern.osversion`.
+#[must_use]
+pub fn metal_pipeline_cache_key(
+    adapter_name: &str,
+    driver_family: &str,
+    low_power: bool,
+    unified: bool,
+    os_version: Option<&str>,
+) -> u64 {
+    stable_metal_adapter_hash(adapter_name, driver_family, low_power, unified, os_version)
+}
+
+/// Lifecycle hook for an open Metal command encoder that must invoke `endEncoding` before drop.
+pub trait CommandEncoderLifecycle {
+    /// Ends encoding on the underlying command encoder exactly once.
+    fn end_encoding(&self);
+}
+
+/// RAII guard ensuring an active Metal command encoder always invokes `endEncoding` before
+/// release — including on early `?` error returns — preventing Metal's fatal abort-on-unended-encoder
+/// assertion from crashing a host DAW.
+pub struct ActiveEncoder<E: CommandEncoderLifecycle> {
+    enc: Option<E>,
+}
+
+impl<E: CommandEncoderLifecycle> core::fmt::Debug for ActiveEncoder<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ActiveEncoder")
+            .field("active", &self.enc.is_some())
+            .finish()
+    }
+}
+
+impl<E: CommandEncoderLifecycle> ActiveEncoder<E> {
+    #[inline]
+    #[must_use]
+    pub const fn new(enc: E) -> Self {
+        Self { enc: Some(enc) }
+    }
+
+    /// Explicitly finishes encoding and releases the encoder.
+    #[inline]
+    pub fn end(mut self) {
+        if let Some(enc) = self.enc.take() {
+            enc.end_encoding();
+        }
+    }
+}
+
+impl<E: CommandEncoderLifecycle> core::ops::Deref for ActiveEncoder<E> {
+    type Target = E;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.enc
+            .as_ref()
+            .expect("ActiveEncoder dereferenced after end()")
+    }
+}
+
+impl<E: CommandEncoderLifecycle> Drop for ActiveEncoder<E> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(enc) = self.enc.take() {
+            enc.end_encoding();
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -863,12 +1317,12 @@ fn encode_atlas_blit(
     r: morf_hal_core::atlas::AtlasUploadRect,
 ) -> Result<(), FfiError> {
     use objc2_metal::{
-        MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLOrigin as MetalOrigin,
-        MTLSize as MetalSize,
+        MTLBlitCommandEncoder, MTLCommandBuffer, MTLOrigin as MetalOrigin, MTLSize as MetalSize,
     };
-    let blit = cb
-        .blitCommandEncoder()
-        .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))?;
+    let blit = ActiveEncoder::new(
+        cb.blitCommandEncoder()
+            .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))?,
+    );
     let sz = MetalSize {
         width: r.width as usize,
         height: r.height as usize,
@@ -885,7 +1339,7 @@ fn encode_atlas_blit(
             src, offset, row_bytes, staged, sz, dst, 0, 0, orig,
         );
     }
-    blit.endEncoding();
+    blit.end();
     Ok(())
 }
 
@@ -1020,6 +1474,12 @@ impl MetalPassState {
         Ok((tex, *desc, up.validate(desc)?))
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn atlas_cursor(&self) -> usize {
+        self.atlas_cursor
+    }
+
     pub fn stage_atlas_upload(
         &mut self,
         staging_end: usize,
@@ -1136,14 +1596,14 @@ pub(crate) mod device {
         MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLBlendFactor, MTLBlendOperation,
         MTLBlitCommandEncoder, MTLBuffer, MTLClearColor as MetalClearColor, MTLColorWriteMask,
         MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-        MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDevice, MTLDrawable,
-        MTLFunction, MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary, MTLLoadAction,
-        MTLOrigin as MetalOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-        MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-        MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-        MTLSamplerState, MTLScissorRect as MetalScissorRect, MTLSize as MetalSize, MTLStorageMode,
-        MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
-        MTLViewport as MetalViewport,
+        MTLComputeCommandEncoder, MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLCullMode,
+        MTLDataType, MTLDevice, MTLDrawable, MTLFunction, MTLFunctionConstantValues, MTLGPUFamily,
+        MTLLibrary, MTLLoadAction, MTLOrigin as MetalOrigin, MTLPipelineOption, MTLPixelFormat,
+        MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+        MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions,
+        MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState,
+        MTLScissorRect as MetalScissorRect, MTLSize as MetalSize, MTLStorageMode, MTLStoreAction,
+        MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport as MetalViewport,
     };
     use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer};
 
@@ -1151,6 +1611,38 @@ pub(crate) mod device {
 
     type MtlTex = Retained<ProtocolObject<dyn MTLTexture>>;
     type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+    impl<T: Message + MTLCommandEncoder> CommandEncoderLifecycle for Retained<T> {
+        #[inline]
+        fn end_encoding(&self) {
+            (**self).endEncoding();
+        }
+    }
+
+    pub(crate) type ActiveRenderEnc =
+        ActiveEncoder<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>;
+    pub(crate) type ActiveBlitEnc =
+        ActiveEncoder<Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>>;
+    pub(crate) type ActiveComputeEnc =
+        ActiveEncoder<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>;
+
+    /// Inspects `cb.error()` for a failed command buffer, logs its numeric `MTLCommandBufferError`
+    /// code and description, and returns its structured [`MetalCbErrorClass`] and [`FfiError`].
+    pub(crate) fn handle_cb_error(
+        context: &str,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> (MetalCbErrorClass, FfiError) {
+        let class = if let Some(err) = cb.error() {
+            let code = err.code();
+            let desc = err.localizedDescription();
+            eprintln!("[morf-hal-metal] {context} (code={code}): {desc}");
+            classify_metal_cb_error(code)
+        } else {
+            eprintln!("[morf-hal-metal] {context} (no NSError)");
+            MetalCbErrorClass::Transient
+        };
+        (class, class.to_ffi_error())
+    }
 
     // SAFETY: `MtlBuf` (`StorageModeShared` `MTLBuffer`) maps `self.length()` contiguous readable
     // and writable host-visible bytes at `self.contents()` for its retained lifetime across moves.
@@ -1171,7 +1663,6 @@ pub(crate) mod device {
     type MtlSampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
     type MtlArchive = Retained<ProtocolObject<dyn MTLBinaryArchive>>;
     type MtlCmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
-    type MtlRenderEnc = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
     type BlendPipeEntry = (Option<u32>, BlendMode, MtlPso, Option<MtlPso>);
     type BlendedPipeKey = (u64, MTLPixelFormat, BlendMode, bool, bool, MtlPso);
     type GlyphBakeArgs<'a> = (
@@ -1367,6 +1858,14 @@ pub(crate) mod device {
         if let Some(arch) = archive {
             let arr = NSArray::from_slice(&[arch]);
             desc.setBinaryArchives(Some(&arr));
+            // Probe the binary archive first; only compile and dirty the cache on an actual miss.
+            if let Ok(pso) = device.newRenderPipelineStateWithDescriptor_options_reflection_error(
+                &desc,
+                MTLPipelineOption::FailOnBinaryArchiveMiss,
+                None,
+            ) {
+                return Ok(pso);
+            }
         }
         let pso = device
             .newRenderPipelineStateWithDescriptor_error(&desc)
@@ -1424,7 +1923,9 @@ pub(crate) mod device {
         desc.setStorageMode(MTLStorageMode::Private);
         device
             .newTextureWithDescriptor(&desc)
-            .ok_or(FfiError::Backend("Metal texture allocation failed"))
+            .ok_or(FfiError::Backend(
+                "Metal texture allocation failed (out of memory)",
+            ))
     }
 
     /// Allocates a `MTLStorageModePrivate` 2D texture (valid on both Apple Silicon and Intel discrete GPUs).
@@ -1450,7 +1951,7 @@ pub(crate) mod device {
         clear: Option<[f32; 4]>,
         load_existing: bool,
         err_msg: &'static str,
-    ) -> Result<MtlRenderEnc, FfiError> {
+    ) -> Result<ActiveRenderEnc, FfiError> {
         let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
         // SAFETY: color attachment index 0 is always valid on `MTLRenderPassDescriptor`.
         let att0 = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
@@ -1471,9 +1972,10 @@ pub(crate) mod device {
                 alpha: f64::from(c[3]),
             });
         }
-        let enc = cb
-            .renderCommandEncoderWithDescriptor(&rpd)
-            .ok_or(FfiError::Backend(err_msg))?;
+        let enc = ActiveRenderEnc::new(
+            cb.renderCommandEncoderWithDescriptor(&rpd)
+                .ok_or(FfiError::Backend(err_msg))?,
+        );
         if let Some([w, h]) = extent {
             enc.setViewport(MetalViewport {
                 originX: 0.0,
@@ -1494,7 +1996,7 @@ pub(crate) mod device {
         bound: [u32; 2],
         rects: &[[u32; 4]],
     ) {
-        let Some(blit) = cb.blitCommandEncoder() else {
+        let Some(blit) = cb.blitCommandEncoder().map(ActiveBlitEnc::new) else {
             return;
         };
         for &[ax, ay, aw, ah] in rects {
@@ -1522,7 +2024,7 @@ pub(crate) mod device {
                 );
             }
         }
-        blit.endEncoding();
+        blit.end();
     }
 
     fn clear_tex_in_cb(
@@ -1537,7 +2039,7 @@ pub(crate) mod device {
             false,
             "Metal clear render encoder failed",
         )?
-        .endEncoding();
+        .end();
         Ok(())
     }
 
@@ -1552,9 +2054,8 @@ pub(crate) mod device {
         cb.commit();
         cb.waitUntilCompleted();
         if cb.status() == MTLCommandBufferStatus::Error {
-            return Err(FfiError::Backend(
-                "Metal clear texture command buffer failed",
-            ));
+            let (_, err) = handle_cb_error("clear_tex_sync failed", &cb);
+            return Err(err);
         }
         Ok(())
     }
@@ -1591,15 +2092,32 @@ pub(crate) mod device {
         state & VISIBLE == 0
     }
 
-    fn sync_layer_scale(view: &AnyObject, layer: &CALayer) {
-        // SAFETY: `view` is a live `NSView`; `window` returns an optional `NSWindow` whose `backingScaleFactor` is `f64`.
+    fn query_view_backing_scale(view: &AnyObject) -> Option<f64> {
+        // SAFETY: `view` is a live `NSView`; `window` returns an optional `NSWindow`.
         let win: Option<Retained<AnyObject>> = unsafe { msg_send![view, window] };
         if let Some(win) = win {
             // SAFETY: `win` is a live `NSWindow` returned by `[view window]`.
             let scale: f64 = unsafe { msg_send![&*win, backingScaleFactor] };
             if scale.is_finite() && scale > 0.0 {
-                layer.setContentsScale(scale);
+                return Some(scale);
             }
+        }
+        // Deferred DAW attach: `[view window]` may still be nil before the host inserts the view;
+        // fall back to `[NSScreen mainScreen].backingScaleFactor` so Retina scale is not stuck at 1.0.
+        let screen_cls = AnyClass::get(c"NSScreen")?;
+        // SAFETY: `mainScreen` is a documented `NSScreen` class method returning an optional `NSScreen`.
+        let main_screen: Option<Retained<AnyObject>> = unsafe { msg_send![screen_cls, mainScreen] };
+        let screen = main_screen?;
+        // SAFETY: `screen` is a live `NSScreen` returned by `[NSScreen mainScreen]`.
+        let scale: f64 = unsafe { msg_send![&*screen, backingScaleFactor] };
+        (scale.is_finite() && scale > 0.0).then_some(scale)
+    }
+
+    fn sync_layer_scale(view: &AnyObject, layer: &CALayer) {
+        if let Some(scale) = query_view_backing_scale(view)
+            && should_sync_layer_scale(layer.contentsScale(), scale)
+        {
+            layer.setContentsScale(scale);
         }
     }
 
@@ -1646,6 +2164,7 @@ pub(crate) mod device {
     }
 
     struct MetalTypedContext<'a> {
+        device: &'a ProtocolObject<dyn MTLDevice>,
         target: Retained<ProtocolObject<dyn MTLTexture>>,
         target_extent: [u32; 2],
         staging_buf: &'a ProtocolObject<dyn MTLBuffer>,
@@ -1653,6 +2172,7 @@ pub(crate) mod device {
         ssbo: [(usize, usize); 2],
         atlas_staging_offset: usize,
         atlas_staging_end: usize,
+        max_atlas_chunk_bytes: usize,
         sampler: &'a ProtocolObject<dyn MTLSamplerState>,
         dummy_tex: &'a ProtocolObject<dyn MTLTexture>,
         tex_slots: [&'a ProtocolObject<dyn MTLTexture>; 6],
@@ -1671,7 +2191,7 @@ pub(crate) mod device {
 
     struct MetalTypedExecutor<'a> {
         state: MetalPassState,
-        encoder: Option<MtlRenderEnc>,
+        encoder: Option<ActiveRenderEnc>,
         pending_pass: Option<PendingMetalPass>,
         enc_cache: MetalEncoderCache,
         command_buffer: &'a ProtocolObject<dyn MTLCommandBuffer>,
@@ -1688,6 +2208,7 @@ pub(crate) mod device {
         active_target: Option<MtlTex>,
         mfx: Option<effects::MetalFx<'a>>,
         layers: Vec<(usize, GpuLayer, effects::MetalSavedTarget)>,
+        chunk_buffers: Vec<MtlBuf>,
     }
 
     impl<'a> MetalTypedExecutor<'a> {
@@ -1721,7 +2242,12 @@ pub(crate) mod device {
                 active_target: None,
                 mfx: None,
                 layers: Vec::new(),
+                chunk_buffers: Vec::new(),
             }
+        }
+
+        fn take_chunk_buffers(&mut self) -> Vec<MtlBuf> {
+            core::mem::take(&mut self.chunk_buffers)
         }
 
         #[inline]
@@ -1754,7 +2280,7 @@ pub(crate) mod device {
         fn open_encoder_now(
             cb: &ProtocolObject<dyn MTLCommandBuffer>,
             pass: PendingMetalPass,
-        ) -> Result<MtlRenderEnc, FfiError> {
+        ) -> Result<ActiveRenderEnc, FfiError> {
             let enc = open_color_encoder(
                 cb,
                 &pass.tex,
@@ -1782,13 +2308,13 @@ pub(crate) mod device {
 
         fn end_current_encoder(&mut self) -> Result<(), FfiError> {
             if let Some(enc) = self.encoder.take() {
-                enc.endEncoding();
+                enc.end();
             } else if let Some(pass) = self.pending_pass.take()
                 && pass.clear.is_some()
             {
                 // Preserve required clears even when no draw calls followed.
                 let enc = Self::open_encoder_now(self.command_buffer, pass)?;
-                enc.endEncoding();
+                enc.end();
             }
             self.enc_cache.reset();
             Ok(())
@@ -2073,8 +2599,15 @@ pub(crate) mod device {
 
         fn upload_atlas_rect(&mut self, up: AtlasUploadDesc<'_>) -> Result<(), FfiError> {
             let (tex, desc, row_bytes) = self.state.prepare_atlas_upload(self.atlases, &up)?;
+            let required = row_bytes.saturating_mul(up.rect.height as usize);
+            if required == 0 {
+                return Ok(());
+            }
+            let aligned_cursor = self.state.atlas_cursor().next_multiple_of(16);
             if !self.state.staging_ptr.is_null()
-                && self.ctx.atlas_staging_end > self.ctx.atlas_staging_offset
+                && aligned_cursor
+                    .checked_add(required)
+                    .is_some_and(|end| end <= self.ctx.atlas_staging_end)
             {
                 let (offset, staged) = self.state.stage_atlas_upload(
                     self.ctx.atlas_staging_end,
@@ -2092,15 +2625,36 @@ pub(crate) mod device {
                     up.rect,
                 );
             }
-            let required = row_bytes.saturating_mul(up.rect.height as usize);
-            let capacity = if self.state.staging_ptr.is_null() {
-                0
-            } else {
-                self.ctx
-                    .atlas_staging_end
-                    .saturating_sub(self.ctx.atlas_staging_offset)
-            };
-            Err(FfiError::AtlasStagingFull { required, capacity })
+            // Chunk oversized uploads (e.g. exceeding `maxBufferLength / 4` on 256 MiB Intel Macs)
+            // into bounded row-band staging buffers retained for the active command buffer.
+            let chunk_limit = self.ctx.max_atlas_chunk_bytes.max(row_bytes);
+            for chunk in AtlasRowChunks::try_new(up.rect, row_bytes, chunk_limit)? {
+                let chunk_buf = self
+                    .ctx
+                    .device
+                    .newBufferWithLength_options(
+                        chunk.staged_bytes,
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                    .ok_or(FfiError::Backend(
+                        "Metal atlas chunk staging buffer allocation failed (out of memory)",
+                    ))?;
+                let dst_ptr = chunk_buf.contents().as_ptr().cast::<u8>();
+                // SAFETY: `chunk_buf` is a freshly allocated `StorageModeShared` buffer of `chunk.staged_bytes` writable bytes.
+                let staged =
+                    unsafe { stage_atlas_chunk_rows(dst_ptr, row_bytes, &up, &desc, chunk)? };
+                encode_atlas_blit(
+                    self.command_buffer,
+                    &chunk_buf,
+                    tex,
+                    0,
+                    row_bytes,
+                    staged,
+                    chunk.rect,
+                )?;
+                self.chunk_buffers.push(chunk_buf);
+            }
+            Ok(())
         }
 
         fn draw_instanced(&mut self, draw: DrawCall) -> Result<(), FfiError> {
@@ -2378,9 +2932,6 @@ pub(crate) mod device {
         });
     }
 
-    /// A covered window is asked for a drawable once in this many frames.
-    const MISSES_BEFORE_ASKING: u32 = 20;
-
     #[derive(Debug)]
     struct MetalSurface {
         ns_view: NonNull<AnyObject>,
@@ -2420,12 +2971,33 @@ pub(crate) mod device {
         low_power: bool,
         unified: bool,
         vram: u64,
-        registry_id: u64,
+        stable_device_id: u32,
+        cache_key: u64,
+    }
+
+    fn select_metal_device() -> Option<Retained<ProtocolObject<dyn MTLDevice>>> {
+        let all = MTLCopyAllDevices();
+        let count = all.count();
+        if count > 0 {
+            let mut candidates = Vec::with_capacity(count);
+            for i in 0..count {
+                let dev = all.objectAtIndex(i);
+                candidates.push(MetalDeviceCandidate {
+                    low_power: dev.isLowPower(),
+                    headless: dev.isHeadless(),
+                    removable: dev.isRemovable(),
+                });
+            }
+            if let Some(best) = select_preferred_metal_device_index(&candidates) {
+                return Some(all.objectAtIndex(best));
+            }
+        }
+        MTLCreateSystemDefaultDevice()
     }
 
     fn inspect_metal_device(
         device: &ProtocolObject<dyn MTLDevice>,
-    ) -> (String, String, bool, bool, u64, u64) {
+    ) -> (String, String, bool, bool, u64, u32, u64) {
         let raw_name = device.name().to_string();
         let adapter_name = if raw_name.is_empty() {
             String::from("Metal GPU")
@@ -2451,7 +3023,7 @@ pub(crate) mod device {
         } else {
             "Metal"
         };
-        let driver_version = if family_label == "Metal" {
+        let base_driver_version = if family_label == "Metal" {
             String::from("Metal")
         } else if unified {
             format!("Metal {family_label} (Unified)")
@@ -2460,15 +3032,27 @@ pub(crate) mod device {
         } else {
             format!("Metal {family_label} (Discrete)")
         };
+        let os_version = read_sysctl_str(c"kern.osversion");
+        let driver_version =
+            format_metal_driver_version(&base_driver_version, os_version.as_deref());
         let vram = device.recommendedMaxWorkingSetSize().max(256 << 20);
-        let registry_id = device.registryID();
+        let stable_device_id =
+            stable_metal_device_id(&adapter_name, family_label, low_power, unified);
+        let cache_key = metal_pipeline_cache_key(
+            &adapter_name,
+            family_label,
+            low_power,
+            unified,
+            os_version.as_deref(),
+        );
         (
             adapter_name,
             driver_version,
             low_power,
             unified,
             vram,
-            registry_id,
+            stable_device_id,
+            cache_key,
         )
     }
 
@@ -2526,19 +3110,21 @@ pub(crate) mod device {
             return AdapterProbeInfo::no_hardware("metal");
         }
         autoreleasepool(|_| {
-            let Some(device) = MTLCreateSystemDefaultDevice() else {
+            let Some(device) = select_metal_device() else {
                 return AdapterProbeInfo::no_hardware("metal");
             };
-            let (adapter_name, driver_version, _, _, _, registry_id) =
+            let (adapter_name, driver_version, _, _, _, stable_device_id, _) =
                 inspect_metal_device(&device);
+            let probe_driver_version =
+                format_metal_probe_driver_version(&driver_version, &adapter_name);
             AdapterProbeInfo {
                 backend: "metal",
                 has_hw_adapter: true,
                 fingerprint: DriverFingerprint {
                     backend: String::from("metal"),
                     vendor_id: 0x106B,
-                    device_id: metal_device_id(registry_id),
-                    driver_version: format!("{driver_version} ({adapter_name})"),
+                    device_id: stable_device_id,
+                    driver_version: probe_driver_version,
                 },
             }
         })
@@ -2550,10 +3136,17 @@ pub(crate) mod device {
                 return Err(FfiError::NoHardwareAdapter(FallbackReason::NoAdaptersFound));
             }
             autoreleasepool(|_| {
-                let device = MTLCreateSystemDefaultDevice()
+                let device = select_metal_device()
                     .ok_or(FfiError::NoHardwareAdapter(FallbackReason::NoAdaptersFound))?;
-                let (adapter_name, driver_version, low_power, unified, vram, registry_id) =
-                    inspect_metal_device(&device);
+                let (
+                    adapter_name,
+                    driver_version,
+                    low_power,
+                    unified,
+                    vram,
+                    stable_device_id,
+                    cache_key,
+                ) = inspect_metal_device(&device);
                 let queue = device
                     .newCommandQueue()
                     .ok_or(FfiError::Backend("Metal newCommandQueue failed"))?;
@@ -2565,7 +3158,8 @@ pub(crate) mod device {
                     low_power,
                     unified,
                     vram,
-                    registry_id,
+                    stable_device_id,
+                    cache_key,
                 })
             })
         }
@@ -2581,7 +3175,7 @@ pub(crate) mod device {
                 driver_name: self.driver_version.clone(),
                 device_type: dev_type,
                 vendor_id: 0x106B,
-                device_id: metal_device_id(self.registry_id),
+                device_id: self.stable_device_id,
                 vram_bytes: self.vram,
             }
         }
@@ -2639,6 +3233,7 @@ pub(crate) mod device {
         target_cap: [u32; 2],
         grown_from: Option<([u32; 2], MtlTex)>,
         fresh_target: bool,
+        skipped_covered_draw: CoveredSkipLatch,
         blur: ([u32; 2], Option<MtlTex>),
         post: MetalPost,
         surface: Option<MetalSurface>,
@@ -2685,7 +3280,7 @@ pub(crate) mod device {
                 .ok_or(FfiError::Backend("Metal sampler creation failed"))?;
             let dummy_tex = make_tex(device, 1, 1, MTLPixelFormat::RGBA16Float, true)?;
             clear_tex_sync(queue, &dummy_tex)?;
-            let cache_path = pipeline_cache_path(shared.registry_id, builtin_shader_fingerprint());
+            let cache_path = pipeline_cache_path(shared.cache_key, builtin_shader_fingerprint());
             let (binary_archive, pipeline_cache_loaded_bytes) =
                 open_binary_archive(device, cache_path.as_deref());
             let tier_label = metal_tier_label(
@@ -2744,6 +3339,7 @@ pub(crate) mod device {
                 target_cap: [0; 2],
                 grown_from: None,
                 fresh_target: true,
+                skipped_covered_draw: CoveredSkipLatch::new(),
                 blur: ([0; 2], None),
                 post: MetalPost::default(),
                 surface: None,
@@ -2793,7 +3389,7 @@ pub(crate) mod device {
         }
         #[must_use]
         pub fn adapter_pci_ids(&self) -> (u32, u32) {
-            (0x106B, metal_device_id(self.shared.registry_id))
+            (0x106B, self.shared.stable_device_id)
         }
 
         /// Evicts transient render pools and bloom/blur scratch textures under memory pressure.
@@ -2899,7 +3495,8 @@ pub(crate) mod device {
         }
         #[must_use]
         pub const fn keeps_target(&self, _viewport: [u32; 2]) -> bool {
-            self.target.is_some()
+            self.skipped_covered_draw
+                .keeps_target(self.target.is_some())
         }
 
         fn ldr_format(&self) -> Option<MTLPixelFormat> {
@@ -2938,10 +3535,12 @@ pub(crate) mod device {
             damage: Option<[u32; 4]>,
         ) -> bool {
             let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
-            damage.is_some()
-                && self.target.as_ref().is_some_and(|(_, fmt, _)| {
-                    *fmt != self.frame_format(self.needs_hdr(hdr_peak, effects), changed)
-                })
+            self.skipped_covered_draw
+                .requires_full_frame(damage.is_some())
+                || (damage.is_some()
+                    && self.target.as_ref().is_some_and(|(_, fmt, _)| {
+                        *fmt != self.frame_format(self.needs_hdr(hdr_peak, effects), changed)
+                    }))
         }
 
         fn retire(&mut self, tex: Retained<ProtocolObject<dyn MTLTexture>>) {
@@ -2986,25 +3585,33 @@ pub(crate) mod device {
                     self.last_gpu_frame = slot.frame;
                 }
             }
+            let cb_err = if status == MTLCommandBufferStatus::Error {
+                Some(handle_cb_error("command buffer execution failed", &cb))
+            } else {
+                None
+            };
             drop(cb);
             self.done = self.done.max(slot.frame);
             self.drain_graveyard();
-            if status == MTLCommandBufferStatus::Error {
-                self.device_lost = true;
-                SHARED_METAL.invalidate(&self.shared);
-                return Err(FfiError::Backend("Metal command buffer execution error"));
+            if let Some((class, err)) = cb_err {
+                if class == MetalCbErrorClass::DeviceLost {
+                    self.device_lost = true;
+                    SHARED_METAL.invalidate(&self.shared);
+                }
+                return Err(err);
             }
             Ok(())
         }
 
         #[cfg(feature = "scene3d")]
         fn wait_scene3d(&mut self) -> Result<(), FfiError> {
-            if let Err(e) = self.scene3d.wait_pending() {
+            let mut lost = false;
+            let res = self.scene3d.wait_pending(&mut lost);
+            if lost {
                 self.device_lost = true;
                 SHARED_METAL.invalidate(&self.shared);
-                return Err(e);
             }
-            Ok(())
+            res
         }
 
         pub fn finish(&mut self) -> Result<(), FfiError> {
@@ -3035,10 +3642,16 @@ pub(crate) mod device {
             preserve_ring_bytes: usize,
         ) -> Result<(), FfiError> {
             let max_buffer_len = self.shared.device.maxBufferLength();
+            let max_atlas_slot = max_atlas_slot_bytes_for_device(max_buffer_len);
+            let clamped_atlas_slot = if max_atlas_slot >= ATLAS_STAGING_BYTES {
+                atlas_slot_len.min(max_atlas_slot)
+            } else {
+                atlas_slot_len
+            };
             let device = &self.shared.device;
             self.staging.ensure(
                 ring_len,
-                atlas_slot_len,
+                clamped_atlas_slot,
                 preserve_ring_bytes,
                 self.frames,
                 self.done,
@@ -3049,7 +3662,9 @@ pub(crate) mod device {
                             total_cap,
                             MTLResourceOptions::StorageModeShared,
                         )
-                        .ok_or(FfiError::Backend("Metal staging buffer allocation failed"))
+                        .ok_or(FfiError::Backend(
+                            "Metal staging buffer allocation failed (out of memory)",
+                        ))
                 },
             )
         }
@@ -3065,7 +3680,7 @@ pub(crate) mod device {
                 .device
                 .newBufferWithLength_options(cap, MTLResourceOptions::StorageModePrivate)
                 .ok_or(FfiError::Backend(
-                    "Metal persistent records buffer allocation failed",
+                    "Metal persistent records buffer allocation failed (out of memory)",
                 ))?;
             if let Some(old_buf) = self.records_buf.replace(buf.clone()) {
                 if self.records_used > 0 {
@@ -3237,11 +3852,12 @@ pub(crate) mod device {
                 cb.commit();
                 cb.waitUntilCompleted();
                 if cb.status() == MTLCommandBufferStatus::Error {
-                    self.device_lost = true;
-                    SHARED_METAL.invalidate(&self.shared);
-                    return Err(FfiError::Backend(
-                        "Metal compute command buffer execution error",
-                    ));
+                    let (class, err) = handle_cb_error("compute command buffer failed", &cb);
+                    if class == MetalCbErrorClass::DeviceLost {
+                        self.device_lost = true;
+                        SHARED_METAL.invalidate(&self.shared);
+                    }
+                    return Err(err);
                 }
                 let mut gpu_ns = None;
                 if cb.respondsToSelector(sel!(GPUStartTime))
@@ -3382,7 +3998,9 @@ pub(crate) mod device {
                 layer.setOpaque(!transparent);
                 layer.setMaximumDrawableCount(FRAMES_IN_FLIGHT);
                 layer.setDisplaySyncEnabled(true);
-                // Keep Apple's default drawable timeout so drawable starvation cannot block indefinitely.
+                // Keep Apple's default 1-second `allowsNextDrawableTimeout` safety net so visible
+                // drawable exhaustion cannot deadlock the DAW main thread indefinitely; occluded
+                // windows are already skipped before `nextDrawable()` via `window_is_covered`.
                 if layer.respondsToSelector(sel!(setPresentsWithTransaction:)) {
                     layer.setPresentsWithTransaction(false);
                 }
@@ -4041,7 +4659,10 @@ pub(crate) mod device {
                 .chain(record_copies.iter().map(|&(s, _, l)| s + l))
                 .max()
                 .unwrap_or(0);
-            let atlas_bytes = atlas_uploads_bytes(atlas);
+            let max_buffer_len = self.shared.device.maxBufferLength();
+            let max_atlas_chunk_bytes =
+                max_atlas_slot_bytes_for_device(max_buffer_len).max(ATLAS_STAGING_BYTES);
+            let atlas_bytes = atlas_uploads_bytes(atlas).min(max_atlas_chunk_bytes);
             // Preserve SSBO/record bytes already written via `ring_mut`/`ring_slot_mut` when a direct
             // caller did not pre-size atlas staging before invoking `execute`.
             let preserve_ring = max_ring.min(self.staging.ring_capacity());
@@ -4100,6 +4721,7 @@ pub(crate) mod device {
             } else {
                 self.glyph_atlas.clone()
             };
+            let saved_frame_spec = self.frame_spec;
             let frame_spec = consume_frame_spec(&mut self.frame_spec);
             let has_clip = (frame_spec & 2) != 0;
             let has_stroke_grad = (frame_spec & 4) != 0;
@@ -4161,26 +4783,27 @@ pub(crate) mod device {
                             f64::from(viewport[0]),
                             f64::from(viewport[1]),
                         ));
-                        sync_layer_scale(view, &surf.layer);
                         surf.extent = viewport;
                         surf.tracker.reset();
                         self.ages.reset(4, viewport);
                     }
-                    let mode = resolve_present_mode(extent_changed, view_in_live_resize(view));
-                    if mode == MetalPresentMode::Transaction {
-                        transaction = ResizeTransaction::begin(&surf.layer);
-                    }
-                    // `nextDrawable` can block for a second. Once it failed, a covered window is asked
-                    // only now and then, in case the reported state is wrong.
-                    let skip = surf.missed > 0
-                        && !surf.missed.is_multiple_of(MISSES_BEFORE_ASKING)
-                        && window_is_covered(view);
-                    let next = if skip {
-                        None
-                    } else {
+                    // Always sync `contentsScale` whenever it diverges from `[win backingScaleFactor]`.
+                    sync_layer_scale(view, &surf.layer);
+                    let covered = window_is_covered(view);
+                    let next = if should_request_drawable(covered) {
+                        let mode = resolve_present_mode(extent_changed, view_in_live_resize(view));
+                        if mode == MetalPresentMode::Transaction {
+                            transaction = ResizeTransaction::begin(&surf.layer);
+                        }
                         surf.layer.nextDrawable()
+                    } else {
+                        None
                     };
-                    surf.missed = if next.is_some() { 0 } else { surf.missed + 1 };
+                    surf.missed = if next.is_some() {
+                        0
+                    } else {
+                        surf.missed.saturating_add(1)
+                    };
                     if let Some(d) = next {
                         let tex = d.texture();
                         let tex_addr = Retained::as_ptr(&tex) as usize;
@@ -4194,8 +4817,29 @@ pub(crate) mod device {
                         present_ext = surf.extent;
                         drawable = Some(d);
                     } else {
-                        // Drawable unavailable (window occluded/minimized): mark all drawables stale so next present recovers.
+                        // Window occluded/minimized or drawable unavailable: mark swapchain stale
+                        // and drop any resize transaction before skipping or encoding offscreen.
                         self.ages.invalidate();
+                        transaction = None;
+                        let has_atlas = !atlas.is_empty();
+                        let has_record_copies = record_copies.iter().any(|&(_, _, l)| l > 0);
+                        let has_glyph_bake = glyph_bake.is_some();
+                        let has_pending_compute = self.compute.has_pending();
+                        if should_skip_covered_encode(
+                            has_atlas,
+                            has_record_copies,
+                            has_glyph_bake,
+                            has_pending_compute,
+                        ) {
+                            // Latch so the next non-skipped frame repaints the full target instead
+                            // of applying partial damage on top of skipped-frame stale pixels.
+                            self.skipped_covered_draw.mark_skipped();
+                            self.frame_spec = saved_frame_spec;
+                            self.frame_pipes = pipelines;
+                            self.frame_blend_pipes = blend_pipes;
+                            self.frame_effect_pipes = eff_pipes;
+                            return Ok(DispatchStats::default());
+                        }
                     }
                 } else {
                     self.ensure_post(viewport, bloom)?;
@@ -4258,7 +4902,7 @@ pub(crate) mod device {
             let pending_grows = core::mem::take(&mut self.pending_record_grows);
             let has_record_copies = record_copies.iter().any(|&(_, _, l)| l > 0);
             if !pending_grows.is_empty() || has_record_copies {
-                let Some(blit) = cb.blitCommandEncoder() else {
+                let Some(blit) = cb.blitCommandEncoder().map(ActiveBlitEnc::new) else {
                     self.pending_record_grows = pending_grows;
                     self.frame_pipes = pipelines;
                     self.frame_blend_pipes = blend_pipes;
@@ -4275,7 +4919,7 @@ pub(crate) mod device {
                 }
                 if has_record_copies {
                     let Some(records_buf) = self.records_buf.as_deref() else {
-                        blit.endEncoding();
+                        blit.end();
                         self.pending_record_grows = pending_grows;
                         self.frame_pipes = pipelines;
                         self.frame_blend_pipes = blend_pipes;
@@ -4297,7 +4941,7 @@ pub(crate) mod device {
                         }
                     }
                 }
-                blit.endEncoding();
+                blit.end();
             }
 
             let mut fx_pool = core::mem::take(&mut self.fx_pools[k]);
@@ -4314,6 +4958,7 @@ pub(crate) mod device {
             ];
             let (atlas_off, atlas_end) = self.staging.atlas_staging_slice(k);
             let ctx = MetalTypedContext {
+                device: &self.shared.device,
                 target: tgt_tex.clone(),
                 target_extent: viewport,
                 staging_buf,
@@ -4321,6 +4966,7 @@ pub(crate) mod device {
                 ssbo,
                 atlas_staging_offset: atlas_off,
                 atlas_staging_end: atlas_end,
+                max_atlas_chunk_bytes,
                 sampler: &self.sampler,
                 dummy_tex: &self.dummy_tex,
                 tex_slots,
@@ -4367,6 +5013,7 @@ pub(crate) mod device {
                 core::slice::from_raw_parts(self.staging.ptr(), self.staging.ring_capacity())
             };
             let stats = dispatch_stream(&mut exec, stream, ring, atlas, clear_color, SurfaceId(0));
+            let chunk_buffers = exec.take_chunk_buffers();
             drop(exec);
             self.fx_pools[k] = fx_pool;
             self.frame_pipes = pipelines;
@@ -4472,6 +5119,9 @@ pub(crate) mod device {
             for (old_buf, _, _) in pending_grows {
                 self.retired_buffers.push((self.frames, old_buf));
             }
+            for chunk_buf in chunk_buffers {
+                self.retired_buffers.push((self.frames, chunk_buf));
+            }
             self.slots[k] = MetalSlot {
                 cb: Some(cb),
                 frame: self.frames,
@@ -4482,6 +5132,8 @@ pub(crate) mod device {
             }
             self.records_used = self.records_used.max(max_records);
             self.fresh_target = false;
+            self.skipped_covered_draw
+                .on_committed_draw(damage.is_none());
             self.direct = ldr;
             Ok(stats)
         }
@@ -4683,7 +5335,7 @@ pub(crate) mod device {
                     enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
                 }
             }
-            enc.endEncoding();
+            enc.end();
             Ok(())
         }
 
@@ -4706,16 +5358,17 @@ pub(crate) mod device {
                     .device
                     .newBufferWithLength_options(total, MTLResourceOptions::StorageModeShared)
                     .ok_or(FfiError::Backend(
-                        "Metal readback staging buffer allocation failed",
+                        "Metal readback staging buffer allocation failed (out of memory)",
                     ))?;
                 let cb = self
                     .shared
                     .queue
                     .commandBuffer()
                     .ok_or(FfiError::Backend("Metal commandBuffer failed"))?;
-                let blit = cb
-                    .blitCommandEncoder()
-                    .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))?;
+                let blit = ActiveBlitEnc::new(
+                    cb.blitCommandEncoder()
+                        .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))?,
+                );
                 let orig = MetalOrigin { x: 0, y: 0, z: 0 };
                 let sz = MetalSize {
                     width: w as usize,
@@ -4728,12 +5381,16 @@ pub(crate) mod device {
                         tex, 0, 0, orig, sz, &buf, 0, row, total,
                     );
                 }
-                blit.endEncoding();
+                blit.end();
                 cb.commit();
                 cb.waitUntilCompleted();
                 if cb.status() == MTLCommandBufferStatus::Error {
-                    self.device_lost = true;
-                    return Err(FfiError::Backend("Metal texture readback blit failed"));
+                    let (class, err) = handle_cb_error("texture readback blit failed", &cb);
+                    if class == MetalCbErrorClass::DeviceLost {
+                        self.device_lost = true;
+                        SHARED_METAL.invalidate(&self.shared);
+                    }
+                    return Err(err);
                 }
                 let ptr = buf.contents().as_ptr().cast::<u8>();
                 // SAFETY: GPU completed the blit above; `ptr` holds `total` readable bytes.
@@ -5354,5 +6011,394 @@ mod tests {
             metal_tier_label(false, false, false),
             "Metal (Discrete GPU)"
         );
+    }
+
+    #[test]
+    fn classify_metal_cb_error_maps_apple_sdk_codes_and_ffi_error_classes() {
+        use morf_hal_core::resilience::GpuErrorClass;
+
+        // Transient / lifecycle errors must NEVER mark the device lost.
+        for code in [
+            MTL_CB_ERROR_NONE,
+            MTL_CB_ERROR_INTERNAL,
+            MTL_CB_ERROR_TIMEOUT,
+            MTL_CB_ERROR_PAGE_FAULT,
+            MTL_CB_ERROR_NOT_PERMITTED,
+            MTL_CB_ERROR_INVALID_RESOURCE,
+            MTL_CB_ERROR_MEMORYLESS,
+            MTL_CB_ERROR_STACK_OVERFLOW,
+            999,
+            -1,
+        ] {
+            let cls = classify_metal_cb_error(code);
+            assert_eq!(cls, MetalCbErrorClass::Transient, "code {code}");
+            assert_eq!(
+                cls.to_ffi_error().classify(),
+                GpuErrorClass::TransientBackend,
+                "code {code}"
+            );
+        }
+
+        // OutOfMemory (code 8) must route to GpuErrorClass::OutOfMemory -> shrink_caches_for_oom().
+        let oom = classify_metal_cb_error(MTL_CB_ERROR_OUT_OF_MEMORY);
+        assert_eq!(oom, MetalCbErrorClass::OutOfMemory);
+        assert_eq!(oom.to_ffi_error().classify(), GpuErrorClass::OutOfMemory);
+
+        // Only fatal device loss codes (AccessRevoked=4, DeviceRemoved=11) retire the device.
+        for code in [MTL_CB_ERROR_ACCESS_REVOKED, MTL_CB_ERROR_DEVICE_REMOVED] {
+            let cls = classify_metal_cb_error(code);
+            assert_eq!(cls, MetalCbErrorClass::DeviceLost, "code {code}");
+            assert_eq!(
+                cls.to_ffi_error().classify(),
+                GpuErrorClass::DeviceLost,
+                "code {code}"
+            );
+        }
+
+        // Verify nil allocation OOM strings route to GpuErrorClass::OutOfMemory.
+        for msg in [
+            "Metal texture allocation failed (out of memory)",
+            "Metal staging buffer allocation failed (out of memory)",
+            "Metal persistent records buffer allocation failed (out of memory)",
+            "Metal atlas chunk staging buffer allocation failed (out of memory)",
+            "Metal readback staging buffer allocation failed (out of memory)",
+        ] {
+            assert_eq!(
+                FfiError::Backend(msg).classify(),
+                GpuErrorClass::OutOfMemory,
+                "msg {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_preferred_metal_device_prefers_attached_builtin_integrated_gpu() {
+        assert_eq!(select_preferred_metal_device_index(&[]), None);
+
+        let dgpu = MetalDeviceCandidate {
+            low_power: false,
+            headless: false,
+            removable: false,
+        };
+        let igpu = MetalDeviceCandidate {
+            low_power: true,
+            headless: false,
+            removable: false,
+        };
+        let egpu = MetalDeviceCandidate {
+            low_power: false,
+            headless: false,
+            removable: true,
+        };
+        let headless_igpu = MetalDeviceCandidate {
+            low_power: true,
+            headless: true,
+            removable: false,
+        };
+
+        // Dual-GPU Intel MacBook Pro: dGPU listed first, iGPU listed second -> picks iGPU.
+        assert_eq!(select_preferred_metal_device_index(&[dgpu, igpu]), Some(1));
+        assert_eq!(select_preferred_metal_device_index(&[igpu, dgpu]), Some(0));
+
+        // Attached built-in dGPU beats removable eGPU and headless iGPU.
+        assert_eq!(
+            select_preferred_metal_device_index(&[headless_igpu, egpu, dgpu]),
+            Some(2)
+        );
+        // Removable attached eGPU beats headless GPU.
+        assert_eq!(
+            select_preferred_metal_device_index(&[headless_igpu, egpu]),
+            Some(1)
+        );
+        // Headless-only host still selects the headless GPU rather than failing.
+        assert_eq!(
+            select_preferred_metal_device_index(&[headless_igpu]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn atlas_staging_floor_is_2mib_and_chunks_oversized_uploads_with_stride() {
+        use morf_hal_core::atlas::{AtlasFormat, AtlasTextureId};
+
+        assert_eq!(ATLAS_STAGING_BYTES, 2 << 20);
+        assert_eq!(max_atlas_slot_bytes_for_device(256 << 20), 64 << 20);
+
+        // Simulate a padded 16x10 RGBA8 upload (row_bytes = 64, stride = 80) with a 192-byte chunk budget
+        // (3 rows per chunk -> bands of 3, 3, 3, 1 rows).
+        let desc = AtlasTextureDesc {
+            id: AtlasTextureId(7),
+            width: 32,
+            height: 32,
+            format: AtlasFormat::Rgba8Unorm,
+            storage: false,
+        };
+        let rect = AtlasUploadRect {
+            x: 4,
+            y: 10,
+            width: 16,
+            height: 10,
+        };
+        let row_bytes = 16 * 4;
+        let stride = 80usize;
+        let mut src = vec![0xEEu8; stride * 10];
+        for r in 0..10usize {
+            for c in 0..row_bytes {
+                src[r * stride + c] = ((r * 31 + c) & 0xFF) as u8;
+            }
+        }
+        let up = AtlasUploadDesc {
+            texture: AtlasTextureId(7),
+            rect,
+            format: AtlasFormat::Rgba8Unorm,
+            bytes: &src,
+            bytes_per_row: stride as u32,
+        };
+
+        let chunks: Vec<_> = AtlasRowChunks::try_new(rect, row_bytes, row_bytes * 3)
+            .expect("valid chunking")
+            .collect();
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| (c.row_offset, c.rect.y, c.rect.height, c.staged_bytes))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 10, 3, 3 * row_bytes),
+                (3, 13, 3, 3 * row_bytes),
+                (6, 16, 3, 3 * row_bytes),
+                (9, 19, 1, row_bytes),
+            ]
+        );
+
+        let mut reconstructed = Vec::new();
+        for chunk in chunks {
+            let mut buf = vec![0u8; chunk.staged_bytes];
+            // SAFETY: `buf` owns `chunk.staged_bytes` writable bytes.
+            let written = unsafe {
+                stage_atlas_chunk_rows(buf.as_mut_ptr(), row_bytes, &up, &desc, chunk)
+                    .expect("chunk stage")
+            };
+            assert_eq!(written, chunk.staged_bytes);
+            reconstructed.extend_from_slice(&buf);
+        }
+        assert_eq!(reconstructed.len(), 10 * row_bytes);
+        for r in 0..10usize {
+            assert_eq!(
+                &reconstructed[r * row_bytes..(r + 1) * row_bytes],
+                &src[r * stride..r * stride + row_bytes],
+                "row {r} mismatch"
+            );
+        }
+
+        // Single row exceeding max_chunk_bytes returns AtlasStagingFull.
+        assert_eq!(
+            AtlasRowChunks::try_new(rect, row_bytes, row_bytes - 1).unwrap_err(),
+            FfiError::AtlasStagingFull {
+                required: row_bytes,
+                capacity: row_bytes - 1,
+            }
+        );
+
+        // 256 MiB Intel Mac chunking of a 100 MiB upload (64 MiB budget -> 2 chunks).
+        let big_rect = AtlasUploadRect {
+            x: 0,
+            y: 0,
+            width: 4096,
+            height: 6400,
+        };
+        let big_chunks: Vec<_> = AtlasRowChunks::try_new(
+            big_rect,
+            4096 * 4,
+            max_atlas_slot_bytes_for_device(256 << 20),
+        )
+        .expect("100 MiB upload chunks cleanly on 256 MiB Mac")
+        .collect();
+        assert_eq!(big_chunks.len(), 2);
+        assert_eq!(big_chunks[0].rect.height, 4096);
+        assert_eq!(big_chunks[1].rect.height, 2304);
+        assert!(big_chunks.iter().all(|c| c.staged_bytes <= (64 << 20)));
+    }
+
+    #[test]
+    fn active_encoder_drop_guard_ends_exactly_once_on_normal_and_error_paths() {
+        struct MockEnc(Arc<AtomicUsize>);
+        impl CommandEncoderLifecycle for MockEnc {
+            fn end_encoding(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let ended = Arc::new(AtomicUsize::new(0));
+        {
+            let enc = ActiveEncoder::new(MockEnc(ended.clone()));
+            enc.end();
+        }
+        assert_eq!(
+            ended.load(Ordering::SeqCst),
+            1,
+            "explicit end() must not double-end on Drop"
+        );
+
+        fn fail_mid_pass(ended: Arc<AtomicUsize>) -> Result<(), FfiError> {
+            let _enc = ActiveEncoder::new(MockEnc(ended));
+            Err::<(), FfiError>(FfiError::Backend("mid-pass failure"))?;
+            Ok(())
+        }
+
+        let ended_err = Arc::new(AtomicUsize::new(0));
+        let res = fail_mid_pass(ended_err.clone());
+        assert!(res.is_err());
+        assert_eq!(
+            ended_err.load(Ordering::SeqCst),
+            1,
+            "early ? return must endEncoding exactly once via Drop"
+        );
+    }
+
+    #[test]
+    fn stable_metal_fingerprint_and_cache_key_avoid_registry_id_and_include_osversion() {
+        use morf_hal_core::resilience::DriverFingerprint;
+
+        let dev_id_a = stable_metal_device_id("Intel(R) UHD Graphics 630", "Mac2", true, false);
+        let dev_id_b = stable_metal_device_id("Intel(R) UHD Graphics 630", "Mac2", true, false);
+        assert_eq!(dev_id_a, dev_id_b);
+        assert_ne!(dev_id_a, 0);
+
+        let adapter_name = "Intel(R) UHD Graphics 630";
+        let ver_old = format_metal_driver_version("Metal Mac2 (Integrated)", Some("23F79"));
+        let ver_new = format_metal_driver_version("Metal Mac2 (Integrated)", Some("24D70"));
+        let ver_no_os = format_metal_driver_version("Metal Mac2 (Integrated)", None);
+        assert_eq!(ver_old, "Metal Mac2 (Integrated) [macOS 23F79]");
+        assert_eq!(ver_no_os, "Metal Mac2 (Integrated)");
+
+        // Runtime `GpuPresenter::driver_fingerprint()` appends `({adapter_name})` to
+        // `adapter_driver_version()`. Verify `format_metal_probe_driver_version` produces the
+        // exact same `DriverFingerprint` string as runtime so retired reprobe matches identically.
+        let runtime_style = |ver: &str, name: &str| {
+            if !ver.is_empty() && !name.is_empty() && ver != name {
+                format!("{ver} ({name})")
+            } else if !ver.is_empty() {
+                ver.to_owned()
+            } else {
+                name.to_owned()
+            }
+        };
+        assert_eq!(
+            format_metal_probe_driver_version(&ver_old, adapter_name),
+            runtime_style(&ver_old, adapter_name),
+            "probed Metal DriverFingerprint must match runtime GpuPresenter::driver_fingerprint()"
+        );
+        assert_eq!(
+            format_metal_probe_driver_version(&ver_no_os, adapter_name),
+            runtime_style(&ver_no_os, adapter_name),
+        );
+
+        let fp_old = DriverFingerprint {
+            backend: String::from("metal"),
+            vendor_id: 0x106B,
+            device_id: dev_id_a,
+            driver_version: format_metal_probe_driver_version(&ver_old, adapter_name),
+        };
+        let fp_new = DriverFingerprint {
+            backend: String::from("metal"),
+            vendor_id: 0x106B,
+            device_id: dev_id_a,
+            driver_version: format_metal_probe_driver_version(&ver_new, adapter_name),
+        };
+        assert!(fp_old.is_hardware_identified());
+        assert!(fp_old.driver_version.contains("23F79"));
+        assert!(fp_new.driver_version.contains("24D70"));
+        assert_eq!(
+            fp_old.driver_version,
+            "Metal Mac2 (Integrated) [macOS 23F79] (Intel(R) UHD Graphics 630)"
+        );
+        assert_ne!(
+            fp_old.key(),
+            fp_new.key(),
+            "macOS kern.osversion update must rotate DriverFingerprint key to clear .tripped sentinels"
+        );
+
+        let key_old = metal_pipeline_cache_key(
+            "Intel(R) UHD Graphics 630",
+            "Mac2",
+            true,
+            false,
+            Some("23F79"),
+        );
+        let key_same = metal_pipeline_cache_key(
+            "Intel(R) UHD Graphics 630",
+            "Mac2",
+            true,
+            false,
+            Some("23F79"),
+        );
+        let key_new = metal_pipeline_cache_key(
+            "Intel(R) UHD Graphics 630",
+            "Mac2",
+            true,
+            false,
+            Some("24D70"),
+        );
+        assert_eq!(key_old, key_same);
+        assert_ne!(key_old, key_new);
+    }
+
+    #[test]
+    fn compute_workgroup_limits_and_occlusion_and_scale_sync_helpers() {
+        assert_eq!(
+            compute_workgroup_limits(512, 512, 512),
+            ([512, 512, 512], 512)
+        );
+        assert_eq!(
+            compute_workgroup_limits(1024, 1024, 64),
+            ([1024, 1024, 64], 1024)
+        );
+        assert_eq!(compute_workgroup_limits(0, 0, 0), ([1, 1, 1], 1));
+
+        assert!(!should_request_drawable(true));
+        assert!(should_request_drawable(false));
+
+        // Occluded/nil-drawable frames may only skip encoding when all 4 persistent upload queues
+        // are empty; otherwise they must fall through with drawable=None so GPU uploads commit.
+        assert!(should_skip_covered_encode(false, false, false, false));
+        assert!(!should_skip_covered_encode(true, false, false, false));
+        assert!(!should_skip_covered_encode(false, true, false, false));
+        assert!(!should_skip_covered_encode(false, false, true, false));
+        assert!(!should_skip_covered_encode(false, false, false, true));
+        assert!(!should_skip_covered_encode(true, true, true, true));
+
+        // Covered-skip latch: arms on skipped covered frame, forces full redraw via both
+        // `keeps_target` (false) and `requires_full_frame` (true for partial damage), stays
+        // armed across repeated covered skips or partial commits, and clears once a full draw
+        // commits into the persistent target.
+        let mut latch = CoveredSkipLatch::new();
+        assert!(!latch.is_stale());
+        assert!(latch.keeps_target(true));
+        assert!(!latch.keeps_target(false));
+        assert!(!latch.requires_full_frame(true));
+        assert!(!latch.requires_full_frame(false));
+
+        latch.mark_skipped();
+        assert!(latch.is_stale());
+        assert!(!latch.keeps_target(true));
+        assert!(latch.requires_full_frame(true));
+        assert!(!latch.requires_full_frame(false));
+
+        // Partial draw cannot clear the latch; full committed draw clears it.
+        latch.on_committed_draw(false);
+        assert!(latch.is_stale());
+        assert!(!latch.keeps_target(true));
+
+        latch.on_committed_draw(true);
+        assert!(!latch.is_stale());
+        assert!(latch.keeps_target(true));
+        assert!(!latch.requires_full_frame(true));
+
+        assert!(should_sync_layer_scale(1.0, 2.0));
+        assert!(!should_sync_layer_scale(2.0, 2.0));
+        assert!(!should_sync_layer_scale(2.0, 0.0));
+        assert!(!should_sync_layer_scale(2.0, f64::NAN));
     }
 }
