@@ -919,21 +919,16 @@ fn signal_plot_comet_and_trace_keys_handle_warped_and_zoomed_views() {
 /// A stroke under a path clip is finished by one quad over its whole bounds, and every pixel of that quad walks the
 /// whole outline. On a software GPU that took DRAMA's editor a minute per window, so the wave must not need it.
 #[test]
-fn the_wave_draws_no_stroke_under_its_outline_clip() {
-    fn walk(draws: &[Draw], clipped: bool, clips: &mut usize, strokes: &mut usize) {
-        for draw in draws {
-            match draw {
-                Draw::ClipPath { ops, .. } => {
-                    *clips += 1;
-                    walk(ops, true, clips, strokes);
-                }
-                Draw::Clip { ops, .. } | Draw::ClipRounded { ops, .. } => {
-                    walk(ops, clipped, clips, strokes);
-                }
-                Draw::Stroke { .. } if clipped => *strokes += 1,
-                _ => {}
-            }
-        }
+fn the_wave_needs_no_clip_to_its_outline() {
+    fn clips(draws: &[Draw]) -> usize {
+        draws
+            .iter()
+            .map(|draw| match draw {
+                Draw::ClipPath { .. } => 1,
+                Draw::Clip { ops, .. } | Draw::ClipRounded { ops, .. } => clips(ops),
+                _ => 0,
+            })
+            .sum()
     }
     let samples: Arc<Vec<f32>> = Arc::new(
         (0..4096)
@@ -957,18 +952,18 @@ fn the_wave_draws_no_stroke_under_its_outline_clip() {
         )
         .h(200.0)
     });
-    let (mut clips, mut strokes) = (0, 0);
-    for command in &bench.ui.scene().commands {
-        match command {
-            PaintCmd::Draw(draw) => {
-                walk(std::slice::from_ref(draw), false, &mut clips, &mut strokes);
-            }
-            PaintCmd::Draws { draws, .. } => walk(draws, false, &mut clips, &mut strokes),
-            _ => {}
-        }
-    }
-    assert!(clips > 0, "the wave body is clipped to its outline");
-    assert_eq!(strokes, 0);
+    let count: usize = bench
+        .ui
+        .scene()
+        .commands
+        .iter()
+        .map(|command| match command {
+            PaintCmd::Draw(draw) => clips(std::slice::from_ref(draw)),
+            PaintCmd::Draws { draws, .. } => clips(draws),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(count, 0);
 }
 
 #[test]

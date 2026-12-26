@@ -11,8 +11,10 @@ mod response_plot;
 pub mod s2_icons;
 pub mod scope;
 pub mod signal_plot;
+pub mod signal_scope;
 mod spectrum;
 pub mod studio_fonts;
+pub mod trace;
 pub use bipolar_meter::BipolarMeter;
 pub use keyframe_filmstrip::{
     FilmstripAction, FilmstripOutput, KEYFRAME_FILMSTRIP_H, KeyframeThumb, SINGLE_KEYFRAME_HINT,

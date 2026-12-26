@@ -5,14 +5,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use morf::geometry::{Point, Rect as GeoRect};
-use morf::prelude::{A11y, Buttons, Color, Cursor, El, Font, Rect, stack};
-use morf::raw::{
-    CanvasKey, ColorStop, Draw, FillRule, Gradient, Paint, Path, StrokeStyle, canvas_keyed,
+use morf::prelude::{
+    A11y, Align, Buttons, Color, Cursor, El, Font, Len, Padding, Rect, block, stack,
 };
+use morf::raw::{CanvasKey, ColorStop, Draw, Gradient, Paint, Path, StrokeStyle, canvas_keyed};
 use morf::{DrawFont, DrawText, DrawTextAlign};
 use morf_kit::paint::{solid, stroke};
 
-use crate::scope::{Span, column, peak as loudest};
+use crate::scope::{Span, peak as loudest};
+use crate::signal_scope::{Glow, Line, Look, SignalScope};
+use crate::trace::{PAD, Sound, Trace, View};
 
 /// Theme and typography of a signal plot. The caller supplies the editor's colors and faces.
 #[derive(Clone, Debug)]
@@ -547,22 +549,26 @@ pub fn wave_stops_25([c0, c1, c2]: [Color; 3], alpha: f32) -> Vec<(f32, Color)> 
         .collect()
 }
 
-/// The body of a waveform gets denser from its centre to full scale in this many coarse steps, each
-/// of this many fine ones.
-const WAVE_STEPS: usize = 8;
-/// The sheen along its edges, `(reach, opacity)`: together about `0.18 * exp(-distance / 2)`.
-const WAVE_SHEEN: [(f32, f32); 5] = [
-    (0.5, 0.040),
-    (1.2, 0.045),
-    (2.2, 0.038),
-    (3.6, 0.028),
-    (6.0, 0.018),
-];
+/// Columns of a waveform: a plot does not know its width, and this is a sharp picture up to 1600 px.
+const WAVE_COLUMNS: usize = 1600;
+/// The part of the half height that the loudest value takes.
+const WAVE_REACH: f32 = 0.9;
+/// A body that is denser outwards, with a sheen along its edges.
+const WAVE_LOOK: Look = Look {
+    fill: 0.62,
+    envelope: 0.30,
+    core: 0.12,
+    fade: 0.7,
+    glow: Glow::Inner,
+    glow_radius: 5.0,
+    ..Look::CLEAN
+};
 
+/// The waveform of a plot, in the place that [`PlotFrame`] gives the curves over it.
 #[allow(clippy::too_many_arguments)]
 fn wave(
-    draws: &mut Vec<Draw>,
-    f: PlotFrame,
+    id: &str,
+    view: PlotView,
     t: &SignalPlotStyle,
     samples: &[f32],
     side: Option<&[f32]>,
@@ -570,312 +576,82 @@ fn wave(
     reference: Option<(&[f32], f32)>,
     wave_opacity: f32,
     wave_ramp: Option<&[Color]>,
-) {
-    if samples.is_empty() {
-        return;
-    }
+) -> Option<El> {
     let op = wave_opacity.clamp(0.0, 1.0);
-    if op <= 1e-4 {
-        return;
+    if samples.is_empty() || op <= 1e-4 {
+        return None;
     }
-    let ink = t.accent;
-    let peak = reference
-        .map_or(samples, |(samples, _)| samples)
-        .iter()
-        .fold(1.0_f32, |a, v| a.max(v.abs()));
-
-    // Half-logical-pixel columns (1 physical px at 2x DPI) with symmetric centered windows keep
-    // steep attack cycles silky-smooth while `column_stats` guarantees zero aliasing at any zoom.
-    let count = (f.width() * 2.0).ceil().max(1.0) as usize;
-    let dx = f.width() / count as f32;
-    let x = |i: usize| INSET + i as f32 * dx;
-    let rate = samples.len() as f32 / duration.max(1e-5);
-    let edge_hi = INSET + f.width();
-    let sample_at_x = |px: f32| f.value_at(Point::new(px.clamp(INSET, edge_hi), RULER))[0] * rate;
-
-    // Audio waveform stays vertically centered in the stage even when curve value bounds are zoomed/warped.
-    let y = |v: f32| RULER + (0.5 - 0.45 * (v / peak)) * f.height();
-    let center = y(0.0);
-
-    #[derive(Clone, Copy)]
-    struct Col {
-        px: f32,
-        min_v: f32,
-        max_v: f32,
-        rms_v: f32,
-        spp: f32,
-    }
-
-    let mut cols = Vec::with_capacity(count + 1);
-    let mut sig_top_pts = Vec::with_capacity(count + 1);
-    let mut sig_bot_pts = Vec::with_capacity(count + 1);
-    let mut halo_top = Vec::new();
-    let mut halo_bot = Vec::new();
-    for i in 0..=count {
-        let px = x(i);
-        let a = sample_at_x(px - 0.5 * dx);
-        let b = sample_at_x(px + 0.5 * dx);
-        let spp = (b - a).abs();
-        let [min_v, max_v, _, rms_v] = column(samples, a, b);
-        cols.push(Col {
-            px,
-            min_v,
-            max_v,
-            rms_v,
-            spp,
+    let loudest = reference.map_or(samples, |(samples, _)| samples).iter();
+    let peak = loudest.fold(1.0_f32, |a, v| a.max(v.abs()));
+    let columns = View::new(WAVE_COLUMNS as f64, WAVE_COLUMNS as f64, WAVE_COLUMNS);
+    let [from, to] = view.time;
+    // Where the edge of a column is, in the warped time of the plot.
+    let across = |column: usize| (column as f32 - PAD as f32) / WAVE_COLUMNS as f32;
+    let warped = |column: usize| from + across(column) * (to - from).max(1e-6);
+    let read = |samples: &[f32], seconds: f32| {
+        let rate = samples.len() as f32 / seconds.max(1e-5);
+        let mut trace = Trace::default();
+        trace.read_by(Sound::samples(samples, 0), &columns, |column| {
+            f64::from(view.unwarp(warped(column).clamp(0.0, 1.0)) * rate)
         });
-        // True continuous column envelope — never clamped to `center`, so unipolar noisy ribbons
-        // riding on positive/negative cycles keep their real thickness without a centerline cut.
-        sig_top_pts.push(Point::new(px, y(max_v)));
-        sig_bot_pts.push(Point::new(px, y(min_v)));
-        if let Some(side) = side {
-            let [lo, hi, ..] = column(side, a, b);
-            let spread = (-lo).max(hi);
-            halo_top.push(Point::new(px, y((max_v + spread).min(peak))));
-            halo_bot.push(Point::new(px, y((min_v - spread).max(-peak))));
-        }
-    }
-
-    let gx0 = f.point([0.0, 0.5]).x;
-    let gx1 = f.point([1.0, 0.5]).x.max(gx0 + 1.0);
-    let make_paint = |lift: f32, alpha: f32| {
-        let tint = |c: Color| {
-            let base = if lift > 0.0 { c.mix(t.ink1, lift) } else { c };
-            base.with_alpha(alpha)
-        };
-        if let Some(ramp) = wave_ramp
-            && ramp.len() >= 2
-        {
-            let denom = (ramp.len() - 1) as f32;
-            let stops: Vec<(f32, Color)> = ramp
-                .iter()
-                .enumerate()
-                .map(|(i, &c)| (i as f32 / denom, tint(c)))
-                .collect();
-            return linear_vec(
-                Point::new(INSET, center),
-                Point::new(edge_hi, center),
-                stops,
-            );
-        }
-        match t.wave_stops {
-            Some(stops) => linear_vec(
-                Point::new(gx0, center),
-                Point::new(gx1, center),
-                wave_stops_25(stops, 1.0)
-                    .into_iter()
-                    .map(|(pos, c)| (pos, tint(c)))
-                    .collect(),
-            ),
-            None => solid(tint(ink)),
-        }
+        trace
     };
-
-    // Subtle zero-crossing reference axis for polarity & symmetry.
-    draws.push(line(
-        Point::new(INSET, center),
-        Point::new(edge_hi, center),
-        t.ink1.with_alpha(0.09 * op),
-        0.75,
-    ));
-
-    // Stereo side halo behind the mono peak silhouette.
-    if side.is_some() && !halo_top.is_empty() {
-        let halo = polyline(halo_top.into_iter().chain(halo_bot.into_iter().rev()), true);
-        draws.push(Draw::fill(halo, make_paint(0.0, 0.22 * op)));
-    }
-
-    // Collect unbroken outer contour runs into ONE multi-subpath `Path`: continuous `sig_top`
-    // across all active columns (exact sub-pixel continuity across zero crossings), plus `sig_bot`
-    // ONLY where the ribbon opens wider than 1.25 px so thin resolved sine traces never get double
-    // borders while dense/noisy envelopes get crisp top + bottom borders with zero center cuts.
-    let mut rim_path = Path::new();
-    let mut has_rim = false;
-    let append_rim_runs =
-        |rim_path: &mut Path, has_rim: &mut bool, pts: &[Point], active: &dyn Fn(usize) -> bool| {
-            let n = pts.len();
-            let mut i = 0;
-            while i < n {
-                if !active(i) {
-                    i += 1;
-                    continue;
-                }
-                let start = i;
-                while i + 1 < n && active(i + 1) {
-                    i += 1;
-                }
-                let end = i;
-                let lo = start.saturating_sub(1);
-                let hi = (end + 1).min(n - 1);
-                if hi > lo {
-                    rim_path.move_to(pts[lo]);
-                    for &pt in &pts[lo + 1..=hi] {
-                        rim_path.line_to(pt);
-                    }
-                    *has_rim = true;
-                }
-                i += 1;
+    let body = read(samples, duration);
+    // The sides of a stereo sound reach as far out as they add to the middle.
+    let halo = side.map(|side| {
+        let mut halo = read(side, duration);
+        for i in 0..halo.lo.len() {
+            if halo.lo[i] <= halo.hi[i] && body.lo[i] <= body.hi[i] {
+                let spread = (-halo.lo[i]).max(halo.hi[i]);
+                halo.lo[i] = (body.lo[i] - spread).max(-peak);
+                halo.hi[i] = (body.hi[i] + spread).min(peak);
             }
-        };
-    append_rim_runs(&mut rim_path, &mut has_rim, &sig_top_pts, &|i| {
-        (sig_top_pts[i].y - center).abs() > 0.1 || (sig_bot_pts[i].y - center).abs() > 0.1
+        }
+        halo
     });
-    append_rim_runs(&mut rim_path, &mut has_rim, &sig_bot_pts, &|i| {
-        sig_bot_pts[i].y - sig_top_pts[i].y > 1.25
-    });
+    let reference = reference.map(|(samples, seconds)| read(samples, seconds));
 
-    let body_op = (op * 1.45).min(0.68);
-    let rim_op = (op * 1.95).min(0.92);
-
-    // The inner RMS core blooms only where many cycles share a column, and closes to the centre
-    // on single resolved cycles.
-    let eps = 1e-4 * peak;
-    let one_sided = |c: &Col| (c.max_v > eps) != (c.min_v < -eps);
-    let (mut core_top, mut core_bot) = (Vec::new(), Vec::new());
-    for (i, c) in cols.iter().enumerate() {
-        let crossing = c.max_v > eps
-            && c.min_v < -eps
-            && i > 0
-            && i < count
-            && one_sided(&cols[i - 1])
-            && one_sided(&cols[i + 1])
-            && (cols[i - 1].max_v > eps) != (cols[i + 1].max_v > eps);
-        let depth = ((-c.min_v).min(c.max_v) / peak).clamp(0.0, 1.0);
-        let mix = if crossing {
-            0.0
-        } else {
-            ((c.spp - 1.2) / 3.0).clamp(0.0, 1.0) * (depth * 6.0).min(1.0)
-        };
-        let core = c.rms_v * mix;
-        core_top.push(Point::new(c.px, y(core.min(c.max_v.max(0.0)))));
-        core_bot.push(Point::new(c.px, y((-core).max(c.min_v.min(0.0)))));
-    }
-    let between = |top: &[Point], bot: &[Point]| {
-        polyline(top.iter().copied().chain(bot.iter().rev().copied()), true)
+    let ramp: Option<Vec<(f32, Color)>> = match (wave_ramp, t.wave_stops) {
+        (Some(ramp), _) if ramp.len() >= 2 => {
+            let last = (ramp.len() - 1) as f32;
+            let stops = ramp.iter().enumerate();
+            Some(stops.map(|(i, &c)| (i as f32 / last, c)).collect())
+        }
+        (_, Some(stops)) => Some(wave_stops_25(stops, 1.0)),
+        _ => None,
     };
-    let half_h = (0.45 * f.height()).max(1.0);
-    // Opacity grows from the centre outwards, over a colour that runs along x. Coarse steps reach
-    // out to the edge, each over the ones before it; the fine steps between two of them stop where
-    // the next coarse one starts. So few layers lie on one pixel, and all are too faint for a seam.
-    let bands = |opacity: &dyn Fn(f32) -> f32| -> Vec<Draw> {
-        let mut out = Vec::new();
-        let mut ring = |from: f32, to: f32, below: f32, want: f32| {
-            let paint = make_paint(0.0, (want - below) / (1.0 - below));
-            let mut fill = |top: f32, bottom: f32| {
-                let rect = box_at(Point::new(INSET, top), Point::new(edge_hi, bottom));
-                out.push(Draw::fill(rect, paint.clone()));
-            };
-            if from == 0.0 {
-                fill(center - to, center + to);
-            } else {
-                fill(center - to, center - from);
-                fill(center + from, center + to);
-            }
-        };
-        let at = |step: usize| step as f32 / (WAVE_STEPS * WAVE_STEPS) as f32;
-        let want = |step: usize| opacity(at(step) + 0.5 * at(1));
-        let edge = f.height();
-        let mut coarse = 0.0;
-        for zone in 0..WAVE_STEPS {
-            let first = zone * WAVE_STEPS;
-            let next = if zone + 1 == WAVE_STEPS {
-                edge
-            } else {
-                at(first + WAVE_STEPS) * half_h
-            };
-            ring(at(first) * half_h, edge, coarse, want(first));
-            coarse = want(first);
-            for step in first + 1..first + WAVE_STEPS {
-                ring(at(step) * half_h, next, want(step - 1), want(step));
-            }
-        }
-        out
-    };
+    let on_screen = wave_ramp.is_some_and(|ramp| ramp.len() >= 2);
+    let place = |i| if on_screen { across(i) } else { warped(i) };
+    let places: Vec<f32> = (0..columns.len())
+        .map(|i| place(i).clamp(0.0, 1.0))
+        .collect();
+    let tint = ramp.is_some().then_some(&places[..]);
 
-    // Where the ribbon lies on one side of the centre, the lobe below it fades out towards it.
-    let lobe_far = |i: usize| -> f32 {
-        let (top, bot) = (sig_top_pts[i].y, sig_bot_pts[i].y);
-        if bot < center { bot } else { top.max(center) }
-    };
-    let lobe = (0..=count).map(|i| Point::new(x(i), lobe_far(i)));
-    let lobe = polyline(
-        lobe.chain([Point::new(edge_hi, center), Point::new(INSET, center)]),
-        true,
-    );
-    draws.push(Draw::clip_path(
-        lobe,
-        FillRule::NonZero,
-        bands(&|v| 0.55 * body_op * v.powf(0.85)),
-    ));
-
-    let mut body = bands(&|v| body_op * (0.50 + 0.50 * v.powf(0.88)));
-    body.push(Draw::fill(
-        between(&core_top, &core_bot),
-        make_paint(0.0, 0.12 * body_op),
-    ));
-    draws.push(Draw::clip_path(
-        between(&sig_top_pts, &sig_bot_pts),
-        FillRule::NonZero,
-        body,
-    ));
-    // A sheen inwards from both edges: the part of the body within `reach` of the edge. Drawn as its own shape, for a
-    // wide stroke under the outline's clip costs every pixel of the plot a walk along the whole outline.
-    for (reach, alpha) in WAVE_SHEEN {
-        let near = (reach / dx) as usize;
-        // How far a disc of radius `reach` on the edge gets into the body at column `i`.
-        let inner = |edge: &[Point], i: usize, into: f32| {
-            (i.saturating_sub(near)..=(i + near).min(count))
-                .map(|j| {
-                    let across = i.abs_diff(j) as f32 * dx;
-                    into * edge[j].y + (reach * reach - across * across).max(0.0).sqrt()
-                })
-                .fold(f32::NEG_INFINITY, f32::max)
-                * into
-        };
-        let (mut below_top, mut above_bot) =
-            (Vec::with_capacity(count + 1), Vec::with_capacity(count + 1));
-        for (i, (top, bot)) in sig_top_pts.iter().zip(&sig_bot_pts).enumerate() {
-            below_top.push(Point::new(top.x, inner(&sig_top_pts, i, 1.0).min(bot.y)));
-            above_bot.push(Point::new(bot.x, inner(&sig_bot_pts, i, -1.0).max(top.y)));
-        }
-        draws.push(Draw::fill(
-            between(&sig_top_pts, &below_top),
-            make_paint(0.58, alpha),
-        ));
-        draws.push(Draw::fill(
-            between(&above_bot, &sig_bot_pts),
-            make_paint(0.58, alpha),
-        ));
+    let ink = |alpha: f32| t.accent.with_alpha(alpha);
+    let mut scope = SignalScope::new(id, columns, WAVE_LOOK).gain(peak.recip());
+    scope.reach = WAVE_REACH;
+    if let Some(halo) = &halo {
+        let line = Line::new(halo, ink(0.4 * op)).width(0.0);
+        scope.lines.push(Line { tint, ..line });
     }
-
-    // Layer 3: Crisp color-harmonized outer border — unbroken through every zero crossing,
-    // anchoring the subtle inward sheen with zero double min-max borders.
-    if has_rim {
-        draws.push(Draw::stroke(
-            rim_path,
-            make_paint(0.42, (0.82 * rim_op).min(0.84)),
-            stroke(1.0, true),
-        ));
+    let line = Line::new(&body, ink((2.4 * op).min(0.92)));
+    scope.lines.push(Line { tint, ..line });
+    if let Some(reference) = &reference {
+        let line = Line::new(reference, t.ink1.with_alpha(0.32));
+        scope.lines.push(line.width(1.0).fill(0.0));
     }
-
-    if let Some((reference, ref_duration)) = reference {
-        let ref_rate = reference.len() as f32 / ref_duration.max(1e-5);
-        let reference_at = |i: usize| f.value_at(Point::new(x(i), RULER))[0] * ref_rate;
-        let mut ref_high = Vec::with_capacity(count + 1);
-        let mut ref_low = Vec::with_capacity(count + 1);
-        for i in 0..=count {
-            let [min, max, ..] = column(reference, reference_at(i), reference_at(i + 1));
-            ref_high.push(Point::new(x(i), y(max)));
-            ref_low.push(Point::new(x(i), y(min)));
-        }
-        for contour in [ref_high, ref_low] {
-            draws.push(Draw::stroke(
-                polyline(contour, false),
-                solid(t.ink1.with_alpha(0.32)),
-                stroke(1.0, true),
-            ));
-        }
+    if let Some(ramp) = ramp {
+        scope = scope.tint(ramp);
     }
+    let nought = t.ink1.with_alpha(0.09 * op);
+    let axis = block(Len::Fill, 0.75)
+        .fill(nought)
+        .anchor_xy(Align::Start, Align::Center);
+    Some(
+        stack([axis, scope.el()])
+            .full()
+            .pad(Padding([RULER, INSET, INSET_Y, INSET])),
+    )
 }
 
 fn axes(
@@ -1693,57 +1469,21 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             duration,
             reference,
         }) => {
-            // The closure retains both sample buffers while the cache holds this key.
-            let key = CanvasKey::new(0x534947504c4f5432)
-                .u64(Arc::as_ptr(&samples) as usize as u64)
-                .u64(side.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize as u64))
-                .u64(
-                    reference
-                        .as_ref()
-                        .map_or(0, |(s, _)| Arc::as_ptr(s) as usize as u64),
-                )
-                .opt_f32(reference.as_ref().map(|(_, seconds)| *seconds))
-                .color(ink)
-                .color(style.ink1)
-                .color(style.plot)
-                .f32(duration)
-                .f32(view.bend)
-                .f32(view.value_bend)
-                .f32(wave_opacity);
-            let key = match &wave_ramp {
-                Some(ramp) => ramp
-                    .iter()
-                    .fold(key.u64(2).u64(ramp.len() as u64), |acc, &c| acc.color(c)),
-                None => match style.wave_stops {
-                    Some([c0, c1, c2]) => key.u64(1).color(c0).color(c1).color(c2),
-                    None => key.u64(0),
-                },
-            };
-            let key = view
-                .time
-                .into_iter()
-                .chain(view.value)
-                .fold(key, CanvasKey::f32)
-                .finish();
-            let waveform = canvas_keyed(key, move |size| {
-                let mut draws = Vec::new();
-                let f = PlotFrame::new(size, view);
-                wave(
-                    &mut draws,
-                    f,
-                    &style,
-                    samples.as_slice(),
-                    side.as_deref().map(Vec::as_slice),
-                    duration,
-                    reference
-                        .as_ref()
-                        .map(|(samples, duration)| (samples.as_slice(), *duration)),
-                    wave_opacity,
-                    wave_ramp.as_deref(),
-                );
-                draws
-            })
-            .id(format!("{id}::waveform"))
+            let layer = format!("{id}::waveform");
+            let reference = reference.as_ref();
+            let waveform = wave(
+                &layer,
+                view,
+                &style,
+                &samples,
+                side.as_ref().map(|side| &side[..]),
+                duration,
+                reference.map(|(samples, seconds)| (&samples[..], *seconds)),
+                wave_opacity,
+                wave_ramp.as_deref(),
+            )
+            .unwrap_or_else(|| block(Len::Fill, Len::Fill))
+            .id(layer)
             .full()
             .pass_through();
             let mut out = Vec::with_capacity(4);
