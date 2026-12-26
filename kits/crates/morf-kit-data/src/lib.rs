@@ -206,65 +206,77 @@ impl IntoEl for Meter<'_> {
             last.1 = last.1.mix(well, 0.72);
         }
         let cover = b.depth(b.shown);
-        let edge = ramp
-            .windows(2)
-            .find(|w| cover <= w[1].0)
-            .map_or(ramp.last().map_or(well, |s| s.1), |w| {
-                w[0].1.mix(w[1].1, (cover - w[0].0) / (w[1].0 - w[0].0))
-            });
-        let stops: Vec<ColorStop> = if horizontal {
-            let lit = (1.0 - cover).clamp(0.0, 1.0);
+        let lit = (1.0 - cover).clamp(0.0, 1.0);
+        let static_stops: Vec<ColorStop> = if horizontal {
             ramp.iter()
                 .rev()
-                .map(|&(o, c)| ((1.0 - o).clamp(0.0, 1.0), c))
-                .filter(|&(x, _)| x < lit)
-                .chain([(lit, edge), (lit, well), (1.0, well)])
-                .map(|(offset, c)| ColorStop {
-                    offset,
+                .map(|&(o, c)| ColorStop {
+                    offset: (1.0 - o).clamp(0.0, 1.0),
                     rgba: c.to_linear_rgba().to_array(),
                 })
                 .collect()
         } else {
-            [(0.0, well), (cover, well), (cover, edge)]
-                .into_iter()
-                .chain(ramp.iter().copied().filter(|s| s.0 > cover))
-                .map(|(offset, c)| ColorStop {
-                    offset,
+            ramp.iter()
+                .map(|&(offset, c)| ColorStop {
+                    offset: offset.clamp(0.0, 1.0),
                     rgba: c.to_linear_rgba().to_array(),
                 })
                 .collect()
         };
         let corner = t.chrome.field.radius.min(t.space.xxs);
-        let key = stops
+        let well_rgba = well.to_linear_rgba().to_array();
+        let key = static_stops
             .iter()
             .fold(
-                CanvasKey::new(0x6d65_7465)
-                    .bool(horizontal)
-                    .f32(corner)
-                    .u64(stops.len() as u64),
+                rgba_key(
+                    CanvasKey::new(0x6d65_7465)
+                        .bool(horizontal)
+                        .f32(corner)
+                        .f32(lit)
+                        .u64(static_stops.len() as u64),
+                    well_rgba,
+                ),
                 |k, s| rgba_key(k.f32(s.offset), s.rgba),
             )
             .finish();
         let bar = canvas_keyed(key, move |r| {
-            let mut path = Path::new();
-            path.rounded_rect(
-                Rect {
-                    x: r.x,
-                    y: r.y,
-                    w: r.w,
-                    h: r.h,
-                },
-                corner,
-            );
-            let (p0, p1) = if horizontal {
-                (Point::new(r.x, r.y), Point::new(r.x + r.w, r.y))
-            } else {
-                (Point::new(r.x, r.y), Point::new(r.x, r.y + r.h))
-            };
-            vec![Draw::fill(
-                path,
-                Paint::Gradient(Gradient::linear(p0, p1, stops.clone())),
-            )]
+            let rect = Rect::new(r.x, r.y, r.w, r.h);
+            let mut bg = Path::new();
+            bg.rounded_rect(rect, corner);
+            let mut ops = Vec::with_capacity(2);
+            ops.push(Draw::fill(bg, solid(well)));
+            if lit > 0.0 {
+                let (lit_rect, p0, p1) = if horizontal {
+                    (
+                        Rect::new(r.x, r.y, lit * r.w, r.h),
+                        Point::new(r.x, r.y),
+                        Point::new(r.x + r.w, r.y),
+                    )
+                } else {
+                    (
+                        Rect::new(r.x, r.y + (1.0 - lit) * r.h, r.w, lit * r.h),
+                        Point::new(r.x, r.y),
+                        Point::new(r.x, r.y + r.h),
+                    )
+                };
+                let mut fill_path = Path::new();
+                fill_path.rect(lit_rect);
+                let lit_draw = Draw::fill(
+                    fill_path,
+                    Paint::Gradient(Gradient::linear(p0, p1, static_stops.clone())),
+                );
+                if corner > 0.0 {
+                    ops.push(Draw::ClipRounded {
+                        rect,
+                        radii: [corner; 4],
+                        squircle_n: 2.0,
+                        ops: vec![lit_draw],
+                    });
+                } else {
+                    ops.push(lit_draw);
+                }
+            }
+            ops
         })
         .w(Len::Pct(100.0))
         .h(Len::Pct(100.0));
@@ -1200,5 +1212,93 @@ impl IntoEl for Heatmap<'_> {
             .filter(self.filter)
             .w(Len::Pct(100.0))
             .h(Len::Pct(100.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::PaintCmd;
+
+    fn collect_gradient_stops(draws: &[Draw], out: &mut Vec<Vec<ColorStop>>) {
+        for draw in draws {
+            match draw {
+                Draw::Fill {
+                    paint: Paint::Gradient(Gradient::Linear { stops, .. }),
+                    ..
+                } => out.push(stops.as_slice().to_vec()),
+                Draw::Clip { ops, .. }
+                | Draw::ClipRounded { ops, .. }
+                | Draw::ClipPath { ops, .. } => collect_gradient_stops(ops, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn meter_gradients(t: &Tokens, cover: f32, horizontal: bool) -> (Vec<Vec<ColorStop>>, usize) {
+        let mut bal = Ballistics::new(-60.0);
+        bal.shown = cover * bal.floor;
+        let mut bench = morf_kit::testing::Bench::new((120.0, 120.0));
+        bench.frame(Default::default(), &mut |_| {
+            meter(t, bal).horizontal(horizontal).el().size(20.0, 100.0)
+        });
+        let mut gradients = Vec::new();
+        let mut solid_fills = 0usize;
+        for cmd in &bench.ui.scene().commands {
+            let slice: &[Draw] = match cmd {
+                PaintCmd::Draw(d) => std::slice::from_ref(d),
+                PaintCmd::Draws { draws, .. } => draws,
+                _ => &[],
+            };
+            collect_gradient_stops(slice, &mut gradients);
+            for d in slice {
+                if matches!(
+                    d,
+                    Draw::Fill {
+                        paint: Paint::Solid(_),
+                        ..
+                    }
+                ) {
+                    solid_fills += 1;
+                }
+            }
+        }
+        (gradients, solid_fills)
+    }
+
+    #[test]
+    fn meter_emits_static_gradient_stops_across_levels_and_omits_gradient_when_silent() {
+        let t = Tokens::default();
+        for horizontal in [false, true] {
+            let mut baseline: Option<Vec<ColorStop>> = None;
+            for cover in [0.0, 0.25, 0.5, 0.75] {
+                let (grads, solids) = meter_gradients(&t, cover, horizontal);
+                assert_eq!(
+                    solids, 1,
+                    "horizontal={horizontal} cover={cover}: expected solid well"
+                );
+                assert_eq!(
+                    grads.len(),
+                    1,
+                    "horizontal={horizontal} cover={cover}: expected exactly 1 gradient"
+                );
+                match &baseline {
+                    None => baseline = Some(grads[0].clone()),
+                    Some(expected) => assert_eq!(
+                        &grads[0], expected,
+                        "horizontal={horizontal} cover={cover}: stops must stay static"
+                    ),
+                }
+            }
+            let (silent_grads, silent_solids) = meter_gradients(&t, 1.0, horizontal);
+            assert_eq!(
+                silent_solids, 1,
+                "horizontal={horizontal}: silent meter still paints solid well"
+            );
+            assert!(
+                silent_grads.is_empty(),
+                "horizontal={horizontal}: silent meter must emit zero gradient draws"
+            );
+        }
     }
 }

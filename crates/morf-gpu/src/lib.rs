@@ -731,13 +731,16 @@ impl ColorStop {
     }
 }
 
-/// Multi-stop OKLab 256-wide color ramp baker into `[f32; 4]` linear rows with deduplication & dirty-row tracking.
+/// Multi-stop OKLab 256-wide color ramp baker into `[f32; 4]` linear rows with deduplication,
+/// frame-pinned LRU eviction, and dirty-row tracking.
 #[derive(Debug, Default, Clone)]
 pub struct ColorRampAtlas {
     pixels: Vec<[f32; 4]>,
     row_keys: Vec<Vec<(u32, [u32; 4])>>,
+    row_used: Vec<u64>,
     dirty_rows: Vec<u32>,
     next_evict: u32,
+    frame: u64,
     scratch_key: Vec<(u32, [u32; 4])>,
     scratch_geo: Vec<morf_geometry::vector::ColorStop>,
 }
@@ -746,6 +749,17 @@ impl ColorRampAtlas {
     pub const MAX_ROWS: u32 = 256;
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Advances the frame counter used to pin rows baked or reused during the current frame.
+    ///
+    /// Once called, [`Self::try_bake_ramp`] never evicts a row already used in the active frame,
+    /// returning `None` if all [`Self::MAX_ROWS`] rows are pinned in the same frame.
+    #[inline]
+    pub fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        if self.frame == 0 {
+            self.frame = 1;
+        }
     }
     #[inline]
     pub fn row_count(&self) -> u32 {
@@ -788,7 +802,7 @@ impl ColorRampAtlas {
         self.dirty_rows.clear();
     }
 
-    pub fn bake_ramp(&mut self, stops: &[ColorStop]) -> u32 {
+    fn prepare_stops(&mut self, stops: &[ColorStop]) {
         let fin = |v: f32, hi: f32| if v.is_finite() { v.clamp(0.0, hi) } else { 0.0 };
         self.scratch_geo.clear();
         self.scratch_geo
@@ -815,26 +829,9 @@ impl ColorRampAtlas {
                 .iter()
                 .map(|s| (s.offset.to_bits(), s.rgba.map(f32::to_bits))),
         );
-        if let Some(existing) = self
-            .row_keys
-            .iter()
-            .position(|k| k.as_slice() == self.scratch_key.as_slice())
-        {
-            return existing as u32;
-        }
-        let row_id = if self.row_count() < Self::MAX_ROWS {
-            let id = self.row_count();
-            self.pixels.resize(self.pixels.len() + RAMP_WIDTH, [0.0; 4]);
-            self.row_keys.push(self.scratch_key.clone());
-            id
-        } else {
-            let id = self.next_evict;
-            self.next_evict = (id + 1) % Self::MAX_ROWS;
-            let slot = &mut self.row_keys[id as usize];
-            slot.clear();
-            slot.extend_from_slice(&self.scratch_key);
-            id
-        };
+    }
+
+    fn bake_row_pixels(&mut self, row_id: u32) {
         let base = (row_id as usize) * RAMP_WIDTH;
         for i in 0..RAMP_WIDTH {
             self.pixels[base + i] = morf_geometry::vector::Gradient::sample_stops(
@@ -845,7 +842,84 @@ impl ColorRampAtlas {
         if !self.dirty_rows.contains(&row_id) {
             self.dirty_rows.push(row_id);
         }
-        row_id
+    }
+
+    /// Bakes `stops` into an atlas row, deduplicating identical ramps and pinning rows used in the
+    /// active frame (started by [`Self::begin_frame`]).
+    ///
+    /// When the atlas is full (`row_count() == MAX_ROWS`) and [`Self::begin_frame`] has been called,
+    /// eviction selects the least-recently-used row from a prior frame and never evicts a row used in
+    /// the current frame. Returns `None` without modifying any row or dirty list if all `MAX_ROWS`
+    /// slots are already pinned in the current frame.
+    pub fn try_bake_ramp(&mut self, stops: &[ColorStop]) -> Option<u32> {
+        self.prepare_stops(stops);
+        if let Some(existing) = self
+            .row_keys
+            .iter()
+            .position(|k| k.as_slice() == self.scratch_key.as_slice())
+        {
+            self.row_used[existing] = self.frame;
+            return Some(existing as u32);
+        }
+        let row_id = if self.row_count() < Self::MAX_ROWS {
+            let id = self.row_count();
+            self.pixels.resize(self.pixels.len() + RAMP_WIDTH, [0.0; 4]);
+            self.row_keys.push(self.scratch_key.clone());
+            self.row_used.push(self.frame);
+            id
+        } else if self.frame > 0 {
+            let max_rows = Self::MAX_ROWS as usize;
+            let start = (self.next_evict as usize) % max_rows;
+            let mut victim: Option<(usize, u64)> = None;
+            for offset in 0..max_rows {
+                let idx = (start + offset) % max_rows;
+                let used = self.row_used[idx];
+                if used == self.frame {
+                    continue;
+                }
+                let age = self.frame.wrapping_sub(used);
+                if victim.is_none_or(|(_, best_age)| age > best_age) {
+                    victim = Some((idx, age));
+                }
+            }
+            let (idx, _) = victim?;
+            let id = idx as u32;
+            self.next_evict = (id + 1) % Self::MAX_ROWS;
+            let slot = &mut self.row_keys[idx];
+            slot.clear();
+            slot.extend_from_slice(&self.scratch_key);
+            self.row_used[idx] = self.frame;
+            id
+        } else {
+            let id = self.next_evict;
+            self.next_evict = (id + 1) % Self::MAX_ROWS;
+            let slot = &mut self.row_keys[id as usize];
+            slot.clear();
+            slot.extend_from_slice(&self.scratch_key);
+            self.row_used[id as usize] = self.frame;
+            id
+        };
+        self.bake_row_pixels(row_id);
+        Some(row_id)
+    }
+
+    /// Bakes `stops` into an atlas row, deduplicating identical ramps.
+    ///
+    /// Prefer [`Self::try_bake_ramp`] after [`Self::begin_frame`] for frame-pinned overflow
+    /// handling. If all [`Self::MAX_ROWS`] slots are pinned in the active frame, this legacy
+    /// wrapper falls back to round-robin eviction.
+    pub fn bake_ramp(&mut self, stops: &[ColorStop]) -> u32 {
+        if let Some(row_id) = self.try_bake_ramp(stops) {
+            return row_id;
+        }
+        let id = self.next_evict;
+        self.next_evict = (id + 1) % Self::MAX_ROWS;
+        let slot = &mut self.row_keys[id as usize];
+        slot.clear();
+        slot.extend_from_slice(&self.scratch_key);
+        self.row_used[id as usize] = self.frame;
+        self.bake_row_pixels(id);
+        id
     }
 }
 
@@ -937,5 +1011,92 @@ mod tests {
             assert!(row_id < ColorRampAtlas::MAX_ROWS);
         }
         assert_eq!(atlas.row_count(), ColorRampAtlas::MAX_ROWS);
+    }
+
+    #[test]
+    fn color_ramp_atlas_frame_pinned_row_survives_animated_churn() {
+        let mut atlas = ColorRampAtlas::new();
+        let ramp_a = [
+            ColorStop::new(0.0, LinearRgba::new(0.02, 0.08, 0.92, 1.0)),
+            ColorStop::new(1.0, LinearRgba::new(0.92, 0.88, 0.04, 1.0)),
+        ];
+        atlas.begin_frame();
+        let row_a = atlas
+            .try_bake_ramp(&ramp_a)
+            .expect("initial ramp A must fit");
+        let expected_a = atlas
+            .row_pixels(row_a)
+            .expect("ramp A pixels must exist")
+            .to_vec();
+
+        for frame in 0..(ColorRampAtlas::MAX_ROWS + 64) {
+            atlas.begin_frame();
+            // Static ramp A is used earlier in the frame, before the animated ramp.
+            let got_a = atlas
+                .try_bake_ramp(&ramp_a)
+                .expect("frame-pinned ramp A must hit");
+            assert_eq!(got_a, row_a, "frame {frame}: ramp A changed row id");
+            let v = ((frame + 1) as f32) / 1024.0;
+            let anim_row = atlas
+                .try_bake_ramp(&[
+                    ColorStop::new(0.0, LinearRgba::new(v, 0.5, 0.25, 1.0)),
+                    ColorStop::new(1.0, LinearRgba::new(0.25, v, 0.75, 1.0)),
+                ])
+                .expect("animated ramp must evict an older unused row");
+            assert_ne!(
+                anim_row, row_a,
+                "frame {frame}: animated ramp evicted active row A mid-frame"
+            );
+            assert_eq!(
+                atlas.row_pixels(row_a),
+                Some(expected_a.as_slice()),
+                "frame {frame}: ramp A pixels were corrupted mid-frame"
+            );
+        }
+    }
+
+    #[test]
+    fn color_ramp_atlas_single_frame_overflow_returns_none_without_corrupting_rows() {
+        let mut atlas = ColorRampAtlas::new();
+        atlas.begin_frame();
+        let mut snapshots = Vec::with_capacity(ColorRampAtlas::MAX_ROWS as usize);
+        for i in 0..ColorRampAtlas::MAX_ROWS {
+            let v = (i as f32) / (ColorRampAtlas::MAX_ROWS as f32);
+            let row = atlas
+                .try_bake_ramp(&[
+                    ColorStop::new(0.0, LinearRgba::new(v, 0.1, 0.2, 1.0)),
+                    ColorStop::new(1.0, LinearRgba::new(0.2, v, 0.9, 1.0)),
+                ])
+                .expect("first 256 ramps must fit");
+            assert_eq!(row, i);
+            snapshots.push(atlas.row_pixels(row).expect("row pixels").to_vec());
+        }
+        let dirty_before = atlas.dirty_rows().to_vec();
+
+        // 257th distinct ramp in the same frame must fail cleanly without touching any row.
+        let overflow = atlas.try_bake_ramp(&[
+            ColorStop::new(0.0, LinearRgba::new(0.99, 0.99, 0.01, 1.0)),
+            ColorStop::new(1.0, LinearRgba::new(0.01, 0.99, 0.99, 1.0)),
+        ]);
+        assert_eq!(overflow, None);
+        assert_eq!(atlas.dirty_rows(), dirty_before.as_slice());
+        for (i, expected) in snapshots.iter().enumerate() {
+            assert_eq!(
+                atlas.row_pixels(i as u32),
+                Some(expected.as_slice()),
+                "row {i} must remain unmodified after single-frame overflow"
+            );
+        }
+
+        // Next frame unpins prior-frame rows so a new ramp can evict an older row cleanly.
+        atlas.begin_frame();
+        let next_row = atlas.try_bake_ramp(&[
+            ColorStop::new(0.0, LinearRgba::new(0.99, 0.99, 0.01, 1.0)),
+            ColorStop::new(1.0, LinearRgba::new(0.01, 0.99, 0.99, 1.0)),
+        ]);
+        assert!(
+            next_row.is_some(),
+            "new frame must allow evicting prior-frame rows"
+        );
     }
 }

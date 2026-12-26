@@ -49,16 +49,19 @@ pub enum Fallback {
     ShaderData,
     /// The frame names more than 256 distinct custom fill shaders (the primitive slot is a byte).
     Shaders,
+    /// The frame uses more than [`ColorRampAtlas::MAX_ROWS`] distinct color ramps in one frame.
+    ColorRamps,
 }
 
 impl Fallback {
     /// Every reason, in [`Self::index`] order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::GlyphCurves,
         Self::Images,
         Self::BlendMode,
         Self::ShaderData,
         Self::Shaders,
+        Self::ColorRamps,
     ];
     #[must_use]
     pub const fn index(self) -> usize {
@@ -674,6 +677,7 @@ impl GpuSceneEncoder {
         ) = (None, false, false, false, false, false, 0);
         self.images.begin_encode();
         self.data.begin_encode();
+        self.ramps.begin_frame();
         self.frame += 1;
         let frame = self.frame;
         self.record_arena.reclaim(frame);
@@ -2436,7 +2440,15 @@ impl GpuSceneEncoder {
                 LinearRgba::new(st.rgba[0], st.rgba[1], st.rgba[2], st.rgba[3]),
             )
         }));
-        self.ramps.bake_ramp(&self.stop_buf)
+        match self.ramps.try_bake_ramp(&self.stop_buf) {
+            Some(row) => row,
+            None => {
+                if self.fallback.is_none() {
+                    self.fallback = Some(Fallback::ColorRamps);
+                }
+                0
+            }
+        }
     }
 
     #[inline]
@@ -3648,5 +3660,126 @@ mod tests {
             enc_k.styles(),
             "unkeyed and keyed styles must match bit-for-bit"
         );
+    }
+
+    fn linear_gradient_quad(x: f32, c0: [f32; 3], c1: [f32; 3]) -> PaintCmd {
+        PaintCmd::Quad {
+            rect: Rect::new(x, 0.0, 4.0, 20.0),
+            radius: [0.0; 4],
+            squircle_n: 2.0,
+            fill: Some(Paint::Gradient(Gradient::linear(
+                Point::new(x, 0.0),
+                Point::new(x + 4.0, 0.0),
+                vec![
+                    morf::geometry::vector::ColorStop {
+                        offset: 0.0,
+                        rgba: [c0[0], c0[1], c0[2], 1.0],
+                    },
+                    morf::geometry::vector::ColorStop {
+                        offset: 1.0,
+                        rgba: [c1[0], c1[1], c1[2], 1.0],
+                    },
+                ],
+            ))),
+            stroke: None,
+        }
+    }
+
+    #[test]
+    fn color_ramp_overflow_triggers_fallback_without_corrupting_existing_rows() {
+        let mut commands: Vec<PaintCmd> = (0..ColorRampAtlas::MAX_ROWS)
+            .map(|i| {
+                let v = (i as f32) / (ColorRampAtlas::MAX_ROWS as f32);
+                linear_gradient_quad(i as f32, [v, 0.1, 0.2], [0.2, v, 0.8])
+            })
+            .collect();
+
+        let scene_256 = ResolvedScene {
+            keyed: Vec::new(),
+            groups: Vec::new(),
+            node_count: commands.len(),
+            commands: commands.clone(),
+        };
+        let mut enc = GpuSceneEncoder::new();
+        enc.encode(&scene_256, 1.0, [512, 64], None);
+        assert!(enc.is_complete());
+        assert_eq!(enc.fallback(), None);
+        assert_eq!(enc.ramp_atlas().row_count(), ColorRampAtlas::MAX_ROWS);
+
+        let snapshots: Vec<Vec<[f32; 4]>> = (0..ColorRampAtlas::MAX_ROWS)
+            .map(|row| enc.ramp_atlas().row_pixels(row).expect("row").to_vec())
+            .collect();
+
+        // Add a 257th distinct gradient to the same frame: must trip Fallback::ColorRamps
+        // without corrupting any of rows 0..256.
+        commands.push(linear_gradient_quad(
+            256.0,
+            [0.99, 0.99, 0.01],
+            [0.01, 0.99, 0.99],
+        ));
+        let scene_257 = ResolvedScene {
+            keyed: Vec::new(),
+            groups: Vec::new(),
+            node_count: commands.len(),
+            commands,
+        };
+        enc.encode(&scene_257, 1.0, [512, 64], None);
+        assert!(!enc.is_complete());
+        assert_eq!(enc.fallback(), Some(Fallback::ColorRamps));
+        for (row, expected) in snapshots.iter().enumerate() {
+            assert_eq!(
+                enc.ramp_atlas().row_pixels(row as u32),
+                Some(expected.as_slice()),
+                "row {row} must remain unmodified when 257th ramp overflows"
+            );
+        }
+    }
+
+    #[test]
+    fn static_gradient_ramp_survives_300_frames_of_animated_gradients() {
+        let mut enc = GpuSceneEncoder::new();
+        let static_quad = linear_gradient_quad(0.0, [0.05, 0.15, 0.95], [0.95, 0.85, 0.05]);
+        let mut row_a: Option<u32> = None;
+        let mut pixels_a: Vec<[f32; 4]> = Vec::new();
+
+        for frame in 0..300u32 {
+            let v = ((frame + 1) as f32) / 512.0;
+            let anim_quad = linear_gradient_quad(10.0, [v, 0.4, 0.2], [0.2, v, 0.7]);
+            let scene = ResolvedScene {
+                keyed: Vec::new(),
+                groups: Vec::new(),
+                node_count: 2,
+                commands: vec![static_quad.clone(), anim_quad],
+            };
+            enc.encode(&scene, 1.0, [128, 64], None);
+            assert!(enc.is_complete(), "frame {frame}: unexpected fallback");
+            assert_eq!(enc.fallback(), None);
+
+            // First quad payload encodes (row * 4 + dir + 1) as f32.
+            let payload = enc.prims()[0].payload as u32;
+            assert!(payload >= 1, "frame {frame}: missing gradient payload");
+            let cur_row = (payload - 1) / 4;
+            match row_a {
+                None => {
+                    row_a = Some(cur_row);
+                    pixels_a = enc
+                        .ramp_atlas()
+                        .row_pixels(cur_row)
+                        .expect("static ramp pixels")
+                        .to_vec();
+                }
+                Some(expected_row) => {
+                    assert_eq!(
+                        cur_row, expected_row,
+                        "frame {frame}: static ramp row id drifted"
+                    );
+                    assert_eq!(
+                        enc.ramp_atlas().row_pixels(expected_row),
+                        Some(pixels_a.as_slice()),
+                        "frame {frame}: static ramp pixels corrupted under animated churn"
+                    );
+                }
+            }
+        }
     }
 }
