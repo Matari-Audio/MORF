@@ -832,7 +832,11 @@ fn run_contract_suite<H: HostBackend>(h: &mut H) {
 #[cfg(target_os = "linux")]
 mod x11_host {
     use super::*;
-    use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::ffi::{CStr, CString, OsString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -1142,6 +1146,192 @@ mod x11_host {
         ) -> c_int;
     }
 
+    const F_SETFD: c_int = 2;
+    const POLLIN: i16 = 1;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    unsafe extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    }
+
+    /// Child-process RAII guard that ensures a private `Xvfb` instance is always killed and reaped.
+    struct XvfbChild(Child);
+
+    impl Drop for XvfbChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Owns a private isolated `Xvfb` display for the Linux X11 test run and restores process
+    /// display/GPU environment variables on drop (after `X11Host::drop` closes the editor and X11 dpy).
+    struct XvfbGuard {
+        _child: XvfbChild,
+        display: String,
+        prev_display: Option<OsString>,
+        prev_wayland: Option<OsString>,
+        prev_require_gpu: Option<OsString>,
+    }
+
+    impl Drop for XvfbGuard {
+        fn drop(&mut self) {
+            // SAFETY: Single-threaded `harness = false` teardown after `X11Host::drop` closed
+            // the editor and Xlib display connection.
+            unsafe {
+                match &self.prev_display {
+                    Some(val) => std::env::set_var("DISPLAY", val),
+                    None => std::env::remove_var("DISPLAY"),
+                }
+                match &self.prev_wayland {
+                    Some(val) => std::env::set_var("WAYLAND_DISPLAY", val),
+                    None => std::env::remove_var("WAYLAND_DISPLAY"),
+                }
+                match &self.prev_require_gpu {
+                    Some(val) => std::env::set_var("MORF_REQUIRE_GPU", val),
+                    None => std::env::remove_var("MORF_REQUIRE_GPU"),
+                }
+            }
+        }
+    }
+
+    impl XvfbGuard {
+        fn spawn_if_available() -> Option<Self> {
+            let use_live = std::env::var("MORF_USE_LIVE_DISPLAY")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if use_live {
+                return None;
+            }
+
+            let (mut reader, writer) = std::io::pipe().expect("create pipe for Xvfb -displayfd");
+            let write_fd = writer.as_raw_fd();
+            let mut cmd = Command::new("Xvfb");
+            cmd.args([
+                "-displayfd",
+                &write_fd.to_string(),
+                "-screen",
+                "0",
+                "1280x800x24",
+                "-noreset",
+                "-nolisten",
+                "tcp",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+            // SAFETY: `pre_exec` calls only async-signal-safe `fcntl` on `write_fd` to clear
+            // `FD_CLOEXEC` so `Xvfb` inherits the write end of the `-displayfd` pipe.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if fcntl(write_fd, F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+
+            let child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => panic!("failed to spawn private Xvfb: {e}"),
+            };
+            drop(writer);
+            let mut guard = XvfbChild(child);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut line = Vec::with_capacity(16);
+            let mut byte = [0u8; 1];
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let mut err_out = String::new();
+                    let _ = guard.0.kill();
+                    let _ = guard.0.wait();
+                    if let Some(mut stderr) = guard.0.stderr.take() {
+                        let _ = stderr.read_to_string(&mut err_out);
+                    }
+                    panic!(
+                        "timed out waiting for private Xvfb -displayfd readiness (stderr: {err_out})"
+                    );
+                }
+                let mut pfd = PollFd {
+                    fd: reader.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                };
+                let timeout_ms = remaining.as_millis().min(c_int::MAX as u128) as c_int;
+                // SAFETY: `pfd` points to one valid `PollFd` wrapping `reader`'s open fd.
+                let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    panic!("poll on Xvfb -displayfd pipe failed: {err}");
+                }
+                if rc == 0 {
+                    continue;
+                }
+                match reader.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                        line.push(byte[0]);
+                        if line.len() >= 32 {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => panic!("reading Xvfb -displayfd pipe failed: {e}"),
+                }
+            }
+
+            let display_str = String::from_utf8_lossy(&line);
+            let display_num: u32 = display_str.trim().parse().unwrap_or_else(|e| {
+                let mut err_out = String::new();
+                let _ = guard.0.kill();
+                let _ = guard.0.wait();
+                if let Some(mut stderr) = guard.0.stderr.take() {
+                    let _ = stderr.read_to_string(&mut err_out);
+                }
+                panic!(
+                    "Xvfb did not report a valid display number on -displayfd (got {display_str:?}, err={e}, stderr={err_out})"
+                );
+            });
+            let display = format!(":{display_num}");
+            let prev_display = std::env::var_os("DISPLAY");
+            let prev_wayland = std::env::var_os("WAYLAND_DISPLAY");
+            let prev_require_gpu = std::env::var_os("MORF_REQUIRE_GPU");
+            // SAFETY: Single-threaded `harness = false` test setup before creating Xlib/morf-os
+            // connections or spawning worker threads.
+            // Xvfb lacks DRI3 swapchain support on hardware Vulkan drivers, so clear
+            // `MORF_REQUIRE_GPU` strictly for this private Xvfb interaction harness to allow CPU
+            // X11 presentation while GPU rendering remains covered by the dedicated Vulkan suites.
+            unsafe {
+                std::env::set_var("DISPLAY", &display);
+                std::env::remove_var("WAYLAND_DISPLAY");
+                std::env::remove_var("MORF_REQUIRE_GPU");
+            }
+            println!("[os_host_interaction] launched private Xvfb on DISPLAY={display}");
+            Some(Self {
+                _child: guard,
+                display,
+                prev_display,
+                prev_wayland,
+                prev_require_gpu,
+            })
+        }
+    }
+
     pub(super) struct X11Host {
         dpy: DisplayPtr,
         root: Window,
@@ -1154,6 +1344,7 @@ mod x11_host {
         button1_held: bool,
         timestamp: c_ulong,
         focus_ready: bool,
+        _xvfb: Option<XvfbGuard>,
     }
 
     impl Drop for X11Host {
@@ -1174,24 +1365,34 @@ mod x11_host {
 
     impl X11Host {
         pub(super) fn open() -> Option<Self> {
-            let display_set = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-            if !display_set {
-                let required = std::env::var("MORF_REQUIRE_OS_HOST_TESTS")
-                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                assert!(
-                    !required,
-                    "MORF_REQUIRE_OS_HOST_TESTS=1 is set, but DISPLAY is unset on Linux"
-                );
-                println!(
-                    "[os_host_interaction] DISPLAY unset on Linux; skipping live X11 suite (run under xvfb-run to execute)"
-                );
-                return None;
+            let xvfb = XvfbGuard::spawn_if_available();
+            let display_cstr = xvfb
+                .as_ref()
+                .map(|x| CString::new(x.display.as_str()).expect("valid Xvfb display"));
+            if xvfb.is_none() {
+                let display_set = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+                if !display_set {
+                    let required = std::env::var("MORF_REQUIRE_OS_HOST_TESTS")
+                        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    assert!(
+                        !required,
+                        "MORF_REQUIRE_OS_HOST_TESTS=1 is set, but DISPLAY is unset and Xvfb is not on PATH"
+                    );
+                    println!(
+                        "[os_host_interaction] DISPLAY unset and Xvfb not on PATH; skipping live X11 suite"
+                    );
+                    return None;
+                }
             }
 
             // SAFETY: Calling standard Xlib display/window setup APIs on main thread.
             let (dpy, root, parent, focus_ready) = unsafe {
-                let dpy = XOpenDisplay(null());
-                assert!(!dpy.is_null(), "XOpenDisplay failed with DISPLAY set");
+                let dpy = XOpenDisplay(display_cstr.as_ref().map_or(null(), |c| c.as_ptr()));
+                assert!(
+                    !dpy.is_null(),
+                    "XOpenDisplay failed for DISPLAY={:?}",
+                    std::env::var_os("DISPLAY")
+                );
                 let screen = XDefaultScreen(dpy);
                 let root = XRootWindow(dpy, screen);
                 let parent = XCreateSimpleWindow(
@@ -1244,6 +1445,7 @@ mod x11_host {
                 button1_held: false,
                 timestamp: 100,
                 focus_ready,
+                _xvfb: xvfb,
             };
             host.drain_parent_events();
             Some(host)

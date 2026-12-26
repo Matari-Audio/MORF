@@ -408,6 +408,43 @@ pub const fn swapchain_wait_stage_mask(direct_copy: bool) -> vk::PipelineStageFl
     }
 }
 
+/// Whether `record_copy` overwrites every pixel of the swapchain image and may safely transition
+/// from `VK_IMAGE_LAYOUT_UNDEFINED` (discarding prior pixels and DCC metadata).
+///
+/// Disjoint dirty `tiles` can have bounding box `out_area == [0, 0, w, h]` while leaving most of
+/// the image untouched; only an untiled full-extent copy may discard the swapchain image.
+#[inline]
+#[must_use]
+fn record_copy_discards_swapchain(
+    out_area: [u32; 4],
+    out_extent: [u32; 2],
+    tiles: &[[u32; 4]],
+) -> bool {
+    tiles.is_empty() && out_area == [0, 0, out_extent[0], out_extent[1]]
+}
+
+#[inline]
+#[must_use]
+fn record_copy_old_layout(
+    is_swapchain: bool,
+    post_presented: bool,
+    out_area: [u32; 4],
+    out_extent: [u32; 2],
+    tiles: &[[u32; 4]],
+) -> vk::ImageLayout {
+    if !is_swapchain {
+        if post_presented {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        }
+    } else if record_copy_discards_swapchain(out_area, out_extent, tiles) {
+        vk::ImageLayout::UNDEFINED
+    } else {
+        vk::ImageLayout::PRESENT_SRC_KHR
+    }
+}
+
 /// Linear-light render target format (`VK_FORMAT_R16G16B16A16_SFLOAT`).
 pub const TARGET_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// Offscreen present output format (`VK_FORMAT_R8G8B8A8_UNORM`, software sRGB OETF).
@@ -959,8 +996,20 @@ struct PostChain {
     present_pipes: Vec<(vk::Format, vk::Pipeline)>,
 }
 
+/// Tracks which region of the current `self.staging.buffer` a Vulkan slot's submitted GPU copy reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum StagingUse {
+    /// Slot is idle or reads only a retired staging buffer.
+    #[default]
+    None,
+    /// Slot reads `TripleRingBuffer` slot `r` in the current `self.staging.buffer`.
+    RingSlot(usize),
+    /// Slot reads arbitrary offsets in the current `self.staging.buffer` (direct `ring_mut` caller).
+    WholeRing,
+}
+
 /// One frame in flight: command buffer, fence, quad and coverage sets, post sets (and their generation),
-/// and the number of the frame it last submitted (0 = idle).
+/// the number of the frame it last submitted (0 = idle), and which staging region it still reads.
 #[derive(Debug, Clone, Copy, Default)]
 struct Slot {
     cmd: vk::CommandBuffer,
@@ -970,6 +1019,7 @@ struct Slot {
     post: [vk::DescriptorSet; 7],
     post_generation: u64,
     frame: u64,
+    staging_use: StagingUse,
 }
 
 /// Where one frame's present pass lands: swapchain image `swap` or the offscreen output (`None`).
@@ -1208,6 +1258,7 @@ pub struct VulkanDevice {
     recycled: MemoryPool,
     staging: VulkanStaging,
     staging_memory: vk::DeviceMemory,
+    staged_ring: StagingUse,
     atlas_slot_bytes: usize,
     /// `DEVICE_LOCAL` SSBO mirror of the 3-slot staging ring (bindings 0 & 1) and persistent record arena (binding 6).
     device_ring: VulkanBuffer,
@@ -1586,6 +1637,7 @@ impl VulkanDevice {
                 capacity: 0,
             },
             staging_memory: vk::DeviceMemory::null(),
+            staged_ring: StagingUse::None,
             atlas_slot_bytes: ATLAS_STAGING_BYTES,
             device_ring: VulkanBuffer::default(),
             records_buf: VulkanBuffer::default(),
@@ -2183,6 +2235,7 @@ impl VulkanDevice {
         let reset = unsafe { d.reset_fences(&[fence]) };
         self.device_loss.check_vk_result("vkResetFences", reset)?;
         self.slots[k].frame = 0;
+        self.slots[k].staging_use = StagingUse::None;
         // One queue: frames finish in submission order, so every frame up to `frame` is done.
         self.done = self.done.max(frame);
         while let Some(i) = self
@@ -3280,6 +3333,9 @@ impl VulkanDevice {
             },
             vk::DeviceMemory::null(),
         );
+        for slot in &mut self.slots {
+            slot.staging_use = StagingUse::None;
+        }
         self.retire_buffer(d, old_staging);
         let ring = core::mem::take(&mut self.device_ring);
         self.retire_buffer(d, ring);
@@ -3397,6 +3453,8 @@ impl VulkanDevice {
             ring_capacity + 256,
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
+        // `slots[k].post[0..7]` binds `device_ring.buffer` at binding 2; bump generation so every slot rebinds it.
+        self.post.generation = self.post.generation.wrapping_add(1);
         if self.records_buf.buffer.is_null() {
             self.records_buf = self.create_device_buffer(
                 &d,
@@ -3856,8 +3914,9 @@ impl VulkanDevice {
         })
     }
 
-    /// The persistently mapped ring region, at least `len` bytes (grown after the frames in flight drain).
-    /// The GPU reads what is written here in place; [`Self::execute`] copies nothing for it.
+    /// The persistently mapped ring region, at least `len` bytes (grown asynchronously when outgrown).
+    /// Waits on any in-flight slot still reading the current staging buffer (conservative for callers
+    /// that do not supply a `TripleRingBuffer` slot index).
     pub fn ring_mut(&mut self, len: usize) -> Result<&mut [u8], FfiError> {
         self.ring_mut_with_atlas(len, self.atlas_slot_bytes)
     }
@@ -3870,8 +3929,44 @@ impl VulkanDevice {
         atlas_slot_len: usize,
     ) -> Result<&mut [u8], FfiError> {
         self.ensure_staging(len, atlas_slot_len)?;
+        // Wait only on slots still reading the *current* staging buffer; if `ensure_staging`
+        // reallocated, all slots have `StagingUse::None` and stay asynchronous.
+        for k in 0..FRAMES_IN_FLIGHT {
+            if self.slots[k].frame != 0 && self.slots[k].staging_use != StagingUse::None {
+                self.wait_slot(k)?;
+            }
+        }
+        self.staged_ring = StagingUse::WholeRing;
         // SAFETY: `ptr` maps `ring_capacity >= len` host-coherent bytes until the staging buffer is destroyed,
-        // which needs `&mut self`; the borrow of `self` keeps any other view of the region out.
+        // and no in-flight GPU slot reads the current staging buffer; `&mut self` keeps other CPU views out.
+        Ok(unsafe { core::slice::from_raw_parts_mut(self.staging.ptr, len) })
+    }
+
+    /// Maps the staging ring for `TripleRingBuffer` slot `slot`, waiting on any in-flight Vulkan slot
+    /// whose GPU copy still reads `slot` (or a whole-ring write) in the current staging buffer.
+    pub fn ring_slot_mut_with_atlas(
+        &mut self,
+        len: usize,
+        slot: usize,
+        atlas_slot_len: usize,
+    ) -> Result<&mut [u8], FfiError> {
+        self.ensure_staging(len, atlas_slot_len)?;
+        for k in 0..FRAMES_IN_FLIGHT {
+            let conflicts = self.slots[k].frame != 0
+                && matches!(
+                    self.slots[k].staging_use,
+                    StagingUse::WholeRing | StagingUse::RingSlot(_)
+                        if self.slots[k].staging_use == StagingUse::WholeRing
+                            || self.slots[k].staging_use == StagingUse::RingSlot(slot)
+                );
+            if conflicts {
+                self.wait_slot(k)?;
+            }
+        }
+        self.staged_ring = StagingUse::RingSlot(slot);
+        // SAFETY: `ptr` maps `ring_capacity >= len` host-coherent bytes until the staging buffer is destroyed,
+        // and every in-flight Vulkan slot reading `slot` (or the whole ring) from the current staging buffer
+        // has finished its fence wait above.
         Ok(unsafe { core::slice::from_raw_parts_mut(self.staging.ptr, len) })
     }
 
@@ -4609,7 +4704,23 @@ impl VulkanDevice {
                     self.retired_buffers.push((self.frames, old_buf));
                 }
                 self.records_used = self.records_used.max(max_records);
-                (self.slots[k].frame, self.fresh_target, self.direct) = (self.frames, false, ldr);
+                let reads_staging = ssbo.iter().any(|&(_, len)| len > 0)
+                    || record_copies.iter().any(|&(_, _, len)| len > 0);
+                let staged = core::mem::take(&mut self.staged_ring);
+                let slot_staging_use = if reads_staging {
+                    match staged {
+                        StagingUse::None => StagingUse::WholeRing,
+                        other => other,
+                    }
+                } else {
+                    StagingUse::None
+                };
+                (
+                    self.slots[k].frame,
+                    self.slots[k].staging_use,
+                    self.fresh_target,
+                    self.direct,
+                ) = (self.frames, slot_staging_use, false, ldr);
             }
             Err(_) => {
                 if !pending_grows.is_empty() {
@@ -4964,7 +5075,7 @@ impl VulkanDevice {
         let Some((_, target)) = self.target else {
             return;
         };
-        let full = out.area == [0, 0, out.extent[0], out.extent[1]];
+        let full = record_copy_discards_swapchain(out.area, out.extent, tiles);
         let rest = if out.swap.is_some() {
             vk::ImageLayout::PRESENT_SRC_KHR
         } else {
@@ -5041,17 +5152,13 @@ impl VulkanDevice {
             }
             return;
         }
-        let old = if out.swap.is_none() {
-            if self.post.presented {
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-            } else {
-                vk::ImageLayout::UNDEFINED
-            }
-        } else if full {
-            vk::ImageLayout::UNDEFINED
-        } else {
-            rest
-        };
+        let old = record_copy_old_layout(
+            out.swap.is_some(),
+            self.post.presented,
+            out.area,
+            out.extent,
+            tiles,
+        );
         let dst_src_access = if old == vk::ImageLayout::UNDEFINED || out.swap.is_some() {
             vk::AccessFlags::empty()
         } else {
@@ -6396,10 +6503,10 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
     fn ring_slot_mut(
         &mut self,
         len: usize,
-        _slot: usize,
+        slot: usize,
         atlas_bytes: usize,
     ) -> Result<&mut [u8], FfiError> {
-        Self::ring_mut_with_atlas(self, len, atlas_bytes)
+        Self::ring_slot_mut_with_atlas(self, len, slot, atlas_bytes)
     }
 
     fn execute_frame(
@@ -9324,6 +9431,193 @@ mod composite_alpha_tests {
         assert!(
             !should_log_rejected_adapters(&force_cpu_filter),
             "min_vram_bytes == u64::MAX forces CPU intentionally and must suppress rejection log"
+        );
+    }
+
+    #[test]
+    fn ring_slot_mut_waits_for_in_flight_slot_after_needs_full_frame_and_noop_wrap() {
+        let Ok(mut dev) = VulkanDevice::new(&AdapterFilter::default()) else {
+            assert!(
+                std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+                "MORF_REQUIRE_GPU=1 set but no Vulkan 1.1+ adapter"
+            );
+            return;
+        };
+        dev.set_present_config(Some(PresentConfig {
+            direct: true,
+            ..PresentConfig::default()
+        }));
+        let mut enc = crate::CommandEncoder::with_capacity(64);
+        let slot_cap = 1024usize;
+        let ring_len = slot_cap * 3;
+        let mut epoch = 0u64;
+
+        let submit_slot = |dev: &mut VulkanDevice,
+                           enc: &mut crate::CommandEncoder,
+                           epoch: &mut u64,
+                           ring_slot: usize,
+                           hdr_peak: f32,
+                           damage: Option<[u32; 4]>|
+         -> Result<DispatchStats, FfiError> {
+            *epoch += 1;
+            let base = ring_slot * slot_cap;
+            let ring = morf_hal_core::GpuDevice::ring_slot_mut(dev, ring_len, ring_slot, 0)?;
+            ring[base..base + 512].fill(0);
+            let slices = [
+                crate::RingSlice {
+                    epoch: *epoch,
+                    slot_index: ring_slot,
+                    offset_bytes: base,
+                    len_bytes: 32,
+                    element_count: 1,
+                },
+                crate::RingSlice {
+                    epoch: *epoch,
+                    slot_index: ring_slot,
+                    offset_bytes: base + 256,
+                    len_bytes: 48,
+                    element_count: 1,
+                },
+            ];
+            let dmg = match damage {
+                None => crate::FrameDamage::Full,
+                Some(r) => crate::FrameDamage::Tiles {
+                    rects: [r; 16],
+                    len: 1,
+                },
+            };
+            let stream = enc
+                .encode_frame(*epoch, [64, 64], &dmg, &slices, 0, 0, &[])
+                .expect("encode");
+            dev.execute_effects(
+                &stream,
+                [(base, 32), (base + 256, 48)],
+                &[],
+                &[],
+                damage.is_none().then_some([0.0, 0.0, 0.0, 1.0]),
+                [64, 64],
+                hdr_peak,
+                damage,
+                &[],
+                &crate::GpuFrameEffects::EMPTY,
+            )
+        };
+
+        // Frames 1 and 2 occupy Vulkan slots 0 and 1 (reading ring slots 0 and 1 respectively).
+        submit_slot(&mut dev, &mut enc, &mut epoch, 0, 0.5, None).expect("frame 1");
+        submit_slot(&mut dev, &mut enc, &mut epoch, 1, 0.5, None).expect("frame 2");
+        assert_eq!(dev.in_flight_slots(), FRAMES_IN_FLIGHT);
+
+        // Frame 3 stages ring slot 2 and triggers `NeedsFullFrame` (HDR switch on partial damage)
+        // before `execute_effects` reaches `wait_slot(k)`, leaving both Vulkan slots in flight.
+        let err = submit_slot(&mut dev, &mut enc, &mut epoch, 2, 2.5, Some([0, 0, 16, 16]))
+            .expect_err("HDR switch on partial damage must request full frame");
+        assert!(matches!(err, FfiError::NeedsFullFrame), "got {err:?}");
+        assert_eq!(dev.in_flight_slots(), FRAMES_IN_FLIGHT);
+
+        // TripleRingBuffer now wraps back to ring slot 0. `ring_slot_mut` must wait on Vulkan
+        // slot 0's fence before handing out a writable staging slice.
+        let _ = morf_hal_core::GpuDevice::ring_slot_mut(&mut dev, ring_len, 0, 0)
+            .expect("ring_slot_mut wrap after NeedsFullFrame");
+        assert_eq!(
+            dev.slots[0].frame, 0,
+            "ring_slot_mut(slot=0) must wait on the in-flight Vulkan slot reading ring slot 0"
+        );
+        assert_eq!(
+            dev.in_flight_slots(),
+            1,
+            "ring_slot_mut(slot=0) must keep Vulkan slot 1 (ring slot 1) pipelined"
+        );
+
+        // Now advance so 3-slot ring parity shifts relative to 2-slot Vulkan (`vk slot 1` holds
+        // `ring slot 0`, `vk slot 0` holds `ring slot 2`), then simulate a `FrameDamage::None`
+        // no-submit frame on ring slot 1 and wrap back onto ring slot 0.
+        dev.finish().expect("finish before parity check");
+        dev.set_present_config(None);
+        submit_slot(&mut dev, &mut enc, &mut epoch, 0, 0.5, None).expect("p1");
+        submit_slot(&mut dev, &mut enc, &mut epoch, 1, 0.5, None).expect("p2");
+        submit_slot(&mut dev, &mut enc, &mut epoch, 2, 0.5, None).expect("p3"); // vk slot 0 <- ring 2
+        submit_slot(&mut dev, &mut enc, &mut epoch, 0, 0.5, None).expect("p4"); // vk slot 1 <- ring 0
+        assert_eq!(dev.in_flight_slots(), FRAMES_IN_FLIGHT);
+        // Simulate FrameDamage::None on ring slot 1 (writes ring slot 1, does not submit).
+        let _ = morf_hal_core::GpuDevice::ring_slot_mut(&mut dev, ring_len, 1, 0)
+            .expect("noop ring slot 1");
+        assert_eq!(
+            dev.in_flight_slots(),
+            FRAMES_IN_FLIGHT,
+            "unused ring slot 1 must not stall active Vulkan slots holding ring slots 2 and 0"
+        );
+        // Wrap onto ring slot 0: must wait on Vulkan slot 1 (NOT `0 % 2 == 0`!).
+        let _ = morf_hal_core::GpuDevice::ring_slot_mut(&mut dev, ring_len, 0, 0)
+            .expect("parity-shifted ring slot 0");
+        assert_eq!(
+            dev.slots[1].frame, 0,
+            "parity-shifted ring_slot_mut(slot=0) must wait on Vulkan slot 1 holding ring slot 0"
+        );
+        assert_ne!(
+            dev.slots[0].frame, 0,
+            "Vulkan slot 0 holding ring slot 2 must remain in flight"
+        );
+        dev.finish().expect("finish");
+    }
+
+    #[test]
+    fn ensure_staging_growth_bumps_post_generation_for_recreated_device_ring() {
+        let Ok(mut dev) = VulkanDevice::new(&AdapterFilter::default()) else {
+            assert!(
+                std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+                "MORF_REQUIRE_GPU=1 set but no Vulkan 1.1+ adapter"
+            );
+            return;
+        };
+        dev.ensure_staging(1024, 0).expect("initial staging");
+        let gen_before = dev.post_generation();
+        let ring_before = dev.device_ring.buffer;
+
+        dev.ensure_staging(512 * 1024, 0).expect("grown staging");
+        assert_ne!(dev.device_ring.buffer, ring_before);
+        assert_ne!(
+            dev.post_generation(),
+            gen_before,
+            "recreating device_ring in ensure_staging must bump post.generation so slots[k].post rebinds binding 2"
+        );
+        dev.finish().expect("finish");
+    }
+
+    #[test]
+    fn record_copy_preserves_swapchain_layout_for_disjoint_tiles_covering_full_bbox() {
+        let extent = [800, 600];
+        let full_bbox = [0, 0, extent[0], extent[1]];
+        let disjoint_tiles = [[0, 0, 24, 24], [776, 576, 24, 24]];
+
+        // Untiled full-frame copy overwrites every pixel and may discard prior contents.
+        assert!(record_copy_discards_swapchain(full_bbox, extent, &[]));
+        assert_eq!(
+            record_copy_old_layout(true, true, full_bbox, extent, &[]).as_raw(),
+            vk::ImageLayout::UNDEFINED.as_raw()
+        );
+
+        // Two disjoint corner tiles have combined bbox [0, 0, w, h] but leave >99% of pixels
+        // untouched; transitioning from UNDEFINED would discard the swapchain image / DCC state.
+        assert!(!record_copy_discards_swapchain(
+            full_bbox,
+            extent,
+            &disjoint_tiles
+        ));
+        assert_eq!(
+            record_copy_old_layout(true, true, full_bbox, extent, &disjoint_tiles).as_raw(),
+            vk::ImageLayout::PRESENT_SRC_KHR.as_raw()
+        );
+
+        // Partial untiled rect also preserves prior swapchain contents.
+        assert!(!record_copy_discards_swapchain(
+            [10, 10, 100, 100],
+            extent,
+            &[]
+        ));
+        assert_eq!(
+            record_copy_old_layout(true, true, [10, 10, 100, 100], extent, &[]).as_raw(),
+            vk::ImageLayout::PRESENT_SRC_KHR.as_raw()
         );
     }
 }

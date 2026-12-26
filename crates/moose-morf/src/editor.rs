@@ -847,6 +847,9 @@ fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
                     } => {
                         h = hash_stops(h, stops);
                     }
+                    morf::PaintCmd::PushLayer { mask: Some(p), .. } => {
+                        h = hash_paint(h, p);
+                    }
                     _ => {}
                 }
             }
@@ -7967,5 +7970,57 @@ mod tests {
             "zero-size tick must schedule a full frame once non-zero"
         );
         ed.close();
+    }
+
+    #[test]
+    fn color_ramps_fallback_fingerprint_includes_push_layer_gradient_mask() {
+        use morf::geometry::Point;
+        use morf::geometry::vector::{ColorStop, Gradient, Paint};
+
+        let make_scene = |end_rgba: [f32; 4]| {
+            let mask = Paint::Gradient(Gradient::Linear {
+                start: Point::new(0.0, 0.0),
+                end: Point::new(100.0, 0.0),
+                stops: vec![
+                    ColorStop {
+                        offset: 0.0,
+                        rgba: [1.0, 1.0, 1.0, 1.0],
+                    },
+                    ColorStop {
+                        offset: 1.0,
+                        rgba: end_rgba,
+                    },
+                ]
+                .into(),
+            });
+            morf::ResolvedScene {
+                commands: vec![
+                    morf::PaintCmd::PushLayer {
+                        bounds: morf::Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            w: 100.0,
+                            h: 100.0,
+                        },
+                        opacity: 1.0,
+                        blend: morf::BlendMode::SrcOver,
+                        mask: Some(mask),
+                        effects: morf::EffectChain::default(),
+                    },
+                    morf::PaintCmd::PopLayer,
+                ],
+                node_count: 1,
+                keyed: Vec::new(),
+                groups: Vec::new(),
+            }
+        };
+
+        let scene_a = make_scene([1.0, 1.0, 1.0, 0.0]);
+        let scene_b = make_scene([0.2, 0.4, 0.6, 0.5]);
+        assert_ne!(
+            fallback_fingerprint(&scene_a, crate::gpu_encode::Fallback::ColorRamps),
+            fallback_fingerprint(&scene_b, crate::gpu_encode::Fallback::ColorRamps),
+            "PushLayer gradient mask stop changes must invalidate Fallback::ColorRamps fingerprint"
+        );
     }
 }

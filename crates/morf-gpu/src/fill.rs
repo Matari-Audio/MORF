@@ -7,6 +7,9 @@ use morf_geometry::vector::{FillRule, Paint, Path};
 use morf_geometry::{Point, Rect};
 
 const FLATTEN_TOLERANCE: f32 = 0.25;
+/// Edges with `|by - ay| <= HORIZONTAL_EDGE_EPS` contribute negligible vertical winding while
+/// risking `dx / dy` overflow to `±inf` (and `0.0 * inf = NaN`) for subnormal `dy`.
+const HORIZONTAL_EDGE_EPS: f32 = 1e-6;
 
 /// Signed area of pixel square `[lx, lx + 1] x [ly, ly + 1]` right of edge `e = [ax, ay, bx, by]`,
 /// weighted by its direction in `y` (identical to `quad.frag::edge_area`).
@@ -19,10 +22,16 @@ pub fn edge_area(e: [f32; 4], lx: f32, ly: f32) -> f32 {
         return 0.0;
     }
     let k = (e[2] - e[0]) / (e[3] - e[1]);
+    if !k.is_finite() {
+        return 0.0;
+    }
     let (u0, u1) = (
         lx + 1.0 - (e[0] + (y0 - e[1]) * k),
         lx + 1.0 - (e[0] + (y1 - e[1]) * k),
     );
+    if !u0.is_finite() || !u1.is_finite() {
+        return 0.0;
+    }
     let g = |u: f32| {
         if u < 0.0 {
             0.0
@@ -53,7 +62,12 @@ pub fn fill_coverage(a: f32, rule: FillRule) -> f32 {
 pub(crate) fn push_ring(out: &mut Vec<[f32; 4]>, r: &[Point]) {
     for i in 0..r.len() {
         let (a, b) = (r[i], r[(i + 1) % r.len()]);
-        if a.y != b.y && a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite() {
+        if (b.y - a.y).abs() > HORIZONTAL_EDGE_EPS
+            && a.x.is_finite()
+            && a.y.is_finite()
+            && b.x.is_finite()
+            && b.y.is_finite()
+        {
             out.push([a.x, a.y, b.x, b.y]);
         }
     }
@@ -317,7 +331,13 @@ fn scan_edges(
                 continue;
             }
             let k = (e[2] - e[0]) / (e[3] - e[1]);
+            if !k.is_finite() {
+                continue;
+            }
             let (ex0, ex1) = (e[0] + (cy0 - e[1]) * k, e[0] + (cy1 - e[1]) * k);
+            if !ex0.is_finite() || !ex1.is_finite() {
+                continue;
+            }
             let (ex_lo, ex_hi) = (ex0.min(ex1), ex0.max(ex1));
             if ex_hi <= x0_f {
                 winding_left += dy;
@@ -826,5 +846,46 @@ pub fn composite_graph_fill_into_masked(
             let px = &mut pixels[y * w + x];
             *px = src_over(src, *px);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subnormal_horizontal_edge_does_not_produce_nan_or_opaque_coverage() {
+        let edge = [0.0f32, 0.0, 400.0, 1e-36];
+        let area = edge_area(edge, 0.0, 0.0);
+        assert!(area.is_finite(), "edge_area returned non-finite {area}");
+        assert_eq!(area, 0.0);
+        assert_eq!(fill_coverage(area, FillRule::NonZero), 0.0);
+
+        let mut edges = Vec::new();
+        push_ring(
+            &mut edges,
+            &[
+                Point { x: 0.0, y: 0.0 },
+                Point { x: 400.0, y: 1e-36 },
+                Point { x: 400.0, y: 0.0 },
+            ],
+        );
+        assert!(
+            edges.is_empty(),
+            "push_ring must skip near-horizontal subnormal edges, kept {edges:?}"
+        );
+
+        let mut emitted = Vec::new();
+        scan_edges(
+            &[edge],
+            [0, 0, 8, 2],
+            FillRule::NonZero,
+            &mut PathFillScratch::default(),
+            |x, y, cov| emitted.push((x, y, cov)),
+        );
+        assert!(
+            emitted.is_empty(),
+            "scan_edges must not emit non-zero coverage for subnormal edge, got {emitted:?}"
+        );
     }
 }
