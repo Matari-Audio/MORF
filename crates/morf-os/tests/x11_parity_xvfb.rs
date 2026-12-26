@@ -10,7 +10,9 @@
 //!    `poll_ime_events`) operate cleanly on a live X11 window.
 
 #![cfg(target_os = "linux")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+mod common;
 
 use morf_os::{
     LogicalRect, NativeEvent, NativeImeEvent, NativeKey, NativeWindow, ParentWindow,
@@ -67,7 +69,8 @@ fn find_keycode_for_keysym(conn: &RustConnection, target_keysym: u32) -> Option<
 
 #[test]
 fn x11_set_min_size_publishes_and_clears_wm_normal_hints() {
-    if std::env::var_os("DISPLAY").is_none() {
+    // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
+    if !common::ensure_xvfb() {
         return;
     }
     let (mut win, xid) = open_x11_window(640, 480, "MORF X11 MinSize Xvfb");
@@ -107,7 +110,8 @@ fn x11_set_min_size_publishes_and_clears_wm_normal_hints() {
 
 #[test]
 fn x11_present_rgba8_succeeds_initial_and_after_resize() {
-    if std::env::var_os("DISPLAY").is_none() {
+    // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
+    if !common::ensure_xvfb() {
         return;
     }
     let (mut win, _) = open_x11_window(64, 64, "MORF X11 Present Xvfb");
@@ -128,7 +132,8 @@ fn x11_present_rgba8_succeeds_initial_and_after_resize() {
 
 #[test]
 fn x11_key_events_and_ime_hooks_work_on_live_window() {
-    if std::env::var_os("DISPLAY").is_none() {
+    // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
+    if !common::ensure_xvfb() {
         return;
     }
     let (mut win, xid) = open_x11_window(320, 200, "MORF X11 Keys IME Xvfb");

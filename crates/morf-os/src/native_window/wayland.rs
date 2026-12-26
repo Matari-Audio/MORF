@@ -502,6 +502,15 @@ unsafe extern "C" fn wl_kb_keymap(d: Ptr, _: Ptr, format: u32, fd: c_int, size: 
         None
     };
 }
+fn push_wl_modifier_sync(events: &mut NativeInputQueue, mods: NativeMods) {
+    events.push(NativeEvent::KeyPassed {
+        key: NativeKey::Unknown(0),
+        mods,
+        pressed: false,
+        xkb: None,
+    });
+}
+
 unsafe extern "C" fn wl_kb_enter(d: Ptr, _: Ptr, _: u32, surf: Ptr, _: Ptr) {
     if d.is_null() {
         return;
@@ -510,6 +519,9 @@ unsafe extern "C" fn wl_kb_enter(d: Ptr, _: Ptr, _: u32, surf: Ptr, _: Ptr) {
     st.kb_on_self = surf == st.surface;
     if st.kb_on_self {
         st.events.push(NativeEvent::FocusChanged(true));
+        if st.mods != NativeMods::default() {
+            push_wl_modifier_sync(&mut st.events, st.mods);
+        }
     }
 }
 unsafe extern "C" fn wl_kb_leave(d: Ptr, _: Ptr, _: u32, surf: Ptr) {
@@ -519,6 +531,8 @@ unsafe extern "C" fn wl_kb_leave(d: Ptr, _: Ptr, _: u32, surf: Ptr) {
     let st = unsafe { &mut *d.cast::<WlInputState>() };
     if surf == st.surface && st.kb_on_self {
         st.kb_on_self = false;
+        st.raw_mods = 0;
+        st.mods = NativeMods::default();
         st.repeat.clear();
         st.keys.clear_held();
         st.events.push(NativeEvent::FocusChanged(false));
@@ -593,12 +607,16 @@ unsafe extern "C" fn wl_kb_mods(
         return;
     }
     let st = unsafe { &mut *d.cast::<WlInputState>() };
+    let prev_mods = st.mods;
     st.raw_mods = dep | lat | locked;
     st.mods = if let Some(keymap) = &mut st.keymap {
         keymap.update(dep, lat, locked, group)
     } else {
         x11_mods((dep | lat) as i32)
     };
+    if st.kb_on_self && st.mods != prev_mods {
+        push_wl_modifier_sync(&mut st.events, st.mods);
+    }
 }
 unsafe extern "C" fn wl_kb_repeat(d: Ptr, _: Ptr, rate: i32, delay: i32) {
     if d.is_null() {
@@ -5730,5 +5748,94 @@ mod tests {
         for (code, n) in (59..=68).zip(1..=10).chain([(87, 11), (88, 12)]) {
             assert_eq!(evdev_key(code, false).0, NativeKey::F(n));
         }
+    }
+
+    #[test]
+    fn wl_kb_mods_delivers_post_event_modifier_transitions_with_stationary_pointer() {
+        unsafe extern "C" fn noop_destroy(_: Ptr) {}
+        unsafe extern "C" fn noop_mf(
+            _: Ptr,
+            _: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn noop_add(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+        let mut st = WlInputState::new_for_test(noop_destroy, noop_mf, noop_add);
+        let dummy_surf = 0x2000usize as Ptr;
+        st.surface = dummy_surf;
+        let st_ptr = (&raw mut st).cast::<c_void>();
+
+        // Focus our surface.
+        // SAFETY: `st_ptr` points to live `st` for the duration of the callback calls.
+        unsafe {
+            wl_kb_enter(
+                st_ptr,
+                std::ptr::null_mut(),
+                1,
+                dummy_surf,
+                std::ptr::null_mut(),
+            );
+        }
+        let mut evs = Vec::new();
+        st.events.drain_into(&mut evs);
+        assert_eq!(evs, vec![NativeEvent::FocusChanged(true)]);
+
+        // 1. Compositor delivers standalone `wl_kb_mods` (Ctrl pressed: bit 4) -> must emit
+        //    an event carrying post-event `ctrl: true`.
+        // SAFETY: `st_ptr` points to live `st`.
+        unsafe { wl_kb_mods(st_ptr, std::ptr::null_mut(), 2, 4, 0, 0, 0) };
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert!(
+            evs.iter().any(|ev| matches!(
+                ev,
+                NativeEvent::KeyPassed {
+                    mods: NativeMods { ctrl: true, .. },
+                    pressed: false,
+                    xkb: None,
+                    ..
+                }
+            )),
+            "standalone wl_kb_mods(ctrl=true) must emit modifier sync event: {evs:?}"
+        );
+
+        // 2. Compositor delivers `wl_kb_key` (Ctrl release, evdev 29) BEFORE `wl_kb_mods(0)` in
+        //    separate dispatches: after `wl_kb_mods(0)`, the latest event must carry `ctrl: false`.
+        // SAFETY: `st_ptr` points to live `st`.
+        unsafe { wl_kb_key(st_ptr, std::ptr::null_mut(), 3, 20, 29, 0) };
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        // SAFETY: `st_ptr` points to live `st`.
+        unsafe { wl_kb_mods(st_ptr, std::ptr::null_mut(), 4, 0, 0, 0, 0) };
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert!(
+            evs.iter().any(|ev| matches!(
+                ev,
+                NativeEvent::KeyPassed {
+                    mods: NativeMods { ctrl: false, .. },
+                    pressed: false,
+                    xkb: None,
+                    ..
+                }
+            )),
+            "post-release wl_kb_mods(0) must emit modifier sync event clearing ctrl: {evs:?}"
+        );
+
+        // 3. Redundant identical `wl_kb_mods(0)` emits nothing.
+        // SAFETY: `st_ptr` points to live `st`.
+        unsafe { wl_kb_mods(st_ptr, std::ptr::null_mut(), 5, 0, 0, 0, 0) };
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert!(
+            evs.is_empty(),
+            "unchanged wl_kb_mods must not emit redundant events: {evs:?}"
+        );
     }
 }

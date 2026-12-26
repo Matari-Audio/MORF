@@ -5,6 +5,9 @@
 //! process-sticky and must never taint unit tests in `morf-os --lib` that assert
 //! `!external::denied()` at startup.
 
+#[cfg(target_os = "linux")]
+mod common;
+
 use morf_os::dnd::{OutboundDragEvent, OutboundDragOutcome};
 use morf_os::{NativeEvent, NativeWindow, ParentWindow};
 
@@ -43,8 +46,8 @@ fn headless_start_file_drag_remains_allowed_when_external_denied() {
 #[cfg(target_os = "linux")]
 #[test]
 fn native_x11_start_file_drag_is_rejected_when_external_denied() {
-    // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
-    if std::env::var_os("DISPLAY").is_none() {
+    // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
+    if !common::ensure_xvfb() {
         return;
     }
 

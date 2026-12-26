@@ -5,6 +5,8 @@
 #![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
+mod common;
+
 use morf_os::{NativeEvent, NativeWindow, ParentWindow, RawSurfaceHandle, WaitWake};
 use std::ffi::{c_char, c_int, c_ulong, c_void};
 use std::time::{Duration, Instant};
@@ -152,8 +154,8 @@ fn buffer_expose_in_xlib_userspace_queue(
 
 #[test]
 fn x11_wait_many_timeout_wakes_immediately_on_buffered_xpending_event() {
-    // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
-    if std::env::var_os("DISPLAY").is_none() {
+    // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
+    if !common::ensure_xvfb() {
         return;
     }
 
@@ -222,8 +224,8 @@ fn x11_wait_many_timeout_wakes_immediately_on_buffered_xpending_event() {
 
 #[test]
 fn x11_has_pending_events_detects_buffered_xpending_and_clears_after_poll() {
-    // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
-    if std::env::var_os("DISPLAY").is_none() {
+    // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
+    if !common::ensure_xvfb() {
         return;
     }
 

@@ -10,7 +10,9 @@
 //! 3. Thickness below `MIN_DOCK_THICKNESS_PX` (`100`) clamps cleanly to `100` logical points.
 
 #![cfg(target_os = "linux")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+mod common;
 
 use morf_os::{
     DockEdge, DockOptions, NativeWindow, ParentWindow, RawSurfaceHandle, WindowOpenOptions,
@@ -221,7 +223,8 @@ fn assert_reserved_ewmh_dock(conn: &RustConnection, root: u32, has_wm: bool) {
 
 #[test]
 fn x11_dock_sets_ewmh_type_and_struts_and_updates_thickness_live() {
-    if std::env::var_os("DISPLAY").is_none() {
+    // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
+    if !common::ensure_xvfb() {
         return;
     }
     let (conn, screen_num) = RustConnection::connect(None).expect("connect x11rb");

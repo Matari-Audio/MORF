@@ -9,6 +9,8 @@
 #![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
+mod common;
+
 use morf_os::dnd::OutboundDragEvent;
 use morf_os::{NativeEvent, NativeWindow, ParentWindow, RawSurfaceHandle};
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
@@ -27,13 +29,12 @@ unsafe extern "C" {
 
 #[test]
 fn x11_outbound_drag_rejects_missing_press_and_ungrabs_xlib_pointer_before_xdnd() {
-    if std::env::var_os("DISPLAY").is_none() {
+    // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
+    if !common::ensure_xvfb() {
         return;
     }
-    let Ok(mut win) = NativeWindow::open(ParentWindow::X11(0), 200, 120, "MORF X11 DnD Xvfb")
-    else {
-        return;
-    };
+    let mut win = NativeWindow::open(ParentWindow::X11(0), 200, 120, "MORF X11 DnD Xvfb")
+        .expect("open X11 window");
     let Some(RawSurfaceHandle::Xlib { display, window }) = win.raw_surface_handle() else {
         panic!("expected Xlib RawSurfaceHandle");
     };

@@ -1148,6 +1148,12 @@ mod x11_host {
 
     const F_SETFD: c_int = 2;
     const POLLIN: i16 = 1;
+    const PR_SET_PDEATHSIG: c_int = 1;
+    const SIGTERM: c_int = 15;
+    const RTLD_LAZY: c_int = 1;
+    const XK_SHIFT_L: KeySym = 0xFFE1;
+    const XK_CONTROL_L: KeySym = 0xFFE3;
+    const XK_CONTROL_R: KeySym = 0xFFE4;
 
     #[repr(C)]
     struct PollFd {
@@ -1159,15 +1165,46 @@ mod x11_host {
     unsafe extern "C" {
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        fn prctl(option: c_int, ...) -> c_int;
+        fn getppid() -> c_int;
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+        fn _exit(status: c_int) -> !;
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
-    /// Child-process RAII guard that ensures a private `Xvfb` instance is always killed and reaped.
+    /// Sends `SIGTERM` so `Xvfb` can unlink `/tmp/.X11-unix/X{n}` and `/tmp/.X{n}-lock`, waiting
+    /// briefly for clean exit before falling back to `SIGKILL`.
+    fn terminate_xvfb(child: &mut Child) {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        if let Ok(pid) = c_int::try_from(child.id())
+            && pid > 0
+        {
+            // SAFETY: `child` has not been reaped yet (`try_wait()` returned `None`), so `pid`
+            // still uniquely identifies our child process and cannot have been recycled.
+            unsafe {
+                kill(pid, SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Child-process RAII guard that ensures a private `Xvfb` instance exits cleanly and is reaped.
     struct XvfbChild(Child);
 
     impl Drop for XvfbChild {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            terminate_xvfb(&mut self.0);
         }
     }
 
@@ -1204,110 +1241,163 @@ mod x11_host {
 
     impl XvfbGuard {
         fn spawn_if_available() -> Option<Self> {
+            const DISPLAY_BASE: u32 = 99;
+            const DISPLAY_SPAN: u32 = 501; // 99..=599 — never touch live :0..:98 displays
+
             let use_live = std::env::var("MORF_USE_LIVE_DISPLAY")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             if use_live {
                 return None;
             }
 
-            let (mut reader, writer) = std::io::pipe().expect("create pipe for Xvfb -displayfd");
-            let write_fd = writer.as_raw_fd();
-            let mut cmd = Command::new("Xvfb");
-            cmd.args([
-                "-displayfd",
-                &write_fd.to_string(),
-                "-screen",
-                "0",
-                "1280x800x24",
-                "-noreset",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-            // SAFETY: `pre_exec` calls only async-signal-safe `fcntl` on `write_fd` to clear
-            // `FD_CLOEXEC` so `Xvfb` inherits the write end of the `-displayfd` pipe.
-            unsafe {
-                cmd.pre_exec(move || {
-                    if fcntl(write_fd, F_SETFD, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+            let start_offset = std::process::id() % DISPLAY_SPAN;
+            let mut last_err = String::new();
+            let mut chosen: Option<(XvfbChild, String)> = None;
 
-            let child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-                Err(e) => panic!("failed to spawn private Xvfb: {e}"),
-            };
-            drop(writer);
-            let mut guard = XvfbChild(child);
-
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut line = Vec::with_capacity(16);
-            let mut byte = [0u8; 1];
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let mut err_out = String::new();
-                    let _ = guard.0.kill();
-                    let _ = guard.0.wait();
-                    if let Some(mut stderr) = guard.0.stderr.take() {
-                        let _ = stderr.read_to_string(&mut err_out);
-                    }
-                    panic!(
-                        "timed out waiting for private Xvfb -displayfd readiness (stderr: {err_out})"
-                    );
-                }
-                let mut pfd = PollFd {
-                    fd: reader.as_raw_fd(),
-                    events: POLLIN,
-                    revents: 0,
-                };
-                let timeout_ms = remaining.as_millis().min(c_int::MAX as u128) as c_int;
-                // SAFETY: `pfd` points to one valid `PollFd` wrapping `reader`'s open fd.
-                let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
-                if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    panic!("poll on Xvfb -displayfd pipe failed: {err}");
-                }
-                if rc == 0 {
+            for step in 0..DISPLAY_SPAN {
+                let candidate = DISPLAY_BASE + ((start_offset + step) % DISPLAY_SPAN);
+                let lock_path = format!("/tmp/.X{candidate}-lock");
+                let sock_path = format!("/tmp/.X11-unix/X{candidate}");
+                if std::fs::symlink_metadata(&lock_path).is_ok()
+                    || std::fs::symlink_metadata(&sock_path).is_ok()
+                {
                     continue;
                 }
-                match reader.read(&mut byte) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if byte[0] == b'\n' {
-                            break;
-                        }
-                        line.push(byte[0]);
-                        if line.len() >= 32 {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => panic!("reading Xvfb -displayfd pipe failed: {e}"),
-                }
-            }
 
-            let display_str = String::from_utf8_lossy(&line);
-            let display_num: u32 = display_str.trim().parse().unwrap_or_else(|e| {
+                let display_arg = format!(":{candidate}");
+                let (mut reader, writer) =
+                    std::io::pipe().expect("create pipe for Xvfb -displayfd");
+                let write_fd = writer.as_raw_fd();
+                let parent_pid = std::process::id() as c_int;
+                let mut cmd = Command::new("Xvfb");
+                cmd.args([
+                    display_arg.as_str(),
+                    "-displayfd",
+                    &write_fd.to_string(),
+                    "-screen",
+                    "0",
+                    "1280x1024x24",
+                    "-noreset",
+                    "-nolisten",
+                    "tcp",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+                // SAFETY: `pre_exec` invokes only async-signal-safe syscalls (`prctl`, `getppid`,
+                // `_exit`, `fcntl`) with plain integer arguments and no heap allocations or locks:
+                // 1. `prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0)` asks the Linux kernel to send
+                //    `SIGTERM` to `Xvfb` if this test process dies (including `SIGKILL`) so `Xvfb`
+                //    unlinks `/tmp/.X11-unix/X{n}` and `/tmp/.X{n}-lock` before exiting.
+                // 2. Re-checking `getppid() != parent_pid` right after `prctl` closes the classic
+                //    fork-to-prctl race if the parent already died before `PR_SET_PDEATHSIG` took
+                //    effect, terminating the orphaned child via `_exit(1)`.
+                // 3. `fcntl(write_fd, F_SETFD, 0)` clears `FD_CLOEXEC` so `Xvfb` inherits the write
+                //    end of the `-displayfd` pipe.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if prctl(
+                            PR_SET_PDEATHSIG,
+                            SIGTERM as c_ulong,
+                            0 as c_ulong,
+                            0 as c_ulong,
+                            0 as c_ulong,
+                        ) == -1
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if getppid() != parent_pid {
+                            _exit(1);
+                        }
+                        if fcntl(write_fd, F_SETFD, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+
+                let child = match cmd.spawn() {
+                    Ok(child) => child,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(e) => panic!("failed to spawn private Xvfb: {e}"),
+                };
+                drop(writer);
+                let mut guard = XvfbChild(child);
+
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut line = Vec::with_capacity(16);
+                let mut byte = [0u8; 1];
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        let mut err_out = String::new();
+                        terminate_xvfb(&mut guard.0);
+                        if let Some(mut stderr) = guard.0.stderr.take() {
+                            let _ = stderr.read_to_string(&mut err_out);
+                        }
+                        panic!(
+                            "timed out waiting for private Xvfb {display_arg} -displayfd readiness (stderr: {err_out})"
+                        );
+                    }
+                    let mut pfd = PollFd {
+                        fd: reader.as_raw_fd(),
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    let timeout_ms = remaining.as_millis().min(c_int::MAX as u128) as c_int;
+                    // SAFETY: `pfd` points to one valid `PollFd` wrapping `reader`'s open fd.
+                    let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        panic!("poll on Xvfb -displayfd pipe failed: {err}");
+                    }
+                    if rc == 0 {
+                        continue;
+                    }
+                    match reader.read(&mut byte) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if byte[0] == b'\n' {
+                                break;
+                            }
+                            line.push(byte[0]);
+                            if line.len() >= 32 {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => panic!("reading Xvfb -displayfd pipe failed: {e}"),
+                    }
+                }
+
+                let display_str = String::from_utf8_lossy(&line);
+                if let Ok(display_num) = display_str.trim().parse::<u32>() {
+                    assert!(
+                        display_num >= DISPLAY_BASE,
+                        "private Xvfb must never claim display :{display_num} below :{DISPLAY_BASE}"
+                    );
+                    chosen = Some((guard, format!(":{display_num}")));
+                    break;
+                }
+
                 let mut err_out = String::new();
-                let _ = guard.0.kill();
-                let _ = guard.0.wait();
+                terminate_xvfb(&mut guard.0);
                 if let Some(mut stderr) = guard.0.stderr.take() {
                     let _ = stderr.read_to_string(&mut err_out);
                 }
-                panic!(
-                    "Xvfb did not report a valid display number on -displayfd (got {display_str:?}, err={e}, stderr={err_out})"
+                last_err = format!(
+                    "{display_arg} exited before readiness (got {display_str:?}, stderr={err_out})"
                 );
+            }
+
+            let (guard, display) = chosen.unwrap_or_else(|| {
+                panic!(
+                    "failed to spawn private Xvfb on displays :{DISPLAY_BASE}..=599 ({last_err})"
+                )
             });
-            let display = format!(":{display_num}");
             let prev_display = std::env::var_os("DISPLAY");
             let prev_wayland = std::env::var_os("WAYLAND_DISPLAY");
             let prev_require_gpu = std::env::var_os("MORF_REQUIRE_GPU");
@@ -1711,6 +1801,203 @@ mod x11_host {
                     s.frames_built > after_probe && s.last_mods == (false, false, false, false)
                 }),
                 "{context} (did not restore cleared modifiers on `{restore_id}`; last_mods={:?})",
+                self.probe.snapshot().last_mods
+            );
+        }
+
+        /// Injects real server-level modifier press/release events via `XTestFakeKeyEvent`
+        /// (NOT `XSendEvent` with hand-written `state`) while the pointer stays completely
+        /// stationary, verifying post-event `ui.mods()` delivery, zero stuck modifiers on
+        /// release, and Left+Right modifier chord tracking.
+        pub(super) fn verify_stationary_xtest_modifiers(&mut self) {
+            type XTestQueryExtFn = unsafe extern "C" fn(
+                DisplayPtr,
+                *mut c_int,
+                *mut c_int,
+                *mut c_int,
+                *mut c_int,
+            ) -> c_int;
+            type XTestFakeKeyFn = unsafe extern "C" fn(DisplayPtr, c_uint, c_int, c_ulong) -> c_int;
+
+            struct XTestLib {
+                fake_key: XTestFakeKeyFn,
+                dpy: DisplayPtr,
+                pressed: Vec<u8>,
+            }
+            impl XTestLib {
+                fn open(dpy: DisplayPtr) -> Self {
+                    // SAFETY: `libXtst.so.6` and symbol names are valid NUL-terminated strings;
+                    // `XTestQueryExtension` and `XTestFakeKeyEvent` match libXtst's C ABI.
+                    // Intentionally never `dlclose` because libXtst registers an Xlib
+                    // `XESetCloseDisplay` hook on `dpy` that runs during `XCloseDisplay`.
+                    unsafe {
+                        let handle = dlopen(c"libXtst.so.6".as_ptr(), RTLD_LAZY);
+                        assert!(
+                            !handle.is_null(),
+                            "libXtst.so.6 is required for real XTest stationary modifier tests"
+                        );
+                        let q_sym = dlsym(handle, c"XTestQueryExtension".as_ptr());
+                        let k_sym = dlsym(handle, c"XTestFakeKeyEvent".as_ptr());
+                        assert!(
+                            !q_sym.is_null() && !k_sym.is_null(),
+                            "failed to resolve XTest symbols from libXtst.so.6"
+                        );
+                        let query: XTestQueryExtFn = std::mem::transmute(q_sym);
+                        let fake_key: XTestFakeKeyFn = std::mem::transmute(k_sym);
+                        let (mut ev_base, mut err_base, mut major, mut minor) = (0, 0, 0, 0);
+                        let ok = query(dpy, &mut ev_base, &mut err_base, &mut major, &mut minor);
+                        assert!(ok != 0, "X server does not support XTEST extension");
+                        Self {
+                            fake_key,
+                            dpy,
+                            pressed: Vec::new(),
+                        }
+                    }
+                }
+                fn key(&mut self, kc: u8, press: bool) {
+                    if press {
+                        self.pressed.push(kc);
+                    } else if let Some(pos) = self.pressed.iter().position(|&k| k == kc) {
+                        self.pressed.swap_remove(pos);
+                    }
+                    // SAFETY: `self.dpy` is live and `self.fake_key` is a valid libXtst symbol.
+                    unsafe {
+                        (self.fake_key)(self.dpy, c_uint::from(kc), c_int::from(press), 0);
+                        XSync(self.dpy, 0);
+                    }
+                }
+            }
+            impl Drop for XTestLib {
+                fn drop(&mut self) {
+                    // SAFETY: Release any held keys so Xvfb keyboard state stays clean on teardown.
+                    unsafe {
+                        for kc in self.pressed.drain(..) {
+                            (self.fake_key)(self.dpy, c_uint::from(kc), 0, 0);
+                        }
+                        XSync(self.dpy, 0);
+                    }
+                }
+            }
+
+            // Position the pointer on a control once, then never move it again.
+            let (kx, ky) = widget_center(self, "knob_gain");
+            self.move_pointer(kx, ky, TestMods::default());
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    host.probe.snapshot().last_mods == (false, false, false, false)
+                }),
+                "baseline modifiers must be cleared before stationary XTest modifier test"
+            );
+
+            // Give real X11 keyboard focus to the embedded plugin window so XTest key events land there.
+            // SAFETY: `self.dpy` and `self.child` are live X11 handles.
+            unsafe {
+                XSetInputFocus(self.dpy, self.child, 2 /* RevertToParent */, 0);
+                XSync(self.dpy, 0);
+            }
+            let _ = self.wait_until(Duration::from_millis(200), |host| {
+                host.os_focus_owner() == FocusOwner::PluginChild
+            });
+
+            // SAFETY: `self.dpy` is live; query server keycodes for real modifier keysyms.
+            let (kc_shift_l, kc_ctrl_l, kc_ctrl_r) = unsafe {
+                (
+                    XKeysymToKeycode(self.dpy, XK_SHIFT_L),
+                    XKeysymToKeycode(self.dpy, XK_CONTROL_L),
+                    XKeysymToKeycode(self.dpy, XK_CONTROL_R),
+                )
+            };
+            assert!(
+                kc_shift_l != 0 && kc_ctrl_l != 0 && kc_ctrl_r != 0,
+                "expected non-zero X11 keycodes for Shift_L={kc_shift_l}, Control_L={kc_ctrl_l}, Control_R={kc_ctrl_r}"
+            );
+
+            let mut xtest = XTestLib::open(self.dpy);
+
+            // 1. Ctrl down (pointer stationary) -> ctrl == true.
+            xtest.key(kc_ctrl_l, true);
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    host.probe.snapshot().last_mods == (false, true, false, false)
+                }),
+                "[Linux X11 (Xvfb)] stationary Ctrl_L down must deliver ctrl=true; got {:?}",
+                self.probe.snapshot().last_mods
+            );
+
+            // 2. Ctrl up (pointer stationary) -> ctrl == false (NOT stuck!).
+            xtest.key(kc_ctrl_l, false);
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    host.probe.snapshot().last_mods == (false, false, false, false)
+                }),
+                "[Linux X11 (Xvfb)] stationary Ctrl_L up must clear ctrl=false; got {:?}",
+                self.probe.snapshot().last_mods
+            );
+            // Verify ctrl stays false across subsequent frames without pointer motion.
+            for _ in 0..5 {
+                self.editor.on_timer();
+                thread::sleep(Duration::from_millis(16));
+            }
+            assert_eq!(
+                self.probe.snapshot().last_mods,
+                (false, false, false, false),
+                "[Linux X11 (Xvfb)] ctrl must stay false across idle ticks after release"
+            );
+
+            // 3. Shift down -> shift == true, Shift up -> shift == false.
+            xtest.key(kc_shift_l, true);
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    host.probe.snapshot().last_mods == (true, false, false, false)
+                }),
+                "[Linux X11 (Xvfb)] stationary Shift_L down must deliver shift=true; got {:?}",
+                self.probe.snapshot().last_mods
+            );
+            xtest.key(kc_shift_l, false);
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    host.probe.snapshot().last_mods == (false, false, false, false)
+                }),
+                "[Linux X11 (Xvfb)] stationary Shift_L up must clear shift=false; got {:?}",
+                self.probe.snapshot().last_mods
+            );
+
+            // 4. Left + Right Control chord: Control_L down, Control_R down, Control_L up -> ctrl stays true;
+            //    Control_R up -> ctrl becomes false.
+            xtest.key(kc_ctrl_l, true);
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    host.probe.snapshot().last_mods == (false, true, false, false)
+                }),
+                "[Linux X11 (Xvfb)] Control_L down must set ctrl=true; got {:?}",
+                self.probe.snapshot().last_mods
+            );
+            xtest.key(kc_ctrl_r, true);
+            for _ in 0..3 {
+                self.editor.on_timer();
+                thread::sleep(Duration::from_millis(16));
+            }
+            assert_eq!(
+                self.probe.snapshot().last_mods,
+                (false, true, false, false),
+                "[Linux X11 (Xvfb)] Control_L + Control_R held must keep ctrl=true"
+            );
+            xtest.key(kc_ctrl_l, false);
+            for _ in 0..5 {
+                self.editor.on_timer();
+                thread::sleep(Duration::from_millis(16));
+            }
+            assert_eq!(
+                self.probe.snapshot().last_mods,
+                (false, true, false, false),
+                "[Linux X11 (Xvfb)] releasing Control_L while Control_R is held must keep ctrl=true"
+            );
+            xtest.key(kc_ctrl_r, false);
+            assert!(
+                self.wait_until(INTERACTION_TIMEOUT, |host| {
+                    host.probe.snapshot().last_mods == (false, false, false, false)
+                }),
+                "[Linux X11 (Xvfb)] releasing final Control_R must clear ctrl=false; got {:?}",
                 self.probe.snapshot().last_mods
             );
         }
@@ -3699,6 +3986,7 @@ fn main() {
     {
         if let Some(mut host) = x11_host::X11Host::open() {
             run_contract_suite(&mut host);
+            host.verify_stationary_xtest_modifiers();
         }
     }
     #[cfg(target_os = "windows")]
