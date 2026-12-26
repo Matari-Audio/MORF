@@ -5,7 +5,7 @@
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, Len, block, col, row, spacer};
 use morf_kit::{Face, Tokens, Tone, Type, activated, container, dot, ink_text, rule};
-use morf_kit_controls::{Variant, button};
+use morf_kit_controls::{Variant, button, refresh_btn};
 use morf_kit_entry::{EntryOpts, EntryState, entry};
 
 use crate::shell_overlay::{headed_card, modal_title};
@@ -99,6 +99,7 @@ pub struct LicenseViewModel {
     pub capabilities: LicenseCapabilities,
     pub key_placeholder: String,
     pub error_banner: Option<String>,
+    pub success_banner: Option<String>,
     pub info_banner: Option<String>,
     pub busy: bool,
     pub primary_cta: Option<LicenseLinkCta>,
@@ -115,6 +116,7 @@ impl Default for LicenseViewModel {
             capabilities: LicenseCapabilities::default(),
             key_placeholder: "XXXX-XXXX-XXXX-XXXX".to_owned(),
             error_banner: None,
+            success_banner: None,
             info_banner: None,
             busy: false,
             primary_cta: None,
@@ -218,6 +220,13 @@ pub fn license_pill(ui: &mut Ui, t: &Tokens, id: &str, status: &LicenseStatusKin
     (b.el(), clicked)
 }
 
+fn banner_fill(t: &Tokens, tone: Tone) -> morf::Color {
+    match tone {
+        Tone::Success => t.tone(Tone::Raised).mix(t.tone(Tone::Success), 0.10),
+        _ => t.tone(Tone::Raised),
+    }
+}
+
 fn banner_strip(t: &Tokens, tone: Tone, message: &str) -> El {
     row([
         block(t.stroke.bold, t.size.line).fill(t.tone(tone)).fixed(),
@@ -230,13 +239,60 @@ fn banner_strip(t: &Tokens, tone: Tone, message: &str) -> El {
     .align(Align::Center)
     .pad((t.space.s, t.space.xs))
     .radius(t.chrome.field.radius)
-    .fill(t.tone(Tone::Raised))
+    .fill(banner_fill(t, tone))
+}
+
+fn apply_busy(el: El, busy: bool) -> El {
+    if busy {
+        el.disabled().opacity(0.42)
+    } else {
+        el
+    }
+}
+
+fn show_standalone_deactivate_current(vm: &LicenseViewModel) -> bool {
+    vm.show_deactivate_current && !vm.devices.iter().any(|d| d.is_current)
+}
+
+/// Formats ISO-8601 timestamps like `2026-12-26T01:09:13.000Z` into a compact, scannable string
+/// (`2026-12-26 01:09 UTC`), while passing human-readable strings (e.g. `"Active now"`) through
+/// unchanged.
+fn format_last_seen(raw: &str) -> String {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() >= 16
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && matches!(b[10], b'T' | b't')
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+    {
+        let date = &s[0..10];
+        let hm = &s[11..16];
+        let rest = &s[16..];
+        let is_utc = rest.ends_with('Z')
+            || rest.ends_with('z')
+            || rest.ends_with("+00:00")
+            || rest.ends_with("-00:00");
+        if is_utc {
+            return format!("{date} {hm} UTC");
+        }
+        if let Some(pos) = rest.rfind(['+', '-']) {
+            return format!("{date} {hm}{}", &rest[pos..]);
+        }
+        return format!("{date} {hm}");
+    }
+    s.to_owned()
 }
 
 /// The status in one line: a lamp and the words, and whether work is going on.
 fn status_line(t: &Tokens, status: &LicenseStatusKind, busy: bool) -> El {
     let mut items = vec![
-        dot(t, status.tone()),
+        dot(t, status.tone()).fixed().id("license.status.dot"),
         ink_text(
             t,
             status.pill_label(),
@@ -255,7 +311,7 @@ fn status_line(t: &Tokens, status: &LicenseStatusKind, busy: bool) -> El {
                 .fixed(),
         );
     }
-    container::strip_nowrap(t, items).min_w(0.0)
+    row(items).gap(t.space.xs).align(Align::Center).min_w(0.0)
 }
 
 /// What the user can do about a license that is locked.
@@ -290,7 +346,7 @@ fn sanitize_confirm(state: &mut LicenseState, vm: &LicenseViewModel) {
     match &state.confirm {
         LicenseConfirm::None => {}
         LicenseConfirm::DeactivateCurrent => {
-            if !vm.capabilities.manage_devices || !vm.show_deactivate_current {
+            if !vm.capabilities.manage_devices || !show_standalone_deactivate_current(vm) {
                 state.confirm = LicenseConfirm::None;
             }
         }
@@ -324,7 +380,7 @@ fn resolve_device_confirm_inputs(
         }
     }
     if !switched
-        && vm.show_deactivate_current
+        && show_standalone_deactivate_current(vm)
         && state.confirm != LicenseConfirm::DeactivateCurrent
         && can_act
         && activated(ui, "license.deactivate_current")
@@ -401,10 +457,17 @@ fn panel(
     sections.extend(status_detail(t, &vm.status));
 
     if let Some(err) = vm.error_banner.as_deref().filter(|s| !s.trim().is_empty()) {
-        sections.push(banner_strip(t, Tone::Danger, err));
+        sections.push(banner_strip(t, Tone::Danger, err).id("license.banner.error"));
+    }
+    if let Some(ok) = vm
+        .success_banner
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        sections.push(banner_strip(t, Tone::Success, ok).id("license.banner.success"));
     }
     if let Some(info) = vm.info_banner.as_deref().filter(|s| !s.trim().is_empty()) {
-        sections.push(banner_strip(t, Tone::Accent, info));
+        sections.push(banner_strip(t, Tone::Accent, info).id("license.banner.info"));
     }
 
     if vm.capabilities.online_key {
@@ -431,13 +494,28 @@ fn panel(
         sections.push(part(
             t,
             "License Key",
-            row([key_resp.el.min_w(0.0).grow(1.0), activate_btn.el()])
-                .gap(t.space.s)
-                .align(Align::Center),
+            row([
+                key_resp.el.min_w(0.0).grow(1.0),
+                apply_busy(activate_btn.el(), vm.busy),
+            ])
+            .gap(t.space.s)
+            .align(Align::Center),
         ));
     } else {
         state.entry_was_focused = false;
     }
+
+    let inline_devices_refresh =
+        vm.capabilities.manage_devices && vm.capabilities.storefront_refresh;
+    let refresh_label = vm
+        .storefront_refresh_label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(if vm.capabilities.manage_devices {
+            "Refresh devices"
+        } else {
+            "Refresh License"
+        });
 
     let mut secondary: Vec<El> = Vec::new();
     if vm.capabilities.trial {
@@ -447,7 +525,7 @@ fn panel(
         if can_act && btn.clicked() && action.is_none() {
             action = Some(LicenseAction::StartTrial);
         }
-        secondary.push(btn.el());
+        secondary.push(apply_busy(btn.el(), vm.busy));
     }
     if vm.capabilities.offline_file {
         let import_btn = button(ui, t, "license.import_file", "Import File")
@@ -462,22 +540,17 @@ fn panel(
         if can_act && copy_btn.clicked() && action.is_none() {
             action = Some(LicenseAction::CopyRequest);
         }
-        secondary.push(import_btn.el());
-        secondary.push(copy_btn.el());
+        secondary.push(apply_busy(import_btn.el(), vm.busy));
+        secondary.push(apply_busy(copy_btn.el(), vm.busy));
     }
-    if vm.capabilities.storefront_refresh {
-        let label = vm
-            .storefront_refresh_label
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Refresh License");
-        let btn = button(ui, t, "license.refresh", label)
-            .label(label)
+    if vm.capabilities.storefront_refresh && !inline_devices_refresh {
+        let btn = button(ui, t, "license.refresh", refresh_label)
+            .label(refresh_label)
             .variant(Variant::Soft);
         if can_act && btn.clicked() && action.is_none() {
             action = Some(LicenseAction::RefreshStorefront);
         }
-        secondary.push(btn.el());
+        secondary.push(apply_busy(btn.el(), vm.busy));
     }
     if vm.error_banner.is_some() || matches!(vm.status, LicenseStatusKind::Locked { .. }) {
         let retry_btn = button(ui, t, "license.retry", "Retry")
@@ -486,11 +559,23 @@ fn panel(
         if can_act && retry_btn.clicked() && action.is_none() {
             action = Some(LicenseAction::Retry);
         }
-        secondary.push(retry_btn.el());
+        secondary.push(apply_busy(retry_btn.el(), vm.busy));
     }
     if !secondary.is_empty() {
         sections.push(row(secondary).gap(t.space.s).align(Align::Center));
     }
+
+    // Build inline Devices refresh icon button before resolving confirmations so clicking it
+    // clears any pending inline deactivation confirmation on the same frame.
+    let inline_refresh_el = if inline_devices_refresh {
+        let (btn_el, hit) = refresh_btn(ui, t, "license.refresh", refresh_label);
+        if can_act && hit && action.is_none() {
+            action = Some(LicenseAction::RefreshStorefront);
+        }
+        Some(apply_busy(btn_el, vm.busy))
+    } else {
+        None
+    };
 
     // Also inspect CTA links before resolving device confirmation so clicking a link clears any
     // pending inline confirmation on the same frame.
@@ -519,8 +604,25 @@ fn panel(
         resolve_device_confirm_inputs(ui, state, vm, can_act, &mut action);
     }
 
-    if vm.capabilities.manage_devices && (!vm.devices.is_empty() || vm.show_deactivate_current) {
+    let show_standalone = show_standalone_deactivate_current(vm);
+    if vm.capabilities.manage_devices
+        && (!vm.devices.is_empty() || show_standalone || inline_refresh_el.is_some())
+    {
         let mut device_section: Vec<El> = Vec::new();
+
+        let devices_header = if let Some(refresh_el) = inline_refresh_el {
+            row([
+                container::item_heading(t, "Devices", "").min_w(0.0),
+                spacer(),
+                refresh_el,
+            ])
+            .gap(t.space.xs)
+            .align(Align::Center)
+            .id("license.devices.header")
+        } else {
+            container::item_heading(t, "Devices", "").id("license.devices.header")
+        };
+        device_section.push(devices_header);
 
         if !vm.devices.is_empty() {
             let mut device_rows = Vec::with_capacity(vm.devices.len());
@@ -532,18 +634,19 @@ fn panel(
                 } else {
                     dev.label.clone()
                 };
-                let meta = if dev.last_seen.trim().is_empty() {
+                let seen = format_last_seen(&dev.last_seen);
+                let meta = if seen.is_empty() {
                     dev.platform.clone()
                 } else if dev.platform.trim().is_empty() {
-                    dev.last_seen.clone()
+                    seen
                 } else {
-                    format!("{} · {}", dev.platform, dev.last_seen)
+                    format!("{} · {}", dev.platform, seen)
                 };
                 let mut row_items =
                     vec![container::item_heading(t, title, meta).min_w(0.0).grow(1.0)];
 
                 if confirming {
-                    row_items.push(
+                    row_items.push(apply_busy(
                         button(
                             ui,
                             t,
@@ -555,7 +658,8 @@ fn panel(
                         .tone(Tone::Danger)
                         .inline()
                         .el(),
-                    );
+                        vm.busy,
+                    ));
                     row_items.push(
                         button(
                             ui,
@@ -569,7 +673,7 @@ fn panel(
                         .el(),
                     );
                 } else {
-                    row_items.push(
+                    row_items.push(apply_busy(
                         button(
                             ui,
                             t,
@@ -581,7 +685,8 @@ fn panel(
                         .tone(Tone::Danger)
                         .inline()
                         .el(),
-                    );
+                        vm.busy,
+                    ));
                 }
 
                 device_rows.push(
@@ -594,32 +699,45 @@ fn panel(
                 );
             }
             state.devices_scroll_y = ui.scroll_y(DEVICES_SCROLL_ID);
-            let row_est = t.size.control + t.space.m + t.space.xs;
-            let list_h = (vm.devices.len() as f32 * row_est).min(t.text.body * 11.0);
-            let rows_col = col(device_rows).gap(t.space.xxs).align(Align::Stretch);
+            let max_list_h = t.text.body * 11.0;
+            let needs_gutter = vm.devices.len() > 3
+                || match (ui.rect("license.devices.rows"), ui.rect(DEVICES_SCROLL_ID)) {
+                    (Some(rows_r), Some(box_r)) => rows_r.h > box_r.h + 0.5,
+                    _ => false,
+                };
+            let mut rows_col = col(device_rows)
+                .gap(t.space.xs)
+                .align(Align::Stretch)
+                .id("license.devices.rows");
+            if needs_gutter {
+                rows_col = rows_col.pad((0.0, t.space.l, 0.0, 0.0));
+            }
             device_section.push(
                 col([rows_col])
                     .align(Align::Stretch)
-                    .scroll()
-                    .id(DEVICES_SCROLL_ID)
-                    .h(list_h)
-                    .min_h(list_h),
+                    .scroll_y()
+                    .h(Len::Fit)
+                    .max_h(max_list_h)
+                    .id(DEVICES_SCROLL_ID),
             );
         }
 
-        if vm.show_deactivate_current {
+        if show_standalone {
             let btns = if state.confirm == LicenseConfirm::DeactivateCurrent {
                 vec![
-                    button(
-                        ui,
-                        t,
-                        "license.deactivate_current.confirm",
-                        "Confirm deactivate this device",
-                    )
-                    .label("Confirm Deactivation")
-                    .variant(Variant::Solid)
-                    .tone(Tone::Danger)
-                    .el(),
+                    apply_busy(
+                        button(
+                            ui,
+                            t,
+                            "license.deactivate_current.confirm",
+                            "Confirm deactivate this device",
+                        )
+                        .label("Confirm Deactivation")
+                        .variant(Variant::Solid)
+                        .tone(Tone::Danger)
+                        .el(),
+                        vm.busy,
+                    ),
                     button(
                         ui,
                         t,
@@ -631,7 +749,7 @@ fn panel(
                     .el(),
                 ]
             } else {
-                vec![
+                vec![apply_busy(
                     button(
                         ui,
                         t,
@@ -642,16 +760,17 @@ fn panel(
                     .variant(Variant::Outline)
                     .tone(Tone::Danger)
                     .el(),
-                ]
+                    vm.busy,
+                )]
             };
             device_section.push(row(btns).gap(t.space.xs).align(Align::Center));
         }
 
-        sections.push(part(
-            t,
-            "Devices",
-            col(device_section).gap(t.space.s).align(Align::Stretch),
-        ));
+        sections.push(
+            col(device_section)
+                .gap(t.rhythm().pair)
+                .align(Align::Stretch),
+        );
     }
 
     if !link_els.is_empty() {
@@ -661,7 +780,7 @@ fn panel(
     }
 
     let el = col(sections)
-        .gap(t.space.l)
+        .gap(t.space.m)
         .align(Align::Stretch)
         .min_h(0.0)
         .grow(1.0)
@@ -698,8 +817,26 @@ pub fn license_card(
         .id("license.modal.body")
         .min_h(0.0)
         .grow(1.0);
-    let mut heading: Vec<El> = logo.into_iter().collect();
-    heading.push(modal_title(t, "License").fixed());
+    let mut heading: Vec<El> = Vec::new();
+    if let Some(mark) = logo {
+        let brand_lockup = row([
+            row([mark])
+                .align(Align::Center)
+                .fixed()
+                .id("license.header.logo"),
+            block(t.stroke.hairline, t.text.title * 0.9)
+                .fill(t.tone(Tone::Hairline))
+                .fixed()
+                .id("license.header.separator"),
+            modal_title(t, "License").fixed().id("license.title"),
+        ])
+        .gap(t.space.s)
+        .align(Align::Center)
+        .fixed();
+        heading.push(brand_lockup);
+    } else {
+        heading.push(modal_title(t, "License").fixed().id("license.title"));
+    }
     heading.push(status_line(t, &vm.status, vm.busy));
     let card = headed_card(
         t,
@@ -717,5 +854,68 @@ pub fn license_card(
         el: card,
         action,
         dismissed: dismissible && close_hit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf_kit::contrast_ratio;
+
+    #[test]
+    fn format_last_seen_strips_iso_milliseconds_and_preserves_human_strings() {
+        assert_eq!(
+            format_last_seen("2026-12-26T01:09:13.000Z"),
+            "2026-12-26 01:09 UTC"
+        );
+        assert_eq!(
+            format_last_seen("2026-12-26T01:09:13Z"),
+            "2026-12-26 01:09 UTC"
+        );
+        assert_eq!(
+            format_last_seen("2026-12-26t14:30:00.123456+00:00"),
+            "2026-12-26 14:30 UTC"
+        );
+        assert_eq!(
+            format_last_seen("2026-12-26T01:09:13+02:00"),
+            "2026-12-26 01:09+02:00"
+        );
+        assert_eq!(
+            format_last_seen("2026-12-26T01:09:13.250-05:00"),
+            "2026-12-26 01:09-05:00"
+        );
+        assert_eq!(format_last_seen("2026-12-26T01:09:13"), "2026-12-26 01:09");
+        assert_eq!(format_last_seen("2026-12-26"), "2026-12-26");
+        assert_eq!(format_last_seen("Active now"), "Active now");
+        assert_eq!(format_last_seen("2 days ago"), "2 days ago");
+        assert_eq!(format_last_seen("   "), "");
+    }
+
+    #[test]
+    fn banner_strip_tints_only_success_with_wcag_aa_contrast() {
+        for tokens in [Tokens::studio(), Tokens::graphite(), Tokens::obsidian()] {
+            let ink = tokens.tone(Tone::Ink);
+            let raised = tokens.tone(Tone::Raised);
+            let success_bg = banner_fill(&tokens, Tone::Success);
+            assert_ne!(
+                success_bg, raised,
+                "Tone::Success banner should be subtly tinted"
+            );
+            let ratio = contrast_ratio(ink, success_bg);
+            assert!(
+                ratio >= 4.5,
+                "expected >= 4.5:1 AA contrast for Tone::Success banner ink on bg, got {ratio:.2}"
+            );
+            assert_eq!(
+                banner_fill(&tokens, Tone::Danger),
+                raised,
+                "Tone::Danger banner must remain untinted Tone::Raised"
+            );
+            assert_eq!(
+                banner_fill(&tokens, Tone::Accent),
+                raised,
+                "Tone::Accent banner must remain untinted Tone::Raised"
+            );
+        }
     }
 }

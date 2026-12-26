@@ -44,6 +44,7 @@ fn full_license_vm() -> LicenseViewModel {
         },
         key_placeholder: "XXXX-XXXX-XXXX-XXXX".into(),
         error_banner: Some("Activation server unreachable".into()),
+        success_banner: None,
         info_banner: Some("Offline activation is also available.".into()),
         busy: false,
         primary_cta: Some(LicenseLinkCta {
@@ -735,7 +736,17 @@ fn license_panel_device_deactivation_requires_two_step_confirmation() {
     });
     assert_eq!(state.confirm, LicenseConfirm::None);
 
-    // Deactivate current device two-step flow.
+    // While `dev-1` (`is_current == true`) is present, standalone `license.deactivate_current`
+    // is omitted because the inline row button already deactivates this device.
+    assert!(bench.ui.rect("license.device.dev-1.deactivate").is_some());
+    assert!(bench.ui.rect("license.deactivate_current").is_none());
+
+    // Once no `is_current` row is present (e.g. offline / empty device list), standalone
+    // `license.deactivate_current` appears as a fallback with two-step confirmation.
+    vm.devices.clear();
+    bench.frame(Input::default(), &mut |ui| {
+        step(ui, &mut state, &vm, &mut last_action)
+    });
     let p = centre(bench.rect("license.deactivate_current"));
     bench.click(p, &mut |ui| step(ui, &mut state, &vm, &mut last_action));
     assert_eq!(state.confirm, LicenseConfirm::DeactivateCurrent);
@@ -1292,4 +1303,516 @@ fn copy_flash_animates_only_while_active_and_idles_when_expired() {
         col([])
     });
     assert!(!bench.ui.is_animating());
+}
+
+#[test]
+fn license_card_visual_states_render_and_export_optional_shots() {
+    use morf::prelude::Align;
+    use morf_kit_shell::matari::logo;
+
+    let cases: [(&str, LicenseViewModel); 4] = [
+        (
+            "activated_1dev",
+            LicenseViewModel {
+                status: LicenseStatusKind::Active {
+                    label: "Licensed".into(),
+                },
+                capabilities: LicenseCapabilities {
+                    manage_devices: true,
+                    storefront_refresh: true,
+                    ..LicenseCapabilities::default()
+                },
+                success_banner: Some("Activated. Thank you!".into()),
+                storefront_refresh_label: Some("Refresh devices".into()),
+                devices: vec![LicenseDeviceRow {
+                    id: "dev-1".into(),
+                    label: "Studio Workstation".into(),
+                    platform: "Linux".into(),
+                    last_seen: "2026-12-26T01:09:13.000Z".into(),
+                    is_current: true,
+                }],
+                show_deactivate_current: true,
+                ..LicenseViewModel::default()
+            },
+        ),
+        (
+            "overflow_5dev",
+            LicenseViewModel {
+                status: LicenseStatusKind::Active {
+                    label: "Licensed".into(),
+                },
+                capabilities: LicenseCapabilities {
+                    manage_devices: true,
+                    storefront_refresh: true,
+                    ..LicenseCapabilities::default()
+                },
+                info_banner: Some("ABCD1234 **** **** · 5 / 5 devices".into()),
+                storefront_refresh_label: Some("Refresh devices".into()),
+                devices: (1..=5)
+                    .map(|i| LicenseDeviceRow {
+                        id: format!("dev-{i}"),
+                        label: format!("Studio Machine {i}"),
+                        platform: if i % 2 == 0 { "macOS" } else { "Linux" }.into(),
+                        last_seen: format!("2026-12-2{i}T01:09:13.000Z"),
+                        is_current: i == 1,
+                    })
+                    .collect(),
+                show_deactivate_current: true,
+                ..LicenseViewModel::default()
+            },
+        ),
+        (
+            "offline_fallback",
+            LicenseViewModel {
+                status: LicenseStatusKind::Active {
+                    label: "Licensed".into(),
+                },
+                capabilities: LicenseCapabilities {
+                    manage_devices: true,
+                    storefront_refresh: true,
+                    ..LicenseCapabilities::default()
+                },
+                error_banner: Some("Devices: network unreachable".into()),
+                storefront_refresh_label: Some("Refresh devices".into()),
+                devices: Vec::new(),
+                show_deactivate_current: true,
+                ..LicenseViewModel::default()
+            },
+        ),
+        (
+            "locked_key",
+            LicenseViewModel {
+                status: LicenseStatusKind::Locked {
+                    headline: "Activation Required".into(),
+                    detail: "Start your free trial or enter a license key to unlock.".into(),
+                },
+                capabilities: LicenseCapabilities {
+                    online_key: true,
+                    offline_file: true,
+                    trial: true,
+                    ..LicenseCapabilities::default()
+                },
+                key_placeholder: "XXXX-XXXX-XXXX-XXXX".into(),
+                primary_cta: Some(LicenseLinkCta {
+                    label: "Buy".into(),
+                    url: "https://example.org/buy".into(),
+                }),
+                secondary_cta: Some(LicenseLinkCta {
+                    label: "Manage license".into(),
+                    url: "https://example.org/activate".into(),
+                }),
+                ..LicenseViewModel::default()
+            },
+        ),
+    ];
+
+    let themes = [
+        ("studio", Tokens::studio()),
+        ("graphite", Tokens::graphite()),
+    ];
+    let sizes = [(760.0_f32, 620.0_f32), (520.0_f32, 480.0_f32)];
+    let shot_dir = std::env::var("LICENSE_SHOTS").ok();
+    if let Some(dir) = &shot_dir {
+        std::fs::create_dir_all(dir).expect("create shot dir");
+    }
+
+    for (theme_name, tokens) in &themes {
+        for &(w, h) in &sizes {
+            for (case_name, vm) in &cases {
+                let mut state = LicenseState::new();
+                let mut bench = Bench::new((w, h));
+                bench.ui.set_color_tokens(&tokens.color_tokens());
+                bench.frame(Input::default(), &mut |ui| {
+                    let out = license_card(
+                        ui,
+                        tokens,
+                        &mut state,
+                        vm,
+                        true,
+                        Some(logo(tokens, tokens.size.icon)),
+                    );
+                    col([out.el])
+                        .align(Align::Center)
+                        .pad(tokens.space.l)
+                        .fill(tokens.tone(morf_kit::Tone::Well))
+                        .full()
+                });
+                let card = bench.rect("license.modal");
+                assert!(card.w > 100.0 && card.h > 80.0);
+                if let Some(dir) = &shot_dir {
+                    let px = bench.render(2.0);
+                    let path = format!(
+                        "{dir}/{case_name}-{theme_name}-{}x{}-px{}x{}.rgba",
+                        w as u32,
+                        h as u32,
+                        px.width(),
+                        px.height()
+                    );
+                    std::fs::write(path, px.data()).expect("write rgba shot");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn license_header_separator_and_vertical_alignment() {
+    use morf::prelude::Align;
+    use morf_kit_shell::matari::logo;
+
+    let vm = LicenseViewModel {
+        status: LicenseStatusKind::Active {
+            label: "Licensed".into(),
+        },
+        ..LicenseViewModel::default()
+    };
+    for tokens in [Tokens::studio(), Tokens::graphite()] {
+        let mut state = LicenseState::new();
+        let mut bench = Bench::new((760.0, 480.0));
+        bench.ui.set_color_tokens(&tokens.color_tokens());
+        bench.frame(Input::default(), &mut |ui| {
+            let out = license_card(
+                ui,
+                &tokens,
+                &mut state,
+                &vm,
+                true,
+                Some(logo(&tokens, tokens.size.icon)),
+            );
+            col([out.el])
+                .align(Align::Center)
+                .pad(tokens.space.l)
+                .full()
+        });
+        let r_logo = bench.rect("license.header.logo");
+        let r_sep = bench.rect("license.header.separator");
+        let r_title = bench.rect("license.title");
+        let r_dot = bench.rect("license.status.dot");
+        let r_status = bench.rect("license.status");
+        let r_close = bench.rect("license.modal.close");
+
+        assert!(
+            r_sep.w >= 0.9 && r_sep.h > 8.0,
+            "expected visible vertical hairline: {r_sep:?}"
+        );
+        assert!(r_logo.x + r_logo.w < r_sep.x && r_sep.x + r_sep.w < r_title.x);
+        assert!(r_title.x + r_title.w < r_dot.x && r_dot.x + r_dot.w < r_status.x);
+        assert!(r_status.x + r_status.w < r_close.x);
+
+        let cy = |r: morf::Rect| r.y + r.h * 0.5;
+        let base_cy = cy(r_title);
+        for (name, r) in [
+            ("logo", r_logo),
+            ("sep", r_sep),
+            ("dot", r_dot),
+            ("status", r_status),
+            ("close", r_close),
+        ] {
+            assert!(
+                (cy(r) - base_cy).abs() <= 1.0,
+                "{name} vertical center {} diverges from title center {base_cy}",
+                cy(r)
+            );
+        }
+
+        // Without a logo, no orphan hairline separator is rendered.
+        let mut bench_no_logo = Bench::new((760.0, 480.0));
+        bench_no_logo.frame(Input::default(), &mut |ui| {
+            let out = license_card(ui, &tokens, &mut state, &vm, true, None);
+            col([out.el])
+                .align(Align::Center)
+                .pad(tokens.space.l)
+                .full()
+        });
+        assert!(bench_no_logo.ui.rect("license.header.separator").is_none());
+    }
+}
+
+#[test]
+fn license_success_banner_renders_green_accent_bar() {
+    use morf::prelude::Align;
+
+    let tokens = Tokens::studio();
+    let mut state = LicenseState::new();
+    let vm = LicenseViewModel {
+        status: LicenseStatusKind::Active {
+            label: "Licensed".into(),
+        },
+        success_banner: Some("Activated. Thank you!".into()),
+        ..LicenseViewModel::default()
+    };
+    let mut bench = Bench::new((640.0, 360.0));
+    bench.ui.set_color_tokens(&tokens.color_tokens());
+    bench.frame(Input::default(), &mut |ui| {
+        let out = license_card(ui, &tokens, &mut state, &vm, true, None);
+        col([out.el])
+            .align(Align::Center)
+            .pad(tokens.space.l)
+            .full()
+    });
+    let banner = bench.rect("license.banner.success");
+    assert!(banner.w > 100.0 && banner.h > 16.0);
+    assert!(bench.ui.rect("license.banner.info").is_none());
+    assert!(bench.ui.rect("license.banner.error").is_none());
+
+    // Sample the left vertical accent bar inside the rendered frame: Tone::Success must dominate green.
+    let px = bench.render(2.0);
+    let sample_x = ((banner.x + tokens.space.s + tokens.stroke.bold * 0.5) * 2.0).round() as u32;
+    let sample_y = ((banner.y + banner.h * 0.5) * 2.0).round() as u32;
+    let rgba = px.pixel(sample_x, sample_y);
+    assert!(
+        rgba[1] > rgba[0] + 20 && rgba[1] > rgba[2] + 20,
+        "expected green success accent bar pixel at ({sample_x},{sample_y}), got {rgba:?}"
+    );
+}
+
+#[test]
+fn license_devices_refresh_icon_is_inline_and_reachable_when_devices_empty() {
+    let tokens = Tokens::studio();
+    let mut state = LicenseState::new();
+    let vm = LicenseViewModel {
+        status: LicenseStatusKind::Active {
+            label: "Licensed".into(),
+        },
+        capabilities: LicenseCapabilities {
+            manage_devices: true,
+            storefront_refresh: true,
+            ..LicenseCapabilities::default()
+        },
+        storefront_refresh_label: Some("Refresh devices".into()),
+        devices: Vec::new(),
+        show_deactivate_current: true,
+        ..LicenseViewModel::default()
+    };
+    let mut last_action = None;
+    let mut bench = Bench::new((640.0, 420.0));
+    let step = |ui: &mut Ui, state: &mut LicenseState, last_action: &mut Option<LicenseAction>| {
+        let (el, action) = license_panel(ui, &tokens, state, &vm);
+        *last_action = action;
+        col([el]).pad(tokens.space.m).full()
+    };
+
+    bench.frame(Input::default(), &mut |ui| {
+        step(ui, &mut state, &mut last_action)
+    });
+    let header = bench.rect("license.devices.header");
+    let refresh = bench.rect("license.refresh");
+    // Refresh icon button lives inside the Devices header row on the right side.
+    assert!(
+        refresh.y >= header.y - 0.5 && refresh.y + refresh.h <= header.y + header.h + 0.5,
+        "refresh icon {refresh:?} must sit inside Devices header {header:?}"
+    );
+    assert!(
+        refresh.x > header.x + header.w * 0.5,
+        "refresh icon {refresh:?} must be right-aligned on Devices header {header:?}"
+    );
+    assert!(
+        (refresh.w - refresh.h).abs() <= 1.0,
+        "refresh button should be a compact square icon button: {refresh:?}"
+    );
+
+    bench.click(centre(refresh), &mut |ui| {
+        step(ui, &mut state, &mut last_action)
+    });
+    assert_eq!(last_action, Some(LicenseAction::RefreshStorefront));
+
+    // Storefront-only refresh (manage_devices = false) keeps the text button outside Devices.
+    let shop_vm = LicenseViewModel {
+        status: LicenseStatusKind::Locked {
+            headline: "Activation Required".into(),
+            detail: "Sign in in the shop app.".into(),
+        },
+        capabilities: LicenseCapabilities {
+            manage_devices: false,
+            storefront_refresh: true,
+            ..LicenseCapabilities::default()
+        },
+        storefront_refresh_label: Some("Check Shop again".into()),
+        ..LicenseViewModel::default()
+    };
+    let mut shop_bench = Bench::new((640.0, 420.0));
+    shop_bench.frame(Input::default(), &mut |ui| {
+        let (el, _) = license_panel(ui, &tokens, &mut state, &shop_vm);
+        col([el]).pad(tokens.space.m).full()
+    });
+    assert!(shop_bench.ui.rect("license.devices.header").is_none());
+    let shop_refresh = shop_bench.rect("license.refresh");
+    assert!(
+        shop_refresh.w > shop_refresh.h * 2.0,
+        "storefront refresh should remain a full text button: {shop_refresh:?}"
+    );
+}
+
+#[test]
+fn license_devices_list_has_zero_scroll_for_one_row_and_clean_scroll_gutter_for_six() {
+    let tokens = Tokens::studio();
+    let make_devices = |n: usize| -> Vec<LicenseDeviceRow> {
+        (1..=n)
+            .map(|i| LicenseDeviceRow {
+                id: format!("dev-{i}"),
+                label: format!("Studio Machine {i}"),
+                platform: "Linux".into(),
+                last_seen: "2026-12-26T01:09:13.000Z".into(),
+                is_current: i == 1,
+            })
+            .collect()
+    };
+
+    // 1 device: natural fit, zero overflow, zero scroll, Deactivate unoccluded.
+    let mut state1 = LicenseState::new();
+    let vm1 = LicenseViewModel {
+        status: LicenseStatusKind::Active {
+            label: "Licensed".into(),
+        },
+        capabilities: LicenseCapabilities {
+            manage_devices: true,
+            storefront_refresh: true,
+            ..LicenseCapabilities::default()
+        },
+        devices: make_devices(1),
+        show_deactivate_current: true,
+        ..LicenseViewModel::default()
+    };
+    let mut bench1 = Bench::new((680.0, 520.0));
+    bench1.frame(Input::default(), &mut |ui| {
+        let (el, _) = license_panel(ui, &tokens, &mut state1, &vm1);
+        col([el]).pad(tokens.space.m).full()
+    });
+    let box1 = bench1.rect("license.devices");
+    let rows1 = bench1.rect("license.devices.rows");
+    let deact1 = bench1.rect("license.device.dev-1.deactivate");
+    assert!(
+        rows1.h <= box1.h + 0.5,
+        "1-device list must not overflow: rows={rows1:?} box={box1:?}"
+    );
+    assert!(
+        deact1.x + deact1.w <= box1.x + box1.w,
+        "Deactivate button must stay inside list bounds: deact={deact1:?} box={box1:?}"
+    );
+    // Wheel down over the 1-device list must leave scroll_y at 0.0 (max_scroll_y == 0).
+    bench1.frame(
+        Input {
+            pointer: morf::prelude::PointerInput {
+                pos: Some(centre(box1)),
+                ..Default::default()
+            },
+            wheel: Vec2::new(0.0, 60.0),
+            ..Input::default()
+        },
+        &mut |ui| {
+            let (el, _) = license_panel(ui, &tokens, &mut state1, &vm1);
+            col([el]).pad(tokens.space.m).full()
+        },
+    );
+    assert_eq!(bench1.ui.scroll_y("license.devices"), 0.0);
+
+    // 6 devices: capped at max_h, scrolls smoothly, right gutter clears Deactivate from scrollbar.
+    let mut state6 = LicenseState::new();
+    let vm6 = LicenseViewModel {
+        devices: make_devices(6),
+        ..vm1
+    };
+    let mut bench6 = Bench::new((680.0, 520.0));
+    bench6.frame(Input::default(), &mut |ui| {
+        let (el, _) = license_panel(ui, &tokens, &mut state6, &vm6);
+        col([el]).pad(tokens.space.m).full()
+    });
+    let box6 = bench6.rect("license.devices");
+    let rows6 = bench6.rect("license.devices.rows");
+    let deact6 = bench6.rect("license.device.dev-1.deactivate");
+    assert!(
+        rows6.h > box6.h + 10.0,
+        "6-device list should overflow and scroll: rows={rows6:?} box={box6:?}"
+    );
+    let right_clearance = (box6.x + box6.w) - (deact6.x + deact6.w);
+    assert!(
+        right_clearance >= 10.0,
+        "scrollbar gutter must keep >= 10px clearance right of Deactivate, got {right_clearance:.2}px"
+    );
+    bench6.frame(
+        Input {
+            pointer: morf::prelude::PointerInput {
+                pos: Some(centre(box6)),
+                ..Default::default()
+            },
+            wheel: Vec2::new(0.0, 60.0),
+            ..Input::default()
+        },
+        &mut |ui| {
+            let (el, _) = license_panel(ui, &tokens, &mut state6, &vm6);
+            col([el]).pad(tokens.space.m).full()
+        },
+    );
+    assert!(
+        bench6.ui.scroll_y("license.devices") > 0.0,
+        "6-device list must scroll when wheeled"
+    );
+}
+
+#[test]
+fn license_busy_disables_all_deactivate_and_refresh_controls() {
+    let tokens = Tokens::studio();
+    let mut state = LicenseState::new();
+    let mut vm = LicenseViewModel {
+        status: LicenseStatusKind::Active {
+            label: "Licensed".into(),
+        },
+        capabilities: LicenseCapabilities {
+            manage_devices: true,
+            storefront_refresh: true,
+            ..LicenseCapabilities::default()
+        },
+        busy: true,
+        storefront_refresh_label: Some("Refresh devices".into()),
+        devices: vec![LicenseDeviceRow {
+            id: "dev-1".into(),
+            label: "Studio Workstation".into(),
+            platform: "Linux".into(),
+            last_seen: "2026-12-26T01:09:13.000Z".into(),
+            is_current: true,
+        }],
+        show_deactivate_current: true,
+        ..LicenseViewModel::default()
+    };
+
+    // Case A: inline device deactivate + inline refresh are disabled while busy.
+    let mut last_action = None;
+    let mut bench = Bench::new((640.0, 420.0));
+    bench.frame(Input::default(), &mut |ui| {
+        let (el, action) = license_panel(ui, &tokens, &mut state, &vm);
+        last_action = action;
+        col([el]).pad(tokens.space.m).full()
+    });
+    for id in ["license.refresh", "license.device.dev-1.deactivate"] {
+        let (_, _, disabled) = bench.ui.surface_flags(id).expect("surface present");
+        assert!(disabled, "{id} must be marked disabled while busy");
+        let pos = centre(bench.rect(id));
+        bench.click(pos, &mut |ui| {
+            let (el, action) = license_panel(ui, &tokens, &mut state, &vm);
+            last_action = action;
+            col([el]).pad(tokens.space.m).full()
+        });
+        assert_eq!(last_action, None, "clicking disabled {id} must emit None");
+    }
+    assert_eq!(state.confirm, LicenseConfirm::None);
+
+    // Case B: offline / empty devices -> standalone deactivate_current + refresh disabled while busy.
+    vm.devices.clear();
+    bench.frame(Input::default(), &mut |ui| {
+        let (el, action) = license_panel(ui, &tokens, &mut state, &vm);
+        last_action = action;
+        col([el]).pad(tokens.space.m).full()
+    });
+    for id in ["license.refresh", "license.deactivate_current"] {
+        let (_, _, disabled) = bench.ui.surface_flags(id).expect("surface present");
+        assert!(disabled, "{id} must be marked disabled while busy");
+        let pos = centre(bench.rect(id));
+        bench.click(pos, &mut |ui| {
+            let (el, action) = license_panel(ui, &tokens, &mut state, &vm);
+            last_action = action;
+            col([el]).pad(tokens.space.m).full()
+        });
+        assert_eq!(last_action, None, "clicking disabled {id} must emit None");
+    }
+    assert_eq!(state.confirm, LicenseConfirm::None);
 }
