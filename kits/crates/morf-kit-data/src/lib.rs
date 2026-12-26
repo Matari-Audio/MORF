@@ -115,6 +115,137 @@ impl Ballistics {
     }
 }
 
+/// Semantic token-driven colour palette for [`Meter`] and [`LevelMeter`].
+///
+/// Every colour derives strictly from [`Tokens`] (`Tone::*`), with zero hardcoded theme hex
+/// values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeterPalette {
+    /// Calibrated studio green / amber / red ramp derived from
+    /// `Tokens::tone(Tone::{Success, Warning, Danger})`.
+    #[default]
+    Studio,
+    /// Theme accent ramp (`Tone::Accent` -> `Tone::Warning` -> `Tone::Danger`).
+    Accent,
+    /// Calm neutral ramp derived from `Tone::Ink` and `Tone::Dim`.
+    Neutral,
+    /// Custom token-driven ramp tones (`low`, `mid`, `hot`, `clip`).
+    Custom {
+        low: Tone,
+        mid: Tone,
+        hot: Tone,
+        clip: Tone,
+    },
+}
+
+impl MeterPalette {
+    /// Converts this palette into a [`MeterStyle`] ramp (offset `0.0` at the hot end, `1.0` at
+    /// the floor).
+    #[must_use]
+    pub fn to_style(self) -> MeterStyle {
+        match self {
+            Self::Studio => MeterStyle {
+                ramp: vec![
+                    (0.0, Tone::Danger),
+                    (0.14, Tone::Warning),
+                    (0.34, Tone::Success),
+                    (1.0, Tone::Success),
+                ],
+                well: Tone::Well,
+                hold: Tone::Ink,
+                muted: Tone::Dim,
+            },
+            Self::Accent => MeterStyle::peak(),
+            Self::Neutral => MeterStyle {
+                ramp: vec![
+                    (0.0, Tone::Ink),
+                    (0.25, Tone::Ink),
+                    (0.65, Tone::Dim),
+                    (1.0, Tone::Dim),
+                ],
+                well: Tone::Well,
+                hold: Tone::Ink,
+                muted: Tone::Dim,
+            },
+            Self::Custom {
+                low,
+                mid,
+                hot,
+                clip,
+            } => MeterStyle {
+                ramp: vec![(0.0, clip), (0.15, hot), (0.38, mid), (1.0, low)],
+                well: Tone::Well,
+                hold: Tone::Ink,
+                muted: Tone::Dim,
+            },
+        }
+    }
+
+    /// Token tone used for the clip indicator cap at the hot end of the rail.
+    #[must_use]
+    pub const fn clip_tone(self) -> Tone {
+        match self {
+            Self::Studio | Self::Accent | Self::Neutral => Tone::Danger,
+            Self::Custom { clip, .. } => clip,
+        }
+    }
+}
+
+/// Orientation of a [`Meter`] / [`LevelMeter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeterOrientation {
+    /// Bottom-to-top vertical rail.
+    #[default]
+    Vertical,
+    /// Left-to-right bare horizontal strip with no surrounding box or chrome.
+    Horizontal,
+}
+
+/// Channel configuration and ballistics for a [`Meter`] / [`LevelMeter`].
+#[derive(Debug, Clone, Copy)]
+pub enum MeterChannels {
+    Mono(Ballistics),
+    Stereo([Ballistics; 2]),
+}
+
+impl MeterChannels {
+    #[must_use]
+    pub const fn mono(b: Ballistics) -> Self {
+        Self::Mono(b)
+    }
+
+    #[must_use]
+    pub const fn stereo(l: Ballistics, r: Ballistics) -> Self {
+        Self::Stereo([l, r])
+    }
+
+    #[must_use]
+    pub const fn is_stereo(&self) -> bool {
+        matches!(self, Self::Stereo(_))
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[Ballistics] {
+        match self {
+            Self::Mono(b) => std::slice::from_ref(b),
+            Self::Stereo(lr) => lr.as_slice(),
+        }
+    }
+
+    #[must_use]
+    pub fn animating(&self) -> bool {
+        self.as_slice().iter().any(Ballistics::animating)
+    }
+
+    #[must_use]
+    pub const fn floor(&self) -> f32 {
+        match self {
+            Self::Mono(b) => b.floor,
+            Self::Stereo([l, _]) => l.floor,
+        }
+    }
+}
+
 /// A meter's colour ramp down its rail, 0 dB at offset 0, and its well and hold tones.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeterStyle {
@@ -140,6 +271,12 @@ impl MeterStyle {
             muted: Tone::Dim,
         }
     }
+
+    /// Builds a [`MeterStyle`] from a semantic [`MeterPalette`].
+    #[must_use]
+    pub fn from_palette(palette: MeterPalette) -> Self {
+        palette.to_style()
+    }
 }
 
 impl Default for MeterStyle {
@@ -148,164 +285,400 @@ impl Default for MeterStyle {
     }
 }
 
-/// One vertical meter rail that fills its parent's height: the ramp lit below the level, the
-/// well above it, and a hairline peak hold.
+/// Unified alias for the upgraded [`Meter`] builder.
+pub type LevelMeter<'t> = Meter<'t>;
+
+/// Unified mono or stereo level meter (vertical rail or bare horizontal strip): visual-only by
+/// default, or functional when given a gain [`Self::handle`], optional dB scale ticks, and
+/// optional clip indicators.
 #[derive(Debug, Clone)]
 pub struct Meter<'t> {
     t: &'t Tokens,
-    b: Ballistics,
+    channels: MeterChannels,
     style: MeterStyle,
+    clip_tone: Tone,
     muted: bool,
-    horizontal: bool,
+    orientation: MeterOrientation,
+    db_scale: bool,
+    handle: Option<(f32, f32)>,
+    clip: [bool; 2],
+    width: Option<f32>,
 }
 
+/// Single-channel peak meter rail with the default theme-accent ramp (backwards-compatible entry
+/// point; prefer [`Meter::new`], [`Meter::mono`], or [`Meter::stereo`] for calibrated
+/// [`MeterPalette::Studio`] defaults).
 #[must_use]
 pub fn meter(t: &Tokens, b: Ballistics) -> Meter<'_> {
     Meter {
         t,
-        b,
+        channels: MeterChannels::Mono(b),
         style: MeterStyle::peak(),
+        clip_tone: Tone::Danger,
         muted: false,
-        horizontal: false,
+        orientation: MeterOrientation::Vertical,
+        db_scale: false,
+        handle: None,
+        clip: [false, false],
+        width: None,
     }
 }
 
-impl Meter<'_> {
+impl<'t> Meter<'t> {
+    /// Creates a unified meter for `channels` using [`MeterPalette::Studio`] and
+    /// [`MeterOrientation::Vertical`].
+    #[must_use]
+    pub fn new(t: &'t Tokens, channels: MeterChannels) -> Self {
+        let palette = MeterPalette::Studio;
+        Self {
+            t,
+            channels,
+            style: palette.to_style(),
+            clip_tone: palette.clip_tone(),
+            muted: false,
+            orientation: MeterOrientation::Vertical,
+            db_scale: false,
+            handle: None,
+            clip: [false, false],
+            width: None,
+        }
+    }
+
+    /// Creates a mono unified meter with [`MeterPalette::Studio`].
+    #[must_use]
+    pub fn mono(t: &'t Tokens, b: Ballistics) -> Self {
+        Self::new(t, MeterChannels::Mono(b))
+    }
+
+    /// Creates a stereo unified meter with [`MeterPalette::Studio`].
+    #[must_use]
+    pub fn stereo(t: &'t Tokens, lr: [Ballistics; 2]) -> Self {
+        Self::new(t, MeterChannels::Stereo(lr))
+    }
+
     #[must_use]
     pub fn style(mut self, s: MeterStyle) -> Self {
         self.style = s;
         self
     }
-    /// Greys the ramp and hold.
+
+    /// Applies a token-driven [`MeterPalette`].
     #[must_use]
-    pub fn muted(mut self, muted: bool) -> Self {
+    pub fn palette(mut self, palette: MeterPalette) -> Self {
+        self.style = palette.to_style();
+        self.clip_tone = palette.clip_tone();
+        self
+    }
+
+    /// Selects vertical rail or bare horizontal strip layout.
+    #[must_use]
+    pub const fn orientation(mut self, orientation: MeterOrientation) -> Self {
+        self.orientation = orientation;
+        self
+    }
+
+    /// Greys the ramp, clip cap, hold hairline, and handle.
+    #[must_use]
+    pub const fn muted(mut self, muted: bool) -> Self {
         self.muted = muted;
         self
     }
+
     /// Paints left-to-right instead of bottom-to-top.
     #[must_use]
-    pub fn horizontal(mut self, horizontal: bool) -> Self {
-        self.horizontal = horizontal;
+    pub const fn horizontal(mut self, horizontal: bool) -> Self {
+        self.orientation = if horizontal {
+            MeterOrientation::Horizontal
+        } else {
+            MeterOrientation::Vertical
+        };
         self
     }
+
+    /// Draws calibrated `0, -12, -24, -36, -48` dB reference ticks inside a vertical rail.
+    #[must_use]
+    pub const fn db_scale(mut self, on: bool) -> Self {
+        self.db_scale = on;
+        self
+    }
+
+    /// Overlays a functional gain handle line at normalized position `norm` (`0..=1`) with stroke
+    /// `thickness`: horizontal bar across a vertical rail, or vertical bar across a horizontal
+    /// strip.
+    #[must_use]
+    pub const fn handle(mut self, norm: f32, thickness: f32) -> Self {
+        self.handle = Some((norm, thickness));
+        self
+    }
+
+    /// Lights a clip indicator cap at the hot end of each channel where `clip[i]` is `true`.
+    #[must_use]
+    pub const fn clip(mut self, clip: [bool; 2]) -> Self {
+        self.clip = clip;
+        self
+    }
+
+    /// Sets the explicit width of a vertical meter rail; defaults to `t.size.rail` (mono) or
+    /// [`stereo_w`] (stereo).
+    #[must_use]
+    pub const fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
     #[must_use]
     pub fn el(self) -> El {
         self.into_el()
     }
 }
 
+fn render_meter_rail(
+    t: &Tokens,
+    b: Ballistics,
+    s: &MeterStyle,
+    muted: bool,
+    horizontal: bool,
+    clipped: bool,
+    clip_tone: Tone,
+) -> El {
+    let tone = |x: Tone| t.tone(if muted { s.muted } else { x });
+    let well = t.tone(s.well);
+    let mut ramp: Vec<(f32, morf::Color)> = s.ramp.iter().map(|&(o, x)| (o, tone(x))).collect();
+    if t.chrome.gradient_accent
+        && let Some(last) = ramp.last_mut()
+    {
+        last.1 = last.1.mix(well, 0.72);
+    }
+    let cover = b.depth(b.shown);
+    let lit = (1.0 - cover).clamp(0.0, 1.0);
+    let static_stops: Vec<ColorStop> = if horizontal {
+        ramp.iter()
+            .rev()
+            .map(|&(o, c)| ColorStop {
+                offset: (1.0 - o).clamp(0.0, 1.0),
+                rgba: c.to_linear_rgba().to_array(),
+            })
+            .collect()
+    } else {
+        ramp.iter()
+            .map(|&(offset, c)| ColorStop {
+                offset: offset.clamp(0.0, 1.0),
+                rgba: c.to_linear_rgba().to_array(),
+            })
+            .collect()
+    };
+    let corner = t.chrome.field.radius.min(t.space.xxs);
+    let well_rgba = well.to_linear_rgba().to_array();
+    let clip_color = tone(clip_tone);
+    let clip_cap = (t.stroke.bold * 1.5).max(t.space.xxs);
+    let key = static_stops
+        .iter()
+        .fold(
+            rgba_key(
+                CanvasKey::new(0x6d65_7465)
+                    .bool(horizontal)
+                    .bool(clipped)
+                    .f32(corner)
+                    .f32(lit)
+                    .f32(clip_cap)
+                    .color(clip_color)
+                    .u64(static_stops.len() as u64),
+                well_rgba,
+            ),
+            |k, s| rgba_key(k.f32(s.offset), s.rgba),
+        )
+        .finish();
+    let bar = canvas_keyed(key, move |r| {
+        let rect = Rect::new(r.x, r.y, r.w, r.h);
+        let mut bg = Path::new();
+        bg.rounded_rect(rect, corner);
+        let mut ops = Vec::with_capacity(3);
+        ops.push(Draw::fill(bg, solid(well)));
+        let mut clipped_ops = Vec::with_capacity(2);
+        if lit > 0.0 {
+            let (lit_rect, p0, p1) = if horizontal {
+                (
+                    Rect::new(r.x, r.y, lit * r.w, r.h),
+                    Point::new(r.x, r.y),
+                    Point::new(r.x + r.w, r.y),
+                )
+            } else {
+                (
+                    Rect::new(r.x, r.y + (1.0 - lit) * r.h, r.w, lit * r.h),
+                    Point::new(r.x, r.y),
+                    Point::new(r.x, r.y + r.h),
+                )
+            };
+            let mut fill_path = Path::new();
+            fill_path.rect(lit_rect);
+            clipped_ops.push(Draw::fill(
+                fill_path,
+                Paint::Gradient(Gradient::linear(p0, p1, static_stops.clone())),
+            ));
+        }
+        if clipped && r.w > 0.0 && r.h > 0.0 {
+            let cap_rect = if horizontal {
+                let cap_w = clip_cap.min(r.w);
+                Rect::new(r.x + r.w - cap_w, r.y, cap_w, r.h)
+            } else {
+                let cap_h = clip_cap.min(r.h);
+                Rect::new(r.x, r.y, r.w, cap_h)
+            };
+            let mut cap_path = Path::new();
+            cap_path.rect(cap_rect);
+            clipped_ops.push(Draw::fill(cap_path, solid(clip_color)));
+        }
+        if !clipped_ops.is_empty() {
+            if corner > 0.0 {
+                ops.push(Draw::ClipRounded {
+                    rect,
+                    radii: [corner; 4],
+                    squircle_n: 2.0,
+                    ops: clipped_ops,
+                });
+            } else {
+                ops.extend(clipped_ops);
+            }
+        }
+        ops
+    })
+    .w(Len::Pct(100.0))
+    .h(Len::Pct(100.0));
+    let mut layers = vec![bar];
+    if b.hold > b.floor {
+        let d = b.depth(b.hold);
+        if horizontal {
+            let x = (1.0 - d).clamp(0.0, 1.0);
+            layers.push(
+                row([
+                    spacer().grow(x),
+                    block(t.stroke.regular, Len::Pct(100.0)).fill(tone(s.hold)),
+                    spacer().grow(1.0 - x),
+                ])
+                .align(Align::Stretch)
+                .w(Len::Pct(100.0))
+                .h(Len::Pct(100.0)),
+            );
+        } else {
+            layers.push(at(
+                d,
+                block(Len::Pct(100.0), t.stroke.regular).fill(tone(s.hold)),
+            ));
+        }
+    }
+    stack(layers).w(Len::Pct(100.0)).h(Len::Pct(100.0))
+}
+
+fn meter_db_scale_overlay(t: &Tokens, floor: f32) -> El {
+    let part = |el: El, share: f32| el.basis(0.0).grow(share).min_h(0.0);
+    let ticks = [0, -12, -24, -36, -48].map(|db| {
+        let text = ink_text(
+            t,
+            db.to_string(),
+            Type::Micro,
+            Face::Body,
+            t.tone(Tone::Ink),
+        );
+        part(col([text]).align(Align::Center), METER_TOP_DB)
+    });
+    let scale = col(ticks).align(Align::Stretch);
+    let has_headroom = (floor - (METER_FLOOR_DB - METER_TOP_DB)).abs() < 0.5;
+    let body = if has_headroom {
+        col([part(row([]), METER_TOP_DB), part(scale, -METER_FLOOR_DB)]).align(Align::Stretch)
+    } else {
+        scale
+    };
+    body.full().pass_through()
+}
+
 impl IntoEl for Meter<'_> {
     fn into_el(self) -> El {
-        let (t, b, s, horizontal) = (self.t, self.b, &self.style, self.horizontal);
-        let tone = |x: Tone| t.tone(if self.muted { s.muted } else { x });
-        let well = t.tone(s.well);
-        let mut ramp: Vec<(f32, morf::Color)> = s.ramp.iter().map(|&(o, x)| (o, tone(x))).collect();
-        if t.chrome.gradient_accent
-            && let Some(last) = ramp.last_mut()
-        {
-            last.1 = last.1.mix(well, 0.72);
-        }
-        let cover = b.depth(b.shown);
-        let lit = (1.0 - cover).clamp(0.0, 1.0);
-        let static_stops: Vec<ColorStop> = if horizontal {
-            ramp.iter()
-                .rev()
-                .map(|&(o, c)| ColorStop {
-                    offset: (1.0 - o).clamp(0.0, 1.0),
-                    rgba: c.to_linear_rgba().to_array(),
-                })
-                .collect()
-        } else {
-            ramp.iter()
-                .map(|&(offset, c)| ColorStop {
-                    offset: offset.clamp(0.0, 1.0),
-                    rgba: c.to_linear_rgba().to_array(),
-                })
-                .collect()
-        };
-        let corner = t.chrome.field.radius.min(t.space.xxs);
-        let well_rgba = well.to_linear_rgba().to_array();
-        let key = static_stops
-            .iter()
-            .fold(
-                rgba_key(
-                    CanvasKey::new(0x6d65_7465)
-                        .bool(horizontal)
-                        .f32(corner)
-                        .f32(lit)
-                        .u64(static_stops.len() as u64),
-                    well_rgba,
-                ),
-                |k, s| rgba_key(k.f32(s.offset), s.rgba),
-            )
-            .finish();
-        let bar = canvas_keyed(key, move |r| {
-            let rect = Rect::new(r.x, r.y, r.w, r.h);
-            let mut bg = Path::new();
-            bg.rounded_rect(rect, corner);
-            let mut ops = Vec::with_capacity(2);
-            ops.push(Draw::fill(bg, solid(well)));
-            if lit > 0.0 {
-                let (lit_rect, p0, p1) = if horizontal {
-                    (
-                        Rect::new(r.x, r.y, lit * r.w, r.h),
-                        Point::new(r.x, r.y),
-                        Point::new(r.x + r.w, r.y),
-                    )
+        let t = self.t;
+        let horizontal = self.orientation == MeterOrientation::Horizontal;
+        let rails = match self.channels {
+            MeterChannels::Mono(b) => render_meter_rail(
+                t,
+                b,
+                &self.style,
+                self.muted,
+                horizontal,
+                self.clip[0],
+                self.clip_tone,
+            ),
+            MeterChannels::Stereo([l, r]) => {
+                let left = render_meter_rail(
+                    t,
+                    l,
+                    &self.style,
+                    self.muted,
+                    horizontal,
+                    self.clip[0],
+                    self.clip_tone,
+                )
+                .basis(0.0)
+                .grow(1.0);
+                let right = render_meter_rail(
+                    t,
+                    r,
+                    &self.style,
+                    self.muted,
+                    horizontal,
+                    self.clip[1],
+                    self.clip_tone,
+                )
+                .basis(0.0)
+                .grow(1.0);
+                if horizontal {
+                    col([left, right])
+                        .gap(t.space.hair)
+                        .align(Align::Stretch)
+                        .w(Len::Pct(100.0))
+                        .h(Len::Pct(100.0))
                 } else {
-                    (
-                        Rect::new(r.x, r.y + (1.0 - lit) * r.h, r.w, lit * r.h),
-                        Point::new(r.x, r.y),
-                        Point::new(r.x, r.y + r.h),
-                    )
-                };
-                let mut fill_path = Path::new();
-                fill_path.rect(lit_rect);
-                let lit_draw = Draw::fill(
-                    fill_path,
-                    Paint::Gradient(Gradient::linear(p0, p1, static_stops.clone())),
-                );
-                if corner > 0.0 {
-                    ops.push(Draw::ClipRounded {
-                        rect,
-                        radii: [corner; 4],
-                        squircle_n: 2.0,
-                        ops: vec![lit_draw],
-                    });
-                } else {
-                    ops.push(lit_draw);
+                    row([left, right])
+                        .gap(t.space.hair)
+                        .align(Align::Stretch)
+                        .w(Len::Pct(100.0))
+                        .h(Len::Pct(100.0))
                 }
             }
-            ops
-        })
-        .w(Len::Pct(100.0))
-        .h(Len::Pct(100.0));
-        let mut layers = vec![bar];
-        if b.hold > b.floor {
-            let d = b.depth(b.hold);
-            if horizontal {
-                let x = (1.0 - d).clamp(0.0, 1.0);
-                layers.push(
-                    row([
-                        spacer().grow(x),
-                        block(t.stroke.regular, Len::Pct(100.0)).fill(tone(s.hold)),
-                        spacer().grow(1.0 - x),
-                    ])
-                    .align(Align::Stretch)
-                    .w(Len::Pct(100.0))
-                    .h(Len::Pct(100.0)),
-                );
-            } else {
-                layers.push(at(
-                    d,
-                    block(Len::Pct(100.0), t.stroke.regular).fill(tone(s.hold)),
-                ));
-            }
+        };
+
+        let mut layers = Vec::with_capacity(3);
+        layers.push(rails);
+        if self.db_scale && !horizontal {
+            layers.push(meter_db_scale_overlay(t, self.channels.floor()));
         }
-        if horizontal {
-            stack(layers).w(Len::Pct(100.0)).h(Len::Pct(100.0))
+        if let Some((norm, thickness)) = self.handle {
+            let n = norm.clamp(0.0, 1.0);
+            let pts = if horizontal {
+                vec![(n, 0.0), (n, 1.0)]
+            } else {
+                let y = 1.0 - n;
+                vec![(0.0, y), (1.0, y)]
+            };
+            let handle_tone = if self.muted {
+                self.style.muted
+            } else {
+                Tone::Ink
+            };
+            layers.push(curve(t, pts.into(), handle_tone, thickness).pass_through());
+        }
+
+        let out = if layers.len() == 1 {
+            layers.pop().unwrap_or_else(El::empty)
         } else {
-            stack(layers).w(t.size.rail).h(Len::Pct(100.0))
+            stack(layers).w(Len::Pct(100.0)).h(Len::Pct(100.0))
+        };
+
+        if horizontal {
+            out.w(Len::Pct(100.0)).h(Len::Pct(100.0))
+        } else {
+            let w = self.width.unwrap_or_else(|| match self.channels {
+                MeterChannels::Mono(_) => t.size.rail,
+                MeterChannels::Stereo(_) => stereo_w(t),
+            });
+            out.w(w).h(Len::Pct(100.0))
         }
     }
 }
@@ -356,34 +729,20 @@ pub fn bars(t: &Tokens, levels: &[(f32, Color)], well: Tone) -> El {
 /// A left/right pair of rails a hairline apart.
 #[must_use]
 pub fn stereo(t: &Tokens, l: Ballistics, r: Ballistics, muted: bool) -> El {
-    row([meter(t, l).muted(muted).el(), meter(t, r).muted(muted).el()])
-        .gap(t.space.hair)
-        .align(Align::Stretch)
-        .w(stereo_w(t))
-        .h(Len::Pct(100.0))
+    Meter::stereo(t, [l, r])
+        .palette(MeterPalette::Accent)
+        .muted(muted)
+        .el()
 }
 
 /// A horizontal left-over-right stereo meter pair filling its parent.
 #[must_use]
 pub fn stereo_horizontal(t: &Tokens, l: Ballistics, r: Ballistics, muted: bool) -> El {
-    col([
-        meter(t, l)
-            .horizontal(true)
-            .muted(muted)
-            .el()
-            .basis(0.0)
-            .grow(1.0),
-        meter(t, r)
-            .horizontal(true)
-            .muted(muted)
-            .el()
-            .basis(0.0)
-            .grow(1.0),
-    ])
-    .gap(t.space.hair)
-    .align(Align::Stretch)
-    .w(Len::Pct(100.0))
-    .h(Len::Pct(100.0))
+    Meter::stereo(t, [l, r])
+        .palette(MeterPalette::Accent)
+        .orientation(MeterOrientation::Horizontal)
+        .muted(muted)
+        .el()
 }
 
 /// The width of a [`stereo`] pair.

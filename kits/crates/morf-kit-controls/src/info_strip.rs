@@ -178,10 +178,9 @@ pub fn report_hover(
     );
 }
 
-/// Crate-internal borrowed-string variant of [`report_hover`] used by [`crate::ValueControl`] so
-/// dynamic `.label(...)` and `.description(...)` overrides populate [`info_strip`] while keeping
-/// the exact same zero-allocation unhovered fast path.
-pub(crate) fn report_hover_str(
+/// Borrowed-string variant of [`report_hover`] for controls with dynamic `Cow` / `&str` labels
+/// and descriptions while keeping the exact same zero-allocation unhovered fast path.
+pub fn report_hover_str(
     ui: &mut Ui,
     id: impl Into<Id>,
     name: &str,

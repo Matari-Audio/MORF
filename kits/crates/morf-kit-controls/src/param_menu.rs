@@ -4,17 +4,44 @@
 //! `Shift+F10` trigger helper ([`param_menu_trigger`]), and a capability-driven menu builder
 //! ([`param_menu`]) emitting typed [`ParamMenuAction`] values.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use morf::Ui;
 use morf::geometry::Point;
-use morf::prelude::{Button, El, Id, Key};
-use morf_kit::Tokens;
+use morf::prelude::{Button, El, Id, Key, Vec2};
+use morf_kit::behavior::Cx;
+use morf_kit::{Tokens, Value, commit};
 use morf_kit_overlay::{MenuItem, MenuPlace, context_menu, heading, item, separator, submenu};
 
 /// Shared `Ui::local` slot storing the last copied normalized parameter value and display text.
 const CLIPBOARD_ID: &str = "morf.param_clipboard";
 
+const MAX_POPUP_ID_CACHE: usize = 1024;
+
+thread_local! {
+    static POPUP_IDS: RefCell<HashMap<Id, Id>> = RefCell::new(HashMap::new());
+}
+
+/// Zero-alloc-on-hit interned `"{base}:menu"` popup id matching `morf_kit_overlay::context_menu`.
+fn menu_popup_id(base: Id) -> Id {
+    POPUP_IDS.with(|cache| {
+        if let Some(&id) = cache.borrow().get(&base) {
+            return id;
+        }
+        let id = Id::of(&format!("{}:menu", base.as_str()));
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_POPUP_ID_CACHE {
+            map.clear();
+        }
+        map.insert(base, id);
+        id
+    })
+}
+
+/// Clipboard storing the last copied normalized parameter value and formatted display text.
 #[derive(Debug, Clone, Default, PartialEq)]
-struct ParamClipboard {
+pub struct ParamClipboard {
     copied: Option<CopiedParam>,
 }
 
@@ -24,32 +51,54 @@ struct CopiedParam {
     text: String,
 }
 
+impl ParamClipboard {
+    /// Creates an empty parameter clipboard.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { copied: None }
+    }
+
+    /// Stores `(norm, text)`, clamping finite values into `0.0..=1.0` and normalizing non-finite
+    /// values to `0.0`.
+    pub fn copy(&mut self, norm: f64, text: impl Into<String>) {
+        let clean = if norm.is_finite() {
+            norm.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.copied = Some(CopiedParam {
+            norm: clean,
+            text: text.into(),
+        });
+    }
+
+    /// Returns the stored `(norm, text)`, if any.
+    #[must_use]
+    pub fn copied(&self) -> Option<(f64, &str)> {
+        self.copied.as_ref().map(|c| (c.norm, c.text.as_str()))
+    }
+
+    /// Clears the clipboard.
+    pub fn clear(&mut self) {
+        self.copied = None;
+    }
+}
+
 /// Stores `(norm, text)` in the shared parameter clipboard so any control in the same `Ui` can
 /// paste it via [`param_menu`].
 pub fn copy_param(ui: &mut Ui, norm: f64, text: impl Into<String>) {
-    let clean = if norm.is_finite() {
-        norm.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    ui.local::<ParamClipboard>(CLIPBOARD_ID).copied = Some(CopiedParam {
-        norm: clean,
-        text: text.into(),
-    });
+    ui.local::<ParamClipboard>(CLIPBOARD_ID).copy(norm, text);
 }
 
 /// Returns the last copied `(norm, text)` stored in the shared parameter clipboard, if any.
 #[must_use]
 pub fn copied_param(ui: &mut Ui) -> Option<(f64, &str)> {
-    ui.local::<ParamClipboard>(CLIPBOARD_ID)
-        .copied
-        .as_ref()
-        .map(|c| (c.norm, c.text.as_str()))
+    ui.local::<ParamClipboard>(CLIPBOARD_ID).copied()
 }
 
 /// Clears the shared parameter clipboard.
 pub fn clear_param_clipboard(ui: &mut Ui) {
-    ui.local::<ParamClipboard>(CLIPBOARD_ID).copied = None;
+    ui.local::<ParamClipboard>(CLIPBOARD_ID).clear();
 }
 
 /// MIDI Learn state shown inside [`param_menu`].
@@ -138,8 +187,11 @@ pub struct ParamMenuCaps<'a, E = ()> {
 }
 
 impl<E> Default for ParamMenuCaps<'_, E> {
+    /// Safe parameter-menu defaults with `exact_entry: false` so controls without an inline text
+    /// editor (such as meters or glyph toggles) do not offer a dead `"Enter Value..."` row.
+    /// Opt in explicitly via [`Self::exact_entry`]`(true)` for inline-editable controls.
     fn default() -> Self {
-        Self::new()
+        Self::new().exact_entry(false)
     }
 }
 
@@ -405,4 +457,208 @@ pub fn param_menu<E>(
         copy_param(ui, norm, text);
     }
     (el, picked)
+}
+
+/// Generic right-click / `Shift+F10` parameter context-menu controller eliminating per-editor
+/// menu state, trigger polling, and `Reset` / `Copy` / `Paste` / `EnterExact` dispatch
+/// boilerplate.
+#[derive(Debug, Clone)]
+pub struct ParamMenu<P: Copy + Eq> {
+    pub open: bool,
+    pub target: Option<P>,
+    pub pos: Vec2,
+    pub clipboard: ParamClipboard,
+}
+
+impl<P: Copy + Eq> Default for ParamMenu<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P: Copy + Eq> ParamMenu<P> {
+    /// Creates a closed parameter menu controller with an empty clipboard.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            open: false,
+            target: None,
+            pos: Vec2::new(0.0, 0.0),
+            clipboard: ParamClipboard::new(),
+        }
+    }
+
+    /// Returns `true` while the menu is open on a target parameter.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open && self.target.is_some()
+    }
+
+    /// Returns the currently targeted parameter while the menu is open.
+    #[must_use]
+    pub const fn target(&self) -> Option<P> {
+        if self.open { self.target } else { None }
+    }
+
+    /// Closes the menu and clears its active target.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.target = None;
+    }
+
+    /// Opens the menu for `target` at screen-space `pos`.
+    pub fn open_at(&mut self, target: P, pos: Point) {
+        self.open = true;
+        self.target = Some(target);
+        self.pos = Vec2::new(pos.x, pos.y);
+    }
+
+    /// Polls [`param_menu_trigger`] across `(param, id)` pairs in a single pass.
+    ///
+    /// Returns `true` if a control triggered the menu on this frame (so callers can dismiss other
+    /// popovers or overlays).
+    pub fn poll(&mut self, ui: &Ui, ids: impl IntoIterator<Item = (P, Id)>) -> bool {
+        let mut opened = false;
+        for (param, id) in ids {
+            if let Some(anchor) = param_menu_trigger(ui, id) {
+                self.open_at(param, anchor);
+                opened = true;
+            }
+        }
+        opened
+    }
+
+    /// Polls [`param_menu_trigger`] for a single `(param, id)` pair.
+    pub fn poll_one(&mut self, ui: &Ui, param: P, id: impl Into<Id>) -> bool {
+        if let Some(anchor) = param_menu_trigger(ui, id) {
+            self.open_at(param, anchor);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Renders the menu for the active target `v`, automatically handling `Reset`, `Copy`,
+    /// `Paste`, and `EnterExact` via [`morf_kit::commit`], [`ParamClipboard`], and
+    /// [`Cx::queue_edit`], while trapping keyboard focus inside the open popup.
+    ///
+    /// Pass [`ParamMenuCaps::default()`] (where `exact_entry` is `false` by default) for controls
+    /// without an inline editor, or opt in via `.exact_entry(true)` for inline-editable controls.
+    ///
+    /// Returns `(Some(el), picked)` while open (or `(None, picked)` on the frame an action closes
+    /// the menu), forwarding any non-handled actions such as `ToggleLock`, `ToggleFine`,
+    /// `ToggleSnap`, `MidiLearn*`, or `Mod*` back to the caller.
+    pub fn render_for(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        id: impl Into<Id>,
+        v: &mut (impl Value + ?Sized),
+        caps: ParamMenuCaps<'_, ()>,
+    ) -> (Option<El>, Option<ParamMenuAction<()>>) {
+        self.render_for_with(ui, t, id, v, caps, std::iter::empty())
+    }
+
+    /// Like [`Self::render_for`], additionally appending `custom_rows` and returning any
+    /// picked [`ParamMenuAction`] (including custom, lock/fine/snap, MIDI learn, or modulation
+    /// actions) alongside the optional overlay element.
+    pub fn render_for_with<E>(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        id: impl Into<Id>,
+        mut v: &mut (impl Value + ?Sized),
+        caps: ParamMenuCaps<'_, E>,
+        custom_rows: impl IntoIterator<Item = MenuItem<ParamMenuAction<E>>>,
+    ) -> (Option<El>, Option<ParamMenuAction<E>>) {
+        let id = id.into();
+        if !self.is_open() {
+            let mut closed = false;
+            let _ = param_menu::<E>(
+                ui,
+                t,
+                id,
+                &mut closed,
+                Point::new(0.0, 0.0),
+                ParamMenuCaps::default(),
+            );
+            self.open = false;
+            self.target = None;
+            return (None, None);
+        }
+
+        // Seed shared Ui clipboard from controller clipboard if the Ui slot is empty.
+        if copied_param(ui).is_none()
+            && let Some((norm, text)) = self.clipboard.copied()
+        {
+            copy_param(ui, norm, text);
+        }
+
+        let norm = v.norm();
+        let default_norm = v.default_norm();
+        let text = v.text();
+        let label = v.label();
+        let at_default = caps.at_default || (norm - default_norm).abs() <= 1e-4;
+        let exact_entry = caps.exact_entry && v.can_parse();
+
+        let header = caps
+            .header
+            .or_else(|| (!label.is_empty()).then_some(label.as_ref()));
+        let current = caps.current.unwrap_or((norm, text.as_str()));
+
+        let mut extra = caps.extra;
+        extra.extend(custom_rows);
+
+        let effective = ParamMenuCaps {
+            header,
+            current: Some(current),
+            reset: caps.reset,
+            at_default,
+            exact_entry,
+            copy_paste: caps.copy_paste,
+            locked: caps.locked,
+            fine: caps.fine,
+            snap: caps.snap,
+            midi_learn: caps.midi_learn,
+            mod_routes: caps.mod_routes,
+            extra,
+        };
+
+        let (el, picked) = param_menu(
+            ui,
+            t,
+            id,
+            &mut self.open,
+            Point::new(self.pos.x, self.pos.y),
+            effective,
+        );
+
+        if self.open {
+            ui.trap_focus(menu_popup_id(id));
+        } else {
+            self.target = None;
+        }
+
+        match &picked {
+            Some(ParamMenuAction::Reset) => {
+                commit(&mut v, default_norm);
+                ui.request_frame();
+            }
+            Some(ParamMenuAction::Copy) => {
+                let (cn, ct) = current;
+                copy_param(ui, cn, ct);
+                self.clipboard.copy(cn, ct);
+            }
+            Some(ParamMenuAction::Paste(pasted)) => {
+                commit(&mut v, *pasted);
+                ui.request_frame();
+            }
+            Some(ParamMenuAction::EnterExact) => {
+                Cx::new(ui).queue_edit(v.hit_id().join("value"), text);
+            }
+            _ => {}
+        }
+
+        (self.open.then_some(el), picked)
+    }
 }

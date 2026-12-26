@@ -12,6 +12,7 @@ mod button;
 mod choice;
 mod info_strip;
 mod knob;
+mod meter_box;
 mod param_menu;
 mod signal_glyph;
 mod slider;
@@ -25,16 +26,23 @@ pub use button::{
     segmented_with_ids, stepped, toggle,
 };
 pub use choice::{Choice, ChoiceOption, choice, choice_value, option};
-pub use info_strip::{ParamHintFlags, ParamMeta, hover_tip_line, info_strip, report_hover};
+pub use info_strip::{
+    ParamHintFlags, ParamMeta, hover_tip_line, info_strip, report_hover, report_hover_str,
+};
 pub use knob::{
     DialGlyph, Knob, KnobArc, KnobBody, KnobCaptions, KnobFace, KnobStyle, KnobValuePill,
     MAX_TICKS, Pointer, knob, knob_disabled, knob_face, knob_with, split_spans,
 };
+pub use meter_box::{MeterBox, MeterBoxOutput, meter_box};
 pub use morf_kit::{ModReach, ModSpan, Polarity, Tokens, Tone, Value};
-pub use morf_kit_data::{S2_ICONS_TTF, S2Icon, s2_icon_font};
+pub use morf_kit_data::{
+    LevelMeter, Meter, MeterChannels, MeterOrientation, MeterPalette, S2_ICONS_TTF, S2Icon,
+    s2_icon_font,
+};
 pub use param_menu::{
-    MidiLearnMenuState, ParamMenuAction, ParamMenuCaps, ParamModRoute, clear_param_clipboard,
-    copied_param, copy_param, param_menu, param_menu_custom, param_menu_trigger,
+    MidiLearnMenuState, ParamClipboard, ParamMenu, ParamMenuAction, ParamMenuCaps, ParamModRoute,
+    clear_param_clipboard, copied_param, copy_param, param_menu, param_menu_custom,
+    param_menu_trigger,
 };
 pub use signal_glyph::{SignalGlyph, mod_iris, signal_glyph, signal_trace};
 pub use slider::{
@@ -43,8 +51,8 @@ pub use slider::{
     slider_face, vslider, wedge,
 };
 pub use studio_chrome::{
-    audio_toggle_btn, close_btn, module_header, mono_stereo_pair, power_toggle_btn, refresh_btn,
-    reset_btn, s2_glyph, s2_icon_btn, s2_toggle_btn, settings_btn,
+    audio_toggle_btn, close_btn, glyph_toggle, module_header, mono_stereo_pair, power_toggle_btn,
+    refresh_btn, reset_btn, s2_glyph, s2_icon_btn, s2_toggle_btn, settings_btn, stereo_mono_toggle,
 };
 pub use value_control::{
     ControlFace, ControlSize, EditTrigger, Modulation, ReadoutMode, ValueControl, bar_slider,

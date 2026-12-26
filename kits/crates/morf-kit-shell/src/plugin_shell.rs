@@ -1,11 +1,16 @@
-//! The frame every plugin editor stands in: a top bar, a stage, docked panels and one overlay.
+//! The frame every plugin editor stands in: a top bar, a stage, docked panels, an optional
+//! docked footer, and one overlay.
 
 use morf::Ui;
-use morf::prelude::{Align, El, Id, Len, col, row, stack};
+use morf::prelude::{Align, El, Id, Len, block, col, row, stack};
 use morf_kit::{
-    Face, Inverted, Switch, Symbol, Tokens, Tone, Type, container, ink_text, power_button, symbol,
+    Face, Inverted, Role, Skin, Switch, Symbol, Tokens, Tone, Type, Value, container, flip,
+    ink_text, power_button, symbol,
 };
-use morf_kit_controls::{Variant, button, choice};
+use morf_kit_controls::{
+    AudioGlyph, ParamHintFlags, S2Icon, Variant, audio_glyph, button, choice, report_hover_str,
+    s2_glyph,
+};
 use morf_kit_overlay::{Dock, DockPanel, dock};
 
 /// What was pressed in a [`ShellBar`]. A bypass needs no action: its switch has already moved.
@@ -21,6 +26,8 @@ pub enum ShellAction {
     Compare,
     Undo,
     Redo,
+    /// The `?` help button: opens or toggles the guided tour / quick-start help.
+    Help,
     Settings,
 }
 
@@ -47,10 +54,14 @@ pub struct ShellBar<'a> {
     id: Id,
     title: String,
     brand: Option<El>,
+    start_items: Vec<El>,
     preset: Option<Preset>,
+    middle: Option<El>,
     compare: Option<bool>,
     history: Option<History>,
     bypass: Option<&'a mut dyn Switch>,
+    bypass_value: Option<&'a mut dyn Value>,
+    help: bool,
     settings: bool,
     trailing: Vec<El>,
 }
@@ -97,16 +108,21 @@ impl std::fmt::Debug for ShellBar<'_> {
 ///
 /// Handle the action before building a modal, and the modal opens on the frame of the press. The
 /// parts are `"{id}::brand"`, `"::presets"`, `"::prev"`, `"::next"`, `"::ab"`, `"::undo"`,
-/// `"::redo"`, `"::power"` and `"::settings"`.
+/// `"::redo"`, `"::power"`, `"::help"`, and `"::settings"`, while the three layout zones carry
+/// stable tour anchor IDs `"bar::start"`, `"bar::middle"`, and `"bar::end"`.
 pub fn shell_bar<'a>(id: impl Into<Id>, title: impl Into<String>) -> ShellBar<'a> {
     ShellBar {
         id: id.into(),
         title: title.into(),
         brand: None,
+        start_items: Vec::new(),
         preset: None,
+        middle: None,
         compare: None,
         history: None,
         bypass: None,
+        bypass_value: None,
+        help: false,
         settings: false,
         trailing: Vec::new(),
     }
@@ -118,12 +134,27 @@ impl<'a> ShellBar<'a> {
         self.brand = Some(logo);
         self
     }
-    /// The loaded preset between previous and next, with a dot while it is `dirty`.
+    /// Extra control placed right beside the brand button inside `"bar::start"` (for example mode
+    /// tabs or view selectors).
+    pub fn start(mut self, el: El) -> Self {
+        self.start_items.push(el);
+        self
+    }
+    /// The loaded preset between previous and next, with a dot while it is `dirty`. Mutually
+    /// exclusive with [`Self::middle`].
     pub fn preset(mut self, name: impl Into<String>, dirty: bool) -> Self {
         self.preset = Some(Preset {
             name: name.into(),
             dirty,
         });
+        self.middle = None;
+        self
+    }
+    /// Custom centered widget placed inside `"bar::middle"` (for example a custom preset trigger
+    /// bar). Mutually exclusive with [`Self::preset`].
+    pub fn middle(mut self, el: El) -> Self {
+        self.middle = Some(el);
+        self.preset = None;
         self
     }
     /// The A/B switch, showing B when `second`.
@@ -139,6 +170,20 @@ impl<'a> ShellBar<'a> {
     /// A power button over the plugin's bypass, a `bool` or a bound param.
     pub fn bypass(mut self, bypassed: &'a mut dyn Switch) -> Self {
         self.bypass = Some(bypassed);
+        self.bypass_value = None;
+        self
+    }
+    /// A [`Value`]-bound bypass toggle rendering [`AudioGlyph::Power`] (lit when active, dim when
+    /// bypassed), using `bypassed.hit_id()` for right-click parameter menus and automatically
+    /// reporting `"Bypass"` (`"Active"` / `"Bypassed"`) to [`morf_kit_controls::info_strip`].
+    pub fn bypass_value(mut self, bypassed: &'a mut dyn Value) -> Self {
+        self.bypass_value = Some(bypassed);
+        self.bypass = None;
+        self
+    }
+    /// Adds a `?` help button (`S2Icon::Help`, id `"{id}::help"`) emitting [`ShellAction::Help`].
+    pub fn help(mut self) -> Self {
+        self.help = true;
         self
     }
     pub fn settings(mut self) -> Self {
@@ -166,9 +211,13 @@ impl<'a> ShellBar<'a> {
         if brand.clicked() {
             action = Some(ShellAction::Brand);
         }
+        let mut start_els = Vec::with_capacity(1 + self.start_items.len());
+        start_els.push(brand.el());
+        start_els.extend(self.start_items);
 
-        let mut middle = Vec::with_capacity(3);
-        if let Some(preset) = self.preset {
+        let middle_els = if let Some(custom) = self.middle {
+            vec![custom]
+        } else if let Some(preset) = self.preset {
             let mut step = |ui: &mut Ui, part, mark, name, does| {
                 let (el, hit) = mark_button(ui, t, id.join(part), mark, name, true);
                 if hit {
@@ -185,17 +234,23 @@ impl<'a> ShellBar<'a> {
                 action = Some(ShellAction::Presets);
             }
             let ink = name.ink();
-            let label = ink_text(t, preset.name, Type::Label, Face::Body, ink).lines(1);
-            let mut face = vec![label.min_w(0.0)];
+            let label = ink_text(t, preset.name, Type::Label, Face::Body, ink)
+                .lines(1)
+                .min_w(0.0)
+                .shrink(1.0);
+            let mut face = vec![label];
             if preset.dirty {
-                face.push(morf_kit::dot(t, Tone::Accent));
+                face.push(morf_kit::dot(t, Tone::Accent).fixed());
             }
-            face.push(symbol(t, Symbol::Down, ink));
-            let face = row(face).gap(gap).align(Align::Center);
-            middle.extend([prev, name.content(face).el(), next]);
-        }
+            face.push(symbol(t, Symbol::Down, ink).fixed());
+            let face = row(face).gap(gap).align(Align::Center).min_w(0.0);
+            let preset_btn = name.content(face).el().min_w(0.0).shrink(1.0).clip();
+            vec![prev.fixed(), preset_btn, next.fixed()]
+        } else {
+            Vec::new()
+        };
 
-        let mut end = Vec::with_capacity(6 + self.trailing.len());
+        let mut end = Vec::with_capacity(7 + self.trailing.len());
         if let Some(live) = self.compare {
             let mut slot = live;
             let ab = choice(id.join("ab"), &mut slot)
@@ -222,6 +277,41 @@ impl<'a> ShellBar<'a> {
         if let Some(bypassed) = self.bypass {
             let mut on = Inverted(bypassed);
             end.push(power_button(ui, t, id.join("power"), "Power", &mut on).0);
+        } else if let Some(mut bypassed) = self.bypass_value {
+            let pid = bypassed.hit_id();
+            let is_bypassed = flip(ui, &mut bypassed);
+            let active = !is_bypassed;
+            let desc = bypassed.description();
+            let btn = button(ui, t, pid, if active { "Bypass" } else { "Turn on" })
+                .variant(Variant::Soft)
+                .tone(Tone::Ink)
+                .role("switch")
+                .picture(t.size.control, |t, _| {
+                    audio_glyph(t, AudioGlyph::Power, active)
+                });
+            report_hover_str(
+                ui,
+                pid,
+                "Bypass",
+                desc.as_ref(),
+                ParamHintFlags::MENU,
+                |buf| buf.push_str(if active { "Active" } else { "Bypassed" }),
+                None,
+            );
+            end.push(btn.el());
+        }
+        if self.help {
+            let help_id = id.join("help");
+            let help_btn = button(ui, t, help_id, "Help")
+                .variant(Variant::Soft)
+                .tone(Tone::Ink)
+                .picture(t.size.control, |t, ink| {
+                    s2_glyph(t, S2Icon::Help, ink, t.size.icon)
+                });
+            if help_btn.clicked() {
+                action = Some(ShellAction::Help);
+            }
+            end.push(help_btn.el().tip("Help (?)"));
         }
         if self.settings {
             let part = id.join("settings");
@@ -236,8 +326,48 @@ impl<'a> ShellBar<'a> {
             ui.request_frame();
         }
 
-        let zone = |els: Vec<El>| row(els).gap(gap).align(Align::Center);
-        let el = container::bar_centered(t, brand.el(), zone(middle), zone(end)).id(id);
+        let start = row(start_els)
+            .gap(gap)
+            .align(Align::Center)
+            .fixed()
+            .id("bar::start");
+        let middle = row(middle_els)
+            .gap(gap)
+            .align(Align::Center)
+            .min_w(0.0)
+            .id("bar::middle");
+        let end = row(end)
+            .gap(gap)
+            .align(Align::Center)
+            .fixed()
+            .id("bar::end");
+
+        let el = if let (Some(sr), Some(er)) = (ui.rect("bar::start"), ui.rect("bar::end")) {
+            let r = t.rhythm();
+            let pad_x = r.group;
+            let min_gap = t.space.xs;
+            let left_pad = (er.w - sr.w).max(0.0);
+            let right_pad = (sr.w - er.w).max(0.0);
+            let left_gap = block(0.0, 0.0)
+                .basis(min_gap + left_pad)
+                .grow(1.0)
+                .shrink(10_000.0)
+                .min_w(min_gap);
+            let right_gap = block(0.0, 0.0)
+                .basis(min_gap + right_pad)
+                .grow(1.0)
+                .shrink(10_000.0)
+                .min_w(min_gap);
+            let body = row([start, left_gap, middle, right_gap, end]).align(Align::Center);
+            Skin::new(Role::Group)
+                .apply(t, body.pad((pad_x, r.pair)))
+                .id(id)
+        } else {
+            // Request one follow-up frame so 0-Hz hosts settle immediately onto measured slack
+            // centering once start/end zone rects exist.
+            ui.request_frame();
+            container::bar_centered(t, start, middle, end).id(id)
+        };
         ShellBarOutput { el, action }
     }
 }
@@ -272,22 +402,25 @@ pub struct PluginShell<'a> {
     dock: Dock<'a>,
     id: Id,
     top: Option<El>,
+    footer: Option<El>,
     overlay: Option<El>,
     seams: bool,
 }
 
-/// `stage` under a bar, between docked panels, below at most one overlay. It fills the window and
-/// paints its background. The example is at [`shell_bar`].
+/// `stage` under a bar, between docked panels, above an optional footer, below at most one
+/// overlay. It fills the window and paints its background. The example is at [`shell_bar`].
 ///
 /// The dock is `"{id}::dock"`; its panels are named as in [`dock`]. Calling [`PluginShell::seams`]
 /// squares the full-bleed top bar and adds quiet structural hairlines (`"{id}::top-seam"` and
-/// fixed panel `"::seam"` boundaries).
+/// fixed panel `"::seam"` boundaries). Calling [`PluginShell::footer`] docks a bottom strip below
+/// the stage separated by a quiet structural hairline (`"{id}::footer-seam"`).
 pub fn plugin_shell<'a>(id: impl Into<Id>, stage: El) -> PluginShell<'a> {
     let id = id.into();
     PluginShell {
         dock: dock(id.join("dock"), stage),
         id,
         top: None,
+        footer: None,
         overlay: None,
         seams: false,
     }
@@ -313,6 +446,12 @@ impl<'a> PluginShell<'a> {
         self.dock = self.dock.bottom(panel);
         self
     }
+    /// Docks `el` along the bottom of the stage (for example [`morf_kit_controls::info_strip`]),
+    /// separated from the workspace above by a quiet flush hairline (`"{id}::footer-seam"`).
+    pub fn footer(mut self, el: El) -> Self {
+        self.footer = Some(el);
+        self
+    }
     /// What covers everything else: the output of [`crate::PluginShellOverlay::render_with`].
     pub fn overlay(mut self, overlay: Option<El>) -> Self {
         self.overlay = overlay;
@@ -335,7 +474,7 @@ impl<'a> PluginShell<'a> {
         .grow(1.0)
         .basis(0.0)
         .min_h(0.0);
-        let mut parts = Vec::with_capacity(3);
+        let mut parts = Vec::with_capacity(5);
         if let Some(top) = self.top {
             if self.seams {
                 parts.push(top.radius(0.0));
@@ -350,6 +489,15 @@ impl<'a> PluginShell<'a> {
             }
         }
         parts.push(dock);
+        if let Some(footer) = self.footer {
+            parts.push(
+                morf_kit::rule(t)
+                    .fixed()
+                    .pass_through()
+                    .id(self.id.join("footer-seam")),
+            );
+            parts.push(footer.fixed());
+        }
         let body = col(parts).align(Align::Stretch).w(Len::Fill).h(Len::Fill);
         let layers = std::iter::once(body.full()).chain(self.overlay);
         stack(layers)

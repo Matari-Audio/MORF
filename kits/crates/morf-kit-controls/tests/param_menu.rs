@@ -5,10 +5,11 @@
 use morf::geometry::Point;
 use morf::prelude::{Button, El, Input, Key, KeyPress, Mods, PointerInput, Ui, Vec2, block, col};
 use morf_kit::Tokens;
-use morf_kit::testing::{Bench, Host};
+use morf_kit::testing::{Bench, Host, Recorder};
 use morf_kit_controls::{
-    MidiLearnMenuState, ParamMenuAction, ParamMenuCaps, ParamModRoute, clear_param_clipboard,
-    copied_param, copy_param, param_menu, param_menu_custom, param_menu_trigger,
+    MidiLearnMenuState, ParamMenu, ParamMenuAction, ParamMenuCaps, ParamModRoute,
+    clear_param_clipboard, copied_param, copy_param, param_menu, param_menu_custom,
+    param_menu_trigger,
 };
 
 fn page(el: El) -> El {
@@ -425,4 +426,387 @@ fn at_default_and_locked_disable_mutating_actions() {
     h.go(copy_pos, &mut build);
     drop(build);
     assert_eq!(got, vec![ParamMenuAction::Copy]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DemoParam {
+    Cutoff,
+    Drive,
+}
+
+#[test]
+fn param_menu_controller_polls_resets_copies_pastes_and_dismisses_on_escape() {
+    let t = Tokens::studio();
+    let mut cutoff = Recorder::new("cutoff", 0.75);
+    cutoff.default = 0.25;
+    let mut drive = Recorder::new("drive", 0.40);
+    drive.default = 0.10;
+    let mut menu = ParamMenu::<DemoParam>::new();
+    let mut poll_opens = 0usize;
+    let mut last_action: Option<ParamMenuAction<()>> = None;
+
+    let step = |ui: &mut Ui,
+                menu: &mut ParamMenu<DemoParam>,
+                cutoff: &mut Recorder,
+                drive: &mut Recorder,
+                poll_opens: &mut usize,
+                last_action: &mut Option<ParamMenuAction<()>>| {
+        if menu.poll(
+            ui,
+            [
+                (DemoParam::Cutoff, morf::prelude::Id::of("cutoff")),
+                (DemoParam::Drive, morf::prelude::Id::of("drive")),
+            ],
+        ) {
+            *poll_opens += 1;
+        }
+        let target = menu.target().unwrap_or(DemoParam::Cutoff);
+        let active_val: &mut dyn morf_kit::Value = match target {
+            DemoParam::Cutoff => cutoff,
+            DemoParam::Drive => drive,
+        };
+        let (overlay, picked) = menu.render_for(
+            ui,
+            &t,
+            "pm",
+            active_val,
+            ParamMenuCaps::default().locked(false),
+        );
+        if picked.is_some() {
+            *last_action = picked;
+        }
+        let mut kids = vec![
+            block(100.0, 24.0).id("cutoff"),
+            block(100.0, 24.0).id("drive"),
+        ];
+        kids.extend(overlay);
+        page(col(kids).gap(8.0))
+    };
+
+    let mut h = Host::new(&mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    assert!(!menu.is_open());
+
+    // 1. Right-click cutoff -> opens menu on DemoParam::Cutoff.
+    // Default caps omit "Enter Value...":
+    // 0 header, 1 reset, 2 sep, 3 copy, 4 paste, 5 sep, 6 Lock Parameter
+    let cut_pt = h.centre("cutoff");
+    h.button(Button::Secondary, true, cut_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    h.button(Button::Secondary, false, cut_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    assert!(menu.is_open());
+    assert_eq!(menu.target(), Some(DemoParam::Cutoff));
+    assert_eq!(poll_opens, 1);
+    let scene = format!("{:?}", h.bench.ui.scene().commands);
+    assert!(
+        !scene.contains("Enter Value..."),
+        "ParamMenuCaps::default() must omit Enter Value... unless opted in"
+    );
+
+    // Copy Value (row 3).
+    let copy_pt = h.centre("pm:3");
+    h.click(copy_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    assert!(!menu.is_open());
+    assert_eq!(menu.clipboard.copied().map(|(n, _)| n), Some(0.75));
+
+    // 2. Right-click drive -> Paste Value (row 4) commits 0.75 onto drive.
+    let drv_pt = h.centre("drive");
+    h.button(Button::Secondary, true, drv_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    h.button(Button::Secondary, false, drv_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    assert_eq!(menu.target(), Some(DemoParam::Drive));
+    let paste_pt = h.centre("pm:4");
+    h.click(paste_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    assert!(!menu.is_open());
+
+    // 3. Right-click cutoff -> Reset to Default (row 1) commits 0.25 onto cutoff.
+    h.button(Button::Secondary, true, cut_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    h.button(Button::Secondary, false, cut_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    let reset_pt = h.centre("pm:1");
+    h.click(reset_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    assert!(!menu.is_open());
+
+    // 4. Right-click drive -> Pick non-handled Lock Parameter (row 6) -> forwarded to caller.
+    h.button(Button::Secondary, true, drv_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    h.button(Button::Secondary, false, drv_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    let lock_pt = h.centre("pm:6");
+    h.click(lock_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    assert_eq!(last_action, Some(ParamMenuAction::ToggleLock));
+
+    // 5. Right-click drive -> Escape dismisses menu cleanly.
+    h.button(Button::Secondary, true, drv_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    h.button(Button::Secondary, false, drv_pt, &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    assert!(menu.is_open());
+    h.key(Key::Escape, "", &mut |ui| {
+        step(
+            ui,
+            &mut menu,
+            &mut cutoff,
+            &mut drive,
+            &mut poll_opens,
+            &mut last_action,
+        )
+    });
+    assert!(!menu.is_open());
+    assert_eq!(menu.target(), None);
+
+    assert!((drive.norm - 0.75).abs() < 1e-6, "pasted norm onto drive");
+    assert!((cutoff.norm - 0.25).abs() < 1e-6, "reset cutoff to default");
+    assert!(cutoff.bracketed());
+    assert!(drive.bracketed());
+}
+
+#[test]
+fn param_menu_exact_entry_opt_in_queues_edit_and_respects_at_default_epsilon() {
+    let t = Tokens::studio();
+    // Value within 1e-4 of default (f32 rounding tolerance) disables Reset automatically.
+    let mut cutoff = Recorder::new("cutoff", 0.75005);
+    cutoff.default = 0.75;
+    let mut menu = ParamMenu::<DemoParam>::new();
+    let mut picked_action = None;
+
+    let step = |ui: &mut Ui,
+                menu: &mut ParamMenu<DemoParam>,
+                cutoff: &mut Recorder,
+                picked_action: &mut Option<ParamMenuAction<()>>| {
+        menu.poll_one(ui, DemoParam::Cutoff, "cutoff");
+        let (overlay, picked) = menu.render_for(
+            ui,
+            &t,
+            "pm_ex",
+            cutoff,
+            ParamMenuCaps::default().exact_entry(true),
+        );
+        if picked.is_some() {
+            *picked_action = picked;
+        }
+        let mut kids = vec![block(100.0, 24.0).id("cutoff")];
+        kids.extend(overlay);
+        page(col(kids))
+    };
+
+    let mut h = Host::new(&mut |ui| step(ui, &mut menu, &mut cutoff, &mut picked_action));
+    let cut_pt = h.centre("cutoff");
+    h.button(Button::Secondary, true, cut_pt, &mut |ui| {
+        step(ui, &mut menu, &mut cutoff, &mut picked_action)
+    });
+    h.button(Button::Secondary, false, cut_pt, &mut |ui| {
+        step(ui, &mut menu, &mut cutoff, &mut picked_action)
+    });
+    assert!(menu.is_open());
+
+    // Row 0: header, Row 1: Reset (disabled because within 1e-4 of default), Row 2: Enter Value...
+    let reset_pt = h.centre("pm_ex:1");
+    h.click(reset_pt, &mut |ui| {
+        step(ui, &mut menu, &mut cutoff, &mut picked_action)
+    });
+    assert!(
+        menu.is_open(),
+        "Reset within 1e-4 epsilon of default must stay disabled"
+    );
+
+    let enter_pt = h.centre("pm_ex:2");
+    h.click(enter_pt, &mut |ui| {
+        step(ui, &mut menu, &mut cutoff, &mut picked_action)
+    });
+    assert_eq!(picked_action, Some(ParamMenuAction::EnterExact));
+    let queued = morf_kit::behavior::Cx::new(&mut h.bench.ui)
+        .take_queued_edit(morf::prelude::Id::of("cutoff").join("value"));
+    assert_eq!(
+        queued.as_deref(),
+        Some("0.75"),
+        "EnterExact must queue inline edit on hit_id.join(\"value\")"
+    );
+}
+
+#[test]
+fn param_menu_traps_tab_focus_while_open_and_releases_on_escape() {
+    let t = Tokens::studio();
+    let mut cutoff = Recorder::new("cutoff", 0.6);
+    let mut menu = ParamMenu::<DemoParam>::new();
+
+    let step = |ui: &mut Ui, menu: &mut ParamMenu<DemoParam>, cutoff: &mut Recorder| {
+        menu.poll_one(ui, DemoParam::Cutoff, "cutoff");
+        let bg = morf_kit_controls::button(ui, &t, "bg_btn", "Background").el();
+        let target = block(100.0, 24.0)
+            .control(morf::prelude::A11y::new("Cutoff", "slider"))
+            .id("cutoff");
+        let (overlay, _) = menu.render_for(ui, &t, "pm_trap", cutoff, ParamMenuCaps::default());
+        let mut kids = vec![bg, target];
+        kids.extend(overlay);
+        page(col(kids).gap(8.0))
+    };
+
+    let mut h = Host::new(&mut |ui| step(ui, &mut menu, &mut cutoff));
+    let cut_pt = h.centre("cutoff");
+    h.button(Button::Secondary, true, cut_pt, &mut |ui| {
+        step(ui, &mut menu, &mut cutoff)
+    });
+    h.button(Button::Secondary, false, cut_pt, &mut |ui| {
+        step(ui, &mut menu, &mut cutoff)
+    });
+    assert!(menu.is_open());
+
+    // Tabbing repeatedly while open must never escape to background controls.
+    for _ in 0..6 {
+        h.key(Key::Tab, "", &mut |ui| step(ui, &mut menu, &mut cutoff));
+        assert_ne!(
+            h.bench.ui.focus_key(),
+            Some("bg_btn"),
+            "Tab must not escape open ParamMenu to background button"
+        );
+        assert_ne!(
+            h.bench.ui.focus_key(),
+            Some("cutoff"),
+            "Tab must not escape open ParamMenu to background target"
+        );
+    }
+
+    // Escape closes the menu and releases the focus trap.
+    h.key(Key::Escape, "", &mut |ui| step(ui, &mut menu, &mut cutoff));
+    assert!(!menu.is_open());
+    let mut reached_bg = false;
+    for _ in 0..4 {
+        h.key(Key::Tab, "", &mut |ui| step(ui, &mut menu, &mut cutoff));
+        if h.bench.ui.focus_key() == Some("bg_btn") {
+            reached_bg = true;
+            break;
+        }
+    }
+    assert!(
+        reached_bg,
+        "after Escape dismisses ParamMenu, Tab must reach background controls again"
+    );
 }

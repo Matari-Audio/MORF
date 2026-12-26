@@ -7,11 +7,12 @@ use morf::prelude::{A11y, Align, Color, El, Id, Justify, Ui, row, spacer};
 use morf::raw::{CanvasKey, canvas_keyed};
 use morf_kit::paint::{fill_at, outline};
 use morf_kit::plane::{self, Emphasis, Role, State};
-use morf_kit::{Tokens, Tone, activated};
+use morf_kit::{Tokens, Tone, Value, activated, flip};
 use morf_kit_data::{S2Icon, s2_icon_font};
 
 use crate::audio_glyph::{AudioGlyph, audio_glyph};
 use crate::button::{Variant, button};
+use crate::info_strip::{ParamHintFlags, report_hover_str};
 
 /// Renders an official Apache-2.0 Adobe Spectrum 2 glyph from [`s2_icon_font()`], optically
 /// centered inside a `size × size` square in `color`.
@@ -167,6 +168,83 @@ pub fn power_toggle_btn(
     chrome_btn_shell(ui, t, id, tip, active, |t, ink| {
         morf_kit::symbol(t, morf_kit::Symbol::Power, ink)
     })
+}
+
+/// Flat `Variant::Soft` / `Tone::Ink` switch toggle bound to `v` rendering a procedural
+/// [`AudioGlyph`].
+///
+/// Toggles via atomic [`morf_kit::commit`] (through [`morf_kit::flip`]), sets ARIA role
+/// `"switch"`, and automatically reports hover state to [`crate::info_strip`] without hardcoding
+/// a `.tip(...)` popup (callers without an info strip may chain `.tip(...)` on the returned `El`).
+#[must_use]
+pub fn glyph_toggle(
+    ui: &mut Ui,
+    t: &Tokens,
+    mut v: &mut (impl Value + ?Sized),
+    glyph: AudioGlyph,
+) -> El {
+    let id = v.hit_id();
+    let on = flip(ui, &mut v);
+    let label = v.label();
+    let desc = v.description();
+    let btn = button(ui, t, id, label.as_ref())
+        .variant(Variant::Soft)
+        .tone(Tone::Ink)
+        .role("switch")
+        .picture(t.size.control, |t, _| audio_glyph(t, glyph, on));
+    report_hover_str(
+        ui,
+        id,
+        label.as_ref(),
+        desc.as_ref(),
+        ParamHintFlags::MENU,
+        |buf| buf.push_str(&v.text()),
+        None,
+    );
+    btn.el()
+}
+
+/// Single-button Stereo / Mono monitoring toggle (`role("switch")`) bound to a boolean `mono`
+/// [`Value`].
+///
+/// Renders dim [`AudioGlyph::Stereo`] when stereo (`norm < 0.5`) and lit [`AudioGlyph::Mono`]
+/// when mono (`norm >= 0.5`), toggles atomically via [`morf_kit::flip`], and reports `"Stereo"` /
+/// `"Mono"` to [`crate::info_strip`] with zero hardcoded `.tip(...)`.
+#[must_use]
+pub fn stereo_mono_toggle(ui: &mut Ui, t: &Tokens, mut v: &mut (impl Value + ?Sized)) -> El {
+    let id = v.hit_id();
+    let mono = flip(ui, &mut v);
+    let glyph = if mono {
+        AudioGlyph::Mono
+    } else {
+        AudioGlyph::Stereo
+    };
+    let label = v.label();
+    let desc = v.description();
+    let accessible = if label.is_empty() {
+        if mono { "Mono" } else { "Stereo" }
+    } else {
+        label.as_ref()
+    };
+    let btn = button(ui, t, id, accessible)
+        .variant(Variant::Soft)
+        .tone(Tone::Ink)
+        .role("switch")
+        .picture(t.size.control, |t, _| audio_glyph(t, glyph, mono));
+    report_hover_str(
+        ui,
+        id,
+        if label.is_empty() {
+            "Output Mode"
+        } else {
+            label.as_ref()
+        },
+        desc.as_ref(),
+        ParamHintFlags::MENU,
+        |buf| buf.push_str(if mono { "Mono" } else { "Stereo" }),
+        None,
+    );
+    btn.el()
 }
 
 /// Compact adjacent `[Stereo | Mono]` icon buttons using [`AudioGlyph::Stereo`] and

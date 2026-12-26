@@ -20,6 +20,8 @@
 //! }
 //! ```
 
+use std::path::{Path, PathBuf};
+
 use morf::Ui;
 use morf::prelude::{
     A11y, Align, El, GridTrack, Id, Justify, Key, Mods, Rect, block, col, grid, row, spacer, stack,
@@ -163,6 +165,31 @@ pub fn inspect_pressed(ui: &Ui) -> bool {
     !ui.focus_is_text() && ui.keys().iter().any(|k| is_inspect_key(k.key, k.mods))
 }
 
+/// Environment variable set by headless UI contract runners to suppress first-run auto-open.
+const CONTRACT_CHILD_ENV: &str = "MOOSE_MORF_UI_CONTRACT_CHILD";
+
+fn parse_env_bool(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" | "force" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn read_seen_flag(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("seen = true")
+            || trimmed.eq_ignore_ascii_case("seen = 1")
+    })
+}
+
 /// Where a tour is.
 #[derive(Debug, Clone, Default)]
 pub struct TourState {
@@ -174,9 +201,33 @@ pub struct TourState {
     drawn: Option<usize>,
     /// Frames spent waiting for a target that is not laid out.
     waited: u8,
+    /// Queued first-run auto-open waiting for blocking overlays to clear.
+    pending_auto_open: bool,
+    /// Optional path storing the per-user first-run seen marker.
+    seen_file: Option<PathBuf>,
 }
 
 impl TourState {
+    /// Creates a tour state with optional per-user first-run persistence at `seen_file`.
+    ///
+    /// Auto-open is suppressed when `seen_file` is `None` (headless tests / non-persisted hosts)
+    /// or when `MOOSE_MORF_UI_CONTRACT_CHILD` is set. When `env_override` names an environment
+    /// variable set to `1/true/yes/on/force` or `0/false/no/off`, that value overrides the
+    /// persisted seen state.
+    #[must_use]
+    pub fn with_first_run(seen_file: Option<PathBuf>, env_override: Option<&str>) -> Self {
+        if seen_file.is_none() || std::env::var_os(CONTRACT_CHILD_ENV).is_some() {
+            return Self::default();
+        }
+        let seen = seen_file.as_deref().is_some_and(read_seen_flag);
+        let pending_auto_open = env_override.and_then(parse_env_bool).unwrap_or(!seen);
+        Self {
+            pending_auto_open,
+            seen_file,
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub const fn is_open(&self) -> bool {
         self.open
@@ -185,17 +236,49 @@ impl TourState {
     pub const fn step(&self) -> usize {
         self.step
     }
+    /// Returns `true` when the tour is open and the current step targets an element id starting
+    /// with `region`.
+    #[must_use]
+    pub fn lights(&self, steps: &[TourStep], region: &str) -> bool {
+        self.open
+            && steps
+                .get(self.step)
+                .and_then(|s| s.target)
+                .is_some_and(|id| id.starts_with(region))
+    }
+    /// Opens the tour on first run once `suppressed` (for example an open shell modal) clears.
+    /// Returns `true` on the call that opens the tour.
+    pub const fn maybe_auto_open(&mut self, suppressed: bool) -> bool {
+        if self.pending_auto_open && !suppressed {
+            self.open_at(0);
+            true
+        } else {
+            false
+        }
+    }
     /// Opens the tour at `step`. Prefer [`Self::open_on`] where there is a frame.
     pub const fn open_at(&mut self, step: usize) {
         self.open = true;
         self.step = step;
         self.drawn = None;
         self.waited = 0;
+        self.pending_auto_open = false;
     }
     /// Opens the tour at `step`. The key that did it does not also step on.
     pub fn open_on(&mut self, ui: &Ui, step: usize) {
         self.open_at(step);
         self.hold_keys(ui);
+    }
+    /// Toggles the tour: closes it (and records the first-run seen marker) if open, otherwise
+    /// opens at `step`. Returns whether the tour is now open.
+    pub fn toggle_on(&mut self, ui: &Ui, step: usize) -> bool {
+        if self.open {
+            self.close();
+            false
+        } else {
+            self.open_on(ui, step);
+            true
+        }
     }
     /// Opens the tour on the smallest region under the pointer, or at its start.
     ///
@@ -223,8 +306,29 @@ impl TourState {
             .unwrap_or(0);
         self.open_on(ui, step);
     }
-    pub const fn close(&mut self) {
+    /// Handles the `?` inspect shortcut when not typing in a text field, opening the tour on the
+    /// region under the pointer. Returns `true` when triggered so callers can close other
+    /// overlays.
+    pub fn handle_inspect_key(&mut self, ui: &Ui, steps: &[TourStep]) -> bool {
+        if inspect_pressed(ui) {
+            self.open_for_hover(ui, steps);
+            true
+        } else {
+            false
+        }
+    }
+    /// Persists the first-run seen marker (when configured via [`Self::with_first_run`]) and
+    /// clears any queued auto-open.
+    pub fn mark_seen(&mut self) {
+        self.pending_auto_open = false;
+        if let Some(path) = &self.seen_file {
+            let _ = moose_core::file::write(path, "seen = true\n");
+        }
+    }
+    /// Closes the tour and persists the first-run seen marker if configured.
+    pub fn close(&mut self) {
         self.open = false;
+        self.mark_seen();
     }
     /// Leaves the keys of this frame to someone else, such as a menu that is open over the tour.
     pub fn hold_keys(&mut self, ui: &Ui) {

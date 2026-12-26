@@ -480,3 +480,67 @@ fn what_is_lit_is_untouched_and_the_rest_is_blurred_and_dark() {
     assert!(sharp > 100.0 && soft < 0.15 * sharp, "{sharp} to {soft}");
     assert!(dark < 0.75 * bright, "{bright} to {dark}");
 }
+
+#[test]
+fn tour_state_lifecycle_helpers_persist_first_run_and_handle_shortcuts() {
+    let dir = std::env::temp_dir().join(format!("morf-tour-lifecycle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let marker = dir.join("tour_seen.txt");
+
+    // 1. None path never auto-opens (headless / test mode).
+    let mut headless = TourState::with_first_run(None, None);
+    assert!(!headless.maybe_auto_open(false));
+    assert!(!headless.is_open());
+
+    // 2. First run waits while suppressed (modal open), auto-opens once clear, persists on close.
+    let mut first = TourState::with_first_run(Some(marker.clone()), None);
+    assert!(!first.maybe_auto_open(true));
+    assert!(!first.is_open());
+    assert!(first.maybe_auto_open(false));
+    assert!(first.is_open());
+    assert!(first.lights(STEPS, "top"));
+    assert!(!first.lights(STEPS, "low"));
+    first.close();
+    assert!(!first.is_open());
+
+    // 3. Second instance reads persisted seen marker and does not auto-open.
+    let mut second = TourState::with_first_run(Some(marker), None);
+    assert!(!second.maybe_auto_open(false));
+    assert!(!second.is_open());
+
+    // 4. toggle_on and handle_inspect_key work cleanly on a live Ui frame.
+    let mut s = Stage::new(SIZE);
+    let mut state = TourState::default();
+    let target = centre(s.bench.rect("low"));
+    let mut toggled_open = false;
+    let mut inspected = false;
+    s.bench.frame(
+        Input {
+            pointer: morf::prelude::PointerInput {
+                pos: Some(target),
+                ..Default::default()
+            },
+            keys: vec![morf::prelude::KeyPress {
+                key: morf::prelude::Key::Char('?'),
+                mods: morf::prelude::Mods::default(),
+            }],
+            ..Input::default()
+        },
+        &mut |ui| {
+            inspected = state.handle_inspect_key(ui, STEPS);
+            morf::prelude::El::empty()
+        },
+    );
+    assert!(inspected);
+    assert!(state.is_open());
+    assert!(state.lights(STEPS, "low"));
+
+    s.bench.frame(Input::default(), &mut |ui| {
+        toggled_open = state.toggle_on(ui, 0);
+        morf::prelude::El::empty()
+    });
+    assert!(!toggled_open);
+    assert!(!state.is_open());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

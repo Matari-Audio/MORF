@@ -231,3 +231,255 @@ fn shell_squares_top_bar_and_joins_top_and_left_seams() {
         "top-left corner {corner:?} should match bar surface {bar_fill:?}"
     );
 }
+
+#[test]
+fn plugin_shell_footer_docks_below_stage_with_flush_hairline() {
+    let t = Tokens::studio();
+    let h = Host::sized(SIZE, &mut |ui: &mut Ui| {
+        let bar = shell_bar("s", "Filter").settings().show(ui, &t);
+        let stage = block(10.0, 10.0).full().id("stage");
+        let foot = morf_kit_controls::info_strip(ui, &t, "Ready").id("footer");
+        plugin_shell("s", stage)
+            .seams()
+            .top(bar.el)
+            .footer(foot)
+            .el(ui, &t)
+    });
+    let stage = h.bench.rect("stage");
+    let seam = h.bench.rect("s::footer-seam");
+    let footer = h.bench.rect("footer");
+    assert_eq!(
+        (seam.x, seam.y, seam.w, seam.h),
+        (0.0, stage.y + stage.h, SIZE.0, t.stroke.hairline)
+    );
+    assert!((footer.y - (seam.y + seam.h)).abs() < 0.5);
+    assert!((footer.y + footer.h - SIZE.1).abs() < 0.5);
+    assert!((footer.w - SIZE.0).abs() < 0.5);
+}
+
+#[test]
+fn upgraded_shell_bar_start_middle_help_bypass_value_and_narrow_centering() {
+    let t = Tokens::studio();
+    let mut bypass = Recorder::new("bypass", 0.0);
+    let mut actions = Vec::new();
+
+    let mut build = |ui: &mut Ui| {
+        let bar = shell_bar("s", "Synth")
+            .start(block(160.0, 24.0).id("mode_tabs"))
+            .middle(block(140.0, 24.0).id("custom_presets"))
+            .bypass_value(&mut bypass)
+            .help()
+            .settings()
+            .show(ui, &t);
+        actions.extend(bar.action);
+        let foot = morf_kit_controls::info_strip(ui, &t, "Idle");
+        plugin_shell("s", El::empty())
+            .seams()
+            .top(bar.el)
+            .footer(foot)
+            .el(ui, &t)
+    };
+
+    // Narrow viewport where wide start tabs would collide under naive equal-sides centering.
+    let narrow = (520.0, 320.0);
+    let mut h = Host::sized(narrow, &mut build);
+    // Run second frame so measured slack centering activates using bar::start/middle/end rects.
+    h.bench.frame(Default::default(), &mut build);
+
+    let start_r = h.bench.rect("bar::start");
+    let mid_r = h.bench.rect("bar::middle");
+    let end_r = h.bench.rect("bar::end");
+    assert!(start_r.x >= 0.0);
+    assert!(
+        start_r.x + start_r.w <= mid_r.x + 0.5,
+        "start must not overlap middle on narrow viewport: start={start_r:?}, mid={mid_r:?}"
+    );
+    assert!(
+        mid_r.x + mid_r.w <= end_r.x + 0.5,
+        "middle must not overlap end on narrow viewport: mid={mid_r:?}, end={end_r:?}"
+    );
+    assert!(
+        end_r.x + end_r.w <= narrow.0 + 0.5,
+        "end must stay inside narrow viewport: end={end_r:?}"
+    );
+
+    // Help button emits ShellAction::Help.
+    let help_pt = h.centre("s::help");
+    h.click(help_pt, &mut build);
+
+    // Value-bound bypass button toggles atomically and reports Active/Bypassed to info_strip.
+    let bypass_pt = h.centre("bypass");
+    h.go(bypass_pt, &mut build);
+    let active_scene = format!("{:?}", h.bench.ui.scene().commands);
+    assert!(
+        active_scene.contains("\"Active\""),
+        "unbypassed power button must report Active"
+    );
+    h.click(bypass_pt, &mut build);
+    h.go(bypass_pt, &mut build);
+    let bypassed_scene = format!("{:?}", h.bench.ui.scene().commands);
+    assert!(
+        bypassed_scene.contains("\"Bypassed\""),
+        "bypassed power button must report Bypassed"
+    );
+
+    drop(build);
+    assert_eq!(actions, [ShellAction::Help]);
+    assert_eq!(bypass.calls, [Call::Begin, Call::Set(1.0), Call::End]);
+}
+
+#[test]
+fn shell_bar_long_preset_shrinks_without_pushing_settings_past_bar_edge() {
+    let t = Tokens::studio();
+    let long_name = "Ultra Wide Vintage Analog Tape Saturation & Chorus Pad (01234)";
+    assert_eq!(long_name.len(), 62);
+
+    for width in [640.0_f32, 480.0_f32] {
+        let mut bypass = Recorder::new("bypass", 0.0);
+        let mut build = |ui: &mut Ui| {
+            let bar = shell_bar("s", "Filter")
+                .preset(long_name, true)
+                .compare(false)
+                .history(true, true)
+                .bypass(&mut bypass)
+                .help()
+                .settings()
+                .show(ui, &t);
+            plugin_shell("s", El::empty()).top(bar.el).el(ui, &t)
+        };
+        let mut h = Host::sized((width, 320.0), &mut build);
+        assert!(
+            h.bench.ui.is_animating(),
+            "w={width}: unmeasured frame 1 must request follow-up settle frame"
+        );
+        // Check settled measured frames (frame 2 and frame 3 fixed-point stability).
+        for frame in 2..=3 {
+            h.bench.frame(Default::default(), &mut build);
+            let start = h.bench.rect("bar::start");
+            let mid = h.bench.rect("bar::middle");
+            let end = h.bench.rect("bar::end");
+            let settings = h.bench.rect("s::settings");
+            assert!(
+                start.x >= 0.0 && start.x + start.w <= mid.x + 0.5,
+                "w={width} f={frame}: start={start:?} overlaps mid={mid:?}"
+            );
+            assert!(
+                mid.x + mid.w <= end.x + 0.5,
+                "w={width} f={frame}: mid={mid:?} overlaps end={end:?}"
+            );
+            assert!(
+                end.x + end.w <= width + 0.5 && settings.x + settings.w <= width + 0.5,
+                "w={width} f={frame}: settings={settings:?} / end={end:?} overflowed bar width {width}"
+            );
+        }
+        assert!(
+            !h.bench.ui.is_animating(),
+            "w={width}: bar must settle to 0-Hz idle once measured"
+        );
+    }
+}
+
+#[test]
+fn shell_bar_centers_within_its_own_width_inside_wider_viewport() {
+    let t = Tokens::studio();
+    let mut build = |ui: &mut Ui| {
+        let bar = shell_bar("s", "Synth")
+            .preset("Init", false)
+            .settings()
+            .show(ui, &t);
+        morf::prelude::row([bar.el.w(500.0)]).w(1200.0).h(120.0)
+    };
+    let mut h = Host::sized((1200.0, 120.0), &mut build);
+    // Run frame 2 so measured slack centering runs using bar's own 500 px rect.
+    h.bench.frame(Default::default(), &mut build);
+
+    let bar_r = h.bench.rect("s");
+    let mid_r = h.bench.rect("bar::middle");
+    let end_r = h.bench.rect("bar::end");
+    assert!(
+        (bar_r.w - 500.0).abs() < 1.0,
+        "outer bar should be 500 px wide: {bar_r:?}"
+    );
+    let mid_center = mid_r.x + mid_r.w * 0.5;
+    let bar_center = bar_r.x + bar_r.w * 0.5;
+    assert!(
+        (mid_center - bar_center).abs() < 1.5,
+        "middle must center on bar ({bar_center}), not viewport (600): mid={mid_r:?}"
+    );
+    assert!(
+        end_r.x + end_r.w <= bar_r.x + bar_r.w + 0.5,
+        "end zone must stay inside 500 px bar: end={end_r:?}, bar={bar_r:?}"
+    );
+}
+
+#[test]
+fn shell_bar_settles_in_one_frame_across_preset_changes_and_resizes() {
+    let t = Tokens::studio();
+    let long_name = "Ultra Wide Vintage Analog Tape Saturation & Chorus Pad (01234)";
+    assert_eq!(long_name.len(), 62);
+
+    // Exercise both ew > sw (compact start) and sw > ew (wide start tabs).
+    for wide_start in [false, true] {
+        let mut preset: &str = "Init";
+        let mut bypass = Recorder::new("bypass", 0.0);
+        let step = |ui: &mut Ui, preset: &str, bypass: &mut Recorder| {
+            let mut bar = shell_bar("s", "Filter");
+            if wide_start {
+                bar = bar.start(block(140.0, 24.0).id("wide_tabs"));
+            }
+            let out = bar
+                .preset(preset, true)
+                .compare(false)
+                .history(true, true)
+                .bypass(bypass)
+                .help()
+                .settings()
+                .show(ui, &t);
+            plugin_shell("s", El::empty()).top(out.el).el(ui, &t)
+        };
+
+        let mut h = Host::sized((640.0, 320.0), &mut |ui| step(ui, preset, &mut bypass));
+        // Settle initial boot measurement once.
+        h.bench
+            .frame(Default::default(), &mut |ui| step(ui, preset, &mut bypass));
+
+        let transitions: &[(&str, f32, &str)] = &[
+            (long_name, 640.0, "Init -> 62-char at 640"),
+            ("Init", 640.0, "62-char -> Init at 640"),
+            (long_name, 1200.0, "Init -> 62-char at 1200"),
+            (long_name, 640.0, "resize 1200 -> 640"),
+            (long_name, 480.0, "resize 640 -> 480"),
+            (long_name, 1200.0, "resize 480 -> 1200"),
+        ];
+
+        for &(next_preset, next_w, label) in transitions {
+            preset = next_preset;
+            h.bench.size = (next_w, 320.0);
+
+            // First frame after preset/size change.
+            h.bench
+                .frame(Default::default(), &mut |ui| step(ui, preset, &mut bypass));
+            let first_mid = h.bench.rect("bar::middle");
+            let first_end = h.bench.rect("bar::end");
+            let first_start = h.bench.rect("bar::start");
+            assert!(
+                first_start.x + first_start.w <= first_mid.x + 0.5
+                    && first_mid.x + first_mid.w <= first_end.x + 0.5
+                    && first_end.x + first_end.w <= next_w + 0.5,
+                "wide_start={wide_start} [{label}] frame 1 overflow/overlap: start={first_start:?} mid={first_mid:?} end={first_end:?}"
+            );
+
+            // Second frame (settled reference) must already match frame 1 within 0.5 px.
+            h.bench
+                .frame(Default::default(), &mut |ui| step(ui, preset, &mut bypass));
+            let settled_mid = h.bench.rect("bar::middle");
+            let settled_end = h.bench.rect("bar::end");
+            assert!(
+                (first_mid.x - settled_mid.x).abs() < 0.5
+                    && (first_mid.w - settled_mid.w).abs() < 0.5
+                    && (first_end.x - settled_end.x).abs() < 0.5,
+                "wide_start={wide_start} [{label}] crept between frame 1 and frame 2: first_mid={first_mid:?} settled_mid={settled_mid:?} first_end={first_end:?} settled_end={settled_end:?}"
+            );
+        }
+    }
+}

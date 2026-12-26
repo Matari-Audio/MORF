@@ -1,10 +1,10 @@
 //! What stands beside a plot and floats over it: the output meter with its handle, and the tags
 //! that name what is pointed at.
 
-use morf::prelude::{A11y, Align, Cursor, El, Len, Vec2, col, row, stack};
+use morf::prelude::{A11y, Align, Cursor, El, Len, Vec2};
 use morf_kit::{Face, Tokens, Tone, Type, container, ink_text};
 
-use crate::{Ballistics, curve, stereo};
+use crate::{Ballistics, Meter, MeterPalette};
 
 /// The highest and the lowest level on a [`level_meter`], in dB.
 pub const METER_TOP_DB: f32 = 12.0;
@@ -32,24 +32,12 @@ pub fn level_meter(
     width: f32,
     handle: f32,
 ) -> El {
-    let mut wide = t.clone();
-    wide.size.rail = 0.5 * (width - t.space.hair);
-    let part = |el: El, share: f32| el.basis(0.0).grow(share).min_h(0.0);
-    let scale = [0, -12, -24, -36, -48].map(|db| {
-        let ink = t.tone(Tone::Ink);
-        let text = ink_text(t, db.to_string(), Type::Micro, Face::Body, ink);
-        part(col([text]).align(Align::Center), METER_TOP_DB)
-    });
-    let scale = col(scale).align(Align::Stretch);
-    let scale = [part(row([]), METER_TOP_DB), part(scale, -METER_FLOOR_DB)];
-    let y = 1.0 - gain.clamp(0.0, 1.0);
-    let handle = curve(t, vec![(0.0, y), (1.0, y)].into(), Tone::Ink, handle);
-    let layers = [
-        stereo(&wide, left, right, false),
-        col(scale).align(Align::Stretch).full().pass_through(),
-        handle,
-    ];
-    stack(layers)
+    Meter::stereo(t, [left, right])
+        .palette(MeterPalette::Accent)
+        .width(width)
+        .db_scale(true)
+        .handle(gain, handle)
+        .el()
         .cursor(Cursor::NsResize)
         .control(A11y::new("Output level", "slider"))
         .h(Len::Fill)

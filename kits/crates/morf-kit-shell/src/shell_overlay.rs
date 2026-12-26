@@ -52,6 +52,10 @@ impl ShellModal {
 
 /// Single-slot modal state coordinating mutually exclusive shell surfaces so opening one modal
 /// automatically closes any other.
+///
+/// New editors using standard About / Settings / Diagnostics surfaces should prefer
+/// [`crate::Shell`] or `ShellWindows` (with feature `moose`), which own modal state,
+/// common settings, and native window hosting automatically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ShellOverlayState {
     pub active: ShellModal,
@@ -289,6 +293,10 @@ pub fn shell_overlay_frame(
 }
 
 /// High-level coordinator pairing [`ShellOverlayState`] with [`shell_overlay_frame`].
+///
+/// New editors hosting standard About / Settings / Diagnostics modals should prefer
+/// [`crate::Shell`] or `ShellWindows` (with feature `moose`), keeping
+/// `PluginShellOverlay` for custom modal stacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PluginShellOverlay {
     pub state: ShellOverlayState,
