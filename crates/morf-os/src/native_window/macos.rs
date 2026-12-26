@@ -805,152 +805,14 @@ pub(crate) fn high_contrast() -> bool {
     }
 }
 
-/// macOS device-dependent modifier masks from `<IOKit/hidsystem/IOLLEvent.h>`.
-const NX_DEVICELCTLKEYMASK: usize = 0x0001;
-const NX_DEVICELSHIFTKEYMASK: usize = 0x0002;
-const NX_DEVICERSHIFTKEYMASK: usize = 0x0004;
-const NX_DEVICELCMDKEYMASK: usize = 0x0008;
-const NX_DEVICERCMDKEYMASK: usize = 0x0010;
-const NX_DEVICELALTKEYMASK: usize = 0x0020;
-const NX_DEVICERALTKEYMASK: usize = 0x0040;
-const NX_DEVICERCTLKEYMASK: usize = 0x2000;
-
-/// Device-independent `NSEventModifierFlags` bit masks.
-const NS_MOD_SHIFT_MASK: usize = 1 << 17;
-const NS_MOD_CONTROL_MASK: usize = 1 << 18;
-const NS_MOD_OPTION_MASK: usize = 1 << 19;
-const NS_MOD_COMMAND_MASK: usize = 1 << 20;
-
-/// XKB keysyms emitted for stationary macOS modifier transitions (`0xFFE1..=0xFFEE`).
-const XKB_SHIFT_L: u32 = 0xFFE1;
-const XKB_SHIFT_R: u32 = 0xFFE2;
-const XKB_CONTROL_L: u32 = 0xFFE3;
-const XKB_CONTROL_R: u32 = 0xFFE4;
-const XKB_ALT_L: u32 = 0xFFE9;
-const XKB_ALT_R: u32 = 0xFFEA;
-const XKB_SUPER_L: u32 = 0xFFEB;
-const XKB_SUPER_R: u32 = 0xFFEC;
-
-/// Stack-allocated list of `(xkb_keysym, pressed)` modifier transitions from one `flagsChanged:`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ModTransitions {
-    items: [(u32, bool); 8],
-    len: usize,
-}
-
-impl ModTransitions {
-    #[inline]
-    fn push(&mut self, keysym: u32, pressed: bool) {
-        if self.len < self.items.len() {
-            self.items[self.len] = (keysym, pressed);
-            self.len += 1;
-        }
+/// Updates cached macOS modifiers and returns `Some(next)` only when Shift/Ctrl/Alt/Meta changed.
+#[inline]
+fn macos_modifiers_changed(last: &mut NativeMods, next: NativeMods) -> Option<NativeMods> {
+    if *last == next {
+        return None;
     }
-
-    #[inline]
-    fn as_slice(&self) -> &[(u32, bool)] {
-        &self.items[..self.len]
-    }
-
-    #[inline]
-    const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-/// Pure-Rust tracker for macOS `flagsChanged:` stationary modifier press/release transitions.
-///
-/// Tracks left/right Shift, Control, Option, and Command independently using macOS
-/// device-dependent modifier bits, falling back to the left key when synthetic events supply
-/// only generic device-independent flags, and ignoring CapsLock/Fn/NumPad-only toggles.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct MacModTracker {
-    /// Bitmask of currently pressed L/R modifiers (`0..8`: LShift, RShift, LCtrl, RCtrl, LAlt, RAlt, LCmd, RCmd).
-    pressed: u8,
-}
-
-impl MacModTracker {
-    #[inline]
-    const fn new() -> Self {
-        Self { pressed: 0 }
-    }
-
-    #[inline]
-    fn reset(&mut self) {
-        self.pressed = 0;
-    }
-
-    /// Computes `(xkb_keysym, pressed)` transitions from `NSEvent::modifierFlags().0`.
-    fn update(&mut self, raw_flags: usize) -> ModTransitions {
-        const PAIRS: [(usize, usize, usize, u32, u32); 4] = [
-            (
-                NS_MOD_SHIFT_MASK,
-                NX_DEVICELSHIFTKEYMASK,
-                NX_DEVICERSHIFTKEYMASK,
-                XKB_SHIFT_L,
-                XKB_SHIFT_R,
-            ),
-            (
-                NS_MOD_CONTROL_MASK,
-                NX_DEVICELCTLKEYMASK,
-                NX_DEVICERCTLKEYMASK,
-                XKB_CONTROL_L,
-                XKB_CONTROL_R,
-            ),
-            (
-                NS_MOD_OPTION_MASK,
-                NX_DEVICELALTKEYMASK,
-                NX_DEVICERALTKEYMASK,
-                XKB_ALT_L,
-                XKB_ALT_R,
-            ),
-            (
-                NS_MOD_COMMAND_MASK,
-                NX_DEVICELCMDKEYMASK,
-                NX_DEVICERCMDKEYMASK,
-                XKB_SUPER_L,
-                XKB_SUPER_R,
-            ),
-        ];
-
-        let mut next: u8 = 0;
-        for (i, &(generic_mask, left_mask, right_mask, _, _)) in PAIRS.iter().enumerate() {
-            let generic_on = (raw_flags & generic_mask) != 0;
-            let dev_left = (raw_flags & left_mask) != 0;
-            let dev_right = (raw_flags & right_mask) != 0;
-            let (left, right) = if dev_left || dev_right {
-                (dev_left, dev_right)
-            } else if generic_on {
-                (true, false)
-            } else {
-                (false, false)
-            };
-            if left {
-                next |= 1u8 << (i * 2);
-            }
-            if right {
-                next |= 1u8 << (i * 2 + 1);
-            }
-        }
-
-        let mut out = ModTransitions::default();
-        let diff = self.pressed ^ next;
-        if diff == 0 {
-            return out;
-        }
-        self.pressed = next;
-        for (i, &(_, _, _, left_sym, right_sym)) in PAIRS.iter().enumerate() {
-            let l_bit = 1u8 << (i * 2);
-            if (diff & l_bit) != 0 {
-                out.push(left_sym, (next & l_bit) != 0);
-            }
-            let r_bit = 1u8 << (i * 2 + 1);
-            if (diff & r_bit) != 0 {
-                out.push(right_sym, (next & r_bit) != 0);
-            }
-        }
-        out
-    }
+    *last = next;
+    Some(next)
 }
 
 /// Returns `true` when `layer.contentsScale()` diverges from the target backing `scale`.
@@ -1027,7 +889,7 @@ pub(super) struct AppKitEventQueue {
     last_input_ms: u32,
     keys: crate::keys::KeyGate,
     field_claim: crate::FieldClaim,
-    mod_tracker: MacModTracker,
+    last_mods: NativeMods,
     ime_rect: Option<crate::LogicalRect>,
     marked_text: String,
     ime_handled_keydown: bool,
@@ -1043,7 +905,7 @@ impl AppKitEventQueue {
         let mut cancelled = false;
         if reason.resets_keyboard() {
             self.keys.clear_held();
-            self.mod_tracker.reset();
+            self.last_mods = NativeMods::default();
             if !self.marked_text.is_empty() {
                 self.marked_text.clear();
                 self.events.push_ime(NativeImeEvent::Clear);
@@ -1227,8 +1089,33 @@ fn handle_mouse_moved(view: &NSView, ev: &NSEvent) {
         if q.pointer_buttons_down.is_empty() {
             q.pointer_inside = true;
         }
+        q.last_mods = mods;
         q.last_pos = (x, y);
         q.events.push(NativeEvent::PointerMove(x, y, mods));
+    });
+}
+
+fn handle_pointer_button(view: &NSView, ev: &NSEvent, btn: NativeButton, down: bool) {
+    record_event_time(view, ev);
+    let (x, y) = ns_point_phys(view, ev.locationInWindow());
+    let mods = ns_mods(ev);
+    with_view(view, |q| {
+        q.last_mods = mods;
+        q.last_pos = (x, y);
+        if down {
+            q.pointer_inside = true;
+            q.pointer_buttons_down.insert(btn);
+            if btn == NativeButton::Primary {
+                q.drag_event = Some(ev.retain());
+            }
+            q.events.push(NativeEvent::PointerDown(btn, x, y, mods));
+        } else {
+            q.pointer_buttons_down.remove(btn);
+            if btn == NativeButton::Primary {
+                q.drag_event = None;
+            }
+            q.events.push(NativeEvent::PointerUp(btn, x, y, mods));
+        }
     });
 }
 
@@ -1268,32 +1155,14 @@ extern "C-unwind" fn flags_changed_imp(view: *const NSView, _cmd: Sel, ev: *cons
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return;
     };
-    let raw_flags = ev.modifierFlags().0;
     let mods = ns_mods(ev);
     let emitted = with_view(view, |q| {
-        let transitions = q.mod_tracker.update(raw_flags);
-        if transitions.is_empty() {
-            return false;
+        if let Some(next) = macos_modifiers_changed(&mut q.last_mods, mods) {
+            q.events.push(NativeEvent::ModifiersChanged(next));
+            true
+        } else {
+            false
         }
-        for &(keysym, pressed) in transitions.as_slice() {
-            let key = NativeKey::Unknown(keysym);
-            if pressed {
-                q.events.push(NativeEvent::KeyDown {
-                    key,
-                    code: None,
-                    text: String::new(),
-                    mods,
-                    repeat: false,
-                });
-            } else {
-                q.events.push(NativeEvent::KeyUp {
-                    key,
-                    code: None,
-                    mods,
-                });
-            }
-        }
-        true
     })
     .unwrap_or(false);
     if emitted {
@@ -1305,20 +1174,9 @@ extern "C-unwind" fn flags_changed_imp(view: *const NSView, _cmd: Sel, ev: *cons
 
 extern "C-unwind" fn mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
     // SAFETY: AppKit invokes `mouseDown:` with a live `NSView` receiver and `NSEvent`.
-    let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
-        return;
-    };
-    record_event_time(view, ev);
-    let (x, y) = ns_point_phys(view, ev.locationInWindow());
-    let mods = ns_mods(ev);
-    with_view(view, |q| {
-        q.pointer_inside = true;
-        q.pointer_buttons_down.insert(NativeButton::Primary);
-        q.drag_event = Some(ev.retain());
-        q.last_pos = (x, y);
-        q.events
-            .push(NativeEvent::PointerDown(NativeButton::Primary, x, y, mods));
-    });
+    if let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) {
+        handle_pointer_button(view, ev, NativeButton::Primary, true);
+    }
 }
 
 extern "C-unwind" fn mouse_dragged_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
@@ -1329,6 +1187,7 @@ extern "C-unwind" fn mouse_dragged_imp(view: *const NSView, _cmd: Sel, ev: *cons
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
     let mods = ns_mods(ev);
     with_view(view, |q| {
+        q.last_mods = mods;
         q.drag_event = Some(ev.retain());
         q.last_pos = (x, y);
         q.events.push(NativeEvent::PointerMove(x, y, mods));
@@ -1337,89 +1196,41 @@ extern "C-unwind" fn mouse_dragged_imp(view: *const NSView, _cmd: Sel, ev: *cons
 
 extern "C-unwind" fn mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
     // SAFETY: AppKit invokes `mouseUp:` with a live `NSView` receiver and `NSEvent`.
-    let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
-        return;
-    };
-    record_event_time(view, ev);
-    let (x, y) = ns_point_phys(view, ev.locationInWindow());
-    let mods = ns_mods(ev);
-    with_view(view, |q| {
-        q.pointer_buttons_down.remove(NativeButton::Primary);
-        q.drag_event = None;
-        q.last_pos = (x, y);
-        q.events
-            .push(NativeEvent::PointerUp(NativeButton::Primary, x, y, mods));
-    });
+    if let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) {
+        handle_pointer_button(view, ev, NativeButton::Primary, false);
+    }
 }
 
 extern "C-unwind" fn right_mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
     // SAFETY: AppKit invokes `rightMouseDown:` with a live `NSView` receiver and `NSEvent`.
-    let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
-        return;
-    };
-    record_event_time(view, ev);
-    let (x, y) = ns_point_phys(view, ev.locationInWindow());
-    let mods = ns_mods(ev);
-    with_view(view, |q| {
-        q.pointer_inside = true;
-        q.pointer_buttons_down.insert(NativeButton::Secondary);
-        q.events.push(NativeEvent::PointerDown(
-            NativeButton::Secondary,
-            x,
-            y,
-            mods,
-        ));
-    });
+    if let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) {
+        handle_pointer_button(view, ev, NativeButton::Secondary, true);
+    }
 }
 
 extern "C-unwind" fn right_mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
     // SAFETY: AppKit invokes `rightMouseUp:` with a live `NSView` receiver and `NSEvent`.
-    let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
-        return;
-    };
-    record_event_time(view, ev);
-    let (x, y) = ns_point_phys(view, ev.locationInWindow());
-    let mods = ns_mods(ev);
-    with_view(view, |q| {
-        q.pointer_buttons_down.remove(NativeButton::Secondary);
-        q.events
-            .push(NativeEvent::PointerUp(NativeButton::Secondary, x, y, mods));
-    });
+    if let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) {
+        handle_pointer_button(view, ev, NativeButton::Secondary, false);
+    }
 }
 
 extern "C-unwind" fn other_mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
     // SAFETY: AppKit invokes `otherMouseDown:` with a live `NSView` receiver and `NSEvent`.
-    let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
-        return;
-    };
-    let Some(btn) = macos_other_button(ev.buttonNumber()) else {
-        return;
-    };
-    record_event_time(view, ev);
-    let (x, y) = ns_point_phys(view, ev.locationInWindow());
-    let mods = ns_mods(ev);
-    with_view(view, |q| {
-        q.pointer_inside = true;
-        q.pointer_buttons_down.insert(btn);
-        q.events.push(NativeEvent::PointerDown(btn, x, y, mods));
-    });
+    if let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() })
+        && let Some(btn) = macos_other_button(ev.buttonNumber())
+    {
+        handle_pointer_button(view, ev, btn, true);
+    }
 }
 
 extern "C-unwind" fn other_mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
     // SAFETY: AppKit invokes `otherMouseUp:` with a live `NSView` receiver and `NSEvent`.
-    let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
-        return;
-    };
-    let Some(btn) = macos_other_button(ev.buttonNumber()) else {
-        return;
-    };
-    record_event_time(view, ev);
-    let (x, y) = ns_point_phys(view, ev.locationInWindow());
-    let mods = ns_mods(ev);
-    with_view(view, |q| {
-        q.pointer_buttons_down.remove(btn);
-        q.events.push(NativeEvent::PointerUp(btn, x, y, mods));
-    });
+    if let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() })
+        && let Some(btn) = macos_other_button(ev.buttonNumber())
+    {
+        handle_pointer_button(view, ev, btn, false);
+    }
 }
 
 extern "C-unwind" fn mouse_moved_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
@@ -1895,12 +1706,20 @@ extern "C-unwind" fn perform_key_equivalent_imp(
         let code = ev.keyCode();
         let unmodified = ns_event_chars_ignoring_mods(ev);
         let typed = ns_event_chars(ev);
-        let key = macos_key_from_parts(code, &unmodified, &typed);
+        let raw_key = macos_key_from_parts(code, &unmodified, &typed);
         let is_repeat = ev.r#type() == NSEventType::KeyDown && ev.isARepeat();
-        let kept = with_view(view, |q| {
-            q.keys.admit_key(key, &typed, mods, true, is_repeat)
+        let (kept, key) = with_view(view, |q| {
+            q.last_mods = mods;
+            q.keys.admit_and_resolve_key(
+                Some(u32::from(code)),
+                raw_key,
+                &typed,
+                mods,
+                true,
+                is_repeat,
+            )
         })
-        .unwrap_or(false);
+        .unwrap_or((false, raw_key));
         if kept {
             record_event_time(view, ev);
             push_view_event(
@@ -1937,14 +1756,22 @@ fn admit_key(
     let code = ev.keyCode();
     let unmodified = ns_event_chars_ignoring_mods(ev);
     let text = ns_event_chars(ev);
-    let (key, mods) = (macos_key_from_parts(code, &unmodified, &text), ns_mods(ev));
+    let (raw_key, mods) = (macos_key_from_parts(code, &unmodified, &text), ns_mods(ev));
     // `NSEvent::isARepeat` is only valid on `NSEventType::KeyDown` (AppKit raises otherwise).
     let is_repeat = pressed && ev.r#type() == NSEventType::KeyDown && ev.isARepeat();
-    if with_view(view, |q| {
-        q.keys.admit_key(key, &text, mods, pressed, is_repeat)
+    let (kept, key) = with_view(view, |q| {
+        q.last_mods = mods;
+        q.keys.admit_and_resolve_key(
+            Some(u32::from(code)),
+            raw_key,
+            &text,
+            mods,
+            pressed,
+            is_repeat,
+        )
     })
-    .unwrap_or(true)
-    {
+    .unwrap_or((true, raw_key));
+    if kept {
         record_event_time(view, ev);
         return Some((
             key,
@@ -1973,6 +1800,25 @@ fn admit_key(
     None
 }
 
+fn interpret_keydown_with_ime(
+    view: &NSView,
+    ev: &NSEvent,
+    was_marked: bool,
+    key: NativeKey,
+) -> bool {
+    with_view(view, |q| q.ime_handled_keydown = false);
+    let arr = NSArray::from_slice(&[ev]);
+    view.interpretKeyEvents(&arr);
+    let (handled, has_marked_now) = with_view(view, |q| {
+        (
+            std::mem::take(&mut q.ime_handled_keydown),
+            !q.marked_text.is_empty(),
+        )
+    })
+    .unwrap_or((false, false));
+    ime_consumed_keydown(was_marked, handled, has_marked_now, key)
+}
+
 extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
     // SAFETY: AppKit invokes `keyDown:` with a live `NSView` receiver and `NSEvent`.
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
@@ -1987,26 +1833,21 @@ extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
         let marked = !q.marked_text.is_empty();
         let route =
             should_route_keydown_to_ime(q.field_claim, q.ime_rect.is_some(), marked, raw_mods);
-        q.ime_handled_keydown = false;
         (route, marked)
     })
     .unwrap_or((false, false));
 
-    let mut already_interpreted = false;
     // Route dead keys (`Unknown`) and active IME composition through `interpretKeyEvents:` BEFORE
     // `KeyGate` can reject `Unknown` or leak candidate-navigation keys (Arrow/Space/Tab/Esc/Enter).
+    let mut already_interpreted = false;
     if route_to_ime && (was_marked || matches!(raw_key, NativeKey::Unknown(_))) {
-        let arr = NSArray::from_slice(&[ev]);
-        view.interpretKeyEvents(&arr);
         already_interpreted = true;
-        let (handled, has_marked_now) = with_view(view, |q| {
-            (
-                std::mem::take(&mut q.ime_handled_keydown),
-                !q.marked_text.is_empty(),
-            )
-        })
-        .unwrap_or((false, false));
-        if ime_consumed_keydown(was_marked, handled, has_marked_now, raw_key) {
+        if interpret_keydown_with_ime(view, ev, was_marked, raw_key) {
+            let is_repeat = ev.r#type() == NSEventType::KeyDown && ev.isARepeat();
+            with_view(view, |q| {
+                q.last_mods = raw_mods;
+                let _ = q.keys.admit_composing(u32::from(raw_code), is_repeat);
+            });
             record_event_time(view, ev);
             return;
         }
@@ -2015,20 +1856,9 @@ extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
     let Some((key, code, text, mods, repeat)) = admit_key(view, ev, true) else {
         return;
     };
-    if route_to_ime && !already_interpreted {
-        with_view(view, |q| q.ime_handled_keydown = false);
-        let arr = NSArray::from_slice(&[ev]);
-        view.interpretKeyEvents(&arr);
-        let (handled, has_marked_now) = with_view(view, |q| {
-            (
-                std::mem::take(&mut q.ime_handled_keydown),
-                !q.marked_text.is_empty(),
-            )
-        })
-        .unwrap_or((false, false));
-        if ime_consumed_keydown(was_marked, handled, has_marked_now, key) {
-            return;
-        }
+    if route_to_ime && !already_interpreted && interpret_keydown_with_ime(view, ev, was_marked, key)
+    {
+        return;
     }
     push_view_event(
         view,
@@ -2738,7 +2568,7 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
                     crate::keys::KeyGate::default()
                 },
                 field_claim: crate::FieldClaim::None,
-                mod_tracker: MacModTracker::new(),
+                last_mods: NativeMods::default(),
                 ime_rect: None,
                 marked_text: String::new(),
                 ime_handled_keydown: false,
@@ -2873,6 +2703,19 @@ fn teardown_appkit_on_main(
     });
 }
 
+enum AppKitPlacement {
+    Embedded(NonNull<NSView>),
+    Dock {
+        panel: Retained<NSWindow>,
+        options: crate::shell::DockOptions,
+    },
+    Standalone {
+        window: Retained<NSWindow>,
+        resizable: bool,
+    },
+    Floating(Retained<NSWindow>),
+}
+
 #[derive(Debug)]
 pub(super) struct AppKitWindow {
     view: Option<Retained<NSView>>,
@@ -2891,6 +2734,40 @@ pub(super) struct AppKitWindow {
 }
 
 impl AppKitWindow {
+    fn from_parts(view: Retained<NSView>, family: usize, placement: AppKitPlacement) -> Self {
+        let (parent, panel, dock_options, standalone, resizable) = match placement {
+            AppKitPlacement::Embedded(p) => (Some(p), None, None, false, true),
+            AppKitPlacement::Dock { panel, options } => {
+                (None, Some(panel), Some(options), false, true)
+            }
+            AppKitPlacement::Standalone { window, resizable } => {
+                (None, Some(window), None, true, resizable)
+            }
+            AppKitPlacement::Floating(panel) => (None, Some(panel), None, false, true),
+        };
+        if let Some(win) = panel.as_deref() {
+            // SAFETY: `Retained<NSWindow>` owns the window/panel lifetime; disable AppKit release-on-close.
+            unsafe { win.setReleasedWhenClosed(false) };
+            win.setDelegate(Some(view_as_window_delegate(&view)));
+            win.setContentView(Some(&view));
+        }
+        Self {
+            view: Some(view),
+            parent,
+            panel,
+            family,
+            wake: Arc::new(MacWake::current()),
+            dock_options,
+            dock_reserved: false,
+            granted_backdrop: crate::Backdrop::Opaque,
+            effect_view: None,
+            standalone,
+            resizable,
+            launched_app: false,
+            destroyed: false,
+        }
+    }
+
     pub(super) fn open_with_options(
         parent: usize,
         w: u32,
@@ -2902,6 +2779,7 @@ impl AppKitWindow {
             return Err(WindowError::WindowCreateFailed);
         };
         autoreleasepool(|_| {
+            let view_cls = ensure_view_class().ok_or(WindowError::LibraryUnavailable("AppKit"))?;
             if parent == 0
                 && let Some(opts) = &options.dock
             {
@@ -2911,8 +2789,6 @@ impl AppKitWindow {
                     opts.output.clone(),
                 );
                 clamped.namespace = opts.namespace.clone();
-                let view_cls =
-                    ensure_view_class().ok_or(WindowError::LibraryUnavailable("AppKit"))?;
                 let panel_cls =
                     ensure_dock_panel_class().ok_or(WindowError::LibraryUnavailable("AppKit"))?;
                 let scr = find_screen(mtm, clamped.output.as_deref());
@@ -2953,10 +2829,6 @@ impl AppKitWindow {
                         | NSWindowCollectionBehavior::IgnoresCycle
                         | NSWindowCollectionBehavior::FullScreenAuxiliary,
                 );
-                // SAFETY: `Retained<NSWindow>` owns the panel lifetime; disable AppKit release-on-close.
-                unsafe { win.setReleasedWhenClosed(false) };
-                win.setDelegate(Some(view_as_window_delegate(&view)));
-                win.setContentView(Some(&view));
                 let observing = register_screen_params_observer(&view);
                 let panel_ptr = Retained::as_ptr(&win) as *mut NSWindow;
                 with_view(&view, |q| {
@@ -2964,31 +2836,20 @@ impl AppKitWindow {
                     q.owned_panel = Some(panel_ptr);
                     q.observing_screen_params = observing;
                 });
-                let mut docked = Self {
-                    view: Some(view),
-                    parent: None,
-                    panel: Some(win),
+                let mut docked = Self::from_parts(
+                    view,
                     family,
-                    wake: Arc::new(MacWake::current()),
-                    dock_options: Some(clamped),
-                    dock_reserved: false,
-                    granted_backdrop: crate::Backdrop::Opaque,
-                    effect_view: None,
-                    standalone: false,
-                    resizable: true,
-                    launched_app: false,
-                    destroyed: false,
-                };
+                    AppKitPlacement::Dock {
+                        panel: win,
+                        options: clamped,
+                    },
+                );
                 let _ = docked.set_backdrop(options.backdrop);
                 docked.set_title(title);
                 docked.set_visible(true);
                 return Ok(docked);
             }
-            if parent == 0 && options.kind == super::TopLevelKind::Standalone {
-                let app = NSApplication::sharedApplication(mtm);
-                let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-                let view_cls =
-                    ensure_view_class().ok_or(WindowError::LibraryUnavailable("AppKit"))?;
+            if parent == 0 {
                 let scr = NSScreen::mainScreen(mtm);
                 let scale = scr
                     .as_deref()
@@ -3002,122 +2863,69 @@ impl AppKitWindow {
                         vf.origin.y + ((vf.size.height - lh) * 0.5).max(0.0),
                     )
                 });
-                let mut mask = NSWindowStyleMask::Titled
-                    | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::Miniaturizable;
-                if options.resizable {
-                    mask |= NSWindowStyleMask::Resizable;
-                }
                 let win_rect = NSRect::new(NSPoint::new(fx, fy), NSSize::new(lw, lh));
-                // SAFETY: `NSWindow::initWithContentRect_styleMask_backing_defer` is safe on main thread.
-                let win = unsafe {
-                    NSWindow::initWithContentRect_styleMask_backing_defer(
-                        NSWindow::alloc(mtm),
+                let view_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(lw, lh));
+                let is_standalone = options.kind == super::TopLevelKind::Standalone;
+                let placement = if is_standalone {
+                    let app = NSApplication::sharedApplication(mtm);
+                    let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+                    let mut mask = NSWindowStyleMask::Titled
+                        | NSWindowStyleMask::Closable
+                        | NSWindowStyleMask::Miniaturizable;
+                    if options.resizable {
+                        mask |= NSWindowStyleMask::Resizable;
+                    }
+                    // SAFETY: `NSWindow::initWithContentRect_styleMask_backing_defer` is safe on main thread.
+                    let win = unsafe {
+                        NSWindow::initWithContentRect_styleMask_backing_defer(
+                            NSWindow::alloc(mtm),
+                            win_rect,
+                            mask,
+                            NSBackingStoreType::Buffered,
+                            false,
+                        )
+                    };
+                    if !options.resizable || !options.maximizable {
+                        if let Some(zoom) = win.standardWindowButton(NSWindowButton::ZoomButton) {
+                            zoom.setEnabled(false);
+                        }
+                        win.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenNone);
+                    }
+                    AppKitPlacement::Standalone {
+                        window: win,
+                        resizable: options.resizable,
+                    }
+                } else {
+                    let mask = NSWindowStyleMask::Titled
+                        | NSWindowStyleMask::Closable
+                        | NSWindowStyleMask::Resizable
+                        | NSWindowStyleMask::UtilityWindow;
+                    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+                        NSPanel::alloc(mtm),
                         win_rect,
                         mask,
                         NSBackingStoreType::Buffered,
                         false,
-                    )
+                    );
+                    panel.setFloatingPanel(true);
+                    panel.setHidesOnDeactivate(false);
+                    AppKitPlacement::Floating(Retained::into_super(panel))
                 };
-                if !options.resizable || !options.maximizable {
-                    if let Some(zoom) = win.standardWindowButton(NSWindowButton::ZoomButton) {
-                        zoom.setEnabled(false);
-                    }
-                    win.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenNone);
+                let view = alloc_custom_view(view_cls, view_rect, mtm)
+                    .ok_or(WindowError::WindowCreateFailed)?;
+                let family = view_key(&view);
+                setup_view(&view, scale, family, false);
+                let mut top = Self::from_parts(view, family, placement);
+                let _ = top.set_backdrop(options.backdrop);
+                top.set_title(title);
+                if is_standalone {
+                    top.set_resize_limits(options.limits);
                 }
-                let view_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(lw, lh));
-                let view = alloc_custom_view(view_cls, view_rect, mtm)
-                    .ok_or(WindowError::WindowCreateFailed)?;
-                let family = view_key(&view);
-                setup_view(&view, scale, family, false);
-                // SAFETY: `Retained<NSWindow>` owns the window lifetime; disable AppKit release-on-close.
-                unsafe { win.setReleasedWhenClosed(false) };
-                win.setDelegate(Some(view_as_window_delegate(&view)));
-                win.setContentView(Some(&view));
-                let mut standalone_win = Self {
-                    view: Some(view),
-                    parent: None,
-                    panel: Some(win),
-                    family,
-                    wake: Arc::new(MacWake::current()),
-                    dock_options: None,
-                    dock_reserved: false,
-                    granted_backdrop: crate::Backdrop::Opaque,
-                    effect_view: None,
-                    standalone: true,
-                    resizable: options.resizable,
-                    launched_app: false,
-                    destroyed: false,
-                };
-                let _ = standalone_win.set_backdrop(options.backdrop);
-                standalone_win.set_title(title);
-                standalone_win.set_resize_limits(options.limits);
-                let _ = standalone_win.focus();
-                return Ok(standalone_win);
-            }
-            if parent == 0 {
-                let view_cls =
-                    ensure_view_class().ok_or(WindowError::LibraryUnavailable("AppKit"))?;
-                let scr = NSScreen::mainScreen(mtm);
-                let scale = scr
-                    .as_deref()
-                    .map_or(1.0, |s| s.backingScaleFactor().clamp(0.25, 8.0));
-                let lw = f64::from(w.max(1));
-                let lh = f64::from(h.max(1));
-                let (fx, fy) = scr.as_deref().map_or((100.0, 100.0), |s| {
-                    let vf = s.visibleFrame();
-                    (
-                        vf.origin.x + ((vf.size.width - lw) * 0.5).max(0.0),
-                        vf.origin.y + ((vf.size.height - lh) * 0.5).max(0.0),
-                    )
-                });
-                let mask = NSWindowStyleMask::Titled
-                    | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::Resizable
-                    | NSWindowStyleMask::UtilityWindow;
-                let win_rect = NSRect::new(NSPoint::new(fx, fy), NSSize::new(lw, lh));
-                let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-                    NSPanel::alloc(mtm),
-                    win_rect,
-                    mask,
-                    NSBackingStoreType::Buffered,
-                    false,
-                );
-                panel.setFloatingPanel(true);
-                panel.setHidesOnDeactivate(false);
-                let win: Retained<NSWindow> = Retained::into_super(panel);
-                let view_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(lw, lh));
-                let view = alloc_custom_view(view_cls, view_rect, mtm)
-                    .ok_or(WindowError::WindowCreateFailed)?;
-                let family = view_key(&view);
-                setup_view(&view, scale, family, false);
-                // SAFETY: `Retained<NSWindow>` owns the panel lifetime; disable AppKit release-on-close.
-                unsafe { win.setReleasedWhenClosed(false) };
-                win.setDelegate(Some(view_as_window_delegate(&view)));
-                win.setContentView(Some(&view));
-                let mut floating = Self {
-                    view: Some(view),
-                    parent: None,
-                    panel: Some(win),
-                    family,
-                    wake: Arc::new(MacWake::current()),
-                    dock_options: None,
-                    dock_reserved: false,
-                    granted_backdrop: crate::Backdrop::Opaque,
-                    effect_view: None,
-                    standalone: false,
-                    resizable: true,
-                    launched_app: false,
-                    destroyed: false,
-                };
-                let _ = floating.set_backdrop(options.backdrop);
-                floating.set_title(title);
-                let _ = floating.focus();
-                return Ok(floating);
+                let _ = top.focus();
+                return Ok(top);
             }
             let parent_ptr =
                 NonNull::new(parent as *mut NSView).ok_or(WindowError::WindowCreateFailed)?;
-            let cls = ensure_view_class().ok_or(WindowError::LibraryUnavailable("AppKit"))?;
             // SAFETY: caller supplied a live parent `NSView` handle on the main thread.
             let parent_view = unsafe { parent_ptr.as_ref() };
             let scale = query_scale(parent_view);
@@ -3125,25 +2933,16 @@ impl AppKitWindow {
                 NSPoint::new(0.0, 0.0),
                 NSSize::new(f64::from(w) / scale, f64::from(h) / scale),
             );
-            let view = alloc_custom_view(cls, frame, mtm).ok_or(WindowError::WindowCreateFailed)?;
+            let view =
+                alloc_custom_view(view_cls, frame, mtm).ok_or(WindowError::WindowCreateFailed)?;
             let family = view_key(&view);
             setup_view(&view, scale, family, true);
             parent_view.addSubview(&view);
-            Ok(Self {
-                view: Some(view),
-                parent: Some(parent_ptr),
-                panel: None,
+            Ok(Self::from_parts(
+                view,
                 family,
-                wake: Arc::new(MacWake::current()),
-                dock_options: None,
-                dock_reserved: false,
-                granted_backdrop: crate::Backdrop::Opaque,
-                effect_view: None,
-                standalone: false,
-                resizable: true,
-                launched_app: false,
-                destroyed: false,
-            })
+                AppKitPlacement::Embedded(parent_ptr),
+            ))
         })
     }
 
@@ -3502,33 +3301,19 @@ impl AppKitWindow {
             let view = alloc_custom_view(view_cls, view_rect, mtm)
                 .ok_or(WindowError::WindowCreateFailed)?;
             setup_view(&view, scale, self.family, false);
-            // SAFETY: `Retained<NSWindow>` owns the panel lifetime; disable AppKit release-on-close.
-            unsafe { panel.setReleasedWhenClosed(false) };
-            panel.setDelegate(Some(view_as_window_delegate(&view)));
             panel.setContentMinSize(NSSize::new(
                 f64::from(req.min_size.0.max(1)),
                 f64::from(req.min_size.1.max(1)),
             ));
-            panel.setContentView(Some(&view));
-            if let Some(parent_win) = self_view.window() {
-                // SAFETY: both `parent_win` and `panel` are live main-thread `NSWindow`s.
-                unsafe { parent_win.addChildWindow_ordered(&panel, NSWindowOrderingMode::Above) };
+            let mut child = Self::from_parts(view, self.family, AppKitPlacement::Floating(panel));
+            if let (Some(parent_win), Some(child_panel)) =
+                (self_view.window(), child.panel.as_deref())
+            {
+                // SAFETY: both `parent_win` and `child_panel` are live main-thread `NSWindow`s.
+                unsafe {
+                    parent_win.addChildWindow_ordered(child_panel, NSWindowOrderingMode::Above)
+                };
             }
-            let mut child = Self {
-                view: Some(view),
-                parent: None,
-                panel: Some(panel),
-                family: self.family,
-                wake: Arc::new(MacWake::current()),
-                dock_options: None,
-                dock_reserved: false,
-                granted_backdrop: crate::Backdrop::Opaque,
-                effect_view: None,
-                standalone: false,
-                resizable: true,
-                launched_app: false,
-                destroyed: false,
-            };
             let granted = child.set_backdrop(granted);
             child.set_title(&req.title);
             if req.focus {
@@ -4081,46 +3866,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mac_mod_tracker_tracks_independent_left_right_and_generic_fallback() {
-        let mut t = MacModTracker::new();
-
-        // Press Left Shift (device + generic bits).
-        let ev = t.update(NS_MOD_SHIFT_MASK | NX_DEVICELSHIFTKEYMASK);
-        assert_eq!(ev.as_slice(), &[(XKB_SHIFT_L, true)]);
-
-        // Also press Right Shift while holding Left Shift.
-        let ev = t.update(NS_MOD_SHIFT_MASK | NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK);
-        assert_eq!(ev.as_slice(), &[(XKB_SHIFT_R, true)]);
-
-        // Release Left Shift while Right Shift stays held.
-        let ev = t.update(NS_MOD_SHIFT_MASK | NX_DEVICERSHIFTKEYMASK);
-        assert_eq!(ev.as_slice(), &[(XKB_SHIFT_L, false)]);
-
-        // CapsLock toggle while Right Shift held emits no transitions.
-        let ev = t.update((1 << 16) | NS_MOD_SHIFT_MASK | NX_DEVICERSHIFTKEYMASK);
-        assert!(ev.is_empty());
-
-        // Release Right Shift (CapsLock still active) emits only Shift_R up.
-        let ev = t.update(1 << 16);
-        assert_eq!(ev.as_slice(), &[(XKB_SHIFT_R, false)]);
-
-        // Synthetic generic-only Command + Option fall back to Left keysyms.
-        let ev = t.update(NS_MOD_OPTION_MASK | NS_MOD_COMMAND_MASK);
-        assert_eq!(ev.as_slice(), &[(XKB_ALT_L, true), (XKB_SUPER_L, true)]);
-
-        // Release both.
-        let ev = t.update(0);
-        assert_eq!(ev.as_slice(), &[(XKB_ALT_L, false), (XKB_SUPER_L, false)]);
-
-        // Control L/R and Command R device bits.
-        let ev = t.update(
-            NS_MOD_CONTROL_MASK | NX_DEVICERCTLKEYMASK | NS_MOD_COMMAND_MASK | NX_DEVICERCMDKEYMASK,
+    fn macos_modifiers_changed_deduplicates_unchanged_flags() {
+        let mut last = NativeMods::default();
+        let shift = NativeMods {
+            shift: true,
+            ..NativeMods::default()
+        };
+        let shift_cmd = NativeMods {
+            shift: true,
+            meta: true,
+            ..NativeMods::default()
+        };
+        assert_eq!(
+            macos_modifiers_changed(&mut last, NativeMods::default()),
+            None
         );
-        assert_eq!(ev.as_slice(), &[(XKB_CONTROL_R, true), (XKB_SUPER_R, true)]);
-
-        t.reset();
-        // After focus-loss reset, releasing to 0 emits nothing.
-        assert!(t.update(0).is_empty());
+        assert_eq!(macos_modifiers_changed(&mut last, shift), Some(shift));
+        // Duplicate flagsChanged (e.g. CapsLock toggle or second Shift key) emits nothing.
+        assert_eq!(macos_modifiers_changed(&mut last, shift), None);
+        assert_eq!(
+            macos_modifiers_changed(&mut last, shift_cmd),
+            Some(shift_cmd)
+        );
+        assert_eq!(
+            macos_modifiers_changed(&mut last, NativeMods::default()),
+            Some(NativeMods::default())
+        );
     }
 
     #[test]

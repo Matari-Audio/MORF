@@ -2516,9 +2516,11 @@ impl<V: View> MorfEditor<V> {
         self.release_focus_to_parent();
     }
 
-    fn sync_keyboard_focus(&mut self) {
+    fn sync_keyboard_focus(&mut self, cached_view_claims: Option<bool>) {
         let must_kb = self.driver.ui().focus_is_text() || self.driver.ui().has_visible_focus();
-        let keep_kb = must_kb || (self.keyboard_focused && self.driver.view_claims_any_key());
+        let keep_kb = must_kb
+            || (self.keyboard_focused
+                && cached_view_claims.unwrap_or_else(|| self.driver.view_claims_any_key()));
         if must_kb && !self.keyboard_focused {
             self.self_releasing_focus = false;
             self.keyboard_focused = self.window.set_keyboard_focus(true);
@@ -2658,14 +2660,14 @@ impl<V: View> MorfEditor<V> {
             }
             NativeEvent::KeyUp { key, mods, .. } => {
                 let (m, mapped) = (map_mods(mods), map_key(key));
-                if let Some(k) = mapped
-                    && !self.driver.claims_key(&k, m)
-                    && !self.keyboard_focused
-                {
-                    self.window.forward_key_to_parent(key, mods, false);
-                }
-                if mapped.is_some() {
-                    self.driver.push_input(self.input.key_up(mapped, m));
+                if let Some(k) = mapped {
+                    if !self.driver.ui().key_held(k)
+                        && !self.driver.claims_key(&k, m)
+                        && !self.keyboard_focused
+                    {
+                        self.window.forward_key_to_parent(key, mods, false);
+                    }
+                    self.driver.push_input(self.input.key_up(Some(k), m));
                 } else {
                     self.sync_mods(m);
                 }
@@ -2683,6 +2685,9 @@ impl<V: View> MorfEditor<V> {
                 if pressed && !is_modifier_native_key(key) {
                     self.key_passed();
                 }
+            }
+            NativeEvent::ModifiersChanged(mods) => {
+                self.sync_mods(map_mods(mods));
             }
             NativeEvent::Ime(ime) => {
                 let mapped = match ime {
@@ -3013,7 +3018,7 @@ impl<V: View> MorfEditor<V> {
                 self.driver.push_input(self.input.clipboard(clip));
             }
             self.sync_key_claims();
-            self.sync_keyboard_focus();
+            self.sync_keyboard_focus(Some(!self.key_claims.shortcuts.is_empty()));
             self.sync_frame_os(ime);
             self.eff_scale = eff_scale;
             self.sync_access();
@@ -3089,7 +3094,7 @@ impl<V: View> MorfEditor<V> {
             return Ok(true);
         }
         self.last_animating = false;
-        self.sync_keyboard_focus();
+        self.sync_keyboard_focus(None);
         if needs_expose {
             if !surface_ready {
                 self.deferred_present_until_ready = true;
@@ -4816,13 +4821,10 @@ const fn map_key(key: NativeKey) -> Option<Key> {
     })
 }
 
-/// True iff `key` represents a pure modifier virtual key (Win32 VKs or XKB modifier keysyms)
-/// that must never evict keyboard focus when reported in `NativeEvent::KeyPassed`.
+/// True iff `key` represents a pure XKB modifier keysym that must never evict keyboard focus
+/// when reported in `NativeEvent::KeyPassed`.
 const fn is_modifier_native_key(key: NativeKey) -> bool {
-    matches!(
-        key,
-        NativeKey::Unknown(0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xFFE1..=0xFFEE)
-    )
+    matches!(key, NativeKey::Unknown(0xFFE1..=0xFFEE))
 }
 
 /// Maximum fraction of viewport area allowed for coalesced partial-damage tiles before
@@ -6286,21 +6288,22 @@ mod tests {
             "clicking a shortcut-claiming view must hold keyboard focus"
         );
 
-        // Pressing Ctrl / Shift / Alt / LControl must NEVER call key_passed() or evict focus.
-        for vk in [0x10u32, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA2, 0xA4, 0xFFE3] {
+        // Pressing XKB modifier keysyms (Shift / Control / Alt / Super) must NEVER call
+        // key_passed() or evict focus.
+        for keysym in [0xFFE1u32, 0xFFE2, 0xFFE3, 0xFFE9, 0xFFEB] {
             let mods = NativeMods {
                 ctrl: true,
                 ..NativeMods::default()
             };
             let _ = ed.handle_event(NativeEvent::KeyPassed {
-                key: NativeKey::Unknown(vk),
+                key: NativeKey::Unknown(keysym),
                 mods,
                 pressed: true,
                 xkb: None,
             });
             assert!(
                 ed.keyboard_focused,
-                "modifier KeyPassed (0x{vk:X}) must NOT evict keyboard focus"
+                "modifier KeyPassed (0x{keysym:X}) must NOT evict keyboard focus"
             );
             assert!(
                 ed.input.mods.ctrl,
@@ -6322,6 +6325,60 @@ mod tests {
             !ed.keyboard_focused,
             "genuine unclaimed non-modifier KeyPassed must release focus"
         );
+        ed.close();
+    }
+
+    #[test]
+    fn modifiers_changed_updates_live_mods_without_evicting_keyboard_focus() {
+        #[derive(Default)]
+        struct ShortcutView;
+        impl View for ShortcutView {
+            fn claims_key(&self, key: &Key, mods: Mods) -> bool {
+                *key == Key::Char('a') && mods.ctrl
+            }
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(200.0, 100.0)
+            }
+        }
+
+        let mut ed = open_ed(200, 100, 1.0, ShortcutView);
+        let _ = ed.tick(1.0 / 60.0).expect("initial tick");
+        ed.handle_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            50.0,
+            50.0,
+            NativeMods::default(),
+        ))
+        .expect("click");
+        ed.handle_event(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            50.0,
+            50.0,
+            NativeMods::default(),
+        ))
+        .expect("release");
+        assert!(ed.keyboard_focused);
+
+        let ctrl_shift = NativeMods {
+            ctrl: true,
+            shift: true,
+            ..NativeMods::default()
+        };
+        ed.handle_event(NativeEvent::ModifiersChanged(ctrl_shift))
+            .expect("modifiers changed");
+        let _ = ed.tick(1.0 / 60.0).expect("tick after modifiers changed");
+        assert!(
+            ed.keyboard_focused,
+            "ModifiersChanged must never evict keyboard focus"
+        );
+        assert!(ed.input.mods.ctrl && ed.input.mods.shift);
+        assert!(ed.driver().ui().mods().ctrl && ed.driver().ui().mods().shift);
+
+        ed.handle_event(NativeEvent::ModifiersChanged(NativeMods::default()))
+            .expect("modifiers cleared");
+        let _ = ed.tick(1.0 / 60.0).expect("tick after modifiers cleared");
+        assert!(ed.keyboard_focused);
+        assert_eq!(ed.driver().ui().mods(), Mods::default());
         ed.close();
     }
 

@@ -375,16 +375,63 @@ pub(super) const fn macos_other_button(button_number: isize) -> Option<NativeBut
     }
 }
 
-/// Maps the `HIWORD(wParam)` of Win32 `WM_XBUTTONDOWN` / `WM_XBUTTONUP` (`XBUTTON1`/`XBUTTON2`)
-/// to [`NativeButton`]. Unknown button identifiers are dropped (`None`).
+/// Decodes a Win32 mouse button down/up message into `(NativeButton, pressed)`.
+/// Unknown `XBUTTON` identifiers in `HIWORD(wParam)` are dropped (`None`).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[must_use]
-pub(super) const fn win32_xbutton(wparam: usize) -> Option<NativeButton> {
-    match (wparam >> 16) & 0xFFFF {
-        1 => Some(NativeButton::Back),    // XBUTTON1
-        2 => Some(NativeButton::Forward), // XBUTTON2
+pub(super) const fn win32_button(msg: u32, wparam: usize) -> Option<(NativeButton, bool)> {
+    match msg {
+        0x0201 => Some((NativeButton::Primary, true)),
+        0x0202 => Some((NativeButton::Primary, false)),
+        0x0204 => Some((NativeButton::Secondary, true)),
+        0x0205 => Some((NativeButton::Secondary, false)),
+        0x0207 => Some((NativeButton::Middle, true)),
+        0x0208 => Some((NativeButton::Middle, false)),
+        0x020B | 0x020C => {
+            let btn = match (wparam >> 16) & 0xFFFF {
+                1 => NativeButton::Back,    // XBUTTON1
+                2 => NativeButton::Forward, // XBUTTON2
+                _ => return None,
+            };
+            Some((btn, msg == 0x020B))
+        }
         _ => None,
     }
+}
+
+/// True iff a Win32 window with `has_parent` and `style` is an embedded hosted child (`WS_CHILD`)
+/// rather than a standalone window or owned top-level popup.
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(super) const fn win32_is_embedded_child_flags(has_parent: bool, style: u32) -> bool {
+    const WS_CHILD: u32 = 0x4000_0000;
+    has_parent && (style & WS_CHILD) != 0
+}
+
+/// Builds the Win32 `WM_KEYDOWN`/`WM_KEYUP` `lParam` for a forwarded key, setting extended-key bit
+/// 24 (`0x0100_0000`) for navigation keys (`Insert`/`Delete`/`Home`/`End`/`PageUp`/`PageDown`/arrows).
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(super) const fn win32_forwarded_key_lparam(
+    key: NativeKey,
+    scancode: u32,
+    pressed: bool,
+) -> isize {
+    let ext: usize = match key {
+        NativeKey::Insert
+        | NativeKey::Delete
+        | NativeKey::Home
+        | NativeKey::End
+        | NativeKey::PageUp
+        | NativeKey::PageDown
+        | NativeKey::Left
+        | NativeKey::Right
+        | NativeKey::Up
+        | NativeKey::Down => 0x0100_0000,
+        _ => 0,
+    };
+    let flags: usize = if pressed { 1 } else { 0xC000_0001 };
+    (((scancode & 0xFF) as usize) << 16 | ext | flags) as isize
 }
 
 /// Shared backing-scale state across Win32, X11, and Wayland backends.
@@ -515,6 +562,8 @@ pub enum NativeEvent {
         pressed: bool,
         xkb: Option<[u32; 3]>,
     },
+    /// Pure modifier key state changed (Shift, Ctrl, Alt, Meta) without a non-modifier key press.
+    ModifiersChanged(NativeMods),
     /// OS Input Method Editor (IME) composition or commit event in causal arrival order.
     Ime(NativeImeEvent),
     /// Inbound OS file-drag event in causal arrival order.
@@ -939,10 +988,10 @@ pub(super) fn win32_decode_utf16_char(high_surrogate: &mut Option<u16>, code: u1
         *high_surrogate = Some(code);
         None
     } else if (0xDC00..=0xDFFF).contains(&code) {
-        high_surrogate
-            .take()
-            .and_then(|hi| String::from_utf16(&[hi, code]).ok())
-            .and_then(|s| s.chars().next())
+        high_surrogate.take().and_then(|hi| {
+            let scalar = 0x1_0000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(code) - 0xDC00));
+            char::from_u32(scalar)
+        })
     } else {
         *high_surrogate = None;
         char::from_u32(u32::from(code))
@@ -1403,8 +1452,7 @@ impl MainThreadWaker {
 ///   [`MainThreadPump::detach`] was called.
 #[derive(Debug)]
 pub struct MainThreadPump {
-    #[cfg(target_os = "macos")]
-    inner: Option<Arc<macos::MacPumpShared>>,
+    waker: MainThreadWaker,
     detached: bool,
 }
 
@@ -1432,7 +1480,7 @@ impl MainThreadPump {
         {
             let shared = macos::MacPumpShared::spawn(init, step)?;
             Ok(Self {
-                inner: Some(shared),
+                waker: MainThreadWaker::from_mac(shared),
                 detached: false,
             })
         }
@@ -1445,47 +1493,29 @@ impl MainThreadPump {
     /// Returns a cloneable [`MainThreadWaker`] that can wake or re-arm the pump from any thread.
     #[must_use]
     pub fn waker(&self) -> MainThreadWaker {
-        #[cfg(target_os = "macos")]
-        if let Some(s) = &self.inner {
-            return MainThreadWaker::from_mac(Arc::clone(s));
-        }
-        MainThreadWaker::noop()
+        self.waker.clone()
     }
 
     /// Signals an immediate main-runloop step from any thread.
     pub fn wake(&self) {
-        #[cfg(target_os = "macos")]
-        if let Some(s) = &self.inner {
-            s.wake();
-        }
+        self.waker.wake();
     }
 
     /// Updates or disarms (`None`) the pump's next timer deadline on `CFRunLoopGetMain()`.
-    #[allow(unused_variables)]
     pub fn set_next_fire(&self, after: Option<std::time::Duration>) {
-        #[cfg(target_os = "macos")]
-        if let Some(s) = &self.inner {
-            s.set_next_fire(after);
-        }
+        self.waker.set_next_fire(after);
     }
 
     /// Returns `true` while the pump has not closed.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.inner.as_ref().is_some_and(|s| s.is_active())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        self.waker.is_active()
     }
 
     /// Stops the pump and tears down `S` on the macOS main thread.
     pub fn close(&self) {
         #[cfg(target_os = "macos")]
-        if let Some(s) = &self.inner {
+        if let Some(s) = &self.waker.inner {
             s.close();
         }
     }
@@ -1494,7 +1524,7 @@ impl MainThreadPump {
     /// DAW `gui_destroy`) until its `step` callback returns [`MainThreadStep::Close`].
     pub fn detach(mut self) -> MainThreadWaker {
         self.detached = true;
-        self.waker()
+        self.waker.clone()
     }
 }
 
@@ -2067,6 +2097,22 @@ impl fmt::Debug for NativeWindow {
     }
 }
 
+macro_rules! dispatch {
+    ($backend:expr, $h:ident => $headless:expr, $w:ident => $native:expr) => {
+        match $backend {
+            Backend::Headless($h) => $headless,
+            #[cfg(target_os = "linux")]
+            Backend::X11($w) => $native,
+            #[cfg(target_os = "linux")]
+            Backend::Wayland($w) => $native,
+            #[cfg(target_os = "windows")]
+            Backend::Win32($w) => $native,
+            #[cfg(target_os = "macos")]
+            Backend::AppKit($w) => $native,
+        }
+    };
+}
+
 impl NativeWindow {
     fn wrap(width: u32, height: u32, backend: Backend) -> Self {
         Self {
@@ -2255,17 +2301,7 @@ impl NativeWindow {
     /// Probes what plugin top-level windows and backdrops the platform grants under this editor window.
     #[must_use]
     pub fn window_caps(&self) -> crate::WindowCaps {
-        match &self.backend {
-            Backend::Headless(h) => h.caps,
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.window_caps(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.window_caps(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.window_caps(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.window_caps(),
-        }
+        dispatch!(&self.backend, h => h.caps, w => w.window_caps())
     }
 
     /// Configures synthetic [`crate::WindowCaps`] on a headless window for tests.
@@ -2378,131 +2414,68 @@ impl NativeWindow {
     /// Live-updates docked strip thickness (clamped to `MIN_DOCK_THICKNESS_PX..=MAX_DOCK_THICKNESS_PX`).
     pub fn set_dock_thickness(&mut self, thickness_px: u32) {
         let clamped = dock::clamp_dock_thickness(thickness_px);
-        match &mut self.backend {
-            Backend::Headless(h) => {
-                if let Some(opts) = &mut h.dock {
-                    opts.thickness_px = clamped;
-                    let wa = h.work_area.unwrap_or(h.dock_work_area);
-                    let (dw, dh) = dock::headless_dock_size(opts.edge, clamped, wa);
-                    (self.width, self.height) = (dw, dh);
-                    h.pixels.resize(
-                        (dw as usize).saturating_mul(dh as usize).saturating_mul(4),
-                        0,
-                    );
-                    h.queue.push(NativeEvent::Resize(dw, dh));
-                    h.wake.store(true, Ordering::Release);
-                }
-            }
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => {
-                if let Some((nw, nh)) = w.set_dock_thickness(clamped) {
-                    (self.width, self.height) = (nw, nh);
-                }
-            }
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => {
-                if let Some((nw, nh)) = w.set_dock_thickness(clamped) {
-                    (self.width, self.height) = (nw, nh);
-                }
-            }
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => {
-                if let Some((nw, nh)) = w.set_dock_thickness(clamped) {
-                    (self.width, self.height) = (nw, nh);
-                }
-            }
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => {
-                if let Some((nw, nh)) = w.set_dock_thickness(clamped) {
-                    (self.width, self.height) = (nw, nh);
-                }
-            }
+        let resized = dispatch!(
+            &mut self.backend,
+            h => h.dock.as_mut().map(|opts| {
+                opts.thickness_px = clamped;
+                let wa = h.work_area.unwrap_or(h.dock_work_area);
+                let (dw, dh) = dock::headless_dock_size(opts.edge, clamped, wa);
+                h.pixels.resize(
+                    (dw as usize).saturating_mul(dh as usize).saturating_mul(4),
+                    0,
+                );
+                h.queue.push(NativeEvent::Resize(dw, dh));
+                h.wake.store(true, Ordering::Release);
+                (dw, dh)
+            }),
+            w => w.set_dock_thickness(clamped)
+        );
+        if let Some((nw, nh)) = resized {
+            (self.width, self.height) = (nw, nh);
         }
     }
 
     /// True when native OS desktop edge reservation succeeded.
     #[must_use]
     pub fn is_dock_reserved(&self) -> bool {
-        match &self.backend {
-            Backend::Headless(h) => h.dock_reserved,
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.is_dock_reserved(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.is_dock_reserved(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.is_dock_reserved(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.is_dock_reserved(),
-        }
+        dispatch!(&self.backend, h => h.dock_reserved, w => w.is_dock_reserved())
     }
 
     /// Returns the docked desktop edge if this window was opened with [`WindowOpenOptions::dock`].
     #[must_use]
     pub fn dock_edge(&self) -> Option<crate::shell::DockEdge> {
-        match &self.backend {
-            Backend::Headless(h) => h.dock.as_ref().map(|d| d.edge),
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.dock_edge(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.dock_edge(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.dock_edge(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.dock_edge(),
-        }
+        dispatch!(&self.backend, h => h.dock.as_ref().map(|d| d.edge), w => w.dock_edge())
     }
 
     /// Returns the [`crate::Backdrop`] granted by the platform for this window.
     #[must_use]
     pub fn granted_backdrop(&self) -> crate::Backdrop {
-        match &self.backend {
-            Backend::Headless(h) => h.backdrop,
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.granted_backdrop(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.granted_backdrop(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.granted_backdrop(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.granted_backdrop(),
-        }
+        dispatch!(&self.backend, h => h.backdrop, w => w.granted_backdrop())
     }
 
     /// Live-updates the window backdrop (clamped to platform capabilities) and returns the granted level.
     pub fn set_backdrop(&mut self, backdrop: crate::Backdrop) -> crate::Backdrop {
-        match &mut self.backend {
-            Backend::Headless(h) => {
+        dispatch!(
+            &mut self.backend,
+            h => {
                 h.backdrop = crate::Backdrop::grant(backdrop, h.caps);
                 h.backdrop
-            }
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.set_backdrop(backdrop),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.set_backdrop(backdrop),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.set_backdrop(backdrop),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.set_backdrop(backdrop),
-        }
+            },
+            w => w.set_backdrop(backdrop)
+        )
     }
 
     /// Synchronizes internal surface geometry with a compositor-configured physical size without sending a resize request back to the OS.
     pub fn sync_configured_size(&mut self, width: u32, height: u32) {
         let (w, h) = (width.max(1), height.max(1));
         (self.width, self.height) = (w, h);
-        match &mut self.backend {
-            Backend::Headless(st) => st
+        dispatch!(
+            &mut self.backend,
+            st => st
                 .pixels
                 .resize((w as usize).saturating_mul(h as usize).saturating_mul(4), 0),
-            #[cfg(target_os = "linux")]
-            Backend::X11(win) => win.sync_configured_size(w, h),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(win) => win.sync_configured_size(w, h),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(win) => win.sync_configured_size(w, h),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(win) => win.sync_configured_size(w, h),
-        }
+            win => win.sync_configured_size(w, h)
+        );
     }
 
     /// Underlying OS event fd for host-driven event loops (Wayland / X11 on Linux).
@@ -2566,31 +2539,11 @@ impl NativeWindow {
     }
 
     pub fn set_title(&mut self, title: &str) {
-        match &mut self.backend {
-            Backend::Headless(h) => h.title = title.to_owned(),
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.set_title(title),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.set_title(title),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.set_title(title),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.set_title(title),
-        }
+        dispatch!(&mut self.backend, h => h.title = title.to_owned(), w => w.set_title(title));
     }
 
     pub fn set_visible(&mut self, visible: bool) {
-        match &mut self.backend {
-            Backend::Headless(h) => h.visible = visible,
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.set_visible(visible),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.set_visible(visible),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.set_visible(visible),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.set_visible(visible),
-        }
+        dispatch!(&mut self.backend, h => h.visible = visible, w => w.set_visible(visible));
     }
 
     #[allow(unused_variables)]
@@ -2615,17 +2568,7 @@ impl NativeWindow {
     /// Last native input `(serial, time_ms)` captured on pointer press/release or key down.
     #[must_use]
     pub fn last_input_stamp(&self) -> (u32, u32) {
-        match &self.backend {
-            Backend::Headless(h) => h.last_stamp,
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.last_input_stamp(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.last_input_stamp(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.last_input_stamp(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.last_input_stamp(),
-        }
+        dispatch!(&self.backend, h => h.last_stamp, w => w.last_input_stamp())
     }
 
     /// Flushes pending outbound OS display requests (e.g. X11 `XFlush` / Wayland
@@ -2848,34 +2791,19 @@ impl NativeWindow {
     }
 
     pub fn scale_factor(&self) -> f64 {
-        match &self.backend {
-            Backend::Headless(h) => h.scale,
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.scale_factor(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.scale_factor(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.scale_factor(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.scale_factor(),
-        }
+        dispatch!(&self.backend, h => h.scale, w => w.scale_factor())
     }
 
     pub fn set_scale(&mut self, scale: f64) {
-        match &mut self.backend {
-            Backend::Headless(h) if scale.is_finite() && scale > 0.0 => {
-                h.scale = scale.clamp(0.25, 8.0)
-            }
-            Backend::Headless(_) => {}
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.set_scale(scale),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.set_scale(scale),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.set_scale(scale),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.set_scale(scale),
-        }
+        dispatch!(
+            &mut self.backend,
+            h => {
+                if scale.is_finite() && scale > 0.0 {
+                    h.scale = scale.clamp(0.25, 8.0);
+                }
+            },
+            w => w.set_scale(scale)
+        );
     }
 
     /// Returns the explicit host DPI scale override, if any (`Some(1.0)` is distinct from `None`).
@@ -2913,48 +2841,22 @@ impl NativeWindow {
     }
 
     pub fn clipboard_get(&self) -> Option<String> {
-        match &self.backend {
-            Backend::Headless(h) => h.clipboard.clone(),
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.clipboard_get(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.clipboard_get(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.clipboard_get(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.clipboard_get(),
-        }
+        dispatch!(&self.backend, h => h.clipboard.clone(), w => w.clipboard_get())
     }
 
     pub fn clipboard_set(&mut self, text: &str) -> bool {
-        match &mut self.backend {
-            Backend::Headless(h) => {
+        dispatch!(
+            &mut self.backend,
+            h => {
                 h.clipboard = Some(text.to_owned());
                 true
-            }
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.clipboard_set(text),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.clipboard_set(text),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.clipboard_set(text),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.clipboard_set(text),
-        }
+            },
+            w => w.clipboard_set(text)
+        )
     }
 
     pub fn refresh_hz(&self) -> f64 {
-        match &self.backend {
-            Backend::Headless(_) => 60.0,
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.refresh_hz(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.refresh_hz(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.refresh_hz(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.refresh_hz(),
-        }
+        dispatch!(&self.backend, _h => 60.0, w => w.refresh_hz())
     }
 
     #[allow(unused_variables)]
@@ -2962,6 +2864,8 @@ impl NativeWindow {
         match &mut self.backend {
             #[cfg(target_os = "linux")]
             Backend::X11(w) => w.forward_key_to_parent(key, mods, pressed),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.forward_key_to_parent(key, mods, pressed),
             _ => {}
         }
     }
@@ -2969,17 +2873,7 @@ impl NativeWindow {
     /// Publishes the keys the editor keeps; the window passes every other key to the host as it arrives.
     #[allow(unused_variables)]
     pub fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
-        match &mut self.backend {
-            Backend::Headless(_) => {}
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.set_key_claims(claims),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.set_key_claims(claims),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.set_key_claims(claims),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.set_key_claims(claims),
-        }
+        dispatch!(&mut self.backend, _h => {}, w => w.set_key_claims(claims));
     }
 
     /// Whether something, such as a screen reader, has asked what is in this window. Then the
@@ -3044,8 +2938,9 @@ impl NativeWindow {
         if !self.dnd_pending.is_empty() {
             return true;
         }
-        match &mut self.backend {
-            Backend::Headless(h) => {
+        dispatch!(
+            &mut self.backend,
+            h => {
                 let woke = h.wake.swap(false, Ordering::AcqRel);
                 #[cfg(not(target_arch = "wasm32"))]
                 if !woke
@@ -3056,31 +2951,14 @@ impl NativeWindow {
                     return h.wake.swap(false, Ordering::AcqRel);
                 }
                 woke
-            }
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.wait_events_timeout(timeout_ms),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.wait_events_timeout(timeout_ms),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.wait_events_timeout(timeout_ms),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.wait_events_timeout(timeout_ms),
-        }
+            },
+            w => w.wait_events_timeout(timeout_ms)
+        )
     }
 
     #[allow(unused_variables)]
     pub fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
-        match &mut self.backend {
-            Backend::Headless(h) => h.queue.drain_into(out),
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.poll_events(out),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.poll_events(out),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.poll_events(out),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.poll_events(out),
-        }
+        dispatch!(&mut self.backend, h => h.queue.drain_into(out), w => w.poll_events(out));
         out.append(&mut self.dnd_pending);
         #[cfg(not(target_arch = "wasm32"))]
         crate::dnd::map_dnd_events(self.dnd_ctrl.update(), out);
@@ -3097,17 +2975,7 @@ impl NativeWindow {
 
     /// Updates or disables the OS IME candidate/composition cursor rectangle (logical window coordinates).
     pub fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
-        match &mut self.backend {
-            Backend::Headless(h) => h.ime_cursor_rect = rect,
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.set_ime_cursor_rect(rect),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.set_ime_cursor_rect(rect),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.set_ime_cursor_rect(rect),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.set_ime_cursor_rect(rect),
-        }
+        dispatch!(&mut self.backend, h => h.ime_cursor_rect = rect, w => w.set_ime_cursor_rect(rect));
     }
 
     /// Queues a synthetic [`NativeImeEvent`] on headless windows for tests.
@@ -3153,39 +3021,23 @@ impl NativeWindow {
         }
         self.width = width;
         self.height = height;
-        match &mut self.backend {
-            Backend::Headless(h) => {
+        dispatch!(
+            &mut self.backend,
+            h => {
                 if !h.surface_ready {
                     return Ok(());
                 }
                 h.pixels.clear();
                 h.pixels.extend_from_slice(rgba);
                 Ok(())
-            }
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.present_rgba8(width, height, rgba),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.present_rgba8(width, height, rgba),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.present_rgba8(width, height, rgba),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.present_rgba8(width, height, rgba),
-        }
+            },
+            w => w.present_rgba8(width, height, rgba)
+        )
     }
 
     pub fn set_min_size(&mut self, min: Option<(u32, u32)>) {
         self.min_size = min.filter(|&(w, h)| w > 0 && h > 0);
-        match &mut self.backend {
-            Backend::Headless(_) => {}
-            #[cfg(target_os = "linux")]
-            Backend::X11(window) => window.set_min_size(self.min_size),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(window) => window.set_min_size(self.min_size),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(window) => window.set_min_size(self.min_size),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(window) => window.set_min_size(self.min_size),
-        }
+        dispatch!(&mut self.backend, _h => {}, w => w.set_min_size(self.min_size));
     }
 
     /// Sets interactive resize constraints (min/max/increment/aspect ratio in logical points)
@@ -3202,17 +3054,7 @@ impl NativeWindow {
                     (f64::from(h) * s).round().max(1.0) as u32,
                 )
             });
-        match &mut self.backend {
-            Backend::Headless(_) => {}
-            #[cfg(target_os = "linux")]
-            Backend::X11(window) => window.set_resize_limits(limits),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(window) => window.set_resize_limits(limits),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(window) => window.set_resize_limits(limits),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(window) => window.set_resize_limits(limits),
-        }
+        dispatch!(&mut self.backend, _h => {}, w => w.set_resize_limits(limits));
     }
 
     /// Resizes this window's client area to `(width, height)` in logical points,
@@ -3231,20 +3073,14 @@ impl NativeWindow {
     #[must_use]
     pub fn content_logical_size(&self) -> (u32, u32) {
         let s = self.scale_factor().clamp(0.25, 8.0);
-        match &self.backend {
-            Backend::Headless(_) => (
+        dispatch!(
+            &self.backend,
+            _h => (
                 (f64::from(self.width) / s).round().max(1.0) as u32,
                 (f64::from(self.height) / s).round().max(1.0) as u32,
             ),
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.content_logical_size(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.content_logical_size(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.content_logical_size(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.content_logical_size(),
-        }
+            w => w.content_logical_size()
+        )
     }
 
     /// Centers an embedded child window/subview inside this top-level outer window when
@@ -3274,22 +3110,16 @@ impl NativeWindow {
         }
         self.width = width;
         self.height = height;
-        match &mut self.backend {
-            Backend::Headless(h) => h.pixels.resize(
+        dispatch!(
+            &mut self.backend,
+            h => h.pixels.resize(
                 (width as usize)
                     .saturating_mul(height as usize)
                     .saturating_mul(4),
                 0,
             ),
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.resize(width, height),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.resize(width, height),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.resize(width, height),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.resize(width, height),
-        }
+            w => w.resize(width, height)
+        );
     }
 
     /// Whether a plugin host decides this window's size. See [`Self::set_host_sized`].
@@ -3324,33 +3154,13 @@ impl NativeWindow {
             return;
         }
         self.cursor = cursor;
-        match &mut self.backend {
-            Backend::Headless(_) => {}
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.set_cursor(cursor),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.set_cursor(cursor),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.set_cursor(cursor),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.set_cursor(cursor),
-        }
+        dispatch!(&mut self.backend, _h => {}, w => w.set_cursor(cursor));
     }
 
     /// Returns the OS-native surface handle for zero-unsafe GPU swapchain creation, or `None` on headless windows.
     #[must_use]
     pub fn raw_surface_handle(&self) -> Option<RawSurfaceHandle> {
-        match &self.backend {
-            Backend::Headless(_) => None,
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.raw_surface_handle(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.raw_surface_handle(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.raw_surface_handle(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.raw_surface_handle(),
-        }
+        dispatch!(&self.backend, _h => None, w => w.raw_surface_handle())
     }
 
     /// True when the native surface has completed any required compositor configuration handshake
@@ -3463,17 +3273,7 @@ impl Drop for NativeWindow {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.dnd_ctrl.cancel_outbound();
-        match &mut self.backend {
-            Backend::Headless(_) => {}
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.destroy(),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.destroy(),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.destroy(),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.destroy(),
-        }
+        dispatch!(&mut self.backend, _h => {}, w => w.destroy());
     }
 }
 
@@ -3834,16 +3634,84 @@ mod tests {
             );
         }
 
-        // Win32 WM_XBUTTONDOWN/UP HIWORD(wParam): 1=XBUTTON1(Back), 2=XBUTTON2(Forward).
-        assert_eq!(win32_xbutton(1usize << 16), Some(NativeButton::Back));
-        assert_eq!(win32_xbutton(2usize << 16), Some(NativeButton::Forward));
+        // Unified Win32 mouse down/up decoder covers Primary/Secondary/Middle/XButton1/XButton2.
+        assert_eq!(win32_button(0x0201, 0), Some((NativeButton::Primary, true)));
         assert_eq!(
-            win32_xbutton((1usize << 16) | 0x0001),
-            Some(NativeButton::Back)
+            win32_button(0x0202, 0),
+            Some((NativeButton::Primary, false))
+        );
+        assert_eq!(
+            win32_button(0x0204, 0),
+            Some((NativeButton::Secondary, true))
+        );
+        assert_eq!(
+            win32_button(0x0205, 0),
+            Some((NativeButton::Secondary, false))
+        );
+        assert_eq!(win32_button(0x0207, 0), Some((NativeButton::Middle, true)));
+        assert_eq!(win32_button(0x0208, 0), Some((NativeButton::Middle, false)));
+        assert_eq!(
+            win32_button(0x020B, 1usize << 16),
+            Some((NativeButton::Back, true))
+        );
+        assert_eq!(
+            win32_button(0x020B, (1usize << 16) | 0x0001),
+            Some((NativeButton::Back, true))
+        );
+        assert_eq!(
+            win32_button(0x020C, 2usize << 16),
+            Some((NativeButton::Forward, false))
         );
         for unknown in [0usize, 3usize << 16, 0xFFFFusize << 16] {
-            assert_eq!(win32_xbutton(unknown), None, "win32 xbutton {unknown:#x}");
+            assert_eq!(
+                win32_button(0x020B, unknown),
+                None,
+                "win32 xbutton {unknown:#x}"
+            );
+            assert_eq!(
+                win32_button(0x020C, unknown),
+                None,
+                "win32 xbutton up {unknown:#x}"
+            );
         }
+        assert_eq!(win32_button(0x0200, 0), None);
+    }
+
+    #[test]
+    fn win32_forward_key_guard_and_extended_lparam() {
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+        const WS_POPUP: u32 = 0x8000_0000;
+
+        // Owned top-level popups have a non-null owner handle but lack WS_CHILD; they must never
+        // forward keys as embedded children.
+        assert!(!win32_is_embedded_child_flags(false, WS_CHILD));
+        assert!(!win32_is_embedded_child_flags(true, WS_OVERLAPPEDWINDOW));
+        assert!(!win32_is_embedded_child_flags(true, WS_POPUP));
+        assert!(win32_is_embedded_child_flags(true, WS_CHILD));
+
+        for ext_key in [
+            NativeKey::Insert,
+            NativeKey::Delete,
+            NativeKey::Home,
+            NativeKey::End,
+            NativeKey::PageUp,
+            NativeKey::PageDown,
+            NativeKey::Left,
+            NativeKey::Right,
+            NativeKey::Up,
+            NativeKey::Down,
+        ] {
+            let down = win32_forwarded_key_lparam(ext_key, 0x4B, true) as usize;
+            let up = win32_forwarded_key_lparam(ext_key, 0x4B, false) as usize;
+            assert_eq!(down & 0x01FF_FFFF, (0x4B << 16) | 0x0100_0001);
+            assert_eq!(up & 0x01FF_FFFF, (0x4B << 16) | 0x0100_0001);
+            assert_eq!(down >> 30, 0);
+            assert_eq!(up >> 30, 0b11);
+        }
+        let char_down = win32_forwarded_key_lparam(NativeKey::Char('a'), 0x1E, true) as usize;
+        assert_eq!(char_down & 0x0100_0000, 0);
+        assert_eq!(char_down, (0x1E << 16) | 1);
     }
 
     #[test]

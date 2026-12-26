@@ -57,7 +57,8 @@ fn win32_hwnd_syskey_deadchar_modifier_popup_and_present_contract() {
     assert_eq!(dead_res, 0, "WM_DEADCHAR must return 0");
     assert_eq!(char_res, 0, "WM_CHAR after WM_DEADCHAR must return 0");
 
-    // 4. Stationary modifier WM_KEYDOWN / WM_KEYUP (VK_CONTROL) must emit KeyDown/KeyUp, not KeyPassed.
+    // 4. Stationary modifier WM_KEYDOWN / WM_KEYUP (VK_CONTROL) must emit ModifiersChanged,
+    //    not KeyDown, KeyUp, or KeyPassed.
     // SAFETY: `hwnd` is a live HWND; `lParam = 1` represents repeat count 1.
     let ctrl_down_res = unsafe { SendMessageW(hwnd, WM_KEYDOWN, usize::from(VK_CONTROL), 1) };
     let ctrl_up_res = unsafe { SendMessageW(hwnd, WM_KEYUP, usize::from(VK_CONTROL), 1) };
@@ -65,35 +66,29 @@ fn win32_hwnd_syskey_deadchar_modifier_popup_and_present_contract() {
     assert_eq!(ctrl_up_res, 0, "WM_KEYUP(VK_CONTROL) must return 0");
 
     win.poll_events(&mut events);
-    assert!(
-        events.iter().any(|ev| matches!(
-            ev,
-            NativeEvent::KeyDown {
-                key: NativeKey::Unknown(vk),
-                ..
-            } if *vk == u32::from(VK_CONTROL)
-        )),
-        "expected KeyDown for VK_CONTROL, got {events:?}"
-    );
-    assert!(
-        events.iter().any(|ev| matches!(
-            ev,
-            NativeEvent::KeyUp {
-                key: NativeKey::Unknown(vk),
-                ..
-            } if *vk == u32::from(VK_CONTROL)
-        )),
-        "expected KeyUp for VK_CONTROL, got {events:?}"
+    let mod_changes = events
+        .iter()
+        .filter(|ev| matches!(ev, NativeEvent::ModifiersChanged(_)))
+        .count();
+    assert_eq!(
+        mod_changes, 4,
+        "expected four ModifiersChanged events for VK_MENU and VK_CONTROL down/up, got {events:?}"
     );
     assert!(
         !events.iter().any(|ev| matches!(
             ev,
-            NativeEvent::KeyPassed {
+            NativeEvent::KeyDown {
+                key: NativeKey::Unknown(vk),
+                ..
+            } | NativeEvent::KeyUp {
+                key: NativeKey::Unknown(vk),
+                ..
+            } | NativeEvent::KeyPassed {
                 key: NativeKey::Unknown(vk),
                 ..
             } if *vk == u32::from(VK_CONTROL) || *vk == u32::from(VK_MENU)
         )),
-        "modifier keys must not emit KeyPassed on Win32, got {events:?}"
+        "modifier keys must not emit KeyDown/KeyUp/KeyPassed on Win32, got {events:?}"
     );
     assert!(
         events.iter().any(|ev| matches!(
