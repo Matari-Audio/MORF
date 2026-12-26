@@ -434,6 +434,8 @@ fn clip_masks_match_cpu_on_vulkan() {
             ("even_odd_donut", &even_odd_cmds),
             ("nested_chain", &nested_cmds),
             ("draw_clip_masks", &draw_clip_cmds),
+            ("wave_clip_nonzero", &wave_clip_cmds(FillRule::NonZero).1),
+            ("wave_clip_even_odd", &wave_clip_cmds(FillRule::EvenOdd).1),
         ] {
             let gpu = render_gpu(&mut p, &mut enc, cmds, s, vp);
             let cpu = render_cpu(cmds, s, vp);
@@ -511,5 +513,117 @@ fn clip_masks_match_cpu_on_vulkan() {
     assert!(
         gpu_dsl[80 * 320 + 120][3] > 0.99,
         "DSL .radius(24).clip() interior must remain opaque"
+    );
+}
+
+/// A waveform outline clip (many edges, so the encoder splits it into cells) over bands, a stroke and a quad.
+fn wave_clip_cmds(rule: FillRule) -> (Path, Vec<PaintCmd>) {
+    let edge = |i: usize| {
+        let x = 4.0 + i as f32 * 0.5;
+        let v = (-x / 90.0).exp() * (x * 0.33).sin();
+        (x, 60.0 - 50.0 * v.max(0.02), 60.0 - 50.0 * v.min(-0.02))
+    };
+    let mut outline = Path::new();
+    outline.move_to(Point {
+        x: edge(0).0,
+        y: edge(0).1,
+    });
+    for i in 1..=300 {
+        outline.line_to(Point {
+            x: edge(i).0,
+            y: edge(i).1,
+        });
+    }
+    for i in (0..=300).rev() {
+        outline.line_to(Point {
+            x: edge(i).0,
+            y: edge(i).2,
+        });
+    }
+    outline.close();
+    let mut crest = Path::new();
+    crest.move_to(Point {
+        x: edge(0).0,
+        y: edge(0).1,
+    });
+    for i in 1..=300 {
+        crest.line_to(Point {
+            x: edge(i).0,
+            y: edge(i).1,
+        });
+    }
+    let band = |y: f32, h: f32| {
+        let mut r = Path::new();
+        r.rect(morf::geometry::Rect {
+            x: 0.0,
+            y,
+            w: 160.0,
+            h,
+        });
+        r
+    };
+    let mut ops: Vec<Draw> = (0..6)
+        .map(|i| {
+            let half = 10.0 * (6 - i) as f32;
+            Draw::fill(
+                band(60.0 - half, 2.0 * half),
+                Paint::Solid([0.9, 0.5, 0.2, 0.25]),
+            )
+        })
+        .collect();
+    ops.push(Draw::stroke(
+        crest,
+        Paint::Solid([0.2, 0.7, 0.95, 0.5]),
+        StrokeStyle {
+            width: 6.0,
+            cap: Cap::Butt,
+            join: Join::Round,
+            miter_limit: 4.0,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+        },
+    ));
+    let commands = vec![PaintCmd::Draw(Draw::clip_rounded(
+        morf::geometry::Rect {
+            x: 9.0,
+            y: 7.0,
+            w: 140.0,
+            h: 104.0,
+        },
+        [18.0; 4],
+        2.0,
+        vec![Draw::clip_path(outline.clone(), rule, ops)],
+    ))];
+    (outline, commands)
+}
+
+#[test]
+fn many_edge_path_clip_stays_cheap_per_pixel() {
+    let (outline, commands) = wave_clip_cmds(FillRule::NonZero);
+    let mut enc = GpuSceneEncoder::new();
+    let scene = ResolvedScene {
+        keyed: Vec::new(),
+        groups: Vec::new(),
+        node_count: 1,
+        commands,
+    };
+    enc.encode(&scene, 1.0, [160, 120], None);
+    let edges = fill::path_edges(&outline).len() as f32;
+    // Work the clip shader does: covered pixels times the edges their primitive's clip holds.
+    let (mut work, mut whole) = (0.0f32, 0.0f32);
+    for p in enc.prims() {
+        let area = p.rect_px[2] * p.rect_px[3];
+        let clip = enc.styles()[(p.clip_id & 0x0fff_ffff) as usize - 1];
+        work += area
+            * if clip.specular_linear[0] > 1.5 {
+                clip.border_linear[1]
+            } else {
+                0.0
+            };
+        whole += area * edges;
+    }
+    assert!(
+        work > 0.0 && work * 3.0 < whole,
+        "clip work {work} of {whole} with every edge"
     );
 }

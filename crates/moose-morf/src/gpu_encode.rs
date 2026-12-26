@@ -19,6 +19,7 @@ use morf::geometry::Point;
 use morf::geometry::vector::{
     Border, BorderAlign, Cap, Draw, FillRule, Gradient, Paint, Path, PathCmd, detect_circular_arc,
 };
+use morf::gpu::clip_cells::{CellBlock, CellClip, ClipCells};
 use morf::gpu::glyph::{Curve, CurvesFull, GlyphCurveKey, GlyphCurves, GlyphSlot};
 use morf::gpu::path::{PathTile, PathTiles};
 use morf::gpu::stroke::{StrokeRun, StrokeScratch, clipped_stroke_rect};
@@ -213,6 +214,8 @@ const TRANSIENT_KEEP_FRAMES: u64 = 8;
 const INCREMENTAL_EVICT_BUDGET: usize = 32;
 /// Maximum unclipped local fill extent (device px) tiled at local origin; larger fills tile viewport-clipped.
 const MAX_LOCAL_FILL_EXTENT: f32 = 4096.0;
+/// A path clip with at least this many edges is split into cells ([`ClipCells`]).
+const CELL_CLIP_EDGES: usize = 48;
 
 #[derive(Debug)]
 enum CachedKind {
@@ -775,9 +778,11 @@ impl GpuSceneEncoder {
                     *squircle_n,
                     vp,
                 ),
-                PaintCmd::PushPathClip { path, rule } => {
-                    self.push_path_clip(&path.transform(s, s, 0.0, 0.0), *rule, vp)
-                }
+                PaintCmd::PushPathClip { path, rule } => self.push_path_clip(
+                    &morf::gpu::fill::path_edges(&path.transform(s, s, 0.0, 0.0)),
+                    *rule,
+                    vp,
+                ),
                 PaintCmd::PopClip => {
                     self.clip_stack.pop();
                 }
@@ -1357,10 +1362,14 @@ impl GpuSceneEncoder {
                 });
             }
             Draw::ClipPath { path, rule, ops } => {
-                let scaled = path.transform(s, s, ox, oy);
+                let edges = morf::gpu::fill::path_edges(&path.transform(s, s, ox, oy));
+                let (first, id) = (self.prims.len(), self.styles.len() as u32 + 1);
                 self.encode_clipped(ops, offset, is_local, s, vp, |this| {
-                    this.push_path_clip(&scaled, *rule, vp)
+                    this.push_path_clip(&edges, *rule, vp)
                 });
+                if edges.len() >= CELL_CLIP_EDGES && self.prims.len() > first {
+                    self.split_path_clip(first, id, &edges, *rule, vp);
+                }
             }
             Draw::Fill { paint, .. }
             | Draw::Stroke { paint, .. }
@@ -2504,12 +2513,110 @@ impl GpuSceneEncoder {
         });
     }
 
-    fn push_path_clip(&mut self, path: &Path, rule: FillRule, vp: [f32; 4]) {
-        let edges = morf::gpu::fill::path_edges(path);
-        let br = morf::gpu::fill::edges_bounds(&edges).map_or([0.0; 4], |b| {
-            let mr = morf::gpu::mask_clip_rect(b);
-            [mr.x, mr.y, mr.w, mr.h]
-        });
+    fn push_path_clip(&mut self, edges: &[[f32; 4]], rule: FillRule, vp: [f32; 4]) {
+        self.push_edge_clip(path_clip_bounds(edges), edges, rule, vp);
+    }
+
+    /// Gives every primitive from `first` on that is clipped by the path clip `id` (just popped) its own small clip,
+    /// with only the edges near it ([`ClipCells`]). Path tiles are cut at the cells, so their inner cells lose the
+    /// clip test and their outer cells are not drawn at all; other primitives take the block of cells they touch.
+    /// A stroke is one primitive per run, so a long stroke still gets most of the clip: draw such marks as fills.
+    fn split_path_clip(
+        &mut self,
+        first: usize,
+        id: u32,
+        edges: &[[f32; 4]],
+        rule: FillRule,
+        vp: [f32; 4],
+    ) {
+        const ID: u32 = 0x0fff_ffff;
+        let bounds = path_clip_bounds(edges);
+        let visible = intersect(self.clip(vp), bounds);
+        let outer = self.clip_stack.last().map_or(0, |c| c.1) & ID;
+        let cells = ClipCells::new(edges, visible);
+        let prims = self.prims.split_off(first);
+        let mut made = std::collections::HashMap::<(CellBlock, bool), (CellClip, u32)>::new();
+        let mut near = Vec::new();
+        for p in prims {
+            if p.clip_id & ID != id {
+                self.prims.push(p);
+                continue;
+            }
+            let is_path = p.kind_flags_radius & 0xff == PrimitiveKind::Path as u32;
+            // Quads and strokes shade up to a pixel past their rect.
+            let area = if is_path {
+                intersect(p.rect_px, visible)
+            } else {
+                pad_rect(p.rect_px, 2.0)
+            };
+            let Some([c0, r0, c1, r1]) = cells.block(area) else {
+                continue;
+            };
+            let mut place = |this: &mut Self, block: CellBlock| {
+                *made.entry((block, is_path)).or_insert_with(|| {
+                    let kind = cells.clip(block, rule, &mut near);
+                    let at = match kind {
+                        CellClip::Outside => 0,
+                        CellClip::Inside if is_path => outer,
+                        CellClip::Inside => {
+                            // Unlike a cut tile, it may still reach past the clip's bounds.
+                            this.push_clip(bounds, vp);
+                            this.clip_stack.pop().map_or(0, |c| c.1)
+                        }
+                        CellClip::Edges => {
+                            this.push_edge_clip(bounds, &near, rule, vp);
+                            this.clip_stack.pop().map_or(0, |c| c.1)
+                        }
+                    };
+                    (kind, at)
+                })
+            };
+            let blend = p.clip_id & !ID;
+            if !is_path {
+                let (kind, at) = place(self, [c0, r0, c1, r1]);
+                if kind != CellClip::Outside {
+                    self.prims.push(GpuPrimitive {
+                        clip_id: at | blend,
+                        ..p
+                    });
+                }
+                continue;
+            }
+            for r in r0..=r1 {
+                let mut run: Option<(u32, [f32; 4])> = None;
+                for c in c0..=c1 {
+                    let (kind, at) = place(self, [c, r, c, r]);
+                    let cut = intersect(area, cells.rect([c, r, c, r]));
+                    if kind == CellClip::Outside || cut[2] <= 0.0 || cut[3] <= 0.0 {
+                        continue;
+                    }
+                    if let Some((prev, rect)) = &mut run
+                        && *prev == at
+                        && rect[0] + rect[2] == cut[0]
+                    {
+                        rect[2] += cut[2];
+                        continue;
+                    }
+                    if let Some((clip, rect_px)) = run.replace((at, cut)) {
+                        self.prims.push(GpuPrimitive {
+                            rect_px,
+                            clip_id: clip | blend,
+                            ..p
+                        });
+                    }
+                }
+                if let Some((clip, rect_px)) = run {
+                    self.prims.push(GpuPrimitive {
+                        rect_px,
+                        clip_id: clip | blend,
+                        ..p
+                    });
+                }
+            }
+        }
+    }
+
+    fn push_edge_clip(&mut self, br: [f32; 4], edges: &[[f32; 4]], rule: FillRule, vp: [f32; 4]) {
         let edge_base = ((self.styles.len() + 1) * 3) as f32;
         self.push_clip_entry(
             br,
@@ -2524,7 +2631,7 @@ impl GpuSceneEncoder {
             0.0,
             true,
         );
-        self.push_vec4s(edges);
+        self.push_vec4s(edges.iter().copied());
     }
 
     #[inline]
@@ -3267,6 +3374,14 @@ fn emit_tiles(
         styles.extend_from_slice(&records[t.first as usize..][..t.count as usize]);
         prims.push(GpuPrimitive::path(r, first, t.count, mode, sid, clip_id));
     }
+}
+
+/// Whole-pixel bounds of a path clip.
+fn path_clip_bounds(edges: &[[f32; 4]]) -> [f32; 4] {
+    morf::gpu::fill::edges_bounds(edges).map_or([0.0; 4], |b| {
+        let mr = morf::gpu::mask_clip_rect(b);
+        [mr.x, mr.y, mr.w, mr.h]
+    })
 }
 
 #[inline]

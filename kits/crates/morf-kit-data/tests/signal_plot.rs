@@ -915,3 +915,58 @@ fn signal_plot_comet_and_trace_keys_handle_warped_and_zoomed_views() {
         "warped trace probing must detect early-attack curve changes under bend=0.75"
     );
 }
+
+/// A stroke under a path clip is finished by one quad over its whole bounds, and every pixel of that quad walks the
+/// whole outline. On a software GPU that took DRAMA's editor a minute per window, so the wave must not need it.
+#[test]
+fn the_wave_draws_no_stroke_under_its_outline_clip() {
+    fn walk(draws: &[Draw], clipped: bool, clips: &mut usize, strokes: &mut usize) {
+        for draw in draws {
+            match draw {
+                Draw::ClipPath { ops, .. } => {
+                    *clips += 1;
+                    walk(ops, true, clips, strokes);
+                }
+                Draw::Clip { ops, .. } | Draw::ClipRounded { ops, .. } => {
+                    walk(ops, clipped, clips, strokes);
+                }
+                Draw::Stroke { .. } if clipped => *strokes += 1,
+                _ => {}
+            }
+        }
+    }
+    let samples: Arc<Vec<f32>> = Arc::new(
+        (0..4096)
+            .map(|i| (i as f32 * 0.05).sin() * (-(i as f32) / 1500.0).exp())
+            .collect(),
+    );
+    let mut bench = Bench::new((400.0, 200.0));
+    bench.frame(Default::default(), &mut |_| {
+        signal_plot(
+            "sig",
+            test_plot_style(),
+            Plot {
+                signal: Some(PlotSignal::Wave {
+                    samples: samples.clone(),
+                    side: None,
+                    duration: 1.0,
+                    reference: None,
+                }),
+                ..Plot::default()
+            },
+        )
+        .h(200.0)
+    });
+    let (mut clips, mut strokes) = (0, 0);
+    for command in &bench.ui.scene().commands {
+        match command {
+            PaintCmd::Draw(draw) => {
+                walk(std::slice::from_ref(draw), false, &mut clips, &mut strokes);
+            }
+            PaintCmd::Draws { draws, .. } => walk(draws, false, &mut clips, &mut strokes),
+            _ => {}
+        }
+    }
+    assert!(clips > 0, "the wave body is clipped to its outline");
+    assert_eq!(strokes, 0);
+}

@@ -813,21 +813,40 @@ fn wave(
         between(&core_top, &core_bot),
         make_paint(0.0, 0.12 * body_op),
     ));
-    // A sheen inwards from both edges: strokes on them, of which the clip keeps the inner half.
-    for (reach, alpha) in WAVE_SHEEN {
-        for edge in [&sig_top_pts, &sig_bot_pts] {
-            body.push(Draw::stroke(
-                polyline(edge.iter().copied(), false),
-                make_paint(0.58, alpha),
-                stroke(2.0 * reach, true),
-            ));
-        }
-    }
     draws.push(Draw::clip_path(
         between(&sig_top_pts, &sig_bot_pts),
         FillRule::NonZero,
         body,
     ));
+    // A sheen inwards from both edges: the part of the body within `reach` of the edge. Drawn as its own shape, for a
+    // wide stroke under the outline's clip costs every pixel of the plot a walk along the whole outline.
+    for (reach, alpha) in WAVE_SHEEN {
+        let near = (reach / dx) as usize;
+        // How far a disc of radius `reach` on the edge gets into the body at column `i`.
+        let inner = |edge: &[Point], i: usize, into: f32| {
+            (i.saturating_sub(near)..=(i + near).min(count))
+                .map(|j| {
+                    let across = i.abs_diff(j) as f32 * dx;
+                    into * edge[j].y + (reach * reach - across * across).max(0.0).sqrt()
+                })
+                .fold(f32::NEG_INFINITY, f32::max)
+                * into
+        };
+        let (mut below_top, mut above_bot) =
+            (Vec::with_capacity(count + 1), Vec::with_capacity(count + 1));
+        for (i, (top, bot)) in sig_top_pts.iter().zip(&sig_bot_pts).enumerate() {
+            below_top.push(Point::new(top.x, inner(&sig_top_pts, i, 1.0).min(bot.y)));
+            above_bot.push(Point::new(bot.x, inner(&sig_bot_pts, i, -1.0).max(top.y)));
+        }
+        draws.push(Draw::fill(
+            between(&sig_top_pts, &below_top),
+            make_paint(0.58, alpha),
+        ));
+        draws.push(Draw::fill(
+            between(&above_bot, &sig_bot_pts),
+            make_paint(0.58, alpha),
+        ));
+    }
 
     // Layer 3: Crisp color-harmonized outer border — unbroken through every zero crossing,
     // anchoring the subtle inward sheen with zero double min-max borders.
