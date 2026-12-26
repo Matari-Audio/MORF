@@ -37,10 +37,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_PRESENT_DO_NOT_WAIT, DXGI_PRESENT_PARAMETERS, DXGI_PRESENT_TEST, DXGI_SCALING_NONE,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGISwapChain, IDXGISwapChain1,
+    DXGI_PRESENT_DO_NOT_WAIT, DXGI_PRESENT_PARAMETERS, DXGI_PRESENT_TEST, DXGI_RGBA,
+    DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain, IDXGISwapChain1,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GWL_STYLE, GetAncestor, GetWindowLongW, IsIconic, WS_CHILD,
@@ -144,6 +144,7 @@ pub struct D3d11Device {
     config: Option<PresentConfig>,
     ages: PresentAges,
     opaque: bool,
+    last_clear_color: Option<[f32; 4]>,
     hdr_until: u64,
     frames: u64,
     direct: bool,
@@ -191,6 +192,7 @@ impl D3d11Device {
             config: None,
             ages: PresentAges::default(),
             opaque: false,
+            last_clear_color: None,
             hdr_until: 0,
             frames: 0,
             direct: false,
@@ -921,8 +923,18 @@ impl D3d11Device {
         }
         .map_err(|e| hr_err("CreateSwapChainForHwnd(FlipSequential)", e))?;
         self.disable_alt_enter(hwnd);
+        if let Some(clear) = self.last_clear_color {
+            Self::apply_flip_background_color(&sc1, clear);
+        }
         let sc: IDXGISwapChain = sc1.clone().into();
         Ok((SwapchainMode::FlipSequential, sc, Some(sc1), 2, None, None))
+    }
+
+    fn apply_flip_background_color(sc1: &IDXGISwapChain1, linear: [f32; 4]) {
+        let [r, g, b, a] = encode_flip_background_rgba(linear);
+        let color = DXGI_RGBA { r, g, b, a };
+        // SAFETY: `sc1` is a live `IDXGISwapChain1` and `color` stays valid for the duration of the call.
+        let _ = unsafe { sc1.SetBackgroundColor(&color) };
     }
 
     fn disable_alt_enter(&self, hwnd: usize) {
@@ -1612,6 +1624,17 @@ impl D3d11Device {
                 .commands()
                 .iter()
                 .any(|c| matches!(c, GpuCommand::BindShader(_, _)));
+        if let Some(c) = clear_color {
+            let changed_clear = self.last_clear_color != Some(c);
+            self.last_clear_color = Some(c);
+            if changed_clear
+                && let Some(sc) = self.swapchain.as_ref()
+                && sc.mode == SwapchainMode::FlipSequential
+                && let Some(sc1) = sc.swapchain1.as_ref()
+            {
+                Self::apply_flip_background_color(sc1, c);
+            }
+        }
         if damage.is_none() {
             self.opaque = clear_color.is_some_and(|c| c[3] >= 1.0);
         }

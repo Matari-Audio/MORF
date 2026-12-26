@@ -566,6 +566,28 @@ pub fn present_uv_scale(vp: [u32; 2], cap: [u32; 2], out_ext: [u32; 2]) -> [f32;
     ]
 }
 
+/// Encodes a linear canvas clear color into sRGB-encoded RGBA for `IDXGISwapChain1::SetBackgroundColor`
+/// on `DXGI_FORMAT_R8G8B8A8_UNORM` `FlipSequential` (`DXGI_SCALING_NONE`) swapchains.
+#[cfg(any(all(target_os = "windows", feature = "d3d11-ffi"), test))]
+#[inline]
+#[must_use]
+pub(crate) fn encode_flip_background_rgba(linear: [f32; 4]) -> [f32; 4] {
+    fn lin_to_srgb(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    }
+    [
+        lin_to_srgb(linear[0]),
+        lin_to_srgb(linear[1]),
+        lin_to_srgb(linear[2]),
+        1.0,
+    ]
+}
+
 /// Classification of an `IDXGISwapChain::Present` / `Present1` HRESULT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentHr {
@@ -2058,5 +2080,17 @@ mod tests {
         assert!(!is_non_retiring_custom_shader_error(&FfiError::Backend(
             "D3D11 shared state poisoned"
         )));
+    }
+
+    #[test]
+    fn flip_background_rgba_encodes_linear_to_srgb_with_opaque_alpha() {
+        let encoded = encode_flip_background_rgba([0.02, 0.002, 1.5, 0.25]);
+        assert!((encoded[0] - (1.055 * 0.02f32.powf(1.0 / 2.4) - 0.055)).abs() < 1e-6);
+        assert!((encoded[1] - 0.002 * 12.92).abs() < 1e-6);
+        assert!((encoded[2] - 1.0).abs() < 1e-6);
+        assert_eq!(encoded[3], 1.0);
+
+        let black = encode_flip_background_rgba([-0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(black, [0.0, 0.0, 0.0, 1.0]);
     }
 }
