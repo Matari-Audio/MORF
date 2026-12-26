@@ -10,6 +10,12 @@ publish = false
 [dependencies]
 morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit = { path = "../morf-kit" }
+morf-shade = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+
+[dev-dependencies]
+# tests/signal_scope.rs: the scope on real GPU hardware against the CPU renderer.
+moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2", features = ["vulkan-ffi"] }
+morf-hal-native = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 
 [lints]
 workspace = true

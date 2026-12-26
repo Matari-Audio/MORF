@@ -82,21 +82,27 @@ pub fn srgb_to_linear_u8(b: u8) -> f32 {
         ((u + 0.055) * (1.0 / 1.055)).powf(2.4)
     }
 }
+/// `f32::floor` of a texel coordinate. Without SSE4.1, which plugins cannot take for granted, `floor` is
+/// a call into libm, and a shader samples its data many times for each pixel.
+fn texel_floor(x: f32) -> i32 {
+    let i = x as i32;
+    if (i as f32) > x { i - 1 } else { i }
+}
 fn bilerp_coords(w: u32, h: u32, u: f32, v: f32) -> (u32, u32, u32, u32, f32, f32) {
     let (px, py) = (
         clamp(u, 0.0, 1.0) * w as f32 - 0.5,
         clamp(v, 0.0, 1.0) * h as f32 - 0.5,
     );
-    let (flx, fly) = (px.floor(), py.floor());
+    let (x, y) = (texel_floor(px), texel_floor(py));
     let (wm1, hm1) = (w as i32 - 1, h as i32 - 1);
-    let cl = |x: i32, hi: i32| x.clamp(0, hi) as u32;
+    let cl = |i: i32, hi: i32| i.clamp(0, hi) as u32;
     (
-        cl(flx as i32, wm1),
-        cl(flx as i32 + 1, wm1),
-        cl(fly as i32, hm1),
-        cl(fly as i32 + 1, hm1),
-        px - flx,
-        py - fly,
+        cl(x, wm1),
+        cl(x + 1, wm1),
+        cl(y, hm1),
+        cl(y + 1, hm1),
+        px - x as f32,
+        py - y as f32,
     )
 }
 pub fn sample_data(data: &[f32], w: u32, h: u32, u: f32, v: f32) -> f32 {
@@ -105,6 +111,15 @@ pub fn sample_data(data: &[f32], w: u32, h: u32, u: f32, v: f32) -> f32 {
     }
     let (x0, x1, y0, y1, tx, ty) = bilerp_coords(w, h, u, v);
     let at = |x: u32, y: u32| data.get((y * w + x) as usize).copied().unwrap_or(0.0);
+    // A shader that reads a table aims at the middle of a value: closer to it than the 1/256 steps
+    // of a GPU's filter, it is that one value.
+    let on = |t: f32| t.min(1.0 - t) < 1.0 / 512.0;
+    if on(tx) && on(ty) {
+        return at(
+            if tx < 0.5 { x0 } else { x1 },
+            if ty < 0.5 { y0 } else { y1 },
+        );
+    }
     mix(
         mix(at(x0, y0), at(x1, y0), tx),
         mix(at(x0, y1), at(x1, y1), tx),
