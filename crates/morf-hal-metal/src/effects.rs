@@ -13,13 +13,12 @@ use morf_hal_core::ffi::FfiError;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLLoadAction, MTLPixelFormat,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineState,
-    MTLSamplerState, MTLScissorRect as MetalScissorRect, MTLStoreAction, MTLTexture,
-    MTLViewport as MetalViewport,
+    MTLBuffer, MTLCommandBuffer, MTLDevice, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineState, MTLSamplerState,
+    MTLScissorRect as MetalScissorRect, MTLStoreAction, MTLTexture, MTLViewport as MetalViewport,
 };
 
-use crate::device::make_tex;
+use crate::device::{ActiveRenderEnc, make_tex};
 
 pub(crate) type MtlTex = Retained<ProtocolObject<dyn MTLTexture>>;
 
@@ -118,10 +117,11 @@ impl MetalFx<'_> {
                 MTLLoadAction::DontCare
             });
             att0.setStoreAction(MTLStoreAction::Store);
-            let enc = self
-                .cb
-                .renderCommandEncoderWithDescriptor(&rpd)
-                .ok_or(FfiError::Backend("Metal fx render encoder failed"))?;
+            let enc = ActiveRenderEnc::new(
+                self.cb
+                    .renderCommandEncoderWithDescriptor(&rpd)
+                    .ok_or(FfiError::Backend("Metal fx render encoder failed"))?,
+            );
             enc.setViewport(MetalViewport {
                 originX: 0.0,
                 originY: 0.0,
@@ -159,7 +159,7 @@ impl MetalFx<'_> {
                 enc.setFragmentSamplerState_atIndex(Some(self.sampler), 0);
                 enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
             }
-            enc.endEncoding();
+            enc.end();
             Ok(())
         })
     }

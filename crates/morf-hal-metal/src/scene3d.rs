@@ -38,7 +38,7 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer,
     MTLClearColor as MetalClearColor, MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCullMode, MTLDepthStencilDescriptor,
+    MTLCommandQueue, MTLCompareFunction, MTLCullMode, MTLDepthStencilDescriptor,
     MTLDepthStencilState, MTLDevice, MTLFunction, MTLGPUFamily, MTLIndexType, MTLLibrary,
     MTLLoadAction, MTLOrigin as MetalOrigin, MTLPixelFormat, MTLPrimitiveType,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
@@ -49,7 +49,10 @@ use objc2_metal::{
     MTLViewport as MetalViewport, MTLWinding,
 };
 
-use crate::device::{compile_lib, log_ns_error, make_tex_with_usage};
+use crate::MetalCbErrorClass;
+use crate::device::{
+    ActiveBlitEnc, ActiveRenderEnc, compile_lib, handle_cb_error, log_ns_error, make_tex_with_usage,
+};
 
 type MtlTex = Retained<ProtocolObject<dyn MTLTexture>>;
 type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -369,7 +372,7 @@ impl MetalScene3dState {
                     MTLResourceOptions::StorageModeShared,
                 )
                 .ok_or(FfiError::Backend(
-                    "Metal scene3d dummy buffer allocation failed",
+                    "Metal scene3d dummy buffer allocation failed (out of memory)",
                 ))?;
             let dst = buf.contents().as_ptr().cast::<u8>();
             // SAFETY: `buf` is a freshly allocated `StorageModeShared` buffer of `DUMMY_BUFFER_BYTES` writable bytes.
@@ -394,9 +397,10 @@ impl MetalScene3dState {
                 *device_lost = true;
                 return Err(FfiError::Backend("Metal commandBuffer failed"));
             };
-            let blit = cb
-                .blitCommandEncoder()
-                .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))?;
+            let blit = ActiveBlitEnc::new(
+                cb.blitCommandEncoder()
+                    .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))?,
+            );
             let sz = MetalSize {
                 width: 1,
                 height: 1,
@@ -409,14 +413,16 @@ impl MetalScene3dState {
                     src, 0, 4, 4, sz, &tex, 0, 0, orig,
                 );
             }
-            blit.endEncoding();
+            blit.end();
             cb.commit();
             cb.waitUntilCompleted();
             if cb.status() == MTLCommandBufferStatus::Error {
-                *device_lost = true;
-                return Err(FfiError::Backend(
-                    "Metal scene3d dummy texture initialization failed",
-                ));
+                let (class, err) =
+                    handle_cb_error("scene3d dummy texture initialization failed", &cb);
+                if class == MetalCbErrorClass::DeviceLost {
+                    *device_lost = true;
+                }
+                return Err(err);
             }
             self.dummy_tex = Some(tex);
         }
@@ -431,26 +437,29 @@ impl MetalScene3dState {
         device_lost: &mut bool,
     ) -> Result<(), FfiError> {
         let mut i = 0;
-        let mut had_error = false;
+        let mut first_err: Option<FfiError> = None;
         while i < self.pending_cbs.len() {
             match self.pending_cbs[i].status() {
                 MTLCommandBufferStatus::Completed => {
                     self.pending_cbs.remove(i);
                 }
                 MTLCommandBufferStatus::Error => {
-                    self.pending_cbs.remove(i);
-                    had_error = true;
+                    let cb = self.pending_cbs.remove(i);
+                    let (class, err) = handle_cb_error("scene3d command buffer failed", &cb);
+                    if class == MetalCbErrorClass::DeviceLost {
+                        *device_lost = true;
+                    }
+                    if first_err.is_none() || class == MetalCbErrorClass::DeviceLost {
+                        first_err = Some(err);
+                    }
                 }
                 _ => {
                     i += 1;
                 }
             }
         }
-        if had_error {
-            *device_lost = true;
-            return Err(FfiError::Backend(
-                "Metal scene3d command buffer execution error",
-            ));
+        if let Some(err) = first_err {
+            return Err(err);
         }
         while self.pending_cbs.len() > max_inflight {
             let oldest = self.pending_cbs.remove(0);
@@ -460,18 +469,19 @@ impl MetalScene3dState {
                 oldest.waitUntilCompleted();
             }
             if oldest.status() == MTLCommandBufferStatus::Error {
-                *device_lost = true;
-                return Err(FfiError::Backend(
-                    "Metal scene3d command buffer execution error",
-                ));
+                let (class, err) = handle_cb_error("scene3d command buffer failed", &oldest);
+                if class == MetalCbErrorClass::DeviceLost {
+                    *device_lost = true;
+                }
+                return Err(err);
             }
         }
         Ok(())
     }
 
     /// Waits for all committed `scene3d` command buffers (if still in flight) and checks error status.
-    pub(crate) fn wait_pending(&mut self) -> Result<(), FfiError> {
-        let mut had_error = false;
+    pub(crate) fn wait_pending(&mut self, device_lost: &mut bool) -> Result<(), FfiError> {
+        let mut first_err: Option<FfiError> = None;
         for cb in self.pending_cbs.drain(..) {
             if cb.status() != MTLCommandBufferStatus::Completed
                 && cb.status() != MTLCommandBufferStatus::Error
@@ -479,13 +489,17 @@ impl MetalScene3dState {
                 cb.waitUntilCompleted();
             }
             if cb.status() == MTLCommandBufferStatus::Error {
-                had_error = true;
+                let (class, err) = handle_cb_error("scene3d command buffer failed", &cb);
+                if class == MetalCbErrorClass::DeviceLost {
+                    *device_lost = true;
+                }
+                if first_err.is_none() || class == MetalCbErrorClass::DeviceLost {
+                    first_err = Some(err);
+                }
             }
         }
-        if had_error {
-            return Err(FfiError::Backend(
-                "Metal scene3d command buffer execution error",
-            ));
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -513,7 +527,7 @@ impl MetalScene3dState {
                 color_fmt,
                 MsaaSamples::X4,
                 self.prefer_memoryless,
-                "Metal scene3d MSAA texture allocation failed",
+                "Metal scene3d MSAA texture allocation failed (out of memory)",
             )?)
         } else {
             None
@@ -526,7 +540,7 @@ impl MetalScene3dState {
                 MTLPixelFormat::Depth32Float,
                 desc.samples,
                 self.prefer_memoryless,
-                "Metal scene3d depth texture allocation failed",
+                "Metal scene3d depth texture allocation failed (out of memory)",
             )?)
         } else {
             None
@@ -572,7 +586,7 @@ impl MetalScene3dState {
             let buf = device
                 .newBufferWithLength_options(capacity, MTLResourceOptions::StorageModeShared)
                 .ok_or(FfiError::Backend(
-                    "Metal scene3d mesh buffer allocation failed",
+                    "Metal scene3d mesh buffer allocation failed (out of memory)",
                 ))?;
             self.buffers.insert(
                 desc.id,
@@ -596,7 +610,8 @@ impl MetalScene3dState {
         upload: Scene3dBufferUpload<'_>,
     ) -> Result<(), FfiError> {
         // Ensure any in-flight 3D command buffer reading shared buffers finishes before CPU overwrite.
-        self.wait_pending()?;
+        let mut _lost = false;
+        self.wait_pending(&mut _lost)?;
         let mb = self
             .buffers
             .get(&upload.buffer)
@@ -953,11 +968,9 @@ impl MetalScene3dState {
                 depth_att.setClearDepth(f64::from(d));
             }
 
-            let enc = cb
-                .renderCommandEncoderWithDescriptor(&rpd)
-                .ok_or(FfiError::Backend(
-                    "Metal scene3d renderCommandEncoderWithDescriptor failed",
-                ))?;
+            let enc = ActiveRenderEnc::new(cb.renderCommandEncoderWithDescriptor(&rpd).ok_or(
+                FfiError::Backend("Metal scene3d renderCommandEncoderWithDescriptor failed"),
+            )?);
 
             let [vx, vy, vw, vh] = pass.viewport.unwrap_or([
                 0.0,
@@ -1099,7 +1112,6 @@ impl MetalScene3dState {
                 let mut bound_textures = [dummy_tex; 8];
                 for &(slot, atlas_id) in draw.textures {
                     let Some((tex, _)) = atlases.iter().find(|(_, d)| d.id == atlas_id) else {
-                        enc.endEncoding();
                         return Err(FfiError::UnknownAtlas(atlas_id));
                     };
                     bound_textures[slot as usize] = &**tex;
@@ -1150,7 +1162,7 @@ impl MetalScene3dState {
                 triangles_submitted = triangles_submitted.saturating_add(draw.triangle_count());
             }
 
-            enc.endEncoding();
+            enc.end();
             cb.commit();
             self.pending_cbs.push(cb);
 
@@ -1163,7 +1175,8 @@ impl MetalScene3dState {
     }
 
     pub(crate) fn destroy(&mut self) {
-        let _ = self.wait_pending();
+        let mut _lost = false;
+        let _ = self.wait_pending(&mut _lost);
         self.targets.clear();
         self.buffers.clear();
         self.pipelines.clear();
