@@ -655,6 +655,7 @@ impl<P: Copy + Eq> ParamMenu<P> {
             }
             Some(ParamMenuAction::EnterExact) => {
                 Cx::new(ui).queue_edit(v.hit_id().join("value"), text);
+                ui.request_frame();
             }
             _ => {}
         }
