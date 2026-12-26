@@ -247,58 +247,147 @@ def resolve_tool(explicit: str | None, env_var: str, names: tuple[str, ...]) -> 
     raise FileNotFoundError(f"Required validator not found (checked {env_var} and {names})")
 
 
+XVFB_DISPLAY_MIN = 99
+XVFB_DISPLAY_MAX = 599
+XVFB_DISPLAY_SPAN = XVFB_DISPLAY_MAX - XVFB_DISPLAY_MIN + 1
+
+
+def _is_x11_display_slot_busy(display_num: int, tmp_dir: Path = Path("/tmp")) -> bool:
+    """Return True if an X11 lock file or Unix domain socket exists for `display_num`."""
+    lock_path = tmp_dir / f".X{display_num}-lock"
+    sock_path = tmp_dir / ".X11-unix" / f"X{display_num}"
+    return os.path.lexists(lock_path) or os.path.lexists(sock_path)
+
+
+def _candidate_xvfb_displays(pid: int | None = None) -> list[int]:
+    """Return candidate Xvfb display numbers in `99..=599` rotated by process ID."""
+    start_offset = (os.getpid() if pid is None else pid) % XVFB_DISPLAY_SPAN
+    return [
+        XVFB_DISPLAY_MIN + ((start_offset + step) % XVFB_DISPLAY_SPAN)
+        for step in range(XVFB_DISPLAY_SPAN)
+    ]
+
+
+def _terminate_xvfb(proc: subprocess.Popen[bytes]) -> None:
+    """Stop an Xvfb process cleanly with SIGTERM + wait before SIGKILL fallback."""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    else:
+        proc.wait()
+
+
+def _read_temp_stderr(stderr_file: Any) -> str:
+    """Read captured Xvfb stderr text from an open temporary file."""
+    if stderr_file is None or stderr_file.closed:
+        return ""
+    stderr_file.flush()
+    stderr_file.seek(0)
+    return stderr_file.read().decode("utf-8", errors="replace").strip()
+
+
 @contextlib.contextmanager
 def shared_xvfb(enabled: bool) -> Iterator[None]:
-    """Start one shared `Xvfb -displayfd` via an OS pipe (zero polling, race-free)."""
+    """Start one shared Xvfb pinned to `99..=599` via `-displayfd` (never probing `:0`)."""
     if not enabled:
         yield
         return
-    r_fd, w_fd = os.pipe()
+
     proc: subprocess.Popen[bytes] | None = None
+    stderr_file: Any = None
     old_display = os.environ.get("DISPLAY")
+    last_err = ""
     try:
-        proc = subprocess.Popen(
-            [
-                "Xvfb",
-                "-displayfd",
-                str(w_fd),
-                "-screen",
-                "0",
-                "1280x800x24",
-                "-nolisten",
-                "tcp",
-            ],
-            pass_fds=(w_fd,),
-        )
-        os.close(w_fd)
-        w_fd = -1
-        ready, _, _ = select.select([r_fd], [], [], 10.0)
-        if not ready:
-            raise RuntimeError("Xvfb timed out waiting for -displayfd display number")
-        with os.fdopen(r_fd, "r", encoding="utf-8") as rf:
-            r_fd = -1
-            display_num = rf.readline().strip()
-        if not display_num.isdigit():
-            raise RuntimeError(f"Xvfb reported invalid display number: {display_num!r}")
-        os.environ["DISPLAY"] = f":{display_num}"
-        print(f"Started shared Xvfb on DISPLAY=:{display_num}", flush=True)
+        for candidate in _candidate_xvfb_displays():
+            if _is_x11_display_slot_busy(candidate):
+                continue
+            r_fd, w_fd = os.pipe()
+            candidate_proc: subprocess.Popen[bytes] | None = None
+            candidate_stderr: Any = None
+            try:
+                # Write Xvfb stderr to an unlinked temp file rather than a PIPE so repeated
+                # client connect/disconnect cycles can never fill an unread pipe buffer and deadlock.
+                candidate_stderr = tempfile.TemporaryFile(
+                    mode="w+b", prefix="morf-xvfb-stderr-"
+                )
+                candidate_proc = subprocess.Popen(
+                    [
+                        "Xvfb",
+                        f":{candidate}",
+                        "-displayfd",
+                        str(w_fd),
+                        "-screen",
+                        "0",
+                        "1280x800x24",
+                        "-noreset",
+                        "-nolisten",
+                        "tcp",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=candidate_stderr,
+                    pass_fds=(w_fd,),
+                )
+                os.close(w_fd)
+                w_fd = -1
+                ready, _, _ = select.select([r_fd], [], [], 10.0)
+                if not ready:
+                    _terminate_xvfb(candidate_proc)
+                    err_text = _read_temp_stderr(candidate_stderr)
+                    raise RuntimeError(
+                        f"Xvfb :{candidate} timed out waiting for -displayfd (stderr: {err_text})"
+                    )
+                with os.fdopen(r_fd, "r", encoding="utf-8") as rf:
+                    r_fd = -1
+                    display_num = rf.readline().strip()
+                if not display_num:
+                    # Bind race (e.g. another process claimed `:{candidate}` right before Xvfb bound it).
+                    _terminate_xvfb(candidate_proc)
+                    last_err = _read_temp_stderr(candidate_stderr)
+                    continue
+                if not display_num.isdigit():
+                    _terminate_xvfb(candidate_proc)
+                    raise RuntimeError(f"Xvfb reported invalid display number: {display_num!r}")
+                reported = int(display_num)
+                if reported < XVFB_DISPLAY_MIN:
+                    _terminate_xvfb(candidate_proc)
+                    raise RuntimeError(
+                        f"Refusing Xvfb display :{reported} below minimum :{XVFB_DISPLAY_MIN}"
+                    )
+                proc = candidate_proc
+                candidate_proc = None
+                stderr_file = candidate_stderr
+                candidate_stderr = None
+                os.environ["DISPLAY"] = f":{reported}"
+                print(f"Started shared Xvfb on DISPLAY=:{reported}", flush=True)
+                break
+            finally:
+                if r_fd >= 0:
+                    os.close(r_fd)
+                if w_fd >= 0:
+                    os.close(w_fd)
+                if candidate_proc is not None:
+                    _terminate_xvfb(candidate_proc)
+                if candidate_stderr is not None and not candidate_stderr.closed:
+                    candidate_stderr.close()
+        if proc is None:
+            raise RuntimeError(
+                f"Failed to start Xvfb on any display in :{XVFB_DISPLAY_MIN}..:{XVFB_DISPLAY_MAX}: {last_err}"
+            )
         yield
     finally:
-        if r_fd >= 0:
-            os.close(r_fd)
-        if w_fd >= 0:
-            os.close(w_fd)
         if old_display is None:
             os.environ.pop("DISPLAY", None)
         else:
             os.environ["DISPLAY"] = old_display
         if proc is not None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            _terminate_xvfb(proc)
+        if stderr_file is not None and not stderr_file.closed:
+            stderr_file.close()
 
 
 def verify_pluginval_report(

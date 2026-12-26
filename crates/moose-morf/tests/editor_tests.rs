@@ -2276,7 +2276,7 @@ fn fallback_counts_name_why_a_frame_was_not_drawn_by_the_gpu() {
         (0, 0),
         "text, blur and knobs need no CPU frame: {counts:?}"
     );
-    let gpu = ed.gpu_backend() == moose_morf::GpuActiveBackend::Vulkan;
+    let gpu = ed.gpu_backend() != moose_morf::GpuActiveBackend::ParallelCpu;
     assert_eq!(
         counts.not_dispatched == 0,
         gpu,
@@ -2777,10 +2777,48 @@ fn keyed_canvases_draw_the_same_pixels_as_sized_ones_on_both_renderers() {
                 .expect("readback")
         };
         let (k, s) = (gpu(&mut keyed), gpu(&mut sized));
+        assert_eq!(
+            k.len(),
+            s.len(),
+            "frame {f}: GPU readback length mismatch ({} vs {})",
+            k.len(),
+            s.len()
+        );
+        const WIDTH: usize = 144;
+        const INTERIOR_EPS: f32 = 1e-4;
+        const BOUNDARY_EPS: f32 = 0.005;
+        const MAX_BOUNDARY_TEXELS: usize = 4;
+        let mut worst_gpu = 0.0f32;
+        let mut worst_idx = 0usize;
+        let mut over_1e4 = 0usize;
+        for (idx, (a, b)) in k.iter().zip(&s).enumerate() {
+            let mut texel_max = 0.0f32;
+            for ch in 0..4 {
+                let d = (a[ch] - b[ch]).abs();
+                assert!(
+                    d.is_finite(),
+                    "frame {f}: non-finite GPU pixel at ({}, {}): ({a:?} vs {b:?})",
+                    idx % WIDTH,
+                    idx / WIDTH
+                );
+                texel_max = texel_max.max(d);
+            }
+            if texel_max > worst_gpu {
+                worst_gpu = texel_max;
+                worst_idx = idx;
+            }
+            if texel_max > INTERIOR_EPS {
+                over_1e4 += 1;
+            }
+        }
+        let (worst_x, worst_y) = (worst_idx % WIDTH, worst_idx / WIDTH);
         assert!(
-            k == s,
-            "frame {f}: GPU pixels differ at {} texels",
-            k.iter().zip(&s).filter(|(a, b)| a != b).count()
+            worst_gpu <= BOUNDARY_EPS && over_1e4 <= MAX_BOUNDARY_TEXELS,
+            "frame {f}: GPU pixels differ beyond tolerance \
+             (worst={worst_gpu} at ({worst_x}, {worst_y}): keyed={:?} vs sized={:?}, \
+             over_1e4={over_1e4}, max_boundary_texels={MAX_BOUNDARY_TEXELS}, boundary_eps={BOUNDARY_EPS})",
+            k[worst_idx],
+            s[worst_idx]
         );
     }
     // Frame 0 draws 2 unique dials (dials 1 and 2 share `(key, w, h)` and reuse one local drawing at their

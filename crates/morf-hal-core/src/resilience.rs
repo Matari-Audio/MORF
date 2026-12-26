@@ -1224,4 +1224,76 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win32_lockfileex_live_peer_records_zero_strikes_and_stale_file_trips() {
+        let fp = sample_fp("31.0.15.5620");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morf_sentinel_win32_lockfileex_{}_{nanos}",
+            std::process::id()
+        ));
+        let key = fp.key();
+        let inflight_path = dir.join(format!("{key}.inflight"));
+        let tripped_path = dir.join(format!("{key}.tripped"));
+
+        // Store A holds a real Win32 `LockFileEx` exclusive handle on `.inflight`.
+        let mut store_a = FileSentinelStore::new(&dir);
+        store_a
+            .write(&key, MarkerState::InFlight)
+            .expect("store_a write inflight");
+
+        // Verify the OS-level Win32 lock is actively held against a separate handle.
+        let probe_handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&inflight_path)
+            .expect("open inflight file for lock probe");
+        assert!(
+            matches!(probe_handle.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "Win32 LockFileEx must report WouldBlock while Store A holds the live lock"
+        );
+        drop(probe_handle);
+
+        // Sibling Store B must see the live lock and record 0 strikes without tripping.
+        let mut sentinel_b = CrashSentinel::new(FileSentinelStore::new(&dir));
+        assert!(
+            sentinel_b.store().has_live_peer_inflight(&key),
+            "sibling FileSentinelStore must detect active Win32 LockFileEx peer"
+        );
+        assert!(
+            !sentinel_b.is_tripped(&fp),
+            "live Win32 peer lock must never trip sentinel"
+        );
+        assert_eq!(sentinel_b.store().read_strikes(&key), 0);
+        assert!(!tripped_path.exists());
+
+        // Release Store A's lock while leaving the `.inflight` file behind (simulated crash).
+        drop(store_a);
+        assert!(
+            !sentinel_b.store().has_live_peer_inflight(&key),
+            "unlocked stale .inflight must not be treated as a live peer"
+        );
+        assert!(!sentinel_b.is_tripped(&fp));
+        assert_eq!(
+            sentinel_b.store().read_strikes(&key),
+            1,
+            "first unlocked stale .inflight must record strike 1"
+        );
+
+        // A second unlocked stale `.inflight` file promotes directly to `.tripped`.
+        fs::write(&inflight_path, "pid=0 ts=0\n").expect("write second unlocked stale inflight");
+        assert!(
+            sentinel_b.is_tripped(&fp),
+            "second unlocked stale .inflight must trip sentinel"
+        );
+        assert_eq!(sentinel_b.store().read(&key), MarkerState::Tripped);
+        assert!(tripped_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

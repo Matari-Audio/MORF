@@ -32,6 +32,19 @@ pub const fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
     h ^ 0xff
 }
 
+/// FNV-1a 64-bit mix that skips `b'\r'` bytes so LF and CRLF checkouts produce identical hashes.
+#[must_use]
+pub const fn fnv1a_mix_lf(mut h: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\r' {
+            h = (h ^ bytes[i] as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        i += 1;
+    }
+    h ^ 0xff
+}
+
 #[must_use]
 pub fn hash_u64(vals: &[u64]) -> u64 {
     vals.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
@@ -41,9 +54,9 @@ pub fn hash_u64(vals: &[u64]) -> u64 {
 
 #[must_use]
 pub const fn builtin_shader_fingerprint() -> u64 {
-    let h = fnv1a_mix(0xcbf2_9ce4_8422_2325, QUAD_HLSL_SRC.as_bytes());
-    fnv1a_mix(
-        fnv1a_mix(h, POST_HLSL_SRC.as_bytes()),
+    let h = fnv1a_mix_lf(0xcbf2_9ce4_8422_2325, QUAD_HLSL_SRC.as_bytes());
+    fnv1a_mix_lf(
+        fnv1a_mix_lf(h, POST_HLSL_SRC.as_bytes()),
         STROKE_HLSL_SRC.as_bytes(),
     )
 }
@@ -1151,9 +1164,25 @@ mod tests {
     #[test]
     fn baked_shaders_match_their_source() {
         assert_eq!(
-            include_str!("../shaders/dxbc/FINGERPRINT"),
+            include_str!("../shaders/dxbc/FINGERPRINT").trim(),
             format!("{:016x}", builtin_shader_fingerprint()),
             "a built-in shader changed: rebake with tools/bake_dxbc.c"
+        );
+    }
+
+    #[test]
+    fn fnv1a_mix_lf_normalizes_crlf_to_lf() {
+        let lf = b"float4 main() : SV_Target {\n    return float4(1, 0, 0, 1);\n}\n";
+        let crlf = b"float4 main() : SV_Target {\r\n    return float4(1, 0, 0, 1);\r\n}\r\n";
+        assert_eq!(
+            fnv1a_mix_lf(0xcbf2_9ce4_8422_2325, lf),
+            fnv1a_mix(0xcbf2_9ce4_8422_2325, lf),
+            "LF-only input must produce the exact same hash as fnv1a_mix"
+        );
+        assert_eq!(
+            fnv1a_mix_lf(0xcbf2_9ce4_8422_2325, lf),
+            fnv1a_mix_lf(0xcbf2_9ce4_8422_2325, crlf),
+            "CRLF input must hash identically to LF input"
         );
     }
 

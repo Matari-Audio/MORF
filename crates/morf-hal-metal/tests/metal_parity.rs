@@ -24,6 +24,7 @@ const STRICT_METAL_STDLIB_HEADER: &str = r#"
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #define device
@@ -135,19 +136,22 @@ struct texture2d {
 inline void discard_fragment() {}
 template<typename Dst, typename Src> inline Dst as_type(Src v) { Dst d; std::memcpy(&d, &v, sizeof(Dst)); return d; }
 
-inline float abs(float x) { return std::fabs(x); }
+// Import standard scalar math overloads via `using` rather than defining duplicate `inline float`
+// wrappers, avoiding overload ambiguity with libc++'s global-namespace `<cmath>`/`<math.h>` float
+// overloads when shaders contain `using namespace metal;`.
+using ::std::abs;
+using ::std::atan2;
+using ::std::ceil;
+using ::std::cos;
+using ::std::exp;
+using ::std::floor;
+using ::std::pow;
+using ::std::rint;
+using ::std::sin;
+using ::std::sqrt;
 inline float2 abs(float2 v) { return {std::fabs(v.x), std::fabs(v.y)}; }
-inline float floor(float x) { return std::floor(x); }
 inline float2 floor(float2 v) { return {std::floor(v.x), std::floor(v.y)}; }
-inline float ceil(float x) { return std::ceil(x); }
 inline float2 ceil(float2 v) { return {std::ceil(v.x), std::ceil(v.y)}; }
-inline float rint(float x) { return std::rint(x); }
-inline float sqrt(float x) { return std::sqrt(x); }
-inline float sin(float x) { return std::sin(x); }
-inline float cos(float x) { return std::cos(x); }
-inline float atan2(float y, float x) { return std::atan2(y, x); }
-inline float exp(float x) { return std::exp(x); }
-inline float pow(float a, float b) { return std::pow(a, b); }
 inline float3 pow(float3 a, float3 b) { return {std::pow(a.x, b.x), std::pow(a.y, b.y), std::pow(a.z, b.z)}; }
 inline float sign(float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); }
 inline float min(float a, float b) { return a < b ? a : b; }

@@ -7,7 +7,13 @@ use crate::{
     BackdropBarrier, CommandEncoder, FrameDamage, GpuPrimitive, GpuStyle, RingSlice, Split,
     StrokeDraw, TripleRingBuffer,
 };
-use morf_hal_core::device::{FrameExecDesc, GpuDevice, atlas_uploads_bytes};
+#[cfg(any(
+    all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+    all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+))]
+use morf_hal_core::device::FrameExecDesc;
+use morf_hal_core::device::{GpuDevice, atlas_uploads_bytes};
 use morf_hal_core::ffi::validate_upload;
 pub use morf_hal_core::ffi::{
     CommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor, GpuCommand,
