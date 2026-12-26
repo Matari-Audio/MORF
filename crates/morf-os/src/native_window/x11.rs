@@ -252,6 +252,38 @@ struct XMotionEvent {
     same_screen: c_int,
 }
 #[repr(C)]
+struct XDestroyWindowEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    event: c_ulong,
+    window: c_ulong,
+}
+#[repr(C)]
+struct XUnmapEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    event: c_ulong,
+    window: c_ulong,
+    from_configure: c_int,
+}
+#[repr(C)]
+struct XReparentEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    event: c_ulong,
+    window: c_ulong,
+    parent: c_ulong,
+    x: c_int,
+    y: c_int,
+    override_redirect: c_int,
+}
+#[repr(C)]
 struct XConfigureEvent {
     ev_type: c_int,
     serial: c_ulong,
@@ -558,10 +590,44 @@ fn select_embedded_visual_policy(parent_attrs: Option<(c_int, Ptr)>) -> Embedded
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StandaloneVisualPolicy {
+    /// Translucent standalone window: try an explicit 32-bit TrueColor ARGB visual first.
+    WantArgb32,
+    /// Opaque standalone window on a non-24/32-bit root display (e.g. 30-bit): create with
+    /// an explicit 24-bit TrueColor visual + dedicated colormap so 8-bpc buffers stay valid.
+    Explicit24BitTrueColor,
+    /// Opaque standalone window on a standard 24-bit or 32-bit root display: inherit root.
+    InheritRoot,
+}
+
+const fn select_standalone_visual_policy(
+    want_argb32: bool,
+    root_depth: c_uint,
+) -> StandaloneVisualPolicy {
+    if want_argb32 {
+        StandaloneVisualPolicy::WantArgb32
+    } else if matches!(root_depth, 24 | 32) {
+        StandaloneVisualPolicy::InheritRoot
+    } else {
+        StandaloneVisualPolicy::Explicit24BitTrueColor
+    }
+}
+
 const XEMBED_WINDOW_ACTIVATE: c_long = 1;
 const XEMBED_WINDOW_DEACTIVATE: c_long = 2;
+const XEMBED_REQUEST_FOCUS: c_long = 3;
 const XEMBED_FOCUS_IN: c_long = 4;
 const XEMBED_FOCUS_OUT: c_long = 5;
+
+/// Encodes an XEmbed 0.5 `XEMBED_REQUEST_FOCUS` (opcode 3) `ClientMessage` for `parent`.
+fn encode_xembed_request_focus(parent: u32, atom_xembed: u32, timestamp: u32) -> [u8; 32] {
+    encode_xcb_client_message_32(
+        parent,
+        atom_xembed,
+        [timestamp, XEMBED_REQUEST_FOCUS as u32, 0, 0, 0],
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum X11ClientMessageAction {
@@ -1040,6 +1106,8 @@ struct XcbFns {
     change_property_checked:
         unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u8, u32, *const c_void) -> XcbVoidCookie,
     delete_property_checked: unsafe extern "C" fn(Ptr, u32, u32) -> XcbVoidCookie,
+    change_window_attributes_checked:
+        unsafe extern "C" fn(Ptr, u32, u32, *const c_void) -> XcbVoidCookie,
     send_event_checked: unsafe extern "C" fn(Ptr, u8, u32, u32, *const c_char) -> XcbVoidCookie,
     set_input_focus_checked: unsafe extern "C" fn(Ptr, u8, u32, u32) -> XcbVoidCookie,
     get_property: unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u32, u32) -> XcbGetPropertyCookie,
@@ -1108,6 +1176,11 @@ impl XcbFns {
                 xcb,
                 "xcb_delete_property_checked",
                 unsafe extern "C" fn(Ptr, u32, u32) -> XcbVoidCookie
+            )?,
+            change_window_attributes_checked: opt_sym!(
+                xcb,
+                "xcb_change_window_attributes_checked",
+                unsafe extern "C" fn(Ptr, u32, u32, *const c_void) -> XcbVoidCookie
             )?,
             send_event_checked: opt_sym!(
                 xcb,
@@ -1248,6 +1321,21 @@ impl XcbChecked {
 
     fn delete_property_checked(&self, window: u32, property: u32) -> bool {
         let cookie = unsafe { (self.fns.delete_property_checked)(self.conn, window, property) };
+        self.check(cookie)
+    }
+
+    fn select_input_checked(&self, window: u32, event_mask: u32) -> bool {
+        const XCB_CW_EVENT_MASK: u32 = 1 << 11;
+        let values = [event_mask];
+        // SAFETY: `self.conn` is a live XCB connection and `values` holds 1 `u32` for `XCB_CW_EVENT_MASK`.
+        let cookie = unsafe {
+            (self.fns.change_window_attributes_checked)(
+                self.conn,
+                window,
+                XCB_CW_EVENT_MASK,
+                values.as_ptr().cast(),
+            )
+        };
         self.check(cookie)
     }
 
@@ -1810,7 +1898,9 @@ pub(super) struct X11Window {
     disconnected: bool,
     close_pending: bool,
     destroyed: bool,
+    display_closed: bool,
     keys: crate::keys::KeyGate,
+    pressed_keys: Vec<(c_uint, NativeKey)>,
     mod_tracker: X11ModTracker,
     pending_repeat_key: Option<(c_uint, c_ulong)>,
     // Checked XCB dispatcher over `dpy` (keeps Xlib owning events; zero `XSetErrorHandler`)
@@ -1969,6 +2059,9 @@ impl X11Window {
         self.granted_backdrop
     }
     pub(super) fn set_backdrop(&mut self, requested: crate::Backdrop) -> crate::Backdrop {
+        if self.destroyed || self.disconnected {
+            return self.granted_backdrop;
+        }
         if self.depth < 32 {
             self.granted_backdrop = crate::Backdrop::Opaque;
             return crate::Backdrop::Opaque;
@@ -2695,21 +2788,33 @@ impl X11Window {
                     create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
                 },
             }
-        } else if want_argb32
-            && let (Some(cw), Some(mv), Some(cc)) = (create_window, match_visual, create_cmap)
-        {
-            let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
-            if unsafe { mv(dpy, screen, 32, 4, &mut vi) } != 0 && !vi.visual.is_null() {
-                colormap = unsafe { cc(dpy, root_win, vi.visual, 0) };
-                (depth, visual) = (32, vi.visual);
+        } else {
+            let create_explicit_visual = |target_depth: c_int,
+                                          depth: &mut c_uint,
+                                          visual: &mut Ptr,
+                                          colormap: &mut c_ulong|
+             -> Option<c_ulong> {
+                let (cw, mv, cc) = (create_window?, match_visual?, create_cmap?);
+                let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
+                if unsafe { mv(dpy, screen, target_depth, 4, &mut vi) } == 0 || vi.visual.is_null()
+                {
+                    return None;
+                }
+                let cmap = unsafe { cc(dpy, root_win, vi.visual, 0) };
+                if cmap == 0 {
+                    return None;
+                }
+                *colormap = cmap;
+                *depth = target_depth as c_uint;
+                *visual = vi.visual;
                 let mut swa: XSetWindowAttributes = unsafe { std::mem::zeroed() };
                 (
                     swa.colormap,
                     swa.border_pixel,
                     swa.bg_pixel,
                     swa.bit_gravity,
-                ) = (colormap, 0, 0, 1);
-                unsafe {
+                ) = (*colormap, 0, 0, 1);
+                Some(unsafe {
                     cw(
                         dpy,
                         root,
@@ -2718,18 +2823,43 @@ impl X11Window {
                         w,
                         h,
                         0,
-                        32,
+                        target_depth,
                         1,
-                        visual,
+                        *visual,
                         X11_CREATE_WINDOW_ATTR_MASK,
                         &mut swa,
                     )
+                })
+            };
+            match select_standalone_visual_policy(want_argb32, depth) {
+                StandaloneVisualPolicy::WantArgb32 => {
+                    create_explicit_visual(32, &mut depth, &mut visual, &mut colormap)
+                        .or_else(|| {
+                            (!matches!(depth, 24 | 32))
+                                .then(|| {
+                                    create_explicit_visual(
+                                        24,
+                                        &mut depth,
+                                        &mut visual,
+                                        &mut colormap,
+                                    )
+                                })
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| unsafe {
+                            create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
+                        })
                 }
-            } else {
-                unsafe { create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
+                StandaloneVisualPolicy::Explicit24BitTrueColor => {
+                    create_explicit_visual(24, &mut depth, &mut visual, &mut colormap)
+                        .unwrap_or_else(|| unsafe {
+                            create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
+                        })
+                }
+                StandaloneVisualPolicy::InheritRoot => unsafe {
+                    create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
+                },
             }
-        } else {
-            unsafe { create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
         };
         if win == 0 {
             if colormap != 0
@@ -3063,11 +3193,13 @@ impl X11Window {
             disconnected: false,
             close_pending: false,
             destroyed: false,
+            display_closed: false,
             keys: if parent != 0 && parent != root_win {
                 crate::keys::KeyGate::new_hosted()
             } else {
                 crate::keys::KeyGate::default()
             },
+            pressed_keys: Vec::new(),
             mod_tracker: X11ModTracker::default(),
             pending_repeat_key: None,
             xcb,
@@ -3236,6 +3368,9 @@ impl X11Window {
         }
     }
     pub(super) fn set_visible(&mut self, visible: bool) {
+        if self.destroyed || self.disconnected {
+            return;
+        }
         if visible {
             unsafe {
                 (self.map_win)(self.dpy, self.win);
@@ -3249,6 +3384,9 @@ impl X11Window {
         }
     }
     pub(super) fn focus(&mut self, intent: &crate::UserIntent) -> bool {
+        if self.destroyed || self.disconnected {
+            return false;
+        }
         let active = self.intern(b"_NET_ACTIVE_WINDOW\0");
         let user_time = self.intern(b"_NET_WM_USER_TIME\0");
         if user_time != 0
@@ -3411,6 +3549,9 @@ impl X11Window {
 
     pub(super) fn set_resize_limits(&mut self, limits: super::WindowResizeLimits) {
         self.resize_limits = limits;
+        if self.destroyed || self.disconnected {
+            return;
+        }
         self.apply_standalone_size_hints();
     }
 
@@ -3614,6 +3755,9 @@ impl X11Window {
     }
 
     pub(super) fn set_min_size(&mut self, min: Option<(u32, u32)>) {
+        if self.destroyed || self.disconnected {
+            return;
+        }
         let Some(snh) = self.set_wm_normal_hints else {
             return;
         };
@@ -3661,6 +3805,9 @@ impl X11Window {
         (0, self.last_input_time)
     }
     pub(super) fn set_title(&mut self, title: &str) {
+        if self.destroyed || self.disconnected {
+            return;
+        }
         if let Some(cp) = self.change_prop {
             if self.atom_net_wm_name != 0 && self.atom_utf8 != 0 {
                 unsafe {
@@ -3758,7 +3905,7 @@ impl X11Window {
         })
     }
     pub(super) fn raw_surface_handle(&self) -> Option<RawSurfaceHandle> {
-        if self.dpy.is_null() || self.win == 0 {
+        if self.destroyed || self.disconnected || self.dpy.is_null() || self.win == 0 {
             None
         } else {
             Some(RawSurfaceHandle::Xlib {
@@ -3819,7 +3966,7 @@ impl X11Window {
         self.queued.drain_ime_into(out);
     }
     pub(super) fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
-        if self.xic.is_null() {
+        if self.destroyed || self.disconnected || self.xic.is_null() {
             return;
         }
         let Some(rect) = rect else {
@@ -3953,7 +4100,7 @@ impl X11Window {
     }
 
     pub(super) fn clipboard_get(&self) -> Option<String> {
-        if self.atom_clipboard == 0 {
+        if self.destroyed || self.disconnected || self.atom_clipboard == 0 {
             return self.clipboard.clone();
         }
         if let Some(gso) = self.get_sel_owner {
@@ -3973,158 +4120,181 @@ impl X11Window {
         ) else {
             return self.clipboard.clone();
         };
-        if self.atom_utf8 == 0 || self.atom_prop == 0 {
+        if self.atom_prop == 0 {
             return self.clipboard.clone();
         }
-        unsafe {
-            cs(
-                self.dpy,
-                self.atom_clipboard,
-                self.atom_utf8,
-                self.atom_prop,
-                self.win,
-                0,
-            );
-            (self.flush)(self.dpy);
+        let mut targets = [0 as c_ulong; 2];
+        let mut target_count = 0usize;
+        if self.atom_utf8 != 0 {
+            targets[target_count] = self.atom_utf8;
+            target_count += 1;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        targets[target_count] = XA_STRING;
+        target_count += 1;
         let mut ev = XEventBuf([0; 48]);
         let fd = unsafe { (self.connection_number)(self.dpy) };
         let atoms = self.clipboard_atoms();
-        loop {
-            if std::time::Instant::now() >= deadline {
-                return None;
+        for &target in &targets[..target_count] {
+            unsafe {
+                cs(
+                    self.dpy,
+                    self.atom_clipboard,
+                    target,
+                    self.atom_prop,
+                    self.win,
+                    0,
+                );
+                (self.flush)(self.dpy);
             }
-            if unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0 {
-                let sel = unsafe { &*(&ev as *const XEventBuf).cast::<XSelectionEvent>() };
-                if sel.selection != self.atom_clipboard {
-                    continue;
-                }
-                if sel.property == 0 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+            let rejected = loop {
+                if std::time::Instant::now() >= deadline {
                     return None;
                 }
-                let (mut actual_type, mut actual_fmt, mut nitems, mut bytes_after) = (0, 0, 0, 0);
-                let mut prop: *mut u8 = null_mut();
-                let rc = unsafe {
-                    gwp(
-                        self.dpy,
-                        self.win,
-                        self.atom_prop,
-                        0,
-                        262_144,
-                        1,
-                        0,
-                        &mut actual_type,
-                        &mut actual_fmt,
-                        &mut nitems,
-                        &mut bytes_after,
-                        &mut prop,
-                    )
-                };
-                if rc != 0 || prop.is_null() {
-                    if !prop.is_null() {
-                        unsafe { xf(prop.cast()) };
-                    }
-                    return None;
-                }
-                let is_incr = atoms.incr != 0 && actual_type == atoms.incr;
-                if !is_incr {
-                    if bytes_after > 0 {
-                        unsafe { xf(prop.cast()) };
-                        self.delete_clip_prop();
-                        return None;
-                    }
-                    let bytes = unsafe { std::slice::from_raw_parts(prop, nitems as usize) };
-                    let out = decode_x11_clipboard_bytes(actual_type, actual_fmt, bytes, atoms);
-                    unsafe { xf(prop.cast()) };
-                    return out;
-                }
-                unsafe {
-                    xf(prop.cast());
-                    (self.flush)(self.dpy);
-                }
-                let mut incr = IncrAssembler::new(atoms);
-                let incr_deadline =
-                    std::time::Instant::now() + std::time::Duration::from_millis(500);
-                loop {
-                    if std::time::Instant::now() >= incr_deadline {
-                        return None;
-                    }
-                    if unsafe { ctwe(self.dpy, self.win, 28, (&mut ev as *mut XEventBuf).cast()) }
-                        != 0
-                    {
-                        let pev = unsafe { &*(&ev as *const XEventBuf).cast::<XPropertyEvent>() };
-                        if pev.atom == self.atom_prop && pev.state == 0 {
-                            let (mut c_ty, mut c_fmt, mut c_n, mut c_after) = (0, 0, 0, 0);
-                            let mut c_prop: *mut u8 = null_mut();
-                            let crc = unsafe {
-                                gwp(
-                                    self.dpy,
-                                    self.win,
-                                    self.atom_prop,
-                                    0,
-                                    262_144,
-                                    1,
-                                    0,
-                                    &mut c_ty,
-                                    &mut c_fmt,
-                                    &mut c_n,
-                                    &mut c_after,
-                                    &mut c_prop,
-                                )
-                            };
-                            if crc != 0 || c_prop.is_null() {
-                                if !c_prop.is_null() {
-                                    unsafe { xf(c_prop.cast()) };
-                                }
-                                return None;
-                            }
-                            if c_after > 0 {
-                                unsafe { xf(c_prop.cast()) };
-                                self.delete_clip_prop();
-                                return None;
-                            }
-                            let chunk = unsafe { std::slice::from_raw_parts(c_prop, c_n as usize) };
-                            let step = incr.push_chunk(c_ty, c_fmt, chunk);
-                            unsafe {
-                                xf(c_prop.cast());
-                                (self.flush)(self.dpy);
-                            }
-                            match step {
-                                Ok(true) => continue,
-                                Ok(false) => return incr.finish(),
-                                Err(()) => return None,
-                            }
-                        }
+                if unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0
+                {
+                    let sel = unsafe { &*(&ev as *const XEventBuf).cast::<XSelectionEvent>() };
+                    if sel.selection != self.atom_clipboard {
                         continue;
                     }
-                    let rem = incr_deadline.saturating_duration_since(std::time::Instant::now());
-                    if rem.is_zero() || fd < 0 {
+                    if sel.property == 0 {
+                        break true;
+                    }
+                    let (mut actual_type, mut actual_fmt, mut nitems, mut bytes_after) =
+                        (0, 0, 0, 0);
+                    let mut prop: *mut u8 = null_mut();
+                    let rc = unsafe {
+                        gwp(
+                            self.dpy,
+                            self.win,
+                            self.atom_prop,
+                            0,
+                            262_144,
+                            1,
+                            0,
+                            &mut actual_type,
+                            &mut actual_fmt,
+                            &mut nitems,
+                            &mut bytes_after,
+                            &mut prop,
+                        )
+                    };
+                    if rc != 0 || prop.is_null() {
+                        if !prop.is_null() {
+                            unsafe { xf(prop.cast()) };
+                        }
                         return None;
                     }
-                    let mut pfd = PollFd {
-                        fd,
-                        events: POLLIN,
-                        revents: 0,
-                    };
-                    let _ = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
+                    let is_incr = atoms.incr != 0 && actual_type == atoms.incr;
+                    if !is_incr {
+                        if bytes_after > 0 {
+                            unsafe { xf(prop.cast()) };
+                            self.delete_clip_prop();
+                            return None;
+                        }
+                        let bytes = unsafe { std::slice::from_raw_parts(prop, nitems as usize) };
+                        let out = decode_x11_clipboard_bytes(actual_type, actual_fmt, bytes, atoms);
+                        unsafe { xf(prop.cast()) };
+                        return out;
+                    }
+                    unsafe {
+                        xf(prop.cast());
+                        (self.flush)(self.dpy);
+                    }
+                    let mut incr = IncrAssembler::new(atoms);
+                    let incr_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(500);
+                    loop {
+                        if std::time::Instant::now() >= incr_deadline {
+                            return None;
+                        }
+                        if unsafe {
+                            ctwe(self.dpy, self.win, 28, (&mut ev as *mut XEventBuf).cast())
+                        } != 0
+                        {
+                            let pev =
+                                unsafe { &*(&ev as *const XEventBuf).cast::<XPropertyEvent>() };
+                            if pev.atom == self.atom_prop && pev.state == 0 {
+                                let (mut c_ty, mut c_fmt, mut c_n, mut c_after) = (0, 0, 0, 0);
+                                let mut c_prop: *mut u8 = null_mut();
+                                let crc = unsafe {
+                                    gwp(
+                                        self.dpy,
+                                        self.win,
+                                        self.atom_prop,
+                                        0,
+                                        262_144,
+                                        1,
+                                        0,
+                                        &mut c_ty,
+                                        &mut c_fmt,
+                                        &mut c_n,
+                                        &mut c_after,
+                                        &mut c_prop,
+                                    )
+                                };
+                                if crc != 0 || c_prop.is_null() {
+                                    if !c_prop.is_null() {
+                                        unsafe { xf(c_prop.cast()) };
+                                    }
+                                    return None;
+                                }
+                                if c_after > 0 {
+                                    unsafe { xf(c_prop.cast()) };
+                                    self.delete_clip_prop();
+                                    return None;
+                                }
+                                let chunk =
+                                    unsafe { std::slice::from_raw_parts(c_prop, c_n as usize) };
+                                let step = incr.push_chunk(c_ty, c_fmt, chunk);
+                                unsafe {
+                                    xf(c_prop.cast());
+                                    (self.flush)(self.dpy);
+                                }
+                                match step {
+                                    Ok(true) => continue,
+                                    Ok(false) => return incr.finish(),
+                                    Err(()) => return None,
+                                }
+                            }
+                            continue;
+                        }
+                        let rem =
+                            incr_deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() || fd < 0 {
+                            return None;
+                        }
+                        let mut pfd = PollFd {
+                            fd,
+                            events: POLLIN,
+                            revents: 0,
+                        };
+                        let _ = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
+                    }
                 }
-            }
-            let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            if rem.is_zero() || fd < 0 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() || fd < 0 {
+                    return None;
+                }
+                let mut pfd = PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                let _ = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
+            };
+            if !rejected {
                 return None;
             }
-            let mut pfd = PollFd {
-                fd,
-                events: POLLIN,
-                revents: 0,
-            };
-            let _ = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
         }
+        None
     }
 
     pub(super) fn clipboard_set(&mut self, text: &str) -> bool {
         self.clipboard = Some(text.to_owned());
+        if self.destroyed || self.disconnected {
+            return false;
+        }
         if self.atom_clipboard != 0
             && let Some(sso) = self.set_sel_owner
         {
@@ -4141,7 +4311,7 @@ impl X11Window {
         mods: NativeMods,
         pressed: bool,
     ) {
-        if self.parent == 0 {
+        if self.destroyed || self.disconnected || self.parent == 0 {
             return;
         }
         let (Some(xcb), Some(k2c)) = (self.xcb.as_ref(), self.keysym_to_keycode) else {
@@ -4245,11 +4415,95 @@ impl X11Window {
             seh(prev);
         }
     }
+    fn select_input_checked(&self, target: c_ulong, mask: c_long) {
+        if target == 0 || self.destroyed || self.disconnected {
+            return;
+        }
+        if let Some(xcb) = self.xcb.as_ref() {
+            // SAFETY: `self.dpy` is a live X11 display handle; flush pending Xlib requests before XCB.
+            unsafe { (self.flush)(self.dpy) };
+            let _ = xcb.select_input_checked(target as u32, mask as u32);
+        }
+        // Never fall back to `XSetErrorHandler` + `XSelectInput`: this helper targets embedded
+        // host parent windows where mutating the process-global Xlib error handler is forbidden.
+    }
+
+    fn send_xembed_request_focus(&self) {
+        if self.parent == 0 || self.atom_xembed == 0 || self.destroyed || self.disconnected {
+            return;
+        }
+        let wire = encode_xembed_request_focus(
+            self.parent as u32,
+            self.atom_xembed as u32,
+            self.last_input_time,
+        );
+        if let Some(xcb) = self.xcb.as_ref() {
+            unsafe { (self.flush)(self.dpy) };
+            let _ = xcb.send_event_checked(false, self.parent as u32, 0, &wire);
+        } else if let Some(se) = self.send_event {
+            let mut cm = XClientMessageEvent {
+                ev_type: 33,
+                serial: 0,
+                send_event: 1,
+                display: self.dpy,
+                window: self.parent,
+                message_type: self.atom_xembed,
+                format: 32,
+                data: [
+                    self.last_input_time as c_long,
+                    XEMBED_REQUEST_FOCUS,
+                    0,
+                    0,
+                    0,
+                ],
+            };
+            unsafe {
+                se(
+                    self.dpy,
+                    self.parent,
+                    0,
+                    0,
+                    (&mut cm as *mut XClientMessageEvent).cast(),
+                );
+                (self.flush)(self.dpy);
+            }
+        }
+    }
+
+    fn record_pressed_key(&mut self, keycode: c_uint, key: NativeKey) {
+        if let Some(entry) = self.pressed_keys.iter_mut().find(|(kc, _)| *kc == keycode) {
+            entry.1 = key;
+            return;
+        }
+        if self.pressed_keys.len() >= 32 {
+            self.pressed_keys.remove(0);
+        }
+        self.pressed_keys.push((keycode, key));
+    }
+
+    fn take_pressed_key(&mut self, keycode: c_uint) -> Option<NativeKey> {
+        let pos = self
+            .pressed_keys
+            .iter()
+            .position(|(kc, _)| *kc == keycode)?;
+        Some(self.pressed_keys.swap_remove(pos).1)
+    }
+
+    fn clear_input_state(&mut self) {
+        self.pending_repeat_key = None;
+        self.keys.clear_held();
+        self.mod_tracker.clear();
+        self.pressed_keys.clear();
+    }
+
     pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
+        if self.destroyed || self.disconnected {
+            return;
+        }
         if !focused {
-            self.pending_repeat_key = None;
-            self.keys.clear_held();
-            self.mod_tracker.clear();
+            self.clear_input_state();
+        } else if self.parent != 0 {
+            self.send_xembed_request_focus();
         }
         let target = if focused {
             self.win
@@ -4266,6 +4520,11 @@ impl X11Window {
         origin: matari_audio_drag_and_drop::DragOrigin<'_>,
     ) -> Result<(), super::dnd_outbound::OutboundStartErr> {
         use super::dnd_outbound::OutboundStartErr;
+        if self.destroyed || self.disconnected {
+            return Err(OutboundStartErr::Rejected(ticket.reject(
+                std::io::Error::other("X11 window is destroyed or disconnected"),
+            )));
+        }
         let Some(press) = self.last_press else {
             return Err(OutboundStartErr::Rejected(ticket.reject(
                 std::io::Error::other(
@@ -5049,10 +5308,47 @@ impl X11Window {
                 let _ = self.handle_xdnd(cm);
                 continue;
             }
-            if (ev_type == 19 || ev_type == 21)
-                && self.parent != 0
-                && (ev_win == self.win || ev_win == self.parent)
-            {
+            if ev_type == 17 {
+                // SAFETY: `ev_type == 17` is `DestroyNotify`, whose layout is `XDestroyWindowEvent`.
+                let dev = unsafe { &*(&ev as *const XEventBuf).cast::<XDestroyWindowEvent>() };
+                if dev.window == self.win {
+                    self.destroyed = true;
+                    self.clear_input_state();
+                    if !self.ime_state.is_null() {
+                        // SAFETY: `self.ime_state` is owned by `self` and accessed on the UI thread.
+                        unsafe { &mut *self.ime_state }.clear();
+                        self.flush_ime_state_into_queued();
+                    }
+                    return;
+                }
+                continue;
+            }
+            if ev_type == 18 {
+                // SAFETY: `ev_type == 18` is `UnmapNotify`, whose layout is `XUnmapEvent`.
+                let uev = unsafe { &*(&ev as *const XEventBuf).cast::<XUnmapEvent>() };
+                if uev.window == self.win {
+                    self.clear_input_state();
+                }
+                continue;
+            }
+            if ev_type == 21 {
+                // SAFETY: `ev_type == 21` is `ReparentNotify`, whose layout is `XReparentEvent`.
+                let rev = unsafe { &*(&ev as *const XEventBuf).cast::<XReparentEvent>() };
+                if rev.window == self.win
+                    && self.parent != 0
+                    && rev.parent != 0
+                    && rev.parent != self.root_win
+                    && rev.parent != self.parent
+                {
+                    self.parent = rev.parent;
+                    self.select_input_checked(self.parent, 0x0002_0000);
+                }
+                if self.parent != 0 && (ev_win == self.win || ev_win == self.parent) {
+                    self.install_xdnd_proxy();
+                }
+                continue;
+            }
+            if ev_type == 19 && self.parent != 0 && (ev_win == self.win || ev_win == self.parent) {
                 self.install_xdnd_proxy();
                 if ev_win != self.win {
                     continue;
@@ -5094,10 +5390,24 @@ impl X11Window {
                         continue;
                     }
                     let mods = self.mod_tracker.on_key(pre_mods, ks, is_press);
-                    let key = x11_keysym(ks, &text);
+                    let key = if is_press {
+                        let resolved = x11_keysym(ks, &text);
+                        self.record_pressed_key(key_ev.keycode, resolved);
+                        resolved
+                    } else {
+                        self.take_pressed_key(key_ev.keycode)
+                            .unwrap_or_else(|| x11_keysym(ks, &text))
+                    };
                     let code =
                         crate::keys::physical_key_from_evdev(key_ev.keycode.saturating_sub(8));
-                    if !self.keys.admit_key(key, &text, mods, is_press, is_repeat) {
+                    if !self.keys.admit_key_with_code(
+                        Some(key_ev.keycode),
+                        key,
+                        &text,
+                        mods,
+                        is_press,
+                        is_repeat,
+                    ) {
                         self.forward_raw_key(&ev);
                         self.queued.push(NativeEvent::KeyPassed {
                             key,
@@ -5213,9 +5523,7 @@ impl X11Window {
                     if !x11_is_real_focus_event(xf.detail) {
                         continue;
                     }
-                    self.pending_repeat_key = None;
-                    self.keys.clear_held();
-                    self.mod_tracker.clear();
+                    self.clear_input_state();
                     if !self.xic.is_null()
                         && let Some(f) = self.unset_ic_focus
                     {
@@ -5278,9 +5586,7 @@ impl X11Window {
                                     }
                                     self.queued.push(NativeEvent::FocusChanged(true));
                                 } else {
-                                    self.pending_repeat_key = None;
-                                    self.keys.clear_held();
-                                    self.mod_tracker.clear();
+                                    self.clear_input_state();
                                     if !self.xic.is_null()
                                         && let Some(f) = self.unset_ic_focus
                                     {
@@ -5449,6 +5755,9 @@ impl X11Window {
     }
 
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
+        if self.destroyed || self.disconnected {
+            return Err(WindowError::PresentFailed);
+        }
         if self.ensure_shm_buffer(w, h)
             && let (Some(fns), Some(shm)) = (self.shm_fns.as_ref(), self.shm_buf.as_mut())
             && shm.size >= rgba.len()
@@ -5510,6 +5819,9 @@ impl X11Window {
     pub(super) fn resize(&mut self, w: u32, h: u32) {
         let (w, h) = (w.max(1), h.max(1));
         (self.cur_w, self.cur_h) = (w, h);
+        if self.destroyed || self.disconnected {
+            return;
+        }
         unsafe {
             (self.resize_win)(self.dpy, self.win, w, h);
             (self.flush)(self.dpy);
@@ -5546,6 +5858,9 @@ impl X11Window {
         self.dock_options.as_ref().map(|d| d.edge)
     }
     pub(super) fn set_dock_thickness(&mut self, thickness_px: u32) -> Option<(u32, u32)> {
+        if self.destroyed || self.disconnected {
+            return None;
+        }
         let (edge, thick, output) = {
             let opts = self.dock_options.as_mut()?;
             opts.thickness_px = super::dock::clamp_dock_thickness(thickness_px);
@@ -5651,6 +5966,9 @@ impl X11Window {
         Some((pw, ph))
     }
     pub(super) fn set_cursor(&mut self, c: NativeCursor) {
+        if self.destroyed || self.disconnected {
+            return;
+        }
         if self.last_cursor == Some(c) {
             return;
         }
@@ -5693,10 +6011,13 @@ impl X11Window {
         }
     }
     pub(super) fn destroy(&mut self) {
-        if self.destroyed {
+        if self.display_closed {
             return;
         }
+        let win_already_destroyed = self.destroyed;
         self.destroyed = true;
+        self.display_closed = true;
+        self.clear_input_state();
         if let (Some(session), Some(conn)) = (self.outbound_drag.take(), self.x11rb_conn.as_deref())
         {
             let _ = session.cancel(conn);
@@ -5736,6 +6057,7 @@ impl X11Window {
             self.xdnd_proxy_win = 0;
         }
         if self.dock_reserved
+            && !win_already_destroyed
             && let Some(dp) = self.delete_prop
         {
             if self.atom_strut_partial != 0 {
@@ -5757,7 +6079,9 @@ impl X11Window {
         }
         unsafe {
             (self.free_gc)(self.dpy, self.gc);
-            (self.destroy_win)(self.dpy, self.win);
+            if !win_already_destroyed {
+                (self.destroy_win)(self.dpy, self.win);
+            }
             (self.close_dpy)(self.dpy);
             dlclose(self.lib);
         }
@@ -6221,6 +6545,10 @@ mod tests {
             xcb.get_property_u32_vec(bogus_win, 4, 4, 16).is_none(),
             "checked GetProperty on nonexistent window must return None instead of crashing"
         );
+        assert!(
+            !xcb.select_input_checked(bogus_win, 0x0002_0000),
+            "checked ChangeWindowAttributes(EVENT_MASK) on nonexistent window must return false instead of crashing"
+        );
         win.destroy();
     }
 
@@ -6553,5 +6881,431 @@ mod tests {
             assert_ne!(ks, 0, "keysym for {k:?}");
             assert_eq!(x11_keysym(ks, ""), k, "roundtrip for {k:?}");
         }
+    }
+
+    #[test]
+    fn x11_standalone_visual_policy_xembed_focus_wire_and_event_abi() {
+        // Standalone visual policy picks explicit 24-bit TrueColor on 30-bit / non-24/32 roots.
+        assert_eq!(
+            select_standalone_visual_policy(false, 24),
+            StandaloneVisualPolicy::InheritRoot
+        );
+        assert_eq!(
+            select_standalone_visual_policy(false, 32),
+            StandaloneVisualPolicy::InheritRoot
+        );
+        assert_eq!(
+            select_standalone_visual_policy(false, 30),
+            StandaloneVisualPolicy::Explicit24BitTrueColor
+        );
+        assert_eq!(
+            select_standalone_visual_policy(false, 16),
+            StandaloneVisualPolicy::Explicit24BitTrueColor
+        );
+        assert_eq!(
+            select_standalone_visual_policy(true, 30),
+            StandaloneVisualPolicy::WantArgb32
+        );
+
+        // XEMBED_REQUEST_FOCUS (opcode 3) wire encoding matches x11rb canonical format-32 ClientMessage.
+        use x11rb::protocol::xproto::{ClientMessageData, ClientMessageEvent};
+        use x11rb::x11_utils::Serialize;
+        let expected = ClientMessageEvent {
+            response_type: 33,
+            format: 32,
+            sequence: 0,
+            window: 0x0040_0007,
+            type_: 412,
+            data: ClientMessageData::from([0x1234_5678u32, 3, 0, 0, 0]),
+        };
+        assert_eq!(
+            encode_xembed_request_focus(0x0040_0007, 412, 0x1234_5678),
+            expected.serialize()
+        );
+
+        // Verify LP64 Xlib ABI offsets for DestroyNotify, UnmapNotify, and ReparentNotify.
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::offset_of!(XDestroyWindowEvent, event), 32);
+            assert_eq!(std::mem::offset_of!(XDestroyWindowEvent, window), 40);
+            assert_eq!(std::mem::offset_of!(XUnmapEvent, event), 32);
+            assert_eq!(std::mem::offset_of!(XUnmapEvent, window), 40);
+            assert_eq!(std::mem::offset_of!(XReparentEvent, event), 32);
+            assert_eq!(std::mem::offset_of!(XReparentEvent, window), 40);
+            assert_eq!(std::mem::offset_of!(XReparentEvent, parent), 48);
+        }
+    }
+
+    #[test]
+    fn x11_embedded_lifecycle_unmap_reparent_destroy_and_xembed_focus_on_xvfb() {
+        // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use x11rb::connection::Connection;
+        use x11rb::protocol::Event;
+        use x11rb::protocol::xproto::{
+            ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, WindowClass,
+        };
+        let (host, screen_num) =
+            x11rb::rust_connection::RustConnection::connect(None).expect("connect to X11 DISPLAY");
+        let screen = &host.setup().roots[screen_num];
+        let parent_a = host.generate_id().expect("xid parent_a");
+        let parent_b = host.generate_id().expect("xid parent_b");
+        let aux = CreateWindowAux::new()
+            .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_NOTIFY);
+        host.create_window(
+            screen.root_depth,
+            parent_a,
+            screen.root,
+            0,
+            0,
+            200,
+            150,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &aux,
+        )
+        .expect("create parent_a");
+        host.create_window(
+            screen.root_depth,
+            parent_b,
+            screen.root,
+            0,
+            0,
+            240,
+            180,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &aux,
+        )
+        .expect("create parent_b");
+        host.map_window(parent_a).expect("map parent_a");
+        host.map_window(parent_b).expect("map parent_b");
+        host.flush().expect("flush parents");
+
+        let mut win = X11Window::open_with_options(
+            parent_a,
+            200,
+            150,
+            &super::super::WindowOpenOptions::default(),
+        )
+        .expect("open embedded X11Window");
+        let mut evs = Vec::new();
+        win.poll_events(&mut evs);
+
+        // 1. set_keyboard_focus(true) must send _XEMBED XEMBED_REQUEST_FOCUS (opcode 3) to parent_a.
+        win.last_input_time = 777;
+        win.set_keyboard_focus(true);
+        let mut saw_xembed_request = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline && !saw_xembed_request {
+            while let Some(ev) = host.poll_for_event().expect("poll host") {
+                if let Event::ClientMessage(cm) = ev
+                    && cm.window == parent_a
+                    && c_ulong::from(cm.type_) == win.atom_xembed
+                    && cm.data.as_data32()[1] == XEMBED_REQUEST_FOCUS as u32
+                {
+                    assert_eq!(cm.data.as_data32()[0], 777);
+                    saw_xembed_request = true;
+                    break;
+                }
+            }
+            if !saw_xembed_request {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(
+            saw_xembed_request,
+            "set_keyboard_focus(true) on embedded window must send XEMBED_REQUEST_FOCUS to parent"
+        );
+
+        // 2. UnmapNotify clears pressed_keys, KeyGate held state, mod_tracker, and pending_repeat_key.
+        // Move X11 input focus off `win.win` onto `parent_a` and drain `FocusChanged(false)` BEFORE
+        // seeding held state so `host.unmap_window(win.win)` cannot deliver `FocusOut`; only the
+        // `UnmapNotify` handler can clear state.
+        host.set_input_focus(
+            x11rb::protocol::xproto::InputFocus::PARENT,
+            parent_a,
+            x11rb::CURRENT_TIME,
+        )
+        .expect("move focus off child to parent_a");
+        host.flush().expect("flush focus move");
+        let _ = host
+            .get_input_focus()
+            .expect("get_input_focus")
+            .reply()
+            .expect("get_input_focus reply");
+        let focus_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < focus_deadline {
+            win.poll_events(&mut evs);
+            if evs.contains(&NativeEvent::FocusChanged(false)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            evs.contains(&NativeEvent::FocusChanged(false)),
+            "moving focus to parent_a must drain FocusOut on child before UnmapNotify test"
+        );
+        evs.clear();
+
+        let text_claims = crate::KeyClaims {
+            field: crate::FieldClaim::Text,
+            ..crate::KeyClaims::default()
+        };
+        win.keys.set(&text_claims, true);
+        win.record_pressed_key(38, NativeKey::Char('а'));
+        assert!(win.keys.admit_key_with_code(
+            Some(38),
+            NativeKey::Char('а'),
+            "а",
+            NativeMods::default(),
+            true,
+            false
+        ));
+        win.pending_repeat_key = Some((38, 123));
+        win.mod_tracker.on_key(NativeMods::default(), 0xFFE1, true);
+        host.unmap_window(win.win as u32).expect("unmap child");
+        host.flush().expect("flush unmap");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline && !win.pressed_keys.is_empty() {
+            win.poll_events(&mut evs);
+            if !win.pressed_keys.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(
+            !evs.contains(&NativeEvent::FocusChanged(false)),
+            "unmapping an already-unfocused child must not emit FocusOut; UnmapNotify alone must clear state"
+        );
+        assert!(
+            win.pressed_keys.is_empty(),
+            "UnmapNotify must clear pressed_keys"
+        );
+        assert!(
+            win.pending_repeat_key.is_none(),
+            "UnmapNotify must clear pending_repeat_key"
+        );
+        assert_eq!(
+            win.mod_tracker.held, 0,
+            "UnmapNotify must clear mod_tracker"
+        );
+        // Verify KeyGate held entry was cleared (with empty claims, release falls back to false).
+        win.keys.set(&crate::KeyClaims::default(), true);
+        assert!(
+            !win.keys.admit_key_with_code(
+                Some(38),
+                NativeKey::Unknown(0x06C1),
+                "",
+                NativeMods::default(),
+                false,
+                false
+            ),
+            "UnmapNotify must clear held keys in KeyGate"
+        );
+
+        // 3. ReparentNotify ignores root (teardown) and updates win.parent + StructureNotifyMask on parent_b.
+        host.map_window(win.win as u32).expect("remap child");
+        host.reparent_window(win.win as u32, screen.root, 0, 0)
+            .expect("reparent to root");
+        host.flush().expect("flush reparent to root");
+        let _ = host
+            .get_input_focus()
+            .expect("sync root reparent")
+            .reply()
+            .expect("sync root reparent reply");
+        for _ in 0..5 {
+            win.poll_events(&mut evs);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            win.parent,
+            c_ulong::from(parent_a),
+            "ReparentNotify to root must not overwrite self.parent"
+        );
+
+        host.reparent_window(win.win as u32, parent_b, 0, 0)
+            .expect("reparent to parent_b");
+        host.flush().expect("flush reparent");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline && win.parent != c_ulong::from(parent_b) {
+            win.poll_events(&mut evs);
+            if win.parent != c_ulong::from(parent_b) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(
+            win.parent,
+            c_ulong::from(parent_b),
+            "ReparentNotify must update self.parent to new parent"
+        );
+
+        evs.clear();
+        host.configure_window(parent_b, &ConfigureWindowAux::new().width(320).height(240))
+            .expect("resize parent_b");
+        host.flush().expect("flush parent_b resize");
+        let mut saw_parent_b_resize = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline && !saw_parent_b_resize {
+            win.poll_events(&mut evs);
+            if evs.contains(&NativeEvent::Resize(320, 240)) {
+                saw_parent_b_resize = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            saw_parent_b_resize,
+            "re-selecting StructureNotifyMask on new parent must deliver ConfigureNotify resize"
+        );
+
+        // 4. DestroyNotify marks win.destroyed = true and prevents fatal Xlib BadWindow on subsequent calls.
+        host.destroy_window(parent_b).expect("destroy parent_b");
+        host.flush().expect("flush destroy parent_b");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline && !win.destroyed {
+            win.poll_events(&mut evs);
+            if !win.destroyed {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(
+            win.destroyed,
+            "DestroyNotify on self.win must set self.destroyed = true"
+        );
+        assert!(win.raw_surface_handle().is_none());
+        win.resize(128, 128);
+        win.set_cursor(NativeCursor::Pointer);
+        win.set_keyboard_focus(true);
+        win.set_title("after destroy");
+        win.set_visible(false);
+        assert!(win.present_rgba8(4, 4, &[0u8; 64]).is_err());
+        win.destroy();
+        let _ = host.destroy_window(parent_a);
+        let _ = host.flush();
+    }
+
+    #[test]
+    fn x11_clipboard_get_retries_xa_string_when_utf8_string_rejected_on_xvfb() {
+        // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use x11rb::connection::Connection;
+        use x11rb::protocol::Event;
+        use x11rb::protocol::xproto::{
+            AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, SelectionNotifyEvent,
+            WindowClass,
+        };
+
+        let (owner_conn, screen_num) =
+            x11rb::rust_connection::RustConnection::connect(None).expect("connect to X11 DISPLAY");
+        let screen = &owner_conn.setup().roots[screen_num];
+        let owner_win = owner_conn.generate_id().expect("owner xid");
+        owner_conn
+            .create_window(
+                screen.root_depth,
+                owner_win,
+                screen.root,
+                0,
+                0,
+                16,
+                16,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                screen.root_visual,
+                &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .expect("create owner");
+        let clipboard = owner_conn
+            .intern_atom(false, b"CLIPBOARD")
+            .expect("intern CLIPBOARD")
+            .reply()
+            .expect("CLIPBOARD reply")
+            .atom;
+        let utf8 = owner_conn
+            .intern_atom(false, b"UTF8_STRING")
+            .expect("intern UTF8_STRING")
+            .reply()
+            .expect("UTF8_STRING reply")
+            .atom;
+        owner_conn
+            .set_selection_owner(owner_win, clipboard, x11rb::CURRENT_TIME)
+            .expect("set selection owner");
+        owner_conn.flush().expect("flush owner");
+
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let saw_utf8_reject = std::sync::Arc::new(AtomicBool::new(false));
+        let done_bg = std::sync::Arc::clone(&done);
+        let reject_bg = std::sync::Arc::clone(&saw_utf8_reject);
+
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !done_bg.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                if let Ok(Some(Event::SelectionRequest(req))) = owner_conn.poll_for_event() {
+                    let reply_prop = if req.target == utf8 {
+                        reject_bg.store(true, Ordering::Release);
+                        x11rb::NONE
+                    } else if req.target == u32::from(AtomEnum::STRING) {
+                        let prop = if req.property == x11rb::NONE {
+                            req.target
+                        } else {
+                            req.property
+                        };
+                        let payload = b"Caf\xe9";
+                        let _ = owner_conn.change_property(
+                            PropMode::REPLACE,
+                            req.requestor,
+                            prop,
+                            AtomEnum::STRING,
+                            8,
+                            payload.len() as u32,
+                            payload,
+                        );
+                        prop
+                    } else {
+                        x11rb::NONE
+                    };
+                    let notify = SelectionNotifyEvent {
+                        response_type: 31,
+                        sequence: 0,
+                        time: req.time,
+                        requestor: req.requestor,
+                        selection: req.selection,
+                        target: req.target,
+                        property: reply_prop,
+                    };
+                    let _ =
+                        owner_conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
+                    let _ = owner_conn.flush();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            let _ = owner_conn.destroy_window(owner_win);
+            let _ = owner_conn.flush();
+        });
+
+        let mut win =
+            X11Window::open_with_options(0, 64, 64, &super::super::WindowOpenOptions::default())
+                .expect("open X11Window");
+        let got = win.clipboard_get();
+        done.store(true, Ordering::Release);
+        let _ = handle.join();
+        win.destroy();
+
+        assert!(
+            saw_utf8_reject.load(Ordering::Acquire),
+            "clipboard_get must attempt UTF8_STRING before falling back to XA_STRING"
+        );
+        assert_eq!(
+            got.as_deref(),
+            Some("Café"),
+            "clipboard_get must retry XA_STRING and decode Latin-1 when UTF8_STRING is rejected"
+        );
     }
 }

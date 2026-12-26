@@ -235,10 +235,27 @@ pub(super) struct WlInputState {
     clipboard_sources: Vec<*mut WlClipboardSource>,
     pub(super) events: NativeInputQueue,
     pub(super) keys: crate::keys::KeyGate,
+    pressed_keys: Vec<(u32, NativeKey)>,
     raw_mods: u32,
 }
 
 impl WlInputState {
+    fn record_pressed_key(&mut self, evdev: u32, key: NativeKey) {
+        if let Some(entry) = self.pressed_keys.iter_mut().find(|(c, _)| *c == evdev) {
+            entry.1 = key;
+            return;
+        }
+        if self.pressed_keys.len() >= 32 {
+            self.pressed_keys.remove(0);
+        }
+        self.pressed_keys.push((evdev, key));
+    }
+
+    fn take_pressed_key(&mut self, evdev: u32) -> Option<NativeKey> {
+        let pos = self.pressed_keys.iter().position(|(c, _)| *c == evdev)?;
+        Some(self.pressed_keys.swap_remove(pos).1)
+    }
+
     #[cfg(test)]
     pub(super) fn new_for_test(
         proxy_destroy: unsafe extern "C" fn(Ptr),
@@ -282,6 +299,7 @@ impl WlInputState {
             clipboard_sources: Vec::new(),
             events: NativeInputQueue::new(),
             keys: crate::keys::KeyGate::default(),
+            pressed_keys: Vec::new(),
             raw_mods: 0,
         }
     }
@@ -535,6 +553,10 @@ unsafe extern "C" fn wl_kb_leave(d: Ptr, _: Ptr, _: u32, surf: Ptr) {
         st.mods = NativeMods::default();
         st.repeat.clear();
         st.keys.clear_held();
+        st.pressed_keys.clear();
+        if let Some(keymap) = st.keymap.as_mut() {
+            keymap.reset_compose();
+        }
         st.events.push(NativeEvent::FocusChanged(false));
     }
 }
@@ -547,13 +569,30 @@ unsafe extern "C" fn wl_kb_key(d: Ptr, _: Ptr, serial: u32, time: u32, key: u32,
         return;
     }
     (st.last_serial, st.last_time) = (serial, time);
-    let (k, text) = st
-        .keymap
-        .as_ref()
-        .map_or_else(|| evdev_key(key, st.mods.shift), |keymap| keymap.key(key));
     let pressed = state == 1 || state == 2;
     let is_repeat = state == 2;
-    if !st.keys.admit_key(k, &text, st.mods, pressed, is_repeat) {
+    let allow_compose = st.keys.accepts_text();
+    let (resolved_k, text, is_composing) = st.keymap.as_mut().map_or_else(
+        || {
+            let (k, t) = evdev_key(key, st.mods.shift);
+            (k, if pressed { t } else { String::new() }, false)
+        },
+        |keymap| keymap.key_event(key, pressed, allow_compose),
+    );
+    let k = if pressed {
+        st.record_pressed_key(key, resolved_k);
+        resolved_k
+    } else {
+        st.take_pressed_key(key).unwrap_or(resolved_k)
+    };
+    let admitted = if pressed && is_composing {
+        st.keys.admit_composing_code(key);
+        true
+    } else {
+        st.keys
+            .admit_key_with_code(Some(key), k, &text, st.mods, pressed, is_repeat)
+    };
+    if !admitted {
         st.repeat.disarm(key);
         let sym = st.keymap.as_ref().map_or(0, |keymap| keymap.sym(key));
         st.events.push(NativeEvent::KeyPassed {
@@ -566,12 +605,13 @@ unsafe extern "C" fn wl_kb_key(d: Ptr, _: Ptr, serial: u32, time: u32, key: u32,
     }
     if pressed {
         if !is_repeat {
-            let repeatable = st
-                .keymap
-                .as_ref()
-                .map_or(!matches!(k, NativeKey::Unknown(_)), |km| {
-                    km.key_repeats(key)
-                });
+            let repeatable = !is_composing
+                && st
+                    .keymap
+                    .as_ref()
+                    .map_or(!matches!(k, NativeKey::Unknown(_)), |km| {
+                        km.key_repeats(key)
+                    });
             if repeatable {
                 st.repeat.arm(key, k, text.clone(), st.mods, Instant::now());
             } else {
@@ -891,9 +931,21 @@ static WL_SEAT_LISTENER: WlSeatListener = WlSeatListener {
     name: wl_seat_name,
 };
 
+struct ShmSlotRelease {
+    busy: AtomicBool,
+    backpressure_waiting: Arc<AtomicBool>,
+    redraw_ready: Arc<AtomicBool>,
+    wake: Arc<WakeFd>,
+}
+
 unsafe extern "C" fn wl_buffer_release(data: Ptr, _buffer: Ptr) {
     if !data.is_null() {
-        unsafe { &*data.cast::<AtomicBool>() }.store(false, Ordering::Release);
+        let rel = unsafe { &*data.cast::<ShmSlotRelease>() };
+        rel.busy.store(false, Ordering::Release);
+        if rel.backpressure_waiting.swap(false, Ordering::AcqRel) {
+            rel.redraw_ready.store(true, Ordering::Release);
+            rel.wake.wake();
+        }
     }
 }
 static WL_BUFFER_LISTENER: WlBufferListener = WlBufferListener {
@@ -1174,10 +1226,17 @@ pub(super) fn surface_scale_plan(
             Some(wayland_surface_logical_extent(buf_w, buf_h, s)),
         )
     } else {
-        (
-            (compositor_ver >= 3).then_some(s.round().max(1.0) as i32),
-            None,
-        )
+        // Without `wp_viewporter`, Wayland requires `buffer_width % buffer_scale == 0`
+        // and `buffer_height % buffer_scale == 0` on `wl_surface.commit`; otherwise the
+        // compositor terminates the client with `wl_surface::invalid_size`.
+        let w = buf_w.max(1);
+        let h = buf_h.max(1);
+        let max_bs = s.round().max(1.0) as u32;
+        let bs = (1..=max_bs)
+            .rev()
+            .find(|&f| w.is_multiple_of(f) && h.is_multiple_of(f))
+            .unwrap_or(1) as i32;
+        ((compositor_ver >= 3).then_some(bs), None)
     }
 }
 pub(super) fn plan_backdrop_region(
@@ -1893,6 +1952,64 @@ pub(super) fn create_shm_fd(size: usize) -> Result<c_int, WindowError> {
     Ok(fd)
 }
 
+/// Maximum lazily allocated CPU `wl_shm` buffer slots (double-buffered normally,
+/// expanding on demand to triple-buffered under compositor backpressure).
+const MAX_SHM_SLOTS: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShmSlotDecision {
+    Use(usize),
+    DispatchThenRetry,
+    SkipBackpressure,
+}
+
+/// Picks an idle `wl_shm` slot before dispatching pending compositor release events.
+///
+/// Prefers already-allocated idle slots, then allocates up to 2 slots (double buffering)
+/// on demand; when both are busy, asks the caller to dispatch pending `wl_buffer::release`
+/// events before expanding to a 3rd slot or skipping under backpressure.
+fn select_shm_slot_initial(
+    slots: &[(bool, bool); MAX_SHM_SLOTS],
+    next_slot: usize,
+) -> ShmSlotDecision {
+    let start = next_slot % MAX_SHM_SLOTS;
+    for offset in 0..MAX_SHM_SLOTS {
+        let idx = (start + offset) % MAX_SHM_SLOTS;
+        let (allocated, busy) = slots[idx];
+        if allocated && !busy {
+            return ShmSlotDecision::Use(idx);
+        }
+    }
+    let allocated_count = slots.iter().filter(|&&(allocated, _)| allocated).count();
+    if allocated_count < 2
+        && let Some(idx) = slots.iter().position(|&(allocated, _)| !allocated)
+    {
+        return ShmSlotDecision::Use(idx);
+    }
+    ShmSlotDecision::DispatchThenRetry
+}
+
+/// Picks an idle `wl_shm` slot after dispatching pending `wl_buffer::release` events:
+/// reuses any newly released slot, else allocates the 3rd triple-buffer slot on demand,
+/// else skips presenting gracefully under compositor backpressure.
+fn select_shm_slot_after_dispatch(
+    slots: &[(bool, bool); MAX_SHM_SLOTS],
+    next_slot: usize,
+) -> ShmSlotDecision {
+    let start = next_slot % MAX_SHM_SLOTS;
+    for offset in 0..MAX_SHM_SLOTS {
+        let idx = (start + offset) % MAX_SHM_SLOTS;
+        let (allocated, busy) = slots[idx];
+        if allocated && !busy {
+            return ShmSlotDecision::Use(idx);
+        }
+    }
+    if let Some(idx) = slots.iter().position(|&(allocated, _)| !allocated) {
+        return ShmSlotDecision::Use(idx);
+    }
+    ShmSlotDecision::SkipBackpressure
+}
+
 struct ShmSlot {
     pool: Ptr,
     buffer: Ptr,
@@ -1901,7 +2018,7 @@ struct ShmSlot {
     size: usize,
     w: u32,
     h: u32,
-    busy: *mut AtomicBool,
+    release: *mut ShmSlotRelease,
 }
 impl ShmSlot {
     fn empty() -> Self {
@@ -1913,16 +2030,22 @@ impl ShmSlot {
             size: 0,
             w: 0,
             h: 0,
-            busy: Box::into_raw(Box::new(AtomicBool::new(false))),
+            release: null_mut(),
         }
     }
     #[inline]
+    fn is_allocated(&self) -> bool {
+        !self.buffer.is_null() && !self.ptr.is_null()
+    }
+    #[inline]
     fn is_busy(&self) -> bool {
-        unsafe { (*self.busy).load(Ordering::Acquire) }
+        !self.release.is_null() && unsafe { (*self.release).busy.load(Ordering::Acquire) }
     }
     #[inline]
     fn set_busy(&self, v: bool) {
-        unsafe { (*self.busy).store(v, Ordering::Release) }
+        if !self.release.is_null() {
+            unsafe { (*self.release).busy.store(v, Ordering::Release) };
+        }
     }
     fn destroy(&mut self, marshal_flags: WlMarshalFlagsFn) {
         unsafe {
@@ -2135,8 +2258,11 @@ unsafe fn bounded_wayland_sync(
 /// 4. Bound globals (`seat`, `outputs`, shell/extension managers, `subcompositor`, `shm`, `compositor`, `registry`).
 /// 5. Event queue (`queue`), Wayland display (`dpy`), and `libwayland-client` handle (`lib`).
 pub(super) struct WaylandWindow {
-    slots: [ShmSlot; 2],
+    slots: [ShmSlot; MAX_SHM_SLOTS],
     next_slot: usize,
+    last_presented_slot: Option<usize>,
+    shm_backpressure_waiting: Arc<AtomicBool>,
+    shm_redraw_ready: Arc<AtomicBool>,
     layer_surface: Ptr,
     xdg_toplevel: Ptr,
     xdg_surface: Ptr,
@@ -2461,8 +2587,11 @@ impl WaylandWindow {
             })),
             input: null_mut(),
             frame_cb: Box::into_raw(Box::new(WlFrameCallbackState::new(proxy_destroy))),
-            slots: [ShmSlot::empty(), ShmSlot::empty()],
+            slots: [ShmSlot::empty(), ShmSlot::empty(), ShmSlot::empty()],
             next_slot: 0,
+            last_presented_slot: None,
+            shm_backpressure_waiting: Arc::new(AtomicBool::new(false)),
+            shm_redraw_ready: Arc::new(AtomicBool::new(false)),
             buf_w: w,
             buf_h: h,
             resizable: options.resizable,
@@ -2813,6 +2942,7 @@ impl WaylandWindow {
                 } else {
                     crate::keys::KeyGate::default()
                 },
+                pressed_keys: Vec::new(),
                 raw_mods: 0,
             }));
             unsafe {
@@ -2899,7 +3029,7 @@ impl WaylandWindow {
                     psq(win.viewport, queue);
                 }
             }
-            if !win.frac_mgr.is_null() {
+            if !win.frac_mgr.is_null() && !win.viewport.is_null() {
                 win.frac_scale = marshal_flags(
                     win.frac_mgr,
                     1,
@@ -3134,8 +3264,8 @@ impl WaylandWindow {
                 }
             }
         }
-        win.alloc_slot(0, w, h)?;
-        win.alloc_slot(1, w, h)?;
+        // CPU `wl_shm` buffers are allocated lazily inside `present_rgba8` so GPU/Vulkan
+        // windows avoid allocating unused shared-memory pools on open or resize.
         if parent_surf == 0 && nested.is_none() {
             let _ = win.set_backdrop(options.backdrop);
             if !options.resizable || options.limits != super::WindowResizeLimits::default() {
@@ -3817,24 +3947,23 @@ impl WaylandWindow {
                     if !self.input.is_null() {
                         unsafe { (*self.input).events.push(NativeEvent::Expose) };
                     }
-                } else {
-                    let prev = 1 - (self.next_slot & 1);
-                    if !self.slots[prev].buffer.is_null() {
-                        unsafe {
-                            (self.marshal_flags)(
-                                self.surface,
-                                1,
-                                null(),
-                                self.compositor_ver,
-                                0,
-                                self.slots[prev].buffer,
-                                0i32,
-                                0i32,
-                            );
-                            (self.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
-                        }
-                        self.flush_track();
+                } else if let Some(prev) = self.last_presented_slot
+                    && !self.slots[prev].buffer.is_null()
+                {
+                    unsafe {
+                        (self.marshal_flags)(
+                            self.surface,
+                            1,
+                            null(),
+                            self.compositor_ver,
+                            0,
+                            self.slots[prev].buffer,
+                            0i32,
+                            0i32,
+                        );
+                        (self.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
                     }
+                    self.flush_track();
                 }
             }
         }
@@ -4060,8 +4189,19 @@ impl WaylandWindow {
     }
 
     fn alloc_slot(&mut self, idx: usize, w: u32, h: u32) -> Result<(), WindowError> {
+        if self.shm.is_null() {
+            return Err(WindowError::PresentFailed);
+        }
         let mf = self.marshal_flags;
         self.slots[idx].destroy(mf);
+        if self.slots[idx].release.is_null() {
+            self.slots[idx].release = Box::into_raw(Box::new(ShmSlotRelease {
+                busy: AtomicBool::new(false),
+                backpressure_waiting: Arc::clone(&self.shm_backpressure_waiting),
+                redraw_ready: Arc::clone(&self.shm_redraw_ready),
+                wake: Arc::clone(&self.wake),
+            }));
+        }
         let stride = w.checked_mul(4).ok_or(WindowError::InvalidDimensions)?;
         let size = (stride as usize)
             .checked_mul(h as usize)
@@ -4131,7 +4271,7 @@ impl WaylandWindow {
             (self.proxy_add_listener)(
                 buffer,
                 (&WL_BUFFER_LISTENER as *const WlBufferListener).cast(),
-                self.slots[idx].busy.cast(),
+                self.slots[idx].release.cast(),
             )
         };
         self.slots[idx].buffer = buffer;
@@ -4161,7 +4301,9 @@ impl WaylandWindow {
             return false;
         }
         unsafe {
-            if !self.frame_cb.is_null() && (*self.frame_cb).frame_ready {
+            if (!self.frame_cb.is_null() && (*self.frame_cb).frame_ready)
+                || self.shm_redraw_ready.load(Ordering::Acquire)
+            {
                 return true;
             }
             if !self.input.is_null() {
@@ -4261,7 +4403,9 @@ impl WaylandWindow {
             }
         }
         // SAFETY: `self.frame_cb` is a valid Box-owned pointer alive for `self` when non-null.
-        if !self.frame_cb.is_null() && unsafe { (*self.frame_cb).frame_ready } {
+        if (!self.frame_cb.is_null() && unsafe { (*self.frame_cb).frame_ready })
+            || self.shm_redraw_ready.load(Ordering::Acquire)
+        {
             return true;
         }
         if !self.input.is_null() {
@@ -4338,6 +4482,9 @@ impl WaylandWindow {
                 (*self.frame_cb).frame_ready = false;
             }
         }
+        if self.shm_redraw_ready.swap(false, Ordering::AcqRel) {
+            NativeInputQueue::push_coalesced(out, NativeEvent::Expose);
+        }
         if !self.xdg_state.is_null() {
             let st = unsafe { &mut *self.xdg_state };
             if self.readiness.on_configure(st.configured) {
@@ -4407,23 +4554,32 @@ impl WaylandWindow {
                 return Ok(());
             }
         }
-        let mut chosen = None;
-        for pass in 0..2 {
-            let (first, second) = (self.next_slot & 1, 1 - (self.next_slot & 1));
-            if !self.slots[first].is_busy() {
-                chosen = Some(first);
-                break;
-            }
-            if !self.slots[second].is_busy() {
-                chosen = Some(second);
-                break;
-            }
-            if pass == 0 {
+        let slot_states = |slots: &[ShmSlot; MAX_SHM_SLOTS]| {
+            std::array::from_fn::<(bool, bool), MAX_SHM_SLOTS, _>(|i| {
+                (slots[i].is_allocated(), slots[i].is_busy())
+            })
+        };
+        let decision = match select_shm_slot_initial(&slot_states(&self.slots), self.next_slot) {
+            ShmSlotDecision::DispatchThenRetry => {
                 let _ = self.dispatch_with_timeout(Some(0));
+                select_shm_slot_after_dispatch(&slot_states(&self.slots), self.next_slot)
             }
-        }
-        let Some(idx) = chosen else {
-            return Err(WindowError::PresentFailed);
+            other => other,
+        };
+        let idx = match decision {
+            ShmSlotDecision::Use(idx) => {
+                self.shm_backpressure_waiting
+                    .store(false, Ordering::Release);
+                idx
+            }
+            ShmSlotDecision::SkipBackpressure | ShmSlotDecision::DispatchThenRetry => {
+                // Compositor is holding all 3 slots; arm a redraw on the next `wl_buffer::release`
+                // and skip this frame gracefully instead of tripping fatal CPU present failure.
+                self.shm_backpressure_waiting.store(true, Ordering::Release);
+                let _ = self.arm_frame_callback();
+                self.flush_track();
+                return Ok(());
+            }
         };
         if self.slots[idx].w != w
             || self.slots[idx].h != h
@@ -4477,7 +4633,8 @@ impl WaylandWindow {
                 return Err(WindowError::PresentFailed);
             }
         }
-        self.next_slot = 1 - idx;
+        self.last_presented_slot = Some(idx);
+        self.next_slot = (idx + 1) % MAX_SHM_SLOTS;
         Ok(())
     }
     pub(super) fn resize(&mut self, w: u32, h: u32) {
@@ -4485,11 +4642,6 @@ impl WaylandWindow {
         if w != self.buf_w || h != self.buf_h {
             self.buf_w = w;
             self.buf_h = h;
-            for idx in 0..2 {
-                if !self.slots[idx].is_busy() {
-                    let _ = self.alloc_slot(idx, w, h);
-                }
-            }
         }
         self.sync_surface_scale();
         self.sync_backdrop_region();
@@ -4546,11 +4698,11 @@ impl WaylandWindow {
         let mf = self.marshal_flags;
         for slot in &mut self.slots {
             slot.destroy(mf);
-            if !slot.busy.is_null() {
+            if !slot.release.is_null() {
                 unsafe {
-                    drop(Box::from_raw(slot.busy));
+                    drop(Box::from_raw(slot.release));
                 }
-                slot.busy = null_mut();
+                slot.release = null_mut();
             }
         }
         unsafe {
@@ -5837,5 +5989,182 @@ mod tests {
             evs.is_empty(),
             "unchanged wl_kb_mods must not emit redundant events: {evs:?}"
         );
+    }
+
+    #[test]
+    fn wayland_shm_slot_selection_expands_to_triple_buffer_and_schedules_redraw_on_release() {
+        // 1. Lazy initial state: no slots allocated yet -> picks slot 0, then slot 1.
+        assert_eq!(
+            select_shm_slot_initial(&[(false, false), (false, false), (false, false)], 0),
+            ShmSlotDecision::Use(0)
+        );
+        assert_eq!(
+            select_shm_slot_initial(&[(true, true), (false, false), (false, false)], 1),
+            ShmSlotDecision::Use(1)
+        );
+        // Normal double-buffered idle reuse stays within 2 slots (never allocates 3rd slot).
+        assert_eq!(
+            select_shm_slot_initial(&[(true, false), (true, true), (false, false)], 1),
+            ShmSlotDecision::Use(0)
+        );
+
+        // 2. Both double-buffered slots busy -> request dispatch, then expand to 3rd slot on demand.
+        let both_busy = [(true, true), (true, true), (false, false)];
+        assert_eq!(
+            select_shm_slot_initial(&both_busy, 0),
+            ShmSlotDecision::DispatchThenRetry
+        );
+        assert_eq!(
+            select_shm_slot_after_dispatch(&both_busy, 0),
+            ShmSlotDecision::Use(2)
+        );
+
+        // 3. All 3 slots busy -> skip gracefully under backpressure instead of failing.
+        let all_busy = [(true, true), (true, true), (true, true)];
+        assert_eq!(
+            select_shm_slot_initial(&all_busy, 0),
+            ShmSlotDecision::DispatchThenRetry
+        );
+        assert_eq!(
+            select_shm_slot_after_dispatch(&all_busy, 0),
+            ShmSlotDecision::SkipBackpressure
+        );
+
+        // 4. `wl_buffer_release` clears busy and triggers redraw + wake when backpressure was waiting.
+        let waiting = Arc::new(AtomicBool::new(true));
+        let redraw = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(WakeFd::new());
+        let rel = Box::into_raw(Box::new(ShmSlotRelease {
+            busy: AtomicBool::new(true),
+            backpressure_waiting: Arc::clone(&waiting),
+            redraw_ready: Arc::clone(&redraw),
+            wake: Arc::clone(&wake),
+        }));
+        // SAFETY: `rel` is a valid heap-allocated `ShmSlotRelease`.
+        unsafe { wl_buffer_release(rel.cast(), std::ptr::null_mut()) };
+        assert!(!unsafe { (*rel).busy.load(Ordering::Acquire) });
+        assert!(!waiting.load(Ordering::Acquire));
+        assert!(
+            redraw.load(Ordering::Acquire),
+            "wl_buffer_release must schedule redraw when present_rgba8 skipped under backpressure"
+        );
+        // SAFETY: `rel` was allocated above via `Box::into_raw` and is no longer referenced.
+        unsafe { drop(Box::from_raw(rel)) };
+    }
+
+    #[test]
+    fn wayland_surface_scale_plan_without_viewport_enforces_buffer_divisibility() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            for (w, h) in [
+                (875, 525),
+                (901, 601),
+                (1201, 801),
+                (750, 450),
+                (1200, 800),
+                (1, 1),
+            ] {
+                let (bs, dst) = surface_scale_plan(w, h, scale, false, 4);
+                assert!(dst.is_none());
+                let bs = bs.expect("compositor v4 must set integer buffer_scale");
+                assert!(bs >= 1, "buffer_scale must be >= 1");
+                assert_eq!(
+                    w % (bs as u32),
+                    0,
+                    "buf_w={w} must be divisible by buffer_scale={bs} (scale={scale})"
+                );
+                assert_eq!(
+                    h % (bs as u32),
+                    0,
+                    "buf_h={h} must be divisible by buffer_scale={bs} (scale={scale})"
+                );
+            }
+        }
+        assert_eq!(
+            surface_scale_plan(875, 525, 1.75, false, 4),
+            (Some(1), None)
+        );
+        assert_eq!(surface_scale_plan(901, 601, 1.5, false, 4), (Some(1), None));
+        assert_eq!(
+            surface_scale_plan(1200, 800, 2.0, false, 4),
+            (Some(2), None)
+        );
+    }
+
+    #[test]
+    fn wayland_shift_released_before_key_does_not_leak_keygate_or_forward_stray_release() {
+        unsafe extern "C" fn noop_destroy(_: Ptr) {}
+        unsafe extern "C" fn noop_mf(
+            _: Ptr,
+            _: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn noop_add(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+        let mut st = WlInputState::new_for_test(noop_destroy, noop_mf, noop_add);
+        let dummy_surf = 0xBEEFusize as Ptr;
+        st.surface = dummy_surf;
+        st.keys = crate::keys::KeyGate::new_hosted();
+        st.keys.set(
+            &crate::KeyClaims {
+                field: crate::FieldClaim::Text,
+                ..crate::KeyClaims::default()
+            },
+            true,
+        );
+        let st_ptr = (&raw mut st).cast::<c_void>();
+        // SAFETY: `st_ptr` points to live `st`.
+        unsafe {
+            wl_kb_enter(
+                st_ptr,
+                std::ptr::null_mut(),
+                1,
+                dummy_surf,
+                std::ptr::null_mut(),
+            );
+        }
+        st.mods.shift = true;
+        let mut evs = Vec::new();
+        st.events.drain_into(&mut evs);
+
+        // Press Shift+1 (evdev 2 -> '!').
+        // SAFETY: `st_ptr` points to live `st`.
+        unsafe { wl_kb_key(st_ptr, std::ptr::null_mut(), 2, 10, 2, 1) };
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert!(
+            matches!(
+                evs.as_slice(),
+                [NativeEvent::KeyDown {
+                    key: NativeKey::Char('!'),
+                    ..
+                }]
+            ),
+            "Shift+1 must be admitted as Char('!'): {evs:?}"
+        );
+
+        // Release Shift and blur the text field before releasing evdev 2 (which now maps to '1').
+        st.mods.shift = false;
+        st.keys.set(&crate::KeyClaims::default(), true);
+        // SAFETY: `st_ptr` points to live `st`.
+        unsafe { wl_kb_key(st_ptr, std::ptr::null_mut(), 3, 20, 2, 0) };
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert!(
+            matches!(
+                evs.as_slice(),
+                [NativeEvent::KeyUp {
+                    key: NativeKey::Char('!'),
+                    ..
+                }]
+            ),
+            "releasing 1 after Shift-up must deliver matching KeyUp without leaking KeyPassed to host: {evs:?}"
+        );
+        assert!(st.pressed_keys.is_empty());
     }
 }

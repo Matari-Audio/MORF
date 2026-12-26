@@ -474,7 +474,7 @@ const HDR_HOLD: u64 = 30;
 
 /// Default per-slot atlas staging capacity in bytes (one disjoint slice per [`FRAMES_IN_FLIGHT`] slot; grows
 /// dynamically on demand when a frame uploads more bytes, e.g. a 4096×4096 RGBA8 image atlas).
-pub const ATLAS_STAGING_BYTES: usize = 20 << 20;
+pub const ATLAS_STAGING_BYTES: usize = 2 << 20;
 
 pub use morf_hal_core::atlas_uploads_bytes;
 
@@ -626,15 +626,19 @@ fn has_extension(props: &[vk::ExtensionProperties], name: &CStr) -> bool {
         .any(|p| p.extension_name_as_c_str().ok() == Some(name))
 }
 
-// One image must fit on one local heap. Skip heaps whose driver reports a zero
-// budget limit so an unreported heap does not abort headroom checks for others.
-fn local_heap_headroom(
+// One image must fit on one eligible heap. Discrete GPUs require DEVICE_LOCAL VRAM;
+// integrated GPUs (e.g. 64 MiB BIOS UMA APUs with multi-GiB GTT) also use shared heaps.
+// Skip heaps whose driver reports a zero budget limit so an unreported heap does not
+// abort headroom checks for others.
+fn adapter_heap_headroom(
+    device_type: DeviceType,
     heaps: &[vk::MemoryHeap],
     budget: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
 ) -> Option<u64> {
+    let include_shared = matches!(device_type, DeviceType::IntegratedGpu);
     let mut largest = None;
     for (i, heap) in heaps.iter().enumerate() {
-        if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+        if !include_shared && !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
             continue;
         }
         let limit = budget.heap_budget[i];
@@ -645,6 +649,79 @@ fn local_heap_headroom(
         largest = Some(remaining.max(largest.unwrap_or(0)));
     }
     largest
+}
+
+#[cfg(test)]
+fn local_heap_headroom(
+    heaps: &[vk::MemoryHeap],
+    budget: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
+) -> Option<u64> {
+    adapter_heap_headroom(DeviceType::DiscreteGpu, heaps, budget)
+}
+
+/// Computes `(vram_bytes, shared_bytes)` from physical-device memory heaps.
+///
+/// Integrated GPUs (e.g. 64 MiB BIOS UMA APUs backed by multi-GiB GTT) report
+/// `vram_bytes = device_local.max(host_visible_shared)` so adapter selection floors
+/// reflect usable unified memory rather than a tiny BIOS carveout.
+fn adapter_memory_bytes(device_type: DeviceType, heaps: &[vk::MemoryHeap]) -> (u64, u64) {
+    let device_local = heaps
+        .iter()
+        .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .map(|h| h.size)
+        .max()
+        .unwrap_or(0);
+    let shared_bytes = heaps
+        .iter()
+        .filter(|h| !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .map(|h| h.size)
+        .max()
+        .unwrap_or(0);
+    let vram_bytes = if matches!(device_type, DeviceType::IntegratedGpu) {
+        device_local.max(shared_bytes)
+    } else {
+        device_local
+    };
+    (vram_bytes, shared_bytes)
+}
+
+/// Validates 2D image extents against `VkPhysicalDeviceLimits::maxImageDimension2D` before
+/// calling `vkCreateImage` so oversized requests fail cleanly without a Vulkan VUID violation.
+const fn validate_image_extent_2d(
+    width: u32,
+    height: u32,
+    max_image_dimension2_d: u32,
+) -> Result<(), FfiError> {
+    if width == 0
+        || height == 0
+        || width > max_image_dimension2_d
+        || height > max_image_dimension2_d
+    {
+        return Err(FfiError::InvalidDimensions { width, height });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapchainCreateRecovery {
+    RetryRecreateSurface,
+    RetryRequeryCapabilities,
+    Fail,
+}
+
+const fn classify_swapchain_create_error(
+    result: vk::Result,
+    attempt: usize,
+) -> SwapchainCreateRecovery {
+    if attempt == 0 {
+        match result {
+            vk::Result::ERROR_SURFACE_LOST_KHR => SwapchainCreateRecovery::RetryRecreateSurface,
+            vk::Result::ERROR_OUT_OF_DATE_KHR => SwapchainCreateRecovery::RetryRequeryCapabilities,
+            _ => SwapchainCreateRecovery::Fail,
+        }
+    } else {
+        SwapchainCreateRecovery::Fail
+    }
 }
 
 /// Image, its memory, and a 2D colour view (null handles are absent).
@@ -919,25 +996,31 @@ impl SwapchainLdrState {
     }
 }
 
+/// Maps a swapchain format to its matching 8-bit sRGB direct-copy target format.
+///
+/// Only strictly 8-bit BGRA/RGBA formats (`B8G8R8A8_{UNORM,SRGB}` and `R8G8B8A8_{UNORM,SRGB}`)
+/// are eligible for raw-byte `vkCmdCopyImage` direct LDR presentation; 10-bit/16-bit and other
+/// swapchain formats return `None` so presentation routes through `record_post` (`COLOR_ATTACHMENT`).
+const fn ldr_format_for_swapchain(format: vk::Format) -> Option<vk::Format> {
+    match format {
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => Some(vk::Format::B8G8R8A8_SRGB),
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => Some(vk::Format::R8G8B8A8_SRGB),
+        _ => None,
+    }
+}
+
 /// Resolves the 8-bit sRGB direct-copy target format for a frame, or `None` when the frame must
 /// render to `TARGET_FORMAT` and present via `record_post` (`COLOR_ATTACHMENT`).
 ///
 /// An attached swapchain with a null handle, pending rebuild (`dirty`/`surface_lost`),
-/// or `copy_dst == false` never speculatively assumes `TRANSFER_DST`, preventing invalid
-/// `vkCmdCopyImage` onto a conservative fallback swapchain.
+/// `copy_dst == false`, or a non-8-bit BGRA/RGBA format never assumes direct-copy LDR,
+/// preventing invalid `vkCmdCopyImage` onto conservative fallback or 10-bit/16-bit swapchains.
 fn resolve_ldr_format(swapchain: Option<SwapchainLdrState>) -> Option<vk::Format> {
     match swapchain {
         None => Some(vk::Format::R8G8B8A8_SRGB),
-        Some(s) if s.has_handle && !s.pending_rebuild && s.copy_dst => Some(
-            if matches!(
-                s.format,
-                vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-            ) {
-                vk::Format::B8G8R8A8_SRGB
-            } else {
-                vk::Format::R8G8B8A8_SRGB
-            },
-        ),
+        Some(s) if s.has_handle && !s.pending_rebuild && s.copy_dst => {
+            ldr_format_for_swapchain(s.format)
+        }
         Some(_) => None,
     }
 }
@@ -947,8 +1030,8 @@ fn resolve_ldr_format(swapchain: Option<SwapchainLdrState>) -> Option<vk::Format
 ///
 /// Non-LDR frames (`ldr == false`) present through `record_post` (`COLOR_ATTACHMENT`), so any
 /// destination format and `copy_dst` capability is valid. Direct LDR frames (`ldr == true`) copy
-/// raw bytes with `vkCmdCopyImage`, which requires `dst_copy_dst == true` and matching channel
-/// order (`B8G8R8A8` vs `R8G8B8A8`).
+/// raw bytes with `vkCmdCopyImage`, which requires `dst_copy_dst == true` and an 8-bit
+/// `B8G8R8A8`/`R8G8B8A8` swapchain format matching `target_format`'s channel order.
 fn swapchain_compatible_with_ldr(
     ldr: bool,
     target_format: vk::Format,
@@ -961,15 +1044,7 @@ fn swapchain_compatible_with_ldr(
     if !dst_copy_dst {
         return false;
     }
-    let expected = if matches!(
-        dst_format,
-        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-    ) {
-        vk::Format::B8G8R8A8_SRGB
-    } else {
-        vk::Format::R8G8B8A8_SRGB
-    };
-    target_format == expected
+    ldr_format_for_swapchain(dst_format) == Some(target_format)
 }
 
 enum BeginPresentOutcome {
@@ -1351,6 +1426,8 @@ pub struct VulkanDevice {
     scene3d: Option<scene3d::VulkanScene3d>,
     /// Largest host-visible non-device-local memory heap reported by the physical device.
     shared_mem_bytes: u64,
+    /// `VkPhysicalDeviceLimits::maxImageDimension2D` enforced before `vkCreateImage`.
+    max_image_dimension2_d: u32,
 }
 
 impl core::fmt::Debug for VulkanDevice {
@@ -1515,12 +1592,7 @@ pub fn probe_driver_fingerprint() -> AdapterProbeInfo {
             vk::PhysicalDeviceType::CPU => DeviceType::Cpu,
             _ => DeviceType::Other,
         };
-        let vram_bytes = heaps
-            .iter()
-            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .map(|h| h.size)
-            .max()
-            .unwrap_or(0);
+        let (vram_bytes, _) = adapter_memory_bytes(device_type, heaps);
         infos.push(AdapterInfo {
             name,
             vendor_id: props.vendor_id,
@@ -1712,6 +1784,7 @@ impl VulkanDevice {
             #[cfg(feature = "scene3d")]
             scene3d: None,
             shared_mem_bytes: 0,
+            max_image_dimension2_d: 4096,
         };
 
         // SAFETY: live instance created above.
@@ -1751,18 +1824,7 @@ impl VulkanDevice {
                 .memory_heaps
                 .get(..mem.memory_heap_count as usize)
                 .unwrap_or(&[]);
-            let vram_bytes = heaps
-                .iter()
-                .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-                .map(|h| h.size)
-                .max()
-                .unwrap_or(0);
-            let shared_bytes = heaps
-                .iter()
-                .filter(|h| !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-                .map(|h| h.size)
-                .max()
-                .unwrap_or(0);
+            let (vram_bytes, shared_bytes) = adapter_memory_bytes(device_type, heaps);
             infos.push(AdapterInfo {
                 name,
                 vendor_id: props.vendor_id,
@@ -1912,6 +1974,7 @@ impl VulkanDevice {
             dev.instance
                 .get_physical_device_format_properties(pd, vk_format(AtlasFormat::Rgba8Unorm))
         };
+        dev.max_image_dimension2_d = chosen_props.limits.max_image_dimension2_d;
         dev.compute_cap = compute::query_compute_capability(
             &chosen_props.limits,
             qflags,
@@ -2129,7 +2192,7 @@ impl VulkanDevice {
             .mem
             .memory_heaps
             .get(..self.mem.memory_heap_count as usize)?;
-        local_heap_headroom(heaps, &budget)
+        adapter_heap_headroom(self.adapter.device_type, heaps, &budget)
     }
     #[must_use]
     pub fn adapter_pci_ids(&self) -> (u32, u32) {
@@ -3161,6 +3224,10 @@ impl VulkanDevice {
         }
     }
 
+    pub(super) fn validate_image_extent_2d(&self, width: u32, height: u32) -> Result<(), FfiError> {
+        validate_image_extent_2d(width, height, self.max_image_dimension2_d)
+    }
+
     fn create_image_in(
         &self,
         d: &ash::Device,
@@ -3170,6 +3237,7 @@ impl VulkanDevice {
         usage: vk::ImageUsageFlags,
         mut pool: Option<&mut MemoryPool>,
     ) -> Result<VulkanImage, FfiError> {
+        self.validate_image_extent_2d(width, height)?;
         let mut img = VulkanImage::default();
         let mut build = || -> Result<(), FfiError> {
             let ci = vk::ImageCreateInfo::default()
@@ -3367,7 +3435,7 @@ impl VulkanDevice {
 
     /// Ensures a mapped staging buffer whose ring region holds `ring_len` bytes plus
     /// `FRAMES_IN_FLIGHT * atlas_slot_bytes` (one disjoint atlas staging slice per in-flight slot, at least
-    /// `ATLAS_STAGING_BYTES` and grown dynamically in 4 MiB steps when larger atlas uploads arrive),
+    /// `ATLAS_STAGING_BYTES` and grown dynamically in 2 MiB steps when larger atlas uploads arrive),
     /// and a matching `DEVICE_LOCAL` ring buffer (`device_ring`) that shaders read at bindings 0 and 1.
     pub(super) fn ensure_staging(
         &mut self,
@@ -3375,7 +3443,12 @@ impl VulkanDevice {
         atlas_slot_len: usize,
     ) -> Result<(), FfiError> {
         let want_atlas = if atlas_slot_len > self.atlas_slot_bytes {
-            atlas_slot_len.next_multiple_of(4 << 20)
+            atlas_slot_len
+                .checked_next_multiple_of(2 << 20)
+                .ok_or(FfiError::AtlasStagingFull {
+                    required: atlas_slot_len,
+                    capacity: self.atlas_slot_bytes,
+                })?
         } else {
             self.atlas_slot_bytes.max(ATLAS_STAGING_BYTES)
         };
@@ -3385,13 +3458,21 @@ impl VulkanDevice {
         {
             return Ok(());
         }
-        // Non-blocking growth: retire the superseded staging and device-ring buffers into `retired_buffers`
-        // so in-flight frames finish reading them asynchronously while the new buffers take over immediately.
         let d = self.dev()?.clone();
         let ring_capacity = ring_len
             .max(self.staging.ring_capacity)
-            .next_multiple_of(256);
-        self.retire_staging(&d);
+            .checked_next_multiple_of(256)
+            .ok_or(FfiError::AtlasStagingFull {
+                required: usize::MAX,
+                capacity: 0,
+            })?;
+        let device_ring_capacity =
+            ring_capacity
+                .checked_add(256)
+                .ok_or(FfiError::AtlasStagingFull {
+                    required: usize::MAX,
+                    capacity: 0,
+                })?;
         let atlas_total =
             want_atlas
                 .checked_mul(FRAMES_IN_FLIGHT)
@@ -3406,6 +3487,36 @@ impl VulkanDevice {
                     required: usize::MAX,
                     capacity: 0,
                 })?;
+
+        struct StagingAllocGuard<'a> {
+            d: &'a ash::Device,
+            buffer: vk::Buffer,
+            memory: vk::DeviceMemory,
+            mapped: bool,
+        }
+        impl Drop for StagingAllocGuard<'_> {
+            fn drop(&mut self) {
+                if self.mapped && !self.memory.is_null() {
+                    // SAFETY: `self.memory` was mapped on `self.d` and never committed to `self`.
+                    unsafe { self.d.unmap_memory(self.memory) };
+                }
+                if !self.buffer.is_null() {
+                    // SAFETY: uncommitted buffer owned solely by this guard; no GPU commands reference it.
+                    unsafe { self.d.destroy_buffer(self.buffer, None) };
+                }
+                if !self.memory.is_null() {
+                    // SAFETY: uncommitted memory owned solely by this guard; buffer is already destroyed.
+                    unsafe { self.d.free_memory(self.memory, None) };
+                }
+            }
+        }
+
+        let mut guard = StagingAllocGuard {
+            d: &d,
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            mapped: false,
+        };
         let ci = vk::BufferCreateInfo::default()
             .size(capacity as u64)
             .usage(
@@ -3415,22 +3526,22 @@ impl VulkanDevice {
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: stack create-info on live `d`.
-        self.staging.buffer = vk_res("vkCreateBuffer", unsafe { d.create_buffer(&ci, None) })?;
+        guard.buffer = vk_res("vkCreateBuffer", unsafe { d.create_buffer(&ci, None) })?;
         // SAFETY: live buffer handle on `d`.
-        let req = unsafe { d.get_buffer_memory_requirements(self.staging.buffer) };
-        self.staging_memory = self.allocate(
+        let req = unsafe { d.get_buffer_memory_requirements(guard.buffer) };
+        guard.memory = self.allocate(
             &d,
             req,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
         // SAFETY: fresh buffer and host-visible memory sized by its requirements.
         vk_res("vkBindBufferMemory", unsafe {
-            d.bind_buffer_memory(self.staging.buffer, self.staging_memory, 0)
+            d.bind_buffer_memory(guard.buffer, guard.memory, 0)
         })?;
         // SAFETY: host-visible allocation of at least `capacity` bytes, mapped once for its lifetime.
         let mapped = vk_res("vkMapMemory", unsafe {
             d.map_memory(
-                self.staging_memory,
+                guard.memory,
                 0,
                 capacity as u64,
                 vk::MemoryMapFlags::empty(),
@@ -3439,20 +3550,34 @@ impl VulkanDevice {
         if mapped.is_null() {
             return Err(FfiError::Backend("vkMapMemory returned null"));
         }
+        guard.mapped = true;
+
+        // Allocate the matching device-local ring before retiring the previous staging/ring pair
+        // so any partial allocation failure leaves `self.staging` intact with zero leaked handles.
+        // +256 bytes keeps empty-slice descriptor ranges (`range = 16`) in bounds even at `offset == ring_capacity`.
+        let new_device_ring = self.create_device_buffer(
+            &d,
+            device_ring_capacity,
+            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+
+        let new_buffer = core::mem::replace(&mut guard.buffer, vk::Buffer::null());
+        let new_memory = core::mem::replace(&mut guard.memory, vk::DeviceMemory::null());
+        guard.mapped = false;
+
+        // Non-blocking growth: retire the superseded staging and device-ring buffers into `retired_buffers`
+        // so in-flight frames finish reading them asynchronously while the new buffers take over immediately.
+        self.retire_staging(&d);
         self.atlas_slot_bytes = want_atlas;
+        self.staging_memory = new_memory;
         self.staging = VulkanStaging {
-            buffer: self.staging.buffer,
+            buffer: new_buffer,
             ptr: mapped.cast(),
             ring_capacity,
             atlas_offset: ring_capacity,
             capacity,
         };
-        // +256 bytes keeps empty-slice descriptor ranges (`range = 16`) in bounds even at `offset == ring_capacity`.
-        self.device_ring = self.create_device_buffer(
-            &d,
-            ring_capacity + 256,
-            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
-        )?;
+        self.device_ring = new_device_ring;
         // `slots[k].post[0..7]` binds `device_ring.buffer` at binding 2; bump generation so every slot rebinds it.
         self.post.generation = self.post.generation.wrapping_add(1);
         if self.records_buf.buffer.is_null() {
@@ -4535,6 +4660,7 @@ impl VulkanDevice {
                         rp: rp_ctx,
                         pool: &mut fx_pool,
                         mem_props: &dev.mem,
+                        max_image_dimension2_d: dev.max_image_dimension2_d,
                         post_pipes: dev.post_pipes,
                         post_set_layout: dev.post_set_layout,
                         post_layout: dev.post_pipe_layout,
@@ -6151,15 +6277,21 @@ impl VulkanDevice {
             }
             let handle = match created {
                 Ok(h) => h,
-                Err(vk::Result::ERROR_SURFACE_LOST_KHR) if attempt == 0 => {
-                    s.surface_lost = true;
-                    s.dirty = true;
-                    continue;
-                }
-                Err(r) => {
-                    s.dirty = true;
-                    return Err(self.device_loss.record_vk_err("vkCreateSwapchainKHR", r));
-                }
+                Err(r) => match classify_swapchain_create_error(r, attempt) {
+                    SwapchainCreateRecovery::RetryRecreateSurface => {
+                        s.surface_lost = true;
+                        s.dirty = true;
+                        continue;
+                    }
+                    SwapchainCreateRecovery::RetryRequeryCapabilities => {
+                        s.dirty = true;
+                        continue;
+                    }
+                    SwapchainCreateRecovery::Fail => {
+                        s.dirty = true;
+                        return Err(self.device_loss.record_vk_err("vkCreateSwapchainKHR", r));
+                    }
+                },
             };
             s.dirty = false;
             if handle.is_null() {
@@ -9619,5 +9751,181 @@ mod composite_alpha_tests {
             record_copy_old_layout(true, true, [10, 10, 100, 100], extent, &[]).as_raw(),
             vk::ImageLayout::PRESENT_SRC_KHR.as_raw()
         );
+    }
+
+    #[test]
+    fn swapchain_create_error_retries_out_of_date_and_surface_lost_once() {
+        assert_eq!(
+            classify_swapchain_create_error(vk::Result::ERROR_OUT_OF_DATE_KHR, 0),
+            SwapchainCreateRecovery::RetryRequeryCapabilities
+        );
+        assert_eq!(
+            classify_swapchain_create_error(vk::Result::ERROR_OUT_OF_DATE_KHR, 1),
+            SwapchainCreateRecovery::Fail
+        );
+        assert_eq!(
+            classify_swapchain_create_error(vk::Result::ERROR_SURFACE_LOST_KHR, 0),
+            SwapchainCreateRecovery::RetryRecreateSurface
+        );
+        assert_eq!(
+            classify_swapchain_create_error(vk::Result::ERROR_SURFACE_LOST_KHR, 1),
+            SwapchainCreateRecovery::Fail
+        );
+        assert_eq!(
+            classify_swapchain_create_error(vk::Result::ERROR_DEVICE_LOST, 0),
+            SwapchainCreateRecovery::Fail
+        );
+        assert_eq!(
+            classify_swapchain_create_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY, 0),
+            SwapchainCreateRecovery::Fail
+        );
+    }
+
+    #[test]
+    fn low_end_limits_ldr_formats_integrated_vram_and_staging_floor() {
+        // 1. Initial atlas staging floor is 2 MiB per slot (6 MiB total across 3 frames in flight).
+        assert_eq!(ATLAS_STAGING_BYTES, 2 << 20);
+
+        // 2. 2D image extent validation rejects 0 and > max_image_dimension2_d before vkCreateImage.
+        assert_eq!(validate_image_extent_2d(4096, 4096, 4096), Ok(()));
+        assert_eq!(
+            validate_image_extent_2d(4097, 64, 4096),
+            Err(FfiError::InvalidDimensions {
+                width: 4097,
+                height: 64
+            })
+        );
+        assert_eq!(
+            validate_image_extent_2d(64, 4097, 4096),
+            Err(FfiError::InvalidDimensions {
+                width: 64,
+                height: 4097
+            })
+        );
+        assert_eq!(
+            validate_image_extent_2d(0, 64, 4096),
+            Err(FfiError::InvalidDimensions {
+                width: 0,
+                height: 64
+            })
+        );
+
+        // 3. Direct LDR copy requires strictly 8-bit BGRA/RGBA swapchain formats (rejects 10-bit/16-bit).
+        for (fmt, want) in [
+            (vk::Format::B8G8R8A8_UNORM, Some(vk::Format::B8G8R8A8_SRGB)),
+            (vk::Format::B8G8R8A8_SRGB, Some(vk::Format::B8G8R8A8_SRGB)),
+            (vk::Format::R8G8B8A8_UNORM, Some(vk::Format::R8G8B8A8_SRGB)),
+            (vk::Format::R8G8B8A8_SRGB, Some(vk::Format::R8G8B8A8_SRGB)),
+            (vk::Format::A2B10G10R10_UNORM_PACK32, None),
+            (vk::Format::A2R10G10B10_UNORM_PACK32, None),
+            (vk::Format::R16G16B16A16_SFLOAT, None),
+            (vk::Format::B5G6R5_UNORM_PACK16, None),
+        ] {
+            let state =
+                SwapchainLdrState::from_swapchain_flags(true, false, false, false, true, fmt);
+            assert_eq!(
+                resolve_ldr_format(Some(state)).map(vk::Format::as_raw),
+                want.map(vk::Format::as_raw),
+                "resolve_ldr_format mismatch for format {}",
+                fmt.as_raw()
+            );
+            assert_eq!(
+                swapchain_compatible_with_ldr(true, vk::Format::R8G8B8A8_SRGB, true, fmt),
+                matches!(fmt, vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB),
+                "swapchain_compatible_with_ldr must reject non-8-bit format {}",
+                fmt.as_raw()
+            );
+            assert!(
+                swapchain_compatible_with_ldr(false, TARGET_FORMAT, true, fmt),
+                "non-LDR record_post path must accept format {}",
+                fmt.as_raw()
+            );
+        }
+
+        // 4. Integrated GPU with 64 MiB BIOS UMA carveout + 8 GiB GTT reports 8 GiB VRAM and GTT headroom.
+        let uma_64m = 64u64 << 20;
+        let gtt_8g = 8u64 << 30;
+        let heaps = [
+            vk::MemoryHeap::default()
+                .size(uma_64m)
+                .flags(vk::MemoryHeapFlags::DEVICE_LOCAL),
+            vk::MemoryHeap::default().size(gtt_8g),
+        ];
+        assert_eq!(
+            adapter_memory_bytes(DeviceType::IntegratedGpu, &heaps),
+            (gtt_8g, gtt_8g),
+            "IntegratedGpu must report device_local.max(shared) so 64 MiB UMA APUs pass 128 MiB floor"
+        );
+        assert_eq!(
+            adapter_memory_bytes(DeviceType::DiscreteGpu, &heaps),
+            (uma_64m, gtt_8g),
+            "DiscreteGpu must continue reporting only DEVICE_LOCAL VRAM"
+        );
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        budget.heap_budget[0] = uma_64m;
+        budget.heap_usage[0] = uma_64m;
+        budget.heap_budget[1] = gtt_8g;
+        budget.heap_usage[1] = 1u64 << 30;
+        assert_eq!(
+            adapter_heap_headroom(DeviceType::IntegratedGpu, &heaps, &budget),
+            Some(7u64 << 30)
+        );
+        assert_eq!(
+            adapter_heap_headroom(DeviceType::DiscreteGpu, &heaps, &budget),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn create_image_rejects_over_limit_and_staging_grows_on_demand_safely() {
+        let Ok(mut dev) = VulkanDevice::new(&AdapterFilter::default()) else {
+            assert!(
+                std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+                "MORF_REQUIRE_GPU=1 set but no Vulkan 1.1+ adapter"
+            );
+            return;
+        };
+        let d = dev.dev().expect("live device").clone();
+        let over = dev.max_image_dimension2_d.saturating_add(1);
+        assert_eq!(
+            dev.create_image_in(
+                &d,
+                over,
+                64,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED,
+                None
+            ),
+            Err(FfiError::InvalidDimensions {
+                width: over,
+                height: 64
+            }),
+            "create_image_in must reject dimensions > maxImageDimension2D before vkCreateImage"
+        );
+
+        // Initial staging starts at 2 MiB per atlas slot and grows dynamically on demand.
+        dev.ensure_staging(1024, 0).expect("initial staging");
+        assert_eq!(dev.atlas_slot_bytes, ATLAS_STAGING_BYTES);
+        let buf_before_err = dev.staging.buffer;
+        let ptr_before_err = dev.staging.ptr;
+        assert!(
+            matches!(
+                dev.ensure_staging(1024, usize::MAX),
+                Err(FfiError::AtlasStagingFull { .. })
+            ),
+            "overflowing staging request must return AtlasStagingFull"
+        );
+        assert_eq!(
+            dev.staging.buffer, buf_before_err,
+            "failed ensure_staging must leave existing staging buffer intact"
+        );
+        assert_eq!(
+            dev.staging.ptr, ptr_before_err,
+            "failed ensure_staging must leave existing mapped pointer intact"
+        );
+
+        dev.ensure_staging(1024, 5 << 20).expect("grow staging");
+        assert_eq!(dev.atlas_slot_bytes, 6 << 20);
+        dev.finish().expect("finish");
     }
 }

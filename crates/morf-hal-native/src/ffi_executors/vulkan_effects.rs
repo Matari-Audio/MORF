@@ -177,6 +177,7 @@ pub(super) struct VulkanFx<'a> {
     pub rp: RenderPassCtx<'a>,
     pub pool: &'a mut FxPool,
     pub mem_props: &'a vk::PhysicalDeviceMemoryProperties,
+    pub max_image_dimension2_d: u32,
     /// `[opaque, additive, src_over]` post pipelines (`post.vert` + `post.frag`).
     pub post_pipes: [vk::Pipeline; 3],
     pub post_set_layout: vk::DescriptorSetLayout,
@@ -191,9 +192,10 @@ pub(super) struct VulkanFx<'a> {
 
 impl VulkanFx<'_> {
     fn alloc_target(&mut self, w: u32, h: u32) -> Result<usize, FfiError> {
-        let (device, mem_props) = (self.device, self.mem_props);
+        let (device, mem_props, max_dim) =
+            (self.device, self.mem_props, self.max_image_dimension2_d);
         self.pool.targets.acquire(w, h, None, "", |bw, bh, _| {
-            create_pooled_rgba16f(device, mem_props, bw, bh)
+            create_pooled_rgba16f(device, mem_props, max_dim, bw, bh)
         })
     }
 
@@ -604,9 +606,11 @@ impl EffectOps for VkOps<'_, '_> {
 fn create_pooled_rgba16f(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
+    max_image_dimension2_d: u32,
     width: u32,
     height: u32,
 ) -> Result<VulkanImage, FfiError> {
+    validate_image_extent_2d(width, height, max_image_dimension2_d)?;
     let ici = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(TARGET_FORMAT)
@@ -624,14 +628,16 @@ fn create_pooled_rgba16f(
     let image = vk_res("vkCreateImage", unsafe { device.create_image(&ici, None) })?;
     // SAFETY: live image handle on `device`.
     let req = unsafe { device.get_image_memory_requirements(image) };
-    let mem_type = (0..mem_props.memory_type_count.min(32))
-        .find(|&i| {
-            req.memory_type_bits & (1 << i) != 0
-                && mem_props.memory_types[i as usize]
-                    .property_flags
-                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        })
-        .ok_or(FfiError::Backend("no device-local Vulkan memory type"))?;
+    let Some(mem_type) = (0..mem_props.memory_type_count.min(32)).find(|&i| {
+        req.memory_type_bits & (1 << i) != 0
+            && mem_props.memory_types[i as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    }) else {
+        // SAFETY: image was just created on this device and is never exposed.
+        unsafe { device.destroy_image(image, None) };
+        return Err(FfiError::Backend("no device-local Vulkan memory type"));
+    };
     let ai = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size)
         .memory_type_index(mem_type);

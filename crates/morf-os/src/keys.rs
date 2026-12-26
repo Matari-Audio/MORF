@@ -453,16 +453,24 @@ pub const fn is_navigation(key: NativeKey) -> bool {
 /// Exceeds USB HID 6KRO and 10-finger physical limits while keeping [`KeyGate`] compact.
 const MAX_HELD_KEYS: usize = 32;
 
-/// Zero-allocation inline set of currently held normalized [`NativeKey`]s.
+/// Identifier for a held key in [`KeyGate`]: prefers the OS physical keycode
+/// when the backend supplies one, falling back to a case-folded [`NativeKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldKeyId {
+    Physical(u32),
+    Logical(NativeKey),
+}
+
+/// Zero-allocation inline set of currently held key identifiers.
 struct HeldKeys {
-    keys: [NativeKey; MAX_HELD_KEYS],
+    keys: [HeldKeyId; MAX_HELD_KEYS],
     len: usize,
 }
 
 impl Default for HeldKeys {
     fn default() -> Self {
         Self {
-            keys: [NativeKey::Unknown(0); MAX_HELD_KEYS],
+            keys: [HeldKeyId::Logical(NativeKey::Unknown(0)); MAX_HELD_KEYS],
             len: 0,
         }
     }
@@ -475,7 +483,7 @@ impl std::fmt::Debug for HeldKeys {
 }
 
 impl HeldKeys {
-    fn as_slice(&self) -> &[NativeKey] {
+    fn as_slice(&self) -> &[HeldKeyId] {
         &self.keys[..self.len]
     }
 
@@ -493,7 +501,7 @@ impl HeldKeys {
         self.len = 0;
     }
 
-    fn position(&self, id: NativeKey) -> Option<usize> {
+    fn position(&self, id: HeldKeyId) -> Option<usize> {
         let mut i = 0;
         while i < self.len {
             if self.keys[i] == id {
@@ -504,11 +512,11 @@ impl HeldKeys {
         None
     }
 
-    fn contains(&self, id: NativeKey) -> bool {
+    fn contains(&self, id: HeldKeyId) -> bool {
         self.position(id).is_some()
     }
 
-    fn insert(&mut self, id: NativeKey) {
+    fn insert(&mut self, id: HeldKeyId) {
         if self.contains(id) {
             return;
         }
@@ -522,7 +530,7 @@ impl HeldKeys {
         }
     }
 
-    fn remove(&mut self, id: NativeKey) -> bool {
+    fn remove(&mut self, id: HeldKeyId) -> bool {
         if let Some(i) = self.position(id) {
             self.len -= 1;
             self.keys[i] = self.keys[self.len];
@@ -588,6 +596,25 @@ impl KeyGate {
         }
     }
 
+    /// Whether the editor currently accepts composed text input (standalone or focused text field).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn accepts_text(&self) -> bool {
+        !self.hosted || self.claims.field == FieldClaim::Text
+    }
+
+    /// Marks `physical_code` as editor-owned while a dead-key compose sequence is active
+    /// so neither the dead-key press nor its release leaks to the host DAW.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn admit_composing_code(&mut self, physical_code: u32) {
+        if !self.hosted {
+            return;
+        }
+        let id = HeldKeyId::Physical(physical_code);
+        let _ = self.passed.remove(id);
+        self.admitted.insert(id);
+    }
+
     /// Whether the editor currently claims any keyboard input (field focus, navigation, or shortcuts).
     #[cfg(any(target_os = "windows", test))]
     #[must_use]
@@ -627,15 +654,36 @@ impl KeyGate {
 
     /// `true`: the editor keeps the key. `false`: the host gets it.
     ///
-    /// - On auto-repeat (`pressed && is_repeat`), preserves the press-time owner
-    ///   even if focus or [`KeyClaims`] changed mid-hold.
-    /// - On a fresh press (`pressed && !is_repeat`), always re-evaluates
-    ///   [`KeyClaims`] and overwrites any stale entry left by a missed `KeyUp`
-    ///   (such as macOS `performKeyEquivalent:` or focus loss).
-    /// - On release (`!pressed`), routes to the press-time owner if tracked, or
-    ///   falls back to current [`KeyClaims`].
+    /// Matches held/passed keys by case-folded logical [`NativeKey`]. Backends
+    /// that receive a stable OS physical keycode (X11 keycode, Wayland evdev)
+    /// should call [`Self::admit_key_with_code`] so modifier releases mid-hold
+    /// (`Shift+1` -> `'!'` released as `'1'`) and non-Latin-1 key releases stay
+    /// matched to their press-time owner.
+    #[cfg(any(not(target_os = "linux"), test, kani))]
     pub(crate) fn admit_key(
         &mut self,
+        key: NativeKey,
+        text: &str,
+        mods: NativeMods,
+        pressed: bool,
+        is_repeat: bool,
+    ) -> bool {
+        self.admit_key_with_code(None, key, text, mods, pressed, is_repeat)
+    }
+
+    /// `true`: the editor keeps the key. `false`: the host gets it.
+    ///
+    /// Tracks held/passed ownership by `physical_code` when `Some`, falling back
+    /// to case-folded `key` when `None`.
+    /// - On auto-repeat (`pressed && is_repeat`), preserves the press-time owner
+    ///   even if focus, modifiers, or [`KeyClaims`] changed mid-hold.
+    /// - On a fresh press (`pressed && !is_repeat`), always re-evaluates
+    ///   [`KeyClaims`] and overwrites any stale entry left by a missed `KeyUp`.
+    /// - On release (`!pressed`), routes to the press-time owner if tracked, or
+    ///   falls back to current [`KeyClaims`].
+    pub(crate) fn admit_key_with_code(
+        &mut self,
+        physical_code: Option<u32>,
         key: NativeKey,
         text: &str,
         mods: NativeMods,
@@ -645,7 +693,10 @@ impl KeyGate {
         if !self.hosted {
             return true;
         }
-        let id = Self::key_id(key);
+        let id = match physical_code {
+            Some(code) => HeldKeyId::Physical(code),
+            None => HeldKeyId::Logical(Self::key_id(key)),
+        };
         if !pressed {
             if self.passed.remove(id) {
                 return false;
@@ -1013,7 +1064,11 @@ mod tests {
         // Oldest 3 keys (0, 1, 2) were evicted; newest live keys remain tracked.
         gate.set(&text, true);
         for evicted in 0..3u32 {
-            assert!(!gate.passed.contains(NativeKey::Unknown(evicted)));
+            assert!(
+                !gate
+                    .passed
+                    .contains(HeldKeyId::Logical(NativeKey::Unknown(evicted)))
+            );
         }
         for live in 3..(MAX_HELD_KEYS as u32 + 3) {
             assert!(
@@ -1025,6 +1080,57 @@ mod tests {
                 "live key {live} must release to host"
             );
         }
+        assert!(gate.passed.is_empty());
+    }
+
+    #[test]
+    fn physical_keycode_matches_shift_released_before_key_and_non_latin_release() {
+        let none = NativeMods::default();
+        let shift = mods(false, true);
+        let text = KeyClaims {
+            field: FieldClaim::Text,
+            ..KeyClaims::default()
+        };
+        let mut gate = KeyGate::new_hosted();
+
+        // Case 1: Shift+1 ('!') admitted in text field, then Shift released + field blurred,
+        // then physical key 10 released as '1'. Must stay editor-owned and drain cleanly.
+        gate.set(&text, true);
+        assert!(gate.admit_key_with_code(Some(10), NativeKey::Char('!'), "!", shift, true, false));
+        gate.set(&KeyClaims::default(), true);
+        assert!(
+            gate.admit_key_with_code(Some(10), NativeKey::Char('1'), "", none, false, false),
+            "release of shifted key after Shift-up must match physical keycode and not forward stray release to host"
+        );
+        assert!(gate.admitted.is_empty());
+        assert!(gate.passed.is_empty());
+
+        // Case 2: Shift+1 passed to host when idle, then text field gains focus mid-hold,
+        // then Shift released and key released as '1'. Release must still go to host.
+        gate.set(&KeyClaims::default(), true);
+        assert!(!gate.admit_key_with_code(Some(10), NativeKey::Char('!'), "!", shift, true, false));
+        gate.set(&text, true);
+        assert!(
+            !gate.admit_key_with_code(Some(10), NativeKey::Char('1'), "", none, true, true),
+            "auto-repeat after Shift-up must stay host-owned by physical keycode"
+        );
+        assert!(
+            !gate.admit_key_with_code(Some(10), NativeKey::Char('1'), "", none, false, false),
+            "release after Shift-up must stay host-owned and drain passed set"
+        );
+        assert!(gate.admitted.is_empty());
+        assert!(gate.passed.is_empty());
+
+        // Case 3: Cyrillic/Greek/Euro press resolved to Char('а'), release falls back to Unknown(0x06C1).
+        // Physical keycode 38 must match press and release without leaking.
+        gate.set(&text, true);
+        assert!(gate.admit_key_with_code(Some(38), NativeKey::Char('а'), "а", none, true, false));
+        gate.set(&KeyClaims::default(), true);
+        assert!(
+            gate.admit_key_with_code(Some(38), NativeKey::Unknown(0x06C1), "", none, false, false),
+            "Cyrillic KeyRelease with raw keysym must match admitted press by physical keycode"
+        );
+        assert!(gate.admitted.is_empty());
         assert!(gate.passed.is_empty());
     }
 }
@@ -1096,14 +1202,14 @@ mod kani_proofs {
         Host,
     }
 
-    fn count_slots(vec: &[NativeKey]) -> [usize; 3] {
+    fn count_slots(vec: &[HeldKeyId]) -> [usize; 3] {
         let mut counts = [0usize; 3];
         for &k in vec {
-            if k == NativeKey::Char('a') {
+            if k == HeldKeyId::Logical(NativeKey::Char('a')) {
                 counts[0] += 1;
-            } else if k == NativeKey::Char('7') {
+            } else if k == HeldKeyId::Logical(NativeKey::Char('7')) {
                 counts[1] += 1;
-            } else if k == NativeKey::Space {
+            } else if k == HeldKeyId::Logical(NativeKey::Space) {
                 counts[2] += 1;
             } else {
                 assert!(false);
