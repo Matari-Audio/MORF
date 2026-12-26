@@ -1247,64 +1247,27 @@ impl D3d11Device {
         self.frame_pipes.clear();
         self.frame_pipes
             .push(shared.quad_pipe(has_clip, BlendMode::SrcOver, false)?);
-        self.frame_blend_pipes.clear();
-        for &cmd in stream.commands() {
-            let GpuCommand::BindShader(slot, blend) = cmd else {
-                continue;
-            };
-            if self
-                .frame_blend_pipes
-                .iter()
-                .any(|e| e.0 == slot && e.1 == blend)
-            {
-                continue;
-            }
-            let (p1, p2) = match slot {
-                None => (
-                    shared.quad_pipe(has_clip, blend, false)?,
-                    if blend == BlendMode::Multiply {
-                        Some(shared.quad_pipe(has_clip, blend, true)?)
-                    } else {
-                        None
-                    },
-                ),
-                Some(s) => {
-                    let sh = shaders
-                        .get(s as usize)
-                        .ok_or(FfiError::Backend("shader slot outside frame shaders"))?;
-                    let resolve_custom = |uncovered: bool| -> Result<_, FfiError> {
-                        if sh.hlsl.is_empty() {
-                            return shared.quad_pipe(has_clip, blend, uncovered);
+        morf_hal_core::prepare_blends(
+            stream,
+            shaders,
+            &mut self.frame_blend_pipes,
+            |shader, blend, uncovered| match shader {
+                None => shared.quad_pipe(has_clip, blend, uncovered),
+                Some(sh) if sh.hlsl.is_empty() => shared.quad_pipe(has_clip, blend, uncovered),
+                Some(sh) => {
+                    match shared.custom_pipe(sh.id, sh.hlsl, blend, uncovered, CacheFlush::Defer) {
+                        Ok(pipe) => Ok(pipe),
+                        Err(err)
+                            if is_non_retiring_custom_shader_error(&err)
+                                && !shared.is_device_lost() =>
+                        {
+                            shared.quad_pipe(has_clip, blend, uncovered)
                         }
-                        match shared.custom_pipe(
-                            sh.id,
-                            sh.hlsl,
-                            blend,
-                            uncovered,
-                            CacheFlush::Defer,
-                        ) {
-                            Ok(pipe) => Ok(pipe),
-                            Err(err)
-                                if is_non_retiring_custom_shader_error(&err)
-                                    && !shared.is_device_lost() =>
-                            {
-                                shared.quad_pipe(has_clip, blend, uncovered)
-                            }
-                            Err(err) => Err(err),
-                        }
-                    };
-                    (
-                        resolve_custom(false)?,
-                        if blend == BlendMode::Multiply {
-                            Some(resolve_custom(true)?)
-                        } else {
-                            None
-                        },
-                    )
+                        Err(err) => Err(err),
+                    }
                 }
-            };
-            self.frame_blend_pipes.push((slot, blend, p1, p2));
-        }
+            },
+        )?;
         self.frame_effect_pipes.clear();
         for sh in fx.effect_shaders {
             let pipe = if sh.hlsl.is_empty() {
@@ -2332,80 +2295,12 @@ impl D3d11Device {
 }
 
 impl morf_hal_core::GpuDevice for D3d11Device {
-    fn tier_label(&self) -> &'static str {
-        Self::tier_label(self)
-    }
-
-    fn adapter_name(&self) -> &str {
-        Self::adapter_name(self)
-    }
-
-    fn adapter_driver_version(&self) -> &str {
-        Self::adapter_driver_version(self)
-    }
-
-    fn adapter_memory_mb(&self) -> (u64, u64) {
-        Self::adapter_memory_mb(self)
-    }
-
-    fn local_budget_remaining(&self) -> Option<u64> {
-        Self::local_budget_remaining(self)
-    }
-
-    fn adapter_pci_ids(&self) -> (u32, u32) {
-        Self::adapter_pci_ids(self)
-    }
-
-    fn swapchain_mode_name(&self) -> &'static str {
-        Self::swapchain_mode_name(self)
-    }
-
-    fn last_gpu_ns(&self) -> Option<u64> {
-        Self::last_gpu_ns(self)
-    }
-
-    fn direct(&self) -> bool {
-        Self::direct(self)
-    }
-
-    fn is_device_lost(&self) -> bool {
-        Self::is_device_lost(self)
-    }
+    morf_hal_core::forward_device_methods!();
 
     fn limits(&self) -> morf_hal_core::GpuLimits {
         morf_hal_core::GpuLimits {
             max_texture_dim_2d: D3D11_MAX_TEXTURE_DIM_2D,
         }
-    }
-
-    fn invalidate_swapchain(&mut self) {
-        Self::invalidate_swapchain(self);
-    }
-
-    fn shrink_caches_for_oom(&mut self) {
-        Self::shrink_caches_for_oom(self);
-    }
-
-    fn set_present_config(&mut self, config: Option<PresentConfig>) {
-        Self::set_present_config(self, config);
-    }
-
-    fn attach_surface_with_alpha(
-        &mut self,
-        surface: NativeSurface,
-        width: u32,
-        height: u32,
-        transparent: bool,
-    ) -> Result<(), FfiError> {
-        Self::attach_surface_with_alpha(self, surface, width, height, transparent)
-    }
-
-    fn set_surface_transparent(&mut self, transparent: bool) {
-        Self::set_surface_transparent(self, transparent);
-    }
-
-    fn detach_surface(&mut self) {
-        Self::detach_surface(self);
     }
 
     fn warm_shaders(&mut self, shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {
@@ -2415,30 +2310,6 @@ impl morf_hal_core::GpuDevice for D3d11Device {
             .map(|s| (s.id, s.hlsl))
             .collect();
         Self::warm_shaders(self, &pairs)
-    }
-
-    fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
-        Self::register_atlas(self, desc)
-    }
-
-    fn keeps_target(&self, viewport: [u32; 2]) -> bool {
-        Self::keeps_target(self, viewport)
-    }
-
-    fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
-        Self::switches_target(self, hdr_peak, effects, damage)
-    }
-
-    fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
-        Self::set_glyph_bake(self, bake);
-    }
-
-    fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool) {
-        Self::set_frame_spec(self, has_clip, has_stroke_grad);
-    }
-
-    fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
-        Self::set_damage_tiles(self, tiles);
     }
 
     fn has_pending_compute(&self) -> bool {
@@ -2473,75 +2344,20 @@ impl morf_hal_core::GpuDevice for D3d11Device {
         )
     }
 
-    fn finish(&mut self) -> Result<(), FfiError> {
-        Self::finish(self)
-    }
-
     fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
         Self::read_target_linear(self, viewport)
-    }
-
-    fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
-        Self::read_present_rgba8(self)
-    }
-
-    fn compute_capability(&self) -> ComputeCapability {
-        Self::compute_capability(self)
     }
 
     fn register_compute_pipeline(&mut self, desc: ComputePipelineDesc) -> Result<(), FfiError> {
         Self::register_compute_pipeline(self, desc)
     }
 
-    fn destroy_compute_pipeline(&mut self, id: ComputePipelineId) -> Result<(), FfiError> {
-        Self::destroy_compute_pipeline(self, id)
-    }
-
-    fn create_compute_buffer(&mut self, desc: ComputeBufferDesc) -> Result<(), FfiError> {
-        Self::create_compute_buffer(self, desc)
-    }
-
-    fn destroy_compute_buffer(&mut self, id: ComputeBufferId) -> Result<(), FfiError> {
-        Self::destroy_compute_buffer(self, id)
-    }
-
     fn queue_compute_op(&mut self, op: ComputeOp) -> Result<(), FfiError> {
         Self::queue_compute_op(self, op)
     }
 
-    fn clear_queued_compute(&mut self) {
-        Self::clear_queued_compute(self);
-    }
-
     fn execute_compute_ops(&mut self, ops: Vec<ComputeOp>) -> Result<Option<u64>, FfiError> {
         Self::execute_compute_ops(self, ops)
-    }
-
-    fn compute_buffer_bytes(&self) -> (usize, usize) {
-        Self::compute_buffer_bytes(self)
-    }
-
-    fn read_compute_buffer(
-        &mut self,
-        id: ComputeBufferId,
-        offset: u64,
-        size: usize,
-    ) -> Result<Vec<u8>, FfiError> {
-        Self::read_compute_buffer(self, id, offset, size)
-    }
-
-    fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
-        Self::read_atlas_rgba8(self, id)
-    }
-
-    #[cfg(feature = "scene3d")]
-    fn as_scene3d(&self) -> &dyn morf_hal_core::scene3d::Scene3dExecutor {
-        self
-    }
-
-    #[cfg(feature = "scene3d")]
-    fn as_scene3d_mut(&mut self) -> &mut dyn morf_hal_core::scene3d::Scene3dExecutor {
-        self
     }
 }
 

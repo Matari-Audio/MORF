@@ -16,12 +16,11 @@ use morf_hal_core::device::FrameExecDesc;
 use morf_hal_core::device::{GpuDevice, atlas_uploads_bytes};
 use morf_hal_core::ffi::validate_upload;
 pub use morf_hal_core::ffi::{
-    CommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor, GpuCommand,
-    GpuFrame, GpuShader, GpuSubmitError, LayerOrigin, MAX_AGE_RECTS, NativeSurface, PassPx,
-    PipelineId, PresentAges, PresentConfig, PresentDamage, RenderPassDesc, RootPx, ScissorRect,
-    StrokeStreamSummary, SurfaceId, ValidatedStrokeWindow, dispatch_stream,
-    grow_stroke_scratch_extent, scan_stroke_requirements, stroke_window_for_rect,
-    validate_stroke_window,
+    DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor, GpuFrame, GpuShader,
+    GpuSubmitError, LayerOrigin, MAX_AGE_RECTS, NativeSurface, PassPx, PipelineId, PresentAges,
+    PresentConfig, PresentDamage, RenderPassDesc, RootPx, ScissorRect, StrokeStreamSummary,
+    SurfaceId, ValidatedStrokeWindow, dispatch_stream, grow_stroke_scratch_extent,
+    scan_stroke_requirements, stroke_window_for_rect, validate_stroke_window,
 };
 #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
 use morf_hal_core::ffi::{
@@ -1621,7 +1620,7 @@ impl GpuPresenter {
         };
         // One host write straight into the mapped staging ring; the native backend copies only the active
         // slices into `DEVICE_LOCAL` VRAM. Ring slot `epoch % 3` is free: at most two frames are in flight.
-        let ring_len = self.ring.as_slice().len();
+        let ring_len = self.ring.total_bytes();
         let atlas_bytes = atlas_uploads_bytes(frame.atlas_uploads);
         self.record_copies.clear();
         let record_copies = &mut self.record_copies;
@@ -1841,7 +1840,7 @@ impl GpuPresenter {
                 )
                 .into());
             }
-            let staging = self.ring.as_slice();
+            let staging = self.ring.as_mut_slice();
             self.verifier.reset(staging.len());
             result = Some(dispatch_stream(
                 &mut self.verifier,

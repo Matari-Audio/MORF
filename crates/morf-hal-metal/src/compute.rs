@@ -13,9 +13,11 @@ use std::collections::BTreeMap;
 
 use morf_hal_core::atlas::AtlasTextureDesc;
 use morf_hal_core::compute::{
-    ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc, ComputeBufferId,
-    ComputeCapability, ComputeDispatch, ComputeOp, ComputePipelineDesc, ComputePipelineId,
-    MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES,
+    COMPUTE_SSBO_OFFSET_ALIGN, ComputeBinding, ComputeBindingDesc, ComputeBindingKind,
+    ComputeBufferDesc, ComputeBufferId, ComputeCapability, ComputeDispatch, ComputeOp,
+    ComputePipelineDesc, ComputePipelineId, MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS,
+    MAX_COMPUTE_PUSH_BYTES, checked_binding_range, checked_upload_range, validate_declared_binding,
+    validate_dispatch_shape,
 };
 use morf_hal_core::ffi::FfiError;
 use objc2::rc::{Retained, autoreleasepool};
@@ -35,8 +37,7 @@ use crate::device::{
 use crate::{FRAMES_IN_FLIGHT, compute_workgroup_limits};
 use morf_hal_core::resilience::GpuErrorClass;
 
-const SSBO_OFFSET_ALIGN: u64 = 256;
-const MAX_SLOT_DISPATCHES: usize = 128;
+const MAX_SLOT_DISPATCHES: usize = MAX_COMPUTE_BATCH_DISPATCHES;
 const DEFAULT_STAGING_SLOT_BYTES: usize = 4 * 1024 * 1024;
 const DUMMY_BUF_BYTES: usize = 16;
 /// Metal buffer index reserved for compute push constants (`setBytes:length:atIndex:`).
@@ -359,26 +360,7 @@ impl MetalComputeState {
                             .buffers
                             .get(&up.buffer)
                             .ok_or(FfiError::Backend("unknown compute buffer"))?;
-                        if !up.dst_offset.is_multiple_of(4) {
-                            return Err(FfiError::Backend(
-                                "compute buffer upload offset must be 4-byte aligned",
-                            ));
-                        }
-                        let end = usize::try_from(up.dst_offset)
-                            .ok()
-                            .and_then(|o| o.checked_add(up.data.len()))
-                            .ok_or(FfiError::UploadOutOfBounds {
-                                offset: up.dst_offset as usize,
-                                len: up.data.len(),
-                                capacity: buf.capacity,
-                            })?;
-                        if end > buf.capacity {
-                            return Err(FfiError::UploadOutOfBounds {
-                                offset: up.dst_offset as usize,
-                                len: up.data.len(),
-                                capacity: buf.capacity,
-                            });
-                        }
+                        checked_upload_range(up, buf.capacity)?;
                         if !up.data.is_empty() {
                             let aligned = align_up(total_staging_bytes, 8)
                                 .ok_or(FfiError::Backend("compute staging offset overflow"))?;
@@ -497,18 +479,7 @@ impl MetalComputeState {
             .pipelines
             .get(&d.pipeline)
             .ok_or(FfiError::Backend("unknown compute pipeline"))?;
-        if d.workgroups.contains(&0)
-            || d.workgroups[0] > max_wg[0]
-            || d.workgroups[1] > max_wg[1]
-            || d.workgroups[2] > max_wg[2]
-        {
-            return Err(FfiError::Backend("invalid compute workgroup count"));
-        }
-        if d.push_constants.len() > rp.push_constant_size as usize
-            || !d.push_constants.len().is_multiple_of(4)
-        {
-            return Err(FfiError::Backend("invalid compute push-constant payload"));
-        }
+        validate_dispatch_shape(d, max_wg, rp.push_constant_size as usize)?;
         for b in &d.bindings {
             match *b {
                 ComputeBinding::StorageBuffer {
@@ -518,52 +489,23 @@ impl MetalComputeState {
                     size,
                     ..
                 } => {
-                    if !rp.bindings.iter().any(|rb| {
-                        rb.binding == binding && rb.kind == ComputeBindingKind::StorageBuffer
-                    }) {
-                        return Err(FfiError::Backend(
-                            "storage buffer binding not declared in pipeline",
-                        ));
-                    }
+                    validate_declared_binding(
+                        &rp.bindings,
+                        binding,
+                        ComputeBindingKind::StorageBuffer,
+                    )?;
                     let mb = self
                         .buffers
                         .get(&buffer)
                         .ok_or(FfiError::Backend("unknown compute buffer"))?;
-                    if !offset.is_multiple_of(SSBO_OFFSET_ALIGN) {
-                        return Err(FfiError::Backend(
-                            "storage buffer binding offset must be 256-byte aligned",
-                        ));
-                    }
-                    let off_u = usize::try_from(offset)
-                        .map_err(|_| FfiError::Backend("buffer offset overflow"))?;
-                    let eff_sz = if size == 0 {
-                        mb.capacity
-                            .checked_sub(off_u)
-                            .ok_or(FfiError::UploadOutOfBounds {
-                                offset: off_u,
-                                len: 0,
-                                capacity: mb.capacity,
-                            })?
-                    } else {
-                        usize::try_from(size)
-                            .map_err(|_| FfiError::Backend("buffer size overflow"))?
-                    };
-                    if eff_sz == 0 || off_u.checked_add(eff_sz).is_none_or(|e| e > mb.capacity) {
-                        return Err(FfiError::UploadOutOfBounds {
-                            offset: off_u,
-                            len: eff_sz,
-                            capacity: mb.capacity,
-                        });
-                    }
+                    checked_binding_range(offset, size, mb.capacity, COMPUTE_SSBO_OFFSET_ALIGN)?;
                 }
                 ComputeBinding::StorageImage { binding, atlas } => {
-                    if !rp.bindings.iter().any(|rb| {
-                        rb.binding == binding && rb.kind == ComputeBindingKind::StorageImage
-                    }) {
-                        return Err(FfiError::Backend(
-                            "storage image binding not declared in pipeline",
-                        ));
-                    }
+                    validate_declared_binding(
+                        &rp.bindings,
+                        binding,
+                        ComputeBindingKind::StorageImage,
+                    )?;
                     let desc = atlases
                         .iter()
                         .find(|(_, d)| d.id == atlas)

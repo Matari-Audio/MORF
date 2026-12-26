@@ -41,44 +41,6 @@ pub struct DrawCall {
     pub first_instance: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GpuCommand<'a> {
-    BeginRenderPass(RenderPassDesc),
-    BindPipeline(PipelineId),
-    SetScissor(ScissorRect),
-    UploadSlice { offset: usize, bytes: &'a [u8] },
-    UploadAtlasRect(AtlasUploadDesc<'a>),
-    DrawInstanced(DrawCall),
-    BackdropBlur(BackdropBarrier),
-    DrawStroke(StrokeDraw),
-    BindShader(Option<u32>, crate::BlendMode),
-    PushLayer(u32),
-    PopLayer(u32),
-    EndRenderPass,
-    Present(SurfaceId),
-}
-
-#[derive(Debug, Default)]
-pub struct CommandStream<'a> {
-    commands: Vec<GpuCommand<'a>>,
-}
-
-impl<'a> CommandStream<'a> {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            commands: Vec::new(),
-        }
-    }
-    pub fn push(&mut self, cmd: GpuCommand<'a>) {
-        self.commands.push(cmd);
-    }
-    #[must_use]
-    pub fn as_slice(&self) -> &[GpuCommand<'a>] {
-        &self.commands
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FfiError {
     NestedRenderPass,
@@ -243,29 +205,6 @@ pub trait FfiExecutor {
     fn present(&mut self, surface: SurfaceId) -> Result<(), FfiError>;
     fn finish(&mut self) -> Result<(), FfiError> {
         Ok(())
-    }
-
-    fn execute_stream(&mut self, stream: &CommandStream<'_>) -> Result<(), FfiError> {
-        for &cmd in stream.as_slice() {
-            match cmd {
-                GpuCommand::BeginRenderPass(d) => self.begin_render_pass(d)?,
-                GpuCommand::BindPipeline(id) => self.bind_pipeline(id)?,
-                GpuCommand::SetScissor(r) => self.set_scissor(r)?,
-                GpuCommand::UploadSlice { offset, bytes } => {
-                    self.upload_slice(offset, bytes)?;
-                }
-                GpuCommand::UploadAtlasRect(u) => self.upload_atlas_rect(u)?,
-                GpuCommand::DrawInstanced(d) => self.draw_instanced(d)?,
-                GpuCommand::BackdropBlur(b) => self.backdrop_blur(b)?,
-                GpuCommand::DrawStroke(s) => self.draw_stroke(s)?,
-                GpuCommand::BindShader(s, b) => self.bind_shader(s, b)?,
-                GpuCommand::PushLayer(l) => self.push_layer(l)?,
-                GpuCommand::PopLayer(l) => self.pop_layer(l)?,
-                GpuCommand::EndRenderPass => self.end_render_pass()?,
-                GpuCommand::Present(s) => self.present(s)?,
-            }
-        }
-        self.finish()
     }
 }
 
@@ -533,7 +472,7 @@ pub struct ValidatedStrokeWindow {
     pub height: u32,
 }
 
-/// Summary of stroke commands in a [`CommandStream`] used by all GPU backends to pre-size
+/// Summary of stroke commands in a [`crate::CommandStream`] used by all GPU backends to pre-size
 /// pipelines and the union-stroke coverage scratch texture before recording a render pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StrokeStreamSummary {

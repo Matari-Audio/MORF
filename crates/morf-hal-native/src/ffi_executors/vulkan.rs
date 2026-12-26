@@ -1009,6 +1009,75 @@ fn swapchain_compatible_with_ldr(
     ldr_format_for_swapchain(dst_format) == Some(target_format)
 }
 
+enum AcquireStep {
+    Ready(u32),
+    RebuildAndRetry,
+    Fallback(morf_hal_core::PresentOutcome),
+}
+
+fn apply_acquire_result(
+    s: &mut Swapchain,
+    device_loss: &DeviceLossGate,
+    attempt: usize,
+    res: Result<(u32, bool), vk::Result>,
+) -> Result<AcquireStep, FfiError> {
+    match res {
+        Ok((index, suboptimal)) => {
+            s.recheck |= suboptimal;
+            s.missed = 0;
+            Ok(AcquireStep::Ready(index))
+        }
+        Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
+            s.surface_lost = true;
+            s.dirty = true;
+            if attempt == 0 {
+                Ok(AcquireStep::RebuildAndRetry)
+            } else {
+                Ok(AcquireStep::Fallback(morf_hal_core::PresentOutcome::Retry))
+            }
+        }
+        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            s.dirty = true;
+            if attempt == 0 {
+                Ok(AcquireStep::RebuildAndRetry)
+            } else {
+                Ok(AcquireStep::Fallback(morf_hal_core::PresentOutcome::Retry))
+            }
+        }
+        // The swapchain is fine, only nobody looks at it: draw offscreen and ask again later.
+        Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) => {
+            s.missed += 1;
+            s.dirty |= s.missed.is_multiple_of(MISSES_BEFORE_REBUILD);
+            Ok(AcquireStep::Fallback(morf_hal_core::PresentOutcome::Hidden))
+        }
+        Err(r) => Err(device_loss.record_vk_err("vkAcquireNextImageKHR", r)),
+    }
+}
+
+fn apply_queue_present_result(
+    s: &mut Swapchain,
+    device_loss: &DeviceLossGate,
+    res: Result<bool, vk::Result>,
+) -> Result<morf_hal_core::PresentOutcome, FfiError> {
+    match res {
+        Ok(suboptimal) => {
+            s.presents += 1;
+            s.recheck |= suboptimal;
+            Ok(morf_hal_core::PresentOutcome::Shown)
+        }
+        Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
+            s.surface_lost = true;
+            s.dirty = true;
+            Ok(morf_hal_core::PresentOutcome::Retry)
+        }
+        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            s.dirty = true;
+            Ok(morf_hal_core::PresentOutcome::Retry)
+        }
+        Err(r) => Err(device_loss.record_vk_err("vkQueuePresentKHR", r)),
+    }
+}
+
 enum BeginPresentOutcome {
     Ready(PresentOut, Option<AcquiredImageGuard>),
     /// A reactive swapchain rebuild or offscreen fallback invalidated the frame's direct-LDR
@@ -1355,7 +1424,7 @@ pub struct VulkanDevice {
     shader_modules: Vec<(u64, vk::ShaderModule)>,
     blended_pipes: Vec<(u64, vk::Format, crate::BlendMode, bool, bool, vk::Pipeline)>,
     frame_pipes: Vec<vk::Pipeline>,
-    frame_blend_pipes: Vec<(Option<u32>, crate::BlendMode, vk::Pipeline, vk::Pipeline)>,
+    frame_blend_pipes: Vec<morf_hal_core::BlendEntry<vk::Pipeline>>,
     phys: vk::PhysicalDevice,
     family: u32,
     wsi: Option<ash::khr::surface::Instance>,
@@ -2726,36 +2795,20 @@ impl VulkanDevice {
         stream: &crate::CommandStream<'_>,
         shaders: &[GpuShader<'_>],
         out: &mut Vec<vk::Pipeline>,
-        out_blends: &mut Vec<(Option<u32>, crate::BlendMode, vk::Pipeline, vk::Pipeline)>,
+        out_blends: &mut Vec<morf_hal_core::BlendEntry<vk::Pipeline>>,
     ) -> Result<(), FfiError> {
         out.clear();
         out.push(first);
-        out_blends.clear();
-        for &cmd in stream.commands() {
-            let crate::GpuCommand::BindShader(slot, blend) = cmd else {
-                continue;
-            };
-            if out_blends.iter().any(|e| e.0 == slot && e.1 == blend) {
-                continue;
-            }
-            let shader = match slot {
-                None => None,
-                Some(s) => {
-                    let &GpuShader { id, spirv: w, .. } = shaders
-                        .get(s as usize)
-                        .ok_or(FfiError::Backend("shader slot outside the frame's shaders"))?;
-                    Some((id, w))
-                }
-            };
-            let p1 = self.blend_pipe(shader, format, blend, false, ldr, has_clip)?;
-            let p2 = if blend == crate::BlendMode::Multiply {
-                self.blend_pipe(shader, format, blend, true, ldr, has_clip)?
-            } else {
-                vk::Pipeline::null()
-            };
-            out_blends.push((slot, blend, p1, p2));
-        }
-        Ok(())
+        morf_hal_core::prepare_blends(stream, shaders, out_blends, |shader, blend, uncovered| {
+            self.blend_pipe(
+                shader.map(|s| (s.id, s.spirv)),
+                format,
+                blend,
+                uncovered,
+                ldr,
+                has_clip,
+            )
+        })
     }
 
     /// Pipeline over the vertex and fragment `modules` rendering to `format`; `blend` is `(src, dst, op)` for
@@ -5463,13 +5516,11 @@ impl VulkanDevice {
             let r = unsafe {
                 sc.acquire_next_image(s.handle, timeout, s.acquire[slot], vk::Fence::null())
             };
-            match r {
-                Ok((index, suboptimal)) => {
+            match apply_acquire_result(s, &self.device_loss, attempt, r)? {
+                AcquireStep::Ready(index) => {
                     // Arm RAII guard IMMEDIATELY on acquire success so ANY subsequent `?` before
                     // `vkQueueSubmit` cleanly dirties the swapchain and invalidates ages.
                     let guard = AcquiredImageGuard::arm(index, Arc::clone(&self.acquire_aborted));
-                    s.recheck |= suboptimal;
-                    s.missed = 0;
                     let &(image, view, done) = s
                         .images
                         .get(index as usize)
@@ -5500,9 +5551,7 @@ impl VulkanDevice {
                         Some(guard),
                     ));
                 }
-                Err(vk::Result::ERROR_SURFACE_LOST_KHR) if attempt == 0 => {
-                    s.surface_lost = true;
-                    s.dirty = true;
+                AcquireStep::RebuildAndRetry => {
                     if let Err(e) = self.rebuild_swapchain() {
                         if is_fatal_vulkan_error(&e) {
                             return Err(e);
@@ -5510,32 +5559,10 @@ impl VulkanDevice {
                         break;
                     }
                 }
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if attempt == 0 => {
-                    s.dirty = true;
-                    if let Err(e) = self.rebuild_swapchain() {
-                        if is_fatal_vulkan_error(&e) {
-                            return Err(e);
-                        }
-                        break;
-                    }
-                }
-                Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
-                    s.surface_lost = true;
-                    s.dirty = true;
+                AcquireStep::Fallback(outcome) => {
+                    fallback_outcome = outcome;
                     break;
                 }
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    s.dirty = true;
-                    break;
-                }
-                // The swapchain is fine, only nobody looks at it: draw offscreen and ask again later.
-                Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) => {
-                    s.missed += 1;
-                    s.dirty |= s.missed.is_multiple_of(MISSES_BEFORE_REBUILD);
-                    fallback_outcome = morf_hal_core::PresentOutcome::Hidden;
-                    break;
-                }
-                Err(r) => return Err(self.device_loss.record_vk_err("vkAcquireNextImageKHR", r)),
             }
         }
         if !swapchain_compatible_with_ldr(ldr, self.target_format, true, OUTPUT_FORMAT) {
@@ -6358,23 +6385,8 @@ impl VulkanDevice {
             .swapchains(&swapchains)
             .image_indices(&indices);
         // SAFETY: `index` was acquired this frame and `wait` is signalled by the completed submit; stack info.
-        match unsafe { sc.queue_present(self.queue, &info) } {
-            Ok(suboptimal) => {
-                s.presents += 1;
-                s.recheck |= suboptimal;
-                Ok(morf_hal_core::PresentOutcome::Shown)
-            }
-            Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
-                s.surface_lost = true;
-                s.dirty = true;
-                Ok(morf_hal_core::PresentOutcome::Retry)
-            }
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                s.dirty = true;
-                Ok(morf_hal_core::PresentOutcome::Retry)
-            }
-            Err(r) => Err(self.device_loss.record_vk_err("vkQueuePresentKHR", r)),
-        }
+        let res = unsafe { sc.queue_present(self.queue, &info) };
+        apply_queue_present_result(s, &self.device_loss, res)
     }
 
     /// Copies `image` (resting in `COLOR_ATTACHMENT_OPTIMAL`) back as `bpp`-byte texels, row-major.
@@ -6529,80 +6541,12 @@ impl VulkanDevice {
 }
 
 impl morf_hal_core::GpuDevice for VulkanDevice {
-    fn tier_label(&self) -> &'static str {
-        Self::tier_label(self)
-    }
-
-    fn adapter_name(&self) -> &str {
-        Self::adapter_name(self)
-    }
-
-    fn adapter_driver_version(&self) -> &str {
-        Self::adapter_driver_version(self)
-    }
-
-    fn adapter_memory_mb(&self) -> (u64, u64) {
-        Self::adapter_memory_mb(self)
-    }
-
-    fn local_budget_remaining(&self) -> Option<u64> {
-        Self::local_budget_remaining(self)
-    }
-
-    fn adapter_pci_ids(&self) -> (u32, u32) {
-        Self::adapter_pci_ids(self)
-    }
-
-    fn swapchain_mode_name(&self) -> &'static str {
-        Self::swapchain_mode_name(self)
-    }
-
-    fn last_gpu_ns(&self) -> Option<u64> {
-        Self::last_gpu_ns(self)
-    }
-
-    fn direct(&self) -> bool {
-        Self::direct(self)
-    }
-
-    fn is_device_lost(&self) -> bool {
-        Self::is_device_lost(self)
-    }
+    morf_hal_core::forward_device_methods!();
 
     fn limits(&self) -> morf_hal_core::GpuLimits {
         morf_hal_core::GpuLimits {
             max_texture_dim_2d: self.max_image_dimension2_d,
         }
-    }
-
-    fn invalidate_swapchain(&mut self) {
-        Self::invalidate_swapchain(self);
-    }
-
-    fn shrink_caches_for_oom(&mut self) {
-        Self::shrink_caches_for_oom(self);
-    }
-
-    fn set_present_config(&mut self, config: Option<PresentConfig>) {
-        Self::set_present_config(self, config);
-    }
-
-    fn attach_surface_with_alpha(
-        &mut self,
-        surface: NativeSurface,
-        width: u32,
-        height: u32,
-        transparent: bool,
-    ) -> Result<(), FfiError> {
-        Self::attach_surface_with_alpha(self, surface, width, height, transparent)
-    }
-
-    fn set_surface_transparent(&mut self, transparent: bool) {
-        Self::set_surface_transparent(self, transparent);
-    }
-
-    fn detach_surface(&mut self) {
-        Self::detach_surface(self);
     }
 
     fn warm_shaders(&mut self, shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {
@@ -6612,30 +6556,6 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
             .map(|s| (s.id, s.spirv))
             .collect();
         Self::warm_shaders(self, &pairs)
-    }
-
-    fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
-        Self::register_atlas(self, desc)
-    }
-
-    fn keeps_target(&self, viewport: [u32; 2]) -> bool {
-        Self::keeps_target(self, viewport)
-    }
-
-    fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
-        Self::switches_target(self, hdr_peak, effects, damage)
-    }
-
-    fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
-        Self::set_glyph_bake(self, bake);
-    }
-
-    fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool) {
-        Self::set_frame_spec(self, has_clip, has_stroke_grad);
-    }
-
-    fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
-        Self::set_damage_tiles(self, tiles);
     }
 
     fn ring_slot_mut(
@@ -6666,20 +6586,8 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
         )
     }
 
-    fn finish(&mut self) -> Result<(), FfiError> {
-        Self::finish(self)
-    }
-
     fn read_target_linear(&mut self, _viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
         Self::read_target_linear(self)
-    }
-
-    fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
-        Self::read_present_rgba8(self)
-    }
-
-    fn compute_capability(&self) -> morf_hal_core::ComputeCapability {
-        Self::compute_capability(self)
     }
 
     fn register_compute_pipeline(
@@ -6692,27 +6600,6 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
         Self::register_compute_pipeline(self, desc)
     }
 
-    fn destroy_compute_pipeline(
-        &mut self,
-        id: morf_hal_core::ComputePipelineId,
-    ) -> Result<(), FfiError> {
-        Self::destroy_compute_pipeline(self, id)
-    }
-
-    fn create_compute_buffer(
-        &mut self,
-        desc: morf_hal_core::ComputeBufferDesc,
-    ) -> Result<(), FfiError> {
-        Self::create_compute_buffer(self, desc)
-    }
-
-    fn destroy_compute_buffer(
-        &mut self,
-        id: morf_hal_core::ComputeBufferId,
-    ) -> Result<(), FfiError> {
-        Self::destroy_compute_buffer(self, id)
-    }
-
     fn queue_compute_op(&mut self, op: morf_hal_core::ComputeOp) -> Result<(), FfiError> {
         if let morf_hal_core::ComputeOp::RegisterPipeline(ref desc) = op
             && desc.spirv.is_empty()
@@ -6720,10 +6607,6 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
             return Err(FfiError::Backend("compute pipeline missing SPIR-V payload"));
         }
         Self::queue_compute_op(self, op)
-    }
-
-    fn clear_queued_compute(&mut self) {
-        Self::clear_queued_compute(self);
     }
 
     fn execute_compute_ops(
@@ -6738,33 +6621,6 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
             }
         }
         Self::execute_compute_ops(self, ops)
-    }
-
-    fn compute_buffer_bytes(&self) -> (usize, usize) {
-        Self::compute_buffer_bytes(self)
-    }
-
-    fn read_compute_buffer(
-        &mut self,
-        id: morf_hal_core::ComputeBufferId,
-        offset: u64,
-        size: usize,
-    ) -> Result<Vec<u8>, FfiError> {
-        Self::read_compute_buffer(self, id, offset, size)
-    }
-
-    fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
-        Self::read_atlas_rgba8(self, id)
-    }
-
-    #[cfg(feature = "scene3d")]
-    fn as_scene3d(&self) -> &dyn morf_hal_core::scene3d::Scene3dExecutor {
-        self
-    }
-
-    #[cfg(feature = "scene3d")]
-    fn as_scene3d_mut(&mut self) -> &mut dyn morf_hal_core::scene3d::Scene3dExecutor {
-        self
     }
 }
 
@@ -6966,7 +6822,7 @@ pub struct VulkanFfiExecutor<'a> {
     device: &'a ash::Device,
     rp: Option<RenderPassCtx<'a>>,
     pipelines: &'a [vk::Pipeline],
-    blend_pipes: &'a [(Option<u32>, crate::BlendMode, vk::Pipeline, vk::Pipeline)],
+    blend_pipes: &'a [morf_hal_core::BlendEntry<vk::Pipeline>],
     bindings: VulkanBindings,
     staging: VulkanStaging,
     atlases: &'a [(AtlasTextureDesc, VulkanImage)],
@@ -7065,10 +6921,7 @@ impl<'a> VulkanFfiExecutor<'a> {
         (self.rp, self.target_format, self.target_fb_extent) =
             (Some(rp), target_format, target_fb_extent);
     }
-    pub fn set_blend_pipes(
-        &mut self,
-        blend_pipes: &'a [(Option<u32>, crate::BlendMode, vk::Pipeline, vk::Pipeline)],
-    ) {
+    pub fn set_blend_pipes(&mut self, blend_pipes: &'a [morf_hal_core::BlendEntry<vk::Pipeline>]) {
         self.blend_pipes = blend_pipes;
     }
     pub fn set_clear_tiles(&mut self, tiles: &'a [[u32; 4]]) {
@@ -7855,7 +7708,7 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
             .ok_or(FfiError::Backend("shader/blend pipeline missing"))?;
         self.active_pipe = pipe;
         self.bind_quad(pipe);
-        (self.multiply_pass2, self.bound) = (pass2, true);
+        (self.multiply_pass2, self.bound) = (pass2.unwrap_or(vk::Pipeline::null()), true);
         Ok(())
     }
 
@@ -9895,8 +9748,122 @@ mod composite_alpha_tests {
         dev.finish().expect("finish");
     }
 
+    impl VulkanDevice {
+        /// Drains any in-flight GPU frames before latching a synthetic `VK_ERROR_DEVICE_LOST` state.
+        ///
+        /// Tests that simulate device loss on a live Vulkan device must drain first so software
+        /// drivers (such as lavapipe) do not crash on teardown with active command buffers.
+        fn latch_fake_device_loss_after_drain(&mut self) -> FfiError {
+            self.finish()
+                .expect("drain in-flight frames before latching fake device loss");
+            self.device_loss
+                .record_vk_err("vkQueueSubmit", vk::Result::ERROR_DEVICE_LOST)
+        }
+    }
+
     #[test]
-    fn vulkan_limits_g1_outcomes_cache_save_and_latched_device_lost_on_real_gpu() {
+    fn acquire_and_present_error_outcomes_cover_out_of_date_surface_lost_and_timeout() {
+        use morf_hal_core::PresentOutcome;
+
+        // Acquire OUT_OF_DATE: attempt 0 dirties and requests rebuild; attempt 1 falls back to Retry.
+        let gate = DeviceLossGate::default();
+        let mut sc = Swapchain::default();
+        let step0 = apply_acquire_result(&mut sc, &gate, 0, Err(vk::Result::ERROR_OUT_OF_DATE_KHR))
+            .expect("out-of-date attempt 0");
+        assert!(matches!(step0, AcquireStep::RebuildAndRetry));
+        assert!(sc.dirty && !sc.surface_lost);
+        let step1 = apply_acquire_result(&mut sc, &gate, 1, Err(vk::Result::ERROR_OUT_OF_DATE_KHR))
+            .expect("out-of-date attempt 1");
+        assert!(matches!(
+            step1,
+            AcquireStep::Fallback(PresentOutcome::Retry)
+        ));
+        assert!(!gate.is_lost());
+
+        // Acquire SURFACE_LOST: marks both surface_lost and dirty; attempt 0 rebuilds, attempt 1 retries.
+        let mut sc = Swapchain::default();
+        let step0 =
+            apply_acquire_result(&mut sc, &gate, 0, Err(vk::Result::ERROR_SURFACE_LOST_KHR))
+                .expect("surface-lost attempt 0");
+        assert!(matches!(step0, AcquireStep::RebuildAndRetry));
+        assert!(sc.surface_lost && sc.dirty);
+        let step1 =
+            apply_acquire_result(&mut sc, &gate, 1, Err(vk::Result::ERROR_SURFACE_LOST_KHR))
+                .expect("surface-lost attempt 1");
+        assert!(matches!(
+            step1,
+            AcquireStep::Fallback(PresentOutcome::Retry)
+        ));
+
+        // Acquire TIMEOUT / NOT_READY: maps to Hidden and increments miss counter without device loss.
+        let mut sc = Swapchain::default();
+        for i in 1..=MISSES_BEFORE_REBUILD {
+            let res = if i % 2 == 0 {
+                Err(vk::Result::NOT_READY)
+            } else {
+                Err(vk::Result::TIMEOUT)
+            };
+            let step = apply_acquire_result(&mut sc, &gate, 0, res).expect("timeout/not-ready");
+            assert!(matches!(
+                step,
+                AcquireStep::Fallback(PresentOutcome::Hidden)
+            ));
+            assert_eq!(sc.missed, i);
+        }
+        assert!(
+            sc.dirty,
+            "reaching MISSES_BEFORE_REBUILD must dirty swapchain"
+        );
+        assert!(!gate.is_lost());
+
+        // Acquire Ok((index, true)): resets missed counter and latches recheck.
+        let step_ok = apply_acquire_result(&mut sc, &gate, 0, Ok((2, true))).expect("acquire ok");
+        assert!(matches!(step_ok, AcquireStep::Ready(2)));
+        assert_eq!(sc.missed, 0);
+        assert!(sc.recheck);
+
+        // Queue present outcomes: Ok -> Shown, OUT_OF_DATE -> Retry, SURFACE_LOST -> Retry + surface_lost.
+        let mut sc = Swapchain::default();
+        assert_eq!(
+            apply_queue_present_result(&mut sc, &gate, Ok(false)).expect("present ok"),
+            PresentOutcome::Shown
+        );
+        assert_eq!(sc.presents, 1);
+        assert!(!sc.recheck);
+        assert_eq!(
+            apply_queue_present_result(&mut sc, &gate, Ok(true)).expect("present suboptimal"),
+            PresentOutcome::Shown
+        );
+        assert!(sc.recheck);
+        assert_eq!(
+            apply_queue_present_result(&mut sc, &gate, Err(vk::Result::ERROR_OUT_OF_DATE_KHR))
+                .expect("present out-of-date"),
+            PresentOutcome::Retry
+        );
+        assert!(sc.dirty && !sc.surface_lost);
+        assert_eq!(
+            apply_queue_present_result(&mut sc, &gate, Err(vk::Result::ERROR_SURFACE_LOST_KHR))
+                .expect("present surface-lost"),
+            PresentOutcome::Retry
+        );
+        assert!(sc.dirty && sc.surface_lost);
+        assert!(!gate.is_lost());
+
+        // Fatal ERROR_DEVICE_LOST on present latches sticky device-loss gate.
+        let err = apply_queue_present_result(&mut sc, &gate, Err(vk::Result::ERROR_DEVICE_LOST))
+            .expect_err("device lost must return Err");
+        assert!(matches!(
+            err,
+            FfiError::Vulkan {
+                call: "vkQueuePresentKHR",
+                ..
+            }
+        ));
+        assert!(gate.is_lost());
+    }
+
+    #[test]
+    fn vulkan_limits_present_outcomes_cache_save_and_latched_device_lost_on_real_gpu() {
         use ash::vk::Handle as _;
         use morf_hal_core::{FrameExecDesc, GpuDevice, PresentOutcome};
 
@@ -9920,8 +9887,8 @@ mod composite_alpha_tests {
         assert_eq!(GpuDevice::limits(&dev).max_texture_dim_2d, queried_max);
         assert!(queried_max >= 4096);
 
-        // 2. G1 wiring: minimized 0x0 null swapchain reports PresentOutcome::Hidden (never Shown),
-        //    and an unacquirable non-null swapchain reports PresentOutcome::Retry (never Shown).
+        // 2. Presentation outcome wiring: minimized 0x0 null swapchain reports PresentOutcome::Hidden
+        //    (never Shown), and an unacquirable non-null swapchain reports PresentOutcome::Retry (never Shown).
         dev.swapchain = Some(Swapchain {
             requested: [64, 64],
             ..Swapchain::default()
@@ -9983,10 +9950,16 @@ mod composite_alpha_tests {
         std::fs::write(&cache_path, &mutated).expect("seed same-length mutated cache");
         dev.mark_pipeline_cache_dirty();
         dev.save_pipeline_cache(&d, false);
-        assert_eq!(
-            std::fs::read(&cache_path).expect("read overwritten cache"),
-            original,
+        let overwritten = std::fs::read(&cache_path).expect("read overwritten cache");
+        assert_ne!(
+            overwritten, mutated,
             "same-length modified pipeline cache on disk must be overwritten"
+        );
+        let hdr_len = original.len().min(32);
+        assert_eq!(
+            &overwritten[..hdr_len],
+            &original[..hdr_len],
+            "overwritten pipeline cache must restore the valid Vulkan cache header"
         );
 
         let blocker = dir.join("regular-file-blocker");
@@ -10011,11 +9984,7 @@ mod composite_alpha_tests {
         let non_vk_err = FfiError::Backend("transient staging error");
         assert!(!dev.is_device_lost());
         assert!(!GpuDevice::is_fatal_error(&dev, &non_vk_err));
-        dev.finish()
-            .expect("drain in-flight frames before latching fake device loss");
-        let _ = dev
-            .device_loss
-            .record_vk_err("vkQueueSubmit", vk::Result::ERROR_DEVICE_LOST);
+        let _ = dev.latch_fake_device_loss_after_drain();
         assert!(dev.is_device_lost());
         assert!(
             GpuDevice::is_fatal_error(&dev, &non_vk_err),

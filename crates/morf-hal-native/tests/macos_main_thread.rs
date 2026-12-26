@@ -5,7 +5,7 @@
 //! functions even under `--test-threads=1`, whereas AppKit requires `pthread_main_np() != 0`.
 #![allow(unsafe_code)]
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal-ffi"))]
 fn main() {
     use core::ffi::{c_char, c_int, c_void};
     use std::path::PathBuf;
@@ -283,5 +283,5 @@ fn main() {
     println!("test macos_main_thread_warm_binary_archive_round_trip ... ok");
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", feature = "metal-ffi")))]
 fn main() {}

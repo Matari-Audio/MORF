@@ -11,9 +11,11 @@ use std::collections::BTreeMap;
 
 use morf_hal_core::atlas::{AtlasTextureDesc, AtlasTextureId};
 use morf_hal_core::compute::{
-    ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc, ComputeBufferId,
-    ComputeCapability, ComputeDispatch, ComputeOp, ComputePipelineDesc, ComputePipelineId,
-    MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES,
+    COMPUTE_SSBO_OFFSET_ALIGN, ComputeBinding, ComputeBindingDesc, ComputeBindingKind,
+    ComputeBufferDesc, ComputeBufferId, ComputeCapability, ComputeDispatch, ComputeOp,
+    ComputePipelineDesc, ComputePipelineId, MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS,
+    MAX_COMPUTE_PUSH_BYTES, checked_binding_range, checked_upload_range, validate_declared_binding,
+    validate_dispatch_shape,
 };
 use morf_hal_core::ffi::FfiError;
 use windows::Win32::Graphics::Direct3D11::{
@@ -31,9 +33,8 @@ use crate::shared::{
     create_raw_buf_srv, create_raw_buf_uav, create_tex_uav, create_tex2d, hr_err,
 };
 
-const SSBO_OFFSET_ALIGN: u64 = 256;
 const MAX_D3D11_UAV_SLOTS: usize = 8;
-const MAX_SLOT_DISPATCHES: usize = 128;
+const MAX_SLOT_DISPATCHES: usize = MAX_COMPUTE_BATCH_DISPATCHES;
 const DUMMY_BUF_BYTES: u32 = 16;
 
 const NONE_RTV_1: [Option<ID3D11RenderTargetView>; 1] = [None];
@@ -386,31 +387,12 @@ impl D3d11ComputeState {
                         .buffers
                         .get(&up.buffer)
                         .ok_or(FfiError::Backend("unknown compute buffer"))?;
-                    if !up.dst_offset.is_multiple_of(4) {
-                        return Err(FfiError::Backend(
-                            "compute buffer upload offset must be 4-byte aligned",
-                        ));
-                    }
-                    let end = usize::try_from(up.dst_offset)
-                        .ok()
-                        .and_then(|o| o.checked_add(up.data.len()))
-                        .ok_or(FfiError::UploadOutOfBounds {
-                            offset: up.dst_offset as usize,
-                            len: up.data.len(),
-                            capacity: buf.capacity,
-                        })?;
-                    if end > buf.capacity {
-                        return Err(FfiError::UploadOutOfBounds {
-                            offset: up.dst_offset as usize,
-                            len: up.data.len(),
-                            capacity: buf.capacity,
-                        });
-                    }
+                    let range = checked_upload_range(&up, buf.capacity)?;
                     if !up.data.is_empty() {
-                        let left = u32::try_from(up.dst_offset).map_err(|_| {
+                        let left = u32::try_from(range.start).map_err(|_| {
                             FfiError::Backend("D3D11 compute upload offset overflow")
                         })?;
-                        let right = u32::try_from(end)
+                        let right = u32::try_from(range.end)
                             .map_err(|_| FfiError::Backend("D3D11 compute upload end overflow"))?;
                         let bx = D3D11_BOX {
                             left,
@@ -455,18 +437,7 @@ impl D3d11ComputeState {
                 .pipelines
                 .get(&d.pipeline)
                 .ok_or(FfiError::Backend("unknown compute pipeline"))?;
-            if d.workgroups.contains(&0)
-                || d.workgroups[0] > max_wg[0]
-                || d.workgroups[1] > max_wg[1]
-                || d.workgroups[2] > max_wg[2]
-            {
-                return Err(FfiError::Backend("invalid compute workgroup count"));
-            }
-            if d.push_constants.len() > rp.push_constant_size as usize
-                || !d.push_constants.len().is_multiple_of(4)
-            {
-                return Err(FfiError::Backend("invalid compute push-constant payload"));
-            }
+            validate_dispatch_shape(d, max_wg, rp.push_constant_size as usize)?;
             (rp.cs.clone(), rp.push_constant_size, rp.bindings.clone())
         };
 
@@ -480,13 +451,11 @@ impl D3d11ComputeState {
                     size,
                     access,
                 } => {
-                    if !declared.iter().any(|rb| {
-                        rb.binding == binding && rb.kind == ComputeBindingKind::StorageBuffer
-                    }) {
-                        return Err(FfiError::Backend(
-                            "storage buffer binding not declared in pipeline",
-                        ));
-                    }
+                    validate_declared_binding(
+                        &declared,
+                        binding,
+                        ComputeBindingKind::StorageBuffer,
+                    )?;
                     if access.writes() && (binding as usize) >= MAX_D3D11_UAV_SLOTS {
                         return Err(FfiError::Backend(
                             "D3D11 FL 11_0 writable storage buffer binding must be < 8",
@@ -496,44 +465,27 @@ impl D3d11ComputeState {
                         .buffers
                         .get(&buffer)
                         .ok_or(FfiError::Backend("unknown compute buffer"))?;
-                    if !offset.is_multiple_of(SSBO_OFFSET_ALIGN) {
-                        return Err(FfiError::Backend(
-                            "storage buffer binding offset must be 256-byte aligned",
-                        ));
-                    }
-                    let off_u = usize::try_from(offset)
-                        .map_err(|_| FfiError::Backend("buffer offset overflow"))?;
-                    let eff_sz = if size == 0 {
-                        cb.capacity
-                            .checked_sub(off_u)
-                            .ok_or(FfiError::UploadOutOfBounds {
-                                offset: off_u,
-                                len: 0,
-                                capacity: cb.capacity,
-                            })?
-                    } else {
-                        usize::try_from(size)
-                            .map_err(|_| FfiError::Backend("buffer size overflow"))?
-                    };
-                    if eff_sz == 0
-                        || !eff_sz.is_multiple_of(4)
-                        || off_u.checked_add(eff_sz).is_none_or(|e| e > cb.capacity)
-                    {
+                    let range = checked_binding_range(
+                        offset,
+                        size,
+                        cb.capacity,
+                        COMPUTE_SSBO_OFFSET_ALIGN,
+                    )?;
+                    // D3D11 raw `ByteAddressBuffer` / `RWByteAddressBuffer` views require 4-byte length alignment.
+                    if !range.len().is_multiple_of(4) {
                         return Err(FfiError::UploadOutOfBounds {
-                            offset: off_u,
-                            len: eff_sz,
+                            offset: range.start,
+                            len: range.len(),
                             capacity: cb.capacity,
                         });
                     }
                 }
                 ComputeBinding::StorageImage { binding, atlas } => {
-                    if !declared.iter().any(|rb| {
-                        rb.binding == binding && rb.kind == ComputeBindingKind::StorageImage
-                    }) {
-                        return Err(FfiError::Backend(
-                            "storage image binding not declared in pipeline",
-                        ));
-                    }
+                    validate_declared_binding(
+                        &declared,
+                        binding,
+                        ComputeBindingKind::StorageImage,
+                    )?;
                     let desc = atlases
                         .iter()
                         .find(|(_, _, desc)| desc.id == atlas)

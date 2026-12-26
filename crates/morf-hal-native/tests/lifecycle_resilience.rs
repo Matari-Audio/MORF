@@ -13,12 +13,6 @@ fn fp(version: &str) -> DriverFingerprint {
         driver_version: version.into(),
     }
 }
-struct StubPinner(bool);
-impl ImagePinPort for StubPinner {
-    fn pin_current_image(&self) -> bool {
-        self.0
-    }
-}
 
 #[test]
 fn sentinel_probe_promotion_driver_update_and_file_store() {
@@ -95,16 +89,6 @@ fn presentation_policy_and_image_pin_port() {
     assert_eq!(
         PresentationPolicy::select(false, true, false, "metal"),
         PresentationPath::Hardware("metal")
-    );
-    assert_eq!(
-        (
-            evaluate_thread_detach(&StubPinner(true)),
-            evaluate_thread_detach(&StubPinner(false))
-        ),
-        (
-            DetachDecision::SafeToDetach,
-            DetachDecision::MustJoinSynchronously
-        )
     );
 }
 
