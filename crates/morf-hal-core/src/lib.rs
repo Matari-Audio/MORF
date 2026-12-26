@@ -6,6 +6,7 @@
 
 pub mod arena;
 pub mod atlas;
+pub mod cache;
 pub mod compute;
 pub mod device;
 pub mod effects;
@@ -21,6 +22,10 @@ pub use atlas::{
     glyph_curve_uploads, pending_glyph_curve_uploads, pending_ramp_atlas_uploads,
     ramp_atlas_uploads,
 };
+pub use cache::{
+    CacheSaveTracker, FNV1A_64_OFFSET_BASIS, commit_cache_file_if_changed, fnv1a_mix, fnv1a_mix_lf,
+    unique_cache_tmp_path, write_cache_atomic_if_changed,
+};
 pub use compute::{
     ComputeAccess, ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc,
     ComputeBufferId, ComputeBufferUpload, ComputeCapability, ComputeDispatch, ComputeOp,
@@ -31,11 +36,12 @@ pub use device::{FrameExecDesc, GpuDevice, atlas_uploads_bytes};
 pub use effects::{GpuBackdrop, GpuEffectOp, GpuFrameEffects, GpuLayer, intersect_parent_area};
 pub use ffi::{
     CommandStream as FfiCommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError,
-    FfiExecutor, GpuCommand as FfiGpuCommand, GpuFrame, GpuShader, GpuSubmitError, LayerOrigin,
-    MAX_AGE_RECTS, NativeSurface, PassPx, PipelineId, PresentAges, PresentConfig, PresentDamage,
-    RenderPassDesc, RootPx, ScissorRect, StrokeStreamSummary, SurfaceId, ValidatedStrokeWindow,
-    dispatch_stream, grow_stroke_scratch_extent, scan_stroke_requirements, stroke_window_for_rect,
-    validate_stroke_window,
+    FfiExecutor, GpuCommand as FfiGpuCommand, GpuFrame, GpuLimits, GpuShader, GpuSubmitError,
+    LayerOrigin, MAX_AGE_RECTS, NativeSurface, PassPx, PipelineId, PresentAges, PresentConfig,
+    PresentDamage, PresentOutcome, RenderPassDesc, RootPx, ScissorRect, StrokeStreamSummary,
+    SurfaceId, ValidatedStrokeWindow, dispatch_stream, grow_stroke_scratch_extent,
+    scan_stroke_requirements, stroke_window_for_rect, validate_stroke_window,
+    validate_texture_extent_2d,
 };
 pub use morf_core::FrameDamage;
 pub use morf_gpu::{
@@ -337,17 +343,20 @@ impl AdapterFilter {
         }
     }
 
+    /// Classifies whether an adapter's name, driver string, or PCI `(vendor_id, device_id)`
+    /// identifies a known CPU/software rasterizer (`lavapipe`, `SwiftShader`, `llvmpipe`,
+    /// `softpipe`, `Microsoft Basic Render`, `WARP`, or PCI `0x1414:0x008C`).
     #[must_use]
-    pub fn is_software_adapter(info: &AdapterInfo) -> bool {
-        if info.device_type == DeviceType::Cpu
-            || (info.vendor_id == MICROSOFT_VENDOR_ID && info.device_id == MICROSOFT_WARP_DEVICE_ID)
-        {
+    pub fn is_software_adapter_identity(
+        name: &str,
+        driver_name: &str,
+        vendor_id: u32,
+        device_id: u32,
+    ) -> bool {
+        if vendor_id == MICROSOFT_VENDOR_ID && device_id == MICROSOFT_WARP_DEVICE_ID {
             return true;
         }
-        let (n, d) = (
-            info.name.to_ascii_lowercase(),
-            info.driver_name.to_ascii_lowercase(),
-        );
+        let (n, d) = (name.to_ascii_lowercase(), driver_name.to_ascii_lowercase());
         const BAD: &[&str] = &[
             "lavapipe",
             "swiftshader",
@@ -360,6 +369,17 @@ impl AdapterFilter {
                 s.split(|c: char| !c.is_ascii_alphanumeric())
                     .any(|w| w == "warp")
             })
+    }
+
+    #[must_use]
+    pub fn is_software_adapter(info: &AdapterInfo) -> bool {
+        info.device_type == DeviceType::Cpu
+            || Self::is_software_adapter_identity(
+                &info.name,
+                &info.driver_name,
+                info.vendor_id,
+                info.device_id,
+            )
     }
 
     #[must_use]

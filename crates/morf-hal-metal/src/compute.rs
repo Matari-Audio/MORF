@@ -32,7 +32,8 @@ use crate::device::{
     ActiveBlitEnc, ActiveComputeEnc, compile_lib, handle_cb_error, log_ns_error,
     make_tex_with_usage,
 };
-use crate::{FRAMES_IN_FLIGHT, MetalCbErrorClass, compute_workgroup_limits};
+use crate::{FRAMES_IN_FLIGHT, compute_workgroup_limits};
+use morf_hal_core::resilience::GpuErrorClass;
 
 const SSBO_OFFSET_ALIGN: u64 = 256;
 const MAX_SLOT_DISPATCHES: usize = 128;
@@ -714,7 +715,7 @@ impl MetalComputeState {
             cb.waitUntilCompleted();
             if cb.status() == MTLCommandBufferStatus::Error {
                 let (class, err) = handle_cb_error("compute buffer readback blit failed", &cb);
-                if class == MetalCbErrorClass::DeviceLost {
+                if class == GpuErrorClass::DeviceLost {
                     *device_lost = true;
                 }
                 return Err(err);

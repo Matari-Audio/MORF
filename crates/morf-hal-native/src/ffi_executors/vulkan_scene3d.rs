@@ -941,7 +941,7 @@ impl VulkanScene3d {
                 return Err(vk_err("vkCreateGraphicsPipelines(scene3d)", res));
             }
         };
-        dev.pipeline_cache_dirty.set(true);
+        dev.mark_pipeline_cache_dirty();
         Ok(pipes[0])
     }
 

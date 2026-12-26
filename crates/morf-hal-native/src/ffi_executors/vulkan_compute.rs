@@ -211,7 +211,7 @@ impl RegisteredPipeline {
                 }
             };
             rp.pipe = pipes[0];
-            dev.pipeline_cache_dirty.set(true);
+            dev.mark_pipeline_cache_dirty();
             Ok(())
         })();
 

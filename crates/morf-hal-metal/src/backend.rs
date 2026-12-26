@@ -23,11 +23,14 @@ use morf_hal_core::ffi::{
     scan_stroke_requirements, validate_stroke_window,
 };
 use morf_hal_core::ffi::{
-    FfiError, RenderPassDesc, ScissorRect, copy_staging, stage_atlas_rows, validate_pass_dims,
+    FfiError, PresentOutcome, RenderPassDesc, ScissorRect, copy_staging, stage_atlas_rows,
+    validate_pass_dims,
 };
+#[cfg(target_os = "macos")]
+use morf_hal_core::ffi::{GpuLimits, validate_texture_extent_2d};
 use morf_hal_core::resilience::AdapterProbeInfo;
 #[cfg(target_os = "macos")]
-use morf_hal_core::resilience::DriverFingerprint;
+use morf_hal_core::resilience::{DriverFingerprint, GpuErrorClass};
 #[cfg(all(target_os = "macos", feature = "scene3d"))]
 use morf_hal_core::scene3d::{
     MeshBufferDesc, MeshBufferId, Scene3dBufferUpload, Scene3dCapability, Scene3dExecutor,
@@ -40,7 +43,6 @@ use morf_hal_core::{
     GpuCommand, HardwareSelection, StrokeDraw, atlas_uploads_bytes,
 };
 
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::path::PathBuf;
 #[cfg(any(target_os = "macos", test))]
 use std::sync::Arc;
@@ -154,65 +156,34 @@ pub const ATLAS_STAGING_BYTES: usize = 2 << 20;
 pub const ATLAS_STAGING_GROW_STEP: usize = 4 << 20;
 const RING_ALIGN: usize = 256;
 
-/// Raw `MTLCommandBufferError` integer codes from Apple's Metal SDK (`MTLCommandBuffer.h`).
-pub const MTL_CB_ERROR_NONE: isize = 0;
-pub const MTL_CB_ERROR_INTERNAL: isize = 1;
-pub const MTL_CB_ERROR_TIMEOUT: isize = 2;
-pub const MTL_CB_ERROR_PAGE_FAULT: isize = 3;
-pub const MTL_CB_ERROR_ACCESS_REVOKED: isize = 4;
-pub const MTL_CB_ERROR_NOT_PERMITTED: isize = 7;
-pub const MTL_CB_ERROR_OUT_OF_MEMORY: isize = 8;
-pub const MTL_CB_ERROR_INVALID_RESOURCE: isize = 9;
-pub const MTL_CB_ERROR_MEMORYLESS: isize = 10;
-pub const MTL_CB_ERROR_DEVICE_REMOVED: isize = 11;
-pub const MTL_CB_ERROR_STACK_OVERFLOW: isize = 12;
+pub use morf_hal_core::resilience::{
+    MTL_CB_ERROR_ACCESS_REVOKED, MTL_CB_ERROR_DEVICE_REMOVED, MTL_CB_ERROR_INTERNAL,
+    MTL_CB_ERROR_INVALID_RESOURCE, MTL_CB_ERROR_MEMORYLESS, MTL_CB_ERROR_NONE,
+    MTL_CB_ERROR_NOT_PERMITTED, MTL_CB_ERROR_OUT_OF_MEMORY, MTL_CB_ERROR_PAGE_FAULT,
+    MTL_CB_ERROR_STACK_OVERFLOW, MTL_CB_ERROR_TIMEOUT, classify_metal_cb_error,
+};
 
-/// Recovery classification for a failed `MTLCommandBuffer` (`MTLCommandBufferStatus::Error`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetalCbErrorClass {
-    /// Recoverable per-frame or lifecycle error (e.g. `NotPermitted` during screen lock /
-    /// fast user switch, `Timeout`, `Internal`). Does NOT mark the device lost or invalidate
-    /// the shared `MTLDevice`.
-    Transient,
-    /// GPU memory exhaustion (`MTLCommandBufferErrorOutOfMemory`, code 8). Routes to
-    /// `GpuErrorClass::OutOfMemory` -> `shrink_caches_for_oom()` without retiring the device.
-    OutOfMemory,
-    /// Unrecoverable GPU loss (`MTLCommandBufferErrorDeviceRemoved` (11) or
-    /// `MTLCommandBufferErrorAccessRevoked` (4)). Sets `device_lost = true` and invalidates
-    /// the shared `MTLDevice`.
-    DeviceLost,
-}
-
-impl MetalCbErrorClass {
-    /// Converts this classification into a static [`FfiError::Backend`] whose message routes
-    /// cleanly through [`FfiError::classify`].
-    #[inline]
-    #[must_use]
-    pub const fn to_ffi_error(self) -> FfiError {
-        match self {
-            Self::Transient => FfiError::Backend("Metal command buffer transient error"),
-            Self::OutOfMemory => FfiError::Backend("Metal command buffer out of memory"),
-            Self::DeviceLost => FfiError::Backend("Metal device lost: command buffer fatal error"),
-        }
-    }
-}
-
-/// Classifies an `NSError.code` from `MTLCommandBuffer.error` into a [`MetalCbErrorClass`].
+/// Maximum 2D texture dimension for Metal GPU families (`16384` on Apple3+/Mac2+, `8192` on older).
 #[inline]
 #[must_use]
-pub const fn classify_metal_cb_error(code: isize) -> MetalCbErrorClass {
-    match code {
-        MTL_CB_ERROR_OUT_OF_MEMORY => MetalCbErrorClass::OutOfMemory,
-        MTL_CB_ERROR_ACCESS_REVOKED | MTL_CB_ERROR_DEVICE_REMOVED => MetalCbErrorClass::DeviceLost,
-        MTL_CB_ERROR_NONE
-        | MTL_CB_ERROR_INTERNAL
-        | MTL_CB_ERROR_TIMEOUT
-        | MTL_CB_ERROR_PAGE_FAULT
-        | MTL_CB_ERROR_NOT_PERMITTED
-        | MTL_CB_ERROR_INVALID_RESOURCE
-        | MTL_CB_ERROR_MEMORYLESS
-        | MTL_CB_ERROR_STACK_OVERFLOW => MetalCbErrorClass::Transient,
-        _ => MetalCbErrorClass::Transient,
+pub const fn metal_max_texture_dim_2d(supports_16k_family: bool) -> u32 {
+    if supports_16k_family { 16_384 } else { 8_192 }
+}
+
+/// Classifies the [`PresentOutcome`] of a Metal frame submission from surface/visibility/drawable state.
+#[inline]
+#[must_use]
+pub const fn classify_metal_present_outcome(
+    has_surface: bool,
+    covered: bool,
+    got_drawable: bool,
+) -> PresentOutcome {
+    if !has_surface || got_drawable {
+        PresentOutcome::Shown
+    } else if covered {
+        PresentOutcome::Hidden
+    } else {
+        PresentOutcome::Retry
     }
 }
 
@@ -661,63 +632,10 @@ pub struct CGSize {
 }
 
 static CACHE_DIR_OVERRIDE: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
-static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static NEXT_THREAD_TAG: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
-    static THREAD_TAG: u64 = NEXT_THREAD_TAG.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Generates a process-, thread-, and sequence-unique sibling temp file path `<name>.tmp.<pid>.<tid>.<seq>`
-/// so concurrent plugin instances saving `MTLBinaryArchive` in one host process never race on atomic rename.
-#[must_use]
-pub fn unique_cache_tmp_path(path: &std::path::Path) -> PathBuf {
-    let pid = std::process::id();
-    let tid = THREAD_TAG.with(|&id| id);
-    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut name = path
-        .file_name()
-        .map(std::ffi::OsString::from)
-        .unwrap_or_else(|| std::ffi::OsString::from("metal-pso"));
-    name.push(format!(".tmp.{pid}.{tid}.{seq}"));
-    path.with_file_name(name)
-}
-
-/// Atomically replaces `dest` with `tmp`, or removes `tmp` without touching `dest` when both files
-/// exist and already contain identical bytes.
-///
-/// Returns `Ok(true)` when `dest` was updated via rename, `Ok(false)` when `tmp` matched the
-/// existing `dest` and was discarded to avoid disk churn, or `Err` if renaming failed (after
-/// best-effort removal of `tmp`).
-pub fn commit_cache_file_if_changed(
-    tmp: &std::path::Path,
-    dest: &std::path::Path,
-) -> std::io::Result<bool> {
-    if cache_files_identical(tmp, dest) {
-        let _ = std::fs::remove_file(tmp);
-        return Ok(false);
-    }
-    match std::fs::rename(tmp, dest) {
-        Ok(()) => Ok(true),
-        Err(err) => {
-            let _ = std::fs::remove_file(tmp);
-            Err(err)
-        }
-    }
-}
-
-fn cache_files_identical(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
-        return false;
-    };
-    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
-        return false;
-    }
-    let (Ok(bytes_a), Ok(bytes_b)) = (std::fs::read(a), std::fs::read(b)) else {
-        return false;
-    };
-    bytes_a == bytes_b
-}
+pub use morf_hal_core::cache::{
+    CacheSaveTracker, commit_cache_file_if_changed, unique_cache_tmp_path,
+};
 
 /// Overrides the on-disk directory used for `MTLBinaryArchive` persistence without mutating process env vars.
 /// `Some(Some(dir))` uses `dir`, `Some(None)` disables disk persistence, and `None` restores default lookup.
@@ -731,20 +649,10 @@ pub fn set_pipeline_cache_dir(dir: Option<Option<PathBuf>>) {
 /// so edits invalidate stale binary archives consistently across line-ending checkouts.
 #[must_use]
 pub const fn builtin_shader_fingerprint() -> u64 {
-    const fn mix_lf(mut h: u64, bytes: &[u8]) -> u64 {
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] != b'\r' {
-                h ^= bytes[i] as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            i += 1;
-        }
-        h ^ 0xff
-    }
-    let h = mix_lf(0xcbf2_9ce4_8422_2325, QUAD_MSL_SRC.as_bytes());
-    let h = mix_lf(h, POST_MSL_SRC.as_bytes());
-    mix_lf(h, STROKE_MSL_SRC.as_bytes())
+    use morf_hal_core::cache::{FNV1A_64_OFFSET_BASIS, fnv1a_mix_lf};
+    let h = fnv1a_mix_lf(FNV1A_64_OFFSET_BASIS, QUAD_MSL_SRC.as_bytes());
+    let h = fnv1a_mix_lf(h, POST_MSL_SRC.as_bytes());
+    fnv1a_mix_lf(h, STROKE_MSL_SRC.as_bytes())
 }
 
 /// Resolves the on-disk `MTLBinaryArchive` path keyed by GPU `registry_id` and `shader_fingerprint`.
@@ -1666,21 +1574,25 @@ pub(crate) mod device {
         ActiveEncoder<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>;
 
     /// Inspects `cb.error()` for a failed command buffer, logs its numeric `MTLCommandBufferError`
-    /// code and description, and returns its structured [`MetalCbErrorClass`] and [`FfiError`].
+    /// code and description, and returns its structured [`GpuErrorClass`] and typed [`FfiError::Metal`].
     pub(crate) fn handle_cb_error(
-        context: &str,
+        context: &'static str,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
-    ) -> (MetalCbErrorClass, FfiError) {
-        let class = if let Some(err) = cb.error() {
+    ) -> (GpuErrorClass, FfiError) {
+        let code = if let Some(err) = cb.error() {
             let code = err.code();
             let desc = err.localizedDescription();
             eprintln!("[morf-hal-metal] {context} (code={code}): {desc}");
-            classify_metal_cb_error(code)
+            code
         } else {
             eprintln!("[morf-hal-metal] {context} (no NSError)");
-            MetalCbErrorClass::Transient
+            MTL_CB_ERROR_INTERNAL
         };
-        (class, class.to_ffi_error())
+        let ffi_err = FfiError::Metal {
+            call: context,
+            code,
+        };
+        (ffi_err.classify(), ffi_err)
     }
 
     // SAFETY: `MtlBuf` (`StorageModeShared` `MTLBuffer`) maps `self.length()` contiguous readable
@@ -1872,7 +1784,7 @@ pub(crate) mod device {
     fn make_pso_att(
         device: &ProtocolObject<dyn MTLDevice>,
         archive: Option<&ProtocolObject<dyn MTLBinaryArchive>>,
-        dirty: &mut bool,
+        cache_tracker: &mut CacheSaveTracker,
         vs: &ProtocolObject<dyn MTLFunction>,
         fs: &ProtocolObject<dyn MTLFunction>,
         fmt: MTLPixelFormat,
@@ -1909,7 +1821,7 @@ pub(crate) mod device {
                 .addRenderPipelineFunctionsWithDescriptor_error(&desc)
                 .is_ok()
         {
-            *dirty = true;
+            cache_tracker.mark_dirty();
         }
         Ok(pso)
     }
@@ -1917,7 +1829,7 @@ pub(crate) mod device {
     fn make_pso(
         device: &ProtocolObject<dyn MTLDevice>,
         archive: Option<&ProtocolObject<dyn MTLBinaryArchive>>,
-        dirty: &mut bool,
+        cache_tracker: &mut CacheSaveTracker,
         vs: &ProtocolObject<dyn MTLFunction>,
         fs: &ProtocolObject<dyn MTLFunction>,
         fmt: MTLPixelFormat,
@@ -1933,7 +1845,18 @@ pub(crate) mod device {
                 MTLColorWriteMask::All,
             ),
         };
-        make_pso_att(device, archive, dirty, vs, fs, fmt, att)
+        make_pso_att(device, archive, cache_tracker, vs, fs, fmt, att)
+    }
+
+    /// Queries the maximum 2D texture dimension supported by `device` from its Metal GPU family
+    /// (`16384` on Apple3+/Mac1+/Mac2+, `8192` on older families).
+    pub(crate) fn metal_device_max_texture_dim_2d(device: &ProtocolObject<dyn MTLDevice>) -> u32 {
+        #[allow(deprecated)]
+        let supports_16k = device.respondsToSelector(sel!(supportsFamily:))
+            && (device.supportsFamily(MTLGPUFamily::Apple3)
+                || device.supportsFamily(MTLGPUFamily::Mac1)
+                || device.supportsFamily(MTLGPUFamily::Mac2));
+        metal_max_texture_dim_2d(supports_16k)
     }
 
     /// Allocates a `MTLStorageModePrivate` 2D texture with explicit `MTLTextureUsage` flags.
@@ -1944,7 +1867,8 @@ pub(crate) mod device {
         fmt: MTLPixelFormat,
         usage: MTLTextureUsage,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, FfiError> {
-        // SAFETY: `w` and `h` are valid 2D texture dimensions for `MTLTextureDescriptor`.
+        validate_texture_extent_2d(w, h, metal_device_max_texture_dim_2d(device))?;
+        // SAFETY: `w` and `h` are validated non-zero and within the device's max 2D texture limit.
         let desc = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 fmt, w as usize, h as usize, false,
@@ -2972,8 +2896,6 @@ pub(crate) mod device {
         transparent: bool,
         last_present_mode: MetalPresentMode,
         tracker: DrawableTracker,
-        /// Frames in a row that got no drawable.
-        missed: u32,
     }
 
     #[derive(Debug, Default)]
@@ -3004,6 +2926,7 @@ pub(crate) mod device {
         vram: u64,
         stable_device_id: u32,
         cache_key: u64,
+        max_texture_dim_2d: u32,
     }
 
     fn select_metal_device() -> Option<Retained<ProtocolObject<dyn MTLDevice>>> {
@@ -3178,6 +3101,7 @@ pub(crate) mod device {
                     stable_device_id,
                     cache_key,
                 ) = inspect_metal_device(&device);
+                let max_texture_dim_2d = metal_device_max_texture_dim_2d(&device);
                 let queue = device
                     .newCommandQueue()
                     .ok_or(FfiError::Backend("Metal newCommandQueue failed"))?;
@@ -3191,6 +3115,7 @@ pub(crate) mod device {
                     vram,
                     stable_device_id,
                     cache_key,
+                    max_texture_dim_2d,
                 })
             })
         }
@@ -3224,7 +3149,7 @@ pub(crate) mod device {
         binary_archive: Option<MtlArchive>,
         pipeline_cache_path: Option<PathBuf>,
         pipeline_cache_loaded_bytes: usize,
-        pipeline_cache_dirty: bool,
+        pipeline_cache_tracker: CacheSaveTracker,
         quad_lib: Option<MtlLib>,
         post_lib: Option<MtlLib>,
         stroke_lib: Option<MtlLib>,
@@ -3330,7 +3255,7 @@ pub(crate) mod device {
                 binary_archive,
                 pipeline_cache_path: cache_path,
                 pipeline_cache_loaded_bytes,
-                pipeline_cache_dirty: false,
+                pipeline_cache_tracker: CacheSaveTracker::new(),
                 quad_lib: None,
                 post_lib: None,
                 stroke_lib: None,
@@ -3625,7 +3550,7 @@ pub(crate) mod device {
             self.done = self.done.max(slot.frame);
             self.drain_graveyard();
             if let Some((class, err)) = cb_err {
-                if class == MetalCbErrorClass::DeviceLost {
+                if class == GpuErrorClass::DeviceLost {
                     self.device_lost = true;
                     SHARED_METAL.invalidate(&self.shared);
                 }
@@ -3767,6 +3692,7 @@ pub(crate) mod device {
         }
 
         pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
+            validate_texture_extent_2d(desc.width, desc.height, self.shared.max_texture_dim_2d)?;
             autoreleasepool(|_| {
                 let usage = if desc.storage && desc.format.supports_storage_image() {
                     MTLTextureUsage::ShaderRead
@@ -3884,7 +3810,7 @@ pub(crate) mod device {
                 cb.waitUntilCompleted();
                 if cb.status() == MTLCommandBufferStatus::Error {
                     let (class, err) = handle_cb_error("compute command buffer failed", &cb);
-                    if class == MetalCbErrorClass::DeviceLost {
+                    if class == GpuErrorClass::DeviceLost {
                         self.device_lost = true;
                         SHARED_METAL.invalidate(&self.shared);
                     }
@@ -4057,7 +3983,6 @@ pub(crate) mod device {
                     transparent,
                     last_present_mode: MetalPresentMode::Async,
                     tracker: DrawableTracker::default(),
-                    missed: 0,
                 });
                 self.ages.reset(4, [width, height]);
                 Ok(())
@@ -4318,7 +4243,7 @@ pub(crate) mod device {
             make_pso_att(
                 &self.shared.device,
                 self.binary_archive.as_deref(),
-                &mut self.pipeline_cache_dirty,
+                &mut self.pipeline_cache_tracker,
                 vs,
                 fs,
                 fmt,
@@ -4336,7 +4261,7 @@ pub(crate) mod device {
             make_pso(
                 &self.shared.device,
                 self.binary_archive.as_deref(),
-                &mut self.pipeline_cache_dirty,
+                &mut self.pipeline_cache_tracker,
                 vs,
                 fs,
                 fmt,
@@ -4606,12 +4531,22 @@ pub(crate) mod device {
 
         /// Persists the `MTLBinaryArchive` atomically to disk when new pipelines have been added.
         pub fn save_binary_archive(&mut self) {
+            self.save_binary_archive_inner(false);
+        }
+
+        fn save_binary_archive_inner(&mut self, force: bool) {
             let Some(arch) = self.binary_archive.as_deref() else {
                 return;
             };
-            if !self.pipeline_cache_dirty {
+            let pending_gen = if force {
+                self.pipeline_cache_tracker.pending_generation_force()
+            } else {
+                self.pipeline_cache_tracker.pending_generation()
+            };
+            let Some(generation) = pending_gen else {
                 return;
-            }
+            };
+            let mut wrote_ok = false;
             autoreleasepool(|_| {
                 let Some(path) = self.pipeline_cache_path.as_ref() else {
                     return;
@@ -4622,13 +4557,13 @@ pub(crate) mod device {
                 let tmp = unique_cache_tmp_path(path);
                 let Some(url) = file_url(&tmp) else { return };
                 if arch.serializeToURL_error(&url).is_ok() {
-                    if commit_cache_file_if_changed(&tmp, path).is_ok() {
-                        self.pipeline_cache_dirty = false;
-                    }
+                    wrote_ok = commit_cache_file_if_changed(&tmp, path).is_ok();
                 } else {
                     let _ = std::fs::remove_file(&tmp);
                 }
             });
+            self.pipeline_cache_tracker
+                .finish_attempt(generation, wrote_ok);
         }
 
         fn atlas_tex(&self, id: AtlasTextureId) -> &ProtocolObject<dyn MTLTexture> {
@@ -4801,6 +4736,7 @@ pub(crate) mod device {
             let mut present_fmt = MTLPixelFormat::RGBA8Unorm_sRGB;
             let mut present_ext = viewport;
             let mut present_img_idx = 0usize;
+            let mut present_outcome = PresentOutcome::Shown;
             let mut transaction = None;
             if config.is_some() && changed {
                 if let Some(surf) = self.surface.as_mut() {
@@ -4828,11 +4764,7 @@ pub(crate) mod device {
                     } else {
                         None
                     };
-                    surf.missed = if next.is_some() {
-                        0
-                    } else {
-                        surf.missed.saturating_add(1)
-                    };
+                    present_outcome = classify_metal_present_outcome(true, covered, next.is_some());
                     if let Some(d) = next {
                         let tex = d.texture();
                         let tex_addr = Retained::as_ptr(&tex) as usize;
@@ -4867,7 +4799,10 @@ pub(crate) mod device {
                             self.frame_pipes = pipelines;
                             self.frame_blend_pipes = blend_pipes;
                             self.frame_effect_pipes = eff_pipes;
-                            return Ok(DispatchStats::default());
+                            return Ok(DispatchStats {
+                                present_outcome,
+                                ..DispatchStats::default()
+                            });
                         }
                     }
                 } else {
@@ -5050,7 +4985,7 @@ pub(crate) mod device {
             self.frame_effect_pipes = eff_pipes;
             let damage_tiles_len = core::mem::take(&mut self.damage_tiles_len);
             let mut pending_grows = pending_grows;
-            let stats = match stats {
+            let mut stats = match stats {
                 Ok(s) => s,
                 Err(e) => {
                     if !pending_grows.is_empty() {
@@ -5164,6 +5099,7 @@ pub(crate) mod device {
             self.skipped_covered_draw
                 .on_committed_draw(damage.is_none());
             self.direct = ldr;
+            stats.present_outcome = present_outcome;
             Ok(stats)
         }
 
@@ -5415,7 +5351,7 @@ pub(crate) mod device {
                 cb.waitUntilCompleted();
                 if cb.status() == MTLCommandBufferStatus::Error {
                     let (class, err) = handle_cb_error("texture readback blit failed", &cb);
-                    if class == MetalCbErrorClass::DeviceLost {
+                    if class == GpuErrorClass::DeviceLost {
                         self.device_lost = true;
                         SHARED_METAL.invalidate(&self.shared);
                     }
@@ -5641,6 +5577,12 @@ pub(crate) mod device {
             Self::shrink_caches_for_oom(self);
         }
 
+        fn limits(&self) -> GpuLimits {
+            GpuLimits {
+                max_texture_dim_2d: self.shared.max_texture_dim_2d,
+            }
+        }
+
         fn set_present_config(&mut self, config: Option<PresentConfig>) {
             Self::set_present_config(self, config);
         }
@@ -5678,10 +5620,6 @@ pub(crate) mod device {
 
         fn keeps_target(&self, viewport: [u32; 2]) -> bool {
             Self::keeps_target(self, viewport)
-        }
-
-        fn frame_was_shown(&self) -> bool {
-            self.surface.as_ref().is_none_or(|s| s.missed == 0)
         }
 
         fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
@@ -5808,7 +5746,7 @@ pub(crate) mod device {
         fn drop(&mut self) {
             autoreleasepool(|_| {
                 let _ = self.finish();
-                self.save_binary_archive();
+                self.save_binary_archive_inner(true);
                 self.detach_surface();
                 #[cfg(feature = "scene3d")]
                 self.scene3d.destroy();
@@ -5850,7 +5788,6 @@ pub use device::MetalDevice;
 mod tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use std::collections::HashSet;
 
     #[test]
     fn darwin_dlopen_flags_combine_rtld_now_and_rtld_local() {
@@ -5873,88 +5810,6 @@ mod tests {
             };
             assert_eq!(resolve_present_mode(extent_changed, in_live_resize), want);
         }
-    }
-
-    #[test]
-    fn binary_archive_tmp_paths_are_unique_across_threads() {
-        let base = PathBuf::from("/tmp/morf-metal-test/metal-pso-0001.mtlarc");
-        let pid_tag = format!(".tmp.{}.", std::process::id());
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let b = base.clone();
-                std::thread::spawn(move || {
-                    (0..16)
-                        .map(|_| unique_cache_tmp_path(&b))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        let mut seen = HashSet::new();
-        for h in handles {
-            for p in h.join().expect("thread") {
-                assert_eq!(p.parent(), base.parent());
-                let name = p.file_name().expect("file_name").to_string_lossy();
-                assert!(
-                    name.starts_with("metal-pso-0001.mtlarc.tmp."),
-                    "unexpected tmp format: {name}"
-                );
-                assert!(name.contains(&pid_tag), "missing pid in {name}");
-                let suffix = name.split_once(".tmp.").expect(".tmp.").1;
-                let parts: Vec<_> = suffix.split('.').collect();
-                assert_eq!(parts.len(), 3, "expected <pid>.<tid>.<seq>, got {suffix}");
-                assert!(parts.iter().all(|s| s.parse::<u64>().is_ok()));
-                assert!(seen.insert(p), "duplicate temp path generated");
-            }
-        }
-        assert_eq!(seen.len(), 64);
-    }
-
-    #[test]
-    fn commit_cache_file_if_changed_skips_identical_writes_and_updates_on_diff() {
-        let dir = std::env::temp_dir().join(format!(
-            "morf-metal-cache-commit-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let dest = dir.join("metal-pso-0001.mtlarc");
-
-        // 1. Cold write: destination does not exist -> commits via rename.
-        let tmp1 = unique_cache_tmp_path(&dest);
-        std::fs::write(&tmp1, b"MTLB-archive-v1").expect("write tmp1");
-        let committed1 = commit_cache_file_if_changed(&tmp1, &dest).expect("cold commit");
-        assert!(committed1, "cold write must rename tmp into dest");
-        assert!(!tmp1.exists(), "tmp1 must be consumed by rename");
-        assert_eq!(std::fs::read(&dest).expect("read dest"), b"MTLB-archive-v1");
-
-        // 2. Identical write: skips rename and removes tmp without touching dest.
-        let tmp2 = unique_cache_tmp_path(&dest);
-        std::fs::write(&tmp2, b"MTLB-archive-v1").expect("write tmp2");
-        let committed2 = commit_cache_file_if_changed(&tmp2, &dest).expect("identical commit");
-        assert!(!committed2, "identical bytes must skip rename");
-        assert!(!tmp2.exists(), "tmp2 must be removed when skipped");
-        assert_eq!(std::fs::read(&dest).expect("read dest"), b"MTLB-archive-v1");
-
-        // 3. Same-length mutated bytes: detects byte diff and replaces dest.
-        let tmp3 = unique_cache_tmp_path(&dest);
-        std::fs::write(&tmp3, b"MTLB-archive-v2").expect("write tmp3");
-        let committed3 = commit_cache_file_if_changed(&tmp3, &dest).expect("same-len diff commit");
-        assert!(committed3, "same-length byte change must update dest");
-        assert!(!tmp3.exists(), "tmp3 must be consumed by rename");
-        assert_eq!(std::fs::read(&dest).expect("read dest"), b"MTLB-archive-v2");
-
-        // 4. Different-length bytes: replaces dest.
-        let tmp4 = unique_cache_tmp_path(&dest);
-        std::fs::write(&tmp4, b"MTLB-archive-v3-extended").expect("write tmp4");
-        let committed4 = commit_cache_file_if_changed(&tmp4, &dest).expect("diff-len commit");
-        assert!(committed4, "different-length bytes must update dest");
-        assert!(!tmp4.exists(), "tmp4 must be consumed by rename");
-        assert_eq!(
-            std::fs::read(&dest).expect("read dest"),
-            b"MTLB-archive-v3-extended"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6094,7 +5949,7 @@ mod tests {
     fn classify_metal_cb_error_maps_apple_sdk_codes_and_ffi_error_classes() {
         use morf_hal_core::resilience::GpuErrorClass;
 
-        // Transient / lifecycle errors must NEVER mark the device lost.
+        // Transient / lifecycle errors must NEVER mark the device lost (typed FfiError::Metal).
         for code in [
             MTL_CB_ERROR_NONE,
             MTL_CB_ERROR_INTERNAL,
@@ -6108,9 +5963,13 @@ mod tests {
             -1,
         ] {
             let cls = classify_metal_cb_error(code);
-            assert_eq!(cls, MetalCbErrorClass::Transient, "code {code}");
+            assert_eq!(cls, GpuErrorClass::TransientBackend, "code {code}");
             assert_eq!(
-                cls.to_ffi_error().classify(),
+                FfiError::Metal {
+                    call: "MTLCommandBuffer",
+                    code,
+                }
+                .classify(),
                 GpuErrorClass::TransientBackend,
                 "code {code}"
             );
@@ -6118,19 +5977,70 @@ mod tests {
 
         // OutOfMemory (code 8) must route to GpuErrorClass::OutOfMemory -> shrink_caches_for_oom().
         let oom = classify_metal_cb_error(MTL_CB_ERROR_OUT_OF_MEMORY);
-        assert_eq!(oom, MetalCbErrorClass::OutOfMemory);
-        assert_eq!(oom.to_ffi_error().classify(), GpuErrorClass::OutOfMemory);
+        assert_eq!(oom, GpuErrorClass::OutOfMemory);
+        assert_eq!(
+            FfiError::Metal {
+                call: "MTLCommandBuffer",
+                code: MTL_CB_ERROR_OUT_OF_MEMORY,
+            }
+            .classify(),
+            GpuErrorClass::OutOfMemory
+        );
 
         // Only fatal device loss codes (AccessRevoked=4, DeviceRemoved=11) retire the device.
         for code in [MTL_CB_ERROR_ACCESS_REVOKED, MTL_CB_ERROR_DEVICE_REMOVED] {
             let cls = classify_metal_cb_error(code);
-            assert_eq!(cls, MetalCbErrorClass::DeviceLost, "code {code}");
+            assert_eq!(cls, GpuErrorClass::DeviceLost, "code {code}");
             assert_eq!(
-                cls.to_ffi_error().classify(),
+                FfiError::Metal {
+                    call: "MTLCommandBuffer",
+                    code,
+                }
+                .classify(),
                 GpuErrorClass::DeviceLost,
                 "code {code}"
             );
         }
+
+        // PresentOutcome parity for Metal surface/covered/drawable states.
+        assert_eq!(
+            classify_metal_present_outcome(false, false, false),
+            PresentOutcome::Shown
+        );
+        assert_eq!(
+            classify_metal_present_outcome(true, false, true),
+            PresentOutcome::Shown
+        );
+        assert_eq!(
+            classify_metal_present_outcome(true, true, false),
+            PresentOutcome::Hidden
+        );
+        assert_eq!(
+            classify_metal_present_outcome(true, false, false),
+            PresentOutcome::Retry
+        );
+
+        // Max 2D texture limits by Metal GPU family (8192 legacy vs 16384 Apple3+/Mac2+).
+        assert_eq!(metal_max_texture_dim_2d(false), 8_192);
+        assert_eq!(metal_max_texture_dim_2d(true), 16_384);
+        assert_eq!(
+            morf_hal_core::validate_texture_extent_2d(0, 16, metal_max_texture_dim_2d(true)),
+            Err(FfiError::InvalidDimensions {
+                width: 0,
+                height: 16
+            })
+        );
+        assert_eq!(
+            morf_hal_core::validate_texture_extent_2d(
+                metal_max_texture_dim_2d(false) + 1,
+                16,
+                metal_max_texture_dim_2d(false)
+            ),
+            Err(FfiError::InvalidDimensions {
+                width: 8_193,
+                height: 16
+            })
+        );
 
         // Verify nil allocation OOM strings route to GpuErrorClass::OutOfMemory.
         for msg in [

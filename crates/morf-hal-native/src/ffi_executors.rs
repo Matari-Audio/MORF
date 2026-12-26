@@ -503,6 +503,8 @@ pub struct GpuSubmitReceipt {
     /// GPU time of the most recent frame the device has finished (frames run in flight, so usually an earlier
     /// one; [`GpuPresenter::finish`] waits for this one), from timestamp queries. `None` without timestamps.
     pub gpu_ns: Option<u64>,
+    /// Presentation outcome of this frame (`Shown`, `Busy`, `Hidden`, or `Retry`).
+    pub present_outcome: crate::PresentOutcome,
 }
 
 /// The brightest colour a primitive of `frame` paints with: clip rects, path records and column spans also live in
@@ -663,6 +665,8 @@ pub struct GpuPresenter {
     adapter_filter: crate::AdapterFilter,
     /// Last configured offscreen/HDR present config so rebuilt backends preserve offscreen mode.
     present_config: Option<PresentConfig>,
+    /// Presentation outcome reported by the most recent submitted frame.
+    last_present_outcome: crate::PresentOutcome,
     #[cfg(any(
         all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
         all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
@@ -773,6 +777,7 @@ impl GpuPresenter {
             last_hw_fingerprint: None,
             adapter_filter: *filter,
             present_config: None,
+            last_present_outcome: crate::PresentOutcome::Shown,
             #[cfg(any(
                 all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
                 all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
@@ -845,6 +850,7 @@ impl GpuPresenter {
             self.device = None;
         }
         self.caps = CPU_CAPS;
+        self.last_present_outcome = crate::PresentOutcome::Shown;
     }
 
     /// Fingerprint used for failure attribution and retry gating: preserves the last real
@@ -1077,15 +1083,24 @@ impl GpuPresenter {
             GpuActiveBackend::D3d11 => "D3d11",
         }
     }
-    /// `true` when rendering runs on CPU software fallback or a software rasterizer (WARP / llvmpipe).
+    /// `true` when rendering runs on CPU software fallback or a software rasterizer
+    /// (WARP / Microsoft Basic Render / llvmpipe / lavapipe / SwiftShader / softpipe / PCI `0x1414:0x008C`).
     #[must_use]
     pub fn is_software_rasterizer(&self) -> bool {
-        self.caps.backend == GpuActiveBackend::ParallelCpu
-            || self.caps.device_name.contains("WARP")
-            || self.caps.device_name.contains("Software")
-            || self.adapter_name().contains("WARP")
-            || self.adapter_name().contains("Basic Render")
-            || self.adapter_name().contains("llvmpipe")
+        if self.caps.backend == GpuActiveBackend::ParallelCpu {
+            return true;
+        }
+        let (vendor_id, device_id) = self.adapter_pci_ids();
+        crate::AdapterFilter::is_software_adapter_identity(
+            self.adapter_name(),
+            self.caps.device_name,
+            vendor_id,
+            device_id,
+        ) || self
+            .caps
+            .device_name
+            .to_ascii_lowercase()
+            .contains("software")
     }
     /// `true` when a native GPU backend resolved to an emulated software rasterizer
     /// (e.g. D3D11 WARP or Vulkan llvmpipe) rather than either hardware GPU or MORF's native `ParallelCpu`.
@@ -1186,16 +1201,18 @@ impl GpuPresenter {
         self.gpu_device()
             .is_none_or(|dev| dev.keeps_target(viewport))
     }
-    /// Whether the last frame reached the window (see `NativeDevice::frame_was_shown`).
+    /// Structured [`crate::PresentOutcome`] of the most recent frame (`Shown`, `Busy`, `Hidden`, `Retry`).
     #[must_use]
-    pub fn frame_was_shown(&self) -> bool {
-        self.gpu_device().is_none_or(|dev| dev.frame_was_shown())
+    pub const fn last_present_outcome(&self) -> crate::PresentOutcome {
+        self.last_present_outcome
     }
-    /// Whether the last frame skipped swapchain presentation because the GPU queue was busy
-    /// (see [`morf_hal_core::GpuDevice::present_was_busy`]).
+    /// Maximum supported 2D texture dimension reported by the active device.
     #[must_use]
-    pub fn present_was_busy(&self) -> bool {
-        self.gpu_device().is_some_and(|dev| dev.present_was_busy())
+    pub fn max_texture_dim_2d(&self) -> u32 {
+        self.gpu_device()
+            .map_or(crate::GpuLimits::default().max_texture_dim_2d, |dev| {
+                dev.limits().max_texture_dim_2d
+            })
     }
     /// Sets (or with `None` disables) the offscreen HDR present pass; an attached surface always presents.
     pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
@@ -1225,9 +1242,14 @@ impl GpuPresenter {
         if width == 0 || height == 0 {
             return Err(FfiError::InvalidDimensions { width, height });
         }
-        self.gpu_device_mut()
+        let res = self
+            .gpu_device_mut()
             .ok_or(FfiError::Backend("no native presentation backend"))?
-            .attach_surface_with_alpha(surface, width, height, transparent)
+            .attach_surface_with_alpha(surface, width, height, transparent);
+        if res.is_ok() {
+            self.last_present_outcome = crate::PresentOutcome::Shown;
+        }
+        res
     }
     /// Updates swapchain transparency on an already-attached surface (rebuilding the swapchain if needed).
     pub fn set_surface_transparent(&mut self, transparent: bool) {
@@ -1240,6 +1262,7 @@ impl GpuPresenter {
         if let Some(dev) = self.gpu_device_mut() {
             dev.detach_surface();
         }
+        self.last_present_outcome = crate::PresentOutcome::Shown;
     }
 
     /// Overrides the on-disk pipeline cache directory (`VkPipelineCache`, `MTLBinaryArchive`, or
@@ -1267,12 +1290,8 @@ impl GpuPresenter {
 
     /// Registers (or replaces, by id) an atlas texture on the active device and the CPU verifier.
     pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
-        if desc.width == 0 || desc.height == 0 {
-            return Err(FfiError::InvalidDimensions {
-                width: desc.width,
-                height: desc.height,
-            });
-        }
+        let max_dim = self.max_texture_dim_2d();
+        crate::validate_texture_extent_2d(desc.width, desc.height, max_dim)?;
         if desc.id == AtlasTextureId::GLYPH_CURVES {
             self.glyph_cache.invalidate();
         }
@@ -1755,6 +1774,7 @@ impl GpuPresenter {
             copied_bytes: 0,
             gpu_ns: None,
             direct: false,
+            present_outcome: crate::PresentOutcome::Shown,
             damage_px: match frame.damage {
                 FrameDamage::Full => u64::from(w) * u64::from(h),
                 FrameDamage::None => 0,
@@ -1774,48 +1794,43 @@ impl GpuPresenter {
             all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
             all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
         ))]
-        if let Some(dev) = self.device.as_deref_mut() {
-            if !stream.is_empty() || !self.record_copies.is_empty() || dev.has_pending_compute() {
-                let ssbo = [
-                    (slices[0].offset_bytes, prim_len),
-                    (slices[1].offset_bytes, style_len),
-                ];
-                let (has_clip, has_stroke_grad) = frame_spec(prims, frame.styles);
-                dev.set_glyph_bake(bake_spec);
-                dev.set_frame_spec(has_clip, has_stroke_grad);
-                dev.set_damage_tiles(match frame.damage {
-                    FrameDamage::Tiles { ref rects, len } => &rects[..len],
-                    _ => &[],
-                });
-                let exec = FrameExecDesc {
-                    stream: &stream,
-                    ssbo,
-                    record_copies: &self.record_copies,
-                    atlas: frame.atlas_uploads,
-                    clear_color: frame.clear_color,
-                    viewport: frame.viewport,
-                    hdr_peak: hdr_peak(frame),
-                    damage: damage_bounds(&frame.damage),
-                    shaders: frame.shaders,
-                    fx: &eff_fx,
-                };
-                let res = GpuDevice::execute_frame(dev, &exec);
-                if res.is_err() {
-                    if bake_spec.is_some() || had_curve_upload || clear_glyph_atlas {
-                        self.glyph_cache.invalidate();
-                    } else {
-                        self.glyph_cache.discard_staged();
-                    }
+        if let Some(dev) = self.device.as_deref_mut()
+            && (!stream.is_empty() || !self.record_copies.is_empty() || dev.has_pending_compute())
+        {
+            let ssbo = [
+                (slices[0].offset_bytes, prim_len),
+                (slices[1].offset_bytes, style_len),
+            ];
+            let (has_clip, has_stroke_grad) = frame_spec(prims, frame.styles);
+            dev.set_glyph_bake(bake_spec);
+            dev.set_frame_spec(has_clip, has_stroke_grad);
+            dev.set_damage_tiles(match frame.damage {
+                FrameDamage::Tiles { ref rects, len } => &rects[..len],
+                _ => &[],
+            });
+            let exec = FrameExecDesc {
+                stream: &stream,
+                ssbo,
+                record_copies: &self.record_copies,
+                atlas: frame.atlas_uploads,
+                clear_color: frame.clear_color,
+                viewport: frame.viewport,
+                hdr_peak: hdr_peak(frame),
+                damage: damage_bounds(&frame.damage),
+                shaders: frame.shaders,
+                fx: &eff_fx,
+            };
+            let res = GpuDevice::execute_frame(dev, &exec);
+            if res.is_err() {
+                if bake_spec.is_some() || had_curve_upload || clear_glyph_atlas {
+                    self.glyph_cache.invalidate();
+                } else {
+                    self.glyph_cache.discard_staged();
                 }
-                result = Some(res);
-                (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
-                    (true, dev.last_gpu_ns(), dev.direct());
-            } else if dev.mark_empty_frame_dispatched() {
-                // Empty/no-op frame on D3D11: mark hardware_dispatched so the editor does not
-                // misclassify it as gpu.submit_not_dispatched and drop the swapchain.
-                (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
-                    (true, dev.last_gpu_ns(), dev.direct());
             }
+            result = Some(res);
+            (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
+                (true, dev.last_gpu_ns(), dev.direct());
         }
         if result.is_none() && !stream.is_empty() {
             if self.require_gpu || gpu_required() {
@@ -1840,24 +1855,36 @@ impl GpuPresenter {
         // The CPU path finishes here; Vulkan keeps at most two frames in flight and waits for a slot's previous
         // frame before reusing it, so by the time this ring slot comes round again (three frames on) it is free.
         self.ring.signal_gpu_completed(epoch);
+        let non_presenting = matches!(frame.damage, FrameDamage::None) || stream.is_empty();
         match result {
             None => {
                 self.glyph_cache.commit_staged();
+                let outcome = resolve_non_presenting_outcome(self.last_present_outcome);
+                receipt.present_outcome = outcome;
+                self.last_present_outcome = outcome;
                 Ok(receipt)
             }
             Some(Ok(st)) => {
                 self.glyph_cache.commit_staged();
+                let outcome = if non_presenting {
+                    resolve_non_presenting_outcome(self.last_present_outcome)
+                } else {
+                    st.present_outcome
+                };
                 (
                     receipt.draw_calls,
                     receipt.atlas_uploads,
                     receipt.atlas_bytes,
                     receipt.copied_bytes,
+                    receipt.present_outcome,
                 ) = (
                     st.draw_calls,
                     st.atlas_uploads,
                     st.atlas_bytes,
                     st.copied_bytes,
+                    outcome,
                 );
+                self.last_present_outcome = outcome;
                 Ok(receipt)
             }
             Some(Err(e)) => {
@@ -1921,6 +1948,7 @@ impl GpuPresenter {
             gpu_ns: None,
             damage_px: 0,
             direct: false,
+            present_outcome: crate::PresentOutcome::Shown,
         })
     }
 }
@@ -2129,6 +2157,17 @@ fn merge_frame_effects<'a>(
     }
 }
 
+/// Preserves sticky `Hidden` / `Retry` outcomes across non-presenting (`FrameDamage::None` or
+/// empty-stream) frames so upload/compute-only ticks never clear `unseen_retry`, while clearing
+/// transient `Busy` back to `Shown`.
+#[inline]
+const fn resolve_non_presenting_outcome(prev: crate::PresentOutcome) -> crate::PresentOutcome {
+    match prev {
+        crate::PresentOutcome::Hidden | crate::PresentOutcome::Retry => prev,
+        crate::PresentOutcome::Shown | crate::PresentOutcome::Busy => crate::PresentOutcome::Shown,
+    }
+}
+
 #[cfg(test)]
 mod backdrop_merge_tests {
     use super::*;
@@ -2232,5 +2271,63 @@ mod backdrop_merge_tests {
             .submit_frame_effects(&frame, &fx)
             .expect("mixed backdrops must submit without error");
         assert_eq!(receipt.primitive_count, 2);
+    }
+
+    #[test]
+    fn non_presenting_frame_preserves_sticky_hidden_and_retry_outcomes() {
+        use crate::PresentOutcome;
+        // Pure state-transition rule: sticky Hidden/Retry survive non-presenting frames; Busy clears to Shown.
+        assert_eq!(
+            resolve_non_presenting_outcome(PresentOutcome::Hidden),
+            PresentOutcome::Hidden
+        );
+        assert_eq!(
+            resolve_non_presenting_outcome(PresentOutcome::Retry),
+            PresentOutcome::Retry
+        );
+        assert_eq!(
+            resolve_non_presenting_outcome(PresentOutcome::Busy),
+            PresentOutcome::Shown
+        );
+        assert_eq!(
+            resolve_non_presenting_outcome(PresentOutcome::Shown),
+            PresentOutcome::Shown
+        );
+
+        let mut presenter = GpuPresenter::probe();
+        let idle = GpuFrame {
+            damage: FrameDamage::None,
+            prims: &[],
+            styles: &[],
+            atlas_uploads: &[],
+            viewport: [64, 64],
+            clear_color: None,
+            shaders: &[],
+        };
+        let upload_records = [morf_gpu::GpuStyle::default()];
+        let uploads = [crate::RecordUpload {
+            dst_slot: 0,
+            records: &upload_records,
+        }];
+
+        // Empty FrameDamage::None AND upload-only FrameDamage::None both preserve Hidden & Retry.
+        for sticky in [PresentOutcome::Hidden, PresentOutcome::Retry] {
+            presenter.last_present_outcome = sticky;
+            let r1 = presenter.submit_frame(&idle).expect("idle submit");
+            assert_eq!(r1.present_outcome, sticky);
+            assert_eq!(presenter.last_present_outcome(), sticky);
+
+            let r2 = presenter
+                .submit_frame_full(&idle, &uploads, &crate::GpuFrameEffects::EMPTY)
+                .expect("upload-only non-presenting submit");
+            assert_eq!(r2.present_outcome, sticky);
+            assert_eq!(presenter.last_present_outcome(), sticky);
+        }
+
+        // Transient Busy clears to Shown on a non-presenting frame.
+        presenter.last_present_outcome = PresentOutcome::Busy;
+        let r3 = presenter.submit_frame(&idle).expect("idle after busy");
+        assert_eq!(r3.present_outcome, PresentOutcome::Shown);
+        assert_eq!(presenter.last_present_outcome(), PresentOutcome::Shown);
     }
 }

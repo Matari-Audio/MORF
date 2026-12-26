@@ -557,27 +557,6 @@ fn timestamp_period(props: &vk::PhysicalDeviceProperties) -> f32 {
 
 static CACHE_DIR_OVERRIDE: std::sync::Mutex<Option<Option<std::path::PathBuf>>> =
     std::sync::Mutex::new(None);
-static CACHE_TMP_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static NEXT_THREAD_TAG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-
-thread_local! {
-    static THREAD_TAG: u64 = NEXT_THREAD_TAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-}
-
-/// Generates a process-, thread-, and sequence-unique sibling temp file path `<name>.tmp.<pid>.<tid>.<seq>`
-/// so concurrent plugin instances saving `VkPipelineCache` in one host process never race on atomic rename.
-#[must_use]
-pub fn unique_cache_tmp_path(path: &std::path::Path) -> std::path::PathBuf {
-    let pid = std::process::id();
-    let tid = THREAD_TAG.with(|&id| id);
-    let seq = CACHE_TMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let mut name = path
-        .file_name()
-        .map(std::ffi::OsString::from)
-        .unwrap_or_else(|| std::ffi::OsString::from("vk-pso"));
-    name.push(format!(".tmp.{pid}.{tid}.{seq}"));
-    path.with_file_name(name)
-}
 
 /// Overrides the on-disk directory used for `VkPipelineCache` persistence without mutating process env vars.
 /// `Some(Some(dir))` uses `dir`, `Some(None)` disables disk persistence, and `None` restores default lookup.
@@ -683,23 +662,6 @@ fn adapter_memory_bytes(device_type: DeviceType, heaps: &[vk::MemoryHeap]) -> (u
         device_local
     };
     (vram_bytes, shared_bytes)
-}
-
-/// Validates 2D image extents against `VkPhysicalDeviceLimits::maxImageDimension2D` before
-/// calling `vkCreateImage` so oversized requests fail cleanly without a Vulkan VUID violation.
-const fn validate_image_extent_2d(
-    width: u32,
-    height: u32,
-    max_image_dimension2_d: u32,
-) -> Result<(), FfiError> {
-    if width == 0
-        || height == 0
-        || width > max_image_dimension2_d
-        || height > max_image_dimension2_d
-    {
-        return Err(FfiError::InvalidDimensions { width, height });
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1111,6 +1073,7 @@ struct PresentOut {
     swap: Option<u32>,
     sems: [vk::Semaphore; 2],
     area: [u32; 4],
+    outcome: morf_hal_core::PresentOutcome,
 }
 
 /// Cached Vulkan 1.1 `VkRenderPass` (keyed by `(format, load_op)`) and `VkFramebuffer` (keyed by `view`)
@@ -1359,7 +1322,7 @@ pub struct VulkanDevice {
     pipeline_cache: vk::PipelineCache,
     pipeline_cache_path: Option<std::path::PathBuf>,
     pipeline_cache_loaded_bytes: usize,
-    pipeline_cache_dirty: core::cell::Cell<bool>,
+    pipeline_cache_tracker: core::cell::Cell<morf_hal_core::cache::CacheSaveTracker>,
     stroke_pipes: Vec<(vk::Format, u32, vk::Pipeline)>,
     stroke_cov_pipe: vk::Pipeline,
     glyph_atlas: VulkanImage,
@@ -1728,7 +1691,9 @@ impl VulkanDevice {
             pipeline_cache: vk::PipelineCache::null(),
             pipeline_cache_path: None,
             pipeline_cache_loaded_bytes: 0,
-            pipeline_cache_dirty: core::cell::Cell::new(false),
+            pipeline_cache_tracker: core::cell::Cell::new(
+                morf_hal_core::cache::CacheSaveTracker::new(),
+            ),
             stroke_pipes: Vec::new(),
             stroke_cov_pipe: vk::Pipeline::null(),
             glyph_atlas: VulkanImage::default(),
@@ -2535,15 +2500,27 @@ impl VulkanDevice {
             .and_then(|p| std::fs::read(p).ok())
             .filter(|b| b.len() <= (64 << 20))
             .unwrap_or_default();
-        let mut pcci = vk::PipelineCacheCreateInfo::default();
-        if !initial.is_empty() {
-            pcci = pcci.initial_data(&initial);
-        }
-        // SAFETY: stack create-info; `initial` outlives the call and the driver validates its own header/UUID.
-        self.pipeline_cache = vk_res("vkCreatePipelineCache", unsafe {
-            d.create_pipeline_cache(&pcci, None)
-        })?;
-        self.pipeline_cache_loaded_bytes = initial.len();
+        let create_cache = |data: &[u8]| {
+            let mut pcci = vk::PipelineCacheCreateInfo::default();
+            if !data.is_empty() {
+                pcci = pcci.initial_data(data);
+            }
+            // SAFETY: stack create-info; `data` outlives the call and the driver validates its own header/UUID.
+            unsafe { d.create_pipeline_cache(&pcci, None) }
+        };
+        let (cache, loaded_bytes) = if initial.is_empty() {
+            (vk_res("vkCreatePipelineCache", create_cache(&[]))?, 0)
+        } else {
+            match create_cache(&initial) {
+                Ok(c) => (c, initial.len()),
+                Err(_) => {
+                    // Corrupt or driver-rejected initial cache blob: fall back cleanly to an empty cache.
+                    (vk_res("vkCreatePipelineCache", create_cache(&[]))?, 0)
+                }
+            }
+        };
+        self.pipeline_cache = cache;
+        self.pipeline_cache_loaded_bytes = loaded_bytes;
         Ok(())
     }
 
@@ -2595,15 +2572,30 @@ impl VulkanDevice {
         }
         if let Ok(d) = self.dev() {
             let d = d.clone();
-            self.save_pipeline_cache(&d);
+            self.save_pipeline_cache(&d, false);
         }
         Ok(())
     }
 
-    fn save_pipeline_cache(&self, d: &ash::Device) {
-        if self.pipeline_cache.is_null() || !self.pipeline_cache_dirty.get() {
+    pub(super) fn mark_pipeline_cache_dirty(&self) {
+        let mut tracker = self.pipeline_cache_tracker.get();
+        tracker.mark_dirty();
+        self.pipeline_cache_tracker.set(tracker);
+    }
+
+    fn save_pipeline_cache(&self, d: &ash::Device, force: bool) {
+        if self.pipeline_cache.is_null() {
             return;
         }
+        let mut tracker = self.pipeline_cache_tracker.get();
+        let pending_gen = if force {
+            tracker.pending_generation_force()
+        } else {
+            tracker.pending_generation()
+        };
+        let Some(generation) = pending_gen else {
+            return;
+        };
         let Some(path) = self.pipeline_cache_path.as_ref() else {
             return;
         };
@@ -2614,21 +2606,9 @@ impl VulkanDevice {
         if data.is_empty() {
             return;
         }
-        if self.pipeline_cache_loaded_bytes > 0 && data.len() == self.pipeline_cache_loaded_bytes {
-            self.pipeline_cache_dirty.set(false);
-            return;
-        }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = unique_cache_tmp_path(path);
-        if std::fs::write(&tmp, &data).is_ok() {
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            } else {
-                self.pipeline_cache_dirty.set(false);
-            }
-        }
+        let wrote_ok = morf_hal_core::cache::write_cache_atomic_if_changed(path, &data).is_ok();
+        tracker.finish_attempt(generation, wrote_ok);
+        self.pipeline_cache_tracker.set(tracker);
     }
 
     /// Custom effect pipelines (`post.vert` + user effect SPIR-V, `post_pipe_layout`, opaque), cached by shader id.
@@ -2829,7 +2809,7 @@ impl VulkanDevice {
             att,
             spec_flags,
         )?;
-        self.pipeline_cache_dirty.set(true);
+        self.mark_pipeline_cache_dirty();
         Ok(pipe)
     }
 
@@ -3086,7 +3066,7 @@ impl VulkanDevice {
             }
             return Err(err);
         }
-        self.pipeline_cache_dirty.set(true);
+        self.mark_pipeline_cache_dirty();
         for (&j, &res) in jobs[..n].iter().zip(&results[..n]) {
             let (Some(job), Some(Ok(pipe))) = (j, res) else {
                 continue;
@@ -3225,7 +3205,7 @@ impl VulkanDevice {
     }
 
     pub(super) fn validate_image_extent_2d(&self, width: u32, height: u32) -> Result<(), FfiError> {
-        validate_image_extent_2d(width, height, self.max_image_dimension2_d)
+        morf_hal_core::validate_texture_extent_2d(width, height, self.max_image_dimension2_d)
     }
 
     fn create_image_in(
@@ -4432,7 +4412,7 @@ impl VulkanDevice {
         let mut fx_pool = core::mem::take(&mut self.fx_pools[k]);
         let mut pending_grows = core::mem::take(&mut self.pending_record_grows);
         let wait_stage = swapchain_wait_stage_mask(ldr);
-        let stats = self.record_submit(
+        let mut stats = self.record_submit(
             cmd,
             fence,
             out.map_or([vk::Semaphore::null(); 2], |o| o.sems),
@@ -4861,34 +4841,40 @@ impl VulkanDevice {
         {
             self.retire(old);
         }
-        match (out, &stats) {
+        match (out, &mut stats) {
             (
                 Some(PresentOut {
                     swap: Some(index),
                     sems,
                     ..
                 }),
-                Ok(_),
+                Ok(st),
             ) => {
                 // `vkQueueSubmit` succeeded and took ownership of the acquire semaphore.
                 if let Some(guard) = acquire_guard.as_mut() {
                     guard.disarm();
                 }
                 drop(acquire_guard);
-                if let Err(e) = self.queue_present(index, sems[1]) {
-                    if let Some(s) = self.swapchain.as_mut() {
-                        s.dirty = true;
+                match self.queue_present(index, sems[1]) {
+                    Ok(outcome) => {
+                        st.present_outcome = outcome;
                     }
-                    self.ages.invalidate();
-                    return Err(e);
+                    Err(e) => {
+                        if let Some(s) = self.swapchain.as_mut() {
+                            s.dirty = true;
+                        }
+                        self.ages.invalidate();
+                        return Err(e);
+                    }
                 }
             }
-            (Some(_), Ok(_)) => {
+            (Some(PresentOut { outcome, .. }), Ok(st)) => {
                 if let Some(guard) = acquire_guard.as_mut() {
                     guard.disarm();
                 }
                 drop(acquire_guard);
                 self.post.presented = true;
+                st.present_outcome = outcome;
             }
             // Any error before queue submission leaves `acquire_guard` armed; dropping it sets
             // `acquire_aborted` and `reconcile_aborted_acquire()` dirties the swapchain + ages.
@@ -5434,11 +5420,25 @@ impl VulkanDevice {
             self.reconcile_aborted_acquire();
         }
         self.ensure_post(viewport, bloom)?;
+        let mut fallback_outcome = if self.swapchain.is_some() {
+            morf_hal_core::PresentOutcome::Retry
+        } else {
+            morf_hal_core::PresentOutcome::Shown
+        };
         for attempt in 0..2 {
             let timeout = self.acquire_timeout_ns();
             let (sc_format, sc_copy_dst) = match self.swapchain.as_ref() {
                 Some(s) if !s.handle.is_null() && self.sc.is_some() => (s.format, s.copy_dst),
-                _ => break,
+                Some(s) => {
+                    if s.handle.is_null() {
+                        fallback_outcome = morf_hal_core::PresentOutcome::Hidden;
+                    }
+                    break;
+                }
+                None => {
+                    fallback_outcome = morf_hal_core::PresentOutcome::Shown;
+                    break;
+                }
             };
             // Never acquire or `vkCmdCopyImage` onto a swapchain that lost `TRANSFER_DST` or
             // changed channel order during a proactive/reactive rebuild.
@@ -5456,6 +5456,7 @@ impl VulkanDevice {
                 break;
             };
             if s.handle.is_null() {
+                fallback_outcome = morf_hal_core::PresentOutcome::Hidden;
                 break;
             }
             // SAFETY: live swapchain and unsignalled acquire semaphore of this device.
@@ -5494,6 +5495,7 @@ impl VulkanDevice {
                             swap: Some(index),
                             sems: [acquire, done],
                             area: [0, 0, extent[0], extent[1]],
+                            outcome: morf_hal_core::PresentOutcome::Shown,
                         },
                         Some(guard),
                     ));
@@ -5530,6 +5532,7 @@ impl VulkanDevice {
                 Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) => {
                     s.missed += 1;
                     s.dirty |= s.missed.is_multiple_of(MISSES_BEFORE_REBUILD);
+                    fallback_outcome = morf_hal_core::PresentOutcome::Hidden;
                     break;
                 }
                 Err(r) => return Err(self.device_loss.record_vk_err("vkAcquireNextImageKHR", r)),
@@ -5557,6 +5560,7 @@ impl VulkanDevice {
                 swap: None,
                 sems: [vk::Semaphore::null(); 2],
                 area: [0, 0, viewport[0], viewport[1]],
+                outcome: fallback_outcome,
             },
             None,
         ))
@@ -6338,9 +6342,13 @@ impl VulkanDevice {
         ))
     }
 
-    fn queue_present(&mut self, index: u32, wait: vk::Semaphore) -> Result<(), FfiError> {
+    fn queue_present(
+        &mut self,
+        index: u32,
+        wait: vk::Semaphore,
+    ) -> Result<morf_hal_core::PresentOutcome, FfiError> {
         let (Some(sc), Some(s)) = (self.sc.as_ref(), self.swapchain.as_mut()) else {
-            return Ok(());
+            return Ok(morf_hal_core::PresentOutcome::Shown);
         };
         let wait_sems = [wait];
         let swapchains = [s.handle];
@@ -6354,16 +6362,16 @@ impl VulkanDevice {
             Ok(suboptimal) => {
                 s.presents += 1;
                 s.recheck |= suboptimal;
-                Ok(())
+                Ok(morf_hal_core::PresentOutcome::Shown)
             }
             Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
                 s.surface_lost = true;
                 s.dirty = true;
-                Ok(())
+                Ok(morf_hal_core::PresentOutcome::Retry)
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 s.dirty = true;
-                Ok(())
+                Ok(morf_hal_core::PresentOutcome::Retry)
             }
             Err(r) => Err(self.device_loss.record_vk_err("vkQueuePresentKHR", r)),
         }
@@ -6561,8 +6569,10 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
         Self::is_device_lost(self)
     }
 
-    fn is_fatal_error(&self, err: &FfiError) -> bool {
-        is_fatal_vulkan_error(err)
+    fn limits(&self) -> morf_hal_core::GpuLimits {
+        morf_hal_core::GpuLimits {
+            max_texture_dim_2d: self.max_image_dimension2_d,
+        }
     }
 
     fn invalidate_swapchain(&mut self) {
@@ -6610,10 +6620,6 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
 
     fn keeps_target(&self, viewport: [u32; 2]) -> bool {
         Self::keeps_target(self, viewport)
-    }
-
-    fn frame_was_shown(&self) -> bool {
-        self.swapchain.as_ref().is_none_or(|s| s.missed == 0)
     }
 
     fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
@@ -6790,7 +6796,7 @@ impl Drop for VulkanDevice {
             .chain(self.blended_pipes.iter().map(|s| s.5))
             .chain(self.effect_shaders.iter().map(|s| s.2));
             if !self.device_loss.is_lost() {
-                self.save_pipeline_cache(&d);
+                self.save_pipeline_cache(&d, true);
                 // SAFETY: every handle below was created on `d`, is destroyed exactly once, and the device is idle.
                 unsafe {
                     let _ = self
@@ -8101,8 +8107,6 @@ fn atlas_budget_skips_zero_limit_heaps_and_tolerates_missing_reports() {
 #[cfg(test)]
 mod composite_alpha_tests {
     use super::*;
-    use std::collections::HashSet;
-    use std::path::PathBuf;
 
     #[test]
     fn pick_composite_alpha_prefers_premultiplied_when_transparent_and_opaque_otherwise() {
@@ -8440,47 +8444,6 @@ mod composite_alpha_tests {
             )
         };
         assert_eq!(dev.handle(), vk::Device::null());
-    }
-
-    #[test]
-    fn pipeline_cache_tmp_paths_are_unique_across_threads_and_calls() {
-        let base = PathBuf::from("/tmp/morf-vk-test/vk-pso-1002-744c.bin");
-        let pid_tag = format!(".tmp.{}.", std::process::id());
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let b = base.clone();
-                std::thread::spawn(move || {
-                    (0..16)
-                        .map(|_| unique_cache_tmp_path(&b))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        let mut seen = HashSet::new();
-        for h in handles {
-            for p in h.join().expect("thread") {
-                assert_eq!(p.parent(), base.parent());
-                let name = p.file_name().expect("file_name").to_string_lossy();
-                assert!(
-                    name.starts_with("vk-pso-1002-744c.bin.tmp."),
-                    "unexpected tmp format: {name}"
-                );
-                assert!(name.contains(&pid_tag), "tmp path missing pid: {name}");
-                // Expect `.tmp.<pid>.<tid>.<seq>` suffix (3 dot-separated numeric components after `.tmp.`).
-                let suffix = name.split_once(".tmp.").expect(".tmp. marker").1;
-                let parts: Vec<_> = suffix.split('.').collect();
-                assert_eq!(parts.len(), 3, "expected <pid>.<tid>.<seq>, got {suffix}");
-                assert!(
-                    parts.iter().all(|s| s.parse::<u64>().is_ok()),
-                    "non-numeric suffix {suffix}"
-                );
-                assert!(
-                    seen.insert(p),
-                    "duplicate pipeline cache temp path generated"
-                );
-            }
-        }
-        assert_eq!(seen.len(), 64);
     }
 
     #[test]
@@ -9787,23 +9750,26 @@ mod composite_alpha_tests {
         assert_eq!(ATLAS_STAGING_BYTES, 2 << 20);
 
         // 2. 2D image extent validation rejects 0 and > max_image_dimension2_d before vkCreateImage.
-        assert_eq!(validate_image_extent_2d(4096, 4096, 4096), Ok(()));
         assert_eq!(
-            validate_image_extent_2d(4097, 64, 4096),
+            morf_hal_core::validate_texture_extent_2d(4096, 4096, 4096),
+            Ok(())
+        );
+        assert_eq!(
+            morf_hal_core::validate_texture_extent_2d(4097, 64, 4096),
             Err(FfiError::InvalidDimensions {
                 width: 4097,
                 height: 64
             })
         );
         assert_eq!(
-            validate_image_extent_2d(64, 4097, 4096),
+            morf_hal_core::validate_texture_extent_2d(64, 4097, 4096),
             Err(FfiError::InvalidDimensions {
                 width: 64,
                 height: 4097
             })
         );
         assert_eq!(
-            validate_image_extent_2d(0, 64, 4096),
+            morf_hal_core::validate_texture_extent_2d(0, 64, 4096),
             Err(FfiError::InvalidDimensions {
                 width: 0,
                 height: 64
@@ -9927,5 +9893,133 @@ mod composite_alpha_tests {
         dev.ensure_staging(1024, 5 << 20).expect("grow staging");
         assert_eq!(dev.atlas_slot_bytes, 6 << 20);
         dev.finish().expect("finish");
+    }
+
+    #[test]
+    fn vulkan_limits_g1_outcomes_cache_save_and_latched_device_lost_on_real_gpu() {
+        use ash::vk::Handle as _;
+        use morf_hal_core::{FrameExecDesc, GpuDevice, PresentOutcome};
+
+        let mut dev = match VulkanDevice::new(&AdapterFilter::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                assert!(
+                    !crate::gpu_required(),
+                    "MORF_REQUIRE_GPU set but VulkanDevice::new failed: {e:?}"
+                );
+                // silent-skip-ok: no Vulkan 1.1+ hardware adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+                return;
+            }
+        };
+
+        // 1. GpuDevice::limits().max_texture_dim_2d matches the queried VkPhysicalDeviceProperties limit.
+        // SAFETY: `dev.instance` and `dev.phys` are live for the lifetime of `dev`.
+        let queried_max = unsafe { dev.instance.get_physical_device_properties(dev.phys) }
+            .limits
+            .max_image_dimension2_d;
+        assert_eq!(GpuDevice::limits(&dev).max_texture_dim_2d, queried_max);
+        assert!(queried_max >= 4096);
+
+        // 2. G1 wiring: minimized 0x0 null swapchain reports PresentOutcome::Hidden (never Shown),
+        //    and an unacquirable non-null swapchain reports PresentOutcome::Retry (never Shown).
+        dev.swapchain = Some(Swapchain {
+            requested: [64, 64],
+            ..Swapchain::default()
+        });
+        let enc = crate::CommandEncoder::with_capacity(8);
+        let stream = enc.finish().expect("empty stream");
+        let exec = FrameExecDesc {
+            stream: &stream,
+            ssbo: [(0, 0); 2],
+            record_copies: &[],
+            atlas: &[],
+            clear_color: Some([0.1, 0.2, 0.3, 1.0]),
+            viewport: [64, 64],
+            hdr_peak: 1.0,
+            damage: None,
+            shaders: &[],
+            fx: &crate::GpuFrameEffects::EMPTY,
+        };
+        let hidden_stats = GpuDevice::execute_frame(&mut dev, &exec).expect("minimized frame");
+        assert_eq!(
+            hidden_stats.present_outcome,
+            PresentOutcome::Hidden,
+            "minimized 0x0 null swapchain must report Hidden, never Shown"
+        );
+
+        // Non-null swapchain handle without an active swapchain loader takes the Retry fallback path
+        // end-to-end through execute_frame -> DispatchStats.present_outcome.
+        let saved_sc = dev.sc.take();
+        dev.swapchain = Some(Swapchain {
+            handle: vk::SwapchainKHR::from_raw(1),
+            requested: [64, 64],
+            ..Swapchain::default()
+        });
+        let retry_stats = GpuDevice::execute_frame(&mut dev, &exec).expect("retry frame");
+        assert_eq!(
+            retry_stats.present_outcome,
+            PresentOutcome::Retry,
+            "unacquirable non-null swapchain must report Retry, never Shown"
+        );
+        dev.swapchain = None;
+        dev.sc = saved_sc;
+
+        // 3. Pipeline cache save path: same-length content change overwrites, and unwritable dir
+        //    suppresses repeated per-frame retries while preserving shutdown force flush.
+        let dir =
+            std::env::temp_dir().join(format!("morf-vk-cache-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cache_path = dir.join("vk-pipeline.cache");
+        let d = dev.dev().expect("live device").clone();
+        dev.pipeline_cache_path = Some(cache_path.clone());
+        dev.mark_pipeline_cache_dirty();
+        dev.save_pipeline_cache(&d, false);
+        let original = std::fs::read(&cache_path).expect("pipeline cache written");
+        assert!(!original.is_empty());
+
+        let mut mutated = original.clone();
+        mutated[0] ^= 0x5A;
+        std::fs::write(&cache_path, &mutated).expect("seed same-length mutated cache");
+        dev.mark_pipeline_cache_dirty();
+        dev.save_pipeline_cache(&d, false);
+        assert_eq!(
+            std::fs::read(&cache_path).expect("read overwritten cache"),
+            original,
+            "same-length modified pipeline cache on disk must be overwritten"
+        );
+
+        let blocker = dir.join("regular-file-blocker");
+        std::fs::write(&blocker, b"not-a-dir").expect("create blocker file");
+        dev.pipeline_cache_path = Some(blocker.join("vk-pipeline.cache"));
+        dev.mark_pipeline_cache_dirty();
+        dev.save_pipeline_cache(&d, false);
+        let tracker = dev.pipeline_cache_tracker.get();
+        assert_eq!(
+            tracker.pending_generation(),
+            None,
+            "failed save to unwritable path must suppress per-frame retry storm"
+        );
+        assert!(
+            tracker.pending_generation_force().is_some(),
+            "failed save must stay pending for shutdown force flush"
+        );
+        dev.pipeline_cache_path = None;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 4. Default GpuDevice::is_fatal_error enforces latched is_device_lost() on non-Vulkan errors.
+        let non_vk_err = FfiError::Backend("transient staging error");
+        assert!(!dev.is_device_lost());
+        assert!(!GpuDevice::is_fatal_error(&dev, &non_vk_err));
+        dev.finish()
+            .expect("drain in-flight frames before latching fake device loss");
+        let _ = dev
+            .device_loss
+            .record_vk_err("vkQueueSubmit", vk::Result::ERROR_DEVICE_LOST);
+        assert!(dev.is_device_lost());
+        assert!(
+            GpuDevice::is_fatal_error(&dev, &non_vk_err),
+            "latched is_device_lost() must force GpuDevice::is_fatal_error() == true even on non-FfiError::Vulkan errors"
+        );
     }
 }

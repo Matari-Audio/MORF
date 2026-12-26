@@ -671,6 +671,19 @@ pub const fn classify_vulkan_result(result: i32) -> GpuErrorClass {
     }
 }
 
+/// Raw `MTLCommandBufferError` integer codes from Apple's Metal SDK (`MTLCommandBuffer.h`).
+pub const MTL_CB_ERROR_NONE: isize = 0;
+pub const MTL_CB_ERROR_INTERNAL: isize = 1;
+pub const MTL_CB_ERROR_TIMEOUT: isize = 2;
+pub const MTL_CB_ERROR_PAGE_FAULT: isize = 3;
+pub const MTL_CB_ERROR_ACCESS_REVOKED: isize = 4;
+pub const MTL_CB_ERROR_NOT_PERMITTED: isize = 7;
+pub const MTL_CB_ERROR_OUT_OF_MEMORY: isize = 8;
+pub const MTL_CB_ERROR_INVALID_RESOURCE: isize = 9;
+pub const MTL_CB_ERROR_MEMORYLESS: isize = 10;
+pub const MTL_CB_ERROR_DEVICE_REMOVED: isize = 11;
+pub const MTL_CB_ERROR_STACK_OVERFLOW: isize = 12;
+
 /// Classifies a raw DXGI / D3D11 `HRESULT` (`i32`) into a [`GpuErrorClass`].
 #[inline]
 #[must_use]
@@ -679,6 +692,17 @@ pub const fn classify_d3d11_hresult(hr: i32) -> GpuErrorClass {
         0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020 => GpuErrorClass::DeviceLost,
         0x8007_000E => GpuErrorClass::OutOfMemory,
         0x887A_0001 | 0x887A_0022 => GpuErrorClass::SwapchainOutOfDate,
+        _ => GpuErrorClass::TransientBackend,
+    }
+}
+
+/// Classifies an `NSError.code` from `MTLCommandBuffer.error` into a [`GpuErrorClass`].
+#[inline]
+#[must_use]
+pub const fn classify_metal_cb_error(code: isize) -> GpuErrorClass {
+    match code {
+        MTL_CB_ERROR_OUT_OF_MEMORY => GpuErrorClass::OutOfMemory,
+        MTL_CB_ERROR_ACCESS_REVOKED | MTL_CB_ERROR_DEVICE_REMOVED => GpuErrorClass::DeviceLost,
         _ => GpuErrorClass::TransientBackend,
     }
 }
@@ -851,8 +875,9 @@ impl GpuRetryGate {
     }
 }
 
+/// Reason why [`PresentationPolicy::select`] chose CPU software rendering over hardware GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FallbackReason {
+pub enum PresentationFallbackReason {
     UserForcedSoftware,
     SentinelTripped,
     NoHardwareAdapter,
@@ -862,7 +887,7 @@ pub enum FallbackReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentationPath {
     Hardware(&'static str),
-    SoftwareCpuFallback(FallbackReason),
+    SoftwareCpuFallback(PresentationFallbackReason),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -877,13 +902,13 @@ impl PresentationPolicy {
         preferred_backend: &'static str,
     ) -> PresentationPath {
         if user_software_mode {
-            PresentationPath::SoftwareCpuFallback(FallbackReason::UserForcedSoftware)
+            PresentationPath::SoftwareCpuFallback(PresentationFallbackReason::UserForcedSoftware)
         } else if sentinel_tripped {
-            PresentationPath::SoftwareCpuFallback(FallbackReason::SentinelTripped)
+            PresentationPath::SoftwareCpuFallback(PresentationFallbackReason::SentinelTripped)
         } else if !has_hw_adapter {
-            PresentationPath::SoftwareCpuFallback(FallbackReason::NoHardwareAdapter)
+            PresentationPath::SoftwareCpuFallback(PresentationFallbackReason::NoHardwareAdapter)
         } else if preferred_backend.is_empty() {
-            PresentationPath::SoftwareCpuFallback(FallbackReason::LegacyDriverTier1)
+            PresentationPath::SoftwareCpuFallback(PresentationFallbackReason::LegacyDriverTier1)
         } else {
             PresentationPath::Hardware(preferred_backend)
         }
