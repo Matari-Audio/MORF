@@ -13,8 +13,8 @@ use std::sync::{
 };
 
 use moose_morf::{
-    Backdrop, EditorWindows, GpuSceneEncoder, MorfEditor, NativeEvent, NativeKey, NativeMods,
-    ParentWindow, Placement, PluginEditor, PluginWindowManager, UserIntent, WindowCaps,
+    Backdrop, EditorWindows, GpuSceneEncoder, MorfEditor, NativeButton, NativeEvent, NativeKey,
+    NativeMods, ParentWindow, Placement, PluginEditor, PluginWindowManager, UserIntent, WindowCaps,
     WindowRequest,
 };
 use morf::prelude::*;
@@ -664,10 +664,14 @@ fn bug3_run_with_delivers_user_intent_and_opens_plugin_window_on_same_click_tick
     .expect("open");
     assert!(ed.tick(1.0 / 60.0).expect("init"));
     let m = NativeMods::default();
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        20.0,
+        20.0,
+        m,
+    ));
     ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, 20.0, 20.0, m));
-    ed.window_mut()
-        .push_event(NativeEvent::PointerUp(1, 20.0, 20.0, m));
+        .push_event(NativeEvent::PointerUp(NativeButton::Primary, 20.0, 20.0, m));
 
     let stop = AtomicBool::new(false);
     let step_saw_intent = AtomicBool::new(false);
@@ -757,10 +761,14 @@ fn bug4_key_claiming_view_acquires_focus_on_click_tracks_held_keys_and_forwards_
     assert_eq!(ed.window().headless_focused(), Some(false));
 
     // Clicking inside a key-claiming view acquires AND retains OS keyboard focus after mouse-up.
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        50.0,
+        50.0,
+        m,
+    ));
     ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, 50.0, 50.0, m));
-    ed.window_mut()
-        .push_event(NativeEvent::PointerUp(1, 50.0, 50.0, m));
+        .push_event(NativeEvent::PointerUp(NativeButton::Primary, 50.0, 50.0, m));
     assert!(ed.tick(1.0 / 60.0).expect("click"));
     assert_eq!(
         ed.window().headless_focused(),
@@ -831,10 +839,14 @@ fn bug4_key_claiming_view_acquires_focus_on_click_tracks_held_keys_and_forwards_
     );
 
     // Re-click inside view -> acquires focus -> press UNCLAIMED key ('r'): must release OS focus back to DAW parent.
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        50.0,
+        50.0,
+        m,
+    ));
     ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, 50.0, 50.0, m));
-    ed.window_mut()
-        .push_event(NativeEvent::PointerUp(1, 50.0, 50.0, m));
+        .push_event(NativeEvent::PointerUp(NativeButton::Primary, 50.0, 50.0, m));
     assert!(ed.tick(1.0 / 60.0).expect("reclick"));
     assert_eq!(ed.window().headless_focused(), Some(true));
     assert!(ed.driver().view_claims_any_key());

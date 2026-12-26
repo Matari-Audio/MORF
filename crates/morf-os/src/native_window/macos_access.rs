@@ -6,7 +6,7 @@
 use super::macos::{
     ensure_unique_class, screen_rect, view_of_access_element, with_view, with_view_access,
 };
-use crate::access::{AccessAction, AccessNode};
+use crate::access::{AccessAction, AccessNode, supported_actions};
 use morf_core::A11yRole;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
@@ -74,9 +74,13 @@ fn with_node<T>(element: *const AnyObject, f: impl FnOnce(&NSView, &AccessNode) 
 
 fn act(element: *const AnyObject, action: AccessAction) -> Bool {
     let done = with_node(element, |view, node| {
+        if !supported_actions(node.role, node.focusable, node.disabled).contains(&action) {
+            return false;
+        }
         with_view(view, |q| action.push_events(node, &mut q.events));
+        true
     });
-    Bool::new(done.is_some())
+    Bool::new(done.unwrap_or(false))
 }
 
 extern "C-unwind" fn frame_imp(element: *const AnyObject, _cmd: Sel) -> NSRect {
@@ -226,20 +230,24 @@ pub(super) fn children(view: &NSView) -> Retained<NSArray<AnyObject>> {
     NSArray::from_retained_slice(&list)
 }
 
-/// The control at a point on the screen.
-pub(super) fn hit(view: &NSView, at: NSPoint) -> Option<Retained<AnyObject>> {
-    let nodes: Vec<_> = with_view_access(view, |a| {
-        a.requested = true;
-        stops(&a.nodes)
+/// The control at a point on the screen, plus `true` if accessibility just transitioned to requested.
+pub(super) fn hit(view: &NSView, at: NSPoint) -> (Option<Retained<AnyObject>>, bool) {
+    let Some((nodes, newly_requested)) = with_view_access(view, |a| {
+        let newly_requested = !std::mem::replace(&mut a.requested, true);
+        let nodes = stops(&a.nodes)
             .filter_map(|n| Some((n.rect, a.elements.get(&n.id)?.clone())))
-            .collect()
-    })?;
-    nodes.into_iter().rev().find_map(|(rect, element)| {
+            .collect::<Vec<_>>();
+        (nodes, newly_requested)
+    }) else {
+        return (None, false);
+    };
+    let found = nodes.into_iter().rev().find_map(|(rect, element)| {
         let r = screen_rect(view, rect);
         let inside = (r.origin.x..r.origin.x + r.size.width).contains(&at.x)
             && (r.origin.y..r.origin.y + r.size.height).contains(&at.y);
         inside.then_some(element)
-    })
+    });
+    (found, newly_requested)
 }
 
 /// The control that has the keyboard.

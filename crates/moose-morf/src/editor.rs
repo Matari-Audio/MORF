@@ -39,8 +39,8 @@ use morf_os::dnd::{DragCoordinator, DropData, InboundDropEvent};
 use morf_os::{
     Backdrop, UserIntent, clamp_size_to_bounds,
     native_window::{
-        NativeEvent, NativeImeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow,
-        RawSurfaceHandle, WakeHandle, WindowError, WindowOpenOptions,
+        NativeButton, NativeEvent, NativeImeEvent, NativeKey, NativeMods, NativeWindow,
+        ParentWindow, RawSurfaceHandle, WakeHandle, WindowError, WindowOpenOptions,
     },
 };
 
@@ -2547,10 +2547,12 @@ impl<V: View> MorfEditor<V> {
     pub(crate) fn handle_event(&mut self, ev: NativeEvent) -> Result<bool, WindowError> {
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
-        if matches!(
-            ev,
-            NativeEvent::PointerMove(..) | NativeEvent::PointerDown(..) | NativeEvent::Wheel(..)
-        ) {
+        if matches!(ev, NativeEvent::PointerMove(..) | NativeEvent::Wheel(..))
+            || matches!(
+                ev,
+                NativeEvent::PointerDown(btn, ..) if map_button(btn).is_some()
+            )
+        {
             self.pointer_events = self.pointer_events.saturating_add(1);
         }
         match ev {
@@ -2587,6 +2589,9 @@ impl<V: View> MorfEditor<V> {
                     .push_input(self.input.moved(pos, map_mods(mods)));
             }
             NativeEvent::PointerDown(btn, x, y, mods) | NativeEvent::PointerUp(btn, x, y, mods) => {
+                let Some(mapped) = map_button(btn) else {
+                    return Ok(false);
+                };
                 let down = matches!(ev, NativeEvent::PointerDown(..));
                 if down && !self.keyboard_focused && self.driver.view_claims_any_key() {
                     self.self_releasing_focus = false;
@@ -2594,12 +2599,8 @@ impl<V: View> MorfEditor<V> {
                 }
                 self.record_intent();
                 let pos = self.to_logical_pos(x, y);
-                self.driver.push_input(self.input.button(
-                    map_button(btn),
-                    down,
-                    pos,
-                    map_mods(mods),
-                ));
+                self.driver
+                    .push_input(self.input.button(mapped, down, pos, map_mods(mods)));
             }
             NativeEvent::PointerEnter => self.driver.push_input(self.input.entered()),
             NativeEvent::PointerLeave => {
@@ -4796,11 +4797,12 @@ impl<V: View> MorfEditor<V> {
     pub fn close(self) {}
 }
 
-const fn map_button(btn: u8) -> Button {
+const fn map_button(btn: NativeButton) -> Option<Button> {
     match btn {
-        2 => Button::Middle,
-        3 => Button::Secondary,
-        _ => Button::Primary,
+        NativeButton::Primary => Some(Button::Primary),
+        NativeButton::Secondary => Some(Button::Secondary),
+        NativeButton::Middle => Some(Button::Middle),
+        NativeButton::Back | NativeButton::Forward => None,
     }
 }
 const fn map_mods(m: NativeMods) -> Mods {
@@ -5175,9 +5177,9 @@ mod tests {
     }
     fn click<V: View>(ed: &mut MorfEditor<V>, x: f32, y: f32) -> bool {
         let m = NativeMods::default();
-        ed.handle_event(NativeEvent::PointerDown(1, x, y, m))
+        ed.handle_event(NativeEvent::PointerDown(NativeButton::Primary, x, y, m))
             .expect("down");
-        ed.handle_event(NativeEvent::PointerUp(1, x, y, m))
+        ed.handle_event(NativeEvent::PointerUp(NativeButton::Primary, x, y, m))
             .expect("up");
         ed.tick(1.0 / 60.0).expect("click tick")
     }
@@ -5206,11 +5208,21 @@ mod tests {
             "expected rendered pixels past x > 500, y > 200 (got {non_bg_far})"
         );
         let m = NativeMods::default();
-        ed.handle_event(NativeEvent::PointerDown(1, 600.0, 220.0, m))
-            .expect("down");
+        ed.handle_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            600.0,
+            220.0,
+            m,
+        ))
+        .expect("down");
         assert!(ed.tick(1.0 / 60.0).expect("down tick"));
-        ed.handle_event(NativeEvent::PointerUp(1, 600.0, 220.0, m))
-            .expect("up");
+        ed.handle_event(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            600.0,
+            220.0,
+            m,
+        ))
+        .expect("up");
         assert!(ed.tick(1.0 / 60.0).expect("up tick"));
         assert_eq!(
             ed.driver().view().clicks,
@@ -5353,9 +5365,9 @@ mod tests {
             NativeMods::default(),
         );
         for ev in [
-            NativeEvent::PointerDown(1, cx, cy, m),
+            NativeEvent::PointerDown(NativeButton::Primary, cx, cy, m),
             NativeEvent::PointerMove(cx, cy - 96.0, m),
-            NativeEvent::PointerUp(1, cx, cy - 96.0, m),
+            NativeEvent::PointerUp(NativeButton::Primary, cx, cy - 96.0, m),
         ] {
             ed.handle_event(ev).expect("event");
             assert!(ed.tick(0.016).expect("tick"));
@@ -5503,19 +5515,34 @@ mod tests {
             NativeMods::default(),
         );
         assert!(click(&mut ed, r.x + 8.0, r.y + 8.0) && ed.keyboard_focused);
-        ed.handle_event(NativeEvent::PointerDown(1, 300.0, 100.0, m))
-            .expect("outside down");
+        ed.handle_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            300.0,
+            100.0,
+            m,
+        ))
+        .expect("outside down");
         let _ = ed.tick(1.0 / 60.0).expect("drag tick");
         assert!(
             ed.keyboard_focused && !ed.input.buttons.is_empty(),
             "must defer focus release while pointer button is down"
         );
-        ed.handle_event(NativeEvent::PointerUp(1, 300.0, 100.0, m))
-            .expect("outside up");
+        ed.handle_event(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            300.0,
+            100.0,
+            m,
+        ))
+        .expect("outside up");
         let _ = ed.tick(1.0 / 60.0).expect("release tick");
         assert!(!ed.keyboard_focused && ed.self_releasing_focus);
-        ed.handle_event(NativeEvent::PointerDown(1, 300.0, 100.0, m))
-            .expect("redown");
+        ed.handle_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            300.0,
+            100.0,
+            m,
+        ))
+        .expect("redown");
         ed.handle_event(NativeEvent::FocusChanged(false))
             .expect("self blur");
         assert!(
@@ -5528,8 +5555,13 @@ mod tests {
             !ed.keyboard_focused && !ed.input.buttons.is_empty(),
             "external FocusChanged(false) mid-press drops keyboard focus but keeps the press"
         );
-        ed.handle_event(NativeEvent::PointerUp(1, 300.0, 100.0, m))
-            .expect("up");
+        ed.handle_event(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            300.0,
+            100.0,
+            m,
+        ))
+        .expect("up");
         ed.handle_event(NativeEvent::FocusChanged(false))
             .expect("idle blur");
         assert!(
@@ -5546,14 +5578,14 @@ mod tests {
         let r = ed.driver().ui().rect("right_btn").expect("rect");
         let (x, y, m) = (r.x + r.w / 2.0, r.y + r.h / 2.0, NativeMods::default());
         for n in 1..=2 {
-            ed.handle_event(NativeEvent::PointerDown(1, x, y, m))
+            ed.handle_event(NativeEvent::PointerDown(NativeButton::Primary, x, y, m))
                 .expect("down");
             ed.handle_event(NativeEvent::FocusChanged(true))
                 .expect("focus in");
             let _ = ed.tick(1.0 / 60.0).expect("down tick");
             ed.handle_event(NativeEvent::FocusChanged(false))
                 .expect("wm takes focus back");
-            ed.handle_event(NativeEvent::PointerUp(1, x, y, m))
+            ed.handle_event(NativeEvent::PointerUp(NativeButton::Primary, x, y, m))
                 .expect("up");
             let _ = ed.tick(1.0 / 60.0).expect("up tick");
             assert_eq!(ed.driver().view().clicks, n, "click {n} must land");
@@ -6259,12 +6291,17 @@ mod tests {
         let _ = ed.tick(0.016);
         // Click to acquire focus on a view that claims shortcuts.
         let _ = ed.handle_event(NativeEvent::PointerDown(
-            1,
+            NativeButton::Primary,
             50.0,
             50.0,
             NativeMods::default(),
         ));
-        let _ = ed.handle_event(NativeEvent::PointerUp(1, 50.0, 50.0, NativeMods::default()));
+        let _ = ed.handle_event(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            50.0,
+            50.0,
+            NativeMods::default(),
+        ));
         assert!(
             ed.keyboard_focused,
             "clicking a shortcut-claiming view must hold keyboard focus"
@@ -6881,8 +6918,12 @@ mod tests {
             shift: true,
             ..NativeMods::default()
         };
-        ed.window_mut()
-            .push_event(NativeEvent::PointerDown(1, 50.0, 25.0, shift));
+        ed.window_mut().push_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            50.0,
+            25.0,
+            shift,
+        ));
         ed.window_mut()
             .push_ime_event(NativeImeEvent::Preedit("ni".into()));
         ed.window_mut()
@@ -8591,7 +8632,7 @@ mod tests {
         // 5. Mid-drag stationary modifier toggle + external FocusChanged(false) preserves buttons
         //    and clears stuck modifiers cleanly.
         ed.handle_event(NativeEvent::PointerDown(
-            1,
+            NativeButton::Primary,
             60.0,
             60.0,
             NativeMods::default(),
@@ -8623,8 +8664,13 @@ mod tests {
         );
 
         // Release drag, hold Ctrl again, then PointerLeave without focus/buttons must clear Ctrl.
-        ed.handle_event(NativeEvent::PointerUp(1, 60.0, 60.0, NativeMods::default()))
-            .expect("drag up");
+        ed.handle_event(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            60.0,
+            60.0,
+            NativeMods::default(),
+        ))
+        .expect("drag up");
         let _ = ed.tick(1.0 / 60.0).expect("drag up tick");
         ed.handle_event(NativeEvent::KeyPassed {
             key: NativeKey::Unknown(0x11),
@@ -9190,6 +9236,86 @@ mod tests {
             !ed.try_rebuild_gpu_backend(),
             "retired editor must refuse further rebuilds"
         );
+        ed.close();
+    }
+
+    #[test]
+    fn back_and_forward_buttons_never_alias_primary_or_abort_lmb_drag() {
+        assert_eq!(map_button(NativeButton::Primary), Some(Button::Primary));
+        assert_eq!(map_button(NativeButton::Secondary), Some(Button::Secondary));
+        assert_eq!(map_button(NativeButton::Middle), Some(Button::Middle));
+        assert_eq!(map_button(NativeButton::Back), None);
+        assert_eq!(map_button(NativeButton::Forward), None);
+
+        struct DragView {
+            clicks: usize,
+        }
+        impl View for DragView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if ui.clicked("pad") {
+                    self.clicks += 1;
+                }
+                block(200.0, 200.0).focusable().id("pad")
+            }
+        }
+
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            200,
+            200,
+            1.0,
+            "BackForward",
+            DragView { clicks: 0 },
+        )
+        .expect("open");
+        let _ = ed.tick(1.0 / 60.0).expect("initial");
+        let m = NativeMods::default();
+
+        // Back / Forward clicks must never synthesize a Primary click.
+        for side in [NativeButton::Back, NativeButton::Forward] {
+            let _ = ed.handle_event(NativeEvent::PointerMove(50.0, 50.0, m));
+            let _ = ed.handle_event(NativeEvent::PointerDown(side, 50.0, 50.0, m));
+            let _ = ed.handle_event(NativeEvent::PointerUp(side, 50.0, 50.0, m));
+            let _ = ed.tick(1.0 / 60.0).expect("tick side");
+        }
+        assert_eq!(
+            ed.driver().view().clicks,
+            0,
+            "Back/Forward must never alias Primary clicks"
+        );
+        assert!(ed.input.buttons.is_empty());
+
+        // Start a Primary LMB drag, then press & release Back/Forward mid-drag: LMB must stay held!
+        let _ = ed.handle_event(NativeEvent::PointerMove(50.0, 50.0, m));
+        let _ = ed.handle_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            50.0,
+            50.0,
+            m,
+        ));
+        let _ = ed.handle_event(NativeEvent::PointerMove(70.0, 50.0, m));
+        let _ = ed.tick(1.0 / 60.0).expect("drag start");
+        assert!(ed.input.buttons.primary);
+
+        let _ = ed.handle_event(NativeEvent::PointerDown(NativeButton::Back, 70.0, 50.0, m));
+        let _ = ed.handle_event(NativeEvent::PointerUp(NativeButton::Back, 70.0, 50.0, m));
+        let _ = ed.handle_event(NativeEvent::PointerDown(
+            NativeButton::Forward,
+            70.0,
+            50.0,
+            m,
+        ));
+        let _ = ed.handle_event(NativeEvent::PointerUp(NativeButton::Forward, 70.0, 50.0, m));
+        let _ = ed.tick(1.0 / 60.0).expect("mid-drag side buttons");
+        assert!(
+            ed.input.buttons.primary,
+            "Back/Forward press/release mid-drag must not cancel Primary LMB drag"
+        );
+
+        // Completing LMB release finishes normally.
+        let _ = ed.handle_event(NativeEvent::PointerUp(NativeButton::Primary, 70.0, 50.0, m));
+        let _ = ed.tick(1.0 / 60.0).expect("drag end");
+        assert!(!ed.input.buttons.primary);
         ed.close();
     }
 }

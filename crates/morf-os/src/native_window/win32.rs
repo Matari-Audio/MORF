@@ -1,12 +1,13 @@
 //! Native Windows Win32 window backend (`windows-sys`, dynamic `dwmapi`/`ole32`/`imm32`/`ntdll`).
 
 use super::{
-    MA_ACTIVATE, NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey,
-    NativeMods, RawSurfaceHandle, ScopeRestore, Win32UniChar, WindowError,
-    decode_win32_unicode_clipboard, is_win_modifier_vk, rgba_to_bgra, win32_apply_char_queue,
-    win32_apply_dpi_change, win32_backdrop_cap, win32_dark_mode_attr, win32_decode_unichar,
-    win32_decode_utf16_char, win32_dlg_code, win32_embedded_window_styles, win32_scale_for_dpi,
-    win32_supports_system_backdrop,
+    MA_ACTIVATE, NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent,
+    NativeInputQueue, NativeKey, NativeMods, RawSurfaceHandle, ResetReason, ScaleState,
+    ScopeRestore, Win32UniChar, WindowError, apply_pointer_reset, decode_win32_unicode_clipboard,
+    is_win_modifier_vk, rgba_to_bgra, win32_apply_char_queue, win32_backdrop_cap,
+    win32_dark_mode_attr, win32_decode_unichar, win32_decode_utf16_char, win32_dlg_code,
+    win32_embedded_window_styles, win32_scale_for_dpi, win32_supports_system_backdrop,
+    win32_xbutton,
 };
 use crate::dnd::{DropData, InboundDropEvent};
 use std::ffi::c_void;
@@ -145,12 +146,16 @@ struct CandidateForm {
     rc_area: RECT,
 }
 
+const NI_COMPOSITIONSTR: u32 = 0x0015;
+const CPS_CANCEL: u32 = 0x0004;
+
 struct Imm32 {
     get_context: unsafe extern "system" fn(Ptr) -> Ptr,
     release_context: unsafe extern "system" fn(Ptr, Ptr) -> i32,
     get_comp_string: unsafe extern "system" fn(Ptr, u32, Ptr, u32) -> i32,
     set_comp_window: Option<unsafe extern "system" fn(Ptr, *const CompositionForm) -> i32>,
     set_cand_window: Option<unsafe extern "system" fn(Ptr, *const CandidateForm) -> i32>,
+    notify_ime: Option<unsafe extern "system" fn(Ptr, u32, u32, u32) -> i32>,
 }
 
 fn imm32() -> Option<&'static Imm32> {
@@ -192,6 +197,13 @@ fn imm32() -> Option<&'static Imm32> {
                     unsafe extern "system" fn(Ptr, *const CandidateForm) -> i32,
                 >(f)
             }),
+            notify_ime:
+                GetProcAddress(h, c"ImmNotifyIME".as_ptr().cast()).map(|f| {
+                    std::mem::transmute::<
+                        FarProc,
+                        unsafe extern "system" fn(Ptr, u32, u32, u32) -> i32,
+                    >(f)
+                }),
         })
     })
     .as_ref()
@@ -229,6 +241,23 @@ fn read_imm_string(hwnd: Ptr, gcs_flag: u32) -> Option<String> {
         };
         (imm.release_context)(hwnd, himc);
         out
+    }
+}
+
+fn cancel_imm_composition(hwnd: Ptr) {
+    let Some(imm) = imm32() else {
+        return;
+    };
+    let Some(notify) = imm.notify_ime else {
+        return;
+    };
+    unsafe {
+        let himc = (imm.get_context)(hwnd);
+        if himc.is_null() {
+            return;
+        }
+        let _ = notify(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        let _ = (imm.release_context)(hwnd, himc);
     }
 }
 
@@ -965,13 +994,11 @@ struct Win32AppBarState {
 
 struct Win32State {
     events: NativeInputQueue,
-    scale: f64,
-    os_scale: f64,
-    host_override: Option<f64>,
+    scale: ScaleState,
     refresh_hz: f64,
     last_monitor: HMONITOR,
     tracking_mouse: bool,
-    captured_mask: u8,
+    buttons_down: NativeButtons,
     last_pos: (f32, f32),
     last_input_time: u32,
     lbutton_up_seq: u64,
@@ -999,6 +1026,24 @@ struct Win32State {
     wake_posted: bool,
     wake_timer_armed: bool,
     access: super::win32_access::WindowAccess,
+}
+
+impl Win32State {
+    /// Applies a reasoned input reset. Returns `true` if `PointerCancel` was emitted.
+    ///
+    /// Preserves `skip_char` on focus loss so a queued `WM_CHAR` from a host-forwarded key
+    /// cannot leak in; the next keydown resets `skip_char`.
+    fn reset_input(&mut self, reason: ResetReason) -> bool {
+        if reason.resets_keyboard() {
+            self.high_surrogate = None;
+            self.last_keydown_vk = None;
+            self.keys.clear_held();
+            if std::mem::take(&mut self.ime_composing) {
+                self.events.push_ime(NativeImeEvent::Clear);
+            }
+        }
+        apply_pointer_reset(reason, &mut self.buttons_down, false, &mut self.events)
+    }
 }
 
 fn post_win32_embedded_wake(hwnd: Ptr, st: &mut Win32State) {
@@ -1907,6 +1952,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         0x0002 => unsafe {
             remove_appbar(hwnd, ptr);
             let st = &mut *ptr;
+            let _ = st.reset_input(ResetReason::Destroyed);
             st.wake_signal.set_wake_hwnd(null_mut());
             st.embedded_wake = None;
             if st.wake_timer_armed {
@@ -1938,7 +1984,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         }
         0x0006 => {
             if (wp & 0xFFFF) == 0 {
-                unsafe { (*ptr).keys.clear_held() };
+                let _ = unsafe { &mut *ptr }.reset_input(ResetReason::FocusLost);
             }
             let registered = unsafe { (*ptr).appbar.as_ref().is_some_and(|ab| ab.registered) };
             if registered {
@@ -1950,9 +1996,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         0x001C => {
-            // WM_ACTIVATEAPP: clear held-key ownership when our process loses activation.
+            // WM_ACTIVATEAPP: clear held-key/char/IME state when our process loses activation.
             if wp == 0 {
-                unsafe { (*ptr).keys.clear_held() };
+                let _ = unsafe { &mut *ptr }.reset_input(ResetReason::FocusLost);
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
@@ -2169,9 +2215,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 let st = unsafe { &mut *ptr };
                 st.last_monitor = mon;
                 st.refresh_hz = hz;
-                if let Some(changed) =
-                    win32_apply_dpi_change(&mut st.os_scale, &mut st.scale, st.host_override, scale)
-                {
+                if let Some(changed) = st.scale.on_os_scale(scale, f64::EPSILON) {
                     st.events.push(NativeEvent::ScaleChanged(changed));
                 }
                 (st.style & 0x4000_0000 == 0, st.appbar.is_some())
@@ -2231,12 +2275,14 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         }
         0x0215 => {
             // WM_CAPTURECHANGED: emit PointerCancel when capture was stolen externally while
-            // buttons were held (normal button-up clears captured_mask before ReleaseCapture).
+            // buttons were held (normal button-up clears buttons_down before ReleaseCapture).
             let st = unsafe { &mut *ptr };
-            if st.captured_mask != 0 {
-                st.captured_mask = 0;
-                st.events.push(NativeEvent::PointerCancel);
-            }
+            let _ = apply_pointer_reset(
+                ResetReason::CaptureCancelled,
+                &mut st.buttons_down,
+                false,
+                &mut st.events,
+            );
             0
         }
         0x001F | 0x024C => {
@@ -2244,14 +2290,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             // cancel active pointer gesture & IME composition cleanly.
             let had_capture = unsafe { GetCapture() } == hwnd;
             let st = unsafe { &mut *ptr };
-            st.captured_mask = 0;
-            st.high_surrogate = None;
-            st.last_keydown_vk = None;
-            st.keys.clear_held();
-            if std::mem::take(&mut st.ime_composing) {
-                st.events.push_ime(NativeImeEvent::Clear);
+            if !st.reset_input(ResetReason::CaptureCancelled) {
+                st.events.push(NativeEvent::PointerCancel);
             }
-            st.events.push(NativeEvent::PointerCancel);
             if had_capture {
                 unsafe { ReleaseCapture() };
             }
@@ -2261,19 +2302,25 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 0
             }
         }
-        0x0201 | 0x0204 | 0x0207 => {
-            let (btn, bit) = match msg {
-                0x0201 => (1u8, 1u8),
-                0x0204 => (3, 2),
-                _ => (2, 4),
+        0x0201 | 0x0204 | 0x0207 | 0x020B => {
+            let btn = match msg {
+                0x0201 => NativeButton::Primary,
+                0x0204 => NativeButton::Secondary,
+                0x0207 => NativeButton::Middle,
+                _ => {
+                    let Some(xb) = win32_xbutton(wp) else {
+                        return 0;
+                    };
+                    xb
+                }
             };
             let ts = unsafe { GetMessageTime() as u32 };
             let (need_cap, need_focus) = {
                 let st = unsafe { &mut *ptr };
                 st.last_pos = (x, y);
                 st.last_input_time = ts;
-                let was_zero = st.captured_mask == 0;
-                st.captured_mask |= bit;
+                let was_zero = st.buttons_down.is_empty();
+                st.buttons_down.insert(btn);
                 let want_focus = msg == 0x0201
                     && win32_should_focus_on_lbutton_down(
                         st.parent,
@@ -2302,13 +2349,19 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                         .push(NativeEvent::PointerDown(btn, x, y, mods));
                 }
             }
-            0
+            if msg == 0x020B { 1 } else { 0 }
         }
-        0x0202 | 0x0205 | 0x0208 => {
-            let (btn, bit) = match msg {
-                0x0202 => (1u8, 1u8),
-                0x0205 => (3, 2),
-                _ => (2, 4),
+        0x0202 | 0x0205 | 0x0208 | 0x020C => {
+            let btn = match msg {
+                0x0202 => NativeButton::Primary,
+                0x0205 => NativeButton::Secondary,
+                0x0208 => NativeButton::Middle,
+                _ => {
+                    let Some(xb) = win32_xbutton(wp) else {
+                        return 0;
+                    };
+                    xb
+                }
             };
             let ts = unsafe { GetMessageTime() as u32 };
             let need_rel = {
@@ -2318,9 +2371,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 if msg == 0x0202 {
                     st.lbutton_up_seq = st.lbutton_up_seq.wrapping_add(1);
                 }
-                let had_cap = st.captured_mask != 0;
-                st.captured_mask &= !bit;
-                had_cap && st.captured_mask == 0
+                let had_cap = !st.buttons_down.is_empty();
+                st.buttons_down.remove(btn);
+                had_cap && st.buttons_down.is_empty()
             };
             if need_rel {
                 unsafe { ReleaseCapture() };
@@ -2334,7 +2387,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                         .push(NativeEvent::PointerUp(btn, x, y, mods));
                 }
             }
-            0
+            if msg == 0x020C { 1 } else { 0 }
         }
         0x020A | 0x020E => {
             let mods = super::win32_merge_mouse_mods(win_mods(), wp);
@@ -2350,7 +2403,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 let cpos = (cpt.x as f32, cpt.y as f32);
                 if super::win32_wheel_needs_pointer_move(
                     st.tracking_mouse,
-                    st.captured_mask,
+                    st.buttons_down.bits(),
                     st.last_pos,
                     cpos,
                 ) {
@@ -2503,7 +2556,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let (rect, scale) = {
                 let st = unsafe { &mut *ptr };
                 st.ime_composing = true;
-                (st.ime_rect, st.scale)
+                (st.ime_rect, st.scale.effective())
             };
             if let Some(r) = rect {
                 update_imm_position(hwnd, r, scale);
@@ -2555,14 +2608,14 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             0
         }
         0x0008 => {
-            let st = unsafe { &mut *ptr };
-            st.high_surrogate = None;
-            st.last_keydown_vk = None;
-            st.keys.clear_held();
-            if std::mem::take(&mut st.ime_composing) {
-                st.events.push_ime(NativeImeEvent::Clear);
+            {
+                let st = unsafe { &mut *ptr };
+                let _ = st.reset_input(ResetReason::FocusLost);
+                st.events.push(NativeEvent::FocusChanged(false));
             }
-            st.events.push(NativeEvent::FocusChanged(false));
+            // Cancel IMM composition AFTER dropping `&mut *ptr` because `ImmNotifyIME`
+            // synchronously re-enters `wnd_proc` with `WM_IME_ENDCOMPOSITION`.
+            cancel_imm_composition(hwnd);
             0
         }
         0x000F => {
@@ -2818,13 +2871,11 @@ impl Win32Window {
         let cursor = unsafe { LoadCursorW(null_mut(), 32512 as *const u16) };
         let state = Box::into_raw(Box::new(Win32State {
             events: NativeInputQueue::new(),
-            scale,
-            os_scale: scale,
-            host_override: None,
+            scale: ScaleState::new(scale),
             refresh_hz,
             last_monitor,
             tracking_mouse: false,
-            captured_mask: 0,
+            buttons_down: NativeButtons::EMPTY,
             last_pos: (0.0, 0.0),
             last_input_time: 0,
             lbutton_up_seq: 0,
@@ -2886,8 +2937,8 @@ impl Win32Window {
     pub(super) fn prepare_outbound_drag(&mut self) -> u64 {
         let had_cap = {
             let st = unsafe { &mut *self.state };
-            let had = st.captured_mask != 0;
-            st.captured_mask = 0;
+            let had = !st.buttons_down.is_empty();
+            st.buttons_down.clear();
             had
         };
         if had_cap || unsafe { GetCapture() } == self.hwnd {
@@ -2897,15 +2948,19 @@ impl Win32Window {
     }
     pub(super) fn finish_outbound_drag(&mut self, pre_up_seq: u64) {
         let st = unsafe { &mut *self.state };
-        st.captured_mask &= !1;
+        st.buttons_down.remove(NativeButton::Primary);
         if super::dnd_outbound::win32_should_synthesize_lmb_up(
             pre_up_seq,
             st.lbutton_up_seq,
             unsafe { GetKeyState(0x01) },
         ) {
             let (lx, ly) = st.last_pos;
-            st.events
-                .push(NativeEvent::PointerUp(1, lx, ly, win_mods()));
+            st.events.push(NativeEvent::PointerUp(
+                NativeButton::Primary,
+                lx,
+                ly,
+                win_mods(),
+            ));
             self.wake.wake();
         }
     }
@@ -2922,34 +2977,16 @@ impl Win32Window {
         Arc::clone(&self.wake)
     }
     pub(super) fn scale_factor(&self) -> f64 {
-        unsafe { (*self.state).scale }
+        unsafe { (*self.state).scale.effective() }
     }
     pub(super) fn set_scale(&mut self, scale: f64) {
-        if scale.is_finite() && scale > 0.0 {
-            let clamped = scale.clamp(0.25, 8.0);
-            unsafe {
-                let st = &mut *self.state;
-                st.scale = clamped;
-                if st.host_override.is_some() {
-                    st.host_override = Some(clamped);
-                }
-            }
+        unsafe {
+            let _ = (*self.state).scale.set_manual_scale(scale);
         }
     }
     pub(super) fn set_host_scale_override(&mut self, scale: Option<f64>) {
         unsafe {
-            let st = &mut *self.state;
-            match scale.filter(|s| s.is_finite() && *s > 0.0) {
-                Some(s) => {
-                    let clamped = s.clamp(0.25, 8.0);
-                    st.host_override = Some(clamped);
-                    st.scale = clamped;
-                }
-                None => {
-                    st.host_override = None;
-                    st.scale = st.os_scale;
-                }
-            }
+            let _ = (*self.state).scale.set_host_override(scale);
         }
     }
     pub(super) fn sync_configured_size(&mut self, w: u32, h: u32) {
@@ -3310,23 +3347,22 @@ impl Win32Window {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| event.raise()));
         }
     }
-    pub(super) fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
-        unsafe { &mut *self.state }.events.drain_ime_into(out);
-    }
     pub(super) fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
         let (alive, scale) = {
             let st = unsafe { &mut *self.state };
             st.ime_rect = rect;
-            (st.alive, st.scale)
+            if rect.is_none() && std::mem::take(&mut st.ime_composing) {
+                st.events.push_ime(NativeImeEvent::Clear);
+            }
+            (st.alive, st.scale.effective())
         };
-        if alive && let Some(r) = rect {
-            update_imm_position(self.hwnd, r, scale);
+        if alive {
+            if let Some(r) = rect {
+                update_imm_position(self.hwnd, r, scale);
+            } else {
+                cancel_imm_composition(self.hwnd);
+            }
         }
-    }
-    pub(super) fn poll_file_drops(&mut self, out: &mut Vec<InboundDropEvent>) {
-        unsafe { &mut *self.state }
-            .events
-            .drain_file_drops_into(out);
     }
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
         if !unsafe { (*self.state).alive } {
@@ -3375,9 +3411,10 @@ impl Win32Window {
     pub(super) fn set_min_size(&mut self, min: Option<(u32, u32)>) {
         let state = unsafe { &mut *self.state };
         state.min_logical = min.map(|(w, h)| {
+            let scale = state.scale.effective();
             (
-                (f64::from(w) / state.scale).ceil() as u32,
-                (f64::from(h) / state.scale).ceil() as u32,
+                (f64::from(w) / scale).ceil() as u32,
+                (f64::from(h) / scale).ceil() as u32,
             )
         });
     }
@@ -3390,7 +3427,7 @@ impl Win32Window {
     pub(super) fn content_logical_size(&self) -> (u32, u32) {
         let st = unsafe { &*self.state };
         let (pw, ph) = client_size(self.hwnd, st.configured_size);
-        let s = st.scale.clamp(0.25, 8.0);
+        let s = st.scale.effective();
         (
             (f64::from(pw.max(1)) / s).round().max(1.0) as u32,
             (f64::from(ph.max(1)) / s).round().max(1.0) as u32,
@@ -3441,7 +3478,7 @@ impl Win32Window {
         if !h.is_null() {
             let st = unsafe { &mut *self.state };
             st.cursor = h;
-            if st.tracking_mouse || st.captured_mask != 0 {
+            if st.tracking_mouse || !st.buttons_down.is_empty() {
                 unsafe { SetCursor(h) };
             }
         }

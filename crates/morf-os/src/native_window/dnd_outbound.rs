@@ -573,7 +573,9 @@ mod linux_impl {
         reporter: WaylandSourceReporter,
         wake: Arc<WakeFd>,
         icon: Option<WaylandDragIcon>,
+        input: *mut super::super::wayland::WlInputState,
         terminal: bool,
+        release_owed: bool,
     }
 
     impl WlOutboundSource {
@@ -581,8 +583,22 @@ mod linux_impl {
             self.terminal
         }
         #[cfg(test)]
+        pub(in super::super) fn bind_input(
+            &mut self,
+            input: *mut super::super::wayland::WlInputState,
+        ) {
+            self.input = input;
+        }
+        #[cfg(test)]
         pub(super) fn is_transfer_ready(&self) -> bool {
             self.reporter.is_transfer_ready()
+        }
+        fn release_primary_button(&mut self) {
+            if std::mem::take(&mut self.release_owed) && !self.input.is_null() {
+                // SAFETY: `WlOutboundSource` is owned by `(*input).outbound_sources` and swept
+                // during `WaylandWindow::destroy` before `input` is freed.
+                unsafe { &mut *self.input }.finish_outbound_drag_release();
+            }
         }
         pub(in super::super) fn on_send(&mut self, mime: &str, fd: OwnedFd) {
             if self.terminal {
@@ -596,16 +612,19 @@ mod linux_impl {
         }
         pub(in super::super) fn on_drop_performed(&mut self) {
             self.reporter.drop_performed();
+            self.release_primary_button();
             self.wake.wake();
         }
         pub(in super::super) fn on_dnd_finished(&mut self) {
             self.reporter.finish_linux(LinuxOutcome::Exported);
             self.terminal = true;
+            self.release_primary_button();
             self.wake.wake();
         }
         pub(in super::super) fn on_cancelled(&mut self) {
             self.reporter.finish_linux(LinuxOutcome::Cancelled);
             self.terminal = true;
+            self.release_primary_button();
             self.wake.wake();
         }
         pub(in super::super) fn retire(&mut self) {
@@ -718,6 +737,7 @@ mod linux_impl {
     }
 
     /// Sweeps terminal (or all, when `force_all`) Wayland outbound sources strictly outside C callbacks.
+    /// Returns `true` if any source was destroyed.
     pub(in super::super) fn sweep_outbound_sources(
         sources: &mut Vec<*mut WlOutboundSource>,
         mf: WlMarshalFlagsFn,
@@ -844,7 +864,9 @@ mod linux_impl {
                 reporter: WaylandSourceReporter::new(reporter),
                 wake: Arc::clone(&win.wake),
                 icon: icon_res,
+                input: win.input,
                 terminal: false,
+                release_owed: true,
             }));
             unsafe {
                 (win.proxy_add_listener)(
@@ -891,7 +913,9 @@ mod linux_impl {
             reporter: WaylandSourceReporter::new(reporter),
             wake: Arc::new(WakeFd::new()),
             icon: None,
+            input: null_mut(),
             terminal: false,
+            release_owed: true,
         }
     }
 }
@@ -1133,7 +1157,8 @@ mod tests {
         ) -> *mut c_void {
             std::ptr::null_mut()
         }
-        assert!(sweep_outbound_sources(&mut sources, dummy_mf, false) && sources.is_empty());
+        assert!(sweep_outbound_sources(&mut sources, dummy_mf, false));
+        assert!(sources.is_empty());
         let _ = std::fs::remove_file(&tmp);
     }
 

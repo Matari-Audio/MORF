@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use moose_core::editor::{Editor, RawWindowHandle, for_test_params};
 use moose_morf::plugin::{PluginEditor, PluginWindowManager};
-use moose_morf::{MorfEditor, NativeCursor, NativeEvent, NativeMods, ParentWindow};
+use moose_morf::{MorfEditor, NativeButton, NativeCursor, NativeEvent, NativeMods, ParentWindow};
 use moose_params::DynamicParams;
 use morf::prelude::{Cursor, col, row, spacer, text};
 use morf::{Ui, host::View};
@@ -137,11 +137,15 @@ fn pointer_targeting_after_resize_with_zoom_view() {
     let mods = NativeMods::default();
     ed.window_mut()
         .push_event(NativeEvent::PointerMove(px, py, mods));
-    ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, px, py, mods));
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        px,
+        py,
+        mods,
+    ));
     assert!(ed.tick(1.0 / 60.0).expect("down tick"));
     ed.window_mut()
-        .push_event(NativeEvent::PointerUp(1, px, py, mods));
+        .push_event(NativeEvent::PointerUp(NativeButton::Primary, px, py, mods));
     assert!(ed.tick(1.0 / 60.0).expect("up tick"));
     assert_eq!(
         ed.driver().view().clicks,

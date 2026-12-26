@@ -15,7 +15,7 @@ use std::thread;
 
 use moose::prelude::*;
 use moose_core::events::{Event, EventBody, EventList, TransportInfo};
-use moose_morf::{MorfEditor, NativeEvent, NativeKey, NativeMods, ParentWindow};
+use moose_morf::{MorfEditor, NativeButton, NativeEvent, NativeKey, NativeMods, ParentWindow};
 use moose_params::Params as MooseParams;
 use morf_os::native_window::NativeImeEvent;
 
@@ -198,8 +198,12 @@ fn lifecycle_resize_dpi_pointer_scroll_ime_and_active_drag_close_stress() {
     let (gx, gy) = center_of(&ed, "knob_gain");
     ed.window_mut()
         .push_event(NativeEvent::PointerMove(gx, gy, NativeMods::default()));
-    ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, gx, gy, NativeMods::default()));
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        gx,
+        gy,
+        NativeMods::default(),
+    ));
     let _ = ed.tick(1.0 / 60.0).expect("knob down");
     for step in 1..=6 {
         ed.window_mut().push_event(NativeEvent::PointerMove(
@@ -210,7 +214,7 @@ fn lifecycle_resize_dpi_pointer_scroll_ime_and_active_drag_close_stress() {
         let _ = ed.tick(1.0 / 60.0).expect("knob drag");
     }
     ed.window_mut().push_event(NativeEvent::PointerUp(
-        1,
+        NativeButton::Primary,
         gx,
         gy - 48.0,
         NativeMods::default(),
@@ -224,10 +228,18 @@ fn lifecycle_resize_dpi_pointer_scroll_ime_and_active_drag_close_stress() {
 
     // Switch to Tab 1 (Strokes & Text) and wheel-scroll the scrollable panel.
     let (t1x, t1y) = center_of(&ed, "tab_1");
-    ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, t1x, t1y, NativeMods::default()));
-    ed.window_mut()
-        .push_event(NativeEvent::PointerUp(1, t1x, t1y, NativeMods::default()));
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        t1x,
+        t1y,
+        NativeMods::default(),
+    ));
+    ed.window_mut().push_event(NativeEvent::PointerUp(
+        NativeButton::Primary,
+        t1x,
+        t1y,
+        NativeMods::default(),
+    ));
     let _ = ed.tick(1.0 / 60.0).expect("tab 1 click");
     let _ = ed.tick(1.0 / 60.0).expect("tab 1 layout");
     assert_eq!(shared.active_tab_index(), 1);
@@ -247,10 +259,18 @@ fn lifecycle_resize_dpi_pointer_scroll_ime_and_active_drag_close_stress() {
 
     // Focus note input + type + IME preedit -> clear -> commit -> Backspace.
     let (nx, ny) = center_of(&ed, "note_input");
-    ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, nx, ny, NativeMods::default()));
-    ed.window_mut()
-        .push_event(NativeEvent::PointerUp(1, nx, ny, NativeMods::default()));
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        nx,
+        ny,
+        NativeMods::default(),
+    ));
+    ed.window_mut().push_event(NativeEvent::PointerUp(
+        NativeButton::Primary,
+        nx,
+        ny,
+        NativeMods::default(),
+    ));
     let _ = ed.tick(1.0 / 60.0).expect("focus note_input");
 
     ed.window_mut().push_event(NativeEvent::KeyDown {
@@ -304,24 +324,44 @@ fn lifecycle_resize_dpi_pointer_scroll_ime_and_active_drag_close_stress() {
 
     // Toggle overlay open and close.
     let (ox, oy) = center_of(&ed, "toggle_overlay");
-    ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, ox, oy, NativeMods::default()));
-    ed.window_mut()
-        .push_event(NativeEvent::PointerUp(1, ox, oy, NativeMods::default()));
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        ox,
+        oy,
+        NativeMods::default(),
+    ));
+    ed.window_mut().push_event(NativeEvent::PointerUp(
+        NativeButton::Primary,
+        ox,
+        oy,
+        NativeMods::default(),
+    ));
     let _ = ed.tick(1.0 / 60.0).expect("overlay open");
     assert!(ed.driver().view().overlay_open());
 
     // Switch back to Tab 0 and start an active drag on knob_drive, then close MID-DRAG.
     let (t0x, t0y) = center_of(&ed, "tab_0");
-    ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, t0x, t0y, NativeMods::default()));
-    ed.window_mut()
-        .push_event(NativeEvent::PointerUp(1, t0x, t0y, NativeMods::default()));
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        t0x,
+        t0y,
+        NativeMods::default(),
+    ));
+    ed.window_mut().push_event(NativeEvent::PointerUp(
+        NativeButton::Primary,
+        t0x,
+        t0y,
+        NativeMods::default(),
+    ));
     let _ = ed.tick(1.0 / 60.0).expect("tab 0");
     let _ = ed.tick(1.0 / 60.0).expect("tab 0 layout");
     let (dx, dy) = center_of(&ed, "knob_drive");
-    ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, dx, dy, NativeMods::default()));
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        dx,
+        dy,
+        NativeMods::default(),
+    ));
     ed.window_mut().push_event(NativeEvent::PointerMove(
         dx,
         dy - 18.0,

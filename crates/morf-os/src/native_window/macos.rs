@@ -1,8 +1,9 @@
 //! Native macOS AppKit / CoreGraphics window backend (typed `objc2` / `objc2-app-kit` / `objc2-foundation` / `objc2-quartz-core`).
 
 use super::{
-    NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey, NativeMods,
-    RawSurfaceHandle, WindowError, filter_macos_event_chars, macos_key_from_parts,
+    NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue,
+    NativeKey, NativeMods, RawSurfaceHandle, ResetReason, WindowError, apply_pointer_reset,
+    filter_macos_event_chars, macos_key_from_parts, macos_other_button,
     macos_screen_rect_to_top_left, macos_top_left_to_screen_origin, macos_unique_objc_class_name,
 };
 use crate::dnd::{DropData, InboundDropEvent};
@@ -960,12 +961,6 @@ fn should_sync_layer_scale(layer_scale: f64, target_scale: f64) -> bool {
         && (!layer_scale.is_finite() || (layer_scale - target_scale).abs() > 1e-4)
 }
 
-/// Returns `true` iff an AppKit `otherMouseDown:`/`otherMouseUp:` `buttonNumber` is the middle button.
-#[inline]
-const fn is_middle_mouse_button(button_number: isize) -> bool {
-    button_number == 2
-}
-
 /// Whether `keyDown:` should be routed through AppKit's `interpretKeyEvents:` for dead keys and IME.
 #[inline]
 const fn should_route_keydown_to_ime(
@@ -1026,7 +1021,7 @@ pub(super) struct AppKitEventQueue {
     family: usize,
     cursor: NativeCursor,
     pointer_inside: bool,
-    pointer_buttons_down: u8,
+    pointer_buttons_down: NativeButtons,
     drag_event: Option<Retained<NSEvent>>,
     last_pos: (f32, f32),
     last_input_ms: u32,
@@ -1040,6 +1035,32 @@ pub(super) struct AppKitEventQueue {
     owned_panel: Option<*mut NSWindow>,
     observing_screen_params: bool,
     observing_window_resign_key: bool,
+}
+
+impl AppKitEventQueue {
+    /// Applies a reasoned input reset. Returns `true` if `PointerCancel` was emitted.
+    fn reset_input(&mut self, reason: ResetReason) -> bool {
+        let mut cancelled = false;
+        if reason.resets_keyboard() {
+            self.keys.clear_held();
+            self.mod_tracker.reset();
+            if !self.marked_text.is_empty() {
+                self.marked_text.clear();
+                self.events.push_ime(NativeImeEvent::Clear);
+            }
+        }
+        if reason.cancels_pointer() {
+            self.pointer_inside = false;
+            self.drag_event = None;
+            cancelled = apply_pointer_reset(
+                reason,
+                &mut self.pointer_buttons_down,
+                false,
+                &mut self.events,
+            );
+        }
+        cancelled
+    }
 }
 
 thread_local! {
@@ -1111,7 +1132,13 @@ extern "C-unwind" fn access_hit_test_imp(
     at: NSPoint,
 ) -> *mut AnyObject {
     // SAFETY: AppKit invokes the method with a live `NSView` receiver.
-    let hit = unsafe { view.as_ref() }.and_then(|v| super::macos_access::hit(v, at));
+    let Some(view_ref) = (unsafe { view.as_ref() }) else {
+        return view.cast_mut().cast();
+    };
+    let (hit, newly_requested) = super::macos_access::hit(view_ref, at);
+    if newly_requested {
+        wake_view(view_ref);
+    }
     hit.map_or_else(|| view.cast_mut().cast(), Retained::autorelease_ptr)
 }
 
@@ -1197,7 +1224,7 @@ fn handle_mouse_moved(view: &NSView, ev: &NSEvent) {
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
     let mods = ns_mods(ev);
     with_view(view, |q| {
-        if q.pointer_buttons_down == 0 {
+        if q.pointer_buttons_down.is_empty() {
             q.pointer_inside = true;
         }
         q.last_pos = (x, y);
@@ -1286,10 +1313,11 @@ extern "C-unwind" fn mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *const N
     let mods = ns_mods(ev);
     with_view(view, |q| {
         q.pointer_inside = true;
-        q.pointer_buttons_down |= 1 << 0;
+        q.pointer_buttons_down.insert(NativeButton::Primary);
         q.drag_event = Some(ev.retain());
         q.last_pos = (x, y);
-        q.events.push(NativeEvent::PointerDown(1, x, y, mods));
+        q.events
+            .push(NativeEvent::PointerDown(NativeButton::Primary, x, y, mods));
     });
 }
 
@@ -1316,10 +1344,11 @@ extern "C-unwind" fn mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
     let mods = ns_mods(ev);
     with_view(view, |q| {
-        q.pointer_buttons_down &= !(1 << 0);
+        q.pointer_buttons_down.remove(NativeButton::Primary);
         q.drag_event = None;
         q.last_pos = (x, y);
-        q.events.push(NativeEvent::PointerUp(1, x, y, mods));
+        q.events
+            .push(NativeEvent::PointerUp(NativeButton::Primary, x, y, mods));
     });
 }
 
@@ -1333,8 +1362,13 @@ extern "C-unwind" fn right_mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *c
     let mods = ns_mods(ev);
     with_view(view, |q| {
         q.pointer_inside = true;
-        q.pointer_buttons_down |= 1 << 2;
-        q.events.push(NativeEvent::PointerDown(3, x, y, mods));
+        q.pointer_buttons_down.insert(NativeButton::Secondary);
+        q.events.push(NativeEvent::PointerDown(
+            NativeButton::Secondary,
+            x,
+            y,
+            mods,
+        ));
     });
 }
 
@@ -1347,8 +1381,9 @@ extern "C-unwind" fn right_mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *con
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
     let mods = ns_mods(ev);
     with_view(view, |q| {
-        q.pointer_buttons_down &= !(1 << 2);
-        q.events.push(NativeEvent::PointerUp(3, x, y, mods));
+        q.pointer_buttons_down.remove(NativeButton::Secondary);
+        q.events
+            .push(NativeEvent::PointerUp(NativeButton::Secondary, x, y, mods));
     });
 }
 
@@ -1357,16 +1392,16 @@ extern "C-unwind" fn other_mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *c
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return;
     };
-    if !is_middle_mouse_button(ev.buttonNumber()) {
+    let Some(btn) = macos_other_button(ev.buttonNumber()) else {
         return;
-    }
+    };
     record_event_time(view, ev);
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
     let mods = ns_mods(ev);
     with_view(view, |q| {
         q.pointer_inside = true;
-        q.pointer_buttons_down |= 1 << 1;
-        q.events.push(NativeEvent::PointerDown(2, x, y, mods));
+        q.pointer_buttons_down.insert(btn);
+        q.events.push(NativeEvent::PointerDown(btn, x, y, mods));
     });
 }
 
@@ -1375,15 +1410,15 @@ extern "C-unwind" fn other_mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *con
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return;
     };
-    if !is_middle_mouse_button(ev.buttonNumber()) {
+    let Some(btn) = macos_other_button(ev.buttonNumber()) else {
         return;
-    }
+    };
     record_event_time(view, ev);
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
     let mods = ns_mods(ev);
     with_view(view, |q| {
-        q.pointer_buttons_down &= !(1 << 1);
-        q.events.push(NativeEvent::PointerUp(2, x, y, mods));
+        q.pointer_buttons_down.remove(btn);
+        q.events.push(NativeEvent::PointerUp(btn, x, y, mods));
     });
 }
 
@@ -1510,8 +1545,7 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
     let Some(win) = view.window() else {
         with_view(view, |q| {
             q.observing_window_resign_key = false;
-            q.keys.clear_held();
-            q.mod_tracker.reset();
+            let _ = q.reset_input(ResetReason::Unmapped);
         });
         return;
     };
@@ -1692,12 +1726,7 @@ extern "C-unwind" fn lose_focus_imp(view: *const NSView, _cmd: Sel) -> Bool {
     // SAFETY: AppKit invokes `resignFirstResponder` with a live `NSView` receiver.
     if let Some(view) = unsafe { view.as_ref() } {
         with_view(view, |q| {
-            q.keys.clear_held();
-            q.mod_tracker.reset();
-            if !q.marked_text.is_empty() {
-                q.marked_text.clear();
-                q.events.push_ime(NativeImeEvent::Clear);
-            }
+            let _ = q.reset_input(ResetReason::FocusLost);
             q.events.push(NativeEvent::FocusChanged(false));
         });
     }
@@ -1712,19 +1741,15 @@ extern "C-unwind" fn window_did_resign_key_imp(
     // SAFETY: AppKit invokes `windowDidResignKey:` with our live delegate `NSView`.
     if let Some(view) = unsafe { view.as_ref() } {
         with_view(view, |q| {
-            q.keys.clear_held();
-            q.mod_tracker.reset();
-            q.pointer_inside = false;
-            q.pointer_buttons_down = 0;
-            q.drag_event = None;
-            if !q.marked_text.is_empty() {
-                q.marked_text.clear();
-                q.events.push_ime(NativeImeEvent::Clear);
-            }
+            let cancelled = q.reset_input(ResetReason::CaptureCancelled);
             if std::mem::take(&mut q.dragging) {
                 q.events.push_file_drop(InboundDropEvent::Leave);
             }
-            q.events.push(NativeEvent::PointerCancel);
+            // macOS exception: emit `PointerCancel` unconditionally on `windowDidResignKey:`
+            // (matching AppKit sheet/modal teardown where capture can drop without a button bit).
+            if !cancelled {
+                q.events.push(NativeEvent::PointerCancel);
+            }
             q.events.push(NativeEvent::FocusChanged(false));
         });
         // Invoke AppKit after releasing the `VIEWS` borrow so re-entrant `unmarkText` is safe.
@@ -2703,7 +2728,7 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
                 family,
                 cursor: NativeCursor::Default,
                 pointer_inside: false,
-                pointer_buttons_down: 0,
+                pointer_buttons_down: NativeButtons::EMPTY,
                 drag_event: None,
                 last_pos: (0.0, 0.0),
                 last_input_ms: 0,
@@ -2764,9 +2789,93 @@ fn find_screen(mtm: MainThreadMarker, output: Option<&str>) -> Option<Retained<N
     NSScreen::mainScreen(mtm)
 }
 
+/// Exclusive ownership transfer of AppKit UI objects from an off-main-thread `Drop`/`destroy`
+/// onto the GCD main queue so `Retained<NSWindow>` / `Retained<NSView>` never drop off-main.
+struct MainThreadTeardown {
+    key: usize,
+    view: *mut NSView,
+    panel: Option<*mut NSWindow>,
+    effect_view: Option<*mut NSVisualEffectView>,
+}
+
+// SAFETY: Every pointer was produced by `Retained::into_raw` on exclusive ownership and is
+// reconstructed exactly once via `Retained::from_raw` on the AppKit main thread.
+unsafe impl Send for MainThreadTeardown {}
+
+impl MainThreadTeardown {
+    fn run(self) {
+        autoreleasepool(|_| {
+            let Self {
+                key,
+                view,
+                panel,
+                effect_view,
+            } = self;
+            // SAFETY: Called via `dispatch_on_main` on the AppKit main thread; each raw pointer
+            // came from `Retained::into_raw` with exclusive ownership.
+            let view = unsafe { Retained::from_raw(view) };
+            let panel = panel.and_then(|p| unsafe { Retained::from_raw(p) });
+            let effect_view = effect_view.and_then(|e| unsafe { Retained::from_raw(e) });
+            if let Some(view) = view {
+                teardown_appkit_on_main(key, view, panel, effect_view);
+            } else {
+                let _ = VIEWS.try_with(|views| {
+                    views.borrow_mut().remove(&key);
+                });
+            }
+        });
+    }
+}
+
+fn teardown_appkit_on_main(
+    key: usize,
+    view: Retained<NSView>,
+    panel: Option<Retained<NSWindow>>,
+    effect_view: Option<Retained<NSVisualEffectView>>,
+) {
+    autoreleasepool(|_| {
+        // Invalidate Rust callback state first so no nested AppKit notification during
+        // close/removeFromSuperview can observe half-torn-down state.
+        let (was_observing_screen, was_observing_resign) = VIEWS
+            .try_with(|views| {
+                views
+                    .borrow_mut()
+                    .remove(&key)
+                    .map_or((false, false), |mut q| {
+                        q.owned_panel = None;
+                        q.drag_event = None;
+                        q.event_waker = None;
+                        (q.observing_screen_params, q.observing_window_resign_key)
+                    })
+            })
+            .unwrap_or((false, false));
+        if was_observing_screen {
+            unregister_screen_params_observer(&view);
+        }
+        if was_observing_resign {
+            unregister_window_resign_key_observer(&view);
+        }
+        view.unregisterDraggedTypes();
+        let areas = view.trackingAreas();
+        for area in areas.iter() {
+            view.removeTrackingArea(&area);
+        }
+        drop(effect_view);
+        if let Some(panel) = panel {
+            if let Some(pwin) = panel.parentWindow() {
+                pwin.removeChildWindow(&panel);
+            }
+            panel.setDelegate(None);
+            panel.close();
+        }
+        view.removeFromSuperview();
+        drop(view);
+    });
+}
+
 #[derive(Debug)]
 pub(super) struct AppKitWindow {
-    view: Retained<NSView>,
+    view: Option<Retained<NSView>>,
     parent: Option<NonNull<NSView>>,
     panel: Option<Retained<NSWindow>>,
     family: usize,
@@ -2856,7 +2965,7 @@ impl AppKitWindow {
                     q.observing_screen_params = observing;
                 });
                 let mut docked = Self {
-                    view,
+                    view: Some(view),
                     parent: None,
                     panel: Some(win),
                     family,
@@ -2926,7 +3035,7 @@ impl AppKitWindow {
                 win.setDelegate(Some(view_as_window_delegate(&view)));
                 win.setContentView(Some(&view));
                 let mut standalone_win = Self {
-                    view,
+                    view: Some(view),
                     parent: None,
                     panel: Some(win),
                     family,
@@ -2953,8 +3062,8 @@ impl AppKitWindow {
                 let scale = scr
                     .as_deref()
                     .map_or(1.0, |s| s.backingScaleFactor().clamp(0.25, 8.0));
-                let lw = (f64::from(w) / scale).max(1.0);
-                let lh = (f64::from(h) / scale).max(1.0);
+                let lw = f64::from(w.max(1));
+                let lh = f64::from(h.max(1));
                 let (fx, fy) = scr.as_deref().map_or((100.0, 100.0), |s| {
                     let vf = s.visibleFrame();
                     (
@@ -2987,7 +3096,7 @@ impl AppKitWindow {
                 win.setDelegate(Some(view_as_window_delegate(&view)));
                 win.setContentView(Some(&view));
                 let mut floating = Self {
-                    view,
+                    view: Some(view),
                     parent: None,
                     panel: Some(win),
                     family,
@@ -3021,7 +3130,7 @@ impl AppKitWindow {
             setup_view(&view, scale, family, true);
             parent_view.addSubview(&view);
             Ok(Self {
-                view,
+                view: Some(view),
                 parent: Some(parent_ptr),
                 panel: None,
                 family,
@@ -3050,12 +3159,15 @@ impl AppKitWindow {
             self.granted_backdrop = crate::Backdrop::Opaque;
             return crate::Backdrop::Opaque;
         };
+        let Some(view) = self.view.as_deref() else {
+            return self.granted_backdrop;
+        };
         let granted = crate::Backdrop::grant(requested, self.window_caps());
-        let mtm = self.view.mtm();
+        let mtm = view.mtm();
         autoreleasepool(|_| {
             if self.effect_view.take().is_some() {
-                self.view.removeFromSuperview();
-                panel.setContentView(Some(&self.view));
+                view.removeFromSuperview();
+                panel.setContentView(Some(view));
             }
             if granted == crate::Backdrop::Opaque {
                 panel.setOpaque(true);
@@ -3064,7 +3176,7 @@ impl AppKitWindow {
                 panel.setOpaque(false);
                 panel.setBackgroundColor(Some(&NSColor::clearColor()));
                 if granted == crate::Backdrop::Frosted {
-                    let bounds = self.view.bounds();
+                    let bounds = view.bounds();
                     let vev =
                         NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), bounds);
                     vev.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
@@ -3072,10 +3184,10 @@ impl AppKitWindow {
                     let mask = NSAutoresizingMaskOptions::ViewWidthSizable
                         | NSAutoresizingMaskOptions::ViewHeightSizable;
                     vev.setAutoresizingMask(mask);
-                    self.view.setAutoresizingMask(mask);
-                    self.view.removeFromSuperview();
+                    view.setAutoresizingMask(mask);
+                    view.removeFromSuperview();
                     panel.setContentView(Some(&vev));
-                    vev.addSubview(&self.view);
+                    vev.addSubview(view);
                     self.effect_view = Some(vev);
                 }
             }
@@ -3094,15 +3206,16 @@ impl AppKitWindow {
 
     pub(super) fn set_dock_thickness(&mut self, thickness_px: u32) -> Option<(u32, u32)> {
         require_main_thread("set_dock_thickness")?;
+        let view = self.view.as_deref()?;
         let panel = self.panel.as_deref()?;
         let opts = self.dock_options.as_mut()?;
         opts.thickness_px = super::dock::clamp_dock_thickness(thickness_px);
         let updated = opts.clone();
         let (edge, clamped_px, output) =
             (updated.edge, updated.thickness_px, updated.output.clone());
-        with_view(&self.view, |q| q.dock = Some(updated));
-        let mtm = self.view.mtm();
-        let s = view_scale(&self.view);
+        with_view(view, |q| q.dock = Some(updated));
+        let mtm = view.mtm();
+        let s = view_scale(view);
         autoreleasepool(|_| {
             let scr = panel
                 .screen()
@@ -3114,7 +3227,7 @@ impl AppKitWindow {
                 (vf.origin.x, vf.origin.y, vf.size.width, vf.size.height),
             );
             panel.setFrame_display(NSRect::new(NSPoint::new(fx, fy), NSSize::new(fw, fh)), true);
-            self.view.setFrameSize(NSSize::new(fw, fh));
+            view.setFrameSize(NSSize::new(fw, fh));
             Some((
                 (fw * s).round().max(1.0) as u32,
                 (fh * s).round().max(1.0) as u32,
@@ -3130,24 +3243,32 @@ impl AppKitWindow {
         if let Some(waker) = &waker {
             self.wake.set_pump_waker(waker.clone());
         }
-        with_view(&self.view, |q| q.event_waker = waker);
+        if let Some(view) = self.view.as_deref() {
+            with_view(view, |q| q.event_waker = waker);
+        }
     }
 
     pub(super) fn scale_factor(&self) -> f64 {
         if require_main_thread("scale_factor").is_none() {
             return 1.0;
         }
-        view_scale(&self.view)
+        let Some(view) = self.view.as_deref() else {
+            return 1.0;
+        };
+        view_scale(view)
     }
 
     pub(super) fn set_scale(&mut self, scale: f64) {
         if require_main_thread("set_scale").is_none() {
             return;
         }
+        let Some(view) = self.view.as_deref() else {
+            return;
+        };
         if scale.is_finite() && scale > 0.0 {
             let clamped = scale.clamp(0.25, 8.0);
-            with_view(&self.view, |q| q.scale = clamped);
-            if let Some(layer) = self.view.layer() {
+            with_view(view, |q| q.scale = clamped);
+            if let Some(layer) = view.layer() {
                 layer.setContentsScale(clamped);
             }
         }
@@ -3158,14 +3279,20 @@ impl AppKitWindow {
             return;
         }
         let scale = self.scale_factor().max(1.0);
-        if let Some(layer) = self.view.layer() {
+        if let Some(layer) = self.view.as_deref().and_then(|v| v.layer()) {
             layer.setContentsScale(scale);
         }
         let _ = (w, h);
     }
 
     pub(super) fn last_input_stamp(&self) -> (u32, u32) {
-        (0, with_view(&self.view, |q| q.last_input_ms).unwrap_or(0))
+        (
+            0,
+            self.view
+                .as_deref()
+                .and_then(|v| with_view(v, |q| q.last_input_ms))
+                .unwrap_or(0),
+        )
     }
 
     pub(super) fn refresh_hz(&self) -> f64 {
@@ -3177,7 +3304,12 @@ impl AppKitWindow {
                 .panel
                 .as_deref()
                 .and_then(|p| p.screen())
-                .or_else(|| self.view.window().and_then(|w| w.screen()))
+                .or_else(|| {
+                    self.view
+                        .as_deref()
+                        .and_then(|v| v.window())
+                        .and_then(|w| w.screen())
+                })
                 .or_else(|| NSScreen::mainScreen(mtm));
             if let Some(scr) = scr.as_deref()
                 && scr.respondsToSelector(sel!(maximumFramesPerSecond))
@@ -3220,7 +3352,10 @@ impl AppKitWindow {
         if require_main_thread("initial_size").is_none() {
             return (1, 1);
         }
-        let r = self.view.bounds();
+        let Some(view) = self.view.as_deref() else {
+            return (1, 1);
+        };
+        let r = view.bounds();
         let s = self.scale_factor();
         (
             (r.size.width * s).round().max(1.0) as u32,
@@ -3245,13 +3380,14 @@ impl AppKitWindow {
         if require_main_thread("set_visible").is_none() {
             return;
         }
-        let Some(panel) = self.panel.as_deref() else {
-            return;
-        };
-        if visible {
-            panel.orderFront(None);
-        } else {
-            panel.orderOut(None);
+        if let Some(panel) = self.panel.as_deref() {
+            if visible {
+                panel.orderFront(None);
+            } else {
+                panel.orderOut(None);
+            }
+        } else if let Some(view) = self.view.as_deref() {
+            view.setHidden(!visible);
         }
     }
 
@@ -3274,7 +3410,12 @@ impl AppKitWindow {
                 .panel
                 .as_deref()
                 .and_then(|p| p.screen())
-                .or_else(|| self.view.window().and_then(|w| w.screen()))
+                .or_else(|| {
+                    self.view
+                        .as_deref()
+                        .and_then(|v| v.window())
+                        .and_then(|w| w.screen())
+                })
                 .or_else(|| NSScreen::mainScreen(mtm))?;
             let vf = scr.visibleFrame();
             if vf.size.width <= 0.0 || vf.size.height <= 0.0 {
@@ -3304,6 +3445,9 @@ impl AppKitWindow {
         let Some(mtm) = require_main_thread("open_top_level") else {
             return Err(WindowError::WindowCreateFailed);
         };
+        let Some(self_view) = self.view.as_deref() else {
+            return Err(WindowError::WindowCreateFailed);
+        };
         autoreleasepool(|_| {
             let caps = self.window_caps();
             let granted = crate::Backdrop::grant(req.backdrop, caps);
@@ -3316,9 +3460,9 @@ impl AppKitWindow {
             ));
             let (lw, lh) =
                 crate::clamp_size_to_bounds(req.size, req.min_size, None, Some((wa.2, wa.3)));
-            let editor = if let Some(win) = self.view.window() {
-                let rect = self.view.bounds();
-                let origin = self.view.convertPoint_toView(
+            let editor = if let Some(win) = self_view.window() {
+                let rect = self_view.bounds();
+                let origin = self_view.convertPoint_toView(
                     NSPoint::new(rect.origin.x, rect.origin.y + rect.size.height),
                     None,
                 );
@@ -3350,7 +3494,7 @@ impl AppKitWindow {
             panel.setHidesOnDeactivate(false);
             let panel: Retained<NSWindow> = Retained::into_super(panel);
             panel.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenAuxiliary);
-            let scale = query_scale(&self.view);
+            let scale = query_scale(self_view);
             let view_rect = NSRect::new(
                 NSPoint::new(0.0, 0.0),
                 NSSize::new(f64::from(lw), f64::from(lh)),
@@ -3366,12 +3510,12 @@ impl AppKitWindow {
                 f64::from(req.min_size.1.max(1)),
             ));
             panel.setContentView(Some(&view));
-            if let Some(parent_win) = self.view.window() {
+            if let Some(parent_win) = self_view.window() {
                 // SAFETY: both `parent_win` and `panel` are live main-thread `NSWindow`s.
                 unsafe { parent_win.addChildWindow_ordered(&panel, NSWindowOrderingMode::Above) };
             }
             let mut child = Self {
-                view,
+                view: Some(view),
                 parent: None,
                 panel: Some(panel),
                 family: self.family,
@@ -3397,14 +3541,18 @@ impl AppKitWindow {
     }
 
     pub(super) fn raw_surface_handle(&self) -> Option<RawSurfaceHandle> {
+        let view = self.view.as_ref()?;
         Some(RawSurfaceHandle::Metal {
-            ns_view: Retained::as_ptr(&self.view) as usize,
+            ns_view: Retained::as_ptr(view) as usize,
         })
     }
 
     pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
+        let Some(view) = self.view.as_deref() else {
+            return;
+        };
         let hosted = self.parent.is_some();
-        with_view(&self.view, |q| {
+        with_view(view, |q| {
             q.field_claim = claims.field;
             q.keys.set(claims, hosted);
         });
@@ -3414,6 +3562,9 @@ impl AppKitWindow {
         if require_main_thread("set_keyboard_focus").is_none() {
             return false;
         }
+        let Some(view) = self.view.as_deref() else {
+            return false;
+        };
         let view_is_first_responder = |win: &NSWindow, view: &NSView| -> bool {
             win.firstResponder().is_some_and(|fr| {
                 std::ptr::eq(
@@ -3422,25 +3573,29 @@ impl AppKitWindow {
                 )
             })
         };
-        let Some(win) = self.view.window() else {
+        let Some(win) = view.window() else {
             if !focused {
-                with_view(&self.view, |q| q.keys.clear_held());
+                with_view(view, |q| {
+                    let _ = q.reset_input(ResetReason::FocusLost);
+                });
             }
             return false;
         };
         if focused {
-            win.makeFirstResponder(Some(&self.view)) && view_is_first_responder(&win, &self.view)
+            win.makeFirstResponder(Some(view)) && view_is_first_responder(&win, view)
         } else {
-            // SAFETY: `self.view` is a live main-thread `NSView`; `superview()` returns a retained
+            // SAFETY: `view` is a live main-thread `NSView`; `superview()` returns a retained
             // reference to its current live superview (avoiding stale raw host view pointers).
-            let resigned = if let Some(superview) = unsafe { self.view.superview() } {
+            let resigned = if let Some(superview) = unsafe { view.superview() } {
                 win.makeFirstResponder(Some(&superview)) || win.makeFirstResponder(None)
             } else {
                 win.makeFirstResponder(None)
             };
-            let still_focused = !resigned && view_is_first_responder(&win, &self.view);
+            let still_focused = !resigned && view_is_first_responder(&win, view);
             if !still_focused {
-                with_view(&self.view, |q| q.keys.clear_held());
+                with_view(view, |q| {
+                    let _ = q.reset_input(ResetReason::FocusLost);
+                });
             }
             still_focused
         }
@@ -3545,48 +3700,44 @@ impl AppKitWindow {
         if require_main_thread("poll_events").is_none() {
             return;
         }
-        with_view(&self.view, |q| q.events.drain_into(out));
+        if let Some(view) = self.view.as_deref() {
+            with_view(view, |q| q.events.drain_into(out));
+        }
     }
 
     pub(super) fn access_requested(&self) -> bool {
-        with_view_access(&self.view, |a| a.requested).unwrap_or(false)
+        self.view
+            .as_deref()
+            .and_then(|v| with_view_access(v, |a| a.requested))
+            .unwrap_or(false)
     }
 
     pub(super) fn set_access_nodes(&mut self, nodes: Vec<crate::AccessNode>) {
-        super::macos_access::set_nodes(&self.view, nodes);
-    }
-
-    pub(super) fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
-        if require_main_thread("poll_ime_events").is_none() {
-            return;
+        if let Some(view) = self.view.as_deref() {
+            super::macos_access::set_nodes(view, nodes);
         }
-        with_view(&self.view, |q| q.events.drain_ime_into(out));
     }
 
     pub(super) fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
         if require_main_thread("set_ime_cursor_rect").is_none() {
             return;
         }
-        with_view(&self.view, |q| {
+        let Some(view) = self.view.as_deref() else {
+            return;
+        };
+        with_view(view, |q| {
             q.ime_rect = rect;
             if rect.is_none() && !q.marked_text.is_empty() {
                 q.marked_text.clear();
                 q.events.push_ime(NativeImeEvent::Clear);
             }
         });
-        if let Some(ic) = self.view.inputContext() {
+        if let Some(ic) = view.inputContext() {
             if rect.is_none() {
                 ic.discardMarkedText();
             }
             ic.invalidateCharacterCoordinates();
         }
-    }
-
-    pub(super) fn poll_file_drops(&mut self, out: &mut Vec<InboundDropEvent>) {
-        if require_main_thread("poll_file_drops").is_none() {
-            return;
-        }
-        with_view(&self.view, |q| q.events.drain_file_drops_into(out));
     }
 
     pub(super) fn present_rgba8(
@@ -3651,7 +3802,7 @@ impl AppKitWindow {
                 }
                 return Err(WindowError::PresentFailed);
             }
-            let res = if let Some(layer) = self.view.layer() {
+            let res = if let Some(layer) = self.view.as_deref().and_then(|v| v.layer()) {
                 // SAFETY: `CGImageRef` is toll-free bridged to `id` (`AnyObject`) for `CALayer.contents`;
                 // `CALayer` retains the image on assignment. Do NOT call `setNeedsDisplay` afterward,
                 // which tells Core Animation to discard directly assigned `.contents`.
@@ -3730,7 +3881,10 @@ impl AppKitWindow {
         if require_main_thread("content_logical_size").is_none() {
             return (1, 1);
         }
-        let sz = self.view.bounds().size;
+        let Some(view) = self.view.as_deref() else {
+            return (1, 1);
+        };
+        let sz = view.bounds().size;
         (
             sz.width.round().max(1.0) as u32,
             sz.height.round().max(1.0) as u32,
@@ -3741,7 +3895,10 @@ impl AppKitWindow {
         if require_main_thread("center_child").is_none() {
             return;
         }
-        let subviews = self.view.subviews();
+        let Some(view) = self.view.as_deref() else {
+            return;
+        };
+        let subviews = view.subviews();
         let Some(child) = subviews.iter().next() else {
             return;
         };
@@ -3750,7 +3907,7 @@ impl AppKitWindow {
             | NSAutoresizingMaskOptions::ViewMinYMargin
             | NSAutoresizingMaskOptions::ViewMaxYMargin;
         child.setAutoresizingMask(mask);
-        let bounds = self.view.bounds();
+        let bounds = view.bounds();
         let cw = f64::from(child_logical_size.0.max(1));
         let ch = f64::from(child_logical_size.1.max(1));
         let x = ((bounds.size.width - cw) * 0.5).max(0.0).floor();
@@ -3790,11 +3947,11 @@ impl AppKitWindow {
         let size = NSSize::new(f64::from(w) / scale, f64::from(h) / scale);
         if let Some(panel) = self.panel.as_deref() {
             panel.setContentSize(size);
-        } else {
-            if self.view.frame().origin != NSPoint::ZERO {
-                self.view.setFrameOrigin(NSPoint::ZERO);
+        } else if let Some(view) = self.view.as_deref() {
+            if view.frame().origin != NSPoint::ZERO {
+                view.setFrameOrigin(NSPoint::ZERO);
             }
-            self.view.setFrameSize(size);
+            view.setFrameSize(size);
         }
     }
 
@@ -3802,11 +3959,14 @@ impl AppKitWindow {
         if require_main_thread("set_cursor").is_none() {
             return;
         }
-        let apply_now = with_view(&self.view, |q| {
+        let Some(view) = self.view.as_deref() else {
+            return;
+        };
+        let apply_now = with_view(view, |q| {
             q.cursor = cursor;
             should_apply_cursor_immediately(
                 q.pointer_inside,
-                q.drag_event.is_some() || q.pointer_buttons_down != 0,
+                q.drag_event.is_some() || !q.pointer_buttons_down.is_empty(),
             )
         })
         .unwrap_or(false);
@@ -3815,8 +3975,8 @@ impl AppKitWindow {
             // cursor-rect updates), without clobbering the host DAW's cursor when outside.
             appkit_cursor(cursor).set();
         }
-        if let Some(window) = self.view.window() {
-            window.invalidateCursorRectsForView(&self.view);
+        if let Some(window) = view.window() {
+            window.invalidateCursorRectsForView(view);
         }
     }
 
@@ -3831,10 +3991,15 @@ impl AppKitWindow {
                 std::io::Error::other("AppKit outbound drag must start on the main thread"),
             )));
         }
-        let mtm = self.view.mtm();
+        let Some(view) = self.view.as_deref() else {
+            return Err(OutboundStartErr::Rejected(
+                ticket.reject(std::io::Error::other("AppKit window has been destroyed")),
+            ));
+        };
+        let mtm = view.mtm();
         autoreleasepool(|_| {
-            let ev = with_view(&self.view, |q| {
-                q.pointer_buttons_down = 0;
+            let ev = with_view(view, |q| {
+                q.pointer_buttons_down.clear();
                 q.drag_event.take()
             })
             .flatten()
@@ -3860,11 +4025,11 @@ impl AppKitWindow {
             };
             let result = ticket.start(&mut matari_audio_drag_and_drop::NativeRuntime, origin);
             drop(ev);
-            with_view(&self.view, |q| {
+            with_view(view, |q| {
                 q.drag_event = None;
                 let (lx, ly) = q.last_pos;
                 q.events.extend([
-                    NativeEvent::PointerUp(1, lx, ly, NativeMods::default()),
+                    NativeEvent::PointerUp(NativeButton::Primary, lx, ly, NativeMods::default()),
                     NativeEvent::PointerLeave,
                 ]);
             });
@@ -3880,54 +4045,28 @@ impl AppKitWindow {
         self.destroyed = true;
         self.wake.detach();
         self.parent = None;
-        let key = view_key(&self.view);
-        if require_main_thread("destroy").is_none() {
-            // Avoid calling AppKit off the main thread; clear the main-thread VIEWS map so any
-            // subsequent Objective-C message sent to the view sees a detached entry instead of UAF.
-            let _ = dispatch_on_main(move || {
-                let _ = VIEWS.try_with(|views| {
-                    views.borrow_mut().remove(&key);
-                });
-            });
+        let panel = self.panel.take();
+        let effect_view = self.effect_view.take();
+        let Some(view) = self.view.take() else {
+            return;
+        };
+        let key = view_key(&view);
+        if MainThreadMarker::new().is_none() {
+            // Move AppKit view/panel/effect_view ownership onto the main queue so `Retained<NSWindow>`
+            // and `Retained<NSView>` never release on a background thread (and avoid debug_assert in
+            // `require_main_thread`).
+            let teardown = MainThreadTeardown {
+                key,
+                view: Retained::into_raw(view),
+                panel: panel.map(Retained::into_raw),
+                effect_view: effect_view.map(Retained::into_raw),
+            };
+            // If the main runloop is unavailable (process teardown), deliberately leak the raw
+            // pointers rather than releasing `NSWindow`/`NSView` off the AppKit main thread.
+            let _ = dispatch_on_main(move || teardown.run());
             return;
         }
-        autoreleasepool(|_| {
-            // Invalidate Rust callback state first so no nested AppKit notification during
-            // close/removeFromSuperview can observe half-torn-down state.
-            let (was_observing_screen, was_observing_resign) = VIEWS
-                .try_with(|views| {
-                    views
-                        .borrow_mut()
-                        .remove(&key)
-                        .map_or((false, false), |mut q| {
-                            q.owned_panel = None;
-                            q.drag_event = None;
-                            q.event_waker = None;
-                            (q.observing_screen_params, q.observing_window_resign_key)
-                        })
-                })
-                .unwrap_or((false, false));
-            if was_observing_screen {
-                unregister_screen_params_observer(&self.view);
-            }
-            if was_observing_resign {
-                unregister_window_resign_key_observer(&self.view);
-            }
-            self.view.unregisterDraggedTypes();
-            let areas = self.view.trackingAreas();
-            for area in areas.iter() {
-                self.view.removeTrackingArea(&area);
-            }
-            self.effect_view = None;
-            if let Some(panel) = self.panel.take() {
-                if let Some(pwin) = panel.parentWindow() {
-                    pwin.removeChildWindow(&panel);
-                }
-                panel.setDelegate(None);
-                panel.close();
-            }
-            self.view.removeFromSuperview();
-        });
+        teardown_appkit_on_main(key, view, panel, effect_view);
     }
 }
 
@@ -4074,11 +4213,12 @@ mod tests {
         assert!(!should_sync_layer_scale(1.0, f64::NAN));
         assert!(should_sync_layer_scale(f64::NAN, 2.0));
 
-        assert!(!is_middle_mouse_button(0));
-        assert!(!is_middle_mouse_button(1));
-        assert!(is_middle_mouse_button(2));
-        assert!(!is_middle_mouse_button(3));
-        assert!(!is_middle_mouse_button(4));
+        assert_eq!(macos_other_button(0), None);
+        assert_eq!(macos_other_button(1), None);
+        assert_eq!(macos_other_button(2), Some(NativeButton::Middle));
+        assert_eq!(macos_other_button(3), Some(NativeButton::Back));
+        assert_eq!(macos_other_button(4), Some(NativeButton::Forward));
+        assert_eq!(macos_other_button(5), None);
 
         assert!(!should_apply_cursor_immediately(false, false));
         assert!(should_apply_cursor_immediately(true, false));

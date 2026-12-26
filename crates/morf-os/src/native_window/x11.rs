@@ -8,8 +8,9 @@ use super::linux_sys::{
     poll_many_fds_detailed_with_disc, poll_two_fds, x11_keysym, x11_mods,
 };
 use super::{
-    NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey, NativeMods,
-    RawSurfaceHandle, WindowError, rgba_to_bgra,
+    NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue,
+    NativeKey, NativeMods, RawSurfaceHandle, ResetReason, ScaleState, WindowError,
+    apply_pointer_reset, rgba_to_bgra, x11_button,
 };
 use std::ffi::{CStr, c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use std::os::fd::AsRawFd;
@@ -452,36 +453,6 @@ fn parse_xft_dpi(rm: *const c_char) -> f64 {
         }
     }
     1.0
-}
-
-/// Applies a root `RESOURCE_MANAGER` (`Xft.dpi`) update on X11.
-/// Embedded DAW child windows (`is_embedded == true`) keep `os_dpi = 1.0` and suppress `ScaleChanged`;
-/// top-level windows update `os_dpi` and emit `ScaleChanged` unless an explicit `host_override` is active.
-pub(super) fn x11_apply_root_dpi_change(
-    os_dpi: &mut f64,
-    scale: &mut f64,
-    host_override: Option<f64>,
-    is_embedded: bool,
-    new_xft_scale: f64,
-) -> Option<f64> {
-    if is_embedded {
-        *os_dpi = 1.0;
-        return None;
-    }
-    if !new_xft_scale.is_finite() || new_xft_scale <= 0.0 {
-        return None;
-    }
-    let clamped = new_xft_scale.clamp(0.25, 8.0);
-    *os_dpi = clamped;
-    if host_override.is_some() {
-        return None;
-    }
-    if (*scale - clamped).abs() > 1e-4 {
-        *scale = clamped;
-        Some(clamped)
-    } else {
-        None
-    }
 }
 
 fn x11_key_to_keysym(key: NativeKey) -> c_ulong {
@@ -1839,9 +1810,7 @@ pub(super) struct X11Window {
     visual: Ptr,
     depth: c_uint,
     colormap: c_ulong,
-    scale: f64,
-    os_dpi: f64,
-    host_override: Option<f64>,
+    scale_state: ScaleState,
     refresh_hz: f64,
     /// The host sizes this window itself; parent and echoed geometry events are stale by then.
     host_sized: bool,
@@ -1891,6 +1860,8 @@ pub(super) struct X11Window {
     pub(super) cur_cursor: c_ulong,
     last_cursor: Option<NativeCursor>,
     last_input_time: u32,
+    last_pos: (f32, f32),
+    buttons_down: NativeButtons,
     last_press: Option<matari_audio_drag_and_drop::X11PointerEvent>,
     x11rb_conn: Option<Box<x11rb::rust_connection::RustConnection>>,
     outbound_drag: Option<matari_audio_drag_and_drop::X11Session>,
@@ -1958,6 +1929,7 @@ pub(super) struct X11Window {
     filter_event: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_int>,
     set_ic_focus: Option<unsafe extern "C" fn(Ptr)>,
     unset_ic_focus: Option<unsafe extern "C" fn(Ptr)>,
+    reset_ic: Option<unsafe extern "C" fn(Ptr) -> *mut c_char>,
     destroy_ic: Option<unsafe extern "C" fn(Ptr)>,
     close_im: Option<unsafe extern "C" fn(Ptr) -> c_int>,
     set_ic_values: Option<XSetIcValuesFn>,
@@ -2014,7 +1986,7 @@ impl std::fmt::Debug for X11Window {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("X11Window")
             .field("win", &self.win)
-            .field("scale", &self.scale)
+            .field("scale", &self.scale_state.effective())
             .field("refresh_hz", &self.refresh_hz)
             .finish()
     }
@@ -2425,6 +2397,12 @@ impl X11Window {
         );
         let set_ic_focus = opt_sym!(lib, "XSetICFocus", unsafe extern "C" fn(Ptr));
         let unset_ic_focus = opt_sym!(lib, "XUnsetICFocus", unsafe extern "C" fn(Ptr));
+        let reset_ic = opt_sym!(
+            lib,
+            "Xutf8ResetIC",
+            unsafe extern "C" fn(Ptr) -> *mut c_char
+        )
+        .or_else(|| opt_sym!(lib, "XmbResetIC", unsafe extern "C" fn(Ptr) -> *mut c_char));
         let destroy_ic = opt_sym!(lib, "XDestroyIC", unsafe extern "C" fn(Ptr));
         let close_im = opt_sym!(lib, "XCloseIM", unsafe extern "C" fn(Ptr) -> c_int);
         let set_ic_values = opt_sym!(lib, "XSetICValues", XSetIcValuesFn);
@@ -3135,9 +3113,7 @@ impl X11Window {
             visual,
             depth,
             colormap,
-            scale,
-            os_dpi,
-            host_override: None,
+            scale_state: ScaleState::new(os_dpi),
             refresh_hz,
             host_sized: false,
             cur_w: w,
@@ -3186,6 +3162,8 @@ impl X11Window {
             cur_cursor: 0,
             last_cursor: None,
             last_input_time: 0,
+            last_pos: (0.0, 0.0),
+            buttons_down: NativeButtons::EMPTY,
             last_press: None,
             x11rb_conn: None,
             outbound_drag: None,
@@ -3229,6 +3207,7 @@ impl X11Window {
             filter_event,
             set_ic_focus,
             unset_ic_focus,
+            reset_ic,
             destroy_ic,
             close_im,
             set_ic_values,
@@ -3441,7 +3420,7 @@ impl X11Window {
     ) -> Result<(Self, crate::Backdrop), WindowError> {
         let caps = self.window_caps();
         let granted = crate::Backdrop::grant(req.backdrop, caps);
-        let wa = self.work_area_for_scale(self.scale).unwrap_or((
+        let wa = self.work_area_for_scale(self.scale_factor()).unwrap_or((
             0,
             0,
             crate::FALLBACK_WORK_AREA.0,
@@ -3466,7 +3445,7 @@ impl X11Window {
                 )
             };
         }
-        let s = self.scale.clamp(0.25, 8.0);
+        let s = self.scale_factor();
         let ed_rect = (
             (f64::from(ex) / s).round() as i32,
             (f64::from(ey) / s).round() as i32,
@@ -3556,11 +3535,7 @@ impl X11Window {
     }
 
     pub(super) fn content_logical_size(&self) -> (u32, u32) {
-        let s = if self.scale.is_finite() && self.scale > 0.0 {
-            self.scale.clamp(0.25, 8.0)
-        } else {
-            1.0
-        };
+        let s = self.scale_factor();
         (
             (f64::from(self.cur_w.max(1)) / s).round().max(1.0) as u32,
             (f64::from(self.cur_h.max(1)) / s).round().max(1.0) as u32,
@@ -3623,11 +3598,7 @@ impl X11Window {
             hints.max_w = w;
             hints.max_h = h;
         } else {
-            let scale = if self.scale.is_finite() && self.scale > 0.0 {
-                self.scale.clamp(0.25, 8.0)
-            } else {
-                1.0
-            };
+            let scale = self.scale_factor();
             let to_phys = |v: u32| -> c_int {
                 if v == 0 || v == u32::MAX {
                     0
@@ -3842,7 +3813,7 @@ impl X11Window {
         let s = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
-            self.scale.max(1.0)
+            self.scale_factor().max(1.0)
         };
         let mut phys: Option<(i32, i32, u32, u32)> = None;
         if self.atom_workarea != 0
@@ -3931,29 +3902,13 @@ impl X11Window {
         }
     }
     pub(super) fn scale_factor(&self) -> f64 {
-        self.scale
+        self.scale_state.effective()
     }
     pub(super) fn set_scale(&mut self, scale: f64) {
-        if scale.is_finite() && scale > 0.0 {
-            let clamped = scale.clamp(0.25, 8.0);
-            self.scale = clamped;
-            if self.host_override.is_some() {
-                self.host_override = Some(clamped);
-            }
-        }
+        let _ = self.scale_state.set_manual_scale(scale);
     }
     pub(super) fn set_host_scale_override(&mut self, scale: Option<f64>) {
-        match scale.filter(|s| s.is_finite() && *s > 0.0) {
-            Some(s) => {
-                let clamped = s.clamp(0.25, 8.0);
-                self.host_override = Some(clamped);
-                self.scale = clamped;
-            }
-            None => {
-                self.host_override = None;
-                self.scale = self.os_dpi;
-            }
-        }
+        let _ = self.scale_state.set_host_override(scale);
     }
     pub(super) fn refresh_hz(&self) -> f64 {
         self.refresh_hz
@@ -3961,23 +3916,23 @@ impl X11Window {
     pub(super) fn wake_fd(&self) -> Arc<WakeFd> {
         Arc::clone(&self.wake)
     }
-    pub(super) fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
-        self.pump_x11_events();
-        self.queued.drain_ime_into(out);
-    }
     pub(super) fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
-        if self.destroyed || self.disconnected || self.xic.is_null() {
+        if self.destroyed || self.disconnected {
             return;
         }
         let Some(rect) = rect else {
+            self.reset_xic_preedit();
             return;
         };
+        if self.xic.is_null() {
+            return;
+        }
         let (Some(set_ic), Some(va), Some(xf)) =
             (self.set_ic_values, self.va_create_nested_list, self.xfree)
         else {
             return;
         };
-        let s = self.scale.clamp(0.25, 8.0);
+        let s = self.scale_factor();
         let spot = XPoint {
             x: (f64::from(rect.x) * s)
                 .round()
@@ -4489,11 +4444,39 @@ impl X11Window {
         Some(self.pressed_keys.swap_remove(pos).1)
     }
 
-    fn clear_input_state(&mut self) {
-        self.pending_repeat_key = None;
-        self.keys.clear_held();
-        self.mod_tracker.clear();
-        self.pressed_keys.clear();
+    fn reset_xic_preedit(&mut self) {
+        if !self.xic.is_null()
+            && let Some(reset_fn) = self.reset_ic
+        {
+            // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`; any non-null buffer
+            // returned by `Xutf8ResetIC` / `XmbResetIC` is Xlib-allocated and freed via `XFree`.
+            let buf = unsafe { reset_fn(self.xic) };
+            if !buf.is_null()
+                && let Some(xf) = self.xfree
+            {
+                unsafe { xf(buf.cast()) };
+            }
+        }
+        if !self.ime_state.is_null() {
+            // SAFETY: `self.ime_state` is owned by `self` and accessed on the UI thread.
+            unsafe { &mut *self.ime_state }.clear();
+            self.flush_ime_state_into_queued();
+        }
+    }
+
+    fn reset_input(&mut self, reason: ResetReason) {
+        if reason.resets_keyboard() {
+            self.pending_repeat_key = None;
+            self.keys.clear_held();
+            self.mod_tracker.clear();
+            self.pressed_keys.clear();
+            if !self.ime_state.is_null() {
+                // SAFETY: `self.ime_state` is owned by `self` and accessed on the UI thread.
+                unsafe { &mut *self.ime_state }.clear();
+                self.flush_ime_state_into_queued();
+            }
+        }
+        let _ = apply_pointer_reset(reason, &mut self.buttons_down, false, &mut self.queued);
     }
 
     pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
@@ -4501,7 +4484,7 @@ impl X11Window {
             return;
         }
         if !focused {
-            self.clear_input_state();
+            self.reset_input(ResetReason::FocusLost);
         } else if self.parent != 0 {
             self.send_xembed_request_focus();
         }
@@ -4575,8 +4558,14 @@ impl X11Window {
                 Ok(Some(ev)) => {
                     if let Some((x, y, state)) = super::dnd_outbound::x11_lmb_release_event(&ev) {
                         self.outbound_drag_lmb_released = true;
-                        self.queued
-                            .push(NativeEvent::PointerUp(1, x, y, x11_mods(state)));
+                        self.last_pos = (x, y);
+                        self.buttons_down.remove(NativeButton::Primary);
+                        self.queued.push(NativeEvent::PointerUp(
+                            NativeButton::Primary,
+                            x,
+                            y,
+                            x11_mods(state),
+                        ));
                     }
                     match session.handle_event(conn, &ev) {
                         Ok(matari_audio_drag_and_drop::X11SessionStatus::Active) => {}
@@ -4602,17 +4591,26 @@ impl X11Window {
             }
         }
         if finished {
-            if !self.outbound_drag_lmb_released {
-                // When a Hyprland Wayland drag finishes outside XWayland, X11 never delivers
-                // `ButtonRelease`; emit a synthetic primary release so MORF's button/drag state
-                // never stays latched down after the drag completes.
-                self.queued
-                    .push(NativeEvent::PointerUp(1, 0.0, 0.0, NativeMods::default()));
-            }
-            self.outbound_drag = None;
-            self.outbound_drag_lmb_released = false;
-            self.wake.wake();
+            self.finish_outbound_drag();
         }
+    }
+
+    fn finish_outbound_drag(&mut self) {
+        if !self.outbound_drag_lmb_released {
+            // When a Hyprland Wayland drag finishes outside XWayland, X11 never delivers
+            // `ButtonRelease`; emit a synthetic primary release at the last pointer position
+            // so MORF's button/drag state never stays latched down after the drag completes.
+            self.buttons_down.remove(NativeButton::Primary);
+            self.queued.push(NativeEvent::PointerUp(
+                NativeButton::Primary,
+                self.last_pos.0,
+                self.last_pos.1,
+                NativeMods::default(),
+            ));
+        }
+        self.outbound_drag = None;
+        self.outbound_drag_lmb_released = false;
+        self.wake.wake();
     }
     pub(super) fn has_pending_events(&mut self) -> bool {
         if self.close_pending
@@ -5168,11 +5166,6 @@ impl X11Window {
         false
     }
 
-    pub(super) fn poll_file_drops(&mut self, out: &mut Vec<crate::dnd::InboundDropEvent>) {
-        self.pump_x11_events();
-        self.queued.drain_file_drops_into(out);
-    }
-
     fn flush_ime_state_into_queued(&mut self) {
         if !self.ime_state.is_null() {
             let st = unsafe { &mut *self.ime_state };
@@ -5287,14 +5280,9 @@ impl X11Window {
             if ev_type == 28 && ev_win == self.root_win && self.atom_rm != 0 {
                 let prop_ev = unsafe { &*(&ev as *const XEventBuf).cast::<XPropertyEvent>() };
                 if prop_ev.atom == self.atom_rm
+                    && self.parent == 0
                     && let Some(new_scale) = self.read_root_scale()
-                    && let Some(changed) = x11_apply_root_dpi_change(
-                        &mut self.os_dpi,
-                        &mut self.scale,
-                        self.host_override,
-                        self.parent != 0,
-                        new_scale,
-                    )
+                    && let Some(changed) = self.scale_state.on_os_scale(new_scale, 1e-4)
                 {
                     self.queued.push(NativeEvent::ScaleChanged(changed));
                     if self.standalone {
@@ -5313,12 +5301,9 @@ impl X11Window {
                 let dev = unsafe { &*(&ev as *const XEventBuf).cast::<XDestroyWindowEvent>() };
                 if dev.window == self.win {
                     self.destroyed = true;
-                    self.clear_input_state();
-                    if !self.ime_state.is_null() {
-                        // SAFETY: `self.ime_state` is owned by `self` and accessed on the UI thread.
-                        unsafe { &mut *self.ime_state }.clear();
-                        self.flush_ime_state_into_queued();
-                    }
+                    // Clear local input/IME state only — avoid blocking Xlib `Xutf8ResetIC`
+                    // after the X window is already destroyed.
+                    self.reset_input(ResetReason::Destroyed);
                     return;
                 }
                 continue;
@@ -5327,7 +5312,8 @@ impl X11Window {
                 // SAFETY: `ev_type == 18` is `UnmapNotify`, whose layout is `XUnmapEvent`.
                 let uev = unsafe { &*(&ev as *const XEventBuf).cast::<XUnmapEvent>() };
                 if uev.window == self.win {
-                    self.clear_input_state();
+                    self.reset_input(ResetReason::Unmapped);
+                    self.reset_xic_preedit();
                 }
                 continue;
             }
@@ -5452,17 +5438,20 @@ impl X11Window {
                     }
                     let mods = x11_mods(btn_ev.state as i32);
                     self.mod_tracker.reconcile(mods);
+                    let (x, y) = (btn_ev.x as f32, btn_ev.y as f32);
+                    self.last_pos = (x, y);
                     match btn_ev.button {
                         4 => self.queued.push(NativeEvent::Wheel(0.0, 1.0, mods)),
                         5 => self.queued.push(NativeEvent::Wheel(0.0, -1.0, mods)),
                         6 => self.queued.push(NativeEvent::Wheel(-1.0, 0.0, mods)),
                         7 => self.queued.push(NativeEvent::Wheel(1.0, 0.0, mods)),
-                        btn => self.queued.push(NativeEvent::PointerDown(
-                            btn as u8,
-                            btn_ev.x as f32,
-                            btn_ev.y as f32,
-                            mods,
-                        )),
+                        btn => {
+                            if let Some(mapped) = x11_button(btn) {
+                                self.buttons_down.insert(mapped);
+                                self.queued
+                                    .push(NativeEvent::PointerDown(mapped, x, y, mods));
+                            }
+                        }
                     }
                 }
                 5 => {
@@ -5487,22 +5476,25 @@ impl X11Window {
                     }
                     let mods = x11_mods(btn_ev.state as i32);
                     self.mod_tracker.reconcile(mods);
+                    let (x, y) = (btn_ev.x as f32, btn_ev.y as f32);
+                    self.last_pos = (x, y);
                     match btn_ev.button {
                         4..=7 => {}
-                        btn => self.queued.push(NativeEvent::PointerUp(
-                            btn as u8,
-                            btn_ev.x as f32,
-                            btn_ev.y as f32,
-                            mods,
-                        )),
+                        btn => {
+                            if let Some(mapped) = x11_button(btn) {
+                                self.buttons_down.remove(mapped);
+                                self.queued.push(NativeEvent::PointerUp(mapped, x, y, mods));
+                            }
+                        }
                     }
                 }
                 6 => {
                     let mot = unsafe { &*(&ev as *const XEventBuf).cast::<XMotionEvent>() };
                     let mods = x11_mods(mot.state as i32);
                     self.mod_tracker.reconcile(mods);
-                    self.queued
-                        .push(NativeEvent::PointerMove(mot.x as f32, mot.y as f32, mods));
+                    let (x, y) = (mot.x as f32, mot.y as f32);
+                    self.last_pos = (x, y);
+                    self.queued.push(NativeEvent::PointerMove(x, y, mods));
                 }
                 7 => self.queued.push(NativeEvent::PointerEnter),
                 8 => self.queued.push(NativeEvent::PointerLeave),
@@ -5523,15 +5515,12 @@ impl X11Window {
                     if !x11_is_real_focus_event(xf.detail) {
                         continue;
                     }
-                    self.clear_input_state();
+                    // X11 FocusOut MUST NEVER cancel held pointer buttons (X11 FocusOut invariant).
+                    self.reset_input(ResetReason::FocusLost);
                     if !self.xic.is_null()
                         && let Some(f) = self.unset_ic_focus
                     {
                         unsafe { f(self.xic) };
-                    }
-                    if !self.ime_state.is_null() {
-                        unsafe { &mut *self.ime_state }.clear();
-                        self.flush_ime_state_into_queued();
                     }
                     self.queued.push(NativeEvent::FocusChanged(false));
                 }
@@ -5586,17 +5575,12 @@ impl X11Window {
                                     }
                                     self.queued.push(NativeEvent::FocusChanged(true));
                                 } else {
-                                    self.clear_input_state();
+                                    self.reset_input(ResetReason::FocusLost);
                                     if !self.xic.is_null()
                                         && let Some(f) = self.unset_ic_focus
                                     {
                                         // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
                                         unsafe { f(self.xic) };
-                                    }
-                                    if !self.ime_state.is_null() {
-                                        // SAFETY: `self.ime_state` is owned by `self` and accessed on the UI thread.
-                                        unsafe { &mut *self.ime_state }.clear();
-                                        self.flush_ime_state_into_queued();
                                     }
                                     self.queued.push(NativeEvent::FocusChanged(false));
                                 }
@@ -5867,7 +5851,7 @@ impl X11Window {
             (opts.edge, opts.thickness_px, opts.output.clone())
         };
         let monitor_rects = self.refresh_dock_geometry(output.as_deref());
-        let scale = self.scale;
+        let scale = self.scale_factor();
         let (px, py, pw, ph, struts) = if self.dock_reserved {
             match super::dock::x11_dock_geometry_and_strut(
                 edge,
@@ -5979,25 +5963,14 @@ impl X11Window {
             unsafe { fc(self.dpy, self.cur_cursor) };
             self.cur_cursor = 0;
         }
-        let shape = match c {
-            NativeCursor::Default => {
-                if let Some(uc) = self.undefine_cursor {
-                    unsafe {
-                        uc(self.dpy, self.win);
-                        (self.flush)(self.dpy);
-                    }
+        let Some(shape) = x11_cursor_font_id(c) else {
+            if let Some(uc) = self.undefine_cursor {
+                unsafe {
+                    uc(self.dpy, self.win);
+                    (self.flush)(self.dpy);
                 }
-                return;
             }
-            NativeCursor::Pointer => 60,
-            NativeCursor::Text => 152,
-            NativeCursor::Grab | NativeCursor::Grabbing | NativeCursor::Move => 52,
-            NativeCursor::EwResize => 108,
-            NativeCursor::NsResize => 116,
-            NativeCursor::NwseResize => 136,
-            NativeCursor::NeswResize => 134,
-            NativeCursor::Crosshair => 34,
-            NativeCursor::NotAllowed => 0,
+            return;
         };
         if let (Some(cfc), Some(dc)) = (self.create_font_cursor, self.define_cursor) {
             let cid = unsafe { cfc(self.dpy, shape) };
@@ -6017,7 +5990,7 @@ impl X11Window {
         let win_already_destroyed = self.destroyed;
         self.destroyed = true;
         self.display_closed = true;
-        self.clear_input_state();
+        self.reset_input(ResetReason::Destroyed);
         if let (Some(session), Some(conn)) = (self.outbound_drag.take(), self.x11rb_conn.as_deref())
         {
             let _ = session.cancel(conn);
@@ -6094,9 +6067,43 @@ impl Drop for X11Window {
     }
 }
 
+/// Maps [`NativeCursor`] to an X11 `cursorfont.h` glyph ID (`None` resets to parent cursor).
+/// `NwseResize` = `XC_top_left_corner` (`134`), `NeswResize` = `XC_top_right_corner` (`136`).
+pub(super) const fn x11_cursor_font_id(c: NativeCursor) -> Option<c_uint> {
+    match c {
+        NativeCursor::Default => None,
+        NativeCursor::Pointer => Some(60),
+        NativeCursor::Text => Some(152),
+        NativeCursor::Grab | NativeCursor::Grabbing | NativeCursor::Move => Some(52),
+        NativeCursor::EwResize => Some(108),
+        NativeCursor::NsResize => Some(116),
+        NativeCursor::NwseResize => Some(134),
+        NativeCursor::NeswResize => Some(136),
+        NativeCursor::Crosshair => Some(34),
+        NativeCursor::NotAllowed => Some(0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x11_diagonal_resize_cursors_match_cursorfont_h() {
+        assert_eq!(x11_cursor_font_id(NativeCursor::Default), None);
+        assert_eq!(x11_cursor_font_id(NativeCursor::EwResize), Some(108));
+        assert_eq!(x11_cursor_font_id(NativeCursor::NsResize), Some(116));
+        assert_eq!(
+            x11_cursor_font_id(NativeCursor::NwseResize),
+            Some(134),
+            "XC_top_left_corner is 134"
+        );
+        assert_eq!(
+            x11_cursor_font_id(NativeCursor::NeswResize),
+            Some(136),
+            "XC_top_right_corner is 136"
+        );
+    }
 
     #[test]
     fn x11_clipboard_type_checking_and_decoding() {
@@ -6341,36 +6348,16 @@ mod tests {
     }
 
     #[test]
-    fn x11_embedded_os_dpi_stays_one_and_top_level_honors_host_override() {
-        // Embedded (parent != 0): os_dpi remains 1.0 and root Xft.dpi ScaleChanged is suppressed.
-        let (mut os_dpi, mut scale) = (1.0, 1.0);
-        assert_eq!(
-            x11_apply_root_dpi_change(&mut os_dpi, &mut scale, None, true, 1.5),
-            None
-        );
-        assert_eq!((os_dpi, scale), (1.0, 1.0));
-        scale = 1.25; // Host called gui_set_scale(1.25)
-        assert_eq!(
-            x11_apply_root_dpi_change(&mut os_dpi, &mut scale, Some(1.25), true, 2.0),
-            None
-        );
-        assert_eq!((os_dpi, scale), (1.0, 1.25));
+    fn x11_top_level_scale_state_honors_host_override() {
+        let mut top = ScaleState::new(1.0);
+        assert_eq!(top.on_os_scale(1.5, 1e-4), Some(1.5));
+        assert_eq!((top.os(), top.effective()), (1.5, 1.5));
 
-        // Top-level (parent == 0) without host_override updates os_dpi and scale.
-        let (mut top_os, mut top_scale) = (1.0, 1.0);
-        assert_eq!(
-            x11_apply_root_dpi_change(&mut top_os, &mut top_scale, None, false, 1.5),
-            Some(1.5)
-        );
-        assert_eq!((top_os, top_scale), (1.5, 1.5));
-
-        // Top-level with explicit host_override = Some(1.0) records os_dpi without overwriting scale.
-        top_scale = 1.0;
-        assert_eq!(
-            x11_apply_root_dpi_change(&mut top_os, &mut top_scale, Some(1.0), false, 2.0),
-            None
-        );
-        assert_eq!((top_os, top_scale), (2.0, 1.0));
+        // Explicit host_override = Some(1.0) records os_dpi without overwriting effective scale.
+        assert_eq!(top.set_host_override(Some(1.0)), 1.0);
+        assert_eq!(top.on_os_scale(2.0, 1e-4), None);
+        assert_eq!((top.os(), top.effective()), (2.0, 1.0));
+        assert_eq!(top.set_host_override(None), 2.0);
     }
 
     #[test]
@@ -7307,5 +7294,105 @@ mod tests {
             Some("Café"),
             "clipboard_get must retry XA_STRING and decode Latin-1 when UTF8_STRING is rejected"
         );
+    }
+
+    #[test]
+    fn x11_outbound_drag_release_uses_last_pos_and_set_ime_none_clears_preedit() {
+        // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let mut win =
+            X11Window::open_with_options(0, 128, 128, &super::super::WindowOpenOptions::default())
+                .expect("open X11Window");
+        // Seed pointer motion + Primary press on the real X11 window.
+        let (conn, _) = x11rb::connect(None).expect("connect x11rb");
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ButtonPressEvent, ConnectionExt, EventMask, KeyButMask, MotionNotifyEvent,
+        };
+        let xid = win.win as u32;
+        let motion = MotionNotifyEvent {
+            response_type: 6,
+            detail: x11rb::protocol::xproto::Motion::NORMAL,
+            sequence: 0,
+            time: 100,
+            root: win.root_win as u32,
+            event: xid,
+            child: 0,
+            root_x: 47,
+            root_y: 29,
+            event_x: 47,
+            event_y: 29,
+            state: KeyButMask::default(),
+            same_screen: true,
+        };
+        let press = ButtonPressEvent {
+            response_type: 4,
+            detail: 1,
+            sequence: 0,
+            time: 101,
+            root: win.root_win as u32,
+            event: xid,
+            child: 0,
+            root_x: 47,
+            root_y: 29,
+            event_x: 47,
+            event_y: 29,
+            state: KeyButMask::default(),
+            same_screen: true,
+        };
+        conn.send_event(false, xid, EventMask::POINTER_MOTION, motion)
+            .expect("send MotionNotify");
+        conn.send_event(false, xid, EventMask::BUTTON_PRESS, press)
+            .expect("send ButtonPress");
+        conn.flush().expect("flush");
+
+        let mut drained = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline
+            && !win.buttons_down.contains(NativeButton::Primary)
+        {
+            win.poll_events(&mut drained);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(win.buttons_down.contains(NativeButton::Primary));
+        assert_eq!(win.last_pos, (47.0, 29.0));
+
+        // 1. Outbound drag synthetic release must use tracked last_pos (47, 29), never (0, 0).
+        drained.clear();
+        win.outbound_drag_lmb_released = false;
+        win.finish_outbound_drag();
+        win.poll_events(&mut drained);
+        drained.retain(|ev| !matches!(ev, NativeEvent::Expose));
+        assert!(win.buttons_down.is_empty());
+        assert_eq!(
+            drained,
+            vec![NativeEvent::PointerUp(
+                NativeButton::Primary,
+                47.0,
+                29.0,
+                NativeMods::default()
+            )]
+        );
+
+        // 2. set_ime_cursor_rect(None) must clear active IME state and emit NativeImeEvent::Clear.
+        assert!(
+            !win.ime_state.is_null(),
+            "X11Window::open_with_options must allocate ime_state"
+        );
+        unsafe {
+            let st = &mut *win.ime_state;
+            st.preedit = "nihongo".to_owned();
+        }
+        drained.clear();
+        win.set_ime_cursor_rect(None);
+        win.poll_events(&mut drained);
+        assert!(
+            drained.contains(&NativeEvent::Ime(NativeImeEvent::Clear)),
+            "set_ime_cursor_rect(None) must emit NativeImeEvent::Clear; got {drained:?}"
+        );
+
+        win.destroy();
     }
 }

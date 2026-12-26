@@ -12,7 +12,7 @@
 mod common;
 
 use morf_os::dnd::OutboundDragEvent;
-use morf_os::{NativeEvent, NativeWindow, ParentWindow, RawSurfaceHandle};
+use morf_os::{NativeButton, NativeEvent, NativeWindow, ParentWindow, RawSurfaceHandle};
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
@@ -119,7 +119,7 @@ fn x11_outbound_drag_rejects_missing_press_and_ungrabs_xlib_pointer_before_xdnd(
         win.poll_events(&mut events);
         if events
             .iter()
-            .any(|ev| matches!(ev, NativeEvent::PointerDown(1, x, y, _) if (*x - 40.0).abs() < 0.5 && (*y - 30.0).abs() < 0.5))
+            .any(|ev| matches!(ev, NativeEvent::PointerDown(NativeButton::Primary, x, y, _) if (*x - 40.0).abs() < 0.5 && (*y - 30.0).abs() < 0.5))
         {
             saw_down = true;
             break;

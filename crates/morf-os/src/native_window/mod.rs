@@ -164,13 +164,331 @@ pub enum NativeImeEvent {
     Clear,
 }
 
+/// Typed mouse / pointer button delivered by [`NativeEvent::PointerDown`] and
+/// [`NativeEvent::PointerUp`]. Unknown OS button codes are dropped at the OS boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeButton {
+    Primary,
+    Secondary,
+    Middle,
+    Back,
+    Forward,
+}
+
+impl NativeButton {
+    #[must_use]
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Primary => 1 << 0,
+            Self::Secondary => 1 << 1,
+            Self::Middle => 1 << 2,
+            Self::Back => 1 << 3,
+            Self::Forward => 1 << 4,
+        }
+    }
+}
+
+/// Bitmask of currently held [`NativeButton`]s tracked by OS window backends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub(crate) struct NativeButtons(u8);
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+impl NativeButtons {
+    pub(crate) const EMPTY: Self = Self(0);
+
+    #[must_use]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[must_use]
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) const fn contains(self, button: NativeButton) -> bool {
+        (self.0 & button.bit()) != 0
+    }
+
+    pub(crate) const fn insert(&mut self, button: NativeButton) {
+        self.0 |= button.bit();
+    }
+
+    pub(crate) const fn remove(&mut self, button: NativeButton) {
+        self.0 &= !button.bit();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn set(&mut self, button: NativeButton, down: bool) {
+        if down {
+            self.insert(button);
+        } else {
+            self.remove(button);
+        }
+    }
+
+    pub(crate) const fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    #[must_use]
+    #[cfg(target_os = "windows")]
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// Explicit reason why an OS window backend is resetting tracked input state.
+///
+/// Separates keyboard/IME resets from pointer-button cancellation so the X11 `FocusOut`
+/// invariant holds everywhere: [`Self::FocusLost`] MUST NEVER cancel held pointer buttons
+/// because X11 window managers deliver `FocusOut` mid-click while the implicit pointer grab
+/// still delivers `ButtonRelease`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub(crate) enum ResetReason {
+    /// Window lost keyboard focus (`FocusOut`, `WM_KILLFOCUS`, `WM_ACTIVATE(0)`,
+    /// `wl_keyboard::leave`, `set_keyboard_focus(false)`). NEVER cancels held pointer buttons.
+    FocusLost,
+    /// Window was unmapped or detached from its host window (`UnmapNotify`,
+    /// macOS `viewDidMoveToWindow` with `nil` window).
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    Unmapped,
+    /// Pointer device/capability disappeared (`wl_seat` lost `WL_SEAT_CAPABILITY_POINTER`).
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    PointerLost,
+    /// Keyboard device/capability disappeared (`wl_seat` lost `WL_SEAT_CAPABILITY_KEYBOARD`).
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    KeyboardLost,
+    /// OS cancelled active pointer capture or modal gesture (`WM_CAPTURECHANGED`,
+    /// `WM_CANCELMODE`, `WM_POINTERCAPTURECHANGED`, macOS `windowDidResignKey`).
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    CaptureCancelled,
+    /// Window was destroyed (`DestroyNotify`, `WM_DESTROY`, or teardown).
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "windows", test)),
+        allow(dead_code)
+    )]
+    Destroyed,
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+impl ResetReason {
+    /// Returns `true` when this reset cancels held pointer/touch state and emits
+    /// [`NativeEvent::PointerCancel`].
+    #[must_use]
+    pub(crate) const fn cancels_pointer(self) -> bool {
+        matches!(
+            self,
+            Self::Unmapped | Self::PointerLost | Self::CaptureCancelled | Self::Destroyed
+        )
+    }
+
+    /// Returns `true` when this reset clears tracked keyboard held keys, modifiers, repeat,
+    /// and IME composition state.
+    #[must_use]
+    pub(crate) const fn resets_keyboard(self) -> bool {
+        !matches!(self, Self::PointerLost)
+    }
+}
+
+/// Applies pointer-button cancellation for `reason`, clearing `buttons` and emitting
+/// [`NativeEvent::PointerCancel`] only when `reason.cancels_pointer()` and a button or touch
+/// was held. Returns `true` if `PointerCancel` was emitted.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub(super) fn apply_pointer_reset(
+    reason: ResetReason,
+    buttons: &mut NativeButtons,
+    touch_active: bool,
+    events: &mut NativeInputQueue,
+) -> bool {
+    if !reason.cancels_pointer() {
+        return false;
+    }
+    let had_held = !buttons.is_empty() || touch_active;
+    buttons.clear();
+    if had_held {
+        events.push(NativeEvent::PointerCancel);
+    }
+    had_held
+}
+
+/// Maps an X11 `ButtonPress`/`ButtonRelease` button number (`1..=3`, `8`, `9`) to [`NativeButton`].
+/// Scroll wheel buttons (`4..=7`) and unknown button codes (`0`, `10+`) return `None`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[must_use]
+pub(super) const fn x11_button(button: u32) -> Option<NativeButton> {
+    match button {
+        1 => Some(NativeButton::Primary),
+        2 => Some(NativeButton::Middle),
+        3 => Some(NativeButton::Secondary),
+        8 => Some(NativeButton::Back),
+        9 => Some(NativeButton::Forward),
+        _ => None,
+    }
+}
+
+/// Maps a Linux evdev / Wayland `wl_pointer::button` code (`BTN_LEFT..=BTN_EXTRA`) to
+/// [`NativeButton`]. Unknown button codes are dropped (`None`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[must_use]
+pub(super) const fn wayland_button(button: u32) -> Option<NativeButton> {
+    match button {
+        0x110 => Some(NativeButton::Primary),   // BTN_LEFT
+        0x111 => Some(NativeButton::Secondary), // BTN_RIGHT
+        0x112 => Some(NativeButton::Middle),    // BTN_MIDDLE
+        0x113 => Some(NativeButton::Back),      // BTN_SIDE
+        0x114 => Some(NativeButton::Forward),   // BTN_EXTRA
+        _ => None,
+    }
+}
+
+/// Maps an AppKit `otherMouseDown:`/`otherMouseUp:` `NSEvent::buttonNumber` to [`NativeButton`].
+/// `2` is Middle, `3` is Back, `4` is Forward; all other numbers are dropped (`None`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[must_use]
+pub(super) const fn macos_other_button(button_number: isize) -> Option<NativeButton> {
+    match button_number {
+        2 => Some(NativeButton::Middle),
+        3 => Some(NativeButton::Back),
+        4 => Some(NativeButton::Forward),
+        _ => None,
+    }
+}
+
+/// Maps the `HIWORD(wParam)` of Win32 `WM_XBUTTONDOWN` / `WM_XBUTTONUP` (`XBUTTON1`/`XBUTTON2`)
+/// to [`NativeButton`]. Unknown button identifiers are dropped (`None`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[must_use]
+pub(super) const fn win32_xbutton(wparam: usize) -> Option<NativeButton> {
+    match (wparam >> 16) & 0xFFFF {
+        1 => Some(NativeButton::Back),    // XBUTTON1
+        2 => Some(NativeButton::Forward), // XBUTTON2
+        _ => None,
+    }
+}
+
+/// Shared backing-scale state across Win32, X11, and Wayland backends.
+///
+/// Tracks the latest OS/compositor scale (`os`) independently from an optional explicit DAW
+/// `host_override` so OS DPI/fractional-scale updates never clobber an active override (including
+/// `Some(1.0)`) and clearing the override restores the true OS scale.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ScaleState {
+    os: f64,
+    host_override: Option<f64>,
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
+impl ScaleState {
+    #[must_use]
+    pub(super) const fn new(os: f64) -> Self {
+        Self {
+            os: Self::sanitize(os),
+            host_override: None,
+        }
+    }
+
+    const fn sanitize(scale: f64) -> f64 {
+        if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.25, 8.0)
+        } else {
+            1.0
+        }
+    }
+
+    #[must_use]
+    pub(super) const fn effective(self) -> f64 {
+        match self.host_override {
+            Some(s) => s,
+            None => self.os,
+        }
+    }
+
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) const fn os(self) -> f64 {
+        self.os
+    }
+
+    #[must_use]
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(super) const fn has_host_override(self) -> bool {
+        self.host_override.is_some()
+    }
+
+    /// Sets or clears an explicit DAW host override and returns the new effective scale.
+    pub(super) fn set_host_override(&mut self, scale: Option<f64>) -> f64 {
+        self.host_override = scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(0.25, 8.0));
+        self.effective()
+    }
+
+    /// Applies an explicit `set_scale` update (updates `host_override` when active, otherwise `os`).
+    /// Returns the new effective scale if `scale` was finite and `> 0.0`.
+    pub(super) fn set_manual_scale(&mut self, scale: f64) -> Option<f64> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let clamped = scale.clamp(0.25, 8.0);
+        if self.host_override.is_some() {
+            self.host_override = Some(clamped);
+        } else {
+            self.os = clamped;
+        }
+        Some(self.effective())
+    }
+
+    /// Records a new OS/compositor scale. Always updates `os`, but returns `None` when a
+    /// `host_override` is active or when the effective scale changed by `<= eps`.
+    pub(super) fn on_os_scale(&mut self, new_os: f64, eps: f64) -> Option<f64> {
+        if !new_os.is_finite() || new_os <= 0.0 {
+            return None;
+        }
+        let clamped = new_os.clamp(0.25, 8.0);
+        let prev = self.effective();
+        self.os = clamped;
+        if self.host_override.is_some() {
+            return None;
+        }
+        ((prev - clamped).abs() > eps).then_some(clamped)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum NativeEvent {
     Resize(u32, u32),
     ScaleChanged(f64),
     PointerMove(f32, f32, NativeMods),
-    PointerDown(u8, f32, f32, NativeMods),
-    PointerUp(u8, f32, f32, NativeMods),
+    PointerDown(NativeButton, f32, f32, NativeMods),
+    PointerUp(NativeButton, f32, f32, NativeMods),
     PointerEnter,
     PointerLeave,
     /// OS cancelled active pointer capture or drag (e.g. `WM_CAPTURECHANGED` / `WM_CANCELMODE` /
@@ -264,30 +582,6 @@ impl NativeInputQueue {
         for ev in self.events.drain(..) {
             Self::push_coalesced(out, ev);
         }
-    }
-
-    /// Extracts only queued [`NativeEvent::Ime`] events while leaving all other events in order.
-    pub fn drain_ime_into(&mut self, out: &mut Vec<NativeImeEvent>) {
-        let mut rest = Vec::with_capacity(self.events.len());
-        for ev in self.events.drain(..) {
-            match ev {
-                NativeEvent::Ime(ime) => out.push(ime),
-                other => rest.push(other),
-            }
-        }
-        self.events = rest;
-    }
-
-    /// Extracts only queued [`NativeEvent::FileDrop`] events while leaving all other events in order.
-    pub fn drain_file_drops_into(&mut self, out: &mut Vec<crate::dnd::InboundDropEvent>) {
-        let mut rest = Vec::with_capacity(self.events.len());
-        for ev in self.events.drain(..) {
-            match ev {
-                NativeEvent::FileDrop(drop) => out.push(drop),
-                other => rest.push(other),
-            }
-        }
-        self.events = rest;
     }
 
     #[must_use]
@@ -1263,32 +1557,6 @@ pub fn run_on_main_thread<R: Send + 'static>(
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn win32_scale_for_dpi(dpi: u32) -> f64 {
     (f64::from(dpi) / 96.0).clamp(0.25, 8.0)
-}
-
-/// Applies an OS `WM_DPICHANGED` / `WM_DPICHANGED_AFTERPARENT` scale update on Win32.
-/// Always records the latest `os_scale`, but refuses to clobber `effective_scale` or emit
-/// `NativeEvent::ScaleChanged` when an explicit `host_override` is active (including `Some(1.0)`).
-#[cfg(any(target_os = "windows", test))]
-pub(super) fn win32_apply_dpi_change(
-    os_scale: &mut f64,
-    effective_scale: &mut f64,
-    host_override: Option<f64>,
-    new_os_scale: f64,
-) -> Option<f64> {
-    if !new_os_scale.is_finite() || new_os_scale <= 0.0 {
-        return None;
-    }
-    let clamped = new_os_scale.clamp(0.25, 8.0);
-    *os_scale = clamped;
-    if host_override.is_some() {
-        return None;
-    }
-    if (*effective_scale - clamped).abs() > f64::EPSILON {
-        *effective_scale = clamped;
-        Some(clamped)
-    } else {
-        None
-    }
 }
 
 /// Embedded Win32 child window styles: `WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN` with
@@ -2628,14 +2896,8 @@ impl NativeWindow {
             Backend::Win32(w) => w.set_host_scale_override(clamped),
             #[cfg(target_os = "linux")]
             Backend::X11(w) => w.set_host_scale_override(clamped),
-            // Wayland and AppKit report scale only through the host/compositor, so the override
-            // is simply applied; there is no OS DPI notification left to suppress.
             #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => {
-                if let Some(s) = clamped {
-                    w.set_scale(s);
-                }
-            }
+            Backend::Wayland(w) => w.set_host_scale_override(clamped),
             #[cfg(target_os = "macos")]
             Backend::AppKit(w) => {
                 if let Some(s) = clamped {
@@ -2833,24 +3095,6 @@ impl NativeWindow {
         }
     }
 
-    /// Drains pending OS Input Method Editor (IME) composition and commit events.
-    ///
-    /// Prefer draining [`NativeEvent::Ime`] through [`Self::poll_events`] to preserve causal
-    /// ordering with pointer, focus, key, and drag-and-drop events.
-    pub fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
-        match &mut self.backend {
-            Backend::Headless(h) => h.queue.drain_ime_into(out),
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.poll_ime_events(out),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.poll_ime_events(out),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.poll_ime_events(out),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.poll_ime_events(out),
-        }
-    }
-
     /// Updates or disables the OS IME candidate/composition cursor rectangle (logical window coordinates).
     pub fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
         match &mut self.backend {
@@ -2872,24 +3116,6 @@ impl NativeWindow {
         if let Backend::Headless(h) = &mut self.backend {
             h.queue.push_ime(ev);
             h.wake.store(true, Ordering::Release);
-        }
-    }
-
-    /// Drains pending inbound OS file-drop events.
-    ///
-    /// Prefer draining [`NativeEvent::FileDrop`] through [`Self::poll_events`] to preserve causal
-    /// ordering with pointer, focus, key, and IME events.
-    pub fn poll_file_drops(&mut self, out: &mut Vec<crate::dnd::InboundDropEvent>) {
-        match &mut self.backend {
-            Backend::Headless(h) => h.queue.drain_file_drops_into(out),
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.poll_file_drops(out),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.poll_file_drops(out),
-            #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.poll_file_drops(out),
-            #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.poll_file_drops(out),
         }
     }
 
@@ -3562,39 +3788,155 @@ mod tests {
         win.push_ime_event(NativeImeEvent::Preedit("nihon".into()));
         win.push_ime_event(NativeImeEvent::Commit("日本".into()));
         win.push_ime_event(NativeImeEvent::Clear);
-        let mut ime = Vec::new();
-        win.poll_ime_events(&mut ime);
+        let mut events = Vec::new();
+        win.poll_events(&mut events);
         assert_eq!(
-            ime,
+            events,
             vec![
-                NativeImeEvent::Preedit("nihon".into()),
-                NativeImeEvent::Commit("日本".into()),
-                NativeImeEvent::Clear,
+                NativeEvent::Ime(NativeImeEvent::Preedit("nihon".into())),
+                NativeEvent::Ime(NativeImeEvent::Commit("日本".into())),
+                NativeEvent::Ime(NativeImeEvent::Clear),
             ]
         );
     }
 
     #[test]
-    fn win32_dpi_change_respects_explicit_host_override() {
-        let mut os_scale = 1.0;
-        let mut eff_scale = 1.0;
+    fn native_button_os_mappers_cover_back_forward_and_drop_unknown_codes() {
+        // X11: 1=Primary, 2=Middle, 3=Secondary, 8=Back, 9=Forward; wheel 4..=7 and 0/10+ dropped.
+        assert_eq!(x11_button(1), Some(NativeButton::Primary));
+        assert_eq!(x11_button(2), Some(NativeButton::Middle));
+        assert_eq!(x11_button(3), Some(NativeButton::Secondary));
+        assert_eq!(x11_button(8), Some(NativeButton::Back));
+        assert_eq!(x11_button(9), Some(NativeButton::Forward));
+        for unknown in [0, 4, 5, 6, 7, 10, 11, 255] {
+            assert_eq!(x11_button(unknown), None, "x11 button {unknown}");
+        }
 
-        // Without host_override, OS DPI change updates effective scale and emits ScaleChanged.
-        assert_eq!(
-            win32_apply_dpi_change(&mut os_scale, &mut eff_scale, None, 1.5),
-            Some(1.5)
-        );
-        assert_eq!(os_scale, 1.5);
-        assert_eq!(eff_scale, 1.5);
+        // Wayland: BTN_LEFT..=BTN_EXTRA; unknown codes dropped (never truncated via `other & 0xFF`).
+        assert_eq!(wayland_button(0x110), Some(NativeButton::Primary));
+        assert_eq!(wayland_button(0x111), Some(NativeButton::Secondary));
+        assert_eq!(wayland_button(0x112), Some(NativeButton::Middle));
+        assert_eq!(wayland_button(0x113), Some(NativeButton::Back));
+        assert_eq!(wayland_button(0x114), Some(NativeButton::Forward));
+        for unknown in [0, 0x10F, 0x115, 0x116, 0x210, 0xFFFF] {
+            assert_eq!(wayland_button(unknown), None, "wayland button {unknown:#x}");
+        }
 
-        // With explicit host_override = Some(1.0), OS DPI change records os_scale but does NOT clobber eff_scale.
-        eff_scale = 1.0;
+        // macOS otherMouseDown:/otherMouseUp:: 2=Middle, 3=Back, 4=Forward; other numbers dropped.
+        assert_eq!(macos_other_button(2), Some(NativeButton::Middle));
+        assert_eq!(macos_other_button(3), Some(NativeButton::Back));
+        assert_eq!(macos_other_button(4), Some(NativeButton::Forward));
+        for unknown in [-1, 0, 1, 5, 6, 31] {
+            assert_eq!(
+                macos_other_button(unknown),
+                None,
+                "macos buttonNumber {unknown}"
+            );
+        }
+
+        // Win32 WM_XBUTTONDOWN/UP HIWORD(wParam): 1=XBUTTON1(Back), 2=XBUTTON2(Forward).
+        assert_eq!(win32_xbutton(1usize << 16), Some(NativeButton::Back));
+        assert_eq!(win32_xbutton(2usize << 16), Some(NativeButton::Forward));
         assert_eq!(
-            win32_apply_dpi_change(&mut os_scale, &mut eff_scale, Some(1.0), 2.0),
-            None
+            win32_xbutton((1usize << 16) | 0x0001),
+            Some(NativeButton::Back)
         );
-        assert_eq!(os_scale, 2.0);
-        assert_eq!(eff_scale, 1.0);
+        for unknown in [0usize, 3usize << 16, 0xFFFFusize << 16] {
+            assert_eq!(win32_xbutton(unknown), None, "win32 xbutton {unknown:#x}");
+        }
+    }
+
+    #[test]
+    fn reset_reason_preserves_x11_focus_out_invariant_and_cancels_pointer_only_when_appropriate() {
+        // FocusLost and KeyboardLost MUST NEVER cancel held pointer buttons.
+        for reason in [ResetReason::FocusLost, ResetReason::KeyboardLost] {
+            assert!(!reason.cancels_pointer());
+            assert!(reason.resets_keyboard());
+            let mut held = NativeButtons::EMPTY;
+            held.insert(NativeButton::Primary);
+            let mut q = NativeInputQueue::new();
+            assert!(!apply_pointer_reset(reason, &mut held, false, &mut q));
+            assert!(held.contains(NativeButton::Primary));
+            assert!(q.is_empty());
+        }
+
+        // Unmapped / PointerLost / CaptureCancelled / Destroyed emit PointerCancel iff held.
+        for reason in [
+            ResetReason::Unmapped,
+            ResetReason::PointerLost,
+            ResetReason::CaptureCancelled,
+            ResetReason::Destroyed,
+        ] {
+            assert!(reason.cancels_pointer());
+            assert_eq!(reason.resets_keyboard(), reason != ResetReason::PointerLost);
+
+            // Empty -> no spurious PointerCancel.
+            let mut empty = NativeButtons::EMPTY;
+            let mut q = NativeInputQueue::new();
+            assert!(!apply_pointer_reset(reason, &mut empty, false, &mut q));
+            assert!(q.is_empty());
+
+            // Button held -> clears mask and emits PointerCancel.
+            let mut held = NativeButtons::EMPTY;
+            held.insert(NativeButton::Primary);
+            assert!(apply_pointer_reset(reason, &mut held, false, &mut q));
+            assert!(held.is_empty());
+            let mut out = Vec::new();
+            q.drain_into(&mut out);
+            assert_eq!(out, vec![NativeEvent::PointerCancel]);
+
+            // Touch held with no mouse buttons -> also emits PointerCancel.
+            let mut no_btn = NativeButtons::EMPTY;
+            let mut q2 = NativeInputQueue::new();
+            assert!(apply_pointer_reset(reason, &mut no_btn, true, &mut q2));
+            let mut out2 = Vec::new();
+            q2.drain_into(&mut out2);
+            assert_eq!(out2, vec![NativeEvent::PointerCancel]);
+        }
+    }
+
+    #[test]
+    fn scale_state_resolves_host_override_clamps_and_restores_os_scale() {
+        let mut s = ScaleState::new(1.5);
+        assert_eq!(s.effective(), 1.5);
+        assert_eq!(s.os(), 1.5);
+        assert!(!s.has_host_override());
+
+        // OS update without host_override updates effective and returns Some(next).
+        assert_eq!(s.on_os_scale(2.0, f64::EPSILON), Some(2.0));
+        assert_eq!(s.effective(), 2.0);
+        assert_eq!(s.on_os_scale(2.0, 1e-4), None);
+
+        // Explicit host_override = Some(1.0) wins over OS scale and suppresses OS scale changes
+        // while still recording latest os scale so clearing restores it.
+        assert_eq!(s.set_host_override(Some(1.0)), 1.0);
+        assert!(s.has_host_override());
+        assert_eq!(s.on_os_scale(2.5, f64::EPSILON), None);
+        assert_eq!(s.os(), 2.5);
+        assert_eq!(s.effective(), 1.0);
+
+        // Clearing host_override restores the latest recorded OS scale.
+        assert_eq!(s.set_host_override(None), 2.5);
+        assert!(!s.has_host_override());
+
+        // Manual scale updates os when no override is active, and updates override when active.
+        assert_eq!(s.set_manual_scale(1.75), Some(1.75));
+        assert_eq!(s.os(), 1.75);
+        assert_eq!(s.set_host_override(Some(1.25)), 1.25);
+        assert_eq!(s.set_manual_scale(1.5), Some(1.5));
+        assert_eq!(s.os(), 1.75);
+        assert_eq!(s.effective(), 1.5);
+        assert_eq!(s.set_manual_scale(f64::NAN), None);
+        assert_eq!(s.set_host_override(None), 1.75);
+        assert_eq!(s.on_os_scale(2.5, f64::EPSILON), Some(2.5));
+
+        // Invalid / out-of-range inputs are sanitized & clamped to [0.25, 8.0].
+        assert_eq!(s.set_host_override(Some(f64::NAN)), 2.5);
+        assert_eq!(s.set_host_override(Some(0.0)), 2.5);
+        assert_eq!(s.set_host_override(Some(16.0)), 8.0);
+        assert_eq!(ScaleState::new(f64::NAN).effective(), 1.0);
+        assert_eq!(ScaleState::new(20.0).effective(), 8.0);
+        assert_eq!(ScaleState::new(0.05).effective(), 0.25);
     }
 
     #[test]
@@ -3650,7 +3992,12 @@ mod tests {
         q.push(NativeEvent::PointerMove(5.0, 6.0, m0));
         // Modifier change breaks motion coalescing so modifier transitions stay ordered.
         q.push(NativeEvent::PointerMove(7.0, 8.0, shift));
-        q.push(NativeEvent::PointerDown(1, 7.0, 8.0, shift));
+        q.push(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            7.0,
+            8.0,
+            shift,
+        ));
         q.push(NativeEvent::PointerMove(9.0, 10.0, shift));
         q.push(NativeEvent::PointerMove(11.0, 12.0, shift));
         q.push(NativeEvent::FocusChanged(true));
@@ -3668,7 +4015,12 @@ mod tests {
         ));
         q.push(NativeEvent::PointerCancel);
         q.push(NativeEvent::PointerMove(13.0, 14.0, m0));
-        q.push(NativeEvent::PointerUp(1, 13.0, 14.0, m0));
+        q.push(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            13.0,
+            14.0,
+            m0,
+        ));
 
         let mut drained = Vec::new();
         q.drain_into(&mut drained);
@@ -3678,7 +4030,7 @@ mod tests {
             vec![
                 NativeEvent::PointerMove(5.0, 6.0, m0),
                 NativeEvent::PointerMove(7.0, 8.0, shift),
-                NativeEvent::PointerDown(1, 7.0, 8.0, shift),
+                NativeEvent::PointerDown(NativeButton::Primary, 7.0, 8.0, shift),
                 NativeEvent::PointerMove(11.0, 12.0, shift),
                 NativeEvent::FocusChanged(true),
                 NativeEvent::KeyDown {
@@ -3695,7 +4047,7 @@ mod tests {
                 )),
                 NativeEvent::PointerCancel,
                 NativeEvent::PointerMove(13.0, 14.0, m0),
-                NativeEvent::PointerUp(1, 13.0, 14.0, m0),
+                NativeEvent::PointerUp(NativeButton::Primary, 13.0, 14.0, m0),
             ],
             "queue must coalesce only adjacent same-modifier PointerMove without reordering across boundaries"
         );
@@ -3703,7 +4055,12 @@ mod tests {
         // Headless NativeWindow::poll_events delivers pointer -> focus -> key -> IME -> file drop in causal order.
         let mut win =
             NativeWindow::open(ParentWindow::Headless, 200, 100, "ordered").expect("open");
-        win.push_event(NativeEvent::PointerDown(1, 10.0, 10.0, m0));
+        win.push_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
         win.push_event(NativeEvent::FocusChanged(true));
         win.push_ime_event(NativeImeEvent::Preedit("ka".into()));
         win.push_file_drop(crate::dnd::InboundDropEvent::Leave);
@@ -3713,7 +4070,7 @@ mod tests {
         assert_eq!(
             out,
             vec![
-                NativeEvent::PointerDown(1, 10.0, 10.0, m0),
+                NativeEvent::PointerDown(NativeButton::Primary, 10.0, 10.0, m0),
                 NativeEvent::FocusChanged(true),
                 NativeEvent::Ime(NativeImeEvent::Preedit("ka".into())),
                 NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Leave),
