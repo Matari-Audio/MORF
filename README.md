@@ -1,6 +1,20 @@
-# MORF 2 (`v2.0.0`) — Native GPU UI Engine & Design-System Kits for Rust
+<img src="docs/images/morf-hero.svg" alt="Matari Audio. MORF. The interface engine behind the Matari plugins." width="100%">
 
-A first-principles, zero-external-UI-dependency Rust `1.100+` (Edition 2024) UI engine built for real-time audio plugins and desktop applications, featuring true native Vulkan, Metal, and Direct3D 11 backends, a 0 Hz idle event loop, OKLCH/APCA perceptual theming, and a 3-family component kit.
+A native GPU interface engine and component kit in Rust (Edition 2024, zero external UI dependencies) for real-time audio plugins and desktop apps.
+
+MORF renders on **Vulkan 1.3**, **Metal**, and **Direct3D 11** with a bit-exact CPU software fallback, stays at **0 Hz when idle**, uses OKLCH/APCA perceptual theming, and ships three studio widget families alongside a build-time WGSL shader compiler.
+
+## Quick Start
+
+```sh
+cargo test --workspace
+```
+
+For GPU oracle suites (requires a Vulkan 1.3 adapter):
+
+```sh
+MORF_REQUIRE_GPU=1 cargo test --workspace --features moose-morf/vulkan-ffi,morf-hal-native/vulkan-ffi
+```
 
 ## Workspace Layout
 
@@ -26,15 +40,3 @@ A first-principles, zero-external-UI-dependency Rust `1.100+` (Edition 2024) UI 
 
 ### Shader Compiler (`shade/`)
 - **`morf-shade`** & **`morf-shade-compiler`** — Build-time WGSL-subset compiler targeting SPIR-V, MSL/HLSL, and native Rust CPU evaluation for custom `shader!` fills and effects.
-
-## Quick Start
-
-```sh
-cargo test --workspace
-```
-
-For GPU oracle suites (requires a Vulkan 1.3 adapter):
-
-```sh
-MORF_REQUIRE_GPU=1 cargo test --workspace --features moose-morf/vulkan-ffi,morf-hal-native/vulkan-ffi
-```
