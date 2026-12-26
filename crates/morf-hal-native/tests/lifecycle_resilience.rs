@@ -28,9 +28,18 @@ fn sentinel_probe_promotion_driver_update_and_file_store() {
         (Ok(42), MarkerState::Clean)
     );
 
+    // Two-strike crash sentinel: first abandoned `.inflight` records strike 1 and clears;
+    // second abandoned `.inflight` promotes to `.tripped`.
     let mut store = MemSentinelStore::new();
-    store.write(&d.key(), MarkerState::InFlight).expect("write");
+    store
+        .write(&d.key(), MarkerState::InFlight)
+        .expect("write strike 1");
     let mut s2 = CrashSentinel::new(store);
+    assert!(!s2.is_tripped(&d));
+    assert_eq!(s2.store().read_strikes(&d.key()), 1);
+    s2.store_mut()
+        .write(&d.key(), MarkerState::InFlight)
+        .expect("write strike 2");
     assert!(s2.is_tripped(&d));
     assert_eq!(
         s2.probe(&d, || Ok::<_, ()>(1)),
@@ -46,11 +55,20 @@ fn sentinel_probe_promotion_driver_update_and_file_store() {
         .unwrap_or_default()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("morf_resilience_{}_{nanos}", std::process::id()));
-    let mut fstore = FileSentinelStore::new(&dir);
-    fstore
-        .write(&d.key(), MarkerState::InFlight)
-        .expect("file inflight");
-    let mut fs_sentinel = CrashSentinel::new(fstore);
+    {
+        let mut fstore1 = FileSentinelStore::new(&dir);
+        fstore1
+            .write(&d.key(), MarkerState::InFlight)
+            .expect("file inflight 1");
+    }
+    let mut fs_sentinel = CrashSentinel::new(FileSentinelStore::new(&dir));
+    assert!(!fs_sentinel.is_tripped(&d) && !dir.join(format!("{}.tripped", d.key())).exists());
+    {
+        let mut fstore2 = FileSentinelStore::new(&dir);
+        fstore2
+            .write(&d.key(), MarkerState::InFlight)
+            .expect("file inflight 2");
+    }
     assert!(fs_sentinel.is_tripped(&d) && dir.join(format!("{}.tripped", d.key())).exists());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -92,7 +110,8 @@ fn presentation_policy_and_image_pin_port() {
 
 #[test]
 fn presentation_policy_recovery_actions_bounded_retry_and_cpu_fallback_contract() {
-    // Distinct recoverable classes map to dedicated actions; DeviceLost retires immediately.
+    // Distinct recoverable classes map to dedicated actions; DeviceLost gets bounded RebuildDevice
+    // recovery before retiring once the retry budget is exhausted.
     assert_eq!(
         PresentationPolicy::recovery_action(GpuErrorClass::SwapchainOutOfDate, 0, 3),
         GpuRecoveryAction::RebuildSwapchain
@@ -111,6 +130,10 @@ fn presentation_policy_recovery_actions_bounded_retry_and_cpu_fallback_contract(
     );
     assert_eq!(
         PresentationPolicy::recovery_action(GpuErrorClass::DeviceLost, 0, 3),
+        GpuRecoveryAction::RebuildDevice
+    );
+    assert_eq!(
+        PresentationPolicy::recovery_action(GpuErrorClass::DeviceLost, 3, 3),
         GpuRecoveryAction::RetireToCpuFallback
     );
     // Exhausted retry budget retires recoverable errors cleanly.
@@ -213,8 +236,29 @@ fn presentation_policy_recovery_actions_bounded_retry_and_cpu_fallback_contract(
         GpuErrorClass::SwapchainOutOfDate
     );
 
-    // DeviceLost immediately retires on the same driver, but a new driver fingerprint unlocks retry.
+    // DeviceLost attempts bounded RebuildDevice recovery with cooldown backoff on the same driver
+    // before retiring permanently; a new driver fingerprint unlocks retry immediately.
     let mut lost_gate = GpuRetryGate::new(v1.clone(), 3, 500, 4_000);
+    assert_eq!(
+        lost_gate.record_failure(GpuErrorClass::DeviceLost, v1.clone()),
+        GpuRecoveryAction::RebuildDevice
+    );
+    assert!(!lost_gate.is_retired());
+    assert_eq!(
+        lost_gate.evaluate_retry(200, &v1),
+        HardwareRetryDecision::StayCpu
+    );
+    assert_eq!(
+        lost_gate.evaluate_retry(500, &v1),
+        HardwareRetryDecision::RetryHardware {
+            force_full_target_rebuild: true
+        }
+    );
+    assert_eq!(
+        lost_gate.record_failure(GpuErrorClass::DeviceLost, v1.clone()),
+        GpuRecoveryAction::RebuildDevice
+    );
+    assert!(!lost_gate.is_retired());
     assert_eq!(
         lost_gate.record_failure(GpuErrorClass::DeviceLost, v1.clone()),
         GpuRecoveryAction::RetireToCpuFallback

@@ -38,7 +38,6 @@ impl StandaloneWindowHost for MorfStandaloneWindowHost {
             dyn FnOnce(&mut dyn StandaloneWindowContext) -> Box<dyn StandaloneWindowHandler>,
         >,
     ) -> Result<(), String> {
-        let parent = standalone_parent();
         let win_opts = WindowOpenOptions {
             kind: TopLevelKind::Standalone,
             resizable: options.resizable,
@@ -46,8 +45,7 @@ impl StandaloneWindowHost for MorfStandaloneWindowHost {
             limits: to_morf_limits(options.limits),
             ..WindowOpenOptions::default()
         };
-        let win = NativeWindow::open_with_options(
-            parent,
+        let win = open_standalone_window(
             options.size.0.max(1),
             options.size.1.max(1),
             &options.title,
@@ -134,11 +132,42 @@ impl StandaloneWindowContext for MorfWindowContext {
     }
 }
 
-const fn standalone_parent() -> ParentWindow {
+#[cfg(any(target_os = "linux", test))]
+fn linux_standalone_parents(wayland_display: Option<&std::ffi::OsStr>) -> &'static [ParentWindow] {
+    if wayland_display.is_some_and(|v| !v.is_empty()) {
+        &[ParentWindow::Wayland(0), ParentWindow::X11(0)]
+    } else {
+        &[ParentWindow::X11(0)]
+    }
+}
+
+fn open_standalone_window(
+    width: u32,
+    height: u32,
+    title: &str,
+    win_opts: WindowOpenOptions,
+) -> Result<NativeWindow, morf_os::WindowError> {
     #[cfg(target_os = "linux")]
     {
-        ParentWindow::X11(0)
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+        let parents = linux_standalone_parents(wayland_display.as_deref());
+        let mut last_err = None;
+        for &parent in parents {
+            match NativeWindow::open_with_options(parent, width, height, title, win_opts.clone()) {
+                Ok(win) => return Ok(win),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or(morf_os::WindowError::WindowCreateFailed))
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        NativeWindow::open_with_options(standalone_parent(), width, height, title, win_opts)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn standalone_parent() -> ParentWindow {
     #[cfg(target_os = "windows")]
     {
         ParentWindow::Win32(0)
@@ -147,7 +176,7 @@ const fn standalone_parent() -> ParentWindow {
     {
         ParentWindow::AppKit(0)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         ParentWindow::Headless
     }
@@ -283,5 +312,24 @@ fn firewall<R>(what: &str, f: impl FnOnce() -> R) -> Option<R> {
             eprintln!("moose-morf standalone window {what} panic swallowed: {msg}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn linux_standalone_prefers_wayland_when_wayland_display_is_set_with_x11_fallback() {
+        assert_eq!(
+            linux_standalone_parents(Some(OsStr::new("wayland-0"))),
+            &[ParentWindow::Wayland(0), ParentWindow::X11(0)]
+        );
+        assert_eq!(
+            linux_standalone_parents(Some(OsStr::new(""))),
+            &[ParentWindow::X11(0)]
+        );
+        assert_eq!(linux_standalone_parents(None), &[ParentWindow::X11(0)]);
     }
 }

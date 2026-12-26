@@ -1152,11 +1152,29 @@ mod tests {
             plan_d3d11_adapters(&[], &default_filter, false, false),
             D3d11AdapterPlan::FallbackToCpu(FallbackReason::NoAdaptersFound)
         );
-        // Production default with hardware GPU: rank discrete before integrated and NEVER silently fall back to WARP.
+        // Production default (`prefer_discrete: false`) with hardware GPUs: rank integrated
+        // before discrete to avoid waking dual-GPU laptop dGPUs, and NEVER silently fall back to WARP.
         assert_eq!(
             plan_d3d11_adapters(
                 &[warp.clone(), igpu.clone(), hw.clone()],
                 &default_filter,
+                false,
+                false
+            ),
+            D3d11AdapterPlan::Hardware {
+                ranked_indices: vec![1, 2],
+                allow_warp_fallback: false,
+            }
+        );
+        // Explicit `prefer_discrete: true` filter ranks discrete before integrated.
+        let discrete_filter = AdapterFilter {
+            prefer_discrete: true,
+            ..AdapterFilter::default()
+        };
+        assert_eq!(
+            plan_d3d11_adapters(
+                &[warp.clone(), igpu.clone(), hw.clone()],
+                &discrete_filter,
                 false,
                 false
             ),

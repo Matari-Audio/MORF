@@ -834,9 +834,9 @@ pub(super) fn win32_apply_char(
     *events = q.events;
 }
 
-/// Builds a sanitized per-user lock file path under [`std::env::temp_dir`].
+/// Builds a sanitized per-user lock file path inside `dir` (or [`std::env::temp_dir`] when `None`).
 #[cfg(unix)]
-fn unix_mutex_lock_path(name: &str) -> std::path::PathBuf {
+fn unix_mutex_lock_path_in(dir: Option<&std::path::Path>, name: &str) -> std::path::PathBuf {
     // SAFETY: `geteuid` is an infallible POSIX syscall returning the caller's effective UID.
     let uid = unsafe {
         unsafe extern "C" {
@@ -862,7 +862,17 @@ fn unix_mutex_lock_path(name: &str) -> std::path::PathBuf {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    std::env::temp_dir().join(format!("morf-mutex-{uid}-{sanitized}-{hash:016x}.lock"))
+    let filename = format!("morf-mutex-{uid}-{sanitized}-{hash:016x}.lock");
+    match dir {
+        Some(base) => base.join(filename),
+        None => std::env::temp_dir().join(filename),
+    }
+}
+
+/// Builds a sanitized per-user lock file path under [`std::env::temp_dir`].
+#[cfg(unix)]
+fn unix_mutex_lock_path(name: &str) -> std::path::PathBuf {
+    unix_mutex_lock_path_in(None, name)
 }
 
 /// Exclusive `flock`-backed cross-process and cross-DLL mutex handle on Unix (macOS and Linux).
@@ -878,21 +888,29 @@ struct UnixNamedMutex {
 
 #[cfg(unix)]
 impl UnixNamedMutex {
-    fn acquire(name: &str, timeout_ms: u32) -> Option<Self> {
+    fn acquire(dir: Option<&std::path::Path>, name: &str, timeout_ms: u32) -> Option<Self> {
         use std::fs::{OpenOptions, TryLockError};
         use std::os::unix::fs::OpenOptionsExt;
         use std::time::{Duration, Instant};
 
-        let path = unix_mutex_lock_path(name);
-        // `std::fs::OpenOptions` sets `O_CLOEXEC` on Unix; combine with `O_CREAT | O_RDWR` and `0o600`.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .ok()?;
+        let open_lock = |path: &std::path::Path| {
+            // `std::fs::OpenOptions` sets `O_CLOEXEC` on Unix; combine with `O_CREAT | O_RDWR` and `0o600`.
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+        };
+        let file = if let Some(base) = dir {
+            let _ = std::fs::create_dir_all(base);
+            open_lock(&unix_mutex_lock_path_in(Some(base), name))
+                .or_else(|_| open_lock(&unix_mutex_lock_path(name)))
+                .ok()?
+        } else {
+            open_lock(&unix_mutex_lock_path(name)).ok()?
+        };
 
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         let poll_step = Duration::from_millis(5);
@@ -939,7 +957,28 @@ pub fn acquire_named_mutex(name: &str, timeout_ms: u32) -> NamedMutexGuard {
         #[cfg(target_os = "windows")]
         _inner: win32::Win32NamedMutex::acquire(name, timeout_ms),
         #[cfg(unix)]
-        _inner: UnixNamedMutex::acquire(name, timeout_ms),
+        _inner: UnixNamedMutex::acquire(None, name, timeout_ms),
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// Acquires an OS-level named mutex, co-locating the Unix `flock` lock file inside `dir` so
+/// sandboxed hosts (such as AUv3 or Flatpak DAWs) share the same lock file as the guarded state.
+///
+/// Falls back to [`std::env::temp_dir`] if `dir` cannot be created or opened on Unix. On Windows,
+/// delegates to the standard kernel named mutex (`CreateMutexW`).
+#[must_use]
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub fn acquire_named_mutex_in(
+    dir: Option<&std::path::Path>,
+    name: &str,
+    timeout_ms: u32,
+) -> NamedMutexGuard {
+    NamedMutexGuard {
+        #[cfg(target_os = "windows")]
+        _inner: win32::Win32NamedMutex::acquire(name, timeout_ms),
+        #[cfg(unix)]
+        _inner: UnixNamedMutex::acquire(dir, name, timeout_ms),
         _not_send: std::marker::PhantomData,
     }
 }
@@ -4382,5 +4421,44 @@ mod tests {
             p_win, p_slash,
             "distinct raw names that sanitize identically must still hash to distinct lock paths"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_named_mutex_in_colocates_lock_file_in_sentinel_dir() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morf-colocated-mutex-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let name = "Local\\MatariMorfGpuProbeMutex";
+        let expected = unix_mutex_lock_path_in(Some(&dir), name);
+        assert_eq!(expected.parent(), Some(dir.as_path()));
+
+        let guard = acquire_named_mutex_in(Some(&dir), name, 1_000);
+        assert!(guard._inner.is_some());
+        assert!(
+            expected.exists(),
+            "lock file must be created inside the requested sentinel directory"
+        );
+        let dir_thread = dir.clone();
+        let blocked = std::thread::spawn(move || {
+            let g = acquire_named_mutex_in(Some(&dir_thread), name, 60);
+            g._inner.is_none()
+        })
+        .join()
+        .expect("join contender");
+        assert!(
+            blocked,
+            "co-located Unix named mutex must serialize concurrent holders"
+        );
+        drop(guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

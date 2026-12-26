@@ -134,6 +134,8 @@ pub enum FfiError {
         hresult: i32,
     },
     NoHardwareAdapter(FallbackReason),
+    /// Typed GPU/host allocation exhaustion that should trigger cache shrinking and bounded retry.
+    OutOfMemory(&'static str),
     /// The frame switches between the 8-bit and the HDR target, which only a full frame may do: encode
     /// everything and submit it again with `FrameDamage::Full`.
     NeedsFullFrame,
@@ -149,18 +151,31 @@ impl FfiError {
             Self::Vulkan { result, .. } => classify_vulkan_result(result),
             Self::D3d11 { hresult, .. } => classify_d3d11_hresult(hresult),
             Self::NoHardwareAdapter(_) => GpuErrorClass::DeviceLost,
+            Self::OutOfMemory(_) | Self::AtlasStagingFull { .. } => GpuErrorClass::OutOfMemory,
             Self::Backend(msg) => {
-                if msg.contains("device removed")
-                    || msg.contains("device lost")
-                    || msg.contains("DEVICE_REMOVED")
-                    || msg.contains("DEVICE_LOST")
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("device removed")
+                    || lower.contains("device lost")
+                    || lower.contains("device_removed")
+                    || lower.contains("device_lost")
                 {
                     GpuErrorClass::DeviceLost
-                } else if msg.contains("out of memory") || msg.contains("OutOfMemory") {
+                } else if lower.contains("out of memory")
+                    || lower.contains("outofmemory")
+                    || lower.contains("out_of_memory")
+                    || lower.contains("allocation failed")
+                    || lower.contains("allocation returned null")
+                    || lower.contains("pool exhausted")
+                    || (lower.contains("returned null")
+                        && (lower.contains("createtexture2d")
+                            || lower.contains("createbuffer")
+                            || lower.contains("vkmapmemory")
+                            || lower.contains("map(staging)")))
+                {
                     GpuErrorClass::OutOfMemory
-                } else if msg.contains("surface lost") || msg.contains("SURFACE_LOST") {
+                } else if lower.contains("surface lost") || lower.contains("surface_lost") {
                     GpuErrorClass::SurfaceLost
-                } else if msg.contains("out of date") || msg.contains("swapchain") {
+                } else if lower.contains("out of date") || lower.contains("swapchain") {
                     GpuErrorClass::SwapchainOutOfDate
                 } else {
                     GpuErrorClass::TransientBackend
@@ -1185,6 +1200,54 @@ impl fmt::Display for GpuSubmitError {
     }
 }
 impl core::error::Error for GpuSubmitError {}
+
+#[cfg(test)]
+mod ffi_error_classify_tests {
+    use super::*;
+
+    #[test]
+    fn classify_routes_typed_and_backend_oom_errors_to_out_of_memory() {
+        assert_eq!(
+            FfiError::OutOfMemory("metal texture").classify(),
+            GpuErrorClass::OutOfMemory
+        );
+        assert_eq!(
+            FfiError::AtlasStagingFull {
+                required: 4096,
+                capacity: 2048,
+            }
+            .classify(),
+            GpuErrorClass::OutOfMemory
+        );
+        for msg in [
+            "Metal texture allocation failed",
+            "Metal staging buffer allocation failed",
+            "Metal staging buffer allocation returned null",
+            "Metal compute buffer allocation failed",
+            "ID3D11Device::CreateTexture2D returned null",
+            "ID3D11Device::CreateBuffer(cb) returned null",
+            "ID3D11DeviceContext::Map(staging) returned null",
+            "vkMapMemory returned null",
+            "effect descriptor pool exhausted",
+            "driver out of memory",
+            "OutOfMemory during atlas create",
+        ] {
+            assert_eq!(
+                FfiError::Backend(msg).classify(),
+                GpuErrorClass::OutOfMemory,
+                "expected OutOfMemory for backend error {msg:?}"
+            );
+        }
+        assert_eq!(
+            FfiError::Backend("D3D11 device removed").classify(),
+            GpuErrorClass::DeviceLost
+        );
+        assert_eq!(
+            FfiError::Backend("Metal commandBuffer failed").classify(),
+            GpuErrorClass::TransientBackend
+        );
+    }
+}
 
 #[cfg(test)]
 mod stroke_window_tests {
