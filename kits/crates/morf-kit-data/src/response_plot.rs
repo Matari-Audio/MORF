@@ -479,16 +479,20 @@ struct StaticBackdrop {
 impl StaticBackdrop {
     fn draw(&self, r: Rect) -> Vec<Draw> {
         let mut draws = Vec::with_capacity(self.levels.len() + self.verticals.len() + 2);
-        let mut bg = Path::new();
-        bg.rect(r);
-        draws.push(Draw::fill(
-            bg,
-            Paint::Gradient(Gradient::linear(
-                Point::new(r.x, r.y),
-                Point::new(r.x, r.y + r.h),
-                vec![stop(0.0, self.graph_top), stop(1.0, self.graph_bottom)],
-            )),
-        ));
+        if self.graph_top.0.a > 0.0 || self.graph_bottom.0.a > 0.0 {
+            let mut bg = Path::new();
+            bg.rect(r);
+            let paint = if self.graph_top == self.graph_bottom {
+                solid(self.graph_top)
+            } else {
+                Paint::Gradient(Gradient::linear(
+                    Point::new(r.x, r.y),
+                    Point::new(r.x, r.y + r.h),
+                    vec![stop(0.0, self.graph_top), stop(1.0, self.graph_bottom)],
+                ))
+            };
+            draws.push(Draw::fill(bg, paint));
+        }
 
         let grid_top_y = r.y + self.grid_top_frac * r.h;
         for &yf in &self.levels {
@@ -507,12 +511,14 @@ impl StaticBackdrop {
                 stroke_style(self.hair_w, false),
             ));
         }
-        let zy = r.y + self.zero * r.h;
-        draws.push(Draw::stroke(
-            Path::polyline(&[Point::new(r.x, zy), Point::new(r.x + r.w, zy)]),
-            solid(self.zero_color),
-            stroke_style(self.hair_w, false),
-        ));
+        if self.zero_color.0.a > 0.0 && self.hair_w > 0.0 {
+            let zy = r.y + self.zero * r.h;
+            draws.push(Draw::stroke(
+                Path::polyline(&[Point::new(r.x, zy), Point::new(r.x + r.w, zy)]),
+                solid(self.zero_color),
+                stroke_style(self.hair_w, false),
+            ));
+        }
         draws
     }
 }
@@ -882,5 +888,70 @@ mod tests {
             "smooth_y_into must sanitize NaN without poisoning subsequent bins: {buf:?}"
         );
         assert!((buf[3].1 - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn static_backdrop_skips_transparent_and_collapses_uniform_fill_to_solid() {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+
+        let transparent = StaticBackdrop {
+            levels: Vec::new(),
+            verticals: Vec::new(),
+            zero: 0.5,
+            grid_top_frac: 0.0,
+            graph_top: Color::TRANSPARENT,
+            graph_bottom: Color::TRANSPARENT,
+            grid_color: Color::TRANSPARENT,
+            zero_color: Color::TRANSPARENT,
+            hair_w: 1.0,
+        };
+        assert!(
+            transparent.draw(rect).is_empty(),
+            "transparent backdrop and zero line must emit 0 draws"
+        );
+
+        let flat_color = Color::from_rgba8(24, 28, 36, 255);
+        let uniform = StaticBackdrop {
+            levels: Vec::new(),
+            verticals: Vec::new(),
+            zero: 0.5,
+            grid_top_frac: 0.0,
+            graph_top: flat_color,
+            graph_bottom: flat_color,
+            grid_color: Color::TRANSPARENT,
+            zero_color: Color::from_rgba8(120, 120, 120, 255),
+            hair_w: 0.0,
+        };
+        let uniform_draws = uniform.draw(rect);
+        assert_eq!(
+            uniform_draws.len(),
+            1,
+            "uniform backdrop with zero hair_w must emit only the backdrop fill"
+        );
+        assert!(
+            matches!(
+                &uniform_draws[0],
+                Draw::Fill { paint: Paint::Solid(rgba), .. }
+                    if *rgba == flat_color.to_linear_rgba().to_array()
+            ),
+            "equal graph_top/graph_bottom must emit Paint::Solid, got: {:?}",
+            uniform_draws[0]
+        );
+
+        let gradient = StaticBackdrop {
+            graph_bottom: Color::from_rgba8(12, 14, 18, 255),
+            hair_w: 1.0,
+            ..uniform
+        };
+        let grad_draws = gradient.draw(rect);
+        assert_eq!(grad_draws.len(), 2, "distinct gradient + visible zero line");
+        assert!(matches!(
+            &grad_draws[0],
+            Draw::Fill {
+                paint: Paint::Gradient(_),
+                ..
+            }
+        ));
+        assert!(matches!(&grad_draws[1], Draw::Stroke { .. }));
     }
 }

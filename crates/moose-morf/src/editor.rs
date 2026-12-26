@@ -766,6 +766,91 @@ fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
                 }
             }
         }
+        Fallback::ColorRamps => {
+            use morf::geometry::vector::{ColorStop, Draw, Gradient, Paint};
+            fn hash_stops(mut h: u64, stops: &[ColorStop]) -> u64 {
+                h = mix_u64(h, stops.len() as u64);
+                for s in stops {
+                    h = mix_u64(h, u64::from(s.offset.to_bits()));
+                    for c in s.rgba {
+                        h = mix_u64(h, u64::from(c.to_bits()));
+                    }
+                }
+                h
+            }
+            fn hash_paint(h: u64, paint: &Paint) -> u64 {
+                match paint {
+                    Paint::Solid(_) => h,
+                    Paint::Gradient(g) => {
+                        let stops: &[ColorStop] = match g {
+                            Gradient::Linear { stops, .. }
+                            | Gradient::Radial { stops, .. }
+                            | Gradient::Conic { stops, .. }
+                            | Gradient::LinearEx { stops, .. }
+                            | Gradient::FocalRadial { stops, .. }
+                            | Gradient::ConicEx { stops, .. }
+                            | Gradient::BoxLinear { stops, .. }
+                            | Gradient::BoxRadial { stops, .. } => stops,
+                        };
+                        hash_stops(h, stops)
+                    }
+                }
+            }
+            fn hash_draw(mut h: u64, draw: &Draw) -> u64 {
+                match draw {
+                    Draw::Fill { paint, .. }
+                    | Draw::Stroke { paint, .. }
+                    | Draw::Polyline { paint, .. }
+                    | Draw::Wedge { paint, .. } => hash_paint(h, paint),
+                    Draw::Image { image, .. } if !image.ramp().is_empty() => {
+                        hash_stops(h, image.ramp())
+                    }
+                    Draw::Clip { ops, .. }
+                    | Draw::ClipRounded { ops, .. }
+                    | Draw::ClipPath { ops, .. } => {
+                        for op in ops {
+                            h = hash_draw(h, op);
+                        }
+                        h
+                    }
+                    _ => h,
+                }
+            }
+            for cmd in &scene.commands {
+                match cmd {
+                    morf::PaintCmd::Quad { fill, stroke, .. } => {
+                        if let Some(p) = fill {
+                            h = hash_paint(h, p);
+                        }
+                        if let Some(b) = stroke {
+                            h = hash_paint(h, &b.paint);
+                        }
+                    }
+                    morf::PaintCmd::Weld {
+                        stroke: Some(b), ..
+                    } => {
+                        h = hash_paint(h, &b.paint);
+                    }
+                    morf::PaintCmd::Draw(draw) => {
+                        h = hash_draw(h, draw);
+                    }
+                    morf::PaintCmd::Draws { draws, .. } => {
+                        for draw in draws.iter() {
+                            h = hash_draw(h, draw);
+                        }
+                    }
+                    morf::PaintCmd::Image { image, .. } if !image.ramp().is_empty() => {
+                        h = hash_stops(h, image.ramp());
+                    }
+                    morf::PaintCmd::Shader {
+                        ramp: Some(stops), ..
+                    } => {
+                        h = hash_stops(h, stops);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     h
 }
