@@ -436,14 +436,21 @@ fn events<'t, S>(
         );
     }
 
-    let was = slot.at;
-    slot.at = ui.last_pointer().unwrap_or(was);
-    let pos = slot.at;
+    // Read `ui.last_pointer()` lazily only when an interactive event actually needs the cursor
+    // position; eager reads mark `pointer_pos_read = true` on every idle frame and defeat
+    // `Driver::advance`'s `skip_hover` fast path across all kit controls.
+    let mut read_pos = || -> Vec2 {
+        if let Some(p) = ui.last_pointer() {
+            slot.at = p;
+        }
+        slot.at
+    };
     if let Some(k) = began.filter(|&k| {
         (turn.now.primary && ui.active_with(k, Button::Primary))
             || (ended == Some(k) && ui.clicked_with(k, Button::Primary))
     }) {
         slot.primary = Some(k);
+        let pos = read_pos();
         let clicks = if ui.double_click(k) {
             2
         } else if ui.triple_clicked(k) {
@@ -463,20 +470,24 @@ fn events<'t, S>(
             && let Some(k) = here
         {
             slot.other = Some((button, k));
+            let pos = read_pos();
             out.push(Event::press(pos, button, 1, mods));
         }
     }
     if slot.primary.is_some() || slot.other.is_some() {
         // Every frame, moved or not, so a modifier pressed at rest takes effect.
+        let pos = read_pos();
         out.push(Event::Move { pos, mods });
         out.push(Event::Tick { now: ui.clock_s() });
     }
     let delta = ui.wheel_in(target.id);
     if delta != Vec2::ZERO {
+        let pos = read_pos();
         out.push(Event::Wheel { pos, delta, mods });
     }
     if let Some(k) = slot.primary.filter(|k| ended == Some(*k)) {
         slot.primary = None;
+        let pos = read_pos();
         out.push(Event::Release {
             pos,
             button: Button::Primary,
@@ -486,6 +497,7 @@ fn events<'t, S>(
     }
     if let Some((button, k)) = slot.other.filter(|(b, _)| !turn.now.contains(*b)) {
         slot.other = None;
+        let pos = read_pos();
         let over = if button == Button::Secondary {
             ui.clicked_with(k, Button::Secondary)
         } else {
@@ -583,5 +595,46 @@ impl<'a, P: Clone + PartialEq + 'static, V, M> Bind<'a, P, V, M> {
             })
             .collect();
         action.with(edits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::behavior::DragValue;
+    use morf::prelude::{Buttons, Driver, El, Input, PointerInput, Size, View, block};
+
+    struct DragView(f64);
+
+    impl View for DragView {
+        fn build(&mut self, ui: &mut Ui) -> El {
+            let mut cx = Cx::new(ui);
+            let _ = cx.run("drag", &DragValue::vertical(), &mut self.0);
+            block(120.0, 40.0)
+                .id("drag")
+                .capture_buttons(Buttons::PRIMARY)
+        }
+    }
+
+    #[test]
+    fn idle_behavior_control_preserves_driver_skip_hover() {
+        let mut drv = Driver::new(DragView(0.5), Ui::default(), Size::new(200.0, 100.0), 1.0);
+        assert!(drv.advance(1.0 / 60.0).is_some());
+        let hover = |x: f32| {
+            Input::from(PointerInput {
+                pos: Some(Vec2::new(x, 20.0)),
+                down: Buttons::NONE,
+                ..PointerInput::default()
+            })
+        };
+        // First hover enters "drag" (hover target changes).
+        drv.push_input(hover(20.0));
+        let _ = drv.advance(1.0 / 60.0);
+        // Intra-control hover within "drag" must skip frame rebuild via skip_hover.
+        drv.push_input(hover(28.0));
+        assert!(
+            drv.advance(1.0 / 60.0).is_none(),
+            "idle Cx::drive control must not read last_pointer() and defeat Driver skip_hover"
+        );
     }
 }

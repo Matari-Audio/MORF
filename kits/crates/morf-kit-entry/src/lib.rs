@@ -256,7 +256,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
     let px = t.text.get(opts.ty);
     let pad = t.space.xs;
     let focused = ui.focused(id);
-    let (rect, ptr, mods) = (ui.rect(id), ui.last_pointer(), ui.mods());
+    let (rect, mods) = (ui.rect(id), ui.mods());
     // Escape also blurs in `begin_frame`, so it is read whether or not the entry still has focus.
     let escape = ui.keys().iter().any(|k| k.key == Key::Escape);
     let keys = if focused {
@@ -278,6 +278,13 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
         ui.triple_clicked(id),
     );
     let dragging = ui.active(id) && ui.last_buttons().primary && !pressed;
+    // Read `ui.last_pointer()` only when placing or dragging the caret so idle entries
+    // do not defeat `Driver::advance`'s `skip_hover` fast path.
+    let ptr = if dbl || pressed || dragging {
+        ui.last_pointer()
+    } else {
+        None
+    };
     let (mut changed, mut submitted, mut copy, mut ime_rect) = (false, false, None, None);
     let st = ui.local::<EntryState>(id);
     st.submitted = false;
@@ -898,6 +905,49 @@ mod tests {
             "expected same-frame y={}, got {}",
             110.0 + pad,
             pos2.y
+        );
+    }
+
+    #[test]
+    fn idle_entry_preserves_driver_skip_hover() {
+        use morf::prelude::{Buttons, Driver, Input, PointerInput, Size, Vec2, View};
+
+        struct EntryView(Tokens, String);
+
+        impl View for EntryView {
+            fn build(&mut self, ui: &mut Ui) -> El {
+                entry(
+                    ui,
+                    &self.0,
+                    "idle_entry",
+                    &mut self.1,
+                    &EntryOpts::default(),
+                )
+                .el
+                .w(160.0)
+            }
+        }
+
+        let mut drv = Driver::new(
+            EntryView(Tokens::studio(), "hello".to_owned()),
+            Ui::default(),
+            Size::new(240.0, 80.0),
+            1.0,
+        );
+        assert!(drv.advance(1.0 / 60.0).is_some());
+        let hover = |x: f32| {
+            Input::from(PointerInput {
+                pos: Some(Vec2::new(x, 12.0)),
+                down: Buttons::NONE,
+                ..PointerInput::default()
+            })
+        };
+        drv.push_input(hover(20.0));
+        let _ = drv.advance(1.0 / 60.0);
+        drv.push_input(hover(28.0));
+        assert!(
+            drv.advance(1.0 / 60.0).is_none(),
+            "idle entry() must not read last_pointer() and defeat Driver skip_hover"
         );
     }
 }
