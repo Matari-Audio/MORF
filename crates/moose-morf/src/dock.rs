@@ -259,6 +259,9 @@ pub(crate) struct DockShared {
     any_open: AtomicBool,
     shut_down: AtomicBool,
     wake_deferred: AtomicBool,
+    /// Last known native display backing scale factor (bitcast `f64`), used when opening
+    /// macOS `TopLevelKind::Utility` panels so physical open dimensions match backing scale.
+    display_scale_bits: AtomicU64,
     #[cfg(target_os = "macos")]
     mac_epoch: AtomicU64,
     #[cfg(target_os = "macos")]
@@ -289,6 +292,7 @@ impl Default for DockShared {
             any_open: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
             wake_deferred: AtomicBool::new(false),
+            display_scale_bits: AtomicU64::new(1.0f64.to_bits()),
             #[cfg(target_os = "macos")]
             mac_epoch: AtomicU64::new(0),
             #[cfg(target_os = "macos")]
@@ -544,6 +548,23 @@ impl DockShared {
     pub(crate) fn note_host_logical_size(&self, size: (u32, u32)) {
         if size.0 > 0 && size.1 > 0 {
             lock_unpoison(&self.cold).floating_size = size;
+        }
+    }
+
+    pub(crate) fn set_display_scale(&self, scale: f64) {
+        if scale.is_finite() && scale > 0.0 {
+            self.display_scale_bits
+                .store(scale.clamp(0.25, 8.0).to_bits(), Ordering::Release);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn display_scale(&self) -> f64 {
+        let s = f64::from_bits(self.display_scale_bits.load(Ordering::Acquire));
+        if s.is_finite() && s > 0.0 {
+            s.clamp(0.25, 8.0)
+        } else {
+            1.0
         }
     }
 
@@ -1683,10 +1704,15 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
     let shared_step = Arc::clone(shared);
     let pump_res = MainThreadPump::spawn(
         move |waker| {
+            let ((open_w, open_h), open_scale) = if target.is_docked() {
+                (init_sz, 1.0)
+            } else {
+                crate::plugin::macos_utility_open_geometry(init_sz, shared_init.display_scale())
+            };
             let win_res = NativeWindow::open_with_options(
                 ParentWindow::AppKit(0),
-                init_sz.0,
-                init_sz.1,
+                open_w,
+                open_h,
                 &title,
                 WindowOpenOptions {
                     dock: dock_opts,
@@ -1706,7 +1732,7 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
                     init_sz,
                     init_min,
                     if target.is_docked() { None } else { spec.max },
-                    1.0,
+                    open_scale,
                     None,
                     if target.is_docked() {
                         None
@@ -2277,5 +2303,24 @@ mod tests {
             Some(Button::Primary),
         );
         assert_eq!(bottom_drv.view().updates.last().copied(), Some((250, true)));
+    }
+
+    #[test]
+    fn macos_utility_open_geometry_matches_backing_scale_without_half_size_flash() {
+        let shared = DockShared::default();
+        assert_eq!(shared.display_scale(), 1.0);
+        shared.set_display_scale(2.0);
+        assert_eq!(shared.display_scale(), 2.0);
+        shared.set_display_scale(f64::NAN);
+        assert_eq!(shared.display_scale(), 2.0);
+
+        // Matches `macos.rs`: `lw = (w as f64 / scale).max(1.0); lh = (h as f64 / scale).max(1.0);`
+        let logical = (820u32, 540u32);
+        for scale in [1.0, 2.0, 3.0] {
+            let ((pw, ph), clamped) = crate::plugin::macos_utility_open_geometry(logical, scale);
+            assert_eq!(clamped, scale);
+            assert_eq!((f64::from(pw) / scale).round() as u32, logical.0);
+            assert_eq!((f64::from(ph) / scale).round() as u32, logical.1);
+        }
     }
 }

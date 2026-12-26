@@ -7,13 +7,54 @@ use morf::image::{ImageFormat, Texels};
 use morf_hal_native::{AtlasFormat, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect};
 use std::collections::{HashMap, VecDeque};
 
-/// Side of the image texture in texels (`8192×8192` = 67.1M texels / 256 MiB).
-/// KONTRA patch: GGD Modern & Massive's drum graphics at large plugin sizes
-/// overflow a 4096 atlas, which drops the GPU renderer to the much slower CPU
-/// path and makes the editor appear frozen after drum/snapshot changes.
+/// Maximum side of the image texture in texels (`8192×8192` = 67.1M texels / 256 MiB).
+/// Editors start at [`INITIAL_IMAGE_TEXTURE_SIDE`] (or [`MIN_IMAGE_TEXTURE_SIDE`] under tight
+/// VRAM budgets) and grow on demand (`1024 -> 2048 -> 4096 -> 8192`) when large UI assets overflow.
 pub const IMAGE_TEXTURE_SIDE: u32 = 8192;
+/// Default initial side of the image texture at editor open (`2048×2048` = 16 MiB).
+pub const INITIAL_IMAGE_TEXTURE_SIDE: u32 = 2048;
+/// Minimum fallback side of the image texture for constrained VRAM budgets (`1024×1024` = 4 MiB).
+pub const MIN_IMAGE_TEXTURE_SIDE: u32 = 1024;
+/// VRAM remaining threshold below which editors start at [`MIN_IMAGE_TEXTURE_SIDE`] instead of
+/// [`INITIAL_IMAGE_TEXTURE_SIDE`], leaving headroom for swapchains and sibling plugin instances.
+pub const LOW_VRAM_INITIAL_ATLAS_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 /// Side of the R32F custom shader data texture in texels.
 pub const DATA_TEXTURE_SIDE: u32 = 1024;
+
+/// Picks the initial `IMAGES` atlas side from driver-reported remaining local VRAM budget.
+#[must_use]
+pub const fn initial_image_atlas_side(local_budget_remaining: Option<u64>) -> u32 {
+    match local_budget_remaining {
+        Some(bytes) if bytes < LOW_VRAM_INITIAL_ATLAS_THRESHOLD_BYTES => MIN_IMAGE_TEXTURE_SIDE,
+        _ => INITIAL_IMAGE_TEXTURE_SIDE,
+    }
+}
+
+/// Descending candidate sides attempted during initial default-atlas registration so secondary
+/// atlas OOMs can step down cleanly before falling back to CPU rendering.
+#[must_use]
+pub const fn initial_image_atlas_candidates(local_budget_remaining: Option<u64>) -> &'static [u32] {
+    if initial_image_atlas_side(local_budget_remaining) <= MIN_IMAGE_TEXTURE_SIDE {
+        &[MIN_IMAGE_TEXTURE_SIDE]
+    } else {
+        &[INITIAL_IMAGE_TEXTURE_SIDE, MIN_IMAGE_TEXTURE_SIDE]
+    }
+}
+
+/// Returns the next larger power-of-two `IMAGES` atlas side (`1024 -> 2048 -> 4096 -> 8192`),
+/// or `None` once [`IMAGE_TEXTURE_SIDE`] has been reached.
+#[must_use]
+pub const fn next_image_atlas_side(current_side: u32) -> Option<u32> {
+    if current_side < INITIAL_IMAGE_TEXTURE_SIDE {
+        Some(INITIAL_IMAGE_TEXTURE_SIDE)
+    } else if current_side < 4096 {
+        Some(4096)
+    } else if current_side < IMAGE_TEXTURE_SIDE {
+        Some(IMAGE_TEXTURE_SIDE)
+    } else {
+        None
+    }
+}
 
 type SlotKey = (u64, [u32; 4]);
 
@@ -563,6 +604,25 @@ impl ImageSlots {
     pub fn side(&self) -> u32 {
         self.atlas.side
     }
+    /// Replaces the backing shelf atlas with a new square side (e.g. during on-demand VRAM growth),
+    /// clearing resident slots while preserving `pinned_gpu` and monotonically bumping `reset_count`.
+    pub fn resize_side(&mut self, side: u32) {
+        let resets = self.atlas.resets.saturating_add(1);
+        let evictions = self.atlas.evictions;
+        let epoch = self.atlas.epoch;
+        let mut next = Box::new(ShelfAtlas::new(side.max(1)));
+        next.resets = resets;
+        next.evictions = evictions;
+        next.epoch = epoch;
+        self.atlas = next;
+        self.gpu_managed.clear();
+        self.touched_gpu.clear();
+        for &id in &self.pinned_gpu {
+            if !self.gpu_managed.contains(&id) {
+                self.gpu_managed.push(id);
+            }
+        }
+    }
     /// Clears all resident slots and staged uploads; pending compute pins stay
     /// so a mid-frame fallback retry can still write its GPU targets.
     pub fn reset(&mut self) {
@@ -881,5 +941,32 @@ mod tests {
             .flat_map(|v| [(v >> 8) as u8, (v & 0xff) as u8, 0, 255])
             .collect();
         assert_eq!(ups[0].bytes, want_r16.as_slice());
+    }
+
+    #[test]
+    fn lazy_image_atlas_sizing_and_growth_ladder_respects_vram_budget() {
+        assert_eq!(initial_image_atlas_side(None), INITIAL_IMAGE_TEXTURE_SIDE);
+        assert_eq!(
+            initial_image_atlas_side(Some(256 << 20)),
+            INITIAL_IMAGE_TEXTURE_SIDE
+        );
+        assert_eq!(
+            initial_image_atlas_side(Some(32 << 20)),
+            MIN_IMAGE_TEXTURE_SIDE
+        );
+        assert_eq!(initial_image_atlas_candidates(None), &[2048, 1024]);
+        assert_eq!(initial_image_atlas_candidates(Some(32 << 20)), &[1024]);
+
+        assert_eq!(next_image_atlas_side(1024), Some(2048));
+        assert_eq!(next_image_atlas_side(2048), Some(4096));
+        assert_eq!(next_image_atlas_side(4096), Some(8192));
+        assert_eq!(next_image_atlas_side(8192), None);
+
+        let mut slots = ImageSlots::new_side(MIN_IMAGE_TEXTURE_SIDE);
+        slots.set_pending_gpu_managed([77]);
+        slots.resize_side(INITIAL_IMAGE_TEXTURE_SIDE);
+        assert_eq!(slots.side(), INITIAL_IMAGE_TEXTURE_SIDE);
+        assert_eq!(slots.reset_count(), 1);
+        assert_eq!(slots.gpu_managed_count(), 1);
     }
 }

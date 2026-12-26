@@ -309,8 +309,8 @@ pub struct AdapterFilter {
 impl Default for AdapterFilter {
     fn default() -> Self {
         Self {
-            prefer_discrete: true,
-            min_vram_bytes: 128 * 1024 * 1024,
+            prefer_discrete: false,
+            min_vram_bytes: 64 * 1024 * 1024,
             allow_virtual_gpu: false,
             present_to: None,
         }
@@ -318,6 +318,25 @@ impl Default for AdapterFilter {
 }
 
 impl AdapterFilter {
+    /// Effective adapter memory against `min_vram_bytes` and tie-breaking.
+    ///
+    /// Integrated GPUs (UMA APUs) may report a small BIOS-carved `vram_bytes` aperture (e.g. 64 MiB)
+    /// while sharing multi-GiB host memory (`shared_bytes`), so integrated adapters count
+    /// `vram_bytes.max(shared_bytes)`.
+    #[must_use]
+    pub const fn effective_vram_bytes(info: &AdapterInfo, shared_bytes: u64) -> u64 {
+        match info.device_type {
+            DeviceType::IntegratedGpu => {
+                if shared_bytes > info.vram_bytes {
+                    shared_bytes
+                } else {
+                    info.vram_bytes
+                }
+            }
+            _ => info.vram_bytes,
+        }
+    }
+
     #[must_use]
     pub fn is_software_adapter(info: &AdapterInfo) -> bool {
         if info.device_type == DeviceType::Cpu
@@ -345,21 +364,34 @@ impl AdapterFilter {
 
     #[must_use]
     pub fn select_hardware<'a>(&self, adapters: &'a [AdapterInfo]) -> HardwareSelection<'a> {
+        self.select_hardware_slices(adapters, &[])
+    }
+
+    /// Selects a hardware adapter while supplying per-adapter shared system memory (`shared_bytes`)
+    /// so integrated UMA GPUs with small dedicated apertures count `vram_bytes.max(shared_bytes)`.
+    #[must_use]
+    pub fn select_hardware_slices<'a>(
+        &self,
+        adapters: &'a [AdapterInfo],
+        shared_bytes: &[u64],
+    ) -> HardwareSelection<'a> {
         if adapters.is_empty() {
             return HardwareSelection::FallbackToCpu {
                 reason: FallbackReason::NoAdaptersFound,
                 rejected_count: 0,
             };
         }
-        let (mut best, mut saw_hw): (Option<(&'a AdapterInfo, u8)>, bool) = (None, false);
-        for a in adapters {
+        let (mut best, mut saw_hw): (Option<(&'a AdapterInfo, u8, u64)>, bool) = (None, false);
+        for (idx, a) in adapters.iter().enumerate() {
             if Self::is_software_adapter(a)
                 || (a.device_type == DeviceType::VirtualGpu && !self.allow_virtual_gpu)
             {
                 continue;
             }
             saw_hw = true;
-            if a.vram_bytes < self.min_vram_bytes {
+            let eff_vram =
+                Self::effective_vram_bytes(a, shared_bytes.get(idx).copied().unwrap_or(0));
+            if eff_vram < self.min_vram_bytes {
                 continue;
             }
             let tier = match (a.device_type, self.prefer_discrete) {
@@ -368,14 +400,59 @@ impl AdapterFilter {
                 (DeviceType::VirtualGpu, _) => 2,
                 _ => 1,
             };
-            if best
-                .is_none_or(|(cur, ct)| tier > ct || (tier == ct && a.vram_bytes > cur.vram_bytes))
-            {
-                best = Some((a, tier));
+            if best.is_none_or(|(_, ct, cv)| tier > ct || (tier == ct && eff_vram > cv)) {
+                best = Some((a, tier, eff_vram));
             }
         }
         match best {
-            Some((a, _)) => HardwareSelection::Hardware(a),
+            Some((a, _, _)) => HardwareSelection::Hardware(a),
+            None => HardwareSelection::FallbackToCpu {
+                reason: if saw_hw {
+                    FallbackReason::InsufficientVram
+                } else {
+                    FallbackReason::OnlySoftwareAdapters
+                },
+                rejected_count: adapters.len(),
+            },
+        }
+    }
+
+    /// Tuple-slice convenience wrapper around [`Self::select_hardware_slices`].
+    #[must_use]
+    pub fn select_hardware_with_shared<'a>(
+        &self,
+        adapters: &'a [(AdapterInfo, u64)],
+    ) -> HardwareSelection<'a> {
+        if adapters.is_empty() {
+            return HardwareSelection::FallbackToCpu {
+                reason: FallbackReason::NoAdaptersFound,
+                rejected_count: 0,
+            };
+        }
+        let (mut best, mut saw_hw): (Option<(&'a AdapterInfo, u8, u64)>, bool) = (None, false);
+        for (a, shared) in adapters {
+            if Self::is_software_adapter(a)
+                || (a.device_type == DeviceType::VirtualGpu && !self.allow_virtual_gpu)
+            {
+                continue;
+            }
+            saw_hw = true;
+            let eff_vram = Self::effective_vram_bytes(a, *shared);
+            if eff_vram < self.min_vram_bytes {
+                continue;
+            }
+            let tier = match (a.device_type, self.prefer_discrete) {
+                (DeviceType::DiscreteGpu, true) | (DeviceType::IntegratedGpu, false) => 4,
+                (DeviceType::IntegratedGpu, true) | (DeviceType::DiscreteGpu, false) => 3,
+                (DeviceType::VirtualGpu, _) => 2,
+                _ => 1,
+            };
+            if best.is_none_or(|(_, ct, cv)| tier > ct || (tier == ct && eff_vram > cv)) {
+                best = Some((a, tier, eff_vram));
+            }
+        }
+        match best {
+            Some((a, _, _)) => HardwareSelection::Hardware(a),
             None => HardwareSelection::FallbackToCpu {
                 reason: if saw_hw {
                     FallbackReason::InsufficientVram
@@ -962,6 +1039,99 @@ impl ShaderBinaryDesc {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod adapter_filter_tests {
+    use super::*;
+
+    fn mk(name: &str, ty: DeviceType, vram_bytes: u64) -> AdapterInfo {
+        AdapterInfo {
+            name: name.to_owned(),
+            vendor_id: 0x8086,
+            device_id: 0x3E92,
+            device_type: ty,
+            driver_name: "24.0.0".to_owned(),
+            vram_bytes,
+        }
+    }
+
+    #[test]
+    fn default_filter_prefers_integrated_over_discrete_and_accepts_64_mib_uma() {
+        let filter = AdapterFilter::default();
+        assert!(
+            !filter.prefer_discrete,
+            "2D UI plugins should prefer integrated/low-power GPUs by default"
+        );
+        assert!(!filter.allow_virtual_gpu);
+
+        let dgpu = mk("Discrete GPU", DeviceType::DiscreteGpu, 8 << 30);
+        let igpu = mk("Integrated APU", DeviceType::IntegratedGpu, 64 << 20);
+        assert_eq!(
+            filter.select_hardware(&[dgpu.clone(), igpu.clone()]),
+            HardwareSelection::Hardware(&igpu),
+            "default filter must prefer integrated GPU over discrete GPU and accept 64 MiB UMA"
+        );
+
+        let prefer_discrete = AdapterFilter {
+            prefer_discrete: true,
+            ..filter
+        };
+        assert_eq!(
+            prefer_discrete.select_hardware(&[dgpu.clone(), igpu]),
+            HardwareSelection::Hardware(&dgpu)
+        );
+    }
+
+    #[test]
+    fn integrated_gpu_counts_shared_system_memory_against_min_vram_bytes() {
+        let filter = AdapterFilter {
+            min_vram_bytes: 128 << 20,
+            ..AdapterFilter::default()
+        };
+        let uma_apu = mk(
+            "Small-Aperture UMA APU",
+            DeviceType::IntegratedGpu,
+            32 << 20,
+        );
+        let tiny_dgpu = mk("Tiny Discrete GPU", DeviceType::DiscreteGpu, 32 << 20);
+
+        // Integrated GPU with 32 MiB BIOS aperture + 8 GiB GTT passes via shared_bytes.
+        assert_eq!(
+            filter.select_hardware_with_shared(&[(uma_apu.clone(), 8 << 30)]),
+            HardwareSelection::Hardware(&uma_apu)
+        );
+        assert_eq!(
+            filter.select_hardware_slices(core::slice::from_ref(&uma_apu), &[8 << 30]),
+            HardwareSelection::Hardware(&uma_apu)
+        );
+
+        // Discrete GPU must NOT use shared system memory to bypass min_vram_bytes.
+        assert_eq!(
+            filter.select_hardware_with_shared(&[(tiny_dgpu, 8 << 30)]),
+            HardwareSelection::FallbackToCpu {
+                reason: FallbackReason::InsufficientVram,
+                rejected_count: 1,
+            }
+        );
+
+        // Software rasterizers remain rejected even with huge shared memory.
+        let sw = AdapterInfo {
+            name: "llvmpipe (LLVM 19)".to_owned(),
+            vendor_id: 0x10005,
+            device_id: 0,
+            device_type: DeviceType::Cpu,
+            driver_name: "lavapipe".to_owned(),
+            vram_bytes: 16 << 30,
+        };
+        assert_eq!(
+            filter.select_hardware_with_shared(&[(sw, 16 << 30)]),
+            HardwareSelection::FallbackToCpu {
+                reason: FallbackReason::OnlySoftwareAdapters,
+                rejected_count: 1,
+            }
+        );
     }
 }
 

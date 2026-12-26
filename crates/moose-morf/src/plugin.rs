@@ -622,11 +622,28 @@ fn unpack_size(v: u64) -> Option<(u32, u32)> {
 pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-fn phys_size(size: (u32, u32), scale: f64) -> (u32, u32) {
+pub(crate) fn phys_size(size: (u32, u32), scale: f64) -> (u32, u32) {
     (
         ((f64::from(size.0) * scale).round().max(1.0)) as u32,
         ((f64::from(size.1) * scale).round().max(1.0)) as u32,
     )
+}
+
+/// Computes the physical `(width, height)` and clamped scale passed to
+/// `NativeWindow::open_with_options(ParentWindow::AppKit(0), ...)` for macOS
+/// `TopLevelKind::Utility` panels, matching AppKit's backing-scale division so Retina
+/// panels open at 1:1 logical size with no 0.5x flash.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_utility_open_geometry(
+    logical_size: (u32, u32),
+    scale: f64,
+) -> ((u32, u32), f64) {
+    let clamped = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
+    (phys_size(logical_size, clamped), clamped)
 }
 
 #[derive(Debug)]
@@ -982,7 +999,7 @@ impl PluginWindowManager {
     pub fn set_host_visibility(&mut self, visible: bool) {
         self.host_visible = visible;
         for w in &mut self.windows {
-            w.editor.window_mut().set_visible(visible);
+            w.editor.set_visible(visible);
         }
     }
 
@@ -1458,7 +1475,7 @@ impl EditorMailbox {
         }
         if self.visibility_dirty.swap(false, Ordering::AcqRel) {
             let visible = self.host_visible.load(Ordering::Acquire);
-            ed.window_mut().set_visible(visible);
+            ed.set_visible(visible);
             mgr.set_host_visibility(visible);
         }
         let cold = {
@@ -3140,6 +3157,7 @@ impl PluginEditor {
         if let Some(t) = &self.last_activation_token {
             let _ = ed.window_mut().set_wayland_activation_token(t);
         }
+        let os_scale = ed.window().scale_factor();
         let _ = ed.tick(0.0);
         mailbox.publish_live(&ed, 0);
         let slot = EmbeddedSlot::adopt(
@@ -3168,6 +3186,7 @@ impl PluginEditor {
         let _ = self.lifecycle.mark_attached();
         let _ = self.lifecycle.set_visible(true);
         if !is_top_level && let Some(dock) = &self.docking {
+            dock.shared.set_display_scale(os_scale);
             dock.shared
                 .on_embedded_open(&ctx_for_dock, host_backend, self.size, wake);
         }
@@ -3637,7 +3656,7 @@ impl Editor for PluginEditor {
                     .visibility_dirty
                     .store(false, Ordering::Release);
                 let _ = slot.with(|h| {
-                    h.ed.window_mut().set_visible(visible);
+                    h.ed.set_visible(visible);
                     h.mgr.set_host_visibility(visible);
                 });
                 true
