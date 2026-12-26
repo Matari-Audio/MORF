@@ -1104,20 +1104,47 @@ pub fn signal_plot_trace_key(style: &SignalPlotStyle, p: &Plot, has_waveform: bo
         Some(idx) => k.u64(1).u64(idx as u64),
         None => k.u64(0),
     };
-    k = match p.marks.hot_segment {
+    k.finish()
+}
+
+/// Cache key for [`signal_plot`]'s interactive hover/selection HUD overlay
+/// (`hot_segment`, `marquee`, `readout_at`, and knot `label`), kept separate
+/// from [`signal_plot_trace_key`] so pointer movement never rebuilds the heavy
+/// curve, axes, or tick draws.
+#[must_use]
+pub fn signal_plot_hud_key(
+    style: &SignalPlotStyle,
+    view: PlotView,
+    hot_segment: Option<Point>,
+    marquee: Option<(Point, Point)>,
+    readout_at: Option<&(Point, String)>,
+    label: Option<([f32; 2], f32, &str)>,
+) -> u64 {
+    let mut k = CanvasKey::new(0x5349_4748)
+        .color(style.panel)
+        .color(style.ink1)
+        .color(style.accent)
+        .font(Some(&style.font))
+        .f32(view.bend)
+        .f32(view.value_bend)
+        .f32(view.time[0])
+        .f32(view.time[1])
+        .f32(view.value[0])
+        .f32(view.value[1]);
+    k = match hot_segment {
         Some(pt) => k.u64(1).f32(pt.x).f32(pt.y),
         None => k.u64(0),
     };
-    k = match p.marks.marquee {
+    k = match marquee {
         Some((a, b)) => k.u64(1).f32(a.x).f32(a.y).f32(b.x).f32(b.y),
         None => k.u64(0),
     };
-    k = match &p.marks.label {
-        Some((idx, text)) => k.u64(1).u64(*idx as u64).str(text),
+    k = match readout_at {
+        Some((pt, text)) => k.u64(1).f32(pt.x).f32(pt.y).str(text),
         None => k.u64(0),
     };
-    k = match &p.marks.readout_at {
-        Some((pt, text)) => k.u64(1).f32(pt.x).f32(pt.y).str(text),
+    k = match label {
+        Some(([x, y], lift, text)) => k.u64(1).f32(x).f32(y).f32(lift).str(text),
         None => k.u64(0),
     };
     k.finish()
@@ -1202,6 +1229,23 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
         DEFAULT_PLAYHEAD_TRAIL_ALPHA
     };
     let trace_tip = p.tip.take();
+    let hud_hot_segment = p.marks.hot_segment.take();
+    let hud_marquee = p.marks.marquee.take();
+    let hud_readout_at = p.marks.readout_at.take();
+    let hud_label = if hud_readout_at.is_none() {
+        p.marks.label.take().and_then(|(index, label)| {
+            let knot = *p.points.get(index)?;
+            let lift = if p.marks.locked.iter().any(|(i, _)| *i == index) {
+                43.0
+            } else {
+                29.0
+            };
+            Some((knot, lift, label))
+        })
+    } else {
+        p.marks.label.take();
+        None
+    };
     let trace_key = signal_plot_trace_key(&style, &p, has_waveform);
     let trace_style = style.clone();
     let mut trace = canvas_keyed(trace_key, move |size| {
@@ -1423,12 +1467,6 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
                 stroke(1.55, true),
             ));
         }
-        if let Some(at) = p.marks.hot_segment
-            && f.visible(at)
-        {
-            draws.push(Draw::fill(circle(at, 6.2), solid(ink.with_alpha(0.22))));
-            draws.push(Draw::fill(circle(at, 3.3), solid(ink)));
-        }
         for (i, &point) in p.points.iter().enumerate() {
             let at = f.point(point);
             if !f.visible(at) {
@@ -1516,42 +1554,6 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
                 }
             }
         }
-        if let Some((a, b)) = p.marks.marquee {
-            let path = box_at(a, b);
-            draws.push(Draw::fill(path.clone(), solid(ink.with_alpha(0.13))));
-            draws.push(Draw::stroke(
-                path,
-                solid(ink.with_alpha(0.7)),
-                stroke(1.0, true),
-            ));
-        }
-        if let Some((at, text)) = &p.marks.readout_at {
-            let clamped = Point::new(
-                at.x.clamp(INSET, INSET + f.width()),
-                at.y.clamp(RULER, RULER + f.height()),
-            );
-            draw_readout_pill(
-                &mut draws,
-                t,
-                font_handle.as_ref(),
-                size,
-                clamped,
-                27.0,
-                text,
-            );
-        } else if let Some((index, label)) = &p.marks.label
-            && let Some(&knot) = p.points.get(*index)
-        {
-            let at = f.point(knot);
-            if f.visible(at) {
-                let lift = if p.marks.locked.iter().any(|(i, _)| i == index) {
-                    43.0
-                } else {
-                    29.0
-                };
-                draw_readout_pill(&mut draws, t, font_handle.as_ref(), size, at, lift, label);
-            }
-        }
         draws
     })
     .id(id)
@@ -1563,6 +1565,81 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
         trace = trace.tip(tip);
     }
     let panel = (style.corner, style.plot, style.border, style.border_width);
+    let hud = if hud_hot_segment.is_some()
+        || hud_marquee.is_some()
+        || hud_readout_at.is_some()
+        || hud_label.is_some()
+    {
+        let h_key = signal_plot_hud_key(
+            &style,
+            view,
+            hud_hot_segment,
+            hud_marquee,
+            hud_readout_at.as_ref(),
+            hud_label
+                .as_ref()
+                .map(|(knot, lift, text)| (*knot, *lift, text.as_str())),
+        );
+        let hud_style = style.clone();
+        Some(
+            canvas_keyed(h_key, move |size| {
+                let t = &hud_style;
+                let f = PlotFrame::new(size, view);
+                let mut draws = Vec::with_capacity(8);
+                if let Some(at) = hud_hot_segment
+                    && f.visible(at)
+                {
+                    draws.push(Draw::fill(circle(at, 6.2), solid(ink.with_alpha(0.22))));
+                    draws.push(Draw::fill(circle(at, 3.3), solid(ink)));
+                }
+                if let Some((a, b)) = hud_marquee {
+                    let path = box_at(a, b);
+                    draws.push(Draw::fill(path.clone(), solid(ink.with_alpha(0.13))));
+                    draws.push(Draw::stroke(
+                        path,
+                        solid(ink.with_alpha(0.7)),
+                        stroke(1.0, true),
+                    ));
+                }
+                if let Some((at, text)) = &hud_readout_at {
+                    let font_handle = t.font.draw_font();
+                    let clamped = Point::new(
+                        at.x.clamp(INSET, INSET + f.width()),
+                        at.y.clamp(RULER, RULER + f.height()),
+                    );
+                    draw_readout_pill(
+                        &mut draws,
+                        t,
+                        font_handle.as_ref(),
+                        size,
+                        clamped,
+                        27.0,
+                        text,
+                    );
+                } else if let Some((knot, lift, label)) = &hud_label {
+                    let at = f.point(*knot);
+                    if f.visible(at) {
+                        let font_handle = t.font.draw_font();
+                        draw_readout_pill(
+                            &mut draws,
+                            t,
+                            font_handle.as_ref(),
+                            size,
+                            at,
+                            *lift,
+                            label,
+                        );
+                    }
+                }
+                draws
+            })
+            .id(format!("{id}::hud"))
+            .full()
+            .pass_through(),
+        )
+    } else {
+        None
+    };
     let comet = if let (Some(head), Some(hy)) = (head_pos, head_y) {
         let c_key = signal_plot_comet_key(&style, view, head, hy, trail_alpha);
         let ink1 = style.ink1;
@@ -1669,18 +1746,27 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             .id(format!("{id}::waveform"))
             .full()
             .pass_through();
-            if let Some(comet) = comet {
-                vec![waveform, trace, comet]
-            } else {
-                vec![waveform, trace]
+            let mut out = Vec::with_capacity(4);
+            out.push(waveform);
+            out.push(trace);
+            if let Some(hud) = hud {
+                out.push(hud);
             }
+            if let Some(comet) = comet {
+                out.push(comet);
+            }
+            out
         }
         _ => {
-            if let Some(comet) = comet {
-                vec![trace, comet]
-            } else {
-                vec![trace]
+            let mut out = Vec::with_capacity(3);
+            out.push(trace);
+            if let Some(hud) = hud {
+                out.push(hud);
             }
+            if let Some(comet) = comet {
+                out.push(comet);
+            }
+            out
         }
     };
     stack(children)

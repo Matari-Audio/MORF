@@ -3,6 +3,8 @@
 //! settings.
 
 use morf::prelude::{El, MotionPolicy, TipPolicy, Ui, spacer};
+#[cfg(feature = "moose")]
+use morf_kit::Tone;
 use morf_kit::{Tokens, activated};
 use morf_kit_controls::{Variant, button};
 
@@ -186,7 +188,12 @@ impl Shell {
             self.close();
         }
         let size = ui.viewport().layout_size();
-        let card = el.max_w(size.w).max_h(size.h).full().radius(0.0);
+        let mut card = el.max_w(size.w).max_h(size.h).full().radius(0.0);
+        // Standalone native dialog windows have no canvas underneath needing an elevated Overlay
+        // step; settle standard Overlay sheets onto crisp Surface while keeping welded Canvas rails.
+        if card.style.fill == Some(morf::dsl::Fill::Color(t.tone(Tone::Overlay))) {
+            card = card.fill(t.tone(Tone::Surface));
+        }
         stack(std::iter::once(card).chain(floating)).full()
     }
 
@@ -396,5 +403,59 @@ mod tests {
             bench.key(Key::Escape, &mut |ui| show(&mut shell, ui));
             assert!(!shell.is_open());
         }
+    }
+
+    #[cfg(feature = "moose")]
+    #[test]
+    fn window_settles_overlay_sheet_to_surface_and_preserves_welded_canvas() {
+        use morf::raw::PaintCmd;
+
+        let t = Tokens::default();
+        let expected_surface = t.tone(Tone::Surface).to_linear_rgba().to_array();
+        let expected_canvas = t.tone(Tone::Canvas).to_linear_rgba().to_array();
+
+        // 1. Standard compact Settings sheet uses Tone::Overlay; Shell::window settles it to Surface.
+        let mut shell = Shell::new(host());
+        shell.open(ShellModal::Settings);
+        let mut bench = Bench::new((480.0, 380.0));
+        bench.frame(Input::default(), &mut |ui| {
+            shell.window(ui, &t, |_, modal| page(modal))
+        });
+        let bg_fill = bench.ui.scene().commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::Quad {
+                rect,
+                fill: Some(morf::geometry::vector::Paint::Solid(c)),
+                ..
+            } if rect.w >= 479.0 && rect.h >= 379.0 => Some(*c),
+            _ => None,
+        });
+        assert_eq!(
+            bg_fill,
+            Some(expected_surface),
+            "standalone native Overlay sheet must settle onto Tone::Surface"
+        );
+
+        // 2. Welded Sidebar Settings sheet uses Tone::Canvas for its rail; Shell::window preserves it.
+        let mut welded = Shell::new(host());
+        welded.open(ShellModal::Settings);
+        let mut bench2 = Bench::new((600.0, 440.0));
+        bench2.frame(Input::default(), &mut |ui| {
+            welded.window(ui, &t, |_, _| {
+                SettingsSpec::new("settings").welded_sidebar(true).into()
+            })
+        });
+        let rail_fill = bench2.ui.scene().commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::Quad {
+                rect,
+                fill: Some(morf::geometry::vector::Paint::Solid(c)),
+                ..
+            } if rect.w >= 599.0 && rect.h >= 439.0 => Some(*c),
+            _ => None,
+        });
+        assert_eq!(
+            rail_fill,
+            Some(expected_canvas),
+            "welded sidebar native sheet must preserve Tone::Canvas for the rail"
+        );
     }
 }

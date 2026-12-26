@@ -1709,3 +1709,114 @@ fn draw_text_matches_paint_cmd_text_and_invalidates_damage_bounds() {
         "4px faceless DrawText bounds ({fb_b:?}) must cover 6px rasterized width"
     );
 }
+
+#[test]
+fn single_row_grid_stretches_growing_pane_and_clamps_tall_scrollable_pane() {
+    use morf::{GridTrack, Input, Size, Ui, prelude::*};
+
+    // 1. Short content inside a tall 1-row grid stretches to fill the grid height (no empty void).
+    let mut ui = Ui::default();
+    let short = col([grid(
+        2,
+        [
+            col([block(100.0, 28.0)]).w(100.0).fixed().id("rail"),
+            col([block(80.0, 60.0)]).min_h(0.0).grow(1.0).id("pane"),
+        ],
+    )
+    .grid_tracks([GridTrack::Px(100.0), GridTrack::Fr(1.0)])
+    .align(Align::Stretch)
+    .min_h(0.0)
+    .grow(1.0)])
+    .full();
+    ui.frame(
+        short,
+        Some(Size::new(500.0, 420.0)),
+        Input::default(),
+        1.0 / 60.0,
+    )
+    .expect("short frame");
+    let pane = ui.rect("pane").expect("pane rect");
+    assert!(
+        (pane.h - 420.0).abs() < 0.5,
+        "1-row grid growing pane must stretch to full inner_h (420), got {pane:?}"
+    );
+
+    // 2. Tall scrollable content inside a 1-row grid clamps to inner_h so footer stays visible.
+    let mut ui2 = Ui::default();
+    let tall = col([grid(
+        2,
+        [
+            col([block(100.0, 28.0)]).w(100.0).fixed(),
+            col([
+                col((0..30).map(|_| block(80.0, 30.0)))
+                    .scroll()
+                    .id("body")
+                    .min_h(0.0)
+                    .grow(1.0),
+                block(80.0, 24.0).id("footer"),
+            ])
+            .min_h(0.0)
+            .grow(1.0)
+            .id("pane_tall"),
+        ],
+    )
+    .grid_tracks([GridTrack::Px(100.0), GridTrack::Fr(1.0)])
+    .align(Align::Stretch)
+    .min_h(0.0)
+    .grow(1.0)])
+    .full();
+    ui2.frame(
+        tall,
+        Some(Size::new(500.0, 320.0)),
+        Input::default(),
+        1.0 / 60.0,
+    )
+    .expect("tall frame");
+    let pane_tall = ui2.rect("pane_tall").expect("pane_tall rect");
+    let footer = ui2.rect("footer").expect("footer rect");
+    assert!(
+        (pane_tall.h - 320.0).abs() < 0.5,
+        "tall 1-row grid pane must clamp to inner_h (320), got {pane_tall:?}"
+    );
+    assert!(
+        footer.y + footer.h <= 320.5,
+        "footer inside clamped 1-row grid pane must stay visible: {footer:?}"
+    );
+
+    // 3. Explicit min_h > inner_h or fixed Len::Px > inner_h must NOT be clamped below its floor.
+    for (label, tall_child) in [
+        ("min_h", col([block(80.0, 20.0)]).min_h(300.0).id("floor")),
+        ("fixed_px", block(80.0, 300.0).id("floor")),
+    ] {
+        let mut ui3 = Ui::default();
+        let el = col([grid(
+            2,
+            [
+                col([block(100.0, 28.0)]).w(100.0).fixed().id("sib"),
+                tall_child,
+            ],
+        )
+        .grid_tracks([GridTrack::Px(100.0), GridTrack::Fr(1.0)])
+        .align(Align::Stretch)
+        .min_h(0.0)
+        .grow(1.0)])
+        .full();
+        ui3.frame(
+            el,
+            Some(Size::new(500.0, 200.0)),
+            Input::default(),
+            1.0 / 60.0,
+        )
+        .expect("floor frame");
+        let floor = ui3.rect("floor").expect("floor rect");
+        let sib = ui3.rect("sib").expect("sib rect");
+        assert!(
+            (floor.h - 300.0).abs() < 0.5,
+            "{label}: 1-row grid child must respect its 300px height floor, got {floor:?}"
+        );
+        assert!(
+            (sib.h - 300.0).abs() < 0.5,
+            "{label}: stretched sibling must match un-clamped row height 300, got {sib:?}"
+        );
+    }
+}

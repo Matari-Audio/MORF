@@ -15,7 +15,7 @@ use morf_kit_data::scope::column;
 use morf_kit_data::signal_plot::{
     DEFAULT_MIN_HEIGHT, DEFAULT_PLAYHEAD_TRAIL_ALPHA, DEFAULT_WAVE_OPACITY, Plot, PlotFrame,
     PlotMarks, PlotSignal, PlotView, RULER, SignalPlotStyle, round_box_at, signal_plot,
-    signal_plot_comet_key, signal_plot_trace_key, wave_stops_25,
+    signal_plot_comet_key, signal_plot_hud_key, signal_plot_trace_key, wave_stops_25,
 };
 use morf_kit_data::{
     FilmstripAction, KEYFRAME_FILMSTRIP_H, KeyframeThumb, filmstrip_card_rect,
@@ -969,4 +969,98 @@ fn the_wave_draws_no_stroke_under_its_outline_clip() {
     }
     assert!(clips > 0, "the wave body is clipped to its outline");
     assert_eq!(strokes, 0);
+}
+
+#[test]
+fn signal_plot_hover_hud_marks_do_not_invalidate_trace_key() {
+    let style = test_plot_style();
+    let mk = |marks: PlotMarks| Plot {
+        points: vec![[0.0, 0.2], [0.5, 0.7], [1.0, 0.4]],
+        evaluate: Box::new(|t| (0.2 + 0.5 * t).clamp(0.0, 1.0)),
+        x_ticks: vec![(0.0, "0".into()), (1.0, "1s".into())],
+        y_ticks: vec![(0.5, "0 dB".into())],
+        marks,
+        ..Plot::default()
+    };
+
+    let base = mk(PlotMarks::default());
+    let hovered = mk(PlotMarks {
+        hot_segment: Some(Point::new(140.0, 90.0)),
+        marquee: Some((Point::new(40.0, 40.0), Point::new(180.0, 120.0))),
+        readout_at: Some((Point::new(140.0, 90.0), "42.0 ms · -3.0 dB".into())),
+        label: Some((1, "50%".into())),
+        ..PlotMarks::default()
+    });
+    let moved = mk(PlotMarks {
+        hot_segment: Some(Point::new(220.0, 75.0)),
+        readout_at: Some((Point::new(220.0, 75.0), "78.0 ms · -1.0 dB".into())),
+        ..PlotMarks::default()
+    });
+
+    let k_base = signal_plot_trace_key(&style, &base, false);
+    assert_eq!(
+        k_base,
+        signal_plot_trace_key(&style, &hovered, false),
+        "HUD marks (hot_segment, marquee, readout_at, label) must not invalidate trace key"
+    );
+    assert_eq!(
+        k_base,
+        signal_plot_trace_key(&style, &moved, false),
+        "moving pointer HUD readout/segment must keep trace key identical"
+    );
+
+    let h1 = signal_plot_hud_key(
+        &style,
+        hovered.view,
+        hovered.marks.hot_segment,
+        hovered.marks.marquee,
+        hovered.marks.readout_at.as_ref(),
+        None,
+    );
+    let h2 = signal_plot_hud_key(
+        &style,
+        moved.view,
+        moved.marks.hot_segment,
+        moved.marks.marquee,
+        moved.marks.readout_at.as_ref(),
+        None,
+    );
+    assert_ne!(
+        h1, h2,
+        "moving HUD overlays must advance the HUD canvas key"
+    );
+
+    // Warm vs fresh Ui oracle across HUD hover transitions (None -> hot_segment+readout -> label -> None).
+    let size = morf::prelude::Size::new(360.0, 180.0);
+    let mut warm = Ui::default();
+    for (step, marks) in [
+        PlotMarks::default(),
+        PlotMarks {
+            hot_segment: Some(Point::new(140.0, 90.0)),
+            readout_at: Some((Point::new(140.0, 90.0), "42.0 ms".into())),
+            ..PlotMarks::default()
+        },
+        PlotMarks {
+            marquee: Some((Point::new(40.0, 40.0), Point::new(160.0, 110.0))),
+            label: Some((1, "knot 1".into())),
+            ..PlotMarks::default()
+        },
+        PlotMarks::default(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let el = signal_plot("sig", style.clone(), mk(marks));
+        warm.frame(el.clone(), Some(size), Default::default(), 1.0 / 60.0)
+            .expect("warm frame");
+        let mut fresh = Ui::default();
+        fresh
+            .frame(el, Some(size), Default::default(), 1.0 / 60.0)
+            .expect("fresh frame");
+        assert_eq!(
+            format!("{:?}", warm.scene().commands),
+            format!("{:?}", fresh.scene().commands),
+            "step {step}: warm HUD signal_plot diverged from fresh Ui"
+        );
+    }
 }

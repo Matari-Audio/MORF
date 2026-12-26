@@ -651,7 +651,7 @@ pub fn settings_panel(
             if !spec.footer.is_empty() {
                 pane_items.push(footer_row(t, spec.footer));
             }
-            let sidebar = col(nav_els)
+            let mut sidebar = col(nav_els)
                 .gap(t.space.xxs)
                 .align(Align::Stretch)
                 .w(t.text.body * 11.0)
@@ -662,25 +662,28 @@ pub fn settings_panel(
                 .min_w(0.0)
                 .min_h(0.0)
                 .grow(1.0)
+                .clip()
                 .id(format!("{}.content", spec.id));
             if is_welded_sidebar {
-                let tl = if state.active_tab == 0 { 0.0 } else { weld_r };
-                content = content
-                    .fill(t.tone(Tone::Surface))
-                    .pad(t.space.m)
-                    .radii(tl, weld_r, weld_r, weld_r);
+                sidebar = sidebar.pad((t.space.m, 0.0, t.space.m, t.space.s));
+                content = content.fill(t.tone(Tone::Surface)).pad(t.space.l);
             }
             let seam_gap = if is_welded_sidebar { 0.0 } else { t.space.m };
-            let el = sheet(
-                t,
+            let grid_el = grid(2, [sidebar, content])
+                .grid_tracks([GridTrack::Px(t.text.body * 11.0), GridTrack::Fr(1.0)])
+                .gap(seam_gap)
+                .align(Align::Stretch)
+                .min_h(0.0)
+                .grow(1.0);
+            let el = if is_welded_sidebar {
+                sheet(t, [grid_el])
+                    .fill(t.tone(Tone::Canvas))
+                    .pad(0.0)
+                    .clip()
+            } else {
                 // A grid, not a row: what wraps in a tab is measured in the width it gets.
-                [grid(2, [sidebar, content])
-                    .grid_tracks([GridTrack::Px(t.text.body * 11.0), GridTrack::Fr(1.0)])
-                    .gap(seam_gap)
-                    .align(Align::Stretch)
-                    .min_h(0.0)
-                    .grow(1.0)],
-            );
+                sheet(t, [grid_el])
+            };
             let el = match spec.width {
                 Some(w) => el.w(w).max_w(w),
                 None => el
@@ -1299,6 +1302,68 @@ mod tests {
         assert_eq!(
             active_tab_el.style.radius,
             Some(morf::dsl::Radius::Corners([r, 0.0, 0.0, r]))
+        );
+
+        // Welded Sidebar inside a full-height window/sheet must stretch `content` to the bottom
+        // (zero empty void) and clamp tall scrollable tabs so the footer stays visible.
+        let sheet_r = bench.rect("ws");
+        assert!(
+            ((content_r.y + content_r.h) - (sheet_r.y + sheet_r.h)).abs() < 0.5,
+            "welded content pane ({content_r:?}) must fill full sheet height ({sheet_r:?})"
+        );
+        assert_eq!(
+            root.style.fill,
+            Some(morf::dsl::Fill::Color(tokens.tone(Tone::Canvas))),
+            "welded sidebar rail must use recessed Tone::Canvas beneath Tone::Surface content"
+        );
+
+        let mut tall_bench = Bench::new((600.0, 360.0));
+        let mut tall_state = SettingsState::default();
+        for _ in 0..2 {
+            tall_bench.frame(Input::default(), &mut |ui| {
+                let tall_tab = SettingsTab::lazy("tall", "Tall", |_, t| {
+                    container::group(
+                        t,
+                        (0..25).map(|i| {
+                            ink_text(
+                                t,
+                                format!("Setting item {i}"),
+                                Type::Body,
+                                Face::Body,
+                                t.tone(Tone::Ink),
+                            )
+                        }),
+                    )
+                });
+                let spec = SettingsSpec {
+                    layout: SettingsLayout::Sidebar,
+                    show_common_tab: false,
+                    custom_tabs: vec![tall_tab],
+                    footer: vec![
+                        ink_text(
+                            &tokens,
+                            "Footer",
+                            Type::Caption,
+                            Face::Body,
+                            tokens.tone(Tone::Dim),
+                        )
+                        .id("tall.footer"),
+                    ],
+                    ..SettingsSpec::new("tall")
+                }
+                .welded_sidebar(true);
+                settings_panel(ui, &tokens, &mut tall_state, spec).el.full()
+            });
+        }
+        let tall_content = tall_bench.rect("tall.content");
+        let tall_footer = tall_bench.rect("tall.footer");
+        assert!(
+            (tall_content.h - 360.0).abs() < 0.5,
+            "tall welded sidebar content must clamp to window height: {tall_content:?}"
+        );
+        assert!(
+            tall_footer.y + tall_footer.h <= 360.5,
+            "footer must remain visible inside tall welded sidebar: {tall_footer:?}"
         );
     }
 }

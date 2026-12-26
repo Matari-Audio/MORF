@@ -1311,10 +1311,12 @@ impl GpuSceneEncoder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_clipped(
         &mut self,
         ops: &[Draw],
         offset: [f32; 2],
+        keyed: Option<(u64, u32)>,
         is_local: bool,
         s: f32,
         vp: [f32; 4],
@@ -1324,8 +1326,19 @@ impl GpuSceneEncoder {
         push(self);
         let cr = self.clip(vp);
         if cr[2] > 0.0 && cr[3] > 0.0 && !self.culled(cr) {
-            for op in ops {
-                self.encode_draw(op, offset, None, is_local, s, vp);
+            let child_drawing = keyed.map(|(drawing, parent_idx)| {
+                // Splitmix-style namespace derivation so nested clipped ops hit `by_drawing`
+                // in O(1) without colliding with top-level or sibling clip draw indices.
+                let mut h = drawing
+                    ^ (u64::from(parent_idx).wrapping_add(1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                h ^= h >> 30;
+                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                h ^= h >> 27;
+                h
+            });
+            for (idx, op) in ops.iter().enumerate() {
+                let child_key = child_drawing.map(|d| (d, idx as u32));
+                self.encode_draw(op, offset, child_key, is_local, s, vp);
             }
         }
         self.clip_stack.pop();
@@ -1348,7 +1361,9 @@ impl GpuSceneEncoder {
         match draw {
             Draw::Clip { rect, ops } => {
                 let raw = geo_rect(*rect, s, [ox, oy]);
-                self.encode_clipped(ops, offset, is_local, s, vp, |this| this.push_clip(raw, vp));
+                self.encode_clipped(ops, offset, keyed, is_local, s, vp, |this| {
+                    this.push_clip(raw, vp)
+                });
             }
             Draw::ClipRounded {
                 rect,
@@ -1357,14 +1372,22 @@ impl GpuSceneEncoder {
                 ops,
             } => {
                 let raw = geo_rect(*rect, s, [ox, oy]);
-                self.encode_clipped(ops, offset, is_local, s, vp, |this| {
+                self.encode_clipped(ops, offset, keyed, is_local, s, vp, |this| {
                     this.push_rounded_clip(raw, radii.map(|v| v * s), *squircle_n, vp)
                 });
             }
             Draw::ClipPath { path, rule, ops } => {
+                let Some(pb) = path.control_bounds() else {
+                    return;
+                };
+                let raw = geo_rect(pb, s, [ox, oy]);
+                let cr = intersect(self.clip(vp), raw);
+                if cr[2] <= 0.0 || cr[3] <= 0.0 || self.culled(cr) {
+                    return;
+                }
                 let edges = morf::gpu::fill::path_edges(&path.transform(s, s, ox, oy));
                 let (first, id) = (self.prims.len(), self.styles.len() as u32 + 1);
-                self.encode_clipped(ops, offset, is_local, s, vp, |this| {
+                self.encode_clipped(ops, offset, keyed, is_local, s, vp, |this| {
                     this.push_path_clip(&edges, *rule, vp)
                 });
                 if edges.len() >= CELL_CLIP_EDGES && self.prims.len() > first {
@@ -3954,6 +3977,79 @@ mod tests {
             enc.by_drawing.len() <= SHAPE_KEEP_FRAMES as usize + 16,
             "final by_drawing len {} exceeds bound",
             enc.by_drawing.len()
+        );
+    }
+
+    #[test]
+    fn clipped_keyed_draws_populate_by_drawing_and_culled_clip_path_skips() {
+        use morf::KeyedSpan;
+        use morf::geometry::Point;
+        use morf::geometry::vector::{Draw, FillRule, Paint, Path};
+
+        let mut clip_path = Path::new();
+        clip_path.move_to(Point::new(10.0, 10.0));
+        clip_path.line_to(Point::new(90.0, 10.0));
+        clip_path.line_to(Point::new(90.0, 50.0));
+        clip_path.line_to(Point::new(10.0, 50.0));
+        clip_path.close();
+
+        let mut inner = Path::new();
+        inner.move_to(Point::new(12.0, 12.0));
+        inner.line_to(Point::new(88.0, 14.0));
+        inner.line_to(Point::new(86.0, 48.0));
+        inner.line_to(Point::new(14.0, 46.0));
+        inner.close();
+
+        let scene = ResolvedScene {
+            keyed: vec![KeyedSpan {
+                drawing: 0xC11F_CAFE,
+                start: 0,
+                len: 1,
+            }],
+            groups: Vec::new(),
+            node_count: 1,
+            commands: vec![PaintCmd::Draws {
+                draws: std::sync::Arc::from([Draw::clip_path(
+                    clip_path,
+                    FillRule::NonZero,
+                    vec![Draw::Fill {
+                        path: inner,
+                        paint: Paint::Solid([0.3, 0.7, 1.0, 1.0]),
+                        rule: FillRule::NonZero,
+                    }],
+                )]),
+                offset: [0.0, 0.0],
+            }],
+        };
+
+        let mut enc = GpuSceneEncoder::new();
+        enc.encode(&scene, 1.0, [128, 64], None);
+        let entries_after_first = enc.by_drawing.len();
+        assert!(
+            entries_after_first > 0,
+            "keyed fill inside Draw::ClipPath must populate by_drawing on first frame"
+        );
+        assert!(!enc.prims().is_empty());
+
+        // Second visible frame with the same drawing key must hit by_drawing with zero churn.
+        enc.encode(&scene, 1.0, [128, 64], None);
+        assert_eq!(
+            enc.by_drawing.len(),
+            entries_after_first,
+            "second visible frame must reuse existing by_drawing entry without growing"
+        );
+        assert!(!enc.prims().is_empty());
+
+        // Damage rect completely outside the ClipPath bounds must cull before flattening/emitting.
+        enc.set_cull(Some([100.0, 0.0, 28.0, 64.0]));
+        enc.encode(&scene, 1.0, [128, 64], None);
+        assert!(
+            enc.prims().is_empty(),
+            "culled Draw::ClipPath must emit zero primitives"
+        );
+        assert!(
+            enc.styles().is_empty(),
+            "culled Draw::ClipPath must emit zero clip styles"
         );
     }
 }

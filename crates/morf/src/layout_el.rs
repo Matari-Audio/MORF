@@ -2242,6 +2242,33 @@ fn layout_slot_uncached(
                 let rh = &mut scratch.grid_row_h[pos / cols];
                 *rh = rh.max(m.h);
             }
+            if rows == 1 && !scroll_y && inner_h.is_finite() {
+                let wants_fill = (0..n).any(|pos| {
+                    let c = env.memos.resolve(&el.children[scratch.flow_indices[pos]]);
+                    c.grow > 0.0 || matches!(c.height, Len::Fill | Len::Pct(_))
+                });
+                if wants_fill && scratch.grid_row_h[0] < inner_h {
+                    scratch.grid_row_h[0] = inner_h;
+                }
+                if scratch.grid_row_h[0] > inner_h {
+                    let all_overflow_shrinkable = (0..n).all(|pos| {
+                        let m = scratch.measured[pos];
+                        if m.h <= inner_h {
+                            return true;
+                        }
+                        let c = env.memos.resolve(&el.children[scratch.flow_indices[pos]]);
+                        !matches!(c.height, Len::Px(px) if px > inner_h)
+                            && c.rare
+                                .as_deref()
+                                .and_then(|r| r.min_h)
+                                .is_none_or(|mn| mn <= inner_h)
+                            && (c.shrink > 0.0 || c.grow > 0.0)
+                    });
+                    if all_overflow_shrinkable {
+                        scratch.grid_row_h[0] = inner_h;
+                    }
+                }
+            }
             let align = el.align.unwrap_or(if el_centered(el) {
                 Align::Center
             } else {
