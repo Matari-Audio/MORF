@@ -7553,7 +7553,7 @@ mod tests {
         .expect("open embedded X11Window");
         let child_id = win.win as u32;
         let k2k = win.keysym_to_keycode.expect("XKeysymToKeycode symbol");
-        let shift_keycode = unsafe { k2k(win.dpy, 0xFFE1) } as u8;
+        let shift_keycode = unsafe { k2k(win.dpy, 0xFFE1) };
         assert_ne!(shift_keycode, 0, "Xvfb display must map Shift_L keycode");
 
         let press = KeyPressEvent {
