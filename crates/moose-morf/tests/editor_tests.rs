@@ -1,5 +1,5 @@
 use moose_morf::testing::probe;
-use moose_morf::{Bridge, MorfEditor, ParentWindow, WindowError};
+use moose_morf::{Bridge, MorfEditor, NativeButton, ParentWindow, WindowError};
 use morf::host::View;
 use morf::prelude::{Color, Font, IntoEl, Ui, block, grid, row, text};
 
@@ -2042,8 +2042,12 @@ fn outbound_file_drag_validates_files_via_drag_and_drop_and_delivers_preview() {
 
     // Dragging the export pill past DRAG_THRESHOLD queues and dispatches outbound file drag.
     let m = NativeMods::default();
-    ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, 20.0, 20.0, m));
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        20.0,
+        20.0,
+        m,
+    ));
     ed.window_mut()
         .push_event(NativeEvent::PointerMove(36.0, 20.0, m));
     assert!(ed.tick(1.0 / 60.0).expect("drag tick"));
@@ -2094,8 +2098,12 @@ fn per_element_cursors_propagate_to_native_window_and_hold_while_dragging() {
     }
 
     // Pressing on the resize divider and dragging over the plain zone keeps EwResize until release.
-    ed.window_mut()
-        .push_event(NativeEvent::PointerDown(1, 80.0, 30.0, m));
+    ed.window_mut().push_event(NativeEvent::PointerDown(
+        NativeButton::Primary,
+        80.0,
+        30.0,
+        m,
+    ));
     assert!(ed.tick(1.0 / 60.0).expect("down"));
     ed.window_mut()
         .push_event(NativeEvent::PointerMove(200.0, 30.0, m));
@@ -2105,8 +2113,12 @@ fn per_element_cursors_propagate_to_native_window_and_hold_while_dragging() {
         NativeCursor::EwResize,
         "active drag must keep owner cursor"
     );
-    ed.window_mut()
-        .push_event(NativeEvent::PointerUp(1, 200.0, 30.0, m));
+    ed.window_mut().push_event(NativeEvent::PointerUp(
+        NativeButton::Primary,
+        200.0,
+        30.0,
+        m,
+    ));
     assert!(ed.tick(1.0 / 60.0).expect("up"));
     assert_eq!(
         ed.window().cursor(),

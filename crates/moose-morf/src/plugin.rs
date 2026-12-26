@@ -629,23 +629,6 @@ pub(crate) fn phys_size(size: (u32, u32), scale: f64) -> (u32, u32) {
     )
 }
 
-/// Computes the physical `(width, height)` and clamped scale passed to
-/// `NativeWindow::open_with_options(ParentWindow::AppKit(0), ...)` for macOS
-/// `TopLevelKind::Utility` panels, matching AppKit's backing-scale division so Retina
-/// panels open at 1:1 logical size with no 0.5x flash.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn macos_utility_open_geometry(
-    logical_size: (u32, u32),
-    scale: f64,
-) -> ((u32, u32), f64) {
-    let clamped = if scale.is_finite() && scale > 0.0 {
-        scale.clamp(0.25, 8.0)
-    } else {
-        1.0
-    };
-    (phys_size(logical_size, clamped), clamped)
-}
-
 #[derive(Debug)]
 struct DynamicBoundsState {
     base_min: AtomicU64,
@@ -3918,7 +3901,7 @@ impl Drop for PluginEditor {
 mod child_window_tests {
     use super::*;
     use morf::prelude::{Color, El, Ui, block};
-    use morf_os::{NativeEvent, NativeMods, Placement};
+    use morf_os::{NativeButton, NativeEvent, NativeMods, Placement};
     use std::cell::Cell;
 
     struct MainSettingView {
@@ -4044,10 +4027,20 @@ mod child_window_tests {
             .handle_event(NativeEvent::PointerMove(40.0, 40.0, mods))
             .expect("move");
         child_ed
-            .handle_event(NativeEvent::PointerDown(1, 40.0, 40.0, mods))
+            .handle_event(NativeEvent::PointerDown(
+                NativeButton::Primary,
+                40.0,
+                40.0,
+                mods,
+            ))
             .expect("down");
         child_ed
-            .handle_event(NativeEvent::PointerUp(1, 40.0, 40.0, mods))
+            .handle_event(NativeEvent::PointerUp(
+                NativeButton::Primary,
+                40.0,
+                40.0,
+                mods,
+            ))
             .expect("up");
 
         // Exact run_with / EmbeddedEditor::pump order: main ticks FIRST (returns false), then step_windows runs.
@@ -4073,10 +4066,20 @@ mod child_window_tests {
         // Verify direct tick_all also signals true when a child renders a discrete update.
         let child_ed = &mut mgr.find_mut(opened.id).expect("child").editor;
         child_ed
-            .handle_event(NativeEvent::PointerDown(1, 40.0, 40.0, mods))
+            .handle_event(NativeEvent::PointerDown(
+                NativeButton::Primary,
+                40.0,
+                40.0,
+                mods,
+            ))
             .expect("down 2");
         child_ed
-            .handle_event(NativeEvent::PointerUp(1, 40.0, 40.0, mods))
+            .handle_event(NativeEvent::PointerUp(
+                NativeButton::Primary,
+                40.0,
+                40.0,
+                mods,
+            ))
             .expect("up 2");
         assert!(
             mgr.tick_all(1.0 / 60.0),

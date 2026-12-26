@@ -10,8 +10,9 @@ use super::wayland_input::{
     WlClipboardSource, clipboard_source_listener, read_clipboard_pipe, sweep_clipboard_sources,
 };
 use super::{
-    NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey, NativeMods,
-    RawSurfaceHandle, WindowError, rgba_to_bgra,
+    NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeInputQueue, NativeKey,
+    NativeMods, RawSurfaceHandle, ResetReason, ScaleState, WindowError, apply_pointer_reset,
+    rgba_to_bgra, wayland_button,
 };
 use rustix::event::epoll;
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
@@ -223,9 +224,10 @@ pub(super) struct WlInputState {
     seat_ver: u32,
     ptr_on_self: bool,
     kb_on_self: bool,
+    buttons_down: NativeButtons,
     px: f32,
     py: f32,
-    pub(super) scale: f32,
+    pub(super) scale_state: ScaleState,
     pub(super) pending_preferred_scale: Option<f64>,
     mods: NativeMods,
     last_serial: u32,
@@ -287,9 +289,10 @@ impl WlInputState {
             seat_ver: 8,
             ptr_on_self: true,
             kb_on_self: false,
+            buttons_down: NativeButtons::EMPTY,
             px: 0.0,
             py: 0.0,
-            scale: 1.0,
+            scale_state: ScaleState::new(1.0),
             pending_preferred_scale: None,
             mods: NativeMods::default(),
             last_serial: 0,
@@ -301,6 +304,51 @@ impl WlInputState {
             keys: crate::keys::KeyGate::default(),
             pressed_keys: Vec::new(),
             raw_mods: 0,
+        }
+    }
+
+    pub(super) fn reset_input(&mut self, reason: ResetReason) {
+        if reason.cancels_pointer() {
+            let touch_active = self.finger.take().is_some();
+            let _ = apply_pointer_reset(
+                reason,
+                &mut self.buttons_down,
+                touch_active,
+                &mut self.events,
+            );
+        }
+        if reason.resets_keyboard() {
+            self.repeat.clear();
+            self.keys.clear_held();
+            self.pressed_keys.clear();
+            self.raw_mods = 0;
+            self.mods = NativeMods::default();
+            if let Some(keymap) = self.keymap.as_mut() {
+                keymap.reset_compose();
+            }
+            self.ime.clear_active_preedit();
+            self.ime.flush_into(&mut self.events);
+        }
+    }
+
+    #[inline]
+    pub(super) fn scale_f32(&self) -> f32 {
+        self.scale_state.effective() as f32
+    }
+
+    pub(super) fn finish_outbound_drag_release(&mut self) {
+        let had_primary = self.buttons_down.contains(NativeButton::Primary);
+        let had_finger = self.finger.take().is_some();
+        if had_primary || had_finger {
+            self.buttons_down.remove(NativeButton::Primary);
+            let s = self.scale_f32();
+            let (x, y) = (self.px * s, self.py * s);
+            self.events.push(NativeEvent::PointerUp(
+                NativeButton::Primary,
+                x,
+                y,
+                self.mods,
+            ));
         }
     }
 
@@ -392,9 +440,10 @@ unsafe extern "C" fn wl_ptr_enter(d: Ptr, pointer: Ptr, serial: u32, surf: Ptr, 
         st.cursor.serial = serial;
         st.cursor.apply(st.marshal_flags, pointer, st.seat_ver);
         (st.px, st.py) = (sx as f32 / 256.0, sy as f32 / 256.0);
+        let s = st.scale_f32();
         st.events.extend([
             NativeEvent::PointerEnter,
-            NativeEvent::PointerMove(st.px * st.scale, st.py * st.scale, st.mods),
+            NativeEvent::PointerMove(st.px * s, st.py * s, st.mods),
         ]);
     }
 }
@@ -416,11 +465,9 @@ unsafe extern "C" fn wl_ptr_motion(d: Ptr, _: Ptr, _: u32, sx: i32, sy: i32) {
     st.px = sx as f32 / 256.0;
     st.py = sy as f32 / 256.0;
     if st.ptr_on_self {
-        st.events.push(NativeEvent::PointerMove(
-            st.px * st.scale,
-            st.py * st.scale,
-            st.mods,
-        ));
+        let s = st.scale_f32();
+        st.events
+            .push(NativeEvent::PointerMove(st.px * s, st.py * s, st.mods));
     }
 }
 unsafe extern "C" fn wl_ptr_button(d: Ptr, _: Ptr, serial: u32, time: u32, btn: u32, state: u32) {
@@ -432,13 +479,16 @@ unsafe extern "C" fn wl_ptr_button(d: Ptr, _: Ptr, serial: u32, time: u32, btn: 
         return;
     }
     st.record_pointer_button(serial, time, state);
-    let b = match btn {
-        0x110 => 1,
-        0x111 => 3,
-        0x112 => 2,
-        other => (other & 0xFF) as u8,
+    let Some(b) = wayland_button(btn) else {
+        return;
     };
-    let (x, y) = (st.px * st.scale, st.py * st.scale);
+    let s = st.scale_f32();
+    let (x, y) = (st.px * s, st.py * s);
+    if b == NativeButton::Primary && state == 1 && st.buttons_down.contains(NativeButton::Primary) {
+        st.events
+            .push(NativeEvent::PointerUp(NativeButton::Primary, x, y, st.mods));
+    }
+    st.buttons_down.set(b, state == 1);
     if state == 1 {
         st.events.push(NativeEvent::PointerDown(b, x, y, st.mods));
     } else {
@@ -549,14 +599,7 @@ unsafe extern "C" fn wl_kb_leave(d: Ptr, _: Ptr, _: u32, surf: Ptr) {
     let st = unsafe { &mut *d.cast::<WlInputState>() };
     if surf == st.surface && st.kb_on_self {
         st.kb_on_self = false;
-        st.raw_mods = 0;
-        st.mods = NativeMods::default();
-        st.repeat.clear();
-        st.keys.clear_held();
-        st.pressed_keys.clear();
-        if let Some(keymap) = st.keymap.as_mut() {
-            keymap.reset_compose();
-        }
+        st.reset_input(ResetReason::FocusLost);
         st.events.push(NativeEvent::FocusChanged(false));
     }
 }
@@ -764,6 +807,7 @@ unsafe extern "C" fn wl_seat_caps(d: Ptr, seat: Ptr, caps: u32) {
             }
         }
         st.pointer = null_mut();
+        st.reset_input(ResetReason::PointerLost);
         if std::mem::take(&mut st.ptr_on_self) {
             st.events.push(NativeEvent::PointerLeave);
         }
@@ -788,9 +832,7 @@ unsafe extern "C" fn wl_seat_caps(d: Ptr, seat: Ptr, caps: u32) {
         }
         st.keyboard = null_mut();
         st.keymap = None;
-        st.repeat.clear();
-        st.keys.clear_held();
-        st.mods = NativeMods::default();
+        st.reset_input(ResetReason::KeyboardLost);
         if std::mem::take(&mut st.kb_on_self) {
             st.events.push(NativeEvent::FocusChanged(false));
         }
@@ -839,7 +881,8 @@ impl WlInputState {
 
     fn finger_at(&mut self, x: i32, y: i32) -> (f32, f32) {
         (self.px, self.py) = (x as f32 / 256.0, y as f32 / 256.0);
-        (self.px * self.scale, self.py * self.scale)
+        let s = self.scale_f32();
+        (self.px * s, self.py * s)
     }
 
     /// The compositor took the touch over, for a gesture of its own.
@@ -853,9 +896,10 @@ impl WlInputState {
     /// Ends the finger's press. Nothing hovers after a finger is gone.
     fn lift_finger(&mut self) {
         if self.finger.take().is_some() {
-            let (x, y) = (self.px * self.scale, self.py * self.scale);
+            let s = self.scale_f32();
+            let (x, y) = (self.px * s, self.py * s);
             self.events.extend([
-                NativeEvent::PointerUp(1, x, y, self.mods),
+                NativeEvent::PointerUp(NativeButton::Primary, x, y, self.mods),
                 NativeEvent::PointerLeave,
             ]);
         }
@@ -885,7 +929,7 @@ unsafe extern "C" fn wl_touch_down(
     st.events.extend([
         NativeEvent::PointerEnter,
         NativeEvent::PointerMove(x, y, st.mods),
-        NativeEvent::PointerDown(1, x, y, st.mods),
+        NativeEvent::PointerDown(NativeButton::Primary, x, y, st.mods),
     ]);
 }
 unsafe extern "C" fn wl_touch_up(d: Ptr, _: Ptr, serial: u32, time: u32, id: i32) {
@@ -1111,37 +1155,6 @@ struct WpFracScaleListener {
     preferred_scale: unsafe extern "C" fn(Ptr, Ptr, u32),
 }
 
-pub(super) fn apply_preferred_scale_queue(
-    pending: &mut Option<f64>,
-    input_scale: &mut f32,
-    events: &mut NativeInputQueue,
-    scale_120: u32,
-) -> Option<f64> {
-    if scale_120 == 0 {
-        return None;
-    }
-    let s = (f64::from(scale_120) / 120.0).clamp(0.25, 8.0);
-    let prev = f64::from(*input_scale);
-    *input_scale = s as f32;
-    if (s - prev).abs() > 1e-4 {
-        *pending = Some(s);
-        events.push(NativeEvent::ScaleChanged(s));
-    }
-    Some(s)
-}
-
-#[cfg(test)]
-pub(super) fn apply_preferred_scale(
-    pending: &mut Option<f64>,
-    input_scale: &mut f32,
-    events: &mut Vec<NativeEvent>,
-    scale_120: u32,
-) -> Option<f64> {
-    let mut q = NativeInputQueue::new();
-    let res = apply_preferred_scale_queue(pending, input_scale, &mut q, scale_120);
-    q.drain_into(events);
-    res
-}
 pub(super) fn layer_physical_size((cw, ch): (u32, u32), scale: f64) -> (u32, u32) {
     let s = if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.25, 8.0)
@@ -1254,16 +1267,15 @@ pub(super) fn plan_backdrop_region(
 }
 
 unsafe extern "C" fn wp_frac_preferred_scale(data: Ptr, _: Ptr, scale: u32) {
-    if data.is_null() {
+    if data.is_null() || scale == 0 {
         return;
     }
     let st = unsafe { &mut *data.cast::<WlInputState>() };
-    apply_preferred_scale_queue(
-        &mut st.pending_preferred_scale,
-        &mut st.scale,
-        &mut st.events,
-        scale,
-    );
+    let s = (f64::from(scale) / 120.0).clamp(0.25, 8.0);
+    if let Some(eff) = st.scale_state.on_os_scale(s, 1e-4) {
+        st.pending_preferred_scale = Some(eff);
+        st.events.push(NativeEvent::ScaleChanged(eff));
+    }
 }
 
 /// Async Wayland surface readiness state machine.
@@ -1403,7 +1415,7 @@ unsafe extern "C" fn xdg_toplevel_configure(data: Ptr, _: Ptr, w: i32, h: i32, _
     }
     let st = unsafe { &mut *data.cast::<WlXdgState>() };
     let s = if !st.input.is_null() {
-        f64::from(unsafe { (*st.input).scale })
+        unsafe { (*st.input).scale_state.effective() }
     } else {
         st.scale
     };
@@ -1536,7 +1548,7 @@ unsafe extern "C" fn zwlr_layer_surface_configure(
     if w > 0 && h > 0 {
         st.layer_configured = Some((w, h));
         let s = if !st.input.is_null() {
-            f64::from(unsafe { (*st.input).scale })
+            unsafe { (*st.input).scale_state.effective() }
         } else {
             st.scale
         };
@@ -2925,9 +2937,10 @@ impl WaylandWindow {
                 seat_ver,
                 ptr_on_self: false,
                 kb_on_self: false,
+                buttons_down: NativeButtons::EMPTY,
                 px: 0.0,
                 py: 0.0,
-                scale: win.scale as f32,
+                scale_state: ScaleState::new(win.scale),
                 pending_preferred_scale: None,
                 mods: NativeMods::default(),
                 last_serial: 0,
@@ -3232,13 +3245,20 @@ impl WaylandWindow {
                     (*win.input)
                         .events
                         .retain(|e| !matches!(e, NativeEvent::ScaleChanged(_)));
+                    (*win.input).scale_state = ScaleState::new(s);
                 }
             }
             win.set_scale(s);
         } else {
             let out_scale = unsafe { (*win.xdg_state).output_scale };
             if out_scale > 1 {
-                win.set_scale(f64::from(out_scale));
+                let s = f64::from(out_scale);
+                if !win.input.is_null() {
+                    unsafe {
+                        (*win.input).scale_state = ScaleState::new(s);
+                    }
+                }
+                win.set_scale(s);
             } else {
                 win.sync_surface_scale();
             }
@@ -3289,8 +3309,12 @@ impl WaylandWindow {
         if self.input.is_null() {
             return false;
         }
-        let sources = &mut unsafe { &mut *self.input }.outbound_sources;
-        super::dnd_outbound::sweep_outbound_sources(sources, self.marshal_flags, force_all)
+        let st = unsafe { &mut *self.input };
+        super::dnd_outbound::sweep_outbound_sources(
+            &mut st.outbound_sources,
+            self.marshal_flags,
+            force_all,
+        )
     }
 
     fn sweep_removed_globals(&mut self) {
@@ -3414,26 +3438,6 @@ impl WaylandWindow {
         }
     }
 
-    pub(super) fn poll_file_drops(&mut self, out: &mut Vec<crate::dnd::InboundDropEvent>) {
-        if self.input.is_null() {
-            return;
-        }
-        let st = unsafe { &mut *self.input };
-        st.drops.drain(self.marshal_flags);
-        st.drops.flush_into(&mut st.events);
-        st.events.drain_file_drops_into(out);
-        self.flush_track();
-    }
-
-    pub(super) fn poll_ime_events(&mut self, out: &mut Vec<NativeImeEvent>) {
-        if self.input.is_null() {
-            return;
-        }
-        let st = unsafe { &mut *self.input };
-        st.ime.flush_into(&mut st.events);
-        st.events.drain_ime_into(out);
-    }
-
     pub(super) fn set_ime_cursor_rect(&mut self, rect: Option<crate::LogicalRect>) {
         if self.input.is_null() || self.disconnected {
             return;
@@ -3450,8 +3454,7 @@ impl WaylandWindow {
         }
         let st = unsafe { &mut *self.input };
         if !focused {
-            st.repeat.clear();
-            st.keys.clear_held();
+            st.reset_input(ResetReason::FocusLost);
             if st.ime.enabled && !st.text_input.is_null() {
                 unsafe {
                     (self.marshal_flags)(st.text_input, 2, null(), 1, 0); // zwp_text_input_v3::disable
@@ -4084,23 +4087,44 @@ impl WaylandWindow {
         }
     }
     pub(super) fn set_scale(&mut self, scale: f64) {
-        if scale.is_finite() && scale > 0.0 {
-            self.scale = scale.clamp(0.25, 8.0);
-            if !self.input.is_null() {
-                unsafe {
-                    (*self.input).scale = self.scale as f32;
-                    (*self.input).pending_preferred_scale = None;
-                }
-            }
+        let eff = if !self.input.is_null() {
+            let st = unsafe { &mut *self.input };
+            st.pending_preferred_scale = None;
+            st.scale_state.set_manual_scale(scale)
+        } else if scale.is_finite() && scale > 0.0 {
+            Some(scale.clamp(0.25, 8.0))
+        } else {
+            None
+        };
+        if let Some(eff) = eff {
+            self.scale = eff;
             if !self.xdg_state.is_null() {
                 unsafe {
-                    (*self.xdg_state).scale = self.scale;
+                    (*self.xdg_state).scale = eff;
                 }
             }
             self.sync_surface_scale();
             self.sync_backdrop_region();
             self.flush_track();
         }
+    }
+    pub(super) fn set_host_scale_override(&mut self, scale: Option<f64>) {
+        let eff = if !self.input.is_null() {
+            let st = unsafe { &mut *self.input };
+            st.pending_preferred_scale = None;
+            st.scale_state.set_host_override(scale)
+        } else {
+            ScaleState::new(self.scale).set_host_override(scale)
+        };
+        self.scale = eff;
+        if !self.xdg_state.is_null() {
+            unsafe {
+                (*self.xdg_state).scale = eff;
+            }
+        }
+        self.sync_surface_scale();
+        self.sync_backdrop_region();
+        self.flush_track();
     }
     pub(super) fn wake_fd(&self) -> Arc<WakeFd> {
         Arc::clone(&self.wake)
@@ -4515,17 +4539,18 @@ impl WaylandWindow {
                 .repeat
                 .fire_due_gated(Instant::now(), &mut st.keys, &mut st.events);
             let pref = st.pending_preferred_scale.take();
+            let has_override = st.scale_state.has_host_override();
             st.events.drain_into(out);
-            if let Some(s) = pref {
-                self.scale = s;
+            if !has_override && let Some(eff) = pref {
+                self.scale = eff;
                 let layer_cfg = if !self.xdg_state.is_null() {
                     let xst = unsafe { &mut *self.xdg_state };
-                    xst.scale = s;
+                    xst.scale = eff;
                     xst.layer_configured
                 } else {
                     None
                 };
-                emit_preferred_scale_and_layer_resize(out, ev_start, s, layer_cfg);
+                emit_preferred_scale_and_layer_resize(out, ev_start, eff, layer_cfg);
                 self.sync_surface_scale();
                 self.sync_backdrop_region();
                 self.flush_track();
@@ -5182,49 +5207,76 @@ mod tests {
 
     #[test]
     fn wayland_fractional_scale_and_viewport_plan() {
-        let (mut pending, mut input_scale, mut evs) = (None, 1.0f32, Vec::new());
+        unsafe extern "C" fn noop_destroy(_: Ptr) {}
+        unsafe extern "C" fn noop_mf(
+            _: Ptr,
+            _: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            null_mut()
+        }
+        unsafe extern "C" fn noop_add(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+        let mut st = WlInputState::new_for_test(noop_destroy, noop_mf, noop_add);
+        let ptr = std::ptr::from_mut(&mut st).cast::<c_void>();
+        let mut evs = Vec::new();
+        // Zero scale is ignored.
+        unsafe { wp_frac_preferred_scale(ptr, null_mut(), 0) };
+        st.events.drain_into(&mut evs);
+        assert!(st.pending_preferred_scale.is_none() && evs.is_empty());
+
+        // 180/120 = 1.5x updates ScaleState and emits ScaleChanged(1.5).
+        unsafe { wp_frac_preferred_scale(ptr, null_mut(), 180) };
+        st.events.drain_into(&mut evs);
         assert_eq!(
-            apply_preferred_scale(&mut pending, &mut input_scale, &mut evs, 0),
-            None
+            (
+                st.pending_preferred_scale.take(),
+                st.scale_state.os(),
+                st.scale_state.effective(),
+                &evs[..]
+            ),
+            (Some(1.5), 1.5, 1.5, &[NativeEvent::ScaleChanged(1.5)][..])
         );
-        assert!(pending.is_none() && evs.is_empty());
-        assert_eq!(
-            apply_preferred_scale(&mut pending, &mut input_scale, &mut evs, 180),
-            Some(1.5)
-        );
-        assert_eq!(
-            (pending.take(), input_scale, &evs[..]),
-            (Some(1.5), 1.5, &[NativeEvent::ScaleChanged(1.5)][..])
-        );
-        assert_eq!(
-            apply_preferred_scale(&mut pending, &mut input_scale, &mut evs, 180),
-            Some(1.5)
-        );
+
+        // Identical preferred_scale must not emit duplicate ScaleChanged.
+        unsafe { wp_frac_preferred_scale(ptr, null_mut(), 180) };
+        st.events.drain_into(&mut evs);
         assert!(
-            pending.is_none() && evs.len() == 1,
+            st.pending_preferred_scale.is_none() && evs.len() == 1,
             "identical preferred_scale must not emit duplicate ScaleChanged"
         );
-        (pending, input_scale) = (None, 2.0);
+
+        // Active host_override prevents wp_frac_preferred_scale from clobbering scale or emitting ScaleChanged,
+        // while still recording latest os scale.
+        assert_eq!(st.scale_state.set_host_override(Some(2.0)), 2.0);
+        unsafe { wp_frac_preferred_scale(ptr, null_mut(), 240) }; // 2.0 OS -> then 1.25 OS
+        unsafe { wp_frac_preferred_scale(ptr, null_mut(), 150) };
+        st.events.drain_into(&mut evs);
         assert_eq!(
-            pending.take(),
-            None,
-            "poll_events must not clobber explicit host set_scale(2.0)"
-        );
-        assert_eq!(
-            apply_preferred_scale(&mut pending, &mut input_scale, &mut evs, 180),
-            Some(1.5)
-        );
-        assert_eq!(
-            (pending.take(), input_scale, &evs[..]),
             (
-                Some(1.5),
-                1.5,
-                &[
-                    NativeEvent::ScaleChanged(1.5),
-                    NativeEvent::ScaleChanged(1.5)
-                ][..]
-            )
+                st.pending_preferred_scale,
+                st.scale_state.os(),
+                st.scale_state.effective(),
+                evs.len()
+            ),
+            (None, 1.25, 2.0, 1),
+            "host_override must record os scale without clobbering active scale"
         );
+
+        // Clearing host_override restores the true recorded OS scale (including 2.0x integer output).
+        assert_eq!(st.scale_state.set_host_override(None), 1.25);
+        st.scale_state = ScaleState::new(2.0); // 2x integer output without fractional-scale protocol
+        assert_eq!(st.scale_state.set_host_override(Some(1.5)), 1.5);
+        assert_eq!(
+            st.scale_state.set_host_override(None),
+            2.0,
+            "clearing override on 2x integer output must restore 2.0 (not 1.0)"
+        );
+
         assert_eq!(
             surface_scale_plan(900, 600, 1.5, true, 4),
             (Some(1), Some((600, 400)))
@@ -5864,7 +5916,7 @@ mod tests {
             0
         }
         let mut st = WlInputState::new_for_test(noop_destroy, noop_mf, noop_add);
-        st.scale = 2.0;
+        st.scale_state = ScaleState::new(2.0);
         let (d, none) = ((&raw mut st).cast::<c_void>(), std::ptr::null_mut());
         let px = |v: i32| v * 256;
         // SAFETY: `d` is the live state above, which the callbacks only use during the call.
@@ -5884,12 +5936,80 @@ mod tests {
             [
                 NativeEvent::PointerEnter,
                 NativeEvent::PointerMove(20.0, 40.0, mods),
-                NativeEvent::PointerDown(1, 20.0, 40.0, mods),
+                NativeEvent::PointerDown(NativeButton::Primary, 20.0, 40.0, mods),
                 NativeEvent::PointerMove(24.0, 40.0, mods),
-                NativeEvent::PointerUp(1, 24.0, 40.0, mods),
+                NativeEvent::PointerUp(NativeButton::Primary, 24.0, 40.0, mods),
                 NativeEvent::PointerLeave,
             ]
         );
+    }
+
+    #[test]
+    fn wayland_reasoned_reset_and_outbound_drag_synthetic_release() {
+        unsafe extern "C" fn noop_destroy(_: Ptr) {}
+        unsafe extern "C" fn noop_mf(
+            _: Ptr,
+            _: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            null_mut()
+        }
+        unsafe extern "C" fn noop_add(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+
+        let mut st = WlInputState::new_for_test(noop_destroy, noop_mf, noop_add);
+        st.scale_state = ScaleState::new(2.0);
+        st.px = 15.0;
+        st.py = 25.0;
+        st.buttons_down.insert(NativeButton::Primary);
+        st.record_pressed_key(30, NativeKey::Char('a'));
+        st.raw_mods = 0x5;
+        st.ime.on_enter(true);
+        st.ime.on_preedit(Some("ni".into()));
+        st.ime.on_done();
+        st.ime.flush_into(&mut st.events);
+        let mut drained = Vec::new();
+        st.events.drain_into(&mut drained);
+
+        // KeyboardLost clears pressed_keys, raw_mods, IME preedit, but preserves held pointer buttons!
+        st.reset_input(ResetReason::KeyboardLost);
+        assert!(st.pressed_keys.is_empty());
+        assert_eq!(st.raw_mods, 0);
+        assert!(st.buttons_down.contains(NativeButton::Primary));
+        drained.clear();
+        st.events.drain_into(&mut drained);
+        assert_eq!(
+            drained,
+            vec![NativeEvent::Ime(super::super::NativeImeEvent::Clear)]
+        );
+
+        // Outbound drag end without native button-up synthesizes exactly one Primary PointerUp at last_pos.
+        st.finish_outbound_drag_release();
+        st.finish_outbound_drag_release();
+        assert!(st.buttons_down.is_empty());
+        drained.clear();
+        st.events.drain_into(&mut drained);
+        assert_eq!(
+            drained,
+            vec![NativeEvent::PointerUp(
+                NativeButton::Primary,
+                30.0,
+                50.0,
+                NativeMods::default()
+            )]
+        );
+
+        // PointerLost cancels held pointer buttons and emits PointerCancel.
+        st.buttons_down.insert(NativeButton::Secondary);
+        st.reset_input(ResetReason::PointerLost);
+        assert!(st.buttons_down.is_empty());
+        drained.clear();
+        st.events.drain_into(&mut drained);
+        assert_eq!(drained, vec![NativeEvent::PointerCancel]);
     }
 
     #[test]
@@ -6166,5 +6286,179 @@ mod tests {
             "releasing 1 after Shift-up must deliver matching KeyUp without leaking KeyPassed to host: {evs:?}"
         );
         assert!(st.pressed_keys.is_empty());
+    }
+
+    #[test]
+    fn wayland_outbound_drag_releases_on_drop_or_cancel_and_pointer_lost_emits_cancel() {
+        use matari_audio_drag_and_drop as dnd;
+        use std::io;
+        struct P(Option<dnd::WaylandReporter>);
+        impl dnd::WaylandRuntimePort for &mut P {
+            type Error = io::Error;
+            fn start_drag(
+                self,
+                _: dnd::FileSet,
+                r: dnd::WaylandReporter,
+            ) -> Result<dnd::SessionRoute, Self::Error> {
+                self.0 = Some(r);
+                Ok(dnd::SessionRoute {
+                    protocol: dnd::NativeProtocol::WaylandDataDevice,
+                    source: dnd::SourceContext::Wayland,
+                })
+            }
+        }
+        struct A<'a>(&'a mut P);
+        impl dnd::ToolkitAdapter for A<'_> {
+            type Error = io::Error;
+            fn outbound_route(&self) -> Option<dnd::SessionRoute> {
+                Some(dnd::SessionRoute {
+                    protocol: dnd::NativeProtocol::WaylandDataDevice,
+                    source: dnd::SourceContext::Wayland,
+                })
+            }
+            fn schedule_outbound(
+                &mut self,
+                ticket: dnd::StartTicket,
+            ) -> Result<(), dnd::RejectedStart<Self::Error>> {
+                ticket
+                    .start_wayland(&mut *self.0)
+                    .map_err(|e| panic!("unexpected wayland start err: {e}"))
+            }
+            fn drive_inbound(
+                &mut self,
+                _: &mut dyn dnd::InboundHandler,
+            ) -> Result<dnd::InboundDisposition, Self::Error> {
+                Ok(dnd::InboundDisposition::Unhandled)
+            }
+        }
+        unsafe extern "C" fn noop_destroy(_: Ptr) {}
+        unsafe extern "C" fn noop_mf(
+            _: Ptr,
+            _: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            null_mut()
+        }
+        unsafe extern "C" fn noop_add(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+
+        let tmp = std::env::temp_dir().join(format!("morf_wl_p3_{}.wav", std::process::id()));
+        std::fs::write(&tmp, b"RIFF").unwrap();
+        let make_src = |st_ptr: *mut WlInputState| {
+            let (mut ctrl, mut p) = (dnd::Controller::new(), P(None));
+            ctrl.start_outbound(
+                &mut A(&mut p),
+                dnd::FileSet::try_from_paths([tmp.clone()]).unwrap(),
+            )
+            .unwrap();
+            let mut src =
+                super::super::dnd_outbound::make_test_source(Vec::new(), p.0.take().unwrap());
+            src.bind_input(st_ptr);
+            (ctrl, src)
+        };
+
+        let mut st = WlInputState::new_for_test(noop_destroy, noop_mf, noop_add);
+        st.scale_state = ScaleState::new(2.0);
+        st.px = 20.0;
+        st.py = 30.0;
+        let st_raw = &raw mut st;
+        let st_ptr = st_raw.cast::<c_void>();
+
+        // 1. Primary press sets buttons_down; drop_performed immediately releases Primary
+        //    BEFORE dnd_finished arrives, and a late dnd_finished after a new press MUST NOT
+        //    release the user's new Primary press.
+        unsafe { wl_ptr_button(st_ptr, null_mut(), 10, 100, 0x110, 1) };
+        assert!(st.buttons_down.contains(NativeButton::Primary));
+        let (_c1, mut src1) = make_src(st_raw);
+        src1.on_drop_performed();
+        assert!(
+            !st.buttons_down.contains(NativeButton::Primary),
+            "on_drop_performed must release Primary immediately"
+        );
+        unsafe { wl_ptr_button(st_ptr, null_mut(), 11, 105, 0x110, 1) };
+        assert!(st.buttons_down.contains(NativeButton::Primary));
+        src1.on_dnd_finished(); // late completion must NOT release the new Primary press
+        assert!(
+            st.buttons_down.contains(NativeButton::Primary),
+            "late on_dnd_finished after on_drop_performed must not release a subsequent Primary press"
+        );
+        let mut evs = Vec::new();
+        st.events.drain_into(&mut evs);
+        let m = NativeMods::default();
+        assert_eq!(
+            evs,
+            vec![
+                NativeEvent::PointerDown(NativeButton::Primary, 40.0, 60.0, m),
+                NativeEvent::PointerUp(NativeButton::Primary, 40.0, 60.0, m),
+                NativeEvent::PointerDown(NativeButton::Primary, 40.0, 60.0, m),
+            ]
+        );
+
+        // 1b. Late on_cancelled following on_drop_performed must also NOT release a subsequent Primary press.
+        let (_c1b, mut src1b) = make_src(st_raw);
+        src1b.on_drop_performed();
+        assert!(!st.buttons_down.contains(NativeButton::Primary));
+        unsafe { wl_ptr_button(st_ptr, null_mut(), 111, 106, 0x110, 1) };
+        assert!(st.buttons_down.contains(NativeButton::Primary));
+        src1b.on_cancelled();
+        assert!(
+            st.buttons_down.contains(NativeButton::Primary),
+            "late on_cancelled after on_drop_performed must not release a subsequent Primary press"
+        );
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert_eq!(
+            evs,
+            vec![
+                NativeEvent::PointerUp(NativeButton::Primary, 40.0, 60.0, m),
+                NativeEvent::PointerDown(NativeButton::Primary, 40.0, 60.0, m),
+            ]
+        );
+
+        // 2. on_cancelled also releases Primary immediately; explicit wl_ptr_button up clears bit.
+        let (_c2, mut src2) = make_src(st_raw);
+        src2.on_cancelled();
+        assert!(!st.buttons_down.contains(NativeButton::Primary));
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert_eq!(
+            evs,
+            vec![NativeEvent::PointerUp(NativeButton::Primary, 40.0, 60.0, m)]
+        );
+
+        // 3. Owed-Up guard: if Primary is still held when a new Primary press arrives, emit Up first.
+        unsafe { wl_ptr_button(st_ptr, null_mut(), 12, 110, 0x110, 1) };
+        unsafe { wl_ptr_button(st_ptr, null_mut(), 13, 120, 0x110, 1) };
+        unsafe { wl_ptr_button(st_ptr, null_mut(), 14, 130, 0x110, 0) };
+        assert!(st.buttons_down.is_empty());
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert_eq!(
+            evs,
+            vec![
+                NativeEvent::PointerDown(NativeButton::Primary, 40.0, 60.0, m),
+                NativeEvent::PointerUp(NativeButton::Primary, 40.0, 60.0, m),
+                NativeEvent::PointerDown(NativeButton::Primary, 40.0, 60.0, m),
+                NativeEvent::PointerUp(NativeButton::Primary, 40.0, 60.0, m),
+            ]
+        );
+
+        // 4. PointerLost clears held buttons and emits PointerCancel without touching keyboard state.
+        st.buttons_down.insert(NativeButton::Secondary);
+        st.record_pressed_key(30, NativeKey::Char('a'));
+        st.raw_mods = 0x4;
+        st.reset_input(ResetReason::PointerLost);
+        assert!(st.buttons_down.is_empty());
+        assert_eq!(st.pressed_keys.len(), 1);
+        assert_eq!(st.raw_mods, 0x4);
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert_eq!(evs, vec![NativeEvent::PointerCancel]);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

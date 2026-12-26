@@ -9,7 +9,7 @@
     allow(dead_code, reason = "only the Windows and macOS windows read the list")
 )]
 
-use crate::native_window::{NativeEvent, NativeInputQueue, NativeKey, NativeMods};
+use crate::native_window::{NativeButton, NativeEvent, NativeInputQueue, NativeKey, NativeMods};
 use morf_core::A11yRole;
 
 /// One named control.
@@ -59,6 +59,37 @@ pub(crate) enum AccessAction {
     Decrement,
 }
 
+/// Actions a screen reader should advertise for `role` given `focusable` and `disabled` state.
+///
+/// Range roles (`Slider`, `SpinButton`) expose `Increment` and `Decrement` alongside `Press`
+/// (and `Focus` when focusable); disabled controls advertise no actions.
+#[must_use]
+pub(crate) const fn supported_actions(
+    role: A11yRole,
+    focusable: bool,
+    disabled: bool,
+) -> &'static [AccessAction] {
+    if disabled {
+        return &[];
+    }
+    let range = matches!(role, A11yRole::Slider | A11yRole::SpinButton);
+    match (range, focusable) {
+        (true, true) => &[
+            AccessAction::Press,
+            AccessAction::Focus,
+            AccessAction::Increment,
+            AccessAction::Decrement,
+        ],
+        (true, false) => &[
+            AccessAction::Press,
+            AccessAction::Increment,
+            AccessAction::Decrement,
+        ],
+        (false, true) => &[AccessAction::Press, AccessAction::Focus],
+        (false, false) => &[AccessAction::Press],
+    }
+}
+
 impl AccessAction {
     /// The input a person would give for the same result.
     pub(crate) fn push_events(self, node: &AccessNode, out: &mut NativeInputQueue) {
@@ -71,8 +102,8 @@ impl AccessAction {
                 let [x, y, w, h] = node.rect;
                 let (x, y) = (x + w * 0.5, y + h * 0.5);
                 out.push(NativeEvent::PointerMove(x, y, mods));
-                out.push(NativeEvent::PointerDown(1, x, y, mods));
-                out.push(NativeEvent::PointerUp(1, x, y, mods));
+                out.push(NativeEvent::PointerDown(NativeButton::Primary, x, y, mods));
+                out.push(NativeEvent::PointerUp(NativeButton::Primary, x, y, mods));
                 out.push(NativeEvent::PointerLeave);
             }
             Self::Focus => out.push(NativeEvent::FocusControl(node.id)),
@@ -125,13 +156,50 @@ mod tests {
             let [l, t, w, h] = node.rect;
             (l..l + w).contains(&x) && (t..t + h).contains(&y)
         };
-        assert!(matches!(events[1], NativeEvent::PointerDown(1, x, y, _) if inside(x, y)));
-        assert!(matches!(events[2], NativeEvent::PointerUp(1, x, y, _) if inside(x, y)));
+        assert!(matches!(
+            events[1],
+            NativeEvent::PointerDown(NativeButton::Primary, x, y, _) if inside(x, y)
+        ));
+        assert!(matches!(
+            events[2],
+            NativeEvent::PointerUp(NativeButton::Primary, x, y, _) if inside(x, y)
+        ));
 
         node.disabled = true;
         events.clear();
         AccessAction::Press.push_events(&node, &mut queue);
         queue.drain_into(&mut events);
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn supported_actions_advertises_increment_and_decrement_for_range_roles() {
+        assert_eq!(
+            supported_actions(A11yRole::Slider, true, false),
+            &[
+                AccessAction::Press,
+                AccessAction::Focus,
+                AccessAction::Increment,
+                AccessAction::Decrement,
+            ]
+        );
+        assert_eq!(
+            supported_actions(A11yRole::SpinButton, false, false),
+            &[
+                AccessAction::Press,
+                AccessAction::Increment,
+                AccessAction::Decrement,
+            ]
+        );
+        assert_eq!(
+            supported_actions(A11yRole::Button, true, false),
+            &[AccessAction::Press, AccessAction::Focus]
+        );
+        assert_eq!(
+            supported_actions(A11yRole::Button, false, false),
+            &[AccessAction::Press]
+        );
+        assert!(supported_actions(A11yRole::Slider, true, true).is_empty());
+        assert!(supported_actions(A11yRole::Button, true, true).is_empty());
     }
 }

@@ -779,6 +779,12 @@ impl TextInputState {
         self.focused_on_self = false;
         self.enabled = false;
         self.last_sent_rect = None;
+        self.clear_active_preedit();
+    }
+
+    /// Clears pending double-buffered IME state and emits [`NativeImeEvent::Clear`] if a
+    /// preedit composition was active.
+    pub(super) fn clear_active_preedit(&mut self) {
         self.pending_preedit = None;
         self.pending_commit = None;
         if std::mem::take(&mut self.active_preedit) {
@@ -900,7 +906,7 @@ unsafe extern "C" fn enter(
     let (mf, ver) = (st.marshal_flags, st.drops.version);
     st.drops.enter_offer_with(
         surface == st.surface,
-        hover(x, y, st.scale),
+        hover(x, y, st.scale_f32()),
         offer,
         |o| unsafe {
             let _ = mf(o, 2, null(), ver, DESTROY);
@@ -924,7 +930,7 @@ unsafe extern "C" fn motion(data: Ptr, _: Ptr, _: u32, x: i32, y: i32) {
     if !data.is_null() {
         let st = unsafe { &mut *data.cast::<WlInputState>() };
         if st.drops.active.is_some() {
-            st.events.push_file_drop(hover(x, y, st.scale));
+            st.events.push_file_drop(hover(x, y, st.scale_f32()));
         }
     }
 }

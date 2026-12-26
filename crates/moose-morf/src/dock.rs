@@ -1704,10 +1704,11 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
     let shared_step = Arc::clone(shared);
     let pump_res = MainThreadPump::spawn(
         move |waker| {
-            let ((open_w, open_h), open_scale) = if target.is_docked() {
-                (init_sz, 1.0)
+            let (open_w, open_h) = init_sz;
+            let open_scale = if target.is_docked() {
+                1.0
             } else {
-                crate::plugin::macos_utility_open_geometry(init_sz, shared_init.display_scale())
+                shared_init.display_scale()
             };
             let win_res = NativeWindow::open_with_options(
                 ParentWindow::AppKit(0),
@@ -2306,21 +2307,14 @@ mod tests {
     }
 
     #[test]
-    fn macos_utility_open_geometry_matches_backing_scale_without_half_size_flash() {
+    fn dock_shared_display_scale_clamps_and_ignores_invalid() {
         let shared = DockShared::default();
         assert_eq!(shared.display_scale(), 1.0);
         shared.set_display_scale(2.0);
         assert_eq!(shared.display_scale(), 2.0);
         shared.set_display_scale(f64::NAN);
         assert_eq!(shared.display_scale(), 2.0);
-
-        // Matches `macos.rs`: `lw = (w as f64 / scale).max(1.0); lh = (h as f64 / scale).max(1.0);`
-        let logical = (820u32, 540u32);
-        for scale in [1.0, 2.0, 3.0] {
-            let ((pw, ph), clamped) = crate::plugin::macos_utility_open_geometry(logical, scale);
-            assert_eq!(clamped, scale);
-            assert_eq!((f64::from(pw) / scale).round() as u32, logical.0);
-            assert_eq!((f64::from(ph) / scale).round() as u32, logical.1);
-        }
+        shared.set_display_scale(16.0);
+        assert_eq!(shared.display_scale(), 8.0);
     }
 }

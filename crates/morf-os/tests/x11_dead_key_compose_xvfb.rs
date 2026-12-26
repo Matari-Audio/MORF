@@ -142,13 +142,11 @@ fn x11_dead_key_compose_produces_accented_e_on_us_intl_xvfb() {
     send_key_tap(&conn, root, xid, kc_e, e_mods, 20);
 
     let mut events = Vec::new();
-    let mut ime_events = Vec::new();
     let mut saw_composed_e_acute = false;
     let mut observed = Vec::new();
     let deadline = Instant::now() + Duration::from_millis(800);
     while Instant::now() < deadline && !saw_composed_e_acute {
         win.poll_events(&mut events);
-        win.poll_ime_events(&mut ime_events);
         for ev in events.drain(..) {
             if matches!(&ev, NativeEvent::KeyDown { text, .. } if text == "\u{00E9}")
                 || matches!(&ev, NativeEvent::Ime(NativeImeEvent::Commit(text)) if text == "\u{00E9}")
@@ -156,12 +154,6 @@ fn x11_dead_key_compose_produces_accented_e_on_us_intl_xvfb() {
                 saw_composed_e_acute = true;
             }
             observed.push(format!("{ev:?}"));
-        }
-        for ime in ime_events.drain(..) {
-            if matches!(&ime, NativeImeEvent::Commit(text) if text == "\u{00E9}") {
-                saw_composed_e_acute = true;
-            }
-            observed.push(format!("IME:{ime:?}"));
         }
         if !saw_composed_e_acute {
             std::thread::sleep(Duration::from_millis(10));

@@ -1,6 +1,6 @@
 //! Hands a window's controls to Windows screen readers through UI Automation.
 
-use crate::access::{AccessAction, AccessNode};
+use crate::access::{AccessAction, AccessNode, supported_actions};
 use crate::native_window::NativeInputQueue;
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, Node, NodeId, Rect, Role, Toggled,
@@ -169,9 +169,13 @@ fn tree(nodes: &[AccessNode]) -> TreeUpdate {
         if node.disabled {
             n.set_disabled();
         } else {
-            n.add_action(Action::Click);
-            if node.focusable {
-                n.add_action(Action::Focus);
+            for &action in supported_actions(node.role, node.focusable, node.disabled) {
+                n.add_action(match action {
+                    AccessAction::Press => Action::Click,
+                    AccessAction::Focus => Action::Focus,
+                    AccessAction::Increment => Action::Increment,
+                    AccessAction::Decrement => Action::Decrement,
+                });
             }
         }
         out.push((NodeId(node.id), n));

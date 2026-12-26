@@ -6,8 +6,11 @@
 //! 2. `NativeWindow::present_rgba8` renders via MIT-SHM (with `XPutImage` fallback) cleanly across
 //!    initial size and after resize reallocation.
 //! 3. Live X11 `KeyPress`/`KeyRelease` events route through `Xutf8LookupString` into
-//!    `NativeEvent::KeyDown`/`NativeEvent::KeyUp` with text, and IME hooks (`set_ime_cursor_rect`,
-//!    `poll_ime_events`) operate cleanly on a live X11 window.
+//!    `NativeEvent::KeyDown`/`NativeEvent::KeyUp` with text, and IME hooks (`set_ime_cursor_rect`
+//!    + unified `poll_events`) operate cleanly on a live X11 window.
+//! 4. Reasoned reset X11 `FocusOut` invariant: `ButtonPress -> FocusOut -> ButtonRelease`
+//!    completes a click without `PointerCancel`, whereas `ButtonPress -> UnmapNotify` emits
+//!    `PointerCancel`.
 
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
@@ -15,13 +18,13 @@
 mod common;
 
 use morf_os::{
-    LogicalRect, NativeEvent, NativeImeEvent, NativeKey, NativeWindow, ParentWindow,
-    RawSurfaceHandle,
+    LogicalRect, NativeButton, NativeEvent, NativeKey, NativeWindow, ParentWindow, RawSurfaceHandle,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt, EventMask, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, KeyButMask,
-    KeyPressEvent,
+    AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ButtonPressEvent, ConnectionExt, EventMask,
+    FOCUS_OUT_EVENT, FocusOutEvent, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, KeyButMask, KeyPressEvent,
+    NotifyDetail, NotifyMode,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -140,11 +143,15 @@ fn x11_key_events_and_ime_hooks_work_on_live_window() {
     let (conn, screen_num) = RustConnection::connect(None).expect("connect x11rb");
     let root = conn.setup().roots[screen_num].root;
 
-    // Exercise IME cursor rect & polling on a live X11 window.
+    // Exercise IME cursor rect & causal event polling on a live X11 window.
     win.set_ime_cursor_rect(Some(LogicalRect::new(24.0, 48.0, 12.0, 18.0)));
-    let mut ime = Vec::<NativeImeEvent>::new();
-    win.poll_ime_events(&mut ime);
-    assert!(ime.is_empty());
+    let mut pre = Vec::new();
+    win.poll_events(&mut pre);
+    assert!(
+        !pre.iter().any(|e| matches!(e, NativeEvent::Ime(_))),
+        "no IME events expected before key input"
+    );
+    win.set_ime_cursor_rect(None);
 
     // Look up the X11 keycode for lowercase 'a' (keysym 0x0061) and inject Press + Release.
     let Some(kc_a) = find_keycode_for_keysym(&conn, 0x0061) else {
@@ -209,4 +216,128 @@ fn x11_key_events_and_ime_hooks_work_on_live_window() {
         "expected KeyDown('a') with UTF-8 text from Xutf8LookupString"
     );
     assert!(saw_up, "expected KeyUp('a') from X11 window");
+}
+
+#[test]
+fn x11_focus_out_preserves_mid_click_while_unmap_emits_pointer_cancel_on_xvfb() {
+    // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
+    if !common::ensure_xvfb() {
+        return;
+    }
+    let (mut win, xid) = open_x11_window(320, 200, "MORF X11 FocusOut vs Unmap Xvfb");
+    let (conn, screen_num) = RustConnection::connect(None).expect("connect x11rb");
+    let root = conn.setup().roots[screen_num].root;
+
+    // Drain any initial map/expose/focus events.
+    let mut events = Vec::new();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    win.poll_events(&mut events);
+    events.clear();
+
+    // 1. ButtonPress(1) -> FocusOut -> ButtonRelease(1): FocusOut MUST NOT emit PointerCancel.
+    let press = ButtonPressEvent {
+        response_type: BUTTON_PRESS_EVENT,
+        detail: 1,
+        sequence: 0,
+        time: 100,
+        root,
+        event: xid,
+        child: 0,
+        root_x: 60,
+        root_y: 40,
+        event_x: 60,
+        event_y: 40,
+        state: KeyButMask::default(),
+        same_screen: true,
+    };
+    let focus_out = FocusOutEvent {
+        response_type: FOCUS_OUT_EVENT,
+        detail: NotifyDetail::NONLINEAR,
+        sequence: 0,
+        event: xid,
+        mode: NotifyMode::NORMAL,
+    };
+    let release = ButtonPressEvent {
+        response_type: BUTTON_RELEASE_EVENT,
+        time: 102,
+        ..press
+    };
+    conn.send_event(false, xid, EventMask::BUTTON_PRESS, press)
+        .expect("send ButtonPress");
+    conn.send_event(false, xid, EventMask::FOCUS_CHANGE, focus_out)
+        .expect("send FocusOut");
+    conn.send_event(false, xid, EventMask::BUTTON_RELEASE, release)
+        .expect("send ButtonRelease");
+    conn.flush().expect("flush click + FocusOut");
+
+    let mut collected = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        win.poll_events(&mut events);
+        collected.append(&mut events);
+        if collected
+            .iter()
+            .any(|e| matches!(e, NativeEvent::PointerUp(NativeButton::Primary, ..)))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        collected
+            .iter()
+            .any(|e| matches!(e, NativeEvent::PointerDown(NativeButton::Primary, ..))),
+        "expected PointerDown(Primary); got {collected:?}"
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|e| matches!(e, NativeEvent::FocusChanged(false))),
+        "expected FocusChanged(false); got {collected:?}"
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|e| matches!(e, NativeEvent::PointerUp(NativeButton::Primary, ..))),
+        "expected PointerUp(Primary) to complete click after FocusOut; got {collected:?}"
+    );
+    assert!(
+        !collected
+            .iter()
+            .any(|e| matches!(e, NativeEvent::PointerCancel)),
+        "X11 FocusOut MUST NEVER emit PointerCancel mid-click; got {collected:?}"
+    );
+
+    // 2. ButtonPress(1) -> UnmapNotify: UnmapNotify MUST emit PointerCancel because Primary is held.
+    collected.clear();
+    let press2 = ButtonPressEvent { time: 200, ..press };
+    conn.send_event(false, xid, EventMask::BUTTON_PRESS, press2)
+        .expect("send second ButtonPress");
+    conn.unmap_window(xid).expect("unmap X11 window");
+    conn.flush().expect("flush press + unmap");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        win.poll_events(&mut events);
+        collected.append(&mut events);
+        if collected
+            .iter()
+            .any(|e| matches!(e, NativeEvent::PointerCancel))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        collected
+            .iter()
+            .any(|e| matches!(e, NativeEvent::PointerDown(NativeButton::Primary, ..))),
+        "expected PointerDown(Primary) before unmap; got {collected:?}"
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|e| matches!(e, NativeEvent::PointerCancel)),
+        "expected PointerCancel on UnmapNotify while Primary button is held; got {collected:?}"
+    );
 }

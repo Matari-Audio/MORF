@@ -46,8 +46,8 @@ pub use morf::{
     window_resize_grip_with_edges,
 };
 pub use morf_os::native_window::{
-    NativeCursor, NativeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle,
-    WakeHandle, WindowError,
+    NativeButton, NativeCursor, NativeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow,
+    RawSurfaceHandle, WakeHandle, WindowError,
 };
 pub use morf_os::{
     Backdrop, DockEdge, DockOptions, OpenedWindow, Placement, PluginWindowEvent, UserIntent,
