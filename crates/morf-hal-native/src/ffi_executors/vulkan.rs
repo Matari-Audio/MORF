@@ -525,8 +525,6 @@ const COLOR_LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
 const PUSH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
-/// `minStorageBufferOffsetAlignment` is at most 256 on every conformant implementation.
-const SSBO_OFFSET_ALIGN: usize = 256;
 
 #[inline]
 fn vk_err(call: &'static str, result: vk::Result) -> FfiError {
@@ -3962,7 +3960,7 @@ impl VulkanDevice {
         };
         if let Some(&(offset, len)) = ssbo
             .iter()
-            .find(|&&s| s.0 % SSBO_OFFSET_ALIGN != 0 || !ring_end(s))
+            .find(|&&s| s.0 % morf_hal_core::COMPUTE_SSBO_OFFSET_ALIGN != 0 || !ring_end(s))
         {
             return Err(FfiError::UploadOutOfBounds {
                 offset,

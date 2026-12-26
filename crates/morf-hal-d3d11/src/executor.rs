@@ -9,7 +9,7 @@ use morf_hal_core::ffi::{
     DrawCall, FfiError, FfiExecutor, LayerOrigin, PipelineId, RenderPassDesc, ScissorRect,
     SurfaceId, validate_pass_dims, validate_scissor_i32, validate_stroke_window, validate_upload,
 };
-use morf_hal_core::{BackdropBarrier, BlendMode, StrokeDraw};
+use morf_hal_core::{BackdropBarrier, BlendEntry, BlendMode, StrokeDraw};
 
 use crate::abi::{CB_RING_LEN, D3d11Box, D3d11Rect};
 
@@ -261,9 +261,6 @@ impl<B> D3d11CbRing<B> {
     }
 }
 
-/// Shader slot + blend mode pipeline entry (`pass2` is populated for 2-pass `Multiply`).
-pub type D3d11BlendPipe<S> = (Option<u32>, BlendMode, D3d11Pipe<S>, Option<D3d11Pipe<S>>);
-
 /// Live `D3d11Device` context attached to [`D3d11FfiExecutor`].
 pub struct D3d11Context<S: D3d11CmdSink> {
     pub target_tex: S::Texture,
@@ -372,7 +369,7 @@ pub trait D3d11FxHooks<S: D3d11CmdSink> {
 pub struct D3d11FfiExecutor<'a, S: D3d11CmdSink> {
     sink: &'a S,
     pipelines: &'a [D3d11Pipe<S>],
-    blend_pipes: &'a [D3d11BlendPipe<S>],
+    blend_pipes: &'a [BlendEntry<D3d11Pipe<S>>],
     ring_capacity: usize,
     atlases: &'a [(S::Texture, S::Srv, AtlasTextureDesc)],
     cb_ring: &'a mut D3d11CbRing<S::Buffer>,
@@ -434,7 +431,7 @@ impl<'a, S: D3d11CmdSink> D3d11FfiExecutor<'a, S> {
         }
     }
 
-    pub fn set_blend_pipes(&mut self, blend_pipes: &'a [D3d11BlendPipe<S>]) {
+    pub fn set_blend_pipes(&mut self, blend_pipes: &'a [BlendEntry<D3d11Pipe<S>>]) {
         self.blend_pipes = blend_pipes;
     }
 

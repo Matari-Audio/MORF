@@ -4,7 +4,7 @@
 compile_error!("morf-os X11 FFI requires a 64-bit LP64 target");
 
 use super::linux_sys::{
-    POLLERR, POLLHUP, POLLIN, PollFd, Ptr, WakeFd, dlclose, dlopen, dlsym, poll,
+    POLLERR, POLLHUP, POLLIN, PollFd, Ptr, WakeFd, dlclose, dlopen, poll,
     poll_many_fds_detailed_with_disc, poll_two_fds, x11_keysym, x11_mods,
 };
 use super::{
@@ -22,27 +22,6 @@ const _: () = assert!(
         && std::mem::size_of::<c_ulong>() == 8
         && std::mem::size_of::<Ptr>() == 8
 );
-
-macro_rules! sym {
-    ($h:expr, $n:literal, $t:ty) => {{
-        let p = unsafe { dlsym($h, concat!($n, "\0").as_ptr().cast()) };
-        if p.is_null() {
-            unsafe { dlclose($h) };
-            return Err(WindowError::LibraryUnavailable($n));
-        }
-        unsafe { std::mem::transmute::<Ptr, $t>(p) }
-    }};
-}
-macro_rules! opt_sym {
-    ($h:expr, $n:literal, $t:ty) => {{
-        let p = unsafe { dlsym($h, concat!($n, "\0").as_ptr().cast()) };
-        if p.is_null() {
-            None
-        } else {
-            Some(unsafe { std::mem::transmute::<Ptr, $t>(p) })
-        }
-    }};
-}
 
 unsafe extern "C" {
     fn free(ptr: *mut c_void);
@@ -662,89 +641,103 @@ unsafe extern "C" fn x11_ignore_error(_dpy: Ptr, _err: Ptr) -> c_int {
     0
 }
 
-fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
-    let lib = unsafe { dlopen(c"libXrandr.so.2".as_ptr(), 1) };
-    if lib.is_null() {
-        return 60.0;
+linux_symbols! {
+    /// Process-lifetime `libXrandr.so.2` function table shared by refresh-rate and monitor queries.
+    struct XrandrFns {
+        optional get_res_cur:
+            unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources = "XRRGetScreenResourcesCurrent";
+        optional get_res:
+            unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources = "XRRGetScreenResources";
+        required free_res:
+            unsafe extern "C" fn(*mut XrrScreenResources) = "XRRFreeScreenResources";
+        required get_crtc:
+            unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo = "XRRGetCrtcInfo";
+        required free_crtc:
+            unsafe extern "C" fn(*mut XrrCrtcInfo) = "XRRFreeCrtcInfo";
+        optional get_out:
+            unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrOutputInfo = "XRRGetOutputInfo";
+        optional free_out:
+            unsafe extern "C" fn(*mut XrrOutputInfo) = "XRRFreeOutputInfo";
+        optional get_primary:
+            unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong = "XRRGetOutputPrimary";
     }
-    let get_res_cur: Option<unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources> = opt_sym!(
-        lib,
-        "XRRGetScreenResourcesCurrent",
-        unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources
-    );
-    let get_res: Option<unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources> = opt_sym!(
-        lib,
-        "XRRGetScreenResources",
-        unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources
-    );
-    let free_res: Option<unsafe extern "C" fn(*mut XrrScreenResources)> = opt_sym!(
-        lib,
-        "XRRFreeScreenResources",
-        unsafe extern "C" fn(*mut XrrScreenResources)
-    );
-    let get_crtc: Option<
-        unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo,
-    > = opt_sym!(
-        lib,
-        "XRRGetCrtcInfo",
-        unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo
-    );
-    let free_crtc: Option<unsafe extern "C" fn(*mut XrrCrtcInfo)> = opt_sym!(
-        lib,
-        "XRRFreeCrtcInfo",
-        unsafe extern "C" fn(*mut XrrCrtcInfo)
-    );
+}
+
+static XRANDR_FNS: std::sync::OnceLock<Option<XrandrFns>> = std::sync::OnceLock::new();
+
+fn xrandr_fns() -> Option<&'static XrandrFns> {
+    XRANDR_FNS
+        .get_or_init(|| {
+            // Never `dlclose` `libXrandr.so.2`: XRR calls register extension close hooks on the
+            // Xlib `Display`, and unloading the library before `XCloseDisplay` crashes the host.
+            let lib = unsafe { dlopen(c"libXrandr.so.2".as_ptr(), 1) };
+            if lib.is_null() {
+                return None;
+            }
+            unsafe { XrandrFns::load(lib) }.ok()
+        })
+        .as_ref()
+}
+
+fn xrandr_screen_resources(fns: &XrandrFns, dpy: Ptr, root: c_ulong) -> *mut XrrScreenResources {
+    let res = fns
+        .get_res_cur
+        .map_or(null_mut(), |f| unsafe { f(dpy, root) });
+    if res.is_null() {
+        fns.get_res.map_or(null_mut(), |f| unsafe { f(dpy, root) })
+    } else {
+        res
+    }
+}
+
+fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
+    let Some(fns) = xrandr_fns() else {
+        return 60.0;
+    };
     let mut hz = 60.0;
-    if let (Some(fr), Some(gc), Some(fc)) = (free_res, get_crtc, free_crtc) {
-        let res = get_res_cur.map_or(null_mut(), |f| unsafe { f(dpy, root) });
-        let res = if res.is_null() {
-            get_res.map_or(null_mut(), |f| unsafe { f(dpy, root) })
-        } else {
-            res
-        };
-        if !res.is_null() {
-            unsafe {
-                let crtcs = if (*res).ncrtc > 0 && !(*res).crtcs.is_null() {
-                    std::slice::from_raw_parts((*res).crtcs, (*res).ncrtc as usize)
-                } else {
-                    &[]
-                };
-                let modes = if (*res).nmode > 0 && !(*res).modes.is_null() {
-                    std::slice::from_raw_parts((*res).modes, (*res).nmode as usize)
-                } else {
-                    &[]
-                };
-                'outer: for &crtc in crtcs {
-                    let ci = gc(dpy, res, crtc);
-                    if !ci.is_null() {
-                        let (mode_id, active) = (
-                            (*ci).mode,
-                            (*ci).mode != 0 && (*ci).width > 0 && (*ci).height > 0,
-                        );
-                        fc(ci);
-                        if active
-                            && let Some(m) = modes.iter().find(|m| m.id == mode_id)
-                            && m.h_total > 0
-                            && m.v_total > 0
-                            && m.dot_clock > 0
-                        {
-                            let mut rate =
-                                (m.dot_clock as f64) / ((m.h_total as f64) * (m.v_total as f64));
-                            if (m.mode_flags & 0x10) != 0 {
-                                rate *= 2.0;
-                            }
-                            if (m.mode_flags & 0x20) != 0 {
-                                rate *= 0.5;
-                            }
-                            if rate.is_finite() && (20.0..=1000.0).contains(&rate) {
-                                hz = rate;
-                                break 'outer;
-                            }
+    let res = xrandr_screen_resources(fns, dpy, root);
+    if !res.is_null() {
+        unsafe {
+            let crtcs = if (*res).ncrtc > 0 && !(*res).crtcs.is_null() {
+                std::slice::from_raw_parts((*res).crtcs, (*res).ncrtc as usize)
+            } else {
+                &[]
+            };
+            let modes = if (*res).nmode > 0 && !(*res).modes.is_null() {
+                std::slice::from_raw_parts((*res).modes, (*res).nmode as usize)
+            } else {
+                &[]
+            };
+            'outer: for &crtc in crtcs {
+                let ci = (fns.get_crtc)(dpy, res, crtc);
+                if !ci.is_null() {
+                    let (mode_id, active) = (
+                        (*ci).mode,
+                        (*ci).mode != 0 && (*ci).width > 0 && (*ci).height > 0,
+                    );
+                    (fns.free_crtc)(ci);
+                    if active
+                        && let Some(m) = modes.iter().find(|m| m.id == mode_id)
+                        && m.h_total > 0
+                        && m.v_total > 0
+                        && m.dot_clock > 0
+                    {
+                        let mut rate =
+                            (m.dot_clock as f64) / ((m.h_total as f64) * (m.v_total as f64));
+                        if (m.mode_flags & 0x10) != 0 {
+                            rate *= 2.0;
+                        }
+                        if (m.mode_flags & 0x20) != 0 {
+                            rate *= 0.5;
+                        }
+                        if rate.is_finite() && (20.0..=1000.0).contains(&rate) {
+                            hz = rate;
+                            break 'outer;
                         }
                     }
                 }
-                fr(res);
             }
+            (fns.free_res)(res);
         }
     }
     hz
@@ -757,65 +750,17 @@ struct X11Monitor {
 }
 fn query_xrandr_monitors(dpy: Ptr, root: c_ulong) -> Vec<X11Monitor> {
     let mut out = Vec::new();
-    let lib = unsafe { dlopen(c"libXrandr.so.2".as_ptr(), 1) };
-    if lib.is_null() {
-        return out;
-    }
-    let get_res_cur = opt_sym!(
-        lib,
-        "XRRGetScreenResourcesCurrent",
-        unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources
-    );
-    let get_res = opt_sym!(
-        lib,
-        "XRRGetScreenResources",
-        unsafe extern "C" fn(Ptr, c_ulong) -> *mut XrrScreenResources
-    );
-    let free_res = opt_sym!(
-        lib,
-        "XRRFreeScreenResources",
-        unsafe extern "C" fn(*mut XrrScreenResources)
-    );
-    let get_out = opt_sym!(
-        lib,
-        "XRRGetOutputInfo",
-        unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrOutputInfo
-    );
-    let free_out = opt_sym!(
-        lib,
-        "XRRFreeOutputInfo",
-        unsafe extern "C" fn(*mut XrrOutputInfo)
-    );
-    let get_crtc = opt_sym!(
-        lib,
-        "XRRGetCrtcInfo",
-        unsafe extern "C" fn(Ptr, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo
-    );
-    let free_crtc = opt_sym!(
-        lib,
-        "XRRFreeCrtcInfo",
-        unsafe extern "C" fn(*mut XrrCrtcInfo)
-    );
-    let get_primary = opt_sym!(
-        lib,
-        "XRRGetOutputPrimary",
-        unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong
-    );
-    let (Some(fr), Some(go), Some(fo), Some(gc), Some(fc)) =
-        (free_res, get_out, free_out, get_crtc, free_crtc)
-    else {
+    let Some(fns) = xrandr_fns() else {
         return out;
     };
-    let res = get_res_cur.map_or(null_mut(), |f| unsafe { f(dpy, root) });
-    let res = if res.is_null() {
-        get_res.map_or(null_mut(), |f| unsafe { f(dpy, root) })
-    } else {
-        res
+    let (Some(go), Some(fo)) = (fns.get_out, fns.free_out) else {
+        return out;
     };
+    let res = xrandr_screen_resources(fns, dpy, root);
     if res.is_null() {
         return out;
     }
-    let primary = get_primary.map_or(0, |f| unsafe { f(dpy, root) });
+    let primary = fns.get_primary.map_or(0, |f| unsafe { f(dpy, root) });
     unsafe {
         let outputs = if (*res).noutput > 0 && !(*res).outputs.is_null() {
             std::slice::from_raw_parts((*res).outputs, (*res).noutput as usize)
@@ -837,7 +782,7 @@ fn query_xrandr_monitors(dpy: Ptr, root: c_ulong) -> Vec<X11Monitor> {
                 } else {
                     String::new()
                 };
-                let ci = gc(dpy, res, (*oi).crtc);
+                let ci = (fns.get_crtc)(dpy, res, (*oi).crtc);
                 if !ci.is_null() {
                     if (*ci).width > 0 && (*ci).height > 0 {
                         out.push(X11Monitor {
@@ -846,12 +791,12 @@ fn query_xrandr_monitors(dpy: Ptr, root: c_ulong) -> Vec<X11Monitor> {
                             primary: oid == primary,
                         });
                     }
-                    fc(ci);
+                    (fns.free_crtc)(ci);
                 }
             }
             fo(oi);
         }
-        fr(res);
+        (fns.free_res)(res);
     }
     out
 }
@@ -864,37 +809,27 @@ pub(super) fn dock_outputs() -> Vec<String> {
     if lib.is_null() {
         return Vec::new();
     }
-    let run = || -> Result<Vec<String>, WindowError> {
-        let open_dpy = sym!(
-            lib,
-            "XOpenDisplay",
-            unsafe extern "C" fn(*const c_char) -> Ptr
-        );
-        let default_root = sym!(
-            lib,
-            "XDefaultRootWindow",
-            unsafe extern "C" fn(Ptr) -> c_ulong
-        );
-        let close_dpy = sym!(lib, "XCloseDisplay", unsafe extern "C" fn(Ptr) -> c_int);
-        let dpy = unsafe { open_dpy(null()) };
-        if dpy.is_null() {
-            unsafe { dlclose(lib) };
-            return Ok(Vec::new());
-        }
-        let root = unsafe { default_root(dpy) };
-        let mut names = Vec::new();
-        for m in query_xrandr_monitors(dpy, root) {
-            if !m.name.is_empty() && !names.contains(&m.name) {
-                names.push(m.name);
-            }
-        }
-        unsafe {
-            close_dpy(dpy);
-            dlclose(lib);
-        }
-        Ok(names)
+    let Ok(fns) = (unsafe { XlibFns::load(lib) }) else {
+        unsafe { dlclose(lib) };
+        return Vec::new();
     };
-    run().unwrap_or_default()
+    let dpy = unsafe { (fns.open_dpy)(null()) };
+    if dpy.is_null() {
+        unsafe { dlclose(lib) };
+        return Vec::new();
+    }
+    let root = unsafe { (fns.default_root)(dpy) };
+    let mut names = Vec::new();
+    for m in query_xrandr_monitors(dpy, root) {
+        if !m.name.is_empty() && !names.contains(&m.name) {
+            names.push(m.name);
+        }
+    }
+    unsafe {
+        (fns.close_dpy)(dpy);
+        dlclose(lib);
+    }
+    names
 }
 
 fn wm_supports_atom(
@@ -1067,26 +1002,58 @@ struct XcbGetPropertyReply {
     pad0: [u8; 12],
 }
 
+linux_symbols! {
+    struct X11XcbFns {
+        required get_conn: unsafe extern "C" fn(Ptr) -> Ptr = "XGetXCBConnection";
+    }
+}
+
+linux_symbols! {
+    struct XcbCoreFns {
+        required request_check:
+            unsafe extern "C" fn(Ptr, XcbVoidCookie) -> Ptr = "xcb_request_check";
+        required generate_id: unsafe extern "C" fn(Ptr) -> u32 = "xcb_generate_id";
+        required change_property_checked:
+            unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u8, u32, *const c_void) -> XcbVoidCookie =
+            "xcb_change_property_checked";
+        required delete_property_checked:
+            unsafe extern "C" fn(Ptr, u32, u32) -> XcbVoidCookie = "xcb_delete_property_checked";
+        required change_window_attributes_checked:
+            unsafe extern "C" fn(Ptr, u32, u32, *const c_void) -> XcbVoidCookie =
+            "xcb_change_window_attributes_checked";
+        required send_event_checked:
+            unsafe extern "C" fn(Ptr, u8, u32, u32, *const c_char) -> XcbVoidCookie =
+            "xcb_send_event_checked";
+        required set_input_focus_checked:
+            unsafe extern "C" fn(Ptr, u8, u32, u32) -> XcbVoidCookie = "xcb_set_input_focus_checked";
+        required get_property:
+            unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u32, u32) -> XcbGetPropertyCookie =
+            "xcb_get_property";
+        required get_property_reply:
+            unsafe extern "C" fn(Ptr, XcbGetPropertyCookie, *mut Ptr) -> *mut XcbGetPropertyReply =
+            "xcb_get_property_reply";
+        required get_property_value:
+            unsafe extern "C" fn(*const XcbGetPropertyReply) -> *const c_void =
+            "xcb_get_property_value";
+    }
+}
+
+linux_symbols! {
+    struct XcbShmFns {
+        optional shm_attach_checked:
+            unsafe extern "C" fn(Ptr, u32, u32, u8) -> XcbVoidCookie = "xcb_shm_attach_checked";
+        optional shm_detach_checked:
+            unsafe extern "C" fn(Ptr, u32) -> XcbVoidCookie = "xcb_shm_detach_checked";
+    }
+}
+
 /// Process-wide cached `libX11-xcb` / `libxcb` / `libxcb-shm` symbol table.
 ///
 /// Loaded once via `OnceLock` so repeated X11 window opens never increment `dlopen` refcounts.
 struct XcbFns {
     get_conn: unsafe extern "C" fn(Ptr) -> Ptr,
-    request_check: unsafe extern "C" fn(Ptr, XcbVoidCookie) -> Ptr,
-    generate_id: unsafe extern "C" fn(Ptr) -> u32,
-    change_property_checked:
-        unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u8, u32, *const c_void) -> XcbVoidCookie,
-    delete_property_checked: unsafe extern "C" fn(Ptr, u32, u32) -> XcbVoidCookie,
-    change_window_attributes_checked:
-        unsafe extern "C" fn(Ptr, u32, u32, *const c_void) -> XcbVoidCookie,
-    send_event_checked: unsafe extern "C" fn(Ptr, u8, u32, u32, *const c_char) -> XcbVoidCookie,
-    set_input_focus_checked: unsafe extern "C" fn(Ptr, u8, u32, u32) -> XcbVoidCookie,
-    get_property: unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u32, u32) -> XcbGetPropertyCookie,
-    get_property_reply:
-        unsafe extern "C" fn(Ptr, XcbGetPropertyCookie, *mut Ptr) -> *mut XcbGetPropertyReply,
-    get_property_value: unsafe extern "C" fn(*const XcbGetPropertyReply) -> *const c_void,
-    shm_attach_checked: Option<unsafe extern "C" fn(Ptr, u32, u32, u8) -> XcbVoidCookie>,
-    shm_detach_checked: Option<unsafe extern "C" fn(Ptr, u32) -> XcbVoidCookie>,
+    core: XcbCoreFns,
+    shm: Option<XcbShmFns>,
 }
 
 impl XcbFns {
@@ -1095,95 +1062,20 @@ impl XcbFns {
         if x11_xcb.is_null() {
             return None;
         }
-        let get_conn = opt_sym!(
-            x11_xcb,
-            "XGetXCBConnection",
-            unsafe extern "C" fn(Ptr) -> Ptr
-        )?;
+        let get_conn = unsafe { X11XcbFns::load(x11_xcb) }.ok()?.get_conn;
         let xcb = unsafe { dlopen(c"libxcb.so.1".as_ptr(), 1) };
         if xcb.is_null() {
             return None;
         }
+        let core = unsafe { XcbCoreFns::load(xcb) }.ok()?;
         let xcb_shm = unsafe { dlopen(c"libxcb-shm.so.0".as_ptr(), 1) };
-        let (shm_attach_checked, shm_detach_checked) = if xcb_shm.is_null() {
-            (None, None)
-        } else {
-            (
-                opt_sym!(
-                    xcb_shm,
-                    "xcb_shm_attach_checked",
-                    unsafe extern "C" fn(Ptr, u32, u32, u8) -> XcbVoidCookie
-                ),
-                opt_sym!(
-                    xcb_shm,
-                    "xcb_shm_detach_checked",
-                    unsafe extern "C" fn(Ptr, u32) -> XcbVoidCookie
-                ),
-            )
-        };
+        let shm = (!xcb_shm.is_null())
+            .then(|| unsafe { XcbShmFns::load(xcb_shm) }.ok())
+            .flatten();
         Some(Self {
             get_conn,
-            request_check: opt_sym!(
-                xcb,
-                "xcb_request_check",
-                unsafe extern "C" fn(Ptr, XcbVoidCookie) -> Ptr
-            )?,
-            generate_id: opt_sym!(xcb, "xcb_generate_id", unsafe extern "C" fn(Ptr) -> u32)?,
-            change_property_checked: opt_sym!(
-                xcb,
-                "xcb_change_property_checked",
-                unsafe extern "C" fn(
-                    Ptr,
-                    u8,
-                    u32,
-                    u32,
-                    u32,
-                    u8,
-                    u32,
-                    *const c_void,
-                ) -> XcbVoidCookie
-            )?,
-            delete_property_checked: opt_sym!(
-                xcb,
-                "xcb_delete_property_checked",
-                unsafe extern "C" fn(Ptr, u32, u32) -> XcbVoidCookie
-            )?,
-            change_window_attributes_checked: opt_sym!(
-                xcb,
-                "xcb_change_window_attributes_checked",
-                unsafe extern "C" fn(Ptr, u32, u32, *const c_void) -> XcbVoidCookie
-            )?,
-            send_event_checked: opt_sym!(
-                xcb,
-                "xcb_send_event_checked",
-                unsafe extern "C" fn(Ptr, u8, u32, u32, *const c_char) -> XcbVoidCookie
-            )?,
-            set_input_focus_checked: opt_sym!(
-                xcb,
-                "xcb_set_input_focus_checked",
-                unsafe extern "C" fn(Ptr, u8, u32, u32) -> XcbVoidCookie
-            )?,
-            get_property: opt_sym!(
-                xcb,
-                "xcb_get_property",
-                unsafe extern "C" fn(Ptr, u8, u32, u32, u32, u32, u32) -> XcbGetPropertyCookie
-            )?,
-            get_property_reply: opt_sym!(
-                xcb,
-                "xcb_get_property_reply",
-                unsafe extern "C" fn(
-                    Ptr,
-                    XcbGetPropertyCookie,
-                    *mut Ptr,
-                ) -> *mut XcbGetPropertyReply
-            )?,
-            get_property_value: opt_sym!(
-                xcb,
-                "xcb_get_property_value",
-                unsafe extern "C" fn(*const XcbGetPropertyReply) -> *const c_void
-            )?,
-            shm_attach_checked,
-            shm_detach_checked,
+            core,
+            shm,
         })
     }
 }
@@ -1212,7 +1104,7 @@ impl XcbChecked {
     }
 
     fn check(&self, cookie: XcbVoidCookie) -> bool {
-        let err = unsafe { (self.fns.request_check)(self.conn, cookie) };
+        let err = unsafe { (self.fns.core.request_check)(self.conn, cookie) };
         if err.is_null() {
             true
         } else {
@@ -1229,7 +1121,7 @@ impl XcbChecked {
         values: &[u32],
     ) -> bool {
         let cookie = unsafe {
-            (self.fns.change_property_checked)(
+            (self.fns.core.change_property_checked)(
                 self.conn,
                 0, // PropModeReplace
                 window,
@@ -1251,7 +1143,7 @@ impl XcbChecked {
         bytes: &[u8],
     ) -> bool {
         let cookie = unsafe {
-            (self.fns.change_property_checked)(
+            (self.fns.core.change_property_checked)(
                 self.conn,
                 0, // PropModeReplace
                 window,
@@ -1273,7 +1165,7 @@ impl XcbChecked {
         event_wire: &[u8; 32],
     ) -> bool {
         let cookie = unsafe {
-            (self.fns.send_event_checked)(
+            (self.fns.core.send_event_checked)(
                 self.conn,
                 u8::from(propagate),
                 destination,
@@ -1286,12 +1178,13 @@ impl XcbChecked {
 
     fn set_input_focus_checked(&self, revert_to: u8, focus: u32, time: u32) -> bool {
         let cookie =
-            unsafe { (self.fns.set_input_focus_checked)(self.conn, revert_to, focus, time) };
+            unsafe { (self.fns.core.set_input_focus_checked)(self.conn, revert_to, focus, time) };
         self.check(cookie)
     }
 
     fn delete_property_checked(&self, window: u32, property: u32) -> bool {
-        let cookie = unsafe { (self.fns.delete_property_checked)(self.conn, window, property) };
+        let cookie =
+            unsafe { (self.fns.core.delete_property_checked)(self.conn, window, property) };
         self.check(cookie)
     }
 
@@ -1300,7 +1193,7 @@ impl XcbChecked {
         let values = [event_mask];
         // SAFETY: `self.conn` is a live XCB connection and `values` holds 1 `u32` for `XCB_CW_EVENT_MASK`.
         let cookie = unsafe {
-            (self.fns.change_window_attributes_checked)(
+            (self.fns.core.change_window_attributes_checked)(
                 self.conn,
                 window,
                 XCB_CW_EVENT_MASK,
@@ -1311,9 +1204,10 @@ impl XcbChecked {
     }
 
     fn has_property(&self, window: u32, property: u32) -> bool {
-        let cookie = unsafe { (self.fns.get_property)(self.conn, 0, window, property, 0, 0, 4) };
+        let cookie =
+            unsafe { (self.fns.core.get_property)(self.conn, 0, window, property, 0, 0, 4) };
         let mut err: Ptr = null_mut();
-        let reply = unsafe { (self.fns.get_property_reply)(self.conn, cookie, &raw mut err) };
+        let reply = unsafe { (self.fns.core.get_property_reply)(self.conn, cookie, &raw mut err) };
         if !err.is_null() {
             unsafe { free(err) };
         }
@@ -1335,10 +1229,11 @@ impl XcbChecked {
         ty: u32,
         long_length: u32,
     ) -> Option<Vec<u32>> {
-        let cookie =
-            unsafe { (self.fns.get_property)(self.conn, 0, window, property, ty, 0, long_length) };
+        let cookie = unsafe {
+            (self.fns.core.get_property)(self.conn, 0, window, property, ty, 0, long_length)
+        };
         let mut err: Ptr = null_mut();
-        let reply = unsafe { (self.fns.get_property_reply)(self.conn, cookie, &raw mut err) };
+        let reply = unsafe { (self.fns.core.get_property_reply)(self.conn, cookie, &raw mut err) };
         if !err.is_null() {
             unsafe { free(err) };
         }
@@ -1348,7 +1243,7 @@ impl XcbChecked {
         let result = unsafe {
             let r = &*reply;
             if r.ty == ty && r.format == 32 && r.value_len > 0 {
-                let ptr = (self.fns.get_property_value)(reply).cast::<u32>();
+                let ptr = (self.fns.core.get_property_value)(reply).cast::<u32>();
                 if ptr.is_null() {
                     None
                 } else {
@@ -1363,8 +1258,8 @@ impl XcbChecked {
     }
 
     fn shm_attach_checked(&self, shmid: u32, read_only: bool) -> Option<u32> {
-        let attach = self.fns.shm_attach_checked?;
-        let seg = unsafe { (self.fns.generate_id)(self.conn) };
+        let attach = self.fns.shm.as_ref()?.shm_attach_checked?;
+        let seg = unsafe { (self.fns.core.generate_id)(self.conn) };
         if seg == 0 {
             return None;
         }
@@ -1373,7 +1268,7 @@ impl XcbChecked {
     }
 
     fn shm_detach_checked(&self, seg: u32) -> bool {
-        let Some(detach) = self.fns.shm_detach_checked else {
+        let Some(detach) = self.fns.shm.as_ref().and_then(|s| s.shm_detach_checked) else {
             return false;
         };
         let cookie = unsafe { detach(self.conn, seg) };
@@ -1452,80 +1347,44 @@ pub(super) fn encode_xcb_key_event(
     buf
 }
 
-struct XShmFns {
-    create_image: unsafe extern "C" fn(
-        Ptr,
-        Ptr,
-        c_uint,
-        c_int,
-        *mut c_char,
-        *mut XShmSegmentInfo,
-        c_uint,
-        c_uint,
-    ) -> *mut XImage,
-    put_image: unsafe extern "C" fn(
-        Ptr,
-        c_ulong,
-        Ptr,
-        *mut XImage,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_uint,
-        c_uint,
-        c_int,
-    ) -> c_int,
+linux_symbols! {
+    struct XShmFns {
+        required query: unsafe extern "C" fn(Ptr) -> c_int = "XShmQueryExtension";
+        required create_image: unsafe extern "C" fn(
+            Ptr,
+            Ptr,
+            c_uint,
+            c_int,
+            *mut c_char,
+            *mut XShmSegmentInfo,
+            c_uint,
+            c_uint,
+        ) -> *mut XImage = "XShmCreateImage";
+        required put_image: unsafe extern "C" fn(
+            Ptr,
+            c_ulong,
+            Ptr,
+            *mut XImage,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            c_int,
+        ) -> c_int = "XShmPutImage";
+    }
 }
 
 impl XShmFns {
-    fn load(dpy: Ptr) -> Option<Self> {
+    fn open(dpy: Ptr) -> Option<Self> {
         // Never dlclose libXext after registering extension hooks on `dpy`.
         let lib = unsafe { dlopen(c"libXext.so.6".as_ptr(), 1) };
         if lib.is_null() {
             return None;
         }
-        let query = opt_sym!(
-            lib,
-            "XShmQueryExtension",
-            unsafe extern "C" fn(Ptr) -> c_int
-        )?;
-        if unsafe { query(dpy) } == 0 {
-            return None;
-        }
-        Some(Self {
-            create_image: opt_sym!(
-                lib,
-                "XShmCreateImage",
-                unsafe extern "C" fn(
-                    Ptr,
-                    Ptr,
-                    c_uint,
-                    c_int,
-                    *mut c_char,
-                    *mut XShmSegmentInfo,
-                    c_uint,
-                    c_uint,
-                ) -> *mut XImage
-            )?,
-            put_image: opt_sym!(
-                lib,
-                "XShmPutImage",
-                unsafe extern "C" fn(
-                    Ptr,
-                    c_ulong,
-                    Ptr,
-                    *mut XImage,
-                    c_int,
-                    c_int,
-                    c_int,
-                    c_int,
-                    c_uint,
-                    c_uint,
-                    c_int,
-                ) -> c_int
-            )?,
-        })
+        let fns = unsafe { Self::load(lib) }.ok()?;
+        (unsafe { (fns.query)(dpy) } != 0).then_some(fns)
     }
 }
 
@@ -1803,6 +1662,183 @@ impl X11ModTracker {
     }
 }
 
+linux_symbols! {
+    #[derive(Copy, Clone)]
+    struct XlibFns {
+        required open_dpy: unsafe extern "C" fn(*const c_char) -> Ptr = "XOpenDisplay";
+        required default_root: unsafe extern "C" fn(Ptr) -> c_ulong = "XDefaultRootWindow";
+        required default_screen: unsafe extern "C" fn(Ptr) -> c_int = "XDefaultScreen";
+        required default_depth: unsafe extern "C" fn(Ptr, c_int) -> c_int = "XDefaultDepth";
+        required default_visual: unsafe extern "C" fn(Ptr, c_int) -> Ptr = "XDefaultVisual";
+        required create_win: unsafe extern "C" fn(
+            Ptr,
+            c_ulong,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            c_uint,
+            c_ulong,
+            c_ulong,
+        ) -> c_ulong = "XCreateSimpleWindow";
+        optional create_window: unsafe extern "C" fn(
+            Ptr,
+            c_ulong,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            c_uint,
+            c_int,
+            c_uint,
+            Ptr,
+            c_ulong,
+            *mut XSetWindowAttributes,
+        ) -> c_ulong = "XCreateWindow";
+        optional match_visual:
+            unsafe extern "C" fn(Ptr, c_int, c_int, c_int, *mut XVisualInfo) -> c_int =
+            "XMatchVisualInfo";
+        optional create_cmap:
+            unsafe extern "C" fn(Ptr, c_ulong, Ptr, c_int) -> c_ulong = "XCreateColormap";
+        optional free_cmap: unsafe extern "C" fn(Ptr, c_ulong) -> c_int = "XFreeColormap";
+        required select_input: unsafe extern "C" fn(Ptr, c_ulong, c_long) -> c_int = "XSelectInput";
+        required map_win: unsafe extern "C" fn(Ptr, c_ulong) -> c_int = "XMapWindow";
+        optional unmap_win: unsafe extern "C" fn(Ptr, c_ulong) -> c_int = "XUnmapWindow";
+        required create_gc: unsafe extern "C" fn(Ptr, c_ulong, c_ulong, Ptr) -> Ptr = "XCreateGC";
+        required free_gc: unsafe extern "C" fn(Ptr, Ptr) -> c_int = "XFreeGC";
+        required pending: unsafe extern "C" fn(Ptr) -> c_int = "XPending";
+        required next_event: unsafe extern "C" fn(Ptr, Ptr) -> c_int = "XNextEvent";
+        optional peek_event: unsafe extern "C" fn(Ptr, Ptr) -> c_int = "XPeekEvent";
+        required create_image: unsafe extern "C" fn(
+            Ptr,
+            Ptr,
+            c_uint,
+            c_int,
+            c_int,
+            *mut c_char,
+            c_uint,
+            c_uint,
+            c_int,
+            c_int,
+        ) -> *mut XImage = "XCreateImage";
+        required put_image: unsafe extern "C" fn(
+            Ptr,
+            c_ulong,
+            Ptr,
+            *mut XImage,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+        ) -> c_int = "XPutImage";
+        required flush: unsafe extern "C" fn(Ptr) -> c_int = "XFlush";
+        required resize_win:
+            unsafe extern "C" fn(Ptr, c_ulong, c_uint, c_uint) -> c_int = "XResizeWindow";
+        optional move_resize_win:
+            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int =
+            "XMoveResizeWindow";
+        optional move_win: unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int) -> c_int = "XMoveWindow";
+        required destroy_win: unsafe extern "C" fn(Ptr, c_ulong) -> c_int = "XDestroyWindow";
+        required close_dpy: unsafe extern "C" fn(Ptr) -> c_int = "XCloseDisplay";
+        required connection_number: unsafe extern "C" fn(Ptr) -> c_int = "XConnectionNumber";
+        optional get_attrs:
+            unsafe extern "C" fn(Ptr, c_ulong, *mut XWindowAttributes) -> c_int =
+            "XGetWindowAttributes";
+        optional change_attrs:
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong, *mut XSetWindowAttributes) -> c_int =
+            "XChangeWindowAttributes";
+        optional rm_string: unsafe extern "C" fn(Ptr) -> *const c_char = "XResourceManagerString";
+        optional lookup_string:
+            unsafe extern "C" fn(Ptr, *mut c_char, c_int, *mut c_ulong, Ptr) -> c_int =
+            "XLookupString";
+        optional utf8_lookup_string: Xutf8LookupStringFn = "Xutf8LookupString";
+        optional filter_event: unsafe extern "C" fn(Ptr, c_ulong) -> c_int = "XFilterEvent";
+        optional open_im:
+            unsafe extern "C" fn(Ptr, Ptr, *mut c_char, *mut c_char) -> Ptr = "XOpenIM";
+        optional create_ic: XCreateIcFn = "XCreateIC";
+        optional get_im_values:
+            unsafe extern "C" fn(Ptr, ...) -> *mut c_char = "XGetIMValues";
+        optional set_ic_focus: unsafe extern "C" fn(Ptr) = "XSetICFocus";
+        optional unset_ic_focus: unsafe extern "C" fn(Ptr) = "XUnsetICFocus";
+        optional reset_ic: unsafe extern "C" fn(Ptr) -> *mut c_char = "Xutf8ResetIC" | "XmbResetIC";
+        optional destroy_ic: unsafe extern "C" fn(Ptr) = "XDestroyIC";
+        optional close_im: unsafe extern "C" fn(Ptr) -> c_int = "XCloseIM";
+        optional set_ic_values: XSetIcValuesFn = "XSetICValues";
+        optional va_create_nested_list: XVaCreateNestedListFn = "XVaCreateNestedList";
+        optional set_wm_normal_hints:
+            unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints) = "XSetWMNormalHints";
+        optional get_wm_normal_hints:
+            unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int =
+            "XGetWMNormalHints";
+        optional set_input_focus:
+            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int = "XSetInputFocus";
+        optional set_error_handler:
+            unsafe extern "C" fn(XErrorHandler) -> XErrorHandler = "XSetErrorHandler";
+        optional sync: unsafe extern "C" fn(Ptr, c_int) -> c_int = "XSync";
+        optional intern_atom:
+            unsafe extern "C" fn(Ptr, *const c_char, c_int) -> c_ulong = "XInternAtom";
+        optional set_sel_owner:
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong) -> c_int = "XSetSelectionOwner";
+        optional get_sel_owner: unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong = "XGetSelectionOwner";
+        optional convert_sel:
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int =
+            "XConvertSelection";
+        optional change_prop: unsafe extern "C" fn(
+            Ptr,
+            c_ulong,
+            c_ulong,
+            c_ulong,
+            c_int,
+            c_int,
+            *const u8,
+            c_int,
+        ) -> c_int = "XChangeProperty";
+        optional delete_prop:
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int = "XDeleteProperty";
+        optional get_win_prop: XGetWindowPropertyFn = "XGetWindowProperty";
+        optional xfree: unsafe extern "C" fn(Ptr) -> c_int = "XFree";
+        optional send_event:
+            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_long, Ptr) -> c_int = "XSendEvent";
+        optional check_typed_win_event:
+            unsafe extern "C" fn(Ptr, c_ulong, c_int, Ptr) -> c_int = "XCheckTypedWindowEvent";
+        optional keysym_to_keycode:
+            unsafe extern "C" fn(Ptr, c_ulong) -> u8 = "XKeysymToKeycode";
+        optional translate_coords: unsafe extern "C" fn(
+            Ptr,
+            c_ulong,
+            c_ulong,
+            c_int,
+            c_int,
+            *mut c_int,
+            *mut c_int,
+            *mut c_ulong,
+        ) -> c_int = "XTranslateCoordinates";
+        optional query_tree: unsafe extern "C" fn(
+            Ptr,
+            c_ulong,
+            *mut c_ulong,
+            *mut c_ulong,
+            *mut *mut c_ulong,
+            *mut c_uint,
+        ) -> c_int = "XQueryTree";
+        optional set_transient_for:
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int = "XSetTransientForHint";
+        optional set_background:
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int = "XSetWindowBackground";
+        optional create_font_cursor:
+            unsafe extern "C" fn(Ptr, c_uint) -> c_ulong = "XCreateFontCursor";
+        optional define_cursor:
+            unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int = "XDefineCursor";
+        optional undefine_cursor:
+            unsafe extern "C" fn(Ptr, c_ulong) -> c_int = "XUndefineCursor";
+        optional free_cursor: unsafe extern "C" fn(Ptr, c_ulong) -> c_int = "XFreeCursor";
+        optional ungrab_pointer:
+            unsafe extern "C" fn(Ptr, c_ulong) -> c_int = "XUngrabPointer";
+    }
+}
+
 pub(super) struct X11Window {
     lib: Ptr,
     dpy: Ptr,
@@ -1888,101 +1924,7 @@ pub(super) struct X11Window {
     xic: Ptr,
     ime_state: *mut X11ImeState,
     // Resolved libX11 symbols
-    pending: unsafe extern "C" fn(Ptr) -> c_int,
-    next_event: unsafe extern "C" fn(Ptr, Ptr) -> c_int,
-    peek_event: Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>,
-    create_image: unsafe extern "C" fn(
-        Ptr,
-        Ptr,
-        c_uint,
-        c_int,
-        c_int,
-        *mut c_char,
-        c_uint,
-        c_uint,
-        c_int,
-        c_int,
-    ) -> *mut XImage,
-    put_image: unsafe extern "C" fn(
-        Ptr,
-        c_ulong,
-        Ptr,
-        *mut XImage,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_uint,
-        c_uint,
-    ) -> c_int,
-    flush: unsafe extern "C" fn(Ptr) -> c_int,
-    resize_win: unsafe extern "C" fn(Ptr, c_ulong, c_uint, c_uint) -> c_int,
-    move_resize_win:
-        Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int>,
-    map_win: unsafe extern "C" fn(Ptr, c_ulong) -> c_int,
-    unmap_win: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_int>,
-    free_gc: unsafe extern "C" fn(Ptr, Ptr) -> c_int,
-    destroy_win: unsafe extern "C" fn(Ptr, c_ulong) -> c_int,
-    close_dpy: unsafe extern "C" fn(Ptr) -> c_int,
-    connection_number: unsafe extern "C" fn(Ptr) -> c_int,
-    get_attrs: Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XWindowAttributes) -> c_int>,
-    lookup_string:
-        Option<unsafe extern "C" fn(Ptr, *mut c_char, c_int, *mut c_ulong, Ptr) -> c_int>,
-    utf8_lookup_string: Option<Xutf8LookupStringFn>,
-    filter_event: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_int>,
-    set_ic_focus: Option<unsafe extern "C" fn(Ptr)>,
-    unset_ic_focus: Option<unsafe extern "C" fn(Ptr)>,
-    reset_ic: Option<unsafe extern "C" fn(Ptr) -> *mut c_char>,
-    destroy_ic: Option<unsafe extern "C" fn(Ptr)>,
-    close_im: Option<unsafe extern "C" fn(Ptr) -> c_int>,
-    set_ic_values: Option<XSetIcValuesFn>,
-    va_create_nested_list: Option<XVaCreateNestedListFn>,
-    set_wm_normal_hints: Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints)>,
-    get_wm_normal_hints:
-        Option<unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int>,
-    set_input_focus: Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int>,
-    set_error_handler: Option<unsafe extern "C" fn(XErrorHandler) -> XErrorHandler>,
-    sync: Option<unsafe extern "C" fn(Ptr, c_int) -> c_int>,
-    set_sel_owner: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong) -> c_int>,
-    get_sel_owner: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong>,
-    convert_sel:
-        Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int>,
-    change_prop: Option<
-        unsafe extern "C" fn(
-            Ptr,
-            c_ulong,
-            c_ulong,
-            c_ulong,
-            c_int,
-            c_int,
-            *const u8,
-            c_int,
-        ) -> c_int,
-    >,
-    delete_prop: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int>,
-    get_win_prop: Option<XGetWindowPropertyFn>,
-    xfree: Option<unsafe extern "C" fn(Ptr) -> c_int>,
-    send_event: Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, c_long, Ptr) -> c_int>,
-    check_typed_win_event: Option<unsafe extern "C" fn(Ptr, c_ulong, c_int, Ptr) -> c_int>,
-    keysym_to_keycode: Option<unsafe extern "C" fn(Ptr, c_ulong) -> u8>,
-    rm_string: Option<unsafe extern "C" fn(Ptr) -> *const c_char>,
-    translate_coords: Option<
-        unsafe extern "C" fn(
-            Ptr,
-            c_ulong,
-            c_ulong,
-            c_int,
-            c_int,
-            *mut c_int,
-            *mut c_int,
-            *mut c_ulong,
-        ) -> c_int,
-    >,
-    create_font_cursor: Option<unsafe extern "C" fn(Ptr, c_uint) -> c_ulong>,
-    define_cursor: Option<unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int>,
-    undefine_cursor: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_int>,
-    free_cursor: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_int>,
-    ungrab_pointer: Option<unsafe extern "C" fn(Ptr, c_ulong) -> c_int>,
+    fns: XlibFns,
 }
 
 impl std::fmt::Debug for X11Window {
@@ -2045,40 +1987,22 @@ impl X11Window {
         let blur = self.intern(b"_KDE_NET_WM_BLUR_BEHIND_REGION\0");
         if blur != 0 {
             if granted == crate::Backdrop::Frosted
-                && let Some(cp) = self.change_prop
+                && let Some(cp) = self.fns.change_prop
             {
                 unsafe { cp(self.dpy, self.win, blur, 6, 32, 0, null(), 0) };
             } else if granted != crate::Backdrop::Frosted
-                && let Some(dp) = self.delete_prop
+                && let Some(dp) = self.fns.delete_prop
             {
                 unsafe { dp(self.dpy, self.win, blur) };
             }
-            unsafe { (self.flush)(self.dpy) };
+            unsafe { (self.fns.flush)(self.dpy) };
         }
         self.granted_backdrop = granted;
         granted
     }
 
-    fn init_xim(
-        lib: Ptr,
-        dpy: Ptr,
-        win: c_ulong,
-        xfree: Option<unsafe extern "C" fn(Ptr) -> c_int>,
-        ime_state: *mut X11ImeState,
-    ) -> (Ptr, Ptr) {
-        let open_im = opt_sym!(
-            lib,
-            "XOpenIM",
-            unsafe extern "C" fn(Ptr, Ptr, *mut c_char, *mut c_char) -> Ptr
-        );
-        let create_ic = opt_sym!(lib, "XCreateIC", XCreateIcFn);
-        let get_im_values = opt_sym!(
-            lib,
-            "XGetIMValues",
-            unsafe extern "C" fn(Ptr, ...) -> *mut c_char
-        );
-        let va_list = opt_sym!(lib, "XVaCreateNestedList", XVaCreateNestedListFn);
-        let (Some(open_im), Some(create_ic)) = (open_im, create_ic) else {
+    fn init_xim(fns: &XlibFns, dpy: Ptr, win: c_ulong, ime_state: *mut X11ImeState) -> (Ptr, Ptr) {
+        let (Some(open_im), Some(create_ic)) = (fns.open_im, fns.create_ic) else {
             return (null_mut(), null_mut());
         };
         let xim = unsafe { open_im(dpy, null_mut(), null_mut(), null_mut()) };
@@ -2087,7 +2011,7 @@ impl X11Window {
         }
 
         let mut callback_style: Option<c_ulong> = None;
-        if let Some(giv) = get_im_values {
+        if let Some(giv) = fns.get_im_values {
             let mut styles: *mut XimStyles = null_mut();
             let err = unsafe {
                 giv(
@@ -2115,7 +2039,7 @@ impl X11Window {
                             }
                         }
                     }
-                    if let Some(xf) = xfree {
+                    if let Some(xf) = fns.xfree {
                         xf(styles.cast());
                     }
                 }
@@ -2124,7 +2048,7 @@ impl X11Window {
 
         let mut xic = null_mut();
         if let Some(style) = callback_style
-            && let Some(va) = va_list
+            && let Some(va) = fns.va_create_nested_list
         {
             let start_cb = XimCallback {
                 client_data: ime_state.cast(),
@@ -2176,7 +2100,7 @@ impl X11Window {
                         null::<c_void>(),
                     )
                 };
-                if let Some(xf) = xfree {
+                if let Some(xf) = fns.xfree {
                     unsafe { xf(preedit_attr) };
                 }
             }
@@ -2219,340 +2143,43 @@ impl X11Window {
         if lib.is_null() {
             return Err(WindowError::LibraryUnavailable("libX11.so.6"));
         }
-        let (open_dpy, default_root, default_screen) = (
-            sym!(
-                lib,
-                "XOpenDisplay",
-                unsafe extern "C" fn(*const c_char) -> Ptr
-            ),
-            sym!(
-                lib,
-                "XDefaultRootWindow",
-                unsafe extern "C" fn(Ptr) -> c_ulong
-            ),
-            sym!(lib, "XDefaultScreen", unsafe extern "C" fn(Ptr) -> c_int),
-        );
-        let (default_depth, default_visual) = (
-            sym!(
-                lib,
-                "XDefaultDepth",
-                unsafe extern "C" fn(Ptr, c_int) -> c_int
-            ),
-            sym!(
-                lib,
-                "XDefaultVisual",
-                unsafe extern "C" fn(Ptr, c_int) -> Ptr
-            ),
-        );
-        let create_win = sym!(
-            lib,
-            "XCreateSimpleWindow",
-            unsafe extern "C" fn(
-                Ptr,
-                c_ulong,
-                c_int,
-                c_int,
-                c_uint,
-                c_uint,
-                c_uint,
-                c_ulong,
-                c_ulong,
-            ) -> c_ulong
-        );
-        let create_window = opt_sym!(
-            lib,
-            "XCreateWindow",
-            unsafe extern "C" fn(
-                Ptr,
-                c_ulong,
-                c_int,
-                c_int,
-                c_uint,
-                c_uint,
-                c_uint,
-                c_int,
-                c_uint,
-                Ptr,
-                c_ulong,
-                *mut XSetWindowAttributes,
-            ) -> c_ulong
-        );
-        let match_visual = opt_sym!(
-            lib,
-            "XMatchVisualInfo",
-            unsafe extern "C" fn(Ptr, c_int, c_int, c_int, *mut XVisualInfo) -> c_int
-        );
-        let create_cmap = opt_sym!(
-            lib,
-            "XCreateColormap",
-            unsafe extern "C" fn(Ptr, c_ulong, Ptr, c_int) -> c_ulong
-        );
-        let free_cmap = opt_sym!(
-            lib,
-            "XFreeColormap",
-            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
-        );
-        let (select_input, map_win, create_gc, free_gc) = (
-            sym!(
-                lib,
-                "XSelectInput",
-                unsafe extern "C" fn(Ptr, c_ulong, c_long) -> c_int
-            ),
-            sym!(
-                lib,
-                "XMapWindow",
-                unsafe extern "C" fn(Ptr, c_ulong) -> c_int
-            ),
-            sym!(
-                lib,
-                "XCreateGC",
-                unsafe extern "C" fn(Ptr, c_ulong, c_ulong, Ptr) -> Ptr
-            ),
-            sym!(lib, "XFreeGC", unsafe extern "C" fn(Ptr, Ptr) -> c_int),
-        );
-        let unmap_win = opt_sym!(
-            lib,
-            "XUnmapWindow",
-            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
-        );
-        let (pending, next_event, flush) = (
-            sym!(lib, "XPending", unsafe extern "C" fn(Ptr) -> c_int),
-            sym!(lib, "XNextEvent", unsafe extern "C" fn(Ptr, Ptr) -> c_int),
-            sym!(lib, "XFlush", unsafe extern "C" fn(Ptr) -> c_int),
-        );
-        let peek_event = opt_sym!(lib, "XPeekEvent", unsafe extern "C" fn(Ptr, Ptr) -> c_int);
-        let create_image = sym!(
-            lib,
-            "XCreateImage",
-            unsafe extern "C" fn(
-                Ptr,
-                Ptr,
-                c_uint,
-                c_int,
-                c_int,
-                *mut c_char,
-                c_uint,
-                c_uint,
-                c_int,
-                c_int,
-            ) -> *mut XImage
-        );
-        let put_image = sym!(
-            lib,
-            "XPutImage",
-            unsafe extern "C" fn(
-                Ptr,
-                c_ulong,
-                Ptr,
-                *mut XImage,
-                c_int,
-                c_int,
-                c_int,
-                c_int,
-                c_uint,
-                c_uint,
-            ) -> c_int
-        );
-        let (resize_win, destroy_win, close_dpy, connection_number) = (
-            sym!(
-                lib,
-                "XResizeWindow",
-                unsafe extern "C" fn(Ptr, c_ulong, c_uint, c_uint) -> c_int
-            ),
-            sym!(
-                lib,
-                "XDestroyWindow",
-                unsafe extern "C" fn(Ptr, c_ulong) -> c_int
-            ),
-            sym!(lib, "XCloseDisplay", unsafe extern "C" fn(Ptr) -> c_int),
-            sym!(lib, "XConnectionNumber", unsafe extern "C" fn(Ptr) -> c_int),
-        );
-        let move_resize_win = opt_sym!(
-            lib,
-            "XMoveResizeWindow",
-            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int
-        );
-        let get_attrs = opt_sym!(
-            lib,
-            "XGetWindowAttributes",
-            unsafe extern "C" fn(Ptr, c_ulong, *mut XWindowAttributes) -> c_int
-        );
-        let change_attrs = opt_sym!(
-            lib,
-            "XChangeWindowAttributes",
-            unsafe extern "C" fn(Ptr, c_ulong, c_ulong, *mut XSetWindowAttributes) -> c_int
-        );
-        let rm_string = opt_sym!(
-            lib,
-            "XResourceManagerString",
-            unsafe extern "C" fn(Ptr) -> *const c_char
-        );
-        let lookup_string = opt_sym!(
-            lib,
-            "XLookupString",
-            unsafe extern "C" fn(Ptr, *mut c_char, c_int, *mut c_ulong, Ptr) -> c_int
-        );
-        let utf8_lookup_string = opt_sym!(lib, "Xutf8LookupString", Xutf8LookupStringFn);
-        let filter_event = opt_sym!(
-            lib,
-            "XFilterEvent",
-            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
-        );
-        let set_ic_focus = opt_sym!(lib, "XSetICFocus", unsafe extern "C" fn(Ptr));
-        let unset_ic_focus = opt_sym!(lib, "XUnsetICFocus", unsafe extern "C" fn(Ptr));
-        let reset_ic = opt_sym!(
-            lib,
-            "Xutf8ResetIC",
-            unsafe extern "C" fn(Ptr) -> *mut c_char
-        )
-        .or_else(|| opt_sym!(lib, "XmbResetIC", unsafe extern "C" fn(Ptr) -> *mut c_char));
-        let destroy_ic = opt_sym!(lib, "XDestroyIC", unsafe extern "C" fn(Ptr));
-        let close_im = opt_sym!(lib, "XCloseIM", unsafe extern "C" fn(Ptr) -> c_int);
-        let set_ic_values = opt_sym!(lib, "XSetICValues", XSetIcValuesFn);
-        let va_create_nested_list = opt_sym!(lib, "XVaCreateNestedList", XVaCreateNestedListFn);
-        let set_wm_normal_hints = opt_sym!(
-            lib,
-            "XSetWMNormalHints",
-            unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints)
-        );
-        let get_wm_normal_hints = opt_sym!(
-            lib,
-            "XGetWMNormalHints",
-            unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int
-        );
-        let set_input_focus = opt_sym!(
-            lib,
-            "XSetInputFocus",
-            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int
-        );
-        let set_error_handler = opt_sym!(
-            lib,
-            "XSetErrorHandler",
-            unsafe extern "C" fn(XErrorHandler) -> XErrorHandler
-        );
-        let sync = opt_sym!(lib, "XSync", unsafe extern "C" fn(Ptr, c_int) -> c_int);
-        let intern_atom = opt_sym!(
-            lib,
-            "XInternAtom",
-            unsafe extern "C" fn(Ptr, *const c_char, c_int) -> c_ulong
-        );
-        let set_sel_owner = opt_sym!(
-            lib,
-            "XSetSelectionOwner",
-            unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong) -> c_int
-        );
-        let get_sel_owner = opt_sym!(
-            lib,
-            "XGetSelectionOwner",
-            unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong
-        );
-        let convert_sel = opt_sym!(
-            lib,
-            "XConvertSelection",
-            unsafe extern "C" fn(Ptr, c_ulong, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int
-        );
-        let change_prop = opt_sym!(
-            lib,
-            "XChangeProperty",
-            unsafe extern "C" fn(
-                Ptr,
-                c_ulong,
-                c_ulong,
-                c_ulong,
-                c_int,
-                c_int,
-                *const u8,
-                c_int,
-            ) -> c_int
-        );
-        let delete_prop = opt_sym!(
-            lib,
-            "XDeleteProperty",
-            unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int
-        );
-        let get_win_prop = opt_sym!(lib, "XGetWindowProperty", XGetWindowPropertyFn);
-        let xfree = opt_sym!(lib, "XFree", unsafe extern "C" fn(Ptr) -> c_int);
-        let send_event = opt_sym!(
-            lib,
-            "XSendEvent",
-            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_long, Ptr) -> c_int
-        );
-        let check_typed_win_event = opt_sym!(
-            lib,
-            "XCheckTypedWindowEvent",
-            unsafe extern "C" fn(Ptr, c_ulong, c_int, Ptr) -> c_int
-        );
-        let keysym_to_keycode = opt_sym!(
-            lib,
-            "XKeysymToKeycode",
-            unsafe extern "C" fn(Ptr, c_ulong) -> u8
-        );
-        let translate_coords = opt_sym!(
-            lib,
-            "XTranslateCoordinates",
-            unsafe extern "C" fn(
-                Ptr,
-                c_ulong,
-                c_ulong,
-                c_int,
-                c_int,
-                *mut c_int,
-                *mut c_int,
-                *mut c_ulong,
-            ) -> c_int
-        );
-        let create_font_cursor = opt_sym!(
-            lib,
-            "XCreateFontCursor",
-            unsafe extern "C" fn(Ptr, c_uint) -> c_ulong
-        );
-        let define_cursor = opt_sym!(
-            lib,
-            "XDefineCursor",
-            unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int
-        );
-        let undefine_cursor = opt_sym!(
-            lib,
-            "XUndefineCursor",
-            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
-        );
-        let free_cursor = opt_sym!(
-            lib,
-            "XFreeCursor",
-            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
-        );
-        let ungrab_pointer = opt_sym!(
-            lib,
-            "XUngrabPointer",
-            unsafe extern "C" fn(Ptr, c_ulong) -> c_int
-        );
+        let fns = match unsafe { XlibFns::load(lib) } {
+            Ok(fns) => fns,
+            Err(err) => {
+                unsafe { dlclose(lib) };
+                return Err(err);
+            }
+        };
 
-        let dpy = unsafe { open_dpy(null()) };
+        let dpy = unsafe { (fns.open_dpy)(null()) };
         if dpy.is_null() {
             unsafe { dlclose(lib) };
             return Err(WindowError::DisplayOpenFailed);
         }
-        let screen = unsafe { default_screen(dpy) };
+        let screen = unsafe { (fns.default_screen)(dpy) };
         let (mut depth, mut visual, mut colormap) = (
-            c_uint::try_from(unsafe { default_depth(dpy, screen) }).unwrap_or(24),
-            unsafe { default_visual(dpy, screen) },
+            c_uint::try_from(unsafe { (fns.default_depth)(dpy, screen) }).unwrap_or(24),
+            unsafe { (fns.default_visual)(dpy, screen) },
             0 as c_ulong,
         );
         let parent = c_ulong::from(parent_xid);
         let os_dpi = if parent != 0 {
             1.0
         } else {
-            rm_string.map_or(1.0, |f| parse_xft_dpi(unsafe { f(dpy) }))
+            fns.rm_string
+                .map_or(1.0, |f| parse_xft_dpi(unsafe { f(dpy) }))
         };
         let scale = os_dpi;
         if parent == 0 && logical_size {
             w = (f64::from(w) * scale).round().max(1.0) as u32;
             h = (f64::from(h) * scale).round().max(1.0) as u32;
         }
-        let root_win = unsafe { default_root(dpy) };
+        let root_win = unsafe { (fns.default_root)(dpy) };
         let refresh_hz = query_xrandr_refresh_hz(dpy, root_win);
-        let intern =
-            |name: &[u8]| intern_atom.map_or(0, |f| unsafe { f(dpy, name.as_ptr().cast(), 0) });
+        let intern = |name: &[u8]| {
+            fns.intern_atom
+                .map_or(0, |f| unsafe { f(dpy, name.as_ptr().cast(), 0) })
+        };
         let (
             atom_clipboard,
             atom_utf8,
@@ -2621,7 +2248,7 @@ impl X11Window {
             let mut clamped =
                 crate::shell::DockOptions::new(opts.edge, opts.thickness_px, opts.output.clone());
             clamped.namespace = opts.namespace.clone();
-            if let Some(ga) = get_attrs {
+            if let Some(ga) = fns.get_attrs {
                 let mut rattrs: XWindowAttributes = unsafe { std::mem::zeroed() };
                 if unsafe { ga(dpy, root_win, &mut rattrs) } != 0
                     && rattrs.width > 0
@@ -2643,8 +2270,8 @@ impl X11Window {
             let wm_supports_strut = wm_supports_atom(
                 dpy,
                 root_win,
-                get_win_prop,
-                xfree,
+                fns.get_win_prop,
+                fns.xfree,
                 intern(b"_NET_SUPPORTED\0"),
                 atom_strut_partial,
             );
@@ -2680,7 +2307,7 @@ impl X11Window {
         }
         let mut parent_depth_visual: Option<(c_int, Ptr)> = None;
         let root = if parent != 0 {
-            if let Some(ga) = get_attrs {
+            if let Some(ga) = fns.get_attrs {
                 let mut attrs: XWindowAttributes = unsafe { std::mem::zeroed() };
                 if unsafe { ga(dpy, parent, &mut attrs) } != 0 {
                     if attrs.width > 0 && attrs.height > 0 {
@@ -2695,8 +2322,10 @@ impl X11Window {
         };
         let cm_name = format!("_NET_WM_CM_S{screen}\0");
         let cm_atom = intern(cm_name.as_bytes());
-        let has_cm =
-            cm_atom != 0 && get_sel_owner.is_some_and(|gso| unsafe { gso(dpy, cm_atom) } != 0);
+        let has_cm = cm_atom != 0
+            && fns
+                .get_sel_owner
+                .is_some_and(|gso| unsafe { gso(dpy, cm_atom) } != 0);
         let want_argb32 = x11_want_argb32(parent, argb32, has_cm);
         let win = if parent != 0 {
             match select_embedded_visual_policy(parent_depth_visual) {
@@ -2706,10 +2335,11 @@ impl X11Window {
                 } => {
                     depth = parent_depth;
                     visual = parent_visual;
-                    unsafe { create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
+                    unsafe { (fns.create_win)(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
                 }
                 EmbeddedVisualPolicy::Explicit24BitTrueColor => {
-                    let target_visual = match_visual
+                    let target_visual = fns
+                        .match_visual
                         .and_then(|mv| {
                             let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
                             (unsafe { mv(dpy, screen, 24, 4, &mut vi) } != 0
@@ -2726,10 +2356,10 @@ impl X11Window {
                                 *visual = p_visual;
                             }
                         }
-                        unsafe { create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
+                        unsafe { (fns.create_win)(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
                     };
                     if let (Some(cw), Some(cc), Some(tv)) =
-                        (create_window, create_cmap, target_visual)
+                        (fns.create_window, fns.create_cmap, target_visual)
                     {
                         let cmap = unsafe { cc(dpy, root_win, tv, 0) };
                         if cmap != 0 {
@@ -2766,7 +2396,7 @@ impl X11Window {
                     }
                 }
                 EmbeddedVisualPolicy::DefaultSimple => unsafe {
-                    create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
+                    (fns.create_win)(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
                 },
             }
         } else {
@@ -2775,7 +2405,7 @@ impl X11Window {
                                           visual: &mut Ptr,
                                           colormap: &mut c_ulong|
              -> Option<c_ulong> {
-                let (cw, mv, cc) = (create_window?, match_visual?, create_cmap?);
+                let (cw, mv, cc) = (fns.create_window?, fns.match_visual?, fns.create_cmap?);
                 let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
                 if unsafe { mv(dpy, screen, target_depth, 4, &mut vi) } == 0 || vi.visual.is_null()
                 {
@@ -2828,44 +2458,44 @@ impl X11Window {
                                 .flatten()
                         })
                         .unwrap_or_else(|| unsafe {
-                            create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
+                            (fns.create_win)(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
                         })
                 }
                 StandaloneVisualPolicy::Explicit24BitTrueColor => {
                     create_explicit_visual(24, &mut depth, &mut visual, &mut colormap)
                         .unwrap_or_else(|| unsafe {
-                            create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
+                            (fns.create_win)(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
                         })
                 }
                 StandaloneVisualPolicy::InheritRoot => unsafe {
-                    create_win(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
+                    (fns.create_win)(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
                 },
             }
         };
         if win == 0 {
             if colormap != 0
-                && let Some(fc) = free_cmap
+                && let Some(fc) = fns.free_cmap
             {
                 unsafe { fc(dpy, colormap) };
             }
             unsafe {
-                close_dpy(dpy);
+                (fns.close_dpy)(dpy);
                 dlclose(lib)
             };
             return Err(WindowError::WindowCreateFailed);
         }
         if colormap == 0
-            && let Some(ca) = change_attrs
+            && let Some(ca) = fns.change_attrs
         {
             let mut swa: XSetWindowAttributes = unsafe { std::mem::zeroed() };
             swa.bit_gravity = 1;
             unsafe { ca(dpy, win, 0x10, &mut swa) };
         }
         let xdnd_proxy_win = if parent != 0 {
-            let pw = unsafe { create_win(dpy, root_win, -100, -100, 1, 1, 0, 0, 0) };
+            let pw = unsafe { (fns.create_win)(dpy, root_win, -100, -100, 1, 1, 0, 0, 0) };
             if pw != 0
                 && xdnd[0] != 0
-                && let Some(cp) = change_prop
+                && let Some(cp) = fns.change_prop
             {
                 let ver: c_ulong = 5;
                 let atom_ty = if atom_atom != 0 { atom_atom } else { 4 };
@@ -2899,7 +2529,7 @@ impl X11Window {
             0
         };
         if xdnd[0] != 0
-            && let Some(cp) = change_prop
+            && let Some(cp) = fns.change_prop
         {
             let ver: c_ulong = 5;
             unsafe {
@@ -2917,7 +2547,7 @@ impl X11Window {
         }
         if parent == 0
             && atom_wm_protocols != 0
-            && let Some(cp) = change_prop
+            && let Some(cp) = fns.change_prop
         {
             let mut protocols = [0 as c_ulong; 2];
             let mut count = 0usize;
@@ -2948,7 +2578,7 @@ impl X11Window {
         }
         if parent != 0
             && atom_xembed_info != 0
-            && let Some(cp) = change_prop
+            && let Some(cp) = fns.change_prop
         {
             // XEmbed v0 with XEMBED_MAPPED (1 << 0) so XEmbed-capable hosts deliver focus/activation.
             let info: [c_ulong; 2] = [0, 1];
@@ -2968,7 +2598,7 @@ impl X11Window {
         }
         if parent == 0 && dock_options.is_some() {
             let atom_ty = if atom_atom != 0 { atom_atom } else { 4 };
-            if let Some(cp) = change_prop {
+            if let Some(cp) = fns.change_prop {
                 let motif = intern(b"_MOTIF_WM_HINTS\0");
                 if motif != 0 {
                     let hints: [c_ulong; 5] = [2, 0, 0, 0, 0];
@@ -3022,7 +2652,7 @@ impl X11Window {
                                 unsafe {
                                     cp(dpy, win, atom_strut, 6, 32, 0, s32.as_ptr().cast(), 4)
                                 };
-                            } else if let Some(dp) = delete_prop {
+                            } else if let Some(dp) = fns.delete_prop {
                                 unsafe { dp(dpy, win, atom_strut) };
                             }
                         }
@@ -3063,48 +2693,48 @@ impl X11Window {
                     set_fallback_position_hints(
                         dpy,
                         win,
-                        set_wm_normal_hints,
+                        fns.set_wm_normal_hints,
                         (pos.0, pos.1, w, h),
                     );
                 }
             }
-            if let Some(mrw) = move_resize_win {
+            if let Some(mrw) = fns.move_resize_win {
                 unsafe { mrw(dpy, win, pos.0, pos.1, w, h) };
             }
         }
-        let gc = unsafe { create_gc(dpy, win, 0, null_mut()) };
+        let gc = unsafe { (fns.create_gc)(dpy, win, 0, null_mut()) };
         if gc.is_null() {
-            unsafe { destroy_win(dpy, win) };
+            unsafe { (fns.destroy_win)(dpy, win) };
             if colormap != 0
-                && let Some(fc) = free_cmap
+                && let Some(fc) = fns.free_cmap
             {
                 unsafe { fc(dpy, colormap) };
             }
             unsafe {
-                close_dpy(dpy);
+                (fns.close_dpy)(dpy);
                 dlclose(lib)
             };
             return Err(WindowError::WindowCreateFailed);
         }
         unsafe {
-            select_input(dpy, win, 0x0062_807F);
+            (fns.select_input)(dpy, win, 0x0062_807F);
             if parent != 0 {
-                select_input(dpy, parent, 0x0002_0000);
+                (fns.select_input)(dpy, parent, 0x0002_0000);
             }
             if parent == 0 && root_win != 0 && root_win != win {
-                select_input(dpy, root_win, 0x0040_0000);
+                (fns.select_input)(dpy, root_win, 0x0040_0000);
             }
-            map_win(dpy, win);
-            if let Some(xsync) = sync {
+            (fns.map_win)(dpy, win);
+            if let Some(xsync) = fns.sync {
                 xsync(dpy, 0);
             } else {
-                flush(dpy);
+                (fns.flush)(dpy);
             }
         }
         let xcb = XcbChecked::load(dpy);
-        let shm_fns = XShmFns::load(dpy);
+        let shm_fns = XShmFns::open(dpy);
         let ime_state = Box::into_raw(Box::new(X11ImeState::new()));
-        let (xim, xic) = Self::init_xim(lib, dpy, win, xfree, ime_state);
+        let (xim, xic) = Self::init_xim(&fns, dpy, win, ime_state);
         let mut this = Self {
             lib,
             dpy,
@@ -3189,53 +2819,7 @@ impl X11Window {
             xim,
             xic,
             ime_state,
-            pending,
-            next_event,
-            peek_event,
-            create_image,
-            put_image,
-            flush,
-            resize_win,
-            move_resize_win,
-            map_win,
-            unmap_win,
-            free_gc,
-            destroy_win,
-            close_dpy,
-            connection_number,
-            get_attrs,
-            lookup_string,
-            utf8_lookup_string,
-            filter_event,
-            set_ic_focus,
-            unset_ic_focus,
-            reset_ic,
-            destroy_ic,
-            close_im,
-            set_ic_values,
-            va_create_nested_list,
-            set_wm_normal_hints,
-            get_wm_normal_hints,
-            set_input_focus,
-            set_error_handler,
-            sync,
-            set_sel_owner,
-            get_sel_owner,
-            convert_sel,
-            change_prop,
-            delete_prop,
-            get_win_prop,
-            xfree,
-            send_event,
-            check_typed_win_event,
-            keysym_to_keycode,
-            rm_string,
-            translate_coords,
-            create_font_cursor,
-            define_cursor,
-            undefine_cursor,
-            free_cursor,
-            ungrab_pointer,
+            fns,
         };
         if this.parent != 0 {
             this.install_xdnd_proxy();
@@ -3244,12 +2828,9 @@ impl X11Window {
     }
 
     fn intern(&self, name: &[u8]) -> c_ulong {
-        let f = opt_sym!(
-            self.lib,
-            "XInternAtom",
-            unsafe extern "C" fn(Ptr, *const c_char, c_int) -> c_ulong
-        );
-        f.map_or(0, |ia| unsafe { ia(self.dpy, name.as_ptr().cast(), 0) })
+        self.fns
+            .intern_atom
+            .map_or(0, |ia| unsafe { ia(self.dpy, name.as_ptr().cast(), 0) })
     }
     fn top_level_ancestor(&self) -> c_ulong {
         let mut cur = if self.parent != 0 {
@@ -3257,18 +2838,7 @@ impl X11Window {
         } else {
             self.win
         };
-        let Some(qt) = opt_sym!(
-            self.lib,
-            "XQueryTree",
-            unsafe extern "C" fn(
-                Ptr,
-                c_ulong,
-                *mut c_ulong,
-                *mut c_ulong,
-                *mut *mut c_ulong,
-                *mut c_uint,
-            ) -> c_int
-        ) else {
+        let Some(qt) = self.fns.query_tree else {
             return cur;
         };
         for _ in 0..32 {
@@ -3277,7 +2847,7 @@ impl X11Window {
                 break;
             }
             if !ch.is_null()
-                && let Some(xf) = self.xfree
+                && let Some(xf) = self.fns.xfree
             {
                 unsafe { xf(ch.cast()) };
             }
@@ -3293,20 +2863,16 @@ impl X11Window {
         let cm_atom = self.intern(cm_name.as_bytes());
         let has_cm = cm_atom != 0
             && self
+                .fns
                 .get_sel_owner
                 .is_some_and(|gso| unsafe { gso(self.dpy, cm_atom) } != 0);
         let has_argb = has_cm
-            && opt_sym!(
-                self.lib,
-                "XMatchVisualInfo",
-                unsafe extern "C" fn(Ptr, c_int, c_int, c_int, *mut XVisualInfo) -> c_int
-            )
-            .is_some_and(|mv| {
+            && self.fns.match_visual.is_some_and(|mv| {
                 let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
                 unsafe { mv(self.dpy, self.screen, 32, 4, &mut vi) != 0 }
             });
         let mut has_blur = false;
-        if has_argb && let (Some(gwp), Some(xf)) = (self.get_win_prop, self.xfree) {
+        if has_argb && let (Some(gwp), Some(xf)) = (self.fns.get_win_prop, self.fns.xfree) {
             let (sup, blur) = (
                 self.intern(b"_NET_SUPPORTED\0"),
                 self.intern(b"_KDE_NET_WM_BLUR_BEHIND_REGION\0"),
@@ -3354,13 +2920,13 @@ impl X11Window {
         }
         if visible {
             unsafe {
-                (self.map_win)(self.dpy, self.win);
-                (self.flush)(self.dpy);
+                (self.fns.map_win)(self.dpy, self.win);
+                (self.fns.flush)(self.dpy);
             }
-        } else if let Some(um) = self.unmap_win {
+        } else if let Some(um) = self.fns.unmap_win {
             unsafe {
                 um(self.dpy, self.win);
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
         }
     }
@@ -3372,7 +2938,7 @@ impl X11Window {
         let user_time = self.intern(b"_NET_WM_USER_TIME\0");
         if user_time != 0
             && intent.time_ms() != 0
-            && let Some(cp) = self.change_prop
+            && let Some(cp) = self.fns.change_prop
         {
             let t = c_ulong::from(intent.time_ms());
             unsafe {
@@ -3389,7 +2955,7 @@ impl X11Window {
             };
         }
         if active != 0
-            && let Some(se) = self.send_event
+            && let Some(se) = self.fns.send_event
         {
             let mut cm = XClientMessageEvent {
                 ev_type: 33,
@@ -3409,7 +2975,7 @@ impl X11Window {
                     0x0018_0000,
                     (&mut cm as *mut XClientMessageEvent).cast(),
                 );
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
             return true;
         }
@@ -3433,7 +2999,7 @@ impl X11Window {
         let mut ex = 0;
         let mut ey = 0;
         let mut ch = 0 as c_ulong;
-        if let Some(tc) = self.translate_coords {
+        if let Some(tc) = self.fns.translate_coords {
             unsafe {
                 tc(
                     self.dpy,
@@ -3476,15 +3042,11 @@ impl X11Window {
         child.set_title(&req.title);
         let host_top = self.top_level_ancestor();
         if host_top != 0
-            && let Some(stf) = opt_sym!(
-                child.lib,
-                "XSetTransientForHint",
-                unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int
-            )
+            && let Some(stf) = child.fns.set_transient_for
         {
             unsafe { stf(child.dpy, child.win, host_top) };
         }
-        if let Some(cp) = child.change_prop {
+        if let Some(cp) = child.fns.change_prop {
             let (wtype, util) = (
                 child.intern(b"_NET_WM_WINDOW_TYPE\0"),
                 child.intern(b"_NET_WM_WINDOW_TYPE_UTILITY\0"),
@@ -3505,7 +3067,7 @@ impl X11Window {
             }
             let _ = child.set_backdrop(granted);
         }
-        if let Some(snh) = child.set_wm_normal_hints {
+        if let Some(snh) = child.fns.set_wm_normal_hints {
             let (min_pw, min_ph) = (
                 (f64::from(req.min_size.0.max(1)) * s).round() as c_int,
                 (f64::from(req.min_size.1.max(1)) * s).round() as c_int,
@@ -3524,7 +3086,7 @@ impl X11Window {
         if req.focus {
             let _ = child.focus(intent);
         }
-        unsafe { (child.flush)(child.dpy) };
+        unsafe { (child.fns.flush)(child.dpy) };
         Ok((child, granted))
     }
 
@@ -3545,22 +3107,17 @@ impl X11Window {
     }
 
     fn set_background_black(&self) {
-        let set_bg = opt_sym!(
-            self.lib,
-            "XSetWindowBackground",
-            unsafe extern "C" fn(Ptr, c_ulong, c_ulong) -> c_int
-        );
-        if let Some(f) = set_bg {
+        if let Some(f) = self.fns.set_background {
             // Opaque black on 32-bit ARGB (0xFF00_0000); on 24-bit TrueColor the high byte is ignored.
             unsafe {
                 f(self.dpy, self.win, 0xFF00_0000 as c_ulong);
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
         }
     }
 
     fn disable_maximize(&self) {
-        let Some(cp) = self.change_prop else {
+        let Some(cp) = self.fns.change_prop else {
             return;
         };
         let motif = self.intern(b"_MOTIF_WM_HINTS\0");
@@ -3582,12 +3139,12 @@ impl X11Window {
                 hints.as_ptr().cast(),
                 5,
             );
-            (self.flush)(self.dpy);
+            (self.fns.flush)(self.dpy);
         }
     }
 
     fn apply_standalone_size_hints(&self) {
-        let Some(snh) = self.set_wm_normal_hints else {
+        let Some(snh) = self.fns.set_wm_normal_hints else {
             return;
         };
         let mut hints: XSizeHints = unsafe { std::mem::zeroed() };
@@ -3655,35 +3212,21 @@ impl X11Window {
         }
         unsafe {
             snh(self.dpy, self.win, &mut hints);
-            if let Some(xsync) = self.sync {
+            if let Some(xsync) = self.fns.sync {
                 xsync(self.dpy, 0);
             } else {
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
         }
     }
 
     pub(super) fn center_child(&self) {
-        let query_tree = opt_sym!(
-            self.lib,
-            "XQueryTree",
-            unsafe extern "C" fn(
-                Ptr,
-                c_ulong,
-                *mut c_ulong,
-                *mut c_ulong,
-                *mut *mut c_ulong,
-                *mut c_uint,
-            ) -> c_int
-        );
-        let move_win = opt_sym!(
-            self.lib,
-            "XMoveWindow",
-            unsafe extern "C" fn(Ptr, c_ulong, c_int, c_int) -> c_int
-        );
-        let (Some(qt), Some(mw), Some(ga), Some(xf)) =
-            (query_tree, move_win, self.get_attrs, self.xfree)
-        else {
+        let (Some(qt), Some(mw), Some(ga), Some(xf)) = (
+            self.fns.query_tree,
+            self.fns.move_win,
+            self.fns.get_attrs,
+            self.fns.xfree,
+        ) else {
             return;
         };
         unsafe {
@@ -3722,7 +3265,7 @@ impl X11Window {
             let y = (outer_a.height - child_a.height).max(0) / 2;
             if child_a.x != x || child_a.y != y {
                 mw(self.dpy, child, x, y);
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
         }
     }
@@ -3731,12 +3274,12 @@ impl X11Window {
         if self.destroyed || self.disconnected {
             return;
         }
-        let Some(snh) = self.set_wm_normal_hints else {
+        let Some(snh) = self.fns.set_wm_normal_hints else {
             return;
         };
         let mut hints: XSizeHints = unsafe { std::mem::zeroed() };
         let mut supplied: c_long = 0;
-        if let Some(gnh) = self.get_wm_normal_hints {
+        if let Some(gnh) = self.fns.get_wm_normal_hints {
             unsafe {
                 let _ = gnh(self.dpy, self.win, &mut hints, &mut supplied);
             }
@@ -3755,10 +3298,10 @@ impl X11Window {
         }
         unsafe {
             snh(self.dpy, self.win, &mut hints);
-            if let Some(xsync) = self.sync {
+            if let Some(xsync) = self.fns.sync {
                 xsync(self.dpy, 0);
             } else {
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
         }
     }
@@ -3771,7 +3314,7 @@ impl X11Window {
         (self.cur_w, self.cur_h)
     }
     pub(super) fn event_fd(&self) -> Option<c_int> {
-        let fd = unsafe { (self.connection_number)(self.dpy) };
+        let fd = unsafe { (self.fns.connection_number)(self.dpy) };
         (fd >= 0).then_some(fd)
     }
     pub(super) fn last_input_stamp(&self) -> (u32, u32) {
@@ -3781,7 +3324,7 @@ impl X11Window {
         if self.destroyed || self.disconnected {
             return;
         }
-        if let Some(cp) = self.change_prop {
+        if let Some(cp) = self.fns.change_prop {
             if self.atom_net_wm_name != 0 && self.atom_utf8 != 0 {
                 unsafe {
                     cp(
@@ -3807,7 +3350,7 @@ impl X11Window {
                     title.as_ptr(),
                     title.len() as c_int,
                 );
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
         }
     }
@@ -3820,7 +3363,7 @@ impl X11Window {
         let mut phys: Option<(i32, i32, u32, u32)> = None;
         if self.atom_workarea != 0
             && self.root_win != 0
-            && let (Some(gwp), Some(xf)) = (self.get_win_prop, self.xfree)
+            && let (Some(gwp), Some(xf)) = (self.fns.get_win_prop, self.fns.xfree)
         {
             let (mut ty, mut fmt, mut n, mut after, mut prop) = (0, 0, 0, 0, null_mut());
             if unsafe {
@@ -3858,7 +3401,7 @@ impl X11Window {
         }
         if phys.is_none()
             && self.root_win != 0
-            && let Some(ga) = self.get_attrs
+            && let Some(ga) = self.fns.get_attrs
         {
             let mut attrs: XWindowAttributes = unsafe { std::mem::zeroed() };
             if unsafe { ga(self.dpy, self.root_win, &mut attrs) } != 0
@@ -3888,10 +3431,10 @@ impl X11Window {
         }
     }
     fn delete_clip_prop(&self) {
-        if let Some(dp) = self.delete_prop {
+        if let Some(dp) = self.fns.delete_prop {
             unsafe {
                 dp(self.dpy, self.win, self.atom_prop);
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
         }
     }
@@ -3929,9 +3472,11 @@ impl X11Window {
         if self.xic.is_null() {
             return;
         }
-        let (Some(set_ic), Some(va), Some(xf)) =
-            (self.set_ic_values, self.va_create_nested_list, self.xfree)
-        else {
+        let (Some(set_ic), Some(va), Some(xf)) = (
+            self.fns.set_ic_values,
+            self.fns.va_create_nested_list,
+            self.fns.xfree,
+        ) else {
             return;
         };
         let s = self.scale_factor();
@@ -3959,12 +3504,12 @@ impl X11Window {
                 );
                 xf(preedit_attr);
             }
-            (self.flush)(self.dpy);
+            (self.fns.flush)(self.dpy);
         }
     }
 
     fn read_root_scale(&self) -> Option<f64> {
-        if let (Some(gwp), Some(xf)) = (self.get_win_prop, self.xfree)
+        if let (Some(gwp), Some(xf)) = (self.fns.get_win_prop, self.fns.xfree)
             && self.atom_rm != 0
             && self.root_win != 0
         {
@@ -4003,7 +3548,8 @@ impl X11Window {
                 }
             }
         }
-        self.rm_string
+        self.fns
+            .rm_string
             .map(|f| parse_xft_dpi(unsafe { f(self.dpy) }))
     }
 
@@ -4017,7 +3563,7 @@ impl X11Window {
             req.target
         };
         let mut notify_prop = 0u32;
-        unsafe { (self.flush)(self.dpy) };
+        unsafe { (self.fns.flush)(self.dpy) };
         if req.selection == self.atom_clipboard && self.atom_clipboard != 0 {
             if req.target == self.atom_targets && self.atom_targets != 0 {
                 let targets = [self.atom_targets as u32, self.atom_utf8 as u32, 31u32];
@@ -4060,7 +3606,7 @@ impl X11Window {
         if self.destroyed || self.disconnected || self.atom_clipboard == 0 {
             return self.clipboard.clone();
         }
-        if let Some(gso) = self.get_sel_owner {
+        if let Some(gso) = self.fns.get_sel_owner {
             let owner = unsafe { gso(self.dpy, self.atom_clipboard) };
             if owner == self.win {
                 return self.clipboard.clone();
@@ -4070,10 +3616,10 @@ impl X11Window {
             }
         }
         let (Some(cs), Some(ctwe), Some(gwp), Some(xf)) = (
-            self.convert_sel,
-            self.check_typed_win_event,
-            self.get_win_prop,
-            self.xfree,
+            self.fns.convert_sel,
+            self.fns.check_typed_win_event,
+            self.fns.get_win_prop,
+            self.fns.xfree,
         ) else {
             return self.clipboard.clone();
         };
@@ -4089,7 +3635,7 @@ impl X11Window {
         targets[target_count] = XA_STRING;
         target_count += 1;
         let mut ev = XEventBuf([0; 48]);
-        let fd = unsafe { (self.connection_number)(self.dpy) };
+        let fd = unsafe { (self.fns.connection_number)(self.dpy) };
         let atoms = self.clipboard_atoms();
         for &target in &targets[..target_count] {
             unsafe {
@@ -4101,7 +3647,7 @@ impl X11Window {
                     self.win,
                     0,
                 );
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
             let rejected = loop {
@@ -4156,7 +3702,7 @@ impl X11Window {
                     }
                     unsafe {
                         xf(prop.cast());
-                        (self.flush)(self.dpy);
+                        (self.fns.flush)(self.dpy);
                     }
                     let mut incr = IncrAssembler::new(atoms);
                     let incr_deadline =
@@ -4206,7 +3752,7 @@ impl X11Window {
                                 let step = incr.push_chunk(c_ty, c_fmt, chunk);
                                 unsafe {
                                     xf(c_prop.cast());
-                                    (self.flush)(self.dpy);
+                                    (self.fns.flush)(self.dpy);
                                 }
                                 match step {
                                     Ok(true) => continue,
@@ -4253,11 +3799,11 @@ impl X11Window {
             return false;
         }
         if self.atom_clipboard != 0
-            && let Some(sso) = self.set_sel_owner
+            && let Some(sso) = self.fns.set_sel_owner
         {
             unsafe {
                 sso(self.dpy, self.atom_clipboard, self.win, 0);
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
         }
         true
@@ -4271,7 +3817,7 @@ impl X11Window {
         if self.destroyed || self.disconnected || self.parent == 0 {
             return;
         }
-        let (Some(xcb), Some(k2c)) = (self.xcb.as_ref(), self.keysym_to_keycode) else {
+        let (Some(xcb), Some(k2c)) = (self.xcb.as_ref(), self.fns.keysym_to_keycode) else {
             return;
         };
         let kc = unsafe { k2c(self.dpy, x11_key_to_keysym(key)) };
@@ -4296,7 +3842,7 @@ impl X11Window {
             state,
             true,
         );
-        unsafe { (self.flush)(self.dpy) };
+        unsafe { (self.fns.flush)(self.dpy) };
         let _ = xcb.send_event_checked(
             false,
             self.parent as u32,
@@ -4332,14 +3878,14 @@ impl X11Window {
             key.state as u16,
             key.same_screen != 0,
         );
-        unsafe { (self.flush)(self.dpy) };
+        unsafe { (self.fns.flush)(self.dpy) };
         let _ = xcb.send_event_checked(true, self.parent as u32, mask, &wire);
     }
     fn set_input_focus_window(&self, target: c_ulong, timestamp: u32) {
         const REVERT_TO_PARENT: u8 = 2;
         if let Some(xcb) = self.xcb.as_ref() {
             // SAFETY: `self.dpy` is a live X11 display handle; flush pending Xlib requests before XCB.
-            unsafe { (self.flush)(self.dpy) };
+            unsafe { (self.fns.flush)(self.dpy) };
             let _ = xcb.set_input_focus_checked(REVERT_TO_PARENT, target as u32, timestamp);
             return;
         }
@@ -4350,9 +3896,11 @@ impl X11Window {
         if self.parent != 0 {
             return;
         }
-        let (Some(f), Some(seh), Some(xsync)) =
-            (self.set_input_focus, self.set_error_handler, self.sync)
-        else {
+        let (Some(f), Some(seh), Some(xsync)) = (
+            self.fns.set_input_focus,
+            self.fns.set_error_handler,
+            self.fns.sync,
+        ) else {
             return;
         };
         let _guard = X11_FALLBACK_ERR_LOCK
@@ -4378,7 +3926,7 @@ impl X11Window {
         }
         if let Some(xcb) = self.xcb.as_ref() {
             // SAFETY: `self.dpy` is a live X11 display handle; flush pending Xlib requests before XCB.
-            unsafe { (self.flush)(self.dpy) };
+            unsafe { (self.fns.flush)(self.dpy) };
             let _ = xcb.select_input_checked(target as u32, mask as u32);
         }
         // Never fall back to `XSetErrorHandler` + `XSelectInput`: this helper targets embedded
@@ -4395,9 +3943,9 @@ impl X11Window {
             self.last_input_time,
         );
         if let Some(xcb) = self.xcb.as_ref() {
-            unsafe { (self.flush)(self.dpy) };
+            unsafe { (self.fns.flush)(self.dpy) };
             let _ = xcb.send_event_checked(false, self.parent as u32, 0, &wire);
-        } else if let Some(se) = self.send_event {
+        } else if let Some(se) = self.fns.send_event {
             let mut cm = XClientMessageEvent {
                 ev_type: 33,
                 serial: 0,
@@ -4422,7 +3970,7 @@ impl X11Window {
                     0,
                     (&mut cm as *mut XClientMessageEvent).cast(),
                 );
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
         }
     }
@@ -4434,13 +3982,13 @@ impl X11Window {
 
     fn reset_xic_preedit(&mut self) {
         if !self.xic.is_null()
-            && let Some(reset_fn) = self.reset_ic
+            && let Some(reset_fn) = self.fns.reset_ic
         {
             // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`; any non-null buffer
             // returned by `Xutf8ResetIC` / `XmbResetIC` is Xlib-allocated and freed via `XFree`.
             let buf = unsafe { reset_fn(self.xic) };
             if !buf.is_null()
-                && let Some(xf) = self.xfree
+                && let Some(xf) = self.fns.xfree
             {
                 unsafe { xf(buf.cast()) };
             }
@@ -4454,7 +4002,7 @@ impl X11Window {
 
     fn focus_gained(&mut self) {
         if !self.xic.is_null()
-            && let Some(f) = self.set_ic_focus
+            && let Some(f) = self.fns.set_ic_focus
         {
             // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
             unsafe { f(self.xic) };
@@ -4466,7 +4014,7 @@ impl X11Window {
         // X11 FocusOut MUST NEVER cancel held pointer buttons (X11 mid-click invariant).
         self.reset_input(ResetReason::FocusLost);
         if !self.xic.is_null()
-            && let Some(f) = self.unset_ic_focus
+            && let Some(f) = self.fns.unset_ic_focus
         {
             // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
             unsafe { f(self.xic) };
@@ -4538,13 +4086,13 @@ impl X11Window {
         if let Some(old) = self.outbound_drag.take() {
             let _ = old.supersede(conn);
         }
-        if let Some(ungrab) = self.ungrab_pointer {
+        if let Some(ungrab) = self.fns.ungrab_pointer {
             unsafe { ungrab(self.dpy, c_ulong::from(press.time)) };
         }
-        if let Some(sync) = self.sync {
+        if let Some(sync) = self.fns.sync {
             unsafe { sync(self.dpy, 0) };
         } else {
-            unsafe { (self.flush)(self.dpy) };
+            unsafe { (self.fns.flush)(self.dpy) };
         }
         match ticket.start_x11(conn, origin, press) {
             Ok(session) => {
@@ -4636,8 +4184,8 @@ impl X11Window {
         // stalled in Xlib's output buffer before `poll()`, then check Xlib's userspace queue.
         // SAFETY: `self.dpy` is live while `!self.destroyed && !self.disconnected`.
         unsafe {
-            (self.flush)(self.dpy);
-            (self.pending)(self.dpy) > 0
+            (self.fns.flush)(self.dpy);
+            (self.fns.pending)(self.dpy) > 0
         }
     }
 
@@ -4678,7 +4226,7 @@ impl X11Window {
         if self.destroyed || self.disconnected {
             return false;
         }
-        let dpy_fd = unsafe { (self.connection_number)(self.dpy) };
+        let dpy_fd = unsafe { (self.fns.connection_number)(self.dpy) };
         if self.outbound_drag.is_some()
             && let Some(conn) = &self.x11rb_conn
         {
@@ -4735,7 +4283,7 @@ impl X11Window {
         };
         let wire =
             encode_xcb_client_message_32(target as u32, msg_type as u32, data.map(|w| w as u32));
-        unsafe { (self.flush)(self.dpy) };
+        unsafe { (self.fns.flush)(self.dpy) };
         let _ = xcb.send_event_checked(false, target as u32, 0, &wire);
     }
     fn uninstall_xdnd_proxy(&mut self) {
@@ -4754,7 +4302,7 @@ impl X11Window {
                         .get_property_u32_vec(top, proxy, 33, 1)
                         .is_some_and(|vals| vals.first().copied() == Some(target));
                 if still_ours {
-                    unsafe { (self.flush)(self.dpy) };
+                    unsafe { (self.fns.flush)(self.dpy) };
                     if proxy != 0 {
                         let _ = xcb.delete_property_checked(top, proxy);
                     }
@@ -4806,7 +4354,7 @@ impl X11Window {
         let top_u32 = top as u32;
         let proxy_u32 = proxy as u32;
         let aware_u32 = aware as u32;
-        unsafe { (self.flush)(self.dpy) };
+        unsafe { (self.fns.flush)(self.dpy) };
         // Per XDND v5 proxy spec, both the top-level wrapper and dedicated proxy window
         // carry `XdndProxy = target` (`xdnd_proxy_win`), keeping direct `self.win` drops
         // distinguishable from toplevel-proxied XWayland/compositor drops.
@@ -4854,7 +4402,7 @@ impl X11Window {
         if type_list == 0 {
             return 0;
         }
-        unsafe { (self.flush)(self.dpy) };
+        unsafe { (self.fns.flush)(self.dpy) };
         let Some(list) = xcb.get_property_u32_vec(src as u32, type_list as u32, 4, 256) else {
             return 0;
         };
@@ -4873,10 +4421,10 @@ impl X11Window {
         is_peek: bool,
     ) -> Vec<String> {
         let (Some(cs), Some(ctwe), Some(gwp), Some(xf)) = (
-            self.convert_sel,
-            self.check_typed_win_event,
-            self.get_win_prop,
-            self.xfree,
+            self.fns.convert_sel,
+            self.fns.check_typed_win_event,
+            self.fns.get_win_prop,
+            self.fns.xfree,
         ) else {
             return Vec::new();
         };
@@ -4891,7 +4439,7 @@ impl X11Window {
         // focus/selection settles.
         let delays: &[u64] = if is_peek { &[0] } else { &[0, 15, 30, 50] };
         let timeout_ms = if is_peek { 80 } else { 400 };
-        let fd = unsafe { (self.connection_number)(self.dpy) };
+        let fd = unsafe { (self.fns.connection_number)(self.dpy) };
         let mut ev = XEventBuf([0; 48]);
         for (attempt, &delay_ms) in delays.iter().enumerate() {
             if delay_ms > 0 {
@@ -4904,7 +4452,7 @@ impl X11Window {
             let req_time = if attempt == 0 { time } else { 0 };
             unsafe {
                 cs(self.dpy, sel, offer_atom, prop_atom, self.win, req_time);
-                (self.flush)(self.dpy);
+                (self.fns.flush)(self.dpy);
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
             let mut rejected = false;
@@ -5047,7 +4595,7 @@ impl X11Window {
                 c_int::from(cm.data[2] as i16),
             );
             let (mut wx, mut wy, mut child) = (rx, ry, 0 as c_ulong);
-            if let Some(tc) = self.translate_coords {
+            if let Some(tc) = self.fns.translate_coords {
                 unsafe {
                     tc(
                         self.dpy,
@@ -5188,7 +4736,7 @@ impl X11Window {
         let mut ks: c_ulong = 0;
         if is_press
             && !self.xic.is_null()
-            && let Some(utf8_fn) = self.utf8_lookup_string
+            && let Some(utf8_fn) = self.fns.utf8_lookup_string
         {
             let mut buf = vec![0u8; 64];
             let mut status: c_int = 0;
@@ -5227,7 +4775,7 @@ impl X11Window {
             return (ks, text, is_ime_commit);
         }
         let mut buf = [0u8; 32];
-        let n = self.lookup_string.map_or(0, |f| unsafe {
+        let n = self.fns.lookup_string.map_or(0, |f| unsafe {
             f(
                 (ev as *mut XEventBuf).cast(),
                 buf.as_mut_ptr().cast(),
@@ -5269,8 +4817,8 @@ impl X11Window {
         }
         let mut ev = XEventBuf([0; 48]);
         let mut pending_resize: Option<(u32, u32, bool)> = None;
-        while unsafe { (self.pending)(self.dpy) } > 0 {
-            unsafe { (self.next_event)(self.dpy, (&mut ev as *mut XEventBuf).cast()) };
+        while unsafe { (self.fns.pending)(self.dpy) } > 0 {
+            unsafe { (self.fns.next_event)(self.dpy, (&mut ev as *mut XEventBuf).cast()) };
             let any = unsafe { &*(&ev as *const XEventBuf).cast::<XAnyEvent>() };
             let (ev_win, ev_type) = (any.window, any.ev_type);
             if matches!(ev_type, 2 | 3) && ev_win == self.win {
@@ -5278,8 +4826,8 @@ impl X11Window {
                 self.last_input_time = key_ev.time as u32;
                 let is_press = ev_type == 2;
                 if !is_press {
-                    if let Some(peek) = self.peek_event
-                        && unsafe { (self.pending)(self.dpy) } > 0
+                    if let Some(peek) = self.fns.peek_event
+                        && unsafe { (self.fns.pending)(self.dpy) } > 0
                     {
                         let mut next = XEventBuf([0; 48]);
                         // SAFETY: `self.dpy` is live and `next` has `XEvent` alignment and size.
@@ -5295,7 +4843,7 @@ impl X11Window {
                     && self.pending_repeat_key.take() == Some((key_ev.keycode, key_ev.time));
                 if !self.xic.is_null()
                     && (self.keys.accepts_text() || self.has_active_preedit())
-                    && let Some(fe) = self.filter_event
+                    && let Some(fe) = self.fns.filter_event
                     && unsafe { fe((&mut ev as *mut XEventBuf).cast(), 0) } != 0
                 {
                     self.flush_ime_state_into_queued();
@@ -5358,7 +4906,7 @@ impl X11Window {
                 continue;
             }
             if !self.xic.is_null()
-                && let Some(fe) = self.filter_event
+                && let Some(fe) = self.fns.filter_event
                 && unsafe { fe((&mut ev as *mut XEventBuf).cast(), 0) } != 0
             {
                 self.flush_ime_state_into_queued();
@@ -5568,7 +5116,7 @@ impl X11Window {
                                 }
                                 self.set_input_focus_window(self.win, timestamp);
                                 if !self.xic.is_null()
-                                    && let Some(f) = self.set_ic_focus
+                                    && let Some(f) = self.fns.set_ic_focus
                                 {
                                     // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
                                     unsafe { f(self.xic) };
@@ -5601,8 +5149,8 @@ impl X11Window {
             (self.cur_w, self.cur_h) = (w, h);
             if from_parent {
                 unsafe {
-                    (self.resize_win)(self.dpy, self.win, w, h);
-                    (self.flush)(self.dpy);
+                    (self.fns.resize_win)(self.dpy, self.win, w, h);
+                    (self.fns.flush)(self.dpy);
                 }
             }
             self.queued.push(NativeEvent::Resize(w, h));
@@ -5630,7 +5178,7 @@ impl X11Window {
             return true;
         }
         if let Some(old) = self.shm_buf.take() {
-            old.destroy(self.dpy, self.flush, Some(xcb));
+            old.destroy(self.dpy, self.fns.flush, Some(xcb));
         }
         let mut info = Box::new(XShmSegmentInfo {
             shmseg: 0,
@@ -5700,7 +5248,7 @@ impl X11Window {
         }
 
         let attached = {
-            unsafe { (self.flush)(self.dpy) };
+            unsafe { (self.fns.flush)(self.dpy) };
             if let Some(seg) = xcb.shm_attach_checked(shmid as u32, false) {
                 info.shmseg = c_ulong::from(seg);
                 true
@@ -5758,17 +5306,17 @@ impl X11Window {
             }
             unsafe {
                 (fns.put_image)(self.dpy, self.win, self.gc, shm.image, 0, 0, 0, 0, w, h, 0);
-                if let Some(xsync) = self.sync {
+                if let Some(xsync) = self.fns.sync {
                     xsync(self.dpy, 0);
                 } else {
-                    (self.flush)(self.dpy);
+                    (self.fns.flush)(self.dpy);
                 }
             }
             return Ok(());
         }
         rgba_to_bgra(rgba, &mut self.bgra);
         let img = unsafe {
-            (self.create_image)(
+            (self.fns.create_image)(
                 self.dpy,
                 self.visual,
                 self.depth,
@@ -5785,8 +5333,8 @@ impl X11Window {
             return Err(WindowError::PresentFailed);
         }
         unsafe {
-            (self.put_image)(self.dpy, self.win, self.gc, img, 0, 0, 0, 0, w, h);
-            (self.flush)(self.dpy);
+            (self.fns.put_image)(self.dpy, self.win, self.gc, img, 0, 0, 0, 0, w, h);
+            (self.fns.flush)(self.dpy);
             (*img).data = null_mut();
             if let Some(d) = (*img).f.destroy_image {
                 d(img);
@@ -5806,13 +5354,13 @@ impl X11Window {
             return;
         }
         unsafe {
-            (self.resize_win)(self.dpy, self.win, w, h);
-            (self.flush)(self.dpy);
+            (self.fns.resize_win)(self.dpy, self.win, w, h);
+            (self.fns.flush)(self.dpy);
         }
     }
     fn refresh_dock_geometry(&mut self, output: Option<&str>) -> Vec<(i32, i32, u32, u32)> {
         if self.root_win != 0
-            && let Some(ga) = self.get_attrs
+            && let Some(ga) = self.fns.get_attrs
         {
             let mut rattrs: XWindowAttributes = unsafe { std::mem::zeroed() };
             if unsafe { ga(self.dpy, self.root_win, &mut rattrs) } != 0
@@ -5889,17 +5437,17 @@ impl X11Window {
                 set_fallback_position_hints(
                     self.dpy,
                     self.win,
-                    self.set_wm_normal_hints,
+                    self.fns.set_wm_normal_hints,
                     (px, py, pw, ph),
                 );
             }
-            if let Some(mrw) = self.move_resize_win {
+            if let Some(mrw) = self.fns.move_resize_win {
                 mrw(self.dpy, self.win, px, py, pw, ph);
             } else {
-                (self.resize_win)(self.dpy, self.win, pw, ph);
+                (self.fns.resize_win)(self.dpy, self.win, pw, ph);
             }
             if let Some((partial, legacy_strut)) = struts {
-                if let Some(cp) = self.change_prop {
+                if let Some(cp) = self.fns.change_prop {
                     let p32 = partial.map(c_ulong::from);
                     if self.atom_strut_partial != 0 {
                         cp(
@@ -5926,13 +5474,13 @@ impl X11Window {
                                 s32.as_ptr().cast(),
                                 4,
                             );
-                        } else if let Some(dp) = self.delete_prop {
+                        } else if let Some(dp) = self.fns.delete_prop {
                             dp(self.dpy, self.win, self.atom_strut);
                         }
                     }
                 }
             } else if self.dock_reserved
-                && let Some(dp) = self.delete_prop
+                && let Some(dp) = self.fns.delete_prop
             {
                 if self.atom_strut_partial != 0 {
                     dp(self.dpy, self.win, self.atom_strut_partial);
@@ -5941,8 +5489,8 @@ impl X11Window {
                     dp(self.dpy, self.win, self.atom_strut);
                 }
             }
-            (self.flush)(self.dpy);
-            if let Some(s) = self.sync {
+            (self.fns.flush)(self.dpy);
+            if let Some(s) = self.fns.sync {
                 s(self.dpy, 0);
             }
         }
@@ -5957,27 +5505,27 @@ impl X11Window {
         }
         self.last_cursor = Some(c);
         if self.cur_cursor != 0
-            && let Some(fc) = self.free_cursor
+            && let Some(fc) = self.fns.free_cursor
         {
             unsafe { fc(self.dpy, self.cur_cursor) };
             self.cur_cursor = 0;
         }
         let Some(shape) = x11_cursor_font_id(c) else {
-            if let Some(uc) = self.undefine_cursor {
+            if let Some(uc) = self.fns.undefine_cursor {
                 unsafe {
                     uc(self.dpy, self.win);
-                    (self.flush)(self.dpy);
+                    (self.fns.flush)(self.dpy);
                 }
             }
             return;
         };
-        if let (Some(cfc), Some(dc)) = (self.create_font_cursor, self.define_cursor) {
+        if let (Some(cfc), Some(dc)) = (self.fns.create_font_cursor, self.fns.define_cursor) {
             let cid = unsafe { cfc(self.dpy, shape) };
             if cid != 0 {
                 self.cur_cursor = cid;
                 unsafe {
                     dc(self.dpy, self.win, cid);
-                    (self.flush)(self.dpy);
+                    (self.fns.flush)(self.dpy);
                 }
             }
         }
@@ -5997,16 +5545,16 @@ impl X11Window {
         self.x11rb_conn = None;
         self.last_cursor = None;
         if let Some(shm) = self.shm_buf.take() {
-            shm.destroy(self.dpy, self.flush, self.xcb.as_ref());
+            shm.destroy(self.dpy, self.fns.flush, self.xcb.as_ref());
         }
         if !self.xic.is_null() {
-            if let Some(dic) = self.destroy_ic {
+            if let Some(dic) = self.fns.destroy_ic {
                 unsafe { dic(self.xic) };
             }
             self.xic = null_mut();
         }
         if !self.xim.is_null() {
-            if let Some(cim) = self.close_im {
+            if let Some(cim) = self.fns.close_im {
                 unsafe { cim(self.xim) };
             }
             self.xim = null_mut();
@@ -6018,19 +5566,19 @@ impl X11Window {
             self.ime_state = null_mut();
         }
         if self.cur_cursor != 0
-            && let Some(fc) = self.free_cursor
+            && let Some(fc) = self.fns.free_cursor
         {
             unsafe { fc(self.dpy, self.cur_cursor) };
             self.cur_cursor = 0;
         }
         self.uninstall_xdnd_proxy();
         if self.xdnd_proxy_win != 0 {
-            unsafe { (self.destroy_win)(self.dpy, self.xdnd_proxy_win) };
+            unsafe { (self.fns.destroy_win)(self.dpy, self.xdnd_proxy_win) };
             self.xdnd_proxy_win = 0;
         }
         if self.dock_reserved
             && !win_already_destroyed
-            && let Some(dp) = self.delete_prop
+            && let Some(dp) = self.fns.delete_prop
         {
             if self.atom_strut_partial != 0 {
                 unsafe { dp(self.dpy, self.win, self.atom_strut_partial) };
@@ -6040,21 +5588,17 @@ impl X11Window {
             }
         }
         if self.colormap != 0
-            && let Some(fc) = opt_sym!(
-                self.lib,
-                "XFreeColormap",
-                unsafe extern "C" fn(Ptr, c_ulong) -> c_int
-            )
+            && let Some(fc) = self.fns.free_cmap
         {
             unsafe { fc(self.dpy, self.colormap) };
             self.colormap = 0;
         }
         unsafe {
-            (self.free_gc)(self.dpy, self.gc);
+            (self.fns.free_gc)(self.dpy, self.gc);
             if !win_already_destroyed {
-                (self.destroy_win)(self.dpy, self.win);
+                (self.fns.destroy_win)(self.dpy, self.win);
             }
-            (self.close_dpy)(self.dpy);
+            (self.fns.close_dpy)(self.dpy);
             dlclose(self.lib);
         }
     }
@@ -7552,7 +7096,7 @@ mod tests {
         )
         .expect("open embedded X11Window");
         let child_id = win.win as u32;
-        let k2k = win.keysym_to_keycode.expect("XKeysymToKeycode symbol");
+        let k2k = win.fns.keysym_to_keycode.expect("XKeysymToKeycode symbol");
         let shift_keycode = unsafe { k2k(win.dpy, 0xFFE1) };
         assert_ne!(shift_keycode, 0, "Xvfb display must map Shift_L keycode");
 

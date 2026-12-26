@@ -1,5 +1,5 @@
 use super::dnd_outbound::spawn_fd_writer;
-use super::linux_sys::{POLLIN, PollFd, Ptr, dlclose, dlopen, dlsym, poll, x11_keysym};
+use super::linux_sys::{POLLIN, PollFd, Ptr, dlclose, dlopen, poll, x11_keysym};
 use super::wayland::{
     WL_MARSHAL_FLAG_DESTROY as DESTROY, WlInputState, WlMarshalFlagsFn, protocol_interface,
 };
@@ -51,12 +51,19 @@ struct Cursor {
     name: *const c_char,
 }
 
+linux_symbols! {
+    struct WlCursorFns {
+        required load: unsafe extern "C" fn(*const c_char, i32, Ptr) -> Ptr = "wl_cursor_theme_load";
+        required destroy: unsafe extern "C" fn(Ptr) = "wl_cursor_theme_destroy";
+        required lookup: unsafe extern "C" fn(Ptr, *const c_char) -> *const Cursor = "wl_cursor_theme_get_cursor";
+        required buffer: unsafe extern "C" fn(*mut CursorImage) -> Ptr = "wl_cursor_image_get_buffer";
+    }
+}
+
 struct Theme {
     lib: Ptr,
     theme: Ptr,
-    destroy: unsafe extern "C" fn(Ptr),
-    lookup: unsafe extern "C" fn(Ptr, *const c_char) -> *const Cursor,
-    buffer: unsafe extern "C" fn(*mut CursorImage) -> Ptr,
+    fns: WlCursorFns,
 }
 
 impl Theme {
@@ -66,57 +73,31 @@ impl Theme {
         if lib.is_null() {
             return None;
         }
-        let theme = (|| {
-            macro_rules! opt_sym {
-                ($name:literal, $ty:ty) => {{
-                    let symbol = unsafe { dlsym(lib, $name.as_ptr()) };
-                    if symbol.is_null() {
-                        return None;
-                    }
-                    unsafe { std::mem::transmute::<Ptr, $ty>(symbol) }
-                }};
-            }
-            let load = opt_sym!(
-                c"wl_cursor_theme_load",
-                unsafe extern "C" fn(*const c_char, i32, Ptr) -> Ptr
-            );
-            let destroy = opt_sym!(c"wl_cursor_theme_destroy", unsafe extern "C" fn(Ptr));
-            let lookup = opt_sym!(
-                c"wl_cursor_theme_get_cursor",
-                unsafe extern "C" fn(Ptr, *const c_char) -> *const Cursor
-            );
-            let buffer = opt_sym!(
-                c"wl_cursor_image_get_buffer",
-                unsafe extern "C" fn(*mut CursorImage) -> Ptr
-            );
-            let size = std::env::var("XCURSOR_SIZE")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(24)
-                .clamp(1, 256);
-            let name = std::env::var("XCURSOR_THEME")
-                .ok()
-                .and_then(|s| std::ffi::CString::new(s).ok());
-            let theme = unsafe { load(name.as_ref().map_or(null(), |n| n.as_ptr()), size, shm) };
-            (!theme.is_null()).then_some(Self {
-                lib,
-                theme,
-                destroy,
-                lookup,
-                buffer,
-            })
-        })();
-        if theme.is_none() {
+        let Ok(fns) = (unsafe { WlCursorFns::load(lib) }) else {
             unsafe { dlclose(lib) };
+            return None;
+        };
+        let size = std::env::var("XCURSOR_SIZE")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(24)
+            .clamp(1, 256);
+        let name = std::env::var("XCURSOR_THEME")
+            .ok()
+            .and_then(|s| std::ffi::CString::new(s).ok());
+        let theme = unsafe { (fns.load)(name.as_ref().map_or(null(), |n| n.as_ptr()), size, shm) };
+        if theme.is_null() {
+            unsafe { dlclose(lib) };
+            return None;
         }
-        theme
+        Some(Self { lib, theme, fns })
     }
 
     fn image(&self, names: [&CStr; 3]) -> Option<(*const CursorImage, Ptr)> {
         for name in names {
             // SAFETY: libwayland-cursor owns its cursor and image arrays until theme destruction.
             unsafe {
-                let Some(cursor) = (self.lookup)(self.theme, name.as_ptr()).as_ref() else {
+                let Some(cursor) = (self.fns.lookup)(self.theme, name.as_ptr()).as_ref() else {
                     continue;
                 };
                 if cursor.count == 0 || cursor.images.is_null() {
@@ -126,7 +107,7 @@ impl Theme {
                 if image.is_null() {
                     continue;
                 }
-                let buffer = (self.buffer)(image);
+                let buffer = (self.fns.buffer)(image);
                 if !buffer.is_null() {
                     return Some((image, buffer));
                 }
@@ -139,7 +120,7 @@ impl Theme {
 impl Drop for Theme {
     fn drop(&mut self) {
         unsafe {
-            (self.destroy)(self.theme);
+            (self.fns.destroy)(self.theme);
             dlclose(self.lib);
         }
     }

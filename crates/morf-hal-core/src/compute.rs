@@ -445,14 +445,13 @@ pub fn checked_upload_range(
 }
 
 /// Validates a compute storage buffer binding range `[offset .. offset + size]` (or `offset .. capacity`
-/// when `size == 0`) against `capacity` and `alignment` (in bytes).
+/// when `size == 0`) against `capacity` and [`COMPUTE_SSBO_OFFSET_ALIGN`].
 pub fn checked_binding_range(
     offset: u64,
     size: u64,
     capacity: usize,
-    alignment: usize,
 ) -> Result<Range<usize>, FfiError> {
-    if alignment > 1 && !offset.is_multiple_of(alignment as u64) {
+    if !offset.is_multiple_of(COMPUTE_SSBO_OFFSET_ALIGN as u64) {
         return Err(FfiError::Backend(
             "storage buffer binding offset must be 256-byte aligned",
         ));
@@ -743,38 +742,29 @@ mod tests {
 
     #[test]
     fn checked_binding_range_validates_alignment_tail_zero_and_bounds() {
-        assert_eq!(
-            checked_binding_range(0, 0, 512, COMPUTE_SSBO_OFFSET_ALIGN),
-            Ok(0..512)
-        );
-        assert_eq!(
-            checked_binding_range(256, 0, 512, COMPUTE_SSBO_OFFSET_ALIGN),
-            Ok(256..512)
-        );
-        assert_eq!(
-            checked_binding_range(256, 128, 512, COMPUTE_SSBO_OFFSET_ALIGN),
-            Ok(256..384)
-        );
+        assert_eq!(checked_binding_range(0, 0, 512), Ok(0..512));
+        assert_eq!(checked_binding_range(256, 0, 512), Ok(256..512));
+        assert_eq!(checked_binding_range(256, 128, 512), Ok(256..384));
         // Unaligned offset rejected.
-        assert!(checked_binding_range(128, 64, 512, COMPUTE_SSBO_OFFSET_ALIGN).is_err());
+        assert!(checked_binding_range(128, 64, 512).is_err());
         // Tail size == 0 at exact capacity produces empty effective range and is rejected.
         assert!(matches!(
-            checked_binding_range(512, 0, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            checked_binding_range(512, 0, 512),
             Err(FfiError::UploadOutOfBounds { .. })
         ));
         // Offset past capacity rejected.
         assert!(matches!(
-            checked_binding_range(768, 0, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            checked_binding_range(768, 0, 512),
             Err(FfiError::UploadOutOfBounds { .. })
         ));
         // Explicit range extending past capacity rejected.
         assert!(matches!(
-            checked_binding_range(256, 300, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            checked_binding_range(256, 300, 512),
             Err(FfiError::UploadOutOfBounds { .. })
         ));
         // Overflowing explicit size rejected.
         assert!(matches!(
-            checked_binding_range(256, u64::MAX, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            checked_binding_range(256, u64::MAX, 512),
             Err(FfiError::UploadOutOfBounds { .. })
         ));
     }

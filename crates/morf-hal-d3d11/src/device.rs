@@ -51,7 +51,7 @@ use crate::abi::D3d11Rect;
 use crate::cache::*;
 use crate::compute::{D3D11_COMPUTE_CAPABILITY, D3d11ComputeState};
 use crate::effects::{D3d11Fx, D3d11FxPool};
-use crate::executor::{D3d11BlendPipe, D3d11Context, D3d11FfiExecutor, D3d11GlyphBake, D3d11Pipe};
+use crate::executor::{D3d11Context, D3d11FfiExecutor, D3d11GlyphBake, D3d11Pipe};
 #[cfg(feature = "scene3d")]
 use crate::scene3d::D3d11Scene3dState;
 use crate::shared::{
@@ -133,7 +133,7 @@ pub struct D3d11Device {
     damage_tiles_len: usize,
     fx_pool: D3d11FxPool,
     frame_pipes: Vec<D3d11Pipe<ID3D11DeviceContext>>,
-    frame_blend_pipes: Vec<D3d11BlendPipe<ID3D11DeviceContext>>,
+    frame_blend_pipes: Vec<morf_hal_core::BlendEntry<D3d11Pipe<ID3D11DeviceContext>>>,
     frame_effect_pipes: Vec<D3d11Pipe<ID3D11DeviceContext>>,
     post: D3d11Post,
     swapchain: Option<D3d11Swapchain>,
@@ -2310,10 +2310,6 @@ impl morf_hal_core::GpuDevice for D3d11Device {
             .map(|s| (s.id, s.hlsl))
             .collect();
         Self::warm_shaders(self, &pairs)
-    }
-
-    fn has_pending_compute(&self) -> bool {
-        Self::has_pending_compute(self)
     }
 
     fn ring_slot_mut(

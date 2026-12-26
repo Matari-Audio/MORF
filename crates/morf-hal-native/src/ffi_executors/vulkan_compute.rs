@@ -8,9 +8,9 @@
 
 use super::*;
 use morf_hal_core::compute::{
-    COMPUTE_SSBO_OFFSET_ALIGN, ComputeBinding, ComputeBindingDesc, ComputeBindingKind,
-    ComputeBufferDesc, ComputeBufferId, ComputeCapability, ComputeOp, ComputePipelineDesc,
-    ComputePipelineId, MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES,
+    ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc, ComputeBufferId,
+    ComputeCapability, ComputeOp, ComputePipelineDesc, ComputePipelineId,
+    MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES,
     checked_binding_range, checked_upload_range, is_management_op, run_compute_batches,
     validate_declared_binding, validate_dispatch_shape,
 };
@@ -831,6 +831,11 @@ impl VulkanDevice {
         Ok(())
     }
 
+    /// Returns whether queued compute ops are waiting for the next graphics submission.
+    pub(crate) fn has_pending_compute(&self) -> bool {
+        !self.pending_compute.is_empty()
+    }
+
     /// Discards any queued compute ops (called on editor compute error fallback).
     pub fn clear_queued_compute(&mut self) {
         self.pending_compute.clear();
@@ -904,12 +909,7 @@ impl VulkanDevice {
                                         .buffers
                                         .get(&buffer)
                                         .ok_or(FfiError::Backend("unknown compute buffer"))?;
-                                    checked_binding_range(
-                                        offset,
-                                        size,
-                                        vb.capacity,
-                                        COMPUTE_SSBO_OFFSET_ALIGN,
-                                    )?;
+                                    checked_binding_range(offset, size, vb.capacity)?;
                                 }
                                 ComputeBinding::StorageImage { binding, atlas } => {
                                     validate_declared_binding(

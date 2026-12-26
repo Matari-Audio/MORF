@@ -71,8 +71,7 @@ use windows_core::{BOOL, Interface, PCSTR};
 
 use crate::device::D3d11Device;
 use crate::shared::{
-    D3dCompiler, create_dynamic_cb_sized, create_raw_buf, create_raw_buf_srv, create_tex_rtv_srv,
-    hr_err,
+    create_dynamic_cb_sized, create_raw_buf, create_raw_buf_srv, create_tex_rtv_srv, hr_err,
 };
 
 const SCENE3D_SRV_SLOTS: usize = 10; // t0..t7 textures, t8..t9 storage buffers
@@ -136,8 +135,6 @@ struct D3d11Scene3dPipeline {
 }
 
 /// Per-[`D3d11Device`] state for zero-copy 3D-in-2D render passes.
-///
-/// `compiler` is kept last so every COM object releases before `d3dcompiler_47.dll` unloads.
 #[derive(Debug, Default)]
 pub(crate) struct D3d11Scene3dState {
     targets: BTreeMap<Scene3dTargetId, D3d11Scene3dTarget>,
@@ -146,7 +143,6 @@ pub(crate) struct D3d11Scene3dState {
     draw_constants_cb: Option<ID3D11Buffer>,
     sampler_linear_wrap: Option<ID3D11SamplerState>,
     sampler_linear_clamp: Option<ID3D11SamplerState>,
-    compiler: Option<D3dCompiler>,
 }
 
 impl D3d11Scene3dState {
@@ -158,20 +154,6 @@ impl D3d11Scene3dState {
         self.draw_constants_cb = None;
         self.sampler_linear_wrap = None;
         self.sampler_linear_clamp = None;
-        self.compiler = None;
-    }
-
-    fn compile_hlsl_sm5(
-        &mut self,
-        src: &str,
-        entry: &CStr,
-        target: &CStr,
-    ) -> Result<Vec<u8>, FfiError> {
-        let compiler = match self.compiler.as_ref() {
-            Some(c) => c,
-            None => self.compiler.insert(D3dCompiler::load()?),
-        };
-        compiler.compile_sm5(src, c"morf_scene3d.hlsl", entry, target)
     }
 
     fn ensure_draw_constants_cb(
@@ -986,12 +968,9 @@ impl Scene3dExecutor for D3d11Device {
                 .map_err(|_| FfiError::Backend("invalid scene3d vertex shader entry point"))?;
             let fs_entry = CString::new(desc.fs_entry.as_str())
                 .map_err(|_| FfiError::Backend("invalid scene3d fragment shader entry point"))?;
-            owned_vs = self
-                .scene3d
-                .compile_hlsl_sm5(vs_src, &vs_entry, c"vs_5_0")?;
-            owned_ps = self
-                .scene3d
-                .compile_hlsl_sm5(ps_src, &fs_entry, c"ps_5_0")?;
+            let compiler = self.shared.load_d3dcompiler()?;
+            owned_vs = compiler.compile_sm5(vs_src, c"morf_scene3d.hlsl", &vs_entry, c"vs_5_0")?;
+            owned_ps = compiler.compile_sm5(ps_src, c"morf_scene3d.hlsl", &fs_entry, c"ps_5_0")?;
             (&owned_vs, &owned_ps)
         } else {
             return Err(FfiError::Backend(

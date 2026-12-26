@@ -363,7 +363,7 @@ mod linux_impl {
                 return Err(PreviewFailureStage::Bitmap);
             }
             unsafe { std::ptr::copy_nonoverlapping(icon.pixels.as_ptr(), ptr.cast::<u8>(), size) };
-            let mf = win.marshal_flags;
+            let mf = win.fns.marshal_flags;
             let mut res = Self {
                 surface: null_mut(),
                 buffer: null_mut(),
@@ -392,7 +392,7 @@ mod linux_impl {
                 mf(
                     win.shm,
                     0,
-                    win.shm_pool_iface,
+                    win.fns.shm_pool_iface,
                     1,
                     0,
                     null::<c_void>(),
@@ -409,7 +409,7 @@ mod linux_impl {
                 mf(
                     res.pool,
                     0,
-                    win.buffer_iface,
+                    win.fns.buffer_iface,
                     1,
                     0,
                     null::<c_void>(),
@@ -759,7 +759,7 @@ mod linux_impl {
                     "Wayland outbound drag requires an initiating pointer button press serial",
                 ));
             }
-            let mf = win.marshal_flags;
+            let mf = win.fns.marshal_flags;
             let source = unsafe {
                 mf(
                     win.data_manager,
@@ -825,7 +825,7 @@ mod linux_impl {
                 release_owed: true,
             }));
             unsafe {
-                (win.proxy_add_listener)(
+                (win.fns.proxy_add_listener)(
                     source,
                     std::ptr::from_ref(&WL_DATA_SOURCE_LISTENER).cast(),
                     state_ptr.cast(),

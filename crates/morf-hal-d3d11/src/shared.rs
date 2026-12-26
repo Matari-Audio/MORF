@@ -202,12 +202,6 @@ pub(crate) struct D3dCompiler {
     _module: OwnedHModule,
 }
 
-// SAFETY: `d3dcompiler_47.dll`'s `D3DCompile` entry point is thread-safe and `_module` is an
-// immutable Win32 `HMODULE` kept alive until all owners drop.
-unsafe impl Send for D3dCompiler {}
-// SAFETY: `D3DCompile` is re-entrant/thread-safe and `D3dCompiler` holds no mutable state.
-unsafe impl Sync for D3dCompiler {}
-
 impl D3dCompiler {
     pub(crate) fn load() -> Result<Self, FfiError> {
         let module = OwnedHModule::load_system("d3dcompiler_47.dll").ok_or(FfiError::Backend(
@@ -737,7 +731,7 @@ enum BuiltinSlot {
 /// Serialized immediate context + compiled shader/state/DXBC cache shared across editor instances.
 ///
 /// Field declaration order guarantees every COM smart pointer releases *before* its backing
-/// `OwnedHModule` (`_dll_dcomp`, `_dll_comp`) calls `FreeLibrary`.
+/// `OwnedHModule` (`_dll_dcomp`, `compiler`) calls `FreeLibrary`.
 #[derive(Debug)]
 pub(crate) struct SharedState {
     pub dc: Option<ID3D11DeviceContext>,
@@ -1192,6 +1186,14 @@ impl SharedD3d11 {
             }
             st.cache_tracker.finish_attempt(generation, wrote_ok);
         }
+    }
+
+    pub(crate) fn load_d3dcompiler(&self) -> Result<Arc<D3dCompiler>, FfiError> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        st.load_d3dcompiler()
     }
 
     fn compile_dxbc(

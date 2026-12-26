@@ -250,7 +250,7 @@ pub trait GpuDevice {
 /// Generates the mechanically identical [`GpuDevice`] trait forwarding methods that delegate
 /// directly to identically named inherent methods on `Self`.
 ///
-/// Backends keep platform-specific methods (`limits`, `warm_shaders`, `has_pending_compute`,
+/// Backends keep platform-specific methods (`limits`, `warm_shaders`,
 /// `ring_slot_mut`, `execute_frame`, `read_target_linear`, `register_compute_pipeline`,
 /// `queue_compute_op`, `execute_compute_ops`, and any custom `is_fatal_error`) explicit in
 /// their `impl GpuDevice` block.
@@ -353,6 +353,10 @@ macro_rules! forward_device_methods {
 
         fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
             Self::set_damage_tiles(self, tiles);
+        }
+
+        fn has_pending_compute(&self) -> bool {
+            Self::has_pending_compute(self)
         }
 
         fn finish(&mut self) -> Result<(), $crate::ffi::FfiError> {
