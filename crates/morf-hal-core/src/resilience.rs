@@ -957,25 +957,6 @@ impl PresentationPolicy {
     }
 }
 
-pub trait ImagePinPort {
-    fn pin_current_image(&self) -> bool;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DetachDecision {
-    SafeToDetach,
-    MustJoinSynchronously,
-}
-
-#[must_use]
-pub fn evaluate_thread_detach(pinner: &impl ImagePinPort) -> DetachDecision {
-    if pinner.pin_current_image() {
-        DetachDecision::SafeToDetach
-    } else {
-        DetachDecision::MustJoinSynchronously
-    }
-}
-
 fn sanitize(input: &str) -> String {
     let s: String = input
         .chars()

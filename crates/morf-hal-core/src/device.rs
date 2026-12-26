@@ -27,6 +27,50 @@ pub struct FrameExecDesc<'a, 'b> {
     pub fx: &'a GpuFrameEffects<'a>,
 }
 
+/// One deduplicated `(shader_slot, blend_mode)` pipeline entry prepared for a frame.
+///
+/// The second pipeline is populated only for [`crate::BlendMode::Multiply`], which renders
+/// an uncovered pass-2 blend.
+pub type BlendEntry<P> = (Option<u32>, crate::BlendMode, P, Option<P>);
+
+/// Scans `stream` for [`crate::GpuCommand::BindShader`] commands, deduplicates `(slot, blend)`
+/// pairs in encounter order, validates shader indices against `shaders`, and resolves the
+/// primary (and, for [`crate::BlendMode::Multiply`], second uncovered) pipeline into `out`.
+///
+/// Reuses `out`'s existing allocation in place so steady-state frames perform zero allocations.
+pub fn prepare_blends<P>(
+    stream: &crate::CommandStream<'_>,
+    shaders: &[GpuShader<'_>],
+    out: &mut Vec<BlendEntry<P>>,
+    mut resolve: impl FnMut(Option<&GpuShader<'_>>, crate::BlendMode, bool) -> Result<P, FfiError>,
+) -> Result<(), FfiError> {
+    out.clear();
+    for &cmd in stream.commands() {
+        let crate::GpuCommand::BindShader(slot, blend) = cmd else {
+            continue;
+        };
+        if out.iter().any(|e| e.0 == slot && e.1 == blend) {
+            continue;
+        }
+        let shader = match slot {
+            None => None,
+            Some(s) => Some(
+                shaders
+                    .get(s as usize)
+                    .ok_or(FfiError::Backend("shader slot outside the frame's shaders"))?,
+            ),
+        };
+        let primary = resolve(shader, blend, false)?;
+        let second = if blend == crate::BlendMode::Multiply {
+            Some(resolve(shader, blend, true)?)
+        } else {
+            None
+        };
+        out.push((slot, blend, primary, second));
+    }
+    Ok(())
+}
+
 /// Computes the exact 16-byte-aligned staging byte footprint required by `uploads` in one frame slot.
 #[must_use]
 pub fn atlas_uploads_bytes(uploads: &[AtlasUploadDesc<'_>]) -> usize {
@@ -201,4 +245,266 @@ pub trait GpuDevice {
 
     #[cfg(feature = "scene3d")]
     fn as_scene3d_mut(&mut self) -> &mut dyn crate::scene3d::Scene3dExecutor;
+}
+
+/// Generates the mechanically identical [`GpuDevice`] trait forwarding methods that delegate
+/// directly to identically named inherent methods on `Self`.
+///
+/// Backends keep platform-specific methods (`limits`, `warm_shaders`, `has_pending_compute`,
+/// `ring_slot_mut`, `execute_frame`, `read_target_linear`, `register_compute_pipeline`,
+/// `queue_compute_op`, `execute_compute_ops`, and any custom `is_fatal_error`) explicit in
+/// their `impl GpuDevice` block.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! forward_device_methods {
+    () => {
+        fn tier_label(&self) -> &'static str {
+            Self::tier_label(self)
+        }
+
+        fn adapter_name(&self) -> &str {
+            Self::adapter_name(self)
+        }
+
+        fn adapter_driver_version(&self) -> &str {
+            Self::adapter_driver_version(self)
+        }
+
+        fn adapter_memory_mb(&self) -> (u64, u64) {
+            Self::adapter_memory_mb(self)
+        }
+
+        fn local_budget_remaining(&self) -> Option<u64> {
+            Self::local_budget_remaining(self)
+        }
+
+        fn adapter_pci_ids(&self) -> (u32, u32) {
+            Self::adapter_pci_ids(self)
+        }
+
+        fn swapchain_mode_name(&self) -> &'static str {
+            Self::swapchain_mode_name(self)
+        }
+
+        fn last_gpu_ns(&self) -> Option<u64> {
+            Self::last_gpu_ns(self)
+        }
+
+        fn direct(&self) -> bool {
+            Self::direct(self)
+        }
+
+        fn is_device_lost(&self) -> bool {
+            Self::is_device_lost(self)
+        }
+
+        fn invalidate_swapchain(&mut self) {
+            Self::invalidate_swapchain(self);
+        }
+
+        fn shrink_caches_for_oom(&mut self) {
+            Self::shrink_caches_for_oom(self);
+        }
+
+        fn set_present_config(&mut self, config: Option<$crate::ffi::PresentConfig>) {
+            Self::set_present_config(self, config);
+        }
+
+        fn attach_surface_with_alpha(
+            &mut self,
+            surface: $crate::ffi::NativeSurface,
+            width: u32,
+            height: u32,
+            transparent: bool,
+        ) -> Result<(), $crate::ffi::FfiError> {
+            Self::attach_surface_with_alpha(self, surface, width, height, transparent)
+        }
+
+        fn set_surface_transparent(&mut self, transparent: bool) {
+            Self::set_surface_transparent(self, transparent);
+        }
+
+        fn detach_surface(&mut self) {
+            Self::detach_surface(self);
+        }
+
+        fn register_atlas(
+            &mut self,
+            desc: $crate::atlas::AtlasTextureDesc,
+        ) -> Result<(), $crate::ffi::FfiError> {
+            Self::register_atlas(self, desc)
+        }
+
+        fn keeps_target(&self, viewport: [u32; 2]) -> bool {
+            Self::keeps_target(self, viewport)
+        }
+
+        fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
+            Self::switches_target(self, hdr_peak, effects, damage)
+        }
+
+        fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
+            Self::set_glyph_bake(self, bake);
+        }
+
+        fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool) {
+            Self::set_frame_spec(self, has_clip, has_stroke_grad);
+        }
+
+        fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
+            Self::set_damage_tiles(self, tiles);
+        }
+
+        fn finish(&mut self) -> Result<(), $crate::ffi::FfiError> {
+            Self::finish(self)
+        }
+
+        fn read_present_rgba8(&mut self) -> Result<Vec<u8>, $crate::ffi::FfiError> {
+            Self::read_present_rgba8(self)
+        }
+
+        fn compute_capability(&self) -> $crate::compute::ComputeCapability {
+            Self::compute_capability(self)
+        }
+
+        fn destroy_compute_pipeline(
+            &mut self,
+            id: $crate::compute::ComputePipelineId,
+        ) -> Result<(), $crate::ffi::FfiError> {
+            Self::destroy_compute_pipeline(self, id)
+        }
+
+        fn create_compute_buffer(
+            &mut self,
+            desc: $crate::compute::ComputeBufferDesc,
+        ) -> Result<(), $crate::ffi::FfiError> {
+            Self::create_compute_buffer(self, desc)
+        }
+
+        fn destroy_compute_buffer(
+            &mut self,
+            id: $crate::compute::ComputeBufferId,
+        ) -> Result<(), $crate::ffi::FfiError> {
+            Self::destroy_compute_buffer(self, id)
+        }
+
+        fn clear_queued_compute(&mut self) {
+            Self::clear_queued_compute(self);
+        }
+
+        fn compute_buffer_bytes(&self) -> (usize, usize) {
+            Self::compute_buffer_bytes(self)
+        }
+
+        fn read_compute_buffer(
+            &mut self,
+            id: $crate::compute::ComputeBufferId,
+            offset: u64,
+            size: usize,
+        ) -> Result<Vec<u8>, $crate::ffi::FfiError> {
+            Self::read_compute_buffer(self, id, offset, size)
+        }
+
+        fn read_atlas_rgba8(
+            &mut self,
+            id: $crate::atlas::AtlasTextureId,
+        ) -> Result<Vec<u8>, $crate::ffi::FfiError> {
+            Self::read_atlas_rgba8(self, id)
+        }
+
+        #[cfg(feature = "scene3d")]
+        fn as_scene3d(&self) -> &dyn $crate::scene3d::Scene3dExecutor {
+            self
+        }
+
+        #[cfg(feature = "scene3d")]
+        fn as_scene3d_mut(&mut self) -> &mut dyn $crate::scene3d::Scene3dExecutor {
+            self
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlendMode, CommandEncoder, PipelineKind};
+
+    #[test]
+    fn prepare_blends_dedups_resolves_multiply_second_pass_and_reuses_buffer() {
+        let mut enc = CommandEncoder::with_capacity(16);
+        {
+            let mut pass = enc.begin_render_pass(1, [64, 64]).expect("pass");
+            pass.bind_pipeline(PipelineKind::Quad);
+            pass.bind_shader(None, BlendMode::SrcOver);
+            pass.bind_shader(Some(0), BlendMode::Multiply);
+            pass.bind_shader(None, BlendMode::SrcOver); // duplicate
+            pass.bind_shader(Some(0), BlendMode::Multiply); // duplicate
+            pass.bind_shader(Some(0), BlendMode::Add);
+        }
+        let stream = enc.finish().expect("stream");
+        let shaders = [GpuShader {
+            id: 42,
+            spirv: &[],
+            msl: "",
+            hlsl: "",
+        }];
+
+        let mut out = Vec::with_capacity(8);
+        let ptr_before = out.as_ptr();
+        let mut calls = Vec::new();
+        prepare_blends(&stream, &shaders, &mut out, |sh, blend, uncovered| {
+            let id = sh.map(|s| s.id);
+            calls.push((id, blend, uncovered));
+            Ok((id, blend, uncovered))
+        })
+        .expect("prepare_blends");
+
+        assert_eq!(out.as_ptr(), ptr_before, "must reuse existing Vec buffer");
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            out[0],
+            (
+                None,
+                BlendMode::SrcOver,
+                (None, BlendMode::SrcOver, false),
+                None
+            )
+        );
+        assert_eq!(
+            out[1],
+            (
+                Some(0),
+                BlendMode::Multiply,
+                (Some(42), BlendMode::Multiply, false),
+                Some((Some(42), BlendMode::Multiply, true)),
+            )
+        );
+        assert_eq!(
+            out[2],
+            (
+                Some(0),
+                BlendMode::Add,
+                (Some(42), BlendMode::Add, false),
+                None
+            )
+        );
+        assert_eq!(calls.len(), 4);
+
+        // Out-of-bounds shader slot must return an error without invoking resolver.
+        let mut bad_enc = CommandEncoder::with_capacity(8);
+        {
+            let mut pass = bad_enc.begin_render_pass(2, [64, 64]).expect("pass");
+            pass.bind_pipeline(PipelineKind::Quad);
+            pass.bind_shader(Some(3), BlendMode::SrcOver);
+        }
+        let bad_stream = bad_enc.finish().expect("bad stream");
+        let err = prepare_blends(&bad_stream, &shaders, &mut out, |_, _, _| {
+            Ok((None, BlendMode::SrcOver, false))
+        });
+        assert_eq!(
+            err,
+            Err(FfiError::Backend("shader slot outside the frame's shaders"))
+        );
+        assert!(out.is_empty());
+    }
 }

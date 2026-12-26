@@ -193,6 +193,102 @@ fn blob_bytes(blob: Option<&ID3DBlob>) -> Vec<u8> {
     unsafe { core::slice::from_raw_parts(ptr, len) }.to_vec()
 }
 
+/// System32 `d3dcompiler_47.dll` wrapper shared by 2D/compute and `scene3d` SM 5.0 shader compilation.
+///
+/// `_module` is kept alive for the lifetime of `compile` and any returned COM blobs.
+#[derive(Debug)]
+pub(crate) struct D3dCompiler {
+    compile: PfnD3dCompile,
+    _module: OwnedHModule,
+}
+
+// SAFETY: `d3dcompiler_47.dll`'s `D3DCompile` entry point is thread-safe and `_module` is an
+// immutable Win32 `HMODULE` kept alive until all owners drop.
+unsafe impl Send for D3dCompiler {}
+// SAFETY: `D3DCompile` is re-entrant/thread-safe and `D3dCompiler` holds no mutable state.
+unsafe impl Sync for D3dCompiler {}
+
+impl D3dCompiler {
+    pub(crate) fn load() -> Result<Self, FfiError> {
+        let module = OwnedHModule::load_system("d3dcompiler_47.dll").ok_or(FfiError::Backend(
+            "d3dcompiler_47.dll missing from System32",
+        ))?;
+        let proc = module.get_proc(c"D3DCompile").ok_or(FfiError::Backend(
+            "D3DCompile missing in d3dcompiler_47.dll",
+        ))?;
+        // SAFETY: exported symbol signature matches `d3dcompiler.h::D3DCompile`.
+        let compile = unsafe { core::mem::transmute::<RawProc, PfnD3dCompile>(proc) };
+        Ok(Self {
+            compile,
+            _module: module,
+        })
+    }
+
+    pub(crate) fn compile_sm5(
+        &self,
+        source: &str,
+        filename: &CStr,
+        entry: &CStr,
+        target: &CStr,
+    ) -> Result<Vec<u8>, FfiError> {
+        let (mut blob_raw, mut err_raw) = (null_mut(), null_mut());
+        // Raymarched `morf-shade` shaders can stall the compiler for minutes unrolling loops at `/O3`.
+        let flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1;
+        // SAFETY: `self.compile` comes from `self._module`, and `source`, `filename`, `entry`, and
+        // `target` are valid readable buffers / NUL-terminated C strings for the duration of the call.
+        let code = unsafe {
+            (self.compile)(
+                source.as_ptr().cast(),
+                source.len(),
+                PCSTR(filename.as_ptr().cast()),
+                null(),
+                null_mut(),
+                PCSTR(entry.as_ptr().cast()),
+                PCSTR(target.as_ptr().cast()),
+                flags,
+                0,
+                &mut blob_raw,
+                &mut err_raw,
+            )
+        };
+        // SAFETY: non-null `blob_raw` from `D3DCompile` is an owning `ID3DBlob` (+1 refcount).
+        let blob = (!blob_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(blob_raw) });
+        // SAFETY: non-null `err_raw` from `D3DCompile` is an owning `ID3DBlob` (+1 refcount).
+        let err = (!err_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(err_raw) });
+        let err_bytes = blob_bytes(err.as_ref());
+        if code.is_err() {
+            eprintln!(
+                "{}",
+                crate::compile_diag::format_d3dcompile_error(
+                    &entry.to_string_lossy(),
+                    &target.to_string_lossy(),
+                    code.0,
+                    &err_bytes,
+                )
+            );
+            return Err(FfiError::D3d11 {
+                call: "D3DCompile",
+                hresult: code.0,
+            });
+        }
+        if !err_bytes.is_empty() && env_truthy("MORF_D3D_VALIDATE") {
+            let warn = crate::compile_diag::sanitize_d3dcompile_error_blob(&err_bytes);
+            if !warn.is_empty() {
+                eprintln!(
+                    "[morf-hal-d3d11] D3DCompile({}, {}) warnings: {warn}",
+                    entry.to_string_lossy(),
+                    target.to_string_lossy(),
+                );
+            }
+        }
+        let bytes = blob_bytes(blob.as_ref());
+        if bytes.is_empty() {
+            return Err(FfiError::Backend("D3DCompile returned empty DXBC"));
+        }
+        Ok(bytes)
+    }
+}
+
 pub(crate) fn atlas_dxgi(f: AtlasFormat) -> DXGI_FORMAT {
     match f {
         AtlasFormat::R8Unorm => DXGI_FORMAT_R8_UNORM,
@@ -657,14 +753,13 @@ pub(crate) struct SharedState {
     fallback_effect_ps: Option<ID3D11PixelShader>,
     failed_custom_shaders: FailedShaderCache,
     blend_states: Vec<(BlendKey, ID3D11BlendState)>,
-    compile_fn: Option<PfnD3dCompile>,
     cache_path: Option<PathBuf>,
     cache_entries: Vec<(u8, u64, Vec<u8>)>,
     pub cache_loaded_bytes: usize,
     cache_tracker: CacheSaveTracker,
     // Backing System32 DLLs MUST stay LAST so all COM objects above release before `FreeLibrary`.
     _dll_dcomp: Option<OwnedHModule>,
-    _dll_comp: Option<OwnedHModule>,
+    compiler: Option<Arc<D3dCompiler>>,
 }
 
 // SAFETY: `SharedState` is exclusively mutated while holding `SharedD3d11::state: Mutex<SharedState>`;
@@ -701,21 +796,13 @@ impl SharedState {
             .ok_or(FfiError::Backend("D3D11 sampler unavailable"))
     }
 
-    fn load_d3dcompiler(&mut self) -> Result<PfnD3dCompile, FfiError> {
-        if let Some(f) = self.compile_fn {
-            return Ok(f);
+    fn load_d3dcompiler(&mut self) -> Result<Arc<D3dCompiler>, FfiError> {
+        if let Some(c) = self.compiler.as_ref() {
+            return Ok(Arc::clone(c));
         }
-        let dll = OwnedHModule::load_system("d3dcompiler_47.dll").ok_or(FfiError::Backend(
-            "d3dcompiler_47.dll missing from System32",
-        ))?;
-        let proc = dll.get_proc(c"D3DCompile").ok_or(FfiError::Backend(
-            "D3DCompile missing in d3dcompiler_47.dll",
-        ))?;
-        // SAFETY: signature matches `d3dcompiler.h::D3DCompile`.
-        let f = unsafe { core::mem::transmute::<RawProc, PfnD3dCompile>(proc) };
-        self._dll_comp = Some(dll);
-        self.compile_fn = Some(f);
-        Ok(f)
+        let c = Arc::new(D3dCompiler::load()?);
+        self.compiler = Some(Arc::clone(&c));
+        Ok(c)
     }
 
     pub(crate) fn ensure_dcomp_device(
@@ -1115,7 +1202,7 @@ impl SharedD3d11 {
         target: &CStr,
         flush: CacheFlush,
     ) -> Result<Vec<u8>, FfiError> {
-        let compile_fn = {
+        let compiler = {
             let mut st = self
                 .state
                 .lock()
@@ -1131,7 +1218,7 @@ impl SharedD3d11 {
         };
         // Run CPU-only FXC compilation outside `SharedD3d11::state` so sibling instances are never
         // blocked from drawing while a custom shader compiles.
-        let bytes = run_d3dcompile(compile_fn, src, entry, target)?;
+        let bytes = compiler.compile_sm5(src, c"morf_d3d11.hlsl", entry, target)?;
         {
             let mut st = self
                 .state
@@ -1897,78 +1984,14 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
             fallback_effect_ps: None,
             failed_custom_shaders: FailedShaderCache::new(),
             blend_states: Vec::new(),
-            compile_fn: None,
             cache_path,
             cache_entries,
             cache_loaded_bytes,
             cache_tracker: CacheSaveTracker::new(),
             _dll_dcomp: None,
-            _dll_comp: None,
+            compiler: None,
         })
     }
-}
-
-fn run_d3dcompile(
-    compile_fn: PfnD3dCompile,
-    src: &str,
-    entry: &CStr,
-    target: &CStr,
-) -> Result<Vec<u8>, FfiError> {
-    let (mut blob_raw, mut err_raw) = (null_mut(), null_mut());
-    // Raymarched `morf-shade` shaders can stall the compiler for minutes unrolling loops at `/O3`.
-    let flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1;
-    // SAFETY: `compile_fn` comes from `d3dcompiler_47.dll` kept alive by `SharedD3d11`, and
-    // `src`, `entry`, and `target` are valid for the duration of the call.
-    let code = unsafe {
-        compile_fn(
-            src.as_ptr().cast(),
-            src.len(),
-            PCSTR(c"morf_d3d11.hlsl".as_ptr().cast()),
-            null(),
-            null_mut(),
-            PCSTR(entry.as_ptr().cast()),
-            PCSTR(target.as_ptr().cast()),
-            flags,
-            0,
-            &mut blob_raw,
-            &mut err_raw,
-        )
-    };
-    // SAFETY: non-null `blob_raw` from `D3DCompile` is an owning `ID3DBlob` (+1 refcount).
-    let blob = (!blob_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(blob_raw) });
-    // SAFETY: non-null `err_raw` from `D3DCompile` is an owning `ID3DBlob` (+1 refcount).
-    let err = (!err_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(err_raw) });
-    let err_bytes = blob_bytes(err.as_ref());
-    if code.is_err() {
-        eprintln!(
-            "{}",
-            crate::compile_diag::format_d3dcompile_error(
-                &entry.to_string_lossy(),
-                &target.to_string_lossy(),
-                code.0,
-                &err_bytes,
-            )
-        );
-        return Err(FfiError::D3d11 {
-            call: "D3DCompile",
-            hresult: code.0,
-        });
-    }
-    if !err_bytes.is_empty() && env_truthy("MORF_D3D_VALIDATE") {
-        let warn = crate::compile_diag::sanitize_d3dcompile_error_blob(&err_bytes);
-        if !warn.is_empty() {
-            eprintln!(
-                "[morf-hal-d3d11] D3DCompile({}, {}) warnings: {warn}",
-                entry.to_string_lossy(),
-                target.to_string_lossy(),
-            );
-        }
-    }
-    let bytes = blob_bytes(blob.as_ref());
-    if bytes.is_empty() {
-        return Err(FfiError::Backend("D3DCompile returned empty DXBC"));
-    }
-    Ok(bytes)
 }
 
 impl Drop for SharedD3d11 {

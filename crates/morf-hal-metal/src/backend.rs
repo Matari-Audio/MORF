@@ -3840,46 +3840,13 @@ pub(crate) mod device {
             if !self.supports_compute() {
                 return Err(FfiError::Backend("Metal device lacks compute support"));
             }
-            let mut total_ns: Option<u64> = None;
-            let mut batch: Vec<ComputeOp> = Vec::new();
-            let mut batch_dispatches = 0usize;
-            for op in ops {
-                match op {
-                    ComputeOp::RegisterPipeline(_)
-                    | ComputeOp::DestroyPipeline(_)
-                    | ComputeOp::CreateBuffer(_)
-                    | ComputeOp::DestroyBuffer(_) => {
-                        if !batch.is_empty() {
-                            if let Some(n) = self.execute_compute_batch_sync(&batch)? {
-                                total_ns = Some(total_ns.unwrap_or(0).saturating_add(n));
-                            }
-                            batch.clear();
-                            batch_dispatches = 0;
-                        }
-                        self.apply_compute_management(op)?;
-                    }
-                    ComputeOp::UploadBuffer(_) | ComputeOp::Dispatch(_) => {
-                        let is_disp = matches!(op, ComputeOp::Dispatch(_));
-                        if is_disp && batch_dispatches >= 128 {
-                            if let Some(n) = self.execute_compute_batch_sync(&batch)? {
-                                total_ns = Some(total_ns.unwrap_or(0).saturating_add(n));
-                            }
-                            batch.clear();
-                            batch_dispatches = 0;
-                        }
-                        if is_disp {
-                            batch_dispatches += 1;
-                        }
-                        batch.push(op);
-                    }
-                }
-            }
-            if !batch.is_empty()
-                && let Some(n) = self.execute_compute_batch_sync(&batch)?
-            {
-                total_ns = Some(total_ns.unwrap_or(0).saturating_add(n));
-            }
-            Ok(total_ns)
+            morf_hal_core::compute::run_compute_batches(
+                self,
+                ops,
+                morf_hal_core::compute::MAX_COMPUTE_BATCH_DISPATCHES,
+                Self::apply_compute_management,
+                Self::execute_compute_batch_sync,
+            )
         }
 
         #[must_use]
@@ -4452,32 +4419,15 @@ pub(crate) mod device {
         ) -> Result<(), FfiError> {
             out.clear();
             out.push(first);
-            out_blends.clear();
-            for &cmd in stream.commands() {
-                let GpuCommand::BindShader(slot, blend) = cmd else {
-                    continue;
-                };
-                if out_blends.iter().any(|e| e.0 == slot && e.1 == blend) {
-                    continue;
-                }
-                let (id, msl) = match slot {
-                    None => (0u64, None),
-                    Some(s) => {
-                        let sh = shaders
-                            .get(s as usize)
-                            .ok_or(FfiError::Backend("shader slot outside the frame's shaders"))?;
-                        (sh.id, Some(sh.msl))
-                    }
-                };
-                let p1 = self.blend_pipe(id, msl, fmt, blend, false, ldr, has_clip)?;
-                let p2 = if blend == BlendMode::Multiply {
-                    Some(self.blend_pipe(id, msl, fmt, blend, true, ldr, has_clip)?)
-                } else {
-                    None
-                };
-                out_blends.push((slot, blend, p1, p2));
-            }
-            Ok(())
+            morf_hal_core::prepare_blends(
+                stream,
+                shaders,
+                out_blends,
+                |shader, blend, uncovered| {
+                    let (id, msl) = shader.map_or((0u64, None), |s| (s.id, Some(s.msl)));
+                    self.blend_pipe(id, msl, fmt, blend, uncovered, ldr, has_clip)
+                },
+            )
         }
 
         fn effect_pipes(
@@ -5529,80 +5479,12 @@ pub(crate) mod device {
     }
 
     impl morf_hal_core::GpuDevice for MetalDevice {
-        fn tier_label(&self) -> &'static str {
-            Self::tier_label(self)
-        }
-
-        fn adapter_name(&self) -> &str {
-            Self::adapter_name(self)
-        }
-
-        fn adapter_driver_version(&self) -> &str {
-            Self::adapter_driver_version(self)
-        }
-
-        fn adapter_memory_mb(&self) -> (u64, u64) {
-            Self::adapter_memory_mb(self)
-        }
-
-        fn local_budget_remaining(&self) -> Option<u64> {
-            Self::local_budget_remaining(self)
-        }
-
-        fn adapter_pci_ids(&self) -> (u32, u32) {
-            Self::adapter_pci_ids(self)
-        }
-
-        fn swapchain_mode_name(&self) -> &'static str {
-            Self::swapchain_mode_name(self)
-        }
-
-        fn last_gpu_ns(&self) -> Option<u64> {
-            Self::last_gpu_ns(self)
-        }
-
-        fn direct(&self) -> bool {
-            Self::direct(self)
-        }
-
-        fn is_device_lost(&self) -> bool {
-            Self::is_device_lost(self)
-        }
-
-        fn invalidate_swapchain(&mut self) {
-            Self::invalidate_swapchain(self);
-        }
-
-        fn shrink_caches_for_oom(&mut self) {
-            Self::shrink_caches_for_oom(self);
-        }
+        morf_hal_core::forward_device_methods!();
 
         fn limits(&self) -> GpuLimits {
             GpuLimits {
                 max_texture_dim_2d: self.shared.max_texture_dim_2d,
             }
-        }
-
-        fn set_present_config(&mut self, config: Option<PresentConfig>) {
-            Self::set_present_config(self, config);
-        }
-
-        fn attach_surface_with_alpha(
-            &mut self,
-            surface: NativeSurface,
-            width: u32,
-            height: u32,
-            transparent: bool,
-        ) -> Result<(), FfiError> {
-            Self::attach_surface_with_alpha(self, surface, width, height, transparent)
-        }
-
-        fn set_surface_transparent(&mut self, transparent: bool) {
-            Self::set_surface_transparent(self, transparent);
-        }
-
-        fn detach_surface(&mut self) {
-            Self::detach_surface(self);
         }
 
         fn warm_shaders(&mut self, shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {
@@ -5612,30 +5494,6 @@ pub(crate) mod device {
                 .map(|s| (s.id, s.msl))
                 .collect();
             Self::warm_shaders(self, &pairs)
-        }
-
-        fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
-            Self::register_atlas(self, desc)
-        }
-
-        fn keeps_target(&self, viewport: [u32; 2]) -> bool {
-            Self::keeps_target(self, viewport)
-        }
-
-        fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
-            Self::switches_target(self, hdr_peak, effects, damage)
-        }
-
-        fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
-            Self::set_glyph_bake(self, bake);
-        }
-
-        fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool) {
-            Self::set_frame_spec(self, has_clip, has_stroke_grad);
-        }
-
-        fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
-            Self::set_damage_tiles(self, tiles);
         }
 
         fn has_pending_compute(&self) -> bool {
@@ -5670,75 +5528,20 @@ pub(crate) mod device {
             )
         }
 
-        fn finish(&mut self) -> Result<(), FfiError> {
-            Self::finish(self)
-        }
-
         fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
             Self::read_target_linear(self, viewport)
-        }
-
-        fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
-            Self::read_present_rgba8(self)
-        }
-
-        fn compute_capability(&self) -> ComputeCapability {
-            Self::compute_capability(self)
         }
 
         fn register_compute_pipeline(&mut self, desc: ComputePipelineDesc) -> Result<(), FfiError> {
             Self::register_compute_pipeline(self, desc)
         }
 
-        fn destroy_compute_pipeline(&mut self, id: ComputePipelineId) -> Result<(), FfiError> {
-            Self::destroy_compute_pipeline(self, id)
-        }
-
-        fn create_compute_buffer(&mut self, desc: ComputeBufferDesc) -> Result<(), FfiError> {
-            Self::create_compute_buffer(self, desc)
-        }
-
-        fn destroy_compute_buffer(&mut self, id: ComputeBufferId) -> Result<(), FfiError> {
-            Self::destroy_compute_buffer(self, id)
-        }
-
         fn queue_compute_op(&mut self, op: ComputeOp) -> Result<(), FfiError> {
             Self::queue_compute_op(self, op)
         }
 
-        fn clear_queued_compute(&mut self) {
-            Self::clear_queued_compute(self);
-        }
-
         fn execute_compute_ops(&mut self, ops: Vec<ComputeOp>) -> Result<Option<u64>, FfiError> {
             Self::execute_compute_ops(self, ops)
-        }
-
-        fn compute_buffer_bytes(&self) -> (usize, usize) {
-            Self::compute_buffer_bytes(self)
-        }
-
-        fn read_compute_buffer(
-            &mut self,
-            id: ComputeBufferId,
-            offset: u64,
-            size: usize,
-        ) -> Result<Vec<u8>, FfiError> {
-            Self::read_compute_buffer(self, id, offset, size)
-        }
-
-        fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
-            Self::read_atlas_rgba8(self, id)
-        }
-
-        #[cfg(feature = "scene3d")]
-        fn as_scene3d(&self) -> &dyn Scene3dExecutor {
-            self
-        }
-
-        #[cfg(feature = "scene3d")]
-        fn as_scene3d_mut(&mut self) -> &mut dyn Scene3dExecutor {
-            self
         }
     }
 

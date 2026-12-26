@@ -8,6 +8,7 @@
 //! `COMPUTE -> COMPUTE`, and `SHADER_WRITE -> SHADER_READ` (`COMPUTE -> FRAGMENT`) barriers so
 //! subsequent graphics passes sample computed atlas pixels straight from VRAM with zero readback.
 
+use core::ops::Range;
 use std::borrow::Cow;
 
 use crate::atlas::AtlasTextureId;
@@ -18,6 +19,12 @@ pub const MAX_COMPUTE_PUSH_BYTES: usize = 128;
 
 /// Maximum descriptor bindings per compute pipeline in descriptor set 0.
 pub const MAX_COMPUTE_BINDINGS: usize = 16;
+
+/// Cross-API storage buffer binding offset alignment in bytes (Vulkan/Metal/D3D11 common guarantee).
+pub const COMPUTE_SSBO_OFFSET_ALIGN: usize = 256;
+
+/// Maximum compute dispatches accumulated into one synchronous or per-slot batch before flushing.
+pub const MAX_COMPUTE_BATCH_DISPATCHES: usize = 128;
 
 /// Hardware compute capability queried from the active native GPU backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -411,6 +418,172 @@ pub struct ComputeReceipt {
     pub gpu_ns: Option<u64>,
 }
 
+/// Validates a host-to-compute-buffer upload range against `capacity` and 4-byte offset alignment.
+pub fn checked_upload_range(
+    up: &ComputeBufferUpload,
+    capacity: usize,
+) -> Result<Range<usize>, FfiError> {
+    if !up.dst_offset.is_multiple_of(4) {
+        return Err(FfiError::Backend(
+            "compute buffer upload offset must be 4-byte aligned",
+        ));
+    }
+    let start = usize::try_from(up.dst_offset).map_err(|_| FfiError::UploadOutOfBounds {
+        offset: up.dst_offset as usize,
+        len: up.data.len(),
+        capacity,
+    })?;
+    let end = start
+        .checked_add(up.data.len())
+        .filter(|&e| e <= capacity)
+        .ok_or(FfiError::UploadOutOfBounds {
+            offset: start,
+            len: up.data.len(),
+            capacity,
+        })?;
+    Ok(start..end)
+}
+
+/// Validates a compute storage buffer binding range `[offset .. offset + size]` (or `offset .. capacity`
+/// when `size == 0`) against `capacity` and `alignment` (in bytes).
+pub fn checked_binding_range(
+    offset: u64,
+    size: u64,
+    capacity: usize,
+    alignment: usize,
+) -> Result<Range<usize>, FfiError> {
+    if alignment > 1 && !offset.is_multiple_of(alignment as u64) {
+        return Err(FfiError::Backend(
+            "storage buffer binding offset must be 256-byte aligned",
+        ));
+    }
+    let start = usize::try_from(offset).map_err(|_| FfiError::Backend("buffer offset overflow"))?;
+    let eff_size = if size == 0 {
+        capacity
+            .checked_sub(start)
+            .ok_or(FfiError::UploadOutOfBounds {
+                offset: start,
+                len: 0,
+                capacity,
+            })?
+    } else {
+        usize::try_from(size).map_err(|_| FfiError::Backend("buffer size overflow"))?
+    };
+    let end = start
+        .checked_add(eff_size)
+        .filter(|&e| eff_size > 0 && e <= capacity)
+        .ok_or(FfiError::UploadOutOfBounds {
+            offset: start,
+            len: eff_size,
+            capacity,
+        })?;
+    Ok(start..end)
+}
+
+/// Validates dispatch workgroup counts against hardware `limits` and push-constant size/alignment
+/// against the pipeline's `push_capacity`.
+pub fn validate_dispatch_shape(
+    dispatch: &ComputeDispatch,
+    limits: [u32; 3],
+    push_capacity: usize,
+) -> Result<(), FfiError> {
+    if dispatch.workgroups.contains(&0)
+        || dispatch.workgroups[0] > limits[0]
+        || dispatch.workgroups[1] > limits[1]
+        || dispatch.workgroups[2] > limits[2]
+    {
+        return Err(FfiError::Backend("invalid compute workgroup count"));
+    }
+    if dispatch.push_constants.len() > push_capacity
+        || !dispatch.push_constants.len().is_multiple_of(4)
+    {
+        return Err(FfiError::Backend("invalid compute push-constant payload"));
+    }
+    Ok(())
+}
+
+/// Validates that `(binding, kind)` was declared in the pipeline's descriptor layout.
+pub fn validate_declared_binding(
+    declared: &[ComputeBindingDesc],
+    binding: u32,
+    kind: ComputeBindingKind,
+) -> Result<(), FfiError> {
+    if declared
+        .iter()
+        .any(|rb| rb.binding == binding && rb.kind == kind)
+    {
+        Ok(())
+    } else {
+        Err(FfiError::Backend(match kind {
+            ComputeBindingKind::StorageBuffer => "storage buffer binding not declared in pipeline",
+            ComputeBindingKind::StorageImage => "storage image binding not declared in pipeline",
+        }))
+    }
+}
+
+/// Returns whether `op` mutates pipeline/buffer registrations and therefore requires flushing
+/// any prior queued uploads/dispatches before applying.
+#[must_use]
+pub const fn is_management_op(op: &ComputeOp) -> bool {
+    matches!(
+        op,
+        ComputeOp::RegisterPipeline(_)
+            | ComputeOp::DestroyPipeline(_)
+            | ComputeOp::CreateBuffer(_)
+            | ComputeOp::DestroyBuffer(_)
+    )
+}
+
+/// Partitions a synchronous stream of [`ComputeOp`]s into management ops and bounded upload/dispatch
+/// batches, flushing before each management op and before exceeding `max_dispatches_per_batch`.
+///
+/// GPU timestamps returned by `flush_batch` are accumulated with saturating addition.
+pub fn run_compute_batches<C>(
+    ctx: &mut C,
+    ops: Vec<ComputeOp>,
+    max_dispatches_per_batch: usize,
+    mut apply_management: impl FnMut(&mut C, ComputeOp) -> Result<(), FfiError>,
+    mut flush_batch: impl FnMut(&mut C, &[ComputeOp]) -> Result<Option<u64>, FfiError>,
+) -> Result<Option<u64>, FfiError> {
+    let mut total_gpu_ns: Option<u64> = None;
+    let mut batch: Vec<ComputeOp> = Vec::new();
+    let mut batch_dispatches = 0usize;
+
+    let mut flush = |ctx: &mut C,
+                     batch: &mut Vec<ComputeOp>,
+                     batch_dispatches: &mut usize,
+                     total: &mut Option<u64>|
+     -> Result<(), FfiError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if let Some(ns) = flush_batch(ctx, batch)? {
+            *total = Some(total.unwrap_or(0).saturating_add(ns));
+        }
+        batch.clear();
+        *batch_dispatches = 0;
+        Ok(())
+    };
+
+    for op in ops {
+        if is_management_op(&op) {
+            flush(ctx, &mut batch, &mut batch_dispatches, &mut total_gpu_ns)?;
+            apply_management(ctx, op)?;
+        } else {
+            let is_disp = matches!(op, ComputeOp::Dispatch(_));
+            if is_disp && batch_dispatches >= max_dispatches_per_batch {
+                flush(ctx, &mut batch, &mut batch_dispatches, &mut total_gpu_ns)?;
+            }
+            if is_disp {
+                batch_dispatches += 1;
+            }
+            batch.push(op);
+        }
+    }
+    flush(ctx, &mut batch, &mut batch_dispatches, &mut total_gpu_ns)?;
+    Ok(total_gpu_ns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +715,162 @@ mod tests {
             .validate(1024)
             .is_ok()
         );
+    }
+
+    #[test]
+    fn checked_upload_range_validates_alignment_bounds_and_overflow() {
+        let up = |dst_offset: u64, len: usize| ComputeBufferUpload {
+            buffer: ComputeBufferId(1),
+            dst_offset,
+            data: vec![0u8; len],
+        };
+        assert_eq!(checked_upload_range(&up(0, 0), 64), Ok(0..0));
+        assert_eq!(checked_upload_range(&up(4, 60), 64), Ok(4..64));
+        assert!(checked_upload_range(&up(2, 4), 64).is_err());
+        assert!(matches!(
+            checked_upload_range(&up(60, 8), 64),
+            Err(FfiError::UploadOutOfBounds {
+                offset: 60,
+                len: 8,
+                capacity: 64
+            })
+        ));
+        assert!(matches!(
+            checked_upload_range(&up(u64::MAX - 3, 8), 64),
+            Err(FfiError::UploadOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn checked_binding_range_validates_alignment_tail_zero_and_bounds() {
+        assert_eq!(
+            checked_binding_range(0, 0, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            Ok(0..512)
+        );
+        assert_eq!(
+            checked_binding_range(256, 0, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            Ok(256..512)
+        );
+        assert_eq!(
+            checked_binding_range(256, 128, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            Ok(256..384)
+        );
+        // Unaligned offset rejected.
+        assert!(checked_binding_range(128, 64, 512, COMPUTE_SSBO_OFFSET_ALIGN).is_err());
+        // Tail size == 0 at exact capacity produces empty effective range and is rejected.
+        assert!(matches!(
+            checked_binding_range(512, 0, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            Err(FfiError::UploadOutOfBounds { .. })
+        ));
+        // Offset past capacity rejected.
+        assert!(matches!(
+            checked_binding_range(768, 0, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            Err(FfiError::UploadOutOfBounds { .. })
+        ));
+        // Explicit range extending past capacity rejected.
+        assert!(matches!(
+            checked_binding_range(256, 300, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            Err(FfiError::UploadOutOfBounds { .. })
+        ));
+        // Overflowing explicit size rejected.
+        assert!(matches!(
+            checked_binding_range(256, u64::MAX, 512, COMPUTE_SSBO_OFFSET_ALIGN),
+            Err(FfiError::UploadOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_dispatch_shape_and_declared_binding_reject_invalid_inputs() {
+        let mut d = ComputeDispatch {
+            pipeline: ComputePipelineId(1),
+            workgroups: [4, 2, 1],
+            bindings: Vec::new(),
+            push_constants: vec![0u8; 16],
+        };
+        let limits = [64, 32, 8];
+        assert!(validate_dispatch_shape(&d, limits, 16).is_ok());
+
+        d.workgroups = [0, 1, 1];
+        assert!(validate_dispatch_shape(&d, limits, 16).is_err());
+        d.workgroups = [65, 1, 1];
+        assert!(validate_dispatch_shape(&d, limits, 16).is_err());
+        d.workgroups = [1, 33, 1];
+        assert!(validate_dispatch_shape(&d, limits, 16).is_err());
+        d.workgroups = [1, 1, 9];
+        assert!(validate_dispatch_shape(&d, limits, 16).is_err());
+        d.workgroups = [1, 1, 1];
+
+        d.push_constants = vec![0u8; 6]; // not 4-byte aligned
+        assert!(validate_dispatch_shape(&d, limits, 16).is_err());
+        d.push_constants = vec![0u8; 20]; // exceeds push capacity
+        assert!(validate_dispatch_shape(&d, limits, 16).is_err());
+
+        let declared = [ComputeBindingDesc {
+            binding: 0,
+            kind: ComputeBindingKind::StorageBuffer,
+        }];
+        assert!(validate_declared_binding(&declared, 0, ComputeBindingKind::StorageBuffer).is_ok());
+        assert!(validate_declared_binding(&declared, 0, ComputeBindingKind::StorageImage).is_err());
+        assert!(
+            validate_declared_binding(&declared, 1, ComputeBindingKind::StorageBuffer).is_err()
+        );
+    }
+
+    #[test]
+    fn run_compute_batches_flushes_on_management_ops_and_dispatch_limit() {
+        let mk_disp = |id: u32| {
+            ComputeOp::Dispatch(ComputeDispatch {
+                pipeline: ComputePipelineId(id),
+                workgroups: [1, 1, 1],
+                bindings: Vec::new(),
+                push_constants: Vec::new(),
+            })
+        };
+        let mk_up = |id: u32| {
+            ComputeOp::UploadBuffer(ComputeBufferUpload {
+                buffer: ComputeBufferId(id),
+                dst_offset: 0,
+                data: vec![1, 2, 3, 4],
+            })
+        };
+
+        let ops = vec![
+            ComputeOp::CreateBuffer(ComputeBufferDesc {
+                id: ComputeBufferId(1),
+                size: 64,
+            }),
+            mk_up(1),
+            mk_disp(1),
+            mk_disp(2),
+            // 3rd dispatch exceeds max_dispatches_per_batch=2 -> flushes [up1, disp1, disp2] first
+            mk_disp(3),
+            // Management op flushes [disp3] before destroying buffer
+            ComputeOp::DestroyBuffer(ComputeBufferId(1)),
+            mk_up(2),
+        ];
+
+        let mut events: Vec<String> = Vec::new();
+        let total = run_compute_batches(
+            &mut events,
+            ops,
+            2,
+            |log, op| {
+                log.push(format!("mgmt:{:?}", core::mem::discriminant(&op)));
+                Ok(())
+            },
+            |log, batch| {
+                log.push(format!("batch:{}", batch.len()));
+                Ok(Some(100))
+            },
+        )
+        .expect("run batches");
+
+        assert_eq!(total, Some(300));
+        assert_eq!(events.len(), 5);
+        assert!(events[0].starts_with("mgmt:"));
+        assert_eq!(events[1], "batch:3");
+        assert_eq!(events[2], "batch:1");
+        assert!(events[3].starts_with("mgmt:"));
+        assert_eq!(events[4], "batch:1");
     }
 }

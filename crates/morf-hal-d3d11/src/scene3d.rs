@@ -23,8 +23,7 @@
 
 #![cfg(all(target_os = "windows", feature = "d3d11-ffi", feature = "scene3d"))]
 
-use core::ffi::{CStr, c_void};
-use core::ptr::{null, null_mut};
+use core::ffi::CStr;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::sync::Arc;
@@ -38,12 +37,7 @@ use morf_hal_core::scene3d::{
     Scene3dDraw, Scene3dExecutor, Scene3dPass, Scene3dPipelineDesc, Scene3dPipelineId,
     Scene3dReceipt, Scene3dTargetDesc, Scene3dTargetId, VertexFormat,
 };
-use windows::Win32::Graphics::Direct3D::Fxc::{
-    D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL1,
-};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO, ID3DBlob,
-};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_INDEX_BUFFER,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER,
@@ -73,28 +67,13 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
 };
-use windows_core::{BOOL, HRESULT, Interface, PCSTR};
+use windows_core::{BOOL, Interface, PCSTR};
 
 use crate::device::D3d11Device;
 use crate::shared::{
-    OwnedHModule, create_dynamic_cb_sized, create_raw_buf, create_raw_buf_srv, create_tex_rtv_srv,
-    env_truthy, hr_err,
+    D3dCompiler, create_dynamic_cb_sized, create_raw_buf, create_raw_buf_srv, create_tex_rtv_srv,
+    hr_err,
 };
-
-type RawProc = unsafe extern "system" fn() -> isize;
-type PfnD3dCompile = unsafe extern "system" fn(
-    *const c_void,
-    usize,
-    PCSTR,
-    *const D3D_SHADER_MACRO,
-    *mut c_void,
-    PCSTR,
-    PCSTR,
-    u32,
-    u32,
-    *mut *mut c_void,
-    *mut *mut c_void,
-) -> HRESULT;
 
 const SCENE3D_SRV_SLOTS: usize = 10; // t0..t7 textures, t8..t9 storage buffers
 const NONE_RTV_1: [Option<ID3D11RenderTargetView>; 1] = [None];
@@ -158,7 +137,7 @@ struct D3d11Scene3dPipeline {
 
 /// Per-[`D3d11Device`] state for zero-copy 3D-in-2D render passes.
 ///
-/// `_dll_comp` is kept last so every COM object releases before `d3dcompiler_47.dll` unloads.
+/// `compiler` is kept last so every COM object releases before `d3dcompiler_47.dll` unloads.
 #[derive(Debug, Default)]
 pub(crate) struct D3d11Scene3dState {
     targets: BTreeMap<Scene3dTargetId, D3d11Scene3dTarget>,
@@ -167,8 +146,7 @@ pub(crate) struct D3d11Scene3dState {
     draw_constants_cb: Option<ID3D11Buffer>,
     sampler_linear_wrap: Option<ID3D11SamplerState>,
     sampler_linear_clamp: Option<ID3D11SamplerState>,
-    compile_fn: Option<PfnD3dCompile>,
-    _dll_comp: Option<OwnedHModule>,
+    compiler: Option<D3dCompiler>,
 }
 
 impl D3d11Scene3dState {
@@ -180,25 +158,7 @@ impl D3d11Scene3dState {
         self.draw_constants_cb = None;
         self.sampler_linear_wrap = None;
         self.sampler_linear_clamp = None;
-        self.compile_fn = None;
-        self._dll_comp = None;
-    }
-
-    fn load_d3dcompiler(&mut self) -> Result<PfnD3dCompile, FfiError> {
-        if let Some(f) = self.compile_fn {
-            return Ok(f);
-        }
-        let dll = OwnedHModule::load_system("d3dcompiler_47.dll").ok_or(FfiError::Backend(
-            "d3dcompiler_47.dll missing from System32",
-        ))?;
-        let proc = dll.get_proc(c"D3DCompile").ok_or(FfiError::Backend(
-            "D3DCompile missing in d3dcompiler_47.dll",
-        ))?;
-        // SAFETY: exported symbol signature matches `d3dcompiler.h::D3DCompile`.
-        let f = unsafe { core::mem::transmute::<RawProc, PfnD3dCompile>(proc) };
-        self._dll_comp = Some(dll);
-        self.compile_fn = Some(f);
-        Ok(f)
+        self.compiler = None;
     }
 
     fn compile_hlsl_sm5(
@@ -207,62 +167,11 @@ impl D3d11Scene3dState {
         entry: &CStr,
         target: &CStr,
     ) -> Result<Vec<u8>, FfiError> {
-        let compile_fn = self.load_d3dcompiler()?;
-        let (mut blob_raw, mut err_raw) = (null_mut(), null_mut());
-        let flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1;
-        // SAFETY: `src`, `entry`, and `target` are valid readable buffers/NUL-terminated C strings.
-        let code = unsafe {
-            compile_fn(
-                src.as_ptr().cast(),
-                src.len(),
-                PCSTR(c"morf_scene3d.hlsl".as_ptr().cast()),
-                null(),
-                null_mut(),
-                PCSTR(entry.as_ptr().cast()),
-                PCSTR(target.as_ptr().cast()),
-                flags,
-                0,
-                &mut blob_raw,
-                &mut err_raw,
-            )
+        let compiler = match self.compiler.as_ref() {
+            Some(c) => c,
+            None => self.compiler.insert(D3dCompiler::load()?),
         };
-        // SAFETY: non-null `blob_raw` from `D3DCompile` is an owning `ID3DBlob` (+1 refcount).
-        let blob = (!blob_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(blob_raw) });
-        // SAFETY: non-null `err_raw` from `D3DCompile` is an owning `ID3DBlob` (+1 refcount).
-        let err = (!err_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(err_raw) });
-        let err_bytes = blob_bytes(err.as_ref());
-        if code.is_err() {
-            eprintln!(
-                "{}",
-                crate::compile_diag::format_d3dcompile_error(
-                    &entry.to_string_lossy(),
-                    &target.to_string_lossy(),
-                    code.0,
-                    &err_bytes,
-                )
-            );
-            return Err(FfiError::D3d11 {
-                call: "D3DCompile",
-                hresult: code.0,
-            });
-        }
-        if !err_bytes.is_empty() && env_truthy("MORF_D3D_VALIDATE") {
-            let warn = crate::compile_diag::sanitize_d3dcompile_error_blob(&err_bytes);
-            if !warn.is_empty() {
-                eprintln!(
-                    "[morf-hal-d3d11][scene3d] D3DCompile({}, {}) warnings: {warn}",
-                    entry.to_string_lossy(),
-                    target.to_string_lossy(),
-                );
-            }
-        }
-        let bytes = blob_bytes(blob.as_ref());
-        if bytes.is_empty() {
-            return Err(FfiError::Backend(
-                "D3DCompile(scene3d SM 5.0) returned empty DXBC",
-            ));
-        }
-        Ok(bytes)
+        compiler.compile_sm5(src, c"morf_scene3d.hlsl", entry, target)
     }
 
     fn ensure_draw_constants_cb(
@@ -292,19 +201,6 @@ impl D3d11Scene3dState {
             self.sampler_linear_clamp.clone(),
         ])
     }
-}
-
-fn blob_bytes(blob: Option<&ID3DBlob>) -> Vec<u8> {
-    let Some(b) = blob else {
-        return Vec::new();
-    };
-    // SAFETY: `ID3DBlob` is a live COM object owning `GetBufferSize()` bytes at `GetBufferPointer()`.
-    let (ptr, len) = unsafe { (b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) };
-    if ptr.is_null() || len == 0 {
-        return Vec::new();
-    }
-    // SAFETY: `ptr` points to `len` readable bytes owned by `b` for the duration of this slice.
-    unsafe { core::slice::from_raw_parts(ptr, len) }.to_vec()
 }
 
 fn create_sampler(

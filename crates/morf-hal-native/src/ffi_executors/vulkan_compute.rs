@@ -8,9 +8,11 @@
 
 use super::*;
 use morf_hal_core::compute::{
-    ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc, ComputeBufferId,
-    ComputeCapability, ComputeOp, ComputePipelineDesc, ComputePipelineId, MAX_COMPUTE_BINDINGS,
-    MAX_COMPUTE_PUSH_BYTES,
+    COMPUTE_SSBO_OFFSET_ALIGN, ComputeBinding, ComputeBindingDesc, ComputeBindingKind,
+    ComputeBufferDesc, ComputeBufferId, ComputeCapability, ComputeOp, ComputePipelineDesc,
+    ComputePipelineId, MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES,
+    checked_binding_range, checked_upload_range, is_management_op, run_compute_batches,
+    validate_declared_binding, validate_dispatch_shape,
 };
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -19,7 +21,7 @@ use std::ffi::CString;
 const MIN_COMPUTE_SHARED_BYTES: u32 = 16_384;
 const MIN_COMPUTE_WORKGROUP_X: u32 = 128;
 /// Maximum compute dispatches batched into a single frame slot's resettable descriptor pool.
-const MAX_SLOT_DISPATCHES: u32 = 128;
+const MAX_SLOT_DISPATCHES: u32 = MAX_COMPUTE_BATCH_DISPATCHES as u32;
 /// Default per-slot host-visible staging buffer size (`4 MiB`, `2 × 4 MiB = 8 MiB` across slots).
 const DEFAULT_STAGING_SLOT_BYTES: usize = 4 * 1024 * 1024;
 /// Size of the internal 16-byte dummy SSBO bound for omitted `StorageBuffer` descriptors.
@@ -668,16 +670,6 @@ fn align_up(v: usize, align: usize) -> Option<usize> {
     }
 }
 
-fn is_management_op(op: &ComputeOp) -> bool {
-    matches!(
-        op,
-        ComputeOp::RegisterPipeline(_)
-            | ComputeOp::DestroyPipeline(_)
-            | ComputeOp::CreateBuffer(_)
-            | ComputeOp::DestroyBuffer(_)
-    )
-}
-
 impl VulkanDevice {
     /// Hardware compute capability queried at device creation.
     #[must_use]
@@ -878,26 +870,7 @@ impl VulkanDevice {
                             .buffers
                             .get(&up.buffer)
                             .ok_or(FfiError::Backend("unknown compute buffer"))?;
-                        if !up.dst_offset.is_multiple_of(4) {
-                            return Err(FfiError::Backend(
-                                "compute buffer upload offset must be 4-byte aligned",
-                            ));
-                        }
-                        let end = usize::try_from(up.dst_offset)
-                            .ok()
-                            .and_then(|o| o.checked_add(up.data.len()))
-                            .ok_or(FfiError::UploadOutOfBounds {
-                                offset: up.dst_offset as usize,
-                                len: up.data.len(),
-                                capacity: buf.capacity,
-                            })?;
-                        if end > buf.capacity {
-                            return Err(FfiError::UploadOutOfBounds {
-                                offset: up.dst_offset as usize,
-                                len: up.data.len(),
-                                capacity: buf.capacity,
-                            });
-                        }
+                        checked_upload_range(up, buf.capacity)?;
                         if !up.data.is_empty() {
                             let aligned = align_up(total_staging_bytes, 8)
                                 .ok_or(FfiError::Backend("compute staging offset overflow"))?;
@@ -912,18 +885,7 @@ impl VulkanDevice {
                             .pipelines
                             .get(&disp.pipeline)
                             .ok_or(FfiError::Backend("unknown compute pipeline"))?;
-                        if disp.workgroups.contains(&0)
-                            || disp.workgroups[0] > max_wg[0]
-                            || disp.workgroups[1] > max_wg[1]
-                            || disp.workgroups[2] > max_wg[2]
-                        {
-                            return Err(FfiError::Backend("invalid compute workgroup count"));
-                        }
-                        if disp.push_constants.len() > rp.push_constant_size as usize
-                            || !disp.push_constants.len().is_multiple_of(4)
-                        {
-                            return Err(FfiError::Backend("invalid compute push-constant payload"));
-                        }
+                        validate_dispatch_shape(disp, max_wg, rp.push_constant_size as usize)?;
                         for b in &disp.bindings {
                             match *b {
                                 ComputeBinding::StorageBuffer {
@@ -933,59 +895,28 @@ impl VulkanDevice {
                                     size,
                                     ..
                                 } => {
-                                    if !rp.bindings.iter().any(|rb| {
-                                        rb.binding == binding
-                                            && rb.kind == ComputeBindingKind::StorageBuffer
-                                    }) {
-                                        return Err(FfiError::Backend(
-                                            "storage buffer binding not declared in pipeline",
-                                        ));
-                                    }
+                                    validate_declared_binding(
+                                        &rp.bindings,
+                                        binding,
+                                        ComputeBindingKind::StorageBuffer,
+                                    )?;
                                     let vb = comp
                                         .buffers
                                         .get(&buffer)
                                         .ok_or(FfiError::Backend("unknown compute buffer"))?;
-                                    if !offset.is_multiple_of(SSBO_OFFSET_ALIGN as u64) {
-                                        return Err(FfiError::Backend(
-                                            "storage buffer binding offset must be 256-byte aligned",
-                                        ));
-                                    }
-                                    let off_usize = usize::try_from(offset)
-                                        .map_err(|_| FfiError::Backend("buffer offset overflow"))?;
-                                    let eff_size = if size == 0 {
-                                        vb.capacity.checked_sub(off_usize).ok_or(
-                                            FfiError::UploadOutOfBounds {
-                                                offset: off_usize,
-                                                len: 0,
-                                                capacity: vb.capacity,
-                                            },
-                                        )?
-                                    } else {
-                                        usize::try_from(size).map_err(|_| {
-                                            FfiError::Backend("buffer size overflow")
-                                        })?
-                                    };
-                                    if eff_size == 0
-                                        || off_usize
-                                            .checked_add(eff_size)
-                                            .is_none_or(|e| e > vb.capacity)
-                                    {
-                                        return Err(FfiError::UploadOutOfBounds {
-                                            offset: off_usize,
-                                            len: eff_size,
-                                            capacity: vb.capacity,
-                                        });
-                                    }
+                                    checked_binding_range(
+                                        offset,
+                                        size,
+                                        vb.capacity,
+                                        COMPUTE_SSBO_OFFSET_ALIGN,
+                                    )?;
                                 }
                                 ComputeBinding::StorageImage { binding, atlas } => {
-                                    if !rp.bindings.iter().any(|rb| {
-                                        rb.binding == binding
-                                            && rb.kind == ComputeBindingKind::StorageImage
-                                    }) {
-                                        return Err(FfiError::Backend(
-                                            "storage image binding not declared in pipeline",
-                                        ));
-                                    }
+                                    validate_declared_binding(
+                                        &rp.bindings,
+                                        binding,
+                                        ComputeBindingKind::StorageImage,
+                                    )?;
                                     let (desc, _) = self.find_storage_atlas(atlas)?;
                                     if !desc.storage || !desc.format.supports_storage_image() {
                                         return Err(FfiError::AtlasFormatMismatch(atlas));
@@ -1272,44 +1203,13 @@ impl VulkanDevice {
             ));
         }
 
-        let mut total_gpu_ns: Option<u64> = None;
-        let mut batch: Vec<ComputeOp> = Vec::new();
-        let mut batch_dispatches = 0usize;
-
-        let flush = |dev: &mut Self,
-                     batch: &mut Vec<ComputeOp>,
-                     total: &mut Option<u64>|
-         -> Result<(), FfiError> {
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let ns = dev.execute_compute_batch_sync(batch)?;
-            if let Some(n) = ns {
-                *total = Some(total.unwrap_or(0).saturating_add(n));
-            }
-            batch.clear();
-            Ok(())
-        };
-
-        for op in ops {
-            if is_management_op(&op) {
-                flush(self, &mut batch, &mut total_gpu_ns)?;
-                batch_dispatches = 0;
-                self.apply_management_op(op)?;
-            } else {
-                let is_disp = matches!(op, ComputeOp::Dispatch(_));
-                if is_disp && batch_dispatches >= MAX_SLOT_DISPATCHES as usize {
-                    flush(self, &mut batch, &mut total_gpu_ns)?;
-                    batch_dispatches = 0;
-                }
-                if is_disp {
-                    batch_dispatches += 1;
-                }
-                batch.push(op);
-            }
-        }
-        flush(self, &mut batch, &mut total_gpu_ns)?;
-        Ok(total_gpu_ns)
+        run_compute_batches(
+            self,
+            ops,
+            MAX_COMPUTE_BATCH_DISPATCHES,
+            Self::apply_management_op,
+            Self::execute_compute_batch_sync,
+        )
     }
 
     /// Reads back `[offset .. offset + size]` bytes from a registered [`ComputeBufferId`]

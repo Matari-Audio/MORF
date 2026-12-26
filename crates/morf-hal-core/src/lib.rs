@@ -27,21 +27,22 @@ pub use cache::{
     unique_cache_tmp_path, write_cache_atomic_if_changed,
 };
 pub use compute::{
-    ComputeAccess, ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc,
-    ComputeBufferId, ComputeBufferUpload, ComputeCapability, ComputeDispatch, ComputeOp,
-    ComputePipelineDesc, ComputePipelineId, ComputeReceipt, MAX_COMPUTE_BINDINGS,
-    MAX_COMPUTE_PUSH_BYTES,
+    COMPUTE_SSBO_OFFSET_ALIGN, ComputeAccess, ComputeBinding, ComputeBindingDesc,
+    ComputeBindingKind, ComputeBufferDesc, ComputeBufferId, ComputeBufferUpload, ComputeCapability,
+    ComputeDispatch, ComputeOp, ComputePipelineDesc, ComputePipelineId, ComputeReceipt,
+    MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES,
+    checked_binding_range, checked_upload_range, is_management_op, run_compute_batches,
+    validate_declared_binding, validate_dispatch_shape,
 };
-pub use device::{FrameExecDesc, GpuDevice, atlas_uploads_bytes};
+pub use device::{BlendEntry, FrameExecDesc, GpuDevice, atlas_uploads_bytes, prepare_blends};
 pub use effects::{GpuBackdrop, GpuEffectOp, GpuFrameEffects, GpuLayer, intersect_parent_area};
 pub use ffi::{
-    CommandStream as FfiCommandStream, DispatchStats, DrawCall, FfiCommandExecutor, FfiError,
-    FfiExecutor, GpuCommand as FfiGpuCommand, GpuFrame, GpuLimits, GpuShader, GpuSubmitError,
-    LayerOrigin, MAX_AGE_RECTS, NativeSurface, PassPx, PipelineId, PresentAges, PresentConfig,
-    PresentDamage, PresentOutcome, RenderPassDesc, RootPx, ScissorRect, StrokeStreamSummary,
-    SurfaceId, ValidatedStrokeWindow, dispatch_stream, grow_stroke_scratch_extent,
-    scan_stroke_requirements, stroke_window_for_rect, validate_stroke_window,
-    validate_texture_extent_2d,
+    DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor, GpuFrame, GpuLimits,
+    GpuShader, GpuSubmitError, LayerOrigin, MAX_AGE_RECTS, NativeSurface, PassPx, PipelineId,
+    PresentAges, PresentConfig, PresentDamage, PresentOutcome, RenderPassDesc, RootPx, ScissorRect,
+    StrokeStreamSummary, SurfaceId, ValidatedStrokeWindow, dispatch_stream,
+    grow_stroke_scratch_extent, scan_stroke_requirements, stroke_window_for_rect,
+    validate_stroke_window, validate_texture_extent_2d,
 };
 pub use morf_core::FrameDamage;
 pub use morf_gpu::{
@@ -98,21 +99,6 @@ pub enum HalError {
         max: usize,
     },
     InvalidScissorRect([u32; 4]),
-    InvalidShaderMagic {
-        program: ShaderProgram,
-        format: ShaderFormat,
-    },
-    EmptyShaderEntryPoint {
-        program: ShaderProgram,
-        format: ShaderFormat,
-    },
-    InvalidBindingStride {
-        program: ShaderProgram,
-        binding: u32,
-        expected: usize,
-        actual: usize,
-    },
-    UnbalancedCommandStream,
 }
 
 impl fmt::Display for HalError {
@@ -121,152 +107,6 @@ impl fmt::Display for HalError {
     }
 }
 impl core::error::Error for HalError {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShaderFormat {
-    SpirV,
-    Msl,
-    Dxil,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShaderProgram {
-    MorfQuad,
-    WeldN,
-    BlurDownsample,
-    BlurUpsample,
-    Present,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BackendDescriptor {
-    pub api_name: &'static str,
-    pub binding_crate: &'static str,
-    pub shader_format: ShaderFormat,
-    pub min_ssbo_alignment: usize,
-    pub supports_push_constants: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SubmissionReceipt {
-    pub frame_epoch: u64,
-    pub submitted: bool,
-    pub command_count: usize,
-    pub draw_calls: usize,
-    pub uploaded_bytes: usize,
-}
-
-impl SubmissionReceipt {
-    #[must_use]
-    pub const fn skipped(frame_epoch: u64) -> Self {
-        Self {
-            frame_epoch,
-            submitted: false,
-            command_count: 0,
-            draw_calls: 0,
-            uploaded_bytes: 0,
-        }
-    }
-}
-
-pub trait NativeBackend: Sized {
-    const DESCRIPTOR: BackendDescriptor;
-    fn submit_stream(
-        &mut self,
-        stream: &CommandStream<'_>,
-        frame_epoch: u64,
-    ) -> Result<SubmissionReceipt, HalError>;
-    fn submission_count(&self) -> u64;
-}
-
-#[derive(Debug, Default, Clone)]
-struct QueueTelemetry {
-    submissions: u64,
-    last_epoch: u64,
-}
-
-impl QueueTelemetry {
-    fn record_stream(
-        &mut self,
-        stream: &CommandStream<'_>,
-        frame_epoch: u64,
-    ) -> Result<SubmissionReceipt, HalError> {
-        if stream.is_empty() {
-            return Ok(SubmissionReceipt::skipped(frame_epoch));
-        }
-        let (mut pass_depth, mut draw_calls, mut uploaded_bytes) = (0i32, 0usize, 0usize);
-        for cmd in stream.commands() {
-            match *cmd {
-                GpuCommand::BeginRenderPass { .. } => pass_depth += 1,
-                GpuCommand::EndRenderPass => {
-                    pass_depth -= 1;
-                    if pass_depth < 0 {
-                        return Err(HalError::UnbalancedCommandStream);
-                    }
-                }
-                GpuCommand::DrawInstanced { .. } => draw_calls += 1,
-                GpuCommand::DrawStroke(s) => draw_calls += if s.union { 2 } else { 1 },
-                GpuCommand::BackdropBlur(_) => draw_calls += 3,
-                GpuCommand::PopLayer(_) => draw_calls += 1,
-                GpuCommand::UploadSlice { len_bytes, .. } => uploaded_bytes += len_bytes,
-                GpuCommand::BindPipeline(_)
-                | GpuCommand::BindShader(_, _)
-                | GpuCommand::PushLayer(_)
-                | GpuCommand::SetScissor(_)
-                | GpuCommand::UploadAtlasRect { .. }
-                | GpuCommand::Present => {}
-            }
-        }
-        if pass_depth != 0 {
-            return Err(HalError::UnbalancedCommandStream);
-        }
-        self.submissions += 1;
-        self.last_epoch = frame_epoch;
-        Ok(SubmissionReceipt {
-            frame_epoch,
-            submitted: true,
-            command_count: stream.len(),
-            draw_calls,
-            uploaded_bytes,
-        })
-    }
-}
-
-macro_rules! impl_native_backend {
-    ($name:ident, $api:expr, $crate_name:expr, $fmt:expr, $align:expr) => {
-        #[derive(Debug, Default, Clone)]
-        pub struct $name {
-            telemetry: QueueTelemetry,
-        }
-        impl NativeBackend for $name {
-            const DESCRIPTOR: BackendDescriptor = BackendDescriptor {
-                api_name: $api,
-                binding_crate: $crate_name,
-                shader_format: $fmt,
-                min_ssbo_alignment: $align,
-                supports_push_constants: true,
-            };
-            fn submit_stream(
-                &mut self,
-                stream: &CommandStream<'_>,
-                frame_epoch: u64,
-            ) -> Result<SubmissionReceipt, HalError> {
-                self.telemetry.record_stream(stream, frame_epoch)
-            }
-            fn submission_count(&self) -> u64 {
-                self.telemetry.submissions
-            }
-        }
-    };
-}
-impl_native_backend!(VulkanBackend, "Vulkan 1.3", "ash", ShaderFormat::SpirV, 64);
-impl_native_backend!(
-    MetalBackend,
-    "Metal 3",
-    "objc2-metal",
-    ShaderFormat::Msl,
-    256
-);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceType {
@@ -507,10 +347,8 @@ pub struct RingSlice {
     pub element_count: usize,
 }
 
-/// Persistent 3-frame-in-flight mapped staging ring buffer with epoch fencing.
-#[derive(Debug, Clone)]
-pub struct TripleRingBuffer<T: Copy + Default> {
-    backing: Box<[T]>,
+#[derive(Debug, Clone, Copy)]
+struct RingLayout {
     slot_capacity: usize,
     slots: [RingSlot; FRAMES_IN_FLIGHT],
     active_slot: usize,
@@ -519,36 +357,31 @@ pub struct TripleRingBuffer<T: Copy + Default> {
     completed_epoch: u64,
 }
 
-impl<T: Copy + Default> TripleRingBuffer<T> {
-    pub fn new(slot_capacity: usize) -> Result<Self, HalError> {
-        if slot_capacity == 0 {
-            return Err(HalError::ZeroCapacity);
-        }
-        Ok(Self {
-            backing: vec![T::default(); slot_capacity * FRAMES_IN_FLIGHT].into_boxed_slice(),
+impl RingLayout {
+    const fn new(slot_capacity: usize) -> Self {
+        Self {
             slot_capacity,
-            slots: [RingSlot::default(); FRAMES_IN_FLIGHT],
+            slots: [RingSlot {
+                fence_epoch: 0,
+                written_count: 0,
+            }; FRAMES_IN_FLIGHT],
             active_slot: 0,
             next_slot: 0,
             current_epoch: 0,
             completed_epoch: 0,
-        })
+        }
     }
 
-    /// Whole 3-slot backing store; `RingSlice::offset_bytes` index into it.
-    #[must_use]
-    pub fn as_slice(&self) -> &[T] {
-        &self.backing
-    }
-    #[must_use]
-    pub const fn slot_capacity(&self) -> usize {
-        self.slot_capacity
-    }
-    pub fn signal_gpu_completed(&mut self, epoch: u64) {
-        self.completed_epoch = self.completed_epoch.max(epoch);
+    #[inline]
+    const fn total_capacity(&self) -> usize {
+        self.slot_capacity * FRAMES_IN_FLIGHT
     }
 
-    pub fn begin_frame(&mut self, next_epoch: u64) -> Result<RingFrameHandle, HalError> {
+    fn begin_frame(
+        &mut self,
+        next_epoch: u64,
+        elem_bytes: usize,
+    ) -> Result<RingFrameHandle, HalError> {
         if next_epoch <= self.current_epoch {
             return Err(HalError::InvalidEpoch {
                 requested: next_epoch,
@@ -573,24 +406,16 @@ impl<T: Copy + Default> TripleRingBuffer<T> {
         Ok(RingFrameHandle {
             slot_index,
             epoch: next_epoch,
-            base_offset_bytes: slot_index * self.slot_capacity * size_of::<T>(),
+            base_offset_bytes: slot_index * self.slot_capacity * elem_bytes,
         })
     }
 
-    pub fn push_slice(
+    fn reserve(
         &mut self,
         handle: &RingFrameHandle,
-        items: &[T],
+        len: usize,
+        elem_bytes: usize,
     ) -> Result<RingSlice, HalError> {
-        let r = self.reserve(handle, items.len())?;
-        let start = r.offset_bytes / size_of::<T>();
-        self.backing[start..start + items.len()].copy_from_slice(items);
-        Ok(r)
-    }
-
-    /// Claims `len` items of the active slot without writing them: the caller fills the same range of
-    /// [`Self::as_mut_slice`] or of a mapped GPU buffer laid out like the backing.
-    pub fn reserve(&mut self, handle: &RingFrameHandle, len: usize) -> Result<RingSlice, HalError> {
         if handle.epoch != self.current_epoch || handle.slot_index != self.active_slot {
             return Err(HalError::StaleRingHandle {
                 expected_epoch: self.current_epoch,
@@ -610,15 +435,110 @@ impl<T: Copy + Default> TripleRingBuffer<T> {
         Ok(RingSlice {
             slot_index: handle.slot_index,
             epoch: handle.epoch,
-            offset_bytes: start * size_of::<T>(),
-            len_bytes: len * size_of::<T>(),
+            offset_bytes: start * elem_bytes,
+            len_bytes: len * elem_bytes,
             element_count: len,
         })
     }
+}
 
-    /// Mutable whole backing, for ranges claimed with [`Self::reserve`].
+/// Persistent 3-frame-in-flight staging ring layout with epoch fencing and lazy CPU backing.
+///
+/// Hardware GPU backends write directly into their own mapped staging rings via [`Self::reserve`]
+/// and [`Self::total_bytes`], so CPU backing storage stays unallocated until a CPU/verifier caller
+/// writes through [`Self::push_slice`] or [`Self::as_mut_slice`].
+#[derive(Debug, Clone)]
+pub struct TripleRingBuffer<T: Copy + Default> {
+    layout: RingLayout,
+    cpu_backing: Vec<T>,
+}
+
+impl<T: Copy + Default> TripleRingBuffer<T> {
+    pub fn new(slot_capacity: usize) -> Result<Self, HalError> {
+        if slot_capacity == 0 {
+            return Err(HalError::ZeroCapacity);
+        }
+        let elem_bytes = size_of::<T>().max(1);
+        let max_slot_cap = usize::MAX / FRAMES_IN_FLIGHT / elem_bytes;
+        if slot_capacity > max_slot_cap {
+            return Err(HalError::RingCapacityExceeded {
+                requested: slot_capacity,
+                available: max_slot_cap,
+            });
+        }
+        Ok(Self {
+            layout: RingLayout::new(slot_capacity),
+            cpu_backing: Vec::new(),
+        })
+    }
+
+    fn ensure_cpu_backing(&mut self) -> &mut [T] {
+        let total = self.layout.total_capacity();
+        if self.cpu_backing.len() != total {
+            self.cpu_backing.resize(total, T::default());
+        }
+        &mut self.cpu_backing
+    }
+
+    /// Whole 3-slot CPU backing store once lazily allocated (`&[]` while hardware-only);
+    /// `RingSlice::offset_bytes` indexes into it.
+    #[must_use]
+    pub fn as_slice(&self) -> &[T] {
+        &self.cpu_backing
+    }
+
+    /// Whether CPU backing storage has been lazily allocated for this ring.
+    #[must_use]
+    pub fn has_cpu_backing(&self) -> bool {
+        !self.cpu_backing.is_empty()
+    }
+
+    #[must_use]
+    pub const fn slot_capacity(&self) -> usize {
+        self.layout.slot_capacity
+    }
+
+    /// Total element capacity across all [`FRAMES_IN_FLIGHT`] slots.
+    #[must_use]
+    pub const fn total_capacity(&self) -> usize {
+        self.layout.total_capacity()
+    }
+
+    /// Total byte capacity across all [`FRAMES_IN_FLIGHT`] slots.
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.layout.total_capacity() * size_of::<T>()
+    }
+
+    pub fn signal_gpu_completed(&mut self, epoch: u64) {
+        self.layout.completed_epoch = self.layout.completed_epoch.max(epoch);
+    }
+
+    pub fn begin_frame(&mut self, next_epoch: u64) -> Result<RingFrameHandle, HalError> {
+        self.layout.begin_frame(next_epoch, size_of::<T>())
+    }
+
+    pub fn push_slice(
+        &mut self,
+        handle: &RingFrameHandle,
+        items: &[T],
+    ) -> Result<RingSlice, HalError> {
+        let r = self.reserve(handle, items.len())?;
+        let start = r.offset_bytes / size_of::<T>();
+        self.ensure_cpu_backing()[start..start + items.len()].copy_from_slice(items);
+        Ok(r)
+    }
+
+    /// Claims `len` items of the active slot without writing them: the caller fills the same range of
+    /// [`Self::as_mut_slice`] or of a mapped GPU buffer laid out like the ring layout.
+    pub fn reserve(&mut self, handle: &RingFrameHandle, len: usize) -> Result<RingSlice, HalError> {
+        self.layout.reserve(handle, len, size_of::<T>())
+    }
+
+    /// Mutable whole CPU backing, lazily allocated on first request for ranges claimed with
+    /// [`Self::reserve`].
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.backing
+        self.ensure_cpu_backing()
     }
 }
 
@@ -1013,55 +933,6 @@ impl Drop for RenderPassGuard<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ShaderBinaryDesc {
-    pub program: ShaderProgram,
-    pub format: ShaderFormat,
-    pub entry_point: &'static str,
-    pub prim_stride: usize,
-    pub style_stride: usize,
-    pub bytecode: &'static [u8],
-}
-
-impl ShaderBinaryDesc {
-    pub fn validate(&self) -> Result<(), HalError> {
-        if self.entry_point.is_empty() {
-            return Err(HalError::EmptyShaderEntryPoint {
-                program: self.program,
-                format: self.format,
-            });
-        }
-        if self.prim_stride != size_of::<GpuPrimitive>() {
-            return Err(HalError::InvalidBindingStride {
-                program: self.program,
-                binding: 0,
-                expected: size_of::<GpuPrimitive>(),
-                actual: self.prim_stride,
-            });
-        }
-        if self.style_stride != size_of::<GpuStyle>() {
-            return Err(HalError::InvalidBindingStride {
-                program: self.program,
-                binding: 1,
-                expected: size_of::<GpuStyle>(),
-                actual: self.style_stride,
-            });
-        }
-        let valid_magic = match self.format {
-            ShaderFormat::SpirV => self.bytecode.starts_with(&[0x03, 0x02, 0x23, 0x07]),
-            ShaderFormat::Dxil => self.bytecode.starts_with(b"DXBC"),
-            ShaderFormat::Msl => self.bytecode.starts_with(b"MTLB"),
-        };
-        if !valid_magic {
-            return Err(HalError::InvalidShaderMagic {
-                program: self.program,
-                format: self.format,
-            });
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod adapter_filter_tests {
     use super::*;
@@ -1153,6 +1024,37 @@ mod adapter_filter_tests {
             }
         );
     }
+
+    #[test]
+    fn triple_ring_defers_cpu_backing_allocation_until_cpu_write() {
+        let mut ring = TripleRingBuffer::<u8>::new(64 * 1024).expect("ring");
+        assert!(!ring.has_cpu_backing());
+        assert_eq!(ring.as_slice().len(), 0);
+        assert_eq!(ring.total_capacity(), 192 * 1024);
+        assert_eq!(ring.total_bytes(), 192 * 1024);
+
+        let h1 = ring.begin_frame(1).expect("frame 1");
+        let r1 = ring.reserve(&h1, 256).expect("reserve");
+        assert_eq!((r1.slot_index, r1.offset_bytes, r1.len_bytes), (0, 0, 256));
+        assert!(
+            !ring.has_cpu_backing(),
+            "hardware-only begin_frame + reserve must not allocate CPU backing"
+        );
+
+        let h2 = ring.begin_frame(2).expect("frame 2");
+        let r2 = ring.push_slice(&h2, &[7u8; 16]).expect("push_slice");
+        assert!(ring.has_cpu_backing());
+        assert_eq!(ring.as_slice().len(), ring.total_capacity());
+        assert_eq!(
+            &ring.as_slice()[r2.offset_bytes..r2.offset_bytes + 16],
+            &[7u8; 16]
+        );
+
+        assert!(matches!(
+            TripleRingBuffer::<u64>::new(usize::MAX),
+            Err(HalError::RingCapacityExceeded { .. })
+        ));
+    }
 }
 
 #[cfg(kani)]
@@ -1210,7 +1112,8 @@ mod kani_proofs {
                 assert_eq!(slice.epoch, e3);
                 assert_eq!(slice.element_count, req_len);
                 let slot_end = h3.base_offset_bytes + slot_cap * size_of::<u32>();
-                let backing_bytes = ring.as_slice().len() * size_of::<u32>();
+                let backing_bytes = ring.total_bytes();
+                assert!(!ring.has_cpu_backing());
                 assert!(slice.offset_bytes >= h3.base_offset_bytes);
                 assert!(slice.offset_bytes + slice.len_bytes <= slot_end);
                 assert!(slice.offset_bytes + slice.len_bytes <= backing_bytes);

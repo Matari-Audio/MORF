@@ -104,37 +104,23 @@ fn triple_ring_epoch_fencing_16_tile_scissors_and_zero_submit_on_none() {
         (2 * size_of::<GpuPrimitive>(), 2 * size_of::<GpuStyle>())
     );
 
-    let (mut enc, mut vk) = (CommandEncoder::with_capacity(64), VulkanBackend::default());
+    let mut enc = CommandEncoder::with_capacity(64);
     let empty = enc
         .encode_damaged_frame(4, [1280, 800], &FrameDamage::None, ps, ss, 2)
         .expect("enc");
-    assert!(!vk.submit_stream(&empty, 4).expect("sub").submitted && vk.submission_count() == 0);
+    assert!(empty.is_empty());
 
     let tiles: [[u32; 4]; 16] = core::array::from_fn(|i| [(i as u32) * 32, 0, 32, 32]);
     let dmg = FrameDamage::from_tiles(&tiles).expect("16 tiles");
     let stream = enc
         .encode_damaged_frame(5, [1280, 800], &dmg, ps, ss, 2)
         .expect("enc16");
-    let r1 = vk.submit_stream(&stream, 5).expect("sub16");
-    assert!(r1.submitted && r1.draw_calls == tiles.len());
-
-    for program in [
-        ShaderProgram::MorfQuad,
-        ShaderProgram::WeldN,
-        ShaderProgram::BlurDownsample,
-        ShaderProgram::BlurUpsample,
-        ShaderProgram::Present,
-    ] {
-        let desc = ShaderBinaryDesc {
-            program,
-            format: ShaderFormat::SpirV,
-            entry_point: "fs_main",
-            prim_stride: 32,
-            style_stride: 48,
-            bytecode: &[0x03, 0x02, 0x23, 0x07, 0x00, 0x01],
-        };
-        assert!(desc.validate().is_ok());
-    }
+    let staging = vec![0u8; ps.offset_bytes.max(ss.offset_bytes) + ps.len_bytes.max(ss.len_bytes)];
+    let mut verifier = DryRunFfiVerifier::new(8, staging.len());
+    let stats = dispatch_stream(&mut verifier, &stream, &staging, &[], None, SurfaceId(0))
+        .expect("dispatch 16 tiles");
+    assert_eq!(stats.draw_calls, tiles.len());
+    assert_eq!(verifier.report().draw_calls, tiles.len() as u32);
 }
 
 #[test]
@@ -201,76 +187,65 @@ fn encode_frame_clamps_tiles_skips_offscreen_and_orders_atlas_uploads_first() {
 
 #[test]
 fn dry_run_accepts_valid_frame_and_rejects_bad_ordering() {
-    let (payload, mut stream, mut verifier) = (
-        [1u8; 64],
-        ffi_executors::CommandStream::new(),
-        DryRunFfiVerifier::new(4, 256),
-    );
-    for cmd in [
-        ffi_executors::GpuCommand::UploadSlice {
-            offset: 0,
-            bytes: &payload,
-        },
-        ffi_executors::GpuCommand::BeginRenderPass(RenderPassDesc {
-            width: 1280,
-            height: 720,
-            clear_color: Some([0.02, 0.02, 0.03, 1.0]),
-        }),
-        ffi_executors::GpuCommand::BindPipeline(PipelineId(0)),
-        ffi_executors::GpuCommand::SetScissor(ScissorRect {
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 720,
-        }),
-        ffi_executors::GpuCommand::DrawInstanced(DrawCall {
-            vertex_count: 6,
-            instance_count: 42,
-            first_vertex: 0,
-            first_instance: 0,
-        }),
-        ffi_executors::GpuCommand::EndRenderPass,
-        ffi_executors::GpuCommand::Present(SurfaceId(1)),
-    ] {
-        stream.push(cmd);
-    }
-    verifier
-        .execute_stream(&stream)
-        .expect("valid frame should pass");
+    let payload = [1u8; 64];
+    let slice = RingSlice {
+        slot_index: 0,
+        epoch: 1,
+        offset_bytes: 0,
+        len_bytes: payload.len(),
+        element_count: 2,
+    };
+    let mut enc = CommandEncoder::with_capacity(16);
+    let stream = enc
+        .encode_frame(1, [1280, 720], &FrameDamage::Full, &[slice], 0, 42, &[])
+        .expect("encode valid frame");
+    let mut verifier = DryRunFfiVerifier::new(8, 256);
+    let stats = dispatch_stream(
+        &mut verifier,
+        &stream,
+        &payload,
+        &[],
+        Some([0.02, 0.02, 0.03, 1.0]),
+        SurfaceId(1),
+    )
+    .expect("valid frame should pass");
     assert_eq!(
         (
+            stats.draw_calls,
             verifier.report().draw_calls,
             verifier.report().uploaded_bytes,
-            verifier.report().presented_surface
+            verifier.report().presented_surface,
         ),
-        (1, payload.len(), Some(SurfaceId(1)))
+        (1, 1, payload.len(), Some(SurfaceId(1)))
     );
 
-    let mut bad = ffi_executors::CommandStream::new();
-    bad.push(ffi_executors::GpuCommand::BeginRenderPass(RenderPassDesc {
+    let mut bad = DryRunFfiVerifier::new(2, 64);
+    bad.begin_render_pass(RenderPassDesc {
         width: 100,
         height: 100,
         clear_color: None,
-    }));
-    bad.push(ffi_executors::GpuCommand::SetScissor(ScissorRect {
-        x: 50,
-        y: 0,
-        width: 60,
-        height: 100,
-    }));
+    })
+    .expect("begin pass");
     assert!(matches!(
-        DryRunFfiVerifier::new(2, 64).execute_stream(&bad),
+        bad.set_scissor(ScissorRect {
+            x: 50,
+            y: 0,
+            width: 60,
+            height: 100,
+        }),
         Err(FfiError::ScissorOutOfBounds { .. })
     ));
-    let mut in_pass = ffi_executors::CommandStream::new();
-    in_pass.push(ffi_executors::GpuCommand::BeginRenderPass(RenderPassDesc {
-        width: 100,
-        height: 100,
-        clear_color: None,
-    }));
-    in_pass.push(ffi_executors::GpuCommand::Present(SurfaceId(0)));
+
+    let mut in_pass = DryRunFfiVerifier::new(2, 64);
+    in_pass
+        .begin_render_pass(RenderPassDesc {
+            width: 100,
+            height: 100,
+            clear_color: None,
+        })
+        .expect("begin pass");
     assert_eq!(
-        DryRunFfiVerifier::new(2, 64).execute_stream(&in_pass),
+        in_pass.present(SurfaceId(0)),
         Err(FfiError::PresentInsideRenderPass)
     );
 }
