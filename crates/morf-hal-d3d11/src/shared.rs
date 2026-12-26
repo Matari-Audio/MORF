@@ -60,9 +60,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_DEBUG_ALL, DXGI_DEBUG_RLO_DETAIL,
-    DXGI_DEBUG_RLO_IGNORE_INTERNAL, DXGI_ERROR_SDK_COMPONENT_MISSING, IDXGIAdapter1, IDXGIDebug,
-    IDXGIDevice, IDXGIFactory1, IDXGIFactory2,
+    DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_DEBUG_ALL, DXGI_DEBUG_RLO_DETAIL,
+    DXGI_DEBUG_RLO_IGNORE_INTERNAL, DXGI_ERROR_SDK_COMPONENT_MISSING,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1,
+    IDXGIDebug, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIFactory6,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -652,6 +653,8 @@ pub(crate) struct SharedState {
     builtins: [Option<BuiltinSlot>; 10],
     custom_fill_ps: Vec<(u64, ID3D11PixelShader)>,
     custom_effect_ps: Vec<(u64, ID3D11PixelShader)>,
+    fallback_effect_ps: Option<ID3D11PixelShader>,
+    failed_custom_shaders: FailedShaderCache,
     blend_states: Vec<(BlendKey, ID3D11BlendState)>,
     compile_fn: Option<PfnD3dCompile>,
     cache_path: Option<PathBuf>,
@@ -910,6 +913,8 @@ impl SharedState {
         }
         self.custom_fill_ps.clear();
         self.custom_effect_ps.clear();
+        self.fallback_effect_ps = None;
+        self.failed_custom_shaders.clear();
         self.blend_states.clear();
         for slot in &mut self.builtins {
             *slot = None;
@@ -1187,6 +1192,7 @@ impl SharedD3d11 {
         hlsl: &str,
         flush: CacheFlush,
     ) -> Result<ID3D11PixelShader, FfiError> {
+        let src_hash = fnv1a_mix(0xcbf2_9ce4_8422_2325, hlsl.as_bytes());
         {
             let st = self
                 .state
@@ -1200,15 +1206,33 @@ impl SharedD3d11 {
             if let Some((_, ps)) = list.iter().find(|(i, _)| *i == id) {
                 return Ok(ps.clone());
             }
+            if st.failed_custom_shaders.contains(is_effect, id, src_hash) {
+                return Err(FfiError::Backend(
+                    "custom D3D11 shader compilation failed (cached)",
+                ));
+            }
         }
         let (tag, entry) = if is_effect {
             (11u64, c"EffectPS")
         } else {
             (10u64, c"PSMain")
         };
-        let key = hash_u64(&[tag, id, fnv1a_mix(0xcbf2_9ce4_8422_2325, hlsl.as_bytes())]);
-        let dxbc = self.compile_dxbc(key, hlsl, entry, c"ps_5_0", flush)?;
-        let ps = SharedState::create_ps(self.device(), &dxbc)?;
+        let key = hash_u64(&[tag, id, src_hash]);
+        let compiled = self
+            .compile_dxbc(key, hlsl, entry, c"ps_5_0", flush)
+            .and_then(|dxbc| SharedState::create_ps(self.device(), &dxbc));
+        let ps = match compiled {
+            Ok(ps) => ps,
+            Err(err) => {
+                if is_non_retiring_custom_shader_error(&err)
+                    && !self.is_device_lost()
+                    && let Ok(mut st) = self.state.lock()
+                {
+                    st.failed_custom_shaders.record(is_effect, id, src_hash);
+                }
+                return Err(err);
+            }
+        };
         let mut st = self
             .state
             .lock()
@@ -1223,6 +1247,58 @@ impl SharedD3d11 {
         }
         list.push((id, ps.clone()));
         Ok(ps)
+    }
+
+    /// Time-independent passthrough pixel shader used when a custom effect shader fails
+    /// `D3DCompile` (unlike built-in `PostPS`, this ignores `PostPush::a.z`, which carries
+    /// custom-effect `time`).
+    pub(crate) fn fallback_effect_pipe(
+        &self,
+        flush: CacheFlush,
+    ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
+        const FALLBACK_EFFECT_PASSTHROUGH_HLSL: &str = "\
+Texture2D<float4> src : register(t0);\n\
+struct PostVsOut { float4 pos : SV_POSITION; };\n\
+float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(input.pos.xy), 0)); }\n";
+        let ps = {
+            let existing = {
+                let st = self
+                    .state
+                    .lock()
+                    .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+                st.fallback_effect_ps.clone()
+            };
+            if let Some(ps) = existing {
+                ps
+            } else {
+                let src_hash = fnv1a_mix(
+                    0xcbf2_9ce4_8422_2325,
+                    FALLBACK_EFFECT_PASSTHROUGH_HLSL.as_bytes(),
+                );
+                let key = hash_u64(&[12u64, 0u64, src_hash]);
+                let dxbc = self.compile_dxbc(
+                    key,
+                    FALLBACK_EFFECT_PASSTHROUGH_HLSL,
+                    c"EffectPS",
+                    c"ps_5_0",
+                    flush,
+                )?;
+                let created = SharedState::create_ps(self.device(), &dxbc)?;
+                let mut st = self
+                    .state
+                    .lock()
+                    .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+                st.fallback_effect_ps.get_or_insert(created).clone()
+            }
+        };
+        let dev = self.device();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let vs = st.builtin_vs(dev, BuiltinShader::PostVs)?;
+        let blend = st.blend_state(dev, BlendKey::Mode(BlendMode::Opaque, false))?;
+        Ok(D3d11Pipe { vs, ps, blend })
     }
 
     pub(crate) fn quad_pipe(
@@ -1372,7 +1448,8 @@ impl SharedD3d11 {
         }
     }
 
-    /// Lightweight DXGI adapter fingerprint probe using `CreateDXGIFactory1` + `EnumAdapters1` + `GetDesc1`.
+    /// Lightweight DXGI adapter fingerprint probe using `CreateDXGIFactory1` +
+    /// `IDXGIFactory6::EnumAdapterByGpuPreference` (falling back to `EnumAdapters1`) + `GetDesc1`.
     /// Populates real `VendorId`, `DeviceId`, and UMD driver version without creating a D3D11 device,
     /// honoring `MORF_FORCE_WARP`, `MORF_ALLOW_WARP`, and `MORF_ALLOW_SOFTWARE_GPU` identically to
     /// `SharedD3d11::select_and_create`.
@@ -1415,15 +1492,9 @@ impl SharedD3d11 {
         // SAFETY: `fac_raw` is an owning `IDXGIFactory1` (+1 refcount) dropped before `dll_dxgi`.
         let factory1 = unsafe { IDXGIFactory1::from_raw(fac_raw) };
         let (mut infos, mut versions) = (Vec::new(), Vec::new());
-        for idx in 0..16u32 {
-            // SAFETY: `factory1` is a live `IDXGIFactory1`.
-            let Ok(ad) = (unsafe { factory1.EnumAdapters1(idx) }) else {
-                break;
-            };
-            // SAFETY: `ad` is a live `IDXGIAdapter1`.
-            let Ok(d) = (unsafe { ad.GetDesc1() }) else {
-                continue;
-            };
+        let (enumerated, order) =
+            Self::enumerate_dxgi_adapters(&factory1, AdapterFilter::default().prefer_discrete);
+        for (ad, d) in enumerated {
             // SAFETY: queries UMD driver version from DXGI adapter.
             let umd_ver = unsafe { ad.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
             let dev_type = if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
@@ -1443,7 +1514,73 @@ impl SharedD3d11 {
             });
             versions.push(format_umd_driver_version(umd_ver));
         }
-        select_d3d11_probe_fingerprint(&infos, &versions, false, allow_warp)
+        select_d3d11_probe_fingerprint_ordered(&infos, &versions, order, false, allow_warp)
+    }
+
+    /// Enumerates DXGI adapters via `IDXGIFactory6::EnumAdapterByGpuPreference` (honoring hybrid
+    /// Optimus / switchable graphics policy) when available, falling back to `EnumAdapters1`, and
+    /// deduplicating repeated LUIDs and headless dual-WARP entries.
+    fn enumerate_dxgi_adapters(
+        factory1: &IDXGIFactory1,
+        prefer_discrete: bool,
+    ) -> (Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, DxgiAdapterOrder) {
+        let mut raw_adapters = Vec::new();
+        let mut order = DxgiAdapterOrder::LegacyEnumAdapters1;
+        if let Ok(factory6) = factory1.cast::<IDXGIFactory6>() {
+            let pref = match select_dxgi_gpu_preference(prefer_discrete) {
+                DxgiGpuPreference::MinimumPower => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                DxgiGpuPreference::HighPerformance => DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            };
+            for idx in 0..16u32 {
+                // SAFETY: `factory6` is a live `IDXGIFactory6` queried from `factory1`.
+                let Ok(ad) =
+                    (unsafe { factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, pref) })
+                else {
+                    break;
+                };
+                // SAFETY: `ad` is a live `IDXGIAdapter1`.
+                let Ok(desc) = (unsafe { ad.GetDesc1() }) else {
+                    continue;
+                };
+                raw_adapters.push((ad, desc));
+            }
+            if !raw_adapters.is_empty() {
+                order = DxgiAdapterOrder::OsGpuPreference;
+            }
+        }
+        if raw_adapters.is_empty() {
+            for idx in 0..16u32 {
+                // SAFETY: `factory1` is a live `IDXGIFactory1`.
+                let Ok(ad) = (unsafe { factory1.EnumAdapters1(idx) }) else {
+                    break;
+                };
+                // SAFETY: `ad` is a live `IDXGIAdapter1`.
+                let Ok(desc) = (unsafe { ad.GetDesc1() }) else {
+                    continue;
+                };
+                raw_adapters.push((ad, desc));
+            }
+        }
+        let identities: Vec<DxgiAdapterIdentity> = raw_adapters
+            .iter()
+            .map(|(_, d)| DxgiAdapterIdentity {
+                luid_high: d.AdapterLuid.HighPart,
+                luid_low: d.AdapterLuid.LowPart,
+                vendor_id: d.VendorId,
+                device_id: d.DeviceId,
+                is_software: (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
+            })
+            .collect();
+        let keep = dedup_dxgi_adapter_indices(&identities);
+        let mut out = Vec::with_capacity(keep.len());
+        let mut keep_iter = keep.into_iter().peekable();
+        for (idx, item) in raw_adapters.into_iter().enumerate() {
+            if keep_iter.peek() == Some(&idx) {
+                keep_iter.next();
+                out.push(item);
+            }
+        }
+        (out, order)
     }
 
     fn create(
@@ -1599,15 +1736,9 @@ impl SharedD3d11 {
         let mut try_warp = force_warp;
         if !force_warp {
             let (mut adapters, mut infos, mut telems) = (Vec::new(), Vec::new(), Vec::new());
-            for idx in 0..16u32 {
-                // SAFETY: `factory1` is a live `IDXGIFactory1`.
-                let Ok(ad) = (unsafe { factory1.EnumAdapters1(idx) }) else {
-                    break;
-                };
-                // SAFETY: `ad` is a live `IDXGIAdapter1`.
-                let Ok(d) = (unsafe { ad.GetDesc1() }) else {
-                    continue;
-                };
+            let (enumerated, order) =
+                Self::enumerate_dxgi_adapters(factory1, filter.prefer_discrete);
+            for (ad, d) in enumerated {
                 // SAFETY: queries the UMD driver version for diagnostics.
                 let umd_ver = unsafe { ad.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
                 let dev_type = if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
@@ -1635,7 +1766,7 @@ impl SharedD3d11 {
                 });
                 adapters.push(ad);
             }
-            match plan_d3d11_adapters(&infos, filter, force_warp, allow_warp) {
+            match plan_d3d11_adapters_ordered(&infos, filter, order, force_warp, allow_warp) {
                 D3d11AdapterPlan::Hardware {
                     ranked_indices,
                     allow_warp_fallback,
@@ -1776,6 +1907,8 @@ impl SharedD3d11 {
             builtins: [const { None }; 10],
             custom_fill_ps: Vec::new(),
             custom_effect_ps: Vec::new(),
+            fallback_effect_ps: None,
+            failed_custom_shaders: FailedShaderCache::new(),
             blend_states: Vec::new(),
             compile_fn: None,
             cache_path,

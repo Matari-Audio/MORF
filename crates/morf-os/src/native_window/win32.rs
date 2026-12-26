@@ -44,8 +44,8 @@ use windows_sys::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{
-            GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
-            TRACKMOUSEEVENT, TrackMouseEvent,
+            GetCapture, GetFocus, GetKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, ReleaseCapture,
+            SetCapture, SetFocus, TRACKMOUSEEVENT, TrackMouseEvent,
         },
         Shell::{
             ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_WINDOWPOSCHANGED,
@@ -969,6 +969,7 @@ struct Win32State {
     os_scale: f64,
     host_override: Option<f64>,
     refresh_hz: f64,
+    last_monitor: HMONITOR,
     tracking_mouse: bool,
     captured_mask: u8,
     last_pos: (f32, f32),
@@ -1237,14 +1238,27 @@ fn apply_appbar(hwnd: Ptr, state_ptr: *mut Win32State) -> Option<(u32, u32)> {
     Some(size)
 }
 
-fn pending_char(hwnd: Ptr) -> String {
-    let mut m = MSG::default();
-    if unsafe { PeekMessageW(&mut m, hwnd, 0x0102, 0x0102, 0) } == 0 {
-        return String::new();
-    }
-    char::from_u32((m.wParam & 0xFFFF) as u32)
+fn win32_decode_pending_char(wparam: usize) -> String {
+    char::from_u32((wparam & 0xFFFF) as u32)
         .filter(|c| !c.is_control())
         .map_or_else(String::new, |c| c.to_string())
+}
+
+/// Peeks a queued `WM_CHAR` (`0x0102`) or `WM_DEADCHAR` (`0x0103`) message for `hwnd`.
+///
+/// Returns `None` when no character/dead-character message is queued, or `Some(text)` when one is
+/// present (including European dead keys so `FieldClaim::Text` admits them).
+fn pending_char(hwnd: Ptr) -> Option<String> {
+    let mut m = MSG::default();
+    if unsafe { PeekMessageW(&mut m, hwnd, 0x0102, 0x0103, 0) } == 0 {
+        return None;
+    }
+    Some(win32_decode_pending_char(m.wParam))
+}
+
+#[inline]
+const fn win32_next_skip_char(pressed: bool, kept: bool, has_pending_char: bool) -> bool {
+    pressed && !kept && has_pending_char
 }
 
 #[inline]
@@ -1254,7 +1268,85 @@ const fn win32_lparam_is_repeat(pressed: bool, lp: isize) -> bool {
 
 #[inline]
 fn win32_is_embedded_child(parent: Ptr, style: u32) -> bool {
-    !parent.is_null() && (style & 0x4000_0000) != 0
+    !parent.is_null() && (style & WS_CHILD) != 0
+}
+
+#[inline]
+fn win32_should_focus_on_lbutton_down(parent: Ptr, style: u32, wants_any_key: bool) -> bool {
+    !win32_is_embedded_child(parent, style) || wants_any_key
+}
+
+#[inline]
+fn win32_should_return_focus_to_parent(parent: Ptr, style: u32) -> bool {
+    win32_is_embedded_child(parent, style)
+}
+
+/// Style and extended style for floating plugin popups (`open_top_level`).
+///
+/// Always includes `WS_CLIPCHILDREN` for D3D11/child-control hygiene. Owned popups omit global
+/// `WS_EX_TOPMOST` because Win32 ownership already keeps them above the owner DAW window without
+/// covering unrelated applications; only unowned tool windows request `WS_EX_TOPMOST`.
+#[inline]
+const fn win32_popup_window_styles(resizable: bool, has_owner: bool) -> (u32, u32) {
+    let style =
+        WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | if resizable { WS_THICKFRAME } else { 0 };
+    let ex_style = if has_owner {
+        WS_EX_TOOLWINDOW
+    } else {
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+    };
+    (style, ex_style)
+}
+
+/// Initial `(x, y)` passed to `CreateWindowExW`: standalone top-level windows use `CW_USEDEFAULT`
+/// so Windows cascades them naturally instead of pinning them to `(0, 0)`.
+#[inline]
+const fn win32_initial_window_pos(is_standalone: bool) -> (i32, i32) {
+    const CW_USEDEFAULT_I32: i32 = 0x8000_0000_u32 as i32;
+    if is_standalone {
+        (CW_USEDEFAULT_I32, CW_USEDEFAULT_I32)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Returns `true` when `StretchDIBits` succeeded (`> 0` scan lines copied, or empty `h == 0`).
+#[inline]
+const fn win32_stretch_dibits_succeeded(result: i32, height: u32) -> bool {
+    !(result <= 0 && height > 0)
+}
+
+/// Whether `WM_SYSKEYDOWN` (`0x0104`) / `WM_SYSKEYUP` (`0x0105`) should be forwarded to
+/// `DefWindowProcW`. Only `Alt+F4` (`0x73`) and top-level `Alt+Space` (`0x20`) are forwarded; all
+/// other `Alt` / `Alt+<key>` combinations return `0` to prevent `SC_KEYMENU` menu-bar hijack and
+/// system error beeps.
+#[inline]
+const fn win32_should_forward_syskey(vk: u32, is_embedded_child: bool) -> bool {
+    vk == 0x73 || (!is_embedded_child && vk == 0x20)
+}
+
+/// Whether `WM_SYSCHAR` (`0x0106`) should be forwarded to `DefWindowProcW`.
+///
+/// Only top-level `Alt+Space` (`0x20`) opens the system menu; other `WM_SYSCHAR` messages return
+/// `0` so Windows does not emit the menu-mnemonic error beep.
+#[inline]
+const fn win32_should_forward_syschar(wparam: usize, is_embedded_child: bool) -> bool {
+    !is_embedded_child && wparam == 0x20
+}
+
+/// Whether `WM_SYSCOMMAND` (`0x0112`) should be suppressed (`return 0`).
+///
+/// Suppresses `SC_KEYMENU` (`0xF100`, masked by `0xFFF0` per MSDN) unless `lparam == VK_SPACE`
+/// (`0x20`) on a top-level window.
+#[inline]
+const fn win32_should_suppress_syscommand(
+    wparam: usize,
+    lparam: isize,
+    is_embedded_child: bool,
+) -> bool {
+    const SC_KEYMENU: usize = 0xF100;
+    const VK_SPACE: isize = 0x20;
+    (wparam & 0xFFF0) == SC_KEYMENU && (is_embedded_child || lparam != VK_SPACE)
 }
 
 fn admit_key(hwnd: Ptr, st: &mut Win32State, msg: u32, wp: usize, lp: isize) -> bool {
@@ -1263,15 +1355,13 @@ fn admit_key(hwnd: Ptr, st: &mut Win32State, msg: u32, wp: usize, lp: isize) -> 
         win_vk(wp as u32),
         win_mods(),
     );
-    let text = if pressed {
-        pending_char(hwnd)
-    } else {
-        String::new()
-    };
+    let pending = if pressed { pending_char(hwnd) } else { None };
+    let has_pending_char = pending.is_some();
+    let text = pending.unwrap_or_default();
     let is_repeat = win32_lparam_is_repeat(pressed, lp);
     let kept = st.keys.admit_key(key, &text, mods, pressed, is_repeat);
     if pressed {
-        st.skip_char = !kept;
+        st.skip_char = win32_next_skip_char(pressed, kept, has_pending_char);
     }
     if !kept {
         unsafe { PostMessageW(st.parent, msg, wp, lp) };
@@ -1521,6 +1611,14 @@ fn unregister_window_class(inst: Ptr) {
     }
 }
 
+fn sync_monitor_refresh_hz(hwnd: Ptr, st: &mut Win32State) {
+    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if !mon.is_null() && mon != st.last_monitor {
+        st.last_monitor = mon;
+        st.refresh_hz = query_refresh_hz(hwnd);
+    }
+}
+
 fn query_refresh_hz(hwnd: Ptr) -> f64 {
     unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -1691,7 +1789,12 @@ fn win_mods() -> NativeMods {
         meta: down(0x5B) || down(0x5C),
     }
 }
-fn win_vk(vk: u32) -> NativeKey {
+#[inline]
+const fn win32_is_oem_vk(vk: u32) -> bool {
+    matches!(vk, 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+}
+
+fn win_vk_with_mapped_char(vk: u32, mapped_char_raw: u32) -> NativeKey {
     match vk {
         0x08 => NativeKey::Backspace,
         0x09 => NativeKey::Tab,
@@ -1709,9 +1812,45 @@ fn win_vk(vk: u32) -> NativeKey {
         0x2D => NativeKey::Insert,
         0x2E => NativeKey::Delete,
         0x30..=0x39 | 0x41..=0x5A => NativeKey::Char((vk as u8 as char).to_ascii_lowercase()),
-        0x70..=0x7B => NativeKey::F((vk - 0x70 + 1) as u8),
+        0x60..=0x69 => NativeKey::Char((b'0' + (vk - 0x60) as u8) as char),
+        0x6A => NativeKey::Char('*'),
+        0x6B => NativeKey::Char('+'),
+        0x6C => NativeKey::Char(','),
+        0x6D => NativeKey::Char('-'),
+        0x6E => NativeKey::Char('.'),
+        0x6F => NativeKey::Char('/'),
+        0x70..=0x87 => NativeKey::F((vk - 0x70 + 1) as u8),
+        _ if win32_is_oem_vk(vk) => {
+            // `MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR)` sets bit 31 (`0x8000_0000`) for dead keys
+            // and stores the unshifted character code in the low bits.
+            let code = mapped_char_raw & 0x7FFF_FFFF;
+            if code == 0 {
+                return NativeKey::Unknown(vk);
+            }
+            match char::from_u32(code).filter(|c| !c.is_control()) {
+                Some(ch) if ch.is_ascii() => NativeKey::Char(ch.to_ascii_lowercase()),
+                Some(ch) => {
+                    let mut lower = ch.to_lowercase();
+                    let folded = match (lower.next(), lower.next()) {
+                        (Some(c), None) => c,
+                        _ => ch,
+                    };
+                    NativeKey::Char(folded)
+                }
+                None => NativeKey::Unknown(vk),
+            }
+        }
         _ => NativeKey::Unknown(vk),
     }
+}
+
+fn win_vk(vk: u32) -> NativeKey {
+    let mapped = if win32_is_oem_vk(vk) {
+        unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) }
+    } else {
+        0
+    };
+    win_vk_with_mapped_char(vk, mapped)
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) -> isize {
@@ -1837,7 +1976,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         0x0047 => {
-            let registered = unsafe { (*ptr).appbar.as_ref().is_some_and(|ab| ab.registered) };
+            let registered = {
+                let st = unsafe { &mut *ptr };
+                sync_monitor_refresh_hz(hwnd, st);
+                st.appbar.as_ref().is_some_and(|ab| ab.registered)
+            };
             if registered {
                 let mut abd = appbar_data(hwnd);
                 unsafe {
@@ -1848,8 +1991,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         }
         0x007E => {
             let has_appbar = unsafe {
-                (*ptr).refresh_hz = query_refresh_hz(hwnd);
-                (*ptr).appbar.is_some()
+                let st = &mut *ptr;
+                st.last_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                st.refresh_hz = query_refresh_hz(hwnd);
+                st.appbar.is_some()
             };
             if has_appbar {
                 let _ = apply_appbar(hwnd, ptr);
@@ -1896,7 +2041,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         0x0021 => MA_ACTIVATE,
         0x0087 => {
             let st = unsafe { &*ptr };
-            win32_dlg_code(st.parent.is_null(), st.keys.wants_any_key())
+            win32_dlg_code(
+                !win32_is_embedded_child(st.parent, st.style),
+                st.keys.wants_any_key(),
+            )
         }
         0x0024 => {
             let st = unsafe { &*ptr };
@@ -2015,9 +2163,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             } else {
                 dpi_for_window(hwnd)
             });
+            let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
             let hz = query_refresh_hz(hwnd);
             let (top_level, is_docked) = {
                 let st = unsafe { &mut *ptr };
+                st.last_monitor = mon;
                 st.refresh_hz = hz;
                 if let Some(changed) =
                     win32_apply_dpi_change(&mut st.os_scale, &mut st.scale, st.host_override, scale)
@@ -2124,19 +2274,34 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 st.last_input_time = ts;
                 let was_zero = st.captured_mask == 0;
                 st.captured_mask |= bit;
-                let want_focus = msg == 0x0201 && (st.parent.is_null() || st.keys.wants_any_key());
+                let want_focus = msg == 0x0201
+                    && win32_should_focus_on_lbutton_down(
+                        st.parent,
+                        st.style,
+                        st.keys.wants_any_key(),
+                    );
                 (was_zero, want_focus)
             };
             if need_focus && unsafe { GetFocus() } != hwnd {
                 let _ = unsafe { SetFocus(hwnd) };
             }
-            if need_cap {
-                unsafe { SetCapture(hwnd) };
+            // Reload `GWLP_USERDATA` after synchronous `SetFocus` / `SetCapture` because host
+            // focus/capture handlers can synchronously destroy this plugin window (`WM_NCDESTROY`).
+            if need_cap && unsafe { IsWindow(hwnd) } != 0 {
+                let live = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
+                if !live.is_null() {
+                    unsafe { SetCapture(hwnd) };
+                }
             }
-            let mods = super::win32_merge_mouse_mods(win_mods(), wp);
-            unsafe { &mut *ptr }
-                .events
-                .push(NativeEvent::PointerDown(btn, x, y, mods));
+            if unsafe { IsWindow(hwnd) } != 0 {
+                let live = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
+                if !live.is_null() {
+                    let mods = super::win32_merge_mouse_mods(win_mods(), wp);
+                    unsafe { &mut *live }
+                        .events
+                        .push(NativeEvent::PointerDown(btn, x, y, mods));
+                }
+            }
             0
         }
         0x0202 | 0x0205 | 0x0208 => {
@@ -2160,10 +2325,15 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             if need_rel {
                 unsafe { ReleaseCapture() };
             }
-            let mods = super::win32_merge_mouse_mods(win_mods(), wp);
-            unsafe { &mut *ptr }
-                .events
-                .push(NativeEvent::PointerUp(btn, x, y, mods));
+            if unsafe { IsWindow(hwnd) } != 0 {
+                let live = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
+                if !live.is_null() {
+                    let mods = super::win32_merge_mouse_mods(win_mods(), wp);
+                    unsafe { &mut *live }
+                        .events
+                        .push(NativeEvent::PointerUp(btn, x, y, mods));
+                }
+            }
             0
         }
         0x020A | 0x020E => {
@@ -2204,6 +2374,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let vk = wp as u32;
             let code = crate::keys::physical_key_from_win32_lparam(lp);
             let repeat = win32_lparam_is_repeat(true, lp);
+            let is_embedded = win32_is_embedded_child(st.parent, st.style);
             if is_win_modifier_vk(vk) {
                 st.events.push(NativeEvent::KeyDown {
                     key: NativeKey::Unknown(vk),
@@ -2212,40 +2383,66 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                     mods: win_mods(),
                     repeat,
                 });
-                return if msg == 0x0104 {
+                // Never forward modifier `WM_SYSKEYDOWN` to `DefWindowProcW` (`SC_KEYMENU` hijack),
+                // and never early-return so `post_win32_embedded_wake` runs below.
+                0
+            } else if !admit_key(hwnd, st, msg, wp, lp) {
+                0
+            } else {
+                st.last_keydown_vk = Some(vk);
+                st.events.push(NativeEvent::KeyDown {
+                    key: win_vk(vk),
+                    code,
+                    text: String::new(),
+                    mods: win_mods(),
+                    repeat,
+                });
+                if msg == 0x0104 && win32_should_forward_syskey(vk, is_embedded) {
                     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
                 } else {
                     0
-                };
-            }
-            if !admit_key(hwnd, st, msg, wp, lp) {
-                return 0;
-            }
-            st.last_keydown_vk = Some(vk);
-            st.events.push(NativeEvent::KeyDown {
-                key: win_vk(vk),
-                code,
-                text: String::new(),
-                mods: win_mods(),
-                repeat,
-            });
-            if msg == 0x0104 {
-                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-            } else {
-                0
+                }
             }
         }
         0x0102 => {
             let code = (wp & 0xFFFF) as u16;
             let st = unsafe { &mut *ptr };
-            if std::mem::take(&mut st.skip_char) {
-                return 0;
-            }
-            if let Some(ch) = win32_decode_utf16_char(&mut st.high_surrogate, code) {
+            if !std::mem::take(&mut st.skip_char)
+                && let Some(ch) = win32_decode_utf16_char(&mut st.high_surrogate, code)
+            {
                 let mods = win_mods();
                 win32_apply_char_queue(&mut st.events, &mut st.last_keydown_vk, ch, mods);
             }
             0
+        }
+        0x0103 | 0x0107 => {
+            // WM_DEADCHAR / WM_SYSDEADCHAR: clear any `skip_char` armed by the triggering keydown
+            // so a rejected dead key cannot swallow the following `WM_CHAR`.
+            unsafe { &mut *ptr }.skip_char = false;
+            0
+        }
+        0x0106 => {
+            // WM_SYSCHAR: forward only top-level `Alt+Space` for the system menu; consume all
+            // other `Alt+<key>` chars so Windows never triggers the menu-mnemonic error beep.
+            let st = unsafe { &mut *ptr };
+            let is_embedded = win32_is_embedded_child(st.parent, st.style);
+            st.skip_char = false;
+            if win32_should_forward_syschar(wp, is_embedded) {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            } else {
+                0
+            }
+        }
+        0x0112 => {
+            // WM_SYSCOMMAND: suppress `SC_KEYMENU` (except top-level `Alt+Space`) so Alt taps and
+            // `Alt+<key>` shortcuts never enter the modal menu-bar loop or beep.
+            let st = unsafe { &*ptr };
+            let is_embedded = win32_is_embedded_child(st.parent, st.style);
+            if win32_should_suppress_syscommand(wp, lp, is_embedded) {
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
         }
         0x0109 => {
             // WM_UNICHAR: respond TRUE (1) to UNICODE_NOCHAR (0xFFFF) handshake, and deliver
@@ -2255,11 +2452,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 Win32UniChar::Scalar(ch) => {
                     let st = unsafe { &mut *ptr };
                     st.high_surrogate = None;
-                    if std::mem::take(&mut st.skip_char) {
-                        return 0;
+                    if !std::mem::take(&mut st.skip_char) {
+                        let mods = win_mods();
+                        win32_apply_char_queue(&mut st.events, &mut st.last_keydown_vk, ch, mods);
                     }
-                    let mods = win_mods();
-                    win32_apply_char_queue(&mut st.events, &mut st.last_keydown_vk, ch, mods);
                     0
                 }
                 Win32UniChar::Invalid => {
@@ -2273,33 +2469,34 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             st.last_input_time = unsafe { GetMessageTime() as u32 };
             let vk = wp as u32;
             let code = crate::keys::physical_key_from_win32_lparam(lp);
+            let is_embedded = win32_is_embedded_child(st.parent, st.style);
             if is_win_modifier_vk(vk) {
                 st.events.push(NativeEvent::KeyUp {
                     key: NativeKey::Unknown(vk),
                     code,
                     mods: win_mods(),
                 });
-                return if msg == 0x0105 {
-                    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-                } else {
-                    0
-                };
-            }
-            if st.last_keydown_vk == Some(vk) {
-                st.last_keydown_vk = None;
-            }
-            if !admit_key(hwnd, st, msg, wp, lp) {
-                return 0;
-            }
-            st.events.push(NativeEvent::KeyUp {
-                key: win_vk(vk),
-                code,
-                mods: win_mods(),
-            });
-            if msg == 0x0105 {
-                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-            } else {
+                // Never forward modifier `WM_SYSKEYUP` (bare Alt release triggers `SC_KEYMENU`),
+                // and never early-return so `post_win32_embedded_wake` runs below.
                 0
+            } else {
+                if st.last_keydown_vk == Some(vk) {
+                    st.last_keydown_vk = None;
+                }
+                if !admit_key(hwnd, st, msg, wp, lp) {
+                    0
+                } else {
+                    st.events.push(NativeEvent::KeyUp {
+                        key: win_vk(vk),
+                        code,
+                        mods: win_mods(),
+                    });
+                    if msg == 0x0105 && win32_should_forward_syskey(vk, is_embedded) {
+                        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+                    } else {
+                        0
+                    }
+                }
             }
         }
         WM_IME_STARTCOMPOSITION => {
@@ -2496,6 +2693,7 @@ impl Win32Window {
         } else {
             (0x00CF_0000, 0)
         };
+        let (init_x, init_y) = win32_initial_window_pos(is_standalone);
         let _dpi_scope = ParentDpiScope::enter(parent as Ptr);
         let hwnd = unsafe {
             CreateWindowExW(
@@ -2503,8 +2701,8 @@ impl Win32Window {
                 cls.as_ptr(),
                 ttl.as_ptr(),
                 style,
-                0,
-                0,
+                init_x,
+                init_y,
                 w as i32,
                 h as i32,
                 parent as Ptr,
@@ -2614,6 +2812,7 @@ impl Win32Window {
         wake: Arc<Win32Wake>,
     ) -> Self {
         let scale = scale_for_dpi(dpi_for_window(hwnd));
+        let last_monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let refresh_hz = query_refresh_hz(hwnd);
         let initial = client_size(hwnd, fallback_size);
         let cursor = unsafe { LoadCursorW(null_mut(), 32512 as *const u16) };
@@ -2623,6 +2822,7 @@ impl Win32Window {
             os_scale: scale,
             host_override: None,
             refresh_hz,
+            last_monitor,
             tracking_mouse: false,
             captured_mask: 0,
             last_pos: (0.0, 0.0),
@@ -2767,9 +2967,17 @@ impl Win32Window {
         (0, unsafe { (*self.state).last_input_time })
     }
 
-    /// Returns the cached active monitor refresh rate (updated on open, `WM_DISPLAYCHANGE`, and DPI changes).
+    /// Returns the active monitor refresh rate (updated on open, `WM_DISPLAYCHANGE`, DPI changes,
+    /// `WM_WINDOWPOSCHANGED`, and whenever `MonitorFromWindow` moves across same-DPI monitors).
     pub(super) fn refresh_hz(&self) -> f64 {
-        unsafe { (*self.state).refresh_hz }
+        if self.state.is_null() {
+            return 60.0;
+        }
+        let st = unsafe { &mut *self.state };
+        if st.alive {
+            sync_monitor_refresh_hz(self.hwnd, st);
+        }
+        st.refresh_hz
     }
 
     pub(super) fn set_title(&mut self, title: &str) {
@@ -2871,8 +3079,7 @@ impl Win32Window {
         let cls = class_name();
         register_window_class(self.hinstance, &cls)?;
         let ttl: Vec<u16> = req.title.encode_utf16().chain(Some(0)).collect();
-        let style = 0x00C8_0000 | if req.resizable { 0x0004_0000 } else { 0 };
-        let ex_style = 0x0000_0080;
+        let (style, ex_style) = win32_popup_window_styles(req.resizable, !owner.is_null());
         let bounds = outer_bounds(style, ex_style, dpi_for_window(self.hwnd), pw, ph);
         let _dpi_scope = ParentDpiScope::enter(owner);
         let hwnd = unsafe {
@@ -2931,7 +3138,9 @@ impl Win32Window {
                 }
                 GetFocus() == self.hwnd
             } else {
-                if GetFocus() == self.hwnd && !self.parent.is_null() {
+                let return_focus =
+                    win32_should_return_focus_to_parent(self.parent, (*self.state).style);
+                if GetFocus() == self.hwnd && return_focus {
                     let _ = SetFocus(self.parent);
                 }
                 GetFocus() == self.hwnd
@@ -3157,7 +3366,7 @@ impl Win32Window {
             )
         };
         unsafe { ReleaseDC(self.hwnd, dc) };
-        if r < 0 {
+        if !win32_stretch_dibits_succeeded(r, h) {
             Err(WindowError::PresentFailed)
         } else {
             Ok(())
@@ -3301,5 +3510,205 @@ mod tests {
             "owned top-level floating window must not be treated as embedded hosted child"
         );
         assert!(win32_is_embedded_child(owner, WS_CHILD));
+    }
+
+    #[test]
+    fn win32_popup_focus_and_styles_avoid_focus_bounce_and_global_topmost() {
+        let owner = 0x1234usize as Ptr;
+        let (owned_style, owned_ex) = win32_popup_window_styles(true, true);
+        assert_ne!(
+            owned_style & WS_CLIPCHILDREN,
+            0,
+            "floating popup must set WS_CLIPCHILDREN"
+        );
+        assert_ne!(owned_style & WS_THICKFRAME, 0);
+        assert_eq!(owned_style & WS_CHILD, 0);
+        assert_ne!(owned_ex & WS_EX_TOOLWINDOW, 0);
+        assert_eq!(
+            owned_ex & WS_EX_TOPMOST,
+            0,
+            "owned popup relies on owner Z-order instead of global WS_EX_TOPMOST"
+        );
+
+        let (unowned_style, unowned_ex) = win32_popup_window_styles(false, false);
+        assert_ne!(unowned_style & WS_CLIPCHILDREN, 0);
+        assert_eq!(unowned_style & WS_THICKFRAME, 0);
+        assert_ne!(
+            unowned_ex & WS_EX_TOPMOST,
+            0,
+            "unowned tool window preserves WS_EX_TOPMOST"
+        );
+
+        // Owned floating popup (non-null owner, no WS_CHILD) takes focus on click even when
+        // wants_any_key is false and does NOT bounce focus back to its owner on blur/focus(false).
+        assert!(win32_should_focus_on_lbutton_down(
+            owner,
+            owned_style,
+            false
+        ));
+        assert!(!win32_should_return_focus_to_parent(owner, owned_style));
+        assert_ne!(
+            win32_dlg_code(!win32_is_embedded_child(owner, owned_style), false),
+            0
+        );
+
+        // Embedded WS_CHILD only takes focus when claiming keys and returns focus to host parent.
+        assert!(!win32_should_focus_on_lbutton_down(owner, WS_CHILD, false));
+        assert!(win32_should_focus_on_lbutton_down(owner, WS_CHILD, true));
+        assert!(win32_should_return_focus_to_parent(owner, WS_CHILD));
+    }
+
+    #[test]
+    fn win32_syskey_syschar_and_sc_keymenu_policy_prevents_alt_hijack_and_beep() {
+        // Alt+F4 always forwards to DefWindowProcW so window close works.
+        assert!(win32_should_forward_syskey(0x73, false));
+        assert!(win32_should_forward_syskey(0x73, true));
+        // Alt+Space forwards only on top-level windows (opens system menu).
+        assert!(win32_should_forward_syskey(0x20, false));
+        assert!(!win32_should_forward_syskey(0x20, true));
+        assert!(win32_should_forward_syschar(0x20, false));
+        assert!(!win32_should_forward_syschar(0x20, true));
+        // Bare Alt, Alt+Z, and other Alt+key shortcuts never forward to DefWindowProcW.
+        assert!(!win32_should_forward_syskey(0x12, false));
+        assert!(!win32_should_forward_syskey(0xA4, false));
+        assert!(!win32_should_forward_syskey(b'Z' as u32, false));
+        assert!(!win32_should_forward_syskey(b'Z' as u32, true));
+        assert!(!win32_should_forward_syschar(b'z' as usize, false));
+        assert!(!win32_should_forward_syschar(b'z' as usize, true));
+
+        // WM_SYSCOMMAND: suppress SC_KEYMENU (0xF100 masked with 0xFFF0) unless top-level Alt+Space.
+        assert!(win32_should_suppress_syscommand(0xF100, 0, false));
+        assert!(win32_should_suppress_syscommand(0xF104, 0, false));
+        assert!(win32_should_suppress_syscommand(
+            0xF100,
+            b'z' as isize,
+            false
+        ));
+        assert!(!win32_should_suppress_syscommand(0xF100, 0x20, false));
+        assert!(win32_should_suppress_syscommand(0xF100, 0x20, true));
+        // Non-SC_KEYMENU commands (SC_CLOSE = 0xF060, SC_MINIMIZE = 0xF020) are never suppressed.
+        assert!(!win32_should_suppress_syscommand(0xF060, 0, false));
+        assert!(!win32_should_suppress_syscommand(0xF020, 0, false));
+    }
+
+    #[test]
+    fn win_vk_maps_numpad_f1_to_f24_oem_and_dead_keys() {
+        // Numpad 0..=9 and arithmetic operators.
+        for d in 0..=9u32 {
+            assert_eq!(
+                win_vk_with_mapped_char(0x60 + d, 0),
+                NativeKey::Char((b'0' + d as u8) as char)
+            );
+        }
+        assert_eq!(win_vk_with_mapped_char(0x6A, 0), NativeKey::Char('*'));
+        assert_eq!(win_vk_with_mapped_char(0x6B, 0), NativeKey::Char('+'));
+        assert_eq!(win_vk_with_mapped_char(0x6C, 0), NativeKey::Char(','));
+        assert_eq!(win_vk_with_mapped_char(0x6D, 0), NativeKey::Char('-'));
+        assert_eq!(win_vk_with_mapped_char(0x6E, 0), NativeKey::Char('.'));
+        assert_eq!(win_vk_with_mapped_char(0x6F, 0), NativeKey::Char('/'));
+
+        // F1..=F24.
+        for f in 1..=24u8 {
+            assert_eq!(
+                win_vk_with_mapped_char(0x70 + u32::from(f - 1), 0),
+                NativeKey::F(f)
+            );
+        }
+
+        // OEM punctuation (US layout examples + ISO OEM_102).
+        for &(vk, ch) in &[
+            (0xBA, ';'),
+            (0xBB, '='),
+            (0xBC, ','),
+            (0xBD, '-'),
+            (0xBE, '.'),
+            (0xBF, '/'),
+            (0xC0, '`'),
+            (0xDB, '['),
+            (0xDC, '\\'),
+            (0xDD, ']'),
+            (0xDE, '\''),
+            (0xE2, '<'),
+        ] {
+            assert!(win32_is_oem_vk(vk));
+            assert_eq!(
+                win_vk_with_mapped_char(vk, ch as u32),
+                NativeKey::Char(ch),
+                "OEM vk 0x{vk:02X}"
+            );
+        }
+
+        // Dead key high bit (0x8000_0000) stripped cleanly for European layouts (´, `, ^, ~).
+        assert_eq!(
+            win_vk_with_mapped_char(0xDD, 0x8000_0000 | ('\u{00B4}' as u32)),
+            NativeKey::Char('\u{00B4}')
+        );
+        assert_eq!(
+            win_vk_with_mapped_char(0xDC, 0x8000_0000 | ('^' as u32)),
+            NativeKey::Char('^')
+        );
+        // Non-ASCII uppercase OEM letter folds to lowercase (e.g. German 'Ü' -> 'ü').
+        assert_eq!(
+            win_vk_with_mapped_char(0xBA, 'Ü' as u32),
+            NativeKey::Char('ü')
+        );
+        // Unmapped or control char falls back to Unknown(vk).
+        assert_eq!(win_vk_with_mapped_char(0xDF, 0), NativeKey::Unknown(0xDF));
+        assert_eq!(
+            win_vk_with_mapped_char(0xDF, 0x07),
+            NativeKey::Unknown(0xDF)
+        );
+    }
+
+    #[test]
+    fn win32_pending_char_and_skip_char_guard_dead_keys_and_non_char_presses() {
+        // Dead key acute accent (´) decodes as non-empty text so FieldClaim::Text admits it.
+        assert_eq!(win32_decode_pending_char(0x00B4), "\u{00B4}");
+        assert_eq!(win32_decode_pending_char('^' as usize), "^");
+        assert_eq!(win32_decode_pending_char(0x001B), "");
+
+        // Only arm skip_char when a pressed key was rejected AND a WM_CHAR/WM_DEADCHAR is queued.
+        assert!(!win32_next_skip_char(true, false, false));
+        assert!(win32_next_skip_char(true, false, true));
+        assert!(!win32_next_skip_char(true, true, true));
+        assert!(!win32_next_skip_char(false, false, true));
+
+        // Verify KeyGate admits European dead keys and AltGr (Ctrl+Alt) text in FieldClaim::Text.
+        let mut gate = crate::keys::KeyGate::new_hosted();
+        gate.set(
+            &crate::KeyClaims {
+                field: crate::FieldClaim::Text,
+                ..crate::KeyClaims::default()
+            },
+            true,
+        );
+        assert!(gate.admit_key(
+            win_vk_with_mapped_char(0xDD, 0x8000_0000 | ('\u{00B4}' as u32)),
+            "\u{00B4}",
+            NativeMods::default(),
+            true,
+            false
+        ));
+        let altgr = NativeMods {
+            ctrl: true,
+            alt: true,
+            ..NativeMods::default()
+        };
+        assert!(gate.admit_key(NativeKey::Char('q'), "@", altgr, true, false));
+    }
+
+    #[test]
+    fn win32_standalone_cw_usedefault_and_stretch_dibits_checks() {
+        const CW_USEDEFAULT_I32: i32 = 0x8000_0000_u32 as i32;
+        assert_eq!(
+            win32_initial_window_pos(true),
+            (CW_USEDEFAULT_I32, CW_USEDEFAULT_I32)
+        );
+        assert_eq!(win32_initial_window_pos(false), (0, 0));
+
+        assert!(win32_stretch_dibits_succeeded(600, 600));
+        assert!(win32_stretch_dibits_succeeded(0, 0));
+        assert!(!win32_stretch_dibits_succeeded(0, 600));
+        assert!(!win32_stretch_dibits_succeeded(-1, 600));
     }
 }

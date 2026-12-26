@@ -48,6 +48,13 @@ pub const fn builtin_shader_fingerprint() -> u64 {
     )
 }
 
+/// Returns the versioned DXBC disk cache filename (`d3d11-dxbc-v<version>.bin`) so mixed plugin
+/// builds with incompatible cache formats never overwrite each other's cache file.
+#[must_use]
+pub fn pipeline_cache_filename() -> String {
+    format!("d3d11-dxbc-v{CACHE_VERSION}.bin")
+}
+
 #[must_use]
 pub fn pipeline_cache_path() -> Option<PathBuf> {
     let dir = if let Ok(slot) = CACHE_DIR_OVERRIDE.lock()
@@ -77,7 +84,7 @@ pub fn pipeline_cache_path() -> Option<PathBuf> {
         }
     };
     // Bytecode does not depend on the adapter or driver, and every key hashes its own source.
-    Some(dir.join("d3d11-dxbc.bin"))
+    Some(dir.join(pipeline_cache_filename()))
 }
 
 #[must_use]
@@ -281,21 +288,240 @@ pub fn format_umd_driver_version(umd_ver: i64) -> String {
     )
 }
 
-/// Selects the preferred D3D11 swapchain presentation strategy for a surface.
+/// Controls whether swapchain selection must preserve GDI (`StretchDIBits`) compatibility on the
+/// target HWND after `D3d11Device::detach_surface`.
 ///
-/// Transparent top-level windows require DirectComposition (`Composition`); opaque embedded
-/// `WS_CHILD` windows inside DAW hosts use hardware `BitBltDiscard` directly (avoiding DComp
-/// invisible-clip bugs under cross-process hosts and `WS_EX_LAYERED` wrappers); opaque top-level
-/// windows prefer `FlipSequential`.
+/// Per Microsoft's DXGI flip-model documentation, creating a `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`
+/// swapchain on an HWND permanently switches that HWND's DWM redirection surface out of GDI mode
+/// even after the swapchain is destroyed. Windows that may later detach from D3D11 and fall back
+/// to CPU `StretchDIBits` rendering must use [`Self::PreserveGdi`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GdiFallbackPolicy {
+    /// Skip `FlipSequential` so the HWND remains compatible with GDI `StretchDIBits` CPU fallback.
+    PreserveGdi,
+    /// Permit `FlipSequential` on opaque top-level HWNDs (or as an intermediate fallback from
+    /// `Composition`) when the caller will not fall back to GDI `StretchDIBits` on the same HWND.
+    AllowFlipModel,
+}
+
+/// Default [`GdiFallbackPolicy`] for a D3D11 device: preserves GDI CPU fallback compatibility
+/// unless the caller explicitly requires GPU-only execution (`require_gpu = true`).
 #[inline]
 #[must_use]
-pub const fn select_swapchain_mode(is_child: bool, transparent: bool) -> SwapchainMode {
-    if transparent {
-        SwapchainMode::Composition
-    } else if is_child {
-        SwapchainMode::BitBltDiscard
+pub const fn default_gdi_fallback_policy(require_gpu: bool) -> GdiFallbackPolicy {
+    if require_gpu {
+        GdiFallbackPolicy::AllowFlipModel
     } else {
-        SwapchainMode::FlipSequential
+        GdiFallbackPolicy::PreserveGdi
+    }
+}
+
+/// Returns the ordered D3D11 swapchain mode fallback ladder for an HWND.
+///
+/// - Transparent windows always attempt `Composition` first; if DirectComposition fails (e.g.
+///   `dcomp.dll` absent, RDP, Windows Server, or cross-process HWND), they fall back to opaque
+///   presentation (`FlipSequential -> BitBltDiscard` under [`GdiFallbackPolicy::AllowFlipModel`]
+///   on top-level HWNDs, or `BitBltDiscard` directly for `WS_CHILD` / [`GdiFallbackPolicy::PreserveGdi`]).
+/// - Opaque `WS_CHILD` windows always use `BitBltDiscard`.
+/// - Opaque top-level/popup windows use `BitBltDiscard` under [`GdiFallbackPolicy::PreserveGdi`]
+///   or `FlipSequential -> BitBltDiscard` under [`GdiFallbackPolicy::AllowFlipModel`].
+#[must_use]
+pub const fn swapchain_fallback_ladder(
+    is_child: bool,
+    transparent: bool,
+    gdi_policy: GdiFallbackPolicy,
+) -> &'static [SwapchainMode] {
+    match (is_child, transparent, gdi_policy) {
+        (false, true, GdiFallbackPolicy::AllowFlipModel) => &[
+            SwapchainMode::Composition,
+            SwapchainMode::FlipSequential,
+            SwapchainMode::BitBltDiscard,
+        ],
+        (_, true, _) => &[SwapchainMode::Composition, SwapchainMode::BitBltDiscard],
+        (false, false, GdiFallbackPolicy::AllowFlipModel) => {
+            &[SwapchainMode::FlipSequential, SwapchainMode::BitBltDiscard]
+        }
+        (_, false, _) => &[SwapchainMode::BitBltDiscard],
+    }
+}
+
+/// Effective surface transparency after swapchain creation: only `SwapchainMode::Composition`
+/// supports per-pixel alpha compositing; any fallback to `FlipSequential` or `BitBltDiscard`
+/// clears transparency cleanly.
+#[inline]
+#[must_use]
+pub const fn effective_transparent(requested_transparent: bool, mode: SwapchainMode) -> bool {
+    requested_transparent && matches!(mode, SwapchainMode::Composition)
+}
+
+/// Resolves the DXGI `SyncInterval` (`0` or `1`) for `Present` / `Present1`.
+///
+/// - Flip-model swapchains (`Composition` / `FlipSequential`) honor `vsync` with `SyncInterval = 1`
+///   (staying non-blocking via `DXGI_PRESENT_DO_NOT_WAIT` on DXGI 1.2+), which also enables
+///   partial-present dirty rects instead of full-viewport copies.
+/// - Top-level `BitBltDiscard` windows honor `vsync` with `SyncInterval = 1` so idle/low-end
+///   windows do not spin unsynchronized full-viewport copies.
+/// - Embedded `WS_CHILD` `BitBltDiscard` windows inside DAW hosts keep `SyncInterval = 0` so
+///   multiple open plugin editors sharing the host UI thread never block serially on vblank.
+#[inline]
+#[must_use]
+pub const fn resolve_present_sync(vsync: bool, mode: SwapchainMode, is_child: bool) -> u32 {
+    if !vsync {
+        return 0;
+    }
+    if mode.supports_partial_present() || !is_child {
+        1
+    } else {
+        0
+    }
+}
+
+/// Cross-platform DXGI 1.6 (`IDXGIFactory6::EnumAdapterByGpuPreference`) preference policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DxgiGpuPreference {
+    MinimumPower,
+    HighPerformance,
+}
+
+/// How DXGI adapters were enumerated before planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DxgiAdapterOrder {
+    /// Legacy `IDXGIFactory1::EnumAdapters1` order: rank by `DeviceType`, `prefer_discrete`, and VRAM.
+    LegacyEnumAdapters1,
+    /// `IDXGIFactory6::EnumAdapterByGpuPreference` order: Windows already ordered hardware adapters
+    /// for `MINIMUM_POWER` / `HIGH_PERFORMANCE` and user Graphics Preferences (including APUs with
+    /// `>= 256 MiB` UMA VRAM), so preserve filtered OS enumeration order without VRAM re-sorting.
+    OsGpuPreference,
+}
+
+/// Selects the DXGI 1.6 GPU preference matching `AdapterFilter::prefer_discrete`.
+#[inline]
+#[must_use]
+pub const fn select_dxgi_gpu_preference(prefer_discrete: bool) -> DxgiGpuPreference {
+    if prefer_discrete {
+        DxgiGpuPreference::HighPerformance
+    } else {
+        DxgiGpuPreference::MinimumPower
+    }
+}
+
+/// Minimal DXGI adapter identity used to deduplicate LUIDs and headless dual-WARP adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DxgiAdapterIdentity {
+    pub luid_high: i32,
+    pub luid_low: u32,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub is_software: bool,
+}
+
+/// Returns `true` when `id` represents Microsoft Basic Render Driver (WARP) / software adapter.
+#[inline]
+#[must_use]
+pub const fn is_warp_adapter_identity(id: DxgiAdapterIdentity) -> bool {
+    id.is_software || (id.vendor_id == 0x1414 && id.device_id == 0x008c)
+}
+
+/// Deduplicates enumerated DXGI adapters by LUID and collapses duplicate headless WARP entries,
+/// preserving the first entry in OS enumeration order.
+#[must_use]
+pub fn dedup_dxgi_adapter_indices(identities: &[DxgiAdapterIdentity]) -> Vec<usize> {
+    let mut keep = Vec::with_capacity(identities.len());
+    let mut seen_luids: Vec<(i32, u32)> = Vec::with_capacity(identities.len());
+    let mut seen_warp = false;
+    for (idx, &id) in identities.iter().enumerate() {
+        if is_warp_adapter_identity(id) {
+            if seen_warp {
+                continue;
+            }
+            seen_warp = true;
+        }
+        let luid = (id.luid_high, id.luid_low);
+        if luid != (0, 0) && seen_luids.contains(&luid) {
+            continue;
+        }
+        if luid != (0, 0) {
+            seen_luids.push(luid);
+        }
+        keep.push(idx);
+    }
+    keep
+}
+
+/// Maximum number of failed custom shader keys retained in [`FailedShaderCache`].
+const MAX_FAILED_SHADER_KEYS: usize = 256;
+
+/// Bounded FIFO cache of custom fill/effect shaders whose `D3DCompile` or pixel-shader creation
+/// failed, preventing per-frame FXC re-compilation storms and non-fatal GPU retirement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailedShaderCache {
+    keys: Vec<(bool, u64, u64)>,
+}
+
+impl FailedShaderCache {
+    /// Creates an empty failed-shader cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { keys: Vec::new() }
+    }
+
+    /// Returns `true` if `(is_effect, id, src_hash)` previously failed to compile.
+    #[must_use]
+    pub fn contains(&self, is_effect: bool, id: u64, src_hash: u64) -> bool {
+        self.keys.contains(&(is_effect, id, src_hash))
+    }
+
+    /// Records `(is_effect, id, src_hash)` as failed, evicting the oldest entry if full.
+    pub fn record(&mut self, is_effect: bool, id: u64, src_hash: u64) {
+        let key = (is_effect, id, src_hash);
+        if self.keys.contains(&key) {
+            return;
+        }
+        if self.keys.len() >= MAX_FAILED_SHADER_KEYS {
+            self.keys.remove(0);
+        }
+        self.keys.push(key);
+    }
+
+    /// Clears all cached failed shader keys.
+    pub fn clear(&mut self) {
+        self.keys.clear();
+    }
+
+    /// Number of cached failed shader keys.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether the cache has no recorded failures.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+/// Returns `true` when `err` from custom fill/effect shader compilation is not a device-loss or
+/// shutdown/poison failure and should be isolated rather than retiring the D3D11 device.
+///
+/// - Custom **fill** shaders fall back to the pre-baked built-in `quad_pipe` even if
+///   `d3dcompiler_47.dll` is missing.
+/// - Custom **effect** shaders isolate per-shader HLSL compile errors by falling back to a cached
+///   time-independent `EffectPS` passthrough shader when `d3dcompiler_47.dll` is present; if
+///   `d3dcompiler_47.dll` itself is absent, compiling that fallback effect shader also fails
+///   rather than binding `PostPS` with incompatible push constants.
+#[must_use]
+pub fn is_non_retiring_custom_shader_error(err: &morf_hal_core::ffi::FfiError) -> bool {
+    use morf_hal_core::ffi::FfiError;
+    match err {
+        FfiError::D3d11 { hresult, .. } => !is_device_lost_hr(*hresult),
+        FfiError::Backend(msg) => {
+            !msg.contains("poisoned")
+                && !msg.contains("shut down")
+                && !msg.contains("device lost")
+                && !msg.contains("device removed")
+        }
+        _ => false,
     }
 }
 
@@ -717,11 +943,17 @@ pub enum D3d11AdapterPlan {
 }
 
 /// Pure, cross-platform D3D11 adapter ranking and WARP opt-in policy shared by device creation
-/// (`SharedD3d11::select_and_create`) and probe telemetry (`select_d3d11_probe_fingerprint`).
+/// (`SharedD3d11::select_and_create`) and probe telemetry (`select_d3d11_probe_fingerprint_ordered`).
+///
+/// When `order` is [`DxgiAdapterOrder::OsGpuPreference`], preserves the Windows
+/// `IDXGIFactory6::EnumAdapterByGpuPreference` hardware order after filtering out software,
+/// disallowed virtual, and under-VRAM adapters so APUs with `>= 256 MiB` UMA VRAM keep OS power
+/// preference over higher-VRAM discrete GPUs.
 #[must_use]
-pub fn plan_d3d11_adapters(
+pub fn plan_d3d11_adapters_ordered(
     infos: &[morf_hal_core::AdapterInfo],
     filter: &morf_hal_core::AdapterFilter,
+    order: DxgiAdapterOrder,
     force_warp: bool,
     allow_warp: bool,
 ) -> D3d11AdapterPlan {
@@ -731,27 +963,33 @@ pub fn plan_d3d11_adapters(
     }
     match filter.select_hardware(infos) {
         HardwareSelection::Hardware(_) => {
-            let mut ranked: Vec<(usize, u8, u64)> = infos
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| {
-                    !AdapterFilter::is_software_adapter(a)
-                        && (a.device_type != DeviceType::VirtualGpu || filter.allow_virtual_gpu)
-                        && a.vram_bytes >= filter.min_vram_bytes
-                })
-                .map(|(idx, a)| {
-                    let tier = match (a.device_type, filter.prefer_discrete) {
-                        (DeviceType::DiscreteGpu, true) | (DeviceType::IntegratedGpu, false) => 4,
-                        (DeviceType::IntegratedGpu, true) | (DeviceType::DiscreteGpu, false) => 3,
-                        (DeviceType::VirtualGpu, _) => 2,
-                        _ => 1,
-                    };
-                    (idx, tier, a.vram_bytes)
-                })
-                .collect();
-            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+            let eligible = infos.iter().enumerate().filter(|(_, a)| {
+                !AdapterFilter::is_software_adapter(a)
+                    && (a.device_type != DeviceType::VirtualGpu || filter.allow_virtual_gpu)
+                    && a.vram_bytes >= filter.min_vram_bytes
+            });
+            let ranked_indices = match order {
+                DxgiAdapterOrder::OsGpuPreference => eligible.map(|(idx, _)| idx).collect(),
+                DxgiAdapterOrder::LegacyEnumAdapters1 => {
+                    let mut ranked: Vec<(usize, u8, u64)> = eligible
+                        .map(|(idx, a)| {
+                            let tier = match (a.device_type, filter.prefer_discrete) {
+                                (DeviceType::DiscreteGpu, true)
+                                | (DeviceType::IntegratedGpu, false) => 4,
+                                (DeviceType::IntegratedGpu, true)
+                                | (DeviceType::DiscreteGpu, false) => 3,
+                                (DeviceType::VirtualGpu, _) => 2,
+                                _ => 1,
+                            };
+                            (idx, tier, a.vram_bytes)
+                        })
+                        .collect();
+                    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+                    ranked.into_iter().map(|(idx, _, _)| idx).collect()
+                }
+            };
             D3d11AdapterPlan::Hardware {
-                ranked_indices: ranked.into_iter().map(|(idx, _, _)| idx).collect(),
+                ranked_indices,
                 allow_warp_fallback: allow_warp,
             }
         }
@@ -764,18 +1002,44 @@ pub fn plan_d3d11_adapters(
     }
 }
 
-/// Pure DXGI adapter selection for `probe_driver_fingerprint()`, mirroring
-/// `SharedD3d11::select_and_create` (`MORF_FORCE_WARP`, `MORF_ALLOW_WARP`, `MORF_ALLOW_SOFTWARE_GPU`).
+/// Legacy convenience wrapper for [`plan_d3d11_adapters_ordered`] with
+/// [`DxgiAdapterOrder::LegacyEnumAdapters1`].
 #[must_use]
-pub fn select_d3d11_probe_fingerprint(
+pub fn plan_d3d11_adapters(
+    infos: &[morf_hal_core::AdapterInfo],
+    filter: &morf_hal_core::AdapterFilter,
+    force_warp: bool,
+    allow_warp: bool,
+) -> D3d11AdapterPlan {
+    plan_d3d11_adapters_ordered(
+        infos,
+        filter,
+        DxgiAdapterOrder::LegacyEnumAdapters1,
+        force_warp,
+        allow_warp,
+    )
+}
+
+/// Pure DXGI adapter selection for `probe_driver_fingerprint()`, mirroring
+/// `SharedD3d11::select_and_create` (`MORF_FORCE_WARP`, `MORF_ALLOW_WARP`, `MORF_ALLOW_SOFTWARE_GPU`)
+/// and honoring [`DxgiAdapterOrder`].
+#[must_use]
+pub fn select_d3d11_probe_fingerprint_ordered(
     infos: &[morf_hal_core::AdapterInfo],
     versions: &[String],
+    order: DxgiAdapterOrder,
     force_warp: bool,
     allow_warp: bool,
 ) -> morf_hal_core::resilience::AdapterProbeInfo {
     use morf_hal_core::AdapterFilter;
     use morf_hal_core::resilience::{AdapterProbeInfo, DriverFingerprint};
-    match plan_d3d11_adapters(infos, &AdapterFilter::default(), force_warp, allow_warp) {
+    match plan_d3d11_adapters_ordered(
+        infos,
+        &AdapterFilter::default(),
+        order,
+        force_warp,
+        allow_warp,
+    ) {
         D3d11AdapterPlan::Warp => warp_probe_info(),
         D3d11AdapterPlan::FallbackToCpu(_) => AdapterProbeInfo::no_hardware("d3d11"),
         D3d11AdapterPlan::Hardware { ranked_indices, .. } => {
@@ -801,6 +1065,23 @@ pub fn select_d3d11_probe_fingerprint(
             }
         }
     }
+}
+
+/// Pure DXGI adapter selection for `probe_driver_fingerprint()` using legacy `EnumAdapters1` order.
+#[must_use]
+pub fn select_d3d11_probe_fingerprint(
+    infos: &[morf_hal_core::AdapterInfo],
+    versions: &[String],
+    force_warp: bool,
+    allow_warp: bool,
+) -> morf_hal_core::resilience::AdapterProbeInfo {
+    select_d3d11_probe_fingerprint_ordered(
+        infos,
+        versions,
+        DxgiAdapterOrder::LegacyEnumAdapters1,
+        force_warp,
+        allow_warp,
+    )
 }
 
 /// Process-local weak singleton slot that serializes cold-start creation and defers dropping any
@@ -1009,22 +1290,26 @@ mod tests {
     }
 
     #[test]
-    fn swapchain_mode_policy_uses_bitblt_for_opaque_child_and_composition_for_transparent() {
+    fn swapchain_mode_labels_and_primary_selection_match_fallback_ladder() {
         assert_eq!(
-            select_swapchain_mode(true, false),
+            swapchain_fallback_ladder(true, false, GdiFallbackPolicy::PreserveGdi)[0],
             SwapchainMode::BitBltDiscard
         );
         assert_eq!(
-            select_swapchain_mode(false, true),
+            swapchain_fallback_ladder(false, true, GdiFallbackPolicy::PreserveGdi)[0],
             SwapchainMode::Composition
         );
         assert_eq!(
-            select_swapchain_mode(true, true),
+            swapchain_fallback_ladder(true, true, GdiFallbackPolicy::PreserveGdi)[0],
             SwapchainMode::Composition
         );
         assert_eq!(
-            select_swapchain_mode(false, false),
+            swapchain_fallback_ladder(false, false, GdiFallbackPolicy::AllowFlipModel)[0],
             SwapchainMode::FlipSequential
+        );
+        assert_eq!(
+            swapchain_fallback_ladder(false, false, GdiFallbackPolicy::PreserveGdi)[0],
+            SwapchainMode::BitBltDiscard
         );
         assert_eq!(SwapchainMode::BitBltDiscard.as_str(), "BitBltDiscard");
         assert_eq!(SwapchainMode::Composition.as_str(), "Composition");
@@ -1652,5 +1937,274 @@ mod tests {
         assert_eq!(tracker.pending_generation(), None);
         assert_eq!(tracker.pending_generation_force(), None);
         assert_eq!(tracker.generation(), 3);
+    }
+
+    #[test]
+    fn pipeline_cache_filename_includes_cache_version() {
+        let name = pipeline_cache_filename();
+        assert_eq!(name, format!("d3d11-dxbc-v{CACHE_VERSION}.bin"));
+        assert!(name.ends_with(".bin"));
+        let dir = std::env::temp_dir().join("morf-d3d11-ver-path-test");
+        set_pipeline_cache_dir(Some(Some(dir.clone())));
+        let resolved = pipeline_cache_path();
+        set_pipeline_cache_dir(None);
+        assert_eq!(resolved, Some(dir.join(&name)));
+    }
+
+    #[test]
+    fn swapchain_fallback_ladder_covers_dcomp_and_gdi_compat_policies() {
+        assert_eq!(
+            default_gdi_fallback_policy(false),
+            GdiFallbackPolicy::PreserveGdi
+        );
+        assert_eq!(
+            default_gdi_fallback_policy(true),
+            GdiFallbackPolicy::AllowFlipModel
+        );
+        // Transparent top-level with AllowFlipModel: Composition -> FlipSequential -> BitBltDiscard.
+        assert_eq!(
+            swapchain_fallback_ladder(false, true, GdiFallbackPolicy::AllowFlipModel),
+            &[
+                SwapchainMode::Composition,
+                SwapchainMode::FlipSequential,
+                SwapchainMode::BitBltDiscard,
+            ]
+        );
+        // Transparent top-level with PreserveGdi: Composition -> BitBltDiscard (skips FlipSequential).
+        assert_eq!(
+            swapchain_fallback_ladder(false, true, GdiFallbackPolicy::PreserveGdi),
+            &[SwapchainMode::Composition, SwapchainMode::BitBltDiscard]
+        );
+        // Transparent WS_CHILD: Composition -> BitBltDiscard regardless of GDI policy.
+        assert_eq!(
+            swapchain_fallback_ladder(true, true, GdiFallbackPolicy::AllowFlipModel),
+            &[SwapchainMode::Composition, SwapchainMode::BitBltDiscard]
+        );
+        // Opaque top-level with PreserveGdi uses BitBltDiscard so GDI StretchDIBits keeps working.
+        assert_eq!(
+            swapchain_fallback_ladder(false, false, GdiFallbackPolicy::PreserveGdi),
+            &[SwapchainMode::BitBltDiscard]
+        );
+        // Opaque top-level with AllowFlipModel uses FlipSequential -> BitBltDiscard.
+        assert_eq!(
+            swapchain_fallback_ladder(false, false, GdiFallbackPolicy::AllowFlipModel),
+            &[SwapchainMode::FlipSequential, SwapchainMode::BitBltDiscard]
+        );
+        // Opaque WS_CHILD always uses BitBltDiscard.
+        assert_eq!(
+            swapchain_fallback_ladder(true, false, GdiFallbackPolicy::AllowFlipModel),
+            &[SwapchainMode::BitBltDiscard]
+        );
+        // Transparency is only effective when Composition succeeded.
+        assert!(effective_transparent(true, SwapchainMode::Composition));
+        assert!(!effective_transparent(true, SwapchainMode::FlipSequential));
+        assert!(!effective_transparent(true, SwapchainMode::BitBltDiscard));
+        assert!(!effective_transparent(false, SwapchainMode::Composition));
+    }
+
+    #[test]
+    fn resolve_present_sync_avoids_host_ui_block_on_embedded_bitblt_and_paces_flip_or_toplevel() {
+        assert_eq!(
+            resolve_present_sync(false, SwapchainMode::Composition, false),
+            0
+        );
+        assert_eq!(
+            resolve_present_sync(false, SwapchainMode::FlipSequential, false),
+            0
+        );
+        assert_eq!(
+            resolve_present_sync(false, SwapchainMode::BitBltDiscard, false),
+            0
+        );
+        assert_eq!(
+            resolve_present_sync(true, SwapchainMode::Composition, true),
+            1
+        );
+        assert_eq!(
+            resolve_present_sync(true, SwapchainMode::FlipSequential, false),
+            1
+        );
+        assert_eq!(
+            resolve_present_sync(true, SwapchainMode::BitBltDiscard, false),
+            1
+        );
+        assert_eq!(
+            resolve_present_sync(true, SwapchainMode::BitBltDiscard, true),
+            0
+        );
+    }
+
+    #[test]
+    fn dxgi_gpu_preference_and_dual_warp_luid_deduplication() {
+        assert_eq!(
+            select_dxgi_gpu_preference(false),
+            DxgiGpuPreference::MinimumPower
+        );
+        assert_eq!(
+            select_dxgi_gpu_preference(true),
+            DxgiGpuPreference::HighPerformance
+        );
+        let igpu = DxgiAdapterIdentity {
+            luid_high: 0,
+            luid_low: 0x1001,
+            vendor_id: 0x8086,
+            device_id: 0x9A49,
+            is_software: false,
+        };
+        let igpu_dup = igpu;
+        let dgpu = DxgiAdapterIdentity {
+            luid_high: 0,
+            luid_low: 0x2002,
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            is_software: false,
+        };
+        let warp_a = DxgiAdapterIdentity {
+            luid_high: 0,
+            luid_low: 0x3003,
+            vendor_id: 0x1414,
+            device_id: 0x008c,
+            is_software: true,
+        };
+        let warp_b = DxgiAdapterIdentity {
+            luid_high: 0,
+            luid_low: 0x4004,
+            vendor_id: 0x1414,
+            device_id: 0x008c,
+            is_software: false,
+        };
+        assert!(is_warp_adapter_identity(warp_a));
+        assert!(is_warp_adapter_identity(warp_b));
+        assert!(!is_warp_adapter_identity(igpu));
+        assert_eq!(
+            dedup_dxgi_adapter_indices(&[igpu, igpu_dup, dgpu, warp_a, warp_b]),
+            vec![0, 2, 3],
+            "duplicate LUIDs and second headless WARP adapter must be dropped in order"
+        );
+    }
+
+    #[test]
+    fn os_gpu_preference_order_keeps_512mb_apu_ahead_of_8gb_dgpu_for_minimum_power() {
+        use morf_hal_core::{AdapterFilter, AdapterInfo, DeviceType};
+
+        // On AMD/Intel APUs with >= 256 MiB UMA carveout, legacy VRAM heuristics classify both
+        // adapters as `DiscreteGpu`; `IDXGIFactory6::EnumAdapterByGpuPreference(MINIMUM_POWER)`
+        // returns the 512 MiB APU first, and `OsGpuPreference` must preserve that order.
+        let apu_512mb = AdapterInfo {
+            name: String::from("AMD Radeon(TM) Graphics"),
+            driver_name: String::from("D3D11"),
+            device_type: DeviceType::DiscreteGpu,
+            vendor_id: 0x1002,
+            device_id: 0x1638,
+            vram_bytes: 512 << 20,
+        };
+        let dgpu_8gb = AdapterInfo {
+            name: String::from("NVIDIA GeForce RTX 4060 Laptop GPU"),
+            driver_name: String::from("D3D11"),
+            device_type: DeviceType::DiscreteGpu,
+            vendor_id: 0x10DE,
+            device_id: 0x28E0,
+            vram_bytes: 8 << 30,
+        };
+        let warp = AdapterInfo {
+            name: String::from("Microsoft Basic Render Driver"),
+            driver_name: String::from("D3D11"),
+            device_type: DeviceType::Cpu,
+            vendor_id: 0x1414,
+            device_id: 0x008C,
+            vram_bytes: 0,
+        };
+        let filter = AdapterFilter {
+            prefer_discrete: false,
+            ..AdapterFilter::default()
+        };
+        let adapters = [apu_512mb.clone(), dgpu_8gb.clone(), warp];
+        assert_eq!(
+            plan_d3d11_adapters_ordered(
+                &adapters,
+                &filter,
+                DxgiAdapterOrder::OsGpuPreference,
+                false,
+                false
+            ),
+            D3d11AdapterPlan::Hardware {
+                ranked_indices: vec![0, 1],
+                allow_warp_fallback: false,
+            },
+            "IDXGIFactory6 MINIMUM_POWER order must keep the 512 MiB APU ahead of the 8 GiB dGPU"
+        );
+        // Legacy EnumAdapters1 order still falls back to VRAM tie-breaking when DeviceType matches.
+        assert_eq!(
+            plan_d3d11_adapters_ordered(
+                &adapters,
+                &filter,
+                DxgiAdapterOrder::LegacyEnumAdapters1,
+                false,
+                false
+            ),
+            D3d11AdapterPlan::Hardware {
+                ranked_indices: vec![1, 0],
+                allow_warp_fallback: false,
+            }
+        );
+        // Probe fingerprint under OsGpuPreference selects the same first OS-preferred hardware GPU.
+        let probe = select_d3d11_probe_fingerprint_ordered(
+            &adapters,
+            &[
+                String::from("31.0.21029.1006"),
+                String::from("31.0.15.5123"),
+                String::new(),
+            ],
+            DxgiAdapterOrder::OsGpuPreference,
+            false,
+            false,
+        );
+        assert!(probe.has_hw_adapter);
+        assert_eq!(probe.fingerprint.vendor_id, apu_512mb.vendor_id);
+        assert_eq!(probe.fingerprint.device_id, apu_512mb.device_id);
+    }
+
+    #[test]
+    fn failed_shader_cache_isolates_bad_shaders_and_bounds_entries() {
+        use morf_hal_core::ffi::FfiError;
+
+        let mut cache = FailedShaderCache::new();
+        assert!(cache.is_empty());
+        cache.record(false, 42, 0xAAAA);
+        assert!(cache.contains(false, 42, 0xAAAA));
+        assert!(!cache.contains(true, 42, 0xAAAA));
+        assert!(!cache.contains(false, 42, 0xBBBB));
+        cache.record(false, 42, 0xAAAA);
+        assert_eq!(cache.len(), 1);
+
+        for i in 0..(MAX_FAILED_SHADER_KEYS as u64 + 10) {
+            cache.record(true, i, i ^ 0x5555);
+        }
+        assert_eq!(cache.len(), MAX_FAILED_SHADER_KEYS);
+        assert!(
+            !cache.contains(false, 42, 0xAAAA),
+            "oldest failed shader key must be evicted once capacity is exceeded"
+        );
+        assert!(cache.contains(
+            true,
+            MAX_FAILED_SHADER_KEYS as u64 + 9,
+            (MAX_FAILED_SHADER_KEYS as u64 + 9) ^ 0x5555
+        ));
+
+        // Non-device-lost compile errors are isolated; device-lost / poisoned errors still propagate.
+        assert!(is_non_retiring_custom_shader_error(&FfiError::D3d11 {
+            call: "D3DCompile",
+            hresult: 0x8000_4005u32 as i32,
+        }));
+        assert!(is_non_retiring_custom_shader_error(&FfiError::Backend(
+            "d3dcompiler_47.dll missing from System32"
+        )));
+        assert!(!is_non_retiring_custom_shader_error(&FfiError::D3d11 {
+            call: "CreatePixelShader",
+            hresult: 0x887A_0005u32 as i32,
+        }));
+        assert!(!is_non_retiring_custom_shader_error(&FfiError::Backend(
+            "D3D11 shared state poisoned"
+        )));
     }
 }

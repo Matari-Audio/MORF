@@ -80,6 +80,8 @@ type CreatedSwapchain = (
 #[derive(Debug)]
 struct D3d11Swapchain {
     hwnd: usize,
+    is_child: bool,
+    requested_transparent: bool,
     transparent: bool,
     mode: SwapchainMode,
     buffer_count: u32,
@@ -136,6 +138,7 @@ pub struct D3d11Device {
     post: D3d11Post,
     swapchain: Option<D3d11Swapchain>,
     present: PresentState,
+    gdi_policy: GdiFallbackPolicy,
     vsync: bool,
     device_lost: bool,
     config: Option<PresentConfig>,
@@ -182,7 +185,8 @@ impl D3d11Device {
             post: D3d11Post::default(),
             swapchain: None,
             present: PresentState::new(),
-            vsync: false,
+            gdi_policy: default_gdi_fallback_policy(crate::shared::env_truthy("MORF_REQUIRE_GPU")),
+            vsync: true,
             device_lost: false,
             config: None,
             ages: PresentAges::default(),
@@ -319,6 +323,9 @@ impl D3d11Device {
     }
     pub fn set_vsync(&mut self, vsync: bool) {
         self.vsync = vsync;
+    }
+    pub fn set_gdi_fallback_policy(&mut self, policy: GdiFallbackPolicy) {
+        self.gdi_policy = policy;
     }
     pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
         if self.config != config {
@@ -528,8 +535,11 @@ impl D3d11Device {
     pub fn warm_shaders(&mut self, shaders: &[(u64, &str)]) -> Result<(), FfiError> {
         let _flush = self.shared.defer_cache_flush();
         for &(id, hlsl) in shaders {
-            if !hlsl.is_empty() {
-                let _ = self.shared.custom_ps(false, id, hlsl, CacheFlush::Defer)?;
+            if !hlsl.is_empty()
+                && let Err(err) = self.shared.custom_ps(false, id, hlsl, CacheFlush::Defer)
+                && (!is_non_retiring_custom_shader_error(&err) || self.shared.is_device_lost())
+            {
+                return Err(err);
             }
         }
         Ok(())
@@ -593,9 +603,10 @@ impl D3d11Device {
             return Err(FfiError::InvalidDimensions { width, height });
         }
         self.detach_surface();
+        let is_child = Self::is_child_hwnd(hwnd);
         // Create swapchain strictly outside `SharedD3d11::state` so DXGI window/HWND calls
         // (`CreateSwapChainForHwnd` / `MakeWindowAssociation`) never deadlock sibling instances.
-        let (created, dcomp) = self.create_swapchain(hwnd, width, height, transparent)?;
+        let (created, dcomp) = self.create_swapchain(hwnd, is_child, width, height, transparent)?;
         let (mode, swapchain, swapchain1, buffer_count, dcomp_target, dcomp_visual) = created;
         let (backbuf, rtv) = match self.acquire_swapchain_rtv(&swapchain) {
             Ok(pair) => pair,
@@ -604,9 +615,12 @@ impl D3d11Device {
                 return Err(e);
             }
         };
+        let actual_transparent = effective_transparent(transparent, mode);
         self.swapchain = Some(D3d11Swapchain {
             hwnd,
-            transparent,
+            is_child,
+            requested_transparent: transparent,
+            transparent: actual_transparent,
             mode,
             buffer_count,
             rtv: Some(rtv),
@@ -635,7 +649,7 @@ impl D3d11Device {
         let Some(sc) = self.swapchain.as_ref() else {
             return;
         };
-        if sc.transparent == transparent {
+        if sc.requested_transparent == transparent {
             return;
         }
         let (hwnd, [w, h]) = (sc.hwnd, sc.extent);
@@ -664,24 +678,44 @@ impl D3d11Device {
     fn create_swapchain(
         &self,
         hwnd: usize,
+        is_child: bool,
         width: u32,
         height: u32,
         transparent: bool,
     ) -> Result<(CreatedSwapchain, Option<IDCompositionDevice>), FfiError> {
-        match select_swapchain_mode(Self::is_child_hwnd(hwnd), transparent) {
-            SwapchainMode::Composition => {
-                self.create_composition_swapchain(hwnd, width, height, transparent)
-            }
-            SwapchainMode::BitBltDiscard => {
-                // Opaque embedded `WS_CHILD` inside DAW hosts (including cross-process hosts and
-                // `WS_EX_LAYERED` wrappers): use hardware BitBlt swapchain directly so
-                // DirectComposition invisible-clip bugs cannot hide it.
-                Ok((self.create_bitblt_swapchain(hwnd, width, height)?, None))
-            }
-            SwapchainMode::FlipSequential => {
-                Ok((self.create_hwnd_swapchain(hwnd, width, height)?, None))
+        let ladder = swapchain_fallback_ladder(is_child, transparent, self.gdi_policy);
+        let mut last_err = None;
+        for (step, &mode) in ladder.iter().enumerate() {
+            let attempt = match mode {
+                SwapchainMode::Composition => {
+                    self.create_composition_swapchain(hwnd, width, height, transparent)
+                }
+                SwapchainMode::FlipSequential => self
+                    .create_flip_sequential_swapchain(hwnd, width, height)
+                    .map(|created| (created, None)),
+                SwapchainMode::BitBltDiscard => self
+                    .create_bitblt_swapchain(hwnd, width, height)
+                    .map(|created| (created, None)),
+            };
+            match attempt {
+                Ok(res) => return Ok(res),
+                Err(err) => {
+                    if matches!(err, FfiError::D3d11 { hresult, .. } if is_device_lost_hr(hresult))
+                    {
+                        return Err(err);
+                    }
+                    if let Some(&next) = ladder.get(step + 1) {
+                        eprintln!(
+                            "[morf-hal-d3d11] {} swapchain creation failed ({err}); falling back to {}",
+                            mode.as_str(),
+                            next.as_str(),
+                        );
+                    }
+                    last_err = Some(err);
+                }
             }
         }
+        Err(last_err.unwrap_or(FfiError::Backend("D3D11 swapchain creation failed")))
     }
 
     fn create_composition_swapchain(
@@ -727,24 +761,27 @@ impl D3d11Device {
         let sc1 =
             unsafe { factory2.CreateSwapChainForComposition(self.shared.device(), &desc, None) }
                 .map_err(|e| hr_err("CreateSwapChainForComposition", e))?;
-        let mut target = None;
-        let mut visual = None;
+        let mut target: Option<IDCompositionTarget> = None;
+        let mut visual: Option<IDCompositionVisual> = None;
         let bind_res = (|| -> Result<(), FfiError> {
             // SAFETY: `dcomp_dev` is live and `hwnd` is a valid Win32 window handle.
             let t = unsafe { dcomp_dev.CreateTargetForHwnd(HWND(hwnd as *mut c_void), true) }
                 .map_err(|e| hr_err("IDCompositionDevice::CreateTargetForHwnd", e))?;
+            // Assign immediately so any later failure (`CreateVisual`/`SetContent`/`SetRoot`/`Commit`)
+            // still runs `release_dcomp_objects` (`SetRoot(None)` + `Commit()`) before fallback.
+            let t_ref = target.insert(t);
             // SAFETY: `dcomp_dev` is live.
             let v = unsafe { dcomp_dev.CreateVisual() }
                 .map_err(|e| hr_err("IDCompositionDevice::CreateVisual", e))?;
+            let v_ref = visual.insert(v);
             // SAFETY: binds composition swapchain to visual, attaches visual to target, commits tree.
-            unsafe { v.SetContent(&sc1) }
+            unsafe { v_ref.SetContent(&sc1) }
                 .map_err(|e| hr_err("IDCompositionVisual::SetContent", e))?;
-            // SAFETY: `t` and `v` are live DirectComposition objects.
-            unsafe { t.SetRoot(&v) }.map_err(|e| hr_err("IDCompositionTarget::SetRoot", e))?;
+            // SAFETY: `t_ref` and `v_ref` are live DirectComposition objects.
+            unsafe { t_ref.SetRoot(&*v_ref) }
+                .map_err(|e| hr_err("IDCompositionTarget::SetRoot", e))?;
             // SAFETY: commits the DirectComposition visual tree.
             unsafe { dcomp_dev.Commit() }.map_err(|e| hr_err("IDCompositionDevice::Commit", e))?;
-            target = Some(t);
-            visual = Some(v);
             Ok(())
         })();
         if let Err(e) = bind_res {
@@ -834,46 +871,47 @@ impl D3d11Device {
         Ok((SwapchainMode::BitBltDiscard, sc, sc1, 1, None, None))
     }
 
-    fn create_hwnd_swapchain(
+    fn create_flip_sequential_swapchain(
         &self,
         hwnd: usize,
         width: u32,
         height: u32,
     ) -> Result<CreatedSwapchain, FfiError> {
-        if let Some(factory2) = self.shared.factory2() {
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                Stereo: BOOL(0),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                // Keep the last frame at 1:1 until the next one, instead of stretching it to a new size.
-                Scaling: DXGI_SCALING_NONE,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-                Flags: 0,
-            };
-            // SAFETY: `CreateSwapChainForHwnd` (`FLIP_SEQUENTIAL`, zero `ALLOW_TEARING`) on live `factory2`.
-            if let Ok(sc1) = unsafe {
-                factory2.CreateSwapChainForHwnd(
-                    self.shared.device(),
-                    HWND(hwnd as *mut c_void),
-                    &desc,
-                    None,
-                    None,
-                )
-            } {
-                self.disable_alt_enter(hwnd);
-                let sc: IDXGISwapChain = sc1.clone().into();
-                return Ok((SwapchainMode::FlipSequential, sc, Some(sc1), 2, None, None));
-            }
+        let factory2 = self
+            .shared
+            .factory2()
+            .ok_or(FfiError::Backend("FlipSequential requires IDXGIFactory2"))?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Stereo: BOOL(0),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            // Keep the last frame at 1:1 until the next one, instead of stretching it to a new size.
+            Scaling: DXGI_SCALING_NONE,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            Flags: 0,
+        };
+        // SAFETY: `CreateSwapChainForHwnd` (`FLIP_SEQUENTIAL`, zero `ALLOW_TEARING`) on live `factory2`.
+        let sc1 = unsafe {
+            factory2.CreateSwapChainForHwnd(
+                self.shared.device(),
+                HWND(hwnd as *mut c_void),
+                &desc,
+                None,
+                None,
+            )
         }
-        self.create_bitblt_swapchain(hwnd, width, height)
+        .map_err(|e| hr_err("CreateSwapChainForHwnd(FlipSequential)", e))?;
+        self.disable_alt_enter(hwnd);
+        let sc: IDXGISwapChain = sc1.clone().into();
+        Ok((SwapchainMode::FlipSequential, sc, Some(sc1), 2, None, None))
     }
 
     fn disable_alt_enter(&self, hwnd: usize) {
@@ -1223,16 +1261,31 @@ impl D3d11Device {
                     let sh = shaders
                         .get(s as usize)
                         .ok_or(FfiError::Backend("shader slot outside frame shaders"))?;
+                    let resolve_custom = |uncovered: bool| -> Result<_, FfiError> {
+                        if sh.hlsl.is_empty() {
+                            return shared.quad_pipe(has_clip, blend, uncovered);
+                        }
+                        match shared.custom_pipe(
+                            sh.id,
+                            sh.hlsl,
+                            blend,
+                            uncovered,
+                            CacheFlush::Defer,
+                        ) {
+                            Ok(pipe) => Ok(pipe),
+                            Err(err)
+                                if is_non_retiring_custom_shader_error(&err)
+                                    && !shared.is_device_lost() =>
+                            {
+                                shared.quad_pipe(has_clip, blend, uncovered)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    };
                     (
-                        shared.custom_pipe(sh.id, sh.hlsl, blend, false, CacheFlush::Defer)?,
+                        resolve_custom(false)?,
                         if blend == BlendMode::Multiply {
-                            Some(shared.custom_pipe(
-                                sh.id,
-                                sh.hlsl,
-                                blend,
-                                true,
-                                CacheFlush::Defer,
-                            )?)
+                            Some(resolve_custom(true)?)
                         } else {
                             None
                         },
@@ -1243,13 +1296,21 @@ impl D3d11Device {
         }
         self.frame_effect_pipes.clear();
         for sh in fx.effect_shaders {
-            if sh.hlsl.is_empty() {
-                return Err(FfiError::Backend(
-                    "custom D3D11 effect shader has empty HLSL",
-                ));
-            }
-            self.frame_effect_pipes
-                .push(shared.effect_pipe(sh.id, sh.hlsl, CacheFlush::Defer)?);
+            let pipe = if sh.hlsl.is_empty() {
+                shared.fallback_effect_pipe(CacheFlush::Defer)?
+            } else {
+                match shared.effect_pipe(sh.id, sh.hlsl, CacheFlush::Defer) {
+                    Ok(pipe) => pipe,
+                    Err(err)
+                        if is_non_retiring_custom_shader_error(&err)
+                            && !shared.is_device_lost() =>
+                    {
+                        shared.fallback_effect_pipe(CacheFlush::Defer)?
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            self.frame_effect_pipes.push(pipe);
         }
         Ok(())
     }
@@ -1266,6 +1327,7 @@ impl D3d11Device {
             ID3D11Texture2D,
             ID3D11RenderTargetView,
             SwapchainMode,
+            bool,
             bool,
             usize,
         ),
@@ -1302,7 +1364,8 @@ impl D3d11Device {
                 };
                 if let Err(err) = resize_res {
                     let code = err.code();
-                    let (hwnd, transparent) = (sc.hwnd, sc.transparent);
+                    let (hwnd, is_child, requested_transparent) =
+                        (sc.hwnd, sc.is_child, sc.requested_transparent);
                     Self::drop_swapchain(dcomp.as_ref(), sc);
                     self.present.on_surface_changed();
                     if is_device_lost_hr(code.0) {
@@ -1319,8 +1382,13 @@ impl D3d11Device {
                         // SAFETY: `dc` is live under `SharedState` lock.
                         unsafe { st.dc()?.Flush() };
                     }
-                    let (created, new_dcomp) =
-                        self.create_swapchain(hwnd, viewport[0], viewport[1], transparent)?;
+                    let (created, new_dcomp) = self.create_swapchain(
+                        hwnd,
+                        is_child,
+                        viewport[0],
+                        viewport[1],
+                        requested_transparent,
+                    )?;
                     let (mode, swapchain, swapchain1, buffer_count, dcomp_target, dcomp_visual) =
                         created;
                     let (backbuf, rtv) = match self.acquire_swapchain_rtv(&swapchain) {
@@ -1336,7 +1404,9 @@ impl D3d11Device {
                     };
                     sc = D3d11Swapchain {
                         hwnd,
-                        transparent,
+                        is_child,
+                        requested_transparent,
+                        transparent: effective_transparent(requested_transparent, mode),
                         mode,
                         buffer_count,
                         rtv: Some(rtv),
@@ -1402,6 +1472,7 @@ impl D3d11Device {
                 bb,
                 rtv,
                 sc.mode,
+                sc.is_child,
                 sc.first_present,
                 sc.present_idx % (sc.buffer_count as usize),
             );
@@ -1422,6 +1493,7 @@ impl D3d11Device {
                 post_out.rtv.clone(),
                 SwapchainMode::FlipSequential,
                 false,
+                false,
                 0,
             ))
         }
@@ -1433,7 +1505,7 @@ impl D3d11Device {
             self.present.on_headless_present();
             return Ok(());
         };
-        let sync = u32::from(self.vsync);
+        let sync = resolve_present_sync(self.vsync, sc.mode, sc.is_child);
         let has_sc1 = sc.swapchain1.is_some();
         let call_present = |sc: &D3d11Swapchain, flags: DXGI_PRESENT| -> HRESULT {
             if let Some(sc1) = sc.swapchain1.as_ref()
@@ -1830,11 +1902,19 @@ impl D3d11Device {
         let (mut dirty_rects_buf, mut dirty_rects_len) = ([D3d11Rect::default(); 16], 0usize);
         if let (
             Some(cfg),
-            Some((present_tex, present_rtv, swap_mode, swap_first, swap_present_idx)),
+            Some((
+                present_tex,
+                present_rtv,
+                swap_mode,
+                swap_is_child,
+                swap_first,
+                swap_present_idx,
+            )),
         ) = (config, present_target)
         {
+            let sync = resolve_present_sync(self.vsync, swap_mode, swap_is_child);
             let full_present =
-                self.swapchain.is_some() && (!swap_mode.supports_partial_present() || !self.vsync);
+                self.swapchain.is_some() && (!swap_mode.supports_partial_present() || sync == 0);
             if bloom || full_present {
                 self.ages.invalidate();
             }
@@ -1874,7 +1954,7 @@ impl D3d11Device {
             } else {
                 &fallback
             };
-            if self.swapchain.is_some() && self.vsync {
+            if self.swapchain.is_some() && sync != 0 {
                 dirty_rects_len = build_present_dirty_rects(
                     swap_mode,
                     swap_first,
