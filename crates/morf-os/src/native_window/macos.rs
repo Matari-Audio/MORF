@@ -2726,6 +2726,7 @@ pub(super) struct AppKitWindow {
     dock_options: Option<crate::shell::DockOptions>,
     dock_reserved: bool,
     granted_backdrop: crate::Backdrop,
+    bg_color: Option<[u8; 4]>,
     effect_view: Option<Retained<NSVisualEffectView>>,
     standalone: bool,
     resizable: bool,
@@ -2760,6 +2761,7 @@ impl AppKitWindow {
             dock_options,
             dock_reserved: false,
             granted_backdrop: crate::Backdrop::Opaque,
+            bg_color: None,
             effect_view: None,
             standalone,
             resizable,
@@ -2950,6 +2952,40 @@ impl AppKitWindow {
         self.granted_backdrop
     }
 
+    fn apply_opaque_background_color(panel: &NSWindow, bg_color: Option<[u8; 4]>) {
+        panel.setOpaque(true);
+        if let Some([r, g, b, _]) = bg_color {
+            let color = NSColor::colorWithSRGBRed_green_blue_alpha(
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(b) / 255.0,
+                1.0,
+            );
+            panel.setBackgroundColor(Some(&color));
+        } else {
+            panel.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+        }
+    }
+
+    pub(super) fn set_background_color(&mut self, rgba: [u8; 4]) {
+        if self.bg_color == Some(rgba) {
+            return;
+        }
+        self.bg_color = Some(rgba);
+        if self.granted_backdrop != crate::Backdrop::Opaque {
+            return;
+        }
+        if require_main_thread("set_background_color").is_none() {
+            return;
+        }
+        let bg_color = self.bg_color;
+        if let Some(panel) = self.panel.as_deref() {
+            autoreleasepool(|_| {
+                Self::apply_opaque_background_color(panel, bg_color);
+            });
+        }
+    }
+
     pub(super) fn set_backdrop(&mut self, requested: crate::Backdrop) -> crate::Backdrop {
         if require_main_thread("set_backdrop").is_none() {
             return self.granted_backdrop;
@@ -2962,6 +2998,7 @@ impl AppKitWindow {
             return self.granted_backdrop;
         };
         let granted = crate::Backdrop::grant(requested, self.window_caps());
+        let bg_color = self.bg_color;
         let mtm = view.mtm();
         autoreleasepool(|_| {
             if self.effect_view.take().is_some() {
@@ -2969,8 +3006,7 @@ impl AppKitWindow {
                 panel.setContentView(Some(view));
             }
             if granted == crate::Backdrop::Opaque {
-                panel.setOpaque(true);
-                panel.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+                Self::apply_opaque_background_color(panel, bg_color);
             } else {
                 panel.setOpaque(false);
                 panel.setBackgroundColor(Some(&NSColor::clearColor()));

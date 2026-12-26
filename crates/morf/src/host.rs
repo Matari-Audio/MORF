@@ -592,6 +592,7 @@ impl<V: View> Driver<V> {
         self.dirty_build = hover_shifted
             || self.ui.is_animating()
             || self.ui.scroll_clamped()
+            || self.ui.rect_read_stale_after_resize()
             || self.view.wants_frame()
             || !self.pending.is_empty();
         self.dirty_layout = false;

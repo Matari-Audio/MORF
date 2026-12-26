@@ -875,6 +875,8 @@ pub enum EmbeddedWakeOutcome {
     Idle,
     /// At least one window wants another frame soon; keep a lightweight frame timer armed.
     Active,
+    /// At least one window wants another frame after a specific delay (e.g. occlusion backoff).
+    ActiveAfter(std::time::Duration),
     /// Re-entrant invocation while an outer pump is already running; leave timer state unchanged.
     Reentrant,
 }
@@ -899,28 +901,51 @@ impl fmt::Debug for EmbeddedWakeCallback {
 }
 
 #[cfg(any(target_os = "windows", test))]
+pub(super) const WIN32_EMBEDDED_PUMP_DEFAULT_MS: u32 = 16;
+
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Win32TimerAction {
-    Arm,
+    Arm(u32),
     Disarm,
     NoChange,
 }
 
 #[cfg(any(target_os = "windows", test))]
+pub(super) const fn win32_wake_delay_ms(delay: std::time::Duration) -> u32 {
+    let ms = delay.as_nanos().saturating_add(999_999) / 1_000_000;
+    if ms < 1 {
+        1
+    } else if ms > 60_000 {
+        60_000
+    } else {
+        ms as u32
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 pub(super) const fn win32_next_wake_timer_action(
-    currently_armed: bool,
+    armed_ms: Option<u32>,
     outcome: EmbeddedWakeOutcome,
 ) -> Win32TimerAction {
     match outcome {
         EmbeddedWakeOutcome::Active => {
-            if currently_armed {
+            if matches!(armed_ms, Some(ms) if ms == WIN32_EMBEDDED_PUMP_DEFAULT_MS) {
                 Win32TimerAction::NoChange
             } else {
-                Win32TimerAction::Arm
+                Win32TimerAction::Arm(WIN32_EMBEDDED_PUMP_DEFAULT_MS)
+            }
+        }
+        EmbeddedWakeOutcome::ActiveAfter(delay) => {
+            let target = win32_wake_delay_ms(delay);
+            if matches!(armed_ms, Some(ms) if ms == target) {
+                Win32TimerAction::NoChange
+            } else {
+                Win32TimerAction::Arm(target)
             }
         }
         EmbeddedWakeOutcome::Idle => {
-            if currently_armed {
+            if armed_ms.is_some() {
                 Win32TimerAction::Disarm
             } else {
                 Win32TimerAction::NoChange
@@ -938,15 +963,18 @@ pub struct EventFdMux {
     epoll: rustix::fd::OwnedFd,
     primary_fd: Option<i32>,
     children: Vec<(u64, i32)>,
+    timer_fd: Option<rustix::fd::OwnedFd>,
+    timer_armed: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl EventFdMux {
-    /// Creates a `CLOEXEC` epoll multiplexer watching `primary_fd` (when valid).
+    /// Creates a `CLOEXEC` epoll multiplexer watching `primary_fd` (when valid) plus an internal
+    /// one-shot monotonic `timerfd` armed only when an embedded editor owes a paced frame.
     #[must_use]
     pub fn new(primary_fd: Option<i32>) -> Option<Self> {
         use rustix::event::epoll;
-        use rustix::fd::BorrowedFd;
+        use rustix::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 
         let ep = epoll::create(epoll::CreateFlags::CLOEXEC).ok()?;
         let primary = primary_fd.filter(|&fd| fd >= 0);
@@ -961,11 +989,75 @@ impl EventFdMux {
             )
             .ok()?;
         }
+        let timer_raw = linux_sys::create_wake_timerfd();
+        let timer_fd = if timer_raw >= 0 {
+            // SAFETY: `timer_raw` is a freshly created `CLOEXEC | NONBLOCK` timerfd owned by `Self`.
+            let owned = unsafe { OwnedFd::from_raw_fd(timer_raw) };
+            // SAFETY: `owned` is valid for the duration of `epoll::add` and remains owned by `Self`.
+            let borrowed = unsafe { BorrowedFd::borrow_raw(owned.as_raw_fd()) };
+            if epoll::add(
+                &ep,
+                borrowed,
+                epoll::EventData::new_u64(u64::MAX),
+                epoll::EventFlags::IN,
+            )
+            .is_ok()
+            {
+                Some(owned)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Some(Self {
             epoll: ep,
             primary_fd: primary,
             children: Vec::new(),
+            timer_fd,
+            timer_armed: false,
         })
+    }
+
+    /// Drains any expired one-shot wake timer ticks so level-triggered epoll readiness clears.
+    pub fn drain_timer(&mut self) {
+        use rustix::fd::AsRawFd as _;
+        if let Some(tfd) = &self.timer_fd
+            && linux_sys::drain_timerfd(tfd.as_raw_fd()) > 0
+        {
+            self.timer_armed = false;
+        }
+    }
+
+    /// Arms (`Some(delay)`) or disarms (`None`, 0 Hz idle) the multiplexed one-shot wake timer.
+    pub fn set_wake_after(&mut self, delay: Option<std::time::Duration>) {
+        use rustix::fd::AsRawFd as _;
+        let Some(tfd) = &self.timer_fd else {
+            self.timer_armed = false;
+            return;
+        };
+        let raw = tfd.as_raw_fd();
+        match delay {
+            Some(d) => {
+                let d = d.max(std::time::Duration::from_millis(1));
+                if linux_sys::arm_timerfd_oneshot(raw, d) {
+                    self.timer_armed = true;
+                }
+            }
+            None => {
+                if self.timer_armed {
+                    linux_sys::disarm_timerfd(raw);
+                    let _ = linux_sys::drain_timerfd(raw);
+                    self.timer_armed = false;
+                }
+            }
+        }
+    }
+
+    /// Whether the multiplexed one-shot wake timer is currently armed.
+    #[must_use]
+    pub const fn is_timer_armed(&self) -> bool {
+        self.timer_armed
     }
 
     /// Stable raw epoll fd handed once to the DAW host (`Editor::event_fd`).
@@ -1918,8 +2010,84 @@ pub(super) mod linux_sys {
         pub(super) fn getpid() -> c_int;
         pub(super) fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
         fn eventfd(initval: c_uint, flags: c_int) -> c_int;
+        fn timerfd_create(clockid: c_int, flags: c_int) -> c_int;
+        fn timerfd_settime(
+            fd: c_int,
+            flags: c_int,
+            new_value: *const ITimerSpec,
+            old_value: *mut ITimerSpec,
+        ) -> c_int;
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Timespec {
+        tv_sec: c_long,
+        tv_nsec: c_long,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ITimerSpec {
+        it_interval: Timespec,
+        it_value: Timespec,
+    }
+
+    const CLOCK_MONOTONIC: c_int = 1;
+    const TFD_NONBLOCK_CLOEXEC: c_int = 0x80800;
+
+    pub(super) fn create_wake_timerfd() -> c_int {
+        // SAFETY: `timerfd_create` with `CLOCK_MONOTONIC` and `TFD_NONBLOCK | TFD_CLOEXEC` has no
+        // pointer arguments and returns either a valid owned fd or `-1`.
+        unsafe { timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK_CLOEXEC) }
+    }
+
+    pub(super) fn arm_timerfd_oneshot(fd: c_int, delay: std::time::Duration) -> bool {
+        if fd < 0 {
+            return false;
+        }
+        let spec = ITimerSpec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: delay.as_secs().min(c_long::MAX as u64) as c_long,
+                tv_nsec: c_long::from(delay.subsec_nanos() as i32),
+            },
+        };
+        // SAFETY: `fd` is a valid timerfd owned by `EventFdMux`; `spec` is initialized and valid.
+        unsafe { timerfd_settime(fd, 0, &spec, std::ptr::null_mut()) == 0 }
+    }
+
+    pub(super) fn disarm_timerfd(fd: c_int) {
+        if fd < 0 {
+            return;
+        }
+        let zero = ITimerSpec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+        };
+        // SAFETY: `fd` is a valid timerfd owned by `EventFdMux`; `zero` is initialized and valid.
+        let _ = unsafe { timerfd_settime(fd, 0, &zero, std::ptr::null_mut()) };
+    }
+
+    pub(super) fn drain_timerfd(fd: c_int) -> u64 {
+        if fd < 0 {
+            return 0;
+        }
+        let mut expirations: u64 = 0;
+        // SAFETY: `fd` is a non-blocking timerfd and `expirations` is an 8-byte stack buffer.
+        let n = unsafe { read(fd, (&mut expirations as *mut u64).cast(), 8) };
+        if n == 8 { expirations } else { 0 }
     }
 
     #[repr(C)]
@@ -2920,6 +3088,7 @@ impl NativeWindow {
             h.embedded_wake = wrapped;
             if h.embedded_wake.is_none() {
                 h.embedded_wake_active = false;
+                h.embedded_wake_delay = None;
             }
         } else {
             #[cfg(target_os = "windows")]
@@ -2934,12 +3103,26 @@ impl NativeWindow {
     /// macOS `MainThreadPump`).
     #[allow(unused_variables)]
     pub fn set_embedded_wake_active(&mut self, active: bool) {
+        self.set_embedded_wake_delay(active.then_some(std::time::Duration::from_millis(16)));
+    }
+
+    /// Arms (`Some(delay)`) or disarms (`None`, 0 Hz idle) an embedded window's on-demand wake
+    /// timer with a specific target delay (allowing occluded/hidden backoff intervals without
+    /// spinning at full refresh rate).
+    #[allow(unused_variables)]
+    pub fn set_embedded_wake_delay(&mut self, delay: Option<std::time::Duration>) {
         if let Backend::Headless(h) = &mut self.backend {
-            h.embedded_wake_active = active && h.embedded_wake.is_some();
+            if h.embedded_wake.is_some() {
+                h.embedded_wake_active = delay.is_some();
+                h.embedded_wake_delay = delay;
+            } else {
+                h.embedded_wake_active = false;
+                h.embedded_wake_delay = None;
+            }
         } else {
             #[cfg(target_os = "windows")]
             if let Backend::Win32(w) = &mut self.backend {
-                w.set_embedded_wake_active(active);
+                w.set_embedded_wake_delay(delay);
             }
         }
     }
@@ -2955,8 +3138,20 @@ impl NativeWindow {
         let outcome = cb.invoke();
         if let Backend::Headless(h) = &mut self.backend {
             match outcome {
-                EmbeddedWakeOutcome::Active => h.embedded_wake_active = h.embedded_wake.is_some(),
-                EmbeddedWakeOutcome::Idle => h.embedded_wake_active = false,
+                EmbeddedWakeOutcome::Active => {
+                    h.embedded_wake_active = h.embedded_wake.is_some();
+                    h.embedded_wake_delay = h
+                        .embedded_wake_active
+                        .then_some(std::time::Duration::from_millis(16));
+                }
+                EmbeddedWakeOutcome::ActiveAfter(delay) => {
+                    h.embedded_wake_active = h.embedded_wake.is_some();
+                    h.embedded_wake_delay = h.embedded_wake_active.then_some(delay);
+                }
+                EmbeddedWakeOutcome::Idle => {
+                    h.embedded_wake_active = false;
+                    h.embedded_wake_delay = None;
+                }
                 EmbeddedWakeOutcome::Reentrant => {}
             }
         }
@@ -2968,6 +3163,96 @@ impl NativeWindow {
     pub fn headless_embedded_wake_active(&self) -> Option<bool> {
         match &self.backend {
             Backend::Headless(h) => Some(h.embedded_wake_active),
+            _ => None,
+        }
+    }
+
+    /// Returns a headless window's currently armed embedded wake delay (`None` on native backends).
+    #[must_use]
+    pub fn headless_embedded_wake_delay(&self) -> Option<Option<std::time::Duration>> {
+        match &self.backend {
+            Backend::Headless(h) => Some(h.embedded_wake_delay),
+            _ => None,
+        }
+    }
+
+    /// True when the last CPU `present_rgba8` call deferred committing a buffer (for example due
+    /// to Wayland SHM slot backpressure or an unconfigured surface), so the requested frame size
+    /// has not yet been presented to the compositor.
+    #[must_use]
+    pub fn cpu_present_deferred(&self) -> bool {
+        match &self.backend {
+            Backend::Headless(h) => h.cpu_present_deferred || !h.surface_ready,
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.cpu_present_deferred(),
+            #[cfg(target_os = "linux")]
+            Backend::X11(_) => false,
+            #[cfg(target_os = "windows")]
+            Backend::Win32(_) => false,
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(_) => false,
+        }
+    }
+
+    /// Configures whether a headless test window simulates CPU present backpressure deferral.
+    pub fn set_headless_cpu_present_deferred(&mut self, deferred: bool) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.cpu_present_deferred = deferred;
+        }
+    }
+
+    /// Flushes any staged OS surface state right before a GPU frame submission so the compositor
+    /// applies the state atomically with the GPU swapchain's buffer commit.
+    #[allow(unused_variables)]
+    pub fn prepare_gpu_present(&mut self, phys_w: u32, phys_h: u32) {
+        match &mut self.backend {
+            Backend::Headless(h) => {
+                h.last_gpu_prepare_size = Some((phys_w, phys_h));
+            }
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.prepare_gpu_present(phys_w, phys_h),
+            #[cfg(target_os = "linux")]
+            Backend::X11(_) => {}
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.prepare_gpu_present(phys_w, phys_h),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(_) => {}
+        }
+    }
+
+    /// Sets the native window's opaque fallback background color (sRGB 8-bit RGBA) used when an
+    /// opaque window exposes newly resized pixels before the next frame presents.
+    #[allow(unused_variables)]
+    pub fn set_background_color(&mut self, rgba: [u8; 4]) {
+        match &mut self.backend {
+            Backend::Headless(h) => {
+                h.bg_color = Some(rgba);
+            }
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.set_background_color(rgba),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(_) => {}
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => w.set_background_color(rgba),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.set_background_color(rgba),
+        }
+    }
+
+    /// Returns the headless test window's cached background color (`None` on native backends).
+    #[must_use]
+    pub fn headless_background_color(&self) -> Option<[u8; 4]> {
+        match &self.backend {
+            Backend::Headless(h) => h.bg_color,
+            _ => None,
+        }
+    }
+
+    /// Returns the last physical size passed to [`Self::prepare_gpu_present`] on a headless window.
+    #[must_use]
+    pub fn headless_last_gpu_prepare_size(&self) -> Option<(u32, u32)> {
+        match &self.backend {
+            Backend::Headless(h) => h.last_gpu_prepare_size,
             _ => None,
         }
     }
@@ -3206,7 +3491,7 @@ impl NativeWindow {
         dispatch!(
             &mut self.backend,
             h => {
-                if !h.surface_ready {
+                if !h.surface_ready || h.cpu_present_deferred {
                     return Ok(());
                 }
                 h.pixels.clear();
@@ -4550,27 +4835,54 @@ mod tests {
     #[test]
     fn win32_wake_timer_state_machine_disarms_on_idle_and_ignores_reentrant() {
         assert_eq!(
-            win32_next_wake_timer_action(false, EmbeddedWakeOutcome::Active),
-            Win32TimerAction::Arm
+            win32_next_wake_timer_action(None, EmbeddedWakeOutcome::Active),
+            Win32TimerAction::Arm(WIN32_EMBEDDED_PUMP_DEFAULT_MS)
         );
         assert_eq!(
-            win32_next_wake_timer_action(true, EmbeddedWakeOutcome::Active),
+            win32_next_wake_timer_action(
+                Some(WIN32_EMBEDDED_PUMP_DEFAULT_MS),
+                EmbeddedWakeOutcome::Active
+            ),
             Win32TimerAction::NoChange
         );
         assert_eq!(
-            win32_next_wake_timer_action(true, EmbeddedWakeOutcome::Reentrant),
+            win32_next_wake_timer_action(
+                Some(WIN32_EMBEDDED_PUMP_DEFAULT_MS),
+                EmbeddedWakeOutcome::ActiveAfter(std::time::Duration::from_millis(100))
+            ),
+            Win32TimerAction::Arm(100)
+        );
+        assert_eq!(
+            win32_next_wake_timer_action(
+                Some(100),
+                EmbeddedWakeOutcome::ActiveAfter(std::time::Duration::from_millis(100))
+            ),
             Win32TimerAction::NoChange
         );
         assert_eq!(
-            win32_next_wake_timer_action(false, EmbeddedWakeOutcome::Reentrant),
+            win32_next_wake_timer_action(Some(100), EmbeddedWakeOutcome::Active),
+            Win32TimerAction::Arm(WIN32_EMBEDDED_PUMP_DEFAULT_MS)
+        );
+        assert_eq!(
+            win32_next_wake_timer_action(
+                Some(WIN32_EMBEDDED_PUMP_DEFAULT_MS),
+                EmbeddedWakeOutcome::Reentrant
+            ),
             Win32TimerAction::NoChange
         );
         assert_eq!(
-            win32_next_wake_timer_action(true, EmbeddedWakeOutcome::Idle),
+            win32_next_wake_timer_action(None, EmbeddedWakeOutcome::Reentrant),
+            Win32TimerAction::NoChange
+        );
+        assert_eq!(
+            win32_next_wake_timer_action(
+                Some(WIN32_EMBEDDED_PUMP_DEFAULT_MS),
+                EmbeddedWakeOutcome::Idle
+            ),
             Win32TimerAction::Disarm
         );
         assert_eq!(
-            win32_next_wake_timer_action(false, EmbeddedWakeOutcome::Idle),
+            win32_next_wake_timer_action(None, EmbeddedWakeOutcome::Idle),
             Win32TimerAction::NoChange
         );
     }

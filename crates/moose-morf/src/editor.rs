@@ -67,6 +67,43 @@ fn clamp_scale(scale: f64, fallback: f64) -> f64 {
         fallback
     }
 }
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+fn linear_rgba_to_srgb_rgba8(linear: [f32; 4]) -> [u8; 4] {
+    let a = if linear[3].is_finite() {
+        linear[3].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [
+        linear_to_srgb_u8(linear[0]),
+        linear_to_srgb_u8(linear[1]),
+        linear_to_srgb_u8(linear[2]),
+        (a * 255.0 + 0.5) as u8,
+    ]
+}
+fn sync_window_bg_color(
+    window: &mut NativeWindow,
+    cached: &mut Option<[u8; 4]>,
+    linear_rgba: [f32; 4],
+) {
+    let srgb = linear_rgba_to_srgb_rgba8(linear_rgba);
+    if *cached != Some(srgb) {
+        *cached = Some(srgb);
+        window.set_background_color(srgb);
+    }
+}
 
 /// Converts a UI-layout IME caret rectangle into OS logical window coordinates (`LogicalRect`).
 ///
@@ -1007,6 +1044,12 @@ pub struct MorfEditor<V: View> {
     height: u32,
     phys_width: u32,
     phys_height: u32,
+    /// Physical size `(pw, ph)` of the most recent actually presented frame (`PresentOutcome::Shown`
+    /// on GPU or successful `present_rgba8` on CPU). Used to ensure static shrinks cannot skip
+    /// presentation when `damage` is `FrameDamage::None`.
+    presented_phys_size: Option<(u32, u32)>,
+    /// Last sRGB 8-bit RGBA background color pushed to `NativeWindow::set_background_color`.
+    last_window_bg_rgba: Option<[u8; 4]>,
     declared_min: (u32, u32),
     max_size: Option<(u32, u32)>,
     scale: f64,
@@ -2220,6 +2263,8 @@ impl<V: View> MorfEditor<V> {
         if backdrop >= Backdrop::Translucent {
             renderer.set_clear_color(Color::oklcha(0.0, 0.0, 0.0, 0.0));
         }
+        let initial_bg_rgba = linear_rgba_to_srgb_rgba8(renderer.clear_color());
+        window.set_background_color(initial_bg_rgba);
         Ok(Self {
             window,
             driver,
@@ -2290,6 +2335,8 @@ impl<V: View> MorfEditor<V> {
             height,
             phys_width,
             phys_height,
+            presented_phys_size: None,
+            last_window_bg_rgba: Some(initial_bg_rgba),
             declared_min: (1, 1),
             max_size: None,
             scale,
@@ -3162,8 +3209,15 @@ impl<V: View> MorfEditor<V> {
                 return Err(WindowError::PresentFailed);
             }
         }
+        if self.backdrop == Backdrop::Opaque {
+            self.sync_window_background_color(self.renderer.clear_color());
+        }
         self.window
-            .present_rgba8(self.phys_width, self.phys_height, self.pixmap.data())
+            .present_rgba8(self.phys_width, self.phys_height, self.pixmap.data())?;
+        if !self.window.cpu_present_deferred() {
+            self.presented_phys_size = Some((self.phys_width, self.phys_height));
+        }
+        Ok(())
     }
 
     fn raw_surface_handle(&self) -> Option<RawSurfaceHandle> {
@@ -3653,6 +3707,25 @@ impl<V: View> MorfEditor<V> {
     where
         S: FnMut(&mut Self, f64, &mut Vec<i32>) -> bool,
     {
+        self.run_with_hooks(
+            stop,
+            &mut (),
+            |_, _| {},
+            |ed, (), dt, fds| on_step(ed, dt, fds),
+        )
+    }
+
+    pub(crate) fn run_with_hooks<Ctx, P, S>(
+        &mut self,
+        stop: &AtomicBool,
+        ctx: &mut Ctx,
+        mut before_tick: P,
+        mut on_step: S,
+    ) -> Result<(), WindowError>
+    where
+        P: FnMut(&mut Self, &mut Ctx),
+        S: FnMut(&mut Self, &mut Ctx, f64, &mut Vec<i32>) -> bool,
+    {
         let period = Duration::from_secs_f64(self.refresh_interval());
         let mut last = Instant::now();
         let mut last_frame_at: Option<Instant> = None;
@@ -3661,8 +3734,12 @@ impl<V: View> MorfEditor<V> {
             let now = Instant::now();
             let dt = now.duration_since(last).as_secs_f64();
             fds.clear();
+            before_tick(self, ctx);
+            if stop.load(Ordering::Acquire) || self.close_requested {
+                break;
+            }
             let mut ticked = self.tick(dt)?;
-            let extra_active = on_step(self, dt, &mut fds);
+            let extra_active = on_step(self, ctx, dt, &mut fds);
             if !ticked && extra_active {
                 ticked = self.tick(0.0)?;
             }
@@ -3677,6 +3754,7 @@ impl<V: View> MorfEditor<V> {
             if !(extra_active
                 || self.last_animating
                 || self.pace.owed
+                || self.pace.deferred_expose
                 || self.redraw_owed()
                 || self.driver.ui().is_animating()
                 || self.driver.wants_frame())
@@ -3700,17 +3778,20 @@ impl<V: View> MorfEditor<V> {
                         // The wake-up is used up here, so whatever raised it (a size from the host,
                         // for example) must be read by another step before the thread sleeps.
                         woke |= wake.woke() || wake.extra_ready();
-                        if self.pump()? {
-                            self.present_expose()?;
-                        }
+                        let needs_expose = self.pump()?;
+                        let resize_pending = self.handle_wait_expose(needs_expose)?;
                         if wake.extra_ready() {
                             break;
                         }
-                        if self.driver.has_discrete_input() || self.pace.owed || !wake.woke() {
+                        if self.driver.has_discrete_input() || resize_pending || !wake.woke() {
                             break;
                         }
                     }
-                    if woke || self.driver.wants_frame() {
+                    if woke
+                        || self.driver.wants_frame()
+                        || self.pace.owed
+                        || self.pace.deferred_expose
+                    {
                         // One step per wake-up: without a new frame the next pass goes to sleep.
                         last_frame_at = None;
                         continue;
@@ -3735,10 +3816,12 @@ impl<V: View> MorfEditor<V> {
                 let wake = self
                     .window
                     .wait_many_timeout_detailed(&fds, Some(left.as_micros().div_ceil(1000) as u32));
-                if self.pump()? {
-                    self.present_expose()?;
-                }
-                if wake.extra_ready() {
+                let needs_expose = self.pump()?;
+                let resize_pending = self.handle_wait_expose(needs_expose)?;
+                let pace_ready = resize_pending
+                    && self.window.surface_ready()
+                    && !self.pace.too_soon(self.refresh_interval());
+                if wake.extra_ready() || (needs_expose && pace_ready) {
                     break;
                 }
             }
@@ -3746,8 +3829,27 @@ impl<V: View> MorfEditor<V> {
         Ok(())
     }
 
+    fn resize_or_size_pending(&self) -> bool {
+        self.pace.owed || self.presented_phys_size != Some((self.phys_width, self.phys_height))
+    }
+
+    /// Handles an `Expose` returned by `pump()` inside a wait loop. When a resize is owed or the
+    /// current physical size has not yet been presented, folds the expose into `ResizePace`
+    /// instead of presenting the stale scene at the new dimensions.
+    fn handle_wait_expose(&mut self, needs_expose: bool) -> Result<bool, WindowError> {
+        let resize_pending = self.resize_or_size_pending();
+        if needs_expose {
+            if resize_pending {
+                self.pace.deferred_expose = true;
+            } else {
+                self.present_expose()?;
+            }
+        }
+        Ok(resize_pending)
+    }
+
     /// Seconds per refresh of the window's output (60 Hz when unknown).
-    fn refresh_interval(&self) -> f64 {
+    pub(crate) fn refresh_interval(&self) -> f64 {
         let hz = self.window.refresh_hz();
         1.0 / if hz.is_finite() && hz > 0.0 { hz } else { 60.0 }
     }
@@ -3762,6 +3864,33 @@ impl<V: View> MorfEditor<V> {
     #[must_use]
     pub const fn redraw_owed(&self) -> bool {
         self.unseen_retry.is_some() || self.busy_retry
+    }
+
+    /// Computes the next autonomous wake delay for embedded/timerless hosts.
+    ///
+    /// Returns `None` when idle (0 Hz sleep), the remaining backoff interval when occluded/hidden
+    /// (`unseen_retry`) so embedded timers do not spin at full refresh rate while hidden, or
+    /// `Some(refresh_delay)` when immediate animation, resize pacing, dirty work, or next-refresh
+    /// retry is owed.
+    #[must_use]
+    pub fn autonomous_wake_delay(&self, now: Instant, refresh_delay: Duration) -> Option<Duration> {
+        if !self.busy_retry
+            && let Some(deadline) = self.unseen_retry
+            && now < deadline
+        {
+            return Some(deadline.saturating_duration_since(now));
+        }
+        if self.resize_owed()
+            || self.busy_retry
+            || self.unseen_retry.is_some()
+            || (self.deferred_present_until_ready && self.window.surface_ready())
+            || self.driver.ui().is_animating()
+            || self.driver.wants_frame()
+        {
+            Some(refresh_delay)
+        } else {
+            None
+        }
     }
 
     /// True when the editor wants a VSync-paced frame (active animation, deferred resize, or dirty/input frame).
@@ -3834,6 +3963,32 @@ impl<V: View> MorfEditor<V> {
         let eff_dpi = clamped.unwrap_or(self.driver.viewport().os_dpi);
         self.resize(self.width, self.height, eff_dpi);
     }
+
+    /// Coalesces an optional host logical size and an optional host DPI scale override into ONE
+    /// `resize` call so simultaneous host `set_scale_factor` + `set_size` updates never emit an
+    /// intermediate resize at the old dimensions.
+    pub(crate) fn apply_host_geometry(&mut self, size: Option<(u32, u32)>, scale: Option<f64>) {
+        let target_scale = if let Some(s) = scale {
+            let clamped = Some(s)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(0.25, 8.0));
+            self.host_scale_override = clamped;
+            self.driver.set_host_scale_override(clamped);
+            self.window.set_host_scale_override(clamped);
+            clamped.unwrap_or(self.driver.viewport().os_dpi)
+        } else {
+            self.scale
+        };
+        match size {
+            Some((w, h)) => self.resize(w, h, target_scale),
+            None if scale.is_some() => self.resize(self.width, self.height, target_scale),
+            None => {}
+        }
+    }
+
+    fn sync_window_background_color(&mut self, linear_rgba: [f32; 4]) {
+        sync_window_bg_color(&mut self.window, &mut self.last_window_bg_rgba, linear_rgba);
+    }
     #[must_use]
     pub const fn backdrop(&self) -> Backdrop {
         self.backdrop
@@ -3849,6 +4004,7 @@ impl<V: View> MorfEditor<V> {
             Color::from_linear_rgba(morf::theme::LinearRgba::new(0.02, 0.022, 0.028, 1.0))
         };
         self.renderer.set_clear_color(clear);
+        self.sync_window_background_color(self.renderer.clear_color());
         self.gpu.set_surface_transparent(transparent);
         self.gpu_force_full = true;
         self.driver.mark_dirty();
@@ -4225,6 +4381,15 @@ impl<V: View> MorfEditor<V> {
         } else {
             base_damage
         };
+        // Promote an otherwise-empty submission to Full when the current physical dimensions have
+        // not yet been presented (e.g. a static window shrink that exposes no new pixels), while
+        // preserving partial/tiled damage whenever damage is already non-empty.
+        let size_owed = self.presented_phys_size != Some((pw, ph));
+        let damage = if matches!(damage, FrameDamage::None) && size_owed {
+            FrameDamage::Full
+        } else {
+            damage
+        };
         let prepend_clear =
             matches!(damage, FrameDamage::Tiles { .. }).then_some(self.renderer.clear_color());
         if !matches!(damage, FrameDamage::None) {
@@ -4439,6 +4604,18 @@ impl<V: View> MorfEditor<V> {
                 let fx = self.gpu_encoder.effects();
                 self.gpu
                     .set_glyph_curve_generation(self.gpu_encoder.glyph_curves().generation());
+                if self.backdrop == Backdrop::Opaque {
+                    let bg_linear = self
+                        .gpu_encoder
+                        .cover()
+                        .unwrap_or(self.renderer.clear_color());
+                    sync_window_bg_color(
+                        &mut self.window,
+                        &mut self.last_window_bg_rgba,
+                        bg_linear,
+                    );
+                }
+                self.window.prepare_gpu_present(pw, ph);
                 submit(
                     &mut self.gpu,
                     &GpuFrame {
@@ -4481,6 +4658,9 @@ impl<V: View> MorfEditor<V> {
                     self.gpu_reattach_attempts = 0;
                     self.note_gpu_stable_frame();
                     self.gpu.record_submit_success();
+                    if receipt.present_outcome == morf_hal_native::PresentOutcome::Shown {
+                        self.presented_phys_size = Some((pw, ph));
+                    }
                     if !matches!(damage, FrameDamage::None) {
                         self.last_gpu_had_effects = self.encoder_has_effects();
                     }
@@ -9463,5 +9643,360 @@ mod tests {
             assert!(ed.pixmap().data().iter().any(|&b| b != 0));
             ed.close();
         }
+    }
+
+    #[test]
+    fn gpu_static_shrink_promotes_empty_damage_until_shown_and_preserves_partial_tiles() {
+        struct ToggleDotView {
+            bridge: Bridge,
+        }
+        impl View for ToggleDotView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                let fill = if self.bridge.get_param(0) > 0.5 {
+                    Color::from_rgb8(220, 80, 60)
+                } else {
+                    Color::from_rgb8(40, 120, 210)
+                };
+                col([
+                    block(24.0, 24.0).fill(fill),
+                    block(80.0, 40.0).fill(Color::from_rgb8(28, 30, 36)),
+                ])
+            }
+            fn changed(&mut self) -> bool {
+                self.bridge.take_dirty()
+            }
+        }
+
+        let make_receipt = |viewport, outcome| GpuSubmitReceipt {
+            backend: GpuActiveBackend::Vulkan,
+            hardware_dispatched: true,
+            frame_index: 1,
+            primitive_count: 1,
+            style_count: 1,
+            uploaded_bytes: 0,
+            viewport,
+            command_count: 1,
+            draw_calls: 1,
+            atlas_uploads: 0,
+            atlas_bytes: 0,
+            copied_bytes: 0,
+            damage_px: u64::from(viewport[0]) * u64::from(viewport[1]),
+            direct: true,
+            gpu_ns: None,
+            present_outcome: outcome,
+        };
+
+        let bridge = Bridge::new(1, 0);
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            400,
+            300,
+            1.0,
+            "StaticShrink",
+            ToggleDotView {
+                bridge: bridge.clone(),
+            },
+        )
+        .expect("open");
+        ed.allow_cpu_fallback = true;
+        ed.gpu_force_cpu = false;
+        ed.gpu_surface_attached = true;
+        ed.gpu_state = GpuState::Active;
+        ed.set_present_config(Some(PresentConfig::default()));
+
+        // Establish initial rendered scene at 400x300.
+        assert!(ed.tick(1.0 / 60.0).expect("initial tick"));
+        let mut seen = Vec::new();
+        assert!(ed.draw_gpu_frame_with(1.0, |_gpu, frame, _rec, _fx| {
+            seen.push((frame.viewport, frame.damage));
+            Ok(make_receipt(
+                frame.viewport,
+                morf_hal_native::PresentOutcome::Shown,
+            ))
+        }));
+        assert_eq!(ed.presented_phys_size, Some((400, 300)));
+        assert_eq!(ed.window.headless_last_gpu_prepare_size(), Some((400, 300)));
+
+        // Static shrink to 250x180: no pixels changed inside 250x180 (empty damage).
+        ed.resize(250, 180, 1.0);
+        let _ = ed.driver.advance(1.0 / 60.0);
+        ed.renderer
+            .prepare_scaled(ed.driver.ui().scene(), ed.eff_scale, 250, 180);
+        assert!(
+            ed.renderer.last_damage_rects().is_empty(),
+            "static shrink must produce empty damage rects to exercise size-obligation promotion"
+        );
+        ed.gpu_force_full = false;
+        ed.gpu_state = GpuState::Active;
+
+        // First attempt returns Busy -> must submit Full and NOT clear the size obligation.
+        seen.clear();
+        assert!(ed.draw_gpu_frame_with(1.0, |_gpu, frame, _rec, _fx| {
+            seen.push((frame.viewport, frame.damage));
+            Ok(make_receipt(
+                frame.viewport,
+                morf_hal_native::PresentOutcome::Busy,
+            ))
+        }));
+        assert_eq!(
+            seen.len(),
+            1,
+            "static shrink must submit even with empty damage"
+        );
+        assert_eq!(seen[0].0, [250, 180]);
+        assert!(matches!(seen[0].1, FrameDamage::Full));
+        assert_eq!(
+            ed.presented_phys_size,
+            Some((400, 300)),
+            "Busy outcome must NOT mark shrunk size as presented"
+        );
+
+        // Retry with Shown -> promotes empty damage to Full again and satisfies the obligation.
+        seen.clear();
+        assert!(ed.draw_gpu_frame_with(1.0, |_gpu, frame, _rec, _fx| {
+            seen.push((frame.viewport, frame.damage));
+            Ok(make_receipt(
+                frame.viewport,
+                morf_hal_native::PresentOutcome::Shown,
+            ))
+        }));
+        assert_eq!(seen.len(), 1);
+        assert!(matches!(seen[0].1, FrameDamage::Full));
+        assert_eq!(ed.presented_phys_size, Some((250, 180)));
+        assert_eq!(ed.window.headless_last_gpu_prepare_size(), Some((250, 180)));
+
+        // Subsequent shrink WITH partial tile damage must preserve FrameDamage::Tiles when target is kept.
+        if ed.gpu.keeps_target([220, 160]) {
+            ed.resize(220, 160, 1.0);
+            bridge.set_param(0, 1.0);
+            let _ = ed.driver.advance(1.0 / 60.0);
+            ed.renderer
+                .prepare_scaled(ed.driver.ui().scene(), ed.eff_scale, 220, 160);
+            ed.gpu_force_full = false;
+            ed.gpu_state = GpuState::Active;
+            seen.clear();
+            assert!(ed.draw_gpu_frame_with(1.0, |_gpu, frame, _rec, _fx| {
+                seen.push((frame.viewport, frame.damage));
+                Ok(make_receipt(
+                    frame.viewport,
+                    morf_hal_native::PresentOutcome::Shown,
+                ))
+            }));
+            assert_eq!(seen.len(), 1);
+            assert!(
+                matches!(seen[0].1, FrameDamage::Tiles { .. }),
+                "shrink with existing partial damage must preserve tiled optimization, got {:?}",
+                seen[0].1
+            );
+            assert_eq!(ed.presented_phys_size, Some((220, 160)));
+        }
+        ed.close();
+    }
+
+    #[test]
+    fn wait_loop_folds_resize_plus_expose_into_resize_pace() {
+        struct FillView;
+        impl View for FillView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(400.0, 300.0).fill(Color::from_rgb8(44, 52, 68))
+            }
+        }
+        let mut ed = open_ed(400, 300, 1.0, FillView);
+        let interval = ed.refresh_interval();
+        assert_eq!(ed.presented_phys_size, Some((400, 300)));
+
+        // Pump Resize + Expose together in one OS batch.
+        ed.window.push_event(NativeEvent::Resize(260, 180));
+        ed.window.push_event(NativeEvent::Expose);
+        let needs_expose = ed.pump().expect("pump");
+        assert!(needs_expose);
+        assert!(ed.pace.owed);
+
+        // Wait-loop expose handler must fold Expose into ResizePace instead of presenting stale scene.
+        let resize_pending = ed
+            .handle_wait_expose(needs_expose)
+            .expect("handle_wait_expose");
+        assert!(resize_pending);
+        assert!(ed.pace.deferred_expose);
+        assert_eq!(
+            ed.presented_phys_size,
+            Some((400, 300)),
+            "wait loop must not immediately present stale scene at new size before layout"
+        );
+
+        // Next paced tick lays out & presents the new size and clears deferred_expose.
+        assert!(ed.tick(interval).expect("paced resize tick"));
+        assert!(!ed.pace.deferred_expose);
+        assert!(!ed.pace.owed);
+        assert_eq!(ed.presented_phys_size, Some((260, 180)));
+        assert_eq!((ed.pixmap().width(), ed.pixmap().height()), (260, 180));
+        ed.close();
+    }
+
+    #[test]
+    fn run_with_hooks_applies_geometry_before_first_tick() {
+        let seen_sizes = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+        struct SizeSpy {
+            seen: Arc<Mutex<Vec<(u32, u32)>>>,
+        }
+        impl View for SizeSpy {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                let (w, h) = ui.viewport().host_logical;
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((w.round() as u32, h.round() as u32));
+                block(w, h).fill(Color::from_rgb8(24, 28, 34))
+            }
+        }
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            200,
+            1.0,
+            "PreTick",
+            SizeSpy {
+                seen: Arc::clone(&seen_sizes),
+            },
+        )
+        .expect("open");
+        let stop = AtomicBool::new(false);
+        let mut pending = Some((500u32, 340u32));
+        ed.run_with_hooks(
+            &stop,
+            &mut pending,
+            |ed, pending_sz| {
+                if let Some((w, h)) = pending_sz.take() {
+                    ed.resize(w, h, ed.scale());
+                }
+            },
+            |_ed, _ctx, _dt, _fds| {
+                stop.store(true, Ordering::Release);
+                false
+            },
+        )
+        .expect("run_with_hooks");
+        let sizes = seen_sizes.lock().unwrap().clone();
+        assert_eq!(
+            sizes.first().copied(),
+            Some((500, 340)),
+            "first tick inside run_with_hooks must see pre-tick mailbox geometry, not stale initial size: {sizes:?}"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn cpu_present_deferred_keeps_presented_phys_size_pending_until_present_succeeds() {
+        struct StaticBox;
+        impl View for StaticBox {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(80.0, 40.0)
+            }
+        }
+        let mut ed = open_ed(400, 300, 1.0, StaticBox);
+        assert_eq!(ed.presented_phys_size, Some((400, 300)));
+        assert!(!ed.resize_or_size_pending());
+
+        // Simulate Wayland SHM backpressure (all slots busy) during a static shrink.
+        ed.window_mut().set_headless_cpu_present_deferred(true);
+        ed.resize(300, 200, 1.0);
+        assert!(
+            ed.tick(1.0 / 30.0).expect("deferred shrink tick"),
+            "shrink tick executes CPU present path"
+        );
+        assert_eq!(
+            ed.presented_phys_size,
+            Some((400, 300)),
+            "deferred CPU present must NOT record the unpresented shrink dimensions"
+        );
+        assert!(
+            ed.resize_or_size_pending(),
+            "size presentation obligation must remain pending while CPU present was deferred"
+        );
+
+        // Once backpressure clears and an expose arrives, the size obligation completes.
+        ed.window_mut().set_headless_cpu_present_deferred(false);
+        ed.window_mut().push_event(NativeEvent::Expose);
+        assert!(
+            ed.tick(1.0 / 30.0).expect("recovery expose tick"),
+            "expose after backpressure clears must present the pending size"
+        );
+        assert_eq!(ed.presented_phys_size, Some((300, 200)));
+        assert!(!ed.resize_or_size_pending());
+        ed.close();
+    }
+
+    #[test]
+    fn autonomous_wake_delay_uses_unseen_backoff_instead_of_refresh_rate() {
+        struct AnimView;
+        impl View for AnimView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                ui.request_frame();
+                block(80.0, 40.0)
+            }
+        }
+        let refresh = Duration::from_millis(16);
+
+        // 1. Persistently hidden / occluded window with active animation sleeps for the
+        //    remaining 100 ms backoff instead of spinning at 16 ms refresh rate.
+        let mut anim_ed = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            200,
+            1.0,
+            "HiddenBackoff",
+            AnimView,
+        )
+        .expect("open anim");
+        anim_ed.tick(1.0 / 60.0).expect("initial anim tick");
+        let now = Instant::now();
+        anim_ed.unseen_retry = Some(now + UNSEEN_RETRY);
+        anim_ed.busy_retry = false;
+        assert_eq!(
+            anim_ed.autonomous_wake_delay(now, refresh),
+            Some(UNSEEN_RETRY),
+            "hidden/occluded unseen_retry must sleep for full backoff instead of refresh rate"
+        );
+        assert_eq!(
+            anim_ed.autonomous_wake_delay(now + Duration::from_millis(30), refresh),
+            Some(Duration::from_millis(70)),
+            "backoff delay must track remaining time until unseen_retry deadline"
+        );
+        assert_eq!(
+            anim_ed.autonomous_wake_delay(now + UNSEEN_RETRY, refresh),
+            Some(refresh),
+            "once unseen_retry deadline is reached, wake immediately at refresh cadence"
+        );
+        anim_ed.close();
+
+        // 2. Idle static editor returns None (0 Hz sleep), and immediate busy_retry or
+        //    resize_owed returns refresh_delay.
+        struct StaticBox;
+        impl View for StaticBox {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(80.0, 40.0)
+            }
+        }
+        let mut static_ed = open_ed(320, 200, 1.0, StaticBox);
+        let now = Instant::now();
+        assert_eq!(
+            static_ed.autonomous_wake_delay(now, refresh),
+            None,
+            "idle editor must return None for 0 Hz sleep"
+        );
+        static_ed.busy_retry = true;
+        assert_eq!(
+            static_ed.autonomous_wake_delay(now, refresh),
+            Some(refresh),
+            "immediate busy_retry must wake at refresh cadence"
+        );
+        static_ed.busy_retry = false;
+        static_ed.pace.owed = true;
+        assert_eq!(
+            static_ed.autonomous_wake_delay(now, refresh),
+            Some(refresh),
+            "deferred resize_owed must wake at refresh cadence"
+        );
+        static_ed.close();
     }
 }

@@ -1218,13 +1218,24 @@ pub(super) fn surface_scale_plan(
         // Without `wp_viewporter`, Wayland requires `buffer_width % buffer_scale == 0`
         // and `buffer_height % buffer_scale == 0` on `wl_surface.commit`; otherwise the
         // compositor terminates the client with `wl_surface::invalid_size`.
+        // Only exact integer scales (`1.0`, `2.0`, `3.0`, ...) can use `buffer_scale > 1`
+        // reliably; rounding fractional scales (`1.5` -> `2`) would oscillate `buffer_scale`
+        // between `2` and `1` across consecutive even/odd dimensions and double the logical
+        // surface extent during live resize.
         let w = buf_w.max(1);
         let h = buf_h.max(1);
-        let max_bs = s.round().max(1.0) as u32;
-        let bs = (1..=max_bs)
-            .rev()
-            .find(|&f| w.is_multiple_of(f) && h.is_multiple_of(f))
-            .unwrap_or(1) as i32;
+        let rounded = s.round().max(1.0);
+        let is_exact_int = (s - rounded).abs() <= 1e-3;
+        let bs = if is_exact_int {
+            let target = rounded as u32;
+            if w.is_multiple_of(target) && h.is_multiple_of(target) {
+                target as i32
+            } else {
+                1
+            }
+        } else {
+            1
+        };
         ((compositor_ver >= 3).then_some(bs), None)
     }
 }
@@ -1380,9 +1391,11 @@ unsafe extern "C" fn xdg_surface_configure(data: Ptr, xdg_surf: Ptr, serial: u32
     }
     let st = unsafe { &mut *data.cast::<WlXdgState>() };
     st.configured = true;
+    // Acknowledge immediately (xdg-shell allows multiple acks before the next commit) without
+    // issuing a bare `wl_surface.commit()` so the compositor latches the new geometry atomically
+    // with the matching buffer attach + viewport state on the next presentation.
     unsafe {
         (st.marshal_flags)(xdg_surf, 4, null(), 1, 0, serial);
-        (st.marshal_flags)(st.surface, 6, null(), st.compositor_ver, 0);
     }
 }
 unsafe extern "C" fn xdg_toplevel_configure(data: Ptr, _: Ptr, w: i32, h: i32, _: Ptr) {
@@ -2226,6 +2239,7 @@ pub(super) struct WaylandWindow {
     slots: [ShmSlot; MAX_SHM_SLOTS],
     next_slot: usize,
     last_presented_slot: Option<usize>,
+    last_cpu_present_deferred: bool,
     shm_backpressure_waiting: Arc<AtomicBool>,
     shm_redraw_ready: Arc<AtomicBool>,
     layer_surface: Ptr,
@@ -2275,6 +2289,8 @@ pub(super) struct WaylandWindow {
     dock_reserved: bool,
     granted_backdrop: crate::Backdrop,
     backdrop_region: Option<(i32, i32)>,
+    pending_surface_geometry: bool,
+    pending_backdrop: bool,
     buf_w: u32,
     buf_h: u32,
     resizable: bool,
@@ -2436,6 +2452,8 @@ impl WaylandWindow {
             dock_reserved: false,
             granted_backdrop: crate::Backdrop::Opaque,
             backdrop_region: None,
+            pending_surface_geometry: true,
+            pending_backdrop: false,
             clap_embed: null_mut(),
             clap_embedded: null_mut(),
             zxdg_importer: null_mut(),
@@ -2470,6 +2488,7 @@ impl WaylandWindow {
             slots: [ShmSlot::empty(), ShmSlot::empty(), ShmSlot::empty()],
             next_slot: 0,
             last_presented_slot: None,
+            last_cpu_present_deferred: false,
             shm_backpressure_waiting: Arc::new(AtomicBool::new(false)),
             shm_redraw_ready: Arc::new(AtomicBool::new(false)),
             buf_w: w,
@@ -3092,7 +3111,7 @@ impl WaylandWindow {
                 }
                 win.set_scale(s);
             } else {
-                win.sync_surface_scale();
+                win.pending_surface_geometry = true;
             }
         }
         if let Some((cw, ch)) = unsafe { (*win.xdg_state).layer_configured } {
@@ -3106,7 +3125,7 @@ impl WaylandWindow {
                 (f64::from(ch) * s).round().max(1.0) as u32,
             );
             (win.buf_w, win.buf_h) = (w, h);
-            win.sync_surface_scale();
+            win.pending_surface_geometry = true;
             unsafe {
                 (*win.xdg_state).pending_resize = None;
                 if !win.input.is_null() {
@@ -3508,8 +3527,9 @@ impl WaylandWindow {
     }
     pub(super) fn set_backdrop(&mut self, requested: crate::Backdrop) -> crate::Backdrop {
         let g = crate::Backdrop::grant(requested, self.window_caps());
-        self.apply_backdrop(g);
         self.granted_backdrop = g;
+        self.backdrop_region = None;
+        self.pending_backdrop = true;
         g
     }
     fn make_surface_region(&self, lw: i32, lh: i32) -> Ptr {
@@ -3564,7 +3584,7 @@ impl WaylandWindow {
         applied
     }
     fn apply_backdrop(&mut self, backdrop: crate::Backdrop) {
-        if self.fns.region_iface.is_null() {
+        if self.surface.is_null() || self.fns.region_iface.is_null() {
             return;
         }
         unsafe {
@@ -3637,8 +3657,6 @@ impl WaylandWindow {
                 let _ = self.set_backdrop_region(backdrop, lw, lh);
             }
         }
-        unsafe { (self.fns.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0) };
-        self.flush_track();
     }
     fn sync_backdrop_region(&mut self) {
         if self.surface.is_null()
@@ -3928,6 +3946,34 @@ impl WaylandWindow {
             }
         }
     }
+    /// Applies all staged pre-buffer Wayland surface state (`set_buffer_scale`,
+    /// `wp_viewport.set_destination`, and opaque/blur regions) for `(buf_w, buf_h)` WITHOUT
+    /// issuing `wl_surface.commit()` so either CPU SHM attach+commit or Vulkan `vkQueuePresentKHR`
+    /// latches everything atomically with the matching buffer.
+    fn apply_pending_surface_state(&mut self, buf_w: u32, buf_h: u32) {
+        let (w, h) = (buf_w.max(1), buf_h.max(1));
+        if w != self.buf_w || h != self.buf_h {
+            self.buf_w = w;
+            self.buf_h = h;
+            self.pending_surface_geometry = true;
+        }
+        if self.pending_backdrop {
+            self.apply_backdrop(self.granted_backdrop);
+            self.pending_backdrop = false;
+        }
+        if self.pending_surface_geometry {
+            self.sync_surface_scale();
+            self.sync_backdrop_region();
+            self.pending_surface_geometry = false;
+        }
+    }
+    pub(super) fn prepare_gpu_present(&mut self, phys_w: u32, phys_h: u32) {
+        if self.disconnected || self.destroyed || self.surface.is_null() {
+            return;
+        }
+        self.apply_pending_surface_state(phys_w, phys_h);
+        self.flush_track();
+    }
     pub(super) fn set_scale(&mut self, scale: f64) {
         let eff = if !self.input.is_null() {
             let st = unsafe { &mut *self.input };
@@ -3945,9 +3991,7 @@ impl WaylandWindow {
                     (*self.xdg_state).scale = eff;
                 }
             }
-            self.sync_surface_scale();
-            self.sync_backdrop_region();
-            self.flush_track();
+            self.pending_surface_geometry = true;
         }
     }
     pub(super) fn set_host_scale_override(&mut self, scale: Option<f64>) {
@@ -3964,9 +4008,7 @@ impl WaylandWindow {
                 (*self.xdg_state).scale = eff;
             }
         }
-        self.sync_surface_scale();
-        self.sync_backdrop_region();
-        self.flush_track();
+        self.pending_surface_geometry = true;
     }
     pub(super) fn wake_fd(&self) -> Arc<WakeFd> {
         Arc::clone(&self.wake)
@@ -4394,9 +4436,7 @@ impl WaylandWindow {
                     None
                 };
                 emit_preferred_scale_and_layer_resize(out, ev_start, eff, layer_cfg);
-                self.sync_surface_scale();
-                self.sync_backdrop_region();
-                self.flush_track();
+                self.pending_surface_geometry = true;
             }
         }
         if let Some((w, h)) = out[ev_start..].iter().rev().find_map(|e| match *e {
@@ -4418,6 +4458,7 @@ impl WaylandWindow {
             if !self.readiness.can_commit_buffer() {
                 // Initial xdg/layer configure has not arrived yet; avoid committing an
                 // unconfigured buffer (Wayland protocol error) and wake once configure arrives.
+                self.last_cpu_present_deferred = true;
                 self.flush_track();
                 return Ok(());
             }
@@ -4443,6 +4484,7 @@ impl WaylandWindow {
             ShmSlotDecision::SkipBackpressure | ShmSlotDecision::DispatchThenRetry => {
                 // Compositor is holding all 3 slots; arm a redraw on the next `wl_buffer::release`
                 // and skip this frame gracefully instead of tripping fatal CPU present failure.
+                self.last_cpu_present_deferred = true;
                 self.shm_backpressure_waiting.store(true, Ordering::Release);
                 let _ = self.arm_frame_callback();
                 self.flush_track();
@@ -4464,10 +4506,7 @@ impl WaylandWindow {
         let buf = self.slots[idx].buffer;
         let dst = self.slots[idx].ptr.cast::<u8>();
         self.slots[idx].set_busy(true);
-        self.buf_w = w;
-        self.buf_h = h;
-        self.sync_surface_scale();
-        self.sync_backdrop_region();
+        self.apply_pending_surface_state(w, h);
         unsafe {
             std::ptr::copy_nonoverlapping(self.bgra.as_ptr(), dst, self.bgra.len());
             (self.fns.marshal_flags)(
@@ -4496,24 +4535,27 @@ impl WaylandWindow {
         let _ = self.arm_frame_callback();
         unsafe {
             (self.fns.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
-            if (self.fns.flush)(self.dpy) < 0 {
-                self.slots[idx].set_busy(false);
-                return Err(WindowError::PresentFailed);
-            }
         }
+        let flush_rc = self.flush_track();
+        if flush_rc < 0 && !self.wants_write {
+            self.disconnected = true;
+            return Err(WindowError::PresentFailed);
+        }
+        self.last_cpu_present_deferred = false;
         self.last_presented_slot = Some(idx);
         self.next_slot = (idx + 1) % MAX_SHM_SLOTS;
         Ok(())
+    }
+    pub(super) fn cpu_present_deferred(&self) -> bool {
+        self.last_cpu_present_deferred || self.shm_backpressure_waiting.load(Ordering::Acquire)
     }
     pub(super) fn resize(&mut self, w: u32, h: u32) {
         let (w, h) = (w.max(1), h.max(1));
         if w != self.buf_w || h != self.buf_h {
             self.buf_w = w;
             self.buf_h = h;
+            self.pending_surface_geometry = true;
         }
-        self.sync_surface_scale();
-        self.sync_backdrop_region();
-        self.flush_track();
     }
     pub(super) fn is_dock_reserved(&self) -> bool {
         self.dock_reserved
@@ -6294,5 +6336,390 @@ mod tests {
         assert_eq!(evs, vec![NativeEvent::PointerCancel]);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn wayland_xdg_surface_configure_acks_without_bare_commit() {
+        thread_local! {
+            static OPS: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn record_mf(
+            proxy: Ptr,
+            opcode: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            OPS.with(|v| v.borrow_mut().push((proxy as usize, opcode)));
+            null_mut()
+        }
+        OPS.with(|v| v.borrow_mut().clear());
+        let dummy_surf = 0x1000usize as Ptr;
+        let dummy_xdg = 0x2000usize as Ptr;
+        let mut st = WlXdgState {
+            marshal_flags: record_mf,
+            surface: dummy_surf,
+            compositor_ver: 4,
+            input: null_mut(),
+            configured: false,
+            close_pending: false,
+            pending_resize: None,
+            scale: 1.0,
+            bounds_logical: None,
+            output_phys: None,
+            output_scale: 1,
+            output_refresh_hz: 60.0,
+            ext_bg_caps: 0,
+            layer_configured: None,
+        };
+        unsafe {
+            xdg_surface_configure((&raw mut st).cast(), dummy_xdg, 42);
+        }
+        assert!(st.configured);
+        let ops = OPS.with(|v| v.borrow().clone());
+        assert_eq!(
+            ops,
+            vec![(dummy_xdg as usize, 4)],
+            "xdg_surface_configure must ack_configure(serial) without a premature bare wl_surface.commit()"
+        );
+    }
+
+    #[test]
+    fn wayland_surface_scale_plan_fractional_odd_even_does_not_oscillate() {
+        for scale in [1.25, 1.5, 1.75, 2.5] {
+            for w in 900..=908u32 {
+                assert_eq!(
+                    surface_scale_plan(w, 600, scale, false, 4),
+                    (Some(1), None),
+                    "fractional scale {scale} without wp_viewporter must not oscillate across odd/even width {w}"
+                );
+            }
+        }
+        for lw in 400..=406u32 {
+            assert_eq!(
+                surface_scale_plan(lw * 2, 600, 2.0, false, 4),
+                (Some(2), None),
+                "exact integer 2.0 scale must stay stably at buffer_scale=2"
+            );
+        }
+    }
+
+    #[test]
+    fn wayland_staged_state_applies_atomically_for_gpu_and_shm_and_eagain_keeps_slot_busy() {
+        thread_local! {
+            static CALLS: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static FLUSH_MODE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+            static FLUSH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        unsafe extern "C" fn stub_connect(_: *const c_char) -> Ptr {
+            null_mut()
+        }
+        unsafe extern "C" fn stub_disconnect(_: Ptr) {}
+        unsafe extern "C" fn stub_disp(_: Ptr) -> c_int {
+            0
+        }
+        unsafe extern "C" fn stub_cancel(_: Ptr) {}
+        unsafe extern "C" fn stub_get_fd(_: Ptr) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn stub_destroy(_: Ptr) {}
+        unsafe extern "C" fn stub_add(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+        unsafe extern "C" fn stub_flush(_: Ptr) -> c_int {
+            FLUSH_COUNT.with(|c| c.set(c.get() + 1));
+            match FLUSH_MODE.with(std::cell::Cell::get) {
+                0 => 0,
+                1 => {
+                    // Simulate EAGAIN (WouldBlock) on wl_display_flush.
+                    unsafe extern "C" {
+                        fn __errno_location() -> *mut c_int;
+                    }
+                    unsafe {
+                        *__errno_location() = 11; // EAGAIN on Linux
+                    }
+                    -1
+                }
+                _ => {
+                    unsafe extern "C" {
+                        fn __errno_location() -> *mut c_int;
+                    }
+                    unsafe {
+                        *__errno_location() = 32; // EPIPE on Linux
+                    }
+                    -1
+                }
+            }
+        }
+        unsafe extern "C" fn record_mf(
+            proxy: Ptr,
+            opcode: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            CALLS.with(|v| v.borrow_mut().push((proxy as usize, opcode)));
+            0x9999usize as Ptr
+        }
+
+        let dummy_surf = 0x1111usize as Ptr;
+        let dummy_vp = 0x2222usize as Ptr;
+        let dummy_comp = 0x3333usize as Ptr;
+        let dummy_dpy = 0x4444usize as Ptr;
+        let dummy_buf = 0x5555usize as Ptr;
+        let dummy_region_iface = 0x6666usize as *const c_void;
+
+        let fns = WaylandFns {
+            connect: stub_connect,
+            connect_fd: None,
+            disconnect: stub_disconnect,
+            dispatch_pending: stub_disp,
+            prepare_read: stub_disp,
+            read_events: stub_disp,
+            cancel_read: stub_cancel,
+            flush: stub_flush,
+            get_fd: stub_get_fd,
+            marshal_flags: record_mf,
+            proxy_destroy: stub_destroy,
+            proxy_add_listener: stub_add,
+            create_queue: None,
+            queue_destroy: None,
+            proxy_set_queue: None,
+            proxy_create_wrapper: None,
+            proxy_wrapper_destroy: None,
+            dispatch_queue_pending: None,
+            prepare_read_queue: None,
+            registry_iface: null(),
+            compositor_iface: null(),
+            shm_iface: null(),
+            shm_pool_iface: null(),
+            buffer_iface: null(),
+            callback_iface: null(),
+            surface_iface: null(),
+            subcompositor_iface: null(),
+            subsurface_iface: null(),
+            seat_iface: null(),
+            pointer_iface: null(),
+            keyboard_iface: null(),
+            touch_iface: null(),
+            output_iface: null(),
+            region_iface: dummy_region_iface,
+        };
+
+        let mut win = WaylandWindow {
+            slots: std::array::from_fn(|_| ShmSlot::empty()),
+            next_slot: 0,
+            last_presented_slot: None,
+            last_cpu_present_deferred: false,
+            shm_backpressure_waiting: Arc::new(AtomicBool::new(false)),
+            shm_redraw_ready: Arc::new(AtomicBool::new(false)),
+            layer_surface: null_mut(),
+            xdg_toplevel: null_mut(),
+            xdg_surface: null_mut(),
+            clap_embedded: null_mut(),
+            zxdg_imported: null_mut(),
+            ext_bg_surf: null_mut(),
+            kde_blur: null_mut(),
+            viewport: dummy_vp,
+            frac_scale: null_mut(),
+            subsurface: null_mut(),
+            surface: dummy_surf,
+            frame_cb: null_mut(),
+            xdg_state: null_mut(),
+            input: null_mut(),
+            reg_state: null_mut(),
+            fallback_epoll: None,
+            text_input_mgr: null_mut(),
+            cursor_manager: null_mut(),
+            data_manager: null_mut(),
+            seat: null_mut(),
+            outputs: Vec::new(),
+            xdg_output_mgr: null_mut(),
+            layer_shell: null_mut(),
+            layer_shell_ver: 0,
+            xdg_wm_base: null_mut(),
+            clap_embed: null_mut(),
+            zxdg_importer: null_mut(),
+            xdg_activation: null_mut(),
+            ext_bg_mgr: null_mut(),
+            kde_blur_mgr: null_mut(),
+            viewporter: null_mut(),
+            frac_mgr: null_mut(),
+            subcompositor: null_mut(),
+            shm: null_mut(),
+            compositor: dummy_comp,
+            compositor_ver: 4,
+            registry: null_mut(),
+            queue: null_mut(),
+            dpy: dummy_dpy,
+            lib: null_mut(),
+            owns_display: false,
+            is_nested: false,
+            readiness: WaylandSurfaceReadiness::Ready,
+            dock_options: None,
+            dock_reserved: false,
+            granted_backdrop: crate::Backdrop::Opaque,
+            backdrop_region: None,
+            pending_surface_geometry: false,
+            pending_backdrop: false,
+            buf_w: 400,
+            buf_h: 300,
+            resizable: true,
+            scale: 1.0,
+            wake: Arc::new(WakeFd::new()),
+            bgra: Vec::new(),
+            last_transient: None,
+            last_activation_token: None,
+            disconnected: false,
+            close_pending: false,
+            wants_write: false,
+            destroyed: false,
+            fns,
+        };
+
+        CALLS.with(|v| v.borrow_mut().clear());
+        FLUSH_MODE.with(|m| m.set(0));
+        FLUSH_COUNT.with(|c| c.set(0));
+
+        // 1. Staging resize + scale + backdrop must NOT eagerly marshal viewport/scale/commit.
+        win.resize(900, 600);
+        win.set_scale(1.5);
+        let _ = win.set_backdrop(crate::Backdrop::Opaque);
+        assert!(
+            CALLS.with(|v| v.borrow().is_empty()),
+            "resize/set_scale/set_backdrop must stage state without eager protocol calls"
+        );
+        assert_eq!(FLUSH_COUNT.with(std::cell::Cell::get), 0);
+
+        // 2. prepare_gpu_present flushes staged state WITHOUT wl_surface.commit (opcode 6).
+        win.prepare_gpu_present(900, 600);
+        let gpu_calls = CALLS.with(|v| v.borrow().clone());
+        assert!(
+            gpu_calls.contains(&(dummy_surf as usize, 8)),
+            "prepare_gpu_present must set_buffer_scale"
+        );
+        assert!(
+            gpu_calls.contains(&(dummy_vp as usize, 2)),
+            "prepare_gpu_present must marshal wp_viewport.set_destination"
+        );
+        assert!(
+            !gpu_calls.contains(&(dummy_surf as usize, 6)),
+            "prepare_gpu_present must NOT call wl_surface.commit (Vulkan commits atomically)"
+        );
+        assert_eq!(FLUSH_COUNT.with(std::cell::Cell::get), 1);
+
+        // 3. SHM present_rgba8 with EAGAIN flush keeps slot busy and marks wants_write=true.
+        let mut backing = vec![0u8; 4 * 4 * 4];
+        let rel = Box::into_raw(Box::new(ShmSlotRelease {
+            busy: AtomicBool::new(false),
+            backpressure_waiting: Arc::clone(&win.shm_backpressure_waiting),
+            redraw_ready: Arc::clone(&win.shm_redraw_ready),
+            wake: Arc::clone(&win.wake),
+        }));
+        win.slots[0] = ShmSlot {
+            pool: null_mut(),
+            buffer: dummy_buf,
+            fd: -1,
+            ptr: backing.as_mut_ptr().cast(),
+            size: backing.len(),
+            w: 4,
+            h: 4,
+            release: rel,
+        };
+        CALLS.with(|v| v.borrow_mut().clear());
+        FLUSH_MODE.with(|m| m.set(1)); // EAGAIN
+        let rgba = vec![255u8; 4 * 4 * 4];
+        assert!(
+            win.present_rgba8(4, 4, &rgba).is_ok(),
+            "EAGAIN flush must not falsely fail SHM presentation"
+        );
+        assert!(win.wants_write, "EAGAIN must set wants_write for EPOLLOUT");
+        assert!(!win.disconnected);
+        assert!(
+            win.slots[0].is_busy(),
+            "EAGAIN must keep committed SHM slot busy while compositor still owns it"
+        );
+        assert!(
+            !win.cpu_present_deferred(),
+            "committed SHM frame must not be marked cpu_present_deferred"
+        );
+        let shm_calls = CALLS.with(|v| v.borrow().clone());
+        let vp_pos = shm_calls
+            .iter()
+            .position(|&c| c == (dummy_vp as usize, 2))
+            .expect("wp_viewport.set_destination");
+        let attach_pos = shm_calls
+            .iter()
+            .position(|&c| c == (dummy_surf as usize, 1))
+            .expect("wl_surface.attach");
+        let commit_pos = shm_calls
+            .iter()
+            .position(|&c| c == (dummy_surf as usize, 6))
+            .expect("wl_surface.commit");
+        assert!(
+            vp_pos < attach_pos && attach_pos < commit_pos,
+            "staged surface state must precede attach and commit: {shm_calls:?}"
+        );
+
+        // 3b. When all 3 SHM slots are busy (backpressure), present_rgba8 returns Ok(())
+        // without committing and marks cpu_present_deferred() == true.
+        let mut extra_bufs = [[0u8; 4 * 4 * 4]; 2];
+        let extra_rels = [
+            Box::into_raw(Box::new(ShmSlotRelease {
+                busy: AtomicBool::new(true),
+                backpressure_waiting: Arc::clone(&win.shm_backpressure_waiting),
+                redraw_ready: Arc::clone(&win.shm_redraw_ready),
+                wake: Arc::clone(&win.wake),
+            })),
+            Box::into_raw(Box::new(ShmSlotRelease {
+                busy: AtomicBool::new(true),
+                backpressure_waiting: Arc::clone(&win.shm_backpressure_waiting),
+                redraw_ready: Arc::clone(&win.shm_redraw_ready),
+                wake: Arc::clone(&win.wake),
+            })),
+        ];
+        for (slot_idx, (buf, &extra_rel)) in
+            extra_bufs.iter_mut().zip(extra_rels.iter()).enumerate()
+        {
+            win.slots[slot_idx + 1] = ShmSlot {
+                fd: -1,
+                ptr: buf.as_mut_ptr().cast(),
+                size: buf.len(),
+                pool: null_mut(),
+                buffer: (0x5200 + slot_idx * 0x100) as Ptr,
+                w: 4,
+                h: 4,
+                release: extra_rel,
+            };
+        }
+        FLUSH_MODE.with(|m| m.set(0));
+        assert!(
+            win.present_rgba8(4, 4, &rgba).is_ok(),
+            "SHM backpressure skip must return Ok(())"
+        );
+        assert!(
+            win.cpu_present_deferred(),
+            "SHM backpressure skip must report cpu_present_deferred() == true"
+        );
+
+        // 4. Fatal non-EAGAIN flush error (EPIPE) marks disconnected and returns PresentFailed.
+        win.slots[0].set_busy(false);
+        FLUSH_MODE.with(|m| m.set(2)); // EPIPE
+        assert_eq!(
+            win.present_rgba8(4, 4, &rgba),
+            Err(WindowError::PresentFailed)
+        );
+        assert!(win.disconnected);
+
+        // Clean up test fixtures without running real libwayland destroy calls.
+        win.destroyed = true;
+        unsafe {
+            drop(Box::from_raw(rel));
+            for extra_rel in extra_rels {
+                drop(Box::from_raw(extra_rel));
+            }
+        }
     }
 }
