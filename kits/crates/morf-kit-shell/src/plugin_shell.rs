@@ -315,11 +315,14 @@ impl<'a> ShellBar<'a> {
         }
         if self.settings {
             let part = id.join("settings");
-            let (el, hit) = mark_button(ui, t, part, Symbol::Sliders, "Settings", true);
-            if hit {
+            let settings_btn = button(ui, t, part, "Settings")
+                .variant(Variant::Soft)
+                .tone(Tone::Ink)
+                .picture(t.size.control, |t, ink| symbol(t, Symbol::Sliders, ink));
+            if settings_btn.clicked() {
                 action = Some(ShellAction::Settings);
             }
-            end.push(el);
+            end.push(settings_btn.el().tip("Settings"));
         }
         if action.is_some() {
             // The app answers after this bar was built, so it shows its answer on the next frame.

@@ -483,3 +483,23 @@ fn shell_bar_settles_in_one_frame_across_preset_changes_and_resizes() {
         }
     }
 }
+
+#[test]
+fn help_and_settings_buttons_share_control_height() {
+    let t = Tokens::studio();
+    let h = Host::sized((520.0, 200.0), &mut |ui| {
+        let out = shell_bar("s", "Demo").help().settings().show(ui, &t);
+        plugin_shell("s", El::empty()).top(out.el).el(ui, &t)
+    });
+    let help_r = h.bench.rect("s::help");
+    let settings_r = h.bench.rect("s::settings");
+    assert!(
+        (help_r.h - t.size.control).abs() < 0.5 && (settings_r.h - t.size.control).abs() < 0.5,
+        "help and settings buttons must match t.size.control ({}): help={help_r:?} settings={settings_r:?}",
+        t.size.control
+    );
+    assert!(
+        (help_r.h - settings_r.h).abs() < 0.5,
+        "help and settings button heights must match: help={help_r:?} settings={settings_r:?}"
+    );
+}

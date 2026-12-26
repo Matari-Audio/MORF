@@ -284,3 +284,42 @@ fn meter_box_visual_only_isolates_clip_clear_and_supports_keyboard_activation() 
         "each named clipped visual-only meter clears independently via pointer or keyboard"
     );
 }
+
+#[test]
+fn default_width_fits_two_dock_buttons_without_squeezing() {
+    let mut compact = Tokens::studio();
+    compact.size.control = 20.0;
+    for t in [Tokens::studio(), compact] {
+        let lr = [Ballistics::new(-60.0); 2];
+        let mut pol = Recorder::new("pol", 0.0);
+        let mut mono = Recorder::new("mono", 0.0);
+
+        let mut build = |ui: &mut morf::Ui| {
+            meter_box(MeterChannels::Stereo(lr))
+                .id("rail")
+                .polarity(&mut pol)
+                .mono(&mut mono)
+                .show(ui, &t)
+                .el
+                .id("box")
+        };
+        let h = Host::sized((120.0, 200.0), &mut build);
+        let box_r = h.bench.rect("box");
+        let pol_r = h.bench.rect("pol");
+        let mono_r = h.bench.rect("mono");
+        let expected_btn_w = t
+            .size
+            .control
+            .max(t.in_box(t.size.control).size.icon + 2.0 * t.space.xs);
+        assert!(
+            pol_r.w >= expected_btn_w - 0.5 && mono_r.w >= expected_btn_w - 0.5,
+            "dock buttons must not be squeezed below {expected_btn_w}px (control={}): pol={pol_r:?} mono={mono_r:?}",
+            t.size.control
+        );
+        assert!(
+            pol_r.x + pol_r.w <= mono_r.x + 0.5 && mono_r.x + mono_r.w <= box_r.x + box_r.w + 0.5,
+            "dock buttons must sit cleanly inside default MeterBox width (control={}): box={box_r:?} pol={pol_r:?} mono={mono_r:?}",
+            t.size.control
+        );
+    }
+}
