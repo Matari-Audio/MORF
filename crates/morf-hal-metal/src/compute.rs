@@ -13,10 +13,10 @@ use std::collections::BTreeMap;
 
 use morf_hal_core::atlas::AtlasTextureDesc;
 use morf_hal_core::compute::{
-    COMPUTE_SSBO_OFFSET_ALIGN, ComputeBinding, ComputeBindingDesc, ComputeBindingKind,
-    ComputeBufferDesc, ComputeBufferId, ComputeCapability, ComputeDispatch, ComputeOp,
-    ComputePipelineDesc, ComputePipelineId, MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS,
-    MAX_COMPUTE_PUSH_BYTES, checked_binding_range, checked_upload_range, validate_declared_binding,
+    ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc, ComputeBufferId,
+    ComputeCapability, ComputeDispatch, ComputeOp, ComputePipelineDesc, ComputePipelineId,
+    MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES,
+    checked_binding_range, checked_upload_range, validate_declared_binding,
     validate_dispatch_shape,
 };
 use morf_hal_core::ffi::FfiError;
@@ -498,7 +498,7 @@ impl MetalComputeState {
                         .buffers
                         .get(&buffer)
                         .ok_or(FfiError::Backend("unknown compute buffer"))?;
-                    checked_binding_range(offset, size, mb.capacity, COMPUTE_SSBO_OFFSET_ALIGN)?;
+                    checked_binding_range(offset, size, mb.capacity)?;
                 }
                 ComputeBinding::StorageImage { binding, atlas } => {
                     validate_declared_binding(

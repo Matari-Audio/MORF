@@ -11,10 +11,10 @@ use std::collections::BTreeMap;
 
 use morf_hal_core::atlas::{AtlasTextureDesc, AtlasTextureId};
 use morf_hal_core::compute::{
-    COMPUTE_SSBO_OFFSET_ALIGN, ComputeBinding, ComputeBindingDesc, ComputeBindingKind,
-    ComputeBufferDesc, ComputeBufferId, ComputeCapability, ComputeDispatch, ComputeOp,
-    ComputePipelineDesc, ComputePipelineId, MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS,
-    MAX_COMPUTE_PUSH_BYTES, checked_binding_range, checked_upload_range, validate_declared_binding,
+    ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc, ComputeBufferId,
+    ComputeCapability, ComputeDispatch, ComputeOp, ComputePipelineDesc, ComputePipelineId,
+    MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES,
+    checked_binding_range, checked_upload_range, validate_declared_binding,
     validate_dispatch_shape,
 };
 use morf_hal_core::ffi::FfiError;
@@ -465,12 +465,7 @@ impl D3d11ComputeState {
                         .buffers
                         .get(&buffer)
                         .ok_or(FfiError::Backend("unknown compute buffer"))?;
-                    let range = checked_binding_range(
-                        offset,
-                        size,
-                        cb.capacity,
-                        COMPUTE_SSBO_OFFSET_ALIGN,
-                    )?;
+                    let range = checked_binding_range(offset, size, cb.capacity)?;
                     // D3D11 raw `ByteAddressBuffer` / `RWByteAddressBuffer` views require 4-byte length alignment.
                     if !range.len().is_multiple_of(4) {
                         return Err(FfiError::UploadOutOfBounds {

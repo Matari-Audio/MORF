@@ -68,7 +68,7 @@ fn sentinel_probe_promotion_driver_update_and_file_store() {
 }
 
 #[test]
-fn presentation_policy_and_image_pin_port() {
+fn presentation_policy_selection_paths() {
     use PresentationFallbackReason::*;
     assert_eq!(
         PresentationPolicy::select(true, true, true, "vulkan"),

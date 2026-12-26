@@ -1614,7 +1614,6 @@ pub(crate) mod device {
     type MtlSampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
     type MtlArchive = Retained<ProtocolObject<dyn MTLBinaryArchive>>;
     type MtlCmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
-    type BlendPipeEntry = (Option<u32>, BlendMode, MtlPso, Option<MtlPso>);
     type BlendedPipeKey = (u64, MTLPixelFormat, BlendMode, bool, bool, MtlPso);
     type GlyphBakeArgs<'a> = (
         &'a ProtocolObject<dyn MTLTexture>,
@@ -2151,7 +2150,7 @@ pub(crate) mod device {
         enc_cache: MetalEncoderCache,
         command_buffer: &'a ProtocolObject<dyn MTLCommandBuffer>,
         pipelines: &'a [MtlPso],
-        blend_pipes: &'a [BlendPipeEntry],
+        blend_pipes: &'a [morf_hal_core::BlendEntry<MtlPso>],
         atlases: &'a [(MtlTex, AtlasTextureDesc)],
         ctx: MetalTypedContext<'a>,
         glyph_bake: Option<GlyphBakeArgs<'a>>,
@@ -2170,7 +2169,7 @@ pub(crate) mod device {
         fn new(
             command_buffer: &'a ProtocolObject<dyn MTLCommandBuffer>,
             pipelines: &'a [MtlPso],
-            blend_pipes: &'a [BlendPipeEntry],
+            blend_pipes: &'a [morf_hal_core::BlendEntry<MtlPso>],
             staging_ptr: *mut u8,
             staging_capacity: usize,
             atlases: &'a [(MtlTex, AtlasTextureDesc)],
@@ -3167,7 +3166,7 @@ pub(crate) mod device {
         effect_shaders: Vec<(u64, MtlLib, MtlPso)>,
         blended_pipes: Vec<BlendedPipeKey>,
         frame_pipes: Vec<MtlPso>,
-        frame_blend_pipes: Vec<BlendPipeEntry>,
+        frame_blend_pipes: Vec<morf_hal_core::BlendEntry<MtlPso>>,
         frame_effect_pipes: Vec<MtlPso>,
         slots: [MetalSlot; FRAMES_IN_FLIGHT],
         fx_pools: [effects::MetalFxPool; FRAMES_IN_FLIGHT],
@@ -4415,7 +4414,7 @@ pub(crate) mod device {
             stream: &CommandStream<'_>,
             shaders: &[GpuShader<'_>],
             out: &mut Vec<MtlPso>,
-            out_blends: &mut Vec<BlendPipeEntry>,
+            out_blends: &mut Vec<morf_hal_core::BlendEntry<MtlPso>>,
         ) -> Result<(), FfiError> {
             out.clear();
             out.push(first);
@@ -5494,10 +5493,6 @@ pub(crate) mod device {
                 .map(|s| (s.id, s.msl))
                 .collect();
             Self::warm_shaders(self, &pairs)
-        }
-
-        fn has_pending_compute(&self) -> bool {
-            Self::has_pending_compute(self)
         }
 
         fn ring_slot_mut(

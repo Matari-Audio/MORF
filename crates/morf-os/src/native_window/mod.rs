@@ -20,6 +20,161 @@ mod macos_access;
 pub(crate) use macos::{
     high_contrast as macos_high_contrast, reduced_motion as macos_reduced_motion,
 };
+/// Declares a Linux `dlsym`-resolved symbol table struct and its `unsafe fn load(lib)` loader
+/// from one definition, without closing `lib` on error.
+#[cfg(target_os = "linux")]
+macro_rules! linux_symbols {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $($entries:tt)*
+        }
+    ) => {
+        linux_symbols!(@parse lib [$(#[$meta])*] $vis $name [] [] $($entries)*);
+    };
+
+    (
+        @parse $lib:ident [$(#[$meta:meta])*] $vis:vis $name:ident
+        [$($fields:tt)*]
+        [$($inits:tt)*]
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $($fields)*
+        }
+
+        impl $name {
+            /// Resolves every declared symbol from `lib` without calling `dlclose` on error.
+            ///
+            /// # Safety
+            /// `lib` must be a valid non-null handle returned by `dlopen`, and each declared
+            /// signature must match the exported ABI of its symbol.
+            #[allow(dead_code)]
+            unsafe fn load(
+                $lib: $crate::native_window::linux_sys::Ptr,
+            ) -> Result<Self, $crate::native_window::WindowError> {
+                Ok(Self {
+                    $($inits)*
+                })
+            }
+        }
+    };
+
+    (
+        @parse $lib:ident $meta:tt $vis:vis $name:ident
+        [$($fields:tt)*]
+        [$($inits:tt)*]
+        required data $fvis:vis $field:ident = $sym:literal;
+        $($rest:tt)*
+    ) => {
+        linux_symbols!(
+            @parse $lib $meta $vis $name
+            [$($fields)* $fvis $field: *const std::ffi::c_void,]
+            [$($inits)* $field: {
+                let p = unsafe {
+                    $crate::native_window::linux_sys::dlsym(
+                        $lib,
+                        concat!($sym, "\0").as_ptr().cast(),
+                    )
+                };
+                if p.is_null() {
+                    return Err($crate::native_window::WindowError::LibraryUnavailable($sym));
+                }
+                p.cast_const()
+            },]
+            $($rest)*
+        );
+    };
+
+    (
+        @parse $lib:ident $meta:tt $vis:vis $name:ident
+        [$($fields:tt)*]
+        [$($inits:tt)*]
+        optional data $fvis:vis $field:ident = $sym:literal;
+        $($rest:tt)*
+    ) => {
+        linux_symbols!(
+            @parse $lib $meta $vis $name
+            [$($fields)* $fvis $field: *const std::ffi::c_void,]
+            [$($inits)* $field: unsafe {
+                $crate::native_window::linux_sys::dlsym(
+                    $lib,
+                    concat!($sym, "\0").as_ptr().cast(),
+                )
+            }
+            .cast_const(),]
+            $($rest)*
+        );
+    };
+
+    (
+        @parse $lib:ident $meta:tt $vis:vis $name:ident
+        [$($fields:tt)*]
+        [$($inits:tt)*]
+        required $fvis:vis $field:ident : $ty:ty = $sym:literal;
+        $($rest:tt)*
+    ) => {
+        linux_symbols!(
+            @parse $lib $meta $vis $name
+            [$($fields)* $fvis $field: $ty,]
+            [$($inits)* $field: {
+                let p = unsafe {
+                    $crate::native_window::linux_sys::dlsym(
+                        $lib,
+                        concat!($sym, "\0").as_ptr().cast(),
+                    )
+                };
+                if p.is_null() {
+                    return Err($crate::native_window::WindowError::LibraryUnavailable($sym));
+                }
+                unsafe { std::mem::transmute::<$crate::native_window::linux_sys::Ptr, $ty>(p) }
+            },]
+            $($rest)*
+        );
+    };
+
+    (
+        @parse $lib:ident $meta:tt $vis:vis $name:ident
+        [$($fields:tt)*]
+        [$($inits:tt)*]
+        optional $fvis:vis $field:ident : $ty:ty = $sym:literal $(| $fallback:literal)?;
+        $($rest:tt)*
+    ) => {
+        linux_symbols!(
+            @parse $lib $meta $vis $name
+            [$($fields)* $fvis $field: Option<$ty>,]
+            [$($inits)* $field: {
+                let p = unsafe {
+                    $crate::native_window::linux_sys::dlsym(
+                        $lib,
+                        concat!($sym, "\0").as_ptr().cast(),
+                    )
+                };
+                $(
+                    let p = if p.is_null() {
+                        unsafe {
+                            $crate::native_window::linux_sys::dlsym(
+                                $lib,
+                                concat!($fallback, "\0").as_ptr().cast(),
+                            )
+                        }
+                    } else {
+                        p
+                    };
+                )?
+                if p.is_null() {
+                    None
+                } else {
+                    Some(unsafe {
+                        std::mem::transmute::<$crate::native_window::linux_sys::Ptr, $ty>(p)
+                    })
+                }
+            },]
+            $($rest)*
+        );
+    };
+}
+
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
@@ -2145,6 +2300,16 @@ impl NativeWindow {
         title: &str,
         options: WindowOpenOptions,
     ) -> Result<Self, WindowError> {
+        #[cfg(target_os = "linux")]
+        if let ParentWindow::WaylandNested { socket, token } = parent {
+            return Self::open_nested_token(
+                Self::adopt_nested_fd(socket),
+                token,
+                width,
+                height,
+                title,
+            );
+        }
         if width == 0 || height == 0 {
             return Err(WindowError::InvalidDimensions);
         }
@@ -2227,10 +2392,6 @@ impl NativeWindow {
                 let (iw, ih) = win.initial_size();
                 (iw, ih, Backend::Wayland(win))
             }
-            #[cfg(target_os = "linux")]
-            ParentWindow::WaylandNested { socket, token } => {
-                return Self::open_nested_token(socket, token, width, height, title);
-            }
             #[cfg(target_os = "windows")]
             ParentWindow::Win32(hwnd) => {
                 let win =
@@ -2259,41 +2420,62 @@ impl NativeWindow {
         height: u32,
         title: &str,
     ) -> Result<Self, WindowError> {
-        if width == 0 || height == 0 {
-            return Err(WindowError::InvalidDimensions);
-        }
         #[cfg(target_os = "linux")]
         {
-            Ok(Self::wrap(
-                width,
-                height,
-                Backend::Wayland(wayland::WaylandWindow::open_nested(
-                    socket, token, width, height, title,
-                )?),
-            ))
+            Self::open_wayland_nested_fd(Self::adopt_nested_fd(socket), token, width, height, title)
         }
         #[cfg(not(target_os = "linux"))]
         {
+            if width == 0 || height == 0 {
+                return Err(WindowError::InvalidDimensions);
+            }
             Err(WindowError::LibraryUnavailable("wayland_nested"))
         }
     }
 
     #[cfg(target_os = "linux")]
+    fn adopt_nested_fd(socket: i32) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: caller transferred ownership of a valid open fd (negative means invalid).
+        (socket >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(socket) })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_wayland_nested_fd(
+        socket: Option<std::os::fd::OwnedFd>,
+        token: &str,
+        width: u32,
+        height: u32,
+        title: &str,
+    ) -> Result<Self, WindowError> {
+        if width == 0 || height == 0 {
+            return Err(WindowError::InvalidDimensions);
+        }
+        Ok(Self::wrap(
+            width,
+            height,
+            Backend::Wayland(wayland::WaylandWindow::open_nested(
+                socket, token, width, height, title,
+            )?),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
     fn open_nested_token(
-        socket: i32,
+        socket: Option<std::os::fd::OwnedFd>,
         token: usize,
         width: u32,
         height: u32,
         title: &str,
     ) -> Result<Self, WindowError> {
+        if width == 0 || height == 0 {
+            return Err(WindowError::InvalidDimensions);
+        }
         let tok = (token != 0)
             .then(|| unsafe { std::ffi::CStr::from_ptr(token as *const std::ffi::c_char) })
             .and_then(|c| c.to_str().ok());
         if let Some(tok) = tok {
-            return Self::open_wayland_nested(socket, tok, width, height, title);
-        }
-        if socket >= 0 {
-            unsafe { linux_sys::close(socket) };
+            return Self::open_wayland_nested_fd(socket, tok, width, height, title);
         }
         Err(WindowError::WindowCreateFailed)
     }
@@ -4685,5 +4867,105 @@ mod tests {
         drop(guard);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_symbols_resolves_required_optional_and_reports_missing() {
+        linux_symbols! {
+            struct SelfProcOk {
+                required getpid: unsafe extern "C" fn() -> std::ffi::c_int = "getpid";
+                optional missing_fn: unsafe extern "C" fn() = "morf_nonexistent_sym_xyz";
+                optional fallback_pid: unsafe extern "C" fn() -> std::ffi::c_int =
+                    "morf_nonexistent_sym_xyz" | "getpid";
+            }
+        }
+        linux_symbols! {
+            struct SelfProcMissing {
+                required _nope: unsafe extern "C" fn() = "morf_nonexistent_required_xyz";
+            }
+        }
+        // SAFETY: `dlopen(NULL, RTLD_LAZY)` opens the main program handle without loading a new DSO.
+        let lib = unsafe { linux_sys::dlopen(std::ptr::null(), 1) };
+        assert!(!lib.is_null(), "dlopen(NULL) must succeed on Linux");
+        let ok = unsafe { SelfProcOk::load(lib) }.expect("getpid must resolve in process");
+        assert_eq!(unsafe { (ok.getpid)() }, std::process::id() as i32);
+        assert!(ok.missing_fn.is_none());
+        let fb = ok.fallback_pid.expect("fallback symbol must resolve");
+        assert_eq!(unsafe { fb() }, std::process::id() as i32);
+
+        let err = unsafe { SelfProcMissing::load(lib) }
+            .err()
+            .expect("missing required symbol must error");
+        assert_eq!(
+            err,
+            WindowError::LibraryUnavailable("morf_nonexistent_required_xyz")
+        );
+        // Verify `load` did not close `lib` on error: a subsequent lookup still succeeds.
+        assert!(unsafe { SelfProcOk::load(lib) }.is_ok());
+        unsafe { linux_sys::dlclose(lib) };
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_nested_closes_socket_fd_on_early_errors() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let assert_peer_eof = |mut peer: UnixStream, label: &str| {
+            peer.set_read_timeout(Some(std::time::Duration::from_millis(200)))
+                .expect("set_read_timeout");
+            let mut buf = [0u8; 1];
+            assert_eq!(
+                peer.read(&mut buf).expect("peer read"),
+                0,
+                "{label}: nested socket fd leaked instead of closing"
+            );
+        };
+
+        // 1. `open_wayland_nested` with invalid dimensions closes the transferred fd.
+        let (sock, peer) = UnixStream::pair().expect("UnixStream::pair");
+        assert_eq!(
+            NativeWindow::open_wayland_nested(sock.into_raw_fd(), "tok", 0, 100, "t").unwrap_err(),
+            WindowError::InvalidDimensions
+        );
+        assert_peer_eof(peer, "open_wayland_nested invalid dimensions");
+
+        // 2. `open_with_options(ParentWindow::WaylandNested)` with invalid dimensions closes fd.
+        let (sock, peer) = UnixStream::pair().expect("UnixStream::pair");
+        assert_eq!(
+            NativeWindow::open_with_options(
+                ParentWindow::WaylandNested {
+                    socket: sock.into_raw_fd(),
+                    token: 0,
+                },
+                0,
+                100,
+                "t",
+                WindowOpenOptions::default(),
+            )
+            .unwrap_err(),
+            WindowError::InvalidDimensions
+        );
+        assert_peer_eof(peer, "open_with_options WaylandNested invalid dimensions");
+
+        // 3. `open_with_options(ParentWindow::WaylandNested)` with null token closes fd.
+        let (sock, peer) = UnixStream::pair().expect("UnixStream::pair");
+        assert_eq!(
+            NativeWindow::open_with_options(
+                ParentWindow::WaylandNested {
+                    socket: sock.into_raw_fd(),
+                    token: 0,
+                },
+                100,
+                100,
+                "t",
+                WindowOpenOptions::default(),
+            )
+            .unwrap_err(),
+            WindowError::WindowCreateFailed
+        );
+        assert_peer_eof(peer, "open_with_options WaylandNested null token");
     }
 }
