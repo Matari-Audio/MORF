@@ -323,8 +323,8 @@ fn drag_value_stationary_modifier_immediately_snaps_unsnaps_and_reports_drag_inf
         "release Ctrl expected 0.31, got {v}"
     );
 
-    // Drag into the 0.50 detent capture zone (raw = 0.48 -> captured to 0.50).
-    let detent_pos = at(p.x, p.y - 28.0);
+    // Drag into the 0.50 detent capture zone (raw = 0.49 -> captured to 0.50).
+    let detent_pos = at(p.x, p.y - 29.0);
     trace(&mut s, &b, &mut v, &[to(detent_pos)]);
     assert_eq!(v, 0.50);
     assert_eq!(
@@ -337,7 +337,7 @@ fn drag_value_stationary_modifier_immediately_snaps_unsnaps_and_reports_drag_inf
         })
     );
 
-    // Hold Alt WITHOUT moving -> immediately bypasses detent back to 0.48.
+    // Hold Alt WITHOUT moving -> immediately bypasses detent back to 0.49.
     let out_alt = trace(
         &mut s,
         &b,
@@ -348,7 +348,7 @@ fn drag_value_stationary_modifier_immediately_snaps_unsnaps_and_reports_drag_inf
         }],
     );
     assert_eq!(out_alt.len(), 1);
-    assert!((v - 0.48).abs() < 1e-6, "Alt bypass expected 0.48, got {v}");
+    assert!((v - 0.49).abs() < 1e-6, "Alt bypass expected 0.49, got {v}");
     assert_eq!(
         s.drag_info(),
         Some(DragInfo {

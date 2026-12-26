@@ -19,7 +19,7 @@ use morf_kit::{
 };
 
 use crate::info_strip::{ParamHintFlags, report_hover_str};
-use crate::knob::{KnobStyle, MAX_TICKS, knob_face};
+use crate::knob::{KnobStyle, MAX_TICKS, collect_ticks, decimate_ticks, knob_face};
 use crate::slider::{FaderStyle, SliderStyle, fader_at, slider_face};
 
 /// Vertical px a number box travels over its range; its own height would be far too touchy.
@@ -549,27 +549,31 @@ impl<'a, V: Value> ValueControl<'a, V> {
             && (self.spec.floating_readout
                 || self.spec.readout_mode == ReadoutMode::FloatingOnDrag);
 
+        let hover_f = if disabled { 0.0 } else { hover(ui, t, id) };
+        let press_f = if disabled { 0.0 } else { press(ui, t, id) };
         let wants_ticks = matches!(self.spec.face, ControlFace::Knob | ControlFace::Bar);
-        let auto_ticks: Option<(Cow<'_, [f32]>, bool)> =
-            if self.spec.ticks.is_some() || !wants_ticks {
-                None
-            } else if (dragging || hovered) && mods.command() {
-                self.v
-                    .snap_ticks()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (s, true))
-                    .or_else(|| {
-                        self.v
-                            .detents()
-                            .filter(|s| !s.is_empty())
-                            .map(|s| (s, false))
-                    })
-            } else {
-                self.v
-                    .detents()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (s, false))
-            };
+        let auto_ticks: Option<(Cow<'_, [f32]>, bool)> = if self.spec.ticks.is_some()
+            || !wants_ticks
+        {
+            None
+        } else if (dragging || hovered) && mods.command() {
+            self.v
+                .snap_ticks()
+                .filter(|s| !s.is_empty())
+                .map(|s| (s, true))
+                .or_else(|| {
+                    self.v
+                        .detents()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| (s, false))
+                })
+        } else {
+            self.v
+                .detents()
+                .filter(|s| !s.is_empty())
+                .filter(|s| dragging || hovered || hover_f > 0.0 || press_f > 0.0 || s.len() <= 2)
+                .map(|s| (s, false))
+        };
         let ticks: Option<(&[f32], bool)> = match (self.spec.ticks, auto_ticks.as_ref()) {
             (Some(explicit), _) => Some(explicit),
             (None, Some((cow, active_ticks))) => Some((cow.as_ref(), *active_ticks)),
@@ -707,8 +711,8 @@ impl<'a, V: Value> ValueControl<'a, V> {
             norm,
             polarity,
             origin,
-            hover: if disabled { 0.0 } else { hover(ui, t, id) },
-            press: if disabled { 0.0 } else { press(ui, t, id) },
+            hover: hover_f,
+            press: press_f,
             focus: !disabled && ui.focus_visible(id),
             dragging,
             a11y,
@@ -921,19 +925,12 @@ impl BarTicks {
     };
 
     fn from_slice(at: &[f32], active: bool) -> Self {
-        if at.is_empty() || at.len() > MAX_TICKS {
-            return Self::NONE;
-        }
-        let Ok(len) = u8::try_from(at.len()) else {
-            return Self::NONE;
-        };
-        let mut out = Self {
+        let (buf, len) = collect_ticks(at);
+        Self {
+            at: buf,
             len,
             active,
-            ..Self::NONE
-        };
-        out.at[..at.len()].copy_from_slice(at);
-        out
+        }
     }
 
     fn as_slice(&self) -> &[f32] {
@@ -1011,7 +1008,8 @@ impl BarPaint {
             }
 
             // Origin / bipolar center hairline tick when origin sits inside (0, 1).
-            if self.origin > 1e-4 && self.origin < 1.0 - 1e-4 {
+            let has_origin_line = self.origin > 1e-4 && self.origin < 1.0 - 1e-4;
+            if has_origin_line {
                 let hair = self.hairline.max(1.0);
                 let tick_rect = if self.vertical {
                     let y = r.y + (1.0 - self.origin) * r.h - hair * 0.5;
@@ -1024,31 +1022,6 @@ impl BarPaint {
                     rect_path(tick_rect),
                     solid(self.origin_tick_color),
                 ));
-            }
-
-            // Detent / snap tick marks along the trailing edge.
-            if !self.ticks.as_slice().is_empty() {
-                let hair = self.hairline.max(1.0);
-                let share = if self.ticks.active { 0.42 } else { 0.28 };
-                for &raw_at in self.ticks.as_slice() {
-                    if !raw_at.is_finite() {
-                        continue;
-                    }
-                    let at = raw_at.clamp(0.0, 1.0);
-                    let tick_rect = if self.vertical {
-                        let tw = (r.w * share).max(3.0);
-                        let y = r.y + (1.0 - at) * r.h - hair * 0.5;
-                        Rect::new(r.x + r.w - tw, y, tw, hair)
-                    } else {
-                        let th = (r.h * share).max(3.0);
-                        let x = r.x + at * r.w - hair * 0.5;
-                        Rect::new(x, r.y + r.h - th, hair, th)
-                    };
-                    out.push(DrawCmd::fill(
-                        rect_path(tick_rect),
-                        solid(self.detent_color),
-                    ));
-                }
             }
 
             // Modulation strip along the bottom (horizontal) or right (vertical) edge.
@@ -1081,6 +1054,40 @@ impl BarPaint {
                         Rect::new(x0, r.y + r.h - thick, (lhi - llo) * r.w, thick)
                     };
                     out.push(DrawCmd::fill(rect_path(rect), solid(m.color)));
+                }
+            }
+
+            // Detent / snap pixel-snapped 1 px notches flush along the bottom (horizontal) or
+            // right (vertical) edge, drawn after modulation so the mod strip never covers them.
+            if !self.ticks.as_slice().is_empty() {
+                let axis_px = if self.vertical { r.h } else { r.w };
+                let cross_px = if self.vertical { r.w } else { r.h };
+                let len: f32 = if cross_px <= 22.0 { 2.0 } else { 3.0 };
+                let min_step = if axis_px > 0.0 { 10.0 / axis_px } else { 1.0 };
+                let mut kept = [0.0_f32; MAX_TICKS];
+                let kept_len = decimate_ticks(self.ticks.as_slice(), min_step, &mut kept);
+                for &at in &kept[..kept_len] {
+                    let px_pos = at * axis_px;
+                    if px_pos < 6.0 || axis_px - px_pos < 6.0 {
+                        continue;
+                    }
+                    if (at - self.norm).abs() * axis_px < 3.0 {
+                        continue;
+                    }
+                    if has_origin_line && (at - self.origin).abs() * axis_px < 3.0 {
+                        continue;
+                    }
+                    let tick_rect = if self.vertical {
+                        let y = (r.y + (1.0 - at) * r.h - 0.5).round();
+                        Rect::new(r.x + r.w - len, y, len, 1.0)
+                    } else {
+                        let x = (r.x + at * r.w - 0.5).round();
+                        Rect::new(x, r.y + r.h - len, 1.0, len)
+                    };
+                    out.push(DrawCmd::fill(
+                        rect_path(tick_rect),
+                        solid(self.detent_color),
+                    ));
                 }
             }
 
@@ -1506,14 +1513,24 @@ impl Draw<'_, '_> {
     fn bar_paint(&self, vertical: bool, bar_fill: Color, ink: Color) -> (BarPaint, u64) {
         let t = self.t;
         let norm = (self.norm as f32).clamp(0.0, 1.0);
-        let ticks = self.ticks.map_or(BarTicks::NONE, |(at, active)| {
+        let raw_ticks = self.ticks.map_or(BarTicks::NONE, |(at, active)| {
             BarTicks::from_slice(at, active)
         });
-        let detent_color = if ticks.active {
-            ink.with_alpha(0.75)
+        let reveal = self.hover.max(self.press).clamp(0.0, 1.0);
+        let resting_suppressed = !raw_ticks.active && reveal == 0.0 && raw_ticks.len > 2;
+        let ticks = if resting_suppressed {
+            BarTicks::NONE
         } else {
-            ink.with_alpha(0.32)
+            raw_ticks
         };
+        let detent_alpha = if ticks.active {
+            0.40
+        } else if ticks.len > 2 {
+            0.20 * reveal
+        } else {
+            0.20
+        };
+        let detent_color = ink.with_alpha(detent_alpha);
         let paint = BarPaint {
             vertical,
             norm,

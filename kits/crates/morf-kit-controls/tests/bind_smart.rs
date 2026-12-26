@@ -324,3 +324,105 @@ fn bound_param_in_value_control_auto_populates_info_strip_and_auto_reserves() {
         "{texts:?}"
     );
 }
+
+#[test]
+fn bound_param_shift_fine_drag_bypasses_detent_smoothly() {
+    use moose_core::local_params::LocalParams;
+    use moose_morf::Param as _;
+    use morf::prelude::{Button, Buttons, Mods, PointerInput, Vec2};
+    use morf::raw::Focus as _;
+    use morf_kit::behavior::{Cx, DragValue};
+
+    let local = LocalParams::new(SmartTestParams::new_arc());
+    let mut params = BoundParams::local(&local, || {});
+    // Gain is -24..=24 dB with a resting 0 dB detent at norm = 0.50.
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    assert_eq!(
+        params.bind(P::Gain).snapped_detail(0.505, shift),
+        None,
+        "Shift must bypass resting detent on Bound params"
+    );
+
+    // Ctrl+Shift stays CoarseSnap (matches DragMode::from_mods) so ticks & snap stay in sync.
+    let ctrl_shift = Mods {
+        ctrl: true,
+        shift: true,
+        ..Mods::default()
+    };
+    assert_eq!(
+        params
+            .bind(P::Gain)
+            .snapped_detail(0.6, ctrl_shift)
+            .map(|(_, m)| m),
+        Some(SnapMode::Grid),
+        "Ctrl+Shift must still coarse-snap instead of bypassing"
+    );
+
+    // Real Shift fine-drag right across 0.50 moves smoothly with zero stall and zero jump.
+    params.update(P::Gain, 0.49);
+    assert!((params.norm(P::Gain) - 0.49).abs() < 1e-9);
+    let gain_id = P::Gain.id();
+    let latest_norm = std::cell::Cell::new(0.49_f64);
+    let mut b = morf_kit::testing::Bench::new((200.0, 200.0));
+    let mut build = |ui: &mut Ui| {
+        let mut bound = params.bind(P::Gain);
+        let _ = Cx::new(ui).drag(&mut bound, &DragValue::vertical().throw(160.0));
+        latest_norm.set(params.norm(P::Gain));
+        col([morf::prelude::block(40.0, 100.0)
+            .id(gain_id.as_str())
+            .focusable()])
+        .pad(20.0)
+    };
+    b.frame(Default::default(), &mut build);
+    let r = b.rect(&gain_id);
+    let p = Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let send = |b: &mut morf_kit::testing::Bench,
+                pos: Vec2,
+                down: bool,
+                pressed: Option<Button>,
+                released: Option<Button>,
+                build: &mut dyn FnMut(&mut Ui) -> morf::prelude::El| {
+        b.frame(
+            PointerInput {
+                pos: Some(pos),
+                down: Buttons {
+                    primary: down,
+                    ..Buttons::default()
+                },
+                pressed,
+                released,
+                mods: shift,
+            }
+            .into(),
+            build,
+        );
+    };
+
+    send(&mut b, p, false, None, None, &mut build);
+    send(&mut b, p, true, Some(Button::Primary), None, &mut build);
+    let mut prev = 0.49_f64;
+    let expected_step = f64::from(morf::prelude::FINE_DRAG) / 160.0;
+    for step in 1..=40 {
+        let pos = Vec2::new(p.x, p.y - step as f32);
+        send(&mut b, pos, true, None, None, &mut build);
+        let cur = latest_norm.get();
+        let delta = cur - prev;
+        assert!(
+            delta > 0.0 && (delta - expected_step).abs() < 1e-4,
+            "step {step}: Bound Shift fine-drag stalled/jumped (delta={delta}, expected={expected_step}, cur={cur})"
+        );
+        prev = cur;
+    }
+    assert!(prev > 0.51, "must cross past 0.50 detent, got {prev}");
+    send(
+        &mut b,
+        Vec2::new(p.x, p.y - 40.0),
+        false,
+        None,
+        Some(Button::Primary),
+        &mut build,
+    );
+}

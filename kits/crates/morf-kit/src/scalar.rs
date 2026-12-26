@@ -404,7 +404,7 @@ impl Value for ScalarValue<'_> {
             |p| self.to_norm(p),
             spec,
             mods.command(),
-            mods.alt,
+            mods.alt || (mods.shift && !mods.command()),
         );
         match outcome.mode {
             SnapMode::Free => None,
@@ -510,5 +510,31 @@ mod tests {
             .no_parse();
         assert!(!Value::can_parse(&s_ro));
         assert_eq!(Value::parse(&s_ro, "0.5"), None);
+
+        // Shift fine-drag bypasses resting detents (returns None / Free) just like Alt.
+        let mods_shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        assert!(
+            Value::snapped_detail(&s, 0.505, Mods::default()).is_some(),
+            "plain drag within 0.015 captures 0 dB detent"
+        );
+        assert_eq!(
+            Value::snapped_detail(&s, 0.505, mods_shift),
+            None,
+            "Shift must bypass resting detent"
+        );
+        // Ctrl+Shift keeps CoarseSnap active so ticks and snapping stay in sync.
+        let mods_ctrl_shift = Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            Value::snapped_detail(&s, 0.6, mods_ctrl_shift).map(|(_, m)| m),
+            Some(SnapMode::Grid),
+            "Ctrl+Shift must still coarse-snap"
+        );
     }
 }

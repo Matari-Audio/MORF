@@ -398,3 +398,70 @@ fn alt_press_drag_release_stays_at_default_with_single_atomic_bracket() {
         assert!(v.bracketed());
     }
 }
+
+#[test]
+fn shift_fine_drag_crosses_detent_smoothly_without_stall_or_jump() {
+    use morf_kit::ScalarValue;
+    use morf_kit::behavior::{Cx, DragValue};
+    use morf_kit::snap::SnapSpec;
+
+    let mut plain = -0.02_f64; // norm = 0.49 (just below the 0.50 detent on -1..=1)
+    let latest_plain = std::cell::Cell::new(plain);
+    let mut b = Bench::new((200.0, 200.0));
+    let mut build = |ui: &mut Ui| {
+        let mut v = ScalarValue::new("pan", &mut plain, -1.0..=1.0).snap(SnapSpec::bipolar_unit());
+        let _ = Cx::new(ui).drag(&mut v, &DragValue::vertical().throw(160.0));
+        drop(v);
+        latest_plain.set(plain);
+        col([block(40.0, 100.0).id("pan").focusable()]).pad(20.0)
+    };
+    b.frame(Default::default(), &mut build);
+    let p = centre(b.rect("pan"));
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+
+    // Press and drag upward across 0.50 in 1-pixel increments with Shift held.
+    pointer_with_mods(&mut b, p, false, None, None, shift, &mut build);
+    pointer_with_mods(
+        &mut b,
+        p,
+        true,
+        Some(Button::Primary),
+        None,
+        shift,
+        &mut build,
+    );
+
+    let mut prev = 0.49_f64;
+    let expected_step = f64::from(morf::prelude::FINE_DRAG) / 160.0;
+    for step in 1..=40 {
+        let pos = Vec2::new(p.x, p.y - step as f32);
+        pointer_with_mods(&mut b, pos, true, None, None, shift, &mut build);
+        let cur = (latest_plain.get() + 1.0) * 0.5;
+        let delta = cur - prev;
+        assert!(
+            delta > 0.0,
+            "step {step}: Shift fine-drag stalled at detent (prev={prev}, cur={cur})"
+        );
+        assert!(
+            (delta - expected_step).abs() < 1e-4,
+            "step {step}: Shift fine-drag jumped instead of moving smoothly (delta={delta}, expected={expected_step})"
+        );
+        prev = cur;
+    }
+    assert!(
+        prev > 0.51,
+        "Shift fine-drag must have crossed cleanly past 0.50 detent, ended at {prev}"
+    );
+    pointer_with_mods(
+        &mut b,
+        Vec2::new(p.x, p.y - 40.0),
+        false,
+        None,
+        Some(Button::Primary),
+        shift,
+        &mut build,
+    );
+}

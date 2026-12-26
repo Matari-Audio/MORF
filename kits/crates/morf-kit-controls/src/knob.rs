@@ -729,7 +729,8 @@ impl KnobFace<'_> {
     }
     /// Tick marks at the normalized snap positions `at` on [`KnobBody::Donut`],
     /// [`KnobBody::Machined`], and [`KnobBody::Floating`] faces: faint at rest, brighter while
-    /// `active` (snapping live). More than [`MAX_TICKS`] draws none.
+    /// `active` (snapping live). Inputs exceeding [`MAX_TICKS`] are uniformly decimated while
+    /// preserving the `0.5` center symmetrically (and endpoints when uncentered or stride-aligned).
     #[must_use]
     pub fn ticks(mut self, at: &[f32], active: bool) -> Self {
         self.args.ticks = Ticks::new(at, active);
@@ -793,10 +794,242 @@ struct FaceArgs {
     ring: Option<Color>,
 }
 
-/// The most snap ticks a face draws; a denser grid draws none.
-pub const MAX_TICKS: usize = 48;
+/// Maximum number of snap ticks stored on a face (matches `morf_kit::snap::MAX_COARSE_TICKS`).
+/// Denser inputs are uniformly decimated rather than dropped.
+pub const MAX_TICKS: usize = 64;
 
-/// Snap-increment tick marks on a [`KnobBody::Donut`] ring, at normalized positions.
+/// Picks a symmetry-friendly stride `>= s_min` that divides `span_steps` when a divisor exists
+/// within `2 * s_min`.
+fn choose_uniform_stride(span_steps: usize, s_min: usize) -> usize {
+    if s_min <= 1 || span_steps == 0 {
+        return 1;
+    }
+    let cap = (s_min.saturating_mul(2)).min(span_steps);
+    for d in s_min..=cap {
+        if span_steps.is_multiple_of(d) {
+            return d;
+        }
+    }
+    s_min
+}
+
+/// Finds the index of the tick closest to `0.5` within `1e-3`, if present.
+fn find_center_tick(ticks: &[f32]) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, &t) in ticks.iter().enumerate() {
+        let d = (t - 0.5).abs();
+        if d <= 1e-3 && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((i, d));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// Selects indices from a sorted slice using uniform stride `stride`, anchored at `mid` when
+/// present so `0.5` and symmetry are preserved.
+fn emit_strided(
+    ticks: &[f32],
+    stride: usize,
+    mid: Option<usize>,
+    min_endpoint_gap: f32,
+    out: &mut [f32; MAX_TICKS],
+) -> usize {
+    let n = ticks.len();
+    if n == 0 {
+        return 0;
+    }
+    if stride <= 1 && n <= MAX_TICKS {
+        out[..n].copy_from_slice(ticks);
+        return n;
+    }
+    let mut len = 0usize;
+    if let Some(m) = mid {
+        let left_steps = m / stride;
+        for k in (1..=left_steps).rev() {
+            if len < MAX_TICKS {
+                out[len] = ticks[m - k * stride];
+                len += 1;
+            }
+        }
+        if len < MAX_TICKS {
+            out[len] = ticks[m];
+            len += 1;
+        }
+        let right_steps = (n - 1 - m) / stride;
+        for k in 1..=right_steps {
+            if len < MAX_TICKS {
+                out[len] = ticks[m + k * stride];
+                len += 1;
+            }
+        }
+    } else {
+        let mut i = 0usize;
+        let mut last_idx = 0usize;
+        while i < n && len < MAX_TICKS {
+            out[len] = ticks[i];
+            len += 1;
+            last_idx = i;
+            i += stride;
+        }
+        if last_idx < n - 1
+            && len < MAX_TICKS
+            && ticks[n - 1] - ticks[last_idx] >= min_endpoint_gap - 1e-5
+        {
+            out[len] = ticks[n - 1];
+            len += 1;
+        }
+    }
+    len
+}
+
+/// Sanitizes, sorts, deduplicates, and (if `len > MAX_TICKS`) uniformly decimates normalized tick
+/// positions into a fixed [`MAX_TICKS`] buffer while preserving the `0.5` center symmetrically
+/// (and endpoints when uncentered or stride-aligned).
+pub(crate) fn collect_ticks(at: &[f32]) -> ([f32; MAX_TICKS], u8) {
+    let mut clean: Vec<f32> = at
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .collect();
+    if clean.is_empty() {
+        return ([0.0; MAX_TICKS], 0);
+    }
+    clean.sort_by(f32::total_cmp);
+    clean.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+
+    let mut buf = [0.0_f32; MAX_TICKS];
+    let n = clean.len();
+    if n <= MAX_TICKS {
+        buf[..n].copy_from_slice(&clean);
+        return (buf, n as u8);
+    }
+
+    let mid = find_center_tick(&clean);
+    let stride = if let Some(m) = mid {
+        let mut s = n.div_ceil(MAX_TICKS).max(2);
+        while 1 + m / s + (n - 1 - m) / s > MAX_TICKS {
+            s += 1;
+        }
+        if m > 0 && m * 2 + 1 == n {
+            choose_uniform_stride(m, s)
+        } else {
+            s
+        }
+    } else {
+        let mut s = n.div_ceil(MAX_TICKS).max(2);
+        while 1 + (n - 1) / s + usize::from(!(n - 1).is_multiple_of(s)) > MAX_TICKS {
+            s += 1;
+        }
+        choose_uniform_stride(n - 1, s)
+    };
+    let len = emit_strided(&clean, stride, mid, 0.0, &mut buf);
+    (buf, len as u8)
+}
+
+/// Uniformly decimates sorted normalized `ticks` so adjacent ticks are at least `min_step` apart
+/// in normalized space, preserving the `0.5` center symmetrically (and endpoints when uncentered
+/// or stride-aligned).
+pub(crate) fn decimate_ticks(ticks: &[f32], min_step: f32, out: &mut [f32; MAX_TICKS]) -> usize {
+    let n = ticks.len().min(MAX_TICKS);
+    if n == 0 {
+        return 0;
+    }
+    if n == 1 || !min_step.is_finite() || min_step <= 0.0 {
+        out[..n].copy_from_slice(&ticks[..n]);
+        return n;
+    }
+
+    let src = &ticks[..n];
+    let mut min_gap = f32::INFINITY;
+    let mut max_gap = 0.0_f32;
+    for w in src.windows(2) {
+        let g = (w[1] - w[0]).max(0.0);
+        min_gap = min_gap.min(g);
+        max_gap = max_gap.max(g);
+    }
+    let is_uniform = max_gap <= min_gap * 1.5 + 1e-4;
+
+    let mut stage1 = [0.0_f32; MAX_TICKS];
+    let stage1_len = if is_uniform {
+        let span = (src[n - 1] - src[0]).max(0.0);
+        let avg_gap = span / (n - 1) as f32;
+        let s_min = if avg_gap < min_step - 1e-6 {
+            (min_step / avg_gap.max(1e-6)).ceil().max(2.0) as usize
+        } else {
+            1
+        };
+        let mid = find_center_tick(src);
+        if s_min <= 1 {
+            stage1[..n].copy_from_slice(src);
+            n
+        } else if let Some(m) = mid {
+            let stride = if m > 0 && m * 2 + 1 == n {
+                choose_uniform_stride(m, s_min)
+            } else {
+                s_min
+            };
+            emit_strided(src, stride, Some(m), min_step, &mut stage1)
+        } else {
+            let stride = choose_uniform_stride(n - 1, s_min);
+            emit_strided(src, stride, None, min_step, &mut stage1)
+        }
+    } else {
+        stage1[..n].copy_from_slice(src);
+        n
+    };
+
+    // Fast path: uniform grids already satisfy `min_step` everywhere after Stage 1.
+    let s1 = &stage1[..stage1_len];
+    if s1.windows(2).all(|w| w[1] - w[0] >= min_step - 1e-5) {
+        out[..stage1_len].copy_from_slice(s1);
+        return stage1_len;
+    }
+
+    // Stage 2: local spacing guard for non-uniform clusters (e.g. powers-of-two / decades).
+    if let Some(c_idx) = find_center_tick(s1) {
+        let mut left = [0.0_f32; MAX_TICKS];
+        let mut left_len = 0usize;
+        let mut last = s1[c_idx];
+        for &v in s1[..c_idx].iter().rev() {
+            if last - v >= min_step - 1e-5 {
+                left[left_len] = v;
+                left_len += 1;
+                last = v;
+            }
+        }
+        let mut len = 0usize;
+        for &v in left[..left_len].iter().rev() {
+            out[len] = v;
+            len += 1;
+        }
+        out[len] = s1[c_idx];
+        len += 1;
+        let mut last = s1[c_idx];
+        for &v in &s1[c_idx + 1..] {
+            if v - last >= min_step - 1e-5 {
+                out[len] = v;
+                len += 1;
+                last = v;
+            }
+        }
+        len
+    } else {
+        let mut len = 0usize;
+        let mut last = f32::NEG_INFINITY;
+        for &v in s1 {
+            if v - last >= min_step - 1e-5 {
+                out[len] = v;
+                len += 1;
+                last = v;
+            }
+        }
+        len
+    }
+}
+
+/// Snap-increment tick marks on a [`KnobBody::Donut`], [`KnobBody::Machined`], or
+/// [`KnobBody::Floating`] face, at normalized positions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Ticks {
     at: [f32; MAX_TICKS],
@@ -813,22 +1046,10 @@ impl Ticks {
     };
 
     fn new(at: &[f32], active: bool) -> Self {
-        let mut buf = [0.0_f32; MAX_TICKS];
-        let mut len = 0usize;
-        for &raw in at {
-            if !raw.is_finite() {
-                continue;
-            }
-            if len >= MAX_TICKS {
-                return Self::NONE;
-            }
-            buf[len] = raw.clamp(0.0, 1.0);
-            len += 1;
-        }
-        buf[..len].sort_by(f32::total_cmp);
+        let (buf, len) = collect_ticks(at);
         Self {
             at: buf,
-            len: len as u8,
+            len,
             active,
         }
     }
@@ -850,7 +1071,7 @@ struct FacePalette {
     mark: Option<Color>,
     detent: Option<Color>,
     mod_c: Option<Color>,
-    /// Resolved radial tick appearance on [`KnobBody::Donut`], [`KnobBody::Machined`], and
+    /// Resolved inlaid snap-dot appearance on [`KnobBody::Donut`], [`KnobBody::Machined`], and
     /// [`KnobBody::Floating`] faces.
     notch: Option<Notch>,
     /// Resolved 5-layer machined cap, bevel, rim, and pointer groove colors for
@@ -858,10 +1079,10 @@ struct FacePalette {
     machined: Option<MachinedPalette>,
 }
 
-/// Resolved snap-increment notch colour.
+/// Resolved snap-increment dot opacity.
 #[derive(Debug, Clone, Copy)]
 struct Notch {
-    color: Color,
+    alpha: f32,
 }
 
 /// Resolved colors for [`KnobBody::Machined`] cap layers and rim-inset pointer groove.
@@ -953,7 +1174,12 @@ fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
         glyph_c,
         focus: a.focus.then(|| t.tone(t.chrome.focus_ring)),
         mark: s.pointer.map(|p| p.tone.map_or(arc, |c| t.tone(c))),
-        detent: (a.polarity == Polarity::Bipolar && !machined).then(|| t.tone(Tone::Dim)),
+        detent: (a.polarity == Polarity::Bipolar
+            && !matches!(
+                s.body,
+                KnobBody::Machined | KnobBody::Floating { .. } | KnobBody::Donut { .. }
+            ))
+        .then(|| t.tone(Tone::Dim)),
         mod_c: a
             .mod_reach
             .map(|m| {
@@ -964,22 +1190,20 @@ fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
                 a.modulation
                     .map(|m| t.tone(m.tone.unwrap_or(t.chrome.mod_tone)))
             }),
-        notch: (a.ticks.len > 0).then(|| {
-            let color = if a.ticks.active {
-                arc.mix(Color::from_hex(0xFFFFFF), 0.15)
-            } else if matches!(s.body, KnobBody::Floating { .. }) {
-                ink.with_alpha(0.32)
-            } else if machined {
-                if dark_theme {
-                    Color::from_hex(0x000000).with_alpha(0.42)
+        notch: {
+            let reveal = a.hover.max(a.press).clamp(0.0, 1.0);
+            let resting_suppressed = !a.ticks.active && reveal == 0.0 && a.ticks.len > 2;
+            (a.ticks.len > 0 && !resting_suppressed).then(|| {
+                let alpha = if a.ticks.active {
+                    0.60
+                } else if a.ticks.len > 2 {
+                    0.35 * reveal
                 } else {
-                    ink.with_alpha(0.34)
-                }
-            } else {
-                well.mix(Color::from_hex(0x000000), 0.45).with_alpha(0.32)
-            };
-            Notch { color }
-        }),
+                    0.35
+                };
+                Notch { alpha }
+            })
+        },
         machined: machined_pal,
     }
 }
@@ -1006,7 +1230,8 @@ fn face_key(t: &Tokens, a: &FaceArgs, p: &FacePalette) -> u64 {
         .opt_color(p.mark)
         .opt_color(p.detent)
         .opt_color(p.mod_c)
-        .opt_color(p.notch.map(|n| n.color));
+        .u64(u64::from(p.notch.is_some()))
+        .f32(p.notch.map_or(0.0, |n| n.alpha));
     let k = match p.machined {
         Some(mp) => k
             .u64(1)
@@ -1108,31 +1333,112 @@ fn draw_dial_glyph(out: &mut Vec<Draw>, c: Point, gr: f32, glyph: DialGlyph, gc:
     }
 }
 
-fn draw_ticks(
+/// Rest-anchored inlaid micro-dot radius and orbital radius for [`KnobBody::Machined`] and
+/// [`KnobBody::Floating`] rings. Splits the difference between rest and hover track centrelines
+/// without reading `hover`, so dots stay completely stationary across hover transitions and stay
+/// cleanly inside both the rest and hovered ring edges.
+fn ring_dot_geometry(s: KnobStyle, rad: f32, ring_r: f32, w: f32) -> (f32, f32) {
+    let growth = (s.hover_width - s.width).max(0.0) * rad;
+    let dot_r = (rad * 0.028).clamp(0.7, 1.0).min(w * 0.25);
+    let shift = (growth * 0.25).min((w * 0.5 - dot_r - 0.35).max(0.0));
+    (ring_r + shift, dot_r)
+}
+
+/// Computes the combined on-arc modulation span (union of `bounds` and `live` reach spans, or
+/// fallback `ModSpan`) when modulation paints onto the value track rather than an outer rim lane.
+fn on_arc_mod_span(
+    lane: bool,
+    reach_bounds: Option<(f32, f32)>,
+    reach_live: Option<(f32, f32)>,
+    mod_span: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    if lane {
+        return None;
+    }
+    let reach = match (reach_bounds, reach_live) {
+        (Some((blo, bhi)), Some((llo, lhi))) => Some((blo.min(llo), bhi.max(lhi))),
+        (a, b) => a.or(b),
+    };
+    reach.or(mod_span)
+}
+
+/// Paints inverted inlaid micro-dots inside the value ring (`p.track` over lit arc / modulation,
+/// `p.arc` over unfilled track), fading smoothly near track ends and value fill edges.
+#[expect(clippy::too_many_arguments, reason = "internal inlaid dot painter")]
+fn draw_ring_dots(
     out: &mut Vec<Draw>,
     c: Point,
-    r0: f32,
-    r1: f32,
-    hair: f32,
-    ticks: Ticks,
-    color: Color,
+    tick_r: f32,
+    dot_r: f32,
+    ticks: &[f32],
+    lo: f32,
+    hi: f32,
+    mod_span: Option<(f32, f32)>,
+    track_col: Color,
+    arc_col: Color,
+    alpha: f32,
 ) {
-    if r1 <= r0 || r1 <= 0.5 {
+    if dot_r <= 0.25 || tick_r <= 0.5 || alpha <= 0.0 {
         return;
     }
-    let pitch = (hair * 3.0) / (r1 * 1.5 * std::f32::consts::PI).max(1.0);
-    let mut last = f32::NEG_INFINITY;
-    for &at in ticks.as_slice() {
-        if at - last < pitch {
+    let arc_px = (tick_r * 1.5 * std::f32::consts::PI).max(1.0);
+    let min_step = 7.0 / arc_px;
+    let mut kept = [0.0_f32; MAX_TICKS];
+    let len = decimate_ticks(ticks, min_step, &mut kept);
+    let has_arc = hi - lo > 1e-4;
+    for &at in &kept[..len] {
+        let d = [0.0_f32, 1.0, lo, hi]
+            .into_iter()
+            .map(|e| (at - e).abs() * arc_px)
+            .fold(f32::MAX, f32::min);
+        let clear = ((d - dot_r) / dot_r).clamp(0.0, 1.0);
+        if clear <= 0.0 {
             continue;
         }
-        last = at;
-        let p0 = on_sweep(c, r0, at);
-        let p1 = on_sweep(c, r1, at);
-        out.push(Draw::stroke(
-            Path::polyline(&[p0, p1]),
-            solid(color),
-            stroke(hair, false),
+        let on_arc = has_arc && at > lo && at < hi;
+        let on_mod = mod_span.is_some_and(|(mlo, mhi)| mhi - mlo > 1e-4 && at > mlo && at < mhi);
+        let col = if on_arc || on_mod { track_col } else { arc_col };
+        out.push(Draw::fill(
+            disc(on_sweep(c, tick_r, at), dot_r),
+            solid(col.with_alpha(alpha * clear)),
+        ));
+    }
+}
+
+/// Paints micro-dots on a flat [`KnobBody::Donut`] inner ring (full circle, so endpoints stay
+/// visible and only positions near `norm` fade where a pointer crosses).
+#[expect(clippy::too_many_arguments, reason = "internal donut dot painter")]
+fn draw_donut_dots(
+    out: &mut Vec<Draw>,
+    c: Point,
+    tick_r: f32,
+    dot_r: f32,
+    ticks: &[f32],
+    norm: f32,
+    has_pointer: bool,
+    ink: Color,
+    alpha: f32,
+) {
+    if dot_r <= 0.25 || tick_r <= 0.5 || alpha <= 0.0 {
+        return;
+    }
+    let arc_px = (tick_r * 1.5 * std::f32::consts::PI).max(1.0);
+    let min_step = 7.0 / arc_px;
+    let mut kept = [0.0_f32; MAX_TICKS];
+    let len = decimate_ticks(ticks, min_step, &mut kept);
+    for &at in &kept[..len] {
+        let clear = if has_pointer {
+            let d = (at - norm).abs() * arc_px;
+            ((d - dot_r) / dot_r).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if clear <= 0.0 {
+            continue;
+        }
+        out.push(Draw::fill(
+            disc(on_sweep(c, tick_r, at), dot_r),
+            solid(ink.with_alpha(alpha * clear)),
         ));
     }
 }
@@ -1174,7 +1480,9 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
         let active_ring = ring_r + (active_w - w) * 0.5;
         let floating = matches!(s.body, KnobBody::Floating { .. });
         let machined = matches!(s.body, KnobBody::Machined);
+        let donut = matches!(s.body, KnobBody::Donut { .. });
         let hollow = matches!(s.body, KnobBody::Hollow);
+        let has_ring_center_mark = floating || machined || donut;
         let (track_ring, track_w) = if floating || machined {
             (active_ring, active_w)
         } else {
@@ -1233,12 +1541,12 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                 paint,
                 stroke(active_w, s.round),
             ));
-        } else if machined && polarity == Polarity::Bipolar && active_ring > 0.5 {
-            // Crisp flush 12-o'clock center tick on bipolar machined dials at zero.
-            let half_tick = (((active_w * 0.34).max(1.5))
-                / (active_ring * 1.5 * std::f32::consts::PI).max(1.0)
-                * 0.5)
-                .clamp(0.004, 0.025);
+        }
+        if has_ring_center_mark && polarity == Polarity::Bipolar && active_ring > 0.5 {
+            // Crisp 1.5 px flush 12-o'clock accent center mark that merges seamlessly with the
+            // bipolar value arc (never pops off zero and stays unified across Machined/Floating/Donut).
+            let half_tick = (1.5 / (active_ring * 1.5 * std::f32::consts::PI).max(1.0) * 0.5)
+                .clamp(0.002, 0.025);
             out.push(Draw::stroke(
                 sweep(c, active_ring, 0.5 - half_tick, 0.5 + half_tick),
                 solid(p.arc),
@@ -1405,9 +1713,26 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                     };
                     out.push(Draw::fill(disc(c, cap_r), solid(cap_fill)));
                     if let Some(n) = p.notch {
-                        let r0 = (active_ring - active_w * 0.32).max(cap_r + hair * 0.5);
-                        let r1 = (active_ring + active_w * 0.48).min(rad);
-                        draw_ticks(&mut out, c, r0, r1, hair, ticks, n.color);
+                        let (tick_r, dot_r) = ring_dot_geometry(s, rad, ring_r, w);
+                        let on_arc_mod = on_arc_mod_span(
+                            lane,
+                            reach_info.and_then(|(b, _, _)| b),
+                            reach_info.and_then(|(_, l, _)| l.map(|(sp, _)| sp)),
+                            mod_info.map(|(sp, _, _)| sp),
+                        );
+                        draw_ring_dots(
+                            &mut out,
+                            c,
+                            tick_r,
+                            dot_r,
+                            ticks.as_slice(),
+                            lo,
+                            hi,
+                            on_arc_mod,
+                            p.track,
+                            p.arc,
+                            n.alpha,
+                        );
                     }
                 }
                 KnobBody::Donut {
@@ -1435,16 +1760,20 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                         solid(fill),
                         stroke(rad * dw, false),
                     ));
-                    // Flat radial hairline snap ticks across the donut ring.
+                    // Precision inlaid micro-dots on the flat inner donut ring.
                     if let Some(n) = p.notch {
-                        draw_ticks(
+                        let tick_r = rad * (dr + dw * 0.22);
+                        let dot_r = (rad * 0.028).clamp(0.7, 1.0).min(rad * dw * 0.25);
+                        draw_donut_dots(
                             &mut out,
                             c,
-                            rad * (dr - dw * 0.10),
-                            rad * (dr + dw * 0.28),
-                            hair,
-                            ticks,
-                            n.color,
+                            tick_r,
+                            dot_r,
+                            ticks.as_slice(),
+                            norm,
+                            s.pointer.is_some(),
+                            p.ink,
+                            n.alpha,
                         );
                     }
                 }
@@ -1538,11 +1867,28 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                             ));
                         }
                     }
-                    // Crisp radial snap ticks around the outer value arc when provided.
+                    // Precision inlaid micro-dots inside the value ring (rest geometry, inverted).
                     if let Some(n) = p.notch {
-                        let r0 = (active_ring - active_w * 0.34).max(cap_r + hair * 0.5);
-                        let r1 = (active_ring + active_w * 0.46).min(rad);
-                        draw_ticks(&mut out, c, r0, r1, hair, ticks, n.color);
+                        let (tick_r, dot_r) = ring_dot_geometry(s, rad, ring_r, w);
+                        let on_arc_mod = on_arc_mod_span(
+                            lane,
+                            reach_info.and_then(|(b, _, _)| b),
+                            reach_info.and_then(|(_, l, _)| l.map(|(sp, _)| sp)),
+                            mod_info.map(|(sp, _, _)| sp),
+                        );
+                        draw_ring_dots(
+                            &mut out,
+                            c,
+                            tick_r,
+                            dot_r,
+                            ticks.as_slice(),
+                            lo,
+                            hi,
+                            on_arc_mod,
+                            p.track,
+                            p.arc,
+                            n.alpha,
+                        );
                     }
                 }
                 KnobBody::Hollow => {}
@@ -2169,24 +2515,20 @@ mod tests {
 
     #[test]
     fn knob_face_ticks_render_on_machined_and_floating_bodies() {
+        let landmarks = [0.25_f32, 0.5];
         let marks = [0.0, 0.25, 0.5, 0.75, 1.0];
-        let too_many: Vec<f32> = (0..=MAX_TICKS)
+        let dense_over_max: Vec<f32> = (0..=MAX_TICKS)
             .map(|i| i as f32 / MAX_TICKS as f32)
             .collect();
 
-        for (name, t, style, probe_r) in [
-            (
-                "machined",
-                Tokens::graphite(),
-                KnobStyle::machined(),
-                0.865_f32,
-            ),
-            ("floating", Tokens::studio(), KnobStyle::studio(), 0.85_f32),
+        for (name, t, style) in [
+            ("machined", Tokens::graphite(), KnobStyle::machined()),
+            ("floating", Tokens::studio(), KnobStyle::studio()),
         ] {
-            let render = |ticks: Option<(&[f32], bool)>| {
+            let render = |norm: f32, ticks: Option<(&[f32], bool)>, hover: f32| {
                 let mut b = Bench::new((140.0, 140.0));
                 let mut build = |_: &mut morf::Ui| {
-                    let mut k = knob_face(&t, 0.20).style(style).size(100.0);
+                    let mut k = knob_face(&t, norm).style(style).hover(hover).size(100.0);
                     if let Some((at, active)) = ticks {
                         k = k.ticks(at, active);
                     }
@@ -2200,33 +2542,254 @@ mod tests {
                 (b.rect("tk"), b.render(2.0))
             };
 
-            let (r, px_plain) = render(None);
-            let (_, px_rest) = render(Some((&marks, false)));
-            let (_, px_active) = render(Some((&marks, true)));
-            let (_, px_dense) = render(Some((&too_many, true)));
+            let (r, px_plain) = render(0.75, None, 0.0);
+            let (_, px_landmarks) = render(0.75, Some((&landmarks, false)), 0.0);
+            let (_, px_rest_many) = render(0.75, Some((&marks, false)), 0.0);
+            let (_, px_hover_many) = render(0.75, Some((&marks, false)), 1.0);
+            let (_, px_active) = render(0.75, Some((&marks, true)), 0.0);
+            let (_, px_dense) = render(0.75, Some((&dense_over_max, true)), 0.0);
 
             let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
             let rad = r.w.min(r.h) * 0.5;
-            // Tick at 0.5 (12 o'clock) sits cleanly on the unfilled outer ring track.
-            let p = on_sweep(c, rad * probe_r, 0.5);
-            let plain = pixel(&px_plain, p.x * 2.0, p.y * 2.0);
-            let rest = pixel(&px_rest, p.x * 2.0, p.y * 2.0);
-            let active = pixel(&px_active, p.x * 2.0, p.y * 2.0);
-            let dense = pixel(&px_dense, p.x * 2.0, p.y * 2.0);
+            let (tick_r, _) = ring_dot_geometry(style, rad, rad * style.ring, rad * style.width);
+
+            // 1. Lit inlaid dot at 0.5 (inside filled arc 0..0.75) inverts to dark track colour
+            //    with >= 40 luma contrast against the bright arc.
+            let p_lit = on_sweep(c, tick_r, 0.5);
+            let plain_lit = pixel(&px_plain, p_lit.x * 2.0, p_lit.y * 2.0);
+            let landmark_lit = pixel(&px_landmarks, p_lit.x * 2.0, p_lit.y * 2.0);
+            let rest_many_lit = pixel(&px_rest_many, p_lit.x * 2.0, p_lit.y * 2.0);
+            let hover_many_lit = pixel(&px_hover_many, p_lit.x * 2.0, p_lit.y * 2.0);
+            let active_lit = pixel(&px_active, p_lit.x * 2.0, p_lit.y * 2.0);
+            let dense_lit = pixel(&px_dense, p_lit.x * 2.0, p_lit.y * 2.0);
 
             assert!(
-                !near(rest, plain, 8),
-                "{name}: resting snap tick must contrast against outer arc: rest={rest:?} plain={plain:?}"
+                luma(plain_lit) - luma(active_lit) >= 40.0,
+                "{name}: lit active inlaid dot must contrast >= 40 luma against filled arc: active={active_lit:?} plain={plain_lit:?}"
             );
             assert!(
-                luma(active) > luma(rest) + 15.0 && !near(active, plain, 15),
-                "{name}: active snap tick must draw brighter than resting tick: active={active:?} rest={rest:?} plain={plain:?}"
+                !near(landmark_lit, plain_lit, 12),
+                "{name}: 1-2 resting landmarks must render visibly inside ring: landmark={landmark_lit:?} plain={plain_lit:?}"
             );
             assert_eq!(
-                dense, plain,
-                "{name}: more than MAX_TICKS ({MAX_TICKS}) ticks must draw none"
+                rest_many_lit, plain_lit,
+                "{name}: >2 resting detents must stay hidden at rest until hover/drag/snap"
             );
+            assert!(
+                !near(hover_many_lit, plain_lit, 12),
+                "{name}: >2 detents must reveal cleanly on hover: hover={hover_many_lit:?} plain={plain_lit:?}"
+            );
+            assert!(
+                !near(dense_lit, plain_lit, 20),
+                "{name}: > MAX_TICKS ({MAX_TICKS}) ticks must decimate cleanly instead of dropping to none"
+            );
+
+            // 2. Unlit inlaid dot at 0.5 (when norm = 0.20, so 0.5 sits on unfilled track)
+            //    inverts to bright arc colour with >= 40 luma contrast against the unfilled track.
+            let (_, px_unlit_plain) = render(0.20, None, 0.0);
+            let (_, px_unlit_active) = render(0.20, Some((&marks, true)), 0.0);
+            let unlit_plain = pixel(&px_unlit_plain, p_lit.x * 2.0, p_lit.y * 2.0);
+            let unlit_active = pixel(&px_unlit_active, p_lit.x * 2.0, p_lit.y * 2.0);
+            assert!(
+                luma(unlit_active) - luma(unlit_plain) >= 40.0,
+                "{name}: unlit active inlaid dot must contrast >= 40 luma against unfilled track: active={unlit_active:?} plain={unlit_plain:?}"
+            );
+
+            // 3. Rim hygiene: pixels strictly outside the rest track's outer edge must be 100%
+            //    identical with vs without ticks (zero sawtooth rim protrusion).
+            let outer_edge = rad * (style.ring + style.width * 0.5) + 1.0;
+            if outer_edge < rad {
+                for &at in &[0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+                    let p_rim = on_sweep(c, outer_edge, at);
+                    assert_eq!(
+                        pixel(&px_active, p_rim.x * 2.0, p_rim.y * 2.0),
+                        pixel(&px_plain, p_rim.x * 2.0, p_rim.y * 2.0),
+                        "{name}: ticks must never protrude beyond outer track rim at {at}"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn tick_decimation_is_symmetric_preserves_center_and_never_drops_above_max_ticks() {
+        // 1. 49 stops (e.g. +-24 st) and > MAX_TICKS (65, 129) collect cleanly without dropping.
+        for count in [21usize, 25, 33, 49, 64, 65, 129] {
+            let input: Vec<f32> = (0..count).map(|i| i as f32 / (count - 1) as f32).collect();
+            let (buf, len) = collect_ticks(&input);
+            let slice = &buf[..usize::from(len)];
+            assert!(
+                !slice.is_empty() && slice.len() <= MAX_TICKS,
+                "count={count}: got len {}",
+                slice.len()
+            );
+            if count % 2 == 1 {
+                assert!(
+                    slice.iter().any(|&v| (v - 0.5).abs() <= 1e-3),
+                    "count={count}: must preserve 0.5 center: {slice:?}"
+                );
+            }
+            assert!(
+                (slice[0] - 0.0).abs() <= 1e-3 && (slice[slice.len() - 1] - 1.0).abs() <= 1e-3,
+                "count={count}: must preserve endpoints: {slice:?}"
+            );
+            for i in 0..slice.len() {
+                let mirror = 1.0 - slice[slice.len() - 1 - i];
+                assert!(
+                    (slice[i] - mirror).abs() <= 1e-3,
+                    "count={count}: asymmetric at idx {i}: {slice:?}"
+                );
+            }
+        }
+
+        // 2. Uniform stride decimation enforces min_step while preserving symmetry and 0.5.
+        for (count, min_step) in [
+            (25usize, 6.0 / 100.0),
+            (33, 6.0 / 80.0),
+            (49, 4.5 / 84.8),
+            (49, 4.5 / 150.8),
+        ] {
+            let input: Vec<f32> = (0..count).map(|i| i as f32 / (count - 1) as f32).collect();
+            let mut out = [0.0_f32; MAX_TICKS];
+            let len = decimate_ticks(&input, min_step, &mut out);
+            let kept = &out[..len];
+            assert!(kept.len() >= 3, "count={count} min_step={min_step}");
+            assert!(
+                kept.iter().any(|&v| (v - 0.5).abs() <= 1e-3),
+                "must preserve 0.5 center: {kept:?}"
+            );
+            for w in kept.windows(2) {
+                assert!(
+                    w[1] - w[0] >= min_step - 1e-4,
+                    "gap {} < min_step {min_step} in {kept:?}",
+                    w[1] - w[0]
+                );
+            }
+            for i in 0..kept.len() {
+                let mirror = 1.0 - kept[kept.len() - 1 - i];
+                assert!(
+                    (kept[i] - mirror).abs() <= 1e-3,
+                    "asymmetric decimation at idx {i}: {kept:?}"
+                );
+            }
+        }
+
+        // 3. Non-uniform powers-of-two grid keeps spaced upper stops instead of collapsing to 1.
+        let pow2 = [
+            0.0_f32, 0.001, 0.002, 0.004, 0.008, 0.016, 0.031, 0.0625, 0.125, 0.25, 0.5, 1.0,
+        ];
+        let mut out = [0.0_f32; MAX_TICKS];
+        let len = decimate_ticks(&pow2, 0.06, &mut out);
+        let kept = &out[..len];
+        assert!(
+            kept.contains(&0.25) && kept.contains(&0.5) && kept.contains(&1.0),
+            "non-uniform grid must preserve spaced upper stops: {kept:?}"
+        );
+        assert!(kept.windows(2).all(|w| w[1] - w[0] >= 0.06 - 1e-4));
+        // 4. Uncentered dense grid above MAX_TICKS (e.g. 128 points without 0.5) preserves 1.0.
+        let uncentered_128: Vec<f32> = (0..128).map(|i| i as f32 / 127.0).collect();
+        let (buf_128, len_128) = collect_ticks(&uncentered_128);
+        let kept_128 = &buf_128[..usize::from(len_128)];
+        assert!(len_128 <= MAX_TICKS as u8);
+        assert_eq!(kept_128.first().copied(), Some(0.0));
+        assert_eq!(
+            kept_128.last().copied(),
+            Some(1.0),
+            "uncentered dense grid above MAX_TICKS must preserve trailing endpoint"
+        );
+    }
+
+    #[test]
+    fn knob_ticks_stay_stationary_on_hover_and_fade_at_bipolar_center_mark() {
+        let t = Tokens::studio();
+        let ticks_49: Vec<f32> = (0..49).map(|i| i as f32 / 48.0).collect();
+
+        let extract_cmds =
+            |style: KnobStyle, polarity: Polarity, hover: f32, ticks: &[f32], active: bool| {
+                let args = FaceArgs {
+                    style,
+                    polarity,
+                    modulation: None,
+                    mod_reach: None,
+                    glyph: None,
+                    norm: 0.65,
+                    hover,
+                    press: 0.0,
+                    focus: false,
+                    ticks: Ticks::new(ticks, active),
+                    ring: None,
+                };
+                let pal = resolve_face(&t, &args);
+                let key = face_key(&t, &args, &pal);
+                let el = face(&t, &args, &pal, key);
+                let morf::dsl::ElKind::Canvas(morf::dsl::CanvasContent::Keyed(_, cb)) = el.kind
+                else {
+                    panic!("expected keyed canvas");
+                };
+                (cb.0)(Rect::new(0.0, 0.0, 64.0, 64.0))
+            };
+
+        // 1. Inlaid dot count and geometry stay identical across hover = 0.0 vs hover = 1.0
+        //    (33 and 49 stops both decimate cleanly to the exact same density at 64 px).
+        let ticks_33: Vec<f32> = (0..33).map(|i| i as f32 / 32.0).collect();
+        for style in [KnobStyle::machined(), KnobStyle::studio()] {
+            let base_0 = extract_cmds(style, Polarity::Unipolar, 0.0, &[], false).len();
+            let with_0 = extract_cmds(style, Polarity::Unipolar, 0.0, &ticks_49, true);
+            let with_33 = extract_cmds(style, Polarity::Unipolar, 0.0, &ticks_33, true);
+            let base_1 = extract_cmds(style, Polarity::Unipolar, 1.0, &[], false).len();
+            let with_1 = extract_cmds(style, Polarity::Unipolar, 1.0, &ticks_49, true);
+            let dot_cmds_0 = &with_0[base_0..];
+            let dot_cmds_33 = &with_33[base_0..];
+            let dot_cmds_1 = &with_1[base_1..];
+            assert!(
+                dot_cmds_0.len() >= 13,
+                "49 ticks must draw decimated inlaid dots, got {}",
+                dot_cmds_0.len()
+            );
+            assert_eq!(
+                dot_cmds_0.len(),
+                dot_cmds_33.len(),
+                "33-stop and 49-stop grids must resolve to identical density at 64 px"
+            );
+            assert_eq!(
+                dot_cmds_0.len(),
+                dot_cmds_1.len(),
+                "hover must not pop inlaid dots in or out"
+            );
+            for (c0, c1) in dot_cmds_0.iter().zip(dot_cmds_1.iter()) {
+                let (Draw::Fill { path: p0, .. }, Draw::Fill { path: p1, .. }) = (c0, c1) else {
+                    panic!("expected Draw::Fill inlaid dot commands");
+                };
+                assert_eq!(p0, p1, "hover must not shift inlaid dot centres or radii");
+            }
+        }
+
+        // 2. Bipolar Floating knob draws the unified 1.5px center mark and edge-fades the 0.5 dot.
+        let uni_base = extract_cmds(KnobStyle::studio(), Polarity::Unipolar, 0.0, &[], false).len();
+        let uni_ticks = extract_cmds(
+            KnobStyle::studio(),
+            Polarity::Unipolar,
+            0.0,
+            &[0.25, 0.5, 0.75],
+            true,
+        )
+        .len()
+            - uni_base;
+        let bi_base = extract_cmds(KnobStyle::studio(), Polarity::Bipolar, 0.0, &[], false).len();
+        let bi_ticks = extract_cmds(
+            KnobStyle::studio(),
+            Polarity::Bipolar,
+            0.0,
+            &[0.25, 0.5, 0.75],
+            true,
+        )
+        .len()
+            - bi_base;
+        assert_eq!(uni_ticks, 3);
+        assert_eq!(
+            bi_ticks, 2,
+            "bipolar Floating knob must edge-fade the 0.5 dot where the unified center mark sits"
+        );
     }
 
     #[test]

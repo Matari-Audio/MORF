@@ -1279,10 +1279,11 @@ fn edit_triggers_and_edit_seed_stay_bracketed() {
 #[test]
 fn detents_snap_ticks_and_knob_style_change_pixels() {
     let t = Tokens::obsidian();
-    let ticks = [0.25_f32, 0.5, 0.75];
+    let landmarks = [0.25_f32, 0.75];
+    let many_ticks = [0.25_f32, 0.5, 0.75];
 
-    // 1. Knob with detents vs plain, and knob_style(Studio) vs Obsidian default.
-    let shot_knob = |style: Option<KnobStyle>, active: Option<bool>| {
+    // 1. Knob with 1-2 resting landmarks vs >2 resting detents (suppressed at rest) vs active.
+    let shot_knob = |style: Option<KnobStyle>, ticks: Option<(&[f32], bool)>| {
         let mut raw = 0.4_f32;
         let mut build = |ui: &mut Ui| {
             let mut v = Ranged::new("k", &mut raw, 0.0..=1.0);
@@ -1290,20 +1291,25 @@ fn detents_snap_ticks_and_knob_style_change_pixels() {
             if let Some(st) = style {
                 c = c.knob_style(st);
             }
-            if let Some(a) = active {
-                c = c.snap_ticks(&ticks, a);
+            if let Some((at, active)) = ticks {
+                c = c.snap_ticks(at, active);
             }
             page(c.el(ui, &t))
         };
         Host::new(&mut build).bench.render(1.0).data().to_vec()
     };
     let plain = shot_knob(None, None);
-    let with_detents = shot_knob(None, Some(false));
-    let with_active = shot_knob(None, Some(true));
+    let with_detents = shot_knob(None, Some((&landmarks, false)));
+    let with_many_rest = shot_knob(None, Some((&many_ticks, false)));
+    let with_active = shot_knob(None, Some((&many_ticks, true)));
     let studio_override = shot_knob(Some(KnobStyle::studio()), None);
     assert_ne!(
         plain, with_detents,
-        "knob detents must render visibly on donut ring"
+        "1-2 resting knob detents must render visibly on donut ring"
+    );
+    assert_eq!(
+        plain, with_many_rest,
+        ">2 resting knob detents must stay hidden at rest"
     );
     assert_ne!(
         with_detents, with_active,
@@ -1314,17 +1320,17 @@ fn detents_snap_ticks_and_knob_style_change_pixels() {
         "knob_style(Studio) must override Obsidian token default"
     );
 
-    // 2. Bar with detents vs active snap_ticks.
-    let shot_bar = |active: Option<bool>| {
+    // 2. Bar with 1-2 resting landmarks vs >2 resting detents (suppressed) vs active snap_ticks.
+    let shot_bar = |ticks: Option<(&[f32], bool)>| {
         let mut raw = 0.4_f32;
         let mut build = |ui: &mut Ui| {
             let mut v = Ranged::new("b", &mut raw, 0.0..=1.0);
             let mut c = bar_slider(&mut v).label("Freq");
-            if let Some(a) = active {
-                c = if a {
-                    c.snap_ticks(&ticks, true)
+            if let Some((at, active)) = ticks {
+                c = if active {
+                    c.snap_ticks(at, true)
                 } else {
-                    c.detents(&ticks)
+                    c.detents(at)
                 };
             }
             page(c.el(ui, &t))
@@ -1332,9 +1338,17 @@ fn detents_snap_ticks_and_knob_style_change_pixels() {
         Host::new(&mut build).bench.render(1.0).data().to_vec()
     };
     let b_plain = shot_bar(None);
-    let b_det = shot_bar(Some(false));
-    let b_act = shot_bar(Some(true));
-    assert_ne!(b_plain, b_det, "bar detents must render ticks");
+    let b_det = shot_bar(Some((&landmarks, false)));
+    let b_many_rest = shot_bar(Some((&many_ticks, false)));
+    let b_act = shot_bar(Some((&many_ticks, true)));
+    assert_ne!(
+        b_plain, b_det,
+        "1-2 resting bar landmarks must render ticks"
+    );
+    assert_eq!(
+        b_plain, b_many_rest,
+        ">2 resting bar detents must stay hidden at rest"
+    );
     assert_ne!(b_det, b_act, "bar active snap_ticks must highlight ticks");
 }
 
@@ -2513,5 +2527,125 @@ fn single_click_held_within_threshold_blocks_inline_edit_and_never_orphans_armed
         v.norm > 0.50,
         "drag after hold must move value, got {}",
         v.norm
+    );
+}
+
+#[test]
+fn bar_ticks_stay_below_text_skip_edges_and_bipolar_origin_and_reveal_on_hover() {
+    let t = Tokens::studio();
+    let ticks_25: Vec<f32> = (0..25).map(|i| i as f32 / 24.0).collect();
+
+    let render_bar = |bipolar: bool, ticks: Option<(&[f32], bool)>, hover_bar: bool| {
+        let mut raw = 0.35_f32;
+        let mut build = |ui: &mut Ui| {
+            let mut v = Ranged::new("b", &mut raw, 0.0..=1.0);
+            let mut c = bar_slider(&mut v).label("Mix").bipolar(bipolar).spread();
+            if let Some((at, active)) = ticks {
+                c = c.snap_ticks(at, active);
+            }
+            col([c.el(ui, &t).w(120.0)]).pad(16.0).w(200.0).h(80.0)
+        };
+        let mut h = Host::new(&mut build);
+        if hover_bar {
+            let p = h.centre("b");
+            for _ in 0..20 {
+                h.go(p, &mut build);
+            }
+        }
+        let r = h.bench.rect("b");
+        (r, h.bench.render(1.0))
+    };
+
+    let (r, px_plain) = render_bar(true, None, false);
+    let (_, px_active) = render_bar(true, Some((&ticks_25, true)), false);
+
+    // 1. Middle vertical band (30%..70% of bar height, where label/value text lives) must be
+    //    100% untouched by micro-notches (ticks clamped to bottom <= 22%).
+    let y_mid_lo = (r.y + r.h * 0.30).ceil() as u32;
+    let y_mid_hi = (r.y + r.h * 0.70).floor() as u32;
+    let x_lo = r.x.ceil() as u32;
+    let x_hi = (r.x + r.w).floor() as u32;
+    for y in y_mid_lo..=y_mid_hi {
+        for x in x_lo..x_hi {
+            assert_eq!(
+                px_active.pixel(x, y),
+                px_plain.pixel(x, y),
+                "bar micro-notch collided with middle text band at ({x}, {y}) in {r:?}"
+            );
+        }
+    }
+
+    // 2. Edge ticks (0.0 and 1.0) and bipolar origin (0.5) must NOT draw extra marks at bottom.
+    let y_bot = (r.y + r.h - 2.0) as u32;
+    for at in [0.0_f32, 0.5, 1.0] {
+        let x = ((r.x + at * r.w).round() as u32).clamp(x_lo, x_hi - 1);
+        assert_eq!(
+            px_active.pixel(x, y_bot),
+            px_plain.pixel(x, y_bot),
+            "edge/origin tick at {at} must be skipped (x={x}, y={y_bot})"
+        );
+    }
+
+    // 3. Interior decimated ticks (e.g. 0.75) DO render crisply along the bottom edge, and every
+    //    notch is pixel-snapped to exact 2 device pixels wide at 2x (zero 3-px subpixel smear!).
+    let x_q = (r.x + 0.75 * r.w - 0.5).round() as u32;
+    assert_ne!(
+        px_active.pixel(x_q, y_bot),
+        px_plain.pixel(x_q, y_bot),
+        "interior snap tick at 0.75 must render cleanly along bottom edge"
+    );
+
+    let (r2, px_plain_2x, px_active_2x) = {
+        let render_2x = |ticks: Option<(&[f32], bool)>| {
+            let mut raw = 0.35_f32;
+            let mut build = |ui: &mut Ui| {
+                let mut v = Ranged::new("b2", &mut raw, 0.0..=1.0);
+                let mut c = bar_slider(&mut v).label("Mix").spread();
+                if let Some((at, active)) = ticks {
+                    c = c.snap_ticks(at, active);
+                }
+                col([c.el(ui, &t).w(116.0)]).pad(16.0).w(200.0).h(80.0)
+            };
+            let mut h = Host::new(&mut build);
+            (h.bench.rect("b2"), h.bench.render(2.0))
+        };
+        let (r2, p0) = render_2x(None);
+        let (_, p1) = render_2x(Some((&ticks_25, true)));
+        (r2, p0, p1)
+    };
+    let y2 = ((r2.y + r2.h) * 2.0 - 2.0) as u32;
+    let mut run = 0u32;
+    let mut notch_widths = Vec::new();
+    for x in (r2.x * 2.0).ceil() as u32..(r2.x * 2.0 + r2.w * 2.0).floor() as u32 {
+        if px_active_2x.pixel(x, y2) != px_plain_2x.pixel(x, y2) {
+            run += 1;
+        } else if run > 0 {
+            notch_widths.push(run);
+            run = 0;
+        }
+    }
+    if run > 0 {
+        notch_widths.push(run);
+    }
+    assert!(
+        !notch_widths.is_empty() && notch_widths.iter().all(|&w| w == 2),
+        "every bar notch must be exactly 2 device px wide at 2x (pixel-snapped): {notch_widths:?}"
+    );
+
+    // 4. >2 resting detents stay hidden at rest and reveal on hover.
+    let detents_5 = [0.15_f32, 0.30, 0.50, 0.70, 0.85];
+    let (_, px_uni_plain) = render_bar(false, None, false);
+    let (_, px_uni_idle_5) = render_bar(false, Some((&detents_5, false)), false);
+    let (_, px_uni_hov_plain) = render_bar(false, None, true);
+    let (_, px_uni_hov_5) = render_bar(false, Some((&detents_5, false)), true);
+    assert_eq!(
+        px_uni_idle_5.data(),
+        px_uni_plain.data(),
+        ">2 resting detents must be suppressed on idle bar"
+    );
+    assert_ne!(
+        px_uni_hov_5.data(),
+        px_uni_hov_plain.data(),
+        ">2 detents must reveal cleanly on hovered bar"
     );
 }
