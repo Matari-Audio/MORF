@@ -928,23 +928,22 @@ impl PluginWindowManager {
         let (pw, ph) = native.size();
         let lw = ((f64::from(pw) / scale).round().max(1.0)) as u32;
         let lh = ((f64::from(ph) / scale).round().max(1.0)) as u32;
-        let mut editor = MorfEditor::from_window(
+        let editor = build_child_editor(
             native,
             lw,
             lh,
             scale,
             granted,
-            DynView::plain(Box::new(view)),
-        )
-        .map_err(|_| WindowRefused::Platform)?;
-        editor.set_declared_min_size(request.min_size);
+            request.min_size,
+            Box::new(view),
+        )?;
         let raw = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         let id = WindowId::new(raw).ok_or(WindowRefused::Platform)?;
         self.windows.push(ChildWindow {
             id,
             backdrop: granted,
-            editor: Box::new(editor),
+            editor,
             last_size: (lw, lh),
             embedded_wake_attached: false,
             #[cfg(target_os = "macos")]
@@ -1541,6 +1540,24 @@ pub(crate) fn step_windows<V: View>(
     active
 }
 
+#[inline(never)]
+fn build_child_editor(
+    native: NativeWindow,
+    lw: u32,
+    lh: u32,
+    scale: f64,
+    granted: Backdrop,
+    min_size: (u32, u32),
+    view: Box<dyn View>,
+) -> Result<Box<MorfEditor<DynView>>, WindowRefused> {
+    let mut editor = Box::new(
+        MorfEditor::from_window(native, lw, lh, scale, granted, DynView::plain(view))
+            .map_err(|_| WindowRefused::Platform)?,
+    );
+    editor.set_declared_min_size(min_size);
+    Ok(editor)
+}
+
 pub(crate) type BuiltEditorState = (
     Box<MorfEditor<DynView>>,
     PluginWindowManager,
@@ -1548,49 +1565,53 @@ pub(crate) type BuiltEditorState = (
     (u32, u32),
 );
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper plumbing editor open options, HostBounds, and docking state into MorfEditor"
-)]
-pub(crate) fn build_editor_state_full(
+/// Editor geometry, scaling, and docking configuration for [`build_editor_state`].
+pub(crate) struct EditorOpenConfig {
+    pub(crate) size: (u32, u32),
+    pub(crate) min: (u32, u32),
+    pub(crate) max: Option<(u32, u32)>,
+    pub(crate) scale: f64,
+    pub(crate) host_scale_override: Option<f64>,
+    pub(crate) host_bounds: Option<morf::HostBounds>,
+    pub(crate) bounds_handle: EditorBoundsHandle,
+    pub(crate) dock: Option<crate::dock::EditorDock>,
+    pub(crate) is_top_level: bool,
+    pub(crate) embedded_dock_stub: bool,
+}
+
+pub(crate) fn build_editor_state(
     win: NativeWindow,
-    size: (u32, u32),
-    min: (u32, u32),
-    max: Option<(u32, u32)>,
-    scale: f64,
-    host_scale_override: Option<f64>,
-    host_bounds: Option<morf::HostBounds>,
-    bounds_handle: Option<&EditorBoundsHandle>,
-    dock: Option<crate::dock::EditorDock>,
-    is_top_level: bool,
-    embedded_dock_stub: bool,
+    cfg: &EditorOpenConfig,
     context: PluginContext,
     build: &BuildView,
 ) -> Result<BuiltEditorState, WindowError> {
     let is_docked = win.dock_edge().is_some();
     let caps = win.window_caps();
-    let eff_scale = host_scale_override.unwrap_or(scale);
-    let eff_min = bounds_handle.map_or(min, |bh| {
-        let dyn_min = bh.effective_min_size();
-        (min.0.max(dyn_min.0), min.1.max(dyn_min.1))
-    });
-    let eff_max = max.map(|(mw, mh)| (mw.max(eff_min.0), mh.max(eff_min.1)));
+    let eff_scale = cfg.host_scale_override.unwrap_or(cfg.scale);
+    let dyn_min = cfg.bounds_handle.effective_min_size();
+    let eff_min = (cfg.min.0.max(dyn_min.0), cfg.min.1.max(dyn_min.1));
+    let eff_max = cfg
+        .max
+        .map(|(mw, mh)| (mw.max(eff_min.0), mh.max(eff_min.1)));
     let wa = win
         .work_area_for_scale(eff_scale)
         .map(|(_, _, w, h)| (w, h));
     let init_size = if is_docked {
-        size
+        cfg.size
     } else {
-        clamp_size_to_bounds(size, eff_min, eff_max, wa)
+        clamp_size_to_bounds(cfg.size, eff_min, eff_max, wa)
     };
-    let win_handle = EditorWindows::new_with_dock(caps, dock.clone());
+    let win_handle = EditorWindows::new_with_dock(caps, cfg.dock.clone());
     let granted = win.granted_backdrop();
     let wh_for_build = win_handle.clone();
     let host_for_xkb = context.clone();
     let host_for_scale = context.clone();
     let host_for_resize = context.clone();
     let self_resize_cell = win_handle.self_resize_cell();
-    let user_scale = bounds_handle.and_then(EditorBoundsHandle::user_scale_override);
+    let user_scale = cfg.bounds_handle.user_scale_override();
+    let (host_bounds, is_top_level, embedded_dock_stub) =
+        (cfg.host_bounds, cfg.is_top_level, cfg.embedded_dock_stub);
+    let dock = cfg.dock.clone();
     // A docked strip is too thin for the card; the embedded editor shows it.
     let updates = (!is_docked)
         .then(UpdatePrompt::for_current_plugin)
@@ -1603,7 +1624,7 @@ pub(crate) fn build_editor_state_full(
         init_size.0,
         init_size.1,
         eff_scale,
-        host_scale_override,
+        cfg.host_scale_override,
         granted,
         win_handle.compute(),
         move |_| {
@@ -1928,16 +1949,7 @@ impl Drop for EmbeddedSlot {
 
 struct OpenOpts {
     title: String,
-    size: (u32, u32),
-    min: (u32, u32),
-    max: Option<(u32, u32)>,
-    scale: f64,
-    host_scale_override: Option<f64>,
-    host_bounds: Option<morf::HostBounds>,
-    bounds_handle: EditorBoundsHandle,
-    dock_ctrl: Option<crate::dock::EditorDock>,
-    is_top_level: bool,
-    embedded_dock_stub: bool,
+    editor: EditorOpenConfig,
     dock: Option<DockOptions>,
     backdrop: Backdrop,
     headless_work_area: Option<(i32, i32, u32, u32)>,
@@ -2831,19 +2843,39 @@ impl PluginEditor {
         }
     }
 
-    fn open_opts(&self, title: String) -> OpenOpts {
-        OpenOpts {
-            title,
+    fn editor_open_config(&self, is_top_level: bool) -> EditorOpenConfig {
+        // Never leak DAW host_scale_override into top-level floating or docked OS windows:
+        // top-level windows adopt their target monitor's native OS DPI.
+        let (scale, host_scale_override) = if is_top_level {
+            (
+                if self.host_scale_override.is_some() {
+                    1.0
+                } else {
+                    self.scale
+                },
+                None,
+            )
+        } else {
+            (self.scale, self.host_scale_override)
+        };
+        EditorOpenConfig {
             size: self.size,
             min: self.min,
             max: self.max,
-            scale: self.scale,
-            host_scale_override: self.host_scale_override,
+            scale,
+            host_scale_override,
             host_bounds: self.host_bounds,
             bounds_handle: self.bounds_handle.clone(),
-            dock_ctrl: self.active_dock_controller(),
-            is_top_level: false,
-            embedded_dock_stub: self.docking.is_some(),
+            dock: self.active_dock_controller(),
+            is_top_level,
+            embedded_dock_stub: !is_top_level && self.docking.is_some(),
+        }
+    }
+
+    fn open_opts(&self, title: String, is_top_level: bool) -> OpenOpts {
+        OpenOpts {
+            title,
+            editor: self.editor_open_config(is_top_level),
             dock: None,
             backdrop: self.backdrop,
             headless_work_area: None,
@@ -2852,17 +2884,16 @@ impl PluginEditor {
         }
     }
 
-    fn top_level_open_opts(&self, title: String) -> OpenOpts {
-        let mut opts = self.open_opts(title);
-        // Never leak DAW host_scale_override into top-level floating or docked OS windows:
-        // top-level windows adopt their target monitor's native OS DPI.
-        if self.host_scale_override.is_some() {
-            opts.scale = 1.0;
+    fn activate(&mut self, editor: ActiveEditor, wake: WakeHandle, context: PluginContext) {
+        self.wake_slot.set(Some(wake.clone()));
+        self.active_ctx = Some(context);
+        if let Some(hook) = &self.on_wake {
+            hook(Some(wake));
         }
-        opts.host_scale_override = None;
-        opts.is_top_level = true;
-        opts.embedded_dock_stub = false;
-        opts
+        self.active = Some(editor);
+        let _ = self.lifecycle.mark_created();
+        let _ = self.lifecycle.mark_attached();
+        let _ = self.lifecycle.set_visible(true);
     }
 
     /// Explicit host view lifecycle state (`created`, `attached`, `visible`, `destroyed`,
@@ -2903,28 +2934,30 @@ impl PluginEditor {
     ) {
         self.close();
         self.sync_docking_spec();
-        let ctx_for_dock = context.clone();
-        let mut opts = self.open_opts(self.title.to_owned());
-        (opts.headless_work_area, opts.headless_caps) = (work_area, caps);
-        self.open_threaded(ParentWindow::Headless, context, opts);
-        if let (Some(dock), Some(ActiveEditor::Threaded { wake, .. })) =
-            (&self.docking, &self.active)
-        {
-            dock.shared.on_embedded_open(
-                &ctx_for_dock,
-                crate::dock::HostDisplayBackend::Headless,
-                self.size,
-                wake.clone(),
-            );
-        }
+        self.open_threaded(
+            ParentWindow::Headless,
+            context,
+            OpenOpts {
+                headless_work_area: work_area,
+                headless_caps: caps,
+                ..self.open_opts(self.title.to_owned(), false)
+            },
+            Some(crate::dock::HostDisplayBackend::Headless),
+        );
     }
 
-    fn open_threaded(&mut self, parent: ParentWindow, context: PluginContext, opts: OpenOpts) {
+    fn open_threaded(
+        &mut self,
+        parent: ParentWindow,
+        context: PluginContext,
+        opts: OpenOpts,
+        dock_backend: Option<crate::dock::HostDisplayBackend>,
+    ) {
         let ctx_for_close = context.clone();
         context.set_editor_waker(Some(self.wake_slot.waker()));
         let mailbox = Arc::new(EditorMailbox::new_with_bounds(
-            opts.size,
-            Some(opts.bounds_handle.clone()),
+            opts.editor.size,
+            Some(opts.editor.bounds_handle.clone()),
         ));
         {
             let mut c = lock_unpoison(&mailbox.cold);
@@ -2945,7 +2978,7 @@ impl PluginEditor {
             .spawn(move || {
                 let _exit = ThreadExitSignal(done_worker);
                 let run_editor = || {
-                    let (pw, ph) = phys_size(opts.size, opts.scale);
+                    let (pw, ph) = phys_size(opts.editor.size, opts.editor.scale);
                     let win_opts = WindowOpenOptions {
                         dock: opts.dock.clone(),
                         backdrop: opts.backdrop,
@@ -2962,21 +2995,8 @@ impl PluginEditor {
                                 }
                                 mb.dock_reserved
                                     .store(win.is_dock_reserved(), Ordering::Release);
-                                let (mut ed, mut mgr, win_handle, _) = build_editor_state_full(
-                                    win,
-                                    opts.size,
-                                    opts.min,
-                                    opts.max,
-                                    opts.scale,
-                                    opts.host_scale_override,
-                                    opts.host_bounds,
-                                    Some(&opts.bounds_handle),
-                                    opts.dock_ctrl.clone(),
-                                    opts.is_top_level,
-                                    opts.embedded_dock_stub,
-                                    context,
-                                    &*build,
-                                )?;
+                                let (mut ed, mut mgr, win_handle, _) =
+                                    build_editor_state(win, &opts.editor, context, &*build)?;
                                 mb.apply_to(&mut ed, &mut mgr);
                                 mb.publish_live(&ed, mgr.count());
                                 let _ = tx.send(ed.wake_handle());
@@ -3039,20 +3059,21 @@ impl PluginEditor {
                 return;
             }
         };
-        self.wake_slot.set(Some(wake.clone()));
-        self.active_ctx = Some(ctx_for_close);
-        if let Some(hook) = &self.on_wake {
-            hook(Some(wake.clone()));
-        }
-        self.active = Some(ActiveEditor::Threaded {
-            mailbox,
+        let wake_for_dock = wake.clone();
+        self.activate(
+            ActiveEditor::Threaded {
+                mailbox,
+                wake: wake.clone(),
+                thread,
+                done,
+            },
             wake,
-            thread,
-            done,
-        });
-        let _ = self.lifecycle.mark_created();
-        let _ = self.lifecycle.mark_attached();
-        let _ = self.lifecycle.set_visible(true);
+            ctx_for_close.clone(),
+        );
+        if let (Some(dock), Some(backend)) = (&self.docking, dock_backend) {
+            dock.shared
+                .on_embedded_open(&ctx_for_close, backend, self.size, wake_for_dock);
+        }
     }
 
     #[cfg(test)]
@@ -3083,35 +3104,8 @@ impl PluginEditor {
         }
         let ctx_for_dock = context.clone();
         context.set_editor_waker(Some(self.wake_slot.waker()));
-        let eff_scale = if is_top_level && self.host_scale_override.is_some() {
-            1.0
-        } else {
-            self.scale
-        };
-        let eff_host_override = if is_top_level {
-            None
-        } else {
-            self.host_scale_override
-        };
-        let dock_ctrl = self.active_dock_controller();
-        let embedded_stub = !is_top_level && self.docking.is_some();
-        let state = win.and_then(|w| {
-            build_editor_state_full(
-                w,
-                self.size,
-                self.min,
-                self.max,
-                eff_scale,
-                eff_host_override,
-                self.host_bounds,
-                Some(&self.bounds_handle),
-                dock_ctrl,
-                is_top_level,
-                embedded_stub,
-                context,
-                &*self.build,
-            )
-        });
+        let cfg = self.editor_open_config(is_top_level);
+        let state = win.and_then(|w| build_editor_state(w, &cfg, context, &*self.build));
         let (mut ed, mgr, win_handle, init_size) = match state {
             Ok(s) => s,
             Err(e) => {
@@ -3159,15 +3153,11 @@ impl PluginEditor {
             },
             mailbox,
         );
-        self.wake_slot.set(Some(wake.clone()));
-        self.active_ctx = Some(ctx_for_dock.clone());
-        if let Some(hook) = &self.on_wake {
-            hook(Some(wake.clone()));
-        }
-        self.active = Some(ActiveEditor::Embedded(slot));
-        let _ = self.lifecycle.mark_created();
-        let _ = self.lifecycle.mark_attached();
-        let _ = self.lifecycle.set_visible(true);
+        self.activate(
+            ActiveEditor::Embedded(slot),
+            wake.clone(),
+            ctx_for_dock.clone(),
+        );
         if !is_top_level && let Some(dock) = &self.docking {
             dock.shared.set_display_scale(os_scale);
             dock.shared
@@ -3175,11 +3165,12 @@ impl PluginEditor {
         }
     }
 
-    fn open_floating_parent(
+    pub(crate) fn open_top_level_parent(
         &mut self,
         parent: ParentWindow,
         context: PluginContext,
         title: &str,
+        dock: Option<DockOptions>,
         work_area: Option<(i32, i32, u32, u32)>,
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
@@ -3188,173 +3179,14 @@ impl PluginEditor {
         if let Some(hook) = &self.dynamic_backdrop {
             self.backdrop = hook();
         }
-        let mut opts = self.top_level_open_opts(title.to_owned());
-        opts.headless_work_area = work_area;
-        opts.on_native_close = Some(closed);
-        self.open_threaded(parent, context, opts);
-        let ok = self.is_open();
-        self.notify_top_level_open(ok);
-        ok
-    }
-
-    /// Opens a top-level floating OS window using the native backend for the current OS
-    /// (Wayland with X11 fallback on Linux, Win32 top-level window on Windows, AppKit
-    /// `NSPanel` via `ParentWindow::AppKit(0)` on macOS), never leaking DAW `host_scale_override`.
-    pub fn open_floating(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-                && self.open_floating_wayland(context.clone(), title, Arc::clone(&closed))
-            {
-                return true;
-            }
-            self.open_floating_x11(context, title, closed)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.open_floating_win32(context, title, closed)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            self.open_floating_macos(context, title, closed)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-        {
-            self.open_floating_headless(context, title, closed)
-        }
-    }
-
-    /// Opens a top-level Win32 floating window (`ParentWindow::Win32(0)`).
-    pub fn open_floating_win32(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        self.open_floating_parent(ParentWindow::Win32(0), context, title, None, closed)
-    }
-
-    /// Opens a top-level macOS AppKit floating panel (`ParentWindow::AppKit(0)`).
-    pub fn open_floating_macos(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        self.close();
-        self.sync_user_scale();
-        if let Some(hook) = &self.dynamic_backdrop {
-            self.backdrop = hook();
-        }
-        let win = NativeWindow::open_with_options(
-            ParentWindow::AppKit(0),
-            self.size.0,
-            self.size.1,
-            title,
-            WindowOpenOptions {
-                dock: None,
-                backdrop: self.backdrop,
-                ..WindowOpenOptions::default()
-            },
-        );
-        self.open_embedded_window_full(
-            win,
-            context,
-            true,
-            crate::dock::HostDisplayBackend::DefaultOs,
-            Some(closed),
-        );
-        let ok = self.is_open();
-        self.notify_top_level_open(ok);
-        ok
-    }
-
-    /// Opens a headless top-level floating editor (never inheriting DAW `host_scale_override`).
-    pub fn open_floating_headless(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        self.open_floating_headless_with(context, title, None, closed)
-    }
-
-    pub(crate) fn open_floating_headless_with(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        work_area: Option<(i32, i32, u32, u32)>,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        self.open_floating_parent(ParentWindow::Headless, context, title, work_area, closed)
-    }
-
-    fn open_docked_parent(
-        &mut self,
-        parent: ParentWindow,
-        context: PluginContext,
-        title: &str,
-        dock: DockOptions,
-        work_area: Option<(i32, i32, u32, u32)>,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        self.close();
-        self.sync_user_scale();
-        if let Some(hook) = &self.dynamic_backdrop {
-            self.backdrop = hook();
-        }
-        let mut opts = self.top_level_open_opts(title.to_owned());
-        opts.dock = Some(dock);
-        opts.headless_work_area = work_area;
-        opts.on_native_close = Some(closed);
-        self.open_threaded(parent, context, opts);
-        let ok = self.is_open();
-        self.notify_top_level_open(ok);
-        ok
-    }
-
-    /// Opens a top-level docked editor strip using the native backend for the current OS.
-    /// On Linux, tries Wayland first when `WAYLAND_DISPLAY` is non-empty and falls back to X11.
-    pub fn open_docked(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        dock: DockOptions,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-                && self.open_docked_wayland(
-                    context.clone(),
-                    title,
-                    dock.clone(),
-                    Arc::clone(&closed),
-                )
-            {
-                return true;
-            }
-            self.open_docked_x11(context, title, dock, closed)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.open_docked_parent(ParentWindow::Win32(0), context, title, dock, None, closed)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            self.close();
+        if matches!(parent, ParentWindow::AppKit(_)) {
             let win = NativeWindow::open_with_options(
-                ParentWindow::AppKit(0),
+                parent,
                 self.size.0,
                 self.size.1,
                 title,
                 WindowOpenOptions {
-                    dock: Some(dock),
+                    dock,
                     backdrop: self.backdrop,
                     ..WindowOpenOptions::default()
                 },
@@ -3366,12 +3198,98 @@ impl PluginEditor {
                 crate::dock::HostDisplayBackend::DefaultOs,
                 Some(closed),
             );
-            self.is_open()
+        } else {
+            self.open_threaded(
+                parent,
+                context,
+                OpenOpts {
+                    dock,
+                    headless_work_area: work_area,
+                    on_native_close: Some(closed),
+                    ..self.open_opts(title.to_owned(), true)
+                },
+                None,
+            );
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-        {
-            self.open_docked_headless(context, title, dock, None, closed)
+        let ok = self.is_open();
+        self.notify_top_level_open(ok);
+        ok
+    }
+
+    pub(crate) fn open_top_level(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        dock: Option<DockOptions>,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        for &parent in crate::standalone::native_top_level_parents() {
+            if self.open_top_level_parent(
+                parent,
+                context.clone(),
+                title,
+                dock.clone(),
+                None,
+                Arc::clone(&closed),
+            ) {
+                return true;
+            }
         }
+        false
+    }
+
+    /// Opens a top-level floating OS window using the native backend for the current OS
+    /// (Wayland with X11 fallback on Linux, Win32 top-level window on Windows, AppKit
+    /// `NSPanel` via `ParentWindow::AppKit(0)` on macOS), never leaking DAW `host_scale_override`.
+    pub fn open_floating(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.open_top_level(context, title, None, closed)
+    }
+
+    /// Opens a top-level Win32 floating window (`ParentWindow::Win32(0)`).
+    pub fn open_floating_win32(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.open_top_level_parent(ParentWindow::Win32(0), context, title, None, None, closed)
+    }
+
+    /// Opens a top-level macOS AppKit floating panel (`ParentWindow::AppKit(0)`).
+    pub fn open_floating_macos(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.open_top_level_parent(ParentWindow::AppKit(0), context, title, None, None, closed)
+    }
+
+    /// Opens a headless top-level floating editor (never inheriting DAW `host_scale_override`).
+    pub fn open_floating_headless(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.open_top_level_parent(ParentWindow::Headless, context, title, None, None, closed)
+    }
+
+    /// Opens a top-level docked editor strip using the native backend for the current OS.
+    /// On Linux, tries Wayland first when `WAYLAND_DISPLAY` is non-empty and falls back to X11.
+    pub fn open_docked(
+        &mut self,
+        context: PluginContext,
+        title: &str,
+        dock: DockOptions,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        self.open_top_level(context, title, Some(dock), closed)
     }
 
     /// Opens a top-level docked editor strip on Wayland (`zwlr_layer_shell_v1` with `xdg_toplevel` fallback).
@@ -3382,7 +3300,14 @@ impl PluginEditor {
         dock: DockOptions,
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
-        self.open_docked_parent(ParentWindow::Wayland(0), context, title, dock, None, closed)
+        self.open_top_level_parent(
+            ParentWindow::Wayland(0),
+            context,
+            title,
+            Some(dock),
+            None,
+            closed,
+        )
     }
 
     /// Opens a top-level docked editor strip on X11 (`_NET_WM_WINDOW_TYPE_DOCK` + `_NET_WM_STRUT_PARTIAL`).
@@ -3393,7 +3318,14 @@ impl PluginEditor {
         dock: DockOptions,
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
-        self.open_docked_parent(ParentWindow::X11(0), context, title, dock, None, closed)
+        self.open_top_level_parent(
+            ParentWindow::X11(0),
+            context,
+            title,
+            Some(dock),
+            None,
+            closed,
+        )
     }
 
     /// Opens a headless docked editor strip (for integration testing with optional custom work area).
@@ -3405,11 +3337,11 @@ impl PluginEditor {
         work_area: Option<(i32, i32, u32, u32)>,
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
-        self.open_docked_parent(
+        self.open_top_level_parent(
             ParentWindow::Headless,
             context,
             title,
-            dock,
+            Some(dock),
             work_area,
             closed,
         )
@@ -3567,7 +3499,7 @@ impl Editor for PluginEditor {
         title: &str,
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
-        self.open_floating_parent(ParentWindow::X11(0), context, title, None, closed)
+        self.open_top_level_parent(ParentWindow::X11(0), context, title, None, None, closed)
     }
     fn supports_floating_wayland(&self) -> bool {
         cfg!(target_os = "linux")
@@ -3578,7 +3510,7 @@ impl Editor for PluginEditor {
         title: &str,
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
-        self.open_floating_parent(ParentWindow::Wayland(0), context, title, None, closed)
+        self.open_top_level_parent(ParentWindow::Wayland(0), context, title, None, None, closed)
     }
     fn set_floating_title(&mut self, title: &str) {
         if let Some(ActiveEditor::Threaded { mailbox, wake, .. }) = &self.active {
@@ -3748,15 +3680,8 @@ impl Editor for PluginEditor {
         let Some(parent) = parent_window(parent) else {
             return eprintln!("{}: unsupported parent window handle", self.title);
         };
-        let ctx_for_dock = context.clone();
-        let opts = self.open_opts(self.title.to_owned());
-        self.open_threaded(parent, context, opts);
-        if let (Some(dock), Some(ActiveEditor::Threaded { wake, .. })) =
-            (&self.docking, &self.active)
-        {
-            dock.shared
-                .on_embedded_open(&ctx_for_dock, host_backend, self.size, wake.clone());
-        }
+        let opts = self.open_opts(self.title.to_owned(), false);
+        self.open_threaded(parent, context, opts, Some(host_backend));
     }
 
     fn close(&mut self) {

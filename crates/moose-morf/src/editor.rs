@@ -1635,6 +1635,12 @@ fn init_gpu_with_probe<S: SentinelStore>(
     }
 }
 
+fn display_metrics(window: &NativeWindow, scale: f64) -> (u32, u32) {
+    let hz = window.refresh_hz().round().clamp(0.0, f64::from(u32::MAX)) as u32;
+    let scale_pct = (scale * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+    (hz, scale_pct)
+}
+
 const fn to_native_surface(h: RawSurfaceHandle) -> NativeSurface {
     match h {
         RawSurfaceHandle::Xlib { display, window } => NativeSurface::Xlib { display, window },
@@ -2079,8 +2085,7 @@ impl<V: View> MorfEditor<V> {
             && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu
             && has_native_surface
             && !surface_ready;
-        let display_hz = window.refresh_hz().round().clamp(0.0, f64::from(u32::MAX)) as u32;
-        let display_scale_pct = (scale * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        let (display_hz, display_scale_pct) = display_metrics(&window, scale);
         let (gpu_surface_attached, initial_attach_retry) = if gpu_force_cpu
             || gpu.capabilities().backend == GpuActiveBackend::ParallelCpu
             || deferred_gpu_attach
@@ -3070,18 +3075,7 @@ impl<V: View> MorfEditor<V> {
                 if want_gpu && require_gpu {
                     return Err(WindowError::PresentFailed);
                 }
-                let _stage = probe.enter_static_stage(WatchdogStage::UiPresent);
-                // Detach live Win32/Metal/Wayland GPU surfaces BEFORE `present_cpu()` so:
-                // - Win32 GDI `StretchDIBits` is not occluded behind a live DXGI swapchain
-                // - macOS `setContents(cg_image)` is never drawn onto a live `CAMetalLayer`
-                // - Wayland destroys `VkSwapchainKHR`/`VkSurfaceKHR` before committing `wl_shm`
-                self.detach_gpu_surface_for_cpu_fallback(None);
-                if self.has_live_wayland_gpu_surface() {
-                    // Defense-in-depth protocol guard: never commit `wl_shm` while a Wayland
-                    // surface is still attached to a live GPU swapchain.
-                    return Ok(false);
-                }
-                self.present_cpu()?;
+                self.present_cpu_after_detach()?;
             }
             if !self.first_frame_reported {
                 self.first_frame_reported = true;
@@ -3105,6 +3099,16 @@ impl<V: View> MorfEditor<V> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Detaches any live Win32/Metal/Wayland GPU surface before CPU presentation so GDI,
+    /// `CALayer`, or `wl_shm` never collides with an attached swapchain.
+    fn present_cpu_after_detach(&mut self) -> Result<(), WindowError> {
+        let probe = self.ui_probe.clone();
+        let _stage = probe.enter_static_stage(WatchdogStage::UiPresent);
+        self.detach_gpu_surface_for_cpu_fallback(None);
+        debug_assert!(!self.has_live_wayland_gpu_surface());
+        self.present_cpu()
     }
 
     /// Rasterizes the scene on the CPU if the last pass only diffed it, enforces the
@@ -3191,6 +3195,14 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
+    fn record_display_info(&self, mode: &str) {
+        let (hz, scale_pct) = display_metrics(&self.window, self.scale);
+        match &self.diag_session {
+            Some(s) => s.record_display_info(mode, hz, scale_pct),
+            None => moose_core::diagnostics::record_display_info(mode, hz, scale_pct),
+        }
+    }
+
     /// Detaches any attached GPU swapchain surface so CPU presentation can take over cleanly
     /// without leaving `gpu_surface_attached` latched.
     fn detach_surface_inner(&mut self, reason: &str, record_failure: bool) {
@@ -3204,17 +3216,7 @@ impl<V: View> MorfEditor<V> {
                 self.record_gpu_failure("gpu.surface_detached", reason);
             }
             if (record_failure || self.gpu_force_cpu) && self.raw_surface_handle().is_some() {
-                let hz = self
-                    .window
-                    .refresh_hz()
-                    .round()
-                    .clamp(0.0, f64::from(u32::MAX)) as u32;
-                let scale_pct = (self.scale * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
-                if let Some(session) = &self.diag_session {
-                    session.record_display_info("Software", hz, scale_pct);
-                } else {
-                    moose_core::diagnostics::record_display_info("Software", hz, scale_pct);
-                }
+                self.record_display_info("Software");
                 self.record_software_render("runtime.surface_detached", reason);
             }
             self.sync_compute_handle();
@@ -3255,6 +3257,56 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
+    /// Records a `DeviceLost` failure against both the short `GpuRetryGate` budget and the
+    /// cross-rebuild cap (`MAX_CONSECUTIVE_DEVICE_LOSS_REBUILDS`), retiring once either exhausts.
+    fn record_device_loss(&mut self, now: Instant) -> GpuRecoveryAction {
+        self.consecutive_device_losses = self.consecutive_device_losses.saturating_add(1);
+        self.device_loss_stable_frames = 0;
+        self.device_loss_recovered_at = None;
+        let action = self
+            .gpu
+            .record_submit_failure(GpuErrorClass::DeviceLost, now);
+        if self.consecutive_device_losses >= MAX_CONSECUTIVE_DEVICE_LOSS_REBUILDS {
+            // Exhaust remaining retry-gate attempts in one place until GpuRetryGate::retire lands.
+            for _ in self.gpu.retry_gate().attempts()..self.gpu.retry_gate().max_attempts() {
+                let _ = self
+                    .gpu
+                    .record_submit_failure(GpuErrorClass::DeviceLost, now);
+            }
+            return GpuRecoveryAction::RetireToCpuFallback;
+        }
+        action
+    }
+
+    fn retire_gpu_to_cpu(&mut self, detach_reason: Option<&str>) {
+        self.gpu_surface_needs_reattach = false;
+        self.gpu_force_cpu = true;
+        if let Some(reason) = detach_reason {
+            self.detach_gpu_surface(reason);
+        }
+    }
+
+    fn note_gpu_stable_frame(&mut self) {
+        if self.consecutive_device_losses == 0 {
+            return;
+        }
+        self.device_loss_stable_frames = self.device_loss_stable_frames.saturating_add(1);
+        let stable_by_time = self
+            .device_loss_recovered_at
+            .is_some_and(|t| t.elapsed() >= DEVICE_LOSS_STABLE_WINDOW);
+        if self.device_loss_stable_frames >= DEVICE_LOSS_STABLE_FRAMES || stable_by_time {
+            self.consecutive_device_losses = 0;
+            self.device_loss_stable_frames = 0;
+            self.device_loss_recovered_at = None;
+        }
+    }
+
+    fn reset_encoder_gpu_resources(&mut self) {
+        self.gpu_encoder.reset_gpu_resources();
+        self.image_atlas_epoch = self.image_atlas_epoch.saturating_add(1);
+        self.sync_compute_handle();
+    }
+
     /// Rebuilds the native GPU backend after a device loss or transient init failure dropped
     /// `self.gpu` to `ParallelCpu`, re-registering default atlases and resetting encoder caches.
     /// Failed rebuilds consume from the bounded `GpuRetryGate` budget and retire permanently to
@@ -3267,23 +3319,8 @@ impl<V: View> MorfEditor<V> {
             return true;
         }
         let fail_rebuild = |ed: &mut Self, detail: String| {
-            ed.consecutive_device_losses = ed.consecutive_device_losses.saturating_add(1);
-            ed.device_loss_stable_frames = 0;
-            ed.device_loss_recovered_at = None;
-            let now = Instant::now();
-            let mut action = ed.gpu.record_submit_failure(GpuErrorClass::DeviceLost, now);
-            if ed.consecutive_device_losses >= MAX_CONSECUTIVE_DEVICE_LOSS_REBUILDS {
-                action = GpuRecoveryAction::RetireToCpuFallback;
-                for _ in 0..8 {
-                    if ed.gpu.retry_gate().is_retired() {
-                        break;
-                    }
-                    let _ = ed.gpu.record_submit_failure(GpuErrorClass::DeviceLost, now);
-                }
-            }
-            if matches!(action, GpuRecoveryAction::RetireToCpuFallback) {
-                ed.gpu_force_cpu = true;
-                ed.gpu_surface_needs_reattach = false;
+            if ed.record_device_loss(Instant::now()) == GpuRecoveryAction::RetireToCpuFallback {
+                ed.retire_gpu_to_cpu(None);
             } else {
                 ed.gpu_surface_needs_reattach = ed.raw_surface_handle().is_some();
                 ed.enter_cpu_fallback(FallbackCause::SubmitFailed, 0, &detail);
@@ -3295,9 +3332,9 @@ impl<V: View> MorfEditor<V> {
                     self.image_atlas_side = side;
                     self.image_atlas_max_side = crate::images::IMAGE_TEXTURE_SIDE;
                     self.images_atlas_has_storage = false;
-                    self.image_atlas_epoch = self.image_atlas_epoch.saturating_add(1);
+                    self.gpu_surface_attached = false;
                     self.gpu_encoder.set_image_side(side);
-                    self.gpu_encoder.reset_gpu_resources();
+                    self.reset_encoder_gpu_resources();
                     self.gpu_state = GpuState::NeedsFull;
                     self.gpu_force_full = true;
                     self.last_gpu_receipt = None;
@@ -3305,12 +3342,10 @@ impl<V: View> MorfEditor<V> {
                     self.device_loss_stable_frames = 0;
                     self.device_loss_recovered_at =
                         (self.consecutive_device_losses > 0).then(Instant::now);
-                    self.gpu_surface_attached = false;
                     if self.raw_surface_handle().is_some() {
                         self.gpu_surface_needs_reattach = true;
                     }
                     self.driver.mark_dirty();
-                    self.sync_compute_handle();
                     true
                 }
                 Err((atlas_id, err)) => {
@@ -3382,18 +3417,7 @@ impl<V: View> MorfEditor<V> {
                 self.gpu_force_full = true;
                 self.busy_retry = false;
                 self.busy_streak = 0;
-                let hz = self
-                    .window
-                    .refresh_hz()
-                    .round()
-                    .clamp(0.0, f64::from(u32::MAX)) as u32;
-                let scale_pct = (self.scale * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
-                let mode_name = self.gpu.swapchain_mode_name();
-                if let Some(session) = &self.diag_session {
-                    session.record_display_info(mode_name, hz, scale_pct);
-                } else {
-                    moose_core::diagnostics::record_display_info(mode_name, hz, scale_pct);
-                }
+                self.record_display_info(self.gpu.swapchain_mode_name());
                 self.sync_compute_handle();
             }
             Err(e) => {
@@ -3482,14 +3506,7 @@ impl<V: View> MorfEditor<V> {
                 return Ok(());
             }
         }
-        let _stage = probe.enter_static_stage(WatchdogStage::UiPresent);
-        self.detach_gpu_surface_for_cpu_fallback(None);
-        if self.has_live_wayland_gpu_surface() {
-            // Defense-in-depth protocol guard: never attach a CPU `wl_shm` buffer onto a live
-            // Wayland surface still owned by a Vulkan swapchain.
-            return Ok(());
-        }
-        self.present_cpu()
+        self.present_cpu_after_detach()
     }
 
     /// A GPU-owned editor reallocates the CPU pixmap only when a CPU frame needs it (23 MB at 3200x1824).
@@ -4457,20 +4474,7 @@ impl<V: View> MorfEditor<V> {
                 if receipt.hardware_dispatched {
                     self.gpu_state = GpuState::Active;
                     self.gpu_reattach_attempts = 0;
-                    if self.consecutive_device_losses > 0 {
-                        self.device_loss_stable_frames =
-                            self.device_loss_stable_frames.saturating_add(1);
-                        let stable_by_time = self
-                            .device_loss_recovered_at
-                            .is_some_and(|t| t.elapsed() >= DEVICE_LOSS_STABLE_WINDOW);
-                        if self.device_loss_stable_frames >= DEVICE_LOSS_STABLE_FRAMES
-                            || stable_by_time
-                        {
-                            self.consecutive_device_losses = 0;
-                            self.device_loss_stable_frames = 0;
-                            self.device_loss_recovered_at = None;
-                        }
-                    }
+                    self.note_gpu_stable_frame();
                     self.gpu.record_submit_success();
                     if !matches!(damage, FrameDamage::None) {
                         self.last_gpu_had_effects = self.encoder_has_effects();
@@ -4544,25 +4548,11 @@ impl<V: View> MorfEditor<V> {
         } else {
             e.classify()
         };
-        let mut action = self.gpu.record_submit_failure(error_class, now);
-        if error_class == GpuErrorClass::DeviceLost {
-            self.consecutive_device_losses = self.consecutive_device_losses.saturating_add(1);
-            self.device_loss_stable_frames = 0;
-            self.device_loss_recovered_at = None;
-            if self.consecutive_device_losses >= MAX_CONSECUTIVE_DEVICE_LOSS_REBUILDS
-                && matches!(action, GpuRecoveryAction::RebuildDevice)
-            {
-                action = GpuRecoveryAction::RetireToCpuFallback;
-                for _ in 0..8 {
-                    if self.gpu.retry_gate().is_retired() {
-                        break;
-                    }
-                    let _ = self
-                        .gpu
-                        .record_submit_failure(GpuErrorClass::DeviceLost, now);
-                }
-            }
-        }
+        let action = if error_class == GpuErrorClass::DeviceLost {
+            self.record_device_loss(now)
+        } else {
+            self.gpu.record_submit_failure(error_class, now)
+        };
         // Any fallback to CPU invalidates incremental GPU target history so recovery rebuilds cleanly.
         self.gpu_force_full = true;
         self.fallbacks.submit_failed += 1;
@@ -4583,36 +4573,27 @@ impl<V: View> MorfEditor<V> {
                 // Asynchronous command-buffer OOM errors can report on frame N+1 after frame N
                 // already cleared encoder dirty trackers, and evicting encoder caches also sheds
                 // dead LRU entries under memory pressure so the recovery frame re-uploads cleanly.
-                self.gpu_encoder.reset_gpu_resources();
-                self.image_atlas_epoch = self.image_atlas_epoch.saturating_add(1);
-                self.sync_compute_handle();
+                self.reset_encoder_gpu_resources();
                 self.detach_gpu_surface_for_cpu_fallback(Some(&format!("oom cache shrink: {e}")));
             }
             GpuRecoveryAction::RecreateSurface | GpuRecoveryAction::RetryAfterBackoff => {
-                let is_surface = matches!(action, GpuRecoveryAction::RecreateSurface);
+                let (ok_msg, fail_msg) = if action == GpuRecoveryAction::RecreateSurface {
+                    ("surface lost", "surface recovery retries exhausted")
+                } else {
+                    (
+                        "transient backend submit error",
+                        "backend submit retries exhausted",
+                    )
+                };
                 if self.gpu_reattach_attempts < MAX_GPU_REATTACH_ATTEMPTS {
-                    let msg = if is_surface {
-                        "surface lost"
-                    } else {
-                        "transient backend submit error"
-                    };
                     // Reset encoder upload caches so an aborted async GPU command buffer (e.g.
                     // Metal screen-lock NotPermitted / Timeout) cannot leave missing glyphs,
                     // images, ramps, or persistent records when the surviving device resumes.
-                    self.gpu_encoder.reset_gpu_resources();
-                    self.image_atlas_epoch = self.image_atlas_epoch.saturating_add(1);
-                    self.sync_compute_handle();
-                    self.detach_gpu_surface(&format!("{msg}: {e}"));
+                    self.reset_encoder_gpu_resources();
+                    self.detach_gpu_surface(&format!("{ok_msg}: {e}"));
                     self.gpu_surface_needs_reattach = true;
                 } else {
-                    let msg = if is_surface {
-                        "surface recovery retries exhausted"
-                    } else {
-                        "backend submit retries exhausted"
-                    };
-                    self.gpu_surface_needs_reattach = false;
-                    self.gpu_force_cpu = true;
-                    self.detach_gpu_surface(&format!("{msg}: {e}"));
+                    self.retire_gpu_to_cpu(Some(&format!("{fail_msg}: {e}")));
                 }
             }
             GpuRecoveryAction::RebuildDevice => {
@@ -4623,9 +4604,7 @@ impl<V: View> MorfEditor<V> {
                 self.gpu_surface_needs_reattach = self.raw_surface_handle().is_some();
             }
             GpuRecoveryAction::RetireToCpuFallback => {
-                self.gpu_surface_needs_reattach = false;
-                self.gpu_force_cpu = true;
-                self.detach_gpu_surface(&format!("fatal submit error ({error_class:?}): {e}"));
+                self.retire_gpu_to_cpu(Some(&format!("fatal submit error ({error_class:?}): {e}")));
             }
         }
         if self.phys_width > 0
@@ -9317,5 +9296,115 @@ mod tests {
         let _ = ed.tick(1.0 / 60.0).expect("drag end");
         assert!(!ed.input.buttons.primary);
         ed.close();
+    }
+
+    #[test]
+    fn record_device_loss_unifies_budget_and_stable_frame_reset() {
+        struct SolidView;
+        impl View for SolidView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 80.0).fill(Color::from_rgb8(42, 130, 210))
+            }
+        }
+        let mut ed = open_ed(120, 80, 1.0, SolidView);
+        let t0 = Instant::now();
+
+        // Single loss -> bounded RebuildDevice; 59 stable frames do not reset, 60th does.
+        assert_eq!(ed.record_device_loss(t0), GpuRecoveryAction::RebuildDevice);
+        assert_eq!(ed.consecutive_device_losses, 1);
+        assert!(!ed.gpu.retry_gate().is_retired());
+        for _ in 0..(DEVICE_LOSS_STABLE_FRAMES - 1) {
+            ed.note_gpu_stable_frame();
+        }
+        assert_eq!(ed.consecutive_device_losses, 1);
+        ed.note_gpu_stable_frame();
+        assert_eq!(ed.consecutive_device_losses, 0);
+        assert_eq!(ed.device_loss_stable_frames, 0);
+
+        // Intervening loss resets the stable-frame counter: 30 stable -> loss -> 59 stable must NOT clear.
+        ed.gpu.record_submit_success();
+        assert_eq!(ed.record_device_loss(t0), GpuRecoveryAction::RebuildDevice);
+        for _ in 0..(DEVICE_LOSS_STABLE_FRAMES / 2) {
+            ed.note_gpu_stable_frame();
+        }
+        assert_eq!(ed.device_loss_stable_frames, DEVICE_LOSS_STABLE_FRAMES / 2);
+        ed.gpu.record_submit_success();
+        assert_eq!(
+            ed.record_device_loss(t0 + Duration::from_secs(1)),
+            GpuRecoveryAction::RebuildDevice
+        );
+        assert_eq!(ed.consecutive_device_losses, 2);
+        assert_eq!(ed.device_loss_stable_frames, 0);
+        for _ in 0..(DEVICE_LOSS_STABLE_FRAMES - 1) {
+            ed.note_gpu_stable_frame();
+        }
+        assert_eq!(ed.consecutive_device_losses, 2);
+        ed.note_gpu_stable_frame();
+        assert_eq!(ed.consecutive_device_losses, 0);
+
+        // 30-second stability window resets consecutive_device_losses on the next stable frame.
+        ed.gpu.record_submit_success();
+        assert_eq!(ed.record_device_loss(t0), GpuRecoveryAction::RebuildDevice);
+        ed.device_loss_recovered_at = Some(Instant::now() - DEVICE_LOSS_STABLE_WINDOW);
+        ed.note_gpu_stable_frame();
+        assert_eq!(ed.consecutive_device_losses, 0);
+
+        // Three consecutive losses across fresh retry gates (simulating rebuilds) must retire.
+        ed.gpu.record_submit_success();
+        assert_eq!(ed.record_device_loss(t0), GpuRecoveryAction::RebuildDevice);
+        ed.gpu.record_submit_success();
+        assert_eq!(
+            ed.record_device_loss(t0 + Duration::from_secs(1)),
+            GpuRecoveryAction::RebuildDevice
+        );
+        ed.gpu.record_submit_success();
+        assert_eq!(
+            ed.record_device_loss(t0 + Duration::from_secs(2)),
+            GpuRecoveryAction::RetireToCpuFallback
+        );
+        assert!(ed.gpu.retry_gate().is_retired());
+        assert_eq!(
+            ed.consecutive_device_losses,
+            MAX_CONSECUTIVE_DEVICE_LOSS_REBUILDS
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn present_cpu_after_detach_detaches_gpu_surfaces_before_cpu_present() {
+        struct SolidView;
+        impl View for SolidView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 80.0).fill(Color::from_rgb8(42, 130, 210))
+            }
+        }
+        for handle in [
+            RawSurfaceHandle::Win32 {
+                hinstance: 1,
+                hwnd: 2,
+            },
+            RawSurfaceHandle::Metal { ns_view: 3 },
+            RawSurfaceHandle::Wayland {
+                display: 4,
+                surface: 5,
+            },
+        ] {
+            let mut ed = open_ed(120, 80, 1.0, SolidView);
+            ed.allow_cpu_fallback = true;
+            ed.test_surface_handle = Some(handle);
+            ed.gpu_surface_attached = true;
+            ed.gpu_force_cpu = false;
+            ed.renderer = SoftwareRenderer::new(120, 80);
+            ed.pixmap = Pixmap::new(120, 80);
+            assert!(ed.gpu_surface_attached());
+            assert!(ed.pixmap().data().iter().all(|&b| b == 0));
+            ed.present_cpu_after_detach()
+                .expect("present_cpu_after_detach must detach and present CPU pixels");
+            assert!(!ed.gpu_surface_attached());
+            assert!(!ed.has_live_wayland_gpu_surface());
+            assert!(ed.gpu_surface_needs_reattach);
+            assert!(ed.pixmap().data().iter().any(|&b| b != 0));
+            ed.close();
+        }
     }
 }
