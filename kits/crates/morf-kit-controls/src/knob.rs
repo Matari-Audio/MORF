@@ -148,6 +148,38 @@ impl KnobStyle {
         }
     }
 
+    /// **Flat** knob: clean anti-skeuomorphic solid matte cap (`Tone::Dim`, lighter than all dark
+    /// surface planes) with zero drop shadow, zero metallic sheen or gradient, zero recessed moat,
+    /// and zero inner chamfer bevels; crisp flat-butt 270° outer value ring (`0.80..0.94 R`,
+    /// expanding outward to `1.00 R` on hover) and a solid dark/contrast radial indicator line
+    /// (`Tone::Well`).
+    #[must_use]
+    pub const fn flat() -> Self {
+        Self {
+            ring: 0.87,
+            width: 0.14,
+            hover_width: 0.20,
+            inset: 0.03,
+            round: false,
+            body: KnobBody::Solid,
+            gradient: false,
+            track: Tone::Well,
+            arc: Tone::Accent,
+            face: Some(Tone::Dim),
+            pointer: Some(Pointer {
+                from: 0.20,
+                to: 0.69,
+                width: 0.095,
+                dot: 0.0,
+                tone: Some(Tone::Well),
+            }),
+            captions: true,
+            readout_above: true,
+            cap_shadow: 0.0,
+            mod_lane: 0.0,
+        }
+    }
+
     /// **Machined** knob: thick flat-butt 270° outer value ring (`0.76..0.97 R`, expanding
     /// outward to `1.00 R` on hover), tight recessed moat (`0.09 R`), fuller 5-layer matte
     /// machined cap (`0.67 R`) with radial contact shadow, vertical depth sheen, inner chamfer
@@ -341,7 +373,7 @@ impl Default for KnobStyle {
     }
 }
 
-/// A knob bound to `v`. Drag diagonally/vertically over its throw; double-click for the default.
+/// A knob bound to `v`. Drag vertically over its throw; double-click for the default.
 #[derive(Clone)]
 pub struct Knob<'t> {
     t: &'t Tokens,
@@ -509,7 +541,7 @@ impl<'t> Knob<'t> {
         self
     }
     /// Draws snap/detent tick marks at normalized positions `at` (`0.0..=1.0`) on supported
-    /// faces (`Donut`, `Machined`, `Floating`). Brighter while `active`.
+    /// faces (`Solid`, `Outline`, `Floating`, `Donut`, `Machined`). Brighter while `active`.
     #[must_use]
     pub fn ticks(mut self, at: &[f32], active: bool) -> Self {
         self.ticks = Ticks::new(at, active);
@@ -727,9 +759,10 @@ impl KnobFace<'_> {
         self.args.mod_reach = Some(reach);
         self
     }
-    /// Tick marks at the normalized snap positions `at` on [`KnobBody::Donut`],
-    /// [`KnobBody::Machined`], and [`KnobBody::Floating`] faces: faint at rest, brighter while
-    /// `active` (snapping live). More than [`MAX_TICKS`] draws none.
+    /// Tick marks at the normalized snap positions `at` on [`KnobBody::Solid`],
+    /// [`KnobBody::Outline`], [`KnobBody::Floating`], [`KnobBody::Donut`], and
+    /// [`KnobBody::Machined`] faces: faint at rest, brighter while `active` (snapping live).
+    /// More than [`MAX_TICKS`] draws none.
     #[must_use]
     pub fn ticks(mut self, at: &[f32], active: bool) -> Self {
         self.args.ticks = Ticks::new(at, active);
@@ -850,8 +883,8 @@ struct FacePalette {
     mark: Option<Color>,
     detent: Option<Color>,
     mod_c: Option<Color>,
-    /// Resolved radial tick appearance on [`KnobBody::Donut`], [`KnobBody::Machined`], and
-    /// [`KnobBody::Floating`] faces.
+    /// Resolved radial tick appearance on [`KnobBody::Solid`], [`KnobBody::Outline`],
+    /// [`KnobBody::Floating`], [`KnobBody::Donut`], and [`KnobBody::Machined`] faces.
     notch: Option<Notch>,
     /// Resolved 5-layer machined cap, bevel, rim, and pointer groove colors for
     /// [`KnobBody::Machined`].
@@ -967,7 +1000,10 @@ fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
         notch: (a.ticks.len > 0).then(|| {
             let color = if a.ticks.active {
                 arc.mix(Color::from_hex(0xFFFFFF), 0.15)
-            } else if matches!(s.body, KnobBody::Floating { .. }) {
+            } else if matches!(
+                s.body,
+                KnobBody::Floating { .. } | KnobBody::Solid | KnobBody::Outline { .. }
+            ) {
                 ink.with_alpha(0.32)
             } else if machined {
                 if dark_theme {
@@ -1233,8 +1269,8 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                 paint,
                 stroke(active_w, s.round),
             ));
-        } else if machined && polarity == Polarity::Bipolar && active_ring > 0.5 {
-            // Crisp flush 12-o'clock center tick on bipolar machined dials at zero.
+        } else if polarity == Polarity::Bipolar && active_ring > 0.5 {
+            // Crisp flush 12-o'clock center tick on bipolar dials at zero across all bodies.
             let half_tick = (((active_w * 0.34).max(1.5))
                 / (active_ring * 1.5 * std::f32::consts::PI).max(1.0)
                 * 0.5)
@@ -1359,10 +1395,17 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
         }
         if let Some(fill) = p.face {
             match s.body {
-                KnobBody::Solid => out.push(Draw::fill(
-                    disc(c, (ring_r - w / 2.0 - rad * s.inset).max(0.0)),
-                    solid(fill),
-                )),
+                KnobBody::Solid => {
+                    let cap_r = (ring_r - w / 2.0 - rad * s.inset).max(0.0);
+                    if cap_r > 0.0 {
+                        out.push(Draw::fill(disc(c, cap_r), solid(fill)));
+                    }
+                    if let Some(n) = p.notch {
+                        let r0 = (active_ring - active_w * 0.34).max(cap_r + hair * 0.5);
+                        let r1 = (active_ring + active_w * 0.48).min(rad);
+                        draw_ticks(&mut out, c, r0, r1, hair, ticks, n.color);
+                    }
+                }
                 KnobBody::Outline { rim } => {
                     let cap_r = (ring_r - w / 2.0 - rad * s.inset).max(0.0);
                     if cap_r > 0.0 {
@@ -1374,6 +1417,11 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                                 stroke((rad * rim).max(hair), false),
                             ));
                         }
+                    }
+                    if let Some(n) = p.notch {
+                        let r0 = (active_ring - active_w * 0.34).max(cap_r + hair * 0.5);
+                        let r1 = (active_ring + active_w * 0.48).min(rad);
+                        draw_ticks(&mut out, c, r0, r1, hair, ticks, n.color);
                     }
                 }
                 KnobBody::Floating { shadow } => {
@@ -2617,5 +2665,103 @@ mod tests {
             ("0.50".to_owned(), "ord".to_owned()),
             ".captions(Below).readout_above(true) must update caption order"
         );
+    }
+
+    #[test]
+    fn flat_style_renders_matte_cap_contrast_pointer_ticks_and_bipolar_center_tick() {
+        let style = KnobStyle::flat();
+        assert_eq!(style.body, KnobBody::Solid);
+        assert!(!style.gradient);
+        assert_eq!(style.cap_shadow, 0.0);
+
+        let t = Tokens::graphite();
+        let marks = [0.0_f32, 0.25, 0.5, 0.75, 1.0];
+
+        // 1. Bipolar at center (0.5): bright 12-o'clock center tick, lighter matte cap, crisp dark pointer.
+        let mut b = Bench::new((160.0, 160.0));
+        let mut build = |_: &mut morf::Ui| {
+            let k = knob_face(&t, 0.5)
+                .style(style)
+                .polarity(Polarity::Bipolar)
+                .size(120.0);
+            row([k.el().id("fk")])
+                .pad(20.0)
+                .w(Len::Fill)
+                .h(Len::Fill)
+                .fill(t.tone(Tone::Overlay))
+        };
+        b.frame(Default::default(), &mut build);
+        let r = b.rect("fk");
+        let px = b.render(2.0);
+        let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let rad = r.w.min(r.h) * 0.5;
+
+        let c_bg = pixel(&px, 8.0, 8.0);
+        let p_tick = on_sweep(c, rad * style.ring, 0.5);
+        let p_track = on_sweep(c, rad * style.ring, 0.833);
+        let p_cap = on_sweep(c, rad * 0.40, 0.833);
+        let p_ptr = on_sweep(c, rad * 0.45, 0.5);
+
+        let c_tick = pixel(&px, p_tick.x * 2.0, p_tick.y * 2.0);
+        let c_track = pixel(&px, p_track.x * 2.0, p_track.y * 2.0);
+        let c_cap = pixel(&px, p_cap.x * 2.0, p_cap.y * 2.0);
+        let c_ptr = pixel(&px, p_ptr.x * 2.0, p_ptr.y * 2.0);
+
+        assert!(
+            luma(c_cap) > luma(c_bg) + 40.0,
+            "flat matte cap must sit lighter than panel background: cap={c_cap:?} bg={c_bg:?}"
+        );
+        assert!(
+            luma(c_cap) > luma(c_ptr) + 60.0,
+            "flat pointer must contrast crisply against matte cap: cap={c_cap:?} ptr={c_ptr:?}"
+        );
+        assert!(
+            luma(c_tick) > luma(c_track) + 35.0,
+            "bipolar center tick must light up on Solid flat body: tick={c_tick:?} track={c_track:?}"
+        );
+
+        // 2. Snap ticks render visibly on both Solid (`flat`) and Outline (`graphite`) bodies.
+        for (name, st, probe_r) in [
+            ("solid_flat", KnobStyle::flat(), KnobStyle::flat().ring),
+            (
+                "outline_graphite",
+                KnobStyle::graphite(),
+                KnobStyle::graphite().ring,
+            ),
+        ] {
+            let render = |ticks: Option<(&[f32], bool)>| {
+                let mut b = Bench::new((140.0, 140.0));
+                let mut build = |_: &mut morf::Ui| {
+                    let mut k = knob_face(&t, 0.20).style(st).size(100.0);
+                    if let Some((at, active)) = ticks {
+                        k = k.ticks(at, active);
+                    }
+                    row([k.el().id("tk")])
+                        .pad(20.0)
+                        .w(Len::Fill)
+                        .h(Len::Fill)
+                        .fill(t.tone(Tone::Canvas))
+                };
+                b.frame(Default::default(), &mut build);
+                (b.rect("tk"), b.render(2.0))
+            };
+            let (r, px_plain) = render(None);
+            let (_, px_rest) = render(Some((&marks, false)));
+            let (_, px_active) = render(Some((&marks, true)));
+            let c = Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+            let rad = r.w.min(r.h) * 0.5;
+            let p = on_sweep(c, rad * probe_r, 0.5);
+            let plain = pixel(&px_plain, p.x * 2.0, p.y * 2.0);
+            let rest = pixel(&px_rest, p.x * 2.0, p.y * 2.0);
+            let active = pixel(&px_active, p.x * 2.0, p.y * 2.0);
+            assert!(
+                !near(rest, plain, 8),
+                "{name}: resting snap tick must render on outer track: rest={rest:?} plain={plain:?}"
+            );
+            assert!(
+                luma(active) > luma(rest) + 15.0 && !near(active, plain, 15),
+                "{name}: active snap tick must draw brighter than resting tick: active={active:?} rest={rest:?} plain={plain:?}"
+            );
+        }
     }
 }
