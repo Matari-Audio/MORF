@@ -119,7 +119,7 @@ pub struct GpuSceneEncoder {
     by_geom: std::collections::HashMap<u64, Vec<usize>, std::hash::BuildHasherDefault<WordHasher>>,
     by_drawing: std::collections::HashMap<
         (u64, u32, u32),
-        usize,
+        (usize, u64),
         std::hash::BuildHasherDefault<WordHasher>,
     >,
     record_arena: RecordArena,
@@ -685,6 +685,10 @@ impl GpuSceneEncoder {
         if frame.is_multiple_of(TRANSIENT_KEEP_FRAMES) {
             self.unkeyed_seen
                 .retain(|_, &mut (_, last)| frame.saturating_sub(last) < TRANSIENT_KEEP_FRAMES);
+            if !self.by_drawing.is_empty() {
+                self.by_drawing
+                    .retain(|_, &mut (_, last)| frame.saturating_sub(last) < SHAPE_KEEP_FRAMES);
+            }
         }
         if frame.is_multiple_of(SHAPE_KEEP_FRAMES) {
             self.shapes.retain(|_, v| {
@@ -2210,9 +2214,11 @@ impl GpuSceneEncoder {
     ) -> usize {
         let (sb, frame) = (s.to_bits(), self.frame);
         if let Some((drawing, idx)) = keyed
-            && let Some(&slot) = self.by_drawing.get(&(drawing, idx, sb))
+            && let Some(&mut (slot, ref mut last_used)) =
+                self.by_drawing.get_mut(&(drawing, idx, sb))
             && let Some(entry) = self.cached.get_mut(slot).and_then(Option::as_mut)
         {
+            *last_used = frame;
             if entry.used != frame {
                 entry.hits = entry.hits.saturating_add(1);
             }
@@ -2250,7 +2256,7 @@ impl GpuSceneEncoder {
                         entry.records.shrink_to_fit();
                     }
                     if let Some((drawing, idx)) = keyed {
-                        self.by_drawing.insert((drawing, idx, sb), slot);
+                        self.by_drawing.insert((drawing, idx, sb), (slot, frame));
                     }
                     return slot;
                 }
@@ -2337,7 +2343,7 @@ impl GpuSceneEncoder {
         self.live_cached_count += 1;
         self.by_geom.entry(hash).or_default().push(slot);
         if let Some((drawing, idx)) = keyed {
-            self.by_drawing.insert((drawing, idx, sb), slot);
+            self.by_drawing.insert((drawing, idx, sb), (slot, frame));
         }
         slot
     }
@@ -2384,7 +2390,7 @@ impl GpuSceneEncoder {
         }
         if evicted {
             self.by_drawing
-                .retain(|_, &mut slot| self.cached.get(slot).is_some_and(Option::is_some));
+                .retain(|_, &mut (slot, _)| self.cached.get(slot).is_some_and(Option::is_some));
         }
     }
 
@@ -3781,5 +3787,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn animated_keyed_drawing_with_identical_geometry_keeps_by_drawing_bounded() {
+        use morf::KeyedSpan;
+        use morf::geometry::Point;
+        use morf::geometry::vector::{Draw, Paint, Path};
+
+        let mut path = Path::new();
+        path.move_to(Point::new(10.0, 10.0));
+        path.line_to(Point::new(90.0, 12.0));
+        path.line_to(Point::new(82.0, 50.0));
+        path.line_to(Point::new(45.0, 58.0));
+        path.line_to(Point::new(12.0, 44.0));
+        path.close();
+
+        let mut enc = GpuSceneEncoder::new();
+        for i in 1..=2_000u64 {
+            let color = [((i % 255) as f32) / 255.0, 0.4, 0.7, 1.0];
+            let scene = ResolvedScene {
+                keyed: vec![KeyedSpan {
+                    drawing: i,
+                    start: 0,
+                    len: 1,
+                }],
+                groups: Vec::new(),
+                node_count: 1,
+                commands: vec![PaintCmd::Draws {
+                    draws: std::sync::Arc::from([Draw::Fill {
+                        path: path.clone(),
+                        paint: Paint::Solid(color),
+                        rule: morf::geometry::vector::FillRule::NonZero,
+                    }]),
+                    offset: [0.0, 0.0],
+                }],
+            };
+            enc.encode(&scene, 1.0, [128, 64], None);
+            assert!(
+                !enc.by_drawing.is_empty(),
+                "frame {i}: keyed vector draw must exercise by_drawing cache"
+            );
+            assert!(
+                enc.by_drawing.len() <= SHAPE_KEEP_FRAMES as usize + 16,
+                "frame {i}: by_drawing leaked unboundedly ({} entries, limit {})",
+                enc.by_drawing.len(),
+                SHAPE_KEEP_FRAMES as usize + 16
+            );
+        }
+        assert!(
+            enc.by_drawing.len() <= SHAPE_KEEP_FRAMES as usize + 16,
+            "final by_drawing len {} exceeds bound",
+            enc.by_drawing.len()
+        );
     }
 }
