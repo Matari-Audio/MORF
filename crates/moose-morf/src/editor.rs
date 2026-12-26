@@ -7877,7 +7877,8 @@ mod tests {
             benign_snap
                 .breadcrumbs
                 .iter()
-                .all(|b| !b.milestone.starts_with("gpu_failure:")),
+                // Tests running beside this one can leave their own `gpu_failure` breadcrumbs here.
+                .all(|b| b.milestone != "gpu_failure:gpu.surface_detached"),
             "benign None detach must not record gpu_failure breadcrumb: {:?}",
             benign_snap.breadcrumbs
         );

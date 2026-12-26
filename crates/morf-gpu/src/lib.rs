@@ -2,6 +2,7 @@
 //! `morf-gpu`: 32-byte SSBO Linear-Light SDF Primitives, OKLab Color Ramp Atlas,
 //! Glyph/Path Encoders, and Linear-Light CPU Compositor.
 
+pub mod clip_cells;
 pub mod compositor;
 pub mod effects;
 pub mod fill;
