@@ -237,27 +237,10 @@ pub(super) struct WlInputState {
     clipboard_sources: Vec<*mut WlClipboardSource>,
     pub(super) events: NativeInputQueue,
     pub(super) keys: crate::keys::KeyGate,
-    pressed_keys: Vec<(u32, NativeKey)>,
     raw_mods: u32,
 }
 
 impl WlInputState {
-    fn record_pressed_key(&mut self, evdev: u32, key: NativeKey) {
-        if let Some(entry) = self.pressed_keys.iter_mut().find(|(c, _)| *c == evdev) {
-            entry.1 = key;
-            return;
-        }
-        if self.pressed_keys.len() >= 32 {
-            self.pressed_keys.remove(0);
-        }
-        self.pressed_keys.push((evdev, key));
-    }
-
-    fn take_pressed_key(&mut self, evdev: u32) -> Option<NativeKey> {
-        let pos = self.pressed_keys.iter().position(|(c, _)| *c == evdev)?;
-        Some(self.pressed_keys.swap_remove(pos).1)
-    }
-
     #[cfg(test)]
     pub(super) fn new_for_test(
         proxy_destroy: unsafe extern "C" fn(Ptr),
@@ -302,7 +285,6 @@ impl WlInputState {
             clipboard_sources: Vec::new(),
             events: NativeInputQueue::new(),
             keys: crate::keys::KeyGate::default(),
-            pressed_keys: Vec::new(),
             raw_mods: 0,
         }
     }
@@ -320,7 +302,6 @@ impl WlInputState {
         if reason.resets_keyboard() {
             self.repeat.clear();
             self.keys.clear_held();
-            self.pressed_keys.clear();
             self.raw_mods = 0;
             self.mods = NativeMods::default();
             if let Some(keymap) = self.keymap.as_mut() {
@@ -570,15 +551,6 @@ unsafe extern "C" fn wl_kb_keymap(d: Ptr, _: Ptr, format: u32, fd: c_int, size: 
         None
     };
 }
-fn push_wl_modifier_sync(events: &mut NativeInputQueue, mods: NativeMods) {
-    events.push(NativeEvent::KeyPassed {
-        key: NativeKey::Unknown(0),
-        mods,
-        pressed: false,
-        xkb: None,
-    });
-}
-
 unsafe extern "C" fn wl_kb_enter(d: Ptr, _: Ptr, _: u32, surf: Ptr, _: Ptr) {
     if d.is_null() {
         return;
@@ -588,7 +560,7 @@ unsafe extern "C" fn wl_kb_enter(d: Ptr, _: Ptr, _: u32, surf: Ptr, _: Ptr) {
     if st.kb_on_self {
         st.events.push(NativeEvent::FocusChanged(true));
         if st.mods != NativeMods::default() {
-            push_wl_modifier_sync(&mut st.events, st.mods);
+            st.events.push(NativeEvent::ModifiersChanged(st.mods));
         }
     }
 }
@@ -622,18 +594,11 @@ unsafe extern "C" fn wl_kb_key(d: Ptr, _: Ptr, serial: u32, time: u32, key: u32,
         },
         |keymap| keymap.key_event(key, pressed, allow_compose),
     );
-    let k = if pressed {
-        st.record_pressed_key(key, resolved_k);
-        resolved_k
-    } else {
-        st.take_pressed_key(key).unwrap_or(resolved_k)
-    };
-    let admitted = if pressed && is_composing {
-        st.keys.admit_composing_code(key);
-        true
+    let (admitted, k) = if pressed && is_composing {
+        (st.keys.admit_composing(key, is_repeat), resolved_k)
     } else {
         st.keys
-            .admit_key_with_code(Some(key), k, &text, st.mods, pressed, is_repeat)
+            .admit_and_resolve_key(Some(key), resolved_k, &text, st.mods, pressed, is_repeat)
     };
     if !admitted {
         st.repeat.disarm(key);
@@ -656,7 +621,7 @@ unsafe extern "C" fn wl_kb_key(d: Ptr, _: Ptr, serial: u32, time: u32, key: u32,
                         km.key_repeats(key)
                     });
             if repeatable {
-                st.repeat.arm(key, k, text.clone(), st.mods, Instant::now());
+                st.repeat.arm(key, k, text.clone(), Instant::now());
             } else {
                 st.repeat.disarm(key);
             }
@@ -698,7 +663,7 @@ unsafe extern "C" fn wl_kb_mods(
         x11_mods((dep | lat) as i32)
     };
     if st.kb_on_self && st.mods != prev_mods {
-        push_wl_modifier_sync(&mut st.events, st.mods);
+        st.events.push(NativeEvent::ModifiersChanged(st.mods));
     }
 }
 unsafe extern "C" fn wl_kb_repeat(d: Ptr, _: Ptr, rate: i32, delay: i32) {
@@ -2955,7 +2920,6 @@ impl WaylandWindow {
                 } else {
                     crate::keys::KeyGate::default()
                 },
-                pressed_keys: Vec::new(),
                 raw_mods: 0,
             }));
             unsafe {
@@ -4537,7 +4501,7 @@ impl WaylandWindow {
             st.ime.flush_into(&mut st.events);
             let _ = st
                 .repeat
-                .fire_due_gated(Instant::now(), &mut st.keys, &mut st.events);
+                .fire_due_gated(Instant::now(), st.mods, &mut st.keys, &mut st.events);
             let pref = st.pending_preferred_scale.take();
             let has_override = st.scale_state.has_host_override();
             st.events.drain_into(out);
@@ -5878,18 +5842,37 @@ mod tests {
 
         // Now with Text claims active, fresh press of 'a' is admitted and arms repeat.
         unsafe { wl_kb_key(st_ptr, std::ptr::null_mut(), 6, 30, 30, 1) };
-        // Even if claims drop mid-hold, client-driven repeat stays admitted via `admit_key(..., true)`.
+        // Even if claims drop mid-hold, client-driven repeat stays admitted and uses live mods!
         st.keys.set(&crate::KeyClaims::default(), true);
+        st.mods.shift = true;
+        evs.clear();
+        st.events.drain_into(&mut evs);
         let fired = st.repeat.fire_due_gated(
             Instant::now() + std::time::Duration::from_millis(150),
+            st.mods,
             &mut st.keys,
             &mut st.events,
         );
         assert!(fired >= 1, "admitted key must continue repeating mid-hold");
+        evs.clear();
+        st.events.drain_into(&mut evs);
+        assert!(
+            matches!(
+                evs.first(),
+                Some(NativeEvent::KeyDown {
+                    key: NativeKey::Char('a'),
+                    mods: NativeMods { shift: true, .. },
+                    repeat: true,
+                    ..
+                })
+            ),
+            "client-driven repeat must use live modifier state: {evs:?}"
+        );
         // If `clear_held()` happens (e.g. focus loss), subsequent gated repeat stops cleanly.
         st.keys.clear_held();
         let fired_after_clear = st.repeat.fire_due_gated(
             Instant::now() + std::time::Duration::from_millis(300),
+            st.mods,
             &mut st.keys,
             &mut st.events,
         );
@@ -5966,7 +5949,14 @@ mod tests {
         st.px = 15.0;
         st.py = 25.0;
         st.buttons_down.insert(NativeButton::Primary);
-        st.record_pressed_key(30, NativeKey::Char('a'));
+        let _ = st.keys.admit_and_resolve_key(
+            Some(30),
+            NativeKey::Char('a'),
+            "a",
+            NativeMods::default(),
+            true,
+            false,
+        );
         st.raw_mods = 0x5;
         st.ime.on_enter(true);
         st.ime.on_preedit(Some("ni".into()));
@@ -5975,9 +5965,20 @@ mod tests {
         let mut drained = Vec::new();
         st.events.drain_into(&mut drained);
 
-        // KeyboardLost clears pressed_keys, raw_mods, IME preedit, but preserves held pointer buttons!
+        // KeyboardLost clears KeyGate held state, raw_mods, IME preedit, but preserves held pointer buttons!
         st.reset_input(ResetReason::KeyboardLost);
-        assert!(st.pressed_keys.is_empty());
+        assert_eq!(
+            st.keys.admit_and_resolve_key(
+                Some(30),
+                NativeKey::Char('x'),
+                "",
+                NativeMods::default(),
+                false,
+                false,
+            ),
+            (true, NativeKey::Char('x')),
+            "KeyboardLost must clear KeyGate press-time identity"
+        );
         assert_eq!(st.raw_mods, 0);
         assert!(st.buttons_down.contains(NativeButton::Primary));
         drained.clear();
@@ -6059,26 +6060,22 @@ mod tests {
         assert_eq!(evs, vec![NativeEvent::FocusChanged(true)]);
 
         // 1. Compositor delivers standalone `wl_kb_mods` (Ctrl pressed: bit 4) -> must emit
-        //    an event carrying post-event `ctrl: true`.
+        //    `ModifiersChanged` carrying post-event `ctrl: true`.
         // SAFETY: `st_ptr` points to live `st`.
         unsafe { wl_kb_mods(st_ptr, std::ptr::null_mut(), 2, 4, 0, 0, 0) };
         evs.clear();
         st.events.drain_into(&mut evs);
-        assert!(
-            evs.iter().any(|ev| matches!(
-                ev,
-                NativeEvent::KeyPassed {
-                    mods: NativeMods { ctrl: true, .. },
-                    pressed: false,
-                    xkb: None,
-                    ..
-                }
-            )),
-            "standalone wl_kb_mods(ctrl=true) must emit modifier sync event: {evs:?}"
+        assert_eq!(
+            evs,
+            vec![NativeEvent::ModifiersChanged(NativeMods {
+                ctrl: true,
+                ..NativeMods::default()
+            })],
+            "standalone wl_kb_mods(ctrl=true) must emit ModifiersChanged: {evs:?}"
         );
 
         // 2. Compositor delivers `wl_kb_key` (Ctrl release, evdev 29) BEFORE `wl_kb_mods(0)` in
-        //    separate dispatches: after `wl_kb_mods(0)`, the latest event must carry `ctrl: false`.
+        //    separate dispatches: after `wl_kb_mods(0)`, the emitted event must clear `ctrl`.
         // SAFETY: `st_ptr` points to live `st`.
         unsafe { wl_kb_key(st_ptr, std::ptr::null_mut(), 3, 20, 29, 0) };
         evs.clear();
@@ -6087,17 +6084,10 @@ mod tests {
         unsafe { wl_kb_mods(st_ptr, std::ptr::null_mut(), 4, 0, 0, 0, 0) };
         evs.clear();
         st.events.drain_into(&mut evs);
-        assert!(
-            evs.iter().any(|ev| matches!(
-                ev,
-                NativeEvent::KeyPassed {
-                    mods: NativeMods { ctrl: false, .. },
-                    pressed: false,
-                    xkb: None,
-                    ..
-                }
-            )),
-            "post-release wl_kb_mods(0) must emit modifier sync event clearing ctrl: {evs:?}"
+        assert_eq!(
+            evs,
+            vec![NativeEvent::ModifiersChanged(NativeMods::default())],
+            "post-release wl_kb_mods(0) must emit ModifiersChanged clearing ctrl: {evs:?}"
         );
 
         // 3. Redundant identical `wl_kb_mods(0)` emits nothing.
@@ -6285,7 +6275,6 @@ mod tests {
             ),
             "releasing 1 after Shift-up must deliver matching KeyUp without leaking KeyPassed to host: {evs:?}"
         );
-        assert!(st.pressed_keys.is_empty());
     }
 
     #[test]
@@ -6449,11 +6438,29 @@ mod tests {
 
         // 4. PointerLost clears held buttons and emits PointerCancel without touching keyboard state.
         st.buttons_down.insert(NativeButton::Secondary);
-        st.record_pressed_key(30, NativeKey::Char('a'));
+        let _ = st.keys.admit_and_resolve_key(
+            Some(30),
+            NativeKey::Char('!'),
+            "!",
+            NativeMods::default(),
+            true,
+            false,
+        );
         st.raw_mods = 0x4;
         st.reset_input(ResetReason::PointerLost);
         assert!(st.buttons_down.is_empty());
-        assert_eq!(st.pressed_keys.len(), 1);
+        assert_eq!(
+            st.keys.admit_and_resolve_key(
+                Some(30),
+                NativeKey::Char('1'),
+                "",
+                NativeMods::default(),
+                false,
+                false,
+            ),
+            (true, NativeKey::Char('!')),
+            "PointerLost must preserve KeyGate held state"
+        );
         assert_eq!(st.raw_mods, 0x4);
         evs.clear();
         st.events.drain_into(&mut evs);

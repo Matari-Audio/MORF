@@ -622,7 +622,6 @@ struct HeldRepeatKey {
     evdev: u32,
     key: NativeKey,
     text: String,
-    mods: NativeMods,
     next_fire: Instant,
 }
 
@@ -645,14 +644,7 @@ impl KeyRepeatState {
         }
     }
 
-    pub(super) fn arm(
-        &mut self,
-        evdev: u32,
-        key: NativeKey,
-        text: String,
-        mods: NativeMods,
-        now: Instant,
-    ) {
+    pub(super) fn arm(&mut self, evdev: u32, key: NativeKey, text: String, now: Instant) {
         if self.rate_hz <= 0 {
             self.held = None;
             return;
@@ -662,7 +654,6 @@ impl KeyRepeatState {
             evdev,
             key,
             text,
-            mods,
             next_fire: now + delay,
         });
     }
@@ -686,6 +677,7 @@ impl KeyRepeatState {
     pub(super) fn fire_due_gated(
         &mut self,
         now: Instant,
+        live_mods: NativeMods,
         keys: &mut crate::keys::KeyGate,
         out: &mut NativeInputQueue,
     ) -> usize {
@@ -701,22 +693,23 @@ impl KeyRepeatState {
         let mut revoked = false;
         const MAX_REPEATS_PER_POLL: usize = 8;
         while now >= held.next_fire && fired < MAX_REPEATS_PER_POLL {
-            if !keys.admit_key_with_code(
+            let (kept, key) = keys.admit_and_resolve_key(
                 Some(held.evdev),
                 held.key,
                 &held.text,
-                held.mods,
+                live_mods,
                 true,
                 true,
-            ) {
+            );
+            if !kept {
                 revoked = true;
                 break;
             }
             out.push(NativeEvent::KeyDown {
-                key: held.key,
+                key,
                 code: crate::keys::physical_key_from_evdev(held.evdev),
                 text: held.text.clone(),
-                mods: held.mods,
+                mods: live_mods,
                 repeat: true,
             });
             held.next_fire += interval;
@@ -734,7 +727,7 @@ impl KeyRepeatState {
     pub(super) fn fire_due(&mut self, now: Instant, out: &mut Vec<NativeEvent>) -> usize {
         let mut q = NativeInputQueue::new();
         let mut keys = crate::keys::KeyGate::default();
-        let n = self.fire_due_gated(now, &mut keys, &mut q);
+        let n = self.fire_due_gated(now, NativeMods::default(), &mut keys, &mut q);
         q.drain_into(out);
         n
     }
@@ -1479,13 +1472,7 @@ mod tests {
         let mut rep = KeyRepeatState::default();
         rep.set_info(20, 400); // 20 Hz = 50ms interval, 400ms initial delay
         let t0 = Instant::now();
-        rep.arm(
-            30,
-            NativeKey::Char('a'),
-            "a".into(),
-            NativeMods::default(),
-            t0,
-        );
+        rep.arm(30, NativeKey::Char('a'), "a".into(), t0);
 
         let mut evs = Vec::new();
         assert_eq!(rep.fire_due(t0 + Duration::from_millis(399), &mut evs), 0);
@@ -1501,13 +1488,7 @@ mod tests {
         assert_eq!(rep.fire_due(t0 + Duration::from_millis(700), &mut evs), 0);
 
         rep.set_info(0, 400);
-        rep.arm(
-            30,
-            NativeKey::Char('a'),
-            "a".into(),
-            NativeMods::default(),
-            t0,
-        );
+        rep.arm(30, NativeKey::Char('a'), "a".into(), t0);
         assert_eq!(
             rep.time_until_next_ms(t0),
             None,

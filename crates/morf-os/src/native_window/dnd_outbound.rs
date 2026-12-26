@@ -205,57 +205,13 @@ pub(super) fn rgba8_to_premul_bgra8(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// Returns `true` iff Win32 must synthesize `PointerUp(1, ...)` after modal `DoDragDrop`.
-#[allow(dead_code)]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(super) const fn win32_should_synthesize_lmb_up(
     pre_up_seq: u64,
     post_up_seq: u64,
     lbutton_key_state: i16,
 ) -> bool {
     post_up_seq == pre_up_seq && lbutton_key_state >= 0
-}
-
-/// Retain-before-release slot for tracking an initiating native drag event (AppKit `NSEvent*`).
-#[allow(dead_code)]
-#[derive(Debug)]
-pub(super) struct RetainedEventSlot<T: Copy> {
-    current: Option<T>,
-}
-
-#[allow(dead_code)]
-impl<T: Copy> RetainedEventSlot<T> {
-    pub(super) const fn new() -> Self {
-        Self { current: None }
-    }
-    pub(super) fn replace(
-        &mut self,
-        next: Option<T>,
-        retain: impl FnOnce(T),
-        release: impl FnOnce(T),
-    ) {
-        if let Some(ev) = next {
-            retain(ev);
-        }
-        if let Some(old) = std::mem::replace(&mut self.current, next) {
-            release(old);
-        }
-    }
-    pub(super) fn take_or_fallback(
-        &mut self,
-        fallback: impl FnOnce() -> Option<T>,
-        retain: impl FnOnce(T),
-    ) -> Option<T> {
-        if let Some(ev) = self.current.take() {
-            return Some(ev);
-        }
-        let ev = fallback()?;
-        retain(ev);
-        Some(ev)
-    }
-    pub(super) fn clear(&mut self, release: impl FnOnce(T)) {
-        if let Some(old) = self.current.take() {
-            release(old);
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -940,48 +896,6 @@ mod tests {
         assert!(!win32_should_synthesize_lmb_up(7, 8, 0));
         assert!(!win32_should_synthesize_lmb_up(7, 7, -32768));
         assert!(!win32_should_synthesize_lmb_up(7, 8, -32768));
-    }
-
-    #[test]
-    fn appkit_retained_event_slot_lifecycle_and_self_replace() {
-        let refs = std::cell::RefCell::new(std::collections::HashMap::<usize, i32>::new());
-        let retain = |id: usize| {
-            *refs.borrow_mut().entry(id).or_insert(0) += 1;
-        };
-        let release = |id: usize| {
-            let mut map = refs.borrow_mut();
-            let c = map.get_mut(&id).unwrap();
-            *c -= 1;
-            assert!(*c >= 0);
-        };
-        let mut slot = RetainedEventSlot::new();
-        slot.replace(Some(1), retain, release);
-        slot.replace(Some(1), retain, release);
-        slot.replace(Some(2), retain, release);
-        assert_eq!(
-            (
-                refs.borrow().get(&1).copied(),
-                refs.borrow().get(&2).copied()
-            ),
-            (Some(0), Some(1))
-        );
-        let taken = slot.take_or_fallback(|| Some(99), retain).unwrap();
-        assert_eq!(taken, 2);
-        release(taken);
-        let fb = slot.take_or_fallback(|| Some(99), retain).unwrap();
-        assert_eq!((fb, refs.borrow().get(&99).copied()), (99, Some(1)));
-        release(fb);
-        slot.replace(Some(3), retain, release);
-        slot.clear(release);
-        slot.clear(release);
-        assert_eq!(
-            (
-                refs.borrow().get(&2).copied(),
-                refs.borrow().get(&99).copied(),
-                refs.borrow().get(&3).copied()
-            ),
-            (Some(0), Some(0), Some(0))
-        );
     }
 
     #[cfg(target_os = "linux")]

@@ -4,10 +4,10 @@ use super::{
     MA_ACTIVATE, NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent,
     NativeInputQueue, NativeKey, NativeMods, RawSurfaceHandle, ResetReason, ScaleState,
     ScopeRestore, Win32UniChar, WindowError, apply_pointer_reset, decode_win32_unicode_clipboard,
-    is_win_modifier_vk, rgba_to_bgra, win32_apply_char_queue, win32_backdrop_cap,
+    is_win_modifier_vk, rgba_to_bgra, win32_apply_char_queue, win32_backdrop_cap, win32_button,
     win32_dark_mode_attr, win32_decode_unichar, win32_decode_utf16_char, win32_dlg_code,
-    win32_embedded_window_styles, win32_scale_for_dpi, win32_supports_system_backdrop,
-    win32_xbutton,
+    win32_embedded_window_styles, win32_forwarded_key_lparam, win32_is_embedded_child_flags,
+    win32_scale_for_dpi, win32_supports_system_backdrop,
 };
 use crate::dnd::{DropData, InboundDropEvent};
 use std::ffi::c_void;
@@ -1284,7 +1284,13 @@ fn apply_appbar(hwnd: Ptr, state_ptr: *mut Win32State) -> Option<(u32, u32)> {
 }
 
 fn win32_decode_pending_char(wparam: usize) -> String {
-    char::from_u32((wparam & 0xFFFF) as u32)
+    let unit = (wparam & 0xFFFF) as u16;
+    // UTF-16 surrogates from `VK_PACKET` / supplementary Unicode input must read as non-empty
+    // non-numeric text so `FieldClaim::Text` admits both halves and `FieldClaim::Numeric` rejects them.
+    if (0xD800..=0xDFFF).contains(&unit) {
+        return String::from("\u{FFFD}");
+    }
+    char::from_u32(u32::from(unit))
         .filter(|c| !c.is_control())
         .map_or_else(String::new, |c| c.to_string())
 }
@@ -1313,7 +1319,7 @@ const fn win32_lparam_is_repeat(pressed: bool, lp: isize) -> bool {
 
 #[inline]
 fn win32_is_embedded_child(parent: Ptr, style: u32) -> bool {
-    !parent.is_null() && (style & WS_CHILD) != 0
+    win32_is_embedded_child_flags(!parent.is_null(), style)
 }
 
 #[inline]
@@ -1394,30 +1400,57 @@ const fn win32_should_suppress_syscommand(
     (wparam & 0xFFF0) == SC_KEYMENU && (is_embedded_child || lparam != VK_SPACE)
 }
 
-fn admit_key(hwnd: Ptr, st: &mut Win32State, msg: u32, wp: usize, lp: isize) -> bool {
-    let (pressed, key, mods) = (
-        matches!(msg, 0x0100 | 0x0104),
-        win_vk(wp as u32),
-        win_mods(),
-    );
+fn admit_key(hwnd: Ptr, st: &mut Win32State, msg: u32, wp: usize, lp: isize) -> Option<NativeKey> {
+    let pressed = matches!(msg, 0x0100 | 0x0104);
+    let (key, mods) = (win_vk(wp as u32), win_mods());
     let pending = if pressed { pending_char(hwnd) } else { None };
     let has_pending_char = pending.is_some();
     let text = pending.unwrap_or_default();
     let is_repeat = win32_lparam_is_repeat(pressed, lp);
-    let kept = st.keys.admit_key(key, &text, mods, pressed, is_repeat);
+    let phys = crate::keys::win32_physical_code(lp);
+    let (kept, resolved) = st
+        .keys
+        .admit_and_resolve_key(phys, key, &text, mods, pressed, is_repeat);
     if pressed {
         st.skip_char = win32_next_skip_char(pressed, kept, has_pending_char);
     }
     if !kept {
         unsafe { PostMessageW(st.parent, msg, wp, lp) };
         st.events.push(NativeEvent::KeyPassed {
-            key,
+            key: resolved,
             mods,
             pressed,
             xkb: None,
         });
+        return None;
     }
-    kept
+    Some(resolved)
+}
+
+fn win32_key_to_vk(key: NativeKey) -> Option<u32> {
+    match key {
+        NativeKey::Backspace => Some(0x08),
+        NativeKey::Tab => Some(0x09),
+        NativeKey::Enter => Some(0x0D),
+        NativeKey::Escape => Some(0x1B),
+        NativeKey::Space => Some(0x20),
+        NativeKey::PageUp => Some(0x21),
+        NativeKey::PageDown => Some(0x22),
+        NativeKey::End => Some(0x23),
+        NativeKey::Home => Some(0x24),
+        NativeKey::Left => Some(0x25),
+        NativeKey::Up => Some(0x26),
+        NativeKey::Right => Some(0x27),
+        NativeKey::Down => Some(0x28),
+        NativeKey::Insert => Some(0x2D),
+        NativeKey::Delete => Some(0x2E),
+        NativeKey::F(n @ 1..=24) => Some(0x6F + u32::from(n)),
+        NativeKey::Char(c) if c.is_ascii_alphanumeric() => {
+            Some(u32::from(c.to_ascii_uppercase() as u8))
+        }
+        NativeKey::Unknown(vk) if vk != 0 && vk <= 0xFF => Some(vk),
+        _ => None,
+    }
 }
 
 fn scale_for_dpi(dpi: u32) -> f64 {
@@ -2302,92 +2335,66 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 0
             }
         }
-        0x0201 | 0x0204 | 0x0207 | 0x020B => {
-            let btn = match msg {
-                0x0201 => NativeButton::Primary,
-                0x0204 => NativeButton::Secondary,
-                0x0207 => NativeButton::Middle,
-                _ => {
-                    let Some(xb) = win32_xbutton(wp) else {
-                        return 0;
-                    };
-                    xb
-                }
+        0x0201 | 0x0202 | 0x0204 | 0x0205 | 0x0207 | 0x0208 | 0x020B | 0x020C => {
+            let Some((btn, down)) = win32_button(msg, wp) else {
+                return 0;
             };
             let ts = unsafe { GetMessageTime() as u32 };
-            let (need_cap, need_focus) = {
-                let st = unsafe { &mut *ptr };
-                st.last_pos = (x, y);
-                st.last_input_time = ts;
-                let was_zero = st.buttons_down.is_empty();
-                st.buttons_down.insert(btn);
-                let want_focus = msg == 0x0201
-                    && win32_should_focus_on_lbutton_down(
-                        st.parent,
-                        st.style,
-                        st.keys.wants_any_key(),
-                    );
-                (was_zero, want_focus)
-            };
-            if need_focus && unsafe { GetFocus() } != hwnd {
-                let _ = unsafe { SetFocus(hwnd) };
-            }
-            // Reload `GWLP_USERDATA` after synchronous `SetFocus` / `SetCapture` because host
-            // focus/capture handlers can synchronously destroy this plugin window (`WM_NCDESTROY`).
-            if need_cap && unsafe { IsWindow(hwnd) } != 0 {
-                let live = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
-                if !live.is_null() {
-                    unsafe { SetCapture(hwnd) };
+            if down {
+                let (need_cap, need_focus) = {
+                    let st = unsafe { &mut *ptr };
+                    st.last_pos = (x, y);
+                    st.last_input_time = ts;
+                    let was_zero = st.buttons_down.is_empty();
+                    st.buttons_down.insert(btn);
+                    let want_focus = btn == NativeButton::Primary
+                        && win32_should_focus_on_lbutton_down(
+                            st.parent,
+                            st.style,
+                            st.keys.wants_any_key(),
+                        );
+                    (was_zero, want_focus)
+                };
+                if need_focus && unsafe { GetFocus() } != hwnd {
+                    let _ = unsafe { SetFocus(hwnd) };
+                }
+                // Reload `GWLP_USERDATA` after synchronous `SetFocus` / `SetCapture` because host
+                // focus/capture handlers can synchronously destroy this plugin window (`WM_NCDESTROY`).
+                if need_cap && unsafe { IsWindow(hwnd) } != 0 {
+                    let live = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
+                    if !live.is_null() {
+                        unsafe { SetCapture(hwnd) };
+                    }
+                }
+            } else {
+                let need_rel = {
+                    let st = unsafe { &mut *ptr };
+                    st.last_pos = (x, y);
+                    st.last_input_time = ts;
+                    if btn == NativeButton::Primary {
+                        st.lbutton_up_seq = st.lbutton_up_seq.wrapping_add(1);
+                    }
+                    let had_cap = !st.buttons_down.is_empty();
+                    st.buttons_down.remove(btn);
+                    had_cap && st.buttons_down.is_empty()
+                };
+                if need_rel {
+                    unsafe { ReleaseCapture() };
                 }
             }
             if unsafe { IsWindow(hwnd) } != 0 {
                 let live = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
                 if !live.is_null() {
                     let mods = super::win32_merge_mouse_mods(win_mods(), wp);
-                    unsafe { &mut *live }
-                        .events
-                        .push(NativeEvent::PointerDown(btn, x, y, mods));
-                }
-            }
-            if msg == 0x020B { 1 } else { 0 }
-        }
-        0x0202 | 0x0205 | 0x0208 | 0x020C => {
-            let btn = match msg {
-                0x0202 => NativeButton::Primary,
-                0x0205 => NativeButton::Secondary,
-                0x0208 => NativeButton::Middle,
-                _ => {
-                    let Some(xb) = win32_xbutton(wp) else {
-                        return 0;
+                    let ev = if down {
+                        NativeEvent::PointerDown(btn, x, y, mods)
+                    } else {
+                        NativeEvent::PointerUp(btn, x, y, mods)
                     };
-                    xb
-                }
-            };
-            let ts = unsafe { GetMessageTime() as u32 };
-            let need_rel = {
-                let st = unsafe { &mut *ptr };
-                st.last_pos = (x, y);
-                st.last_input_time = ts;
-                if msg == 0x0202 {
-                    st.lbutton_up_seq = st.lbutton_up_seq.wrapping_add(1);
-                }
-                let had_cap = !st.buttons_down.is_empty();
-                st.buttons_down.remove(btn);
-                had_cap && st.buttons_down.is_empty()
-            };
-            if need_rel {
-                unsafe { ReleaseCapture() };
-            }
-            if unsafe { IsWindow(hwnd) } != 0 {
-                let live = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
-                if !live.is_null() {
-                    let mods = super::win32_merge_mouse_mods(win_mods(), wp);
-                    unsafe { &mut *live }
-                        .events
-                        .push(NativeEvent::PointerUp(btn, x, y, mods));
+                    unsafe { &mut *live }.events.push(ev);
                 }
             }
-            if msg == 0x020C { 1 } else { 0 }
+            if matches!(msg, 0x020B | 0x020C) { 1 } else { 0 }
         }
         0x020A | 0x020E => {
             let mods = super::win32_merge_mouse_mods(win_mods(), wp);
@@ -2428,23 +2435,23 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let code = crate::keys::physical_key_from_win32_lparam(lp);
             let repeat = win32_lparam_is_repeat(true, lp);
             let is_embedded = win32_is_embedded_child(st.parent, st.style);
-            if is_win_modifier_vk(vk) {
-                st.events.push(NativeEvent::KeyDown {
-                    key: NativeKey::Unknown(vk),
-                    code,
-                    text: String::new(),
-                    mods: win_mods(),
-                    repeat,
-                });
+            if crate::keys::is_ime_process_key(vk) {
+                st.skip_char = false;
+                if let Some(phys) = crate::keys::win32_physical_code(lp) {
+                    let _ = st.keys.admit_composing(phys, repeat);
+                }
+                0
+            } else if is_win_modifier_vk(vk) {
+                if !repeat {
+                    st.events.push(NativeEvent::ModifiersChanged(win_mods()));
+                }
                 // Never forward modifier `WM_SYSKEYDOWN` to `DefWindowProcW` (`SC_KEYMENU` hijack),
                 // and never early-return so `post_win32_embedded_wake` runs below.
                 0
-            } else if !admit_key(hwnd, st, msg, wp, lp) {
-                0
-            } else {
+            } else if let Some(key) = admit_key(hwnd, st, msg, wp, lp) {
                 st.last_keydown_vk = Some(vk);
                 st.events.push(NativeEvent::KeyDown {
-                    key: win_vk(vk),
+                    key,
                     code,
                     text: String::new(),
                     mods: win_mods(),
@@ -2455,14 +2462,16 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 } else {
                     0
                 }
+            } else {
+                0
             }
         }
         0x0102 => {
             let code = (wp & 0xFFFF) as u16;
             let st = unsafe { &mut *ptr };
-            if !std::mem::take(&mut st.skip_char)
-                && let Some(ch) = win32_decode_utf16_char(&mut st.high_surrogate, code)
-            {
+            if std::mem::take(&mut st.skip_char) {
+                st.high_surrogate = None;
+            } else if let Some(ch) = win32_decode_utf16_char(&mut st.high_surrogate, code) {
                 let mods = win_mods();
                 win32_apply_char_queue(&mut st.events, &mut st.last_keydown_vk, ch, mods);
             }
@@ -2523,12 +2532,27 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let vk = wp as u32;
             let code = crate::keys::physical_key_from_win32_lparam(lp);
             let is_embedded = win32_is_embedded_child(st.parent, st.style);
-            if is_win_modifier_vk(vk) {
-                st.events.push(NativeEvent::KeyUp {
-                    key: NativeKey::Unknown(vk),
-                    code,
-                    mods: win_mods(),
-                });
+            if crate::keys::is_ime_process_key(vk) {
+                if let Some(phys) = crate::keys::win32_physical_code(lp) {
+                    let (kept, resolved) = st.keys.admit_and_resolve_key(
+                        Some(phys),
+                        NativeKey::Unknown(vk),
+                        "",
+                        win_mods(),
+                        false,
+                        false,
+                    );
+                    if !kept
+                        && is_embedded
+                        && resolved != NativeKey::Unknown(vk)
+                        && let Some(orig_vk) = win32_key_to_vk(resolved)
+                    {
+                        unsafe { PostMessageW(st.parent, msg, orig_vk as usize, lp) };
+                    }
+                }
+                0
+            } else if is_win_modifier_vk(vk) {
+                st.events.push(NativeEvent::ModifiersChanged(win_mods()));
                 // Never forward modifier `WM_SYSKEYUP` (bare Alt release triggers `SC_KEYMENU`),
                 // and never early-return so `post_win32_embedded_wake` runs below.
                 0
@@ -2536,11 +2560,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 if st.last_keydown_vk == Some(vk) {
                     st.last_keydown_vk = None;
                 }
-                if !admit_key(hwnd, st, msg, wp, lp) {
-                    0
-                } else {
+                if let Some(key) = admit_key(hwnd, st, msg, wp, lp) {
                     st.events.push(NativeEvent::KeyUp {
-                        key: win_vk(vk),
+                        key,
                         code,
                         mods: win_mods(),
                     });
@@ -2549,6 +2571,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                     } else {
                         0
                     }
+                } else {
+                    0
                 }
             }
         }
@@ -3158,6 +3182,25 @@ impl Win32Window {
         }
         Ok((child, granted))
     }
+    pub(super) fn forward_key_to_parent(
+        &mut self,
+        key: NativeKey,
+        _mods: NativeMods,
+        pressed: bool,
+    ) {
+        if !unsafe { (*self.state).alive }
+            || !win32_is_embedded_child(self.parent, unsafe { (*self.state).style })
+        {
+            return;
+        }
+        let Some(vk) = win32_key_to_vk(key) else {
+            return;
+        };
+        let scancode = unsafe { MapVirtualKeyW(vk, 0) } & 0xFF;
+        let msg = if pressed { 0x0100u32 } else { 0x0101u32 };
+        let lparam = win32_forwarded_key_lparam(key, scancode, pressed);
+        unsafe { PostMessageW(self.parent, msg, vk as usize, lparam) };
+    }
     pub(super) fn set_key_claims(&mut self, claims: &crate::KeyClaims) {
         if unsafe { (*self.state).alive } {
             let hosted = win32_is_embedded_child(self.parent, unsafe { (*self.state).style });
@@ -3704,6 +3747,10 @@ mod tests {
         assert_eq!(win32_decode_pending_char('^' as usize), "^");
         assert_eq!(win32_decode_pending_char(0x001B), "");
 
+        // UTF-16 surrogates from VK_PACKET / supplementary Unicode decode as non-empty non-numeric.
+        assert_eq!(win32_decode_pending_char(0xD83C), "\u{FFFD}");
+        assert_eq!(win32_decode_pending_char(0xDFB5), "\u{FFFD}");
+
         // Only arm skip_char when a pressed key was rejected AND a WM_CHAR/WM_DEADCHAR is queued.
         assert!(!win32_next_skip_char(true, false, false));
         assert!(win32_next_skip_char(true, false, true));
@@ -3719,19 +3766,26 @@ mod tests {
             },
             true,
         );
-        assert!(gate.admit_key(
-            win_vk_with_mapped_char(0xDD, 0x8000_0000 | ('\u{00B4}' as u32)),
-            "\u{00B4}",
-            NativeMods::default(),
-            true,
-            false
-        ));
+        assert!(
+            gate.admit_and_resolve_key(
+                Some(0x1A),
+                win_vk_with_mapped_char(0xDD, 0x8000_0000 | ('\u{00B4}' as u32)),
+                "\u{00B4}",
+                NativeMods::default(),
+                true,
+                false
+            )
+            .0
+        );
         let altgr = NativeMods {
             ctrl: true,
             alt: true,
             ..NativeMods::default()
         };
-        assert!(gate.admit_key(NativeKey::Char('q'), "@", altgr, true, false));
+        assert!(
+            gate.admit_and_resolve_key(Some(0x10), NativeKey::Char('q'), "@", altgr, true, false)
+                .0
+        );
     }
 
     #[test]

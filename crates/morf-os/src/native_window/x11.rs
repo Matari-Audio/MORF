@@ -1776,6 +1776,10 @@ impl X11ModTracker {
         }
     }
 
+    const fn is_modifier_keysym(ks: c_ulong) -> bool {
+        matches!(ks, 0xFFE1..=0xFFEE)
+    }
+
     fn on_key(&mut self, state_mods: NativeMods, ks: c_ulong, is_press: bool) -> NativeMods {
         self.reconcile(state_mods);
         let mut out = state_mods;
@@ -1871,7 +1875,6 @@ pub(super) struct X11Window {
     destroyed: bool,
     display_closed: bool,
     keys: crate::keys::KeyGate,
-    pressed_keys: Vec<(c_uint, NativeKey)>,
     mod_tracker: X11ModTracker,
     pending_repeat_key: Option<(c_uint, c_ulong)>,
     // Checked XCB dispatcher over `dpy` (keeps Xlib owning events; zero `XSetErrorHandler`)
@@ -3177,7 +3180,6 @@ impl X11Window {
             } else {
                 crate::keys::KeyGate::default()
             },
-            pressed_keys: Vec::new(),
             mod_tracker: X11ModTracker::default(),
             pending_repeat_key: None,
             xcb,
@@ -4425,23 +4427,9 @@ impl X11Window {
         }
     }
 
-    fn record_pressed_key(&mut self, keycode: c_uint, key: NativeKey) {
-        if let Some(entry) = self.pressed_keys.iter_mut().find(|(kc, _)| *kc == keycode) {
-            entry.1 = key;
-            return;
-        }
-        if self.pressed_keys.len() >= 32 {
-            self.pressed_keys.remove(0);
-        }
-        self.pressed_keys.push((keycode, key));
-    }
-
-    fn take_pressed_key(&mut self, keycode: c_uint) -> Option<NativeKey> {
-        let pos = self
-            .pressed_keys
-            .iter()
-            .position(|(kc, _)| *kc == keycode)?;
-        Some(self.pressed_keys.swap_remove(pos).1)
+    fn has_active_preedit(&self) -> bool {
+        // SAFETY: `self.ime_state` is owned by `self` and accessed on the UI thread.
+        !self.ime_state.is_null() && unsafe { !(&*self.ime_state).preedit.is_empty() }
     }
 
     fn reset_xic_preedit(&mut self) {
@@ -4464,12 +4452,33 @@ impl X11Window {
         }
     }
 
+    fn focus_gained(&mut self) {
+        if !self.xic.is_null()
+            && let Some(f) = self.set_ic_focus
+        {
+            // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
+            unsafe { f(self.xic) };
+        }
+        self.queued.push(NativeEvent::FocusChanged(true));
+    }
+
+    fn focus_lost(&mut self) {
+        // X11 FocusOut MUST NEVER cancel held pointer buttons (X11 mid-click invariant).
+        self.reset_input(ResetReason::FocusLost);
+        if !self.xic.is_null()
+            && let Some(f) = self.unset_ic_focus
+        {
+            // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
+            unsafe { f(self.xic) };
+        }
+        self.queued.push(NativeEvent::FocusChanged(false));
+    }
+
     fn reset_input(&mut self, reason: ResetReason) {
         if reason.resets_keyboard() {
             self.pending_repeat_key = None;
             self.keys.clear_held();
             self.mod_tracker.clear();
-            self.pressed_keys.clear();
             if !self.ime_state.is_null() {
                 // SAFETY: `self.ime_state` is owned by `self` and accessed on the UI thread.
                 unsafe { &mut *self.ime_state }.clear();
@@ -5262,6 +5271,92 @@ impl X11Window {
         let mut pending_resize: Option<(u32, u32, bool)> = None;
         while unsafe { (self.pending)(self.dpy) } > 0 {
             unsafe { (self.next_event)(self.dpy, (&mut ev as *mut XEventBuf).cast()) };
+            let any = unsafe { &*(&ev as *const XEventBuf).cast::<XAnyEvent>() };
+            let (ev_win, ev_type) = (any.window, any.ev_type);
+            if matches!(ev_type, 2 | 3) && ev_win == self.win {
+                let key_ev = unsafe { &*(&ev as *const XEventBuf).cast::<XKeyEvent>() };
+                self.last_input_time = key_ev.time as u32;
+                let is_press = ev_type == 2;
+                if !is_press {
+                    if let Some(peek) = self.peek_event
+                        && unsafe { (self.pending)(self.dpy) } > 0
+                    {
+                        let mut next = XEventBuf([0; 48]);
+                        // SAFETY: `self.dpy` is live and `next` has `XEvent` alignment and size.
+                        unsafe { peek(self.dpy, (&mut next as *mut XEventBuf).cast()) };
+                        if Self::is_auto_repeat_pair(key_ev, &next, self.win) {
+                            self.pending_repeat_key = Some((key_ev.keycode, key_ev.time));
+                            continue;
+                        }
+                    }
+                    self.pending_repeat_key = None;
+                }
+                let is_repeat = is_press
+                    && self.pending_repeat_key.take() == Some((key_ev.keycode, key_ev.time));
+                if !self.xic.is_null()
+                    && (self.keys.accepts_text() || self.has_active_preedit())
+                    && let Some(fe) = self.filter_event
+                    && unsafe { fe((&mut ev as *mut XEventBuf).cast(), 0) } != 0
+                {
+                    self.flush_ime_state_into_queued();
+                    if is_press {
+                        let _ = self.keys.admit_composing(key_ev.keycode, is_repeat);
+                    }
+                    continue;
+                }
+                self.flush_ime_state_into_queued();
+                let pre_mods = x11_mods(key_ev.state as i32);
+                let (ks, text, is_ime_commit) = self.lookup_key_event(&mut ev, is_press);
+                if is_ime_commit && !self.ime_state.is_null() {
+                    let _ = self.keys.admit_composing(key_ev.keycode, is_repeat);
+                    unsafe {
+                        let st = &mut *self.ime_state;
+                        st.clear();
+                        st.events.push(NativeImeEvent::Commit(text));
+                    }
+                    self.flush_ime_state_into_queued();
+                    continue;
+                }
+                let is_mod = X11ModTracker::is_modifier_keysym(ks);
+                let mods = self.mod_tracker.on_key(pre_mods, ks, is_press);
+                let raw_key = x11_keysym(ks, &text);
+                let code = crate::keys::physical_key_from_evdev(key_ev.keycode.saturating_sub(8));
+                let (kept, key) = self.keys.admit_and_resolve_key(
+                    Some(key_ev.keycode),
+                    raw_key,
+                    &text,
+                    mods,
+                    is_press,
+                    is_repeat,
+                );
+                if is_mod {
+                    if !kept {
+                        self.forward_raw_key(&ev);
+                    }
+                    if !is_repeat {
+                        self.queued.push(NativeEvent::ModifiersChanged(mods));
+                    }
+                } else if !kept {
+                    self.forward_raw_key(&ev);
+                    self.queued.push(NativeEvent::KeyPassed {
+                        key,
+                        mods,
+                        pressed: is_press,
+                        xkb: None,
+                    });
+                } else if is_press {
+                    self.queued.push(NativeEvent::KeyDown {
+                        key,
+                        code,
+                        text,
+                        mods,
+                        repeat: is_repeat,
+                    });
+                } else {
+                    self.queued.push(NativeEvent::KeyUp { key, code, mods });
+                }
+                continue;
+            }
             if !self.xic.is_null()
                 && let Some(fe) = self.filter_event
                 && unsafe { fe((&mut ev as *mut XEventBuf).cast(), 0) } != 0
@@ -5270,8 +5365,6 @@ impl X11Window {
                 continue;
             }
             self.flush_ime_state_into_queued();
-            let any = unsafe { &*(&ev as *const XEventBuf).cast::<XAnyEvent>() };
-            let (ev_win, ev_type) = (any.window, any.ev_type);
             if ev_type == 22 && self.parent != 0 && ev_win == self.parent {
                 let cfg = unsafe { &*(&ev as *const XEventBuf).cast::<XConfigureEvent>() };
                 pending_resize = Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32, true));
@@ -5344,75 +5437,6 @@ impl X11Window {
                 continue;
             }
             match ev_type {
-                2 | 3 => {
-                    let key_ev = unsafe { &*(&ev as *const XEventBuf).cast::<XKeyEvent>() };
-                    self.last_input_time = key_ev.time as u32;
-                    let is_press = ev_type == 2;
-                    if !is_press {
-                        if let Some(peek) = self.peek_event
-                            && unsafe { (self.pending)(self.dpy) } > 0
-                        {
-                            let mut next = XEventBuf([0; 48]);
-                            // SAFETY: `self.dpy` is live and `next` has `XEvent` alignment and size.
-                            unsafe { peek(self.dpy, (&mut next as *mut XEventBuf).cast()) };
-                            if Self::is_auto_repeat_pair(key_ev, &next, self.win) {
-                                self.pending_repeat_key = Some((key_ev.keycode, key_ev.time));
-                                continue;
-                            }
-                        }
-                        self.pending_repeat_key = None;
-                    }
-                    let is_repeat = is_press
-                        && self.pending_repeat_key.take() == Some((key_ev.keycode, key_ev.time));
-                    let pre_mods = x11_mods(key_ev.state as i32);
-                    let (ks, text, is_ime_commit) = self.lookup_key_event(&mut ev, is_press);
-                    if is_ime_commit && !self.ime_state.is_null() {
-                        unsafe {
-                            let st = &mut *self.ime_state;
-                            st.clear();
-                            st.events.push(NativeImeEvent::Commit(text));
-                        }
-                        self.flush_ime_state_into_queued();
-                        continue;
-                    }
-                    let mods = self.mod_tracker.on_key(pre_mods, ks, is_press);
-                    let key = if is_press {
-                        let resolved = x11_keysym(ks, &text);
-                        self.record_pressed_key(key_ev.keycode, resolved);
-                        resolved
-                    } else {
-                        self.take_pressed_key(key_ev.keycode)
-                            .unwrap_or_else(|| x11_keysym(ks, &text))
-                    };
-                    let code =
-                        crate::keys::physical_key_from_evdev(key_ev.keycode.saturating_sub(8));
-                    if !self.keys.admit_key_with_code(
-                        Some(key_ev.keycode),
-                        key,
-                        &text,
-                        mods,
-                        is_press,
-                        is_repeat,
-                    ) {
-                        self.forward_raw_key(&ev);
-                        self.queued.push(NativeEvent::KeyPassed {
-                            key,
-                            mods,
-                            pressed: is_press,
-                            xkb: None,
-                        });
-                    } else if is_press {
-                        self.queued.push(NativeEvent::KeyDown {
-                            key,
-                            code,
-                            text,
-                            mods,
-                            repeat: is_repeat,
-                        });
-                    } else {
-                        self.queued.push(NativeEvent::KeyUp { key, code, mods });
-                    }
-                }
                 4 => {
                     let btn_ev = unsafe {
                         &*(&ev as *const XEventBuf).cast::<super::dnd_outbound::XButtonEvent>()
@@ -5503,26 +5527,14 @@ impl X11Window {
                     if !x11_is_real_focus_event(xf.detail) {
                         continue;
                     }
-                    if !self.xic.is_null()
-                        && let Some(f) = self.set_ic_focus
-                    {
-                        unsafe { f(self.xic) };
-                    }
-                    self.queued.push(NativeEvent::FocusChanged(true));
+                    self.focus_gained();
                 }
                 10 => {
                     let xf = unsafe { &*(&ev as *const XEventBuf).cast::<XFocusChangeEvent>() };
                     if !x11_is_real_focus_event(xf.detail) {
                         continue;
                     }
-                    // X11 FocusOut MUST NEVER cancel held pointer buttons (X11 FocusOut invariant).
-                    self.reset_input(ResetReason::FocusLost);
-                    if !self.xic.is_null()
-                        && let Some(f) = self.unset_ic_focus
-                    {
-                        unsafe { f(self.xic) };
-                    }
-                    self.queued.push(NativeEvent::FocusChanged(false));
+                    self.focus_lost();
                 }
                 12 => self.queued.push(NativeEvent::Expose),
                 22 => {
@@ -5567,22 +5579,9 @@ impl X11Window {
                                     self.last_input_time = timestamp;
                                 }
                                 if focused {
-                                    if !self.xic.is_null()
-                                        && let Some(f) = self.set_ic_focus
-                                    {
-                                        // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
-                                        unsafe { f(self.xic) };
-                                    }
-                                    self.queued.push(NativeEvent::FocusChanged(true));
+                                    self.focus_gained();
                                 } else {
-                                    self.reset_input(ResetReason::FocusLost);
-                                    if !self.xic.is_null()
-                                        && let Some(f) = self.unset_ic_focus
-                                    {
-                                        // SAFETY: `self.xic` is a live XIC belonging to `self.dpy`.
-                                        unsafe { f(self.xic) };
-                                    }
-                                    self.queued.push(NativeEvent::FocusChanged(false));
+                                    self.focus_lost();
                                 }
                             }
                             X11ClientMessageAction::Ignore => {}
@@ -6799,7 +6798,11 @@ mod tests {
         let mut gate = crate::keys::KeyGate::new_hosted();
         let none = NativeMods::default();
         // Hosted window before any claims: unclaimed key passes to host.
-        assert!(!gate.admit_key(NativeKey::Space, " ", none, true, false));
+        assert!(
+            !gate
+                .admit_and_resolve_key(None, NativeKey::Space, " ", none, true, false)
+                .0
+        );
         // Even if text field takes focus mid-hold, repeat stays with the host.
         gate.set(
             &crate::KeyClaims {
@@ -6809,16 +6812,22 @@ mod tests {
             true,
         );
         assert!(
-            !gate.admit_key(NativeKey::Space, " ", none, true, true),
+            !gate
+                .admit_and_resolve_key(None, NativeKey::Space, " ", none, true, true)
+                .0,
             "auto-repeat must preserve host ownership mid-hold"
         );
         // Focus loss clears held keys so next fresh press evaluates live claims cleanly.
         gate.clear_held();
         assert!(
-            gate.admit_key(NativeKey::Space, " ", none, true, false),
+            gate.admit_and_resolve_key(None, NativeKey::Space, " ", none, true, false)
+                .0,
             "fresh press after focus-loss clear_held must use current claims"
         );
-        assert!(gate.admit_key(NativeKey::Space, "", none, false, false));
+        assert!(
+            gate.admit_and_resolve_key(None, NativeKey::Space, "", none, false, false)
+                .0
+        );
     }
 
     #[test]
@@ -7009,7 +7018,7 @@ mod tests {
             "set_keyboard_focus(true) on embedded window must send XEMBED_REQUEST_FOCUS to parent"
         );
 
-        // 2. UnmapNotify clears pressed_keys, KeyGate held state, mod_tracker, and pending_repeat_key.
+        // 2. UnmapNotify clears KeyGate held state, mod_tracker, and pending_repeat_key.
         // Move X11 input focus off `win.win` onto `parent_a` and drain `FocusChanged(false)` BEFORE
         // seeding held state so `host.unmap_window(win.win)` cannot deliver `FocusOut`; only the
         // `UnmapNotify` handler can clear state.
@@ -7044,33 +7053,31 @@ mod tests {
             ..crate::KeyClaims::default()
         };
         win.keys.set(&text_claims, true);
-        win.record_pressed_key(38, NativeKey::Char('а'));
-        assert!(win.keys.admit_key_with_code(
-            Some(38),
-            NativeKey::Char('а'),
-            "а",
-            NativeMods::default(),
-            true,
-            false
-        ));
+        assert_eq!(
+            win.keys.admit_and_resolve_key(
+                Some(38),
+                NativeKey::Char('а'),
+                "а",
+                NativeMods::default(),
+                true,
+                false
+            ),
+            (true, NativeKey::Char('а'))
+        );
         win.pending_repeat_key = Some((38, 123));
         win.mod_tracker.on_key(NativeMods::default(), 0xFFE1, true);
         host.unmap_window(win.win as u32).expect("unmap child");
         host.flush().expect("flush unmap");
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        while std::time::Instant::now() < deadline && !win.pressed_keys.is_empty() {
+        while std::time::Instant::now() < deadline && win.pending_repeat_key.is_some() {
             win.poll_events(&mut evs);
-            if !win.pressed_keys.is_empty() {
+            if win.pending_repeat_key.is_some() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
         assert!(
             !evs.contains(&NativeEvent::FocusChanged(false)),
             "unmapping an already-unfocused child must not emit FocusOut; UnmapNotify alone must clear state"
-        );
-        assert!(
-            win.pressed_keys.is_empty(),
-            "UnmapNotify must clear pressed_keys"
         );
         assert!(
             win.pending_repeat_key.is_none(),
@@ -7080,10 +7087,10 @@ mod tests {
             win.mod_tracker.held, 0,
             "UnmapNotify must clear mod_tracker"
         );
-        // Verify KeyGate held entry was cleared (with empty claims, release falls back to false).
+        // Verify KeyGate held entry was cleared (with empty claims, release falls back to false & release key).
         win.keys.set(&crate::KeyClaims::default(), true);
-        assert!(
-            !win.keys.admit_key_with_code(
+        assert_eq!(
+            win.keys.admit_and_resolve_key(
                 Some(38),
                 NativeKey::Unknown(0x06C1),
                 "",
@@ -7091,7 +7098,8 @@ mod tests {
                 false,
                 false
             ),
-            "UnmapNotify must clear held keys in KeyGate"
+            (false, NativeKey::Unknown(0x06C1)),
+            "UnmapNotify must clear held keys and press-time identity in KeyGate"
         );
 
         // 3. ReparentNotify ignores root (teardown) and updates win.parent + StructureNotifyMask on parent_b.
@@ -7394,5 +7402,247 @@ mod tests {
         );
 
         win.destroy();
+    }
+
+    #[test]
+    fn x11_active_preedit_clears_on_focus_out_destroy_notify_and_null_xic() {
+        // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ConnectionExt, EventMask, FocusOutEvent, NotifyDetail, NotifyMode,
+        };
+
+        // 1. Live X11 window with active preedit: FocusOut clears preedit, emits FocusChanged(false),
+        //    and preserves held pointer buttons (X11 mid-click invariant).
+        let mut win =
+            X11Window::open_with_options(0, 128, 128, &super::super::WindowOpenOptions::default())
+                .expect("open X11Window");
+        assert!(!win.ime_state.is_null());
+        win.buttons_down.insert(NativeButton::Primary);
+        unsafe {
+            (*win.ime_state).preedit = "kanji".to_owned();
+        }
+        let (conn, _) = x11rb::connect(None).expect("connect x11rb");
+        let xid = win.win as u32;
+        let focus_out = FocusOutEvent {
+            response_type: 10,
+            detail: NotifyDetail::NONLINEAR,
+            sequence: 0,
+            event: xid,
+            mode: NotifyMode::NORMAL,
+        };
+        conn.send_event(false, xid, EventMask::FOCUS_CHANGE, focus_out)
+            .expect("send FocusOut");
+        conn.flush().expect("flush FocusOut");
+
+        let mut drained = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline
+            && !drained.contains(&NativeEvent::FocusChanged(false))
+        {
+            win.poll_events(&mut drained);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            drained.contains(&NativeEvent::Ime(NativeImeEvent::Clear)),
+            "FocusOut with active preedit must emit NativeImeEvent::Clear; got {drained:?}"
+        );
+        assert!(
+            drained.contains(&NativeEvent::FocusChanged(false)),
+            "FocusOut must emit FocusChanged(false); got {drained:?}"
+        );
+        assert!(
+            !drained.contains(&NativeEvent::PointerCancel),
+            "FocusOut must preserve held pointer buttons without PointerCancel; got {drained:?}"
+        );
+        assert!(win.buttons_down.contains(NativeButton::Primary));
+
+        // 2. Null XIC with active preedit: FocusOut and DestroyNotify clear local preedit safely
+        //    without calling into XIC or blocking on a destroyed X window.
+        let saved_xic = win.xic;
+        win.xic = null_mut();
+        unsafe {
+            (*win.ime_state).preedit = "null_xic_focus".to_owned();
+        }
+        drained.clear();
+        conn.send_event(false, xid, EventMask::FOCUS_CHANGE, focus_out)
+            .expect("send FocusOut with null XIC");
+        conn.flush().expect("flush FocusOut with null XIC");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline
+            && !drained.contains(&NativeEvent::FocusChanged(false))
+        {
+            win.poll_events(&mut drained);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            drained.contains(&NativeEvent::Ime(NativeImeEvent::Clear)),
+            "FocusOut with null XIC must still clear local preedit; got {drained:?}"
+        );
+
+        // Restore real XIC handle (so Drop frees it cleanly) and test DestroyNotify with active preedit.
+        win.xic = saved_xic;
+        unsafe {
+            (*win.ime_state).preedit = "before_destroy".to_owned();
+        }
+        drained.clear();
+        conn.destroy_window(xid).expect("destroy X11 window");
+        conn.flush().expect("flush destroy");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline && !win.destroyed {
+            win.poll_events(&mut drained);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            win.destroyed,
+            "DestroyNotify must mark win.destroyed = true"
+        );
+        assert!(
+            drained.contains(&NativeEvent::Ime(NativeImeEvent::Clear)),
+            "DestroyNotify with active preedit must emit NativeImeEvent::Clear; got {drained:?}"
+        );
+        assert!(
+            drained.contains(&NativeEvent::PointerCancel),
+            "DestroyNotify with held Primary button must emit PointerCancel; got {drained:?}"
+        );
+        win.destroy();
+    }
+
+    #[test]
+    fn x11_embedded_modifier_press_and_release_forward_to_parent() {
+        // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use x11rb::connection::Connection;
+        use x11rb::protocol::Event;
+        use x11rb::protocol::xproto::{
+            ConnectionExt, CreateWindowAux, EventMask, KeyButMask, KeyPressEvent, KeyReleaseEvent,
+            WindowClass,
+        };
+
+        let (conn, screen_num) = x11rb::connect(None).expect("connect x11rb");
+        let root = conn.setup().roots[screen_num].root;
+        let parent_id = conn.generate_id().expect("generate parent window id");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            parent_id,
+            root,
+            0,
+            0,
+            200,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+        )
+        .expect("create parent window");
+        conn.map_window(parent_id).expect("map parent window");
+        conn.flush().expect("flush parent window");
+
+        let mut win = X11Window::open_with_options(
+            parent_id,
+            128,
+            128,
+            &super::super::WindowOpenOptions::default(),
+        )
+        .expect("open embedded X11Window");
+        let child_id = win.win as u32;
+        let k2k = win.keysym_to_keycode.expect("XKeysymToKeycode symbol");
+        let shift_keycode = unsafe { k2k(win.dpy, 0xFFE1) } as u8;
+        assert_ne!(shift_keycode, 0, "Xvfb display must map Shift_L keycode");
+
+        let press = KeyPressEvent {
+            response_type: 2,
+            detail: shift_keycode,
+            sequence: 0,
+            time: 100,
+            root,
+            event: child_id,
+            child: x11rb::NONE,
+            root_x: 10,
+            root_y: 10,
+            event_x: 10,
+            event_y: 10,
+            state: KeyButMask::default(),
+            same_screen: true,
+        };
+        let release = KeyReleaseEvent {
+            response_type: 3,
+            detail: shift_keycode,
+            sequence: 0,
+            time: 120,
+            root,
+            event: child_id,
+            child: x11rb::NONE,
+            root_x: 10,
+            root_y: 10,
+            event_x: 10,
+            event_y: 10,
+            state: KeyButMask::SHIFT,
+            same_screen: true,
+        };
+        conn.send_event(false, child_id, EventMask::KEY_PRESS, press)
+            .expect("send Shift_L press");
+        conn.send_event(false, child_id, EventMask::KEY_RELEASE, release)
+            .expect("send Shift_L release");
+        conn.flush().expect("flush Shift_L press/release");
+
+        let mut drained = Vec::new();
+        let mut parent_press = false;
+        let mut parent_release = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline && !(parent_press && parent_release) {
+            win.poll_events(&mut drained);
+            while let Some(ev) = conn.poll_for_event().expect("poll parent X11 events") {
+                match ev {
+                    Event::KeyPress(k) if k.event == parent_id && k.detail == shift_keycode => {
+                        parent_press = true;
+                    }
+                    Event::KeyRelease(k) if k.event == parent_id && k.detail == shift_keycode => {
+                        parent_release = true;
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert!(
+            parent_press && parent_release,
+            "embedded X11 must forward Shift_L press & release to parent (press={parent_press}, release={parent_release})"
+        );
+        let mod_events: Vec<NativeMods> = drained
+            .iter()
+            .filter_map(|e| match *e {
+                NativeEvent::ModifiersChanged(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mod_events,
+            vec![
+                NativeMods {
+                    shift: true,
+                    ..NativeMods::default()
+                },
+                NativeMods::default(),
+            ],
+            "child must emit ModifiersChanged on Shift_L press and release; got {drained:?}"
+        );
+        assert!(
+            !drained
+                .iter()
+                .any(|e| matches!(e, NativeEvent::KeyPassed { .. })),
+            "modifier press/release must emit ModifiersChanged, not KeyPassed; got {drained:?}"
+        );
+
+        win.destroy();
+        let _ = conn.destroy_window(parent_id);
+        let _ = conn.flush();
     }
 }
