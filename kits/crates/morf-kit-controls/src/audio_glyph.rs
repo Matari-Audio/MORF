@@ -18,6 +18,12 @@ pub enum AudioGlyph {
     Snap,
     /// Greek capital delta: hear only the difference.
     Delta,
+    /// Polarity invert symbol (circle with 45° diagonal slash).
+    Polarity,
+    /// Single centered ring representing mono routing.
+    Mono,
+    /// Twin interlocking rings representing stereo routing.
+    Stereo,
 }
 
 /// Renders a crisp `16×16` procedural vector audio icon with zero boxed backplate.
@@ -173,8 +179,127 @@ pub fn audio_glyph(t: &Tokens, kind: AudioGlyph, active: bool) -> El {
                 out.push(Draw::stroke(poles, solid(ink), mag_st));
                 out
             }
+            AudioGlyph::Polarity => {
+                let (cx, cy, rad) = (8.0_f32, 8.0_f32, 4.6_f32);
+                let mut ring = Path::new();
+                for i in 0..24 {
+                    let a = i as f32 * std::f32::consts::TAU / 24.0;
+                    let p = pt(cx + rad * a.cos(), cy + rad * a.sin());
+                    if i == 0 {
+                        ring.move_to(p);
+                    } else {
+                        ring.line_to(p);
+                    }
+                }
+                ring.close();
+                let mut slash = Path::new();
+                slash.move_to(pt(3.2, 12.8)).line_to(pt(12.8, 3.2));
+                vec![
+                    Draw::stroke(ring, solid(ink), st.clone()),
+                    Draw::stroke(slash, solid(ink), st),
+                ]
+            }
+            AudioGlyph::Mono => {
+                let (cx, cy, rad) = (8.0_f32, 8.0_f32, 4.5_f32);
+                let mut ring = Path::new();
+                for i in 0..28 {
+                    let a = i as f32 * std::f32::consts::TAU / 28.0;
+                    let p = pt(cx + rad * a.cos(), cy + rad * a.sin());
+                    if i == 0 {
+                        ring.move_to(p);
+                    } else {
+                        ring.line_to(p);
+                    }
+                }
+                ring.close();
+                let mut out = Vec::with_capacity(2);
+                if active {
+                    out.push(Draw::fill(ring.clone(), solid(fill)));
+                }
+                out.push(Draw::stroke(ring, solid(ink), st));
+                out
+            }
+            AudioGlyph::Stereo => {
+                let ring_at = |cx: f32| {
+                    let (cy, rad) = (8.0_f32, 4.5_f32);
+                    let mut ring = Path::new();
+                    for i in 0..28 {
+                        let a = i as f32 * std::f32::consts::TAU / 28.0;
+                        let p = pt(cx + rad * a.cos(), cy + rad * a.sin());
+                        if i == 0 {
+                            ring.move_to(p);
+                        } else {
+                            ring.line_to(p);
+                        }
+                    }
+                    ring.close();
+                    ring
+                };
+                let left = ring_at(5.25);
+                let right = ring_at(10.75);
+                let stereo_fill = base.with_alpha(0.14 * base_a);
+                let mut out = Vec::with_capacity(4);
+                if active {
+                    out.push(Draw::fill(left.clone(), solid(stereo_fill)));
+                    out.push(Draw::fill(right.clone(), solid(stereo_fill)));
+                }
+                out.push(Draw::stroke(left, solid(ink), st.clone()));
+                out.push(Draw::stroke(right, solid(ink), st));
+                out
+            }
         }
     })
     .size(16.0, 16.0)
     .fixed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::prelude::{Align, Input, Justify, row};
+    use morf_kit::testing::Bench;
+
+    #[test]
+    fn polarity_mono_and_stereo_glyphs_render_distinct_idle_and_active_frames() {
+        let t = Tokens::studio();
+        let mut rendered = Vec::new();
+        for kind in [AudioGlyph::Polarity, AudioGlyph::Mono, AudioGlyph::Stereo] {
+            let draw = |active: bool| {
+                let mut b = Bench::new((24.0, 24.0));
+                b.frame(Input::default(), &mut |_| {
+                    row([audio_glyph(&t, kind, active)])
+                        .align(Align::Center)
+                        .justify(Justify::Center)
+                        .fill(t.tone(Tone::Surface))
+                        .size(24.0, 24.0)
+                });
+                b.render(2.0)
+            };
+            let idle = draw(false);
+            let active = draw(true);
+            let bg = idle.pixel(0, 0);
+            let count = |px: &morf::raw::Pixmap| {
+                (0..px.height())
+                    .flat_map(|y| (0..px.width()).map(move |x| px.pixel(x, y)))
+                    .filter(|p| {
+                        p[0].abs_diff(bg[0]) as u32
+                            + p[1].abs_diff(bg[1]) as u32
+                            + p[2].abs_diff(bg[2]) as u32
+                            > 12
+                    })
+                    .count()
+            };
+            assert!(count(&idle) > 16, "{kind:?} idle blank");
+            assert!(count(&active) > 16, "{kind:?} active blank");
+            assert_ne!(
+                idle.data(),
+                active.data(),
+                "{kind:?} active must differ visually from idle"
+            );
+            rendered.push(active.data().to_vec());
+        }
+        assert_ne!(rendered[0], rendered[1], "Polarity and Mono must differ");
+        assert_ne!(rendered[1], rendered[2], "Mono and Stereo must differ");
+        assert_ne!(rendered[0], rendered[2], "Polarity and Stereo must differ");
+    }
 }

@@ -43,8 +43,8 @@ pub use slider::{
     slider_face, vslider, wedge,
 };
 pub use studio_chrome::{
-    audio_toggle_btn, close_btn, module_header, power_toggle_btn, refresh_btn, reset_btn, s2_glyph,
-    s2_icon_btn, s2_toggle_btn, settings_btn,
+    audio_toggle_btn, close_btn, module_header, mono_stereo_pair, power_toggle_btn, refresh_btn,
+    reset_btn, s2_glyph, s2_icon_btn, s2_toggle_btn, settings_btn,
 };
 pub use value_control::{
     ControlFace, ControlSize, EditTrigger, Modulation, ReadoutMode, ValueControl, bar_slider,

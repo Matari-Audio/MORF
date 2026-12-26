@@ -23,6 +23,8 @@ pub enum Tone {
     Ink,
     Dim,
     Accent,
+    /// Secondary accent colour role (from `AccentScope::Secondary`).
+    Secondary,
     OnAccent,
     Success,
     Warning,

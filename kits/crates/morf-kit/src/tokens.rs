@@ -59,6 +59,7 @@ pub struct Palette {
     pub ink: Color,
     pub dim: Color,
     pub accent: Color,
+    pub secondary: Color,
     pub on_accent: Color,
     pub success: Color,
     pub warning: Color,
@@ -114,6 +115,7 @@ impl Palette {
             Tone::Ink => self.ink,
             Tone::Dim => self.dim,
             Tone::Accent => self.accent,
+            Tone::Secondary => self.secondary,
             Tone::OnAccent => self.on_accent,
             Tone::Success => self.success,
             Tone::Warning => self.warning,
@@ -267,6 +269,7 @@ impl Palette {
             ink: c.ink,
             dim: c.dim,
             accent,
+            secondary: c.accent(AccentScope::Secondary).text,
             on_accent: morf::theme::ink_on(accent),
             success: c.accent(AccentScope::Positive).text,
             warning: c.accent(AccentScope::Warn).text,
@@ -758,6 +761,15 @@ impl Tokens {
         }
     }
 
+    /// Tokens from a [`ThemeSpec`] with the default studio layout geometry.
+    #[must_use]
+    pub fn from_spec(spec: &ThemeSpec) -> Self {
+        crate::plane::tokens_from_style(&crate::plane::Style {
+            spec: *spec,
+            ..crate::plane::Style::STUDIO
+        })
+    }
+
     /// Tokens from a core `morf_theme` look: its palette, body size, spacing unit and corners.
     #[must_use]
     pub fn from_look(look: Look) -> Self {
@@ -805,7 +817,9 @@ impl Tokens {
     #[must_use]
     pub fn color_tokens(&self) -> ColorTokens {
         let c = &self.color;
-        derive(&ThemeSpec::from_ground(c.canvas, c.surface, c.accent))
+        let mut spec = ThemeSpec::from_ground(c.canvas, c.surface, c.accent);
+        spec.secondary = Some(c.secondary);
+        derive(&spec)
     }
 
     /// These tokens with `scope` as the accent, for controls that read colours from tokens. Build one
@@ -879,5 +893,43 @@ impl Tokens {
 impl Default for Tokens {
     fn default() -> Self {
         Self::from_look(Look::StudioDark)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_spec_secondary_round_trips_through_tokens_and_color_tokens() {
+        let seed = Color::oklch(0.24, 0.01, 250.0);
+        let primary = Color::oklch(0.72, 0.16, 230.0);
+        let custom_secondary = Color::oklch(0.74, 0.18, 35.0);
+        let spec = ThemeSpec {
+            secondary: Some(custom_secondary),
+            ..ThemeSpec::new(seed, primary)
+        };
+        let default_spec = ThemeSpec::new(seed, primary);
+
+        let expected = derive(&spec).accent(AccentScope::Secondary).text;
+        let default_secondary = derive(&default_spec).accent(AccentScope::Secondary).text;
+        assert!(
+            delta_e(expected, default_secondary) > 0.05,
+            "test fixture must pick a custom secondary distinct from the hue-rotated default"
+        );
+
+        let t = Tokens::from_spec(&spec);
+        assert_eq!(t.tone(Tone::Secondary), expected);
+        assert_eq!(t.color.secondary, expected);
+
+        let round_tripped = t.color_tokens().accent(AccentScope::Secondary).text;
+        assert!(
+            delta_e(round_tripped, expected) < 0.02,
+            "Tokens::color_tokens() must preserve secondary accent (got {round_tripped:?}, expected {expected:?})"
+        );
+        assert!(
+            delta_e(round_tripped, default_secondary) > 0.05,
+            "Tokens::color_tokens() must not drop secondary back to default"
+        );
     }
 }

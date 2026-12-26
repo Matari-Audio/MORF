@@ -11,6 +11,7 @@ use morf_kit::{Tokens, Tone, activated};
 use morf_kit_data::{S2Icon, s2_icon_font};
 
 use crate::audio_glyph::{AudioGlyph, audio_glyph};
+use crate::button::{Variant, button};
 
 /// Renders an official Apache-2.0 Adobe Spectrum 2 glyph from [`s2_icon_font()`], optically
 /// centered inside a `size × size` square in `color`.
@@ -168,6 +169,47 @@ pub fn power_toggle_btn(
     })
 }
 
+/// Compact adjacent `[Stereo | Mono]` icon buttons using [`AudioGlyph::Stereo`] and
+/// [`AudioGlyph::Mono`] (`Variant::Soft`, `Tone::Ink`). Returns `Some(false)` when stereo is
+/// clicked and `Some(true)` when mono is clicked.
+pub fn mono_stereo_pair(
+    ui: &mut Ui,
+    t: &Tokens,
+    stereo_id: Id,
+    mono_id: Id,
+    mono: bool,
+) -> (El, Option<bool>) {
+    let stereo_btn = button(ui, t, stereo_id, "Stereo")
+        .variant(Variant::Soft)
+        .tone(Tone::Ink)
+        .picture(t.size.control, |t, _| {
+            audio_glyph(t, AudioGlyph::Stereo, !mono)
+        });
+    let stereo_clicked = stereo_btn.clicked();
+    let stereo_el = stereo_btn.el().tip("Listen in stereo");
+
+    let mono_btn = button(ui, t, mono_id, "Mono")
+        .variant(Variant::Soft)
+        .tone(Tone::Ink)
+        .picture(t.size.control, |t, _| {
+            audio_glyph(t, AudioGlyph::Mono, mono)
+        });
+    let mono_clicked = mono_btn.clicked();
+    let mono_el = mono_btn.el().tip("Listen in mono");
+
+    let picked = if stereo_clicked {
+        Some(false)
+    } else if mono_clicked {
+        Some(true)
+    } else {
+        None
+    };
+    let el = row([stereo_el, mono_el])
+        .gap(t.space.hair)
+        .align(Align::Center);
+    (el, picked)
+}
+
 /// Swiss asymmetric **`X | Title    | O`** module card header: compact left power control,
 /// left-aligned title directly beside it (`t.space.xs` gap), flexible spacer, and right dial or
 /// utility control on a single optical midline, with uniform `t.space.m` bottom breathing space.
@@ -182,4 +224,42 @@ pub fn module_header(t: &Tokens, left_power: El, title: El, right_control: El) -
     ])
     .align(Align::Center)
     .pad((0.0, 0.0, t.space.m, 0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::prelude::Input;
+    use morf_kit::testing::{Bench, centre};
+
+    #[test]
+    fn mono_stereo_pair_emits_click_transitions() {
+        let t = Tokens::studio();
+        let mut bench = Bench::new((160.0, 64.0));
+        let mut mono = false;
+        let mut last = None;
+
+        let step = |ui: &mut Ui, mono: &mut bool, out: &mut Option<bool>| {
+            let (el, picked) = mono_stereo_pair(ui, &t, Id::of("st"), Id::of("mn"), *mono);
+            *out = picked;
+            if let Some(next) = picked {
+                *mono = next;
+            }
+            el
+        };
+
+        bench.frame(Input::default(), &mut |ui| step(ui, &mut mono, &mut last));
+        assert_eq!(last, None);
+        assert!(!mono);
+
+        let mono_pos = centre(bench.rect("mn"));
+        bench.click(mono_pos, &mut |ui| step(ui, &mut mono, &mut last));
+        assert_eq!(last, Some(true));
+        assert!(mono);
+
+        let stereo_pos = centre(bench.rect("st"));
+        bench.click(stereo_pos, &mut |ui| step(ui, &mut mono, &mut last));
+        assert_eq!(last, Some(false));
+        assert!(!mono);
+    }
 }

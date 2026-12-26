@@ -57,6 +57,11 @@ impl SpectrumView {
             .collect()
     }
 
+    /// Updates the exponential fall time constant in seconds (clamped to at least `1e-3`).
+    pub fn set_fall(&mut self, fall: f32) {
+        self.fall = fall.max(1e-3);
+    }
+
     /// Takes the [`Self::columns`] of new sound, `dt` seconds after the ones before. An amplitude
     /// of `full` is 0 dB.
     pub fn feed(&mut self, columns: &[f32], full: f32, dt: f32) {
@@ -68,6 +73,48 @@ impl SpectrumView {
         for (level, column) in self.levels.iter_mut().zip(columns) {
             let new = db(column / full).max(self.floor);
             *level = new.max(*level + part * (new - *level));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_fall_clamps_minimum_and_changes_decay_rate() {
+        let axis = AxisScale::log(20.0, 20_000.0);
+        let mut fast = SpectrumView::new(axis, 4, -90.0, 0.5);
+        let mut slow = SpectrumView::new(axis, 4, -90.0, 0.5);
+
+        fast.set_fall(0.05);
+        slow.set_fall(1.0);
+
+        let peak = [1.0_f32; 4];
+        let silence = [0.0_f32; 4];
+        fast.feed(&peak, 1.0, 0.016);
+        slow.feed(&peak, 1.0, 0.016);
+        fast.feed(&silence, 1.0, 0.05);
+        slow.feed(&silence, 1.0, 0.05);
+
+        assert!(
+            fast.levels()[0] < slow.levels()[0] - 10.0,
+            "smaller fall time must decay faster: fast={} slow={}",
+            fast.levels()[0],
+            slow.levels()[0]
+        );
+
+        // Zero, negative, and NaN fall values clamp safely to 1e-3 without NaN levels.
+        for bad in [0.0, -5.0, f32::NAN] {
+            fast.set_fall(bad);
+            assert!(
+                (fast.fall - 1e-3).abs() < 1e-9,
+                "bad={bad} -> {}",
+                fast.fall
+            );
+            fast.feed(&peak, 1.0, 0.016);
+            fast.feed(&silence, 1.0, 0.016);
+            assert!(fast.levels().iter().all(|v| v.is_finite()));
         }
     }
 }

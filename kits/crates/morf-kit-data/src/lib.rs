@@ -680,6 +680,99 @@ pub fn curve_filled(
     .h(Len::Pct(100.0))
 }
 
+/// A glowing curve trace through `pts` (each in `0..=1` of width and height, y = 0 at top)
+/// with an optional linear-gradient under-fill toward `zero_y`, a 3-layer soft halo polyline,
+/// and a glowing operating head at the final point.
+#[must_use]
+pub fn curve_glow(
+    pts: Arc<[(f32, f32)]>,
+    color: Color,
+    head_ink: Color,
+    width: f32,
+    zero_y: Option<f32>,
+    dot_radius: f32,
+) -> El {
+    let key = pts
+        .iter()
+        .fold(
+            CanvasKey::new(0x6372_7667)
+                .color(color)
+                .color(head_ink)
+                .f32(width)
+                .bool(zero_y.is_some())
+                .f32(zero_y.unwrap_or(0.0))
+                .f32(dot_radius)
+                .u64(pts.len() as u64),
+            |k, &(x, y)| k.f32(x).f32(y),
+        )
+        .finish();
+    canvas_keyed(key, move |r| {
+        if pts.is_empty() {
+            return vec![];
+        }
+        let at = |x: f32, y: f32| Point::new(r.x + x * r.w, r.y + y * r.h);
+        let mut out = Vec::with_capacity(7);
+        if pts.len() >= 2 {
+            if let Some(zy) = zero_y {
+                let first = pts[0];
+                let last = pts[pts.len() - 1];
+                let mut area = Path::new();
+                area.move_to(at(first.0, zy));
+                for &(x, y) in pts.iter() {
+                    area.line_to(at(x, y));
+                }
+                area.line_to(at(last.0, zy));
+                area.close();
+                out.push(Draw::fill(
+                    area,
+                    Paint::Gradient(Gradient::linear(
+                        at(first.0, first.1),
+                        at(last.0, last.1),
+                        vec![
+                            ColorStop {
+                                offset: 0.0,
+                                rgba: color.with_alpha(0.06).to_linear_rgba().to_array(),
+                            },
+                            ColorStop {
+                                offset: 1.0,
+                                rgba: color.with_alpha(0.36).to_linear_rgba().to_array(),
+                            },
+                        ],
+                    )),
+                ));
+            }
+            let halo = |w: f32, c: Color| Draw::Polyline {
+                points: pts.iter().map(|&(x, y)| (at(x, y), w)).collect(),
+                paint: solid(c),
+                cap: Cap::Round,
+            };
+            out.push(halo(width * 4.5, color.with_alpha(0.10)));
+            out.push(halo(width * 2.4, color.with_alpha(0.24)));
+            out.push(halo(width * 1.35, head_ink.with_alpha(0.95)));
+        }
+        if dot_radius > 0.0
+            && let Some(&(hx, hy)) = pts.last()
+        {
+            let head = at(hx, hy);
+            out.push(Draw::fill(
+                morf_kit::paint::disc(head, 2.8 * dot_radius),
+                solid(color.with_alpha(0.14)),
+            ));
+            out.push(Draw::fill(
+                morf_kit::paint::disc(head, 1.65 * dot_radius),
+                solid(color.with_alpha(0.34)),
+            ));
+            out.push(Draw::fill(
+                morf_kit::paint::disc(head, dot_radius),
+                solid(head_ink),
+            ));
+        }
+        out
+    })
+    .full()
+    .pass_through()
+}
+
 /// A solid or dashed reference line through `pts`, each in `0..=1` of width and height (y 0 at
 /// top), drawn in `color` at `width` px: threshold rails, target level guides, gate boundaries.
 #[must_use]
@@ -1219,6 +1312,8 @@ impl IntoEl for Heatmap<'_> {
 mod tests {
     use super::*;
     use morf::PaintCmd;
+    use morf::prelude::Input;
+    use morf_kit::testing::Bench;
 
     fn collect_gradient_stops(draws: &[Draw], out: &mut Vec<Vec<ColorStop>>) {
         for draw in draws {
@@ -1300,5 +1395,83 @@ mod tests {
                 "horizontal={horizontal}: silent meter must emit zero gradient draws"
             );
         }
+    }
+
+    #[test]
+    fn curve_glow_paints_halo_fill_and_head_and_handles_short_slices() {
+        let t = Tokens::studio();
+        let accent = t.tone(Tone::Accent);
+        let ink = t.tone(Tone::Ink);
+
+        // Multi-point with gradient zero_y fill: produces non-empty paint commands and visible pixels.
+        let pts: Arc<[(f32, f32)]> = Arc::from([(0.1, 0.8), (0.5, 0.4), (0.9, 0.2)]);
+        let mut bench = Bench::new((160.0, 120.0));
+        bench.frame(Input::default(), &mut |_| {
+            stack([curve_glow(pts.clone(), accent, ink, 2.0, Some(0.9), 4.0)])
+                .fill(t.tone(Tone::Well))
+                .w(Len::Fill)
+                .h(Len::Fill)
+        });
+        assert!(
+            !bench.ui.scene().commands.is_empty(),
+            "curve_glow must emit paint commands"
+        );
+        let px = bench.render(1.0);
+        let bg = px.pixel(0, 0);
+        let mut lit = 0usize;
+        for y in 0..px.height() {
+            for x in 0..px.width() {
+                let p = px.pixel(x, y);
+                let diff = p[0].abs_diff(bg[0]) as u32
+                    + p[1].abs_diff(bg[1]) as u32
+                    + p[2].abs_diff(bg[2]) as u32;
+                if diff > 8 {
+                    lit += 1;
+                }
+            }
+        }
+        assert!(lit > 40, "curve_glow must render visible pixels, got {lit}");
+
+        // Empty slice: never panics and emits no glow pixels.
+        let empty: Arc<[(f32, f32)]> = Arc::from([]);
+        let mut bench_empty = Bench::new((80.0, 60.0));
+        bench_empty.frame(Input::default(), &mut |_| {
+            stack([curve_glow(empty.clone(), accent, ink, 2.0, Some(0.5), 4.0)])
+                .fill(t.tone(Tone::Well))
+                .w(Len::Fill)
+                .h(Len::Fill)
+        });
+        let px_empty = bench_empty.render(1.0);
+        let bg_empty = px_empty.pixel(0, 0);
+        for y in 0..px_empty.height() {
+            for x in 0..px_empty.width() {
+                let p = px_empty.pixel(x, y);
+                let max_diff = p[0]
+                    .abs_diff(bg_empty[0])
+                    .max(p[1].abs_diff(bg_empty[1]))
+                    .max(p[2].abs_diff(bg_empty[2]));
+                assert!(
+                    max_diff <= 2,
+                    "empty curve_glow must leave background untouched: got {p:?} vs {bg_empty:?}"
+                );
+            }
+        }
+
+        // Single-point slice: never panics and paints the operating head dot.
+        let single: Arc<[(f32, f32)]> = Arc::from([(0.5, 0.5)]);
+        let mut bench_one = Bench::new((80.0, 60.0));
+        bench_one.frame(Input::default(), &mut |_| {
+            stack([curve_glow(single.clone(), accent, ink, 2.0, Some(0.9), 4.0)])
+                .fill(t.tone(Tone::Well))
+                .w(Len::Fill)
+                .h(Len::Fill)
+        });
+        let px_one = bench_one.render(1.0);
+        let bg_one = px_one.pixel(0, 0);
+        assert_ne!(
+            px_one.pixel(40, 30),
+            bg_one,
+            "single-point curve_glow must still draw the head dot"
+        );
     }
 }

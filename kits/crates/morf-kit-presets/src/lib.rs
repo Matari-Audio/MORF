@@ -4,10 +4,14 @@
 //! `category_pills`, `preset_row`, `inline_name_form`, `footer_bar`, `empty_state`,
 //! `preset_detail_pane`).
 
+pub mod bar;
 pub mod controller;
 pub mod model;
 pub mod slots;
 
+pub use bar::{
+    PresetBarAction, PresetBarItem, PresetBarSpec, PresetBarState, PresetNaming, preset_bar,
+};
 pub use controller::{BrowserForm, EscapeEffect, PresetBrowserController};
 pub use model::{
     PresetDetailModel, PresetEntry, PresetFilter, PresetItem, PresetShelf, PresetSort,
