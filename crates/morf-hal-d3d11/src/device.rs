@@ -243,12 +243,20 @@ impl D3d11Device {
         )
     }
 
-    /// Evicts transient render-target pools and bloom/blur scratch textures under memory pressure.
+    /// Evicts transient render-target pools and bloom/blur scratch textures under memory pressure
+    /// and flushes deferred COM destruction on the immediate context (matching Metal/Vulkan).
     pub fn shrink_caches_for_oom(&mut self) {
         self.fx_pool = D3d11FxPool::default();
         self.post = D3d11Post::default();
         self.blur = ([0; 2], None);
         self.ages.invalidate();
+        if let Ok(st) = self.shared.state.lock()
+            && let Ok(dc) = st.dc()
+        {
+            // SAFETY: `dc` is a live `ID3D11DeviceContext` protected by `SharedState`; flushing
+            // prompts the driver to release deferred memory for evicted render targets immediately.
+            unsafe { dc.Flush() };
+        }
     }
 
     /// Forces full swapchain redraw on the next present.
@@ -282,14 +290,6 @@ impl D3d11Device {
     #[must_use]
     pub const fn direct(&self) -> bool {
         self.direct
-    }
-    #[must_use]
-    pub const fn frame_was_shown(&self) -> bool {
-        self.present.last_frame_shown
-    }
-    #[must_use]
-    pub const fn present_was_busy(&self) -> bool {
-        self.present.last_present_busy
     }
     #[must_use]
     pub fn is_device_lost(&self) -> bool {
@@ -377,7 +377,9 @@ impl D3d11Device {
         if code.is_ok() {
             return Ok(());
         }
-        if is_device_lost_hr(code.0) {
+        if morf_hal_core::resilience::classify_d3d11_hresult(code.0)
+            == morf_hal_core::resilience::GpuErrorClass::DeviceLost
+        {
             self.device_lost = true;
             self.shared
                 .device_lost
@@ -394,6 +396,11 @@ impl D3d11Device {
     }
 
     pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
+        morf_hal_core::validate_texture_extent_2d(
+            desc.width,
+            desc.height,
+            D3D11_MAX_TEXTURE_DIM_2D,
+        )?;
         let dev = self.shared.device();
         let fmt = atlas_dxgi(desc.format);
         let want_uav = desc.storage && desc.format.supports_storage_image();
@@ -700,8 +707,12 @@ impl D3d11Device {
             match attempt {
                 Ok(res) => return Ok(res),
                 Err(err) => {
-                    if matches!(err, FfiError::D3d11 { hresult, .. } if is_device_lost_hr(hresult))
-                    {
+                    if matches!(
+                        err,
+                        FfiError::D3d11 { hresult, .. }
+                            if morf_hal_core::resilience::classify_d3d11_hresult(hresult)
+                                == morf_hal_core::resilience::GpuErrorClass::DeviceLost
+                    ) {
                         return Err(err);
                     }
                     if let Some(&next) = ladder.get(step + 1) {
@@ -1368,7 +1379,9 @@ impl D3d11Device {
                         (sc.hwnd, sc.is_child, sc.requested_transparent);
                     Self::drop_swapchain(dcomp.as_ref(), sc);
                     self.present.on_surface_changed();
-                    if is_device_lost_hr(code.0) {
+                    if morf_hal_core::resilience::classify_d3d11_hresult(code.0)
+                        == morf_hal_core::resilience::GpuErrorClass::DeviceLost
+                    {
                         self.check_hr("IDXGISwapChain::ResizeBuffers", code)?;
                     }
                     // Non-device-lost resize failure: flush released swapchain briefly under lock,
@@ -1559,7 +1572,7 @@ impl D3d11Device {
             &mut sc.first_present,
             &mut sc.present_idx,
         );
-        if outcome == PresentOutcome::RetryWithoutDoNotWait {
+        if outcome == DxgiPresentAction::RetryWithoutDoNotWait {
             code = call_present(sc, DXGI_PRESENT(0));
             outcome = self.present.on_present_result(
                 Self::classify_hr(code),
@@ -1569,14 +1582,14 @@ impl D3d11Device {
             );
         }
         match outcome {
-            PresentOutcome::Shown => Ok(()),
-            PresentOutcome::Skipped { invalidate_ages } => {
+            DxgiPresentAction::Shown => Ok(()),
+            DxgiPresentAction::Skipped { invalidate_ages } => {
                 if invalidate_ages {
                     self.ages.invalidate();
                 }
                 Ok(())
             }
-            PresentOutcome::RetryWithoutDoNotWait | PresentOutcome::Error => {
+            DxgiPresentAction::RetryWithoutDoNotWait | DxgiPresentAction::Error => {
                 self.ages.invalidate();
                 self.check_hr("IDXGISwapChain::Present", code)
             }
@@ -1897,7 +1910,7 @@ impl D3d11Device {
             self.fx_pool,
         ) = (pipes, blend_pipes, eff_pipes, fx_pool);
         let damage_tiles_len = core::mem::take(&mut self.damage_tiles_len);
-        let stats = stats_res.inspect_err(|_| self.ages.invalidate())?;
+        let mut stats = stats_res.inspect_err(|_| self.ages.invalidate())?;
 
         let (mut dirty_rects_buf, mut dirty_rects_len) = ([D3d11Rect::default(); 16], 0usize);
         if let (
@@ -2031,6 +2044,7 @@ impl D3d11Device {
         (self.frames, self.fresh_target, self.direct) = (self.frames + 1, false, ldr);
         present_res?;
         self.shared.drain_debug_messages()?;
+        stats.present_outcome = self.present.last_outcome();
         Ok(stats)
     }
 
@@ -2358,8 +2372,10 @@ impl morf_hal_core::GpuDevice for D3d11Device {
         Self::is_device_lost(self)
     }
 
-    fn mark_empty_frame_dispatched(&self) -> bool {
-        true
+    fn limits(&self) -> morf_hal_core::GpuLimits {
+        morf_hal_core::GpuLimits {
+            max_texture_dim_2d: D3D11_MAX_TEXTURE_DIM_2D,
+        }
     }
 
     fn invalidate_swapchain(&mut self) {
@@ -2407,14 +2423,6 @@ impl morf_hal_core::GpuDevice for D3d11Device {
 
     fn keeps_target(&self, viewport: [u32; 2]) -> bool {
         Self::keeps_target(self, viewport)
-    }
-
-    fn frame_was_shown(&self) -> bool {
-        Self::frame_was_shown(self)
-    }
-
-    fn present_was_busy(&self) -> bool {
-        Self::present_was_busy(self)
     }
 
     fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {

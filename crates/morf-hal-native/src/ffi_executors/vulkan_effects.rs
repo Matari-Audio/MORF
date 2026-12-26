@@ -610,7 +610,7 @@ fn create_pooled_rgba16f(
     width: u32,
     height: u32,
 ) -> Result<VulkanImage, FfiError> {
-    validate_image_extent_2d(width, height, max_image_dimension2_d)?;
+    morf_hal_core::validate_texture_extent_2d(width, height, max_image_dimension2_d)?;
     let ici = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(TARGET_FORMAT)

@@ -10,7 +10,7 @@ use crate::compute::{
     ComputePipelineId,
 };
 use crate::effects::GpuFrameEffects;
-use crate::ffi::{DispatchStats, FfiError, GpuShader, NativeSurface, PresentConfig};
+use crate::ffi::{DispatchStats, FfiError, GpuLimits, GpuShader, NativeSurface, PresentConfig};
 
 /// Per-frame submission arguments passed to [`GpuDevice::execute_frame`].
 #[derive(Debug, Clone, Copy)]
@@ -74,13 +74,13 @@ pub trait GpuDevice {
     fn is_device_lost(&self) -> bool;
 
     /// Whether `err` (or latched device state) requires retiring and rebuilding this backend device.
-    fn is_fatal_error(&self, _err: &FfiError) -> bool {
-        self.is_device_lost()
+    fn is_fatal_error(&self, err: &FfiError) -> bool {
+        self.is_device_lost() || err.classify() == crate::resilience::GpuErrorClass::DeviceLost
     }
 
-    /// Whether an empty command stream with no record copies should still be reported as hardware-dispatched.
-    fn mark_empty_frame_dispatched(&self) -> bool {
-        false
+    /// Hardware resource limits reported by this backend device.
+    fn limits(&self) -> GpuLimits {
+        GpuLimits::default()
     }
 
     /// Marks the active swapchain dirty so the next frame rebuilds it cleanly without retiring the device.
@@ -115,20 +115,6 @@ pub trait GpuDevice {
 
     /// Whether a `viewport` frame can reuse the existing render target for partial damage.
     fn keeps_target(&self, viewport: [u32; 2]) -> bool;
-
-    /// Whether the last frame reached the window. `false` when the window system had no image to
-    /// draw into, as for a hidden window; draw it again later.
-    fn frame_was_shown(&self) -> bool {
-        true
-    }
-
-    /// Whether the last present was skipped solely because the GPU queue was busy (e.g. D3D11
-    /// `DXGI_ERROR_WAS_STILL_DRAWING` under `DXGI_PRESENT_DO_NOT_WAIT`) rather than the window
-    /// being occluded or minimized. Callers should retry on the next refresh interval instead of
-    /// pausing for the hidden-window backoff cadence.
-    fn present_was_busy(&self) -> bool {
-        false
-    }
 
     /// Whether a partial-damage frame would switch between the 8-bit and HDR render targets.
     fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool;

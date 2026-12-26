@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use morf_hal_core::atlas::AtlasFormat;
 use morf_hal_core::compute::ComputePipelineDesc;
 use morf_hal_core::ffi::FfiError;
-use morf_hal_core::{AdapterFilter, AdapterInfo, BlendMode, DeviceType, FallbackReason};
+use morf_hal_core::{AdapterFilter, BlendMode, DeviceType, FallbackReason};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL1,
@@ -220,6 +220,7 @@ pub(crate) fn create_tex2d(
     bind: u32,
     cpu: u32,
 ) -> Result<ID3D11Texture2D, FfiError> {
+    morf_hal_core::validate_texture_extent_2d(w, h, D3D11_MAX_TEXTURE_DIM_2D)?;
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
@@ -1090,7 +1091,8 @@ impl SharedD3d11 {
                 merged.push(entry);
             }
         }
-        let wrote_ok = write_cache_atomic(&path, &encode_pipeline_cache(&merged)).is_ok();
+        let wrote_ok =
+            write_cache_atomic_if_changed(&path, &encode_pipeline_cache(&merged)).is_ok();
         if let Ok(mut st) = self.state.lock() {
             for entry in added_from_disk {
                 if !st
@@ -1497,21 +1499,14 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
         for (ad, d) in enumerated {
             // SAFETY: queries UMD driver version from DXGI adapter.
             let umd_ver = unsafe { ad.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
-            let dev_type = if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-                DeviceType::Cpu
-            } else if d.DedicatedVideoMemory >= (256 << 20) {
-                DeviceType::DiscreteGpu
-            } else {
-                DeviceType::IntegratedGpu
-            };
-            infos.push(AdapterInfo {
-                name: decode_dxgi_adapter_name(&d.Description),
-                driver_name: String::from("D3D11"),
-                device_type: dev_type,
-                vendor_id: d.VendorId,
-                device_id: d.DeviceId,
-                vram_bytes: (d.DedicatedVideoMemory as u64).max(d.SharedSystemMemory as u64),
-            });
+            infos.push(dxgi_adapter_info(
+                &d.Description,
+                (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
+                d.VendorId,
+                d.DeviceId,
+                d.DedicatedVideoMemory as u64,
+                d.SharedSystemMemory as u64,
+            ));
             versions.push(format_umd_driver_version(umd_ver));
         }
         select_d3d11_probe_fingerprint_ordered(&infos, &versions, order, false, allow_warp)
@@ -1741,22 +1736,14 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
             for (ad, d) in enumerated {
                 // SAFETY: queries the UMD driver version for diagnostics.
                 let umd_ver = unsafe { ad.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
-                let dev_type = if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-                    DeviceType::Cpu
-                } else if d.DedicatedVideoMemory >= (256 << 20) {
-                    DeviceType::DiscreteGpu
-                } else {
-                    DeviceType::IntegratedGpu
-                };
-                let adapter_name = decode_dxgi_adapter_name(&d.Description);
-                infos.push(AdapterInfo {
-                    name: adapter_name,
-                    driver_name: String::from("D3D11"),
-                    device_type: dev_type,
-                    vendor_id: d.VendorId,
-                    device_id: d.DeviceId,
-                    vram_bytes: (d.DedicatedVideoMemory as u64).max(d.SharedSystemMemory as u64),
-                });
+                infos.push(dxgi_adapter_info(
+                    &d.Description,
+                    (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
+                    d.VendorId,
+                    d.DeviceId,
+                    d.DedicatedVideoMemory as u64,
+                    d.SharedSystemMemory as u64,
+                ));
                 telems.push(D3d11AdapterTelemetry {
                     driver_version: format_umd_driver_version(umd_ver),
                     dedicated_vram_mb: (d.DedicatedVideoMemory as u64) / (1024 * 1024),

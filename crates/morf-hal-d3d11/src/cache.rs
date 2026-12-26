@@ -1,19 +1,25 @@
 //! Cross-platform pure D3D11 helpers: DXBC cache, unique atomic writes, adapter+LUID+UMD keying,
 //! swapchain mode policy, dirty-rect clamping, and blend/specialization descriptors.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+pub use morf_hal_core::cache::{
+    CacheSaveTracker, FNV1A_64_OFFSET_BASIS, fnv1a_mix, fnv1a_mix_lf, write_cache_atomic_if_changed,
+};
+use morf_hal_core::resilience::{GpuErrorClass, classify_d3d11_hresult};
+use morf_hal_core::{AdapterFilter, AdapterInfo, DeviceType, PresentOutcome};
 
 use crate::abi::D3d11Rect;
 use crate::{POST_HLSL_SRC, QUAD_HLSL_SRC, STROKE_HLSL_SRC};
 
 static CACHE_DIR_OVERRIDE: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const CACHE_MAGIC: &[u8; 8] = b"MRFD3D11";
 /// Bumped to 3 when custom `morf-shade` shaders moved to `/Ges /O1` to avoid FXC `/O3` compile stalls.
 const CACHE_VERSION: u32 = 3;
 pub const DEFAULT_FRAME_SPEC: u32 = 6;
+/// Direct3D 11 Feature Level 11_0 guaranteed maximum 2D texture dimension (`D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION`).
+pub const D3D11_MAX_TEXTURE_DIM_2D: u32 = 16_384;
 
 /// Overrides the on-disk DXBC cache directory without mutating process env vars.
 pub fn set_pipeline_cache_dir(dir: Option<Option<PathBuf>>) {
@@ -23,38 +29,14 @@ pub fn set_pipeline_cache_dir(dir: Option<Option<PathBuf>>) {
 }
 
 #[must_use]
-pub const fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
-    let mut i = 0;
-    while i < bytes.len() {
-        h = (h ^ bytes[i] as u64).wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
-    h ^ 0xff
-}
-
-/// FNV-1a 64-bit mix that skips `b'\r'` bytes so LF and CRLF checkouts produce identical hashes.
-#[must_use]
-pub const fn fnv1a_mix_lf(mut h: u64, bytes: &[u8]) -> u64 {
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\r' {
-            h = (h ^ bytes[i] as u64).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        i += 1;
-    }
-    h ^ 0xff
-}
-
-#[must_use]
 pub fn hash_u64(vals: &[u64]) -> u64 {
-    vals.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
-        fnv1a_mix(h, &v.to_le_bytes())
-    })
+    vals.iter()
+        .fold(FNV1A_64_OFFSET_BASIS, |h, v| fnv1a_mix(h, &v.to_le_bytes()))
 }
 
 #[must_use]
 pub const fn builtin_shader_fingerprint() -> u64 {
-    let h = fnv1a_mix_lf(0xcbf2_9ce4_8422_2325, QUAD_HLSL_SRC.as_bytes());
+    let h = fnv1a_mix_lf(FNV1A_64_OFFSET_BASIS, QUAD_HLSL_SRC.as_bytes());
     fnv1a_mix_lf(
         fnv1a_mix_lf(h, POST_HLSL_SRC.as_bytes()),
         STROKE_HLSL_SRC.as_bytes(),
@@ -156,118 +138,37 @@ pub fn decode_pipeline_cache(raw: &[u8]) -> Option<Vec<(u8, u64, Vec<u8>)>> {
     (off == payload.len()).then_some(entries)
 }
 
-/// Unique sibling temp path `*.tmp.<pid>.<tid>.<seq>` for race-free multi-instance writes.
+/// Builds a normalized [`AdapterInfo`] from raw DXGI `DXGI_ADAPTER_DESC1` fields.
+///
+/// Applies UMA `dedicated.max(shared)` ONLY for [`DeviceType::IntegratedGpu`] via
+/// [`AdapterFilter::effective_vram_bytes`], keeping discrete GPUs anchored to their true
+/// dedicated VRAM rather than inflating them with host `SharedSystemMemory`.
 #[must_use]
-pub fn unique_temp_path(path: &Path) -> PathBuf {
-    let tid = fnv1a_mix(
-        0xcbf2_9ce4_8422_2325,
-        format!("{:?}", std::thread::current().id()).as_bytes(),
-    ) & 0xffff_ffff;
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    path.with_extension(format!("bin.tmp.{}.{tid:08x}.{seq}", std::process::id()))
-}
-
-pub fn write_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_cache_atomic_with(path, bytes, |tmp, data| std::fs::write(tmp, data))
-}
-
-fn write_cache_atomic_with(
-    path: &Path,
-    bytes: &[u8],
-    write_fn: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = unique_temp_path(path);
-    if let Err(e) = write_fn(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(path);
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    }
-    Ok(())
-}
-
-/// Tracks DXBC cache dirty state and the last attempted flush generation so a failed disk save
-/// (e.g. full disk or read-only cache directory) is not retried on every UI frame until new
-/// bytecode is compiled.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CacheSaveTracker {
-    generation: u64,
-    saved_generation: u64,
-    last_attempted_generation: u64,
-}
-
-impl CacheSaveTracker {
-    /// Creates a clean tracker with no pending disk writes.
-    #[inline]
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            generation: 0,
-            saved_generation: 0,
-            last_attempted_generation: 0,
-        }
-    }
-
-    /// Marks a new or updated cache entry, advancing the dirty generation so the next flush runs.
-    #[inline]
-    pub fn mark_dirty(&mut self) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        self.generation
-    }
-
-    /// Returns `Some(generation)` when unsaved entries exist that have not yet been attempted
-    /// for the current generation.
-    #[inline]
-    #[must_use]
-    pub const fn pending_generation(&self) -> Option<u64> {
-        if self.generation != self.saved_generation
-            && self.generation != self.last_attempted_generation
-        {
-            Some(self.generation)
-        } else {
-            None
-        }
-    }
-
-    /// Returns `Some(generation)` whenever unsaved entries exist, ignoring
-    /// `last_attempted_generation`, for a final shutdown flush on teardown.
-    #[inline]
-    #[must_use]
-    pub const fn pending_generation_force(&self) -> Option<u64> {
-        if self.generation != self.saved_generation {
-            Some(self.generation)
-        } else {
-            None
-        }
-    }
-
-    /// Records the outcome of attempting to persist `attempted_gen`.
-    ///
-    /// On success, marks `attempted_gen` saved. On failure, records `attempted_gen` as attempted
-    /// so subsequent frames do not retry disk I/O until [`Self::mark_dirty`] advances the
-    /// generation again.
-    #[inline]
-    pub fn finish_attempt(&mut self, attempted_gen: u64, wrote_ok: bool) {
-        self.last_attempted_generation = attempted_gen;
-        if wrote_ok {
-            self.saved_generation = attempted_gen;
-        }
-    }
-
-    /// Current monotonic cache generation.
-    #[inline]
-    #[must_use]
-    pub const fn generation(&self) -> u64 {
-        self.generation
-    }
+pub fn dxgi_adapter_info(
+    description: &[u16],
+    is_software_flag: bool,
+    vendor_id: u32,
+    device_id: u32,
+    dedicated_vram_bytes: u64,
+    shared_system_bytes: u64,
+) -> AdapterInfo {
+    let device_type = if is_software_flag {
+        DeviceType::Cpu
+    } else if dedicated_vram_bytes >= (256 << 20) {
+        DeviceType::DiscreteGpu
+    } else {
+        DeviceType::IntegratedGpu
+    };
+    let mut info = AdapterInfo {
+        name: decode_dxgi_adapter_name(description),
+        driver_name: String::from("D3D11"),
+        device_type,
+        vendor_id,
+        device_id,
+        vram_bytes: dedicated_vram_bytes,
+    };
+    info.vram_bytes = AdapterFilter::effective_vram_bytes(&info, shared_system_bytes);
+    info
 }
 
 /// Decodes a NUL-terminated UTF-16 `DXGI_ADAPTER_DESC1::Description` into a trimmed adapter name,
@@ -527,7 +428,9 @@ impl FailedShaderCache {
 pub fn is_non_retiring_custom_shader_error(err: &morf_hal_core::ffi::FfiError) -> bool {
     use morf_hal_core::ffi::FfiError;
     match err {
-        FfiError::D3d11 { hresult, .. } => !is_device_lost_hr(*hresult),
+        FfiError::D3d11 { hresult, .. } => {
+            classify_d3d11_hresult(*hresult) != GpuErrorClass::DeviceLost
+        }
         FfiError::Backend(msg) => {
             !msg.contains("poisoned")
                 && !msg.contains("shut down")
@@ -663,17 +566,6 @@ pub fn present_uv_scale(vp: [u32; 2], cap: [u32; 2], out_ext: [u32; 2]) -> [f32;
     ]
 }
 
-/// Returns `true` when `hr` is one of the DXGI device-lost HRESULTs
-/// (`DEVICE_REMOVED`, `DEVICE_HUNG`, `DEVICE_RESET`, `DRIVER_INTERNAL_ERROR`).
-#[inline]
-#[must_use]
-pub const fn is_device_lost_hr(hr: i32) -> bool {
-    matches!(
-        hr.cast_unsigned(),
-        0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020
-    )
-}
-
 /// Classification of an `IDXGISwapChain::Present` / `Present1` HRESULT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentHr {
@@ -736,11 +628,11 @@ pub enum OcclusionProbeOutcome {
 
 /// Decision returned by [`PresentState::on_present_result`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PresentOutcome {
-    /// Present succeeded (`S_OK`): `first_present` cleared, `present_idx` advanced, `last_frame_shown = true`.
+pub enum DxgiPresentAction {
+    /// Present succeeded (`S_OK`): `first_present` cleared, `present_idx` advanced, `last_outcome = Shown`.
     Shown,
     /// Present did not display (`DXGI_STATUS_OCCLUDED` or `DXGI_ERROR_WAS_STILL_DRAWING`):
-    /// non-fatal `Ok(())`, `last_frame_shown = false`, `first_present` and `present_idx` preserved.
+    /// non-fatal `Ok(())`, `first_present` and `present_idx` preserved.
     Skipped { invalidate_ages: bool },
     /// `DXGI_ERROR_INVALID_CALL` while `DO_NOT_WAIT` was used: `do_not_wait_supported` is now
     /// latched `false`; retry once with `DXGI_PRESENT(0)`.
@@ -767,12 +659,8 @@ pub struct PresentState {
     pub occluded: bool,
     /// Whether `DXGI_PRESENT_DO_NOT_WAIT` is still permitted on DXGI 1.2+ swapchains.
     pub do_not_wait_supported: bool,
-    /// Whether the most recent frame reached the window (backs `GpuDevice::frame_was_shown`).
-    pub last_frame_shown: bool,
-    /// Whether the most recent present was skipped solely due to `DXGI_ERROR_WAS_STILL_DRAWING`
-    /// (backs `GpuDevice::present_was_busy` so callers retry on the next refresh interval rather
-    /// than pausing animations for the hidden-window backoff cadence).
-    pub last_present_busy: bool,
+    /// Structured [`PresentOutcome`] of the most recent frame (`Shown`, `Busy`, `Hidden`, or `Retry`).
+    pub last_outcome: PresentOutcome,
 }
 
 impl Default for PresentState {
@@ -782,16 +670,22 @@ impl Default for PresentState {
 }
 
 impl PresentState {
-    /// Creates a fresh present state with `DO_NOT_WAIT` enabled and `last_frame_shown = true`.
+    /// Creates a fresh present state with `DO_NOT_WAIT` enabled and `last_outcome = Shown`.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             occluded: false,
             do_not_wait_supported: true,
-            last_frame_shown: true,
-            last_present_busy: false,
+            last_outcome: PresentOutcome::Shown,
         }
+    }
+
+    /// Returns the structured [`PresentOutcome`] of the most recent frame.
+    #[inline]
+    #[must_use]
+    pub const fn last_outcome(&self) -> PresentOutcome {
+        self.last_outcome
     }
 
     /// Resets per-surface occlusion tracking on swapchain attach, detach, resize, or recreation.
@@ -800,28 +694,27 @@ impl PresentState {
     #[inline]
     pub const fn on_surface_changed(&mut self) {
         self.occluded = false;
-        self.last_frame_shown = true;
-        self.last_present_busy = false;
+        self.last_outcome = PresentOutcome::Shown;
     }
 
     /// Records that a frame skipped swapchain presentation because the root window is minimized.
     #[inline]
     pub const fn on_minimized_skip(&mut self) {
-        self.last_frame_shown = false;
-        self.last_present_busy = false;
+        self.last_outcome = PresentOutcome::Hidden;
     }
 
     /// Records an offscreen/headless present (no attached swapchain).
     #[inline]
     pub const fn on_headless_present(&mut self) {
-        self.last_frame_shown = true;
-        self.last_present_busy = false;
+        self.last_outcome = PresentOutcome::Shown;
     }
 
     /// Clears transient busy state on a non-presenting frame (e.g. empty damage / compute-only).
     #[inline]
     pub const fn on_no_present_needed(&mut self) {
-        self.last_present_busy = false;
+        if matches!(self.last_outcome, PresentOutcome::Busy) {
+            self.last_outcome = PresentOutcome::Shown;
+        }
     }
 
     /// Returns whether the next frame must probe `DXGI_PRESENT_TEST` before presenting.
@@ -841,18 +734,16 @@ impl PresentState {
         match hr {
             PresentHr::Ok => {
                 self.occluded = false;
-                self.last_present_busy = false;
+                self.last_outcome = PresentOutcome::Shown;
                 OcclusionProbeOutcome::Recovered
             }
             PresentHr::Occluded => {
                 self.occluded = true;
-                self.last_frame_shown = false;
-                self.last_present_busy = false;
+                self.last_outcome = PresentOutcome::Hidden;
                 OcclusionProbeOutcome::StillOccluded
             }
             PresentHr::WasStillDrawing | PresentHr::InvalidCall | PresentHr::Other(_) => {
-                self.last_frame_shown = false;
-                self.last_present_busy = false;
+                self.last_outcome = PresentOutcome::Retry;
                 OcclusionProbeOutcome::Error
             }
         }
@@ -880,40 +771,36 @@ impl PresentState {
         used_do_not_wait: bool,
         first_present: &mut bool,
         present_idx: &mut usize,
-    ) -> PresentOutcome {
+    ) -> DxgiPresentAction {
         match hr {
             PresentHr::Ok => {
                 self.occluded = false;
-                self.last_frame_shown = true;
-                self.last_present_busy = false;
+                self.last_outcome = PresentOutcome::Shown;
                 *first_present = false;
                 *present_idx = present_idx.wrapping_add(1);
-                PresentOutcome::Shown
+                DxgiPresentAction::Shown
             }
             PresentHr::Occluded => {
                 self.occluded = true;
-                self.last_frame_shown = false;
-                self.last_present_busy = false;
-                PresentOutcome::Skipped {
+                self.last_outcome = PresentOutcome::Hidden;
+                DxgiPresentAction::Skipped {
                     invalidate_ages: true,
                 }
             }
             PresentHr::WasStillDrawing => {
-                self.last_frame_shown = false;
-                self.last_present_busy = true;
-                PresentOutcome::Skipped {
+                self.last_outcome = PresentOutcome::Busy;
+                DxgiPresentAction::Skipped {
                     invalidate_ages: true,
                 }
             }
             PresentHr::InvalidCall if used_do_not_wait => {
                 self.do_not_wait_supported = false;
-                self.last_present_busy = false;
-                PresentOutcome::RetryWithoutDoNotWait
+                self.last_outcome = PresentOutcome::Retry;
+                DxgiPresentAction::RetryWithoutDoNotWait
             }
             PresentHr::InvalidCall | PresentHr::Other(_) => {
-                self.last_frame_shown = false;
-                self.last_present_busy = false;
-                PresentOutcome::Error
+                self.last_outcome = PresentOutcome::Retry;
+                DxgiPresentAction::Error
             }
         }
     }
@@ -1168,28 +1055,6 @@ mod tests {
             format!("{:016x}", builtin_shader_fingerprint()),
             "a built-in shader changed: rebake with tools/bake_dxbc.c"
         );
-    }
-
-    #[test]
-    fn fnv1a_mix_lf_normalizes_crlf_to_lf() {
-        let lf = b"float4 main() : SV_Target {\n    return float4(1, 0, 0, 1);\n}\n";
-        let crlf = b"float4 main() : SV_Target {\r\n    return float4(1, 0, 0, 1);\r\n}\r\n";
-        assert_eq!(
-            fnv1a_mix_lf(0xcbf2_9ce4_8422_2325, lf),
-            fnv1a_mix(0xcbf2_9ce4_8422_2325, lf),
-            "LF-only input must produce the exact same hash as fnv1a_mix"
-        );
-        assert_eq!(
-            fnv1a_mix_lf(0xcbf2_9ce4_8422_2325, lf),
-            fnv1a_mix_lf(0xcbf2_9ce4_8422_2325, crlf),
-            "CRLF input must hash identically to LF input"
-        );
-    }
-
-    #[test]
-    fn unique_temp_paths_never_collide() {
-        let base = Path::new("/tmp/d3d11-test.bin");
-        assert_ne!(unique_temp_path(base), unique_temp_path(base));
     }
 
     #[test]
@@ -1696,7 +1561,7 @@ mod tests {
     #[test]
     fn present_state_do_not_wait_requires_swapchain1_and_support() {
         let mut st = PresentState::new();
-        assert!(st.last_frame_shown);
+        assert_eq!(st.last_outcome(), PresentOutcome::Shown);
         assert!(!st.occluded);
         assert!(st.do_not_wait_supported);
         assert_eq!(st.present_flags(true), PresentFlagPolicy::DoNotWait);
@@ -1717,18 +1582,18 @@ mod tests {
         // Never probe `DXGI_PRESENT_TEST` when not occluded.
         assert_eq!(st.occlusion_probe_action(), OcclusionProbeAction::RenderNow);
 
-        // `DXGI_STATUS_OCCLUDED` marks occluded, clears `last_frame_shown`, invalidates ages,
+        // `DXGI_STATUS_OCCLUDED` marks occluded, sets `Hidden`, invalidates ages,
         // and preserves `first_present` / `present_idx`.
         let occluded_hr = classify_present_hr(0x087A_0001_u32 as i32);
         assert_eq!(occluded_hr, PresentHr::Occluded);
         assert_eq!(
             st.on_present_result(occluded_hr, true, &mut first_present, &mut present_idx),
-            PresentOutcome::Skipped {
+            DxgiPresentAction::Skipped {
                 invalidate_ages: true
             }
         );
         assert!(st.occluded);
-        assert!(!st.last_frame_shown);
+        assert_eq!(st.last_outcome(), PresentOutcome::Hidden);
         assert!(first_present);
         assert_eq!(present_idx, 0);
 
@@ -1739,7 +1604,7 @@ mod tests {
             OcclusionProbeOutcome::StillOccluded
         );
         assert!(st.occluded);
-        assert!(!st.last_frame_shown);
+        assert_eq!(st.last_outcome(), PresentOutcome::Hidden);
 
         // Non-`S_OK` / error probe HRESULT must NOT resume rendering.
         let dev_removed = classify_present_hr(0x887A_0005_u32 as i32);
@@ -1749,7 +1614,7 @@ mod tests {
             OcclusionProbeOutcome::Error
         );
         assert!(st.occluded);
-        assert!(!st.last_frame_shown);
+        assert_eq!(st.last_outcome(), PresentOutcome::Retry);
 
         // Only `S_OK` clears occlusion and resumes normal rendering.
         let s_ok = classify_present_hr(0);
@@ -1761,22 +1626,22 @@ mod tests {
         assert!(!st.occluded);
         assert_eq!(st.occlusion_probe_action(), OcclusionProbeAction::RenderNow);
 
-        // Subsequent `S_OK` present restores `last_frame_shown`, clears `first_present`, advances `present_idx`.
+        // Subsequent `S_OK` present restores `Shown`, clears `first_present`, advances `present_idx`.
         assert_eq!(
             st.on_present_result(s_ok, true, &mut first_present, &mut present_idx),
-            PresentOutcome::Shown
+            DxgiPresentAction::Shown
         );
-        assert!(st.last_frame_shown);
+        assert_eq!(st.last_outcome(), PresentOutcome::Shown);
         assert!(!first_present);
         assert_eq!(present_idx, 1);
 
         // Surface attach/detach/recreate resets `occluded` while preserving `do_not_wait_supported`.
         st.occluded = true;
-        st.last_frame_shown = false;
+        st.last_outcome = PresentOutcome::Hidden;
         st.do_not_wait_supported = false;
         st.on_surface_changed();
         assert!(!st.occluded);
-        assert!(st.last_frame_shown);
+        assert_eq!(st.last_outcome(), PresentOutcome::Shown);
         assert!(!st.do_not_wait_supported);
     }
 
@@ -1790,14 +1655,14 @@ mod tests {
         assert_eq!(busy_hr, PresentHr::WasStillDrawing);
         assert_eq!(
             st.on_present_result(busy_hr, true, &mut first_present, &mut present_idx),
-            PresentOutcome::Skipped {
+            DxgiPresentAction::Skipped {
                 invalidate_ages: true
             }
         );
-        assert!(!st.last_frame_shown);
-        assert!(
-            st.last_present_busy,
-            "WAS_STILL_DRAWING must set last_present_busy so editor retries on next refresh"
+        assert_eq!(
+            st.last_outcome(),
+            PresentOutcome::Busy,
+            "WAS_STILL_DRAWING must report PresentOutcome::Busy so editor retries on next refresh"
         );
         assert!(!st.occluded);
         assert!(st.do_not_wait_supported);
@@ -1811,31 +1676,28 @@ mod tests {
         );
         assert_eq!(st.occlusion_probe_action(), OcclusionProbeAction::RenderNow);
 
-        // Occluded & minimized skips clear `last_present_busy` while keeping `last_frame_shown = false`.
+        // Occluded & minimized skips report `PresentOutcome::Hidden`.
         let mut st_occ = PresentState::new();
         let (mut fp, mut idx) = (false, 1);
         let _ = st_occ.on_present_result(PresentHr::Occluded, true, &mut fp, &mut idx);
-        assert!(!st_occ.last_frame_shown);
-        assert!(!st_occ.last_present_busy);
+        assert_eq!(st_occ.last_outcome(), PresentOutcome::Hidden);
         st_occ.on_minimized_skip();
-        assert!(!st_occ.last_frame_shown);
-        assert!(!st_occ.last_present_busy);
+        assert_eq!(st_occ.last_outcome(), PresentOutcome::Hidden);
 
-        // Recovery on next `S_OK` present clears `last_present_busy`.
+        // Recovery on next `S_OK` present restores `PresentOutcome::Shown`.
         assert_eq!(
             st.on_present_result(PresentHr::Ok, true, &mut first_present, &mut present_idx),
-            PresentOutcome::Shown
+            DxgiPresentAction::Shown
         );
-        assert!(st.last_frame_shown);
-        assert!(!st.last_present_busy);
+        assert_eq!(st.last_outcome(), PresentOutcome::Shown);
         assert!(!first_present);
         assert_eq!(present_idx, 4);
 
-        // Non-presenting frame clears transient busy flag.
+        // Non-presenting frame clears transient busy state.
         let _ = st.on_present_result(busy_hr, true, &mut first_present, &mut present_idx);
-        assert!(st.last_present_busy);
+        assert_eq!(st.last_outcome(), PresentOutcome::Busy);
         st.on_no_present_needed();
-        assert!(!st.last_present_busy);
+        assert_eq!(st.last_outcome(), PresentOutcome::Shown);
     }
 
     #[test]
@@ -1850,7 +1712,7 @@ mod tests {
         // First attempt with `DO_NOT_WAIT` latches `do_not_wait_supported = false` and asks for one retry.
         assert_eq!(
             st.on_present_result(invalid_call, true, &mut first_present, &mut present_idx),
-            PresentOutcome::RetryWithoutDoNotWait
+            DxgiPresentAction::RetryWithoutDoNotWait
         );
         assert!(!st.do_not_wait_supported);
         assert_eq!(st.present_flags(true), PresentFlagPolicy::Normal);
@@ -1860,18 +1722,18 @@ mod tests {
         // Retry with `DXGI_PRESENT(0)` succeeding updates counters and marks shown.
         assert_eq!(
             st.on_present_result(PresentHr::Ok, false, &mut first_present, &mut present_idx),
-            PresentOutcome::Shown
+            DxgiPresentAction::Shown
         );
-        assert!(st.last_frame_shown);
+        assert_eq!(st.last_outcome(), PresentOutcome::Shown);
         assert!(!first_present);
         assert_eq!(present_idx, 1);
 
         // A second `DXGI_ERROR_INVALID_CALL` without `DO_NOT_WAIT` must NOT retry infinitely.
         assert_eq!(
             st.on_present_result(invalid_call, false, &mut first_present, &mut present_idx),
-            PresentOutcome::Error
+            DxgiPresentAction::Error
         );
-        assert!(!st.last_frame_shown);
+        assert_eq!(st.last_outcome(), PresentOutcome::Retry);
         assert_eq!(present_idx, 1);
     }
 
@@ -1884,88 +1746,49 @@ mod tests {
 
         let mut st = PresentState::new();
         st.on_minimized_skip();
-        assert!(!st.last_frame_shown);
-        assert!(!st.last_present_busy);
+        assert_eq!(st.last_outcome(), PresentOutcome::Hidden);
         st.on_headless_present();
-        assert!(st.last_frame_shown);
-        assert!(!st.last_present_busy);
+        assert_eq!(st.last_outcome(), PresentOutcome::Shown);
     }
 
     #[test]
-    fn write_cache_atomic_cleans_up_temp_file_on_write_failure() {
-        let dir = std::env::temp_dir().join(format!(
-            "morf-d3d11-atomic-cleanup-{}-{}",
-            std::process::id(),
-            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let cache_path = dir.join("d3d11-dxbc.bin");
-        std::fs::write(&cache_path, b"existing-valid-cache").expect("seed existing cache");
-
-        let mut created_tmp: Option<PathBuf> = None;
-        let err = write_cache_atomic_with(&cache_path, b"partial", |tmp, _| {
-            // Simulate partial write leaving a temp file on disk before returning an I/O error.
-            std::fs::write(tmp, b"part").expect("create partial tmp");
-            created_tmp = Some(tmp.to_path_buf());
-            Err(std::io::Error::other("simulated disk full"))
-        })
-        .expect_err("simulated write failure must propagate");
-        assert_eq!(err.kind(), std::io::ErrorKind::Other);
-        let tmp = created_tmp.expect("writer was invoked");
-        assert!(
-            !tmp.exists(),
-            "temp file {} must be deleted when std::fs::write fails",
-            tmp.display()
+    fn dxgi_adapter_info_keeps_discrete_vram_and_uses_uma_shared_only_for_integrated() {
+        let encode = |s: &str| -> [u16; 64] {
+            let mut buf = [0u16; 64];
+            for (dst, ch) in buf.iter_mut().zip(s.encode_utf16()) {
+                *dst = ch;
+            }
+            buf
+        };
+        let discrete = dxgi_adapter_info(
+            &encode("NVIDIA GeForce RTX 4060"),
+            false,
+            0x10DE,
+            0x2882,
+            8 << 30,
+            32 << 30,
         );
+        assert_eq!(discrete.device_type, DeviceType::DiscreteGpu);
         assert_eq!(
-            std::fs::read(&cache_path).expect("existing cache intact"),
-            b"existing-valid-cache"
+            discrete.vram_bytes,
+            8 << 30,
+            "discrete GPU must NOT inflate vram_bytes with SharedSystemMemory"
         );
-        let remaining: Vec<_> = std::fs::read_dir(&dir)
-            .expect("read dir")
-            .filter_map(Result::ok)
-            .map(|e| e.file_name())
-            .collect();
-        assert_eq!(remaining.len(), 1, "no leaked *.tmp.* files in cache dir");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn cache_save_tracker_skips_unchanged_generation_after_failed_save() {
-        let mut tracker = CacheSaveTracker::new();
-        assert_eq!(tracker.pending_generation(), None);
-        assert_eq!(tracker.pending_generation_force(), None);
-
-        // First compiled shader advances generation to 1.
-        assert_eq!(tracker.mark_dirty(), 1);
-        assert_eq!(tracker.pending_generation(), Some(1));
-        assert_eq!(tracker.pending_generation_force(), Some(1));
-
-        // Failed save records attempt for generation 1; subsequent per-frame checks must NOT retry,
-        // while shutdown force-flush still reports generation 1 as unsaved.
-        tracker.finish_attempt(1, false);
-        assert_eq!(tracker.pending_generation(), None);
-        assert_eq!(tracker.pending_generation_force(), Some(1));
-
-        // Compiling a new shader advances generation to 2 and unlocks a retry.
-        assert_eq!(tracker.mark_dirty(), 2);
-        assert_eq!(tracker.pending_generation(), Some(2));
-        assert_eq!(tracker.pending_generation_force(), Some(2));
-
-        // Concurrent compile advances generation to 3 while generation 2 is saving.
-        assert_eq!(tracker.mark_dirty(), 3);
-        tracker.finish_attempt(2, true);
+        let integrated = dxgi_adapter_info(
+            &encode("Intel(R) UHD Graphics 630"),
+            false,
+            0x8086,
+            0x3E9B,
+            128 << 20,
+            16 << 30,
+        );
+        assert_eq!(integrated.device_type, DeviceType::IntegratedGpu);
         assert_eq!(
-            tracker.pending_generation(),
-            Some(3),
-            "generation 3 compiled during generation 2 save must remain pending"
+            integrated.vram_bytes,
+            16 << 30,
+            "integrated UMA GPU must count SharedSystemMemory via effective_vram_bytes"
         );
-        assert_eq!(tracker.pending_generation_force(), Some(3));
-
-        tracker.finish_attempt(3, true);
-        assert_eq!(tracker.pending_generation(), None);
-        assert_eq!(tracker.pending_generation_force(), None);
-        assert_eq!(tracker.generation(), 3);
     }
 
     #[test]

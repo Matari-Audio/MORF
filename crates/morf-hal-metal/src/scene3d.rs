@@ -49,10 +49,10 @@ use objc2_metal::{
     MTLViewport as MetalViewport, MTLWinding,
 };
 
-use crate::MetalCbErrorClass;
 use crate::device::{
     ActiveBlitEnc, ActiveRenderEnc, compile_lib, handle_cb_error, log_ns_error, make_tex_with_usage,
 };
+use morf_hal_core::resilience::GpuErrorClass;
 
 type MtlTex = Retained<ProtocolObject<dyn MTLTexture>>;
 type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -419,7 +419,7 @@ impl MetalScene3dState {
             if cb.status() == MTLCommandBufferStatus::Error {
                 let (class, err) =
                     handle_cb_error("scene3d dummy texture initialization failed", &cb);
-                if class == MetalCbErrorClass::DeviceLost {
+                if class == GpuErrorClass::DeviceLost {
                     *device_lost = true;
                 }
                 return Err(err);
@@ -446,10 +446,10 @@ impl MetalScene3dState {
                 MTLCommandBufferStatus::Error => {
                     let cb = self.pending_cbs.remove(i);
                     let (class, err) = handle_cb_error("scene3d command buffer failed", &cb);
-                    if class == MetalCbErrorClass::DeviceLost {
+                    if class == GpuErrorClass::DeviceLost {
                         *device_lost = true;
                     }
-                    if first_err.is_none() || class == MetalCbErrorClass::DeviceLost {
+                    if first_err.is_none() || class == GpuErrorClass::DeviceLost {
                         first_err = Some(err);
                     }
                 }
@@ -470,7 +470,7 @@ impl MetalScene3dState {
             }
             if oldest.status() == MTLCommandBufferStatus::Error {
                 let (class, err) = handle_cb_error("scene3d command buffer failed", &oldest);
-                if class == MetalCbErrorClass::DeviceLost {
+                if class == GpuErrorClass::DeviceLost {
                     *device_lost = true;
                 }
                 return Err(err);
@@ -490,10 +490,10 @@ impl MetalScene3dState {
             }
             if cb.status() == MTLCommandBufferStatus::Error {
                 let (class, err) = handle_cb_error("scene3d command buffer failed", &cb);
-                if class == MetalCbErrorClass::DeviceLost {
+                if class == GpuErrorClass::DeviceLost {
                     *device_lost = true;
                 }
-                if first_err.is_none() || class == MetalCbErrorClass::DeviceLost {
+                if first_err.is_none() || class == GpuErrorClass::DeviceLost {
                     first_err = Some(err);
                 }
             }

@@ -338,17 +338,17 @@ enum PresentRetryKind {
 #[inline]
 const fn classify_present_retry(
     drawn: bool,
-    frame_was_shown: bool,
-    present_was_busy: bool,
+    outcome: morf_hal_native::PresentOutcome,
 ) -> PresentRetryKind {
     if !drawn {
-        PresentRetryKind::None
-    } else if present_was_busy {
-        PresentRetryKind::BusyNextRefresh
-    } else if !frame_was_shown {
-        PresentRetryKind::UnseenBackoff
-    } else {
-        PresentRetryKind::None
+        return PresentRetryKind::None;
+    }
+    match outcome {
+        morf_hal_native::PresentOutcome::Shown => PresentRetryKind::None,
+        morf_hal_native::PresentOutcome::Busy | morf_hal_native::PresentOutcome::Retry => {
+            PresentRetryKind::BusyNextRefresh
+        }
+        morf_hal_native::PresentOutcome::Hidden => PresentRetryKind::UnseenBackoff,
     }
 }
 
@@ -1536,14 +1536,14 @@ fn init_gpu_with_probe<S: SentinelStore>(
                 &format!("{backend}: {reason:?}"),
             );
             let status = match reason {
-                morf_hal_native::resilience::FallbackReason::UserForcedSoftware => {
+                morf_hal_native::resilience::PresentationFallbackReason::UserForcedSoftware => {
                     GpuInitStatus::UserForcedCpu
                 }
-                morf_hal_native::resilience::FallbackReason::NoHardwareAdapter
-                | morf_hal_native::resilience::FallbackReason::LegacyDriverTier1 => {
+                morf_hal_native::resilience::PresentationFallbackReason::NoHardwareAdapter
+                | morf_hal_native::resilience::PresentationFallbackReason::LegacyDriverTier1 => {
                     GpuInitStatus::NoHardwareAdapter
                 }
-                morf_hal_native::resilience::FallbackReason::SentinelTripped => {
+                morf_hal_native::resilience::PresentationFallbackReason::SentinelTripped => {
                     GpuInitStatus::InitFailed
                 }
             };
@@ -4041,13 +4041,8 @@ impl<V: View> MorfEditor<V> {
         true
     }
 
-    fn apply_gpu_present_retry(
-        &mut self,
-        drawn: bool,
-        frame_was_shown: bool,
-        present_was_busy: bool,
-    ) {
-        match classify_present_retry(drawn, frame_was_shown, present_was_busy) {
+    fn apply_gpu_present_retry(&mut self, drawn: bool, outcome: morf_hal_native::PresentOutcome) {
+        match classify_present_retry(drawn, outcome) {
             PresentRetryKind::None => {
                 self.unseen_retry = None;
                 self.busy_retry = false;
@@ -4069,6 +4064,7 @@ impl<V: View> MorfEditor<V> {
                 }
             }
             PresentRetryKind::UnseenBackoff => {
+                self.gpu_force_full = true;
                 self.unseen_retry = Some(Instant::now() + UNSEEN_RETRY);
                 self.busy_retry = false;
                 self.busy_streak = 0;
@@ -4078,11 +4074,7 @@ impl<V: View> MorfEditor<V> {
 
     fn sync_gpu_frame(&mut self, eff_scale: f32) -> bool {
         let drawn = self.draw_gpu_frame(eff_scale);
-        self.apply_gpu_present_retry(
-            drawn,
-            self.gpu.frame_was_shown(),
-            self.gpu.present_was_busy(),
-        );
+        self.apply_gpu_present_retry(drawn, self.gpu.last_present_outcome());
         drawn
     }
 
@@ -6000,21 +5992,26 @@ mod tests {
 
     #[test]
     fn present_retry_distinguishes_busy_queue_from_occluded_backoff() {
+        use morf_hal_native::PresentOutcome;
         assert_eq!(
-            classify_present_retry(false, false, false),
+            classify_present_retry(false, PresentOutcome::Hidden),
             PresentRetryKind::None
         );
         assert_eq!(
-            classify_present_retry(true, true, false),
+            classify_present_retry(true, PresentOutcome::Shown),
             PresentRetryKind::None
         );
         assert_eq!(
-            classify_present_retry(true, false, true),
+            classify_present_retry(true, PresentOutcome::Busy),
             PresentRetryKind::BusyNextRefresh
         );
         assert_eq!(
-            classify_present_retry(true, false, false),
+            classify_present_retry(true, PresentOutcome::Hidden),
             PresentRetryKind::UnseenBackoff
+        );
+        assert_eq!(
+            classify_present_retry(true, PresentOutcome::Retry),
+            PresentRetryKind::BusyNextRefresh
         );
 
         struct CounterView {
@@ -6098,17 +6095,38 @@ mod tests {
         ed.busy_retry = false;
         ed.busy_streak = 0;
         // First busy frame: immediate next refresh, streak advances to 1.
-        ed.apply_gpu_present_retry(true, false, true);
+        ed.apply_gpu_present_retry(true, PresentOutcome::Busy);
         assert!(ed.busy_retry);
         assert!(ed.unseen_retry.is_none());
         assert_eq!(ed.busy_streak, 1);
         // Second consecutive busy frame: switches to exponential `unseen_retry`, streak -> 2.
-        ed.apply_gpu_present_retry(true, false, true);
+        ed.apply_gpu_present_retry(true, PresentOutcome::Busy);
         assert!(!ed.busy_retry);
         assert!(ed.unseen_retry.is_some());
         assert_eq!(ed.busy_streak, 2);
+        // Transient swapchain retry uses BusyNextRefresh (immediate next refresh on fresh streak,
+        // exponential backoff on consecutive retries) so a live resize never freezes for 100 ms.
+        ed.busy_streak = 0;
+        ed.gpu_force_full = false;
+        ed.apply_gpu_present_retry(true, PresentOutcome::Retry);
+        assert!(ed.busy_retry);
+        assert!(ed.unseen_retry.is_none());
+        assert!(ed.gpu_force_full);
+        assert_eq!(ed.busy_streak, 1);
+        ed.apply_gpu_present_retry(true, PresentOutcome::Retry);
+        assert!(!ed.busy_retry);
+        assert!(ed.unseen_retry.is_some());
+        assert_eq!(ed.busy_streak, 2);
+        // Hidden/occluded frame switches to 100 ms UnseenBackoff, forces a full redraw on recovery,
+        // and clears the busy streak.
+        ed.gpu_force_full = false;
+        ed.apply_gpu_present_retry(true, PresentOutcome::Hidden);
+        assert!(!ed.busy_retry);
+        assert!(ed.unseen_retry.is_some());
+        assert!(ed.gpu_force_full);
+        assert_eq!(ed.busy_streak, 0);
         // Shown frame resets streak and clears all retry state.
-        ed.apply_gpu_present_retry(true, true, false);
+        ed.apply_gpu_present_retry(true, PresentOutcome::Shown);
         assert!(!ed.busy_retry);
         assert!(ed.unseen_retry.is_none());
         assert_eq!(ed.busy_streak, 0);
@@ -7822,6 +7840,7 @@ mod tests {
             damage_px: u64::from(viewport[0]) * u64::from(viewport[1]),
             direct: true,
             gpu_ns: None,
+            present_outcome: morf_hal_native::PresentOutcome::Shown,
         };
 
         let bridge = Bridge::new(1, 0);

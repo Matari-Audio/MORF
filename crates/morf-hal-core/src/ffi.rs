@@ -5,7 +5,9 @@
 #[cfg(feature = "ffi-staging")]
 use crate::atlas::AtlasTextureDesc;
 use crate::atlas::{AtlasTextureId, AtlasUploadDesc, AtlasUploadRect};
-use crate::resilience::{GpuErrorClass, classify_d3d11_hresult, classify_vulkan_result};
+use crate::resilience::{
+    GpuErrorClass, classify_d3d11_hresult, classify_metal_cb_error, classify_vulkan_result,
+};
 use crate::{
     BackdropBarrier, FallbackReason, FrameDamage, GpuPrimitive, GpuStyle, HalError, StrokeDraw,
 };
@@ -133,6 +135,10 @@ pub enum FfiError {
         call: &'static str,
         hresult: i32,
     },
+    Metal {
+        call: &'static str,
+        code: isize,
+    },
     NoHardwareAdapter(FallbackReason),
     /// Typed GPU/host allocation exhaustion that should trigger cache shrinking and bounded retry.
     OutOfMemory(&'static str),
@@ -150,6 +156,7 @@ impl FfiError {
         match *self {
             Self::Vulkan { result, .. } => classify_vulkan_result(result),
             Self::D3d11 { hresult, .. } => classify_d3d11_hresult(hresult),
+            Self::Metal { code, .. } => classify_metal_cb_error(code),
             Self::NoHardwareAdapter(_) => GpuErrorClass::DeviceLost,
             Self::OutOfMemory(_) | Self::AtlasStagingFull { .. } => GpuErrorClass::OutOfMemory,
             Self::Backend(msg) => {
@@ -264,6 +271,51 @@ pub trait FfiExecutor {
 
 pub use FfiExecutor as FfiCommandExecutor;
 
+/// Outcome of presenting a submitted frame to an attached native window surface.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PresentOutcome {
+    /// Frame reached the window (or rendered offscreen with no attached surface).
+    #[default]
+    Shown,
+    /// Swapchain queue was temporarily busy (e.g. D3D11 `DXGI_ERROR_WAS_STILL_DRAWING`);
+    /// callers should retry on the next refresh interval rather than entering hidden backoff.
+    Busy,
+    /// Window is hidden, minimized, covered, or occluded (`DXGI_STATUS_OCCLUDED`, macOS covered
+    /// window, Vulkan `0x0` minimized swapchain or acquire `NOT_READY`/`TIMEOUT`).
+    Hidden,
+    /// Transient surface/swapchain rebuild or nil drawable occurred (`OUT_OF_DATE`, `SURFACE_LOST`,
+    /// `vkQueuePresentKHR` non-fatal rejection, or macOS nil `nextDrawable()` on an uncovered window).
+    Retry,
+}
+
+/// Hardware texture/resource dimension limits reported by a [`crate::GpuDevice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuLimits {
+    /// Maximum supported 2D texture width and height in texels.
+    pub max_texture_dim_2d: u32,
+}
+
+impl Default for GpuLimits {
+    fn default() -> Self {
+        Self {
+            max_texture_dim_2d: 16_384,
+        }
+    }
+}
+
+/// Validates that a 2D texture extent is non-zero and fits within `max_texture_dim_2d`.
+#[inline]
+pub const fn validate_texture_extent_2d(
+    width: u32,
+    height: u32,
+    max_texture_dim_2d: u32,
+) -> Result<(), FfiError> {
+    if width == 0 || height == 0 || width > max_texture_dim_2d || height > max_texture_dim_2d {
+        return Err(FfiError::InvalidDimensions { width, height });
+    }
+    Ok(())
+}
+
 /// Totals from one [`dispatch_stream`] call.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DispatchStats {
@@ -273,6 +325,7 @@ pub struct DispatchStats {
     pub copied_bytes: usize,
     pub atlas_uploads: usize,
     pub atlas_bytes: usize,
+    pub present_outcome: PresentOutcome,
 }
 
 /// Executes an encoded [`crate::CommandStream`] on `exec`. `UploadSlice` ranges index
@@ -1244,6 +1297,47 @@ mod ffi_error_classify_tests {
         );
         assert_eq!(
             FfiError::Backend("Metal commandBuffer failed").classify(),
+            GpuErrorClass::TransientBackend
+        );
+        // Typed backend error parity across Vulkan, D3D11, and Metal.
+        assert_eq!(
+            FfiError::Vulkan {
+                call: "vkQueueSubmit",
+                result: -4, // VK_ERROR_DEVICE_LOST
+            }
+            .classify(),
+            GpuErrorClass::DeviceLost
+        );
+        assert_eq!(
+            FfiError::D3d11 {
+                call: "Present1",
+                hresult: 0x887A_0005_u32 as i32, // DXGI_ERROR_DEVICE_REMOVED
+            }
+            .classify(),
+            GpuErrorClass::DeviceLost
+        );
+        assert_eq!(
+            FfiError::Metal {
+                call: "commit",
+                code: crate::resilience::MTL_CB_ERROR_DEVICE_REMOVED,
+            }
+            .classify(),
+            GpuErrorClass::DeviceLost
+        );
+        assert_eq!(
+            FfiError::Metal {
+                call: "commit",
+                code: crate::resilience::MTL_CB_ERROR_OUT_OF_MEMORY,
+            }
+            .classify(),
+            GpuErrorClass::OutOfMemory
+        );
+        assert_eq!(
+            FfiError::InvalidDimensions {
+                width: 0,
+                height: 16,
+            }
+            .classify(),
             GpuErrorClass::TransientBackend
         );
     }

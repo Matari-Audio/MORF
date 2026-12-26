@@ -611,7 +611,7 @@ fn xlib_swapchain_presents_resizes_and_detaches() {
             p.submit_quads(&prims, &styles, 180, 120)
                 .hardware_dispatched
         );
-        !p.frame_was_shown()
+        p.last_present_outcome() != morf_hal_native::PresentOutcome::Shown
     } {
         unseen += 1;
         assert!(unseen < 100, "never recovers");
