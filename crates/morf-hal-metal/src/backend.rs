@@ -683,6 +683,42 @@ pub fn unique_cache_tmp_path(path: &std::path::Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Atomically replaces `dest` with `tmp`, or removes `tmp` without touching `dest` when both files
+/// exist and already contain identical bytes.
+///
+/// Returns `Ok(true)` when `dest` was updated via rename, `Ok(false)` when `tmp` matched the
+/// existing `dest` and was discarded to avoid disk churn, or `Err` if renaming failed (after
+/// best-effort removal of `tmp`).
+pub fn commit_cache_file_if_changed(
+    tmp: &std::path::Path,
+    dest: &std::path::Path,
+) -> std::io::Result<bool> {
+    if cache_files_identical(tmp, dest) {
+        let _ = std::fs::remove_file(tmp);
+        return Ok(false);
+    }
+    match std::fs::rename(tmp, dest) {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(err)
+        }
+    }
+}
+
+fn cache_files_identical(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(bytes_a), Ok(bytes_b)) = (std::fs::read(a), std::fs::read(b)) else {
+        return false;
+    };
+    bytes_a == bytes_b
+}
+
 /// Overrides the on-disk directory used for `MTLBinaryArchive` persistence without mutating process env vars.
 /// `Some(Some(dir))` uses `dir`, `Some(None)` disables disk persistence, and `None` restores default lookup.
 pub fn set_pipeline_cache_dir(dir: Option<Option<PathBuf>>) {
@@ -691,21 +727,24 @@ pub fn set_pipeline_cache_dir(dir: Option<Option<PathBuf>>) {
     }
 }
 
-/// FNV-1a 64-bit fingerprint over the built-in MSL shader sources so edits invalidate stale binary archives.
+/// FNV-1a 64-bit fingerprint over the built-in MSL shader sources (normalizing CRLF to LF)
+/// so edits invalidate stale binary archives consistently across line-ending checkouts.
 #[must_use]
 pub const fn builtin_shader_fingerprint() -> u64 {
-    const fn mix(mut h: u64, bytes: &[u8]) -> u64 {
+    const fn mix_lf(mut h: u64, bytes: &[u8]) -> u64 {
         let mut i = 0;
         while i < bytes.len() {
-            h ^= bytes[i] as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            if bytes[i] != b'\r' {
+                h ^= bytes[i] as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
             i += 1;
         }
         h ^ 0xff
     }
-    let h = mix(0xcbf2_9ce4_8422_2325, QUAD_MSL_SRC.as_bytes());
-    let h = mix(h, POST_MSL_SRC.as_bytes());
-    mix(h, STROKE_MSL_SRC.as_bytes())
+    let h = mix_lf(0xcbf2_9ce4_8422_2325, QUAD_MSL_SRC.as_bytes());
+    let h = mix_lf(h, POST_MSL_SRC.as_bytes());
+    mix_lf(h, STROKE_MSL_SRC.as_bytes())
 }
 
 /// Resolves the on-disk `MTLBinaryArchive` path keyed by GPU `registry_id` and `shader_fingerprint`.
@@ -1598,12 +1637,12 @@ pub(crate) mod device {
         MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
         MTLComputeCommandEncoder, MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLCullMode,
         MTLDataType, MTLDevice, MTLDrawable, MTLFunction, MTLFunctionConstantValues, MTLGPUFamily,
-        MTLLibrary, MTLLoadAction, MTLOrigin as MetalOrigin, MTLPipelineOption, MTLPixelFormat,
-        MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-        MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions,
-        MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState,
-        MTLScissorRect as MetalScissorRect, MTLSize as MetalSize, MTLStorageMode, MTLStoreAction,
-        MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport as MetalViewport,
+        MTLLibrary, MTLLoadAction, MTLOrigin as MetalOrigin, MTLPixelFormat, MTLPrimitiveType,
+        MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+        MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
+        MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect as MetalScissorRect,
+        MTLSize as MetalSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
+        MTLTextureUsage, MTLViewport as MetalViewport,
     };
     use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer};
 
@@ -1858,14 +1897,6 @@ pub(crate) mod device {
         if let Some(arch) = archive {
             let arr = NSArray::from_slice(&[arch]);
             desc.setBinaryArchives(Some(&arr));
-            // Probe the binary archive first; only compile and dirty the cache on an actual miss.
-            if let Ok(pso) = device.newRenderPipelineStateWithDescriptor_options_reflection_error(
-                &desc,
-                MTLPipelineOption::FailOnBinaryArchiveMiss,
-                None,
-            ) {
-                return Ok(pso);
-            }
         }
         let pso = device
             .newRenderPipelineStateWithDescriptor_error(&desc)
@@ -4591,10 +4622,8 @@ pub(crate) mod device {
                 let tmp = unique_cache_tmp_path(path);
                 let Some(url) = file_url(&tmp) else { return };
                 if arch.serializeToURL_error(&url).is_ok() {
-                    if std::fs::rename(&tmp, path).is_ok() {
+                    if commit_cache_file_if_changed(&tmp, path).is_ok() {
                         self.pipeline_cache_dirty = false;
-                    } else {
-                        let _ = std::fs::remove_file(&tmp);
                     }
                 } else {
                     let _ = std::fs::remove_file(&tmp);
@@ -5878,6 +5907,54 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 64);
+    }
+
+    #[test]
+    fn commit_cache_file_if_changed_skips_identical_writes_and_updates_on_diff() {
+        let dir = std::env::temp_dir().join(format!(
+            "morf-metal-cache-commit-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dest = dir.join("metal-pso-0001.mtlarc");
+
+        // 1. Cold write: destination does not exist -> commits via rename.
+        let tmp1 = unique_cache_tmp_path(&dest);
+        std::fs::write(&tmp1, b"MTLB-archive-v1").expect("write tmp1");
+        let committed1 = commit_cache_file_if_changed(&tmp1, &dest).expect("cold commit");
+        assert!(committed1, "cold write must rename tmp into dest");
+        assert!(!tmp1.exists(), "tmp1 must be consumed by rename");
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"MTLB-archive-v1");
+
+        // 2. Identical write: skips rename and removes tmp without touching dest.
+        let tmp2 = unique_cache_tmp_path(&dest);
+        std::fs::write(&tmp2, b"MTLB-archive-v1").expect("write tmp2");
+        let committed2 = commit_cache_file_if_changed(&tmp2, &dest).expect("identical commit");
+        assert!(!committed2, "identical bytes must skip rename");
+        assert!(!tmp2.exists(), "tmp2 must be removed when skipped");
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"MTLB-archive-v1");
+
+        // 3. Same-length mutated bytes: detects byte diff and replaces dest.
+        let tmp3 = unique_cache_tmp_path(&dest);
+        std::fs::write(&tmp3, b"MTLB-archive-v2").expect("write tmp3");
+        let committed3 = commit_cache_file_if_changed(&tmp3, &dest).expect("same-len diff commit");
+        assert!(committed3, "same-length byte change must update dest");
+        assert!(!tmp3.exists(), "tmp3 must be consumed by rename");
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"MTLB-archive-v2");
+
+        // 4. Different-length bytes: replaces dest.
+        let tmp4 = unique_cache_tmp_path(&dest);
+        std::fs::write(&tmp4, b"MTLB-archive-v3-extended").expect("write tmp4");
+        let committed4 = commit_cache_file_if_changed(&tmp4, &dest).expect("diff-len commit");
+        assert!(committed4, "different-length bytes must update dest");
+        assert!(!tmp4.exists(), "tmp4 must be consumed by rename");
+        assert_eq!(
+            std::fs::read(&dest).expect("read dest"),
+            b"MTLB-archive-v3-extended"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

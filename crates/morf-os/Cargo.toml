@@ -85,3 +85,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "objc2-core-foundation",
     "std",
 ] }
+
+[[test]]
+name = "macos_main_thread"
+harness = false

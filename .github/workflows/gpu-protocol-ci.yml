@@ -41,6 +41,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
+          # Omit Ubuntu 24.04's older glslang-tools/spirv-tools (2023.6): its spirv-opt emits
+          # different SSA IDs than the newer toolchain that generated the checked-in .spvasm files.
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config \
             libvulkan-dev vulkan-tools vulkan-validationlayers mesa-vulkan-drivers \
@@ -81,11 +83,10 @@ jobs:
           echo "VK_VALIDATION_LOG=${RUNNER_TEMP}/vk-validation.log" >> "$GITHUB_ENV"
           VK_DRIVER_FILES="$lvp_icd" VK_ICD_FILENAMES="$lvp_icd" vulkaninfo --summary
 
-      - name: Run morf-hal-native under SyncVal + GPU-AV + lavapipe
+      - name: Run morf-hal-native & moose-morf under SyncVal + GPU-AV + lavapipe
         shell: bash
         env:
           MORF_REQUIRE_GPU: "1"
-          MORF_VK_VALIDATE: "1"
           MORF_ALLOW_SOFTWARE_GPU: "1"
           VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
           VK_LAYER_ENABLES: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT,VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT
@@ -98,7 +99,8 @@ jobs:
           set -euo pipefail
           rm -f "${VK_VALIDATION_LOG}"
           test_log="${RUNNER_TEMP}/vk-tests.log"
-          cargo test --locked -p morf-hal-native --features vulkan-ffi --tests -- --test-threads=1 --nocapture 2>&1 | tee "$test_log"
+          cargo test --locked --no-fail-fast -p morf-hal-native --features vulkan-ffi --lib --tests -- --test-threads=1 --nocapture 2>&1 | tee "$test_log"
+          cargo test --locked --no-fail-fast -p moose-morf --features vulkan-ffi --lib --test runtime_fixes --test editor_tests --test gpu_clip_masks --test image_atlas_lru -- --test-threads=1 2>&1 | tee -a "$test_log"
           # Older layers emit diagnostics directly to stdout/stderr even when a log file is set.
           if [[ -s "${VK_VALIDATION_LOG}" ]] || grep -Eq 'Validation Error:|SYNC-HAZARD-|\(ERROR / SPEC\)|VUID-' "$test_log"; then
             echo "::error::Vulkan Validation/SyncVal/GPU-AV errors detected:"
@@ -128,7 +130,7 @@ jobs:
             libx11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libfontconfig1-dev libfreetype-dev libasound2-dev \
-            xvfb xauth weston
+            xvfb xauth x11-xkb-utils weston
 
       - name: Install Rust toolchain
         shell: bash
@@ -144,12 +146,18 @@ jobs:
           cache-bin: false
           save-if: ${{ github.event_name == 'push' }}
 
+      - name: Run validators.py Xvfb isolation unit & smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -W error::ResourceWarning -m unittest -v scripts/ci/test_validators.py
+
       - name: Run X11 protocol suite under Xvfb
         shell: bash
         run: |
           set -euo pipefail
-          xvfb-run -a -s "-screen 0 1280x800x24" \
-            cargo test --locked -p morf-os --tests
+          MORF_REQUIRE_XKB_COMPOSE_TEST=1 xvfb-run -a -s "-screen 0 1280x800x24" \
+            cargo test --locked --no-fail-fast -p morf-os --lib --tests
 
       - name: Run Wayland protocol suite under headless weston
         shell: bash
@@ -192,7 +200,8 @@ jobs:
           env -u DISPLAY \
             XDG_RUNTIME_DIR="$xdg_dir" \
             WAYLAND_DISPLAY="$wl_socket" \
-            cargo test --locked -p morf-os --tests
+            MORF_REQUIRE_WAYLAND_TESTS=1 \
+            cargo test --locked --no-fail-fast -p morf-os --lib --tests
 
       - name: Run dual-compositor native window smoke test (Xvfb + headless weston)
         shell: bash
@@ -235,7 +244,7 @@ jobs:
           desktop_log="${RUNNER_TEMP}/desktop-backends.log"
           env XDG_RUNTIME_DIR="$xdg_dir" WAYLAND_DISPLAY="$wl_socket" \
             xvfb-run -a -s "-screen 0 1280x800x24" \
-            cargo test --locked -p morf-os --test os_tests desktop_backends_create_present_and_close_native_windows -- --ignored --exact 2>&1 | tee "$desktop_log"
+            cargo test --locked --no-fail-fast -p morf-os --test os_tests desktop_backends_create_present_and_close_native_windows -- --ignored --exact 2>&1 | tee "$desktop_log"
           if ! grep -Eq 'test result: ok\. 1 passed; 0 failed; 0 ignored;' "$desktop_log"; then
             echo "::error::desktop_backends_create_present_and_close_native_windows did not execute cleanly with 0 ignored"
             exit 1
@@ -273,6 +282,14 @@ jobs:
           }
           Write-Host "Using Microsoft FXC: $fxc"
           "FXC=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $dxc = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dxc) {
+            throw "Microsoft Windows SDK dxc.exe not found"
+          }
+          Write-Host "Using Microsoft DXC: $dxc"
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
           $outDir = Join-Path $env:RUNNER_TEMP "morf-fxc-out"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -331,7 +348,7 @@ jobs:
           cache-bin: false
           save-if: ${{ github.event_name == 'push' }}
 
-      - name: Run Windows HAL + OS protocol tests under Debug Layer + WARP
+      - name: Run Windows HAL, OS & moose-morf tests under Debug Layer + WARP
         shell: pwsh
         env:
           MORF_REQUIRE_GPU: "1"
@@ -342,9 +359,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Write-Host "Selected Windows HAL feature: d3d11-ffi"
-          cargo test --locked -p morf-hal-native --features d3d11-ffi --tests
+          cargo test --locked --no-fail-fast -p morf-hal-core --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p morf-os --tests
+          cargo test --locked --no-fail-fast -p morf-hal-d3d11 --features d3d11-ffi --lib --tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --no-fail-fast -p morf-hal-native --features d3d11-ffi --lib --tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --no-fail-fast -p morf-os --lib --tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --no-fail-fast -p moose-morf --features d3d11-ffi --lib --test host_windows_tests --test editor_tests --test runtime_fixes --test image_atlas_lru
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   macos-metal-validation:
@@ -374,27 +397,29 @@ jobs:
         shell: bash
         env:
           MTL_DEBUG_LAYER: "1"
-          MTL_DEBUG_LAYER_ERROR_MODE: nslog
+          MTL_DEBUG_LAYER_ERROR_MODE: assert
           MTL_DEBUG_LAYER_WARNING_MODE: nslog
           MTL_SHADER_VALIDATION: "1"
-          MTL_SHADER_VALIDATION_ENABLE_PIPELINES: "1"
+          MTL_SHADER_VALIDATION_ABORT_ON_FAULT: "1"
+          MTL_SHADER_VALIDATION_REPORT_TO_STDERR: "1"
           MORF_REQUIRE_GPU: "1"
-          MORF_REQUIRE_MAIN_THREAD: "1"
         run: |
           set -euo pipefail
           metal_log="${RUNNER_TEMP}/metal-validation.log"
           : > "$metal_log"
 
-          cargo test --locked -p morf-hal-native --features metal-ffi --tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
-          cargo test --locked -p morf-os --tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
-          cargo test --locked -p moose-morf --features metal-ffi --test host_windows_tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
+          cargo test --locked --no-fail-fast -p morf-hal-core --lib -- --test-threads=1 2>&1 | tee -a "$metal_log"
+          cargo test --locked --no-fail-fast -p morf-hal-metal --features metal-ffi --lib --tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
+          cargo test --locked --no-fail-fast -p morf-hal-native --features metal-ffi --lib --tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
+          cargo test --locked --no-fail-fast -p morf-os --lib --tests -- --test-threads=1 2>&1 | tee -a "$metal_log"
+          cargo test --locked --no-fail-fast -p moose-morf --features metal-ffi --lib --test host_windows_tests --test editor_tests --test runtime_fixes --test image_atlas_lru -- --test-threads=1 2>&1 | tee -a "$metal_log"
 
           metal_err_log="${RUNNER_TEMP}/metal-validation-errors.log"
           awk '
             BEGIN { hit = 0 }
             { line = tolower($0) }
             line ~ /metal (api|gpu) validation enabled/ { next }
-            line ~ /set scissor rect validation|end encoding validation|mtldebug|metal api validation|failed assertion .*metal/ {
+            line ~ /set scissor rect validation|end encoding validation|failed assertion|invalid device (load|store)|mtldebug|metal api validation/ {
               print
               hit = 1
             }

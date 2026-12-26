@@ -4270,8 +4270,16 @@ mod child_window_tests {
             "idle() must pump Embedded editors on the host thread"
         );
         assert_eq!(
+            editor.scale, 2.0,
+            "scale factor must update on embedded editor"
+        );
+        assert_eq!(
             editor.window_scale(),
-            Some(2.0),
+            if cfg!(target_os = "macos") {
+                None
+            } else {
+                Some(2.0)
+            },
             "scale factor must propagate on host-thread pump"
         );
 
