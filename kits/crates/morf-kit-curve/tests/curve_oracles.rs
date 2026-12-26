@@ -467,34 +467,144 @@ fn segment_bend_skew_and_straighten() {
     let mut state = CurveState::new();
     let mut model = ramp(CurveConstraints::envelope());
 
-    // Tension drag + skew (Ctrl held).
+    // 1. Pure vertical drag (dx = 0, dy = 40) bends curve while keeping skew dead-centered at 0.0.
     let mid = px(&state, &model, 0.5, 0.5);
-    let ctrl = Mods {
-        ctrl: true,
-        ..Mods::default()
-    };
-    state.process_input(&mut model, RECT, &press_at(mid, ctrl));
+    state.process_input(&mut model, RECT, &press_at(mid, Mods::default()));
     state.process_input(
         &mut model,
         RECT,
-        &move_held(Point::new(mid.x + 60.0, mid.y + 50.0), ctrl),
+        &move_held(Point::new(mid.x, mid.y + 40.0), Mods::default()),
     );
     let act = state.process_input(
         &mut model,
         RECT,
-        &release_at(Point::new(mid.x + 60.0, mid.y + 50.0), ctrl),
+        &release_at(Point::new(mid.x, mid.y + 40.0), Mods::default()),
     );
     assert!(matches!(act, CurveAction::Commit(_)));
-    assert!(model.knots()[0].tension.abs() > 0.05);
-    assert!(model.knots()[0].skew.abs() > 0.05);
+    assert!(
+        model.knots()[0].tension.abs() > 0.05,
+        "pure vertical drag must bend: got {}",
+        model.knots()[0].tension
+    );
+    assert_eq!(
+        model.knots()[0].skew,
+        0.0,
+        "pure vertical drag must keep skew at 0.0"
+    );
 
-    // Double-click segment to straighten.
+    // Double-click segment to straighten both tension and skew.
     let seg_now = px(&state, &model, 0.5, model.eval(0.5));
     let act = state.process_input(&mut model, RECT, &dbl_click(seg_now, Mods::default()));
     assert!(matches!(act, CurveAction::Commit(ref e) if e.label == "Straighten segment"));
     assert_eq!(model.knots()[0].tension, 0.0);
     assert_eq!(model.knots()[0].skew, 0.0);
     state.process_input(&mut model, RECT, &release_at(seg_now, Mods::default()));
+
+    // 2. Direct 2D diagonal drag (dx = 50, dy = 20) updates BOTH bend and skew without Cmd/Alt.
+    let mid = px(&state, &model, 0.5, 0.5);
+    state.process_input(&mut model, RECT, &press_at(mid, Mods::default()));
+    state.process_input(
+        &mut model,
+        RECT,
+        &move_held(Point::new(mid.x + 50.0, mid.y + 20.0), Mods::default()),
+    );
+    let act = state.process_input(
+        &mut model,
+        RECT,
+        &release_at(Point::new(mid.x + 50.0, mid.y + 20.0), Mods::default()),
+    );
+    assert!(matches!(act, CurveAction::Commit(_)));
+    assert!(
+        model.knots()[0].tension.abs() > 0.03,
+        "direct 2D drag must bend: got {}",
+        model.knots()[0].tension
+    );
+    assert!(
+        model.knots()[0].skew.abs() > 0.15,
+        "direct 2D drag must skew without modifier: got {}",
+        model.knots()[0].skew
+    );
+    let bend_after_2d = model.knots()[0].tension;
+    let skew_after_2d = model.knots()[0].skew;
+
+    // 3. Cmd/Ctrl/Alt drag acts as pure-skew-lock (locks bend, moves skew cleanly).
+    let seg_now = px(&state, &model, 0.5, model.eval(0.5));
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+    state.process_input(&mut model, RECT, &press_at(seg_now, ctrl));
+    state.process_input(
+        &mut model,
+        RECT,
+        &move_held(Point::new(seg_now.x - 60.0, seg_now.y + 80.0), ctrl),
+    );
+    let act = state.process_input(
+        &mut model,
+        RECT,
+        &release_at(Point::new(seg_now.x - 60.0, seg_now.y + 80.0), ctrl),
+    );
+    assert!(matches!(act, CurveAction::Commit(_)));
+    assert!(
+        (model.knots()[0].tension - bend_after_2d).abs() < 1e-5,
+        "Ctrl skew-lock must preserve bend: before={bend_after_2d}, after={}",
+        model.knots()[0].tension
+    );
+    assert!(
+        (model.knots()[0].skew - skew_after_2d).abs() > 0.15,
+        "Ctrl skew-lock must skew cleanly: before={skew_after_2d}, after={}",
+        model.knots()[0].skew
+    );
+
+    // 4. Double-click resets both bend and skew to 0.0.
+    let seg_now = px(&state, &model, 0.5, model.eval(0.5));
+    let act = state.process_input(&mut model, RECT, &dbl_click(seg_now, Mods::default()));
+    assert!(matches!(act, CurveAction::Commit(ref e) if e.label == "Straighten segment"));
+    assert_eq!(model.knots()[0].tension, 0.0);
+    assert_eq!(model.knots()[0].skew, 0.0);
+    state.process_input(&mut model, RECT, &release_at(seg_now, Mods::default()));
+
+    // 5. Shift on a slanted segment scales bend & skew to fine-precision (0.25x).
+    let mid = px(&state, &model, 0.5, 0.5);
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    state.process_input(&mut model, RECT, &press_at(mid, shift));
+    state.process_input(
+        &mut model,
+        RECT,
+        &move_held(Point::new(mid.x + 50.0, mid.y + 40.0), shift),
+    );
+    let act = state.process_input(
+        &mut model,
+        RECT,
+        &release_at(Point::new(mid.x + 50.0, mid.y + 40.0), shift),
+    );
+    assert!(matches!(act, CurveAction::Commit(_)));
+    let fine_skew = model.knots()[0].skew;
+    assert!(
+        fine_skew > 0.04 && fine_skew < 0.08,
+        "Shift fine-precision skew expected ~0.0625, got {fine_skew}"
+    );
+}
+
+#[test]
+fn spline_mode_evaluates_horizontal_skew_monotonically() {
+    let base = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.0, SegmentMode::Spline),
+            Knot::new(1.0, 1.0, SegmentMode::Spline),
+        ],
+        CurveConstraints::envelope(),
+    );
+    let mut skewed = base.clone();
+    assert!(skewed.set_skew(0, 0.4));
+    assert!(
+        (skewed.eval(0.5) - base.eval(0.5)).abs() > 0.05,
+        "spline mode must reflect horizontal skew at midpoint"
+    );
+    assert_invariants(&skewed, "skewed spline");
 }
 
 #[test]

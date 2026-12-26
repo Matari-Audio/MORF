@@ -697,8 +697,8 @@ impl<T: Tag> CurveModel<T> {
         let raw = match a.mode {
             SegmentMode::Linear => a.y + (b.y - a.y) * u,
             SegmentMode::Smooth => a.y + (b.y - a.y) * shape2(u, a.tension, a.skew),
-            SegmentMode::Spline => self.spline(seg, shape(u, a.tension)),
-            SegmentMode::SCurve => a.y + (b.y - a.y) * half_cosine(u, a.tension),
+            SegmentMode::Spline => self.spline(seg, shape2(u, a.tension, a.skew)),
+            SegmentMode::SCurve => a.y + (b.y - a.y) * half_cosine(u_skew, a.tension),
             SegmentMode::Step => {
                 if u >= 1.0 {
                     b.y

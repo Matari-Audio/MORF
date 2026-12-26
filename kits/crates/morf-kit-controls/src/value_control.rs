@@ -19,7 +19,7 @@ use morf_kit::{
 };
 
 use crate::info_strip::{ParamHintFlags, report_hover_str};
-use crate::knob::{KnobStyle, MAX_TICKS, collect_ticks, decimate_ticks, knob_face};
+use crate::knob::{KnobArc, KnobStyle, MAX_TICKS, collect_ticks, decimate_ticks, knob_face};
 use crate::slider::{FaderStyle, SliderStyle, fader_at, slider_face};
 
 /// Vertical px a number box travels over its range; its own height would be far too touchy.
@@ -137,6 +137,7 @@ struct Spec<'a> {
     size: ControlSize,
     accent: Option<Tone>,
     knob_style: Option<KnobStyle>,
+    knob_arc: KnobArc,
     drag: Option<DragValue<'a>>,
     jump: Option<bool>,
     edit: bool,
@@ -325,6 +326,12 @@ impl<'a, V: Value> ValueControl<'a, V> {
     /// (defaults to [`KnobStyle::from_tokens`]).
     pub fn knob_style(mut self, style: KnobStyle) -> Self {
         self.spec.knob_style = Some(style);
+        self
+    }
+    /// Selects how [`ControlFace::Knob`] maps its value onto the 270° progress ring
+    /// (defaults to [`KnobArc::Standard`]).
+    pub fn knob_arc(mut self, arc: KnobArc) -> Self {
+        self.spec.knob_arc = arc;
         self
     }
     /// The name shown and spoken, in place of the value's own.
@@ -1286,6 +1293,7 @@ impl Draw<'_, '_> {
         let mut face = knob_face(t, self.norm as f32)
             .style(style)
             .polarity(polarity)
+            .arc(self.spec.knob_arc)
             .hover(self.hover)
             .press(self.press)
             .focus(self.focus)

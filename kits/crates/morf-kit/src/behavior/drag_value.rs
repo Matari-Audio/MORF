@@ -28,7 +28,7 @@ const FALLBACK_THROW: f32 = 160.0;
 const CIRCULAR_SWEEP: f32 = 1.5 * PI;
 /// Px around the centre where the pointer has no usable angle.
 const HUB: f32 = 2.0;
-/// Px of diagonal travel that turns a knob over its whole range.
+/// Px of vertical travel that turns a knob over its whole range.
 const KNOB_THROW: f32 = 160.0;
 /// Part of the range one key or wheel step moves a continuous value.
 const STEP: f64 = 0.05;
@@ -153,10 +153,10 @@ impl<'a> DragValue<'a> {
     pub const fn circular() -> Self {
         Self::new(Travel::Circular)
     }
-    /// A rotary control: up or right raises it.
+    /// A rotary control: dragging up raises it, dragging down lowers it.
     #[must_use]
     pub const fn knob() -> Self {
-        Self::new(Travel::Diagonal).throw(KNOB_THROW)
+        Self::new(Travel::Vertical).throw(KNOB_THROW)
     }
     /// Fixes the travel over the whole range to `px`, in place of the control's own extent.
     #[must_use]

@@ -13,6 +13,11 @@ use crate::tools::{CurveTool, GridSpec, fit_pen_stroke};
 const KNOT_HIT_PX: f32 = 10.5;
 const SEGMENT_HIT_PX: f32 = 11.5;
 const SEGMENT_THROW_PX: f32 = 160.0;
+/// Horizontal pixel deadzone before direct 2D segment drag begins skewing, so casual vertical bends
+/// stay centered at their initial skew.
+const SEGMENT_SKEW_DEADZONE_PX: f32 = 10.0;
+/// Fine-precision sensitivity multiplier when holding Shift while bending/skewing a segment.
+const SEGMENT_FINE_SCALE: f32 = 0.25;
 const MIN_VIEW_SPAN: f32 = 0.02;
 const PEN_SIMPLIFY_TOL: f32 = 0.015;
 const PEN_MIN_STEP_PX: f32 = 2.0;
@@ -654,8 +659,10 @@ impl<T: Tag> CurveState<T> {
                 }) => {
                     let j = *index;
                     let travel = Point::new(pos.x - anchor_px.x, pos.y - anchor_px.y);
-                    let lean = input.mods.command() || input.mods.alt;
-                    let updated = if input.mods.shift && j + 1 < start_knots.len() {
+                    let flat_seg = j + 1 < start_knots.len()
+                        && (start_knots[j].y - start_knots[j + 1].y).abs() < 1e-4;
+                    let skew_lock = input.mods.command() || input.mods.alt;
+                    let updated = if input.mods.shift && flat_seg {
                         let base_y0 =
                             self.view
                                 .from_px(*anchor_px, rect, y_range, self.ruler_height)[1];
@@ -664,21 +671,41 @@ impl<T: Tag> CurveState<T> {
                     } else if !is_bendable(model.knots()[j].mode) {
                         false
                     } else {
-                        let tau0 = bend_to_tension(*start_tension);
-                        let sgn = if *slope_sign == 0.0 { 1.0 } else { *slope_sign };
-                        let next_t = tension_to_bend(tau0 + (travel.y / SEGMENT_THROW_PX) * sgn);
-                        let mut ok = bend_seg(model, j, next_t);
-                        if lean {
-                            let next_s = (*start_skew + travel.x / SEGMENT_THROW_PX)
+                        let scale = if input.mods.shift {
+                            SEGMENT_FINE_SCALE
+                        } else {
+                            1.0
+                        };
+                        let mut ok = false;
+                        if skew_lock {
+                            // Pure-skew lock: preserve vertical bend and skew freely without deadzone.
+                            ok |= bend_seg(model, j, *start_tension);
+                            let next_s = (*start_skew + (travel.x * scale) / SEGMENT_THROW_PX)
                                 .clamp(-MAX_SKEW, MAX_SKEW);
-                            ok |= model.set_skew(j, next_s);
+                            ok |= skew_seg(model, j, next_s);
+                        } else {
+                            let tau0 = bend_to_tension(*start_tension);
+                            let sgn = if *slope_sign == 0.0 { 1.0 } else { *slope_sign };
+                            let next_t =
+                                tension_to_bend(tau0 + (travel.y * scale / SEGMENT_THROW_PX) * sgn);
+                            ok |= bend_seg(model, j, next_t);
+                            let eff_dx = if travel.x.abs() <= SEGMENT_SKEW_DEADZONE_PX {
+                                0.0
+                            } else {
+                                travel.x - travel.x.signum() * SEGMENT_SKEW_DEADZONE_PX
+                            };
+                            let next_s = (*start_skew + (eff_dx * scale) / SEGMENT_THROW_PX)
+                                .clamp(-MAX_SKEW, MAX_SKEW);
+                            ok |= skew_seg(model, j, next_s);
                         }
                         ok
                     };
                     if updated {
                         *changed = true;
-                        let lbl = if input.mods.shift {
+                        let lbl = if input.mods.shift && flat_seg {
                             "Move segment"
+                        } else if skew_lock {
+                            "Skew segment"
                         } else {
                             "Bend segment"
                         };
@@ -877,6 +904,14 @@ fn bend_seg<T: Tag>(model: &mut CurveModel<T>, j: usize, next_t: f32) -> bool {
         && next_t.abs() > 1e-5
         && model.set_mode(j, SegmentMode::Smooth);
     model.set_tension(j, next_t) || promoted
+}
+
+fn skew_seg<T: Tag>(model: &mut CurveModel<T>, j: usize, next_s: f32) -> bool {
+    let promoted = model.knots()[j].mode == SegmentMode::Linear
+        && next_s.is_finite()
+        && next_s.abs() > 1e-5
+        && model.set_mode(j, SegmentMode::Smooth);
+    model.set_skew(j, next_s) || promoted
 }
 
 fn make_edit<T: Tag>(

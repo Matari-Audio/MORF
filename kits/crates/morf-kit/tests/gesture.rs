@@ -181,7 +181,7 @@ fn knob_drag_and_relative_drive_have_zero_overshoot_dead_zone() {
 }
 
 #[test]
-fn knob_drag_uses_160px_throw_vertically_and_horizontally() {
+fn knob_drag_is_pure_vertical_with_160px_throw() {
     let mut v = Recorder::new("k", 0.5);
     let mut b = Bench::new((200.0, 200.0));
     let mut build = |ui: &mut Ui| {
@@ -203,7 +203,7 @@ fn knob_drag_uses_160px_throw_vertically_and_horizontally() {
     );
     assert!(v.bracketed());
 
-    // Diagonal rightward drag (+40px) also moves +0.25.
+    // Pure horizontal drag (dx != 0, dy == 0) has zero effect on `DragValue::knob`.
     let mut v = Recorder::new("k2", 0.25);
     let mut b = Bench::new((200.0, 200.0));
     let mut build = |ui: &mut Ui| {
@@ -215,11 +215,32 @@ fn knob_drag_uses_160px_throw_vertically_and_horizontally() {
     b.hover(p, &mut build);
     b.press(p, &mut build);
     b.move_held(Vec2::new(p.x + 40.0, p.y), false, &mut build);
-    b.release(Vec2::new(p.x + 40.0, p.y), &mut build);
+    b.move_held(Vec2::new(p.x - 60.0, p.y), false, &mut build);
+    b.release(Vec2::new(p.x - 60.0, p.y), &mut build);
+    drop(build);
+    assert!(
+        (v.norm - 0.25).abs() < 1e-6,
+        "expected pure horizontal drag to leave knob unchanged at 0.25, got {}",
+        v.norm
+    );
+
+    // Diagonal drag (+40px right, -40px up) responds only to vertical dy (+0.25, not +0.50).
+    let mut v = Recorder::new("k3", 0.25);
+    let mut b = Bench::new((200.0, 200.0));
+    let mut build = |ui: &mut Ui| {
+        let _ = Cx::new(ui).drag(&mut v, &DragValue::knob());
+        col([block(36.0, 36.0).id("k3").focusable()]).pad(40.0)
+    };
+    b.frame(Default::default(), &mut build);
+    let p = centre(b.rect("k3"));
+    b.hover(p, &mut build);
+    b.press(p, &mut build);
+    b.move_held(Vec2::new(p.x + 40.0, p.y - 40.0), false, &mut build);
+    b.release(Vec2::new(p.x + 40.0, p.y - 40.0), &mut build);
     drop(build);
     assert!(
         (v.norm - 0.50).abs() < 1e-6,
-        "expected 0.50 on 40px horizontal drag, got {}",
+        "expected diagonal drag (+40px x, -40px y) to apply only dy (+0.25 -> 0.50), got {}",
         v.norm
     );
 }
