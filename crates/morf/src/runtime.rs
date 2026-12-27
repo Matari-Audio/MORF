@@ -1260,8 +1260,12 @@ impl Ui {
         };
         now_id != self.hovered || now_sb != self.hovered_scrollbar
     }
+    /// Returns `true` if any widget in the current frame queried pointer coordinates
+    /// (`last_pointer`, `local_pos`, or a pointer-reading shader), which disables hover-skip
+    /// optimization for stationary-target pointer motion.
     #[inline]
-    pub(crate) fn has_pointer_pos_consumer(&self) -> bool {
+    #[must_use]
+    pub fn has_pointer_pos_consumer(&self) -> bool {
         self.pointer_pos_read.get()
     }
     #[inline]

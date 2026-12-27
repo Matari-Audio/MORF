@@ -894,6 +894,14 @@ impl PluginWindowManager {
     pub fn window_mut(&mut self, id: WindowId) -> Option<&mut NativeWindow> {
         self.find_mut(id).map(|w| w.editor.window_mut())
     }
+    #[must_use]
+    pub fn logical_size(&self, id: WindowId) -> Option<(u32, u32)> {
+        self.find(id).map(|w| w.editor.logical_size())
+    }
+    #[must_use]
+    pub fn declared_min_size(&self, id: WindowId) -> Option<(u32, u32)> {
+        self.find(id).map(|w| w.editor.declared_min_size())
+    }
 
     /// Opens a plugin-owned top-level window hosting `view` on the editor thread.
     pub fn open_with_view<V: View + 'static>(
@@ -975,6 +983,23 @@ impl PluginWindowManager {
         let granted = w.editor.set_backdrop(backdrop);
         w.backdrop = granted;
         Some(granted)
+    }
+    /// Live-resizes a child window to logical `size` and updates its declared minimum logical size.
+    pub fn resize_window(&mut self, id: WindowId, size: (u32, u32), min_size: (u32, u32)) {
+        let Some(w) = self.find_mut(id) else {
+            return;
+        };
+        let min = (min_size.0.max(1), min_size.1.max(1));
+        w.editor.set_declared_min_size(min);
+        let scale = w.editor.scale();
+        let wa = w
+            .editor
+            .window()
+            .work_area_for_scale(scale)
+            .map(|(_, _, ww, hh)| (ww, hh));
+        let target = clamp_size_to_bounds(size, min, None, wa);
+        w.editor.resize(target.0, target.1, scale);
+        w.last_size = w.editor.logical_size();
     }
 
     /// Shows or hides all open plugin windows with the host editor without closing them.
@@ -1122,6 +1147,7 @@ enum WindowOp {
     Focus(WindowId, UserIntent),
     SetTitle(WindowId, String),
     SetBackdrop(WindowId, Backdrop),
+    Resize(WindowId, (u32, u32), (u32, u32)),
 }
 
 struct EditorWindowsInner {
@@ -1252,6 +1278,12 @@ impl EditorWindows {
             .ops
             .push(WindowOp::SetBackdrop(id, backdrop));
     }
+    pub fn resize(&self, id: WindowId, size: (u32, u32), min_size: (u32, u32)) {
+        self.inner
+            .borrow_mut()
+            .ops
+            .push(WindowOp::Resize(id, size, min_size));
+    }
     fn intent_cell(&self) -> Rc<RefCell<Option<UserIntent>>> {
         Rc::clone(&self.inner.borrow().intent)
     }
@@ -1282,6 +1314,9 @@ impl EditorWindows {
                 WindowOp::SetTitle(id, title) => mgr.set_title(id, &title),
                 WindowOp::SetBackdrop(id, backdrop) => {
                     let _ = mgr.set_backdrop(id, backdrop);
+                }
+                WindowOp::Resize(id, size, min_size) => {
+                    mgr.resize_window(id, size, min_size);
                 }
             }
         }

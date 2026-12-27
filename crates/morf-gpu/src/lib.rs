@@ -115,6 +115,29 @@ impl ShaderData {
         let h = hash_f32_grid(values, size);
         Self::build(id, values, size, h)
     }
+    /// Builds a keyed [`ShaderData`] from an owned `Vec<f32>`, converting it directly via
+    /// `Arc::from(Vec<f32>)` and avoiding an extra caller-side slice clone.
+    #[must_use]
+    pub fn with_id_owned(id: u64, mut values: Vec<f32>, size: [u32; 2]) -> Self {
+        let h = hash_f32_grid(&values, size);
+        let need = (size[0] as usize).saturating_mul(size[1] as usize);
+        if values.len() >= need && need > 0 {
+            values.truncate(need);
+            Self {
+                id,
+                values: std::sync::Arc::from(values),
+                size,
+                hash: h,
+            }
+        } else {
+            Self {
+                id,
+                values: std::sync::Arc::from([]),
+                size: [0, 0],
+                hash: h,
+            }
+        }
+    }
     fn build(id: u64, values: &[f32], size: [u32; 2], hash: u64) -> Self {
         let need = (size[0] as usize).saturating_mul(size[1] as usize);
         let slice = values.get(..need).unwrap_or(&[]);
@@ -1099,5 +1122,37 @@ mod tests {
             next_row.is_some(),
             "new frame must allow evicting prior-frame rows"
         );
+    }
+
+    #[test]
+    fn shader_data_with_id_owned_matches_with_id() {
+        let vals = vec![0.25_f32, -0.5, 1.0, 0.0, 0.75, -1.0];
+        let a = ShaderData::with_id(42, &vals, [3, 2]);
+        let b = ShaderData::with_id_owned(42, vals.clone(), [3, 2]);
+        assert_eq!(a, b);
+        assert_eq!(a.values(), b.values());
+        assert_eq!(a.size(), [3, 2]);
+        assert_eq!(b.size(), [3, 2]);
+
+        // Oversized vector truncates to exact grid size.
+        let over_a = ShaderData::with_id(7, &vals, [2, 2]);
+        let over_b = ShaderData::with_id_owned(7, vals.clone(), [2, 2]);
+        assert_eq!(over_a, over_b);
+        assert_eq!(over_a.values(), over_b.values());
+        assert_eq!(over_b.values().len(), 4);
+
+        // Undersized vector yields empty grid matching `with_id`.
+        let under_a = ShaderData::with_id(9, &vals, [4, 2]);
+        let under_b = ShaderData::with_id_owned(9, vals.clone(), [4, 2]);
+        assert_eq!(under_a, under_b);
+        assert!(under_b.values().is_empty());
+        assert_eq!(under_b.size(), [0, 0]);
+
+        // Zero-sized grid yields empty grid matching `with_id`.
+        let zero_a = ShaderData::with_id(11, &vals, [0, 2]);
+        let zero_b = ShaderData::with_id_owned(11, vals, [0, 2]);
+        assert_eq!(zero_a, zero_b);
+        assert!(zero_b.values().is_empty());
+        assert_eq!(zero_b.size(), [0, 0]);
     }
 }

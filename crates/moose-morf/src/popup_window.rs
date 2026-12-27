@@ -159,6 +159,8 @@ enum EntryState {
         reply: OpenReply,
         opened_title: String,
         opened_backdrop: Backdrop,
+        opened_size: (u32, u32),
+        opened_min_size: (u32, u32),
         focus_on_open: bool,
     },
     Open {
@@ -171,6 +173,8 @@ struct Entry<K> {
     key: K,
     title: String,
     backdrop: Backdrop,
+    size: (u32, u32),
+    min_size: (u32, u32),
     closed_by_host: Rc<Cell<bool>>,
     dropped_unexpectedly: Rc<Cell<bool>>,
     state: EntryState,
@@ -311,15 +315,30 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
                     reply,
                     opened_title,
                     opened_backdrop,
+                    opened_size,
+                    opened_min_size,
                     focus_on_open,
-                } => reply
-                    .borrow()
-                    .as_ref()
-                    .copied()
-                    .map(|res| (res, opened_title.clone(), *opened_backdrop, *focus_on_open)),
+                } => reply.borrow().as_ref().copied().map(|res| {
+                    (
+                        res,
+                        opened_title.clone(),
+                        *opened_backdrop,
+                        *opened_size,
+                        *opened_min_size,
+                        *focus_on_open,
+                    )
+                }),
                 EntryState::Open { .. } => None,
             };
-            if let Some((result, opened_title, opened_backdrop, focus_on_open)) = resolved {
+            if let Some((
+                result,
+                opened_title,
+                opened_backdrop,
+                opened_size,
+                opened_min_size,
+                focus_on_open,
+            )) = resolved
+            {
                 match result {
                     Ok(opened) => {
                         if entry.title != opened_title {
@@ -331,6 +350,9 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
                         } else {
                             opened.backdrop
                         };
+                        if entry.size != opened_size || entry.min_size != opened_min_size {
+                            wins.resize(opened.id, entry.size, entry.min_size);
+                        }
                         entry.state = EntryState::Open {
                             id: opened.id,
                             granted_backdrop,
@@ -449,6 +471,7 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
 
         // Reconcile metadata updates and open newly desired popups.
         for (key, spec) in desired {
+            let req = spec.to_window_request();
             if let Some(entry) = self.entries.iter_mut().find(|e| e.key == *key) {
                 if entry.title != spec.title {
                     entry.title.clone_from(&spec.title);
@@ -467,6 +490,13 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
                         *granted_backdrop = Backdrop::grant(entry.backdrop, wins.caps());
                     }
                 }
+                if entry.size != req.size || entry.min_size != req.min_size {
+                    entry.size = req.size;
+                    entry.min_size = req.min_size;
+                    if let EntryState::Open { id, .. } = entry.state {
+                        wins.resize(id, entry.size, entry.min_size);
+                    }
+                }
                 continue;
             }
 
@@ -476,7 +506,8 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
                 continue;
             }
 
-            let req = spec.to_window_request();
+            let opened_size = req.size;
+            let opened_min_size = req.min_size;
             let closed_by_host = Rc::new(Cell::new(false));
             let dropped_unexpectedly = Rc::new(Cell::new(false));
             let wrapped = PopupChildView {
@@ -492,12 +523,16 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
                 key: *key,
                 title: spec.title.clone(),
                 backdrop: spec.backdrop,
+                size: opened_size,
+                min_size: opened_min_size,
                 closed_by_host,
                 dropped_unexpectedly,
                 state: EntryState::Opening {
                     reply,
                     opened_title: spec.title.clone(),
                     opened_backdrop: spec.backdrop,
+                    opened_size,
+                    opened_min_size,
                     focus_on_open: false,
                 },
             });

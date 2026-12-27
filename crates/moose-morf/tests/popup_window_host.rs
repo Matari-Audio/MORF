@@ -504,3 +504,47 @@ fn raise_while_opening_defers_focus_until_window_resolves() {
         "deferred raise must focus window as soon as Opening resolves"
     );
 }
+
+#[test]
+fn popup_window_host_live_resizes_when_spec_changes_without_overriding_manual_resize() {
+    let (owner, mut mgr, wins) = headless_owner(full_caps());
+    let mut host: PopupWindowHost<DialogKey> = PopupWindowHost::new(true);
+    let builds = Rc::new(Cell::new(0usize));
+
+    let spec_100 = PopupWindowSpec::new("Settings", (440, 420)).min_size((320, 220));
+    assert!(host.sync(&wins, &[(DialogKey::Settings, spec_100)], |_| {
+        Box::new(StubDialogView {
+            label: "Settings",
+            builds: Rc::clone(&builds),
+        })
+    }));
+    assert!(wins.flush_into(&mut mgr, &owner));
+    let id = first_open_id(&mgr).expect("settings popup open");
+    assert_eq!(mgr.logical_size(id), Some((440, 420)));
+    assert_eq!(mgr.declared_min_size(id), Some((320, 220)));
+
+    // Promote entry to Open and live-resize to 150% scaled bounds while already open.
+    let spec_150 = PopupWindowSpec::new("Settings", (660, 630)).min_size((480, 330));
+    assert!(
+        host.sync(&wins, &[(DialogKey::Settings, spec_150.clone())], |_| {
+            panic!("must reuse open popup instead of rebuilding view on live resize")
+        })
+    );
+    assert!(wins.flush_into(&mut mgr, &owner));
+    assert_eq!(mgr.count(), 1);
+    assert_eq!(mgr.logical_size(id), Some((660, 630)));
+    assert_eq!(mgr.declared_min_size(id), Some((480, 330)));
+
+    // Simulate user manually resizing the popup; syncing the same unchanged spec must not clobber it.
+    mgr.resize_window(id, (720, 680), (480, 330));
+    assert_eq!(mgr.logical_size(id), Some((720, 680)));
+    assert!(host.sync(&wins, &[(DialogKey::Settings, spec_150)], |_| {
+        panic!("must keep open popup")
+    }));
+    let _ = wins.flush_into(&mut mgr, &owner);
+    assert_eq!(
+        mgr.logical_size(id),
+        Some((720, 680)),
+        "syncing an unchanged PopupWindowSpec must not override manual user resize"
+    );
+}

@@ -307,19 +307,72 @@ fn default_width_fits_two_dock_buttons_without_squeezing() {
         let box_r = h.bench.rect("box");
         let pol_r = h.bench.rect("pol");
         let mono_r = h.bench.rect("mono");
-        let expected_btn_w = t
-            .size
-            .control
-            .max(t.in_box(t.size.control).size.icon + 2.0 * t.space.xs);
+        let expected_box_w = 2.0 * t.size.control + t.space.xs;
         assert!(
-            pol_r.w >= expected_btn_w - 0.5 && mono_r.w >= expected_btn_w - 0.5,
-            "dock buttons must not be squeezed below {expected_btn_w}px (control={}): pol={pol_r:?} mono={mono_r:?}",
+            (box_r.w - expected_box_w).abs() <= 0.5,
+            "default MeterBox width must equal 2*control + xs ({expected_box_w}px); got {box_r:?}"
+        );
+        assert!(
+            (pol_r.w - t.size.control).abs() <= 0.5 && (mono_r.w - t.size.control).abs() <= 0.5,
+            "dock buttons must match control={}px at default width: pol={pol_r:?} mono={mono_r:?}",
             t.size.control
         );
         assert!(
-            pol_r.x + pol_r.w <= mono_r.x + 0.5 && mono_r.x + mono_r.w <= box_r.x + box_r.w + 0.5,
-            "dock buttons must sit cleanly inside default MeterBox width (control={}): box={box_r:?} pol={pol_r:?} mono={mono_r:?}",
+            (pol_r.x - box_r.x).abs() <= 0.5
+                && ((mono_r.x + mono_r.w) - (box_r.x + box_r.w)).abs() <= 0.5
+                && ((mono_r.x - (pol_r.x + pol_r.w)) - t.space.xs).abs() <= 0.5,
+            "dock buttons must span default MeterBox width edge-to-edge (control={}): box={box_r:?} pol={pol_r:?} mono={mono_r:?}",
             t.size.control
+        );
+    }
+}
+
+#[test]
+fn meter_box_dock_spans_rail_cleanly_at_default_44px_and_explicit_52px_width() {
+    let mut t = Tokens::studio();
+    t.size.control = 20.0;
+
+    for (explicit_w, expected_w) in [(None, 44.0_f32), (Some(52.0_f32), 52.0_f32)] {
+        let lr = [Ballistics::new(-60.0); 2];
+        let mut pol = Recorder::new("pol", 0.0);
+        let mut mono = Recorder::new("mono", 0.0);
+
+        let mut build = |ui: &mut morf::Ui| {
+            let mut mb = meter_box(MeterChannels::Stereo(lr))
+                .id("rail")
+                .polarity(&mut pol)
+                .mono(&mut mono);
+            if let Some(w) = explicit_w {
+                mb = mb.width(w);
+            }
+            mb.show(ui, &t).el.id("box")
+        };
+        let h = Host::sized((120.0, 200.0), &mut build);
+        let box_r = h.bench.rect("box");
+        let pol_r = h.bench.rect("pol");
+        let mono_r = h.bench.rect("mono");
+
+        assert!(
+            (box_r.w - expected_w).abs() <= 0.5,
+            "expected MeterBox width {expected_w}px, got {box_r:?}"
+        );
+        let expected_btn_w = (expected_w - t.space.xs) * 0.5;
+        assert!(
+            (pol_r.w - expected_btn_w).abs() <= 0.5 && (mono_r.w - expected_btn_w).abs() <= 0.5,
+            "dock buttons must split width={expected_w}px evenly ({expected_btn_w}px each): pol={pol_r:?} mono={mono_r:?}"
+        );
+        assert!(
+            (pol_r.x - box_r.x).abs() <= 0.5,
+            "left dock button must align with rail left edge: box={box_r:?} pol={pol_r:?}"
+        );
+        assert!(
+            ((mono_r.x + mono_r.w) - (box_r.x + box_r.w)).abs() <= 0.5,
+            "right dock button must align with rail right edge: box={box_r:?} mono={mono_r:?}"
+        );
+        assert!(
+            ((mono_r.x - (pol_r.x + pol_r.w)) - t.space.xs).abs() <= 0.5,
+            "dock button gap must equal t.space.xs ({}px): pol={pol_r:?} mono={mono_r:?}",
+            t.space.xs
         );
     }
 }

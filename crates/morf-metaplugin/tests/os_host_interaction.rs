@@ -1508,7 +1508,7 @@ mod x11_host {
                 );
                 XMapWindow(dpy, parent);
                 let focus_ready =
-                    Self::focus_parent_when_viewable(dpy, parent, Duration::from_secs(2));
+                    Self::focus_window_when_viewable(dpy, parent, Duration::from_secs(2));
                 (dpy, root, parent, focus_ready)
             };
 
@@ -1541,25 +1541,26 @@ mod x11_host {
             Some(host)
         }
 
-        /// Waits until `parent` reaches `IsViewable` before calling `XSetInputFocus`, guarding
-        /// against transient `BadMatch` protocol errors on slower Xvfb/compositor setups.
-        fn focus_parent_when_viewable(dpy: DisplayPtr, parent: Window, timeout: Duration) -> bool {
+        /// Waits until `target` reaches `IsViewable` before calling `XSetInputFocus`, guarding
+        /// against transient `BadMatch` protocol errors on slower Xvfb/compositor setups and
+        /// retrying until `XGetInputFocus` reports `target`.
+        fn focus_window_when_viewable(dpy: DisplayPtr, target: Window, timeout: Duration) -> bool {
             let deadline = Instant::now() + timeout;
             loop {
-                // SAFETY: `dpy` and `parent` are live X11 handles; `XWindowAttributes` matches
+                // SAFETY: `dpy` and `target` are live X11 handles; `XWindowAttributes` matches
                 // Xlib's C layout (compile-time asserted on LP64).
                 let viewable = unsafe {
                     XSync(dpy, 0);
                     let mut attrs: XWindowAttributes = std::mem::zeroed();
-                    XGetWindowAttributes(dpy, parent, &mut attrs) != 0
+                    XGetWindowAttributes(dpy, target, &mut attrs) != 0
                         && attrs.map_state == IS_VIEWABLE
                 };
                 if viewable {
-                    // SAFETY: Installed only around `XSetInputFocus` + `XSync` on the main setup
-                    // thread before any background X11 threads start, and restored on drop.
+                    // SAFETY: Installed only around `XSetInputFocus` + `XSync` on the main test
+                    // thread and restored on drop.
                     let err_code = unsafe {
                         let _guard = ScopedXErrorHandler::install();
-                        XSetInputFocus(dpy, parent, REVERT_TO_PARENT, CURRENT_TIME);
+                        XSetInputFocus(dpy, target, REVERT_TO_PARENT, CURRENT_TIME);
                         XSync(dpy, 0);
                         LAST_X_ERROR_CODE.load(Ordering::Acquire)
                     };
@@ -1570,12 +1571,15 @@ mod x11_host {
                         unsafe {
                             XGetInputFocus(dpy, &mut cur_focus, &mut revert);
                         }
-                        return cur_focus == parent;
+                        if cur_focus == target {
+                            return true;
+                        }
+                    } else {
+                        assert_eq!(
+                            err_code, BAD_MATCH,
+                            "unexpected X11 protocol error {err_code} from XSetInputFocus"
+                        );
                     }
-                    assert_eq!(
-                        err_code, BAD_MATCH,
-                        "unexpected X11 protocol error {err_code} from XSetInputFocus"
-                    );
                 }
                 if Instant::now() >= deadline {
                     return false;
@@ -1879,25 +1883,24 @@ mod x11_host {
                 }
             }
 
-            // Position the pointer on a control once, then never move it again.
-            let (kx, ky) = widget_center(self, "knob_gain");
-            self.move_pointer(kx, ky, TestMods::default());
-            assert!(
-                self.wait_until(INTERACTION_TIMEOUT, |host| {
-                    host.probe.snapshot().last_mods == (false, false, false, false)
-                }),
-                "baseline modifiers must be cleared before stationary XTest modifier test"
+            // Prove the reopened X11 editor loop is live and settles on `knob_gain` with cleared
+            // modifiers, then never move the pointer again during the stationary XTest checks.
+            self.sync_event_loop_roundtrip(
+                "knob_drive",
+                "knob_gain",
+                "[Linux X11 (Xvfb)] pre-stationary-xtest baseline",
             );
 
-            // Give real X11 keyboard focus to the embedded plugin window so XTest key events land there.
-            // SAFETY: `self.dpy` and `self.child` are live X11 handles.
-            unsafe {
-                XSetInputFocus(self.dpy, self.child, 2 /* RevertToParent */, 0);
-                XSync(self.dpy, 0);
-            }
-            let _ = self.wait_until(Duration::from_millis(200), |host| {
-                host.os_focus_owner() == FocusOwner::PluginChild
-            });
+            // Wait for `self.child` to be viewable and actually own X11 keyboard focus before
+            // injecting real server-level XTest key events (avoids transient Xvfb focus races
+            // immediately after `reopen_embedded`).
+            let focused =
+                Self::focus_window_when_viewable(self.dpy, self.child, Duration::from_secs(2));
+            assert!(
+                focused && self.os_focus_owner() == FocusOwner::PluginChild,
+                "[Linux X11 (Xvfb)] embedded child window must own X11 focus before XTest modifier injection (focused={focused}, owner={:?})",
+                self.os_focus_owner()
+            );
 
             // SAFETY: `self.dpy` is live; query server keycodes for real modifier keysyms.
             let (kc_shift_l, kc_ctrl_l, kc_ctrl_r) = unsafe {

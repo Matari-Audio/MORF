@@ -139,6 +139,22 @@ impl<P: Pages> ShellWindows<P> {
 
     fn spec(&self, modal: ShellModal, size: (u32, u32)) -> PopupWindowSpec {
         const MIN: (u32, u32) = (320, 220);
+        let scale = self
+            .shared
+            .borrow()
+            .shell
+            .user_scale()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0)
+            .clamp(0.5, 4.0);
+        let scaled = |(w, h): (u32, u32)| -> (u32, u32) {
+            (
+                (w as f32 * scale).round().max(1.0) as u32,
+                (h as f32 * scale).round().max(1.0) as u32,
+            )
+        };
+        let size = scaled(size);
+        let min = scaled(MIN);
         let name = self.name;
         let title = match modal {
             ShellModal::Settings => format!("{name} Settings"),
@@ -146,7 +162,7 @@ impl<P: Pages> ShellWindows<P> {
             ShellModal::License => format!("{name} License"),
             ShellModal::About | ShellModal::None => format!("About {name}"),
         };
-        PopupWindowSpec::new(title, size).min_size((MIN.0.min(size.0), MIN.1.min(size.1)))
+        PopupWindowSpec::new(title, size).min_size((min.0.min(size.0), min.1.min(size.1)))
     }
 }
 
@@ -289,5 +305,91 @@ mod tests {
         h.frame(Input::default());
         assert!(h.view.0.covers());
         h.assert_inside(&["settings"]);
+    }
+
+    #[test]
+    fn settings_window_fits_without_clipping_at_100_125_150_and_live_resizes_while_open() {
+        let caps = WindowCaps {
+            windows: true,
+            transient: true,
+            positioning: true,
+            backdrop: Backdrop::Opaque,
+        };
+        let mut owner =
+            NativeWindow::open(ParentWindow::Headless, 900, 700, "TEST TONE").expect("a window");
+        owner.set_work_area(Some((0, 0, 1920, 1080)));
+        owner.set_window_caps(caps);
+        let mut manager = PluginWindowManager::new(owner.window_caps());
+        let (mut h, windows) = plugin(caps);
+
+        // Open Settings at 100% scale.
+        h.click("open");
+        h.frame(Input::default());
+        assert!(windows.flush_into(&mut manager, &owner));
+        assert_eq!(manager.count(), 1);
+        let id = (1u32..=16)
+            .filter_map(moose_morf::WindowId::new)
+            .find(|&id| manager.is_open(id))
+            .expect("settings popup window id");
+        assert_eq!(manager.logical_size(id), Some((440, 420)));
+        assert_eq!(manager.declared_min_size(id), Some((320, 220)));
+
+        // Verify Settings fits inside its scaled window without clipping at 100%, 125%, and 150%,
+        // and that changing `ui_scale_pct` live-resizes the already-open floating popup window.
+        for (pct, expected_size, expected_min) in [
+            (100_u16, (440_u32, 420_u32), (320_u32, 220_u32)),
+            (125_u16, (550_u32, 525_u32), (400_u32, 275_u32)),
+            (150_u16, (660_u32, 630_u32), (480_u32, 330_u32)),
+        ] {
+            h.view.0.shell().settings.common.ui_scale_pct = pct;
+            h.frame(Input::default());
+            let _ = windows.flush_into(&mut manager, &owner);
+            assert_eq!(
+                manager.logical_size(id),
+                Some(expected_size),
+                "open Settings popup must live-resize to {expected_size:?} at {pct}% UI scale"
+            );
+            assert_eq!(
+                manager.declared_min_size(id),
+                Some(expected_min),
+                "open Settings popup min_size must scale to {expected_min:?} at {pct}% UI scale"
+            );
+            let _ = manager.tick_all(0.016);
+
+            // Render the popup Window view at the scaled window size with its `user_scale_override`
+            // applied and assert every key Settings control lies inside the viewport without clipping.
+            let win_view = Window {
+                modal: ShellModal::Settings,
+                shared: Rc::clone(&h.view.0.shared),
+                held: false,
+            };
+            let scale_override = win_view.user_scale_override();
+            let mut driver = morf::host::Driver::new(
+                win_view,
+                Ui::new(morf::Look::default()),
+                morf::Size::new(expected_size.0 as f32, expected_size.1 as f32),
+                1.0,
+            );
+            driver.set_user_scale_override(scale_override);
+            let _ = driver.advance(0.016);
+            let vp = driver.ui().viewport().layout_size();
+            for widget in [
+                "settings",
+                "settings.open_about",
+                "settings.open_diagnostics",
+            ] {
+                let r = driver
+                    .ui()
+                    .rect(widget)
+                    .unwrap_or_else(|| panic!("missing `{widget}` at {pct}% scale"));
+                assert!(
+                    r.x >= -0.5
+                        && r.y >= -0.5
+                        && r.x + r.w <= vp.w + 0.5
+                        && r.y + r.h <= vp.h + 0.5,
+                    "`{widget}` clipped at {pct}% UI scale: rect={r:?} viewport={vp:?} window={expected_size:?}"
+                );
+            }
+        }
     }
 }

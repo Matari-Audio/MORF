@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 //! Zoomable signal plots and signed waveform thumbnails. Plot coordinates are also usable for input.
 
+use std::cell::RefCell;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use morf::geometry::{Point, Rect as GeoRect};
 use morf::prelude::{
@@ -13,7 +14,7 @@ use morf::{DrawFont, DrawText, DrawTextAlign};
 use morf_kit::paint::{solid, stroke};
 
 use crate::scope::{Span, peak as loudest};
-use crate::signal_scope::{Glow, Line, Look, SignalScope};
+use crate::signal_scope::{Glow, Line, Look, SignalScope, SignalScopeParts};
 use crate::trace::{PAD, Sound, Trace, View};
 
 /// Theme and typography of a signal plot. The caller supplies the editor's colors and faces.
@@ -564,16 +565,137 @@ const WAVE_LOOK: Look = Look {
     ..Look::CLEAN
 };
 
+/// Bounded cache for [`wave`] shader payloads so 60 Hz playhead ticks and hover frames reuse the
+/// packed `SignalScope` `ShaderData` with zero sample rescan and zero buffer allocation.
+const WAVE_CACHE_CAP: usize = 16;
+
+struct WaveBufKey {
+    weak: Weak<Vec<f32>>,
+    len: usize,
+    fingerprint: u64,
+}
+
+impl WaveBufKey {
+    fn from_arc(buf: &Arc<Vec<f32>>) -> Self {
+        Self {
+            weak: Arc::downgrade(buf),
+            len: buf.len(),
+            fingerprint: sample_fingerprint(buf),
+        }
+    }
+
+    fn matches(&self, buf: &Arc<Vec<f32>>) -> bool {
+        self.len == buf.len()
+            && self
+                .weak
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, buf))
+            && self.fingerprint == sample_fingerprint(buf)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.weak.strong_count() > 0
+    }
+}
+
+struct WaveCacheKey {
+    id: String,
+    samples: WaveBufKey,
+    side: Option<WaveBufKey>,
+    reference: Option<(WaveBufKey, u32)>,
+    duration_bits: u32,
+    view_bits: [u32; 3],
+    wave_opacity_bits: u32,
+    ramp_hash: u64,
+    style_hash: u64,
+}
+
+struct WaveCacheEntry {
+    key: WaveCacheKey,
+    parts: SignalScopeParts,
+}
+
+thread_local! {
+    static WAVE_CACHE: RefCell<Vec<WaveCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn mix_u64(h: &mut u64, v: u64) {
+    *h = (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+}
+
+#[inline]
+fn hash_color(h: &mut u64, c: Color) {
+    let rgba = c.to_linear_rgba().to_array();
+    for ch in rgba {
+        mix_u64(h, u64::from(ch.to_bits()));
+    }
+    mix_u64(h, u64::from(c.hdr_gain().to_bits()));
+}
+
+/// Fast O(1) 8-point fingerprint of a sample slice, paired with `Weak` `Arc` identity so pointer
+/// reuse cannot alias stale data and in-place mutations cannot slip past the cache.
+fn sample_fingerprint(samples: &[f32]) -> u64 {
+    let n = samples.len();
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    mix_u64(&mut h, n as u64);
+    if n == 0 {
+        return h;
+    }
+    let last = n - 1;
+    for step in 0..8 {
+        let idx = (last * step) / 7;
+        mix_u64(&mut h, u64::from(samples[idx].to_bits()));
+    }
+    h
+}
+
+fn hash_wave_ramp(wave_ramp: Option<&[Color]>, wave_stops: Option<[Color; 3]>) -> u64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15_u64;
+    match (wave_ramp, wave_stops) {
+        (Some(ramp), _) if ramp.len() >= 2 => {
+            mix_u64(&mut h, 1);
+            mix_u64(&mut h, ramp.len() as u64);
+            for &c in ramp {
+                hash_color(&mut h, c);
+            }
+        }
+        (_, Some(stops)) => {
+            mix_u64(&mut h, 2);
+            for c in stops {
+                hash_color(&mut h, c);
+            }
+        }
+        _ => mix_u64(&mut h, 0),
+    }
+    h
+}
+
+fn hash_wave_style(t: &SignalPlotStyle) -> u64 {
+    let mut h = 0x517c_c1b7_2722_0a95_u64;
+    hash_color(&mut h, t.accent);
+    hash_color(&mut h, t.ink1);
+    h
+}
+
+fn wave_view_bits(view: PlotView) -> [u32; 3] {
+    [
+        view.bend.to_bits(),
+        view.time[0].to_bits(),
+        view.time[1].to_bits(),
+    ]
+}
+
 /// The waveform of a plot, in the place that [`PlotFrame`] gives the curves over it.
 #[allow(clippy::too_many_arguments)]
 fn wave(
     id: &str,
     view: PlotView,
     t: &SignalPlotStyle,
-    samples: &[f32],
-    side: Option<&[f32]>,
+    samples: &Arc<Vec<f32>>,
+    side: Option<&Arc<Vec<f32>>>,
     duration: f32,
-    reference: Option<(&[f32], f32)>,
+    reference: Option<(&Arc<Vec<f32>>, f32)>,
     wave_opacity: f32,
     wave_ramp: Option<&[Color]>,
 ) -> Option<El> {
@@ -581,74 +703,155 @@ fn wave(
     if samples.is_empty() || op <= 1e-4 {
         return None;
     }
-    let loudest = reference.map_or(samples, |(samples, _)| samples).iter();
-    let peak = loudest.fold(1.0_f32, |a, v| a.max(v.abs()));
-    let columns = View::new(WAVE_COLUMNS as f64, WAVE_COLUMNS as f64, WAVE_COLUMNS);
-    let [from, to] = view.time;
-    // Where the edge of a column is, in the warped time of the plot.
-    let across = |column: usize| (column as f32 - PAD as f32) / WAVE_COLUMNS as f32;
-    let warped = |column: usize| from + across(column) * (to - from).max(1e-6);
-    let read = |samples: &[f32], seconds: f32| {
-        let rate = samples.len() as f32 / seconds.max(1e-5);
-        let mut trace = Trace::default();
-        trace.read_by(Sound::samples(samples, 0), &columns, |column| {
-            f64::from(view.unwarp(warped(column).clamp(0.0, 1.0)) * rate)
+    let duration_bits = duration.to_bits();
+    let view_bits = wave_view_bits(view);
+    let wave_opacity_bits = op.to_bits();
+    let ramp_hash = hash_wave_ramp(wave_ramp, t.wave_stops);
+    let style_hash = hash_wave_style(t);
+
+    let cached_parts = WAVE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        // Opportunistically drop entries whose backing `Arc` buffers are no longer alive.
+        cache.retain(|e| {
+            e.key.samples.is_alive()
+                && e.key.side.as_ref().is_none_or(WaveBufKey::is_alive)
+                && e.key
+                    .reference
+                    .as_ref()
+                    .is_none_or(|(buf, _)| buf.is_alive())
         });
-        trace
-    };
-    let body = read(samples, duration);
-    // The sides of a stereo sound reach as far out as they add to the middle.
-    let halo = side.map(|side| {
-        let mut halo = read(side, duration);
-        for i in 0..halo.lo.len() {
-            if halo.lo[i] <= halo.hi[i] && body.lo[i] <= body.hi[i] {
-                let spread = (-halo.lo[i]).max(halo.hi[i]);
-                halo.lo[i] = (body.lo[i] - spread).max(-peak);
-                halo.hi[i] = (body.hi[i] + spread).min(peak);
-            }
-        }
-        halo
+        let hit = cache.iter().position(|e| {
+            let k = &e.key;
+            k.id == id
+                && k.duration_bits == duration_bits
+                && k.view_bits == view_bits
+                && k.wave_opacity_bits == wave_opacity_bits
+                && k.ramp_hash == ramp_hash
+                && k.style_hash == style_hash
+                && k.samples.matches(samples)
+                && match (&k.side, side) {
+                    (None, None) => true,
+                    (Some(ks), Some(s)) => ks.matches(s),
+                    _ => false,
+                }
+                && match (&k.reference, reference) {
+                    (None, None) => true,
+                    (Some((kr, sec_bits)), Some((r, sec))) => {
+                        *sec_bits == sec.to_bits() && kr.matches(r)
+                    }
+                    _ => false,
+                }
+        });
+        hit.map(|idx| {
+            // Move-to-back LRU promotion preserving true recency order.
+            let entry = cache.remove(idx);
+            let parts = entry.parts.clone();
+            cache.push(entry);
+            parts
+        })
     });
-    let reference = reference.map(|(samples, seconds)| read(samples, seconds));
 
-    let ramp: Option<Vec<(f32, Color)>> = match (wave_ramp, t.wave_stops) {
-        (Some(ramp), _) if ramp.len() >= 2 => {
-            let last = (ramp.len() - 1) as f32;
-            let stops = ramp.iter().enumerate();
-            Some(stops.map(|(i, &c)| (i as f32 / last, c)).collect())
+    let parts = if let Some(parts) = cached_parts {
+        parts
+    } else {
+        let samples_slice = &samples[..];
+        let side_slice = side.map(|s| &s[..]);
+        let ref_slice = reference.map(|(r, secs)| (&r[..], secs));
+        let loudest = ref_slice
+            .map_or(samples_slice, |(samples, _)| samples)
+            .iter();
+        let peak = loudest.fold(1.0_f32, |a, v| a.max(v.abs()));
+        let columns = View::new(WAVE_COLUMNS as f64, WAVE_COLUMNS as f64, WAVE_COLUMNS);
+        let [from, to] = view.time;
+        // Where the edge of a column is, in the warped time of the plot.
+        let across = |column: usize| (column as f32 - PAD as f32) / WAVE_COLUMNS as f32;
+        let warped = |column: usize| from + across(column) * (to - from).max(1e-6);
+        let read = |samples: &[f32], seconds: f32| {
+            let rate = samples.len() as f32 / seconds.max(1e-5);
+            let mut trace = Trace::default();
+            trace.read_by(Sound::samples(samples, 0), &columns, |column| {
+                f64::from(view.unwarp(warped(column).clamp(0.0, 1.0)) * rate)
+            });
+            trace
+        };
+        let body = read(samples_slice, duration);
+        // The sides of a stereo sound reach as far out as they add to the middle.
+        let halo = side_slice.map(|side| {
+            let mut halo = read(side, duration);
+            for i in 0..halo.lo.len() {
+                if halo.lo[i] <= halo.hi[i] && body.lo[i] <= body.hi[i] {
+                    let spread = (-halo.lo[i]).max(halo.hi[i]);
+                    halo.lo[i] = (body.lo[i] - spread).max(-peak);
+                    halo.hi[i] = (body.hi[i] + spread).min(peak);
+                }
+            }
+            halo
+        });
+        let reference_trace = ref_slice.map(|(samples, seconds)| read(samples, seconds));
+
+        let ramp: Option<Vec<(f32, Color)>> = match (wave_ramp, t.wave_stops) {
+            (Some(ramp), _) if ramp.len() >= 2 => {
+                let last = (ramp.len() - 1) as f32;
+                let stops = ramp.iter().enumerate();
+                Some(stops.map(|(i, &c)| (i as f32 / last, c)).collect())
+            }
+            (_, Some(stops)) => Some(wave_stops_25(stops, 1.0)),
+            _ => None,
+        };
+        let on_screen = wave_ramp.is_some_and(|ramp| ramp.len() >= 2);
+        let place = |i| if on_screen { across(i) } else { warped(i) };
+        let places: Vec<f32> = (0..columns.len())
+            .map(|i| place(i).clamp(0.0, 1.0))
+            .collect();
+        let tint = ramp.is_some().then_some(&places[..]);
+
+        let ink = |alpha: f32| t.accent.with_alpha(alpha);
+        let mut scope = SignalScope::new(id, columns, WAVE_LOOK).gain(peak.recip());
+        scope.reach = WAVE_REACH;
+        if let Some(halo) = &halo {
+            let line = Line::new(halo, ink(0.4 * op)).width(0.0);
+            scope.lines.push(Line { tint, ..line });
         }
-        (_, Some(stops)) => Some(wave_stops_25(stops, 1.0)),
-        _ => None,
-    };
-    let on_screen = wave_ramp.is_some_and(|ramp| ramp.len() >= 2);
-    let place = |i| if on_screen { across(i) } else { warped(i) };
-    let places: Vec<f32> = (0..columns.len())
-        .map(|i| place(i).clamp(0.0, 1.0))
-        .collect();
-    let tint = ramp.is_some().then_some(&places[..]);
-
-    let ink = |alpha: f32| t.accent.with_alpha(alpha);
-    let mut scope = SignalScope::new(id, columns, WAVE_LOOK).gain(peak.recip());
-    scope.reach = WAVE_REACH;
-    if let Some(halo) = &halo {
-        let line = Line::new(halo, ink(0.4 * op)).width(0.0);
+        let line = Line::new(&body, ink((2.4 * op).min(0.92)));
         scope.lines.push(Line { tint, ..line });
-    }
-    let line = Line::new(&body, ink((2.4 * op).min(0.92)));
-    scope.lines.push(Line { tint, ..line });
-    if let Some(reference) = &reference {
-        let line = Line::new(reference, t.ink1.with_alpha(0.32));
-        scope.lines.push(line.width(1.0).fill(0.0));
-    }
-    if let Some(ramp) = ramp {
-        scope = scope.tint(ramp);
-    }
+        if let Some(reference) = &reference_trace {
+            let line = Line::new(reference, t.ink1.with_alpha(0.32));
+            scope.lines.push(line.width(1.0).fill(0.0));
+        }
+        if let Some(ramp) = ramp {
+            scope = scope.tint(ramp);
+        }
+        let built = scope.build_parts()?;
+        let key = WaveCacheKey {
+            id: id.to_owned(),
+            samples: WaveBufKey::from_arc(samples),
+            side: side.map(WaveBufKey::from_arc),
+            reference: reference.map(|(r, secs)| (WaveBufKey::from_arc(r), secs.to_bits())),
+            duration_bits,
+            view_bits,
+            wave_opacity_bits,
+            ramp_hash,
+            style_hash,
+        };
+        WAVE_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() >= WAVE_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push(WaveCacheEntry {
+                key,
+                parts: built.clone(),
+            });
+        });
+        built
+    };
+
     let nought = t.ink1.with_alpha(0.09 * op);
     let axis = block(Len::Fill, 0.75)
         .fill(nought)
         .anchor_xy(Align::Start, Align::Center);
     Some(
-        stack([axis, scope.el()])
+        stack([axis, parts.el()])
             .full()
             .pad(Padding([RULER, INSET, INSET_Y, INSET])),
     )
@@ -1476,9 +1679,9 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
                 view,
                 &style,
                 &samples,
-                side.as_ref().map(|side| &side[..]),
+                side.as_ref(),
                 duration,
-                reference.map(|(samples, seconds)| (&samples[..], *seconds)),
+                reference.map(|(samples, seconds)| (samples, *seconds)),
                 wave_opacity,
                 wave_ramp.as_deref(),
             )
@@ -1590,4 +1793,105 @@ pub fn waveform_thumbnail(
         draws
     })
     .id(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::prelude::Font;
+
+    fn test_style() -> SignalPlotStyle {
+        SignalPlotStyle {
+            plot: Color::from_rgba8(14, 15, 18, 255),
+            panel: Color::from_rgba8(22, 24, 29, 255),
+            ink1: Color::from_rgba8(230, 232, 238, 255),
+            ink2: Color::from_rgba8(150, 156, 168, 255),
+            accent: Color::from_rgba8(120, 210, 255, 255),
+            wave_stops: None,
+            font: Font::system_ui(),
+            symbols: Font::system_ui(),
+            corner: 4.0,
+            border: Color::from_rgba8(48, 52, 60, 255),
+            border_width: 1.0,
+        }
+    }
+
+    fn cached_data_ptr(id: &str) -> Option<(usize, u64)> {
+        WAVE_CACHE.with(|cell| {
+            cell.borrow()
+                .iter()
+                .rev()
+                .find(|e| e.key.id == id)
+                .map(|e| {
+                    (
+                        e.parts.data().values().as_ptr() as usize,
+                        e.parts.data().content_hash(),
+                    )
+                })
+        })
+    }
+
+    #[test]
+    fn wave_cache_reuses_shader_data_across_frames_and_invalidates_on_change() {
+        let style = test_style();
+        let view = PlotView::default();
+        let samples = Arc::new(
+            (0..4096)
+                .map(|i| (i as f32 * 0.05).sin() * 0.8)
+                .collect::<Vec<_>>(),
+        );
+        let id = "wave_cache_test::waveform";
+
+        // First call populates the cache.
+        assert!(wave(id, view, &style, &samples, None, 1.0, None, 0.5, None).is_some());
+        let first = cached_data_ptr(id).expect("wave cache entry present");
+
+        // Second call with identical inputs (e.g. playhead tick) reuses the exact same `Arc<[f32]>` buffer.
+        assert!(wave(id, view, &style, &samples, None, 1.0, None, 0.5, None).is_some());
+        let second = cached_data_ptr(id).expect("wave cache entry still present");
+        assert_eq!(
+            first, second,
+            "unchanged waveform inputs must reuse cached ShaderData without reallocating"
+        );
+
+        // Vertical zoom/pan (`value` / `value_bend`) does not affect waveform columns and must hit cache.
+        let v_panned = PlotView {
+            value: [0.2, 0.8],
+            value_bend: 0.5,
+            ..view
+        };
+        assert!(wave(id, v_panned, &style, &samples, None, 1.0, None, 0.5, None).is_some());
+        let after_v_pan = cached_data_ptr(id).expect("vertically panned cache entry present");
+        assert_eq!(
+            first, after_v_pan,
+            "vertical zoom/pan must still hit cached ShaderData"
+        );
+
+        // Changing view invalidates cache and builds a fresh ShaderData.
+        let zoomed = PlotView {
+            time: [0.1, 0.6],
+            ..view
+        };
+        assert!(wave(id, zoomed, &style, &samples, None, 1.0, None, 0.5, None).is_some());
+        let after_zoom = cached_data_ptr(id).expect("zoomed wave cache entry present");
+        assert_ne!(
+            first.0, after_zoom.0,
+            "zooming PlotView must produce fresh ShaderData"
+        );
+
+        // Dropping the old Arc and passing a distinct waveform buffer must never alias stale data.
+        let prev_hash = first.1;
+        drop(samples);
+        let replacement = Arc::new(
+            (0..4096)
+                .map(|i| (i as f32 * 0.13).cos() * 0.4)
+                .collect::<Vec<_>>(),
+        );
+        assert!(wave(id, view, &style, &replacement, None, 1.0, None, 0.5, None).is_some());
+        let replaced = cached_data_ptr(id).expect("replacement wave cache entry present");
+        assert_ne!(
+            prev_hash, replaced.1,
+            "new sample buffer must never alias a dropped Arc's cached waveform"
+        );
+    }
 }

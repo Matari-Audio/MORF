@@ -211,7 +211,11 @@ pub fn keyframe_filmstrip_warped(
     let mut hovered: Option<usize> = None;
 
     if let Some(r) = ui.rect(id) {
-        let local = ui.local_pos(id);
+        let local = if ui.hovered(id) || ui.active(id) || ui.dragged(id) || ui.double_click(id) {
+            ui.local_pos(id)
+        } else {
+            None
+        };
         hovered = local.and_then(|p| hit_card(r.w, keyframes, active_index, p, bend));
 
         if ui.double_click(id)
@@ -468,4 +472,78 @@ pub fn keyframe_filmstrip(
     active_index: usize,
 ) -> FilmstripOutput {
     keyframe_filmstrip_warped(ui, t, id, keyframes, total_duration_ms, active_index, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::prelude::{Input, PointerInput, Vec2, block, col};
+    use morf_kit::testing::Bench;
+
+    #[test]
+    fn filmstrip_does_not_consume_pointer_pos_when_pointer_is_outside() {
+        let t = Tokens::studio();
+        let spec = [0.2_f32, 0.6, 0.4, 0.8];
+        let kfs = [
+            KeyframeThumb {
+                position: 0.0,
+                spectrum: &spec,
+            },
+            KeyframeThumb {
+                position: 0.5,
+                spectrum: &spec,
+            },
+        ];
+        let mut bench = Bench::new((320.0, 140.0));
+        let mut build = |ui: &mut Ui| {
+            let strip = keyframe_filmstrip_warped(ui, &t, "film", &kfs, 400.0, 0, 0.0);
+            col([strip.el, block(Len::Fill, 80.0).id("below")]).full()
+        };
+
+        // Initial frame without pointer: must not mark pointer-pos consumer.
+        bench.frame(Input::default(), &mut build);
+        assert!(
+            !bench.ui.has_pointer_pos_consumer(),
+            "idle filmstrip must not register a pointer_pos consumer"
+        );
+
+        let film_r = bench.rect("film");
+        let below_r = bench.rect("below");
+
+        // Moving pointer outside the filmstrip must keep `has_pointer_pos_consumer()` false
+        // so `Driver::advance` `skip_hover` remains active.
+        let outside = Input::from(PointerInput {
+            pos: Some(Vec2::new(
+                below_r.x + below_r.w * 0.5,
+                below_r.y + below_r.h * 0.5,
+            )),
+            ..PointerInput::default()
+        });
+        bench.frame(outside.clone(), &mut build);
+        assert!(
+            !bench.ui.has_pointer_pos_consumer(),
+            "pointer outside filmstrip must keep has_pointer_pos_consumer() false"
+        );
+
+        // Moving pointer inside the filmstrip activates local_pos for card hover.
+        let inside = Input::from(PointerInput {
+            pos: Some(Vec2::new(
+                film_r.x + film_r.w * 0.5,
+                film_r.y + film_r.h * 0.5,
+            )),
+            ..PointerInput::default()
+        });
+        bench.frame(inside, &mut build);
+        assert!(
+            bench.ui.has_pointer_pos_consumer(),
+            "pointer hovered inside filmstrip must query local_pos for card hit-testing"
+        );
+
+        // Moving back outside restores skip_hover eligibility.
+        bench.frame(outside.clone(), &mut build);
+        assert!(
+            !bench.ui.has_pointer_pos_consumer(),
+            "leaving filmstrip must clear has_pointer_pos_consumer()"
+        );
+    }
 }
