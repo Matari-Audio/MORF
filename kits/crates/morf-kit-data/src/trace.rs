@@ -18,18 +18,25 @@ const PHASES: usize = 256;
 /// Below this many samples per column the sound between samples is rebuilt, not joined up.
 const REBUILD_BELOW: f64 = 4.0;
 
-/// The least time, in seconds, that a [`Shape`] without polarity bridges across cycles. It holds
-/// every cycle down to 63 Hz, and down to 31 Hz where plus and minus are alike.
+/// The least time, in seconds, that a [`Shape`] without polarity bridges across half-cycles.
+/// A single polarity spans one full cycle (`~2 * BRIDGE_S`), holding every cycle down to 31 Hz.
 pub const BRIDGE_S: f64 = 0.016;
-/// Half-width of the symmetric peak-envelope kernel (`2 * ENVELOPE_RADIUS_S == BRIDGE_S`).
-const ENVELOPE_RADIUS_S: f64 = 0.5 * BRIDGE_S;
-/// Half-width of the finite-support fast-attack gate that prevents transient pre-smearing.
-const ATTACK_RADIUS_S: f64 = 0.00045;
-/// Maximum working-grid cells per envelope radius, bounding deep-zoom CPU and memory to `O(1)`.
-const MAX_ENVELOPE_RADIUS_CELLS: f64 = 512.0;
-/// Minimum working-grid cells per envelope radius while bridging (`step_s <= ENVELOPE_RADIUS_S / 3`),
-/// preventing unbridged low-frequency ripple at wide zooms below `BRIDGE_S`.
-const MIN_ENVELOPE_RADIUS_CELLS: f64 = 3.0;
+/// Half-window for strictly local, transient-preserving micro-lobe valley culling (`25.6 ms`,
+/// covering both zero crossings of a 31 Hz cycle while blocking backward transient pre-ramps).
+const HALF_NOTCH_S: f64 = 1.6 * BRIDGE_S;
+/// Max gap between consecutive active crests of one polarity before treating it as silence.
+const MAX_CYCLE_S: f64 = 2.1 * BRIDGE_S;
+/// Wide-zoom cutoff where a single column already spans a full culled valley (`2 * HALF_NOTCH_S`).
+const WIDE_CUTOFF_S: f64 = 2.0 * HALF_NOTCH_S;
+/// Contiguous near-zero span in both polarities that separates independent audio bursts.
+const SILENCE_GAP_S: f64 = 0.002;
+/// Amplitude floor below which samples count as silence for burst separation.
+const SILENCE_FLOOR: f32 = 1e-5;
+/// Exact finite support margin (`>= 1 lobe + 2 * (2 * HALF_NOTCH_S) + HALF_NOTCH_S = 9.0 * BRIDGE_S`)
+/// so PCHIP knots and slopes in the view are bit-invariant while scrolling.
+const ENVELOPE_MARGIN_S: f64 = 9.5 * BRIDGE_S;
+/// Upper bound on RMS smoothing radius in columns at ultra-deep zoom.
+const MAX_RMS_NEAR: f64 = 512.0;
 
 /// What a trace shows of a sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,7 +88,7 @@ impl View {
 
     /// The world index of the first column in a [`Trace`], [`PAD`] columns before the left edge.
     fn first(&self) -> i64 {
-        (self.start() / self.per_column).floor() as i64 - PAD as i64
+        ((self.start() / self.per_column).floor() as i64).saturating_sub(PAD as i64)
     }
 
     /// Where the left end of the first column is, in columns right of the left edge.
@@ -121,22 +128,18 @@ impl View {
     #[must_use]
     pub fn reads(&self, shape: Shape, rate: f64) -> (u64, u64) {
         let base = TAPS as f64 + self.per_column * (PAD + 1) as f64;
-        if shape == Shape::Wave {
+        if shape == Shape::Wave || !rate.is_finite() || rate <= 0.0 {
             return (
                 (self.start() - base).floor().max(0.0) as u64,
                 (self.end + base).ceil().max(0.0) as u64,
             );
         }
-        let plan = EnvelopePlan::new(self, rate);
-        let left = base
-            + ((plan.pad_left as f64 + 2.0) * plan.step_world)
-                .max((plan.rms_near as f64 + 1.0) * self.per_column);
-        let right = base
-            + ((plan.pad_right as f64 + 2.0) * plan.step_world)
-                .max((plan.rms_near as f64 + 1.0) * self.per_column);
+        let env_world = (ENVELOPE_MARGIN_S * rate).ceil();
+        let rms_world = (rms_near_for(self, rate) as f64 + 1.0) * self.per_column;
+        let margin = base + env_world.max(rms_world);
         (
-            (self.start() - left).floor().max(0.0) as u64,
-            (self.end + right).ceil().max(0.0) as u64,
+            (self.start() - margin).floor().max(0.0) as u64,
+            (self.end + margin).ceil().max(0.0) as u64,
         )
     }
 }
@@ -219,21 +222,33 @@ impl<'a> Sound<'a> {
     }
 }
 
+/// One monotone cubic Hermite (PCHIP) control point in local working-slice coordinates.
+#[derive(Debug, Clone, Copy, Default)]
+struct PchipKnot {
+    t: f64,
+    y: f32,
+    slope: f64,
+}
+
 /// Scratch buffers reused across frames by [`Trace::shape`] to avoid per-frame allocations.
 #[derive(Debug, Clone, Default)]
 struct EnvelopeScratch {
-    peak: Vec<f32>,
-    valid: Vec<bool>,
+    col_peak: Vec<f32>,
+    col_valid: Vec<bool>,
     rms_pad: Vec<f32>,
-    rms_valid: Vec<bool>,
-    work_a: Vec<f32>,
-    work_b: Vec<f32>,
-    work_c: Vec<f32>,
-    env_main: Vec<f32>,
-    env_gate: Vec<f32>,
-    prefix: Vec<f64>,
-    prefix_count: Vec<u32>,
+    rms_sums: Vec<f64>,
+    rms_counts: Vec<u32>,
+    pos_in: Vec<f32>,
+    neg_in: Vec<f32>,
+    sil_epoch: Vec<u32>,
+    crests: Vec<(usize, f32)>,
+    left_max: Vec<f32>,
+    right_max: Vec<f32>,
     deque: std::collections::VecDeque<usize>,
+    kept: Vec<(usize, f32)>,
+    knots: Vec<PchipKnot>,
+    runs: Vec<std::ops::Range<usize>>,
+    col_env: Vec<f32>,
 }
 
 /// The columns of one sound in a [`View`], [`View::len`] of each.
@@ -284,131 +299,128 @@ impl Trace {
             self.read(sound, view);
             return;
         }
-        let plan = EnvelopePlan::new(view, rate);
         let count = view.len();
+        let view_first = view.first();
+        let rms_pad = rms_near_for(view, rate);
         let mut scratch = std::mem::take(&mut self.scratch);
 
-        if plan.grid == GridMode::Direct {
-            let pad_l = plan.pad_left.max(plan.rms_near);
-            let pad_r = plan.pad_right.max(plan.rms_near);
-            let total = pad_l + count + pad_r;
-            let first = view.first() - pad_l as i64;
-            extract_peaks_and_rms(
-                sound,
-                total,
-                |col| (first + col as i64) as f64 * view.per_column,
-                &mut scratch.peak,
-                &mut scratch.valid,
-                &mut scratch.rms_pad,
-            );
-            compute_gated_envelope(&plan, &mut scratch);
-            settle_valid(
-                &mut scratch.rms_pad,
-                &scratch.valid,
-                plan.rms_near,
-                &mut scratch.prefix,
-                &mut scratch.prefix_count,
-            );
+        // Extract exact per-column peaks, validity mask, and settled RMS in one pass.
+        let rms_total = count + 2 * rms_pad;
+        let rms_first = view_first.saturating_sub(rms_pad as i64);
+        extract_peaks_and_rms(
+            sound,
+            rms_total,
+            |col| (rms_first + col as i64) as f64 * view.per_column,
+            &mut scratch.col_peak,
+            &mut scratch.col_valid,
+            &mut scratch.rms_pad,
+        );
+        settle_valid(
+            &mut scratch.rms_pad,
+            &scratch.col_valid,
+            rms_pad,
+            &mut scratch.rms_sums,
+            &mut scratch.rms_counts,
+        );
 
-            for lane in [&mut self.lo, &mut self.hi, &mut self.rms] {
-                lane.clear();
-                lane.reserve(count);
-            }
-            for i in 0..count {
-                let idx = pad_l + i;
-                if !scratch.valid[idx] {
-                    self.lo.push(BLANK[0]);
-                    self.hi.push(BLANK[1]);
-                    self.rms.push(0.0);
-                    continue;
-                }
-                let hi = scratch.env_main[idx].max(scratch.peak[idx]);
-                self.lo.push(if shape == Shape::Body { -hi } else { hi });
-                self.hi.push(hi);
-                self.rms.push(scratch.rms_pad[idx]);
-            }
-        } else {
-            // World-snapped working grid: coarser at ultra-deep zoom (bounds O(1) cost), or finer
-            // at wide zooms below `BRIDGE_S` (keeps `m >= 2` so 63 Hz / 31 Hz stay ripple-free).
-            let view_first = view.first();
+        scratch.col_env.clear();
+        scratch.col_env.resize(count, 0.0);
+
+        let len = sound.len();
+        let valid_rate = rate.is_finite()
+            && rate > 0.0
+            && view.end.is_finite()
+            && view.per_column.is_finite()
+            && view.per_column > 0.0;
+        if len > 0 && valid_rate && (view.per_column / rate) < WIDE_CUTOFF_S {
             let view_left = view_first as f64 * view.per_column;
             let view_right = (view_first + count as i64) as f64 * view.per_column;
-            let grid_first =
-                (view_left / plan.step_world).floor() as i64 - 1 - plan.pad_left as i64;
-            let grid_end = (view_right / plan.step_world).ceil() as i64 + 1 + plan.pad_right as i64;
-            let grid_len = (grid_end - grid_first).max(1) as usize;
-            extract_peaks_and_rms(
-                sound,
-                grid_len,
-                |cell| (grid_first + cell as i64) as f64 * plan.step_world,
-                &mut scratch.peak,
-                &mut scratch.valid,
-                &mut scratch.work_c,
-            );
-            compute_gated_envelope(&plan, &mut scratch);
+            let margin_world = (ENVELOPE_MARGIN_S * rate).ceil() + TAPS as f64;
+            let s0 = ((view_left - margin_world) - sound.start as f64)
+                .floor()
+                .clamp(0.0, len as f64) as usize;
+            let s1 = ((view_right + margin_world) - sound.start as f64)
+                .ceil()
+                .clamp(s0 as f64, len as f64) as usize;
+            let n = s1 - s0;
+            if n > 0 {
+                let sub_start = sound.start + s0 as u64;
+                let is_bins = sound.bin > 1.0;
 
-            let rms_pad = plan.rms_near;
-            let rms_total = count + 2 * rms_pad;
-            let rms_first = view_first - rms_pad as i64;
-            extract_peaks_and_rms(
-                sound,
-                rms_total,
-                |col| (rms_first + col as i64) as f64 * view.per_column,
-                &mut scratch.work_a,
-                &mut scratch.rms_valid,
-                &mut scratch.rms_pad,
-            );
-            settle_valid(
-                &mut scratch.rms_pad,
-                &scratch.rms_valid,
-                plan.rms_near,
-                &mut scratch.prefix,
-                &mut scratch.prefix_count,
-            );
-
-            for lane in [&mut self.lo, &mut self.hi, &mut self.rms] {
-                lane.clear();
-                lane.reserve(count);
-            }
-            let last_cell = grid_len - 1;
-            for i in 0..count {
-                let r_idx = rms_pad + i;
-                if !scratch.rms_valid[r_idx] {
-                    self.lo.push(BLANK[0]);
-                    self.hi.push(BLANK[1]);
-                    self.rms.push(0.0);
-                    continue;
+                // Split the waveform at zero crossings into two non-negative pseudo-waveforms:
+                // positive polarity (`max(0, hi)`) and negative polarity (`max(0, -lo)`).
+                scratch.pos_in.clear();
+                scratch.pos_in.reserve(n);
+                scratch.neg_in.clear();
+                scratch.neg_in.reserve(n);
+                for i in s0..s1 {
+                    scratch.pos_in.push(finite(sound.hi[i]).max(0.0));
+                    scratch.neg_in.push((-finite(sound.lo[i])).max(0.0));
                 }
-                let sampled = match plan.grid {
-                    GridMode::Coarser => {
-                        let center_world = ((view_first + i as i64) as f64 + 0.5) * view.per_column;
-                        let pos = (center_world / plan.step_world - grid_first as f64 - 0.5)
-                            .clamp(0.0, last_cell as f64);
-                        let c0 = pos.floor() as usize;
-                        let c1 = (c0 + 1).min(last_cell);
-                        let t = (pos - c0 as f64) as f32;
-                        scratch.env_main[c0] + t * (scratch.env_main[c1] - scratch.env_main[c0])
-                    }
-                    GridMode::Finer => {
-                        let col_left = (view_first + i as i64) as f64 * view.per_column;
-                        let col_right = (view_first + i as i64 + 1) as f64 * view.per_column;
-                        let k0 = ((col_left / plan.step_world).floor() as i64 - grid_first)
-                            .clamp(0, last_cell as i64) as usize;
-                        let k1 = ((col_right / plan.step_world).ceil() as i64 - grid_first)
-                            .clamp((k0 + 1) as i64, grid_len as i64)
-                            as usize;
-                        scratch.env_main[k0..k1]
-                            .iter()
-                            .copied()
-                            .fold(0.0_f32, f32::max)
-                    }
-                    GridMode::Direct => unreachable!(),
-                };
-                let hi = sampled.max(scratch.work_a[r_idx]);
-                self.lo.push(if shape == Shape::Body { -hi } else { hi });
-                self.hi.push(hi);
-                self.rms.push(scratch.rms_pad[r_idx]);
+
+                // Shared O(N) silence epoch table so genuine silent gaps stay flat 0 while
+                // active opposite half-cycles bridge seamlessly up to 31 Hz.
+                let sil_thresh = (SILENCE_GAP_S * rate).round().max(3.0) as usize;
+                build_silence_epochs(
+                    &scratch.pos_in,
+                    &scratch.neg_in,
+                    sil_thresh,
+                    &mut scratch.sil_epoch,
+                );
+                let left_active = (0..n.min(sil_thresh)).any(|j| {
+                    scratch.pos_in[j] >= SILENCE_FLOOR || scratch.neg_in[j] >= SILENCE_FLOOR
+                });
+                let right_active = (n.saturating_sub(sil_thresh)..n).any(|j| {
+                    scratch.pos_in[j] >= SILENCE_FLOOR || scratch.neg_in[j] >= SILENCE_FLOOR
+                });
+
+                // Build & accumulate the positive pseudo-waveform, then merge the negative one.
+                let pos_in = std::mem::take(&mut scratch.pos_in);
+                let neg_in = std::mem::take(&mut scratch.neg_in);
+                let sil_epoch = std::mem::take(&mut scratch.sil_epoch);
+
+                for vals in [&pos_in, &neg_in] {
+                    build_polarity_pchip(
+                        vals,
+                        &sil_epoch,
+                        rate,
+                        is_bins,
+                        left_active,
+                        right_active,
+                        &mut scratch,
+                    );
+                    eval_pchip_into_columns(
+                        &scratch.knots,
+                        &scratch.runs,
+                        view_first,
+                        view.per_column,
+                        sub_start,
+                        &mut scratch.col_env,
+                    );
+                }
+
+                scratch.pos_in = pos_in;
+                scratch.neg_in = neg_in;
+                scratch.sil_epoch = sil_epoch;
             }
+        }
+
+        for lane in [&mut self.lo, &mut self.hi, &mut self.rms] {
+            lane.clear();
+            lane.reserve(count);
+        }
+        for i in 0..count {
+            let idx = rms_pad + i;
+            if !scratch.col_valid[idx] {
+                self.lo.push(BLANK[0]);
+                self.hi.push(BLANK[1]);
+                self.rms.push(0.0);
+                continue;
+            }
+            let hi = scratch.col_env[i].max(scratch.col_peak[idx]);
+            self.lo.push(if shape == Shape::Body { -hi } else { hi });
+            self.hi.push(hi);
+            self.rms.push(scratch.rms_pad[idx]);
         }
 
         self.scratch = scratch;
@@ -547,103 +559,16 @@ fn loudness(loud: Vec<f32>, near: usize) -> Vec<f32> {
         .collect()
 }
 
-/// How the envelope working grid relates to the view's columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GridMode {
-    /// Working cells match the view's columns 1:1 (normal zoom and wide `col_s >= BRIDGE_S`).
-    Direct,
-    /// Coarser world-snapped grid at ultra-deep zoom (`col_s < ENVELOPE_RADIUS_S / 512`).
-    Coarser,
-    /// Finer world-snapped grid at wide zoom below `BRIDGE_S` (`step_s <= ENVELOPE_RADIUS_S / 3`).
-    Finer,
-}
-
-/// Exact finite-support envelope geometry shared between [`View::reads`] and [`Trace::shape`].
-#[derive(Debug, Clone, Copy)]
-struct EnvelopePlan {
-    step_world: f64,
-    grid: GridMode,
-    m: usize,
-    frac_m: f32,
-    a: usize,
-    frac_a: f32,
-    gate_left: usize,
-    pad_left: usize,
-    pad_right: usize,
-    rms_near: usize,
-}
-
-impl EnvelopePlan {
-    fn new(view: &View, rate: f64) -> Self {
-        if !rate.is_finite()
-            || rate <= 0.0
-            || !view.per_column.is_finite()
-            || view.per_column <= 0.0
-        {
-            return Self {
-                step_world: view.per_column.max(1e-6),
-                grid: GridMode::Direct,
-                m: 0,
-                frac_m: 0.0,
-                a: 0,
-                frac_a: 0.0,
-                gate_left: 0,
-                pad_left: 0,
-                pad_right: 0,
-                rms_near: 0,
-            };
-        }
-        let col_s = view.per_column / rate;
-        let min_step_s = ENVELOPE_RADIUS_S / MAX_ENVELOPE_RADIUS_CELLS;
-        let max_step_s = ENVELOPE_RADIUS_S / MIN_ENVELOPE_RADIUS_CELLS;
-        let (grid, step_s, step_world) = if col_s >= BRIDGE_S {
-            (GridMode::Direct, col_s, view.per_column)
-        } else if col_s < min_step_s {
-            (GridMode::Coarser, min_step_s, min_step_s * rate)
-        } else if col_s > max_step_s {
-            (GridMode::Finer, max_step_s, max_step_s * rate)
-        } else {
-            (GridMode::Direct, col_s, view.per_column)
-        };
-        let rem_s = if col_s >= BRIDGE_S {
-            0.0
-        } else {
-            (ENVELOPE_RADIUS_S - 0.5 * step_s).max(0.0)
-        };
-        let r_cells = rem_s / step_s;
-        let m = r_cells.floor() as usize;
-        let frac_m = (r_cells - m as f64) as f32;
-        let m_hi = m + usize::from(frac_m > 0.0);
-
-        let att_s = ATTACK_RADIUS_S.min(rem_s);
-        let att_cells = att_s / step_s;
-        let a = att_cells.floor() as usize;
-        let frac_a = (att_cells - a as f64) as f32;
-        let a_hi = a + usize::from(frac_a > 0.0);
-
-        let gate_left = 2 * m_hi;
-        let pad_left = gate_left.max(a_hi) + a_hi;
-        let pad_right = 2 * m_hi;
-        // Bound `rms_near` cleanly while keeping high sample rates (>= 384 kHz) settled smoothly.
-        let rms_near = if col_s >= BRIDGE_S {
-            0
-        } else {
-            (ENVELOPE_RADIUS_S / col_s)
-                .ceil()
-                .min(MAX_ENVELOPE_RADIUS_CELLS) as usize
-        };
-        Self {
-            step_world,
-            grid,
-            m,
-            frac_m,
-            a,
-            frac_a,
-            gate_left,
-            pad_left,
-            pad_right,
-            rms_near,
-        }
+/// RMS settling half-width in columns for `view` at `rate`.
+fn rms_near_for(view: &View, rate: f64) -> usize {
+    if !rate.is_finite() || rate <= 0.0 || !view.per_column.is_finite() || view.per_column <= 0.0 {
+        return 0;
+    }
+    let col_s = view.per_column / rate;
+    if col_s >= BRIDGE_S {
+        0
+    } else {
+        (0.5 * BRIDGE_S / col_s).ceil().min(MAX_RMS_NEAR) as usize
     }
 }
 
@@ -698,191 +623,487 @@ fn extract_peaks_and_rms(
     }
 }
 
-/// Computes the shift-invariant, peak-preserving gated `C^2` B-spline envelope from `scratch.peak`
-/// into `scratch.env_main`.
-fn compute_gated_envelope(plan: &EnvelopePlan, s: &mut EnvelopeScratch) {
-    let n = s.peak.len();
-    s.env_main.resize(n, 0.0);
-    if n == 0 || (plan.m == 0 && plan.frac_m == 0.0) {
-        s.env_main.copy_from_slice(&s.peak);
-        return;
-    }
-
-    // Main symmetric envelope: convex blend of integer-split B-spline envelopes E(M) and E(M + 1).
-    symmetric_bspline_envelope(
-        &s.peak,
-        plan.m,
-        &mut s.work_a,
-        &mut s.work_b,
-        &mut s.env_main,
-        &mut s.prefix,
-        &mut s.deque,
-    );
-    if plan.frac_m > 0.0 {
-        symmetric_bspline_envelope(
-            &s.peak,
-            plan.m + 1,
-            &mut s.work_a,
-            &mut s.work_b,
-            &mut s.work_c,
-            &mut s.prefix,
-            &mut s.deque,
-        );
-        let f = plan.frac_m;
-        for (dst, &hi) in s.env_main.iter_mut().zip(&s.work_c) {
-            *dst += f * (hi - *dst);
+/// Builds an `O(N)` silence epoch table: increments whenever both polarities stay below
+/// `SILENCE_FLOOR` for `sil_thresh` consecutive samples. Two indices have a genuine silent gap
+/// between them iff their epochs differ.
+fn build_silence_epochs(pos: &[f32], neg: &[f32], sil_thresh: usize, epochs: &mut Vec<u32>) {
+    epochs.clear();
+    epochs.reserve(pos.len());
+    let mut run = 0usize;
+    let mut epoch = 0u32;
+    for (&p, &n) in pos.iter().zip(neg) {
+        if p < SILENCE_FLOOR && n < SILENCE_FLOOR {
+            run += 1;
+            if run == sil_thresh {
+                epoch = epoch.wrapping_add(1);
+            }
+        } else {
+            run = 0;
         }
-    }
-
-    // Finite-support fast-attack gate: prevents pre-smearing before sharp transients/onsets
-    // while staying above steady low-frequency audio via `plan.gate_left`.
-    s.env_gate.resize(n, 0.0);
-    attack_gate_envelope(
-        &s.peak,
-        plan.gate_left,
-        plan.a,
-        &mut s.work_a,
-        &mut s.work_b,
-        &mut s.env_gate,
-        &mut s.prefix,
-        &mut s.deque,
-    );
-    if plan.frac_a > 0.0 {
-        attack_gate_envelope(
-            &s.peak,
-            plan.gate_left,
-            plan.a + 1,
-            &mut s.work_a,
-            &mut s.work_b,
-            &mut s.work_c,
-            &mut s.prefix,
-            &mut s.deque,
-        );
-        let f = plan.frac_a;
-        for (dst, &hi) in s.env_gate.iter_mut().zip(&s.work_c) {
-            *dst += f * (hi - *dst);
-        }
-    }
-
-    for (dst, &gate) in s.env_main.iter_mut().zip(&s.env_gate) {
-        *dst = dst.min(gate);
+        epochs.push(epoch);
     }
 }
 
-/// `E(m) = smooth3_int(sliding_max(peak, m, m), m)`, exact support `m` so `E(m)[i] >= peak[i]`.
-fn symmetric_bspline_envelope(
-    peak: &[f32],
-    m: usize,
-    dilated: &mut Vec<f32>,
-    tmp: &mut Vec<f32>,
-    out: &mut Vec<f32>,
-    prefix: &mut Vec<f64>,
-    deque: &mut std::collections::VecDeque<usize>,
+/// Appends local maxima above `SILENCE_FLOOR` (with plateau endpoints and intermediate stride
+/// knots across long flat plateaus so continuous DC/square tops are never split) of `vals[a..=b]`.
+fn push_local_maxima(
+    vals: &[f32],
+    a: usize,
+    b: usize,
+    max_lobe_n: usize,
+    out: &mut Vec<(usize, f32)>,
 ) {
-    if m == 0 {
-        out.resize(peak.len(), 0.0);
-        out.copy_from_slice(peak);
-        return;
+    let stride = max_lobe_n.max(1);
+    let mut i = a;
+    while i <= b {
+        let v = vals[i];
+        if v < SILENCE_FLOOR {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < b && vals[j + 1] == v {
+            j += 1;
+        }
+        let left_ok = i == a || vals[i - 1] < v;
+        let right_ok = j == b || vals[j + 1] < v;
+        if left_ok && right_ok {
+            out.push((i, v));
+            if j > i {
+                let mut k = i + stride;
+                while k < j {
+                    out.push((k, v));
+                    k += stride;
+                }
+                out.push((j, v));
+            }
+        }
+        i = j + 1;
     }
-    sliding_max_asym(peak, m, m, dilated, deque);
-    smooth3_int(dilated, m, tmp, out, prefix);
 }
 
-/// `G(a) = smooth3_int(sliding_max_asym(peak, gate_left.max(a), a), a)`.
-/// Keeping `gate_left` active even when `a == 0` preserves steady low-frequency hold at wide zoom.
+/// Extracts polarity crests above `SILENCE_FLOOR`:
+/// - For raw samples: one peak (or plateau endpoints) per zero-crossing lobe (`vals >= SILENCE_FLOOR`),
+///   falling back to local maxima inside abnormally long (`> BRIDGE_S`) DC-biased lobes.
+/// - For pre-binned audio (`Sound::bins`): local maxima directly, since bins may stay active across
+///   adjacent bins whenever high-frequency audio rides on top of bass.
+fn extract_polarity_crests(
+    vals: &[f32],
+    max_lobe_n: usize,
+    is_bins: bool,
+    out: &mut Vec<(usize, f32)>,
+) {
+    out.clear();
+    let n = vals.len();
+    if n == 0 {
+        return;
+    }
+    if is_bins {
+        push_local_maxima(vals, 0, n - 1, max_lobe_n, out);
+        return;
+    }
+    let mut i = 0;
+    while i < n {
+        if vals[i] >= SILENCE_FLOOR {
+            let a = i;
+            let mut best_i = i;
+            let mut best_j = i;
+            let mut best_v = vals[i];
+            i += 1;
+            while i < n && vals[i] >= SILENCE_FLOOR {
+                let v = vals[i];
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                    best_j = i;
+                } else if v == best_v {
+                    best_j = i;
+                }
+                i += 1;
+            }
+            let b = i - 1;
+            if b - a > max_lobe_n {
+                push_local_maxima(vals, a, b, max_lobe_n, out);
+            } else {
+                out.push((best_i, best_v));
+                if best_j > best_i {
+                    out.push((best_j, best_v));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Strictly local, symmetric, `O(K)` transient-preserving micro-lobe valley culling: drops any
+/// crest `i` whose local left and right maxima within `half_notch_n` are on the same amplitude
+/// scale (`hi <= 4 * lo`) and strictly dominate it (`y[i] < 0.6 * lo`). Preserves sharp transient
+/// attacks, monotonic decays, peaks, and plateaus with exact finite horizon `half_notch_n`.
+fn cull_valleys_windowed(
+    raw_run: &[(usize, f32)],
+    half_notch_n: usize,
+    left_max: &mut Vec<f32>,
+    right_max: &mut Vec<f32>,
+    deque: &mut std::collections::VecDeque<usize>,
+    kept: &mut Vec<(usize, f32)>,
+) {
+    kept.clear();
+    let k_len = raw_run.len();
+    if k_len <= 2 {
+        kept.extend_from_slice(raw_run);
+        return;
+    }
+
+    left_max.clear();
+    left_max.resize(k_len, 0.0);
+    deque.clear();
+    for i in 0..k_len {
+        let (ti, yi) = raw_run[i];
+        while deque
+            .front()
+            .is_some_and(|&j| ti.saturating_sub(raw_run[j].0) > half_notch_n)
+        {
+            deque.pop_front();
+        }
+        if let Some(&j) = deque.front() {
+            left_max[i] = raw_run[j].1;
+        }
+        while deque.back().is_some_and(|&j| raw_run[j].1 <= yi) {
+            deque.pop_back();
+        }
+        deque.push_back(i);
+    }
+
+    right_max.clear();
+    right_max.resize(k_len, 0.0);
+    deque.clear();
+    for i in (0..k_len).rev() {
+        let (ti, yi) = raw_run[i];
+        while deque
+            .front()
+            .is_some_and(|&j| raw_run[j].0.saturating_sub(ti) > half_notch_n)
+        {
+            deque.pop_front();
+        }
+        if let Some(&j) = deque.front() {
+            right_max[i] = raw_run[j].1;
+        }
+        while deque.back().is_some_and(|&j| raw_run[j].1 <= yi) {
+            deque.pop_back();
+        }
+        deque.push_back(i);
+    }
+
+    for i in 0..k_len {
+        let lm = left_max[i];
+        let rm = right_max[i];
+        if lm > 0.0 && rm > 0.0 {
+            let lo_f = lm.min(rm);
+            let hi_f = lm.max(rm);
+            if raw_run[i].1 < 0.6 * lo_f && hi_f <= 4.0 * lo_f {
+                continue;
+            }
+        }
+        kept.push(raw_run[i]);
+    }
+}
+
+/// Computes Fritsch-Carlson monotone cubic Hermite (PCHIP) slopes in-place on `knots`.
+/// Guarantees `C^1` smoothness, zero overshoot above true peaks, and zero negative undershoot.
+fn compute_pchip_slopes(knots: &mut [PchipKnot]) {
+    let m = knots.len();
+    if m == 0 {
+        return;
+    }
+    if m == 1 {
+        knots[0].slope = 0.0;
+        return;
+    }
+    let secant = |a: PchipKnot, b: PchipKnot| -> f64 {
+        let h = b.t - a.t;
+        if h > 0.0 {
+            (f64::from(b.y) - f64::from(a.y)) / h
+        } else {
+            0.0
+        }
+    };
+    if m == 2 {
+        let d = secant(knots[0], knots[1]);
+        knots[0].slope = d;
+        knots[1].slope = d;
+        return;
+    }
+
+    for j in 1..m - 1 {
+        let h_prev = knots[j].t - knots[j - 1].t;
+        let h_next = knots[j + 1].t - knots[j].t;
+        let d_prev = secant(knots[j - 1], knots[j]);
+        let d_next = secant(knots[j], knots[j + 1]);
+        if d_prev * d_next > 0.0 {
+            let w1 = 2.0 * h_next + h_prev;
+            let w2 = h_next + 2.0 * h_prev;
+            knots[j].slope = (w1 + w2) / (w1 / d_prev + w2 / d_next);
+        } else {
+            knots[j].slope = 0.0;
+        }
+    }
+
+    let end_slope = |h0: f64, h1: f64, d0: f64, d1: f64| -> f64 {
+        let denom = h0 + h1;
+        if denom <= 0.0 {
+            return 0.0;
+        }
+        let s = ((2.0 * h0 + h1) * d0 - h0 * d1) / denom;
+        if s * d0 <= 0.0 {
+            0.0
+        } else if d0 * d1 <= 0.0 && s.abs() > 3.0 * d0.abs() {
+            3.0 * d0
+        } else {
+            s
+        }
+    };
+    knots[0].slope = end_slope(
+        knots[1].t - knots[0].t,
+        knots[2].t - knots[1].t,
+        secant(knots[0], knots[1]),
+        secant(knots[1], knots[2]),
+    );
+    knots[m - 1].slope = end_slope(
+        knots[m - 1].t - knots[m - 2].t,
+        knots[m - 2].t - knots[m - 3].t,
+        secant(knots[m - 2], knots[m - 1]),
+        secant(knots[m - 3], knots[m - 2]),
+    );
+}
+
+/// Builds piecewise PCHIP spline runs for one polarity into `scratch.knots` and `scratch.runs`.
 #[allow(
     clippy::too_many_arguments,
     reason = "reuses preallocated scratch buffers"
 )]
-fn attack_gate_envelope(
-    peak: &[f32],
-    gate_left: usize,
-    a: usize,
-    dilated: &mut Vec<f32>,
-    tmp: &mut Vec<f32>,
-    out: &mut Vec<f32>,
-    prefix: &mut Vec<f64>,
-    deque: &mut std::collections::VecDeque<usize>,
+fn build_polarity_pchip(
+    vals: &[f32],
+    sil_epoch: &[u32],
+    rate: f64,
+    is_bins: bool,
+    left_active: bool,
+    right_active: bool,
+    s: &mut EnvelopeScratch,
 ) {
-    sliding_max_asym(peak, gate_left.max(a), a, dilated, deque);
-    if a == 0 {
-        out.resize(dilated.len(), 0.0);
-        out.copy_from_slice(dilated);
+    s.knots.clear();
+    s.runs.clear();
+    let n = vals.len();
+    if n == 0 {
         return;
     }
-    smooth3_int(dilated, a, tmp, out, prefix);
-}
 
-/// Exact `O(N)` asymmetric sliding maximum over `[i - left, i + right]` via monotonic deque.
-fn sliding_max_asym(
-    src: &[f32],
-    left: usize,
-    right: usize,
-    dst: &mut Vec<f32>,
-    deque: &mut std::collections::VecDeque<usize>,
-) {
-    let n = src.len();
-    dst.resize(n, 0.0);
-    if n == 0 || (left == 0 && right == 0) {
-        dst.copy_from_slice(src);
+    let max_lobe_n = (BRIDGE_S * rate).round().max(1.0) as usize;
+    let half_notch_n = (HALF_NOTCH_S * rate).round().max(1.0) as usize;
+    let max_cycle_n = (MAX_CYCLE_S * rate).round().max(1.0) as usize;
+
+    extract_polarity_crests(vals, max_lobe_n, is_bins, &mut s.crests);
+    if s.crests.is_empty() {
         return;
     }
-    deque.clear();
-    let mut next = 0;
-    for (i, slot) in dst.iter_mut().enumerate() {
-        let hi = (i + right).min(n - 1);
-        while next <= hi {
-            let v = src[next];
-            while deque.back().is_some_and(|&j| src[j] <= v) {
-                deque.pop_back();
+
+    let has_silence = |a: usize, b: usize| -> bool {
+        b.saturating_sub(a) > max_cycle_n || sil_epoch[b] != sil_epoch[a]
+    };
+
+    // Walk contiguous non-silent runs of crests, culling valleys and emitting strictly sorted,
+    // non-overlapping PCHIP runs.
+    let mut run_start = 0usize;
+    let total_crests = s.crests.len();
+    let mut prev_run_end: Option<usize> = None;
+    while run_start < total_crests {
+        let mut run_end = run_start + 1;
+        while run_end < total_crests && !has_silence(s.crests[run_end - 1].0, s.crests[run_end].0) {
+            run_end += 1;
+        }
+        let is_first_run = run_start == 0;
+        let is_last_run = run_end == total_crests;
+        let next_run_first = (!is_last_run).then(|| s.crests[run_end].0);
+
+        cull_valleys_windowed(
+            &s.crests[run_start..run_end],
+            half_notch_n,
+            &mut s.left_max,
+            &mut s.right_max,
+            &mut s.deque,
+            &mut s.kept,
+        );
+
+        if let (Some(&(first_i, first_v)), Some(&(last_i, last_v))) =
+            (s.kept.first(), s.kept.last())
+        {
+            let k_start = s.knots.len();
+
+            if is_first_run && left_active && !has_silence(0, first_i) {
+                // Active wave cut off at the left buffer boundary: hold flat to avoid oldest-edge droop.
+                if first_i > 0 {
+                    s.knots.push(PchipKnot {
+                        t: 0.0,
+                        y: first_v,
+                        slope: 0.0,
+                    });
+                }
+            } else {
+                // Bounded onset anchor: walk left until below SILENCE_FLOOR, epoch change,
+                // local trough, max_lobe_n, or strictly past the previous run's end.
+                let min_s = prev_run_end
+                    .map_or(0, |p| p.saturating_add(1))
+                    .max(first_i.saturating_sub(max_lobe_n));
+                let mut s_idx = first_i;
+                while s_idx > min_s
+                    && vals[s_idx] >= SILENCE_FLOOR
+                    && sil_epoch[s_idx - 1] == sil_epoch[first_i]
+                    && vals[s_idx - 1] <= vals[s_idx]
+                {
+                    s_idx -= 1;
+                }
+                if s_idx < first_i {
+                    s.knots.push(PchipKnot {
+                        t: s_idx as f64,
+                        y: vals[s_idx],
+                        slope: 0.0,
+                    });
+                }
             }
-            deque.push_back(next);
-            next += 1;
+
+            for &(idx, val) in &s.kept {
+                s.knots.push(PchipKnot {
+                    t: idx as f64,
+                    y: val,
+                    slope: 0.0,
+                });
+            }
+
+            let mut run_end_idx = last_i;
+            if is_last_run && right_active && !has_silence(last_i, n - 1) {
+                // Active wave cut off at the live right edge: hold flat to avoid playhead pinch.
+                if last_i < n - 1 {
+                    s.knots.push(PchipKnot {
+                        t: (n - 1) as f64,
+                        y: last_v,
+                        slope: 0.0,
+                    });
+                    run_end_idx = n - 1;
+                }
+            } else {
+                // Bounded release anchor: walk right until below SILENCE_FLOOR, epoch change,
+                // local trough, max_lobe_n, or strictly before the next run's first crest.
+                let max_e = next_run_first
+                    .map_or(n - 1, |nx| nx.saturating_sub(1))
+                    .min(last_i.saturating_add(max_lobe_n))
+                    .min(n - 1);
+                let mut e_idx = last_i;
+                while e_idx < max_e
+                    && vals[e_idx] >= SILENCE_FLOOR
+                    && sil_epoch[e_idx + 1] == sil_epoch[last_i]
+                    && vals[e_idx + 1] <= vals[e_idx]
+                {
+                    e_idx += 1;
+                }
+                if e_idx > last_i {
+                    s.knots.push(PchipKnot {
+                        t: e_idx as f64,
+                        y: vals[e_idx],
+                        slope: 0.0,
+                    });
+                    run_end_idx = e_idx;
+                }
+            }
+
+            let k_end = s.knots.len();
+            debug_assert!(s.knots[k_start..k_end].windows(2).all(|w| w[0].t < w[1].t));
+            debug_assert!(
+                s.runs
+                    .last()
+                    .is_none_or(|prev| s.knots[prev.end - 1].t < s.knots[k_start].t)
+            );
+            compute_pchip_slopes(&mut s.knots[k_start..k_end]);
+            s.runs.push(k_start..k_end);
+            prev_run_end = Some(run_end_idx);
         }
-        let lo = i.saturating_sub(left);
-        while deque.front().is_some_and(|&j| j < lo) {
-            deque.pop_front();
-        }
-        *slot = deque.front().map_or(0.0, |&j| src[j]);
+
+        run_start = run_end;
     }
 }
 
-/// Three cascaded centered integer boxcar passes whose radii sum to exactly `m` (`r1 + r2 + r3 == m`).
-fn smooth3_int(
-    src: &[f32],
-    m: usize,
-    tmp: &mut Vec<f32>,
-    out: &mut Vec<f32>,
-    prefix: &mut Vec<f64>,
+/// Evaluates the continuous PCHIP spline runs directly into output columns in `O(columns + knots)`
+/// via two monotonic sweeps, merging via `max` into `col_env`.
+fn eval_pchip_into_columns(
+    knots: &[PchipKnot],
+    runs: &[std::ops::Range<usize>],
+    view_first: i64,
+    per_column: f64,
+    sub_start: u64,
+    col_env: &mut [f32],
 ) {
-    let r1 = m / 3;
-    let r2 = (m + 1) / 3;
-    let r3 = m.div_ceil(3);
-    boxcar_int(src, r1, out, prefix);
-    boxcar_int(out, r2, tmp, prefix);
-    boxcar_int(tmp, r3, out, prefix);
-}
-
-/// Exact `O(N)` centered moving average over `[i - r, i + r]` via `f64` prefix sums.
-fn boxcar_int(src: &[f32], r: usize, dst: &mut Vec<f32>, prefix: &mut Vec<f64>) {
-    let n = src.len();
-    dst.resize(n, 0.0);
-    if n == 0 || r == 0 {
-        dst.copy_from_slice(src);
+    if runs.is_empty() || knots.is_empty() {
         return;
     }
-    prefix.clear();
-    prefix.reserve(n + 1);
-    let mut sum = 0.0_f64;
-    prefix.push(sum);
-    for &x in src {
-        sum += f64::from(x);
-        prefix.push(sum);
-    }
-    for (i, slot) in dst.iter_mut().enumerate() {
-        let a = i.saturating_sub(r);
-        let b = (i + r + 1).min(n);
-        *slot = ((prefix[b] - prefix[a]) / (b - a) as f64) as f32;
+    let mut r_idx = 0usize;
+    let mut seg_idx = runs[0].start;
+    let mut knot_ptr = 0usize;
+
+    for (col, slot) in col_env.iter_mut().enumerate() {
+        let from = (view_first + col as i64) as f64 * per_column - sub_start as f64;
+        let to = (view_first + col as i64 + 1) as f64 * per_column - sub_start as f64;
+        let centre = 0.5 * (from + to);
+
+        // 1. Evaluate exact continuous cubic at column centre.
+        while r_idx < runs.len() && knots[runs[r_idx].end - 1].t < centre {
+            r_idx += 1;
+            if r_idx < runs.len() {
+                seg_idx = runs[r_idx].start;
+            }
+        }
+        if r_idx < runs.len() {
+            let run = &runs[r_idx];
+            if centre >= knots[run.start].t {
+                if run.len() == 1 {
+                    if (centre - knots[run.start].t).abs() <= 0.5 {
+                        *slot = slot.max(knots[run.start].y);
+                    }
+                } else {
+                    while seg_idx + 1 < run.end && knots[seg_idx + 1].t < centre {
+                        seg_idx += 1;
+                    }
+                    let a = knots[seg_idx];
+                    let b = knots[(seg_idx + 1).min(run.end - 1)];
+                    let dx = b.t - a.t;
+                    let val = if dx > 0.0 {
+                        let u = ((centre - a.t) / dx).clamp(0.0, 1.0);
+                        let u2 = u * u;
+                        let u3 = u2 * u;
+                        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+                        let h10 = u3 - 2.0 * u2 + u;
+                        let h01 = -2.0 * u3 + 3.0 * u2;
+                        let h11 = u3 - u2;
+                        let v = h00 * f64::from(a.y)
+                            + h10 * a.slope * dx
+                            + h01 * f64::from(b.y)
+                            + h11 * b.slope * dx;
+                        finite(v as f32).max(0.0)
+                    } else {
+                        a.y.max(b.y)
+                    };
+                    *slot = slot.max(val);
+                }
+            }
+        }
+
+        // 2. Include every knot crest falling inside `[from, to)` so no peak is ever skipped.
+        while knot_ptr < knots.len() && knots[knot_ptr].t < from {
+            knot_ptr += 1;
+        }
+        let mut k = knot_ptr;
+        while k < knots.len() && knots[k].t < to {
+            *slot = slot.max(knots[k].y);
+            k += 1;
+        }
     }
 }
 
@@ -1282,12 +1503,13 @@ mod tests {
             );
         }
 
-        // Single-sample impulse peak must never be lost at sub-sample zoom (`per < 1.0`).
+        // Single-sample impulse peak must never be lost at sub-sample zoom (`per < 1.0`) when
+        // inside the view, and must never be smeared into a multi-millisecond flat block.
         let mut spike = vec![0.0_f32; 4_096];
         spike[2_000] = 1.0;
         for per in [0.48, 0.74, 0.912, 0.99] {
             let v = View {
-                end: 2_200.0,
+                end: 2_000.0 + 200.0 * per,
                 per_column: per,
                 columns: 400,
             };
@@ -1299,6 +1521,11 @@ mod tests {
                 (t.peak() - 1.0).abs() < 1e-4,
                 "impulse peak lost at per={per}: got {}",
                 t.peak()
+            );
+            let wide = t.hi.iter().copied().filter(|&x| x > 0.5).count();
+            assert!(
+                wide <= 4,
+                "impulse at per={per} bloated into {wide} wide columns"
             );
         }
 
@@ -1385,5 +1612,205 @@ mod tests {
         assert_eq!(deg.peak(), 0.0);
         deg.shape(Sound::samples(&[f32::NAN; 64], 0), &v, Shape::Level, 0.0);
         assert!(deg.hi.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn two_pseudo_waveform_handles_asymmetry_clipping_dc_and_hard_edges() {
+        let rate = 48_000.0;
+
+        // 1. Harmonic phase asymmetry (zero DC, positive peak +0.75, negative peak -0.375):
+        // must hold smooth 0.75 without 3:1 carrier ripple.
+        let asym: Vec<f32> = (0..24_000)
+            .map(|i| {
+                let turn = std::f64::consts::TAU * i as f64 / rate;
+                (0.5 * (turn * 80.0).sin() - 0.25 * (turn * 160.0).cos()) as f32
+            })
+            .collect();
+        let v_asym = View::new(18_000.0, 8_000.0, 600);
+        let (from, to) = v_asym.reads(Shape::Body, rate);
+        let mut t_asym = Trace::default();
+        t_asym.shape(
+            Sound::samples(&asym[from as usize..(to as usize).min(asym.len())], from),
+            &v_asym,
+            Shape::Body,
+            rate,
+        );
+        let asym_min = t_asym.hi.iter().copied().fold(f32::INFINITY, f32::min);
+        let asym_max = t_asym.hi.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            asym_min > 0.74 && asym_max <= 0.751,
+            "asymmetric wave rippled: {asym_min}..{asym_max}"
+        );
+
+        // 2. Hard-clipped 100 Hz square wave (+/-1.0): exact 1.0 with zero overshoot.
+        let sq: Vec<f32> = (0..16_000)
+            .map(|i| if (i % 480) < 240 { 1.0 } else { -1.0 })
+            .collect();
+        let v_sq = View::new(12_000.0, 6_000.0, 400);
+        let mut t_sq = Trace::default();
+        t_sq.shape(Sound::samples(&sq, 0), &v_sq, Shape::Level, rate);
+        assert!(
+            t_sq.hi.iter().all(|&x| (x - 1.0).abs() < 1e-4),
+            "square wave must stay exact 1.0"
+        );
+
+        // 3. Pure-positive DC-biased signal that never crosses zero (0.2..0.8): smooth 0.80.
+        let dc_only: Vec<f32> = (0..16_000)
+            .map(|i| (0.5 + 0.3 * (std::f64::consts::TAU * 200.0 * i as f64 / rate).sin()) as f32)
+            .collect();
+        let mut t_dc = Trace::default();
+        t_dc.shape(Sound::samples(&dc_only, 0), &v_sq, Shape::Level, rate);
+        let dc_min = t_dc.hi.iter().copied().fold(f32::INFINITY, f32::min);
+        let dc_max = t_dc.hi.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            dc_min > 0.795 && dc_max <= 0.801,
+            "unipolar DC-biased wave rippled: {dc_min}..{dc_max}"
+        );
+
+        // 4. Hard left (`oldest`) and live right (`newest`) buffer boundaries at 31 Hz & 120 Hz:
+        // zero edge droop across phases even when no extra margin exists outside `0..len`.
+        for freq in [31.0, 120.0] {
+            for ph_i in 0..8 {
+                let phase = std::f64::consts::TAU * f64::from(ph_i) / 8.0;
+                let buf: Vec<f32> = (0..12_000)
+                    .map(|i| {
+                        (0.7 * (std::f64::consts::TAU * freq * i as f64 / rate + phase).sin())
+                            as f32
+                    })
+                    .collect();
+                let v_full = View::new(12_000.0, 12_000.0, 400);
+                let mut t = Trace::default();
+                t.shape(Sound::samples(&buf, 0), &v_full, Shape::Body, rate);
+                let valid_min =
+                    t.lo.iter()
+                        .zip(&t.hi)
+                        .filter(|(lo, hi)| lo <= hi)
+                        .map(|(_, hi)| *hi)
+                        .fold(f32::INFINITY, f32::min);
+                assert!(
+                    valid_min > 0.69,
+                    "{freq} Hz phase {ph_i} drooped at hard buffer edge to {valid_min}"
+                );
+            }
+        }
+
+        // 5. Sub-floor DC offset (+1e-6) and -120 dBFS dither between bursts must NOT smear
+        // phantom ramps across silence or cause runs to overlap.
+        let mut dither_bursts = vec![1e-6_f32; 48_000];
+        for (k, slot) in dither_bursts[4_000..8_000].iter_mut().enumerate() {
+            let t = k as f64 / rate;
+            *slot = (0.8 * (std::f64::consts::TAU * 120.0 * t).sin()) as f32;
+        }
+        for (k, slot) in dither_bursts[32_000..36_000].iter_mut().enumerate() {
+            let t = k as f64 / rate;
+            *slot = (0.8 * (std::f64::consts::TAU * 120.0 * t).sin()) as f32;
+        }
+        let v_gap = View::new(40_000.0, 40_000.0, 800);
+        let mut t_gap = Trace::default();
+        t_gap.shape(Sound::samples(&dither_bursts, 0), &v_gap, Shape::Body, rate);
+        // Mid-gap at sample 20_000 (col ~400) must stay at noise floor, never smeared to 0.8!
+        let mid_col = (20_000.0 / v_gap.per_column) as usize + PAD;
+        assert!(
+            t_gap.hi[mid_col] < 1e-4,
+            "sub-floor DC smeared across silence: {}",
+            t_gap.hi[mid_col]
+        );
+        // Second burst at sample 34_000 must still be rendered at full 0.8 amplitude!
+        let second_col = (34_000.0 / v_gap.per_column) as usize + PAD;
+        assert!(
+            t_gap.hi[second_col] > 0.75,
+            "second burst dropped after dither gap: {}",
+            t_gap.hi[second_col]
+        );
+
+        // 6. Unipolar slow 12 Hz modulation (0.5 + 0.4 * sin(12 Hz)): runs stay non-overlapping
+        // and troughs stay near 0.10 rather than being bridged across the entire buffer.
+        let slow12: Vec<f32> = (0..48_000)
+            .map(|i| (0.5 + 0.4 * (std::f64::consts::TAU * 12.0 * i as f64 / rate).sin()) as f32)
+            .collect();
+        let v_slow = View::new(44_000.0, 40_000.0, 800);
+        let mut t_slow = Trace::default();
+        t_slow.shape(Sound::samples(&slow12, 0), &v_slow, Shape::Level, rate);
+        let slow_min = t_slow.hi[50..750]
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let slow_max = t_slow.hi[50..750].iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            slow_min < 0.25 && slow_max > 0.88,
+            "unipolar 12 Hz troughs lost: {slow_min}..{slow_max}"
+        );
+
+        // 7. Extreme finite amplitude & non-finite view edges never overflow slope to Inf or panic.
+        let extreme = [0.0_f32, 2e38, 0.0, 0.0];
+        let mut t_ext = Trace::default();
+        t_ext.shape(
+            Sound::samples(&extreme, 0),
+            &View::new(3.0, 3.0, 32),
+            Shape::Level,
+            rate,
+        );
+        assert!(t_ext.hi.iter().all(|x| x.is_finite()));
+        t_ext.shape(
+            Sound::samples(&extreme, 10_000),
+            &View {
+                end: f64::NEG_INFINITY,
+                per_column: 1.0,
+                columns: 16,
+            },
+            Shape::Body,
+            rate,
+        );
+        assert!(t_ext.hi.iter().all(|x| x.is_finite()));
+
+        // 8. Culled-valley worst-case shift invariance: verify 9.5 * BRIDGE_S margin holds bit-exact
+        // across scrolled windows even when valleys span ~2 * HALF_NOTCH_S.
+        let mut valley_sig = vec![0.0_f32; 30_000];
+        for (k, &amp) in [0.9_f32, 0.2, 0.85, 0.15, 0.92, 0.18, 0.88, 0.22, 0.95]
+            .iter()
+            .enumerate()
+        {
+            let center = 4_000 + k * 1_100; // ~22.9 ms apart
+            if center + 40 < valley_sig.len() {
+                for d in 0..40 {
+                    valley_sig[center + d] =
+                        amp * (std::f64::consts::PI * d as f64 / 40.0).sin() as f32;
+                }
+            }
+        }
+        let v_a = View {
+            end: 14_000.0,
+            per_column: 1.0,
+            columns: 400,
+        };
+        let v_b = View {
+            end: 14_037.0,
+            per_column: 1.0,
+            columns: 400,
+        };
+        let eval_slice = |v: &View| {
+            let (from, to) = v.reads(Shape::Body, rate);
+            let mut tr = Trace::default();
+            tr.shape(
+                Sound::samples(
+                    &valley_sig[from as usize..(to as usize).min(valley_sig.len())],
+                    from,
+                ),
+                v,
+                Shape::Body,
+                rate,
+            );
+            tr
+        };
+        let (tr_a, tr_b) = (eval_slice(&v_a), eval_slice(&v_b));
+        let shift = (v_b.first() - v_a.first()) as usize;
+        for i in shift..v_a.len() {
+            assert!(
+                (tr_a.hi[i] - tr_b.hi[i - shift]).abs() < 1e-6,
+                "culled-valley scroll drift at col {i}: {} vs {}",
+                tr_a.hi[i],
+                tr_b.hi[i - shift]
+            );
+        }
     }
 }
