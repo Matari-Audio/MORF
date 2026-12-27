@@ -565,7 +565,7 @@ mod tests {
         );
         assert_eq!(
             got, expected_cog,
-            "shell_bar().settings() must render S2Icon::Settings cog (U+E042)"
+            "shell_bar().settings() must render S2Icon::Settings plain cog (U+E000)"
         );
         assert_ne!(
             got, sliders,

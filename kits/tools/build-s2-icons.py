@@ -40,7 +40,7 @@ KAPPA = 4.0 * (math.sqrt(2.0) - 1.0) / 3.0
 # matches the 20x20 workflow icon family optically.
 ICONS: list[tuple[str, str, float]] = [
     # Navigation & chrome
-    ("Sliders", "s2wf-icons/S2_Icon_Settings_20_N.svg", 1.0),
+    ("Settings", "s2wf-icons/S2_Icon_Settings_20_N.svg", 1.0),
     ("Close", "s2wf-icons/S2_Icon_Close_20_N.svg", 1.0),
     ("CloseCircle", "s2wf-icons/S2_Icon_CloseCircle_20_N.svg", 1.0),
     ("Add", "s2wf-icons/S2_Icon_Add_20_N.svg", 1.0),
@@ -109,7 +109,7 @@ ICONS: list[tuple[str, str, float]] = [
     ("PinOff", "s2wf-icons/S2_Icon_PinOff_20_N.svg", 1.0),
     ("Grid", "s2wf-icons/S2_Icon_ViewGrid_20_N.svg", 1.0),
     ("GridsAndRulers", "s2wf-icons/S2_Icon_GridsAndRulers_20_N.svg", 1.0),
-    ("Settings", "s2wf-icons/S2_Icon_PluginGear_20_N.svg", 1.0),
+    ("PluginGear", "s2wf-icons/S2_Icon_PluginGear_20_N.svg", 1.0),
     ("SpeedFast", "s2wf-icons/S2_Icon_SpeedFast_20_N.svg", 1.0),
     ("Clock", "s2wf-icons/S2_Icon_Clock_20_N.svg", 1.0),
     ("Contrast", "s2wf-icons/S2_Icon_Contrast_20_N.svg", 1.0),
