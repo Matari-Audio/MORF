@@ -3,7 +3,8 @@
 use super::macos_logic::{
     KeyEquivDedup, MacImeShadowBuffer, OcclusionState, OcclusionTransition, PerformKeyEquivPlan,
     ime_consumed_keydown_after_handle_event, macos_scroll_event, plan_insert_text,
-    plan_perform_key_equivalent, should_pause_pump_for_occlusion, should_sync_drawable_size,
+    plan_perform_key_equivalent, plan_view_did_move_to_window,
+    should_pause_pump_for_occlusion_gated, should_sync_drawable_size,
 };
 use super::{
     NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue,
@@ -29,7 +30,7 @@ use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDate, NSDefaultRunLoopMode, NSNotFound,
     NSNumber, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSURL,
 };
-use objc2_quartz_core::CATransaction;
+use objc2_quartz_core::{CALayer, CATransaction};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
@@ -39,6 +40,44 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 type Ptr = *mut c_void;
+
+/// Opaque CoreGraphics color tag matching Apple's `typedef struct CGColor *CGColorRef;`
+/// so Objective-C message sends to `-[NSColor CGColor]` and `-[CALayer setBackgroundColor:]`
+/// carry the exact `^{CGColor=}` type encoding.
+#[repr(C)]
+struct CGColor {
+    _private: [u8; 0],
+}
+
+// SAFETY: CoreGraphics defines `typedef struct CGColor *CGColorRef;`, whose Objective-C
+// runtime type encoding is `^{CGColor=}`.
+unsafe impl objc2::encode::RefEncode for CGColor {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColor", &[]));
+}
+
+const _: () = {
+    const fn str_eq(a: &str, b: &str) -> bool {
+        let (ab, bb) = (a.as_bytes(), b.as_bytes());
+        if ab.len() != bb.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < ab.len() {
+            if ab[i] != bb[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    let enc = <*const CGColor as objc2::encode::Encode>::ENCODING;
+    assert!(matches!(
+        enc,
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct(name, &[]))
+            if str_eq(name, "CGColor")
+    ));
+};
 
 #[repr(C)]
 struct DlInfo {
@@ -970,6 +1009,7 @@ pub(super) struct AppKitEventQueue {
     ime_deferred_to_keydown: bool,
     ime_did_command: bool,
     occlusion: OcclusionState,
+    has_presented_once: bool,
     dock: Option<crate::shell::DockOptions>,
     owned_panel: Option<*mut NSWindow>,
     observing_screen_params: bool,
@@ -1438,7 +1478,7 @@ fn sync_pump_occlusion_for_waker(waker: &super::MainThreadWaker) {
         return;
     };
     let pump_id = pump.id();
-    let states: Vec<bool> = VIEWS
+    let states: Vec<(bool, bool)> = VIEWS
         .try_with(|views| {
             views
                 .borrow()
@@ -1449,11 +1489,11 @@ fn sync_pump_occlusion_for_waker(waker: &super::MainThreadWaker) {
                         .and_then(|w| w.mac_pump_shared())
                         .is_some_and(|p| p.id() == pump_id)
                 })
-                .map(|q| q.occlusion.is_occluded())
+                .map(|q| (q.occlusion.is_occluded(), q.has_presented_once))
                 .collect()
         })
         .unwrap_or_default();
-    pump.set_occluded(should_pause_pump_for_occlusion(&states));
+    pump.set_occluded(should_pause_pump_for_occlusion_gated(&states));
 }
 
 /// Updates occlusion state for `view`, pauses/resumes any attached `MainThreadPump`, and emits
@@ -1538,7 +1578,7 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
         (r.size.width * scale).round().max(1.0) as u32,
         (r.size.height * scale).round().max(1.0) as u32,
     );
-    let _ = with_view(view, |q| {
+    let move_outcome = with_view(view, |q| {
         q.observing_window_resign_key = observing_resign;
         q.observing_window_occlusion = observing_occlusion;
         let sc = (q.scale - scale).abs() > 1e-4;
@@ -1550,8 +1590,20 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
             q.last_phys_size = (pw, ph);
             q.events.push(NativeEvent::Resize(pw, ph));
         }
+        let plan = plan_view_did_move_to_window(&mut q.occlusion, is_occluded);
+        if plan.emit_expose {
+            q.events.push(NativeEvent::Expose);
+        }
+        (plan, q.event_waker.clone())
     });
-    apply_window_occlusion(view, is_occluded);
+    if let Some((plan, Some(waker))) = move_outcome {
+        if plan.sync_pump_occlusion {
+            sync_pump_occlusion_for_waker(&waker);
+        }
+        if plan.wake_event_loop {
+            waker.wake();
+        }
+    }
     sync_view_layer_geometry(view, scale, None);
     win.invalidateCursorRectsForView(view);
 }
@@ -3015,6 +3067,7 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
                 ime_deferred_to_keydown: false,
                 ime_did_command: false,
                 occlusion: OcclusionState::default(),
+                has_presented_once: false,
                 dock: None,
                 owned_panel: None,
                 observing_screen_params: false,
@@ -3023,13 +3076,25 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
             },
         );
     });
+    // macOS 14+ flipped `NSView.clipsToBounds` default from YES to NO; restore explicit clipping
+    // so plugin subviews never draw outside host container bounds.
+    if view.respondsToSelector(sel!(setClipsToBounds:)) {
+        // SAFETY: `view` confirmed it responds to `setClipsToBounds:`.
+        unsafe {
+            let _: () = msg_send![view, setClipsToBounds: true];
+        }
+    }
     view.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
+    // Apple AppKit layer-hosting contract: assign a hosted `CALayer` via `setLayer:` BEFORE
+    // `setWantsLayer:YES` so AppKit never initializes `MorfNSView` as a layer-backed view.
+    let layer = CALayer::layer();
+    layer.setFrame(r);
+    layer.setMasksToBounds(true);
+    layer.setContentsScale(scale);
+    view.setLayer(Some(&layer));
     view.setWantsLayer(true);
-    if let Some(layer) = view.layer() {
-        layer.setContentsScale(scale);
-    }
     let file_url_type = NSString::from_str("public.file-url");
     let types = NSArray::from_slice(&[&*file_url_type]);
     view.registerForDraggedTypes(&types);
@@ -3423,6 +3488,28 @@ impl AppKitWindow {
         }
     }
 
+    fn apply_layer_background_color(view: &NSView, bg_color: Option<[u8; 4]>) {
+        let Some(layer) = view.layer() else {
+            return;
+        };
+        let color = if let Some([r, g, b, _]) = bg_color {
+            NSColor::colorWithSRGBRed_green_blue_alpha(
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(b) / 255.0,
+                1.0,
+            )
+        } else {
+            NSColor::windowBackgroundColor()
+        };
+        // SAFETY: `NSColor::CGColor` returns a `CGColorRef` (`^{CGColor=}`) valid for the enclosing
+        // autoreleasepool and `CALayer.setBackgroundColor:` retains it (zero leaks).
+        unsafe {
+            let cg_color: *const CGColor = msg_send![&*color, CGColor];
+            let _: () = msg_send![&*layer, setBackgroundColor: cg_color];
+        }
+    }
+
     pub(super) fn set_background_color(&mut self, rgba: [u8; 4]) {
         if self.bg_color == Some(rgba) {
             return;
@@ -3435,11 +3522,81 @@ impl AppKitWindow {
             return;
         }
         let bg_color = self.bg_color;
-        if let Some(panel) = self.panel.as_deref() {
-            autoreleasepool(|_| {
+        let panel = self.panel.as_deref();
+        let view = self.view.as_deref();
+        autoreleasepool(|_| {
+            if let Some(panel) = panel {
                 Self::apply_opaque_background_color(panel, bg_color);
-            });
+            }
+            if let Some(view) = view {
+                Self::apply_layer_background_color(view, bg_color);
+            }
+        });
+    }
+
+    pub(super) fn mark_first_frame_shown(&mut self) {
+        if require_main_thread("mark_first_frame_shown").is_none() {
+            return;
         }
+        let Some(view) = self.view.as_deref() else {
+            return;
+        };
+        let waker = with_view(view, |q| {
+            q.has_presented_once = true;
+            q.event_waker.clone()
+        })
+        .flatten();
+        if let Some(waker) = waker {
+            sync_pump_occlusion_for_waker(&waker);
+        }
+    }
+
+    pub(super) fn surface_visibility_snapshot(&self) -> Option<super::WindowVisibilitySnapshot> {
+        require_main_thread("surface_visibility_snapshot")?;
+        let view = self.view.as_deref()?;
+        autoreleasepool(|_| {
+            // SAFETY: `isHiddenOrHasHiddenAncestor` is a standard `NSView` method.
+            let view_hidden: bool = unsafe {
+                let responds: bool =
+                    msg_send![view, respondsToSelector: sel!(isHiddenOrHasHiddenAncestor)];
+                responds && msg_send![view, isHiddenOrHasHiddenAncestor]
+            };
+            let win = view.window();
+            let has_window = win.is_some();
+            let occlusion_bits = win.as_deref().map_or(0, |w| w.occlusionState().0 as u64);
+            let bounds = view.bounds();
+            let dim = |v: f64| -> u32 {
+                if v.is_finite() && v > 0.0 {
+                    v.round().min(f64::from(u32::MAX)) as u32
+                } else {
+                    0
+                }
+            };
+            let (layer_w, layer_h, drawable_w, drawable_h) = if let Some(layer) = view.layer() {
+                let lb = layer.bounds();
+                let (dw, dh) = if layer.respondsToSelector(sel!(drawableSize)) {
+                    // SAFETY: `layer` confirmed it responds to `drawableSize` (`CAMetalLayer`).
+                    let ds: NSSize = unsafe { msg_send![&*layer, drawableSize] };
+                    (dim(ds.width), dim(ds.height))
+                } else {
+                    (0, 0)
+                };
+                (dim(lb.size.width), dim(lb.size.height), dw, dh)
+            } else {
+                (0, 0, 0, 0)
+            };
+            Some(super::WindowVisibilitySnapshot {
+                view_hidden,
+                has_window,
+                occlusion_bits,
+                view_w: dim(bounds.size.width),
+                view_h: dim(bounds.size.height),
+                layer_w,
+                layer_h,
+                drawable_w,
+                drawable_h,
+            })
+        })
     }
 
     pub(super) fn set_backdrop(&mut self, requested: crate::Backdrop) -> crate::Backdrop {
@@ -4105,7 +4262,17 @@ impl AppKitWindow {
                 }
                 return Err(WindowError::PresentFailed);
             }
-            let res = if let Some(layer) = self.view.as_deref().and_then(|v| v.layer()) {
+            let res = if let Some(view) = self.view.as_deref() {
+                let layer = view.layer().unwrap_or_else(|| {
+                    let backing = CALayer::layer();
+                    backing.setFrame(view.bounds());
+                    backing.setMasksToBounds(true);
+                    backing.setContentsScale(query_scale(view));
+                    view.setWantsLayer(false);
+                    view.setLayer(Some(&backing));
+                    view.setWantsLayer(true);
+                    backing
+                });
                 // SAFETY: `CGImageRef` is toll-free bridged to `id` (`AnyObject`) for `CALayer.contents`;
                 // `CALayer` retains the image on assignment. Do NOT call `setNeedsDisplay` afterward,
                 // which tells Core Animation to discard directly assigned `.contents`.

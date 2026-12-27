@@ -10,7 +10,57 @@ use crate::compute::{
     ComputePipelineId,
 };
 use crate::effects::GpuFrameEffects;
-use crate::ffi::{DispatchStats, FfiError, GpuLimits, GpuShader, NativeSurface, PresentConfig};
+use crate::ffi::{
+    DispatchStats, FfiError, GpuLimits, GpuShader, NativeSurface, PresentConfig,
+    SurfaceVisibilitySnapshot,
+};
+use std::sync::Arc;
+
+/// Fine-grained GPU HAL execution stages surfaced to optional watchdog/diagnostics hooks
+/// without coupling HAL crates to `moose-core`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HalWatchdogStage {
+    NextDrawable,
+    WaitCompleted,
+    ShaderCompile,
+    PsoCreate,
+    Present,
+    Map,
+    FenceWait,
+}
+
+/// Optional scoped stage observer injected by higher-level runtimes (such as `moose-morf`).
+pub trait HalStageHook: Send + Sync {
+    /// Invokes `f` while marking `stage` active on the caller's watchdog probe.
+    fn run_in_stage(&self, stage: HalWatchdogStage, f: &mut dyn FnMut());
+}
+
+/// Runs `f` inside `stage` when `hook` is installed, or calls `f` directly otherwise.
+#[inline]
+pub fn with_hal_stage<R>(
+    hook: Option<&dyn HalStageHook>,
+    stage: HalWatchdogStage,
+    f: impl FnOnce() -> R,
+) -> R {
+    let Some(hook) = hook else {
+        return f();
+    };
+    let mut f = Some(f);
+    let mut out = None;
+    hook.run_in_stage(stage, &mut || {
+        if let Some(func) = f.take() {
+            out = Some(func());
+        }
+    });
+    match out {
+        Some(value) => value,
+        None => unreachable!("HalStageHook::run_in_stage must invoke its closure once"),
+    }
+}
+
+/// Optional lock-free wake callback invoked from asynchronous GPU completion threads (e.g. Metal
+/// `addCompletedHandler:`) when an error is recorded on an otherwise idle editor.
+pub type HalAsyncErrorWake = Arc<dyn Fn() + Send + Sync>;
 
 /// Per-frame submission arguments passed to [`GpuDevice::execute_frame`].
 #[derive(Debug, Clone, Copy)]
@@ -181,6 +231,30 @@ pub trait GpuDevice {
     /// executing on a live surface and calling [`Self::ring_slot_mut`] would stall the caller
     /// thread waiting for GPU completion.
     fn ring_slot_is_busy(&self, _slot: usize) -> bool {
+        false
+    }
+
+    /// Returns a point-in-time visibility/geometry snapshot of the attached native surface, if supported.
+    fn surface_visibility_snapshot(&self) -> Option<SurfaceVisibilitySnapshot> {
+        None
+    }
+
+    /// Installs an optional lock-free wake callback triggered if an async GPU command buffer
+    /// completes with an error while the editor is idle.
+    fn set_async_error_wake(&mut self, _wake: Option<HalAsyncErrorWake>) {}
+
+    /// Installs an optional fine-grained HAL watchdog stage hook.
+    fn set_stage_hook(&mut self, _hook: Option<Arc<dyn HalStageHook>>) {}
+
+    /// Takes and clears optional `(domain, frame_no)` metadata for the most recent backend error.
+    fn take_last_error_domain_and_frame(&mut self) -> Option<(&'static str, Option<u64>)> {
+        None
+    }
+
+    /// Returns `true` (and clears the latched flag) if the backend dropped or invalidated its
+    /// GPU-side glyph atlas since the last check (for example, an async command-buffer error
+    /// observed during `detach_surface`, `shrink_caches_for_oom`, or `finish`).
+    fn take_glyph_atlas_invalidated(&mut self) -> bool {
         false
     }
 

@@ -2838,12 +2838,27 @@ enum Backend {
     AppKit(macos::AppKitWindow),
 }
 
+/// Point-in-time native window/layer visibility & geometry snapshot for diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowVisibilitySnapshot {
+    pub view_hidden: bool,
+    pub has_window: bool,
+    pub occlusion_bits: u64,
+    pub view_w: u32,
+    pub view_h: u32,
+    pub layer_w: u32,
+    pub layer_h: u32,
+    pub drawable_w: u32,
+    pub drawable_h: u32,
+}
+
 pub struct NativeWindow {
     width: u32,
     height: u32,
     host_sized: bool,
     min_size: Option<(u32, u32)>,
     host_scale_override: Option<f64>,
+    first_frame_shown: bool,
     cursor: NativeCursor,
     backend: Backend,
     #[cfg(not(target_arch = "wasm32"))]
@@ -2885,6 +2900,7 @@ impl NativeWindow {
             host_sized: false,
             min_size: None,
             host_scale_override: None,
+            first_frame_shown: false,
             cursor: NativeCursor::Default,
             backend,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3701,6 +3717,84 @@ impl NativeWindow {
         match &self.backend {
             Backend::Headless(h) => h.bg_color,
             _ => None,
+        }
+    }
+
+    /// Notifies the native window backend that the editor has presented at least one visible
+    /// (`Shown` GPU or non-deferred CPU) frame.
+    ///
+    /// On macOS this arms occlusion-based `MainThreadPump` pausing only *after* a visible frame
+    /// has landed, preventing ViewBridge / host windows that transiently report `occlusionState == 0`
+    /// on open from freezing before the first frame appears.
+    pub fn mark_first_frame_shown(&mut self) {
+        match &mut self.backend {
+            Backend::Headless(h) => {
+                self.first_frame_shown = true;
+                h.first_frame_shown = true;
+            }
+            #[cfg(target_os = "linux")]
+            Backend::X11(_) => self.first_frame_shown = true,
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(_) => self.first_frame_shown = true,
+            #[cfg(target_os = "windows")]
+            Backend::Win32(_) => self.first_frame_shown = true,
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => {
+                self.first_frame_shown = true;
+                w.mark_first_frame_shown();
+            }
+        }
+    }
+
+    /// Returns whether [`Self::mark_first_frame_shown`] has been called on this window.
+    #[must_use]
+    pub const fn first_frame_shown(&self) -> bool {
+        self.first_frame_shown
+    }
+
+    /// Returns whether [`Self::mark_first_frame_shown`] has been called on a headless test window.
+    #[must_use]
+    pub fn headless_first_frame_shown(&self) -> Option<bool> {
+        match &self.backend {
+            Backend::Headless(h) => Some(h.first_frame_shown),
+            _ => None,
+        }
+    }
+
+    /// Overrides the visibility snapshot returned by [`Self::surface_visibility_snapshot`] on a
+    /// headless test window.
+    pub fn set_headless_visibility_snapshot(&mut self, snapshot: Option<WindowVisibilitySnapshot>) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.visibility_snapshot = snapshot;
+        }
+    }
+
+    /// Returns a point-in-time visibility/geometry snapshot of the native window/view, if supported.
+    #[must_use]
+    pub fn surface_visibility_snapshot(&self) -> Option<WindowVisibilitySnapshot> {
+        let default_snapshot = |view_hidden: bool, scale: f64| WindowVisibilitySnapshot {
+            view_hidden,
+            has_window: true,
+            occlusion_bits: if view_hidden { 0 } else { 1 << 1 },
+            view_w: self.width,
+            view_h: self.height,
+            layer_w: self.width,
+            layer_h: self.height,
+            drawable_w: ((f64::from(self.width) * scale).round().max(0.0)) as u32,
+            drawable_h: ((f64::from(self.height) * scale).round().max(0.0)) as u32,
+        };
+        match &self.backend {
+            Backend::Headless(h) => h
+                .visibility_snapshot
+                .or_else(|| Some(default_snapshot(!h.visible, h.scale))),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => Some(default_snapshot(false, w.scale_factor())),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => Some(default_snapshot(!w.surface_ready(), w.scale_factor())),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => Some(default_snapshot(false, w.scale_factor())),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => w.surface_visibility_snapshot(),
         }
     }
 

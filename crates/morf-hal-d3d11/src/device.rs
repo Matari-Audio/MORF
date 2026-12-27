@@ -105,6 +105,19 @@ struct D3d11Post {
     presented: bool,
 }
 
+#[derive(Clone, Default)]
+struct DebugStageHook(Option<Arc<dyn morf_hal_core::HalStageHook>>);
+
+impl core::fmt::Debug for DebugStageHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(<stage_hook>)"
+        } else {
+            "None"
+        })
+    }
+}
+
 /// Native Direct3D 11 (FL `11_0`) device instance owned by `GpuPresenter` on Windows.
 ///
 /// Multiple open editor instances of a plugin DLL share one `ID3D11Device`, serialized
@@ -148,6 +161,7 @@ pub struct D3d11Device {
     hdr_until: u64,
     frames: u64,
     direct: bool,
+    stage_hook: DebugStageHook,
     // Keep LAST so every COM smart pointer on `D3d11Device` drops before `SharedD3d11`
     // (and its backing System32 `HMODULE`s) can unload.
     pub(crate) shared: Arc<SharedD3d11>,
@@ -196,6 +210,7 @@ impl D3d11Device {
             hdr_until: 0,
             frames: 0,
             direct: false,
+            stage_hook: DebugStageHook::default(),
         })
     }
 
@@ -1014,6 +1029,7 @@ impl D3d11Device {
         dc: &ID3D11DeviceContext,
         buf: &ID3D11Buffer,
         bytes: &[u8],
+        stage_hook: Option<&dyn morf_hal_core::HalStageHook>,
     ) -> Result<(), FfiError> {
         if bytes.is_empty() {
             return Ok(());
@@ -1021,8 +1037,10 @@ impl D3d11Device {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: `dc` and `buf` are live dynamic structured buffers; `bytes.len() <= capacity`.
         unsafe {
-            dc.Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                .map_err(|e| hr_err("ID3D11DeviceContext::Map(dynamic_buf)", e))?;
+            morf_hal_core::with_hal_stage(stage_hook, morf_hal_core::HalWatchdogStage::Map, || {
+                dc.Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+            })
+            .map_err(|e| hr_err("ID3D11DeviceContext::Map(dynamic_buf)", e))?;
             if mapped.pData.is_null() {
                 dc.Unmap(buf, 0);
                 return Err(FfiError::Backend(
@@ -1209,13 +1227,23 @@ impl D3d11Device {
         if let Some((buf, _, _)) = self.prims_buf.as_ref() {
             let (off, len) = ssbo[0];
             if len > 0 && off + len <= self.cpu_ring.len() {
-                Self::upload_dynamic_buf(dc, buf, &self.cpu_ring[off..off + len])?;
+                Self::upload_dynamic_buf(
+                    dc,
+                    buf,
+                    &self.cpu_ring[off..off + len],
+                    self.stage_hook.0.as_deref(),
+                )?;
             }
         }
         if let Some((buf, _, _)) = self.styles_buf.as_ref() {
             let (off, len) = ssbo[1];
             if len > 0 && off + len <= self.cpu_ring.len() {
-                Self::upload_dynamic_buf(dc, buf, &self.cpu_ring[off..off + len])?;
+                Self::upload_dynamic_buf(
+                    dc,
+                    buf,
+                    &self.cpu_ring[off..off + len],
+                    self.stage_hook.0.as_deref(),
+                )?;
             }
         }
         if let Some((rec_buf, _, _)) = self.records_buf.as_ref() {
@@ -1527,10 +1555,18 @@ impl D3d11Device {
                     pScrollOffset: null_mut(),
                 };
                 // SAFETY: `IDXGISwapChain1::Present1` (zero `ALLOW_TEARING`) on live `sc1`.
-                unsafe { sc1.Present1(sync, flags, &params) }
+                morf_hal_core::with_hal_stage(
+                    self.stage_hook.0.as_deref(),
+                    morf_hal_core::HalWatchdogStage::Present,
+                    || unsafe { sc1.Present1(sync, flags, &params) },
+                )
             } else {
                 // SAFETY: `IDXGISwapChain::Present` for `BitBltDiscard` fallback.
-                unsafe { sc.swapchain.Present(sync, flags) }
+                morf_hal_core::with_hal_stage(
+                    self.stage_hook.0.as_deref(),
+                    morf_hal_core::HalWatchdogStage::Present,
+                    || unsafe { sc.swapchain.Present(sync, flags) },
+                )
             }
         };
 
@@ -2324,6 +2360,10 @@ impl morf_hal_core::GpuDevice for D3d11Device {
         morf_hal_core::GpuLimits {
             max_texture_dim_2d: D3D11_MAX_TEXTURE_DIM_2D,
         }
+    }
+
+    fn set_stage_hook(&mut self, hook: Option<Arc<dyn morf_hal_core::HalStageHook>>) {
+        self.stage_hook = DebugStageHook(hook);
     }
 
     fn warm_shaders(&mut self, shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {

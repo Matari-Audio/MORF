@@ -1638,6 +1638,8 @@ pub struct VulkanDevice {
     shared_mem_bytes: u64,
     /// `VkPhysicalDeviceLimits::maxImageDimension2D` enforced before `vkCreateImage`.
     max_image_dimension2_d: u32,
+    /// Optional fine-grained HAL watchdog stage hook.
+    stage_hook: Option<Arc<dyn morf_hal_core::HalStageHook>>,
 }
 
 impl core::fmt::Debug for VulkanDevice {
@@ -1999,6 +2001,7 @@ impl VulkanDevice {
             scene3d: None,
             shared_mem_bytes: 0,
             max_image_dimension2_d: 4096,
+            stage_hook: None,
         };
 
         // SAFETY: live instance created above.
@@ -2505,8 +2508,13 @@ impl VulkanDevice {
             return Ok(());
         }
         let timeout = self.fence_timeout_ns();
+        let hook = self.stage_hook.clone();
         // SAFETY: the slot's fence was submitted with its frame.
-        let waited = unsafe { d.wait_for_fences(&[fence], true, timeout) };
+        let waited = morf_hal_core::with_hal_stage(
+            hook.as_deref(),
+            morf_hal_core::HalWatchdogStage::FenceWait,
+            || unsafe { d.wait_for_fences(&[fence], true, timeout) },
+        );
         self.device_loss.check_fence_wait(waited)?;
         // SAFETY: the fence is signalled and no longer in use.
         let reset = unsafe { d.reset_fences(&[fence]) };
@@ -3873,8 +3881,13 @@ impl VulkanDevice {
             record,
         )?;
         let timeout = self.fence_timeout_ns();
+        let hook = self.stage_hook.clone();
         // SAFETY: the fence was just submitted.
-        let waited = unsafe { d.wait_for_fences(&[self.fence], true, timeout) };
+        let waited = morf_hal_core::with_hal_stage(
+            hook.as_deref(),
+            morf_hal_core::HalWatchdogStage::FenceWait,
+            || unsafe { d.wait_for_fences(&[self.fence], true, timeout) },
+        );
         self.device_loss.check_fence_wait(waited)?;
         // SAFETY: the fence is signalled and no longer in use.
         let reset = unsafe { d.reset_fences(&[self.fence]) };
@@ -5784,10 +5797,15 @@ impl VulkanDevice {
                 fallback_outcome = morf_hal_core::PresentOutcome::Hidden;
                 break;
             }
+            let hook = self.stage_hook.clone();
             // SAFETY: live swapchain and unsignalled acquire semaphore of this device.
-            let r = unsafe {
-                sc.acquire_next_image(s.handle, timeout, s.acquire[slot], vk::Fence::null())
-            };
+            let r = morf_hal_core::with_hal_stage(
+                hook.as_deref(),
+                morf_hal_core::HalWatchdogStage::NextDrawable,
+                || unsafe {
+                    sc.acquire_next_image(s.handle, timeout, s.acquire[slot], vk::Fence::null())
+                },
+            );
             match apply_acquire_result(s, &self.device_loss, attempt, r)? {
                 AcquireStep::Ready(index) => {
                     // Arm RAII guard IMMEDIATELY on acquire success so ANY subsequent `?` before
@@ -6720,8 +6738,13 @@ impl VulkanDevice {
             .wait_semaphores(&wait_sems)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let hook = self.stage_hook.clone();
         // SAFETY: `index` was acquired this frame and `wait` is signalled by the completed submit; stack info.
-        let res = unsafe { sc.queue_present(self.queue, &info) };
+        let res = morf_hal_core::with_hal_stage(
+            hook.as_deref(),
+            morf_hal_core::HalWatchdogStage::Present,
+            || unsafe { sc.queue_present(self.queue, &info) },
+        );
         apply_queue_present_result(s, &self.device_loss, res)
     }
 
@@ -6883,6 +6906,10 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
         morf_hal_core::GpuLimits {
             max_texture_dim_2d: self.max_image_dimension2_d,
         }
+    }
+
+    fn set_stage_hook(&mut self, hook: Option<Arc<dyn morf_hal_core::HalStageHook>>) {
+        self.stage_hook = hook;
     }
 
     fn warm_shaders(&mut self, shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {
