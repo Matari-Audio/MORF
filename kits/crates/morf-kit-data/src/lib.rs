@@ -24,8 +24,8 @@ pub use plot_frame::{
     METER_FLOOR_DB, METER_TOP_DB, level_meter, meter_height, on_meter, point_tag, readout_tag,
 };
 pub use plot_overlays::{
-    AxisReadout, BandFocusOverlay, BandRailEdge, GuideOrientation, PlotCrosshair, ReadoutAnchor,
-    ReferenceGuide, db_axis, db_axis_grid, format_hz, freq_axis, freq_axis_grid,
+    AxisReadout, BandFocusOverlay, BandOrientation, BandRailEdge, GuideOrientation, PlotCrosshair,
+    ReadoutAnchor, ReferenceGuide, db_axis, db_axis_grid, format_hz, freq_axis, freq_axis_grid,
 };
 pub use response_plot::{ResponsePlotCanvas, marked_ranges, response_plot_canvas};
 pub use s2_icons::{S2_ICONS_TTF, S2Icon, s2_icon_font};
