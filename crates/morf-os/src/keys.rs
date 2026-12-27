@@ -1041,15 +1041,20 @@ mod tests {
                 "{k:?} goes to the host"
             );
         }
+        let command = NativeMods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..none
+        };
         for c in [&text, &numeric] {
             assert!(
                 c.claims(NativeKey::Backspace, "", none)
-                    && c.claims(NativeKey::Char('v'), "", mods(true, false)),
+                    && c.claims(NativeKey::Char('v'), "", command),
                 "editing and paste"
             );
             assert!(
-                !c.claims(NativeKey::Char('s'), "", mods(true, false)),
-                "Ctrl+S saves in the host"
+                !c.claims(NativeKey::Char('s'), "", command),
+                "Cmd/Ctrl+S saves in the host"
             );
         }
         assert!(

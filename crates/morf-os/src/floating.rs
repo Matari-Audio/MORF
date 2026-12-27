@@ -183,10 +183,10 @@ pub fn resolve_placement(
     };
     let max_x = work
         .0
-        .saturating_add((work.2 as i32 - size.0 as i32).max(0));
+        .saturating_add(i32::try_from(work.2.saturating_sub(size.0)).unwrap_or(i32::MAX));
     let max_y = work
         .1
-        .saturating_add((work.3 as i32 - size.1 as i32).max(0));
+        .saturating_add(i32::try_from(work.3.saturating_sub(size.1)).unwrap_or(i32::MAX));
     x = x.clamp(work.0, max_x);
     y = y.clamp(work.1, max_y);
     (x, y)

@@ -244,6 +244,7 @@ pub(super) struct WlInputState {
     py: f32,
     pub(super) scale_state: ScaleState,
     pub(super) pending_preferred_scale: Option<f64>,
+    pub(super) received_fractional_scale: bool,
     mods: NativeMods,
     last_serial: u32,
     pub(super) last_press_serial: u32,
@@ -299,6 +300,7 @@ impl WlInputState {
             py: 0.0,
             scale_state: ScaleState::new(1.0),
             pending_preferred_scale: None,
+            received_fractional_scale: false,
             mods: NativeMods::default(),
             last_serial: 0,
             last_press_serial: 0,
@@ -1216,6 +1218,11 @@ struct XdgActTokenListener {
     done: unsafe extern "C" fn(Ptr, Ptr, *const c_char),
 }
 #[repr(C)]
+struct WlSurfaceListener {
+    enter: unsafe extern "C" fn(Ptr, Ptr, Ptr),
+    leave: unsafe extern "C" fn(Ptr, Ptr, Ptr),
+}
+#[repr(C)]
 struct WpFracScaleListener {
     preferred_scale: unsafe extern "C" fn(Ptr, Ptr, u32),
 }
@@ -1347,6 +1354,7 @@ unsafe extern "C" fn wp_frac_preferred_scale(data: Ptr, _: Ptr, scale: u32) {
         return;
     }
     let st = unsafe { &mut *data.cast::<WlInputState>() };
+    st.received_fractional_scale = true;
     let s = (f64::from(scale) / 120.0).clamp(0.25, 8.0);
     if let Some(eff) = st.scale_state.on_os_scale(s, 1e-4) {
         st.pending_preferred_scale = Some(eff);
@@ -1625,6 +1633,208 @@ fn wl_array_has_maximized_or_fullscreen(states: Ptr) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WaylandOutputInfo {
+    global_name: u32,
+    proxy_id: usize,
+    phys_size: Option<(u32, u32)>,
+    scale: Option<i32>,
+    refresh_hz: Option<f64>,
+}
+
+/// Tracks per-`wl_output` metrics and `wl_surface.enter`/`leave` membership so mixed-DPI and
+/// mixed-refresh multi-monitor setups plus hotplug/unplug resolve deterministically.
+#[derive(Debug, Clone)]
+struct WaylandOutputTracker {
+    outputs: Vec<WaylandOutputInfo>,
+    active: Vec<usize>,
+    has_entered_output: bool,
+    effective_phys: Option<(u32, u32)>,
+    effective_scale: i32,
+    effective_refresh_hz: f64,
+    scale_dirty: bool,
+}
+
+impl Default for WaylandOutputTracker {
+    fn default() -> Self {
+        Self {
+            outputs: Vec::new(),
+            active: Vec::new(),
+            has_entered_output: false,
+            effective_phys: None,
+            effective_scale: 1,
+            effective_refresh_hz: 60.0,
+            scale_dirty: false,
+        }
+    }
+}
+
+impl WaylandOutputTracker {
+    fn register(&mut self, global_name: u32, proxy_id: usize) {
+        if proxy_id == 0 {
+            return;
+        }
+        if let Some(existing) = self.outputs.iter_mut().find(|o| o.proxy_id == proxy_id) {
+            existing.global_name = global_name;
+        } else {
+            self.outputs.push(WaylandOutputInfo {
+                global_name,
+                proxy_id,
+                phys_size: None,
+                scale: None,
+                refresh_hz: None,
+            });
+        }
+        self.recompute();
+    }
+
+    fn update_mode(&mut self, proxy_id: usize, phys: (u32, u32), refresh_hz: Option<f64>) {
+        if proxy_id == 0 {
+            return;
+        }
+        if let Some(entry) = self.outputs.iter_mut().find(|o| o.proxy_id == proxy_id) {
+            entry.phys_size = Some(phys);
+            if let Some(hz) = refresh_hz
+                && hz.is_finite()
+                && (20.0..=1000.0).contains(&hz)
+            {
+                entry.refresh_hz = Some(hz);
+            }
+            self.recompute();
+        }
+    }
+
+    fn update_scale(&mut self, proxy_id: usize, factor: i32) {
+        if proxy_id == 0 || factor <= 0 {
+            return;
+        }
+        if let Some(entry) = self.outputs.iter_mut().find(|o| o.proxy_id == proxy_id) {
+            entry.scale = Some(factor.clamp(1, 8));
+            self.recompute();
+        }
+    }
+
+    fn on_surface_enter(&mut self, proxy_id: usize) {
+        if proxy_id == 0 {
+            return;
+        }
+        if !self.active.contains(&proxy_id) {
+            self.active.push(proxy_id);
+        }
+        self.recompute();
+    }
+
+    fn on_surface_leave(&mut self, proxy_id: usize) {
+        if proxy_id == 0 {
+            return;
+        }
+        let before = self.active.len();
+        self.active.retain(|&id| id != proxy_id);
+        if self.active.len() != before {
+            self.recompute();
+        }
+    }
+
+    fn remove_by_global_name(&mut self, global_name: u32) {
+        let mut removed_ids = Vec::new();
+        self.outputs.retain(|o| {
+            if o.global_name == global_name {
+                removed_ids.push(o.proxy_id);
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_ids.is_empty() {
+            self.active.retain(|id| !removed_ids.contains(id));
+            self.recompute();
+        }
+    }
+
+    fn recompute(&mut self) {
+        let prev_scale = self.effective_scale;
+        let active_infos: Vec<WaylandOutputInfo> = self
+            .active
+            .iter()
+            .filter_map(|id| self.outputs.iter().find(|o| o.proxy_id == *id).copied())
+            .collect();
+        let candidates: &[WaylandOutputInfo] = if !active_infos.is_empty() {
+            self.has_entered_output = true;
+            &active_infos
+        } else if self.outputs.is_empty() {
+            &[]
+        } else if self.has_entered_output {
+            // Surface left its last active output (e.g. hidden or moving between monitors) while
+            // outputs still exist: retain the last effective metrics instead of rescaling back to
+            // the first registered output.
+            return;
+        } else if let Some(first) = self.outputs.first() {
+            std::slice::from_ref(first)
+        } else {
+            &[]
+        };
+
+        if candidates.is_empty() {
+            self.effective_phys = None;
+            self.effective_scale = 1;
+            self.effective_refresh_hz = 60.0;
+        } else {
+            let mut best_scale = 1i32;
+            let mut best_hz: Option<f64> = None;
+            let mut best_phys_owner: Option<(i32, f64, (u32, u32))> = None;
+            for info in candidates {
+                let s = info.scale.unwrap_or(1).max(1);
+                if s > best_scale {
+                    best_scale = s;
+                }
+                if let Some(hz) = info.refresh_hz
+                    && best_hz.is_none_or(|cur| hz > cur)
+                {
+                    best_hz = Some(hz);
+                }
+                if let Some(phys) = info.phys_size {
+                    let hz = info.refresh_hz.unwrap_or(60.0);
+                    let replace = match best_phys_owner {
+                        None => true,
+                        Some((bs, bhz, _)) => s > bs || (s == bs && hz > bhz),
+                    };
+                    if replace {
+                        best_phys_owner = Some((s, hz, phys));
+                    }
+                }
+            }
+            self.effective_scale = best_scale;
+            self.effective_refresh_hz = best_hz.unwrap_or(60.0);
+            self.effective_phys = best_phys_owner.map(|(_, _, p)| p);
+        }
+
+        if self.effective_scale != prev_scale {
+            self.scale_dirty = true;
+        }
+    }
+
+    fn effective_phys(&self) -> Option<(u32, u32)> {
+        self.effective_phys
+    }
+
+    fn effective_scale(&self) -> i32 {
+        self.effective_scale
+    }
+
+    fn effective_refresh_hz(&self) -> f64 {
+        self.effective_refresh_hz
+    }
+
+    fn take_scale_dirty(&mut self) -> Option<i32> {
+        if self.scale_dirty {
+            self.scale_dirty = false;
+            Some(self.effective_scale)
+        } else {
+            None
+        }
+    }
+}
+
 struct WlXdgState {
     marshal_flags: WlMarshalFlagsFn,
     surface: Ptr,
@@ -1636,9 +1846,7 @@ struct WlXdgState {
     close_pending: bool,
     pending_resize: Option<(u32, u32)>,
     bounds_logical: Option<(u32, u32)>,
-    output_phys: Option<(u32, u32)>,
-    output_scale: i32,
-    output_refresh_hz: f64,
+    outputs: WaylandOutputTracker,
     ext_bg_caps: u32,
     layer_configured: Option<(u32, u32)>,
     decoration: WaylandDecorationState,
@@ -1764,17 +1972,21 @@ unsafe extern "C" fn wl_out_geom(
 unsafe extern "C" fn wl_out_mode(data: Ptr, _: Ptr, flags: u32, w: i32, h: i32, refresh_mhz: i32) {
     if !data.is_null() && (flags & 1) != 0 && w > 0 && h > 0 {
         let entry = unsafe { &mut *data.cast::<WlOutputEntry>() };
-        if refresh_mhz > 0 {
+        let valid_hz = if refresh_mhz > 0 {
             let hz = f64::from(refresh_mhz) / 1000.0;
-            if hz.is_finite() && (20.0..=1000.0).contains(&hz) {
-                entry.refresh_hz = Some(hz);
-                if !entry.xdg_state.is_null() {
-                    unsafe { &mut *entry.xdg_state }.output_refresh_hz = hz;
-                }
-            }
+            (hz.is_finite() && (20.0..=1000.0).contains(&hz)).then_some(hz)
+        } else {
+            None
+        };
+        if let Some(hz) = valid_hz {
+            entry.refresh_hz = Some(hz);
         }
         if !entry.xdg_state.is_null() {
-            unsafe { &mut *entry.xdg_state }.output_phys = Some((w as u32, h as u32));
+            unsafe { &mut *entry.xdg_state }.outputs.update_mode(
+                entry.proxy as usize,
+                (w as u32, h as u32),
+                valid_hz,
+            );
         }
     }
 }
@@ -1783,8 +1995,24 @@ unsafe extern "C" fn wl_out_scale(data: Ptr, _: Ptr, factor: i32) {
     if !data.is_null() && factor > 0 {
         let entry = unsafe { &*data.cast::<WlOutputEntry>() };
         if !entry.xdg_state.is_null() {
-            unsafe { &mut *entry.xdg_state }.output_scale = factor;
+            unsafe { &mut *entry.xdg_state }
+                .outputs
+                .update_scale(entry.proxy as usize, factor);
         }
+    }
+}
+unsafe extern "C" fn wl_surface_enter(data: Ptr, _: Ptr, output: Ptr) {
+    if !data.is_null() && !output.is_null() {
+        unsafe { &mut *data.cast::<WlXdgState>() }
+            .outputs
+            .on_surface_enter(output as usize);
+    }
+}
+unsafe extern "C" fn wl_surface_leave(data: Ptr, _: Ptr, output: Ptr) {
+    if !data.is_null() && !output.is_null() {
+        unsafe { &mut *data.cast::<WlXdgState>() }
+            .outputs
+            .on_surface_leave(output as usize);
     }
 }
 unsafe extern "C" fn wl_out_name(data: Ptr, _: Ptr, name: *const c_char) {
@@ -1912,6 +2140,10 @@ static ZWLR_LAYER_SURFACE_LISTENER: ZwlrLayerSurfaceListener = ZwlrLayerSurfaceL
 static XDG_ACT_TOKEN_LISTENER: XdgActTokenListener = XdgActTokenListener {
     done: xdg_act_token_done,
 };
+static WL_SURFACE_LISTENER: WlSurfaceListener = WlSurfaceListener {
+    enter: wl_surface_enter,
+    leave: wl_surface_leave,
+};
 static WP_FRAC_SCALE_LISTENER: WpFracScaleListener = WpFracScaleListener {
     preferred_scale: wp_frac_preferred_scale,
 };
@@ -1926,6 +2158,7 @@ struct WlRegState {
     want_subcompositor: bool,
     want_nested: bool,
     discovery_done: bool,
+    added_outputs: Vec<*mut WlOutputEntry>,
     removed_names: Vec<u32>,
     compositor_iface: *const c_void,
     shm_iface: *const c_void,
@@ -1970,10 +2203,85 @@ unsafe extern "C" fn wl_registry_global(
         return;
     }
     let st = unsafe { &mut *data.cast::<WlRegState>() };
+    let iface_bytes = unsafe { CStr::from_ptr(interface) }.to_bytes();
     if st.discovery_done {
+        if iface_bytes == b"wl_output" && !st.output_iface.is_null() {
+            let ver = version.clamp(1, 4);
+            let iface_name = unsafe { *st.output_iface.cast::<*const c_char>() };
+            let out_p = unsafe {
+                (st.marshal_flags)(
+                    registry,
+                    0,
+                    st.output_iface,
+                    ver,
+                    0,
+                    name,
+                    iface_name,
+                    ver,
+                    null::<c_void>(),
+                )
+            };
+            if !out_p.is_null() {
+                if !st.queue.is_null()
+                    && let Some(psq) = st.proxy_set_queue
+                {
+                    unsafe { psq(out_p, st.queue) };
+                }
+                let xdg_out = if !st.xdg_output_mgr.is_null() && st.xdg_output_mgr_ver >= 2 {
+                    let xo = unsafe {
+                        (st.marshal_flags)(
+                            st.xdg_output_mgr,
+                            1,
+                            protocol_interface::<ZxdgOutputV1>(),
+                            st.xdg_output_mgr_ver,
+                            0,
+                            null::<c_void>(),
+                            out_p,
+                        )
+                    };
+                    if !xo.is_null()
+                        && !st.queue.is_null()
+                        && let Some(psq) = st.proxy_set_queue
+                    {
+                        unsafe { psq(xo, st.queue) };
+                    }
+                    xo
+                } else {
+                    null_mut()
+                };
+                let entry = Box::into_raw(Box::new(WlOutputEntry {
+                    global_name: name,
+                    proxy: out_p,
+                    ver,
+                    xdg_output: xdg_out,
+                    name: None,
+                    refresh_hz: None,
+                    xdg_state: st.xdg_state,
+                }));
+                if !st.xdg_state.is_null() {
+                    unsafe { (*st.xdg_state).outputs.register(name, out_p as usize) };
+                }
+                // Attach listeners immediately on bind so initial geometry/mode/scale events
+                // dispatched before `sweep_removed_globals` are never dropped.
+                unsafe {
+                    (st.proxy_add_listener)(
+                        out_p,
+                        (&WL_OUTPUT_LISTENER as *const WlOutputListener).cast(),
+                        entry.cast(),
+                    );
+                    if !xdg_out.is_null() {
+                        (st.proxy_add_listener)(
+                            xdg_out,
+                            (&ZXDG_OUTPUT_LISTENER as *const ZxdgOutputListener).cast(),
+                            entry.cast(),
+                        );
+                    }
+                }
+                st.added_outputs.push(entry);
+            }
+        }
         return;
     }
-    let iface_bytes = unsafe { CStr::from_ptr(interface) }.to_bytes();
     let bind_custom = |iface: *const c_void, cname: &CStr, ver: u32| -> Ptr {
         unsafe {
             (st.marshal_flags)(
@@ -2204,7 +2512,42 @@ unsafe extern "C" fn wl_registry_global_remove(data: Ptr, _: Ptr, name: u32) {
             }
         }
     } else {
-        st.removed_names.push(name);
+        let mut idx = 0;
+        let mut handled_pending = false;
+        while idx < st.added_outputs.len() {
+            let entry_ptr = st.added_outputs[idx];
+            if unsafe { (*entry_ptr).global_name } == name {
+                st.added_outputs.swap_remove(idx);
+                if !st.xdg_state.is_null() {
+                    unsafe { (*st.xdg_state).outputs.remove_by_global_name(name) };
+                }
+                unsafe {
+                    let entry = Box::from_raw(entry_ptr);
+                    if !entry.xdg_output.is_null() {
+                        (st.marshal_flags)(entry.xdg_output, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
+                    }
+                    if !entry.proxy.is_null() {
+                        if entry.ver >= 3 {
+                            (st.marshal_flags)(
+                                entry.proxy,
+                                0,
+                                null(),
+                                entry.ver,
+                                WL_MARSHAL_FLAG_DESTROY,
+                            );
+                        } else {
+                            (st.proxy_destroy)(entry.proxy);
+                        }
+                    }
+                }
+                handled_pending = true;
+            } else {
+                idx += 1;
+            }
+        }
+        if !handled_pending {
+            st.removed_names.push(name);
+        }
     }
 }
 static WL_REGISTRY_LISTENER: WlRegistryListener = WlRegistryListener {
@@ -2787,9 +3130,7 @@ impl WaylandWindow {
                 close_pending: false,
                 pending_resize: None,
                 bounds_logical: None,
-                output_phys: None,
-                output_scale: 1,
-                output_refresh_hz: 60.0,
+                outputs: WaylandOutputTracker::default(),
                 ext_bg_caps: 0,
                 layer_configured: None,
                 decoration: WaylandDecorationState::new(false, false),
@@ -2858,6 +3199,7 @@ impl WaylandWindow {
             want_subcompositor: parent_surf != 0,
             want_nested: nested_token.is_some(),
             discovery_done: false,
+            added_outputs: Vec::new(),
             removed_names: Vec::new(),
             compositor_iface: fns.compositor_iface,
             shm_iface: fns.shm_iface,
@@ -3111,6 +3453,7 @@ impl WaylandWindow {
                 py: 0.0,
                 scale_state: ScaleState::new(win.scale),
                 pending_preferred_scale: None,
+                received_fractional_scale: false,
                 mods: NativeMods::default(),
                 last_serial: 0,
                 last_press_serial: 0,
@@ -3162,8 +3505,15 @@ impl WaylandWindow {
             (*win.xdg_state).compositor_ver = win.compositor_ver;
             (*win.xdg_state).input = win.input;
             (*win.xdg_state).scale = win.scale;
+            proxy_add_listener(
+                win.surface,
+                (&WL_SURFACE_LISTENER as *const WlSurfaceListener).cast(),
+                win.xdg_state.cast(),
+            );
             for &entry in &win.outputs {
                 let op = (*entry).proxy;
+                let gname = (*entry).global_name;
+                (*win.xdg_state).outputs.register(gname, op as usize);
                 let xdg_out = if !win.xdg_output_mgr.is_null() && xdg_output_mgr_ver >= 2 {
                     let xo = marshal_flags(
                         win.xdg_output_mgr,
@@ -3462,7 +3812,8 @@ impl WaylandWindow {
             }
             win.set_scale(s);
         } else {
-            let out_scale = unsafe { (*win.xdg_state).output_scale };
+            let out_scale = unsafe { (*win.xdg_state).outputs.effective_scale() };
+            let _ = unsafe { (*win.xdg_state).outputs.take_scale_dirty() };
             if out_scale > 1 {
                 let s = f64::from(out_scale);
                 if !win.input.is_null() {
@@ -3533,7 +3884,14 @@ impl WaylandWindow {
         if self.reg_state.is_null() {
             return;
         }
-        let removed: Vec<u32> = std::mem::take(&mut unsafe { &mut *self.reg_state }.removed_names);
+        let (added, removed): (Vec<*mut WlOutputEntry>, Vec<u32>) = unsafe {
+            let reg = &mut *self.reg_state;
+            (
+                std::mem::take(&mut reg.added_outputs),
+                std::mem::take(&mut reg.removed_names),
+            )
+        };
+        self.outputs.extend(added);
         if removed.is_empty() {
             return;
         }
@@ -3544,6 +3902,9 @@ impl WaylandWindow {
             let gname = unsafe { (*entry_ptr).global_name };
             if removed.contains(&gname) {
                 self.outputs.swap_remove(idx);
+                if !self.xdg_state.is_null() {
+                    unsafe { (*self.xdg_state).outputs.remove_by_global_name(gname) };
+                }
                 unsafe {
                     let entry = Box::from_raw(entry_ptr);
                     if !entry.xdg_output.is_null() {
@@ -3836,8 +4197,8 @@ impl WaylandWindow {
         if let Some((w, h)) = st.bounds_logical {
             return Some((0, 0, w, h));
         }
-        st.output_phys.map(|(pw, ph)| {
-            let s = f64::from(st.output_scale.max(1));
+        st.outputs.effective_phys().map(|(pw, ph)| {
+            let s = f64::from(st.outputs.effective_scale().max(1));
             (
                 0,
                 0,
@@ -3850,7 +4211,7 @@ impl WaylandWindow {
         if self.xdg_state.is_null() {
             return 60.0;
         }
-        let hz = unsafe { (*self.xdg_state).output_refresh_hz };
+        let hz = unsafe { (*self.xdg_state).outputs.effective_refresh_hz() };
         if hz.is_finite() && (20.0..=1000.0).contains(&hz) {
             hz
         } else {
@@ -4797,8 +5158,16 @@ impl WaylandWindow {
             let _ = st
                 .repeat
                 .fire_due_gated(Instant::now(), st.mods, &mut st.keys, &mut st.events);
-            let pref = st.pending_preferred_scale.take();
+            let mut pref = st.pending_preferred_scale.take();
             let has_override = st.scale_state.has_host_override();
+            if !self.xdg_state.is_null()
+                && let Some(out_scale) = unsafe { (*self.xdg_state).outputs.take_scale_dirty() }
+                && !st.received_fractional_scale
+                && pref.is_none()
+                && let Some(eff) = st.scale_state.on_os_scale(f64::from(out_scale), 1e-4)
+            {
+                pref = Some(eff);
+            }
             st.events.drain_into(out);
             if !has_override && let Some(eff) = pref {
                 self.scale = eff;
@@ -5143,7 +5512,20 @@ impl WaylandWindow {
                 self.registry = null_mut();
             }
             if !self.reg_state.is_null() {
-                drop(Box::from_raw(self.reg_state));
+                let reg = Box::from_raw(self.reg_state);
+                for entry_ptr in reg.added_outputs {
+                    let entry = Box::from_raw(entry_ptr);
+                    if !entry.xdg_output.is_null() {
+                        mf(entry.xdg_output, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
+                    }
+                    if !entry.proxy.is_null() {
+                        if entry.ver >= 3 {
+                            mf(entry.proxy, 0, null(), entry.ver, WL_MARSHAL_FLAG_DESTROY);
+                        } else {
+                            (self.fns.proxy_destroy)(entry.proxy);
+                        }
+                    }
+                }
                 self.reg_state = null_mut();
             }
             if !self.input.is_null() {
@@ -6898,9 +7280,7 @@ mod tests {
             pending_resize: None,
             scale: 1.0,
             bounds_logical: None,
-            output_phys: None,
-            output_scale: 1,
-            output_refresh_hz: 60.0,
+            outputs: WaylandOutputTracker::default(),
             ext_bg_caps: 0,
             layer_configured: None,
             decoration: WaylandDecorationState::new(false, false),
@@ -6969,9 +7349,7 @@ mod tests {
             close_pending: false,
             pending_resize: None,
             bounds_logical: None,
-            output_phys: None,
-            output_scale: 1,
-            output_refresh_hz: 60.0,
+            outputs: WaylandOutputTracker::default(),
             ext_bg_caps: 0,
             layer_configured: None,
             decoration: WaylandDecorationState::new(false, false),
@@ -7644,9 +8022,7 @@ mod tests {
             close_pending: false,
             pending_resize: None,
             bounds_logical: None,
-            output_phys: None,
-            output_scale: 1,
-            output_refresh_hz: 60.0,
+            outputs: WaylandOutputTracker::default(),
             ext_bg_caps: 0,
             layer_configured: None,
             decoration: WaylandDecorationState::new(true, true),
@@ -7764,5 +8140,195 @@ mod tests {
         assert!(!input.csd_active);
         unsafe { wl_ptr_button((&raw mut input).cast(), null_mut(), 77, 8, 0x110, 1) };
         assert!(OPS.with(|v| v.borrow().is_empty()));
+    }
+
+    #[test]
+    fn wayland_output_tracker_handles_mixed_outputs_enter_leave_and_hotplug() {
+        let mut tracker = WaylandOutputTracker::default();
+        let out_1x = 0x1001usize;
+        let out_2x = 0x2002usize;
+        let out_hotplug = 0x3003usize;
+
+        // Register two outputs: 1x@60Hz (1920x1080) and 2x@144Hz (3840x2160).
+        tracker.register(10, out_1x);
+        tracker.register(20, out_2x);
+        tracker.update_mode(out_1x, (1920, 1080), Some(60.0));
+        tracker.update_scale(out_1x, 1);
+        tracker.update_mode(out_2x, (3840, 2160), Some(144.0));
+        tracker.update_scale(out_2x, 2);
+
+        // Before wl_surface.enter, falls back deterministically to the first registered output
+        // rather than letting whichever output reported last clobber it.
+        assert_eq!(tracker.effective_scale(), 1);
+        assert_eq!(tracker.effective_refresh_hz(), 60.0);
+        assert_eq!(tracker.effective_phys(), Some((1920, 1080)));
+
+        // Surface enters 1x@60Hz output.
+        tracker.on_surface_enter(out_1x);
+        assert_eq!(tracker.effective_scale(), 1);
+        assert_eq!(tracker.effective_refresh_hz(), 60.0);
+
+        // Surface spans both 1x@60Hz and 2x@144Hz -> max scale & max refresh win.
+        tracker.on_surface_enter(out_2x);
+        assert_eq!(tracker.effective_scale(), 2);
+        assert_eq!(tracker.effective_refresh_hz(), 144.0);
+        assert_eq!(tracker.effective_phys(), Some((3840, 2160)));
+        assert_eq!(tracker.take_scale_dirty(), Some(2));
+
+        // Leaving 2x@144Hz drops back to 1x@60Hz cleanly.
+        tracker.on_surface_leave(out_2x);
+        assert_eq!(tracker.effective_scale(), 1);
+        assert_eq!(tracker.effective_refresh_hz(), 60.0);
+        assert_eq!(tracker.effective_phys(), Some((1920, 1080)));
+        assert_eq!(tracker.take_scale_dirty(), Some(1));
+
+        // Hotplug a 3x@240Hz output, enter it, then remove it via global_remove.
+        tracker.register(30, out_hotplug);
+        tracker.update_mode(out_hotplug, (5120, 2880), Some(240.0));
+        tracker.update_scale(out_hotplug, 3);
+        tracker.on_surface_enter(out_hotplug);
+        assert_eq!(tracker.effective_scale(), 3);
+        assert_eq!(tracker.effective_refresh_hz(), 240.0);
+        assert_eq!(tracker.take_scale_dirty(), Some(3));
+
+        // Unplugging the hotplugged output removes it from active membership and restores 1x@60Hz.
+        tracker.remove_by_global_name(30);
+        assert_eq!(tracker.effective_scale(), 1);
+        assert_eq!(tracker.effective_refresh_hz(), 60.0);
+        assert_eq!(tracker.take_scale_dirty(), Some(1));
+
+        // Moving to 2x@144Hz and then leaving the last active output (e.g. window hidden or
+        // moving between monitors) must retain 2x@144Hz instead of rescaling back to out_1x.
+        tracker.on_surface_enter(out_2x);
+        tracker.on_surface_leave(out_1x);
+        assert_eq!(tracker.effective_scale(), 2);
+        assert_eq!(tracker.effective_refresh_hz(), 144.0);
+        assert_eq!(tracker.take_scale_dirty(), Some(2));
+        tracker.on_surface_leave(out_2x);
+        assert_eq!(tracker.effective_scale(), 2);
+        assert_eq!(tracker.effective_refresh_hz(), 144.0);
+        assert_eq!(tracker.effective_phys(), Some((3840, 2160)));
+        assert_eq!(tracker.take_scale_dirty(), None);
+    }
+
+    #[test]
+    fn wayland_hotplug_attaches_output_listener_immediately_in_registry_global() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static ATTACHED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn mock_marshal_flags(
+            _proxy: Ptr,
+            _opcode: u32,
+            _interface: *const c_void,
+            _version: u32,
+            _flags: u32,
+            _: ...
+        ) -> Ptr {
+            0x7777usize as Ptr
+        }
+        unsafe extern "C" fn mock_proxy_destroy(_: Ptr) {}
+        unsafe extern "C" fn mock_add_listener(
+            proxy: Ptr,
+            _listener: *const *const c_void,
+            data: Ptr,
+        ) -> c_int {
+            ATTACHED.with(|v| v.borrow_mut().push((proxy as usize, data as usize)));
+            0
+        }
+
+        ATTACHED.with(|v| v.borrow_mut().clear());
+        let mut xdg = WlXdgState {
+            marshal_flags: mock_marshal_flags,
+            surface: null_mut(),
+            compositor_ver: 4,
+            input: null_mut(),
+            scale: 1.0,
+            configured: false,
+            configure_seq: 0,
+            close_pending: false,
+            pending_resize: None,
+            bounds_logical: None,
+            outputs: WaylandOutputTracker::default(),
+            ext_bg_caps: 0,
+            layer_configured: None,
+            decoration: WaylandDecorationState::new(false, false),
+        };
+        let iface_name = c"wl_output".as_ptr();
+        let mut reg = WlRegState {
+            marshal_flags: mock_marshal_flags,
+            proxy_destroy: mock_proxy_destroy,
+            proxy_add_listener: mock_add_listener,
+            proxy_set_queue: None,
+            queue: null_mut(),
+            xdg_state: &raw mut xdg,
+            want_subcompositor: false,
+            want_nested: false,
+            discovery_done: true,
+            added_outputs: Vec::new(),
+            removed_names: Vec::new(),
+            compositor_iface: null(),
+            shm_iface: null(),
+            subcompositor_iface: null(),
+            seat_iface: null(),
+            output_iface: (&raw const iface_name).cast(),
+            compositor: null_mut(),
+            compositor_ver: 4,
+            shm: null_mut(),
+            subcompositor: null_mut(),
+            seat: null_mut(),
+            seat_ver: 1,
+            outputs: Vec::new(),
+            cursor_manager: null_mut(),
+            data_manager: null_mut(),
+            data_version: 0,
+            xdg_version: 1,
+            xdg_wm_base: null_mut(),
+            xdg_decoration_mgr: null_mut(),
+            clap_embed: null_mut(),
+            zxdg_importer: null_mut(),
+            xdg_activation: null_mut(),
+            ext_bg_mgr: null_mut(),
+            kde_blur_mgr: null_mut(),
+            viewporter: null_mut(),
+            frac_mgr: null_mut(),
+            layer_shell: null_mut(),
+            layer_shell_ver: 0,
+            xdg_output_mgr: null_mut(),
+            xdg_output_mgr_ver: 0,
+            text_input_mgr: null_mut(),
+        };
+
+        // Announce hotplugged wl_output after discovery_done = true.
+        unsafe {
+            wl_registry_global(
+                (&raw mut reg).cast(),
+                0x9999usize as Ptr,
+                42,
+                c"wl_output".as_ptr(),
+                4,
+            );
+        }
+        // Listener MUST be attached immediately before sweep_removed_globals runs.
+        let attached = ATTACHED.with(|v| v.borrow().clone());
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].0, 0x7777usize);
+        let entry_ptr = attached[0].1 as Ptr;
+
+        // Dispatching mode/scale immediately updates tracker without waiting for sweep.
+        unsafe {
+            wl_out_mode(entry_ptr, 0x7777usize as Ptr, 1, 3840, 2160, 144_000);
+            wl_out_scale(entry_ptr, 0x7777usize as Ptr, 2);
+            wl_surface_enter((&raw mut xdg).cast(), null_mut(), 0x7777usize as Ptr);
+        }
+        assert_eq!(xdg.outputs.effective_scale(), 2);
+        assert_eq!(xdg.outputs.effective_refresh_hz(), 144.0);
+        assert_eq!(xdg.outputs.effective_phys(), Some((3840, 2160)));
+
+        // Clean up boxed WlOutputEntry via global_remove path.
+        unsafe { wl_registry_global_remove((&raw mut reg).cast(), 0x9999usize as Ptr, 42) };
+        assert!(reg.added_outputs.is_empty());
+        assert!(reg.removed_names.is_empty());
     }
 }

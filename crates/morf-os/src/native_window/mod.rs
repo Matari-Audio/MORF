@@ -1153,6 +1153,224 @@ impl Win32WakeFairness {
     }
 }
 
+/// Tracks live Win32 embedded-wake target HWNDs shared between an embedded root window and any
+/// owned top-level popup windows sharing the same `Win32Wake`.
+///
+/// The primary embedded root HWND takes precedence while attached; secondary (popup) HWNDs never
+/// clobber it, and closing or detaching a popup only removes its own handle so parent wakeups
+/// stay intact.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+pub(super) struct Win32WakeTargets {
+    primary: Option<usize>,
+    secondaries: Vec<usize>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Win32WakeTargets {
+    /// Registers `hwnd` (ignoring `0`) and returns the effective active HWND (`0` if none).
+    pub(super) fn register(&mut self, hwnd: usize, is_primary: bool) -> usize {
+        if hwnd == 0 {
+            return self.active();
+        }
+        if is_primary {
+            self.secondaries.retain(|&h| h != hwnd);
+            self.primary = Some(hwnd);
+        } else if self.primary != Some(hwnd) && !self.secondaries.contains(&hwnd) {
+            self.secondaries.push(hwnd);
+        }
+        self.active()
+    }
+
+    /// Unregisters `hwnd` (no-op if `0` or not registered) and returns the effective active HWND.
+    pub(super) fn unregister(&mut self, hwnd: usize) -> usize {
+        if hwnd != 0 {
+            if self.primary == Some(hwnd) {
+                self.primary = None;
+            }
+            self.secondaries.retain(|&h| h != hwnd);
+        }
+        self.active()
+    }
+
+    /// Returns the currently active wake target HWND (`0` if none).
+    #[must_use]
+    pub(super) fn active(&self) -> usize {
+        self.primary
+            .or_else(|| self.secondaries.last().copied())
+            .unwrap_or(0)
+    }
+}
+
+/// Decorated physical bounds resolved for a Win32 top-level popup window.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Win32PopupBounds {
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) client_w: u32,
+    pub(super) client_h: u32,
+    pub(super) outer_w: u32,
+    pub(super) outer_h: u32,
+}
+
+/// Resolves Win32 popup physical position, client size, and full decorated outer size so the
+/// complete window — including its DPI-scaled non-client caption and frame `chrome_phys` — stays
+/// inside `work_phys` (`rcWork`).
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(super) fn resolve_win32_popup_bounds(
+    req_size_logical: (u32, u32),
+    min_size_logical: (u32, u32),
+    placement: crate::Placement,
+    scale: f64,
+    editor_phys: (i32, i32, u32, u32),
+    work_phys: (i32, i32, u32, u32),
+    chrome_phys: (u32, u32),
+) -> Win32PopupBounds {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale.max(1.0)
+    } else {
+        1.0
+    };
+    let req_phys = (
+        (f64::from(req_size_logical.0.max(1)) * s).round().max(1.0) as u32,
+        (f64::from(req_size_logical.1.max(1)) * s).round().max(1.0) as u32,
+    );
+    let min_phys = (
+        (f64::from(min_size_logical.0.max(1)) * s).round().max(1.0) as u32,
+        (f64::from(min_size_logical.1.max(1)) * s).round().max(1.0) as u32,
+    );
+    let max_client_phys = (
+        work_phys.2.saturating_sub(chrome_phys.0).max(1),
+        work_phys.3.saturating_sub(chrome_phys.1).max(1),
+    );
+    let (client_w, client_h) =
+        crate::clamp_size_to_bounds(req_phys, min_phys, None, Some(max_client_phys));
+    let outer_w = client_w.saturating_add(chrome_phys.0);
+    let outer_h = client_h.saturating_add(chrome_phys.1);
+    let phys_placement = match placement {
+        crate::Placement::NearEditor { dx, dy } => crate::Placement::NearEditor {
+            dx: (f64::from(dx) * s).round() as i32,
+            dy: (f64::from(dy) * s).round() as i32,
+        },
+        crate::Placement::Centered => crate::Placement::Centered,
+        crate::Placement::At { x, y } => crate::Placement::At {
+            x: (f64::from(x) * s).round() as i32,
+            y: (f64::from(y) * s).round() as i32,
+        },
+    };
+    let (x, y) =
+        crate::resolve_placement(phys_placement, (outer_w, outer_h), editor_phys, work_phys);
+    Win32PopupBounds {
+        x,
+        y,
+        client_w,
+        client_h,
+        outer_w,
+        outer_h,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+struct PumpWakerInner<W> {
+    generation: u64,
+    waker: Option<W>,
+}
+
+/// Replaceable, generation-guarded waker slot used by `MacWake` so closing and reopening an
+/// embedded `MainThreadPump` cleanly retargets external wakes without blocking audio threads.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+pub(super) struct PumpWakerSlot<W> {
+    inner: std::sync::Mutex<PumpWakerInner<W>>,
+    pending_wake: AtomicBool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<W> PumpWakerSlot<W> {
+    pub(super) const fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(PumpWakerInner {
+                generation: 0,
+                waker: None,
+            }),
+            pending_wake: AtomicBool::new(false),
+        }
+    }
+
+    /// Drains any latched `pending_wake` onto the currently installed waker without blocking.
+    /// Re-checks `pending_wake` after releasing the mutex so a concurrent waker that failed
+    /// `try_lock()` while we held the lock can never lose its wake.
+    fn drain_pending_nonblocking(&self, mut wake_fn: impl FnMut(&W)) {
+        while self.pending_wake.load(Ordering::SeqCst) {
+            let Ok(guard) = self.inner.try_lock() else {
+                // Another thread currently holds the lock and will re-check `pending_wake`
+                // immediately after dropping its guard.
+                return;
+            };
+            let Some(waker) = guard.waker.as_ref() else {
+                // Detached: keep `pending_wake = true` so the next `set()` replays it.
+                return;
+            };
+            if !self.pending_wake.swap(false, Ordering::SeqCst) {
+                continue;
+            }
+            wake_fn(waker);
+            drop(guard);
+        }
+    }
+
+    /// Replaces the active waker, returning its unique generation token. If a concurrent
+    /// non-blocking [`Self::wake_with`] contended with the swap, replays the wake on the newly
+    /// installed waker after releasing the lock.
+    pub(super) fn set(&self, waker: W, wake_fn: impl FnMut(&W)) -> u64 {
+        let token = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1).max(1);
+            guard.waker = Some(waker);
+            guard.generation
+        };
+        self.drain_pending_nonblocking(wake_fn);
+        token
+    }
+
+    /// Clears the slot only if its current generation matches `token` (prevents a stale pump
+    /// teardown from clobbering a newer pump). Replays any concurrent `pending_wake` if a newer
+    /// waker remains installed.
+    pub(super) fn clear_if_token(&self, token: u64, wake_fn: impl FnMut(&W)) -> bool {
+        let cleared = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation == token {
+                guard.waker = None;
+                true
+            } else {
+                false
+            }
+        };
+        if !cleared {
+            self.drain_pending_nonblocking(wake_fn);
+        }
+        cleared
+    }
+
+    /// Unconditionally clears any stored waker (used on final window detach/drop).
+    pub(super) fn clear_all(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.waker = None;
+        self.pending_wake.store(false, Ordering::SeqCst);
+    }
+
+    /// Invokes `wake_fn` on the active waker without ever blocking the caller (e.g. an audio
+    /// thread). If a concurrent caller holds the lock, `pending_wake` stays latched and is
+    /// replayed immediately after that holder releases the lock.
+    pub(super) fn wake_with(&self, wake_fn: impl FnMut(&W)) {
+        self.pending_wake.store(true, Ordering::SeqCst);
+        self.drain_pending_nonblocking(wake_fn);
+    }
+}
+
 /// Resolves the post-invoke [`EmbeddedWakeOutcome`] after unlatching `wake_posted`, ensuring a
 /// wake or window event that arrived while `cb.invoke()` was running is never lost when the
 /// callback returned `Idle`.
@@ -6269,5 +6487,159 @@ mod tests {
         assert!(ctrl.command_for_os(false));
         assert!(!meta.command_for_os(false));
         assert!(!altgr.command_for_os(true) && !altgr.command_for_os(false));
+    }
+
+    #[test]
+    fn win32_wake_targets_preserves_parent_across_popup_attach_and_close() {
+        let mut targets = Win32WakeTargets::default();
+        let parent_hwnd = 0x1001usize;
+        let popup_hwnd = 0x2002usize;
+
+        // Embedded parent attaches first -> active target is parent.
+        assert_eq!(targets.register(parent_hwnd, true), parent_hwnd);
+        // Opening and closing a popup without attaching wake leaves parent intact.
+        assert_eq!(targets.unregister(popup_hwnd), parent_hwnd);
+        // Attaching popup wake never clobbers the live embedded parent HWND.
+        assert_eq!(targets.register(popup_hwnd, false), parent_hwnd);
+        // Closing/detaching the popup keeps parent HWND active for WM_MORF_WAKE.
+        assert_eq!(targets.unregister(popup_hwnd), parent_hwnd);
+        assert_eq!(targets.active(), parent_hwnd);
+        // If popup attaches while parent is detached, popup serves wakes until parent re-attaches.
+        assert_eq!(targets.unregister(parent_hwnd), 0);
+        assert_eq!(targets.register(popup_hwnd, false), popup_hwnd);
+        assert_eq!(targets.register(parent_hwnd, true), parent_hwnd);
+        assert_eq!(targets.unregister(popup_hwnd), parent_hwnd);
+    }
+
+    #[test]
+    fn win32_popup_bounds_clamps_decorated_frame_inside_work_area() {
+        // 200% high-DPI monitor work area (e.g. 3840x2080 excluding taskbar), non-client frame 32x78.
+        let work = (0, 0, 3840, 2080);
+        let chrome = (32, 78);
+        let editor = (3200, 1600, 600, 400);
+
+        // Popup placed near bottom-right corner must fit completely inside rcWork including frame.
+        let b = resolve_win32_popup_bounds(
+            (400, 300),
+            (200, 150),
+            crate::Placement::NearEditor { dx: 300, dy: 250 },
+            2.0,
+            editor,
+            work,
+            chrome,
+        );
+        assert_eq!((b.client_w, b.client_h), (800, 600));
+        assert_eq!((b.outer_w, b.outer_h), (832, 678));
+        assert!(b.x >= work.0 && b.y >= work.1);
+        assert!(
+            b.x + b.outer_w as i32 <= work.0 + work.2 as i32,
+            "right edge {} exceeded rcWork.right {}",
+            b.x + b.outer_w as i32,
+            work.0 + work.2 as i32
+        );
+        assert!(
+            b.y + b.outer_h as i32 <= work.1 + work.3 as i32,
+            "bottom edge {} exceeded rcWork.bottom {}",
+            b.y + b.outer_h as i32,
+            work.1 + work.3 as i32
+        );
+
+        // Oversized popup shrinks client size so outer decorated bounds still stay within rcWork.
+        let full = resolve_win32_popup_bounds(
+            (2400, 1400),
+            (200, 150),
+            crate::Placement::At { x: 100, y: 100 },
+            2.0,
+            editor,
+            work,
+            chrome,
+        );
+        assert_eq!((full.outer_w, full.outer_h), (work.2, work.3));
+        assert_eq!((full.x, full.y), (work.0, work.1));
+    }
+
+    #[test]
+    fn pump_waker_slot_retargets_reopened_pump_and_ignores_stale_clear() {
+        use std::sync::atomic::AtomicUsize;
+
+        let slot: PumpWakerSlot<Arc<AtomicUsize>> = PumpWakerSlot::new();
+        let pump_a = Arc::new(AtomicUsize::new(0));
+        let pump_b = Arc::new(AtomicUsize::new(0));
+        let wake_counter = |c: &Arc<AtomicUsize>| {
+            c.fetch_add(1, Ordering::SeqCst);
+        };
+
+        let tok_a = slot.set(Arc::clone(&pump_a), wake_counter);
+        slot.wake_with(wake_counter);
+        assert_eq!(pump_a.load(Ordering::SeqCst), 1);
+
+        // Detach pump A, then reopen with pump B: wakes target pump B cleanly.
+        assert!(slot.clear_if_token(tok_a, wake_counter));
+        slot.wake_with(wake_counter);
+        assert_eq!(pump_a.load(Ordering::SeqCst), 1);
+
+        let tok_b = slot.set(Arc::clone(&pump_b), wake_counter);
+        // The wake emitted while detached replays onto pump B on attach.
+        assert_eq!(pump_b.load(Ordering::SeqCst), 1);
+        // Stale pump A teardown must NOT clear pump B.
+        assert!(!slot.clear_if_token(tok_a, wake_counter));
+        slot.wake_with(wake_counter);
+        assert_eq!(pump_b.load(Ordering::SeqCst), 2);
+        assert_eq!(pump_a.load(Ordering::SeqCst), 1);
+
+        // Matching token clears pump B cleanly.
+        assert!(slot.clear_if_token(tok_b, wake_counter));
+        slot.wake_with(wake_counter);
+        assert_eq!(pump_b.load(Ordering::SeqCst), 2);
+
+        // Unconditional detach clears any active pump and suppresses pending wakes.
+        let _tok_c = slot.set(Arc::clone(&pump_b), wake_counter);
+        slot.clear_all();
+        slot.wake_with(wake_counter);
+        assert_eq!(pump_b.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn pump_waker_slot_delivers_both_wakes_under_two_waker_contention() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let slot = Arc::new(PumpWakerSlot::<Arc<AtomicUsize>>::new());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let _tok = slot.set(Arc::clone(&wakes), |c| {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let a_inside = Arc::new(Barrier::new(2));
+        let b_returned = Arc::new(Barrier::new(2));
+
+        let slot_a = Arc::clone(&slot);
+        let a_inside_t = Arc::clone(&a_inside);
+        let b_returned_t = Arc::clone(&b_returned);
+        let thread_a = std::thread::spawn(move || {
+            let mut first = true;
+            slot_a.wake_with(|c| {
+                c.fetch_add(1, Ordering::SeqCst);
+                if first {
+                    first = false;
+                    // Signal Thread B to contend while we still hold the slot mutex.
+                    a_inside_t.wait();
+                    // Wait until Thread B has set `pending_wake`, failed `try_lock`, and returned.
+                    b_returned_t.wait();
+                }
+            });
+        });
+
+        // Wait until Thread A is inside `wake_fn` holding `inner` lock.
+        a_inside.wait();
+        // Contending wake: sets `pending_wake = true`, fails `try_lock`, returns immediately.
+        slot.wake_with(|c| {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        b_returned.wait();
+        thread_a.join().expect("thread A joined");
+
+        // Thread A must replay Thread B's wake after unlocking so neither wake is lost.
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 }

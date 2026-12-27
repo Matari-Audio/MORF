@@ -448,8 +448,9 @@ fn parse_xft_dpi_str(s: &str) -> Option<f64> {
 }
 
 /// Parses a freedesktop `_XSETTINGS_SETTINGS` binary property payload into a scale factor
-/// (`dpi / 96.0`, clamped to `[0.25, 8.0]`), supporting both little-endian (`b'l'`) and
-/// big-endian (`b'B'`) payloads with strict bounds checking against malformed/truncated inputs.
+/// (`dpi / 96.0`, clamped to `[0.25, 8.0]`), supporting both standard X11 numeric byte-order
+/// markers (`0` = `LSBFirst`, `1` = `MSBFirst`) and ASCII (`b'l'`, `b'B'`) payloads with strict
+/// bounds checking against malformed/truncated inputs.
 ///
 /// Precedence:
 /// 1. `Gdk/UnscaledDPI` (1024ths of a DPI) * `Gdk/WindowScalingFactor.unwrap_or(1)`
@@ -460,8 +461,8 @@ pub(super) fn parse_xsettings_dpi(bytes: &[u8]) -> Option<f64> {
         return None;
     }
     let le = match bytes[0] {
-        b'l' => true,
-        b'B' => false,
+        0 | b'l' => true,
+        1 | b'B' => false,
         _ => return None,
     };
     let read_u16 = |off: usize| -> Option<u16> {
@@ -2883,6 +2884,10 @@ pub(super) struct X11Window {
     atom_atom: c_ulong,
     atom_prop: c_ulong,
     atom_rm: c_ulong,
+    atom_xsettings_sel: c_ulong,
+    atom_xsettings_settings: c_ulong,
+    atom_manager: c_ulong,
+    xsettings_owner: c_ulong,
     atom_workarea: c_ulong,
     atom_net_wm_name: c_ulong,
     atom_wm_protocols: c_ulong,
@@ -3235,6 +3240,12 @@ impl X11Window {
             intern(b"ATOM\0"),
             intern(b"MORF_CLIPBOARD\0"),
             intern(b"RESOURCE_MANAGER\0"),
+        );
+        let xsettings_sel_name = format!("_XSETTINGS_S{screen}\0");
+        let (atom_xsettings_sel, atom_xsettings_settings, atom_manager) = (
+            intern(xsettings_sel_name.as_bytes()),
+            intern(b"_XSETTINGS_SETTINGS\0"),
+            intern(b"MANAGER\0"),
         );
         let os_dpi = discover_x11_dpi(
             dpy,
@@ -3862,6 +3873,7 @@ impl X11Window {
             };
             return Err(WindowError::WindowCreateFailed);
         }
+        let mut xsettings_owner: c_ulong = 0;
         if parent != 0 {
             let xcb_ref = xcb.as_ref().expect("xcb checked above for embedded parent");
             // Flush pending Xlib GC/atom requests before checked XCB operations on `parent`/`win`.
@@ -3892,13 +3904,27 @@ impl X11Window {
             unsafe {
                 (fns.select_input)(dpy, win, 0x0062_807F);
                 if root_win != 0 && root_win != win {
-                    (fns.select_input)(dpy, root_win, 0x0040_0000);
+                    // PropertyChangeMask | StructureNotifyMask (for RESOURCE_MANAGER + ICCCM MANAGER).
+                    (fns.select_input)(dpy, root_win, 0x0042_0000);
                 }
                 (fns.map_win)(dpy, win);
                 if let Some(xsync) = fns.sync {
                     xsync(dpy, 0);
                 } else {
                     (fns.flush)(dpy);
+                }
+            }
+            if let Some(xcb_ref) = xcb.as_ref()
+                && atom_xsettings_sel != 0
+                && let Some(owner) = xcb_ref.get_selection_owner(atom_xsettings_sel as u32)
+            {
+                let owner_ul = c_ulong::from(owner);
+                if owner_ul != 0
+                    && owner_ul != win
+                    && owner_ul != root_win
+                    && xcb_ref.select_input_checked(owner, 0x0042_0000)
+                {
+                    xsettings_owner = owner_ul;
                 }
             }
         }
@@ -3943,6 +3969,10 @@ impl X11Window {
             atom_atom,
             atom_prop,
             atom_rm,
+            atom_xsettings_sel,
+            atom_xsettings_settings,
+            atom_manager,
+            xsettings_owner,
             atom_workarea,
             atom_net_wm_name,
             atom_wm_protocols,
@@ -4747,6 +4777,41 @@ impl X11Window {
             &intern,
             self.fns.rm_string,
         ))
+    }
+
+    fn apply_os_scale_change(&mut self) {
+        if self.parent == 0
+            && let Some(new_scale) = self.read_root_scale()
+            && let Some(changed) = self.scale_state.on_os_scale(new_scale, 1e-4)
+        {
+            self.queued.push(NativeEvent::ScaleChanged(changed));
+            if self.standalone {
+                self.apply_standalone_size_hints();
+            }
+        }
+    }
+
+    fn subscribe_xsettings_owner(&mut self, hint_owner: Option<u32>) {
+        if self.parent != 0 || self.atom_xsettings_sel == 0 {
+            return;
+        }
+        let Some(xcb) = self.xcb.as_ref() else {
+            return;
+        };
+        let owner = hint_owner
+            .filter(|&w| w != 0)
+            .or_else(|| xcb.get_selection_owner(self.atom_xsettings_sel as u32));
+        self.xsettings_owner = 0;
+        if let Some(owner) = owner {
+            let owner_ul = c_ulong::from(owner);
+            if owner_ul != 0
+                && owner_ul != self.win
+                && owner_ul != self.root_win
+                && xcb.select_input_checked(owner, 0x0042_0000)
+            {
+                self.xsettings_owner = owner_ul;
+            }
+        }
     }
 
     fn serve_selection_request(&self, req: &XSelectionRequestEvent) {
@@ -6333,17 +6398,31 @@ impl X11Window {
                 saw_parent_configure = Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32));
                 continue;
             }
-            if ev_type == 28 && ev_win == self.root_win && self.atom_rm != 0 {
+            if ev_type == 28 {
                 let prop_ev = unsafe { &*(&ev as *const XEventBuf).cast::<XPropertyEvent>() };
-                if prop_ev.atom == self.atom_rm
-                    && self.parent == 0
-                    && let Some(new_scale) = self.read_root_scale()
-                    && let Some(changed) = self.scale_state.on_os_scale(new_scale, 1e-4)
+                let is_rm_change =
+                    ev_win == self.root_win && self.atom_rm != 0 && prop_ev.atom == self.atom_rm;
+                let is_xsettings_change = self.xsettings_owner != 0
+                    && ev_win == self.xsettings_owner
+                    && self.atom_xsettings_settings != 0
+                    && prop_ev.atom == self.atom_xsettings_settings;
+                if is_rm_change || is_xsettings_change {
+                    self.apply_os_scale_change();
+                    continue;
+                }
+                if ev_win == self.root_win {
+                    continue;
+                }
+            }
+            if ev_type == 33 && self.parent == 0 && ev_win == self.root_win {
+                let cm = unsafe { &*(&ev as *const XEventBuf).cast::<XClientMessageEvent>() };
+                if self.atom_manager != 0
+                    && cm.message_type == self.atom_manager
+                    && self.atom_xsettings_sel != 0
+                    && (cm.data[1] as c_ulong) == self.atom_xsettings_sel
                 {
-                    self.queued.push(NativeEvent::ScaleChanged(changed));
-                    if self.standalone {
-                        self.apply_standalone_size_hints();
-                    }
+                    self.subscribe_xsettings_owner(Some(cm.data[2] as u32));
+                    self.apply_os_scale_change();
                 }
                 continue;
             }
@@ -6361,6 +6440,9 @@ impl X11Window {
                     // after the X window is already destroyed.
                     self.reset_input(ResetReason::Destroyed);
                     return;
+                }
+                if self.xsettings_owner != 0 && dev.window == self.xsettings_owner {
+                    self.xsettings_owner = 0;
                 }
                 continue;
             }
@@ -9380,7 +9462,7 @@ mod tests {
         byte_order: u8,
         entries: &[(&str, XsettingsTestVal<'_>)],
     ) -> Vec<u8> {
-        let le = byte_order == b'l';
+        let le = matches!(byte_order, 0 | b'l');
         let push_u16 = |buf: &mut Vec<u8>, v: u16| {
             buf.extend_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
         };
@@ -9448,7 +9530,27 @@ mod tests {
 
     #[test]
     fn xsettings_parser_handles_endianness_precedence_and_malformed_inputs() {
-        // 1. Little-endian Gdk/UnscaledDPI (144 DPI = 1.5x) takes precedence over Xft/DPI (1.25x).
+        // 1. Standard numeric X11 LSBFirst (0) and MSBFirst (1) byte-order markers used by
+        // GTK/GNOME/XFCE XSETTINGS daemons.
+        let num_le = build_xsettings_payload(
+            0,
+            &[
+                ("Xft/DPI", XsettingsTestVal::Int(120 * 1024)),
+                ("Gdk/UnscaledDPI", XsettingsTestVal::Int(144 * 1024)),
+            ],
+        );
+        assert_eq!(parse_xsettings_dpi(&num_le), Some(1.5));
+        let num_be = build_xsettings_payload(
+            1,
+            &[
+                ("Gdk/UnscaledDPI", XsettingsTestVal::Int(-1)),
+                ("Xft/DPI", XsettingsTestVal::Int(192 * 1024)),
+            ],
+        );
+        assert_eq!(parse_xsettings_dpi(&num_be), Some(2.0));
+
+        // 2. ASCII compatibility: little-endian ('l') Gdk/UnscaledDPI (144 DPI = 1.5x) takes
+        // precedence over Xft/DPI (1.25x).
         let le_both = build_xsettings_payload(
             b'l',
             &[
@@ -9460,7 +9562,7 @@ mod tests {
         );
         assert_eq!(parse_xsettings_dpi(&le_both), Some(1.5));
 
-        // 2. Big-endian Xft/DPI fallback when Gdk/UnscaledDPI is absent or unset (-1).
+        // 3. Big-endian ('B') Xft/DPI fallback when Gdk/UnscaledDPI is absent or unset (-1).
         let be_xft = build_xsettings_payload(
             b'B',
             &[
