@@ -514,6 +514,12 @@ impl<T: Copy + Default> TripleRingBuffer<T> {
         self.layout.completed_epoch = self.layout.completed_epoch.max(epoch);
     }
 
+    /// Index of the slot (`0..FRAMES_IN_FLIGHT`) that the next [`Self::begin_frame`] call will acquire.
+    #[must_use]
+    pub const fn next_slot(&self) -> usize {
+        self.layout.next_slot
+    }
+
     pub fn begin_frame(&mut self, next_epoch: u64) -> Result<RingFrameHandle, HalError> {
         self.layout.begin_frame(next_epoch, size_of::<T>())
     }
