@@ -244,6 +244,45 @@ pub const fn should_skip_covered_encode(
     !(has_atlas || has_record_copies || has_glyph_bake || has_pending_compute)
 }
 
+/// Completion state of the recycled ring slot's previous `MTLCommandBuffer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetalSlotStatus {
+    /// Slot holds no in-flight command buffer.
+    Empty,
+    /// Previous command buffer reached `Completed` or `Error` and can be retired without blocking.
+    Finished,
+    /// Previous command buffer is still executing or scheduled on the GPU.
+    InFlight,
+}
+
+/// Non-blocking preflight action before recycling a Metal frame ring slot on the DAW main thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetalSlotPreflight {
+    /// Slot is idle or already finished — reclaim without stalling the CPU.
+    Ready,
+    /// Live surface frame has no persistent uploads and the slot is still in flight — skip
+    /// `waitUntilCompleted()` and return [`PresentOutcome::Busy`] so the editor retries next refresh.
+    DeferBusy,
+    /// Synchronous `waitUntilCompleted()` is required (offscreen/headless render or persistent
+    /// GPU uploads that callers mark committed on `Ok`).
+    WaitBlocking,
+}
+
+/// Decides whether `MetalDevice::execute_inner` can reclaim a ring slot without blocking, defer
+/// with [`PresentOutcome::Busy`], or must synchronously wait for completion.
+#[inline]
+#[must_use]
+pub const fn classify_metal_slot_preflight(
+    slot_status: MetalSlotStatus,
+    can_defer_busy: bool,
+) -> MetalSlotPreflight {
+    match slot_status {
+        MetalSlotStatus::Empty | MetalSlotStatus::Finished => MetalSlotPreflight::Ready,
+        MetalSlotStatus::InFlight if can_defer_busy => MetalSlotPreflight::DeferBusy,
+        MetalSlotStatus::InFlight => MetalSlotPreflight::WaitBlocking,
+    }
+}
+
 /// Tracks whether an earlier covered/nil-drawable frame skipped drawing into the persistent
 /// Metal target, forcing the next drawn frame to be a full-frame repaint so skipped damage
 /// never stays stale after an occlusion backoff.
@@ -1190,6 +1229,16 @@ fn bloom_pyramid_dims(viewport: [u32; 2]) -> [[u32; 2]; 3] {
         *d = [w, h];
     }
     dims
+}
+
+/// Computes `(bloom_pyramid_dims, present_ext)` for `record_post`: the 3 Dual-Kawase bloom
+/// mip dimensions strictly follow `viewport` (matching `ensure_post(viewport, true)`), while
+/// the final present pass targets the drawable's actual `present_ext`.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+#[must_use]
+fn bloom_and_present_dims(viewport: [u32; 2], present_ext: [u32; 2]) -> ([[u32; 2]; 3], [u32; 2]) {
+    (bloom_pyramid_dims(viewport), present_ext)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -3591,11 +3640,41 @@ pub(crate) mod device {
             self.staging.drain_retired(self.done);
         }
 
+        fn slot_status(&self, k: usize) -> super::MetalSlotStatus {
+            match self.slots[k].cb.as_ref() {
+                None => super::MetalSlotStatus::Empty,
+                Some(cb)
+                    if matches!(
+                        cb.status(),
+                        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                    ) =>
+                {
+                    super::MetalSlotStatus::Finished
+                }
+                Some(_) => super::MetalSlotStatus::InFlight,
+            }
+        }
+
+        /// Non-blocking preflight check: returns `true` iff `slot`'s previous GPU command buffer
+        /// is still executing on a live window surface and recycling it would stall the main thread.
+        pub fn ring_slot_is_busy(&self, slot: usize) -> bool {
+            if self.surface.is_none() {
+                return false;
+            }
+            super::classify_metal_slot_preflight(self.slot_status(slot % FRAMES_IN_FLIGHT), true)
+                == super::MetalSlotPreflight::DeferBusy
+        }
+
         fn wait_slot(&mut self, k: usize) -> Result<(), FfiError> {
             let slot = core::mem::take(&mut self.slots[k]);
             let Some(cb) = slot.cb else { return Ok(()) };
-            cb.waitUntilCompleted();
-            let status = cb.status();
+            let mut status = cb.status();
+            if status != MTLCommandBufferStatus::Completed
+                && status != MTLCommandBufferStatus::Error
+            {
+                cb.waitUntilCompleted();
+                status = cb.status();
+            }
             if cb.respondsToSelector(sel!(GPUStartTime)) && cb.respondsToSelector(sel!(GPUEndTime))
             {
                 let t0 = cb.GPUStartTime();
@@ -4633,6 +4712,25 @@ pub(crate) mod device {
             shaders: &[GpuShader<'_>],
             fx: &GpuFrameEffects<'_>,
         ) -> Result<DispatchStats, FfiError> {
+            let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
+            let k = self.active_slot % FRAMES_IN_FLIGHT;
+            let can_defer_busy = self.surface.is_some()
+                && changed
+                && super::should_skip_covered_encode(
+                    !atlas.is_empty(),
+                    !record_copies.is_empty(),
+                    self.glyph_bake.is_some(),
+                    self.compute.has_pending(),
+                );
+            if super::classify_metal_slot_preflight(self.slot_status(k), can_defer_busy)
+                == super::MetalSlotPreflight::DeferBusy
+            {
+                self.skipped_covered_draw.mark_skipped();
+                return Ok(DispatchStats {
+                    present_outcome: PresentOutcome::Busy,
+                    ..DispatchStats::default()
+                });
+            }
             let max_ring = ssbo
                 .iter()
                 .map(|&(o, l)| o + l)
@@ -4656,7 +4754,6 @@ pub(crate) mod device {
             let config = self
                 .config
                 .or_else(|| self.surface.is_some().then(PresentConfig::default));
-            let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
             let has_fx = !fx.is_empty()
                 || stream
                     .commands()
@@ -4686,7 +4783,6 @@ pub(crate) mod device {
             }
             self.ensure_target(viewport, format, bloom)?;
             let ldr = format != MTLPixelFormat::RGBA16Float;
-            let k = self.active_slot % FRAMES_IN_FLIGHT;
             self.wait_slot(k)?;
             if has_fx || !self.fx_pools[k].targets.is_empty() {
                 self.fx_pools[k].reset_frame();
@@ -5141,11 +5237,12 @@ pub(crate) mod device {
             area: [u32; 4],
             copy_tiles: &[[u32; 4]],
         ) -> Result<(), FfiError> {
+            let (bloom_dims, present_ext) = super::bloom_and_present_dims(viewport, ext);
             let mut bloom_src: Retained<ProtocolObject<dyn MTLTexture>> = self.dummy_tex.clone();
             if bloom {
                 // Bloom attachments are allocated from `viewport` (`ensure_post(viewport, true)`),
-                // so bloom passes must always use `viewport` dims (reserving `ext` for present only).
-                let dims = super::bloom_pyramid_dims(viewport);
+                // so bloom passes must always use `viewport` dims (reserving `present_ext` for present only).
+                let dims = bloom_dims;
                 let p0 = self.post_pipes[0]
                     .clone()
                     .ok_or(FfiError::Backend("Metal post pipeline 0 missing"))?;
@@ -5219,7 +5316,7 @@ pub(crate) mod device {
             let pipe = self.present_pipe(out_fmt)?;
             let srgb_hw = out_fmt == MTLPixelFormat::RGBA8Unorm_sRGB
                 || out_fmt == MTLPixelFormat::BGRA8Unorm_sRGB;
-            let uv_scale = present_uv_scale(viewport, self.target_cap, ext);
+            let uv_scale = present_uv_scale(viewport, self.target_cap, present_ext);
             let is_post_out = self
                 .post
                 .output
@@ -5236,14 +5333,18 @@ pub(crate) mod device {
                 if cfg.dither { 1.0 / 255.0 } else { 0.0 },
                 if srgb_hw { 0.0 } else { 1.0 },
             ];
-            let uncovered = ext[0] > viewport[0] || ext[1] > viewport[1];
-            let scissor_bound = [viewport[0].min(ext[0]), viewport[1].min(ext[1])];
+            let uncovered = present_ext[0] > viewport[0] || present_ext[1] > viewport[1];
+            let scissor_bound = [
+                viewport[0].min(present_ext[0]),
+                viewport[1].min(present_ext[1]),
+            ];
             let fallback = [if area[2] > 0 && area[3] > 0 {
                 area
             } else {
-                [0, 0, ext[0], ext[1]]
+                [0, 0, present_ext[0], present_ext[1]]
             }];
-            let full = copy_tiles.is_empty() && fallback[0] == [0, 0, ext[0], ext[1]];
+            let full =
+                copy_tiles.is_empty() && fallback[0] == [0, 0, present_ext[0], present_ext[1]];
             let clear = if full && uncovered {
                 Some(super::encode_clear_for_metal_output(
                     self.last_clear_color,
@@ -5271,7 +5372,16 @@ pub(crate) mod device {
             };
             let load = !full;
             self.post_pass_rects(
-                cb, out_tex, ext, rects, &pipe, tgt_tex, &bloom_src, push, load, clear,
+                cb,
+                out_tex,
+                present_ext,
+                rects,
+                &pipe,
+                tgt_tex,
+                &bloom_src,
+                push,
+                load,
+                clear,
             )
         }
 
@@ -5596,6 +5706,10 @@ pub(crate) mod device {
             Self::warm_shaders(self, &pairs)
         }
 
+        fn ring_slot_is_busy(&self, slot: usize) -> bool {
+            Self::ring_slot_is_busy(self, slot)
+        }
+
         fn ring_slot_mut(
             &mut self,
             len: usize,
@@ -5917,6 +6031,47 @@ mod tests {
         assert_eq!(
             classify_metal_present_outcome(true, false, false),
             PresentOutcome::Retry
+        );
+
+        // Non-blocking Metal slot preflight avoids main-thread `waitUntilCompleted()` on live
+        // surface presents without persistent uploads, while keeping blocking waits for offscreen
+        // frames and persistent GPU uploads.
+        assert_eq!(
+            classify_metal_slot_preflight(MetalSlotStatus::Empty, true),
+            MetalSlotPreflight::Ready
+        );
+        assert_eq!(
+            classify_metal_slot_preflight(MetalSlotStatus::Finished, true),
+            MetalSlotPreflight::Ready
+        );
+        assert_eq!(
+            classify_metal_slot_preflight(MetalSlotStatus::Finished, false),
+            MetalSlotPreflight::Ready
+        );
+        assert_eq!(
+            classify_metal_slot_preflight(
+                MetalSlotStatus::InFlight,
+                should_skip_covered_encode(false, false, false, false),
+            ),
+            MetalSlotPreflight::DeferBusy
+        );
+        for (atlas, rec, glyph, comp) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            assert_eq!(
+                classify_metal_slot_preflight(
+                    MetalSlotStatus::InFlight,
+                    should_skip_covered_encode(atlas, rec, glyph, comp),
+                ),
+                MetalSlotPreflight::WaitBlocking
+            );
+        }
+        assert_eq!(
+            classify_metal_slot_preflight(MetalSlotStatus::InFlight, false),
+            MetalSlotPreflight::WaitBlocking
         );
 
         // Max 2D texture limits by Metal GPU family (8192 legacy vs 16384 Apple3+/Mac2+).
@@ -6324,17 +6479,19 @@ mod tests {
         assert_eq!(srgb_hw[3], 0.5);
 
         // Bloom pyramid dimensions follow `viewport` strictly in BOTH drawable mismatch directions
-        // (`present_ext > viewport` and `present_ext < viewport`), staying within allocated bounds.
+        // (`present_ext > viewport` and `present_ext < viewport`), while the final present pass
+        // keeps `present_ext`.
         let vp = [300, 200];
         let allocated_bloom = bloom_pyramid_dims(vp);
         assert_eq!(allocated_bloom, [[150, 100], [75, 50], [37, 25]]);
-        let larger_present_ext = [480, 320];
-        let smaller_present_ext = [180, 120];
-        assert_ne!(bloom_pyramid_dims(larger_present_ext), allocated_bloom);
-        assert_ne!(bloom_pyramid_dims(smaller_present_ext), allocated_bloom);
-        for (&pass_dim, &alloc_dim) in bloom_pyramid_dims(vp).iter().zip(&allocated_bloom) {
-            assert_eq!(pass_dim, alloc_dim);
-            assert!(pass_dim[0] <= alloc_dim[0] && pass_dim[1] <= alloc_dim[1]);
+        for mismatched_ext in [[480, 320], [180, 120]] {
+            let (pass_bloom, present_dim) = bloom_and_present_dims(vp, mismatched_ext);
+            assert_eq!(present_dim, mismatched_ext);
+            assert_eq!(pass_bloom, allocated_bloom);
+            assert_ne!(bloom_pyramid_dims(mismatched_ext), allocated_bloom);
+            for (&pass_dim, &alloc_dim) in pass_bloom.iter().zip(&allocated_bloom) {
+                assert!(pass_dim[0] <= alloc_dim[0] && pass_dim[1] <= alloc_dim[1]);
+            }
         }
     }
 }

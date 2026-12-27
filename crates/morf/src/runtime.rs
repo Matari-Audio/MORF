@@ -274,6 +274,7 @@ pub struct Ui {
     last_keys_up: Vec<Key>,
     held_keys: Vec<Key>,
     last_wheel: Vec2,
+    wheel_consumed_by_scroll: bool,
     last_ime: Vec<Ime>,
     pending_clipboard: Option<String>,
     frame_clipboard_out: Option<String>,
@@ -822,6 +823,7 @@ impl Ui {
             last_keys_up: Vec::new(),
             held_keys: Vec::new(),
             last_wheel: Vec2::ZERO,
+            wheel_consumed_by_scroll: false,
             last_ime: Vec::new(),
             pending_clipboard: None,
             frame_clipboard_out: None,
@@ -2019,6 +2021,9 @@ impl Ui {
     #[inline]
     pub fn wheel_over(&self, id: impl Into<Id>) -> Vec2 {
         let id = self.listen(id);
+        if self.wheel_consumed_by_scroll {
+            return Vec2::ZERO;
+        }
         let Some(p) = self.last_pointer else {
             return Vec2::ZERO;
         };
@@ -2046,18 +2051,21 @@ impl Ui {
                 .is_some_and(|(sid, _)| self.ancestry.within(Some(sid), id))
     }
 
-    /// Raw scroll wheel delta for this frame when the pointer hovers `id` or any descendant
+    /// Scroll wheel delta for this frame when the pointer hovers `id` or any descendant
     /// nested under `id` (including scrollbars in the subtree), respecting z-order and overlays.
     ///
-    /// Matching [`Ui::wheel_over`], this returns the frame's raw `self.last_wheel` even if a
-    /// built-in `.scroll()` container in the hit chain also consumed wheel delta this frame.
+    /// Matching [`Ui::wheel_over`], returns [`Vec2::ZERO`] when a built-in `.scroll()` container
+    /// already consumed this frame's wheel delta so scrolling a panel over inner controls never
+    /// mutates both the scroll offset and a control simultaneously. Use [`Ui::wheel`] when a
+    /// caller explicitly wants the raw unarbitrated frame wheel delta.
     #[inline]
     #[must_use]
     pub fn wheel_in(&self, id: impl Into<Id>) -> Vec2 {
-        if self.hovered_within(id) {
-            self.last_wheel
-        } else {
+        let hovered = self.hovered_within(id);
+        if self.wheel_consumed_by_scroll || !hovered {
             Vec2::ZERO
+        } else {
+            self.last_wheel
         }
     }
 
@@ -2531,6 +2539,7 @@ impl Ui {
         };
         self.active_tooltip = tip_txt.zip(pos);
 
+        self.wheel_consumed_by_scroll = false;
         let plain_vertical_wheel = !input.pointer.mods.shift && input.wheel.x.abs() <= 1e-4;
         let (mut rem_x, mut rem_y) = if input.pointer.mods.shift && input.wheel.x.abs() <= 1e-4 {
             (input.wheel.y, 0.0)
@@ -2632,6 +2641,7 @@ impl Ui {
                 }
             }
             if any_scrolled {
+                self.wheel_consumed_by_scroll = true;
                 self.scroll_gen += 1;
             }
         }

@@ -2678,11 +2678,6 @@ impl<V: View> MorfEditor<V> {
             } => {
                 self.record_intent();
                 let m = map_mods(mods);
-                let paste_clip = if m.command() && matches!(key, NativeKey::Char('v' | 'V')) {
-                    self.window.clipboard_get()
-                } else {
-                    None
-                };
                 let mapped_key = map_key(key);
                 // The window already gave unclaimed keys to the host; one arrives here only from a backend
                 // without a gate, or when the claims changed after the window kept it. It never reaches the UI.
@@ -2698,11 +2693,18 @@ impl<V: View> MorfEditor<V> {
                         self.window.forward_key_to_parent(key, mods, true);
                     }
                     self.key_passed();
-                } else if mapped_key.is_none() && text.is_empty() && paste_clip.is_none() {
-                    self.sync_mods(m);
                 } else {
-                    self.driver
-                        .push_input(self.input.key(mapped_key, text, m, paste_clip));
+                    let paste_clip = if is_paste_shortcut(mapped_key, m) {
+                        self.window.clipboard_get()
+                    } else {
+                        None
+                    };
+                    if mapped_key.is_none() && text.is_empty() && paste_clip.is_none() {
+                        self.sync_mods(m);
+                    } else {
+                        self.driver
+                            .push_input(self.input.key(mapped_key, text, m, paste_clip));
+                    }
                 }
             }
             NativeEvent::KeyUp { key, mods, .. } => {
@@ -2814,12 +2816,7 @@ impl<V: View> MorfEditor<V> {
     /// Returns `true` iff the editor consumed the key.
     pub fn handle_host_key(&mut self, event: moose_core::HostKeyEvent) -> bool {
         use moose_core::HostVirtualKey as V;
-        let mods = Mods {
-            shift: event.modifiers.shift,
-            ctrl: event.modifiers.ctrl,
-            alt: event.modifiers.alt,
-            meta: event.modifiers.command,
-        };
+        let mods = host_key_mods(event.modifiers);
         let mapped_key = match event.virtual_key {
             Some(V::Backspace) => Some(Key::Backspace),
             Some(V::Tab) => Some(Key::Tab),
@@ -2851,7 +2848,7 @@ impl<V: View> MorfEditor<V> {
             Some(_) => None,
             None => match event.character {
                 Some(' ') => Some(Key::Space),
-                Some(ch) if mods.ctrl && ('\u{0001}'..='\u{001A}').contains(&ch) => {
+                Some(ch) if (mods.ctrl || mods.meta) && ('\u{0001}'..='\u{001A}').contains(&ch) => {
                     Some(Key::Char(((ch as u8 - 1) + b'a') as char))
                 }
                 Some(ch) if !ch.is_control() => Some(Key::Char(ch.to_ascii_lowercase())),
@@ -2881,7 +2878,7 @@ impl<V: View> MorfEditor<V> {
                 return false;
             }
             self.record_intent();
-            let paste_clip = if mods.command() && matches!(mapped_key, Some(Key::Char('v' | 'V'))) {
+            let paste_clip = if is_paste_shortcut(mapped_key, mods) {
                 self.window.clipboard_get()
             } else {
                 None
@@ -4975,6 +4972,41 @@ const fn map_mods(m: NativeMods) -> Mods {
         ctrl: m.ctrl,
         alt: m.alt,
         meta: m.meta,
+    }
+}
+
+/// Maps host-dispatched VST3/CLAP modifiers into [`Mods`].
+///
+/// Steinberg's VST3 SDK assigns the primary command/shortcut key (`Ctrl` on Windows/Linux, `Cmd`
+/// on macOS) to `kCommandKey` (`modifiers.command`). Folding `command` into `ctrl` on non-macOS
+/// keeps `Ctrl+V`/`Ctrl+C`/`Ctrl+X`/`Ctrl+Y`/`Ctrl+Insert` and AltGr (`Ctrl+Alt`) identical to
+/// native OS key events.
+const fn host_key_mods(m: moose_core::HostKeyModifiers) -> Mods {
+    if cfg!(target_os = "macos") {
+        Mods {
+            shift: m.shift,
+            ctrl: m.ctrl,
+            alt: m.alt,
+            meta: m.command,
+        }
+    } else {
+        Mods {
+            shift: m.shift,
+            ctrl: m.ctrl || m.command,
+            alt: m.alt,
+            meta: false,
+        }
+    }
+}
+
+/// Returns `true` when `(key, mods)` is a paste chord (`Cmd/Ctrl+V` or CUA `Shift+Insert`)
+/// whose OS clipboard payload must be pre-fetched before delivering the key to the UI.
+#[inline]
+const fn is_paste_shortcut(key: Option<Key>, mods: Mods) -> bool {
+    match key {
+        Some(Key::Char('v' | 'V')) => mods.command(),
+        Some(Key::Insert) => mods.shift && !mods.ctrl && !mods.alt && !mods.meta,
+        _ => false,
     }
 }
 
@@ -9108,6 +9140,107 @@ mod tests {
         });
         let _ = ed.tick(0.016).expect("ctrl tick");
         assert_eq!(ed.driver().view().value.as_str(), "@€{[");
+        ed.close();
+    }
+
+    #[test]
+    fn handle_host_key_and_native_paste_support_vst3_kcommand_ascii_control_and_shift_insert() {
+        let mut ed = open_ed(320, 96, 1.0, TextEditView::default());
+        let r = ed
+            .driver()
+            .ui()
+            .rect("preset_name")
+            .expect("text_input rect");
+
+        // Unfocused Shift+Insert must NOT be claimed (passes through to DAW).
+        let shift_host = moose_core::HostKeyModifiers {
+            shift: true,
+            ..moose_core::HostKeyModifiers::default()
+        };
+        assert!(
+            !ed.handle_host_key(moose_core::HostKeyEvent {
+                character: None,
+                virtual_key: Some(moose_core::HostVirtualKey::Insert),
+                modifiers: shift_host,
+                pressed: true,
+            }),
+            "unfocused Shift+Insert must stay unclaimed"
+        );
+
+        assert!(click(&mut ed, r.x + r.w * 0.5, r.y + r.h * 0.5));
+
+        // 1. Ableton Live 10/11 Win VST3 sends Ctrl+V as `kCommandKey` (`command=true, ctrl=false`) + 0x16.
+        let kcommand = moose_core::HostKeyModifiers {
+            command: true,
+            ..moose_core::HostKeyModifiers::default()
+        };
+        ed.window_mut().clipboard_set("LIVE-");
+        assert!(
+            ed.handle_host_key(moose_core::HostKeyEvent {
+                character: Some('\u{0016}'),
+                virtual_key: None,
+                modifiers: kcommand,
+                pressed: true,
+            }),
+            "VST3 kCommandKey + 0x16 must be claimed and decoded as Ctrl/Cmd+V"
+        );
+        assert!(ed.tick(0.016).expect("kcommand 0x16 paste tick"));
+        assert_eq!(ed.driver().view().value.as_str(), "LIVE-");
+
+        // 2. VST3 `kCommandKey` + printable `'v'` also pastes cleanly.
+        ed.window_mut().clipboard_set("KEY-");
+        assert!(ed.handle_host_key(moose_core::HostKeyEvent {
+            character: Some('v'),
+            virtual_key: None,
+            modifiers: kcommand,
+            pressed: true,
+        }));
+        assert!(ed.tick(0.016).expect("kcommand 'v' paste tick"));
+        assert_eq!(ed.driver().view().value.as_str(), "LIVE-KEY-");
+
+        // 3. VST3 `kCommandKey` + 0x03 (`Ctrl+C`) copies the focused field back to clipboard.
+        ed.window_mut().clipboard_set("");
+        assert!(ed.handle_host_key(moose_core::HostKeyEvent {
+            character: Some('\u{0003}'),
+            virtual_key: None,
+            modifiers: kcommand,
+            pressed: true,
+        }));
+        let _ = ed.tick(0.016).expect("kcommand 0x03 copy tick");
+        assert_eq!(
+            ed.window().clipboard_get().as_deref(),
+            Some("LIVE-KEY-"),
+            "VST3 kCommandKey + 0x03 must copy focused text"
+        );
+
+        // 4. Host-dispatched Shift+Insert pastes clipboard.
+        ed.window_mut().clipboard_set("HOST-");
+        assert!(ed.handle_host_key(moose_core::HostKeyEvent {
+            character: None,
+            virtual_key: Some(moose_core::HostVirtualKey::Insert),
+            modifiers: shift_host,
+            pressed: true,
+        }));
+        assert!(ed.tick(0.016).expect("host Shift+Insert paste tick"));
+        assert_eq!(ed.driver().view().value.as_str(), "LIVE-KEY-HOST-");
+
+        // 5. Native `KeyDown` Shift+Insert pastes clipboard too.
+        ed.window_mut().clipboard_set("OK");
+        let shift_native = NativeMods {
+            shift: true,
+            ..NativeMods::default()
+        };
+        key_down(&mut ed, NativeKey::Insert, "", shift_native);
+        assert!(ed.tick(0.016).expect("native Shift+Insert paste tick"));
+        assert_eq!(ed.driver().view().value.as_str(), "LIVE-KEY-HOST-OK");
+
+        // 6. On non-macOS, VST3 `kCommandKey` folds into `Mods::ctrl` so `ctrl_only` shortcuts match.
+        let mapped = host_key_mods(kcommand);
+        if cfg!(target_os = "macos") {
+            assert!(mapped.meta && !mapped.ctrl && mapped.command());
+        } else {
+            assert!(mapped.ctrl && !mapped.meta && mapped.command());
+        }
         ed.close();
     }
 

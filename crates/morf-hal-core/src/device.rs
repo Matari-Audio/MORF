@@ -177,6 +177,13 @@ pub trait GpuDevice {
         false
     }
 
+    /// Non-blocking preflight check: returns `true` iff `slot`'s previous GPU submission is still
+    /// executing on a live surface and calling [`Self::ring_slot_mut`] would stall the caller
+    /// thread waiting for GPU completion.
+    fn ring_slot_is_busy(&self, _slot: usize) -> bool {
+        false
+    }
+
     /// Maps a writable staging ring slice of at least `len` bytes for frame slot `slot`.
     /// `atlas_bytes` is the aligned staging footprint required by the frame's atlas uploads.
     fn ring_slot_mut(

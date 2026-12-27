@@ -589,6 +589,47 @@ pub(super) const fn win32_forwarded_key_lparam(
     (((scancode & 0xFF) as usize) << 16 | ext | flags) as isize
 }
 
+/// Translates Win32 clipboard command messages (`WM_CUT = 0x0300`, `WM_COPY = 0x0301`,
+/// `WM_PASTE = 0x0302`) into synthetic `Ctrl+X/C/V` press+release [`NativeEvent`] pairs when an
+/// editable field holds focus (`wants_text == true`). Returns `None` otherwise so `wnd_proc`
+/// falls through to `DefWindowProcW`.
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(super) fn win32_clipboard_message_events(
+    msg: u32,
+    wants_text: bool,
+    release_mods: NativeMods,
+) -> Option<[NativeEvent; 2]> {
+    if !wants_text {
+        return None;
+    }
+    let (ch, phys) = match msg {
+        0x0300 => ('x', crate::keys::PhysicalKey::KeyX), // WM_CUT
+        0x0301 => ('c', crate::keys::PhysicalKey::KeyC), // WM_COPY
+        0x0302 => ('v', crate::keys::PhysicalKey::KeyV), // WM_PASTE
+        _ => return None,
+    };
+    let key = NativeKey::Char(ch);
+    let ctrl = NativeMods {
+        ctrl: true,
+        ..NativeMods::default()
+    };
+    Some([
+        NativeEvent::KeyDown {
+            key,
+            code: Some(phys),
+            text: String::new(),
+            mods: ctrl,
+            repeat: false,
+        },
+        NativeEvent::KeyUp {
+            key,
+            code: Some(phys),
+            mods: release_mods,
+        },
+    ])
+}
+
 /// Shared backing-scale state across Win32, X11, and Wayland backends.
 ///
 /// Tracks the latest OS/compositor scale (`os`) independently from an optional explicit DAW
@@ -5279,5 +5320,44 @@ mod tests {
             WindowError::WindowCreateFailed
         );
         assert_peer_eof(peer, "open_with_options WaylandNested null token");
+    }
+
+    #[test]
+    fn win32_clipboard_messages_translate_when_text_focused_and_fall_through_otherwise() {
+        let release = NativeMods::default();
+        let ctrl = NativeMods {
+            ctrl: true,
+            ..NativeMods::default()
+        };
+        for (msg, expected_ch, expected_code) in [
+            (0x0300u32, 'x', crate::keys::PhysicalKey::KeyX),
+            (0x0301u32, 'c', crate::keys::PhysicalKey::KeyC),
+            (0x0302u32, 'v', crate::keys::PhysicalKey::KeyV),
+        ] {
+            assert!(
+                win32_clipboard_message_events(msg, false, release).is_none(),
+                "message 0x{msg:04X} must fall through when no editable field is focused"
+            );
+            let pair = win32_clipboard_message_events(msg, true, release)
+                .expect("message must synthesize Ctrl shortcut when text is focused");
+            assert_eq!(
+                pair,
+                [
+                    NativeEvent::KeyDown {
+                        key: NativeKey::Char(expected_ch),
+                        code: Some(expected_code),
+                        text: String::new(),
+                        mods: ctrl,
+                        repeat: false,
+                    },
+                    NativeEvent::KeyUp {
+                        key: NativeKey::Char(expected_ch),
+                        code: Some(expected_code),
+                        mods: release,
+                    },
+                ]
+            );
+        }
+        assert!(win32_clipboard_message_events(0x0100, true, release).is_none());
     }
 }

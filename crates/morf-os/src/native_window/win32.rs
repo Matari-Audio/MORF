@@ -2695,6 +2695,19 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             }
             0
         }
+        0x0300 | 0x0301 | 0x0302 => {
+            let st = unsafe { &mut *ptr };
+            if let Some(pair) =
+                super::win32_clipboard_message_events(msg, st.keys.wants_text(), win_mods())
+            {
+                for ev in pair {
+                    st.events.push(ev);
+                }
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
+        }
         0x0010 => {
             unsafe { &mut *ptr }
                 .events

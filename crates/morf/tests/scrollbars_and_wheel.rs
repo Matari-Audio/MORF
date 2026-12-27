@@ -1034,11 +1034,16 @@ fn plain_vertical_wheel_scrolls_horizontal_only_strip_even_over_child_controls()
     );
     let _ = ui.end_frame(build());
 
-    // Plain vertical wheel DOWN (+60) over child knob scrolls horizontally to +60.
+    // Plain vertical wheel DOWN (+60) over child knob scrolls horizontally to +60; because the
+    // scroll container consumed this frame's wheel, `wheel_over`/`wheel_in` return ZERO so the
+    // hovered knob and scroll strip never double-mutate on the same wheel event.
     ui.begin_frame(wheel_at(20.0, 15.0, 0.0, 60.0, Mods::default()), vp, 0.016);
     assert!(ui.hovered("knob-0"));
     assert!(ui.hovered_within("hstrip"));
-    assert_eq!(ui.wheel_in("hstrip"), Vec2::new(0.0, 60.0));
+    assert_eq!(ui.wheel_over("knob-0"), Vec2::ZERO);
+    assert_eq!(ui.wheel_in("knob-0"), Vec2::ZERO);
+    assert_eq!(ui.wheel_in("hstrip"), Vec2::ZERO);
+    assert_eq!(ui.wheel(), Vec2::new(0.0, 60.0));
     assert!((ui.scroll_x("hstrip") - 60.0).abs() < 0.01);
     let _ = ui.end_frame(build());
 
@@ -1153,19 +1158,30 @@ fn subtree_hovered_within_and_wheel_in_handle_children_scrollbars_siblings_and_o
     ui.begin_frame(Input::default(), vp, 0.016);
     let _ = ui.end_frame(build(false));
 
-    // Over child card inside dock: hovered_within("dock") and wheel_in("dock") succeed.
-    ui.begin_frame(wheel_at(40.0, 30.0, 0.0, 20.0, Mods::default()), vp, 0.016);
+    // Over child card inside dock at left boundary (no scroll consumed): hovered_within("dock")
+    // and wheel_in("dock") both observe the unconsumed wheel delta.
+    ui.begin_frame(wheel_at(40.0, 30.0, 0.0, -20.0, Mods::default()), vp, 0.016);
     assert!(ui.hovered("dock-card-0"));
     assert!(!ui.hovered("dock"));
     assert!(ui.hovered_within("dock"));
-    assert_eq!(ui.wheel_in("dock"), Vec2::new(0.0, 20.0));
+    assert_eq!(ui.wheel_in("dock"), Vec2::new(0.0, -20.0));
     let _ = ui.end_frame(build(false));
 
-    // Over dock's horizontal scrollbar gutter (y = 76 inside 0..80): still within dock.
-    ui.begin_frame(wheel_at(40.0, 76.0, 0.0, 15.0, Mods::default()), vp, 0.016);
+    // Over dock's horizontal scrollbar gutter (y = 76 inside 0..80) at left boundary: still within dock.
+    ui.begin_frame(wheel_at(40.0, 76.0, 0.0, -15.0, Mods::default()), vp, 0.016);
     assert!(!ui.hovered("dock"));
     assert!(ui.hovered_within("dock"));
-    assert_eq!(ui.wheel_in("dock"), Vec2::new(0.0, 15.0));
+    assert_eq!(ui.wheel_in("dock"), Vec2::new(0.0, -15.0));
+    let _ = ui.end_frame(build(false));
+
+    // When wheel actually scrolls dock (+20), wheel_in("dock") and wheel_over("dock-card-0") are
+    // suppressed so dock and its child controls never double-mutate on the same wheel event.
+    ui.begin_frame(wheel_at(40.0, 30.0, 0.0, 20.0, Mods::default()), vp, 0.016);
+    assert!(ui.hovered("dock-card-0"));
+    assert!(ui.hovered_within("dock"));
+    assert!((ui.scroll_x("dock") - 20.0).abs() < 0.01);
+    assert_eq!(ui.wheel_in("dock"), Vec2::ZERO);
+    assert_eq!(ui.wheel_over("dock-card-0"), Vec2::ZERO);
     let _ = ui.end_frame(build(false));
 
     // Over foreground sibling occluding dock: NOT within dock.
@@ -1185,4 +1201,61 @@ fn subtree_hovered_within_and_wheel_in_handle_children_scrollbars_siblings_and_o
     assert_eq!(ui.wheel_in("dock"), Vec2::ZERO);
     assert_eq!(ui.scroll_x("dock"), x_before);
     let _ = ui.end_frame(build(true));
+}
+
+#[test]
+fn scroll_container_and_inner_wheel_control_never_double_mutate_on_same_wheel() {
+    let mut ui = Ui::default();
+    let vp = Size::new(220.0, 120.0);
+    // Vertical scroll pane (height 120, content 240 -> max_y = 120) containing an inner knob,
+    // alongside an outer non-scrolling sibling knob.
+    let build = || {
+        let pane = col([
+            block(80.0, 80.0).id("inner_knob").focusable(),
+            block(80.0, 160.0).id("spacer"),
+        ])
+        .w(100.0)
+        .h(120.0)
+        .scroll()
+        .id("pane");
+        let outer = block(80.0, 80.0).id("outer_knob").focusable();
+        row([pane, outer]).w(220.0).h(120.0)
+    };
+
+    ui.begin_frame(Input::default(), vp, 0.016);
+    let _ = ui.end_frame(build());
+
+    let mut inner_knob_val = 0.5_f32;
+    let mut outer_knob_val = 0.5_f32;
+
+    // 1. Wheel down over `inner_knob` inside scrollable `pane`: `pane` scrolls, `inner_knob` stays untouched.
+    ui.begin_frame(wheel_at(40.0, 40.0, 0.0, 80.0, Mods::default()), vp, 0.016);
+    inner_knob_val += ui.wheel_over("inner_knob").y * 0.01;
+    assert_eq!(ui.wheel_over("inner_knob"), Vec2::ZERO);
+    assert_eq!(ui.wheel_in("inner_knob"), Vec2::ZERO);
+    assert!((ui.scroll_y("pane") - 80.0).abs() < 0.01);
+    assert!((inner_knob_val - 0.5).abs() < 1e-6);
+    let _ = ui.end_frame(build());
+
+    // 2. Partial consumption at bottom boundary (40px remaining, +60px wheel): `pane` clamps to 120
+    //    and `inner_knob` STILL does not jump on the boundary tick.
+    ui.begin_frame(wheel_at(40.0, 20.0, 0.0, 60.0, Mods::default()), vp, 0.016);
+    inner_knob_val += ui.wheel_over("inner_knob").y * 0.01;
+    assert_eq!(ui.wheel_over("inner_knob"), Vec2::ZERO);
+    assert!((ui.scroll_y("pane") - 120.0).abs() < 0.01);
+    assert!((inner_knob_val - 0.5).abs() < 1e-6);
+    let _ = ui.end_frame(build());
+
+    // 3. Wheel over `outer_knob` (NOT inside any scroll container): `outer_knob` adjusts normally.
+    ui.begin_frame(
+        wheel_at(140.0, 40.0, 0.0, -40.0, Mods::default()),
+        vp,
+        0.016,
+    );
+    let delta = ui.wheel_over("outer_knob");
+    assert_eq!(delta, Vec2::new(0.0, -40.0));
+    assert_eq!(ui.wheel_in("outer_knob"), Vec2::new(0.0, -40.0));
+    outer_knob_val += delta.y * 0.01;
+    assert!((outer_knob_val - 0.1).abs() < 1e-6);
+    let _ = ui.end_frame(build());
 }

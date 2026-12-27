@@ -478,7 +478,10 @@ impl KeyClaims {
         );
         let clipboard = command
             && matches!(key, K::Char(c) if matches!(c.to_ascii_lowercase(), 'a' | 'c' | 'v' | 'x' | 'y' | 'z'));
-        if edit || clipboard {
+        let cua_clipboard = matches!(key, K::Insert)
+            && ((mods.shift && !mods.ctrl && !mods.alt && !mods.meta)
+                || (mods.ctrl && !mods.shift && !mods.alt && !mods.meta));
+        if edit || clipboard || cua_clipboard {
             return true;
         }
         // AltGr arrives as Ctrl+Alt on Windows and still types text.
@@ -799,6 +802,13 @@ impl KeyGate {
         self.claims.wants_any_key()
     }
 
+    /// Whether a text or numeric field currently holds focus (used by Win32 `WM_CUT`/`WM_COPY`/`WM_PASTE`).
+    #[cfg(any(target_os = "windows", test))]
+    #[must_use]
+    pub(crate) fn wants_text(&self) -> bool {
+        self.claims.field != FieldClaim::None
+    }
+
     fn upsert_held(&mut self, entry: HeldEntry) {
         self.held.get_or_init().upsert(entry);
     }
@@ -1064,6 +1074,57 @@ mod tests {
 
         gate.set(&KeyClaims::default(), true);
         assert!(!gate.wants_any_key());
+    }
+
+    #[test]
+    fn key_gate_admits_cua_clipboard_chords_only_when_field_focused() {
+        let none = NativeMods::default();
+        let shift = NativeMods {
+            shift: true,
+            ..NativeMods::default()
+        };
+        let ctrl = NativeMods {
+            ctrl: true,
+            ..NativeMods::default()
+        };
+
+        let mut gate = KeyGate::new_hosted();
+        gate.set(&KeyClaims::default(), true);
+        assert!(!gate.wants_text());
+        assert!(!gate.admit(NativeKey::Insert, "", shift, true));
+        assert!(!gate.admit(NativeKey::Insert, "", ctrl, true));
+        assert!(!gate.admit(NativeKey::Delete, "", shift, true));
+
+        for field in [FieldClaim::Text, FieldClaim::Numeric] {
+            gate.clear_held();
+            gate.set(
+                &KeyClaims {
+                    field,
+                    ..KeyClaims::default()
+                },
+                true,
+            );
+            assert!(gate.wants_text());
+            assert!(
+                gate.admit(NativeKey::Insert, "", shift, true),
+                "Shift+Insert must be admitted for {field:?}"
+            );
+            assert!(gate.admit(NativeKey::Insert, "", shift, false));
+            assert!(
+                gate.admit(NativeKey::Insert, "", ctrl, true),
+                "Ctrl+Insert must be admitted for {field:?}"
+            );
+            assert!(gate.admit(NativeKey::Insert, "", ctrl, false));
+            assert!(
+                gate.admit(NativeKey::Delete, "", shift, true),
+                "Shift+Delete must be admitted for {field:?}"
+            );
+            assert!(gate.admit(NativeKey::Delete, "", shift, false));
+            assert!(
+                !gate.admit(NativeKey::Insert, "", none, true),
+                "bare Insert must stay passed to host for {field:?}"
+            );
+        }
     }
 
     #[test]
@@ -2169,14 +2230,17 @@ mod kani_proofs {
                 | NativeKey::Home
                 | NativeKey::End
         );
-        let is_clipboard_or_undo = (mods.ctrl || mods.meta)
+        let is_clipboard_or_undo = ((mods.ctrl || mods.meta)
             && !mods.alt
             && matches!(
                 key,
                 NativeKey::Char(
                     'a' | 'A' | 'c' | 'C' | 'v' | 'V' | 'x' | 'X' | 'y' | 'Y' | 'z' | 'Z'
                 )
-            );
+            ))
+            || (matches!(key, NativeKey::Insert)
+                && ((mods.shift && !mods.ctrl && !mods.alt && !mods.meta)
+                    || (mods.ctrl && !mods.shift && !mods.alt && !mods.meta)));
         let is_numeric_char = |c: char| matches!(c, '0'..='9' | '.' | ',' | '-' | '+');
         let is_numeric_typed = !mods.meta
             && !(mods.ctrl && !mods.alt)

@@ -7,13 +7,7 @@ use crate::{
     BackdropBarrier, CommandEncoder, FrameDamage, GpuPrimitive, GpuStyle, RingSlice, Split,
     StrokeDraw, TripleRingBuffer,
 };
-#[cfg(any(
-    all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-    all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-))]
-use morf_hal_core::device::FrameExecDesc;
-use morf_hal_core::device::{GpuDevice, atlas_uploads_bytes};
+use morf_hal_core::device::{FrameExecDesc, GpuDevice, atlas_uploads_bytes};
 use morf_hal_core::ffi::validate_upload;
 pub use morf_hal_core::ffi::{
     DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor, GpuFrame, GpuShader,
@@ -508,11 +502,6 @@ pub struct GpuSubmitReceipt {
 
 /// The brightest colour a primitive of `frame` paints with: clip rects, path records and column spans also live in
 /// the style buffer, but they are reached through other fields and are not colours.
-#[cfg(any(
-    all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-    all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-))]
 fn hdr_peak(frame: &GpuFrame<'_>) -> f32 {
     frame
         .prims
@@ -524,11 +513,6 @@ fn hdr_peak(frame: &GpuFrame<'_>) -> f32 {
 }
 
 /// The bounds `[x, y, w, h]` of `damage`, `None` for a full frame and an empty rect for none.
-#[cfg(any(
-    all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-    all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-))]
 fn damage_bounds(damage: &FrameDamage) -> Option<[u32; 4]> {
     match *damage {
         FrameDamage::Full => None,
@@ -551,11 +535,6 @@ fn damage_bounds(damage: &FrameDamage) -> Option<[u32; 4]> {
 }
 
 /// Scans `prims` and `styles` once to report `(has_clip, has_stroke_grad)` for shader specialization.
-#[cfg(any(
-    all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-    all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-))]
 fn frame_spec(prims: &[GpuPrimitive], styles: &[GpuStyle]) -> (bool, bool) {
     let (mut has_clip, mut has_stroke_grad) = (false, false);
     for p in prims {
@@ -1336,14 +1315,54 @@ impl GpuPresenter {
         records: &[crate::RecordUpload<'_>],
         fx: &crate::GpuFrameEffects<'_>,
     ) -> Result<GpuSubmitReceipt, GpuSubmitError> {
+        #[cfg(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        ))]
+        {
+            let mut dev = self.device.take();
+            let (res, retire) = self.submit_frame_with_device(
+                dev.as_deref_mut().map(|d| d as &mut dyn GpuDevice),
+                frame,
+                records,
+                fx,
+            );
+            self.device = dev;
+            if retire {
+                self.retire_native_device();
+            }
+            res
+        }
+        #[cfg(not(any(
+            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
+            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
+            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
+        )))]
+        {
+            let (res, _retire) = self.submit_frame_with_device(None, frame, records, fx);
+            res
+        }
+    }
+
+    fn submit_frame_with_device(
+        &mut self,
+        mut active_dev: Option<&mut dyn GpuDevice>,
+        frame: &GpuFrame<'_>,
+        records: &[crate::RecordUpload<'_>],
+        fx: &crate::GpuFrameEffects<'_>,
+    ) -> (Result<GpuSubmitReceipt, GpuSubmitError>, bool) {
         let [w, h] = frame.viewport;
         if w == 0 || h == 0 {
             self.glyph_cache.discard_staged();
-            return Err(FfiError::InvalidDimensions {
-                width: w,
-                height: h,
-            }
-            .into());
+            return (
+                Err(FfiError::InvalidDimensions {
+                    width: w,
+                    height: h,
+                }
+                .into()),
+                false,
+            );
         }
         let count = |n: usize| {
             u32::try_from(n).map_err(|_| FfiError::UploadOutOfBounds {
@@ -1357,14 +1376,14 @@ impl GpuPresenter {
                 (Ok(i), Ok(a)) => (i, a),
                 (Err(e), _) | (_, Err(e)) => {
                     self.glyph_cache.discard_staged();
-                    return Err(e.into());
+                    return (Err(e.into()), false);
                 }
             };
         let is_direct = |p: &GpuPrimitive| {
             p.kind() == Some(morf_gpu::PrimitiveKind::Stroke)
                 && ((p.kind_flags_radius >> 8) & 1) == 0
         };
-        let use_glyph_atlas = self.gpu_device().is_some();
+        let use_glyph_atlas = active_dev.is_some();
         #[allow(unused_variables)]
         let mut had_curve_upload = false;
         if use_glyph_atlas {
@@ -1591,12 +1610,57 @@ impl GpuPresenter {
         let record_off = (style_off + style_len).next_multiple_of(16);
         let record_len: usize = records.iter().map(|r| r.records.len() * 48).sum();
         let total = record_off + record_len;
+        // Non-blocking slot preflight before advancing the ring or calling `ring_slot_mut`
+        // (which synchronously waits for the recycled slot's GPU command buffer). Skip only
+        // live presenting frames with zero persistent GPU uploads or pending compute ops so
+        // callers never drop uploads or corrupt glyph-atlas state.
+        let has_persistent_uploads = !frame.atlas_uploads.is_empty()
+            || had_curve_upload
+            || record_len > 0
+            || !bake_prims.is_empty()
+            || clear_glyph_atlas
+            || active_dev
+                .as_deref()
+                .is_some_and(GpuDevice::has_pending_compute);
+        let is_presenting_frame = !matches!(frame.damage, FrameDamage::None)
+            && (!frame.prims.is_empty() || frame.clear_color.is_some());
+        let next_slot = self.ring.next_slot();
+        if is_presenting_frame
+            && !has_persistent_uploads
+            && active_dev
+                .as_deref()
+                .is_some_and(|dev| dev.ring_slot_is_busy(next_slot))
+        {
+            self.glyph_cache.discard_staged();
+            self.last_present_outcome = crate::PresentOutcome::Busy;
+            return (
+                Ok(GpuSubmitReceipt {
+                    backend: self.caps.backend,
+                    hardware_dispatched: true,
+                    frame_index: self.frame_index,
+                    primitive_count: frame.prims.len(),
+                    style_count: frame.styles.len(),
+                    uploaded_bytes: 0,
+                    viewport: frame.viewport,
+                    command_count: 0,
+                    draw_calls: 0,
+                    atlas_uploads: 0,
+                    atlas_bytes: 0,
+                    copied_bytes: 0,
+                    gpu_ns: None,
+                    direct: false,
+                    present_outcome: crate::PresentOutcome::Busy,
+                    damage_px: 0,
+                }),
+                false,
+            );
+        }
         if total > self.ring.slot_capacity() {
             match TripleRingBuffer::new(total.next_power_of_two()) {
                 Ok(ring) => self.ring = ring,
                 Err(e) => {
                     self.glyph_cache.discard_staged();
-                    return Err(e.into());
+                    return (Err(e.into()), false);
                 }
             }
         }
@@ -1606,7 +1670,7 @@ impl GpuPresenter {
             Ok(h) => h,
             Err(e) => {
                 self.glyph_cache.discard_staged();
-                return Err(e.into());
+                return (Err(e.into()), false);
             }
         };
         self.frame_index = epoch;
@@ -1615,7 +1679,7 @@ impl GpuPresenter {
             Err(e) => {
                 self.glyph_cache.discard_staged();
                 self.ring.signal_gpu_completed(epoch);
-                return Err(e.into());
+                return (Err(e.into()), false);
             }
         };
         // One host write straight into the mapped staging ring; the native backend copies only the active
@@ -1688,19 +1752,7 @@ impl GpuPresenter {
                 rec_cur += bytes;
             }
         };
-        #[cfg(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        ))]
-        let active_dev = self.device.as_deref_mut();
-        #[cfg(not(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        )))]
-        let active_dev: Option<&mut dyn GpuDevice> = None;
-        let ring_err = match active_dev {
+        let ring_err = match active_dev.as_deref_mut() {
             Some(dev) => match GpuDevice::ring_slot_mut(dev, ring_len, all.slot_index, atlas_bytes)
             {
                 Ok(slot) => {
@@ -1719,11 +1771,8 @@ impl GpuPresenter {
         };
         if let Some((e, fatal)) = ring_err {
             self.glyph_cache.discard_staged();
-            if fatal {
-                self.retire_native_device();
-            }
             self.ring.signal_gpu_completed(epoch);
-            return Err(e.into());
+            return (Err(e.into()), fatal);
         }
         #[allow(unused_variables)]
         let bake_spec = (!bake_prims.is_empty()).then_some((
@@ -1755,7 +1804,7 @@ impl GpuPresenter {
             Err(e) => {
                 self.glyph_cache.discard_staged();
                 self.ring.signal_gpu_completed(epoch);
-                return Err(e.into());
+                return (Err(e.into()), false);
             }
         };
         let mut receipt = GpuSubmitReceipt {
@@ -1788,12 +1837,7 @@ impl GpuPresenter {
         };
         #[allow(unused_mut)]
         let mut result: Option<Result<DispatchStats, FfiError>> = None;
-        #[cfg(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        ))]
-        if let Some(dev) = self.device.as_deref_mut()
+        if let Some(dev) = active_dev.as_deref_mut()
             && (!stream.is_empty() || !self.record_copies.is_empty() || dev.has_pending_compute())
         {
             let ssbo = [
@@ -1835,10 +1879,13 @@ impl GpuPresenter {
             if self.require_gpu || gpu_required() {
                 self.glyph_cache.discard_staged();
                 self.ring.signal_gpu_completed(epoch);
-                return Err(FfiError::GpuRequired(
-                    "MORF_REQUIRE_GPU=1 set, but no hardware GPU backend dispatched the frame",
-                )
-                .into());
+                return (
+                    Err(FfiError::GpuRequired(
+                        "MORF_REQUIRE_GPU=1 set, but no hardware GPU backend dispatched the frame",
+                    )
+                    .into()),
+                    false,
+                );
             }
             let staging = self.ring.as_mut_slice();
             self.verifier.reset(staging.len());
@@ -1861,7 +1908,7 @@ impl GpuPresenter {
                 let outcome = resolve_non_presenting_outcome(self.last_present_outcome);
                 receipt.present_outcome = outcome;
                 self.last_present_outcome = outcome;
-                Ok(receipt)
+                (Ok(receipt), false)
             }
             Some(Ok(st)) => {
                 self.glyph_cache.commit_staged();
@@ -1884,14 +1931,14 @@ impl GpuPresenter {
                     outcome,
                 );
                 self.last_present_outcome = outcome;
-                Ok(receipt)
+                (Ok(receipt), false)
             }
             Some(Err(e)) => {
                 self.glyph_cache.discard_staged();
-                if self.gpu_device().is_some_and(|dev| dev.is_fatal_error(&e)) {
-                    self.retire_native_device();
-                }
-                Err(e.into())
+                let fatal = active_dev
+                    .as_deref()
+                    .is_some_and(|dev| dev.is_fatal_error(&e));
+                (Err(e.into()), fatal)
             }
         }
     }
@@ -2328,5 +2375,311 @@ mod backdrop_merge_tests {
         let r3 = presenter.submit_frame(&idle).expect("idle after busy");
         assert_eq!(r3.present_outcome, PresentOutcome::Shown);
         assert_eq!(presenter.last_present_outcome(), PresentOutcome::Shown);
+    }
+
+    #[test]
+    fn submit_frame_busy_slot_preflight_skips_ring_wait_unless_uploads_pending() {
+        use morf_hal_core::compute::{
+            ComputeBufferDesc, ComputeBufferId, ComputeCapability, ComputeOp, ComputePipelineDesc,
+            ComputePipelineId,
+        };
+        use morf_hal_core::{AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc, PresentOutcome};
+
+        struct StubBusyDevice {
+            busy: bool,
+            panic_on_ring_wait: bool,
+            pending_compute: bool,
+            ring_buf: Vec<u8>,
+            ring_slots_acquired: Vec<usize>,
+            exec_count: usize,
+        }
+
+        impl StubBusyDevice {
+            fn new(busy: bool) -> Self {
+                Self {
+                    busy,
+                    panic_on_ring_wait: false,
+                    pending_compute: false,
+                    ring_buf: vec![0u8; 4096],
+                    ring_slots_acquired: Vec::new(),
+                    exec_count: 0,
+                }
+            }
+        }
+
+        impl GpuDevice for StubBusyDevice {
+            fn tier_label(&self) -> &'static str {
+                "Stub"
+            }
+            fn adapter_name(&self) -> &str {
+                "Stub"
+            }
+            fn adapter_driver_version(&self) -> &str {
+                "0"
+            }
+            fn adapter_memory_mb(&self) -> (u64, u64) {
+                (0, 0)
+            }
+            fn local_budget_remaining(&self) -> Option<u64> {
+                None
+            }
+            fn adapter_pci_ids(&self) -> (u32, u32) {
+                (0, 0)
+            }
+            fn swapchain_mode_name(&self) -> &'static str {
+                "Stub"
+            }
+            fn last_gpu_ns(&self) -> Option<u64> {
+                None
+            }
+            fn direct(&self) -> bool {
+                true
+            }
+            fn is_device_lost(&self) -> bool {
+                false
+            }
+            fn invalidate_swapchain(&mut self) {}
+            fn shrink_caches_for_oom(&mut self) {}
+            fn set_present_config(&mut self, _config: Option<PresentConfig>) {}
+            fn attach_surface_with_alpha(
+                &mut self,
+                _surface: NativeSurface,
+                _width: u32,
+                _height: u32,
+                _transparent: bool,
+            ) -> Result<(), FfiError> {
+                Ok(())
+            }
+            fn set_surface_transparent(&mut self, _transparent: bool) {}
+            fn detach_surface(&mut self) {}
+            fn keeps_target(&self, _viewport: [u32; 2]) -> bool {
+                true
+            }
+            fn switches_target(
+                &self,
+                _hdr_peak: f32,
+                _effects: bool,
+                _damage: Option<[u32; 4]>,
+            ) -> bool {
+                false
+            }
+            fn register_atlas(&mut self, _desc: AtlasTextureDesc) -> Result<(), FfiError> {
+                Ok(())
+            }
+            fn warm_shaders(&mut self, _shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {
+                Ok(())
+            }
+            fn set_glyph_bake(&mut self, _spec: Option<(u32, u32, bool)>) {}
+            fn set_frame_spec(&mut self, _has_clip: bool, _has_stroke_grad: bool) {}
+            fn set_damage_tiles(&mut self, _tiles: &[[u32; 4]]) {}
+            fn has_pending_compute(&self) -> bool {
+                self.pending_compute
+            }
+            fn ring_slot_is_busy(&self, _slot: usize) -> bool {
+                self.busy
+            }
+            fn ring_slot_mut(
+                &mut self,
+                len: usize,
+                slot: usize,
+                _atlas_bytes: usize,
+            ) -> Result<&mut [u8], FfiError> {
+                assert!(
+                    !self.panic_on_ring_wait,
+                    "ring_slot_mut must not be called when slot {slot} is busy without persistent uploads"
+                );
+                if self.ring_buf.len() < len {
+                    self.ring_buf.resize(len, 0);
+                }
+                self.ring_slots_acquired.push(slot);
+                Ok(&mut self.ring_buf[..len])
+            }
+            fn execute_frame(
+                &mut self,
+                _frame: &FrameExecDesc<'_, '_>,
+            ) -> Result<DispatchStats, FfiError> {
+                self.exec_count += 1;
+                Ok(DispatchStats {
+                    present_outcome: PresentOutcome::Shown,
+                    ..DispatchStats::default()
+                })
+            }
+            fn finish(&mut self) -> Result<(), FfiError> {
+                Ok(())
+            }
+            fn read_target_linear(
+                &mut self,
+                _viewport: [u32; 2],
+            ) -> Result<Vec<[f32; 4]>, FfiError> {
+                Ok(Vec::new())
+            }
+            fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
+                Ok(Vec::new())
+            }
+            fn compute_capability(&self) -> ComputeCapability {
+                ComputeCapability::default()
+            }
+            fn register_compute_pipeline(
+                &mut self,
+                _desc: ComputePipelineDesc,
+            ) -> Result<(), FfiError> {
+                Ok(())
+            }
+            fn destroy_compute_pipeline(&mut self, _id: ComputePipelineId) -> Result<(), FfiError> {
+                Ok(())
+            }
+            fn create_compute_buffer(&mut self, _desc: ComputeBufferDesc) -> Result<(), FfiError> {
+                Ok(())
+            }
+            fn destroy_compute_buffer(&mut self, _id: ComputeBufferId) -> Result<(), FfiError> {
+                Ok(())
+            }
+            fn queue_compute_op(&mut self, _op: ComputeOp) -> Result<(), FfiError> {
+                Ok(())
+            }
+            fn clear_queued_compute(&mut self) {}
+            fn execute_compute_ops(
+                &mut self,
+                _ops: Vec<ComputeOp>,
+            ) -> Result<Option<u64>, FfiError> {
+                Ok(None)
+            }
+            fn compute_buffer_bytes(&self) -> (usize, usize) {
+                (0, 0)
+            }
+            fn read_compute_buffer(
+                &mut self,
+                _id: ComputeBufferId,
+                _offset: u64,
+                _size: usize,
+            ) -> Result<Vec<u8>, FfiError> {
+                Ok(Vec::new())
+            }
+            fn read_atlas_rgba8(&mut self, _id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
+                Ok(Vec::new())
+            }
+            #[cfg(feature = "scene3d")]
+            fn as_scene3d(&self) -> &dyn morf_hal_core::scene3d::Scene3dExecutor {
+                unreachable!("scene3d unused in busy-slot test")
+            }
+            #[cfg(feature = "scene3d")]
+            fn as_scene3d_mut(&mut self) -> &mut dyn morf_hal_core::scene3d::Scene3dExecutor {
+                unreachable!("scene3d unused in busy-slot test")
+            }
+        }
+
+        let mut presenter = GpuPresenter::probe();
+        let prims = [GpuPrimitive::default()];
+        let styles = [morf_gpu::GpuStyle::default()];
+        let live_frame = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport: [128, 128],
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            shaders: &[],
+        };
+
+        // 1. Busy slot with NO persistent uploads: skips `ring_slot_mut` (would panic!) and
+        //    `execute_frame`, keeps `frame_index` and `ring.next_slot()` intact, and records Busy.
+        let mut dev = StubBusyDevice::new(true);
+        dev.panic_on_ring_wait = true;
+        let slot_before = presenter.ring.next_slot();
+        let epoch_before = presenter.frame_index;
+        let (res, retire) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &live_frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(!retire);
+        let receipt = res.expect("busy deferral must succeed");
+        assert_eq!(receipt.present_outcome, PresentOutcome::Busy);
+        assert!(receipt.hardware_dispatched);
+        assert_eq!(presenter.last_present_outcome(), PresentOutcome::Busy);
+        assert_eq!(presenter.frame_index, epoch_before);
+        assert_eq!(presenter.ring.next_slot(), slot_before);
+        assert!(dev.ring_slots_acquired.is_empty());
+        assert_eq!(dev.exec_count, 0);
+
+        // 2. Once the slot becomes free (`busy = false`), the exact same slot is acquired & executed.
+        dev.busy = false;
+        dev.panic_on_ring_wait = false;
+        let (res, retire) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &live_frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(!retire);
+        let receipt = res.expect("unbusy submit must succeed");
+        assert_eq!(receipt.present_outcome, PresentOutcome::Shown);
+        assert_eq!(presenter.last_present_outcome(), PresentOutcome::Shown);
+        assert_eq!(dev.ring_slots_acquired, vec![slot_before]);
+        assert_eq!(dev.exec_count, 1);
+
+        // 3. Busy slot WITH persistent record uploads must NOT skip `ring_slot_mut` / `execute_frame`.
+        dev.busy = true;
+        let rec_styles = [morf_gpu::GpuStyle::default()];
+        let rec_uploads = [crate::RecordUpload {
+            dst_slot: 0,
+            records: &rec_styles,
+        }];
+        let (res, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &live_frame,
+            &rec_uploads,
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert_eq!(
+            res.expect("record upload submit").present_outcome,
+            PresentOutcome::Shown
+        );
+        assert_eq!(dev.exec_count, 2);
+
+        // 4. Busy slot WITH atlas uploads must NOT skip `ring_slot_mut` / `execute_frame`.
+        let atlas_bytes = [255u8; 4];
+        let atlas_uploads = [AtlasUploadDesc {
+            texture: AtlasTextureId::IMAGES,
+            rect: morf_hal_core::AtlasUploadRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            format: morf_hal_core::AtlasFormat::Rgba8Unorm,
+            bytes_per_row: 4,
+            bytes: &atlas_bytes,
+        }];
+        let atlas_frame = GpuFrame {
+            atlas_uploads: &atlas_uploads,
+            ..live_frame
+        };
+        let (res, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &atlas_frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert_eq!(
+            res.expect("atlas upload submit").present_outcome,
+            PresentOutcome::Shown
+        );
+        assert_eq!(dev.exec_count, 3);
+
+        // 5. Busy slot WITH pending compute ops must NOT skip `ring_slot_mut` / `execute_frame`.
+        dev.pending_compute = true;
+        let (res, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &live_frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert_eq!(
+            res.expect("compute submit").present_outcome,
+            PresentOutcome::Shown
+        );
+        assert_eq!(dev.exec_count, 4);
     }
 }
